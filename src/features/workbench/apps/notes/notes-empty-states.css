@@ -1,3 +1,5 @@
+/* stylelint-disable selector-class-pattern */
+
 /**
  * Notes workspace empty / loading states (V6)
  * Class prefix: nes-
@@ -34,6 +36,7 @@
   font-weight: 500;
   line-height: 1.4;
   color: hsl(var(--foreground) / 88%);
+
   /* 中文两行折行时左右均衡，避免孤字行 */
   text-wrap: balance;
 }

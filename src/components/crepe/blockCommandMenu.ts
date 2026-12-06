@@ -8,7 +8,11 @@ import { canEditCrepeView, canExecuteCrepeCommand, executeCrepeCommand, LAYOUT_C
 import { layoutCommandLabel } from './commandMenus';
 import { officialBlockMenuEntries, blockMenuContributions, contractBlockMenuTarget } from './blockMenuContributions';
 import { collectEditorBlockMenuRows, mergeEditorEntries } from '@/ui-plugins/official/editor/editorSlots';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { showGlobalNotification } from '../UnifiedNotification';
+
+const isCoarsePointer = (): boolean =>
+  typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
 
 const openMenus = new WeakMap<EditorView, () => void>();
 const labels: Record<keyof typeof crepeBlockCommands, [string, string]> = {
@@ -116,6 +120,7 @@ export function openCrepeBlockCommandMenu(view: EditorView, actions = false): bo
   const buttons: HTMLButtonElement[] = [];
   const officialRows: EditorBlockMenuRow[] = [];
   const keydown = (event: KeyboardEvent) => {
+    if (isComposingKeyEvent(event)) return;
     if (event.key === 'Escape' || event.key === 'Tab') {
       if (event.key === 'Escape') event.preventDefault();
       event.stopPropagation();
@@ -169,7 +174,9 @@ export function openCrepeBlockCommandMenu(view: EditorView, actions = false): bo
   observer.observe(document.body, { childList: true, subtree: true, characterData: true });
   provider.onShow = () => {
     menu.hidden = false;
-    buttons[0]?.focus({ preventScroll: true });
+    if (!isCoarsePointer()) {
+      buttons[0]?.focus({ preventScroll: true });
+    }
   };
   provider.onHide = dismiss;
   openMenus.set(view, dismiss);

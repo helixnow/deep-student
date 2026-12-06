@@ -41,7 +41,7 @@ describe('windowed markdown source contracts', () => {
       read('src/components/crepe/crepeApiBuilder.ts'),
     ].join('\n');
 
-    expect(source).toContain('const normalizedInput = normalizeSingleLineDisplayMath(markdown);');
+    expect(source).toMatch(/const normalizedInput = normalizeSingleLineDisplayMath\((?:markdown|sanitizedInput)\);/);
     expect(source).toContain('replaceAll(normalizedInput)');
   });
 

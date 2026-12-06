@@ -9,12 +9,19 @@
  * 渲染层（@xyflow/react）经 React.lazy 懒加载，不进启动 chunk。
  */
 
-import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CircleNotch, Graph } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { dstu, type DstuNode } from '@/dstu';
+import { DsButton } from '@/components/ui/DsButton';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { pLimit } from '@/utils/concurrency';
-import { getWikiLinkRelationships } from '@/features/notes/wikilinks';
+import { learningPropsFromMetadata } from '@/features/notes/noteLearningProps';
+import {
+  createWikiLinkIndex,
+  getWikiLinkRelationships,
+  parseNoteLinks,
+} from '@/features/notes/wikilinks';
 import {
   fetchBacklinksFromBackend,
   fetchOutgoingLinksFromBackend,
@@ -26,11 +33,25 @@ import {
   type LocalGraphData,
   type LocalGraphNodeDatum,
 } from './localGraph';
+import type {
+  GlobalGraphEdgeInput,
+  GlobalGraphMasteryBand,
+  GlobalGraphNodeInput,
+} from './NotesGlobalGraphCanvas';
 import './NotesLocalGraph.css';
 
 const NotesLocalGraphView = React.lazy(() => import('./NotesLocalGraphView'));
+const NotesGlobalGraphCanvas = React.lazy(() =>
+  import('./NotesGlobalGraphCanvas').then((mod) => ({ default: mod.NotesGlobalGraphCanvas })),
+);
 
 export type LocalGraphDepth = 1 | 2;
+export type GraphScopeMode = 'local' | 'global';
+
+export interface NotesGraphScopeRequest {
+  mode: GraphScopeMode;
+  requestId: number;
+}
 
 type GraphLoadState =
   | { status: 'idle' }
@@ -40,6 +61,81 @@ type GraphLoadState =
 
 const GRAPH_DEPTH_STORAGE_KEY = 'notes-local-graph:depth';
 const GRAPH_WATCH_REFRESH_DEBOUNCE_MS = 400;
+const MAX_GLOBAL_CLIENT_SCAN_NOTES = 200;
+
+function toGlobalMasteryBand(raw: unknown): GlobalGraphMasteryBand {
+  if (raw === 'mastered') return 'mastered';
+  if (raw === 'needs-review') return 'reviewing';
+  if (raw === 'learning') return 'learning';
+  return 'unlearned';
+}
+
+async function buildGlobalGraphEdges(
+  workspaceNotes: readonly DstuNode[],
+): Promise<GlobalGraphEdgeInput[]> {
+  if (workspaceNotes.length <= 1) return [];
+  const noteIds = new Set(workspaceNotes.map((node) => node.id));
+  const edges: GlobalGraphEdgeInput[] = [];
+  const edgeKeys = new Set<string>();
+  const pushEdge = (source: string, target: string, kind: 'wikilink' | 'noteref' = 'wikilink') => {
+    if (!noteIds.has(source) || !noteIds.has(target) || source === target) return;
+    const key = `${source}->${target}:${kind}`;
+    if (edgeKeys.has(key)) return;
+    edgeKeys.add(key);
+    edges.push({ id: `ge-${edges.length}`, source, target, kind });
+  };
+
+  try {
+    const firstRows = await fetchOutgoingLinksFromBackend(workspaceNotes[0]!.id);
+    for (const row of firstRows) {
+      if (row.targetId) {
+        pushEdge(workspaceNotes[0]!.id, row.targetId, row.linkType === 'noteref' ? 'noteref' : 'wikilink');
+      }
+    }
+    const limit = pLimit(12);
+    const restResults = await Promise.all(
+      workspaceNotes.slice(1).map((node) =>
+        limit(async () => ({
+          sourceId: node.id,
+          rows: await fetchOutgoingLinksFromBackend(node.id).catch(() => []),
+        })),
+      ),
+    );
+    for (const { sourceId, rows } of restResults) {
+      for (const row of rows) {
+        if (row.targetId) {
+          pushEdge(sourceId, row.targetId, row.linkType === 'noteref' ? 'noteref' : 'wikilink');
+        }
+      }
+    }
+    return edges;
+  } catch {
+    // 后端链接图不可用时降级为有界并发扫描客户端正文双链
+    const index = createWikiLinkIndex(
+      workspaceNotes.map((node) => ({ id: node.id, title: node.name })),
+    );
+    const limit = pLimit(8);
+    const scanned = await Promise.all(
+      workspaceNotes.slice(0, MAX_GLOBAL_CLIENT_SCAN_NOTES).map((node) =>
+        limit(async () => ({
+          sourceId: node.id,
+          content: await readNoteTextSafe(node.path).catch(() => ''),
+        })),
+      ),
+    );
+    for (const { sourceId, content } of scanned) {
+      if (!content) continue;
+      for (const link of parseNoteLinks(content)) {
+        const resolved = index.resolve(link.target);
+        if (resolved.noteId) {
+          const isNoteref = link.raw.startsWith('[') && !link.raw.startsWith('[[');
+          pushEdge(sourceId, resolved.noteId, isNoteref ? 'noteref' : 'wikilink');
+        }
+      }
+    }
+    return edges;
+  }
+}
 
 function readInitialDepth(): LocalGraphDepth {
   try {
@@ -215,6 +311,8 @@ export interface NotesGraphTabProps {
   /** 工作区资源列表：解析节点标题 / 点击打开时定位真实节点 */
   notes: readonly DstuNode[];
   onOpenResource: (resource: DstuNode) => void | Promise<void>;
+  /** 宿主外部请求切换到局部或全库图谱（如响应全局命令事件） */
+  requestedScope?: NotesGraphScopeRequest | null;
 }
 
 export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
@@ -222,17 +320,36 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
   activeResource,
   notes,
   onOpenResource,
+  requestedScope = null,
 }) => {
   const { t } = useTranslation('workbench');
+  const [graphScope, setGraphScope] = useState<GraphScopeMode>('local');
   const [depth, setDepth] = useState<LocalGraphDepth>(readInitialDepth);
   const [loadState, setLoadState] = useState<GraphLoadState>({ status: 'idle' });
+  const [globalEdges, setGlobalEdges] = useState<GlobalGraphEdgeInput[]>([]);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [openError, setOpenError] = useState<string | null>(null);
   const loadSequenceRef = useRef(0);
+  const globalSequenceRef = useRef(0);
+  const appliedScopeRequestIdRef = useRef<number | null>(null);
   const watchTimerRef = useRef<number | null>(null);
+  const notesRef = useRef(notes);
+  notesRef.current = notes;
+  const tRef = useRef(t);
+  tRef.current = t;
 
   const activeNote = activeResource?.type === 'note' ? activeResource : null;
   const activeNoteId = activeNote?.id ?? null;
+
+  useEffect(() => {
+    if (!requestedScope || appliedScopeRequestIdRef.current === requestedScope.requestId) return;
+    appliedScopeRequestIdRef.current = requestedScope.requestId;
+    setGraphScope(requestedScope.mode);
+  }, [requestedScope]);
+
+  const switchToGlobalGraph = useCallback(() => {
+    setGraphScope('global');
+  }, []);
 
   const changeDepth = useCallback((next: LocalGraphDepth) => {
     setDepth(next);
@@ -243,9 +360,17 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
     setRefreshVersion((value) => value + 1);
   }, []);
 
-  // 图谱可见期间监听笔记更新：保存/改名后延迟刷新（防抖合并连续保存）
+  const scheduleWatchRefresh = useCallback(() => {
+    if (watchTimerRef.current !== null) window.clearTimeout(watchTimerRef.current);
+    watchTimerRef.current = window.setTimeout(() => {
+      watchTimerRef.current = null;
+      setRefreshVersion((value) => value + 1);
+    }, GRAPH_WATCH_REFRESH_DEBOUNCE_MS);
+  }, []);
+
+  // 图谱可见期间监听笔记更新：保存/改名/幽灵节点创建后延迟刷新（防抖合并连续保存）
   useEffect(() => {
-    if (!open || !activeNoteId) return undefined;
+    if (!open || (!activeNoteId && graphScope === 'local')) return undefined;
     const unwatch = dstu.watch('*', (event) => {
       if (event.type === 'deleted' || event.type === 'purged') {
         const deletedId = event.node?.id ?? event.path.replace(/^\/(?:_trash\/)?/, '');
@@ -256,11 +381,7 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
         return;
       }
       if (event.type !== 'updated' || event.node?.type !== 'note') return;
-      if (watchTimerRef.current !== null) window.clearTimeout(watchTimerRef.current);
-      watchTimerRef.current = window.setTimeout(() => {
-        watchTimerRef.current = null;
-        setRefreshVersion((value) => value + 1);
-      }, GRAPH_WATCH_REFRESH_DEBOUNCE_MS);
+      scheduleWatchRefresh();
     });
     return () => {
       unwatch();
@@ -269,12 +390,63 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
         watchTimerRef.current = null;
       }
     };
-  }, [activeNoteId, open]);
+  }, [activeNoteId, graphScope, open, scheduleWatchRefresh]);
+
+  useEventRegistry(
+    open
+      ? [
+        ...(activeNoteId || graphScope === 'global'
+          ? [{ target: 'window' as const, type: 'notes:created', listener: scheduleWatchRefresh }]
+          : []),
+        { target: 'window' as const, type: 'notes:open-global-graph', listener: switchToGlobalGraph },
+      ]
+      : [],
+    [activeNoteId, graphScope, open, scheduleWatchRefresh, switchToGlobalGraph],
+  );
+
+  const globalNodes = useMemo<GlobalGraphNodeInput[]>(() => {
+    if (!open || graphScope !== 'global') return [];
+    return notes
+      .filter((node) => node.type === 'note' && !node.path.startsWith('/_trash'))
+      .map((node) => {
+        const props = learningPropsFromMetadata(node.metadata);
+        const courseName = typeof props.course === 'string' && props.course.trim()
+          ? props.course.trim()
+          : undefined;
+        return {
+          id: node.id,
+          title: node.name,
+          exists: true,
+          courseId: courseName,
+          courseName,
+          masteryBand: toGlobalMasteryBand(props.mastery),
+          updatedAt: node.updatedAt,
+        };
+      });
+  }, [graphScope, notes, open]);
+
+  useEffect(() => {
+    if (!open || graphScope !== 'global') return undefined;
+    const seq = ++globalSequenceRef.current;
+    let disposed = false;
+    const workspaceNotes = notesRef.current.filter(
+      (node) => node.type === 'note' && !node.path.startsWith('/_trash'),
+    );
+    void buildGlobalGraphEdges(workspaceNotes).then((edges) => {
+      if (disposed || seq !== globalSequenceRef.current) return;
+      setGlobalEdges(edges);
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [graphScope, notes.length, open, refreshVersion]);
 
   useEffect(() => {
     const sequence = ++loadSequenceRef.current;
-    if (!open || !activeNote) {
-      setLoadState({ status: 'idle' });
+    if (!open || graphScope !== 'local' || !activeNote) {
+      if (graphScope === 'local') {
+        setLoadState({ status: 'idle' });
+      }
       setOpenError(null);
       return undefined;
     }
@@ -305,7 +477,7 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
         if (!isCurrent()) return;
         if (!data) {
           source = 'client';
-          data = await buildClientFallbackGraph(activeNote, notes, depth);
+          data = await buildClientFallbackGraph(activeNote, notesRef.current, depth);
         }
         if (!isCurrent()) return;
         setLoadState({ status: 'ready', data, source });
@@ -315,7 +487,7 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
           status: 'error',
           message: getErrorMessage(
             error,
-            t('notesWorkspace.graph.loadFailed', { defaultValue: '无法加载局部图谱。' }),
+            tRef.current('notesWorkspace.graph.loadFailed', { defaultValue: '无法加载局部图谱。' }),
           ),
         });
       }
@@ -324,14 +496,17 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
     return () => {
       disposed = true;
     };
-    // activeNote 对象在纯内容保存时不会被替换，依赖其 id 而非引用
+    // activeNote 对象在纯内容保存时不会被替换，且严禁将 5k 规模 notes 数组放入依赖以免无关变动引发重拉
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeNoteId, activeNote?.name, depth, notes, open, refreshVersion, t]);
+  }, [activeNoteId, activeNote?.name, depth, graphScope, open, refreshVersion]);
 
-  const openGraphNode = useCallback(async (graphNode: LocalGraphNodeDatum) => {
-    if (graphNode.id === activeNoteId) return;
+  const openGraphNode = useCallback(async (
+    graphNode: Pick<LocalGraphNodeDatum, 'id' | 'title'>,
+    allowActive = false,
+  ) => {
+    if (!allowActive && graphNode.id === activeNoteId) return;
     setOpenError(null);
-    const known = notes.find((node) => node.type === 'note' && node.id === graphNode.id);
+    const known = notesRef.current.find((node) => node.type === 'note' && node.id === graphNode.id);
     const resource: DstuNode = known ?? {
       id: graphNode.id,
       sourceId: graphNode.id,
@@ -346,62 +521,89 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
     } catch (error) {
       setOpenError(getErrorMessage(
         error,
-        t('notesWorkspace.backlinks.openFailed'),
+        tRef.current('notesWorkspace.backlinks.openFailed'),
       ));
     }
-  }, [activeNoteId, notes, onOpenResource, t]);
+  }, [activeNoteId, onOpenResource]);
 
   if (!open) return null;
-
-  if (!activeNote) {
-    return (
-      <div className="notes-backlinks-panel-message">
-        <Graph size={22} aria-hidden="true" />
-        {t('notesWorkspace.graph.noActiveNote', { defaultValue: '选择一篇笔记以查看图谱。' })}
-      </div>
-    );
-  }
 
   const isEmptyGraph = loadState.status === 'ready'
     && loadState.data.nodes.length <= 1
     && loadState.data.edges.length === 0;
 
   // 纯双链图不出图例；只有真的存在引用链接（note://）时才需要区分两类边
-  const hasNoterefEdges = loadState.status === 'ready'
+  const hasNoterefEdges = graphScope === 'local'
+    && loadState.status === 'ready'
     && loadState.data.edges.some((edge) => edge.kind === 'noteref');
-  const hasDirectedCycle = loadState.status === 'ready'
+  const hasDirectedCycle = graphScope === 'local'
+    && loadState.status === 'ready'
     && !isEmptyGraph
     && Boolean(loadState.data.hasCycle);
 
-  const hasCanvasGraph = loadState.status === 'ready' && !isEmptyGraph;
+  const hasLocalCanvas = graphScope === 'local' && Boolean(activeNote) && loadState.status === 'ready' && !isEmptyGraph;
+  const hasGlobalCanvas = graphScope === 'global' && globalNodes.length > 0;
+  const hasCanvasGraph = hasLocalCanvas || hasGlobalCanvas;
   const graphDensity =
-    hasCanvasGraph && loadState.data.nodes.length <= 4 ? 'compact' : 'regular';
+    hasLocalCanvas && loadState.status === 'ready' && loadState.data.nodes.length <= 4
+      ? 'compact'
+      : 'regular';
 
   return (
-    <div className="notes-graph-tab" data-notes-graph-tab>
+    <div className="notes-graph-tab" data-notes-graph-tab data-graph-scope={graphScope}>
       <div className="notes-graph-toolbar">
         <div
           className="notes-graph-depth"
           role="group"
-          aria-label={t('notesWorkspace.graph.depthLabel', { defaultValue: '图谱深度' })}
+          aria-label={t('notesWorkspace.graph.scopeLabel', { defaultValue: '图谱范围' })}
         >
-          <button
-            type="button"
-            data-active={depth === 1 ? 'true' : undefined}
-            aria-pressed={depth === 1}
-            onClick={() => changeDepth(1)}
+          <DsButton
+            variant="ghost"
+            size="sm"
+            data-testid="notes-graph-scope-local"
+            data-active={graphScope === 'local' ? 'true' : undefined}
+            aria-pressed={graphScope === 'local'}
+            onClick={() => setGraphScope('local')}
           >
-            {t('notesWorkspace.graph.depth1', { defaultValue: '1 度' })}
-          </button>
-          <button
-            type="button"
-            data-active={depth === 2 ? 'true' : undefined}
-            aria-pressed={depth === 2}
-            onClick={() => changeDepth(2)}
+            {t('notesWorkspace.graph.scopeLocal', { defaultValue: '局部图谱' })}
+          </DsButton>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            data-testid="notes-graph-scope-global"
+            data-active={graphScope === 'global' ? 'true' : undefined}
+            aria-pressed={graphScope === 'global'}
+            onClick={() => setGraphScope('global')}
           >
-            {t('notesWorkspace.graph.depth2', { defaultValue: '2 度' })}
-          </button>
+            {t('notesWorkspace.graph.scopeGlobal', { defaultValue: '全库图谱' })}
+          </DsButton>
         </div>
+        {graphScope === 'local' && activeNote && (
+          <div
+            className="notes-graph-depth"
+            role="group"
+            aria-label={t('notesWorkspace.graph.depthLabel', { defaultValue: '图谱深度' })}
+          >
+            <DsButton
+              variant="ghost"
+              size="sm"
+              data-active={depth === 1 ? 'true' : undefined}
+              aria-pressed={depth === 1}
+              onClick={() => changeDepth(1)}
+            >
+              {t('notesWorkspace.graph.depth1', { defaultValue: '1 度' })}
+            </DsButton>
+            <DsButton
+              variant="ghost"
+              size="sm"
+              data-active={depth === 2 ? 'true' : undefined}
+              aria-pressed={depth === 2}
+              onClick={() => changeDepth(2)}
+            >
+              {t('notesWorkspace.graph.depth2', { defaultValue: '2 度' })}
+            </DsButton>
+          </div>
+        )}
         {hasDirectedCycle && (
           <span
             className="notes-graph-cycle-badge"
@@ -435,7 +637,37 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
         data-state={hasCanvasGraph ? 'canvas' : 'message'}
         data-density={hasCanvasGraph ? graphDensity : undefined}
       >
-        {loadState.status === 'loading' || loadState.status === 'idle' ? (
+        {graphScope === 'global' ? (
+          globalNodes.length === 0 ? (
+            <div className="notes-backlinks-panel-message">
+              <Graph size={22} aria-hidden="true" />
+              {t('notesWorkspace.graph.globalEmpty', { defaultValue: '当前知识库还没有笔记节点。' })}
+            </div>
+          ) : (
+            <Suspense
+              fallback={(
+                <div className="notes-graph-lazy-loading" aria-hidden="true">
+                  <i /><i /><i />
+                </div>
+              )}
+            >
+              <NotesGlobalGraphCanvas
+                nodes={globalNodes}
+                edges={globalEdges}
+                activeNoteId={activeNoteId}
+                onOpenNode={(node) => void openGraphNode({ id: node.id, title: node.title }, true)}
+                ariaLabel={t('notesWorkspace.graph.globalCanvasAria', {
+                  defaultValue: '全库知识图谱',
+                })}
+              />
+            </Suspense>
+          )
+        ) : !activeNote ? (
+          <div className="notes-backlinks-panel-message">
+            <Graph size={22} aria-hidden="true" />
+            {t('notesWorkspace.graph.noActiveNote', { defaultValue: '选择一篇笔记以查看图谱。' })}
+          </div>
+        ) : loadState.status === 'loading' || loadState.status === 'idle' ? (
           <div className="notes-backlinks-panel-message" role="status">
             <CircleNotch className="notes-backlinks-panel-spinner" size={16} aria-hidden="true" />
             {t('notesWorkspace.graph.loading', { defaultValue: '正在构建图谱…' })}
@@ -443,9 +675,9 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
         ) : loadState.status === 'error' ? (
           <div className="notes-backlinks-panel-message notes-backlinks-panel-message-error" role="alert">
             <span>{loadState.message}</span>
-            <button type="button" onClick={refresh}>
+            <DsButton variant="ghost" size="sm" onClick={refresh}>
               {t('notesWorkspace.backlinks.retry')}
-            </button>
+            </DsButton>
           </div>
         ) : isEmptyGraph ? (
           <div className="notes-backlinks-panel-message">
@@ -472,17 +704,20 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
         )}
       </div>
 
-      {loadState.status === 'ready' && (loadState.data.truncated || loadState.source === 'client') && (
-        <p className="notes-graph-hint" role="status">
-          {loadState.source === 'client'
-            ? t('notesWorkspace.graph.clientFallback', {
-              defaultValue: '图谱服务不可用，仅显示当前笔记的出链。',
-            })
-            : t('notesWorkspace.graph.truncated', {
-              defaultValue: '连接较多，仅显示部分节点。',
-            })}
-        </p>
-      )}
+      {graphScope === 'local'
+        && activeNote
+        && loadState.status === 'ready'
+        && (loadState.data.truncated || loadState.source === 'client') && (
+          <p className="notes-graph-hint" role="status">
+            {loadState.source === 'client'
+              ? t('notesWorkspace.graph.clientFallback', {
+                defaultValue: '图谱服务不可用，仅显示当前笔记的出链。',
+              })
+              : t('notesWorkspace.graph.truncated', {
+                defaultValue: '连接较多，仅显示部分节点。',
+              })}
+          </p>
+        )}
       {openError && <p className="notes-backlinks-panel-open-error" role="alert">{openError}</p>}
     </div>
   );

@@ -7,6 +7,7 @@
 
 import type { Crepe } from '@milkdown/crepe';
 import type { SlotEntry } from '@/ui-kernel/slots';
+import { addTypedEventListener } from '@/events';
 import {
   editorContributions,
   editorEntriesForPurpose,
@@ -17,11 +18,12 @@ import {
 } from '@/ui-plugins/official/editor/editorSlots';
 
 // 插件导入
-import { editorStateOptionsCtx, inputRulesCtx } from '@milkdown/kit/core';
+import { defaultValueCtx, editorStateOptionsCtx, inputRulesCtx, parserCtx, prosePluginsCtx } from '@milkdown/kit/core';
 import * as automdPlugin from '@milkdown/plugin-automd';
 import type { InlineSyncConfig, ShouldSyncNode } from '@milkdown/plugin-automd';
 import type { Node as ProseNode } from '@milkdown/prose/model';
-import { NodeSelection } from '@milkdown/prose/state';
+import { NodeSelection, Plugin, type PluginView } from '@milkdown/prose/state';
+import type { EditorView as ProseEditorView } from '@milkdown/prose/view';
 import { patchCrepeLatexInputRules } from './latexInputRules';
 import { searchHighlightPlugin } from './searchHighlight';
 import { agentHighlightPlugin } from './agentHighlight';
@@ -38,6 +40,8 @@ import { pdfRefPlugin } from './pdfRef';
 import { mediaRefPlugin } from './mediaRef';
 import { internalLinkSchema } from './internalLinkSchemes';
 import { defaultWikilinkGetNotes } from './wikilink/defaultGetNotes';
+import { loadNoteContent } from './wikilink/noteContent';
+import { normalizeResolve, type WikilinkNoteCandidate } from './wikilink/types';
 import { blockIdentityPlugin } from './blockIdentity';
 import { blockSelectionPlugin } from './blockSelection';
 import { typedPlaceholderPlugin } from './typedPlaceholder';
@@ -45,34 +49,64 @@ import { listItemHasCheckedPlugin } from './listItemHasChecked';
 import { columnsPlugin } from './columns';
 import { inlineCardsPlugin } from './inlineCards';
 import { highlightPlugin } from './highlight';
+import {
+  clearTransclusionCache,
+  createTransclusionPlugin,
+  createTransclusionProsePlugin,
+  extractTransclusionExcerpt,
+  transclusionPluginKey,
+  type TransclusionPluginOptions,
+  type TransclusionQuery,
+  type TransclusionResolvedEmbed,
+} from './transclusion';
+import {
+  attachMathLivePreviewHost,
+  createMathLivePreviewPlugin,
+  createMathLivePreviewProsePlugin,
+  MATH_LIVE_PREVIEW_PLUGIN_KEY,
+  type MathLivePreviewOptions,
+} from './mathLivePreview';
+import {
+  attachTableEnhancementsHost,
+  createTableEnhancementsPlugin,
+  createTableEnhancementsProsePlugin,
+  escapeTableMathLatex,
+  escapeUnescapedPipesInTableMath,
+  TABLE_ENHANCEMENTS_PLUGIN_KEY,
+  type TableEnhancementsOptions,
+} from './tableEnhancements';
 import { canonicalDocumentPlugin } from '../canonicalDocument';
 import { crepeExecuteCommand, crepeCommandBindingsPlugin } from '../commandRegistry';
 import { installMilkdownCtxCompat } from '../milkdownCtxCompat';
 import type { CrepePluginsOptions } from './options';
-
-// Prism 核心必须先导入，组件依赖全局 Prism 对象
-import 'prismjs';
-
-// Prism 语言支持（按需导入）
-import 'prismjs/components/prism-typescript';
-import 'prismjs/components/prism-javascript';
-import 'prismjs/components/prism-jsx';
-import 'prismjs/components/prism-tsx';
-import 'prismjs/components/prism-css';
-import 'prismjs/components/prism-python';
-import 'prismjs/components/prism-java';
-import 'prismjs/components/prism-c';
-import 'prismjs/components/prism-cpp';
-import 'prismjs/components/prism-csharp';
-import 'prismjs/components/prism-go';
-import 'prismjs/components/prism-rust';
-import 'prismjs/components/prism-sql';
-import 'prismjs/components/prism-bash';
-import 'prismjs/components/prism-json';
-import 'prismjs/components/prism-yaml';
-import 'prismjs/components/prism-markdown';
+import './transclusion/transclusion.css';
+import './mathLivePreview/mathLivePreview.css';
+import './tableEnhancements/tableEnhancements.css';
 
 export type { CrepePluginsOptions } from './options';
+export {
+  attachMathLivePreviewHost,
+  attachTableEnhancementsHost,
+  clearTransclusionCache,
+  createMathLivePreviewPlugin,
+  createMathLivePreviewProsePlugin,
+  createTableEnhancementsPlugin,
+  createTableEnhancementsProsePlugin,
+  createTransclusionPlugin,
+  createTransclusionProsePlugin,
+  escapeTableMathLatex,
+  escapeUnescapedPipesInTableMath,
+  MATH_LIVE_PREVIEW_PLUGIN_KEY,
+  TABLE_ENHANCEMENTS_PLUGIN_KEY,
+  transclusionPluginKey,
+};
+export type {
+  MathLivePreviewOptions,
+  TableEnhancementsOptions,
+  TransclusionPluginOptions,
+  TransclusionQuery,
+  TransclusionResolvedEmbed,
+};
 
 type ExtensionFactory = EditorExtensionContribution['create'];
 
@@ -248,7 +282,8 @@ export function createSafeAutomdShouldSyncNode(prevCfg: InlineSyncConfig): Shoul
       prevNode.textContent.includes('$') ||
       nextNode.textContent.includes('$') ||
       text.includes('[[') ||
-      prevNode.textContent.includes('[[')
+      prevNode.textContent.includes('[[') ||
+      nextNode.textContent.includes('[[')
     ) {
       return false;
     }
@@ -278,6 +313,7 @@ export const applyCrepePlugins = (
   entries: readonly SlotEntry<EditorExtensionContribution>[] = officialEditorExtensionEntries,
   onError: EditorContributionError = ignoreErrors,
   purpose: EditorPurpose = 'editor',
+  wave2Host?: Wave2CrepeEnhancementsOptions & { onCleanupReady?: (cleanup: () => void) => void },
 ): void => {
   // RUST-FIX(RF-W18-diff-extension-purpose): omitted purposes means ['editor'].
   const groups = resolveEditorExtensionGroups(
@@ -319,7 +355,525 @@ export const applyCrepePlugins = (
       }
     });
   }
+  if (wave2Host) {
+    const cleanup = applyWave2CrepeEnhancements(crepe, {
+      ...wave2Host,
+      pluginsOptions: wave2Host.pluginsOptions ?? options,
+      purpose,
+    });
+    wave2Host.onCleanupReady?.(cleanup);
+  }
 };
+
+/**
+ * 仅对真正的 GFM 表格块（含对齐分隔行 `| --- |`）执行表格行内公式竖线转义，
+ * 严禁改动普通正文段落中的绝对值 `$|x|$` 或围栏代码块中的内容。
+ */
+const GFM_TABLE_DELIMITER_LINE_RE = /^\s*\|?(?:\s*:?-{1,}:?\s*\|)+\s*:?-{1,}:?\s*\|?\s*$/;
+
+export function sanitizeGfmTableMathPipes(markdown: string): string {
+  if (!markdown || !markdown.includes('|') || !markdown.includes('$')) {
+    return markdown;
+  }
+
+  const lineEnding = markdown.includes('\r\n') ? '\r\n' : '\n';
+  const lines = markdown.split(/\r?\n/);
+  const inCodeFence = new Array<boolean>(lines.length).fill(false);
+  let activeFence: string | null = null;
+  let hasTableDelimiter = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      if (!activeFence) {
+        activeFence = marker[0]!.repeat(marker.length);
+      } else if (line.trimStart().startsWith(activeFence)) {
+        activeFence = null;
+      }
+      inCodeFence[i] = true;
+      continue;
+    }
+    if (activeFence) {
+      inCodeFence[i] = true;
+      continue;
+    }
+    if (GFM_TABLE_DELIMITER_LINE_RE.test(line)) {
+      hasTableDelimiter = true;
+    }
+  }
+
+  if (!hasTableDelimiter) {
+    return markdown;
+  }
+
+  const isTableCandidateLine = (idx: number): boolean => {
+    if (idx < 0 || idx >= lines.length || inCodeFence[idx]) return false;
+    const trimmed = lines[idx]!.trim();
+    return trimmed.length > 0 && trimmed.includes('|');
+  };
+
+  let changed = false;
+  let cursor = 0;
+  const outputLines = [...lines];
+
+  while (cursor < lines.length) {
+    if (!isTableCandidateLine(cursor)) {
+      cursor += 1;
+      continue;
+    }
+    let end = cursor;
+    let blockHasDelimiter = false;
+    while (end < lines.length && isTableCandidateLine(end)) {
+      if (GFM_TABLE_DELIMITER_LINE_RE.test(lines[end]!)) {
+        blockHasDelimiter = true;
+      }
+      end += 1;
+    }
+    // GFM 表格至少包含表头行 + 分隔行（分隔行不能是块的第 0 行）
+    if (blockHasDelimiter && end - cursor >= 2 && !GFM_TABLE_DELIMITER_LINE_RE.test(lines[cursor]!)) {
+      const blockText = lines.slice(cursor, end).join(lineEnding);
+      const sanitizedBlock = escapeUnescapedPipesInTableMath(blockText);
+      if (sanitizedBlock !== blockText) {
+        changed = true;
+        const replaced = sanitizedBlock.split(/\r?\n/);
+        for (let k = 0; k < replaced.length && cursor + k < end; k += 1) {
+          outputLines[cursor + k] = replaced[k]!;
+        }
+      }
+    }
+    cursor = end;
+  }
+
+  return changed ? outputLines.join(lineEnding) : markdown;
+}
+
+export interface Wave2CrepeEnhancementsOptions {
+  /** 当前笔记 ID（或惰性读取函数），用于透视嵌入自循环守卫与表格列宽缓存命名空间 */
+  noteId?: string | (() => string | null | undefined);
+  /** 当前笔记标题（或惰性读取函数），用于标题级自循环守卫 */
+  noteTitle?: string | (() => string | null | undefined);
+  /** 编辑器宿主根容器读取函数，供行内公式实时预览挂载局部 DOM 观察器 */
+  resolveHostRoot?: (view: ProseEditorView) => HTMLElement | null | undefined;
+  /** 当前实例插件配置（自动复用 wikilink 的 getNotes / resolve 回调） */
+  pluginsOptions?: CrepePluginsOptions;
+  /** 透视嵌入插件开关或覆盖配置（默认在 wikilink !== false 时自动启用） */
+  transclusion?: boolean | TransclusionPluginOptions;
+  /** 行内公式实时预览与 IME 守卫开关或覆盖配置（默认启用） */
+  mathLivePreview?: boolean | MathLivePreviewOptions;
+  /** GFM 表格列宽拖拽、公式竖线转义与空表防崩插件开关或覆盖配置（默认启用） */
+  tableEnhancements?: boolean | TableEnhancementsOptions;
+  /** 实例用途：仅在 'editor' 模式下挂载交互增强，'diff' 审阅投影保持纯净 */
+  purpose?: EditorPurpose;
+}
+
+type ExtendedCandidate = WikilinkNoteCandidate & {
+  path?: string;
+  aliases?: readonly string[];
+};
+
+function stripCandidateMdExt(value: string): string {
+  return value.replace(/\.(?:md|markdown)$/i, '').trim();
+}
+
+function normalizeCandidateSlashes(value: string): string {
+  return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
+}
+
+function matchCandidateForTransclusion(
+  candidates: readonly WikilinkNoteCandidate[],
+  rawTarget: string,
+  preferredId?: string | null,
+): WikilinkNoteCandidate | null {
+  if (preferredId) {
+    const byId = candidates.find((c) => c.id === preferredId);
+    if (byId) return byId;
+  }
+
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return null;
+  const bare = stripCandidateMdExt(trimmed);
+  const normLower = bare.toLocaleLowerCase();
+
+  const exact = candidates.find(
+    (c) =>
+      c.id === trimmed ||
+      c.id === bare ||
+      c.title.trim().toLocaleLowerCase() === normLower ||
+      stripCandidateMdExt(c.title).toLocaleLowerCase() === normLower,
+  );
+  if (exact) return exact;
+
+  const byAlias = candidates.find((c) => {
+    const aliases = (c as ExtendedCandidate).aliases;
+    return Array.isArray(aliases) && aliases.some((alias) => alias.trim().toLocaleLowerCase() === normLower);
+  });
+  if (byAlias) return byAlias;
+
+  if (trimmed.includes('/') || trimmed.includes('\\')) {
+    const normPath = normalizeCandidateSlashes(bare);
+    const slashIdx = normPath.lastIndexOf('/');
+    const targetFolder = slashIdx > 0 ? normPath.slice(0, slashIdx).toLocaleLowerCase() : '';
+    const leafLower = (slashIdx >= 0 ? normPath.slice(slashIdx + 1) : normPath).trim().toLocaleLowerCase();
+
+    const byPath = candidates.find((c) => {
+      const candidatePath = (c as ExtendedCandidate).path;
+      if (candidatePath && normalizeCandidateSlashes(stripCandidateMdExt(candidatePath)).toLocaleLowerCase() === normPath.toLocaleLowerCase()) {
+        return true;
+      }
+      if (!leafLower) return false;
+      const folderRaw = candidatePath ? normalizeCandidateSlashes(candidatePath) : '';
+      const fIdx = folderRaw.lastIndexOf('/');
+      const entryFolder = fIdx > 0 ? folderRaw.slice(0, fIdx).toLocaleLowerCase() : '';
+      const folderMatches = !targetFolder || entryFolder === targetFolder || entryFolder.endsWith(`/${targetFolder}`);
+      if (!folderMatches) return false;
+      return c.id.toLocaleLowerCase() === leafLower || stripCandidateMdExt(c.title).toLocaleLowerCase() === leafLower;
+    });
+    if (byPath) return byPath;
+  }
+
+  return null;
+}
+
+function buildLayerSafeTransclusionOptions(
+  config: Wave2CrepeEnhancementsOptions,
+): TransclusionPluginOptions | null {
+  const runtimeExtras = config.pluginsOptions as
+    | (CrepePluginsOptions & { transclusion?: boolean | TransclusionPluginOptions })
+    | undefined;
+  const explicitTransclusion = config.transclusion ?? runtimeExtras?.transclusion;
+  if (explicitTransclusion === false) return null;
+  if (explicitTransclusion === undefined && config.pluginsOptions?.wikilink === false) {
+    return null;
+  }
+
+  const overrides: TransclusionPluginOptions =
+    typeof explicitTransclusion === 'object' && explicitTransclusion ? explicitTransclusion : {};
+
+  const wikilinkCfg: WikilinkPluginConfig =
+    typeof config.pluginsOptions?.wikilink === 'object' && config.pluginsOptions.wikilink
+      ? config.pluginsOptions.wikilink
+      : {};
+
+  const customResolver = overrides.resolveNoteEmbed;
+  let inflightFallbackNotes: Promise<readonly WikilinkNoteCandidate[]> | null = null;
+
+  const readFallbackNotesCoalesced = (): Promise<readonly WikilinkNoteCandidate[]> => {
+    if (!inflightFallbackNotes) {
+      inflightFallbackNotes = defaultWikilinkGetNotes().finally(() => {
+        inflightFallbackNotes = null;
+      });
+    }
+    return inflightFallbackNotes;
+  };
+
+  const resolveNoteEmbed = async (query: TransclusionQuery): Promise<TransclusionResolvedEmbed | null> => {
+    if (customResolver) {
+      return customResolver(query);
+    }
+
+    let resolvedId: string | null = null;
+    let resolvedTitle = query.target;
+
+    const wikilinkResolver = overrides.resolveWikilink ?? wikilinkCfg.resolve;
+    if (wikilinkResolver) {
+      try {
+        const res = normalizeResolve(wikilinkResolver, query.target);
+        if (res.resolved && res.noteId) {
+          resolvedId = res.noteId;
+        }
+      } catch {
+        // Ignore synchronous cache miss or host resolver errors; fallback below will verify DSTU notes.
+      }
+    }
+
+    const primaryGetNotes = overrides.getNotes ?? wikilinkCfg.getNotes;
+    if (primaryGetNotes) {
+      try {
+        const primaryList = await Promise.resolve(primaryGetNotes());
+        const matched = matchCandidateForTransclusion(primaryList, query.target, resolvedId);
+        if (matched) {
+          resolvedId = matched.id;
+          resolvedTitle = matched.title;
+        }
+      } catch {
+        // Ignore host candidate read errors and fall through to DSTU default list.
+      }
+    }
+
+    if (!resolvedId || resolvedTitle === query.target) {
+      try {
+        const fallbackList = await readFallbackNotesCoalesced();
+        const matched = matchCandidateForTransclusion(fallbackList, query.target, resolvedId);
+        if (matched) {
+          resolvedId = matched.id;
+          resolvedTitle = matched.title;
+        }
+      } catch {
+        // Ignore fallback candidate errors.
+      }
+    }
+
+    if (!resolvedId) return null;
+
+    if (
+      query.sourceNoteId &&
+      resolvedId === query.sourceNoteId &&
+      !query.heading &&
+      !query.blockId
+    ) {
+      console.error('[DIAG-SELF-CYCLE]', { query, resolvedId, resolvedTitle });
+      return {
+        noteId: resolvedId,
+        title: resolvedTitle,
+        excerpt: '',
+      };
+    }
+
+    const markdown = await loadNoteContent(resolvedId);
+    if (markdown === null) return null;
+
+    const extracted = extractTransclusionExcerpt(markdown, {
+      heading: query.heading,
+      blockId: query.blockId,
+      maxChars: overrides.maxPreviewChars,
+    });
+    if (!extracted) return null;
+
+    return {
+      noteId: resolvedId,
+      title: resolvedTitle,
+      excerpt: extracted.excerpt,
+      ...(query.heading ? { heading: query.heading } : {}),
+      ...(query.blockId ? { blockId: query.blockId } : {}),
+      truncated: extracted.truncated,
+    };
+  };
+
+  return {
+    ...overrides,
+    currentNoteId: overrides.currentNoteId ?? config.noteId,
+    currentNoteTitle: overrides.currentNoteTitle ?? config.noteTitle,
+    resolveNoteEmbed,
+  };
+}
+
+function wrapPluginWithManagedCleanup(
+  plugin: Plugin,
+  cleanups: Set<() => void>,
+  extraMount?: (view: ProseEditorView) => (() => void) | undefined,
+): Plugin {
+  const baseViewFactory = plugin.spec.view;
+  plugin.spec.view = (editorView: ProseEditorView): PluginView => {
+    const innerView = baseViewFactory ? baseViewFactory(editorView) : {};
+    const extraCleanup = extraMount ? extraMount(editorView) : undefined;
+    let disposed = false;
+
+    const runDestroy = () => {
+      if (disposed) return;
+      disposed = true;
+      cleanups.delete(runDestroy);
+      try {
+        if (typeof extraCleanup === 'function') {
+          extraCleanup();
+        }
+      } catch {
+        // Ignore teardown errors during unmount.
+      }
+      try {
+        innerView.destroy?.();
+      } catch {
+        // Ignore teardown errors during unmount.
+      }
+    };
+
+    cleanups.add(runDestroy);
+
+    return {
+      update(view, prevState) {
+        if (!disposed) {
+          innerView.update?.(view, prevState);
+        }
+      },
+      destroy() {
+        runDestroy();
+      },
+    };
+  };
+  return plugin;
+}
+
+/**
+ * 将第二波三大核心增强插件（`transclusion` 原位透视嵌入、`mathLivePreview` 行内公式实时预览与 IME 守卫、
+ * `tableEnhancements` GFM 表格列宽拖拽 / 竖线转义保护 / 空表防崩）挂载到 Crepe 实例，并返回同步幂等清理句柄。
+ *
+ * 设计要点：
+ * - 通过 `editorStateOptionsCtx` 在 `MILKDOWN_STATE_TRACKER` / `baseKeymap` 之前注入 ProseMirror 插件，
+ *   保持 `editor.extensions` 官方 23 槽位计数契约不变，且确保表格安全删除快捷键优先于默认 `baseKeymap`；
+ * - 同步包装 `defaultValueCtx` 与 `parserCtx`，使初始化与 `setMarkdown` / `normalizeMarkdown` 读入含 `$P(A | B)$`
+ *   的 GFM 表格时均在 Remark 切分单元格前无损转义为 `\vert`；
+ * - 所有 `MutationObserver` 与捕获期监听器在组件卸载或 `crepe.destroy()` 时同步幂等释放，零残留泄漏。
+ */
+export function applyWave2CrepeEnhancements(
+  crepe: Crepe,
+  config: Wave2CrepeEnhancementsOptions = {},
+): () => void {
+  const purpose = config.purpose ?? 'editor';
+  if (purpose !== 'editor' || typeof crepe.editor?.config !== 'function') {
+    return () => {};
+  }
+
+  const activeViewCleanups = new Set<() => void>();
+  const runtimeExtras = config.pluginsOptions as
+    | (CrepePluginsOptions & {
+        mathLivePreview?: boolean | MathLivePreviewOptions;
+        tableEnhancements?: boolean | TableEnhancementsOptions;
+      })
+    | undefined;
+
+  const mathCfgRaw = config.mathLivePreview ?? runtimeExtras?.mathLivePreview;
+  const tableCfgRaw = config.tableEnhancements ?? runtimeExtras?.tableEnhancements;
+  const protectTableMathPipes =
+    tableCfgRaw === false
+      ? false
+      : (typeof tableCfgRaw === 'object' && tableCfgRaw ? (tableCfgRaw.protectMathPipesInCells ?? true) : true);
+
+  const transclusionOpts = buildLayerSafeTransclusionOptions(config);
+  const readScopeId = (): string | undefined => {
+    const raw = typeof config.noteId === 'function' ? config.noteId() : config.noteId;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+  };
+
+  crepe.editor.config((ctx) => {
+    if (typeof ctx.isInjected !== 'function') return;
+
+    if (protectTableMathPipes && ctx.isInjected(defaultValueCtx)) {
+      ctx.update(defaultValueCtx, (prevDefault) =>
+        typeof prevDefault === 'string' ? sanitizeGfmTableMathPipes(prevDefault) : prevDefault,
+      );
+    }
+
+    if (!ctx.isInjected(editorStateOptionsCtx)) return;
+
+    ctx.update(editorStateOptionsCtx, (prevStateOpts) => (stateOptions) => {
+      const resolved = prevStateOpts(stateOptions);
+
+      if (protectTableMathPipes && ctx.isInjected(parserCtx)) {
+        ctx.update(parserCtx, (baseParser) => {
+          const flagged = baseParser as ((md: string) => ProseNode) & { __dsTablePipeProtected?: boolean };
+          if (flagged.__dsTablePipeProtected) return baseParser;
+          const wrappedParser = ((markdown: string) =>
+            baseParser(typeof markdown === 'string' ? sanitizeGfmTableMathPipes(markdown) : markdown)) as typeof flagged;
+          wrappedParser.__dsTablePipeProtected = true;
+          return wrappedParser;
+        });
+      }
+
+      const existingPlugins = resolved.plugins ?? [];
+      const existingKeys = new Set(
+        existingPlugins.map((p) => (p as unknown as { key?: string }).key).filter(Boolean),
+      );
+      const wave2Plugins: Plugin[] = [];
+
+      if (transclusionOpts) {
+        const transclusionProse = wrapPluginWithManagedCleanup(
+          createTransclusionProsePlugin(transclusionOpts),
+          activeViewCleanups,
+          (editorView) => {
+            if (typeof window === 'undefined') return undefined;
+            return addTypedEventListener('notes:wikilink-index-updated', () => {
+              if (editorView.isDestroyed || editorView.composing) return;
+              clearTransclusionCache();
+              const tr = editorView.state.tr
+                .setMeta(transclusionPluginKey, { forceRebuild: true })
+                .setMeta('addToHistory', false);
+              editorView.dispatch(tr);
+            });
+          },
+        );
+        const keyName = (transclusionProse as unknown as { key?: string }).key;
+        if (!keyName || !existingKeys.has(keyName)) {
+          wave2Plugins.push(transclusionProse);
+        }
+      }
+
+      if (mathCfgRaw !== false) {
+        const mathOverrides: MathLivePreviewOptions =
+          typeof mathCfgRaw === 'object' && mathCfgRaw ? mathCfgRaw : {};
+        const mathProse = wrapPluginWithManagedCleanup(
+          createMathLivePreviewProsePlugin({
+            ...mathOverrides,
+            resolveRoot:
+              mathOverrides.resolveRoot ??
+              ((view) =>
+                config.resolveHostRoot?.(view) ??
+                view.dom.closest<HTMLElement>('.crepe-editor-wrapper, .milkdown') ??
+                view.dom.parentElement ??
+                view.dom.ownerDocument.body),
+          }),
+          activeViewCleanups,
+        );
+        const keyName = (mathProse as unknown as { key?: string }).key;
+        if (!keyName || !existingKeys.has(keyName)) {
+          wave2Plugins.push(mathProse);
+        }
+      }
+
+      if (tableCfgRaw !== false) {
+        const tableOverrides: TableEnhancementsOptions =
+          typeof tableCfgRaw === 'object' && tableCfgRaw ? tableCfgRaw : {};
+        const tableProse = wrapPluginWithManagedCleanup(
+          createTableEnhancementsProsePlugin({
+            ...tableOverrides,
+            scopeId: tableOverrides.scopeId ?? readScopeId(),
+          }),
+          activeViewCleanups,
+        );
+        const keyName = (tableProse as unknown as { key?: string }).key;
+        if (!keyName || !existingKeys.has(keyName)) {
+          wave2Plugins.push(tableProse);
+        }
+      }
+
+      if (wave2Plugins.length === 0) {
+        return resolved;
+      }
+
+      const trackerIdx = existingPlugins.findIndex((p) =>
+        String((p as unknown as { key?: string }).key ?? '').startsWith('MILKDOWN_STATE_TRACKER'),
+      );
+      const nextPlugins =
+        trackerIdx >= 0
+          ? [
+              ...existingPlugins.slice(0, trackerIdx),
+              ...wave2Plugins,
+              ...existingPlugins.slice(trackerIdx),
+            ]
+          : [...existingPlugins, ...wave2Plugins];
+
+      if (ctx.isInjected(prosePluginsCtx)) {
+        ctx.set(prosePluginsCtx, nextPlugins);
+      }
+
+      return {
+        ...resolved,
+        plugins: nextPlugins,
+      };
+    });
+  });
+
+  return () => {
+    Array.from(activeViewCleanups).forEach((fn) => {
+      try {
+        fn();
+      } catch {
+        // Best-effort cleanup during teardown.
+      }
+    });
+    activeViewCleanups.clear();
+  };
+}
 
 /**
  * 默认插件配置

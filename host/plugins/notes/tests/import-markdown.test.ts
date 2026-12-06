@@ -2,9 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
+import { createSettingsStore } from '../../../platform/settings/index.ts';
+import { createStorageService } from '../../../platform/storage/service.ts';
+import paths from '../../../platform/paths/index.ts';
+import vfsRepos from '../../vfs-repos/index.ts';
+import notes from '../index.ts';
+import { importMarkdownNote } from '../repository/import.ts';
+import { configureNotesRepository, noteRepository } from '../repository/notes.ts';
 import {
   cleanupMaterializedImportFiles, decodeMarkdownBytes, deriveMarkdownNoteTitle,
-  extractFirstHeading, isGenericNoteTitle, splitLeadingHeading,
+  extractFirstHeading, isGenericNoteTitle, parseMarkdownFrontmatter, splitLeadingHeading,
 } from '../src/import-markdown.ts';
 import { setNotesLocalRuntime } from '../src/local-runtime.ts';
 import { nodeNotesLocalRuntime } from '../src/local-runtime.node.ts';
@@ -70,4 +77,113 @@ describe('cmd/notes.rs::tests', () => {
       await host.dispose();
     }
   });
+
+  it('derive_markdown_note_title_strips_notion_32_hex_suffix', () => {
+    expect(deriveMarkdownNoteTitle('/tmp/线性代数笔记 a1b2c3d4e5f678901234567890abcdef.md')).toBe('线性代数笔记');
+    expect(deriveMarkdownNoteTitle('/tmp/Eigenvalues_A1B2C3D4E5F678901234567890ABCDEF.md')).toBe('Eigenvalues');
+    expect(deriveMarkdownNoteTitle('/tmp/a1b2c3d4e5f678901234567890abcdef.md')).toBe('a1b2c3d4e5f678901234567890abcdef');
+  });
+
+  it('parse_markdown_frontmatter_extracts_tags_aliases_scalar_props_and_preserves_hr', () => {
+    const raw = [
+      '---',
+      'title: "特征值与特征向量"',
+      'tags: [考研, "数学一", 线代]',
+      'tag: 重点, 考研',
+      'aliases:',
+      '  - 特征根',
+      '  - Eigenvalue',
+      'favorite: true',
+      'folder: 数学/线性代数',
+      'course: 线性代数',
+      'study_chapter: 第四章',
+      'study_mastery: 85',
+      'reviewed: false',
+      'nested_obj:',
+      '  ignored: true',
+      '---',
+      '# 特征值与特征向量',
+      '',
+      '正文内容。',
+    ].join('\n');
+
+    const parsed = parseMarkdownFrontmatter(raw);
+    expect(parsed.hasFrontmatter).toBe(true);
+    expect(parsed.title).toBe('特征值与特征向量');
+    expect(parsed.tags).toEqual(['考研', '数学一', '线代', '重点']);
+    expect(parsed.isFavorite).toBe(true);
+    expect(parsed.folderPath).toBe('数学/线性代数');
+    expect(parsed.props).toEqual({
+      aliases: '特征根, Eigenvalue',
+      course: '线性代数',
+      study_chapter: '第四章',
+      study_mastery: 85,
+      reviewed: false,
+    });
+    expect(parsed.body).toBe('# 特征值与特征向量\n\n正文内容。');
+
+    const hrDoc = '---\n\n这是分隔线后的正文，不是 YAML。\n\n---\n结尾';
+    const hrParsed = parseMarkdownFrontmatter(hrDoc);
+    expect(hrParsed.hasFrontmatter).toBe(false);
+    expect(hrParsed.body).toBe(hrDoc);
+  });
+
+  it('import_markdown_note_persists_frontmatter_tags_props_favorite_and_strips_header', async () => {
+    const host = await createTestHost();
+    const root = fs.mkdtempSync(path.join(host.app.dataDir, 'import-md-fm-'));
+    const storage = createStorageService({ baseDir: root, dataLocalDir: root });
+    try {
+      await storage.migrations.runAll();
+      host.ctx.provide('storage', storage);
+      host.ctx.provide('settings', createSettingsStore({
+        db: () => storage.database('mistakes'),
+        secureStore: () => null,
+        isSensitiveKey: () => false,
+      }));
+      await host.install(paths, vfsRepos, notes);
+
+      const mdPath = path.join(root, '矩阵特征值 a1b2c3d4e5f678901234567890abcdef.md');
+      fs.writeFileSync(mdPath, [
+        '---',
+        'tags: [数学, 线代]',
+        'aliases:',
+        '  - 特征向量',
+        '  - Eigen',
+        'course: 线性代数',
+        'study_chapter: 第五章',
+        'study_mastery: 92',
+        'favorite: true',
+        '---',
+        '# 矩阵特征值',
+        '',
+        '设 $Ax = \\lambda x$。',
+        '',
+      ].join('\n'), 'utf8');
+
+      const db = storage.database('vfs');
+      const importedNode = importMarkdownNote(
+        db,
+        mdPath,
+        '矩阵特征值 a1b2c3d4e5f678901234567890abcdef',
+        null,
+      );
+      expect(importedNode.name).toBe('矩阵特征值');
+      const imported = noteRepository.getNote(importedNode.id, db)!;
+      expect(imported.title).toBe('矩阵特征值');
+      expect(imported.isFavorite).toBe(true);
+      expect(imported.tags).toEqual(['数学', '线代']);
+      expect(imported.props).toEqual({
+        aliases: '特征向量, Eigen',
+        course: '线性代数',
+        study_chapter: '第五章',
+        study_mastery: 92,
+      });
+      expect(noteRepository.getNoteContent(imported.id, db)).toBe('设 $Ax = \\lambda x$。\n');
+    } finally {
+      configureNotesRepository(null);
+      setNotesLocalRuntime(nodeNotesLocalRuntime);
+      await host.dispose();
+      storage.dispose();
+    }
+  }, 120000);
 });

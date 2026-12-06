@@ -246,7 +246,7 @@
   position: absolute;
   top: calc(100% + 4px);
   left: 0;
-  z-index: 30;
+  z-index: var(--z-dropdown, 1000);
   padding: 2px 7px;
   border: 1px solid hsl(var(--border));
   border-radius: var(--notes-radius-control, 6px);

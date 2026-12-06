@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Schema } from '@milkdown/prose/model';
 import { EditorState, type Transaction } from '@milkdown/prose/state';
 import type { CrepeEditorApi } from '@/components/crepe/types';
+import { BACK_PRIORITY, handleAndroidBack, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 
 import { FindReplacePanel } from '../FindReplacePanel';
 
@@ -235,5 +236,27 @@ describe('FindReplacePanel keyboard', () => {
       fireEvent.keyDown(document, { key: 'F3' });
       fireEvent.keyDown(document, { key: 'F3', shiftKey: true });
     }).not.toThrow();
+  });
+
+  it('consumes Android hardware back at overlay priority before note view back handler', () => {
+    const onClose = vi.fn();
+    const viewBack = vi.fn(() => true);
+    const unregisterView = registerBackHandler(viewBack, BACK_PRIORITY.view);
+
+    try {
+      render(<FindReplacePanel editorApi={null} onClose={onClose} />);
+      act(() => {
+        expect(handleAndroidBack()).toBe(true);
+      });
+      expect(viewBack).not.toHaveBeenCalled();
+      expect(screen.getByRole('search', { name: '查找和替换' })).toHaveAttribute('data-state', 'closing');
+
+      act(() => {
+        vi.runAllTimers();
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      unregisterView();
+    }
   });
 });

@@ -2,9 +2,11 @@
  * 移动端笔记编辑器底部工具条（自包含，由宿主注入 commands）。
  * 固定于 visualViewport 底部，键盘弹出时贴键盘上沿。
  *
- * 信息架构（对齐常见笔记编辑器 / Bear 移动端）：
- * - 一级：「+」块插入 | 撤销重做 | B/I/S | 标题 | 列表 | 缩进
- * - 「+」展开内联块插入条：图片/有序列表/引用/链接/代码块/表格/块菜单
+ * 信息架构（对标 Bear 2 / Craft / Obsidian Mobile）：
+ * - 上下文优先：划词选区浮现 5 大学习动作（高亮 / 挖空 / 问 AI / 引用到聊天 / 摘录到导图）；
+ *   光标位于表格内时浮现表格行列增删快捷按钮
+ * - 一级主行：「+」块插入 | 撤销重做 | B/I/S/行内代码/双链 `[[]]` | 标题/列表 | 缩进/块上下移动 | 工具 | 右端展开与收起键盘
+ * - 「+」展开内联块插入条：插图/拍照/待办/表格/行内公式/公式块/引用/代码块/有序列表/链接/块菜单 | 分栏与康奈尔布局（末尾独立图标）
  *
  * 键盘遮挡高度通过 :root CSS 变量共享给编辑器（正文 padding、浮层 max-height）：
  * - --mobile-toolbar-keyboard-offset：键盘占用高度（px）
@@ -14,9 +16,11 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
+import { DsButton } from '@/components/ui/DsButton';
 import { useIsKeyboardShown, useKeyboardInset } from '@/hooks/useKeyboardHeight';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { cn } from '@/utils/cn';
 import {
   Plus,
   TextIndent,
@@ -34,26 +38,56 @@ import {
   ListNumbers,
   CheckSquare,
   Image,
+  Camera,
   Quotes,
   LinkSimple,
+  BracketsSquare,
+  BracketsCurly,
+  Highlighter,
+  ChatTeardropText,
+  TreeStructure,
   FileCode,
   Table,
+  RowsPlusBottom,
+  ColumnsPlusRight,
+  TrashSimple,
   DotsThreeOutline,
   MagnifyingGlass,
   SquaresFour,
   Cards,
   ArrowCounterClockwise,
   ArrowClockwise,
+  ArrowUp,
+  ArrowDown,
   CaretUp,
   CaretDown,
+  Keyboard,
+  Columns,
+  SidebarSimple,
+  SplitHorizontal,
+  Layout,
+  Notebook,
+  Rows,
 } from '@phosphor-icons/react';
 
 import './MobileEditorToolbar.css';
+
+export type MobileEditorToolbarSelectionActions = {
+  onHighlight?: () => void;
+  onCloze?: () => void;
+  onAskAi?: () => void;
+  onQuoteToChat?: () => void;
+  onExcerptToMindmap?: () => void;
+};
 
 /** 全部命令由宿主回调注入，不直接依赖编辑器实例 */
 export type MobileEditorToolbarCommands = {
   subscribeState?: (listener: () => void) => () => void;
   canExecute?: (action: string) => boolean;
+  hasSelection?: () => boolean;
+  isInTable?: () => boolean;
+  isActionActive?: (action: string) => boolean;
+  selectionActions?: MobileEditorToolbarSelectionActions;
   insertColumns?: () => void;
   insertCornell?: () => void;
   convertColumns?: () => void;
@@ -66,16 +100,30 @@ export type MobileEditorToolbarCommands = {
   toggleStrikethrough?: () => void;
   /** 可选：行内代码切换 */
   toggleInlineCode?: () => void;
+  /** 可选：荧光笔高亮兜底命令 */
+  toggleHighlight?: () => void;
+  /** 可选：挖空制卡兜底命令 */
+  toggleCloze?: () => void;
+  /** 可选：一键插入 `[[]]` 双链并触发补全 */
+  insertWikilink?: () => void;
   insertHeading: (level: 1 | 2 | 3) => void;
   toggleBulletList: () => void;
   toggleTaskList: () => void;
   indent: () => void;
   outdent: () => void;
+  /** 可选：上移当前块 */
+  moveBlockUp?: () => void;
+  /** 可选：下移当前块 */
+  moveBlockDown?: () => void;
   /** 一步完成的图片插入（Tauri 选图 → 上传 → 插入 URL） */
   insertImage: () => void;
+  /** 可选：直调后置相机拍照插图 */
+  insertCameraImage?: () => void;
   openSlash: () => void;
   undo: () => void;
   redo: () => void;
+  /** 可选：收起软键盘 */
+  dismissKeyboard?: () => void;
   /** 内联块插入条命令（可选，未注入时按钮不渲染） */
   toggleOrderedList?: () => void;
   toggleBlockquote?: () => void;
@@ -84,6 +132,11 @@ export type MobileEditorToolbarCommands = {
   insertInlineMath?: () => void;
   insertMath?: () => void;
   insertTable?: () => void;
+  /** 可选：表格内上下文快捷操作 */
+  addTableRow?: () => void;
+  addTableColumn?: () => void;
+  deleteTableRow?: () => void;
+  deleteTableColumn?: () => void;
   /**
    * 可选：打开编辑器内查找替换面板。宿主（NotesCrepeEditor）用
    * setIsFindReplaceOpen(true) 等现有开面板机制接线；未注入时按钮不渲染。
@@ -107,6 +160,8 @@ export type MobileEditorToolbarActiveStates = {
   italic?: boolean;
   strikethrough?: boolean;
   code?: boolean;
+  highlight?: boolean;
+  cloze?: boolean;
   h1?: boolean;
   h2?: boolean;
   h3?: boolean;
@@ -125,6 +180,12 @@ export type MobileEditorToolbarProps = {
   collapsed?: boolean;
   /** 可选：行内/块格式激活态，透传为 data-active */
   activeStates?: MobileEditorToolbarActiveStates;
+  /** 可选：当前是否存在非空文本选区（未传时回退 commands.hasSelection?.()） */
+  hasSelection?: boolean;
+  /** 可选：选区 5 大核心学习动作回调（高亮/挖空未传时自动回退 commands 兜底） */
+  selectionActions?: MobileEditorToolbarSelectionActions;
+  /** 可选：当前光标是否位于表格单元格内（未传时回退 commands.isInTable?.()） */
+  inTable?: boolean;
   className?: string;
 };
 
@@ -134,6 +195,7 @@ type ToolbarItem = {
   defaultLabel: string;
   icon: React.ReactNode;
   onAction: () => void;
+  isSelectionAction?: boolean;
 };
 
 type ToolbarGroup = {
@@ -144,11 +206,20 @@ type ToolbarGroup = {
 const ICON_SIZE = 20;
 const ICON_WEIGHT = 'regular' as const;
 
+/**
+ * 独立于 useIsKeyboardShown 的最小视口高度收缩阈值（px）：
+ * 过滤 iOS 橡皮筋回弹（vv.height 不变、仅 offsetTop 正负摆动）与浏览器地址栏微幅伸缩，
+ * 同时兼容外接键盘候选栏或窄高度键盘（>= 80px）。
+ */
+const STANDALONE_VV_SHRINK_THRESHOLD = 80;
+
 const TOGGLEABLE_ACTIONS = new Set<string>([
   'bold',
   'italic',
   'strikethrough',
   'code',
+  'highlight',
+  'cloze',
   'h1',
   'h2',
   'h3',
@@ -156,14 +227,23 @@ const TOGGLEABLE_ACTIONS = new Set<string>([
   'task',
 ]);
 
+function readViewportShrink(): number {
+  if (typeof window === 'undefined' || !window.visualViewport) return 0;
+  const vv = window.visualViewport;
+  const clientHeight = typeof document !== 'undefined' ? document.documentElement?.clientHeight ?? 0 : 0;
+  const baseHeight = clientHeight > 0 ? Math.min(window.innerHeight, clientHeight) : window.innerHeight;
+  return Math.max(0, Math.round(baseHeight - vv.height));
+}
+
 function computeViewportBottomOffset(): number {
   if (typeof window === 'undefined') return 0;
   const vv = window.visualViewport;
   if (!vv) return 0;
   const clientHeight = typeof document !== 'undefined' ? document.documentElement?.clientHeight ?? 0 : 0;
   const baseHeight = clientHeight > 0 ? Math.min(window.innerHeight, clientHeight) : window.innerHeight;
-  // 布局视口底边到 visualViewport 底边的距离（键盘占用高度）
-  return Math.max(0, Math.round(baseHeight - (vv.offsetTop + vv.height)));
+  // 钳制负向 offsetTop（iOS 顶部橡皮筋越界回弹），防止非键盘态下伪造正数抬升偏移
+  const clampedOffsetTop = Math.max(0, vv.offsetTop);
+  return Math.max(0, Math.round(baseHeight - (clampedOffsetTop + vv.height)));
 }
 
 /** 阻止按压把焦点从编辑器抢走：iOS/Android 走 touch/pointer，桌面走 mouse */
@@ -176,6 +256,9 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   visible,
   collapsed = false,
   activeStates,
+  hasSelection: hasSelectionProp,
+  selectionActions: selectionActionsProp,
+  inTable: inTableProp,
   className,
 }) => {
   const { t } = useTranslation(['notes']);
@@ -186,7 +269,11 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   const [insertOpen, setInsertOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [, refreshCommands] = useState(0);
-  useEffect(() => commands.subscribeState?.(() => refreshCommands(value => value + 1)), [commands.subscribeState]);
+  const subscribeState = commands.subscribeState;
+  useEffect(
+    () => subscribeState?.(() => refreshCommands((value) => value + 1)),
+    [subscribeState],
+  );
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   const tr = useCallback(
@@ -225,23 +312,41 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
     [insertOpen],
   );
 
+  const readStabilizedBottomOffset = useCallback((): number => {
+    const shrink = readViewportShrink();
+    if (shrink < STANDALONE_VV_SHRINK_THRESHOLD) return 0;
+    return computeViewportBottomOffset();
+  }, []);
+
   useEffect(() => {
     if (!visible) return;
-    setBottomOffset(computeViewportBottomOffset());
-  }, [visible]);
+    setBottomOffset(readStabilizedBottomOffset());
+  }, [visible, readStabilizedBottomOffset]);
 
   useEventRegistry(
     (() => {
       if (!visible || typeof window === 'undefined' || !window.visualViewport) return [];
       const vv = window.visualViewport;
-      const update = () => setBottomOffset(computeViewportBottomOffset());
+      const handleResize = () => {
+        const next = readStabilizedBottomOffset();
+        setBottomOffset((prev) => (prev === next ? prev : next));
+      };
+      const handleScroll = () => {
+        // 非键盘态（视口未显著收缩）彻底忽略 vv.scroll，消除 iOS 橡皮筋回弹抖动
+        if (!isKeyboardShown && readViewportShrink() < STANDALONE_VV_SHRINK_THRESHOLD) {
+          setBottomOffset((prev) => (prev === 0 ? 0 : 0));
+          return;
+        }
+        const next = readStabilizedBottomOffset();
+        setBottomOffset((prev) => (prev === next ? prev : next));
+      };
       return [
-        { target: vv, type: 'resize', listener: update },
-        { target: vv, type: 'scroll', listener: update },
-        { target: 'window', type: 'resize', listener: update },
+        { target: vv, type: 'resize', listener: handleResize },
+        { target: vv, type: 'scroll', listener: handleScroll },
+        { target: 'window', type: 'resize', listener: handleResize },
       ];
     })(),
-    [visible],
+    [visible, isKeyboardShown, readStabilizedBottomOffset],
   );
 
   // 把键盘遮挡高度 / 工具条高度共享给编辑器（正文 padding、slash 浮层 max-height）
@@ -250,7 +355,8 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
     const rootStyle = document.documentElement.style;
     rootStyle.setProperty('--mobile-toolbar-keyboard-offset', `${effectiveBottomOffset}px`);
     const toolbar = rootRef.current;
-    const updateHeight = () => rootStyle.setProperty('--mobile-toolbar-height', `${toolbar?.offsetHeight ?? 52}px`);
+    const updateHeight = () =>
+      rootStyle.setProperty('--mobile-toolbar-height', `${toolbar?.offsetHeight ?? 52}px`);
     updateHeight();
     // Expanded rows reflow on rotation/window resize even if keyboard offset is unchanged.
     const observer = new ResizeObserver(updateHeight);
@@ -264,8 +370,129 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
 
   if (!visible) return null;
 
-  // 一级分组：插入 | 撤销重做 | B/I/S | 标题 | 列表 | 缩进
+  const resolvedSelectionActions = selectionActionsProp ?? commands.selectionActions;
+  const effectiveHasSelection = hasSelectionProp ?? commands.hasSelection?.() ?? false;
+  const effectiveInTable = inTableProp ?? commands.isInTable?.() ?? false;
+
+  const highlightHandler = resolvedSelectionActions?.onHighlight ?? commands.toggleHighlight;
+  const clozeHandler = resolvedSelectionActions?.onCloze ?? commands.toggleCloze;
+  const selectionItems: ToolbarItem[] = effectiveHasSelection
+    ? [
+        ...(highlightHandler
+          ? [
+              {
+                id: 'highlight',
+                labelKey: 'notes:selection.highlight',
+                defaultLabel: '荧光笔高亮',
+                icon: <Highlighter size={18} weight={ICON_WEIGHT} aria-hidden />,
+                onAction: highlightHandler,
+                isSelectionAction: true,
+              },
+            ]
+          : []),
+        ...(clozeHandler
+          ? [
+              {
+                id: 'cloze',
+                labelKey: 'notes:selection.cloze',
+                defaultLabel: '挖空制卡',
+                icon: <BracketsCurly size={18} weight={ICON_WEIGHT} aria-hidden />,
+                onAction: clozeHandler,
+                isSelectionAction: true,
+              },
+            ]
+          : []),
+        ...(resolvedSelectionActions?.onAskAi
+          ? [
+              {
+                id: 'ask-ai',
+                labelKey: 'notes:selection.askAi',
+                defaultLabel: '问 AI',
+                icon: <ChatTeardropText size={18} weight={ICON_WEIGHT} aria-hidden />,
+                onAction: resolvedSelectionActions.onAskAi,
+                isSelectionAction: true,
+              },
+            ]
+          : []),
+        ...(resolvedSelectionActions?.onQuoteToChat
+          ? [
+              {
+                id: 'quote-to-chat',
+                labelKey: 'notes:selection.quoteToChat',
+                defaultLabel: '引用到聊天',
+                icon: <Quotes size={18} weight={ICON_WEIGHT} aria-hidden />,
+                onAction: resolvedSelectionActions.onQuoteToChat,
+                isSelectionAction: true,
+              },
+            ]
+          : []),
+        ...(resolvedSelectionActions?.onExcerptToMindmap
+          ? [
+              {
+                id: 'excerpt-to-mindmap',
+                labelKey: 'notes:selection.excerptToMindmap',
+                defaultLabel: '摘录到导图',
+                icon: <TreeStructure size={18} weight={ICON_WEIGHT} aria-hidden />,
+                onAction: resolvedSelectionActions.onExcerptToMindmap,
+                isSelectionAction: true,
+              },
+            ]
+          : []),
+      ]
+    : [];
+
+  const tableContextItems: ToolbarItem[] = effectiveInTable
+    ? [
+        ...(commands.addTableRow
+          ? [
+              {
+                id: 'table-add-row',
+                labelKey: 'notes:mobileToolbar.tableAddRow',
+                defaultLabel: '添加行',
+                icon: <RowsPlusBottom size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+                onAction: commands.addTableRow,
+              },
+            ]
+          : []),
+        ...(commands.addTableColumn
+          ? [
+              {
+                id: 'table-add-col',
+                labelKey: 'notes:mobileToolbar.tableAddColumn',
+                defaultLabel: '添加列',
+                icon: <ColumnsPlusRight size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+                onAction: commands.addTableColumn,
+              },
+            ]
+          : []),
+        ...(commands.deleteTableRow
+          ? [
+              {
+                id: 'table-del-row',
+                labelKey: 'notes:mobileToolbar.tableDeleteRow',
+                defaultLabel: '删除行',
+                icon: <TrashSimple size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+                onAction: commands.deleteTableRow,
+              },
+            ]
+          : []),
+        ...(commands.deleteTableColumn
+          ? [
+              {
+                id: 'table-del-col',
+                labelKey: 'notes:mobileToolbar.tableDeleteColumn',
+                defaultLabel: '删除列',
+                icon: <TrashSimple size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+                onAction: commands.deleteTableColumn,
+              },
+            ]
+          : []),
+      ]
+    : [];
+
   const groups: ToolbarGroup[] = [
+    ...(selectionItems.length > 0 ? [{ id: 'selection', items: selectionItems }] : []),
+    ...(tableContextItems.length > 0 ? [{ id: 'table-context', items: tableContextItems }] : []),
     {
       id: 'history',
       items: [
@@ -310,13 +537,26 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
           onAction: () => commands.toggleStrikethrough?.(),
         },
         ...(commands.toggleInlineCode
-          ? [{
-              id: 'code',
-              labelKey: 'notes:mobileToolbar.inlineCode',
-              defaultLabel: 'Inline code',
-              icon: <Code size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-              onAction: commands.toggleInlineCode,
-            }]
+          ? [
+              {
+                id: 'code',
+                labelKey: 'notes:mobileToolbar.inlineCode',
+                defaultLabel: '行内代码',
+                icon: <Code size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+                onAction: commands.toggleInlineCode,
+              },
+            ]
+          : []),
+        ...(commands.insertWikilink
+          ? [
+              {
+                id: 'wikilink',
+                labelKey: 'notes:mobileToolbar.wikilink',
+                defaultLabel: '双链',
+                icon: <BracketsSquare size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+                onAction: commands.insertWikilink,
+              },
+            ]
           : []),
       ],
     },
@@ -377,57 +617,128 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
           icon: <TextIndent size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
           onAction: commands.indent,
         },
+        ...(commands.moveBlockUp
+          ? [
+              {
+                id: 'move-block-up',
+                labelKey: 'notes:mobileToolbar.moveBlockUp',
+                defaultLabel: '上移块',
+                icon: <ArrowUp size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+                onAction: commands.moveBlockUp,
+              },
+            ]
+          : []),
+        ...(commands.moveBlockDown
+          ? [
+              {
+                id: 'move-block-down',
+                labelKey: 'notes:mobileToolbar.moveBlockDown',
+                defaultLabel: '下移块',
+                icon: <ArrowDown size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+                onAction: commands.moveBlockDown,
+              },
+            ]
+          : []),
       ],
     },
-    // 工具入口：块操作（触屏替代 hover 块句柄）/ 查找 / 生成卡片，均按宿主是否接线渲染
     ...(commands.openFind || commands.openBlockActions || commands.generateCards
-      ? [{
-          id: 'tools',
-          items: [
-            ...(commands.openBlockActions
-              ? [{
-                  id: 'blockActions',
-                  labelKey: 'notes:mobileToolbar.blockActions',
-                  defaultLabel: '块操作',
-                  icon: <SquaresFour size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-                  onAction: () => commands.openBlockActions?.(),
-                }]
-              : []),
-            ...(commands.openFind
-              ? [{
-                  id: 'find',
-                  labelKey: 'notes:mobileToolbar.find',
-                  defaultLabel: '查找',
-                  icon: <MagnifyingGlass size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-                  onAction: () => commands.openFind?.(),
-                }]
-              : []),
-            ...(commands.generateCards
-              ? [{
-                  id: 'generateCards',
-                  labelKey: 'notes:mobileToolbar.generateCards',
-                  defaultLabel: '生成卡片',
-                  icon: <Cards size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-                  onAction: () => commands.generateCards?.(),
-                }]
-              : []),
-          ],
-        }]
+      ? [
+          {
+            id: 'tools',
+            items: [
+              ...(commands.openBlockActions
+                ? [
+                    {
+                      id: 'blockActions',
+                      labelKey: 'notes:mobileToolbar.blockActions',
+                      defaultLabel: '块操作',
+                      icon: <SquaresFour size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+                      onAction: () => commands.openBlockActions?.(),
+                    },
+                  ]
+                : []),
+              ...(commands.openFind
+                ? [
+                    {
+                      id: 'find',
+                      labelKey: 'notes:mobileToolbar.find',
+                      defaultLabel: '查找',
+                      icon: <MagnifyingGlass size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+                      onAction: () => commands.openFind?.(),
+                    },
+                  ]
+                : []),
+              ...(commands.generateCards
+                ? [
+                    {
+                      id: 'generateCards',
+                      labelKey: 'notes:mobileToolbar.generateCards',
+                      defaultLabel: '生成卡片',
+                      icon: <Cards size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+                      onAction: () => commands.generateCards?.(),
+                    },
+                  ]
+                : []),
+            ],
+          },
+        ]
       : []),
   ];
 
-  // 内联块插入条；更多菜单只展示 UI，不向正文插入触发字符。
+  // 高频优先插入条：插图 → 拍照 → 待办 → 表格 → 行内公式 → 公式块 → 引用 → 代码块 → 有序列表 → 链接 → 块菜单 → 6 项分栏/康奈尔布局（末尾独立图标）
+  const layoutInsertSpecs: Array<{
+    id: string;
+    command: keyof Pick<
+      MobileEditorToolbarCommands,
+      | 'insertColumns'
+      | 'insertCornell'
+      | 'convertColumns'
+      | 'convertCornell'
+      | 'convertCornellTemplate'
+      | 'unwrapColumns'
+    >;
+    defaultLabel: string;
+    icon: React.ReactNode;
+  }> = [
+    {
+      id: 'columns',
+      command: 'insertColumns',
+      defaultLabel: '插入双列',
+      icon: <Columns size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+    },
+    {
+      id: 'cornell',
+      command: 'insertCornell',
+      defaultLabel: '插入康奈尔布局',
+      icon: <SidebarSimple size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+    },
+    {
+      id: 'convertColumns',
+      command: 'convertColumns',
+      defaultLabel: '转为双列',
+      icon: <SplitHorizontal size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+    },
+    {
+      id: 'convertCornell',
+      command: 'convertCornell',
+      defaultLabel: '转为康奈尔布局',
+      icon: <Layout size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+    },
+    {
+      id: 'convertCornellTemplate',
+      command: 'convertCornellTemplate',
+      defaultLabel: '转换康奈尔模板',
+      icon: <Notebook size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+    },
+    {
+      id: 'unwrapColumns',
+      command: 'unwrapColumns',
+      defaultLabel: '展开为普通块',
+      icon: <Rows size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+    },
+  ];
+
   const insertItems: ToolbarItem[] = [
-    ...([
-      ['columns', 'insertColumns', '插入双列'], ['cornell', 'insertCornell', '插入康奈尔布局'],
-      ['convertColumns', 'convertColumns', '转为双列'], ['convertCornell', 'convertCornell', '转为康奈尔布局'],
-      ['convertCornellTemplate', 'convertCornellTemplate', '转换康奈尔模板'],
-      ['unwrapColumns', 'unwrapColumns', '展开为普通块'],
-    ] as const).flatMap(([id, command, defaultLabel]) => commands[command] ? [{
-      id, labelKey: `notes:mobileToolbar.${id}`, defaultLabel,
-      icon: <SquaresFour size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-      onAction: commands[command]!,
-    }] : []),
     {
       id: 'image',
       labelKey: 'notes:mobileToolbar.image',
@@ -435,68 +746,100 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
       icon: <Image size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
       onAction: commands.insertImage,
     },
-    ...(commands.toggleOrderedList
-      ? [{
-          id: 'ordered',
-          labelKey: 'notes:mobileToolbar.orderedList',
-          defaultLabel: '有序列表',
-          icon: <ListNumbers size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-          onAction: commands.toggleOrderedList,
-        }]
+    ...(commands.insertCameraImage
+      ? [
+          {
+            id: 'camera',
+            labelKey: 'notes:mobileToolbar.camera',
+            defaultLabel: '拍照',
+            icon: <Camera size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+            onAction: commands.insertCameraImage,
+          },
+        ]
       : []),
-    ...(commands.toggleBlockquote
-      ? [{
-          id: 'quote',
-          labelKey: 'notes:mobileToolbar.quote',
-          defaultLabel: '引用',
-          icon: <Quotes size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-          onAction: commands.toggleBlockquote,
-        }]
-      : []),
-    ...(commands.insertLink
-      ? [{
-          id: 'link',
-          labelKey: 'notes:mobileToolbar.link',
-          defaultLabel: '链接',
-          icon: <LinkSimple size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-          onAction: commands.insertLink,
-        }]
-      : []),
-    ...(commands.insertCodeBlock
-      ? [{
-          id: 'codeblock',
-          labelKey: 'notes:mobileToolbar.codeBlock',
-          defaultLabel: '代码块',
-          icon: <FileCode size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-          onAction: commands.insertCodeBlock,
-        }]
+    {
+      id: 'insert-task',
+      labelKey: 'notes:mobileToolbar.taskList',
+      defaultLabel: '待办',
+      icon: <CheckSquare size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+      onAction: commands.toggleTaskList,
+    },
+    ...(commands.insertTable
+      ? [
+          {
+            id: 'table',
+            labelKey: 'notes:mobileToolbar.table',
+            defaultLabel: '表格',
+            icon: <Table size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+            onAction: commands.insertTable,
+          },
+        ]
       : []),
     ...(commands.insertInlineMath
-      ? [{
-          id: 'inline-math',
-          labelKey: 'notes:mobileToolbar.inlineMath',
-          defaultLabel: '行内公式',
-          icon: <FunctionIcon size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-          onAction: commands.insertInlineMath,
-        }]
+      ? [
+          {
+            id: 'inline-math',
+            labelKey: 'notes:mobileToolbar.inlineMath',
+            defaultLabel: '行内公式',
+            icon: <FunctionIcon size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+            onAction: commands.insertInlineMath,
+          },
+        ]
       : []),
     ...(commands.insertMath
-      ? [{
-          id: 'math',
-          labelKey: 'notes:mobileToolbar.math',
-          defaultLabel: '公式块',
-          icon: <MathOperations size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-          onAction: commands.insertMath,
-        }]
+      ? [
+          {
+            id: 'math',
+            labelKey: 'notes:mobileToolbar.math',
+            defaultLabel: '公式块',
+            icon: <MathOperations size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+            onAction: commands.insertMath,
+          },
+        ]
       : []),
-    ...(commands.insertTable
-      ? [{
-          id: 'table',
-          labelKey: 'notes:mobileToolbar.table',
-          defaultLabel: '表格',
-          icon: <Table size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-          onAction: commands.insertTable,
-        }]
+    ...(commands.toggleBlockquote
+      ? [
+          {
+            id: 'quote',
+            labelKey: 'notes:mobileToolbar.quote',
+            defaultLabel: '引用',
+            icon: <Quotes size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+            onAction: commands.toggleBlockquote,
+          },
+        ]
+      : []),
+    ...(commands.insertCodeBlock
+      ? [
+          {
+            id: 'codeblock',
+            labelKey: 'notes:mobileToolbar.codeBlock',
+            defaultLabel: '代码块',
+            icon: <FileCode size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+            onAction: commands.insertCodeBlock,
+          },
+        ]
+      : []),
+    ...(commands.toggleOrderedList
+      ? [
+          {
+            id: 'ordered',
+            labelKey: 'notes:mobileToolbar.orderedList',
+            defaultLabel: '有序列表',
+            icon: <ListNumbers size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+            onAction: commands.toggleOrderedList,
+          },
+        ]
+      : []),
+    ...(commands.insertLink
+      ? [
+          {
+            id: 'link',
+            labelKey: 'notes:mobileToolbar.link',
+            defaultLabel: '链接',
+            icon: <LinkSimple size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+            onAction: commands.insertLink,
+          },
+        ]
       : []),
     {
       id: 'slash',
@@ -505,53 +848,79 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
       icon: <DotsThreeOutline size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
       onAction: commands.openSlash,
     },
+    ...layoutInsertSpecs.flatMap(({ id, command, defaultLabel, icon }) =>
+      commands[command]
+        ? [
+            {
+              id,
+              labelKey: `notes:mobileToolbar.${id}`,
+              defaultLabel,
+              icon,
+              onAction: commands[command]!,
+            },
+          ]
+        : [],
+    ),
   ];
 
   const toolbarLabel = tr('notes:mobileToolbar.label', '移动端编辑工具条');
   const insertLabel = tr('notes:mobileToolbar.insert', '插入');
 
-  const renderButton = (item: ToolbarItem, extraProps?: React.ButtonHTMLAttributes<HTMLButtonElement>) => {
+  const renderButton = (
+    item: ToolbarItem,
+    extraProps?: React.ButtonHTMLAttributes<HTMLButtonElement>,
+  ) => {
     const label = tr(item.labelKey, item.defaultLabel);
     const isToggleable = TOGGLEABLE_ACTIONS.has(item.id);
+    const activeFromProps = activeStates?.[item.id as keyof MobileEditorToolbarActiveStates];
     const isActive = Boolean(
-      isToggleable &&
-        activeStates?.[item.id as keyof MobileEditorToolbarActiveStates],
+      isToggleable && (activeFromProps ?? commands.isActionActive?.(item.id)),
     );
+    const showLabel = expanded || Boolean(item.isSelectionAction);
     return (
-      <button
+      <DsButton
         key={item.id}
-        type="button"
+        variant="ghost"
         className="mobile-editor-toolbar__btn"
         aria-label={label}
         aria-pressed={isToggleable ? isActive : undefined}
         data-action={item.id}
         data-active={isActive ? 'true' : undefined}
+        data-selection-action={item.isSelectionAction ? 'true' : undefined}
         disabled={commands.canExecute ? !commands.canExecute(item.id) : undefined}
-        // 避免点按钮抢走编辑器焦点（P0-1：触屏走 pointer/touch，不触发 mousedown）
+        // 避免点按钮抢走编辑器焦点（触屏走 pointer/touch，不触发 mousedown）
         onMouseDown={preventFocusSteal}
         onPointerDown={preventFocusSteal}
         onClick={item.onAction}
         {...extraProps}
       >
         {item.icon}
-        {expanded && <span>{label}</span>}
-      </button>
+        {showLabel && <span>{label}</span>}
+      </DsButton>
     );
   };
 
-  // Portal 到 body：宿主位于 MobileSlidingLayout 带 transform 的滑动轨道内，
-  // transform 会让 position:fixed 相对轨道而非视口定位，导致工具条随手势滑动错位。
-  // 与 suggestOverlay.ts 的 body 挂载范式一致；不改 MobileSlidingLayout 的 transform 机制。
   if (typeof document === 'undefined') return null;
 
-  // 键盘弹出期间忽略滚动收起（输入中需要常驻的格式化入口；Android adjustResize 下 effectiveBottomOffset=0 仍不收起）
   const isKeyboardOpen = isKeyboardShown || effectiveBottomOffset > 0;
   const isCollapsed = collapsed && effectiveBottomOffset === 0 && !isKeyboardShown;
+  const showDismissKeyboard = Boolean(commands.dismissKeyboard) || isKeyboardOpen;
+
+  const handleDismissKeyboard = () => {
+    if (commands.dismissKeyboard) {
+      commands.dismissKeyboard();
+      return;
+    }
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== document.body) {
+      active.blur();
+    }
+  };
 
   return createPortal(
     <div
       ref={rootRef}
-      className={['mobile-editor-toolbar', className].filter(Boolean).join(' ')}
+      className={cn('mobile-editor-toolbar', className)}
       role="toolbar"
       aria-label={toolbarLabel}
       data-testid="mobile-editor-toolbar"
@@ -561,6 +930,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
       {...(isCollapsed ? ({ inert: '' } as unknown as React.HTMLAttributes<HTMLDivElement>) : {})}
       data-expanded={expanded ? 'true' : undefined}
       data-inserting={insertOpen ? 'true' : undefined}
+      data-has-selection={effectiveHasSelection ? 'true' : undefined}
       style={
         {
           '--mobile-toolbar-keyboard-offset': `${effectiveBottomOffset}px`,
@@ -574,19 +944,20 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
           aria-label={insertLabel}
           data-testid="mobile-editor-toolbar-insert-row"
         >
-          {insertItems.map((item) => renderButton(item, {
-            onClick: () => {
-              item.onAction();
-              setInsertOpen(false);
-              setExpanded(false);
-            },
-          }))}
+          {insertItems.map((item) =>
+            renderButton(item, {
+              onClick: () => {
+                item.onAction();
+                setInsertOpen(false);
+                setExpanded(false);
+              },
+            }),
+          )}
         </div>
       )}
-      {/* 「+」固定左端、中间工具条独立横滚、「展开全部工具」固定右端并排不重叠 */}
       <div className="mobile-editor-toolbar__main-row">
-        <button
-          type="button"
+        <DsButton
+          variant="ghost"
           className="mobile-editor-toolbar__btn shrink-0"
           aria-label={insertLabel}
           aria-expanded={insertOpen}
@@ -601,8 +972,11 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
           }}
         >
           <Plus size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />
-        </button>
-        <div className="mobile-editor-toolbar__scroller scrollbar-none min-w-0 flex-1 overflow-x-auto" data-testid="mobile-editor-toolbar-scroller">
+        </DsButton>
+        <div
+          className="mobile-editor-toolbar__scroller scrollbar-none min-w-0 flex-1 overflow-x-auto"
+          data-testid="mobile-editor-toolbar-scroller"
+        >
           {groups.map((group) => (
             <React.Fragment key={group.id}>
               <span
@@ -615,14 +989,39 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
             </React.Fragment>
           ))}
         </div>
-        <button type="button" className="mobile-editor-toolbar__btn mobile-editor-toolbar__expand shrink-0"
-          aria-label={expanded ? tr('notes:mobileToolbar.collapse', '收起工具栏') : tr('notes:mobileToolbar.expand', '展开全部工具')}
-          aria-expanded={expanded}
-          onMouseDown={preventFocusSteal}
-          onPointerDown={preventFocusSteal}
-          onClick={() => { setExpanded((value) => !value); setInsertOpen(false); }}>
-          {expanded ? <CaretDown size={ICON_SIZE} aria-hidden /> : <CaretUp size={ICON_SIZE} aria-hidden />}
-        </button>
+        <div className="mobile-editor-toolbar__right-controls">
+          <DsButton
+            variant="ghost"
+            className="mobile-editor-toolbar__btn mobile-editor-toolbar__expand shrink-0"
+            aria-label={
+              expanded
+                ? tr('notes:mobileToolbar.collapse', '收起工具栏')
+                : tr('notes:mobileToolbar.expand', '展开全部工具')
+            }
+            aria-expanded={expanded}
+            onMouseDown={preventFocusSteal}
+            onPointerDown={preventFocusSteal}
+            onClick={() => {
+              setExpanded((value) => !value);
+              setInsertOpen(false);
+            }}
+          >
+            {expanded ? <CaretDown size={ICON_SIZE} aria-hidden /> : <CaretUp size={ICON_SIZE} aria-hidden />}
+          </DsButton>
+          {showDismissKeyboard && (
+            <DsButton
+              variant="ghost"
+              className="mobile-editor-toolbar__btn mobile-editor-toolbar__dismiss shrink-0"
+              aria-label={tr('notes:mobileToolbar.dismissKeyboard', '收起键盘')}
+              data-action="dismiss-keyboard"
+              onMouseDown={preventFocusSteal}
+              onPointerDown={preventFocusSteal}
+              onClick={handleDismissKeyboard}
+            >
+              <Keyboard size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />
+            </DsButton>
+          )}
+        </div>
       </div>
     </div>,
     document.body,

@@ -12,7 +12,7 @@
     "export_plain": "普通 Markdown",
     "export_layout": "Markdown（保留布局）",
     "export_docx": "Word 文档（.docx）",
-    "export_docx_handout": "Word（讲义/公文版式）",
+    "export_docx_handout": "Word（康奈尔讲义版式）",
     "export_docx_running": "正在生成 Word 文档…",
     "export_docx_done": "已导出到 {{path}}",
     "export_docx_failed": "导出 Word 失败",
@@ -135,7 +135,8 @@
       "replace_not_found": "未找到要替换的内容",
       "unknown_operation": "未知的操作类型: {{operation}}",
       "section_not_found": "未找到章节: {{section}}",
-      "user_rejected": "用户拒绝修改"
+      "user_rejected": "用户拒绝修改",
+      "ambiguous_replace": "找到 {{count}} 处匹配内容；单处替换要求目标唯一定位，请补充上下文或指定章节。"
     },
     "summary": {
       "meta_title": "变更摘要",
@@ -230,7 +231,8 @@
       "open_partial": "打开已创建笔记",
       "props_failed": "笔记正文已创建，属性尚未保存：{{error}}",
       "invalid_title": "请输入有效的笔记标题。",
-      "menu": "新建学习笔记…"
+      "menu": "新建学习笔记…",
+      "untitled_default": "无标题学习笔记"
     },
     "mapping": {
       "title": "映射旧自由属性",
@@ -763,7 +765,12 @@
     "tag_too_long": "单个标签最多 {{max}} 个字符",
     "tag_invalid_chars": "标签不能包含控制字符",
     "tag_reserved_prefix": "标签不能以下划线开头",
-    "tags_limit_reached": "最多添加 {{max}} 个标签"
+    "tags_limit_reached": "最多添加 {{max}} 个标签",
+    "conflict_apply_merged": "自动无损合并",
+    "conflict_auto_merge_region": "三路自动合并建议",
+    "conflict_clean_merge_ready": "检测到本地与云端修改位于不同段落，可一键无损合并双方内容",
+    "conflict_keep_both": "另存为冲突副本",
+    "conflict_keep_both_saved": "已将本地草稿另存为「{{title}}」，当前窗口已同步最新版本"
   },
   "mentions": {
     "loading": "正在加载…",
@@ -798,7 +805,7 @@
     "assistant": "AI悬浮助手",
     "assistant_welcome": "有什么可以帮您处理笔记的吗？",
     "assistant_placeholder": "输入问题...",
-    "crepe_demo": "打开Crepe示例",
+    "crepe_demo": "打开示例笔记",
     "upload": "上传",
     "save": "保存",
     "undo": "撤销",
@@ -837,7 +844,8 @@
     "exit_focus_mode": "退出专注模式",
     "label": "格式化",
     "ask_agent_failed": "无法打开助手窗口：{{error}}",
-    "syncHandoutToMindmap": "同步回思维导图"
+    "syncHandoutToMindmap": "同步回思维导图",
+    "find_in_page": "页内查找"
   },
   "templates": {
     "lecture": "听课笔记",
@@ -856,7 +864,9 @@
     "weekly_summary": "本周目标、重点任务与周末复盘",
     "cornell_summary": "线索、笔记与总结三栏式记录法",
     "literature_summary": "文献信息、研究问题、方法与结论",
-    "insert_hint": "插入到当前笔记末尾"
+    "insert_hint": "插入到当前笔记末尾",
+    "daily-study": "每日学习日志",
+    "daily-study_summary": "今日重点、课程推进、卡点问题与晚间复盘"
   },
   "blockMenu": {
     "heading4": "四级标题",
@@ -928,7 +938,8 @@
     "save_unconfirmed": "草稿持久化未确认。",
     "recovered": "已恢复未保存草稿。",
     "save_before_discard": "草稿尚未持久化，请先重试保存再丢弃。",
-    "delete_unconfirmed": "草稿删除未确认。"
+    "delete_unconfirmed": "草稿删除未确认。",
+    "unsaved_crash_recovery": "检测到上次编辑尚未完成自动保存的草稿。"
   },
   "search": {
     "placeholder": "搜索笔记...",
@@ -952,7 +963,7 @@
       "inspectTitle": "学科索引体检",
       "inspectSummary": "笔记 {{total}} 条，缺少关联 {{missing_mapping}}，同步状态异常 {{wrong_library}}，未建索引 {{no_vectors}}",
       "inspectLoading": "正在扫描…",
-      "inspectCopy": "复制JSON",
+      "inspectCopy": "复制诊断报告",
       "inspectEmpty": "没有发现异常项",
       "problemsOnly": "仅看异常",
       "heading": "语义检索结果（链接关联笔记）",
@@ -1021,7 +1032,7 @@
       "not_persisted": "图片未能持久化保存，仅本次会话可见。请检查后重新插入图片。",
       "drop_failed": "拖拽图片处理失败：{{error}}",
       "paste_failed": "粘贴图片处理失败：{{error}}",
-      "command_failed": "Slash 指令插入图片失败：{{error}}",
+      "command_failed": "通过斜杠菜单插入图片失败：{{error}}",
       "success": "图片已插入",
       "too_large": "图片超过 50MB 限制",
       "placeholder": "点击或拖拽上传图片",
@@ -1105,7 +1116,7 @@
       "align_left": "左对齐",
       "align_center": "居中",
       "align_right": "右对齐",
-      "alt_text": "Alt 文本",
+      "alt_text": "图片替代说明",
       "alt_placeholder": "描述图片内容...",
       "caption": "图片说明",
       "caption_placeholder": "添加图片说明...",
@@ -1207,7 +1218,10 @@
     "link": {
       "href_required": "请先输入链接地址",
       "input_placeholder": "输入或粘贴链接地址…"
-    }
+    },
+    "untitled": "无标题笔记",
+    "openLinkedNote": "打开关联笔记",
+    "promoteToStudyNote": "沉淀为学习笔记"
   },
   "crepe": {
     "link": {
@@ -1376,7 +1390,7 @@
       "placeholder": "选择 .zip 备份文件",
       "choose": "选择文件",
       "clear": "清除",
-      "help": "支持统一 ZIP 格式（Markdown + 元数据），同时兼容旧版 AIMN 格式",
+      "help": "支持统一 ZIP 归档（Markdown + 属性信息），兼容旧版笔记备份（.aimn）",
       "dialog_title": "选择笔记库备份文件"
     },
     "conflict_strategy": {
@@ -1426,7 +1440,7 @@
       "label": "导出格式",
       "markdown": "统一 ZIP 格式",
       "markdown_desc": "Markdown 文件 + 完整元数据，兼容其他软件",
-      "markdown_help": "每条笔记导出为独立的 .md 文件（含 YAML 元数据），附件、版本历史和偏好设置一并打包。可直接用常见 Markdown 编辑器打开查看。"
+      "markdown_help": "每条笔记导出为独立的 .md 文件（保留文首属性信息），附件、版本历史和偏好设置一并打包，可直接用常见 Markdown 编辑器打开。"
     },
     "scope": {
       "label": "导出范围",
@@ -1630,17 +1644,17 @@
     "inspectTitle": "学科索引体检",
     "inspectSummary": "笔记 {{total}} 条，缺少关联 {{missing_mapping}}，同步状态异常 {{wrong_library}}，未建索引 {{no_vectors}}",
     "inspectLoading": "扫描中…",
-    "inspectCopy": "复制 JSON",
+    "inspectCopy": "复制诊断报告",
     "inspectEmpty": "未发现问题",
     "problemsOnly": "仅显示问题项",
     "configDialog": {
       "title": "智能检索设置（{{subject}}）"
     },
     "config": {
-      "chunkSize": "分块大小",
-      "chunkOverlap": "分块重叠",
-      "minChunkSize": "最小分块长度",
-      "enableRerank": "启用重排"
+      "chunkSize": "检索段落长度",
+      "chunkOverlap": "相邻段落衔接字数",
+      "minChunkSize": "最短检索段落",
+      "enableRerank": "启用结果精选排序"
     }
   },
   "contextPanel": {
@@ -1897,7 +1911,11 @@
     "unresolvedHint": "「{{target}}」尚未创建，点击新建笔记",
     "ambiguousTitle_one": "「{{target}}」命中 {{count}} 篇同名笔记，点击选择",
     "ambiguousTitle_other": "「{{target}}」命中 {{count}} 篇同名笔记，点击选择",
-    "cacheTruncated": "笔记数量超过 {{max}} 条上限，超出部分的双链可能显示为未解析"
+    "cacheTruncated": "笔记数量超过 {{max}} 条上限，超出部分的双链可能显示为未解析",
+    "previewClosePinned": "关闭固定卡片",
+    "previewOpenNote": "打开笔记",
+    "previewPinCard": "固定为悬浮对照卡片",
+    "unresolvedTitle": "「{{target}}」尚未创建，点击新建笔记"
   },
   "wikilinkV2": {
     "createConfirm": "创建新笔记「{{title}}」？",
@@ -1955,7 +1973,16 @@
     "undo": "撤销",
     "redo": "重做",
     "generateCards": "生成卡片",
-    "convertCornellTemplate": "转换康奈尔模板"
+    "convertCornellTemplate": "转换康奈尔模板",
+    "camera": "拍照",
+    "dismissKeyboard": "收起键盘",
+    "moveBlockDown": "下移块",
+    "moveBlockUp": "上移块",
+    "tableAddColumn": "添加列",
+    "tableAddRow": "添加行",
+    "tableDeleteColumn": "删除列",
+    "tableDeleteRow": "删除行",
+    "wikilink": "双链"
   },
   "generateCards": {
     "deckName": "笔记制卡",
@@ -2190,7 +2217,6 @@
   "tips": {
     "versionHistory": "版本历史可在笔记面板中查看和回滚"
   },
-  "ai": {},
   "a11y": {
     "close": "关闭",
     "clear": "清除"
@@ -2309,7 +2335,9 @@
     "count_other": "已选 {{count}} 字",
     "excerptToMindmap": "摘录到导图",
     "excerptToMindmapSent": "已摘录；若导图没有变化，请打开思维导图并开启「划选即入图」后重试",
-    "excerptToMindmapFailed": "摘录失败：当前笔记未就绪"
+    "excerptToMindmapFailed": "摘录失败：当前笔记未就绪",
+    "excerptToMindmapNoTarget": "当前没有开启「划选即入图」的思维导图，请先打开导图并开启「划选即入图」后重试",
+    "quoteToChat": "引用到对话"
   },
   "sourceMode": {
     "toggle": "Markdown 源码",
@@ -2380,5 +2408,269 @@
     "load_failed": "读取笔记内容失败",
     "print_failed": "启动打印失败",
     "retry": "重试"
+  },
+  "docxExport": {
+    "source_prefix": "来源：{{source}}",
+    "pdf_page": "第 {{page}} 页",
+    "fallback_pdf": "PDF",
+    "fallback_media": "媒体",
+    "fallback_note": "笔记",
+    "fallback_source_only": "[{{kind}}来源]",
+    "media_source": "[媒体来源：{{source}} {{timestamp}}]",
+    "media_clip": "[媒体片段 {{timestamp}}]",
+    "pdf_source": "[PDF来源：{{source}} 第 {{pageRange}} 页]",
+    "pdf_pages": "[PDF 第 {{pageRange}} 页]",
+    "cornell_cues_header": "线索与疑问",
+    "cornell_notes_header": "课堂与精读笔记",
+    "cornell_summary_header": "核心总结与复盘",
+    "cornell_summary_prompt": "用自己的话概括本节主线、易错边界与待巩固问题：",
+    "callout_note": "提示",
+    "callout_tip": "技巧",
+    "callout_important": "重点",
+    "callout_warning": "注意",
+    "callout_caution": "警示",
+    "page_footer": "第 {{current}} 页"
+  },
+  "courseView": {
+    "title": "课程大纲视图",
+    "all_courses": "全部课程",
+    "unassigned": "未归入课程",
+    "empty": "当前课程还没有关联笔记"
+  },
+  "tapeMask": {
+    "toggle": "遮挡自测胶带",
+    "reveal_all": "全部揭开",
+    "cover_all": "重新遮挡",
+    "hint": "点击遮挡条揭开核对，再点恢复遮挡"
+  },
+  "dailyNote": {
+    "open_today": "今日学习手记",
+    "created": "已创建今日学习手记（{{date}}）",
+    "errors": {
+      "invalid_date": "每日笔记日期格式无效，请使用 YYYY-MM-DD。"
+    },
+    "openFailed": "无法打开今日学习日记",
+    "openToday": "今日学习日记"
+  },
+  "inlineAi": {
+    "placeholder": "告诉 AI 如何整理、推导或润色这段笔记…",
+    "accept": "采纳修改",
+    "discard": "放弃",
+    "regenerate": "重新生成"
+  },
+  "activeRecall": {
+    "emptyHint": "当前笔记暂无高亮或挖空项，可开启公式遮挡",
+    "enter": "主动回忆遮罩",
+    "exit": "退出主动回忆",
+    "maskedItemAria": "遮挡内容，点击或按空格揭开自测",
+    "maskMath": "遮挡公式",
+    "progress": "已回忆 {{revealed}} / {{total}} 处",
+    "regionLabel": "主动回忆背诵状态栏",
+    "resetAll": "全部重置",
+    "revealAll": "全部揭开"
+  },
+  "ambientRelated": {
+    "copiedWhenDirty": "当前笔记有未保存修改，已复制 {{link}} 可直接粘贴",
+    "cuesAria": "当前提取的知识线索",
+    "cuesPrefix": "当前线索：",
+    "emptyPrompt": "继续撰写标题或正文要点，将自动浮现关联旧笔记。",
+    "insertWikilinkAction": "插入双链",
+    "loadFailed": "暂时无法读取相关笔记，请稍后重试。",
+    "loading": "正在检索相关笔记…",
+    "noMatches": "暂未发现尚未建立双链的相关旧笔记。",
+    "openCompareAction": "打开对照",
+    "panelAria": "相关旧知与笔记联想",
+    "refreshAction": "刷新相关旧知",
+    "retryAction": "重试",
+    "title": "相关旧知"
+  },
+  "backlinks": {
+    "createNote": "新建并打开",
+    "dialogSubtitle": "查看引用当前笔记的来源与本篇双链结构，点击即可直接跳转。",
+    "dialogTitle": "反向链接与关联",
+    "incoming": "反向链接",
+    "noIncoming": "暂无其他笔记引用本篇",
+    "noOutgoing": "本篇尚未添加指向其他笔记的双链",
+    "outgoing": "本篇出链",
+    "unresolved": "待创建双链"
+  },
+  "courseBase": {
+    "actions": {
+      "groupByCourse": "按课程分组",
+      "todayNote": "今日笔记"
+    },
+    "ariaLabel": "课程笔记多维视图",
+    "backToEditor": "返回编辑器",
+    "columns": {
+      "title": "笔记标题",
+      "updatedAt": "最近修改"
+    },
+    "errors": {
+      "saveFailed": "未能保存笔记属性，请重试。"
+    },
+    "filters": {
+      "allCourses": "全部课程",
+      "allMastery": "全部掌握状态",
+      "allReview": "全部复习计划",
+      "allTags": "全部标签",
+      "clearSearch": "清空搜索词",
+      "courseAria": "按课程筛选",
+      "customPropColAria": "附加属性列",
+      "dueTodayOrOverdue": "今日及已逾期",
+      "masteryAria": "按掌握状态筛选",
+      "noExtraPropCol": "无附加属性列",
+      "reset": "重置筛选",
+      "reviewAria": "按复习状态筛选",
+      "searchAria": "搜索课程笔记",
+      "searchPlaceholder": "筛选标题、课程、章节…",
+      "tagAria": "按标签筛选"
+    },
+    "footer": {
+      "ariaLabel": "当前视图统计汇总",
+      "courses": "涉及课程",
+      "dueCount": "今日及逾期复习",
+      "masteredRate": "已掌握占比",
+      "total": "笔记总数"
+    },
+    "groupSummary": "{{count}} 篇 · 已掌握 {{mastered}}",
+    "kanban": {
+      "moveAria": "切换《{{title}}》的掌握状态"
+    },
+    "openView": "课程知识库",
+    "review": {
+      "actionsAria": "《{{title}}》的复习打卡间隔",
+      "emptyBucket": "当前分档下没有待处理的笔记。",
+      "markMastered": "已掌握",
+      "plusDays": {
+        "1": "+{{days}}天",
+        "3": "+{{days}}天",
+        "7": "+{{days}}天",
+        "30": "+{{days}}天"
+      },
+      "scheduledDate": "计划日期：{{date}}"
+    },
+    "reviewBuckets": {
+      "overdue": "已逾期",
+      "today": "今日待复习",
+      "unscheduled": "待安排计划",
+      "upcoming": "未来 7 天"
+    },
+    "states": {
+      "emptyFiltered": "没有符合当前筛选条件的笔记。",
+      "emptyVault": "暂无学习笔记，新建笔记后可在此按课程与掌握状态统一管理。",
+      "loading": "正在读取课程笔记…"
+    },
+    "table": {
+      "editFieldAria": "编辑《{{title}}》的{{field}}",
+      "selectMasteryAria": "设置《{{title}}》的掌握状态",
+      "selectReviewDateAria": "设置《{{title}}》的复习日期"
+    },
+    "uncategorizedCourse": "未归类课程",
+    "views": {
+      "kanban": "掌握看板",
+      "review": "复习日程",
+      "table": "表格"
+    },
+    "viewSwitcherAria": "切换课程笔记视图模式",
+    "workspaceHeader": "课程知识库视图"
+  },
+  "globalGraph": {
+    "allCourses": "全部课程",
+    "canvasAria": "全局与学科知识关联图谱画布",
+    "colorByCourse": "按课程分组着色",
+    "colorByMastery": "按掌握度着色",
+    "colorModeLabel": "节点着色方式",
+    "courseFilterLabel": "按课程筛选图谱",
+    "empty": "暂无可展示的知识图谱节点。",
+    "filteredSummary": "命中 {{matched}} / {{visible}} 篇笔记",
+    "fitView": "适配全部节点",
+    "hoverMeta": "{{course}} · 关联 {{degree}} 篇",
+    "noOrphans": "当前没有孤立未建链笔记。",
+    "orphansOnly": "仅看孤立笔记 ({{count}})",
+    "reheatLayout": "重新排布节点",
+    "searchPlaceholder": "筛选笔记标题或课程…",
+    "totalSummary": "共 {{visible}} 篇笔记 · {{edges}} 条关联",
+    "uncategorized": "未归属课程",
+    "zoomIn": "放大视图",
+    "zoomOut": "缩小视图"
+  },
+  "inlineCopilot": {
+    "closeAction": "关闭指令栏",
+    "cursorContext": "当前段落",
+    "inputAriaLabel": "输入针对当前内容的修改或提问指令",
+    "menuLabel": "AI 原位微指令",
+    "placeholder": "输入修改指令，或点选下方学术动作…",
+    "presets": {
+      "derive": {
+        "label": "推导补全",
+        "prompt": "补全关键中间推导步骤、前提条件与因果衔接，避免跳步。"
+      },
+      "latex": {
+        "label": "规范公式 (LaTeX)",
+        "prompt": "将散落的数学符号、上下标与推导表达式规范化为标准 LaTeX 公式。"
+      },
+      "refine": {
+        "label": "精炼表达",
+        "prompt": "保持学术准确性与原有术语，精炼当前表述并消除冗余叙述。"
+      },
+      "socratic": {
+        "label": "苏格拉底追问查漏",
+        "prompt": "围绕当前内容提出 3 个直击边界条件与易混概念的自检追问，检验理解盲区。"
+      },
+      "table": {
+        "label": "提炼表格",
+        "prompt": "将核心概念、适用条件与关键差异整理为结构清晰的 Markdown 对比表。"
+      },
+      "translate": {
+        "label": "中英学术互译",
+        "prompt": "按学科通行术语规范进行中英学术互译，首次出现的关键术语保留原文对照。"
+      }
+    },
+    "presetsGroupLabel": "常用学术辅助动作",
+    "regionLabel": "原位写作指令栏",
+    "selectionContext": "已选 {{count}} 字",
+    "selectionContext_one": "已选 {{count}} 字",
+    "selectionContext_other": "已选 {{count}} 字",
+    "sendAction": "发送指令",
+    "submitFailed": "请求处理失败，请重试。",
+    "submitRejected": "未能发起编辑建议，请稍后重试。",
+    "trigger": "AI 微指令"
+  },
+  "lectureRecorder": {
+    "closeAction": "关闭录音栏",
+    "confusedSpotLabel": "此处待复盘",
+    "errors": {
+      "finishFailed": "保存并整理课堂录音失败，请重试。",
+      "insecureContext": "当前连接非安全上下文，浏览器已禁用麦克风录音。",
+      "micBusy": "麦克风正被其他应用占用，请关闭后重试。",
+      "noMicrophone": "未检测到可用麦克风设备。",
+      "permissionDenied": "麦克风权限未开启，请在系统或浏览器设置中允许访问麦克风。",
+      "unsupported": "当前运行环境暂不支持课堂音频录制。"
+    },
+    "finishAction": "结束并整理",
+    "hide": "收起课堂录音",
+    "markConfusedAction": "标记困惑点",
+    "open": "课堂录音同步",
+    "pauseAction": "暂停",
+    "regionLabel": "课堂伴随录音栏",
+    "resumeAction": "继续",
+    "startAction": "开始课堂录音",
+    "statusPaused": "录音已暂停",
+    "statusReady": "边听课边敲提纲，课后可回听原话并补全推导",
+    "statusRecording_zero": "正在同步记录敲字时间轴（回跳自动前移 4 秒）",
+    "statusRecording_one": "正在同步记录敲字时间轴 · 已标 {{count}} 处困惑点",
+    "statusRecording_other": "正在同步记录敲字时间轴 · 已标 {{count}} 处困惑点"
+  },
+  "mathLivePreview": {
+    "badge": "预览",
+    "emptyHint": "输入 LaTeX 公式实时预览",
+    "syntaxHint": "待闭合"
+  },
+  "transclusion": {
+    "emptySection": "源位置暂无正文内容。",
+    "loading": "正在加载嵌入内容…",
+    "openSource": "跳转源位置",
+    "selfCycleGuard": "已阻止当前笔记自嵌套引用，避免循环展开。",
+    "unresolved": "未找到可嵌入的源内容：{{target}}"
   }
 }

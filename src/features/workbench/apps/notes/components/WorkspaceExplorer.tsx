@@ -3,12 +3,15 @@ import { useTranslation } from 'react-i18next';
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowsDownUp,
+  CalendarCheck,
   FileArchive,
   FileText,
   FolderPlus,
   Lightbulb,
   MagnifyingGlass,
   Notebook,
+  Table,
   Tag,
   Trash,
   TreeStructure,
@@ -16,6 +19,12 @@ import {
 } from '@phosphor-icons/react';
 import type { DstuNode } from '@/dstu';
 import { DsButton } from '@/components/ui/DsButton';
+import {
+  AppMenu,
+  AppMenuContent,
+  AppMenuItem,
+  AppMenuTrigger,
+} from '@/components/ui/app-menu/AppMenu';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import {
   NOTE_TITLE_MAX_CHARS,
@@ -41,13 +50,24 @@ import {
   NotesWorkspaceTree,
   type NotesWorkspaceDropPosition,
   type NotesWorkspaceTreeItem,
+  type NotesWorkspaceTreeMenuHelpers,
   type NotesWorkspaceTreeMenuItem,
 } from '../tree';
+import { indexParentFolderIds } from '../tree/flatten';
 import {
+  applyTreeCustomReorder,
   getExplorerTargetName,
   isStableVfsFolderId,
+  readPersistedTreeCustomOrder,
+  readPersistedTreeSortMode,
+  resolveMoveDestinationFolderId,
+  sortWorkspaceTreeItems,
+  writePersistedTreeCustomOrder,
+  writePersistedTreeSortMode,
   type ResourceDialog,
   type ResourceType,
+  type WorkspaceTreeCustomOrder,
+  type WorkspaceTreeSortMode,
 } from '../workspaceTreeModel';
 import { IconButton } from './WorkspaceTabStrip';
 
@@ -105,6 +125,12 @@ export interface WorkspaceExplorerProps {
   onRenameTreeItem: (id: string, name: string) => void;
   onRequestDeleteTreeItem: (item: NotesWorkspaceTreeItem) => void;
   onRequestDeleteTreeItems: (items: readonly NotesWorkspaceTreeItem[]) => void;
+  sortMode?: WorkspaceTreeSortMode;
+  onSortModeChange?: (mode: WorkspaceTreeSortMode) => void;
+  courseBaseOpen?: boolean;
+  onToggleCourseBase?: () => void;
+  onOpenDailyNote?: () => void;
+  onOpenResourceInRightSplit?: (ref: NotesWorkspaceResourceRef, title?: string) => void | Promise<void>;
 }
 
 export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
@@ -118,7 +144,6 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
   onSelectedTagsChange,
   loading,
   loadError,
-  resourcesCount,
   filteredResources,
   treeItems,
   expandedIds,
@@ -152,6 +177,12 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
   onRenameTreeItem,
   onRequestDeleteTreeItem,
   onRequestDeleteTreeItems,
+  sortMode: controlledSortMode,
+  onSortModeChange,
+  courseBaseOpen = false,
+  onToggleCourseBase,
+  onOpenDailyNote,
+  onOpenResourceInRightSplit,
 }) => {
   const { t } = useTranslation(['workbench', 'notes', 'common']);
   const explorerRef = useRef<HTMLElement>(null);
@@ -159,7 +190,35 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
   const createFolderComposingRef = useRef(false);
   const [tagFilterOpen, setTagFilterOpen] = useState(false);
   const [insightCreateNonce, setInsightCreateNonce] = useState(0);
-  const hasTreeItems = treeItems.length > 0;
+  const [uncontrolledSortMode, setUncontrolledSortMode] = useState<WorkspaceTreeSortMode>(
+    readPersistedTreeSortMode,
+  );
+  const [customOrder, setCustomOrder] = useState<WorkspaceTreeCustomOrder>(
+    readPersistedTreeCustomOrder,
+  );
+  const effectiveSortMode = controlledSortMode ?? uncontrolledSortMode;
+  const selectSortMode = useCallback((nextMode: WorkspaceTreeSortMode) => {
+    if (controlledSortMode === undefined) {
+      setUncontrolledSortMode(nextMode);
+    }
+    writePersistedTreeSortMode(nextMode);
+    onSortModeChange?.(nextMode);
+  }, [controlledSortMode, onSortModeChange]);
+
+  const updatedAtById = useMemo(
+    () => new Map(filteredResources.map((node) => [node.id, node.updatedAt])),
+    [filteredResources],
+  );
+  const sortedTreeItems = useMemo(
+    () => sortWorkspaceTreeItems(treeItems, {
+      sortMode: effectiveSortMode,
+      customOrder,
+      updatedAtById,
+    }),
+    [customOrder, effectiveSortMode, treeItems, updatedAtById],
+  );
+  const parentById = useMemo(() => indexParentFolderIds(sortedTreeItems), [sortedTreeItems]);
+  const hasTreeItems = sortedTreeItems.length > 0;
   const prevSelectedTagsCountRef = useRef(selectedTags.length);
   useEffect(() => {
     if (prevSelectedTagsCountRef.current === 0 && selectedTags.length > 0) {
@@ -174,12 +233,13 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
   useEffect(() => {
     const mode = resourceDialog?.mode;
     if (!mode) return;
+    const explorerEl = explorerRef.current;
     const opener = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null;
     const frame = mode === 'delete' || mode === 'delete-many'
       ? window.requestAnimationFrame(() => {
-        explorerRef.current
+        explorerEl
           ?.querySelector<HTMLElement>('[data-notes-inline-confirm] button.is-danger')
           ?.focus();
       })
@@ -193,7 +253,7 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
         opener.focus();
         return;
       }
-      explorerRef.current?.querySelector<HTMLElement>('[role="treeitem"]')?.focus();
+      explorerEl?.querySelector<HTMLElement>('[role="treeitem"]')?.focus();
     };
   }, [resourceDialog?.mode]);
 
@@ -212,6 +272,10 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
     openInSplit: (item) => {
       if (item.kind === 'folder') return;
       const kind = item.kind;
+      if (onOpenResourceInRightSplit) {
+        void onOpenResourceInRightSplit({ type: kind, id: item.id }, item.name);
+        return;
+      }
       void (async () => {
         await onOpenResource({ type: kind, id: item.id }, item.name);
         onOpenTabInRightSplit(`${kind}:${item.id}`);
@@ -243,6 +307,7 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
     onDialogErrorChange,
     onOpenLearningCreate,
     onOpenResource,
+    onOpenResourceInRightSplit,
     onOpenTabInRightSplit,
     onRequestDeleteTreeItem,
     onResourceDialogChange,
@@ -255,25 +320,89 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
 
   const getTreeMenuItems = useCallback((
     item: NotesWorkspaceTreeItem,
-    helpers: { beginRename: () => void },
-  ): NotesWorkspaceTreeMenuItem[] => resolveNotesTreeMenu(treeMenuEntries, {
-    scope: 'notes-tree',
-    // TreeContextMenu closes the menu after every row it runs
-    closeMenu: () => {},
-    item: {
-      id: item.id,
-      name: item.name,
-      kind: item.kind,
-      favorite: item.favorite,
-      path: item.path,
-      canRename: item.canRename,
-      canMove: item.canMove,
-    },
-    beginRename: helpers.beginRename,
-    createFolderId: resolveCreateFolderId(item) ?? null,
-    canDelete: item.kind === 'folder' ? isStableVfsFolderId(item.id) : true,
-    actions: treeMenuActions,
-  }, t, reportTreeMenuError), [reportTreeMenuError, resolveCreateFolderId, t, treeMenuActions, treeMenuEntries]);
+    helpers: NotesWorkspaceTreeMenuHelpers,
+  ): NotesWorkspaceTreeMenuItem[] => {
+    if (helpers.selectedItems && helpers.selectedItems.length > 1) {
+      const deletable = helpers.selectedItems.filter(
+        (entry) => entry.kind !== 'folder' || isStableVfsFolderId(entry.id),
+      );
+      if (deletable.length === 0) return [];
+      return [
+        {
+          id: 'delete-many',
+          label: t('notesWorkspace.dialog.deleteManyAction', {
+            defaultValue: '将选中的 {{count}} 项移入回收站',
+            count: deletable.length,
+          }),
+          danger: true,
+          onSelect: () => onRequestDeleteTreeItems(deletable),
+        },
+      ];
+    }
+    return resolveNotesTreeMenu(treeMenuEntries, {
+      scope: 'notes-tree',
+      // TreeContextMenu closes the menu after every row it runs
+      closeMenu: () => {},
+      item: {
+        id: item.id,
+        name: item.name,
+        kind: item.kind,
+        favorite: item.favorite,
+        path: item.path,
+        canRename: item.canRename,
+        canMove: item.canMove,
+      },
+      beginRename: helpers.beginRename,
+      createFolderId: resolveCreateFolderId(item) ?? null,
+      canDelete: item.kind === 'folder' ? isStableVfsFolderId(item.id) : true,
+      actions: treeMenuActions,
+    }, t, reportTreeMenuError);
+  }, [
+    onRequestDeleteTreeItems,
+    reportTreeMenuError,
+    resolveCreateFolderId,
+    t,
+    treeMenuActions,
+    treeMenuEntries,
+  ]);
+
+  const handleTreeMoveBatch = useCallback((
+    dragIds: string[],
+    targetId: string,
+    position: NotesWorkspaceDropPosition,
+  ) => {
+    if (effectiveSortMode === 'manual') {
+      setCustomOrder((prev) => {
+        const next = applyTreeCustomReorder({
+          items: sortedTreeItems,
+          customOrder: prev,
+          dragIds,
+          targetId,
+          position,
+        });
+        writePersistedTreeCustomOrder(next);
+        return next;
+      });
+    }
+    const destination = resolveMoveDestinationFolderId(sortedTreeItems, targetId, position);
+    if (destination === null) return;
+    const normalizedDest = destination ?? null;
+    const ordered = position === 'after' ? [...dragIds].reverse() : dragIds;
+    for (const dragId of ordered) {
+      const currentParentId = parentById.get(dragId) ?? null;
+      if (currentParentId !== normalizedDest) {
+        onMoveTreeItem(dragId, targetId, position);
+      }
+    }
+  }, [effectiveSortMode, onMoveTreeItem, parentById, sortedTreeItems]);
+
+  const handleTreeMoveSingle = useCallback((
+    dragId: string,
+    targetId: string,
+    position: NotesWorkspaceDropPosition,
+  ) => {
+    handleTreeMoveBatch([dragId], targetId, position);
+  }, [handleTreeMoveBatch]);
 
   // 新建按资源类型归组；库级操作始终收进菜单，避免侧栏宽度与窗口分级不一致时溢出。
   const explorerCreateActions: ExplorerOverflowAction[] = [
@@ -317,6 +446,22 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
             disabled={!canNavForward}
             onClick={onNavForward}
           ><ArrowRight size={14} /></IconButton>
+          {onOpenDailyNote && (
+            <IconButton
+              data-testid="notes-open-daily-note-btn"
+              label={t('notes:dailyNote.openToday', { defaultValue: '今日学习日记' })}
+              onClick={onOpenDailyNote}
+            ><CalendarCheck size={14} /></IconButton>
+          )}
+          {onToggleCourseBase && (
+            <IconButton
+              data-testid="notes-open-course-base-btn"
+              data-active={courseBaseOpen ? 'true' : undefined}
+              aria-pressed={courseBaseOpen}
+              label={t('notes:courseBase.openView', { defaultValue: '课程知识库' })}
+              onClick={onToggleCourseBase}
+            ><Table size={14} /></IconButton>
+          )}
           <ExplorerOverflowMenu
             label={t('notes:chrome.create')}
             triggerText={t('notes:chrome.create')}
@@ -349,9 +494,9 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
               return;
             }
             if (event.key === 'ArrowDown') {
-              if (treeItems.length > 0) {
+              if (sortedTreeItems.length > 0) {
                 event.preventDefault();
-                const firstId = treeItems[0].id;
+                const firstId = sortedTreeItems[0].id;
                 onSelectTreeItem(firstId);
                 const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
                   ? CSS.escape(firstId)
@@ -402,6 +547,46 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
             <X size={12} />
           </DsButton>
         )}
+        <AppMenu>
+          <AppMenuTrigger asChild>
+            <DsButton
+              variant="ghost"
+              size="sm"
+              className="notes-search-tag-btn"
+              data-testid="notes-tree-sort-trigger"
+              data-sort-mode={effectiveSortMode}
+              data-active={effectiveSortMode !== 'name' ? 'true' : undefined}
+              aria-label={t('notesWorkspace.sort.label', { defaultValue: '排序方式' })}
+              title={t('notesWorkspace.sort.label', { defaultValue: '排序方式' })}
+            >
+              <ArrowsDownUp size={13} aria-hidden />
+            </DsButton>
+          </AppMenuTrigger>
+          <AppMenuContent
+            align="end"
+            width={160}
+            aria-label={t('notesWorkspace.sort.label', { defaultValue: '排序方式' })}
+          >
+            <AppMenuItem
+              checked={effectiveSortMode === 'name'}
+              onClick={() => selectSortMode('name')}
+            >
+              {t('notesWorkspace.sort.byName', { defaultValue: '名称排序' })}
+            </AppMenuItem>
+            <AppMenuItem
+              checked={effectiveSortMode === 'updated'}
+              onClick={() => selectSortMode('updated')}
+            >
+              {t('notesWorkspace.sort.byUpdated', { defaultValue: '最近修改' })}
+            </AppMenuItem>
+            <AppMenuItem
+              checked={effectiveSortMode === 'manual'}
+              onClick={() => selectSortMode('manual')}
+            >
+              {t('notesWorkspace.sort.byManual', { defaultValue: '手动排序' })}
+            </AppMenuItem>
+          </AppMenuContent>
+        </AppMenu>
         <DsButton
           variant="ghost"
           size="sm"
@@ -540,8 +725,9 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
           </p>
           {dialogError && <p className="notes-inline-error" role="alert">{dialogError}</p>}
           <div className="notes-inline-confirm-actions">
-            <button
-              type="button"
+            <DsButton
+              variant="ghost"
+              size="sm"
               disabled={dialogBusy}
               onClick={() => {
                 if (dialogBusy) return;
@@ -550,9 +736,10 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
               }}
             >
               {t('notesWorkspace.dialog.cancel', 'Cancel')}
-            </button>
-            <button
-              type="button"
+            </DsButton>
+            <DsButton
+              variant="danger"
+              size="sm"
               className="is-danger"
               disabled={dialogBusy}
               onClick={() => {
@@ -562,7 +749,7 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
               }}
             >
               {t('notesWorkspace.dialog.delete', 'Delete')}
-            </button>
+            </DsButton>
           </div>
         </div>
       )}
@@ -601,7 +788,7 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
               >
                 <div className="notes-tree-message" data-state="error">
                   <span>{t('notesWorkspace.tree.loadFailed', 'Could not load files')}</span>
-                  <button type="button" onClick={onRetryLoad}>{t('notesWorkspace.tree.retry', 'Retry')}</button>
+                  <DsButton variant="ghost" size="sm" onClick={onRetryLoad}>{t('notesWorkspace.tree.retry', 'Retry')}</DsButton>
                 </div>
               </div>
             ) : !hasTreeItems ? (
@@ -621,7 +808,7 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
                         })}
                       </p>
                       <DsButton
-                        variant="outline"
+                        variant="ghost"
                         size="sm"
                         className="nes-action"
                         onClick={() => {
@@ -642,16 +829,18 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
                         {t('workbench:notesWorkspace.empty.treeTitle')}
                       </p>
                       <div className="nes-tree-empty__actions">
-                        <button
-                          type="button"
+                        <DsButton
+                          variant="default"
+                          size="sm"
                           className="nes-action"
                           onClick={() => onCreateResource('note')}
                         >
                           <FileText size={13} aria-hidden />
                           {t('workbench:notesWorkspace.empty.treeNewNote')}
-                        </button>
-                        <button
-                          type="button"
+                        </DsButton>
+                        <DsButton
+                          variant="ghost"
+                          size="sm"
                           className="nes-action nes-action--ghost"
                           onClick={() => {
                             onDialogErrorChange(null);
@@ -660,7 +849,7 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
                         >
                           <FolderPlus size={13} aria-hidden />
                           {t('workbench:notesWorkspace.empty.treeNewFolder')}
-                        </button>
+                        </DsButton>
                       </div>
                     </>
                   )}
@@ -668,18 +857,20 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
               </div>
             ) : (
               <NotesWorkspaceTree
-                items={[...treeItems]}
+                items={sortedTreeItems}
                 expandedIds={expandedIds}
                 selectedId={selectedTreeId ?? selectedFolderId}
                 activeId={activeTabId}
                 showRoot={false}
+                allowSiblingReorder={effectiveSortMode === 'manual'}
                 aria-busy={loading}
                 rootLabel={t('notesWorkspace.tree.root')}
                 onToggleExpand={onToggleTreeExpand}
                 onExpand={onExpandTreeFolder}
                 onSelect={onSelectTreeItem}
                 onOpen={onOpenTreeItem}
-                onMove={onMoveTreeItem}
+                onMove={handleTreeMoveSingle}
+                onMoveMany={handleTreeMoveBatch}
                 onRename={onRenameTreeItem}
                 onDelete={onRequestDeleteTreeItem}
                 onDeleteMany={onRequestDeleteTreeItems}

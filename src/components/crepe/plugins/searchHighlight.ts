@@ -109,6 +109,29 @@ interface TextblockProjection {
 }
 
 const INLINE_BARRIER = '\uFFFC';
+export const SEARCH_DOC_CHANGE_DEBOUNCE_MS = 120;
+
+function extractSearchableAtomText(child: ProseNode): string | null {
+  const typeName = child.type.name;
+  if (typeName === 'wikilink') {
+    const label = typeof child.attrs?.label === 'string' ? child.attrs.label : '';
+    const target = typeof child.attrs?.target === 'string' ? child.attrs.target : '';
+    const display = label || target;
+    return display.length > 0 ? display : null;
+  }
+  if (typeName === 'mention') {
+    const raw =
+      child.attrs?.label ??
+      child.attrs?.title ??
+      child.attrs?.name ??
+      child.attrs?.target ??
+      child.attrs?.id ??
+      '';
+    const display = typeof raw === 'string' ? raw : String(raw ?? '');
+    return display.length > 0 ? display : null;
+  }
+  return null;
+}
 
 /**
  * 编译用户输入的正则查询。优先带 `u` flag（正确处理码点），
@@ -157,8 +180,9 @@ function foldTextWithOffsets(raw: string): FoldedText {
 
 /**
  * Flatten one textblock so adjacent text nodes separated only by marks remain
- * searchable as a single string. Non-text inline nodes are explicit barriers:
- * a match must never jump across a hard break, image, mention, or other atom.
+ * searchable as a single string. Searchable inline atoms (`wikilink`, `mention`)
+ * project their visible label/target back to `[nodePos, nodePos + nodeSize]`;
+ * non-text inline atoms (`hard_break`, `image`, etc.) remain explicit barriers.
  */
 function projectTextblock(node: ProseNode, blockPos: number): TextblockProjection {
   let text = '';
@@ -167,11 +191,24 @@ function projectTextblock(node: ProseNode, blockPos: number): TextblockProjectio
   const barriers: number[] = [];
 
   node.forEach((child, childOffset) => {
+    const nodePos = blockPos + 1 + childOffset;
     if (child.isText && child.text) {
       text += child.text;
       for (let i = 0; i < child.text.length; i += 1) {
-        docStartByUnit.push(blockPos + 1 + childOffset + i);
-        docEndByUnit.push(blockPos + 1 + childOffset + i + 1);
+        docStartByUnit.push(nodePos + i);
+        docEndByUnit.push(nodePos + i + 1);
+        barriers.push(0);
+      }
+      return;
+    }
+
+    const atomText = extractSearchableAtomText(child);
+    if (atomText !== null) {
+      const nodeEnd = nodePos + child.nodeSize;
+      text += atomText;
+      for (let i = 0; i < atomText.length; i += 1) {
+        docStartByUnit.push(nodePos);
+        docEndByUnit.push(nodeEnd);
         barriers.push(0);
       }
       return;
@@ -203,6 +240,7 @@ function collectMatchesInTextblock(
   const q = caseSensitive ? query : query.toLowerCase();
   const matches: SearchMatch[] = [];
   let previousRawTo = -1;
+  let previousDocTo = -1;
   let idx = text.indexOf(q);
 
   while (idx !== -1) {
@@ -219,9 +257,10 @@ function collectMatchesInTextblock(
     if (accepted) {
       const from = projection.docStartByUnit[rawStart];
       const to = projection.docEndByUnit[rawEnd - 1];
-      if (from >= 0 && to >= from) {
+      if (from >= 0 && to > from && from >= previousDocTo) {
         matches.push({ from, to });
         previousRawTo = rawEnd;
+        previousDocTo = to;
       }
     }
 
@@ -242,6 +281,7 @@ function collectRegexMatchesInTextblock(
 ): SearchMatch[] {
   const raw = projection.text;
   const matches: SearchMatch[] = [];
+  let previousDocTo = -1;
   regex.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = regex.exec(raw)) !== null) {
@@ -258,8 +298,11 @@ function collectRegexMatchesInTextblock(
     if (!crossesBarrier && (!wholeWord || isWholeWordMatch(raw, rawStart, rawEnd))) {
       const from = projection.docStartByUnit[rawStart];
       const to = projection.docEndByUnit[rawEnd - 1];
-      if (from >= 0 && to >= from) {
-        matches.push({ from, to, captures: Array.from(m) });
+      if (from >= 0 && to > from) {
+        if (from >= previousDocTo) {
+          matches.push({ from, to, captures: Array.from(m) });
+          previousDocTo = to;
+        }
         accepted = true;
       }
     }
@@ -390,6 +433,9 @@ export function replaceAllSearchMatches(
       if (end > consumed) nodes.push(next.doc.type.schema.text(text.slice(consumed, end), node.marks));
       consumed = end;
     });
+    if (text.length > consumed) {
+      nodes.push(next.doc.type.schema.text(text.slice(consumed)));
+    }
     next = next.replaceWith(match.from, match.to, Fragment.fromArray(nodes));
   }
   return next;
@@ -419,6 +465,21 @@ function buildState(
   return { query, activeIndex: clamped, caseSensitive, wholeWord, useRegex, matches, decorations };
 }
 
+function mapHighlightState(state: SearchHighlightState, tr: Transaction): SearchHighlightState {
+  if (!state.query) return state;
+  const decorations = state.decorations.map(tr.mapping, tr.doc);
+  const matches: SearchMatch[] = [];
+  for (const m of state.matches) {
+    const from = tr.mapping.map(m.from, 1);
+    const to = tr.mapping.map(m.to, -1);
+    if (from < to) {
+      matches.push(m.captures ? { from, to, captures: m.captures } : { from, to });
+    }
+  }
+  const activeIndex = matches.length === 0 ? 0 : Math.min(Math.max(state.activeIndex, 0), matches.length - 1);
+  return { ...state, activeIndex, matches, decorations };
+}
+
 const emptyState = (): SearchHighlightState => ({
   query: '',
   activeIndex: 0,
@@ -435,10 +496,30 @@ const viewHighlights = new WeakMap<EditorState, SearchHighlightState>();
 export function setSearchHighlight(view: EditorView, meta: SearchHighlightMeta): void {
   const previous = viewHighlights.get(view.state) ?? emptyState();
   const query = meta.query ?? previous.query;
-  viewHighlights.set(view.state, query ? buildState(view.state.doc, query,
-    meta.activeIndex ?? previous.activeIndex, meta.caseSensitive ?? previous.caseSensitive,
-    meta.wholeWord ?? previous.wholeWord, meta.useRegex ?? previous.useRegex,
-    meta.matches ?? previous.matches) : emptyState());
+  const caseSensitive = meta.caseSensitive ?? previous.caseSensitive;
+  const wholeWord = meta.wholeWord ?? previous.wholeWord;
+  const useRegex = meta.useRegex ?? previous.useRegex;
+  const canReuseMatches =
+    meta.matches === undefined &&
+    previous.query.length > 0 &&
+    query === previous.query &&
+    caseSensitive === previous.caseSensitive &&
+    wholeWord === previous.wholeWord &&
+    useRegex === previous.useRegex;
+  viewHighlights.set(
+    view.state,
+    query
+      ? buildState(
+          view.state.doc,
+          query,
+          meta.activeIndex ?? (query !== previous.query ? 0 : previous.activeIndex),
+          caseSensitive,
+          wholeWord,
+          useRegex,
+          meta.matches ?? (canReuseMatches ? previous.matches : undefined),
+        )
+      : emptyState(),
+  );
   view.updateState(view.state);
 }
 
@@ -449,7 +530,7 @@ export const searchHighlightPlugin = $prose(() =>
       init: emptyState,
       apply(tr, value, oldState, newState) {
         const local = viewHighlights.get(oldState);
-        if (local) viewHighlights.set(newState, tr.docChanged ? emptyState() : local);
+        if (local) viewHighlights.set(newState, tr.docChanged ? mapHighlightState(local, tr) : local);
         const meta = tr.getMeta(searchHighlightKey) as SearchHighlightMeta | undefined;
         if (meta) {
           const nextQuery = meta.query ?? value.query;
@@ -459,19 +540,12 @@ export const searchHighlightPlugin = $prose(() =>
           // 新查询从第一个匹配开始；同查询导航沿用传入索引
           const nextIndex = meta.activeIndex ?? (nextQuery !== value.query ? 0 : value.activeIndex);
           if (!nextQuery) return emptyState();
-           return buildState(tr.doc, nextQuery, nextIndex, nextCase, nextWhole, nextRegex,
-             meta.matches ?? (!tr.docChanged && nextQuery === value.query && nextRegex === value.useRegex ? value.matches : undefined));
+          return buildState(tr.doc, nextQuery, nextIndex, nextCase, nextWhole, nextRegex,
+            meta.matches ?? (!tr.docChanged && nextQuery === value.query && nextRegex === value.useRegex ? value.matches : undefined));
         }
         if (tr.docChanged) {
           if (!value.query) return value;
-          return buildState(
-            tr.doc,
-            value.query,
-            value.activeIndex,
-            value.caseSensitive,
-            value.wholeWord,
-            value.useRegex,
-          );
+          return mapHighlightState(value, tr);
         }
         return value;
       },
@@ -481,12 +555,43 @@ export const searchHighlightPlugin = $prose(() =>
         return viewHighlights.get(state)?.decorations ?? searchHighlightKey.getState(state)?.decorations ?? DecorationSet.empty;
       },
     },
-    view: () => ({
-      update(view, previous) {
-        if (view.state.doc !== previous.doc) {
-          view.dom.dispatchEvent(new CustomEvent('notes-search-document-changed'));
+    view: () => {
+      let docChangeTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearDocChangeTimer = () => {
+        if (docChangeTimer !== null) {
+          clearTimeout(docChangeTimer);
+          docChangeTimer = null;
         }
-      },
-    }),
+      };
+      return {
+        update(view, previous) {
+          if (view.state.doc !== previous.doc) {
+            clearDocChangeTimer();
+            docChangeTimer = setTimeout(() => {
+              docChangeTimer = null;
+              if (view.isDestroyed) return;
+              const pluginState = searchHighlightKey.getState(view.state);
+              if (pluginState?.query && !pluginState.useRegex && !viewHighlights.get(view.state)?.query) {
+                view.dispatch(
+                  view.state.tr
+                    .setMeta(searchHighlightKey, {
+                      query: pluginState.query,
+                      activeIndex: pluginState.activeIndex,
+                      caseSensitive: pluginState.caseSensitive,
+                      wholeWord: pluginState.wholeWord,
+                      useRegex: false,
+                    })
+                    .setMeta('addToHistory', false),
+                );
+              }
+              view.dom.dispatchEvent(new CustomEvent('notes-search-document-changed'));
+            }, SEARCH_DOC_CHANGE_DEBOUNCE_MS);
+          }
+        },
+        destroy() {
+          clearDocChangeTimer();
+        },
+      };
+    },
   })
 );

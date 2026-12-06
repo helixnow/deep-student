@@ -17,15 +17,19 @@
   overflow: hidden;
   overflow-wrap: anywhere;
   font-family: var(--notes-font-family, inherit);
-  font-size: var(--notes-doc-title-size, 32px);
+  font-size: var(--notes-doc-title-size, calc(32px * var(--font-size-scale, 1)));
   font-weight: var(--notes-doc-title-weight, 650);
   line-height: var(--notes-doc-title-lh, 1.25);
   letter-spacing: -0.01em;
 }
 
 @container (width <= 560px) {
-  .notes-document-title {
-    font-size: calc(28px * var(--font-size-scale, 1));
+  .notes-document-header {
+    --notes-doc-title-size: calc(30px * var(--font-size-scale, 1));
+  }
+
+  .notes-document-header[data-notes-small-text='true'] {
+    --notes-doc-title-size: calc(26px * var(--font-size-scale, 1));
   }
 
   .notes-document-breadcrumbs {
@@ -38,14 +42,23 @@
 }
 
 @container (width <= 480px) {
-  .notes-document-title {
-    font-size: calc(26px * var(--font-size-scale, 1));
+  .notes-document-header {
+    --notes-doc-title-size: calc(28px * var(--font-size-scale, 1));
+  }
+
+  .notes-document-header[data-notes-small-text='true'] {
+    --notes-doc-title-size: calc(25px * var(--font-size-scale, 1));
   }
 }
 
 @container (width <= 460px) {
-  .notes-document-title {
-    font-size: calc(24px * var(--font-size-scale, 1));
+  /* 保持严格高于正文 H1（16px * 1.625 = 26px；smallText 下 14px * 1.625 = 22.75px），杜绝窄分屏字阶倒挂 */
+  .notes-document-header {
+    --notes-doc-title-size: calc(27px * var(--font-size-scale, 1));
+  }
+
+  .notes-document-header[data-notes-small-text='true'] {
+    --notes-doc-title-size: calc(24px * var(--font-size-scale, 1));
   }
 
   .notes-document-breadcrumbs .notes-breadcrumb-label {
@@ -59,122 +72,6 @@
   .notes-document-affordance {
     padding: 0 6px;
     font-size: 12px;
-  }
-}
-
-.notes-doc-stats {
-  position: relative;
-}
-
-.notes-doc-stats-trigger {
-  cursor: default;
-  border-radius: var(--notes-radius-control, 5px);
-  transition: color var(--notes-hover-transition, 120ms ease);
-}
-
-.notes-doc-stats:hover .notes-doc-stats-trigger,
-.notes-doc-stats:focus-within .notes-doc-stats-trigger {
-  color: hsl(var(--foreground) / 85%);
-}
-
-/* 触屏：触发器文本仅 ~15px 高，伪元素撑出 ≥44px 命中区
- * （tabIndex=0，点按聚焦经 :focus-within 展开统计详情） */
-@media (pointer: coarse) {
-  .notes-doc-stats-trigger {
-    position: relative;
-  }
-
-  .notes-doc-stats-trigger::after {
-    content: '';
-    position: absolute;
-    inset: -15px -3px;
-  }
-}
-
-.notes-doc-stats-detail {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: 30;
-  min-width: 168px;
-  max-width: calc(100cqi - 16px);
-  padding: 8px 10px;
-  border: 1px solid hsl(var(--border));
-  border-radius: var(--notes-radius-popup, 12px);
-  background: hsl(var(--popover));
-  color: hsl(var(--popover-foreground));
-  box-shadow: var(--notes-popover-shadow, 0 8px 24px hsl(var(--shadow-base) / 14%));
-  opacity: 0;
-  transform: translateY(-2px) scale(0.98);
-  transform-origin: top right;
-  pointer-events: none;
-  transition:
-    opacity 150ms var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1)),
-    transform 150ms var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1));
-}
-
-.notes-doc-stats:hover .notes-doc-stats-detail,
-.notes-doc-stats:focus-within .notes-doc-stats-detail {
-  opacity: 1;
-  transform: translateY(0) scale(1);
-  pointer-events: auto;
-}
-
-.notes-doc-stats-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 16px;
-  min-height: 22px;
-  font-size: 11px;
-  line-height: 1.4;
-}
-
-.notes-doc-stats-row dt {
-  color: hsl(var(--muted-foreground));
-}
-
-.notes-doc-stats-row dd {
-  margin: 0;
-  font-variant-numeric: tabular-nums;
-  color: hsl(var(--foreground) / 90%);
-}
-
-/* 保存状态：saved 对勾淡入（200ms），saving 呼吸点复用
- * CrepeEditor.css 的 .notes-save-status-dot[data-status="saving"]。 */
-.notes-save-status-check {
-  display: inline-flex;
-  flex: 0 0 auto;
-  color: hsl(var(--success));
-  animation: notes-save-check-in 200ms var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1)) both;
-}
-
-.notes-save-status-warn {
-  display: inline-flex;
-  flex: 0 0 auto;
-  color: hsl(var(--destructive) / 85%);
-  animation: notes-save-fade-in 150ms var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1)) both;
-}
-
-@keyframes notes-save-check-in {
-  from {
-    opacity: 0;
-    transform: scale(0.6);
-  }
-
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
-@keyframes notes-save-fade-in {
-  from {
-    opacity: 0;
-  }
-
-  to {
-    opacity: 1;
   }
 }
 
@@ -316,21 +213,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .notes-doc-stats-detail {
-    transition: none;
-    transform: none;
-  }
-
-  .notes-doc-stats:hover .notes-doc-stats-detail,
-  .notes-doc-stats:focus-within .notes-doc-stats-detail {
-    transform: none;
-  }
-
-  .notes-save-status-check,
-  .notes-save-status-warn {
-    animation: none;
-  }
-
   .notes-breadcrumb-item,
   .notes-breadcrumb-popover-item,
   .notes-document-affordances,

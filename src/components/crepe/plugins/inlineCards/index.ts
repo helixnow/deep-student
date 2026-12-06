@@ -63,22 +63,91 @@ export function createInlineCardIndicatorElement(
   return pill;
 }
 
-export function buildInlineCardDecorations(doc: ProseNode, noteId: string): DecorationSet {
-  const matches = compileInlineCardsFromDoc(doc, { noteId });
-  if (matches.length === 0) return DecorationSet.empty;
+interface CachedInlineCardEntry {
+  relWidgetPos: number;
+  key: string;
+  kind: InlineCardKind;
+  cardCount: number;
+}
 
-  const decorations = matches.map((match) =>
+const blockCardsCache = new WeakMap<ProseNode, Map<string, readonly CachedInlineCardEntry[]>>();
+
+function scanRootBlockInlineCards(
+  docType: ProseNode['type'],
+  block: ProseNode,
+  noteId: string,
+): readonly CachedInlineCardEntry[] {
+  let byNote = blockCardsCache.get(block);
+  if (byNote) {
+    const cached = byNote.get(noteId);
+    if (cached !== undefined) return cached;
+  }
+  const singleDoc = docType.create(null, [block]);
+  const matches = compileInlineCardsFromDoc(singleDoc, { noteId });
+  const entries: CachedInlineCardEntry[] = matches.map((match) => ({
+    relWidgetPos: match.widgetPos,
+    key: match.key,
+    kind: match.kind,
+    cardCount: match.cardCount,
+  }));
+  if (!byNote) {
+    byNote = new Map();
+    blockCardsCache.set(block, byNote);
+  }
+  byNote.set(noteId, entries);
+  return entries;
+}
+
+function createDecorationsForBlock(
+  entries: readonly CachedInlineCardEntry[],
+  blockOffset: number,
+): Decoration[] {
+  return entries.map((entry) =>
     Decoration.widget(
-      match.widgetPos,
-      () => createInlineCardIndicatorElement(match.kind, match.cardCount),
+      blockOffset + entry.relWidgetPos,
+      () => createInlineCardIndicatorElement(entry.kind, entry.cardCount),
       {
         side: 1,
-        key: match.key,
+        key: entry.key,
         ignoreSelection: true,
       },
     ),
   );
-  return DecorationSet.create(doc, decorations);
+}
+
+export function buildInlineCardDecorations(doc: ProseNode, noteId: string): DecorationSet {
+  const cleanNoteId = noteId.trim();
+  if (!cleanNoteId) return DecorationSet.empty;
+
+  const decorations: Decoration[] = [];
+  doc.forEach((block, offset) => {
+    const entries = scanRootBlockInlineCards(doc.type, block, cleanNoteId);
+    if (entries.length > 0) {
+      decorations.push(...createDecorationsForBlock(entries, offset));
+    }
+  });
+  return decorations.length === 0 ? DecorationSet.empty : DecorationSet.create(doc, decorations);
+}
+
+function collectDirtyNewDocRanges(tr: Parameters<NonNullable<Plugin<DecorationSet>['spec']['state']>['apply']>[0]): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  for (let i = 0; i < tr.steps.length; i += 1) {
+    const stepMap = tr.mapping.maps[i];
+    const rest = tr.mapping.slice(i + 1);
+    let hadRange = false;
+    stepMap.forEach((_oldStart, _oldEnd, newStart, newEnd) => {
+      hadRange = true;
+      ranges.push([rest.map(newStart, -1), rest.map(newEnd, 1)]);
+    });
+    if (!hadRange) {
+      const stepPos = (tr.steps[i] as { pos?: unknown }).pos;
+      if (typeof stepPos === 'number') {
+        const mapped = rest.map(stepPos, 1);
+        ranges.push([mapped, mapped]);
+      }
+    }
+  }
+  return ranges;
 }
 
 export function createInlineCardsProsePlugin(
@@ -86,6 +155,7 @@ export function createInlineCardsProsePlugin(
 ): Plugin<DecorationSet> {
   let boundView: EditorView | null = null;
   let domComposing = false;
+  let lastNoteId = '';
 
   const isViewComposing = (): boolean => Boolean(domComposing || boundView?.composing);
 
@@ -103,22 +173,64 @@ export function createInlineCardsProsePlugin(
       };
     },
     state: {
-      init: (_config, state) => buildInlineCardDecorations(state.doc, resolveNoteId(config)),
+      init: (_config, state) => {
+        const currentNoteId = resolveNoteId(config);
+        lastNoteId = currentNoteId;
+        return buildInlineCardDecorations(state.doc, currentNoteId);
+      },
       apply: (tr, oldSet, _oldState, newState) => {
+        const currentNoteId = resolveNoteId(config);
         const meta = tr.getMeta(inlineCardsPluginKey) as InlineCardsMeta | undefined;
         if (meta?.forceRebuild) {
           if (isViewComposing()) {
             return oldSet.map(tr.mapping, tr.doc);
           }
-          return buildInlineCardDecorations(newState.doc, resolveNoteId(config));
+          lastNoteId = currentNoteId;
+          return buildInlineCardDecorations(newState.doc, currentNoteId);
         }
         if (!tr.docChanged) {
+          if (currentNoteId !== lastNoteId && !isViewComposing()) {
+            lastNoteId = currentNoteId;
+            return buildInlineCardDecorations(newState.doc, currentNoteId);
+          }
           return oldSet;
         }
         if (isViewComposing() || Boolean(tr.getMeta('composition'))) {
           return oldSet.map(tr.mapping, tr.doc);
         }
-        return buildInlineCardDecorations(newState.doc, resolveNoteId(config));
+        if (currentNoteId !== lastNoteId || tr.steps.length === 0) {
+          lastNoteId = currentNoteId;
+          return buildInlineCardDecorations(newState.doc, currentNoteId);
+        }
+
+        const dirtyRanges = collectDirtyNewDocRanges(tr);
+        if (dirtyRanges.length === 0) {
+          return oldSet.map(tr.mapping, newState.doc);
+        }
+
+        let nextSet = oldSet.map(tr.mapping, newState.doc);
+        const added: Decoration[] = [];
+        newState.doc.forEach((block, offset) => {
+          const blockEnd = offset + block.nodeSize;
+          const touched = dirtyRanges.some(([from, to]) => from <= blockEnd && to >= offset);
+          if (!touched) return;
+
+          if (block.nodeSize >= 2) {
+            const stale = nextSet.find(offset + 1, blockEnd - 1);
+            if (stale.length > 0) {
+              nextSet = nextSet.remove(stale);
+            }
+          }
+          const entries = scanRootBlockInlineCards(newState.doc.type, block, currentNoteId);
+          if (entries.length > 0) {
+            added.push(...createDecorationsForBlock(entries, offset));
+          }
+        });
+
+        if (added.length > 0) {
+          nextSet = nextSet.add(newState.doc, added);
+        }
+        return nextSet;
       },
     },
     props: {

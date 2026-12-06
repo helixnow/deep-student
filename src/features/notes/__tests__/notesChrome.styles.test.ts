@@ -11,10 +11,10 @@ afterEach(() => document.querySelectorAll('[data-chrome-test]').forEach((element
 
 describe('notes preset CSS', () => {
   it.each([
-    // [开关, --notes-content-max-w, --notes-block-gap, --notes-body-size]：版心对齐 Notion 默认 708px
-    ['default', 'calc(var(--notes-text-w) + 2 * var(--notes-gutter))', '0.55em', 'calc(16px * var(--font-size-scale, 1))'],
-    ['smallText', 'calc(var(--notes-text-w) + 2 * var(--notes-gutter))', '0.65em', 'calc(14px * var(--font-size-scale, 1))'],
-    ['fullWidth', '100%', '0.55em', 'calc(16px * var(--font-size-scale, 1))'],
+    // [开关, --notes-content-max-w, --notes-block-gap, --notes-body-size]：版心对齐 Notion 默认 708px，段距舒展防粘连
+    ['default', 'calc(var(--notes-text-w) + 2 * var(--notes-gutter))', '0.72em', 'calc(16px * var(--font-size-scale, 1))'],
+    ['smallText', 'calc(var(--notes-text-w) + 2 * var(--notes-gutter))', '0.58em', 'calc(14px * var(--font-size-scale, 1))'],
+    ['fullWidth', '100%', '0.72em', 'calc(16px * var(--font-size-scale, 1))'],
   ])('applies %s to the actual shell and keeps that column in focus mode', (toggle, maxW, gap, size) => {
     const style = document.createElement('style');
     style.dataset.chromeTest = '';
@@ -39,10 +39,19 @@ describe('notes preset CSS', () => {
     expect(getComputedStyle(shell).getPropertyValue('--notes-content-max-w').trim()).toBe(maxW);
     expect(getComputedStyle(shell).getPropertyValue('--notes-block-gap').trim()).toBe(gap);
     expect(getComputedStyle(shell).getPropertyValue('--notes-body-size').trim()).toBe(size);
+    if (toggle === 'fullWidth') {
+      expect(getComputedStyle(shell).getPropertyValue('--notes-gutter').trim()).toBe('clamp(24px, 4cqi, 64px)');
+    }
     shell.dataset.focusMode = 'true';
     expect(getComputedStyle(content).maxWidth).toBe(normal);
     expect(normal).toBe('var(--notes-content-max-w, 816px)');
     expect(getComputedStyle(shell).getPropertyValue('--notes-content-max-w').trim()).toBe(maxW);
     expect(header.isConnected).toBe(true);
+  });
+
+  it('keeps a single --notes-gutter source in typography and compact 24px block handle in 460–680px fine-pointer split', () => {
+    expect(chrome).not.toMatch(/\.notes-crepe-shell\s*\{[^}]*--notes-gutter:/s);
+    expect(chrome).toMatch(/@container notes-shell \(max-width:\s*680px\)[\s\S]*@media \(pointer:\s*fine\)[\s\S]*\.milkdown-block-handle\s*\{[^}]*width:\s*24px/s);
+    expect(chrome).toContain(".notes-editor-header-section[data-chrome-portaled='true']:not(:has(> :not([hidden])))");
   });
 });

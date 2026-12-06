@@ -659,3 +659,400 @@ describe('non-destructive companion review and save-as copy placement (WP-2)', (
     expect(noteRepository.getNoteLocation(updatedCopy.noteId, db())?.folderId).toBe('fld_physics_authorized');
   });
 });
+
+describe('W1-3 SOTA upgrades: paginated note_read, truncated-set guard, targeted append/replace, and note_links', () => {
+  it('supports 12k default / 30k paginated note_read with fenced-code-safe headings and blocks blind note_set on partially read long notes', async () => {
+    const longBody = [
+      '## 第一章 导论',
+      '```python',
+      '# 代码注释不是标题',
+      '```',
+      'A'.repeat(13_000),
+      '## 第二章 进阶推导',
+      'B'.repeat(4_000),
+    ].join('\n');
+    const note = noteRepository.createNote({ title: '长篇量子力学讲义', content: longBody }, db());
+    const exec = executor();
+
+    // First default read returns first 12,000 chars + full outline headings + hasMore=true
+    const page1 = await exec.execute(call('builtin-note_read', { note_id: note.id }), context());
+    expect(page1.success).toBe(true);
+    const out1 = page1.output as Record<string, unknown>;
+    expect(out1.returnedChars).toBe(12_000);
+    expect(out1.hasMore).toBe(true);
+    expect(out1.truncated).toBe(true);
+    expect(out1.nextOffset).toBe(12_000);
+    expect(out1.headings).toEqual([
+      expect.objectContaining({ level: 2, text: '第一章 导论', line: 1 }),
+      expect.objectContaining({ level: 2, text: '第二章 进阶推导' }),
+    ]);
+
+    // Blind note_set before reading tail is rejected with NOTE_TRUNCATED_READ_GUARD
+    const blindSet = await exec.execute(
+      call('builtin-note_set', {
+        note_id: note.id,
+        content: '截断覆盖风险稿',
+        expected_updated_at: note.updatedAt,
+      }),
+      context(),
+    );
+    expect(blindSet.success).toBe(false);
+    expect(JSON.parse(blindSet.error!) as Record<string, unknown>).toMatchObject({
+      code: 'NOTE_TRUNCATED_READ_GUARD',
+      noteId: note.id,
+    });
+    expect(noteRepository.getNoteContent(note.id, db())).toBe(longBody);
+
+    // Read remaining tail via offset + max_chars -> note_set now succeeds
+    const page2 = await exec.execute(
+      call('builtin-note_read', {
+        note_id: note.id,
+        offset: 12_000,
+        max_chars: 30_000,
+      }),
+      context(),
+    );
+    expect(page2.success).toBe(true);
+    expect((page2.output as Record<string, unknown>).hasMore).toBe(false);
+
+    const fullSet = await exec.execute(
+      call('builtin-note_set', {
+        note_id: note.id,
+        content: '完整阅读后安全重写正文',
+        expected_updated_at: note.updatedAt,
+      }),
+      context(),
+    );
+    expect(fullSet.success).toBe(true);
+    expect(noteRepository.getNoteContent(note.id, db())).toBe('完整阅读后安全重写正文');
+  });
+
+  it('supports position=section_end/after_heading on note_append and section + replace_all=false uniqueness guard on note_replace', async () => {
+    const initial = [
+      '## 概念定义',
+      '核心结论：待补充',
+      '## 典型例题',
+      '核心结论：待补充',
+      '解析步骤一',
+    ].join('\n');
+    const note = noteRepository.createNote({ title: '电磁学笔记', content: initial }, db());
+    const exec = executor();
+
+    // replace_all=false across whole document with 2 occurrences fails closed instead of clobbering both
+    const ambiguous = await exec.execute(
+      call('builtin-note_replace', {
+        note_id: note.id,
+        search: '核心结论：待补充',
+        replace: '核心结论：法拉第电磁感应定律',
+        replace_all: false,
+        expected_updated_at: note.updatedAt,
+      }),
+      context(),
+    );
+    expect(ambiguous.success).toBe(false);
+    expect(ambiguous.error).toContain('2 处匹配项');
+
+    // Scoped by section='概念定义' + replace_all=false mutates ONLY that section!
+    const scopedReplace = await exec.execute(
+      call('builtin-note_replace', {
+        note_id: note.id,
+        section: '概念定义',
+        search: '核心结论：待补充',
+        replace: '核心结论：法拉第电磁感应定律',
+        replace_all: false,
+        expected_updated_at: note.updatedAt,
+      }),
+      context(),
+    );
+    expect(scopedReplace.success).toBe(true);
+    const afterReplace = noteRepository.getNote(note.id, db())!;
+    expect(noteRepository.getNoteContent(note.id, db())).toBe([
+      '## 概念定义',
+      '核心结论：法拉第电磁感应定律',
+      '## 典型例题',
+      '核心结论：待补充',
+      '解析步骤一',
+    ].join('\n'));
+
+    // note_append with position='after_heading' inserts immediately below heading
+    const afterHeadingAppend = await exec.execute(
+      call('builtin-note_append', {
+        note_id: note.id,
+        section: '典型例题',
+        position: 'after_heading',
+        content: '> 审题提示：注意磁通量方向',
+        expected_updated_at: afterReplace.updatedAt,
+      }),
+      context(),
+    );
+    expect(afterHeadingAppend.success).toBe(true);
+    expect(noteRepository.getNoteContent(note.id, db())).toBe([
+      '## 概念定义',
+      '核心结论：法拉第电磁感应定律',
+      '## 典型例题',
+      '',
+      '> 审题提示：注意磁通量方向',
+      '核心结论：待补充',
+      '解析步骤一',
+    ].join('\n'));
+  });
+
+  it('exposes outgoingLinks, backlinks, unlinkedMentions, and unresolvedLinks via builtin-note_links and note_read(include_links) while respecting scope isolation', async () => {
+    const target = noteRepository.createNote({
+      title: '拉格朗日中值定理',
+      content: '参见 [[罗尔定理]] 与未建笔记 [[柯西中值定理]]。',
+    }, db());
+    const rols = noteRepository.createNote({
+      title: '罗尔定理',
+      content: '它是微积分中值定理的基础。',
+    }, db());
+    const linkedPeer = noteRepository.createNote({
+      title: '导数应用总结',
+      content: '证明单调性常用 [[拉格朗日中值定理#几何意义|中值定理]]。',
+    }, db());
+    const unlinkedPeer = noteRepository.createNote({
+      title: '高数错题复盘',
+      content: '本题漏用了拉格朗日中值定理导致放缩失败。',
+    }, db());
+    noteRepository.createNote({
+      title: '__memory_secret__',
+      content: '隐藏系统笔记提及拉格朗日中值定理与 [[拉格朗日中值定理]]',
+    }, db());
+
+    const exec = executor();
+    const linksRes = await exec.execute(
+      call('builtin-note_links', {
+        note_id: target.id,
+        include_unresolved: true,
+      }),
+      context(),
+    );
+    expect(linksRes.success).toBe(true);
+    const linksOut = linksRes.output as {
+      outgoingLinks: Array<{ targetId: string | null; targetTitle: string; resolved: boolean }>;
+      backlinks: Array<{ sourceId: string; sourceTitle: string }>;
+      unlinkedMentions: Array<{ id: string; title: string }>;
+      unresolvedLinks: Array<{ sourceId: string; targetTitle: string }>;
+    };
+
+    expect(linksOut.outgoingLinks).toEqual([
+      expect.objectContaining({ targetId: rols.id, targetTitle: '罗尔定理', resolved: true }),
+      expect.objectContaining({ targetId: null, targetTitle: '柯西中值定理', resolved: false }),
+    ]);
+    expect(linksOut.backlinks.map((b) => b.sourceId)).toEqual([linkedPeer.id]);
+    expect(linksOut.unlinkedMentions.map((m) => m.id)).toEqual([unlinkedPeer.id]);
+    expect(linksOut.unresolvedLinks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ sourceId: target.id, targetTitle: '柯西中值定理' }),
+      ]),
+    );
+
+    // Single-RTT include_links on builtin-note_read
+    const readWithLinks = await exec.execute(
+      call('builtin-note_read', { note_id: target.id, include_links: true }),
+      context(),
+    );
+    expect(readWithLinks.success).toBe(true);
+    expect((readWithLinks.output as { backlinks: Array<{ sourceId: string }> }).backlinks.map((b) => b.sourceId))
+      .toEqual([linkedPeer.id]);
+  });
+});
+
+
+describe('W1-3 SOTA upgrades: paginated note_read, truncated-set guard, targeted append/replace, and note_links', () => {
+  it('supports 12k default / 30k paginated note_read with fenced-code-safe headings and blocks blind note_set on partially read long notes', async () => {
+    const longBody = [
+      '## 第一章 导论',
+      '```python',
+      '# 代码注释不是标题',
+      '```',
+      'A'.repeat(13_000),
+      '## 第二章 进阶推导',
+      'B'.repeat(4_000),
+    ].join('\n');
+    const note = noteRepository.createNote({ title: '长篇量子力学讲义', content: longBody }, db());
+    const exec = executor();
+
+    // First default read returns first 12,000 chars + full outline headings + hasMore=true
+    const page1 = await exec.execute(call('builtin-note_read', { note_id: note.id }), context());
+    expect(page1.success).toBe(true);
+    const out1 = page1.output as Record<string, unknown>;
+    expect(out1.returnedChars).toBe(12_000);
+    expect(out1.hasMore).toBe(true);
+    expect(out1.truncated).toBe(true);
+    expect(out1.nextOffset).toBe(12_000);
+    expect(out1.headings).toEqual([
+      expect.objectContaining({ level: 2, text: '第一章 导论', line: 1 }),
+      expect.objectContaining({ level: 2, text: '第二章 进阶推导' }),
+    ]);
+
+    // Blind note_set before reading tail is rejected with NOTE_TRUNCATED_READ_GUARD
+    const blindSet = await exec.execute(
+      call('builtin-note_set', {
+        note_id: note.id,
+        content: '截断覆盖风险稿',
+        expected_updated_at: note.updatedAt,
+      }),
+      context(),
+    );
+    expect(blindSet.success).toBe(false);
+    expect(JSON.parse(blindSet.error!) as Record<string, unknown>).toMatchObject({
+      code: 'NOTE_TRUNCATED_READ_GUARD',
+      noteId: note.id,
+    });
+    expect(noteRepository.getNoteContent(note.id, db())).toBe(longBody);
+
+    // Read remaining tail via offset + max_chars -> note_set now succeeds
+    const page2 = await exec.execute(
+      call('builtin-note_read', {
+        note_id: note.id,
+        offset: 12_000,
+        max_chars: 30_000,
+      }),
+      context(),
+    );
+    expect(page2.success).toBe(true);
+    expect((page2.output as Record<string, unknown>).hasMore).toBe(false);
+
+    const fullSet = await exec.execute(
+      call('builtin-note_set', {
+        note_id: note.id,
+        content: '完整阅读后安全重写正文',
+        expected_updated_at: note.updatedAt,
+      }),
+      context(),
+    );
+    expect(fullSet.success).toBe(true);
+    expect(noteRepository.getNoteContent(note.id, db())).toBe('完整阅读后安全重写正文');
+  });
+
+  it('supports position=section_end/after_heading on note_append and section + replace_all=false uniqueness guard on note_replace', async () => {
+    const initial = [
+      '## 概念定义',
+      '核心结论：待补充',
+      '## 典型例题',
+      '核心结论：待补充',
+      '解析步骤一',
+    ].join('\n');
+    const note = noteRepository.createNote({ title: '电磁学笔记', content: initial }, db());
+    const exec = executor();
+
+    // replace_all=false across whole document with 2 occurrences fails closed instead of clobbering both
+    const ambiguous = await exec.execute(
+      call('builtin-note_replace', {
+        note_id: note.id,
+        search: '核心结论：待补充',
+        replace: '核心结论：法拉第电磁感应定律',
+        replace_all: false,
+        expected_updated_at: note.updatedAt,
+      }),
+      context(),
+    );
+    expect(ambiguous.success).toBe(false);
+    expect(ambiguous.error).toContain('2 处匹配项');
+
+    // Scoped by section='概念定义' + replace_all=false mutates ONLY that section!
+    const scopedReplace = await exec.execute(
+      call('builtin-note_replace', {
+        note_id: note.id,
+        section: '概念定义',
+        search: '核心结论：待补充',
+        replace: '核心结论：法拉第电磁感应定律',
+        replace_all: false,
+        expected_updated_at: note.updatedAt,
+      }),
+      context(),
+    );
+    expect(scopedReplace.success).toBe(true);
+    const afterReplace = noteRepository.getNote(note.id, db())!;
+    expect(noteRepository.getNoteContent(note.id, db())).toBe([
+      '## 概念定义',
+      '核心结论：法拉第电磁感应定律',
+      '## 典型例题',
+      '核心结论：待补充',
+      '解析步骤一',
+    ].join('\n'));
+
+    // note_append with position='after_heading' inserts immediately below heading
+    const afterHeadingAppend = await exec.execute(
+      call('builtin-note_append', {
+        note_id: note.id,
+        section: '典型例题',
+        position: 'after_heading',
+        content: '> 审题提示：注意磁通量方向',
+        expected_updated_at: afterReplace.updatedAt,
+      }),
+      context(),
+    );
+    expect(afterHeadingAppend.success).toBe(true);
+    expect(noteRepository.getNoteContent(note.id, db())).toBe([
+      '## 概念定义',
+      '核心结论：法拉第电磁感应定律',
+      '## 典型例题',
+      '',
+      '> 审题提示：注意磁通量方向',
+      '核心结论：待补充',
+      '解析步骤一',
+    ].join('\n'));
+  });
+
+  it('exposes outgoingLinks, backlinks, unlinkedMentions, and unresolvedLinks via builtin-note_links and note_read(include_links) while respecting scope isolation', async () => {
+    const target = noteRepository.createNote({
+      title: '拉格朗日中值定理',
+      content: '参见 [[罗尔定理]] 与未建笔记 [[柯西中值定理]]。',
+    }, db());
+    const rols = noteRepository.createNote({
+      title: '罗尔定理',
+      content: '它是微积分中值定理的基础。',
+    }, db());
+    const linkedPeer = noteRepository.createNote({
+      title: '导数应用总结',
+      content: '证明单调性常用 [[拉格朗日中值定理#几何意义|中值定理]]。',
+    }, db());
+    const unlinkedPeer = noteRepository.createNote({
+      title: '高数错题复盘',
+      content: '本题漏用了拉格朗日中值定理导致放缩失败。',
+    }, db());
+    noteRepository.createNote({
+      title: '__memory_secret__',
+      content: '隐藏系统笔记提及拉格朗日中值定理与 [[拉格朗日中值定理]]',
+    }, db());
+
+    const exec = executor();
+    const linksRes = await exec.execute(
+      call('builtin-note_links', {
+        note_id: target.id,
+        include_unresolved: true,
+      }),
+      context(),
+    );
+    expect(linksRes.success).toBe(true);
+    const linksOut = linksRes.output as {
+      outgoingLinks: Array<{ targetId: string | null; targetTitle: string; resolved: boolean }>;
+      backlinks: Array<{ sourceId: string; sourceTitle: string }>;
+      unlinkedMentions: Array<{ id: string; title: string }>;
+      unresolvedLinks: Array<{ sourceId: string; targetTitle: string }>;
+    };
+
+    expect(linksOut.outgoingLinks).toEqual([
+      expect.objectContaining({ targetId: rols.id, targetTitle: '罗尔定理', resolved: true }),
+      expect.objectContaining({ targetId: null, targetTitle: '柯西中值定理', resolved: false }),
+    ]);
+    expect(linksOut.backlinks.map((b) => b.sourceId)).toEqual([linkedPeer.id]);
+    expect(linksOut.unlinkedMentions.map((m) => m.id)).toEqual([unlinkedPeer.id]);
+    expect(linksOut.unresolvedLinks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ sourceId: target.id, targetTitle: '柯西中值定理' }),
+      ]),
+    );
+
+    // Single-RTT include_links on builtin-note_read
+    const readWithLinks = await exec.execute(
+      call('builtin-note_read', { note_id: target.id, include_links: true }),
+      context(),
+    );
+    expect(readWithLinks.success).toBe(true);
+    expect((readWithLinks.output as { backlinks: Array<{ sourceId: string }> }).backlinks.map((b) => b.sourceId))
+      .toEqual([linkedPeer.id]);
+  });
+});

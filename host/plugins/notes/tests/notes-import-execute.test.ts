@@ -1,16 +1,24 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { ExecutionContext } from '../../../kernel/agent-api.ts';
-import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { createTestHost } from '../../../kernel/testing.ts';
+import paths from '../../../platform/paths/index.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
+import { createSettingsStore } from '../../../platform/settings/index.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { createStorageService } from '../../../platform/storage/service.ts';
+import vfsRepos from '../../vfs-repos/index.ts';
+import notes from '../index.ts';
+import { configureNotesRepository, noteRepository } from '../repository/notes.ts';
 import {
   NotesImportExecutor, normalizeRuntimeRelativePath, resolveStagedFileInTempRoot,
   type NotesImportExecutorPorts,
 } from '../src/notes-import-tool.ts';
 import { setNotesLocalRuntime } from '../src/local-runtime.ts';
 import { nodeNotesLocalRuntime } from '../src/local-runtime.node.ts';
+import { buildZip } from './zip-fixture.ts';
 
 // This suite drives the executor directly instead of installing the plugin.
 beforeAll(() => { setNotesLocalRuntime(nodeNotesLocalRuntime); });
@@ -113,4 +121,77 @@ describe('notes_import_executor execute', () => {
     writeFileSync(file, 'zip');
     expect(resolveStagedFileInTempRoot(root, 'nested/ok.zip')).toBe(realpathSync.native(file));
   });
+
+  it('imports_staged_obsidian_vault_zip_with_root_note_folders_props_and_assets', async () => {
+    const stagedRoot = tempRoot();
+    const host = await createTestHost();
+    const dataRoot = mkdtempSync(join(host.app.dataDir, 'notes-import-exec-e2e-'));
+    const storage = createStorageService({ baseDir: dataRoot, dataLocalDir: dataRoot });
+    try {
+      await storage.migrations.runAll();
+      const settings = createSettingsStore({
+        db: () => storage.database('mistakes'),
+        secureStore: () => null,
+        isSensitiveKey: () => false,
+      });
+      host.ctx.provide('storage', storage);
+      host.ctx.provide('settings', settings);
+      await host.install(paths, vfsRepos, notes);
+
+      const enc = (text: string) => new TextEncoder().encode(text);
+      const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const zipBytes = buildZip([
+        {
+          name: 'README.md',
+          bytes: enc('---\ntags: [welcome]\nstudy_course: 导论\n---\n知识库首页'),
+        },
+        {
+          name: 'Math/微积分 a1b2c3d4e5f678901234567890abcdef.md',
+          bytes: enc('极限定理 ![[plot.png]]'),
+        },
+        {
+          name: 'Attachments/plot.png',
+          bytes: png,
+        },
+      ]);
+      writeFileSync(join(stagedRoot, 'vault.zip'), zipBytes);
+
+      const realExecutor = new NotesImportExecutor({
+        conn: () => storage.database('vfs'),
+        settings: () => settings,
+        baseDir: storage.locations.activeDir,
+      });
+      const result = await realExecutor.execute(
+        call({ relative_path: 'vault.zip', conflict_strategy: 'overwrite' }),
+        context(stagedRoot),
+      );
+      expect(result.success).toBe(true);
+      const payload = (typeof result.output === 'string'
+        ? JSON.parse(result.output)
+        : result.output) as {
+        note_count: number;
+        attachment_count: number;
+      };
+      expect(payload.note_count).toBe(2);
+      expect(payload.attachment_count).toBe(1);
+
+      const db = storage.database('vfs');
+      const listed = noteRepository.listNotes(null, 10, 0, db);
+      const readme = listed.find((n) => n.title === 'README');
+      const calc = listed.find((n) => n.title === '微积分');
+      expect(readme?.props).toEqual({ study_course: '导论' });
+      expect(readme?.tags).toEqual(['welcome']);
+      expect(calc).toBeDefined();
+      expect(noteRepository.getNoteLocation(calc!.id, db)?.folderPath).toBe('Math');
+      const calcBody = noteRepository.getNoteContent(calc!.id, db) ?? '';
+      const assetMatch = calcBody.match(/\((notes_assets\/[^)]+)\)/);
+      expect(assetMatch).not.toBeNull();
+      expect(existsSync(join(storage.locations.activeDir, assetMatch![1]!))).toBe(true);
+    } finally {
+      configureNotesRepository(null);
+      setNotesLocalRuntime(nodeNotesLocalRuntime);
+      await host.dispose();
+      storage.dispose();
+    }
+  }, 120000);
 });

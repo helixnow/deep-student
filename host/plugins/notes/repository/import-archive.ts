@@ -7,7 +7,9 @@ import JSZip from 'jszip';
 import type { NoteFormat, NoteRevision } from '../../../../contracts/ipc/generated/L10-notes.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
+import type { FolderRepository, VfsFolder } from '../../vfs-repos/api.ts';
 import { noteRepository } from './notes.ts';
+import { noteResourceRepos, vfsRepoCall } from './resource-deps.ts';
 import { notesLog } from './log.ts';
 import { notesLocalRuntime } from '../src/local-runtime.ts';
 import { noteFormatRepository } from './format.ts';
@@ -15,12 +17,16 @@ import { noteRevisionRepository } from './revisions.ts';
 import { noteRelationRepository } from './relations.ts';
 import { decodeJson } from './json.ts';
 import { blocks } from '../src/structure.ts';
+import {
+  deriveMarkdownNoteTitle, parseMarkdownFrontmatter, splitLeadingHeading,
+  type FrontmatterPropValue,
+} from '../src/import-markdown.ts';
 import { toRfc3339 } from '../../../platform/time/index.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import {
   MAX_IMPORT_TEXT_BYTES, SCHEMA_VERSION, NotesExporterError,
   collectPropsAssets, database, extractNoteAssetPaths, filesystem, isUnsafeArchiveRelative, message,
-  remapAssetText, remapProps, resolveImportAttachmentDiskPath, stripYamlQuotes,
+  remapAssetText, remapProps, resolveImportAttachmentDiskPath, sanitizeFilename,
   validateDocumentFormat, validation,
   type DocumentArchive, type ExportNote, type Manifest,
 } from './export-common.ts';
@@ -210,6 +216,8 @@ interface ParsedMarkdown {
   id: string;
   title: string;
   tags: string[];
+  props?: Record<string, FrontmatterPropValue>;
+  has_explicit_title?: boolean;
   created_at: string;
   updated_at: string;
   is_favorite: boolean;
@@ -218,6 +226,27 @@ interface ParsedMarkdown {
 }
 
 export function parseMarkdownExport(content: string): ParsedMarkdown {
+  const fm = parseMarkdownFrontmatter(content);
+  if (fm.hasFrontmatter) {
+    const id = fm.id !== null && fm.id.length > 0 ? fm.id : randomUUID();
+    const createdAt = fm.createdAt !== null && fm.createdAt.length > 0 ? fm.createdAt : toRfc3339();
+    const updatedAt = fm.updatedAt !== null && fm.updatedAt.length > 0 ? fm.updatedAt : createdAt;
+    const hasExplicitTitle = fm.title !== null && rustTrim(fm.title).length > 0;
+    const title = hasExplicitTitle ? (fm.title as string) : '未命名笔记';
+    return {
+      id,
+      title,
+      tags: fm.tags,
+      ...(Object.keys(fm.props).length > 0 ? { props: fm.props } : {}),
+      has_explicit_title: hasExplicitTitle,
+      created_at: createdAt,
+      updated_at: updatedAt,
+      is_favorite: fm.isFavorite === true,
+      folder_path: fm.folderPath,
+      body: rustTrim(fm.body),
+    };
+  }
+
   const raw = content.startsWith('\ufeff') ? content.slice(1) : content;
   let id = '';
   let createdAt = '';
@@ -225,81 +254,489 @@ export function parseMarkdownExport(content: string): ParsedMarkdown {
   let isFavorite = false;
   let tags: string[] = [];
   let title = '未命名笔记';
-  let folderPath: string | null = null;
+  let hasExplicitTitle = false;
+  const folderPath: string | null = null;
   const lines = raw.split(/\r?\n/);
   let contentStart = 0;
-  if (lines[0] !== undefined && rustTrim(lines[0]) === '---') {
-    let closed = false;
-    let endIndex = 0;
-    let inTags = false;
-    for (let index = 1; index < lines.length; index += 1) {
-      const trimmed = rustTrim((lines[index] as string));
-      if (trimmed === '---') {
-        closed = true;
-        endIndex = index;
-        break;
-      }
-      if (inTags) {
-        if (trimmed.startsWith('-')) {
-          const value = stripYamlQuotes(rustTrim(trimmed.replace(/^-+/, '')));
-          if (value.length > 0) tags.push(value);
-          continue;
-        }
-        inTags = false;
-      }
-      const colon = trimmed.indexOf(':');
-      if (colon < 0) continue;
-      const key = rustTrim(trimmed.slice(0, colon));
-      const value = stripYamlQuotes(rustTrim(trimmed.slice(colon + 1)));
-      if (key === 'id') id = value;
-      else if (key === 'title') title = value;
-      else if (key === 'created') createdAt = value;
-      else if (key === 'updated') updatedAt = value;
-      else if (key === 'folder' || key === 'folder_path') {
-        if (value.length > 0) folderPath = value;
-      } else if (key === 'favorite') isFavorite = value === 'true';
-      else if (key === 'tags') inTags = true;
-      else if (key === '-' && value.length > 0) tags.push(value);
-    }
-    if (closed) {
-      contentStart = endIndex + 1;
-      while (contentStart < lines.length && rustTrim((lines[contentStart] as string)).length === 0) {
-        contentStart += 1;
-      }
-    }
-  } else {
-    for (let index = 0; index < lines.length; index += 1) {
-      const trimmed = rustTrim((lines[index] as string));
-      const strip = (prefix: string) => trimmed.startsWith(prefix)
-        ? rustTrim(trimmed.slice(prefix.length).replace(/-->$/, '')) : '';
-      if (trimmed.startsWith('<!-- Note ID:')) id = strip('<!-- Note ID:');
-      else if (trimmed.startsWith('<!-- Created:')) createdAt = strip('<!-- Created:');
-      else if (trimmed.startsWith('<!-- Updated:')) updatedAt = strip('<!-- Updated:');
-      else if (trimmed.startsWith('<!-- Favorite:')) isFavorite = strip('<!-- Favorite:') === 'true';
-      else if (trimmed.startsWith('<!-- Tags:')) {
-        tags = strip('<!-- Tags:').split(',').map((tag) => rustTrim(tag)).filter((tag) => tag.length > 0);
-      } else if (trimmed.startsWith('# ') && !trimmed.startsWith('<!--')) {
-        title = trimmed.slice(2);
-        contentStart = index;
-        break;
-      } else if (trimmed.length > 0) {
-        contentStart = index;
-        break;
-      }
+  for (let index = 0; index < lines.length; index += 1) {
+    const trimmed = rustTrim((lines[index] as string));
+    const strip = (prefix: string) => trimmed.startsWith(prefix)
+      ? rustTrim(trimmed.slice(prefix.length).replace(/-->$/, '')) : '';
+    if (trimmed.startsWith('<!-- Note ID:')) id = strip('<!-- Note ID:');
+    else if (trimmed.startsWith('<!-- Created:')) createdAt = strip('<!-- Created:');
+    else if (trimmed.startsWith('<!-- Updated:')) updatedAt = strip('<!-- Updated:');
+    else if (trimmed.startsWith('<!-- Favorite:')) isFavorite = strip('<!-- Favorite:') === 'true';
+    else if (trimmed.startsWith('<!-- Tags:')) {
+      tags = strip('<!-- Tags:').split(',').map((tag) => rustTrim(tag)).filter((tag) => tag.length > 0);
+    } else if (trimmed.startsWith('# ') && !trimmed.startsWith('<!--')) {
+      title = trimmed.slice(2);
+      hasExplicitTitle = rustTrim(title).length > 0;
+      contentStart = index;
+      break;
+    } else if (trimmed.length > 0) {
+      contentStart = index;
+      break;
     }
   }
   if (id.length === 0) id = randomUUID();
   if (createdAt.length === 0) createdAt = toRfc3339();
   if (updatedAt.length === 0) updatedAt = createdAt;
   const body = rustTrim(lines.slice(contentStart).join('\n'));
-  return { id, title, tags, created_at: createdAt, updated_at: updatedAt, is_favorite: isFavorite, folder_path: folderPath, body };
+  return {
+    id,
+    title,
+    tags,
+    has_explicit_title: hasExplicitTitle,
+    created_at: createdAt,
+    updated_at: updatedAt,
+    is_favorite: isFavorite,
+    folder_path: folderPath,
+    body,
+  };
 }
 
-function validateLegacyDocuments(entries: ArchiveEntry[]): Promise<void> {
+function safeDecodeUri(raw: string): string {
+  if (!raw.includes('%')) return raw;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function isSkippedArchiveSystemEntry(entryName: string): boolean {
+  const normalized = entryName.replaceAll('\\', '/');
+  if (isUnsafeArchiveRelative(normalized)) return true;
+  const segments = normalized.split('/');
+  for (const segment of segments) {
+    if (segment.length === 0 || segment.startsWith('.')) return true;
+    if (segment === '__MACOSX' || segment === '_versions' || segment === '_preferences') return true;
+  }
+  return false;
+}
+
+function isImportableMarkdownEntry(entryName: string, hasManifest: boolean): boolean {
+  if (isSkippedArchiveSystemEntry(entryName)) return false;
+  const normalized = entryName.replaceAll('\\', '/');
+  if (hasManifest && normalized === 'README.md') return false;
+  const lower = normalized.toLowerCase();
+  return lower.endsWith('.md') || lower.endsWith('.markdown');
+}
+
+const EXTERNAL_ASSET_EXTENSIONS = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'avif', 'ico', 'tif', 'tiff',
+  'pdf', 'mp3', 'wav', 'ogg', 'm4a', 'mp4', 'webm',
+]);
+
+function hasExternalAssetExtension(entryName: string): boolean {
+  const normalized = entryName.replaceAll('\\', '/');
+  const slash = normalized.lastIndexOf('/');
+  const base = slash >= 0 ? normalized.slice(slash + 1) : normalized;
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0 || dot === base.length - 1) return false;
+  return EXTERNAL_ASSET_EXTENSIONS.has(base.slice(dot + 1).toLowerCase());
+}
+
+function sanitizeAssetPathSegment(segment: string): string {
+  const cleaned = segment
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    .replace(/[\\/:*?"<>|\s]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned.length > 0 ? cleaned : 'asset';
+}
+
+function normalizeArchiveRelativeTarget(baseEntryName: string, rawTarget: string): string | null {
+  let cleaned = rustTrim(rawTarget).replaceAll('\\', '/');
+  const hashIdx = cleaned.indexOf('#');
+  if (hashIdx >= 0) cleaned = cleaned.slice(0, hashIdx);
+  const queryIdx = cleaned.indexOf('?');
+  if (queryIdx >= 0) cleaned = cleaned.slice(0, queryIdx);
+  cleaned = safeDecodeUri(rustTrim(cleaned));
+  if (cleaned.length === 0) return null;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned) || cleaned.startsWith('//')) return null;
+
+  const baseNormalized = baseEntryName.replaceAll('\\', '/');
+  const slash = baseNormalized.lastIndexOf('/');
+  const baseSegments = cleaned.startsWith('/')
+    ? []
+    : (slash >= 0 ? baseNormalized.slice(0, slash).split('/').filter((s) => s.length > 0) : []);
+  const relSegments = (cleaned.startsWith('/') ? cleaned.slice(1) : cleaned).split('/');
+  const stack = [...baseSegments];
+  for (const seg of relSegments) {
+    if (seg.length === 0 || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length === 0) return null;
+      stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  if (stack.length === 0) return null;
+  const joined = stack.join('/');
+  return isUnsafeArchiveRelative(joined) ? null : joined;
+}
+
+interface ExternalAssetIndex {
+  byPath: Map<string, ArchiveEntry>;
+  byLowerPath: Map<string, ArchiveEntry>;
+  byBasenameLower: Map<string, ArchiveEntry[]>;
+}
+
+function buildExternalAssetIndex(entries: readonly ArchiveEntry[]): ExternalAssetIndex {
+  const byPath = new Map<string, ArchiveEntry>();
+  const byLowerPath = new Map<string, ArchiveEntry>();
+  const byBasenameLower = new Map<string, ArchiveEntry[]>();
+  for (const entry of entries) {
+    if (isSkippedArchiveSystemEntry(entry.name)) continue;
+    const norm = entry.name.replaceAll('\\', '/');
+    if (norm === 'manifest.json' || norm === 'README.md') continue;
+    const lower = norm.toLowerCase();
+    if (lower.endsWith('.md') || lower.endsWith('.markdown')) continue;
+    byPath.set(norm, entry);
+    if (!byLowerPath.has(lower)) byLowerPath.set(lower, entry);
+    if (hasExternalAssetExtension(norm)) {
+      const slash = norm.lastIndexOf('/');
+      const baseLower = (slash >= 0 ? norm.slice(slash + 1) : norm).toLowerCase();
+      const bucket = byBasenameLower.get(baseLower);
+      if (bucket === undefined) byBasenameLower.set(baseLower, [entry]);
+      else bucket.push(entry);
+    }
+  }
+  return { byPath, byLowerPath, byBasenameLower };
+}
+
+function resolveObsidianOrRelativeAsset(
+  mdEntryName: string,
+  rawTarget: string,
+  index: ExternalAssetIndex,
+  allowBasenameLookup: boolean,
+): ArchiveEntry | null {
+  const relativeResolved = normalizeArchiveRelativeTarget(mdEntryName, rawTarget);
+  if (relativeResolved !== null) {
+    const exact = index.byPath.get(relativeResolved) ?? index.byLowerPath.get(relativeResolved.toLowerCase());
+    if (exact !== undefined) return exact;
+  }
+  const rootResolved = normalizeArchiveRelativeTarget('', rawTarget);
+  if (rootResolved !== null) {
+    const fromRoot = index.byPath.get(rootResolved) ?? index.byLowerPath.get(rootResolved.toLowerCase());
+    if (fromRoot !== undefined) return fromRoot;
+  }
+  if (!allowBasenameLookup) return null;
+  let cleaned = rustTrim(rawTarget).replaceAll('\\', '/');
+  const hashIdx = cleaned.indexOf('#');
+  if (hashIdx >= 0) cleaned = cleaned.slice(0, hashIdx);
+  cleaned = safeDecodeUri(cleaned);
+  if (cleaned.includes('/') || !hasExternalAssetExtension(cleaned)) return null;
+  const candidates = index.byBasenameLower.get(cleaned.toLowerCase());
+  if (candidates === undefined || candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0]!;
+  const mdNorm = mdEntryName.replaceAll('\\', '/');
+  const mdDir = mdNorm.includes('/') ? mdNorm.slice(0, mdNorm.lastIndexOf('/') + 1) : '';
+  const sameDir = candidates.find((item) => item.name.replaceAll('\\', '/').startsWith(mdDir));
+  return sameDir ?? candidates[0]!;
+}
+
+function computeMarkdownCodeSpans(markdown: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  let fenceChar: '`' | '~' | null = null;
+  let fenceLen = 0;
+  let fenceStart = 0;
+  let offset = 0;
+  while (offset < markdown.length) {
+    const nl = markdown.indexOf('\n', offset);
+    const lineEnd = nl === -1 ? markdown.length : nl;
+    const nextOffset = nl === -1 ? markdown.length : nl + 1;
+    const line = markdown.slice(offset, lineEnd).replace(/\r$/, '');
+    if (fenceChar !== null) {
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (closeMatch !== null && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
+        spans.push([fenceStart, nextOffset]);
+        fenceChar = null;
+      }
+    } else {
+      const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+      if (openMatch !== null) {
+        fenceChar = openMatch[1]![0] as '`' | '~';
+        fenceLen = openMatch[1]!.length;
+        fenceStart = offset;
+      }
+    }
+    offset = nextOffset;
+  }
+  if (fenceChar !== null) spans.push([fenceStart, markdown.length]);
+
+  const inlineSpans: Array<[number, number]> = [];
+  let fenceIdx = 0;
+  let cursor = 0;
+  while (cursor < markdown.length) {
+    while (fenceIdx < spans.length && spans[fenceIdx]![1] <= cursor) fenceIdx += 1;
+    if (fenceIdx < spans.length && cursor >= spans[fenceIdx]![0] && cursor < spans[fenceIdx]![1]) {
+      cursor = spans[fenceIdx]![1];
+      continue;
+    }
+    if (markdown[cursor] !== '`') {
+      cursor += 1;
+      continue;
+    }
+    let runEnd = cursor;
+    while (runEnd < markdown.length && markdown[runEnd] === '`') runEnd += 1;
+    const runLen = runEnd - cursor;
+    const limit = fenceIdx < spans.length ? spans[fenceIdx]![0] : markdown.length;
+    let probe = runEnd;
+    let closeEnd = -1;
+    while (probe < limit) {
+      if (markdown[probe] === '\n' && markdown[probe + 1] === '\n') break;
+      if (markdown[probe] !== '`') {
+        probe += 1;
+        continue;
+      }
+      let cEnd = probe;
+      while (cEnd < limit && markdown[cEnd] === '`') cEnd += 1;
+      if (cEnd - probe === runLen) {
+        closeEnd = cEnd;
+        break;
+      }
+      probe = cEnd;
+    }
+    if (closeEnd >= 0) {
+      inlineSpans.push([cursor, closeEnd]);
+      cursor = closeEnd;
+    } else {
+      cursor = runEnd;
+    }
+  }
+  return [...spans, ...inlineSpans].sort((a, b) => a[0] - b[0]);
+}
+
+function rewriteNonCodeSegments(markdown: string, transform: (segment: string) => string): string {
+  const codeSpans = computeMarkdownCodeSpans(markdown);
+  if (codeSpans.length === 0) return transform(markdown);
+  let out = '';
+  let cursor = 0;
+  for (const [start, end] of codeSpans) {
+    if (start > cursor) out += transform(markdown.slice(cursor, start));
+    out += markdown.slice(start, end);
+    cursor = end;
+  }
+  if (cursor < markdown.length) out += transform(markdown.slice(cursor));
+  return out;
+}
+
+function rewriteExternalMarkdownAssets(
+  body: string,
+  mdEntryName: string,
+  assetNamespace: string,
+  assetPaths: ReadonlyMap<string, string>,
+  externalIndex: ExternalAssetIndex,
+  mappedExternalEntries: Map<string, ArchiveEntry>,
+  destByEntryName: Map<string, string>,
+): string {
+  const claimAssetDestination = (entry: ArchiveEntry): string => {
+    const norm = entry.name.replaceAll('\\', '/');
+    const existing = destByEntryName.get(norm);
+    if (existing !== undefined) {
+      mappedExternalEntries.set(existing, entry);
+      return existing;
+    }
+    if (norm.startsWith('assets/')) {
+      const preMapped = assetPaths.get(norm);
+      if (preMapped !== undefined) {
+        destByEntryName.set(norm, preMapped);
+        return preMapped;
+      }
+    }
+    const safeRel = norm.split('/').map(sanitizeAssetPathSegment).join('/');
+    let candidate = `notes_assets/${assetNamespace}/vault/${safeRel}`;
+    let disambiguator = 1;
+    while (mappedExternalEntries.has(candidate) && mappedExternalEntries.get(candidate) !== entry) {
+      const dot = candidate.lastIndexOf('.');
+      candidate = dot > 0
+        ? `${candidate.slice(0, dot)}_${disambiguator}${candidate.slice(dot)}`
+        : `${candidate}_${disambiguator}`;
+      disambiguator += 1;
+    }
+    destByEntryName.set(norm, candidate);
+    mappedExternalEntries.set(candidate, entry);
+    return candidate;
+  };
+
+  const encodeMdDest = (dest: string): string => dest.replaceAll(' ', '%20');
+
+  return rewriteNonCodeSegments(body, (segment) => {
+    let updated = segment.replace(/!\[\[([^\[\]\r\n]+?)\]\]/g, (full, inner: string) => {
+      const pipe = inner.indexOf('|');
+      const targetRaw = pipe >= 0 ? inner.slice(0, pipe) : inner;
+      const labelRaw = pipe >= 0 ? rustTrim(inner.slice(pipe + 1)) : '';
+      const matchedEntry = resolveObsidianOrRelativeAsset(mdEntryName, targetRaw, externalIndex, true);
+      if (matchedEntry === null) return full;
+      const dest = claimAssetDestination(matchedEntry);
+      const baseName = matchedEntry.name.replaceAll('\\', '/').split('/').pop() ?? 'image';
+      const dot = baseName.lastIndexOf('.');
+      const stem = dot > 0 ? baseName.slice(0, dot) : baseName;
+      const alt = labelRaw.length > 0 && !/^\d+(?:x\d+)?$/i.test(labelRaw) ? labelRaw : stem;
+      return `![${alt}](${encodeMdDest(dest)})`;
+    });
+
+    updated = updated.replace(
+      /!\[([^\[\]\r\n]*)\]\((<[^>\r\n]+>|[^)\s]+)((?:[ \t]+["'][^"'\r\n]*["'])?)\)/g,
+      (full, alt: string, rawUrlToken: string, titleSuffix: string) => {
+        const unwrapped = rawUrlToken.startsWith('<') && rawUrlToken.endsWith('>')
+          ? rawUrlToken.slice(1, -1)
+          : rawUrlToken;
+        const trimmedUrl = rustTrim(unwrapped);
+        if (trimmedUrl.startsWith('notes_assets/')) return full;
+        const matchedEntry = resolveObsidianOrRelativeAsset(mdEntryName, trimmedUrl, externalIndex, false);
+        if (matchedEntry === null) return full;
+        const dest = claimAssetDestination(matchedEntry);
+        return `![${alt}](${encodeMdDest(dest)}${titleSuffix})`;
+      },
+    );
+
+    updated = updated.replace(
+      /(<img\b[^>]*?\bsrc=)(["'])([^"']+)\2/gi,
+      (full, prefix: string, quote: string, rawSrc: string) => {
+        const trimmedSrc = rustTrim(rawSrc);
+        if (trimmedSrc.startsWith('notes_assets/')) return full;
+        const matchedEntry = resolveObsidianOrRelativeAsset(mdEntryName, trimmedSrc, externalIndex, false);
+        if (matchedEntry === null) return full;
+        const dest = claimAssetDestination(matchedEntry);
+        return `${prefix}${quote}${encodeMdDest(dest)}${quote}`;
+      },
+    );
+
+    return updated;
+  });
+}
+
+interface VfsFolderEnsurer {
+  ensurePath(rawPath: string | null | undefined): string | null;
+  mountNote(noteId: string, rawPath: string | null | undefined): void;
+}
+
+function createVfsFolderEnsurer(conn: SqlExecutor): VfsFolderEnsurer {
+  let foldersRepo: Partial<FolderRepository> | null = null;
+  try {
+    const candidate = noteResourceRepos().folders as Partial<FolderRepository>;
+    if (typeof candidate.createFolder === 'function'
+      && typeof candidate.listFoldersByParent === 'function'
+      && typeof candidate.moveItemToFolder === 'function') {
+      foldersRepo = candidate;
+    }
+  } catch (error) {
+    notesLog.debugError('[notes] VFS folder repository unavailable during archive import', error);
+    foldersRepo = null;
+  }
+
+  const childrenByParent = new Map<string, Map<string, string>>();
+  const loadChildren = (parentId: string | null): Map<string, string> => {
+    const parentKey = parentId ?? '__root__';
+    const cached = childrenByParent.get(parentKey);
+    if (cached !== undefined) return cached;
+    const map = new Map<string, string>();
+    if (foldersRepo !== null) {
+      const existing = vfsRepoCall(() => foldersRepo!.listFoldersByParent!(conn, parentId));
+      for (const folder of existing) {
+        if (!map.has(folder.title)) map.set(folder.title, folder.id);
+      }
+    }
+    childrenByParent.set(parentKey, map);
+    return map;
+  };
+
+  const ensurePath = (rawPath: string | null | undefined): string | null => {
+    if (foldersRepo === null || rawPath === null || rawPath === undefined) return null;
+    const rawSegments = rawPath
+      .replaceAll('\\', '/')
+      .split('/')
+      .map((seg) => rustTrim(seg))
+      .filter((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+    if (rawSegments.length === 0) return null;
+    const segments = rawSegments.length <= 10
+      ? rawSegments
+      : [...rawSegments.slice(0, 9), rawSegments.slice(9).join('_')];
+
+    let parentId: string | null = null;
+    for (const segment of segments) {
+      const siblings = loadChildren(parentId);
+      const existingId = siblings.get(segment);
+      if (existingId !== undefined) {
+        parentId = existingId;
+        continue;
+      }
+      const now = Date.now();
+      const createdFolder: VfsFolder = {
+        id: `fld_${randomUUID().replaceAll('-', '').slice(0, 10)}`,
+        ...(parentId !== null ? { parentId } : {}),
+        title: segment,
+        isExpanded: true,
+        isFavorite: false,
+        sortOrder: siblings.size,
+        createdAt: now,
+        updatedAt: now,
+      };
+      vfsRepoCall(() => foldersRepo!.createFolder!(conn, createdFolder));
+      siblings.set(segment, createdFolder.id);
+      parentId = createdFolder.id;
+    }
+    return parentId;
+  };
+
+  const mountNote = (noteId: string, rawPath: string | null | undefined): void => {
+    if (foldersRepo === null) return;
+    const targetFolderId = ensurePath(rawPath);
+    vfsRepoCall(() => foldersRepo!.moveItemToFolder!(conn, 'note', noteId, targetFolderId));
+  };
+
+  return { ensurePath, mountNote };
+}
+
+function extractLegacyPreferenceFolderHints(
+  preferences: ReadonlyArray<readonly [string, unknown]>,
+): Map<string, string> {
+  const result = new Map<string, string>();
+  const entry = [...preferences]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .find(([key]) => key.includes('notes_folders') || key.includes('notes.pref'));
+  const value = entry?.[1];
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return result;
+  const obj = value as Record<string, unknown>;
+  const rawFolders = obj.folders;
+  const rootChildren = Array.isArray(obj.rootChildren)
+    ? obj.rootChildren.filter((item): item is string => typeof item === 'string') : [];
+  const folders = new Map<string, { title: string; children: string[] }>();
+  if (rawFolders !== null && typeof rawFolders === 'object' && !Array.isArray(rawFolders)) {
+    for (const [folderId, raw] of Object.entries(rawFolders as Record<string, unknown>)) {
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const folder = raw as Record<string, unknown>;
+      folders.set(folderId, {
+        title: typeof folder.title === 'string' ? folder.title : '未命名文件夹',
+        children: Array.isArray(folder.children)
+          ? folder.children.filter((item): item is string => typeof item === 'string') : [],
+      });
+    }
+  }
+  const visited = new Set<string>();
+  const visit = (current: string, prefix: string[]) => {
+    if (visited.has(current)) return;
+    visited.add(current);
+    const folder = folders.get(current);
+    if (folder !== undefined) {
+      const next = [...prefix];
+      const safe = sanitizeFilename(folder.title);
+      if (safe.length > 0) next.push(safe);
+      for (const child of folder.children) visit(child, next);
+    } else if (prefix.length > 0) {
+      result.set(current, prefix.join('/'));
+    }
+  };
+  for (const child of rootChildren) visit(child, []);
+  return result;
+}
+
+function validateLegacyDocuments(entries: ArchiveEntry[], hasManifest: boolean): Promise<void> {
   return (async () => {
     for (const entry of entries) {
-      if (!entry.name.endsWith('.md') || entry.name === 'README.md'
-        || entry.name.startsWith('_versions/') || entry.name.includes('/_versions/')) continue;
+      if (!isImportableMarkdownEntry(entry.name, hasManifest)) continue;
       if (entry.size > MAX_IMPORT_TEXT_BYTES) validation('Markdown entry exceeds size limit');
       const content = decodeUtf8Lossy(await entry.bytes(MAX_IMPORT_TEXT_BYTES, 'Markdown entry exceeds size limit'));
       const parsed = parseMarkdownExport(content);
@@ -364,7 +801,8 @@ export async function importNotes(options: ImportOptions): Promise<ImportSummary
   if (manifest !== null && manifest.schema_version !== 2) {
     validation(`不支持的备份格式版本: ${manifest.schema_version}，请使用新版本导出后重新导入`);
   }
-  await validateLegacyDocuments(entries);
+  const hasManifest = manifest !== null;
+  await validateLegacyDocuments(entries, hasManifest);
   const legacyManifest: Manifest = manifest ?? {
     schema_version: 2,
     exported_at: '',
@@ -375,36 +813,66 @@ export async function importNotes(options: ImportOptions): Promise<ImportSummary
     preferences: [],
     subjects: [],
   };
-  return importUnifiedZip(options, entries, legacyManifest);
+  return importUnifiedZip(options, entries, legacyManifest, hasManifest);
+}
+
+function deriveArchiveEntryFolderPath(entryName: string, stripLeadingNotesDir: boolean): string | null {
+  const normalized = entryName.replaceAll('\\', '/');
+  const segments = normalized.split('/').filter((seg) => seg.length > 0);
+  if (segments.length <= 1) return null;
+  const folderSegments = stripLeadingNotesDir && segments[0] === 'notes'
+    ? segments.slice(1, -1)
+    : segments.slice(0, -1);
+  return folderSegments.length > 0 ? folderSegments.join('/') : null;
 }
 
 async function importUnifiedZip(
   options: ImportOptions,
   entries: ArchiveEntry[],
   manifest: Manifest,
+  hasManifest: boolean,
 ): Promise<ImportSummary> {
   const assetNamespace = `_global/import_${randomUUID().replaceAll('-', '')}`;
   const assetPaths = new Map<string, string>();
+  const destByEntryName = new Map<string, string>();
   for (const entry of entries) {
-    if (!entry.name.startsWith('assets/')) continue;
-    const after = entry.name.slice('assets/'.length);
+    const norm = entry.name.replaceAll('\\', '/');
+    if (!norm.startsWith('assets/')) continue;
+    const after = norm.slice('assets/'.length);
     if (isUnsafeArchiveRelative(after)) continue;
+    const rawParts = after.split('/');
+    if (rawParts.length === 1) {
+      const destination = `notes_assets/${assetNamespace}/_root/${sanitizeAssetPathSegment(rawParts[0]!)}`;
+      assetPaths.set(`assets/${after}`, destination);
+      destByEntryName.set(norm, destination);
+      continue;
+    }
     const normalized = after.startsWith('notes_assets/') ? after.slice('notes_assets/'.length) : after;
     const destination = `notes_assets/${assetNamespace}/${normalized}`;
     assetPaths.set(`notes_assets/${normalized}`, destination);
     assetPaths.set(`assets/${normalized}`, destination);
     assetPaths.set(`assets/${after}`, destination);
+    destByEntryName.set(norm, destination);
   }
 
-  const markdown = entries.filter((entry) => entry.name.endsWith('.md')
-    && entry.name !== 'README.md' && !entry.name.startsWith('_versions/')
-    && !entry.name.includes('/_versions/')
-    && entry.name.split('/').length >= 2);
+  const externalAssetIndex = buildExternalAssetIndex(entries);
+  const mappedExternalEntries = new Map<string, ArchiveEntry>();
+  const markdown = entries.filter((entry) => isImportableMarkdownEntry(entry.name, hasManifest));
   const total = markdown.length;
   report(options, {
     stage: 'importing_notes', progress: 0,
     current_item: `准备导入 ${total} 条笔记（VFS 模式）...`, processed: 0, total,
   });
+
+  const folderEnsurer = createVfsFolderEnsurer(options.conn);
+  const manifestFolders = (manifest as Manifest & { folders?: unknown }).folders;
+  if (Array.isArray(manifestFolders)) {
+    for (const folderPath of manifestFolders) {
+      if (typeof folderPath === 'string' && folderPath.length > 0) {
+        folderEnsurer.ensurePath(folderPath);
+      }
+    }
+  }
 
   let noteCount = 0;
   let skipped = 0;
@@ -431,15 +899,46 @@ async function importUnifiedZip(
     } catch (error) {
       validation(message(error));
     }
-    const content = remapAssetText(parsed.body, assetPaths);
+
+    let bodyToMap = parsed.body;
+    let effectiveTitle = parsed.title;
+    if (!hasManifest) {
+      if (parsed.has_explicit_title) {
+        const leading = splitLeadingHeading(bodyToMap);
+        if (leading !== null && leading[0] === effectiveTitle) {
+          bodyToMap = leading[1];
+        }
+      } else {
+        effectiveTitle = deriveMarkdownNoteTitle(entry.name);
+      }
+    } else if (!parsed.has_explicit_title) {
+      effectiveTitle = deriveMarkdownNoteTitle(entry.name);
+    }
+
+    const rewrittenExternal = rewriteExternalMarkdownAssets(
+      bodyToMap,
+      entry.name,
+      assetNamespace,
+      assetPaths,
+      externalAssetIndex,
+      mappedExternalEntries,
+      destByEntryName,
+    );
+    const content = remapAssetText(rewrittenExternal, assetPaths);
+    const effectiveFolderPath = parsed.folder_path
+      ?? deriveArchiveEntryFolderPath(entry.name, hasManifest);
+
     processed += 1;
     if (shouldReportProgress(processed, total)) {
       report(options, {
         stage: 'importing_notes', progress: Math.floor((processed / Math.max(total, 1)) * 50),
-        current_item: parsed.title, processed, total,
+        current_item: effectiveTitle, processed, total,
       });
     }
     const existing = noteRepository.getNote(parsed.id, options.conn);
+    const parsedProps = parsed.props !== undefined && Object.keys(parsed.props).length > 0
+      ? parsed.props
+      : undefined;
     let finalId: string;
     let favoriteSync: boolean | null = null;
     if (existing !== null) {
@@ -451,8 +950,11 @@ async function importUnifiedZip(
       let updated;
       try {
         updated = noteRepository.updateNote(parsed.id, {
-          title: parsed.title, content, tags: parsed.tags, expectedUpdatedAt: null,
+          title: effectiveTitle, content, tags: parsed.tags, expectedUpdatedAt: null,
         }, options.conn);
+        if (parsedProps !== undefined) {
+          noteRepository.updateNoteMetadata(updated.id, { props: parsedProps }, options.conn);
+        }
       } catch (error) {
         // Rust: per-note update failure -> warn + continue.
         notesLog.warn(`[notes] VFS Import 更新笔记 ${parsed.id} 失败: ${message(error)}`);
@@ -467,7 +969,11 @@ async function importUnifiedZip(
       let created;
       try {
         created = noteRepository.createNoteWithConn(options.conn, {
-          title: parsed.title, content, tags: parsed.tags,
+          title: effectiveTitle,
+          content,
+          tags: parsed.tags,
+          ...(parsedProps !== undefined ? { props: parsedProps } : {}),
+          ...(parsed.is_favorite ? { isFavorite: true } : {}),
         });
       } catch (error) {
         // Rust: per-note create failure -> warn + continue.
@@ -477,7 +983,6 @@ async function importUnifiedZip(
       }
       noteCount += 1;
       finalId = created.id;
-      if (parsed.is_favorite) favoriteSync = true;
     }
     if (favoriteSync !== null) {
       try {
@@ -486,13 +991,26 @@ async function importUnifiedZip(
         notesLog.warn(`[VFS Import] 同步收藏状态失败 ${finalId}: ${message(error)}`);
       }
     }
-    folderPaths.set(finalId, parsed.folder_path);
+    try {
+      folderEnsurer.mountNote(finalId, effectiveFolderPath);
+    } catch (error) {
+      notesLog.warn(`[VFS Import] 同步目录挂载失败 ${finalId}: ${message(error)}`);
+    }
+    folderPaths.set(finalId, effectiveFolderPath);
   }
 
-  const assetEntries = entries.filter((entry) => entry.name.startsWith('assets/'));
+  const assetEntries = entries.filter((entry) => entry.name.replaceAll('\\', '/').startsWith('assets/'));
+  const writtenEntries = new Set<ArchiveEntry>();
+  const extraAssetPairs: Array<[string, ArchiveEntry]> = [];
+  for (const [destRel, entry] of mappedExternalEntries) {
+    if (!entry.name.replaceAll('\\', '/').startsWith('assets/')) {
+      extraAssetPairs.push([destRel, entry]);
+    }
+  }
+  const totalAssetOps = assetEntries.length + extraAssetPairs.length;
   report(options, {
     stage: 'importing_attachments', progress: 50,
-    current_item: `准备导入 ${assetEntries.length} 个附件...`, processed: 0, total: assetEntries.length,
+    current_item: `准备导入 ${totalAssetOps} 个附件...`, processed: 0, total: totalAssetOps,
   });
   let attachmentCount = 0;
   let processedAttachments = 0;
@@ -508,17 +1026,26 @@ async function importUnifiedZip(
     }
   }
   for (const entry of assetEntries) {
-    let parts = entry.name.slice('assets/'.length).split('/');
-    if (isUnsafeArchiveRelative(entry.name.slice('assets/'.length))) continue;
+    const normEntry = entry.name.replaceAll('\\', '/');
+    const afterAssets = normEntry.slice('assets/'.length);
+    if (isUnsafeArchiveRelative(afterAssets)) continue;
+    let parts = afterAssets.split('/');
     if (parts[0] === 'notes_assets' && parts.length >= 3) parts = parts.slice(1);
-    if (parts.length < 2) continue;
-    const subject = parts[0] as string;
-    const relativeInSubject = parts.slice(1).join('/');
-    const relativePath = `notes_assets/${assetNamespace}/${subject}/${relativeInSubject}`;
+    let relativePath: string;
+    let label: string;
+    if (parts.length === 1) {
+      label = sanitizeAssetPathSegment(parts[0]!);
+      relativePath = `notes_assets/${assetNamespace}/_root/${label}`;
+    } else {
+      const subject = parts[0] as string;
+      label = parts.slice(1).join('/');
+      relativePath = `notes_assets/${assetNamespace}/${subject}/${label}`;
+    }
     const diskPath = resolveImportAttachmentDiskPath(options.baseDir, relativePath);
     if (diskPath === null) continue;
     try {
       writeEntryToDisk(entry, diskPath, await attachmentBudget.read(entry));
+      writtenEntries.add(entry);
       attachmentCount += 1;
     } catch (error) {
       if (error instanceof NotesExporterError && error.kind === 'filesystem') {
@@ -529,11 +1056,37 @@ async function importUnifiedZip(
       }
     }
     processedAttachments += 1;
-    if (shouldReportProgress(processedAttachments, assetEntries.length)) {
+    if (shouldReportProgress(processedAttachments, totalAssetOps)) {
       report(options, {
         stage: 'importing_attachments',
-        progress: 50 + Math.floor((processedAttachments / Math.max(assetEntries.length, 1)) * 40),
-        current_item: relativeInSubject, processed: processedAttachments, total: assetEntries.length,
+        progress: 50 + Math.floor((processedAttachments / Math.max(totalAssetOps, 1)) * 40),
+        current_item: label, processed: processedAttachments, total: totalAssetOps,
+      });
+    }
+  }
+
+  for (const [relativePath, entry] of extraAssetPairs) {
+    if (writtenEntries.has(entry)) continue;
+    const diskPath = resolveImportAttachmentDiskPath(options.baseDir, relativePath);
+    if (diskPath === null) continue;
+    try {
+      writeEntryToDisk(entry, diskPath, await attachmentBudget.read(entry));
+      writtenEntries.add(entry);
+      attachmentCount += 1;
+    } catch (error) {
+      if (error instanceof NotesExporterError && error.kind === 'filesystem') {
+        notesLog.warn(`[notes] failed to write external vault attachment: ${message(error)}`);
+        skipped += 1;
+      } else {
+        throw error;
+      }
+    }
+    processedAttachments += 1;
+    if (shouldReportProgress(processedAttachments, totalAssetOps)) {
+      report(options, {
+        stage: 'importing_attachments',
+        progress: 50 + Math.floor((processedAttachments / Math.max(totalAssetOps, 1)) * 40),
+        current_item: entry.name, processed: processedAttachments, total: totalAssetOps,
       });
     }
   }
@@ -709,11 +1262,38 @@ async function importDocumentArchive(
     }
   }
 
+  const mdFolderHints = new Map<string, string>();
+  for (const entry of entries) {
+    const norm = entry.name.replaceAll('\\', '/');
+    if (!norm.startsWith('notes/') || !norm.endsWith('.md') || entry.size > MAX_IMPORT_TEXT_BYTES) continue;
+    const dirPath = deriveArchiveEntryFolderPath(norm, true);
+    if (dirPath === null) continue;
+    const stem = norm.slice(norm.lastIndexOf('/') + 1, -3);
+    const underscoreIdx = stem.lastIndexOf('_note_');
+    if (underscoreIdx >= 0) {
+      mdFolderHints.set(stem.slice(underscoreIdx + 1), dirPath);
+    } else if (stem.startsWith('note_')) {
+      mdFolderHints.set(stem, dirPath);
+    }
+  }
+
+  const prefFolderHints = extractLegacyPreferenceFolderHints(preferences);
+
   const written: string[] = [];
   let summary: ImportSummary;
   const imported = new Map<string, string>();
   options.conn.exec('SAVEPOINT import_documents');
   try {
+    const folderEnsurer = createVfsFolderEnsurer(options.conn);
+    const manifestFolders = (manifest as Manifest & { folders?: unknown }).folders;
+    if (Array.isArray(manifestFolders)) {
+      for (const folderPath of manifestFolders) {
+        if (typeof folderPath === 'string' && folderPath.length > 0) {
+          folderEnsurer.ensurePath(folderPath);
+        }
+      }
+    }
+
     let overwritten = 0;
     let skipped = 0;
     for (const note of documents.notes) {
@@ -763,6 +1343,13 @@ async function importDocumentArchive(
           ? null : lineage.get(format.baseline_version_id) ?? null;
         noteFormatRepository.insert(options.conn, format);
       }
+      const explicitFolderPath = typeof (note as ExportNote & { folder_path?: unknown }).folder_path === 'string'
+        ? (note as ExportNote & { folder_path: string }).folder_path
+        : null;
+      const resolvedFolderPath = (explicitFolderPath !== null && explicitFolderPath.length > 0
+        ? explicitFolderPath
+        : null) ?? mdFolderHints.get(note.id) ?? prefFolderHints.get(note.id) ?? null;
+      folderEnsurer.mountNote(id, resolvedFolderPath);
       imported.set(note.id, id);
     }
     for (const revision of documents.revisions) {

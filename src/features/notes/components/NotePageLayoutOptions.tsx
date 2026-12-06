@@ -29,7 +29,7 @@ export const NotePageLayoutOptions: React.FC<{ noteId?: string; showFullWidth?: 
           <button key={style} type="button" role="radio" data-keep-open
             className="notes-layout-font" aria-checked={font === style} disabled={disabled}
             onClick={() => { if (font !== style) void appearance.update({ font: style }); }}>
-            <span className={`notes-layout-font-sample ${FONT_SAMPLE_CLASS[style]}`} aria-hidden="true">Ag</span>
+            <span className={`notes-layout-font-sample ${FONT_SAMPLE_CLASS[style]}`} aria-hidden="true">永 Ag</span>
             <span className="notes-layout-font-label">{t(`appearance.font_${style}`)}</span>
           </button>
         ))}

@@ -4,8 +4,9 @@ import { createPortal } from 'react-dom';
 import i18next from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { Panel, PanelGroup, PanelResizeHandle, type ImperativePanelGroupHandle } from 'react-resizable-panels';
-import { CaretLeft } from '@phosphor-icons/react';
+import { ArrowLeft, CaretLeft } from '@phosphor-icons/react';
 import { dstu, createEmpty, folderApi, trashApi, type DstuNode } from '@/dstu';
+import { DsButton } from '@/components/ui/DsButton';
 import { DSTU_FOLDER_CHANGE_EVENT } from '@/dstu/folderEvents';
 import { exportResourceById } from '@/features/learning-hub/utils/exportResource';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -22,6 +23,7 @@ import type { VfsFolder } from '@/dstu/types/folder';
 import { requestContentCloseDecision } from '../content/ContentCloseConfirmation';
 import {
   hasContentSaveHandler,
+  isContentDirty,
   saveContentNow,
 } from '../content/contentDirtyRegistry';
 import type { AppWindowProps } from '../../core/types';
@@ -35,19 +37,30 @@ import {
   setWorkspaceActiveResource,
   type NotesWorkspaceResourceRef,
 } from './workspaceRegistry';
-import {
-  NotesBacklinksPanel,
-  type NotesBacklinksTabRequest,
-  type PanelTab,
+import type {
+  NotesBacklinksTabRequest,
+  PanelTab,
 } from './NotesBacklinksPanel';
 import { RENAME_SYNC_SOURCE_LIMIT, syncWikiLinksAfterNoteRename } from './wikilinkRenameSync';
-import { NotesOutlineTab, NotesPropertiesTab } from './NotesPropertiesTab';
 import type { NoteBreadcrumbItem } from '@/features/notes/components/NotesEditorHeader';
-import { CreateLearningNoteDialog } from '@/features/notes/components/CreateLearningNoteDialog';
-import { NotesGraphTab } from './graph/NotesGraphTab';
-import { NotesSearchOverlay, type NotesSearchMode } from './NotesSearchOverlay';
-import { NotesTrashDialog } from './NotesTrashDialog';
-import { useNoteFavorites } from './hooks/useNoteFavorites';
+import type { NotesGraphScopeRequest } from './graph/NotesGraphTab';
+import type { NotesSearchMode } from './NotesSearchOverlay';
+import { openOrCreateDailyNoteWithMeta } from '@/features/notes/dailyNote';
+import type { InsertAmbientWikilinkPayload } from '@/features/notes/components/NoteAmbientRelatedPanel';
+import type { AmbientRelatedMatch } from '@/features/notes/ambientRelatedService';
+import {
+  NOTES_ACTIVE_HEADING_EVENT,
+  type NotesActiveHeadingDetail,
+} from '@/features/notes/components/outlineActiveHeadingBridge';
+import {
+  persistCourseBaseNoteProps,
+  type CourseBasePropPatch,
+} from './views/courseBaseModel';
+import {
+  useNoteFavorites,
+  type NoteFavoriteResourceType,
+  type UseNoteFavoritesResult,
+} from './hooks/useNoteFavorites';
 import {
   useNotesNavHistory,
   type NotesNavHistoryEntry,
@@ -65,7 +78,6 @@ import './NotesWorkspaceApp.css';
 import { WorkbenchSidebarLayout } from '../system/SystemWindowShared';
 import { classifyWbSysWidth, type WbSysSizeClass } from '../system/useWbSysSize';
 import { setWikilinkCreateContext } from '@/features/notes/createFromWikilink';
-import { WorkbenchNotesLibraryDialog } from './WorkbenchNotesLibraryDialog';
 import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
 import { openQuickAssistantWindow } from '@/quick-assistant/window';
 import {
@@ -95,8 +107,10 @@ import {
   getWelcomeRecentResources,
   isCloseTabShortcut,
   isMarkdownFileName,
+  isSplitMirrorTabKey,
   isStableVfsFolderId,
   listWorkspaceResources,
+  makeSplitMirrorTabKey,
   matchWorkspaceWindowShortcut,
   mergeUpdatedResourceNode,
   parseInitialResource,
@@ -127,6 +141,27 @@ import {
 import { WorkspaceTabContextMenu, WorkspaceTabs } from './components/WorkspaceTabStrip';
 import { WorkspacePane } from './components/WorkspacePane';
 import { WorkspaceExplorer } from './components/WorkspaceExplorer';
+
+const LazyNotesBacklinksPanel = React.lazy(() =>
+  import('./NotesBacklinksPanel').then((mod) => ({ default: mod.NotesBacklinksPanel })),
+);
+const LazyNotesOutlineTab = React.lazy(() =>
+  import('./NotesPropertiesTab').then((mod) => ({ default: mod.NotesOutlineTab })),
+);
+const LazyNotesPropertiesTab = React.lazy(() =>
+  import('./NotesPropertiesTab').then((mod) => ({ default: mod.NotesPropertiesTab })),
+);
+const LazyNotesGraphTab = React.lazy(() => import('./graph/NotesGraphTab'));
+const LazyNotesSearchOverlay = React.lazy(() => import('./NotesSearchOverlay'));
+const LazyNotesTrashDialog = React.lazy(() => import('./NotesTrashDialog'));
+const LazyWorkbenchNotesLibraryDialog = React.lazy(() =>
+  import('./WorkbenchNotesLibraryDialog').then((mod) => ({ default: mod.WorkbenchNotesLibraryDialog })),
+);
+import { CreateLearningNoteDialog } from '@/features/notes/components/CreateLearningNoteDialog';
+const LazyNotesCourseBaseView = React.lazy(() => import('./views/NotesCourseBaseView'));
+const LazyNoteAmbientRelatedPanel = React.lazy(
+  () => import('@/features/notes/components/NoteAmbientRelatedPanel'),
+);
 
 export {
   RESOURCE_LIST_PAGE_SIZE,
@@ -162,14 +197,18 @@ function normalizePersistedWorkspaceState(state: PersistedWorkspaceState): Persi
     const normalizedRef = normalizeWorkspaceResourceRef({ type: tab.type, id: tab.id });
     if (!normalizedRef) continue;
     const canonicalKey = `${normalizedRef.type}:${normalizedRef.id}`;
-    keyRemap.set(tab.key, canonicalKey);
-    if (seenKeys.has(canonicalKey)) continue;
-    seenKeys.add(canonicalKey);
+    const mirrorKey = makeSplitMirrorTabKey(normalizedRef.type, normalizedRef.id);
+    const nextKey = tab.key === mirrorKey && state.rightTabKey === mirrorKey && seenKeys.has(canonicalKey)
+      ? mirrorKey
+      : canonicalKey;
+    keyRemap.set(tab.key, nextKey);
+    if (seenKeys.has(nextKey)) continue;
+    seenKeys.add(nextKey);
     tabs.push({
       ...tab,
       type: normalizedRef.type,
       id: normalizedRef.id,
-      key: canonicalKey,
+      key: nextKey,
     });
   }
   const remapKey = (key: string | null): string | null => {
@@ -252,6 +291,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   const [focusedPane, setFocusedPane] = useState<WorkspacePaneId>(() => persistedState.focusedPane);
   const [splitLayout, setSplitLayout] = useState<SplitLayout>(() => persistedState.splitLayout);
   const [backlinksOpen, setBacklinksOpen] = useState(() => persistedState.backlinksOpen);
+  const [backlinksEverOpened, setBacklinksEverOpened] = useState(() => persistedState.backlinksOpen);
   const hasMeasuredInitialWidthRef = useRef(false);
   const userToggledBacklinksRef = useRef(false);
   const toggleBacklinks = useCallback(() => {
@@ -259,6 +299,8 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     setBacklinksOpen((open) => !open);
   }, []);
   const [backlinksRequestedTab, setBacklinksRequestedTab] = useState<NotesBacklinksTabRequest | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<PanelTab>('links');
+  const [graphScopeRequest, setGraphScopeRequest] = useState<NotesGraphScopeRequest | null>(null);
   // 命令处理器不随面板状态重建：经 ref 跟踪面板开关与真实激活页签（由面板通过 onActiveTabChange 回传）
   const backlinksStateRef = useRef<{ open: boolean; tab: PanelTab }>({
     open: backlinksOpen,
@@ -267,13 +309,18 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   backlinksStateRef.current.open = backlinksOpen;
   const handleBacklinksActiveTabChange = useCallback((tab: PanelTab) => {
     backlinksStateRef.current.tab = tab;
+    setInspectorTab(tab);
   }, []);
   const closeBacklinks = useCallback(() => {
     userToggledBacklinksRef.current = true;
     setBacklinksOpen(false);
   }, []);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchEverOpened, setSearchEverOpened] = useState(false);
   const [searchMode, setSearchMode] = useState<NotesSearchMode>('quick-open');
+  const [courseBaseOpen, setCourseBaseOpen] = useState(false);
+  const [ambientMarkdown, setAmbientMarkdown] = useState('');
+  const [ambientHeading, setAmbientHeading] = useState<string | undefined>(undefined);
   const [explorerOpen, setExplorerOpen] = useState(() => persistedState.explorerOpen);
   const explorerOpenRef = useRef(explorerOpen);
   explorerOpenRef.current = explorerOpen;
@@ -306,18 +353,101 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   const [dialogBusy, setDialogBusy] = useState(false);
   const dialogBusyRef = useRef(false);
   const [trashOpen, setTrashOpen] = useState(false);
+  const [trashEverOpened, setTrashEverOpened] = useState(false);
   const [libraryDialog, setLibraryDialog] = useState<{ open: boolean; tab: 'export' | 'import' }>({
     open: false,
     tab: 'export',
   });
+  const [libraryEverOpened, setLibraryEverOpened] = useState(false);
 
-  const favorites = useNoteFavorites();
+  useEffect(() => {
+    if (backlinksOpen) setBacklinksEverOpened(true);
+  }, [backlinksOpen]);
+  useEffect(() => {
+    if (searchOpen) setSearchEverOpened(true);
+  }, [searchOpen]);
+  useEffect(() => {
+    if (trashOpen) setTrashEverOpened(true);
+  }, [trashOpen]);
+  useEffect(() => {
+    if (libraryDialog.open) setLibraryEverOpened(true);
+  }, [libraryDialog.open]);
+
+  const rawFavorites = useNoteFavorites();
+  const applyLocalFavoriteFlag = useCallback((
+    id: string,
+    type: NoteFavoriteResourceType,
+    isFavorite: boolean,
+  ) => {
+    setResources((current) => {
+      const idx = current.findIndex((node) => node.id === id && node.type === type);
+      if (idx < 0) return current;
+      const existing = current[idx]!;
+      if (Boolean(existing.metadata?.isFavorite) === isFavorite) {
+        return current;
+      }
+      const next = [...current];
+      next[idx] = {
+        ...existing,
+        metadata: { ...existing.metadata, isFavorite },
+      };
+      return next;
+    });
+  }, []);
+  const {
+    items: favoriteItems,
+    loading: favoritesLoading,
+    error: favoritesError,
+    refresh: refreshFavoritesFn,
+    setFavorite: rawSetFavorite,
+    toggle: rawToggleFavorite,
+  } = rawFavorites;
+  const favorites = useMemo<UseNoteFavoritesResult>(() => ({
+    items: favoriteItems,
+    loading: favoritesLoading,
+    error: favoritesError,
+    refresh: refreshFavoritesFn,
+    setFavorite: async (id, type, isFavorite, opts) => {
+      applyLocalFavoriteFlag(id, type, isFavorite);
+      const ok = await rawSetFavorite(id, type, isFavorite, opts);
+      if (!ok) {
+        applyLocalFavoriteFlag(id, type, !isFavorite);
+      }
+      return ok;
+    },
+    toggle: async (id, type) => {
+      const next = await rawToggleFavorite(id, type);
+      if (next !== null) {
+        applyLocalFavoriteFlag(id, type, next);
+      }
+      return next;
+    },
+  }), [
+    applyLocalFavoriteFlag,
+    favoriteItems,
+    favoritesError,
+    favoritesLoading,
+    rawSetFavorite,
+    rawToggleFavorite,
+    refreshFavoritesFn,
+  ]);
   const navHistory = useNotesNavHistory();
+  const pruneNavHistory = navHistory.prune;
+  const pushNavHistory = navHistory.push;
   const initialRef = useRef(normalizeWorkspaceResourceRef(parseInitialResource(instanceKey, launchPayload)));
   const openResourceRef = useRef<(ref: NotesWorkspaceResourceRef, title?: string) => Promise<void>>(async () => undefined);
   const activateTabRef = useRef<(key: string) => void>(() => undefined);
   const createResourceRef = useRef<(type: ResourceType, folderId?: string | null) => Promise<void>>(async () => undefined);
   const closeTabRef = useRef<(key: string, options?: CloseTabOptions) => Promise<boolean>>(async () => false);
+  const workspaceCommandHandlersRef = useRef<{
+    openDaily: () => Promise<void>;
+    openCourseBase: () => void;
+    openGlobalGraph: () => void;
+  }>({
+    openDaily: async () => undefined,
+    openCourseBase: () => undefined,
+    openGlobalGraph: () => undefined,
+  });
   const pendingTabCloseKeysRef = useRef(new Set<string>());
   const pendingConfirmedDeletionKeysRef = useRef(new Set<string>());
   const activeTabRef = useRef<WorkspaceTab | null>(null);
@@ -373,9 +503,22 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   splitLayoutRef.current = splitLayout;
   resourcesRef.current = resources;
 
+  const favoriteKeySet = useMemo(
+    () => new Set(favorites.items.map((entry) => `${entry.type}:${entry.id}`)),
+    [favorites.items],
+  );
+  const resourcesWithFavorites = useMemo(
+    () => resources.map((node) => {
+      const favored = favoriteKeySet.has(`${node.type}:${node.id}`) || Boolean(node.metadata?.isFavorite);
+      return Boolean(node.metadata?.isFavorite) === favored
+        ? node
+        : { ...node, metadata: { ...node.metadata, isFavorite: favored } };
+    }),
+    [favoriteKeySet, resources],
+  );
   const filteredResources = useMemo(
-    () => filterWorkspaceResources(resources, query, selectedTags),
-    [query, resources, selectedTags],
+    () => filterWorkspaceResources(resourcesWithFavorites, query, selectedTags),
+    [query, resourcesWithFavorites, selectedTags],
   );
   const tree = useMemo(
     () => buildTree(
@@ -606,9 +749,10 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     }
   }, [t, windowId]);
 
+  const refreshFavorites = rawFavorites.refresh;
   useEffect(() => {
-    void favorites.refresh();
-  }, [favorites.refresh]);
+    void refreshFavorites();
+  }, [refreshFavorites]);
 
   const queueResourceRefresh = useCallback(() => {
     if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
@@ -620,6 +764,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
 
   const activateTab = useCallback((key: string) => {
     if (!tabsRef.current.some((tab) => tab.key === key)) return;
+    setCourseBaseOpen(false);
     setHasInteractiveTabOpen(true);
     restoreTabContextFocusRef.current = false;
     setTabContextMenu(null);
@@ -633,13 +778,14 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     }
     const tab = tabsRef.current.find((item) => item.key === key);
     if (tab) {
-      navHistory.push({ key: tab.key, type: tab.type, id: tab.id });
+      pushNavHistory({ key: `${tab.type}:${tab.id}`, type: tab.type, id: tab.id });
     }
-  }, [navHistory]);
+  }, [pushNavHistory]);
 
   const openResource = useCallback((rawRef: NotesWorkspaceResourceRef, title?: string) => {
     const ref = normalizeWorkspaceResourceRef(rawRef);
     if (!ref) return Promise.resolve();
+    setCourseBaseOpen(false);
     setHasInteractiveTabOpen(true);
     const knownNode = resourcesRef.current.find((item) => item.id === ref.id);
     if (knownNode && !resourceUpdatedAtRef.current.has(ref.id)) {
@@ -647,7 +793,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     }
     const key = `${ref.type}:${ref.id}`;
     setTabs((current) => {
-      if (current.some((tab) => tab.type === ref.type && tab.id === ref.id)) return current;
+      if (current.some((tab) => tab.key === key)) return current;
       const node = knownNode ?? resourcesRef.current.find((item) => item.id === ref.id);
       return [...current, {
         ...ref,
@@ -666,19 +812,85 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       setFocusedPane('main');
       setActiveTabKey(key);
     }
-    navHistory.push({ key, type: ref.type, id: ref.id });
+    pushNavHistory({ key, type: ref.type, id: ref.id });
     return new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
-  }, [navHistory, t]);
+  }, [pushNavHistory, t]);
 
   const activateHistoryEntry = useCallback(async (entry: NotesNavHistoryEntry) => {
     const exists = tabsRef.current.some((tab) => tab.key === entry.key)
       || resourcesRef.current.some((node) => node.id === entry.id && node.type === entry.type);
     if (!exists) {
-      navHistory.prune(entry.key);
+      pruneNavHistory(entry.key);
       return;
     }
     await openResource({ type: entry.type, id: entry.id });
-  }, [navHistory, openResource]);
+  }, [openResource, pruneNavHistory]);
+
+  const openResourceInRightSplit = useCallback((rawRef: NotesWorkspaceResourceRef, title?: string) => {
+    const ref = normalizeWorkspaceResourceRef(rawRef);
+    if (!ref) return Promise.resolve();
+    setCourseBaseOpen(false);
+    setHasInteractiveTabOpen(true);
+    const knownNode = resourcesRef.current.find((item) => item.id === ref.id);
+    if (knownNode && !resourceUpdatedAtRef.current.has(ref.id)) {
+      resourceUpdatedAtRef.current.set(ref.id, knownNode.updatedAt ?? 0);
+    }
+    const resolvedTitle = title ?? knownNode?.name ?? t(
+      ref.type === 'note' ? 'notesWorkspace.untitledNote' : 'notesWorkspace.untitledMindmap',
+      ref.type === 'note' ? 'Untitled note' : 'Untitled mind map',
+    );
+    const canonicalKey = `${ref.type}:${ref.id}`;
+    const mirrorKey = makeSplitMirrorTabKey(ref.type, ref.id);
+    const currentMainTab = mainActiveTabRef.current ?? activeTabRef.current;
+    const isSameAsMain = Boolean(
+      currentMainTab && currentMainTab.type === ref.type && currentMainTab.id === ref.id,
+    );
+    const hasOtherMainResource = tabsRef.current.some(
+      (tab) => !isSplitMirrorTabKey(tab.key) && !(tab.type === ref.type && tab.id === ref.id),
+    );
+
+    if (isSameAsMain || !hasOtherMainResource) {
+      // 同篇长笔记双栏对照：左窗格保留主标签，右窗格挂载独立滚动的 #split 镜像标签
+      setTabs((current) => {
+        const cleaned = current.filter(
+          (tab) => !isSplitMirrorTabKey(tab.key) || tab.key === mirrorKey,
+        );
+        const next = [...cleaned];
+        if (!next.some((tab) => tab.key === canonicalKey)) {
+          next.push({ ...ref, key: canonicalKey, title: resolvedTitle });
+        }
+        if (!next.some((tab) => tab.key === mirrorKey)) {
+          next.push({ ...ref, key: mirrorKey, title: resolvedTitle });
+        }
+        return next;
+      });
+      rightTabKeyRef.current = mirrorKey;
+      focusedPaneRef.current = 'right';
+      setActiveTabKey(canonicalKey);
+      setRightTabKey(mirrorKey);
+      setFocusedPane('right');
+    } else {
+      const priorRightKey = rightTabKeyRef.current;
+      setTabs((current) => {
+        const cleaned = current.filter((tab) => !isSplitMirrorTabKey(tab.key));
+        if (cleaned.some((tab) => tab.key === canonicalKey)) return cleaned;
+        return [...cleaned, { ...ref, key: canonicalKey, title: resolvedTitle }];
+      });
+      rightTabKeyRef.current = canonicalKey;
+      focusedPaneRef.current = 'right';
+      setRightTabKey(canonicalKey);
+      setFocusedPane('right');
+      setActiveTabKey((current) => resolveRightSplitMainTabKey(
+        tabsRef.current.filter((tab) => !isSplitMirrorTabKey(tab.key)),
+        canonicalKey,
+        priorRightKey,
+        current,
+      ));
+    }
+    pushNavHistory({ key: canonicalKey, type: ref.type, id: ref.id });
+    if (sizeClassRef.current === 'compact') setExplorerOpen(false);
+    return new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+  }, [pushNavHistory, t]);
 
   const openTabInRightSplit = useCallback((key: string) => {
     const currentTabs = tabsRef.current;
@@ -702,6 +914,13 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     focusedPaneRef.current = 'main';
     setRightTabKey(null);
     setFocusedPane('main');
+    if (isSplitMirrorTabKey(currentRightKey)) {
+      const mirrorTab = tabsRef.current.find((tab) => tab.key === currentRightKey);
+      const canonicalKey = mirrorTab ? `${mirrorTab.type}:${mirrorTab.id}` : null;
+      setTabs((current) => current.filter((tab) => tab.key !== currentRightKey));
+      if (canonicalKey) setActiveTabKey(canonicalKey);
+      return;
+    }
     setActiveTabKey(currentRightKey);
   }, []);
 
@@ -792,9 +1011,13 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   const updateTabTitle = useCallback((key: string, title: string) => {
     if (!title.trim()) return;
     setTabs((current) => {
-      const tab = current.find((item) => item.key === key);
-      if (!tab || tab.title === title) return current;
-      return current.map((item) => item.key === key ? { ...item, title } : item);
+      const target = current.find((item) => item.key === key);
+      const matchesKey = (item: WorkspaceTab) =>
+        item.key === key
+        || `${item.type}:${item.id}` === key
+        || Boolean(target && item.type === target.type && item.id === target.id);
+      if (!current.some((item) => matchesKey(item) && item.title !== title)) return current;
+      return current.map((item) => matchesKey(item) ? { ...item, title } : item);
     });
   }, []);
 
@@ -887,7 +1110,15 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
           }
           // The user already confirmed moving this resource to the trash. Do not
           // ask a second discard question or retain a tab for a deleted resource.
+          const mirrorKey = makeSplitMirrorTabKey(
+            resourceType(target.node.type) ?? 'note',
+            target.node.id,
+          );
+          if (tabsRef.current.some((tab) => tab.key === mirrorKey)) {
+            await closeTab(mirrorKey, { force: true });
+          }
           await closeTab(key, { force: true });
+          pruneNavHistory(key);
           notifyMovedToTrash(target.node.id, target.node.type, target.node.name);
         } finally {
           pendingConfirmedDeletionKeysRef.current.delete(key);
@@ -908,7 +1139,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       dialogBusyRef.current = false;
       setDialogBusy(false);
     }
-  }, [closeTab, loadResources, notifyMovedToTrash, resourceDialog]);
+  }, [closeTab, loadResources, notifyMovedToTrash, pruneNavHistory, resourceDialog]);
 
   // 多选批量删除：一次内联确认，逐项移入回收站，失败逐项上报
   const deleteContextResources = useCallback(async () => {
@@ -931,7 +1162,15 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
               lastError = result.error.toUserMessage();
               continue;
             }
+            const mirrorKey = makeSplitMirrorTabKey(
+              resourceType(target.node.type) ?? 'note',
+              target.node.id,
+            );
+            if (tabsRef.current.some((tab) => tab.key === mirrorKey)) {
+              await closeTab(mirrorKey, { force: true });
+            }
             await closeTab(key, { force: true });
+            pruneNavHistory(key);
           } finally {
             pendingConfirmedDeletionKeysRef.current.delete(key);
           }
@@ -962,7 +1201,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       dialogBusyRef.current = false;
       setDialogBusy(false);
     }
-  }, [closeTab, loadResources, resourceDialog, t]);
+  }, [closeTab, loadResources, pruneNavHistory, resourceDialog, t]);
 
   const createFolder = useCallback(async () => {
     if (dialogBusyRef.current) return;
@@ -1060,6 +1299,8 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
         const deletedId = changedNode?.id ?? event.path.replace(/^\/(?:_trash\/)?/, '');
         if (deletedId) {
           setResources((current) => current.filter((node) => node.id !== deletedId));
+          pruneNavHistory(`note:${deletedId}`);
+          pruneNavHistory(`mindmap:${deletedId}`);
         }
         queueResourceRefresh();
         return;
@@ -1067,9 +1308,30 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       if (event.type === 'updated' && changedNode && resourceType(changedNode.type)) {
         const known = resourcesRef.current.find((node) => node.id === changedNode.id);
         if (known && changedNode.updatedAt < known.updatedAt) return;
+        const prevUpdated = resourceUpdatedAtRef.current.get(changedNode.id);
         resourceUpdatedAtRef.current.set(changedNode.id, changedNode.updatedAt ?? 0);
         setResources((current) => mergeUpdatedResourceNode(current, changedNode));
         updateTabTitle(`${changedNode.type}:${changedNode.id}`, changedNode.name);
+        // 同篇双栏对照：一侧保存落盘后，若另一侧为干净态则刷新其视图以保持内容同步
+        const mainCur = mainActiveTabRef.current;
+        const rightCur = splitTabRef.current;
+        if (
+          mainCur
+          && rightCur
+          && mainCur.id === changedNode.id
+          && rightCur.id === changedNode.id
+          && prevUpdated !== undefined
+          && changedNode.updatedAt > prevUpdated
+        ) {
+          const reloadMain = focusedPaneRef.current !== 'main' && getTabSaveState(mainCur, windowId) === 'saved';
+          const reloadRight = focusedPaneRef.current !== 'right' && getTabSaveState(rightCur, windowId) === 'saved';
+          if (reloadMain || reloadRight) {
+            setPaneReloadNonce((cur) => ({
+              main: reloadMain ? cur.main + 1 : cur.main,
+              right: reloadRight ? cur.right + 1 : cur.right,
+            }));
+          }
+        }
         return;
       }
       queueResourceRefresh();
@@ -1081,7 +1343,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
         refreshTimerRef.current = null;
       }
     };
-  }, [loadResources, onTitleChange, queueResourceRefresh, t, updateTabTitle]);
+  }, [loadResources, onTitleChange, pruneNavHistory, queueResourceRefresh, t, updateTabTitle, windowId]);
 
   const onFolderChange = useCallback(() => {
     // Folder mutations do not travel through dstu.watch(). Reuse the silent,
@@ -1228,8 +1490,10 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     ));
   }, [splitTab]);
 
+  const hasSplitTab = Boolean(splitTab);
+  const splitTabKey = splitTab?.key ?? null;
   useLayoutEffect(() => {
-    if (!splitTab) return;
+    if (!hasSplitTab) return;
     const frame = window.requestAnimationFrame(() => {
       const group = paneGroupRef.current;
       // compact 锁定默认布局（对照 VerticalResizable fixed：断点切换不继承桌面拖拽残留比例）
@@ -1238,7 +1502,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       }
     });
   return () => window.cancelAnimationFrame(frame);
-  }, [splitTab?.key, sizeClass]);
+  }, [hasSplitTab, splitTabKey, sizeClass]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -1480,10 +1744,56 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       case 'insert-image':
         window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.NOTES_INSERT_IMAGE));
         break;
+      case 'open-daily':
+        void workspaceCommandHandlersRef.current.openDaily();
+        break;
+      case 'open-course-base':
+        workspaceCommandHandlersRef.current.openCourseBase();
+        break;
+      case 'open-global-graph':
+        workspaceCommandHandlersRef.current.openGlobalGraph();
+        break;
+      case 'toggle-split-pane':
+        if (rightTabKeyRef.current) {
+          closeRightSplit();
+        } else if (activeTabRef.current) {
+          setCourseBaseOpen(false);
+          void openResourceInRightSplit(
+            { type: activeTabRef.current.type, id: activeTabRef.current.id },
+            activeTabRef.current.title,
+          );
+        }
+        break;
+      case 'toggle-active-recall':
+        if (activeTabRef.current?.type === 'note') {
+          setCourseBaseOpen(false);
+          window.dispatchEvent(
+            new CustomEvent('notes:toggle-active-recall', {
+              detail: {
+                noteId: activeTabRef.current.id,
+                paneId: focusedPaneRef.current,
+              },
+            }),
+          );
+        }
+        break;
+      case 'open-inline-copilot':
+        if (activeTabRef.current?.type === 'note') {
+          setCourseBaseOpen(false);
+          window.dispatchEvent(
+            new CustomEvent('notes:open-inline-copilot', {
+              detail: {
+                noteId: activeTabRef.current.id,
+                paneId: focusedPaneRef.current,
+              },
+            }),
+          );
+        }
+        break;
       default:
         break;
     }
-  }, [createResource, focusExplorerSearch, openSearchOverlay, selectedFolderId, windowId]);
+  }, [closeRightSplit, createResource, focusExplorerSearch, openResourceInRightSplit, openSearchOverlay, selectedFolderId, windowId]);
   useEventRegistry(
     isActive
       ? [{ target: 'window', type: NOTES_WORKSPACE_COMMAND_EVENT, listener: onWorkspaceCommand }]
@@ -1492,106 +1802,106 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   );
 
   // S4-11：响应学习流阶段预设（精读导图 / 笔记共创 / 刷题订正）的空面板材料注入，绝不抢占已有活动标签
-  useEffect(() => {
-    const hydrateFromStage = (
-      preferredType: ResourceType,
-      rootFolderId: string | null,
-      preferCorrectionNotes = false,
-    ) => {
-      if (tabsRef.current.length > 0) return;
-      if (!hasLoadedResourcesRef.current) {
-        pendingStageHydrationRef.current = {
-          preferredType,
-          rootFolderId,
-          preferCorrectionNotes,
-        };
+  const hydrateFromStage = useCallback((
+    preferredType: ResourceType,
+    rootFolderId: string | null,
+    preferCorrectionNotes = false,
+  ) => {
+    if (tabsRef.current.length > 0) return;
+    if (!hasLoadedResourcesRef.current) {
+      pendingStageHydrationRef.current = {
+        preferredType,
+        rootFolderId,
+        preferCorrectionNotes,
+      };
+      return;
+    }
+    if (resourcesRef.current.length === 0) return;
+    const sorted = [...resourcesRef.current].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+    const inFolder = rootFolderId
+      ? sorted.filter((n) => {
+          const fid = resourceFolderIds.get(treeResourceKey(resourceType(n.type) ?? 'note', n.id));
+          return fid === rootFolderId;
+        })
+      : [];
+    const pool = inFolder.length > 0 ? inFolder : sorted;
+    const correctionRegex = /错题|订正|复盘|mistake|review|error/i;
+    const candidate =
+      (preferCorrectionNotes
+        ? pool.find((n) => resourceType(n.type) === 'note' && correctionRegex.test(n.name))
+        : undefined) ??
+      pool.find((n) => resourceType(n.type) === preferredType) ??
+      pool[0];
+    const cType = candidate ? resourceType(candidate.type) : null;
+    if (candidate && cType) {
+      void openResourceRef.current({ type: cType, id: candidate.id }, candidate.name);
+    }
+  }, [resourceFolderIds]);
+
+  const onPreferMindmap = useCallback((event: Event) => {
+    const detail = (
+      event as CustomEvent<{
+        rootFolderId?: string | null;
+        forceFocusMindmap?: boolean;
+        preferredView?: 'mindmap' | 'outline';
+      }>
+    ).detail;
+    if (detail?.forceFocusMindmap) {
+      if (!hasLoadedResourcesRef.current) return;
+      consumePreferMindmap();
+      const targetView = detail.preferredView ?? 'mindmap';
+      const openMindmapTab = tabsRef.current.find((tab) => tab.type === 'mindmap');
+      if (openMindmapTab) {
+        activateTabRef.current(openMindmapTab.key);
+        void activateWorkspaceResource(
+          { type: 'mindmap', id: openMindmapTab.id },
+          'setView',
+          { view: targetView },
+          windowId,
+        );
         return;
       }
-      if (resourcesRef.current.length === 0) return;
-      const sorted = [...resourcesRef.current].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-      const inFolder = rootFolderId
-        ? sorted.filter((n) => {
-            const fid = resourceFolderIds.get(treeResourceKey(resourceType(n.type) ?? 'note', n.id));
-            return fid === rootFolderId;
-          })
-        : [];
-      const pool = inFolder.length > 0 ? inFolder : sorted;
-      const correctionRegex = /错题|订正|复盘|mistake|review|error/i;
-      const candidate =
-        (preferCorrectionNotes
-          ? pool.find((n) => resourceType(n.type) === 'note' && correctionRegex.test(n.name))
-          : undefined) ??
-        pool.find((n) => resourceType(n.type) === preferredType) ??
-        pool[0];
-      const cType = candidate ? resourceType(candidate.type) : null;
-      if (candidate && cType) {
-        void openResourceRef.current({ type: cType, id: candidate.id }, candidate.name);
-      }
-    };
-
-    const onPreferMindmap = (event: Event) => {
-      const detail = (
-        event as CustomEvent<{
-          rootFolderId?: string | null;
-          forceFocusMindmap?: boolean;
-          preferredView?: 'mindmap' | 'outline';
-        }>
-      ).detail;
-      if (detail?.forceFocusMindmap) {
-        if (!hasLoadedResourcesRef.current) return;
-        consumePreferMindmap();
-        const targetView = detail.preferredView ?? 'mindmap';
-        const openMindmapTab = tabsRef.current.find((tab) => tab.type === 'mindmap');
-        if (openMindmapTab) {
-          activateTabRef.current(openMindmapTab.key);
-          void activateWorkspaceResource(
-            { type: 'mindmap', id: openMindmapTab.id },
+      const latestMindmap = [...resourcesRef.current]
+        .filter((node) => resourceType(node.type) === 'mindmap')
+        .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
+      if (latestMindmap) {
+        void openResourceRef.current({ type: 'mindmap', id: latestMindmap.id }, latestMindmap.name)
+          .then(() => activateWorkspaceResource(
+            { type: 'mindmap', id: latestMindmap.id },
             'setView',
             { view: targetView },
             windowId,
-          );
-          return;
-        }
-        const latestMindmap = [...resourcesRef.current]
-          .filter((node) => resourceType(node.type) === 'mindmap')
-          .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
-        if (latestMindmap) {
-          void openResourceRef.current({ type: 'mindmap', id: latestMindmap.id }, latestMindmap.name)
-            .then(() => activateWorkspaceResource(
-              { type: 'mindmap', id: latestMindmap.id },
-              'setView',
-              { view: targetView },
-              windowId,
-            ));
-        } else {
-          void createResourceRef.current('mindmap');
-        }
-        return;
+          ));
+      } else {
+        void createResourceRef.current('mindmap');
       }
-      hydrateFromStage('mindmap', detail?.rootFolderId ?? null, false);
-    };
-    const onHydrateNotesStage = (event: Event) => {
-      const detail = (
-        event as CustomEvent<{
-          preferredType?: ResourceType;
-          rootFolderId?: string | null;
-          preferCorrectionNotes?: boolean;
-        }>
-      ).detail;
-      hydrateFromStage(
-        detail?.preferredType === 'mindmap' ? 'mindmap' : 'note',
-        detail?.rootFolderId ?? null,
-        Boolean(detail?.preferCorrectionNotes),
-      );
-    };
+      return;
+    }
+    hydrateFromStage('mindmap', detail?.rootFolderId ?? null, false);
+  }, [hydrateFromStage, windowId]);
 
-    window.addEventListener('workbench:prefer-mindmap-tab', onPreferMindmap);
-    window.addEventListener('workbench:hydrate-notes-stage', onHydrateNotesStage);
-    return () => {
-      window.removeEventListener('workbench:prefer-mindmap-tab', onPreferMindmap);
-      window.removeEventListener('workbench:hydrate-notes-stage', onHydrateNotesStage);
-    };
-  }, [resourceFolderIds, windowId]);
+  const onHydrateNotesStage = useCallback((event: Event) => {
+    const detail = (
+      event as CustomEvent<{
+        preferredType?: ResourceType;
+        rootFolderId?: string | null;
+        preferCorrectionNotes?: boolean;
+      }>
+    ).detail;
+    hydrateFromStage(
+      detail?.preferredType === 'mindmap' ? 'mindmap' : 'note',
+      detail?.rootFolderId ?? null,
+      Boolean(detail?.preferCorrectionNotes),
+    );
+  }, [hydrateFromStage]);
+
+  useEventRegistry(
+    [
+      { target: 'window', type: 'workbench:prefer-mindmap-tab', listener: onPreferMindmap },
+      { target: 'window', type: 'workbench:hydrate-notes-stage', listener: onHydrateNotesStage },
+    ],
+    [onHydrateNotesStage, onPreferMindmap],
+  );
 
   const toggleTreeExpand = useCallback((id: string) => {
     const item = findItemById(treeItems, id);
@@ -1841,6 +2151,220 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     [isActive, onWindowKeyDown],
   );
 
+  const handleOpenDailyNote = useCallback(async () => {
+    try {
+      const resolution = await openOrCreateDailyNoteWithMeta({
+        folderId: contextualFolderId,
+        existingNotes: resourcesRef.current,
+      });
+      const { node, created } = resolution;
+      resourceUpdatedAtRef.current.set(node.id, node.updatedAt ?? Date.now());
+      setResources((current) => {
+        const exists = current.some((item) => item.id === node.id);
+        return exists ? mergeUpdatedResourceNode(current, node) : [...current, node];
+      });
+      if (created) {
+        void loadResources({ blocking: false });
+      }
+      setCourseBaseOpen(false);
+      await openResource({ type: 'note', id: node.id }, node.name);
+      closeExplorerIfCompact();
+    } catch (error) {
+      const message = error instanceof Error && error.message.trim()
+        ? error.message
+        : t('notes:dailyNote.openFailed', { defaultValue: '无法打开今日学习日记' });
+      setStatus(message);
+      showGlobalNotification('error', message);
+    }
+  }, [closeExplorerIfCompact, contextualFolderId, loadResources, openResource, t]);
+
+  const toggleCourseBase = useCallback(() => {
+    setCourseBaseOpen((prev) => !prev);
+    closeExplorerIfCompact();
+  }, [closeExplorerIfCompact]);
+
+  const handleUpdateCourseBaseProps = useCallback(async (node: DstuNode, patch: CourseBasePropPatch) => {
+    const updated = await persistCourseBaseNoteProps(node, patch);
+    resourceUpdatedAtRef.current.set(updated.id, updated.updatedAt ?? Date.now());
+    setResources((current) => mergeUpdatedResourceNode(current, updated));
+    return true;
+  }, []);
+
+  const openCourseBaseFromEvent = useCallback(() => {
+    setCourseBaseOpen(true);
+    closeExplorerIfCompact();
+  }, [closeExplorerIfCompact]);
+
+  const openDailyNoteFromEvent = useCallback(() => {
+    void handleOpenDailyNote();
+  }, [handleOpenDailyNote]);
+
+  const openGlobalGraphFromEvent = useCallback(() => {
+    userToggledBacklinksRef.current = true;
+    backlinksStateRef.current = { open: true, tab: 'graph' };
+    setInspectorTab('graph');
+    setBacklinksRequestedTab((request) => ({
+      tab: 'graph',
+      requestId: (request?.requestId ?? 0) + 1,
+    }));
+    setGraphScopeRequest((prev) => ({
+      mode: 'global',
+      requestId: (prev?.requestId ?? 0) + 1,
+    }));
+    setBacklinksOpen(true);
+  }, []);
+
+  workspaceCommandHandlersRef.current = {
+    openDaily: handleOpenDailyNote,
+    openCourseBase: openCourseBaseFromEvent,
+    openGlobalGraph: openGlobalGraphFromEvent,
+  };
+
+  const onSplitRightEvent = useCallback((event: Event) => {
+    const detail = (
+      event as CustomEvent<{ resourceType?: ResourceType; resourceId?: string; title?: string }>
+    ).detail;
+    if (detail?.resourceId) {
+      void openResourceInRightSplit(
+        { type: detail.resourceType === 'mindmap' ? 'mindmap' : 'note', id: detail.resourceId },
+        detail.title,
+      );
+      return;
+    }
+    const current = activeTabRef.current;
+    if (current) {
+      void openResourceInRightSplit({ type: current.type, id: current.id }, current.title);
+    }
+  }, [openResourceInRightSplit]);
+
+  useEventRegistry(
+    isActive
+      ? [
+        { target: 'window', type: 'notes:open-course-base', listener: openCourseBaseFromEvent },
+        { target: 'window', type: 'notes:open-daily-note', listener: openDailyNoteFromEvent },
+        { target: 'window', type: 'notes:open-global-graph', listener: openGlobalGraphFromEvent },
+        { target: 'window', type: 'notes:split-right', listener: onSplitRightEvent },
+      ]
+      : [],
+    [
+      isActive,
+      onSplitRightEvent,
+      openCourseBaseFromEvent,
+      openDailyNoteFromEvent,
+      openGlobalGraphFromEvent,
+    ],
+  );
+
+  // 环境相关旧知：仅在右侧栏打开且当前为笔记时读取/跟随实时正文与活跃标题
+  const activeAmbientNoteId = activeResource?.type === 'note' ? activeResource.id : null;
+  const activeAmbientNotePath = activeResource?.type === 'note' ? activeResource.path : null;
+  const activeAmbientUpdatedAt = activeResource?.type === 'note' ? activeResource.updatedAt : 0;
+
+  useEffect(() => {
+    setAmbientHeading(undefined);
+    if (!backlinksOpen || inspectorTab !== 'links' || !activeAmbientNoteId || !activeAmbientNotePath) {
+      setAmbientMarkdown('');
+      return undefined;
+    }
+    let cancelled = false;
+    void dstu.getContent(activeAmbientNotePath)
+      .then(async (res) => {
+        if (cancelled || !res.ok) return;
+        const text = typeof res.value === 'string' ? res.value : await res.value.text();
+        if (!cancelled) setAmbientMarkdown(text);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAmbientNoteId, activeAmbientNotePath, activeAmbientUpdatedAt, backlinksOpen, inspectorTab]);
+
+  const onAmbientContentChanged = useCallback((event: Event) => {
+    const detail = (
+      event as CustomEvent<{ noteId?: string; content?: string; markdown?: string }>
+    ).detail;
+    if (!detail || !activeAmbientNoteId || detail.noteId !== activeAmbientNoteId) return;
+    const nextText = typeof detail.markdown === 'string'
+      ? detail.markdown
+      : typeof detail.content === 'string'
+        ? detail.content
+        : null;
+    if (nextText !== null) setAmbientMarkdown(nextText);
+  }, [activeAmbientNoteId]);
+
+  const onAmbientHeadingChanged = useCallback((event: Event) => {
+    const detail = (event as CustomEvent<NotesActiveHeadingDetail>).detail;
+    if (!detail || !activeAmbientNoteId || detail.noteId !== activeAmbientNoteId) return;
+    setAmbientHeading(detail.text || undefined);
+  }, [activeAmbientNoteId]);
+
+  useEventRegistry(
+    backlinksOpen && inspectorTab === 'links' && Boolean(activeAmbientNoteId)
+      ? [
+        { target: 'window', type: 'notes:content-changed', listener: onAmbientContentChanged },
+        { target: 'window', type: NOTES_ACTIVE_HEADING_EVENT, listener: onAmbientHeadingChanged },
+      ]
+      : [],
+    [activeAmbientNoteId, backlinksOpen, inspectorTab, onAmbientContentChanged, onAmbientHeadingChanged],
+  );
+
+  const handleInsertAmbientWikilink = useCallback(async (payload: InsertAmbientWikilinkPayload) => {
+    const currentNote = activeResource?.type === 'note' ? activeResource : null;
+    if (!currentNote) return;
+    const customEvent = new CustomEvent('notes:insert-wikilink', {
+      cancelable: true,
+      detail: {
+        noteId: currentNote.id,
+        paneId: focusedPaneRef.current,
+        targetId: payload.noteId,
+        title: payload.title,
+        wikilinkMarkdown: payload.wikilinkMarkdown,
+      },
+    });
+    const notCancelled = window.dispatchEvent(customEvent);
+    if (!notCancelled || customEvent.defaultPrevented) return;
+
+    if (isContentDirty('note', currentNote.id)) {
+      try {
+        await navigator.clipboard?.writeText(payload.wikilinkMarkdown);
+      } catch {
+        // Ignore clipboard errors in non-secure / headless contexts
+      }
+      showGlobalNotification('info', t('notes:ambientRelated.copiedWhenDirty', {
+        defaultValue: '当前笔记有未保存修改，已复制 {{link}} 可直接粘贴',
+        link: payload.wikilinkMarkdown,
+      }));
+      return;
+    }
+
+    const freshNodeRes = await dstu.get(currentNote.path);
+    if (!freshNodeRes.ok || !freshNodeRes.value) return;
+    const freshContentRes = await dstu.getContent(freshNodeRes.value.path);
+    if (!freshContentRes.ok) return;
+    const baseText = typeof freshContentRes.value === 'string'
+      ? freshContentRes.value
+      : await freshContentRes.value.text();
+    const separator = baseText.endsWith('\n') || baseText.length === 0 ? '' : '\n';
+    const nextText = `${baseText}${separator}${payload.wikilinkMarkdown}\n`;
+    const updated = await dstu.update(freshNodeRes.value.path, nextText, 'note', {
+      expectedUpdatedAtMs: freshNodeRes.value.updatedAt,
+    });
+    if (!updated.ok) {
+      showGlobalNotification('error', updated.error.toUserMessage());
+      return;
+    }
+    setAmbientMarkdown(nextText);
+    setPaneReloadNonce((cur) => ({
+      main: mainActiveTabRef.current?.id === currentNote.id ? cur.main + 1 : cur.main,
+      right: splitTabRef.current?.id === currentNote.id ? cur.right + 1 : cur.right,
+    }));
+    await loadResources({ blocking: false });
+  }, [activeResource, loadResources, t]);
+
+  const handleOpenAmbientCompare = useCallback((item: AmbientRelatedMatch) => {
+    void openResourceInRightSplit({ type: 'note', id: item.id }, item.title);
+  }, [openResourceInRightSplit]);
+
   // 资源管理器面板：宽/中窗作为并排侧栏；窄窗（compact）复用为全屏内联「文件」子屏（P0-5 去抽屉化）
   const explorerSurface = (
     <WorkspaceExplorer
@@ -1882,6 +2406,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       onOpenLibrary={() => setLibraryDialog({ open: true, tab: 'export' })}
       onRetryLoad={() => { void loadResources({ blocking: true }); }}
       onOpenResource={openResource}
+      onOpenResourceInRightSplit={openResourceInRightSplit}
       onOpenTabInRightSplit={openTabInRightSplit}
       onOpenSearchResult={(node) => { void openWorkspaceSearchResult(node); }}
       onCloseExplorerIfCompact={closeExplorerIfCompact}
@@ -1893,6 +2418,9 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       onRenameTreeItem={(id, name) => { void renameTreeItem(id, name); }}
       onRequestDeleteTreeItem={requestDeleteTreeItem}
       onRequestDeleteTreeItems={requestDeleteTreeItems}
+      courseBaseOpen={courseBaseOpen}
+      onToggleCourseBase={toggleCourseBase}
+      onOpenDailyNote={() => { void handleOpenDailyNote(); }}
     />
   );
 
@@ -2014,17 +2542,54 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
           drawerOpen={false}
           onDrawerOpenChange={handleDrawerOpenChange}
           sidebarCollapsed={!explorerVisible}
+          hideDrawerHandle={focusMode || (sizeClass === 'compact' && explorerOpen)}
           sidebar={sizeClass === 'compact' ? null : explorerSurface}
         >
           <NotesChromeSlotContext.Provider value={splitTab ? null : notesChromeSlot}>
             <main className="notes-workspace-main" data-notes-split={splitTab ? 'true' : 'false'}>
               <div className="notes-main-content" data-backlinks-open={backlinksOpen ? 'true' : 'false'} data-backlinks-overlay={backlinksOverlay ? 'true' : 'false'}>
+                {courseBaseOpen && (
+                  <div className="flex h-full min-h-0 min-w-0 flex-col bg-background" data-testid="notes-course-base-host">
+                    <div className="flex items-center justify-between border-b border-border/60 px-3 py-1.5">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        {t('notes:courseBase.workspaceHeader', { defaultValue: '课程知识库视图' })}
+                      </span>
+                      <DsButton
+                        variant="ghost"
+                        size="sm"
+                        data-testid="notes-course-base-back-btn"
+                        onClick={() => setCourseBaseOpen(false)}
+                      >
+                        <ArrowLeft size={13} aria-hidden="true" />
+                        <span>{t('notes:courseBase.backToEditor', { defaultValue: '返回编辑器' })}</span>
+                      </DsButton>
+                    </div>
+                    <React.Suspense fallback={<div className="notes-mindmap-loading" aria-hidden="true"><i /><i /><i /></div>}>
+                      <LazyNotesCourseBaseView
+                        className="min-h-0 flex-1"
+                        notes={resourcesWithFavorites}
+                        activeNoteId={activeResource?.id ?? null}
+                        storageScopeId={windowId}
+                        loading={loading}
+                        onOpenNote={(node) => {
+                          setCourseBaseOpen(false);
+                          void openWorkspaceSearchResult(node);
+                        }}
+                        onUpdateNoteProps={handleUpdateCourseBaseProps}
+                        onOpenDailyNote={() => {
+                          void handleOpenDailyNote();
+                        }}
+                      />
+                    </React.Suspense>
+                  </div>
+                )}
                 <PanelGroup
                   ref={paneGroupRef}
                   direction={sizeClass === 'compact' ? 'vertical' : 'horizontal'}
                   className="notes-panes"
                   id="notes-workspace-panes"
                   onLayout={handleSplitLayout}
+                  style={courseBaseOpen ? { display: 'none' } : undefined}
                 >
                   <Panel
                     id="notes-workspace-main-pane"
@@ -2077,48 +2642,88 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
                     </>
                   )}
                 </PanelGroup>
-                <NotesBacklinksPanel
-                  open={backlinksOpen}
-                  requestedTab={backlinksRequestedTab}
-                  onActiveTabChange={handleBacklinksActiveTabChange}
-                  activeResource={activeResource}
-                  notes={resources}
-                  onOpenResource={openWorkspaceSearchResult}
-                  onClose={closeBacklinks}
-                  hideCloseButton={!backlinksOverlay}
-                  onCreateFromUnresolved={createFromUnresolved}
-                  onRefresh={() => { void loadResources({ blocking: false }); }}
-                  outlineContent={(
-                    <NotesOutlineTab
-                      key={activeResource?.id ?? 'no-note-outline'}
-                      activeResource={activeResource}
-                      onHeadingNavigate={backlinksOverlay ? closeBacklinks : undefined}
-                    />
-                  )}
-                  propertiesContent={(
-                    <NotesPropertiesTab
-                      key={activeResource?.id ?? 'no-note'}
-                      activeResource={activeResource}
-                      hideOutline
-                      onRefresh={() => { void loadResources({ blocking: false }); }}
-                    />
-                  )}
-                  graphContent={(
-                    <NotesGraphTab
-                      open={backlinksOpen}
-                      activeResource={activeResource}
-                      notes={resources}
-                      onOpenResource={openWorkspaceSearchResult}
-                    />
-                  )}
-                />
+                {(backlinksOpen || backlinksEverOpened) && (
+                  <React.Suspense fallback={null}>
+                    <div
+                      data-testid="notes-inspector-column"
+                      style={!backlinksOpen ? { display: 'none' } : undefined}
+                      className={
+                        backlinksOverlay
+                          ? 'absolute inset-y-0 right-0 z-overlay flex w-[min(360px,85%)] max-w-full flex-col overflow-hidden border-l border-border/65 bg-background shadow-xl'
+                          : 'flex h-full min-h-0 min-w-0 flex-col overflow-hidden border-l border-border/65'
+                      }
+                    >
+                      <LazyNotesBacklinksPanel
+                        className={
+                          backlinksOverlay
+                            ? '!static min-h-0 !w-full flex-1 !border-l-0 !shadow-none'
+                            : 'min-h-0 flex-1 !border-l-0'
+                        }
+                        open={backlinksOpen}
+                        requestedTab={backlinksRequestedTab}
+                        onActiveTabChange={handleBacklinksActiveTabChange}
+                        activeResource={activeResource}
+                        notes={resourcesWithFavorites}
+                        onOpenResource={openWorkspaceSearchResult}
+                        onClose={closeBacklinks}
+                        hideCloseButton={sizeClass !== 'compact' && !focusMode}
+                        onCreateFromUnresolved={createFromUnresolved}
+                        onRefresh={() => { void loadResources({ blocking: false }); }}
+                        outlineContent={(
+                          <React.Suspense fallback={null}>
+                            <LazyNotesOutlineTab
+                              key={activeResource?.id ?? 'no-note-outline'}
+                              activeResource={activeResource}
+                              onHeadingNavigate={backlinksOverlay ? closeBacklinks : undefined}
+                            />
+                          </React.Suspense>
+                        )}
+                        propertiesContent={(
+                          <React.Suspense fallback={null}>
+                            <LazyNotesPropertiesTab
+                              key={activeResource?.id ?? 'no-note'}
+                              activeResource={activeResource}
+                              hideOutline
+                              onRefresh={() => { void loadResources({ blocking: false }); }}
+                            />
+                          </React.Suspense>
+                        )}
+                        graphContent={(
+                          <React.Suspense fallback={null}>
+                            <LazyNotesGraphTab
+                              open={backlinksOpen}
+                              activeResource={activeResource}
+                              notes={resourcesWithFavorites}
+                              requestedScope={graphScopeRequest}
+                              onOpenResource={openWorkspaceSearchResult}
+                            />
+                          </React.Suspense>
+                        )}
+                      />
+                      {backlinksOpen && inspectorTab === 'links' && activeResource?.type === 'note' && (
+                        <React.Suspense fallback={null}>
+                          <LazyNoteAmbientRelatedPanel
+                            className="max-h-[42%] shrink-0 overflow-y-auto border-t border-border/60 p-2.5"
+                            noteId={activeResource.id}
+                            noteTitle={activeResource.name}
+                            activeHeading={ambientHeading}
+                            markdown={ambientMarkdown}
+                            onInsertWikilink={(payload) => { void handleInsertAmbientWikilink(payload); }}
+                            onOpenNote={handleOpenAmbientCompare}
+                          />
+                        </React.Suspense>
+                      )}
+                    </div>
+                  </React.Suspense>
+                )}
               </div>
               {!titlebarTarget && (
                 <footer className="notes-statusbar" data-notes-statusbar>
                   <span>{status}</span>
                   <div className="notes-statusbar-right">
-                    <button
-                      type="button"
+                    <DsButton
+                      variant="ghost"
+                      size="sm"
                       className="notes-chrome-backlinks-btn is-statusbar"
                       data-active={backlinksOpen ? 'true' : undefined}
                       aria-pressed={backlinksOpen}
@@ -2127,7 +2732,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
                       onClick={toggleBacklinks}
                     >
                       <span>{t('notesWorkspace.backlinks.title', 'Links')}</span>
-                    </button>
+                    </DsButton>
                     <span>{activeTab && (saveStates.get(activeTab.key) ?? 'saved') !== 'saved'
                       ? t(`notesWorkspace.saveState.${saveStates.get(activeTab.key)}`)
                       : ''}</span>
@@ -2141,15 +2746,16 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
         {sizeClass === 'compact' && explorerOpen && (
           <div className="notes-files-subscreen" data-notes-files-subscreen>
             <div className="notes-files-subscreen-header">
-              <button
-                type="button"
+              <DsButton
+                variant="ghost"
+                size="sm"
                 className="notes-files-subscreen-back"
                 onClick={() => setExplorerOpen(false)}
                 aria-label={t('notesWorkspace.explorer.closeFiles', 'Close files')}
               >
                 <CaretLeft size={16} aria-hidden />
                 <span>{t('notesWorkspace.navigation.back', 'Back')}</span>
-              </button>
+              </DsButton>
               <span className="notes-files-subscreen-title">
                 {t('notesWorkspace.explorer.title', 'Files')}
               </span>
@@ -2168,21 +2774,29 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
             }}
           />
         )}
-        <NotesSearchOverlay
-          open={searchOpen}
-          mode={searchMode}
-          onModeChange={setSearchMode}
-          resources={resources}
-          recentResources={recentSearchResources}
-          onOpenResource={openWorkspaceSearchResult}
-          onClose={() => setSearchOpen(false)}
-        />
-        <WorkbenchNotesLibraryDialog
-          open={libraryDialog.open}
-          initialTab={libraryDialog.tab}
-          onOpenChange={(open) => setLibraryDialog((current) => ({ ...current, open }))}
-          onImported={() => loadResources({ blocking: false })}
-        />
+        {(searchOpen || searchEverOpened) && (
+          <React.Suspense fallback={null}>
+            <LazyNotesSearchOverlay
+              open={searchOpen}
+              mode={searchMode}
+              onModeChange={setSearchMode}
+              resources={resourcesWithFavorites}
+              recentResources={recentSearchResources}
+              onOpenResource={openWorkspaceSearchResult}
+              onClose={() => setSearchOpen(false)}
+            />
+          </React.Suspense>
+        )}
+        {(libraryDialog.open || libraryEverOpened) && (
+          <React.Suspense fallback={null}>
+            <LazyWorkbenchNotesLibraryDialog
+              open={libraryDialog.open}
+              initialTab={libraryDialog.tab}
+              onOpenChange={(open) => setLibraryDialog((current) => ({ ...current, open }))}
+              onImported={() => loadResources({ blocking: false })}
+            />
+          </React.Suspense>
+        )}
         {tabContextMenu && tabContextTarget && (
           <WorkspaceTabContextMenu
             menuRef={contextMenuRef}
@@ -2203,14 +2817,18 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
             }}
           />
         )}
-        <NotesTrashDialog
-          open={trashOpen}
-          onOpenChange={setTrashOpen}
-          onChanged={() => {
-            void loadResources({ blocking: false });
-            void favorites.refresh();
-          }}
-        />
+        {(trashOpen || trashEverOpened) && (
+          <React.Suspense fallback={null}>
+            <LazyNotesTrashDialog
+              open={trashOpen}
+              onOpenChange={setTrashOpen}
+              onChanged={() => {
+                void loadResources({ blocking: false });
+                void favorites.refresh();
+              }}
+            />
+          </React.Suspense>
+        )}
       </div>
     </>
   );

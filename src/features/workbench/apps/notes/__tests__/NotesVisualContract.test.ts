@@ -27,7 +27,7 @@ describe('Notes and outline visual contracts', () => {
     const typography = readCss('src/styles/notes-typography.css');
     const editor = readCss('src/components/crepe/CrepeEditor.css');
 
-    expect(typography).toContain('--notes-inline-code-color: hsl(var(--foreground) / 0.86)');
+    expect(typography).toMatch(/--notes-inline-code-color:\s*hsl\(var\(--foreground\)\s*\/\s*(?:86%|0\.86)\)/);
     expect(editor).not.toMatch(/--crepe-color-inline-code:\s*hsl\(var\(--destructive\)\)/);
     expect(editor).toMatch(/\.crepe-editor-wrapper \.tableWrapper\s*\{[^}]*overflow-x:\s*auto/s);
   });
@@ -64,5 +64,19 @@ describe('Notes and outline visual contracts', () => {
     expect(workspace).not.toMatch(/\.notes-tab\[data-(?:main|right)-split='true'\][\s\S]*?inset\s+0\s+-2px/);
     expect(workspace).toContain('.notes-files-subscreen .nwt-row');
     expect(workspace).not.toContain('.notes-view-switch');
+  });
+
+  it('overrides inline math to neutral baseline ink, defines --notes-border, removes empty-state icon stamp, and guards print ink', () => {
+    const typography = readCss('src/styles/notes-typography.css');
+    const prose = readCss('src/components/crepe/styles/crepe-prose.css');
+    const overlays = readCss('src/components/crepe/styles/crepe-overlays.css');
+    const print = readCss('src/components/crepe/styles/crepe-print.css');
+    const trash = readCss('src/features/workbench/apps/notes/NotesTrashDialog.css');
+
+    expect(typography).toContain('--notes-border: hsl(var(--border) / 65%)');
+    expect(prose).toMatch(/span\[data-type='math_inline'\]\s*\{[^}]*color:\s*inherit;[^}]*vertical-align:\s*baseline;/s);
+    expect(overlays).toContain('min(calc(100vw - 16px), calc(100cqi - 16px))');
+    expect(print).not.toContain('var(--text-primary)');
+    expect(trash).not.toMatch(/\.ntd-empty-glyph\s*\{[^}]*border-radius:\s*50%/s);
   });
 });

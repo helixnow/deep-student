@@ -8,6 +8,10 @@ import {
   replaceAllSearchMatches,
   compileSearchRegex,
   expandReplacement,
+  SEARCH_DOC_CHANGE_DEBOUNCE_MS,
+  searchHighlightKey,
+  searchHighlightPlugin,
+  setSearchHighlight,
   type SearchOptions,
 } from '../searchHighlight';
 
@@ -262,5 +266,140 @@ describe('compileSearchRegex', () => {
   it('returns null for invalid syntax and empty query', () => {
     expect(compileSearchRegex('([', false)).toBeNull();
     expect(compileSearchRegex('', false)).toBeNull();
+  });
+});
+
+describe('P0-7 wikilink / mention atom projection and debounced docChanged updates', () => {
+  const richSchema = new Schema({
+    nodes: {
+      doc: { content: 'block+' },
+      paragraph: {
+        content: 'inline*',
+        group: 'block',
+        parseDOM: [{ tag: 'p' }],
+        toDOM: () => ['p', 0],
+      },
+      wikilink: {
+        inline: true,
+        group: 'inline',
+        atom: true,
+        attrs: {
+          target: { default: '' },
+          label: { default: '' },
+        },
+        toDOM: (node) => ['span', { class: 'crepe-wikilink' }, String(node.attrs.label || node.attrs.target)],
+      },
+      mention: {
+        inline: true,
+        group: 'inline',
+        atom: true,
+        attrs: {
+          id: { default: '' },
+          label: { default: '' },
+        },
+        toDOM: (node) => ['span', { class: 'crepe-mention' }, String(node.attrs.label || node.attrs.id)],
+      },
+      image: {
+        inline: true,
+        group: 'inline',
+        atom: true,
+        attrs: { src: { default: '' } },
+        toDOM: (node) => ['img', { src: String(node.attrs.src) }],
+      },
+      text: { group: 'inline' },
+    },
+  });
+
+  it('matches wikilink label/target and mention atoms at exact [nodePos, nodePos + nodeSize] while keeping images as barriers', async () => {
+    const harness = installSearchWorkerHarness();
+    try {
+      // pos 0: <p> (pos 1): "See " (1..5), wikilink(target="Alpha", pos 5..6), " and " (6..11),
+      // wikilink(target="note_2", label="微积分笔记", pos 11..12), image(pos 12..13), mention(label="张三", pos 13..14)
+      const doc = richSchema.node('doc', null, [
+        richSchema.node('paragraph', null, [
+          richSchema.text('See '),
+          richSchema.node('wikilink', { target: 'Alpha', label: '' }),
+          richSchema.text(' and '),
+          richSchema.node('wikilink', { target: 'note_2', label: '微积分笔记' }),
+          richSchema.node('image', { src: 'x.png' }),
+          richSchema.node('mention', { id: 'u1', label: '张三' }),
+        ]),
+      ]);
+
+      // Inbound backlink click searching for target "Alpha" hits [5, 6]
+      expect(collectSearchMatches(doc, 'Alpha')).toEqual([{ from: 5, to: 6 }]);
+      // Inbound backlink with alias searching for "微积分" or "微积分笔记" hits [11, 12] once (not duplicated)
+      expect(collectSearchMatches(doc, '微积分')).toEqual([{ from: 11, to: 12 }]);
+      expect(collectSearchMatches(doc, '张三')).toEqual([{ from: 13, to: 14 }]);
+      // Regex worker also resolves wikilink atom spans
+      expect(await collectSearchMatchesAsync(doc, 'Alpha|微积分笔记', { useRegex: true })).toEqual([
+        { from: 5, to: 6, captures: ['Alpha'] },
+        { from: 11, to: 12, captures: ['微积分笔记'] },
+      ]);
+      // Image remains an explicit \uFFFC barrier so matches never jump across it
+      expect(collectSearchMatches(doc, '微积分笔记张三')).toEqual([]);
+
+      // Replacing a matched wikilink atom writes plain replacement text cleanly
+      const state = EditorState.create({ schema: richSchema, doc });
+      const replaced = state.apply(replaceAllSearchMatches(state.tr, [{ from: 5, to: 6 }], 'Beta'));
+      expect(collectSearchMatches(replaced.doc, 'Beta')).toEqual([{ from: 5, to: 9 }]);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it('maps existing decorations on keystrokes and debounces notes-search-document-changed by 120ms', async () => {
+    const { Editor, rootCtx, defaultValueCtx, editorViewCtx } = await import('@milkdown/kit/core');
+    const { commonmark } = await import('@milkdown/kit/preset/commonmark');
+
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const editor = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, root);
+        ctx.set(defaultValueCtx, 'prefix target suffix');
+      })
+      .use(commonmark)
+      .use(searchHighlightPlugin)
+      .create();
+
+    vi.useFakeTimers();
+    try {
+      const view = editor.action((ctx) => ctx.get(editorViewCtx));
+      setSearchHighlight(view, { query: 'target' });
+      expect(root.querySelectorAll('.notes-search-match')).toHaveLength(1);
+      expect(searchHighlightKey).toBeDefined();
+
+      let docChangedEvents = 0;
+      view.dom.addEventListener('notes-search-document-changed', () => {
+        docChangedEvents += 1;
+      });
+
+      // Rapid typing before "target" shifts its offset: highlight stays mapped via DecorationSet.map
+      // without synchronously firing notes-search-document-changed on every keystroke!
+      view.dispatch(view.state.tr.insertText('A', 1));
+      view.dispatch(view.state.tr.insertText('B', 2));
+      view.dispatch(view.state.tr.insertText('C', 3));
+
+      expect(docChangedEvents).toBe(0);
+      const mapped = root.querySelector('.notes-search-match');
+      expect(mapped?.textContent).toBe('target');
+
+      vi.advanceTimersByTime(SEARCH_DOC_CHANGE_DEBOUNCE_MS - 10);
+      expect(docChangedEvents).toBe(0);
+
+      vi.advanceTimersByTime(20);
+      expect(docChangedEvents).toBe(1);
+
+      // Destroying editor while debounce is pending clears timer cleanly
+      view.dispatch(view.state.tr.insertText('D', 4));
+      await editor.destroy();
+      vi.advanceTimersByTime(SEARCH_DOC_CHANGE_DEBOUNCE_MS + 50);
+      expect(docChangedEvents).toBe(1);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+      root.remove();
+    }
   });
 });

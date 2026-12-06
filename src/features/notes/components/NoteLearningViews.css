@@ -54,9 +54,17 @@
 
 .nlv-row:hover { background: var(--interactive-hover, hsl(var(--muted))); }
 .nlv-row[aria-current='true'] { background: var(--interactive-selected, hsl(var(--accent))); }
-.nlv-row:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: -2px; }
 
-.nlv-row-icon { display: inline-flex; flex-shrink: 0; color: hsl(var(--muted-foreground)); }
+.nlv-row:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
+}
+
+.nlv-row-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: hsl(var(--muted-foreground));
+}
 
 .nlv-row-body {
   display: flex;
@@ -92,10 +100,25 @@
   white-space: nowrap;
 }
 
-.nlv-chip[data-mastery='learning'] { background: hsl(var(--primary) / 12%); color: hsl(var(--primary)); }
-.nlv-chip[data-mastery='mastered'] { background: hsl(var(--success, 142 60% 40%) / 14%); color: hsl(var(--success, 142 60% 34%)); }
-.nlv-chip[data-due='overdue'] { background: hsl(var(--warning, 38 92% 50%) / 16%); color: hsl(var(--warning, 32 90% 38%)); }
-.nlv-chip[data-due='today'] { background: hsl(var(--primary) / 12%); color: hsl(var(--primary)); }
+.nlv-chip[data-mastery='learning'] {
+  background: hsl(var(--primary) / 12%);
+  color: hsl(var(--primary));
+}
+
+.nlv-chip[data-mastery='mastered'] {
+  background: hsl(var(--success, 142 60% 40%) / 14%);
+  color: hsl(var(--success, 142 60% 34%));
+}
+
+.nlv-chip[data-due='overdue'] {
+  background: hsl(var(--warning, 38 92% 50%) / 16%);
+  color: hsl(var(--warning, 32 90% 38%));
+}
+
+.nlv-chip[data-due='today'] {
+  background: hsl(var(--primary) / 12%);
+  color: hsl(var(--primary));
+}
 
 /* 近期复习：行 + 行尾「复习完成」并排，行本身仍是打开笔记的整行按钮 */
 .nlv-item {
@@ -141,7 +164,7 @@
 }
 
 .nlv-trash-btn:hover:not(:disabled) {
-  background: hsl(var(--destructive) / 0.12);
+  background: hsl(var(--destructive) / 12%);
   color: hsl(var(--destructive));
 }
 
@@ -173,5 +196,10 @@
 
 @media (pointer: coarse) {
   .nlv-row { min-height: 48px; }
-  .nlv-trash-btn { opacity: 1; min-width: 44px; min-height: 44px; }
+
+  .nlv-trash-btn {
+    opacity: 1;
+    min-width: 44px;
+    min-height: 44px;
+  }
 }

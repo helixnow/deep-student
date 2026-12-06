@@ -1,10 +1,23 @@
 import i18n from '@/i18n';
-import { LEARNING_PROP_KEYS, updateNoteLearningProps, type LearningField, type NoteLearningProps } from './noteLearningProps';
+import {
+  COLUMNS_CLOSE,
+  COLUMN_CLOSE,
+  COLUMN_OPEN,
+  columnsOpen,
+  parseColumnsOpen,
+} from '@/components/crepe/plugins/columns/format';
+import {
+  LEARNING_PROP_KEYS,
+  updateNoteLearningProps,
+  type LearningField,
+  type NoteLearningProps,
+} from './noteLearningProps';
 
 export type NoteTemplateId =
   | 'lecture'
   | 'mistake'
   | 'exam'
+  | 'daily-study'
   | 'meeting'
   | 'reading'
   | 'weekly'
@@ -39,6 +52,27 @@ export interface NoteTemplateVariables {
   now?: Date;
 }
 
+function buildCornellTemplateMarkdown(labels: {
+  cues: string;
+  notes: string;
+  summary: string;
+}): string {
+  return `${[
+    '> {{date}}',
+    columnsOpen('cornell'),
+    COLUMN_OPEN,
+    `## ${labels.cues}`,
+    '- ',
+    COLUMN_CLOSE,
+    COLUMN_OPEN,
+    `## ${labels.notes}`,
+    '- ',
+    COLUMN_CLOSE,
+    COLUMNS_CLOSE,
+    `## ${labels.summary}`,
+  ].join('\n\n')}\n\n`;
+}
+
 const ZH_NOTE_TEMPLATES: readonly NoteTemplate[] = [
   {
     id: 'lecture',
@@ -57,6 +91,12 @@ const ZH_NOTE_TEMPLATES: readonly NoteTemplate[] = [
     title: '应试整理',
     summary: '考查范围、高频考点与考前速记',
     markdown: '> {{date}}\n\n## 考查范围\n\n- \n\n## 高频考点\n\n- \n\n## 易错清单\n\n- [ ] \n\n## 时间分配\n\n\n## 考前速记\n\n',
+  },
+  {
+    id: 'daily-study',
+    title: '每日学习日志',
+    summary: '今日重点、课程推进、卡点问题与晚间复盘',
+    markdown: '# {{title}}\n\n> {{date}}\n\n## 今日重点\n\n- [ ] \n\n## 课程与推进记录\n\n- \n\n## 疑问与卡点\n\n- [ ] \n\n## 今日复盘与明日衔接\n\n',
   },
   {
     id: 'meeting',
@@ -79,8 +119,12 @@ const ZH_NOTE_TEMPLATES: readonly NoteTemplate[] = [
   {
     id: 'cornell',
     title: '康奈尔笔记',
-    summary: '线索、笔记与总结三栏式记录法',
-    markdown: '> {{date}}\n\n## 线索（Cues）\n\n- \n\n## 笔记（Notes）\n\n\n## 总结（Summary）\n\n',
+    summary: '左栏线索提问、右栏课堂详记与底部通栏总结',
+    markdown: buildCornellTemplateMarkdown({
+      cues: '线索（Cues）',
+      notes: '笔记（Notes）',
+      summary: '总结（Summary）',
+    }),
   },
   {
     id: 'literature',
@@ -110,6 +154,12 @@ const EN_NOTE_TEMPLATES: readonly NoteTemplate[] = [
     markdown: '> {{date}}\n\n## Scope\n\n- \n\n## High-frequency topics\n\n- \n\n## Common mistakes\n\n- [ ] \n\n## Time allocation\n\n\n## Final review\n\n',
   },
   {
+    id: 'daily-study',
+    title: 'Daily study log',
+    summary: 'Focus goals, course progress, blockers, reflection',
+    markdown: '# {{title}}\n\n> {{date}}\n\n## Focus today\n\n- [ ] \n\n## Course progress\n\n- \n\n## Questions and blockers\n\n- [ ] \n\n## Reflection and next steps\n\n',
+  },
+  {
     id: 'meeting',
     title: 'Meeting notes',
     summary: 'Attendees, discussion, decisions, actions',
@@ -130,8 +180,12 @@ const EN_NOTE_TEMPLATES: readonly NoteTemplate[] = [
   {
     id: 'cornell',
     title: 'Cornell notes',
-    summary: 'Cues, notes and summary layout',
-    markdown: '> {{date}}\n\n## Cues\n\n- \n\n## Notes\n\n\n## Summary\n\n',
+    summary: 'Two-column cues and lecture notes with full-width summary',
+    markdown: buildCornellTemplateMarkdown({
+      cues: 'Cues',
+      notes: 'Notes',
+      summary: 'Summary',
+    }),
   },
   {
     id: 'literature',
@@ -143,6 +197,72 @@ const EN_NOTE_TEMPLATES: readonly NoteTemplate[] = [
 
 export function getNoteTemplates(language?: string): readonly NoteTemplate[] {
   return language?.toLowerCase().startsWith('zh') ? ZH_NOTE_TEMPLATES : EN_NOTE_TEMPLATES;
+}
+
+export function getNoteTemplateById(
+  id: NoteTemplateId,
+  language?: string,
+): NoteTemplate | undefined {
+  return getNoteTemplates(language).find((item) => item.id === id);
+}
+
+/** Detect whether a Markdown body contains root-level `ds-columns` layout directives. */
+export function containsColumnsMarkdown(markdown: string): boolean {
+  let inFence: { char: string; len: number } | null = null;
+  for (const rawLine of markdown.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const seq = fenceMatch[1];
+      if (!inFence) {
+        inFence = { char: seq[0], len: seq.length };
+      } else if (seq[0] === inFence.char && seq.length >= inFence.len && trimmed === seq) {
+        inFence = null;
+      }
+      continue;
+    }
+    if (!inFence && parseColumnsOpen(trimmed) !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strip `ds-columns` wrapper directives outside fenced code blocks into linear Markdown.
+ * Used when applying a multi-column template onto a legacy page where `ds-columns-v1` is not enabled.
+ */
+export function flattenColumnsMarkdown(markdown: string): string {
+  const lines = markdown.split('\n');
+  const kept: string[] = [];
+  let inFence: { char: string; len: number } | null = null;
+
+  for (const line of lines) {
+    const trimmed = line.replace(/\r$/, '').trim();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const seq = fenceMatch[1];
+      if (!inFence) {
+        inFence = { char: seq[0], len: seq.length };
+      } else if (seq[0] === inFence.char && seq.length >= inFence.len && trimmed === seq) {
+        inFence = null;
+      }
+      kept.push(line);
+      continue;
+    }
+    if (
+      !inFence &&
+      (parseColumnsOpen(trimmed) !== null ||
+        trimmed === COLUMN_OPEN ||
+        trimmed === COLUMN_CLOSE ||
+        trimmed === COLUMNS_CLOSE)
+    ) {
+      continue;
+    }
+    kept.push(line);
+  }
+
+  return kept.join('\n').replace(/\n{3,}/g, '\n\n');
 }
 
 function formatDefaultDate(locale: string | undefined, now: Date): string {
@@ -215,6 +335,8 @@ export interface NoteTemplateDocumentHost {
   getInsertionPoint?: () => { from: number; to: number };
   /** Insert at the captured position, enforcing baseline and using the normal save path. */
   insertDocument?: (markdown: string, baseline: NoteTemplateDocument, position: { from: number; to: number }) => Promise<NoteTemplateDocument | boolean | void>;
+  /** Optional capability opt-in hook before writing `ds-columns` into an existing legacy note. */
+  ensureColumnsCapability?: () => Promise<boolean>;
   variables?: NoteTemplateVariables;
 }
 
@@ -232,6 +354,17 @@ export function fillUnsetTemplateLearningProps(props: Record<string, unknown>, p
   return updateNoteLearningProps(props, changes);
 }
 
+function isUnmutatedBaseline(host: NoteTemplateDocumentHost, baseline: NoteTemplateDocument): boolean {
+  try {
+    const live = host.getDocument();
+    return live.noteId === baseline.noteId
+      && live.revision === baseline.revision
+      && live.markdown === baseline.markdown;
+  } catch {
+    return false;
+  }
+}
+
 export type NoteTemplateApplyMode = 'insert' | 'append' | 'replace';
 /** All three operations consume the exact preview text, not a newly rendered template. */
 export async function applyPreviewedNoteTemplate(
@@ -243,16 +376,54 @@ export async function applyPreviewedNoteTemplate(
     throw new Error(i18n.t('notes:personalTemplates.errors.note_changed'));
   }
   if (!rendered.trim()) throw new Error(i18n.t('notes:personalTemplates.errors.empty_body'));
+
+  const hasColumns = containsColumnsMarkdown(rendered);
+  let effectiveRendered = rendered;
+  if (hasColumns && host.ensureColumnsCapability) {
+    const granted = await host.ensureColumnsCapability();
+    if (!granted) effectiveRendered = flattenColumnsMarkdown(rendered);
+  }
+
   if (mode === 'insert') {
     if (!host.insertDocument || !position) throw new Error(i18n.t('notes:personalTemplates.errors.no_selection', { defaultValue: '请先在编辑器中选择插入位置，再重新预览。' }));
-    if (await host.insertDocument(rendered, baseline, position) === false) throw new Error(i18n.t('notes:personalTemplates.errors.not_applied'));
-    return;
+    try {
+      const inserted = await host.insertDocument(effectiveRendered, baseline, position);
+      if (inserted === false) throw new Error(i18n.t('notes:personalTemplates.errors.not_applied'));
+      return;
+    } catch (error) {
+      if (hasColumns && effectiveRendered === rendered && isUnmutatedBaseline(host, baseline)) {
+        const fallback = flattenColumnsMarkdown(rendered);
+        if (await host.insertDocument(fallback, baseline, position) === false) {
+          throw new Error(i18n.t('notes:personalTemplates.errors.not_applied'));
+        }
+        return;
+      }
+      throw error;
+    }
   }
+
+  const composeBody = (body: string) => {
+    const text = body.trim();
+    return mode === 'replace' || !baseline.markdown.trim()
+      ? `${text}\n`
+      : `${baseline.markdown}${baseline.markdown.endsWith('\n') ? '\n---\n\n' : '\n\n---\n\n'}${text}\n`;
+  };
+
   // Do not re-render {{variables}} here: the preview may contain literal user-authored tokens.
-  const text = rendered.trim();
-  const markdown = mode === 'replace' || !baseline.markdown.trim() ? `${text}\n`
-    : `${baseline.markdown}${baseline.markdown.endsWith('\n') ? '\n---\n\n' : '\n\n---\n\n'}${text}\n`;
-  if (await host.replaceDocument(markdown, baseline) === false) throw new Error(i18n.t('notes:personalTemplates.errors.not_applied'));
+  try {
+    if (await host.replaceDocument(composeBody(effectiveRendered), baseline) === false) {
+      throw new Error(i18n.t('notes:personalTemplates.errors.not_applied'));
+    }
+  } catch (error) {
+    if (hasColumns && effectiveRendered === rendered && isUnmutatedBaseline(host, baseline)) {
+      const fallback = flattenColumnsMarkdown(rendered);
+      if (await host.replaceDocument(composeBody(fallback), baseline) === false) {
+        throw new Error(i18n.t('notes:personalTemplates.errors.not_applied'));
+      }
+      return;
+    }
+    throw error;
+  }
 }
 
 /** Previewed replacement fails closed after editing or switching notes. */
@@ -266,6 +437,24 @@ export async function replaceWithNoteTemplate(
     throw new Error(i18n.t('notes:personalTemplates.errors.note_changed'));
   }
   if (!renderedMarkdown.trim()) throw new Error(i18n.t('notes:personalTemplates.errors.empty_body'));
-  const result = await host.replaceDocument(renderedMarkdown, baseline);
-  if (result === false) throw new Error(i18n.t('notes:personalTemplates.errors.not_applied'));
+
+  const hasColumns = containsColumnsMarkdown(renderedMarkdown);
+  let effective = renderedMarkdown;
+  if (hasColumns && host.ensureColumnsCapability) {
+    const granted = await host.ensureColumnsCapability();
+    if (!granted) effective = flattenColumnsMarkdown(renderedMarkdown);
+  }
+
+  try {
+    const result = await host.replaceDocument(effective, baseline);
+    if (result === false) throw new Error(i18n.t('notes:personalTemplates.errors.not_applied'));
+  } catch (error) {
+    if (hasColumns && effective === renderedMarkdown && isUnmutatedBaseline(host, baseline)) {
+      const fallback = flattenColumnsMarkdown(renderedMarkdown);
+      const result = await host.replaceDocument(fallback, baseline);
+      if (result === false) throw new Error(i18n.t('notes:personalTemplates.errors.not_applied'));
+      return;
+    }
+    throw error;
+  }
 }

@@ -241,4 +241,45 @@ describe('NotesGraphTab', () => {
     expect(document.querySelector('.notes-graph-body')).toHaveAttribute('data-state', 'canvas');
     expect(document.querySelector('.notes-graph-body')).toHaveAttribute('data-density', 'compact');
   });
+
+  it('does not refetch the local graph when the 5k notes array reference changes for unrelated edits', async () => {
+    fetchBacklinks.mockResolvedValue([]);
+    fetchOutgoing.mockImplementation(async (noteId: string) => (
+      noteId === 'note_center' ? [outgoingRow('note_out', '出链笔记')] : []
+    ));
+    const onOpenResource = vi.fn();
+    const active = node();
+    const initialNotes = Array.from({ length: 5000 }, (_, index) => (
+      node({ id: `note_${index}`, sourceId: `note_${index}`, path: `/note_${index}`, name: `笔记 ${index}` })
+    ));
+
+    const { rerender } = render(
+      <NotesGraphTab
+        open
+        activeResource={active}
+        notes={[active, ...initialNotes]}
+        onOpenResource={onOpenResource}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('graph-view')).toBeInTheDocument());
+    fetchBacklinks.mockClear();
+    fetchOutgoing.mockClear();
+
+    const outNote = node({ id: 'note_out', sourceId: 'note_out', path: '/folder/note_out', name: '出链笔记' });
+    rerender(
+      <NotesGraphTab
+        open
+        activeResource={active}
+        notes={[active, outNote, ...initialNotes]}
+        onOpenResource={onOpenResource}
+      />,
+    );
+
+    // 无关的 notes 数组引用替换不得重拉局部图谱，同时点击节点仍能通过最新 notesRef 定位真实节点
+    expect(fetchBacklinks).not.toHaveBeenCalled();
+    expect(fetchOutgoing).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '出链笔记' }));
+    await waitFor(() => expect(onOpenResource).toHaveBeenCalledWith(outNote));
+  });
 });

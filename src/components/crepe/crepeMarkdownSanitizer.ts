@@ -38,11 +38,11 @@ export function stripImePlaceholder(markdown: string): string {
  *   避免数据空间目录差异导致后端安全校验拒绝访问。
  */
 export function sanitizeAssetUrlsForCrepe(markdown: string): string {
-  if (!markdown || !markdown.includes('asset://')) {
+  if (!markdown || (!markdown.includes('asset://') && !markdown.includes('tauri://'))) {
     return markdown;
   }
 
-  return markdown.replace(/(asset:\/\/[^)\s]+)/g, (match) => {
+  return markdown.replace(/((?:asset|tauri):\/\/[^)\s"'>]+)/gi, (match) => {
     let fixed = match;
 
     // 1. 修复双重编码问题
@@ -53,11 +53,11 @@ export function sanitizeAssetUrlsForCrepe(markdown: string): string {
     }
 
     // 2. 修复双斜杠问题（asset://localhost//Users -> asset://localhost/Users）
-    fixed = fixed.replace(/^(asset:\/\/localhost)\/+/, '$1/');
+    fixed = fixed.replace(/^((?:asset|tauri):\/\/localhost)\/+/i, '$1/');
 
     // 3. 历史兼容：将绝对 asset://.../notes_assets/... 还原成相对路径
     const notesAssetsMatch = fixed.match(
-      /^(?:asset|tauri):\/\/localhost\/.*?(notes_assets\/[^)\s"']+)$/i,
+      /^(?:asset|tauri):\/\/localhost\/.*?(notes_assets\/[^)\s"'>]+)$/i,
     );
     if (notesAssetsMatch?.[1]) {
       fixed = notesAssetsMatch[1];

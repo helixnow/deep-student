@@ -213,6 +213,31 @@
 }
 /* stylelint-enable selector-class-pattern */
 
+/* Container-scoped popover clamps for narrow split panes (e.g. 460px desktop right split) */
+@container notes-shell (max-width: 680px) {
+  .crepe-editor-wrapper .milkdown .milkdown-slash-menu,
+  .crepe-editor-wrapper .milkdown .milkdown-link-tooltip,
+  .crepe-editor-wrapper .milkdown .milkdown-link-preview,
+  .crepe-editor-wrapper .milkdown .milkdown-link-edit {
+    max-width: min(calc(100vw - 16px), calc(100cqi - 16px));
+  }
+
+  .crepe-editor-wrapper .milkdown .milkdown-toolbar {
+    max-width: min(calc(100vw - 16px), calc(100cqi - 16px));
+    flex-wrap: wrap;
+  }
+
+  .crepe-editor-wrapper .milkdown .milkdown-link-edit > .link-edit {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .crepe-editor-wrapper .milkdown .milkdown-link-edit input {
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
 /* ===== Responsive & Touch Target Adaptations (>=44px on coarse/mobile) ===== */
 @media (width <= 767.98px) {
   .notes-editor-chrome-row {
@@ -225,18 +250,18 @@
 
   /* Prevent editor popovers from overflowing narrow viewports */
   .crepe-editor-wrapper .milkdown .milkdown-slash-menu {
-    max-width: calc(100vw - 24px);
+    max-width: min(calc(100vw - 16px), calc(100cqi - 16px));
   }
 
   .crepe-editor-wrapper .milkdown .milkdown-toolbar {
-    max-width: calc(100vw - 16px);
+    max-width: min(calc(100vw - 16px), calc(100cqi - 16px));
     flex-wrap: wrap;
   }
 
   .crepe-editor-wrapper .milkdown .milkdown-link-tooltip,
   .crepe-editor-wrapper .milkdown .milkdown-link-preview,
   .crepe-editor-wrapper .milkdown .milkdown-link-edit {
-    max-width: calc(100vw - 24px);
+    max-width: min(calc(100vw - 16px), calc(100cqi - 16px));
   }
 }
 

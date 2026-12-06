@@ -233,8 +233,8 @@ export const noteRevisionRepository = {
       JSON.stringify(documentAssetRefs(content, props)), source, toRfc3339Opts(instant.epochNanos, 'Nanos', true), bucket,
       format.content_format, format.format_version, format.serializer_version, restoredFrom,
     ]);
-    if (source === 'edit') {
-      if (latest !== undefined) {
+    if (source === 'edit' || source === 'metadata') {
+      if (source === 'edit' && latest !== undefined) {
         const policyUpdated = conn.one<{ updated_at: string }>('SELECT updated_at FROM note_history_retention WHERE id=1').updated_at;
         const previousCreated = parseRfc3339(latest.created_at);
         const policyChangedAt = parseRfc3339(policyUpdated);
@@ -248,6 +248,12 @@ export const noteRevisionRepository = {
       if (policy.max_edit_versions !== null) {
         conn.run(`DELETE FROM note_document_revisions WHERE note_id=?1 AND source='edit' AND pinned=0
            AND seq NOT IN (SELECT seq FROM note_document_revisions WHERE note_id=?1 AND source='edit' AND pinned=0
+             AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)
+             ORDER BY seq DESC LIMIT ?2)
+           AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)`,
+        [noteId, policy.max_edit_versions]);
+        conn.run(`DELETE FROM note_document_revisions WHERE note_id=?1 AND source='metadata' AND pinned=0
+           AND seq NOT IN (SELECT seq FROM note_document_revisions WHERE note_id=?1 AND source='metadata' AND pinned=0
              AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)
              ORDER BY seq DESC LIMIT ?2)
            AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)`,
@@ -474,24 +480,30 @@ export const noteRevisionRepository = {
   retainedAssetPaths(conn: SqlExecutor): Set<string> {
     const paths = new Set<string>();
     for (const row of conn.all<{ data: string | null; props: string | null }>(
-      `SELECT COALESCE(r.data, '') AS data, n.props FROM notes n JOIN resources r ON r.id = n.resource_id`)) {
+      `SELECT COALESCE(r.data, '') AS data, n.props
+       FROM notes n JOIN resources r ON r.id = n.resource_id
+       WHERE INSTR(COALESCE(r.data, ''), 'notes_assets') > 0
+          OR (n.props IS NOT NULL AND INSTR(n.props, 'notes_assets') > 0)`)) {
       const props: unknown = row.props === null ? null : decodeJson(row.props);
       for (const ref of documentAssetRefs(row.data ?? '', props)) {
         if (ref.kind === 'notes_asset') paths.add(ref.value);
       }
     }
-    for (const row of conn.all<{ asset_refs_json: string }>('SELECT asset_refs_json FROM note_document_revisions')) {
+    for (const row of conn.all<{ asset_refs_json: string }>(
+      "SELECT asset_refs_json FROM note_document_revisions WHERE INSTR(asset_refs_json, 'notes_assets/') > 0 OR INSTR(asset_refs_json, '\\u') > 0")) {
       for (const ref of decodeAssetRefs(row.asset_refs_json)) {
         if (ref.kind === 'notes_asset') paths.add(ref.value);
       }
     }
-    for (const row of conn.all<{ asset_refs_json: string }>('SELECT asset_refs_json FROM note_transfer_operations')) {
+    for (const row of conn.all<{ asset_refs_json: string }>(
+      "SELECT asset_refs_json FROM note_transfer_operations WHERE INSTR(asset_refs_json, 'notes_assets/') > 0 OR INSTR(asset_refs_json, '\\u') > 0")) {
       for (const ref of decodeAssetRefs(row.asset_refs_json)) {
         if (ref.kind === 'notes_asset') paths.add(ref.value);
       }
     }
     for (const row of conn.all<{ data: string }>(
-      `SELECT DISTINCT r.data FROM note_learning_relations l JOIN resources r ON r.id=l.resource_id WHERE r.data IS NOT NULL`)) {
+      `SELECT DISTINCT r.data FROM note_learning_relations l JOIN resources r ON r.id=l.resource_id
+       WHERE r.data IS NOT NULL AND INSTR(r.data, 'notes_assets') > 0`)) {
       for (const ref of extractAssetRefs(row.data)) {
         if (ref.kind === 'notes_asset') paths.add(ref.value);
       }
@@ -502,7 +514,64 @@ export const noteRevisionRepository = {
   assetIsReferenced(conn: SqlExecutor, relativePath: string): boolean {
     const path = relativePath.replace(/\\/g, '/').replace(/^active\//, '').replace(/^\.\//, '');
     if (!path.startsWith('notes_assets/')) return false;
-    return this.retainedAssetPaths(conn).has(path);
+    const jsonNeedle = JSON.stringify(path).slice(1, -1);
+
+    for (const row of conn.all<{ asset_refs_json: string }>(
+      "SELECT asset_refs_json FROM note_document_revisions WHERE INSTR(asset_refs_json, ?) > 0 OR INSTR(asset_refs_json, '\\u') > 0",
+      [jsonNeedle],
+    )) {
+      if (decodeAssetRefs(row.asset_refs_json).some((ref) => ref.kind === 'notes_asset' && ref.value === path)) {
+        return true;
+      }
+    }
+    for (const row of conn.all<{ asset_refs_json: string }>(
+      "SELECT asset_refs_json FROM note_transfer_operations WHERE INSTR(asset_refs_json, ?) > 0 OR INSTR(asset_refs_json, '\\u') > 0",
+      [jsonNeedle],
+    )) {
+      if (decodeAssetRefs(row.asset_refs_json).some((ref) => ref.kind === 'notes_asset' && ref.value === path)) {
+        return true;
+      }
+    }
+    for (const row of conn.all<{ data: string | null; props: string | null }>(
+      `SELECT COALESCE(r.data, '') AS data, n.props
+       FROM notes n JOIN resources r ON r.id = n.resource_id
+       WHERE INSTR(COALESCE(r.data, ''), 'notes_assets') > 0
+          OR (n.props IS NOT NULL AND INSTR(n.props, 'notes_assets') > 0)`)) {
+      const props: unknown = row.props === null ? null : decodeJson(row.props);
+      if (documentAssetRefs(row.data ?? '', props).some((ref) => ref.kind === 'notes_asset' && ref.value === path)) {
+        return true;
+      }
+    }
+    for (const row of conn.all<{ data: string }>(
+      `SELECT DISTINCT r.data FROM note_learning_relations l JOIN resources r ON r.id=l.resource_id
+       WHERE r.data IS NOT NULL AND INSTR(r.data, 'notes_assets') > 0`)) {
+      if (extractAssetRefs(row.data).some((ref) => ref.kind === 'notes_asset' && ref.value === path)) {
+        return true;
+      }
+    }
+    return false;
+  },
+
+  filterRetainedAssetPaths(conn: SqlExecutor, candidates: readonly string[]): Set<string> {
+    const normalized = new Set<string>();
+    for (const candidate of candidates) {
+      const path = candidate.replace(/\\/g, '/').replace(/^active\//, '').replace(/^\.\//, '');
+      if (path.startsWith('notes_assets/')) normalized.add(path);
+    }
+    if (normalized.size === 0) return new Set();
+    if (normalized.size <= 16) {
+      const retained = new Set<string>();
+      for (const path of normalized) {
+        if (this.assetIsReferenced(conn, path)) retained.add(path);
+      }
+      return retained;
+    }
+    const allRetained = this.retainedAssetPaths(conn);
+    const retained = new Set<string>();
+    for (const path of normalized) {
+      if (allRetained.has(path)) retained.add(path);
+    }
+    return retained;
   },
 
   getRetention(conn: SqlExecutor): { edit_bucket_seconds: number; max_edit_versions: number | null } {

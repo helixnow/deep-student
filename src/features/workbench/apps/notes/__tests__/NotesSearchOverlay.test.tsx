@@ -11,6 +11,7 @@ vi.mock('@/dstu', () => ({
   dstu: { search },
 }));
 
+import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
 import { NotesSearchOverlay, stripNotesSearchSnippet } from '../NotesSearchOverlay';
 
 function node(overrides: Partial<DstuNode> = {}): DstuNode {
@@ -600,6 +601,82 @@ describe('NotesSearchOverlay', () => {
 
     // 落点接收后（dropEffect=copy）：资源已在别处打开，面板自动关闭
     fireEvent.dragEnd(option, { dataTransfer: { dropEffect: 'copy' } });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('expands full-text fetchLimit and hydrates local folder paths so path: never misses hits ranked past #72', async () => {
+    const otherHits = Array.from({ length: 120 }, (_, index) => node({
+      id: `note_other_${index}`,
+      sourceId: `note_other_${index}`,
+      path: `/general/note_other_${index}`,
+      name: `General Theorem ${index}`,
+      metadata: { snippet: 'contains theorem' },
+    }));
+    // 后端搜索返回裸路径 `/note_deep_hit`，而工作区内存中携带真实子目录 `/calculus/ch3/note_deep_hit`
+    const backendHitBarePath = node({
+      id: 'note_deep_hit',
+      sourceId: 'note_deep_hit',
+      path: '/note_deep_hit',
+      name: 'Lagrange Mean Value',
+      metadata: { snippet: '<b>theorem</b> in ch3' },
+    });
+    const localHydratedResource = {
+      ...backendHitBarePath,
+      path: '/calculus/ch3/note_deep_hit',
+    };
+
+    search.mockImplementation(async (_query: string, opts?: { limit?: number }) => {
+      const all = [...otherHits, backendHitBarePath];
+      return { ok: true, value: all.slice(0, opts?.limit ?? 30) };
+    });
+
+    render(
+      <NotesSearchOverlay
+        open
+        initialMode="full-text"
+        initialQuery="theorem path:calculus/ch3"
+        searchDebounceMs={0}
+        resources={[localHydratedResource, ...otherHits]}
+        onOpenResource={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(search).toHaveBeenCalledWith(
+      'theorem',
+      expect.objectContaining({
+        limit: expect.any(Number),
+      }),
+    ));
+    const passedLimit = (search.mock.calls[0]?.[1] as { limit?: number } | undefined)?.limit ?? 0;
+    expect(passedLimit).toBeGreaterThanOrEqual(5000);
+
+    // 排在全局第 121 位的子目录笔记不会被 72 条截断漏检，且面包屑回填为真实目录
+    expect(await screen.findByRole('option', { name: /Lagrange Mean Value/ })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /General Theorem 0/ })).toBeNull();
+  });
+
+  it('handles Android back dismissal via visibility guard when visible and yields when hidden', () => {
+    const onClose = vi.fn();
+    render(
+      <NotesSearchOverlay
+        open
+        resources={[node()]}
+        onOpenResource={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    const region = screen.getByRole('region', { name: 'Search notes' });
+    // jsdom 默认 getClientRects 为空（模拟隐藏保活态）：返回键应让行不误关
+    expect(handleAndroidBack()).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+
+    Object.defineProperty(region, 'getClientRects', {
+      configurable: true,
+      value: () => [{ width: 480, height: 320 }] as unknown as DOMRectList,
+    });
+    expect(handleAndroidBack()).toBe(true);
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

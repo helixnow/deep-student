@@ -6,19 +6,36 @@ import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { registerNoteAIEditControl } from './aiEditControlRegistry';
 import { assertFullDocumentBaseline, assertNoteContentSize, FullDocumentSaveError, type FullDocumentApi } from './fullDocument';
-import { computeDiffLines, computeProposedContent, type AIEditState, type CanvasAIEditRequest, type CanvasAIEditResult } from './hooks/useAIEditState';
+import {
+  MAX_AI_EDIT_PROJECTED_OUTPUT_BYTES,
+  computeDiffLines,
+  computeProposedContent,
+  type AIEditState,
+  type CanvasAIEditRequest,
+  type CanvasAIEditResult,
+} from './hooks/useAIEditState';
 import { MAX_AI_EDIT_CHECKPOINTS, type AIEditCheckpoint } from './hooks/useCanvasAIEditHandler';
 import {
   aiReviewSessionKey, createAIReviewSession,
   readAIReviewSession, storeAIReviewSession, type AIReviewDecision, type AIReviewSession,
-  aiReviewError, aiReviewSessionVersion,
+  aiReviewError, aiReviewSessionVersion, type PersistedHunkDecision,
 } from './aiReviewModel';
 import {
   claimAIReviewRecovery, loadPersistedAIReview, newAIReviewPersistenceId,
   persistAIReviewSession, removePersistedAIReview, type AIReviewRecoveryOption,
 } from './aiReviewPersistence';
+import {
+  acceptAllPendingHunks,
+  buildHunkDocumentPlan,
+  composeMarkdownFromHunkPlan,
+  updateHunkDecision,
+} from './hunkReviewModel';
 import { scopeAIReviewCandidate, type AIReviewHost, type AIReviewRequest, type AIReviewScope, type AIReviewLanding, type OfficialReviewControls, type OfficialReviewDecision } from './officialDiffContract';
-import { useWindowStore } from '@/features/workbench';
+import {
+  computeDestructiveMarkdown,
+  getNoteWindowFocusRank,
+  resolveMarkdownSectionSlice,
+} from '@/features/workbench/agent/drivers/noteDriver';
 
 type LocalRequest = AIReviewRequest & {
   claimed?: boolean;
@@ -40,12 +57,7 @@ const activeReviewReceivers = new Set<ActiveReviewReceiver>();
 const claimedAsyncRequestIds = new Set<string>();
 
 function getWindowFocusRank(windowId?: string): number {
-  if (!windowId) return -1;
-  try {
-    return useWindowStore.getState().focusStack.indexOf(windowId);
-  } catch {
-    return -1;
-  }
+  return getNoteWindowFocusRank(windowId);
 }
 
 function shouldReceiverHandleRequest(
@@ -105,15 +117,56 @@ const settle = (session: AIReviewSession) => {
 };
 
 export function projectAIReviewCandidate(request: CanvasAIEditRequest, original: string): { content: string; error?: string } {
+  const ext = request as CanvasAIEditRequest & { replaceAll?: boolean; position?: 'section_end' | 'after_heading' };
+  const assertProjectedBudget = (value: string) => {
+    assertNoteContentSize(value);
+    if (new TextEncoder().encode(value).byteLength > MAX_AI_EDIT_PROJECTED_OUTPUT_BYTES) {
+      throw new Error(aiReviewError(
+        'output_too_large',
+        `建议后的笔记超过 ${MAX_AI_EDIT_PROJECTED_OUTPUT_BYTES} 字节上限`,
+      ));
+    }
+  };
   // Preserve the original byte-for-byte; append must not trim the author's trailing whitespace.
   if (request.operation === 'set' || (request.operation === 'append' && !request.section)) {
     const content = request.operation === 'set' ? request.content ?? ''
       : original + (original && !original.endsWith('\n\n') ? original.endsWith('\n') ? '\n' : '\n\n' : '') + (request.content ?? '');
     try {
       if (request.operation === 'append' && !request.content) throw new Error(aiReviewError('append_empty', '追加内容为空。'));
-      assertNoteContentSize(content);
+      assertProjectedBudget(content);
       return { content };
     } catch (error) { return { content, error: message(error) }; }
+  }
+  if (request.operation === 'append' && request.section && ext.position === 'after_heading') {
+    const contentToAppend = request.content ?? '';
+    if (!contentToAppend) return { content: original, error: aiReviewError('append_empty', '追加内容为空。') };
+    const slice = resolveMarkdownSectionSlice(original, request.section);
+    if (!slice) {
+      return { content: original, error: aiReviewError('section_not_found', `未找到章节: ${request.section}`) };
+    }
+    const prefix = original.slice(0, slice.bodyStart).replace(/[\r\n]+$/, '');
+    const suffix = original.slice(slice.bodyStart);
+    const content = `${prefix}\n\n${contentToAppend}${suffix ? (suffix.startsWith('\n') ? suffix : `\n${suffix}`) : ''}`;
+    try {
+      assertProjectedBudget(content);
+      return { content };
+    } catch (error) { return { content, error: message(error) }; }
+  }
+  if (request.operation === 'replace' && (Boolean(request.section?.trim()) || ext.replaceAll === false)) {
+    const computed = computeDestructiveMarkdown(original, {
+      kind: 'note_replace',
+      payload: {
+        search: request.search,
+        replace: request.replace,
+        isRegex: request.isRegex,
+        section: request.section,
+        replaceAll: ext.replaceAll,
+      },
+    });
+    if (computed.error) {
+      return { content: request.replace ?? '', error: computed.error };
+    }
+    return { content: computed.content };
   }
   const projected = computeProposedContent(request, original);
   return projected.error ? { content: request.content ?? request.replace ?? '', error: projected.error } : projected;
@@ -135,6 +188,14 @@ export function useAIReview({ noteId, noteTitle, editorApi, enabled = true, wind
   const official = useRef<{ key: string; controls: OfficialReviewControls } | null>(null);
   const lease = useRef<(() => void) | null>(null);
   const releaseLease = useCallback(() => { lease.current?.(); lease.current = null; }, []);
+  const ensureLease = useCallback(() => {
+    if (lease.current) return;
+    try {
+      lease.current = current.current.host?.acquireReviewLease?.() ?? null;
+    } catch {
+      lease.current = null;
+    }
+  }, []);
   const mounted = useRef(true);
   const applying = useRef(new Set<string>());
   const [isApplying, setIsApplying] = useState(false);
@@ -247,6 +308,7 @@ export function useAIReview({ noteId, noteTitle, editorApi, enabled = true, wind
       }
       if (!claimAIReviewRecovery(restored, owner.key)) throw new Error(aiReviewError('recovery_claimed', '候选已由其他笔记窗口恢复，请刷新后重试。'));
       update(owner.key, restored, false);
+      if (!restored.collapsed && !restored.conflict && !restored.resolution) ensureLease();
       setCheckpoints(restored.accepted.filter(entry => entry.noteId === owner.noteId));
       // Persist the new owning window only after accepting the hydration result.
       await persist(owner.key, restored);
@@ -256,7 +318,7 @@ export function useAIReview({ noteId, noteTitle, editorApi, enabled = true, wind
       publishPersistence(owner.key, { status: 'error', error: `${explanation} ${message(error)}` });
       showGlobalNotification('error', explanation);
     }
-  }, [persist, publishPersistence, update]);
+  }, [ensureLease, persist, publishPersistence, update]);
   useEffect(() => { void hydrate(); }, [key, editorApi, enabled, hydrate]);
   const retryPersistence = useCallback(async () => {
     const owner = current.current;
@@ -288,6 +350,7 @@ export function useAIReview({ noteId, noteTitle, editorApi, enabled = true, wind
       if (proposed.error) session.error = proposed.error;
       try { assertNoteContentSize(candidate); } catch (error) { session.error = message(error); }
       update(owner.key, session);
+      if (!session.collapsed && !session.conflict && !session.resolution) ensureLease();
       request.onLocalDisposition?.({ accepted: true });
       if (owner.noteId) {
         try {
@@ -320,7 +383,7 @@ export function useAIReview({ noteId, noteTitle, editorApi, enabled = true, wind
       request.onLocalDisposition?.({ accepted: false, reason: message(error) });
       await report({ requestId: request.requestId, success: false, error: message(error) });
     }
-  }, [update]);
+  }, [ensureLease, update]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -453,21 +516,6 @@ export function useAIReview({ noteId, noteTitle, editorApi, enabled = true, wind
     }
   }, [update, persist, releaseLease]);
 
-  const handleAccept = useCallback(async (_acceptPending = true) => {
-    const owner = current.current;
-    const session = readAIReviewSession(owner.key);
-    if (!session || applying.current.has(owner.key)) return;
-    try {
-      if (session.resolution) { await persist(owner.key, session); return; }
-      if (session.retryDecision) { await handleOfficialDecision(session.retryDecision); return; }
-      if (official.current?.key !== owner.key) throw new Error(aiReviewError('review_editor_expand', '审阅编辑器尚未就绪，请展开候选后重试。'));
-      await official.current.controls.acceptAll();
-    } catch (error) {
-      const latest = readAIReviewSession(owner.key);
-      if (latest) update(owner.key, { ...latest, error: message(error) }, false);
-    }
-  }, [handleOfficialDecision, persist, update]);
-
   const handleReject = useCallback(async () => {
     const { key: target } = current.current;
     const session = readAIReviewSession(target);
@@ -481,6 +529,61 @@ export function useAIReview({ noteId, noteTitle, editorApi, enabled = true, wind
     }
     await persist(target, resolved);
   }, [update, persist, releaseLease]);
+
+  const handleAccept = useCallback(async (_acceptPending = true) => {
+    const owner = current.current;
+    const session = readAIReviewSession(owner.key);
+    if (!session || applying.current.has(owner.key)) return;
+    try {
+      if (session.resolution) { await persist(owner.key, session); return; }
+      if (session.retryDecision) { await handleOfficialDecision(session.retryDecision); return; }
+      if (official.current?.key === owner.key) {
+        await official.current.controls.acceptAll();
+        return;
+      }
+      if (session.collapsed) {
+        throw new Error(aiReviewError('review_editor_expand', '审阅编辑器尚未就绪，请展开候选后重试。'));
+      }
+      const baseline = session.retryBaseline ?? session.baseline;
+      const diffLines = computeDiffLines(baseline.markdown, session.candidate);
+      let plan = buildHunkDocumentPlan(diffLines, {
+        original: baseline.markdown,
+        proposed: session.candidate,
+      });
+      if (session.hunkDecisions?.length) {
+        for (const item of session.hunkDecisions) {
+          plan = updateHunkDecision(plan, item.id, item.status, item.tweakedText);
+        }
+      }
+      if (plan.hunks.length > 0) {
+        const acceptedPlan = acceptAllPendingHunks(plan);
+        const composed = composeMarkdownFromHunkPlan(acceptedPlan);
+        if (composed.acceptedOrTweakedCount === 0) {
+          await handleReject();
+          return;
+        }
+        await handleOfficialDecision({
+          action: 'accept',
+          before: baseline.markdown,
+          after: composed.markdown,
+          target: composed.markdown,
+          remaining: 0,
+        });
+        return;
+      }
+      await handleOfficialDecision({
+        action: 'accept',
+        before: baseline.markdown,
+        after: session.target,
+        target: session.target,
+        remaining: 0,
+      });
+    } catch (error) {
+      const latest = readAIReviewSession(owner.key);
+      if (latest) update(owner.key, { ...latest, error: message(error) }, false);
+    }
+  }, [handleOfficialDecision, handleReject, persist, update]);
+
   const setCollapsed = useCallback((collapsed: boolean) => {
     const { key: target } = current.current;
     const session = readAIReviewSession(target);
@@ -494,19 +597,36 @@ export function useAIReview({ noteId, noteTitle, editorApi, enabled = true, wind
           retryBaseline: session.retryBaseline ? snapshot : undefined, conflict: false, error: undefined };
       } else next = { ...next, conflict: true, error: aiReviewError('version_changed_accepted', '笔记版本已变化，候选和已接受组已保留。请重新生成建议。') };
     }
+    if (!collapsed && !next.conflict) ensureLease();
     if (session.collapsed !== collapsed || next.conflict !== session.conflict) update(target, next);
-  }, [update, releaseLease]);
+  }, [update, releaseLease, ensureLease]);
   const decideGroup = useCallback(async (index: number, decision: AIReviewDecision) => {
     if (decision === 'pending') throw new Error(aiReviewError('undo_via_checkpoint', '已接受组请通过检查点撤销。'));
     if (official.current?.key !== current.current.key) throw new Error(aiReviewError('review_editor_not_ready', '审阅编辑器尚未就绪。'));
     await official.current.controls.decideGroup(index, decision);
   }, []);
   const onReviewReady = useCallback((controls: OfficialReviewControls | null) => {
-    releaseLease();
     official.current = controls ? { key: current.current.key, controls } : null;
     const session = readAIReviewSession(current.current.key);
-    if (controls && session && !session.collapsed && !session.conflict) lease.current = current.current.host?.acquireReviewLease?.() ?? null;
-  }, [releaseLease]);
+    if (controls && session && !session.collapsed && !session.conflict && !session.resolution) {
+      ensureLease();
+    } else if (!session || session.collapsed || session.conflict || session.resolution) {
+      releaseLease();
+    }
+  }, [ensureLease, releaseLease]);
+  const onHunkDecisionsChange = useCallback((hunkDecisions: PersistedHunkDecision[]) => {
+    const owner = current.current;
+    const session = readAIReviewSession(owner.key);
+    if (!session || session.resolution || applying.current.has(owner.key)) return;
+    update(owner.key, { ...session, hunkDecisions: hunkDecisions.length > 0 ? hunkDecisions : undefined });
+  }, [update]);
+  const onViewModeChange = useCallback((viewMode: 'hunks' | 'official') => {
+    const owner = current.current;
+    const session = readAIReviewSession(owner.key);
+    if (!session || session.resolution) return;
+    if (session.viewMode === viewMode) return;
+    update(owner.key, { ...session, viewMode });
+  }, [update]);
   const onReviewError = useCallback((error: unknown) => {
     const session = readAIReviewSession(current.current.key);
     if (session) update(current.current.key, { ...session, error: message(error) }, false);
@@ -558,6 +678,7 @@ export function useAIReview({ noteId, noteTitle, editorApi, enabled = true, wind
           const decisions = session.decisions.filter((_, index) => index !== lastAccept);
           update(owner.key, { ...session, baseline: applied, accepted: checkpointsRef.current, decisions,
             groups: session.groups.filter((_, index) => index !== lastAccept),
+            hunkDecisions: undefined,
             generation: session.generation + 1, retryBaseline: undefined, retryDecision: undefined });
         }
       }
@@ -625,12 +746,15 @@ export function useAIReview({ noteId, noteTitle, editorApi, enabled = true, wind
   return {
     session, aiEditState, handleAccept, handleReject, isApplying,
     applyComposedContent, rollbackLatestCheckpoint,
+    onHunkDecisionsChange, onViewModeChange,
     submitReview: receive,
     officialReviewProps: {
       onReviewDecision: handleOfficialDecision,
       onReviewReady,
       onReviewError,
       onApplyComposedContent: applyComposedContent,
+      onHunkDecisionsChange,
+      onViewModeChange,
       latestCheckpoint: latestSessionCheckpoint,
       onRollbackCheckpoint: rollbackLatestCheckpoint,
     },

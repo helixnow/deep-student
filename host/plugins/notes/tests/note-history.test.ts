@@ -8,6 +8,7 @@ import vfsRepos from '../../vfs-repos/index.ts';
 import notes from '../index.ts';
 import { configureNotesRepository, noteRepository } from '../repository/notes.ts';
 import { noteRevisionRepository as revisions, extractAssetRefs } from '../repository/revisions.ts';
+import { emptyTrash, hardDelete } from '../src/trash-commands.ts';
 import type { NoteRevision, VfsNote } from '../api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 
@@ -251,5 +252,86 @@ describe('note_revision_repo', () => {
     const other = create('other');
     expect(() => revisions.setPinned(db(), other.id, first.version_id, false)).toThrow();
     expect(revisions.get(db(), note.id, first.version_id).pinned).toBe(true);
+  });
+
+  it('trashed_note_with_pinned_revisions_purges_via_hard_delete_and_empty_trash_while_live_note_stays_protected', async () => {
+    const firstNote = create('v1 body');
+    const v1 = latest(firstNote);
+    revisions.getAndPin(db(), firstNote.id, v1.version_id);
+    const edited = edit(firstNote, 'v2 body');
+    revisions.restoreCopy(db(), firstNote.id, v1.version_id);
+
+    // Live note with user-pinned & auto-pinned (`before_restore`) revisions stays protected.
+    expect(() => noteRepository.purgeNote(edited.id, db())).toThrow();
+
+    // Once placed in soft-deleted trash, `hardDelete` releases revisions & purges cleanly.
+    noteRepository.deleteNote(edited.id, db());
+    const hardDeleted = hardDelete(storage.locations.activeDir, db(), edited.id, null);
+    expect(hardDeleted).toBe(true);
+    expect(noteRepository.getNoteIncludingDeleted(edited.id, db())).toBeNull();
+    expect(Number(db().get<{ count: number }>(
+      'SELECT COUNT(*) AS count FROM note_document_revisions WHERE note_id=?1',
+      [edited.id],
+    )?.count ?? 0)).toBe(0);
+
+    // `emptyTrash` also purges trashed notes that carry pinned snapshots without deadlocking.
+    const secondNote = create('trash candidate');
+    revisions.getAndPin(db(), secondNote.id, latest(secondNote).version_id);
+    noteRepository.deleteNote(secondNote.id, db());
+    const emptied = emptyTrash(storage.locations.activeDir, db());
+    expect(emptied).toBe(1);
+    expect(noteRepository.countDeletedNotes(db())).toBe(0);
+  });
+
+  it('unpinned_metadata_revisions_converge_to_max_edit_versions_budget_while_preserving_pinned', () => {
+    revisions.setRetention(db(), { edit_bucket_seconds: 300, max_edit_versions: 5 });
+    try {
+      let note = create('body');
+      note = noteRepository.updateNoteMetadata(note.id, { title: 'pinned meta' }, db());
+      const pinnedMeta = latest(note);
+      revisions.setPinned(db(), note.id, pinnedMeta.version_id, true);
+
+      for (let i = 0; i < 12; i += 1) {
+        note = noteRepository.updateNoteMetadata(note.id, { title: `meta ${i}` }, db());
+      }
+
+      const unpinnedMetaCount = Number(db().get<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM note_document_revisions WHERE note_id=?1 AND source='metadata' AND pinned=0",
+        [note.id],
+      )?.count ?? 0);
+      expect(unpinnedMetaCount).toBe(5);
+      expect(revisions.get(db(), note.id, pinnedMeta.version_id).pinned).toBe(true);
+    } finally {
+      revisions.setRetention(db(), { edit_bucket_seconds: 300, max_edit_versions: 100 });
+    }
+  });
+
+  it('sql_prefiltered_asset_retention_matches_encoded_paths_and_releases_after_trash_purge', () => {
+    const spaceAsset = 'notes_assets/_global/n_space/my diagram.png';
+    const unicodeAsset = 'notes_assets/_global/n_space/函数图像.png';
+    let note = create(`![a](notes_assets/_global/n_space/my%20diagram.png) ![b](${unicodeAsset})`);
+    const snap = latest(note);
+    revisions.getAndPin(db(), note.id, snap.version_id);
+    note = edit(note, 'plain text without assets');
+    for (let i = 0; i < 5; i += 1) {
+      create(`unrelated note ${i}`);
+    }
+
+    expect(revisions.assetIsReferenced(db(), spaceAsset)).toBe(true);
+    expect(revisions.assetIsReferenced(db(), `active\\${unicodeAsset.replace(/\//g, '\\')}`)).toBe(true);
+    expect(revisions.assetIsReferenced(db(), 'notes_assets/_global/n_space/missing.png')).toBe(false);
+
+    const largeBatch = [
+      spaceAsset,
+      unicodeAsset,
+      ...Array.from({ length: 20 }, (_, idx) => `notes_assets/_global/n_space/unused_${idx}.png`),
+    ];
+    const retainedSet = revisions.filterRetainedAssetPaths(db(), largeBatch);
+    expect([...retainedSet].sort()).toEqual([spaceAsset, unicodeAsset].sort());
+
+    noteRepository.deleteNote(note.id, db());
+    noteRepository.purgeNote(note.id, db());
+    expect(revisions.assetIsReferenced(db(), spaceAsset)).toBe(false);
+    expect(revisions.assetIsReferenced(db(), unicodeAsset)).toBe(false);
   });
 });

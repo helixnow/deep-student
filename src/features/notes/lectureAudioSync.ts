@@ -1,0 +1,342 @@
+/**
+ * Granola / Goodnotes-style lecture audio timeline synchronization, cognitive pre-roll
+ * seek math, paragraph-level timestamp mapping, and dual-stream outline synthesis prompt builder.
+ */
+
+import { buildMediaRefHref } from '@/components/crepe/plugins/mediaRef/protocol';
+
+/** Default cognitive encoding lag pre-roll in milliseconds (4 seconds). */
+export const DEFAULT_LECTURE_PREROLL_MS = 4000;
+
+export type LectureTimelineStatus = 'idle' | 'recording' | 'paused' | 'stopped';
+
+export interface LectureParagraphAnchor {
+  /** Stable block ID or normalized line key */
+  blockKey: string;
+  /** Elapsed recording time (ms) when the student began typing this paragraph */
+  firstKeystrokeElapsedMs: number;
+  /** Pre-roll compensated playback seek position in whole seconds */
+  seekSeconds: number;
+  /** Human-readable `mm:ss` or `hh:mm:ss` label */
+  formattedTime: string;
+  /** Snapshot preview of the student's outline text */
+  linePreview: string;
+}
+
+export interface LectureConfusedSpot {
+  id: string;
+  createdElapsedMs: number;
+  seekSeconds: number;
+  formattedTime: string;
+  label: string;
+  contextSnippet?: string;
+}
+
+export interface LectureRecordingResult {
+  sessionId: string;
+  audioBlob: Blob | null;
+  mimeType: string;
+  durationMs: number;
+  paragraphAnchors: LectureParagraphAnchor[];
+  confusedSpots: LectureConfusedSpot[];
+}
+
+export interface BuildLectureSynthesisPromptInput {
+  roughOutlineMarkdown: string;
+  transcriptText: string;
+  courseTitle?: string;
+  audioAssetId?: string;
+  confusedSpots?: readonly LectureConfusedSpot[];
+  paragraphAnchors?: readonly LectureParagraphAnchor[];
+}
+
+/**
+ * Computes pre-roll compensated playback seek seconds:
+ * t_seek = max(0, floor((firstKeystrokeElapsedMs - preRollMs) / 1000))
+ */
+export function computeLectureSeekSeconds(
+  firstKeystrokeElapsedMs: number,
+  preRollMs: number = DEFAULT_LECTURE_PREROLL_MS,
+): number {
+  if (!Number.isFinite(firstKeystrokeElapsedMs) || firstKeystrokeElapsedMs <= 0) {
+    return 0;
+  }
+  const effectivePreRoll =
+    Number.isFinite(preRollMs) && preRollMs >= 0 ? preRollMs : DEFAULT_LECTURE_PREROLL_MS;
+  return Math.max(0, Math.floor((firstKeystrokeElapsedMs - effectivePreRoll) / 1000));
+}
+
+/**
+ * Formats non-negative seconds as `mm:ss` (under 1 hour) or `hh:mm:ss` (1 hour+).
+ */
+export function formatLectureTimestamp(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(totalSeconds) ? totalSeconds : 0));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${mm}:${ss}`;
+  }
+  return `${mm}:${ss}`;
+}
+
+/**
+ * Builds a clickable Markdown media anchor compatible with `mediaRef/protocol.ts`.
+ * Uses `pending` placeholder resource ID before the recording file is persisted.
+ */
+export function buildLectureTimestampMarkdownLink(options: {
+  seconds: number;
+  audioAssetId?: string;
+  label?: string;
+}): string {
+  const safeSec = Math.max(0, Math.floor(options.seconds));
+  const timeText = formatLectureTimestamp(safeSec);
+  const linkLabel = options.label?.trim() ? `${timeText} · ${options.label.trim()}` : timeText;
+  const resourceId = options.audioAssetId?.trim() || 'pending-lecture-audio';
+  return `[${linkLabel}](${buildMediaRefHref(resourceId, safeSec)})`;
+}
+
+/**
+ * Replaces temporary `mediaref://pending-lecture-audio?t=...` links inserted during live
+ * lecture capture with the persisted `audioAssetId` once recording finishes saving.
+ */
+export function bindPendingLectureMediaRefs(markdown: string, audioAssetId: string): string {
+  const cleanId = audioAssetId.trim();
+  if (!cleanId || !markdown.includes('mediaref://pending-lecture-audio')) {
+    return markdown;
+  }
+  return markdown.replace(
+    /mediaref:\/\/pending-lecture-audio(\?t=\d+)/g,
+    `mediaref://${encodeURIComponent(cleanId)}$1`,
+  );
+}
+
+export interface LectureTimelineTracker {
+  readonly sessionId: string;
+  getStatus: () => LectureTimelineStatus;
+  start: (nowMs?: number) => void;
+  pause: (nowMs?: number) => void;
+  resume: (nowMs?: number) => void;
+  stop: (nowMs?: number) => number;
+  getElapsedMs: (nowMs?: number) => number;
+  recordParagraphActivity: (input: {
+    blockKey: string;
+    linePreview: string;
+    nowMs?: number;
+  }) => LectureParagraphAnchor | null;
+  trackMarkdownDiff: (
+    prevMarkdown: string,
+    nextMarkdown: string,
+    nowMs?: number,
+  ) => LectureParagraphAnchor[];
+  markConfusedSpot: (options?: {
+    label?: string;
+    contextSnippet?: string;
+    nowMs?: number;
+  }) => LectureConfusedSpot | null;
+  getParagraphAnchors: () => LectureParagraphAnchor[];
+  getConfusedSpots: () => LectureConfusedSpot[];
+}
+
+/**
+ * Stateful timeline tracker for a single lecture recording session.
+ * Accurately subtracts paused intervals and preserves each paragraph's initial
+ * encoding timestamp when the student returns later to fix typos.
+ */
+export function createLectureTimelineTracker(options?: {
+  sessionId?: string;
+  preRollMs?: number;
+}): LectureTimelineTracker {
+  const sessionId = options?.sessionId ?? `lec_${Date.now().toString(36)}`;
+  const preRollMs = options?.preRollMs ?? DEFAULT_LECTURE_PREROLL_MS;
+
+  let status: LectureTimelineStatus = 'idle';
+  let startedAtMs = 0;
+  let accumulatedMs = 0;
+  let spotSeq = 0;
+
+  const anchorsByKey = new Map<string, LectureParagraphAnchor>();
+  const confusedSpots: LectureConfusedSpot[] = [];
+
+  const nowOrDefault = (nowMs?: number): number =>
+    typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+
+  const getElapsedMs = (nowMs?: number): number => {
+    const current = nowOrDefault(nowMs);
+    if (status === 'recording') {
+      return Math.max(0, accumulatedMs + Math.max(0, current - startedAtMs));
+    }
+    return Math.max(0, accumulatedMs);
+  };
+
+  const recordParagraphActivity: LectureTimelineTracker['recordParagraphActivity'] = ({
+    blockKey,
+    linePreview,
+    nowMs,
+  }) => {
+    if (status !== 'recording' && status !== 'paused') return null;
+    const cleanKey = blockKey.trim();
+    const cleanPreview = linePreview.trim();
+    if (!cleanKey || !cleanPreview) return null;
+
+    const existing = anchorsByKey.get(cleanKey);
+    if (existing) {
+      // Update text preview while preserving original first-keystroke lecture timestamp
+      existing.linePreview = cleanPreview.slice(0, 160);
+      return existing;
+    }
+
+    const elapsedMs = getElapsedMs(nowMs);
+    const seekSeconds = computeLectureSeekSeconds(elapsedMs, preRollMs);
+    const anchor: LectureParagraphAnchor = {
+      blockKey: cleanKey,
+      firstKeystrokeElapsedMs: elapsedMs,
+      seekSeconds,
+      formattedTime: formatLectureTimestamp(seekSeconds),
+      linePreview: cleanPreview.slice(0, 160),
+    };
+    anchorsByKey.set(cleanKey, anchor);
+    return anchor;
+  };
+
+  const trackMarkdownDiff: LectureTimelineTracker['trackMarkdownDiff'] = (
+    prevMarkdown,
+    nextMarkdown,
+    nowMs,
+  ) => {
+    if (status !== 'recording' && status !== 'paused') return [];
+    const prevLines = new Set(
+      prevMarkdown
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean),
+    );
+
+    const created: LectureParagraphAnchor[] = [];
+    const nextLines = nextMarkdown.split(/\r?\n/);
+    for (let i = 0; i < nextLines.length; i += 1) {
+      const trimmed = nextLines[i]!.trim();
+      if (!trimmed || trimmed.startsWith('<!--') || prevLines.has(trimmed)) continue;
+      const key = `line:${i}:${trimmed.slice(0, 32)}`;
+      const recorded = recordParagraphActivity({
+        blockKey: key,
+        linePreview: trimmed,
+        nowMs,
+      });
+      if (recorded) created.push(recorded);
+    }
+    return created;
+  };
+
+  const markConfusedSpot: LectureTimelineTracker['markConfusedSpot'] = (spotOptions) => {
+    if (status !== 'recording' && status !== 'paused') return null;
+    const elapsedMs = getElapsedMs(spotOptions?.nowMs);
+    const seekSeconds = computeLectureSeekSeconds(elapsedMs, preRollMs);
+    spotSeq += 1;
+    const spot: LectureConfusedSpot = {
+      id: `${sessionId}_spot_${spotSeq}`,
+      createdElapsedMs: elapsedMs,
+      seekSeconds,
+      formattedTime: formatLectureTimestamp(seekSeconds),
+      label: spotOptions?.label?.trim() || '此处待复盘',
+      ...(spotOptions?.contextSnippet?.trim()
+        ? { contextSnippet: spotOptions.contextSnippet.trim().slice(0, 180) }
+        : {}),
+    };
+    confusedSpots.push(spot);
+    return spot;
+  };
+
+  return {
+    sessionId,
+    getStatus: () => status,
+    start: (nowMs) => {
+      if (status === 'recording') return;
+      startedAtMs = nowOrDefault(nowMs);
+      accumulatedMs = 0;
+      status = 'recording';
+    },
+    pause: (nowMs) => {
+      if (status !== 'recording') return;
+      accumulatedMs = getElapsedMs(nowMs);
+      status = 'paused';
+    },
+    resume: (nowMs) => {
+      if (status !== 'paused') return;
+      startedAtMs = nowOrDefault(nowMs);
+      status = 'recording';
+    },
+    stop: (nowMs) => {
+      const finalMs = getElapsedMs(nowMs);
+      accumulatedMs = finalMs;
+      status = 'stopped';
+      return finalMs;
+    },
+    getElapsedMs,
+    recordParagraphActivity,
+    trackMarkdownDiff,
+    markConfusedSpot,
+    getParagraphAnchors: () => Array.from(anchorsByKey.values()),
+    getConfusedSpots: () => [...confusedSpots],
+  };
+}
+
+/**
+ * Builds a Granola-style dual-stream lecture synthesis prompt:
+ * treats the student's typed rough outline as the high-priority structural skeleton,
+ * expands missing derivations/definitions from the transcript, and attaches clickable
+ * source audio timestamp anchors (`[媒体@id:mm:ss]`) to every supplemented point.
+ */
+export function buildLectureSynthesisPrompt(input: BuildLectureSynthesisPromptInput): string {
+  const outline = input.roughOutlineMarkdown.trim();
+  const transcript = input.transcriptText.trim();
+  const courseHeader = input.courseTitle?.trim()
+    ? `所属课程/主题：${input.courseTitle.trim()}`
+    : '所属课程/主题：课堂听讲笔记';
+
+  const anchorRule = input.audioAssetId?.trim()
+    ? `凡从课堂原声转写中补全的关键定理、推导步骤或例题结论，必须在句末附上精确可回跳的原声锚点，严格使用格式 \`[媒体@${input.audioAssetId.trim()}:mm:ss]\`（例如 \`[媒体@${input.audioAssetId.trim()}:12:34]\`）。`
+    : '凡从课堂原声转写中补全的关键定理、推导步骤或例题结论，必须在句末附上对应时间点标记 `[mm:ss]`。';
+
+  const anchorTableLines =
+    input.paragraphAnchors && input.paragraphAnchors.length > 0
+      ? [
+          '【学生敲字时间轴对齐索引（已扣除 4 秒听课编码滞后）】',
+          ...input.paragraphAnchors.map(
+            (a) => `- [${a.formattedTime}] ${a.linePreview}`,
+          ),
+        ].join('\n')
+      : '';
+
+  const confusedLines =
+    input.confusedSpots && input.confusedSpots.length > 0
+      ? [
+          '【学生课堂实时标记的困惑点（请重点结合原声上下文拆解推导）】',
+          ...input.confusedSpots.map((spot) =>
+            spot.contextSnippet
+              ? `- [${spot.formattedTime}] ${spot.label}（上下文：${spot.contextSnippet}）`
+              : `- [${spot.formattedTime}] ${spot.label}`,
+          ),
+        ].join('\n')
+      : '';
+
+  return [
+    '你正在协助大学生将「课堂手敲提纲」与「课堂录音转写稿」融合整理为结构严密的复习笔记。',
+    courseHeader,
+    [
+      '【融合准则】',
+      '1. 以学生的「课堂手敲提纲」为最高优先级的章节骨架与个人思考主线，保留学生原有的标题层级、重点排序与个人批注，严禁推翻重写成空泛摘要。',
+      '2. 利用「课堂录音转写稿」补全学生因听课来不及敲完的公式推导跳步、前提假设、边界反例与老师反复强调的考点。',
+      `3. ${anchorRule}`,
+      '4. 过滤口头禅与寒暄闲聊；数学与物理表达式统一规范为标准 LaTeX。',
+    ].join('\n'),
+    anchorTableLines,
+    confusedLines,
+    `【学生课堂手敲提纲】\n${outline || '（本节课未手敲提纲，请按课堂逻辑脉络提炼结构）'}`,
+    `【课堂录音转写稿】\n${transcript || '（暂无转写文本）'}`,
+  ]
+    .filter((block) => block.length > 0)
+    .join('\n\n');
+}

@@ -13,7 +13,7 @@ const pendingByNoteId = new Map<string, string>();
  * after the workspace has opened its tab.
  */
 export function publishNotesFindQuery(request: NotesFindQuery): void {
-  const query = request.query.trim();
+  const query = request.query.replace(/\uFFFC/g, '').trim();
   if (!request.noteId || !query) return;
   pendingByNoteId.set(request.noteId, query);
   window.dispatchEvent(new CustomEvent<NotesFindQuery>(NOTES_FIND_QUERY_EVENT, {

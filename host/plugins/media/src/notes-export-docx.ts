@@ -1,12 +1,40 @@
 /**
- * `src-tauri/src/cmd/handout.rs:144-187 notes_export_docx`.
+ * `src-tauri/src/cmd/handout.rs:144-187 notes_export_docx` + v2 Lossless Rich-Text & Cornell Handout renderer.
  *
- * The frontend converts note Markdown into a DOCX spec; `image` blocks may carry a
- * `src` (`notes_assets/…` relative path) that is resolved here through
- * `get_image_as_base64` into `data`. Generation itself is Rust
- * `DocumentParser::generate_docx_from_spec`, published by F7 as
- * `nativeOfficeWriter.generateDocx` (D9 `docx@9.15.2`).
+ * - Legacy v1 specs (used by Rust equivalence fixtures and raw `template: 'handout'` official tests)
+ *   delegate directly to `nativeOfficeWriter.generateDocx` for 100% byte-level compatibility.
+ * - v2 specs (`formatVersion === 2` / `layout === 'cornell'` / rich runs & callout blocks) render
+ *   lossless inline formatting (bold, italic, strike, shaded inline code, highlight, hyperlinks,
+ *   wikilinks, native OMML math), semantic Callouts, multi-line code blocks, rich tables/lists,
+ *   and the academic Cornell Handout two-column Cues/Notes + Summary layout.
  */
+import {
+  AlignmentType,
+  BorderStyle,
+  Document,
+  ExternalHyperlink,
+  Footer,
+  ImageRun,
+  LineRuleType,
+  Math as DocxMath,
+  MathRun,
+  Packer,
+  PageBreak,
+  PageNumber,
+  Paragraph,
+  ShadingType,
+  Table,
+  TableCell,
+  TableLayoutType,
+  TableRow,
+  TextRun,
+  UnderlineType,
+  WidthType,
+  type IParagraphOptions,
+  type IRunOptions,
+  type ITableBordersOptions,
+} from 'docx';
+import { latexToMath } from 'docx/math';
 import { CommandError } from '../../../kernel/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import type { NativeOfficeWriter } from '../../../platform/native/office/api.ts';
@@ -20,9 +48,11 @@ export interface NotesExportDocxDeps {
 }
 
 type JsonObject = Record<string, unknown>;
+type RichChild = TextRun | DocxMath | ExternalHyperlink;
+type DocElement = Paragraph | Table;
 
 function asObject(value: unknown): JsonObject | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : null;
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as JsonObject) : null;
 }
 
 /** serde_json `Value::get(key)` on objects only (arrays/scalars yield None). */
@@ -31,13 +61,28 @@ function field(value: unknown, key: string): unknown {
   return object !== null && Object.hasOwn(object, key) ? object[key] : undefined;
 }
 
+function strField(value: unknown, key: string): string {
+  const v = field(value, key);
+  return typeof v === 'string' ? v : '';
+}
+
+function boolField(value: unknown, key: string): boolean {
+  return field(value, key) === true;
+}
+
+function arrayField(value: unknown, key: string): unknown[] {
+  const v = field(value, key);
+  return Array.isArray(v) ? v : [];
+}
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 /** handout.rs:151-182: fill `data` for local `src` images; failures only warn. */
 export async function resolveNoteImages(
-  spec: unknown, deps: Pick<NotesExportDocxDeps, 'imageAsBase64' | 'warn'>,
+  spec: unknown,
+  deps: Pick<NotesExportDocxDeps, 'imageAsBase64' | 'warn'>,
 ): Promise<void> {
   const blocks = field(spec, 'blocks');
   if (!Array.isArray(blocks)) return;
@@ -58,6 +103,1185 @@ export async function resolveNoteImages(
   }
 }
 
+function isRichV2Spec(spec: unknown): boolean {
+  const root = asObject(spec);
+  if (root === null) return false;
+  if (root.formatVersion === 2 || root.layout === 'cornell' || root.layout === 'standard') {
+    return true;
+  }
+  const blocks = root.blocks;
+  if (!Array.isArray(blocks)) return false;
+  return blocks.some((b) => {
+    const obj = asObject(b);
+    if (obj === null) return false;
+    return (
+      obj.type === 'callout'
+      || Array.isArray(obj.runs)
+      || Array.isArray(obj.richItems)
+      || Array.isArray(obj.richRows)
+    );
+  });
+}
+
+// TeX uppercase Greek lookalikes normalized for docx/math OMML generation.
+const GREEK_ALIASES = new Map(
+  Object.entries({
+    Alpha: 'Α',
+    Beta: 'Β',
+    Epsilon: 'Ε',
+    Zeta: 'Ζ',
+    Eta: 'Η',
+    Iota: 'Ι',
+    Kappa: 'Κ',
+    Mu: 'Μ',
+    Nu: 'Ν',
+    Omicron: 'Ο',
+    Rho: 'Ρ',
+    Tau: 'Τ',
+    Chi: 'Χ',
+  }),
+);
+
+function latexToOmMl(latex: string): DocxMath {
+  // eslint-disable-next-line no-control-regex -- XML 1.0 valid character range
+  const xmlSafe = latex.replace(/[^\u0009\u000a\u000d\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, '\uFFFD');
+  try {
+    const normalized = xmlSafe.replace(/\\(?:([A-Za-z]+)|[^])/gu, (command, name: string | undefined) => {
+      if (name === 'operatorname') return '\\text';
+      return name === undefined ? command : GREEK_ALIASES.get(name) ?? command;
+    });
+    return new DocxMath({ children: latexToMath(normalized) });
+  } catch (err) {
+    void err;
+    return new DocxMath({ children: [new MathRun(xmlSafe)] });
+  }
+}
+
+const BODY_FONT: IRunOptions['font'] = {
+  ascii: 'Calibri',
+  hAnsi: 'Calibri',
+  eastAsia: 'PingFang SC',
+  cs: 'Calibri',
+};
+
+const CODE_FONT: IRunOptions['font'] = {
+  ascii: 'Consolas',
+  hAnsi: 'Consolas',
+  eastAsia: 'PingFang SC',
+  cs: 'Consolas',
+};
+
+const DEFAULT_CALLOUT_PALETTE = { border: '2563EB', fill: 'EFF6FF', titleColor: '1E40AF' } as const;
+
+const CALLOUT_PALETTE: Readonly<Record<string, { border: string; fill: string; titleColor: string }>> = {
+  note: DEFAULT_CALLOUT_PALETTE,
+  tip: { border: '059669', fill: 'ECFDF5', titleColor: '065F46' },
+  important: { border: '7C3AED', fill: 'F5F3FF', titleColor: '5B21B6' },
+  warning: { border: 'D97706', fill: 'FFFBEB', titleColor: '92400E' },
+  caution: { border: 'DC2626', fill: 'FEF2F2', titleColor: '991B1B' },
+};
+
+const NONE_BORDER = { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' } as const;
+
+/** Parse inline `$...$` / `$$...$$` and `[label](https://...)` when a block has plain `text` without `runs`. */
+function buildFallbackInlineChildren(value: string, baseRun: IRunOptions): RichChild[] {
+  if (value === '') return [new TextRun({ text: '', ...baseRun })];
+  const children: RichChild[] = [];
+  const pattern = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\$\$([\s\S]+?)\$\$|\$([^\n$]+?)\$/gu;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(value)) !== null) {
+    if (match.index > cursor) {
+      children.push(new TextRun({ text: value.slice(cursor, match.index), font: BODY_FONT, ...baseRun }));
+    }
+    if (match[1] !== undefined && match[2] !== undefined && URL.canParse(match[2])) {
+      const href = new URL(match[2]).href;
+      children.push(
+        new ExternalHyperlink({
+          link: href,
+          children: [
+            new TextRun({
+              text: match[1],
+              font: BODY_FONT,
+              ...baseRun,
+              color: '1D4ED8',
+              underline: { type: UnderlineType.SINGLE, color: '1D4ED8' },
+              style: 'Hyperlink',
+            }),
+          ],
+        }),
+      );
+    } else {
+      const latex = (match[3] ?? match[4] ?? '').trim();
+      if (latex !== '') {
+        children.push(latexToOmMl(latex));
+      } else {
+        children.push(new TextRun({ text: match[0], font: BODY_FONT, ...baseRun }));
+      }
+    }
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < value.length || children.length === 0) {
+    children.push(new TextRun({ text: value.slice(cursor), font: BODY_FONT, ...baseRun }));
+  }
+  return children;
+}
+
+function buildRunsChildren(runs: unknown[], baseRun: IRunOptions): RichChild[] {
+  const out: RichChild[] = [];
+  for (const rawRun of runs) {
+    const run = asObject(rawRun);
+    if (run === null) continue;
+    if (run.break === true) {
+      out.push(new TextRun({ break: 1 }));
+      continue;
+    }
+    const text = strField(run, 'text');
+    if (run.math === true) {
+      if (text.trim() !== '') out.push(latexToOmMl(text));
+      continue;
+    }
+    const isCode = run.code === true;
+    const isHighlight = run.highlight === true;
+    const wikilink = strField(run, 'wikilink');
+    const link = strField(run, 'link');
+    const baseSize = typeof baseRun.size === 'number' ? baseRun.size : 22;
+
+    const runOpts: IRunOptions = {
+      font: isCode ? CODE_FONT : BODY_FONT,
+      ...baseRun,
+      text,
+      size: isCode ? Math.max(18, baseSize - 2) : baseSize,
+      bold: baseRun.bold === true || run.bold === true,
+      italics: baseRun.italics === true || run.italic === true,
+      strike: run.strike === true,
+      ...(isHighlight
+        ? { shading: { type: ShadingType.CLEAR, color: 'auto', fill: 'FEF08A' } }
+        : isCode
+          ? { shading: { type: ShadingType.CLEAR, color: 'auto', fill: 'F4F4F5' }, color: '18181B' }
+          : {}),
+      ...(wikilink !== ''
+        ? {
+            color: '1D4ED8',
+            underline: { type: UnderlineType.SINGLE, color: '1D4ED8' },
+          }
+        : {}),
+    };
+
+    if (link !== '' && /^https?:\/\//iu.test(link) && URL.canParse(link)) {
+      const normalizedHref = new URL(link).href;
+      out.push(
+        new ExternalHyperlink({
+          link: normalizedHref,
+          children: [
+            new TextRun({
+              ...runOpts,
+              color: '1D4ED8',
+              underline: { type: UnderlineType.SINGLE, color: '1D4ED8' },
+              style: 'Hyperlink',
+            }),
+          ],
+        }),
+      );
+    } else {
+      out.push(new TextRun(runOpts));
+    }
+  }
+  return out.length > 0 ? out : [new TextRun({ text: '', font: BODY_FONT, ...baseRun })];
+}
+
+function renderRichParagraph(
+  blockOrCell: JsonObject,
+  baseRun: IRunOptions = {},
+  paraOpts: IParagraphOptions = {},
+): Paragraph {
+  const runs = field(blockOrCell, 'runs');
+  const text = strField(blockOrCell, 'text');
+  const children = Array.isArray(runs) && runs.length > 0
+    ? buildRunsChildren(runs, baseRun)
+    : buildFallbackInlineChildren(text, baseRun);
+  return new Paragraph({
+    spacing: { after: 120, line: 340, lineRule: LineRuleType.AT_LEAST },
+    ...paraOpts,
+    children,
+  });
+}
+
+const ZIP_EOCD_SIG = 0x0605_4b50;
+const ZIP_CENTRAL_SIG = 0x0201_4b50;
+const ZIP_LOCAL_SIG = 0x0403_4b50;
+
+async function inflateDeflateRaw(compressed: Uint8Array): Promise<Uint8Array | null> {
+  if (typeof DecompressionStream !== 'function') return null;
+  try {
+    const copy = new Uint8Array(compressed.byteLength);
+    copy.set(compressed);
+    const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    const ab = await new Response(stream).arrayBuffer();
+    return new Uint8Array(ab);
+  } catch (err) {
+    void err;
+    return null;
+  }
+}
+
+/** Extract normalized PNG media bytes & pixel dimensions from a minimal single-image DOCX ZIP. */
+async function extractFirstPngFromDocxZip(
+  zipBytes: Uint8Array,
+): Promise<{ png: Uint8Array; width: number; height: number } | null> {
+  if (zipBytes.byteLength < 22) return null;
+  const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+  let eocdOffset = -1;
+  const minPos = Math.max(0, zipBytes.byteLength - 65_557);
+  for (let i = zipBytes.byteLength - 22; i >= minPos; i -= 1) {
+    if (view.getUint32(i, true) === ZIP_EOCD_SIG) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) return null;
+  const entryCount = view.getUint16(eocdOffset + 10, true);
+  const centralOffset = view.getUint32(eocdOffset + 16, true);
+  if (entryCount === 0xffff || centralOffset >= zipBytes.byteLength) return null;
+
+  const decoder = new TextDecoder();
+  let pos = centralOffset;
+  for (let idx = 0; idx < entryCount; idx += 1) {
+    if (pos + 46 > zipBytes.byteLength || view.getUint32(pos, true) !== ZIP_CENTRAL_SIG) return null;
+    const method = view.getUint16(pos + 10, true);
+    const compressedSize = view.getUint32(pos + 20, true);
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    const localOffset = view.getUint32(pos + 42, true);
+    if (pos + 46 + nameLen > zipBytes.byteLength) return null;
+
+    const name = decoder.decode(zipBytes.subarray(pos + 46, pos + 46 + nameLen)).replace(/\\/g, '/');
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    if (!name.startsWith('word/media/') || !name.endsWith('.png')) continue;
+    if (localOffset + 30 > zipBytes.byteLength || view.getUint32(localOffset, true) !== ZIP_LOCAL_SIG) return null;
+    const localNameLen = view.getUint16(localOffset + 26, true);
+    const localExtraLen = view.getUint16(localOffset + 28, true);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > zipBytes.byteLength) return null;
+
+    const slice = zipBytes.subarray(dataStart, dataEnd);
+    let png: Uint8Array | null = null;
+    if (method === 0) {
+      png = new Uint8Array(slice.byteLength);
+      png.set(slice);
+    } else if (method === 8) {
+      png = await inflateDeflateRaw(slice);
+    }
+    if (!png || png.byteLength < 24) return null;
+    const pngView = new DataView(png.buffer, png.byteOffset, png.byteLength);
+    // PNG magic + IHDR width/height at offsets 16..20, 20..24
+    if (pngView.getUint32(0, false) !== 0x8950_4e47) return null;
+    const width = Math.max(1, pngView.getUint32(16, false));
+    const height = Math.max(1, pngView.getUint32(20, false));
+    return { png, width, height };
+  }
+  return null;
+}
+
+async function renderImageBlock(
+  block: JsonObject,
+  maxWidthTwips: number,
+  writer: Pick<NativeOfficeWriter, 'generateDocx'>,
+): Promise<Paragraph[]> {
+  const data = strField(block, 'data').trim();
+  const alt = strField(block, 'alt').trim();
+  const caption = strField(block, 'caption').trim();
+  const paragraphs: Paragraph[] = [];
+
+  let extracted: { png: Uint8Array; width: number; height: number } | null = null;
+  if (data !== '') {
+    const miniDocx = await writer.generateDocx({
+      blocks: [{ type: 'image', data, ...(alt ? { alt } : {}) }],
+    });
+    extracted = await extractFirstPngFromDocxZip(miniDocx);
+  }
+
+  if (extracted === null) {
+    paragraphs.push(
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        spacing: { before: 80, after: caption ? 40 : 120 },
+        children: [
+          new TextRun({
+            text: alt === '' ? '[image]' : `[${alt}]`,
+            font: BODY_FONT,
+            size: 20,
+            color: '71717A',
+          }),
+        ],
+      }),
+    );
+  } else {
+    const maxEmu = Math.max(1, maxWidthTwips) * 635;
+    const rawW = extracted.width * 9525;
+    const rawH = extracted.height * 9525;
+    const finalW = Math.min(rawW, maxEmu);
+    const finalH = rawW <= maxEmu ? rawH : Math.max(1, Math.floor((rawH * maxEmu) / rawW));
+    paragraphs.push(
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        keepNext: caption !== '',
+        spacing: { before: 100, after: caption ? 40 : 120 },
+        children: [
+          new ImageRun({
+            type: 'png',
+            data: extracted.png,
+            transformation: { width: finalW / 9525, height: finalH / 9525 },
+          }),
+        ],
+      }),
+    );
+  }
+
+  if (caption !== '') {
+    paragraphs.push(
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        spacing: { after: 140 },
+        children: [
+          new TextRun({
+            text: caption,
+            font: BODY_FONT,
+            size: 19,
+            italics: true,
+            color: '52525B',
+          }),
+        ],
+      }),
+    );
+  }
+  return paragraphs;
+}
+
+function renderCalloutTable(block: JsonObject, widthTwips: number, isEnglish: boolean): Table {
+  const kind = strField(block, 'calloutType') || 'note';
+  const palette = CALLOUT_PALETTE[kind] ?? DEFAULT_CALLOUT_PALETTE;
+  const fallbackTitle = isEnglish ? 'Note' : '提示';
+  const title = strField(block, 'title').trim() || fallbackTitle;
+  const bodyText = strField(block, 'text');
+  const hasBody = bodyText.trim() !== '' || Array.isArray(field(block, 'runs'));
+
+  const cellChildren: Paragraph[] = [
+    new Paragraph({
+      keepNext: hasBody,
+      spacing: { before: 20, after: hasBody ? 60 : 20, line: 300, lineRule: LineRuleType.AT_LEAST },
+      children: [
+        new TextRun({
+          text: title,
+          font: BODY_FONT,
+          bold: true,
+          size: 21,
+          color: palette.titleColor,
+        }),
+      ],
+    }),
+  ];
+
+  if (hasBody) {
+    cellChildren.push(
+      renderRichParagraph(
+        block,
+        { size: 21, color: '27272A' },
+        { spacing: { after: 20, line: 320, lineRule: LineRuleType.AT_LEAST } },
+      ),
+    );
+  }
+
+  return new Table({
+    width: { size: widthTwips, type: WidthType.DXA },
+    layout: TableLayoutType.FIXED,
+    columnWidths: [widthTwips],
+    borders: {
+      top: NONE_BORDER,
+      bottom: NONE_BORDER,
+      right: NONE_BORDER,
+      insideHorizontal: NONE_BORDER,
+      insideVertical: NONE_BORDER,
+      left: { style: BorderStyle.SINGLE, size: 24, color: palette.border },
+    },
+    rows: [
+      new TableRow({
+        cantSplit: true,
+        children: [
+          new TableCell({
+            width: { size: widthTwips, type: WidthType.DXA },
+            shading: { type: ShadingType.CLEAR, color: 'auto', fill: palette.fill },
+            margins: { top: 120, bottom: 120, left: 200, right: 160 },
+            children: cellChildren,
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+function renderCodeTable(block: JsonObject, widthTwips: number): Table {
+  const codeText = strField(block, 'text').replace(/\t/g, '    ');
+  const lang = strField(block, 'lang').trim();
+  const rawLines = codeText.split(/\r?\n/u);
+  if (rawLines.length > 1 && rawLines[rawLines.length - 1] === '') rawLines.pop();
+
+  const paragraphs: Paragraph[] = [];
+  if (lang !== '') {
+    paragraphs.push(
+      new Paragraph({
+        keepNext: true,
+        spacing: { after: 60 },
+        children: [
+          new TextRun({
+            text: lang.toUpperCase(),
+            font: CODE_FONT,
+            size: 16,
+            bold: true,
+            color: '71717A',
+          }),
+        ],
+      }),
+    );
+  }
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    paragraphs.push(
+      new Paragraph({
+        keepLines: true,
+        spacing: {
+          after: i === rawLines.length - 1 ? 0 : 20,
+          line: 260,
+          lineRule: LineRuleType.AT_LEAST,
+        },
+        children: [
+          new TextRun({
+            text: rawLines[i] === '' ? ' ' : rawLines[i],
+            font: CODE_FONT,
+            size: 19,
+            color: '18181B',
+          }),
+        ],
+      }),
+    );
+  }
+
+  const border = { style: BorderStyle.SINGLE, size: 6, color: 'E4E4E7' } as const;
+  return new Table({
+    width: { size: widthTwips, type: WidthType.DXA },
+    layout: TableLayoutType.FIXED,
+    columnWidths: [widthTwips],
+    borders: {
+      top: border,
+      bottom: border,
+      left: border,
+      right: border,
+      insideHorizontal: NONE_BORDER,
+      insideVertical: NONE_BORDER,
+    },
+    rows: [
+      new TableRow({
+        children: [
+          new TableCell({
+            width: { size: widthTwips, type: WidthType.DXA },
+            shading: { type: ShadingType.CLEAR, color: 'auto', fill: 'FAFAFA' },
+            margins: { top: 120, bottom: 120, left: 160, right: 160 },
+            children: paragraphs,
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+function renderDataTable(block: JsonObject, widthTwips: number): DocElement[] {
+  const out: DocElement[] = [];
+  const caption = strField(block, 'caption').trim();
+  if (caption !== '') {
+    out.push(
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        keepNext: true,
+        spacing: { before: 120, after: 60 },
+        children: [new TextRun({ text: caption, font: BODY_FONT, bold: true, size: 20, color: '18181B' })],
+      }),
+    );
+  }
+
+  const rawRichRows = field(block, 'richRows');
+  const plainRows = arrayField(block, 'rows');
+  const sourceRows = Array.isArray(rawRichRows) && rawRichRows.length > 0 ? rawRichRows : plainRows;
+  const colCount = Math.max(
+    1,
+    sourceRows.reduce<number>((max, r) => (Array.isArray(r) ? Math.max(max, r.length) : max), 0),
+  );
+  const colWidth = Math.max(400, Math.floor(widthTwips / colCount));
+  const columnWidths = Array.from({ length: colCount }, (_, idx) =>
+    idx === colCount - 1 ? Math.max(400, widthTwips - colWidth * (colCount - 1)) : colWidth,
+  );
+  const hasHeader = boolField(block, 'header');
+  const gridBorder = { style: BorderStyle.SINGLE, size: 6, color: 'D4D4D8' } as const;
+  const tableBorders: ITableBordersOptions = {
+    top: gridBorder,
+    bottom: gridBorder,
+    left: gridBorder,
+    right: gridBorder,
+    insideHorizontal: gridBorder,
+    insideVertical: gridBorder,
+  };
+
+  const rows: TableRow[] = [];
+  for (let rowIdx = 0; rowIdx < sourceRows.length; rowIdx += 1) {
+    const rawCells = Array.isArray(sourceRows[rowIdx]) ? (sourceRows[rowIdx] as unknown[]) : [];
+    if (rawCells.length === 0) continue;
+    const isHeaderRow = hasHeader && rowIdx === 0;
+    const cells: TableCell[] = [];
+    for (let colIdx = 0; colIdx < colCount; colIdx += 1) {
+      const cellVal = rawCells[colIdx];
+      const cellObj = asObject(cellVal) ?? { text: typeof cellVal === 'string' ? cellVal : '' };
+      const w = columnWidths[colIdx] ?? colWidth;
+      cells.push(
+        new TableCell({
+          width: { size: w, type: WidthType.DXA },
+          ...(isHeaderRow
+            ? { shading: { type: ShadingType.CLEAR, color: 'auto', fill: 'F4F4F5' } }
+            : {}),
+          margins: { top: 80, bottom: 80, left: 110, right: 110 },
+          children: [
+            renderRichParagraph(
+              cellObj,
+              {
+                size: 20,
+                bold: isHeaderRow,
+                color: '18181B',
+              },
+              {
+                spacing: { after: 0, line: 280, lineRule: LineRuleType.AT_LEAST },
+              },
+            ),
+          ],
+        }),
+      );
+    }
+    rows.push(
+      new TableRow({
+        tableHeader: isHeaderRow,
+        cantSplit: true,
+        children: cells,
+      }),
+    );
+  }
+
+  if (rows.length > 0) {
+    out.push(
+      new Table({
+        width: { size: widthTwips, type: WidthType.DXA },
+        layout: TableLayoutType.FIXED,
+        columnWidths,
+        borders: tableBorders,
+        rows,
+      }),
+    );
+    out.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
+  }
+  return out;
+}
+
+function renderListBlock(block: JsonObject): Paragraph[] {
+  const richItems = field(block, 'richItems');
+  const orderedTop = boolField(block, 'ordered');
+  const bullets = ['• ', '◦ ', '▪ '];
+  const out: Paragraph[] = [];
+
+  if (Array.isArray(richItems) && richItems.length > 0) {
+    for (let idx = 0; idx < richItems.length; idx += 1) {
+      const item = asObject(richItems[idx]);
+      if (item === null) continue;
+      const depth = typeof item.depth === 'number' && item.depth >= 0 ? Math.min(5, Math.trunc(item.depth)) : 0;
+      const isOrdered = item.ordered === true;
+      const orderNum = typeof item.index === 'number' ? item.index : idx + 1;
+      const checked = item.checked;
+      const prefix = checked === true
+        ? '☑ '
+        : checked === false
+          ? '☐ '
+          : isOrdered
+            ? `${orderNum}. `
+            : bullets[depth % bullets.length];
+
+      const runs = field(item, 'runs');
+      const bodyChildren = Array.isArray(runs) && runs.length > 0
+        ? buildRunsChildren(runs, { size: 22, color: '18181B' })
+        : buildFallbackInlineChildren(strField(item, 'text'), { size: 22, color: '18181B' });
+
+      out.push(
+        new Paragraph({
+          indent: { left: 360 * (depth + 1), hanging: 260 },
+          spacing: { after: 70, line: 320, lineRule: LineRuleType.AT_LEAST },
+          children: [
+            new TextRun({ text: prefix, font: BODY_FONT, size: 22, color: '3F3F46' }),
+            ...bodyChildren,
+          ],
+        }),
+      );
+    }
+    return out;
+  }
+
+  const items = arrayField(block, 'items');
+  items.forEach((rawItem, index) => {
+    const rawStr = typeof rawItem === 'string' ? rawItem : '';
+    const leadingSpaces = rawStr.match(/^ +/)?.[0].length ?? 0;
+    const depth = Math.min(5, Math.floor(leadingSpaces / 4));
+    const trimmed = rawStr.trim().replace(/^–\s+/, '');
+    const prefix = depth > 0
+      ? bullets[depth % bullets.length]
+      : orderedTop
+        ? `${index + 1}. `
+        : '• ';
+    out.push(
+      new Paragraph({
+        indent: { left: 360 * (depth + 1), hanging: 260 },
+        spacing: { after: 70, line: 320, lineRule: LineRuleType.AT_LEAST },
+        children: [
+          new TextRun({ text: prefix, font: BODY_FONT, size: 22, color: '3F3F46' }),
+          ...buildFallbackInlineChildren(trimmed, { size: 22, color: '18181B' }),
+        ],
+      }),
+    );
+  });
+  return out;
+}
+
+async function renderFlowBlocks(
+  blocks: unknown[],
+  widthTwips: number,
+  isEnglish: boolean,
+  writer: Pick<NativeOfficeWriter, 'generateDocx'>,
+): Promise<DocElement[]> {
+  const children: DocElement[] = [];
+  const headingSizes: Record<number, number> = { 1: 34, 2: 29, 3: 25, 4: 23, 5: 22, 6: 21 };
+
+  for (const raw of blocks) {
+    const block = asObject(raw);
+    if (block === null) continue;
+    const type = strField(block, 'type');
+
+    switch (type) {
+      case 'heading': {
+        const rawLevel = field(block, 'level');
+        const level = typeof rawLevel === 'number' && Number.isFinite(rawLevel)
+          ? Math.min(6, Math.max(1, Math.trunc(rawLevel)))
+          : 1;
+        children.push(
+          renderRichParagraph(
+            block,
+            { bold: true, size: headingSizes[level] ?? 22, color: '09090B' },
+            {
+              style: `Heading${level}`,
+              keepNext: true,
+              spacing: { before: level <= 2 ? 220 : 160, after: 90, line: 320, lineRule: LineRuleType.AT_LEAST },
+            },
+          ),
+        );
+        break;
+      }
+      case 'paragraph': {
+        const role = strField(block, 'role');
+        if (role === 'note') {
+          children.push(
+            new Table({
+              width: { size: widthTwips, type: WidthType.DXA },
+              layout: TableLayoutType.FIXED,
+              columnWidths: [widthTwips],
+              borders: {
+                top: NONE_BORDER,
+                bottom: NONE_BORDER,
+                right: NONE_BORDER,
+                insideHorizontal: NONE_BORDER,
+                insideVertical: NONE_BORDER,
+                left: { style: BorderStyle.SINGLE, size: 18, color: 'A1A1AA' },
+              },
+              rows: [
+                new TableRow({
+                  children: [
+                    new TableCell({
+                      width: { size: widthTwips, type: WidthType.DXA },
+                      shading: { type: ShadingType.CLEAR, color: 'auto', fill: 'FAFAFA' },
+                      margins: { top: 80, bottom: 80, left: 180, right: 120 },
+                      children: [
+                        renderRichParagraph(
+                          block,
+                          { size: 21, color: '3F3F46', italics: true },
+                          { spacing: { after: 0, line: 320, lineRule: LineRuleType.AT_LEAST } },
+                        ),
+                      ],
+                    }),
+                  ],
+                }),
+              ],
+            }),
+          );
+          children.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
+        } else if (role === 'caption') {
+          children.push(
+            renderRichParagraph(
+              block,
+              { size: 19, italics: true, color: '52525B' },
+              { alignment: AlignmentType.CENTER, spacing: { after: 120 } },
+            ),
+          );
+        } else {
+          children.push(
+            renderRichParagraph(block, {
+              size: 22,
+              color: '18181B',
+              bold: boolField(block, 'bold'),
+            }),
+          );
+        }
+        break;
+      }
+      case 'callout':
+        children.push(renderCalloutTable(block, widthTwips, isEnglish));
+        children.push(new Paragraph({ spacing: { after: 90 }, children: [] }));
+        break;
+      case 'list':
+        children.push(...renderListBlock(block));
+        break;
+      case 'table':
+        children.push(...renderDataTable(block, widthTwips));
+        break;
+      case 'code':
+        children.push(renderCodeTable(block, widthTwips));
+        children.push(new Paragraph({ spacing: { after: 90 }, children: [] }));
+        break;
+      case 'math': {
+        const latex = strField(block, 'text').trim();
+        if (latex !== '') {
+          children.push(
+            new Paragraph({
+              alignment: AlignmentType.CENTER,
+              spacing: { before: 120, after: 120 },
+              children: [latexToOmMl(latex)],
+            }),
+          );
+        }
+        break;
+      }
+      case 'image':
+        children.push(...(await renderImageBlock(block, widthTwips, writer)));
+        break;
+      case 'pagebreak':
+        children.push(new Paragraph({ children: [new PageBreak()] }));
+        break;
+      default: {
+        const fallback = strField(block, 'text');
+        if (fallback !== '') {
+          children.push(renderRichParagraph(block, { size: 22, color: '18181B' }));
+        }
+      }
+    }
+  }
+  return children;
+}
+
+/** Extract concise cue terms (bold/highlighted/wikilink phrases) from a Cornell section's blocks. */
+function extractSectionCueTerms(sectionBlocks: JsonObject[]): string[] {
+  const seen = new Set<string>();
+  const cues: string[] = [];
+
+  const scanRuns = (runs: unknown[]) => {
+    for (const raw of runs) {
+      const r = asObject(raw);
+      if (r === null) continue;
+      if (r.bold === true || r.highlight === true || typeof r.wikilink === 'string') {
+        const label = strField(r, 'text').trim();
+        const wl = strField(r, 'wikilink').trim();
+        const term = wl !== '' && wl !== label ? `${label} (${wl})` : label;
+        if (term.length >= 2 && term.length <= 48 && !seen.has(term)) {
+          seen.add(term);
+          cues.push(term);
+          if (cues.length >= 5) return;
+        }
+      }
+    }
+  };
+
+  for (const b of sectionBlocks) {
+    if (cues.length >= 5) break;
+    if (b.type === 'callout') {
+      const calloutTitle = strField(b, 'title').trim();
+      if (calloutTitle && !seen.has(calloutTitle)) {
+        seen.add(calloutTitle);
+        cues.push(calloutTitle);
+      }
+    }
+    const runs = field(b, 'runs');
+    if (Array.isArray(runs)) scanRuns(runs);
+    const richItems = field(b, 'richItems');
+    if (Array.isArray(richItems)) {
+      for (const item of richItems) {
+        const itemRuns = field(item, 'runs');
+        if (Array.isArray(itemRuns)) scanRuns(itemRuns);
+        if (cues.length >= 5) break;
+      }
+    }
+  }
+  return cues.slice(0, 5);
+}
+
+interface CornellSection {
+  cueHeading: string;
+  blocks: JsonObject[];
+}
+
+function buildCornellGridTable(
+  headerCues: string,
+  headerNotes: string,
+  sections: CornellSection[],
+  renderedSectionNotes: DocElement[][],
+  cueColW: number,
+  notesColW: number,
+): Table {
+  const totalW = cueColW + notesColW;
+  const outerBorder = { style: BorderStyle.SINGLE, size: 8, color: 'CBD5E1' } as const;
+  const innerHorizontal = { style: BorderStyle.SINGLE, size: 6, color: 'E2E8F0' } as const;
+  const innerVertical = { style: BorderStyle.SINGLE, size: 8, color: '94A3B8' } as const;
+
+  const headerRow = new TableRow({
+    tableHeader: true,
+    cantSplit: true,
+    children: [
+      new TableCell({
+        width: { size: cueColW, type: WidthType.DXA },
+        shading: { type: ShadingType.CLEAR, color: 'auto', fill: 'F1F5F9' },
+        margins: { top: 100, bottom: 100, left: 140, right: 120 },
+        children: [
+          new Paragraph({
+            spacing: { after: 0 },
+            children: [new TextRun({ text: headerCues, font: BODY_FONT, bold: true, size: 20, color: '334155' })],
+          }),
+        ],
+      }),
+      new TableCell({
+        width: { size: notesColW, type: WidthType.DXA },
+        shading: { type: ShadingType.CLEAR, color: 'auto', fill: 'F1F5F9' },
+        margins: { top: 100, bottom: 100, left: 180, right: 140 },
+        children: [
+          new Paragraph({
+            spacing: { after: 0 },
+            children: [new TextRun({ text: headerNotes, font: BODY_FONT, bold: true, size: 20, color: '334155' })],
+          }),
+        ],
+      }),
+    ],
+  });
+
+  const bodyRows: TableRow[] = sections.map((sec, idx) => {
+    const cueChildren: Paragraph[] = [];
+    if (sec.cueHeading !== '') {
+      cueChildren.push(
+        new Paragraph({
+          spacing: { after: 80, line: 300, lineRule: LineRuleType.AT_LEAST },
+          children: [
+            new TextRun({
+              text: sec.cueHeading,
+              font: BODY_FONT,
+              bold: true,
+              size: 21,
+              color: '0F172A',
+            }),
+          ],
+        }),
+      );
+    }
+    const cueTerms = extractSectionCueTerms(sec.blocks);
+    for (const term of cueTerms) {
+      if (term === sec.cueHeading) continue;
+      cueChildren.push(
+        new Paragraph({
+          indent: { left: 180, hanging: 140 },
+          spacing: { after: 50, line: 270, lineRule: LineRuleType.AT_LEAST },
+          children: [
+            new TextRun({ text: '• ', font: BODY_FONT, size: 19, color: '64748B' }),
+            new TextRun({ text: term, font: BODY_FONT, size: 19, color: '334155' }),
+          ],
+        }),
+      );
+    }
+    if (cueChildren.length === 0) {
+      cueChildren.push(new Paragraph({ spacing: { after: 120 }, children: [] }));
+    }
+
+    const notesChildren = renderedSectionNotes[idx] ?? [];
+    return new TableRow({
+      children: [
+        new TableCell({
+          width: { size: cueColW, type: WidthType.DXA },
+          shading: { type: ShadingType.CLEAR, color: 'auto', fill: 'FAFAFA' },
+          margins: { top: 140, bottom: 140, left: 140, right: 120 },
+          children: cueChildren,
+        }),
+        new TableCell({
+          width: { size: notesColW, type: WidthType.DXA },
+          margins: { top: 140, bottom: 140, left: 180, right: 140 },
+          children: notesChildren.length > 0 ? notesChildren : [new Paragraph({ children: [] })],
+        }),
+      ],
+    });
+  });
+
+  return new Table({
+    width: { size: totalW, type: WidthType.DXA },
+    layout: TableLayoutType.FIXED,
+    columnWidths: [cueColW, notesColW],
+    borders: {
+      top: outerBorder,
+      bottom: outerBorder,
+      left: outerBorder,
+      right: outerBorder,
+      insideHorizontal: innerHorizontal,
+      insideVertical: innerVertical,
+    },
+    rows: [headerRow, ...bodyRows],
+  });
+}
+
+function buildCornellSummaryTable(summaryHeader: string, summaryPrompt: string, totalW: number): Table {
+  const boxBorder = { style: BorderStyle.SINGLE, size: 10, color: '64748B' } as const;
+  const ruledLine = { style: BorderStyle.SINGLE, size: 4, color: 'E2E8F0' } as const;
+
+  return new Table({
+    width: { size: totalW, type: WidthType.DXA },
+    layout: TableLayoutType.FIXED,
+    columnWidths: [totalW],
+    borders: {
+      top: boxBorder,
+      bottom: boxBorder,
+      left: boxBorder,
+      right: boxBorder,
+      insideHorizontal: NONE_BORDER,
+      insideVertical: NONE_BORDER,
+    },
+    rows: [
+      new TableRow({
+        cantSplit: true,
+        children: [
+          new TableCell({
+            width: { size: totalW, type: WidthType.DXA },
+            shading: { type: ShadingType.CLEAR, color: 'auto', fill: 'F8FAFC' },
+            margins: { top: 130, bottom: 140, left: 180, right: 180 },
+            children: [
+              new Paragraph({
+                keepNext: true,
+                spacing: { after: 50 },
+                children: [
+                  new TextRun({ text: summaryHeader, font: BODY_FONT, bold: true, size: 21, color: '0F172A' }),
+                ],
+              }),
+              new Paragraph({
+                keepNext: true,
+                spacing: { after: 100 },
+                children: [
+                  new TextRun({ text: summaryPrompt, font: BODY_FONT, italics: true, size: 18, color: '64748B' }),
+                ],
+              }),
+              new Paragraph({ border: { bottom: ruledLine }, spacing: { before: 180, after: 60 }, children: [] }),
+              new Paragraph({ border: { bottom: ruledLine }, spacing: { before: 180, after: 60 }, children: [] }),
+              new Paragraph({ border: { bottom: ruledLine }, spacing: { before: 180, after: 20 }, children: [] }),
+            ],
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+function buildPageFooter(template: string): Footer {
+  const parts = template.split('{{current}}');
+  const prefix = parts[0] ?? '';
+  const suffix = parts.length > 1 ? parts.slice(1).join('') : '';
+  return new Footer({
+    children: [
+      new Paragraph({
+        alignment: AlignmentType.RIGHT,
+        children: [
+          ...(prefix ? [new TextRun({ text: prefix, font: BODY_FONT, size: 18, color: '71717A' })] : []),
+          new TextRun({ children: [PageNumber.CURRENT], font: BODY_FONT, size: 18, color: '71717A' }),
+          ...(suffix ? [new TextRun({ text: suffix, font: BODY_FONT, size: 18, color: '71717A' })] : []),
+        ],
+      }),
+    ],
+  });
+}
+
+async function generateRichDocxV2(
+  specObj: JsonObject,
+  writer: Pick<NativeOfficeWriter, 'generateDocx'>,
+): Promise<Uint8Array> {
+  const locale = strField(specObj, 'locale') || 'zh-CN';
+  const isEnglish = locale.toLowerCase().startsWith('en');
+  const isCornell = strField(specObj, 'layout') === 'cornell';
+  const labels = asObject(field(specObj, 'labels'));
+
+  const cuesHeader = strField(labels, 'cornellCuesHeader') || (isEnglish ? 'Cues & Questions' : '线索与疑问');
+  const notesHeader = strField(labels, 'cornellNotesHeader') || (isEnglish ? 'Lecture & Study Notes' : '课堂与精读笔记');
+  const summaryHeader = strField(labels, 'cornellSummaryHeader') || (isEnglish ? 'Key Summary & Review' : '核心总结与复盘');
+  const summaryPrompt = strField(labels, 'cornellSummaryPrompt')
+    || (isEnglish
+      ? 'Summarize the core takeaways, edge cases, and open questions in your own words:'
+      : '用自己的话概括本节主线、易错边界与待巩固问题：');
+  const footerTemplate = strField(labels, 'pageFooterTemplate') || (isEnglish ? 'Page {{current}}' : '第 {{current}} 页');
+
+  const title = strField(specObj, 'title').trim();
+  const subtitle = strField(specObj, 'subtitle').trim();
+  const date = strField(specObj, 'date').trim();
+  const rawBlocks = arrayField(specObj, 'blocks');
+
+  const children: DocElement[] = [];
+
+  if (isCornell) {
+    const totalW = 9386; // A4 11906 - 2 * 1260 twips (~165.5mm)
+    const cueColW = 2440; // ~26%
+    const notesColW = totalW - cueColW; // 6946 twips (~74%)
+    const notesInnerW = notesColW - 320;
+
+    if (title !== '') {
+      children.push(
+        new Paragraph({
+          style: 'Title',
+          keepNext: true,
+          spacing: { before: 40, after: subtitle || date ? 60 : 160 },
+          border: subtitle || date
+            ? undefined
+            : { bottom: { style: BorderStyle.SINGLE, size: 12, color: '0F172A', space: 6 } },
+          children: [new TextRun({ text: title, font: BODY_FONT, bold: true, size: 38, color: '0F172A' })],
+        }),
+      );
+    }
+    const metaLine = [subtitle, date].filter(Boolean).join('  ·  ');
+    if (metaLine !== '') {
+      children.push(
+        new Paragraph({
+          keepNext: true,
+          spacing: { after: 180 },
+          border: { bottom: { style: BorderStyle.SINGLE, size: 12, color: '0F172A', space: 6 } },
+          children: [new TextRun({ text: metaLine, font: BODY_FONT, size: 20, color: '475569' })],
+        }),
+      );
+    }
+
+    // Group blocks into page-break segments, and within each segment split Cornell rows on level-1 headings
+    let currentSeg: JsonObject[] = [];
+    const pageSegments: JsonObject[][] = [currentSeg];
+    for (const raw of rawBlocks) {
+      const b = asObject(raw);
+      if (b === null) continue;
+      if (b.type === 'pagebreak') {
+        currentSeg = [];
+        pageSegments.push(currentSeg);
+      } else {
+        currentSeg.push(b);
+      }
+    }
+
+    for (let segIdx = 0; segIdx < pageSegments.length; segIdx += 1) {
+      const segBlocks = pageSegments[segIdx] ?? [];
+      if (segIdx > 0) {
+        children.push(new Paragraph({ children: [new PageBreak()] }));
+      }
+      if (segBlocks.length === 0) continue;
+
+      const sections: CornellSection[] = [];
+      let currentSec: CornellSection | null = null;
+      for (const b of segBlocks) {
+        if (b.type === 'heading' && field(b, 'level') === 1) {
+          currentSec = { cueHeading: strField(b, 'text'), blocks: [] };
+          sections.push(currentSec);
+        } else {
+          if (currentSec === null) {
+            currentSec = { cueHeading: '', blocks: [] };
+            sections.push(currentSec);
+          }
+          currentSec.blocks.push(b);
+        }
+      }
+
+      const renderedSectionNotes: DocElement[][] = [];
+      for (const sec of sections) {
+        renderedSectionNotes.push(await renderFlowBlocks(sec.blocks, notesInnerW, isEnglish, writer));
+      }
+
+      children.push(
+        buildCornellGridTable(cuesHeader, notesHeader, sections, renderedSectionNotes, cueColW, notesColW),
+      );
+      children.push(new Paragraph({ spacing: { after: 140 }, children: [] }));
+    }
+
+    children.push(buildCornellSummaryTable(summaryHeader, summaryPrompt, totalW));
+
+    const doc = new Document({
+      sections: [
+        {
+          properties: {
+            page: {
+              size: { width: 11906, height: 16838 },
+              margin: { top: 1440, bottom: 1440, left: 1260, right: 1260, header: 720, footer: 840, gutter: 0 },
+            },
+          },
+          footers: { default: buildPageFooter(footerTemplate) },
+          children,
+        },
+      ],
+    });
+    return new Uint8Array(await Packer.toArrayBuffer(doc));
+  }
+
+  // Standard Editorial Layout
+  const contentW = 8504; // A4 11906 - 2 * 1701 twips
+  if (title !== '') {
+    children.push(
+      new Paragraph({
+        style: 'Heading1',
+        keepNext: true,
+        spacing: { before: 80, after: subtitle || date ? 60 : 200 },
+        children: [new TextRun({ text: title, font: BODY_FONT, bold: true, size: 44, color: '09090B' })],
+      }),
+    );
+  }
+  const metaLine = [subtitle, date].filter(Boolean).join('  ·  ');
+  if (metaLine !== '') {
+    children.push(
+      new Paragraph({
+        spacing: { after: 180 },
+        children: [new TextRun({ text: metaLine, font: BODY_FONT, size: 20, color: '52525B' })],
+      }),
+    );
+  }
+
+  children.push(...(await renderFlowBlocks(rawBlocks, contentW, isEnglish, writer)));
+
+  const doc = new Document({
+    sections: [
+      {
+        properties: {
+          page: {
+            size: { width: 11906, height: 16838 },
+            margin: { top: 1800, bottom: 1701, left: 1701, right: 1701, header: 851, footer: 992, gutter: 0 },
+          },
+        },
+        footers: { default: buildPageFooter(footerTemplate) },
+        children,
+      },
+    ],
+  });
+  return new Uint8Array(await Packer.toArrayBuffer(doc));
+}
+
 /** Returns the DOCX bytes as standard base64. */
 export async function notesExportDocx(spec: unknown, deps: NotesExportDocxDeps): Promise<string> {
   // Rust takes `mut spec` by value; never mutate the caller's object.
@@ -66,7 +1290,11 @@ export async function notesExportDocx(spec: unknown, deps: NotesExportDocxDeps):
   const writer = deps.writer();
   let bytes: Uint8Array;
   try {
-    bytes = await writer.generateDocx(owned);
+    if (isRichV2Spec(owned)) {
+      bytes = await generateRichDocxV2(owned as JsonObject, writer);
+    } else {
+      bytes = await writer.generateDocx(owned);
+    }
   } catch (error) {
     // handout.rs:183-187: ParsingError → AppError::internal(e.to_string()).
     throw new CommandError(AppError.internal(error instanceof Error ? error.message : String(error)));

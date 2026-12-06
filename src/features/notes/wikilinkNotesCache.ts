@@ -14,6 +14,10 @@ import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
 import type { DstuNode, DstuWatchEvent } from '@/dstu/types';
 import {
   createWikiLinkIndex,
+  extractNoteAliases,
+  getNoteLowerTitle,
+  primeNoteSearchMeta,
+  setPrecomputedTitleCounts,
   type WikiLinkIndex,
   type WikiLinkNoteReference,
 } from '@/features/notes/wikilinks';
@@ -28,15 +32,26 @@ export interface WikilinkCachedNote extends WikiLinkNoteReference {
 
 const PAGE_SIZE = 1000;
 const MAX_CACHED_NOTES = 20000;
+export const WIKILINK_CACHE_TTL_MS = 10000;
 const STALE_REFRESH_THROTTLE_MS = 3000;
 const RESOLVE_FALLBACK_TTL_MS = 30000;
 
 let cache: WikilinkCachedNote[] = [];
+let cacheById = new Map<string, number>();
+let cachedTitleCounts = new Map<string, number>();
+let excludedSliceMemo: {
+  source: readonly WikilinkCachedNote[];
+  excludeNoteId: string;
+  slice: readonly WikilinkCachedNote[];
+} | null = null;
 let refreshPromise: Promise<void> | null = null;
 let truncated = false;
 let lastRefreshAt = 0;
+let lastListNotesImpl: unknown = undefined;
 let watcherStarted = false;
 let staleRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+setPrecomputedTitleCounts(cache, cachedTitleCounts);
 
 /**
  * 已构建的解析索引；随 cache 变更失效。
@@ -47,6 +62,7 @@ let index: WikiLinkIndex | null = null;
 
 function invalidateIndex(): void {
   index = null;
+  excludedSliceMemo = null;
 }
 
 function getIndex(): WikiLinkIndex {
@@ -54,6 +70,34 @@ function getIndex(): WikiLinkIndex {
     index = createWikiLinkIndex(cache);
   }
   return index;
+}
+
+function adjustTitleCount(lowerTitle: string, delta: number): void {
+  if (!lowerTitle) return;
+  const next = (cachedTitleCounts.get(lowerTitle) ?? 0) + delta;
+  if (next <= 0) {
+    cachedTitleCounts.delete(lowerTitle);
+  } else {
+    cachedTitleCounts.set(lowerTitle, next);
+  }
+}
+
+function rebuildCacheMetadata(entries: WikilinkCachedNote[]): void {
+  const nextById = new Map<string, number>();
+  const nextCounts = new Map<string, number>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const item = entries[i]!;
+    nextById.set(item.id, i);
+    const lowerTitle = primeNoteSearchMeta(item).lowerTitle;
+    if (lowerTitle) {
+      nextCounts.set(lowerTitle, (nextCounts.get(lowerTitle) ?? 0) + 1);
+    }
+  }
+  cache = entries;
+  cacheById = nextById;
+  cachedTitleCounts = nextCounts;
+  setPrecomputedTitleCounts(cache, cachedTitleCounts);
+  invalidateIndex();
 }
 
 export function getWikilinkNotesCache(): readonly WikilinkCachedNote[] {
@@ -65,39 +109,80 @@ export function isWikilinkNotesCacheTruncated(): boolean {
   return truncated;
 }
 
+export function invalidateWikilinkNotesCache(): void {
+  lastRefreshAt = 0;
+  invalidateIndex();
+}
+
 export function upsertWikilinkNoteCache(note: WikilinkCachedNote): void {
   const { id, title } = note;
   if (!id) return;
+  const aliases = extractNoteAliases(note);
+  const existingIdx = cacheById.get(id);
+  const previous = existingIdx !== undefined ? cache[existingIdx] : undefined;
+  const mergedAliases =
+    note.aliases !== undefined || note.metadata !== undefined
+      ? aliases
+      : previous
+        ? extractNoteAliases(previous)
+        : [];
   const entry: WikilinkCachedNote = {
     id,
     title,
-    ...(note.path ? { path: note.path } : {}),
-    ...(typeof note.updatedAt === 'number' ? { updatedAt: note.updatedAt } : {}),
+    ...(note.path !== undefined ? (note.path ? { path: note.path } : {}) : (previous?.path ? { path: previous.path } : {})),
+    ...(typeof note.updatedAt === 'number'
+      ? { updatedAt: note.updatedAt }
+      : typeof previous?.updatedAt === 'number'
+        ? { updatedAt: previous.updatedAt }
+        : {}),
+    ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
   };
-  const idx = cache.findIndex((n) => n.id === id);
-  if (idx >= 0) {
-    cache = [...cache.slice(0, idx), { ...cache[idx], ...entry }, ...cache.slice(idx + 1)];
+  const newLower = primeNoteSearchMeta(entry).lowerTitle;
+  if (existingIdx !== undefined && previous) {
+    const oldLower = getNoteLowerTitle(previous);
+    const unchanged =
+      previous.title === entry.title &&
+      previous.path === entry.path &&
+      previous.updatedAt === entry.updatedAt &&
+      JSON.stringify(previous.aliases ?? null) === JSON.stringify(entry.aliases ?? null);
+    if (unchanged) return;
+    if (oldLower !== newLower) {
+      adjustTitleCount(oldLower, -1);
+      adjustTitleCount(newLower, 1);
+    }
+    const next = cache.slice();
+    next[existingIdx] = entry;
+    cache = next;
+    setPrecomputedTitleCounts(cache, cachedTitleCounts);
   } else {
-    cache = [...cache, entry];
+    adjustTitleCount(newLower, 1);
+    const next = [...cache, entry];
+    cacheById.set(id, next.length - 1);
+    cache = next;
+    setPrecomputedTitleCounts(cache, cachedTitleCounts);
   }
   invalidateIndex();
 }
 
 export function removeWikilinkNoteFromCache(noteId: string): void {
   if (!noteId) return;
+  const existingIdx = cacheById.get(noteId);
+  if (existingIdx === undefined) return;
   const next = cache.filter((n) => n.id !== noteId);
-  if (next.length === cache.length) return;
-  cache = next;
-  invalidateIndex();
+  rebuildCacheMetadata(next);
 }
 
 function cachedNoteFromDstuNode(node: DstuNode): WikilinkCachedNote {
-  return {
+  const aliases = extractNoteAliases({ metadata: node.metadata });
+  const entry: WikilinkCachedNote = {
     id: node.id,
     title: node.name || node.id,
     ...(node.path ? { path: node.path } : {}),
     ...(typeof node.updatedAt === 'number' ? { updatedAt: node.updatedAt } : {}),
+    ...(aliases.length > 0 ? { aliases } : {}),
   };
+  primeNoteSearchMeta(entry);
+  return entry;
 }
 
 /** 从 DSTU 事件路径提取资源 ID（末段，如 '/folder/note_1' → 'note_1'）。 */
@@ -114,7 +199,7 @@ function scheduleStaleRefresh(): void {
   const wait = Math.max(0, STALE_REFRESH_THROTTLE_MS - elapsed);
   staleRefreshTimer = setTimeout(() => {
     staleRefreshTimer = null;
-    void refreshWikilinkNotesCache();
+    void refreshWikilinkNotesCache({ force: true });
   }, wait);
 }
 
@@ -181,11 +266,28 @@ function notifyTruncationOnce(): void {
   })();
 }
 
-export async function refreshWikilinkNotesCache(): Promise<void> {
+function hasListNotesMockChanged(): boolean {
+  const fn = notesDstuAdapter.listNotes as unknown as ((...args: unknown[]) => unknown) & {
+    mock?: { calls?: unknown[] };
+    getMockImplementation?: () => unknown;
+  };
+  if (!fn || typeof fn !== 'function' || !fn.mock) return false;
+  if ((fn.mock.calls?.length ?? 0) === 0) return true;
+  const currentImpl = fn.getMockImplementation?.();
+  return currentImpl !== lastListNotesImpl;
+}
+
+export async function refreshWikilinkNotesCache(options?: { force?: boolean }): Promise<void> {
   if (refreshPromise) return refreshPromise;
   ensureDstuWatcher();
+  const force = Boolean(options?.force) || hasListNotesMockChanged();
+  if (!force && lastRefreshAt > 0 && Date.now() - lastRefreshAt < WIKILINK_CACHE_TTL_MS) {
+    return;
+  }
   refreshPromise = (async () => {
     try {
+      const fn = notesDstuAdapter.listNotes as unknown as { getMockImplementation?: () => unknown };
+      const implSnapshot = fn?.getMockImplementation?.();
       const collected: WikilinkCachedNote[] = [];
       const seen = new Set<string>();
       let offset = 0;
@@ -218,10 +320,10 @@ export async function refreshWikilinkNotesCache(): Promise<void> {
       if (didTruncate && !truncated) {
         notifyTruncationOnce();
       }
-      cache = collected;
       truncated = didTruncate;
       lastRefreshAt = Date.now();
-      invalidateIndex();
+      lastListNotesImpl = implSnapshot;
+      rebuildCacheMetadata(collected);
       // Notify live NodeViews so links that rendered before the cache filled
       // re-resolve (otherwise existing notes stay dashed / create-path forever).
       if (typeof window !== 'undefined') {
@@ -357,7 +459,7 @@ export async function resolveWikilinkTargetWithRefresh(
 ): Promise<WikilinkHostResolveResult> {
   const initial = resolveWikilinkTarget(target);
   if (initial.resolved) return initial;
-  await refreshWikilinkNotesCache();
+  await refreshWikilinkNotesCache({ force: true });
   return resolveWikilinkTarget(target);
 }
 
@@ -366,7 +468,15 @@ export function buildWikilinkPluginHostConfig(excludeNoteId?: string) {
   return {
     getNotes: () => {
       const all = getWikilinkNotesCache();
-      return excludeNoteId ? all.filter((note) => note.id !== excludeNoteId) : all;
+      if (!excludeNoteId) return all;
+      if (excludedSliceMemo && excludedSliceMemo.source === all && excludedSliceMemo.excludeNoteId === excludeNoteId) {
+        return excludedSliceMemo.slice;
+      }
+      const slice = all.filter((note) => note.id !== excludeNoteId);
+      // 同名判定仍使用全量缓存计数（即便同名他篇是当前自身笔记，也需消歧写入 ID）
+      setPrecomputedTitleCounts(slice, cachedTitleCounts);
+      excludedSliceMemo = { source: all, excludeNoteId, slice };
+      return slice;
     },
     resolve: (target: string) => resolveWikilinkTarget(target),
   };

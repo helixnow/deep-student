@@ -1,0 +1,128 @@
+/*
+ * Non-destructive in-place tape / frosted active recall mode styles.
+ * Masks highlights, clozes, inline QA answers, and optional math formulas in DOM
+ * without mutating ProseMirror document state or Markdown source.
+ */
+
+.note-active-recall-bar {
+  container: note-active-recall / inline-size;
+  position: sticky;
+  top: 0;
+  z-index: var(--z-sticky, 1020);
+  width: 100%;
+  border-bottom: 1px solid hsl(var(--border) / 65%);
+  background-color: hsl(var(--background) / 96%);
+  color: hsl(var(--foreground));
+}
+
+.note-active-recall-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.375rem 0.625rem;
+  padding: 0.375rem 0.625rem;
+}
+
+.note-active-recall-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+
+.note-active-recall-icon {
+  flex-shrink: 0;
+  color: hsl(var(--muted-foreground));
+}
+
+.note-active-recall-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: hsl(var(--foreground));
+}
+
+.note-active-recall-empty {
+  color: hsl(var(--muted-foreground));
+  font-size: 0.75rem;
+}
+
+.note-active-recall-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.note-active-recall-toggle-on {
+  border-color: hsl(var(--primary) / 45%);
+  background-color: hsl(var(--primary) / 10%);
+  color: hsl(var(--foreground));
+}
+
+/* Masked target: tactile matte paper-tape / blur occlusion */
+.ds-recall-masked {
+  position: relative;
+  border-radius: 4px;
+  background-color: color-mix(in hsl, hsl(var(--muted)) 84%, hsl(var(--foreground)) 16%);
+  color: transparent;
+  text-shadow: none;
+  cursor: pointer;
+  user-select: none;
+  box-decoration-break: clone;
+  outline: 1px solid hsl(var(--border) / 80%);
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    outline-color 140ms ease;
+}
+
+.ds-recall-masked * {
+  color: transparent;
+  filter: blur(7px);
+  opacity: 0.08;
+  pointer-events: none;
+  transition:
+    filter 140ms ease,
+    opacity 140ms ease;
+}
+
+.ds-recall-masked:hover {
+  background-color: color-mix(in hsl, hsl(var(--muted)) 76%, hsl(var(--foreground)) 24%);
+}
+
+.ds-recall-masked:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+/* Revealed target: clear content with subtle dashed tape frame for quick re-cover */
+.ds-recall-masked.ds-recall-revealed {
+  background-color: hsl(var(--primary) / 9%);
+  color: inherit;
+  user-select: text;
+  outline: 1px dashed hsl(var(--primary) / 42%);
+}
+
+.ds-recall-masked.ds-recall-revealed * {
+  color: inherit;
+  filter: none;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@container note-active-recall (width < 520px) {
+  .note-active-recall-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ds-recall-masked,
+  .ds-recall-masked * {
+    transition: none;
+  }
+}

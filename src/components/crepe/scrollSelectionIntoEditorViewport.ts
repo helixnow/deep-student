@@ -1,7 +1,7 @@
 const EDITOR_VIEWPORT_SELECTOR = '[data-overlayscrollbars-viewport], .scroll-area--native';
 const CARET_MARGIN = 12;
 
-type EditorViewLike = {
+export type EditorViewLike = {
   dom: HTMLElement;
   state: { selection: { head: number } };
   coordsAtPos: (pos: number, side?: number) => {
@@ -11,6 +11,26 @@ type EditorViewLike = {
     bottom: number;
   };
 };
+
+export interface ScrollSelectionViewportOptions {
+  behavior?: ScrollBehavior;
+}
+
+export interface VisualViewportLike {
+  height: number;
+  offsetTop: number;
+  addEventListener: (type: 'resize', listener: () => void) => void;
+  removeEventListener: (type: 'resize', listener: () => void) => void;
+}
+
+export interface BindVisualViewportCaretRevealOptions {
+  debounceMs?: number;
+  visualViewport?: VisualViewportLike | null;
+}
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+}
 
 /**
  * 视口底缘的可见下界（P0-3）：
@@ -44,7 +64,10 @@ function resolveVisibleBottom(boundsTop: number, boundsBottom: number): number {
 }
 
 /** Keep ProseMirror caret reveal inside its real editor viewport. */
-export function scrollSelectionIntoEditorViewport(view: EditorViewLike): boolean {
+export function scrollSelectionIntoEditorViewport(
+  view: EditorViewLike,
+  options?: ScrollSelectionViewportOptions,
+): boolean {
   const viewport = view.dom.closest<HTMLElement>(EDITOR_VIEWPORT_SELECTOR);
   if (!viewport) return false;
 
@@ -61,9 +84,67 @@ export function scrollSelectionIntoEditorViewport(view: EditorViewLike): boolean
 
   if (deltaY !== 0) {
     const maxScrollTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
-    viewport.scrollTop = Math.max(0, Math.min(viewport.scrollTop + deltaY, maxScrollTop));
+    const targetTop = Math.max(0, Math.min(viewport.scrollTop + deltaY, maxScrollTop));
+    if (options?.behavior === 'smooth' && !prefersReducedMotion() && typeof viewport.scrollTo === 'function') {
+      viewport.scrollTo({ top: targetTop, behavior: 'smooth' });
+    } else {
+      viewport.scrollTop = targetTop;
+    }
   }
 
   // A viewport was found, so ProseMirror must not continue through hidden OS-window ancestors.
   return true;
+}
+
+/**
+ * Listen to `window.visualViewport` resize (debounced 60ms by default):
+ * when `.ProseMirror` holds focus and the visual viewport shrinks (soft keyboard rising),
+ * reveal the caret smoothly above the soft keyboard and mobile formatting toolbar.
+ */
+export function bindVisualViewportCaretReveal(
+  getView: () => (EditorViewLike & { hasFocus?: () => boolean; isDestroyed?: boolean }) | null | undefined,
+  options: BindVisualViewportCaretRevealOptions = {},
+): () => void {
+  const vv = options.visualViewport !== undefined
+    ? options.visualViewport
+    : (typeof window !== 'undefined' ? window.visualViewport : null);
+  if (!vv) return () => {};
+
+  const debounceMs = options.debounceMs ?? 60;
+  let settledHeight = vv.height;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const onResize = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      const nextHeight = vv.height;
+      const didShrink = nextHeight < settledHeight;
+      settledHeight = nextHeight;
+      if (!didShrink) return;
+
+      const view = getView();
+      if (!view || view.isDestroyed) return;
+      const focused = typeof view.hasFocus === 'function'
+        ? view.hasFocus()
+        : (typeof document !== 'undefined'
+          && (document.activeElement === view.dom || view.dom.contains(document.activeElement)));
+      if (!focused) return;
+
+      try {
+        scrollSelectionIntoEditorViewport(view, { behavior: 'smooth' });
+      } catch {
+        // Ignore transient view layout errors while the soft keyboard animates.
+      }
+    }, debounceMs);
+  };
+
+  vv.addEventListener('resize', onResize);
+  return () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    vv.removeEventListener('resize', onResize);
+  };
 }

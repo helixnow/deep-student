@@ -22,6 +22,7 @@
   --safe-area-inset-right: env(safe-area-inset-right, 0px);
   --safe-area-inset-bottom: env(safe-area-inset-bottom, 0px);
   --safe-area-inset-left: env(safe-area-inset-left, 0px);
+
   /* App shell 外的恢复页也会消费 mobile shell 契约；保留全局兜底，
      壳内 getMobileShellCssVars() 可继续按局部树覆盖。 */
   --mobile-safe-area-top: var(--android-safe-area-top, env(safe-area-inset-top, 0px));
@@ -31,14 +32,26 @@
 }
 
 /*
- * iOS WebKit 专属：移动端宽度下输入类控件字号下限 16px，阻止聚焦时页面自动放大。
- * - 仅 iOS（-webkit-touch-callout 仅 iOS WebKit 支持），Android/桌面视觉零影响
+ * 触屏设备（含 iPadOS 桌面 UA 模式与 iOS/Android WebView）防聚焦自动放大：
+ * - @media (pointer: coarse) 覆盖全尺寸触屏视口（含 1024px+ iPadOS 分屏与全屏）
+ * - @supports (-webkit-touch-callout: none) 兜底窄屏 iOS WebKit
  * - max(16px, 1em)：字号本就 ≥16px 的控件保持原样
- * - !important：需要压过 Tailwind 任意值字号类（如 text-[15px]）
+ * - !important：压过 Tailwind 任意值字号类（如 text-[15px]）
  */
+/* stylelint-disable declaration-no-important */
+@media (pointer: coarse) {
+  input:not([type='checkbox'], [type='radio'], [type='range']),
+  textarea,
+  select,
+  [contenteditable='true'],
+  [contenteditable=''] {
+    font-size: max(16px, 1em) !important;
+  }
+}
+
 @supports (-webkit-touch-callout: none) {
-  @media (max-width: 767.98px) {
-    input:not([type='checkbox']):not([type='radio']):not([type='range']),
+  @media (width <= 767.98px) {
+    input:not([type='checkbox'], [type='radio'], [type='range']),
     textarea,
     select,
     [contenteditable='true'],
@@ -47,3 +60,4 @@
     }
   }
 }
+/* stylelint-enable declaration-no-important */

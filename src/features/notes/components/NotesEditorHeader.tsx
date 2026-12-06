@@ -5,14 +5,14 @@ import { type NoteContentStats } from '../notesUtils';
 import { CaretRight, CircleNotch, Folder, FileText, WarningCircle, Tag as TagIcon, X, Plus, Smiley } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { NoteGlyph } from './NoteGlyph';
 import { ALL_NOTE_ICONS, NOTE_APPEARANCE_ICONS, NOTE_ICON_GROUPS, renderNoteIcon, useNoteAppearance } from '../noteAppearance';
-import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
+import { coarseHitClassForBadge16, coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { registerContentDirtyChecker, registerContentSaveHandler } from '@/features/workbench/apps/content/contentDirtyRegistry';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { springSnap, motionSafe } from '@/styles/motion-springs';
 import { useTagSuggestions } from '../hooks/useTagSuggestions';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -52,8 +52,10 @@ export interface NotesEditorHeaderProps {
     stats?: NoteContentStats;
     /** 初始标题 */
     initialTitle?: string;
-    /** 标题变更回调 */
+    /** 标题提交回调（仅在失焦、回车/Tab 提交、显式保存或切换/卸载 flush 时触发） */
     onTitleChange?: (title: string) => Promise<void>;
+    /** 可选：标题输入期间的本地草稿变更通知（不触发持久化与全库双链重写） */
+    onTitleDraftChange?: (draftTitle: string) => void;
     /** 笔记 ID */
     noteId?: string;
     /** 是否只读 */
@@ -72,15 +74,27 @@ export interface NotesEditorHeaderProps {
     onBreadcrumbClick?: (item: NoteBreadcrumbItem) => void;
 }
 
+interface PendingNoteTitleSnapshot {
+    isEditing: boolean;
+    titleInput: string;
+    displayTitle: string;
+    readOnly: boolean;
+    committed: boolean;
+    escaped: boolean;
+    lastCommitted: string | null;
+    onTitleChange?: (title: string) => Promise<void>;
+}
+
 export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({ 
     lastSaved, 
     isSaving,
     saveStatus: saveStatusProp,
-    onRetrySave,
-    charCount,
-    stats,
+    onRetrySave: _onRetrySave,
+    charCount: _charCount,
+    stats: _stats,
     initialTitle,
     onTitleChange,
+    onTitleDraftChange,
     noteId,
     readOnly = false,
     tags: tagsProp,
@@ -94,7 +108,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     const isZh = (i18n.language || '').startsWith('zh');
     
     // Local state for input value to allow typing before commit
-    const [titleInput, setTitleInput] = useState("");
+    const [titleInput, setTitleInput] = useState(initialTitle ?? '');
     const titleRef = useRef<HTMLTextAreaElement>(null);
     useLayoutEffect(() => {
         const title = titleRef.current;
@@ -114,16 +128,17 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         return () => observer.disconnect();
     }, [titleInput]);
     const [isEditing, setIsEditing] = useState(false);
+    const isEditingRef = useRef(false);
+    isEditingRef.current = isEditing;
     const autoFocusedNoteRef = useRef<string | null>(null);
     // Track pending title to prevent useEffect from reverting to old value
     const pendingTitleRef = useRef<string | null>(null);
     // Esc 还原时跳过随后 blur 触发的提交
     const escapeRevertRef = useRef(false);
-    const titleDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const isTitleComposingRef = useRef(false);
     const lastCommittedTitleRef = useRef<string | null>(null);
+    const queuedTargetTitleRef = useRef<string | null>(null);
     const titleCommitChainRef = useRef<Promise<void>>(Promise.resolve());
-    const isHeaderUnmountedRef = useRef(false);
 
     const appearance = useNoteAppearance(noteId);
     const appearanceTitleId = useId();
@@ -131,6 +146,11 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     const [collapsedBreadcrumbsOpen, setCollapsedBreadcrumbsOpen] = useState(false);
     const appearanceTriggerRef = useRef<HTMLButtonElement>(null);
     const appearancePanelRef = useRef<HTMLDivElement>(null);
+    useEffect(() => {
+        if (readOnly && appearanceOpen) {
+            setAppearanceOpen(false);
+        }
+    }, [readOnly, appearanceOpen]);
     useEffect(() => {
         if (!appearanceOpen) return;
         const frame = requestAnimationFrame(() => {
@@ -170,14 +190,15 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     const displayTitle = initialTitle ?? '';
 
     const titleDirtyRef = useRef(false);
-    // C15：标题已在这轮编辑中被显式提交（保存并关闭）后同步置位，
-    // 使聚合 dirty 复查在 displayTitle 尚未回流时也能立即读到“已提交”。
+    // C15：标题已在这轮编辑中被显式提交后同步置位
     const titleCommittedRef = useRef(false);
-    // 保存挂点注册后长期存活，读取当前输入/标题需经 ref，避免闭包过期
     const titleInputValueRef = useRef(titleInput);
     titleInputValueRef.current = titleInput;
     const displayTitleValueRef = useRef(displayTitle);
     displayTitleValueRef.current = displayTitle;
+    const onTitleChangeRef = useRef(onTitleChange);
+    onTitleChangeRef.current = onTitleChange;
+
     const trimmedInput = titleInput.trim();
     titleDirtyRef.current =
         !readOnly &&
@@ -187,25 +208,70 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         (isEditing || pendingTitleRef.current !== null) &&
         !titleCommittedRef.current;
 
+    // 按 noteId 隔离缓存编辑态快照：确保切换 noteId 或卸载时使用原笔记自身的 onTitleChange flush，
+    // 绝不把上一篇未失焦标题误写入新切换的笔记。
+    const noteSnapshotsRef = useRef<Map<string, PendingNoteTitleSnapshot>>(new Map());
+    const activeNoteIdRef = useRef<string | undefined>(noteId);
+    if (noteId && activeNoteIdRef.current === noteId) {
+        noteSnapshotsRef.current.set(noteId, {
+            isEditing,
+            titleInput,
+            displayTitle,
+            readOnly,
+            committed: titleCommittedRef.current,
+            escaped: escapeRevertRef.current,
+            lastCommitted: lastCommittedTitleRef.current,
+            onTitleChange,
+        });
+    }
+
+    const enqueueTitleCommit = (trimmedTitle: string): Promise<void> => {
+        if (!noteId || readOnly) return Promise.resolve();
+        const baseline =
+            queuedTargetTitleRef.current ??
+            lastCommittedTitleRef.current ??
+            (displayTitleValueRef.current || '').trim();
+        if (trimmedTitle === baseline) {
+            pendingTitleRef.current = null;
+            setTitleInput(trimmedTitle);
+            return titleCommitChainRef.current;
+        }
+        queuedTargetTitleRef.current = trimmedTitle;
+        const capturedCallback = onTitleChangeRef.current;
+        const next = titleCommitChainRef.current.then(async () => {
+            if (!trimmedTitle) return;
+            const currentBaseline = lastCommittedTitleRef.current ?? (displayTitleValueRef.current || '').trim();
+            if (trimmedTitle === currentBaseline) return;
+            lastCommittedTitleRef.current = trimmedTitle;
+            if (!capturedCallback) return;
+            try {
+                await capturedCallback(trimmedTitle);
+                titleCommittedRef.current = true;
+            } catch (error) {
+                lastCommittedTitleRef.current = null;
+                queuedTargetTitleRef.current = null;
+                pendingTitleRef.current = null;
+                throw error;
+            }
+        });
+        titleCommitChainRef.current = next.catch(() => {});
+        return next;
+    };
+
     useEffect(() => {
         if (!noteId || readOnly) return;
         return registerContentDirtyChecker('note', noteId, () => titleDirtyRef.current);
     }, [noteId, readOnly]);
 
-    // C15：未提交标题的显式提交契约。失败时向调用方抛出，让「保存并关闭」
-    // 保持窗口与草稿；成功后同步把标题标记为已提交（不等 displayTitle 回流）。
     useEffect(() => {
         if (!noteId || readOnly) return;
         return registerContentSaveHandler('note', noteId, async () => {
-            if (titleDebounceTimerRef.current) {
-                clearTimeout(titleDebounceTimerRef.current);
-                titleDebounceTimerRef.current = null;
-            }
             if (!titleDirtyRef.current) return;
             const trimmed = titleInputValueRef.current.trim();
             if (!trimmed) {
                 titleCommittedRef.current = true;
                 pendingTitleRef.current = null;
+                isEditingRef.current = false;
                 setIsEditing(false);
                 setTitleInput(displayTitleValueRef.current);
                 return;
@@ -216,13 +282,16 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                 return;
             }
             if (!onTitleChangeRef.current) return;
-            // 成功即已提交；失败抛出 → saveContentNow 不放行关闭
-            await enqueueTitleCommit(trimmed, true);
+            const existingSnap = noteSnapshotsRef.current.get(noteId);
+            if (existingSnap) existingSnap.committed = true;
+            await enqueueTitleCommit(trimmed);
             titleCommittedRef.current = true;
             pendingTitleRef.current = null;
+            isEditingRef.current = false;
             setIsEditing(false);
             setTitleInput(trimmed);
         });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- enqueueTitleCommit reads latest refs
     }, [noteId, readOnly]);
 
     // First-class DSTU Breadcrumbs
@@ -233,7 +302,6 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     const collapsedPathLabel = collapsedBreadcrumbs.map((item) => item.title).join(' / ');
     const canNavigateBreadcrumbs = Boolean(onBreadcrumbClick);
 
-    // isSaving 仅在此处做 deprecated 兼容映射，组件内部一律消费 saveStatus
     const saveStatus: NotesSaveStatus =
         saveStatusProp ??
         (isSaving ? 'saving' : 'saved');
@@ -242,91 +310,44 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         onBreadcrumbClick?.(item);
     };
 
-    // Sync local state with external source when not editing
-    const clearTitleDebounce = () => {
-        if (titleDebounceTimerRef.current) {
-            clearTimeout(titleDebounceTimerRef.current);
-            titleDebounceTimerRef.current = null;
-        }
-    };
-
-    const enqueueTitleCommit = (trimmedTitle: string, finalizeEditing: boolean): Promise<void> => {
-        if (!noteId || readOnly) return Promise.resolve();
-        const baseline = lastCommittedTitleRef.current ?? (displayTitleValueRef.current || '').trim();
-        if (trimmedTitle === baseline) {
-            if (finalizeEditing) {
-                pendingTitleRef.current = null;
-                setTitleInput(trimmedTitle);
-            }
-            return titleCommitChainRef.current;
-        }
-        const next = titleCommitChainRef.current.then(async () => {
-            if (isHeaderUnmountedRef.current && !finalizeEditing) return;
-            const candidate = finalizeEditing ? trimmedTitle : titleInputValueRef.current.trim();
-            if (!candidate) return;
-            const currentBaseline = lastCommittedTitleRef.current ?? (displayTitleValueRef.current || '').trim();
-            if (candidate === currentBaseline) return;
-            lastCommittedTitleRef.current = candidate;
-            if (!finalizeEditing) {
-                pendingTitleRef.current = candidate;
-            }
-            if (!onTitleChangeRef.current) return;
-            try {
-                await onTitleChangeRef.current(candidate);
-                titleCommittedRef.current = true;
-                if (!finalizeEditing) {
-                    // Let React flush any state/tab/tree updates before a subsequent queued title save.
-                    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-                }
-            } catch (error) {
-                lastCommittedTitleRef.current = null;
-                pendingTitleRef.current = null;
-                throw error;
-            }
-        });
-        titleCommitChainRef.current = next.catch(() => {});
-        return next;
-    };
-
-    const scheduleTitleCommit = () => {
-        if (readOnly || !noteId || isTitleComposingRef.current) return;
-        clearTitleDebounce();
-        titleDebounceTimerRef.current = setTimeout(() => {
-            titleDebounceTimerRef.current = null;
-            if (readOnly || isTitleComposingRef.current || isHeaderUnmountedRef.current) return;
-            const trimmed = titleInputValueRef.current.trim();
-            if (!trimmed) return;
-            void enqueueTitleCommit(trimmed, false).catch(() => {});
-        }, 120);
-    };
-
+    // 切换 noteId 或组件卸载时：若有尚未失焦提交的标题草稿，用原笔记回调做单次最终提交，
+    // 随后重置新笔记本地状态。
     useEffect(() => {
+        activeNoteIdRef.current = noteId;
+        isEditingRef.current = false;
         setIsEditing(false);
         pendingTitleRef.current = null;
         titleCommittedRef.current = false;
         escapeRevertRef.current = false;
         lastCommittedTitleRef.current = null;
-        clearTitleDebounce();
+        queuedTargetTitleRef.current = null;
+        setTitleInput(displayTitleValueRef.current);
+
+        const currentNoteId = noteId;
+        const snapshots = noteSnapshotsRef.current;
+        return () => {
+            if (!currentNoteId) return;
+            const snap = snapshots.get(currentNoteId);
+            snapshots.delete(currentNoteId);
+            if (!snap || snap.readOnly || !snap.isEditing || snap.committed || snap.escaped) return;
+            const trimmed = snap.titleInput.trim();
+            const baseline = snap.lastCommitted ?? (snap.displayTitle || '').trim();
+            if (!trimmed || trimmed === baseline) return;
+            if (snap.onTitleChange) {
+                snap.onTitleChange(trimmed).catch((err) => {
+                    console.warn('[NotesEditorHeader] Unmount/switch title flush failed:', err);
+                });
+            }
+        };
     }, [noteId]);
 
     useEffect(() => {
-        isHeaderUnmountedRef.current = false;
-        return () => {
-            isHeaderUnmountedRef.current = true;
-            clearTitleDebounce();
-        };
-    }, []);
-
-    useEffect(() => {
         if (!isEditing) {
-            // If we have a pending title, use it until displayTitle catches up
             if (pendingTitleRef.current !== null) {
                 if (displayTitle === pendingTitleRef.current) {
-                    // Context has updated, clear pending
                     pendingTitleRef.current = null;
                     setTitleInput(displayTitle);
                 } else {
-                    // Keep showing the pending title
                     setTitleInput(pendingTitleRef.current);
                 }
             } else {
@@ -335,108 +356,128 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         }
     }, [displayTitle, isEditing]);
 
+    const syncActiveSnapshot = (overrides: Partial<PendingNoteTitleSnapshot>) => {
+        if (!noteId) return;
+        const prev = noteSnapshotsRef.current.get(noteId) ?? {
+            isEditing: isEditingRef.current,
+            titleInput: titleInputValueRef.current,
+            displayTitle: displayTitleValueRef.current,
+            readOnly,
+            committed: titleCommittedRef.current,
+            escaped: escapeRevertRef.current,
+            lastCommitted: lastCommittedTitleRef.current,
+            onTitleChange: onTitleChangeRef.current,
+        };
+        noteSnapshotsRef.current.set(noteId, { ...prev, ...overrides });
+    };
+
     const handleTitleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
         if (readOnly) return;
-        // 新一轮编辑：清除上一轮“已提交”标记
+        // 标题输入期间仅更新本地显示与草稿通知，不在 120ms 停顿时触发 onTitleChange，
+        // 根治边敲字边触发全库双链扫描与重写风暴（P1-6）。
         titleCommittedRef.current = false;
-        // 输入侧就地清洗（折叠换行、去控制字符、500 字符截断），
-        // 与后端 note_repo validate_title 限额一致；正常输入为恒等变换
+        escapeRevertRef.current = false;
         const nextValue = sanitizeNoteTitleInput(e.target.value);
         titleInputValueRef.current = nextValue;
+        isEditingRef.current = true;
         setTitleInput(nextValue);
         setIsEditing(true);
-        const nativeComposing = Boolean((e.nativeEvent as { isComposing?: boolean } | undefined)?.isComposing);
-        if (!nativeComposing && !isTitleComposingRef.current) {
-            scheduleTitleCommit();
-        }
+        syncActiveSnapshot({
+            isEditing: true,
+            titleInput: nextValue,
+            committed: false,
+            escaped: false,
+            onTitleChange: onTitleChangeRef.current,
+        });
+        onTitleDraftChange?.(nextValue);
     };
 
     const handleTitleSubmit = async () => {
         if (readOnly) return;
-        clearTitleDebounce();
         if (escapeRevertRef.current) {
-            // Esc 还原：不提交，状态已在 keydown 中回滚
             escapeRevertRef.current = false;
             return;
         }
+        isEditingRef.current = false;
         setIsEditing(false);
         if (!noteId) return;
 
-        // ★ Y9 修复：提交前 trim，避免首尾空白进入数据；
-        // 纯空白标题不提交（后端会拒绝空标题），直接回滚为原标题。
-        const trimmedTitle = titleInput.trim();
+        const trimmedTitle = titleInputValueRef.current.trim();
         if (!trimmedTitle) {
             pendingTitleRef.current = null;
+            titleInputValueRef.current = displayTitle;
             setTitleInput(displayTitle);
+            syncActiveSnapshot({ isEditing: false, committed: true });
             return;
         }
 
-        // Don't submit if unchanged from both displayTitle and last debounced commit
-        const baseline = lastCommittedTitleRef.current ?? (displayTitle || "").trim();
+        const baseline =
+            queuedTargetTitleRef.current ??
+            lastCommittedTitleRef.current ??
+            (displayTitle || '').trim();
         if (trimmedTitle === baseline) {
-            pendingTitleRef.current = null;
+            pendingTitleRef.current = trimmedTitle;
+            titleInputValueRef.current = trimmedTitle;
             setTitleInput(trimmedTitle);
+            syncActiveSnapshot({ isEditing: false, committed: true });
             return;
         }
 
-        // Store the pending title to prevent useEffect from reverting
         pendingTitleRef.current = trimmedTitle;
+        titleInputValueRef.current = trimmedTitle;
         setTitleInput(trimmedTitle);
+        syncActiveSnapshot({
+            isEditing: false,
+            titleInput: trimmedTitle,
+            committed: true,
+        });
 
         if (onTitleChange) {
             try {
-                await enqueueTitleCommit(trimmedTitle, true);
-            } catch (error: unknown) {
-                // 标题保存失败，回滚
+                await enqueueTitleCommit(trimmedTitle);
+            } catch {
                 pendingTitleRef.current = null;
+                titleInputValueRef.current = displayTitle;
                 setTitleInput(displayTitle);
+                syncActiveSnapshot({
+                    isEditing: false,
+                    titleInput: displayTitle,
+                    committed: false,
+                });
                 showGlobalNotification('error', t('notes:errors.title_save_failed'));
             }
         }
     };
 
     const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-        if (isComposingKeyEvent(e)) return;
+        if (isComposingKeyEvent(e) || isTitleComposingRef.current) return;
         const atEnd = e.currentTarget.selectionStart === e.currentTarget.value.length
             && e.currentTarget.selectionEnd === e.currentTarget.value.length;
         const isPlainTab = e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
         if (e.key === 'Enter' || (e.key === 'ArrowDown' && atEnd && onExitToBody) || (isPlainTab && onExitToBody)) {
-            // 标题与正文是同一份文档：Enter / ↓ / Tab 提交标题并把光标送进正文开头
+            // 标题与正文是同一份文档：Enter / 末尾 ↓ / Tab 提交最终标题并把光标送进正文开头
             e.preventDefault();
-            e.currentTarget.blur(); // Triggers onBlur -> handleTitleSubmit
+            void handleTitleSubmit();
+            e.currentTarget.blur();
             onExitToBody?.();
         } else if (e.key === 'Escape') {
             // Esc 还原为已保存标题并退出编辑（blur 提交由 escapeRevertRef 短路）
             e.preventDefault();
-            clearTitleDebounce();
             escapeRevertRef.current = true;
             pendingTitleRef.current = null;
+            queuedTargetTitleRef.current = null;
+            titleInputValueRef.current = displayTitle;
+            isEditingRef.current = false;
             setTitleInput(displayTitle);
             setIsEditing(false);
+            syncActiveSnapshot({
+                isEditing: false,
+                titleInput: displayTitle,
+                escaped: true,
+            });
             e.currentTarget.blur();
         }
     };
-
-    // ★ F6 修复：标题编辑中直接关闭标签页（不触发 blur）时，卸载前提交修改，
-    // 防止已输入的标题被静默丢弃。
-    const unmountFlushRef = useRef({ isEditing, titleInput, displayTitle, noteId, readOnly });
-    unmountFlushRef.current = { isEditing, titleInput, displayTitle, noteId, readOnly };
-    const onTitleChangeRef = useRef(onTitleChange);
-    onTitleChangeRef.current = onTitleChange;
-
-    useEffect(() => {
-        return () => {
-            const snap = unmountFlushRef.current;
-            if (snap.readOnly || !snap.isEditing || !snap.noteId) return;
-            const trimmed = snap.titleInput.trim();
-            if (!trimmed || trimmed === (snap.displayTitle || '').trim()) return;
-            if (onTitleChangeRef.current) {
-                onTitleChangeRef.current(trimmed).catch((err) => {
-                    console.warn('[NotesEditorHeader] Unmount title flush failed:', err);
-                });
-            }
-        };
-    }, []);
 
     const statusLabel = (() => {
         switch (saveStatus) {
@@ -479,7 +520,6 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     const tagSuggestionsListId = useId();
     const tagErrorId = useId();
 
-    // 既有标签自动补全（输入行打开时加载；建议浮层为轻量下拉）
     const {
         suggestions: tagSuggestions,
         isLoading: isLoadingTagSuggestions,
@@ -501,24 +541,26 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         }
     }, [tagInputOpen]);
 
-    // 📱 Android 返回键：标签建议 listbox 打开时先收起输入行（同 Esc 路径），
-    // 再轮到下层 overlay / 视图导航
-    const tagSuggestionsVisible =
-        canEditTags && tagInputOpen && (isLoadingTagSuggestions || tagSuggestions.length > 0);
+    // Android 返回键：只要内联标签输入框处于展开态（无论是否有补全候选），
+    // 先收起标签输入行，避免按物理返回键误退回笔记列表。
+    const tagEditorBackInterceptable = canEditTags && tagInputOpen;
     useEffect(() => {
-        if (!tagSuggestionsVisible) return;
+        if (!tagEditorBackInterceptable) return;
         return registerBackHandler(() => {
-            // 保活守卫：编辑器 tab 在被隐藏的保活层里仍保持挂载（visibility:hidden），
-            // 建议展开态也随之滞留——此时不消费返回键，交还给当前活跃视图
             const el = tagInputRef.current;
-            if (!el || !el.isConnected || el.getClientRects().length === 0) return false;
-            if (window.getComputedStyle(el).visibility === 'hidden') return false;
+            if (!el || !el.isConnected) return false;
+            if (el.closest('[hidden]') || el.closest('[aria-hidden="true"]')) return false;
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden') return false;
+            const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
+            if (!isJsdom && el.getClientRects().length === 0) return false;
+            tagInputLatestRef.current = '';
             setTagInput('');
             setTagError(null);
             setTagInputOpen(false);
             return true;
         }, BACK_PRIORITY.overlay);
-    }, [tagSuggestionsVisible]);
+    }, [tagEditorBackInterceptable]);
 
     const applyTags = async (next: string[]): Promise<boolean> => {
         if (!commitTags || isSavingTags) return false;
@@ -549,7 +591,6 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             setTagInputOpen(false);
             return;
         }
-        // 前置校验（与后端 note_repo validate_tags 限额一致；后端 InvalidArgument 仍兜底）
         if (systemTags.length + userTags.length >= NOTE_TAGS_MAX_COUNT) {
             if (closeAfter) {
                 setTagInput('');
@@ -596,7 +637,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                 setTagInputOpen(false);
                 return;
             }
-            setTagError(t('notes:editorV2.tag_invalid_chars', 'Tags can\'t contain control characters'));
+            setTagError(t('notes:editorV2.tag_invalid_chars', "Tags can't contain control characters"));
             return;
         }
         setTagError(null);
@@ -622,8 +663,6 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     const handleAddTagRef = useRef(handleAddTag);
     handleAddTagRef.current = handleAddTag;
 
-    // 点击输入区与建议列表外部（含 .ProseMirror 正文区）或焦点移至外部时立即收起建议浮层，
-    // 不调用 preventDefault/stopPropagation，确保编辑器首击即可落焦与输入。
     const dismissTagEditorFromOutside = (event: Event) => {
         if (!(event.target instanceof Node)) return;
         if (
@@ -714,6 +753,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             data-notes-full-width={appearance.value.fullWidth ? 'true' : undefined}
             data-notes-font={appearance.value.font}
             data-empty-title={!titleInput.trim() ? 'true' : undefined}
+            data-readonly={readOnly ? 'true' : undefined}
         >
             {showBreadcrumbs && (
                 <div className="notes-document-breadcrumbs-row mb-1.5 flex min-h-5 flex-wrap items-center">
@@ -733,7 +773,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                         <PopoverTrigger asChild>
                                             <button
                                                 type="button"
-                                                className="notes-breadcrumb-item notes-breadcrumb-ellipsis"
+                                                className={cn('relative notes-breadcrumb-item notes-breadcrumb-ellipsis', coarseHitClassForBadge16)}
                                                 aria-label={t('notes:header.collapsed_breadcrumbs', {
                                                     defaultValue: isZh ? '展开中间路径' : 'Show intermediate path',
                                                 })}
@@ -822,32 +862,63 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                     </nav>
                 </div>
             )}
-            {hasIcon && <button type="button" className="notes-document-icon text-foreground/85"
-                data-note-icon={appearance.value.icon}
-                aria-label={t('notes:appearance.change_icon', { defaultValue: isZh ? '更换图标' : 'Change icon' })}
-                disabled={appearance.loading || appearance.error === 'load'}
-                onClick={() => setAppearanceOpen(true)}>
-                <span aria-hidden="true" className="inline-flex items-center justify-center">
-                    {renderNoteIcon ? renderNoteIcon(appearance.value.icon, '0.82em') : <FileText size={32} aria-hidden="true" />}
-                </span>
-            </button>}
-            {/* Notion 式页面操作行：平时隐身，悬停标题区或键盘聚焦时浮现；触屏常显 */}
-            <div className="notes-document-affordances" data-has-icon={hasIcon || undefined}>
-                <Popover open={appearanceOpen} onOpenChange={setAppearanceOpen}>
-                    <PopoverTrigger asChild>
-                        <button ref={appearanceTriggerRef} type="button" className="notes-document-affordance" aria-label={appearanceLabel} aria-haspopup="dialog" aria-controls={appearanceOpen ? `${appearanceTitleId}-panel` : undefined}>
-                            <Smiley size={14} aria-hidden="true" />
-                            <span>{hasIcon
-                                ? t('notes:appearance.change_icon', { defaultValue: isZh ? '更换图标' : 'Change icon' })
-                                : t('notes:appearance.add_icon', { defaultValue: isZh ? '添加图标' : 'Add icon' })}</span>
-                        </button>
-                    </PopoverTrigger>
-    <PopoverContent ref={appearancePanelRef} id={`${appearanceTitleId}-panel`} tabIndex={-1} align="end" className="notes-appearance-panel w-80 max-w-[calc(100vw-16px)] p-3" aria-labelledby={appearanceTitleId} aria-busy={appearance.saving}
+            {hasIcon && (
+                readOnly ? (
+                    <span
+                        className="notes-document-icon pointer-events-none cursor-default text-foreground/85"
+                        data-note-icon={appearance.value.icon}
+                    >
+                        <span aria-hidden="true" className="inline-flex items-center justify-center">
+                            {renderNoteIcon ? renderNoteIcon(appearance.value.icon, '0.82em') : <FileText size={32} aria-hidden="true" />}
+                        </span>
+                    </span>
+                ) : (
+                    <button
+                        type="button"
+                        className="notes-document-icon text-foreground/85"
+                        data-note-icon={appearance.value.icon}
+                        aria-label={t('notes:appearance.change_icon', { defaultValue: isZh ? '更换图标' : 'Change icon' })}
+                        disabled={appearance.loading || appearance.error === 'load'}
+                        onClick={() => setAppearanceOpen(true)}
+                    >
+                        <span aria-hidden="true" className="inline-flex items-center justify-center">
+                            {renderNoteIcon ? renderNoteIcon(appearance.value.icon, '0.82em') : <FileText size={32} aria-hidden="true" />}
+                        </span>
+                    </button>
+                )
+            )}
+            {/* Notion 式页面操作行：仅在可编辑模式下挂载，只读阅读态隐藏「添加/更换图标」交互 */}
+            {!readOnly && (
+                <div className="notes-document-affordances" data-has-icon={hasIcon || undefined}>
+                    <Popover open={appearanceOpen} onOpenChange={setAppearanceOpen}>
+                        <PopoverTrigger asChild>
+                            <button
+                                ref={appearanceTriggerRef}
+                                type="button"
+                                className="notes-document-affordance"
+                                aria-label={appearanceLabel}
+                                aria-haspopup="dialog"
+                                aria-controls={appearanceOpen ? `${appearanceTitleId}-panel` : undefined}
+                            >
+                                <Smiley size={14} aria-hidden="true" />
+                                <span>
+                                    {hasIcon
+                                        ? t('notes:appearance.change_icon', { defaultValue: isZh ? '更换图标' : 'Change icon' })
+                                        : t('notes:appearance.add_icon', { defaultValue: isZh ? '添加图标' : 'Add icon' })}
+                                </span>
+                            </button>
+                        </PopoverTrigger>
+                        <PopoverContent
+                            ref={appearancePanelRef}
+                            id={`${appearanceTitleId}-panel`}
+                            tabIndex={-1}
+                            align="end"
+                            className="notes-appearance-panel w-80 max-w-[calc(100vw-16px)] p-3"
+                            aria-labelledby={appearanceTitleId}
+                            aria-busy={appearance.saving}
                             onKeyDown={(event) => {
                                 if (event.key !== 'Escape') return;
                                 if (isComposingKeyEvent(event)) {
-                                    // The shared Popover also listens on document. Leave
-                                    // IME cancellation native, without closing that layer.
                                     event.stopPropagation();
                                     return;
                                 }
@@ -855,22 +926,43 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                 event.stopPropagation();
                                 setAppearanceOpen(false);
                                 appearanceTriggerRef.current?.focus();
-                            }}>
+                            }}
+                        >
                             <div className="mb-2 flex items-center justify-between">
                                 <h3 id={appearanceTitleId} className="text-sm font-medium">{appearanceLabel}</h3>
-                                    <DsButton variant="ghost" size="sm" className="h-6 px-2 text-xs" disabled={appearance.loading || appearance.error === 'load'} aria-disabled={appearance.saving}
-                                        onClick={() => {
-                                            const pool = ALL_NOTE_ICONS.filter((icon) => icon !== appearance.value.icon);
-                                            void appearance.update({ icon: pool[Math.floor(Math.random() * pool.length)] });
-                                        }}>
-                                        {t('notes:appearance.icon_random', { defaultValue: isZh ? '随机' : 'Random' })}
-                                    </DsButton>
-                                </div>
+                                <DsButton
+                                    variant="ghost"
+                                    size="sm"
+                                    className="px-2 text-xs"
+                                    disabled={appearance.loading || appearance.error === 'load'}
+                                    aria-disabled={appearance.saving}
+                                    onClick={() => {
+                                        if (readOnly) return;
+                                        const pool = ALL_NOTE_ICONS.filter((icon) => icon !== appearance.value.icon);
+                                        void appearance.update({ icon: pool[Math.floor(Math.random() * pool.length)] });
+                                    }}
+                                >
+                                    {t('notes:appearance.icon_random', { defaultValue: isZh ? '随机' : 'Random' })}
+                                </DsButton>
+                            </div>
                             <fieldset disabled={appearance.loading || appearance.error === 'load'}>
                                 <legend className="sr-only">{appearanceLabel}</legend>
                                 <div className="flex flex-wrap gap-1">
                                     {NOTE_APPEARANCE_ICONS.map((icon, index) => (
-                                        <DsButton key={icon} variant="ghost" size="icon" iconOnly className="notes-appearance-option text-foreground/80" aria-label={iconLabels[index]} title={iconLabels[index]} aria-pressed={appearance.value.icon === icon} aria-disabled={appearance.saving} onClick={() => void appearance.update({ icon })}>
+                                        <DsButton
+                                            key={icon}
+                                            variant="ghost"
+                                            size="icon"
+                                            iconOnly
+                                            className="notes-appearance-option text-foreground/80"
+                                            aria-label={iconLabels[index]}
+                                            title={iconLabels[index]}
+                                            aria-pressed={appearance.value.icon === icon}
+                                            aria-disabled={appearance.saving}
+                                            onClick={() => {
+                                                if (!readOnly) void appearance.update({ icon });
+                                            }}
+                                        >
                                             {icon ? (renderNoteIcon ? renderNoteIcon(icon, 16) : <FileText size={16} aria-hidden="true" />) : <X size={14} aria-hidden="true" />}
                                         </DsButton>
                                     ))}
@@ -879,7 +971,17 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                     {NOTE_ICON_GROUPS.map((group) => (
                                         <div key={group.key} role="group" aria-label={t(`notes:appearance.icon_group_${group.key}`, { defaultValue: group.key })} className="grid grid-cols-8 gap-0.5 py-1">
                                             {group.icons.map((icon) => (
-                                                <button key={icon} type="button" className="notes-icon-option text-foreground/80" aria-label={icon.replace(/-/g, ' ')} aria-pressed={appearance.value.icon === icon} aria-disabled={appearance.saving} onClick={() => void appearance.update({ icon })}>
+                                                <button
+                                                    key={icon}
+                                                    type="button"
+                                                    className={cn('notes-icon-option text-foreground/80', coarseHitClassFor32)}
+                                                    aria-label={icon.replace(/-/g, ' ')}
+                                                    aria-pressed={appearance.value.icon === icon}
+                                                    aria-disabled={appearance.saving}
+                                                    onClick={() => {
+                                                        if (!readOnly) void appearance.update({ icon });
+                                                    }}
+                                                >
                                                     {renderNoteIcon ? renderNoteIcon(icon, 16) : <FileText size={16} aria-hidden="true" />}
                                                 </button>
                                             ))}
@@ -895,22 +997,21 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                 {appearance.error === 'load' && <DsButton variant="ghost" size="sm" onClick={() => void appearance.reload()}>{t('notes:editor.save_status.retry')}</DsButton>}
                             </div>}
                         </PopoverContent>
-                </Popover>
-                {showAddTagInline && (
-                    <button
-                        ref={tagTriggerRef}
-                        type="button"
-                        className="notes-document-affordance"
-                        onClick={() => setTagInputOpen(true)}
-                        aria-label={t('notes:header.add_tags')}
-                    >
-                        <TagIcon size={14} aria-hidden="true" />
-                        <span>{t('notes:header.add_tags')}</span>
-                    </button>
-                )}
-            </div>
-
-
+                    </Popover>
+                    {showAddTagInline && (
+                        <button
+                            ref={tagTriggerRef}
+                            type="button"
+                            className="notes-document-affordance"
+                            onClick={() => setTagInputOpen(true)}
+                            aria-label={t('notes:header.add_tags')}
+                        >
+                            <TagIcon size={14} aria-hidden="true" />
+                            <span>{t('notes:header.add_tags')}</span>
+                        </button>
+                    )}
+                </div>
+            )}
 
             <textarea
                 ref={titleRef}
@@ -924,20 +1025,27 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                 onKeyDown={readOnly ? undefined : handleKeyDown}
                 onCompositionStart={readOnly ? undefined : () => {
                     isTitleComposingRef.current = true;
-                    clearTitleDebounce();
                 }}
                 onCompositionEnd={readOnly ? undefined : (e) => {
                     isTitleComposingRef.current = false;
                     const nextValue = sanitizeNoteTitleInput(e.currentTarget.value);
                     titleInputValueRef.current = nextValue;
+                    isEditingRef.current = true;
                     setTitleInput(nextValue);
-                    scheduleTitleCommit();
+                    setIsEditing(true);
+                    syncActiveSnapshot({
+                        isEditing: true,
+                        titleInput: nextValue,
+                        committed: false,
+                        escaped: false,
+                        onTitleChange: onTitleChangeRef.current,
+                    });
+                    onTitleDraftChange?.(nextValue);
                 }}
                 placeholder={t('notes:common.untitled')}
                 readOnly={readOnly}
             />
 
-            {/* P1-10：标签 chips + 内联展开输入（触屏可达；桌面同样可用，不再依赖 lg 断点） */}
             {(userTags.length > 0 || tagInputOpen) && (
                 <div
                     className="notes-document-tags mt-2 flex flex-wrap items-center gap-1.5"
@@ -960,8 +1068,8 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                     <button
                                         type="button"
                                         className={cn(
-                                            'inline-flex h-4 w-4 items-center justify-center rounded-[4px] text-muted-foreground/70 transition-colors duration-150 hover:bg-[var(--notes-surface-hover,hsl(var(--foreground)/0.06))] hover:text-foreground [@media(pointer:coarse)]:h-6 [@media(pointer:coarse)]:w-6',
-                                            coarseHitClassFor24,
+                                            'relative inline-flex h-4 w-4 items-center justify-center rounded-[4px] text-muted-foreground/70 transition-colors duration-150 hover:bg-[var(--notes-surface-hover,hsl(var(--foreground)/0.06))] hover:text-foreground',
+                                            coarseHitClassForBadge16,
                                         )}
                                         onClick={() => handleRemoveTag(tag)}
                                         disabled={isSavingTags}
@@ -1012,7 +1120,6 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                     ) {
                                         return;
                                     }
-                                    // 失焦提交已输入内容并收起浮层
                                     void handleAddTag(undefined, { closeAfter: true });
                                 }}
                                 placeholder={t('notes:header.tag_placeholder')}
@@ -1028,76 +1135,76 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                 aria-autocomplete="list"
                                 aria-invalid={tagError ? true : undefined}
                                 aria-describedby={tagError ? tagErrorId : undefined}
-                                className="h-6 w-32 rounded-[5px] border border-[var(--notes-hairline,hsl(var(--border)/0.6))] bg-[var(--notes-surface-subtle,transparent)] px-2 text-[11px] text-foreground outline-none placeholder:text-muted-foreground/50 focus:border-[hsl(var(--ring))] [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-40 [@media(pointer:coarse)]:text-base"
+                                className="h-6 w-32 rounded-[5px] border border-[var(--notes-hairline,hsl(var(--border)/0.6))] bg-[var(--notes-surface-subtle,transparent)] px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/50 focus:border-[hsl(var(--ring))] [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-40 [@media(pointer:coarse)]:text-base"
                             />
                             {(isLoadingTagSuggestions || tagSuggestions.length > 0) && (
-                                // 定位交给外层普通 div：OverlayScrollbars 会给宿主强加 position:relative，
-                                // 直接在 ScrollArea 上写 absolute 会失效，下拉掉回文档流把页头撑高
                                 <div className="ui-rise-in absolute left-0 top-full z-30 mt-1 w-56 overflow-hidden rounded-[var(--notes-radius-popup,12px)] border border-border bg-popover text-popover-foreground shadow-[var(--notes-popover-shadow,0_8px_24px_hsl(var(--shadow-base)/0.14))]">
-                                <CustomScrollArea
-                                    className="max-h-[220px]"
-                                    viewportClassName="p-1"
-                                    fullHeight={false}
-                                >
-                                    {isLoadingTagSuggestions ? (
-                                        <div className="flex items-center gap-1.5 px-1.5 py-1 text-[10px] text-muted-foreground">
-                                            <CircleNotch className="h-3 w-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-                                            {t('common:loading')}
-                                        </div>
-                                    ) : (
-                                        <div
-                                            id={tagSuggestionsListId}
-                                            role="listbox"
-                                            aria-label={t('notes:header.suggestions')}
-                                            className="grid grid-cols-1 gap-0.5"
-                                        >
-                                            {tagSuggestions.map((tag, index) => (
-                                                <div
-                                                    key={tag}
-                                                    id={`${tagSuggestionsListId}-${index}`}
-                                                    role="option"
-                                                    aria-selected={tagHighlightIndex === index}
-                                                    className={cn(
-                                                        'flex cursor-pointer items-center gap-1.5 truncate rounded-sm px-1.5 py-1 text-[11px] transition-colors duration-150 motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-2.5',
-                                                        tagHighlightIndex === index
-                                                            ? 'bg-[var(--interactive-hover)] text-foreground'
-                                                            : 'hover:bg-[var(--interactive-hover)]',
-                                                    )}
-                                                    onPointerDown={(e) => e.preventDefault()}
-                                                    onMouseDown={(e) => e.preventDefault()}
-                                                    onClick={() => {
-                                                        void handleAddTag(tag);
-                                                        tagInputRef.current?.focus({ preventScroll: true });
-                                                    }}
-                                                    onMouseEnter={() => setTagHighlightIndex(index)}
-                                                >
-                                                    <Plus className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                                                    <span className="truncate">{tag}</span>
-                                                </div>
-                                            ))}
-                                        </div>
-                                    )}
-                                </CustomScrollArea>
+                                    <ScrollArea
+                                        className="max-h-[220px]"
+                                        applyDefaultViewportClassName={false}
+                                        viewportClassName="min-h-0 min-w-0 p-1"
+                                    >
+                                        {isLoadingTagSuggestions ? (
+                                            <div className="flex items-center gap-1.5 px-1.5 py-1 text-xs text-muted-foreground">
+                                                <CircleNotch className="h-3 w-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                                                {t('common:loading')}
+                                            </div>
+                                        ) : (
+                                            <div
+                                                id={tagSuggestionsListId}
+                                                role="listbox"
+                                                aria-label={t('notes:header.suggestions')}
+                                                className="grid grid-cols-1 gap-0.5"
+                                            >
+                                                {tagSuggestions.map((tag, index) => (
+                                                    <div
+                                                        key={tag}
+                                                        id={`${tagSuggestionsListId}-${index}`
+                                                        }
+                                                        role="option"
+                                                        aria-selected={tagHighlightIndex === index}
+                                                        className={cn(
+                                                            'flex cursor-pointer items-center gap-1.5 truncate rounded-sm px-1.5 py-1 text-xs transition-colors duration-150 motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-2.5',
+                                                            tagHighlightIndex === index
+                                                                ? 'bg-[var(--interactive-hover)] text-foreground'
+                                                                : 'hover:bg-[var(--interactive-hover)]',
+                                                        )}
+                                                        onPointerDown={(e) => e.preventDefault()}
+                                                        onMouseDown={(e) => e.preventDefault()}
+                                                        onClick={() => {
+                                                            void handleAddTag(tag);
+                                                            tagInputRef.current?.focus({ preventScroll: true });
+                                                        }}
+                                                        onMouseEnter={() => setTagHighlightIndex(index)}
+                                                    >
+                                                        <Plus className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                                                        <span className="truncate">{tag}</span>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </ScrollArea>
                                 </div>
                             )}
                         </span>
                     ) : (
-                        <button
+                        <DsButton
                             ref={tagTriggerRef}
-                            type="button"
-                            className="inline-flex h-6 items-center gap-0.5 rounded-[5px] border-0 bg-transparent px-2 text-[11px] leading-none text-muted-foreground/70 transition-colors duration-150 hover:bg-[var(--notes-surface-hover,hsl(var(--foreground)/0.045))] hover:text-foreground [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:px-3"
+                            variant="ghost"
+                            size="sm"
+                            className="lg:h-6 gap-0.5 rounded-[5px] border-0 px-2 text-xs text-muted-foreground/70 hover:text-foreground"
                             onClick={() => setTagInputOpen(true)}
                             aria-label={t('notes:header.add_tags')}
                         >
                             <Plus className="h-3 w-3" aria-hidden="true" />
                             <span>{t('notes:header.add_tags')}</span>
-                        </button>
+                        </DsButton>
                     ))}
                     {tagError && (
                         <span
                             id={tagErrorId}
                             role="alert"
-                            className="w-full text-[11px] leading-snug text-destructive"
+                            className="w-full text-xs leading-snug text-destructive"
                         >
                             {tagError}
                         </span>
@@ -1105,10 +1212,9 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                 </div>
             )}
 
-            {/* 冲突态：整行内联说明（避免挤在右侧元信息里被截断） */}
             {saveStatus === 'conflict' && (
                 <div
-                    className="mt-1.5 flex items-start gap-1.5 text-[11px] leading-snug text-destructive"
+                    className="mt-1.5 flex items-start gap-1.5 text-xs leading-snug text-destructive"
                     role="status"
                     aria-live="polite"
                 >

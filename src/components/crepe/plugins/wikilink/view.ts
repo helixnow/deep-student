@@ -1,9 +1,9 @@
 /**
- * wikilink NodeView：解析态样式 + 点击跳转/创建
+ * wikilink NodeView：解析态样式 + 点击跳转/创建 + 触屏长按 420ms 原位预览
  * 只读模式下仍可点击；不可编辑（atom + contenteditable=false）。
  *
  * - 歧义标题（resolve.ambiguous）：着重样式 + 点击弹出锚定候选浮层（B13）
- * - 已解析链接：悬停显示目标笔记内容预览卡片
+ * - 已解析链接：桌面悬停或触屏长按显示目标笔记内容预览卡片（支持一键固定为可拖拽对照小窗）
  */
 
 import i18next from 'i18next';
@@ -41,7 +41,7 @@ function displayText(node: ProseNode): string {
   return label || target || '';
 }
 
-/** '/folder/sub/note_1' → '/folder/sub'；根目录或缺失时返回 '' */
+/** '/folder/sub/note_1' -> '/folder/sub'；根目录或缺失时返回 '' */
 function folderFromPath(path: string | undefined): string {
   if (!path) return '';
   const cut = path.lastIndexOf('/');
@@ -117,6 +117,15 @@ function createWikilinkView(
 
     let lastActivatedAt = 0;
     let touchStartPoint: { x: number; y: number } | null = null;
+    let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+    let longPressTriggered = false;
+
+    const clearLongPress = () => {
+      if (longPressTimer !== null) {
+        clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+    };
 
     const activateWikilink = () => {
       const now = Date.now();
@@ -130,7 +139,6 @@ function createWikilinkView(
       if (!noteTarget) return;
       const resolution = normalizeResolve(resolve, noteTarget);
       if (!resolution.resolved) {
-        // 内联确认气泡：误触不再静默建出空笔记；再次点击同一链接则收起
         if (isWikilinkCreateConfirmOpenFor(dom)) {
           closeWikilinkCreateConfirm();
           return;
@@ -159,10 +167,16 @@ function createWikilinkView(
     const onClick = (event: Event) => {
       event.preventDefault();
       event.stopPropagation();
+      if (longPressTriggered) {
+        longPressTriggered = false;
+        return;
+      }
       activateWikilink();
     };
 
     const onTouchStart = (event: TouchEvent) => {
+      clearLongPress();
+      longPressTriggered = false;
       if (event.touches.length !== 1) {
         touchStartPoint = null;
         return;
@@ -171,9 +185,45 @@ function createWikilinkView(
         x: event.touches[0].clientX,
         y: event.touches[0].clientY,
       };
+      const target = (node.attrs.target as string) || '';
+      const { noteTarget, heading } = splitWikiLinkTarget(target);
+      if (!noteTarget) return;
+      const resolution = normalizeResolve(resolve, noteTarget);
+      if (!resolution.resolved || resolution.ambiguous || !resolution.noteId) return;
+      const resolvedId = resolution.noteId;
+      longPressTimer = setTimeout(() => {
+        longPressTimer = null;
+        longPressTriggered = true;
+        scheduleWikilinkPreview(dom, resolvedId, displayText(node) || noteTarget, {
+          meta: previewMetaFor(config.getNotes, resolvedId),
+          heading,
+          immediate: true,
+        });
+      }, 420);
+    };
+
+    const onTouchMove = (event: TouchEvent) => {
+      if (!touchStartPoint || event.touches.length !== 1) {
+        clearLongPress();
+        return;
+      }
+      const moved = Math.hypot(
+        event.touches[0].clientX - touchStartPoint.x,
+        event.touches[0].clientY - touchStartPoint.y,
+      );
+      if (moved > 10) {
+        clearLongPress();
+      }
     };
 
     const onTouchEnd = (event: TouchEvent) => {
+      clearLongPress();
+      if (longPressTriggered) {
+        touchStartPoint = null;
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       if (!touchStartPoint || event.changedTouches.length !== 1) {
         touchStartPoint = null;
         return;
@@ -198,13 +248,13 @@ function createWikilinkView(
 
     const onMouseEnter = (event: MouseEvent) => {
       const target = (node.attrs.target as string) || '';
-      const { noteTarget } = splitWikiLinkTarget(target);
+      const { noteTarget, heading } = splitWikiLinkTarget(target);
       if (!noteTarget) return;
       const resolution = normalizeResolve(resolve, noteTarget);
-      // 歧义链接不预览（无法确定目标）；未解析链接无内容可预览
       if (!resolution.resolved || resolution.ambiguous || !resolution.noteId) return;
       scheduleWikilinkPreview(dom, resolution.noteId, displayText(node) || noteTarget, {
         meta: previewMetaFor(config.getNotes, resolution.noteId),
+        heading,
         immediate: event.metaKey || event.ctrlKey,
       });
     };
@@ -214,7 +264,6 @@ function createWikilinkView(
     };
 
     const onMouseDown = (event: MouseEvent) => {
-      // 避免只读/编辑态下 mousedown 抢焦点导致选区跳动
       if (event.button === 0) event.preventDefault();
     };
 
@@ -225,6 +274,7 @@ function createWikilinkView(
 
     dom.addEventListener('click', onClick);
     dom.addEventListener('touchstart', onTouchStart, { passive: true });
+    dom.addEventListener('touchmove', onTouchMove, { passive: true });
     dom.addEventListener('touchend', onTouchEnd);
     dom.addEventListener('keydown', onKeyDown);
     dom.addEventListener('mouseenter', onMouseEnter);
@@ -249,8 +299,10 @@ function createWikilinkView(
       stopEvent: () => true,
       ignoreMutation: () => true,
       destroy() {
+        clearLongPress();
         dom.removeEventListener('click', onClick);
         dom.removeEventListener('touchstart', onTouchStart);
+        dom.removeEventListener('touchmove', onTouchMove);
         dom.removeEventListener('touchend', onTouchEnd);
         dom.removeEventListener('keydown', onKeyDown);
         dom.removeEventListener('mouseenter', onMouseEnter);
@@ -258,7 +310,6 @@ function createWikilinkView(
         dom.removeEventListener('mousedown', onMouseDown);
         window.removeEventListener('notes:wikilink-index-updated', onIndexUpdated);
         cancelWikilinkPreview(dom);
-        // 只关自己锚定的浮层，别的实例（其它链接/编辑器）的浮层不受影响
         closeWikilinkCandidatePickerFor(dom);
         closeWikilinkCreateConfirmFor(dom);
       },

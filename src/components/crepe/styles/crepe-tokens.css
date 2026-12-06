@@ -31,6 +31,7 @@
 
   /* Brand & semantic accents */
   --crepe-color-primary: hsl(var(--primary));
+  --crepe-color-link-accent: var(--accent-foreground-text, hsl(var(--primary)));
   --crepe-color-on-primary: hsl(var(--primary-foreground));
   --crepe-color-secondary: hsl(var(--secondary));
   --crepe-color-on-secondary: hsl(var(--secondary-foreground));
@@ -127,7 +128,13 @@
   color: var(--notes-ink, hsl(var(--foreground)));
   caret-color: hsl(var(--foreground));
   font-size: var(--notes-body-size, 16px);
-  line-height: var(--notes-body-lh, 1.5);
+  line-height: var(--notes-body-lh, 1.72);
+}
+
+@supports (text-autospace: normal) {
+  .crepe-editor-wrapper .ProseMirror {
+    text-autospace: normal;
+  }
 }
 
 /* Ensure drop target retains usable minimum height (main editor only; never nested LaTeX inline edit) */

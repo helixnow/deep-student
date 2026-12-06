@@ -10,7 +10,7 @@
 
 .ntd-panel {
   position: absolute;
-  z-index: 60;
+  z-index: var(--notes-z-subscreen, 60);
   top: 12px;
   right: 12px;
   max-height: calc(100% - var(--notes-statusbar-height, 0px) - 24px);
@@ -292,13 +292,10 @@
 }
 
 .ntd-empty-glyph {
-  width: 52px;
-  height: 52px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background: hsl(var(--muted) / 45%);
-  color: hsl(var(--muted-foreground) / 75%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: hsl(var(--muted-foreground) / 68%);
 }
 
 .ntd-message button {

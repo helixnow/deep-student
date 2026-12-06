@@ -27,6 +27,9 @@ export interface WikiLink {
 export interface WikiLinkNoteReference {
   id: string;
   title: string;
+  path?: string;
+  aliases?: readonly string[] | string;
+  metadata?: Record<string, unknown>;
 }
 
 export interface WikiLinkNoteContent extends WikiLinkNoteReference {
@@ -38,7 +41,7 @@ export type WikiLinkNoteContentMap =
   | ReadonlyMap<string, Omit<WikiLinkNoteContent, 'id'>>
   | Readonly<Record<string, Omit<WikiLinkNoteContent, 'id'>>>;
 
-export type WikiLinkMatchKind = 'id' | 'title' | null;
+export type WikiLinkMatchKind = 'id' | 'title' | 'path' | 'alias' | null;
 
 export interface WikiLinkTargetResolution {
   target: string;
@@ -340,6 +343,148 @@ export function normalizeWikiLinkTitle(title: string): string {
   return title.trim().toLocaleLowerCase();
 }
 
+function stripMarkdownExt(value: string): string {
+  return value.replace(/\.(?:md|markdown)$/i, '').trim();
+}
+
+function normalizeSlashes(value: string): string {
+  return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
+}
+
+function resolveEntryFolder(note: WikiLinkNoteReference): string {
+  if (!note.path) return '';
+  const normalized = normalizeSlashes(note.path);
+  if (!normalized) return '';
+  const slashIdx = normalized.lastIndexOf('/');
+  const lastSeg = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
+  const isFileSeg =
+    lastSeg === note.id ||
+    /\.(?:md|markdown)$/i.test(lastSeg) ||
+    normalizeWikiLinkTitle(stripMarkdownExt(lastSeg)) === normalizeWikiLinkTitle(note.title);
+  if (isFileSeg) {
+    return slashIdx > 0 ? normalized.slice(0, slashIdx) : '';
+  }
+  return normalized;
+}
+
+/**
+ * Parses aliases from a comma/semicolon-separated string, a JSON array string,
+ * or an array of strings. Preserves order while deduplicating case-insensitively.
+ */
+export function parseNoteAliases(raw: unknown): string[] {
+  let items: unknown[] = [];
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          items = parsed;
+        } else {
+          items = trimmed.split(/[,;，；\r\n]+/);
+        }
+      } catch {
+        items = trimmed.split(/[,;，；\r\n]+/);
+      }
+    } else {
+      items = trimmed.split(/[,;，；\r\n]+/);
+    }
+  } else {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of items) {
+    if (typeof item !== 'string' && typeof item !== 'number') continue;
+    const value = String(item).trim();
+    if (!value) continue;
+    const key = normalizeWikiLinkTitle(value);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push(value);
+  }
+  return result;
+}
+
+/** Extracts normalized display aliases from `note.aliases` or `note.metadata?.props?.aliases`. */
+export function extractNoteAliases(note: Partial<WikiLinkNoteReference> | null | undefined): string[] {
+  if (!note) return [];
+  if (note.aliases !== undefined) {
+    return parseNoteAliases(note.aliases);
+  }
+  const metadata = note.metadata;
+  if (!metadata || typeof metadata !== 'object') return [];
+  const props = metadata.props as Record<string, unknown> | undefined;
+  return parseNoteAliases(props?.aliases ?? metadata.aliases);
+}
+
+interface PrecomputedNoteSearchMeta {
+  rawTitle: string;
+  lowerTitle: string;
+  rawAliasesRef: unknown;
+  lowerAliases: readonly string[];
+}
+
+const noteSearchMetaCache = new WeakMap<object, PrecomputedNoteSearchMeta>();
+const noteTitleCountsCache = new WeakMap<readonly object[], ReadonlyMap<string, number>>();
+
+function rawAliasToken(note: Partial<WikiLinkNoteReference>): unknown {
+  if (note.aliases !== undefined) return note.aliases;
+  const props = note.metadata?.props as Record<string, unknown> | undefined;
+  return props?.aliases ?? note.metadata?.aliases;
+}
+
+export function primeNoteSearchMeta(note: Partial<WikiLinkNoteReference> & { title: string }): PrecomputedNoteSearchMeta {
+  const rawTitle = typeof note.title === 'string' ? note.title : '';
+  const aliasToken = rawAliasToken(note);
+  const existing = noteSearchMetaCache.get(note);
+  if (existing && existing.rawTitle === rawTitle && existing.rawAliasesRef === aliasToken) {
+    return existing;
+  }
+  const computed: PrecomputedNoteSearchMeta = {
+    rawTitle,
+    lowerTitle: normalizeWikiLinkTitle(rawTitle),
+    rawAliasesRef: aliasToken,
+    lowerAliases: extractNoteAliases(note).map((alias) => normalizeWikiLinkTitle(alias)),
+  };
+  noteSearchMetaCache.set(note, computed);
+  return computed;
+}
+
+export function getNoteLowerTitle(note: { title: string }): string {
+  return primeNoteSearchMeta(note).lowerTitle;
+}
+
+export function getNoteLowerAliases(note: Partial<WikiLinkNoteReference> & { title: string }): readonly string[] {
+  return primeNoteSearchMeta(note).lowerAliases;
+}
+
+export function setPrecomputedTitleCounts(
+  notes: readonly object[],
+  counts: ReadonlyMap<string, number>,
+): void {
+  noteTitleCountsCache.set(notes, counts);
+}
+
+export function getPrecomputedTitleCounts(
+  notes: readonly { title: string }[],
+): ReadonlyMap<string, number> {
+  const cached = noteTitleCountsCache.get(notes);
+  if (cached) return cached;
+  const counts = new Map<string, number>();
+  for (const note of notes) {
+    if (typeof note?.title !== 'string') continue;
+    const key = getNoteLowerTitle(note);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  noteTitleCountsCache.set(notes, counts);
+  return counts;
+}
+
 /** 常见 CJK 标点 → ASCII 等价（NFKC 覆盖不到的部分），锚点比较用。 */
 const HEADING_PUNCTUATION_MAP: Readonly<Record<string, string>> = {
   '，': ',',
@@ -386,9 +531,8 @@ export function wikiLinkHeadingsEqual(left: string, right: string): boolean {
 }
 
 /**
- * Builds a reusable resolver. IDs are matched before titles (exact match, so
- * autocomplete-written IDs always win), then titles are matched after
- * trimming and case folding both the user-provided target and stored title.
+ * Builds a reusable resolver with strict priority:
+ * `id` > exact `title` > `path`-qualified title (`[[Folder/Title]]`) > `alias`.
  */
 export function createWikiLinkIndex(notes: Iterable<WikiLinkNoteReference>): WikiLinkIndex {
   const notesById = new Map<string, WikiLinkNoteReference>();
@@ -397,15 +541,87 @@ export function createWikiLinkIndex(notes: Iterable<WikiLinkNoteReference>): Wik
     notesById.set(note.id, note);
   }
 
+  const sortedIds = Array.from(notesById.keys()).sort(compareIds);
   const titleToIds = new Map<string, string[]>();
-  for (const id of Array.from(notesById.keys()).sort(compareIds)) {
-    const title = notesById.get(id)?.title;
-    const titleKey = title ? normalizeWikiLinkTitle(title) : '';
-    if (!titleKey) continue;
-    const ids = titleToIds.get(titleKey) ?? [];
-    ids.push(id);
-    titleToIds.set(titleKey, ids);
+  const aliasToIds = new Map<string, string[]>();
+  const exactPathToIds = new Map<string, string[]>();
+  const leafToPathEntries = new Map<string, Array<{ id: string; folderLower: string }>>();
+
+  const pushUnique = (map: Map<string, string[]>, key: string, id: string) => {
+    if (!key) return;
+    const list = map.get(key);
+    if (!list) {
+      map.set(key, [id]);
+      return;
+    }
+    if (list[list.length - 1] !== id && !list.includes(id)) {
+      list.push(id);
+    }
+  };
+
+  const pushLeafEntry = (leafKey: string, entry: { id: string; folderLower: string }) => {
+    if (!leafKey) return;
+    const list = leafToPathEntries.get(leafKey);
+    if (!list) {
+      leafToPathEntries.set(leafKey, [entry]);
+      return;
+    }
+    if (!list.some((item) => item.id === entry.id)) {
+      list.push(entry);
+    }
+  };
+
+  for (const id of sortedIds) {
+    const note = notesById.get(id)!;
+    const meta = primeNoteSearchMeta(note);
+    if (meta.lowerTitle) {
+      pushUnique(titleToIds, meta.lowerTitle, id);
+    }
+    for (const lowerAlias of meta.lowerAliases) {
+      pushUnique(aliasToIds, lowerAlias, id);
+    }
+    if (note.path) {
+      const normPath = normalizeSlashes(note.path).toLocaleLowerCase();
+      if (normPath) {
+        pushUnique(exactPathToIds, normPath, id);
+      }
+    }
+    const folderLower = resolveEntryFolder(note).toLocaleLowerCase();
+    const entry = { id, folderLower };
+    pushLeafEntry(meta.lowerTitle, entry);
+    const strippedTitleLower = normalizeWikiLinkTitle(stripMarkdownExt(note.title));
+    if (strippedTitleLower && strippedTitleLower !== meta.lowerTitle) {
+      pushLeafEntry(strippedTitleLower, entry);
+    }
+    pushLeafEntry(id.toLocaleLowerCase(), entry);
   }
+
+  const resolvePathQualified = (rawTarget: string): string[] => {
+    if (!rawTarget.includes('/') && !rawTarget.includes('\\')) return [];
+    const strippedTarget = stripMarkdownExt(rawTarget);
+    const cleanPath = normalizeSlashes(strippedTarget || rawTarget);
+    if (!cleanPath) return [];
+    const exactMatches = exactPathToIds.get(cleanPath.toLocaleLowerCase());
+    if (exactMatches && exactMatches.length > 0) {
+      return exactMatches;
+    }
+    const slashIdx = cleanPath.lastIndexOf('/');
+    const targetFolder = slashIdx > 0 ? cleanPath.slice(0, slashIdx).toLocaleLowerCase() : '';
+    const leaf = (slashIdx >= 0 ? cleanPath.slice(slashIdx + 1) : cleanPath).trim();
+    if (!leaf) return [];
+    const requireRoot = slashIdx < 0 && /^[\\/]/.test(rawTarget);
+    const candidates = leafToPathEntries.get(normalizeWikiLinkTitle(leaf)) ?? [];
+    const matchedIds: string[] = [];
+    for (const item of candidates) {
+      const folderOk = requireRoot
+        ? item.folderLower === ''
+        : !targetFolder || item.folderLower === targetFolder || item.folderLower.endsWith(`/${targetFolder}`);
+      if (folderOk) {
+        matchedIds.push(item.id);
+      }
+    }
+    return matchedIds;
+  };
 
   return {
     resolve(target: string): WikiLinkTargetResolution {
@@ -430,13 +646,46 @@ export function createWikiLinkIndex(notes: Iterable<WikiLinkNoteReference>): Wik
         };
       }
 
-      const candidateIds = titleToIds.get(normalizeWikiLinkTitle(normalizedTarget)) ?? [];
+      const targetKey = normalizeWikiLinkTitle(normalizedTarget);
+      const titleCandidates = titleToIds.get(targetKey);
+      if (titleCandidates && titleCandidates.length > 0) {
+        return {
+          target: normalizedTarget,
+          noteId: titleCandidates[0]!,
+          matchedBy: 'title',
+          ambiguous: titleCandidates.length > 1,
+          candidateIds: titleCandidates.slice(),
+        };
+      }
+
+      const pathCandidates = resolvePathQualified(normalizedTarget);
+      if (pathCandidates.length > 0) {
+        return {
+          target: normalizedTarget,
+          noteId: pathCandidates[0]!,
+          matchedBy: 'path',
+          ambiguous: pathCandidates.length > 1,
+          candidateIds: pathCandidates.slice(),
+        };
+      }
+
+      const aliasCandidates = aliasToIds.get(targetKey);
+      if (aliasCandidates && aliasCandidates.length > 0) {
+        return {
+          target: normalizedTarget,
+          noteId: aliasCandidates[0]!,
+          matchedBy: 'alias',
+          ambiguous: aliasCandidates.length > 1,
+          candidateIds: aliasCandidates.slice(),
+        };
+      }
+
       return {
         target: normalizedTarget,
-        noteId: candidateIds[0] ?? null,
-        matchedBy: candidateIds.length > 0 ? 'title' : null,
-        ambiguous: candidateIds.length > 1,
-        candidateIds: candidateIds.slice(),
+        noteId: null,
+        matchedBy: null,
+        ambiguous: false,
+        candidateIds: [],
       };
     },
   };
@@ -469,7 +718,14 @@ function noteContentsFromMap(noteContents: WikiLinkNoteContentMap): WikiLinkNote
         && typeof value.content === 'string'
       );
     })
-    .map(([id, value]) => ({ id, title: value.title, content: value.content }))
+    .map(([id, value]) => ({
+      id,
+      title: value.title,
+      content: value.content,
+      ...(value.path ? { path: value.path } : {}),
+      ...(value.aliases !== undefined ? { aliases: value.aliases } : {}),
+      ...(value.metadata ? { metadata: value.metadata } : {}),
+    }))
     .sort((left, right) => compareIds(left.id, right.id));
 }
 

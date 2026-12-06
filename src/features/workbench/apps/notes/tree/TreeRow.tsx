@@ -62,7 +62,7 @@ export interface TreeRowProps {
   onContextMenu: (item: NotesWorkspaceTreeItem, event: NotesWorkspaceTreeContextMenuEvent) => void;
 }
 
-export function TreeRow({
+export const TreeRow = React.memo(function TreeRow({
   item,
   depth,
   expanded,
@@ -152,7 +152,9 @@ export function TreeRow({
   const handleContextMenu = (event: React.MouseEvent) => {
     event.preventDefault();
     event.stopPropagation();
-    onSelect(item.id);
+    if (!selected) {
+      onSelect(item.id);
+    }
     onContextMenu(item, event);
   };
 
@@ -168,7 +170,9 @@ export function TreeRow({
     if (!touch) return;
     touchStartPos.current = { x: touch.clientX, y: touch.clientY };
     longPressTimer.current = setTimeout(() => {
-      onSelect(item.id);
+      if (!selected) {
+        onSelect(item.id);
+      }
       onContextMenu(item, {
         clientX: touch.clientX,
         clientY: touch.clientY,
@@ -354,4 +358,4 @@ export function TreeRow({
       ) : null}
     </div>
   );
-}
+});

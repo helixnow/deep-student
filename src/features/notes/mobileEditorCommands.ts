@@ -5,20 +5,45 @@
 
 import i18next from 'i18next';
 import { editorViewCtx } from '@milkdown/kit/core';
+import { Fragment } from '@milkdown/prose/model';
+import { NodeSelection, TextSelection } from '@milkdown/prose/state';
+import {
+  addColumnAfter,
+  addRowAfter,
+  deleteColumn,
+  deleteRow,
+  isInTable,
+} from '@milkdown/prose/tables';
 import type { EditorView } from '@milkdown/prose/view';
 
 import type { CrepeEditorApi } from '@/components/crepe';
 import { openCrepeBlockCommandMenu } from '@/components/crepe/blockCommandMenu';
 import type { CrepeBlockTurnInto } from '@/components/crepe/blockMenuCommands';
-import { executeCrepeCommand, canExecuteCrepeCommand, canEditCrepeView, type CrepeCommandId, type CrepeCommandRequest } from '@/components/crepe/commandRegistry';
+import { resolveBlockSelection } from '@/components/crepe/blockTarget';
+import {
+  executeCrepeCommand,
+  canExecuteCrepeCommand,
+  canEditCrepeView,
+  type CrepeCommandId,
+  type CrepeCommandRequest,
+} from '@/components/crepe/commandRegistry';
 import {
   createImageUploader,
   validateImageFile,
   pickImageWithTauriDialog,
 } from '@/components/crepe/features/imageUpload';
+import {
+  isSelectionClozed,
+  isSelectionHighlighted,
+  toggleClozeSelection,
+  toggleHighlightSelection,
+} from '@/components/crepe/plugins/highlight';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { generateCardsFromNote } from './generateCardsFromNote';
-import type { MobileEditorToolbarCommands } from './components/MobileEditorToolbar';
+import type {
+  MobileEditorToolbarCommands,
+  MobileEditorToolbarSelectionActions,
+} from './components/MobileEditorToolbar';
 
 type ViewAction = (view: EditorView) => void;
 
@@ -45,9 +70,22 @@ function withEditorView(editor: CrepeEditorApi | null | undefined, action: ViewA
   }
 }
 
-export function runEditorCommand(editor: CrepeEditorApi | null | undefined, id: CrepeCommandId, request?: CrepeCommandRequest): void {
-  if (editor?.executeCommand) { void editor.executeCommand(id, request).catch(error => showGlobalNotification('error', String(error))); return; }
-  withEditorView(editor, view => { void executeCrepeCommand(view, id, request).catch(error => showGlobalNotification('error', String(error))); });
+export function runEditorCommand(
+  editor: CrepeEditorApi | null | undefined,
+  id: CrepeCommandId,
+  request?: CrepeCommandRequest,
+): void {
+  if (editor?.executeCommand) {
+    void editor.executeCommand(id, request).catch((error) =>
+      showGlobalNotification('error', String(error)),
+    );
+    return;
+  }
+  withEditorView(editor, (view) => {
+    void executeCrepeCommand(view, id, request).catch((error) =>
+      showGlobalNotification('error', String(error)),
+    );
+  });
 }
 
 /** 列表缩进经统一 canExecute/schema 门禁。 */
@@ -70,11 +108,203 @@ export function redoEditor(editor: CrepeEditorApi | null | undefined): void {
 
 /** Opening/cancelling is UI-only: no document transaction or undo entry. */
 export function openSlashMenu(editor: CrepeEditorApi | null | undefined): void {
-  withEditorView(editor, (view) => { openCrepeBlockCommandMenu(view); });
+  withEditorView(editor, (view) => {
+    openCrepeBlockCommandMenu(view);
+  });
 }
 
 function turnCurrentBlockInto(editor: CrepeEditorApi | null | undefined, kind: CrepeBlockTurnInto): void {
   runEditorCommand(editor, kind, { toggle: true });
+}
+
+/**
+ * 一键插入 `[[]]` 并将光标置于双括号中间，立即唤醒双链补全浮层；
+ * 若当前已有单行文本选区，则包裹该文本并将光标置于闭合 `]]` 前以便确认候选。
+ */
+export function insertWikilinkBracketPair(editor: CrepeEditorApi | null | undefined): boolean {
+  let applied = false;
+  withEditorView(editor, (view) => {
+    if (!canEditCrepeView(view)) return;
+    const { state } = view;
+    const { from, to, empty } = state.selection;
+    const rawSelected = empty ? '' : state.doc.textBetween(from, to, ' ', '');
+    const inner = rawSelected.includes('\n') ? '' : rawSelected;
+    const inserted = `[[${inner}]]`;
+    const tr = state.tr.insertText(inserted, from, to);
+    const cursorPos = Math.min(tr.doc.content.size, from + 2 + inner.length);
+    tr.setSelection(TextSelection.create(tr.doc, cursorPos));
+    view.dispatch(tr.scrollIntoView());
+    view.focus();
+    applied = true;
+  });
+  return applied;
+}
+
+/** 收起软键盘：主动释放编辑器与当前焦点元素。 */
+export function dismissEditorKeyboard(editor: CrepeEditorApi | null | undefined): void {
+  withEditorView(editor, (view) => {
+    if (view.dom instanceof HTMLElement) {
+      view.dom.blur();
+    }
+  });
+  if (typeof document !== 'undefined') {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== document.body) {
+      active.blur();
+    }
+  }
+}
+
+function prepareMoveBlockTransaction(view: EditorView, direction: -1 | 1) {
+  if (!canEditCrepeView(view)) return null;
+  const target = resolveBlockSelection(view);
+  if (!target) return null;
+  const { doc, selection } = view.state;
+  const parent = target.parentPos < 0 ? doc : doc.nodeAt(target.parentPos);
+  if (!parent) return null;
+
+  let replaceFrom = target.pos;
+  let replaceTo = target.to;
+  let newBlockStart = target.pos;
+  let replacement: Fragment;
+
+  if (direction === -1) {
+    if (target.fromIndex <= 0) return null;
+    const prevNode = parent.child(target.fromIndex - 1);
+    replaceFrom = target.pos - prevNode.nodeSize;
+    replaceTo = target.to;
+    newBlockStart = replaceFrom;
+    replacement = Fragment.from([...target.nodes, prevNode]);
+  } else {
+    if (target.toIndex >= parent.childCount) return null;
+    const nextNode = parent.child(target.toIndex);
+    replaceFrom = target.pos;
+    replaceTo = target.to + nextNode.nodeSize;
+    newBlockStart = target.pos + nextNode.nodeSize;
+    replacement = Fragment.from([nextNode, ...target.nodes]);
+  }
+
+  try {
+    const tr = view.state.tr.replaceWith(replaceFrom, replaceTo, replacement);
+    const blockSpan = Math.max(1, target.to - target.pos);
+    if (selection instanceof NodeSelection) {
+      tr.setSelection(NodeSelection.create(tr.doc, newBlockStart));
+    } else {
+      const relAnchor = Math.max(1, Math.min(blockSpan - 1, selection.anchor - target.pos));
+      const relHead = Math.max(1, Math.min(blockSpan - 1, selection.head - target.pos));
+      const maxPos = tr.doc.content.size;
+      tr.setSelection(
+        TextSelection.create(
+          tr.doc,
+          Math.min(maxPos, newBlockStart + relAnchor),
+          Math.min(maxPos, newBlockStart + relHead),
+        ),
+      );
+    }
+    tr.doc.check();
+    return tr;
+  } catch {
+    return null;
+  }
+}
+
+export function canMoveBlockInView(view: EditorView, direction: -1 | 1): boolean {
+  return Boolean(prepareMoveBlockTransaction(view, direction));
+}
+
+export function moveEditorBlock(
+  editor: CrepeEditorApi | null | undefined,
+  direction: -1 | 1,
+): boolean {
+  let moved = false;
+  withEditorView(editor, (view) => {
+    const tr = prepareMoveBlockTransaction(view, direction);
+    if (!tr) return;
+    view.dispatch(tr.scrollIntoView());
+    view.focus();
+    moved = true;
+  });
+  return moved;
+}
+
+async function uploadAndInsertPickedFile(
+  editor: CrepeEditorApi,
+  file: File | null,
+  noteId: string | undefined,
+  selection: ReturnType<NonNullable<CrepeEditorApi['captureSelection']>> | null,
+  instance: ReturnType<CrepeEditorApi['getCrepe']>,
+): Promise<void> {
+  if (!file) return;
+  try {
+    await validateImageFile(file);
+  } catch {
+    showGlobalNotification(
+      'error',
+      i18next.t('notes:editor.image_upload.invalid_image', {
+        defaultValue: '无法读取该图片，文件可能已损坏或格式不受支持',
+      }),
+    );
+    return;
+  }
+  const url = await createImageUploader(noteId)(file);
+  if (!url) return;
+  if (editor.getCrepe() !== instance || !instance || editor.isReadonly()) return;
+  editor.restoreSelection?.(selection);
+  editor.insertImage(url, file.name);
+  editor.focus();
+}
+
+/**
+ * 通过隐藏的 `<input type="file" accept="image/*" capture="environment">` 直调后置相机拍照。
+ */
+export function pickCameraImageFromInput(): Promise<File | null> {
+  if (typeof document === 'undefined') return Promise.resolve(null);
+  return new Promise<File | null>((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.setAttribute('capture', 'environment');
+    input.style.display = 'none';
+    document.body.appendChild(input);
+
+    let settled = false;
+    const finish = (file: File | null) => {
+      if (settled) return;
+      settled = true;
+      input.removeEventListener('change', handleChange);
+      input.removeEventListener('cancel', handleCancel);
+      input.remove();
+      resolve(file);
+    };
+    const handleChange = () => finish(input.files?.[0] ?? null);
+    const handleCancel = () => finish(null);
+
+    input.addEventListener('change', handleChange, { once: true });
+    input.addEventListener('cancel', handleCancel, { once: true });
+    input.click();
+  });
+}
+
+export async function insertCameraImageFromDevice(
+  editor: CrepeEditorApi | null | undefined,
+  noteId: string | undefined,
+): Promise<void> {
+  if (!editor || editor.isReadonly?.()) return;
+  const instance = editor.getCrepe();
+  const selection = editor.captureSelection?.() ?? null;
+  try {
+    const file = await pickCameraImageFromInput();
+    await uploadAndInsertPickedFile(editor, file, noteId, selection, instance);
+  } catch (error) {
+    console.error('[mobileEditorCommands] insertCameraImageFromDevice failed:', error);
+    showGlobalNotification(
+      'error',
+      i18next.t('notes:editor.image_upload.save_failed', {
+        error: error instanceof Error ? error.message : String(error),
+        defaultValue: '图片保存失败',
+      }),
+    );
+  }
 }
 
 /**
@@ -88,30 +318,16 @@ export async function insertImageFromDevice(
   noteId: string | undefined,
 ): Promise<void> {
   if (!editor) return;
-  if (editor.insertImageFromDevice) { editor.insertImageFromDevice(); return; }
+  if (editor.insertImageFromDevice) {
+    editor.insertImageFromDevice();
+    return;
+  }
   if (editor.isReadonly()) return;
   const instance = editor.getCrepe();
   const selection = editor.captureSelection?.() ?? null;
   try {
     const file = await pickImageWithTauriDialog();
-    if (!file) return; // 用户取消
-    try {
-      await validateImageFile(file);
-    } catch {
-      showGlobalNotification(
-        'error',
-        i18next.t('notes:editor.image_upload.invalid_image', {
-          defaultValue: '无法读取该图片，文件可能已损坏或格式不受支持',
-        }),
-      );
-      return;
-    }
-    const url = await createImageUploader(noteId)(file);
-    if (!url) return; // 上传失败：uploader 已 toast
-    if (editor.getCrepe() !== instance || !instance || editor.isReadonly()) return;
-    editor.restoreSelection?.(selection);
-    editor.insertImage(url, file.name);
-    editor.focus();
+    await uploadAndInsertPickedFile(editor, file, noteId, selection, instance);
   } catch (error) {
     console.error('[mobileEditorCommands] insertImageFromDevice failed:', error);
     showGlobalNotification(
@@ -161,17 +377,13 @@ export function generateCardsFromEditor(
 
 /**
  * 宿主侧扩展（不依赖编辑器实例的命令）。
- * - openFind：打开编辑器内查找替换面板（NotesCrepeEditor 传 setIsFindReplaceOpen(true)）；
- * - noteId：图片上传归档到该笔记的资产目录（P0-4；缺省时 uploader 回退 blob URL）。
- * - noteTitle：制卡时作为牌组名；缺省时 generateCardsFromNote 回退到通用牌组。
- * - enableGenerateCards：笔记宿主显式开启制卡入口；其他宿主（复用工具条但内容不是
- *   笔记正文）不传，底栏就不会多出一个「生成卡片」按钮。
  */
 export interface MobileEditorCommandExtras {
   openFind?: () => void;
   noteId?: string;
   noteTitle?: string;
   enableGenerateCards?: boolean;
+  selectionActions?: MobileEditorToolbarSelectionActions;
 }
 
 export function buildMobileEditorCommands(
@@ -180,34 +392,149 @@ export function buildMobileEditorCommands(
 ): MobileEditorToolbarCommands {
   return {
     subscribeState: editor?.subscribeCommandState,
+    hasSelection: () => {
+      let nonEmpty = false;
+      withEditorView(editor, (view) => {
+        const { selection, doc } = view.state;
+        if (selection.empty || selection instanceof NodeSelection) return;
+        nonEmpty = doc.textBetween(selection.from, selection.to, ' ', '').trim().length > 0;
+      });
+      return nonEmpty;
+    },
+    isInTable: () => {
+      let inside = false;
+      withEditorView(editor, (view) => {
+        inside = canEditCrepeView(view) && isInTable(view.state);
+      });
+      return inside;
+    },
+    isActionActive: (action) => {
+      let active = false;
+      withEditorView(editor, (view) => {
+        if (action === 'highlight') active = isSelectionHighlighted(view.state);
+        else if (action === 'cloze') active = isSelectionClozed(view.state);
+      });
+      return active;
+    },
     canExecute: (action) => {
-      const ids: Record<string, CrepeCommandId> = { bold: 'bold', italic: 'italic', strikethrough: 'strikethrough', code: 'inline-code',
-        h1: 'heading-1', h2: 'heading-2', h3: 'heading-3', bullet: 'bullet-list', task: 'task-list', ordered: 'ordered-list',
-        codeblock: 'code-block', 'inline-math': 'inline-math', math: 'math', columns: 'insert-columns', cornell: 'insert-cornell',
-        convertColumns: 'convert-columns', convertCornell: 'convert-cornell', convertCornellTemplate: 'convert-cornell-template',
-        unwrapColumns: 'unwrap-columns' };
-      if (action === 'generateCards' || action === 'find') return Boolean(editor);
-      if (action === 'slash' || action === 'blockActions') {
-        let enabled = false; withEditorView(editor, view => { enabled = canEditCrepeView(view); }); return enabled;
+      const ids: Record<string, CrepeCommandId> = {
+        bold: 'bold',
+        italic: 'italic',
+        strikethrough: 'strikethrough',
+        code: 'inline-code',
+        h1: 'heading-1',
+        h2: 'heading-2',
+        h3: 'heading-3',
+        bullet: 'bullet-list',
+        task: 'task-list',
+        'insert-task': 'task-list',
+        ordered: 'ordered-list',
+        codeblock: 'code-block',
+        'inline-math': 'inline-math',
+        math: 'math',
+        columns: 'insert-columns',
+        cornell: 'insert-cornell',
+        convertColumns: 'convert-columns',
+        convertCornell: 'convert-cornell',
+        convertCornellTemplate: 'convert-cornell-template',
+        unwrapColumns: 'unwrap-columns',
+      };
+      if (action === 'generateCards' || action === 'find' || action === 'dismiss-keyboard') {
+        return Boolean(editor);
       }
-      const id = ids[action] ?? action as CrepeCommandId;
+      if (
+        action === 'slash' ||
+        action === 'blockActions' ||
+        action === 'wikilink' ||
+        action === 'camera' ||
+        action === 'highlight' ||
+        action === 'cloze' ||
+        action === 'ask-ai' ||
+        action === 'quote-to-chat' ||
+        action === 'excerpt-to-mindmap'
+      ) {
+        let enabled = false;
+        withEditorView(editor, (view) => {
+          enabled =
+            action === 'ask-ai' || action === 'quote-to-chat' || action === 'excerpt-to-mindmap'
+              ? Boolean(view && !view.isDestroyed)
+              : canEditCrepeView(view);
+        });
+        return enabled;
+      }
+      if (action === 'move-block-up' || action === 'move-block-down') {
+        let enabled = false;
+        withEditorView(editor, (view) => {
+          enabled = canMoveBlockInView(view, action === 'move-block-up' ? -1 : 1);
+        });
+        return enabled;
+      }
+      if (
+        action === 'table-add-row' ||
+        action === 'table-add-col' ||
+        action === 'table-del-row' ||
+        action === 'table-del-col'
+      ) {
+        let enabled = false;
+        withEditorView(editor, (view) => {
+          if (!canEditCrepeView(view) || !isInTable(view.state)) return;
+          if (action === 'table-add-row') enabled = addRowAfter(view.state);
+          else if (action === 'table-add-col') enabled = addColumnAfter(view.state);
+          else if (action === 'table-del-row') enabled = deleteRow(view.state);
+          else if (action === 'table-del-col') enabled = deleteColumn(view.state);
+        });
+        return enabled;
+      }
+      const id = ids[action] ?? (action as CrepeCommandId);
       if (editor?.canExecuteCommand) return editor.canExecuteCommand(id, { toggle: true });
-      let enabled = false; withEditorView(editor, view => { enabled = canExecuteCrepeCommand(view, id, { toggle: true }); }); return enabled;
+      let enabled = false;
+      withEditorView(editor, (view) => {
+        enabled = canExecuteCrepeCommand(view, id, { toggle: true });
+      });
+      return enabled;
     },
     toggleBold: () => editor?.toggleBold(),
     toggleItalic: () => editor?.toggleItalic(),
     toggleStrikethrough: () => editor?.toggleStrikethrough(),
     toggleInlineCode: () => runEditorCommand(editor, 'inline-code'),
+    toggleHighlight: () => {
+      withEditorView(editor, (view) => {
+        if (!canEditCrepeView(view)) return;
+        toggleHighlightSelection(view);
+        view.focus();
+      });
+    },
+    toggleCloze: () => {
+      withEditorView(editor, (view) => {
+        if (!canEditCrepeView(view)) return;
+        toggleClozeSelection(view);
+        view.focus();
+      });
+    },
+    insertWikilink: () => {
+      insertWikilinkBracketPair(editor);
+    },
     insertHeading: (level) => turnCurrentBlockInto(editor, `heading-${level}`),
     toggleBulletList: () => turnCurrentBlockInto(editor, 'bullet-list'),
     toggleTaskList: () => turnCurrentBlockInto(editor, 'task-list'),
     indent: () => indentEditor(editor),
     outdent: () => outdentEditor(editor),
-    insertImage: () => { void insertImageFromDevice(editor, extras?.noteId); },
+    moveBlockUp: () => {
+      moveEditorBlock(editor, -1);
+    },
+    moveBlockDown: () => {
+      moveEditorBlock(editor, 1);
+    },
+    insertImage: () => {
+      void insertImageFromDevice(editor, extras?.noteId);
+    },
+    insertCameraImage: () => {
+      void insertCameraImageFromDevice(editor, extras?.noteId);
+    },
     openSlash: () => openSlashMenu(editor),
     undo: () => undoEditor(editor),
     redo: () => redoEditor(editor),
-    // 内联块插入条命令（MobileEditorToolbar 侧为可选，注入后按钮才渲染）
+    dismissKeyboard: () => dismissEditorKeyboard(editor),
     toggleOrderedList: () => turnCurrentBlockInto(editor, 'ordered-list'),
     toggleBlockquote: () => turnCurrentBlockInto(editor, 'quote'),
     insertLink: () => editor?.insertLink(),
@@ -215,10 +542,36 @@ export function buildMobileEditorCommands(
     insertInlineMath: () => runEditorCommand(editor, 'inline-math'),
     insertMath: () => runEditorCommand(editor, 'math'),
     insertTable: () => editor?.insertTable(),
-    // 📱 触屏无 hover 块句柄：当前块操作菜单入口（Turn into / 复制 / 删除等）
+    addTableRow: () => {
+      withEditorView(editor, (view) => {
+        if (!canEditCrepeView(view)) return;
+        if (addRowAfter(view.state, view.dispatch)) view.focus();
+      });
+    },
+    addTableColumn: () => {
+      withEditorView(editor, (view) => {
+        if (!canEditCrepeView(view)) return;
+        if (addColumnAfter(view.state, view.dispatch)) view.focus();
+      });
+    },
+    deleteTableRow: () => {
+      withEditorView(editor, (view) => {
+        if (!canEditCrepeView(view)) return;
+        if (deleteRow(view.state, view.dispatch)) view.focus();
+      });
+    },
+    deleteTableColumn: () => {
+      withEditorView(editor, (view) => {
+        if (!canEditCrepeView(view)) return;
+        if (deleteColumn(view.state, view.dispatch)) view.focus();
+      });
+    },
+    // 触屏无 hover 块句柄：当前块操作菜单入口（Turn into / 复制 / 删除等）
     openBlockActions: () => {
       if (editor?.executeCommand && editor.openBlockMenuAtSelection) editor.openBlockMenuAtSelection();
-      else withEditorView(editor, (view) => { openCrepeBlockCommandMenu(view, true); });
+      else withEditorView(editor, (view) => {
+        openCrepeBlockCommandMenu(view, true);
+      });
     },
     insertColumns: () => runEditorCommand(editor, 'insert-columns'),
     insertCornell: () => runEditorCommand(editor, 'insert-cornell'),
@@ -226,14 +579,12 @@ export function buildMobileEditorCommands(
     convertCornell: () => runEditorCommand(editor, 'convert-cornell'),
     convertCornellTemplate: () => runEditorCommand(editor, 'convert-cornell-template'),
     unwrapColumns: () => runEditorCommand(editor, 'unwrap-columns'),
-    // 生成卡片：走与桌面工具栏同一个共享制卡入口，不新起链路；
-    // 仅笔记宿主显式开启（enableGenerateCards）后暴露，未开启时按钮不渲染
+    ...(extras?.selectionActions ? { selectionActions: extras.selectionActions } : {}),
     ...(extras?.enableGenerateCards
       ? {
           generateCards: () => generateCardsFromEditor(editor, extras.noteTitle),
         }
       : {}),
-    // 查找入口：仅宿主接线后暴露，保持未接线宿主的按钮隐藏行为
     ...(extras?.openFind ? { openFind: extras.openFind } : {}),
   };
 }

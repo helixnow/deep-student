@@ -1,3 +1,5 @@
+/* stylelint-disable selector-class-pattern */
+
 /**
  * A6：图片 lightbox + 破图占位（CrepeEditor / imageLightbox 插件共用）
  *
@@ -24,14 +26,15 @@
   background:
     linear-gradient(
       135deg,
-      hsl(var(--muted) / 0.55) 0%,
-      hsl(var(--muted) / 0.25) 100%
+      hsl(var(--muted) / 55%) 0%,
+      hsl(var(--muted) / 25%) 100%
     );
   border: 1px dashed hsl(var(--border));
   border-radius: 6px;
   color: hsl(var(--muted-foreground));
   font-size: 12px;
   opacity: 0.85;
+
   /* 隐藏破碎图标，用背景占位 */
   content: '';
 }
@@ -44,6 +47,7 @@
   from {
     opacity: 0;
   }
+
   to {
     opacity: 1;
   }
@@ -54,6 +58,7 @@
     opacity: 0;
     transform: scale(0.96);
   }
+
   to {
     opacity: 1;
     transform: scale(1);
@@ -64,6 +69,7 @@
   from {
     opacity: 1;
   }
+
   to {
     opacity: 0;
   }
@@ -74,6 +80,7 @@
     opacity: 1;
     transform: scale(1);
   }
+
   to {
     opacity: 0;
     transform: scale(0.96);

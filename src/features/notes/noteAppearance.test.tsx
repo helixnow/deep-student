@@ -84,7 +84,7 @@ describe('note appearance persistence', () => {
 
 describe('document appearance entry', () => {
   it('keeps the header affordance icon-only and persists the chosen icon', async () => {
-    const view = render(<div className="notes-crepe-shell"><NotesEditorHeader noteId="appearance-header" initialTitle="Reading" lastSaved={null} readOnly /></div>);
+    const view = render(<div className="notes-crepe-shell"><NotesEditorHeader noteId="appearance-header" initialTitle="Reading" lastSaved={null} /></div>);
     fireEvent.click(screen.getByRole('button', { name: '页面图标' }));
     const dialog = await screen.findByRole('dialog', { name: '页面图标' });
     expect(screen.queryByRole('button', { name: '宽幅' })).not.toBeInTheDocument();

@@ -19,7 +19,7 @@ import {
 } from '../repository/assets.ts';
 import type { NoteAssetDeletionDir } from '../repository/assets.ts';
 import { noteRepository } from '../repository/notes.ts';
-import { noteRevisionRepository } from '../repository/revisions.ts';
+import { filterNotesRetainedAssets } from '../repository/asset-retention.ts';
 import { notesLog } from '../repository/log.ts';
 import { errorMessage } from './command-utils.ts';
 import { notesLocalRuntime } from './local-runtime.ts';
@@ -70,9 +70,10 @@ function recoverPending(activeDir: string): void {
   }
 }
 
-function retainedAssets(conn: SqlExecutor): Set<string> {
+function retainedAssetsForCandidates(conn: SqlExecutor, candidates: readonly string[]): Set<string> {
+  if (candidates.length === 0) return new Set();
   try {
-    return noteRevisionRepository.retainedAssetPaths(conn);
+    return filterNotesRetainedAssets(conn, candidates);
   } catch (error) {
     throw new CommandError(AppError.database(vfsErrorDisplay(error)));
   }
@@ -117,7 +118,7 @@ export function hardDelete(
       } catch (error) {
         purgeFailure('硬删除笔记失败', error);
       }
-      const retained = retainedAssets(conn);
+      const retained = retainedAssetsForCandidates(conn, assetDir.files.map((file) => file.localPath));
       const prepared: PreparedDeletionIntent[] = [];
       for (const file of assetDir.files) {
         if (retained.has(file.localPath)) continue;
@@ -165,7 +166,8 @@ export function emptyTrash(baseDir: string, conn: SqlExecutor): number {
       } catch (error) {
         purgeFailure('VFS 清空回收站失败', error);
       }
-      const retained = retainedAssets(conn);
+      const allCandidatePaths = assetDirs.flatMap(({ files }) => files.map((file) => file.localPath));
+      const retained = retainedAssetsForCandidates(conn, allCandidatePaths);
       const prepared: PreparedDeletionIntent[] = [];
       for (const { files } of assetDirs) {
         for (const file of files) {

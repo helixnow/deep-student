@@ -57,6 +57,7 @@ beforeEach(() => {
     DELETE FROM note_editor_leases;
     DELETE FROM note_editor_participants;
     DELETE FROM folder_items;
+    DELETE FROM folders;
     DELETE FROM notes;
     DELETE FROM vfs_index_segments;
     DELETE FROM vfs_index_units;
@@ -587,6 +588,164 @@ describe('note_repo', () => {
         expect(() => noteRepository.setNoteProps(note.id, { [key]: 'v' }, db(storage))).toThrow(NoteDocumentError);
       }
       expect(() => noteRepository.setNoteProps(note.id, { [propVectors.overlongKey()]: 'v' }, db(storage))).toThrow(NoteDocumentError);
+    });
+  });
+
+  it('test_rewrite_tags_without_touching_updated_at_suppresses_change_log_echo', async () => {
+    await withNotes((_host, storage) => {
+      const conn = db(storage);
+      const note = create(storage, '静默标签重写宿主', '正文', ['数学']);
+      const originalUpdatedAt = note.updatedAt;
+      conn.run('DELETE FROM __change_log', []);
+
+      noteRepository.rewriteTagsWithoutTouchingUpdatedAtWithConn(
+        conn,
+        note.id,
+        JSON.stringify(['数学', '_hits:5']),
+      );
+
+      const reloaded = noteRepository.getNote(note.id, conn)!;
+      expect(reloaded.updatedAt).toBe(originalUpdatedAt);
+      expect(reloaded.tags).toEqual(['数学', '_hits:5']);
+      expect(noteRepository.noteIdsWithAllTags(['_hits:5'], conn)).toEqual([note.id]);
+
+      const echoCount = Number(conn.get<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM __change_log WHERE table_name='notes' AND record_id=?1",
+        [note.id],
+      )?.count ?? 0);
+      expect(echoCount).toBe(0);
+    });
+  });
+
+  it('test_extract_note_links_transclusion_fullwidth_block_anchor_and_media_exclusion', () => {
+    const content = [
+      '导读 ![[核心定理]] 与章节透视 ![[核心定理#证明思路]] 及块嵌入 ![[核心定理#^blk-proof|证明块]]',
+      '忽略静态媒体 ![[diagram.png|420]] ![[Assets/Cover.JPG]] ![[paper.pdf#page=3]] ![[audio.mp3]] ![[demo.mp4]] ！【【banner.webp｜300】】',
+      '中文全角 【【高斯消元法】】 与 【【矩阵分解#QR分解｜QR】】 与 【【特征多项式＃性质|半角竖线】】 与 【【Jordan标准形#^thm1】】',
+      '代码块内不提取：`![[行内假透视]]` 与 `【【行内假全角】】`',
+      '```md',
+      '![[代码围栏假透视]] 【【代码围栏假全角】】',
+      '```',
+      '未闭合容错 [[半截前缀 [[真实尾链]] 结束',
+    ].join('\n');
+
+    const links = extractNoteLinks(content);
+    expect(links.map((item) => ({
+      target: item.raw_target,
+      heading: item.heading,
+      alias: item.alias,
+      kind: item.kind,
+    }))).toEqual([
+      { target: '核心定理', heading: null, alias: null, kind: 'wikilink' },
+      { target: '核心定理', heading: '证明思路', alias: null, kind: 'wikilink' },
+      { target: '核心定理', heading: '^blk-proof', alias: '证明块', kind: 'wikilink' },
+      { target: '高斯消元法', heading: null, alias: null, kind: 'wikilink' },
+      { target: '矩阵分解', heading: 'QR分解', alias: 'QR', kind: 'wikilink' },
+      { target: '特征多项式', heading: '性质', alias: '半角竖线', kind: 'wikilink' },
+      { target: 'Jordan标准形', heading: '^thm1', alias: null, kind: 'wikilink' },
+      { target: '真实尾链', heading: null, alias: null, kind: 'wikilink' },
+    ]);
+    for (let i = 1; i < links.length; i += 1) {
+      expect(links[i]!.position).toBeGreaterThan(links[i - 1]!.position);
+    }
+  });
+
+  it('test_replace_note_links_priority_id_gt_title_gt_folder_path_gt_aliases', async () => {
+    await withNotes((hostInstance, storage) => {
+      const conn = db(storage);
+      const now = Date.now();
+      hostInstance.ctx.vfsRepo.folders.createFolder(conn, {
+        id: 'fld_math', title: '高等数学', sortOrder: 0, isExpanded: true, isFavorite: false, createdAt: now, updatedAt: now,
+      });
+      hostInstance.ctx.vfsRepo.folders.createFolder(conn, {
+        id: 'fld_calc', parentId: 'fld_math', title: '微积分', sortOrder: 0, isExpanded: true, isFavorite: false, createdAt: now, updatedAt: now,
+      });
+      hostInstance.ctx.vfsRepo.folders.createFolder(conn, {
+        id: 'fld_analysis', title: '数学分析', sortOrder: 1, isExpanded: true, isFavorite: false, createdAt: now, updatedAt: now,
+      });
+
+      const taylorCalc = noteRepository.createNoteInFolder({ title: '泰勒公式', content: '高数版' }, 'fld_calc', conn, 'note_taylor_calc');
+      const taylorAnalysis = noteRepository.createNoteInFolder({ title: '泰勒公式', content: '数分版' }, 'fld_analysis', conn, 'note_taylor_analysis');
+      noteRepository.createNoteWithConn(conn, { title: '数学分析/泰勒公式', content: '斜杠标题同名干扰项' }, 'note_000_slash_literal');
+      const tcpNote = noteRepository.createNoteWithConn(conn, { title: 'TCP/IP 协议', content: '网络层与传输层' }, 'note_tcp_ip');
+
+      const aliasPrimary = noteRepository.createNoteWithConn(
+        conn,
+        { title: '线性代数导论', content: '矩阵与空间', props: { aliases: 'LA, 线代; Linear Algebra；矩阵分析' } },
+        'note_001_alias_la',
+      );
+      const aliasNewline = noteRepository.createNoteWithConn(conn, { title: '谱理论专题', content: '特征分解' }, 'note_001b_alias_nl');
+      conn.run('UPDATE notes SET props=?1 WHERE id=?2', [JSON.stringify({ aliases: '谱分解\n特征空间' }), aliasNewline.id]);
+      const aliasSecondary = noteRepository.createNoteWithConn(
+        conn,
+        { title: '高等代数', content: '多项式与线性变换', props: { alias: '["线代", "高代"]' } },
+        'note_002_alias_dup',
+      );
+      const exactLa = noteRepository.createNoteWithConn(conn, { title: 'LA', content: '精确标题命中' }, 'note_zzz_exact_la');
+      noteRepository.createNoteWithConn(conn, { title: 'note_002_alias_dup', content: 'ID 同名标题干扰项' }, 'note_000_title_as_id');
+
+      const source = noteRepository.createNote({
+        title: '综合索引',
+        content: [
+          '1. [[/数学分析/泰勒公式/]]',
+          '2. [[高等数学/微积分/泰勒公式#余项]]',
+          '3. [[微积分/泰勒公式]]',
+          '4. [[TCP/IP 协议]]',
+          '5. [[LA]]',
+          '6. [[线代]]',
+          '7. [[linear algebra]]',
+          '8. [[特征空间]]',
+          '9. [[高代]]',
+          `10. [[${aliasSecondary.id}]]`,
+        ].join('\n'),
+      }, conn);
+
+      const outgoing = noteRepository.outgoingLinksFor(source.id, conn);
+      expect(outgoing.map((item) => item.targetId)).toEqual([
+        taylorAnalysis.id,
+        taylorCalc.id,
+        taylorCalc.id,
+        tcpNote.id,
+        exactLa.id,
+        aliasPrimary.id,
+        aliasPrimary.id,
+        aliasNewline.id,
+        aliasSecondary.id,
+        aliasSecondary.id,
+      ]);
+      expect(outgoing.every((item) => item.resolved)).toBe(true);
+    });
+  });
+
+  it('test_backlinks_and_unlinked_mentions_recall_late_aliases_and_transclusions', async () => {
+    await withNotes((_host, storage) => {
+      const conn = db(storage);
+      const sourceLinked = create(
+        storage,
+        '考研复习提纲',
+        '先看 [[LA]]，再看中文全角 【【矩阵论#特征值｜特征值】】 与块级透视 ![[线性代数#^def-eigen]]，插图 ![[eigen_plot.png|420]] 忽略。',
+      );
+      const sourceUnlinkedAlias = create(storage, '错题反思', '今天做矩阵论综合题时忘了相似对角化的充要条件。');
+
+      expect(noteRepository.unresolvedLinks(50, conn).some((u) => u.targetTitle.includes('eigen_plot'))).toBe(false);
+
+      const target = create(storage, '线性代数', '设 A 为 n 阶方阵。 ^def-eigen');
+      expect(noteRepository.backlinksFor(target.id, conn)).toHaveLength(1);
+      expect(noteRepository.backlinksFor(target.id, conn)[0]!.heading).toBe('^def-eigen');
+
+      noteRepository.setNoteProps(target.id, { aliases: 'LA, 矩阵论' }, conn);
+      const backlinks = noteRepository.backlinksFor(target.id, conn);
+      expect(backlinks).toHaveLength(3);
+      expect(backlinks.every((item) => item.sourceId === sourceLinked.id)).toBe(true);
+      expect(backlinks.map((item) => ({ heading: item.heading, alias: item.alias }))).toEqual([
+        { heading: null, alias: null },
+        { heading: '特征值', alias: '特征值' },
+        { heading: '^def-eigen', alias: null },
+      ]);
+
+      const mentionIds = noteRepository.unlinkedMentionCandidates(target.id, 10, conn).map(([n]) => n.id);
+      expect(mentionIds).toContain(sourceUnlinkedAlias.id);
+      expect(mentionIds).not.toContain(sourceLinked.id);
     });
   });
 });

@@ -22,13 +22,18 @@ import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
 import { dstu } from '@/dstu';
 import type { DstuWatchEvent } from '@/dstu/types';
 import {
+  buildWikilinkPluginHostConfig,
   getWikilinkNotesCache,
   isWikilinkNotesCacheTruncated,
   refreshWikilinkNotesCache,
   removeWikilinkNoteFromCache,
   resolveWikilinkTarget,
   resolveWikilinkTargetWithRefresh,
+  upsertWikilinkNoteCache,
+  WIKILINK_CACHE_TTL_MS,
 } from '../wikilinkNotesCache';
+import { buildAutocompleteItems } from '@/components/crepe/plugins/wikilink/autocomplete';
+import { fuzzyMatchNotes } from '@/components/crepe/plugins/wikilink/fuzzy';
 
 const PAGE_SIZE = 1000;
 
@@ -154,5 +159,90 @@ describe('dstu.watch driven lifecycle', () => {
     const before = getWikilinkNotesCache();
     removeWikilinkNoteFromCache('missing-id');
     expect(getWikilinkNotesCache()).toBe(before);
+  });
+});
+
+describe('TTL guard, alias resolution, and precomputed autocomplete keys', () => {
+  it('skips redundant full-library pagination within WIKILINK_CACHE_TTL_MS unless forced or expired', async () => {
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const listMock = vi.fn(async () => ({
+        ok: true,
+        value: [
+          {
+            id: 'note_ttl',
+            name: 'Linear Algebra',
+            path: '/Math/note_ttl',
+            type: 'note',
+            updatedAt: 10,
+            metadata: { props: { aliases: 'LA, 线代' } },
+          },
+        ],
+      }));
+      vi.mocked(notesDstuAdapter.listNotes).mockImplementation(listMock as never);
+
+      await refreshWikilinkNotesCache();
+      expect(listMock).toHaveBeenCalledTimes(1);
+      expect(resolveWikilinkTarget('LA')).toEqual({ resolved: true, noteId: 'note_ttl' });
+      expect(resolveWikilinkTarget('线代')).toEqual({ resolved: true, noteId: 'note_ttl' });
+
+      // Tab switches within 10s TTL do not re-paginate 20,000 notes
+      now += WIKILINK_CACHE_TTL_MS - 500;
+      await refreshWikilinkNotesCache();
+      await refreshWikilinkNotesCache();
+      expect(listMock).toHaveBeenCalledTimes(1);
+
+      // Advancing past TTL triggers a fresh pagination
+      now += 1000;
+      await refreshWikilinkNotesCache();
+      expect(listMock).toHaveBeenCalledTimes(2);
+
+      // Explicit force bypasses TTL
+      await refreshWikilinkNotesCache({ force: true });
+      expect(listMock).toHaveBeenCalledTimes(3);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('reuses precomputed lowerTitle and titleCounts without per-keystroke O(N) toLocaleLowerCase', async () => {
+    vi.mocked(notesDstuAdapter.listNotes).mockResolvedValue({
+      ok: true,
+      value: [
+        { id: 'dup_1', name: 'Shared Note', path: '/A/dup_1', type: 'note', updatedAt: 2 },
+        { id: 'dup_2', name: 'Shared Note', path: '/B/dup_2', type: 'note', updatedAt: 1 },
+        {
+          id: 'alias_1',
+          name: 'Quantum Mechanics',
+          path: '/Phys/alias_1',
+          type: 'note',
+          updatedAt: 3,
+          metadata: { props: { aliases: ['QM', '量子力学'] } },
+        },
+      ],
+    } as never);
+
+    await refreshWikilinkNotesCache({ force: true });
+    upsertWikilinkNoteCache({ id: 'extra_1', title: 'Extra Topic', path: '/C/extra_1', updatedAt: 4 });
+
+    const hostConfig = buildWikilinkPluginHostConfig('dup_1');
+    const candidates = hostConfig.getNotes();
+
+    const lowerSpy = vi.spyOn(String.prototype, 'toLocaleLowerCase');
+    try {
+      // Query itself uses 1 toLocaleLowerCase call; none of the cached note titles/aliases should re-run it!
+      lowerSpy.mockClear();
+      const items = buildAutocompleteItems(candidates, 'Shared', 8);
+      expect(lowerSpy.mock.calls.length).toBeLessThanOrEqual(1);
+      // Even though dup_1 was excluded as self, dup_2 still knows "Shared Note" is duplicated across the vault
+      const dup2Item = items.find((item) => item.kind === 'note' && item.note.id === 'dup_2');
+      expect(dup2Item?.insert).toEqual({ target: 'dup_2', label: 'Shared Note' });
+
+      // Alias fuzzy matching finds Quantum Mechanics via "量子"
+      expect(fuzzyMatchNotes(candidates, '量子', 8).map((n) => n.id)).toEqual(['alias_1']);
+    } finally {
+      lowerSpy.mockRestore();
+    }
   });
 });

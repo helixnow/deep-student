@@ -5,6 +5,11 @@ import type { AIReviewRequest, OfficialReviewDecision } from './officialDiffCont
 
 export type AIReviewDecision = 'pending' | 'accept' | 'reject';
 export interface AIReviewGroup { id: number; before: string; after: string; changed: boolean; decision: AIReviewDecision }
+export interface PersistedHunkDecision {
+  id: number;
+  status: 'pending' | 'accepted' | 'rejected' | 'tweaked';
+  tweakedText?: string;
+}
 export interface StructuredReviewFinding {
   id: string;
   severity?: 'error' | 'warning' | 'suggestion';
@@ -28,6 +33,10 @@ export interface AIReviewSession {
   savedAs?: FullDocumentSnapshot;
   /** Display-only decision journal. Official diff alone computes pending groups. */
   groups: AIReviewGroup[];
+  /** Per-hunk review decisions persisted across collapse/remount/restart. */
+  hunkDecisions?: PersistedHunkDecision[];
+  /** Active presentation mode ('hunks' | 'official'). */
+  viewMode?: 'hunks' | 'official';
   collapsed: boolean;
   wholeDocument: boolean;
   error?: string;

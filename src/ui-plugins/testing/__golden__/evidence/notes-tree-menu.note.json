@@ -71,11 +71,13 @@
       "events": [],
       "tabs": [
         [
+          "课堂笔记",
           "课堂笔记 *"
         ]
       ],
       "panes": [
-        "main: note-editor-note_class"
+        "main: note-editor-note_class",
+        "right: note-editor-note_class"
       ]
     },
     "2:收藏": {

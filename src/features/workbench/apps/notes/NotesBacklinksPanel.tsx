@@ -12,9 +12,11 @@ import {
 import { useTranslation } from 'react-i18next';
 import { dstu, type DstuNode } from '@/dstu';
 import {
-  getWikiLinkRelationships,
+  createWikiLinkIndex,
+  parseNoteLinks,
   type UnresolvedWikiLink,
   type WikiLink,
+  type WikiLinkIndex,
   type WikiLinkRelationship,
   type WikiLinkRelationships,
 } from '@/features/notes/wikilinks';
@@ -31,9 +33,9 @@ import {
   type NoteBacklinkDto,
 } from './backlinksBackend';
 import { isContentDirty } from '../content/contentDirtyRegistry';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import {
   BACK_PRIORITY,
   isElementVisibleForBack,
@@ -48,7 +50,7 @@ type RelationshipsLoadState =
   | {
     status: 'ready';
     relationships: WikiLinkRelationships;
-    noteNodes: readonly DstuNode[];
+    extraNodesById: ReadonlyMap<string, DstuNode>;
     contentsByNoteId: ReadonlyMap<string, string>;
     incomingMayBeIncomplete: boolean;
     scannedCandidateCount: number;
@@ -214,6 +216,9 @@ function cleanSnippetContext(
 ): string {
   return raw
     .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/(?:^|\n)\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*(?::?-{3,}:?\s*)?(?=\n|$)/g, ' ')
+    .replace(/\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?/g, ' ')
+    .replace(/(?:^|\n)\s*#{1,6}\s+/g, ' ')
     .replace(/\[([^\]\n]+)\]\(note:\/\/([^)\s]+)\)/g, (_, label: string, noteId: string) => (
       label.trim() || resolveTarget?.(noteId.trim()) || noteId.trim()
     ))
@@ -232,6 +237,7 @@ function cleanSnippetContext(
       }
       return full;
     })
+    .replace(/\s*\|\s*/g, ' ')
     .replace(/\s+/g, ' ');
 }
 
@@ -339,13 +345,68 @@ async function findBacklinkCandidates(activeResource: DstuNode, candidateLimit: 
   };
 }
 
-function mergeNoteNodes(
-  knownNodes: readonly DstuNode[],
-  candidateNodes: readonly DstuNode[],
-): DstuNode[] {
-  const nodesById = new Map(knownNodes.map((node) => [node.id, node]));
-  for (const node of candidateNodes) nodesById.set(node.id, node);
-  return Array.from(nodesById.values()).sort(compareNoteIds);
+function buildScopedWikiLinkRelationships(params: {
+  activeNoteId: string;
+  contentNodes: readonly DstuNode[];
+  contents: ReadonlyMap<string, string>;
+  baseIndex: WikiLinkIndex;
+  knownNotes: readonly DstuNode[];
+  knownNotesById: ReadonlyMap<string, DstuNode>;
+  extraNodes: readonly DstuNode[];
+}): WikiLinkRelationships {
+  const {
+    activeNoteId,
+    contentNodes,
+    contents,
+    baseIndex,
+    knownNotes,
+    knownNotesById,
+    extraNodes,
+  } = params;
+  const hasUnknownExtra = extraNodes.some(
+    (node) => knownNotesById.get(node.id)?.name !== node.name,
+  );
+  const index = hasUnknownExtra
+    ? createWikiLinkIndex([
+      ...knownNotes.map((node) => ({ id: node.id, title: node.name })),
+      ...extraNodes.map((node) => ({ id: node.id, title: node.name })),
+    ])
+    : baseIndex;
+
+  const outboundByNoteId: Record<string, WikiLinkRelationship[]> = Object.create(null);
+  const inboundByNoteId: Record<string, WikiLinkRelationship[]> = Object.create(null);
+  outboundByNoteId[activeNoteId] = [];
+  inboundByNoteId[activeNoteId] = [];
+  const unresolved: UnresolvedWikiLink[] = [];
+
+  const sortedSources = [...contentNodes].sort(compareNoteIds);
+  for (const sourceNode of sortedSources) {
+    const markdown = contents.get(sourceNode.id) ?? '';
+    if (!markdown) continue;
+    for (const link of parseNoteLinks(markdown)) {
+      const resolution = index.resolve(link.target);
+      if (!resolution.noteId) {
+        if (sourceNode.id === activeNoteId) {
+          unresolved.push({ sourceId: sourceNode.id, link, resolution });
+        }
+        continue;
+      }
+      const relationship: WikiLinkRelationship = {
+        sourceId: sourceNode.id,
+        targetId: resolution.noteId,
+        link,
+        resolution,
+      };
+      if (sourceNode.id === activeNoteId) {
+        outboundByNoteId[activeNoteId].push(relationship);
+      }
+      if (resolution.noteId === activeNoteId) {
+        inboundByNoteId[activeNoteId].push(relationship);
+      }
+    }
+  }
+
+  return { outboundByNoteId, inboundByNoteId, unresolved };
 }
 
 async function mapWithConcurrency<T, R>(
@@ -707,6 +768,10 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
     () => new Map(noteNodes.map((node) => [node.id, node])),
     [noteNodes],
   );
+  const wikiLinkIndex = useMemo(
+    () => createWikiLinkIndex(noteNodes.map((node) => ({ id: node.id, title: node.name }))),
+    [noteNodes],
+  );
   const activeNoteId = activeResource?.type === 'note' ? activeResource.id : null;
 
   useEffect(() => {
@@ -837,17 +902,15 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
           await yieldForIdleWork();
           if (!isCurrentLoad()) return;
 
-          // Outgoing / unresolved links still come from parsing the ACTIVE
-          // note's fresh markdown: a link typed moments ago must show up even
-          // though DSTU content saves do not update the backend graph until
-          // the next rebuild. Title resolution sees every known note.
-          const relationshipNodes = mergeNoteNodes(noteNodes, sourceNodes);
-          const clientGraph = getWikiLinkRelationships(new Map(
-            relationshipNodes.map((node) => [node.id, {
-              title: node.name,
-              content: node.id === activeNote.id ? contents.get(node.id) ?? '' : '',
-            }]),
-          ));
+          const activeGraph = buildScopedWikiLinkRelationships({
+            activeNoteId: activeNote.id,
+            contentNodes: [activeNote],
+            contents,
+            baseIndex: wikiLinkIndex,
+            knownNotes: noteNodes,
+            knownNotesById: noteNodesById,
+            extraNodes: sourceNodes,
+          });
           const inbound = rows.map((row) => backlinkRowToRelationship(
             row,
             activeNote.id,
@@ -857,14 +920,14 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
           setLoadState({
             status: 'ready',
             relationships: {
-              outboundByNoteId: clientGraph.outboundByNoteId,
+              outboundByNoteId: activeGraph.outboundByNoteId,
               inboundByNoteId: {
-                ...clientGraph.inboundByNoteId,
+                ...activeGraph.inboundByNoteId,
                 [activeNote.id]: inbound,
               },
-              unresolved: clientGraph.unresolved,
+              unresolved: activeGraph.unresolved,
             },
-            noteNodes: relationshipNodes,
+            extraNodesById: new Map(sourceNodes.map((node) => [node.id, node])),
             contentsByNoteId: contents,
             incomingMayBeIncomplete: false,
             scannedCandidateCount: sourceNodes.length,
@@ -880,10 +943,6 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
         } = await findBacklinkCandidates(activeNote, candidateLimit);
         if (!isCurrentLoad()) return;
 
-        // The resolver still receives every known note title/ID, but content
-        // is fetched only for the active note and search-selected sources.
-        // That keeps outgoing links exact without an O(all notes) content scan.
-        const relationshipNodes = mergeNoteNodes(noteNodes, candidateNodes);
         const contentNodes = [activeNote, ...candidateNodes];
         const contentEntries = await mapWithConcurrency(
           contentNodes,
@@ -895,21 +954,22 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
         if (!isCurrentLoad()) return;
         const contents = new Map(contentEntries);
 
-        // Sync graph build can touch hundreds of markdown strings — yield first
-        // so the loading indicator can paint, then parse on an idle slice.
         await yieldForIdleWork();
         if (!isCurrentLoad()) return;
 
-        const relationships = getWikiLinkRelationships(new Map(
-          relationshipNodes.map((node) => [node.id, {
-            title: node.name,
-            content: contents.get(node.id) ?? '',
-          }]),
-        ));
+        const relationships = buildScopedWikiLinkRelationships({
+          activeNoteId: activeNote.id,
+          contentNodes,
+          contents,
+          baseIndex: wikiLinkIndex,
+          knownNotes: noteNodes,
+          knownNotesById: noteNodesById,
+          extraNodes: candidateNodes,
+        });
         setLoadState({
           status: 'ready',
           relationships,
-          noteNodes: relationshipNodes,
+          extraNodesById: new Map(candidateNodes.map((node) => [node.id, node])),
           contentsByNoteId: contents,
           incomingMayBeIncomplete,
           scannedCandidateCount,
@@ -930,11 +990,11 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
     return () => {
       disposed = true;
     };
-  }, [activeNoteId, candidateLimit, noteNodes, noteNodesById, open, refreshVersion, t]);
+  }, [activeNoteId, candidateLimit, noteNodes, noteNodesById, open, refreshVersion, t, wikiLinkIndex]);
 
-  // Unlinked mentions: plain-text hits on the active title that no note has
-  // linked yet. Runs after the relationship graph so linked sources can be
-  // filtered out, and reuses the same content cache.
+  // Unlinked mentions: plain-text hits on the active title outside existing
+  // `[[...]]` or `note://` spans. Keep notes that already contain one link so
+  // remaining unlinked mentions in later paragraphs are still surfaced.
   useEffect(() => {
     const sequence = ++mentionsSequenceRef.current;
     const activeNote = activeResource?.type === 'note' ? activeResource : null;
@@ -953,11 +1013,6 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
     const isCurrentLoad = () => !disposed && sequence === mentionsSequenceRef.current;
     setMentionsState({ status: 'loading' });
 
-    const linkedSourceIds = new Set(
-      (loadState.relationships.inboundByNoteId[activeNote.id] ?? [])
-        .map((relationship) => relationship.sourceId),
-    );
-
     void (async () => {
       try {
         const result = await dstu.search(title, {
@@ -969,9 +1024,7 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
 
         const mayBeIncomplete = result.value.length > UNLINKED_MENTION_CANDIDATE_LIMIT;
         const candidates = result.value
-          .filter((node) => node.type === 'note'
-            && node.id !== activeNote.id
-            && !linkedSourceIds.has(node.id))
+          .filter((node) => node.type === 'note' && node.id !== activeNote.id)
           .sort(compareNotesByRecentUpdate)
           .slice(0, UNLINKED_MENTION_CANDIDATE_LIMIT);
 
@@ -1055,10 +1108,12 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
   // ── 未链接提及 → 双链（真实写回，OCC 保护） ─────────────────────────
   const convertingKeysRef = useRef(new Set<string>());
   const [convertingKeys, setConvertingKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const convertingAllRef = useRef(false);
+  const [convertingAll, setConvertingAll] = useState(false);
 
   const convertMentionToLink = useCallback(async (row: UnlinkedMentionRow) => {
     const activeNote = activeResource?.type === 'note' ? activeResource : null;
-    if (!activeNote) return;
+    if (!activeNote || convertingAllRef.current) return;
     const rowKey = `${row.node.id}:${row.mention.start}`;
     if (convertingKeysRef.current.has(rowKey)) return;
     convertingKeysRef.current.add(rowKey);
@@ -1135,6 +1190,101 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
       setConvertingKeys(new Set(convertingKeysRef.current));
     }
   }, [activeResource, refresh, t]);
+
+  const convertAllMentionsToLinks = useCallback(async () => {
+    const activeNote = activeResource?.type === 'note' ? activeResource : null;
+    if (!activeNote || mentionsState.status !== 'ready' || mentionsState.entries.length === 0) return;
+    if (convertingAllRef.current || convertingKeysRef.current.size > 0) return;
+    convertingAllRef.current = true;
+    setConvertingAll(true);
+    setOpenError(null);
+    const title = activeNote.name.trim();
+    const byNodeId = new Map<string, { node: DstuNode; rows: UnlinkedMentionRow[] }>();
+    for (const row of mentionsState.entries) {
+      const existing = byNodeId.get(row.node.id);
+      if (existing) existing.rows.push(row);
+      else byNodeId.set(row.node.id, { node: row.node, rows: [row] });
+    }
+
+    const dirtyTitles: string[] = [];
+    let failedError: string | null = null;
+    try {
+      for (const [nodeId, group] of byNodeId) {
+        if (isContentDirty('note', nodeId)) {
+          dirtyTitles.push(group.node.name);
+          continue;
+        }
+        const nodeResult = await dstu.get(group.node.path);
+        const fallbackResult = nodeResult.ok ? null : await dstu.get(`/${nodeId}`);
+        const freshNode = nodeResult.ok
+          ? nodeResult.value
+          : fallbackResult?.ok
+            ? fallbackResult.value
+            : null;
+        if (!freshNode || freshNode.path.startsWith('/_trash')) {
+          failedError ??= t('notesWorkspace.backlinks.convertFailed', { defaultValue: '无法转为链接。' });
+          continue;
+        }
+        const contentResult = await dstu.getContent(freshNode.path);
+        if (!contentResult.ok || typeof contentResult.value !== 'string') {
+          failedError ??= t('notesWorkspace.backlinks.convertFailed', { defaultValue: '无法转为链接。' });
+          continue;
+        }
+        const content = contentResult.value;
+        const freshMentions = findUnlinkedMentions(content, title);
+        const usedStarts = new Set<number>();
+        const targets: UnlinkedMention[] = [];
+        for (const row of group.rows) {
+          const exact = freshMentions.find(
+            (m) => !usedStarts.has(m.start) && m.start === row.mention.start && m.text === row.mention.text,
+          );
+          const nearest = exact ?? freshMentions
+            .filter((m) => !usedStarts.has(m.start) && m.text === row.mention.text)
+            .sort((a, b) => Math.abs(a.start - row.mention.start) - Math.abs(b.start - row.mention.start))[0];
+          if (nearest) {
+            usedStarts.add(nearest.start);
+            targets.push(nearest);
+          }
+        }
+        if (targets.length === 0) continue;
+        targets.sort((a, b) => b.start - a.start);
+        let nextContent = content;
+        for (const target of targets) {
+          nextContent = nextContent.slice(0, target.start)
+            + buildMentionWikiLink(target.text, title)
+            + nextContent.slice(target.end);
+        }
+        const updateResult = await dstu.update(freshNode.path, nextContent, 'note', {
+          expectedUpdatedAtMs: freshNode.updatedAt,
+        });
+        if (!updateResult.ok) {
+          failedError ??= getErrorMessage(
+            updateResult.error,
+            t('notesWorkspace.backlinks.convertFailed', { defaultValue: '无法转为链接。' }),
+          );
+          continue;
+        }
+        contentCacheRef.current.delete(nodeId);
+      }
+      if (dirtyTitles.length > 0) {
+        setOpenError(t('notesWorkspace.backlinks.convertDirty', {
+          defaultValue: '「{{title}}」有未保存的修改，请先保存再转为链接。',
+          title: dirtyTitles.join('、'),
+        }));
+      } else if (failedError) {
+        setOpenError(failedError);
+      }
+      refresh();
+    } catch (error) {
+      setOpenError(getErrorMessage(
+        error,
+        t('notesWorkspace.backlinks.convertFailed', { defaultValue: '无法转为链接。' }),
+      ));
+    } finally {
+      convertingAllRef.current = false;
+      setConvertingAll(false);
+    }
+  }, [activeResource, mentionsState, refresh, t]);
 
   const createFromUnresolved = useCallback(async (title: string) => {
     if (!onCreateFromUnresolved || creatingTitlesRef.current.has(title)) return;
@@ -1220,6 +1370,53 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
     tabs[next].click();
   };
 
+  const extraNodesById = loadState.status === 'ready' ? loadState.extraNodesById : null;
+  const resolveRelationshipNode = useCallback((id: string): DstuNode | undefined => (
+    extraNodesById?.get(id) ?? noteNodesById.get(id)
+  ), [extraNodesById, noteNodesById]);
+
+  const noteTitleByLookupKey = useMemo(() => {
+    const lookup = new Map<string, string>();
+    for (const node of noteNodes) {
+      lookup.set(node.id, node.name);
+      const normalized = node.name.trim().toLocaleLowerCase();
+      if (normalized && !lookup.has(normalized)) {
+        lookup.set(normalized, node.name);
+      }
+    }
+    if (extraNodesById) {
+      for (const node of extraNodesById.values()) {
+        lookup.set(node.id, node.name);
+        const normalized = node.name.trim().toLocaleLowerCase();
+        if (normalized && !lookup.has(normalized)) {
+          lookup.set(normalized, node.name);
+        }
+      }
+    }
+    return lookup;
+  }, [extraNodesById, noteNodes]);
+
+  const resolveSnippetTarget = useCallback((target: string): string | undefined => {
+    const trimmed = target.trim();
+    if (!trimmed) return undefined;
+    return noteTitleByLookupKey.get(trimmed) ?? noteTitleByLookupKey.get(trimmed.toLocaleLowerCase());
+  }, [noteTitleByLookupKey]);
+
+  const renderedOutlineContent = useMemo(() => {
+    if (
+      React.isValidElement(outlineContent)
+      && typeof outlineContent.type !== 'string'
+      && outlineContent.type !== React.Fragment
+      && (outlineContent.props as { hideHeader?: boolean }).hideHeader === undefined
+    ) {
+      return React.cloneElement(
+        outlineContent as React.ReactElement<{ hideHeader?: boolean }>,
+        { hideHeader: true },
+      );
+    }
+    return outlineContent;
+  }, [outlineContent]);
+
   if (!open) return null;
 
   const outgoing = loadState.status === 'ready'
@@ -1234,22 +1431,6 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
       .filter((item) => !resolvedCreatedTitles.has(item.link.target))
     : [];
   const canShowLinks = Boolean(activeNoteId);
-  const relationshipNodesById = loadState.status === 'ready'
-    ? new Map(loadState.noteNodes.map((node) => [node.id, node]))
-    : noteNodesById;
-  const noteTitleByLookupKey = new Map<string, string>();
-  for (const node of relationshipNodesById.values()) {
-    noteTitleByLookupKey.set(node.id, node.name);
-    const normalized = node.name.trim().toLocaleLowerCase();
-    if (normalized && !noteTitleByLookupKey.has(normalized)) {
-      noteTitleByLookupKey.set(normalized, node.name);
-    }
-  }
-  const resolveSnippetTarget = (target: string): string | undefined => {
-    const trimmed = target.trim();
-    if (!trimmed) return undefined;
-    return noteTitleByLookupKey.get(trimmed) ?? noteTitleByLookupKey.get(trimmed.toLocaleLowerCase());
-  };
   const contentsByNoteId = loadState.status === 'ready'
     ? loadState.contentsByNoteId
     : null;
@@ -1416,7 +1597,7 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
           hidden={resolvedTab !== 'outline'}
           aria-labelledby={`${titleId}-tab-outline`}
         >
-          {outlineContent}
+          {renderedOutlineContent}
         </div>
       )}
       {hasPropertiesTab && (
@@ -1442,7 +1623,8 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
           {resolvedTab === 'graph' && graphContent}
         </div>
       )}
-      <CustomScrollArea
+      <ScrollArea
+        applyDefaultViewportClassName={false}
         className="notes-backlinks-panel-body"
         hidden={resolvedTab !== 'links'}
         viewportProps={{
@@ -1495,7 +1677,7 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
                   {outgoing.length > 0 ? (
                     <ul>
                       {outgoing.map((relationship, index) => {
-                        const resource = relationshipNodesById.get(relationship.targetId);
+                        const resource = resolveRelationshipNode(relationship.targetId);
                         return resource ? (
                           <LinkedNoteRow
                             key={`${relationship.sourceId}:${relationship.link.start}:${index}`}
@@ -1558,7 +1740,7 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
                       </button>
                       <ul>
                         {incoming.map((relationship, index) => {
-                          const resource = relationshipNodesById.get(relationship.sourceId);
+                          const resource = resolveRelationshipNode(relationship.sourceId);
                           const sourceContent = contentsByNoteId?.get(relationship.sourceId) ?? '';
                           const contextSnippet = extractContextSnippet(
                             sourceContent,
@@ -1637,25 +1819,36 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
                   ) : mentionsState.status === 'error' ? (
                     <p className="notes-backlinks-panel-mentions-error">{mentionsState.message}</p>
                   ) : mentionsState.entries.length > 0 ? (
-                    <ul>
-                      {mentionsState.entries.map((row, index) => (
-                        <UnlinkedMentionRowView
-                          key={`${row.node.id}:${row.mention.start}:${index}`}
-                          row={row}
-                          disabled={openingResourceId !== null}
-                          converting={convertingKeys.has(`${row.node.id}:${row.mention.start}`)}
-                          contextRadius={contextRadius}
-                          resolveSnippetTarget={resolveSnippetTarget}
-                          onOpen={(mentionRow) => void openLinkedResource(mentionRow.node, {
-                            findQuery: mentionRow.mention.text,
-                          })}
-                          onConvert={(mentionRow) => void convertMentionToLink(mentionRow)}
-                          openLabel={openLinkedNoteLabel}
-                          convertLabel={convertMentionLabel}
-                          convertButtonText={convertMentionButtonText}
-                        />
-                      ))}
-                    </ul>
+                    <>
+                      <button
+                        type="button"
+                        className="notes-backlinks-panel-more-context"
+                        data-testid="notes-backlinks-convert-all"
+                        disabled={openingResourceId !== null || convertingAll || convertingKeys.size > 0}
+                        onClick={() => void convertAllMentionsToLinks()}
+                      >
+                        {t('notesWorkspace.backlinks.convertAllMentions', { defaultValue: '全部转为双链' })}
+                      </button>
+                      <ul>
+                        {mentionsState.entries.map((row, index) => (
+                          <UnlinkedMentionRowView
+                            key={`${row.node.id}:${row.mention.start}:${index}`}
+                            row={row}
+                            disabled={openingResourceId !== null || convertingAll}
+                            converting={convertingAll || convertingKeys.has(`${row.node.id}:${row.mention.start}`)}
+                            contextRadius={contextRadius}
+                            resolveSnippetTarget={resolveSnippetTarget}
+                            onOpen={(mentionRow) => void openLinkedResource(mentionRow.node, {
+                              findQuery: mentionRow.mention.text,
+                            })}
+                            onConvert={(mentionRow) => void convertMentionToLink(mentionRow)}
+                            openLabel={openLinkedNoteLabel}
+                            convertLabel={convertMentionLabel}
+                            convertButtonText={convertMentionButtonText}
+                          />
+                        ))}
+                      </ul>
+                    </>
                   ) : (
                     <EmptySection
                       icon={<MagnifyingGlass size={18} aria-hidden="true" />}
@@ -1712,7 +1905,7 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
           </>
         )}
         {resolvedTab === 'links' && openError && <p className="notes-backlinks-panel-open-error" role="alert">{openError}</p>}
-      </CustomScrollArea>
+      </ScrollArea>
     </aside>
   );
 };

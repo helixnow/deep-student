@@ -1,0 +1,83 @@
+/*
+ * ProseMirror / Milkdown GFM Table Column Resizing & Safety Enhancements styles.
+ * Coexists with `@milkdown/components/table-block` without mutating `tbody.content-dom`.
+ * Uses semantic tokens only, 1px hairlines, and zero hardcoded hex values.
+ */
+
+.ds-table-scroll-shell {
+  position: relative;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+table[data-ds-has-col-widths='true'] {
+  table-layout: fixed;
+  width: var(--ds-table-total-width, 100%);
+  min-width: 100%;
+}
+
+table[data-ds-has-col-widths='true'] :is(th, td) {
+  overflow-wrap: break-word;
+}
+
+.ds-table-resize-rail {
+  position: absolute;
+  inset: 0;
+  z-index: 24;
+  pointer-events: none;
+}
+
+/* Starts at top: 12px so Crepe's top-border `.add-button` pill remains unobstructed */
+.ds-table-col-resizer {
+  position: absolute;
+  top: 12px;
+  bottom: 0;
+  width: 9px;
+  transform: translateX(-50%);
+  cursor: col-resize;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+}
+
+.ds-table-col-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  border-radius: 1px;
+  background-color: transparent;
+  transition: background-color 120ms ease;
+}
+
+.ds-table-col-resizer:hover::after,
+.ds-table-col-resizer:focus-visible::after {
+  background-color: hsl(var(--primary) / 60%);
+}
+
+.ds-table-col-resizer[data-dragging='true']::after {
+  background-color: hsl(var(--primary));
+}
+
+.ds-table-resizing-active,
+.ds-table-resizing-active * {
+  cursor: col-resize;
+  user-select: none;
+}
+
+@media (pointer: coarse) {
+  .ds-table-col-resizer {
+    width: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ds-table-col-resizer::after {
+    transition: none;
+  }
+}

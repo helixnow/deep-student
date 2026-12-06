@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { BACK_PRIORITY, handleAndroidBack, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { NotesEditorHeader, type NoteBreadcrumbItem } from '../NotesEditorHeader';
 import { NOTE_TAG_MAX_CHARS, NOTE_TAGS_MAX_COUNT } from '../../noteInputLimits';
 
@@ -34,6 +35,7 @@ vi.mock('../../noteAppearance', () => ({
   NOTE_ICON_GROUPS: [],
   ALL_NOTE_ICONS: ['file-text', 'book-open', 'lightbulb'],
   renderNoteIcon: (icon: string) => (icon ? <svg data-testid={`note-icon-${icon}`} /> : null),
+  hasLoadedNoteAppearance: () => true,
   useNoteAppearance: () => mockAppearance,
   useNoteIcon: () => mockAppearance.value.icon,
 }));
@@ -214,7 +216,7 @@ describe('NotesEditorHeader — DSTU breadcrumbs, Smiley affordance, title & tag
       expect(trigger.querySelector('[data-testid="phosphor-smiley"]')).not.toBeNull();
       expect(trigger.querySelector('[data-testid="phosphor-sliders"]')).toBeNull();
 
-      mockAppearance.value = { ...mockAppearance.value, icon: '📚' };
+      mockAppearance.value = { ...mockAppearance.value, icon: 'book-open' };
       rerender(
         <NotesEditorHeader
           noteId="note-icon"
@@ -471,6 +473,165 @@ describe('NotesEditorHeader — DSTU breadcrumbs, Smiley affordance, title & tag
       await waitFor(() => {
         expect(screen.queryByRole('listbox', { name: 'notes:header.suggestions' })).toBeNull();
       });
+    });
+
+    it('registers Android back handler when tag input is open even with empty suggestions', () => {
+      mockTagSuggestions.suggestions = [];
+      const viewBack = vi.fn(() => true);
+      const unregisterView = registerBackHandler(viewBack, BACK_PRIORITY.view);
+
+      try {
+        render(
+          <NotesEditorHeader
+            noteId="note-tag-back"
+            initialTitle="Back Handler"
+            lastSaved={null}
+            tags={[]}
+            onTagsChange={vi.fn()}
+          />,
+        );
+
+        fireEvent.click(screen.getByRole('button', { name: 'notes:header.add_tags' }));
+        expect(screen.getByRole('combobox', { name: 'notes:header.add_tags' })).toBeInTheDocument();
+        expect(screen.queryByRole('listbox', { name: 'notes:header.suggestions' })).toBeNull();
+
+        act(() => {
+          expect(handleAndroidBack()).toBe(true);
+        });
+        expect(viewBack).not.toHaveBeenCalled();
+        expect(screen.queryByRole('combobox', { name: 'notes:header.add_tags' })).toBeNull();
+      } finally {
+        unregisterView();
+      }
+    });
+  });
+
+  describe('P1-6 title rename storm guard, readOnly icon lock, and breadcrumb coarse hit target', () => {
+    it('does not trigger onTitleChange after 120ms pause while typing, and commits on blur, note switch, or unmount', async () => {
+      vi.useFakeTimers();
+      const onTitleChange = vi.fn(async () => {});
+      const onTitleDraftChange = vi.fn();
+
+      try {
+        const { rerender, unmount } = render(
+          <NotesEditorHeader
+            noteId="note-a"
+            initialTitle="Lecture 1"
+            lastSaved={null}
+            onTitleChange={onTitleChange}
+            onTitleDraftChange={onTitleDraftChange}
+          />,
+        );
+
+        const title = screen.getByRole('textbox', { name: 'notes:header.documentTitle' });
+        act(() => title.focus());
+        fireEvent.change(title, { target: { value: 'Lecture 1 Draft' } });
+        expect(onTitleDraftChange).toHaveBeenLastCalledWith('Lecture 1 Draft');
+
+        act(() => {
+          vi.advanceTimersByTime(1000);
+        });
+        expect(onTitleChange).not.toHaveBeenCalled();
+
+        await act(async () => {
+          fireEvent.blur(title);
+        });
+        expect(onTitleChange).toHaveBeenCalledTimes(1);
+        expect(onTitleChange).toHaveBeenLastCalledWith('Lecture 1 Draft');
+
+        act(() => title.focus());
+        fireEvent.change(title, { target: { value: 'Lecture 1 Switched' } });
+        expect(onTitleChange).toHaveBeenCalledTimes(1);
+
+        rerender(
+          <NotesEditorHeader
+            noteId="note-b"
+            initialTitle="Lecture 2"
+            lastSaved={null}
+            onTitleChange={onTitleChange}
+            onTitleDraftChange={onTitleDraftChange}
+          />,
+        );
+        expect(onTitleChange).toHaveBeenCalledTimes(2);
+        expect(onTitleChange).toHaveBeenLastCalledWith('Lecture 1 Switched');
+
+        const nextTitle = screen.getByRole('textbox', { name: 'notes:header.documentTitle' });
+        act(() => nextTitle.focus());
+        fireEvent.change(nextTitle, { target: { value: 'Lecture 2 Unmount Flush' } });
+        expect(onTitleChange).toHaveBeenCalledTimes(2);
+
+        unmount();
+        expect(onTitleChange).toHaveBeenCalledTimes(3);
+        expect(onTitleChange).toHaveBeenLastCalledWith('Lecture 2 Unmount Flush');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('hides Add/Change icon affordances and blocks icon mutation when readOnly is true', () => {
+      mockAppearance.value = { ...mockAppearance.value, icon: 'book-open' };
+
+      const { rerender } = render(
+        <NotesEditorHeader
+          noteId="note-ro"
+          initialTitle="ReadOnly Note"
+          lastSaved={null}
+          readOnly
+        />,
+      );
+
+      expect(screen.queryByText('添加图标')).toBeNull();
+      expect(screen.queryByText('更换图标')).toBeNull();
+      const iconDisplay = screen.getByTestId('note-icon-book-open').closest('button');
+      if (iconDisplay) {
+        expect(iconDisplay).toBeDisabled();
+        fireEvent.click(iconDisplay);
+      }
+      expect(mockAppearance.update).not.toHaveBeenCalled();
+
+      mockAppearance.value = { ...mockAppearance.value, icon: '' };
+      rerender(
+        <NotesEditorHeader
+          noteId="note-ro"
+          initialTitle="ReadOnly Note"
+          lastSaved={null}
+          readOnly
+        />,
+      );
+      expect(screen.queryByRole('button', { name: '页面图标' })).toBeNull();
+    });
+
+    it('expands collapsed breadcrumb ellipsis hit target to >=44x44px on coarse pointers instead of 24x24px', () => {
+      const breadcrumbs: NoteBreadcrumbItem[] = [
+        { id: 'f1', title: 'Root', type: 'folder' },
+        { id: 'f2', title: 'Hidden Folder 1', type: 'folder' },
+        { id: 'f3', title: 'Hidden Folder 2', type: 'folder' },
+        { id: 'f4', title: 'Parent', type: 'folder' },
+        { id: 'n1', title: 'Leaf Note', type: 'note' },
+      ];
+
+      render(
+        <NotesEditorHeader
+          noteId="n1"
+          initialTitle="Leaf Note"
+          lastSaved={null}
+          tags={['CS']}
+          onTagsChange={vi.fn()}
+          breadcrumbs={breadcrumbs}
+          onBreadcrumbClick={vi.fn()}
+        />,
+      );
+
+      const ellipsisBtn = screen.getByRole('button', { name: '展开中间路径' });
+      expect(ellipsisBtn.className).not.toContain('[@media(pointer:coarse)]:h-6');
+      expect(ellipsisBtn.className).not.toContain('[@media(pointer:coarse)]:w-6');
+      expect(ellipsisBtn.className).toContain('relative');
+      expect(ellipsisBtn.className).toContain('[@media(pointer:coarse)]:after:-inset-3.5');
+
+      const removeTagBtn = screen.getByRole('button', { name: 'notes:header.remove_tag' });
+      expect(removeTagBtn.className).not.toContain('[@media(pointer:coarse)]:h-6');
+      expect(removeTagBtn.className).not.toContain('[@media(pointer:coarse)]:w-6');
+      expect(removeTagBtn.className).toContain('[@media(pointer:coarse)]:after:-inset-3.5');
     });
   });
 });

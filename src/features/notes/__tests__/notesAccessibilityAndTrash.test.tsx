@@ -390,10 +390,10 @@ describe('NoteLearningViews inline Move to Trash and Delete key', () => {
   });
 });
 
-describe('NotesEditorHeader debounced live title sync and keyboard exit', () => {
-  it('propagates title change before blur (~120ms debounce), keeps cursor intact, and skips redundant blur commit', async () => {
-    vi.useFakeTimers();
+describe('NotesEditorHeader draft vs commit title sync and keyboard exit', () => {
+  it('emits onTitleDraftChange while typing without premature vault rename, commits once on blur, and preserves cursor', async () => {
     const onTitleChange = vi.fn(async () => {});
+    const onTitleDraftChange = vi.fn();
 
     render(
       <NotesEditorHeader
@@ -401,6 +401,7 @@ describe('NotesEditorHeader debounced live title sync and keyboard exit', () => 
         initialTitle="Old Title"
         lastSaved={null}
         onTitleChange={onTitleChange}
+        onTitleDraftChange={onTitleDraftChange}
       />,
     );
 
@@ -409,27 +410,24 @@ describe('NotesEditorHeader debounced live title sync and keyboard exit', () => 
     fireEvent.change(title, { target: { value: 'Live Tab Title', selectionStart: 4, selectionEnd: 4 } });
     title.setSelectionRange(4, 4);
 
-    // Must not fire synchronously on keystroke or during Escape tests
+    // Typing updates local draft without triggering full-vault wikilink rewrite before commit
+    expect(onTitleDraftChange).toHaveBeenCalledWith('Live Tab Title');
     expect(onTitleChange).not.toHaveBeenCalled();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(150);
-    });
-
-    expect(onTitleChange).toHaveBeenCalledTimes(1);
-    expect(onTitleChange).toHaveBeenCalledWith('Live Tab Title');
     expect(document.activeElement).toBe(title);
     expect(title.selectionStart).toBe(4);
 
-    // Blur after live commit should not trigger a duplicate save for the same value
+    // Blur commits once; a second blur for the same value does not re-commit
     fireEvent.blur(title);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10);
+    await waitFor(() => {
+      expect(onTitleChange).toHaveBeenCalledTimes(1);
     });
+    expect(onTitleChange).toHaveBeenCalledWith('Live Tab Title');
+
+    fireEvent.blur(title);
     expect(onTitleChange).toHaveBeenCalledTimes(1);
   });
 
-  it('serializes overlapping rapid title edits cleanly and moves focus on Enter / Tab', async () => {
+  it('serializes overlapping title commits cleanly and moves focus on Enter / Tab', async () => {
     let resolveFirst!: () => void;
     const firstGate = new Promise<void>((resolve) => { resolveFirst = resolve; });
     const calls: string[] = [];
@@ -439,7 +437,6 @@ describe('NotesEditorHeader debounced live title sync and keyboard exit', () => 
     });
     const onExitToBody = vi.fn();
 
-    vi.useFakeTimers();
     render(
       <NotesEditorHeader
         noteId="note-title-nav"
@@ -452,23 +449,22 @@ describe('NotesEditorHeader debounced live title sync and keyboard exit', () => 
 
     const title = screen.getByRole('textbox', { name: zhNotes.header.documentTitle });
     fireEvent.change(title, { target: { value: 'Step 1' } });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(130);
+    fireEvent.blur(title);
+    await waitFor(() => {
+      expect(calls).toEqual(['Step 1']);
     });
-    expect(calls).toEqual(['Step 1']);
 
-    // Edit again before Step 1 settles; Step 2 waits sequentially behind Step 1
+    // Edit and submit again before Step 1 settles; Step 2 waits sequentially behind Step 1
     fireEvent.change(title, { target: { value: 'Step 2' } });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(130);
-    });
+    fireEvent.blur(title);
     expect(calls).toEqual(['Step 1']);
 
-    resolveFirst();
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(20);
+      resolveFirst();
     });
-    expect(calls).toEqual(['Step 1', 'Step 2']);
+    await waitFor(() => {
+      expect(calls).toEqual(['Step 1', 'Step 2']);
+    });
 
     // Tab without Shift calls onExitToBody; Shift+Tab does not
     fireEvent.keyDown(title, { key: 'Tab', shiftKey: true });

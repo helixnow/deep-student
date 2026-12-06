@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { markdownToDocxBlocks, markdownToDocxSpec, stripFrontMatter } from '../noteDocxSpec';
+import {
+  getDocxLocalizedLabels,
+  markdownToDocxBlocks,
+  markdownToDocxSpec,
+  stripFrontMatter,
+} from '../noteDocxSpec';
 import { base64ToBytes, docxFileName } from '../noteDocxExport';
+import { computePageGuideOffsets } from '../components/NotePrintPreviewDialog';
+import { MAX_APPEARANCE_CACHE_ENTRIES } from '../noteAppearance';
 
 const handoutMd = `---
 title: x
@@ -40,14 +47,24 @@ print(1)
 `;
 
 describe('markdownToDocxBlocks', () => {
-  it('maps headings, paragraphs, figures with captions, captioned tables, lists, notes and code', () => {
-    const blocks = markdownToDocxBlocks(handoutMd);
+  it('maps headings, rich paragraphs, figures with captions, captioned tables, nested lists, notes and code', () => {
+    const blocks = markdownToDocxBlocks(handoutMd, { locale: 'zh-CN' });
     expect(blocks).toEqual([
       { type: 'heading', level: 1, text: '机器学习讲义' },
       { type: 'paragraph', text: '概述段落。' },
       { type: 'heading', level: 2, text: '一、梯度下降' },
       { type: 'paragraph', text: '[媒体来源：file_abc 01:05]' },
-      { type: 'paragraph', text: '主旨 加粗 与 代码。' },
+      {
+        type: 'paragraph',
+        text: '主旨 加粗 与 代码。',
+        runs: [
+          { text: '主旨 ' },
+          { text: '加粗', bold: true },
+          { text: ' 与 ' },
+          { text: '代码', code: true },
+          { text: '。' },
+        ],
+      },
       { type: 'heading', level: 3, text: '学习率' },
       {
         type: 'image',
@@ -56,9 +73,74 @@ describe('markdownToDocxBlocks', () => {
         caption: '图 1 损失曲面',
       },
       { type: 'table', header: true, caption: '表 1 对比', rows: [['方法', '特点'], ['SGD', '快']] },
-      { type: 'list', ordered: true, items: ['第一', '第二', '    – 子项'] },
+      {
+        type: 'list',
+        ordered: true,
+        items: ['第一', '第二', '    – 子项'],
+        richItems: [
+          { text: '第一', depth: 0, ordered: true, index: 1 },
+          { text: '第二', depth: 0, ordered: true, index: 2 },
+          { text: '子项', depth: 1, ordered: false },
+        ],
+      },
       { type: 'paragraph', role: 'note', text: '注意事项' },
-      { type: 'code', text: 'print(1)' },
+      { type: 'code', lang: 'python', text: 'print(1)' },
+    ]);
+  });
+
+  it('preserves bold, italic, strikethrough, inline code, ==highlight==, wikilinks, callouts, and column unwrapping', () => {
+    const md = [
+      '包含 **加粗**、*斜体*、~~删除线~~、`inline_fn()`、==荧光重点== 与 [[反向传播#链式法则|BP 推导]]。',
+      '',
+      '> [!WARNING] 易错边界',
+      '> 当步长 $\\eta > \\frac{2}{L}$ 时**发散**，详见 [[凸优化]]。',
+      '',
+      ':::ds-columns',
+      ':::column',
+      '左栏要点',
+      ':::column',
+      '右栏要点',
+      ':::',
+    ].join('\n');
+
+    const blocks = markdownToDocxBlocks(md, { locale: 'zh-CN' });
+    expect(blocks[0]).toEqual({
+      type: 'paragraph',
+      text: '包含 加粗、斜体、删除线、inline_fn()、荧光重点 与 BP 推导。',
+      runs: [
+        { text: '包含 ' },
+        { text: '加粗', bold: true },
+        { text: '、' },
+        { text: '斜体', italic: true },
+        { text: '、' },
+        { text: '删除线', strike: true },
+        { text: '、' },
+        { text: 'inline_fn()', code: true },
+        { text: '、' },
+        { text: '荧光重点', highlight: true },
+        { text: ' 与 ' },
+        { text: 'BP 推导', wikilink: '反向传播#链式法则' },
+        { text: '。' },
+      ],
+    });
+    expect(blocks[1]).toEqual({
+      type: 'callout',
+      calloutType: 'warning',
+      title: '易错边界',
+      text: '当步长 $\\eta > \\frac{2}{L}$ 时发散，详见 凸优化。',
+      runs: [
+        { text: '当步长 ' },
+        { text: '\\eta > \\frac{2}{L}', math: true },
+        { text: ' 时' },
+        { text: '发散', bold: true },
+        { text: '，详见 ' },
+        { text: '凸优化', wikilink: '凸优化' },
+        { text: '。' },
+      ],
+    });
+    expect(blocks.slice(2)).toEqual([
+      { type: 'paragraph', text: '左栏要点' },
+      { type: 'paragraph', text: '右栏要点' },
     ]);
   });
 
@@ -74,7 +156,7 @@ describe('markdownToDocxBlocks', () => {
     expect(stripFrontMatter('---\na: 1\n---\nbody')).toBe('body');
   });
 
-  it('emits dedicated math blocks for display equations and preserves $...$ delimiters for inline math', () => {
+  it('emits dedicated math blocks for display equations and preserves inline math runs in lists and tables', () => {
     const md = [
       '当 $x > 0$ 时满足 $\\alpha + \\beta = 1$，价格 $50 不应误判。',
       '',
@@ -86,16 +168,50 @@ describe('markdownToDocxBlocks', () => {
       '',
       '| 符号 | 定义 |',
       '| --- | --- |',
-      '| $\\nabla f$ | 梯度 |',
+      '| $\\nabla f$ | **梯度** |',
     ].join('\n');
 
     const blocks = markdownToDocxBlocks(md);
-    expect(blocks).toEqual([
-      { type: 'paragraph', text: '当 $x > 0$ 时满足 $\\alpha + \\beta = 1$，价格 $50 不应误判。' },
-      { type: 'math', text: '\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}' },
-      { type: 'list', ordered: false, items: ['列表行内公式 $E = mc^2$'] },
-      { type: 'table', header: true, rows: [['符号', '定义'], ['$\\nabla f$', '梯度']] },
-    ]);
+    expect(blocks[0]).toMatchObject({
+      type: 'paragraph',
+      text: '当 $x > 0$ 时满足 $\\alpha + \\beta = 1$，价格 $50 不应误判。',
+      runs: [
+        { text: '当 ' },
+        { text: 'x > 0', math: true },
+        { text: ' 时满足 ' },
+        { text: '\\alpha + \\beta = 1', math: true },
+        { text: '，价格 $50 不应误判。' },
+      ],
+    });
+    expect(blocks[1]).toEqual({
+      type: 'math',
+      text: '\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}',
+    });
+    expect(blocks[2]).toMatchObject({
+      type: 'list',
+      ordered: false,
+      items: ['列表行内公式 $E = mc^2$'],
+      richItems: [
+        {
+          text: '列表行内公式 $E = mc^2$',
+          depth: 0,
+          ordered: false,
+          runs: [{ text: '列表行内公式 ' }, { text: 'E = mc^2', math: true }],
+        },
+      ],
+    });
+    expect(blocks[3]).toMatchObject({
+      type: 'table',
+      header: true,
+      rows: [['符号', '定义'], ['$\\nabla f$', '梯度']],
+      richRows: [
+        [{ text: '符号' }, { text: '定义' }],
+        [
+          { text: '$\\nabla f$', runs: [{ text: '\\nabla f', math: true }] },
+          { text: '梯度', runs: [{ text: '梯度', bold: true }] },
+        ],
+      ],
+    });
   });
 
   it('converts thematic breaks (---) to explicit pagebreak blocks without turning front matter into pagebreaks', () => {
@@ -119,7 +235,7 @@ describe('markdownToDocxBlocks', () => {
     ]);
   });
 
-  it('preserves external markdown hyperlinks and renders human-readable provenance for media and local anchors', () => {
+  it('localizes provenance anchors and Cornell labels in both zh-CN and en-US', () => {
     const md = [
       '参考论文见 [Attention Is All You Need](https://arxiv.org/abs/1706.03762)。',
       '',
@@ -128,28 +244,47 @@ describe('markdownToDocxBlocks', () => {
       '视频回看 [梯度推导](media://lecture_03?t=307)，讲义标注 [PDF@linalg_notes:8-10]。',
     ].join('\n');
 
-    const blocks = markdownToDocxBlocks(md);
-    expect(blocks).toEqual([
-      {
-        type: 'paragraph',
-        text: '参考论文见 [Attention Is All You Need](https://arxiv.org/abs/1706.03762)。',
-      },
-      {
-        type: 'paragraph',
-        text: '课堂讲解见 [媒体来源：file_lecture 05:07]，教材见 微积分定理（来源：calculus_ch2 · 第 12 页） 与 第 18 页（来源：calculus_ch2）。',
-      },
-      {
-        type: 'paragraph',
-        text: '视频回看 梯度推导（来源：lecture_03 · 05:07），讲义标注 [PDF来源：linalg_notes 第 8-10 页]。',
-      },
-    ]);
+    const zhBlocks = markdownToDocxBlocks(md, { locale: 'zh-CN' });
+    expect(zhBlocks[0]).toMatchObject({
+      type: 'paragraph',
+      text: '参考论文见 [Attention Is All You Need](https://arxiv.org/abs/1706.03762)。',
+      runs: [
+        { text: '参考论文见 ' },
+        { text: 'Attention Is All You Need', link: 'https://arxiv.org/abs/1706.03762' },
+        { text: '。' },
+      ],
+    });
+    expect(zhBlocks[1]).toEqual({
+      type: 'paragraph',
+      text: '课堂讲解见 [媒体来源：file_lecture 05:07]，教材见 微积分定理（来源：calculus_ch2 · 第 12 页） 与 第 18 页（来源：calculus_ch2）。',
+    });
+    expect(zhBlocks[2]).toEqual({
+      type: 'paragraph',
+      text: '视频回看 梯度推导（来源：lecture_03 · 05:07），讲义标注 [PDF来源：linalg_notes 第 8-10 页]。',
+    });
+
+    const enBlocks = markdownToDocxBlocks(md, { locale: 'en-US' });
+    expect(enBlocks[1]).toEqual({
+      type: 'paragraph',
+      text: '课堂讲解见 [Media source: file_lecture 05:07]，教材见 微积分定理 (Source: calculus_ch2 · p. 12) 与 第 18 页 (Source: calculus_ch2)。',
+    });
+    expect(enBlocks[2]).toEqual({
+      type: 'paragraph',
+      text: '视频回看 梯度推导 (Source: lecture_03 · 05:07)，讲义标注 [PDF source: linalg_notes p. 8-10]。',
+    });
+
+    const enLabels = getDocxLocalizedLabels('en-US');
+    expect(enLabels.cornellCuesHeader).toBe('Cues & Questions');
+    expect(enLabels.cornellSummaryHeader).toBe('Key Summary & Review');
   });
 });
 
 describe('markdownToDocxSpec', () => {
-  it('default template de-duplicates the leading H1 against the note title', () => {
-    const spec = markdownToDocxSpec(handoutMd, { title: '机器学习讲义', template: 'default' });
+  it('default template emits v2 standard spec and de-duplicates the leading H1 against the note title', () => {
+    const spec = markdownToDocxSpec(handoutMd, { title: '机器学习讲义', template: 'default', locale: 'zh-CN' });
     expect(spec.title).toBe('机器学习讲义');
+    expect(spec.formatVersion).toBe(2);
+    expect(spec.layout).toBe('standard');
     expect(spec.template).toBeUndefined();
     expect(spec.blocks[0]).toEqual({ type: 'paragraph', text: '概述段落。' });
   });
@@ -169,15 +304,48 @@ describe('markdownToDocxSpec', () => {
     expect(distinctSpec.blocks[0]).toEqual({ type: 'heading', level: 1, text: '高数第一章：极限与连续' });
   });
 
-  it('handout template promotes headings so sections are level 1', () => {
-    const spec = markdownToDocxSpec(handoutMd, { title: '机器学习讲义', template: 'handout', date: '2026年10月4日' });
+  it('handout template emits Cornell layout and promotes headings so sections become level 1 cue anchors', () => {
+    const spec = markdownToDocxSpec(handoutMd, {
+      title: '机器学习讲义',
+      template: 'handout',
+      date: '2026年12月6日',
+      locale: 'zh-CN',
+    });
+    expect(spec.formatVersion).toBe(2);
+    expect(spec.layout).toBe('cornell');
     expect(spec.template).toBe('handout');
-    expect(spec.date).toBe('2026年10月4日');
+    expect(spec.date).toBe('2026年12月6日');
+    expect(spec.labels?.cornellCuesHeader).toBe('线索与疑问');
     const headings = spec.blocks.filter((b) => b.type === 'heading');
     expect(headings).toEqual([
       { type: 'heading', level: 1, text: '一、梯度下降' },
       { type: 'heading', level: 2, text: '学习率' },
     ]);
+  });
+});
+
+describe('print preview guides & appearance cache contracts', () => {
+  it('computes page guide offsets accurately across manual --- section breaks and overflow pages', () => {
+    // Section 1 is 1200px (> 1000px page height -> guide at page 1), manual hr occupies 200..240,
+    // Section 2 starts at 1240 and is 1300px tall (-> guide at page 3 because section 1 consumed pages 1..2).
+    const guides = computePageGuideOffsets({
+      pageHeightPx: 1000,
+      paddingTopPx: 40,
+      totalHeightPx: 2540,
+      sectionHeightsPx: [1200, 1300],
+      segmentRanges: [
+        { start: 0, end: 1200 },
+        { start: 1240, end: 2540 },
+      ],
+    });
+    expect(guides).toEqual([
+      { offsetPx: 1040, page: 1 },
+      { offsetPx: 2280, page: 3 },
+    ]);
+  });
+
+  it('caps noteAppearance cache entries with a bounded LRU limit', () => {
+    expect(MAX_APPEARANCE_CACHE_ENTRIES).toBe(2000);
   });
 });
 

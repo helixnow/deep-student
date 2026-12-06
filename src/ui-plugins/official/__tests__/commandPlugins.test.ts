@@ -67,7 +67,7 @@ describe('official command plugins (FE-B1)', () => {
     const k = await boot();
     expect(k.list()).not.toContain('dstu.ui.dev');
     expect(ids(k.registries.commands.list()).filter((id) => id.startsWith('dev.'))).toEqual([]);
-    expect(k.registries.commands.list()).toHaveLength(88);
+    expect(k.registries.commands.list()).toHaveLength(94);
   });
 
   it('lets a community plugin add a command and rejects one that claims an official id', async () => {

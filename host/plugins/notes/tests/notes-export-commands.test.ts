@@ -1,5 +1,6 @@
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import JSZip from 'jszip';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
@@ -13,6 +14,7 @@ import notes from '../index.ts';
 import { configureNotesRepository, noteRepository } from '../repository/notes.ts';
 import paths from '../../../platform/paths/index.ts';
 import vfsRepos from '../../vfs-repos/index.ts';
+import { buildZip } from './zip-fixture.ts';
 
 type Host = Awaited<ReturnType<typeof createTestHost>>;
 type Storage = ReturnType<typeof createStorageService>;
@@ -142,5 +144,149 @@ describe('notes export/import commands', () => {
       error_type: 'FileSystem',
       message: expect.stringContaining('读取暂存上传文件失败'),
     });
+  }, 120000);
+
+  it('exports VFS nested folders as SSOT and restores folder hierarchy on re-import', async () => {
+    const db = storage.database('vfs');
+    for (const existing of noteRepository.listNotes(null, 100, 0, db)) {
+      noteRepository.purgeNote(existing.id, db);
+    }
+    db.exec('DELETE FROM folder_items; DELETE FROM folders;');
+
+    const now = Date.now();
+    host.ctx.vfsRepo.folders.createFolder(db, {
+      id: 'fld_course',
+      title: '课程笔记',
+      sortOrder: 0,
+      isExpanded: true,
+      isFavorite: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+    host.ctx.vfsRepo.folders.createFolder(db, {
+      id: 'fld_la',
+      parentId: 'fld_course',
+      title: '线性代数',
+      sortOrder: 0,
+      isExpanded: true,
+      isFavorite: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+    host.ctx.vfsRepo.folders.createFolder(db, {
+      id: 'fld_empty',
+      title: '待整理空目录',
+      sortOrder: 1,
+      isExpanded: false,
+      isFavorite: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const created = noteRepository.createNoteInFolder(
+      { title: '行列式展开', content: '拉普拉斯展开定理', tags: ['线代'], props: { course: '线性代数' } },
+      'fld_la',
+      db,
+    );
+
+    const exportPath = join(storage.locations.activeDir, 'vfs-folder-ssot.zip');
+    const exported = await host.invoke<ExportResponse>('notes_export', {
+      request: { output_path: exportPath, include_versions: true },
+    });
+    expect(exported.note_count).toBe(1);
+
+    const zip = await JSZip.loadAsync(readFileSync(exportPath));
+    const manifest = JSON.parse(await zip.file('manifest.json')!.async('string')) as {
+      folders?: string[];
+    };
+    expect(manifest.folders).toEqual(expect.arrayContaining(['课程笔记', '课程笔记/线性代数', '待整理空目录']));
+    const mdEntry = zip.file(`notes/课程笔记/线性代数/行列式展开_${created.id}.md`);
+    expect(mdEntry).not.toBeNull();
+    expect(await mdEntry!.async('string')).toContain('folder: 课程笔记/线性代数');
+    const docJson = JSON.parse(await zip.file('_versions/notes/0.json')!.async('string')) as {
+      id: string;
+      folder_path?: string | null;
+    };
+    expect(docJson.id).toBe(created.id);
+    expect(docJson.folder_path).toBe('课程笔记/线性代数');
+
+    noteRepository.purgeNote(created.id, db);
+    db.exec('DELETE FROM folder_items; DELETE FROM folders;');
+
+    const imported = await host.invoke<ImportResponse>('notes_import', {
+      request: { file_path: exportPath, conflict_strategy: 'overwrite' },
+    });
+    expect(imported.note_count).toBe(1);
+
+    const restored = noteRepository.listNotes(null, 10, 0, db);
+    expect(restored).toHaveLength(1);
+    expect(restored[0]!.title).toBe('行列式展开');
+    expect(restored[0]!.props).toEqual({ course: '线性代数' });
+    const loc = noteRepository.getNoteLocation(restored[0]!.id, db);
+    expect(loc?.folderPath).toBe('课程笔记/线性代数');
+    const emptyFolderRow = db.get<{ title: string }>(
+      "SELECT title FROM folders WHERE title='待整理空目录' AND deleted_at IS NULL",
+    );
+    expect(emptyFolderRow?.title).toBe('待整理空目录');
+  }, 120000);
+
+  it('imports external Obsidian Vault ZIP with root notes, Notion hex filenames, relative images, and ![[wikilink]] embeds', async () => {
+    const db = storage.database('vfs');
+    for (const existing of noteRepository.listNotes(null, 100, 0, db)) {
+      noteRepository.purgeNote(existing.id, db);
+    }
+    db.exec('DELETE FROM folder_items; DELETE FROM folders;');
+
+    const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
+    const enc = (text: string) => new TextEncoder().encode(text);
+    const vaultZip = buildZip([
+      { name: '.obsidian/workspace.json', bytes: enc('{"main":{}}') },
+      { name: '__MACOSX/._Index.md', bytes: enc('appledouble') },
+      {
+        name: 'Index.md',
+        bytes: enc([
+          '---',
+          'tags: [moc, vault]',
+          'course: CS101',
+          '---',
+          '总览入口 ![[Pasted image 2026.png|420]]，行内代码 `![[Pasted image 2026.png]]` 保持不变。',
+        ].join('\n')),
+      },
+      {
+        name: 'Notes/图论基础 a1b2c3d4e5f678901234567890abcdef.md',
+        bytes: enc('# 图论基础\n\n见示意图 ![最短路](../assets/graph%20demo.png)\n'),
+      },
+      { name: 'Attachments/Pasted image 2026.png', bytes: pngBytes },
+      { name: 'assets/graph demo.png', bytes: pngBytes },
+    ]);
+
+    const zipPath = join(storage.locations.activeDir, 'obsidian-vault.zip');
+    writeFileSync(zipPath, vaultZip);
+
+    const imported = await host.invoke<ImportResponse>('notes_import', {
+      request: { file_path: zipPath, conflict_strategy: 'skip' },
+    });
+    expect(imported.note_count).toBe(2);
+    expect(imported.attachment_count).toBe(2);
+
+    const allNotes = noteRepository.listNotes(null, 20, 0, db);
+    const indexNote = allNotes.find((n) => n.title === 'Index');
+    const graphNote = allNotes.find((n) => n.title === '图论基础');
+    expect(indexNote).toBeDefined();
+    expect(graphNote).toBeDefined();
+
+    expect(indexNote!.tags).toEqual(['moc', 'vault']);
+    expect(indexNote!.props).toEqual({ course: 'CS101' });
+    const indexBody = noteRepository.getNoteContent(indexNote!.id, db) ?? '';
+    const embedMatch = indexBody.match(/!\[Pasted image 2026\]\((notes_assets\/[^)\r\n]+)\)/);
+    expect(embedMatch).not.toBeNull();
+    expect(indexBody).toContain('`![[Pasted image 2026.png]]`');
+    expect(existsSync(join(storage.locations.activeDir, decodeURI(embedMatch![1]!)))).toBe(true);
+
+    expect(noteRepository.getNoteLocation(graphNote!.id, db)?.folderPath).toBe('Notes');
+    const graphBody = noteRepository.getNoteContent(graphNote!.id, db) ?? '';
+    const relMatch = graphBody.match(/!\[最短路\]\((notes_assets\/[^)\r\n]+)\)/);
+    expect(relMatch).not.toBeNull();
+    expect(existsSync(join(storage.locations.activeDir, decodeURI(relMatch![1]!)))).toBe(true);
   }, 120000);
 });

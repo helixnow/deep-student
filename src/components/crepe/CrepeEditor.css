@@ -43,13 +43,14 @@
 }
 
 /* Constrain editor root & ProseMirror column so wide KaTeX / code blocks scroll inside their container on 360px screens. */
-/* stylelint-disable-next-line selector-class-pattern */
+/* stylelint-disable selector-class-pattern */
 .crepe-editor-wrapper,
 .crepe-editor-wrapper .milkdown,
 .crepe-editor-wrapper .milkdown .ProseMirror {
   min-width: 0;
   max-width: 100%;
 }
+/* stylelint-enable selector-class-pattern */
 
 /* Center display-mode KaTeX blocks (including promoted standalone single-line $$...$$) and allow horizontal scroll on narrow screens. */
 .milkdown .milkdown-code-block .preview .katex-display,
@@ -62,8 +63,7 @@
   margin: 0.75em 0;
   padding-block: 2px;
   text-align: center;
-  overflow-x: auto;
-  overflow-y: hidden;
+  overflow: auto hidden;
   overscroll-behavior-x: contain;
 }
 

@@ -38,7 +38,7 @@ export function materializeMarkdownView(api: CrepeEditorApi, markdown: string): 
   });
 }
 
-export const MAX_NOTE_CONTENT_BYTES = 1024 * 1024;
+export const MAX_NOTE_CONTENT_BYTES = 5 * 1024 * 1024;
 export const noteContentBytes = (markdown: string): number => new TextEncoder().encode(markdown).byteLength;
 
 export type RetainedNoteDraft = { markdown: string; error: string; previousMarkdown?: string };

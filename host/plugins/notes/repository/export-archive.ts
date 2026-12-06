@@ -37,18 +37,117 @@ interface FolderEntry {
   children: string[];
 }
 
-function buildFolderPathsFlat(noteIds: ReadonlySet<string>, preferences: Map<string, unknown>): Map<string, string> {
+interface VfsFolderSnapshot {
+  noteFolderPaths: Map<string, string>;
+  allFolderPaths: string[];
+  mountedNoteIds: Set<string>;
+}
+
+interface ExportBundle extends SubjectBundle {
+  vfsFolders: VfsFolderSnapshot;
+}
+
+interface ExportNoteWithFolder extends ExportNote {
+  folder_path?: string;
+}
+
+interface ManifestWithFolders extends Manifest {
+  folders: string[];
+}
+
+function collectVfsFolderSnapshot(conn: SqlExecutor): VfsFolderSnapshot {
+  const empty: VfsFolderSnapshot = {
+    noteFolderPaths: new Map(),
+    allFolderPaths: [],
+    mountedNoteIds: new Set(),
+  };
+  let tablesPresent = 0;
+  try {
+    tablesPresent = Number(conn.get<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('folders','folder_items')",
+    )?.count ?? 0);
+  } catch (error) {
+    notesLog.debugError('[notes] skipping VFS folder query on minimal schema', error);
+    return empty;
+  }
+  if (tablesPresent < 2) return empty;
+
+  const activeFolders = new Map<string, { parentId: string | null; title: string }>();
+  for (const row of conn.all<{ id: string; parent_id: string | null; title: string }>(
+    'SELECT id, parent_id, title FROM folders WHERE deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC',
+  )) {
+    activeFolders.set(row.id, { parentId: row.parent_id, title: row.title });
+  }
+
+  const resolvedPathByFolderId = new Map<string, string | null>();
+  const resolveFolderPath = (folderId: string): string | null => {
+    if (resolvedPathByFolderId.has(folderId)) return resolvedPathByFolderId.get(folderId) ?? null;
+    const segments: string[] = [];
+    const visited = new Set<string>();
+    let cursor: string | null = folderId;
+    while (cursor !== null) {
+      if (visited.has(cursor)) {
+        resolvedPathByFolderId.set(folderId, null);
+        return null;
+      }
+      visited.add(cursor);
+      const folder = activeFolders.get(cursor);
+      if (folder === undefined) {
+        resolvedPathByFolderId.set(folderId, null);
+        return null;
+      }
+      const safe = sanitizeFilename(folder.title);
+      segments.push(safe.length > 0 ? safe : '未命名文件夹');
+      cursor = folder.parentId;
+    }
+    segments.reverse();
+    const path = segments.join('/');
+    const normalized = path.length > 0 ? path : null;
+    resolvedPathByFolderId.set(folderId, normalized);
+    return normalized;
+  };
+
+  const uniqueFolderPaths = new Set<string>();
+  for (const folderId of activeFolders.keys()) {
+    const path = resolveFolderPath(folderId);
+    if (path !== null) uniqueFolderPaths.add(path);
+  }
+
+  const noteFolderPaths = new Map<string, string>();
+  const mountedNoteIds = new Set<string>();
+  for (const row of conn.all<{ item_id: string; folder_id: string | null }>(
+    "SELECT item_id, folder_id FROM folder_items WHERE item_type='note' AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC",
+  )) {
+    mountedNoteIds.add(row.item_id);
+    if (row.folder_id !== null && !noteFolderPaths.has(row.item_id)) {
+      const path = resolveFolderPath(row.folder_id);
+      if (path !== null) noteFolderPaths.set(row.item_id, path);
+    }
+  }
+
+  return {
+    noteFolderPaths,
+    allFolderPaths: [...uniqueFolderPaths].sort(compareUtf8),
+    mountedNoteIds,
+  };
+}
+
+function parsePreferenceFolders(preferences: Map<string, unknown>): {
+  folders: Map<string, FolderEntry>;
+  rootChildren: string[];
+} {
   const entry = [...preferences.entries()]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .find(([key]) => key.includes('notes_folders') || key.includes('notes.pref'));
   const value = entry?.[1];
-  const result = new Map<string, string>();
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return result;
+  const folders = new Map<string, FolderEntry>();
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { folders, rootChildren: [] };
+  }
   const obj = value as Record<string, unknown>;
   const rawFolders = obj.folders;
   const rootChildren = Array.isArray(obj.rootChildren)
     ? obj.rootChildren.filter((item): item is string => typeof item === 'string') : [];
-  const folders = new Map<string, FolderEntry>();
   if (rawFolders !== null && typeof rawFolders === 'object' && !Array.isArray(rawFolders)) {
     for (const [folderId, raw] of Object.entries(rawFolders as Record<string, unknown>)) {
       if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue;
@@ -60,6 +159,16 @@ function buildFolderPathsFlat(noteIds: ReadonlySet<string>, preferences: Map<str
       });
     }
   }
+  return { folders, rootChildren };
+}
+
+function buildFolderPathsFlat(
+  noteIds: ReadonlySet<string>,
+  preferences: Map<string, unknown>,
+): { notePaths: Map<string, string>; allFolderPaths: string[] } {
+  const { folders, rootChildren } = parsePreferenceFolders(preferences);
+  const notePaths = new Map<string, string>();
+  const folderSet = new Set<string>();
   const visited = new Set<string>();
   const visit = (current: string, prefix: string[]) => {
     if (visited.has(current)) return;
@@ -69,14 +178,15 @@ function buildFolderPathsFlat(noteIds: ReadonlySet<string>, preferences: Map<str
       const next = [...prefix];
       const safe = sanitizeFilename(folder.title);
       if (safe.length > 0) next.push(safe);
+      if (next.length > 0) folderSet.add(next.join('/'));
       for (const child of folder.children) visit(child, next);
     } else if (noteIds.has(current)) {
       const path = prefix.join('/');
-      if (path.length > 0) result.set(current, path);
+      if (path.length > 0) notePaths.set(current, path);
     }
   };
   for (const child of rootChildren) visit(child, []);
-  return result;
+  return { notePaths, allFolderPaths: [...folderSet].sort(compareUtf8) };
 }
 
 function buildMarkdownPath(folderPath: string | undefined, safeTitle: string, id: string): string {
@@ -161,7 +271,7 @@ function collectAllPreferences(settings: SettingsStore): Map<string, unknown> {
 function collectBundle(
   options: ExportOptions,
   noteFilter: ReadonlySet<string> | null,
-): SubjectBundle {
+): ExportBundle {
   // Rust holds `unchecked_transaction()` (BEGIN) while reading current
   // documents and their revision timelines so autosave cannot swap a resource
   // mid-export. Materialize everything before releasing the read snapshot.
@@ -180,7 +290,7 @@ function collectBundle(
 function collectBundleSnapshot(
   options: ExportOptions,
   noteFilter: ReadonlySet<string> | null,
-): SubjectBundle {
+): ExportBundle {
   const notes: ExportNote[] = [];
   let listed: VfsNote[];
   try {
@@ -218,7 +328,8 @@ function collectBundleSnapshot(
       relations: collectRelations(options.conn, note.id),
     });
   }
-  if (notes.length === 0) return { notes, attachments: [], preferences: new Map(), revisions: [] };
+  const vfsFolders = collectVfsFolderSnapshot(options.conn);
+  if (notes.length === 0) return { notes, attachments: [], preferences: new Map(), revisions: [], vfsFolders };
 
   const revisions: NoteRevision[] = [];
   if (options.includeVersions) {
@@ -264,7 +375,7 @@ function collectBundleSnapshot(
     attachments.push({ relative_path: normalized, absolute_path: absolute });
   }
   attachments.sort((a, b) => (a.relative_path < b.relative_path ? -1 : a.relative_path > b.relative_path ? 1 : 0));
-  return { notes, attachments, preferences: collectAllPreferences(options.settings), revisions };
+  return { notes, attachments, preferences: collectAllPreferences(options.settings), revisions, vfsFolders };
 }
 
 function defaultExportName(): string {
@@ -296,7 +407,8 @@ function buildManifest(
   attachments: AttachmentInternal[],
   revisions: NoteRevision[],
   preferences: ManifestPreference[],
-): Manifest {
+  folders: string[],
+): ManifestWithFolders {
   return {
     schema_version: SCHEMA_VERSION,
     exported_at: toRfc3339(),
@@ -306,6 +418,7 @@ function buildManifest(
     version_count: revisions.length,
     preferences,
     subjects: [],
+    folders,
   };
 }
 
@@ -347,7 +460,7 @@ export async function exportSingle(options: ExportOptions, noteId: string): Prom
 
 async function writeArchive(
   options: ExportOptions,
-  bundle: SubjectBundle,
+  bundle: ExportBundle,
   single: ExportNote | null,
 ): Promise<ExportSummary> {
   const outputPath = resolveOutputPath(options.outputPath, options, single);
@@ -359,7 +472,30 @@ async function writeArchive(
   }
   const zip = new JSZip();
   const noteIds = new Set(bundle.notes.map((note) => note.id));
-  const folderPaths = buildFolderPathsFlat(noteIds, bundle.preferences);
+  const hasVfsHierarchy = bundle.vfsFolders.mountedNoteIds.size > 0 || bundle.vfsFolders.allFolderPaths.length > 0;
+  const legacyFolders = hasVfsHierarchy ? null : buildFolderPathsFlat(noteIds, bundle.preferences);
+  const folderPaths = new Map<string, string>();
+  if (hasVfsHierarchy) {
+    for (const noteId of noteIds) {
+      const vfsPath = bundle.vfsFolders.noteFolderPaths.get(noteId);
+      if (vfsPath !== undefined) folderPaths.set(noteId, vfsPath);
+    }
+  } else if (legacyFolders !== null) {
+    for (const [noteId, path] of legacyFolders.notePaths) {
+      folderPaths.set(noteId, path);
+    }
+  }
+
+  const manifestFolderSet = new Set<string>(folderPaths.values());
+  if (single === null) {
+    const sourceFolderList = hasVfsHierarchy
+      ? bundle.vfsFolders.allFolderPaths
+      : (legacyFolders?.allFolderPaths ?? []);
+    for (const folderPath of sourceFolderList) {
+      if (folderPath.length > 0) manifestFolderSet.add(folderPath);
+    }
+  }
+  const manifestFolders = [...manifestFolderSet].sort(compareUtf8);
 
   for (const note of bundle.notes) {
     const path = buildMarkdownPath(folderPaths.get(note.id), sanitizeFilename(note.title), note.id);
@@ -368,7 +504,11 @@ async function writeArchive(
 
   const index = documentsIndex(bundle);
   for (const [i, note] of bundle.notes.entries()) {
-    writeJsonEntry(zip, `_versions/notes/${i}.json`, note);
+    const folderPath = folderPaths.get(note.id);
+    const serializedNote: ExportNoteWithFolder = folderPath !== undefined
+      ? { ...note, folder_path: folderPath }
+      : note;
+    writeJsonEntry(zip, `_versions/notes/${i}.json`, serializedNote);
   }
   for (const [i, revision] of bundle.revisions.entries()) {
     writeJsonEntry(zip, `_versions/history/${i}.json`, revision);
@@ -392,7 +532,9 @@ async function writeArchive(
     }
   }
 
-  const manifest = buildManifest(options, bundle.notes, bundle.attachments, bundle.revisions, preferenceEntries);
+  const manifest = buildManifest(
+    options, bundle.notes, bundle.attachments, bundle.revisions, preferenceEntries, manifestFolders,
+  );
   zip.file('manifest.json', JSON.stringify(manifest, null, 2));
 
   const exportedAt = civilTime(nowEpochNanos(), false);

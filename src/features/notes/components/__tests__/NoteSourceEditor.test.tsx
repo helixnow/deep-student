@@ -185,5 +185,16 @@ describe('NoteSourceEditor', () => {
       ref.current?.openSearch();
     });
     expect(container.querySelector('.cm-search')).toBeInTheDocument();
+
+    act(() => {
+      ref.current?.openSearch('strike');
+    });
+    const searchInput = container.querySelector('.cm-search input[name="search"]') as HTMLInputElement | null;
+    expect(searchInput?.value).toBe('strike');
+    const selectedText = view.state.sliceDoc(
+      view.state.selection.main.from,
+      view.state.selection.main.to,
+    );
+    expect(selectedText).toBe('strike');
   });
 });

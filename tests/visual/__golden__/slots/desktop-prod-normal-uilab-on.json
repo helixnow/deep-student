@@ -4131,6 +4131,112 @@
       },
       {
         "category": "notes",
+        "description": "Open or create today's study note (Daily Note)",
+        "execute": "ƒ",
+        "icon": "<CalendarCheckIcon>",
+        "id": "notes.open-daily",
+        "isEnabled": "ƒ",
+        "keywords": [
+          "daily",
+          "daily note",
+          "today",
+          "journal",
+          "今日笔记",
+          "每日笔记",
+          "学习日志",
+          "日记"
+        ],
+        "name": "Open Daily Study Note",
+        "priority": 96,
+        "visibleInViews": [
+          "workbench"
+        ],
+        "workbenchApps": [
+          "notes"
+        ]
+      },
+      {
+        "category": "notes",
+        "description": "Open course notes table, mastery kanban, and review schedule views",
+        "execute": "ƒ",
+        "icon": "<KanbanIcon>",
+        "id": "notes.open-course-base",
+        "isEnabled": "ƒ",
+        "keywords": [
+          "base",
+          "course",
+          "table",
+          "kanban",
+          "database",
+          "课程视图",
+          "多维表格",
+          "看板",
+          "数据库",
+          "复习日程"
+        ],
+        "name": "Open Course Notes Base View",
+        "priority": 95,
+        "visibleInViews": [
+          "workbench"
+        ],
+        "workbenchApps": [
+          "notes"
+        ]
+      },
+      {
+        "category": "notes",
+        "description": "Explore bidirectional links across the global knowledge graph",
+        "execute": "ƒ",
+        "icon": "<GraphIcon>",
+        "id": "notes.open-global-graph",
+        "isEnabled": "ƒ",
+        "keywords": [
+          "graph",
+          "knowledge graph",
+          "network",
+          "backlinks",
+          "知识图谱",
+          "全局图谱",
+          "关系网络",
+          "双链"
+        ],
+        "name": "Open Global Knowledge Graph",
+        "priority": 94,
+        "visibleInViews": [
+          "workbench"
+        ],
+        "workbenchApps": [
+          "notes"
+        ]
+      },
+      {
+        "category": "notes",
+        "description": "Split or merge side-by-side note panes",
+        "execute": "ƒ",
+        "icon": "<SplitHorizontalIcon>",
+        "id": "notes.toggle-split-pane",
+        "isEnabled": "ƒ",
+        "keywords": [
+          "split",
+          "split pane",
+          "side by side",
+          "dual pane",
+          "双栏",
+          "分屏",
+          "左右对照",
+          "并排阅读"
+        ],
+        "name": "Toggle Split Pane",
+        "priority": 91,
+        "visibleInViews": [
+          "workbench"
+        ],
+        "workbenchApps": [
+          "notes"
+        ]
+      },
+      {
+        "category": "notes",
         "description": "Show/hide notes sidebar",
         "execute": "ƒ",
         "icon": "<SidebarSimpleIcon>",
@@ -4216,6 +4322,63 @@
         ],
         "workbenchApps": [
           "mindmap",
+          "notes"
+        ]
+      },
+      {
+        "category": "notes",
+        "description": "Mask highlights, clozes, and formulas for in-place active recall",
+        "execute": "ƒ",
+        "icon": "<EyeSlashIcon>",
+        "id": "notes.toggle-active-recall",
+        "isEnabled": "ƒ",
+        "keywords": [
+          "active recall",
+          "cloze",
+          "mask",
+          "memorize",
+          "背诵",
+          "遮挡",
+          "主动回忆",
+          "挖空自测"
+        ],
+        "name": "Toggle Active Recall Mode",
+        "priority": 87,
+        "visibleInViews": [
+          "learning-hub",
+          "workbench"
+        ],
+        "workbenchApps": [
+          "notes"
+        ]
+      },
+      {
+        "category": "notes",
+        "description": "Invoke inline AI assistant for refinement, derivation, and LaTeX formatting",
+        "execute": "ƒ",
+        "icon": "<MagicWandIcon>",
+        "id": "notes.open-inline-copilot",
+        "isEnabled": "ƒ",
+        "keywords": [
+          "ai",
+          "copilot",
+          "inline ai",
+          "derive",
+          "refine",
+          "AI助手",
+          "原位AI",
+          "推导",
+          "润色",
+          "公式"
+        ],
+        "name": "Open Inline AI Writing & Derivation Assistant",
+        "priority": 86,
+        "shortcut": "mod+j",
+        "visibleInViews": [
+          "learning-hub",
+          "workbench"
+        ],
+        "workbenchApps": [
           "notes"
         ]
       },

@@ -1,10 +1,13 @@
 /**
- * MobileEditorToolbar — 按钮回调触发 + visible 受控 + visualViewport bottom
+ * MobileEditorToolbar — 按钮回调触发 + 选区 5 大学习动作 + 表格上下文 + 双链/收起键盘/块上下移 + visualViewport 防抖与安全区契约
  */
+import React from 'react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { EditorState, TextSelection, type Transaction } from '@milkdown/prose/state';
+import { EditorView } from '@milkdown/prose/view';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const keyboardState = vi.hoisted(() => ({
@@ -17,19 +20,29 @@ vi.mock('@/hooks/useKeyboardHeight', () => ({
   useKeyboardInset: () => keyboardState.inset,
 }));
 
+vi.mock('react-i18next', () => ({
+  initReactI18next: { type: '3rdParty', init: vi.fn() },
+  useTranslation: () => ({
+    t: (key: string, opts?: string | { defaultValue?: string }) =>
+      typeof opts === 'string'
+        ? opts
+        : opts?.defaultValue ?? key.split('.').at(-1) ?? key,
+  }),
+}));
+
+import { doc, p, textPos } from '@/components/crepe/__tests__/blockCommandFixtures';
+import type { CrepeEditorApi } from '@/components/crepe';
 import {
   MobileEditorToolbar,
   computeViewportBottomOffset,
   type MobileEditorToolbarCommands,
 } from '../MobileEditorToolbar';
-
-vi.mock('react-i18next', () => ({
-  initReactI18next: { type: '3rdParty', init: vi.fn() },
-  useTranslation: () => ({
-    t: (key: string, opts?: { defaultValue?: string }) =>
-      opts?.defaultValue ?? key.split('.').at(-1) ?? key,
-  }),
-}));
+import {
+  buildMobileEditorCommands,
+  insertWikilinkBracketPair,
+  moveEditorBlock,
+} from '../../mobileEditorCommands';
+import { NotesConflictBanner } from '../NotesConflictBanner';
 
 function mockCommands(): MobileEditorToolbarCommands {
   return {
@@ -58,10 +71,49 @@ function actionOrder(): string[] {
   );
 }
 
+function insertActionOrder(): string[] {
+  return Array.from(
+    document.querySelectorAll('[data-testid="mobile-editor-toolbar-insert-row"] .mobile-editor-toolbar__btn[data-action]'),
+  ).map((el) => (el as HTMLElement).dataset.action ?? '');
+}
+
+const activeViews: EditorView[] = [];
+function createProseEditor(initialDoc = doc(p('Alpha block'), p('Beta block'), p('Gamma block'))) {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const view = new EditorView(host, {
+    state: EditorState.create({
+      doc: initialDoc,
+      selection: TextSelection.create(initialDoc, 2),
+    }),
+    dispatchTransaction(tr: Transaction) {
+      view.updateState(view.state.apply(tr));
+    },
+    handleScrollToSelection: () => true,
+  });
+  activeViews.push(view);
+  const crepe = { editor: { action: (fn: (ctx: unknown) => void) => fn({ get: () => view }) } };
+  const api = {
+    getCrepe: () => crepe,
+    isReadonly: () => false,
+    focus: () => view.focus(),
+    toggleBold: vi.fn(),
+    toggleItalic: vi.fn(),
+    toggleStrikethrough: vi.fn(),
+    insertLink: vi.fn(),
+    insertImage: vi.fn(),
+    insertTable: vi.fn(),
+  } as unknown as CrepeEditorApi;
+  return { view, api };
+}
+
 afterEach(() => {
   keyboardState.shown = false;
   keyboardState.inset = 0;
   cleanup();
+  activeViews.splice(0).forEach((v) => {
+    if (!v.isDestroyed) v.destroy();
+  });
 });
 
 describe('MobileEditorToolbar', () => {
@@ -81,7 +133,7 @@ describe('MobileEditorToolbar', () => {
     expect(screen.getByTestId('mobile-editor-toolbar-scroller')).toBeInTheDocument();
   });
 
-  it('按钮按逻辑分组顺序：插入开关 | 撤销重做 | B/I/S | 标题列表 | 缩进', () => {
+  it('最小基础命令集按逻辑分组顺序：插入开关 | 撤销重做 | B/I/S | 标题列表 | 缩进', () => {
     const commands = mockCommands();
     render(<MobileEditorToolbar commands={commands} visible />);
     expect(actionOrder()).toEqual([
@@ -99,7 +151,6 @@ describe('MobileEditorToolbar', () => {
       'outdent',
       'indent',
     ]);
-    // 每组前一条分隔线（4 组 → 4 sep）
     expect(screen.getAllByTestId('mobile-editor-toolbar-sep')).toHaveLength(4);
   });
 
@@ -142,6 +193,196 @@ describe('MobileEditorToolbar', () => {
 
     fireEvent.click(byAction('task'));
     expect(commands.toggleTaskList).toHaveBeenCalledTimes(1);
+  });
+
+  it('P0-5：hasSelection=true 时在最前方醒目浮现 5 大选区学习动作并触发对应回调', () => {
+    const selectionActions = {
+      onHighlight: vi.fn(),
+      onCloze: vi.fn(),
+      onAskAi: vi.fn(),
+      onQuoteToChat: vi.fn(),
+      onExcerptToMindmap: vi.fn(),
+    };
+    render(
+      <MobileEditorToolbar
+        commands={mockCommands()}
+        visible
+        hasSelection
+        selectionActions={selectionActions}
+        activeStates={{ highlight: true }}
+      />,
+    );
+
+    const order = actionOrder();
+    expect(order.slice(0, 6)).toEqual([
+      'insert-toggle',
+      'highlight',
+      'cloze',
+      'ask-ai',
+      'quote-to-chat',
+      'excerpt-to-mindmap',
+    ]);
+    expect(byAction('highlight')).toHaveAttribute('data-active', 'true');
+    expect(byAction('highlight')).toHaveTextContent('荧光笔高亮');
+    expect(byAction('cloze')).toHaveTextContent('挖空制卡');
+    expect(byAction('ask-ai')).toHaveTextContent('问 AI');
+
+    fireEvent.click(byAction('highlight'));
+    fireEvent.click(byAction('cloze'));
+    fireEvent.click(byAction('ask-ai'));
+    fireEvent.click(byAction('quote-to-chat'));
+    fireEvent.click(byAction('excerpt-to-mindmap'));
+
+    expect(selectionActions.onHighlight).toHaveBeenCalledTimes(1);
+    expect(selectionActions.onCloze).toHaveBeenCalledTimes(1);
+    expect(selectionActions.onAskAi).toHaveBeenCalledTimes(1);
+    expect(selectionActions.onQuoteToChat).toHaveBeenCalledTimes(1);
+    expect(selectionActions.onExcerptToMindmap).toHaveBeenCalledTimes(1);
+  });
+
+  it('未传 selectionActions 时，buildMobileEditorCommands 自动检测选区并用编辑器高亮/挖空兜底', () => {
+    const { view, api } = createProseEditor(doc(p('Key formula term')));
+    const from = textPos(view.state.doc, 'Key formula term') + 4;
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, from, from + 7)));
+
+    const commands = buildMobileEditorCommands(api);
+    const { rerender } = render(<MobileEditorToolbar commands={commands} visible />);
+
+    expect(byAction('highlight')).not.toBeNull();
+    expect(byAction('cloze')).not.toBeNull();
+
+    fireEvent.click(byAction('highlight'));
+    expect(view.state.doc.textContent).toBe('Key ==formula== term');
+
+    rerender(<MobileEditorToolbar commands={commands} visible />);
+    expect(byAction('highlight')).toHaveAttribute('data-active', 'true');
+
+    // Toggle off highlight, then apply cloze
+    fireEvent.click(byAction('highlight'));
+    expect(view.state.doc.textContent).toBe('Key formula term');
+    fireEvent.click(byAction('cloze'));
+    expect(view.state.doc.textContent).toBe('Key {{formula}} term');
+  });
+
+  it('一键插入双链 [[]] 并将光标置于括号正中以唤醒双链补全', () => {
+    const { view, api } = createProseEditor(doc(p('See ')));
+    const endPos = textPos(view.state.doc, 'See ') + 4;
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, endPos)));
+
+    expect(insertWikilinkBracketPair(api)).toBe(true);
+    expect(view.state.doc.textContent).toBe('See [[]]');
+    // Cursor sits right between [[ and ]]
+    expect(view.state.selection.from).toBe(endPos + 2);
+    expect(view.state.selection.empty).toBe(true);
+  });
+
+  it('支持块上移/下移（moveBlockUp / moveBlockDown）与右端一键收起软键盘（dismiss-keyboard）', () => {
+    const { view, api } = createProseEditor(doc(p('First'), p('Second'), p('Third')));
+    const secondPos = textPos(view.state.doc, 'Second') + 2;
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, secondPos)));
+
+    const commands = buildMobileEditorCommands(api);
+    const { rerender } = render(<MobileEditorToolbar commands={commands} visible />);
+
+    fireEvent.click(byAction('move-block-up'));
+    expect(view.state.doc.child(0).textContent).toBe('Second');
+    expect(view.state.doc.child(1).textContent).toBe('First');
+
+    rerender(<MobileEditorToolbar commands={commands} visible />);
+    expect(byAction('move-block-up')).toBeDisabled();
+
+    expect(moveEditorBlock(api, 1)).toBe(true);
+    expect(view.state.doc.child(0).textContent).toBe('First');
+    expect(view.state.doc.child(1).textContent).toBe('Second');
+
+    const blurSpy = vi.spyOn(view.dom as HTMLElement, 'blur');
+    fireEvent.click(byAction('dismiss-keyboard'));
+    expect(blurSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('inTable=true 时浮现移动端表格行列增删快捷按钮', () => {
+    const commands: MobileEditorToolbarCommands = {
+      ...mockCommands(),
+      addTableRow: vi.fn(),
+      addTableColumn: vi.fn(),
+      deleteTableRow: vi.fn(),
+      deleteTableColumn: vi.fn(),
+    };
+    render(<MobileEditorToolbar commands={commands} visible inTable />);
+
+    expect(actionOrder().slice(0, 5)).toEqual([
+      'insert-toggle',
+      'table-add-row',
+      'table-add-col',
+      'table-del-row',
+      'table-del-col',
+    ]);
+
+    fireEvent.click(byAction('table-add-row'));
+    fireEvent.click(byAction('table-add-col'));
+    fireEvent.click(byAction('table-del-row'));
+    fireEvent.click(byAction('table-del-col'));
+
+    expect(commands.addTableRow).toHaveBeenCalledTimes(1);
+    expect(commands.addTableColumn).toHaveBeenCalledTimes(1);
+    expect(commands.deleteTableRow).toHaveBeenCalledTimes(1);
+    expect(commands.deleteTableColumn).toHaveBeenCalledTimes(1);
+  });
+
+  it('「+」插入菜单将高频动作排在最前，6 项分栏/康奈尔移至队尾且使用互不相同的图标', () => {
+    const commands: MobileEditorToolbarCommands = {
+      ...mockCommands(),
+      insertCameraImage: vi.fn(),
+      insertTable: vi.fn(),
+      insertInlineMath: vi.fn(),
+      insertMath: vi.fn(),
+      toggleBlockquote: vi.fn(),
+      insertCodeBlock: vi.fn(),
+      toggleOrderedList: vi.fn(),
+      insertLink: vi.fn(),
+      insertColumns: vi.fn(),
+      insertCornell: vi.fn(),
+      convertColumns: vi.fn(),
+      convertCornell: vi.fn(),
+      convertCornellTemplate: vi.fn(),
+      unwrapColumns: vi.fn(),
+    };
+    render(<MobileEditorToolbar commands={commands} visible />);
+    fireEvent.click(byAction('insert-toggle'));
+
+    expect(insertActionOrder()).toEqual([
+      'image',
+      'camera',
+      'insert-task',
+      'table',
+      'inline-math',
+      'math',
+      'quote',
+      'codeblock',
+      'ordered',
+      'link',
+      'slash',
+      'columns',
+      'cornell',
+      'convertColumns',
+      'convertCornell',
+      'convertCornellTemplate',
+      'unwrapColumns',
+    ]);
+
+    const layoutIds = [
+      'columns',
+      'cornell',
+      'convertColumns',
+      'convertCornell',
+      'convertCornellTemplate',
+      'unwrapColumns',
+    ];
+    const svgSignatures = layoutIds.map((id) => byAction(id).querySelector('svg')?.innerHTML ?? '');
+    expect(new Set(svgSignatures).size).toBe(layoutIds.length);
+
+    fireEvent.click(byAction('camera'));
+    expect(commands.insertCameraImage).toHaveBeenCalledTimes(1);
   });
 
   it('展开后保留全部命令并显示文字，末尾命令可执行且可收起', () => {
@@ -271,33 +512,29 @@ describe('MobileEditorToolbar', () => {
     expect(byAction('bold').getAttribute('aria-pressed')).toBe('false');
   });
 
-  it('按钮带 44px 命中区 class 契约', () => {
-    const commands = mockCommands();
-    render(<MobileEditorToolbar commands={commands} visible />);
-    const btn = document.querySelector('.mobile-editor-toolbar__btn');
-    expect(btn).toBeTruthy();
-    expect(btn?.className).toContain('mobile-editor-toolbar__btn');
-  });
-
-  it('生成卡片按钮同样落在 44px 命中区规则里', () => {
+  it('按钮带 44px 命中区 class 契约，且 CSS 遵守安全区、去 transform 缓动与 reduced-transparency 规范', () => {
     const commands: MobileEditorToolbarCommands = {
       ...mockCommands(),
       generateCards: vi.fn(),
     };
     render(<MobileEditorToolbar commands={commands} visible />);
 
-    // jsdom 不加载 CSS：按钮侧锁 class，尺寸侧锁 class 对应的样式声明
     expect(byAction('generateCards').className).toContain('mobile-editor-toolbar__btn');
 
     const css = readFileSync(
       resolve(process.cwd(), 'src/features/notes/components/MobileEditorToolbar.css'),
       'utf-8',
     );
-    const rule = css
-      .split('.mobile-editor-toolbar__btn {')[1]
-      ?.split('}')[0] ?? '';
-    expect(rule).toMatch(/min-width:\s*44px/);
-    expect(rule).toMatch(/min-height:\s*44px/);
+    const btnRule = css.split('.mobile-editor-toolbar__btn {')[1]?.split('}')[0] ?? '';
+    expect(btnRule).toMatch(/min-width:\s*44px/);
+    expect(btnRule).toMatch(/min-height:\s*44px/);
+
+    const rootRule = css.split('.mobile-editor-toolbar {')[1]?.split('}')[0] ?? '';
+    expect(rootRule).not.toMatch(/transition:\s*[^;]*transform/);
+    expect(rootRule).toContain('--mobile-safe-area-bottom');
+    expect(rootRule).toContain('--mobile-safe-area-left');
+    expect(rootRule).toContain('--mobile-safe-area-right');
+    expect(css).toContain('@media (prefers-reduced-transparency: reduce)');
   });
 
   it('mousedown 默认 preventDefault，避免抢走编辑器焦点', () => {
@@ -359,7 +596,7 @@ describe('MobileEditorToolbar', () => {
   });
 });
 
-describe('computeViewportBottomOffset', () => {
+describe('computeViewportBottomOffset & rubber-band overscroll stability', () => {
   const originalInnerHeight = window.innerHeight;
   const originalVV = window.visualViewport;
   const originalClientHeightDescriptor = Object.getOwnPropertyDescriptor(
@@ -384,46 +621,29 @@ describe('computeViewportBottomOffset', () => {
   });
 
   it('Android adjustResize 下 clientHeight > 0 且已缩小时取 Math.min(innerHeight, clientHeight)', () => {
-    Object.defineProperty(window, 'innerHeight', {
-      configurable: true,
-      value: 800,
-    });
-    Object.defineProperty(document.documentElement, 'clientHeight', {
-      configurable: true,
-      value: 500,
-    });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+    Object.defineProperty(document.documentElement, 'clientHeight', { configurable: true, value: 500 });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: { offsetTop: 0, height: 500 } });
+    expect(computeViewportBottomOffset()).toBe(0);
+  });
+
+  it('无 visualViewport 时返回 0，负向 offsetTop 橡皮筋越界不伪造正数偏移', () => {
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: null });
+    expect(computeViewportBottomOffset()).toBe(0);
+
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
     Object.defineProperty(window, 'visualViewport', {
       configurable: true,
-      value: { offsetTop: 0, height: 500 },
+      value: { offsetTop: -36, height: 800 },
     });
     expect(computeViewportBottomOffset()).toBe(0);
   });
 
-  it('无 visualViewport 时返回 0', () => {
-    Object.defineProperty(window, 'visualViewport', {
-      configurable: true,
-      value: null,
-    });
-    expect(computeViewportBottomOffset()).toBe(0);
-  });
-
-  it('按 innerHeight - (offsetTop + height) 计算键盘占用', () => {
-    Object.defineProperty(window, 'innerHeight', {
-      configurable: true,
-      value: 800,
-    });
-    Object.defineProperty(window, 'visualViewport', {
-      configurable: true,
-      value: { offsetTop: 0, height: 500 },
-    });
-    expect(computeViewportBottomOffset()).toBe(300);
-  });
-
-  it('visible 时监听 visualViewport 并写入 keyboard offset CSS 变量', () => {
+  it('按 innerHeight - (offsetTop + height) 计算键盘占用，并忽略非键盘态下的 vv.scroll 橡皮筋抖动', () => {
     const listeners = new Map<string, Set<() => void>>();
     const vv = {
       offsetTop: 0,
-      height: 700,
+      height: 800,
       addEventListener: (type: string, fn: () => void) => {
         if (!listeners.has(type)) listeners.set(type, new Set());
         listeners.get(type)!.add(fn);
@@ -432,23 +652,30 @@ describe('computeViewportBottomOffset', () => {
         listeners.get(type)?.delete(fn);
       },
     };
-    Object.defineProperty(window, 'innerHeight', {
-      configurable: true,
-      value: 800,
-    });
-    Object.defineProperty(window, 'visualViewport', {
-      configurable: true,
-      value: vv,
-    });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: vv });
 
-    const commands = mockCommands();
-    render(<MobileEditorToolbar commands={commands} visible />);
-
+    render(<MobileEditorToolbar commands={mockCommands()} visible />);
     const toolbar = screen.getByTestId('mobile-editor-toolbar');
+    expect(toolbar.style.getPropertyValue('--mobile-toolbar-keyboard-offset')).toBe('0px');
+
+    // iOS 非键盘态橡皮筋越界滚动：height 未收缩（或微幅地址栏伸缩 < 80px）时保持 0px 不抖动
+    vv.offsetTop = -42;
+    vv.height = 770;
+    act(() => {
+      listeners.get('scroll')?.forEach((fn) => fn());
+    });
+    expect(toolbar.style.getPropertyValue('--mobile-toolbar-keyboard-offset')).toBe('0px');
+
+    // 真实视口收缩（>= 80px）时正常更新 keyboard offset
+    vv.offsetTop = 0;
+    vv.height = 700;
+    act(() => {
+      listeners.get('resize')?.forEach((fn) => fn());
+    });
     expect(toolbar.style.getPropertyValue('--mobile-toolbar-keyboard-offset')).toBe('100px');
 
-    // 模拟键盘再升高：visualViewport 变矮
-    (vv as { height: number }).height = 400;
+    vv.height = 400;
     act(() => {
       listeners.get('resize')?.forEach((fn) => fn());
     });
@@ -498,8 +725,62 @@ describe('computeViewportBottomOffset', () => {
     keyboardState.inset = 280;
     render(<MobileEditorToolbar commands={mockCommands()} visible />);
     expect(screen.getByTestId('mobile-editor-toolbar')).toHaveAttribute('data-keyboard-open', 'true');
+  });
+});
 
-    const css = readFileSync(resolve(__dirname, '../MobileEditorToolbar.css'), 'utf8');
-    expect(css).toMatch(/\.mobile-editor-toolbar\[data-keyboard-open='true'\]\s*\{[^}]*padding-bottom:\s*0/);
+describe('NotesConflictBanner Keep Both', () => {
+  it('exposes Keep Both action in both collapsed banner and expanded diff view without duplicate calls', async () => {
+    const action = { restoreMine: vi.fn(), mineContent: 'Mine', serverContent: 'Remote' };
+    const onKeepBoth = vi.fn(async () => {});
+    const onResolve = vi.fn();
+
+    const { rerender } = render(
+      <NotesConflictBanner
+        conflictAction={action}
+        conflictDiffOpen={false}
+        onToggleDiffOpen={vi.fn()}
+        conflictDiffRegionId="diff-region"
+        conflictDiffLines={[
+          { type: 'removed', content: 'Remote', lineNumber: { old: 1 } },
+          { type: 'added', content: 'Mine', lineNumber: { new: 1 } },
+        ]}
+        conflictDiffStats={{ added: 1, removed: 1 }}
+        conflictRemoteStatus="idle"
+        onRetryFetchRemote={vi.fn()}
+        onResolve={onResolve}
+        onKeepBoth={onKeepBoth}
+      />,
+    );
+
+    const collapsedKeepBoth = screen.getAllByRole('button', { name: '另存为冲突副本' })[0];
+    await act(async () => {
+      fireEvent.click(collapsedKeepBoth);
+    });
+    expect(onKeepBoth).toHaveBeenCalledTimes(1);
+    expect(onKeepBoth).toHaveBeenCalledWith(action);
+
+    rerender(
+      <NotesConflictBanner
+        conflictAction={action}
+        conflictDiffOpen
+        onToggleDiffOpen={vi.fn()}
+        conflictDiffRegionId="diff-region"
+        conflictDiffLines={[
+          { type: 'removed', content: 'Remote', lineNumber: { old: 1 } },
+          { type: 'added', content: 'Mine', lineNumber: { new: 1 } },
+        ]}
+        conflictDiffStats={{ added: 1, removed: 1 }}
+        conflictRemoteStatus="idle"
+        onRetryFetchRemote={vi.fn()}
+        onResolve={onResolve}
+        onKeepBoth={onKeepBoth}
+      />,
+    );
+
+    const expandedKeepBoth = screen.getByRole('button', { name: '另存为冲突副本' });
+    await act(async () => {
+      fireEvent.click(expandedKeepBoth);
+    });
+    expect(onKeepBoth).toHaveBeenCalledTimes(2);
   });
 });

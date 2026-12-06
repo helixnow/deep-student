@@ -23,6 +23,7 @@ import {
   type EditorInstanceContext,
 } from '@/ui-plugins/official/editor/editorSlots';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { debugLog } from '../../../debug-panel/debugMasterSwitch';
 import { showGlobalNotification } from '../../UnifiedNotification';
 import {
@@ -57,6 +58,9 @@ import {
 
 type OptionalUiKernel = ReturnType<typeof useOptionalUiKernel>;
 type BlockMenuSlotEntries = readonly SlotEntry<EditorBlockMenuContribution>[] | undefined;
+
+const isCoarsePointer = (): boolean =>
+  typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
 
 export interface UseCrepeBlockMenuOptions {
   isReady: boolean;
@@ -385,6 +389,7 @@ export function useCrepeBlockMenu({
       openHandleMenu(getMenuHandle(event.target) ?? current.handle);
     };
     const onHandleKeyDown = (event: KeyboardEvent) => {
+      if (isComposingKeyEvent(event)) return;
       if (event.key !== 'Enter' && event.key !== ' ') return;
       if (!(event.target instanceof Element)) return;
       const operation = event.target.closest('.milkdown-block-handle .operation-item');
@@ -492,13 +497,17 @@ export function useCrepeBlockMenu({
     const top = Math.max(8, Math.min(blockMenu.y, window.innerHeight - rect.height - 8));
     if (left !== blockMenu.x) el.style.left = `${left}px`;
     if (top !== blockMenu.y) el.style.top = `${top}px`;
-    el.focus({ preventScroll: true });
+    if (!isCoarsePointer()) {
+      el.focus({ preventScroll: true });
+    }
   }, [blockMenu]);
 
   useLayoutEffect(() => {
     if (blockMenuActive < 0) return;
     const item = blockMenuElRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')[blockMenuActive];
-    item?.focus({ preventScroll: true });
+    if (!isCoarsePointer()) {
+      item?.focus({ preventScroll: true });
+    }
     item?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [blockMenuActive]);
 
@@ -517,6 +526,7 @@ export function useCrepeBlockMenu({
   // 全局点击/键盘导航/typeahead/输入关闭监听
   const handleGlobalMenuEvent = useCallback(
     (event: Event) => {
+      if (event instanceof KeyboardEvent && isComposingKeyEvent(event)) return;
       if (!blockMenu) return;
       if (event instanceof KeyboardEvent) {
         if (event.key === 'Escape' || event.key === 'Tab') {
@@ -615,7 +625,7 @@ export function useCrepeBlockMenu({
     [blockMenu, handleGlobalBeforeInput, handleGlobalMenuEvent],
   );
 
-  // 📱 Android 系统返回键：块菜单打开时先关菜单（overlay 级），避免返回键穿透到
+  // Android 系统返回键：块菜单打开时先关菜单（overlay 级），避免返回键穿透到
   // 底层视图/导航。仅随开合注册注销，菜单位置变化不重挂 handler。
   const blockMenuOpen = !!blockMenu;
   useEffect(() => {

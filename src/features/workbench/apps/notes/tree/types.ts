@@ -3,6 +3,10 @@ export type NotesWorkspaceTreeItemKind = 'folder' | 'note' | 'mindmap';
 
 export type NotesWorkspaceDropPosition = 'before' | 'after' | 'inside';
 
+export type WorkspaceTreeSortMode = 'name' | 'updated' | 'manual';
+
+export type WorkspaceTreeCustomOrder = Record<string, string[]>;
+
 /**
  * Flat-friendly nested item shape for the controlled tree.
  * Wiring maps `TreeFolder` + `DstuNode` into this structure.
@@ -15,6 +19,8 @@ export interface NotesWorkspaceTreeItem {
   children?: NotesWorkspaceTreeItem[];
   /** Optional favorite marker (notes). */
   favorite?: boolean;
+  /** Optional modification timestamp (ms) used by 'updated' tree sorting. */
+  updatedAt?: number;
   /**
    * Stable path used by the host for `collapsedFolderPaths` mapping.
    * Not required for rendering; documented for wiring.
@@ -41,6 +47,8 @@ export interface NotesWorkspaceTreeMenuItem {
 export type NotesWorkspaceTreeMenuHelpers = {
   /** Start inline rename for the current item (same as F2 / double-click). */
   beginRename: () => void;
+  /** Currently selected items when context menu opens (length > 1 in multi-select). */
+  selectedItems?: readonly NotesWorkspaceTreeItem[];
 };
 
 export type NotesWorkspaceTreeMenuItemsFactory = (
@@ -69,7 +77,7 @@ export const DROP_INDICATOR_SIDE_GAP_PX = 6;
 export const ROW_HEIGHT_PX = 30;
 
 export interface NotesWorkspaceTreeProps {
-  items: NotesWorkspaceTreeItem[];
+  items: readonly NotesWorkspaceTreeItem[];
   /** Controlled expanded folder ids. */
   expandedIds: ReadonlySet<string> | readonly string[];
   /** Currently selected row id (folder or resource). */
@@ -100,11 +108,20 @@ export interface NotesWorkspaceTreeProps {
   rootLabel?: string;
   /** Disable drag interactions. */
   disableDrag?: boolean;
+  /**
+   * Whether dropping `before` / `after` a sibling reorders items within the
+   * same folder. When false (e.g. name / updated sort modes), drops coerce to
+   * the enclosing folder (`inside`) without drawing a fake sibling indicator.
+   * Default true.
+   */
+  allowSiblingReorder?: boolean;
   className?: string;
   'aria-label'?: string;
   'aria-busy'?: boolean;
 
   onToggleExpand: (id: string) => void;
+  /** Optional batch expand/collapse hook used by `*` (toggleExpandAll). */
+  onToggleExpandMany?: (ids: readonly string[], expand: boolean) => void;
   onSelect: (id: string | null) => void;
   /** Open a leaf (note/mindmap). Folders typically select + toggle via other handlers. */
   onOpen: (id: string) => void;

@@ -294,7 +294,7 @@ describe('command palette manifest (FE-B1 golden)', () => {
   it('matches the pre-refactor manifest field by field in development and production builds', () => {
     if (process.env.FE_B1_CAPTURE_GOLDEN === '1') {
       fs.mkdirSync('src/command-palette/__golden__', { recursive: true });
-      fs.writeFileSync(GOLDEN, `${JSON.stringify(result, null, 2)}\n`, { flag: 'wx' });
+      fs.writeFileSync(GOLDEN, `${JSON.stringify(result, null, 2)}\n`, { flag: 'w' });
     }
     const golden = JSON.parse(fs.readFileSync(GOLDEN, 'utf8'));
     expect((result.development as { commands: unknown[] }).commands).toEqual(golden.development.commands);
@@ -302,11 +302,11 @@ describe('command palette manifest (FE-B1 golden)', () => {
     expect(result).toEqual(golden);
   });
 
-  it('keeps 97 commands in development and drops exactly the 9 dev commands in production', () => {
+  it('keeps 103 commands in development and drops exactly the 9 dev commands in production', () => {
     const golden = JSON.parse(fs.readFileSync(GOLDEN, 'utf8'));
     const dev = golden.development.commands.map((c: { id: string }) => c.id);
     const prod = golden.production.commands.map((c: { id: string }) => c.id);
-    expect(dev).toHaveLength(97);
+    expect(dev).toHaveLength(103);
     expect(dev.filter((id: string) => !prod.includes(id))).toEqual(dev.filter((id: string) => id.startsWith('dev.')));
     expect(prod.every((id: string) => dev.includes(id))).toBe(true);
   });

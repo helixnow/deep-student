@@ -1,15 +1,16 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  ArrowSquareOut,
   CaretDown,
   Check,
   CircleNotch,
-  WarningCircle,
-  Note,
+  LinkSimple,
   MagnifyingGlass,
+  Note,
+  WarningCircle,
 } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { Input } from '@/components/ui/shad/Input';
@@ -28,6 +29,12 @@ export interface QuestionUserNoteSectionProps {
   onChangeNoteText: (value: string) => void;
   onBlurNote: () => void;
   onSaveNote: () => void;
+  /** 已绑定的正式学习笔记 ID（来自 note_learning_relations） */
+  linkedNoteId?: string | null;
+  /** 将当前错题心得一键沉淀为正式 Markdown 学习笔记并建立双向关联 */
+  onSaveAsLinkedNote?: () => void;
+  /** 打开已关联的正式学习笔记 */
+  onOpenLinkedNote?: (noteId: string) => void;
 }
 
 export const QuestionUserNoteSection: React.FC<QuestionUserNoteSectionProps> = ({
@@ -40,46 +47,70 @@ export const QuestionUserNoteSection: React.FC<QuestionUserNoteSectionProps> = (
   onChangeNoteText,
   onBlurNote,
   onSaveNote,
+  linkedNoteId,
+  onSaveAsLinkedNote,
+  onOpenLinkedNote,
 }) => {
   const { t } = useTranslation('practice');
 
   return (
-    <div>
+    <div className="space-y-1.5">
       {isEditingNote ? (
         <div className="ui-rise-in space-y-2 rounded-xl border border-border/45 bg-foreground/[0.015] p-3">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium flex items-center gap-1.5 text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
               <Note size={14} className="text-warning" />
               {t('editor.myNotes')}
-              {/* 自动保存指示 */}
               {noteSaveState === 'saving' && (
-                <span className="flex items-center gap-1 text-xs text-muted-foreground font-normal">
+                <span className="flex items-center gap-1 text-xs font-normal text-muted-foreground">
                   <CircleNotch size={12} className="animate-spin" />
                   {t('editor.noteSaving')}
                 </span>
               )}
               {noteSaveState === 'saved' && (
-                <span className="ui-rise-in flex items-center gap-1 text-xs text-success font-normal">
+                <span className="ui-rise-in flex items-center gap-1 text-xs font-normal text-success">
                   <Check size={12} />
                   {t('editor.noteSaved')}
                 </span>
               )}
               {noteSaveState === 'error' && (
-                <span className="flex items-center gap-1 text-xs text-destructive font-normal">
+                <span className="flex items-center gap-1 text-xs font-normal text-destructive">
                   <WarningCircle size={12} />
                   {t('editor.noteSaveFailed')}
                 </span>
               )}
             </span>
-            <DsButton
-              variant="primary"
-              size="sm"
-              onClick={onSaveNote}
-              disabled={!canUpdateNote || noteSaveState === 'saving'}
-              className="!h-9 sm:!h-7 !px-2.5 text-xs [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]"
-            >
-              {t('editor.noteDone')}
-            </DsButton>
+            <div className="flex items-center gap-1.5">
+              {linkedNoteId && onOpenLinkedNote ? (
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => onOpenLinkedNote(linkedNoteId)}
+                  className="gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <ArrowSquareOut size={13} />
+                  <span>{t('editor.openLinkedNote', '打开关联笔记')}</span>
+                </DsButton>
+              ) : onSaveAsLinkedNote && noteText.trim().length > 0 ? (
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={onSaveAsLinkedNote}
+                  className="gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <LinkSimple size={13} />
+                  <span>{t('editor.promoteToStudyNote', '沉淀为学习笔记')}</span>
+                </DsButton>
+              ) : null}
+              <DsButton
+                size="sm"
+                onClick={onSaveNote}
+                disabled={!canUpdateNote || noteSaveState === 'saving'}
+                className="px-2.5 text-xs"
+              >
+                {t('editor.noteDone')}
+              </DsButton>
+            </div>
           </div>
           <Textarea
             value={noteText}
@@ -88,37 +119,64 @@ export const QuestionUserNoteSection: React.FC<QuestionUserNoteSectionProps> = (
             placeholder={t('editor.notePlaceholder')}
             rows={3}
             autoFocus
-            className="resize-none rounded-lg border border-border/50 bg-background p-2.5 text-sm transition-colors focus-visible:border-primary/45 focus-visible:ring-0 [@media(pointer:coarse)]:text-lg"
+            className="resize-none rounded-lg border border-border/50 bg-background p-2.5 text-sm transition-colors focus-visible:border-primary/45 focus-visible:ring-0 [@media(pointer:coarse)]:text-base"
           />
           <p className="text-xs text-muted-foreground/60">
             {t('editor.noteAutoSaveHint')}
           </p>
         </div>
       ) : savedUserNote ? (
-        <DsButton
-          variant="ghost"
-          size="sm"
-          onClick={onStartEdit}
-          disabled={!canUpdateNote}
-          className="w-full !justify-start !h-auto min-h-9 !rounded-lg !px-3 !py-2 bg-foreground/[0.025] hover:bg-foreground/[0.045] text-left"
-        >
-          <div className="space-y-1 w-full">
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Note size={14} className="text-warning" />
-              <span className="font-medium text-foreground/85">{t('editor.myNotes')}</span>
+        <div className="space-y-1">
+          <DsButton
+            variant="ghost"
+            size="sm"
+            onClick={onStartEdit}
+            disabled={!canUpdateNote}
+            className="!h-auto min-h-9 w-full !justify-start !rounded-lg bg-foreground/[0.025] !px-3 !py-2 text-left hover:bg-foreground/[0.045]"
+          >
+            <div className="w-full space-y-1">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Note size={14} className="text-warning" />
+                <span className="font-medium text-foreground/85">{t('editor.myNotes')}</span>
+              </div>
+              <p className="line-clamp-2 w-full whitespace-normal text-left text-sm text-muted-foreground">
+                {savedUserNote}
+              </p>
             </div>
-            <p className="text-sm text-muted-foreground line-clamp-2 text-left w-full">
-              {savedUserNote}
-            </p>
-          </div>
-        </DsButton>
+          </DsButton>
+          {(linkedNoteId && onOpenLinkedNote) || onSaveAsLinkedNote ? (
+            <div className="flex justify-end">
+              {linkedNoteId && onOpenLinkedNote ? (
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => onOpenLinkedNote(linkedNoteId)}
+                  className="gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <ArrowSquareOut size={13} />
+                  <span>{t('editor.openLinkedNote', '打开关联笔记')}</span>
+                </DsButton>
+              ) : onSaveAsLinkedNote ? (
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={onSaveAsLinkedNote}
+                  className="gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <LinkSimple size={13} />
+                  <span>{t('editor.promoteToStudyNote', '沉淀为学习笔记')}</span>
+                </DsButton>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
       ) : (
         <DsButton
           variant="ghost"
           size="sm"
           onClick={onStartEdit}
           disabled={!canUpdateNote}
-          className="!h-9 sm:!h-7 !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] text-xs text-muted-foreground hover:text-foreground gap-1.5"
+          className="gap-1.5 px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
         >
           <Note size={14} />
           <span>+ {t('editor.myNotes')}</span>
@@ -170,7 +228,6 @@ export const QuestionJumperPopover: React.FC<QuestionJumperPopoverProps> = ({
         </DsButton>
       </PopoverTrigger>
       <PopoverContent className="w-[min(20rem,calc(100vw-2rem))] p-3.5" align="center" side="top" sideOffset={8}>
-        {/* 搜索框 */}
         <div className="relative mb-3">
           <MagnifyingGlass size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <Input
@@ -178,18 +235,16 @@ export const QuestionJumperPopover: React.FC<QuestionJumperPopoverProps> = ({
             value={searchQuery}
             onChange={(e) => onSearchQueryChange(e.target.value)}
             placeholder={t('editor.searchPlaceholder')}
-            className="h-9 sm:h-8 pl-8 text-sm [@media(pointer:coarse)]:text-lg"
+            className="h-9 pl-8 text-sm sm:h-8 [@media(pointer:coarse)]:text-base"
           />
         </div>
-        <div className="text-xs text-muted-foreground mb-2">
+        <div className="mb-2 text-xs text-muted-foreground">
           {filteredQuestionIndices
             ? t('editor.foundCount', { count: filteredQuestionIndices.length })
             : t('editor.jumpToQuestion')}
         </div>
-        <CustomScrollArea
-          className="max-h-48"
-          viewportClassName="grid grid-cols-6 sm:grid-cols-8 gap-1.5"
-          fullHeight={false}
+        <div
+          className="grid max-h-48 grid-cols-6 gap-1.5 overflow-y-auto overscroll-contain pr-0.5 sm:grid-cols-8"
           onWheel={(event) => event.stopPropagation()}
         >
           {(filteredQuestionIndices || questions.map((_, idx) => idx)).map((idx) => {
@@ -201,13 +256,14 @@ export const QuestionJumperPopover: React.FC<QuestionJumperPopoverProps> = ({
                 variant="ghost"
                 size="icon"
                 iconOnly
+                aria-label={`${t('editor.jumpToQuestion')} ${idx + 1}`}
                 onClick={() => {
                   onJumpToIndex(idx);
                   onSearchQueryChange('');
                 }}
                 className={cn(
-                  '!w-full !h-9 sm:!w-7 sm:!h-7 [@media(pointer:coarse)]:!w-full [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] !rounded-lg border font-mono text-xs tabular-nums [content-visibility:auto] [contain-intrinsic-size:auto_28px]',
-                  idx === currentIndex && 'border-primary bg-primary text-primary-foreground font-semibold',
+                  '!h-9 !w-full !rounded-lg border font-mono text-xs tabular-nums [contain-intrinsic-size:auto_28px] [content-visibility:auto] sm:!h-7 sm:!w-7',
+                  idx === currentIndex && 'border-primary bg-primary font-semibold text-primary-foreground',
                   idx !== currentIndex && status === 'mastered' && 'border-success/35 bg-success/[0.08] text-success hover:bg-success/15',
                   idx !== currentIndex && status === 'review' && 'border-warning/35 bg-warning/[0.08] text-warning hover:bg-warning/15',
                   idx !== currentIndex && status === 'new' && 'border-border/45 bg-foreground/[0.02] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
@@ -218,8 +274,8 @@ export const QuestionJumperPopover: React.FC<QuestionJumperPopoverProps> = ({
               </DsButton>
             );
           })}
-        </CustomScrollArea>
-        <div className="flex items-center gap-3 mt-3 pt-2 border-t border-border/35 text-2xs text-muted-foreground">
+        </div>
+        <div className="mt-3 flex items-center gap-3 border-t border-border/35 pt-2 text-2xs text-muted-foreground">
           <span className="inline-flex items-center gap-1.5 text-success">
             <span className="h-3 w-3 rounded-[3px] border border-success/35 bg-success/[0.08]" aria-hidden="true" />
             {t('editor.legendMastered')}
