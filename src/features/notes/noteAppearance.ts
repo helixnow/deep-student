@@ -267,7 +267,6 @@ interface AppearanceEntry {
 /** 有界 LRU 缓存上限，避免 5,000+ 篇笔记树快速滚动时无限驻留内存 */
 export const MAX_APPEARANCE_CACHE_ENTRIES = 2000;
 const MAX_CONCURRENT_ICON_IPC = 6;
-const ICON_BATCH_COALESCE_MS = 16;
 
 const entries = new Map<string, AppearanceEntry>();
 const EMPTY_SNAPSHOT: AppearanceSnapshot = {
@@ -334,12 +333,12 @@ async function loadAppearance(noteId: string): Promise<void> {
 
 /**
  * 列表/树节点图标微批次并发受控队列：
- * - 16ms 帧合并去重，快速滚出视口并卸载的行在出队前直接丢弃，零 IPC 浪费；
- * - 最多 6 条并发 getPref，杜绝 5,000 节点滚动时瞬发数百次 IPC 阻塞主通道。
+ * - 同帧微任务合并去重（滚动防抖由 NoteGlyph 层的 SCROLL_SETTLE_MS 守门），快速卸载的行在出队前直接丢弃，零 IPC 浪费；
+ * - 最多 6 条并发 getPref，杜绝 5,000 节点挂载时瞬发数百次 IPC 阻塞主通道。
  */
 const queuedIconNoteIds = new Set<string>();
 let activeIconLoads = 0;
-let iconFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let iconFlushScheduled = false;
 
 function pumpIconLoadQueue(): void {
   while (activeIconLoads < MAX_CONCURRENT_ICON_IPC && queuedIconNoteIds.size > 0) {
@@ -367,11 +366,12 @@ function enqueueIconAppearanceLoad(noteId: string): () => void {
     return () => {};
   }
   queuedIconNoteIds.add(noteId);
-  if (iconFlushTimer === null) {
-    iconFlushTimer = setTimeout(() => {
-      iconFlushTimer = null;
+  if (!iconFlushScheduled) {
+    iconFlushScheduled = true;
+    queueMicrotask(() => {
+      iconFlushScheduled = false;
       pumpIconLoadQueue();
-    }, ICON_BATCH_COALESCE_MS);
+    });
   }
   return () => {
     queuedIconNoteIds.delete(noteId);
