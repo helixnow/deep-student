@@ -75,6 +75,7 @@
     "chatanki_analyze": "ChatAnki Analyze",
     "chatanki_check_anki_connect": "ChatAnki Check AnkiConnect",
     "note_read": "Read Note",
+    "note_links": "Query Note Links",
     "note_append": "Append Note",
     "note_replace": "Replace Note",
     "note_set": "Set Note",

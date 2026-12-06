@@ -166,24 +166,25 @@ describe('NoteContentView Wave 2 — barrel diet, IPC waterfall, backlinks & fin
     expect(/\p{Extended_Pictographic}/u.test(raw)).toBe(false);
   });
 
-  it('collapses open/switch IPC waterfall by reusing pre-read node token, caching line window setting, and avoiding prop-echo reloads', async () => {
+  it('collapses open/switch IPC waterfall by running OCC snapshot concurrently with cached line window setting and avoiding prop-echo reloads', async () => {
     const nodeA = makeNode({ id: 'note_1', path: '/note_1', name: 'Note 1', updatedAt: 1000 });
     const { rerender } = render(<NoteContentView node={nodeA} isActive />);
 
     await screen.findByTestId('mock-crepe-editor');
-    expect(mocks.get).not.toHaveBeenCalled();
+    expect(mocks.get).toHaveBeenCalledTimes(1);
     expect(mocks.getContent).toHaveBeenCalledTimes(1);
     expect(mocks.loadLineWindow).toHaveBeenCalledTimes(1);
 
     // Same noteId with updated metadata/name from parent echo should NOT re-fetch content
     rerender(<NoteContentView node={{ ...nodeA, name: 'Note 1 Renamed', updatedAt: 1500 }} isActive />);
+    expect(mocks.get).toHaveBeenCalledTimes(1);
     expect(mocks.getContent).toHaveBeenCalledTimes(1);
 
-    // Switching to another note reuses cached line-window setting and skips redundant dstu.get
+    // Switching to another note reuses cached line-window setting within the mounted view
     const nodeB = makeNode({ id: 'note_2', path: '/note_2', name: 'Note 2', updatedAt: 2000 });
     rerender(<NoteContentView node={nodeB} isActive />);
     await waitFor(() => expect(mocks.editorProps?.noteId).toBe('note_2'));
-    expect(mocks.get).not.toHaveBeenCalled();
+    expect(mocks.get).toHaveBeenCalledTimes(2);
     expect(mocks.getContent).toHaveBeenCalledTimes(2);
     expect(mocks.loadLineWindow).toHaveBeenCalledTimes(1);
   });
@@ -198,11 +199,11 @@ describe('NoteContentView Wave 2 — barrel diet, IPC waterfall, backlinks & fin
     render(<NoteContentView node={node} isActive />);
 
     const retryBtn = await screen.findByRole('button', { name: '重试' });
-    expect(mocks.get).not.toHaveBeenCalled();
+    expect(mocks.get).toHaveBeenCalledTimes(1);
 
     fireEvent.click(retryBtn);
     await screen.findByTestId('mock-crepe-editor');
-    expect(mocks.get).toHaveBeenCalledTimes(1);
+    expect(mocks.get).toHaveBeenCalledTimes(2);
     expect(mocks.getContent).toHaveBeenCalledTimes(2);
   });
 
@@ -279,6 +280,10 @@ describe('NoteContentView Wave 2 — barrel diet, IPC waterfall, backlinks & fin
   it('triggers syncWikiLinksAfterNoteRename only on committed title changes and preserves sync across note-switch flush', async () => {
     const nodeA = makeNode({ id: 'note_a', path: '/note_a', name: 'Old Lecture' });
     const nodeB = makeNode({ id: 'note_b', path: '/note_b', name: 'Next Lecture' });
+    mocks.get.mockImplementation(async (path: string) => ({
+      ok: true,
+      value: path === '/note_a' ? nodeA : nodeB,
+    }));
 
     const { rerender } = render(<NoteContentView node={nodeA} isActive />);
     await screen.findByTestId('mock-crepe-editor');

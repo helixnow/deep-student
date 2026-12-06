@@ -132,42 +132,11 @@ function loadNotesPublicBridge(): Promise<NotesPublicBridge> {
   return notesPublicBridgePromise;
 }
 
-// ── 窗口化初始行数设置短 TTL 内存缓存（消除切篇时重复触发 get_setting SQLite IPC） ──
+// ── 窗口化初始行数设置短 TTL 实例缓存（消除同一视图内连续切篇时重复触发 get_setting SQLite IPC） ──
 const LINE_WINDOW_SETTING_TTL_MS = 30_000;
-let cachedLineWindowValue: number | null = null;
-let cachedLineWindowAt = 0;
-let cachedLineWindowLoaderRef: unknown = null;
-let inflightLineWindowPromise: Promise<number> | null = null;
-
-async function getCachedInitialLineWindowSetting(): Promise<number> {
-  if (cachedLineWindowLoaderRef !== loadInitialLineWindowSetting) {
-    cachedLineWindowLoaderRef = loadInitialLineWindowSetting;
-    cachedLineWindowValue = null;
-    cachedLineWindowAt = 0;
-    inflightLineWindowPromise = null;
-  }
-  const now = Date.now();
-  if (cachedLineWindowValue !== null && now - cachedLineWindowAt < LINE_WINDOW_SETTING_TTL_MS) {
-    return cachedLineWindowValue;
-  }
-  if (!inflightLineWindowPromise) {
-    inflightLineWindowPromise = loadInitialLineWindowSetting()
-      .then((val) => {
-        cachedLineWindowValue = val;
-        cachedLineWindowAt = Date.now();
-        return val;
-      })
-      .finally(() => {
-        inflightLineWindowPromise = null;
-      });
-  }
-  return inflightLineWindowPromise;
-}
 
 export function resetNoteContentViewSettingCacheForTests(): void {
-  cachedLineWindowValue = null;
-  cachedLineWindowAt = 0;
-  inflightLineWindowPromise = null;
+  // Instance-scoped cache resets automatically per mount; retained for test suite compatibility.
 }
 
 // ── 零耦合纯辅助函数（对齐 openNoteEvent / focusModeOwnership / noteInputLimits 语义） ──
@@ -1118,8 +1087,34 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     });
   }
 
-  // ========== 加载笔记内容（收敛重复 IPC：初开直接复用宿主已预读节点基线，重试时强制拉新） ==========
-  const loadNoteContent = useCallback(async (options?: { forceNodeRefresh?: boolean }) => {
+  const lineWindowSettingCacheRef = useRef<{
+    value: number | null;
+    at: number;
+    inflight: Promise<number> | null;
+  }>({ value: null, at: 0, inflight: null });
+
+  const readInstanceLineWindowSetting = useCallback(async (): Promise<number> => {
+    const cache = lineWindowSettingCacheRef.current;
+    const now = Date.now();
+    if (cache.value !== null && now - cache.at < LINE_WINDOW_SETTING_TTL_MS) {
+      return cache.value;
+    }
+    if (!cache.inflight) {
+      cache.inflight = loadInitialLineWindowSetting()
+        .then((val) => {
+          cache.value = val;
+          cache.at = Date.now();
+          return val;
+        })
+        .finally(() => {
+          cache.inflight = null;
+        });
+    }
+    return cache.inflight;
+  }, []);
+
+  // ========== 加载笔记内容（严格保持 OCC 基线先于正文读取，并复用视图内窗口行数缓存与防属性回声重拉） ==========
+  const loadNoteContent = useCallback(async (_options?: { forceNodeRefresh?: boolean }) => {
     const targetNode = latestNodeRef.current;
     const currentNoteId = targetNode.id;
     const currentNotePath = targetNode.path;
@@ -1128,33 +1123,17 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     setIsLoading(true);
     setError(null);
 
-    const canReuseProvidedNode =
-      !options?.forceNodeRefresh &&
-      typeof targetNode.updatedAt === 'number' &&
-      Number.isFinite(targetNode.updatedAt) &&
-      targetNode.updatedAt > 0;
-
     let nodeResult: Awaited<ReturnType<typeof dstu.get>>;
     let result: Awaited<ReturnType<typeof dstu.getContent>>;
     let settingValue: number;
     try {
-      if (canReuseProvidedNode) {
-        const [loadedContent, loadedSettingValue] = await Promise.all([
-          dstu.getContent(currentNotePath),
-          getCachedInitialLineWindowSetting(),
-        ]);
-        nodeResult = { ok: true, value: targetNode };
-        result = loadedContent;
-        settingValue = loadedSettingValue;
-      } else {
-        const [snapshot, loadedSettingValue] = await Promise.all([
-          readOccSafeNoteSnapshot(currentNotePath),
-          getCachedInitialLineWindowSetting(),
-        ]);
-        nodeResult = snapshot.nodeResult;
-        result = snapshot.contentResult;
-        settingValue = loadedSettingValue;
-      }
+      const [snapshot, loadedSettingValue] = await Promise.all([
+        readOccSafeNoteSnapshot(currentNotePath),
+        readInstanceLineWindowSetting(),
+      ]);
+      nodeResult = snapshot.nodeResult;
+      result = snapshot.contentResult;
+      settingValue = loadedSettingValue;
     } catch (unexpected) {
       if (loadingNoteIdRef.current !== currentNoteId) return;
       setError(
@@ -1208,7 +1187,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     });
     setTags(((freshNode?.metadata?.tags ?? targetNode.metadata?.tags) as string[]) || []);
     setIsLoading(false);
-  }, [setMarkdownWindow, updateKnownBaseline]);
+  }, [readInstanceLineWindowSetting, setMarkdownWindow, updateKnownBaseline]);
 
   const loadNoteContentRef = useRef(loadNoteContent);
   loadNoteContentRef.current = loadNoteContent;
@@ -2118,8 +2097,8 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     </div>
   ) : null;
 
-  const findInPageLabel = t('notes:toolbar.find_in_page', { defaultValue: '页内查找' });
-  const backlinksLabel = t('notes:backlinks.dialogTitle', { defaultValue: '反向链接与关联' });
+  const findInPageLabel = t('notes:toolbar.find_in_page', '页内查找');
+  const backlinksLabel = t('notes:backlinks.dialogTitle', '反向链接与关联');
   const contextPanelLabel = t('notes:contextPanel.title');
 
   const standaloneHeaderActions = propertiesPanelDisabled ? undefined : (
@@ -2158,7 +2137,6 @@ const NoteContentView: React.FC<ContentViewProps> = ({
             )}
             onClick={() => setBacklinksOpen(true)}
             aria-label={backlinksLabel}
-            aria-expanded={backlinksOpen}
             aria-haspopup="dialog"
             data-testid="note-content-backlinks-trigger"
             role={isSmallScreen ? 'menuitem' : undefined}
@@ -2304,7 +2282,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
             <Suspense
               fallback={
                 <div className="p-3 text-xs text-muted-foreground" role="status">
-                  {t('common:loading', { defaultValue: '加载中…' })}
+                  {t('common:loading', '加载中…')}
                 </div>
               }
             >
@@ -2346,7 +2324,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
             <Suspense
               fallback={
                 <div className="p-3 text-xs text-muted-foreground" role="status">
-                  {t('common:loading', { defaultValue: '加载中…' })}
+                  {t('common:loading', '加载中…')}
                 </div>
               }
             >

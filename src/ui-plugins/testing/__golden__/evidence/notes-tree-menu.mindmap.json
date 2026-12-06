@@ -71,11 +71,13 @@
       "events": [],
       "tabs": [
         [
+          "章节导图",
           "章节导图 *"
         ]
       ],
       "panes": [
-        "main: mindmap-editor-mm_map"
+        "main: mindmap-editor-mm_map",
+        "right: mindmap-editor-mm_map"
       ]
     },
     "2:收藏": {

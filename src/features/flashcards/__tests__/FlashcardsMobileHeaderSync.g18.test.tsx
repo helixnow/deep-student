@@ -30,7 +30,10 @@ vi.mock('@/hooks/useBreakpoint', () => ({
   useBreakpoint: () => ({ isSmallScreen: true }),
   usePhoneLandscape: () => false,
 }));
-vi.mock('@/hooks/useEventRegistry', () => ({ useEventRegistry: vi.fn() }));
+vi.mock('@/hooks/useEventRegistry', () => ({
+  useEventRegistry: vi.fn(),
+  registerEventEntries: vi.fn(() => () => undefined),
+}));
 vi.mock('@/ui-kernel/bootstrap', () => ({ getAppKernel: () => null }));
 vi.mock('@/app/navigation/androidBackCoordinator', () => ({
   BACK_PRIORITY: { view: 1, overlay: 2 },

@@ -71,11 +71,13 @@
       "events": [],
       "tabs": [
         [
+          "收藏笔记",
           "收藏笔记 *"
         ]
       ],
       "panes": [
-        "main: note-editor-note_fav"
+        "main: note-editor-note_fav",
+        "right: note-editor-note_fav"
       ]
     },
     "2:取消收藏": {

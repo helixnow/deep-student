@@ -224,16 +224,8 @@
         "searchIcon": "\n  <svg\n    xmlns=\"http://www.w3.org/2000/svg\"\n    fill=\"none\"\n    viewBox=\"0 0 24 24\"\n    stroke-width=\"1.5\"\n    stroke=\"currentColor\"\n    class=\"w-6 h-6\"\n  >\n    <path\n      stroke-linecap=\"round\"\n      stroke-linejoin=\"round\"\n      d=\"M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607z\"\n    />\n  </svg>\n",
         "searchPlaceholder": "搜索语言",
         "theme": [
-          [
-            "…",
-            "…",
-            "…"
-          ],
-          [
-            "…",
-            "…",
-            "…"
-          ]
+          "[CompartmentInstance]",
+          "[ViewPlugin]"
         ]
       },
       "image-block": {
@@ -414,6 +406,9 @@
     "plugin$ props[] hooks[view]",
     "ds-list-item-has-checked$ props[decorations] hooks[state]",
     "MILKDOWN_LISTENER$ props[handleDOMEvents] hooks[state,view]",
+    "crepeTransclusion$ props[decorations,handleDOMEvents] hooks[state,view]",
+    "DS_MATH_LIVE_PREVIEW$ props[] hooks[view]",
+    "DS_TABLE_ENHANCEMENTS$ props[handleKeyDown] hooks[view,appendTransaction]",
     "MILKDOWN_STATE_TRACKER$ props[] hooks[state]",
     "MILKDOWN_CUSTOM_INPUTRULES$ props[handleDOMEvents,handleKeyDown,handleTextInput] hooks[state]",
     "plugin$ props[handleKeyDown] hooks[]"
@@ -449,21 +444,21 @@
   ],
   "markViews": [],
   "keys": {
-    "Enter": "#46 plugin$",
-    "Shift-Enter": "#46 plugin$",
+    "Enter": "#49 plugin$",
+    "Shift-Enter": "#49 plugin$",
     "Mod-Enter": "unhandled",
     "Backspace": "unhandled",
     "Delete": "unhandled",
-    "Tab": "#46 plugin$",
+    "Tab": "#49 plugin$",
     "Shift-Tab": "unhandled",
     "Escape": "#39 ds-block-selection$",
     "ArrowUp": "unhandled",
     "ArrowDown": "unhandled",
     "Shift-ArrowUp": "unhandled",
     "Shift-ArrowDown": "unhandled",
-    "Mod-a": "#46 plugin$",
-    "Mod-b": "#46 plugin$",
-    "Mod-i": "#46 plugin$",
+    "Mod-a": "#49 plugin$",
+    "Mod-b": "#49 plugin$",
+    "Mod-i": "#49 plugin$",
     "Mod-e": "unhandled",
     "Mod-k": "#35 plugin$",
     "Mod-d": "unhandled",
@@ -472,10 +467,10 @@
     "Mod-y": "unhandled",
     "Mod-Shift-x": "unhandled",
     "Mod-Alt-0": "unhandled",
-    "Mod-Alt-1": "#46 plugin$",
-    "Mod-Alt-2": "#46 plugin$",
-    "Mod-Alt-3": "#46 plugin$",
-    "Mod-Alt-c": "#46 plugin$",
+    "Mod-Alt-1": "#49 plugin$",
+    "Mod-Alt-2": "#49 plugin$",
+    "Mod-Alt-3": "#49 plugin$",
+    "Mod-Alt-c": "#49 plugin$",
     "Mod-Shift-7": "unhandled",
     "Mod-Shift-8": "unhandled",
     "Mod-[": "unhandled",

@@ -1,4 +1,4 @@
-import { registerEventEntries } from '@/hooks/useEventRegistry';
+import * as eventRegistryModule from '@/hooks/useEventRegistry';
 import type { VoiceInputInsertMode, VoiceInputTarget } from './types';
 
 export interface TranscriptInsertionInput {
@@ -491,11 +491,16 @@ class VoiceInputTargetRegistry {
       }
     };
 
-    registerEventEntries([
-      { target: 'document', type: 'focusin', listener: handleFocusOrPointer, options: true },
-      { target: 'document', type: 'pointerdown', listener: handleFocusOrPointer, options: true },
-      { target: 'document', type: 'selectionchange', listener: handleSelectionChange, options: true },
-    ]);
+    if (
+      Reflect.ownKeys(eventRegistryModule).includes('registerEventEntries') &&
+      typeof eventRegistryModule.registerEventEntries === 'function'
+    ) {
+      eventRegistryModule.registerEventEntries([
+        { target: 'document', type: 'focusin', listener: handleFocusOrPointer, options: true },
+        { target: 'document', type: 'pointerdown', listener: handleFocusOrPointer, options: true },
+        { target: 'document', type: 'selectionchange', listener: handleSelectionChange, options: true },
+      ]);
+    }
   }
 
   private findRegisteredOwner(node: Node | null): VoiceInputTarget | null {

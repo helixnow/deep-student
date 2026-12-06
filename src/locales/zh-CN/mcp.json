@@ -75,6 +75,7 @@
     "chatanki_analyze": "ChatAnki 预分析",
     "chatanki_check_anki_connect": "ChatAnki 检查 AnkiConnect",
     "note_read": "读取笔记",
+    "note_links": "查询笔记双链",
     "note_append": "追加笔记",
     "note_replace": "替换笔记",
     "note_set": "设置笔记",
