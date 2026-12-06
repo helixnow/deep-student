@@ -154,3 +154,122 @@ it('notes_export_docx without a blocks array still generates a document', async 
   const [xml] = unzip(await host.invoke('notes_export_docx', { spec: { title: 'only title' } }) as string);
   expect(xml).toContain('only title');
 });
+
+it('v2_rich_spec_preserves_inline_marks_callouts_code_lines_and_omml_math', async () => {
+  const spec = {
+    formatVersion: 2,
+    layout: 'standard',
+    locale: 'zh-CN',
+    title: '多元微积分精读',
+    blocks: [
+      {
+        type: 'paragraph',
+        text: '掌握 偏导数、方向导数、过时记法、grad(f)、核心定理、论文 与 链式法则，满足 x^2 + y^2 = 1。',
+        runs: [
+          { text: '掌握 ' },
+          { text: '偏导数', bold: true },
+          { text: '、' },
+          { text: '方向导数', italic: true },
+          { text: '、' },
+          { text: '过时记法', strike: true },
+          { text: '、' },
+          { text: 'grad(f)', code: true },
+          { text: '、' },
+          { text: '核心定理', highlight: true },
+          { text: '、' },
+          { text: '论文', link: 'https://arxiv.org/abs/1706.03762' },
+          { text: ' 与 ' },
+          { text: '链式法则', wikilink: '多元微分#链式法则' },
+          { text: '，满足 ' },
+          { text: 'x^2 + y^2 = 1', math: true },
+          { text: '。' },
+        ],
+      },
+      {
+        type: 'callout',
+        calloutType: 'warning',
+        title: '可微性易错点',
+        text: '偏导存在不一定连续可微。',
+        runs: [{ text: '偏导存在不一定' }, { text: '连续可微', bold: true }, { text: '。' }],
+      },
+      {
+        type: 'code',
+        lang: 'python',
+        text: 'def grad(x):\n    return 2 * x',
+      },
+      {
+        type: 'math',
+        text: '\\nabla f(x, y) = \\left(\\frac{\\partial f}{\\partial x}, \\frac{\\partial f}{\\partial y}\\right)',
+      },
+      {
+        type: 'image',
+        data: await tinyPng(40, 20),
+        caption: '图 1 等高线与梯度正交',
+      },
+    ],
+  };
+
+  const [xml, names] = unzip(await host.invoke('notes_export_docx', { spec }) as string);
+  expect(hasPngMedia(names)).toBe(true);
+  expect(xml).toContain('多元微积分精读');
+  expect(xml).toContain('<w:b/>');
+  expect(xml).toContain('<w:i/>');
+  expect(xml).toContain('<w:strike/>');
+  expect(xml).toContain('F4F4F5'); // inline code shading
+  expect(xml).toContain('FEF08A'); // ==highlight== shading
+  expect(xml).toContain('1D4ED8'); // wikilink / hyperlink ink
+  expect(xml).toContain('<w:hyperlink');
+  expect(xml).toContain('D97706'); // warning callout accent border
+  expect(xml).toContain('FFFBEB'); // warning callout fill
+  expect(xml).toContain('可微性易错点');
+  expect(xml).toContain('def grad(x):');
+  expect(xml).toContain('return 2 * x');
+  expect(xml).toContain('<m:oMath');
+  expect(xml).toContain('图 1 等高线与梯度正交');
+});
+
+it('v2_cornell_handout_renders_two_column_cue_notes_grid_and_summary_box', async () => {
+  const spec = {
+    formatVersion: 2,
+    layout: 'cornell',
+    locale: 'zh-CN',
+    template: 'handout',
+    title: '线性代数讲义：特征值分解',
+    date: '2026年12月6日',
+    blocks: [
+      { type: 'heading', level: 1, text: '一、特征方程' },
+      {
+        type: 'paragraph',
+        text: '由 det(A - λI) = 0 求解特征根。',
+        runs: [
+          { text: '由 ' },
+          { text: '\\det(A - \\lambda I) = 0', math: true },
+          { text: ' 求解' },
+          { text: '特征根', bold: true },
+          { text: '，关联 ' },
+          { text: '谱定理', wikilink: '实对称矩阵谱定理' },
+          { text: '。' },
+        ],
+      },
+      {
+        type: 'image',
+        data: await tinyPng(1600, 800),
+        caption: '图 1 特征向量几何拉伸',
+      },
+    ],
+  };
+
+  const [xml, names] = unzip(await host.invoke('notes_export_docx', { spec }) as string);
+  expect(hasPngMedia(names)).toBe(true);
+  expect(xml).toContain('线性代数讲义：特征值分解');
+  expect(xml).toContain('线索与疑问');
+  expect(xml).toContain('课堂与精读笔记');
+  expect(xml).toContain('一、特征方程');
+  expect(xml).toContain('实对称矩阵谱定理');
+  expect(xml).toContain('核心总结与复盘');
+  expect(xml).toContain('w:w="2440"');
+  expect(xml).toContain('w:w="6946"');
+  // 康奈尔讲义版式不再套用旧红头公文仿宋固定行距
+  expect(xml).not.toContain('w:eastAsia="仿宋"');
+  expect(xml).not.toContain('w:lineRule="exact"');
+}, 60_000);

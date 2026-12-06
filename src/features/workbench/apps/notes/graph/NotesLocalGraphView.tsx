@@ -17,8 +17,10 @@ import {
   type Node,
   type NodeMouseHandler,
   type NodeProps,
+  type NodeTypes,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
+import { createNoteFromWikilinkTitle } from '@/features/notes/createFromWikilink';
 import {
   detectDirectedCycles,
   layoutLocalGraph,
@@ -36,16 +38,24 @@ interface GraphNodeData extends Record<string, unknown> {
   currentBadge: string;
   degreeLabel?: string;
   inCycle?: boolean;
+  handleIds?: readonly string[];
 }
 
 type GraphFlowNode = Node<GraphNodeData, 'localGraphNode'>;
 
-const HANDLE_POSITIONS = [
-  { id: 'top', position: Position.Top },
-  { id: 'right', position: Position.Right ?? ('right' as Position) },
-  { id: 'bottom', position: Position.Bottom },
-  { id: 'left', position: Position.Left ?? ('left' as Position) },
-] as const;
+const RIGHT_POSITION = Position.Right ?? ('right' as Position);
+const LEFT_POSITION = Position.Left ?? ('left' as Position);
+
+const HANDLE_SPEC_BY_ID: Record<string, { type: 'source' | 'target'; position: Position }> = {
+  't-top': { type: 'target', position: Position.Top },
+  's-top': { type: 'source', position: Position.Top },
+  't-right': { type: 'target', position: RIGHT_POSITION },
+  's-right': { type: 'source', position: RIGHT_POSITION },
+  't-bottom': { type: 'target', position: Position.Bottom },
+  's-bottom': { type: 'source', position: Position.Bottom },
+  't-left': { type: 'target', position: LEFT_POSITION },
+  's-left': { type: 'source', position: LEFT_POSITION },
+};
 
 function resolveDirectionalHandles(
   sourcePos: { x: number; y: number } | undefined,
@@ -66,7 +76,7 @@ function resolveDirectionalHandles(
     : { sourceHandle: 's-top', targetHandle: 't-bottom' };
 }
 
-const GraphNodeView: React.FC<NodeProps<GraphFlowNode>> = ({ data }) => {
+const GraphNodeViewComponent: React.FC<NodeProps<GraphFlowNode>> = ({ data }) => {
   const isActive = data.degree === 0;
   return (
     <button
@@ -80,13 +90,21 @@ const GraphNodeView: React.FC<NodeProps<GraphFlowNode>> = ({ data }) => {
       aria-label={isActive ? `${data.title} (${data.currentBadge})` : data.title}
       title={data.title}
     >
-      {/* 隐形四向连接柄：让水平/垂直连线走最短边，避免绕行遮挡节点标签 */}
-      {HANDLE_POSITIONS.map(({ id, position }) => (
-        <React.Fragment key={id}>
-          <Handle id={`t-${id}`} type="target" position={position} className="notes-graph-handle" isConnectable={false} />
-          <Handle id={`s-${id}`} type="source" position={position} className="notes-graph-handle" isConnectable={false} />
-        </React.Fragment>
-      ))}
+      {/* 仅挂载实际连线命中的连接柄，避免每节点固定 8 个隐形 Handle 拖慢局部图谱布局与重绘 */}
+      {(data.handleIds ?? []).map((handleId) => {
+        const spec = HANDLE_SPEC_BY_ID[handleId];
+        if (!spec) return null;
+        return (
+          <Handle
+            key={handleId}
+            id={handleId}
+            type={spec.type}
+            position={spec.position}
+            className="notes-graph-handle"
+            isConnectable={false}
+          />
+        );
+      })}
       <span className="notes-graph-node-dot" aria-hidden="true" />
       <span className="notes-graph-node-label">{data.title}</span>
       {isActive && <span className="notes-graph-node-badge">{data.currentBadge}</span>}
@@ -97,11 +115,22 @@ const GraphNodeView: React.FC<NodeProps<GraphFlowNode>> = ({ data }) => {
   );
 };
 
-const nodeTypes = { localGraphNode: GraphNodeView };
+const GraphNodeView = React.memo(GraphNodeViewComponent, (prev, next) => (
+  prev.data.title === next.data.title
+  && prev.data.degree === next.data.degree
+  && prev.data.exists === next.data.exists
+  && prev.data.currentBadge === next.data.currentBadge
+  && prev.data.degreeLabel === next.data.degreeLabel
+  && prev.data.inCycle === next.data.inCycle
+  && (prev.data.handleIds ?? []).join(',') === (next.data.handleIds ?? []).join(',')
+));
+GraphNodeView.displayName = 'GraphNodeView';
+
+const nodeTypes: NodeTypes = { localGraphNode: GraphNodeView };
 
 export interface NotesLocalGraphViewProps {
   data: LocalGraphData;
-  /** 点击可打开的真实笔记节点（幽灵节点不回调） */
+  /** 点击可打开的真实笔记节点（幽灵节点点击自动创建并打开笔记） */
   onOpenNode: (node: LocalGraphNodeDatum) => void;
   ariaLabel: string;
   /** 可选强制布局模式；缺省根据画布容器宽高自适应 */
@@ -160,25 +189,15 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
     const titleById = new Map(data.nodes.map((node) => [node.id, node.title]));
     const positioned = layoutLocalGraph(data, { mode: layoutMode });
     const positionById = new Map(positioned.map((node) => [node.id, { x: node.x, y: node.y }]));
-    const flowNodes: GraphFlowNode[] = positioned.map((node) => ({
-      id: node.id,
-      type: 'localGraphNode',
-      position: { x: node.x, y: node.y },
-      data: {
-        title: node.title,
-        degree: node.degree,
-        exists: node.exists,
-        currentBadge,
-        degreeLabel: node.degree === 1 ? degree1Label : node.degree === 2 ? degree2Label : undefined,
-        inCycle: cycleNodeSet.has(node.id),
-      },
-      // 节点以中心点定位（同心圆坐标即节点中心）
-      origin: [0.5, 0.5] as [number, number],
-      draggable: true,
-      connectable: false,
-      focusable: true,
-      ariaLabel: node.title,
-    }));
+    const usedHandlesByNodeId = new Map<string, Set<string>>();
+    const recordHandle = (nodeId: string, handleId: string) => {
+      let set = usedHandlesByNodeId.get(nodeId);
+      if (!set) {
+        set = new Set<string>();
+        usedHandlesByNodeId.set(nodeId, set);
+      }
+      set.add(handleId);
+    };
     // 双向边避让：同一对节点存在互指边时，仅在主边展示标签，另一条用平滑弧线避开重影
     const directedPairSet = new Set(data.edges.map((edge) => `${edge.source}->${edge.target}`));
     const labeledUndirectedPairs = new Set<string>();
@@ -200,6 +219,8 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
         positionById.get(edge.source),
         positionById.get(edge.target),
       );
+      recordHandle(edge.source, sourceHandle);
+      recordHandle(edge.target, targetHandle);
       return {
         id: edge.id,
         source: edge.source,
@@ -228,11 +249,34 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
         className: `notes-graph-edge notes-graph-edge-${edge.kind}${isCycle ? ' notes-graph-edge-cycle' : ''}`,
       };
     });
+    const flowNodes: GraphFlowNode[] = positioned.map((node) => ({
+      id: node.id,
+      type: 'localGraphNode',
+      position: { x: node.x, y: node.y },
+      data: {
+        title: node.title,
+        degree: node.degree,
+        exists: node.exists,
+        currentBadge,
+        degreeLabel: node.degree === 1 ? degree1Label : node.degree === 2 ? degree2Label : undefined,
+        inCycle: cycleNodeSet.has(node.id),
+        handleIds: Array.from(usedHandlesByNodeId.get(node.id) ?? []).sort(),
+      },
+      // 节点以中心点定位（同心圆坐标即节点中心）
+      origin: [0.5, 0.5] as [number, number],
+      draggable: true,
+      connectable: false,
+      focusable: true,
+      ariaLabel: node.title,
+    }));
     return { nodes: flowNodes, edges: flowEdges };
   }, [currentBadge, cycleLabel, data, degree1Label, degree2Label, layoutMode, noterefLabel, wikilinkLabel]);
 
   const onNodeClick: NodeMouseHandler<GraphFlowNode> = (_event, node) => {
-    if (!node.data.exists) return;
+    if (!node.data.exists) {
+      void createNoteFromWikilinkTitle(node.data.title);
+      return;
+    }
     onOpenNode({
       id: node.id,
       title: node.data.title,
@@ -255,6 +299,7 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
         edges={edges}
         nodeTypes={nodeTypes}
         onNodeClick={onNodeClick}
+        onlyRenderVisibleElements
         fitView
         fitViewOptions={{
           padding: layoutMode === 'compact' ? 0.12 : 0.18,

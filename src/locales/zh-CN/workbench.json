@@ -216,6 +216,10 @@
       "paused": "自动化调度暂停中",
       "pausedHint": "紧急停止后自动化仍处于暂停状态，点击恢复后定时任务才会再次运行。",
       "resuming": "恢复中…"
+    },
+    "mesh": {
+      "activeThreads": "终端会话运行中 ({{count}})",
+      "pendingApprovals": "待确认 {{count}}"
     }
   },
   "menubar": {
@@ -290,7 +294,11 @@
     "appMenu": "{{name}} 菜单",
     "windowMenu": "窗口",
     "clockLabel": "时钟与今日日程",
-    "agendaTitle": "今日日程"
+    "agendaTitle": "今日日程",
+    "controlCenterQuick": "快捷控制",
+    "controlOff": "已关闭",
+    "controlOn": "已开启",
+    "glassClarity": "液态玻璃通透度"
   },
   "apps": {
     "chat": {
@@ -1004,7 +1012,28 @@
     "tabs": {
       "list": "标签页列表",
       "untitled": "新标签页"
-    }
+    },
+    "activateButton": "开启内置学习浏览器",
+    "activateSuccess": "已开启内置学习浏览器",
+    "activatingButton": "正在开启…",
+    "copyMarkdown": "复制网页正文",
+    "extractSuccessTruncated": "已复制网页正文（内容较长已节选）",
+    "regionPicker": {
+      "cancel": "取消框选",
+      "captureUnavailable": "当前页面暂无法截取静帧",
+      "hint": "拖拽框选区域或单击目标位置，按 Esc 取消",
+      "sendToChat": "发送到对话",
+      "sentSuccess": "已将选区发送到对话",
+      "title": "框选页面区域提问",
+      "trigger": "框选提问"
+    },
+    "remoteDisconnected": "远程浏览器连接已断开，请重新连接以继续浏览",
+    "remoteReconnectAction": "重新连接",
+    "remoteReconnected": "已重新连接远程浏览器",
+    "savePageFailed": "存入学习空间失败：{{error}}",
+    "savePageFailedGeneric": "未能保存当前网页",
+    "savePageSuccess": "已存入学习空间",
+    "saveToLearningSpace": "存入学习空间"
   },
   "devPanel": {
     "title": "桌面运行诊断",
@@ -1184,7 +1213,8 @@
       "convertDirty": "「{{title}}」有未保存的修改，请先保存再转为链接。",
       "convertMissing": "「{{title}}」内容已变化，未找到该提及。",
       "convertFailed": "无法转为链接。",
-      "tabGraph": "图谱"
+      "tabGraph": "图谱",
+      "convertAllMentions": "全部转为双链"
     },
     "renameSync": {
       "updated": "已同步更新 {{count}} 篇笔记中的双链",
@@ -1226,7 +1256,9 @@
         "openInRightSplit": "在右侧分屏打开",
         "closeRightSplit": "从右侧分屏关闭",
         "close": "关闭"
-      }
+      },
+      "splitLeftBadge": "左",
+      "splitRightBadge": "右"
     },
     "panes": {
       "main": "主编辑器",
@@ -1279,7 +1311,10 @@
       "cancel": "取消",
       "rename": "重命名",
       "create": "创建",
-      "delete": "删除"
+      "delete": "删除",
+      "deleteManyAction": "将选中的 {{count}} 项移入回收站",
+      "deleteManyAction_one": "将选中的 {{count}} 项移入回收站",
+      "deleteManyAction_other": "将选中的 {{count}} 项移入回收站"
     },
     "validation": {
       "nameTooLong": "名称最多 {{max}} 个字符",
@@ -1324,7 +1359,12 @@
       "loading": "正在构建图谱…",
       "noActiveNote": "选择一篇笔记以查看图谱。",
       "refresh": "刷新图谱",
-      "truncated": "连接较多，仅显示部分节点。"
+      "truncated": "连接较多，仅显示部分节点。",
+      "globalCanvasAria": "全库知识图谱",
+      "globalEmpty": "当前知识库还没有笔记节点。",
+      "scopeGlobal": "全库图谱",
+      "scopeLabel": "图谱范围",
+      "scopeLocal": "局部图谱"
     },
     "props": {
       "title": "属性",
@@ -1348,6 +1388,12 @@
       "invalidChars": "属性不能包含控制字符。",
       "tooMany": "最多添加 {{max}} 个属性。",
       "saveFailed": "无法保存属性。"
+    },
+    "sort": {
+      "byManual": "手动排序",
+      "byName": "名称排序",
+      "byUpdated": "最近修改",
+      "label": "排序方式"
     }
   },
   "sandbox": {
@@ -1389,7 +1435,9 @@
     "savedAsNote": "已保存为学习笔记",
     "saveFailed": "存入空间失败：{{message}}",
     "pinnedCanvas": "固定学习画布",
-    "rendererUnavailable": "当前交互渲染器尚未就绪"
+    "rendererUnavailable": "当前交互渲染器尚未就绪",
+    "createStarterCanvas": "新建 HTML 画布",
+    "restoreLastDraft": "恢复上次草稿"
   },
   "tagTreeMarkdownPlaceholder": "# 根标签一\n### 子主题A\n#### 概念1\n##### 方法a\n###### 题型i",
   "filePreview": {

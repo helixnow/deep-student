@@ -21,16 +21,17 @@ import {
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { FileText, FolderSimple, TreeStructure } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { useTouchFriendlyDndSensors, SHELL_SAFE_AUTO_SCROLL } from '@/hooks/useTouchFriendlyDndSensors';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { calculateDropPosition, isInvalidFolderDrop } from './dropPosition';
 import { animateTreeRowsExit, collectVisibleSubtreeRowIds } from './collapseMotion';
 import {
   collectDescendantIds,
   excludeNestedIds,
-  findItemById,
   flattenVisibleTree,
+  indexParentFolderIds,
+  indexTreeItemsById,
   isFolderItem,
   toExpandedSet,
 } from './flatten';
@@ -47,6 +48,7 @@ import {
   DROP_INDICATOR_SIDE_GAP_PX,
   LEVEL_INDENT_PX,
   NOTES_WORKSPACE_TREE_ROOT_ID,
+  ROW_HEIGHT_PX,
   TYPEAHEAD_TTL_MS,
   type ContextMenuState,
   type NotesWorkspaceDropPosition,
@@ -54,6 +56,8 @@ import {
   type NotesWorkspaceTreeProps,
 } from './types';
 import './NotesWorkspaceTree.css';
+
+const EMPTY_SORTABLE_IDS: string[] = [];
 
 const dropAnimationConfig: DropAnimation = {
   sideEffects: defaultDropAnimationSideEffects({
@@ -113,10 +117,12 @@ export function NotesWorkspaceTree({
   showRoot = true,
   rootLabel,
   disableDrag = false,
+  allowSiblingReorder = true,
   className,
   'aria-label': ariaLabel,
   'aria-busy': ariaBusy,
   onToggleExpand,
+  onToggleExpandMany,
   onSelect,
   onSelectionChange,
   onOpen,
@@ -139,6 +145,7 @@ export function NotesWorkspaceTree({
   const autoExpandCandidateRef = useRef<string | null>(null);
   const dropPositionRef = useRef<NotesWorkspaceDropPosition>('inside');
   const dropInvalidRef = useRef(false);
+  const effectiveDropTargetRef = useRef<string | null>(null);
   const draggedIdsRef = useRef<string[]>([]);
   const draggedDescendantsRef = useRef<ReadonlySet<string>>(new Set());
   const selectionAnchorRef = useRef<string | null>(selectedId);
@@ -157,6 +164,9 @@ export function NotesWorkspaceTree({
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [internalSelectedIds, setInternalSelectedIds] = useState<ReadonlySet<string> | null>(null);
 
+  const itemsById = useMemo(() => indexTreeItemsById(items), [items]);
+  const parentById = useMemo(() => indexParentFolderIds(items), [items]);
+
   const expandedSet = useMemo(() => toExpandedSet(expandedIds), [expandedIds]);
   const expandedRef = useRef(expandedSet);
   expandedRef.current = expandedSet;
@@ -166,6 +176,8 @@ export function NotesWorkspaceTree({
     [items, expandedSet],
   );
   const visibleIds = useMemo(() => rows.map((row) => row.id), [rows]);
+  const rowsById = useMemo(() => new Map(rows.map((row) => [row.id, row])), [rows]);
+  const rowIndexById = useMemo(() => new Map(rows.map((row, idx) => [row.id, idx])), [rows]);
   // 长树虚拟化：仅挂载视口行，压低笔记窗常驻 DOM（拖窗每帧税 ∝ 节点数）
   const TREE_VIRTUALIZE_THRESHOLD = 40;
   const shouldVirtualizeTree = rows.length > TREE_VIRTUALIZE_THRESHOLD;
@@ -186,7 +198,7 @@ export function NotesWorkspaceTree({
     count: shouldVirtualizeTree ? rows.length : 0,
     getScrollElement: () => treeRef.current,
     getItemKey: (index) => rows[index]?.id ?? index,
-    estimateSize: () => 30,
+    estimateSize: () => ROW_HEIGHT_PX,
     overscan: 8,
     scrollMargin: treeScrollMargin,
   });
@@ -218,7 +230,7 @@ export function NotesWorkspaceTree({
   useEffect(() => {
     const targetId = pendingScrollIdRef.current;
     if (!targetId || targetId !== selectedId) return;
-    const rowIndex = rows.findIndex((row) => row.id === targetId);
+    const rowIndex = rowIndexById.get(targetId) ?? -1;
     if (rowIndex < 0) return;
     const frame = window.requestAnimationFrame(() => {
       if (pendingScrollIdRef.current === targetId) {
@@ -236,7 +248,7 @@ export function NotesWorkspaceTree({
       }
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [rows, selectedId, shouldVirtualizeTree, treeVirtualizer]);
+  }, [rowIndexById, selectedId, shouldVirtualizeTree, treeVirtualizer]);
 
   const applySelection = useCallback((ids: readonly string[], anchor: string | null) => {
     selectionAnchorRef.current = anchor;
@@ -248,6 +260,12 @@ export function NotesWorkspaceTree({
     lastLeadRef.current = id;
     onSelect(id);
   }, [onSelect]);
+
+  const handleRowSelect = useCallback((id: string) => {
+    applySelection([id], id);
+    setFocusedId(id);
+    notifyLead(id);
+  }, [applySelection, notifyLead]);
 
   const cancelAutoExpand = useCallback(() => {
     if (autoExpandTimerRef.current) {
@@ -276,7 +294,7 @@ export function NotesWorkspaceTree({
    */
   const toggleExpandAnimated = useCallback((id: string) => {
     if (expandedRef.current.has(id)) {
-      const item = findItemById(items, id);
+      const item = itemsById.get(id);
       if (item && isFolderItem(item)) {
         animateTreeRowsExit(
           treeRef.current,
@@ -287,7 +305,7 @@ export function NotesWorkspaceTree({
       }
     }
     onToggleExpand(id);
-  }, [items, onToggleExpand]);
+  }, [itemsById, onToggleExpand]);
 
   const scheduleAutoExpand = useCallback((targetId: string) => {
     if (expandedRef.current.has(targetId)) {
@@ -363,6 +381,7 @@ export function NotesWorkspaceTree({
     dropPositionRef.current = 'inside';
     setDropInvalid(false);
     dropInvalidRef.current = false;
+    effectiveDropTargetRef.current = null;
     hideDropIndicator();
     cancelAutoExpand();
 
@@ -380,9 +399,9 @@ export function NotesWorkspaceTree({
 
     const descendants = new Set<string>();
     for (const id of dragged) {
-      const item = findItemById(items, id);
+      const item = itemsById.get(id);
       if (item && isFolderItem(item)) {
-        for (const childId of collectDescendantIds(items, id)) {
+        for (const childId of collectDescendantIds(items, id, itemsById)) {
           descendants.add(childId);
         }
       }
@@ -398,7 +417,7 @@ export function NotesWorkspaceTree({
     const dragged = draggedIdsRef.current;
     if (dragged.includes(targetId)) return true;
     if (dragged.length === 1) {
-      const dragItem = findItemById(items, dragged[0]);
+      const dragItem = itemsById.get(dragged[0]);
       if (dragItem && isFolderItem(dragItem)) {
         return isInvalidFolderDrop(
           dragged[0],
@@ -410,7 +429,7 @@ export function NotesWorkspaceTree({
       return false;
     }
     return draggedDescendantsRef.current.has(targetId);
-  }, [items]);
+  }, [itemsById]);
 
   const handleDragOver = (event: DragOverEvent) => {
     const { over } = event;
@@ -420,15 +439,64 @@ export function NotesWorkspaceTree({
       dropPositionRef.current = 'inside';
       setDropInvalid(false);
       dropInvalidRef.current = false;
+      effectiveDropTargetRef.current = null;
       cancelAutoExpand();
       hideDropIndicator();
       return;
     }
 
-    const targetId = String(over.id);
+    const rawTargetId = String(over.id);
+
+    if (!allowSiblingReorder) {
+      const rawTargetItem = rawTargetId === NOTES_WORKSPACE_TREE_ROOT_ID
+        ? null
+        : itemsById.get(rawTargetId) ?? null;
+      if (rawTargetId !== NOTES_WORKSPACE_TREE_ROOT_ID && !rawTargetItem) return;
+
+      const resolvedTargetId = rawTargetId === NOTES_WORKSPACE_TREE_ROOT_ID
+        ? NOTES_WORKSPACE_TREE_ROOT_ID
+        : rawTargetItem && isFolderItem(rawTargetItem)
+          ? rawTargetId
+          : (parentById.get(rawTargetId) ?? NOTES_WORKSPACE_TREE_ROOT_ID);
+      const destinationFolderId = resolvedTargetId === NOTES_WORKSPACE_TREE_ROOT_ID
+        ? null
+        : resolvedTargetId;
+      const sameFolderNoOp = draggedIdsRef.current.length > 0
+        && draggedIdsRef.current.every((id) => (parentById.get(id) ?? null) === destinationFolderId);
+
+      if (sameFolderNoOp) {
+        setOverId(null);
+        setDropPosition('inside');
+        dropPositionRef.current = 'inside';
+        setDropInvalid(false);
+        dropInvalidRef.current = false;
+        effectiveDropTargetRef.current = null;
+        cancelAutoExpand();
+        hideDropIndicator();
+        return;
+      }
+
+      effectiveDropTargetRef.current = resolvedTargetId;
+      setOverId(resolvedTargetId);
+      setDropPosition('inside');
+      dropPositionRef.current = 'inside';
+      const invalid = isInvalidDropTarget(resolvedTargetId, 'inside');
+      setDropInvalid(invalid);
+      dropInvalidRef.current = invalid;
+      hideDropIndicator();
+
+      if (resolvedTargetId !== NOTES_WORKSPACE_TREE_ROOT_ID && !invalid) {
+        scheduleAutoExpand(resolvedTargetId);
+      } else {
+        cancelAutoExpand();
+      }
+      return;
+    }
+
+    effectiveDropTargetRef.current = rawTargetId;
     setOverId(over.id);
 
-    if (targetId === NOTES_WORKSPACE_TREE_ROOT_ID) {
+    if (rawTargetId === NOTES_WORKSPACE_TREE_ROOT_ID) {
       setDropPosition('inside');
       dropPositionRef.current = 'inside';
       setDropInvalid(false);
@@ -438,13 +506,13 @@ export function NotesWorkspaceTree({
       return;
     }
 
-    const targetItem = findItemById(items, targetId);
+    const targetItem = itemsById.get(rawTargetId);
     if (!targetItem) return;
 
     const isFolder = isFolderItem(targetItem);
     const position = calculateDropPosition({
       isFolder,
-      isExpanded: expandedSet.has(targetId),
+      isExpanded: expandedSet.has(rawTargetId),
       hasChildren: Boolean(targetItem.children?.length),
       overTop: over.rect.top,
       overHeight: over.rect.height,
@@ -453,19 +521,19 @@ export function NotesWorkspaceTree({
     setDropPosition(position);
     dropPositionRef.current = position;
 
-    const invalid = isInvalidDropTarget(targetId, position);
+    const invalid = isInvalidDropTarget(rawTargetId, position);
     setDropInvalid(invalid);
     dropInvalidRef.current = invalid;
 
     if (isFolder && position === 'inside' && !invalid) {
-      scheduleAutoExpand(targetId);
+      scheduleAutoExpand(rawTargetId);
     } else {
       cancelAutoExpand();
     }
 
-    const row = rows.find((entry) => entry.id === targetId);
+    const row = rowsById.get(rawTargetId);
     const indicatorDepth = row ? (showRoot ? row.depth + 1 : row.depth) : 0;
-    updateDropIndicator(over.rect, position, targetId, indicatorDepth, invalid);
+    updateDropIndicator(over.rect, position, rawTargetId, indicatorDepth, invalid);
   };
 
   const resetDragState = () => {
@@ -475,6 +543,7 @@ export function NotesWorkspaceTree({
     setDropPosition('inside');
     dropPositionRef.current = 'inside';
     setDropInvalid(false);
+    effectiveDropTargetRef.current = null;
     cancelAutoExpand();
     hideDropIndicator();
     draggedIdsRef.current = [];
@@ -483,8 +552,10 @@ export function NotesWorkspaceTree({
 
   const handleDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
-    const position = dropPositionRef.current;
-    const targetId = over ? String(over.id) : null;
+    const position = allowSiblingReorder ? dropPositionRef.current : 'inside';
+    const targetId = allowSiblingReorder
+      ? (over ? String(over.id) : null)
+      : effectiveDropTargetRef.current;
     const invalid = dropInvalidRef.current
       || (targetId !== null && isInvalidDropTarget(targetId, position));
     const dragged = draggedIdsRef.current.length
@@ -514,11 +585,11 @@ export function NotesWorkspaceTree({
   };
 
   const beginRename = useCallback((id: string) => {
-    const item = findItemById(items, id);
+    const item = itemsById.get(id);
     if (!item || item.canRename === false) return;
     if (onRenameStart) onRenameStart(id);
     else setInternalRenamingId(id);
-  }, [items, onRenameStart]);
+  }, [itemsById, onRenameStart]);
 
   const endRename = useCallback(() => {
     if (onRenameEnd) onRenameEnd();
@@ -537,20 +608,43 @@ export function NotesWorkspaceTree({
     });
   }, []);
 
+  const resolveContextSelectedItems = useCallback((
+    targetItem: NotesWorkspaceTreeItem,
+    selection: ReadonlySet<string>,
+  ): NotesWorkspaceTreeItem[] => {
+    if (selection.has(targetItem.id) && selection.size > 1) {
+      return visibleIds
+        .filter((id) => selection.has(id))
+        .map((id) => itemsById.get(id))
+        .filter((entry): entry is NotesWorkspaceTreeItem => Boolean(entry));
+    }
+    return [targetItem];
+  }, [itemsById, visibleIds]);
+
   const openMenu = useCallback((
     item: NotesWorkspaceTreeItem,
     event: { clientX: number; clientY: number; preventDefault?: () => void },
   ) => {
     event.preventDefault?.();
+    const currentSelection = selectionRef.current;
+    if (!(currentSelection.has(item.id) && currentSelection.size > 1)) {
+      if (!currentSelection.has(item.id) || currentSelection.size !== 1) {
+        applySelection([item.id], item.id);
+        setFocusedId(item.id);
+        notifyLead(item.id);
+      }
+    }
+    const selectedItems = resolveContextSelectedItems(item, selectionRef.current);
     onContextMenuOpen?.(item, event);
     if (!getMenuItems) return;
     const menuItems = getMenuItems(item, {
       beginRename: () => beginRename(item.id),
+      selectedItems,
     });
     if (!menuItems.length) return;
     // 视口限制交给 TreeContextMenu 按实测尺寸处理（此处原先按固定 160px 估高，菜单项一多下半截就被裁掉）
     setContextMenu({ item, x: event.clientX, y: event.clientY });
-  }, [beginRename, getMenuItems, onContextMenuOpen]);
+  }, [applySelection, beginRename, getMenuItems, notifyLead, onContextMenuOpen, resolveContextSelectedItems]);
 
   const restoreFocusAfterMenu = useCallback((id: string) => {
     requestAnimationFrame(() => {
@@ -619,7 +713,7 @@ export function NotesWorkspaceTree({
       ? visibleIds.filter((id) => selection.has(id))
       : [currentId];
     const batchItems = batchIds
-      .map((id) => findItemById(items, id))
+      .map((id) => itemsById.get(id) ?? null)
       .filter((item): item is NotesWorkspaceTreeItem => item !== null);
     if (!batchItems.length) return false;
     if (batchItems.length > 1 && onDeleteMany) {
@@ -634,7 +728,7 @@ export function NotesWorkspaceTree({
       onDelete(item);
     }
     return true;
-  }, [items, onDelete, onDeleteMany, visibleIds]);
+  }, [itemsById, onDelete, onDeleteMany, visibleIds]);
 
   const extendSelectionTo = useCallback((currentId: string, targetIndex: number) => {
     const clamped = Math.max(0, Math.min(visibleIds.length - 1, targetIndex));
@@ -653,14 +747,23 @@ export function NotesWorkspaceTree({
     const folderIds = collectExpandableFolderIds(items);
     if (!folderIds.length) return;
     const collapsed = folderIds.filter((id) => !expandedRef.current.has(id));
-    if (collapsed.length) {
-      for (const id of collapsed) expandFolder(id);
+    const shouldExpand = collapsed.length > 0;
+    const targetIds = shouldExpand
+      ? collapsed
+      : folderIds.filter((id) => expandedRef.current.has(id));
+    if (!targetIds.length) return;
+    if (onToggleExpandMany) {
+      onToggleExpandMany(targetIds, shouldExpand);
       return;
     }
-    for (const id of folderIds) {
-      if (expandedRef.current.has(id)) onToggleExpand(id);
-    }
-  }, [expandFolder, items, onToggleExpand]);
+    React.startTransition(() => {
+      if (shouldExpand) {
+        for (const id of targetIds) expandFolder(id);
+      } else {
+        for (const id of targetIds) onToggleExpand(id);
+      }
+    });
+  }, [expandFolder, items, onToggleExpand, onToggleExpandMany]);
 
   const handleTypeahead = useCallback((currentId: string, char: string): boolean => {
     const now = Date.now();
@@ -697,7 +800,7 @@ export function NotesWorkspaceTree({
     }
 
     if (event.shiftKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End')) {
-      const index = visibleIds.indexOf(currentId);
+      const index = rowIndexById.get(currentId) ?? -1;
       let targetIndex: number;
       if (event.key === 'Home') targetIndex = 0;
       else if (event.key === 'End') targetIndex = visibleIds.length - 1;
@@ -712,7 +815,7 @@ export function NotesWorkspaceTree({
       || (event.key === 'Enter' && event.altKey)
       || (event.key === 'F10' && event.shiftKey);
     if (wantsMenuKey && currentId !== NOTES_WORKSPACE_TREE_ROOT_ID) {
-      const item = findItemById(items, currentId);
+      const item = itemsById.get(currentId);
       if (item) {
         event.preventDefault();
         const rect = target.getBoundingClientRect();
@@ -771,8 +874,26 @@ export function NotesWorkspaceTree({
     }
   };
 
-  const activeDragItem = activeDragId ? findItemById(items, String(activeDragId)) : null;
+  const activeDragItem = activeDragId ? (itemsById.get(String(activeDragId)) ?? null) : null;
   const draggedIdSet = useMemo(() => new Set(draggedIds), [draggedIds]);
+  const virtualItems = shouldVirtualizeTree ? treeVirtualizer.getVirtualItems() : null;
+  const sortableIds = useMemo(() => {
+    if (disableDrag || activeDragId === null) return EMPTY_SORTABLE_IDS;
+    if (!shouldVirtualizeTree || !virtualItems) return visibleIds;
+    const activeKey = String(activeDragId);
+    const ids: string[] = [];
+    let hasActive = false;
+    for (const virtualRow of virtualItems) {
+      const row = rows[virtualRow.index];
+      if (!row) continue;
+      ids.push(row.id);
+      if (row.id === activeKey) hasActive = true;
+    }
+    if (!hasActive && rowsById.has(activeKey)) {
+      ids.push(activeKey);
+    }
+    return ids;
+  }, [activeDragId, disableDrag, rows, rowsById, shouldVirtualizeTree, virtualItems, visibleIds]);
 
   const resolvedRootLabel = rootLabel
     ?? t('workbench:notesWorkspace.tree.root');
@@ -793,8 +914,9 @@ export function NotesWorkspaceTree({
       modifiers={[restrictToVerticalAxis]}
       autoScroll={{ enabled: true, threshold: { x: 1, y: 0.25 }, ...SHELL_SAFE_AUTO_SCROLL }}
     >
-      <SortableContext items={visibleIds} strategy={verticalListSortingStrategy}>
-        <CustomScrollArea
+      <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
+        <ScrollArea
+          applyDefaultViewportClassName={false}
           className={cn('nwt-scroll', className)}
           viewportRef={treeRef}
           viewportClassName="nwt-tree"
@@ -832,7 +954,7 @@ export function NotesWorkspaceTree({
               style={{ height: treeVirtualizer.getTotalSize() }}
               data-nwt-virtualized
             >
-              {treeVirtualizer.getVirtualItems().map((virtualRow) => {
+              {(virtualItems ?? []).map((virtualRow) => {
                 const row = rows[virtualRow.index];
                 if (!row) return null;
                 const isOver = overId === row.id;
@@ -865,7 +987,7 @@ export function NotesWorkspaceTree({
                       focusable={focusTargetId === row.id}
                       siblingCount={row.siblingCount}
                       indexAmongSiblings={row.indexAmongSiblings}
-                      onSelect={onSelect}
+                      onSelect={handleRowSelect}
                       onRowClick={handleRowClick}
                       onOpen={onOpen}
                       onToggleExpand={toggleExpandAnimated}
@@ -904,7 +1026,7 @@ export function NotesWorkspaceTree({
                   focusable={focusTargetId === row.id}
                   siblingCount={row.siblingCount}
                   indexAmongSiblings={row.indexAmongSiblings}
-                  onSelect={onSelect}
+                  onSelect={handleRowSelect}
                   onRowClick={handleRowClick}
                   onOpen={onOpen}
                   onToggleExpand={toggleExpandAnimated}
@@ -920,7 +1042,7 @@ export function NotesWorkspaceTree({
           {!showRoot && activeDragId !== null ? (
             <RootEmptyDropZone dropInside={rootDropInside} label={resolvedRootLabel} />
           ) : null}
-        </CustomScrollArea>
+        </ScrollArea>
       </SortableContext>
 
       {typeof document !== 'undefined'
@@ -958,6 +1080,7 @@ export function NotesWorkspaceTree({
           y={contextMenu.y}
           items={getMenuItems(contextMenu.item, {
             beginRename: () => beginRename(contextMenu.item.id),
+            selectedItems: resolveContextSelectedItems(contextMenu.item, selectionSet),
           })}
           onClose={closeMenu}
         />

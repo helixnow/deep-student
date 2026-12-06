@@ -26,14 +26,15 @@ export const canvasNoteSkill: SkillDefinition = {
 
 ## 工具选择指南
 
-### 读取与非破坏性审阅（分屏共视首选）
-- **builtin-note_read**: 读取笔记内容，可指定章节只读取部分内容
+### 读取、双链图谱与非破坏性审阅（分屏共视首选）
+- **builtin-note_read**: 读取笔记内容、全文标题大纲（headings）与 updatedAt 版本基线；默认单次最多返回 12000 字符，支持 offset / max_chars（上限 30000）分段读取长笔记，支持 section 读取指定章节，支持 include_links 一并返回双链与未链接提及
+- **builtin-note_links**: 查询笔记的出链（outgoingLinks）、反链（backlinks）、未链接概念提及（unlinkedMentions）及可选未解析断链（unresolvedLinks），用于跨笔记发现知识盲区与补全 \`[[wikilink]]\`
 - **builtin-note_review**: 对笔记或分屏伴随思维导图生成结构化非破坏性审阅意见（保留学习者原句或原节点不修改，记录原句引用/导图节点 ID、勘误解释及可选修改建议）
 
 ### 写入操作（须经学习者明确要求）
-- **builtin-note_append**: 追加内容到笔记末尾或指定章节末尾
-- **builtin-note_replace**: 替换笔记中的特定内容（支持正则；须显式传入 note_id 与 expected_updated_at，禁止将分屏共视笔记作为默认覆盖目标）
-- **builtin-note_set**: 设置笔记完整内容（会覆盖原有内容；须显式传入 note_id 与 expected_updated_at，仅用户明确要求完整重写时使用）
+- **builtin-note_append**: 追加内容到笔记末尾或指定章节（支持 position 控制追加到章节末尾 section_end 或紧跟标题行下方 after_heading，默认 section_end）
+- **builtin-note_replace**: 替换笔记中的特定内容（支持 section 限定章节范围、replace_all=false 唯一匹配保护及正则；须显式传入 note_id 与 expected_updated_at，禁止将分屏共视笔记作为默认覆盖目标）
+- **builtin-note_set**: 设置笔记完整内容（会覆盖原有内容；须显式传入 note_id 与 expected_updated_at，长笔记若首次读取返回 hasMore=true 必须先用 offset/max_chars 读完全文才允许调用，仅用户明确要求完整重写时使用）
 
 ### 创建和管理
 - **builtin-note_create**: 创建新笔记
@@ -68,6 +69,7 @@ export const canvasNoteSkill: SkillDefinition = {
 `,
   allowedTools: [
     'builtin-note_read',
+    'builtin-note_links',
     'builtin-note_review',
     'builtin-note_append',
     'builtin-note_replace',
@@ -82,12 +84,58 @@ export const canvasNoteSkill: SkillDefinition = {
   embeddedTools: [
     {
       name: 'builtin-note_read',
-      description: '读取笔记内容和 updatedAt 版本基线。任何写操作前必须先完整读取；section 读取只用于浏览，不作写入基线。',
+      description:
+        '读取笔记内容、全文标题大纲（headings）和 updatedAt 版本基线。默认单次返回最多 12000 字符；若长笔记返回 hasMore=true，请按 nextOffset 配合 offset / max_chars（上限 30000）分段读完全文后再执行 note_set。section 读取仅用于局部浏览，不作全文覆写基线。可设 include_links=true 一并返回双链与未链接提及。',
       inputSchema: {
         type: 'object',
         properties: {
           note_id: { type: 'string', description: '笔记 ID（分屏伴随笔记已打开时可省略）' },
-          section: { type: 'string', description: '章节标题；不指定读完整内容' },
+          section: { type: 'string', description: '章节标题；不指定则读取整篇或按 offset/max_chars 分段读取' },
+          offset: {
+            type: 'integer',
+            minimum: 0,
+            default: 0,
+            description: '起始字符偏移量（0 起，默认 0）；长笔记分段续读时传入上一次返回的 nextOffset',
+          },
+          max_chars: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 30000,
+            default: 12000,
+            description: '单次最多读取字符数（默认 12000，上限 30000）',
+          },
+          include_links: {
+            type: 'boolean',
+            default: false,
+            description: '是否附带返回 outgoingLinks、backlinks 与 unlinkedMentions（默认 false）',
+          },
+        },
+      },
+    },
+    {
+      name: 'builtin-note_links',
+      description:
+        '读取笔记的双链图谱关系（Low，只读），返回出链（outgoingLinks）、反链（backlinks）、未链接提及候选（unlinkedMentions）及可选未解析断链（unresolvedLinks），用于跨笔记发现知识盲区或自动补全 [[wikilink]]。',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          note_id: {
+            type: 'string',
+            description: '目标笔记 ID（分屏伴随笔记已打开时可省略；若仅开启 include_unresolved 扫描空间断链也可省略）',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 50,
+            default: 20,
+            description: 'unlinkedMentions 与 unresolvedLinks 的最大返回条数（默认 20，上限 50）',
+          },
+          include_unresolved: {
+            type: 'boolean',
+            default: false,
+            description: '是否同时返回当前学习空间内的未解析双链（悬空 [[wikilink]] 知识缺口）',
+          },
         },
       },
     },
@@ -157,13 +205,19 @@ export const canvasNoteSkill: SkillDefinition = {
     },
     {
       name: 'builtin-note_append',
-      description: '追加内容到笔记。先 note_read 取 updatedAt 传为 expected_updated_at；冲突后重新读取。',
+      description: '追加内容到笔记末尾或指定章节。先 note_read 取 updatedAt 传为 expected_updated_at；冲突后重新读取。',
       inputSchema: {
         type: 'object',
         properties: {
           note_id: { type: 'string', description: '笔记 ID（请显式传入目标笔记 ID）' },
           content: { type: 'string', description: '要追加的内容（Markdown）' },
-          section: { type: 'string', description: '目标章节标题；不指定追加到末尾' },
+          section: { type: 'string', description: '目标章节标题；不指定追加到全文末尾' },
+          position: {
+            type: 'string',
+            enum: ['section_end', 'after_heading'],
+            default: 'section_end',
+            description: '指定 section 时的插入位置：section_end（默认，追加到该章节末尾、下一同级或更高级标题之前）或 after_heading（紧跟标题行下方插入）',
+          },
           expected_updated_at: { type: 'string', minLength: 1, description: 'note_read 返回的 updatedAt（OCC 基线）' },
         },
         required: ['content', 'expected_updated_at'],
@@ -172,7 +226,7 @@ export const canvasNoteSkill: SkillDefinition = {
     },
     {
       name: 'builtin-note_replace',
-      description: '替换笔记内容（须用户明确要求修改正文；分屏审阅请改用 builtin-note_review）。先 note_read 取 updatedAt 传为 expected_updated_at；冲突后重新读取。',
+      description: '替换笔记内容（须用户明确要求修改正文；分屏审阅请改用 builtin-note_review）。支持通过 section 限定章节、通过 replace_all=false 强制唯一定位保护。先 note_read 取 updatedAt 传为 expected_updated_at；冲突后重新读取。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -180,6 +234,11 @@ export const canvasNoteSkill: SkillDefinition = {
           search: { type: 'string', description: '要查找的文本或正则' },
           replace: { type: 'string', description: '替换后的文本' },
           is_regex: { type: 'boolean', description: '是否正则（默认 false）' },
+          section: { type: 'string', description: '可选目标章节标题；指定后仅在该章节范围内查找替换，避免误改其他章节' },
+          replace_all: {
+            type: 'boolean',
+            description: '是否替换范围内全部匹配项（默认 true 保持向后兼容；设为 false 时要求目标范围内唯一匹配，若命中多处则报错提示补充上下文）',
+          },
           expected_updated_at: { type: 'string', minLength: 1, description: 'note_read 返回的 updatedAt（OCC 基线）' },
         },
         required: ['note_id', 'search', 'replace', 'expected_updated_at'],

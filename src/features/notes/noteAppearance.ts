@@ -264,22 +264,48 @@ interface AppearanceEntry {
   pendingLoad?: Promise<void>;
 }
 
+/** 有界 LRU 缓存上限，避免 5,000+ 篇笔记树快速滚动时无限驻留内存 */
+export const MAX_APPEARANCE_CACHE_ENTRIES = 2000;
+const MAX_CONCURRENT_ICON_IPC = 6;
+const ICON_BATCH_COALESCE_MS = 16;
+
 const entries = new Map<string, AppearanceEntry>();
 const EMPTY_SNAPSHOT: AppearanceSnapshot = {
   value: DEFAULT_APPEARANCE, loading: false, saving: false, error: null,
 };
 
+function evictOverflowEntries(): void {
+  if (entries.size <= MAX_APPEARANCE_CACHE_ENTRIES) return;
+  for (const [key, candidate] of entries) {
+    if (entries.size <= MAX_APPEARANCE_CACHE_ENTRIES) break;
+    if (candidate.listeners.size === 0 && !candidate.pendingLoad && !candidate.snapshot.saving) {
+      entries.delete(key);
+    }
+  }
+}
+
 function entryFor(noteId: string): AppearanceEntry {
   let entry = entries.get(noteId);
-  if (!entry) {
-    entry = {
-      snapshot: { ...EMPTY_SNAPSHOT, loading: true },
-      listeners: new Set(),
-      loaded: false,
-    };
+  if (entry) {
+    // Refresh LRU position on access
+    entries.delete(noteId);
     entries.set(noteId, entry);
+    return entry;
   }
+  entry = {
+    snapshot: { ...EMPTY_SNAPSHOT, loading: true },
+    listeners: new Set(),
+    loaded: false,
+  };
+  entries.set(noteId, entry);
+  evictOverflowEntries();
   return entry;
+}
+
+/** O(1) 探测指定笔记外观是否已在 LRU 缓存内完成加载 */
+export function hasLoadedNoteAppearance(noteId: string | undefined): boolean {
+  if (!noteId) return false;
+  return entries.get(noteId)?.loaded === true;
 }
 
 function publish(entry: AppearanceEntry, patch: Partial<AppearanceSnapshot>) {
@@ -306,6 +332,52 @@ async function loadAppearance(noteId: string): Promise<void> {
   return entry.pendingLoad;
 }
 
+/**
+ * 列表/树节点图标微批次并发受控队列：
+ * - 16ms 帧合并去重，快速滚出视口并卸载的行在出队前直接丢弃，零 IPC 浪费；
+ * - 最多 6 条并发 getPref，杜绝 5,000 节点滚动时瞬发数百次 IPC 阻塞主通道。
+ */
+const queuedIconNoteIds = new Set<string>();
+let activeIconLoads = 0;
+let iconFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function pumpIconLoadQueue(): void {
+  while (activeIconLoads < MAX_CONCURRENT_ICON_IPC && queuedIconNoteIds.size > 0) {
+    const nextIter = queuedIconNoteIds.values().next();
+    if (nextIter.done) break;
+    const nextId = nextIter.value;
+    queuedIconNoteIds.delete(nextId);
+    const entry = entries.get(nextId);
+    if (!entry || entry.loaded || entry.pendingLoad || entry.listeners.size === 0) {
+      continue;
+    }
+    activeIconLoads += 1;
+    void loadAppearance(nextId).finally(() => {
+      activeIconLoads = Math.max(0, activeIconLoads - 1);
+      if (queuedIconNoteIds.size > 0) {
+        pumpIconLoadQueue();
+      }
+    });
+  }
+}
+
+function enqueueIconAppearanceLoad(noteId: string): () => void {
+  const existing = entries.get(noteId);
+  if (existing?.loaded || existing?.pendingLoad) {
+    return () => {};
+  }
+  queuedIconNoteIds.add(noteId);
+  if (iconFlushTimer === null) {
+    iconFlushTimer = setTimeout(() => {
+      iconFlushTimer = null;
+      pumpIconLoadQueue();
+    }, ICON_BATCH_COALESCE_MS);
+  }
+  return () => {
+    queuedIconNoteIds.delete(noteId);
+  };
+}
+
 async function saveAppearance(noteId: string, patch: Partial<NoteAppearance>): Promise<void> {
   const entry = entryFor(noteId);
   // All mounted views share this gate: no stale read or out-of-order writes.
@@ -327,7 +399,10 @@ export function useNoteAppearance(noteId: string | undefined) {
     if (!noteId) return () => {};
     const entry = entryFor(noteId);
     entry.listeners.add(listener);
-    return () => { entry.listeners.delete(listener); };
+    return () => {
+      entry.listeners.delete(listener);
+      evictOverflowEntries();
+    };
   }, [noteId]);
   const getSnapshot = useCallback(
     () => noteId ? entryFor(noteId).snapshot : EMPTY_SNAPSHOT,
@@ -346,14 +421,18 @@ export function useNoteAppearance(noteId: string | undefined) {
 
 /**
  * 只读订阅页面图标（标签/侧栏/面包屑等处渲染对应单色 Phosphor 图标）。
- * load=false 时只读已加载的缓存不发请求——供长列表在行进入视口后再置 true。
+ * load=false 时只读已加载的缓存不发请求——供长列表在滚动停止或进入视口后再置 true；
+ * load=true 时走微批次受控并发队列并在卸载时自动取消排队请求。
  */
 export function useNoteIcon(noteId: string | undefined, load = true): React.ReactNode {
   const subscribe = useCallback((listener: () => void) => {
     if (!noteId) return () => {};
     const entry = entryFor(noteId);
     entry.listeners.add(listener);
-    return () => { entry.listeners.delete(listener); };
+    return () => {
+      entry.listeners.delete(listener);
+      evictOverflowEntries();
+    };
   }, [noteId]);
   const icon = useSyncExternalStore(
     subscribe,
@@ -361,7 +440,8 @@ export function useNoteIcon(noteId: string | undefined, load = true): React.Reac
     () => '',
   );
   useEffect(() => {
-    if (noteId && load) void loadAppearance(noteId);
+    if (!noteId || !load) return;
+    return enqueueIconAppearanceLoad(noteId);
   }, [noteId, load]);
   return icon ? renderNoteIcon(icon, '1em') : null;
 }

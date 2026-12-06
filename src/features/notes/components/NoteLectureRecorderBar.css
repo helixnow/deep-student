@@ -1,0 +1,80 @@
+/*
+ * Restrained single-row classroom companion audio recorder bar.
+ * Uses semantic design tokens and @container layout with zero decorative chrome.
+ */
+
+.note-lecture-recorder {
+  container: note-lecture-recorder / inline-size;
+  width: 100%;
+  border-bottom: 1px solid hsl(var(--border) / 65%);
+  background-color: hsl(var(--background));
+  color: hsl(var(--foreground));
+}
+
+.note-lecture-recorder-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.375rem 0.625rem;
+  padding: 0.375rem 0.625rem;
+}
+
+.note-lecture-recorder-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+
+.note-lecture-recorder-mic {
+  flex-shrink: 0;
+  color: hsl(var(--muted-foreground));
+}
+
+.note-lecture-recorder-mic[data-recording='true'] {
+  color: hsl(var(--destructive));
+}
+
+.note-lecture-recorder-timer {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: hsl(var(--foreground));
+}
+
+.note-lecture-recorder-meta {
+  overflow: hidden;
+  color: hsl(var(--muted-foreground));
+  font-size: 0.75rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-lecture-recorder-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.note-lecture-recorder-error {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0;
+  padding: 0 0.625rem 0.4rem;
+  color: hsl(var(--destructive));
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+
+@container note-lecture-recorder (width < 520px) {
+  .note-lecture-recorder-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}

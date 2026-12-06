@@ -9,11 +9,15 @@ import React, {
 import { CaretRight, CircleNotch, FileText, MagnifyingGlass, TreeStructure, X } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { dstu, type DstuListOptions, type DstuNode, type DstuNodeType } from '@/dstu';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
-import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
+import {
+  BACK_PRIORITY,
+  isElementVisibleForBack,
+  registerBackHandler,
+} from '@/app/navigation/androidBackCoordinator';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import { setWorkbenchDragData } from '../../hooks/useDesktopDrop';
 import { highlightRanges } from './highlightRanges';
@@ -33,6 +37,7 @@ export type NotesSearchMode = 'quick-open' | 'full-text';
 const DEFAULT_RESOURCE_TYPES: readonly DstuNodeType[] = ['note', 'mindmap'];
 const DEFAULT_MAX_RESULTS = 24;
 const DEFAULT_DEBOUNCE_MS = 180;
+const PATH_FILTER_FETCH_FLOOR = 5000;
 /** How many "recently opened" rows lead the empty-query quick-open list. */
 export const QUICK_OPEN_RECENT_LIMIT = 8;
 
@@ -173,15 +178,23 @@ export function getAllowedFullTextResults(
   allowedTypes: ReadonlySet<DstuNodeType>,
   maxResults: number,
   filters: OperatorFilters = { tags: [], paths: [], props: [] },
+  localResourcesByKey?: ReadonlyMap<string, DstuNode>,
 ): LimitedResults {
   const seen = new Set<string>();
   const results: DstuNode[] = [];
   let hasMore = false;
-  for (const resource of resources) {
-    if (!allowedTypes.has(resource.type)) continue;
-    if (seen.has(resourceKey(resource))) continue;
+  for (const rawResource of resources) {
+    if (!allowedTypes.has(rawResource.type)) continue;
+    const key = resourceKey(rawResource);
+    if (seen.has(key)) continue;
+    const localResource = localResourcesByKey?.get(key);
+    const resource = localResource
+      && pathSegments(rawResource).length === 0
+      && pathSegments(localResource).length > 0
+      ? { ...rawResource, path: localResource.path }
+      : rawResource;
     if (!resourceMatchesOperators(resource, filters)) continue;
-    seen.add(resourceKey(resource));
+    seen.add(key);
     if (results.length >= maxResults) {
       hasMore = true;
       break;
@@ -279,6 +292,14 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
   const pageSize = Math.max(1, Math.floor(maxResults));
   const visibleResultLimit = pageSize * pageCount;
   const allowedTypes = useMemo(() => new Set(resourceTypes), [resourceTypes]);
+  const resourcesByKey = useMemo(
+    () => new Map(resources.map((item) => [resourceKey(item), item])),
+    [resources],
+  );
+  const resourcesByKeyRef = useRef(resourcesByKey);
+  resourcesByKeyRef.current = resourcesByKey;
+  const resourceCountRef = useRef(resources.length);
+  resourceCountRef.current = resources.length;
 
   const parsedQuery = useMemo(() => parseSearchOperators(query), [query]);
   const highlightQuery = parsedQuery.textQuery;
@@ -453,7 +474,10 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
       setFullTextResults([]);
       setFullTextHasMore(false);
     }
-    const fetchLimit = Math.max(visibleResultLimit * 3, 30);
+    // `path:` 由前端过滤，须放大后端候选窗口避免全局第 73+ 名子目录命中被截断漏检
+    const fetchLimit = queryPaths.length > 0
+      ? Math.max(visibleResultLimit * 20, resourceCountRef.current, PATH_FILTER_FETCH_FLOOR)
+      : Math.max(visibleResultLimit * 3, 30);
     const searchText = textQuery.trim();
     const timer = window.setTimeout(() => {
       void (async () => {
@@ -489,11 +513,20 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
             ));
             return;
           }
+          const candidateNodes = (
+            !searchText
+            && queryPaths.length > 0
+            && result.value.length === 0
+            && resourceCountRef.current > 0
+          )
+            ? Array.from(resourcesByKeyRef.current.values())
+            : result.value;
           const limited = getAllowedFullTextResults(
-            result.value,
+            candidateNodes,
             allowedTypes,
             visibleResultLimit,
             { tags: filterTags, paths: queryPaths, props: queryProps },
+            resourcesByKeyRef.current,
           );
           setFullTextResults(limited.results);
           // 后端可能还有未取回的匹配：取满 fetchLimit 也视为「可能有更多」
@@ -644,12 +677,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
   useEffect(() => {
     if (!open) return;
     return registerBackHandler(() => {
-      // 保活守卫：隐藏工作台里的笔记窗口仍保持挂载，open 态也随之滞留——
-      // 此时不消费返回键、不误关搜索面板，交还给当前活跃视图
-      // （对照 NotesWorkspaceApp explorer handler 的同款守卫）
-      const el = rootRef.current;
-      if (!el || !el.isConnected || el.getClientRects().length === 0) return false;
-      if (window.getComputedStyle(el).visibility === 'hidden') return false;
+      if (!isElementVisibleForBack(rootRef.current)) return false;
       onCloseRef.current();
       return true;
     }, BACK_PRIORITY.overlay);
@@ -819,11 +847,9 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
             </button>
           </div>
         ) : displayedResults.length > 0 ? (
-          <CustomScrollArea
+          <ScrollArea
+            applyDefaultViewportClassName={false}
             className="notes-search-overlay-results-scroll"
-            trackOffsetTop={6}
-            trackOffsetBottom={8}
-            trackOffsetRight={3}
           >
             <ul id={listId} className="notes-search-overlay-results" role="listbox" aria-label={searchTitle}>
               {displayedResults.map((resource, index) => {
@@ -916,7 +942,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                 </button>
               </div>
             )}
-          </CustomScrollArea>
+          </ScrollArea>
         ) : isSearching ? (
           <div className="notes-search-overlay-skeleton" aria-hidden="true">
             {[0, 1, 2].map((row) => (

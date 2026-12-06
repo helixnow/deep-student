@@ -1,0 +1,186 @@
+import React from 'react';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  GLOBAL_GRAPH_LABEL_LOD_ZOOM,
+  NotesGlobalGraphCanvas,
+  createForceGraphSimulation,
+  shouldRenderNodeLabel,
+  type GlobalGraphEdgeInput,
+  type GlobalGraphNodeInput,
+} from '../NotesGlobalGraphCanvas';
+
+describe('NotesGlobalGraphCanvas & 5,000-node spatial force engine', () => {
+  let fillTextSpy: ReturnType<typeof vi.fn>;
+  let arcSpy: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    if (typeof globalThis.PointerEvent === 'undefined') {
+      globalThis.PointerEvent = MouseEvent as unknown as typeof PointerEvent;
+    }
+    fillTextSpy = vi.fn();
+    arcSpy = vi.fn();
+
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => {
+      const mockCtx = {
+        save: vi.fn(),
+        restore: vi.fn(),
+        setTransform: vi.fn(),
+        clearRect: vi.fn(),
+        translate: vi.fn(),
+        scale: vi.fn(),
+        beginPath: vi.fn(),
+        moveTo: vi.fn(),
+        lineTo: vi.fn(),
+        stroke: vi.fn(),
+        arc: arcSpy,
+        fill: vi.fn(),
+        fillText: fillTextSpy,
+        lineWidth: 1,
+        globalAlpha: 1,
+        strokeStyle: '',
+        fillStyle: '',
+        font: '',
+        textAlign: 'center',
+        textBaseline: 'top',
+      };
+      return mockCtx as unknown as CanvasRenderingContext2D;
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('converges 5,000 nodes cleanly and enters 0-CPU auto-sleep state', () => {
+    const nodes: GlobalGraphNodeInput[] = Array.from({ length: 5000 }, (_, i) => ({
+      id: `n-${i}`,
+      title: `节点 ${i}`,
+      courseId: `course-${i % 6}`,
+      masteryScore: (i % 10) / 10,
+    }));
+    const edges: GlobalGraphEdgeInput[] = Array.from({ length: 4500 }, (_, i) => ({
+      source: `n-${i}`,
+      target: `n-${(i * 7 + 3) % 5000}`,
+    }));
+
+    const sim = createForceGraphSimulation(nodes, edges);
+    expect(sim.nodeCount).toBe(5000);
+    expect(sim.isSleeping()).toBe(false);
+
+    sim.runTicks(120);
+    expect(sim.isSleeping()).toBe(true);
+    expect(sim.getAlpha()).toBe(0);
+    expect(sim.step()).toBe(false);
+
+    for (let i = 0; i < 50; i += 1) {
+      expect(Number.isFinite(sim.x[i])).toBe(true);
+      expect(Number.isFinite(sim.y[i])).toBe(true);
+    }
+  });
+
+  it('enforces < 0.55 zoom LOD label suppression for secondary nodes while keeping hubs/matches visible', () => {
+    expect(
+      shouldRenderNodeLabel({
+        zoom: GLOBAL_GRAPH_LABEL_LOD_ZOOM - 0.15,
+        isHovered: false,
+        isNeighborOfHovered: false,
+        isActive: false,
+        isSearchMatch: false,
+        degree: 2,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldRenderNodeLabel({
+        zoom: GLOBAL_GRAPH_LABEL_LOD_ZOOM - 0.15,
+        isHovered: false,
+        isNeighborOfHovered: false,
+        isActive: false,
+        isSearchMatch: true,
+        degree: 1,
+      }),
+    ).toBe(true);
+
+    expect(
+      shouldRenderNodeLabel({
+        zoom: 0.75,
+        isHovered: false,
+        isNeighborOfHovered: false,
+        isActive: false,
+        isSearchMatch: false,
+        degree: 1,
+      }),
+    ).toBe(true);
+  });
+
+  it('supports mastery/course color switching, orphans filter, keyword search, hover neighborhood, and click-to-open', () => {
+    const onOpenNode = vi.fn();
+    const nodes: GlobalGraphNodeInput[] = [
+      {
+        id: 'n-linear',
+        title: '矩阵特征值',
+        courseId: 'math',
+        courseName: '线性代数',
+        masteryBand: 'mastered',
+      },
+      {
+        id: 'n-svd',
+        title: '奇异值分解',
+        courseId: 'math',
+        courseName: '线性代数',
+        masteryBand: 'learning',
+      },
+      {
+        id: 'n-orphan',
+        title: '未整理随手记',
+        courseId: 'misc',
+        courseName: '通识选修',
+        masteryBand: 'unlearned',
+      },
+    ];
+    const edges: GlobalGraphEdgeInput[] = [
+      { id: 'e1', source: 'n-linear', target: 'n-svd', kind: 'wikilink' },
+    ];
+
+    render(
+      <NotesGlobalGraphCanvas
+        nodes={nodes}
+        edges={edges}
+        activeNoteId="n-linear"
+        onOpenNode={onOpenNode}
+      />,
+    );
+
+    const canvas = screen.getByTestId('notes-global-graph-canvas');
+    expect(canvas.getAttribute('data-color-mode')).toBe('mastery');
+    expect(arcSpy).toHaveBeenCalled();
+    expect(screen.getByTestId('notes-global-graph-summary').textContent).toContain('共 3 篇笔记');
+
+    // Switch color mode to course grouping
+    fireEvent.click(screen.getByRole('button', { name: '按课程分组着色' }));
+    expect(canvas.getAttribute('data-color-mode')).toBe('course');
+
+    // Filter keyword
+    const searchInput = screen.getByRole('searchbox');
+    fireEvent.change(searchInput, { target: { value: '奇异值' } });
+    expect(screen.getByTestId('notes-global-graph-summary').textContent).toBe('命中 1 / 3 篇笔记');
+    fireEvent.keyDown(searchInput, { key: 'Escape' });
+    expect(screen.getByTestId('notes-global-graph-summary').textContent).toContain('共 3 篇笔记');
+
+    // Toggle Orphans-only mode -> isolates single unlinked note `n-orphan`
+    fireEvent.click(screen.getByRole('button', { name: '仅看孤立笔记 (1)' }));
+    expect(canvas.getAttribute('data-orphans-only')).toBe('true');
+    expect(screen.getByTestId('notes-global-graph-summary').textContent).toContain('共 1 篇笔记 · 0 条关联');
+
+    // Fit view centers the single orphan node at (width/2, height/2) = (320, 210) in default viewport
+    fireEvent.click(screen.getByRole('button', { name: '适配全部节点' }));
+    fireEvent.pointerMove(canvas, { clientX: 320, clientY: 210 });
+    expect(screen.getByTestId('notes-global-graph-hover-title').textContent).toBe('未整理随手记');
+
+    // Click opens `n-orphan`
+    fireEvent.pointerDown(canvas, { button: 0, pointerId: 1, clientX: 320, clientY: 210 });
+    fireEvent.pointerUp(canvas, { button: 0, pointerId: 1, clientX: 320, clientY: 210 });
+    expect(onOpenNode).toHaveBeenCalledWith(expect.objectContaining({ id: 'n-orphan' }));
+  });
+});

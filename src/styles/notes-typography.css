@@ -14,11 +14,17 @@
   --notes-surface-hover: var(--interactive-hover);
   --notes-surface-selected: var(--interactive-selected);
   --notes-hairline: color-mix(in oklab, var(--surface-ink) 7%, transparent);
+  --notes-border: hsl(var(--border) / 65%);
   --notes-ink: hsl(var(--foreground));
+
+  /* 局部层叠令牌（处于 isolated 容器内部，避免硬编码魔数） */
+  --notes-z-floating: 15;
+  --notes-z-chrome: 20;
+  --notes-z-subscreen: 60;
 
   /* Body */
   --notes-body-size: calc(16px * var(--font-size-scale, 1));
-  --notes-body-lh: 1.68;
+  --notes-body-lh: 1.72;
 
   /* 版心：正文宽度对齐 Notion 默认页（708px），两侧 gutter 承载块手柄。
    * --notes-content-max-w 是含 gutter 的列宽，所有与正文对齐的条带共用 .notes-column。 */
@@ -30,23 +36,18 @@
   --notes-heading-h1-size: 1.625em;
   --notes-heading-h1-weight: 600;
   --notes-heading-h1-lh: 1.3;
-
   --notes-heading-h2-size: 1.375em;
   --notes-heading-h2-weight: 600;
   --notes-heading-h2-lh: 1.3;
-
   --notes-heading-h3-size: 1.1875em;
   --notes-heading-h3-weight: 600;
   --notes-heading-h3-lh: 1.3;
-
   --notes-heading-h4-size: 1.0625em;
   --notes-heading-h4-weight: 600;
   --notes-heading-h4-lh: 1.35;
-
   --notes-heading-h5-size: 1em;
   --notes-heading-h5-weight: 600;
   --notes-heading-h5-lh: 1.4;
-
   --notes-heading-h6-size: 1em;
   --notes-heading-h6-weight: 500;
   --notes-heading-h6-lh: 1.4;
@@ -56,9 +57,9 @@
   --notes-doc-title-weight: 650;
   --notes-doc-title-lh: 1.25;
 
-  /* Rhythm（纸张排版黄金尺度：段落与块间舒展呼吸） */
-  --notes-block-gap: 0.55em;
-  --notes-list-item-gap: 0.125em;
+  /* Rhythm（纸张排版黄金尺度：段落块间距大于行内行白，杜绝段落粘连） */
+  --notes-block-gap: 0.72em;
+  --notes-list-item-gap: 0.16em;
   --notes-callout-gap: 1em;
 
   /* ──────────────────────────────────────────────────────────
@@ -72,10 +73,9 @@
   --notes-radius-row: 6px;
   --notes-radius-control: 5px;
   --notes-radius-popup: 12px;
-
-  --notes-popover-shadow: 0 8px 24px hsl(var(--shadow-base) / 0.14);
-  --notes-dialog-shadow: 0 16px 42px hsl(var(--shadow-base) / 0.18);
-  --notes-overlay-scrim: hsl(var(--shadow-base) / 0.32);
+  --notes-popover-shadow: 0 8px 24px hsl(var(--shadow-base) / 14%);
+  --notes-dialog-shadow: 0 16px 42px hsl(var(--shadow-base) / 18%);
+  --notes-overlay-scrim: hsl(var(--shadow-base) / 32%);
 
   /* 微过渡契约（与 A16 的 120ms/150ms 节奏一致；缓动统一走全局 --dropdown-ease） */
   --notes-hover-transition: 120ms ease;
@@ -92,11 +92,11 @@
   --notes-inline-code-size: 0.875em;
   --notes-inline-code-radius: 4px;
   --notes-inline-code-pad-x: 0.2em;
-  --notes-inline-code-color: hsl(var(--foreground) / 0.86);
-  --notes-selection-bg: hsl(var(--primary) / 0.14);
-  --notes-block-selected-bg: hsl(var(--primary) / 0.14);
-  --notes-table-header-bg: hsl(var(--muted) / 0.5);
-  --notes-popup-shadow: 0 4px 12px hsl(var(--shadow-base) / 0.15);
+  --notes-inline-code-color: hsl(var(--foreground) / 86%);
+  --notes-selection-bg: hsl(var(--primary) / 14%);
+  --notes-block-selected-bg: hsl(var(--primary) / 14%);
+  --notes-table-header-bg: hsl(var(--muted) / 50%);
+  --notes-popup-shadow: 0 4px 12px hsl(var(--shadow-base) / 15%);
   --notes-popup-item-radius: 4px;
 
   /* ──────────────────────────────────────────────────────────
@@ -104,18 +104,17 @@
    * 一律派生自语义状态色（--warning / --info），随主题与调色板翻转；
    * 暗色差异统一在下方 :root.dark 覆写 token 值，组件 CSS 不得写魔数。
    * ────────────────────────────────────────────────────────── */
-  --notes-search-match-bg: hsl(var(--warning) / 0.28);
-  --notes-search-match-ring: hsl(var(--warning) / 0.3);
-  --notes-search-match-active-bg: hsl(var(--warning) / 0.5);
-  --notes-search-match-active-ring: hsl(var(--warning) / 0.7);
-
-  --notes-agent-insert-bg: hsl(var(--info) / 0.16);
-  --notes-agent-insert-ring: hsl(var(--info) / 0.2);
-  --notes-agent-flash-bg: hsl(var(--info) / 0.3);
+  --notes-search-match-bg: hsl(var(--warning) / 28%);
+  --notes-search-match-ring: hsl(var(--warning) / 30%);
+  --notes-search-match-active-bg: hsl(var(--warning) / 50%);
+  --notes-search-match-active-ring: hsl(var(--warning) / 70%);
+  --notes-agent-insert-bg: hsl(var(--info) / 16%);
+  --notes-agent-insert-ring: hsl(var(--info) / 20%);
+  --notes-agent-flash-bg: hsl(var(--info) / 30%);
   --notes-agent-caret-color: hsl(var(--info));
   --notes-agent-caret-label-fg: hsl(var(--info));
   --notes-agent-caret-label-bg: color-mix(in hsl, hsl(var(--info)) 10%, hsl(var(--background)));
-  --notes-agent-caret-label-border: hsl(var(--info) / 0.4);
+  --notes-agent-caret-label-border: hsl(var(--info) / 40%);
 }
 
 /* 暗色：亮色值直接叠在深底上会发闷、标签会刺眼，仅调整 alpha/混合比 */
@@ -123,35 +122,36 @@
   --surface-ink: hsl(var(--foreground));
   --notes-surface-subtle: color-mix(in oklab, var(--surface-ink) 5%, transparent);
   --notes-hairline: color-mix(in oklab, var(--surface-ink) 9%, transparent);
+  --notes-border: hsl(var(--border) / 75%);
   --notes-ink: hsl(0deg 0% 88%);
   --notes-popover-shadow: 0 8px 24px hsl(var(--shadow-base) / 42%);
   --notes-dialog-shadow: 0 16px 42px hsl(var(--shadow-base) / 54%);
   --notes-popup-shadow: 0 4px 12px hsl(var(--shadow-base) / 38%);
-
-  --notes-search-match-bg: hsl(var(--warning) / 0.32);
-  --notes-search-match-ring: hsl(var(--warning) / 0.35);
-  --notes-search-match-active-bg: hsl(var(--warning) / 0.48);
-  --notes-search-match-active-ring: hsl(var(--warning) / 0.65);
-
-  --notes-agent-insert-bg: hsl(var(--info) / 0.22);
-  --notes-agent-insert-ring: hsl(var(--info) / 0.26);
-  --notes-agent-flash-bg: hsl(var(--info) / 0.34);
+  --notes-search-match-bg: hsl(var(--warning) / 32%);
+  --notes-search-match-ring: hsl(var(--warning) / 35%);
+  --notes-search-match-active-bg: hsl(var(--warning) / 48%);
+  --notes-search-match-active-ring: hsl(var(--warning) / 65%);
+  --notes-agent-insert-bg: hsl(var(--info) / 22%);
+  --notes-agent-insert-ring: hsl(var(--info) / 26%);
+  --notes-agent-flash-bg: hsl(var(--info) / 34%);
   --notes-agent-caret-label-bg: color-mix(in hsl, hsl(var(--info)) 24%, hsl(var(--background)));
-  --notes-agent-caret-label-border: hsl(var(--info) / 0.45);
+  --notes-agent-caret-label-border: hsl(var(--info) / 45%);
 }
 
 /* WP04/WP09: the header reads/writes note_appearance:<id>; the entire editor
  * consumes that same preset, including read-only and focus mode. Keep the
  * focus alias on the shell so it resolves against the selected local width. */
 .notes-crepe-shell {
+  isolation: isolate;
   container: notes-shell / inline-size;
+
   --notes-text-w: 708px;
   --notes-gutter: clamp(60px, 7cqi, 72px);
   --notes-content-max-w: calc(var(--notes-text-w) + 2 * var(--notes-gutter));
   --notes-body-size: calc(16px * var(--font-size-scale, 1));
-  --notes-body-lh: 1.68;
-  --notes-block-gap: 0.55em;
-  --notes-callout-gap: 0.75em;
+  --notes-body-lh: 1.72;
+  --notes-block-gap: 0.72em;
+  --notes-callout-gap: 0.85em;
   --notes-focus-content-max-w: var(--notes-content-max-w);
   --notes-font-family: var(--font-family), var(--font-math-fallback), sans-serif;
 }
@@ -159,23 +159,24 @@
 /* 页面 ▾ 菜单的排版开关（Notion 同款，可叠加）：小字号只缩字不改版心，全宽只放开版心 */
 .notes-crepe-shell:has(.notes-document-header[data-notes-small-text='true']) {
   --notes-body-size: calc(14px * var(--font-size-scale, 1));
-  --notes-block-gap: 0.65em;
+  --notes-body-lh: 1.64;
+  --notes-block-gap: 0.58em;
   --notes-callout-gap: 0.7em;
   --notes-doc-title-size: calc(1.75rem * var(--font-size-scale, 1));
 }
 
 .notes-crepe-shell:has(.notes-document-header[data-notes-full-width='true']) {
   --notes-content-max-w: 100%;
-  --notes-gutter: 96px;
+  --notes-gutter: clamp(24px, 4cqi, 64px);
 }
 
-/* 字体风格：中文分别回退到宋体 / 苹方，避免衬线、等宽下中英文割裂 */
+/* 字体风格：中文分别回退到宋体 / 等宽黑体，避免衬线、等宽下中英文割裂 */
 .notes-crepe-shell:has(.notes-document-header[data-notes-font='serif']) {
-  --notes-font-family: 'Iowan Old Style', 'Charter', Georgia, 'Songti SC', 'Noto Serif CJK SC', 'Source Han Serif SC', STSong, var(--font-math-fallback), ui-serif, serif;
+  --notes-font-family: 'Iowan Old Style', 'Charter', georgia, 'Songti SC', 'Noto Serif CJK SC', 'Source Han Serif SC', stsong, var(--font-math-fallback), ui-serif, serif;
 }
 
 .notes-crepe-shell:has(.notes-document-header[data-notes-font='mono']) {
-  --notes-font-family: 'SF Mono', ui-monospace, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', 'DejaVu Sans Mono', var(--font-math-fallback), monospace;
+  --notes-font-family: 'SF Mono', ui-monospace, menlo, consolas, 'Sarasa Mono SC', 'Source Han Sans HW SC', 'Noto Sans Mono CJK SC', 'PingFang SC', 'Microsoft YaHei', 'DejaVu Sans Mono', var(--font-math-fallback), monospace;
 }
 
 /* 统一版心：正文、顶栏、模板/AI/冲突条带共用，左右 gutter 对称，左边线严格一致 */
@@ -188,7 +189,7 @@
 }
 
 /* 手机 / 触屏：块操作走底部工具条，正文吃满 */
-@media (max-width: 767px), (pointer: coarse) {
+@media (width <= 767px), (pointer: coarse) {
   .notes-crepe-shell,
   .notes-crepe-shell .notes-column {
     --notes-gutter: 20px;
@@ -215,19 +216,20 @@
 
 /* Narrow windows use the same real hit boxes as touch devices. No expanded
  * pseudo-elements: adjacent history/icon/tag actions must not overlap. */
-@media (max-width: 767.98px), (pointer: coarse) {
+@media (width <= 767.98px), (pointer: coarse) {
   .notes-document-header button,
   .notes-document-header input,
   .notes-document-header [role='option'],
   .notes-context-panel button,
   .notes-context-panel input,
-  .notes-appearance-panel button {
-    min-width: 44px !important;
-    min-height: 44px !important;
+  .notes-appearance-panel button,
+  .notes-appearance-panel [role='radio'] {
+    min-width: 44px;
+    min-height: 44px;
   }
 
   .notes-context-panel button::after {
-    content: none !important;
+    content: none;
   }
 
   .notes-context-panel .notes-context-tag {
@@ -237,17 +239,6 @@
   .notes-document-header input,
   .notes-context-panel input {
     font-size: 16px;
-  }
-
-  .notes-document-header .notes-doc-stats-trigger {
-    display: inline-flex;
-    align-items: center;
-    min-width: 44px;
-    min-height: 44px;
-  }
-
-  .notes-document-header .notes-doc-stats-trigger::after {
-    content: none;
   }
 
   .notes-appearance-panel {
@@ -265,8 +256,8 @@
   gap: 8px;
   min-height: 38px;
   padding: 5px 12px;
-  border-bottom: 1px solid hsl(var(--warning, 38 70% 45%) / 0.35);
-  background: hsl(var(--warning, 38 70% 45%) / 0.1);
+  border-bottom: 1px solid hsl(var(--warning, 38 70% 45%) / 35%);
+  background: hsl(var(--warning, 38 70% 45%) / 10%);
   color: hsl(var(--foreground));
   font-size: 12px;
 }
@@ -275,12 +266,21 @@
   flex: 1;
 }
 
-/* 暗色阅读舒适墨色：仅作用域于笔记正文，柔和纯白高光且不改动全局 --foreground */
+/* 暗色阅读舒适墨色：仅作用域于屏幕阅读正文，打印态强制回到纯黑纸墨 */
 /* stylelint-disable selector-class-pattern */
-.notes-crepe-shell .ProseMirror,
-.notes-crepe-shell .crepe-editor-wrapper .ProseMirror {
-  /* stylelint-disable-next-line declaration-no-important */
-  color: var(--notes-ink, hsl(var(--foreground))) !important;
+@media screen {
+  .notes-crepe-shell .ProseMirror,
+  .notes-crepe-shell .crepe-editor-wrapper .ProseMirror {
+    /* stylelint-disable-next-line declaration-no-important */
+    color: var(--notes-ink, hsl(var(--foreground))) !important;
+  }
+}
+
+@media print {
+  :root,
+  :root.dark {
+    --notes-ink: #111;
+  }
 }
 
 :where(.notes-crepe-shell .crepe-editor-wrapper .milkdown .ProseMirror :is(ul, ol, blockquote)),
@@ -294,7 +294,7 @@
   position: absolute;
   left: 16px;
   bottom: 14px;
-  z-index: 20;
+  z-index: var(--notes-z-chrome, 20);
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -396,6 +396,17 @@
     min-height: 44px;
     padding: 0 12px;
     font-size: 12px;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .notes-selection-counter {
+    backdrop-filter: none;
+    background: hsl(var(--popover, var(--background)));
+  }
+
+  :root.dark .notes-selection-counter {
+    background: hsl(var(--popover, var(--background)));
   }
 }
 

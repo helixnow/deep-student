@@ -9,13 +9,19 @@ import {
   Robot,
   X,
 } from '@phosphor-icons/react';
+import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { DsButton } from '@/components/ui/DsButton';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { cn } from '@/utils/cn';
 import { isMacOS } from '@/utils/platform';
 import type { AIEditState, CanvasEditOperation, DiffLine } from './hooks/useAIEditState';
 import type { AIEditCheckpoint } from './hooks/useCanvasAIEditHandler';
-import { isReviewShortcut, type AIReviewDecision, type AIReviewSession } from './aiReviewModel';
+import {
+  isReviewShortcut,
+  type AIReviewDecision,
+  type AIReviewSession,
+  type PersistedHunkDecision,
+} from './aiReviewModel';
 import {
   acceptAllPendingHunks,
   buildHunkDocumentPlan,
@@ -38,6 +44,8 @@ export interface AIDiffPanelProps {
   onCopy?: () => void;
   onApplySelected?: () => void;
   onApplyComposedContent?: (markdown: string) => void | Promise<void>;
+  onHunkDecisionsChange?: (decisions: PersistedHunkDecision[]) => void;
+  onViewModeChange?: (mode: 'hunks' | 'official') => void;
   latestCheckpoint?: AIEditCheckpoint | null;
   onRollbackCheckpoint?: () => void | Promise<void>;
   review?: AIReviewSession | null;
@@ -145,11 +153,22 @@ export function DiffHunksView({ lines }: { lines: readonly DiffLine[] }) {
 interface HunkCardProps {
   hunk: ReviewableHunk;
   totalHunks: number;
+  isActive: boolean;
   disabled: boolean;
+  onFocusHunk: (hunkId: number) => void;
   onDecision: (hunkId: number, decision: HunkDecisionState, tweakedText?: string) => void;
+  cardRef?: (node: HTMLDivElement | null) => void;
 }
 
-function HunkReviewCard({ hunk, totalHunks, disabled, onDecision }: HunkCardProps) {
+function HunkReviewCard({
+  hunk,
+  totalHunks,
+  isActive,
+  disabled,
+  onFocusHunk,
+  onDecision,
+  cardRef,
+}: HunkCardProps) {
   const { t } = useTranslation(['notes', 'forms']);
   const [isEditing, setIsEditing] = useState(false);
   const composing = useRef(false);
@@ -169,6 +188,7 @@ function HunkReviewCard({ hunk, totalHunks, disabled, onDecision }: HunkCardProp
   }[hunk.status];
 
   const handleOpenTweak = () => {
+    onFocusHunk(hunk.id);
     setDraftText(hunk.tweakedText ?? hunk.addedLines.join('\n'));
     setIsEditing(true);
   };
@@ -191,8 +211,11 @@ function HunkReviewCard({ hunk, totalHunks, disabled, onDecision }: HunkCardProp
 
   return (
     <div
+      ref={cardRef}
       data-testid={`ai-diff-hunk-card-${hunk.id}`}
-      className="py-1"
+      data-active={isActive ? 'true' : undefined}
+      onClick={() => onFocusHunk(hunk.id)}
+      className={cn('py-1 transition-colors', isActive && 'bg-background/45')}
     >
       <div className="flex flex-wrap items-center justify-between gap-2 px-1 py-1">
         <div className="flex items-center gap-2">
@@ -210,37 +233,56 @@ function HunkReviewCard({ hunk, totalHunks, disabled, onDecision }: HunkCardProp
 
         <div className="flex flex-wrap items-center gap-1">
           <DsButton
-            variant={hunk.status === 'accepted' ? 'secondary' : 'ghost'}
+            variant="ghost"
             size="sm"
+            aria-pressed={hunk.status === 'accepted'}
             disabled={disabled}
-            onClick={() => {
+            onClick={(event) => {
+              event.stopPropagation();
+              onFocusHunk(hunk.id);
               setIsEditing(false);
               onDecision(hunk.id, 'accepted');
             }}
-            className="lg:h-6 px-2 text-xs"
+            className={cn(
+              'px-2 text-xs',
+              hunk.status === 'accepted' && 'bg-muted font-medium text-foreground',
+            )}
           >
             <Check size={13} className="mr-1" />
             {t('forms:ai_hunk_review.accept_hunk', '采纳')}
           </DsButton>
           <DsButton
-            variant={hunk.status === 'rejected' ? 'secondary' : 'ghost'}
+            variant="ghost"
             size="sm"
+            aria-pressed={hunk.status === 'rejected'}
             disabled={disabled}
-            onClick={() => {
+            onClick={(event) => {
+              event.stopPropagation();
+              onFocusHunk(hunk.id);
               setIsEditing(false);
               onDecision(hunk.id, 'rejected');
             }}
-            className="lg:h-6 px-2 text-xs"
+            className={cn(
+              'px-2 text-xs',
+              hunk.status === 'rejected' && 'bg-muted font-medium text-foreground',
+            )}
           >
             <X size={13} className="mr-1" />
             {t('forms:ai_hunk_review.reject_hunk', '拒绝')}
           </DsButton>
           <DsButton
-            variant={hunk.status === 'tweaked' || isEditing ? 'secondary' : 'ghost'}
+            variant="ghost"
             size="sm"
+            aria-pressed={hunk.status === 'tweaked' || isEditing}
             disabled={disabled}
-            onClick={handleOpenTweak}
-            className="lg:h-6 px-2 text-xs"
+            onClick={(event) => {
+              event.stopPropagation();
+              handleOpenTweak();
+            }}
+            className={cn(
+              'px-2 text-xs',
+              (hunk.status === 'tweaked' || isEditing) && 'bg-muted font-medium text-foreground',
+            )}
           >
             <PencilSimple size={13} className="mr-1" />
             {t('forms:ai_hunk_review.tweak_hunk', '微调')}
@@ -288,7 +330,10 @@ function HunkReviewCard({ hunk, totalHunks, disabled, onDecision }: HunkCardProp
       </div>
 
       {isEditing && (
-        <div className="border-t border-border/35 bg-muted/20 p-2.5">
+        <div
+          className="border-t border-border/35 bg-muted/20 p-2.5"
+          onClick={(event) => event.stopPropagation()}
+        >
           <textarea
             aria-label={t('forms:ai_hunk_review.tweak_aria', {
               defaultValue: `微调变更块 ${hunk.id + 1}`,
@@ -307,10 +352,10 @@ function HunkReviewCard({ hunk, totalHunks, disabled, onDecision }: HunkCardProp
             className="w-full rounded-md border border-border/35 bg-background px-2.5 py-1.5 font-mono text-base lg:text-xs leading-5 text-foreground focus:outline-none focus:ring-1 focus:ring-primary/40"
           />
           <div className="mt-2 flex items-center justify-end gap-1.5">
-            <DsButton variant="ghost" size="sm" disabled={disabled} onClick={handleCancelTweak} className="lg:h-6 px-2 text-xs">
+            <DsButton variant="ghost" size="sm" disabled={disabled} onClick={handleCancelTweak} className="px-2 text-xs">
               {t('forms:ai_hunk_review.cancel_tweak', '取消')}
             </DsButton>
-            <DsButton size="sm" disabled={disabled} onClick={handleConfirmTweak} className="lg:h-6 px-2 text-xs">
+            <DsButton size="sm" disabled={disabled} onClick={handleConfirmTweak} className="px-2 text-xs">
               <Check size={13} className="mr-1" />
               {t('forms:ai_hunk_review.confirm_tweak', '确认微调')}
             </DsButton>
@@ -321,11 +366,39 @@ function HunkReviewCard({ hunk, totalHunks, disabled, onDecision }: HunkCardProp
   );
 }
 
+function applyPersistedHunkDecisions(
+  basePlan: HunkDocumentPlan,
+  persisted?: readonly PersistedHunkDecision[],
+): HunkDocumentPlan {
+  if (!persisted || persisted.length === 0 || basePlan.hunks.length === 0) {
+    return basePlan;
+  }
+  let next = basePlan;
+  for (const item of persisted) {
+    if (item.status !== 'pending') {
+      next = updateHunkDecision(next, item.id, item.status, item.tweakedText);
+    }
+  }
+  return next;
+}
+
+function serializeHunkDecisions(plan: HunkDocumentPlan): PersistedHunkDecision[] {
+  return plan.hunks
+    .filter((hunk) => hunk.status !== 'pending')
+    .map((hunk) => ({
+      id: hunk.id,
+      status: hunk.status,
+      ...(hunk.status === 'tweaked' && hunk.tweakedText !== undefined
+        ? { tweakedText: hunk.tweakedText }
+        : {}),
+    }));
+}
+
 /**
  * AI 编辑建议 diff 面板。
  *
- * 平铺无框内联审阅条带（与纸面同宽 .notes-column，单条 40px 工具栏），
- * 消除多层套娃卡片与三层顶栏，释放最大化上下文对照高度。
+ * 平铺无框内联审阅条带（与纸面同宽 .notes-column，单条紧凑工具栏），
+ * 消除多层套娃卡片、重复按钮与隐藏第 2 个 Milkdown 编辑器实例。
  */
 export function AIDiffPanel({
   state,
@@ -335,9 +408,12 @@ export function AIDiffPanel({
   onSuspend,
   onCopy,
   onApplyComposedContent,
+  onHunkDecisionsChange,
+  onViewModeChange,
   latestCheckpoint,
   onRollbackCheckpoint,
   review,
+  onDecideGroup,
   onReviewDecision,
   onReviewReady,
   onReviewError,
@@ -355,28 +431,114 @@ export function AIDiffPanel({
   const { request, diffLines, originalContent, proposedContent } = state;
 
   const hasOfficialReview = Boolean(review && onReviewDecision && onReviewReady && onReviewError);
-  const [viewMode, setViewMode] = useState<'hunks' | 'official'>('hunks');
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const revision = useMemo(() => ({ requestId: request?.requestId, originalContent, proposedContent,
-    generation: review?.generation }), [request?.requestId, originalContent, proposedContent, review?.generation]);
-  const initialPlan = useMemo(() => buildHunkDocumentPlan(diffLines, {
-    original: originalContent, proposed: proposedContent,
+  const revision = useMemo(() => ({
+    requestId: request?.requestId,
+    originalContent,
+    proposedContent,
+    generation: review?.generation,
+  }), [request?.requestId, originalContent, proposedContent, review?.generation]);
+
+  const basePlan = useMemo(() => buildHunkDocumentPlan(diffLines, {
+    original: originalContent,
+    proposed: proposedContent,
   }), [revision]);
-  const [hunkState, setHunkState] = useState(() => ({ revision, plan: initialPlan, cardRevision: 0 }));
+
+  const hydratedInitialPlan = useMemo(
+    () => applyPersistedHunkDecisions(basePlan, review?.hunkDecisions),
+    [basePlan, review?.hunkDecisions],
+  );
+
+  const defaultModeForSession = useMemo<'hunks' | 'official'>(() => {
+    if (!hasOfficialReview) return 'hunks';
+    if (review?.viewMode === 'official' || review?.viewMode === 'hunks') {
+      return review.viewMode;
+    }
+    if (
+      (review?.findings?.length ?? 0) > 0
+      || Boolean(review?.conflict)
+      || (review?.decisions.length ?? 0) > 0
+      || Boolean(review?.retryDecision)
+      || basePlan.hunks.length === 0
+    ) {
+      return 'official';
+    }
+    if (!onScopeChange && !onDecideGroup && !onCopy && !noteTitle && !review?.hunkDecisions?.length) {
+      return 'official';
+    }
+    return 'hunks';
+  }, [
+    hasOfficialReview,
+    review?.viewMode,
+    review?.findings?.length,
+    review?.conflict,
+    review?.decisions.length,
+    review?.retryDecision,
+    review?.hunkDecisions?.length,
+    basePlan.hunks.length,
+    onScopeChange,
+    onDecideGroup,
+    onCopy,
+    noteTitle,
+  ]);
+
+  const [localViewMode, setLocalViewMode] = useState<'hunks' | 'official' | null>(null);
+  const effectiveViewMode: 'hunks' | 'official' = !hasOfficialReview
+    ? 'hunks'
+    : (review?.viewMode ?? localViewMode ?? defaultModeForSession);
+
+  const switchViewMode = useCallback((mode: 'hunks' | 'official') => {
+    setLocalViewMode(mode);
+    onViewModeChange?.(mode);
+  }, [onViewModeChange]);
+
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [hunkState, setHunkState] = useState(() => ({
+    revision,
+    plan: hydratedInitialPlan,
+    cardRevision: 0,
+  }));
   if (hunkState.revision !== revision) {
-    setHunkState({ revision, plan: initialPlan, cardRevision: hunkState.cardRevision + 1 });
+    setHunkState({
+      revision,
+      plan: hydratedInitialPlan,
+      cardRevision: hunkState.cardRevision + 1,
+    });
   }
-  const hunkPlan = hunkState.revision === revision ? hunkState.plan : initialPlan;
-  const setHunkPlan = useCallback((plan: HunkDocumentPlan | ((prev: HunkDocumentPlan) => HunkDocumentPlan)) => {
-    setHunkState((prev) => ({ ...prev, revision, plan: typeof plan === 'function'
-      ? plan(prev.revision === revision ? prev.plan : initialPlan) : plan }));
-  }, [revision, initialPlan]);
+  const hunkPlan = hunkState.revision === revision ? hunkState.plan : hydratedInitialPlan;
+
+  const totalHunks = hunkPlan.hunks.length;
+  const [activeHunkId, setActiveHunkId] = useState(0);
+  const clampedActiveHunkId = totalHunks > 0
+    ? Math.min(Math.max(0, activeHunkId), totalHunks - 1)
+    : 0;
+  const cardRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+
+  const scrollHunkIntoView = useCallback((hunkId: number) => {
+    const el = cardRefs.current.get(hunkId);
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, []);
+
+  const commitHunkPlan = useCallback((
+    updater: HunkDocumentPlan | ((prev: HunkDocumentPlan) => HunkDocumentPlan),
+    notifySession = true,
+  ) => {
+    setHunkState((prev) => {
+      const currentPlan = prev.revision === revision ? prev.plan : hydratedInitialPlan;
+      const nextPlan = typeof updater === 'function' ? updater(currentPlan) : updater;
+      if (notifySession && nextPlan !== currentPlan) {
+        onHunkDecisionsChange?.(serializeHunkDecisions(nextPlan));
+      }
+      return { ...prev, revision, plan: nextPlan };
+    });
+  }, [revision, hydratedInitialPlan, onHunkDecisionsChange]);
 
   const handleHunkDecision = useCallback(
     (hunkId: number, decision: HunkDecisionState, tweakedText?: string) => {
-      setHunkPlan((prev) => updateHunkDecision(prev, hunkId, decision, tweakedText));
+      commitHunkPlan((prev) => updateHunkDecision(prev, hunkId, decision, tweakedText));
     },
-    [setHunkPlan],
+    [commitHunkPlan],
   );
 
   const finalizeComposedMarkdown = useCallback(
@@ -397,9 +559,13 @@ export function AIDiffPanel({
     const total = hunkPlan.hunks.length;
     const hasCustomHunkDecisions = hunkPlan.hunks.some((h) => h.status !== 'pending');
 
-    if (total > 0 && onApplyComposedContent && (hasCustomHunkDecisions || !review?.decisions.length)) {
+    if (
+      total > 0
+      && onApplyComposedContent
+      && (effectiveViewMode === 'hunks' || hasCustomHunkDecisions || !review?.decisions.length)
+    ) {
       const acceptedPlan = acceptAllPendingHunks(hunkPlan);
-      setHunkPlan(acceptedPlan);
+      commitHunkPlan(acceptedPlan);
       const { markdown, acceptedOrTweakedCount } = finalizeComposedMarkdown(acceptedPlan);
       if (acceptedOrTweakedCount === 0) {
         onReject();
@@ -414,6 +580,8 @@ export function AIDiffPanel({
 
     onAccept();
   }, [
+    commitHunkPlan,
+    effectiveViewMode,
     finalizeComposedMarkdown,
     hunkPlan,
     isApplying,
@@ -421,16 +589,17 @@ export function AIDiffPanel({
     onApplyComposedContent,
     onReject,
     onReviewError,
-    setHunkPlan,
     readOnly,
     review?.decisions.length,
     review?.retryDecision,
   ]);
 
+  const hasActiveCheckpoint = Boolean(latestCheckpoint && !latestCheckpoint.stale);
+
   const handleRevertAll = useCallback(() => {
     if (isApplying || readOnly) return;
-    setHunkPlan(initialPlan);
-    if (latestCheckpoint && !latestCheckpoint.stale && onRollbackCheckpoint) {
+    commitHunkPlan(basePlan);
+    if (hasActiveCheckpoint && onRollbackCheckpoint) {
       void (async () => {
         try { await onRollbackCheckpoint(); }
         catch (error) { onReviewError?.(error); }
@@ -438,7 +607,7 @@ export function AIDiffPanel({
       return;
     }
     onReject();
-  }, [initialPlan, setHunkPlan, isApplying, readOnly, latestCheckpoint, onReject, onRollbackCheckpoint, onReviewError]);
+  }, [basePlan, commitHunkPlan, isApplying, readOnly, hasActiveCheckpoint, onReject, onRollbackCheckpoint, onReviewError]);
 
   const operationLabels: Record<CanvasEditOperation, string> = {
     append: t('aiDiff.operation_append'),
@@ -448,13 +617,36 @@ export function AIDiffPanel({
 
   const acceptShortcutLabel = isMacOS() ? '⌘↵' : 'Ctrl+Enter';
 
+  useEffect(() => {
+    if (!request || suspendShortcuts) return;
+    return registerBackHandler(() => {
+      if (isApplying) return true;
+      onSuspend();
+      return true;
+    }, BACK_PRIORITY.overlay);
+  }, [request, suspendShortcuts, isApplying, onSuspend]);
+
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
-      const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
-      if (activeTag === 'TEXTAREA' && e.key === 'Enter' && !e.metaKey && !e.ctrlKey) {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const activeTag = activeEl?.tagName;
+      const inEditableControl =
+        activeTag === 'TEXTAREA'
+        || activeTag === 'INPUT'
+        || activeTag === 'SELECT'
+        || activeEl?.isContentEditable === true;
+
+      if (activeTag === 'TEXTAREA' && e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         return;
       }
-      if (e.isComposing || e.keyCode === 229 || isApplying || !isReviewShortcut(e) || suspendShortcuts || canHandleShortcut?.() === false) {
+      if (
+        e.isComposing
+        || e.keyCode === 229
+        || isApplying
+        || !isReviewShortcut(e)
+        || suspendShortcuts
+        || canHandleShortcut?.() === false
+      ) {
         return;
       }
       if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
@@ -463,14 +655,64 @@ export function AIDiffPanel({
         handleAcceptAll();
         return;
       }
+      if (effectiveViewMode === 'hunks' && totalHunks > 0) {
+        const isPrevJump =
+          (e.altKey && !e.metaKey && !e.ctrlKey && e.key === 'ArrowUp')
+          || (!inEditableControl && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === '[');
+        const isNextJump =
+          (e.altKey && !e.metaKey && !e.ctrlKey && e.key === 'ArrowDown')
+          || (!inEditableControl && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === ']');
+
+        if (isPrevJump) {
+          e.preventDefault();
+          const prevId = (clampedActiveHunkId - 1 + totalHunks) % totalHunks;
+          setActiveHunkId(prevId);
+          scrollHunkIntoView(prevId);
+          return;
+        }
+        if (isNextJump) {
+          e.preventDefault();
+          const nextId = (clampedActiveHunkId + 1) % totalHunks;
+          setActiveHunkId(nextId);
+          scrollHunkIntoView(nextId);
+          return;
+        }
+        if (e.key === 'Enter' && e.altKey && !e.metaKey && !e.ctrlKey) {
+          if (readOnly) return;
+          e.preventDefault();
+          const updated = updateHunkDecision(hunkPlan, clampedActiveHunkId, 'accepted');
+          commitHunkPlan(updated);
+          for (let step = 1; step <= totalHunks; step += 1) {
+            const candidateIdx = (clampedActiveHunkId + step) % totalHunks;
+            if (updated.hunks[candidateIdx]?.status === 'pending') {
+              setActiveHunkId(candidateIdx);
+              scrollHunkIntoView(candidateIdx);
+              break;
+            }
+          }
+          return;
+        }
+      }
       if (e.key === 'Escape') {
-        if (suspendShortcuts) return;
         e.preventDefault();
         e.stopPropagation();
         onSuspend();
       }
     },
-    [isApplying, suspendShortcuts, handleAcceptAll, onSuspend, readOnly, canHandleShortcut],
+    [
+      clampedActiveHunkId,
+      commitHunkPlan,
+      effectiveViewMode,
+      handleAcceptAll,
+      hunkPlan,
+      isApplying,
+      onSuspend,
+      readOnly,
+      scrollHunkIntoView,
+      suspendShortcuts,
+      totalHunks,
+      canHandleShortcut,
+    ],
   );
 
   useEffect(() => {
@@ -481,9 +723,8 @@ export function AIDiffPanel({
   const hasChanges = diffLines.some((line) => line.type !== 'unchanged');
   const addedCount = diffLines.filter((line) => line.type === 'added').length;
   const removedCount = diffLines.filter((line) => line.type === 'removed').length;
-  const totalHunks = hunkPlan.hunks.length;
   const resolvedHunks = hunkPlan.hunks.filter((h) => h.status !== 'pending').length;
-  const showRevertLabel = totalHunks > 0 || Boolean(latestCheckpoint && !latestCheckpoint.stale);
+  const showRevertLabel = totalHunks > 0 || hasActiveCheckpoint;
 
   if (!request) return null;
 
@@ -491,18 +732,18 @@ export function AIDiffPanel({
     <section
       aria-label={t('aiDiff.title')}
       className={cn(
-        'notes-ai-diff-inline relative z-20 flex max-h-[min(45vh,420px)] flex-shrink-0 flex-col',
+        '@container notes-ai-diff-inline relative z-20 flex max-h-[min(45vh,420px)] flex-shrink-0 flex-col',
         'border-b border-[var(--notes-hairline,hsl(var(--border)/0.6))] bg-muted/20 ui-drop-in',
         className,
       )}
     >
-      {/* 单条 40px 紧凑工具栏（三栏合一，消除套娃外框与静态提示行） */}
+      {/* 单条紧凑顶栏（@container 分屏自适应，零套娃外框、零重复按钮） */}
       <div className="flex-shrink-0 border-b border-[var(--notes-hairline,hsl(var(--border)/0.5))] bg-background/65">
         <div className="notes-column flex min-h-10 items-center justify-between gap-2 py-1">
           <div className="flex min-w-0 flex-1 items-center gap-2 text-xs">
             <Robot size={15} className="flex-shrink-0 text-primary" aria-hidden="true" />
-            <h3 className="truncate font-medium text-foreground">{t('aiDiff.title')}</h3>
-            {totalHunks > 0 && (
+            <h3 className="shrink-0 font-medium text-foreground">{t('aiDiff.title')}</h3>
+            {totalHunks > 0 && effectiveViewMode === 'hunks' && (
               <span
                 data-testid="ai-diff-hunk-counter"
                 className="flex-shrink-0 rounded-full bg-muted px-2 py-0.5 font-mono text-xs tabular-nums text-muted-foreground"
@@ -511,15 +752,19 @@ export function AIDiffPanel({
               </span>
             )}
             {noteTitle?.trim() && (
-              <span data-testid="ai-diff-target-note" className="hidden truncate text-muted-foreground sm:inline">
+              <span
+                data-testid="ai-diff-target-note"
+                className="min-w-0 truncate text-muted-foreground"
+                title={noteTitle.trim()}
+              >
                 {noteTitle.trim()}
               </span>
             )}
-            <span className="hidden truncate text-muted-foreground md:inline">
+            <span className="hidden shrink-0 text-muted-foreground @[560px]:inline">
               {operationLabels[request.operation]}
             </span>
             {hasChanges && (
-              <span className="flex-shrink-0 font-mono tabular-nums">
+              <span className="hidden flex-shrink-0 font-mono tabular-nums @[400px]:inline">
                 <span className="text-[hsl(var(--success))]">+{addedCount}</span>
                 {' / '}
                 <span className="text-[hsl(var(--destructive))]">-{removedCount}</span>
@@ -534,7 +779,7 @@ export function AIDiffPanel({
                 size="sm"
                 onClick={handleRevertAll}
                 disabled={isApplying || readOnly}
-                className="lg:h-7 px-2.5 text-xs text-muted-foreground hover:text-[hsl(var(--destructive))]"
+                className="px-2.5 text-xs text-muted-foreground hover:text-[hsl(var(--destructive))]"
               >
                 <ArrowCounterClockwise size={13} className="mr-1" />
                 {t('forms:ai_hunk_review.revert_all', '全部撤回')}
@@ -545,7 +790,7 @@ export function AIDiffPanel({
                 size="sm"
                 onClick={onReject}
                 disabled={isApplying}
-                className="lg:h-7 px-2.5 text-xs text-muted-foreground hover:text-[hsl(var(--destructive))]"
+                className="px-2.5 text-xs text-muted-foreground hover:text-[hsl(var(--destructive))]"
               >
                 {t('aiDiff.discard', '丢弃建议')}
               </DsButton>
@@ -557,7 +802,7 @@ export function AIDiffPanel({
               disabled={isApplying || readOnly}
               aria-busy={isApplying}
               title={acceptShortcutLabel}
-              className="lg:h-7 px-2.5 text-xs"
+              className="px-2.5 text-xs"
             >
               <Check size={13} className="mr-1" />
               {review?.error
@@ -573,7 +818,7 @@ export function AIDiffPanel({
                   iconOnly
                   aria-label={t('notes:aiDiff.more_actions', '更多审阅选项')}
                   title={t('notes:aiDiff.more_actions', '更多审阅选项')}
-                  className="lg:h-7 lg:w-7 text-muted-foreground hover:text-foreground"
+                  className="text-muted-foreground hover:text-foreground"
                 >
                   <DotsThree size={16} weight="bold" aria-hidden="true" />
                 </DsButton>
@@ -583,20 +828,26 @@ export function AIDiffPanel({
                   {hasOfficialReview && totalHunks > 0 && (
                     <div className="mb-1 flex items-center gap-1 rounded-md bg-muted/60 p-0.5">
                       <DsButton
-                        variant={viewMode === 'hunks' ? 'secondary' : 'ghost'}
+                        variant="ghost"
                         size="sm"
-                        aria-pressed={viewMode === 'hunks'}
-                        onClick={() => setViewMode('hunks')}
-                        className="lg:h-6 flex-1 text-xs"
+                        aria-pressed={effectiveViewMode === 'hunks'}
+                        onClick={() => switchViewMode('hunks')}
+                        className={cn(
+                          'flex-1 text-xs',
+                          effectiveViewMode === 'hunks' && 'bg-background font-medium text-foreground',
+                        )}
                       >
                         {t('notes:aiDiff.mode_hunks', '逐段审阅')}
                       </DsButton>
                       <DsButton
-                        variant={viewMode === 'official' ? 'secondary' : 'ghost'}
+                        variant="ghost"
                         size="sm"
-                        aria-pressed={viewMode === 'official'}
-                        onClick={() => setViewMode('official')}
-                        className="lg:h-6 flex-1 text-xs"
+                        aria-pressed={effectiveViewMode === 'official'}
+                        onClick={() => switchViewMode('official')}
+                        className={cn(
+                          'flex-1 text-xs',
+                          effectiveViewMode === 'official' && 'bg-background font-medium text-foreground',
+                        )}
                       >
                         {t('notes:aiDiff.mode_rich', '富文本逐组')}
                       </DsButton>
@@ -656,7 +907,7 @@ export function AIDiffPanel({
                         setMoreMenuOpen(false);
                         onCopy();
                       }}
-                      className="lg:h-7 w-full justify-start gap-2 px-2 text-xs"
+                      className="w-full justify-start gap-2 px-2 text-xs"
                     >
                       <Copy size={13} aria-hidden="true" />
                       {t('aiDiff.copy_candidate', '复制候选')}
@@ -669,11 +920,11 @@ export function AIDiffPanel({
                       setMoreMenuOpen(false);
                       onSuspend();
                     }}
-                    className="lg:h-7 w-full justify-start gap-2 px-2 text-xs"
+                    className="w-full justify-start gap-2 px-2 text-xs"
                   >
                     {t('aiDiff.suspend', '收起')}
                   </DsButton>
-                  {showRevertLabel && (
+                  {hasActiveCheckpoint && (
                     <DsButton
                       variant="ghost"
                       size="sm"
@@ -682,7 +933,7 @@ export function AIDiffPanel({
                         setMoreMenuOpen(false);
                         onReject();
                       }}
-                      className="lg:h-7 w-full justify-start gap-2 px-2 text-xs text-[hsl(var(--destructive))]"
+                      className="w-full justify-start gap-2 px-2 text-xs text-[hsl(var(--destructive))]"
                     >
                       <X size={13} aria-hidden="true" />
                       {t('aiDiff.discard', '丢弃建议')}
@@ -697,7 +948,7 @@ export function AIDiffPanel({
 
       {review?.error && (
         <div className="border-b border-border/35 bg-destructive/5">
-          <p role="alert" className="notes-column py-1.5 text-xs text-destructive">
+          <p role="alert" className="notes-column py-1.5 text-xs text-destructive break-words">
             {review.error}
           </p>
         </div>
@@ -705,39 +956,37 @@ export function AIDiffPanel({
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <div className="notes-column py-1.5">
-          {hasOfficialReview && review && onReviewDecision && onReviewReady && onReviewError && (
-            <div className={cn(viewMode !== 'official' && totalHunks > 0 && 'hidden')}>
-              <OfficialDiffReview
-                review={review}
-                onReviewDecision={onReviewDecision}
-                onReviewReady={onReviewReady}
-                onReviewError={onReviewError}
-              />
+          {effectiveViewMode === 'official' && hasOfficialReview && review && onReviewDecision && onReviewReady && onReviewError ? (
+            <OfficialDiffReview
+              review={review}
+              onReviewDecision={onReviewDecision}
+              onReviewReady={onReviewReady}
+              onReviewError={onReviewError}
+            />
+          ) : totalHunks > 0 ? (
+            <div className="flex flex-col divide-y divide-border/35">
+              {hunkPlan.hunks.map((hunk) => (
+                <HunkReviewCard
+                  key={`${hunkState.cardRevision}:${hunk.id}`}
+                  hunk={hunk}
+                  totalHunks={totalHunks}
+                  isActive={hunk.id === clampedActiveHunkId}
+                  disabled={isApplying || readOnly}
+                  onFocusHunk={setActiveHunkId}
+                  onDecision={handleHunkDecision}
+                  cardRef={(node) => {
+                    if (node) cardRefs.current.set(hunk.id, node);
+                    else cardRefs.current.delete(hunk.id);
+                  }}
+                />
+              ))}
             </div>
-          )}
-
-          {(!hasOfficialReview || viewMode === 'hunks') && (
-            totalHunks > 0 ? (
-              <div className="flex flex-col divide-y divide-border/35">
-                {hunkPlan.hunks.map((hunk) => (
-                  <HunkReviewCard
-                    key={`${hunkState.cardRevision}:${hunk.id}`}
-                    hunk={hunk}
-                    totalHunks={totalHunks}
-                    disabled={isApplying || readOnly}
-                    onDecision={handleHunkDecision}
-                  />
-                ))}
-              </div>
-            ) : !hasOfficialReview ? (
-              diffLines.length === 0 ? (
-                <div className="p-4 text-center text-sm text-muted-foreground">
-                  {t('aiDiff.no_changes')}
-                </div>
-              ) : (
-                <DiffHunksView lines={diffLines} />
-              )
-            ) : null
+          ) : diffLines.length === 0 ? (
+            <div className="p-4 text-center text-sm text-muted-foreground">
+              {t('aiDiff.no_changes')}
+            </div>
+          ) : (
+            <DiffHunksView lines={diffLines} />
           )}
         </div>
       </div>

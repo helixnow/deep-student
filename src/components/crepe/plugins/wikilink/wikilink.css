@@ -1,3 +1,5 @@
+/* stylelint-disable selector-class-pattern */
+
 /**
  * Crepe wikilink 样式（暗色适配使用 hsl(var(--...)) token）
  *
@@ -6,8 +8,8 @@
  */
 
 .crepe-wikilink {
-  color: hsl(var(--primary));
-  background: hsl(var(--primary) / 0.07);
+  color: var(--accent-foreground-text, hsl(var(--primary)));
+  background: hsl(var(--primary) / 7%);
   padding: 0.08em 0.32em;
   text-decoration: none;
   cursor: pointer;
@@ -16,7 +18,7 @@
 }
 
 .crepe-wikilink:hover {
-  background: hsl(var(--primary) / 0.12);
+  background: hsl(var(--primary) / 12%);
 }
 
 .crepe-wikilink:focus-visible {
@@ -28,7 +30,7 @@
   opacity: 0.8;
   background: transparent;
   padding: 0;
-  text-decoration: underline dashed hsl(var(--muted-foreground) / 0.55);
+  text-decoration: underline dashed hsl(var(--muted-foreground) / 55%);
   text-underline-offset: 3px;
   color: hsl(var(--muted-foreground));
 }
@@ -46,7 +48,7 @@
 }
 
 .crepe-wikilink--selected {
-  background: hsl(var(--accent) / 0.35);
+  background: hsl(var(--accent) / 35%);
 }
 
 .crepe-wikilink-suggest-anchor {
@@ -58,6 +60,7 @@
     opacity: 0;
     transform: scale(0.96) translateY(-4px);
   }
+
   to {
     opacity: 1;
     transform: scale(1) translateY(0);
@@ -68,7 +71,6 @@
   position: fixed;
   z-index: var(--z-popover);
   min-width: 12rem;
-  /* 窄屏防溢出；软键盘弹出时按键盘遮挡高度动态收缩（变量由 MobileEditorToolbar 写在 :root） */
   max-width: min(20rem, calc(100vw - 24px));
   max-height: min(16rem, calc(100dvh - var(--mobile-toolbar-keyboard-offset, 0px) - 120px));
   overflow-y: auto;
@@ -111,17 +113,15 @@
   color: hsl(var(--accent-foreground));
 }
 
-/* 两行候选：标题 + 元信息（路径 / ID 尾缀 / 所属笔记） */
 .crepe-wikilink-suggest__item-title {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-/* 匹配子串高亮（不用背景色，避免与选中态 accent 冲突） */
 .crepe-wikilink-suggest__item-match {
   background: transparent;
-  color: hsl(var(--primary));
+  color: var(--accent-foreground-text, hsl(var(--primary)));
   font-weight: 600;
 }
 
@@ -147,7 +147,6 @@
   opacity: 0.75;
 }
 
-/* `[[Note#` 标题候选：# 前缀提示 */
 .crepe-wikilink-suggest__item--heading .crepe-wikilink-suggest__item-title::before {
   content: '# ';
   opacity: 0.55;
@@ -161,7 +160,6 @@
   font-style: italic;
 }
 
-/* Plus 风格前缀（纯 CSS，无额外 DOM） */
 .crepe-wikilink-suggest__item--create::before {
   content: '+';
   flex-shrink: 0;
@@ -175,7 +173,7 @@
   font-size: 0.8125rem;
   line-height: 1;
   border-radius: var(--notes-radius-control);
-  background: hsl(var(--muted) / 0.85);
+  background: hsl(var(--muted) / 85%);
   color: inherit;
 }
 
@@ -185,11 +183,10 @@
   color: hsl(var(--muted-foreground));
 }
 
-/* '|别名' / '#标题' 模式提示行（列表底部， footer hint） */
 .crepe-wikilink-suggest__hint {
   margin-top: 0.25rem;
   padding: 0.35rem 0.55rem 0.2rem;
-  border-top: 1px solid hsl(var(--border) / 0.6);
+  border-top: 1px solid hsl(var(--border) / 60%);
   font-size: 0.75rem;
   line-height: 1.3;
   color: hsl(var(--muted-foreground));
@@ -197,8 +194,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-/* ── 歧义候选浮层（B13，与 suggest 同族视觉） ── */
 
 .crepe-wikilink-candidates-anchor {
   z-index: 0;
@@ -208,7 +203,6 @@
   position: fixed;
   z-index: var(--z-popover);
   min-width: 14rem;
-  /* 窄屏防溢出；软键盘弹出时按键盘遮挡高度动态收缩 */
   max-width: min(22rem, calc(100vw - 24px));
   max-height: min(16rem, calc(100dvh - var(--mobile-toolbar-keyboard-offset, 0px) - 120px));
   overflow-y: auto;
@@ -278,16 +272,16 @@
   color: hsl(var(--muted-foreground));
 }
 
-/* ── hover 预览卡片 ── */
+/* ── hover 预览卡片与固定对照卡片 ── */
 
 .crepe-wikilink-preview {
   position: fixed;
   z-index: var(--z-popover);
-  pointer-events: none;
+  pointer-events: auto;
   display: flex;
   flex-direction: column;
   width: min(23rem, calc(100vw - 24px));
-  max-height: min(20rem, calc(100dvh - 16px));
+  max-height: min(21rem, calc(100dvh - 20px));
   overflow: hidden;
   padding: 0;
   border-radius: var(--notes-radius-popup, 12px);
@@ -300,10 +294,41 @@
     var(--dropdown-ease, ease-out);
 }
 
+.crepe-wikilink-preview--pinned {
+  border-color: hsl(var(--primary) / 38%);
+  resize: both;
+  min-width: 16rem;
+  min-height: 10rem;
+  max-width: min(32rem, calc(100vw - 16px));
+  max-height: min(30rem, calc(100dvh - 16px));
+}
+
 .crepe-wikilink-preview__header {
   flex-shrink: 0;
-  padding: 0.55rem 0.75rem 0.45rem;
+  padding: 0.48rem 0.6rem 0.42rem 0.75rem;
   border-bottom: 1px solid hsl(var(--border) / 60%);
+}
+
+.crepe-wikilink-preview--pinned .crepe-wikilink-preview__header {
+  cursor: grab;
+  user-select: none;
+  background: hsl(var(--muted) / 28%);
+}
+
+.crepe-wikilink-preview--pinned .crepe-wikilink-preview__header:active {
+  cursor: grabbing;
+}
+
+.crepe-wikilink-preview__header-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.crepe-wikilink-preview__title-wrap {
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .crepe-wikilink-preview__title {
@@ -315,7 +340,6 @@
   white-space: nowrap;
 }
 
-/* 元信息行：所在文件夹路径等 */
 .crepe-wikilink-preview__meta {
   font-size: 0.75rem;
   line-height: 1.3;
@@ -324,6 +348,38 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.crepe-wikilink-preview__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  flex-shrink: 0;
+}
+
+.crepe-wikilink-preview__action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--notes-radius-control, 6px);
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.crepe-wikilink-preview__action-btn:hover {
+  background: hsl(var(--accent));
+  color: hsl(var(--accent-foreground));
+}
+
+.crepe-wikilink-preview__action-btn:focus-visible {
+  outline: 2px solid hsl(var(--ring, var(--primary)));
+  outline-offset: 1px;
 }
 
 .crepe-wikilink-preview__body {
@@ -346,8 +402,6 @@
 .crepe-wikilink-preview__body--error {
   color: hsl(var(--destructive, var(--danger, var(--muted-foreground))));
 }
-
-/* ── 富文本预览排版（Markdown + KaTeX） ── */
 
 .crepe-wikilink-preview__body--rich > :first-child {
   margin-top: 0;
@@ -475,7 +529,7 @@
 }
 
 .crepe-preview-wikilink {
-  color: hsl(var(--primary));
+  color: var(--accent-foreground-text, hsl(var(--primary)));
   background: hsl(var(--primary) / 8%);
   padding: 0.04em 0.28em;
   border-radius: 4px;
@@ -486,7 +540,7 @@
 }
 
 .crepe-preview-link {
-  color: hsl(var(--primary));
+  color: var(--accent-foreground-text, hsl(var(--primary)));
   text-decoration: underline;
   text-underline-offset: 2px;
   text-decoration-color: hsl(var(--primary) / 45%);
@@ -597,8 +651,6 @@
   letter-spacing: 0.1em;
 }
 
-/* ── 未解析链接内联创建确认气泡 ── */
-
 .crepe-wikilink-create-confirm {
   position: fixed;
   z-index: var(--z-popover);
@@ -617,7 +669,7 @@
 .crepe-wikilink-create-confirm__text {
   font-size: 0.8125rem;
   line-height: 1.45;
-  word-break: break-word;
+  overflow-wrap: anywhere;
   margin-bottom: 0.45rem;
 }
 
@@ -627,7 +679,6 @@
   gap: 0.35rem;
 }
 
-/* 简洁风格小按钮（vanilla DOM 浮层，无法复用 React DsButton） */
 .crepe-wikilink-create-confirm__button {
   border: 0;
   font: inherit;
@@ -652,7 +703,7 @@
 }
 
 .crepe-wikilink-create-confirm__button--primary:hover {
-  background: hsl(var(--primary) / 0.9);
+  background: hsl(var(--primary) / 90%);
   color: hsl(var(--primary-foreground));
 }
 
@@ -661,7 +712,6 @@
   outline-offset: 1px;
 }
 
-/* 触屏：候选行放大到 ≥44px 触控目标 */
 @media (pointer: coarse) {
   .crepe-wikilink-suggest__item,
   .crepe-wikilink-candidates__item {
@@ -671,8 +721,8 @@
     justify-content: center;
   }
 
-  /* 内联创建确认气泡的取消/创建按钮（基线 ~24px 高）同样放大 */
-  .crepe-wikilink-create-confirm__button {
+  .crepe-wikilink-create-confirm__button,
+  .crepe-wikilink-preview__action-btn {
     min-width: 44px;
     min-height: 44px;
     display: inline-flex;

@@ -123,6 +123,19 @@ describe('extractContextSnippet', () => {
     expect(snippet!.after).toContain('参考');
     expect(snippet!.after).not.toContain('note://');
   });
+
+  it('gently cleans Markdown table pipe separators and heading hashes in context snippets', () => {
+    const content = '### 核心结论\n| 概念 | 说明 |\n| --- | :---: |\n| [[Target]] | 关键性质 |';
+    const start = content.indexOf('[[Target]]');
+    const end = start + '[[Target]]'.length;
+    const snippet = extractContextSnippet(content, start, end, 100);
+    expect(snippet).not.toBeNull();
+    expect(snippet!.before).not.toContain('###');
+    expect(snippet!.before).not.toContain('---');
+    expect(snippet!.before).toContain('核心结论');
+    expect(snippet!.after).toContain('关键性质');
+    expect(snippet!.after).not.toContain('|');
+  });
 });
 
 describe('NotesBacklinksPanel', () => {
@@ -817,5 +830,68 @@ describe('NotesBacklinksPanel', () => {
     const unresolvedSection = await screen.findByRole('region', { name: /未解析链接/ });
     const staticUnresolved = within(unresolvedSection).getByText(unresolvedRaw).closest('.notes-backlinks-panel-unresolved-static');
     expect(staticUnresolved).toHaveAttribute('title', unresolvedRaw);
+  });
+
+  it('retains plain-text unlinked mentions inside a source note that already links the active note and batch-converts all mentions', async () => {
+    const betaMixed = 'First paragraph links [[Alpha|Alpha alias]]. Second paragraph mentions Alpha in plain text.';
+    const deltaPlain = 'Delta also talks about Alpha and repeats Alpha twice.';
+    search.mockImplementation(async (query: string) => ({
+      ok: true,
+      value: query === 'Alpha'
+        ? [notes[1], notes[3]]
+        : query === '[[Alpha|'
+          ? [notes[1]]
+          : [],
+    }));
+    getContent.mockImplementation(async (path: string) => ({
+      ok: true,
+      value: path === notes[1].path
+        ? betaMixed
+        : path === notes[3].path
+          ? deltaPlain
+          : contentByPath[path],
+    }));
+
+    renderPanel();
+
+    const mentions = await screen.findByRole('region', { name: /未链接提及/ });
+    // Beta 即使已有 1 处反向链接，其后续段落的裸词 Alpha 仍须检出展示
+    expect(await within(mentions).findByRole('button', { name: '打开 Beta' })).toBeInTheDocument();
+    expect(within(mentions).getAllByRole('button', { name: '打开 Delta' })).toHaveLength(2);
+
+    const convertAllBtn = within(mentions).getByTestId('notes-backlinks-convert-all');
+    fireEvent.click(convertAllBtn);
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(update).toHaveBeenCalledWith(
+      notes[1].path,
+      'First paragraph links [[Alpha|Alpha alias]]. Second paragraph mentions [[Alpha]] in plain text.',
+      'note',
+      { expectedUpdatedAtMs: notes[1].updatedAt },
+    );
+    expect(update).toHaveBeenCalledWith(
+      notes[3].path,
+      'Delta also talks about [[Alpha]] and repeats [[Alpha]] twice.',
+      'note',
+      { expectedUpdatedAtMs: notes[3].updatedAt },
+    );
+  });
+
+  it('injects hideHeader into custom outlineContent elements to prevent duplicate outline headings', async () => {
+    const CustomOutline: React.FC<{ hideHeader?: boolean }> = ({ hideHeader }) => (
+      <div data-testid="custom-outline">
+        {!hideHeader && <h3>大纲</h3>}
+        <p>章节一</p>
+      </div>
+    );
+
+    renderPanel({
+      outlineContent: <CustomOutline />,
+      requestedTab: { tab: 'outline', requestId: 1 },
+    });
+
+    const outlinePanel = await screen.findByRole('tabpanel', { name: '大纲' });
+    expect(within(outlinePanel).getByTestId('custom-outline')).toBeInTheDocument();
+    expect(within(outlinePanel).queryByRole('heading', { name: '大纲' })).toBeNull();
   });
 });

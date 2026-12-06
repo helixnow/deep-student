@@ -10,7 +10,7 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowCounterClockwise, BookOpen, CaretDown, ChatTeardropText, CircleNotch, Code, CornersIn, DotsThree, ImageSquare, PencilLine, Printer, Robot, TreeStructure, X } from '@phosphor-icons/react';
+import { ArrowCounterClockwise, BookOpen, CaretDown, ChatTeardropText, CircleNotch, Code, CornersIn, DotsThree, EyeSlash, GitDiff, ImageSquare, MagicWand, Microphone, PencilLine, Printer, Robot, TreeStructure, X } from '@phosphor-icons/react';
 import { editorViewCtx } from '@milkdown/kit/core';
 import type { EditorState } from '@milkdown/prose/state';
 import type { CrepeFormattingState } from '@/components/crepe/formattingState';
@@ -18,7 +18,7 @@ import { CrepeEditor, type CrepeEditorApi } from '@/components/crepe';
 import { readCrepeMarkdownSafe } from '@/components/crepe/crepeApiBuilder';
 import { isSelectionClozed, isSelectionHighlighted, toggleClozeSelection, toggleHighlightSelection } from '@/components/crepe/plugins/highlight';
 import type { CrepeSelectionAction } from '@/components/crepe/types';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { useMobileResourceMenu } from '@/components/layout/MobileResourceMenuContext';
 import { CommonTooltip } from '@/components/shared/CommonTooltip';
@@ -26,10 +26,10 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DsButton } from '@/components/ui/DsButton';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
-import { ImageOcclusionBuilderModal } from '@/components/anki/occlusion/ImageOcclusionBuilderModal';
-import { dispatchTypedEvent } from '@/events/registry';
+import type { OpenImageOcclusionBuilderDetail } from '@/components/anki/occlusion/ImageOcclusionBuilderModal';
+import { addTypedEventListener, dispatchTypedEvent } from '@/events/registry';
 import { useIsMobile } from '@/hooks/useBreakpoint';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { registerEventEntries, useEventRegistry } from '@/hooks/useEventRegistry';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useTauriDragAndDrop } from '@/hooks/useTauriDragAndDrop';
 import { SelectionToolbar, useTextSelection } from '@/shared/selection';
@@ -51,8 +51,15 @@ import { useAIReview } from './aiReview';
 import { isReviewShortcut } from './aiReviewModel';
 import { resolveBannerSlots, type BannerId } from './bannerPriority';
 import { FindReplacePanel } from './components/FindReplacePanel';
-import { MobileEditorToolbar } from './components/MobileEditorToolbar';
+import { MobileEditorToolbar, type MobileEditorToolbarSelectionActions } from './components/MobileEditorToolbar';
+import { NoteActiveRecallBar } from './components/NoteActiveRecallBar';
 import { NoteFloatingToc } from './components/NoteFloatingToc';
+import {
+  isInlineCopilotShortcut,
+  NoteInlineCopilotBar,
+  type NoteInlineCopilotIntentPayload,
+} from './components/NoteInlineCopilotBar';
+import { NoteLectureRecorderBar } from './components/NoteLectureRecorderBar';
 import type { NoteSourceEditorHandle } from './components/NoteSourceEditor';
 import { NotesConflictBanner } from './components/NotesConflictBanner';
 import { NotesEditorHeader, type NoteBreadcrumbItem } from './components/NotesEditorHeader';
@@ -66,16 +73,34 @@ import { consumeNotesFindQuery, NOTES_FIND_QUERY_EVENT, type NotesFindQuery } fr
 import { createFullDocumentApi, type FullDocumentApi, type FullDocumentSearchApi, type FullDocumentViewHost } from './fullDocument';
 import { generateCardsFromNote, readNoteMarkdown } from './generateCardsFromNote';
 import { consumeNotesHeadingTarget, NOTES_HEADING_TARGET_EVENT, notesHeadingTargetMatches, type NotesHeadingTarget } from './headingTargetBridge';
-import { useNoteConflict } from './hooks/useNoteConflict';
+import { useNoteConflict, type NoteConflictAction } from './hooks/useNoteConflict';
 import { prefersReducedMotion, useNoteFocusMode } from './hooks/useNoteFocusMode';
 import { AUTO_SAVE_DEBOUNCE_MS, countNoteChars, fullMarkdownForReporting, useNoteSaveEngine } from './hooks/useNoteSaveEngine';
 import { emitNoteBlockAutoExcerpt, registerNoteBlockRevealHandler } from './inlineCards/noteBlockExcerptBridge';
+import {
+  dispatchInlineCopilotIntent,
+  extractInlineCopilotContext,
+  finalizeLectureRecordingAndSynthesize,
+  INSERT_WIKILINK_EVENT,
+  insertMarkdownSnippetAtCursor,
+  LEGACY_OPEN_INLINE_COPILOT_EVENT,
+  LEGACY_TOGGLE_ACTIVE_RECALL_EVENT,
+  OPEN_INLINE_COPILOT_EVENT,
+  saveConflictDraftAsCopy,
+  TOGGLE_ACTIVE_RECALL_EVENT,
+  TOGGLE_LECTURE_RECORDER_EVENT,
+  type InlineCopilotContextSnapshot,
+  type InsertWikilinkEventDetail,
+  type OpenInlineCopilotEventDetail,
+  type ToggleActiveRecallEventDetail,
+  type ToggleLectureRecorderEventDetail,
+} from './inlineCopilotBridge';
+import type { LectureRecordingResult } from './lectureAudioSync';
 import { mergeExpandedMarkdown, shouldRequestLoadMore, type MarkdownLoadMoreResult } from './markdownWindow';
 import { buildMobileEditorCommands } from './mobileEditorCommands';
 import { applyNoteFormat, applyReviewedNote, bindNoteEditorHost, readNoteFormat, resetNoteUndo } from './noteEditorHost';
 import { NoteFormatGate } from './NoteFormatGate';
 import { NoteHistoryPanel } from './NoteHistoryPanel';
-import { NotePrintPreviewDialog } from './components/NotePrintPreviewDialog';
 import { noteHostCoordinator } from './noteHostCoordinator';
 import { resolveNoteReviewScope, saveReviewAs } from './noteReviewHost';
 import { useNotesChromeSlot, useNotesChromeSlotVisible } from './notesChromeSlot';
@@ -103,10 +128,27 @@ const NoteSourceEditor = React.lazy(() =>
   })),
 );
 
+/** 重型打印预览与图片遮挡制卡模态框按需懒加载：杜绝首屏包泄漏 */
+const NotePrintPreviewDialog = React.lazy(() =>
+  import('./components/NotePrintPreviewDialog').then((module) => ({
+    default: module.NotePrintPreviewDialog,
+  })),
+);
+
+const ImageOcclusionBuilderModal = React.lazy(() =>
+  import('@/components/anki/occlusion/ImageOcclusionBuilderModal').then((module) => ({
+    default: module.ImageOcclusionBuilderModal,
+  })),
+);
+
+const OPEN_IMAGE_OCCLUSION_BUILDER_EVENT_NAME = 'ds:open-image-occlusion-builder';
+
 /** 「荧光笔高亮」浮条图标（24×24 填充，Material border_color，Apache-2.0） */
 const HIGHLIGHT_ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17.75 7L14 3.25l-10 10V17h3.75l10-10zm2.96-2.96c.39-.39.39-1.02 0-1.41L18.37.29a.9959.9959 0 0 0-1.41 0L15 2.25 18.75 6l1.96-1.96zM2 20h20v4H2v-4z"/></svg>';
 /** 「挖空制卡」浮条图标（24×24 填充，Material style / Cloze，Apache-2.0） */
 const CLOZE_ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 5h4v2H6v10h2v2H4V5zm16 0v14h-4v-2h2V7h-2V5h4zM9 11h6v2H9v-2z"/></svg>';
+/** 「原位 AI 微指令」浮条图标（24×24 填充，Material auto_fix_high，Apache-2.0） */
+const INLINE_COPILOT_ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M7.5 5.6L10 7 8.6 4.5 10 2 7.5 3.4 5 2l1.4 2.5L5 7zm12 9.8L17 14l1.4 2.5L17 19l2.5-1.4L22 19l-1.4-2.5L22 14zM22 2l-2.5 1.4L17 2l1.4 2.5L17 7l2.5-1.4L22 7l-1.4-2.5zm-7.63 5.29a.996.996 0 0 0-1.41 0L1.29 18.96a.996.996 0 0 0 0 1.41l2.34 2.34c.39.39 1.02.39 1.41 0L16.7 11.05a.996.996 0 0 0 0-1.41l-2.33-2.35z"/></svg>';
 /** 「问 AI」浮条图标（24×24 填充，对话气泡文本，Apache-2.0） */
 const ASK_AI_ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H5.17L4 17.17V4h16v12zM7 9h10v2H7V9zm0-3h10v2H7V6zm0 6h7v2H7v-2z"/></svg>';
 /** 「加入聊天」浮条图标（24×24 填充，Material add_comment，Apache-2.0） */
@@ -247,8 +289,12 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   const windowingStateRef = useRef(windowingState);
   windowingStateRef.current = windowingState;
 
-  const dropZoneRef = useRef<HTMLDivElement>(null);
-  const selectionContainerRef = useRef<HTMLDivElement>(null);
+  const dropZoneRef = useRef<HTMLDivElement | null>(null);
+  const selectionContainerRef = useRef<HTMLDivElement | null>(null);
+  const attachEditorSurfaceRefs = useCallback((el: HTMLDivElement | null) => {
+    dropZoneRef.current = el;
+    selectionContainerRef.current = el;
+  }, []);
   const noteSelection = useTextSelection(selectionContainerRef);
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const notesShellRef = useRef<HTMLDivElement>(null);
@@ -280,6 +326,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   sourceDraftRef.current = sourceDraft;
   const sourceEditorRef = useRef<NoteSourceEditorHandle | null>(null);
   const pendingSourceFocusRef = useRef(false);
+  const pendingSourceSearchQueryRef = useRef<string | undefined>(undefined);
   const togglingSourceModeRef = useRef(false);
   const togglingReadingModeRef = useRef(false);
   const [movingToTrash, setMovingToTrash] = useState(false);
@@ -295,18 +342,28 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [printPreviewOpen, setPrintPreviewOpen] = useState(false);
+  const [occlusionOpen, setOcclusionOpen] = useState(false);
+  const [occlusionDetail, setOcclusionDetail] = useState<OpenImageOcclusionBuilderDetail | undefined>(undefined);
+  const [occlusionSessionKey, setOcclusionSessionKey] = useState(0);
+  const [inlineCopilotOpen, setInlineCopilotOpen] = useState(false);
+  const [inlineCopilotFocusSignal, setInlineCopilotFocusSignal] = useState(0);
+  const [inlineCopilotContext, setInlineCopilotContext] = useState<InlineCopilotContextSnapshot>({ selectedText: '' });
+  const [activeRecallOpen, setActiveRecallOpen] = useState(false);
+  const [lectureRecorderOpen, setLectureRecorderOpen] = useState(false);
   const [generatingCards, setGeneratingCards] = useState(false);
   const [generatingMindmap, setGeneratingMindmap] = useState(false);
   const [syncingHandout, setSyncingHandout] = useState(false);
   const [pageActionsOpen, setPageActionsOpen] = useState(false);
 
-  const effectiveReadOnly = readOnly || readingMode || hostBusy || hostRefreshError !== null;
+  const systemWriteLocked = readOnly || hostBusy || hostRefreshError !== null;
+  const effectiveReadOnly = systemWriteLocked || readingMode;
   const userReadOnlyRef = useRef(readOnly || readingMode);
   userReadOnlyRef.current = readOnly || readingMode;
   const learningPropsHost = useTemplateLearningPropsHost(noteId, effectiveReadOnly);
 
   // ── 1. 焦点模式 ──
   const focus = useNoteFocusMode({ focusModeScopeId });
+  const { focusMode, focusModeRef, setFocusMode, toggleFocusMode } = focus;
 
   const handleExternalContentSync = useCallback((nextMarkdown: string) => {
     setSourceDraft(nextMarkdown);
@@ -321,16 +378,71 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     programmaticUpdateRef, dropZoneRef, onCharCountChange: setCharCount,
     sourceModeRef, onExternalContentSync: handleExternalContentSync,
   });
+  const {
+    bumpDocumentRevision,
+    cancelDebounce,
+    contentRef,
+    documentRevisionRef,
+    draftByNoteRef,
+    flushNoteDraftRef,
+    fullViewMaterializedRef,
+    handleChange: handleSaveChange,
+    handleDocumentChange: handleSaveDocumentChange,
+    handleManualSave,
+    inFlightSaveRef,
+    invalidNotesRef,
+    isComposingRef,
+    isCurrentNoteDirty,
+    isUnmountedRef,
+    lastSavedMapRef,
+    lockedNotesRef,
+    pendingSaveQueueRef,
+    privilegedFlushRef,
+    projectedMarkdownRef,
+    projectingFullViewRef,
+    queueSave,
+    retainFailedDraft,
+    saveTimerRef,
+    setIsDirty,
+    unsavedDocChangeRef,
+  } = save;
 
-  // ── 3. 保存冲突与内联 Diff 对比 ──
+  const handleApplyMergedConflict = useCallback((mergedContent: string, targetNoteId: string) => {
+    contentRef.current = mergedContent;
+    draftByNoteRef.current.set(targetNoteId, mergedContent);
+    setSourceDraft(mergedContent);
+    setLiveTocMarkdown(mergedContent);
+    setCharCount(countNoteChars(mergedContent));
+    if (!sourceModeRef.current && editorApi) {
+      programmaticUpdateRef.current = true;
+      try {
+        (editorApi.setMarkdown as (md: string, opts?: { addToHistory?: boolean }) => void)(
+          mergedContent,
+          { addToHistory: false },
+        );
+      } catch {
+        /* 编辑器正在重挂载时忽略 */
+      }
+      requestAnimationFrame(() => {
+        programmaticUpdateRef.current = false;
+      });
+    }
+    setIsDirty(true);
+    void queueSave(mergedContent, targetNoteId).catch(() => {});
+  }, [contentRef, draftByNoteRef, editorApi, queueSave, setIsDirty]);
+
+  // ── 3. 保存冲突与内联 Diff 对比（接入共同基线与三路无损合并） ──
   const conflict = useNoteConflict({
     noteId,
     noteIdRef: save.noteIdRef,
-    contentRef: save.contentRef,
-    isUnmountedRef: save.isUnmountedRef,
+    contentRef,
+    isUnmountedRef,
+    baseContentRef: lastSavedMapRef,
     onConflictDetected: () => save.setSaveError('conflict'),
     onConflictResolved: () => save.setSaveError(null),
+    onApplyMerged: handleApplyMergedConflict,
   });
+  const { conflictDiffOpen, setConflictDiffOpen } = conflict;
 
   // ── 切换笔记 / 只读态复位 ──
   const initialCharSourceRef = useRef('');
@@ -352,8 +464,13 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     setTemplateMenuOpen(false);
     setIsFindReplaceOpen(false);
     setFindInitialQuery('');
+    setInlineCopilotOpen(false);
+    setInlineCopilotContext({ selectedText: '' });
+    setActiveRecallOpen(false);
+    setLectureRecorderOpen(false);
     sourceModeRef.current = false;
     pendingSourceFocusRef.current = false;
+    pendingSourceSearchQueryRef.current = undefined;
     togglingSourceModeRef.current = false;
     togglingReadingModeRef.current = false;
     setMovingToTrash(false);
@@ -363,13 +480,13 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     setSelectedCharCount(0);
     setLiveTocMarkdown(initialCharSourceRef.current);
     setSourceDraft(initialCharSourceRef.current);
-    save.fullViewMaterializedRef.current = false;
+    fullViewMaterializedRef.current = false;
     templateInsertionRef.current = null;
     pendingTemplatePropsRef.current = null;
-    setHostBusy(!!noteId && save.lockedNotesRef.current.has(noteId));
-    setHostRefreshError(noteId && save.invalidNotesRef.current.has(noteId) ? t('notes:host.pending_refresh', '笔记等待刷新。') : null);
-    save.bumpDocumentRevision();
-  }, [noteId, save.bumpDocumentRevision, save.fullViewMaterializedRef, save.invalidNotesRef, save.lockedNotesRef, t]);
+    setHostBusy(!!noteId && lockedNotesRef.current.has(noteId));
+    setHostRefreshError(noteId && invalidNotesRef.current.has(noteId) ? t('notes:host.pending_refresh', '笔记等待刷新。') : null);
+    bumpDocumentRevision();
+  }, [noteId, bumpDocumentRevision, fullViewMaterializedRef, invalidNotesRef, lockedNotesRef, t]);
 
   useEffect(() => () => {
     if (tocSyncTimerRef.current) {
@@ -385,7 +502,13 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     setSelectedCharCount(0);
   }, [noteId, sourceMode]);
 
-  useEffect(() => { if (effectiveReadOnly) setTemplateMenuOpen(false); }, [effectiveReadOnly]);
+  useEffect(() => {
+    if (effectiveReadOnly) {
+      setTemplateMenuOpen(false);
+      setInlineCopilotOpen(false);
+      setLectureRecorderOpen(false);
+    }
+  }, [effectiveReadOnly]);
 
   // ── 响应式视口、宿主 chrome slot 与移动端底部工具条门控 ──
   const isCoarsePointer = useMediaQuery('(pointer: coarse)');
@@ -570,29 +693,46 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       if (!detail || detail.noteId !== noteId || typeof detail.content !== 'string') return;
       setLiveTocMarkdown((prev) => (prev === detail.content ? prev : detail.content!));
     };
-    window.addEventListener('notes:content-changed', onContentChanged);
-    return () => window.removeEventListener('notes:content-changed', onContentChanged);
+    return registerEventEntries([{ target: 'window', type: 'notes:content-changed', listener: onContentChanged }]);
   }, [noteId]);
 
   const handleRichEditorChange = useCallback((nextMarkdown: string) => {
     scheduleTocMarkdownSync(nextMarkdown, false);
-    save.handleChange(nextMarkdown);
-  }, [scheduleTocMarkdownSync, save.handleChange]);
+    handleSaveChange(nextMarkdown);
+  }, [scheduleTocMarkdownSync, handleSaveChange]);
 
   const handleSourceChange = useCallback((nextMarkdown: string) => {
     setSourceDraft(nextMarkdown);
     setLiveTocMarkdown(nextMarkdown);
-    save.handleDocumentChange();
-    save.handleChange(nextMarkdown);
-  }, [save.handleChange, save.handleDocumentChange]);
+    handleSaveDocumentChange();
+    handleSaveChange(nextMarkdown);
+  }, [handleSaveChange, handleSaveDocumentChange]);
 
   const handleSourceEditorRef = useCallback((instance: NoteSourceEditorHandle | null) => {
     sourceEditorRef.current = instance;
-    if (instance && pendingSourceFocusRef.current && sourceModeRef.current) {
+    if (!instance || !sourceModeRef.current) return;
+    if (pendingSourceSearchQueryRef.current !== undefined) {
+      const pendingQuery = pendingSourceSearchQueryRef.current;
+      pendingSourceSearchQueryRef.current = undefined;
+      pendingSourceFocusRef.current = false;
+      requestAnimationFrame(() => {
+        if (sourceModeRef.current) instance.openSearch(pendingQuery || undefined);
+      });
+      return;
+    }
+    if (pendingSourceFocusRef.current) {
       pendingSourceFocusRef.current = false;
       requestAnimationFrame(() => {
         if (sourceModeRef.current) instance.focus();
       });
+    }
+  }, []);
+
+  const openSourceSearchWithQuery = useCallback((query?: string) => {
+    if (sourceEditorRef.current) {
+      sourceEditorRef.current.openSearch(query);
+    } else {
+      pendingSourceSearchQueryRef.current = query ?? '';
     }
   }, []);
 
@@ -613,15 +753,15 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           if (isWindowed && typeof materialize === 'function') {
             await materialize();
           }
-          if (save.isUnmountedRef.current || currentRenderedNoteRef.current !== (noteId ?? null)) return;
+          if (isUnmountedRef.current || currentRenderedNoteRef.current !== (noteId ?? null)) return;
           const snapshot =
-            fullMarkdownForReporting(editorApi, save.contentRef.current || initialCharSourceRef.current) ??
+            fullMarkdownForReporting(editorApi, contentRef.current || initialCharSourceRef.current) ??
             editorApi?.getMarkdown?.() ??
-            save.contentRef.current ??
+            contentRef.current ??
             initialCharSourceRef.current;
-          save.contentRef.current = snapshot;
+          contentRef.current = snapshot;
           if (noteId) {
-            save.draftByNoteRef.current.set(noteId, snapshot);
+            draftByNoteRef.current.set(noteId, snapshot);
           }
           setSourceDraft(snapshot);
           setLiveTocMarkdown(snapshot);
@@ -647,11 +787,11 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
 
     // 切回所见即所得前，以源码权威草稿同步回 Crepe（内容未变则跳过）
     const latest =
-      (noteId ? save.draftByNoteRef.current.get(noteId) : undefined) ??
-      save.contentRef.current ??
+      (noteId ? draftByNoteRef.current.get(noteId) : undefined) ??
+      contentRef.current ??
       sourceDraftRef.current;
     const crepeCurrent = baseApiRef.current?.getMarkdown?.();
-    const wasDirty = save.isCurrentNoteDirty();
+    const wasDirty = isCurrentNoteDirty();
 
     sourceModeRef.current = false;
     pendingSourceFocusRef.current = false;
@@ -669,8 +809,8 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         /* 编辑器正在重挂载时由 initialContent 接管 */
       }
       if (!wasDirty) {
-        save.unsavedDocChangeRef.current = false;
-        save.setIsDirty(false);
+        unsavedDocChangeRef.current = false;
+        setIsDirty(false);
       }
       requestAnimationFrame(() => {
         programmaticUpdateRef.current = false;
@@ -688,12 +828,12 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   }, [
     editorApi,
     noteId,
-    save.contentRef,
-    save.draftByNoteRef,
-    save.isCurrentNoteDirty,
-    save.isUnmountedRef,
-    save.setIsDirty,
-    save.unsavedDocChangeRef,
+    contentRef,
+    draftByNoteRef,
+    isCurrentNoteDirty,
+    isUnmountedRef,
+    setIsDirty,
+    unsavedDocChangeRef,
   ]);
 
   // Notion 式选区字数浮标：监听文档内文本选区变化（编辑态与阅读态通用）
@@ -738,8 +878,8 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       setSelectedCharCount(chars);
     };
     const shell = notesShellRef.current;
-    const handleFocusOut = (event: FocusEvent) => {
-      const nextTarget = event.relatedTarget as Node | null;
+    const handleFocusOut = (event: Event) => {
+      const nextTarget = (event as FocusEvent).relatedTarget as Node | null;
       if (!nextTarget || !shell?.contains(nextTarget)) {
         setSelectedCharCount(0);
       }
@@ -749,14 +889,11 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         setSelectedCharCount(0);
       }
     };
-    document.addEventListener('selectionchange', updateSelectionCount);
-    shell?.addEventListener('focusout', handleFocusOut);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => {
-      document.removeEventListener('selectionchange', updateSelectionCount);
-      shell?.removeEventListener('focusout', handleFocusOut);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
+    return registerEventEntries([
+      { target: 'document', type: 'selectionchange', listener: updateSelectionCount },
+      ...(shell ? [{ target: shell, type: 'focusout', listener: handleFocusOut }] : []),
+      { target: 'document', type: 'visibilitychange', listener: handleVisibilityChange },
+    ]);
   }, [sourceMode, shellInViewport]);
 
   const resolveSelectionHeading = useCallback((): string | null => {
@@ -865,6 +1002,135 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     }
   }, [editorApi]);
 
+  const resolveCurrentSelectedText = useCallback((): string => {
+    try {
+      const view = editorApi?.getCrepe?.()?.editor.ctx.get(editorViewCtx);
+      if (view && !view.isDestroyed && !view.state.selection.empty) {
+        const { from, to } = view.state.selection;
+        const text = view.state.doc.textBetween(from, to, '\n\n').trim();
+        if (text) return text;
+      }
+    } catch { /* 编辑器未就绪 */ }
+    const domText = typeof window !== 'undefined' ? (window.getSelection()?.toString().trim() ?? '') : '';
+    return domText || noteSelection.selectedText.trim();
+  }, [editorApi, noteSelection.selectedText]);
+
+  const openInlineCopilot = useCallback((overrides?: Partial<InlineCopilotContextSnapshot>) => {
+    if (effectiveReadOnly) return;
+    const extracted = extractInlineCopilotContext({
+      editorApi,
+      sourceMode: sourceModeRef.current,
+      sourceDraft: sourceDraftRef.current,
+      fallbackSelectedText: noteSelection.selectedText,
+    });
+    setInlineCopilotContext({
+      selectedText: overrides?.selectedText !== undefined ? overrides.selectedText : extracted.selectedText,
+      activeHeading: overrides?.activeHeading ?? extracted.activeHeading,
+      surroundingExcerpt: overrides?.surroundingExcerpt ?? extracted.surroundingExcerpt,
+    });
+    setInlineCopilotOpen(true);
+    setInlineCopilotFocusSignal((seq) => seq + 1);
+  }, [editorApi, effectiveReadOnly, noteSelection.selectedText]);
+
+  const handleSubmitInlineCopilot = useCallback(async (payload: NoteInlineCopilotIntentPayload) => {
+    return dispatchInlineCopilotIntent(payload, {
+      noteId,
+      noteTitle: initialTitle,
+    });
+  }, [noteId, initialTitle]);
+
+  const handleInsertConfusedSpot = useCallback(({ markdownLink }: { markdownLink: string }) => {
+    if (effectiveReadOnly) return;
+    insertMarkdownSnippetAtCursor({
+      editorApi,
+      snippet: markdownLink,
+      sourceMode: sourceModeRef.current,
+      sourceDraft: sourceDraftRef.current,
+      onSourceChange: handleSourceChange,
+      onRichFallbackChange: handleRichEditorChange,
+    });
+  }, [editorApi, effectiveReadOnly, handleRichEditorChange, handleSourceChange]);
+
+  const handleFinishLectureRecording = useCallback(async (result: LectureRecordingResult) => {
+    const currentMarkdown = sourceModeRef.current
+      ? sourceDraftRef.current
+      : (fullMarkdownForReporting(editorApi, save.contentRef.current) ?? editorApi?.getMarkdown?.() ?? save.contentRef.current);
+    await finalizeLectureRecordingAndSynthesize({
+      noteId,
+      noteTitle: initialTitle,
+      currentMarkdown,
+      result,
+      applyBoundMarkdown: (boundMarkdown) => {
+        if (sourceModeRef.current) {
+          handleSourceChange(boundMarkdown);
+          return;
+        }
+        if (editorApi) {
+          programmaticUpdateRef.current = true;
+          try {
+            editorApi.setMarkdown(boundMarkdown);
+          } catch {
+            /* ignore */
+          }
+          requestAnimationFrame(() => {
+            programmaticUpdateRef.current = false;
+          });
+        }
+        setSourceDraft(boundMarkdown);
+        setLiveTocMarkdown(boundMarkdown);
+        save.handleDocumentChange();
+        save.handleChange(boundMarkdown);
+      },
+    });
+  }, [editorApi, handleSourceChange, initialTitle, noteId, save]);
+
+  const handleConflictKeepBoth = useCallback(async (action: NoteConflictAction) => {
+    try {
+      const { copyTitle } = await saveConflictDraftAsCopy({
+        noteTitle: initialTitle,
+        fallbackTitle: t('notes:editor.untitled', '无标题笔记'),
+        action,
+      });
+      const remoteContent = action.serverContent ?? conflict.conflictRemoteFetched;
+      conflict.resolveConflict('remote', action);
+      if (typeof remoteContent === 'string') {
+        save.contentRef.current = remoteContent;
+        if (noteId) {
+          save.draftByNoteRef.current.set(noteId, remoteContent);
+          save.lastSavedMapRef.current.set(noteId, remoteContent);
+        }
+        setSourceDraft(remoteContent);
+        setLiveTocMarkdown(remoteContent);
+        setCharCount(countNoteChars(remoteContent));
+        if (!sourceModeRef.current && editorApi) {
+          programmaticUpdateRef.current = true;
+          try {
+            (editorApi.setMarkdown as (md: string, opts?: { addToHistory?: boolean }) => void)(
+              remoteContent,
+              { addToHistory: false },
+            );
+          } catch {
+            /* ignore */
+          }
+          requestAnimationFrame(() => {
+            programmaticUpdateRef.current = false;
+          });
+        }
+        save.unsavedDocChangeRef.current = false;
+        save.setIsDirty(false);
+      }
+      showGlobalNotification(
+        'success',
+        t('notes:editorV2.conflict_keep_both_saved', {
+          defaultValue: '已将本地草稿另存为「{{title}}」，当前窗口已同步最新版本',
+          title: copyTitle,
+        }),
+      );
+    } catch (error) {
+      showGlobalNotification('error', getErrorMessage(error));
+    }
+  }, [conflict, editorApi, initialTitle, noteId, save, t]);
+
   const selectionActions = useMemo<CrepeSelectionAction[]>(() => {
     if (!noteId) return [];
     const highlightAction = {
@@ -889,14 +1155,139 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       },
       run: () => handleSelectionCloze(),
     };
-    return [
+    const actions: CrepeSelectionAction[] = [
       highlightAction as CrepeSelectionAction,
       clozeAction as CrepeSelectionAction,
+    ];
+    if (!effectiveReadOnly) {
+      actions.push({
+        key: 'inline-copilot',
+        label: t('notes:inlineCopilot.trigger', 'AI 微指令'),
+        icon: INLINE_COPILOT_ICON,
+        run: (text: string) => openInlineCopilot({ selectedText: text }),
+      });
+    }
+    actions.push(
       { key: 'ask-ai', label: t('notes:selection.askAi', '问 AI'), icon: ASK_AI_ICON, run: handleSelectionAskAi },
       { key: 'add-to-chat', label: t('chatV2:selectionToolbar.addToChat', '引用到聊天'), icon: ADD_TO_CHAT_ICON, run: handleSelectionAddAsContext },
       { key: 'excerpt-to-mindmap', label: t('notes:selection.excerptToMindmap', '摘录到导图'), icon: EXCERPT_TO_MINDMAP_ICON, run: handleSelectionExcerptToMindmap },
-    ];
-  }, [noteId, effectiveReadOnly, resolveSelectionEditorState, handleSelectionHighlight, handleSelectionCloze, handleSelectionAskAi, handleSelectionAddAsContext, handleSelectionExcerptToMindmap, t]);
+    );
+    return actions;
+  }, [noteId, effectiveReadOnly, resolveSelectionEditorState, handleSelectionHighlight, handleSelectionCloze, openInlineCopilot, handleSelectionAskAi, handleSelectionAddAsContext, handleSelectionExcerptToMindmap, t]);
+
+  const hasMobileSelection = selectedCharCount > 0 || Boolean(noteSelection.isVisible && noteSelection.selectedText.trim());
+  const mobileSelectionActions = useMemo<MobileEditorToolbarSelectionActions | undefined>(() => {
+    if (!noteId) return undefined;
+    return {
+      onHighlight: handleSelectionHighlight,
+      onCloze: handleSelectionCloze,
+      onAskAi: () => {
+        const text = resolveCurrentSelectedText();
+        if (text) handleSelectionAskAi(text);
+      },
+      onQuoteToChat: () => {
+        const text = resolveCurrentSelectedText();
+        if (text) handleSelectionAddAsContext(text);
+      },
+      onExcerptToMindmap: () => {
+        const text = resolveCurrentSelectedText();
+        if (text) handleSelectionExcerptToMindmap(text);
+      },
+    };
+  }, [noteId, handleSelectionHighlight, handleSelectionCloze, resolveCurrentSelectedText, handleSelectionAskAi, handleSelectionAddAsContext, handleSelectionExcerptToMindmap]);
+
+  // ── 原位 AI 微指令、主动回忆遮罩、课堂录音与双链光标插入监听 ──
+  useEffect(() => {
+    const matchesTargetHost = (targetNoteId?: string, targetPaneId?: 'main' | 'right'): boolean => {
+      const shell = notesShellRef.current;
+      if (shell?.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+      if (targetPaneId && shell?.closest('#notes-workspace-panes')) {
+        const inRightPane = Boolean(shell.closest('#notes-workspace-right-pane'));
+        if ((targetPaneId === 'right') !== inRightPane) return false;
+      }
+      if (targetNoteId) return targetNoteId === noteId;
+      return isActiveRef.current && shellInViewport;
+    };
+    const onOpenCopilot = (event: Event) => {
+      const detail = (event as CustomEvent<OpenInlineCopilotEventDetail | undefined>).detail;
+      if (!matchesTargetHost(detail?.noteId, detail?.paneId) || effectiveReadOnly) return;
+      openInlineCopilot({
+        ...(detail?.selectedText !== undefined ? { selectedText: detail.selectedText } : {}),
+        ...(detail?.activeHeading !== undefined ? { activeHeading: detail.activeHeading } : {}),
+        ...(detail?.surroundingExcerpt !== undefined ? { surroundingExcerpt: detail.surroundingExcerpt } : {}),
+      });
+    };
+    const onToggleActiveRecall = (event: Event) => {
+      const detail = (event as CustomEvent<ToggleActiveRecallEventDetail | undefined>).detail;
+      if (!matchesTargetHost(detail?.noteId, detail?.paneId)) return;
+      if (sourceModeRef.current) return;
+      setActiveRecallOpen((prev) => (typeof detail?.active === 'boolean' ? detail.active : !prev));
+    };
+    const onToggleLectureRecorder = (event: Event) => {
+      const detail = (event as CustomEvent<ToggleLectureRecorderEventDetail | undefined>).detail;
+      if (!matchesTargetHost(detail?.noteId, detail?.paneId) || effectiveReadOnly) return;
+      setLectureRecorderOpen((prev) => (typeof detail?.open === 'boolean' ? detail.open : !prev));
+    };
+    const onInsertWikilink = (event: Event) => {
+      if (event.defaultPrevented || effectiveReadOnly) return;
+      const detail = (event as CustomEvent<InsertWikilinkEventDetail | undefined>).detail;
+      if (!detail || !matchesTargetHost(detail.noteId, detail.paneId)) return;
+      const fallbackTitle = (detail.title ?? '').trim();
+      const markdownLink = (detail.wikilinkMarkdown ?? '').trim()
+        || (fallbackTitle ? `[[${fallbackTitle}]]` : '');
+      if (!markdownLink) return;
+
+      if (sourceModeRef.current) {
+        if (sourceEditorRef.current?.insertAtCursor?.(markdownLink)) {
+          event.preventDefault();
+          return;
+        }
+        const insertedInSource = insertMarkdownSnippetAtCursor({
+          editorApi,
+          snippet: markdownLink,
+          sourceMode: true,
+          sourceDraft: sourceDraftRef.current,
+          onSourceChange: handleSourceChange,
+        });
+        if (insertedInSource) event.preventDefault();
+        return;
+      }
+
+      const insertedInRich = insertMarkdownSnippetAtCursor({
+        editorApi,
+        snippet: markdownLink,
+        sourceMode: false,
+        sourceDraft: sourceDraftRef.current,
+        onSourceChange: handleSourceChange,
+        onRichFallbackChange: handleRichEditorChange,
+      });
+      if (insertedInRich) {
+        event.preventDefault();
+      }
+    };
+    return registerEventEntries([
+      { target: 'window', type: OPEN_INLINE_COPILOT_EVENT, listener: onOpenCopilot },
+      { target: 'window', type: LEGACY_OPEN_INLINE_COPILOT_EVENT, listener: onOpenCopilot },
+      { target: 'window', type: TOGGLE_ACTIVE_RECALL_EVENT, listener: onToggleActiveRecall },
+      { target: 'window', type: LEGACY_TOGGLE_ACTIVE_RECALL_EVENT, listener: onToggleActiveRecall },
+      { target: 'window', type: TOGGLE_LECTURE_RECORDER_EVENT, listener: onToggleLectureRecorder },
+      { target: 'window', type: INSERT_WIKILINK_EVENT, listener: onInsertWikilink },
+    ]);
+  }, [editorApi, effectiveReadOnly, handleRichEditorChange, handleSourceChange, noteId, openInlineCopilot, shellInViewport]);
+
+  useEffect(() => {
+    return addTypedEventListener<OpenImageOcclusionBuilderDetail>(
+      OPEN_IMAGE_OCCLUSION_BUILDER_EVENT_NAME,
+      (detail) => {
+        if (!isActiveRef.current || !shellInViewport) return;
+        const shell = notesShellRef.current;
+        if (shell?.closest('[hidden], [inert], [aria-hidden="true"]')) return;
+        setOcclusionDetail(detail);
+        setOcclusionSessionKey((seq) => seq + 1);
+        setOcclusionOpen(true);
+      },
+    );
+  }, [shellInViewport]);
 
   // ── 查找、定位、Wikilink 与拖放监听 ──
   useEffect(() => {
@@ -904,25 +1295,25 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       const detail = (event as CustomEvent<Partial<NotesFindQuery>>).detail;
       if (!detail?.query || (detail.noteId && detail.noteId !== noteId)) return;
       const query = detail.noteId ? (consumeNotesFindQuery(detail.noteId) ?? detail.query) : detail.query;
+      setFindInitialQuery(query);
       if (sourceModeRef.current) {
-        sourceEditorRef.current?.openSearch();
+        openSourceSearchWithQuery(query);
         return;
       }
-      setFindInitialQuery(query);
       setIsFindReplaceOpen(true);
     };
-    window.addEventListener(NOTES_FIND_QUERY_EVENT, onFindQuery);
+    const unlisten = registerEventEntries([{ target: 'window', type: NOTES_FIND_QUERY_EVENT, listener: onFindQuery }]);
     const pending = consumeNotesFindQuery(noteId);
     if (pending) {
+      setFindInitialQuery(pending);
       if (sourceModeRef.current) {
-        sourceEditorRef.current?.openSearch();
+        openSourceSearchWithQuery(pending);
       } else {
-        setFindInitialQuery(pending);
         setIsFindReplaceOpen(true);
       }
     }
-    return () => window.removeEventListener(NOTES_FIND_QUERY_EVENT, onFindQuery);
-  }, [noteId]);
+    return unlisten;
+  }, [noteId, openSourceSearchWithQuery]);
 
   useEffect(() => {
     const container = dropZoneRef.current;
@@ -968,10 +1359,10 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       consumeNotesHeadingTarget(noteId);
       void scroll(detail.heading);
     };
-    window.addEventListener(NOTES_HEADING_TARGET_EVENT, onHeadingTarget);
+    const unlisten = registerEventEntries([{ target: 'window', type: NOTES_HEADING_TARGET_EVENT, listener: onHeadingTarget }]);
     const pending = consumeNotesHeadingTarget(noteId);
     if (pending) void scroll(pending);
-    return () => window.removeEventListener(NOTES_HEADING_TARGET_EVENT, onHeadingTarget);
+    return unlisten;
   }, [editorApi, noteId]);
 
   const locateQuote = useCallback(async (quote: string) => {
@@ -1059,20 +1450,32 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         refreshWikilinksAfterCreate(editorApi, title);
       });
     };
-    window.addEventListener(CREATE_FROM_WIKILINK_EVENT, handleCreateFromWikilink);
-    return () => window.removeEventListener(CREATE_FROM_WIKILINK_EVENT, handleCreateFromWikilink);
+    return registerEventEntries([{ target: 'window', type: CREATE_FROM_WIKILINK_EVENT, listener: handleCreateFromWikilink }]);
   }, [editorApi, save.isUnmountedRef]);
 
-  // ── 键盘快捷键（Cmd/Ctrl+S、Cmd/Ctrl+F、Cmd/Ctrl+Shift+U） ──
+  // ── 键盘快捷键（Cmd/Ctrl+S、Cmd/Ctrl+F、Cmd/Ctrl+J、Cmd/Ctrl+Shift+U、Cmd/Ctrl+Shift+M） ──
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (!isReviewShortcut(e) || save.isComposingRef.current) return;
+    const handleKeyDown = (event: Event) => {
+      const e = event as KeyboardEvent;
+      if (!isReviewShortcut(e) || isComposingKeyEvent(e) || isComposingRef.current) return;
       const activeEl = document.activeElement as HTMLElement | null;
       const isEditorFocused = !!activeEl && !!dropZoneRef.current?.contains(activeEl);
+      const isShellFocused = !!activeEl && !!notesShellRef.current?.contains(activeEl);
+      if (isInlineCopilotShortcut(e)) {
+        if (effectiveReadOnly || (!isEditorFocused && !isShellFocused && !inlineCopilotOpen)) return;
+        e.preventDefault(); e.stopPropagation();
+        if (inlineCopilotOpen && activeEl?.closest('[data-testid="note-inline-copilot-bar"]')) {
+          setInlineCopilotOpen(false);
+          editorApi?.focus?.();
+        } else {
+          openInlineCopilot();
+        }
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key === 's') {
         if (effectiveReadOnly || !isEditorFocused) return;
         e.preventDefault(); e.stopPropagation();
-        save.handleManualSave()
+        handleManualSave()
           .then(() => showGlobalNotification('success', t('notes:actions.save_success')))
           .catch(() => showGlobalNotification('error', t('notes:actions.save_failed')));
         return;
@@ -1081,7 +1484,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         if (!isEditorFocused && !isFindReplaceOpen) return;
         e.preventDefault(); e.stopPropagation();
         if (sourceModeRef.current) {
-          sourceEditorRef.current?.openSearch();
+          openSourceSearchWithQuery(findInitialQuery || undefined);
           return;
         }
         if (isFindReplaceOpen) {
@@ -1093,9 +1496,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'u') {
-        if (!isEditorFocused && !focus.focusModeRef.current) return;
+        if (!isEditorFocused && !focusModeRef.current) return;
         e.preventDefault(); e.stopPropagation();
-        focus.toggleFocusMode();
+        toggleFocusMode();
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'm') {
@@ -1104,9 +1507,13 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         handleToggleSourceMode();
       }
     };
-    document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [save.handleManualSave, save.isComposingRef, effectiveReadOnly, t, isFindReplaceOpen, focus.toggleFocusMode, focus.focusModeRef, handleToggleSourceMode]);
+    return registerEventEntries([{ target: 'document', type: 'keydown', listener: handleKeyDown }]);
+  }, [
+    handleManualSave, isComposingRef, effectiveReadOnly, t,
+    isFindReplaceOpen, findInitialQuery, openSourceSearchWithQuery,
+    inlineCopilotOpen, openInlineCopilot, editorApi,
+    toggleFocusMode, focusModeRef, handleToggleSourceMode,
+  ]);
 
   const handleFindReplaceClose = useCallback(() => {
     setIsFindReplaceOpen(false);
@@ -1133,28 +1540,28 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       ...api,
       getMarkdown: () => (
         sourceModeRef.current && noteId && currentRenderedNoteRef.current === noteId
-          ? (save.draftByNoteRef.current.get(noteId) ?? save.contentRef.current)
+          ? (draftByNoteRef.current.get(noteId) ?? contentRef.current)
           : api.getMarkdown()
       ),
       flushPendingSave: async () => {
         const targetNoteId = noteId;
         if (!targetNoteId || currentRenderedNoteRef.current !== targetNoteId) throw new Error(t('notes:fullDocument.errors.stale_editor'));
         const currentMarkdown = sourceModeRef.current
-          ? (save.draftByNoteRef.current.get(targetNoteId) ?? save.contentRef.current)
+          ? (draftByNoteRef.current.get(targetNoteId) ?? contentRef.current)
           : api.getMarkdown();
-        save.contentRef.current = currentMarkdown;
-        save.draftByNoteRef.current.set(targetNoteId, currentMarkdown);
-        save.setIsDirty(currentMarkdown !== (save.lastSavedMapRef.current.get(targetNoteId) ?? ''));
-        await save.flushNoteDraftRef.current(targetNoteId);
+        contentRef.current = currentMarkdown;
+        draftByNoteRef.current.set(targetNoteId, currentMarkdown);
+        setIsDirty(currentMarkdown !== (lastSavedMapRef.current.get(targetNoteId) ?? ''));
+        await flushNoteDraftRef.current(targetNoteId);
       },
     };
     const extended = extendEditorApi?.(lifecycleApi) ?? lifecycleApi;
     const sharedApi = createFullDocumentApi(extended, {
       noteId: noteId ?? '',
-      isCurrent: () => !save.isUnmountedRef.current && currentRenderedNoteRef.current === noteId && lifecycleApiRef.current === sharedApi,
-      revision: () => save.documentRevisionRef.current,
+      isCurrent: () => !isUnmountedRef.current && currentRenderedNoteRef.current === noteId && lifecycleApiRef.current === sharedApi,
+      revision: () => documentRevisionRef.current,
       isWindowed: () => extended.isDocumentWindowed?.() ?? windowingStateRef.current?.hasMore === true,
-      retainFailure: (markdown, error, previousMarkdown) => { if (noteId) save.retainFailedDraft(noteId, markdown, error, previousMarkdown); },
+      retainFailure: (markdown, error, previousMarkdown) => { if (noteId) retainFailedDraft(noteId, markdown, error, previousMarkdown); },
       projectView: (apply) => {
         if (!noteId) return;
         const before = api.getMarkdown();
@@ -1164,31 +1571,31 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           const merged = mergeExpandedMarkdown(before, canonicalPrefix, full);
           return api.normalizeMarkdown?.(merged) ?? merged;
         };
-        const savedPrefix = save.lastSavedMapRef.current.get(noteId) ?? before;
-        const wasDirty = save.unsavedDocChangeRef.current || (api.normalizeMarkdown?.(savedPrefix) ?? savedPrefix) !== before;
+        const savedPrefix = lastSavedMapRef.current.get(noteId) ?? before;
+        const wasDirty = unsavedDocChangeRef.current || (api.normalizeMarkdown?.(savedPrefix) ?? savedPrefix) !== before;
         let saved = project(savedPrefix);
-        save.cancelDebounce();
-        save.projectingFullViewRef.current = true;
+        cancelDebounce();
+        projectingFullViewRef.current = true;
         let next: string;
-        try { next = apply(); } finally { save.projectingFullViewRef.current = false; }
-        save.fullViewMaterializedRef.current = true;
+        try { next = apply(); } finally { projectingFullViewRef.current = false; }
+        fullViewMaterializedRef.current = true;
         if (!wasDirty) saved = next;
-        save.projectedMarkdownRef.current = next;
-        save.contentRef.current = next;
-        save.draftByNoteRef.current.set(noteId, next);
-        save.lastSavedMapRef.current.set(noteId, saved);
-        save.pendingSaveQueueRef.current = save.pendingSaveQueueRef.current.map((payload) => {
+        projectedMarkdownRef.current = next;
+        contentRef.current = next;
+        draftByNoteRef.current.set(noteId, next);
+        lastSavedMapRef.current.set(noteId, saved);
+        pendingSaveQueueRef.current = pendingSaveQueueRef.current.map((payload) => {
           if (payload.noteId !== noteId) return payload;
           const fullContent = project(payload.content);
           return { ...payload, content: fullContent, fullContent };
         });
-        save.unsavedDocChangeRef.current = false;
-        save.setIsDirty(next !== saved);
+        unsavedDocChangeRef.current = false;
+        setIsDirty(next !== saved);
         setCharCount(countNoteChars(next));
         setLiveTocMarkdown(next);
         setSourceDraft(next);
         window.dispatchEvent(new CustomEvent('notes:content-changed', { detail: { noteId, content: next } }));
-        if (next !== saved) save.saveTimerRef.current = setTimeout(() => { void save.queueSave(next, noteId).catch(() => {}); }, AUTO_SAVE_DEBOUNCE_MS);
+        if (next !== saved) saveTimerRef.current = setTimeout(() => { void queueSave(next, noteId).catch(() => {}); }, AUTO_SAVE_DEBOUNCE_MS);
       },
     });
     setEditorApi(sharedApi);
@@ -1201,7 +1608,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       window.dispatchEvent(new CustomEvent('notes:content-changed', { detail: { noteId, content: fullMarkdown } }));
     }
     requestAnimationFrame(() => {
-      if (!save.isUnmountedRef.current && currentRenderedNoteRef.current === (noteId ?? null)) {
+      if (!isUnmountedRef.current && currentRenderedNoteRef.current === (noteId ?? null)) {
         publishActiveHeadingRef.current();
       }
     });
@@ -1209,10 +1616,10 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     onEditorApiReady?.(sharedApi);
   }, [
     noteId, extendEditorApi, onEditorReady, onEditorApiReady, t,
-    save.retainFailedDraft, save.queueSave, save.cancelDebounce, save.setIsDirty,
-    save.contentRef, save.draftByNoteRef, save.lastSavedMapRef, save.pendingSaveQueueRef,
-    save.unsavedDocChangeRef, save.saveTimerRef, save.flushNoteDraftRef, save.isUnmountedRef,
-    save.documentRevisionRef, save.projectingFullViewRef, save.projectedMarkdownRef, save.fullViewMaterializedRef,
+    retainFailedDraft, queueSave, cancelDebounce, setIsDirty,
+    contentRef, draftByNoteRef, lastSavedMapRef, pendingSaveQueueRef,
+    unsavedDocChangeRef, saveTimerRef, flushNoteDraftRef, isUnmountedRef,
+    documentRevisionRef, projectingFullViewRef, projectedMarkdownRef, fullViewMaterializedRef,
   ]);
 
   useEffect(() => () => {
@@ -1251,19 +1658,19 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
 
   // One Escape closes one surface. Bubble after popovers/editor handlers, never during IME.
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || !isReviewShortcut(event) || save.isComposingRef.current) return;
-      if (!notesShellRef.current?.contains(document.activeElement) && !focus.focusMode) return;
-      if (historyOpen || printPreviewOpen || pageActionsOpen || document.querySelector('[data-state="open"][role="dialog"], [data-state="open"][role="menu"]')) return;
-      if (isFindReplaceOpen) return;
+    const onKeyDown = (rawEvent: Event) => {
+      const event = rawEvent as KeyboardEvent;
+      if (event.key !== 'Escape' || !isReviewShortcut(event) || isComposingKeyEvent(event) || isComposingRef.current) return;
+      if (!notesShellRef.current?.contains(document.activeElement) && !focusMode) return;
+      if (historyOpen || printPreviewOpen || occlusionOpen || pageActionsOpen || document.querySelector('[data-state="open"][role="dialog"], [data-state="open"][role="menu"]')) return;
+      if (isFindReplaceOpen || inlineCopilotOpen || activeRecallOpen || lectureRecorderOpen) return;
       if (templateMenuOpen) { event.preventDefault(); setTemplateMenuOpen(false); return; }
-      if (conflict.conflictDiffOpen) { event.preventDefault(); conflict.setConflictDiffOpen(false); return; }
+      if (conflictDiffOpen) { event.preventDefault(); setConflictDiffOpen(false); return; }
       if (aiReview && !aiReview.collapsed) return;
-      if (focus.focusMode) { event.preventDefault(); focus.setFocusMode(false); }
+      if (focusMode) { event.preventDefault(); setFocusMode(false); }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [focus.focusMode, focus.setFocusMode, historyOpen, printPreviewOpen, pageActionsOpen, isFindReplaceOpen, templateMenuOpen, aiReview, conflict.conflictDiffOpen, conflict.setConflictDiffOpen, save.isComposingRef]);
+    return registerEventEntries([{ target: 'window', type: 'keydown', listener: onKeyDown }]);
+  }, [focusMode, setFocusMode, historyOpen, printPreviewOpen, occlusionOpen, pageActionsOpen, isFindReplaceOpen, inlineCopilotOpen, activeRecallOpen, lectureRecorderOpen, templateMenuOpen, aiReview, conflictDiffOpen, setConflictDiffOpen, isComposingRef]);
 
   const [agentWrite, setAgentWrite] = useState<{ before: string; after: string; stale: boolean } | null>(null);
   useEffect(() => { setAgentWrite(null); }, [noteId]);
@@ -1274,8 +1681,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       if (detail.windowId && acrWindowId && detail.windowId !== acrWindowId) return;
       setAgentWrite((prev) => ({ before: prev && !prev.stale ? prev.before : detail.before, after: detail.after, stale: false }));
     };
-    window.addEventListener('notes:agent-applied', onAgentApplied);
-    return () => window.removeEventListener('notes:agent-applied', onAgentApplied);
+    return registerEventEntries([{ target: 'window', type: 'notes:agent-applied', listener: onAgentApplied }]);
   }, [acrWindowId, save.noteIdRef]);
 
   const undoAgentWrite = useCallback(async () => {
@@ -1313,15 +1719,15 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         if (!api.refreshDocumentFromDisk) throw new Error(t('notes:host.refresh_unsupported', '此笔记宿主尚未提供完整刷新能力。'));
         await api.refreshDocumentFromDisk();
         if (!active) return;
-        const refreshedMarkdown = fullMarkdownForReporting(api, save.contentRef.current, sourceModeRef.current);
+        const refreshedMarkdown = fullMarkdownForReporting(api, contentRef.current, sourceModeRef.current);
         if (refreshedMarkdown !== undefined) {
           setSourceDraft(refreshedMarkdown);
           setLiveTocMarkdown(refreshedMarkdown);
         }
         resetNoteUndo(base);
         if (base.setDocumentCapabilities) applyNoteFormat(base, await readNoteFormat(noteId));
-        save.invalidNotesRef.current.delete(noteId);
-        base.setReadonly?.(userReadOnlyRef.current || save.lockedNotesRef.current.has(noteId));
+        invalidNotesRef.current.delete(noteId);
+        base.setReadonly?.(userReadOnlyRef.current || lockedNotesRef.current.has(noteId));
         setHostRefreshError(null);
       } catch (error) {
         if (active) setHostRefreshError(error instanceof Error ? error.message : String(error));
@@ -1329,34 +1735,34 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       }
     };
     const release = bindNoteEditorHost(base, {
-      id: hostInstanceId, noteId, windowId: acrWindowId, api, dirty: save.isCurrentNoteDirty,
+      id: hostInstanceId, noteId, windowId: acrWindowId, api, dirty: isCurrentNoteDirty,
       lock: () => {
         if ((base.getUploadState?.().pending ?? 0) > 0) throw new Error(t('notes:host.wait_for_uploads', '请等待图片上传完成或取消上传后再操作。'));
-        save.lockedNotesRef.current.add(noteId);
-        save.cancelDebounce();
-        save.pendingSaveQueueRef.current = save.pendingSaveQueueRef.current.filter((p) => p.noteId !== noteId);
+        lockedNotesRef.current.add(noteId);
+        cancelDebounce();
+        pendingSaveQueueRef.current = pendingSaveQueueRef.current.filter((p) => p.noteId !== noteId);
         const unlock = base.acquireReviewLease?.();
         base.setReadonly?.(true);
         setHostBusy(true);
         return () => {
-          save.lockedNotesRef.current.delete(noteId);
+          lockedNotesRef.current.delete(noteId);
           unlock?.();
-          if (active) { base.setReadonly?.(userReadOnlyRef.current || save.invalidNotesRef.current.has(noteId)); setHostBusy(false); }
+          if (active) { base.setReadonly?.(userReadOnlyRef.current || invalidNotesRef.current.has(noteId)); setHostBusy(false); }
         };
       },
-      settle: async () => { await save.inFlightSaveRef.current; },
+      settle: async () => { await inFlightSaveRef.current; },
       flush: async () => {
-        save.privilegedFlushRef.current = true;
+        privilegedFlushRef.current = true;
         try {
           await api.flushPendingSave!();
-          if (save.isCurrentNoteDirty()) throw new Error(t('notes:host.draft_unconfirmed', '笔记草稿尚未确认保存，已取消操作。'));
-        } finally { save.privilegedFlushRef.current = false; }
+          if (isCurrentNoteDirty()) throw new Error(t('notes:host.draft_unconfirmed', '笔记草稿尚未确认保存，已取消操作。'));
+        } finally { privilegedFlushRef.current = false; }
       },
       invalidate: () => {
-        save.invalidNotesRef.current.add(noteId);
+        invalidNotesRef.current.add(noteId);
         base.setReadonly?.(true);
-        save.cancelDebounce();
-        save.pendingSaveQueueRef.current = save.pendingSaveQueueRef.current.filter((p) => p.noteId !== noteId);
+        cancelDebounce();
+        pendingSaveQueueRef.current = pendingSaveQueueRef.current.filter((p) => p.noteId !== noteId);
         setHostRefreshError(t('notes:host.refreshing', '笔记已更新，正在刷新正文。'));
       },
       refresh,
@@ -1364,10 +1770,10 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     if (base.setDocumentCapabilities) {
       void readNoteFormat(noteId)
         .then((format) => { if (active) applyNoteFormat(base, format); })
-        .catch((error) => { if (active) { save.invalidNotesRef.current.add(noteId); base.setReadonly?.(true); setHostRefreshError(String(error)); } });
+        .catch((error) => { if (active) { invalidNotesRef.current.add(noteId); base.setReadonly?.(true); setHostRefreshError(String(error)); } });
     }
     return () => { active = false; release(); };
-  }, [editorApi, noteId, hostInstanceId, acrWindowId, save.isCurrentNoteDirty, save.cancelDebounce, save.pendingSaveQueueRef, save.inFlightSaveRef, save.lockedNotesRef, save.invalidNotesRef, save.privilegedFlushRef, t]);
+  }, [editorApi, noteId, hostInstanceId, acrWindowId, contentRef, isCurrentNoteDirty, cancelDebounce, pendingSaveQueueRef, inFlightSaveRef, lockedNotesRef, invalidNotesRef, privilegedFlushRef, t]);
 
   // ── 窗口化滚动加载、大纲滚动跟随与移动端工具条收起 ──
   const captureViewportMetrics = useCallback(() => {
@@ -1378,16 +1784,16 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
 
   const applyWindowExpansion = useCallback((result: MarkdownLoadMoreResult) => {
     if (!editorApi || !noteId) return;
-    const wasDirty = save.isCurrentNoteDirty();
+    const wasDirty = isCurrentNoteDirty();
     if (currentRenderedNoteRef.current !== noteId || lifecycleApiRef.current !== editorApi) return;
     const selection = editorApi.captureSelection?.() ?? null;
     const viewportMetrics = captureViewportMetrics();
-    save.cancelDebounce();
+    cancelDebounce();
     programmaticUpdateRef.current = true;
     editorApi.setMarkdown(result.loadedMarkdown);
-    save.contentRef.current = result.loadedMarkdown;
-    save.draftByNoteRef.current.set(noteId, result.loadedMarkdown);
-    if (!wasDirty) save.lastSavedMapRef.current.set(noteId, result.loadedMarkdown);
+    contentRef.current = result.loadedMarkdown;
+    draftByNoteRef.current.set(noteId, result.loadedMarkdown);
+    if (!wasDirty) lastSavedMapRef.current.set(noteId, result.loadedMarkdown);
     try {
       const fullAfterExpand = editorApi.getFullMarkdown?.() ?? result.loadedMarkdown;
       setCharCount(countNoteChars(fullAfterExpand));
@@ -1403,9 +1809,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       editorApi.restoreSelection?.(selection);
       lastAppliedWindowLineCountRef.current = result.loadedLineCount;
       programmaticUpdateRef.current = false;
-      if (wasDirty) void save.queueSave(editorApi.getMarkdown(), noteId).catch(() => {});
+      if (wasDirty) void queueSave(editorApi.getMarkdown(), noteId).catch(() => {});
     });
-  }, [captureViewportMetrics, editorApi, noteId, save.isCurrentNoteDirty, save.queueSave, save.cancelDebounce, save.contentRef, save.draftByNoteRef, save.lastSavedMapRef]);
+  }, [captureViewportMetrics, editorApi, noteId, isCurrentNoteDirty, queueSave, cancelDebounce, contentRef, draftByNoteRef, lastSavedMapRef]);
 
   const handleWindowScroll = useCallback(() => {
     if (!windowingState?.enabled || !windowingState.hasMore || editorApi?.isDocumentWindowed?.() === false || isFindReplaceOpen || windowingState.isLoadingMore || loadMoreInFlightRef.current || !editorApi || !onRequestLoadMore) return;
@@ -1611,8 +2017,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         editorApi.scrollToHeading(e.detail.text, e.detail.level, e.detail.normalizedText, undefined, e.detail.occurrence ?? 0);
       }
     };
-    window.addEventListener('notes:scroll-to-heading' as any, handleScrollToHeading as any);
-    return () => window.removeEventListener('notes:scroll-to-heading' as any, handleScrollToHeading as any);
+    return registerEventEntries([{ target: 'window', type: 'notes:scroll-to-heading', listener: handleScrollToHeading as unknown as EventListener }]);
   }, [cancelPendingScrollRestore, captureViewportMetrics, editorApi, save.noteIdRef]);
 
   // ── 页面级操作栏与菜单 ──
@@ -1712,25 +2117,73 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       isFindReplaceOpen={isFindReplaceOpen}
       onToggleFindReplace={() => {
         if (sourceModeRef.current) {
-          sourceEditorRef.current?.openSearch();
+          openSourceSearchWithQuery(findInitialQuery || undefined);
         } else {
           setIsFindReplaceOpen((prev) => !prev);
         }
       }}
       readingModeAction={readingModeAction} focusMode={focus.focusMode} onToggleFocusMode={focus.toggleFocusMode}
       extraViewActions={(
-        <DsButton
-          variant="ghost"
-          size="sm"
-          role={hasMobileResourceMenu ? 'menuitem' : undefined}
-          data-no-focus-return="true"
-          onClick={handleToggleSourceMode}
-          aria-pressed={sourceMode}
-        >
-          <Code size={16} />
-          <span>{sourceMode ? t('notes:sourceMode.exit', '返回可视化编辑') : t('notes:sourceMode.toggle', 'Markdown 源码')}</span>
-          <kbd>{isMacOS() ? '⌘⇧M' : 'Ctrl+Shift+M'}</kbd>
-        </DsButton>
+        <>
+          {!effectiveReadOnly && (
+            <DsButton
+              variant="ghost"
+              size="sm"
+              role={hasMobileResourceMenu ? 'menuitem' : undefined}
+              data-no-focus-return="true"
+              data-testid="notes-menu-inline-copilot"
+              aria-pressed={inlineCopilotOpen}
+              onClick={() => {
+                if (inlineCopilotOpen) setInlineCopilotOpen(false);
+                else openInlineCopilot();
+              }}
+            >
+              <MagicWand size={16} />
+              <span>{t('notes:inlineCopilot.menuLabel', 'AI 原位微指令')}</span>
+              <kbd>{isMacOS() ? '⌘J' : 'Ctrl+J'}</kbd>
+            </DsButton>
+          )}
+          {!sourceMode && (
+            <DsButton
+              variant="ghost"
+              size="sm"
+              role={hasMobileResourceMenu ? 'menuitem' : undefined}
+              data-no-focus-return="true"
+              data-testid="notes-menu-active-recall"
+              aria-pressed={activeRecallOpen}
+              onClick={() => setActiveRecallOpen((prev) => !prev)}
+            >
+              <EyeSlash size={16} />
+              <span>{activeRecallOpen ? t('notes:activeRecall.exit', '退出主动回忆') : t('notes:activeRecall.enter', '主动回忆遮罩')}</span>
+            </DsButton>
+          )}
+          {!effectiveReadOnly && (
+            <DsButton
+              variant="ghost"
+              size="sm"
+              role={hasMobileResourceMenu ? 'menuitem' : undefined}
+              data-no-focus-return="true"
+              data-testid="notes-menu-lecture-recorder"
+              aria-pressed={lectureRecorderOpen}
+              onClick={() => setLectureRecorderOpen((prev) => !prev)}
+            >
+              <Microphone size={16} />
+              <span>{lectureRecorderOpen ? t('notes:lectureRecorder.hide', '收起课堂录音') : t('notes:lectureRecorder.open', '课堂录音同步')}</span>
+            </DsButton>
+          )}
+          <DsButton
+            variant="ghost"
+            size="sm"
+            role={hasMobileResourceMenu ? 'menuitem' : undefined}
+            data-no-focus-return="true"
+            onClick={handleToggleSourceMode}
+            aria-pressed={sourceMode}
+          >
+            <Code size={16} />
+            <span>{sourceMode ? t('notes:sourceMode.exit', '返回可视化编辑') : t('notes:sourceMode.toggle', 'Markdown 源码')}</span>
+            <kbd>{isMacOS() ? '⌘⇧M' : 'Ctrl+Shift+M'}</kbd>
+          </DsButton>
+        </>
       )}
       hasMoreWindowedContent={windowingState?.hasMore} hostBusy={hostBusy}
       onMaterializeFullDocument={() => {
@@ -1820,7 +2273,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   if (aiReview?.collapsed) rawActiveBannerIds.push('ai-collapsed');
   if (agentWrite && !aiEditState.isActive) rawActiveBannerIds.push('agent-write');
   if (aiCheckpoint && !aiEditState.isActive) rawActiveBannerIds.push('ai-checkpoint');
-  if (!effectiveReadOnly && !focus.focusMode && isReviewDue) rawActiveBannerIds.push('review-due');
+  if (!systemWriteLocked && !focus.focusMode && isReviewDue) rawActiveBannerIds.push('review-due');
   const activeBannerIds = focus.focusMode
     ? rawActiveBannerIds.filter((id) => FOCUS_MODE_CRITICAL_BANNERS.has(id))
     : rawActiveBannerIds;
@@ -1837,6 +2290,11 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     bannerSlots.primary === id ||
     bannerSlots.secondary.includes(id) ||
     (bannerSlots.queued.includes(id) && bannerQueueExpanded);
+
+  const showMobileSaveAttentionBar =
+    hasMobileResourceMenu &&
+    !focus.focusMode &&
+    save.saveStatus === 'failed';
 
   return (
     <ErrorBoundary name="NotesEditor">
@@ -1874,17 +2332,48 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         )}
 
         {showBanner('conflict') && (
-          <NotesConflictBanner
-            conflictAction={conflict.conflictAction}
-            conflictDiffOpen={conflict.conflictDiffOpen}
-            onToggleDiffOpen={() => conflict.setConflictDiffOpen((open) => !open)}
-            conflictDiffRegionId={conflict.conflictDiffRegionId}
-            conflictDiffLines={conflict.conflictDiffLines}
-            conflictDiffStats={conflict.conflictDiffStats}
-            conflictRemoteStatus={conflict.conflictRemoteStatus}
-            onRetryFetchRemote={() => { void conflict.fetchConflictRemote(); }}
-            onResolve={conflict.resolveConflict}
-          />
+          <>
+            <NotesConflictBanner
+              conflictAction={conflict.conflictAction}
+              conflictDiffOpen={conflict.conflictDiffOpen}
+              onToggleDiffOpen={() => conflict.setConflictDiffOpen((open) => !open)}
+              conflictDiffRegionId={conflict.conflictDiffRegionId}
+              conflictDiffLines={conflict.conflictDiffLines}
+              conflictDiffStats={conflict.conflictDiffStats}
+              conflictRemoteStatus={conflict.conflictRemoteStatus}
+              onRetryFetchRemote={() => { void conflict.fetchConflictRemote(); }}
+              onResolve={conflict.resolveConflict}
+              onKeepBoth={handleConflictKeepBoth}
+            />
+            {conflict.conflictAction && conflict.conflictMergedCandidate !== null && (
+              <div
+                className="notes-banner border-b border-border/60 bg-muted/30"
+                role="region"
+                aria-label={t('notes:editorV2.conflict_auto_merge_region', '三路自动合并建议')}
+                data-testid="notes-conflict-merge-bar"
+              >
+                <div className="notes-column notes-banner-row flex items-center gap-2 py-1.5 text-xs">
+                  <GitDiff size={14} className="shrink-0 text-primary" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 text-foreground/90">
+                    {t('notes:editorV2.conflict_clean_merge_ready', '检测到本地与云端修改位于不同段落，可一键无损合并双方内容')}
+                  </span>
+                  <DsButton
+                    variant="secondary"
+                    size="sm"
+                    className="px-2.5 text-xs"
+                    data-testid="notes-conflict-apply-merged"
+                    onClick={() => {
+                      if (conflict.conflictAction && conflict.conflictMergedCandidate !== null) {
+                        conflict.resolveConflict('merged', conflict.conflictAction, conflict.conflictMergedCandidate);
+                      }
+                    }}
+                  >
+                    {t('notes:editorV2.conflict_apply_merged', '自动无损合并')}
+                  </DsButton>
+                </div>
+              </div>
+            )}
+          </>
         )}
 
         {portalChrome && notesChromeSlot && createPortal(chromeActions, notesChromeSlot)}
@@ -1906,7 +2395,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           className={cn(
             'notes-editor-header-section sticky top-0 z-10 w-full flex-shrink-0 bg-background',
             (!(!hasMobileResourceMenu && !hasPortalChromeHost)
-              && !(hasMobileResourceMenu && !focus.focusMode && save.saveStatus !== 'saved')
+              && !showMobileSaveAttentionBar
               && !showBanner('review-due')
               && !(agentWrite && !aiEditState.isActive && showBanner('agent-write'))
               && !(aiCheckpoint && !aiEditState.isActive && showBanner('ai-checkpoint')))
@@ -1920,7 +2409,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
               <div className="ml-auto flex shrink-0 items-center gap-1">{chromeActions}</div>
             </div>
           )}
-          {hasMobileResourceMenu && !focus.focusMode && save.saveStatus !== 'saved' && (
+          {showMobileSaveAttentionBar && (
             <div className="notes-mobile-save-bar notes-column flex items-center justify-end gap-1 py-1" data-testid="notes-mobile-save-bar">
               <NotesSaveIndicator saveStatus={save.saveStatus} lastSaved={save.lastSaved} charCount={charCount}
                 readOnly={effectiveReadOnly} onRetrySave={effectiveReadOnly ? undefined : save.handleManualSave} />
@@ -1930,6 +2419,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           <NotesReviewCheckinBanner
             noteId={noteId}
             effectiveReadOnly={effectiveReadOnly}
+            readOnly={readOnly}
+            readingMode={readingMode}
+            locked={systemWriteLocked}
             focusMode={focus.focusMode}
             hidden={!showBanner('review-due')}
             onDueChange={setIsReviewDue}
@@ -1944,12 +2436,12 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
                 </span>
                 <div className="ml-auto flex flex-shrink-0 items-center gap-1">
                   <DsButton variant="ghost" size="sm" disabled={agentWrite.stale || effectiveReadOnly}
-                    className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:!min-h-11"
+                    className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
                     onClick={() => { void undoAgentWrite(); }}>
                     <ArrowCounterClockwise size={12} className="mr-1" />{t('notes:agentWrite.undo', '撤销本次修改')}
                   </DsButton>
                   <DsButton variant="ghost" size="icon"
-                    className="h-6 w-6 text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                    className="h-6 w-6 text-muted-foreground hover:text-foreground"
                     onClick={() => setAgentWrite(null)} aria-label={t('notes:agentWrite.keep', '保留修改')}>
                     <X size={12} />
                   </DsButton>
@@ -1969,12 +2461,12 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
                 </span>
                 <div className="ml-auto flex flex-shrink-0 items-center gap-1">
                   <DsButton variant="ghost" size="sm" disabled={aiCheckpoint.stale}
-                    className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:!min-h-11"
+                    className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
                     onClick={() => { void rollbackCheckpoint(); }}>
                     <ArrowCounterClockwise size={12} className="mr-1" />{t('notes:aiCheckpoint.rollback')}
                   </DsButton>
                   <DsButton variant="ghost" size="icon"
-                    className="h-6 w-6 text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                    className="h-6 w-6 text-muted-foreground hover:text-foreground"
                     onClick={() => dismissCheckpoint()} aria-label={t('notes:aiCheckpoint.keep')}>
                     <X size={12} />
                   </DsButton>
@@ -1987,7 +2479,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         {focus.focusMode && (
           <CommonTooltip content={`${t('notes:toolbar.exit_focus_mode', 'Exit focus mode')} (${isMacOS() ? '⌘⇧U' : 'Ctrl+Shift+U'})`} position="left">
             <DsButton variant="ghost" iconOnly size="sm"
-              className="notes-focus-exit h-8 w-8 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+              className="notes-focus-exit h-8 w-8"
               onClick={focus.toggleFocusMode} aria-label={t('notes:toolbar.exit_focus_mode', 'Exit focus mode')}>
               <CornersIn size={17} />
             </DsButton>
@@ -1999,6 +2491,43 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
             <FindReplacePanel editorApi={editorApi} onClose={handleFindReplaceClose} readOnly={effectiveReadOnly} initialQuery={findInitialQuery} />
           )}
         </div>
+
+        <NoteActiveRecallBar
+          active={activeRecallOpen && !sourceMode}
+          containerRef={selectionContainerRef}
+          onExit={() => setActiveRecallOpen(false)}
+          noteId={noteId}
+        />
+
+        {!readOnly && (
+          <NoteLectureRecorderBar
+            open={lectureRecorderOpen && !effectiveReadOnly}
+            onClose={() => setLectureRecorderOpen(false)}
+            onFinishRecording={handleFinishLectureRecording}
+            onInsertConfusedSpot={handleInsertConfusedSpot}
+            liveMarkdown={liveTocMarkdown}
+            activeContextSnippet={resolveSelectionHeading() ?? undefined}
+          />
+        )}
+
+        {inlineCopilotOpen && !effectiveReadOnly && (
+          <div className="notes-column w-full shrink-0 py-1.5">
+            <NoteInlineCopilotBar
+              open={inlineCopilotOpen}
+              onClose={() => {
+                setInlineCopilotOpen(false);
+                editorApi?.focus?.();
+              }}
+              onSubmitIntent={handleSubmitInlineCopilot}
+              noteId={noteId}
+              noteTitle={initialTitle}
+              selectedText={inlineCopilotContext.selectedText}
+              activeHeading={inlineCopilotContext.activeHeading}
+              surroundingExcerpt={inlineCopilotContext.surroundingExcerpt}
+              focusSignal={inlineCopilotFocusSignal}
+            />
+          </div>
+        )}
 
         {hostRefreshError && showBanner('host-refresh-error') && (
           <div role="alert" className="notes-banner" data-tone="warning"><div className="notes-column notes-banner-row">
@@ -2092,8 +2621,13 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           </div>
         )}
 
-        <CustomScrollArea className="notes-editor-content-scroll flex-1" viewportClassName="overflow-x-visible"
-          viewportRef={scrollViewportRef} viewportProps={{ onScroll: handleViewportScroll }}>
+        <ScrollArea
+          className="notes-editor-content-scroll flex-1"
+          applyDefaultViewportClassName={false}
+          viewportClassName="overflow-x-visible"
+          viewportRef={scrollViewportRef}
+          viewportProps={{ onScroll: handleViewportScroll }}
+        >
           <div
             className="notes-editor-content notes-column w-full min-w-0 min-h-full relative flex flex-col"
             style={{
@@ -2101,9 +2635,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
                 ? 'calc(var(--mobile-toolbar-height, 52px) + var(--mobile-toolbar-keyboard-offset, 0px) + var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px)) + 12vh)'
                 : '30vh',
             }}
-            ref={(el) => { dropZoneRef.current = el; selectionContainerRef.current = el; }}
+            ref={attachEditorSurfaceRefs}
             onMouseDown={(event) => {
-              if (event.button !== 0 || effectiveReadOnly) return;
+              if (event.button !== 0 || effectiveReadOnly || activeRecallOpen) return;
               const target = event.target as HTMLElement;
               if (sourceMode) {
                 if (target.closest('.cm-editor, button, input, textarea, a, [role="menu"], [role="dialog"], .notes-document-header, .notes-source-editor-bar')) return;
@@ -2208,7 +2742,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
                 key={contentVersionKey} noteId={noteId} className="w-full min-w-0 max-w-full flex-1 min-h-[40vh] ui-rise-in"
                 defaultValue={initialContent} onChange={handleRichEditorChange}
                 onDocumentChange={save.handleDocumentChange} onFormattingChange={handleFormattingChange}
-                onReady={handleEditorReady} readonly={effectiveReadOnly} selectionActions={selectionActions}
+                onReady={handleEditorReady} readonly={effectiveReadOnly || activeRecallOpen} selectionActions={selectionActions}
                 plugins={{ wikilink: buildWikilinkPluginHostConfig(noteId), inlineCards: noteId ? { noteId } : true, highlight: true }}
               />
             </div>
@@ -2219,7 +2753,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
                 ) : windowingState.loadMoreError ? (
                   <>
                     <span>{t('notes:editor.windowing.load_more_failed')}</span>
-                    <DsButton variant="ghost" size="sm" className="h-7 px-2 text-xs [@media(pointer:coarse)]:!min-h-11" onClick={onRetryLoadMore}>
+                    <DsButton variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onRetryLoadMore}>
                       {t('notes:editor.windowing.retry')}
                     </DsButton>
                   </>
@@ -2227,7 +2761,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
               </div>
             )}
           </div>
-        </CustomScrollArea>
+        </ScrollArea>
 
         <NoteFloatingToc
           noteId={noteId}
@@ -2265,18 +2799,38 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           />
         )}
 
-        {noteId && (
-          <NotePrintPreviewDialog
-            open={printPreviewOpen}
-            onOpenChange={setPrintPreviewOpen}
-            noteId={noteId}
-            noteTitle={initialTitle}
-            windowId={acrWindowId}
-          />
+        {noteId && printPreviewOpen && (
+          <React.Suspense fallback={null}>
+            <NotePrintPreviewDialog
+              open={printPreviewOpen}
+              onOpenChange={setPrintPreviewOpen}
+              noteId={noteId}
+              noteTitle={initialTitle}
+              windowId={acrWindowId}
+            />
+          </React.Suspense>
         )}
 
-        <MobileEditorToolbar visible={showMobileToolbar} collapsed={mobileToolbarCollapsed} commands={mobileCommands} activeStates={formattingState} />
-        <ImageOcclusionBuilderModal defaultDeckName={initialTitle || undefined} />
+        <MobileEditorToolbar
+          visible={showMobileToolbar}
+          collapsed={mobileToolbarCollapsed}
+          commands={mobileCommands}
+          activeStates={formattingState}
+          hasSelection={hasMobileSelection}
+          selectionActions={mobileSelectionActions}
+        />
+        {occlusionOpen && (
+          <React.Suspense fallback={null}>
+            <ImageOcclusionBuilderModal
+              key={occlusionSessionKey}
+              open={occlusionOpen}
+              onOpenChange={setOcclusionOpen}
+              initialDetail={occlusionDetail}
+              defaultDeckName={initialTitle || undefined}
+              isActive={isActive}
+            />
+          </React.Suspense>
+        )}
       </div>
     </ErrorBoundary>
   );

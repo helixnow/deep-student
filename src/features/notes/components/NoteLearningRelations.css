@@ -197,7 +197,7 @@
   border: 1px solid hsl(var(--border) / 70%);
   border-radius: 8px;
   background: hsl(var(--popover, var(--background)));
-  box-shadow: 0 2px 8px hsl(var(--shadow-base, 0 0% 0%) / 0.08);
+  box-shadow: 0 2px 8px hsl(var(--shadow-base, 0 0% 0%) / 8%);
 }
 
 .notes-rel-picker-list {
@@ -259,7 +259,11 @@
 
 @media (pointer: coarse) {
   .notes-rel-row-actions { opacity: 1; }
-  .notes-rel-icon-button { width: 44px; height: 44px; }
+
+  .notes-rel-icon-button {
+    width: 44px;
+    height: 44px;
+  }
   .notes-rel-picker-item { min-height: 44px; }
 }
 

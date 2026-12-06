@@ -57,6 +57,16 @@ describe('crepeMarkdownSanitizer', () => {
       );
     });
 
+    it('rewrites asset:// and tauri:// notes_assets URLs even when an image title caption follows', () => {
+      const md =
+        '![系统架构图](asset://localhost//Users%2Falice%2Fnotes_assets%2Farch.png "核心拓扑")\n'
+        + '![流程图](tauri://localhost/Users/alice/notes_assets/flow.webp "步骤一")';
+      expect(sanitizeAssetUrlsForCrepe(md)).toBe(
+        '![系统架构图](notes_assets/arch.png "核心拓扑")\n'
+        + '![流程图](notes_assets/flow.webp "步骤一")',
+      );
+    });
+
     it('handles empty input gracefully', () => {
       expect(sanitizeAssetUrlsForCrepe('')).toBe('');
     });

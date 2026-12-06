@@ -1,0 +1,156 @@
+import React from 'react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
+import {
+  NOTE_COPILOT_PRESETS,
+  NoteInlineCopilotBar,
+  buildInlineCopilotPayload,
+  isInlineCopilotShortcut,
+  type NoteInlineCopilotIntentPayload,
+} from '../NoteInlineCopilotBar';
+
+describe('NoteInlineCopilotBar', () => {
+  it('renders all 6 academic presets without emojis and triggers accurate context payload', async () => {
+    const onSubmitIntent = vi.fn<(payload: NoteInlineCopilotIntentPayload) => void>();
+    const onClose = vi.fn();
+
+    render(
+      <NoteInlineCopilotBar
+        open
+        noteId="note-calc-1"
+        noteTitle="高等数学 · 泰勒展开"
+        selectedText="f(x) = f(0) + f'(0)x"
+        activeHeading="二、麦克劳林公式"
+        onClose={onClose}
+        onSubmitIntent={onSubmitIntent}
+      />,
+    );
+
+    expect(NOTE_COPILOT_PRESETS).toHaveLength(6);
+    expect(screen.getByRole('button', { name: '精炼表达' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '推导补全' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '规范公式 (LaTeX)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '提炼表格' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '苏格拉底追问查漏' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '中英学术互译' })).toBeInTheDocument();
+    expect(screen.getByTestId('note-inline-copilot-context').textContent).toContain('20');
+
+    fireEvent.click(screen.getByRole('button', { name: '推导补全' }));
+
+    await waitFor(() => expect(onSubmitIntent).toHaveBeenCalledTimes(1));
+    const payload = onSubmitIntent.mock.calls[0]![0];
+    expect(payload.actionType).toBe('derive');
+    expect(payload.presetLabel).toBe('推导补全');
+    expect(payload.noteId).toBe('note-calc-1');
+    expect(payload.activeHeading).toBe('二、麦克劳林公式');
+    expect(payload.selectedText).toBe("f(x) = f(0) + f'(0)x");
+    expect(payload.suggestedOperation).toBe('replace');
+    expect(payload.composedPrompt).toContain('高等数学 · 泰勒展开');
+    expect(payload.composedPrompt).toContain('二、麦克劳林公式');
+  });
+
+  it('guards CJK IME composition Enter (isComposing and keyCode 229) from premature submission', async () => {
+    const onSubmitIntent = vi.fn();
+    render(
+      <NoteInlineCopilotBar
+        open
+        activeHeading="第一章 极限"
+        onClose={vi.fn()}
+        onSubmitIntent={onSubmitIntent}
+      />,
+    );
+
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '补充柯西收敛准则证明' } });
+
+    // Composing via native isComposing flag
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    // Composing via legacy WebKit/Android IME keyCode 229
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+
+    expect(onSubmitIntent).not.toHaveBeenCalled();
+
+    // Clean Enter after composition finishes submits once and clears draft
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: false });
+    await waitFor(() => expect(onSubmitIntent).toHaveBeenCalledTimes(1));
+    expect(onSubmitIntent.mock.calls[0]![0]).toMatchObject({
+      actionType: 'custom',
+      instruction: '补充柯西收敛准则证明',
+      activeHeading: '第一章 极限',
+      suggestedOperation: 'append',
+    });
+    await waitFor(() => expect((input as HTMLInputElement).value).toBe(''));
+  });
+
+  it('preserves user draft and displays error alert when onSubmitIntent fails or returns false', async () => {
+    const onSubmitIntent = vi.fn().mockResolvedValueOnce(false);
+    render(
+      <NoteInlineCopilotBar
+        open
+        onClose={vi.fn()}
+        onSubmitIntent={onSubmitIntent}
+      />,
+    );
+
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '把这段改成对比表格' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送指令' }));
+
+    await screen.findByRole('alert');
+    expect(input.value).toBe('把这段改成对比表格');
+  });
+
+  it('closes on Escape and Android hardware back via registerBackHandler, and validates Mod+J shortcut', () => {
+    const onClose = vi.fn();
+    const { unmount } = render(
+      <NoteInlineCopilotBar
+        open
+        onClose={onClose}
+        onSubmitIntent={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByRole('textbox');
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    expect(handleAndroidBack()).toBe(true);
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    unmount();
+
+    expect(
+      isInlineCopilotShortcut({
+        key: 'j',
+        metaKey: true,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        isComposing: false,
+        keyCode: 74,
+      }),
+    ).toBe(true);
+    expect(
+      isInlineCopilotShortcut({
+        key: 'j',
+        metaKey: true,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        isComposing: true,
+        keyCode: 229,
+      }),
+    ).toBe(false);
+
+    const socraticPayload = buildInlineCopilotPayload({
+      actionType: 'socratic',
+      instruction: '追问测试',
+      selectedText: '能量守恒定律',
+    });
+    expect(socraticPayload.suggestedOperation).toBe('append');
+  });
+});

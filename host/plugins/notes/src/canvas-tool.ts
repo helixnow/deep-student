@@ -34,6 +34,7 @@ import type { CanvasNativeRegex } from './canvas-commands.ts';
 
 export const canvasToolNames = {
   NOTE_READ: 'note_read',
+  NOTE_LINKS: 'note_links',
   NOTE_REVIEW: 'note_review',
   NOTE_APPEND: 'note_append',
   NOTE_REPLACE: 'note_replace',
@@ -142,7 +143,11 @@ export interface CanvasToolExecutorPorts {
   nativeRegex?: () => CanvasNativeRegex | undefined;
 }
 
-const READ_TRUNCATE_CHARS = 2_000;
+export const DEFAULT_READ_MAX_CHARS = 12_000;
+export const MAX_READ_CHARS = 30_000;
+const SNIPPET_TRUNCATE_CHARS = 2_000;
+const MAX_READ_COVERAGE_ENTRIES = 512;
+const MAX_HEADING_OUTLINE_ITEMS = 200;
 const PREVIEW_CHARS = 200;
 const ADDED_CONTENT_CHARS = 300;
 const DEFAULT_PAGE_SIZE = 20;
@@ -437,6 +442,8 @@ export interface CanvasAIEditRequestPayload {
   replace?: string;
   isRegex?: boolean;
   section?: string;
+  position?: 'section_end' | 'after_heading';
+  replaceAll?: boolean;
 }
 
 /**
@@ -456,6 +463,8 @@ export function buildCanvasAIEditRequest(
     if (content !== null) payload.content = content;
     const section = stringArg(args, 'section');
     if (section !== null) payload.section = section;
+    const position = parseAppendPosition(args);
+    if (position !== null) payload.position = position;
     return payload;
   }
   if (stripped === canvasToolNames.NOTE_REPLACE) {
@@ -466,6 +475,10 @@ export function buildCanvasAIEditRequest(
     if (replace !== null) payload.replace = replace;
     const flag = args.is_regex ?? args.isRegex;
     if (typeof flag === 'boolean') payload.isRegex = flag;
+    const section = optionalSection(args);
+    if (section !== null) payload.section = section;
+    const replaceAll = parseReplaceAll(args);
+    if (replaceAll !== undefined) payload.replaceAll = replaceAll;
     return payload;
   }
   if (stripped === canvasToolNames.NOTE_SET) {
@@ -480,6 +493,7 @@ export function buildCanvasAIEditRequest(
 /** Tool executor for `note_*` (chat_v2/tools/canvas_executor.rs). */
 export class CanvasToolExecutor {
   private readonly ports: CanvasToolExecutorPorts | null;
+  private readonly fullReadIntervals = new Map<string, Array<[number, number]>>();
 
   constructor(ports?: CanvasToolExecutorPorts) {
     this.ports = ports ?? null;
@@ -526,6 +540,9 @@ export class CanvasToolExecutor {
     if (stripped === canvasToolNames.NOTE_REVIEW) {
       return this.review(ports, args, ctx, scope);
     }
+    if (stripped === canvasToolNames.NOTE_LINKS) {
+      return this.links(ports, args, ctx, scope);
+    }
     const noNoteIdRequired = stripped === canvasToolNames.NOTE_LIST
       || stripped === canvasToolNames.NOTE_SEARCH
       || stripped === canvasToolNames.NOTE_CREATE;
@@ -548,7 +565,7 @@ export class CanvasToolExecutor {
       throw new Error('Canvas 工具缺少必需参数: noteId（请确保已选择笔记或在工具参数中指定）');
     }
     switch (stripped) {
-      case canvasToolNames.NOTE_READ: return this.read(ports, noteId, args, scope);
+      case canvasToolNames.NOTE_READ: return this.read(ports, noteId, args, ctx, scope);
       case canvasToolNames.NOTE_LIST: return this.list(ports, args, scope);
       case canvasToolNames.NOTE_SEARCH: return this.search(ports, args, scope);
       case canvasToolNames.NOTE_CREATE: return this.create(ports, args, ctx, scope);
@@ -754,10 +771,224 @@ export class CanvasToolExecutor {
     };
   }
 
+  private recordReadInterval(
+    sessionId: string,
+    noteId: string,
+    updatedAt: string,
+    start: number,
+    end: number,
+  ): void {
+    const key = `${sessionId || '__default__'}::${noteId}::${updatedAt}`;
+    const existing = this.fullReadIntervals.get(key) ?? [];
+    const nextInterval: [number, number] = [Math.max(0, start), Math.max(0, end)];
+    const merged: Array<[number, number]> = [...existing, nextInterval]
+      .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const coalesced: Array<[number, number]> = [];
+    for (const [s, e] of merged) {
+      const prev = coalesced[coalesced.length - 1];
+      if (prev !== undefined && s <= prev[1]) {
+        prev[1] = Math.max(prev[1], e);
+      } else {
+        coalesced.push([s, e]);
+      }
+    }
+    if (!this.fullReadIntervals.has(key) && this.fullReadIntervals.size >= MAX_READ_COVERAGE_ENTRIES) {
+      const oldest = this.fullReadIntervals.keys().next().value;
+      if (oldest !== undefined) this.fullReadIntervals.delete(oldest);
+    }
+    this.fullReadIntervals.set(key, coalesced);
+  }
+
+  private getContiguousReadPrefix(sessionId: string, noteId: string, updatedAt: string): number {
+    const key = `${sessionId || '__default__'}::${noteId}::${updatedAt}`;
+    const intervals = this.fullReadIntervals.get(key);
+    if (!intervals || intervals.length === 0) return 0;
+    const first = intervals[0]!;
+    if (first[0] > 0) return 0;
+    return first[1];
+  }
+
+  private queryScopedUnresolvedLinks(
+    conn: SqlExecutor,
+    scope: ResolvedCanvasTurnScope,
+    limit: number,
+  ): Array<Record<string, unknown>> {
+    const raw = noteRepository.unresolvedLinks(Math.min(200, Math.max(limit, limit * 2)), conn);
+    const needPlacements = scope.excludedFolderIds.size > 0 || scope.allowedFolderIds !== null;
+    const placements = needPlacements ? getNotesPlacementMap(conn, raw.map((item) => item.sourceId)) : null;
+    const out: Array<Record<string, unknown>> = [];
+    for (const row of raw) {
+      if (isHiddenSystemTitle(row.sourceTitle) || isHiddenSystemTitle(row.targetTitle)) continue;
+      if (placements !== null) {
+        const meta = placements.get(row.sourceId) ?? { resourceId: null, folderId: null };
+        if (!isNoteAllowedInCanvasScope(scope, row.sourceId, { exists: true, title: row.sourceTitle, ...meta }, false)) {
+          continue;
+        }
+      }
+      out.push({
+        sourceId: row.sourceId,
+        sourceTitle: row.sourceTitle,
+        targetTitle: row.targetTitle,
+        heading: row.heading,
+        alias: row.alias,
+        linkType: row.linkType,
+        ...this.notePath(conn, row.sourceId),
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  private queryScopedLinks(
+    conn: SqlExecutor,
+    noteId: string,
+    scope: ResolvedCanvasTurnScope,
+    limit: number,
+    includeUnresolved: boolean,
+  ): {
+    outgoingLinks: Array<Record<string, unknown>>;
+    backlinks: Array<Record<string, unknown>>;
+    unlinkedMentions: Array<Record<string, unknown>>;
+    unresolvedLinks?: Array<Record<string, unknown>>;
+  } {
+    const needPlacements = scope.excludedFolderIds.size > 0 || scope.allowedFolderIds !== null;
+    const rawOutgoing = noteRepository.outgoingLinksFor(noteId, conn);
+    const outgoingTargetIds = rawOutgoing
+      .map((item) => item.targetId)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0);
+    const outgoingPlacements = needPlacements && outgoingTargetIds.length > 0
+      ? getNotesPlacementMap(conn, outgoingTargetIds)
+      : null;
+    const outgoingLinks = rawOutgoing
+      .filter((item) => !isHiddenSystemTitle(item.targetTitle))
+      .map((item) => {
+        let targetId = item.targetId;
+        let resolved = item.resolved;
+        if (targetId !== null && outgoingPlacements !== null) {
+          const meta = outgoingPlacements.get(targetId) ?? { resourceId: null, folderId: null };
+          if (!isNoteAllowedInCanvasScope(scope, targetId, { exists: true, title: item.targetTitle, ...meta }, false)) {
+            targetId = null;
+            resolved = false;
+          }
+        }
+        return {
+          targetId,
+          targetTitle: item.targetTitle,
+          heading: item.heading,
+          alias: item.alias,
+          linkType: item.linkType,
+          resolved,
+        };
+      });
+
+    const rawBacklinks = noteRepository.backlinksFor(noteId, conn);
+    const backlinkPlacements = needPlacements && rawBacklinks.length > 0
+      ? getNotesPlacementMap(conn, rawBacklinks.map((item) => item.sourceId))
+      : null;
+    const backlinks = rawBacklinks
+      .filter((item) => {
+        if (isHiddenSystemTitle(item.sourceTitle)) return false;
+        if (backlinkPlacements !== null) {
+          const meta = backlinkPlacements.get(item.sourceId) ?? { resourceId: null, folderId: null };
+          if (!isNoteAllowedInCanvasScope(scope, item.sourceId, { exists: true, title: item.sourceTitle, ...meta }, false)) {
+            return false;
+          }
+        }
+        return true;
+      })
+      .map((item) => ({
+        sourceId: item.sourceId,
+        sourceTitle: item.sourceTitle,
+        heading: item.heading,
+        alias: item.alias,
+        sourceUpdatedAt: item.sourceUpdatedAt,
+        ...this.notePath(conn, item.sourceId),
+      }));
+
+    const rawMentions = noteRepository.unlinkedMentionCandidates(noteId, Math.min(100, limit * 2), conn);
+    const mentionPlacements = needPlacements && rawMentions.length > 0
+      ? getNotesPlacementMap(conn, rawMentions.map(([candidate]) => candidate.id))
+      : null;
+    const unlinkedMentions: Array<Record<string, unknown>> = [];
+    for (const [candidate, snippet] of rawMentions) {
+      if (isHiddenSystemTitle(candidate.title)) continue;
+      if (mentionPlacements !== null) {
+        const meta = mentionPlacements.get(candidate.id) ?? { resourceId: candidate.resourceId ?? null, folderId: null };
+        if (!isNoteAllowedInCanvasScope(scope, candidate.id, { exists: true, title: candidate.title, ...meta }, false)) {
+          continue;
+        }
+      }
+      const [boundedSnippet] = takeChars(snippet ?? '', 300);
+      unlinkedMentions.push({
+        id: candidate.id,
+        title: candidate.title,
+        snippet: boundedSnippet,
+        ...this.notePath(conn, candidate.id),
+      });
+      if (unlinkedMentions.length >= limit) break;
+    }
+
+    return {
+      outgoingLinks,
+      backlinks,
+      unlinkedMentions,
+      ...(includeUnresolved ? { unresolvedLinks: this.queryScopedUnresolvedLinks(conn, scope, limit) } : {}),
+    };
+  }
+
+  private links(
+    ports: CanvasToolExecutorPorts,
+    args: Args,
+    ctx: ExecutionContext,
+    scope: ResolvedCanvasTurnScope,
+  ): Record<string, unknown> {
+    const conn = ports.conn();
+    const rawLimit = args.limit;
+    const limit = typeof rawLimit === 'number' && Number.isSafeInteger(rawLimit)
+      ? Math.min(Math.max(rawLimit, 1), 50)
+      : 20;
+    const includeUnresolved = (args.include_unresolved ?? args.includeUnresolved) === true;
+    const explicitId = stringArg(args, 'note_id') ?? stringArg(args, 'noteId');
+    const cleanedExplicitId = explicitId !== null ? rustTrim(explicitId) : '';
+    const noteId = cleanedExplicitId.length > 0 ? cleanedExplicitId : companionCanvasNoteId(ctx);
+
+    if (noteId.length === 0) {
+      if (includeUnresolved) {
+        return {
+          success: true,
+          noteId: null,
+          outgoingLinks: [],
+          backlinks: [],
+          unlinkedMentions: [],
+          unresolvedLinks: this.queryScopedUnresolvedLinks(conn, scope, limit),
+        };
+      }
+      throw new Error('Canvas 工具缺少必需参数: noteId（请确保已选择笔记或在工具参数中指定）');
+    }
+
+    const placement = getNoteScopePlacement(conn, noteId);
+    if (!isNoteAllowedInCanvasScope(scope, noteId, placement, true)) {
+      throw new Error('笔记不存在或已被删除');
+    }
+    const note = noteRepository.getNote(noteId, conn);
+    if (note === null || isHiddenSystemTitle(note.title)) {
+      throw new Error('笔记不存在或已被删除');
+    }
+
+    const graph = this.queryScopedLinks(conn, noteId, scope, limit, includeUnresolved);
+    return {
+      success: true,
+      noteId,
+      title: note.title,
+      ...graph,
+    };
+  }
+
   private read(
     ports: CanvasToolExecutorPorts,
     noteId: string,
     args: Args,
+    ctx: ExecutionContext,
     scope: ResolvedCanvasTurnScope,
   ): Record<string, unknown> {
     const conn = ports.conn();
@@ -769,7 +1000,7 @@ export class CanvasToolExecutor {
     if (found === null) throw new Error('笔记不存在或已被删除');
     const [note, body] = found;
     if (isHiddenSystemTitle(note.title)) throw new Error('笔记不存在或已被删除');
-    const section = stringArg(args, 'section');
+    const section = optionalSection(args);
     let content: string;
     if (section !== null) {
       const extracted = readMarkdownSection(body, section);
@@ -778,7 +1009,43 @@ export class CanvasToolExecutor {
     } else {
       content = body;
     }
-    const wordCount = charCount(content);
+
+    const rawOffset = args.offset;
+    if (rawOffset !== undefined && (typeof rawOffset !== 'number' || !Number.isSafeInteger(rawOffset) || rawOffset < 0)) {
+      throw new Error('offset 必须是大于等于 0 的整数');
+    }
+    const rawMaxChars = args.max_chars ?? args.maxChars;
+    if (rawMaxChars !== undefined && (typeof rawMaxChars !== 'number' || !Number.isSafeInteger(rawMaxChars) || rawMaxChars < 1)) {
+      throw new Error('max_chars 必须是大于等于 1 的整数');
+    }
+    const maxChars = rawMaxChars !== undefined
+      ? Math.min(rawMaxChars, MAX_READ_CHARS)
+      : DEFAULT_READ_MAX_CHARS;
+
+    const codepoints = Array.from(content);
+    const totalChars = codepoints.length;
+    const effectiveOffset = rawOffset !== undefined ? Math.min(rawOffset, totalChars) : 0;
+    const slicedPoints = codepoints.slice(effectiveOffset, effectiveOffset + maxChars);
+    const slicedContent = slicedPoints.join('');
+    const returnedChars = slicedPoints.length;
+    const hasMore = effectiveOffset + returnedChars < totalChars;
+    const truncated = effectiveOffset > 0 || hasMore;
+    const nextOffset = hasMore ? effectiveOffset + returnedChars : null;
+
+    if (section === null) {
+      this.recordReadInterval(
+        contextSessionId(ctx),
+        noteId,
+        note.updatedAt,
+        effectiveOffset,
+        effectiveOffset + returnedChars,
+      );
+    }
+
+    const headings = extractMarkdownHeadings(body);
+    const includeLinks = (args.include_links ?? args.includeLinks) === true;
+    const linkGraph = includeLinks ? this.queryScopedLinks(conn, noteId, scope, 20, false) : null;
+
     const trimmedTitle = (note.title ?? '').trim();
     const isUntitled =
       trimmedTitle.length === 0 ||
@@ -789,10 +1056,18 @@ export class CanvasToolExecutor {
       noteId,
       title: note.title,
       isUntitled,
-      content: takeChars(content, READ_TRUNCATE_CHARS),
-      wordCount,
-      truncated: wordCount > READ_TRUNCATE_CHARS,
+      content: slicedContent,
+      wordCount: totalChars,
+      totalChars,
+      offset: effectiveOffset,
+      maxChars,
+      returnedChars,
+      hasMore,
+      nextOffset,
+      truncated,
       isSection: section !== null,
+      headings,
+      ...(linkGraph !== null ? linkGraph : {}),
       updatedAt: note.updatedAt,
       updated_at: note.updatedAt,
     };
@@ -934,7 +1209,7 @@ export class CanvasToolExecutor {
     const filtered = filteredAll.slice(0, searchLimit);
     const items = filtered.map(([, snippet]) => {
       const text = snippet ?? '';
-      const [bounded, truncated] = takeChars(text, READ_TRUNCATE_CHARS);
+      const [bounded, truncated] = takeChars(text, SNIPPET_TRUNCATE_CHARS);
       return { id: '', title: '', snippet: bounded, truncated };
     });
     // Fill id/title from the paired note without re-reading the repository.
@@ -1075,7 +1350,23 @@ export class CanvasToolExecutor {
     ctx: ExecutionContext,
     scope: ResolvedCanvasTurnScope,
   ): Promise<Record<string, unknown>> {
-    assertNoteWritableInCanvasScope(ports.conn(), noteId, scope);
+    const conn = ports.conn();
+    assertNoteWritableInCanvasScope(conn, noteId, scope);
+    if (stripped === canvasToolNames.NOTE_SET) {
+      const expected = requireExpectedRevision(
+        args, '笔记写入缺少 expected_updated_at');
+      verifyNoteRevision(conn, noteId, expected);
+      const current = noteRepository.getNoteWithContent(noteId, conn);
+      if (current !== null) {
+        const totalChars = charCount(current[1]);
+        if (totalChars > DEFAULT_READ_MAX_CHARS && args.allow_partial_overwrite !== true) {
+          const coveredChars = this.getContiguousReadPrefix(contextSessionId(ctx), noteId, expected);
+          if (coveredChars < totalChars) {
+            throw new Error(noteTruncatedReadGuard(noteId, totalChars, coveredChars));
+          }
+        }
+      }
+    }
     const receipt = await this.tryFrontendDelegate(ports, call, stripped, noteId, args, ctx);
     if (receipt !== null) return receipt;
     const output = await this.writeBackend(ports, stripped, noteId, args, ctx);
@@ -1094,12 +1385,13 @@ export class CanvasToolExecutor {
     const conn = ports.conn();
     const before = noteRepository.getNoteWithContent(noteId, conn);
     if (before === null) throw new Error('读取笔记失败: 笔记不存在或已被删除');
-    const [beforeNote, beforeContent] = before;
+    const [, beforeContent] = before;
     if (stripped === canvasToolNames.NOTE_APPEND) {
       const content = stringArg(args, 'content');
       if (content === null) throw new Error('缺少必需参数: content');
-      const section = stringArg(args, 'section');
-      const after = appendMarkdownContent(beforeContent, content, section);
+      const section = optionalSection(args);
+      const position = parseAppendPosition(args);
+      const after = appendMarkdownContent(beforeContent, content, section, position);
       let updated;
       try {
         updated = noteRepository.updateNote(noteId, { content: after, expectedUpdatedAt: expected }, conn);
@@ -1146,10 +1438,17 @@ export class CanvasToolExecutor {
       if (replacement === null) throw new Error('缺少必需参数: replace');
       const flag = args.isRegex ?? args.is_regex;
       const isRegex = typeof flag === 'boolean' ? flag : false;
+      const section = optionalSection(args);
+      const replaceAll = parseReplaceAll(args) ?? true;
       let replaced;
       try {
         replaced = await replaceContent(
-          beforeContent, search, replacement, isRegex, ports.nativeRegex?.(),
+          beforeContent,
+          search,
+          replacement,
+          isRegex,
+          ports.nativeRegex?.(),
+          { section, replaceAll },
         );
       } catch (error) {
         throw new Error(toolErrorText(error));
@@ -1171,6 +1470,7 @@ export class CanvasToolExecutor {
         newWordCount: charCount(replaced.next),
         searchPattern: search,
         replaceWith: replacement,
+        ...(section !== null ? { section } : {}),
         beforePreview: takeChars(beforeContent, PREVIEW_CHARS),
         afterPreview: takeChars(replaced.next, PREVIEW_CHARS),
         updatedAt: updated.updatedAt,
@@ -1344,32 +1644,114 @@ function markdownHeadingLevel(line: string): number | null {
   return rest.length === 0 || rest.startsWith(' ') ? level : null;
 }
 
+function parseAppendPosition(args: Args): 'section_end' | 'after_heading' | null {
+  const raw = args.position;
+  if (raw === undefined || raw === null) return null;
+  if (raw === 'section_end' || raw === 'after_heading') return raw;
+  throw new Error("无效的 position 参数: 仅支持 'section_end' 或 'after_heading'");
+}
+
+function parseReplaceAll(args: Args): boolean | undefined {
+  const raw = args.replace_all ?? args.replaceAll;
+  if (raw === undefined) return undefined;
+  if (typeof raw === 'boolean') return raw;
+  throw new Error('replace_all 必须是布尔值');
+}
+
+function stripAtxClosing(text: string): string {
+  const trimmed = rustTrimEnd(text);
+  const stripped = trimmed.replace(/#+$/, '');
+  if (stripped.length !== trimmed.length) {
+    const beforeHashes = rustTrimEnd(stripped);
+    if (beforeHashes.length < stripped.length && beforeHashes !== '') return beforeHashes;
+  }
+  return trimmed;
+}
+
+export interface MarkdownHeadingSummary {
+  level: number;
+  text: string;
+  line: number;
+  charOffset: number;
+}
+
+export function extractMarkdownHeadings(content: string): MarkdownHeadingSummary[] {
+  if (content.length === 0) return [];
+  const headings: MarkdownHeadingSummary[] = [];
+  let fence: string | null = null;
+  let pos = 0;
+  let codepointOffset = 0;
+  let lineNum = 1;
+
+  while (pos <= content.length && headings.length < MAX_HEADING_OUTLINE_ITEMS) {
+    const nl = content.indexOf('\n', pos);
+    const lineSlice = nl === -1 ? content.slice(pos) : content.slice(pos, nl + 1);
+    const rawLine = nl === -1
+      ? lineSlice
+      : (lineSlice.endsWith('\r\n') ? lineSlice.slice(0, -2) : lineSlice.slice(0, -1));
+    const trimmedStart = rawLine.replace(/^[\t ]+/, '');
+    const marker = trimmedStart.startsWith('```') ? '```' : trimmedStart.startsWith('~~~') ? '~~~' : null;
+    if (marker !== null) {
+      if (fence === marker) fence = null;
+      else if (fence === null) fence = marker;
+    } else if (fence === null) {
+      const trimmed = rustTrim(rawLine);
+      const level = markdownHeadingLevel(trimmed);
+      if (level !== null) {
+        const text = stripAtxClosing(rustTrim(trimmed.slice(level)));
+        if (text.length > 0) {
+          headings.push({ level, text, line: lineNum, charOffset: codepointOffset });
+        }
+      }
+    }
+    if (nl === -1) break;
+    codepointOffset += charCount(lineSlice);
+    lineNum += 1;
+    pos = nl + 1;
+  }
+  return headings;
+}
+
 function markdownSectionBounds(content: string, sectionTitle: string): [number, number] | null {
   const lines = rustLines(content);
-  const wanted = rustTrim(sectionTitle).toLowerCase();
+  const query = rustTrim(sectionTitle);
+  if (query.length === 0) return null;
+  const queryHashes = /^#+/.exec(query)?.[0].length ?? 0;
+  const wantLevel = queryHashes > 0 && queryHashes <= 6 ? queryHashes : null;
+  const wanted = (wantLevel === null ? query : rustTrim(query.slice(wantLevel))).toLowerCase();
+  if (wanted.length === 0) return null;
+
+  let fence: string | null = null;
   let start = -1;
   let level = 0;
   for (let index = 0; index < lines.length; index += 1) {
-    const trimmed = rustTrim((lines[index] as string));
+    const rawLine = lines[index] as string;
+    const prefix = rawLine.replace(/^[\t ]+/, '');
+    const marker = prefix.startsWith('```') ? '```' : prefix.startsWith('~~~') ? '~~~' : null;
+    if (marker !== null) {
+      if (fence === marker) fence = null;
+      else if (fence === null) fence = marker;
+      continue;
+    }
+    if (fence !== null) continue;
+    const trimmed = rustTrim(rawLine);
     const current = markdownHeadingLevel(trimmed);
     if (current === null) continue;
-    const title = rustTrim(trimmed.replace(/^#+/, '')).toLowerCase();
-    if (title === wanted || trimmed.toLowerCase() === wanted) {
+    if (start >= 0) {
+      if (current <= level) {
+        return [start, index];
+      }
+      continue;
+    }
+    if (wantLevel !== null && wantLevel !== current) continue;
+    const title = stripAtxClosing(rustTrim(trimmed.slice(current))).toLowerCase();
+    if (title === wanted || trimmed.toLowerCase() === query.toLowerCase()) {
       start = index;
       level = current;
-      break;
     }
   }
   if (start < 0) return null;
-  let end = lines.length;
-  for (let index = start + 1; index < lines.length; index += 1) {
-    const next = markdownHeadingLevel(lines[index] as string);
-    if (next !== null && next <= level) {
-      end = index;
-      break;
-    }
-  }
-  return [start, end];
+  return [start, lines.length];
 }
 
 export function readMarkdownSection(content: string, sectionTitle: string): string | null {
@@ -1384,6 +1766,7 @@ export function appendMarkdownContent(
   content: string,
   appendContent: string,
   section?: string | null,
+  position?: 'section_end' | 'after_heading' | null,
 ): string {
   const sectionTitle = section !== undefined && section !== null && rustTrim(section).length > 0
     ? section : null;
@@ -1391,7 +1774,15 @@ export function appendMarkdownContent(
     const lines = rustLines(content);
     const bounds = markdownSectionBounds(content, sectionTitle);
     if (bounds === null) throw new Error(`章节 '${sectionTitle}' 未找到`);
-    const end = bounds[1];
+    const [start, end] = bounds;
+    if (position === 'after_heading') {
+      return [
+        ...lines.slice(0, start + 1),
+        '',
+        appendContent,
+        ...lines.slice(start + 1),
+      ].join('\n');
+    }
     return [
       ...lines.slice(0, end),
       '',
@@ -1400,6 +1791,18 @@ export function appendMarkdownContent(
     ].join('\n');
   }
   return rustTrim(content).length === 0 ? appendContent : `${rustTrimEnd(content)}\n\n${appendContent}`;
+}
+
+export function noteTruncatedReadGuard(noteId: string, totalChars: number, readCoverageChars: number): string {
+  return JSON.stringify({
+    code: 'NOTE_TRUNCATED_READ_GUARD',
+    noteId,
+    totalChars,
+    readCoverageChars,
+    message: `目标笔记总长 ${totalChars} 字符（超过单次默认读取上限 ${DEFAULT_READ_MAX_CHARS}），当前会话仅连续读取了前 ${readCoverageChars} 字符，已拦截 note_set 全文覆写以防截断丢失后半部分内容`,
+    hint: '请先调用 note_read 配合 offset 与 max_chars（最高 30000）分段读完全文后再执行 note_set，或优先改用 note_replace / note_append 进行局部修改',
+    retryable: false,
+  });
 }
 
 export function expectedNoteRevision(args: Args): string | null {
@@ -1648,16 +2051,16 @@ export function createNoteInVfs(
 
 export interface NoteAgentOp {
   kind: 'note_insert' | 'note_replace' | 'note_set';
-  anchor: { position: 'end' | 'afterHeading'; heading?: string };
+  anchor: { position: 'end' | 'sectionEnd' | 'afterHeading'; heading?: string };
   payload: Record<string, unknown>;
   destructive: boolean;
   label: string;
 }
 
-/** DESIGN §5.2: note_append afterHeading/end; replace/set全文 with optional heading. */
+/** DESIGN §5.2: note_append sectionEnd/afterHeading/end; replace/set with optional section & replaceAll. */
 export function buildNoteAgentOp(toolName: string, args: Args): { op: NoteAgentOp; destructive: boolean } {
   const section = optionalSection(args);
-  const anchorFor = (position: 'end' | 'afterHeading'): NoteAgentOp['anchor'] => {
+  const anchorFor = (position: 'end' | 'sectionEnd' | 'afterHeading'): NoteAgentOp['anchor'] => {
     const anchor: NoteAgentOp['anchor'] = { position };
     if (section !== null) anchor.heading = section;
     return anchor;
@@ -1666,16 +2069,19 @@ export function buildNoteAgentOp(toolName: string, args: Args): { op: NoteAgentO
     const content = stringArg(args, 'content');
     if (content === null) throw new Error('缺少必需参数: content');
     if (content.length === 0) throw new Error('缺少必需参数: content（内容不能为空）');
+    const appendPosition = parseAppendPosition(args);
     const label = section !== null
       ? `追加内容到章节「${section}」`
       : '追加内容到笔记末尾';
+    const payload: Record<string, unknown> = { content };
+    if (appendPosition !== null) payload.position = appendPosition;
     return {
       op: {
         kind: 'note_insert',
         anchor: section !== null && rustTrim(section).length > 0
           ? { position: 'afterHeading', heading: section }
           : { position: 'end' },
-        payload: { content },
+        payload,
         destructive: false,
         label,
       },
@@ -1690,11 +2096,15 @@ export function buildNoteAgentOp(toolName: string, args: Args): { op: NoteAgentO
     if (replace === null) throw new Error('缺少必需参数: replace');
     const flag = args.isRegex ?? args.is_regex;
     const isRegex = typeof flag === 'boolean' ? flag : false;
+    const replaceAll = parseReplaceAll(args);
+    const payload: Record<string, unknown> = { search, replace, isRegex };
+    if (section !== null) payload.section = section;
+    if (replaceAll !== undefined) payload.replaceAll = replaceAll;
     return {
       op: {
         kind: 'note_replace',
         anchor: anchorFor('end'),
-        payload: { search, replace, isRegex },
+        payload,
         destructive: true,
         label: `替换笔记内容（模式长度 ${charCount(search)}）`,
       },

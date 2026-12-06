@@ -36,6 +36,7 @@ vi.mock('../noteAppearance', () => ({
   NOTE_APPEARANCE_ICONS: ['pencil-simple'],
   NOTE_ICON_GROUPS: [{ key: 'study', icons: ['pencil-simple'] }],
   renderNoteIcon: (icon: string) => (icon ? <svg data-testid={`note-icon-${icon}`} /> : null),
+  hasLoadedNoteAppearance: () => false,
   useNoteIcon: () => undefined,
   useNoteAppearance: () => ({
     value: { preset: 'default', smallText: false, fullWidth: false, font: 'default', icon: '' },
@@ -80,7 +81,7 @@ describe('Notes narrow container CSS contracts (440–560px split window)', () =
     expect(workspaceCss).toMatch(/@container\s+notes-tabbar\s*\(max-width:\s*460px\)[\s\S]*\.notes-tab\s*\{[^}]*min-width:\s*72px/s);
 
     expect(chromeCss).toMatch(/@container\s+notes-shell\s*\(max-width:\s*560px\)[\s\S]*\.notes-editor-chrome-row\s+\.notes-save-indicator-meta[\s\S]*display:\s*none/);
-    expect(chromeCss).toMatch(/@container\s+notes-shell\s*\(max-width:\s*460px\)[\s\S]*--notes-gutter:\s*16px/);
+    expect(chromeCss).toMatch(/@container\s+notes-shell\s*\(max-width:\s*459px\)[\s\S]*--notes-gutter:\s*16px/);
 
     expect(headerCss).toContain('container-type: inline-size;');
     expect(headerCss).toMatch(/@container\s*\((?:max-width:\s*560px|width\s*<=\s*560px)\)[\s\S]*\.notes-document-breadcrumbs\s+\.notes-breadcrumb-label[\s\S]*max-width:\s*120px/);

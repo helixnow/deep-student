@@ -216,6 +216,10 @@
       "paused": "Automation scheduling is paused",
       "pausedHint": "Automations are still paused after the emergency stop. Scheduled tasks run again once you resume.",
       "resuming": "Resuming…"
+    },
+    "mesh": {
+      "activeThreads": "Active terminal sessions ({{count}})",
+      "pendingApprovals": "{{count}} pending"
     }
   },
   "menubar": {
@@ -290,7 +294,11 @@
     "appMenu": "{{name}} menu",
     "windowMenu": "Window",
     "clockLabel": "Clock and today's agenda",
-    "agendaTitle": "Today's agenda"
+    "agendaTitle": "Today's agenda",
+    "controlCenterQuick": "Quick Controls",
+    "controlOff": "Off",
+    "controlOn": "On",
+    "glassClarity": "Liquid Glass"
   },
   "apps": {
     "chat": {
@@ -1004,7 +1012,28 @@
     "tabs": {
       "list": "Tab list",
       "untitled": "New tab"
-    }
+    },
+    "activateButton": "Enable Study Browser",
+    "activateSuccess": "Study Browser enabled",
+    "activatingButton": "Enabling…",
+    "copyMarkdown": "Copy page text",
+    "extractSuccessTruncated": "Copied page text (long content excerpted)",
+    "regionPicker": {
+      "cancel": "Cancel selection",
+      "captureUnavailable": "Cannot capture a frame from this page right now",
+      "hint": "Drag to select an area or click a target; press Esc to cancel",
+      "sendToChat": "Send to chat",
+      "sentSuccess": "Sent selection to chat",
+      "title": "Select Page Region to Ask",
+      "trigger": "Select & ask"
+    },
+    "remoteDisconnected": "Browser session disconnected. Reconnect to continue browsing",
+    "remoteReconnectAction": "Reconnect",
+    "remoteReconnected": "Reconnected to browser session",
+    "savePageFailed": "Could not save to Study Space: {{error}}",
+    "savePageFailedGeneric": "Could not save this page",
+    "savePageSuccess": "Saved to Study Space",
+    "saveToLearningSpace": "Save to Study Space"
   },
   "devPanel": {
     "title": "Desktop Diagnostics",
@@ -1184,7 +1213,8 @@
       "convertDirty": "\"{{title}}\" has unsaved changes. Save it before converting.",
       "convertMissing": "\"{{title}}\" has changed and the mention could not be found.",
       "convertFailed": "Could not convert the mention to a link.",
-      "tabGraph": "Graph"
+      "tabGraph": "Graph",
+      "convertAllMentions": "Link all mentions"
     },
     "renameSync": {
       "updated": "Updated wiki links in {{count}} notes",
@@ -1226,7 +1256,9 @@
         "openInRightSplit": "Open in right split",
         "closeRightSplit": "Close right split",
         "close": "Close"
-      }
+      },
+      "splitLeftBadge": "L",
+      "splitRightBadge": "R"
     },
     "panes": {
       "main": "Main editor",
@@ -1279,7 +1311,10 @@
       "cancel": "Cancel",
       "rename": "Rename",
       "create": "Create",
-      "delete": "Delete"
+      "delete": "Delete",
+      "deleteManyAction": "Move {{count}} selected items to Trash",
+      "deleteManyAction_one": "Move {{count}} selected item to Trash",
+      "deleteManyAction_other": "Move {{count}} selected items to Trash"
     },
     "validation": {
       "nameTooLong": "Names can be at most {{max}} characters",
@@ -1324,7 +1359,12 @@
       "loading": "Building graph…",
       "noActiveNote": "Select a note to see its graph.",
       "refresh": "Refresh graph",
-      "truncated": "Too many connections; showing a subset of nodes."
+      "truncated": "Too many connections; showing a subset of nodes.",
+      "globalCanvasAria": "Vault knowledge graph",
+      "globalEmpty": "No note nodes in this knowledge base yet.",
+      "scopeGlobal": "Full Graph",
+      "scopeLabel": "Graph scope",
+      "scopeLocal": "Local Graph"
     },
     "props": {
       "title": "Properties",
@@ -1348,6 +1388,12 @@
       "invalidChars": "Properties cannot contain control characters.",
       "tooMany": "You can add at most {{max}} properties.",
       "saveFailed": "Failed to save properties."
+    },
+    "sort": {
+      "byManual": "Manual order",
+      "byName": "Sort by name",
+      "byUpdated": "Recently updated",
+      "label": "Sort order"
     }
   },
   "sandbox": {
@@ -1389,7 +1435,9 @@
     "savedAsNote": "Saved as study note",
     "saveFailed": "Failed to save to space: {{message}}",
     "pinnedCanvas": "Pinned study canvas",
-    "rendererUnavailable": "Interactive renderer is not ready yet"
+    "rendererUnavailable": "Interactive renderer is not ready yet",
+    "createStarterCanvas": "New HTML Canvas",
+    "restoreLastDraft": "Restore last draft"
   },
   "tagTreeMarkdownPlaceholder": "# Root tag\n### Subtopic A\n#### Concept 1\n##### Method A\n###### Question type I",
   "filePreview": {

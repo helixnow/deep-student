@@ -14,7 +14,12 @@ import { Plugin, PluginKey, TextSelection } from '@milkdown/prose/state';
 import type { EditorView } from '@milkdown/prose/view';
 import { $prose } from '@milkdown/kit/utils';
 
-import { normalizeWikiLinkHeading } from '@/features/notes/wikilinks';
+import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
+import {
+  getNoteLowerTitle,
+  getPrecomputedTitleCounts,
+  normalizeWikiLinkHeading,
+} from '@/features/notes/wikilinks';
 
 import {
   anchorRectFromView,
@@ -57,16 +62,25 @@ interface ActiveTrigger {
 }
 
 /**
- * 从光标前回溯，检测未闭合的 `[[query`。
+ * 从光标前回溯，检测未闭合的 `[[query` 或中文全角 `【【query`。
  * 返回 trigger 在 textBefore 内的起始偏移与 query；无触发时返回 null。
  */
 export function detectWikilinkTrigger(
   textBefore: string,
 ): { triggerStartInText: number; query: string } | null {
-  const open = textBefore.lastIndexOf('[[');
+  const halfOpen = textBefore.lastIndexOf('[[');
+  const fullOpen = textBefore.lastIndexOf('【【');
+  const open = Math.max(halfOpen, fullOpen);
   if (open < 0) return null;
   const after = textBefore.slice(open + 2);
-  if (after.includes(']]') || after.includes('\n') || after.includes('\uFFFC')) return null;
+  if (
+    after.includes(']]')
+    || after.includes('】】')
+    || after.includes('\n')
+    || after.includes('\uFFFC')
+  ) {
+    return null;
+  }
   return { triggerStartInText: open, query: after };
 }
 
@@ -79,12 +93,20 @@ export interface WikilinkQueryParts {
   label: string | null;
 }
 
-/** 与 format.ts 的 `target#heading|label` 语义一致地切分补全查询。 */
+/** 与 format.ts 的 `target#heading|label` 语义一致地切分补全查询（兼容全角 ｜ / ＃）。 */
 export function parseWikilinkQuery(query: string): WikilinkQueryParts {
-  const pipe = query.indexOf('|');
+  const halfPipe = query.indexOf('|');
+  const fullPipe = query.indexOf('｜');
+  const pipe = halfPipe >= 0 && fullPipe >= 0
+    ? Math.min(halfPipe, fullPipe)
+    : Math.max(halfPipe, fullPipe);
   const beforePipe = pipe === -1 ? query : query.slice(0, pipe);
   const label = pipe === -1 ? null : query.slice(pipe + 1);
-  const hash = beforePipe.indexOf('#');
+  const halfHash = beforePipe.indexOf('#');
+  const fullHash = beforePipe.indexOf('＃');
+  const hash = halfHash >= 0 && fullHash >= 0
+    ? Math.min(halfHash, fullHash)
+    : Math.max(halfHash, fullHash);
   const target = hash === -1 ? beforePipe : beforePipe.slice(0, hash);
   const heading = hash === -1 ? null : beforePipe.slice(hash + 1);
   return { target, heading, label };
@@ -172,17 +194,11 @@ export function buildAutocompleteItems(
   const label = (parts.label ?? '').trim();
   const matched = fuzzyMatchNotes(notes, parts.target, maxSuggestions);
 
-  // 同名判定基于全量数据源而非截断后的 matched，
-  // 否则重名笔记恰好只有一篇进入前 N 条时会误判为唯一而写入 title
-  const titleCounts = new Map<string, number>();
-  for (const note of notes) {
-    if (typeof note?.title !== 'string') continue;
-    const key = note.title.trim().toLocaleLowerCase();
-    titleCounts.set(key, (titleCounts.get(key) ?? 0) + 1);
-  }
+  // 同名判定复用缓存预计算的 titleCounts（O(1)），避免每次敲键再次 O(N) 遍历全库
+  const titleCounts = getPrecomputedTitleCounts(notes);
 
   const items: WikilinkMenuItem[] = matched.map((note) => {
-    const duplicated = (titleCounts.get(note.title.trim().toLocaleLowerCase()) ?? 0) > 1;
+    const duplicated = (titleCounts.get(getNoteLowerTitle(note)) ?? 0) > 1;
     // 同名笔记：title target 消歧后仍歧义，改写稳定的 note id 作 target，
     // title（或用户别名）作 label 显示，渲染与 markdown 阅读均不受影响
     const insert: WikilinkInsertSpec = duplicated && note.id
@@ -297,9 +313,27 @@ export function createWikilinkAutocompletePlugin(config: WikilinkPluginConfig = 
     let active: ActiveTrigger | null = null;
     let requestId = 0;
     let lastSignature = '';
+    let unregisterBackHandler: (() => void) | null = null;
+
+    const releaseBackHandler = () => {
+      if (!unregisterBackHandler) return;
+      const off = unregisterBackHandler;
+      unregisterBackHandler = null;
+      off();
+    };
+
+    const ensureBackHandler = () => {
+      if (unregisterBackHandler) return;
+      unregisterBackHandler = registerBackHandler(() => {
+        if (!overlay.isOpen()) return false;
+        closeAll();
+        return true;
+      }, BACK_PRIORITY.overlay);
+    };
 
     const closeAll = () => {
       requestId += 1;
+      releaseBackHandler();
       overlay.close();
       active = null;
       lastSignature = '';
@@ -337,7 +371,7 @@ export function createWikilinkAutocompletePlugin(config: WikilinkPluginConfig = 
           }
 
           const $from = selection.$from;
-          const textBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, '￼');
+          const textBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, '\uFFFC');
           const detected = detectWikilinkTrigger(textBefore);
           if (!detected) {
             if (overlay.isOpen()) closeAll();
@@ -367,6 +401,7 @@ export function createWikilinkAutocompletePlugin(config: WikilinkPluginConfig = 
               overlay.update(items, 0);
             } else {
               overlay.open(rect, items, (item) => applyPick(editorView, item));
+              ensureBackHandler();
             }
             overlay.setHint(buildModeHint(parseWikilinkQuery(query)));
           });

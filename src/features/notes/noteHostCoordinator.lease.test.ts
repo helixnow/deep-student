@@ -148,3 +148,91 @@ it('a late participant joins the owner barrier without being locked twice', asyn
   expect(late.entry.lock).toHaveBeenCalledOnce(); expect(late.release).toHaveBeenCalledOnce();
   expect(late.entry.refresh).toHaveBeenCalledOnce();
 });
+
+it('self-heals notes.participant_expired on wakeup with single-flight backoff without invalidating editor', async () => {
+  vi.useFakeTimers();
+  try {
+    let initialRegistered = false;
+    let registerFailuresRemaining = 1;
+    const baseImpl = ipc.call.getMockImplementation()!;
+    ipc.call.mockImplementation(async (command: string, args: any) => {
+      if (command === 'notes_editor_heartbeat') {
+        if (!participants.has(args.participantId)) {
+          throw new Error('CONFLICT(notes.participant_expired): participant expired during sleep');
+        }
+        return { participant_id: args.participantId, active_lease: lease, expires_at: Date.now() / 1000 + 45 };
+      }
+      if (command === 'notes_editor_register') {
+        if (initialRegistered && registerFailuresRemaining > 0) {
+          registerFailuresRemaining -= 1;
+          throw new Error('SQLITE_BUSY: transient wakeup contention');
+        }
+        initialRegistered = true;
+      }
+      if (command === 'notes_get') {
+        return { id: args.id, updated_at: disk.get(args.id)?.token ?? 'v1' };
+      }
+      return baseImpl(command, args);
+    });
+
+    const host = new NoteHostCoordinator();
+    const { entry } = mount(host, 'sleepy', 'source', 'saved');
+    // Clean editor: local draft has NOT diverged from its own lastSaved baseline
+    entry.dirty = () => false;
+    await vi.advanceTimersByTimeAsync(10);
+    expect(participants.has('p0')).toBe(true);
+
+    // Simulate OS sleep expiring p0 while external sync updated disk to v2
+    participants.delete('p0');
+    disk.set('source', { markdown: 'synced while asleep', token: 'v2' });
+
+    // Trigger 15s heartbeat -> expires -> 1st register fails -> 200ms backoff -> 2nd register succeeds & refreshes clean editor
+    await vi.advanceTimersByTimeAsync(15000);
+    await vi.advanceTimersByTimeAsync(250);
+
+    expect(entry.invalidate).not.toHaveBeenCalled();
+    expect(entry.refresh).toHaveBeenCalledTimes(1);
+    expect(entry.api.getStorageUpdatedAt?.()).toBe('v2');
+
+    // Switch back to real timers before withLockedNotes (which uses 50ms status polling timers)
+    vi.useRealTimers();
+    const receipt = await host.withLockedNotes(['source'], () => host.invoke('write'));
+    expect(receipt).toBe('receipt');
+  } finally {
+    cleanups.splice(0).forEach(cleanup => cleanup());
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+});
+
+it('preserves dirty local draft without refreshing when re-registering an expired participant', async () => {
+  vi.useFakeTimers();
+  try {
+    const baseImpl = ipc.call.getMockImplementation()!;
+    ipc.call.mockImplementation(async (command: string, args: any) => {
+      if (command === 'notes_editor_heartbeat') {
+        if (!participants.has(args.participantId)) {
+          throw new Error('CONFLICT(notes.participant_expired): participant expired');
+        }
+        return { participant_id: args.participantId, active_lease: lease, expires_at: Date.now() / 1000 + 45 };
+      }
+      if (command === 'notes_get') {
+        return { id: args.id, updated_at: 'v2' };
+      }
+      return baseImpl(command, args);
+    });
+
+    const host = new NoteHostCoordinator();
+    const { entry } = mount(host, 'dirty-pane', 'source', 'local unsaved work', 'v1');
+    await vi.advanceTimersByTimeAsync(0);
+    participants.delete('p0');
+
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(entry.invalidate).not.toHaveBeenCalled();
+    expect(entry.refresh).not.toHaveBeenCalled();
+  } finally {
+    cleanups.splice(0).forEach(cleanup => cleanup());
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+});

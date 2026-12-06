@@ -12,14 +12,16 @@ import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { registerContentDirtyChecker, type ContentSaveState } from '@/features/workbench/apps/content/contentDirtyRegistry';
 import { mergeExpandedMarkdown } from '../markdownWindow';
-import { assertNoteContentSize, fullDocumentRecoveryStore, type FullDocumentApi, type RetainedNoteDraft } from '../fullDocument';
+import { assertNoteContentSize, fullDocumentRecoveryStore, MAX_NOTE_CONTENT_BYTES, type FullDocumentApi, type RetainedNoteDraft } from '../fullDocument';
 import { noteHostCoordinator } from '../noteHostCoordinator';
 import { saveReviewAs } from '../noteReviewHost';
 import { deleteNoteDraft, loadNoteDrafts, newDurableDraft, persistNoteDraft, type DurableNoteDraft } from '../noteDraftPersistence';
 import { refreshWikilinkNotesCache } from '../wikilinkNotesCache';
 import { syncInlineCardsForNote } from '../inlineCards/inlineCardSyncService';
 
+export { MAX_NOTE_CONTENT_BYTES };
 export const AUTO_SAVE_DEBOUNCE_MS = 1500;
+export const DRAFT_PERSIST_DEBOUNCE_MS = 400;
 export const INLINE_CARD_SYNC_DEBOUNCE_MS = 1200;
 export const SAVING_INDICATOR_DELAY_MS = 400;
 
@@ -101,6 +103,7 @@ export function useNoteSaveEngine({
   onExternalContentSyncRef.current = onExternalContentSync;
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const savingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const contentChangedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inlineCardSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -146,6 +149,7 @@ export function useNoteSaveEngine({
 
   const recoveryDraftsRef = useRef(fullDocumentRecoveryStore(acrWindowId));
   recoveryDraftsRef.current = fullDocumentRecoveryStore(acrWindowId);
+  const debounceDraftByNoteRef = useRef<Map<string, DurableNoteDraft>>(new Map());
   const [recoveryDraft, setRecoveryDraft] = useState<(RetainedNoteDraft & { noteId: string }) | null>(null);
   const [recoveredDrafts, setRecoveredDrafts] = useState<DurableNoteDraft[]>([]);
   const [draftPersistenceError, setDraftPersistenceError] = useState<string | null>(null);
@@ -159,6 +163,7 @@ export function useNoteSaveEngine({
 
   const cancelDebounce = useCallback(() => {
     if (saveTimerRef.current) { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
+    if (draftPersistTimerRef.current) { clearTimeout(draftPersistTimerRef.current); draftPersistTimerRef.current = null; }
     if (inlineCardSyncTimerRef.current) { clearTimeout(inlineCardSyncTimerRef.current); inlineCardSyncTimerRef.current = null; }
   }, []);
 
@@ -237,12 +242,20 @@ export function useNoteSaveEngine({
       await saveTarget(content);
 
       oversizeNotifiedRef.current.delete(targetNoteId);
+      const pendingDebounceDraft = debounceDraftByNoteRef.current.get(targetNoteId);
+      if (pendingDebounceDraft) {
+        debounceDraftByNoteRef.current.delete(targetNoteId);
+        void deleteNoteDraft(targetNoteId, pendingDebounceDraft).catch(() => {});
+      }
       const retained = recoveryDraftsRef.current.get(targetNoteId) as DurableNoteDraft | undefined;
       if (retained?.markdown === (fullContent ?? content)) {
         if (retained.persistenceId) {
           void deleteNoteDraft(targetNoteId, retained).catch((error) => {
             if (!isUnmountedRef.current) setDraftPersistenceError(String(error));
           });
+          if (!isUnmountedRef.current) {
+            setRecoveredDrafts((drafts) => drafts.filter((item) => item.persistenceId !== retained.persistenceId));
+          }
         }
         recoveryDraftsRef.current.delete(targetNoteId);
         if (!isUnmountedRef.current && currentRenderedNoteRef.current === targetNoteId) setRecoveryDraft(null);
@@ -294,14 +307,14 @@ export function useNoteSaveEngine({
             retainFailedDraft(payload.noteId, payload.fullContent ?? payload.content, error);
             const flagged = error as Error & { isNoteConflict?: boolean; isNonRetryable?: boolean };
             if (flagged?.isNoteConflict || flagged?.isNonRetryable) {
-              console.warn('[NotesCrepeEditor] ⚠️ 保存已放弃（冲突或不可重试）:', error);
+              console.warn('[NotesCrepeEditor] [WARN] 保存已放弃（冲突或不可重试）:', error);
               saveRetryCountRef.current = 0;
               if (!isUnmountedRef.current && payload.noteId === noteIdRef.current) {
                 setSaveError(flagged?.isNoteConflict ? 'conflict' : 'failed');
               }
               terminalErrorsByNote.set(payload.noteId, error);
             } else {
-              console.error('[NotesCrepeEditor] ❌ 自动保存失败', error);
+              console.error('[NotesCrepeEditor] [ERROR] 自动保存失败', error);
               const MAX_RETRIES = 5;
               if (saveRetryCountRef.current < MAX_RETRIES) {
                 pendingSaveQueueRef.current.unshift(payload);
@@ -309,7 +322,7 @@ export function useNoteSaveEngine({
                 const backoffMs = Math.min(1000 * Math.pow(2, saveRetryCountRef.current - 1), 16000);
                 await new Promise<void>((resolve) => setTimeout(resolve, backoffMs));
               } else {
-                console.error('[NotesCrepeEditor] ❌ 自动保存达到最大重试次数，放弃重试');
+                console.error('[NotesCrepeEditor] [ERROR] 自动保存达到最大重试次数，放弃重试');
                 saveRetryCountRef.current = 0;
                 if (!isUnmountedRef.current && payload.noteId === noteIdRef.current) setSaveError('failed');
                 showGlobalNotification('error', t('notes:actions.auto_save_failed'));
@@ -620,6 +633,33 @@ export function useNoteSaveEngine({
       }
       cancelDebounce();
       saveTimerRef.current = setTimeout(() => { queueSave(markdown, noteId).catch(() => {}); }, AUTO_SAVE_DEBOUNCE_MS);
+      if (noteId && markdown !== (lastSavedMapRef.current.get(noteId) ?? '')) {
+        const draftNoteId = noteId;
+        draftPersistTimerRef.current = setTimeout(() => {
+          draftPersistTimerRef.current = null;
+          if (
+            isUnmountedRef.current ||
+            deletedNotesRef.current.has(draftNoteId) ||
+            inFlightSaveRef.current !== null
+          ) {
+            return;
+          }
+          const latestDraft = draftByNoteRef.current.get(draftNoteId);
+          const savedSnapshot = lastSavedMapRef.current.get(draftNoteId) ?? '';
+          if (typeof latestDraft !== 'string' || latestDraft === savedSnapshot) return;
+          const existing = debounceDraftByNoteRef.current.get(draftNoteId);
+          if (existing?.markdown === latestDraft && existing.persistenceRevision !== undefined) return;
+          const entry = newDurableDraft(
+            latestDraft,
+            t('notes:draftPersistence.unsaved_crash_recovery', { defaultValue: '检测到上次编辑尚未完成自动保存的草稿。' }),
+            savedSnapshot,
+            acrWindowId ?? hostInstanceId,
+            existing,
+          );
+          debounceDraftByNoteRef.current.set(draftNoteId, entry);
+          void persistNoteDraft(draftNoteId, entry).catch(() => {});
+        }, DRAFT_PERSIST_DEBOUNCE_MS);
+      }
       if (isComposingRef.current) return;
 
       if (contentChangedTimerRef.current) clearTimeout(contentChangedTimerRef.current);
@@ -640,7 +680,7 @@ export function useNoteSaveEngine({
         }, INLINE_CARD_SYNC_DEBOUNCE_MS);
       }
     },
-    [noteId, queueSave, effectiveReadOnly, isPureReserialization, flushInlineCardSync, cancelDebounce, programmaticUpdateRef, lifecycleApiRef, currentRenderedNoteRef, onCharCountChange, sourceModeRef],
+    [noteId, queueSave, effectiveReadOnly, isPureReserialization, flushInlineCardSync, cancelDebounce, programmaticUpdateRef, lifecycleApiRef, currentRenderedNoteRef, onCharCountChange, sourceModeRef, t, acrWindowId, hostInstanceId],
   );
 
   // C1：事务级同步通知（无需等待 250ms onChange）
@@ -882,6 +922,38 @@ export function useNoteSaveEngine({
     }
   }, [recoveryDraft, t]);
 
+  const cleanupResolvedRecoveryDraft = useCallback(
+    async (targetNoteId: string, targetDraft: RetainedNoteDraft) => {
+      const durable = targetDraft as Partial<DurableNoteDraft>;
+      if (durable.persistenceId) {
+        if (durable.persistenceRevision !== undefined) {
+          try {
+            await deleteNoteDraft(targetNoteId, durable as DurableNoteDraft);
+          } catch (deleteError) {
+            if (!isUnmountedRef.current) setDraftPersistenceError(String(deleteError));
+          }
+        } else {
+          await deleteNoteDraft(targetNoteId, durable as DurableNoteDraft).catch(() => {});
+        }
+        if (!isUnmountedRef.current) {
+          setRecoveredDrafts((drafts) => drafts.filter((item) => item.persistenceId !== durable.persistenceId));
+        }
+      }
+      const retained = recoveryDraftsRef.current.get(targetNoteId) as Partial<DurableNoteDraft> | undefined;
+      if (!retained || !durable.persistenceId || retained.persistenceId === durable.persistenceId) {
+        recoveryDraftsRef.current.delete(targetNoteId);
+      }
+      const pendingDebounce = debounceDraftByNoteRef.current.get(targetNoteId);
+      if (pendingDebounce && durable.persistenceId && pendingDebounce.persistenceId === durable.persistenceId) {
+        debounceDraftByNoteRef.current.delete(targetNoteId);
+      }
+      if (!isUnmountedRef.current) {
+        setRecoveryDraft(null);
+      }
+    },
+    [],
+  );
+
   const restoreRecoveryDraft = useCallback(async (previous = false) => {
     if (!recoveryDraft || !editorApi || effectiveReadOnly) return;
     const markdown = previous ? recoveryDraft.previousMarkdown : recoveryDraft.markdown;
@@ -894,13 +966,17 @@ export function useNoteSaveEngine({
       const syncedMarkdown = restored?.markdown ?? markdown;
       contentRef.current = syncedMarkdown;
       draftByNoteRef.current.set(baseline.noteId, syncedMarkdown);
+      lastSavedMapRef.current.set(baseline.noteId, syncedMarkdown);
       onExternalContentSyncRef.current?.(syncedMarkdown);
-      recoveryDraftsRef.current.delete(baseline.noteId);
-      setRecoveryDraft(null);
+      if (!isUnmountedRef.current && baseline.noteId === noteIdRef.current) {
+        setSaveError(null);
+        setIsDirty(false);
+      }
+      await cleanupResolvedRecoveryDraft(baseline.noteId, recoveryDraft);
     } catch (error) {
       showGlobalNotification('error', error instanceof Error ? error.message : String(error));
     }
-  }, [recoveryDraft, editorApi, effectiveReadOnly]);
+  }, [recoveryDraft, editorApi, effectiveReadOnly, cleanupResolvedRecoveryDraft]);
 
   const discardRecoveryDraft = useCallback(async () => {
     if (!recoveryDraft) return;
@@ -925,10 +1001,11 @@ export function useNoteSaveEngine({
         undefined,
         noteHostCoordinator.getLeaseAuth(draft.noteId),
       );
+      await cleanupResolvedRecoveryDraft(draft.noteId, draft);
       await refreshWikilinkNotesCache();
       showGlobalNotification('success', t('notes:host.draft_saved_as_note', '草稿已另存为笔记。'));
     } catch (error) { showGlobalNotification('error', String(error)); }
-  }, [recoveryDraft, hostInstanceId, initialTitle, t]);
+  }, [recoveryDraft, hostInstanceId, initialTitle, t, cleanupResolvedRecoveryDraft]);
 
   const retryDraftPersistence = useCallback(() => {
     const draft = noteId ? (recoveryDraftsRef.current.get(noteId) as DurableNoteDraft | undefined) : undefined;
@@ -944,6 +1021,11 @@ export function useNoteSaveEngine({
     if (!resolvedNoteId) return;
     deletedNotesRef.current.add(resolvedNoteId);
     cancelDebounce();
+    const pendingDebounce = debounceDraftByNoteRef.current.get(resolvedNoteId);
+    if (pendingDebounce) {
+      debounceDraftByNoteRef.current.delete(resolvedNoteId);
+      void deleteNoteDraft(resolvedNoteId, pendingDebounce).catch(() => {});
+    }
     pendingSaveQueueRef.current = pendingSaveQueueRef.current.filter((item) => item.noteId !== resolvedNoteId);
     if (resolvedNoteId === noteIdRef.current) {
       unsavedDocChangeRef.current = false;

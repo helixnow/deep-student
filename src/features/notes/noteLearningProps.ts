@@ -61,6 +61,15 @@ export function localCalendarDate(date = new Date()): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
+export const COURSE_BASE_REVIEW_INTERVALS = [1, 3, 7, 30] as const;
+export type CourseBaseReviewInterval = typeof COURSE_BASE_REVIEW_INTERVALS[number];
+
+/** Advance or offset a local calendar date by N days without UTC drift. */
+export function addLocalCalendarDays(baseDate: Date, days: number): string {
+  const next = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() + days);
+  return localCalendarDate(next);
+}
+
 export function isCalendarDate(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const [year, month, day] = value.split('-').map(Number);
@@ -151,4 +160,105 @@ export function selectLearningViewNotes<T extends LearningViewNote>(
     if (view === 'review') return left.reviewDate!.localeCompare(right.reviewDate!) || a.name.localeCompare(b.name);
     return a.name.localeCompare(b.name);
   });
+}
+
+export type InferredNotePropKind = 'empty' | 'boolean' | 'number' | 'date' | 'string';
+
+export type InferredNotePropValue =
+  | { kind: 'empty'; raw: string }
+  | { kind: 'boolean'; value: boolean; raw: string }
+  | { kind: 'number'; value: number; raw: string }
+  | { kind: 'date'; value: string; raw: string }
+  | { kind: 'string'; value: string; raw: string };
+
+const CANONICAL_NUMBER_PATTERN = /^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+const LEARNING_KEY_LOWER_SET = new Set<string>(
+  Object.values(LEARNING_PROP_KEYS).map((key) => key.toLowerCase()),
+);
+
+/** Infer typed scalar semantics from loose metadata.props values for sorting and filtering. */
+export function inferNotePropValue(raw: unknown): InferredNotePropValue {
+  if (raw == null) return { kind: 'empty', raw: '' };
+  if (typeof raw === 'boolean') return { kind: 'boolean', value: raw, raw: String(raw) };
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw)
+      ? { kind: 'number', value: raw, raw: String(raw) }
+      : { kind: 'empty', raw: '' };
+  }
+  if (typeof raw !== 'string') {
+    const text = String(raw).trim();
+    return text ? { kind: 'string', value: text, raw: text } : { kind: 'empty', raw: '' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: 'empty', raw: '' };
+  const lower = trimmed.toLowerCase();
+  if (lower === 'true' || lower === 'false') {
+    return { kind: 'boolean', value: lower === 'true', raw: trimmed };
+  }
+  if (isCalendarDate(trimmed)) {
+    return { kind: 'date', value: trimmed, raw: trimmed };
+  }
+  if (CANONICAL_NUMBER_PATTERN.test(trimmed)) {
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed)) {
+      return { kind: 'number', value: parsed, raw: trimmed };
+    }
+  }
+  return { kind: 'string', value: trimmed, raw: trimmed };
+}
+
+const INFERRED_KIND_ORDER: Record<Exclude<InferredNotePropKind, 'empty'>, number> = {
+  boolean: 0,
+  number: 1,
+  date: 2,
+  string: 3,
+};
+
+/**
+ * Compare two custom property values with type-aware semantics.
+ * Empty values always sort after populated values regardless of sort direction when `emptyLast` is true.
+ */
+export function compareInferredNotePropValues(
+  left: unknown,
+  right: unknown,
+  options: { direction?: 'asc' | 'desc'; locale?: string; emptyLast?: boolean } = {},
+): number {
+  const { direction = 'asc', locale, emptyLast = true } = options;
+  const a = inferNotePropValue(left);
+  const b = inferNotePropValue(right);
+  if (a.kind === 'empty' && b.kind === 'empty') return 0;
+  if (a.kind === 'empty') return emptyLast ? 1 : direction === 'asc' ? 1 : -1;
+  if (b.kind === 'empty') return emptyLast ? -1 : direction === 'asc' ? -1 : 1;
+
+  let base = 0;
+  if (a.kind === b.kind) {
+    if (a.kind === 'boolean' && b.kind === 'boolean') {
+      base = Number(a.value) - Number(b.value);
+    } else if (a.kind === 'number' && b.kind === 'number') {
+      base = a.value - b.value;
+    } else if (a.kind === 'date' && b.kind === 'date') {
+      base = a.value.localeCompare(b.value);
+    } else {
+      base = a.raw.localeCompare(b.raw, locale, { numeric: true, sensitivity: 'base' });
+    }
+  } else {
+    base = INFERRED_KIND_ORDER[a.kind] - INFERRED_KIND_ORDER[b.kind];
+  }
+  return direction === 'asc' ? base : -base;
+}
+
+/** Extract user-defined custom properties, hiding `_` internal keys and built-in learning fields. */
+export function extractUserCustomProps(props: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, raw] of Object.entries(props)) {
+    const trimmedKey = key.trim();
+    if (!trimmedKey || trimmedKey.startsWith('_')) continue;
+    if (LEARNING_KEY_LOWER_SET.has(trimmedKey.toLowerCase())) continue;
+    if (raw == null) continue;
+    const text = String(raw);
+    if (text.trim().length > 0) {
+      out[trimmedKey] = text;
+    }
+  }
+  return out;
 }

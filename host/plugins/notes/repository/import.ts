@@ -6,7 +6,7 @@ import { noteRepository } from './notes.ts';
 import { noteToDstuNode } from '../src/dstu-node.ts';
 import {
   decodeMarkdownBytes, deriveMarkdownNoteTitle, extractFirstHeading, isGenericNoteTitle,
-  splitLeadingHeading,
+  parseMarkdownFrontmatter, splitLeadingHeading,
 } from '../src/import-markdown.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import { notesLocalRuntime } from '../src/local-runtime.ts';
@@ -27,7 +27,7 @@ function importTimestamp(): string {
     + `${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
 }
 
-/** cmd/notes.rs:177-222 import_markdown_note_from_local_path. */
+/** cmd/notes.rs:177-222 import_markdown_note_from_local_path (+ lossless YAML frontmatter). */
 export function importMarkdownNote(
   conn: SqlExecutor,
   filePath: string,
@@ -47,22 +47,39 @@ export function importMarkdownNote(
     throw new NoteFileSystemError(`读取 Markdown 文件失败: ${message(error)}`);
   }
 
-  let body = content;
-  let leadingTitle: string | null = null;
-  const split = splitLeadingHeading(content);
-  if (split !== null) {
-    leadingTitle = split[0];
-    body = split[1];
+  const parsedFm = parseMarkdownFrontmatter(content);
+  let body = parsedFm.body;
+  let effectiveTitle: string;
+
+  if (parsedFm.title !== null && rustTrim(parsedFm.title).length > 0) {
+    effectiveTitle = rustTrim(parsedFm.title);
+    const split = splitLeadingHeading(body);
+    if (split !== null && split[0] === effectiveTitle) {
+      body = split[1];
+    }
+  } else {
+    let leadingTitle: string | null = null;
+    const split = splitLeadingHeading(body);
+    if (split !== null) {
+      leadingTitle = split[0];
+      body = split[1];
+    }
+    const cleanedHint = deriveMarkdownNoteTitle(titleHint);
+    const resolvedHint = isGenericNoteTitle(titleHint) ? titleHint : cleanedHint;
+    effectiveTitle = leadingTitle !== null
+      ? leadingTitle
+      : isGenericNoteTitle(resolvedHint)
+        ? extractFirstHeading(body) ?? `导入笔记_${importTimestamp()}`
+        : resolvedHint;
   }
 
-  const effectiveTitle = leadingTitle !== null
-    ? leadingTitle
-    : isGenericNoteTitle(titleHint)
-      ? extractFirstHeading(body) ?? `导入笔记_${importTimestamp()}`
-      : titleHint;
-
+  const hasProps = Object.keys(parsedFm.props).length > 0;
   const note = noteRepository.createNoteInFolder({
-    title: effectiveTitle, content: body, tags: [],
+    title: effectiveTitle,
+    content: body,
+    tags: parsedFm.tags,
+    ...(hasProps ? { props: parsedFm.props } : {}),
+    ...(parsedFm.isFavorite === true ? { isFavorite: true } : {}),
   }, folderId, conn);
   return noteToDstuNode(note);
 }

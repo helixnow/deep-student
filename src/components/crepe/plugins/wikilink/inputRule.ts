@@ -13,7 +13,6 @@ import { isInCodeContext } from './codeContext';
 import {
   AUTOMD_PLACEHOLDER_PATTERN,
   parseWikiLinkInner,
-  wikiLinkGlobalPattern,
 } from './format';
 import { WIKILINK_NODE_NAME, wikilinkSchema } from './schema';
 
@@ -32,8 +31,17 @@ export interface PromotePlainTextWikilinksOptions {
   addToHistory?: boolean;
 }
 
+function normalizeFullwidthInner(inner: string): string {
+  return inner.replace(/｜/g, '|').replace(/＃/g, '#');
+}
+
+function wikilinkAndFullwidthGlobalPattern(): RegExp {
+  return /\[\[([^[\]\r\n]+?)\]\]|【【([^【】\r\n]+?)】】/g;
+}
+
 /**
- * 扫描文档中的纯文本节点，将代码上下文与 automd 占位符之外的 `[[target]]` / `[[target|label]]`
+ * 扫描文档中的纯文本节点，将代码上下文与 automd 占位符之外的
+ * `[[target]]` / `[[target|label]]` 及中文全角 `【【target】】`
  * 提升为 `wikilink` atom 节点。无匹配时返回 `null`。
  */
 export function promotePlainTextWikilinks(
@@ -52,14 +60,14 @@ export function promotePlainTextWikilinks(
     if (!node.isText || !node.text) return true;
     if (parent?.type.spec.code) return true;
     if (node.marks.some((mark) => INLINE_CODE_MARK_NAMES.has(mark.type.name))) return true;
-    if (!node.text.includes('[[')) return true;
+    if (!node.text.includes('[[') && !node.text.includes('【【')) return true;
 
-    const pattern = wikiLinkGlobalPattern();
+    const pattern = wikilinkAndFullwidthGlobalPattern();
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(node.text))) {
-      const inner = match[1] ?? '';
-      if (AUTOMD_PLACEHOLDER_PATTERN.test(inner)) continue;
-      const parsed = parseWikiLinkInner(inner);
+      const rawInner = match[1] ?? (match[2] !== undefined ? normalizeFullwidthInner(match[2]) : '');
+      if (AUTOMD_PLACEHOLDER_PATTERN.test(rawInner)) continue;
+      const parsed = parseWikiLinkInner(rawInner);
       if (!parsed) continue;
 
       const from = pos + match.index;
@@ -103,15 +111,15 @@ export function promotePlainTextWikilinks(
 }
 
 /**
- * 在文本末尾匹配完整 `[[...]]`（含可选别名）并替换为 atom。
- * 与补全浮层互补：粘贴或快速敲完闭合括号时也能成链。
+ * 在文本末尾匹配完整 `[[...]]` 或全角 `【【...】】`（含可选别名）并替换为标准 wikilink atom。
+ * 与补全浮层互补：粘贴、中文输入法连续输入或快速敲完闭合括号时也能自动成链。
  * 代码块 / 行内 code 内不生效（与解析层跳过规则对齐）。
  */
 export const wikilinkInputRule = $inputRule(
   (ctx) =>
-    new InputRule(/\[\[([^[\]\r\n]+?)\]\]$/, (state, match, start, end) => {
+    new InputRule(/(?:\[\[([^[\]\r\n]+?)\]\]|【【([^【】\r\n]+?)】】)$/, (state, match, start, end) => {
       if (isInCodeContext(state, start)) return null;
-      const inner = match[1] ?? '';
+      const inner = match[1] ?? (match[2] !== undefined ? normalizeFullwidthInner(match[2]) : '');
       if (AUTOMD_PLACEHOLDER_PATTERN.test(inner)) return null;
       const parsed = parseWikiLinkInner(inner);
       if (!parsed) return null;

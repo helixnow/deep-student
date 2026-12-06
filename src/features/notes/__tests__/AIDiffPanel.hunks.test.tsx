@@ -5,6 +5,8 @@ import i18next from 'i18next';
 import type { FullDocumentApi } from '../fullDocument';
 import { aiReviewSessionKey, storeAIReviewSession } from '../aiReviewModel';
 import { getNoteAIEditControl } from '../aiEditControlRegistry';
+import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
+import { NotesReviewCheckinBanner } from '../components/NotesReviewCheckinBanner';
 import { useAIReview } from '../aiReview';
 import { computeDiffLines, type AIEditState } from '../hooks/useAIEditState';
 import type { AIEditCheckpoint } from '../hooks/useCanvasAIEditHandler';
@@ -413,5 +415,179 @@ describe('AIDiffPanel Hunk-level review & tweak flow (C4 §3.2.4)', () => {
       await hook.result.current.rollbackLatestCheckpoint();
     });
     expect(docState.markdown).toBe('Intro\nOld A\nBridge\nOld B');
+  });
+
+  it('persists per-hunk decisions across Escape suspend/remount and avoids mounting OfficialDiffReview in hunks mode', async () => {
+    const docState = {
+      markdown: [
+        '## 第一节',
+        '原句一',
+        '锚点行 A',
+        '锚点行 B',
+        '原句二',
+      ].join('\n'),
+      revision: 1,
+    };
+    const snapshot = () => ({ markdown: docState.markdown, revision: docState.revision, noteId: 'note_01' });
+    const api = {
+      getFullDocument: snapshot,
+      getFullMarkdown: () => docState.markdown,
+      isReadonly: () => false,
+      flushPendingSave: vi.fn(async () => {}),
+      replaceFullDocument: vi.fn(async (next: string) => {
+        docState.markdown = next;
+        docState.revision += 1;
+        return snapshot();
+      }),
+    } as unknown as FullDocumentApi;
+
+    let controller!: ReturnType<typeof useAIReview>;
+    function HostSurface() {
+      controller = useAIReview({ noteId: 'note_01', editorApi: api, noteTitle: '物理力学讲义' });
+      if (!controller.aiEditState.isActive || controller.session?.collapsed) return null;
+      return (
+        <AIDiffPanel
+          {...controller.officialReviewProps}
+          {...controller.scopeProps}
+          state={controller.aiEditState}
+          review={controller.session}
+          noteTitle="物理力学讲义"
+          onAccept={() => { void controller.handleAccept(); }}
+          onReject={() => { void controller.handleReject(); }}
+          onSuspend={() => controller.setCollapsed(true)}
+          onCopy={() => { void controller.copyCandidate(); }}
+          onDecideGroup={controller.decideGroup}
+        />
+      );
+    }
+
+    const view = render(<HostSurface />);
+    await act(async () => {
+      await controller.submitReview({
+        requestId: 'req_persist_hunks',
+        noteId: 'note_01',
+        operation: 'set',
+        content: [
+          '## 第一节',
+          '候选一',
+          '锚点行 A',
+          '锚点行 B',
+          '候选二',
+        ].join('\n'),
+      });
+    });
+
+    // Lazy OfficialDiffReview guarantee: zero hidden Milkdown diff editors mounted in hunks mode
+    expect(view.container.querySelector('.notes-official-diff')).toBeNull();
+    expect(screen.getByTestId('ai-diff-target-note').textContent).toBe('物理力学讲义');
+    expect(screen.getByTestId('ai-diff-hunk-counter').textContent).toBe('0 / 2');
+
+    // Reject hunk 0, tweak hunk 1
+    fireEvent.click(within(screen.getByTestId('ai-diff-hunk-card-0')).getByRole('button', { name: '拒绝' }));
+    fireEvent.click(within(screen.getByTestId('ai-diff-hunk-card-1')).getByRole('button', { name: '微调' }));
+    fireEvent.change(screen.getByRole('textbox', { name: /微调变更块 2/ }), {
+      target: { value: '微调后的第二段' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '确认微调' }));
+    expect(screen.getByTestId('ai-diff-hunk-counter').textContent).toBe('2 / 2');
+
+    // Collapse via Escape (unmounts AIDiffPanel) -> reopen -> decisions & tweakedText remain 100% intact
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(controller.session?.collapsed).toBe(true);
+    expect(screen.queryByTestId('ai-diff-hunk-counter')).toBeNull();
+
+    act(() => {
+      controller.setCollapsed(false);
+    });
+    expect(screen.getByTestId('ai-diff-hunk-counter').textContent).toBe('2 / 2');
+    expect(within(screen.getByTestId('ai-diff-hunk-card-1')).getByText('微调后的第二段')).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '全部采纳' }));
+    });
+    expect(docState.markdown).toBe(
+      ['## 第一节', '原句一', '锚点行 A', '锚点行 B', '微调后的第二段'].join('\n'),
+    );
+  });
+
+  it('supports keyboard hunk navigation ([ / ]), Alt+Enter quick-accept-and-advance, and Android back suspend', () => {
+    const state = makeMultiHunkState();
+    const onSuspend = vi.fn();
+    const onApplyComposedContent = vi.fn();
+    render(
+      <AIDiffPanel
+        state={state}
+        onAccept={vi.fn()}
+        onReject={vi.fn()}
+        onSuspend={onSuspend}
+        onApplyComposedContent={onApplyComposedContent}
+      />,
+    );
+
+    expect(screen.getByTestId('ai-diff-hunk-card-0').getAttribute('data-active')).toBe('true');
+
+    // ] jumps to hunk 1
+    fireEvent.keyDown(window, { key: ']' });
+    expect(screen.getByTestId('ai-diff-hunk-card-1').getAttribute('data-active')).toBe('true');
+
+    // Alt+Enter accepts hunk 1 and advances active focus to next pending hunk (hunk 2)
+    fireEvent.keyDown(window, { key: 'Enter', altKey: true });
+    expect(screen.getByTestId('ai-diff-hunk-counter').textContent).toBe('1 / 3');
+    expect(screen.getByTestId('ai-diff-hunk-card-2').getAttribute('data-active')).toBe('true');
+
+    // [ jumps back to hunk 1
+    fireEvent.keyDown(window, { key: '[' });
+    expect(screen.getByTestId('ai-diff-hunk-card-1').getAttribute('data-active')).toBe('true');
+
+    // Mobile Android back handler collapses the review panel
+    expect(handleAndroidBack()).toBe(true);
+    expect(onSuspend).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps NotesReviewCheckinBanner visible in user readingMode while hiding under external readOnly lock', async () => {
+    const onCheckin = vi.fn(async () => '2099-01-01');
+    const dstuMod = await import('@/dstu');
+    const spy = vi.spyOn(dstuMod.dstu, 'get').mockResolvedValue({
+      ok: true,
+      value: {
+        id: 'note_due_1',
+        metadata: { props: { study_review_date: '2020-01-01' } },
+      } as any,
+    });
+
+    try {
+      const { rerender } = render(
+        <NotesReviewCheckinBanner
+          noteId="note_due_1"
+          effectiveReadOnly={true}
+          readOnly={false}
+          readingMode={true}
+          focusMode={false}
+          onCheckin={onCheckin}
+        />,
+      );
+
+      const bar = await screen.findByTestId('notes-review-checkin-bar');
+      expect(bar).toBeTruthy();
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('notes-review-checkin-3d'));
+      });
+      expect(onCheckin).toHaveBeenCalledWith(3);
+
+      // External hard readOnly lock suppresses checkin banner
+      rerender(
+        <NotesReviewCheckinBanner
+          noteId="note_due_1"
+          effectiveReadOnly={true}
+          readOnly={true}
+          readingMode={false}
+          focusMode={false}
+        />,
+      );
+      expect(screen.queryByTestId('notes-review-checkin-bar')).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

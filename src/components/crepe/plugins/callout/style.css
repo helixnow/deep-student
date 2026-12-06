@@ -1,3 +1,5 @@
+/* stylelint-disable selector-class-pattern */
+
 /* 简洁-style callout blocks — colors use global design tokens.
  *
  * 与 toggle（.milkdown-toggle）同族：块级容器圆角 --notes-radius-control、
@@ -13,14 +15,14 @@
   padding: 0.8em 0.95em;
   border-radius: 10px;
   border: 0;
-  background: var(--notes-surface-subtle, hsl(var(--muted) / 0.45));
+  background: var(--notes-surface-subtle, hsl(var(--muted) / 45%));
   transition:
     box-shadow 150ms var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1)),
     gap 200ms var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .crepe-callout:hover {
-  box-shadow: inset 0 0 0 1px hsl(var(--foreground) / 0.06);
+  box-shadow: inset 0 0 0 1px hsl(var(--foreground) / 6%);
 }
 
 .crepe-callout__header {
@@ -49,7 +51,7 @@
 }
 
 .crepe-callout__icon:hover {
-  background: hsl(var(--foreground) / 0.06);
+  background: hsl(var(--foreground) / 6%);
 }
 
 .crepe-callout__icon:disabled,
@@ -63,7 +65,7 @@
 }
 
 .crepe-callout__icon[aria-expanded='true'] {
-  background: hsl(var(--foreground) / 0.08);
+  background: hsl(var(--foreground) / 8%);
 }
 
 .crepe-callout__icon:focus-visible {
@@ -95,13 +97,13 @@
 }
 
 .crepe-callout__title--editable:hover {
-  background: hsl(var(--foreground) / 0.05);
+  background: hsl(var(--foreground) / 5%);
 }
 
 .crepe-callout__title--editable:focus-visible {
   outline: 2px solid hsl(var(--ring));
   outline-offset: 1px;
-  background: hsl(var(--foreground) / 0.05);
+  background: hsl(var(--foreground) / 5%);
 }
 
 .crepe-callout__title--editing {
@@ -138,7 +140,7 @@
 }
 
 .crepe-callout__title-input::placeholder {
-  color: currentColor;
+  color: currentcolor;
   opacity: 0.55;
   font-weight: 500;
 }
@@ -173,7 +175,7 @@
 
 .crepe-callout__fold:hover {
   opacity: 1;
-  background: hsl(var(--foreground) / 0.06);
+  background: hsl(var(--foreground) / 6%);
 }
 
 .crepe-callout__fold:focus-visible {
@@ -252,6 +254,7 @@
 .crepe-callout__content {
   min-width: 0;
   min-height: 0;
+
   /* clip 而非 hidden：防拖选文本时 WebKit reveal-selection 滚动此容器造成内容错位 */
   overflow: clip;
 }
@@ -266,7 +269,7 @@
 
 /* note — neutral / info-muted */
 .crepe-callout--note {
-  background: hsl(var(--info) / 0.07);
+  background: hsl(var(--info) / 7%);
   color: hsl(var(--foreground));
 }
 
@@ -277,7 +280,7 @@
 
 /* tip — success */
 .crepe-callout--tip {
-  background: hsl(var(--success) / 0.07);
+  background: hsl(var(--success) / 7%);
   color: hsl(var(--foreground));
 }
 
@@ -288,7 +291,7 @@
 
 /* warning */
 .crepe-callout--warning {
-  background: hsl(var(--warning) / 0.085);
+  background: hsl(var(--warning) / 8.5%);
   color: hsl(var(--foreground));
 }
 
@@ -299,7 +302,7 @@
 
 /* danger */
 .crepe-callout--danger {
-  background: hsl(var(--danger) / 0.085);
+  background: hsl(var(--danger) / 8.5%);
   color: hsl(var(--foreground));
 }
 
@@ -310,7 +313,7 @@
 
 /* info — primary accent (task example) */
 .crepe-callout--info {
-  background: hsl(var(--primary) / 0.07);
+  background: hsl(var(--primary) / 7%);
   color: hsl(var(--foreground));
 }
 
@@ -343,23 +346,23 @@
 
 /* 暗色：底 tint 加深至 /0.15，避免 /0.08–0.1 在深色底上不可辨 */
 :is(.dark, [data-theme='dark']) .crepe-callout--note {
-  background: hsl(var(--info) / 0.15);
+  background: hsl(var(--info) / 15%);
 }
 
 :is(.dark, [data-theme='dark']) .crepe-callout--tip {
-  background: hsl(var(--success) / 0.15);
+  background: hsl(var(--success) / 15%);
 }
 
 :is(.dark, [data-theme='dark']) .crepe-callout--warning {
-  background: hsl(var(--warning) / 0.15);
+  background: hsl(var(--warning) / 15%);
 }
 
 :is(.dark, [data-theme='dark']) .crepe-callout--danger {
-  background: hsl(var(--danger) / 0.15);
+  background: hsl(var(--danger) / 15%);
 }
 
 :is(.dark, [data-theme='dark']) .crepe-callout--info {
-  background: hsl(var(--primary) / 0.15);
+  background: hsl(var(--primary) / 15%);
 }
 
 :is(.dark, [data-theme='dark']) .crepe-callout--important {
@@ -371,7 +374,7 @@
 }
 
 :is(.dark, [data-theme='dark']) .crepe-callout:hover {
-  box-shadow: inset 0 0 0 1px hsl(var(--foreground) / 0.1);
+  box-shadow: inset 0 0 0 1px hsl(var(--foreground) / 10%);
 }
 
 /* ── 类型选择浮层（Obsidian / Notion 风格） ─────────────────────────── */
@@ -380,6 +383,7 @@
     opacity: 0;
     transform: scale(0.96) translateY(-2px);
   }
+
   to {
     opacity: 1;
     transform: scale(1) translateY(0);
@@ -401,7 +405,7 @@
   border: 1px solid hsl(var(--border));
   background: hsl(var(--popover, var(--card)));
   color: hsl(var(--popover-foreground, var(--foreground)));
-  box-shadow: var(--notes-popover-shadow, 0 8px 24px hsl(var(--shadow-base) / 0.14));
+  box-shadow: var(--notes-popover-shadow, 0 8px 24px hsl(var(--shadow-base) / 14%));
   transform-origin: top left;
   animation: crepe-callout-picker-enter
     var(--notes-popup-enter-duration, 150ms)
@@ -442,7 +446,7 @@
 }
 
 .crepe-callout__picker-item[aria-checked='true'] {
-  background: hsl(var(--accent) / 0.65);
+  background: hsl(var(--accent) / 65%);
   font-weight: 500;
 }
 
@@ -463,27 +467,27 @@
 
 .crepe-callout__picker-icon--note {
   color: hsl(var(--info));
-  background: hsl(var(--info) / 0.12);
+  background: hsl(var(--info) / 12%);
 }
 
 .crepe-callout__picker-icon--tip {
   color: hsl(var(--success));
-  background: hsl(var(--success) / 0.12);
+  background: hsl(var(--success) / 12%);
 }
 
 .crepe-callout__picker-icon--warning {
   color: hsl(var(--warning));
-  background: hsl(var(--warning) / 0.14);
+  background: hsl(var(--warning) / 14%);
 }
 
 .crepe-callout__picker-icon--danger {
   color: hsl(var(--danger));
-  background: hsl(var(--danger) / 0.14);
+  background: hsl(var(--danger) / 14%);
 }
 
 .crepe-callout__picker-icon--info {
   color: hsl(var(--primary));
-  background: hsl(var(--primary) / 0.12);
+  background: hsl(var(--primary) / 12%);
 }
 
 .crepe-callout__picker-icon--important {
@@ -497,23 +501,23 @@
 }
 
 :is(.dark, [data-theme='dark']) .crepe-callout__picker-icon--note {
-  background: hsl(var(--info) / 0.2);
+  background: hsl(var(--info) / 20%);
 }
 
 :is(.dark, [data-theme='dark']) .crepe-callout__picker-icon--tip {
-  background: hsl(var(--success) / 0.2);
+  background: hsl(var(--success) / 20%);
 }
 
 :is(.dark, [data-theme='dark']) .crepe-callout__picker-icon--warning {
-  background: hsl(var(--warning) / 0.2);
+  background: hsl(var(--warning) / 20%);
 }
 
 :is(.dark, [data-theme='dark']) .crepe-callout__picker-icon--danger {
-  background: hsl(var(--danger) / 0.2);
+  background: hsl(var(--danger) / 20%);
 }
 
 :is(.dark, [data-theme='dark']) .crepe-callout__picker-icon--info {
-  background: hsl(var(--primary) / 0.2);
+  background: hsl(var(--primary) / 20%);
 }
 
 :is(.dark, [data-theme='dark']) .crepe-callout__picker-icon--important {

@@ -1,4 +1,9 @@
-import type { FlattenedTreeRow, NotesWorkspaceTreeItem } from './types';
+import type {
+  FlattenedTreeRow,
+  NotesWorkspaceTreeItem,
+  WorkspaceTreeCustomOrder,
+  WorkspaceTreeSortMode,
+} from './types';
 import {
   ATTACHMENT_FOLDER_LABEL_KEY,
   ATTACHMENT_ROOT_DEFAULT_TITLE,
@@ -6,6 +11,8 @@ import {
   isMemoryRootFolder,
   type MemoryRootRef,
 } from '@/features/learning-hub/memoryFolderLabels';
+
+export const TREE_CUSTOM_ORDER_ROOT_KEY = '__root__';
 
 export function isFolderItem(item: NotesWorkspaceTreeItem): boolean {
   return item.kind === 'folder';
@@ -15,6 +22,36 @@ export function toExpandedSet(
   expandedIds: ReadonlySet<string> | readonly string[],
 ): Set<string> {
   return expandedIds instanceof Set ? new Set(expandedIds) : new Set(expandedIds);
+}
+
+/** O(N) build -> O(1) lookup map across the entire tree. */
+export function indexTreeItemsById(
+  items: readonly NotesWorkspaceTreeItem[],
+): Map<string, NotesWorkspaceTreeItem> {
+  const byId = new Map<string, NotesWorkspaceTreeItem>();
+  const walk = (nodes: readonly NotesWorkspaceTreeItem[]) => {
+    for (const node of nodes) {
+      byId.set(node.id, node);
+      if (node.children?.length) walk(node.children);
+    }
+  };
+  walk(items);
+  return byId;
+}
+
+/** Maps each item id to its parent folder id (`null` for top-level items). */
+export function indexParentFolderIds(
+  items: readonly NotesWorkspaceTreeItem[],
+): Map<string, string | null> {
+  const parentById = new Map<string, string | null>();
+  const walk = (nodes: readonly NotesWorkspaceTreeItem[], parentId: string | null) => {
+    for (const node of nodes) {
+      parentById.set(node.id, parentId);
+      if (node.children?.length) walk(node.children, node.id);
+    }
+  };
+  walk(items, null);
+  return parentById;
 }
 
 /** Depth-first visible rows given expanded folder ids. */
@@ -77,19 +114,10 @@ export function collectFolderEntries(
 export function collectDescendantIds(
   items: readonly NotesWorkspaceTreeItem[],
   folderId: string,
+  itemsById?: ReadonlyMap<string, NotesWorkspaceTreeItem>,
 ): Set<string> {
   const result = new Set<string>();
-  const find = (nodes: readonly NotesWorkspaceTreeItem[]): NotesWorkspaceTreeItem | null => {
-    for (const node of nodes) {
-      if (node.id === folderId) return node;
-      if (node.children?.length) {
-        const hit = find(node.children);
-        if (hit) return hit;
-      }
-    }
-    return null;
-  };
-  const root = find(items);
+  const root = itemsById ? itemsById.get(folderId) ?? null : findItemById(items, folderId);
   if (!root?.children?.length) return result;
   const walk = (nodes: readonly NotesWorkspaceTreeItem[]) => {
     for (const node of nodes) {
@@ -145,11 +173,13 @@ export interface WorkspaceTreeFolderSource {
   id?: string;
   name: string;
   path: string;
+  updatedAt?: number;
   folders: Map<string, WorkspaceTreeFolderSource> | Iterable<[string, WorkspaceTreeFolderSource]>;
   resources: ReadonlyArray<{
     id: string;
     name: string;
     type: string;
+    updatedAt?: number;
     /** DstuNode top-level / list filter shape (preferred). */
     isFavorite?: boolean;
     /** Legacy snake_case alias. */
@@ -185,9 +215,99 @@ function mapResources(
       name: resource.name,
       kind: resource.type as 'note' | 'mindmap',
       favorite: resolveResourceFavorite(resource),
+      ...(typeof resource.updatedAt === 'number' ? { updatedAt: resource.updatedAt } : {}),
       canRename: true,
       canMove: true,
     } satisfies NotesWorkspaceTreeItem));
+}
+
+function compareByDefaultTreeOrder(a: NotesWorkspaceTreeItem, b: NotesWorkspaceTreeItem): number {
+  const aFolder = isFolderItem(a);
+  const bFolder = isFolderItem(b);
+  if (aFolder !== bFolder) return aFolder ? -1 : 1;
+  return a.name.localeCompare(b.name) || (a.path ?? a.id).localeCompare(b.path ?? b.id);
+}
+
+/**
+ * Recursively sort `NotesWorkspaceTreeItem[]` according to `sortMode`:
+ * - `'name'`: folders first, alphabetical by name.
+ * - `'updated'`: folders first (by latest descendant/folder `updatedAt` desc), leaves by `updatedAt` desc.
+ * - `'manual'`: preserves explicit sibling order per `folderKey` (`folderId ?? '__root__'`),
+ *   falling back to default order for newly added items not yet in `customOrder`.
+ */
+export function sortWorkspaceTreeItems(
+  items: readonly NotesWorkspaceTreeItem[],
+  options: {
+    sortMode: WorkspaceTreeSortMode;
+    customOrder?: WorkspaceTreeCustomOrder;
+    updatedAtById?: ReadonlyMap<string, number>;
+  },
+): NotesWorkspaceTreeItem[] {
+  const { sortMode, customOrder, updatedAtById } = options;
+
+  const computeEffectiveUpdated = (
+    node: NotesWorkspaceTreeItem,
+    cache: Map<string, number>,
+  ): number => {
+    const cached = cache.get(node.id);
+    if (cached !== undefined) return cached;
+    let best = updatedAtById?.get(node.id) ?? node.updatedAt ?? 0;
+    if (node.children?.length) {
+      for (const child of node.children) {
+        const childUpdated = computeEffectiveUpdated(child, cache);
+        if (childUpdated > best) best = childUpdated;
+      }
+    }
+    cache.set(node.id, best);
+    return best;
+  };
+
+  const updatedCache = sortMode === 'updated' ? new Map<string, number>() : null;
+
+  const sortLevel = (
+    nodes: readonly NotesWorkspaceTreeItem[],
+    folderKey: string,
+  ): NotesWorkspaceTreeItem[] => {
+    const mapped = nodes.map((node) => {
+      if (!node.children?.length) return node;
+      const nextChildren = sortLevel(node.children, node.id);
+      return nextChildren === node.children ? node : { ...node, children: nextChildren };
+    });
+
+    if (sortMode === 'manual') {
+      const explicitIds = customOrder?.[folderKey];
+      if (!explicitIds?.length) {
+        return [...mapped].sort(compareByDefaultTreeOrder);
+      }
+      const rankById = new Map<string, number>();
+      explicitIds.forEach((id, index) => {
+        if (!rankById.has(id)) rankById.set(id, index);
+      });
+      return [...mapped].sort((a, b) => {
+        const rankA = rankById.get(a.id);
+        const rankB = rankById.get(b.id);
+        if (rankA !== undefined && rankB !== undefined) return rankA - rankB;
+        if (rankA !== undefined) return -1;
+        if (rankB !== undefined) return 1;
+        return compareByDefaultTreeOrder(a, b);
+      });
+    }
+
+    if (sortMode === 'updated' && updatedCache) {
+      return [...mapped].sort((a, b) => {
+        const aFolder = isFolderItem(a);
+        const bFolder = isFolderItem(b);
+        if (aFolder !== bFolder) return aFolder ? -1 : 1;
+        const diff = computeEffectiveUpdated(b, updatedCache) - computeEffectiveUpdated(a, updatedCache);
+        if (diff !== 0) return diff;
+        return compareByDefaultTreeOrder(a, b);
+      });
+    }
+
+    return [...mapped].sort(compareByDefaultTreeOrder);
+  };
+
+  return sortLevel(items, TREE_CUSTOM_ORDER_ROOT_KEY);
 }
 
 export function mapWorkspaceTreeFolder(
@@ -207,11 +327,14 @@ export function mapWorkspaceTreeFolder(
      * like the default attachment root is used as fallback.
      */
     attachmentRoot?: MemoryRootRef | null;
+    sortMode?: WorkspaceTreeSortMode;
+    customOrder?: WorkspaceTreeCustomOrder;
   },
 ): NotesWorkspaceTreeItem[] {
   const includeRootChildrenOnly = options?.includeRootChildrenOnly ?? true;
   const memoryRoot = options?.memoryRoot ?? null;
   const attachmentRoot = options?.attachmentRoot ?? null;
+  const sortMode = options?.sortMode ?? 'name';
 
   const mapFolder = (
     node: WorkspaceTreeFolderSource,
@@ -247,6 +370,7 @@ export function mapWorkspaceTreeFolder(
         name: node.name,
         kind: 'folder',
         path: node.path,
+        ...(typeof node.updatedAt === 'number' ? { updatedAt: node.updatedAt } : {}),
         children,
         canRename: false,
         canMove: false,
@@ -259,6 +383,7 @@ export function mapWorkspaceTreeFolder(
       name: node.name,
       kind: 'folder',
       path: node.path,
+      ...(typeof node.updatedAt === 'number' ? { updatedAt: node.updatedAt } : {}),
       children,
       canRename: true,
       canMove: true,
@@ -266,16 +391,25 @@ export function mapWorkspaceTreeFolder(
     };
   };
 
+  let result: NotesWorkspaceTreeItem[];
   if (includeRootChildrenOnly && !folder.id && !folder.name) {
     const childFolders = listChildFolders(folder.folders)
       .sort((a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path))
       .map((child) => mapFolder(child, true, false))
       .filter((child): child is NotesWorkspaceTreeItem => child !== null);
-    return [...childFolders, ...mapResources(folder.resources)];
+    result = [...childFolders, ...mapResources(folder.resources)];
+  } else {
+    const mapped = mapFolder(folder, true, false);
+    result = mapped ? [mapped] : [];
   }
 
-  const mapped = mapFolder(folder, true, false);
-  return mapped ? [mapped] : [];
+  if (sortMode !== 'name') {
+    return sortWorkspaceTreeItems(result, {
+      sortMode,
+      customOrder: options?.customOrder,
+    });
+  }
+  return result;
 }
 
 /**

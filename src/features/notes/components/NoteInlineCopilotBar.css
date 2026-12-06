@@ -1,0 +1,151 @@
+/*
+ * In-editor restrained single-row AI micro-instruction bar.
+ * Uses semantic design tokens and @container layout for narrow split panes.
+ */
+
+.note-inline-copilot {
+  container: note-inline-copilot / inline-size;
+  position: relative;
+  z-index: var(--z-popover, 3100);
+  width: 100%;
+  border-bottom: 1px solid hsl(var(--border) / 65%);
+  background-color: hsl(var(--background));
+  color: hsl(var(--foreground));
+  box-shadow: var(--shadow-shell-soft);
+}
+
+.note-inline-copilot[data-floating='true'] {
+  border: 1px solid hsl(var(--border) / 75%);
+  border-radius: var(--notes-radius-popup, 10px);
+  box-shadow: var(--shadow-shell-floating);
+}
+
+.note-inline-copilot-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  padding: 0.45rem 0.625rem;
+}
+
+.note-inline-copilot-main {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+}
+
+.note-inline-copilot-lead {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0.35rem;
+  color: hsl(var(--muted-foreground));
+  font-size: 0.75rem;
+}
+
+.note-inline-copilot-context {
+  max-width: 9.5rem;
+  overflow: hidden;
+  padding: 0.125rem 0.425rem;
+  border: 1px solid hsl(var(--border) / 65%);
+  border-radius: var(--notes-radius-control, 6px);
+  background-color: hsl(var(--muted) / 55%);
+  color: hsl(var(--muted-foreground));
+  font-size: 0.75rem;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-inline-copilot-input-wrap {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+}
+
+.note-inline-copilot-input {
+  width: 100%;
+  min-width: 0;
+  height: 2rem;
+  padding: 0 0.5rem;
+  border: 1px solid transparent;
+  border-radius: var(--notes-radius-control, 6px);
+  background-color: transparent;
+  color: hsl(var(--foreground));
+  font: inherit;
+  font-size: 0.8125rem;
+  line-height: 1.4;
+  outline: none;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease;
+}
+
+.note-inline-copilot-input::placeholder {
+  color: hsl(var(--muted-foreground));
+}
+
+.note-inline-copilot-input:focus-visible {
+  border-color: hsl(var(--ring) / 55%);
+  background-color: hsl(var(--muted) / 35%);
+}
+
+.note-inline-copilot-actions {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.note-inline-copilot-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.note-inline-copilot-chip-active {
+  border-color: hsl(var(--primary) / 45%);
+  background-color: hsl(var(--primary) / 10%);
+  color: hsl(var(--foreground));
+}
+
+.note-inline-copilot-error {
+  margin: 0;
+  padding: 0 0.25rem;
+  color: hsl(var(--destructive));
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+
+@container note-inline-copilot (width >= 760px) {
+  .note-inline-copilot-inner {
+    flex-flow: row wrap;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .note-inline-copilot-main {
+    flex: 1 1 20rem;
+  }
+
+  .note-inline-copilot-chips {
+    flex: 0 1 auto;
+    justify-content: flex-end;
+  }
+}
+
+@media (pointer: coarse) {
+  .note-inline-copilot-input {
+    min-height: 2.75rem;
+    font-size: 1rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .note-inline-copilot-input {
+    transition: none;
+  }
+}

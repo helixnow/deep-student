@@ -1,9 +1,11 @@
 import React, { useState, useRef, useEffect, useCallback, useId } from 'react';
 import { useTranslation } from 'react-i18next';
 import { MagnifyingGlass, X, CaretUp, CaretDown, CaretRight } from '@phosphor-icons/react';
+import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { Input } from '@/components/ui/shad/Input';
 import { DsButton } from '@/components/ui/DsButton';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import type { CrepeEditorApi } from '@/components/crepe/types';
 import { editorViewCtx } from '@milkdown/kit/core';
@@ -39,9 +41,6 @@ export interface FindReplacePanelProps {
 
 /** 退场过渡时长，与 --dropdown-close-dur（150ms）对齐；含少量缓冲防止过早卸载 */
 const EXIT_FALLBACK_MS = 180;
-
-/** 触屏图标保留真实 44px 命中区；窄面板由容器查询把选项移到下一行。 */
-const COARSE_ICON_BTN = '[@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11';
 
 function prefersReducedMotion(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
@@ -112,12 +111,16 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
 
   /**
    * C5：本面板是否拥有全局输入所有权。隐藏/保活的标签实例、非活动分屏
-   * 不应消费 F3 / Cmd-Ctrl+F；仅当前可见且获得焦点的 pane 响应。
+   * 不应消费 F3 / Cmd-Ctrl+F / Android 返回键；仅当前可见且激活的 pane 响应。
    */
   const ownsGlobalInput = useCallback((): boolean => {
     const el = rootRef.current;
     if (!el) return true;
+    if (!el.isConnected) return false;
     if (el.closest('[hidden]') || el.closest('[aria-hidden="true"]')) return false;
+    if (typeof window !== 'undefined' && window.getComputedStyle(el).visibility === 'hidden') {
+      return false;
+    }
     const pane = el.closest('[data-notes-pane]');
     if (pane && pane.getAttribute('data-focused') === 'false') return false;
     return true;
@@ -136,6 +139,19 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       onClose();
     }, EXIT_FALLBACK_MS);
   }, [onClose]);
+
+  const requestCloseRef = useRef(requestClose);
+  requestCloseRef.current = requestClose;
+
+  // Android 物理返回键：优先收起查找替换面板，防止穿透退出当前笔记
+  useEffect(() => {
+    if (isClosing) return;
+    return registerBackHandler(() => {
+      if (!ownsGlobalInput()) return false;
+      requestCloseRef.current();
+      return true;
+    }, BACK_PRIORITY.overlay);
+  }, [isClosing, ownsGlobalInput]);
 
   useEffect(() => {
     return () => {
@@ -215,8 +231,6 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       const el = domInfo.node instanceof HTMLElement
         ? domInfo.node
         : domInfo.node.parentElement;
-      // Reveal only local DOM state. Never click a fold control (some schemas
-      // persist that action). Restoring these attributes also supports nested folds.
       const restores: Array<() => void> = [revealToggleAtPosition(view, match.from)];
       let ancestor = el;
       while (ancestor && ancestor !== view.dom) {
@@ -346,7 +360,6 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isComposingKeyEvent(e)) return;
-      // C5：隐藏/非活动实例不消费全局快捷键
       if (!ownsGlobalInput()) return;
       if (e.key === 'F3') {
         e.preventDefault();
@@ -387,23 +400,40 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
         }
       }
     };
-    document.addEventListener('keydown', handleGlobalKeyDown, true);
-    return () => document.removeEventListener('keydown', handleGlobalKeyDown, true);
+    return registerEventEntries([
+      { target: 'document', type: 'keydown', listener: handleGlobalKeyDown as EventListener, options: true },
+    ]);
   }, [navigate, getView, ownsGlobalInput, readOnly, busy]);
 
   /** 替换当前匹配（正则模式展开 $1..$9 / $& / $$） */
   const replaceMatches = useCallback(async (all: boolean) => {
     if (readOnly || !findText || busy || replacingRef.current) return;
     const view = getView();
-    const result = resultsRef.current;
-    if (!view || result?.doc !== view.state.doc || !result.matches.length) return;
+    if (!view) return;
     const api = editorApi as FullDocumentSearchApi;
-    const matches = all ? result.matches : [result.matches[Math.min(currentIndex, result.matches.length - 1)]];
+    if (!api?.applyFullDocumentTransaction) return;
+
     replacingRef.current = true;
     setBusy(true);
     setSearchError(null);
     try {
-      if (!api.applyFullDocumentTransaction || !result.baseline) throw new Error('full_document_unavailable');
+      let result = resultsRef.current;
+      if (!result || result.doc !== view.state.doc) {
+        const options: SearchOptions = { caseSensitive, wholeWord, useRegex };
+        const doc = view.state.doc;
+        const baseline = api.getFullDocument?.();
+        const freshMatches = useRegex
+          ? await collectSearchMatchesAsync(doc, findText, options)
+          : collectSearchMatches(doc, findText, options);
+        if (view.state.doc !== doc) return;
+        result = { doc, matches: freshMatches, baseline };
+        resultsRef.current = result;
+      }
+      if (!result.matches.length) return;
+      if (!result.baseline) throw new Error('full_document_unavailable');
+      const matches = all
+        ? result.matches
+        : [result.matches[Math.min(currentIndex, result.matches.length - 1)]];
       await api.applyFullDocumentTransaction(replaceAllSearchMatches(view.state.tr, matches, replaceText), result.baseline);
       showReplaceFeedback(matches.length);
     } catch (error) {
@@ -413,7 +443,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       setBusy(false);
       setDocumentTick((tick) => tick + 1);
     }
-  }, [readOnly, findText, busy, getView, editorApi, currentIndex, replaceText, showReplaceFeedback]);
+  }, [readOnly, findText, busy, getView, editorApi, caseSensitive, wholeWord, useRegex, currentIndex, replaceText, showReplaceFeedback]);
   const handleReplaceCurrent = useCallback(() => { void replaceMatches(false); }, [replaceMatches]);
   const handleReplaceAll = useCallback(() => { void replaceMatches(true); }, [replaceMatches]);
 
@@ -469,10 +499,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
         'notes-find-replace relative z-40 flex w-full flex-shrink-0 flex-col overflow-hidden',
         'border-b border-border/60 bg-background',
         'shadow-[0_2px_8px_hsl(var(--shadow-base)/0.06)]',
-        // 入场：token 驱动 drop-in（150ms，--dropdown-ease；ui-motion 已内置 reduced-motion 降级）。
-        // 关闭时必须移除：其 fill-mode: both 的终态会压过退场过渡。
         !isClosing && 'ui-drop-in',
-        // 退场：显式属性过渡（禁止 transition:all），reduced-motion 下由 requestClose 直接关闭
         'transition-[opacity,transform] duration-150 ease-[var(--dropdown-ease,cubic-bezier(0.22,1,0.36,1))] motion-reduce:transition-none',
         isClosing && 'pointer-events-none -translate-y-1 opacity-0',
         className,
@@ -483,7 +510,8 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
           <DsButton
             variant="ghost"
             size="sm"
-            className={cn('notes-find-replace__toggle h-6 w-6 p-0', COARSE_ICON_BTN)}
+            iconOnly
+            className="notes-find-replace__toggle lg:h-6 lg:w-6"
             onClick={() => setIsReplaceMode(!isReplaceMode)}
             title={isReplaceMode
               ? t('notes:findReplace.hideReplace')
@@ -494,7 +522,6 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             aria-expanded={isReplaceMode}
             aria-controls={isReplaceMode ? replaceRowId : undefined}
           >
-            {/* 收起时向右、展开时向下（Typora/VS Code 语义） */}
             <CaretRight
               className={cn(
                 'h-4 w-4 transition-transform duration-150 ease-[var(--dropdown-ease,cubic-bezier(0.22,1,0.36,1))] motion-reduce:transition-none',
@@ -512,7 +539,6 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             ref={findInputRef}
             className={cn(
               'h-7 text-xs pl-7 bg-transparent border-none focus-visible:ring-1',
-              // 📱 coarse：16px 字号防 iOS 聚焦缩放，高度对齐 44px 触控目标
               '[@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-base',
               findText && (matchCount === 0 || regexInvalid) &&
                 'focus-visible:ring-[hsl(var(--destructive)/0.45)]',
@@ -532,7 +558,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
         {(findText || replaceFeedback) && (
           <span
             className={cn(
-              'notes-find-replace__status px-1 text-[10px] tabular-nums [@media(pointer:coarse)]:text-xs',
+              'notes-find-replace__status px-1 text-xs tabular-nums',
               regexInvalid
                 ? 'text-[hsl(var(--destructive)/0.85)]'
                 : replaceFeedback
@@ -553,7 +579,6 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
                 {replaceFeedback}
               </span>
             ) : matchCount > 0 ? (
-              // key 驱动计数变化时的 150ms token 化上浮动画（reduced-motion 已由 ui-motion 降级）
               <span key={`${currentIndex}-${matchCount}`} className="inline-block ui-rise-in">
                 {`${currentIndex + 1}/${matchCount}`}
               </span>
@@ -574,7 +599,8 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
           <DsButton
             variant="ghost"
             size="sm"
-            className={cn('h-6 w-6 p-0 text-[10px] font-semibold', COARSE_ICON_BTN, caseSensitive && 'bg-[var(--interactive-selected)] text-foreground')}
+            iconOnly
+            className={cn('lg:h-6 lg:w-6 text-xs font-semibold', caseSensitive && 'bg-[var(--interactive-selected)] text-foreground')}
             onClick={() => setCaseSensitive((v) => !v)}
             title={t('notes:editor.case_sensitive')}
             aria-label={t('notes:editor.case_sensitive')}
@@ -585,7 +611,8 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
           <DsButton
             variant="ghost"
             size="sm"
-            className={cn('h-6 w-6 p-0 text-[10px] font-semibold', COARSE_ICON_BTN, wholeWord && 'bg-[var(--interactive-selected)] text-foreground')}
+            iconOnly
+            className={cn('lg:h-6 lg:w-6 text-xs font-semibold', wholeWord && 'bg-[var(--interactive-selected)] text-foreground')}
             onClick={() => setWholeWord((v) => !v)}
             title={t('notes:editor.whole_word')}
             aria-label={t('notes:editor.whole_word')}
@@ -596,9 +623,9 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
           <DsButton
             variant="ghost"
             size="sm"
+            iconOnly
             className={cn(
-              'h-6 w-6 p-0 font-mono text-[10px] font-semibold tracking-tight',
-              COARSE_ICON_BTN,
+              'lg:h-6 lg:w-6 font-mono text-xs font-semibold tracking-tight',
               useRegex && 'bg-[var(--interactive-selected)] text-foreground',
             )}
             onClick={() => setUseRegex((v) => !v)}
@@ -612,7 +639,8 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
           <DsButton
             variant="ghost"
             size="sm"
-            className={cn('h-6 w-6 p-0', COARSE_ICON_BTN)}
+            iconOnly
+            className="lg:h-6 lg:w-6"
             onClick={() => navigate(-1)}
             disabled={busy || regexInvalid || matchCount === 0}
             title={t('notes:findReplace.prev')}
@@ -623,7 +651,8 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
           <DsButton
             variant="ghost"
             size="sm"
-            className={cn('h-6 w-6 p-0', COARSE_ICON_BTN)}
+            iconOnly
+            className="lg:h-6 lg:w-6"
             onClick={() => navigate(1)}
             disabled={busy || regexInvalid || matchCount === 0}
             title={t('notes:findReplace.next')}
@@ -635,7 +664,8 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
         <DsButton
           variant="ghost"
           size="sm"
-          className={cn('notes-find-replace__close h-6 w-6 p-0 text-muted-foreground hover:text-foreground', COARSE_ICON_BTN)}
+          iconOnly
+          className="notes-find-replace__close lg:h-6 lg:w-6 text-muted-foreground hover:text-foreground"
           onClick={requestClose}
           aria-label={t('common:close')}
         >
@@ -659,18 +689,18 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
           </div>
           <div className="notes-find-replace__replace-actions flex flex-shrink-0 flex-wrap items-center gap-1">
             <DsButton
-              variant="secondary"
+              variant="ghost"
               size="sm"
-              className="h-6 text-[10px] px-2 ui-press [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:text-xs"
+              className="px-2 text-xs ui-press"
               disabled={replaceDisabled}
               onClick={handleReplaceCurrent}
             >
               {t('notes:findReplace.replace')}
             </DsButton>
             <DsButton
-              variant="secondary"
+              variant="ghost"
               size="sm"
-              className="h-6 text-[10px] px-2 ui-press [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:text-xs"
+              className="px-2 text-xs ui-press"
               disabled={replaceDisabled}
               onClick={handleReplaceAll}
             >
@@ -679,7 +709,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
           </div>
         </div>
       )}
-      <p id={scopeHintId} className="px-3 pb-1 text-[10px] text-muted-foreground" aria-live="polite">
+      <p id={scopeHintId} className="px-3 pb-1 text-xs text-muted-foreground" aria-live="polite">
         {scopeHint}
       </p>
       {searchError && <p role="alert" className="px-3 pb-1 text-xs text-destructive">{t(`notes:findReplace.errors.${searchError}`, {

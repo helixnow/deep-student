@@ -7,6 +7,7 @@
  */
 
 import i18next from 'i18next';
+import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 
 import {
@@ -26,6 +27,7 @@ interface CandidateItem {
 
 let overlay: SuggestOverlay<CandidateItem> | null = null;
 let detachGlobalClose: (() => void) | null = null;
+let unregisterBackHandler: (() => void) | null = null;
 let openToken = 0;
 /** 当前浮层归属的锚点；按实例关闭时用于判定归属 */
 let currentAnchor: HTMLElement | null = null;
@@ -113,10 +115,18 @@ function attachGlobalClose(): void {
   document.addEventListener('mousedown', onPointerDown, true);
   document.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('scroll', onScroll, true);
+  unregisterBackHandler?.();
+  unregisterBackHandler = registerBackHandler(() => {
+    if (!overlay || !overlay.isOpen()) return false;
+    closeWikilinkCandidatePicker();
+    return true;
+  }, BACK_PRIORITY.overlay);
   detachGlobalClose = () => {
     document.removeEventListener('mousedown', onPointerDown, true);
     document.removeEventListener('keydown', onKeyDown, true);
     window.removeEventListener('scroll', onScroll, true);
+    unregisterBackHandler?.();
+    unregisterBackHandler = null;
     detachGlobalClose = null;
   };
 }
@@ -124,6 +134,8 @@ function attachGlobalClose(): void {
 export function closeWikilinkCandidatePicker(): void {
   openToken += 1;
   detachGlobalClose?.();
+  unregisterBackHandler?.();
+  unregisterBackHandler = null;
   currentAnchor = null;
   currentPick = null;
   overlay?.close();

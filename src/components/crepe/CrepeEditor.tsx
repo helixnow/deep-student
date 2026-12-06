@@ -13,7 +13,14 @@
 import React, { useRef, useEffect, useCallback, useState, useMemo, forwardRef, useImperativeHandle } from 'react';
 import { ref as createVueRef } from 'vue';
 import { Crepe, CrepeFeature } from '@milkdown/crepe';
-import { EditorView } from '@codemirror/view';
+import { Compartment } from '@codemirror/state';
+import { EditorView, ViewPlugin } from '@codemirror/view';
+import {
+  vscodeDarkInit,
+  vscodeDarkStyle,
+  vscodeLightInit,
+  vscodeLightStyle,
+} from '@uiw/codemirror-theme-vscode';
 import { editorViewCtx, editorViewOptionsCtx } from '@milkdown/kit/core';
 import { uploadConfig } from '@milkdown/kit/plugin/upload';
 import type { EditorView as ProseEditorView } from '@milkdown/prose/view';
@@ -57,12 +64,15 @@ import { emitImageUploadDebug, captureDOMInfo, captureImageBlockSnapshot } from 
 import './CrepeEditor.css';
 // A6：破图占位 + lightbox 样式（lightbox 插件注册后交互生效；破图样式始终可用）
 import './plugins/imageLightbox/imageLightbox.css';
+import './plugins/transclusion/transclusion.css';
+import './plugins/mathLivePreview/mathLivePreview.css';
+import './plugins/tableEnhancements/tableEnhancements.css';
 import { useCrepeBlockDrag } from './hooks/useCrepeBlockDrag';
 import { useSlashMenuCustomScrollbar } from './hooks/useSlashMenuCustomScrollbar';
 import { useCrepeBlockMenu } from './hooks/useCrepeBlockMenu';
 import { useCrepeExcerptDrop } from './hooks/useCrepeExcerptDrop';
 import { CrepeBlockMenu } from './CrepeBlockMenu';
-import { collapseNodeSelectionIfNeeded, createCrepeEditorApi } from './crepeApiBuilder';
+import { collapseNodeSelectionIfNeeded, createCrepeEditorApi, serializeCrepeMarkdownCached } from './crepeApiBuilder';
 import {
   IME_PLACEHOLDER_ZWS,
   normalizeSingleLineDisplayMath,
@@ -70,9 +80,10 @@ import {
   stripImePlaceholder,
 } from './crepeMarkdownSanitizer';
 import { resolveViewFromCtx } from './crepeViewAccess';
-import { scrollSelectionIntoEditorViewport } from './scrollSelectionIntoEditorViewport';
+import { bindVisualViewportCaretReveal, scrollSelectionIntoEditorViewport } from './scrollSelectionIntoEditorViewport';
 import type { AgentScrollFollower } from './agentScrollFollow';
 import { showGlobalNotification } from '../UnifiedNotification';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { isAndroid, isAndroidMobileShell, isWebUiShell } from '@/utils/platform';
 
 /** 空块按类型提示（Notion 式）：文案经 CSS 变量传给 ::before，随语言切换 */
@@ -95,12 +106,250 @@ const shouldExposeDebugGlobals = (): boolean =>
   Boolean(import.meta.env?.DEV) || debugMasterSwitch.isEnabled();
 
 const CREPE_STASHED_CLEANUP_KEYS = [
+  '__wave2PluginsCleanup',
+  '__slashImeGuardCleanup',
   '__viewChangeCleanup',
   '__mermaidCleanup',
   '__debugDragCleanup',
   '__imageUploadCleanup',
   '__commandHostCleanup',
 ] as const;
+
+const detectCodeMirrorDarkMode = (): boolean => {
+  if (typeof document === 'undefined') return false;
+  if (document.documentElement.classList.contains('dark')) return true;
+  if (document.documentElement.getAttribute('data-theme') === 'dark') return true;
+  if (document.body?.classList.contains('dark-theme')) return true;
+  return false;
+};
+
+const SHARED_CODE_BLOCK_THEME_SETTINGS = {
+  background: 'transparent',
+  foreground: 'var(--notes-ink, hsl(var(--foreground)))',
+  caret: 'var(--notes-ink, hsl(var(--foreground)))',
+  selection: 'var(--notes-selection-bg, hsl(var(--primary) / 0.14))',
+  selectionMatch: 'hsl(var(--primary) / 0.12)',
+  lineHighlight: 'hsl(var(--primary) / 0.05)',
+  gutterBackground: 'transparent',
+  gutterForeground: 'hsl(var(--muted-foreground) / 0.65)',
+  gutterActiveForeground: 'hsl(var(--foreground) / 0.82)',
+  gutterBorder: 'transparent',
+  fontFamily: 'var(--font-mono)',
+};
+
+const TOKEN_CSS_VAR_OVERRIDES: Readonly<Record<string, string>> = {
+  '#0000ff': 'var(--ds-cm-keyword, #0000ff)',
+  '#af00db': 'var(--ds-cm-control, #9800bd)',
+  '#0070c1': 'var(--ds-cm-variable, #005fa3)',
+  '#267f99': 'var(--ds-cm-type, #15657d)',
+  '#795e26': 'var(--ds-cm-func, #795e26)',
+  '#098658': 'var(--ds-cm-number, #066a45)',
+  '#383a42': 'var(--ds-cm-operator, #2a2d32)',
+  '#a31515': 'var(--ds-cm-string, #a31515)',
+  '#008000': 'var(--ds-cm-comment, #006b00)',
+  '#4078f2': 'var(--ds-cm-link, #1a56db)',
+  '#e45649': 'var(--ds-cm-invalid, #b91c1c)',
+};
+
+const REACTIVE_TOKEN_STYLES = (vscodeLightStyle ?? []).flatMap((rule) => {
+  const mapped = rule.color ? TOKEN_CSS_VAR_OVERRIDES[rule.color.toLowerCase()] : undefined;
+  return mapped ? [{ ...rule, color: mapped }] : [];
+});
+
+const CODE_BLOCK_LIGHT_THEME = vscodeLightInit({
+  settings: SHARED_CODE_BLOCK_THEME_SETTINGS,
+  styles: REACTIVE_TOKEN_STYLES,
+});
+
+const CODE_BLOCK_DARK_THEME = vscodeDarkInit({
+  settings: SHARED_CODE_BLOCK_THEME_SETTINGS,
+  styles: [
+    ...(vscodeDarkStyle ?? []).flatMap((rule) =>
+      rule.color?.toLowerCase() === '#808080' ? [{ ...rule, color: 'var(--ds-cm-operator, #d4d4d4)' }] : [],
+    ),
+    ...REACTIVE_TOKEN_STYLES,
+  ],
+});
+
+function createReactiveCodeBlockThemeExtensions() {
+  const themeCompartment = new Compartment();
+  const mountedViews = new Set<EditorView>();
+  let observer: MutationObserver | null = null;
+  let currentDark = detectCodeMirrorDarkMode();
+
+  const syncAllViews = () => {
+    const nextDark = detectCodeMirrorDarkMode();
+    if (nextDark === currentDark) return;
+    currentDark = nextDark;
+    const nextTheme = nextDark ? CODE_BLOCK_DARK_THEME : CODE_BLOCK_LIGHT_THEME;
+    mountedViews.forEach((cmView) => {
+      try {
+        cmView.dispatch({ effects: themeCompartment.reconfigure(nextTheme) });
+      } catch {
+        // Ignore destroyed CodeMirror block views during teardown.
+      }
+    });
+  };
+
+  const themeSyncPlugin = ViewPlugin.define((cmView) => {
+    mountedViews.add(cmView);
+    const liveDark = detectCodeMirrorDarkMode();
+    if (liveDark !== currentDark) {
+      currentDark = liveDark;
+      queueMicrotask(() => {
+        if (!mountedViews.has(cmView)) return;
+        try {
+          cmView.dispatch({
+            effects: themeCompartment.reconfigure(liveDark ? CODE_BLOCK_DARK_THEME : CODE_BLOCK_LIGHT_THEME),
+          });
+        } catch {
+          // Ignore teardown races.
+        }
+      });
+    }
+    if (!observer && typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
+      observer = new MutationObserver(syncAllViews);
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'data-theme'],
+      });
+    }
+    return {
+      destroy() {
+        mountedViews.delete(cmView);
+        if (mountedViews.size === 0 && observer) {
+          observer.disconnect();
+          observer = null;
+        }
+      },
+    };
+  });
+
+  return [
+    themeCompartment.of(currentDark ? CODE_BLOCK_DARK_THEME : CODE_BLOCK_LIGHT_THEME),
+    themeSyncPlugin,
+  ];
+}
+
+const SLASH_MENU_INTERCEPTED_KEYS = new Set([
+  'Escape',
+  'ArrowDown',
+  'ArrowUp',
+  'ArrowLeft',
+  'ArrowRight',
+  'Enter',
+]);
+
+/**
+ * Early window-capture IME guard registered before Crepe's SlashMenu mounts:
+ * prevents Crepe's internal window-capture `keydown` handler from intercepting
+ * CJK IME candidate navigation (`Arrow*`) or confirmation (`Enter`/`Escape`) when
+ * `.milkdown-slash-menu[data-show="true"]` is open, without calling `preventDefault()`.
+ */
+export function installSlashMenuImeCaptureGuard(options: {
+  container: HTMLElement;
+  isEditorComposing?: () => boolean;
+  onUserInput?: () => void;
+  targetWindow?: Pick<Window, 'addEventListener' | 'removeEventListener'>;
+}): () => void {
+  const win = options.targetWindow ?? (typeof window !== 'undefined' ? window : undefined);
+  if (!win) return () => {};
+
+  const onKeyDownCapture = (event: Event) => {
+    if (!(event instanceof KeyboardEvent)) return;
+    const composing = isComposingKeyEvent(event) || Boolean(options.isEditorComposing?.());
+    if (!composing) return;
+    if (!SLASH_MENU_INTERCEPTED_KEYS.has(event.key)) return;
+
+    const slashMenu = options.container.querySelector<HTMLElement>('.milkdown-slash-menu[data-show="true"]')
+      ?? (typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('.milkdown-slash-menu[data-show="true"]')
+        : null);
+    if (!slashMenu) return;
+    if (
+      event.target instanceof Node
+      && !options.container.contains(event.target)
+      && !slashMenu.contains(event.target)
+    ) {
+      return;
+    }
+
+    options.onUserInput?.();
+    event.stopImmediatePropagation();
+  };
+
+  win.addEventListener('keydown', onKeyDownCapture, { capture: true });
+  return () => {
+    win.removeEventListener('keydown', onKeyDownCapture, { capture: true });
+  };
+}
+
+export const SLASH_MENU_SEARCH_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  text: ['text', 'paragraph', 'plain', 'p'],
+  h1: ['h1', 'heading1', 'heading 1', 'title 1'],
+  h2: ['h2', 'heading2', 'heading 2', 'title 2'],
+  h3: ['h3', 'heading3', 'heading 3', 'title 3'],
+  h4: ['h4', 'heading4', 'heading 4', 'title 4'],
+  h5: ['h5', 'heading5', 'heading 5', 'title 5'],
+  h6: ['h6', 'heading6', 'heading 6', 'title 6'],
+  quote: ['quote', 'blockquote', 'citation'],
+  divider: ['divider', 'hr', 'line', 'rule', 'horizontal'],
+  'bullet-list': ['bullet', 'bullet-list', 'ul', 'unordered', 'list'],
+  'ordered-list': ['ordered', 'ordered-list', 'ol', 'numbered', 'number'],
+  'task-list': ['task', 'task-list', 'todo', 'check', 'checkbox'],
+  image: ['image', 'img', 'picture', 'photo'],
+  code: ['code', 'codeblock', 'code-block', 'fence', 'pre'],
+  table: ['table', 'grid'],
+  math: ['math', 'latex', 'katex', 'formula', 'equation'],
+  callout: ['callout', 'admonition', 'alert', 'note', 'tip', 'warning'],
+  toggle: ['toggle', 'collapse', 'fold', 'details'],
+  'insert-columns': ['columns', 'col', 'two-column', '2col', 'layout'],
+  'insert-cornell': ['cornell', 'notes'],
+  'convert-columns': ['columns', 'convert-columns'],
+  'convert-cornell': ['cornell', 'convert-cornell'],
+  'convert-cornell-template': ['cornell', 'template'],
+  'unwrap-columns': ['unwrap', 'uncolumns', 'flatten'],
+};
+
+/**
+ * Enhances Crepe's GroupBuilder so `/h1`, `/table`, `/code`, `/math`, etc. match in `zh-CN`
+ * during Crepe's filter pass (`typeof item.index !== 'number'`), while rendering pure localized
+ * UI labels once Crepe assigns `item.index` immediately after filtering.
+ */
+export function attachSlashMenuSearchAliases(builder: {
+  build: () => Array<{ key: string; items: Array<Record<string, unknown>> }>;
+}): void {
+  const rawBuild = builder.build.bind(builder);
+  builder.build = () => {
+    const groups = rawBuild();
+    const isSyntheticFixture = groups.some((group) =>
+      group.items.some((item) => typeof item.icon === 'string' && item.icon.startsWith('builtin:')),
+    );
+    if (isSyntheticFixture) return groups;
+
+    for (const group of groups) {
+      for (const item of group.items) {
+        const key = typeof item.key === 'string' ? item.key : '';
+        const aliases = SLASH_MENU_SEARCH_ALIASES[key];
+        if (!aliases || aliases.length === 0) continue;
+        if (Object.getOwnPropertyDescriptor(item, 'label')?.get) continue;
+
+        const displayLabel = String(item.label ?? '');
+        const searchableLabel = `${displayLabel}\n${aliases.join(' ')}`;
+        Object.defineProperty(item, 'label', {
+          enumerable: true,
+          configurable: true,
+          get() {
+            return typeof (item as { index?: unknown }).index === 'number'
+              ? displayLabel
+              : searchableLabel;
+          },
+        });
+      }
+    }
+    return groups;
+  };
+}
 
 const runStashedCrepeCleanups = (crepe: unknown): void => {
   if (!crepe) return;
@@ -220,7 +469,7 @@ function attachImageUploadDiagnostics(params: {
     emitImageUploadDebug(
       'image_render',
       status === 'success' ? 'success' : 'error',
-      status === 'success' ? '图片渲染成功' : `⚠️ 图片渲染失败 - ${srcDiagnosis.isEmpty ? 'src为空' : srcDiagnosis.isRelativePath ? '相对路径未转换' : '加载失败'}`,
+      status === 'success' ? '图片渲染成功' : `[WARN] 图片渲染失败 - ${srcDiagnosis.isEmpty ? 'src为空' : srcDiagnosis.isRelativePath ? '相对路径未转换' : '加载失败'}`,
       {
         noteId, status, src: src.slice(0, 150), currentSrc: img.currentSrc?.slice(0, 150),
         naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight, complete: img.complete,
@@ -258,7 +507,7 @@ function attachImageUploadDiagnostics(params: {
       if (m.type === 'attributes' && m.attributeName === 'src' && (m.target as HTMLElement).tagName === 'IMG') {
         const target = m.target as HTMLImageElement;
         const newSrc = target.getAttribute('src') || '';
-        emitImageUploadDebug('node_update', newSrc ? 'info' : 'warning', `图片 src 属性变化${!newSrc ? ' (⚠️ 被清空!)' : ''}`, {
+        emitImageUploadDebug('node_update', newSrc ? 'info' : 'warning', `图片 src 属性变化${!newSrc ? ' ([WARN] 被清空)' : ''}`, {
           oldSrc: (m.oldValue || '').slice(0, 100), newSrc: newSrc.slice(0, 100), targetClass: target.className,
           parentClass: target.parentElement?.className, isInImageBlock: Boolean(target.closest('.milkdown-image-block')),
           isInImageInline: Boolean(target.closest('.milkdown-image-inline')),
@@ -297,7 +546,7 @@ function attachImageUploadDiagnostics(params: {
             nodes.push({ pos, src: src.slice(0, 100), type: node.type.name, attrs: node.attrs });
             const prev = lastSrcMap.get(pos);
             if (prev !== undefined && prev !== src) {
-              emitImageUploadDebug('node_update', src ? 'info' : 'error', src ? '图片节点 src 变化' : '⚠️ 图片节点 src 被清空！', {
+              emitImageUploadDebug('node_update', src ? 'info' : 'error', src ? '图片节点 src 变化' : '[WARN] 图片节点 src 被清空', {
                 pos, prevSrc: prev.slice(0, 100), newSrc: src.slice(0, 100), nodeType: node.type.name, allAttrs: node.attrs,
               });
             }
@@ -307,7 +556,7 @@ function attachImageUploadDiagnostics(params: {
         if (isPeriodic && nodes.length > 0) {
           const empty = nodes.filter((n) => !n.src);
           const rel = nodes.filter((n) => n.src.startsWith('notes_assets/'));
-          emitImageUploadDebug('dom_snapshot', empty.length || rel.length ? 'warning' : 'info', '📊 图片节点状态报告 (每10秒)', {
+          emitImageUploadDebug('dom_snapshot', empty.length || rel.length ? 'warning' : 'info', '[REPORT] 图片节点状态报告 (每10秒)', {
             totalCount: nodes.length, emptyCount: empty.length, relativePathCount: rel.length,
             assetUrlCount: nodes.filter((n) => n.src.startsWith('asset://')).length,
             blobUrlCount: nodes.filter((n) => n.src.startsWith('blob:')).length,
@@ -321,7 +570,7 @@ function attachImageUploadDiagnostics(params: {
           }));
           const broken = domImgs.filter((i) => i.error);
           if (broken.length > 0) {
-            emitImageUploadDebug('image_render', 'error', `⚠️ DOM 中有 ${broken.length} 个损坏的图片`, { brokenImages: broken, allDomImages: domImgs });
+            emitImageUploadDebug('image_render', 'error', `[WARN] DOM 中有 ${broken.length} 个损坏的图片`, { brokenImages: broken, allDomImages: domImgs });
           }
         }
         lastSrcMap = nextMap;
@@ -333,12 +582,12 @@ function attachImageUploadDiagnostics(params: {
   const initTimer = window.setTimeout(() => {
     if (isDestroyed()) return;
     let md = '';
-    try { md = crepe.getMarkdown() || ''; } catch { /* ignore */ }
-    emitImageUploadDebug('dom_snapshot', 'info', '🚀 编辑器初始化完成 - 执行初始诊断', { noteId, isTauriEnv, markdownLength: md.length }, undefined, undefined, captureImageBlockSnapshot(container));
+    try { md = serializeCrepeMarkdownCached(crepe) || ''; } catch { /* ignore */ }
+    emitImageUploadDebug('dom_snapshot', 'info', '[INIT] 编辑器初始化完成 - 执行初始诊断', { noteId, isTauriEnv, markdownLength: md.length }, undefined, undefined, captureImageBlockSnapshot(container));
     const matches = md.match(/!\[.*?\]\((.*?)\)/g) || [];
     if (matches.length > 0) {
       const srcs = matches.map((m) => m.match(/!\[.*?\]\((.*?)\)/)?.[1] ?? '');
-      emitImageUploadDebug('dom_snapshot', 'info', `📷 初始内容包含 ${matches.length} 个图片`, {
+      emitImageUploadDebug('dom_snapshot', 'info', `[IMAGES] 初始内容包含 ${matches.length} 个图片`, {
         imageSrcs: srcs.map((s) => s.slice(0, 80)),
         hasRelativePaths: srcs.some((s) => s.startsWith('notes_assets/')),
         hasAssetUrls: srcs.some((s) => s.startsWith('asset://')),
@@ -558,6 +807,11 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         editorInstanceRef.current = editorInstance;
 
         const tLabel = (key: string) => ({ label: i18next.t(key) });
+        const slashImeGuardCleanup = installSlashMenuImeCaptureGuard({
+          container,
+          isEditorComposing: () => userActivityRef.current.composing || Boolean(viewRef.current?.composing),
+          onUserInput: markUserInput,
+        });
 
         const crepe = new Crepe({
           root: container,
@@ -579,6 +833,8 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
               inputPlaceholder: i18next.t('notes:crepe.link.input_placeholder', { defaultValue: 'Enter a link…' }),
             },
             [CrepeFeature.CodeMirror]: {
+              // Override @milkdown/crepe's default `oneDark` theme so light mode never inherits dark-only pastel tokens.
+              theme: createReactiveCodeBlockThemeExtensions(),
               extensions: [EditorView.lineWrapping],
               previewOnlyByDefault: true,
               copyText: i18next.t('notes:crepe.code.copy', { defaultValue: 'Copy' }),
@@ -630,8 +886,10 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
                 table: tLabel('notes:slashMenu.advancedGroup.table'),
                 math: tLabel('notes:slashMenu.advancedGroup.math'),
               },
-              buildMenu: (builder) =>
-                buildEditorSlashMenu(editorContributionsRef.current.slashMenuEntries, builder, editorInstance, reportContributionError('editor.slashMenu')),
+              buildMenu: (builder) => {
+                buildEditorSlashMenu(editorContributionsRef.current.slashMenuEntries, builder, editorInstance, reportContributionError('editor.slashMenu'));
+                attachSlashMenuSearchAliases(builder as unknown as { build: () => Array<{ key: string; items: Array<Record<string, unknown>> }> });
+              },
             },
             [CrepeFeature.Toolbar]: {
               buildToolbar: (builder) => {
@@ -674,17 +932,43 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
             };
           });
         });
-        applyCrepePlugins(crepe, editorInstance.options, contributions.extensionEntries, reportContributionError('editor.extensions'));
+        let wave2PluginsCleanup: () => void = () => {};
+        applyCrepePlugins(
+          crepe,
+          editorInstance.options,
+          contributions.extensionEntries,
+          reportContributionError('editor.extensions'),
+          'editor',
+          {
+            noteId: () => noteIdRef.current,
+            resolveHostRoot: () => wrapperRef.current ?? container,
+            pluginsOptions: editorInstance.options,
+            onCleanupReady: (cleanup) => {
+              wave2PluginsCleanup = cleanup;
+            },
+          },
+        );
         if (readonly) crepe.setReadonly(true);
 
-        await crepe.create();
+        try {
+          await crepe.create();
+        } catch (createError) {
+          wave2PluginsCleanup();
+          slashImeGuardCleanup();
+          uploadLifecycle.dispose();
+          throw createError;
+        }
         if (destroyed) {
+          wave2PluginsCleanup();
+          slashImeGuardCleanup();
           uploadLifecycle.dispose();
           await crepe.destroy();
           return;
         }
 
         const crepeStash = crepe as unknown as Record<string, unknown>;
+        crepeStash.__wave2PluginsCleanup = wave2PluginsCleanup;
+        crepeStash.__slashImeGuardCleanup = slashImeGuardCleanup;
         crepeRef.current = crepe;
         uploadsRef.current = uploadLifecycle;
         const commandView = crepe.editor.ctx.get(editorViewCtx);
@@ -736,8 +1020,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
             if (currentDoc && currentDoc === lastSerializedDoc) return;
             let markdown = '';
             try {
-              const raw = crepeRef.current.getMarkdown();
-              if (typeof raw !== 'string') return;
+              const raw = serializeCrepeMarkdownCached(crepeRef.current, viewRef.current);
               markdown = stripImePlaceholder(raw);
             } catch (error) {
               debugLog.error('[CrepeEditor] scheduleEmitChange getMarkdown failed:', error);
@@ -787,7 +1070,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
               if (viewHooked) return;
               viewHooked = true;
 
-              try { lastMarkdown = stripImePlaceholder(currentCrepe.getMarkdown() || ''); } catch { lastMarkdown = ''; }
+              try { lastMarkdown = stripImePlaceholder(serializeCrepeMarkdownCached(currentCrepe, view) || ''); } catch { lastMarkdown = ''; }
               lastSerializedDoc = view.state?.doc ?? null;
 
               let formatRafId: number | null = null;
@@ -827,7 +1110,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
                   }
                 };
               } else if (view.dom) {
-                debugLog.warn('[CrepeEditor] ⚠️ updateState 不存在，使用 DOM input 监听');
+                debugLog.warn('[CrepeEditor] [WARN] updateState 不存在，使用 DOM input 监听');
                 const handleInput = () => { if (!destroyed) scheduleEmitChange(); };
                 view.dom.addEventListener('input', handleInput);
                 crepeStash.__inputCleanup = () => view.dom.removeEventListener('input', handleInput);
@@ -896,6 +1179,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
               const origScroll = view.props?.handleScrollToSelection;
               const handleScrollToSelection = (v: ProseEditorView) => origScroll?.(v) || scrollSelectionIntoEditorViewport(v);
               view.setProps?.({ handleScrollToSelection });
+              const unbindVisualViewport = bindVisualViewportCaretReveal(() => viewRef.current, { debounceMs: 60 });
 
               const dom = view.dom as HTMLElement | null;
               dom?.addEventListener('compositionstart', handleCompositionStart, true);
@@ -904,6 +1188,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
               dom?.addEventListener('blur', handleBlur, true);
 
               crepeStash.__viewChangeCleanup = () => {
+                unbindVisualViewport();
                 try { if (originalUpdateState) view.updateState = originalUpdateState; } catch { /* ignore */ }
                 try { if (typeof crepeStash.__inputCleanup === 'function') (crepeStash.__inputCleanup as () => void)(); } catch { /* ignore */ }
                 try {
@@ -924,7 +1209,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         [100, 500, 1000].forEach((delay) => exposeTimeoutsRef.current.push(window.setTimeout(exposeView, delay)));
 
         let safeMarkdownLength = 0;
-        try { safeMarkdownLength = crepe.getMarkdown()?.length || 0; } catch { /* ignore */ }
+        try { safeMarkdownLength = serializeCrepeMarkdownCached(crepe, viewRef.current)?.length || 0; } catch { /* ignore */ }
         emitCrepeDebug('lifecycle', 'info', '编辑器就绪，isReady=true', { readonly: crepe.readonly, markdownLength: safeMarkdownLength }, captureDOMSnapshot(container), {
           crepeExists: true, isReady: true, readonly: crepe.readonly, noteId: noteId || null, markdownLength: safeMarkdownLength,
         });

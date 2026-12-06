@@ -12,7 +12,7 @@
     "export_plain": "Plain Markdown",
     "export_layout": "Markdown with layout",
     "export_docx": "Word document (.docx)",
-    "export_docx_handout": "Word (handout layout)",
+    "export_docx_handout": "Word (Cornell Handout Layout)",
     "export_docx_running": "Generating Word document…",
     "export_docx_done": "Exported to {{path}}",
     "export_docx_failed": "Word export failed",
@@ -135,7 +135,8 @@
       "replace_not_found": "No matching content found to replace",
       "unknown_operation": "Unknown operation type: {{operation}}",
       "section_not_found": "Section not found: {{section}}",
-      "user_rejected": "Edit rejected by user"
+      "user_rejected": "Edit rejected by user",
+      "ambiguous_replace": "Found {{count}} matching passages; single replacement requires a unique match. Add surrounding context or specify a section."
     },
     "summary": {
       "meta_title": "Change summary",
@@ -230,7 +231,8 @@
       "open_partial": "Open created note",
       "props_failed": "The note content was created, but its properties have not been saved: {{error}}",
       "invalid_title": "Enter a valid note title.",
-      "menu": "New learning note…"
+      "menu": "New learning note…",
+      "untitled_default": "Untitled study note"
     },
     "mapping": {
       "title": "Map existing custom properties",
@@ -790,7 +792,12 @@
     "tag_too_long": "Tags can be at most {{max}} characters",
     "tag_invalid_chars": "Tags can't contain control characters",
     "tag_reserved_prefix": "Tags can't start with an underscore",
-    "tags_limit_reached": "You can add up to {{max}} tags"
+    "tags_limit_reached": "You can add up to {{max}} tags",
+    "conflict_apply_merged": "Merge changes",
+    "conflict_auto_merge_region": "Automatic merge suggestion",
+    "conflict_clean_merge_ready": "Edits affect different sections and can be combined cleanly without losing either side",
+    "conflict_keep_both": "Save copy of mine",
+    "conflict_keep_both_saved": "Saved your draft as \"{{title}}\" and updated this window to the latest version"
   },
   "mentions": {
     "loading": "Loading...",
@@ -825,7 +832,7 @@
     "assistant": "AI floating assistant",
     "assistant_welcome": "How can I help you with your notes?",
     "assistant_placeholder": "Ask a question...",
-    "crepe_demo": "Open Crepe demo",
+    "crepe_demo": "Open sample note",
     "upload": "Upload",
     "save": "Save",
     "undo": "Undo",
@@ -864,7 +871,8 @@
     "exit_focus_mode": "Exit focus mode",
     "label": "Formatting",
     "ask_agent_failed": "Could not open the assistant window: {{error}}",
-    "syncHandoutToMindmap": "Sync back to mind map"
+    "syncHandoutToMindmap": "Sync back to mind map",
+    "find_in_page": "Find in note"
   },
   "templates": {
     "lecture": "Lecture notes",
@@ -883,7 +891,9 @@
     "weekly_summary": "Weekly goals, focus tasks, retrospective",
     "cornell_summary": "Cues, notes and summary layout",
     "literature_summary": "Source info, question, method, findings",
-    "insert_hint": "Insert at the end of the current note"
+    "insert_hint": "Insert at the end of the current note",
+    "daily-study": "Daily Study Journal",
+    "daily-study_summary": "Today's focus, course progress, blockers, and evening review"
   },
   "blockMenu": {
     "heading4": "Heading 4",
@@ -955,7 +965,8 @@
     "save_unconfirmed": "Draft storage was not confirmed.",
     "recovered": "Unsaved draft recovered.",
     "save_before_discard": "The draft has not been stored yet. Retry saving before discarding it.",
-    "delete_unconfirmed": "Draft deletion was not confirmed."
+    "delete_unconfirmed": "Draft deletion was not confirmed.",
+    "unsaved_crash_recovery": "Found an unsaved draft from your previous editing session."
   },
   "search": {
     "placeholder": "Search notes...",
@@ -979,7 +990,7 @@
       "inspectTitle": "Subject index inspection",
       "inspectSummary": "Notes {{total}}, missing links {{missing_mapping}}, sync status issue {{wrong_library}}, not indexed {{no_vectors}}",
       "inspectLoading": "Scanning…",
-      "inspectCopy": "Copy JSON",
+      "inspectCopy": "Copy diagnostic data",
       "inspectEmpty": "No issues found",
       "problemsOnly": "Problems only",
       "heading": "Semantic results (link to related notes)",
@@ -1023,17 +1034,17 @@
     "inspectTitle": "Subject index inspection",
     "inspectSummary": "Notes {{total}}, missing links {{missing_mapping}}, sync status issue {{wrong_library}}, not indexed {{no_vectors}}",
     "inspectLoading": "Scanning…",
-    "inspectCopy": "Copy JSON",
+    "inspectCopy": "Copy diagnostic data",
     "inspectEmpty": "No issues found",
     "problemsOnly": "Problems only",
     "configDialog": {
       "title": "Smart search settings ({{subject}})"
     },
     "config": {
-      "chunkSize": "Chunk size",
-      "chunkOverlap": "Chunk overlap",
-      "minChunkSize": "Min chunk size",
-      "enableRerank": "Enable rerank"
+      "chunkSize": "Passage length",
+      "chunkOverlap": "Adjacent passage overlap",
+      "minChunkSize": "Minimum passage length",
+      "enableRerank": "Refine result ranking"
     }
   },
   "editor": {
@@ -1095,7 +1106,7 @@
       "drop_failed": "Drag-and-drop image insertion failed: {{error}}",
       "paste_failed": "Pasted image processing failed: {{error}}",
       "success": "Image inserted",
-      "command_failed": "Slash image upload failed: {{error}}",
+      "command_failed": "Could not insert image from slash menu: {{error}}",
       "too_large": "Image exceeds 50MB limit",
       "placeholder": "Click or drag to upload image",
       "placeholder_touch": "Tap to upload image",
@@ -1144,7 +1155,6 @@
     "no_matches": "No matches",
     "matches_count": "{{current}}/{{total}}",
     "importedNoteTitle": "Imported note",
-    "buttons": {},
     "empty_state": {
       "title": "No Note Selected",
       "description": "Select a note from the sidebar or create a new one to start.",
@@ -1179,7 +1189,7 @@
       "align_left": "Left",
       "align_center": "Center",
       "align_right": "Right",
-      "alt_text": "Alt Text",
+      "alt_text": "Image description",
       "alt_placeholder": "Describe the image...",
       "caption": "Caption",
       "caption_placeholder": "Add a caption...",
@@ -1281,7 +1291,10 @@
     "link": {
       "href_required": "Enter a link URL first",
       "input_placeholder": "Enter or paste a link…"
-    }
+    },
+    "untitled": "Untitled note",
+    "openLinkedNote": "Open linked note",
+    "promoteToStudyNote": "Save as study note"
   },
   "crepe": {
     "link": {
@@ -1447,7 +1460,7 @@
       "placeholder": "Select .zip backup file",
       "choose": "Choose file",
       "clear": "Clear",
-      "help": "Supports unified ZIP format (Markdown + metadata), also compatible with legacy AIMN format",
+      "help": "Supports unified ZIP archive (Markdown + properties), compatible with legacy note backups (.aimn)",
       "dialog_title": "Select notes library backup file"
     },
     "conflict_strategy": {
@@ -1497,7 +1510,7 @@
       "label": "Export format",
       "markdown": "Unified ZIP Format",
       "markdown_desc": "Markdown files + complete metadata, compatible with other apps",
-      "markdown_help": "Each note exported as a separate .md file (with YAML frontmatter), including attachments, version history, and preferences. Can be opened directly in standard Markdown editors."
+      "markdown_help": "Each note is exported as a standalone .md file (preserving header properties), bundled with attachments, version history, and preferences for any Markdown editor."
     },
     "scope": {
       "label": "Export scope",
@@ -1908,7 +1921,11 @@
     "unresolvedHint": "“{{target}}” does not exist yet — click to create",
     "ambiguousTitle_one": "“{{target}}” matches {{count}} note with this title. Click to choose",
     "ambiguousTitle_other": "“{{target}}” matches {{count}} notes with this title. Click to choose",
-    "cacheTruncated": "You have more than {{max}} notes; wiki links beyond that may show as unresolved"
+    "cacheTruncated": "You have more than {{max}} notes; wiki links beyond that may show as unresolved",
+    "previewClosePinned": "Close pinned card",
+    "previewOpenNote": "Open note",
+    "previewPinCard": "Pin as reference card",
+    "unresolvedTitle": "\"{{target}}\" does not exist yet — click to create note"
   },
   "wikilinkV2": {
     "createConfirm": "Create new note \"{{title}}\"?",
@@ -1966,7 +1983,16 @@
     "undo": "Undo",
     "redo": "Redo",
     "generateCards": "Generate cards",
-    "convertCornellTemplate": "Convert Cornell template"
+    "convertCornellTemplate": "Convert Cornell template",
+    "camera": "Take photo",
+    "dismissKeyboard": "Dismiss keyboard",
+    "moveBlockDown": "Move block down",
+    "moveBlockUp": "Move block up",
+    "tableAddColumn": "Add column",
+    "tableAddRow": "Add row",
+    "tableDeleteColumn": "Delete column",
+    "tableDeleteRow": "Delete row",
+    "wikilink": "Wiki link"
   },
   "generateCards": {
     "deckName": "Note cards",
@@ -2191,7 +2217,6 @@
   "tips": {
     "versionHistory": "Version history is available in the Notes panel"
   },
-  "ai": {},
   "a11y": {
     "close": "Close",
     "clear": "Clear"
@@ -2310,7 +2335,9 @@
     "count_other": "{{count}} chars selected",
     "excerptToMindmap": "Excerpt to mind map",
     "excerptToMindmapSent": "Excerpt sent; if the mind map does not change, open it and enable \"Excerpt on selection\", then retry",
-    "excerptToMindmapFailed": "Excerpt failed: the note editor is not ready"
+    "excerptToMindmapFailed": "Excerpt failed: the note editor is not ready",
+    "excerptToMindmapNoTarget": "No open mind map has \"Excerpt on selection\" enabled. Open a mind map and enable it first",
+    "quoteToChat": "Quote to chat"
   },
   "sourceMode": {
     "toggle": "Markdown source",
@@ -2381,5 +2408,269 @@
     "load_failed": "Failed to load note content",
     "print_failed": "Failed to open print dialog",
     "retry": "Retry"
+  },
+  "docxExport": {
+    "source_prefix": "Source: {{source}}",
+    "pdf_page": "p. {{page}}",
+    "fallback_pdf": "PDF",
+    "fallback_media": "Media",
+    "fallback_note": "Note",
+    "fallback_source_only": "[{{kind}} source]",
+    "media_source": "[Media source: {{source}} {{timestamp}}]",
+    "media_clip": "[Media clip {{timestamp}}]",
+    "pdf_source": "[PDF source: {{source}} p. {{pageRange}}]",
+    "pdf_pages": "[PDF p. {{pageRange}}]",
+    "cornell_cues_header": "Cues & Questions",
+    "cornell_notes_header": "Lecture & Study Notes",
+    "cornell_summary_header": "Key Summary & Review",
+    "cornell_summary_prompt": "Summarize the core takeaways, edge cases, and open questions in your own words:",
+    "callout_note": "Note",
+    "callout_tip": "Tip",
+    "callout_important": "Important",
+    "callout_warning": "Warning",
+    "callout_caution": "Caution",
+    "page_footer": "Page {{current}}"
+  },
+  "courseView": {
+    "title": "Course Outline View",
+    "all_courses": "All courses",
+    "unassigned": "Unassigned",
+    "empty": "No notes linked to this course yet"
+  },
+  "tapeMask": {
+    "toggle": "Study tape mask",
+    "reveal_all": "Reveal all",
+    "cover_all": "Cover all",
+    "hint": "Click a tape strip to reveal and check, click again to cover"
+  },
+  "dailyNote": {
+    "open_today": "Today's study journal",
+    "created": "Created today's study journal ({{date}})",
+    "errors": {
+      "invalid_date": "Invalid daily note date format. Expected YYYY-MM-DD."
+    },
+    "openFailed": "Could not open today's study journal",
+    "openToday": "Today's Journal"
+  },
+  "inlineAi": {
+    "placeholder": "Tell AI how to structure, derive, or refine this note…",
+    "accept": "Accept changes",
+    "discard": "Discard",
+    "regenerate": "Regenerate"
+  },
+  "activeRecall": {
+    "emptyHint": "No highlights or clozes in this note yet — try enabling formula masking",
+    "enter": "Active recall mask",
+    "exit": "Exit active recall",
+    "maskedItemAria": "Masked content — click or press Space to reveal and check",
+    "maskMath": "Mask formulas",
+    "progress": "Recalled {{revealed}} / {{total}}",
+    "regionLabel": "Active recall study bar",
+    "resetAll": "Reset all",
+    "revealAll": "Reveal all"
+  },
+  "ambientRelated": {
+    "copiedWhenDirty": "This note has unsaved edits — copied {{link}} to clipboard for pasting",
+    "cuesAria": "Extracted study cues",
+    "cuesPrefix": "Active cues:",
+    "emptyPrompt": "Keep writing headings or key points to surface related notes automatically.",
+    "insertWikilinkAction": "Insert link",
+    "loadFailed": "Could not load related notes right now. Please try again shortly.",
+    "loading": "Finding related notes…",
+    "noMatches": "No unlinked related notes found yet.",
+    "openCompareAction": "Open side by side",
+    "panelAria": "Related prior notes",
+    "refreshAction": "Refresh related notes",
+    "retryAction": "Retry",
+    "title": "Related Notes"
+  },
+  "backlinks": {
+    "createNote": "Create & open",
+    "dialogSubtitle": "Inspect notes referencing this page and its outgoing links. Click any item to jump directly.",
+    "dialogTitle": "Backlinks & Connections",
+    "incoming": "Backlinks",
+    "noIncoming": "No other notes link to this page yet",
+    "noOutgoing": "This note has no outgoing links to other notes yet",
+    "outgoing": "Outgoing links",
+    "unresolved": "Uncreated links"
+  },
+  "courseBase": {
+    "actions": {
+      "groupByCourse": "Group by course",
+      "todayNote": "Today's note"
+    },
+    "ariaLabel": "Course notes overview",
+    "backToEditor": "Back to editor",
+    "columns": {
+      "title": "Note title",
+      "updatedAt": "Last updated"
+    },
+    "errors": {
+      "saveFailed": "Could not save note properties. Please try again."
+    },
+    "filters": {
+      "allCourses": "All courses",
+      "allMastery": "All mastery levels",
+      "allReview": "All review schedules",
+      "allTags": "All tags",
+      "clearSearch": "Clear search",
+      "courseAria": "Filter by course",
+      "customPropColAria": "Extra property column",
+      "dueTodayOrOverdue": "Due today or overdue",
+      "masteryAria": "Filter by mastery level",
+      "noExtraPropCol": "No extra column",
+      "reset": "Reset filters",
+      "reviewAria": "Filter by review schedule",
+      "searchAria": "Search course notes",
+      "searchPlaceholder": "Filter by title, course, or chapter…",
+      "tagAria": "Filter by tag"
+    },
+    "footer": {
+      "ariaLabel": "Current view summary",
+      "courses": "Courses",
+      "dueCount": "Due or overdue",
+      "masteredRate": "Mastered rate",
+      "total": "Total notes"
+    },
+    "groupSummary": "{{count}} notes · {{mastered}} mastered",
+    "kanban": {
+      "moveAria": "Change mastery status for \"{{title}}\""
+    },
+    "openView": "Course Hub",
+    "review": {
+      "actionsAria": "Review interval for \"{{title}}\"",
+      "emptyBucket": "No notes in this review bucket.",
+      "markMastered": "Mastered",
+      "plusDays": {
+        "1": "+{{days}}d",
+        "3": "+{{days}}d",
+        "7": "+{{days}}d",
+        "30": "+{{days}}d"
+      },
+      "scheduledDate": "Scheduled: {{date}}"
+    },
+    "reviewBuckets": {
+      "overdue": "Overdue",
+      "today": "Due Today",
+      "unscheduled": "Unscheduled",
+      "upcoming": "Next 7 Days"
+    },
+    "states": {
+      "emptyFiltered": "No notes match the current filters.",
+      "emptyVault": "No study notes yet. Create a note to organize courses, mastery, and review schedules here.",
+      "loading": "Loading course notes…"
+    },
+    "table": {
+      "editFieldAria": "Edit {{field}} for \"{{title}}\"",
+      "selectMasteryAria": "Set mastery status for \"{{title}}\"",
+      "selectReviewDateAria": "Set review date for \"{{title}}\""
+    },
+    "uncategorizedCourse": "Uncategorized",
+    "views": {
+      "kanban": "Mastery Board",
+      "review": "Review Schedule",
+      "table": "Table"
+    },
+    "viewSwitcherAria": "Switch course notes view",
+    "workspaceHeader": "Course Knowledge Overview"
+  },
+  "globalGraph": {
+    "allCourses": "All courses",
+    "canvasAria": "Knowledge graph canvas",
+    "colorByCourse": "Color by course",
+    "colorByMastery": "Color by mastery",
+    "colorModeLabel": "Node color mode",
+    "courseFilterLabel": "Filter graph by course",
+    "empty": "No note nodes to display in the graph yet.",
+    "filteredSummary": "Matched {{matched}} of {{visible}} notes",
+    "fitView": "Fit all nodes",
+    "hoverMeta": "{{course}} · {{degree}} connections",
+    "noOrphans": "No unlinked orphan notes found.",
+    "orphansOnly": "Orphans only ({{count}})",
+    "reheatLayout": "Relayout graph",
+    "searchPlaceholder": "Filter by note title or course…",
+    "totalSummary": "{{visible}} notes · {{edges}} links",
+    "uncategorized": "Uncategorized",
+    "zoomIn": "Zoom in",
+    "zoomOut": "Zoom out"
+  },
+  "inlineCopilot": {
+    "closeAction": "Close command bar",
+    "cursorContext": "Current section",
+    "inputAriaLabel": "Enter an editing or study instruction for the current passage",
+    "menuLabel": "Inline AI assist",
+    "placeholder": "Type an instruction or choose an academic action below…",
+    "presets": {
+      "derive": {
+        "label": "Complete derivation",
+        "prompt": "Fill in missing intermediate derivation steps, assumptions, and logical transitions without skipping steps."
+      },
+      "latex": {
+        "label": "Format LaTeX math",
+        "prompt": "Normalize inline mathematical symbols, subscripts, superscripts, and expressions into clean LaTeX notation."
+      },
+      "refine": {
+        "label": "Refine prose",
+        "prompt": "Tighten clarity and remove redundancy while preserving technical precision and domain terminology."
+      },
+      "socratic": {
+        "label": "Self-check questions",
+        "prompt": "Pose 3 targeted Socratic questions probing boundary conditions and common misconceptions in this passage."
+      },
+      "table": {
+        "label": "Summarize as table",
+        "prompt": "Organize the core concepts, conditions, and key differences into a structured Markdown comparison table."
+      },
+      "translate": {
+        "label": "Academic translation",
+        "prompt": "Translate between Chinese and English using standard academic terminology, keeping source terms on first mention."
+      }
+    },
+    "presetsGroupLabel": "Quick academic actions",
+    "regionLabel": "Inline writing assistant",
+    "selectionContext": "{{count}} chars selected",
+    "selectionContext_one": "{{count}} char selected",
+    "selectionContext_other": "{{count}} chars selected",
+    "sendAction": "Send instruction",
+    "submitFailed": "Could not process the request. Please try again.",
+    "submitRejected": "Could not start an edit suggestion right now. Please try again shortly.",
+    "trigger": "AI assist"
+  },
+  "lectureRecorder": {
+    "closeAction": "Close lecture recorder",
+    "confusedSpotLabel": "Review this spot",
+    "errors": {
+      "finishFailed": "Could not save and synthesize the lecture recording. Please try again.",
+      "insecureContext": "Microphone recording requires a secure connection (HTTPS or localhost).",
+      "micBusy": "Microphone is currently in use by another app. Close it and try again.",
+      "noMicrophone": "No microphone device detected.",
+      "permissionDenied": "Microphone access is blocked. Allow microphone permission in system or browser settings.",
+      "unsupported": "Audio recording is not supported in this environment."
+    },
+    "finishAction": "Finish & organize",
+    "hide": "Hide lecture audio",
+    "markConfusedAction": "Mark unclear spot",
+    "open": "Lecture audio sync",
+    "pauseAction": "Pause",
+    "regionLabel": "Lecture audio recorder",
+    "resumeAction": "Resume",
+    "startAction": "Start lecture recording",
+    "statusPaused": "Recording paused",
+    "statusReady": "Type your outline during class, then replay key moments and fill in derivations",
+    "statusRecording_zero": "Syncing keystroke timeline (rewinds 4s on replay)",
+    "statusRecording_one": "Syncing keystroke timeline · {{count}} unclear spot marked",
+    "statusRecording_other": "Syncing keystroke timeline · {{count}} unclear spots marked"
+  },
+  "mathLivePreview": {
+    "badge": "Preview",
+    "emptyHint": "Type LaTeX to preview",
+    "syntaxHint": "Incomplete"
+  },
+  "transclusion": {
+    "emptySection": "The referenced section has no content yet.",
+    "loading": "Loading embedded note…",
+    "openSource": "Open source note",
+    "selfCycleGuard": "Blocked self-embedding to prevent a circular reference.",
+    "unresolved": "Embedded source not found: {{target}}"
   }
 }

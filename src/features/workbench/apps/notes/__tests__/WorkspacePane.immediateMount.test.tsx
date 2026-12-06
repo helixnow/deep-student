@@ -27,13 +27,13 @@ import type { WorkspaceTab } from '../workspaceTreeModel';
 describe('WorkspacePane immediate active tab mount & render-paused CSS', () => {
   afterEach(() => cleanup());
 
-  it('synchronously renders the active tab even on initial SSR/render pass before useEffect runs', () => {
+  it('synchronously mounts active .notes-document-host on cold render and synchronously renders UnifiedAppPanel once lazy chunk resolves (before useEffect)', async () => {
     const tabs: WorkspaceTab[] = [
       { key: 'note:n1', type: 'note', id: 'n1', title: 'First Note' },
       { key: 'note:n2', type: 'note', id: 'n2', title: 'Second Note' },
     ];
 
-    const html = renderToStaticMarkup(
+    const paneElement = (
       <WorkspacePane
         paneId="main"
         tabs={tabs}
@@ -43,12 +43,28 @@ describe('WorkspacePane immediate active tab mount & render-paused CSS', () => {
         onActivate={vi.fn()}
         onTitleChange={vi.fn()}
         onSaveStateChange={vi.fn()}
-      />,
+      />
     );
 
-    expect(html).toContain('data-testid="mock-unified-panel"');
-    expect(html).toContain('data-resource-id="n2"');
-    expect(html).not.toContain('data-nes-empty-pane');
+    // Cold render before React.lazy resolves: active document host & Suspense fallback mount synchronously, never empty pane
+    const coldHtml = renderToStaticMarkup(paneElement);
+    expect(coldHtml).toContain('class="notes-document-host"');
+    expect(coldHtml).toContain('data-resource-id="n2"');
+    expect(coldHtml).toContain('class="notes-mindmap-loading"');
+    expect(coldHtml).not.toContain('data-nes-empty-pane');
+
+    // Resolve lazy UnifiedAppPanel chunk on microtask queue
+    const view = render(paneElement);
+    const panel = await view.findByTestId('mock-unified-panel');
+    expect(panel.getAttribute('data-resource-id')).toBe('n2');
+    view.unmount();
+
+    // Warm SSR/initial render pass (no useEffect executed): active tab renders UnifiedAppPanel synchronously
+    const warmHtml = renderToStaticMarkup(paneElement);
+    expect(warmHtml).toContain('data-testid="mock-unified-panel"');
+    expect(warmHtml).toContain('data-resource-id="n2"');
+    expect(warmHtml).not.toContain('data-resource-id="n1"');
+    expect(warmHtml).not.toContain('data-nes-empty-pane');
   });
 
   it('renders newly activated tab during commit (before useEffect updates mountedKeys) when transitioning from null activeKey', () => {

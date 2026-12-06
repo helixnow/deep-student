@@ -1,0 +1,195 @@
+/*
+ * High-performance HTML5 Canvas global & subject knowledge graph styles.
+ * Uses semantic tokens, @container layout, and zero hardcoded hex colors.
+ */
+
+.notes-global-graph {
+  container: notes-global-graph / inline-size;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 20rem;
+  background-color: hsl(var(--background));
+  color: hsl(var(--foreground));
+}
+
+.notes-global-graph-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.375rem 0.5rem;
+  padding: 0.45rem 0.625rem;
+  border-bottom: 1px solid hsl(var(--border) / 65%);
+  background-color: hsl(var(--background) / 96%);
+}
+
+.notes-global-graph-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.notes-global-graph-segment {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.125rem;
+  padding: 0.125rem;
+  border: 1px solid hsl(var(--border) / 60%);
+  border-radius: var(--notes-radius-control, 6px);
+  background-color: hsl(var(--muted) / 45%);
+}
+
+.notes-global-graph-active-btn {
+  border-color: hsl(var(--border) / 80%);
+  background-color: hsl(var(--background));
+  color: hsl(var(--foreground));
+}
+
+.notes-global-graph-select {
+  height: 2rem;
+  max-width: 10rem;
+  padding: 0 0.5rem;
+  border: 1px solid hsl(var(--border) / 70%);
+  border-radius: var(--notes-radius-control, 6px);
+  background-color: hsl(var(--background));
+  color: hsl(var(--foreground));
+  font: inherit;
+  font-size: 0.75rem;
+  outline: none;
+}
+
+.notes-global-graph-select:focus-visible {
+  border-color: hsl(var(--ring));
+}
+
+.notes-global-graph-search {
+  position: relative;
+  display: inline-flex;
+  flex: 1 1 9rem;
+  align-items: center;
+  min-width: 7.5rem;
+  max-width: 14rem;
+}
+
+.notes-global-graph-search-icon {
+  position: absolute;
+  left: 0.5rem;
+  color: hsl(var(--muted-foreground));
+  pointer-events: none;
+}
+
+.notes-global-graph-search-input {
+  width: 100%;
+  height: 2rem;
+  padding: 0 0.5rem 0 1.65rem;
+  border: 1px solid hsl(var(--border) / 70%);
+  border-radius: var(--notes-radius-control, 6px);
+  background-color: hsl(var(--background));
+  color: hsl(var(--foreground));
+  font: inherit;
+  font-size: 0.75rem;
+  outline: none;
+}
+
+.notes-global-graph-search-input::placeholder {
+  color: hsl(var(--muted-foreground));
+}
+
+.notes-global-graph-search-input:focus-visible {
+  border-color: hsl(var(--ring));
+}
+
+.notes-global-graph-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 16rem;
+  overflow: hidden;
+  touch-action: none;
+}
+
+.notes-global-graph-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+
+.notes-global-graph-canvas[data-dragging='true'] {
+  cursor: grabbing;
+}
+
+.notes-global-graph-canvas[data-hover-node='true'] {
+  cursor: pointer;
+}
+
+.notes-global-graph-zoom-bar {
+  position: absolute;
+  right: 0.625rem;
+  bottom: 0.625rem;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  padding: 0.2rem;
+  border: 1px solid hsl(var(--border) / 75%);
+  border-radius: var(--notes-radius-control, 8px);
+  background-color: hsl(var(--background) / 92%);
+  box-shadow: var(--shadow-shell-soft);
+}
+
+.notes-global-graph-hud {
+  position: absolute;
+  left: 0.625rem;
+  bottom: 0.625rem;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  max-width: min(20rem, calc(100% - 9rem));
+  padding: 0.35rem 0.6rem;
+  border: 1px solid hsl(var(--border) / 70%);
+  border-radius: var(--notes-radius-control, 8px);
+  background-color: hsl(var(--background) / 92%);
+  color: hsl(var(--muted-foreground));
+  font-size: 0.75rem;
+  line-height: 1.35;
+  pointer-events: none;
+}
+
+.notes-global-graph-hud-title {
+  overflow: hidden;
+  color: hsl(var(--foreground));
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notes-global-graph-hud-meta {
+  font-variant-numeric: tabular-nums;
+}
+
+.notes-global-graph-empty {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 2rem 1rem;
+  color: hsl(var(--muted-foreground));
+  font-size: 0.8125rem;
+  text-align: center;
+}
+
+@media (pointer: coarse) {
+  .notes-global-graph-select,
+  .notes-global-graph-search-input {
+    min-height: 2.75rem;
+    font-size: 1rem;
+  }
+}

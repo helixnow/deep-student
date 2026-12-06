@@ -1,6 +1,6 @@
 /**
  * 移动端编辑器底部工具条
- * 毛玻璃底 + hairline 上边框；safe-area-inset-bottom
+ * 毛玻璃底 + hairline 上边框；统一消费 --mobile-safe-area-* 契约。
  *
  * 注意：本项目的 --background/--foreground/--border 是 HSL 三元组，
  * 必须经 hsl(var(--x) / alpha) 使用，不能直接放进 color-mix()。
@@ -27,15 +27,14 @@
   backdrop-filter: var(--composer-panel-backdrop-filter, blur(18px) saturate(140%));
   /* stylelint-disable-next-line property-no-vendor-prefix */
   -webkit-backdrop-filter: var(--composer-panel-backdrop-filter, blur(18px) saturate(140%));
-  padding-bottom: var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0));
+  padding-bottom: var(--mobile-safe-area-bottom, var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0)));
+  padding-left: var(--mobile-safe-area-left, var(--android-safe-area-left, env(safe-area-inset-left, 0)));
+  padding-right: var(--mobile-safe-area-right, var(--android-safe-area-right, env(safe-area-inset-right, 0)));
 
-  /* 键盘贴合：用 transform 抬升，避免 bottom 跳变 */
+  /* 键盘贴合：用 transform 同步抬升，禁止给键盘跟踪加缓动以免滞后于 visualViewport */
   --mobile-toolbar-keyboard-offset: 0px;
 
   transform: translateY(calc(-1 * var(--mobile-toolbar-keyboard-offset)));
-  transition:
-    transform var(--notes-hover-transition, 120ms ease),
-    visibility 0s 0s;
   will-change: transform;
 }
 
@@ -46,7 +45,7 @@
 
 /* 滚动收起：下滑阅读时滑出屏幕；visibility 延迟到位移结束，期间不可聚焦/点按 */
 .mobile-editor-toolbar[data-collapsed='true'] {
-  transform: translateY(calc(100% + var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px))));
+  transform: translateY(calc(100% + var(--mobile-safe-area-bottom, var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px)))));
   visibility: hidden;
   pointer-events: none;
   transition:
@@ -56,6 +55,15 @@
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .mobile-editor-toolbar {
+    background: hsl(var(--background));
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .mobile-editor-toolbar {
+    backdrop-filter: none;
+    /* stylelint-disable-next-line property-no-vendor-prefix */
+    -webkit-backdrop-filter: none;
     background: hsl(var(--background));
   }
 }
@@ -88,7 +96,7 @@
   }
 }
 
-/* 主行：「+」固定左端 + 中间独立横滚槽 + 右端固定展开按钮并排 */
+/* 主行：「+」固定左端 + 中间独立横滚槽 + 右端控制区并排 */
 .mobile-editor-toolbar__main-row {
   display: flex;
   flex-direction: row;
@@ -137,14 +145,22 @@
   pointer-events: none;
 }
 
-.mobile-editor-toolbar__expand {
+.mobile-editor-toolbar__right-controls {
   position: relative;
   z-index: 1;
-  flex: 0 0 44px;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
   flex-shrink: 0;
   border-left: 1px solid hsl(var(--border) / 60%);
-  border-radius: 0;
+  padding-left: 2px;
   background: hsl(var(--background) / 92%);
+}
+
+.mobile-editor-toolbar__expand,
+.mobile-editor-toolbar__dismiss {
+  flex: 0 0 44px;
+  flex-shrink: 0;
 }
 
 .mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__main-row {
@@ -156,7 +172,7 @@
   display: grid;
 
   /* 按可用宽度自动填充：窄屏 4~5 列，宽屏可放 6 列，减少空白和总高度。 */
-  grid-template-columns: repeat(auto-fit, minmax(48px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(56px, 1fr));
   gap: 2px;
   max-height: min(280px, 38svh);
   overflow-y: auto;
@@ -180,6 +196,7 @@
   min-width: 44px;
   min-height: 44px;
   height: 54px;
+  padding: 0 4px;
   flex-direction: column;
   gap: 3px;
   font-size: 11px;
@@ -216,6 +233,21 @@
     background-color var(--notes-hover-transition, 120ms ease),
     color var(--notes-hover-transition, 120ms ease),
     scale var(--m-press-dur, 120ms) var(--m-press-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.mobile-editor-toolbar .mobile-editor-toolbar__btn {
+  border: none;
+}
+
+/* 选区学习动作在折叠态直接呈现紧凑图文药丸，确保触屏划词即见 */
+.mobile-editor-toolbar:not([data-expanded='true']) .mobile-editor-toolbar__btn[data-selection-action='true'] {
+  width: auto;
+  padding: 0 10px;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  background: hsl(var(--primary) / 8%);
+  color: hsl(var(--foreground));
 }
 
 .mobile-editor-toolbar__btn:hover {

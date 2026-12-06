@@ -11,18 +11,19 @@ import React, {
 import { useTranslation } from 'react-i18next';
 import CodeMirror, { ExternalChange, type ReactCodeMirrorRef } from '@uiw/react-codemirror';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
-import { openSearchPanel } from '@codemirror/search';
+import { findNext, openSearchPanel, SearchQuery, setSearchQuery } from '@codemirror/search';
 import { EditorView, type ViewUpdate } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 import { vscodeDarkInit, vscodeLightInit } from '@uiw/codemirror-theme-vscode';
 import { DsButton } from '@/components/ui/DsButton';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import '@/styles/notes-typography.css';
 import './NoteSourceEditor.css';
 
 export interface NoteSourceEditorHandle {
   focus: () => void;
-  openSearch: () => void;
+  openSearch: (query?: string) => void;
+  insertAtCursor?: (text: string) => boolean;
 }
 
 export interface NoteSourceEditorProps {
@@ -168,6 +169,18 @@ const BASIC_SETUP = {
 
 const MARKDOWN_EXTENSION = markdown({ base: markdownLanguage });
 
+function applyOpenSearchToView(view: EditorView, query?: string): void {
+  view.focus();
+  openSearchPanel(view);
+  if (typeof query === 'string' && query.length > 0) {
+    const searchQuery = new SearchQuery({ search: query });
+    view.dispatch({ effects: setSearchQuery.of(searchQuery) });
+    if (searchQuery.valid) {
+      findNext(view);
+    }
+  }
+}
+
 export const NoteSourceEditor = forwardRef<NoteSourceEditorHandle, NoteSourceEditorProps>(
   function NoteSourceEditor(
     {
@@ -199,6 +212,7 @@ export const NoteSourceEditor = forwardRef<NoteSourceEditorHandle, NoteSourceEdi
     readOnlyRef.current = readOnly;
 
     const pendingFocusRef = useRef(false);
+    const pendingSearchRef = useRef<{ open: boolean; query?: string }>({ open: false });
 
     useImperativeHandle(
       ref,
@@ -211,11 +225,25 @@ export const NoteSourceEditor = forwardRef<NoteSourceEditorHandle, NoteSourceEdi
             pendingFocusRef.current = true;
           }
         },
-        openSearch: () => {
+        openSearch: (query?: string) => {
           const view = cmRef.current?.view;
-          if (!view) return;
+          if (!view) {
+            pendingSearchRef.current = { open: true, query };
+            return;
+          }
+          applyOpenSearchToView(view, query);
+        },
+        insertAtCursor: (text: string): boolean => {
+          const view = cmRef.current?.view;
+          if (!view || readOnlyRef.current || !text) return false;
+          const { from, to } = view.state.selection.main;
+          view.dispatch({
+            changes: { from, to, insert: text },
+            selection: { anchor: from + text.length },
+            scrollIntoView: true,
+          });
           view.focus();
-          openSearchPanel(view);
+          return true;
         },
       }),
       [],
@@ -351,6 +379,13 @@ export const NoteSourceEditor = forwardRef<NoteSourceEditorHandle, NoteSourceEdi
             readOnly={readOnly}
             onChange={handleChange}
             onCreateEditor={(view) => {
+              if (pendingSearchRef.current.open) {
+                const { query } = pendingSearchRef.current;
+                pendingSearchRef.current = { open: false };
+                pendingFocusRef.current = false;
+                requestAnimationFrame(() => applyOpenSearchToView(view, query));
+                return;
+              }
               if (pendingFocusRef.current) {
                 pendingFocusRef.current = false;
                 requestAnimationFrame(() => view.focus());

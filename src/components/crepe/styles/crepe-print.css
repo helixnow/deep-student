@@ -8,6 +8,11 @@
 /* stylelint-disable selector-class-pattern */
 @media print {
   .crepe-editor-wrapper {
+    --crepe-print-paper: #fff;
+    --crepe-print-surface: #f4f4f5;
+    --crepe-print-border: #d4d4d8;
+    --crepe-print-ink: #111;
+
     position: static;
     overflow: visible;
     width: 100%;
@@ -16,7 +21,9 @@
     min-height: auto;
     padding: 0;
     margin: 0;
-    background: hsl(var(--background));
+    color-scheme: light;
+    background: var(--crepe-print-paper);
+    color: var(--crepe-print-ink);
   }
 
   .crepe-editor-wrapper .milkdown,
@@ -24,22 +31,23 @@
   .crepe-editor-wrapper .ProseMirror {
     position: static;
     overflow: visible;
-    background: hsl(var(--background));
-    color: var(--text-primary);
+    background: var(--crepe-print-paper);
+    color: var(--crepe-print-ink);
     padding: 0;
     margin: 0;
     min-height: auto;
     caret-color: transparent;
   }
 
-  /* Hide floating/interactive editor chrome even if JS sets inline visibility */
+  /* Hide floating/interactive editor chrome & margin heading badges in print */
   .crepe-editor-wrapper .milkdown-toolbar,
   .crepe-editor-wrapper .milkdown-block-handle,
   .crepe-editor-wrapper .milkdown-slash-menu,
   .crepe-editor-wrapper .milkdown-link-tooltip,
   .crepe-editor-wrapper .notes-editor-toolbar,
   .crepe-editor-wrapper [data-milkdown-toolbar],
-  .crepe-editor-wrapper [data-milkdown-menu] {
+  .crepe-editor-wrapper [data-milkdown-menu],
+  .crepe-editor-wrapper .milkdown .ProseMirror :is(h1, h2, h3, h4)::before {
     /* stylelint-disable declaration-no-important */
     display: none !important;
     visibility: hidden !important;
@@ -47,43 +55,47 @@
   }
 
   .crepe-editor-wrapper .milkdown .ProseMirror :is(h1, h2, h3, h4, h5, h6) {
-    color: var(--text-primary);
+    color: var(--crepe-print-ink);
     break-after: avoid;
     break-inside: avoid;
   }
 
   .crepe-editor-wrapper :is(p, span, div, li, ul, ol) {
-    color: var(--text-primary);
+    color: var(--crepe-print-ink);
   }
 
   .crepe-editor-wrapper li::marker {
-    color: var(--text-primary);
+    color: var(--crepe-print-ink);
   }
 
   .crepe-editor-wrapper .milkdown .ProseMirror a {
-    color: var(--text-primary);
+    color: var(--crepe-print-ink);
     text-decoration: underline;
   }
 
-  .crepe-editor-wrapper .milkdown .ProseMirror blockquote {
-    border-left-color: var(--text-primary);
-    color: var(--text-primary);
+  .crepe-editor-wrapper .milkdown .ProseMirror blockquote,
+  .crepe-editor-wrapper .milkdown-callout {
+    border-left-color: #52525b;
+    color: var(--crepe-print-ink);
     background: transparent;
+    break-inside: avoid;
   }
 
   .crepe-editor-wrapper .milkdown .ProseMirror pre,
-  .crepe-editor-wrapper .milkdown .milkdown-code-block {
-    background: hsl(var(--muted));
-    border: 1px solid hsl(var(--border));
-    color: var(--text-primary);
+  .crepe-editor-wrapper .milkdown .milkdown-code-block,
+  .crepe-editor-wrapper .mermaid-preview,
+  .crepe-editor-wrapper .milkdown-latex-block {
+    background: var(--crepe-print-surface);
+    border: 1px solid var(--crepe-print-border);
+    color: var(--crepe-print-ink);
     break-inside: avoid;
   }
 
   .crepe-editor-wrapper .milkdown :not(pre) > code,
   .crepe-editor-wrapper code {
-    background: hsl(var(--muted));
-    border: 1px solid hsl(var(--border));
-    color: var(--text-primary);
+    background: var(--crepe-print-surface);
+    border: 1px solid var(--crepe-print-border);
+    color: var(--crepe-print-ink);
   }
 
   .crepe-editor-wrapper .milkdown-code-block .cm-editor,
@@ -91,8 +103,8 @@
   .crepe-editor-wrapper .cm-content,
   .crepe-editor-wrapper .milkdown-code-block .cm-gutters,
   .crepe-editor-wrapper .cm-line {
-    background: hsl(var(--muted));
-    color: var(--text-primary);
+    background: var(--crepe-print-surface);
+    color: var(--crepe-print-ink);
   }
 
   .crepe-editor-wrapper table {
@@ -104,14 +116,14 @@
   .crepe-editor-wrapper .milkdown .milkdown-table-block td,
   .crepe-editor-wrapper th,
   .crepe-editor-wrapper td {
-    border: 1px solid var(--text-primary);
-    background: hsl(var(--background));
-    color: var(--text-primary);
+    border: 1px solid #3f3f46;
+    background: var(--crepe-print-paper);
+    color: var(--crepe-print-ink);
   }
 
   .crepe-editor-wrapper .milkdown .milkdown-table-block th,
   .crepe-editor-wrapper th {
-    background: hsl(var(--muted));
+    background: var(--crepe-print-surface);
   }
 
   .crepe-editor-wrapper img {
@@ -120,7 +132,7 @@
   }
 
   .crepe-editor-wrapper .milkdown .ProseMirror hr {
-    border-color: var(--text-primary);
+    border-color: var(--crepe-print-border);
   }
 
   .crepe-editor-wrapper input[type='checkbox'] {
@@ -129,17 +141,17 @@
 
   .crepe-editor-wrapper .katex,
   .crepe-editor-wrapper .katex-display {
-    color: var(--text-primary);
+    color: var(--crepe-print-ink);
   }
 
   .crepe-editor-wrapper .milkdown .milkdown-code-block .preview-panel {
-    background: hsl(var(--muted));
-    border: 1px solid hsl(var(--border));
+    background: var(--crepe-print-paper);
+    border: 1px solid var(--crepe-print-border);
   }
 
   .crepe-editor-wrapper .milkdown-code-block .preview-panel .preview {
-    background: var(--surface-elevated);
-    color: var(--text-primary);
+    background: var(--crepe-print-paper);
+    color: var(--crepe-print-ink);
   }
 }
 /* stylelint-enable selector-class-pattern */

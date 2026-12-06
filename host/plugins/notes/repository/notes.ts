@@ -11,6 +11,7 @@ import { parsePropsCell, normalizeNoteProps } from './props.ts';
 import { noteFormatRepository } from './format.ts';
 import { noteRevisionRepository } from './revisions.ts';
 import { noteResourceRepos, vfsRepoCall } from './resource-deps.ts';
+import { runWithoutChangeLogEcho } from '../../vfs-repos/api.ts';
 import { notesLog } from './log.ts';
 import { decodeJson } from './json.ts';
 import { charCount, rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
@@ -282,6 +283,270 @@ function markdownCodeRanges(content: string): Array<[number, number]> {
   return ranges;
 }
 
+const STATIC_EMBED_MEDIA_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|avif|bmp|ico|tiff?|heic|heif|pdf|mp3|wav|m4a|ogg|flac|aac|opus|mp4|webm|mov|mkv)$/i;
+
+function firstDelimIndex(text: string, ascii: string, fullwidth: string): number {
+  const a = text.indexOf(ascii);
+  const f = text.indexOf(fullwidth);
+  return a < 0 ? f : (f < 0 ? a : Math.min(a, f));
+}
+
+function parseNoteAliasesValue(raw: unknown): string[] {
+  let items: unknown[] = [];
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = rustTrim(raw);
+    if (trimmed.length === 0) return [];
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        const parsed: unknown = decodeJson(trimmed);
+        items = Array.isArray(parsed) ? parsed : trimmed.split(/[,，;；\r\n]+/);
+      } catch {
+        items = trimmed.split(/[,，;；\r\n]+/);
+      }
+    } else {
+      items = trimmed.split(/[,，;；\r\n]+/);
+    }
+  } else if (typeof raw === 'number') {
+    items = [String(raw)];
+  } else {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    if (typeof item !== 'string' && typeof item !== 'number') continue;
+    const text = rustTrim(String(item));
+    const lower = text.toLowerCase();
+    if (text.length === 0 || seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(text);
+  }
+  return out;
+}
+
+function extractNoteAliasesFromPropsObject(props: unknown): string[] {
+  if (props === null || props === undefined || typeof props !== 'object' || Array.isArray(props)) return [];
+  const combined: string[] = [];
+  const seen = new Set<string>();
+  for (const [key, value] of Object.entries(props as Record<string, unknown>)) {
+    const lowerKey = rustTrim(key).toLowerCase();
+    if (lowerKey !== 'aliases' && lowerKey !== 'alias') continue;
+    for (const alias of parseNoteAliasesValue(value)) {
+      const lower = alias.toLowerCase();
+      if (!seen.has(lower)) { seen.add(lower); combined.push(alias); }
+    }
+  }
+  return combined;
+}
+
+function extractNoteAliasesFromPropsRaw(rawProps: string | null): string[] {
+  if (rawProps === null || rustTrim(rawProps).length === 0) return [];
+  try {
+    const parsed: unknown = decodeJson(rawProps);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return extractNoteAliasesFromPropsObject(parsed as Record<string, unknown>);
+    }
+  } catch (error) {
+    notesLog.debugError('[VFS::NoteRepo] malformed props during alias link scan', error);
+  }
+  return [];
+}
+
+function stripMarkdownExt(value: string): string {
+  return rustTrim(value.replace(/\.(?:md|markdown)$/i, ''));
+}
+
+function normalizeUnresolvedLinkNorm(rawDisplayTitle: string): string {
+  const trimmed = rustTrim(rawDisplayTitle);
+  if (!trimmed.includes('/') && !trimmed.includes('\\')) return trimmed.toLowerCase();
+  const segments = trimmed.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    .split('/').map((seg) => rustTrim(seg)).filter((seg) => seg.length > 0);
+  return segments.length === 0 ? trimmed.toLowerCase() : segments.join('/').toLowerCase();
+}
+
+interface CatalogNoteEntry {
+  id: string;
+  title: string;
+  titleLower: string;
+  strippedTitleLower: string;
+  lowerAliases: string[];
+  folderLowers: string[];
+}
+
+function hasVfsFolderTables(conn: SqlExecutor): boolean {
+  try {
+    return Number(conn.get<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('folders','folder_items')",
+    )?.count ?? 0) === 2;
+  } catch (error) {
+    notesLog.debugError('[VFS::NoteRepo] folder table probe failed', error);
+    return false;
+  }
+}
+
+function buildNoteFolderPathsMap(conn: SqlExecutor): Map<string, string[]> {
+  const byNoteId = new Map<string, string[]>();
+  if (!hasVfsFolderTables(conn)) return byNoteId;
+  const activeFolders = new Map<string, { parentId: string | null; title: string }>();
+  for (const row of conn.all<{ id: string; parent_id: string | null; title: string }>(
+    'SELECT id, parent_id, title FROM folders WHERE deleted_at IS NULL',
+  )) {
+    activeFolders.set(row.id, { parentId: row.parent_id, title: rustTrim(row.title) });
+  }
+  const cache = new Map<string, string | null>();
+  const resolveLower = (folderId: string): string | null => {
+    if (cache.has(folderId)) return cache.get(folderId) ?? null;
+    const segments: string[] = [];
+    const visited = new Set<string>();
+    let cur: string | null = folderId;
+    while (cur !== null) {
+      if (visited.has(cur)) { cache.set(folderId, null); return null; }
+      visited.add(cur);
+      const folder = activeFolders.get(cur);
+      if (folder === undefined) { cache.set(folderId, null); return null; }
+      if (folder.title.length > 0) segments.push(folder.title);
+      cur = folder.parentId;
+    }
+    const joined = segments.reverse().join('/').toLowerCase();
+    cache.set(folderId, joined);
+    return joined;
+  };
+  for (const row of conn.all<{ item_id: string; folder_id: string | null }>(
+    "SELECT item_id, folder_id FROM folder_items WHERE item_type='note' AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC",
+  )) {
+    const folderLower = row.folder_id === null ? '' : resolveLower(row.folder_id);
+    if (folderLower === null) continue;
+    const list = byNoteId.get(row.item_id);
+    if (list === undefined) byNoteId.set(row.item_id, [folderLower]);
+    else if (!list.includes(folderLower)) list.push(folderLower);
+  }
+  return byNoteId;
+}
+
+function createNoteLinkResolutionCatalog(conn: SqlExecutor) {
+  let entries: CatalogNoteEntry[] | null = null;
+  let foldersLoaded = false;
+  const ensureEntries = (withFolders: boolean): CatalogNoteEntry[] => {
+    if (entries === null) {
+      entries = conn.all<{ id: string; title: string; props: string | null }>(
+        'SELECT id, title, props FROM notes WHERE deleted_at IS NULL ORDER BY id ASC',
+      ).map((row) => {
+        const trimmedTitle = rustTrim(row.title);
+        return {
+          id: row.id,
+          title: row.title,
+          titleLower: trimmedTitle.toLowerCase(),
+          strippedTitleLower: stripMarkdownExt(trimmedTitle).toLowerCase(),
+          lowerAliases: extractNoteAliasesFromPropsRaw(row.props).map((a) => a.toLowerCase()),
+          folderLowers: [],
+        };
+      });
+    }
+    if (withFolders && !foldersLoaded) {
+      foldersLoaded = true;
+      const folderMap = buildNoteFolderPathsMap(conn);
+      for (const entry of entries) entry.folderLowers = folderMap.get(entry.id) ?? [''];
+    }
+    return entries;
+  };
+
+  return {
+    resolveByTitle(target: string): { id: string; title: string } | undefined {
+      const list = ensureEntries(false);
+      const lower = rustTrim(target).toLowerCase();
+      for (const item of list) if (item.titleLower === lower) return { id: item.id, title: item.title };
+      const stripped = stripMarkdownExt(target).toLowerCase();
+      if (stripped.length > 0 && stripped !== lower) {
+        for (const item of list) if (item.titleLower === stripped) return { id: item.id, title: item.title };
+      }
+      return undefined;
+    },
+    resolveByPath(rawTarget: string): { id: string; title: string } | undefined {
+      const trimmedRaw = rustTrim(rawTarget);
+      if (!trimmedRaw.includes('/') && !trimmedRaw.includes('\\')) return undefined;
+      const slashNorm = trimmedRaw.replace(/\\/g, '/');
+      const segments = slashNorm.replace(/^\/+|\/+$/g, '').split('/').map((s) => rustTrim(s)).filter((s) => s.length > 0);
+      if (segments.length === 0) return undefined;
+      const requireExact = slashNorm.startsWith('/') || segments.length === 1;
+      const targetFolderLower = segments.length > 1 ? segments.slice(0, -1).join('/').toLowerCase() : '';
+      const leaf = segments[segments.length - 1]!;
+      const leafLower = leaf.toLowerCase();
+      const strippedLeaf = stripMarkdownExt(leaf).toLowerCase();
+      const list = ensureEntries(true);
+      for (const item of list) {
+        if (item.folderLowers.includes(targetFolderLower) && item.titleLower === leafLower) return { id: item.id, title: item.title };
+      }
+      if (strippedLeaf.length > 0 && strippedLeaf !== leafLower) {
+        for (const item of list) {
+          if (item.folderLowers.includes(targetFolderLower) && (item.titleLower === strippedLeaf || item.strippedTitleLower === strippedLeaf)) {
+            return { id: item.id, title: item.title };
+          }
+        }
+      }
+      if (!requireExact && targetFolderLower.length > 0) {
+        const suffix = `/${targetFolderLower}`;
+        for (const item of list) {
+          if (item.folderLowers.some((f) => f.endsWith(suffix)) && item.titleLower === leafLower) return { id: item.id, title: item.title };
+        }
+        if (strippedLeaf.length > 0 && strippedLeaf !== leafLower) {
+          for (const item of list) {
+            if (item.folderLowers.some((f) => f.endsWith(suffix)) && (item.titleLower === strippedLeaf || item.strippedTitleLower === strippedLeaf)) {
+              return { id: item.id, title: item.title };
+            }
+          }
+        }
+      }
+      return undefined;
+    },
+    resolveByAlias(target: string): { id: string; title: string } | undefined {
+      const list = ensureEntries(false);
+      const lower = rustTrim(target).toLowerCase();
+      for (const item of list) if (item.lowerAliases.includes(lower)) return { id: item.id, title: item.title };
+      return undefined;
+    },
+  };
+}
+
+function collectNoteUnresolvedMatchNorms(conn: SqlExecutor, note: VfsNote): string[] {
+  const norms = new Set<string>();
+  const titleLower = rustTrim(note.title).toLowerCase();
+  if (titleLower.length > 0) norms.add(titleLower);
+  for (const alias of extractNoteAliasesFromPropsObject(note.props)) {
+    const lower = rustTrim(alias).toLowerCase();
+    if (lower.length > 0) norms.add(lower);
+  }
+  if (titleLower.length > 0 && hasVfsFolderTables(conn)) {
+    for (const mount of conn.all<{ folder_id: string | null }>(
+      "SELECT folder_id FROM folder_items WHERE item_type='note' AND item_id=?1 AND deleted_at IS NULL",
+      [note.id],
+    )) {
+      if (mount.folder_id === null) continue;
+      const segments: string[] = [];
+      const visited = new Set<string>();
+      let cur: string | null = mount.folder_id;
+      let broken = false;
+      while (cur !== null) {
+        if (visited.has(cur)) { broken = true; break; }
+        visited.add(cur);
+        const folder: { parent_id: string | null; title: string } | undefined = conn.get(
+          'SELECT parent_id, title FROM folders WHERE id=?1 AND deleted_at IS NULL', [cur]);
+        if (folder === undefined) { broken = true; break; }
+        const seg = rustTrim(folder.title);
+        if (seg.length > 0) segments.push(seg.toLowerCase());
+        cur = folder.parent_id;
+      }
+      if (broken || segments.length === 0) continue;
+      segments.reverse();
+      for (let i = 0; i < segments.length; i += 1) {
+        norms.add(`${segments.slice(i).join('/')}/${titleLower}`);
+      }
+    }
+  }
+  return [...norms];
+}
+
 export function extractNoteLinks(content: string): ParsedNoteLink[] {
   const SCHEME = 'note://';
   const links: ParsedNoteLink[] = [];
@@ -289,39 +554,63 @@ export function extractNoteLinks(content: string): ParsedNoteLink[] {
   const inCode = (position: number) => codeRanges.some(([start, end]) => position >= start && position < end);
   const wikiRanges: Array<[number, number]> = [];
 
-  let cursor = 0;
-  while (true) {
-    const relative = content.indexOf('[[', cursor);
-    if (relative < 0) break;
-    const start = relative;
-    const innerStart = start + 2;
-    const close = content.indexOf(']]', innerStart);
-    if (close < 0) break;
-    const inner = content.slice(innerStart, close);
-    cursor = close + 2;
-    if (inner.includes('\n')) continue;
-    const startByte = byteLengthPrefix(content, start);
-    const endByte = byteLengthPrefix(content, close + 2);
-    wikiRanges.push([startByte, endByte]);
-    if (inCode(startByte)) continue;
-    const pipe = inner.indexOf('|');
-    const targetPart = pipe < 0 ? inner : inner.slice(0, pipe);
-    const alias = pipe < 0 ? null : rustTrim(inner.slice(pipe + 1)) || null;
-    const hash = targetPart.indexOf('#');
-    const targetRaw = hash < 0 ? targetPart : targetPart.slice(0, hash);
-    const heading = hash < 0 ? null : rustTrim(targetPart.slice(hash + 1)) || null;
-    const target = rustTrim(targetRaw);
-    if (target.length === 0) continue;
-    if (target.startsWith(SCHEME)) {
-      const id = rustTrim(target.slice(SCHEME.length));
-      if (id.length === 0) continue;
-      links.push({ raw_target: id, heading, alias, position: startByte, kind: 'noteref' });
-    } else {
-      links.push({ raw_target: target, heading, alias, position: startByte, kind: 'wikilink' });
-    }
-  }
+  const scanBracketLinks = (openDelim: '[[' | '【【', closeDelim: ']]' | '】】'): void => {
+    let cursor = 0;
+    while (true) {
+      const bracketStart = content.indexOf(openDelim, cursor);
+      if (bracketStart < 0) break;
+      const innerStart = bracketStart + openDelim.length;
+      const close = content.indexOf(closeDelim, innerStart);
+      if (close < 0) break;
+      const inner = content.slice(innerStart, close);
+      const nestedOpen = inner.lastIndexOf(openDelim);
+      if (nestedOpen >= 0) { cursor = innerStart + nestedOpen; continue; }
+      cursor = close + closeDelim.length;
+      if (inner.includes('\n') || inner.includes('\r')) continue;
 
-  cursor = 0;
+      const prevChar = bracketStart > 0 ? content.charAt(bracketStart - 1) : '';
+      const isEmbed = prevChar === '!' || prevChar === '！';
+      const tokenStart = isEmbed ? bracketStart - 1 : bracketStart;
+      const startByte = byteLengthPrefix(content, tokenStart);
+      const bracketStartByte = isEmbed ? byteLengthPrefix(content, bracketStart) : startByte;
+      const endByte = byteLengthPrefix(content, close + closeDelim.length);
+      if (wikiRanges.some(([rStart, rEnd]) => bracketStartByte >= rStart && bracketStartByte < rEnd)) continue;
+      wikiRanges.push([startByte, endByte]);
+      if (inCode(startByte) || inCode(bracketStartByte)) continue;
+
+      const pipe = firstDelimIndex(inner, '|', '｜');
+      const targetPart = pipe < 0 ? inner : inner.slice(0, pipe);
+      const alias = pipe < 0 ? null : rustTrim(inner.slice(pipe + 1)) || null;
+      const hash = firstDelimIndex(targetPart, '#', '＃');
+      const targetRaw = hash < 0 ? targetPart : targetPart.slice(0, hash);
+      let heading: string | null = null;
+      if (hash >= 0) {
+        const fragment = rustTrim(targetPart.slice(hash + 1));
+        if (fragment.startsWith('^')) {
+          const blockId = rustTrim(fragment.slice(1));
+          heading = blockId.length > 0 ? `^${blockId}` : null;
+        } else if (fragment.length > 0) {
+          heading = fragment;
+        }
+      }
+      const target = rustTrim(targetRaw);
+      if (target.length === 0) continue;
+      if (target.startsWith(SCHEME)) {
+        const id = rustTrim(target.slice(SCHEME.length));
+        if (id.length === 0) continue;
+        links.push({ raw_target: id, heading, alias, position: startByte, kind: 'noteref' });
+      } else {
+        const cleanMedia = rustTrim(target.split('?')[0] ?? '');
+        if (isEmbed && STATIC_EMBED_MEDIA_EXT_RE.test(cleanMedia)) continue;
+        links.push({ raw_target: target, heading, alias, position: startByte, kind: 'wikilink' });
+      }
+    }
+  };
+
+  scanBracketLinks('[[', ']]');
+  scanBracketLinks('【【', '】】');
+
+  let cursor = 0;
   while (true) {
     const relative = content.indexOf(SCHEME, cursor);
     if (relative < 0) break;
@@ -382,7 +671,9 @@ export const noteRepository = {
   },
 
   rewriteTagsWithoutTouchingUpdatedAtWithConn(conn: SqlExecutor, noteId: string, tagsJson: string): void {
-    conn.run('UPDATE notes SET tags = ?1 WHERE id = ?2', [tagsJson, noteId]);
+    runWithoutChangeLogEcho(conn, 'notes', () => {
+      conn.run('UPDATE notes SET tags = ?1 WHERE id = ?2', [tagsJson, noteId]);
+    });
   },
 
   getNoteWithContent(id: string, conn?: SqlExecutor): [VfsNote, string] | null {
@@ -391,14 +682,22 @@ export const noteRepository = {
     return [note, this.getNoteContent(id, conn) ?? ''];
   },
 
-  createNote(params: { title: string; content: string; tags?: string[] }, conn?: SqlExecutor): VfsNote {
+  createNote(params: { title: string; content: string; tags?: string[]; props?: Record<string, unknown> | null; isFavorite?: boolean }, conn?: SqlExecutor): VfsNote {
     return this.createNoteWithConn(connection(conn), params);
   },
 
-  createNoteWithConn(conn: SqlExecutor, params: { title: string; content: string; tags?: string[] }, noteId = `note_${nanoid(10)}`): VfsNote {
+  createNoteWithConn(
+    conn: SqlExecutor,
+    params: { title: string; content: string; tags?: string[]; props?: Record<string, unknown> | null; isFavorite?: boolean },
+    noteId = `note_${nanoid(10)}`,
+  ): VfsNote {
     validateTitle(params.title);
     const tags = params.tags ?? [];
     validateTags(tags);
+    const normalizedProps = params.props !== undefined && params.props !== null
+      ? normalizeNoteProps(params.props)
+      : { raw: null, value: null };
+    const isFavorite = params.isFavorite === true;
     const hash = computeHashWithSalt(params.content, noteId);
     try {
       conn.exec('SAVEPOINT create_note');
@@ -411,8 +710,8 @@ export const noteRepository = {
     try {
       const resource = createOrReuse(conn, 'note', params.content, hash, noteId, 'notes');
       const now = toRfc3339Opts(nowEpochNanos(), 'Millis', true);
-      conn.run('INSERT INTO notes (id, resource_id, title, tags, is_favorite, created_at, updated_at) VALUES (?1,?2,?3,?4,0,?5,?6)',
-        [noteId, resource.resourceId, params.title, JSON.stringify(tags), now, now]);
+      conn.run('INSERT INTO notes (id, resource_id, title, tags, is_favorite, created_at, updated_at, props) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)',
+        [noteId, resource.resourceId, params.title, JSON.stringify(tags), isFavorite ? 1 : 0, now, now, normalizedProps.raw]);
       vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.bindNoteSourceIdWithConn(conn, resource.resourceId, noteId));
       const parsed = extractNoteLinks(params.content);
       if (parsed.length > 0) this.replaceNoteLinks(conn, noteId, parsed);
@@ -422,7 +721,7 @@ export const noteRepository = {
       noteRevisionRepository.snapshot(conn, noteId, 'created');
       note = {
         id: noteId, resourceId: resource.resourceId, title: params.title, tags,
-        isFavorite: false, createdAt: now, updatedAt: now, deletedAt: null, props: null,
+        isFavorite, createdAt: now, updatedAt: now, deletedAt: null, props: normalizedProps.value,
       };
     } catch (error) {
       try {
@@ -914,8 +1213,16 @@ export const noteRepository = {
     conn.exec('SAVEPOINT vfs_note_purge_tx');
     try {
       vfsRepoCall(() => noteResourceRepos().folders.removeItemByItemId(conn, 'note', id));
+      // Only notes already placed in the soft-deleted trash may release auto-pinned revisions
+      // (`before_sync`, `before_restore`, `transfer`) on permanent purge; live notes keep
+      // `trg_note_revisions_protect_purge` enforcement intact.
+      if (note.deletedAt !== null) {
+        conn.run('UPDATE note_document_revisions SET pinned=0 WHERE note_id=?1 AND pinned!=0', [id]);
+        conn.run('DELETE FROM note_document_revisions WHERE note_id=?1', [id]);
+      }
       const deleted = conn.run('DELETE FROM notes WHERE id=?1', [id]).changes;
       if (deleted === 0) databaseFailure(`Note record disappeared during deletion: ${id}. This may indicate a race condition.`);
+      noteRevisionRepository.discardUnpublishedHistoryLogs(conn);
       const resourceIds = new Set<string>([note.resourceId]);
       for (const row of conn.all<{ id: string }>("SELECT id FROM resources WHERE source_id=?1 AND source_table='notes'", [id])) {
         resourceIds.add(row.id);
@@ -984,7 +1291,12 @@ export const noteRepository = {
     return Number(connection(conn).get<{ count: number }>('SELECT COUNT(*) AS count FROM notes WHERE deleted_at IS NOT NULL')?.count ?? 0);
   },
 
-  createNoteInFolder(params: { title: string; content: string; tags?: string[] }, folderId: string | null, conn?: SqlExecutor, noteId?: string): VfsNote {
+  createNoteInFolder(
+    params: { title: string; content: string; tags?: string[]; props?: Record<string, unknown> | null; isFavorite?: boolean },
+    folderId: string | null,
+    conn?: SqlExecutor,
+    noteId?: string,
+  ): VfsNote {
     const executor = connection(conn);
     return noteTransaction(executor, () => {
       if (noteId) {
@@ -996,7 +1308,12 @@ export const noteRepository = {
     });
   },
 
-  createNoteInFolderUncommitted(conn: SqlExecutor, params: { title: string; content: string; tags?: string[] }, folderId: string | null, noteId?: string): VfsNote {
+  createNoteInFolderUncommitted(
+    conn: SqlExecutor,
+    params: { title: string; content: string; tags?: string[]; props?: Record<string, unknown> | null; isFavorite?: boolean },
+    folderId: string | null,
+    noteId?: string,
+  ): VfsNote {
     // note_repo.rs delegates folder validation and membership to VfsFolderRepo.
     if (folderId !== null && !vfsRepoCall(() => noteResourceRepos().folders.folderExists(conn, folderId))) {
       notFound('Folder', folderId);
@@ -1043,24 +1360,39 @@ export const noteRepository = {
     conn.exec('SAVEPOINT replace_note_links');
     try {
       conn.run('DELETE FROM note_links WHERE source_id=?1', [sourceId]);
+      let catalog: ReturnType<typeof createNoteLinkResolutionCatalog> | null = null;
+      const getCatalog = () => (catalog ??= createNoteLinkResolutionCatalog(conn));
       let written = 0;
       for (const link of parsed) {
         const target = rustTrim(link.raw_target);
         if (target.length === 0) continue;
-        let resolved: { id: string; title: string } | undefined;
-        if (link.kind === 'noteref' || target.startsWith('note_')) {
-          resolved = conn.get<{ id: string; title: string }>('SELECT id, title FROM notes WHERE id=?1 AND deleted_at IS NULL', [target]);
-        }
+        let resolved = conn.get<{ id: string; title: string }>(
+          'SELECT id, title FROM notes WHERE id=?1 AND deleted_at IS NULL', [target]);
         if (resolved === undefined && link.kind === 'wikilink') {
-          resolved = conn.get<{ id: string; title: string }>(
-            'SELECT id, title FROM notes WHERE deleted_at IS NULL AND title=?1 COLLATE NOCASE ORDER BY id ASC LIMIT 1', [target]);
+          if (target.includes('/') || target.includes('\\')) {
+            const cat = getCatalog();
+            resolved = cat.resolveByPath(target) ?? cat.resolveByTitle(target) ?? cat.resolveByAlias(target);
+          } else {
+            const asciiOrCaseless = !/[^\x00-\x7f]/.test(target) || target.toLowerCase() === target.toUpperCase();
+            if (asciiOrCaseless) {
+              resolved = conn.get<{ id: string; title: string }>(
+                'SELECT id, title FROM notes WHERE deleted_at IS NULL AND title=?1 COLLATE NOCASE ORDER BY id ASC LIMIT 1', [target]);
+            }
+            if (resolved === undefined) {
+              const cat = getCatalog();
+              resolved = cat.resolveByTitle(target) ?? cat.resolveByAlias(target);
+            }
+          }
         }
         const targetId = resolved?.id ?? null;
         const displayTitle = resolved?.title ?? target;
+        const normTitle = resolved !== undefined
+          ? rustTrim(displayTitle).toLowerCase()
+          : normalizeUnresolvedLinkNorm(displayTitle);
         conn.run(`INSERT OR REPLACE INTO note_links
           (source_id, position, target_id, target_title, target_title_norm, heading, alias, link_type)
           VALUES (?1,?2,?3,?4,?5,?6,?7,?8)`,
-        [sourceId, link.position, targetId, displayTitle, rustTrim(displayTitle).toLowerCase(), link.heading, link.alias, link.kind]);
+        [sourceId, link.position, targetId, displayTitle, normTitle, link.heading, link.alias, link.kind]);
         written += 1;
       }
       conn.exec('RELEASE replace_note_links');
@@ -1083,12 +1415,21 @@ export const noteRepository = {
     const executor = connection(conn);
     const note = this.getNote(id, executor);
     if (note === null) notFound('Note', id);
+    const normTerms = collectNoteUnresolvedMatchNorms(executor, note);
+    const sql = normTerms.length > 0
+      ? `SELECT l.source_id, n.title, l.heading, l.alias, l.position, n.updated_at
+         FROM note_links l JOIN notes n ON n.id=l.source_id AND n.deleted_at IS NULL
+         WHERE l.source_id != ?
+           AND (l.target_id = ? OR (l.target_id IS NULL AND l.target_title_norm IN (${normTerms.map(() => '?').join(',')})))
+         ORDER BY n.updated_at DESC, l.source_id ASC, l.position ASC`
+      : `SELECT l.source_id, n.title, l.heading, l.alias, l.position, n.updated_at
+         FROM note_links l JOIN notes n ON n.id=l.source_id AND n.deleted_at IS NULL
+         WHERE l.source_id != ? AND l.target_id = ?
+         ORDER BY n.updated_at DESC, l.source_id ASC, l.position ASC`;
+    const params: SqlParam[] = normTerms.length > 0 ? [id, id, ...normTerms] : [id, id];
     return executor.all<{
       source_id: string; title: string; heading: string | null; alias: string | null; position: number; updated_at: string;
-    }>(`SELECT l.source_id, n.title, l.heading, l.alias, l.position, n.updated_at
-       FROM note_links l JOIN notes n ON n.id=l.source_id AND n.deleted_at IS NULL
-       WHERE l.source_id != ?1 AND (l.target_id=?1 OR (l.target_id IS NULL AND l.target_title_norm=?2))
-       ORDER BY n.updated_at DESC, l.source_id ASC, l.position ASC`, [id, rustTrim(note.title).toLowerCase()])
+    }>(sql, params)
       .map((row) => ({
         sourceId: row.source_id, sourceTitle: row.title, heading: row.heading, alias: row.alias,
         position: Number(row.position), sourceUpdatedAt: row.updated_at,
@@ -1129,14 +1470,38 @@ export const noteRepository = {
     const note = this.getNote(id, executor);
     if (note === null) notFound('Note', id);
     const title = rustTrim(note.title);
-    if (title.length === 0 || charCount(title) < 2) return [];
-    const linked = new Set(executor.all<{ source_id: string }>(
-      `SELECT DISTINCT source_id FROM note_links WHERE target_id=?1 OR (target_id IS NULL AND target_title_norm=?2)`,
-      [id, title.toLowerCase()]).map((row) => row.source_id));
+    const aliases = extractNoteAliasesFromPropsObject(note.props);
+    const searchTerms: string[] = [];
+    const seenSearchLower = new Set<string>();
+    for (const candidateTerm of [title, ...aliases]) {
+      const trimmed = rustTrim(candidateTerm);
+      const lower = trimmed.toLowerCase();
+      if (trimmed.length === 0 || charCount(trimmed) < 2 || seenSearchLower.has(lower)) continue;
+      seenSearchLower.add(lower);
+      searchTerms.push(trimmed);
+    }
+    if (searchTerms.length === 0) return [];
+
+    const normTerms = collectNoteUnresolvedMatchNorms(executor, note);
+    const linkedSql = normTerms.length > 0
+      ? `SELECT DISTINCT source_id FROM note_links WHERE target_id = ? OR (target_id IS NULL AND target_title_norm IN (${normTerms.map(() => '?').join(',')}))`
+      : 'SELECT DISTINCT source_id FROM note_links WHERE target_id = ?';
+    const linkedParams: SqlParam[] = normTerms.length > 0 ? [id, ...normTerms] : [id];
+    const linked = new Set(executor.all<{ source_id: string }>(linkedSql, linkedParams).map((row) => row.source_id));
+
     const fetch = Math.min(200, Math.max(limit, limit * 3));
-    return this.searchNotesWithSnippets(title, fetch, executor)
-      .filter(([candidate]) => candidate.id !== id && !linked.has(candidate.id))
-      .slice(0, limit);
+    const merged: Array<[VfsNote, string | null]> = [];
+    const seenNoteIds = new Set<string>([id]);
+    for (const term of searchTerms) {
+      for (const [candidate, snippet] of this.searchNotesWithSnippets(term, fetch, executor)) {
+        if (seenNoteIds.has(candidate.id) || linked.has(candidate.id)) continue;
+        seenNoteIds.add(candidate.id);
+        merged.push([candidate, snippet]);
+        if (merged.length >= limit && searchTerms.length === 1) break;
+      }
+      if (merged.length >= limit) break;
+    }
+    return merged.slice(0, limit);
   },
 
   rebuildNoteLinks(batchSize: number): { noteCount: number; linkCount: number } {

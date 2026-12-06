@@ -9,7 +9,6 @@ import {
   TreeStructure,
 } from '@phosphor-icons/react';
 import type { DstuNode } from '@/dstu';
-import UnifiedAppPanel from '@/features/learning-hub/apps/UnifiedAppPanel';
 import type { NoteBreadcrumbItem } from '@/features/notes/components/NotesEditorHeader';
 import { NotesChromeSlotVisibleContext } from '@/features/notes/notesChromeSlot';
 import { DsButton } from '@/components/ui/DsButton';
@@ -21,6 +20,12 @@ import {
   type WorkspaceTab,
 } from '../workspaceTreeModel';
 import { ResourceGlyph } from './WorkspaceTabStrip';
+
+// 笔记编辑器宿主懒加载：UnifiedAppPanel 级联拉入 Milkdown/Crepe/CodeMirror/KaTeX，
+// 空工作区或仅展示导图标签时按需加载，避免拖入首屏启动 chunk。
+const UnifiedAppPanel = React.lazy(
+  () => import('@/features/learning-hub/apps/UnifiedAppPanel'),
+);
 
 // 导图视图懒加载：@xyflow/react 体积大，只有导图标签页真正展示时才拉取，
 // 避免拖入 Notes 窗口启动 chunk（加载态用下方轻量占位）
@@ -130,7 +135,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
             </p>
             <div className="nes-empty-pane__actions">
               <DsButton
-                variant="outline"
+                variant="default"
                 size="sm"
                 className="nes-action"
                 onClick={() => onCreateNote?.()}
@@ -221,22 +226,24 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
             <div className="notes-document-host" hidden={!visible} key={tab.key}>
               {tab.type === 'note' ? (
                 <NotesChromeSlotVisibleContext.Provider value={visible}>
-                  <UnifiedAppPanel
-                    type="note"
-                    resourceId={tab.id}
-                    dstuPath={`/${tab.id}`}
-                    strictType
-                    isActive={workspaceActive && visible}
-                    focusOnActive={workspaceActive && visible}
-                    hostWindowId={windowId}
-                    propertiesPanelDisabled
-                    noteBreadcrumbs={getNoteBreadcrumbs?.(tab.id, tab.title)}
-                    onNoteBreadcrumbClick={onNoteBreadcrumbClick}
-                    suppressFloatingToc={suppressFloatingToc}
-                    onTitleChange={(title) => onTitleChange(tab.key, title)}
-                    onSaveStateChange={(state) => onSaveStateChange(tab.key, state)}
-                    className="h-full"
-                  />
+                  <React.Suspense fallback={<MindMapPaneFallback />}>
+                    <UnifiedAppPanel
+                      type="note"
+                      resourceId={tab.id}
+                      dstuPath={`/${tab.id}`}
+                      strictType
+                      isActive={workspaceActive && visible}
+                      focusOnActive={workspaceActive && visible}
+                      hostWindowId={windowId}
+                      propertiesPanelDisabled
+                      noteBreadcrumbs={getNoteBreadcrumbs?.(tab.id, tab.title)}
+                      onNoteBreadcrumbClick={onNoteBreadcrumbClick}
+                      suppressFloatingToc={suppressFloatingToc}
+                      onTitleChange={(title) => onTitleChange(tab.key, title)}
+                      onSaveStateChange={(state) => onSaveStateChange(tab.key, state)}
+                      className="h-full"
+                    />
+                  </React.Suspense>
                 </NotesChromeSlotVisibleContext.Provider>
               ) : (
                 <React.Suspense fallback={<MindMapPaneFallback />}>

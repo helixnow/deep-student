@@ -11,12 +11,12 @@ import {
   TreeStructure,
   X,
 } from '@phosphor-icons/react';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
-import { cn } from '@/lib/utils';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
+import { cn } from '@/utils/cn';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { NoteGlyph } from '@/features/notes/components/NoteGlyph';
-import { disambiguateTabTitles } from '@/features/notes';
+import { disambiguateTabTitles } from '@/features/notes/tabTitleDisambiguation';
 import type {
   ResourceType,
   SaveState,
@@ -31,6 +31,7 @@ export const IconButton: React.FC<React.ButtonHTMLAttributes<HTMLButtonElement> 
   className,
   ...props
 }) => (
+  // eslint-disable-next-line ds-components/no-native-button -- 紧凑标题栏/标签栏图标按钮基元，尺寸与粗指针 44px 命中区由 .notes-icon-button 精确控制
   <button {...props} type="button" className={cn('notes-icon-button', className)} aria-label={label} title={label}>
     {children}
   </button>
@@ -263,6 +264,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
                 void onClose(tab.key);
               }}
             >
+              {/* eslint-disable-next-line ds-components/no-native-button -- WAI-ARIA tab 基元，与右侧关闭按钮同级并由 .notes-tab > button 控制紧凑高度与粗指针伪元素热区 */}
               <button
                 type="button"
                 role="tab"
@@ -346,13 +348,13 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
             <List size={15} />
           </IconButton>
           {overflowOpen && overflowMenuPosition && createPortal(
-            <CustomScrollArea
+            <ScrollArea
               ref={overflowMenuRef}
-              className="notes-tabs-overflow-menu"
+              className="notes-tabs-overflow-menu h-auto"
+              applyDefaultViewportClassName={false}
               viewportClassName="notes-tabs-overflow-menu-viewport"
               viewportProps={{ role: 'menu', 'aria-label': t('notesWorkspace.tabs.showAll', 'Show all open files'), onKeyDown: handleOverflowKeyDown }}
               style={overflowMenuPosition}
-              fullHeight={false}
               trackOffsetTop={4}
               trackOffsetBottom={4}
               trackOffsetRight={2}
@@ -362,6 +364,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
                 const isMainSplitTab = isSplitMode && tab.key === mainActiveKey;
                 const isRightSplitTab = tab.key === rightTabKey;
                 return (
+                  // eslint-disable-next-line ds-components/no-native-button -- WAI-ARIA menuitem 基元，样式由 .notes-tabs-overflow-menu button 统一控制
                   <button
                     type="button"
                     role="menuitem"
@@ -400,7 +403,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
                   </button>
                 );
               })}
-            </CustomScrollArea>,
+            </ScrollArea>,
             document.body,
           )}
         </div>
@@ -415,6 +418,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
         />
       )}
       {onToggleBacklinks && (
+        // eslint-disable-next-line ds-components/no-native-button -- 标题栏紧凑状态切换胶囊，高度与边框由 .notes-chrome-backlinks-btn 控制
         <button
           type="button"
           className="notes-chrome-backlinks-btn"
@@ -499,6 +503,7 @@ export const WorkspaceTabContextMenu: React.FC<WorkspaceTabContextMenuProps> = (
       onPointerDown={(event) => event.stopPropagation()}
       onKeyDown={handleMenuKeyDown}
     >
+      {/* eslint-disable-next-line ds-components/no-native-button -- WAI-ARIA menuitemcheckbox 基元，样式由 .notes-context-menu button 控制 */}
       <button
         type="button"
         role="menuitemcheckbox"
@@ -515,6 +520,7 @@ export const WorkspaceTabContextMenu: React.FC<WorkspaceTabContextMenuProps> = (
             : t('notesWorkspace.tabs.menu.pin', 'Pin')}
         </span>
       </button>
+      {/* eslint-disable-next-line ds-components/no-native-button -- WAI-ARIA menuitemcheckbox 基元，样式由 .notes-context-menu button 控制 */}
       <button
         type="button"
         role="menuitemcheckbox"
@@ -533,6 +539,7 @@ export const WorkspaceTabContextMenu: React.FC<WorkspaceTabContextMenuProps> = (
         </span>
       </button>
       <div role="separator" className="notes-context-menu-separator" />
+      {/* eslint-disable-next-line ds-components/no-native-button -- WAI-ARIA menuitem 基元，样式由 .notes-context-menu button 控制 */}
       <button
         type="button"
         role="menuitem"
@@ -544,6 +551,7 @@ export const WorkspaceTabContextMenu: React.FC<WorkspaceTabContextMenuProps> = (
       >
         <span className="notes-context-menu-label">{t('notesWorkspace.tabs.menu.close', 'Close')}</span>
       </button>
+      {/* eslint-disable-next-line ds-components/no-native-button -- WAI-ARIA menuitem 基元，样式由 .notes-context-menu button 控制 */}
       <button
         type="button"
         role="menuitem"
@@ -557,6 +565,7 @@ export const WorkspaceTabContextMenu: React.FC<WorkspaceTabContextMenuProps> = (
           {t('notesWorkspace.tabs.closeOthers', 'Close other tabs')}
         </span>
       </button>
+      {/* eslint-disable-next-line ds-components/no-native-button -- WAI-ARIA menuitem 基元，样式由 .notes-context-menu button 控制 */}
       <button
         type="button"
         role="menuitem"

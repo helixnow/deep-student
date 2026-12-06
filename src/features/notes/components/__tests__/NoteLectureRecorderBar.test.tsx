@@ -1,0 +1,211 @@
+import React from 'react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  bindPendingLectureMediaRefs,
+  buildLectureSynthesisPrompt,
+  computeLectureSeekSeconds,
+  createLectureTimelineTracker,
+} from '../../lectureAudioSync';
+import { NoteLectureRecorderBar } from '../NoteLectureRecorderBar';
+
+class MockMediaRecorder {
+  static isTypeSupported = vi.fn(() => true);
+  state: 'inactive' | 'recording' | 'paused' = 'inactive';
+  mimeType = 'audio/webm;codecs=opus';
+  ondataavailable: ((ev: BlobEvent) => void) | null = null;
+  onstop: ((ev: Event) => void) | null = null;
+
+  start(): void {
+    this.state = 'recording';
+  }
+
+  pause(): void {
+    this.state = 'paused';
+  }
+
+  resume(): void {
+    this.state = 'recording';
+  }
+
+  stop(): void {
+    this.state = 'inactive';
+    this.ondataavailable?.({
+      data: new Blob(['opus-chunk'], { type: this.mimeType }),
+    } as BlobEvent);
+    this.onstop?.(new Event('stop'));
+  }
+}
+
+describe('lectureAudioSync & NoteLectureRecorderBar', () => {
+  const originalMediaRecorder = globalThis.MediaRecorder;
+  const originalMediaDevices = navigator.mediaDevices;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    Object.defineProperty(globalThis, 'MediaRecorder', {
+      configurable: true,
+      writable: true,
+      value: originalMediaRecorder,
+    });
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      writable: true,
+      value: originalMediaDevices,
+    });
+    vi.restoreAllMocks();
+  });
+
+  it('computes 4-second cognitive pre-roll seek math, tracks paragraph timestamps, and builds Granola synthesis prompt', () => {
+    expect(computeLectureSeekSeconds(0)).toBe(0);
+    expect(computeLectureSeekSeconds(2800, 4000)).toBe(0);
+    expect(computeLectureSeekSeconds(19_400, 4000)).toBe(15);
+
+    const tracker = createLectureTimelineTracker({ sessionId: 'lec_test', preRollMs: 4000 });
+    tracker.start(1000);
+    // Typed at t = 16.5s -> seek = floor((15500 - 4000)/1000) = 11s ("00:11")
+    const anchor = tracker.recordParagraphActivity({
+      blockKey: 'blk_1',
+      linePreview: '- 拉格朗日中值定理条件：闭区间连续、开区间可导',
+      nowMs: 16_500,
+    });
+    expect(anchor).toMatchObject({
+      seekSeconds: 11,
+      formattedTime: '00:11',
+    });
+
+    // Later typo fix at t = 50s preserves initial 00:11 lecture moment
+    const updated = tracker.recordParagraphActivity({
+      blockKey: 'blk_1',
+      linePreview: '- 拉格朗日中值定理条件：闭区间连续，开区间可导',
+      nowMs: 51_000,
+    });
+    expect(updated?.seekSeconds).toBe(11);
+
+    const spot = tracker.markConfusedSpot({
+      label: '此处待复盘',
+      contextSnippet: '柯西辅助函数构造',
+      nowMs: 69_000, // elapsed 68s -> seek 64s ("01:04")
+    });
+    expect(spot?.formattedTime).toBe('01:04');
+
+    const prompt = buildLectureSynthesisPrompt({
+      roughOutlineMarkdown: '## 中值定理\n- 闭区间连续、开区间可导',
+      transcriptText: '大家注意，构造辅助函数 phi(x) 的几何意义是减去割线斜率……',
+      courseTitle: '数学分析（上）',
+      audioAssetId: 'file_lec_09',
+      paragraphAnchors: tracker.getParagraphAnchors(),
+      confusedSpots: tracker.getConfusedSpots(),
+    });
+
+    expect(prompt).toContain('最高优先级的章节骨架');
+    expect(prompt).toContain('[媒体@file_lec_09:mm:ss]');
+    expect(prompt).toContain('[00:11]');
+    expect(prompt).toContain('[01:04] 此处待复盘（上下文：柯西辅助函数构造）');
+
+    const rebound = bindPendingLectureMediaRefs(
+      '重点见 [01:04 · 此处待复盘](mediaref://pending-lecture-audio?t=64)',
+      'file_lec_09',
+    );
+    expect(rebound).toBe('重点见 [01:04 · 此处待复盘](mediaref://file_lec_09?t=64)');
+  });
+
+  it('degrades safely when MediaRecorder is unavailable and disables recording without silent no-ops', async () => {
+    Object.defineProperty(globalThis, 'MediaRecorder', {
+      configurable: true,
+      writable: true,
+      value: undefined,
+    });
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      writable: true,
+      value: undefined,
+    });
+
+    render(
+      <NoteLectureRecorderBar
+        open
+        onClose={vi.fn()}
+        onFinishRecording={vi.fn()}
+      />,
+    );
+
+    const startBtn = await screen.findByRole('button', { name: '开始课堂录音' });
+    await waitFor(() => expect(startBtn).toBeDisabled());
+  });
+
+  it('records lecture audio, inserts pre-roll compensated Confused Spot markers, and emits audio + anchors on finish', async () => {
+    const stopTrackSpy = vi.fn();
+    Object.defineProperty(globalThis, 'MediaRecorder', {
+      configurable: true,
+      writable: true,
+      value: MockMediaRecorder,
+    });
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      writable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({
+          getTracks: () => [{ stop: stopTrackSpy }],
+        })),
+      },
+    });
+
+    const onInsertConfusedSpot = vi.fn();
+    const onFinishRecording = vi.fn();
+
+    const { rerender } = render(
+      <NoteLectureRecorderBar
+        open
+        liveMarkdown="# 傅里叶级数"
+        activeContextSnippet="狄利克雷收敛条件"
+        onClose={vi.fn()}
+        onInsertConfusedSpot={onInsertConfusedSpot}
+        onFinishRecording={onFinishRecording}
+      />,
+    );
+
+    const startBtn = await screen.findByRole('button', { name: '开始课堂录音' });
+    await waitFor(() => expect(startBtn).not.toBeDisabled());
+    fireEvent.click(startBtn);
+
+    await screen.findByRole('button', { name: '标记困惑点' });
+
+    act(() => {
+      vi.advanceTimersByTime(12_500);
+    });
+
+    // Simulate student typing a new outline bullet at 12.5s (seek -> 8s "00:08")
+    rerender(
+      <NoteLectureRecorderBar
+        open
+        liveMarkdown={'# 傅里叶级数\n- 周期延拓在间断点收敛于左右极限均值'}
+        activeContextSnippet="狄利克雷收敛条件"
+        onClose={vi.fn()}
+        onInsertConfusedSpot={onInsertConfusedSpot}
+        onFinishRecording={onFinishRecording}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '标记困惑点' }));
+    expect(onInsertConfusedSpot).toHaveBeenCalledTimes(1);
+    expect(onInsertConfusedSpot.mock.calls[0]![0].spot.seekSeconds).toBe(8);
+    expect(onInsertConfusedSpot.mock.calls[0]![0].markdownLink).toContain(
+      '[00:08 · 此处待复盘](mediaref://pending-lecture-audio?t=8)',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '结束并整理' }));
+    await waitFor(() => expect(onFinishRecording).toHaveBeenCalledTimes(1));
+
+    const result = onFinishRecording.mock.calls[0]![0];
+    expect(result.audioBlob).toBeInstanceOf(Blob);
+    expect(result.confusedSpots).toHaveLength(1);
+    expect(result.paragraphAnchors).toHaveLength(1);
+    expect(result.paragraphAnchors[0].formattedTime).toBe('00:08');
+    expect(stopTrackSpy).toHaveBeenCalled();
+  });
+});

@@ -49,6 +49,7 @@ describe('notes Agent tool registration', () => {
 
       const canvas = registered.find((executor) => executor.name() === 'CanvasToolExecutor')!;
       expect(canvas.canHandle('builtin-note_read')).toBe(true);
+      expect(canvas.canHandle('builtin-note_links')).toBe(true);
       expect(canvas.canHandle('builtin-user_todo_create_item')).toBe(false);
       const todo = registered.find((executor) => executor.name() === 'UserTodoExecutor')!;
       expect(todo.canHandle('builtin-user_todo_create_item')).toBe(true);
@@ -61,6 +62,7 @@ describe('notes Agent tool registration', () => {
       const dispatch = (toolName: string) =>
         registered.find((executor) => executor.canHandle(toolName))?.name() ?? null;
       expect(dispatch('builtin-note_append')).toBe('CanvasToolExecutor');
+      expect(dispatch('builtin-note_links')).toBe('CanvasToolExecutor');
       expect(dispatch('builtin-user_todo_list_items')).toBe('UserTodoExecutor');
       expect(dispatch('builtin-notes_import')).toBe('NotesImportExecutor');
       expect(dispatch('builtin-web_search')).toBeNull();

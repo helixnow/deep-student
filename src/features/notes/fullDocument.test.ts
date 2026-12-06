@@ -55,7 +55,7 @@ describe('full document host service', () => {
     expect(() => assertNoteContentSize('a'.repeat(MAX_NOTE_CONTENT_BYTES))).not.toThrow();
     expect(() => assertNoteContentSize('\u{20000}'.repeat(MAX_NOTE_CONTENT_BYTES / 4))).not.toThrow();
     expect(() => assertNoteContentSize('\u{20000}'.repeat(MAX_NOTE_CONTENT_BYTES / 4) + 'a')).toThrow(i18n.t('notes:fullDocument.errors.content_too_large'));
-    const oversized = '中'.repeat(350000);
+    const oversized = '中'.repeat(Math.floor(MAX_NOTE_CONTENT_BYTES / 3) + 1);
     expect(oversized.length).toBeLessThan(MAX_NOTE_CONTENT_BYTES);
     await expect(api.replaceFullDocument(oversized, api.getFullDocument())).rejects.toThrow(i18n.t('notes:fullDocument.errors.content_too_large'));
     expect(replace).not.toHaveBeenCalled();

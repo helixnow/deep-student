@@ -123,4 +123,29 @@ describe('AI review dedicated state table CAS and restart', () => {
     const session = (await restarted.store.loadPersistedAIReview('n1', 'new')).session!;
     expect(session.request.scope).toEqual(saved.request.scope); expect(session.request.landing).toBe('insert-below');
   });
+
+  it('persists per-hunk decisions, tweakedText, viewMode, and replaceAll across restart while rejecting malformed hunk payloads', async () => {
+    const saved: AIReviewSession = await seed(); const { store } = await modules();
+    saved.hunkDecisions = [
+      { id: 0, status: 'accepted' },
+      { id: 1, status: 'rejected' },
+      { id: 2, status: 'tweaked', tweakedText: '自定义微调段落' },
+    ];
+    saved.viewMode = 'hunks';
+    Object.assign(saved.request, { replaceAll: false, position: 'section_end' });
+    await store.persistAIReviewSession(saved);
+
+    vi.resetModules(); const restarted = await modules();
+    const session = (await restarted.store.loadPersistedAIReview('n1', 'new')).session!;
+    expect(session.hunkDecisions).toEqual(saved.hunkDecisions);
+    expect(session.viewMode).toBe('hunks');
+    expect((session.request as unknown as { replaceAll?: boolean }).replaceAll).toBe(false);
+    expect((session.request as unknown as { position?: string }).position).toBe('section_end');
+
+    // Corrupt hunkDecisions status must fail validation safely without mutating storage
+    const row = [...native.rows.values()][0];
+    row.value.session.hunkDecisions = [{ id: 0, status: 'corrupted' }];
+    vi.resetModules(); const checkCorrupt = await modules();
+    await expect(checkCorrupt.store.loadPersistedAIReview('n1', 'new')).rejects.toThrow('原数据未改动');
+  });
 });

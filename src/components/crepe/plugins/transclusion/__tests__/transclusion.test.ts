@@ -1,0 +1,200 @@
+import { Schema } from '@milkdown/prose/model';
+import { EditorState, TextSelection } from '@milkdown/prose/state';
+import { EditorView } from '@milkdown/prose/view';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  clearTransclusionCache,
+  createTransclusionProsePlugin,
+  extractTransclusionExcerpt,
+  findTransclusionMatches,
+  parseTransclusionTarget,
+  type TransclusionQuery,
+  type TransclusionResolvedEmbed,
+} from '../index';
+
+const testSchema = new Schema({
+  nodes: {
+    doc: { content: 'block+' },
+    paragraph: {
+      group: 'block',
+      content: 'inline*',
+      toDOM: () => ['p', 0],
+    },
+    text: { group: 'inline' },
+    wikilink: {
+      inline: true,
+      group: 'inline',
+      atom: true,
+      attrs: {
+        target: { default: '' },
+        label: { default: '' },
+      },
+      toDOM: (node) => [
+        'span',
+        {
+          'data-type': 'wikilink',
+          'data-target': node.attrs.target,
+          'data-label': node.attrs.label,
+          class: 'crepe-wikilink',
+        },
+        (node.attrs.label as string) || (node.attrs.target as string),
+      ],
+    },
+  },
+  marks: {
+    code: {
+      toDOM: () => ['code', 0],
+    },
+  },
+});
+
+describe('transclusion Milkdown/ProseMirror plugin', () => {
+  let hostEl: HTMLDivElement;
+  let activeView: EditorView | null = null;
+
+  beforeEach(() => {
+    clearTransclusionCache();
+    hostEl = document.createElement('div');
+    document.body.appendChild(hostEl);
+  });
+
+  afterEach(() => {
+    activeView?.destroy();
+    activeView = null;
+    hostEl.remove();
+  });
+
+  it('parses full note, #Heading, and #^blockId syntax in both wikilink-atom and plain-text paragraph forms', () => {
+    expect(parseTransclusionTarget('线性代数#特征值分解', '谱分解')).toEqual({
+      rawTarget: '线性代数#特征值分解',
+      target: '线性代数',
+      heading: '特征值分解',
+      label: '谱分解',
+    });
+    expect(parseTransclusionTarget('概率论#^blk_bayes_01')).toEqual({
+      rawTarget: '概率论#^blk_bayes_01',
+      target: '概率论',
+      blockId: 'blk_bayes_01',
+    });
+
+    const doc = testSchema.node('doc', null, [
+      // Form A: '!' + wikilink atom node
+      testSchema.node('paragraph', null, [
+        testSchema.text('!'),
+        testSchema.node('wikilink', { target: '信号与系统#傅里叶变换', label: '' }),
+      ]),
+      // Form B: literal plain text `![[...]]`
+      testSchema.node('paragraph', null, [
+        testSchema.text('![[离散数学#^blk_graph_lemma]]'),
+      ]),
+      // Inline sentence with `![[...]]` + extra words should NOT trigger standalone block embed
+      testSchema.node('paragraph', null, [
+        testSchema.text('参考此处 ![[非独占行]] 继续叙述'),
+      ]),
+    ]);
+
+    const matches = findTransclusionMatches(doc);
+    expect(matches).toHaveLength(2);
+    expect(matches[0]).toMatchObject({
+      target: '信号与系统',
+      heading: '傅里叶变换',
+    });
+    expect(matches[1]).toMatchObject({
+      target: '离散数学',
+      blockId: 'blk_graph_lemma',
+    });
+  });
+
+  it('extracts #Heading sections and ^blockId blocks while flattening nested transclusions (max depth = 1)', () => {
+    const sourceMd = [
+      '---',
+      'title: 矩阵论',
+      '---',
+      '# 第一章 线性空间',
+      '基础定义段落。',
+      '## 正交投影定理',
+      '设子空间 $W$ 完备，则唯一存在正交分解。',
+      '![[子引理笔记#引理一]]',
+      '### 推论',
+      '误差向量正交于子空间。',
+      '## 奇异值分解',
+      '<!-- ds:block-id=blk_svd_core -->',
+      '任意矩阵均可分解为 $U\\Sigma V^T$。',
+      '',
+      '另一段独立说明 ^caret_id_9',
+    ].join('\n');
+
+    const section = extractTransclusionExcerpt(sourceMd, { heading: '正交投影定理' });
+    expect(section).not.toBeNull();
+    expect(section!.excerpt).toContain('设子空间 $W$ 完备');
+    expect(section!.excerpt).toContain('误差向量正交于子空间');
+    expect(section!.excerpt).toContain('[子引理笔记#引理一]');
+    expect(section!.excerpt).not.toContain('![[');
+    expect(section!.excerpt).not.toContain('任意矩阵均可分解');
+
+    const dsBlock = extractTransclusionExcerpt(sourceMd, { blockId: 'blk_svd_core' });
+    expect(dsBlock?.excerpt).toBe('任意矩阵均可分解为 $U\\Sigma V^T$。');
+
+    const caretBlock = extractTransclusionExcerpt(sourceMd, { blockId: 'caret_id_9' });
+    expect(caretBlock?.excerpt).toBe('另一段独立说明');
+  });
+
+  it('renders async transclusion widget with caching, supports Jump to Source, blocks self-cycles, and keeps paragraph editable', async () => {
+    const resolveSpy = vi.fn(async (query: TransclusionQuery): Promise<TransclusionResolvedEmbed | null> => ({
+      noteId: 'note-fourier',
+      title: query.target,
+      heading: query.heading,
+      excerpt: '帕塞瓦尔定理表明信号在时域与频域的总能量守恒。',
+    }));
+    const onOpenSource = vi.fn();
+
+    const doc = testSchema.node('doc', null, [
+      testSchema.node('paragraph', null, [
+        testSchema.text('!'),
+        testSchema.node('wikilink', { target: '傅里叶分析#能量守恒', label: '' }),
+      ]),
+      testSchema.node('paragraph', null, [
+        testSchema.text('![[当前笔记]]'),
+      ]),
+    ]);
+
+    const plugin = createTransclusionProsePlugin({
+      currentNoteId: 'note-self',
+      currentNoteTitle: '当前笔记',
+      resolveNoteEmbed: resolveSpy,
+      onOpenSource,
+    });
+
+    const state = EditorState.create({ doc, plugins: [plugin] });
+    activeView = new EditorView(hostEl, { state });
+
+    await vi.waitFor(() => {
+      const cards = hostEl.querySelectorAll('[data-testid="crepe-transclusion-card"]');
+      expect(cards).toHaveLength(2);
+      expect(cards[0]?.getAttribute('data-embed-state')).toBe('ready');
+    });
+
+    const cards = hostEl.querySelectorAll<HTMLElement>('[data-testid="crepe-transclusion-card"]');
+    expect(cards[0]!.textContent).toContain('帕塞瓦尔定理表明信号在时域与频域的总能量守恒。');
+    // Self-referential `![[当前笔记]]` is blocked without calling resolver
+    expect(cards[1]!.getAttribute('data-embed-state')).toBe('cycle');
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+
+    // Clicking "跳转源位置" triggers onOpenSource
+    const jumpBtn = cards[0]!.querySelector<HTMLButtonElement>('[data-testid="crepe-transclusion-jump"]');
+    expect(jumpBtn).not.toBeNull();
+    jumpBtn!.click();
+    expect(onOpenSource).toHaveBeenCalledWith(
+      expect.objectContaining({
+        noteId: 'note-fourier',
+        title: '傅里叶分析',
+        heading: '能量守恒',
+      }),
+    );
+
+    // Moving cursor into paragraph and editing keeps document lossless & reuses cache for unchanged embed
+    const tr = activeView.state.tr.setSelection(TextSelection.create(activeView.state.doc, 1));
+    activeView.dispatch(tr);
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+  });
+});

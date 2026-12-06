@@ -62,52 +62,105 @@
 
 /* ===== Headings (em ladder from notes-typography.css, 0,3,1 beats Crepe reset) ===== */
 .crepe-editor-wrapper .milkdown .ProseMirror h1 {
-  font-size: var(--notes-heading-h1-size, 1.875em);
+  position: relative;
+  font-size: var(--notes-heading-h1-size, 1.625em);
   font-weight: var(--notes-heading-h1-weight, 600);
   line-height: var(--notes-heading-h1-lh, 1.3);
-  margin-top: 1.1em;
-  margin-bottom: 0.15em;
+  margin-top: 1.2em;
+  margin-bottom: 0.32em;
 }
 
 .crepe-editor-wrapper .milkdown .ProseMirror h2 {
-  font-size: var(--notes-heading-h2-size, 1.5em);
+  position: relative;
+  font-size: var(--notes-heading-h2-size, 1.375em);
   font-weight: var(--notes-heading-h2-weight, 600);
   line-height: var(--notes-heading-h2-lh, 1.3);
-  margin-top: 0.95em;
-  margin-bottom: 0.15em;
+  margin-top: 1.05em;
+  margin-bottom: 0.3em;
 }
 
 .crepe-editor-wrapper .milkdown .ProseMirror h3 {
-  font-size: var(--notes-heading-h3-size, 1.25em);
+  position: relative;
+  font-size: var(--notes-heading-h3-size, 1.1875em);
   font-weight: var(--notes-heading-h3-weight, 600);
   line-height: var(--notes-heading-h3-lh, 1.3);
-  margin-top: 0.8em;
-  margin-bottom: 0.1em;
+  margin-top: 0.9em;
+  margin-bottom: 0.28em;
 }
 
 .crepe-editor-wrapper .milkdown .ProseMirror h4 {
-  font-size: var(--notes-heading-h4-size, 1.125em);
+  position: relative;
+  font-size: var(--notes-heading-h4-size, 1.0625em);
   font-weight: var(--notes-heading-h4-weight, 600);
   line-height: var(--notes-heading-h4-lh, 1.35);
-  margin-top: 0.75em;
-  margin-bottom: 0.1em;
+  margin-top: 0.8em;
+  margin-bottom: 0.18em;
 }
 
 .crepe-editor-wrapper .milkdown .ProseMirror h5 {
   font-size: var(--notes-heading-h5-size, 1em);
   font-weight: var(--notes-heading-h5-weight, 600);
   line-height: var(--notes-heading-h5-lh, 1.4);
-  margin-top: 0.7em;
-  margin-bottom: 0.1em;
+  margin-top: 0.72em;
+  margin-bottom: 0.16em;
 }
 
 .crepe-editor-wrapper .milkdown .ProseMirror h6 {
   font-size: var(--notes-heading-h6-size, 1em);
   font-weight: var(--notes-heading-h6-weight, 500);
   line-height: var(--notes-heading-h6-lh, 1.4);
-  margin-top: 0.7em;
-  margin-bottom: 0.1em;
+  margin-top: 0.72em;
+  margin-bottom: 0.16em;
   color: hsl(var(--muted-foreground));
+}
+
+/* Bear 2-style subtle left-margin H1–H4 micro-indicators (pure CSS ::before, zero DOM overhead) */
+:where(.crepe-editor-wrapper .milkdown) .ProseMirror[contenteditable='true'] :is(h1, h2, h3, h4):not(.crepe-placeholder)::before {
+  position: absolute;
+  right: calc(100% + 10px);
+  top: 0.44em;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.03em;
+  color: hsl(var(--muted-foreground) / 52%);
+  opacity: 0;
+  pointer-events: none;
+  user-select: none;
+  transition: opacity var(--notes-hover-transition, 120ms ease);
+}
+
+:where(.crepe-editor-wrapper .milkdown) .ProseMirror[contenteditable='true'] h1:not(.crepe-placeholder)::before {
+  content: 'H1';
+}
+
+:where(.crepe-editor-wrapper .milkdown) .ProseMirror[contenteditable='true'] h2:not(.crepe-placeholder)::before {
+  content: 'H2';
+}
+
+:where(.crepe-editor-wrapper .milkdown) .ProseMirror[contenteditable='true'] h3:not(.crepe-placeholder)::before {
+  content: 'H3';
+}
+
+:where(.crepe-editor-wrapper .milkdown) .ProseMirror[contenteditable='true'] h4:not(.crepe-placeholder)::before {
+  content: 'H4';
+}
+
+:where(.crepe-editor-wrapper .milkdown .ProseMirror[contenteditable='true']).ProseMirror-focused :is(h1, h2, h3, h4):not(.crepe-placeholder):hover::before {
+  opacity: 1;
+}
+
+@container notes-shell (max-width: 680px) {
+  :where(.crepe-editor-wrapper .milkdown) .ProseMirror[contenteditable='true'] :is(h1, h2, h3, h4):not(.crepe-placeholder)::before {
+    display: none;
+  }
+}
+
+@media (width <= 767.98px), (pointer: coarse) {
+  :where(.crepe-editor-wrapper .milkdown) .ProseMirror[contenteditable='true'] :is(h1, h2, h3, h4):not(.crepe-placeholder)::before {
+    display: none;
+  }
 }
 
 /* ===== Inline Code & Plain <pre> ===== */
@@ -124,11 +177,12 @@
   font-size: var(--notes-inline-code-size, 0.875em);
 }
 
-/* Neutral inline code pill (Notion proportions, never red/destructive) */
+/* Neutral inline code pill (Notion proportions, never red/destructive, subtle CJK breathing room) */
 .crepe-editor-wrapper .milkdown :not(pre) > code {
   background: hsl(var(--foreground) / 7%);
   color: var(--crepe-color-inline-code, var(--notes-inline-code-color, hsl(var(--foreground) / 86%)));
-  padding: 0.2em 0.4em;
+  margin-inline: 0.1em;
+  padding: 0.18em 0.4em;
   border-radius: var(--notes-inline-code-radius, 4px);
   font-size: 0.85em;
 }
@@ -140,18 +194,18 @@
 
 /* ===== Blockquote (2.5px subtle bar, non-italic, removes Crepe ::before duplicate bar) ===== */
 .crepe-editor-wrapper .milkdown .ProseMirror blockquote {
-  border-left: var(--notes-blockquote-border-w, 2.5px) solid hsl(var(--foreground) / 28%);
-  padding-left: 16px;
+  border-left: var(--notes-blockquote-border-w, 2.5px) solid hsl(var(--foreground) / 22%);
+  padding: 0.12em 0 0.12em 16px;
   margin-left: 0;
   font-style: normal;
-  color: hsl(var(--foreground) / 82%);
+  color: hsl(var(--foreground) / 80%);
 }
 
 .crepe-editor-wrapper .milkdown .ProseMirror blockquote::before {
   content: none;
 }
 
-/* ===== Links (Notion-style subtle underline, body ink) ===== */
+/* ===== Links, Wikilinks & Mentions (AA contrast-safe accent on light palettes like bright-pink) ===== */
 .crepe-editor-wrapper .milkdown .ProseMirror a {
   color: inherit;
   text-decoration: underline;
@@ -164,6 +218,12 @@
 
 .crepe-editor-wrapper .milkdown .ProseMirror a:hover {
   text-decoration-color: hsl(var(--foreground) / 75%);
+}
+
+.crepe-editor-wrapper .crepe-wikilink:not(.crepe-wikilink--unresolved, .crepe-wikilink--ambiguous),
+.crepe-editor-wrapper .crepe-mention,
+.crepe-editor-wrapper [data-type='mention'] {
+  color: var(--accent-foreground-text, hsl(var(--primary)));
 }
 
 /* ===== Lists & Task Lists ===== */
@@ -217,9 +277,18 @@
   justify-content: center;
   min-width: 1.5rem;
   width: auto;
-  height: calc(var(--notes-body-lh, 1.68) * 1em);
+  height: calc(var(--notes-body-lh, 1.72) * 1em);
   margin-top: 0;
   padding: 0;
+}
+
+/* Keep bullet/number aligned with prose baseline when first paragraph starts with tall fractions */
+:where(.milkdown .milkdown-list-item-block) > .list-item:has(> :where(.children > p:first-child .katex) .mfrac) {
+  align-items: baseline;
+}
+
+:where(.milkdown .milkdown-list-item-block) > .list-item:has(> :where(.children > p:first-child .katex) .mfrac) > .label-wrapper {
+  height: auto;
 }
 
 .milkdown .milkdown-list-item-block .label-wrapper > .label {
@@ -230,7 +299,7 @@
   min-width: 1.25rem;
   height: auto;
   padding: 0;
-  line-height: var(--notes-body-lh, 1.68);
+  line-height: var(--notes-body-lh, 1.72);
 }
 
 .milkdown .milkdown-list-item-block > .list-item > .children {
@@ -395,7 +464,15 @@
   border-color: hsl(var(--primary));
 }
 
-/* ===== KaTeX Display Math ===== */
+/* ===== KaTeX Inline & Display Math (overrides @layer crepe-vendor blue primary & bottom align) ===== */
+.crepe-editor-wrapper .milkdown span[data-type='math_inline'],
+.milkdown span[data-type='math_inline'] {
+  color: inherit;
+  vertical-align: baseline;
+  display: inline;
+  padding: 0 0.08em;
+}
+
 .crepe-editor-wrapper .katex-display,
 .crepe-editor-wrapper [data-type='math_block'],
 .crepe-editor-wrapper .milkdown-latex-block {
@@ -403,6 +480,7 @@
   max-width: 100%;
   min-width: 0;
   margin: 1rem 0;
+  border-radius: 8px;
   overflow: auto hidden;
   overscroll-behavior-x: contain;
 }

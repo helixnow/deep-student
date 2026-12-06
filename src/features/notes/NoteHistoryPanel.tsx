@@ -298,7 +298,6 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                   </p>
                   <div className="flex justify-end">
                     <DsButton
-                      variant="primary"
                       size="sm"
                       className="lg:h-7 text-xs"
                       disabled={busy || !Number.isInteger(policy.edit_bucket_seconds) || policy.edit_bucket_seconds < 0 || policy.edit_bucket_seconds > 86400 || (policy.max_edit_versions !== null && (!Number.isInteger(policy.max_edit_versions) || policy.max_edit_versions < 1 || policy.max_edit_versions > 100000))}
@@ -579,7 +578,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
             <DsButton variant="ghost" size="sm" disabled={busy} onClick={() => setConfirmOverwrite(false)}>
               {t('history.cancel_overwrite', '取消覆盖')}
             </DsButton>
-            <DsButton variant="primary" size="sm" disabled={busy || !supported} onClick={() => void overwriteCurrent()}>
+            <DsButton size="sm" disabled={busy || !supported} onClick={() => void overwriteCurrent()}>
               {t('history.confirm_overwrite', '保留当前版本并覆盖')}
             </DsButton>
           </div>
@@ -593,7 +592,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
             <DsButton variant="ghost" size="sm" disabled={savingRetention} onClick={() => setConfirmRelease(false)}>
               {t('history.cancel_release')}
             </DsButton>
-            <DsButton variant="primary" size="sm" disabled={savingRetention} onClick={() => void setRetention(false)}>
+            <DsButton size="sm" disabled={savingRetention} onClick={() => void setRetention(false)}>
               {t('history.confirm_release')}
             </DsButton>
           </div>
@@ -619,7 +618,6 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
           {t('history.overwrite_current', '覆盖当前笔记…')}
         </DsButton>
         <DsButton
-          variant="primary"
           size="sm"
           disabled={!selected || !supported || busy || confirmRelease || !!created}
           onClick={() => void restoreCopy()}

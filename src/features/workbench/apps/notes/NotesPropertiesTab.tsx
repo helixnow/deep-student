@@ -16,7 +16,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FileText } from '@phosphor-icons/react';
 import { dstu, updatedAtToVersionToken, type DstuNode } from '@/dstu';
-import { preserveSystemNoteTags } from '@/features/notes';
+import { preserveSystemNoteTags } from '@/features/notes/noteInputLimits';
 import { NotesContextPanel } from '@/features/notes/NotesContextPanel';
 import { NoteLearningRelations } from '@/features/notes/components/NoteLearningRelations';
 import { NoteCustomPropsEditor } from './NoteCustomPropsEditor';

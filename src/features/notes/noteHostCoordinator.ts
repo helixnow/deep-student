@@ -9,6 +9,18 @@ type ParticipantStatus = { participant_id: string; expires_at: number; active_le
 type FrozenDraft = { markdown: string; expected_updated_at: string };
 type LeaseCancellation = { token: string; note_ids: string[]; reason: string };
 
+const HEARTBEAT_INTERVAL_MS = 15000;
+const RECONNECT_BACKOFF_MS = [200, 800, 2000] as const;
+
+function isParticipantExpiredError(error: unknown): boolean {
+  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error ?? '');
+  if (text.includes('notes.participant_expired')) return true;
+  if (error && typeof error === 'object' && 'code' in error) {
+    return String((error as { code?: unknown }).code ?? '').includes('notes.participant_expired');
+  }
+  return false;
+}
+
 export interface NoteHostParticipant {
   id: string;
   noteId: string;
@@ -30,8 +42,9 @@ export class NoteHostCoordinator {
   private locked = new Set<string>();
   private waiters = new Set<() => void>();
   private lockReleases = new Map<string, Array<() => void>>();
-  private remote = new Map<string, { participantId: string; stopHeartbeat: () => void }>();
+  private remote = new Map<string, { participantId: string; stopHeartbeat: () => void; recover: () => Promise<void> }>();
   private registrations = new Map<NoteHostParticipant, Promise<void>>();
+  private reconnections = new Map<string, Promise<void>>();
   private activeLease: { auth: NoteLeaseAuth; noteIds: string[]; status: NoteLeaseStatus } | null = null;
   private leaseEvents: Promise<UnlistenFn> | null = null;
   private leaseEndedEvents: Promise<UnlistenFn> | null = null;
@@ -48,12 +61,89 @@ export class NoteHostCoordinator {
     await Promise.all([this.leaseEvents, this.leaseEndedEvents]);
   }
   private registerRemote(participant: NoteHostParticipant): Promise<void> {
-    if (!this.isTauri() || this.remote.has(participant.id)) return Promise.resolve();
+    if (!this.isTauri()) return Promise.resolve();
+    const pendingReconnect = this.reconnections.get(participant.id);
+    if (pendingReconnect) return pendingReconnect;
+    if (this.remote.has(participant.id)) return Promise.resolve();
     const pending = this.registrations.get(participant);
     if (pending) return pending;
     const registration = this.installRemote(participant).finally(() => this.registrations.delete(participant));
     this.registrations.set(participant, registration);
     return registration;
+  }
+  private async reconcileParticipantStatus(participant: NoteHostParticipant, status: ParticipantStatus) {
+    const activeToken = status.active_lease?.token ?? null;
+    for (const [token, locks] of this.remoteLocks) {
+      if (token !== activeToken && locks.some(lock => lock.participantId === participant.id)) {
+        await this.onLeaseEnded({ token, note_ids: [], reason: 'expired' });
+      }
+    }
+    if (status.active_lease) {
+      await this.onLeaseChanged(status.active_lease);
+    }
+  }
+  private recoverExpiredParticipant(
+    participant: NoteHostParticipant,
+    remoteEntry: { participantId: string; stopHeartbeat: () => void },
+    isStopped: () => boolean,
+    trackTimer: (timer: ReturnType<typeof setTimeout> | null) => void,
+  ): Promise<void> {
+    const existing = this.reconnections.get(participant.id);
+    if (existing) return existing;
+    const task = (async () => {
+      let lastError: unknown;
+      for (let attempt = 0; attempt <= RECONNECT_BACKOFF_MS.length; attempt += 1) {
+        if (isStopped() || this.participants.get(participant.id) !== participant) return;
+        if (attempt > 0) {
+          const delayMs = RECONNECT_BACKOFF_MS[attempt - 1]!;
+          await new Promise<void>(resolve => {
+            const backoffTimer = setTimeout(() => {
+              trackTimer(null);
+              resolve();
+            }, delayMs);
+            trackTimer(backoffTimer);
+          });
+          if (isStopped() || this.participants.get(participant.id) !== participant) return;
+        }
+        try {
+          const fresh = await invoke<ParticipantStatus>('notes_editor_register', { noteId: participant.noteId });
+          if (isStopped() || this.participants.get(participant.id) !== participant) {
+            await invoke('notes_editor_unregister', { participantId: fresh.participant_id }).catch(() => {});
+            return;
+          }
+          remoteEntry.participantId = fresh.participant_id;
+          await this.reconcileParticipantStatus(participant, fresh);
+          if (!fresh.active_lease && !participant.dirty()) {
+            const localToken = participant.api.getStorageUpdatedAt?.();
+            if (localToken) {
+              const stored = await invoke<{ updated_at?: string } | null>('notes_get', { id: participant.noteId }).catch(() => null);
+              if (
+                stored?.updated_at &&
+                stored.updated_at !== localToken &&
+                !isStopped() &&
+                this.participants.get(participant.id) === participant &&
+                !participant.dirty()
+              ) {
+                await participant.refresh().catch(err => console.warn('[notes] post-reconnect refresh failed', err));
+              }
+            }
+          }
+          return;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      if (!isStopped() && this.participants.get(participant.id) === participant) {
+        participant.invalidate();
+        console.warn('[notes] lease participant recovery failed', lastError);
+      }
+    })().finally(() => {
+      if (this.reconnections.get(participant.id) === task) {
+        this.reconnections.delete(participant.id);
+      }
+    });
+    this.reconnections.set(participant.id, task);
+    return task;
   }
   private async installRemote(participant: NoteHostParticipant) {
     await this.ensureLeaseEvents();
@@ -63,21 +153,42 @@ export class NoteHostCoordinator {
       return;
     }
     let stopped = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const remoteEntry = {
+      participantId: result.participant_id,
+      stopHeartbeat: () => {
+        stopped = true;
+        window.clearInterval(timer);
+        if (retryTimer !== null) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+      },
+      recover: () => this.recoverExpiredParticipant(participant, remoteEntry, () => stopped, next => { retryTimer = next; }),
+    };
     const timer = window.setInterval(() => {
-      if (!stopped) void invoke<ParticipantStatus>('notes_editor_heartbeat', { participantId: result.participant_id })
+      if (stopped || this.reconnections.has(participant.id)) return;
+      void invoke<ParticipantStatus>('notes_editor_heartbeat', { participantId: remoteEntry.participantId })
         .then(async status => {
-          if (status.active_lease) await this.onLeaseChanged(status.active_lease);
-          else for (const [token, locks] of this.remoteLocks) {
-            if (locks.some(lock => lock.participantId === participant.id)) await this.onLeaseEnded({ token, note_ids: [], reason: 'expired' });
-          }
+          if (stopped) return;
+          await this.reconcileParticipantStatus(participant, status);
         })
-        .catch(error => { participant.invalidate(); console.warn('[notes] lease heartbeat failed', error); });
-    }, 15000);
-    this.remote.set(participant.id, { participantId: result.participant_id, stopHeartbeat: () => { stopped = true; window.clearInterval(timer); } });
+        .catch(error => {
+          if (stopped) return;
+          if (isParticipantExpiredError(error)) {
+            void this.recoverExpiredParticipant(participant, remoteEntry, () => stopped, next => { retryTimer = next; });
+            return;
+          }
+          participant.invalidate();
+          console.warn('[notes] lease heartbeat failed', error);
+        });
+    }, HEARTBEAT_INTERVAL_MS);
+    this.remote.set(participant.id, remoteEntry);
     if (result.active_lease) await this.onLeaseChanged(result.active_lease);
   }
   private async unregisterRemote(participantId: string) {
     const remote = this.remote.get(participantId);
+    this.reconnections.delete(participantId);
     if (!remote) return;
     this.pendingParticipantLocks.get(participantId)?.release();
     this.pendingParticipantLocks.delete(participantId);
@@ -212,10 +323,22 @@ export class NoteHostCoordinator {
     this.startingOperationId = operationId;
     let auth: NoteLeaseAuth | null = null;
     try {
-      let status = await invoke<NoteLeaseStatus>('notes_editor_begin', {
-        participantId: ownerRemote.participantId, operationId, noteIds,
-      });
-      auth = { participant_id: ownerRemote.participantId, token: status.token };
+      let status: NoteLeaseStatus;
+      try {
+        status = await invoke<NoteLeaseStatus>('notes_editor_begin', {
+          participantId: ownerRemote.participantId, operationId, noteIds,
+        });
+      } catch (beginError) {
+        if (!isParticipantExpiredError(beginError)) throw beginError;
+        await Promise.all(entries.map(entry => this.remote.get(entry.id)?.recover() ?? this.registerRemote(entry)));
+        const refreshedOwner = owner && this.remote.get(owner.id);
+        if (!refreshedOwner) throw beginError;
+        status = await invoke<NoteLeaseStatus>('notes_editor_begin', {
+          participantId: refreshedOwner.participantId, operationId, noteIds,
+        });
+      }
+      const activeOwnerRemote = (owner && this.remote.get(owner.id)) ?? ownerRemote;
+      auth = { participant_id: activeOwnerRemote.participantId, token: status.token };
       await Promise.all(entries.map(entry => this.freezeAck(entry, auth!)));
       while (status.phase !== 'ready') {
         if (Date.now() >= status.expires_at * 1000) throw new Error(noteHostError('freeze_timeout', '等待其他笔记窗口冻结超时，请重试。'));

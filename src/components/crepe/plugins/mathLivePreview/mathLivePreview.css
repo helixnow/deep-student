@@ -1,0 +1,86 @@
+/*
+ * Crepe inline LaTeX live KaTeX preview & IME guard styles.
+ * Uses semantic design tokens only, 1px hairlines, and zero hardcoded hex values.
+ */
+
+.milkdown .milkdown-latex-inline-edit[data-has-live-preview='true'] {
+  display: flex;
+  flex-direction: column;
+  min-width: 220px;
+  max-width: min(440px, calc(100vw - 24px));
+  padding: 0;
+  overflow: hidden;
+}
+
+.milkdown .milkdown-latex-inline-edit[data-has-live-preview='true'][data-show='false'] {
+  display: none;
+}
+
+.milkdown .milkdown-latex-inline-edit[data-has-live-preview='true'] > .container {
+  align-items: center;
+  padding: 6px 8px 6px 12px;
+}
+
+.crepe-math-live-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--notes-hairline, hsl(var(--border) / 70%));
+  background-color: hsl(var(--muted) / 38%);
+  color: hsl(var(--foreground));
+  transition: background-color 120ms ease;
+}
+
+.crepe-math-live-preview[data-placement='top'] {
+  border-top: 0;
+  border-bottom: 1px solid var(--notes-hairline, hsl(var(--border) / 70%));
+}
+
+.crepe-math-live-preview[data-active='false'] {
+  display: none;
+}
+
+.crepe-math-live-preview[data-has-error='true'] {
+  background-color: hsl(var(--destructive) / 7%);
+}
+
+.crepe-math-live-preview-badge {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border: 1px solid hsl(var(--border) / 75%);
+  border-radius: 4px;
+  background-color: hsl(var(--background) / 85%);
+  color: hsl(var(--muted-foreground));
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1.35;
+  user-select: none;
+}
+
+.crepe-math-live-preview[data-has-error='true'] .crepe-math-live-preview-badge {
+  border-color: hsl(var(--destructive) / 40%);
+  color: hsl(var(--destructive));
+}
+
+.crepe-math-live-preview-output {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: auto hidden;
+  color: hsl(var(--foreground));
+  font-size: 0.9375rem;
+  line-height: 1.45;
+  overscroll-behavior-x: contain;
+}
+
+.crepe-math-live-preview[data-empty='true'] .crepe-math-live-preview-output {
+  color: hsl(var(--muted-foreground));
+  font-size: 0.75rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crepe-math-live-preview {
+    transition: none;
+  }
+}

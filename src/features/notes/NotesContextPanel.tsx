@@ -4,7 +4,7 @@ import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { useTranslation } from "react-i18next";
 import { TextAlignLeft, Calendar, CaretRight, Tag, Clock, X, Plus, PencilSimple, Check, Books, ArrowsInLineVertical, ArrowsOutLineVertical } from "@phosphor-icons/react";
-import { CustomScrollArea } from "@/components/custom-scroll-area";
+import { ScrollArea } from "@/components/ui/shad/ScrollArea";
 import { Separator } from "@/components/ui/shad/Separator";
 import { cn } from "@/utils/cn";
 import { Input } from "@/components/ui/shad/Input";
@@ -983,7 +983,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                             {canEditTags && editingTag === tag ? (
                                 <span className="flex items-center gap-1">
                                     <Input
-                                        className="h-8 w-24 px-2 py-1 text-base sm:text-sm"
+                                        className="h-8 w-24 px-2 py-1 text-base sm:text-sm [@media(pointer:coarse)]:text-base"
                                         value={renameValue}
                                         onChange={e => setRenameValue(e.target.value)}
                                         onKeyDown={e => {
@@ -1077,7 +1077,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                     {!canEditTags ? null : isAddingTag ? (
                         <Input
                             ref={tagInputRef}
-                            className="h-9 w-36 text-base sm:text-sm px-2.5 py-1.5"
+                            className="h-9 w-36 text-base sm:text-sm [@media(pointer:coarse)]:text-base px-2.5 py-1.5"
                             value={tagInput}
                             placeholder={t('notes:context.add_tag')}
                             onChange={e => setTagInput(e.target.value)}
@@ -1142,9 +1142,9 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
             >
                 <div className="notes-context-outline flex flex-1 flex-col min-h-0">
                     {outlineHeader}
-                    <CustomScrollArea className="flex-1 min-h-0">
+                    <ScrollArea className="flex-1 min-h-0" applyDefaultViewportClassName={false} viewportClassName="min-h-0 min-w-0">
                         {outlineBody}
-                    </CustomScrollArea>
+                    </ScrollArea>
                 </div>
             </div>
         );

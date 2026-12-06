@@ -64,6 +64,26 @@ export interface RewriteWikiLinkTargetsResult {
  * 依旧有效，不改写。歧义标题（多篇同名）沿用解析器的确定性裁决——只有
  * 当时真正解析到本笔记的链接才改写，避免劫持指向同名他篇的链接。
  */
+function decomposeRenamedTarget(
+  rawTarget: string,
+  oldTitleKey: string,
+): { pathPrefix: string; baseTitle: string; extension: string } | null {
+  if (normalizeWikiLinkTitle(rawTarget) === oldTitleKey) {
+    return { pathPrefix: '', baseTitle: rawTarget, extension: '' };
+  }
+  const slashIndex = Math.max(rawTarget.lastIndexOf('/'), rawTarget.lastIndexOf('\\'));
+  const pathPrefix = slashIndex >= 0 ? rawTarget.slice(0, slashIndex + 1) : '';
+  const leaf = slashIndex >= 0 ? rawTarget.slice(slashIndex + 1) : rawTarget;
+  if (normalizeWikiLinkTitle(leaf) === oldTitleKey) {
+    return { pathPrefix, baseTitle: leaf, extension: '' };
+  }
+  const extMatch = leaf.match(/^(.+?)(\.(?:md|mdown|markdown))$/i);
+  if (extMatch && normalizeWikiLinkTitle(extMatch[1]) === oldTitleKey) {
+    return { pathPrefix, baseTitle: extMatch[1], extension: extMatch[2] };
+  }
+  return null;
+}
+
 export function rewriteWikiLinkTargets(
   content: string,
   request: Pick<WikilinkRenameSyncRequest, 'noteId' | 'oldTitle' | 'newTitle' | 'knownNotes'>,
@@ -80,12 +100,14 @@ export function rewriteWikiLinkTargets(
   // 从后往前替换，保持未处理链接的偏移量有效
   for (let cursor = links.length - 1; cursor >= 0; cursor -= 1) {
     const link = links[cursor];
-    if (normalizeWikiLinkTitle(link.target) !== oldTitleKey) continue;
-    const resolution = index.resolve(link.target);
+    if (index.resolve(link.target).matchedBy === 'id') continue;
+    const decomposed = decomposeRenamedTarget(link.target, oldTitleKey);
+    if (!decomposed) continue;
+    const resolution = index.resolve(decomposed.baseTitle);
     if (resolution.matchedBy !== 'title' || resolution.noteId !== noteId) continue;
     const heading = link.heading ? `#${link.heading}` : '';
     const alias = link.label !== undefined ? `|${link.label}` : '';
-    result = `${result.slice(0, link.start)}[[${newTitle}${heading}${alias}]]${result.slice(link.end)}`;
+    result = `${result.slice(0, link.start)}[[${decomposed.pathPrefix}${newTitle}${decomposed.extension}${heading}${alias}]]${result.slice(link.end)}`;
     rewritten += 1;
   }
   return { content: result, rewritten };
@@ -104,6 +126,11 @@ function renameSearchQueries(oldTitle: string): string[] {
     `[[ ${target}|`,
     `[[ ${target}#`,
     `[[ ${target} `,
+    `[[${target}.md`,
+    `/${target}]]`,
+    `/${target}|`,
+    `/${target}#`,
+    `/${target}.md`,
   ];
 }
 

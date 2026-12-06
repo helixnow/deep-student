@@ -8,7 +8,35 @@
 
 /* stylelint-disable selector-class-pattern */
 
-/* ===== CodeMirror Surface ===== */
+/* ===== CodeMirror Surface & WCAG AA Syntax Tokens ===== */
+:root {
+  --ds-cm-keyword: #00f;
+  --ds-cm-control: #9800bd;
+  --ds-cm-variable: #005fa3;
+  --ds-cm-type: #15657d;
+  --ds-cm-func: #795e26;
+  --ds-cm-number: #066a45;
+  --ds-cm-operator: #2a2d32;
+  --ds-cm-string: #a31515;
+  --ds-cm-comment: #006b00;
+  --ds-cm-link: #1a56db;
+  --ds-cm-invalid: #b91c1c;
+}
+
+:is(.dark, [data-theme='dark'], .dark-theme) {
+  --ds-cm-keyword: #6cb6ff;
+  --ds-cm-control: #d2a8ff;
+  --ds-cm-variable: #9cdcfe;
+  --ds-cm-type: #4ec9b0;
+  --ds-cm-func: #dcdcaa;
+  --ds-cm-number: #b5cea8;
+  --ds-cm-operator: #d4d4d4;
+  --ds-cm-string: #f0a890;
+  --ds-cm-comment: #7ec668;
+  --ds-cm-link: #79c0ff;
+  --ds-cm-invalid: #ff7b72;
+}
+
 .crepe-editor-wrapper .cm-editor,
 .crepe-editor-wrapper .milkdown-code-block .cm-editor {
   background: transparent;
@@ -203,7 +231,8 @@
 
 /* LaTeX inline editor popover */
 .crepe-editor-wrapper .milkdown .milkdown-latex-inline-edit {
-  z-index: 50;
+  z-index: var(--z-dropdown, 1000);
+  max-width: min(calc(100vw - 16px), calc(100cqi - 16px));
   background: hsl(var(--popover));
   border: 1px solid hsl(var(--border));
   border-radius: var(--notes-radius-popup, 12px);

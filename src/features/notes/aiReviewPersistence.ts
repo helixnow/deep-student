@@ -57,8 +57,25 @@ function serial<T>(id: string, operation: () => Promise<T>): Promise<T> {
 }
 const invalidRecord = () => new Error(aiReviewError('invalid_record', '保存的审阅候选无法读取，原数据未改动。'));
 function requestData(request: AIReviewRequest): AIReviewRequest {
-  const { requestId, noteId, operation, content, search, replace, isRegex, section, scope, landing } = request;
-  return { requestId, noteId, operation, content, search, replace, isRegex, section, scope, landing };
+  const ext = request as AIReviewRequest & { replaceAll?: boolean; position?: 'section_end' | 'after_heading' };
+  const { requestId, noteId, operation, content, search, replace, isRegex, section, scope, landing } = ext;
+  const out: AIReviewRequest & { replaceAll?: boolean; position?: 'section_end' | 'after_heading' } = {
+    requestId, noteId, operation, content, search, replace, isRegex, section, scope, landing,
+  };
+  if (typeof ext.replaceAll === 'boolean') out.replaceAll = ext.replaceAll;
+  if (ext.position === 'section_end' || ext.position === 'after_heading') out.position = ext.position;
+  return out;
+}
+function isValidHunkDecisions(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!Array.isArray(value)) return false;
+  return value.every((entry) =>
+    entry !== null && typeof entry === 'object'
+    && Number.isInteger((entry as { id?: unknown }).id)
+    && ((entry as { id: number }).id >= 0)
+    && ['pending', 'accepted', 'rejected', 'tweaked'].includes(String((entry as { status?: unknown }).status))
+    && ((entry as { tweakedText?: unknown }).tweakedText === undefined
+      || typeof (entry as { tweakedText?: unknown }).tweakedText === 'string'));
 }
 function encode(session: AIReviewSession, windowId: string): string {
   const id = session.persistenceId!;
@@ -78,7 +95,9 @@ function decode(record: NotesReviewStateRecord, noteId: string): StoredReview {
     || typeof s.origin.markdown !== 'string' || typeof s.candidate !== 'string' || typeof s.target !== 'string'
     || s.request?.noteId !== noteId || !['set', 'append', 'replace'].includes(s.request.operation)
     || !Array.isArray(s.decisions) || !Array.isArray(s.accepted) || !Array.isArray(s.groups)
-    || typeof s.collapsed !== 'boolean') throw invalidRecord();
+    || typeof s.collapsed !== 'boolean'
+    || !isValidHunkDecisions(s.hunkDecisions)
+    || (s.viewMode !== undefined && s.viewMode !== 'hunks' && s.viewMode !== 'official')) throw invalidRecord();
   s.request = requestData(s.request);
   return data;
 }

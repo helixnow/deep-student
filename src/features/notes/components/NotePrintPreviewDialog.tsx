@@ -37,9 +37,64 @@ const LazyMarkdownRenderer = React.lazy(() =>
 const MARGIN_ORDER: readonly PrintMarginPreset[] = ['standard', 'compact', 'cram'];
 const FONT_SIZE_ORDER: readonly PrintFontSizePreset[] = ['sm', 'md', 'lg'];
 
-interface PageGuideItem {
+export interface PageGuideItem {
   offsetPx: number;
   page: number;
+}
+
+export interface ComputePageGuideOffsetsOptions {
+  pageHeightPx: number;
+  paddingTopPx: number;
+  totalHeightPx: number;
+  /** 开启手动 --- 分页时每段逻辑内容高度（与 estimateA4PageCount 同源） */
+  sectionHeightsPx?: number[];
+  /** 每段在纸张内容流中的精确起止像素区间（扣除 <hr> 自身外边距/高度） */
+  segmentRanges?: Array<{ start: number; end: number }>;
+}
+
+/**
+ * 计算预览纸张上的分页引导线偏移（同时响应自动超页与手动 --- 分页）。
+ */
+export function computePageGuideOffsets(options: ComputePageGuideOffsetsOptions): PageGuideItem[] {
+  const { pageHeightPx, paddingTopPx, totalHeightPx, sectionHeightsPx, segmentRanges } = options;
+  if (!Number.isFinite(pageHeightPx) || pageHeightPx <= 0 || totalHeightPx <= 0) {
+    return [];
+  }
+
+  let ranges: Array<{ start: number; end: number }>;
+  if (segmentRanges && segmentRanges.length > 0) {
+    ranges = segmentRanges;
+  } else if (sectionHeightsPx && sectionHeightsPx.length > 0) {
+    ranges = [];
+    let cursor = 0;
+    for (const rawHeight of sectionHeightsPx) {
+      const safeHeight = Number.isFinite(rawHeight) && rawHeight > 0 ? rawHeight : 1;
+      ranges.push({ start: cursor, end: cursor + safeHeight });
+      cursor += safeHeight;
+    }
+  } else {
+    ranges = [{ start: 0, end: totalHeightPx }];
+  }
+
+  const guides: PageGuideItem[] = [];
+  let currentPage = 1;
+  for (let segIdx = 0; segIdx < ranges.length; segIdx += 1) {
+    const { start, end } = ranges[segIdx];
+    const segHeight = sectionHeightsPx?.[segIdx] ?? Math.max(0, end - start);
+    let localOffset = pageHeightPx;
+    while (localOffset < segHeight - 12 && guides.length < 40) {
+      guides.push({
+        offsetPx: Math.round(paddingTopPx + start + localOffset),
+        page: currentPage,
+      });
+      currentPage += 1;
+      localOffset += pageHeightPx;
+    }
+    if (segIdx < ranges.length - 1) {
+      currentPage += 1;
+    }
+  }
+  return guides;
 }
 
 export interface NotePrintPreviewDialogProps {
@@ -161,22 +216,27 @@ export const NotePrintPreviewDialog: React.FC<NotePrintPreviewDialogProps> = ({
     const segmentRanges: Array<{ start: number; end: number }> = [];
     if (hrAsPageBreak && hrNodes.length > 0 && totalHeightPx > 0) {
       const containerTop = contentRect.top;
-      const splitYs = hrNodes
-        .map((hr) => Math.max(0, hr.getBoundingClientRect().top - containerTop))
-        .filter((y) => Number.isFinite(y))
-        .sort((a, b) => a - b);
+      const hrBounds = hrNodes
+        .map((hr) => {
+          const rect = hr.getBoundingClientRect();
+          const top = Math.max(0, rect.top - containerTop);
+          const bottom = Math.max(top, rect.bottom - containerTop);
+          return { top, bottom };
+        })
+        .filter((b) => Number.isFinite(b.top) && Number.isFinite(b.bottom))
+        .sort((a, b) => a.top - b.top);
 
       const segments: number[] = [];
-      let prevY = 0;
-      for (const y of splitYs) {
-        const seg = Math.max(1, y - prevY);
+      let prevEnd = 0;
+      for (const bound of hrBounds) {
+        const seg = Math.max(1, bound.top - prevEnd);
         segments.push(seg);
-        segmentRanges.push({ start: prevY, end: y });
-        prevY = y;
+        segmentRanges.push({ start: prevEnd, end: bound.top });
+        prevEnd = Math.max(prevEnd, bound.bottom);
       }
-      const tail = Math.max(1, totalHeightPx - prevY);
+      const tail = Math.max(1, totalHeightPx - prevEnd);
       segments.push(tail);
-      segmentRanges.push({ start: prevY, end: totalHeightPx });
+      segmentRanges.push({ start: prevEnd, end: totalHeightPx });
       sectionHeightsPx = segments;
     } else if (totalHeightPx > 0) {
       segmentRanges.push({ start: 0, end: totalHeightPx });
@@ -190,29 +250,16 @@ export const NotePrintPreviewDialog: React.FC<NotePrintPreviewDialogProps> = ({
     });
     setEstimatedPages(pages);
 
-    if (pageHeightPx > 0 && segmentRanges.length > 0) {
-      const paddingTop = Number.parseFloat(getComputedStyle(paperEl).paddingTop) || 0;
-      const guides: PageGuideItem[] = [];
-      let currentPage = 1;
-      for (let segIdx = 0; segIdx < segmentRanges.length; segIdx += 1) {
-        const { start, end } = segmentRanges[segIdx];
-        let localOffset = pageHeightPx;
-        while (start + localOffset < end - 12 && guides.length < 30) {
-          guides.push({
-            offsetPx: Math.round(paddingTop + start + localOffset),
-            page: currentPage,
-          });
-          currentPage += 1;
-          localOffset += pageHeightPx;
-        }
-        if (segIdx < segmentRanges.length - 1) {
-          currentPage += 1;
-        }
-      }
-      setPageGuides(guides);
-    } else {
-      setPageGuides([]);
-    }
+    const paddingTop = Number.parseFloat(getComputedStyle(paperEl).paddingTop) || 0;
+    setPageGuides(
+      computePageGuideOffsets({
+        pageHeightPx,
+        paddingTopPx: paddingTop,
+        totalHeightPx,
+        sectionHeightsPx,
+        segmentRanges,
+      }),
+    );
   }, [hrAsPageBreak, marginConfig.marginMm, t]);
 
   useEffect(() => {
@@ -285,10 +332,10 @@ export const NotePrintPreviewDialog: React.FC<NotePrintPreviewDialogProps> = ({
       open={open}
       onOpenChange={onOpenChange}
       maxWidth="max-w-5xl"
-      className="h-[min(92vh,880px)]"
+      className="h-[min(94dvh,920px)]"
       aria-labelledby={titleId}
     >
-      <DsDialogHeader className="flex flex-row items-center justify-between gap-3 border-b border-border/60 py-2.5 pr-12">
+      <DsDialogHeader className="flex flex-row items-center justify-between gap-3 border-b border-border/60 py-2 pr-12">
         <DsDialogTitle id={titleId} className="flex min-w-0 items-center gap-2 text-base">
           <Printer size={17} className="shrink-0 text-muted-foreground" aria-hidden="true" />
           <span className="min-w-0 truncate">{t('notes:printPreview.title')}</span>
@@ -303,8 +350,8 @@ export const NotePrintPreviewDialog: React.FC<NotePrintPreviewDialogProps> = ({
       </DsDialogHeader>
 
       <div className="note-print-workspace min-h-0 flex-1">
-        {/* A4 白底纸张实时预览主舞台 */}
-        <div className="note-print-stage min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6">
+        {/* A4 白底纸张实时预览主舞台（收紧外框留白，最大化纸面可视净高度占比） */}
+        <div className="note-print-stage min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-2.5 sm:px-5 sm:py-3">
           {loading ? (
             <div className="mx-auto w-full max-w-[794px] space-y-4 rounded bg-card p-8 border border-border/60" aria-busy="true">
               <div className="h-6 w-2/5 rounded bg-muted" />

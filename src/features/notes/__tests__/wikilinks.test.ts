@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import {
   createWikiLinkIndex,
+  extractNoteAliases,
   getWikiLinkRelationships,
   normalizeWikiLinkHeading,
+  parseNoteAliases,
   parseNoteLinks,
   parseNoteMentions,
   parseWikiLinks,
@@ -258,5 +260,142 @@ describe('wikilinks', () => {
         end: markdown.indexOf('[[S106_马尔可夫链平稳分布]]') + '[[S106_马尔可夫链平稳分布]]'.length,
       },
     ]);
+  });
+
+  it('parses aliases from comma/semicolon strings, JSON arrays, and metadata.props.aliases', () => {
+    expect(parseNoteAliases('高数, 微积分; Calculus，数学分析；Calc')).toEqual([
+      '高数',
+      '微积分',
+      'Calculus',
+      '数学分析',
+      'Calc',
+    ]);
+    expect(parseNoteAliases('["LA", "线性代数", "la"]')).toEqual(['LA', '线性代数']);
+    expect(
+      extractNoteAliases({
+        id: 'n1',
+        title: 'Linear Algebra',
+        metadata: { props: { aliases: 'LA; 线代' } },
+      }),
+    ).toEqual(['LA', '线代']);
+  });
+
+  it('enforces resolution priority: ID > exact title > path-qualified title > alias', () => {
+    const index = createWikiLinkIndex([
+      { id: 'SharedToken', title: 'Unrelated ID Winner' },
+      { id: 'note_title', title: 'Gamma', path: '/Root/note_title' },
+      { id: 'note_math', title: 'Calculus', path: '/University/Math/note_math' },
+      { id: 'note_phys', title: 'Calculus', path: '/University/Physics/note_phys' },
+      {
+        id: 'note_alias',
+        title: 'Differential Equations',
+        path: '/University/ODE/note_alias',
+        metadata: { props: { aliases: 'SharedToken, Gamma, Math/Calculus, ODE, 常微分方程' } },
+      },
+    ]);
+
+    // 1. ID beats alias
+    expect(index.resolve('SharedToken')).toMatchObject({
+      noteId: 'SharedToken',
+      matchedBy: 'id',
+    });
+    // 2. Exact title beats alias
+    expect(index.resolve('gamma')).toMatchObject({
+      noteId: 'note_title',
+      matchedBy: 'title',
+    });
+    // 3. Path-qualified [[Folder/Title]] disambiguates duplicate titles and beats alias
+    expect(index.resolve('Math/Calculus')).toEqual({
+      target: 'Math/Calculus',
+      noteId: 'note_math',
+      matchedBy: 'path',
+      ambiguous: false,
+      candidateIds: ['note_math'],
+    });
+    expect(index.resolve('Physics/Calculus')).toMatchObject({
+      noteId: 'note_phys',
+      matchedBy: 'path',
+      ambiguous: false,
+    });
+    // 4. Alias resolves when no ID, title, or path-qualified title matches
+    expect(index.resolve('ode')).toEqual({
+      target: 'ode',
+      noteId: 'note_alias',
+      matchedBy: 'alias',
+      ambiguous: false,
+      candidateIds: ['note_alias'],
+    });
+    expect(index.resolve('常微分方程')).toMatchObject({
+      noteId: 'note_alias',
+      matchedBy: 'alias',
+    });
+  });
+
+  it('supports Chinese full-width 【【标题】】 conversion, 【【 autocomplete trigger, and Android back handler', async () => {
+    const { Editor, rootCtx, defaultValueCtx, editorViewCtx } = await import('@milkdown/kit/core');
+    const { commonmark } = await import('@milkdown/kit/preset/commonmark');
+    const { getMarkdown } = await import('@milkdown/kit/utils');
+    const { EditorView } = await import('@milkdown/prose/view');
+    const { vi } = await import('vitest');
+    const { waitFor } = await import('@testing-library/react');
+    const { handleAndroidBack } = await import('@/app/navigation/androidBackCoordinator');
+    const { detectWikilinkTrigger, parseWikilinkQuery } = await import(
+      '@/components/crepe/plugins/wikilink/autocomplete'
+    );
+    const { wikilinkPlugin } = await import('@/components/crepe/plugins/wikilink');
+    const { WIKILINK_NODE_NAME } = await import('@/components/crepe/plugins/wikilink/schema');
+
+    expect(detectWikilinkTrigger('记一下 【【微积分')).toEqual({
+      triggerStartInText: 4,
+      query: '微积分',
+    });
+    expect(detectWikilinkTrigger('已完成 【【微积分】】 后续')).toBeNull();
+    expect(parseWikilinkQuery('高等数学＃极限｜高数极限')).toEqual({
+      target: '高等数学',
+      heading: '极限',
+      label: '高数极限',
+    });
+
+    const coordsSpy = vi
+      .spyOn(EditorView.prototype, 'coordsAtPos')
+      .mockReturnValue({ left: 0, right: 10, top: 0, bottom: 20 });
+
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const editor = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, root);
+        ctx.set(defaultValueCtx, '');
+      })
+      .use(commonmark)
+      .use(wikilinkPlugin({ getNotes: () => [{ id: 'n1', title: '微积分导论' }] }))
+      .create();
+
+    try {
+      const view = editor.action((ctx) => ctx.get(editorViewCtx));
+
+      // 1. Typing 【【 opens autocomplete overlay, and Android back closes it and unregisters
+      view.dispatch(view.state.tr.insertText('【【微积分'));
+      const selector = '.crepe-wikilink-suggest:not([style*="display: none"])';
+      await waitFor(() => expect(document.querySelector(selector)).toBeTruthy());
+      expect(handleAndroidBack()).toBe(true);
+      expect(document.querySelector(selector)).toBeNull();
+      expect(handleAndroidBack()).toBe(false);
+
+      // 2. Completing 【【微积分导论｜微积分】】 promotes to standard [[微积分导论|微积分]] wikilink atom
+      view.dispatch(view.state.tr.insertText('导论｜微积分】】'));
+      let foundAtom: { target: string; label: string } | null = null;
+      view.state.doc.descendants((node) => {
+        if (node.type.name === WIKILINK_NODE_NAME) {
+          foundAtom = { target: String(node.attrs.target), label: String(node.attrs.label) };
+        }
+      });
+      expect(foundAtom).toEqual({ target: '微积分导论', label: '微积分' });
+      expect(editor.action(getMarkdown()).trim()).toBe('[[微积分导论|微积分]]');
+    } finally {
+      coordsSpy.mockRestore();
+      await editor.destroy();
+      root.remove();
+    }
   });
 });

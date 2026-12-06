@@ -20,6 +20,7 @@ import type {
   AgentHighlightState,
 } from '@/components/crepe/plugins/agentHighlight';
 import { isContentDirty } from '@/features/workbench/apps/content/contentDirtyRegistry';
+import { useWindowStore } from '../../core/windowStore';
 import { withUserPatch } from '../userPatch';
 // ACR 4.0（A8 收敛）：markSuggestionReviewing 已在 presenceStore（A1）真实落地，
 // 并行开发期的存在性守卫简化为直接 import；异常降级语义保留（见下方 Guarded 包装）。
@@ -146,12 +147,25 @@ export function subscribeNoteEditorReady(
   };
 }
 
+/**
+ * 读取指定窗口在 Workbench 焦点栈中的顺位（未挂载或不在栈中返回 -1）。
+ * 由 workbench 内部子模块直接读取 windowStore，避免外层模块静态引入 workbench barrel。
+ */
+export function getNoteWindowFocusRank(windowId?: string): number {
+  if (!windowId) return -1;
+  try {
+    return useWindowStore.getState().focusStack.indexOf(windowId);
+  } catch {
+    return -1;
+  }
+}
+
 /** R1-03 / DESIGN §5.2 锚点形状 */
 export interface NoteAnchor {
   heading?: string;
   /** 兼容 R1-03 可能带的 section 字段（等同 heading） */
   section?: string;
-  position?: 'end' | 'afterHeading' | 'offset';
+  position?: 'end' | 'sectionEnd' | 'afterHeading' | 'offset';
   offset?: number;
 }
 
@@ -325,12 +339,187 @@ export function requiresStructuredMarkdownInsertion(text: string): boolean {
   );
 }
 
+function stripAtxClosingHashes(text: string): string {
+  const trimmed = text.replace(/[\t ]+$/, '');
+  const stripped = trimmed.replace(/#+$/, '');
+  if (stripped.length !== trimmed.length) {
+    const beforeHashes = stripped.replace(/[\t ]+$/, '');
+    if (beforeHashes.length < stripped.length && beforeHashes !== '') return beforeHashes;
+  }
+  return trimmed;
+}
+
+function parseHeadingLineLevel(line: string): number | null {
+  const trimmed = line.trim();
+  const level = /^#+/.exec(trimmed)?.[0].length ?? 0;
+  if (level > 0 && level <= 6 && (trimmed.length === level || trimmed[level] === ' ')) return level;
+  return null;
+}
+
+export interface MarkdownSectionSlice {
+  headingStart: number;
+  bodyStart: number;
+  end: number;
+  level: number;
+  nextHeadingText: string | null;
+}
+
+/**
+ * 解析章节在完整 Markdown 中的字符区间（自动跳过 ``` / ~~~ 代码围栏内的伪标题）。
+ */
+export function resolveMarkdownSectionSlice(
+  content: string,
+  sectionQuery: string,
+): MarkdownSectionSlice | null {
+  const query = sectionQuery.trim();
+  if (!query) return null;
+  const queryHashes = /^#+/.exec(query)?.[0].length ?? 0;
+  const wantLevel = queryHashes > 0 && queryHashes <= 6 ? queryHashes : null;
+  const wantText = (wantLevel === null ? query : query.slice(wantLevel).trim()).toLowerCase();
+  if (!wantText) return null;
+
+  let fence: string | null = null;
+  let headingStart = -1;
+  let bodyStart = -1;
+  let sectionLevel = 0;
+  let pos = 0;
+
+  while (pos <= content.length) {
+    const nl = content.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? content.length : nl;
+    const rawLine = nl !== -1 && lineEnd > pos && content[lineEnd - 1] === '\r'
+      ? content.slice(pos, lineEnd - 1)
+      : content.slice(pos, lineEnd);
+    const nextLineStart = nl === -1 ? content.length : nl + 1;
+
+    const prefix = rawLine.replace(/^[\t ]+/, '');
+    const marker = prefix.startsWith('```') ? '```' : prefix.startsWith('~~~') ? '~~~' : null;
+    if (marker !== null) {
+      if (fence === marker) fence = null;
+      else if (fence === null) fence = marker;
+    } else if (fence === null) {
+      const trimmed = rawLine.trim();
+      const level = parseHeadingLineLevel(trimmed);
+      if (level !== null) {
+        const cleanTitle = stripAtxClosingHashes(trimmed.slice(level).trim());
+        if (headingStart >= 0) {
+          if (level <= sectionLevel) {
+            return {
+              headingStart,
+              bodyStart,
+              end: pos,
+              level: sectionLevel,
+              nextHeadingText: cleanTitle,
+            };
+          }
+        } else if (wantLevel === null || wantLevel === level) {
+          if (cleanTitle.toLowerCase() === wantText || trimmed.toLowerCase() === query.toLowerCase()) {
+            headingStart = pos;
+            bodyStart = nextLineStart;
+            sectionLevel = level;
+          }
+        }
+      }
+    }
+
+    if (nl === -1) break;
+    pos = nextLineStart;
+  }
+
+  if (headingStart < 0) return null;
+  return { headingStart, bodyStart, end: content.length, level: sectionLevel, nextHeadingText: null };
+}
+
+function resolveSectionEndPosFromCrepe(
+  api: Pick<CrepeEditorApi, 'getDocEndPos' | 'resolveHeadingPos'> & Partial<Pick<CrepeEditorApi, 'getCrepe' | 'getFullDocument' | 'getFullMarkdown' | 'getMarkdown'>>,
+  heading: string,
+): number | null {
+  const query = heading.trim();
+  if (!query) return null;
+  const queryHashes = /^#+/.exec(query)?.[0].length ?? 0;
+  const wantLevel = queryHashes > 0 && queryHashes <= 6 ? queryHashes : null;
+  const searchText = (wantLevel === null ? query : query.slice(wantLevel).trim()).toLowerCase();
+  if (!searchText) return null;
+
+  try {
+    const crepe = api.getCrepe?.() as {
+      editor?: { ctx?: { get?: (key: string) => unknown } };
+    } | null | undefined;
+    const view = crepe?.editor?.ctx?.get?.('editorView') as {
+      isDestroyed?: boolean;
+      state?: {
+        doc?: {
+          content?: { size?: number };
+          forEach?: (cb: (node: { type?: { name?: string }; attrs?: { level?: number }; textContent?: string }, offset: number) => void) => void;
+        };
+      };
+    } | null | undefined;
+    const doc = !view?.isDestroyed ? view?.state?.doc : undefined;
+    if (doc && typeof doc.forEach === 'function' && typeof doc.content?.size === 'number') {
+      const topHeadings: Array<{ offset: number; level: number; text: string }> = [];
+      doc.forEach((node, offset) => {
+        if (node?.type?.name === 'heading') {
+          topHeadings.push({
+            offset,
+            level: Number(node.attrs?.level ?? 1),
+            text: (node.textContent ?? '').toLowerCase().trim(),
+          });
+        }
+      });
+      let matchedIndex = -1;
+      let bestScore = 0;
+      for (let idx = 0; idx < topHeadings.length; idx += 1) {
+        const entry = topHeadings[idx]!;
+        if (wantLevel !== null && entry.level !== wantLevel) continue;
+        if (entry.text === searchText) {
+          matchedIndex = idx;
+          break;
+        }
+        let score = 0;
+        if (entry.text.includes(searchText)) {
+          score = searchText.length / Math.max(entry.text.length, 1);
+        } else if (entry.text && searchText.includes(entry.text)) {
+          score = (entry.text.length / searchText.length) * 0.8;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          matchedIndex = idx;
+        }
+      }
+      if (matchedIndex < 0) return null;
+      const targetLevel = topHeadings[matchedIndex]!.level;
+      for (let idx = matchedIndex + 1; idx < topHeadings.length; idx += 1) {
+        if (topHeadings[idx]!.level <= targetLevel) {
+          return Math.min(topHeadings[idx]!.offset, doc.content.size);
+        }
+      }
+      return doc.content.size;
+    }
+  } catch {
+    // 回落到基于完整 Markdown 与 resolveHeadingPos 的定位
+  }
+
+  const markdown = api.getFullDocument?.()?.markdown
+    ?? api.getFullMarkdown?.()
+    ?? api.getMarkdown?.();
+  if (typeof markdown === 'string' && markdown.length > 0) {
+    const slice = resolveMarkdownSectionSlice(markdown, query);
+    if (!slice) return null;
+    if (slice.nextHeadingText === null) {
+      return api.getDocEndPos();
+    }
+    return Math.max(0, Math.min(slice.end, api.getDocEndPos()));
+  }
+
+  return api.resolveHeadingPos(searchText);
+}
+
 /**
  * 解析锚点 → 文档插入位置。
- * end → getDocEndPos；afterHeading → resolveHeadingPos；失败返回 null。
+ * end → getDocEndPos；sectionEnd → 该章节末尾（下一同级/上级标题前）；afterHeading → resolveHeadingPos；失败返回 null。
  */
 export function resolveNoteAnchorPos(
-  api: Pick<CrepeEditorApi, 'getDocEndPos' | 'resolveHeadingPos'>,
+  api: Pick<CrepeEditorApi, 'getDocEndPos' | 'resolveHeadingPos'> & Partial<Pick<CrepeEditorApi, 'getCrepe' | 'getFullDocument' | 'getFullMarkdown' | 'getMarkdown'>>,
   anchor: NoteAnchor | null | undefined,
 ): number | null {
   const position = anchor?.position ?? 'end';
@@ -339,6 +528,11 @@ export function resolveNoteAnchorPos(
   if (position === 'afterHeading') {
     if (!heading) return null;
     return api.resolveHeadingPos(heading);
+  }
+
+  if (position === 'sectionEnd') {
+    if (!heading) return null;
+    return resolveSectionEndPosFromCrepe(api, heading);
   }
 
   if (position === 'offset' && typeof anchor?.offset === 'number') {
@@ -356,7 +550,12 @@ function parseAnchor(raw: unknown): NoteAnchor | undefined {
   const out: NoteAnchor = {};
   if (typeof o.heading === 'string') out.heading = o.heading;
   if (typeof o.section === 'string') out.section = o.section;
-  if (o.position === 'end' || o.position === 'afterHeading' || o.position === 'offset') {
+  if (
+    o.position === 'end'
+    || o.position === 'sectionEnd'
+    || o.position === 'afterHeading'
+    || o.position === 'offset'
+  ) {
     out.position = o.position;
   }
   if (typeof o.offset === 'number') out.offset = o.offset;
@@ -436,6 +635,7 @@ function dispatchSuggestionEvent(detail: {
   replace?: string;
   isRegex?: boolean;
   section?: string;
+  replaceAll?: boolean;
   /** ACR 4.0：建议被 Accept/Reject/关闭后由认领方回调（清 reviewing presence） */
   onSettled?: () => void;
 }): SuggestionDisposition {
@@ -468,8 +668,20 @@ export function readAgentHighlightState(
   }
 }
 
+function countLiteralOccurrences(haystack: string, needle: string): number {
+  let count = 0;
+  let from = 0;
+  while (from <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, from);
+    if (idx === -1) break;
+    count += 1;
+    from = idx + needle.length;
+  }
+  return count;
+}
+
 /**
- * 计算破坏类编辑的提议正文（与 useAIEditState.computeProposedContent 对齐）。
+ * 计算破坏类编辑的提议正文（与 useAIEditState.computeProposedContent 对齐，并支持 section 与 replaceAll）。
  * 导出供单测。
  */
 export function computeDestructiveMarkdown(
@@ -489,6 +701,8 @@ export function computeDestructiveMarkdown(
       search?: string;
       replace?: string;
       isRegex?: boolean;
+      section?: string;
+      replaceAll?: boolean;
     };
     const searchPattern = payload.search ?? '';
     const replaceWith = payload.replace ?? '';
@@ -498,47 +712,132 @@ export function computeDestructiveMarkdown(
     if (!searchPattern) {
       return { content: original, error: i18n.t('forms:note_driver.empty_search_pattern') };
     }
-    if (payload.isRegex) {
-      // N03（2026-09-07 审阅）：与 useAIEditState 共用同一输出预算实现，
-      // 逐匹配累加 UTF-8 字节，超限提前停止。
-      // 预算常量与 useAIEditState.MAX_AI_EDIT_PROJECTED_OUTPUT_BYTES 保持一致
-      // （Notes 持久化层 1 MiB 正文上限）；此处内联以避免 workbench→notes 的
-      // 模块耦合把 diff 依赖拖进本 chunk。
-      const maxOutputBytes = 1024 * 1024;
-      const outcome = boundedRegexReplace(
-        original,
-        searchPattern,
-        replaceWith,
-        maxOutputBytes
-      );
-      // tsconfig strict: false 下真值收窄不生效，必须显式判等
-      if (outcome.ok === false) {
-        if (outcome.reason === 'invalid_regex') {
-          return {
-            content: original,
-            error: i18n.t('forms:note_driver.invalid_regex', {
-              message:
-                outcome.message ?? i18n.t('forms:note_driver.regex_syntax_error'),
-            }),
-          };
-        }
-        if (outcome.reason === 'output_too_large') {
-          return {
-            content: original,
-            error: i18n.t('notes:aiDiff.errors.output_too_large', {
-              defaultValue: `建议后的笔记超过 ${maxOutputBytes} 字节上限`,
-              maxBytes: maxOutputBytes,
-            }),
-          };
-        }
-        return { content: original, error: i18n.t('forms:note_driver.replacement_not_found') };
+
+    const anchor = parseAnchor(op.anchor);
+    const rawSection = typeof payload.section === 'string'
+      ? payload.section
+      : (anchor?.heading ?? anchor?.section ?? '');
+    const section = rawSection.trim();
+    const replaceAll = typeof payload.replaceAll === 'boolean' ? payload.replaceAll : true;
+    const maxOutputBytes = 1024 * 1024;
+
+    let sliceStart = 0;
+    let sliceEnd = original.length;
+    let headingStart = 0;
+    if (section) {
+      const resolved = resolveMarkdownSectionSlice(original, section);
+      if (!resolved) {
+        return {
+          content: original,
+          error: i18n.t('notes:aiDiff.errors.section_not_found', {
+            defaultValue: `未找到章节: ${section}`,
+            section,
+          }),
+        };
       }
-      return { content: outcome.content };
+      headingStart = resolved.headingStart;
+      sliceStart = resolved.bodyStart;
+      sliceEnd = resolved.end;
     }
-    if (!original.includes(searchPattern)) {
-      return { content: original, error: i18n.t('forms:note_driver.replacement_not_found') };
+
+    const executeOnRange = (start: number, end: number): { ok: true; next: string } | { ok: false; reason: 'no_match' | 'error'; error?: string } => {
+      const targetSlice = original.slice(start, end);
+      const outerBytes = new TextEncoder().encode(original.slice(0, start)).byteLength
+        + new TextEncoder().encode(original.slice(end)).byteLength;
+      const sliceBudget = Math.max(1, maxOutputBytes - outerBytes);
+
+      if (payload.isRegex) {
+        const outcome = boundedRegexReplace(
+          targetSlice,
+          searchPattern,
+          replaceWith,
+          sliceBudget,
+        );
+        if (outcome.ok === false) {
+          if (outcome.reason === 'invalid_regex') {
+            return {
+              ok: false,
+              reason: 'error',
+              error: i18n.t('forms:note_driver.invalid_regex', {
+                message: outcome.message ?? i18n.t('forms:note_driver.regex_syntax_error'),
+              }),
+            };
+          }
+          if (outcome.reason === 'output_too_large') {
+            return {
+              ok: false,
+              reason: 'error',
+              error: i18n.t('notes:aiDiff.errors.output_too_large', {
+                defaultValue: `建议后的笔记超过 ${maxOutputBytes} 字节上限`,
+                maxBytes: maxOutputBytes,
+              }),
+            };
+          }
+          return { ok: false, reason: 'no_match' };
+        }
+        if (!replaceAll && outcome.replaceCount > 1) {
+          return {
+            ok: false,
+            reason: 'error',
+            error: i18n.t('notes:aiDiff.errors.ambiguous_replace', {
+              defaultValue: `找到 ${outcome.replaceCount} 处匹配项；replace_all=false 时要求目标唯一定位，请补充上下文或指定 section`,
+              count: outcome.replaceCount,
+            }),
+          };
+        }
+        return {
+          ok: true,
+          next: original.slice(0, start) + outcome.content + original.slice(end),
+        };
+      }
+
+      const count = countLiteralOccurrences(targetSlice, searchPattern);
+      if (count === 0) {
+        return { ok: false, reason: 'no_match' };
+      }
+      if (!replaceAll && count > 1) {
+        return {
+          ok: false,
+          reason: 'error',
+          error: i18n.t('notes:aiDiff.errors.ambiguous_replace', {
+            defaultValue: `找到 ${count} 处匹配项；replace_all=false 时要求目标唯一定位，请补充上下文或指定 section`,
+            count,
+          }),
+        };
+      }
+      const replacedSlice = !replaceAll
+        ? (() => {
+            const firstIdx = targetSlice.indexOf(searchPattern);
+            return targetSlice.slice(0, firstIdx) + replaceWith + targetSlice.slice(firstIdx + searchPattern.length);
+          })()
+        : targetSlice.split(searchPattern).join(replaceWith);
+      const next = original.slice(0, start) + replacedSlice + original.slice(end);
+      if (new TextEncoder().encode(next).byteLength > maxOutputBytes) {
+        return {
+          ok: false,
+          reason: 'error',
+          error: i18n.t('notes:aiDiff.errors.output_too_large', {
+            defaultValue: `建议后的笔记超过 ${maxOutputBytes} 字节上限`,
+            maxBytes: maxOutputBytes,
+          }),
+        };
+      }
+      return { ok: true, next };
+    };
+
+    let res = executeOnRange(sliceStart, sliceEnd);
+    if (res.ok === false && res.reason === 'no_match' && section && searchPattern.trimStart().startsWith('#')) {
+      res = executeOnRange(headingStart, sliceEnd);
     }
-    return { content: original.split(searchPattern).join(replaceWith) };
+    if (res.ok === false) {
+      return {
+        content: original,
+        error: res.reason === 'no_match'
+          ? i18n.t('forms:note_driver.replacement_not_found')
+          : (res.error ?? i18n.t('forms:note_driver.replacement_not_found')),
+      };
+    }
+    return { content: res.next };
   }
 
   return {
@@ -891,6 +1190,17 @@ export function computeCleanUndoTarget(
   return doc;
 }
 
+function normalizeInsertAnchor(op: AgentOp): NoteAnchor | undefined {
+  const anchor = parseAnchor(op.anchor);
+  if (!anchor) return undefined;
+  const payloadPos = (op.payload as { position?: unknown } | null | undefined)?.position;
+  const heading = (anchor.heading ?? anchor.section ?? '').trim();
+  if (anchor.position === 'afterHeading' && heading && payloadPos !== 'after_heading') {
+    return { ...anchor, position: 'sectionEnd' };
+  }
+  return anchor;
+}
+
 async function applyNoteInsert(
   run: AcrRunContext,
   op: AgentOp,
@@ -910,8 +1220,12 @@ async function applyNoteInsert(
     return { ok: false, reason: tNote('emptyInsert', '插入内容为空'), atomicSteps };
   }
 
-  const anchor = parseAnchor(op.anchor);
-  const startPos = resolveNoteAnchorPos(api, anchor);
+  const anchor = normalizeInsertAnchor(op);
+  let startPos = resolveNoteAnchorPos(api, anchor);
+  if (startPos == null && anchor?.position === 'sectionEnd') {
+    const fallbackHeading = (anchor.heading ?? anchor.section ?? '').trim();
+    if (fallbackHeading) startPos = api.resolveHeadingPos(fallbackHeading);
+  }
   if (startPos == null) {
     return {
       ok: false,
@@ -1129,7 +1443,12 @@ function handleDestructiveSuggestion(
       search?: string;
       replace?: string;
       isRegex?: boolean;
+      section?: string;
+      replaceAll?: boolean;
     };
+    const effectiveSection = typeof payload.section === 'string' && payload.section.trim()
+      ? payload.section
+      : section;
     disposition = dispatchSuggestionEvent({
       requestId,
       noteId,
@@ -1138,7 +1457,8 @@ function handleDestructiveSuggestion(
       search: payload.search,
       replace: payload.replace,
       isRegex: payload.isRegex,
-      section,
+      ...(effectiveSection !== undefined ? { section: effectiveSection } : {}),
+      ...(typeof payload.replaceAll === 'boolean' ? { replaceAll: payload.replaceAll } : {}),
       onSettled,
     });
   } else {
@@ -1213,6 +1533,21 @@ function computeWindowedInsertion(
     return { content: original, error: i18n.t('forms:note_driver.after_heading_missing_title') };
   }
 
+  if (position === 'sectionEnd') {
+    const slice = resolveMarkdownSectionSlice(original, heading);
+    if (!slice) {
+      return { content: original, error: i18n.t('forms:note_driver.heading_not_found', { heading }) };
+    }
+    const prefix = original.slice(0, slice.end).replace(/[\r\n]+$/, '');
+    const suffix = original.slice(slice.end);
+    const sep = suffix.length > 0
+      ? (text.endsWith('\n') ? '' : '\n')
+      : (original.endsWith('\n') && !text.endsWith('\n') ? '\n' : '');
+    return {
+      content: `${prefix}\n\n${text}${sep}${suffix}`,
+    };
+  }
+
   let offset = 0;
   for (const line of original.split('\n')) {
     const match = line.match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/);
@@ -1240,7 +1575,7 @@ async function applyWindowedNoteInsert(
 
   const baseline = api.getFullDocument?.();
   const before = baseline?.markdown ?? readCompleteMarkdown(api);
-  const computed = computeWindowedInsertion(before, text, parseAnchor(op.anchor));
+  const computed = computeWindowedInsertion(before, text, normalizeInsertAnchor(op));
   if (computed.error) return { ok: false, reason: computed.error };
   if (!api.replaceFullDocument && !api.replaceFullMarkdown) {
     return { ok: false, reason: tNote('fullWriteUnsupported', '长笔记编辑器暂不支持一次性写入全文') };

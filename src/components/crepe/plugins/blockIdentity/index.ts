@@ -11,9 +11,10 @@ export * from './links';
 
 export const blockIdentityKey = new PluginKey<boolean>('dsBlockIdentity');
 const hasRootIdentity = (doc: ProseNode) => {
-  let found = false;
-  doc.forEach(node => { if (node.attrs[BLOCK_ID_ATTR]) found = true; });
-  return found;
+  for (let i = 0; i < doc.childCount; i += 1) {
+    if (doc.child(i).attrs[BLOCK_ID_ATTR]) return true;
+  }
+  return false;
 };
 
 /** Copy creates new identities; nested nodes never advertise stable addresses. */
@@ -96,6 +97,7 @@ function identitySchema(): MilkdownPlugin {
 }
 
 export function blockIdentityPlugin() {
+  const cleanContainerSubtrees = new WeakSet<ProseNode>();
   const behavior: MilkdownPlugin = ctx => async () => {
     await ctx.wait(SchemaReady);
     const plugin = new Plugin({
@@ -134,22 +136,39 @@ export function blockIdentityPlugin() {
       if (!transactions.some(tr => tr.docChanged)) return null;
       const seen = new Set<string>();
       const tr = state.tr;
-      state.doc.descendants((node, pos, parent) => {
-        const id = node.attrs[BLOCK_ID_ATTR];
-        const root = parent === state.doc;
+      const identityEnabled = Boolean(blockIdentityKey.getState(state));
+      state.doc.forEach((rootNode, rootPos) => {
+        const id = rootNode.attrs[BLOCK_ID_ATTR];
         if (!id) {
           // After an explicit whole-note upgrade, user-created root blocks join the
           // existing envelope. The unpersisted empty trailing paragraph is not a block.
-          if (root && blockIdentityKey.getState(state) && BLOCK_ID_ATTR in node.attrs
-            && !(node === state.doc.lastChild && node.type.name === 'paragraph' && !node.content.size)) {
-            tr.setNodeMarkup(pos, undefined, { ...node.attrs, [BLOCK_ID_ATTR]: newBlockId() });
+          if (identityEnabled && BLOCK_ID_ATTR in rootNode.attrs
+            && !(rootNode === state.doc.lastChild && rootNode.type.name === 'paragraph' && !rootNode.content.size)) {
+            tr.setNodeMarkup(rootPos, undefined, { ...rootNode.attrs, [BLOCK_ID_ATTR]: newBlockId() });
           }
+        } else if (seen.has(id)) {
+          tr.setNodeMarkup(rootPos, undefined, { ...rootNode.attrs, [BLOCK_ID_ATTR]: newBlockId() });
+        } else {
+          seen.add(id);
+        }
+
+        // Prune leaf/textblock roots immediately; for container roots, clear any
+        // stray nested block IDs without ever recursing into inline/text/formula children.
+        if (rootNode.isTextblock || rootNode.inlineContent || rootNode.isLeaf || cleanContainerSubtrees.has(rootNode)) {
           return;
         }
-        if (!root || seen.has(id)) tr.setNodeMarkup(pos, undefined, {
-          ...node.attrs, [BLOCK_ID_ATTR]: root ? newBlockId() : null,
+        let nestedDirty = false;
+        rootNode.descendants((child, relPos) => {
+          if (child.attrs[BLOCK_ID_ATTR]) {
+            nestedDirty = true;
+            tr.setNodeMarkup(rootPos + 1 + relPos, undefined, { ...child.attrs, [BLOCK_ID_ATTR]: null });
+          }
+          if (child.isTextblock || child.inlineContent || child.isLeaf) return false;
+          return true;
         });
-        if (root) seen.add(id);
+        if (!nestedDirty) {
+          cleanContainerSubtrees.add(rootNode);
+        }
       });
       return tr.docChanged ? tr : null;
     },

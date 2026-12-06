@@ -18,7 +18,7 @@ import {
   registerBackHandler,
 } from '@/app/navigation/androidBackCoordinator';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import './NotesTrashDialog.css';
 
@@ -475,13 +475,11 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
                 </button>
               )}
             </div>
-            <CustomScrollArea
+            <ScrollArea
+              applyDefaultViewportClassName={false}
               viewportRef={listRef}
               className="ntd-list"
               viewportProps={{ role: 'list', onKeyDown: onListKeyDown }}
-              trackOffsetTop={4}
-              trackOffsetBottom={6}
-              trackOffsetRight={3}
             >
             {groups.map((group) => (
               <React.Fragment key={group.label || 'undated'}>
@@ -587,7 +585,7 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
                 })}
               </React.Fragment>
             ))}
-            </CustomScrollArea>
+            </ScrollArea>
             {selectedIds.size === 1 && (() => {
               const selectedNode = items.find((item) => selectedIds.has(item.id));
               if (!selectedNode) return null;

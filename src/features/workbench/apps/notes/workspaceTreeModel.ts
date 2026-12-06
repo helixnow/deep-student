@@ -13,6 +13,23 @@ import {
   type NotesWorkspaceDropPosition,
   type NotesWorkspaceTreeItem,
 } from './tree';
+import {
+  indexParentFolderIds,
+  indexTreeItemsById,
+  sortWorkspaceTreeItems,
+  TREE_CUSTOM_ORDER_ROOT_KEY,
+} from './tree/flatten';
+import type {
+  WorkspaceTreeCustomOrder,
+  WorkspaceTreeSortMode,
+} from './tree/types';
+
+export {
+  sortWorkspaceTreeItems,
+  TREE_CUSTOM_ORDER_ROOT_KEY,
+  type WorkspaceTreeCustomOrder,
+  type WorkspaceTreeSortMode,
+};
 
 export type ResourceType = NotesWorkspaceResourceRef['type'];
 
@@ -85,6 +102,8 @@ export interface NoteBreadcrumbItem {
 }
 
 export const WORKSPACE_STORAGE_KEY = 'workbench.notesWorkspace.state.v1';
+export const WORKSPACE_TREE_SORT_MODE_KEY = 'workbench.notesWorkspace.treeSortMode.v1';
+export const WORKSPACE_TREE_CUSTOM_ORDER_KEY = 'workbench.notesWorkspace.treeCustomOrder.v1';
 
 /**
  * 资源列表分页参数，与 wikilinkNotesCache 对齐（每页 1000、总上限 20000）。
@@ -127,6 +146,16 @@ export const resourceType = (value: unknown): ResourceType | null =>
   value === 'note' || value === 'mindmap' ? value : null;
 
 export const treeResourceKey = (type: string, id: string): string => `${type}:${id}`;
+
+export const SPLIT_MIRROR_KEY_SUFFIX = '#split';
+
+export function makeSplitMirrorTabKey(type: ResourceType, id: string): string {
+  return `${type}:${id}${SPLIT_MIRROR_KEY_SUFFIX}`;
+}
+
+export function isSplitMirrorTabKey(key: string): boolean {
+  return key.endsWith(SPLIT_MIRROR_KEY_SUFFIX);
+}
 
 export function isStableVfsFolderId(id: string): boolean {
   return Boolean(id) && !id.startsWith('synth:');
@@ -404,6 +433,134 @@ export function writePersistedWorkspaceState(state: PersistedWorkspaceState): vo
   }
 }
 
+export function readPersistedTreeSortMode(): WorkspaceTreeSortMode {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return 'name';
+  try {
+    const raw = window.localStorage.getItem(WORKSPACE_TREE_SORT_MODE_KEY);
+    return raw === 'name' || raw === 'updated' || raw === 'manual' ? raw : 'name';
+  } catch {
+    return 'name';
+  }
+}
+
+export function writePersistedTreeSortMode(mode: WorkspaceTreeSortMode): void {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
+  try {
+    window.localStorage.setItem(WORKSPACE_TREE_SORT_MODE_KEY, mode);
+  } catch {
+    // Ignore storage quota / private mode failures.
+  }
+}
+
+export function readPersistedTreeCustomOrder(): WorkspaceTreeCustomOrder {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(WORKSPACE_TREE_CUSTOM_ORDER_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const normalized: WorkspaceTreeCustomOrder = {};
+    for (const [key, list] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!Array.isArray(list)) continue;
+      const ids = list.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0);
+      if (ids.length > 0) normalized[key] = ids;
+    }
+    return normalized;
+  } catch {
+    return {};
+  }
+}
+
+export function writePersistedTreeCustomOrder(order: WorkspaceTreeCustomOrder): void {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
+  try {
+    window.localStorage.setItem(WORKSPACE_TREE_CUSTOM_ORDER_KEY, JSON.stringify(order));
+  } catch {
+    // Ignore storage quota / private mode failures.
+  }
+}
+
+/**
+ * Compute updated `customOrder` after dragging `dragIds` onto `targetId` at `position`
+ * in `'manual'` sort mode, keeping sibling positions stable across reloads.
+ */
+export function applyTreeCustomReorder(params: {
+  items: readonly NotesWorkspaceTreeItem[];
+  customOrder: WorkspaceTreeCustomOrder;
+  dragIds: readonly string[];
+  targetId: string;
+  position: NotesWorkspaceDropPosition;
+}): WorkspaceTreeCustomOrder {
+  const { items, customOrder, dragIds, targetId, position } = params;
+  const itemsById = indexTreeItemsById(items);
+  const parentById = indexParentFolderIds(items);
+
+  let destFolderId: string | null;
+  if (targetId === NOTES_WORKSPACE_TREE_ROOT_ID) {
+    destFolderId = null;
+  } else {
+    const target = itemsById.get(targetId);
+    if (!target) return customOrder;
+    if (position === 'inside' && target.kind === 'folder') {
+      if (!isStableVfsFolderId(target.id)) return customOrder;
+      destFolderId = target.id;
+    } else {
+      const parentId = parentById.get(targetId);
+      if (parentId !== null && parentId !== undefined && !isStableVfsFolderId(parentId)) {
+        return customOrder;
+      }
+      destFolderId = parentId ?? null;
+    }
+  }
+
+  const validDragIds = dragIds.filter((id) => {
+    const item = itemsById.get(id);
+    return Boolean(item && item.canMove !== false && id !== targetId);
+  });
+  if (validDragIds.length === 0) return customOrder;
+
+  const destFolderKey = destFolderId ?? TREE_CUSTOM_ORDER_ROOT_KEY;
+  const dragSet = new Set(validDragIds);
+  const nextOrder: WorkspaceTreeCustomOrder = { ...customOrder };
+
+  for (const dragId of validDragIds) {
+    const prevParentId = parentById.get(dragId) ?? null;
+    const prevKey = prevParentId ?? TREE_CUSTOM_ORDER_ROOT_KEY;
+    if (prevKey !== destFolderKey && Array.isArray(nextOrder[prevKey])) {
+      const filtered = nextOrder[prevKey].filter((id) => !dragSet.has(id));
+      if (filtered.length > 0) nextOrder[prevKey] = filtered;
+      else delete nextOrder[prevKey];
+    }
+  }
+
+  const rawSiblings = destFolderId === null
+    ? items
+    : itemsById.get(destFolderId)?.children ?? [];
+  const sortedSiblings = sortWorkspaceTreeItems(rawSiblings, {
+    sortMode: 'manual',
+    customOrder: {
+      [TREE_CUSTOM_ORDER_ROOT_KEY]: customOrder[destFolderKey] ?? [],
+    },
+  });
+  const remaining = sortedSiblings
+    .map((sibling) => sibling.id)
+    .filter((id) => !dragSet.has(id));
+
+  if (position === 'inside' || targetId === NOTES_WORKSPACE_TREE_ROOT_ID) {
+    remaining.push(...validDragIds);
+  } else {
+    const targetIndex = remaining.indexOf(targetId);
+    if (targetIndex < 0) {
+      remaining.push(...validDragIds);
+    } else {
+      remaining.splice(targetIndex + (position === 'after' ? 1 : 0), 0, ...validDragIds);
+    }
+  }
+
+  nextOrder[destFolderKey] = remaining;
+  return nextOrder;
+}
+
 export function filterWorkspaceResources(
   resources: readonly DstuNode[],
   query: string,
@@ -553,7 +710,24 @@ export function computeTabCloseNextState(
 ): { nextTabs: WorkspaceTab[]; nextRightKey: string | null; nextMainTabs: WorkspaceTab[]; neighborKey: string | null } | null {
   const closingIndex = tabs.findIndex((tab) => tab.key === closingKey);
   if (closingIndex < 0) return null;
-  const nextTabs = tabs.filter((tab) => tab.key !== closingKey);
+  const rawNextTabs = tabs.filter((tab) => tab.key !== closingKey);
+  let nextTabs = rawNextTabs;
+  if (shouldCloseSplit) {
+    const seenCanonical = new Set(
+      rawNextTabs.filter((tab) => !isSplitMirrorTabKey(tab.key)).map((tab) => tab.key),
+    );
+    nextTabs = rawNextTabs.reduce<WorkspaceTab[]>((acc, tab) => {
+      if (!isSplitMirrorTabKey(tab.key)) {
+        acc.push(tab);
+        return acc;
+      }
+      const canonicalKey = `${tab.type}:${tab.id}`;
+      if (seenCanonical.has(canonicalKey)) return acc;
+      seenCanonical.add(canonicalKey);
+      acc.push({ ...tab, key: canonicalKey });
+      return acc;
+    }, []);
+  }
   const nextRightKey = shouldCloseSplit ? null : closingRightKey;
   const nextMainTabs = nextTabs.filter((tab) => tab.key !== nextRightKey);
   const neighbor = [nextTabs[closingIndex], nextTabs[closingIndex - 1], ...nextMainTabs]

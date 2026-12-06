@@ -284,8 +284,7 @@ describe('formal toggle + identity + columns + command registry', () => {
     } finally { await f.destroy(); }
   });
 
-  it('normalizes image captions in the actual parser and full-document save/reload path', async () => {
-    // Crepe's persisted image-block uses the Markdown alt slot for its ratio.
+  it('normalizes image captions and preserves semantic alt in the actual parser and full-document save/reload path', async () => {
     const markdown = '![1.00](asset://image.png)\n';
     const f = await mount(markdown);
     try {
@@ -296,8 +295,22 @@ describe('formal toggle + identity + columns + command registry', () => {
       f.crepe.editor.action(replaceAll(canonical)); f.view.state.doc.check();
       expect(f.view.state.doc.firstChild!.attrs.caption).toBe('');
       expect(normalizeMarkdown(f.crepe.editor.ctx, f.crepe.getMarkdown())).toBe(canonical);
-      // The caption repair must not bless unrelated upstream loss of textual alt.
-      expect(() => normalizeMarkdown(f.crepe.editor.ctx, '![meaningful alt](asset://image.png)')).toThrow(/lose content/);
+
+      // Semantic non-numeric alt round-trips losslessly without being coerced into 1.00.
+      const semanticMarkdown = '![meaningful alt](asset://image.png)\n';
+      const semanticCanonical = normalizeMarkdown(f.crepe.editor.ctx, semanticMarkdown);
+      expect(semanticCanonical.trim()).toBe('![meaningful alt](asset://image.png)');
+      f.crepe.editor.action(replaceAll(semanticCanonical));
+      f.view.state.doc.check();
+      const semanticImage = f.view.state.doc.firstChild!;
+      expect(semanticImage.type.name).toBe('image-block');
+      expect(semanticImage.attrs.alt).toBe('meaningful alt');
+      expect(semanticImage.attrs.ratio).toBe(1);
+      expect(semanticImage.attrs.caption).toBe('');
+      expect(normalizeMarkdown(f.crepe.editor.ctx, f.crepe.getMarkdown())).toBe(semanticCanonical);
+
+      // Genuinely unsupported fenced-code meta attributes must still be rejected by preflight normalization.
+      expect(() => normalizeMarkdown(f.crepe.editor.ctx, '```ts title="app.ts"\nconst x = 1;\n```\n')).toThrow(/lose content/);
     } finally { await f.destroy(); }
   });
 });

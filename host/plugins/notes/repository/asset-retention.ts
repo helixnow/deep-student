@@ -12,6 +12,11 @@ export function notesAssetIsReferenced(conn: SqlExecutor, relativePath: string):
   return noteRevisionRepository.assetIsReferenced(conn, relativePath);
 }
 
+/** Batch-filtered asset retention check skipping full scans when candidate list is empty or small. */
+export function filterNotesRetainedAssets(conn: SqlExecutor, candidates: readonly string[]): Set<string> {
+  return noteRevisionRepository.filterRetainedAssetPaths(conn, candidates);
+}
+
 /** Register the lane callback used by prepare/finish asset deletion intent. */
 export function registerNotesAssetRetention(): Disposer {
   return notesLocalRuntime().registerNoteAssetRetention({ assetIsReferenced: notesAssetIsReferenced });

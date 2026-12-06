@@ -8,6 +8,7 @@
 
 import { computePosition, flip, offset, shift } from '@floating-ui/dom';
 import i18next from 'i18next';
+import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 
 const CLASS = 'crepe-wikilink-create-confirm';
@@ -16,6 +17,7 @@ let card: HTMLDivElement | null = null;
 let currentAnchor: HTMLElement | null = null;
 let currentConfirm: (() => void) | null = null;
 let detachGlobalClose: (() => void) | null = null;
+let unregisterBackHandler: (() => void) | null = null;
 let openToken = 0;
 
 function ensureCard(): HTMLDivElement {
@@ -81,10 +83,18 @@ function attachGlobalClose(): void {
   document.addEventListener('mousedown', onPointerDown, true);
   document.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('scroll', onScroll, true);
+  unregisterBackHandler?.();
+  unregisterBackHandler = registerBackHandler(() => {
+    if (!card || card.style.display === 'none') return false;
+    closeWikilinkCreateConfirm();
+    return true;
+  }, BACK_PRIORITY.overlay);
   detachGlobalClose = () => {
     document.removeEventListener('mousedown', onPointerDown, true);
     document.removeEventListener('keydown', onKeyDown, true);
     window.removeEventListener('scroll', onScroll, true);
+    unregisterBackHandler?.();
+    unregisterBackHandler = null;
     detachGlobalClose = null;
   };
 }
@@ -199,6 +209,8 @@ export function openWikilinkCreateConfirm(options: WikilinkCreateConfirmOptions)
 export function closeWikilinkCreateConfirm(): void {
   openToken += 1;
   detachGlobalClose?.();
+  unregisterBackHandler?.();
+  unregisterBackHandler = null;
   currentAnchor = null;
   currentConfirm = null;
   if (card) {

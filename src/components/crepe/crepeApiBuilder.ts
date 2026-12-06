@@ -8,10 +8,10 @@
 
 import type React from 'react';
 import type { Crepe } from '@milkdown/crepe';
-import { parserCtx, serializerCtx } from '@milkdown/kit/core';
+import { parserCtx, serializerCtx, editorViewCtx } from '@milkdown/kit/core';
 import { replaceAll } from '@milkdown/kit/utils';
-import { Slice } from '@milkdown/prose/model';
-import { NodeSelection, TextSelection } from '@milkdown/prose/state';
+import { Slice, type Node as ProseNode } from '@milkdown/prose/model';
+import { EditorState, NodeSelection, TextSelection } from '@milkdown/prose/state';
 import i18next from 'i18next';
 import { readCssTimeMs } from '@/shared/utils/cssTime';
 import { debugLog } from '../../debug-panel/debugMasterSwitch';
@@ -31,7 +31,11 @@ import {
   type CrepeCommandId,
   type CrepeCommandRequest,
 } from './commandRegistry';
-import { normalizeSingleLineDisplayMath, stripImePlaceholder } from './crepeMarkdownSanitizer';
+import {
+  normalizeSingleLineDisplayMath,
+  sanitizeAssetUrlsForCrepe,
+  stripImePlaceholder,
+} from './crepeMarkdownSanitizer';
 import {
   resolveCrepeEditorView,
   resolveCrepeEditorViewWithSource,
@@ -80,14 +84,165 @@ export interface CrepeApiBuilderDeps {
   clearDebugGlobals: (crepe: unknown, view: unknown) => void;
 }
 
+export interface CrepeSetMarkdownOptions {
+  /** Whether programmatic replacement should push onto ProseMirror's undo stack (defaults to `false`). */
+  addToHistory?: boolean;
+}
+
 export type CrepeMarkdownReadResult =
   | { ok: true; markdown: string; error?: undefined }
   | { ok: false; markdown?: undefined; error: unknown };
 
-export type CrepeEditorApiWithSafeRead = CrepeEditorApi & {
+export type CrepeEditorApiWithSafeRead = Omit<CrepeEditorApi, 'setMarkdown'> & {
+  setMarkdown: (markdown: string, options?: CrepeSetMarkdownOptions) => boolean;
   /** 非吞错 Markdown 读取：序列化失败或视图已销毁时返回 `{ ok: false, error }`，绝不静默返回空串。 */
   getMarkdownSafe?: () => CrepeMarkdownReadResult;
 };
+
+interface SerializationCacheBucket {
+  docCache: WeakMap<ProseNode, string>;
+  blockCache: WeakMap<ProseNode, string>;
+}
+
+const serializationCachesByCrepe = new WeakMap<object, SerializationCacheBucket>();
+const LIST_LIKE_ROOT_TYPES = new Set(['bullet_list', 'bulletList', 'ordered_list', 'orderedList', 'toggle']);
+
+/**
+ * WeakMap-backed lossless Markdown serializer:
+ * 1. Deduplicates repeated `getMarkdown()` reads on the exact same immutable `doc` node in O(1);
+ * 2. On multi-block documents (`childCount >= 4`), caches serialized strings per top-level `ProseNode`
+ *    so single-paragraph keystrokes only serialize the touched root block instead of the full 20k+ char note.
+ */
+export function serializeCrepeMarkdownCached(
+  crepe: Crepe,
+  view?: ReturnType<typeof resolveCrepeEditorView>,
+): string {
+  const liveView = view ?? resolveCrepeEditorView(crepe, { current: null });
+  if (!liveView || liveView.isDestroyed || !liveView.state?.doc) {
+    const raw = crepe.getMarkdown();
+    return typeof raw === 'string' ? raw : '';
+  }
+
+  const doc = liveView.state.doc;
+  let bucket = serializationCachesByCrepe.get(crepe);
+  if (!bucket) {
+    bucket = { docCache: new WeakMap(), blockCache: new WeakMap() };
+    serializationCachesByCrepe.set(crepe, bucket);
+  }
+
+  const cachedDoc = bucket.docCache.get(doc);
+  if (cachedDoc !== undefined) {
+    return cachedDoc;
+  }
+
+  const ctx = crepe.editor?.ctx as
+    | {
+        isInjected?: (key: unknown) => boolean;
+        get?: (key: any) => any;
+        set?: (key: any, val: any) => void;
+      }
+    | undefined;
+
+  if (
+    doc.childCount < 4
+    || typeof ctx?.isInjected !== 'function'
+    || typeof ctx?.get !== 'function'
+    || !ctx.isInjected(serializerCtx)
+    || !ctx.isInjected(editorViewCtx)
+  ) {
+    const raw = crepe.getMarkdown();
+    const result = typeof raw === 'string' ? raw : '';
+    bucket.docCache.set(doc, result);
+    return result;
+  }
+
+  const seenIds = new Set<string>();
+  let canUseBlockCache = true;
+  for (let i = 0; i < doc.childCount; i += 1) {
+    const child = doc.child(i);
+    const id = child.attrs?.dsBlockId;
+    if (typeof id === 'string' && id) {
+      if (seenIds.has(id)) {
+        canUseBlockCache = false;
+        break;
+      }
+      seenIds.add(id);
+    }
+    if (child.type.name === 'footnote_definition') {
+      canUseBlockCache = false;
+      break;
+    }
+    if (i > 0 && LIST_LIKE_ROOT_TYPES.has(child.type.name) && LIST_LIKE_ROOT_TYPES.has(doc.child(i - 1).type.name)) {
+      canUseBlockCache = false;
+      break;
+    }
+  }
+
+  if (!canUseBlockCache) {
+    const raw = crepe.getMarkdown();
+    const result = typeof raw === 'string' ? raw : '';
+    bucket.docCache.set(doc, result);
+    return result;
+  }
+
+  const serialize = ctx.get(serializerCtx) as (node: ProseNode) => string;
+  const lastChild = doc.lastChild;
+  const trailingEmptyUnidentifiedParagraph =
+    doc.childCount > 1
+    && lastChild?.type.name === 'paragraph'
+    && lastChild.content.size === 0
+    && !lastChild.attrs?.dsBlockId;
+  const effectiveCount = trailingEmptyUnidentifiedParagraph ? doc.childCount - 1 : doc.childCount;
+
+  const serializeNonLastBlock = (singleDoc: ProseNode, block: ProseNode): string => {
+    if (block !== lastChild || typeof ctx.set !== 'function') {
+      return serialize(singleDoc);
+    }
+    // Guard singleton empty-paragraph identity so a middle empty paragraph still emits `<br />`.
+    const currentEditorView = ctx.get(editorViewCtx);
+    const sentinel = singleDoc.type.schema.nodes.hr?.createAndFill() ?? singleDoc;
+    const projectedDoc = doc.type.create(null, [block, sentinel]);
+    const projection = Object.create(currentEditorView);
+    Object.defineProperty(projection, 'state', { value: EditorState.create({ doc: projectedDoc }) });
+    ctx.set(editorViewCtx, projection);
+    try {
+      return serialize(singleDoc);
+    } finally {
+      ctx.set(editorViewCtx, currentEditorView);
+    }
+  };
+
+  const parts: string[] = [];
+  for (let i = 0; i < effectiveCount; i += 1) {
+    const block = doc.child(i);
+    const isEmptyUnidentifiedParagraph =
+      block.type.name === 'paragraph'
+      && block.content.size === 0
+      && !block.attrs?.dsBlockId;
+
+    let blockMarkdown = !isEmptyUnidentifiedParagraph ? bucket.blockCache.get(block) : undefined;
+    if (blockMarkdown === undefined) {
+      const singleDoc = doc.type.create(null, [block]);
+      blockMarkdown = i < doc.childCount - 1
+        ? serializeNonLastBlock(singleDoc, block)
+        : serialize(singleDoc);
+      if (!isEmptyUnidentifiedParagraph) {
+        bucket.blockCache.set(block, blockMarkdown);
+      }
+    }
+    if (blockMarkdown.length > 0) {
+      parts.push(blockMarkdown);
+    }
+  }
+
+  if (trailingEmptyUnidentifiedParagraph && parts.length > 0) {
+    parts.push('');
+  }
+
+  const joined = parts.join('\n');
+  bucket.docCache.set(doc, joined);
+  return joined;
+}
 
 /**
  * 统一安全读取 Markdown：优先调用 `api.getMarkdownSafe()`，兼容未实现该方法的测试替身或外部包装。
@@ -191,8 +346,7 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
       return { ok: false, error: new Error('Editor view is destroyed.') };
     }
     try {
-      const raw = crepe.getMarkdown();
-      const markdown = typeof raw === 'string' ? raw : '';
+      const markdown = serializeCrepeMarkdownCached(crepe, viewRef.current);
       return {
         ok: true,
         markdown: imePlaceholderLiveRef.current ? stripImePlaceholder(markdown) : markdown,
@@ -296,7 +450,7 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
       return crepe.editor.action((ctx) => normalizeMarkdown(ctx, markdown));
     },
 
-    setMarkdown: (markdown: string) => {
+    setMarkdown: (markdown: string, options?: CrepeSetMarkdownOptions) => {
       const crepe = crepeRef.current;
       if (!crepe) return false;
       if (viewRef.current?.isDestroyed) return false;
@@ -304,7 +458,9 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
         closeBlockMenu();
         uploadsRef.current?.cancelAll();
         collapseNodeSelectionIfNeeded(crepe, viewRef);
-        const normalizedInput = normalizeSingleLineDisplayMath(markdown);
+        const sanitizedInput = sanitizeAssetUrlsForCrepe(markdown);
+        const normalizedInput = normalizeSingleLineDisplayMath(sanitizedInput);
+        const addToHistory = options?.addToHistory ?? false;
         // 最小差异替换：只重建真正变化的区间（结果与 replaceAll 同一文档），
         // 未变化的段落/图片/代码块 NodeView 保留，选区与滚动按映射保持，不再整篇闪烁
         let applied = false;
@@ -314,7 +470,12 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
             const next = ctx.get(parserCtx)(normalizedInput);
             if (!next) return;
             const tr = minimalReplace(view.state, next);
-            if (tr) view.dispatch(tr);
+            if (tr) {
+              if (!addToHistory) {
+                tr.setMeta('addToHistory', false);
+              }
+              view.dispatch(tr);
+            }
             applied = true;
           });
         } catch (diffError) {
@@ -323,7 +484,25 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
         // Milkdown 版本类型差异，运行时兼容
         if (!applied) {
           if (viewRef.current?.isDestroyed) return false;
-          (crepe.editor as any).action(replaceAll(normalizedInput));
+          if (!addToHistory) {
+            try {
+              withCrepeEditorView(crepe, viewRef, (view, ctx) => {
+                if (!ctx || view.isDestroyed) return;
+                const next = ctx.get(parserCtx)(normalizedInput);
+                if (!next) return;
+                const tr = view.state.tr
+                  .replaceWith(0, view.state.doc.content.size, next.content)
+                  .setMeta('addToHistory', false);
+                view.dispatch(tr);
+                applied = true;
+              });
+            } catch {
+              // Fall through to replaceAll when parser/view context is unavailable.
+            }
+          }
+          if (!applied) {
+            (crepe.editor as any).action(replaceAll(normalizedInput));
+          }
         }
         identityOriginalRef.current = markdown;
         // 文档已整体对齐到传入内容，残留的 IME 占位随之消失
