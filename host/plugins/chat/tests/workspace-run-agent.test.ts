@@ -381,4 +381,53 @@ describe('worker runtime commands (production entry)', () => {
       finalUrl: 'https://example.edu/syllabus',
     });
   });
+
+  it('keeps browser subagent Turn-1 tools constant and passes delegatedShareGrant + shared artifactRoot', async () => {
+    const ws = await newWorkspace('BrowserDelegationTeam');
+    const canonical = AgentProfileResolver.builtIn(BROWSER_PROFILE_ID)!;
+    // Even if persisted metadata attempted to prune allowedTools, runtime enforces canonical Turn-1 list (RT-B4).
+    const mutatedProfile = { ...canonical, allowedTools: ['builtin-browser_open'] };
+    const metadata = AgentProfileResolver.persistIntoMetadata(undefined, mutatedProfile);
+    const session = newSession('worker_browser_delegated', 'agent');
+    session.metadata = {
+      parent_session_id: 'owner',
+      delegated_share_grant: {
+        grantId: 'grant-tab-42',
+        parentSessionId: 'owner',
+        browserSessionId: 'bs-shared-1',
+        tabId: 'tab-7',
+        mode: 'read_only',
+      },
+      shared_artifact_root: '/shared/artifacts/owner-session',
+    };
+    host.ctx.chatSession.createSession(session);
+    host.ctx.agentWorkspace.registerAgent(ws, 'worker_browser_delegated', 'worker', null, metadata);
+    host.ctx.agentWorkspace.sendMessage(ws, 'owner', 'worker_browser_delegated', 'task', 'read shared tab and download pdf');
+
+    const response = await host.invoke<{ status: string }>('workspace_run_agent', {
+      request: { workspace_id: ws, agent_session_id: 'worker_browser_delegated', requester_session_id: 'owner' },
+    });
+    expect(response.status).toBe('running');
+    await waitFor(() => host.ctx.agentWorkspace.getAgent(ws, 'worker_browser_delegated')?.status === 'completed');
+
+    const options = requests[0]!.options as Record<string, unknown>;
+    expect(options.executionAllowedTools).toEqual(expect.arrayContaining(canonical.allowedTools));
+    for (const browserTool of BROWSER_WORKER_TOOL_NAMES) {
+      expect(options.executionAllowedTools).toContain(browserTool);
+    }
+    expect(options.delegatedShareGrant).toEqual({
+      grantId: 'grant-tab-42',
+      parentSessionId: 'owner',
+      browserSessionId: 'bs-shared-1',
+      tabId: 'tab-7',
+      mode: 'read_only',
+    });
+    expect(options.artifactRoot).toBe('/shared/artifacts/owner-session');
+    expect(options.systemPromptOverride).toContain('grant_id=grant-tab-42');
+
+    const inbox = host.ctx.agentWorkspace.drainInbox(ws, 'owner', 10);
+    expect(inbox).toHaveLength(1);
+    const envelope = JSON.parse(inbox[0]!.content) as Record<string, unknown>;
+    expect(envelope.shared_artifact_root).toBe('/shared/artifacts/owner-session');
+  });
 });

@@ -13,9 +13,9 @@
  * - IPv6 判定覆盖 ULA、link-local、site-local、discard-only、benchmarking、
  *   ORCHID、文档前缀、6to4、IPv4-compatible、NAT64、IPv4-mapped。
  */
-import type { IpAddress, Ipv4Address, Ipv6Address } from './api.ts';
+import type { AddressSpace, IpAddress, Ipv4Address, Ipv6Address } from './api.ts';
 
-export type { IpAddress, Ipv4Address, Ipv6Address } from './api.ts';
+export type { AddressSpace, IpAddress, Ipv4Address, Ipv6Address } from './api.ts';
 
 function ipv4(octets: readonly [number, number, number, number]): Ipv4Address {
   return { version: 4, octets };
@@ -187,4 +187,75 @@ export function isInternalIp(value: IpAddress | string): boolean {
 /** `is_blocked_internal_ip`：内网且非回环（回环放行本地服务）。 */
 export function isBlockedInternalIp(value: IpAddress | string): boolean {
   return isInternalIp(value) && !isLoopbackIp(value);
+}
+
+function stripBrackets(raw: string): string {
+  return raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+}
+
+/**
+ * 判定未指定地址（`0.0.0.0`、`0.0.0.0/8`、`::`、`::ffff:0.0.0.0` 及 `::ffff:0.0.0.0/104`）。
+ * 在 macOS/Linux 上此类地址常被内核路由至本机回环，必须硬拒于本地授权白名单之外。
+ */
+export function isUnspecifiedIp(value: IpAddress | string): boolean {
+  const address = typeof value === 'string' ? parseIp(stripBrackets(value.trim())) : value;
+  if (address === null) return false;
+  if (address.version === 4) return address.octets[0] === 0;
+  if (address.segments.every((segment) => segment === 0)) return true;
+  const mapped = mappedIpv4(address);
+  return mapped !== null && mapped.octets[0] === 0;
+}
+
+/** 判定 IPv4-mapped IPv6 回环地址（`::ffff:127.0.0.0/104`，如 `[::ffff:127.0.0.1]`）。 */
+export function isIpv4MappedLoopbackIp(value: IpAddress | string): boolean {
+  const address = typeof value === 'string' ? parseIp(stripBrackets(value.trim())) : value;
+  if (address === null || address.version !== 6) return false;
+  const mapped = mappedIpv4(address);
+  return mapped !== null && mapped.octets[0] === 127;
+}
+
+/**
+ * 本地/内网授权入口必须硬拒的主机字面量：
+ * `0.0.0.0`（含 `0.0.0.0/8`）、`[::]`、`[::ffff:0.0.0.0]`、`[::ffff:127.0.0.1]`（所有 IPv4-mapped loopback）。
+ */
+export function isForbiddenLocalGrantHost(host: string): boolean {
+  const trimmed = host.trim();
+  if (trimmed === '') return true;
+  const unwrapped = stripBrackets(trimmed);
+  const parsed = parseIp(unwrapped);
+  if (parsed === null) return false;
+  return isUnspecifiedIp(parsed) || isIpv4MappedLoopbackIp(parsed);
+}
+
+/**
+ * Chrome Local Network Access (LNA) 地址空间分级（纯 IP）：
+ * - `loopback`: `127.0.0.0/8`、`::1`、`::ffff:127.0.0.0/104`
+ * - `local`: 其余非全局可路由地址（RFC1918、ULA、Link-Local、CGNAT、未指定 `0.0.0.0`/`::` 等）
+ * - `public`: 全局可路由公网地址
+ */
+export function classifyAddressSpace(value: IpAddress | string): AddressSpace | null {
+  const address = typeof value === 'string' ? parseIp(stripBrackets(value.trim())) : value;
+  if (address === null) return null;
+  if (isLoopbackIp(address)) return 'loopback';
+  if (isInternalIp(address)) return 'local';
+  return 'public';
+}
+
+/** 按主机名字面量判定 LNA 地址空间（`localhost`/`*.localhost` 归入 `loopback`；普通域名在 DNS 前归入 `public`）。 */
+export function classifyHostAddressSpace(host: string): AddressSpace {
+  const trimmed = host.trim();
+  const unwrapped = stripBrackets(trimmed).replace(/\.+$/, '').toLowerCase();
+  if (unwrapped === 'localhost' || unwrapped.endsWith('.localhost')) return 'loopback';
+  const parsed = parseIp(unwrapped);
+  if (parsed !== null) return classifyAddressSpace(parsed) ?? 'public';
+  return 'public';
+}
+
+/** 按 URL 主机字面量判定 LNA 地址空间；非法 URL 或空主机返回 null。 */
+export function classifyUrlAddressSpace(url: string): AddressSpace | null {
+  let parsed: URL;
+  try { parsed = new URL(url); }
+  catch { return null; }
+  if (parsed.hostname === '') return null;
+  return classifyHostAddressSpace(parsed.hostname);
 }

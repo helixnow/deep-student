@@ -74,16 +74,22 @@ describe('AgentNavigationGuard', () => {
     expect(await g.check('http://public.test/')).toBe('http navigation is limited to loopback hosts');
   });
 
-  it('times out after 2 s like the Rust resolver, and stays busy while that lookup is still outstanding', async () => {
+  it('times out after 2 s and isolates busy state per hostname so unrelated hosts still resolve', async () => {
     let release: (value: string[]) => void = () => undefined;
-    const { guard: g, lookups } = guard((host) => (host === 'slow.test' ? new Promise((resolve) => { release = resolve; }) : publicLookup()), 50);
+    let hangSlow = true;
+    const { guard: g, lookups } = guard(
+      (host) => (host === 'slow.test' && hangSlow ? new Promise((resolve) => { release = resolve; }) : publicLookup()),
+      50,
+    );
     g.setPolicy({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false });
     expect(await g.check('https://slow.test/')).toBe('DNS resolution timed out');
-    expect(await g.check('https://public.test/')).toBe('DNS resolver is busy');
-    expect(lookups).toEqual(['slow.test']);
+    expect(await g.check('https://slow.test/')).toBe('DNS resolver is busy');
+    expect(await g.check('https://public.test/')).toBeNull();
+    expect(lookups).toEqual(['slow.test', 'public.test']);
+    hangSlow = false;
     release(['93.184.216.34']);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(await g.check('https://public.test/')).toBeNull();
+    expect(await g.check('https://slow.test/')).toBeNull();
     expect(AGENT_DNS_TIMEOUT_MS).toBe(2_000);
   });
 

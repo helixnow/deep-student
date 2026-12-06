@@ -3,7 +3,8 @@ import { HEADLESS_ALLOWED_TOOLS } from '../../agent-workspace/api.ts';
 import { LEGACY_HEADLESS_ALLOWED_TOOLS } from '../../agent-orchestration/api.ts';
 import {
   BROWSER_PASSWORD_BLOCKED, BROWSER_TOOLS, annotateControlClaim, browserToolConcurrency, browserToolSensitivity,
-  browserUserTakeoverError, isBrowserTool, isMutatingBrowserTool, isPasswordBlockedBridgeError,
+  browserToolSensitivityForCall, browserUserTakeoverError, formatBrowserBatchApprovalSummary,
+  isBrowserTool, isMutatingBrowserTool, isPasswordBlockedBridgeError,
   isUploadRootKind, mapBrowserToolBridgeError, mimeTypeForName,
 } from '../src/tool-executor.ts';
 import { BROWSER_WORKER_TOOL_NAMES, browserWorkerToolSchemas } from '../src/browser-tool-schemas.ts';
@@ -133,12 +134,15 @@ describe('src/chat_v2/tools/browser_executor.rs::tests', () => {
     expect(parsed.retryable).toBe(true);
   });
 
-  it('publishes all 19 worker tool schemas (18 BROWSER_TOOLS + builtin-webpage_save) with <= 24000 max_chars', () => {
+  it('publishes all 22 worker tool schemas (21 BROWSER_TOOLS + builtin-webpage_save) with drift fixes and <= 5 batch steps', () => {
     const schemas = browserWorkerToolSchemas();
-    expect(schemas).toHaveLength(19);
-    expect(BROWSER_WORKER_TOOL_NAMES).toHaveLength(19);
-    expect(BROWSER_TOOLS).toHaveLength(18);
+    expect(schemas).toHaveLength(22);
+    expect(BROWSER_WORKER_TOOL_NAMES).toHaveLength(22);
+    expect(BROWSER_TOOLS).toHaveLength(21);
     expect(BROWSER_WORKER_TOOL_NAMES).toContain('builtin-webpage_save');
+    expect(BROWSER_WORKER_TOOL_NAMES).toContain('builtin-browser_batch');
+    expect(BROWSER_WORKER_TOOL_NAMES).toContain('builtin-browser_save_page');
+    expect(BROWSER_WORKER_TOOL_NAMES).toContain('builtin-browser_import_download');
     for (const schema of schemas) {
       if (schema.name === 'builtin-webpage_save') continue;
       expect(schema.name.startsWith('builtin-browser_')).toBe(true);
@@ -147,5 +151,50 @@ describe('src/chat_v2/tools/browser_executor.rs::tests', () => {
     const snapSchema = schemas.find(s => s.name === 'builtin-browser_snapshot');
     const maxCharsProp = ((snapSchema?.inputSchema as Record<string, unknown>)?.properties as Record<string, Record<string, unknown>>)?.max_chars;
     expect(maxCharsProp?.maximum).toBe(24_000);
+
+    const openProps = ((schemas.find(s => s.name === 'builtin-browser_open')?.inputSchema as Record<string, unknown>)?.properties as Record<string, unknown>);
+    expect(openProps).toHaveProperty('ephemeral');
+
+    const navProps = ((schemas.find(s => s.name === 'builtin-browser_navigate')?.inputSchema as Record<string, unknown>)?.properties as Record<string, Record<string, unknown>>);
+    expect(navProps.action?.enum).toEqual(['goto', 'back', 'forward', 'reload']);
+
+    const scrollProps = ((schemas.find(s => s.name === 'builtin-browser_scroll')?.inputSchema as Record<string, unknown>)?.properties as Record<string, Record<string, unknown>>);
+    expect(scrollProps.direction?.enum).toEqual(['up', 'down', 'left', 'right', 'top', 'bottom']);
+
+    const extractProps = ((schemas.find(s => s.name === 'builtin-browser_extract_content')?.inputSchema as Record<string, unknown>)?.properties as Record<string, Record<string, unknown>>);
+    expect(extractProps.mode?.enum).toEqual(['article', 'table', 'list', 'formula', 'metadata', 'pdf_bytes']);
+
+    const shotProps = ((schemas.find(s => s.name === 'builtin-browser_screenshot')?.inputSchema as Record<string, unknown>)?.properties as Record<string, Record<string, unknown>>);
+    expect(shotProps.region?.minItems).toBe(4);
+    expect(shotProps.region?.maxItems).toBe(4);
+
+    const batchProps = ((schemas.find(s => s.name === 'builtin-browser_batch')?.inputSchema as Record<string, unknown>)?.properties as Record<string, Record<string, unknown>>);
+    expect(batchProps.actions?.maxItems).toBe(5);
+  });
+
+  it('computes dynamic sensitivityLevelForCall and line-by-line batch approval summaries', () => {
+    expect(browserToolSensitivityForCall('browser_tabs', { action: 'list' })).toBe('low');
+    expect(browserToolSensitivityForCall('browser_tabs', { action: 'new', url: 'https://example.com' })).toBe('medium');
+    expect(browserToolSensitivityForCall('browser_navigate', { action: 'back' })).toBe('low');
+    expect(browserToolSensitivityForCall('browser_navigate', { action: 'reload' })).toBe('low');
+    expect(browserToolSensitivityForCall('browser_navigate', { action: 'goto', url: 'https://example.com' })).toBe('medium');
+    expect(browserToolSensitivityForCall('browser_batch', {
+      actions: [{ action: 'hover', ref: 'e1' }, { action: 'scroll', direction: 'down' }],
+    })).toBe('low');
+    expect(browserToolSensitivityForCall('browser_batch', {
+      actions: [{ action: 'type', ref: 'e2', text: 'hello' }],
+    })).toBe('medium');
+    expect(browserToolSensitivityForCall('browser_batch', {
+      actions: [{ action: 'type', ref: 'e2', text: 'ans' }, { action: 'click', ref: 'e9', element: '交卷' }],
+    })).toBe('high');
+
+    const summary = formatBrowserBatchApprovalSummary({
+      actions: [
+        { action: 'type', ref: 'e2', element: 'Search', text: 'CS101' },
+        { action: 'click', ref: 'e5', element: '提交' },
+      ],
+    });
+    expect(summary).toContain('1. type [e2] "Search"');
+    expect(summary).toContain('2. click [e5] "提交"');
   });
 });

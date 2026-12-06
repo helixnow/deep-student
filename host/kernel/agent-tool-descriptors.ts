@@ -421,6 +421,9 @@ export const BUILTIN_DESCRIPTORS: readonly ToolDescriptor[] = [
   {name:"group_archive",sensitivity:"Medium",readOnly:false,sideEffectClass:"WriteLocal",timeoutSecs:null,grantsScopeHint:"builtin",headlessAllowed:false,ptcAllowed:false},
   {name:"group_restore",sensitivity:"Medium",readOnly:false,sideEffectClass:"WriteLocal",timeoutSecs:null,grantsScopeHint:"builtin",headlessAllowed:false,ptcAllowed:false},
   {name:"group_delete",sensitivity:"High",readOnly:false,sideEffectClass:"Irreversible",timeoutSecs:null,grantsScopeHint:"builtin",headlessAllowed:false,ptcAllowed:false},
+  {name:"browser_batch",sensitivity:"Medium",readOnly:false,sideEffectClass:"WriteLocal",timeoutSecs:180,grantsScopeHint:"builtin",headlessAllowed:false,ptcAllowed:false},
+  {name:"browser_save_page",sensitivity:"Medium",readOnly:false,sideEffectClass:"WriteLocal",timeoutSecs:180,grantsScopeHint:"builtin",headlessAllowed:false,ptcAllowed:false},
+  {name:"browser_import_download",sensitivity:"Medium",readOnly:false,sideEffectClass:"WriteLocal",timeoutSecs:180,grantsScopeHint:"builtin",headlessAllowed:false,ptcAllowed:false},
 ];
 
 const DESCRIPTOR_INDEX = new Map(BUILTIN_DESCRIPTORS.map((descriptor) => [descriptor.name, descriptor]));

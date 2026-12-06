@@ -106,11 +106,13 @@ describe('src/cmd/web_search.rs feature flag commands', () => {
   it('is_feature_enabled honours dependencies, release-discoverable browser UI, and explicit disable overrides', async () => {
     const { host } = await setup({}, false);
     expect(await host.invoke('is_feature_enabled', { featureName: 'ui.workbench_browser' })).toBe(true);
-    expect(await host.invoke('is_feature_enabled', { featureName: 'tools.browser_agent' })).toBe(false);
+    expect(await host.invoke('is_feature_enabled', { featureName: 'tools.browser_agent' })).toBe(true);
     expect(await host.invoke('is_feature_enabled', { featureName: 'tools.workbench_agent' })).toBe(true);
     expect(await host.invoke('is_feature_enabled', { featureName: 'unknown.feature' })).toBe(false);
 
-    // Activating tools.browser_agent succeeds when ui.workbench_browser is enabled.
+    // Explicit disable on tools.browser_agent works independently, and re-enabling succeeds while ui.workbench_browser is on.
+    await host.invoke('update_feature_flag', { featureName: 'tools.browser_agent', action: 'disable' });
+    expect(await host.invoke('is_feature_enabled', { featureName: 'tools.browser_agent' })).toBe(false);
     await host.invoke('update_feature_flag', { featureName: 'tools.browser_agent', action: 'enable' });
     expect(await host.invoke('is_feature_enabled', { featureName: 'tools.browser_agent' })).toBe(true);
 

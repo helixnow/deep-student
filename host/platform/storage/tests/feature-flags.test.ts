@@ -81,9 +81,14 @@ it('workbench_browser_flags_defaults', () => {
 
   const agent = manager.getFeatureFlag('tools.browser_agent');
   expect(agent).toBeDefined();
-  expect(agent?.state).toBe(FeatureState.Disabled);
+  expect(agent?.state).toBe(FeatureState.Enabled);
   expect(agent?.dependencies).toEqual(['ui.workbench_browser']);
+  expect(manager.isFeatureEnabled('tools.browser_agent')).toBe(true);
+
+  manager.disableFeature('ui.workbench_browser');
   expect(manager.isFeatureEnabled('tools.browser_agent')).toBe(false);
+  manager.enableFeature('ui.workbench_browser');
+  expect(manager.isFeatureEnabled('tools.browser_agent')).toBe(true);
 
   const workbenchAgent = manager.getFeatureFlag('tools.workbench_agent');
   expect(workbenchAgent).toBeDefined();
@@ -114,4 +119,20 @@ it('merge_missing_defaults_preserves_disabled_workbench_agent', () => {
   expect(flag).toBeDefined();
   expect(flag?.state).toBe(FeatureState.Disabled);
   expect(manager.isFeatureEnabled('tools.workbench_agent')).toBe(false);
+});
+
+it('merge_missing_defaults_adds_enabled_browser_agent_and_preserves_explicit_disable', () => {
+  const fresh = new FeatureFlagManager('1.0.0');
+  fresh.mergeMissingDefaultFlags();
+  expect(fresh.getFeatureFlag('tools.browser_agent')?.state).toBe(FeatureState.Enabled);
+  expect(fresh.isFeatureEnabled('tools.browser_agent')).toBe(true);
+
+  const optedOut = new FeatureFlagManager('1.0.0');
+  optedOut.flags.set(
+    'tools.browser_agent',
+    disableFlag(newFeatureFlag('tools.browser_agent', 'ChatV2 Agent 操控内置浏览器', 'tools')),
+  );
+  optedOut.mergeMissingDefaultFlags();
+  expect(optedOut.getFeatureFlag('tools.browser_agent')?.state).toBe(FeatureState.Disabled);
+  expect(optedOut.isFeatureEnabled('tools.browser_agent')).toBe(false);
 });

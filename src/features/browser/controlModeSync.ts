@@ -31,6 +31,8 @@ export const BROWSER_TAB_SHARE_CHANGED_EVENT = 'browser:tab-share-changed';
 export const BROWSER_CONTENT_USER_INPUT_EVENT = 'browser:content-user-input';
 /** Remote CDP screencast frames streamed to WebUI/Workbench browser viewport. */
 export const BROWSER_SCREENCAST_FRAME_EVENT = 'browser:screencast-frame';
+/** Remote CDP surface disconnected notification for WebUI reconnect banner. */
+export const BROWSER_SURFACE_DISCONNECTED_EVENT = 'browser:surface-disconnected';
 
 export interface BrowserControlModeChangedPayload {
   sessionId?: string;
@@ -287,8 +289,32 @@ function applyScreencastFramePayload(payload: unknown): void {
   const width = typeof p.width === 'number' && Number.isFinite(p.width) && p.width > 0 ? p.width : 1280;
   const height = typeof p.height === 'number' && Number.isFinite(p.height) && p.height > 0 ? p.height : 720;
   const timestamp = typeof p.timestamp === 'number' && Number.isFinite(p.timestamp) ? p.timestamp : Date.now();
+  const frameSessionId = typeof (p as { sessionId?: unknown }).sessionId === 'number'
+    ? (p as { sessionId: number }).sessionId
+    : undefined;
   useBrowserSessionStore.setState({
-    screencastFrame: { data, mimeType, width, height, timestamp },
+    screencastFrame: {
+      data,
+      mimeType,
+      width,
+      height,
+      timestamp,
+      ...(frameSessionId != null ? { sessionId: frameSessionId } : {}),
+    },
+    remoteDisconnected: false,
+    remoteDisconnectReason: null,
+  });
+}
+
+function applySurfaceDisconnectedPayload(payload: unknown): void {
+  const p = payload && typeof payload === 'object'
+    ? (payload as { sessionId?: string; session_id?: string; reason?: string })
+    : {};
+  const sessionId = p.sessionId ?? p.session_id;
+  if (sessionId && !matchesCurrentSession(sessionId)) return;
+  useBrowserSessionStore.setState({
+    remoteDisconnected: true,
+    remoteDisconnectReason: typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : null,
   });
 }
 
@@ -305,6 +331,7 @@ export function ensureBrowserControlModeSync(): () => void {
       hubListen(BROWSER_TITLE_CHANGED_EVENT, applyTitlePayload),
       hubListen(BROWSER_CLOSED_EVENT, applyClosedPayload),
       hubListen(BROWSER_SCREENCAST_FRAME_EVENT, applyScreencastFramePayload),
+      hubListen(BROWSER_SURFACE_DISCONNECTED_EVENT, applySurfaceDisconnectedPayload),
       hubListen(BROWSER_HANDOFF_UPDATED_EVENT, applyHandoffUpdatedPayload),
       hubListen(BROWSER_TAB_SHARE_CHANGED_EVENT, applyTabShareChangedPayload),
     ];

@@ -18,3 +18,6 @@ export interface Ipv6Address {
 }
 
 export type IpAddress = Ipv4Address | Ipv6Address;
+
+/** Chrome Local Network Access (LNA) 地址空间分级。 */
+export type AddressSpace = 'loopback' | 'local' | 'public';

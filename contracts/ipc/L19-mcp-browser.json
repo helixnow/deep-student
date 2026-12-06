@@ -36,6 +36,155 @@
       "frontend": "none"
     },
     {
+      "name": "browser_capture_region",
+      "lane": "L19-mcp-browser",
+      "rust": {
+        "file": "host/plugins/browser/index.ts",
+        "line": 1,
+        "fn": "browser_capture_region"
+      },
+      "async": true,
+      "args": [
+        {
+          "key": "sessionId",
+          "rustName": "sessionId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "rect",
+          "rustName": "rect",
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BrowserCaptureRegionRect"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [],
+      "result": {
+        "$ref": "#/$defs/BrowserCaptureRegionResult"
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "none"
+    },
+    {
+      "name": "browser_reconnect_remote",
+      "lane": "L19-mcp-browser",
+      "rust": {
+        "file": "host/plugins/browser/index.ts",
+        "line": 1,
+        "fn": "browser_reconnect_remote"
+      },
+      "async": true,
+      "args": [
+        {
+          "key": "sessionId",
+          "rustName": "sessionId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [],
+      "result": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "none"
+    },
+    {
+      "name": "browser_screencast_ack",
+      "lane": "L19-mcp-browser",
+      "rust": {
+        "file": "host/plugins/browser/index.ts",
+        "line": 1,
+        "fn": "browser_screencast_ack"
+      },
+      "async": true,
+      "args": [
+        {
+          "key": "sessionId",
+          "rustName": "sessionId",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        },
+        {
+          "key": "timestamp",
+          "rustName": "timestamp",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "frameSessionId",
+          "rustName": "frameSessionId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [],
+      "result": {
+        "type": "null"
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "none"
+    },
+    {
       "name": "browser_click",
       "lane": "L19-mcp-browser",
       "rust": {
@@ -443,6 +592,150 @@
       "injected": [],
       "result": {
         "type": "string"
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "none"
+    },
+    {
+      "name": "browser_grant_local_access",
+      "lane": "L19-mcp-browser",
+      "rust": {
+        "file": "host/plugins/browser/index.ts",
+        "line": 1,
+        "fn": "browser_grant_local_access"
+      },
+      "async": true,
+      "args": [
+        {
+          "key": "origin",
+          "rustName": "origin",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        },
+        {
+          "key": "scope",
+          "rustName": "scope",
+          "schema": {
+            "type": "string",
+            "enum": [
+              "session",
+              "once"
+            ]
+          },
+          "optional": false
+        }
+      ],
+      "injected": [],
+      "result": {
+        "$ref": "#/$defs/BrowserGrantLocalAccessResult"
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "none"
+    },
+    {
+      "name": "browser_handle_dialog",
+      "lane": "L19-mcp-browser",
+      "rust": {
+        "file": "host/plugins/browser/index.ts",
+        "line": 1,
+        "fn": "browser_handle_dialog"
+      },
+      "async": true,
+      "args": [
+        {
+          "key": "sessionId",
+          "rustName": "sessionId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "accept",
+          "rustName": "accept",
+          "schema": {
+            "type": "boolean"
+          },
+          "optional": false
+        },
+        {
+          "key": "promptText",
+          "rustName": "promptText",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [],
+      "result": {
+        "$ref": "#/$defs/BrowserHandleDialogResult"
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "none"
+    },
+    {
+      "name": "browser_import_download_to_vfs",
+      "lane": "L19-mcp-browser",
+      "rust": {
+        "file": "host/plugins/browser/index.ts",
+        "line": 1,
+        "fn": "browser_import_download_to_vfs"
+      },
+      "async": true,
+      "args": [
+        {
+          "key": "downloadId",
+          "rustName": "downloadId",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        },
+        {
+          "key": "folderId",
+          "rustName": "folderId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [],
+      "result": {
+        "$ref": "#/$defs/BrowserImportDownloadToVfsResult"
       },
       "error": {
         "type": "string"
@@ -1014,6 +1307,58 @@
       "injected": [],
       "result": {
         "$ref": "#/$defs/BrowserResumeAgentControlResult"
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "none"
+    },
+    {
+      "name": "browser_save_page_to_vfs",
+      "lane": "L19-mcp-browser",
+      "rust": {
+        "file": "host/plugins/browser/index.ts",
+        "line": 1,
+        "fn": "browser_save_page_to_vfs"
+      },
+      "async": true,
+      "args": [
+        {
+          "key": "sessionId",
+          "rustName": "sessionId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "folderId",
+          "rustName": "folderId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [],
+      "result": {
+        "$ref": "#/$defs/BrowserSavePageToVfsResult"
       },
       "error": {
         "type": "string"
@@ -4477,6 +4822,133 @@
     }
   ],
   "$defs": {
+    "BrowserCaptureRegionRect": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number",
+          "x-float": "f64"
+        },
+        "y": {
+          "type": "number",
+          "x-float": "f64"
+        },
+        "width": {
+          "type": "number",
+          "x-float": "f64"
+        },
+        "height": {
+          "type": "number",
+          "x-float": "f64"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "additionalProperties": false
+    },
+    "BrowserCaptureRegionResult": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "imageDataUrl": {
+          "type": "string"
+        },
+        "nodeSummary": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "additionalProperties": false
+    },
+    "BrowserGrantLocalAccessResult": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "grantedOrigin": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "additionalProperties": false
+    },
+    "BrowserHandleDialogResult": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "additionalProperties": false
+    },
+    "BrowserImportDownloadToVfsResult": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "resourceId": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "additionalProperties": false
+    },
+    "BrowserSavePageToVfsResult": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "resourceId": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "additionalProperties": false
+    },
     "BrowserClosedPayload": {
       "type": "object",
       "properties": {

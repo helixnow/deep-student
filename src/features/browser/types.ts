@@ -25,6 +25,27 @@ export interface BrowserTabInfo {
   url: string;
   title: string;
   active: boolean;
+  faviconUrl?: string | null;
+  loading?: boolean;
+}
+
+export interface BrowserSavePageResult {
+  ok: boolean;
+  resourceId?: string | null;
+  fileId?: string | null;
+  title?: string;
+  url?: string;
+  vectorIndexQueued?: boolean;
+}
+
+export interface BrowserRegionCaptureResult {
+  ok: boolean;
+  dataUrl: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  url?: string;
+  title?: string;
 }
 
 export interface BrowserExtractContentOptions {
@@ -72,6 +93,7 @@ export interface BrowserScreencastFrame {
   width: number;
   height: number;
   timestamp: number;
+  sessionId?: number;
 }
 
 export interface BrowserRemoteInputEvent {
@@ -86,6 +108,7 @@ export interface BrowserRemoteInputEvent {
   x?: number;
   y?: number;
   button?: 'left' | 'middle' | 'right';
+  buttons?: number;
   clickCount?: number;
   deltaX?: number;
   deltaY?: number;
@@ -234,6 +257,9 @@ export interface BrowserSessionState extends BrowserSessionSnapshot {
   endedHandoffNotice: boolean;
   /** 交回/取消操作进行中防重入锁 */
   handbackBusy: boolean;
+  /** 远程浏览器连接是否已断开（供 WebUI 顶部重连条展示） */
+  remoteDisconnected: boolean;
+  remoteDisconnectReason: string | null;
 }
 
 export interface BrowserDownloadObservation {
@@ -284,4 +310,8 @@ export type BrowserCommandName =
   | 'browser_extract_content'
   | 'browser_remote_input'
   | 'browser_get_host_facts'
-  | 'browser_promote_to_interactive';
+  | 'browser_promote_to_interactive'
+  | 'browser_save_page_to_vfs'
+  | 'browser_capture_region'
+  | 'browser_screencast_ack'
+  | 'browser_reconnect_remote';

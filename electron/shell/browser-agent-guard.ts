@@ -19,12 +19,35 @@
  *   代理场景只靠解析判定）。
  */
 import type { Event, Session, WebContents, WebContentsWillNavigateEventParams, WebContentsWillRedirectEventParams } from 'electron';
-import { isInternalIp, parseIp } from '../../host/platform/net-policy/index.ts';
-import { allowNavigationWithOptions, isBlockedForAgent, navigationDenyMessage } from '../../host/platform/net-policy/navigation.ts';
+import { isInternalIp, isLoopbackIp, isUnspecifiedIp, parseIp } from '../../host/platform/net-policy/index.ts';
+import {
+  allowNavigationWithOptions,
+  checkCrossAddressSpaceAccess,
+  isBlockedForAgent,
+  matchesLocalAccessGrant,
+  navigationDenyMessage,
+  validateLocalAccessGrant,
+  type LocalAccessGrant,
+  type LocalAccessScope,
+} from '../../host/platform/net-policy/navigation.ts';
+
+export type { LocalAccessGrant, LocalAccessScope } from '../../host/platform/net-policy/navigation.ts';
 
 export const AGENT_DNS_TIMEOUT_MS = 2_000;
 export const AGENT_DNS_CACHE_TTL_MS = 15_000;
 const MAX_DNS_CACHE_ENTRIES = 512;
+const NON_IDEMPOTENT_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
+
+export function isNonIdempotentMethod(method: string | undefined): boolean {
+  return method !== undefined && NON_IDEMPOTENT_METHODS.has(method.trim().toUpperCase());
+}
+
+export interface AgentRequestCheckOptions {
+  readonly method?: string;
+  readonly bypassCache?: boolean;
+  readonly initiator?: string | null;
+  readonly isRedirect?: boolean;
+}
 
 export interface AgentNavigationPolicyState {
   agentPrivateNetworkGuard: boolean;
@@ -77,6 +100,23 @@ export function resolvedAddressesVerdict(addresses: readonly string[]): string |
   return null;
 }
 
+/** 精确内网（`local`）授权域名的 DNS 判定：允许 RFC1918/ULA 等内网或公网，但仍硬拒未指定地址与回环重绑定。 */
+export function resolvedAddressesVerdictForLocalGrant(addresses: readonly string[]): string | null {
+  if (addresses.length === 0) return 'DNS resolution returned no addresses';
+  for (const raw of addresses) {
+    const address = parseAddress(raw);
+    if (address === null) return `DNS resolution failed: unexpected address ${JSON.stringify(raw)}`;
+    if (isUnspecifiedIp(address) || isLoopbackIp(address)) {
+      return `DNS resolved to forbidden unspecified/loopback address ${raw} for local grant`;
+    }
+  }
+  return null;
+}
+
+function isDirectProxyString(proxy: string): boolean {
+  return proxy.split(';')[0]?.trim().toUpperCase() === 'DIRECT';
+}
+
 export class AgentNavigationGuard {
   private state: AgentNavigationPolicyState = { agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false };
   private readonly timeoutMs: number;
@@ -88,8 +128,9 @@ export class AgentNavigationGuard {
   private readonly sessions = new WeakSet<Session>();
   private readonly contents = new WeakSet<WebContents>();
   private readonly dnsCache = new Map<string, DnsCacheEntry>();
-  /** 已超时但仍未返回的解析数；Rust 的单 worker 卡住期间新请求得到 busy。 */
-  private stuck = 0;
+  private readonly localGrants = new Map<string, LocalAccessGrant>();
+  /** 按 hostname 隔离的超时未决计数，避免单慢域名 2s 超时阻塞全局解析（RT-B1）。 */
+  private readonly stuckByHost = new Map<string, number>();
 
   constructor(options: AgentNavigationGuardOptions = {}) {
     this.injectedLookup = options.lookup ?? null;
@@ -123,10 +164,61 @@ export class AgentNavigationGuard {
     }
   }
 
-  /** 关闭 Agent 防护（Host 进程退出后插件状态随之失效，回到用户浏览的默认值）。 */
+  /**
+   * 授予端口级 Loopback（`localhost:<port>` / `127.0.0.1:<port>` / `[::1]:<port>`）或
+   * 精确内网 `origin`（`scheme + host + port`）访问许可；非法/泛后缀/未指定地址抛错硬拒。
+   */
+  grantLocalAccess(origin: string, scope: LocalAccessScope): LocalAccessGrant {
+    const validation = validateLocalAccessGrant(origin, scope);
+    if (!validation.ok) {
+      throw new Error(`invalid local access grant: ${validation.reason}`);
+    }
+    this.localGrants.set(validation.grant.origin, validation.grant);
+    return validation.grant;
+  }
+
+  /** 撤销已授予的精确 `origin` 本地/内网访问许可。 */
+  revokeLocalAccess(origin: string): boolean {
+    const trimmed = origin.trim();
+    if (this.localGrants.delete(trimmed)) return true;
+    try {
+      const parsed = new URL(trimmed);
+      const rawScheme = parsed.protocol.slice(0, -1).toLowerCase();
+      const host = parsed.hostname.replace(/\.+$/, '').toLowerCase();
+      const port = parsed.port !== '' ? Number(parsed.port) : rawScheme === 'http' ? 80 : 443;
+      const defaultPort = rawScheme === 'http' ? 80 : 443;
+      const canonical = port === defaultPort ? `${rawScheme}://${host}` : `${rawScheme}://${host}:${port}`;
+      return this.localGrants.delete(canonical);
+    } catch {
+      return false;
+    }
+  }
+
+  /** 列出当前生效的全部本地/内网精确授权。 */
+  listLocalAccessGrants(): LocalAccessGrant[] {
+    return [...this.localGrants.values()];
+  }
+
+  private findGrant(url: string): LocalAccessGrant | null {
+    if (this.localGrants.size === 0) return null;
+    return matchesLocalAccessGrant(url, this.localGrants.values());
+  }
+
+  /**
+   * Host 异常退出或重启时的默认锁定态（fail-closed）：
+   * 强制开启私网防护、禁止明文 HTTP、清空 DNS 缓存与临时本地授权，避免崩溃窗口意外放开私网访问。
+   */
+  lockdown(): void {
+    this.state = { agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false };
+    this.dnsCache.clear();
+    this.localGrants.clear();
+  }
+
+  /** 显式关闭 Agent 防护并清空缓存与临时授权。 */
   reset(): void {
     this.state = { agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false };
     this.dnsCache.clear();
+    this.localGrants.clear();
   }
 
   private getCachedAddresses(host: string): string[] | null {
@@ -157,6 +249,15 @@ export class AgentNavigationGuard {
   /** `navigation_allowed` 不需要解析的部分。 */
   precheck(url: string): AgentPrecheck {
     if (!this.state.agentPrivateNetworkGuard) return { allow: true };
+    const matchedGrant = this.findGrant(url);
+    if (matchedGrant !== null) {
+      if (matchedGrant.scope === 'loopback') return { allow: true };
+      let parsedGranted: URL;
+      try { parsedGranted = new URL(url); }
+      catch { return { block: LITERAL_BLOCKED }; }
+      if (parseAddress(parsedGranted.hostname) !== null) return { allow: true };
+      return { resolve: { host: parsedGranted.hostname, port: matchedGrant.port } };
+    }
     const denial = allowNavigationWithOptions(url, this.state.agentAllowInsecureHttp);
     if (denial !== null) return { block: navigationDenyMessage(denial) };
     if (isBlockedForAgent(url)) return { block: LITERAL_BLOCKED };
@@ -187,6 +288,12 @@ export class AgentNavigationGuard {
     if (scheme !== 'http' && scheme !== 'https' && scheme !== 'ws' && scheme !== 'wss') {
       return { block: `scheme '${scheme}' is not allowed for agent subresource request` };
     }
+    const matchedGrant = this.findGrant(url);
+    if (matchedGrant !== null) {
+      if (matchedGrant.scope === 'loopback') return { allow: true };
+      if (parseAddress(parsed.hostname) !== null) return { allow: true };
+      return { resolve: { host: parsed.hostname, port: matchedGrant.port } };
+    }
     if (isBlockedForAgent(url)) return { block: LITERAL_BLOCKED };
     if (parseAddress(parsed.hostname) !== null) return { allow: true };
     const port = parsed.port !== ''
@@ -196,31 +303,76 @@ export class AgentNavigationGuard {
     return { resolve: { host: parsed.hostname, port } };
   }
 
-  async check(url: string): Promise<string | null> {
+  async check(url: string, options: AgentRequestCheckOptions = {}): Promise<string | null> {
+    if (!this.state.agentPrivateNetworkGuard) return null;
+    const matchedGrant = this.findGrant(url);
+    if (options.isRedirect && options.initiator) {
+      const crossSpace = checkCrossAddressSpaceAccess({
+        targetUrl: url,
+        targetAddressSpace: matchedGrant?.scope,
+        initiator: options.initiator,
+        isMainFrame: true,
+        isRedirect: true,
+        matchedGrant,
+      });
+      if (crossSpace !== null) return crossSpace;
+    }
     const pre = this.precheck(url);
     if ('allow' in pre) return null;
     if ('block' in pre) return pre.block;
+    const skipCache = options.bypassCache === true || isNonIdempotentMethod(options.method);
     const answer = await this.resolveHost(pre.resolve.host);
     if ('error' in answer) return answer.error;
-    this.setCachedAddresses(pre.resolve.host, answer.addresses);
-    return resolvedAddressesVerdict(answer.addresses);
+    if (!skipCache) {
+      this.setCachedAddresses(pre.resolve.host, answer.addresses);
+    }
+    return matchedGrant?.scope === 'local'
+      ? resolvedAddressesVerdictForLocalGrant(answer.addresses)
+      : resolvedAddressesVerdict(answer.addresses);
   }
 
-  async checkSubresource(url: string): Promise<string | null> {
+  async checkSubresource(url: string, options: AgentRequestCheckOptions = {}): Promise<string | null> {
+    if (!this.state.agentPrivateNetworkGuard) return null;
+    const matchedGrant = this.findGrant(url);
+    if (matchedGrant !== null) {
+      const initiatorVerdict = checkCrossAddressSpaceAccess({
+        targetUrl: url,
+        targetAddressSpace: matchedGrant.scope,
+        initiator: options.initiator ?? null,
+        isMainFrame: false,
+        matchedGrant,
+      });
+      if (initiatorVerdict !== null) return initiatorVerdict;
+    }
     const pre = this.precheckSubresource(url);
     if ('allow' in pre) return null;
     if ('block' in pre) return pre.block;
-    const cached = this.getCachedAddresses(pre.resolve.host);
-    if (cached !== null) return resolvedAddressesVerdict(cached);
+    const skipCache = options.bypassCache === true || isNonIdempotentMethod(options.method);
+    if (!skipCache) {
+      const cached = this.getCachedAddresses(pre.resolve.host);
+      if (cached !== null) {
+        return matchedGrant?.scope === 'local'
+          ? resolvedAddressesVerdictForLocalGrant(cached)
+          : resolvedAddressesVerdict(cached);
+      }
+    }
     const answer = await this.resolveHost(pre.resolve.host);
     if ('error' in answer) return answer.error;
-    this.setCachedAddresses(pre.resolve.host, answer.addresses);
-    return resolvedAddressesVerdict(answer.addresses);
+    if (!skipCache) {
+      this.setCachedAddresses(pre.resolve.host, answer.addresses);
+    }
+    return matchedGrant?.scope === 'local'
+      ? resolvedAddressesVerdictForLocalGrant(answer.addresses)
+      : resolvedAddressesVerdict(answer.addresses);
   }
 
-  /** `BoundedDnsResolver::resolve`：2 s 超时；超时的解析未返回前，新的解析直接 busy。 */
+  /**
+   * 按 `hostname` 隔离的 2 s 有界 DNS 解析：
+   * 仅当同一 `hostname` 存在超时未决解析时返回 busy，不阻塞其他域名的并发解析（RT-B1）。
+   */
   resolveHost(host: string): Promise<AgentHostAnswer> {
-    if (this.stuck > 0) return Promise.resolve({ error: 'DNS resolver is busy' });
+    const key = host.trim().toLowerCase();
+    if ((this.stuckByHost.get(key) ?? 0) > 0) return Promise.resolve({ error: 'DNS resolver is busy' });
     let lookup: Promise<string[]>;
     try {
       lookup = this.lookup(host);
@@ -236,13 +388,17 @@ export class AgentNavigationGuard {
     const timeout = new Promise<AgentHostAnswer>((resolve) => {
       timer = setTimeout(() => {
         timedOut = true;
-        this.stuck += 1;
+        this.stuckByHost.set(key, (this.stuckByHost.get(key) ?? 0) + 1);
         resolve({ error: 'DNS resolution timed out' });
       }, this.timeoutMs);
     });
     void settled.then(() => {
       clearTimeout(timer);
-      if (timedOut) this.stuck -= 1;
+      if (timedOut) {
+        const next = (this.stuckByHost.get(key) ?? 1) - 1;
+        if (next <= 0) this.stuckByHost.delete(key);
+        else this.stuckByHost.set(key, next);
+      }
     });
     return Promise.race([settled, timeout]);
   }
@@ -264,10 +420,22 @@ export class AgentNavigationGuard {
         callback({});
         return;
       }
-      const verdictPromise = details.resourceType === 'mainFrame'
-        ? this.check(details.url)
-        : this.checkSubresource(details.url);
-      void verdictPromise.then((reason) => {
+      const proxyCheck = typeof ses.resolveProxy === 'function'
+        ? ses.resolveProxy(details.url).then(isDirectProxyString, () => false)
+        : Promise.resolve(true);
+
+      void proxyCheck.then((isDirect) => {
+        const bypassCache = !isDirect || isNonIdempotentMethod(details.method);
+        const initiator = (details as typeof details & { initiator?: string }).initiator ?? null;
+        const checkOptions: AgentRequestCheckOptions = {
+          method: details.method,
+          bypassCache,
+          initiator,
+        };
+        return details.resourceType === 'mainFrame'
+          ? this.check(details.url, checkOptions)
+          : this.checkSubresource(details.url, checkOptions);
+      }).then((reason) => {
         if (reason !== null) this.onBlocked(details.url, reason, details.webContents ?? null);
         // RUST-FIX(RF-W06-agent-block-request-level-error-page): Rust 的同步拦截停在原页；请求层取消后 Chromium 在被拦 URL 上提交 ERR_BLOCKED_BY_CLIENT 错误页。
         callback(reason === null ? {} : { cancel: true });
@@ -280,13 +448,20 @@ export class AgentNavigationGuard {
       }
       // Electron 45 运行时带 `ip`（与 onResponseStarted 相同），类型声明里缺这一项。
       const { ip } = details as typeof details & { ip?: string };
-      const reason = this.connectedAddressBlocked(ip);
+      const matchedGrant = this.findGrant(details.url);
+      if (matchedGrant?.scope === 'loopback') {
+        callback({});
+        return;
+      }
+      const reason = matchedGrant?.scope === 'local'
+        ? (ip === undefined || ip === '' ? null : resolvedAddressesVerdictForLocalGrant([ip]))
+        : this.connectedAddressBlocked(ip);
       if (reason === null) {
         callback({});
         return;
       }
       void ses.resolveProxy(details.url).then(
-        (proxy) => proxy.split(';')[0]?.trim().toUpperCase() === 'DIRECT',
+        isDirectProxyString,
         () => true,
       ).then((direct) => {
         if (direct) this.onBlocked(details.url, reason, details.webContents ?? null);
@@ -299,15 +474,37 @@ export class AgentNavigationGuard {
   attachContents(contents: WebContents): void {
     if (this.contents.has(contents)) return;
     this.contents.add(contents);
-    const onNavigation = (event: Event<WebContentsWillNavigateEventParams | WebContentsWillRedirectEventParams>) => {
+    contents.on('will-navigate', (event: Event<WebContentsWillNavigateEventParams>) => {
       if (!event.isMainFrame || event.isSameDocument) return;
       const verdict = this.precheck(event.url);
       if (!('block' in verdict)) return;
       event.preventDefault();
       this.onBlocked(event.url, verdict.block, contents);
-    };
-    contents.on('will-navigate', onNavigation);
-    contents.on('will-redirect', onNavigation);
+    });
+    contents.on('will-redirect', (event: Event<WebContentsWillRedirectEventParams>) => {
+      if (!event.isMainFrame || event.isSameDocument) return;
+      const verdict = this.precheck(event.url);
+      if ('block' in verdict) {
+        event.preventDefault();
+        this.onBlocked(event.url, verdict.block, contents);
+        return;
+      }
+      if (!this.enabled) return;
+      const matchedGrant = this.findGrant(event.url);
+      const sourceUrl = typeof contents.getURL === 'function' ? contents.getURL() : '';
+      const crossSpace = checkCrossAddressSpaceAccess({
+        targetUrl: event.url,
+        targetAddressSpace: matchedGrant?.scope,
+        initiator: sourceUrl,
+        isMainFrame: true,
+        isRedirect: true,
+        matchedGrant,
+      });
+      if (crossSpace !== null) {
+        event.preventDefault();
+        this.onBlocked(event.url, crossSpace, contents);
+      }
+    });
   }
 
   private lookup(host: string): Promise<string[]> {

@@ -6,6 +6,18 @@
  * 在桌面入口 `./node.ts`，因为解析主机名只有桌面宿主做得到（移动端 Worker 由 http 策略层
  * 失败关闭）。不需要 DNS 的调用方直接导入 `ip.ts` 或本文件即可。
  */
-export type { IpAddress, Ipv4Address, Ipv6Address } from './api.ts';
-export { isBlockedInternalIp, isInternalIp, isLoopbackHost, isLoopbackIp, parseIp } from './ip.ts';
+export type { AddressSpace, IpAddress, Ipv4Address, Ipv6Address } from './api.ts';
+export {
+  classifyAddressSpace,
+  classifyHostAddressSpace,
+  classifyUrlAddressSpace,
+  isBlockedInternalIp,
+  isForbiddenLocalGrantHost,
+  isInternalIp,
+  isIpv4MappedLoopbackIp,
+  isLoopbackHost,
+  isLoopbackIp,
+  isUnspecifiedIp,
+  parseIp,
+} from './ip.ts';
 export type { CachedBinary } from './node.ts';

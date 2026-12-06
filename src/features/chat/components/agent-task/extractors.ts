@@ -122,9 +122,34 @@ export function extractSteps(
     if (!out) continue;
     const d = (out as { result?: TodoOutput }).result || (out as TodoOutput);
 
-    const listKey = typeof d.todoListId === 'string' && d.todoListId
-      ? d.todoListId
-      : FALLBACK_TODO_LIST_KEY;
+    let listKey: string;
+    if (typeof d.todoListId === 'string' && d.todoListId) {
+      listKey = d.todoListId;
+    } else {
+      // Legacy / partial todo_update payloads may omit todoListId; merge into the matching
+      // existing list (by title first, otherwise the most recently updated list) so the
+      // original todo_init entry does not stay orphaned at 0/N forever.
+      const normalizedTitle = typeof d.title === 'string' ? d.title.trim() : '';
+      let matchedKey: string | null = null;
+      let matchedTouch = -1;
+      if (normalizedTitle) {
+        for (const [key, candidate] of lists.entries()) {
+          if (candidate.title?.trim() === normalizedTitle && candidate.lastTouchedAt >= matchedTouch) {
+            matchedKey = key;
+            matchedTouch = candidate.lastTouchedAt;
+          }
+        }
+      }
+      if (matchedKey === null && lists.size > 0) {
+        for (const [key, candidate] of lists.entries()) {
+          if (candidate.lastTouchedAt >= matchedTouch) {
+            matchedKey = key;
+            matchedTouch = candidate.lastTouchedAt;
+          }
+        }
+      }
+      listKey = matchedKey ?? FALLBACK_TODO_LIST_KEY;
+    }
     const acc = lists.get(listKey) ?? { steps: [] as Step[], lastTouchedAt: -1 };
 
     if (d.steps?.length) {

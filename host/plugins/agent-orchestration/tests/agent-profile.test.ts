@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
-  builtInAgentProfile, DEFAULT_PROFILE_ID, EXPLORER_PROFILE_ID, resolveAgentProfile,
+  BROWSER_PROFILE_ID, builtInAgentProfile, DEFAULT_PROFILE_ID, EXPLORER_PROFILE_ID, resolveAgentProfile,
   WORKER_PROFILE_ID,
 } from '../src/agent-profile.ts';
+import { AgentProfileResolver } from '../../agent-workspace/portable.ts';
 
 describe('workspace/agent_profile.rs resolution', () => {
   it('profile_resolution_defaults_to_worker_and_applies_model_override', () => {
@@ -47,5 +48,18 @@ describe('workspace/agent_profile.rs resolution', () => {
     expect(profile.id).toBe('paper-summarizer');
     expect(profile.allowedTools).toEqual(['builtin-resource_read']);
     expect(resolveAgentProfile({ profileId: WORKER_PROFILE_ID }).id).toBe(WORKER_PROFILE_ID);
+  });
+
+  it('converges browser profile to agent-workspace SSOT and freezes Turn-1 allowedTools against overrides (RT-B4)', () => {
+    const canonical = AgentProfileResolver.builtIn(BROWSER_PROFILE_ID)!;
+    const fromOrchestration = builtInAgentProfile(BROWSER_PROFILE_ID)!;
+    expect(fromOrchestration.allowedTools).toEqual(canonical.allowedTools);
+    expect(fromOrchestration.instructions).toBe(canonical.instructions);
+
+    const resolvedWithOverride = resolveAgentProfile({
+      profileId: BROWSER_PROFILE_ID,
+      overrides: { allowedTools: ['builtin-browser_open'] },
+    });
+    expect(resolvedWithOverride.allowedTools).toEqual(canonical.allowedTools);
   });
 });

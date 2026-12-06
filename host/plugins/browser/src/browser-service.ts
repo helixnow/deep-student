@@ -43,7 +43,8 @@ import {
 } from './service.ts';
 import { DownloadRuntime } from './download-runtime.ts';
 import { initScriptForSession } from './bridge.ts';
-import { allowNavigationWithOptions, navigationDenyMessage } from './policy.ts';
+import { allowNavigationWithOptions, isLoopbackHost, navigationDenyMessage } from './policy.ts';
+import { validateLocalAccessGrant } from '../../../platform/net-policy/navigation.ts';
 import {
   closeSession as closeSessionRow, getSetting, pushHistory, updateCurrentHistory,
   upsertSession as upsertSessionRow,
@@ -59,6 +60,77 @@ export interface BrowserFeatureFlagGate {
   isEnabled(featureName: string): boolean;
 }
 
+export interface BrowserSavePageRequest {
+  sessionId: string;
+  chatSessionId: string;
+  title?: string | null;
+  folderId?: string | null;
+  mode?: 'article' | 'full';
+}
+
+export interface BrowserSavePageResult {
+  ok: boolean;
+  vfsPath?: string | null;
+  documentId?: string | null;
+  url: string;
+  title: string;
+  trustOrigin: 'web_untrusted';
+  indexed: boolean;
+  chars?: number;
+  error?: string | null;
+}
+
+export interface BrowserImportDownloadRequest {
+  sessionId: string;
+  chatSessionId: string;
+  downloadId?: string | null;
+  folderId?: string | null;
+  title?: string | null;
+}
+
+export interface BrowserImportDownloadResult {
+  ok: boolean;
+  downloadId: string;
+  vfsPath?: string | null;
+  documentId?: string | null;
+  filename: string;
+  sha256?: string | null;
+  indexed: boolean;
+  error?: string | null;
+}
+
+/** W6 `learning-bridge.ts` delegate interface for direct VFS page save and download import. */
+export interface BrowserLearningBridge {
+  savePageToVfs(request: BrowserSavePageRequest): Promise<BrowserSavePageResult>;
+  importDownloadToVfs(request: BrowserImportDownloadRequest): Promise<BrowserImportDownloadResult>;
+}
+
+export interface PageStabilityOptions {
+  timeoutMs?: number;
+  domSettleMs?: number;
+  networkQuietMs?: number;
+  layoutSettleMs?: number;
+  pollIntervalMs?: number;
+}
+
+export interface PageStabilityResult {
+  stable: boolean;
+  timedOut: boolean;
+  elapsedMs: number;
+  signals: {
+    domSettled: boolean;
+    inflightNetworkSettled: boolean;
+    layoutSettled: boolean;
+  };
+}
+
+export interface BrowserSessionPoolSummary {
+  interactive: BrowserSessionState | null;
+  backgroundHeadless: BrowserSessionState | null;
+  maxInteractive: 1;
+  maxBackgroundHeadless: 1;
+}
+
 export interface BrowserServiceOptions {
   db: BrowserDatabase;
   settings: SettingsStore;
@@ -72,6 +144,8 @@ export interface BrowserServiceOptions {
   resolver?: AgentHostResolver | null;
   /** Artifact root resolver (chat runtime). Downloads stay user-owned while null. */
   artifactRoot?: ((chatSessionId: string) => Promise<string>) | null;
+  /** Optional W6 learning bridge delegate for `browser_save_page` / `browser_import_download`. */
+  learningBridge?: BrowserLearningBridge | null;
   now?: () => Date;
 }
 
@@ -160,6 +234,9 @@ export class BrowserRuntimeService {
   private readonly now: () => Date;
   private readonly policy: NavigationPolicyHandle;
   private session: BrowserSession | null = null;
+  /** Bounded session pool slot: at most 1 interactive + at most 1 background headless session. */
+  private backgroundHeadlessSession: BrowserSession | null = null;
+  private learningBridge: BrowserLearningBridge | null = null;
   private trustedInput: { sessionId: string; nonce: Buffer } | null = null;
   private pending: NavigationAttempt | null = null;
   private navigationSequence = 0;
@@ -171,6 +248,7 @@ export class BrowserRuntimeService {
   private readonly factsTracker: BrowserHostFactsTracker;
   private readonly factsByChatSession = new Map<string, BrowserHostFacts>();
   private readonly pendingDownloadsByUrl = new Map<string, Promise<void>>();
+  private readonly localAccessGrants = new Map<string, { origin: string; scope: 'session' | 'once'; grantedAt: string }>();
   private readonly consumedHandoffIds = new Set<string>();
   private resumeChain: Promise<void> = Promise.resolve();
   private takeoverGeneration = 0;
@@ -187,6 +265,7 @@ export class BrowserRuntimeService {
     this.logLine = options.log ?? (() => undefined);
     this.now = options.now ?? (() => new Date());
     this.artifactRootResolver = options.artifactRoot ?? null;
+    this.learningBridge = options.learningBridge ?? null;
     this.factsTracker = new BrowserHostFactsTracker(this.now);
     this.downloads = new DownloadRuntime({
       artifactRoot: options.artifactRoot ?? null,
@@ -251,6 +330,157 @@ export class BrowserRuntimeService {
   dispose(): void {
     this.unsubscribe?.();
     this.unsubscribe = null;
+    if (this.backgroundHeadlessSession !== null) {
+      this.backgroundHeadlessSession.markClosed(this.now());
+      this.backgroundHeadlessSession = null;
+    }
+  }
+
+  /** Register or replace the W6 `learning-bridge.ts` delegate at runtime. */
+  setLearningBridge(bridge: BrowserLearningBridge | null): void {
+    this.learningBridge = bridge;
+  }
+
+  /** Expose the verified download runtime for W6 `learning-bridge.ts` wiring. */
+  downloadRuntime(): DownloadRuntime {
+    return this.downloads;
+  }
+
+  /**
+   * Grant exact-origin local/loopback access (`scope: 'session' | 'once'`), rejecting wildcards
+   * and unspecified addresses via `validateLocalAccessGrant`.
+   */
+  grantLocalAccess(
+    origin: string,
+    scope: 'session' | 'once',
+  ): { ok: boolean; grantedOrigin?: string; error?: string } {
+    let parsed: URL;
+    try {
+      parsed = new URL(origin.trim());
+    } catch {
+      return { ok: false, error: 'invalid_origin: must be an exact http/https origin' };
+    }
+    const netScope = isLoopbackHost(parsed.hostname) ? 'loopback' : 'local';
+    const check = validateLocalAccessGrant(origin, netScope);
+    if (!check.ok) {
+      return { ok: false, error: `${check.reason}: ${origin}` };
+    }
+    const grantedOrigin = check.grant.origin;
+    this.localAccessGrants.set(grantedOrigin, {
+      origin: grantedOrigin,
+      scope,
+      grantedAt: eventAt(this.now),
+    });
+    this.emitEvent('browser:local-access-granted', {
+      origin: grantedOrigin,
+      scope,
+      at: eventAt(this.now),
+    });
+    return { ok: true, grantedOrigin };
+  }
+
+  /** Capture a cropped viewport region as a data URL for Point & Prompt. */
+  async captureRegion(
+    sessionId: string | null,
+    rect: { x: number; y: number; width: number; height: number },
+  ): Promise<{ ok: boolean; imageDataUrl?: string; nodeSummary?: string; error?: string }> {
+    await this.assertGatesOpen();
+    if (
+      !Number.isFinite(rect.x) || !Number.isFinite(rect.y)
+      || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)
+      || rect.width <= 0 || rect.height <= 0
+    ) {
+      return { ok: false, error: 'invalid_region: rect must have positive finite width and height' };
+    }
+    const active = sessionId !== null && sessionId !== ''
+      ? this.requireSession(sessionId)
+      : this.requireActiveSession();
+    const region: [number, number, number, number] = [
+      rect.x,
+      rect.y,
+      rect.x + rect.width,
+      rect.y + rect.height,
+    ];
+    const shot = await this.screenshot(active.id, {
+      region,
+    } as BrowserScreenshotOptions);
+    if (!shot.available || !shot.dataBase64) {
+      return {
+        ok: false,
+        error: 'reason' in shot ? shot.reason : 'screenshot unavailable',
+      };
+    }
+    return {
+      ok: true,
+      imageDataUrl: `data:${shot.mimeType};base64,${shot.dataBase64}`,
+    };
+  }
+
+  /** Bounded 1 interactive + at most 1 background headless session pool state. */
+  getSessionPoolSummary(): BrowserSessionPoolSummary {
+    return {
+      interactive: this.session !== null && this.session.alive && this.sessionMode !== 'headless'
+        ? this.snapshotOf(this.session)
+        : null,
+      backgroundHeadless: this.backgroundHeadlessSession !== null && this.backgroundHeadlessSession.alive
+        ? this.snapshotOf(this.backgroundHeadlessSession)
+        : (this.session !== null && this.session.alive && this.sessionMode === 'headless'
+          ? this.snapshotOf(this.session)
+          : null),
+      maxInteractive: 1,
+      maxBackgroundHeadless: 1,
+    };
+  }
+
+  getBackgroundHeadlessState(): BrowserSessionState | null {
+    return this.backgroundHeadlessSession !== null && this.backgroundHeadlessSession.alive
+      ? this.snapshotOf(this.backgroundHeadlessSession)
+      : null;
+  }
+
+  /**
+   * Open or replace the single bounded background headless session slot
+   * (`1 interactive + at most 1 background headless`).
+   */
+  async openBackgroundHeadlessSession(options: {
+    url: string;
+    chatSessionId: string;
+    displayName?: string | null;
+    replaceExisting?: boolean;
+  }): Promise<BrowserSessionState> {
+    await this.assertGatesOpen();
+    this.ensureAgentAutomationSupported();
+    await this.checkNavigationUrl(options.url, this.allowInsecureHttp(), true);
+    if (
+      this.backgroundHeadlessSession !== null
+      && this.backgroundHeadlessSession.alive
+      && options.replaceExisting !== true
+    ) {
+      throw validation('session_pool_limit: at most 1 background headless browser session is allowed');
+    }
+    if (this.backgroundHeadlessSession !== null) {
+      this.backgroundHeadlessSession.markClosed(this.now());
+      this.backgroundHeadlessSession = null;
+    }
+    const sessionId = `bs_bg_${randomUUID()}`;
+    const profileDir = defaultProfileDir(this.db.activeDir());
+    const bg = new BrowserSession(
+      sessionId,
+      options.url,
+      profileDir,
+      options.chatSessionId,
+      options.displayName ?? 'Background Browser',
+      this.now(),
+    );
+    bg.setControlMode('agent', this.now());
+    this.backgroundHeadlessSession = bg;
+    return this.snapshotOf(bg);
+  }
+
+  closeBackgroundHeadlessSession(): void {
+    if (this.backgroundHeadlessSession === null) return;
+    this.backgroundHeadlessSession.markClosed(this.now());
+    this.backgroundHeadlessSession = null;
   }
 
   syncNetworkModeValue(value: string): void {
@@ -1220,6 +1450,19 @@ export class BrowserRuntimeService {
     };
   }
 
+  private async trackAction<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+      const result = await operation();
+      this.factsTracker.recordAction(true);
+      this.recordChatSessionFacts();
+      return result;
+    } catch (error) {
+      this.factsTracker.recordAction(false);
+      this.recordChatSessionFacts();
+      throw error;
+    }
+  }
+
   async click(
     sessionId: string,
     ref: string,
@@ -1227,11 +1470,12 @@ export class BrowserRuntimeService {
   ): Promise<JsonValue> {
     await this.bridgeState(sessionId);
     if (this.surface === null) throw notFound(`window ${BROWSER_CONTENT_LABEL}`);
-    this.factsTracker.recordAction();
-    this.recordChatSessionFacts();
-    return options !== undefined && (options.doubleClick === true || options.button !== undefined)
-      ? this.surface.click(ref, options)
-      : this.surface.click(ref);
+    const surface = this.surface;
+    return this.trackAction(() => (
+      options !== undefined && (options.doubleClick === true || options.button !== undefined)
+        ? surface.click(ref, options)
+        : surface.click(ref)
+    ));
   }
 
   async clickAt(
@@ -1245,9 +1489,8 @@ export class BrowserRuntimeService {
     if (typeof this.surface.clickAt !== 'function') {
       throw validation('coordinate click is unsupported on this browser surface');
     }
-    this.factsTracker.recordAction();
-    this.recordChatSessionFacts();
-    return this.surface.clickAt(x, y, options);
+    const surface = this.surface;
+    return this.trackAction(() => surface.clickAt!(x, y, options));
   }
 
   async type(
@@ -1259,23 +1502,23 @@ export class BrowserRuntimeService {
   ): Promise<JsonValue> {
     await this.bridgeState(sessionId);
     if (this.surface === null) throw notFound(`window ${BROWSER_CONTENT_LABEL}`);
-    this.factsTracker.recordAction();
-    this.recordChatSessionFacts();
-    if (clear || submit) {
-      return this.surface.typeText(ref, text, {
-        ...(clear ? { clear: true } : {}),
-        ...(submit ? { submit: true } : {}),
-      });
-    }
-    return this.surface.typeText(ref, text);
+    const surface = this.surface;
+    return this.trackAction(() => {
+      if (clear || submit) {
+        return surface.typeText(ref, text, {
+          ...(clear ? { clear: true } : {}),
+          ...(submit ? { submit: true } : {}),
+        });
+      }
+      return surface.typeText(ref, text);
+    });
   }
 
   async setInputFiles(sessionId: string, ref: string, files: JsonValue): Promise<JsonValue> {
     await this.bridgeState(sessionId);
     if (this.surface === null) throw notFound(`window ${BROWSER_CONTENT_LABEL}`);
-    this.factsTracker.recordAction();
-    this.recordChatSessionFacts();
-    return this.surface.setInputFiles(ref, files);
+    const surface = this.surface;
+    return this.trackAction(() => surface.setInputFiles(ref, files));
   }
 
   async scroll(
@@ -1283,9 +1526,8 @@ export class BrowserRuntimeService {
   ): Promise<JsonValue> {
     await this.bridgeState(sessionId);
     if (this.surface === null) throw notFound(`window ${BROWSER_CONTENT_LABEL}`);
-    this.factsTracker.recordAction();
-    this.recordChatSessionFacts();
-    return this.surface.scroll({ direction, amount, ref });
+    const surface = this.surface;
+    return this.trackAction(() => surface.scroll({ direction, amount, ref }));
   }
 
   async screenshot(sessionId: string, options?: BrowserScreenshotOptions): Promise<BrowserScreenshotResult> {
@@ -1332,9 +1574,8 @@ export class BrowserRuntimeService {
     if (typeof this.surface.hover !== 'function') {
       throw validation('hover is unsupported on this browser surface');
     }
-    this.factsTracker.recordAction();
-    this.recordChatSessionFacts();
-    return this.surface.hover(target);
+    const surface = this.surface;
+    return this.trackAction(() => surface.hover!(target));
   }
 
   async pressKey(sessionId: string, key: string, modifiers?: string[]): Promise<JsonValue> {
@@ -1343,9 +1584,8 @@ export class BrowserRuntimeService {
     if (typeof this.surface.pressKey !== 'function') {
       throw validation('pressKey is unsupported on this browser surface');
     }
-    this.factsTracker.recordAction();
-    this.recordChatSessionFacts();
-    return this.surface.pressKey(key, modifiers);
+    const surface = this.surface;
+    return this.trackAction(() => surface.pressKey!(key, modifiers));
   }
 
   async selectOption(sessionId: string, ref: string, values: string[]): Promise<JsonValue> {
@@ -1354,30 +1594,210 @@ export class BrowserRuntimeService {
     if (typeof this.surface.selectOption !== 'function') {
       throw validation('selectOption is unsupported on this browser surface');
     }
-    this.factsTracker.recordAction();
-    this.recordChatSessionFacts();
-    return this.surface.selectOption(ref, values);
+    const surface = this.surface;
+    return this.trackAction(() => surface.selectOption!(ref, values));
+  }
+
+  /**
+   * Three-signal composite page stability waiter (DOM mutation settle + inflight XHR/fetch +
+   * layout stability), replacing bare `networkidle` which hangs on WebSocket/SSE pages.
+   */
+  async waitForPageStability(
+    sessionId: string,
+    options?: PageStabilityOptions,
+  ): Promise<PageStabilityResult> {
+    await this.bridgeState(sessionId);
+    if (this.surface === null) throw notFound(`window ${BROWSER_CONTENT_LABEL}`);
+    const surface = this.surface as BrowserSurfaceHost & {
+      waitForStability?: (opts?: PageStabilityOptions) => Promise<PageStabilityResult>;
+    };
+    const timeoutMs = Math.max(100, Math.min(30_000, Math.trunc(options?.timeoutMs ?? 5_000)));
+    const domSettleMs = Math.max(50, Math.min(2_000, Math.trunc(options?.domSettleMs ?? 200)));
+    const networkQuietMs = Math.max(50, Math.min(2_000, Math.trunc(options?.networkQuietMs ?? 250)));
+    const layoutSettleMs = Math.max(50, Math.min(2_000, Math.trunc(options?.layoutSettleMs ?? 150)));
+    const pollIntervalMs = Math.max(25, Math.min(250, Math.trunc(options?.pollIntervalMs ?? 60)));
+
+    if (typeof surface.waitForStability === 'function') {
+      return surface.waitForStability({
+        timeoutMs,
+        domSettleMs,
+        networkQuietMs,
+        layoutSettleMs,
+        pollIntervalMs,
+      });
+    }
+
+    const started = performance.now();
+    const deadline = started + timeoutMs;
+
+    // Signal 1 baseline: wait for domcontentloaded if supported
+    if (typeof surface.waitFor === 'function') {
+      try {
+        await surface.waitFor({
+          loadState: 'domcontentloaded',
+          timeoutMs: Math.min(timeoutMs, 2_000),
+        });
+      } catch (err) {
+        // Proceed to composite polling even if loadState hook is unavailable.
+        void err;
+      }
+    }
+
+    let lastDomFingerprint: string | null = null;
+    let domQuietSince: number | null = null;
+    let networkQuietSince: number | null = null;
+    let layoutStableChecks = 0;
+
+    let domSettled = false;
+    let inflightNetworkSettled = false;
+    let layoutSettled = false;
+
+    for (;;) {
+      const nowMs = performance.now();
+      const session = this.session;
+      const sessionLoading = session !== null && session.id === sessionId && session.loading;
+
+      // Signal 1 & 3: DOM + layout fingerprint stability via lightweight snapshot poll
+      let currentFingerprint = '';
+      try {
+        const snap = await surface.snapshot({ interactiveOnly: true, maxChars: 2_000 });
+        currentFingerprint = typeof snap === 'string' ? snap : JSON.stringify(snap);
+      } catch {
+        currentFingerprint = lastDomFingerprint ?? '';
+      }
+
+      if (!sessionLoading && lastDomFingerprint !== null && currentFingerprint === lastDomFingerprint) {
+        if (domQuietSince === null) domQuietSince = nowMs;
+        domSettled = nowMs - domQuietSince >= domSettleMs;
+        layoutStableChecks += 1;
+        layoutSettled = layoutStableChecks >= 2 && (nowMs - domQuietSince >= layoutSettleMs);
+      } else {
+        lastDomFingerprint = currentFingerprint;
+        domQuietSince = sessionLoading ? null : nowMs;
+        domSettled = false;
+        layoutStableChecks = 0;
+        layoutSettled = false;
+      }
+
+      // Signal 2: inflight XHR/fetch quietness (ignoring persistent WebSocket/SSE)
+      let hasInflightXhr = false;
+      if (typeof surface.networkLogs === 'function') {
+        try {
+          const logs = await surface.networkLogs({ limit: 30 });
+          if (Array.isArray(logs)) {
+            hasInflightXhr = logs.some((entry) => {
+              if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return false;
+              const rec = entry as Record<string, JsonValue>;
+              const resourceType = typeof rec.resourceType === 'string' ? rec.resourceType.toLowerCase() : '';
+              if (resourceType === 'websocket' || resourceType === 'eventsource') return false;
+              return rec.pending === true || rec.status === null || rec.status === undefined;
+            });
+          }
+        } catch {
+          hasInflightXhr = false;
+        }
+      }
+      if (!hasInflightXhr && !sessionLoading) {
+        if (networkQuietSince === null) networkQuietSince = nowMs;
+        inflightNetworkSettled = nowMs - networkQuietSince >= networkQuietMs;
+      } else {
+        networkQuietSince = null;
+        inflightNetworkSettled = false;
+      }
+
+      if (domSettled && inflightNetworkSettled && layoutSettled) {
+        return {
+          stable: true,
+          timedOut: false,
+          elapsedMs: Math.trunc(nowMs - started),
+          signals: { domSettled, inflightNetworkSettled, layoutSettled },
+        };
+      }
+
+      if (nowMs >= deadline) {
+        return {
+          stable: false,
+          timedOut: true,
+          elapsedMs: Math.trunc(nowMs - started),
+          signals: { domSettled, inflightNetworkSettled, layoutSettled },
+        };
+      }
+
+      const remaining = Math.max(10, Math.min(pollIntervalMs, deadline - nowMs));
+      await new Promise<void>(resolve => { setTimeout(resolve, remaining); });
+    }
   }
 
   async waitFor(sessionId: string, options: BrowserWaitOptions): Promise<JsonValue> {
     await this.bridgeState(sessionId);
     if (this.surface === null) throw notFound(`window ${BROWSER_CONTENT_LABEL}`);
+    if (
+      options.text === undefined
+      && options.selector === undefined
+      && (options.loadState === 'networkidle' || options.loadState === 'stable')
+    ) {
+      const stability = await this.waitForPageStability(sessionId, {
+        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      });
+      return stability as unknown as JsonValue;
+    }
     if (typeof this.surface.waitFor !== 'function') {
       throw validation('waitFor is unsupported on this browser surface');
     }
     return this.surface.waitFor(options);
   }
 
+  async handleDialog(
+    sessionId: string,
+    options: { accept: boolean; promptText?: string },
+  ): Promise<JsonValue> {
+    await this.bridgeState(sessionId);
+    if (this.surface === null) throw notFound(`window ${BROWSER_CONTENT_LABEL}`);
+    const surface = this.surface as BrowserSurfaceHost & {
+      handleDialog?: (opts: { accept: boolean; promptText?: string }) => Promise<JsonValue>;
+    };
+    if (typeof surface.handleDialog !== 'function') {
+      throw validation('handleDialog is unsupported on this browser surface');
+    }
+    const result = await this.trackAction(() => surface.handleDialog!(options));
+    this.emitEvent('browser:dialog-handled', {
+      sessionId,
+      accept: options.accept,
+      at: eventAt(this.now),
+    });
+    return result;
+  }
+
+  async savePageToVfs(request: BrowserSavePageRequest): Promise<BrowserSavePageResult> {
+    await this.assertGatesOpen();
+    this.requireSession(request.sessionId);
+    if (this.learningBridge === null) {
+      throw validation('learning_bridge_unavailable: browser_save_page requires learning-bridge registration');
+    }
+    const bridge = this.learningBridge;
+    return this.trackAction(() => bridge.savePageToVfs(request));
+  }
+
+  async importDownloadToVfs(request: BrowserImportDownloadRequest): Promise<BrowserImportDownloadResult> {
+    await this.assertGatesOpen();
+    this.requireSession(request.sessionId);
+    if (this.learningBridge === null) {
+      throw validation('learning_bridge_unavailable: browser_import_download requires learning-bridge registration');
+    }
+    const bridge = this.learningBridge;
+    return this.trackAction(() => bridge.importDownloadToVfs(request));
+  }
+
   async extractContent(
     sessionId: string,
-    options?: { maxChars?: number; startIndex?: number },
+    options?: { maxChars?: number; startIndex?: number; mode?: string },
   ): Promise<JsonValue> {
     await this.bridgeState(sessionId);
     if (this.surface === null) throw notFound(`window ${BROWSER_CONTENT_LABEL}`);
     if (typeof this.surface.extractContent !== 'function') {
       throw validation('extractContent is unsupported on this browser surface');
     }
-    return this.surface.extractContent(options);
+    return this.surface.extractContent(options as { maxChars?: number; startIndex?: number });
   }
 
   async listTabs(sessionId: string): Promise<BrowserTabInfo[]> {
@@ -1413,8 +1833,8 @@ export class BrowserRuntimeService {
     if (this.surface === null || typeof this.surface.newTab !== 'function') {
       throw validation('multi-tab management is unsupported on this browser surface');
     }
-    this.factsTracker.recordAction();
-    const tab = await this.surface.newTab(url);
+    const surface = this.surface;
+    const tab = await this.trackAction(() => surface.newTab!(url));
     const effectiveUrl = tab.url || url;
     session.url = effectiveUrl;
     session.title = tab.title ?? '';
@@ -1441,8 +1861,8 @@ export class BrowserRuntimeService {
     if (this.surface === null || typeof this.surface.switchTab !== 'function') {
       throw validation('multi-tab management is unsupported on this browser surface');
     }
-    this.factsTracker.recordAction();
-    const tab = await this.surface.switchTab(tabId);
+    const surface = this.surface;
+    const tab = await this.trackAction(() => surface.switchTab!(tabId));
     session.url = tab.url;
     session.title = tab.title;
     session.invalidateUserShareOnTabOrOriginChange(tab.tabId, tab.url, this.now());
@@ -1470,11 +1890,11 @@ export class BrowserRuntimeService {
     if (this.surface === null || typeof this.surface.closeTab !== 'function') {
       throw validation('multi-tab management is unsupported on this browser surface');
     }
-    this.factsTracker.recordAction();
     if (session.sharedTab !== null && session.sharedTab.tabId === tabId && session.sharedTab.kind === 'user_tab') {
       session.revokeShareGrant(this.now());
     }
-    const raw = await this.surface.closeTab(tabId);
+    const surface = this.surface;
+    const raw = await this.trackAction(() => surface.closeTab!(tabId));
     if (typeof raw === 'boolean') {
       this.recordChatSessionFacts();
       return { closed: raw, tabId };
@@ -1554,15 +1974,22 @@ export class BrowserRuntimeService {
         this.policy.setAgentPrivateNetworkGuard(false);
       }
     }
-    this.factsTracker.recordAction();
-    this.recordChatSessionFacts();
-    await surfaceOp(() => this.surface!.remoteInput!(event));
+    const surface = this.surface;
+    await this.trackAction(() => surfaceOp(() => surface.remoteInput!(event)));
+  }
+
+  private effectiveChatSessionId(session: BrowserSession | null): string | null {
+    if (session === null) return null;
+    if (session.chatSessionId !== null && session.chatSessionId !== '') return session.chatSessionId;
+    const sharedChatId = session.sharedTab?.chatSessionId ?? null;
+    return sharedChatId !== null && sharedChatId !== '' ? sharedChatId : null;
   }
 
   private cloneHostFacts(facts: BrowserHostFacts, downloadsCount?: number): BrowserHostFacts {
     return {
       ...facts,
       visitedOrigins: [...facts.visitedOrigins],
+      ...(facts.visitedUrls !== undefined ? { visitedUrls: [...facts.visitedUrls] } : {}),
       blockedNavigations: facts.blockedNavigations.map(entry => ({ ...entry })),
       latestScreenshot: facts.latestScreenshot === null ? null : { ...facts.latestScreenshot },
       downloadsCount: downloadsCount ?? facts.downloadsCount,
@@ -1571,8 +1998,8 @@ export class BrowserRuntimeService {
 
   private recordChatSessionFacts(): void {
     const session = this.session;
-    const chatSessionId = session?.chatSessionId ?? null;
-    if (session === null || chatSessionId === null || chatSessionId === '') return;
+    const chatSessionId = this.effectiveChatSessionId(session);
+    if (session === null || chatSessionId === null) return;
     const downloadsCount = this.downloads.listForTask(chatSessionId).length;
     const snapshot = this.factsTracker.snapshot(session.id, this.sessionMode, downloadsCount, session.url);
     if (this.factsByChatSession.has(chatSessionId)) {
@@ -1586,7 +2013,8 @@ export class BrowserRuntimeService {
 
   getHostFactsForChatSession(chatSessionId: string): BrowserHostFacts | null {
     if (chatSessionId === '') return null;
-    if (this.session !== null && this.session.chatSessionId === chatSessionId) {
+    const activeChatId = this.effectiveChatSessionId(this.session);
+    if (this.session !== null && activeChatId === chatSessionId) {
       const downloadsCount = this.downloads.listForTask(chatSessionId).length;
       return this.factsTracker.snapshot(this.session.id, this.sessionMode, downloadsCount, this.session.url);
     }
@@ -1601,14 +2029,16 @@ export class BrowserRuntimeService {
     if (sessionId === undefined || sessionId === null) {
       const targetSession = this.session;
       const id = targetSession?.id ?? '';
-      const downloadsCount = targetSession?.chatSessionId !== null && targetSession?.chatSessionId !== undefined
-        ? this.downloads.listForTask(targetSession.chatSessionId).length
+      const activeChatId = this.effectiveChatSessionId(targetSession);
+      const downloadsCount = activeChatId !== null
+        ? this.downloads.listForTask(activeChatId).length
         : (id !== '' ? this.downloads.list(id).length : 0);
       return this.factsTracker.snapshot(id, this.sessionMode, downloadsCount, targetSession?.url ?? null);
     }
-    if (this.session !== null && (this.session.id === sessionId || this.session.chatSessionId === sessionId)) {
-      const downloadsCount = this.session.chatSessionId !== null
-        ? this.downloads.listForTask(this.session.chatSessionId).length
+    const activeChatId = this.effectiveChatSessionId(this.session);
+    if (this.session !== null && (this.session.id === sessionId || activeChatId === sessionId)) {
+      const downloadsCount = activeChatId !== null
+        ? this.downloads.listForTask(activeChatId).length
         : this.downloads.list(this.session.id).length;
       return this.factsTracker.snapshot(this.session.id, this.sessionMode, downloadsCount, this.session.url);
     }

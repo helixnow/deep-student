@@ -2,6 +2,8 @@
 // on_download_requested (:1316), on_download_finished (:1445),
 // finish_download_hash (:1514), list_downloads / list_task_downloads.
 
+import { sha256HexSync } from '../../../platform/crypto/sync.ts';
+import { extname, isAbsolute, normalize, resolve, sep } from '../../../platform/util/path.ts';
 import type { BrowserDownloadObservation } from '../../../../contracts/ipc/generated/L19-mcp-browser.ts';
 import type { BrowserSession } from './session.ts';
 import { formatTimestamp, nowTimestamp } from './time.ts';
@@ -17,6 +19,318 @@ import {
 
 const DOWNLOAD_ARTIFACT_DIR = 'browser-downloads';
 
+export const LEARNING_DOCUMENT_EXTENSIONS = [
+  '.pdf', '.epub', '.docx', '.pptx', '.md', '.csv', '.ipynb',
+] as const;
+
+export type LearningDocumentExtension = (typeof LEARNING_DOCUMENT_EXTENSIONS)[number];
+
+export const BLOCKED_EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.exe', '.dmg', '.pkg', '.msi', '.bat', '.cmd', '.ps1', '.sh', '.bash', '.zsh',
+  '.dll', '.so', '.dylib', '.app', '.com', '.scr', '.vbs', '.vbe', '.js', '.jse',
+  '.mjs', '.cjs', '.wsf', '.wsh', '.jar', '.crx', '.xpi', '.wasm', '.apk', '.deb',
+  '.rpm', '.appimage', '.run', '.command', '.html', '.htm', '.svg', '.hta', '.lnk',
+  '.reg', '.inf', '.pif',
+]);
+
+const LEARNING_EXTENSION_META: Readonly<Record<LearningDocumentExtension, {
+  mimeType: string;
+  fileType: 'pdf' | 'document';
+}>> = {
+  '.pdf': { mimeType: 'application/pdf', fileType: 'pdf' },
+  '.epub': { mimeType: 'application/epub+zip', fileType: 'document' },
+  '.docx': {
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    fileType: 'document',
+  },
+  '.pptx': {
+    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    fileType: 'document',
+  },
+  '.md': { mimeType: 'text/markdown', fileType: 'document' },
+  '.csv': { mimeType: 'text/csv', fileType: 'document' },
+  '.ipynb': { mimeType: 'application/x-ipynb+json', fileType: 'document' },
+};
+
+export interface SafeLearningDownloadEntry {
+  readonly downloadId: string;
+  readonly browserSessionId: string;
+  readonly chatSessionId: string;
+  readonly url: string;
+  readonly filename: string;
+  readonly extension: LearningDocumentExtension;
+  readonly mimeType: string;
+  readonly fileType: 'pdf' | 'document';
+  readonly sha256: string;
+  readonly sizeBytes: number;
+  readonly finishedAt: string | null;
+}
+
+export type LearningDocumentValidationResult =
+  | {
+    readonly ok: true;
+    readonly extension: LearningDocumentExtension;
+    readonly mimeType: string;
+    readonly fileType: 'pdf' | 'document';
+    readonly sha256: string;
+    readonly sizeBytes: number;
+  }
+  | {
+    readonly ok: false;
+    readonly code:
+      | 'BLOCKED_EXECUTABLE'
+      | 'UNSUPPORTED_EXTENSION'
+      | 'INVALID_MAGIC_BYTES'
+      | 'SHA256_MISMATCH'
+      | 'EMPTY_FILE'
+      | 'SIZE_EXCEEDED';
+    readonly error: string;
+  };
+
+export type VerifiedLearningDownloadReadResult =
+  | {
+    readonly ok: true;
+    readonly downloadId: string;
+    readonly browserSessionId: string;
+    readonly chatSessionId: string;
+    readonly url: string;
+    readonly filename: string;
+    readonly extension: LearningDocumentExtension;
+    readonly mimeType: string;
+    readonly fileType: 'pdf' | 'document';
+    readonly sha256: string;
+    readonly sizeBytes: number;
+    readonly bytes: Uint8Array;
+  }
+  | {
+    readonly ok: false;
+    readonly code:
+      | 'DOWNLOAD_NOT_FOUND'
+      | 'DOWNLOAD_NOT_COMPLETED'
+      | 'DOWNLOAD_OWNER_MISMATCH'
+      | 'DOWNLOAD_PATH_UNAVAILABLE'
+      | 'DOWNLOAD_SYMLINK_BLOCKED'
+      | 'DOWNLOAD_READ_FAILED'
+      | 'BLOCKED_EXECUTABLE'
+      | 'UNSUPPORTED_EXTENSION'
+      | 'INVALID_MAGIC_BYTES'
+      | 'SHA256_MISMATCH'
+      | 'EMPTY_FILE'
+      | 'SIZE_EXCEEDED';
+    readonly error: string;
+  };
+
+function normalizedExtension(filename: string): string {
+  return extname(filename.trim()).toLowerCase();
+}
+
+export function isBlockedExecutableFilename(filename: string): boolean {
+  const ext = normalizedExtension(filename);
+  return ext !== '' && BLOCKED_EXECUTABLE_EXTENSIONS.has(ext);
+}
+
+export function getLearningDocumentExtension(filename: string): LearningDocumentExtension | null {
+  const ext = normalizedExtension(filename);
+  return (LEARNING_DOCUMENT_EXTENSIONS as readonly string[]).includes(ext)
+    ? (ext as LearningDocumentExtension)
+    : null;
+}
+
+export function isAllowedLearningDocumentExtension(filename: string): boolean {
+  return getLearningDocumentExtension(filename) !== null;
+}
+
+function startsWithBytes(bytes: Uint8Array, prefix: readonly number[]): boolean {
+  if (bytes.length < prefix.length) return false;
+  for (let i = 0; i < prefix.length; i += 1) {
+    if (bytes[i] !== prefix[i]) return false;
+  }
+  return true;
+}
+
+export function hasExecutableMagicBytes(bytes: Uint8Array): boolean {
+  return startsWithBytes(bytes, [0x4d, 0x5a]) // PE / MZ
+    || startsWithBytes(bytes, [0x7f, 0x45, 0x4c, 0x46]) // ELF
+    || startsWithBytes(bytes, [0xfe, 0xed, 0xfa, 0xce]) // Mach-O 32 BE
+    || startsWithBytes(bytes, [0xfe, 0xed, 0xfa, 0xcf]) // Mach-O 64 BE
+    || startsWithBytes(bytes, [0xce, 0xfa, 0xed, 0xfe]) // Mach-O 32 LE
+    || startsWithBytes(bytes, [0xcf, 0xfa, 0xed, 0xfe]) // Mach-O 64 LE
+    || startsWithBytes(bytes, [0xca, 0xfe, 0xba, 0xbe]) // Mach-O universal / Java class
+    || startsWithBytes(bytes, [0x00, 0x61, 0x73, 0x6d]) // WebAssembly \0asm
+    || startsWithBytes(bytes, [0x23, 0x21]); // Shebang #!
+}
+
+function isZipArchiveMagic(bytes: Uint8Array): boolean {
+  return startsWithBytes(bytes, [0x50, 0x4b, 0x03, 0x04])
+    || startsWithBytes(bytes, [0x50, 0x4b, 0x05, 0x06])
+    || startsWithBytes(bytes, [0x50, 0x4b, 0x07, 0x08]);
+}
+
+function isValidUtf8Text(bytes: Uint8Array): string | null {
+  for (let i = 0; i < bytes.length; i += 1) {
+    if (bytes[i] === 0x00) return null;
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+export function validateLearningDocumentBytes(
+  filename: string,
+  bytes: Uint8Array,
+  expectedSha256?: string | null,
+): LearningDocumentValidationResult {
+  if (isBlockedExecutableFilename(filename)) {
+    return {
+      ok: false,
+      code: 'BLOCKED_EXECUTABLE',
+      error: `Blocked executable or script file '${filename}'.`,
+    };
+  }
+  const extension = getLearningDocumentExtension(filename);
+  if (extension === null) {
+    return {
+      ok: false,
+      code: 'UNSUPPORTED_EXTENSION',
+      error: `File '${filename}' is not in the safe learning document allowlist (${LEARNING_DOCUMENT_EXTENSIONS.join(', ')}).`,
+    };
+  }
+  if (bytes.byteLength === 0) {
+    return { ok: false, code: 'EMPTY_FILE', error: `File '${filename}' is empty.` };
+  }
+  if (bytes.byteLength > MAX_BROWSER_DOWNLOAD_BYTES) {
+    return {
+      ok: false,
+      code: 'SIZE_EXCEEDED',
+      error: `File '${filename}' exceeds the ${MAX_BROWSER_DOWNLOAD_BYTES}-byte download limit.`,
+    };
+  }
+  if (hasExecutableMagicBytes(bytes)) {
+    return {
+      ok: false,
+      code: 'BLOCKED_EXECUTABLE',
+      error: `File '${filename}' contains an executable or script magic signature.`,
+    };
+  }
+
+  switch (extension) {
+    case '.pdf': {
+      if (!startsWithBytes(bytes, [0x25, 0x50, 0x44, 0x46, 0x2d])) {
+        return {
+          ok: false,
+          code: 'INVALID_MAGIC_BYTES',
+          error: `File '${filename}' does not start with a valid %PDF- signature.`,
+        };
+      }
+      break;
+    }
+    case '.epub':
+    case '.docx':
+    case '.pptx': {
+      if (!isZipArchiveMagic(bytes)) {
+        return {
+          ok: false,
+          code: 'INVALID_MAGIC_BYTES',
+          error: `File '${filename}' does not have a valid ZIP container signature for ${extension}.`,
+        };
+      }
+      break;
+    }
+    case '.md':
+    case '.csv': {
+      if (isValidUtf8Text(bytes) === null) {
+        return {
+          ok: false,
+          code: 'INVALID_MAGIC_BYTES',
+          error: `File '${filename}' is not valid UTF-8 text.`,
+        };
+      }
+      break;
+    }
+    case '.ipynb': {
+      const text = isValidUtf8Text(bytes);
+      if (text === null) {
+        return {
+          ok: false,
+          code: 'INVALID_MAGIC_BYTES',
+          error: `File '${filename}' is not valid UTF-8 JSON.`,
+        };
+      }
+      try {
+        const parsed = JSON.parse(text) as unknown;
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)
+          || !Array.isArray((parsed as Record<string, unknown>).cells)) {
+          return {
+            ok: false,
+            code: 'INVALID_MAGIC_BYTES',
+            error: `File '${filename}' is not a valid Jupyter notebook JSON document.`,
+          };
+        }
+      } catch {
+        return {
+          ok: false,
+          code: 'INVALID_MAGIC_BYTES',
+          error: `File '${filename}' is not valid JSON.`,
+        };
+      }
+      break;
+    }
+  }
+
+  const sha256 = sha256HexSync(bytes);
+  if (expectedSha256 !== undefined && expectedSha256 !== null && sha256 !== expectedSha256.toLowerCase()) {
+    return {
+      ok: false,
+      code: 'SHA256_MISMATCH',
+      error: `SHA-256 checksum mismatch for '${filename}'.`,
+    };
+  }
+  const meta = LEARNING_EXTENSION_META[extension];
+  return {
+    ok: true,
+    extension,
+    mimeType: meta.mimeType,
+    fileType: meta.fileType,
+    sha256,
+    sizeBytes: bytes.byteLength,
+  };
+}
+
+/**
+ * Physical isolation guard between browser download quarantine directories and
+ * upload allowlists: returns true if `candidatePath` resides inside any tracked
+ * download directory or contains the `browser-downloads` quarantine segment.
+ */
+function normalizePathSafe(target: string): string {
+  const normalized = normalize(target);
+  return isAbsolute(normalized) ? resolve(normalized) : normalized;
+}
+
+export function isPathInsideDownloadQuarantine(
+  candidatePath: string,
+  trackedDownloadDirs: readonly string[] = [],
+): boolean {
+  if (candidatePath.trim() === '') return false;
+  const resolvedCandidate = normalizePathSafe(candidatePath);
+  const segments = resolvedCandidate.split(/[\\/]+/).map(part => part.toLowerCase());
+  if (segments.includes(DOWNLOAD_ARTIFACT_DIR)) return true;
+  for (const dir of trackedDownloadDirs) {
+    const resolvedDir = normalizePathSafe(dir);
+    if (resolvedCandidate === resolvedDir || resolvedCandidate.startsWith(`${resolvedDir}${sep}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface DownloadFileStat {
+  readonly isFile: boolean;
+  readonly isSymbolicLink: boolean;
+  readonly size: number;
+}
+
 export interface DownloadRuntimeOptions {
   /** Artifact root resolver (chat runtime). Downloads stay user-owned while null. */
   artifactRoot: ((chatSessionId: string) => Promise<string>) | null;
@@ -26,6 +340,10 @@ export interface DownloadRuntimeOptions {
   createDirAll: (path: string) => void;
   /** `remove_file`; throws like the Rust `io::Error`. */
   removeFile: (path: string) => void;
+  /** Optional portable file stat port (e.g. `ctx.files` / desktop fs adapter). */
+  statFile?: (path: string) => Promise<DownloadFileStat>;
+  /** Optional portable file read port (e.g. `ctx.files` / desktop fs adapter). */
+  readFile?: (path: string) => Promise<Uint8Array>;
 }
 
 /** Owned by BrowserRuntimeService; detached hash work reaches it only through a WeakRef. */
@@ -35,6 +353,8 @@ export class DownloadRuntime {
   private readonly completedBytes = new Map<string, number>();
   private readonly reservedBytes = new Map<string, number>();
   private readonly byPath = new Map<string, string>();
+  private readonly pathById = new Map<string, string>();
+  private readonly quarantineDirs = new Set<string>();
 
   constructor(options: DownloadRuntimeOptions) {
     this.options = options;
@@ -50,6 +370,163 @@ export class DownloadRuntime {
       .map(item => ({ ...item }));
   }
 
+  /**
+   * Read-only manifest of completed downloads eligible for safe learning VFS
+   * import (whitelisted extension, non-executable, verified SHA-256 present).
+   * Raw host filesystem paths are intentionally omitted.
+   */
+  listSafeLearningDownloads(filter?: {
+    browserSessionId?: string;
+    chatSessionId?: string;
+  }): ReadonlyArray<SafeLearningDownloadEntry> {
+    const entries: SafeLearningDownloadEntry[] = [];
+    for (const item of this.observations) {
+      if (item.state !== 'completed' || item.sha256 === null || item.sizeBytes === null) continue;
+      if (filter?.browserSessionId !== undefined && item.browserSessionId !== filter.browserSessionId) continue;
+      if (filter?.chatSessionId !== undefined && item.chatSessionId !== filter.chatSessionId) continue;
+      if (isBlockedExecutableFilename(item.filename)) continue;
+      const extension = getLearningDocumentExtension(item.filename);
+      if (extension === null) continue;
+      const meta = LEARNING_EXTENSION_META[extension];
+      entries.push(Object.freeze({
+        downloadId: item.id,
+        browserSessionId: item.browserSessionId,
+        chatSessionId: item.chatSessionId,
+        url: item.url,
+        filename: item.filename,
+        extension,
+        mimeType: meta.mimeType,
+        fileType: meta.fileType,
+        sha256: item.sha256,
+        sizeBytes: item.sizeBytes,
+        finishedAt: item.finishedAt,
+      }));
+    }
+    return Object.freeze(entries);
+  }
+
+  /**
+   * Returns true if `candidatePath` falls inside any browser download quarantine
+   * directory, enforcing physical isolation from browser file-upload allowlists.
+   */
+  isQuarantinedDownloadPath(candidatePath: string): boolean {
+    return isPathInsideDownloadQuarantine(candidatePath, [...this.quarantineDirs]);
+  }
+
+  /**
+   * Reads a completed download by `downloadId` after enforcing ownership,
+   * symlink rejection, extension allowlist, magic-byte validation, executable
+   * signature rejection, and SHA-256 verification.
+   */
+  async readVerifiedDownloadBytes(
+    downloadId: string,
+    options?: {
+      browserSessionId?: string;
+      chatSessionId?: string;
+      statFile?: (path: string) => Promise<DownloadFileStat>;
+      readFile?: (path: string) => Promise<Uint8Array>;
+    },
+  ): Promise<VerifiedLearningDownloadReadResult> {
+    const observation = this.observations.find(item => item.id === downloadId);
+    if (observation === undefined) {
+      return {
+        ok: false,
+        code: 'DOWNLOAD_NOT_FOUND',
+        error: `Download '${downloadId}' was not found.`,
+      };
+    }
+    if (options?.browserSessionId !== undefined && observation.browserSessionId !== options.browserSessionId) {
+      return {
+        ok: false,
+        code: 'DOWNLOAD_OWNER_MISMATCH',
+        error: `Download '${downloadId}' does not belong to browser session '${options.browserSessionId}'.`,
+      };
+    }
+    if (options?.chatSessionId !== undefined && observation.chatSessionId !== options.chatSessionId) {
+      return {
+        ok: false,
+        code: 'DOWNLOAD_OWNER_MISMATCH',
+        error: `Download '${downloadId}' does not belong to chat session '${options.chatSessionId}'.`,
+      };
+    }
+    if (observation.state !== 'completed' || observation.sha256 === null) {
+      return {
+        ok: false,
+        code: 'DOWNLOAD_NOT_COMPLETED',
+        error: `Download '${downloadId}' is not completed (state: ${observation.state}).`,
+      };
+    }
+    const controlledPath = this.pathById.get(downloadId) ?? null;
+    if (controlledPath === null) {
+      return {
+        ok: false,
+        code: 'DOWNLOAD_PATH_UNAVAILABLE',
+        error: `Controlled path for download '${downloadId}' is unavailable.`,
+      };
+    }
+    const statFileFn = options?.statFile ?? this.options.statFile;
+    const readFileFn = options?.readFile ?? this.options.readFile;
+    if (readFileFn === undefined) {
+      return {
+        ok: false,
+        code: 'DOWNLOAD_READ_FAILED',
+        error: `No portable file reader is configured for download '${downloadId}'.`,
+      };
+    }
+    if (statFileFn !== undefined) {
+      let stats: DownloadFileStat;
+      try {
+        stats = await statFileFn(controlledPath);
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'DOWNLOAD_READ_FAILED',
+          error: `Failed to stat download '${downloadId}': ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+      if (stats.isSymbolicLink || !stats.isFile) {
+        return {
+          ok: false,
+          code: 'DOWNLOAD_SYMLINK_BLOCKED',
+          error: `Download '${downloadId}' is not a regular file.`,
+        };
+      }
+      if (stats.size > MAX_BROWSER_DOWNLOAD_BYTES) {
+        return {
+          ok: false,
+          code: 'SIZE_EXCEEDED',
+          error: `Download '${downloadId}' exceeds the ${MAX_BROWSER_DOWNLOAD_BYTES}-byte limit.`,
+        };
+      }
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = await readFileFn(controlledPath);
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'DOWNLOAD_READ_FAILED',
+        error: `Failed to read download '${downloadId}': ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    const validation = validateLearningDocumentBytes(observation.filename, bytes, observation.sha256);
+    if (!validation.ok) return validation;
+    return {
+      ok: true,
+      downloadId: observation.id,
+      browserSessionId: observation.browserSessionId,
+      chatSessionId: observation.chatSessionId,
+      url: observation.url,
+      filename: observation.filename,
+      extension: validation.extension,
+      mimeType: validation.mimeType,
+      fileType: validation.fileType,
+      sha256: validation.sha256,
+      sizeBytes: validation.sizeBytes,
+      bytes,
+    };
+  }
+
   async requested(
     session: BrowserSession | null,
     browserSessionId: string,
@@ -61,6 +538,11 @@ export class DownloadRuntime {
     if (!owner.ok) return { allow: false, path: null };
     if (owner.owner === null) return { allow: true, path: null };
     const { artifactRoot, now, logWarn, createDirAll } = this.options;
+    if (isBlockedExecutableFilename(originalName)
+      || (typeof savePath === 'string' && isBlockedExecutableFilename(savePath))) {
+      logWarn(`[browser] rejecting blocked executable or script download: ${originalName}`);
+      return { allow: false, path: null };
+    }
     if (artifactRoot === null) {
       logWarn('[browser] failed to resolve download artifact root: artifacts root unavailable');
       return { allow: false, path: null };
@@ -132,7 +614,9 @@ export class DownloadRuntime {
     };
     this.observations.push(observation);
     const controlledPath = normalizedSavePath ?? `${normalizedRoot}/${relativePath}`;
+    this.quarantineDirs.add(normalizePathSafe(downloadsDir));
     this.byPath.set(controlledPath, id);
+    this.pathById.set(id, controlledPath);
     if (normalizedSavePath !== null && normalizedSavePath !== `${normalizedRoot}/${relativePath}`) {
       this.byPath.set(`${normalizedRoot}/${relativePath}`, id);
     }
@@ -145,6 +629,7 @@ export class DownloadRuntime {
       if (index < 0) break;
       const [removed] = this.observations.splice(index, 1);
       if (removed === undefined) break;
+      this.pathById.delete(removed.id);
       for (const [path, mapped] of this.byPath) {
         if (mapped === removed.id) this.byPath.delete(path);
       }

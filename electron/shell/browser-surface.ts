@@ -21,34 +21,47 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
   BrowserWindow,
+  Menu,
   nativeImage,
   screen,
   session as electronSession,
   WebContentsView,
+  type HandlerDetails,
   type NativeImage,
   type Session,
   type WebContents,
 } from 'electron';
-import type { AgentHostAnswer, AgentNavigationGuard } from './browser-agent-guard.ts';
+import type {
+  AgentHostAnswer,
+  AgentNavigationGuard,
+  LocalAccessGrant,
+  LocalAccessScope,
+} from './browser-agent-guard.ts';
 import { BrowserCdpSession, type CdpBase64FilePayload, type CdpImageResizeResult } from './browser-cdp.ts';
-import { MacInputOcclusionHost } from './browser-occlusion.ts';
+import { MacInputOcclusionHost, OcclusionSyncCoordinator } from './browser-occlusion.ts';
 import {
   BROWSER_CONTENT_LABEL,
   BrowserBridgeError,
+  CONTEXT_MENU_LEARNING_ACTION_EVENT,
   DEFAULT_ACTION_TIMEOUT_MS,
   DEFAULT_FILE_ACTION_TIMEOUT_MS,
   DEFAULT_SNAPSHOT_TIMEOUT_MS,
   MAIN_WINDOW_LABEL,
-  MACOS_DESKTOP_SAFARI_USER_AGENT,
   SURFACE_HOST_DETACHED,
   SURFACE_HOST_EMBEDDED,
   SURFACE_HOST_HEADLESS,
   SURFACE_HOST_UNSUPPORTED,
+  TAB_OPENED_EVENT,
   buildCallScript,
+  buildEarlyOcclusionCss,
+  buildLearningContextMenuPayload,
+  buildNativeChromeUserAgent,
   buildOcclusionScript,
   buildSetInputFilesScript,
   buildTypeScript,
+  classifyWindowOpenMode,
   durationDebug,
+  isBrowserPermissionAllowed,
   messageOf,
   parseBridgeEnvelope,
   sanitizeDownloadFilename,
@@ -60,6 +73,10 @@ import {
   type BrowserDownloadPolicy,
   type BrowserExtractOptions,
   type BrowserHoverOptions,
+  type BrowserLearningAction,
+  type BrowserLearningActionPayload,
+  type BrowserModalPlaceholderOptions,
+  type BrowserModalPlaceholderResult,
   type BrowserNetworkEntry,
   type BrowserPressKeyOptions,
   type BrowserRemoteInputOptions,
@@ -73,6 +90,7 @@ import {
   type BrowserWaitOptions,
   type LogicalRect,
   type PhysicalRect,
+  type WindowOpenMode,
 } from './browser-protocol.ts';
 import type { ShellPlatform } from './tauri-config.ts';
 
@@ -86,18 +104,22 @@ export const DOWNLOAD_FINISHED_EVENT = 'dstu-browser://download-finished';
 export {
   BROWSER_CONTENT_LABEL,
   BRIDGE_GLOBAL,
+  CONTEXT_MENU_LEARNING_ACTION_EVENT,
   DEFAULT_ACTION_TIMEOUT_MS,
   DEFAULT_EVAL_TIMEOUT_MS,
   DEFAULT_FILE_ACTION_TIMEOUT_MS,
   DEFAULT_READY_TIMEOUT_MS,
   DEFAULT_SNAPSHOT_TIMEOUT_MS,
   MAIN_WINDOW_LABEL,
-  MACOS_DESKTOP_SAFARI_USER_AGENT,
   SURFACE_HOST_DETACHED,
   SURFACE_HOST_EMBEDDED,
   SURFACE_HOST_HEADLESS,
   SURFACE_HOST_UNSUPPORTED,
+  TAB_OPENED_EVENT,
+  buildNativeChromeUserAgent,
+  classifyWindowOpenMode,
   handleBrowserShellRequest,
+  isBrowserPermissionAllowed,
 } from './browser-protocol.ts';
 export type {
   BrowserClickOptions,
@@ -107,6 +129,10 @@ export type {
   BrowserDownloadPolicy,
   BrowserExtractOptions,
   BrowserHoverOptions,
+  BrowserLearningAction,
+  BrowserLearningActionPayload,
+  BrowserModalPlaceholderOptions,
+  BrowserModalPlaceholderResult,
   BrowserNetworkEntry,
   BrowserPressKeyOptions,
   BrowserRemoteInputOptions,
@@ -119,6 +145,7 @@ export type {
   BrowserWaitOptions,
   LogicalRect,
   PhysicalRect,
+  WindowOpenMode,
 } from './browser-protocol.ts';
 
 export interface BrowserSurfaceOptions {
@@ -150,8 +177,20 @@ interface TabState {
   readonly window: BrowserWindow | null;
   readonly webContents: WebContents;
   readonly cdp: BrowserCdpSession;
+  readonly hasOpener?: boolean;
+  readonly openerTabId?: string | null;
+  occlusionCssKey?: string | null;
   url: string;
   title: string;
+}
+
+function isHttpOrHttpsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.hostname !== '';
+  } catch {
+    return false;
+  }
 }
 
 function windowScale(window: BrowserWindow): number {
@@ -254,10 +293,13 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   private lastPhysicalBounds: PhysicalRect | null = null;
   private contentVisible = false;
   private inputHost: MacInputOcclusionHost | null = null;
+  private readonly occlusionSync = new OcclusionSyncCoordinator();
   private resizeListener: (() => void) | null = null;
   private visualLogical: LogicalRect[] = [];
   private inputLogical: LogicalRect[] = [];
+  private modalPlaceholderActive = false;
   private readonly downloadSessions = new WeakSet<Session>();
+  private readonly permissionSessions = new WeakSet<Session>();
   private activeEphemeralPartition: string | null = null;
   private activeEphemeralSession: Session | null = null;
   private downloadPolicy: BrowserDownloadPolicy = { agentOwned: false, artifactDir: null };
@@ -421,6 +463,228 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     });
   }
 
+  private eventWindowLabel(): string {
+    return this.platformHostMode() === SURFACE_HOST_DETACHED ? BROWSER_CONTENT_LABEL : MAIN_WINDOW_LABEL;
+  }
+
+  private applyNativeChromeUserAgent(contents: WebContents): void {
+    if (contents.isDestroyed()) return;
+    const rawUa = typeof contents.getUserAgent === 'function' ? contents.getUserAgent() : '';
+    const nativeUa = buildNativeChromeUserAgent(this.options.platform, process.versions?.chrome, rawUa);
+    contents.setUserAgent(nativeUa);
+  }
+
+  private installSessionPermissionGuard(browserSession: Session): void {
+    if (this.permissionSessions.has(browserSession)) return;
+    this.permissionSessions.add(browserSession);
+    browserSession.setPermissionRequestHandler((_contents, permission, callback, details) => {
+      const allowed = isBrowserPermissionAllowed(permission, this.options.agentGuard.enabled);
+      if (!allowed) {
+        this.options.log(
+          `[browser] denied permission request ${permission} (agent=${String(this.options.agentGuard.enabled)}) from ${details.requestingUrl ?? ''}`,
+        );
+      }
+      callback(allowed);
+    });
+    browserSession.setPermissionCheckHandler((_contents, permission) =>
+      isBrowserPermissionAllowed(permission, this.options.agentGuard.enabled),
+    );
+  }
+
+  private emitNavigationBlocked(url: string, reason: string): void {
+    this.options.emitNativeEvent?.(this.eventWindowLabel(), 'dstu-browser://navigation-blocked', {
+      url,
+      reason,
+    });
+  }
+
+  private openManagedTabWithPrecheck(url: string): void {
+    if (!isHttpOrHttpsUrl(url)) {
+      this.options.log(`[browser] refused window.open tab for non-http(s) url ${url}`);
+      return;
+    }
+    const syncVerdict = this.options.agentGuard.precheck(url);
+    if ('block' in syncVerdict) {
+      this.options.log(`[browser] refused window.open tab for ${url}: ${syncVerdict.block}`);
+      this.emitNavigationBlocked(url, syncVerdict.block);
+      return;
+    }
+    const launch = async (): Promise<void> => {
+      if ('resolve' in syncVerdict) {
+        const dnsBlock = await this.options.agentGuard.check(url);
+        if (dnsBlock !== null) {
+          this.options.log(`[browser] refused window.open tab after DNS precheck for ${url}: ${dnsBlock}`);
+          this.emitNavigationBlocked(url, dnsBlock);
+          return;
+        }
+      }
+      const created = await this.newTab({ url, active: true });
+      this.options.emitNativeEvent?.(this.eventWindowLabel(), TAB_OPENED_EVENT, {
+        tabId: created.tabId,
+        url: created.url,
+        title: created.title,
+        active: created.active,
+        mode: 'managed_tab',
+        hasOpener: false,
+      });
+    };
+    void launch().catch((error: unknown) => {
+      this.options.log(`[browser] failed to open managed tab for ${url}: ${messageOf(error)}`);
+    });
+  }
+
+  private adoptOpenerPopupWindow(
+    childWindow: BrowserWindow,
+    browserSession: Session,
+    initialUrl: string,
+    openerTabId: string,
+  ): TabState {
+    const tabId = this.nextTabId();
+    const tab: TabState = {
+      id: tabId,
+      mode: 'detached',
+      view: null,
+      window: childWindow,
+      webContents: childWindow.webContents,
+      cdp: this.createCdpSession(childWindow.webContents),
+      hasOpener: true,
+      openerTabId,
+      url: initialUrl,
+      title: childWindow.getTitle() || '',
+    };
+
+    this.tabs.set(tab.id, tab);
+    this.activeTabId = tab.id;
+    this.options.agentGuard.attachContents(childWindow.webContents);
+    this.installContentsGuards(childWindow.webContents, browserSession, tab);
+    this.options.registerWebview(
+      childWindow.webContents,
+      BROWSER_CONTENT_LABEL,
+      this.eventWindowLabel(),
+      this.lastCreateOptions?.initializationScript ?? '',
+    );
+
+    childWindow.webContents.on('did-finish-load', () => {
+      if (!childWindow.webContents.isDestroyed()) {
+        tab.url = childWindow.webContents.getURL() || tab.url;
+        tab.title = childWindow.webContents.getTitle() || tab.title;
+      }
+    });
+    childWindow.webContents.once('destroyed', () => {
+      tab.cdp.detach();
+      this.tabs.delete(tab.id);
+      this.options.unregisterWebview(childWindow.webContents, 'window-closed');
+      if (this.activeTabId === tab.id) {
+        const opener = tab.openerTabId ? this.tabs.get(tab.openerTabId) : undefined;
+        const fallback = opener !== undefined && this.isTabAlive(opener)
+          ? opener
+          : [...this.tabs.values()].find((candidate) => this.isTabAlive(candidate));
+        this.activeTabId = fallback?.id ?? null;
+        if (fallback !== undefined) {
+          void this.syncActiveTabPresentation(fallback, true);
+        }
+      }
+    });
+
+    this.options.emitNativeEvent?.(this.eventWindowLabel(), TAB_OPENED_EVENT, {
+      tabId: tab.id,
+      url: tab.url,
+      title: tab.title,
+      active: true,
+      mode: 'preserve_opener',
+      hasOpener: true,
+    });
+    this.options.log(
+      `[browser] adopted preserve-opener popup window tab=${tab.id} opener=${openerTabId} url=${initialUrl}`,
+    );
+    return tab;
+  }
+
+  private installContentsGuards(contents: WebContents, browserSession: Session, tab: TabState): void {
+    this.applyNativeChromeUserAgent(contents);
+    if (typeof contents.setWebRTCIPHandlingPolicy === 'function') {
+      contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+    }
+    contents.on('will-prevent-unload', (event) => {
+      event.preventDefault();
+      this.options.log(
+        `[browser] bypassed beforeunload prompt for ${contents.isDestroyed() ? '(destroyed)' : contents.getURL()}`,
+      );
+    });
+    contents.on('context-menu', (_event, params) => {
+      const selectionText = typeof params.selectionText === 'string' ? params.selectionText.trim() : '';
+      if (selectionText === '') return;
+      const pageUrl = contents.isDestroyed() ? tab.url : (contents.getURL() || tab.url);
+      const pageTitle = contents.isDestroyed() ? tab.title : (contents.getTitle() || tab.title);
+      const emitLearningAction = (action: BrowserLearningAction) => {
+        const payload = buildLearningContextMenuPayload(action, selectionText, pageUrl, pageTitle);
+        this.options.emitNativeEvent?.(
+          this.eventWindowLabel(),
+          CONTEXT_MENU_LEARNING_ACTION_EVENT,
+          payload as unknown as Record<string, unknown>,
+        );
+      };
+      const menu = Menu.buildFromTemplate([
+        { label: '问 AI', click: () => emitLearningAction('ask_ai') },
+        { label: '记入学习笔记', click: () => emitLearningAction('save_to_note') },
+        { label: '制作闪卡', click: () => emitLearningAction('create_flashcard') },
+        { type: 'separator' },
+        { role: 'copy', label: '复制' },
+      ]);
+      const ownerWindow = tab.window ?? this.options.getMainWindow() ?? undefined;
+      menu.popup(ownerWindow ? { window: ownerWindow } : undefined);
+    });
+    contents.setWindowOpenHandler((details: HandlerDetails) => {
+      const mode = classifyWindowOpenMode({
+        url: details.url,
+        disposition: details.disposition,
+        frameName: details.frameName,
+        features: details.features,
+        postBody: details.postBody,
+      });
+      if (mode === 'preserve_opener') {
+        const trimmedUrl = details.url.trim();
+        const isBlankPopup = trimmedUrl === '' || trimmedUrl.toLowerCase() === 'about:blank';
+        if (!isBlankPopup) {
+          if (!isHttpOrHttpsUrl(trimmedUrl)) {
+            this.options.log(`[browser] blocked preserve-opener popup for non-http(s) url ${trimmedUrl}`);
+            return { action: 'deny' };
+          }
+          const syncVerdict = this.options.agentGuard.precheck(trimmedUrl);
+          if ('block' in syncVerdict) {
+            this.options.log(`[browser] blocked preserve-opener popup for ${trimmedUrl}: ${syncVerdict.block}`);
+            this.emitNavigationBlocked(trimmedUrl, syncVerdict.block);
+            return { action: 'deny' };
+          }
+        }
+        const parentWindow = this.options.getMainWindow();
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            ...(parentWindow !== null ? { parent: parentWindow } : {}),
+            show: !this.headless,
+            width: 520,
+            height: 680,
+            autoHideMenuBar: true,
+            webPreferences: {
+              session: browserSession,
+              preload: this.options.preloadPath,
+              sandbox: true,
+              contextIsolation: true,
+              nodeIntegration: false,
+              webSecurity: true,
+            },
+          },
+        };
+      }
+      this.openManagedTabWithPrecheck(details.url);
+      return { action: 'deny' };
+    });
+    contents.on('did-create-window', (childWindow, details) => {
+      this.adoptOpenerPopupWindow(childWindow, browserSession, details.url, tab.id);
+    });
+  }
+
   private prepareSession(profileDir: string, contextLabel: string, ephemeral = false): Session {
     try {
       let browserSession: Session;
@@ -434,6 +698,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
         browserSession = electronSession.fromPath(profileDir);
       }
       this.options.agentGuard.installSession(browserSession);
+      this.installSessionPermissionGuard(browserSession);
       this.installDownloadBridge(browserSession);
       return browserSession;
     } catch (error) {
@@ -515,9 +780,6 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
         view.setBounds({ x: 0, y: 0, width: 1, height: 1 });
       }
       view.setVisible(visible);
-      if (this.options.platform === 'darwin') {
-        view.webContents.setUserAgent(MACOS_DESKTOP_SAFARI_USER_AGENT);
-      }
     } catch (error) {
       this.disposeFailedEmbeddedView(view);
       throw new Error(`failed to initialize embedded browser-content webview visibility: ${messageOf(error)}`);
@@ -540,17 +802,31 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       window: null,
       webContents: view.webContents,
       cdp: this.createCdpSession(view.webContents),
+      occlusionCssKey: null,
       url: options.url,
       title: options.title,
     };
 
     this.options.agentGuard.attachContents(view.webContents);
+    this.installContentsGuards(view.webContents, browserSession, tab);
     this.options.registerWebview(
       view.webContents,
       BROWSER_CONTENT_LABEL,
       MAIN_WINDOW_LABEL,
       options.initializationScript,
     );
+    view.webContents.on('did-navigate', () => {
+      if (this.options.platform !== 'darwin' || this.activeTabId !== tab.id || this.visualLogical.length === 0) return;
+      void this.applyEarlyVisualOcclusion(tab).catch((error: unknown) => {
+        this.options.log(`[browser] failed to apply early commit occlusion: ${messageOf(error)}`);
+      });
+    });
+    view.webContents.on('dom-ready', () => {
+      if (this.options.platform !== 'darwin' || this.activeTabId !== tab.id || this.visualLogical.length === 0) return;
+      void this.applyEarlyVisualOcclusion(tab).catch((error: unknown) => {
+        this.options.log(`[browser] failed to apply dom-ready occlusion: ${messageOf(error)}`);
+      });
+    });
     view.webContents.on('did-finish-load', () => {
       if (!view.webContents.isDestroyed()) {
         tab.url = view.webContents.getURL() || tab.url;
@@ -570,9 +846,11 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       }
       if (this.tabs.size === 0) {
         this.cleanupOcclusionHost();
+        this.occlusionSync.invalidate();
         this.visualLogical = [];
         this.inputLogical = [];
         this.contentVisible = false;
+        this.modalPlaceholderActive = false;
       }
     });
     void view.webContents.loadURL(options.url).catch((error: unknown) => {
@@ -626,6 +904,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     };
 
     this.options.agentGuard.attachContents(window.webContents);
+    this.installContentsGuards(window.webContents, browserSession, tab);
     this.options.registerWebview(
       window.webContents,
       BROWSER_CONTENT_LABEL,
@@ -701,6 +980,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     };
 
     this.options.agentGuard.attachContents(window.webContents);
+    this.installContentsGuards(window.webContents, browserSession, tab);
     this.options.registerWebview(
       window.webContents,
       BROWSER_CONTENT_LABEL,
@@ -800,9 +1080,11 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     this.activeTabId = null;
     this.headless = false;
     this.contentVisible = false;
+    this.modalPlaceholderActive = false;
     this.activeEphemeralPartition = null;
     this.activeEphemeralSession = null;
     this.cleanupOcclusionHost();
+    this.occlusionSync.invalidate();
     this.visualLogical = [];
     this.inputLogical = [];
 
@@ -929,19 +1211,33 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     const tab = this.activeTab('browser-content webview not found');
     if (tab.view === null) throw new Error('browser-content webview not found');
     if (this.inputHost === null) throw new Error('browser input host was not installed');
-    const scale = this.inputHost.scaleFactor();
-    this.visualLogical = occlusions.map((rect) => toLogical(rect, scale));
-    this.inputLogical = inputOcclusions.map((rect) => toLogical(rect, scale));
-    this.inputHost.setInputOcclusions(this.inputLogical);
+    const host = this.inputHost;
+    const scale = host.scaleFactor();
+    const nextVisual = occlusions.map((rect) => toLogical(rect, scale));
+    const nextInput = inputOcclusions.map((rect) => toLogical(rect, scale));
+    this.visualLogical = nextVisual;
+    this.inputLogical = nextInput;
+    const hostRevision = host.beginSync();
     try {
-      await this.applyVisualOcclusions(tab);
+      await this.occlusionSync.sync(nextVisual, nextInput, {
+        applyVisual: async (visualRects) => {
+          await this.applyVisualOcclusions(tab, visualRects);
+        },
+        commitInput: (inputRects) => {
+          if (inputRects.length === 0) {
+            host.clearInputOcclusions();
+          } else {
+            host.commitInputOcclusions(hostRevision, inputRects);
+          }
+        },
+      });
     } catch (error) {
       throw new Error(`failed to set browser-content occlusion mask: ${messageOf(error)}`);
     }
   }
 
-  private async applyVisualOcclusions(tab: TabState): Promise<void> {
-    if (tab.view === null) throw new Error('browser-content webview not found');
+  private async applyEarlyVisualOcclusion(tab: TabState): Promise<void> {
+    if (tab.view === null || tab.view.webContents.isDestroyed()) return;
     const contents = tab.view.webContents;
     const zoom = contents.getZoomFactor() > 0 ? contents.getZoomFactor() : 1;
     const bounds = tab.view.getBounds();
@@ -951,6 +1247,46 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       width: rect.width / zoom,
       height: rect.height / zoom,
     }));
+    const css = buildEarlyOcclusionCss(bounds.width / zoom, bounds.height / zoom, rects);
+    if (css === '') return;
+    tab.view.setBackgroundColor('#00000000');
+    const previousKey = tab.occlusionCssKey ?? null;
+    if (typeof contents.insertCSS === 'function') {
+      tab.occlusionCssKey = await contents.insertCSS(css);
+      if (previousKey !== null && typeof contents.removeInsertedCSS === 'function') {
+        void contents.removeInsertedCSS(previousKey).catch(() => undefined);
+      }
+    }
+  }
+
+  private async clearEarlyVisualOcclusion(tab: TabState): Promise<void> {
+    if (tab.view === null || tab.view.webContents.isDestroyed()) return;
+    const key = tab.occlusionCssKey ?? null;
+    if (key === null) return;
+    tab.occlusionCssKey = null;
+    if (typeof tab.view.webContents.removeInsertedCSS === 'function') {
+      await tab.view.webContents.removeInsertedCSS(key).catch(() => undefined);
+    }
+  }
+
+  private async applyVisualOcclusions(
+    tab: TabState,
+    visualRects: readonly LogicalRect[] = this.visualLogical,
+  ): Promise<void> {
+    if (tab.view === null) throw new Error('browser-content webview not found');
+    const contents = tab.view.webContents;
+    const zoom = contents.getZoomFactor() > 0 ? contents.getZoomFactor() : 1;
+    const bounds = tab.view.getBounds();
+    const rects = visualRects.map((rect) => ({
+      x: (rect.x - bounds.x) / zoom,
+      y: (rect.y - bounds.y) / zoom,
+      width: rect.width / zoom,
+      height: rect.height / zoom,
+    }));
+    if (visualRects.length > 0) {
+      // 在注入透明背景与 clip-path 前先切透明底，消除 1 帧白闪。
+      tab.view.setBackgroundColor('#00000000');
+    }
     const script = buildOcclusionScript(rects, bounds.width / zoom, bounds.height / zoom);
     const result: unknown = await contents.executeJavaScript(script);
     if (typeof result !== 'object' || result === null || (result as { ok?: unknown }).ok !== true) {
@@ -959,11 +1295,64 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
         : 'unknown occlusion script failure';
       throw new Error(detail);
     }
-    tab.view.setBackgroundColor(this.visualLogical.length > 0 ? '#00000000' : '#ffffff');
+    await this.clearEarlyVisualOcclusion(tab);
+    if (visualRects.length === 0) {
+      tab.view.setBackgroundColor('#ffffff');
+    }
+  }
+
+  /**
+   * Windows 平台模态弹窗专用静帧占位钩子：
+   * 仅允许 `modalOnly: true` 的模态弹窗调用，严禁用于轻量菜单（AppMenu/Tooltip）以避免闪黑。
+   */
+  async setModalPlaceholder(options: BrowserModalPlaceholderOptions): Promise<BrowserModalPlaceholderResult> {
+    if (options.modalOnly !== true) {
+      return {
+        active: false,
+        applied: false,
+        reason: 'modalOnly required: static placeholder is restricted to modal dialogs',
+      };
+    }
+    if (this.options.platform !== 'win32' || this.headless || !this.hasContentWindow()) {
+      return {
+        active: false,
+        applied: false,
+        reason: 'not applicable on this platform or mode',
+      };
+    }
+    const tab = this.activeTab('browser-content webview not found');
+    if (tab.view === null || tab.view.webContents.isDestroyed()) {
+      return {
+        active: false,
+        applied: false,
+        reason: 'browser-content webview not found',
+      };
+    }
+    if (!options.active) {
+      this.modalPlaceholderActive = false;
+      tab.view.setVisible(this.contentVisible);
+      return { active: false, applied: true };
+    }
+    const image = await tab.view.webContents.capturePage();
+    this.modalPlaceholderActive = true;
+    tab.view.setVisible(false);
+    if (image.isEmpty()) {
+      return { active: true, applied: true, reason: 'captured empty frame while hiding view' };
+    }
+    const size = image.getSize();
+    return {
+      active: true,
+      applied: true,
+      mimeType: 'image/png',
+      dataBase64: image.toPNG().toString('base64'),
+      width: size.width,
+      height: size.height,
+    };
   }
 
   async setContentVisibility(visible: boolean, focus: boolean): Promise<void> {
     this.contentVisible = visible;
+    if (!visible) this.modalPlaceholderActive = false;
     if (this.headless) return;
     const tab = this.activeTab('browser-content webview not found');
     if (tab.window !== null) {
@@ -982,8 +1371,9 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     }
     if (tab.view === null) throw new Error('browser-content webview not found');
     try {
-      tab.view.setVisible(visible);
-      if (visible) {
+      const effectiveVisible = visible && !this.modalPlaceholderActive;
+      tab.view.setVisible(effectiveVisible);
+      if (effectiveVisible) {
         this.inputHost?.raise();
         if (focus) tab.view.webContents.focus();
       }
@@ -1149,6 +1539,48 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     return tab.cdp.remoteInput(options);
   }
 
+  async handleDialog(options: { accept: boolean; promptText?: string }): Promise<unknown> {
+    const tab = this.activeTab('webview not found: browser-content');
+    return tab.cdp.handleDialog(options.accept, options.promptText);
+  }
+
+  async highlightRef(ref: string): Promise<unknown> {
+    const tab = this.activeTab('webview not found: browser-content');
+    return tab.cdp.highlightRef(ref);
+  }
+
+  async hideHighlight(sessionId?: string): Promise<void> {
+    const tab = this.activeTab('webview not found: browser-content');
+    await tab.cdp.hideHighlight(sessionId);
+  }
+
+  async verifyRefSemantics(options: {
+    ref: string;
+    expectedRole: string;
+    expectedName: string;
+  }): Promise<unknown> {
+    const tab = this.activeTab('webview not found: browser-content');
+    return tab.cdp.verifyRefSemantics(options.ref, options.expectedRole, options.expectedName);
+  }
+
+  async hasNewModalDialog(prevDialogCount = 0): Promise<unknown> {
+    const tab = this.activeTab('webview not found: browser-content');
+    return tab.cdp.hasNewModalDialog(prevDialogCount);
+  }
+
+  async captureRegion(
+    rect: LogicalRect,
+    options?: { quality?: number; maxWidth?: number },
+  ): Promise<BrowserScreenshotResult> {
+    const tab = this.activeTab('webview not found: browser-content');
+    return tab.cdp.captureRegion(rect, options);
+  }
+
+  async getNodeForLocation(x: number, y: number): Promise<unknown> {
+    const tab = this.activeTab('webview not found: browser-content');
+    return tab.cdp.getNodeForLocation(x, y);
+  }
+
   async listTabs(): Promise<BrowserTabInfo[]> {
     const list: BrowserTabInfo[] = [];
     for (const tab of this.tabs.values()) {
@@ -1312,26 +1744,19 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
 
   /**
    * Controlled `window.open` / `target="_blank"` callback from `web-security.ts`.
-   * Opens a managed tab if the source belongs to this surface and passes `agentGuard` precheck.
+   * Runs domain/private-network precheck before opening a managed tab and notifies listeners.
    */
   handleWindowOpen(source: WebContents, url: string): boolean {
     const owned = [...this.tabs.values()].some((tab) => tab.webContents === source);
     if (!owned) return false;
+    if (!isHttpOrHttpsUrl(url)) return false;
     const verdict = this.options.agentGuard.precheck(url);
     if ('block' in verdict) {
       this.options.log(`[browser] refused window.open tab for ${url}: ${verdict.block}`);
-      const windowLabel = this.platformHostMode() === SURFACE_HOST_DETACHED
-        ? BROWSER_CONTENT_LABEL
-        : MAIN_WINDOW_LABEL;
-      this.options.emitNativeEvent?.(windowLabel, 'dstu-browser://navigation-blocked', {
-        url,
-        reason: verdict.block,
-      });
+      this.emitNavigationBlocked(url, verdict.block);
       return false;
     }
-    void this.newTab({ url, active: true }).catch((error: unknown) => {
-      this.options.log(`[browser] failed to open managed tab for ${url}: ${messageOf(error)}`);
-    });
+    this.openManagedTabWithPrecheck(url);
     return true;
   }
 
@@ -1385,6 +1810,22 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
 
   resolveAgentHost(host: string): Promise<AgentHostAnswer> {
     return this.options.agentGuard.resolveHost(host);
+  }
+
+  grantLocalAccess(origin: string, scope: LocalAccessScope): LocalAccessGrant {
+    const grant = this.options.agentGuard.grantLocalAccess(origin, scope);
+    this.options.log(`[browser] granted local access origin=${grant.origin} scope=${grant.scope}`);
+    return grant;
+  }
+
+  revokeLocalAccess(origin: string): boolean {
+    const revoked = this.options.agentGuard.revokeLocalAccess(origin);
+    this.options.log(`[browser] revoked local access origin=${origin} revoked=${String(revoked)}`);
+    return revoked;
+  }
+
+  listLocalAccessGrants(): LocalAccessGrant[] {
+    return this.options.agentGuard.listLocalAccessGrants();
   }
 
   private async callBridge(method: string, argsJson: string, timeoutMs: number): Promise<unknown> {

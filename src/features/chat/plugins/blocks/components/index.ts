@@ -17,3 +17,5 @@ export * from './ToolOutputView';
 export * from './ShellOutputView';
 export * from './ImagePreview';
 export * from './TemplateToolOutput';
+export * from './BrowserHandoffCard';
+export * from './BrowserStepMicroCard';

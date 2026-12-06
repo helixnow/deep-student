@@ -33,9 +33,157 @@ export const DEFAULT_EVAL_TIMEOUT_MS = 10_000;
 
 export const BRIDGE_GLOBAL = '__dsBrowserBridge';
 
-/** WKWebView 默认 UA 缺少 Safari 产品标记，部分桌面站点会降级到 HTTP。 */
-export const MACOS_DESKTOP_SAFARI_USER_AGENT =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
+export const CONTEXT_MENU_LEARNING_ACTION_EVENT = 'dstu-browser://context-menu-learning-action';
+export const TAB_OPENED_EVENT = 'dstu-browser://tab-opened';
+
+export type BrowserLearningAction = 'ask_ai' | 'save_to_note' | 'create_flashcard';
+
+export interface BrowserLearningActionPayload {
+  action: BrowserLearningAction;
+  selectionText: string;
+  pageUrl: string;
+  pageTitle: string;
+}
+
+export type WindowOpenMode = 'managed_tab' | 'preserve_opener';
+
+export interface WindowOpenClassifyInput {
+  url: string;
+  disposition?: string;
+  frameName?: string;
+  features?: string;
+  postBody?: unknown;
+}
+
+export interface BrowserModalPlaceholderOptions {
+  active: boolean;
+  modalOnly?: boolean;
+}
+
+export interface BrowserModalPlaceholderResult {
+  active: boolean;
+  applied: boolean;
+  dataBase64?: string;
+  mimeType?: 'image/png' | 'image/jpeg';
+  width?: number;
+  height?: number;
+  reason?: string;
+}
+
+const DEFAULT_CHROME_FALLBACK_VERSION = '136.0.0.0';
+
+/**
+ * 构造所有平台与模式统一的原生 Chrome UA（自动同步当前 Electron 内置 Chromium 版本号），
+ * 剔除 `Electron/` 与应用名标记，避免伪装 Safari 导致的 UA 与 Sec-CH-UA / TLS 指纹撕裂。
+ */
+export function buildNativeChromeUserAgent(
+  platform: string,
+  chromeVersion?: string,
+  fallbackUserAgent?: string,
+): string {
+  let resolvedVersion = typeof chromeVersion === 'string' && chromeVersion.trim() !== '' ? chromeVersion.trim() : '';
+  if (resolvedVersion === '' && typeof fallbackUserAgent === 'string') {
+    const match = /\bChrome\/([0-9]+(?:\.[0-9]+)*)/.exec(fallbackUserAgent);
+    if (match?.[1]) resolvedVersion = match[1];
+  }
+  if (resolvedVersion === '' && typeof process !== 'undefined' && typeof process.versions?.chrome === 'string' && process.versions.chrome !== '') {
+    resolvedVersion = process.versions.chrome;
+  }
+  if (resolvedVersion === '') {
+    resolvedVersion = DEFAULT_CHROME_FALLBACK_VERSION;
+  }
+
+  const platformToken =
+    platform === 'darwin'
+      ? 'Macintosh; Intel Mac OS X 10_15_7'
+      : platform === 'win32'
+        ? 'Windows NT 10.0; Win64; x64'
+        : 'X11; Linux x86_64';
+
+  return `Mozilla/5.0 (${platformToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${resolvedVersion} Safari/537.36`;
+}
+
+const OAUTH_HOST_RE =
+  /(?:^|\.)(accounts\.google\.com|login\.microsoftonline\.com|login\.live\.com|appleid\.apple\.com|id\.apple\.com|auth0\.com|okta\.com|onelogin\.com)$/i;
+const OAUTH_PATH_RE =
+  /(?:^|\/)(oauth2?|authorize|sso|saml|openid|cas\/login|auth\/login|login\/oauth|signin)(?:\/|$|\?)/i;
+const OAUTH_QUERY_KEYS = ['redirect_uri', 'client_id', 'response_type', 'code_challenge', 'samlrequest', 'state'];
+const STANDARD_FRAME_TARGETS = new Set(['', '_blank', '_self', '_top', '_parent']);
+
+/**
+ * 双模式 `window.open` / `target="_blank"` 分类：
+ * - `preserve_opener`：OAuth/SSO 登录弹窗、POST 表单新窗、带窗口特性或具名目标、`about:blank` 空白脚本弹窗，
+ *   需保留 `window.opener` 回调能力；
+ * - `managed_tab`：普通 `_blank` 链接，先做域名/私网预检再在同会话新开受管 Tab。
+ */
+export function classifyWindowOpenMode(input: WindowOpenClassifyInput): WindowOpenMode {
+  if (input.postBody !== undefined && input.postBody !== null) {
+    return 'preserve_opener';
+  }
+  const trimmedUrl = (input.url ?? '').trim();
+  if (trimmedUrl === '' || trimmedUrl.toLowerCase() === 'about:blank') {
+    return 'preserve_opener';
+  }
+  if (typeof input.features === 'string' && input.features.trim() !== '') {
+    return 'preserve_opener';
+  }
+  const frameName = (input.frameName ?? '').trim().toLowerCase();
+  if (!STANDARD_FRAME_TARGETS.has(frameName)) {
+    return 'preserve_opener';
+  }
+  try {
+    const parsed = new URL(trimmedUrl);
+    if (OAUTH_HOST_RE.test(parsed.hostname) || OAUTH_PATH_RE.test(parsed.pathname)) {
+      return 'preserve_opener';
+    }
+    let matchedQuerySignals = 0;
+    for (const key of OAUTH_QUERY_KEYS) {
+      if (parsed.searchParams.has(key)) matchedQuerySignals += 1;
+    }
+    if (matchedQuerySignals >= 2 || parsed.searchParams.has('redirect_uri')) {
+      return 'preserve_opener';
+    }
+  } catch {
+    return 'managed_tab';
+  }
+  return 'managed_tab';
+}
+
+const AGENT_HARD_DENIED_PERMISSIONS: ReadonlySet<string> = new Set([
+  'media',
+  'display-capture',
+  'local-fonts',
+]);
+const BROWSER_ALLOWED_PERMISSIONS: ReadonlySet<string> = new Set([
+  'fullscreen',
+  'clipboard-sanitized-write',
+]);
+
+/**
+ * 内置浏览器权限判定：Agent 操控态硬拒 `media`/`display-capture`/`local-fonts`，
+ * 仅放行 `fullscreen` 与 `clipboard-sanitized-write`。
+ */
+export function isBrowserPermissionAllowed(permission: string, agentControlled: boolean): boolean {
+  if (agentControlled && AGENT_HARD_DENIED_PERMISSIONS.has(permission)) {
+    return false;
+  }
+  return BROWSER_ALLOWED_PERMISSIONS.has(permission);
+}
+
+/** 构造原生右键学习菜单事件载荷（剥离首尾空白并限制过长选区）。 */
+export function buildLearningContextMenuPayload(
+  action: BrowserLearningAction,
+  selectionText: string,
+  pageUrl: string,
+  pageTitle: string,
+): BrowserLearningActionPayload {
+  return {
+    action,
+    selectionText: selectionText.trim().slice(0, 8_000),
+    pageUrl: pageUrl.trim(),
+    pageTitle: pageTitle.trim().slice(0, 300),
+  };
+}
 
 export interface PhysicalRect {
   x: number;
@@ -120,6 +268,7 @@ export interface BrowserDownloadPolicy {
 export interface BrowserExtractOptions {
   maxChars?: number;
   startIndex?: number;
+  mode?: 'article' | 'table' | 'list' | 'formula' | 'metadata';
 }
 
 export interface BrowserSnapshotOptions {
@@ -232,6 +381,20 @@ export interface BrowserSurfaceLike {
   promoteToInteractive?(): Promise<{ promoted: boolean; headless: boolean }>;
   remoteInput?(options: BrowserRemoteInputOptions): Promise<unknown>;
   setDownloadPolicy?(policy: BrowserDownloadPolicy): void;
+  /** Windows 模态弹窗专用静帧占位钩子（仅限 `modalOnly: true`，不用于轻量菜单）。 */
+  setModalPlaceholder?(options: BrowserModalPlaceholderOptions): Promise<BrowserModalPlaceholderResult>;
+  /** W2 CDP 能力转发：JS 对话框处置、Overlay 目标高亮、语义校验、模态框检测、区域截图与坐标反查。 */
+  handleDialog?(options: { accept: boolean; promptText?: string }): Promise<unknown>;
+  highlightRef?(ref: string): Promise<unknown>;
+  hideHighlight?(sessionId?: string): Promise<void>;
+  verifyRefSemantics?(options: { ref: string; expectedRole: string; expectedName: string }): Promise<unknown>;
+  hasNewModalDialog?(prevDialogCount?: number): Promise<unknown>;
+  captureRegion?(rect: LogicalRect, options?: { quality?: number; maxWidth?: number }): Promise<BrowserScreenshotResult>;
+  getNodeForLocation?(x: number, y: number): Promise<unknown>;
+  /** W3 私网防护能力转发：端口级 Loopback / 精确内网 origin 授权管理。 */
+  grantLocalAccess?(origin: string, scope: 'loopback' | 'local'): unknown;
+  revokeLocalAccess?(origin: string): boolean;
+  listLocalAccessGrants?(): unknown[];
   /** browser 插件推送的 Agent 控制开关与 http 策略（形状非法时抛错）。 */
   setAgentNavigationPolicy(policy: unknown): void;
   /** 插件侧 preflight 的 DNS：与外壳导航拦截共用同一解析器、超时与 busy 语义。 */
@@ -443,6 +606,19 @@ export function buildEvenOddClipPath(
     data.push(`M${x} ${y} L${right} ${y} L${right} ${bottom} L${x} ${bottom} Z`);
   }
   return `path(evenodd, '${data.join(' ')}')`;
+}
+
+/**
+ * 供 `did-commit-navigation` 尽早注入的 CSS 遮挡规则（在 `document.body` 尚未就绪时即刻挖洞，消除首帧闪烁）。
+ */
+export function buildEarlyOcclusionCss(
+  width: number,
+  height: number,
+  rects: readonly LogicalRect[],
+): string {
+  if (rects.length === 0) return '';
+  const path = buildEvenOddClipPath(width, height, rects);
+  return `html { background: transparent !important; clip-path: ${path} !important; } body { background: transparent !important; }`;
 }
 
 /**
@@ -767,6 +943,17 @@ export async function handleBrowserShellRequest(
       if (typeof args.startIndex === 'number' && Number.isFinite(args.startIndex)) {
         extractOptions.startIndex = args.startIndex;
       }
+      if (
+        args.mode === 'article' ||
+        args.mode === 'table' ||
+        args.mode === 'list' ||
+        args.mode === 'formula' ||
+        args.mode === 'metadata'
+      ) {
+        extractOptions.mode = args.mode;
+      } else if (args.mode !== undefined) {
+        throw new Error('browser shell op argument mode must be article, table, list, formula, or metadata');
+      }
       return extractContent(extractOptions);
     }
     case 'browser.listTabs': {
@@ -842,6 +1029,84 @@ export async function handleBrowserShellRequest(
       }
       surface.setDownloadPolicy?.({ agentOwned: args.agentOwned, artifactDir });
       return null;
+    }
+    case 'browser.setModalPlaceholder': {
+      const setModalPlaceholder = requireCapability(surface.setModalPlaceholder, op).bind(surface);
+      if (typeof args.active !== 'boolean') {
+        throw new Error('browser shell op argument active must be a boolean');
+      }
+      const modalOptions: BrowserModalPlaceholderOptions = {
+        active: args.active,
+        ...(typeof args.modalOnly === 'boolean' ? { modalOnly: args.modalOnly } : {}),
+      };
+      return setModalPlaceholder(modalOptions);
+    }
+    case 'browser.handleDialog': {
+      const handleDialog = requireCapability(surface.handleDialog, op).bind(surface);
+      if (typeof args.accept !== 'boolean') {
+        throw new Error('browser shell op argument accept must be a boolean');
+      }
+      return handleDialog({
+        accept: args.accept,
+        ...(typeof args.promptText === 'string' ? { promptText: args.promptText } : {}),
+      });
+    }
+    case 'browser.highlightRef': {
+      const highlightRef = requireCapability(surface.highlightRef, op).bind(surface);
+      return highlightRef(requireString(args, 'ref'));
+    }
+    case 'browser.hideHighlight': {
+      const hideHighlight = requireCapability(surface.hideHighlight, op).bind(surface);
+      await hideHighlight(typeof args.sessionId === 'string' ? args.sessionId : undefined);
+      return null;
+    }
+    case 'browser.verifyRefSemantics': {
+      const verifyRefSemantics = requireCapability(surface.verifyRefSemantics, op).bind(surface);
+      return verifyRefSemantics({
+        ref: requireString(args, 'ref'),
+        expectedRole: requireString(args, 'expectedRole'),
+        expectedName: requireString(args, 'expectedName'),
+      });
+    }
+    case 'browser.hasNewModalDialog': {
+      const hasNewModalDialog = requireCapability(surface.hasNewModalDialog, op).bind(surface);
+      const prevDialogCount =
+        args.prevDialogCount === undefined ? 0 : requireFiniteNumber(args.prevDialogCount, 'prevDialogCount');
+      return hasNewModalDialog(prevDialogCount);
+    }
+    case 'browser.captureRegion': {
+      const captureRegion = requireCapability(surface.captureRegion, op).bind(surface);
+      const rectSource = args.rect !== undefined ? args.rect : args;
+      const rect = requireRect(rectSource, 'rect');
+      const regionOptions: { quality?: number; maxWidth?: number } = {};
+      if (typeof args.quality === 'number' && Number.isFinite(args.quality)) {
+        regionOptions.quality = args.quality;
+      }
+      if (typeof args.maxWidth === 'number' && Number.isFinite(args.maxWidth)) {
+        regionOptions.maxWidth = args.maxWidth;
+      }
+      return captureRegion(rect, regionOptions);
+    }
+    case 'browser.getNodeForLocation': {
+      const getNodeForLocation = requireCapability(surface.getNodeForLocation, op).bind(surface);
+      return getNodeForLocation(requireFiniteNumber(args.x, 'x'), requireFiniteNumber(args.y, 'y'));
+    }
+    case 'browser.grantLocalAccess': {
+      const grantLocalAccess = requireCapability(surface.grantLocalAccess, op).bind(surface);
+      const origin = requireString(args, 'origin');
+      const scope = requireString(args, 'scope');
+      if (scope !== 'loopback' && scope !== 'local') {
+        throw new Error('browser shell op argument scope must be loopback or local');
+      }
+      return grantLocalAccess(origin, scope);
+    }
+    case 'browser.revokeLocalAccess': {
+      const revokeLocalAccess = requireCapability(surface.revokeLocalAccess, op).bind(surface);
+      return revokeLocalAccess(requireString(args, 'origin'));
+    }
+    case 'browser.listLocalAccessGrants': {
+      const listLocalAccessGrants = requireCapability(surface.listLocalAccessGrants, op).bind(surface);
+      return listLocalAccessGrants();
     }
     case 'browser.setAgentNavigationPolicy':
       surface.setAgentNavigationPolicy(args);

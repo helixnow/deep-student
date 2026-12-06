@@ -240,8 +240,14 @@
 }
 
 .wb-browser-error-text {
+  flex: 1 1 auto;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.wb-browser-error-dismiss {
+  flex: 0 0 auto;
+  color: hsl(var(--destructive));
 }
 
 .wb-browser-page-frame {
@@ -418,7 +424,42 @@
   flex: 1 1 auto;
   min-width: 0;
   justify-content: flex-start;
+  gap: 5px;
   padding-inline: 6px;
+}
+
+.wb-browser-tab-favicon,
+.wb-browser-tab-favicon-fallback,
+.wb-browser-tab-shared {
+  flex: 0 0 auto;
+}
+
+.wb-browser-tab-favicon {
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  object-fit: contain;
+}
+
+.wb-browser-tab-spinner {
+  flex: 0 0 auto;
+  width: 11px;
+  height: 11px;
+  border: 1.5px solid hsl(var(--muted-foreground) / 30%);
+  border-top-color: hsl(var(--primary));
+  border-radius: 50%;
+  animation: wb-browser-spin 0.7s linear infinite;
+}
+
+.wb-browser-tab-shared {
+  color: hsl(var(--primary));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wb-browser-tab-spinner {
+    animation: none;
+    border-top-color: hsl(var(--muted-foreground) / 55%);
+  }
 }
 
 .wb-browser-tab-close,
@@ -493,6 +534,105 @@
 
 .wb-browser-share-active {
   color: hsl(var(--primary));
+}
+
+.wb-browser-share-pill {
+  gap: 5px;
+  max-width: 156px;
+  padding-inline: 8px;
+}
+
+.wb-browser-share-pill-text {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+@container wb-browser (max-width: 759px) {
+  .wb-browser-share-pill-text {
+    display: none;
+  }
+}
+
+.wb-browser-reconnect {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--wb-glass-border, hsl(var(--border) / 45%));
+  background: hsl(var(--destructive) / 10%);
+  color: hsl(var(--foreground));
+  font-size: 12px;
+}
+
+.wb-browser-reconnect-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: hsl(var(--destructive));
+}
+
+.wb-browser-reconnect-copy > svg {
+  flex: 0 0 auto;
+}
+
+/* ==== 冻结静帧画布 Point & Prompt 选区层 ==== */
+
+.wb-browser-picker-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: hsl(var(--background));
+}
+
+.wb-browser-picker-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.wb-browser-picker-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100% - 24px);
+  padding: 6px 10px;
+  border-radius: var(--wb-radius-sm, 8px);
+  border: 1px solid var(--wb-glass-border, hsl(var(--border) / 60%));
+  background: var(--wb-window-bg, hsl(var(--card)));
+  color: hsl(var(--foreground));
+  font-size: 12px;
+  box-shadow: var(--wb-glass-edge, none);
+}
+
+.wb-browser-picker-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-muted, hsl(var(--muted-foreground)));
+}
+
+.wb-browser-picker-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.wb-browser-picker-confirm {
+  color: hsl(var(--primary));
+  font-weight: 500;
 }
 
 .wb-browser-handback {

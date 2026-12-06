@@ -37,6 +37,7 @@ export const ALLOWED_CDP_DOMAINS: ReadonlySet<string> = new Set([
   'DOM',
   'DOMSnapshot',
   'Input',
+  'Overlay',
   'Page',
   'Target',
   'Runtime',
@@ -185,6 +186,7 @@ export interface BrowserCdpSessionOptions {
   log?: (message: string) => void;
   resizeImage?: CdpImageResizer;
   logCapacity?: number;
+  onDialog?: (dialog: CdpJavaScriptDialogInfo) => void;
 }
 
 export interface CdpAXValue {
@@ -262,6 +264,7 @@ export interface CdpSnapshotNode {
   ref: string;
   role: string;
   name: string;
+  hint?: string;
   box?: CdpRefBox;
   value?: string;
   password?: boolean;
@@ -302,6 +305,72 @@ export interface CdpKeySpec {
   windowsVirtualKeyCode: number;
   text?: string;
   modifiers: number;
+}
+
+export type CdpJavaScriptDialogType = 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+
+export interface CdpJavaScriptDialogInfo {
+  type: CdpJavaScriptDialogType;
+  message: string;
+  url: string;
+  defaultPrompt?: string;
+  hasBrowserHandler?: boolean;
+  openedAt: number;
+  autoHandled: boolean;
+  handled: boolean;
+  accepted?: boolean;
+  promptText?: string;
+}
+
+export interface CdpHandleDialogResult {
+  handled: boolean;
+  accept: boolean;
+  dialog: CdpJavaScriptDialogInfo | null;
+  retried: boolean;
+}
+
+export interface CdpRefSemanticsCheckResult {
+  ok: boolean;
+  ref: string;
+  expectedRole: string;
+  expectedName: string;
+  actualRole: string;
+  actualName: string;
+}
+
+export interface CdpModalDialogDetectionResult {
+  hasNewModal: boolean;
+  currentCount: number;
+  prevCount: number;
+  dialogs: Array<{ role: string; label: string }>;
+}
+
+export interface CdpCaptureRegionRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CdpLocationNodeResult {
+  found: boolean;
+  x: number;
+  y: number;
+  backendDOMNodeId?: number;
+  nodeId?: number;
+  frameId?: string;
+  tagName?: string;
+  role?: string;
+  name?: string;
+  text?: string;
+  box?: CdpRefBox;
+  matchedRef?: string;
+}
+
+export type CdpExtractMode = 'article' | 'table' | 'list' | 'formula' | 'metadata';
+
+export interface CdpExtractOptions extends BrowserExtractOptions {
+  mode?: CdpExtractMode;
 }
 
 export class RingBuffer<T> {
@@ -520,9 +589,35 @@ export function buildAxSnapshotTree(params: {
   const emittedNodes: CdpSnapshotNode[] = [];
   const emittedBackendIds = new Set<number>();
   const lines: string[] = [];
+  const interactiveRecords: Array<{
+    nodeIndex: number;
+    lineIndex: number;
+    role: string;
+    name: string;
+    contextLabel: string;
+  }> = [];
   let refCounter = 0;
   let charCount = 0;
   let truncated = false;
+
+  const CONTEXT_CONTAINER_ROLES: ReadonlySet<string> = new Set([
+    'row',
+    'table',
+    'region',
+    'dialog',
+    'alertdialog',
+    'form',
+    'listitem',
+    'navigation',
+    'main',
+    'section',
+    'article',
+    'group',
+    'columnheader',
+    'rowheader',
+    'cell',
+    'gridcell',
+  ]);
 
   const pushLine = (line: string): boolean => {
     const addition = lines.length === 0 ? line.length : line.length + 1;
@@ -555,6 +650,7 @@ export function buildAxSnapshotTree(params: {
     const offsetX = frame.offsetX ?? 0;
     const offsetY = frame.offsetY ?? 0;
     let frameHeaderPending = frameIdx > 0 && typeof frame.frameId === 'string' && frame.frameId !== '';
+    let lastHeadingLabel = '';
 
     const pushFrameLine = (line: string): boolean => {
       if (frameHeaderPending && frame.frameId) {
@@ -564,7 +660,7 @@ export function buildAxSnapshotTree(params: {
       return pushLine(line);
     };
 
-    const visit = (node: CdpAXNode, depth: number, inScope: boolean): void => {
+    const visit = (node: CdpAXNode, depth: number, inScope: boolean, contextLabel: string): void => {
       if (truncated || visited.has(node.nodeId)) return;
       visited.add(node.nodeId);
 
@@ -578,6 +674,15 @@ export function buildAxSnapshotTree(params: {
       const rawRole = axString(node.role) || 'generic';
       const role = rawRole === 'RootWebArea' || rawRole === 'WebArea' ? rawRole : rawRole;
       const metric = backendId !== undefined ? domMetrics.get(backendId) : undefined;
+      const rawNodeName = axString(node.name) || metric?.text || '';
+      if (role === 'heading' && rawNodeName !== '') {
+        lastHeadingLabel = rawNodeName.slice(0, 40);
+      }
+      const nextContextLabel =
+        CONTEXT_CONTAINER_ROLES.has(role) && rawNodeName !== ''
+          ? rawNodeName.slice(0, 40)
+          : contextLabel;
+
       const isClickableNonAria =
         !INTERACTIVE_ROLES.has(role) &&
         metric !== undefined &&
@@ -593,7 +698,7 @@ export function buildAxSnapshotTree(params: {
 
       let nextDepth = depth;
       if (shouldEmit) {
-        const name = axString(node.name) || metric?.text || '';
+        const name = rawNodeName;
         const isPassword =
           metric?.isPassword === true ||
           axProp(node, 'inputType') === 'password' ||
@@ -635,6 +740,7 @@ export function buildAxSnapshotTree(params: {
 
           const wantsRef = backendId !== undefined && (isInteractive || effectiveRole !== 'StaticText');
           let ref: string | undefined;
+          let emittedNodeIdx = -1;
           if (wantsRef && backendId !== undefined) {
             refCounter += 1;
             ref = `e${refCounter}`;
@@ -666,6 +772,7 @@ export function buildAxSnapshotTree(params: {
               ...(level !== undefined ? { level } : {}),
               ...(frame.frameId !== undefined ? { frameId: frame.frameId } : {}),
             };
+            emittedNodeIdx = emittedNodes.length;
             emittedNodes.push(snapshotNode);
           }
 
@@ -685,6 +792,15 @@ export function buildAxSnapshotTree(params: {
           if (disabled) bits.push('disabled');
 
           if (!pushFrameLine(`${indent}${bits.join(' ')}`)) return;
+          if (isInteractive && emittedNodeIdx >= 0) {
+            interactiveRecords.push({
+              nodeIndex: emittedNodeIdx,
+              lineIndex: lines.length - 1,
+              role: effectiveRole,
+              name: name.slice(0, 120),
+              contextLabel: contextLabel || lastHeadingLabel,
+            });
+          }
           nextDepth = depth + 1;
         }
       }
@@ -692,14 +808,14 @@ export function buildAxSnapshotTree(params: {
       if (Array.isArray(node.childIds)) {
         for (const childId of node.childIds) {
           const child = byId.get(childId);
-          if (child) visit(child, nextDepth, nowInScope);
+          if (child) visit(child, nextDepth, nowInScope, nextContextLabel);
           if (truncated) break;
         }
       }
     };
 
     for (const root of startNodes) {
-      visit(root, frameIdx > 0 ? 1 : 0, false);
+      visit(root, frameIdx > 0 ? 1 : 0, false, '');
       if (truncated) break;
     }
   }
@@ -721,6 +837,7 @@ export function buildAxSnapshotTree(params: {
         name,
         box: metric.box,
       });
+      const nodeIndex = emittedNodes.length;
       emittedNodes.push({
         ref,
         role,
@@ -729,6 +846,46 @@ export function buildAxSnapshotTree(params: {
       });
       const line = `[${ref}] ${role}${name !== '' ? ` "${escapeTreeName(name)}"` : ''}`;
       if (!pushLine(line)) break;
+      interactiveRecords.push({
+        nodeIndex,
+        lineIndex: lines.length - 1,
+        role,
+        name,
+        contextLabel: '',
+      });
+    }
+  }
+
+  // Disambiguate unnamed or duplicate-named interactive controls with lightweight context/ordinal hints
+  const groupTotals = new Map<string, number>();
+  for (const rec of interactiveRecords) {
+    const key = `${rec.role}\0${rec.name.toLowerCase()}`;
+    groupTotals.set(key, (groupTotals.get(key) ?? 0) + 1);
+  }
+  const groupSeen = new Map<string, number>();
+  for (const rec of interactiveRecords) {
+    const key = `${rec.role}\0${rec.name.toLowerCase()}`;
+    const total = groupTotals.get(key) ?? 0;
+    const isUnnamed = rec.name === '';
+    if (!isUnnamed && total <= 1) continue;
+    const ordinal = (groupSeen.get(key) ?? 0) + 1;
+    groupSeen.set(key, ordinal);
+    const ctx = rec.contextLabel.trim();
+    const hint = isUnnamed
+      ? ctx !== ''
+        ? `near "${escapeTreeName(ctx)}" #${ordinal}`
+        : `unnamed #${ordinal}`
+      : ctx !== ''
+        ? `in "${escapeTreeName(ctx)}" #${ordinal}`
+        : `#${ordinal}`;
+    const targetNode = emittedNodes[rec.nodeIndex];
+    if (targetNode) {
+      targetNode.hint = hint;
+    }
+    const suffix = ` (${hint})`;
+    if (charCount + suffix.length <= maxChars) {
+      lines[rec.lineIndex] = `${lines[rec.lineIndex] ?? ''}${suffix}`;
+      charCount += suffix.length;
     }
   }
 
@@ -740,6 +897,11 @@ export function buildAxSnapshotTree(params: {
   };
 }
 
+/** Strip leading `[eN] ` ref prefix after indentation so snapshot diff compares semantic anchors. */
+export function stripRefPrefix(line: string): string {
+  return line.replace(/^(\s*)\[e\d+\]\s+/, '$1');
+}
+
 export function diffSnapshotTrees(
   previousTree: string,
   currentTree: string,
@@ -747,10 +909,12 @@ export function diffSnapshotTrees(
 ): { tree: string; truncated: boolean; added: number; removed: number; unchanged: number } {
   const prevLines = previousTree === '' ? [] : previousTree.split('\n');
   const currLines = currentTree === '' ? [] : currentTree.split('\n');
+  const prevKeys = prevLines.map(stripRefPrefix);
+  const currKeys = currLines.map(stripRefPrefix);
 
   const diffOps: Array<{ kind: 'same' | 'add' | 'del'; line: string }> = [];
 
-  // Bounded LCS for line-level diff; fall back to multiset diff on very large trees
+  // Bounded LCS on semantic anchor keys (ref-stripped); fall back to multiset diff on very large trees
   if (prevLines.length * currLines.length <= 250_000) {
     const m = prevLines.length;
     const n = currLines.length;
@@ -759,7 +923,7 @@ export function diffSnapshotTrees(
       const row = dp[i]!;
       const nextRow = dp[i + 1]!;
       for (let j = n - 1; j >= 0; j -= 1) {
-        if (prevLines[i] === currLines[j]) {
+        if (prevKeys[i] === currKeys[j]) {
           row[j] = (nextRow[j + 1] ?? 0) + 1;
         } else {
           row[j] = Math.max(nextRow[j] ?? 0, row[j + 1] ?? 0);
@@ -769,7 +933,7 @@ export function diffSnapshotTrees(
     let i = 0;
     let j = 0;
     while (i < m && j < n) {
-      if (prevLines[i] === currLines[j]) {
+      if (prevKeys[i] === currKeys[j]) {
         diffOps.push({ kind: 'same', line: currLines[j]! });
         i += 1;
         j += 1;
@@ -791,24 +955,26 @@ export function diffSnapshotTrees(
     }
   } else {
     const prevCounts = new Map<string, number>();
-    for (const line of prevLines) prevCounts.set(line, (prevCounts.get(line) ?? 0) + 1);
+    for (const key of prevKeys) prevCounts.set(key, (prevCounts.get(key) ?? 0) + 1);
     const currCounts = new Map<string, number>();
-    for (const line of currLines) currCounts.set(line, (currCounts.get(line) ?? 0) + 1);
-    for (const line of prevLines) {
-      const rem = currCounts.get(line) ?? 0;
+    for (const key of currKeys) currCounts.set(key, (currCounts.get(key) ?? 0) + 1);
+    for (let idx = 0; idx < prevLines.length; idx += 1) {
+      const key = prevKeys[idx]!;
+      const rem = currCounts.get(key) ?? 0;
       if (rem > 0) {
-        currCounts.set(line, rem - 1);
-        diffOps.push({ kind: 'same', line });
+        currCounts.set(key, rem - 1);
+        diffOps.push({ kind: 'same', line: prevLines[idx]! });
       } else {
-        diffOps.push({ kind: 'del', line });
+        diffOps.push({ kind: 'del', line: prevLines[idx]! });
       }
     }
-    for (const line of currLines) {
-      const rem = prevCounts.get(line) ?? 0;
+    for (let idx = 0; idx < currLines.length; idx += 1) {
+      const key = currKeys[idx]!;
+      const rem = prevCounts.get(key) ?? 0;
       if (rem > 0) {
-        prevCounts.set(line, rem - 1);
+        prevCounts.set(key, rem - 1);
       } else {
-        diffOps.push({ kind: 'add', line });
+        diffOps.push({ kind: 'add', line: currLines[idx]! });
       }
     }
   }
@@ -1061,29 +1227,158 @@ export function buildSomRemoveScript(): string {
 })()`;
 }
 
-export function buildExtractContentScript(maxChars: number, startIndex = 0): string {
+export function buildExtractContentScript(
+  maxChars: number,
+  startIndex = 0,
+  mode: CdpExtractMode = 'article',
+): string {
   const safeMax = Math.max(256, Math.min(200_000, Math.round(maxChars)));
   const safeStart = Math.max(0, Math.round(Number.isFinite(startIndex) ? startIndex : 0));
+  const safeMode: CdpExtractMode =
+    mode === 'table' || mode === 'list' || mode === 'formula' || mode === 'metadata'
+      ? mode
+      : 'article';
   return `(function(maxChars, startIndex){
+  var mode = ${JSON.stringify(safeMode)};
   var SKIP_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, SVG: 1, IFRAME: 1, CANVAS: 1, TEMPLATE: 1, NAV: 1, ASIDE: 1, FOOTER: 1 };
   var SKIP_ROLES = { navigation: 1, banner: 1, contentinfo: 1, complementary: 1 };
+  function isHiddenByStyle(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden === true) return true;
+    if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') return true;
+    var display = '';
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      try {
+        var style = window.getComputedStyle(el);
+        if (style) {
+          display = String(style.display || '').toLowerCase();
+          var visibility = String(style.visibility || '').toLowerCase();
+          var opacity = parseFloat(style.opacity);
+          var fontSize = parseFloat(style.fontSize);
+          if (display === 'none' || visibility === 'hidden' || visibility === 'collapse') return true;
+          if (!Number.isNaN(opacity) && opacity <= 0.01) return true;
+          if (!Number.isNaN(fontSize) && fontSize <= 0) return true;
+        }
+      } catch (_e) {}
+    }
+    if (display !== 'contents' && typeof el.getBoundingClientRect === 'function') {
+      try {
+        var rect = el.getBoundingClientRect();
+        if (rect && (rect.width < 1 || rect.height < 1)) return true;
+      } catch (_e) {}
+    }
+    return false;
+  }
   function isSkipped(el) {
     if (!el || el.nodeType !== 1) return false;
     if (SKIP_TAGS[el.tagName]) return true;
-    if (el.getAttribute('aria-hidden') === 'true') return true;
-    if (el.hasAttribute('data-ds-som-overlay') || el.hasAttribute('data-ds-browser-occlusion-layer')) return true;
-    var role = (el.getAttribute('role') || '').toLowerCase();
+    if (isHiddenByStyle(el)) return true;
+    if (typeof el.hasAttribute === 'function' && (el.hasAttribute('data-ds-som-overlay') || el.hasAttribute('data-ds-browser-occlusion-layer'))) return true;
+    var role = typeof el.getAttribute === 'function' ? (el.getAttribute('role') || '').toLowerCase() : '';
     if (SKIP_ROLES[role]) return true;
     var cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
     if (cls && /(^|\\s)(ad|ads|advert|advertisement|cookie-banner|cookie-consent)(\\s|$)/.test(cls)) return true;
     return false;
   }
+  function clampMeta(val) {
+    return String(val || '').replace(/\\s+/g, ' ').trim().slice(0, 200);
+  }
+  function extractMetadata() {
+    var getMetaAll = function(selectors) {
+      var vals = [];
+      if (typeof document.querySelectorAll !== 'function') return vals;
+      for (var i = 0; i < selectors.length; i += 1) {
+        var nodes = document.querySelectorAll(selectors[i]);
+        for (var j = 0; j < nodes.length; j += 1) {
+          var c = nodes[j] && typeof nodes[j].getAttribute === 'function' ? nodes[j].getAttribute('content') : '';
+          var trimmed = clampMeta(c);
+          if (trimmed && vals.indexOf(trimmed) === -1) vals.push(trimmed);
+        }
+      }
+      return vals;
+    };
+    var title = getMetaAll(['meta[name="citation_title"]', 'meta[name="dc.title" i]', 'meta[property="og:title"]'])[0] || clampMeta(document.title || '');
+    var authorsList = getMetaAll(['meta[name="citation_author"]', 'meta[name="dc.creator" i]', 'meta[name="author"]']);
+    var doi = getMetaAll(['meta[name="citation_doi"]', 'meta[name="dc.identifier" i]', 'meta[name="prism.doi"]'])[0] || '';
+    var dateRaw = getMetaAll(['meta[name="citation_publication_date"]', 'meta[name="citation_date"]', 'meta[name="citation_year"]', 'meta[name="dc.date" i]'])[0] || '';
+    var yearMatch = /\\b(19|20)\\d{2}\\b/.exec(dateRaw);
+    var year = yearMatch ? yearMatch[0] : clampMeta(dateRaw);
+    var venue = getMetaAll(['meta[name="citation_journal_title"]', 'meta[name="citation_conference_title"]', 'meta[name="citation_inbook_title"]', 'meta[name="dc.publisher" i]', 'meta[property="og:site_name"]'])[0] || '';
+    if ((!title || authorsList.length === 0 || !doi || !year || !venue) && typeof document.querySelectorAll === 'function') {
+      var ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
+      for (var k = 0; k < ldScripts.length; k += 1) {
+        try {
+          var parsed = JSON.parse(ldScripts[k].textContent || '');
+          var items = Array.isArray(parsed) ? parsed : [parsed];
+          for (var m = 0; m < items.length; m += 1) {
+            var item = items[m];
+            if (!item || typeof item !== 'object') continue;
+            if (!title && typeof item.headline === 'string') title = clampMeta(item.headline);
+            if (!title && typeof item.name === 'string') title = clampMeta(item.name);
+            if (authorsList.length === 0 && item.author) {
+              var rawAuthors = Array.isArray(item.author) ? item.author : [item.author];
+              for (var a = 0; a < rawAuthors.length; a += 1) {
+                var an = typeof rawAuthors[a] === 'string' ? rawAuthors[a] : rawAuthors[a] && rawAuthors[a].name;
+                var ac = clampMeta(an);
+                if (ac && authorsList.indexOf(ac) === -1) authorsList.push(ac);
+              }
+            }
+            if (!doi && typeof item.identifier === 'string' && /10\\.\\d{4,9}\\//.test(item.identifier)) {
+              doi = clampMeta(item.identifier);
+            }
+            if (!year && typeof item.datePublished === 'string') {
+              var ym = /\\b(19|20)\\d{2}\\b/.exec(item.datePublished);
+              year = ym ? ym[0] : clampMeta(item.datePublished);
+            }
+            if (!venue && item.isPartOf && typeof item.isPartOf.name === 'string') {
+              venue = clampMeta(item.isPartOf.name);
+            }
+          }
+        } catch (_e) {}
+      }
+    }
+    var metadata = {
+      title: clampMeta(title),
+      authors: clampMeta(authorsList.join(', ')),
+      doi: clampMeta(doi),
+      year: clampMeta(year),
+      venue: clampMeta(venue),
+    };
+    var mdLines = [];
+    if (metadata.title) mdLines.push('title: ' + metadata.title);
+    if (metadata.authors) mdLines.push('authors: ' + metadata.authors);
+    if (metadata.doi) mdLines.push('doi: ' + metadata.doi);
+    if (metadata.year) mdLines.push('year: ' + metadata.year);
+    if (metadata.venue) mdLines.push('venue: ' + metadata.venue);
+    var fullMd = mdLines.join('\\n');
+    var chars = Array.from(fullMd);
+    var totalChars = chars.length;
+    var sliceArr = startIndex >= totalChars ? [] : chars.slice(startIndex, startIndex + maxChars);
+    var markdown = sliceArr.join('');
+    return {
+      url: location.href,
+      title: document.title || '',
+      mode: 'metadata',
+      metadata: metadata,
+      markdown: markdown,
+      totalChars: totalChars,
+      textLength: totalChars,
+      truncated: startIndex + sliceArr.length < totalChars,
+      excerpt: markdown.replace(/\\s+/g, ' ').slice(0, 300),
+    };
+  }
+  if (mode === 'metadata') return extractMetadata();
   function mathTex(el) {
-    var ann = el.querySelector('annotation[encoding="application/x-tex"], annotation[encoding*="tex"]');
+    var ann = typeof el.querySelector === 'function' ? el.querySelector('annotation[encoding="application/x-tex"], annotation[encoding*="tex"]') : null;
     if (ann && ann.textContent) return ann.textContent.trim();
-    var dataTex = el.getAttribute('data-tex') || el.getAttribute('aria-label');
+    var dataTex = typeof el.getAttribute === 'function' ? (el.getAttribute('data-tex') || el.getAttribute('aria-label')) : '';
     if (dataTex) return dataTex.trim();
     return (el.textContent || '').replace(/\\s+/g, ' ').trim();
+  }
+  function isMathNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    var tag = node.tagName;
+    return tag === 'MATH' || tag === 'MJX-CONTAINER' || Boolean(node.classList && (node.classList.contains('katex') || node.classList.contains('katex-display')));
   }
   function inlineText(node) {
     if (!node) return '';
@@ -1091,7 +1386,7 @@ export function buildExtractContentScript(maxChars: number, startIndex = 0): str
     if (node.nodeType !== 1) return '';
     if (isSkipped(node)) return '';
     var tag = node.tagName;
-    if (tag === 'MATH' || (node.classList && node.classList.contains('katex')) || tag === 'MJX-CONTAINER') {
+    if (isMathNode(node)) {
       var tex = mathTex(node);
       return tex ? '$' + tex + '$' : '';
     }
@@ -1101,15 +1396,15 @@ export function buildExtractContentScript(maxChars: number, startIndex = 0): str
       return codeText ? '\`' + codeText.replace(/\`/g, '\\\\\`') + '\`' : '';
     }
     if (tag === 'A') {
-      var href = node.getAttribute('href') || '';
+      var href = typeof node.getAttribute === 'function' ? (node.getAttribute('href') || '') : '';
       var label = collectInline(node).trim();
       if (!label) return '';
       if (!href || href.startsWith('javascript:')) return label;
       return '[' + label + '](' + href + ')';
     }
     if (tag === 'IMG') {
-      var alt = (node.getAttribute('alt') || '').trim();
-      var src = node.getAttribute('src') || '';
+      var alt = typeof node.getAttribute === 'function' ? (node.getAttribute('alt') || '').trim() : '';
+      var src = typeof node.getAttribute === 'function' ? (node.getAttribute('src') || '') : '';
       return alt ? '![' + alt + '](' + src + ')' : '';
     }
     return collectInline(node);
@@ -1124,70 +1419,85 @@ export function buildExtractContentScript(maxChars: number, startIndex = 0): str
     if (rows.length === 0) return '';
     var lines = [];
     for (var i = 0; i < rows.length; i += 1) {
-      var cells = Array.from(rows[i].children).filter(function(c){ return c.tagName === 'TH' || c.tagName === 'TD'; });
+      if (isSkipped(rows[i])) continue;
+      var cells = Array.from(rows[i].children).filter(function(c){ return (c.tagName === 'TH' || c.tagName === 'TD') && !isSkipped(c); });
       if (cells.length === 0) continue;
       var texts = cells.map(function(cell){ return collectInline(cell).trim().replace(/\\|/g, '\\\\|'); });
       lines.push('| ' + texts.join(' | ') + ' |');
-      if (i === 0) {
+      if (lines.length === 1) {
         lines.push('| ' + texts.map(function(){ return '---'; }).join(' | ') + ' |');
       }
     }
     return lines.join('\\n');
   }
+  function renderList(node, listDepth) {
+    var items = Array.from(node.children || []).filter(function(c){ return c.tagName === 'LI' && !isSkipped(c); });
+    var listLines = [];
+    for (var i = 0; i < items.length; i += 1) {
+      var prefix = '  '.repeat(listDepth) + (node.tagName === 'OL' ? (i + 1) + '. ' : '- ');
+      var itemText = collectInline(items[i]).trim();
+      if (itemText) listLines.push(prefix + itemText);
+    }
+    return listLines.join('\\n');
+  }
   var blocks = [];
   function walk(node, listDepth) {
     if (!node) return;
     if (node.nodeType === 3) {
-      var t = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();
-      if (t) blocks.push(t);
+      if (mode === 'article') {
+        var t = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+        if (t) blocks.push(t);
+      }
       return;
     }
     if (node.nodeType !== 1 || isSkipped(node)) return;
     var tag = node.tagName;
-    if (tag === 'MATH' || (node.classList && (node.classList.contains('katex-display') || node.classList.contains('katex'))) || tag === 'MJX-CONTAINER') {
-      var tex = mathTex(node);
-      if (tex) {
-        var display = (node.classList && node.classList.contains('katex-display')) || node.getAttribute('display') === 'block';
-        blocks.push(display ? '$$\\n' + tex + '\\n$$' : '$' + tex + '$');
+    if (isMathNode(node)) {
+      if (mode === 'article' || mode === 'formula') {
+        var tex = mathTex(node);
+        if (tex) {
+          var display = (node.classList && node.classList.contains('katex-display')) || (typeof node.getAttribute === 'function' && node.getAttribute('display') === 'block');
+          blocks.push(display ? '$$\\n' + tex + '\\n$$' : '$' + tex + '$');
+        }
       }
-      return;
-    }
-    if (/^H[1-6]$/.test(tag)) {
-      var lvl = Number(tag.slice(1));
-      var heading = collectInline(node).trim();
-      if (heading) blocks.push('#'.repeat(lvl) + ' ' + heading);
-      return;
-    }
-    if (tag === 'PRE') {
-      var rawCode = (node.textContent || '').replace(/\\n$/, '');
-      if (rawCode.trim()) blocks.push('\`\`\`\\n' + rawCode + '\\n\`\`\`');
       return;
     }
     if (tag === 'TABLE') {
-      var tbl = renderTable(node);
-      if (tbl) blocks.push(tbl);
-      return;
-    }
-    if (tag === 'BLOCKQUOTE') {
-      var q = collectInline(node).trim();
-      if (q) blocks.push(q.split('\\n').map(function(l){ return '> ' + l.trim(); }).join('\\n'));
+      if (mode === 'article' || mode === 'table') {
+        var tbl = renderTable(node);
+        if (tbl) blocks.push(tbl);
+      }
       return;
     }
     if (tag === 'UL' || tag === 'OL') {
-      var items = Array.from(node.children).filter(function(c){ return c.tagName === 'LI'; });
-      var listLines = [];
-      for (var i = 0; i < items.length; i += 1) {
-        var prefix = '  '.repeat(listDepth) + (tag === 'OL' ? (i + 1) + '. ' : '- ');
-        var itemText = collectInline(items[i]).trim();
-        if (itemText) listLines.push(prefix + itemText);
+      if (mode === 'article' || mode === 'list') {
+        var lst = renderList(node, listDepth);
+        if (lst) blocks.push(lst);
+        return;
       }
-      if (listLines.length > 0) blocks.push(listLines.join('\\n'));
-      return;
     }
-    if (tag === 'P') {
-      var p = collectInline(node).trim();
-      if (p) blocks.push(p);
-      return;
+    if (mode === 'article') {
+      if (/^H[1-6]$/.test(tag)) {
+        var lvl = Number(tag.slice(1));
+        var heading = collectInline(node).trim();
+        if (heading) blocks.push('#'.repeat(lvl) + ' ' + heading);
+        return;
+      }
+      if (tag === 'PRE') {
+        var rawCode = (node.textContent || '').replace(/\\n$/, '');
+        if (rawCode.trim()) blocks.push('\`\`\`\\n' + rawCode + '\\n\`\`\`');
+        return;
+      }
+      if (tag === 'BLOCKQUOTE') {
+        var q = collectInline(node).trim();
+        if (q) blocks.push(q.split('\\n').map(function(l){ return '> ' + l.trim(); }).join('\\n'));
+        return;
+      }
+      if (tag === 'P') {
+        var p = collectInline(node).trim();
+        if (p) blocks.push(p);
+        return;
+      }
     }
     for (var child = node.firstChild; child; child = child.nextSibling) {
       walk(child, listDepth);
@@ -1206,6 +1516,7 @@ export function buildExtractContentScript(maxChars: number, startIndex = 0): str
   return {
     url: location.href,
     title: document.title || '',
+    mode: mode,
     markdown: markdown,
     totalChars: totalChars,
     textLength: totalChars,
@@ -1283,14 +1594,19 @@ export class BrowserCdpSession {
   private readonly platform: string;
   private readonly log: (message: string) => void;
   private readonly resizeImage: CdpImageResizer | null;
+  private readonly onDialog: ((dialog: CdpJavaScriptDialogInfo) => void) | null;
   private readonly consoleRing: RingBuffer<BrowserConsoleEntry>;
   private readonly networkRing: RingBuffer<BrowserNetworkEntry>;
   private readonly childSessions = new Map<string, { targetId: string; frameId?: string }>();
   private readonly pendingRequests = new Map<string, { url: string; method: string; resourceType: string; timestamp: number }>();
+  private readonly overlayEnabledSessions = new Set<string>();
   private refs = new Map<string, CdpRefEntry>();
   private epoch = 0;
   private lastSnapshotUrl: string | null = null;
   private lastSnapshotTree: string | null = null;
+  private pendingDialog: CdpJavaScriptDialogInfo | null = null;
+  private lastDialog: CdpJavaScriptDialogInfo | null = null;
+  private dialogSessionId: string | undefined = undefined;
   private listenersBound = false;
   private domainsInitialized = false;
   private attachPromise: Promise<void> | null = null;
@@ -1304,6 +1620,7 @@ export class BrowserCdpSession {
     this.platform = options.platform ?? process.platform;
     this.log = options.log ?? (() => undefined);
     this.resizeImage = options.resizeImage ?? null;
+    this.onDialog = options.onDialog ?? null;
     const capacity = options.logCapacity ?? DEFAULT_LOG_RING_CAPACITY;
     this.consoleRing = new RingBuffer<BrowserConsoleEntry>(capacity);
     this.networkRing = new RingBuffer<BrowserNetworkEntry>(capacity);
@@ -1316,8 +1633,28 @@ export class BrowserCdpSession {
       this.attachPromise = null;
       this.childSessions.clear();
       this.pendingRequests.clear();
+      this.overlayEnabledSessions.clear();
+      this.pendingDialog = null;
+      this.dialogSessionId = undefined;
       this.log(`[browser.cdp] debugger detached: ${reason}`);
     };
+  }
+
+  getPendingDialog(): CdpJavaScriptDialogInfo | null {
+    return this.pendingDialog ? { ...this.pendingDialog } : null;
+  }
+
+  getLastDialog(): CdpJavaScriptDialogInfo | null {
+    return this.lastDialog ? { ...this.lastDialog } : null;
+  }
+
+  consumeLastDialog(): CdpJavaScriptDialogInfo | null {
+    if (!this.lastDialog) return null;
+    const copy = { ...this.lastDialog };
+    if (this.lastDialog.handled) {
+      this.lastDialog = null;
+    }
+    return copy;
   }
 
   getEpoch(): number {
@@ -1415,6 +1752,9 @@ export class BrowserCdpSession {
     this.attachPromise = null;
     this.childSessions.clear();
     this.pendingRequests.clear();
+    this.overlayEnabledSessions.clear();
+    this.pendingDialog = null;
+    this.dialogSessionId = undefined;
     try {
       if (dbg && !this.webContents.isDestroyed() && dbg.isAttached()) {
         dbg.detach();
@@ -1438,7 +1778,57 @@ export class BrowserCdpSession {
     return result as T;
   }
 
-  private handleProtocolEvent(method: string, params: Record<string, unknown>, _sessionId?: string): void {
+  private handleProtocolEvent(method: string, params: Record<string, unknown>, sessionId?: string): void {
+    if (method === 'Page.javascriptDialogOpening') {
+      const rawType = typeof params.type === 'string' ? params.type : 'alert';
+      const type: CdpJavaScriptDialogType =
+        rawType === 'confirm' || rawType === 'prompt' || rawType === 'beforeunload' ? rawType : 'alert';
+      const normalizedSessionId = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined;
+      const info: CdpJavaScriptDialogInfo = {
+        type,
+        message: typeof params.message === 'string' ? params.message : '',
+        url: typeof params.url === 'string' ? params.url : this.webContents.getURL(),
+        ...(typeof params.defaultPrompt === 'string' ? { defaultPrompt: params.defaultPrompt } : {}),
+        ...(typeof params.hasBrowserHandler === 'boolean' ? { hasBrowserHandler: params.hasBrowserHandler } : {}),
+        openedAt: Date.now(),
+        autoHandled: false,
+        handled: false,
+      };
+      this.lastDialog = info;
+      this.dialogSessionId = normalizedSessionId;
+      if (type === 'alert') {
+        info.autoHandled = true;
+        info.handled = true;
+        info.accepted = true;
+        this.pendingDialog = null;
+        void this.autoAcceptAlertDialog(normalizedSessionId);
+      } else {
+        this.pendingDialog = info;
+      }
+      if (this.onDialog !== null) {
+        try {
+          this.onDialog({ ...info });
+        } catch (error) {
+          this.log(`[browser.cdp] onDialog listener failed: ${messageOf(error)}`);
+        }
+      }
+      return;
+    }
+    if (method === 'Page.javascriptDialogClosed') {
+      if (this.pendingDialog !== null) {
+        this.pendingDialog.handled = true;
+        if (typeof params.result === 'boolean') {
+          this.pendingDialog.accepted = params.result;
+        }
+        if (typeof params.userInput === 'string') {
+          this.pendingDialog.promptText = params.userInput;
+        }
+        this.lastDialog = { ...this.pendingDialog };
+        this.pendingDialog = null;
+        this.dialogSessionId = undefined;
+      }
+      return;
+    }
     if (method === 'Target.attachedToTarget') {
       const targetSessionId = typeof params.sessionId === 'string' ? params.sessionId : null;
       const targetInfo = (params.targetInfo ?? {}) as Record<string, unknown>;
@@ -1460,6 +1850,8 @@ export class BrowserCdpSession {
       const frame = (params.frame ?? {}) as Record<string, unknown>;
       if (frame.parentId === undefined) {
         this.pendingRequests.clear();
+        this.pendingDialog = null;
+        this.dialogSessionId = undefined;
         this.lastNetworkActivityAt = Date.now();
       }
       return;
@@ -1774,7 +2166,7 @@ export class BrowserCdpSession {
           throw new BrowserBridgeError({
             code: 'BLOCKED',
             message: 'password/OTP fields cannot be interacted with by agent bridge',
-            details: { reason: 'password_field', point: { x: roundedX, y: roundedY } },
+            details: { reason: 'password_field', takeoverRequired: true, point: { x: roundedX, y: roundedY } },
           });
         }
       }
@@ -1826,7 +2218,7 @@ export class BrowserCdpSession {
             throw new BrowserBridgeError({
               code: 'BLOCKED',
               message: 'password/OTP fields cannot be interacted with by agent bridge',
-              details: { reason: 'password_field', point: { x: roundedX, y: roundedY } },
+              details: { reason: 'password_field', takeoverRequired: true, point: { x: roundedX, y: roundedY } },
             });
           }
         }
@@ -1878,7 +2270,7 @@ export class BrowserCdpSession {
           throw new BrowserBridgeError({
             code: 'BLOCKED',
             message: 'password/OTP fields cannot receive key presses from agent bridge',
-            details: { reason: 'password_field', key },
+            details: { reason: 'password_field', takeoverRequired: true, key },
           });
         }
       } catch (error) {
@@ -2516,14 +2908,15 @@ export class BrowserCdpSession {
     });
   }
 
-  async extractContent(options: BrowserExtractOptions = {}): Promise<unknown> {
+  async extractContent(options: CdpExtractOptions = {}): Promise<unknown> {
     await this.ensureAttached();
     const maxChars = options.maxChars ?? DEFAULT_EXTRACT_MAX_CHARS;
     const startIndex =
       typeof options.startIndex === 'number' && Number.isFinite(options.startIndex)
         ? Math.max(0, Math.round(options.startIndex))
         : 0;
-    const script = buildExtractContentScript(maxChars, startIndex);
+    const mode: CdpExtractMode = options.mode ?? 'article';
+    const script = buildExtractContentScript(maxChars, startIndex, mode);
     return this.evaluateInternal<Record<string, unknown>>(script);
   }
 
@@ -2623,13 +3016,445 @@ export class BrowserCdpSession {
     return filtered;
   }
 
+  private async autoAcceptAlertDialog(sessionId?: string): Promise<void> {
+    const params = { accept: true };
+    try {
+      await this.send('Page.handleJavaScriptDialog', params, sessionId);
+      return;
+    } catch (firstError) {
+      this.log(`[browser.cdp] alert auto-accept first attempt failed, retrying once: ${messageOf(firstError)}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    try {
+      await this.send('Page.handleJavaScriptDialog', params, sessionId);
+    } catch (retryError) {
+      this.log(`[browser.cdp] alert auto-accept retry failed: ${messageOf(retryError)}`);
+    }
+  }
+
+  async handleDialog(accept: boolean, promptText?: string): Promise<CdpHandleDialogResult> {
+    await this.ensureAttached();
+    const accepted = Boolean(accept);
+    const params: Record<string, unknown> = {
+      accept: accepted,
+      ...(promptText !== undefined ? { promptText } : {}),
+    };
+    const targetSessionId = this.dialogSessionId;
+    let retried = false;
+    try {
+      await this.send('Page.handleJavaScriptDialog', params, targetSessionId);
+    } catch (firstError) {
+      retried = true;
+      this.log(`[browser.cdp] Page.handleJavaScriptDialog race retry: ${messageOf(firstError)}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      try {
+        await this.send('Page.handleJavaScriptDialog', params, targetSessionId);
+      } catch (retryError) {
+        throw new BrowserBridgeError({
+          code: 'DIALOG_HANDLE_FAILED',
+          message: `failed to handle JavaScript dialog: ${messageOf(retryError)}`,
+          details: { accept: accepted, retried: true },
+        });
+      }
+    }
+
+    let updated: CdpJavaScriptDialogInfo | null = null;
+    if (this.pendingDialog !== null) {
+      this.pendingDialog.handled = true;
+      this.pendingDialog.accepted = accepted;
+      if (promptText !== undefined) {
+        this.pendingDialog.promptText = promptText;
+      }
+      updated = { ...this.pendingDialog };
+      this.lastDialog = updated;
+      this.pendingDialog = null;
+      this.dialogSessionId = undefined;
+    } else if (this.lastDialog !== null) {
+      updated = { ...this.lastDialog };
+    }
+
+    return {
+      handled: true,
+      accept: accepted,
+      dialog: updated,
+      retried,
+    };
+  }
+
+  async highlightRef(ref: string): Promise<{ ok: true; ref: string; backendDOMNodeId: number }> {
+    await this.ensureAttached();
+    const entry = this.requireRef(ref);
+    const sessionKey = entry.sessionId ?? '__main__';
+    if (!this.overlayEnabledSessions.has(sessionKey)) {
+      await this.send('Overlay.enable', undefined, entry.sessionId);
+      this.overlayEnabledSessions.add(sessionKey);
+    }
+    await this.send(
+      'Overlay.highlightNode',
+      {
+        backendNodeId: entry.backendDOMNodeId,
+        highlightConfig: {
+          showInfo: false,
+          showRulers: false,
+          showExtensionLines: false,
+          contentColor: { r: 59, g: 130, b: 246, a: 0.14 },
+          paddingColor: { r: 59, g: 130, b: 246, a: 0.06 },
+          borderColor: { r: 59, g: 130, b: 246, a: 0.9 },
+        },
+      },
+      entry.sessionId,
+    );
+    return {
+      ok: true,
+      ref: entry.ref,
+      backendDOMNodeId: entry.backendDOMNodeId,
+    };
+  }
+
+  async hideHighlight(sessionId?: string): Promise<void> {
+    await this.ensureAttached();
+    if (sessionId !== undefined) {
+      await this.sendBestEffortAttached('Overlay.hideHighlight', undefined, sessionId);
+      return;
+    }
+    await this.sendBestEffortAttached('Overlay.hideHighlight');
+    for (const key of this.overlayEnabledSessions) {
+      if (key !== '__main__') {
+        await this.sendBestEffortAttached('Overlay.hideHighlight', undefined, key);
+      }
+    }
+  }
+
+  async verifyRefSemantics(
+    ref: string,
+    expectedRole: string,
+    expectedName: string,
+  ): Promise<CdpRefSemanticsCheckResult> {
+    await this.ensureAttached();
+    const entry = this.requireRef(ref);
+    let actualRole = '';
+    let actualName = '';
+    let resolved = false;
+
+    try {
+      const partial = await this.send<{ nodes?: CdpAXNode[] }>(
+        'Accessibility.getPartialAXTree',
+        { backendNodeId: entry.backendDOMNodeId, fetchRelatives: false },
+        entry.sessionId,
+      );
+      const nodes = Array.isArray(partial?.nodes) ? partial.nodes : [];
+      const matched =
+        nodes.find((n) => n.backendDOMNodeId === entry.backendDOMNodeId) ??
+        nodes.find((n) => n.ignored !== true) ??
+        nodes[0];
+      if (matched) {
+        actualRole = axString(matched.role);
+        actualName = axString(matched.name);
+        resolved = true;
+      }
+    } catch (error) {
+      this.log(`[browser.cdp] getPartialAXTree fallback during verifyRefSemantics: ${messageOf(error)}`);
+    }
+
+    if (!resolved) {
+      try {
+        const described = await this.send<{ node?: { nodeName?: string; attributes?: string[] } }>(
+          'DOM.describeNode',
+          { backendNodeId: entry.backendDOMNodeId },
+          entry.sessionId,
+        );
+        if (described?.node) {
+          const attrs = parseFlatAttributes(described.node.attributes);
+          actualRole = (attrs.get('role') ?? described.node.nodeName ?? '').toLowerCase();
+          actualName = (attrs.get('aria-label') ?? attrs.get('title') ?? attrs.get('placeholder') ?? '').trim();
+          resolved = true;
+        }
+      } catch (error) {
+        this.log(`[browser.cdp] describeNode failed during verifyRefSemantics: ${messageOf(error)}`);
+      }
+    }
+
+    const normRole = (value: string): string => value.trim().toLowerCase();
+    const normName = (value: string): string => value.replace(/\s+/g, ' ').trim().toLowerCase();
+    const roleMatches = normRole(expectedRole) === '' || normRole(actualRole) === normRole(expectedRole);
+    const nameMatches = normName(actualName) === normName(expectedName);
+
+    if (!resolved || !roleMatches || !nameMatches) {
+      throw new BrowserBridgeError({
+        code: 'STALE_SEMANTIC_TARGET',
+        message: `semantic target drifted for ${ref}: expected (${expectedRole}, "${expectedName}"), got (${actualRole}, "${actualName}")`,
+        details: {
+          ref,
+          expectedRole,
+          expectedName,
+          actualRole,
+          actualName,
+          resolved,
+        },
+      });
+    }
+
+    return {
+      ok: true,
+      ref,
+      expectedRole,
+      expectedName,
+      actualRole,
+      actualName,
+    };
+  }
+
+  async hasNewModalDialog(prevDialogCount: number): Promise<CdpModalDialogDetectionResult> {
+    await this.ensureAttached();
+    const safePrev = Math.max(0, Math.round(Number.isFinite(prevDialogCount) ? prevDialogCount : 0));
+    const dialogs = await this.evaluateInternal<Array<{ role: string; label: string }>>(
+      `(function(){
+        var els = document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open]');
+        var out = [];
+        for (var i = 0; i < els.length; i += 1) {
+          var el = els[i];
+          if (!el) continue;
+          if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') continue;
+          if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+            var style = window.getComputedStyle(el);
+            if (style) {
+              if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') continue;
+              var op = parseFloat(style.opacity);
+              if (!Number.isNaN(op) && op <= 0.01) continue;
+            }
+          }
+          if (typeof el.getBoundingClientRect === 'function') {
+            var r = el.getBoundingClientRect();
+            if (r && (r.width < 1 || r.height < 1)) continue;
+          }
+          var role = (typeof el.getAttribute === 'function' && el.getAttribute('role')) || 'dialog';
+          var label = (typeof el.getAttribute === 'function' && el.getAttribute('aria-label')) || '';
+          if (!label && typeof el.getAttribute === 'function') {
+            var labelledBy = el.getAttribute('aria-labelledby');
+            if (labelledBy) {
+              var lblEl = document.getElementById(labelledBy);
+              if (lblEl && lblEl.textContent) label = lblEl.textContent.replace(/\\s+/g, ' ').trim();
+            }
+          }
+          if (!label && el.textContent) {
+            label = el.textContent.replace(/\\s+/g, ' ').trim().slice(0, 80);
+          }
+          out.push({ role: String(role).toLowerCase(), label: label.slice(0, 120) });
+        }
+        return out;
+      })()`,
+    );
+    const list = Array.isArray(dialogs) ? dialogs : [];
+    return {
+      hasNewModal: list.length > safePrev,
+      currentCount: list.length,
+      prevCount: safePrev,
+      dialogs: list,
+    };
+  }
+
+  async captureRegion(
+    rect: CdpCaptureRegionRect,
+    options: { quality?: number; maxWidth?: number } = {},
+  ): Promise<BrowserScreenshotResult> {
+    await this.ensureAttached();
+    if (
+      !rect ||
+      !Number.isFinite(rect.x) ||
+      !Number.isFinite(rect.y) ||
+      !Number.isFinite(rect.width) ||
+      !Number.isFinite(rect.height) ||
+      rect.width < 1 ||
+      rect.height < 1
+    ) {
+      throw new BrowserBridgeError({
+        code: 'INVALID_ARGS',
+        message: 'captureRegion requires finite rect with width >= 1 and height >= 1',
+        details: { rect },
+      });
+    }
+    const maxWidth = options.maxWidth ?? DEFAULT_SCREENSHOT_MAX_WIDTH;
+    const quality = options.quality ?? DEFAULT_SCREENSHOT_QUALITY;
+    const format: 'png' | 'jpeg' = quality === 100 ? 'png' : 'jpeg';
+    const mimeType: 'image/png' | 'image/jpeg' = format === 'png' ? 'image/png' : 'image/jpeg';
+
+    const clip = {
+      x: Math.max(0, rect.x),
+      y: Math.max(0, rect.y),
+      width: rect.width,
+      height: rect.height,
+      scale: 1,
+    };
+    const result = await this.send<{ data?: string }>('Page.captureScreenshot', {
+      format,
+      ...(format === 'jpeg' ? { quality } : {}),
+      clip,
+    });
+    const rawBase64 = result?.data;
+    if (typeof rawBase64 !== 'string' || rawBase64 === '') {
+      return {
+        available: false,
+        capability: 'browser_visible_webview_screenshot',
+        reasonCode: 'PLATFORM_API_UNAVAILABLE',
+        reason: 'CDP Page.captureScreenshot returned empty region image data',
+      };
+    }
+
+    const buffer = Buffer.from(rawBase64, 'base64');
+    if (this.resizeImage !== null) {
+      const resized = this.resizeImage(buffer, mimeType, maxWidth, quality);
+      return {
+        available: true,
+        capability: 'browser_visible_webview_screenshot',
+        mimeType: resized.mimeType,
+        dataBase64: resized.dataBase64,
+        width: resized.width,
+        height: resized.height,
+      };
+    }
+
+    const dims = readImageDimensions(buffer, mimeType);
+    return {
+      available: true,
+      capability: 'browser_visible_webview_screenshot',
+      mimeType,
+      dataBase64: rawBase64,
+      width: dims.width || Math.round(rect.width),
+      height: dims.height || Math.round(rect.height),
+    };
+  }
+
+  async getNodeForLocation(x: number, y: number): Promise<CdpLocationNodeResult> {
+    await this.ensureAttached();
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new BrowserBridgeError({
+        code: 'INVALID_ARGS',
+        message: 'getNodeForLocation requires finite x and y coordinates',
+        details: { x, y },
+      });
+    }
+    const roundedX = Math.round(x);
+    const roundedY = Math.round(y);
+    const located = await this.send<{ backendNodeId?: number; nodeId?: number; frameId?: string }>(
+      'DOM.getNodeForLocation',
+      {
+        x: roundedX,
+        y: roundedY,
+        includeUserAgentShadowDOM: true,
+        ignorePointerEventsNone: false,
+      },
+    );
+    const backendDOMNodeId = located?.backendNodeId;
+    if (typeof backendDOMNodeId !== 'number' || backendDOMNodeId <= 0) {
+      return { found: false, x: roundedX, y: roundedY };
+    }
+
+    let tagName: string | undefined;
+    let role: string | undefined;
+    let name: string | undefined;
+    let text: string | undefined;
+    let box: CdpRefBox | undefined;
+
+    try {
+      const described = await this.send<{ node?: { nodeName?: string; nodeValue?: string; attributes?: string[] } }>(
+        'DOM.describeNode',
+        { backendNodeId: backendDOMNodeId },
+      );
+      if (described?.node) {
+        if (typeof described.node.nodeName === 'string' && described.node.nodeName !== '') {
+          tagName = described.node.nodeName.toLowerCase();
+        }
+        const attrs = parseFlatAttributes(described.node.attributes);
+        if (attrs.has('role')) role = attrs.get('role');
+        if (attrs.has('aria-label')) name = attrs.get('aria-label');
+        if (typeof described.node.nodeValue === 'string' && described.node.nodeValue.trim() !== '') {
+          text = described.node.nodeValue.trim().slice(0, 200);
+        }
+      }
+    } catch (error) {
+      this.log(`[browser.cdp] getNodeForLocation describeNode skipped: ${messageOf(error)}`);
+    }
+
+    try {
+      const partial = await this.send<{ nodes?: CdpAXNode[] }>('Accessibility.getPartialAXTree', {
+        backendNodeId: backendDOMNodeId,
+        fetchRelatives: false,
+      });
+      const axNode =
+        partial?.nodes?.find((n) => n.backendDOMNodeId === backendDOMNodeId) ?? partial?.nodes?.[0];
+      if (axNode) {
+        const axRole = axString(axNode.role);
+        const axName = axString(axNode.name);
+        if (axRole !== '') role = axRole;
+        if (axName !== '') name = axName;
+      }
+    } catch (error) {
+      this.log(`[browser.cdp] getNodeForLocation getPartialAXTree skipped: ${messageOf(error)}`);
+    }
+
+    try {
+      const boxModel = await this.send<{
+        model?: { border?: number[]; content?: number[]; padding?: number[] };
+      }>('DOM.getBoxModel', { backendNodeId: backendDOMNodeId });
+      const quad = boxModel?.model?.border ?? boxModel?.model?.content ?? boxModel?.model?.padding;
+      if (Array.isArray(quad) && quad.length >= 8) {
+        const xs = [quad[0]!, quad[2]!, quad[4]!, quad[6]!];
+        const ys = [quad[1]!, quad[3]!, quad[5]!, quad[7]!];
+        if (xs.every(Number.isFinite) && ys.every(Number.isFinite)) {
+          const minX = Math.min(...xs);
+          const maxX = Math.max(...xs);
+          const minY = Math.min(...ys);
+          const maxY = Math.max(...ys);
+          box = {
+            x: Math.round(minX),
+            y: Math.round(minY),
+            w: Math.round(maxX - minX),
+            h: Math.round(maxY - minY),
+          };
+        }
+      }
+    } catch (error) {
+      this.log(`[browser.cdp] getNodeForLocation getBoxModel skipped: ${messageOf(error)}`);
+    }
+
+    let matchedRef: string | undefined;
+    for (const entry of this.refs.values()) {
+      if (entry.backendDOMNodeId === backendDOMNodeId) {
+        matchedRef = entry.ref;
+        if (!role) role = entry.role;
+        if (!name && entry.name) name = entry.name;
+        if (!box && entry.box) box = entry.box;
+        break;
+      }
+    }
+
+    return {
+      found: true,
+      x: roundedX,
+      y: roundedY,
+      backendDOMNodeId,
+      ...(typeof located?.nodeId === 'number' ? { nodeId: located.nodeId } : {}),
+      ...(typeof located?.frameId === 'string' && located.frameId !== '' ? { frameId: located.frameId } : {}),
+      ...(tagName !== undefined ? { tagName } : {}),
+      ...(role !== undefined ? { role } : {}),
+      ...(name !== undefined ? { name } : {}),
+      ...(text !== undefined ? { text } : {}),
+      ...(box !== undefined ? { box } : {}),
+      ...(matchedRef !== undefined ? { matchedRef } : {}),
+    };
+  }
+
   async remoteInput(options: BrowserRemoteInputOptions): Promise<unknown> {
     await this.ensureAttached();
     if (options.type === 'insertText') {
+      // Security invariant: block remote text injection into password/OTP inputs and trigger takeover signal.
+      await this.assertFocusedElementNotPasswordOrOtp('insertText');
       await this.send('Input.insertText', { text: options.text ?? '' });
       return { ok: true, type: options.type, engine: 'ax-cdp' };
     }
     if (options.type === 'keyDown' || options.type === 'keyUp') {
+      // Security invariant: block remote key events while a password/OTP input has focus.
+      await this.assertFocusedElementNotPasswordOrOtp(options.key ?? options.type);
       const spec = resolveCdpKeySpec(options.key ?? '', options.modifiers);
       await this.send('Input.dispatchKeyEvent', {
         type: options.type === 'keyDown' && spec.text === undefined ? 'rawKeyDown' : options.type,
@@ -2652,6 +3477,9 @@ export class BrowserCdpSession {
         deltaY: options.deltaY ?? 0,
       });
       return { ok: true, type: options.type, engine: 'ax-cdp' };
+    }
+    if (options.type === 'mousePressed' || options.type === 'mouseReleased') {
+      await this.assertCoordinateNotPasswordOrOtp(x, y);
     }
     const button = options.button ?? (options.type === 'mouseMoved' ? 'none' : 'left');
     const buttons =

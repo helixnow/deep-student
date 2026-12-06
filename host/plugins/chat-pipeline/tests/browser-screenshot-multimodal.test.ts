@@ -4,14 +4,17 @@ import { withToolResultBudget } from '../../../kernel/agent-api.ts';
 import {
   BROWSER_SCREENSHOT_IMAGE_METADATA_KIND,
   MAX_BROWSER_SCREENSHOT_IMAGE_BYTES,
+  MAX_POINT_AND_PROMPT_IMAGE_EDGE,
   buildBrowserScreenshotImageInjection,
   collectBrowserScreenshotCandidate,
   countRequestImages,
   insertOrReplaceBrowserScreenshotMessage,
   isBrowserScreenshotImageMessage,
   planBrowserScreenshotBudget,
+  preparePointAndPromptImageChip,
   retainBrowserScreenshotBatches,
 } from '../src/retrieval-images.ts';
+import type { NativeImage } from '../../../platform/native/image/api.ts';
 import type { LegacyChatMessage } from '../src/microcompact.ts';
 import { ToolRounds, type ToolExecutionPorts } from '../src/tool-round.ts';
 import type { ToolRoundState } from '../src/tool-loop.ts';
@@ -533,5 +536,61 @@ describe('browser_screenshot multimodal vision injection', () => {
     const nanPlan = planBrowserScreenshotBudget(Number.NaN, 0, [], { keepRecent: Number.NaN, maxBeforeEvict: Number.POSITIVE_INFINITY });
     expect(nanPlan.maxBeforeEvict).toBe(0);
     expect(retainBrowserScreenshotBatches([1, 2, 3, 4], { keepRecent: Number.NaN, maxBeforeEvict: Number.NaN })).toEqual([4]);
+  });
+
+  it('compresses >4 MiB full-page PNGs via prepareChatImage and supports Point & Prompt <=1024px chips with 1/3 hysteresis', async () => {
+    const logger = { warn: vi.fn(), info: vi.fn() };
+    // Build a 6 MiB fake PNG (valid PNG magic header).
+    const bigPng = new Uint8Array(6 * 1024 * 1024);
+    bigPng.set(PNG_BYTES, 0);
+
+    const resizeSpy = vi.fn((_rgba: { width: number; height: number; rgba: Uint8Array }, w: number, h: number) => ({
+      width: w,
+      height: h,
+      rgba: new Uint8Array(w * h * 4),
+    }));
+    const mockCodec = {
+      dimensions: async () => ({ width: 2560, height: 3200 }),
+      decodeRgba: async () => ({ width: 2560, height: 3200, rgba: new Uint8Array(16) }),
+      resizeDimensions: (w: number, h: number, maxW: number, maxH: number) => {
+        const scale = Math.min(1, maxW / w, maxH / h);
+        return { width: Math.max(1, Math.round(w * scale)), height: Math.max(1, Math.round(h * scale)) };
+      },
+      resizeRgba: resizeSpy,
+      encodeJpegWithinLimit: async () => JPEG_BYTES,
+    } as unknown as NativeImage;
+
+    const compressed = await buildBrowserScreenshotImageInjection(
+      [screenshotToolResult('call_big_png', { width: 2560, height: 3200 })],
+      {
+        imageBudget: 4,
+        imagesInRequest: 0,
+        readArtifactBytes: async () => bigPng,
+        codec: mockCodec,
+        logger,
+      },
+    );
+    expect(compressed).not.toBeNull();
+    expect(compressed!.multimodal_content![1]).toMatchObject({
+      type: 'image_url',
+      mediaType: 'image/jpeg',
+      base64: Buffer.from(JPEG_BYTES).toString('base64'),
+    });
+
+    // Point & Prompt region capture chip downscales to <= MAX_POINT_AND_PROMPT_IMAGE_EDGE (1024px)
+    // and participates in the 1/3 hysteresis eviction policy.
+    resizeSpy.mockClear();
+    const chip = await preparePointAndPromptImageChip(bigPng, {
+      codec: mockCodec,
+      url: 'https://paper.example/fig1',
+      label: 'Figure 1',
+      id: 'pnp_1',
+    });
+    expect(chip).not.toBeNull();
+    expect(chip!.payload.mimeType).toBe('image/jpeg');
+    expect(isBrowserScreenshotImageMessage(chip!.message)).toBe(true);
+    expect(resizeSpy).toHaveBeenCalled();
+    const [, resizedW, resizedH] = resizeSpy.mock.calls[0]!;
+    expect(Math.max(resizedW, resizedH)).toBeLessThanOrEqual(MAX_POINT_AND_PROMPT_IMAGE_EDGE);
   });
 });

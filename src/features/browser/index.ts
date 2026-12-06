@@ -12,8 +12,10 @@ export {
   type BrowserHistoryEntry,
   type BrowserLaunchPayload,
   type BrowserPendingHandoffInfo,
+  type BrowserRegionCaptureResult,
   type BrowserRemoteInputEvent,
   type BrowserResumeAgentControlResult,
+  type BrowserSavePageResult,
   type BrowserScreencastFrame,
   type BrowserSessionSnapshot,
   type BrowserSessionState,
@@ -60,6 +62,7 @@ export {
   BROWSER_CLOSED_EVENT,
   BROWSER_CONTENT_USER_INPUT_EVENT,
   BROWSER_SCREENCAST_FRAME_EVENT,
+  BROWSER_SURFACE_DISCONNECTED_EVENT,
   ensureBrowserControlModeSync,
   type BrowserControlModeChangedPayload,
 } from './controlModeSync';

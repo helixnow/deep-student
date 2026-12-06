@@ -34,6 +34,8 @@ const mockSession = vi.hoisted(() => ({
   } | null,
   endedHandoffNotice: false,
   handbackBusy: false,
+  remoteDisconnected: false,
+  remoteDisconnectReason: null as string | null,
   loading: false,
   lastError: null as string | null,
   addressDraft: 'https://example.com',
@@ -129,7 +131,9 @@ const mockSession = vi.hoisted(() => ({
   switchTab: vi.fn(async () => undefined),
   closeTab: vi.fn(async () => undefined),
   sendRemoteInput: vi.fn(async () => undefined),
+  reconnectRemote: vi.fn(async () => undefined),
   promoteToInteractive: vi.fn(async () => 'embedded' as const),
+  clearError: vi.fn(),
   hydrateFromRust: vi.fn(async () => undefined),
 }));
 
@@ -146,6 +150,21 @@ const mockBrowserApi = vi.hoisted(() => ({
     totalChars: 18,
     truncated: false,
   })),
+  savePageToVfs: vi.fn(async () => ({
+    ok: true,
+    resourceId: 'res_1',
+    fileId: 'file_1',
+    vectorIndexQueued: true,
+  })),
+  captureViewportSnapshot: vi.fn(async () => ({
+    ok: true,
+    dataUrl: 'data:image/png;base64,AA==',
+    mimeType: 'image/png',
+    width: 1000,
+    height: 600,
+  })),
+  ackScreencastFrame: vi.fn(async () => undefined),
+  reconnectRemote: vi.fn(async () => undefined),
 }));
 
 const showGlobalNotificationMock = vi.hoisted(() => vi.fn());
@@ -259,6 +278,8 @@ describe('BrowserAppWindow chrome & host modes', () => {
     mockSession.pendingHandoff = null;
     mockSession.endedHandoffNotice = false;
     mockSession.handbackBusy = false;
+    mockSession.remoteDisconnected = false;
+    mockSession.remoteDisconnectReason = null;
     mockSession.loading = false;
     mockSession.lastError = null;
     mockSession.addressDraft = 'https://example.com';
@@ -298,19 +319,29 @@ describe('BrowserAppWindow chrome & host modes', () => {
     fireEvent.click(newTabBtn);
     expect(mockSession.createTab).toHaveBeenCalledTimes(1);
 
-    // Extract page text button calls browserApi.extractContent, copies markdown via clipboardUtils, notifies
-    const extractBtn = screen.getByRole('button', { name: 'browser.extractContent' });
-    fireEvent.click(extractBtn);
+    // Authoritative save-to-learning-space button waits for honest receipt before notifying
+    const saveBtn = screen.getByRole('button', { name: 'browser.saveToLearningSpace' });
+    fireEvent.click(saveBtn);
+    await waitFor(() => {
+      expect(mockBrowserApi.savePageToVfs).toHaveBeenCalledWith('bs_1');
+      expect(showGlobalNotificationMock).toHaveBeenCalledWith('success', 'browser.savePageSuccess');
+    });
+
+    // Copy Markdown lives inside the More AppMenu and reports real clipboard errors
+    showGlobalNotificationMock.mockClear();
+    fireEvent.click(screen.getByTestId('wb-browser-more-menu'));
+    const copyMenuItem = await screen.findByText('browser.copyMarkdown');
+    fireEvent.click(copyMenuItem);
     await waitFor(() => {
       expect(mockBrowserApi.extractContent).toHaveBeenCalledWith('bs_1');
       expect(copyTextToClipboardMock).toHaveBeenCalledWith('# Extracted\n\nHello');
       expect(showGlobalNotificationMock).toHaveBeenCalledWith('success', 'browser.extractSuccess');
     });
 
-    // When clipboard copy fails, report error notification (never false success)
     showGlobalNotificationMock.mockClear();
     copyTextToClipboardMock.mockRejectedValueOnce(new Error('Clipboard unavailable'));
-    fireEvent.click(extractBtn);
+    fireEvent.click(screen.getByTestId('wb-browser-more-menu'));
+    fireEvent.click(await screen.findByText('browser.copyMarkdown'));
     await waitFor(() => {
       expect(showGlobalNotificationMock).toHaveBeenCalledWith(
         'error',
@@ -484,6 +515,7 @@ describe('BrowserAppWindow chrome & host modes', () => {
       x: 500,
       y: 250,
       button: 'left',
+      buttons: 0,
       clickCount: 1,
       modifiers: [],
     });
@@ -599,7 +631,7 @@ describe('BrowserAppWindow chrome & host modes', () => {
     });
   });
 
-  it('renders ended-session cold-reload notice and dismisses cleanly, while keeping share-tab and new-tab controls visible on empty session', () => {
+  it('renders ended-session cold-reload notice and dismisses cleanly, while keeping share-tab and new-tab accessible on empty session', async () => {
     mockSession.sessionId = null;
     mockSession.currentUrl = '';
     mockSession.tabs = [];
@@ -611,12 +643,89 @@ describe('BrowserAppWindow chrome & host modes', () => {
     const shareBtn = screen.getByRole('button', { name: 'browser.shareCurrentTab' });
     expect(shareBtn).toBeDisabled();
 
-    const newTabBtn = screen.getByRole('button', { name: 'browser.newTab' });
-    expect(newTabBtn).not.toBeDisabled();
-    fireEvent.click(newTabBtn);
+    fireEvent.click(screen.getByTestId('wb-browser-more-menu'));
+    fireEvent.click(await screen.findByText('browser.newTab'));
     expect(mockSession.createTab).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('button', { name: 'browser.dismissEndedBanner' }));
     expect(mockSession.dismissEndedHandoffNotice).toHaveBeenCalledTimes(1);
+  });
+
+  it('activates browser from gated empty state with single DsButton, dismisses error banner, and handles remote reconnect + auto-takeOver', async () => {
+    mockSession.sessionId = null;
+    mockGates.resolveBrowserLaunchability.mockResolvedValueOnce({
+      open: false,
+      closeMessage: 'browser.needBrowserEnabled',
+    });
+
+    const { unmount } = render(<BrowserAppWindow {...baseProps} />);
+    const activateBtn = await screen.findByTestId('wb-browser-activate-btn');
+    fireEvent.click(activateBtn);
+    await waitFor(() => {
+      expect(mockGates.activateBrowserCoVision).toHaveBeenCalledTimes(1);
+    });
+    unmount();
+
+    mockSession.sessionId = 'bs_1';
+    mockSession.lastError = 'Network timeout';
+    mockSession.controlMode = 'agent';
+    mockSession.remoteDisconnected = true;
+    mockSession.remoteDisconnectReason = 'Remote disconnected';
+    mockSession.screencastFrame = {
+      data: 'AA==',
+      mimeType: 'image/png',
+      width: 1000,
+      height: 500,
+      timestamp: 3,
+    };
+    mockBrowserApi.getSurfaceHostMode.mockResolvedValueOnce('remote');
+
+    const { container } = render(<BrowserAppWindow {...baseProps} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('wb-browser-remote-reconnect')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'browser.dismissError' }));
+    expect(mockSession.clearError).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'browser.remoteReconnectAction' }));
+    expect(mockSession.reconnectRemote).toHaveBeenCalledTimes(1);
+
+    const viewport = container.querySelector('[data-wb-browser-remote-viewport]') as HTMLElement;
+    const canvas = container.querySelector('[data-wb-browser-remote-canvas]') as HTMLCanvasElement;
+    vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 500,
+      height: 250,
+      right: 500,
+      bottom: 250,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    act(() => {
+      viewport.dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, cancelable: true, clientX: 250, clientY: 125 }),
+      );
+    });
+    expect(mockSession.takeOver).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens frozen-frame region picker overlay via button and closes on Escape', async () => {
+    render(<BrowserAppWindow {...baseProps} />);
+    fireEvent.click(screen.getByRole('button', { name: 'browser.regionPicker.trigger' }));
+
+    await waitFor(() => {
+      expect(mockBrowserApi.captureViewportSnapshot).toHaveBeenCalledWith('bs_1');
+      expect(screen.getByTestId('wb-browser-region-picker')).toBeTruthy();
+    });
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('wb-browser-region-picker')).toBeNull();
+    });
   });
 });

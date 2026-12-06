@@ -217,7 +217,7 @@ export function registerBrowserApp(): void {
     memoryWeight: 2,
     keepAliveWhenOccluded: true,
     defaultFrame: { w: 920, h: 600 },
-    minSize: { w: 640, h: 420 },
+    minSize: { w: 460, h: 420 },
     render: React.lazy(() => import('./BrowserAppWindow')),
     onActivation: handleBrowserActivation,
     agentManifest: createBrowserAgentManifest(handleBrowserActivation),

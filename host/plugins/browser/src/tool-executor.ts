@@ -24,6 +24,9 @@ export const BROWSER_TOOLS: readonly string[] = [
   'browser_close',
   'browser_tabs',
   'browser_observe',
+  'browser_batch',
+  'browser_save_page',
+  'browser_import_download',
 ];
 
 export const BROWSER_MUTATING_TOOLS: readonly string[] = [
@@ -39,7 +42,27 @@ export const BROWSER_MUTATING_TOOLS: readonly string[] = [
   'browser_back',
   'browser_close',
   'browser_tabs',
+  'browser_batch',
+  'browser_save_page',
+  'browser_import_download',
 ];
+
+export const BROWSER_BATCH_MAX_STEPS = 5;
+
+export const BROWSER_BATCH_ALLOWED_ACTIONS = [
+  'click',
+  'type',
+  'select_option',
+  'press_key',
+  'hover',
+  'scroll',
+  'wait_for',
+] as const;
+
+export type BrowserBatchStepAction = (typeof BROWSER_BATCH_ALLOWED_ACTIONS)[number];
+
+export const SUBMIT_OR_DESTRUCTIVE_TARGET_RE =
+  /提交|发送|删除|确认|交卷|选课|支付|付款|结账|购买|转账|下单|注销|清空|\b(submit|send|delete|remove|confirm|checkout|pay|purchase|order|enroll|register)\b/i;
 
 export const BROWSER_PASSWORD_BLOCKED = 'BROWSER_PASSWORD_BLOCKED';
 export const BROWSER_USER_TAKEOVER = 'USER_TAKEOVER';
@@ -62,6 +85,108 @@ export function isBrowserTool(toolName: string): boolean {
   return BROWSER_TOOLS.includes(strip_tool_namespace(toolName));
 }
 
+const SENSITIVITY_RANK: Record<ToolSensitivity, number> = {
+  low: 0,
+  medium: 1,
+  high: 2,
+};
+
+function maxSensitivity(a: ToolSensitivity, b: ToolSensitivity): ToolSensitivity {
+  return SENSITIVITY_RANK[b] > SENSITIVITY_RANK[a] ? b : a;
+}
+
+function asRecord(value: unknown): Record<string, JsonValue> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, JsonValue>
+    : null;
+}
+
+export function isTerminalBatchStep(
+  step: Record<string, JsonValue>,
+  resolvedTargetName?: string | null,
+): { terminal: boolean; reason: string | null } {
+  const action = typeof step.action === 'string' ? step.action.trim().toLowerCase() : '';
+  if (action === 'press_key') {
+    const key = typeof step.key === 'string' ? step.key.trim().toLowerCase() : '';
+    if (key === 'enter' || key === 'return') {
+      return { terminal: true, reason: 'press_key_enter' };
+    }
+  }
+  if (action === 'type' && step.submit === true) {
+    return { terminal: true, reason: 'type_submit' };
+  }
+  if (action === 'click') {
+    const candidates = [
+      typeof step.element === 'string' ? step.element : '',
+      typeof step.expected_name === 'string' ? step.expected_name : '',
+      typeof resolvedTargetName === 'string' ? resolvedTargetName : '',
+    ];
+    for (const label of candidates) {
+      if (label !== '' && SUBMIT_OR_DESTRUCTIVE_TARGET_RE.test(label)) {
+        return { terminal: true, reason: 'submit_or_destructive_click' };
+      }
+    }
+  }
+  return { terminal: false, reason: null };
+}
+
+export function browserBatchStepSensitivity(step: unknown): ToolSensitivity {
+  const rec = asRecord(step);
+  if (rec === null) return 'medium';
+  const action = typeof rec.action === 'string' ? rec.action.trim().toLowerCase() : '';
+  switch (action) {
+    case 'hover':
+    case 'scroll':
+    case 'wait_for':
+      return 'low';
+    case 'click':
+      return isTerminalBatchStep(rec).terminal ? 'high' : 'medium';
+    case 'type':
+    case 'press_key':
+    case 'select_option':
+      return 'medium';
+    default:
+      return 'medium';
+  }
+}
+
+export function formatBrowserBatchApprovalSummary(args: unknown): string {
+  const rec = asRecord(args);
+  const actions = rec !== null && Array.isArray(rec.actions) ? rec.actions : [];
+  if (actions.length === 0) return 'browser_batch (empty)';
+  return actions.map((raw, idx) => {
+    const step = asRecord(raw);
+    if (step === null) return `${idx + 1}. <invalid step>`;
+    const action = typeof step.action === 'string' ? step.action : 'unknown';
+    const ref = typeof step.ref === 'string' ? ` [${step.ref}]` : '';
+    const coords = typeof step.x === 'number' && typeof step.y === 'number'
+      ? ` (${step.x},${step.y})` : '';
+    const label = typeof step.expected_name === 'string' && step.expected_name.trim() !== ''
+      ? ` "${step.expected_name.trim()}"`
+      : typeof step.element === 'string' && step.element.trim() !== ''
+        ? ` "${step.element.trim()}"`
+        : '';
+    const detailParts: string[] = [];
+    if (action === 'type' && typeof step.text === 'string') {
+      const preview = step.text.length > 24 ? `${step.text.slice(0, 23)}…` : step.text;
+      detailParts.push(`text="${preview}"`);
+      if (step.submit === true) detailParts.push('submit=true');
+    } else if (action === 'press_key' && typeof step.key === 'string') {
+      detailParts.push(`key=${step.key}`);
+    } else if (action === 'select_option' && Array.isArray(step.values)) {
+      detailParts.push(`values=[${step.values.map(v => String(v)).join(', ')}]`);
+    } else if (action === 'scroll' && typeof step.direction === 'string') {
+      detailParts.push(`direction=${step.direction}`);
+    } else if (action === 'wait_for') {
+      if (typeof step.text === 'string') detailParts.push(`text="${step.text}"`);
+      if (typeof step.selector === 'string') detailParts.push(`selector="${step.selector}"`);
+      if (typeof step.load_state === 'string') detailParts.push(`load_state=${step.load_state}`);
+    }
+    const suffix = detailParts.length > 0 ? ` (${detailParts.join(', ')})` : '';
+    return `${idx + 1}. ${action}${ref}${coords}${label}${suffix}`;
+  }).join('\n');
+}
+
 export function browserToolSensitivity(toolName: string): ToolSensitivity {
   switch (strip_tool_namespace(toolName)) {
     case 'browser_open':
@@ -74,10 +199,37 @@ export function browserToolSensitivity(toolName: string): ToolSensitivity {
     case 'browser_select_option':
     case 'browser_tabs':
     case 'browser_close':
+    case 'browser_batch':
+    case 'browser_save_page':
+    case 'browser_import_download':
       return 'medium';
+    case 'browser_hover':
+    case 'browser_scroll':
+    case 'browser_back':
     default:
       return 'low';
   }
+}
+
+export function browserToolSensitivityForCall(toolName: string, args: unknown): ToolSensitivity {
+  const bare = strip_tool_namespace(toolName);
+  const rec = asRecord(args);
+  if (bare === 'browser_tabs' && rec !== null) {
+    const action = typeof rec.action === 'string' ? rec.action.trim().toLowerCase() : '';
+    if (action === 'list') return 'low';
+  }
+  if (bare === 'browser_navigate' && rec !== null) {
+    const action = typeof rec.action === 'string' ? rec.action.trim().toLowerCase() : '';
+    if (action === 'back' || action === 'forward' || action === 'reload') return 'low';
+  }
+  if (bare === 'browser_batch' && rec !== null && Array.isArray(rec.actions) && rec.actions.length > 0) {
+    let highest: ToolSensitivity = 'low';
+    for (const step of rec.actions) {
+      highest = maxSensitivity(highest, browserBatchStepSensitivity(step));
+    }
+    return highest;
+  }
+  return browserToolSensitivity(toolName);
 }
 
 /** One shared session: never parallelise (avoids double clicks / duplicate typing). */
@@ -90,6 +242,13 @@ export function isMutatingBrowserTool(toolName: string, args?: Record<string, Js
   if (bare === 'browser_tabs' && args !== undefined) {
     const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
     if (action === 'list') return false;
+  }
+  if (bare === 'browser_batch' && args !== undefined && Array.isArray(args.actions) && args.actions.length > 0) {
+    const allWaitOnly = args.actions.every((raw) => {
+      const step = asRecord(raw);
+      return step !== null && typeof step.action === 'string' && step.action.trim().toLowerCase() === 'wait_for';
+    });
+    if (allWaitOnly) return false;
   }
   return BROWSER_MUTATING_TOOLS.includes(bare);
 }
@@ -265,8 +424,18 @@ export function annotateControlClaim(
 export class BrowserToolPolicy {
   canHandle(toolName: string): boolean { return isBrowserTool(toolName); }
   sensitivityLevel(toolName: string): ToolSensitivity { return browserToolSensitivity(toolName); }
+  sensitivityLevelForCall(toolName: string, args: unknown): ToolSensitivity {
+    return browserToolSensitivityForCall(toolName, args);
+  }
+  formatApprovalSummary(toolName: string, args: unknown): string | null {
+    return strip_tool_namespace(toolName) === 'browser_batch'
+      ? formatBrowserBatchApprovalSummary(args)
+      : null;
+  }
   concurrencyClass(toolName: string): ToolConcurrency { return browserToolConcurrency(toolName); }
-  isMutating(toolName: string): boolean { return isMutatingBrowserTool(toolName); }
+  isMutating(toolName: string, args?: Record<string, JsonValue>): boolean {
+    return isMutatingBrowserTool(toolName, args);
+  }
   isUploadRootKind(kind: RuntimeRootKind): boolean { return isUploadRootKind(kind); }
   mimeTypeForName(name: string): string { return mimeTypeForName(name); }
   isPasswordBlocked(error: BridgeError): boolean { return isPasswordBlockedBridgeError(error); }

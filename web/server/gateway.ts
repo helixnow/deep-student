@@ -61,7 +61,11 @@ import {
 } from '../../host/kernel/protocol.ts';
 
 import { decodeRendererMessage, encodeMainMessage } from '../shared/wire.ts';
-import { WebBrowserBridge } from './browser-bridge.ts';
+import {
+  BROWSER_SURFACE_DISCONNECTED_EVENT,
+  BROWSER_SURFACE_RECONNECTED_EVENT,
+  WebBrowserBridge,
+} from './browser-bridge.ts';
 import type { WebSocketConnection } from './ws.ts';
 
 const DEFAULT_MAX_STAGE_UPLOAD_BYTES = 200 * 1024 * 1024;
@@ -850,11 +854,46 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
     }
   };
 
+  // Directed screencast & surface lifecycle routing keyed by WebSocket tab id -> subscribed browserSessionIds.
+  const screencastSubscriptions = new Map<string, Set<string>>();
+
+  const emitBrowserSessionEvent = (
+    eventName: string,
+    payload: unknown,
+    browserSessionId?: string,
+  ): void => {
+    const serialized = JSON.stringify(payload);
+    if (typeof browserSessionId === 'string' && browserSessionId !== '') {
+      let hasAnySubscriber = false;
+      for (const subscribed of screencastSubscriptions.values()) {
+        if (subscribed.size > 0) {
+          hasAnySubscriber = true;
+          break;
+        }
+      }
+      if (hasAnySubscriber) {
+        for (const [tabId, subscribed] of screencastSubscriptions.entries()) {
+          if (subscribed.has(browserSessionId) || subscribed.has('*')) {
+            runtime.emitTo({ kind: 'Webview', label: tabId }, eventName, serialized);
+          }
+        }
+        return;
+      }
+    }
+    runtime.emitTo({ kind: 'Any' }, eventName, serialized);
+  };
+
   const browserBridge = new WebBrowserBridge({
     profileRootDir: join(appDataDir, 'browser-remote-profile'),
     resolveConfiguredCdpUrl,
     onScreencastFrame: (frame) => {
-      runtime.emitTo({ kind: 'Any' }, 'browser:screencast-frame', JSON.stringify(frame));
+      emitBrowserSessionEvent('browser:screencast-frame', frame, frame.browserSessionId);
+    },
+    onSurfaceDisconnected: (payload) => {
+      emitBrowserSessionEvent(BROWSER_SURFACE_DISCONNECTED_EVENT, payload, payload.browserSessionId);
+    },
+    onSurfaceReconnected: (payload) => {
+      emitBrowserSessionEvent(BROWSER_SURFACE_RECONNECTED_EVENT, payload, payload.browserSessionId);
     },
     onNativeEvent: (event, payload) => {
       runtime.sendNativeEvent(
@@ -992,6 +1031,40 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
     const bridge = new InProcessHostBridge({
       onEvent: (event) => {
         syncPluginUiFromEvent(event);
+        if (event.event === 'acr:bridge-request' && tabs.size === 0) {
+          let reqPayload: Record<string, unknown> | null = null;
+          if (event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload)) {
+            reqPayload = event.payload as Record<string, unknown>;
+          } else if (typeof event.payloadJson === 'string') {
+            try {
+              const parsed = JSON.parse(event.payloadJson) as unknown;
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                reqPayload = parsed as Record<string, unknown>;
+              }
+            } catch {
+              reqPayload = null;
+            }
+          }
+          if (reqPayload?.command === 'probe' && typeof reqPayload.correlationId === 'string') {
+            const corrId = reqPayload.correlationId;
+            const token = typeof reqPayload.bridgeToken === 'string' ? reqPayload.bridgeToken : undefined;
+            queueMicrotask(() => {
+              bridge.sendMessage({
+                kind: 'frontend-event',
+                event: `acr:bridge-response:${corrId}`,
+                payload: {
+                  correlationId: corrId,
+                  ...(token !== undefined ? { bridgeToken: token } : {}),
+                  ok: true,
+                  data: { state: 'closed', windowId: null },
+                },
+                target: { kind: 'Any' },
+                source: { window: 'main', webview: 'main' },
+              });
+            });
+            return;
+          }
+        }
         const payloadJson =
           event.payloadJson !== undefined
             ? event.payloadJson
@@ -1209,6 +1282,44 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
           log(`[ws:${tab.id}] malformed wire frame: ${error instanceof Error ? error.message : String(error)}`);
           return;
         }
+        if (typeof decoded === 'object' && decoded !== null && !Array.isArray(decoded)) {
+          const ctrl = decoded as Record<string, unknown>;
+          if (ctrl.type === 'browser:screencast-subscribe') {
+            const sid = typeof ctrl.browserSessionId === 'string' && ctrl.browserSessionId.trim() !== ''
+              ? ctrl.browserSessionId.trim()
+              : '*';
+            let set = screencastSubscriptions.get(tab.id);
+            if (!set) {
+              set = new Set<string>();
+              screencastSubscriptions.set(tab.id, set);
+            }
+            set.add(sid);
+            return;
+          }
+          if (ctrl.type === 'browser:screencast-unsubscribe') {
+            const sid = typeof ctrl.browserSessionId === 'string' ? ctrl.browserSessionId.trim() : '';
+            if (sid === '') {
+              screencastSubscriptions.delete(tab.id);
+            } else {
+              const set = screencastSubscriptions.get(tab.id);
+              set?.delete(sid);
+              if (set && set.size === 0) screencastSubscriptions.delete(tab.id);
+            }
+            return;
+          }
+          if (ctrl.type === 'browser:screencast-ack') {
+            const frameSeq = typeof ctrl.frameSeq === 'number' && Number.isFinite(ctrl.frameSeq)
+              ? ctrl.frameSeq
+              : NaN;
+            const sid = typeof ctrl.browserSessionId === 'string' && ctrl.browserSessionId.trim() !== ''
+              ? ctrl.browserSessionId.trim()
+              : undefined;
+            if (Number.isFinite(frameSeq)) {
+              browserBridge.ackScreencastFrame(frameSeq, sid);
+            }
+            return;
+          }
+        }
         const checked = checkRendererMessage(decoded, MAX_LOCAL_INVOKE_PAYLOAD);
         if (!checked.ok) {
           log(`[ws:${tab.id}] rejected renderer message: ${checked.reason}`);
@@ -1235,6 +1346,7 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
       });
 
       ws.onClose(() => {
+        screencastSubscriptions.delete(tab.id);
         tabs.delete(tab.id);
         runtime.webviewGone(tab.id, 'window-closed');
       });

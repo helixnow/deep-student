@@ -86,7 +86,7 @@ describe('src/cmd/web_search.rs feature flag command shaping', () => {
     const release = openFlags(file);
     try {
       expect(release.commands.isFeatureEnabled({ featureName: 'ui.workbench_browser' })).toBe(true);
-      expect(release.commands.isFeatureEnabled({ featureName: 'tools.browser_agent' })).toBe(false);
+      expect(release.commands.isFeatureEnabled({ featureName: 'tools.browser_agent' })).toBe(true);
 
       expect(deriveBrowserEffectiveCapability({
         workbenchRaw: null,
