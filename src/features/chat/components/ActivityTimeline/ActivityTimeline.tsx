@@ -27,6 +27,8 @@ import {
   CaretUpDown,
   CircleNotch,
   CheckCircle,
+  Globe,
+  HandPalm,
   ShieldCheck,
   WarningCircle,
   Warning,
@@ -43,7 +45,17 @@ import { blockRegistry } from '../../registry/blockRegistry';
 import { RETRIEVAL_BLOCK_TYPES } from './types';
 import { TodoListPanel, type TodoStep, type TodoListOutput } from '../../plugins/blocks/todoList';
 import { NoteToolPreview, isNoteTool, type NoteToolPreviewProps } from './NoteToolPreview';
-import { isTemplateVisualOutput, TemplateToolOutput } from '../../plugins/blocks/components';
+import {
+  BrowserHandoffCard,
+  BrowserScreenshotSummary,
+  BrowserStepMicroCard,
+  extractBrowserHandoffData,
+  extractBrowserScreenshotSummary,
+  isTemplateVisualOutput,
+  TemplateToolOutput,
+  type BrowserHandoffData,
+} from '../../plugins/blocks/components';
+import { summarizeBrowserToolBlock } from '../agent-task/blocksDigest';
 import {
   getExternalToolProviderName,
   getReadableToolName,
@@ -157,6 +169,8 @@ interface TimelineNodeData {
   isPreparing?: boolean;
   /** Consecutive, ordinary tool nodes presented as one compact timeline entry. */
   toolNodes?: TimelineNodeData[];
+  /** Consecutive browser_* tool nodes rendered with BrowserStepMicroCard. */
+  isBrowserGroup?: boolean;
   // todoList 特有（聚合多个 todo 工具块）
   todoBlocks?: Block[];
   todoSteps?: TodoStep[];
@@ -177,9 +191,137 @@ const RETRIEVAL_TOOL_NAMES: Record<string, string> = {
   academic_search: 'builtin-arxiv_search',
 };
 
+function isBrowserTimelineTool(toolName: string | undefined): boolean {
+  if (!toolName) return false;
+  const short = toolName.replace(/^builtin[-:]/, '');
+  return short.startsWith('browser_');
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function unwrapTimelineOutputRecord(output: unknown): Record<string, unknown> | null {
+  const root = asPlainRecord(output);
+  if (!root) return null;
+  return asPlainRecord(root.result) ?? root;
+}
+
+function firstTimelineString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractTimelineUrlHost(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) return undefined;
+  try {
+    return new URL(rawUrl).host || rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function extractNodeBrowserHandoff(
+  node: TimelineNodeData,
+  sessionId?: string,
+): BrowserHandoffData | null {
+  const isBrowser = isBrowserTimelineTool(node.toolName);
+  if (!isBrowser && node.toolOutput === undefined) return null;
+  return extractBrowserHandoffData(
+    node.toolOutput,
+    isBrowser ? node.toolError : undefined,
+    {
+      chatSessionId: sessionId || undefined,
+      messageId: node.block.messageId,
+      variantId: (node.block as Block & { variantId?: string | null }).variantId ?? null,
+      blockId: node.block.id,
+      toolCallId: node.block.toolCallId,
+      url: typeof node.toolInput?.url === 'string' ? node.toolInput.url : undefined,
+    },
+  );
+}
+
+function isBrowserWaitingUserNode(node: TimelineNodeData): boolean {
+  const handoff = extractNodeBrowserHandoff(node);
+  return Boolean(handoff && !handoff.handbackResumed);
+}
+
+function formatBrowserNodeHeaderHint(
+  node: TimelineNodeData,
+  t: (key: string, options?: Record<string, unknown>) => string,
+): string | undefined {
+  if (!isBrowserTimelineTool(node.toolName)) return undefined;
+  const short = node.toolName!.replace(/^builtin[-:]/, '');
+  const outputObj = unwrapTimelineOutputRecord(node.toolOutput);
+  const waitingReason = asPlainRecord(outputObj?.waiting_user_reason)
+    ?? asPlainRecord(outputObj?.waitingUserReason);
+  const rawUrl = firstTimelineString(
+    outputObj?.url,
+    node.toolInput?.url,
+    outputObj?.origin,
+    waitingReason?.origin,
+  );
+  const host = extractTimelineUrlHost(rawUrl);
+
+  if (short === 'browser_batch') {
+    const actions = Array.isArray(node.toolInput?.actions)
+      ? (node.toolInput.actions as Array<Record<string, unknown>>)
+      : [];
+    const stepCount =
+      typeof outputObj?.executed_steps === 'number' && Number.isFinite(outputObj.executed_steps)
+        ? outputObj.executed_steps
+        : actions.length;
+    const actionLabels = actions
+      .slice(0, 2)
+      .map((item) => {
+        if (!item || typeof item !== 'object') return '';
+        const verb = firstTimelineString(item.kind, item.action, item.type);
+        const elem = firstTimelineString(item.element, item.title, item.key);
+        if (verb && elem) return `${verb}: ${elem}`;
+        return elem || verb || '';
+      })
+      .filter(Boolean)
+      .join(', ');
+    const stepLabel = stepCount > 0
+      ? t('blocks.mcpTool.browserMicroCard.stepsCount', { count: stepCount, ns: 'chatV2' })
+      : undefined;
+    const joined = [host, stepLabel, actionLabels].filter(Boolean).join(' · ');
+    return joined || undefined;
+  }
+
+  if (short === 'browser_tabs') {
+    const tabAction = firstTimelineString(outputObj?.tab_action, outputObj?.tabAction, node.toolInput?.action);
+    const joined = [host, tabAction].filter(Boolean).join(' · ');
+    return joined || undefined;
+  }
+
+  const target = firstTimelineString(
+    node.toolInput?.element,
+    outputObj?.title,
+    node.toolInput?.title,
+    node.toolInput?.filename,
+    node.toolInput?.text,
+    node.toolInput?.key,
+    node.toolInput?.ref,
+  );
+  const dedupedTarget =
+    target && target !== host && target !== rawUrl
+      ? (target.length > 42 ? `${target.slice(0, 42)}…` : target)
+      : undefined;
+
+  const joined = [host, dedupedTarget].filter(Boolean).join(' · ');
+  return joined || undefined;
+}
+
 function toLiveActivityItem(node: TimelineNodeData): LiveActivityItem & { node: TimelineNodeData } {
   const rawBlock = node.block as Block & { requiresUserAction?: boolean };
   const normalizedTool = node.toolName?.replace(/^builtin[-:]/, '') ?? '';
+  const waitingUserHandoff = isBrowserWaitingUserNode(node);
   const isInteractiveTool =
     node.type === 'askUser' ||
     normalizedTool === 'ask_user' ||
@@ -194,7 +336,7 @@ function toLiveActivityItem(node: TimelineNodeData): LiveActivityItem & { node: 
     kind: isInteractiveTool ? (normalizedTool || 'ask_user') : node.type === 'thinking' ? 'thinking' : 'tool',
     toolName: node.toolName,
     status: node.toolStatus ?? node.block.status,
-    requiresUserAction: rawBlock.requiresUserAction,
+    requiresUserAction: Boolean(rawBlock.requiresUserAction || waitingUserHandoff),
     startedAtMs: node.block.startedAt,
     endedAtMs: node.block.endedAt,
     input: node.toolInput,
@@ -202,8 +344,48 @@ function toLiveActivityItem(node: TimelineNodeData): LiveActivityItem & { node: 
   };
 }
 
+function canMergeBrowserNode(node: TimelineNodeData | undefined): node is TimelineNodeData {
+  return node?.type === 'tool'
+    && isBrowserTimelineTool(node.toolName)
+    && !isInteractiveActivityItem(toLiveActivityItem(node));
+}
+
+function mergeConsecutiveBrowserNodes(nodes: TimelineNodeData[]): TimelineNodeData[] {
+  const merged: TimelineNodeData[] = [];
+
+  for (let index = 0; index < nodes.length;) {
+    const node = nodes[index];
+    if (!canMergeBrowserNode(node)) {
+      merged.push(node);
+      index += 1;
+      continue;
+    }
+
+    const group = [node];
+    while (canMergeBrowserNode(nodes[index + group.length])) {
+      group.push(nodes[index + group.length]);
+    }
+
+    if (group.length === 1) {
+      merged.push(node);
+    } else {
+      merged.push({
+        id: `browser-group-${group[0].id}-${group[group.length - 1].id}`,
+        type: 'toolGroup',
+        isBrowserGroup: true,
+        block: group[0].block,
+        toolNodes: group,
+      });
+    }
+    index += group.length;
+  }
+
+  return merged;
+}
+
 function canMergeToolNode(node: TimelineNodeData | undefined): node is TimelineNodeData {
   return node?.type === 'tool'
+    && !isBrowserTimelineTool(node.toolName)
     && !isTodoTool(node.toolName)
     && !isNoteTool(node.toolName)
     && !isAttemptCompletionTool(node.toolName)
@@ -462,11 +644,13 @@ function blocksToTimelineNodes(
     }
   }
 
-  if (nodes.length > LIVE_ACTIVITY_VISIBLE_ROWS) {
-    return nodes;
+  const browserMergedNodes = mergeConsecutiveBrowserNodes(nodes);
+
+  if (browserMergedNodes.length > LIVE_ACTIVITY_VISIBLE_ROWS) {
+    return browserMergedNodes;
   }
 
-  return mergeConsecutiveToolNodes(nodes);
+  return mergeConsecutiveToolNodes(browserMergedNodes);
 }
 
 // ============================================================================
@@ -858,8 +1042,21 @@ function formatParamPreview(value: unknown): string {
 // 改善通用工具输出的可读性，特别是含 items 数组的列表/搜索结果
 // ============================================================================
 
-const ToolOutputSummary: React.FC<{ output: unknown }> = ({ output }) => {
+const ToolOutputSummary: React.FC<{ output: unknown; forceScreenshotTool?: boolean }> = ({
+  output,
+  forceScreenshotTool = false,
+}) => {
   const { t } = useTranslation('chatV2');
+
+  const screenshotSummary = extractBrowserScreenshotSummary(output, { forceScreenshotTool });
+  if (screenshotSummary) {
+    return <BrowserScreenshotSummary data={screenshotSummary} />;
+  }
+
+  const browserHandoff = extractBrowserHandoffData(output);
+  if (browserHandoff) {
+    return <BrowserHandoffCard data={browserHandoff} />;
+  }
 
   if (output && typeof output === 'object' && !Array.isArray(output)) {
     const root = output as Record<string, unknown>;
@@ -1000,7 +1197,26 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
   const { t } = useTranslation(['chatV2', 'common']);
   const disclosureMotion = useDisclosureMotion();
   const contentId = useId();
-  const [isExpanded, setIsExpanded] = useState(false);
+  const normalizedToolShort = node.toolName?.replace(/^builtin[-:]/, '') ?? '';
+  const isBrowserTool = isBrowserTimelineTool(node.toolName);
+  const browserHandoff = useMemo(
+    () => extractNodeBrowserHandoff(node, sessionId),
+    [node, sessionId],
+  );
+  const isWaitingUser = Boolean(browserHandoff && !browserHandoff.handbackResumed);
+  const browserScreenshot = useMemo(
+    () =>
+      extractBrowserScreenshotSummary(node.toolOutput, {
+        forceScreenshotTool: normalizedToolShort === 'browser_screenshot',
+      }),
+    [node.toolOutput, normalizedToolShort],
+  );
+  const browserHeaderHint = useMemo(
+    () => formatBrowserNodeHeaderHint(node, t),
+    [node, t],
+  );
+
+  const [isExpanded, setIsExpanded] = useState(() => isWaitingUser);
   // 用户手动展开/收起后不再自动接管（与 ThinkingNodeContent 一致的心智）
   const isManuallyControlled = useRef(false);
 
@@ -1014,16 +1230,21 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
   // 🔧 P7修复：isRunning 需要同时满足 toolStatus='running' 和 isStreaming=true
   // 避免数据恢复后（activeBlockIds 为空）工具块错误显示加载状态
   const isRunning = node.toolStatus === 'running' && isStreaming;
-  const isError = node.toolStatus === 'error';
+  const isError = node.toolStatus === 'error' && !isWaitingUser;
   // 本会话内确实运行过（区别于历史数据恢复），用于「失败后保持展开」判定
   const wasRunningRef = useRef(false);
 
   // 🆕 F-P1：运行中的工具自动展开细节区（流式输出/参数可见），完成后自动收起；
   // 延迟 400ms 触发，避免快速完成的工具闪烁。
-  // 本会话运行过且以失败结束的工具保持展开，错误信息不被自动折叠吞掉
-  // （历史恢复的错误节点不受影响，仍默认折叠）。
+  // 当浏览器工具处于 waiting_user 人机交接态时，严禁自动折叠收起。
   useEffect(() => {
     if (isPreparing || isRunning) wasRunningRef.current = true;
+    if (isWaitingUser) {
+      if (!isManuallyControlled.current) {
+        setIsExpanded(true);
+      }
+      return undefined;
+    }
     if (isManuallyControlled.current) return;
     if (isPreparing || isRunning) {
       const timer = setTimeout(() => {
@@ -1037,9 +1258,8 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
       setIsExpanded(true);
     }
     return undefined;
-  }, [isPreparing, isRunning, isError]);
+  }, [isPreparing, isRunning, isError, isWaitingUser]);
   const isSuccess = node.toolStatus === 'success';
-  const normalizedToolShort = node.toolName?.replace(/^builtin[-:]/, '') ?? '';
   const pendingApproval =
     pendingBlockingInteraction?.kind === 'tool_approval' &&
     !pendingBlockingInteraction.resolvedStatus &&
@@ -1087,6 +1307,9 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
     if (pendingApproval) {
       return t('approval.awaitingApproval', { ns: 'chatV2' });
     }
+    if (isWaitingUser) {
+      return t('timeline.tool.waitingUser', { ns: 'chatV2' });
+    }
     // 🆕 2026-01-16: preparing 状态显示“正在准备...”
     if (isPreparing) {
       return t('timeline.tool.preparing', { ns: 'chatV2' });
@@ -1101,7 +1324,7 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
       return t('timeline.tool.success', { ns: 'chatV2' });
     }
     return t('timeline.tool.pending', { ns: 'chatV2' });
-  }, [pendingApproval, isPreparing, isRunning, isError, isSuccess, t]);
+  }, [pendingApproval, isWaitingUser, isPreparing, isRunning, isError, isSuccess, t]);
 
   const durationText = useMemo(() => {
     if (!isSuccess || durationMs === undefined) return '';
@@ -1115,23 +1338,25 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
     isRunning,
   );
 
-  // 获取状态图标 - 错误显示警示，成功显示轻量对勾
+  // 获取状态图标 - 人机交接显示手掌，错误显示警示，成功显示轻量对勾
   const StatusIcon = useMemo(() => {
+    if (isWaitingUser) return HandPalm;
     if (isError) return WarningCircle;
     if (isSuccess) return CheckCircle;
     return null;
-  }, [isError, isSuccess]);
+  }, [isWaitingUser, isError, isSuccess]);
 
   // 获取状态颜色
   const statusColor = useMemo(() => {
     if (shellDescriptor?.tone === 'error') return 'text-destructive';
     if (shellDescriptor?.tone === 'success') return 'text-success';
+    if (isWaitingUser) return 'text-warning';
     if (isPreparing) return 'text-primary';
     if (isRunning) return 'text-primary';
     if (isError) return 'text-destructive';
     if (isSuccess) return 'text-success';
     return 'text-muted-foreground';
-  }, [shellDescriptor?.tone, isPreparing, isRunning, isError, isSuccess]);
+  }, [shellDescriptor?.tone, isWaitingUser, isPreparing, isRunning, isError, isSuccess]);
 
   // 是否有详细信息可展开（运行中有流式内容时也可展开查看实时输出）
   const hasDetails = !!(node.toolInput && Object.keys(node.toolInput).length > 0) ||
@@ -1194,14 +1419,22 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
               </span>
             </ToolActivitySweep>
           )}
-          {!shellDescriptor && typeof (
+          {!shellDescriptor && browserHeaderHint ? (
+            <span
+              data-testid="timeline-browser-node-summary"
+              className="truncate font-mono text-xs text-muted-foreground/80"
+              title={browserHeaderHint}
+            >
+              {browserHeaderHint}
+            </span>
+          ) : !shellDescriptor && typeof (
             node.toolInput?.path ??
             node.toolInput?.filePath ??
             node.toolInput?.file_path ??
             node.toolInput?.query ??
             node.toolInput?.pattern ??
             node.toolInput?.label
-          ) === 'string' && (
+          ) === 'string' ? (
             <span className="truncate font-mono text-xs text-muted-foreground/80">
               {String(
                 node.toolInput?.path ??
@@ -1212,7 +1445,7 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
                 node.toolInput?.label
               )}
             </span>
-          )}
+          ) : null}
 
           {!shellDescriptor && (isPreparing || isRunning) ? (
             <>
@@ -1273,9 +1506,17 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
           </div>
         )}
 
+        {/* 浏览器 waiting_user 原位交接卡片：绝不自动折叠收起，即使在 error 分支也直接呈现可操作卡片 */}
+        {isWaitingUser && browserHandoff && (
+          <BrowserHandoffCard
+            data={browserHandoff}
+            className="mt-1"
+          />
+        )}
+
         {/* 展开的详细信息 */}
         <AnimatePresence initial={false}>
-          {isExpanded && hasDetails && (
+          {isExpanded && hasDetails && !isWaitingUser && (
             <motion.div
               {...disclosureMotion}
               id={contentId}
@@ -1350,17 +1591,24 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
                   )}
 
                   {/* 输出结果摘要 */}
-                  {isSuccess && node.toolOutput !== undefined && (
+                  {(isSuccess || browserScreenshot || browserHandoff?.handbackResumed) && node.toolOutput !== undefined && (
                     <div className="space-y-1">
                       <div className="flex items-center gap-1 text-muted-foreground">
                         <CaretRight size={12} />
                         <span>{t('timeline.tool.output', { ns: 'chatV2' })}</span>
                       </div>
                       <div className="pl-4 text-muted-foreground">
-                        {isTemplateVisualOutput(node.toolOutput) ? (
+                        {browserScreenshot ? (
+                          <BrowserScreenshotSummary data={browserScreenshot} />
+                        ) : browserHandoff?.handbackResumed ? (
+                          <BrowserHandoffCard data={browserHandoff} />
+                        ) : isTemplateVisualOutput(node.toolOutput) ? (
                           <TemplateToolOutput output={node.toolOutput} />
                         ) : (
-                          <ToolOutputSummary output={node.toolOutput} />
+                          <ToolOutputSummary
+                            output={node.toolOutput}
+                            forceScreenshotTool={normalizedToolShort === 'browser_screenshot'}
+                          />
                         )}
                       </div>
                     </div>
@@ -1393,27 +1641,51 @@ interface ToolGroupNodeContentProps {
   isStreaming: boolean;
 }
 
+const EMPTY_TIMELINE_TOOL_NODES: TimelineNodeData[] = [];
+
 const ToolGroupNodeContent: React.FC<ToolGroupNodeContentProps> = ({ node, isFirst, isLast, isStreaming }) => {
   const { t } = useTranslation('chatV2');
   const disclosureMotion = useDisclosureMotion();
   const contentId = useId();
-  const toolNodes = node.toolNodes ?? [];
+  const toolNodes = node.toolNodes ?? EMPTY_TIMELINE_TOOL_NODES;
+  const isBrowserGroup = Boolean(
+    node.isBrowserGroup
+    || (toolNodes.length > 0 && toolNodes.every((toolNode) => isBrowserTimelineTool(toolNode.toolName))),
+  );
   const isActive = toolNodes.some((toolNode) =>
     (toolNode.isPreparing || toolNode.toolStatus === 'running') && isStreaming,
   );
   const hasError = toolNodes.some((toolNode) => toolNode.toolStatus === 'error');
-  const [isExpanded, setIsExpanded] = useState(() => isActive || hasError);
+  const [isExpanded, setIsExpanded] = useState(() => (isBrowserGroup ? hasError : (isActive || hasError)));
   const [expandedShellId, setExpandedShellId] = useState<string | null>(null);
   const isManuallyControlled = useRef(false);
 
   useEffect(() => {
     if (isManuallyControlled.current) return;
+    if (isBrowserGroup) {
+      if (hasError) {
+        setIsExpanded(true);
+      } else if (shouldAutoCollapseTimelineOnComplete(hasError, isManuallyControlled.current)) {
+        setIsExpanded(false);
+      }
+      return;
+    }
     if (isActive || hasError) {
       setIsExpanded(true);
     } else if (shouldAutoCollapseTimelineOnComplete(hasError, isManuallyControlled.current)) {
       setIsExpanded(false);
     }
-  }, [isActive, hasError]);
+  }, [isActive, hasError, isBrowserGroup]);
+
+  const browserDigestEntries = useMemo(
+    () =>
+      isBrowserGroup
+        ? toolNodes
+            .map((toolNode) => summarizeBrowserToolBlock(toolNode.block))
+            .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+        : [],
+    [isBrowserGroup, toolNodes],
+  );
 
   const summary = t('timeline.tool.groupSummary', { count: toolNodes.length });
   const turnActivitySummary = useMemo(() => {
@@ -1443,35 +1715,52 @@ const ToolGroupNodeContent: React.FC<ToolGroupNodeContentProps> = ({ node, isFir
       contentId={contentId}
       icon={
         <ToolActivitySweep active={isActive}>
-          <SquaresFour size={14} className="text-muted-foreground" />
+          {isBrowserGroup ? (
+            <Globe size={14} className="text-muted-foreground" />
+          ) : (
+            <SquaresFour size={14} className="text-muted-foreground" />
+          )}
         </ToolActivitySweep>
       }
     >
-      <DsButton
-        variant="ghost"
-        size="sm"
-        onClick={() => {
-          isManuallyControlled.current = true;
-          setIsExpanded((value) => !value);
-        }}
-        aria-expanded={isExpanded}
-        aria-controls={contentId}
-        className="activity-timeline-tool-trigger activity-timeline-summary !h-7 !min-h-0 !justify-start !gap-1.5 !px-0 !py-0 !leading-7 text-muted-foreground hover:!bg-transparent hover:text-foreground [@media(pointer:coarse)]:relative [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:inset-x-0 [@media(pointer:coarse)]:after:-inset-y-2 [@media(pointer:coarse)]:after:content-['']"
-      >
-        <ToolActivitySweep active={isActive} className="activity-timeline-tool-name min-w-0">
-          <span className="activity-timeline-tool-name truncate">{summary}</span>
-        </ToolActivitySweep>
-        {!isActive && turnActivitySummary.summaryText && (
-          <span
-            data-testid="timeline-turn-activity-summary"
-            className="activity-timeline-status truncate font-mono tabular-nums text-muted-foreground/70"
-          >
-            {formatTurnActivitySummary(turnActivitySummary, t)}
-          </span>
-        )}
-        <span className="activity-timeline-status text-muted-foreground/70">{groupStatus}</span>
-        <CaretRight size={12} className={cn('transition-transform', isExpanded && 'rotate-90')} aria-hidden="true" />
-      </DsButton>
+      {isBrowserGroup ? (
+        <BrowserStepMicroCard
+          entries={browserDigestEntries}
+          status={isActive ? 'running' : hasError ? 'error' : 'success'}
+          isExpanded={isExpanded}
+          contentId={contentId}
+          onToggleExpand={() => {
+            isManuallyControlled.current = true;
+            setIsExpanded((value) => !value);
+          }}
+        />
+      ) : (
+        <DsButton
+          variant="ghost"
+          size="sm"
+          onClick={() => {
+            isManuallyControlled.current = true;
+            setIsExpanded((value) => !value);
+          }}
+          aria-expanded={isExpanded}
+          aria-controls={contentId}
+          className="activity-timeline-tool-trigger activity-timeline-summary !h-7 !min-h-0 !justify-start !gap-1.5 !px-0 !py-0 !leading-7 text-muted-foreground hover:!bg-transparent hover:text-foreground [@media(pointer:coarse)]:relative [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:inset-x-0 [@media(pointer:coarse)]:after:-inset-y-2 [@media(pointer:coarse)]:after:content-['']"
+        >
+          <ToolActivitySweep active={isActive} className="activity-timeline-tool-name min-w-0">
+            <span className="activity-timeline-tool-name truncate">{summary}</span>
+          </ToolActivitySweep>
+          {!isActive && turnActivitySummary.summaryText && (
+            <span
+              data-testid="timeline-turn-activity-summary"
+              className="activity-timeline-status truncate font-mono tabular-nums text-muted-foreground/70"
+            >
+              {formatTurnActivitySummary(turnActivitySummary, t)}
+            </span>
+          )}
+          <span className="activity-timeline-status text-muted-foreground/70">{groupStatus}</span>
+          <CaretRight size={12} className={cn('transition-transform', isExpanded && 'rotate-90')} aria-hidden="true" />
+        </DsButton>
+      )}
 
       <AnimatePresence initial={false}>
         {isExpanded && (
@@ -1570,19 +1859,50 @@ const ToolGroupNodeContent: React.FC<ToolGroupNodeContentProps> = ({ node, isFir
                   );
                 }
 
+                const stepShortName = toolNode.toolName?.replace(/^builtin[-:]/, '') ?? '';
+                const stepBrowserHint = formatBrowserNodeHeaderHint(toolNode, t);
+                const stepScreenshot = extractBrowserScreenshotSummary(toolNode.toolOutput, {
+                  forceScreenshotTool: stepShortName === 'browser_screenshot',
+                });
+
                 return (
-                  <div key={toolNode.id} className="grid min-w-0 grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-1.5">
-                    <ToolActivitySweep active={isToolActive} className="h-4 w-4 items-center justify-center">
-                      <ToolIcon size={13} className="text-muted-foreground" />
-                    </ToolActivitySweep>
-                    <ToolActivitySweep active={isToolActive} className="activity-timeline-tool-name min-w-0">
-                      <span className="activity-timeline-tool-name block truncate">
-                        {getReadableToolName(toolNode.toolName || '', t, {
-                          providerName: getExternalToolProviderName(toolNode.toolInput),
-                        })}
-                      </span>
-                    </ToolActivitySweep>
-                    <span className="activity-timeline-status shrink-0 text-muted-foreground/70">{toolStatus}</span>
+                  <div key={toolNode.id} className="space-y-1.5">
+                    <div className="grid min-w-0 grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-1.5">
+                      <ToolActivitySweep active={isToolActive} className="h-4 w-4 items-center justify-center">
+                        <ToolIcon size={13} className="text-muted-foreground" />
+                      </ToolActivitySweep>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <ToolActivitySweep active={isToolActive} className="activity-timeline-tool-name shrink-0">
+                          <span className="activity-timeline-tool-name block truncate">
+                            {getReadableToolName(toolNode.toolName || '', t, {
+                              providerName: getExternalToolProviderName(toolNode.toolInput),
+                            })}
+                          </span>
+                        </ToolActivitySweep>
+                        {stepBrowserHint && (
+                          <span
+                            className="min-w-0 truncate font-mono text-caption text-muted-foreground/80"
+                            title={stepBrowserHint}
+                          >
+                            {stepBrowserHint}
+                          </span>
+                        )}
+                      </div>
+                      <span className="activity-timeline-status shrink-0 text-muted-foreground/70">{toolStatus}</span>
+                    </div>
+                    {stepScreenshot && (
+                      <div className="pl-[22px]">
+                        <BrowserScreenshotSummary data={stepScreenshot} />
+                      </div>
+                    )}
+                    {toolNode.toolStatus === 'error' && toolNode.toolError && (
+                      <div
+                        data-testid="timeline-grouped-tool-error"
+                        className="pl-[22px] text-caption leading-snug text-destructive"
+                      >
+                        {toolNode.toolError}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1765,20 +2085,25 @@ export const ActivityTimeline: React.FC<ActivityTimelineProps> = ({
     [blocks, t, isStreaming]
   );
 
+  const hasWaitingUserHandoff = useMemo(
+    () => nodes.some((node) => isBrowserWaitingUserNode(node)),
+    [nodes],
+  );
+
   useEffect(() => {
     const startedNewStream = !prevIsStreamingRef.current && isStreaming;
     const switchedTurn = prevTurnAnchorIdRef.current !== turnAnchorId;
     prevIsStreamingRef.current = isStreaming;
     prevTurnAnchorIdRef.current = turnAnchorId;
 
-    if (switchedTurn) {
+    if (switchedTurn || hasWaitingUserHandoff) {
       setIsTimelineCollapsed(false);
     }
 
     if (startedNewStream || switchedTurn || nodes.length <= LIVE_ACTIVITY_VISIBLE_ROWS) {
       setIsWindowExpandedAll(false);
     }
-  }, [isStreaming, nodes.length, turnAnchorId]);
+  }, [hasWaitingUserHandoff, isStreaming, nodes.length, turnAnchorId]);
 
   const windowSlice = useMemo(() => {
     const items = nodes.map((node) => toLiveActivityItem(node));

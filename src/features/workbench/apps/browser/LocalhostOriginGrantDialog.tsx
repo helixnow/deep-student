@@ -51,7 +51,7 @@ export const LocalhostOriginGrantDialog: React.FC<LocalhostOriginGrantDialogProp
             size={20}
             weight="bold"
             aria-hidden
-            className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400"
+            className="mt-0.5 shrink-0 text-warning"
           />
           <div className="min-w-0 flex-1 space-y-1.5">
             <h2 className="text-sm font-semibold text-foreground">
@@ -111,10 +111,11 @@ export const LocalhostOriginGrantDialog: React.FC<LocalhostOriginGrantDialogProp
             {t('browser.localAccess.allowOnce', { defaultValue: '仅本次允许' })}
           </DsButton>
           <DsButton
-            variant="primary"
+            variant="ghost"
             size="sm"
             disabled={submitting}
             onClick={() => onGrant('session')}
+            className="border border-primary/35 bg-primary/10 font-medium text-primary hover:bg-primary/15"
             data-testid="wb-browser-grant-session-btn"
           >
             {submitting

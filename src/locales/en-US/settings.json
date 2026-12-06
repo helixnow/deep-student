@@ -3621,13 +3621,13 @@
     }
   },
   "workbenchBrowserCdpUrl": {
-    "title": "Remote CDP Endpoint",
-    "desc": "Chrome DevTools Protocol endpoint for WebUI mode or an external Chromium instance (supports http(s):// and ws(s)://). The DS_BROWSER_CDP_URL environment variable takes precedence.",
+    "title": "External Browser Endpoint",
+    "desc": "Remote browser connection address for self-hosted web mode or an external Chromium runtime (supports http(s):// and ws(s)://). The DS_BROWSER_CDP_URL environment variable takes precedence.",
     "placeholder": "http://127.0.0.1:9222",
     "save": "Save",
     "clear": "Clear",
-    "saved": "Remote CDP endpoint saved",
-    "cleared": "Remote CDP endpoint cleared",
+    "saved": "External browser endpoint saved",
+    "cleared": "External browser endpoint cleared",
     "invalidUrl": "Enter a valid URL starting with http://, https://, ws://, or wss://"
   }
 }

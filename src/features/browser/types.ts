@@ -38,6 +38,7 @@ export interface BrowserSavePageResult {
   url?: string;
   bibtex?: string | null;
   doi?: string | null;
+  pdfUrl?: string | null;
   disposition?: string | null;
   vectorIndexQueued?: boolean;
   error?: string | null;
@@ -58,6 +59,57 @@ export interface BrowserRegionCaptureResult {
   height: number;
   url?: string;
   title?: string;
+  semanticMarkdown?: string;
+  rawTexList?: string[];
+  codeBlocks?: string[];
+  nodeSummary?: string | null;
+  snappedRect?: BrowserCaptureRegionRect | null;
+}
+
+export type BrowserVideoAction =
+  | 'inspect'
+  | 'seek'
+  | 'set_rate'
+  | 'toggle_play'
+  | 'play'
+  | 'pause';
+
+export interface BrowserVideoState {
+  hasVideo: boolean;
+  currentTime: number;
+  duration: number;
+  paused: boolean;
+  playbackRate: number;
+  activeCaptionText?: string | null;
+  rect?: BrowserCaptureRegionRect | null;
+}
+
+export interface BrowserVideoControlOptions {
+  action: BrowserVideoAction;
+  timeSec?: number;
+  playbackRate?: number;
+}
+
+export interface BrowserVideoMomentCaptureResult {
+  ok: boolean;
+  imageDataUrl: string;
+  currentTime: number;
+  duration: number;
+  playbackRate?: number;
+  pageUrl: string;
+  pageTitle: string;
+  canonicalTimestampUrl?: string;
+  activeCaptionText?: string | null;
+  drmProtected?: boolean;
+  error?: string | null;
+}
+
+export interface BrowserPendingAnchorReveal {
+  mode: 'video' | 'webpage';
+  url: string;
+  highlightUrl?: string;
+  timeSec?: number;
+  createdAt: number;
 }
 
 export interface BrowserImportDownloadResult {
@@ -108,6 +160,8 @@ export type BrowserContextMenuLearningAction =
 export interface BrowserContextMenuLearningPayload {
   action: BrowserContextMenuLearningAction;
   selectionText: string;
+  semanticMarkdown?: string;
+  rawTexList?: string[];
   pageUrl: string;
   pageTitle: string;
   sessionId?: string | null;
@@ -158,6 +212,7 @@ export interface BrowserScreencastFrame {
   width: number;
   height: number;
   timestamp: number;
+  frameSeq?: number;
   sessionId?: number;
 }
 
@@ -329,6 +384,12 @@ export interface BrowserSessionState extends BrowserSessionSnapshot {
   pendingDownloadNotice: BrowserDownloadFinishedNotification | null;
   /** 被私网策略拦截的本地/内网来源（供按需授权弹窗展示） */
   pendingLocalOriginPrompt: BrowserBlockedLocalOriginPrompt | null;
+  /** 当前活跃标签页检测到的 HTML5 <video> 状态（供网课伴读条展示） */
+  activeVideo: BrowserVideoState | null;
+  /** 跨插件语义锚点唤起后的待执行跳转/精准进度定位 */
+  pendingAnchorReveal: BrowserPendingAnchorReveal | null;
+  /** 缓存的视口静帧替身 DataURL（供模态框/浮层遮挡时零闪烁切换） */
+  cachedSurfaceSnapshotUrl: string | null;
 }
 
 export interface BrowserDownloadObservation {
@@ -385,5 +446,7 @@ export type BrowserCommandName =
   | 'browser_grant_local_access'
   | 'browser_handle_dialog'
   | 'browser_capture_region'
+  | 'browser_video_control'
+  | 'browser_capture_video_moment'
   | 'browser_screencast_ack'
   | 'browser_reconnect_remote';

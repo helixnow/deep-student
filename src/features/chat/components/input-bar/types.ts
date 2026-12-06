@@ -370,6 +370,19 @@ export interface InputBarUIProps {
   webSearchEnabled?: boolean;
   onWebSearchEnabledChange?: (enabled: boolean) => void | Promise<void>;
 
+  /** 内置浏览器已打开标签页列表（用于 `+` 菜单一键附加单个或全部标签页上下文） */
+  browserTabs?: ReadonlyArray<{
+    id: string;
+    title: string;
+    url: string;
+    host?: string;
+    active?: boolean;
+    attached?: boolean;
+  }>;
+  onAttachBrowserTab?: (tabId: string) => void | Promise<void>;
+  onAttachAllBrowserTabs?: () => void | Promise<void>;
+  onRefreshBrowserTabs?: () => void | Promise<void>;
+
   // ========== PDF 页码引用（精准提问） ==========
 
   /** 当前选中的 PDF 页码引用 */

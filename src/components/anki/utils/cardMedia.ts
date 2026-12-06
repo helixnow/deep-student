@@ -57,16 +57,25 @@ export function isVideoMediaRef(ref: string): boolean {
   return VIDEO_MEDIA_EXT_RE.test(ref.trim());
 }
 
+export function isVfsMediaRef(path: string): boolean {
+  return /^vfs:\/\/[A-Za-z0-9._-]+$/i.test(path.trim());
+}
+
 export function isAnkiMediaRef(path: string): boolean {
   const trimmed = path.trim();
   if (!trimmed || REMOTE_OR_DATA_SCHEME_RE.test(trimmed)) return false;
+  if (isVfsMediaRef(trimmed)) return true;
   if (/[\\/]anki_media[\\/]/i.test(trimmed)) return true;
   if (/^anki-media:\/\//i.test(trimmed)) return true;
   return !/[\\/:]/.test(trimmed) && SUPPORTED_MEDIA_EXT_RE.test(trimmed);
 }
 
 export function mediaBasename(path: string): string {
-  const cleaned = path.trim().replace(/^anki-media:\/\/\/?/i, '').split(/[?#]/)[0] ?? path;
+  const cleaned =
+    path
+      .trim()
+      .replace(/^(?:anki-media|vfs):\/\/\/?/i, '')
+      .split(/[?#]/)[0] ?? path;
   const parts = cleaned.split(/[\\/]/);
   return parts[parts.length - 1] ?? cleaned;
 }
@@ -76,7 +85,27 @@ function loadMediaDataUrlOnce(path: string): Promise<string | null> {
   if (resolved) return Promise.resolve(resolved);
   const cached = cache.get(path);
   if (cached) return cached;
-  const pending = invoke<string>('read_anki_media', { path })
+  const trimmed = path.trim();
+  const pending = (
+    isVfsMediaRef(trimmed)
+      ? (async () => {
+          const fileId = trimmed.replace(/^vfs:\/\/\/?/i, '');
+          const [meta, body] = await Promise.all([
+            invoke<{ mimeType?: string } | null>('vfs_get_file', { fileId }).catch(() => null),
+            invoke<{ content?: string | null; found?: boolean }>('vfs_get_file_content', { fileId }),
+          ]);
+          if (body?.found && typeof body.content === 'string' && body.content.length > 0) {
+            if (body.content.startsWith('data:')) return body.content;
+            const mime =
+              typeof meta?.mimeType === 'string' && meta.mimeType.startsWith('image/')
+                ? meta.mimeType
+                : 'image/png';
+            return `data:${mime};base64,${body.content}`;
+          }
+          return null;
+        })()
+      : invoke<string>('read_anki_media', { path })
+  )
     .then((url) => {
       if (typeof url === 'string' && url.startsWith('data:')) {
         setResolvedCache(path, url);

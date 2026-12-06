@@ -109,12 +109,13 @@ import { goalToolsSkill } from './goal-tools';
 import { selfConfigToolsSkill } from './self-config-tools';
 import { pluginWorkshopToolsSkill } from './plugin-workshop-tools';
 import type { SkillDefinition } from '../types';
-import { getPlatform } from '@/utils/platform';
+import { getPlatform, isWebUiShell } from '@/utils/platform';
 
 export function filterBuiltinToolSkillsForPlatform(
   skills: readonly SkillDefinition[],
   platform: string,
 ): SkillDefinition[] {
+  if (isWebUiShell()) return [...skills];
   const p = platform.toLowerCase();
   // Desktop (Windows / macOS / Linux) and WebUI remote CDP surfaces support browser Agent tools.
   if (p === 'windows' || p === 'macos' || p === 'linux') return [...skills];

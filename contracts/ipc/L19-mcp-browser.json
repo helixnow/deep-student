@@ -88,6 +88,92 @@
       "frontend": "none"
     },
     {
+      "name": "browser_capture_video_moment",
+      "lane": "L19-mcp-browser",
+      "rust": {
+        "file": "host/plugins/browser/index.ts",
+        "line": 1,
+        "fn": "browser_capture_video_moment"
+      },
+      "async": true,
+      "args": [
+        {
+          "key": "sessionId",
+          "rustName": "sessionId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "quality",
+          "rustName": "quality",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "number",
+                "x-float": "f64"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "maxWidth",
+          "rustName": "maxWidth",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "number",
+                "x-float": "f64"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "hideOverlayChrome",
+          "rustName": "hideOverlayChrome",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [],
+      "result": {
+        "$ref": "#/$defs/BrowserCaptureVideoMomentResult"
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "none"
+    },
+    {
       "name": "browser_reconnect_remote",
       "lane": "L19-mcp-browser",
       "rust": {
@@ -141,6 +227,22 @@
             "type": "string"
           },
           "optional": false
+        },
+        {
+          "key": "frameSeq",
+          "rustName": "frameSeq",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
         },
         {
           "key": "timestamp",
@@ -1839,6 +1941,25 @@
           "optional": true
         },
         {
+          "key": "tabIds",
+          "rustName": "tabIds",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
           "key": "revoke",
           "rustName": "revoke",
           "schema": {
@@ -2035,6 +2156,92 @@
       ],
       "result": {
         "x-rust": "serde_json::Value"
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "none"
+    },
+    {
+      "name": "browser_video_control",
+      "lane": "L19-mcp-browser",
+      "rust": {
+        "file": "host/plugins/browser/index.ts",
+        "line": 1,
+        "fn": "browser_video_control"
+      },
+      "async": true,
+      "args": [
+        {
+          "key": "sessionId",
+          "rustName": "sessionId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "action",
+          "rustName": "action",
+          "schema": {
+            "type": "string",
+            "enum": [
+              "inspect",
+              "seek",
+              "set_rate",
+              "toggle_play",
+              "play",
+              "pause"
+            ]
+          },
+          "optional": false
+        },
+        {
+          "key": "timeSec",
+          "rustName": "timeSec",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "number",
+                "x-float": "f64"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "playbackRate",
+          "rustName": "playbackRate",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "number",
+                "x-float": "f64"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [],
+      "result": {
+        "$ref": "#/$defs/BrowserVideoControlResult"
       },
       "error": {
         "type": "string"
@@ -4934,11 +5141,67 @@
         "resourceId": {
           "type": "string"
         },
+        "fileId": {
+          "type": "string"
+        },
         "path": {
           "type": "string"
         },
         "title": {
           "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "disposition": {
+          "type": "string"
+        },
+        "indexed": {
+          "type": "boolean"
+        },
+        "pdfUrl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "bibtex": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "doi": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "academicMetadata": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BrowserAcademicMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
         },
         "error": {
           "type": "string"
@@ -5597,6 +5860,12 @@
             }
           ],
           "x-option": "null"
+        },
+        "sharedTabs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BrowserSharedTabState"
+          }
         },
         "pendingHandoff": {
           "anyOf": [
@@ -7180,6 +7449,165 @@
       ],
       "additionalProperties": false,
       "x-rust": "dstu_mcp::tools::ToolConflict"
+    },
+    "BrowserAcademicMetadata": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "authors": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "year": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "doi": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "venue": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "publisher": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "volume": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "issue": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "pages": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "pdfUrl": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "url": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "entryType": {
+          "type": "string",
+          "enum": ["article", "inproceedings", "book", "misc"]
+        },
+        "sources": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "bibtex": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        }
+      },
+      "required": ["authors", "entryType", "sources"],
+      "additionalProperties": false
+    },
+    "BrowserVideoControlResult": {
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" },
+        "found": { "type": "boolean" },
+        "hasVideo": { "type": "boolean" },
+        "action": { "type": "string" },
+        "currentTime": { "type": "number", "x-float": "f64" },
+        "duration": { "type": "number", "x-float": "f64" },
+        "paused": { "type": "boolean" },
+        "playbackRate": { "type": "number", "x-float": "f64" },
+        "videoWidth": { "type": "number", "x-float": "f64" },
+        "videoHeight": { "type": "number", "x-float": "f64" },
+        "rect": {
+          "anyOf": [
+            { "$ref": "#/$defs/BrowserCaptureRegionRect" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "activeCaptionText": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "pageUrl": { "type": "string" },
+        "pageTitle": { "type": "string" },
+        "reason": { "type": "string" },
+        "error": { "type": "string" }
+      },
+      "required": ["ok"],
+      "additionalProperties": false
+    },
+    "BrowserCaptureVideoMomentResult": {
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" },
+        "imageDataUrl": { "type": "string" },
+        "currentTime": { "type": "number", "x-float": "f64" },
+        "duration": { "type": "number", "x-float": "f64" },
+        "paused": { "type": "boolean" },
+        "playbackRate": { "type": "number", "x-float": "f64" },
+        "pageUrl": { "type": "string" },
+        "pageTitle": { "type": "string" },
+        "canonicalTimestampUrl": { "type": "string" },
+        "activeCaptionText": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "width": { "type": "number", "x-float": "f64" },
+        "height": { "type": "number", "x-float": "f64" },
+        "drmProtected": { "type": "boolean" },
+        "reason": { "type": "string" },
+        "error": { "type": "string" }
+      },
+      "required": ["ok"],
+      "additionalProperties": false
     }
   }
 }

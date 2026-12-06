@@ -2,12 +2,16 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import {
   BrowserCdpSession,
+  CDP_MODIFIER_SHIFT,
   buildAxSnapshotTree,
   buildExtractContentScript,
+  computeVideoContentRect,
   diffSnapshotTrees,
+  formatPageScrollHeader,
   isPasswordOrOtpNode,
   stripRefPrefix,
   type CdpAXNode,
+  type CdpDOMSnapshotResult,
   type CdpJavaScriptDialogInfo,
   type CdpWebContentsLike,
   type DebuggerLike,
@@ -57,18 +61,27 @@ function createSession(
   opts: { onDialog?: (info: CdpJavaScriptDialogInfo) => void } = {},
 ) {
   const dbg = new MockDebugger(handler);
+  const insertedCss: Array<{ css: string; options?: { cssOrigin?: 'author' | 'user' } }> = [];
+  const removedCssKeys: string[] = [];
   const webContents: CdpWebContentsLike = {
     debugger: dbg,
     isDestroyed: () => false,
     getURL: () => 'https://example.com/course/101',
     getTitle: () => 'Course 101',
+    insertCSS: async (css, options) => {
+      insertedCss.push({ css, options });
+      return `video-css-${insertedCss.length}`;
+    },
+    removeInsertedCSS: async (key) => {
+      removedCssKeys.push(key);
+    },
   };
   const session = new BrowserCdpSession({
     webContents,
     platform: 'darwin',
     onDialog: opts.onDialog,
   });
-  return { dbg, session };
+  return { dbg, session, insertedCss, removedCssKeys };
 }
 
 describe('browser-cdp::Lane W2 next-gen capabilities', () => {
@@ -471,5 +484,458 @@ describe('browser-cdp::Lane W2 next-gen capabilities', () => {
     expect(isBlockedExecutableFilename('script.ps1')).toBe(true);
     expect(isBlockedExecutableFilename('lecture-notes.pdf')).toBe(false);
     expect(isBlockedExecutableFilename('slides.pptx')).toBe(false);
+  });
+
+  it('Wave 3 (Cap 2): injects [page: ...] scroll header, returns scroll telemetry, exempts <select> options, runs 2-stage ARIA combobox selectOption, guards [ELEMENT_OCCLUDED], and pierces Closed Shadow Root fields', async () => {
+    expect(formatPageScrollHeader({ vw: 1280, vh: 720, scrollY: 720, scrollHeight: 2880 })).toBe(
+      '[page: viewport=1280x720 scrollY=720/2880 (33%, 1.0p above, 2.0p below)]',
+    );
+
+    const selectSnapshot: CdpDOMSnapshotResult = {
+      strings: ['', 'SELECT', 'OPTION', 'block', 'visible', '1', 'default', 'auto'],
+      documents: [
+        {
+          nodes: {
+            backendNodeId: [10, 11, 12, 13, 14, 15, 16],
+            nodeName: [1, 2, 2, 2, 2, 2, 2],
+            attributes: [[], [], [], [], [], [], []],
+          },
+          layout: {
+            nodeIndex: [0, 1, 2, 3, 4, 5, 6],
+            bounds: [
+              [20, 30, 160, 32],
+              [0, 0, 0, 0],
+              [0, 0, 0, 0],
+              [0, 0, 0, 0],
+              [0, 0, 0, 0],
+              [0, 0, 0, 0],
+              [0, 0, 0, 0],
+            ],
+            styles: [
+              [3, 4, 5, 6, 7],
+              [3, 4, 5, 6, 7],
+              [3, 4, 5, 6, 7],
+              [3, 4, 5, 6, 7],
+              [3, 4, 5, 6, 7],
+              [3, 4, 5, 6, 7],
+              [3, 4, 5, 6, 7],
+            ],
+            text: [0, 0, 0, 0, 0, 0, 0],
+          },
+        },
+      ],
+    };
+    const selectAx: CdpAXNode[] = [
+      { nodeId: 'r', role: { type: 'role', value: 'RootWebArea' }, childIds: ['sel'] },
+      { nodeId: 'sel', role: { type: 'role', value: 'combobox' }, name: { type: 'computedString', value: 'Semester' }, backendDOMNodeId: 10, childIds: ['popup'] },
+      { nodeId: 'popup', role: { type: 'role', value: 'MenuListPopup' }, childIds: ['o1', 'o2', 'o3', 'o4', 'o5', 'o6'] },
+      { nodeId: 'o1', role: { type: 'role', value: 'option' }, name: { type: 'computedString', value: 'Fall 2024' }, backendDOMNodeId: 11 },
+      { nodeId: 'o2', role: { type: 'role', value: 'option' }, name: { type: 'computedString', value: 'Spring 2025' }, backendDOMNodeId: 12 },
+      { nodeId: 'o3', role: { type: 'role', value: 'option' }, name: { type: 'computedString', value: 'Fall 2025' }, backendDOMNodeId: 13 },
+      { nodeId: 'o4', role: { type: 'role', value: 'option' }, name: { type: 'computedString', value: 'Spring 2026' }, backendDOMNodeId: 14 },
+      { nodeId: 'o5', role: { type: 'role', value: 'option' }, name: { type: 'computedString', value: 'Summer 2026' }, backendDOMNodeId: 15 },
+      { nodeId: 'o6', role: { type: 'role', value: 'option' }, name: { type: 'computedString', value: 'Fall 2026' }, backendDOMNodeId: 16 },
+    ];
+    const builtSelect = buildAxSnapshotTree({
+      axFrames: [{ nodes: selectAx }],
+      domSnapshot: selectSnapshot,
+      interactiveOnly: true,
+      pageScroll: { vw: 1280, vh: 720, scrollY: 360, scrollHeight: 1440 },
+    });
+    expect(builtSelect.tree.split('\n')[0]).toBe('[page: viewport=1280x720 scrollY=360/1440 (50%, 0.5p above, 0.5p below)]');
+    expect(builtSelect.tree).toContain('options=["Fall 2024", "Spring 2025", "Fall 2025", "Spring 2026", "Summer 2026", ...+1]');
+    expect(builtSelect.nodes.filter((n) => n.role === 'option')).toHaveLength(6);
+
+    expect(
+      isPasswordOrOtpNode({
+        nodeName: 'CUSTOM-INPUT-HOST',
+        attributes: ['id', 'field-host'],
+        shadowRoots: [
+          {
+            nodeName: '#document-fragment',
+            children: [{ nodeName: 'INPUT', attributes: ['autocomplete', 'one-time-code'] }],
+          },
+        ],
+      }),
+    ).toBe(true);
+
+    let occludedMode = true;
+    let scrollCall = 0;
+    const { dbg, session } = createSession((method, params) => {
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            { nodeId: '1', role: { type: 'role', value: 'button' }, name: { type: 'computedString', value: 'Submit Quiz' }, backendDOMNodeId: 101 },
+            { nodeId: '2', role: { type: 'role', value: 'combobox' }, name: { type: 'computedString', value: 'Model' }, backendDOMNodeId: 102 },
+            { nodeId: '3', role: { type: 'role', value: 'textbox' }, name: { type: 'computedString', value: 'ShadowOtp' }, backendDOMNodeId: 103 },
+          ],
+        };
+      }
+      if (method === 'Page.getLayoutMetrics') {
+        return {
+          cssVisualViewport: { clientWidth: 1000, clientHeight: 500, pageY: 250 },
+          cssContentSize: { width: 1000, height: 1500 },
+        };
+      }
+      if (method === 'DOM.describeNode') {
+        const bid = Number(params?.backendNodeId ?? 0);
+        if (bid === 103) {
+          return {
+            node: {
+              nodeName: 'CUSTOM-OTP',
+              attributes: [],
+              shadowRoots: [
+                { nodeName: '#document-fragment', children: [{ nodeName: 'INPUT', attributes: ['autocomplete', 'one-time-code'] }] },
+              ],
+            },
+          };
+        }
+        if (bid === 999) {
+          return { node: { nodeName: 'DIV', attributes: ['role', 'dialog', 'aria-modal', 'true', 'aria-label', 'Modal Dialog'] } };
+        }
+        return { node: { nodeName: 'DIV', attributes: ['role', 'combobox', 'aria-haspopup', 'listbox'] } };
+      }
+      if (method === 'DOM.getBoxModel') {
+        return { model: { border: [100, 100, 200, 100, 200, 140, 100, 140] } };
+      }
+      if (method === 'DOM.getNodeForLocation') {
+        return { backendNodeId: occludedMode ? 999 : 101 };
+      }
+      if (method === 'DOM.resolveNode') {
+        return { object: { objectId: `obj-${String(params?.backendNodeId)}` } };
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        const fnDecl = String(params?.functionDeclaration ?? '');
+        if (fnDecl.includes('HTMLSelectElement')) {
+          return { result: { value: { ok: false, isAriaCombobox: true, alreadyExpanded: false, controlsId: 'model-popup' } } };
+        }
+        if (fnDecl.includes('hitEl.closest')) {
+          return {
+            result: {
+              value: occludedMode
+                ? { occluded: true, blockerTag: 'div', blockerRole: 'dialog', blockerLabel: 'Modal Dialog' }
+                : { occluded: false },
+            },
+          };
+        }
+        return {};
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        if (expr.includes('role="option"')) {
+          return { result: { value: { found: true, x: 160, y: 260, value: 'pro', label: 'Gemini Pro' } } };
+        }
+        if (expr.includes('scrollTop')) {
+          scrollCall += 1;
+          return {
+            result: {
+              value:
+                scrollCall === 1
+                  ? { scrollTop: 100, scrollHeight: 1500, clientHeight: 500 }
+                  : { scrollTop: 500, scrollHeight: 1500, clientHeight: 500 },
+            },
+          };
+        }
+      }
+      return {};
+    });
+
+    const snap = await session.snapshot();
+    expect(snap.tree.split('\n')[0]).toBe('[page: viewport=1000x500 scrollY=250/1500 (25%, 0.5p above, 1.5p below)]');
+
+    dbg.commands.length = 0;
+    await expect(session.click({ ref: 'e3' })).rejects.toMatchObject({
+      data: expect.objectContaining({ code: 'BLOCKED' }),
+    });
+    expect(dbg.commands[0]?.params?.pierce).toBe(true);
+    expect(dbg.commands.some((c) => c.method === 'Input.dispatchMouseEvent')).toBe(false);
+
+    dbg.commands.length = 0;
+    await expect(session.click({ ref: 'e1' })).rejects.toMatchObject({
+      data: expect.objectContaining({
+        code: 'ELEMENT_OCCLUDED',
+        message: expect.stringContaining('[ELEMENT_OCCLUDED]'),
+      }),
+    });
+    expect(dbg.commands.some((c) => c.method === 'Input.dispatchMouseEvent')).toBe(false);
+
+    occludedMode = false;
+    const okClick = (await session.click({ ref: 'e1' })) as Record<string, unknown>;
+    expect(okClick.ref).toBe('e1');
+
+    dbg.commands.length = 0;
+    const comboRes = (await session.selectOption({ ref: 'e2', values: ['Gemini Pro'] })) as Record<string, unknown>;
+    expect(comboRes).toMatchObject({
+      ref: 'e2',
+      mode: 'aria-combobox',
+      selectedValues: ['pro'],
+      selectedLabels: ['Gemini Pro'],
+    });
+    const pressedPoints = dbg.commands
+      .filter((c) => c.method === 'Input.dispatchMouseEvent' && c.params?.type === 'mousePressed')
+      .map((c) => ({ x: c.params?.x, y: c.params?.y }));
+    expect(pressedPoints).toEqual([
+      { x: 150, y: 120 },
+      { x: 160, y: 260 },
+    ]);
+
+    const scrollRes = (await session.scroll({ direction: 'down', amount: 400 })) as Record<string, unknown>;
+    expect(scrollRes).toMatchObject({
+      movedPx: 400,
+      scrollPercent: 50,
+      atTop: false,
+      atBottom: false,
+    });
+  });
+
+  it('Wave 3 (Cap 3): wakes contenteditable via center click, clears via selectAllChildren + Backspace, and splits multiline text with Shift+Enter', async () => {
+    const { dbg, session } = createSession((method) => {
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            { nodeId: '1', role: { type: 'role', value: 'textbox' }, name: { type: 'computedString', value: 'Rich Note' }, backendDOMNodeId: 301 },
+          ],
+        };
+      }
+      if (method === 'Page.getLayoutMetrics') {
+        return { cssVisualViewport: { clientWidth: 1280, clientHeight: 800, pageY: 0 }, cssContentSize: { width: 1280, height: 800 } };
+      }
+      if (method === 'DOM.describeNode') {
+        return { node: { nodeName: 'DIV', attributes: ['contenteditable', 'true', 'class', 'ProseMirror'] } };
+      }
+      if (method === 'DOM.getBoxModel') {
+        return { model: { border: [200, 300, 600, 300, 600, 500, 200, 500] } };
+      }
+      if (method === 'DOM.resolveNode') {
+        return { object: { objectId: 'editor-obj-1' } };
+      }
+      return {};
+    });
+
+    await session.snapshot();
+    dbg.commands.length = 0;
+
+    const typed = (await session.typeText({
+      ref: 'e1',
+      text: 'First para\nSecond para',
+      clear: true,
+    })) as Record<string, unknown>;
+    expect(typed.richText).toBe(true);
+    expect(
+      dbg.commands.some(
+        (c) => c.method === 'Input.dispatchMouseEvent' && c.params?.type === 'mousePressed' && c.params?.x === 400 && c.params?.y === 400,
+      ),
+    ).toBe(true);
+    const callFnDecls = dbg.commands
+      .filter((c) => c.method === 'Runtime.callFunctionOn')
+      .map((c) => String(c.params?.functionDeclaration ?? ''));
+    expect(callFnDecls.some((fn) => fn.includes('selectAllChildren'))).toBe(true);
+    expect(callFnDecls.some((fn) => fn.includes('textContent ='))).toBe(false);
+
+    const insertedTexts = dbg.commands
+      .filter((c) => c.method === 'Input.insertText')
+      .map((c) => c.params?.text);
+    expect(insertedTexts).toEqual(['First para', 'Second para']);
+    expect(
+      dbg.commands.some(
+        (c) =>
+          c.method === 'Input.dispatchKeyEvent' &&
+          c.params?.type === 'keyDown' &&
+          c.params?.key === 'Enter' &&
+          c.params?.modifiers === CDP_MODIFIER_SHIFT,
+      ),
+    ).toBe(true);
+  });
+
+  it('Wave 3 (Cap 4): computes letterbox video rect, controls HTML5 video playback/captions, and hides player chrome during captureVideoMoment', async () => {
+    expect(computeVideoContentRect({ x: 0, y: 0, width: 800, height: 600 }, 1920, 1080)).toEqual({
+      x: 0,
+      y: 75,
+      width: 800,
+      height: 450,
+    });
+    expect(computeVideoContentRect({ x: 10, y: 20, width: 1000, height: 500 }, 500, 500)).toEqual({
+      x: 260,
+      y: 20,
+      width: 500,
+      height: 500,
+    });
+
+    const evalLog: string[] = [];
+    const { dbg, session, insertedCss, removedCssKeys } = createSession((method, params) => {
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        evalLog.push(expr);
+        return {
+          result: {
+            value: {
+              hasVideo: true,
+              score: 10800000,
+              currentTime: 125.4,
+              duration: 1800,
+              paused: false,
+              playbackRate: 1.25,
+              muted: false,
+              videoWidth: 1920,
+              videoHeight: 1080,
+              rect: { x: 40, y: 60, width: 800, height: 600 },
+              activeCaptionText: 'Theorem 3.2: Every compact metric space is complete.',
+              pageTitle: 'Topology Lecture 8',
+            },
+          },
+        };
+      }
+      if (method === 'Page.captureScreenshot') {
+        return { data: 'dmlkZW8=' };
+      }
+      return {};
+    });
+
+    const inspected = await session.videoControl({ action: 'inspect' });
+    expect(inspected).toMatchObject({
+      ok: true,
+      found: true,
+      currentTime: 125.4,
+      duration: 1800,
+      activeCaptionText: 'Theorem 3.2: Every compact metric space is complete.',
+      contentRect: { x: 40, y: 135, width: 800, height: 450 },
+    });
+    expect(evalLog[0]).toContain("tr.mode === 'showing'");
+    expect(evalLog[0]).not.toContain("tr.mode === 'hidden'");
+
+    evalLog.length = 0;
+    dbg.commands.length = 0;
+    const [moment, concurrentMoment] = await Promise.all([
+      session.captureVideoMoment({ quality: 100 }),
+      session.captureVideoMoment({ quality: 100 }),
+    ]);
+    expect(moment.ok).toBe(true);
+    expect(concurrentMoment.ok).toBe(true);
+    expect(moment.currentTime).toBe(125.4);
+    expect(moment.duration).toBe(1800);
+    expect(moment.activeCaptionText).toBe('Theorem 3.2: Every compact metric space is complete.');
+    expect(moment.width).toBe(800);
+    expect(moment.height).toBe(450);
+
+    const shotCmd = dbg.commands.find((c) => c.method === 'Page.captureScreenshot');
+    expect(shotCmd?.params?.clip).toEqual({
+      x: 40,
+      y: 135,
+      width: 800,
+      height: 450,
+      scale: 1,
+    });
+    expect(insertedCss).toHaveLength(1);
+    expect(insertedCss[0]?.options).toEqual({ cssOrigin: 'user' });
+    expect(insertedCss[0]?.css).toContain('bpx-player-row-dm-wrap');
+    expect(insertedCss[0]?.css).toContain('ytp-chrome-bottom');
+    expect(removedCssKeys).toEqual(['video-css-1']);
+  });
+
+  it('Wave 3 (Cap 1): generates Defuddle + 5-layer MathJax/KaTeX extraction, code language fences, single-line table cells, figure/img URLs, and citation PDF/metaTags', () => {
+    const articleScript = buildExtractContentScript(16_000, 0, 'article');
+    expect(articleScript).toContain('getMathItemsWithin');
+    expect(articleScript).toContain('.katex-html, mjx-assistive-mml');
+    expect(articleScript).toContain('annotation[encoding="application/x-tex"]');
+    expect(articleScript).toContain('script[type^="math/tex" i]');
+    expect(articleScript).toContain("getAttribute('data-latex')");
+    expect(articleScript).toContain("getAttribute('alttext')");
+    expect(articleScript).toContain("tagLower === 'math'");
+    expect(articleScript).toContain('wrapFencedCodeBlock');
+    expect(articleScript).toContain('wrapInlineCode');
+    expect(articleScript).toContain('checkVisibility');
+    expect(articleScript).toContain('.line-numbers-rows, .gutter, .hljs-ln-numbers');
+    expect(articleScript).toContain('renderFigure');
+    expect(articleScript).toContain('new URL(trimmed, location.href).href');
+    expect(articleScript).toContain('.replace(/[\\r\\n]+/g, \' \')');
+
+    const metaScript = buildExtractContentScript(4_000, 0, 'metadata');
+    expect(metaScript).toContain('citation_pdf_url');
+    expect(metaScript).toContain('citation_conference_title');
+    expect(metaScript).toContain('link[rel="alternate"][type="application/pdf"]');
+    expect(metaScript).toContain('metaTags: metaTags');
+  });
+
+  it('F3-1: blocks Closed Shadow DOM on <div>/<span>, single-char split OTP cells, clears stale refs on main-frame navigation, and enables OOPIF domains', async () => {
+    expect(
+      isPasswordOrOtpNode({
+        nodeName: 'DIV',
+        shadowRoots: [
+          {
+            nodeName: '#document-fragment',
+            children: [{ nodeName: 'INPUT', attributes: ['type', 'password'] }],
+          },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      isPasswordOrOtpNode({
+        nodeName: 'INPUT',
+        attributes: ['type', 'text', 'maxlength', '1', 'inputmode', 'numeric'],
+      }),
+    ).toBe(true);
+    expect(
+      isPasswordOrOtpNode({
+        nodeName: 'SPAN',
+        children: [{ nodeName: 'INPUT', attributes: ['maxlength', '1', 'aria-label', 'Digit 1 of 6'] }],
+      }),
+    ).toBe(true);
+    expect(
+      isPasswordOrOtpNode({
+        nodeName: 'INPUT',
+        attributes: ['type', 'text', 'maxlength', '20', 'aria-label', 'Search query'],
+      }),
+    ).toBe(false);
+
+    const { dbg, session } = createSession((method, params) => {
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            {
+              nodeId: '1',
+              backendDOMNodeId: 101,
+              role: { type: 'role', value: 'button' },
+              name: { type: 'computedString', value: 'Go' },
+            },
+          ],
+        };
+      }
+      if (method === 'Runtime.evaluate' && params?.expression === 'document.activeElement') {
+        return { result: { objectId: 'closed-div-host' } };
+      }
+      if (method === 'Runtime.evaluate') {
+        return { result: { value: { nodeName: 'DIV', attributes: ['id', 'otp-host'] } } };
+      }
+      if (method === 'DOM.describeNode' && params?.objectId === 'closed-div-host') {
+        return {
+          node: {
+            nodeName: 'DIV',
+            shadowRoots: [
+              {
+                nodeName: '#document-fragment',
+                children: [{ nodeName: 'INPUT', attributes: ['maxlength', '1', 'pattern', '[0-9]*'] }],
+              },
+            ],
+          },
+        };
+      }
+      return {};
+    });
+
+    await session.snapshot({ interactiveOnly: true });
+    expect(session.hasRef('e1')).toBe(true);
+
+    dbg.emitCdpEvent('Target.attachedToTarget', {
+      sessionId: 'oopif-sub-1',
+      targetInfo: { targetId: 't-sub-1', type: 'iframe' },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(dbg.commands.some((c) => c.method === 'Page.enable' && c.sessionId === 'oopif-sub-1')).toBe(true);
+    expect(dbg.commands.some((c) => c.method === 'Network.enable' && c.sessionId === 'oopif-sub-1')).toBe(true);
+
+    dbg.emitCdpEvent('Page.frameNavigated', { frame: { id: 'main-frame' } });
+    expect(session.hasRef('e1')).toBe(false);
+
+    await expect(session.pressKey({ key: '1' })).rejects.toThrow('password/OTP');
   });
 });

@@ -93,6 +93,8 @@ const OP = {
   getNodeForLocation: 'browser.getNodeForLocation',
   setModalPlaceholder: 'browser.setModalPlaceholder',
   screencastAck: 'browser.screencastAck',
+  videoControl: 'browser.videoControl',
+  captureVideoMoment: 'browser.captureVideoMoment',
 } as const;
 
 const VALID_HOST_MODES = new Set(['remote', 'headless', 'embedded', 'detached', 'unsupported']);
@@ -417,8 +419,39 @@ export class ShellBrowserSurface implements BrowserSurfaceHost {
     return runBridgeOp(() => this.shell.request<JsonValue>(OP.setModalPlaceholder, options));
   }
 
-  async screencastAck(payload?: { sessionId?: string | null; frameSeq?: number | null }): Promise<JsonValue> {
+  async screencastAck(payload?: {
+    sessionId?: string | null;
+    frameSeq?: number | null;
+    timestamp?: number | null;
+    frameSessionId?: number | null;
+  }): Promise<JsonValue> {
     return this.shell.request<JsonValue>(OP.screencastAck, payload ?? {});
+  }
+
+  async videoControl(options: {
+    action: 'inspect' | 'seek' | 'set_rate' | 'toggle_play';
+    timeSec?: number;
+    playbackRate?: number;
+  }): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.videoControl, {
+      action: options.action,
+      ...(typeof options.timeSec === 'number' && Number.isFinite(options.timeSec) ? { timeSec: options.timeSec } : {}),
+      ...(typeof options.playbackRate === 'number' && Number.isFinite(options.playbackRate)
+        ? { playbackRate: options.playbackRate }
+        : {}),
+    }));
+  }
+
+  async captureVideoMoment(options?: {
+    quality?: number;
+    maxWidth?: number;
+    hideOverlayChrome?: boolean;
+  }): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.captureVideoMoment, {
+      ...(typeof options?.quality === 'number' && Number.isFinite(options.quality) ? { quality: options.quality } : {}),
+      ...(typeof options?.maxWidth === 'number' && Number.isFinite(options.maxWidth) ? { maxWidth: options.maxWidth } : {}),
+      ...(typeof options?.hideOverlayChrome === 'boolean' ? { hideOverlayChrome: options.hideOverlayChrome } : {}),
+    }));
   }
 
   async extractContent(options?: { maxChars?: number; startIndex?: number }): Promise<JsonValue> {

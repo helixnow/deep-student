@@ -8,6 +8,15 @@ const mockIsWorkbenchHostEnabled = vi.fn(() => true);
 const mockCopyText = vi.fn().mockResolvedValue(undefined);
 const mockNotify = vi.fn();
 const mockOpenUrl = vi.fn().mockResolvedValue(undefined);
+const mockAnchorReveal = vi.fn().mockResolvedValue({ ok: true, outcome: 'revealed-in-open-pane' });
+
+vi.mock('@/ui-kernel/bootstrap', () => ({
+  getAppKernel: () => ({
+    anchors: {
+      reveal: (...args: unknown[]) => mockAnchorReveal(...args),
+    },
+  }),
+}));
 
 vi.mock('@/shared/workbenchHost', () => ({
   isWorkbenchHostEnabled: () => mockIsWorkbenchHostEnabled(),
@@ -88,5 +97,41 @@ describe('TextFilePreview webpage source return & BibTeX copy', () => {
 
     expect(screen.queryByTestId('tfp-open-source-url')).toBeNull();
     expect(screen.queryByTestId('tfp-copy-bibtex')).toBeNull();
+  });
+
+  it('routes inline links in archived webpage Markdown to built-in Workbench browser and ds-anchor URIs to AnchorRegistry', () => {
+    render(
+      <TextFilePreview
+        fileName="archived-paper.md"
+        content={[
+          '---',
+          'source: https://arxiv.org/abs/1706.03762',
+          'trust_origin: web_untrusted',
+          '---',
+          '',
+          '[Section 3.2 Highlight](https://arxiv.org/abs/1706.03762#:~:text=Scaled%20Dot-Product)',
+          '',
+          '[Video Anchor](ds-anchor://v1/custom/browser?id=vid_1234567890abcdef&loc=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1xx%3Ft%3D90&p.mode=video&p.timeSec=90)',
+        ].join('\n')}
+      />,
+    );
+
+    fireEvent.click(screen.getByText('Section 3.2 Highlight'));
+    expect(mockLaunchWorkbenchApp).toHaveBeenCalledWith({
+      typeId: 'browser',
+      payload: {
+        url: 'https://arxiv.org/abs/1706.03762#:~:text=Scaled%20Dot-Product',
+        showContent: true,
+        fromAgent: false,
+      },
+      reason: 'api',
+    });
+    expect(mockOpenUrl).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByText('Video Anchor'));
+    expect(mockAnchorReveal).toHaveBeenCalledWith(
+      'ds-anchor://v1/custom/browser?id=vid_1234567890abcdef&loc=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1xx%3Ft%3D90&p.mode=video&p.timeSec=90',
+      { splitIfClosed: true, pulse: true },
+    );
   });
 });

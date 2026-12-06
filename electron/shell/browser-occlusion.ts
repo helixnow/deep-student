@@ -281,7 +281,12 @@ export class MacInputOcclusionHost {
     states.set(this.overlay as bigint, { ...state, inputOcclusions: [...rects] });
   }
 
+  isAlive(): boolean {
+    return !this.windowClosed && !isNil(this.overlay) && states.has(this.overlay as bigint);
+  }
+
   raise(): void {
+    if (!this.isAlive()) return;
     const a = loadObjCApi();
     a.send('void', ['void *', 'long', 'void *'])(
       this.contentView,

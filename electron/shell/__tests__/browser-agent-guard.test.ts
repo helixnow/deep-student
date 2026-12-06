@@ -243,4 +243,30 @@ describe('AgentNavigationGuard RT-B1 P0 hardening', () => {
       webContentsId: 42,
     })).toEqual({});
   });
+
+  it('F3-1: unlocks default user policy on Host ready unless explicitly locked, and enforces onHeadersReceived IP check under proxy failover/mismatch', async () => {
+    const g = new AgentNavigationGuard({ lookup: async () => ['93.184.216.34'] });
+    expect(g.policy.agentPrivateNetworkGuard).toBe(true);
+    g.unlockForHostReady();
+    expect(g.policy).toEqual({ agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false });
+
+    g.lockdown();
+    expect(g.policy).toEqual({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false });
+    g.setPolicy({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: true });
+    g.unlockForHostReady();
+    expect(g.policy).toEqual({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: true });
+
+    const pureProxy = fakeSession('PROXY 127.0.0.1:7890');
+    const pg = new AgentNavigationGuard({ lookup: async () => ['93.184.216.34'] });
+    pg.installSession(pureProxy.session);
+    pg.setPolicy({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: true });
+    expect(await pureProxy.call(pureProxy.hooks.headersReceived, { url: 'http://public.test/ok', ip: '127.0.0.1' })).toEqual({});
+    expect(await pureProxy.call(pureProxy.hooks.headersReceived, { url: 'http://public.test/rebind', ip: '10.0.0.8' })).toEqual({ cancel: true });
+
+    const failoverProxy = fakeSession('PROXY 127.0.0.1:7890; DIRECT');
+    const fg = new AgentNavigationGuard({ lookup: async () => ['93.184.216.34'] });
+    fg.installSession(failoverProxy.session);
+    fg.setPolicy({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: true });
+    expect(await failoverProxy.call(failoverProxy.hooks.headersReceived, { url: 'http://public.test/failover', ip: '127.0.0.1' })).toEqual({ cancel: true });
+  });
 });

@@ -12,6 +12,7 @@ import { lookup } from 'node:dns/promises';
 import { isLoopbackHost, parseIp } from '../../host/platform/net-policy/ip.ts';
 import type { LocalAccessScope } from '../../host/platform/net-policy/navigation.ts';
 import { existsSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
@@ -30,6 +31,9 @@ export const BROWSER_PAGE_FINISHED_EVENT = 'dstu-browser://page-finished';
 export const BROWSER_TITLE_CHANGED_EVENT = 'dstu-browser://title-changed';
 export const BROWSER_NAVIGATION_BLOCKED_EVENT = 'dstu-browser://navigation-blocked';
 export const BROWSER_JAVASCRIPT_DIALOG_EVENT = 'dstu-browser://javascript-dialog';
+export const BROWSER_DOWNLOAD_STARTED_EVENT = 'dstu-browser://download-started';
+export const BROWSER_DOWNLOAD_FINISHED_EVENT = 'dstu-browser://download-finished';
+export const BROWSER_TAB_OPENED_EVENT = 'dstu-browser://tab-opened';
 export const BROWSER_SURFACE_DISCONNECTED_EVENT = 'browser:surface-disconnected';
 export const BROWSER_SURFACE_RECONNECTED_EVENT = 'browser:surface-reconnected';
 
@@ -104,6 +108,8 @@ export interface WebBrowserBridgeOptions {
   chromiumBinaryPath?: string;
   /** Isolated profile root directory for auto-launched Chromium. */
   profileRootDir?: string;
+  /** Optional isolated root directory for Remote CDP quarantine downloads (`Browser.setDownloadBehavior`). */
+  quarantineRootDir?: string;
   /** Maximum unacknowledged screencast frames allowed in flight before dropping stale intermediate frames. Defaults to 2. */
   maxInFlightFrames?: number;
   /** Backoff auto-reconnect configuration when the underlying CDP socket drops unexpectedly. */
@@ -430,6 +436,7 @@ export class WebBrowserBridge {
   private readonly autoLaunch: boolean;
   private readonly chromiumBinaryPath?: string;
   private readonly profileRootDir?: string;
+  private readonly quarantineRootDir?: string;
   private readonly maxInFlightFrames: number;
   private readonly reconnectEnabled: boolean;
   private readonly reconnectMaxAttempts: number;
@@ -449,6 +456,7 @@ export class WebBrowserBridge {
   private launchedEndpoint: string | null = null;
   private launchingPromise: Promise<string> | null = null;
   private agentNavigationPolicy: AgentNavigationPolicy | null = null;
+  private downloadPolicy: { agentOwned: boolean; artifactDir: string | null; quarantineDir: string } | null = null;
   private readonly localAccessGrants = new Map<string, LocalAccessScope>();
 
   private activeBrowserSessionId: string | null = null;
@@ -470,6 +478,7 @@ export class WebBrowserBridge {
     this.autoLaunch = options.autoLaunch ?? (envAuto === '1' || envAuto === 'true');
     this.chromiumBinaryPath = options.chromiumBinaryPath;
     this.profileRootDir = options.profileRootDir;
+    this.quarantineRootDir = options.quarantineRootDir;
     this.maxInFlightFrames = Math.max(
       1,
       Math.floor(options.maxInFlightFrames ?? DEFAULT_MAX_IN_FLIGHT_FRAMES),
@@ -554,6 +563,22 @@ export class WebBrowserBridge {
       }
 
       case 'browser.setDownloadPolicy': {
+        if (args.agentOwned !== undefined && typeof args.agentOwned !== 'boolean') {
+          throw new Error('browser shell op argument agentOwned must be a boolean');
+        }
+        if (args.artifactDir !== undefined && args.artifactDir !== null && typeof args.artifactDir !== 'string') {
+          throw new Error('browser shell op argument artifactDir must be a string or null');
+        }
+        const agentOwned = typeof args.agentOwned === 'boolean' ? args.agentOwned : args.allow === true;
+        const artifactDir =
+          typeof args.artifactDir === 'string' && args.artifactDir.trim() !== ''
+            ? args.artifactDir.trim()
+            : null;
+        const quarantineDir = this.ensureQuarantineDir(artifactDir);
+        this.downloadPolicy = { agentOwned, artifactDir, quarantineDir };
+        if (this.surface !== null) {
+          await this.surface.setDownloadPolicy(this.downloadPolicy);
+        }
         return null;
       }
 
@@ -583,6 +608,9 @@ export class WebBrowserBridge {
         try {
           if (this.agentNavigationPolicy !== null) {
             await surface.setAgentNavigationPolicy(this.agentNavigationPolicy);
+          }
+          if (this.downloadPolicy !== null) {
+            await surface.setDownloadPolicy(this.downloadPolicy);
           }
           await this.syncLocalAccessGrantsToSurface(surface);
           await surface.createContentWindow(createOptions);
@@ -862,10 +890,13 @@ export class WebBrowserBridge {
               ? result.origin
               : origin;
           this.localAccessGrants.set(grantedOrigin, resolvedScope);
+          if (result !== null && typeof result === 'object' && !Array.isArray(result)) {
+            return { ...(result as Record<string, unknown>), origin: grantedOrigin, grantedOrigin };
+          }
           return result;
         }
         this.localAccessGrants.set(origin, resolvedScope);
-        return { ok: true, origin, scope: resolvedScope };
+        return { ok: true, origin, grantedOrigin: origin, scope: resolvedScope };
       }
 
       case 'browser.revokeLocalAccess': {
@@ -883,6 +914,44 @@ export class WebBrowserBridge {
           return this.surface.listLocalAccessGrants();
         }
         return Array.from(this.localAccessGrants.entries()).map(([origin, scope]) => ({ origin, scope }));
+      }
+
+      case 'browser.videoControl': {
+        const rawAction = args.action === undefined ? 'inspect' : requireString(args, 'action');
+        const allowedActions = ['inspect', 'seek', 'set_rate', 'toggle_play', 'play', 'pause'] as const;
+        if (!(allowedActions as readonly string[]).includes(rawAction)) {
+          throw new Error(
+            'browser shell op argument action must be inspect, seek, set_rate, toggle_play, play, or pause',
+          );
+        }
+        const controlOpts: NonNullable<Parameters<RemoteCdpBrowserSurface['videoControl']>[0]> = {
+          action: rawAction as NonNullable<Parameters<RemoteCdpBrowserSurface['videoControl']>[0]>['action'],
+        };
+        if (args.timeSec !== undefined) {
+          controlOpts.timeSec = requireFiniteNumber(args.timeSec, 'timeSec');
+        } else if (rawAction === 'seek') {
+          throw new Error('browser shell op argument timeSec must be a finite number for seek');
+        }
+        if (args.playbackRate !== undefined) {
+          controlOpts.playbackRate = requireFiniteNumber(args.playbackRate, 'playbackRate');
+        } else if (rawAction === 'set_rate') {
+          throw new Error('browser shell op argument playbackRate must be a finite number for set_rate');
+        }
+        return this.requireActiveSurface().videoControl(controlOpts);
+      }
+
+      case 'browser.captureVideoMoment': {
+        const momentOpts: NonNullable<Parameters<RemoteCdpBrowserSurface['captureVideoMoment']>[0]> = {};
+        if (typeof args.hideOverlayChrome === 'boolean') {
+          momentOpts.hideOverlayChrome = args.hideOverlayChrome;
+        }
+        if (typeof args.quality === 'number' && Number.isFinite(args.quality)) {
+          momentOpts.quality = args.quality;
+        }
+        if (typeof args.maxWidth === 'number' && Number.isFinite(args.maxWidth)) {
+          momentOpts.maxWidth = args.maxWidth;
+        }
+        return this.requireActiveSurface().captureVideoMoment(momentOpts);
       }
 
       case 'browser.screencastAck': {
@@ -1055,6 +1124,21 @@ export class WebBrowserBridge {
     return this.surface;
   }
 
+  private ensureQuarantineDir(artifactDir: string | null): string {
+    const resolvedDir =
+      artifactDir !== null && artifactDir.trim() !== ''
+        ? `${artifactDir.trim().replace(/[\\/]+$/, '')}-quarantine`
+        : this.quarantineRootDir?.trim() || join(tmpdir(), `ds-browser-cdp-quarantine-${process.pid}`);
+    try {
+      mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
+    } catch (error) {
+      this.log(
+        `[web-browser] failed to mkdir quarantineDir (${resolvedDir}): ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    return resolvedDir;
+  }
+
   private async ensureSurface(requestedProfileDir: string): Promise<RemoteCdpBrowserSurface> {
     const endpoint = await this.resolveCdpEndpoint(requestedProfileDir);
     if (this.surface !== null) {
@@ -1066,8 +1150,10 @@ export class WebBrowserBridge {
     if (this.launchedProcess !== null && endpoint !== this.launchedEndpoint) {
       await this.stopLaunchedProcess();
     }
+    const defaultQuarantineDir = this.downloadPolicy?.quarantineDir ?? this.ensureQuarantineDir(null);
     const surfaceOptions: RemoteCdpSurfaceOptions = {
       endpoint,
+      quarantineDir: defaultQuarantineDir,
       resolveAgentHost: async (host) => {
         const answer = await this.resolveHostAddresses(host);
         if ('error' in answer) return answer.error;
@@ -1110,6 +1196,36 @@ export class WebBrowserBridge {
       },
       navigationBlocked: (url, reason) => {
         this.onNativeEvent?.(BROWSER_NAVIGATION_BLOCKED_EVENT, { url, reason });
+      },
+      downloadStarted: (url, filename, savePath) => {
+        this.onNativeEvent?.(BROWSER_DOWNLOAD_STARTED_EVENT, {
+          url,
+          filename,
+          savePath: savePath ?? null,
+          ...(this.activeBrowserSessionId !== null ? { browserSessionId: this.activeBrowserSessionId } : {}),
+        });
+      },
+      downloadFinished: (url, path, success, meta) => {
+        this.onNativeEvent?.(BROWSER_DOWNLOAD_FINISHED_EVENT, {
+          url,
+          filename: meta?.filename ?? '',
+          path,
+          savePath: path,
+          state: meta?.state ?? (success ? 'completed' : 'canceled'),
+          success,
+          receivedBytes: meta?.receivedBytes ?? 0,
+          ...(typeof meta?.totalBytes === 'number' ? { totalBytes: meta.totalBytes } : {}),
+          ...(this.activeBrowserSessionId !== null ? { browserSessionId: this.activeBrowserSessionId } : {}),
+        });
+      },
+      tabOpened: (payload) => {
+        this.onNativeEvent?.(BROWSER_TAB_OPENED_EVENT, {
+          tabId: payload.tabId,
+          url: payload.url,
+          title: payload.title ?? null,
+          openerTabId: payload.openerTabId ?? null,
+          ...(this.activeBrowserSessionId !== null ? { browserSessionId: this.activeBrowserSessionId } : {}),
+        });
       },
     });
     this.surface = surface;
@@ -1270,6 +1386,13 @@ export class WebBrowserBridge {
       const activeEndpoint = this.surfaceEndpoint ?? previousEndpoint;
       if (this.agentNavigationPolicy !== null) {
         await surface.setAgentNavigationPolicy(this.agentNavigationPolicy);
+        if (isStale()) {
+          await discardOrphanSurface(surface);
+          return;
+        }
+      }
+      if (this.downloadPolicy !== null) {
+        await surface.setDownloadPolicy(this.downloadPolicy);
         if (isStale()) {
           await discardOrphanSurface(surface);
           return;

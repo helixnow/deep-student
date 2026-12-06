@@ -24,6 +24,7 @@ import type {
   BrowserExtractedContent,
   BrowserHistoryEntry,
   BrowserLaunchPayload,
+  BrowserPendingAnchorReveal,
   BrowserPendingHandoffInfo,
   BrowserRemoteInputEvent,
   BrowserResumeAgentControlResult,
@@ -32,6 +33,7 @@ import type {
   BrowserSessionState,
   BrowserSurfaceHostMode,
   BrowserTabInfo,
+  BrowserVideoState,
 } from './types';
 
 export const PENDING_HANDOFF_STORAGE_KEY = 'ds.browser.pendingHandoff.v1';
@@ -83,6 +85,9 @@ export interface BrowserSessionStore extends BrowserSessionState {
   clearError: () => void;
   dismissDownloadNotice: () => void;
   dismissLocalOriginPrompt: () => void;
+  setActiveVideo: (video: BrowserVideoState | null) => void;
+  setPendingAnchorReveal: (reveal: BrowserPendingAnchorReveal | null) => void;
+  setCachedSurfaceSnapshotUrl: (dataUrl: string | null) => void;
   reset: () => void;
 }
 
@@ -180,6 +185,9 @@ export const INITIAL_BROWSER_SESSION_STATE: BrowserSessionState = {
   remoteDisconnectReason: null,
   pendingDownloadNotice: null,
   pendingLocalOriginPrompt: null,
+  activeVideo: null,
+  pendingAnchorReveal: null,
+  cachedSurfaceSnapshotUrl: null,
 };
 
 function parseLaunchPayload(payload: unknown): BrowserLaunchPayload | null {
@@ -906,6 +914,12 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
   dismissDownloadNotice: () => set({ pendingDownloadNotice: null }),
 
   dismissLocalOriginPrompt: () => set({ pendingLocalOriginPrompt: null }),
+
+  setActiveVideo: (video) => set({ activeVideo: video }),
+
+  setPendingAnchorReveal: (reveal) => set({ pendingAnchorReveal: reveal }),
+
+  setCachedSurfaceSnapshotUrl: (dataUrl) => set({ cachedSurfaceSnapshotUrl: dataUrl }),
 
   reset: () => {
     snapshotGeneration += 1;

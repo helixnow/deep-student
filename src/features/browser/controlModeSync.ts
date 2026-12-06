@@ -6,7 +6,12 @@
  * 写回 sessionStore，避免 chrome 与 content Webview / Rust 权威漂移。
  */
 import { hubListen } from '@/features/workbench/core/eventHub';
-import { getState as getBrowserState, parseControlMode, parsePendingHandoffInfo } from './browserApi';
+import {
+  getState as getBrowserState,
+  parseBrowserVideoState,
+  parseControlMode,
+  parsePendingHandoffInfo,
+} from './browserApi';
 import { browserMessages } from './browserMessages';
 import {
   __resetClosedBrowserSessionsForTest,
@@ -42,6 +47,9 @@ export const BROWSER_NATIVE_CONTEXT_MENU_LEARNING_ACTION_EVENT =
   'dstu-browser://context-menu-learning-action';
 /** Explicit prompt when local/private origin access is blocked and can be granted. */
 export const BROWSER_LOCAL_ACCESS_REQUIRED_EVENT = 'browser:local-access-required';
+/** Live HTML5 <video> state update emitted by host/native browser surface. */
+export const BROWSER_VIDEO_STATE_CHANGED_EVENT = 'browser:video-state-changed';
+export const BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT = 'dstu-browser://video-state-changed';
 
 const SAFE_LEARNING_DOCUMENT_EXTENSIONS = new Set([
   '.pdf',
@@ -339,6 +347,8 @@ function applyTabShareChangedPayload(payload: unknown): void {
 function applyScreencastFramePayload(payload: unknown): void {
   if (!payload || typeof payload !== 'object') return;
   const p = payload as {
+    sessionId?: unknown;
+    frameSeq?: unknown;
     data?: unknown;
     dataBase64?: unknown;
     mimeType?: unknown;
@@ -346,6 +356,9 @@ function applyScreencastFramePayload(payload: unknown): void {
     height?: unknown;
     timestamp?: unknown;
   };
+  if (typeof p.sessionId === 'string' && p.sessionId !== '' && !matchesCurrentSession(p.sessionId)) {
+    return;
+  }
   const data = typeof p.data === 'string' && p.data.length > 0
     ? p.data
     : typeof p.dataBase64 === 'string' && p.dataBase64.length > 0
@@ -356,9 +369,8 @@ function applyScreencastFramePayload(payload: unknown): void {
   const width = typeof p.width === 'number' && Number.isFinite(p.width) && p.width > 0 ? p.width : 1280;
   const height = typeof p.height === 'number' && Number.isFinite(p.height) && p.height > 0 ? p.height : 720;
   const timestamp = typeof p.timestamp === 'number' && Number.isFinite(p.timestamp) ? p.timestamp : Date.now();
-  const frameSessionId = typeof (p as { sessionId?: unknown }).sessionId === 'number'
-    ? (p as { sessionId: number }).sessionId
-    : undefined;
+  const frameSeq = typeof p.frameSeq === 'number' && Number.isFinite(p.frameSeq) ? p.frameSeq : undefined;
+  const frameSessionId = typeof p.sessionId === 'number' ? p.sessionId : undefined;
   useBrowserSessionStore.setState({
     screencastFrame: {
       data,
@@ -366,8 +378,10 @@ function applyScreencastFramePayload(payload: unknown): void {
       width,
       height,
       timestamp,
+      ...(frameSeq != null ? { frameSeq } : {}),
       ...(frameSessionId != null ? { sessionId: frameSessionId } : {}),
     },
+    cachedSurfaceSnapshotUrl: `data:${mimeType};base64,${data}`,
     remoteDisconnected: false,
     remoteDisconnectReason: null,
   });
@@ -473,6 +487,23 @@ function applyLocalAccessRequiredPayload(payload: unknown): void {
   });
 }
 
+function applyVideoStateChangedPayload(payload: unknown): void {
+  if (!payload || typeof payload !== 'object') return;
+  const p = payload as Record<string, unknown>;
+  const sessionId =
+    typeof p.sessionId === 'string'
+      ? p.sessionId
+      : typeof p.session_id === 'string'
+        ? p.session_id
+        : undefined;
+  if (sessionId && isBrowserSessionClosed(sessionId)) return;
+  if (sessionId && !matchesCurrentSession(sessionId)) return;
+  const parsed = parseBrowserVideoState(p);
+  useBrowserSessionStore.setState({
+    activeVideo: parsed.hasVideo ? parsed : null,
+  });
+}
+
 /**
  * 订阅 ControlMode 权威事件。可重入：挂载计数，末次 dispose 才拆监听。
  */
@@ -492,6 +523,8 @@ export function ensureBrowserControlModeSync(): () => void {
       hubListen(BROWSER_DOWNLOAD_FINISHED_EVENT, applyDownloadFinishedPayload),
       hubListen(BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT, applyDownloadFinishedPayload),
       hubListen(BROWSER_LOCAL_ACCESS_REQUIRED_EVENT, applyLocalAccessRequiredPayload),
+      hubListen(BROWSER_VIDEO_STATE_CHANGED_EVENT, applyVideoStateChangedPayload),
+      hubListen(BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT, applyVideoStateChangedPayload),
     ];
   }
   let disposed = false;
@@ -537,6 +570,10 @@ export function __applyDownloadFinishedPayloadForTest(payload: unknown): void {
 
 export function __applyLocalAccessRequiredPayloadForTest(payload: unknown): void {
   applyLocalAccessRequiredPayload(payload);
+}
+
+export function __applyVideoStateChangedPayloadForTest(payload: unknown): void {
+  applyVideoStateChangedPayload(payload);
 }
 
 /** 单测：重置订阅计数 */

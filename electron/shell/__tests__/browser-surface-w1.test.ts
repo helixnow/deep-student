@@ -68,6 +68,7 @@ const electronMocks = vi.hoisted(() => {
       loadURL: vi.fn(async (url: string) => {
         currentUrl = url;
       }),
+      downloadURL: vi.fn(),
       close: vi.fn(),
       focus: vi.fn(),
       getZoomFactor: vi.fn(() => 1),
@@ -153,16 +154,20 @@ const electronMocks = vi.hoisted(() => {
   class MockBrowserWindow extends MiniEmitter {
     readonly webContents = makeWebContents();
     destroyed = false;
+    focused = false;
     constructor(_opts?: unknown) {
       super();
       createdWindows.push(this as unknown as Record<string, unknown>);
     }
     isDestroyed = vi.fn(() => this.destroyed);
+    isFocused = vi.fn(() => this.focused);
     loadURL = vi.fn((url: string) => this.webContents.loadURL(url));
     show = vi.fn();
     showInactive = vi.fn();
     hide = vi.fn();
-    focus = vi.fn();
+    focus = vi.fn(() => {
+      this.focused = true;
+    });
     close = vi.fn(() => {
       this.destroyed = true;
     });
@@ -546,10 +551,33 @@ describe('W1::BrowserContentSurface Electron integration', () => {
     template[0]!.click!();
     template[1]!.click!();
     template[2]!.click!();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const expectedFrag = `${'https://example.edu/notes'}#:` + '~:text=Compactness%20theorem';
     expect(nativeEvents.filter((e) => e.event === CONTEXT_MENU_LEARNING_ACTION_EVENT).map((e) => e.payload)).toEqual([
-      { action: 'ask_ai', selectionText: 'Compactness theorem', pageUrl: 'https://example.edu/notes', pageTitle: 'Topology Notes' },
-      { action: 'save_to_note', selectionText: 'Compactness theorem', pageUrl: 'https://example.edu/notes', pageTitle: 'Topology Notes' },
-      { action: 'create_flashcard', selectionText: 'Compactness theorem', pageUrl: 'https://example.edu/notes', pageTitle: 'Topology Notes' },
+      {
+        action: 'ask_ai',
+        selectionText: 'Compactness theorem',
+        selectionMarkdown: 'Compactness theorem',
+        highlightUrl: expectedFrag,
+        pageUrl: 'https://example.edu/notes',
+        pageTitle: 'Topology Notes',
+      },
+      {
+        action: 'save_to_note',
+        selectionText: 'Compactness theorem',
+        selectionMarkdown: 'Compactness theorem',
+        highlightUrl: expectedFrag,
+        pageUrl: 'https://example.edu/notes',
+        pageTitle: 'Topology Notes',
+      },
+      {
+        action: 'create_flashcard',
+        selectionText: 'Compactness theorem',
+        selectionMarkdown: 'Compactness theorem',
+        highlightUrl: expectedFrag,
+        pageUrl: 'https://example.edu/notes',
+        pageTitle: 'Topology Notes',
+      },
     ]);
   });
 
@@ -691,5 +719,247 @@ describe('W1::BrowserContentSurface Electron integration', () => {
         expectedName: 'Next',
       }),
     ).rejects.toThrow('STALE_REF');
+  });
+
+  it('Wave 3: encodes W3C Text Fragments, emits lossless formula context-menu payload, releases focus on win32/linux, and routes video ops', async () => {
+    const {
+      buildSelectionContextScript,
+      buildW3cTextFragmentUrl,
+      encodeTextFragmentComponent,
+    } = await import('../browser-surface.ts');
+
+    const encoded = encodeTextFragmentComponent('x-1, y & z');
+    expect(encoded).toContain('x%2D1');
+    expect(encoded).toContain('%2C');
+    expect(encoded).toContain('%26');
+
+    const deepUrl = buildW3cTextFragmentUrl(
+      'https://example.com/lecture',
+      'a-b, c & d',
+      '12345678901234cutword alpha beta gamma ',
+      ' delta epsilon zeta cuttail12345678901234',
+    );
+    const fragPart = deepUrl.split('=')[1] ?? '';
+    expect(fragPart).not.toContain('cutword');
+    expect(fragPart).not.toContain('cuttail');
+    expect(decodeURIComponent(fragPart)).toBe('alpha beta gamma-,a-b, c & d,-delta epsilon zeta');
+
+    const selectionScript = buildSelectionContextScript();
+    expect(selectionScript).toContain('getMathItemsWithin');
+    expect(selectionScript).toContain('.katex-html, mjx-assistive-mml');
+    expect(selectionScript).toContain('annotation[encoding="application/x-tex"]');
+
+    const { surface: macSurface, nativeEvents } = createSurface('darwin');
+    await macSurface.createContentWindow({
+      url: 'https://example.com/physics',
+      title: 'Physics',
+      width: 1000,
+      height: 700,
+      focused: true,
+      profileDir: 'mock-profile-dir',
+      initializationScript: '',
+      ephemeral: true,
+    });
+    const macView = electronMocks.createdViews[0] as unknown as InstanceType<typeof electronMocks.MockWebContentsView>;
+    macView.webContents.executeJavaScript.mockResolvedValueOnce({
+      selectionMarkdown: 'Relation $E = mc^2$ holds',
+      exactText: 'Relation E=mc2 holds',
+      prefix: 'In modern physics, ',
+      suffix: ' for rest mass m.',
+    } as never);
+    electronMocks.menuTemplates.length = 0;
+    macView.webContents.emit('context-menu', {}, { selectionText: 'Relation E=mc2 holds' });
+    const tpl = electronMocks.menuTemplates[0] as Array<{ click?: () => void }>;
+    tpl[1]!.click!();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const savedEvt = nativeEvents.find((e) => e.event === CONTEXT_MENU_LEARNING_ACTION_EVENT)?.payload as Record<string, unknown>;
+    expect(savedEvt.selectionMarkdown).toBe('Relation $E = mc^2$ holds');
+    expect(decodeURIComponent(String(savedEvt.highlightUrl))).toContain('In modern physics,-,Relation E=mc2 holds,-for rest mass m.');
+
+    for (const platform of ['win32', 'linux'] as const) {
+      const { surface: platSurface, mainWin } = createSurface(platform);
+      await platSurface.releaseContentFocus();
+      expect(mainWin.webContents.focus).toHaveBeenCalledTimes(1);
+    }
+
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString('base64');
+    macView.webContents.debugger.sendCommand.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        if (expr.includes('__dstu_video_clean_shot_style')) return { result: { value: true } };
+        return {
+          result: {
+            value: {
+              hasVideo: true,
+              score: 10500000,
+              currentTime: 42.5,
+              duration: 600,
+              paused: false,
+              playbackRate: 1.5,
+              muted: false,
+              videoWidth: 1920,
+              videoHeight: 1080,
+              rect: { x: 10, y: 20, width: 960, height: 540 },
+              activeCaptionText: 'Let A be a symmetric matrix.',
+              pageUrl: 'https://example.com/video-5',
+              pageTitle: 'Linear Algebra Lec 5',
+            },
+          },
+        };
+      }
+      if (method === 'Page.captureScreenshot') return { data: fakeJpeg };
+      return {};
+    });
+
+    const vcRes = (await handleBrowserShellRequest(macSurface, 'browser.videoControl', {
+      action: 'set_rate',
+      playbackRate: 1.5,
+    })) as Record<string, unknown>;
+    expect(vcRes).toMatchObject({
+      ok: true,
+      found: true,
+      action: 'set_rate',
+      currentTime: 42.5,
+      playbackRate: 1.5,
+      activeCaptionText: 'Let A be a symmetric matrix.',
+    });
+
+    const momentRes = (await handleBrowserShellRequest(macSurface, 'browser.captureVideoMoment', {
+      quality: 85,
+    })) as Record<string, unknown>;
+    expect(momentRes).toMatchObject({
+      ok: true,
+      currentTime: 42.5,
+      duration: 600,
+      activeCaptionText: 'Let A be a symmetric matrix.',
+    });
+    expect(String(momentRes.imageDataUrl).startsWith('data:image/jpeg')).toBe(true);
+  });
+
+  it('F3-1: triggers direct downloadURL for #__ds_download=1, localizes context menu, extracts subframe/table/pre selection, hides Win32 modal view, cleans crashed views, and preserves popup focus', async () => {
+    const {
+      buildSelectionContextScript,
+      extractDirectDownloadUrl,
+      resolveContextMenuLabels,
+    } = await import('../browser-surface.ts');
+
+    expect(extractDirectDownloadUrl('https://arxiv.org/pdf/2501.00001.pdf#__ds_download=1')).toBe(
+      'https://arxiv.org/pdf/2501.00001.pdf',
+    );
+    expect(extractDirectDownloadUrl('https://arxiv.org/pdf/2501.00001.pdf#page=2&__ds_download=1')).toBe(
+      'https://arxiv.org/pdf/2501.00001.pdf#page=2',
+    );
+    expect(extractDirectDownloadUrl('https://arxiv.org/abs/2501.00001')).toBeNull();
+
+    expect(resolveContextMenuLabels('en-US')).toEqual({
+      askAi: 'Ask AI',
+      saveToNote: 'Save to Study Note',
+      createFlashcard: 'Create Flashcard',
+      copy: 'Copy',
+    });
+    expect(resolveContextMenuLabels('zh-CN').askAi).toBe('问 AI');
+
+    const selScript = buildSelectionContextScript();
+    expect(selScript).toContain('createTreeWalker');
+    expect(selScript).not.toContain('preRange.toString()');
+    expect(selScript).toContain('renderTable');
+    expect(selScript).toContain('renderPre');
+    expect(selScript).toContain('wrapInlineCode');
+    expect(selScript).toContain("tagLower === 'math'");
+
+    const unregisterSpy = vi.fn();
+    const mainWin = new electronMocks.MockBrowserWindow();
+    const nativeEvents: Array<{ windowLabel: string; event: string; payload: Record<string, unknown> }> = [];
+    const guard = new AgentNavigationGuard({ lookup: async () => ['93.184.216.34'] });
+    guard.setPolicy({ agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false });
+    const winSurface = new BrowserContentSurface({
+      platform: 'win32',
+      preloadPath: '/mock/preload.js',
+      getMainWindow: () => mainWin as unknown as import('electron').BrowserWindow,
+      registerWebview: vi.fn(),
+      unregisterWebview: unregisterSpy,
+      appWindowExists: () => false,
+      agentGuard: guard,
+      getLocale: () => 'en-US',
+      emitNativeEvent: (windowLabel, event, payload) => {
+        nativeEvents.push({ windowLabel, event, payload });
+      },
+      log: vi.fn(),
+    });
+
+    await winSurface.createContentWindow({
+      url: 'https://arxiv.org/abs/2501.00001',
+      title: 'Paper',
+      width: 1000,
+      height: 700,
+      focused: true,
+      profileDir: 'mock-profile',
+      initializationScript: '',
+      ephemeral: true,
+    });
+    await winSurface.setContentBounds({ x: 0, y: 80, width: 1000, height: 620 });
+    await winSurface.setContentVisibility(true, false);
+
+    const view = electronMocks.createdViews[0] as unknown as InstanceType<typeof electronMocks.MockWebContentsView>;
+    view.webContents._setMeta('https://arxiv.org/abs/2501.00001', 'Paper');
+
+    await winSurface.navigate('https://arxiv.org/pdf/2501.00001.pdf#__ds_download=1');
+    expect(view.webContents.downloadURL).toHaveBeenCalledWith('https://arxiv.org/pdf/2501.00001.pdf');
+    expect((await winSurface.listTabs())[0]?.url).toBe('https://arxiv.org/abs/2501.00001');
+
+    await winSurface.setContentOcclusions(
+      [{ x: 10, y: 90, width: 180, height: 220 }],
+      [{ x: 0, y: 80, width: 1000, height: 620 }],
+    );
+    expect(view.visible).toBe(true);
+
+    await winSurface.setContentOcclusions(
+      [{ x: 0, y: 80, width: 1000, height: 620 }],
+      [{ x: 0, y: 80, width: 1000, height: 620 }],
+    );
+    expect(view.visible).toBe(false);
+
+    await winSurface.setContentOcclusions([], []);
+    expect(view.visible).toBe(true);
+
+    electronMocks.menuTemplates.length = 0;
+    const subframeExec = vi.fn(async () => ({
+      selectionMarkdown: '| col | val |\n| --- | --- |\n| x | `` `a` `` |',
+      exactText: 'col val x `a`',
+      prefix: 'Table 1: ',
+      suffix: ' end',
+    }));
+    view.webContents.emit('context-menu', {}, {
+      selectionText: 'col val x `a`',
+      frame: { executeJavaScript: subframeExec },
+    });
+    const enTemplate = electronMocks.menuTemplates[0] as Array<{ label?: string; click?: () => void }>;
+    expect(enTemplate.map((item) => item.label).filter(Boolean)).toEqual([
+      'Ask AI',
+      'Save to Study Note',
+      'Create Flashcard',
+      'Copy',
+    ]);
+    enTemplate[0]!.click!();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(subframeExec).toHaveBeenCalledTimes(1);
+    const ctxEvt = nativeEvents.find((e) => e.event === CONTEXT_MENU_LEARNING_ACTION_EVENT)?.payload;
+    expect(ctxEvt?.selectionMarkdown).toContain('| --- | --- |');
+    expect(ctxEvt?.selectionMarkdown).toContain('`` `a` ``');
+
+    const popupWin = new electronMocks.MockBrowserWindow();
+    popupWin.focused = true;
+    view.webContents.emit('did-create-window', popupWin, { url: 'https://sso.example.edu/portal' });
+    mainWin.webContents.focus.mockClear();
+    await winSurface.releaseContentFocus();
+    expect(mainWin.webContents.focus).not.toHaveBeenCalled();
+
+    popupWin.focused = false;
+    await winSurface.releaseContentFocus();
+    expect(mainWin.webContents.focus).toHaveBeenCalledTimes(1);
+
+    view.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 });
+    expect(mainWin.contentView.removeChildView).toHaveBeenCalledWith(view);
+    expect(unregisterSpy).toHaveBeenCalledWith(view.webContents, 'window-closed');
   });
 });

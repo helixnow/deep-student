@@ -535,7 +535,13 @@ export class IndexWebpageToolExecutor {
         'Retry only if the webpage still needs to be archived.', true);
     }
 
-    const markdown = formatWebpageMarkdown(title, url, content);
+    // Strip hidden HTML injection blocks when raw HTML tags are embedded, without altering plain Markdown.
+    const sanitizedContent = /<!--|<(?:div|span|p|section|aside|style|script|template|noscript)\b[^>]*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?\b|font-size\s*:\s*0(?:px|em|rem|%)?\b|aria-hidden\s*=\s*["']?true|\bhidden\b)/i.test(content)
+      ? content
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<(div|span|p|section|aside)\b[^>]*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?\b|font-size\s*:\s*0(?:px|em|rem|%)?\b|aria-hidden\s*=\s*["']?true|\bhidden\b)[^>]*>[\s\S]*?<\/\1>/gi, '')
+      : content;
+    const markdown = formatWebpageMarkdown(title, url, sanitizedContent);
     if (Buffer.byteLength(markdown, 'utf8') > MAX_WEBPAGE_CONTENT_BYTES_LIMIT) {
       throw invalidArgument('content',
         `the archived Markdown, including source metadata, exceeds ${MAX_WEBPAGE_CONTENT_BYTES_LIMIT} bytes`);

@@ -45,6 +45,7 @@ import {
   CONTEXT_MENU_LEARNING_ACTION_EVENT,
   DEFAULT_ACTION_TIMEOUT_MS,
   DEFAULT_FILE_ACTION_TIMEOUT_MS,
+  DEFAULT_READY_TIMEOUT_MS,
   DEFAULT_SNAPSHOT_TIMEOUT_MS,
   MAIN_WINDOW_LABEL,
   SURFACE_HOST_DETACHED,
@@ -59,6 +60,7 @@ import {
   buildOcclusionScript,
   buildSetInputFilesScript,
   buildTypeScript,
+  buildW3cTextFragmentUrl,
   classifyWindowOpenMode,
   durationDebug,
   isBlockedExecutableFilename,
@@ -67,6 +69,8 @@ import {
   parseBridgeEnvelope,
   sanitizeDownloadFilename,
   translateAxLiteScrollOptions,
+  type BrowserCaptureVideoMomentOptions,
+  type BrowserCaptureVideoMomentResult,
   type BrowserClickOptions,
   type BrowserCloseTabResult,
   type BrowserConsoleEntry,
@@ -90,12 +94,15 @@ import {
   type BrowserSurfaceLike,
   type BrowserTabInfo,
   type BrowserTypeOptions,
+  type BrowserVideoControlOptions,
+  type BrowserVideoControlResult,
   type BrowserWaitOptions,
   type LogicalRect,
   type PhysicalRect,
   type WindowOpenMode,
 } from './browser-protocol.ts';
 import type { ShellPlatform } from './tauri-config.ts';
+import { describeUrl } from './web-security.ts';
 
 /** 截图空图重试：3 次 × 100ms，覆盖导航刚完成/合成器繁忙的短暂空帧。 */
 const SCREENSHOT_ATTEMPTS = 3;
@@ -120,11 +127,15 @@ export {
   SURFACE_HOST_UNSUPPORTED,
   TAB_OPENED_EVENT,
   buildNativeChromeUserAgent,
+  buildW3cTextFragmentUrl,
   classifyWindowOpenMode,
+  encodeTextFragmentComponent,
   handleBrowserShellRequest,
   isBrowserPermissionAllowed,
 } from './browser-protocol.ts';
 export type {
+  BrowserCaptureVideoMomentOptions,
+  BrowserCaptureVideoMomentResult,
   BrowserClickOptions,
   BrowserCloseTabResult,
   BrowserConsoleEntry,
@@ -145,6 +156,8 @@ export type {
   BrowserSnapshotOptions,
   BrowserTabInfo,
   BrowserTypeOptions,
+  BrowserVideoControlOptions,
+  BrowserVideoControlResult,
   BrowserWaitOptions,
   LogicalRect,
   PhysicalRect,
@@ -168,7 +181,53 @@ export interface BrowserSurfaceOptions {
   agentGuard: AgentNavigationGuard;
   /** 可选：发送 native 事件给 Host（如下载开始/完成）。 */
   emitNativeEvent?: (windowLabel: string, event: string, payload: Record<string, unknown>) => void;
+  /** 可选：覆写宿主语言区域（默认读取 Electron `app.getLocale()`）。 */
+  getLocale?(): string;
   log(message: string): void;
+}
+
+export interface BrowserContextMenuLabels {
+  askAi: string;
+  saveToNote: string;
+  createFlashcard: string;
+  copy: string;
+}
+
+export function resolveContextMenuLabels(locale?: string): BrowserContextMenuLabels {
+  const normalized = (locale ?? '').trim().toLowerCase();
+  if (normalized === '' || normalized.startsWith('zh')) {
+    return {
+      askAi: '问 AI',
+      saveToNote: '记入学习笔记',
+      createFlashcard: '制作闪卡',
+      copy: '复制',
+    };
+  }
+  return {
+    askAi: 'Ask AI',
+    saveToNote: 'Save to Study Note',
+    createFlashcard: 'Create Flashcard',
+    copy: 'Copy',
+  };
+}
+
+const DIRECT_DOWNLOAD_HASH_FLAG = '__ds_download=1';
+
+export function extractDirectDownloadUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  const hashIdx = trimmed.indexOf('#');
+  if (hashIdx < 0) return null;
+  const base = trimmed.slice(0, hashIdx);
+  const fragment = trimmed.slice(hashIdx + 1);
+  if (fragment === DIRECT_DOWNLOAD_HASH_FLAG) {
+    return base;
+  }
+  const parts = fragment.split('&').filter((part) => part !== '');
+  if (!parts.includes(DIRECT_DOWNLOAD_HASH_FLAG)) {
+    return null;
+  }
+  const remaining = parts.filter((part) => part !== DIRECT_DOWNLOAD_HASH_FLAG);
+  return remaining.length > 0 ? `${base}#${remaining.join('&')}` : base;
 }
 
 type TabHostMode = 'embedded' | 'detached' | 'headless';
@@ -183,8 +242,345 @@ interface TabState {
   readonly hasOpener?: boolean;
   readonly openerTabId?: string | null;
   occlusionCssKey?: string | null;
+  visualOcclusionApplied?: boolean;
+  initialReady?: Promise<void>;
+  pendingLoad?: Promise<void> | null;
   url: string;
   title: string;
+}
+
+export interface SelectionContextSnapshot {
+  selectionMarkdown?: string;
+  exactText?: string;
+  prefix?: string;
+  suffix?: string;
+}
+
+/**
+ * 构建在页面渲染进程内读取当前 `window.getSelection()` 的无损公式 Markdown 与前后上下文脚本：
+ * - 优先走 `window.MathJax?.startup?.document?.getMathItemsWithin`（收敛至选区公共祖先子树）、`annotation[encoding*="tex"]`、
+ *   MathJax v2 `script[type^="math/tex"]`、`data-tex`/`data-latex`/`alttext` 五层公式提取，兼容 HTML5 小写 `<math>`，剔除 `.katex-html` 与 `mjx-assistive-mml` 乱码双影及隐藏容器公式；
+ * - 保留 `<pre>` 换行、将 `<table>` 转为 GFM `|` 表格、动态计算 `k+1` 反引号围栏；
+ * - 使用 `TreeWalker` O(1) 截取选区前后 128 字符上下文（供 `buildW3cTextFragmentUrl` 做 32 字符词边界对齐编码）。
+ */
+export function buildSelectionContextScript(): string {
+  return `(function() {
+    if (typeof window === 'undefined' || typeof window.getSelection !== 'function') return null;
+    var sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+    var range = sel.getRangeAt(0);
+    var rawSelText = String(sel.toString() || '');
+    var exactText = rawSelText.replace(/\\s+/g, ' ').trim();
+    if (!exactText) return null;
+
+    var anc = range.commonAncestorContainer;
+    var ancEl = anc && anc.nodeType === 1 ? anc : anc && anc.parentElement;
+    var rootScope = document.body || document.documentElement;
+    var mathScope = ancEl || rootScope;
+    var mathMap = typeof WeakMap === 'function' ? new WeakMap() : null;
+    if (mathMap && mathScope && window.MathJax && window.MathJax.startup && window.MathJax.startup.document && typeof window.MathJax.startup.document.getMathItemsWithin === 'function') {
+      try {
+        var items = window.MathJax.startup.document.getMathItemsWithin(mathScope);
+        if (items && items.length) {
+          for (var i = 0; i < items.length; i += 1) {
+            var it = items[i];
+            if (it && it.typesetRoot && typeof it.math === 'string' && it.math.trim()) {
+              mathMap.set(it.typesetRoot, { tex: it.math.trim(), display: Boolean(it.display) });
+            }
+          }
+        }
+      } catch (_mjErr) { void _mjErr; }
+    }
+
+    function isHiddenEl(el) {
+      if (!el || el.nodeType !== 1) return false;
+      if (el.hidden === true) return true;
+      if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true;
+      if (typeof el.checkVisibility === 'function') {
+        try {
+          if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return true;
+          return false;
+        } catch (_cvErr) { void _cvErr; }
+      }
+      if (typeof window.getComputedStyle === 'function') {
+        try {
+          var st = window.getComputedStyle(el);
+          if (st && (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse')) return true;
+        } catch (_stErr) { void _stErr; }
+      }
+      return false;
+    }
+    function hasHiddenAncestor(el, stopEl) {
+      var cur = el ? el.parentElement : null;
+      var hops = 0;
+      while (cur && cur !== stopEl && hops < 48) {
+        hops += 1;
+        if (isHiddenEl(cur)) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    function isMathScript(el) {
+      if (!el || el.nodeType !== 1 || String(el.tagName || '').toLowerCase() !== 'script') return false;
+      var t = el.getAttribute ? (el.getAttribute('type') || '') : '';
+      return /^math\\/tex/i.test(String(t).trim());
+    }
+    function isMathEl(el) {
+      if (!el || el.nodeType !== 1) return false;
+      if (isMathScript(el)) return true;
+      var tagLower = String(el.tagName || '').toLowerCase();
+      if (tagLower === 'math' || tagLower === 'mjx-container') return true;
+      if (el.classList && (el.classList.contains('katex-display') || el.classList.contains('katex') || el.classList.contains('ltx_Math'))) return true;
+      if (el.hasAttribute && (el.hasAttribute('data-tex') || el.hasAttribute('data-latex') || (tagLower === 'span' && el.hasAttribute('alttext')))) return true;
+      return false;
+    }
+    function extractMath(el) {
+      var cls = el.classList;
+      var attrDisp = el.getAttribute ? (el.getAttribute('display') || '').toLowerCase() : '';
+      var display = Boolean((cls && (cls.contains('katex-display') || cls.contains('MathJax_Display'))) || attrDisp === 'true' || attrDisp === 'block');
+      if (mathMap && mathMap.has(el)) {
+        var hit = mathMap.get(el);
+        return { tex: hit.tex, display: Boolean(hit.display || display) };
+      }
+      if (isMathScript(el)) {
+        var st = el.getAttribute ? (el.getAttribute('type') || '') : '';
+        return { tex: (el.textContent || '').trim(), display: display || /mode\\s*=\\s*display/i.test(st) };
+      }
+      var clone = el.cloneNode ? el.cloneNode(true) : el;
+      if (clone !== el && clone.querySelectorAll) {
+        var dup = clone.querySelectorAll('.katex-html, mjx-assistive-mml, .MJX_Assistive_MathML, .MathJax_Preview');
+        for (var d = 0; d < dup.length; d += 1) {
+          if (dup[d] && dup[d].parentNode) dup[d].parentNode.removeChild(dup[d]);
+        }
+      }
+      var ann = clone.querySelector ? clone.querySelector('annotation[encoding="application/x-tex"], annotation[encoding*="tex" i], annotation[encoding*="latex" i]') : null;
+      if (ann && ann.textContent && ann.textContent.trim()) return { tex: ann.textContent.trim(), display: display };
+      var sc = clone.querySelector ? clone.querySelector('script[type^="math/tex" i]') : null;
+      if (sc && sc.textContent && sc.textContent.trim()) {
+        var sct = sc.getAttribute ? (sc.getAttribute('type') || '') : '';
+        return { tex: sc.textContent.trim(), display: display || /mode\\s*=\\s*display/i.test(sct) };
+      }
+      var attrTex = el.getAttribute ? (el.getAttribute('data-tex') || el.getAttribute('data-latex') || el.getAttribute('alttext')) : '';
+      if (!attrTex && clone.querySelector) {
+        var carrier = clone.querySelector('[data-tex], [data-latex], math[alttext], [alttext]');
+        if (carrier && carrier.getAttribute) {
+          attrTex = carrier.getAttribute('data-tex') || carrier.getAttribute('data-latex') || carrier.getAttribute('alttext') || '';
+        }
+      }
+      if (attrTex && String(attrTex).trim()) return { tex: String(attrTex).trim(), display: display };
+      return { tex: (clone.textContent || '').replace(/\\s+/g, ' ').trim(), display: display };
+    }
+    function maxBacktickRun(str) {
+      var maxRun = 0;
+      var cur = 0;
+      for (var bi = 0; bi < str.length; bi += 1) {
+        if (str.charCodeAt(bi) === 96) {
+          cur += 1;
+          if (cur > maxRun) maxRun = cur;
+        } else {
+          cur = 0;
+        }
+      }
+      return maxRun;
+    }
+    function wrapInlineCode(ct) {
+      if (!ct) return '';
+      var fence = '\`'.repeat(maxBacktickRun(ct) + 1);
+      var pad = ct.charCodeAt(0) === 96 || ct.charCodeAt(ct.length - 1) === 96 || (ct.charCodeAt(0) === 32 && ct.charCodeAt(ct.length - 1) === 32);
+      return pad ? fence + ' ' + ct + ' ' + fence : fence + ct + fence;
+    }
+    function detectLang(el) {
+      var cur = el;
+      var hops = 0;
+      while (cur && cur.nodeType === 1 && hops < 3) {
+        hops += 1;
+        var dl = cur.getAttribute ? (cur.getAttribute('data-lang') || cur.getAttribute('data-language') || '') : '';
+        if (dl && /^[a-z0-9_+#.-]{1,32}$/i.test(dl.trim())) return dl.trim().toLowerCase();
+        var cls = typeof cur.className === 'string' ? cur.className : '';
+        var m = cls ? /(?:^|\\s)(?:language|lang|brush|highlight-source)-([a-z0-9_+#.-]+)/i.exec(cls) : null;
+        if (m && m[1]) return m[1].toLowerCase();
+        cur = cur.parentElement;
+      }
+      return '';
+    }
+    function wrapCodeBlock(rawCode, lang) {
+      var cleaned = String(rawCode || '').replace(/\\r\\n/g, '\\n').replace(/\\n$/, '');
+      if (!cleaned.trim()) return '';
+      var fence = '\`'.repeat(Math.max(3, maxBacktickRun(cleaned) + 1));
+      return fence + (lang || '') + '\\n' + cleaned + '\\n' + fence;
+    }
+    function renderPre(preEl) {
+      var clone = preEl.cloneNode ? preEl.cloneNode(true) : preEl;
+      if (clone !== preEl && clone.querySelectorAll) {
+        var gutters = clone.querySelectorAll('.line-numbers-rows, .gutter, .hljs-ln-numbers, .linenodiv, .line-number, [data-line-number]');
+        for (var gi = 0; gi < gutters.length; gi += 1) {
+          if (gutters[gi] && gutters[gi].parentNode) gutters[gi].parentNode.removeChild(gutters[gi]);
+        }
+      }
+      var lang = detectLang(preEl) || (preEl.querySelector ? detectLang(preEl.querySelector('code, [data-lang], [data-language], [class*="language-"]')) : '');
+      return wrapCodeBlock(clone.textContent || '', lang);
+    }
+    function renderTable(tblEl) {
+      if (!tblEl || !tblEl.querySelectorAll) return '';
+      var rows = tblEl.querySelectorAll('tr');
+      if (!rows || rows.length === 0) return '';
+      var outLines = [];
+      for (var ri = 0; ri < rows.length; ri += 1) {
+        var row = rows[ri];
+        if (!row || isHiddenEl(row)) continue;
+        var cells = [];
+        for (var rc = row.firstChild; rc; rc = rc.nextSibling) {
+          if (rc.nodeType === 1) {
+            var cTag = String(rc.tagName || '').toUpperCase();
+            if ((cTag === 'TH' || cTag === 'TD') && !isHiddenEl(rc)) {
+              var cellMd = renderChildren(rc).replace(/[\\r\\n]+/g, ' ').replace(/\\s+/g, ' ').trim().replace(/\\|/g, '\\\\|');
+              cells.push(cellMd);
+            }
+          }
+        }
+        if (cells.length === 0) continue;
+        outLines.push('| ' + cells.join(' | ') + ' |');
+        if (outLines.length === 1) {
+          var sep = [];
+          for (var si = 0; si < cells.length; si += 1) sep.push('---');
+          outLines.push('| ' + sep.join(' | ') + ' |');
+        }
+      }
+      return outLines.length > 0 ? outLines.join('\\n') + '\\n' : '';
+    }
+    function renderChildren(parent) {
+      var acc = '';
+      for (var ch = parent.firstChild; ch; ch = ch.nextSibling) {
+        acc += renderNode(ch);
+      }
+      return acc;
+    }
+    function renderNode(node) {
+      if (!node) return '';
+      if (node.nodeType === 3) return String(node.nodeValue || '').replace(/\\s+/g, ' ');
+      if (node.nodeType !== 1 && node.nodeType !== 11) return '';
+      if (node.nodeType === 1) {
+        var tagLower = String(node.tagName || '').toLowerCase();
+        var tag = tagLower.toUpperCase();
+        if (tagLower === 'mjx-assistive-mml' || (node.classList && (node.classList.contains('katex-html') || node.classList.contains('MJX_Assistive_MathML') || node.classList.contains('MathJax_Preview')))) {
+          return '';
+        }
+        if (isMathScript(node)) {
+          if (node.hidden === true || hasHiddenAncestor(node, null)) return '';
+          var ms = extractMath(node);
+          if (!ms.tex) return '';
+          return ms.display ? '$$\\n' + ms.tex + '\\n$$' : '$' + ms.tex + '$';
+        }
+        if (isHiddenEl(node)) return '';
+        if (isMathEl(node)) {
+          var m = extractMath(node);
+          if (!m.tex) return '';
+          return m.display ? '$$\\n' + m.tex + '\\n$$' : '$' + m.tex + '$';
+        }
+        if (tag === 'BR') return '\\n';
+        if (tag === 'PRE') {
+          var preMd = renderPre(node);
+          return preMd ? '\\n' + preMd + '\\n' : '';
+        }
+        if (tag === 'TABLE') {
+          var tblMd = renderTable(node);
+          return tblMd ? '\\n' + tblMd + '\\n' : '';
+        }
+        if (tag === 'CODE') {
+          var ct = (node.textContent || '').trim();
+          return wrapInlineCode(ct);
+        }
+      }
+      var acc = renderChildren(node);
+      if (node.nodeType === 1 && /^(P|DIV|LI|TR|H[1-6]|BLOCKQUOTE)$/.test(String(node.tagName || '').toUpperCase())) {
+        acc = acc.trim() + '\\n';
+      }
+      return acc;
+    }
+
+    var selectionMarkdown = '';
+    var enclosingMath = ancEl && typeof ancEl.closest === 'function'
+      ? ancEl.closest('.katex-display, .katex, mjx-container, math, .ltx_Math, [data-tex], [data-latex]')
+      : null;
+    var enclosingPre = !enclosingMath && ancEl && typeof ancEl.closest === 'function'
+      ? ancEl.closest('pre')
+      : null;
+    if (enclosingMath) {
+      var em = extractMath(enclosingMath);
+      if (em.tex) {
+        selectionMarkdown = em.display ? '$$\\n' + em.tex + '\\n$$' : '$' + em.tex + '$';
+      }
+    } else if (enclosingPre) {
+      selectionMarkdown = wrapCodeBlock(rawSelText, detectLang(enclosingPre));
+    }
+    if (!selectionMarkdown && typeof range.cloneContents === 'function') {
+      var frag = range.cloneContents();
+      selectionMarkdown = renderNode(frag).replace(/\\n{3,}/g, '\\n\\n').trim();
+    }
+    if (!selectionMarkdown) {
+      selectionMarkdown = exactText;
+    }
+
+    var prefix = '';
+    var suffix = '';
+    try {
+      var ctxContainer = (ancEl && typeof ancEl.closest === 'function' && ancEl.closest('article, main, section, p, li, td, blockquote, pre, div')) || document.body;
+      if (ctxContainer && typeof document.createTreeWalker === 'function') {
+        var resolveTextBoundary = function(container, offset, isEnd) {
+          if (!container) return null;
+          if (container.nodeType === 3) return { node: container, offset: offset };
+          var children = container.childNodes;
+          if (!children || children.length === 0) return { node: container, offset: 0 };
+          if (!isEnd) {
+            var startChild = offset < children.length ? children[offset] : children[children.length - 1];
+            return { node: startChild, offset: offset < children.length ? 0 : (startChild.nodeValue ? startChild.nodeValue.length : 0) };
+          }
+          var endIdx = offset > 0 ? Math.min(offset - 1, children.length - 1) : 0;
+          var endChild = children[endIdx];
+          return { node: endChild, offset: offset > 0 ? (endChild.nodeValue ? endChild.nodeValue.length : 999999) : 0 };
+        };
+        var startBound = resolveTextBoundary(range.startContainer, range.startOffset, false);
+        var endBound = resolveTextBoundary(range.endContainer, range.endOffset, true);
+        if (startBound && startBound.node && ctxContainer.contains(startBound.node)) {
+          var preWalker = document.createTreeWalker(ctxContainer, 4);
+          preWalker.currentNode = startBound.node;
+          var preAcc = '';
+          if (startBound.node.nodeType === 3) {
+            preAcc = String(startBound.node.nodeValue || '').slice(0, startBound.offset);
+          }
+          var prevTextNode = preWalker.previousNode();
+          while (prevTextNode && preAcc.length < 128) {
+            var pv = String(prevTextNode.nodeValue || '');
+            if (pv) preAcc = pv.slice(-128) + preAcc;
+            prevTextNode = preWalker.previousNode();
+          }
+          prefix = preAcc.slice(-128).replace(/\\s+/g, ' ').slice(-64);
+        }
+        if (endBound && endBound.node && ctxContainer.contains(endBound.node)) {
+          var postWalker = document.createTreeWalker(ctxContainer, 4);
+          postWalker.currentNode = endBound.node;
+          var postAcc = '';
+          if (endBound.node.nodeType === 3) {
+            postAcc = String(endBound.node.nodeValue || '').slice(endBound.offset);
+          }
+          var nextTextNode = postWalker.nextNode();
+          while (nextTextNode && postAcc.length < 128) {
+            var nv = String(nextTextNode.nodeValue || '');
+            if (nv) postAcc += nv.slice(0, 128);
+            nextTextNode = postWalker.nextNode();
+          }
+          suffix = postAcc.slice(0, 128).replace(/\\s+/g, ' ').slice(0, 64);
+        }
+      }
+    } catch (_ctxErr) { void _ctxErr; }
+
+    return {
+      selectionMarkdown: selectionMarkdown,
+      exactText: exactText,
+      prefix: prefix,
+      suffix: suffix,
+    };
+  })()`;
 }
 
 function isHttpOrHttpsUrl(rawUrl: string): boolean {
@@ -296,11 +692,15 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   private lastPhysicalBounds: PhysicalRect | null = null;
   private contentVisible = false;
   private inputHost: MacInputOcclusionHost | null = null;
+  private occlusionMainWindow: BrowserWindow | null = null;
   private readonly occlusionSync = new OcclusionSyncCoordinator();
   private resizeListener: (() => void) | null = null;
   private visualLogical: LogicalRect[] = [];
   private inputLogical: LogicalRect[] = [];
   private modalPlaceholderActive = false;
+  private win32ModalOccluded = false;
+  private pendingPopupAllowanceCount = 0;
+  private readonly managedSessions = new WeakSet<Session>();
   private readonly downloadSessions = new WeakSet<Session>();
   private readonly permissionSessions = new WeakSet<Session>();
   private activeEphemeralPartition: string | null = null;
@@ -411,8 +811,14 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   }
 
   private ensureMacOcclusionHost(mainWindow: BrowserWindow): void {
-    if (this.options.platform !== 'darwin' || this.inputHost !== null) return;
+    if (this.options.platform !== 'darwin') return;
+    if (this.inputHost !== null) {
+      const alive = typeof this.inputHost.isAlive === 'function' ? this.inputHost.isAlive() : true;
+      if (alive && this.occlusionMainWindow === mainWindow) return;
+      this.cleanupOcclusionHost();
+    }
     this.inputHost = MacInputOcclusionHost.install(mainWindow);
+    this.occlusionMainWindow = mainWindow;
     this.resizeListener = () => this.inputHost?.raise();
     mainWindow.on('resize', this.resizeListener);
   }
@@ -525,11 +931,13 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
 
   private openManagedTabWithPrecheck(url: string): void {
     if (!isHttpOrHttpsUrl(url)) {
+      this.options.log(`[security] browser: blocked new window for ${describeUrl(url)}`);
       this.options.log(`[browser] refused window.open tab for non-http(s) url ${url}`);
       return;
     }
     const syncVerdict = this.options.agentGuard.precheck(url);
     if ('block' in syncVerdict) {
+      this.options.log(`[security] browser: blocked new window for ${describeUrl(url)}`);
       this.options.log(`[browser] refused window.open tab for ${url}: ${syncVerdict.block}`);
       this.emitNavigationBlocked(url, syncVerdict.block);
       return;
@@ -565,12 +973,84 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     });
   }
 
+  /**
+   * 在 `app.on('web-contents-created')` 同步阶段预注册即将被 `did-create-window` 接管的 `preserve_opener` 弹窗，
+   * 确保其 Preload 同步发送 `IPC_CHANNEL_INIT` 时不会因晚注册报 `unknown webContents`。
+   */
+  preRegisterPopupContents(contents: WebContents): void {
+    if (this.pendingPopupAllowanceCount <= 0) return;
+    const contentsSession = (contents as { session?: Session }).session;
+    if (contentsSession !== undefined && !this.managedSessions.has(contentsSession)) {
+      return;
+    }
+    this.options.registerWebview(
+      contents,
+      `${BROWSER_CONTENT_LABEL}-popup-pending-${contents.id}`,
+      this.eventWindowLabel(),
+      this.lastCreateOptions?.initializationScript ?? '',
+    );
+  }
+
+  private startTabLoad(tab: TabState, url: string, logPrefix: string): Promise<void> {
+    const target = tab.window !== null && tab.mode !== 'headless' && typeof tab.window.loadURL === 'function'
+      ? tab.window
+      : tab.webContents;
+    let resolveReady!: () => void;
+    const readyPromise = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+    const readyBudgetMs = Math.max(200, Math.min(DEFAULT_READY_TIMEOUT_MS, 2_000));
+    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      timer = null;
+      resolveReady();
+    }, readyBudgetMs);
+    timer.unref?.();
+
+    const finishReady = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolveReady();
+    };
+
+    const onDomReady = () => {
+      finishReady();
+    };
+    tab.webContents.once('dom-ready', onDomReady);
+
+    let loadTask: Promise<void>;
+    try {
+      loadTask = Promise.resolve(target.loadURL(url))
+        .then(() => undefined)
+        .catch((error: unknown) => {
+          this.options.log(`[browser] ${logPrefix} ${url}: ${messageOf(error)}`);
+        })
+        .finally(() => {
+          tab.webContents.off('dom-ready', onDomReady);
+          if (tab.pendingLoad === loadTask) {
+            tab.pendingLoad = null;
+          }
+          finishReady();
+        });
+    } catch (error) {
+      tab.webContents.off('dom-ready', onDomReady);
+      finishReady();
+      throw error;
+    }
+
+    tab.pendingLoad = loadTask;
+    tab.initialReady = readyPromise;
+    return readyPromise;
+  }
+
   private adoptOpenerPopupWindow(
     childWindow: BrowserWindow,
     browserSession: Session,
     initialUrl: string,
     openerTabId: string,
   ): TabState {
+    this.pendingPopupAllowanceCount = Math.max(0, this.pendingPopupAllowanceCount - 1);
     const tabId = this.nextTabId();
     const tab: TabState = {
       id: tabId,
@@ -585,16 +1065,16 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       title: childWindow.getTitle() || '',
     };
 
-    this.tabs.set(tab.id, tab);
-    this.activeTabId = tab.id;
-    this.options.agentGuard.attachContents(childWindow.webContents);
-    this.installContentsGuards(childWindow.webContents, browserSession, tab);
     this.options.registerWebview(
       childWindow.webContents,
       `${BROWSER_CONTENT_LABEL}-popup-${tab.id}`,
       this.eventWindowLabel(),
       this.lastCreateOptions?.initializationScript ?? '',
     );
+    this.tabs.set(tab.id, tab);
+    this.activeTabId = tab.id;
+    this.options.agentGuard.attachContents(childWindow.webContents);
+    this.installContentsGuards(childWindow.webContents, browserSession, tab);
 
     childWindow.webContents.on('did-navigate', (_event, navUrl) => {
       if (typeof navUrl === 'string' && navUrl !== '') {
@@ -659,11 +1139,45 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       const reason = typeof details?.reason === 'string' ? details.reason : 'crashed';
       const exitCode = typeof details?.exitCode === 'number' ? details.exitCode : -1;
       this.options.log(`[browser] render-process-gone tab=${tab.id} reason=${reason} exitCode=${exitCode}`);
+      const wasActive = this.activeTabId === tab.id;
       tab.cdp.detach();
       this.tabs.delete(tab.id);
-      if (this.activeTabId === tab.id) {
+      this.options.unregisterWebview(contents, 'window-closed');
+      if (tab.view !== null) {
+        try {
+          this.options.getMainWindow()?.contentView.removeChildView(tab.view);
+        } catch (error) {
+          this.options.log(`[browser] failed to remove crashed browser-content view: ${messageOf(error)}`);
+        }
+        try {
+          if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
+        } catch (closeErr) {
+          void closeErr;
+        }
+      } else if (tab.window !== null) {
+        try {
+          if (!tab.window.isDestroyed()) tab.window.close();
+        } catch (closeErr) {
+          void closeErr;
+        }
+      }
+      if (wasActive) {
         const fallback = [...this.tabs.values()].find((candidate) => this.isTabAlive(candidate));
         this.activeTabId = fallback?.id ?? null;
+        if (fallback !== undefined) {
+          void this.syncActiveTabPresentation(fallback, false).catch((error: unknown) => {
+            this.options.log(`[browser] failed to restore fallback tab after crash: ${messageOf(error)}`);
+          });
+        }
+      }
+      if (this.tabs.size === 0) {
+        this.cleanupOcclusionHost();
+        this.occlusionSync.invalidate();
+        this.visualLogical = [];
+        this.inputLogical = [];
+        this.contentVisible = false;
+        this.modalPlaceholderActive = false;
+        this.win32ModalOccluded = false;
       }
       this.options.emitNativeEvent?.(this.eventWindowLabel(), 'dstu-browser://render-process-gone', {
         tabId: tab.id,
@@ -684,20 +1198,105 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       if (selectionText === '') return;
       const pageUrl = contents.isDestroyed() ? tab.url : (contents.getURL() || tab.url);
       const pageTitle = contents.isDestroyed() ? tab.title : (contents.getTitle() || tab.title);
-      const emitLearningAction = (action: BrowserLearningAction) => {
-        const payload = buildLearningContextMenuPayload(action, selectionText, pageUrl, pageTitle);
+
+      let selectionSnapshot: SelectionContextSnapshot | null = null;
+      let snapshotSettled = contents.isDestroyed();
+      const parseSelectionSnapshot = (raw: unknown): SelectionContextSnapshot | null => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        const rec = raw as Record<string, unknown>;
+        if (
+          typeof rec.selectionMarkdown !== 'string' &&
+          typeof rec.exactText !== 'string' &&
+          typeof rec.prefix !== 'string' &&
+          typeof rec.suffix !== 'string'
+        ) {
+          return null;
+        }
+        return {
+          ...(typeof rec.selectionMarkdown === 'string' ? { selectionMarkdown: rec.selectionMarkdown } : {}),
+          ...(typeof rec.exactText === 'string' ? { exactText: rec.exactText } : {}),
+          ...(typeof rec.prefix === 'string' ? { prefix: rec.prefix } : {}),
+          ...(typeof rec.suffix === 'string' ? { suffix: rec.suffix } : {}),
+        };
+      };
+
+      const scriptSource = buildSelectionContextScript();
+      const targetFrame = (params as { frame?: { executeJavaScript?: (code: string) => Promise<unknown> } }).frame;
+      const inspectSelection = async (): Promise<SelectionContextSnapshot | null> => {
+        if (contents.isDestroyed()) return null;
+        if (targetFrame && typeof targetFrame.executeJavaScript === 'function') {
+          try {
+            const frameRaw = await targetFrame.executeJavaScript(scriptSource);
+            const parsedFrame = parseSelectionSnapshot(frameRaw);
+            if (parsedFrame !== null) return parsedFrame;
+          } catch (frameErr) {
+            this.options.log(`[browser] context-menu subframe selection fallback: ${messageOf(frameErr)}`);
+          }
+        }
+        const mainRaw: unknown = await contents.executeJavaScript(scriptSource);
+        return parseSelectionSnapshot(mainRaw);
+      };
+
+      const selectionPromise: Promise<SelectionContextSnapshot | null> = !contents.isDestroyed()
+        ? inspectSelection()
+            .then((parsed) => {
+              selectionSnapshot = parsed;
+              snapshotSettled = true;
+              return selectionSnapshot;
+            })
+            .catch((error: unknown) => {
+              snapshotSettled = true;
+              this.options.log(`[browser] context-menu selection inspection fallback: ${messageOf(error)}`);
+              return null;
+            })
+        : Promise.resolve(null);
+
+      const dispatchPayload = (action: BrowserLearningAction, snap: SelectionContextSnapshot | null) => {
+        const anchorText = snap?.exactText?.trim() ? snap.exactText.trim() : selectionText;
+        const highlightUrl = buildW3cTextFragmentUrl(
+          pageUrl,
+          anchorText,
+          snap?.prefix ?? '',
+          snap?.suffix ?? '',
+        );
+        const selectionMarkdown = snap?.selectionMarkdown?.trim() ? snap.selectionMarkdown.trim() : selectionText;
+        const payload = buildLearningContextMenuPayload(action, selectionText, pageUrl, pageTitle, {
+          selectionMarkdown,
+          highlightUrl,
+        });
         this.options.emitNativeEvent?.(
           this.eventWindowLabel(),
           CONTEXT_MENU_LEARNING_ACTION_EVENT,
           payload as unknown as Record<string, unknown>,
         );
       };
+
+      const emitLearningAction = (action: BrowserLearningAction) => {
+        if (snapshotSettled) {
+          dispatchPayload(action, selectionSnapshot);
+          return;
+        }
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const timeout = new Promise<SelectionContextSnapshot | null>((resolve) => {
+          timer = setTimeout(() => resolve(null), 250);
+        });
+        void Promise.race([selectionPromise, timeout])
+          .then((snap) => {
+            dispatchPayload(action, snap);
+          })
+          .finally(() => {
+            if (timer !== null) clearTimeout(timer);
+          });
+      };
+
+      const rawLocale = this.options.getLocale?.() ?? 'zh-CN';
+      const labels = resolveContextMenuLabels(rawLocale);
       const menu = Menu.buildFromTemplate([
-        { label: '问 AI', click: () => emitLearningAction('ask_ai') },
-        { label: '记入学习笔记', click: () => emitLearningAction('save_to_note') },
-        { label: '制作闪卡', click: () => emitLearningAction('create_flashcard') },
+        { label: labels.askAi, click: () => emitLearningAction('ask_ai') },
+        { label: labels.saveToNote, click: () => emitLearningAction('save_to_note') },
+        { label: labels.createFlashcard, click: () => emitLearningAction('create_flashcard') },
         { type: 'separator' },
-        { role: 'copy', label: '复制' },
+        { role: 'copy', label: labels.copy },
       ]);
       const ownerWindow = tab.window ?? this.options.getMainWindow() ?? undefined;
       menu.popup(ownerWindow ? { window: ownerWindow } : undefined);
@@ -715,16 +1314,23 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
         const isBlankPopup = trimmedUrl === '' || trimmedUrl.toLowerCase() === 'about:blank';
         if (!isBlankPopup) {
           if (!isHttpOrHttpsUrl(trimmedUrl)) {
+            this.options.log(`[security] browser: blocked new window for ${describeUrl(trimmedUrl)}`);
             this.options.log(`[browser] blocked preserve-opener popup for non-http(s) url ${trimmedUrl}`);
             return { action: 'deny' };
           }
           const syncVerdict = this.options.agentGuard.precheck(trimmedUrl);
           if ('block' in syncVerdict) {
+            this.options.log(`[security] browser: blocked new window for ${describeUrl(trimmedUrl)}`);
             this.options.log(`[browser] blocked preserve-opener popup for ${trimmedUrl}: ${syncVerdict.block}`);
             this.emitNavigationBlocked(trimmedUrl, syncVerdict.block);
             return { action: 'deny' };
           }
         }
+        this.pendingPopupAllowanceCount += 1;
+        const stalePopupTimer = setTimeout(() => {
+          this.pendingPopupAllowanceCount = Math.max(0, this.pendingPopupAllowanceCount - 1);
+        }, 5_000);
+        stalePopupTimer.unref?.();
         const parentWindow = this.options.getMainWindow();
         return {
           action: 'allow',
@@ -765,6 +1371,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       } else {
         browserSession = electronSession.fromPath(profileDir);
       }
+      this.managedSessions.add(browserSession);
       this.options.agentGuard.installSession(browserSession);
       this.installSessionPermissionGuard(browserSession);
       this.installDownloadBridge(browserSession);
@@ -824,6 +1431,9 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
         : this.createEmbeddedTab(options, false);
     this.tabs.set(tab.id, tab);
     this.activeTabId = tab.id;
+    if (tab.initialReady !== undefined) {
+      await tab.initialReady;
+    }
   }
 
   private createEmbeddedTab(options: BrowserCreateOptions, visible: boolean): TabState {
@@ -849,6 +1459,12 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     } catch (error) {
       throw new Error(`failed to create embedded browser-content webview: ${messageOf(error)}`);
     }
+    this.options.registerWebview(
+      view.webContents,
+      BROWSER_CONTENT_LABEL,
+      MAIN_WINDOW_LABEL,
+      options.initializationScript,
+    );
     try {
       view.setBackgroundColor('#ffffff');
       mainWindow.contentView.addChildView(view);
@@ -882,18 +1498,14 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       webContents: view.webContents,
       cdp: this.createCdpSession(view.webContents),
       occlusionCssKey: null,
+      visualOcclusionApplied: false,
+      pendingLoad: null,
       url: options.url,
       title: options.title,
     };
 
     this.options.agentGuard.attachContents(view.webContents);
     this.installContentsGuards(view.webContents, browserSession, tab);
-    this.options.registerWebview(
-      view.webContents,
-      BROWSER_CONTENT_LABEL,
-      MAIN_WINDOW_LABEL,
-      options.initializationScript,
-    );
     view.webContents.on('did-navigate', () => {
       if (this.options.platform !== 'darwin' || this.activeTabId !== tab.id || this.visualLogical.length === 0) return;
       void this.applyEarlyVisualOcclusion(tab).catch((error: unknown) => {
@@ -930,11 +1542,10 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
         this.inputLogical = [];
         this.contentVisible = false;
         this.modalPlaceholderActive = false;
+        this.win32ModalOccluded = false;
       }
     });
-    void view.webContents.loadURL(options.url).catch((error: unknown) => {
-      this.options.log(`[browser] failed to load browser-content url ${options.url}: ${messageOf(error)}`);
-    });
+    void this.startTabLoad(tab, options.url, 'failed to load browser-content url');
     this.options.log(
       `[browser] created ${SURFACE_HOST_EMBEDDED} content host label=${BROWSER_CONTENT_LABEL} tab=${tabId} url=${options.url} profile=${options.profileDir}`,
     );
@@ -970,6 +1581,13 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       throw new Error(`failed to create detached browser-content window: ${messageOf(error)}`);
     }
 
+    this.options.registerWebview(
+      window.webContents,
+      BROWSER_CONTENT_LABEL,
+      BROWSER_CONTENT_LABEL,
+      options.initializationScript,
+    );
+
     const tabId = this.nextTabId();
     const tab: TabState = {
       id: tabId,
@@ -978,18 +1596,13 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       window,
       webContents: window.webContents,
       cdp: this.createCdpSession(window.webContents),
+      pendingLoad: null,
       url: options.url,
       title: options.title,
     };
 
     this.options.agentGuard.attachContents(window.webContents);
     this.installContentsGuards(window.webContents, browserSession, tab);
-    this.options.registerWebview(
-      window.webContents,
-      BROWSER_CONTENT_LABEL,
-      BROWSER_CONTENT_LABEL,
-      options.initializationScript,
-    );
     window.webContents.on('did-finish-load', () => {
       if (!window.webContents.isDestroyed()) {
         tab.url = window.webContents.getURL() || tab.url;
@@ -1009,9 +1622,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       else window.showInactive();
       this.contentVisible = true;
     }
-    void window.loadURL(options.url).catch((error: unknown) => {
-      this.options.log(`[browser] failed to load browser-content url ${options.url}: ${messageOf(error)}`);
-    });
+    void this.startTabLoad(tab, options.url, 'failed to load browser-content url');
     this.options.log(
       `[browser] created ${SURFACE_HOST_DETACHED} content host label=${BROWSER_CONTENT_LABEL} tab=${tabId} url=${options.url} profile=${options.profileDir}`,
     );
@@ -1046,6 +1657,13 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       throw new Error(`failed to create headless browser-content window: ${messageOf(error)}`);
     }
 
+    this.options.registerWebview(
+      window.webContents,
+      BROWSER_CONTENT_LABEL,
+      this.platformHostMode() === SURFACE_HOST_DETACHED ? BROWSER_CONTENT_LABEL : MAIN_WINDOW_LABEL,
+      options.initializationScript,
+    );
+
     const tabId = this.nextTabId();
     const tab: TabState = {
       id: tabId,
@@ -1054,18 +1672,13 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       window,
       webContents: window.webContents,
       cdp: this.createCdpSession(window.webContents),
+      pendingLoad: null,
       url: options.url,
       title: options.title,
     };
 
     this.options.agentGuard.attachContents(window.webContents);
     this.installContentsGuards(window.webContents, browserSession, tab);
-    this.options.registerWebview(
-      window.webContents,
-      BROWSER_CONTENT_LABEL,
-      this.platformHostMode() === SURFACE_HOST_DETACHED ? BROWSER_CONTENT_LABEL : MAIN_WINDOW_LABEL,
-      options.initializationScript,
-    );
     window.webContents.on('did-finish-load', () => {
       if (!window.webContents.isDestroyed()) {
         tab.url = window.webContents.getURL() || tab.url;
@@ -1080,9 +1693,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
         this.activeTabId = this.tabs.keys().next().value ?? null;
       }
     });
-    void window.loadURL(options.url).catch((error: unknown) => {
-      this.options.log(`[browser] failed to load headless browser-content url ${options.url}: ${messageOf(error)}`);
-    });
+    void this.startTabLoad(tab, options.url, 'failed to load headless browser-content url');
     this.options.log(
       `[browser] created headless content host label=${BROWSER_CONTENT_LABEL} tab=${tabId} url=${options.url} profile=${options.profileDir}`,
     );
@@ -1090,6 +1701,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   }
 
   private disposeFailedEmbeddedView(view: WebContentsView): void {
+    this.options.unregisterWebview(view.webContents, 'window-closed');
     if (this.tabs.size === 0) {
       this.cleanupOcclusionHost();
     }
@@ -1115,11 +1727,15 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       this.inputHost = null;
     }
     this.removeResizeListener();
+    this.occlusionMainWindow = null;
   }
 
   private removeResizeListener(): void {
     if (this.resizeListener === null) return;
-    this.options.getMainWindow()?.off('resize', this.resizeListener);
+    const targetWin = this.occlusionMainWindow ?? this.options.getMainWindow();
+    if (targetWin !== null && !targetWin.isDestroyed()) {
+      targetWin.off('resize', this.resizeListener);
+    }
     this.resizeListener = null;
   }
 
@@ -1161,6 +1777,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     this.headless = false;
     this.contentVisible = false;
     this.modalPlaceholderActive = false;
+    this.win32ModalOccluded = false;
     this.activeEphemeralPartition = null;
     this.activeEphemeralSession = null;
     this.cleanupOcclusionHost();
@@ -1186,11 +1803,39 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
 
   async navigate(url: string): Promise<void> {
     const tab = this.activeTab();
+    const directDownloadUrl = extractDirectDownloadUrl(url);
+    if (directDownloadUrl !== null) {
+      if (this.options.agentGuard.enabled) {
+        const verdict = this.options.agentGuard.precheck(directDownloadUrl);
+        if ('block' in verdict) {
+          this.emitNavigationBlocked(directDownloadUrl, verdict.block);
+          throw new Error(`navigate failed: ${verdict.block}`);
+        }
+        if ('resolve' in verdict) {
+          const dnsDeny = await this.options.agentGuard.check(directDownloadUrl);
+          if (dnsDeny !== null) {
+            this.emitNavigationBlocked(directDownloadUrl, dnsDeny);
+            throw new Error(`navigate failed: ${dnsDeny}`);
+          }
+        }
+      }
+      try {
+        if (typeof tab.webContents.downloadURL === 'function') {
+          tab.webContents.downloadURL(directDownloadUrl);
+        } else {
+          void tab.webContents.loadURL(directDownloadUrl).catch((error: unknown) => {
+            this.options.log(`[browser] fallback download navigation failed for ${directDownloadUrl}: ${messageOf(error)}`);
+          });
+        }
+      } catch (error) {
+        throw new Error(`navigate failed: ${messageOf(error)}`);
+      }
+      return;
+    }
+
     tab.url = url;
     try {
-      void tab.webContents.loadURL(url).catch((error: unknown) => {
-        this.options.log(`[browser] navigation failed for ${url}: ${messageOf(error)}`);
-      });
+      void this.startTabLoad(tab, url, 'navigation failed for');
     } catch (error) {
       throw new Error(`navigate failed: ${messageOf(error)}`);
     }
@@ -1243,9 +1888,20 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   }
 
   async releaseContentFocus(): Promise<void> {
-    if (this.options.platform !== 'darwin') return;
     const main = this.options.getMainWindow();
     if (main === null) throw new Error(`main React webview ${MAIN_WINDOW_LABEL} not found`);
+    // 若当前已有受管 OAuth / preserve_opener 子弹窗获得系统焦点，禁止将焦点强抢回主窗口打断用户登录输入。
+    for (const tab of this.tabs.values()) {
+      if (
+        tab.hasOpener === true &&
+        tab.window !== null &&
+        !tab.window.isDestroyed() &&
+        typeof tab.window.isFocused === 'function' &&
+        tab.window.isFocused()
+      ) {
+        return;
+      }
+    }
     try {
       main.webContents.focus();
     } catch (error) {
@@ -1283,13 +1939,53 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     }
   }
 
+  private isWin32ModalFullSlotOcclusion(
+    occlusions: readonly PhysicalRect[],
+    inputOcclusions: readonly PhysicalRect[],
+    tab: TabState,
+  ): boolean {
+    if (occlusions.length === 0 || inputOcclusions.length === 0) return false;
+    const refPhys = this.lastPhysicalBounds;
+    let slotWidth = refPhys?.width ?? 0;
+    let slotHeight = refPhys?.height ?? 0;
+    if ((slotWidth <= 0 || slotHeight <= 0) && tab.view !== null) {
+      const main = this.options.getMainWindow();
+      const scale = main !== null ? windowScale(main) : 1;
+      const logical = tab.view.getBounds();
+      slotWidth = logical.width * scale;
+      slotHeight = logical.height * scale;
+    }
+    if (slotWidth <= 1 || slotHeight <= 1) return false;
+    return occlusions.some(
+      (rect) => rect.width >= slotWidth * 0.85 && rect.height >= slotHeight * 0.85,
+    );
+  }
+
   async setContentOcclusions(
     occlusions: readonly PhysicalRect[],
     inputOcclusions: readonly PhysicalRect[],
   ): Promise<void> {
-    if (this.options.platform !== 'darwin' || this.headless) return;
+    if (this.headless) return;
+    if (this.options.platform === 'win32') {
+      if (!this.hasContentWindow()) return;
+      const tab = this.activeTab('browser-content webview not found');
+      if (tab.view === null || tab.view.webContents.isDestroyed()) return;
+      const modalOccluded = this.isWin32ModalFullSlotOcclusion(occlusions, inputOcclusions, tab);
+      if (this.win32ModalOccluded !== modalOccluded) {
+        this.win32ModalOccluded = modalOccluded;
+        const effectiveVisible =
+          this.contentVisible && !this.modalPlaceholderActive && !this.win32ModalOccluded;
+        tab.view.setVisible(effectiveVisible);
+      }
+      return;
+    }
+    if (this.options.platform !== 'darwin') return;
     const tab = this.activeTab('browser-content webview not found');
     if (tab.view === null) throw new Error('browser-content webview not found');
+    const main = this.options.getMainWindow();
+    if (main !== null) {
+      this.ensureMacOcclusionHost(main);
+    }
     if (this.inputHost === null) throw new Error('browser input host was not installed');
     const host = this.inputHost;
     const scale = host.scaleFactor();
@@ -1330,6 +2026,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     const css = buildEarlyOcclusionCss(bounds.width / zoom, bounds.height / zoom, rects);
     if (css === '') return;
     tab.view.setBackgroundColor('#00000000');
+    tab.visualOcclusionApplied = true;
     const previousKey = tab.occlusionCssKey ?? null;
     if (typeof contents.insertCSS === 'function') {
       tab.occlusionCssKey = await contents.insertCSS(css);
@@ -1376,6 +2073,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       throw new Error(detail);
     }
     await this.clearEarlyVisualOcclusion(tab);
+    tab.visualOcclusionApplied = visualRects.length > 0;
     if (visualRects.length === 0) {
       tab.view.setBackgroundColor('#ffffff');
     }
@@ -1410,7 +2108,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     }
     if (!options.active) {
       this.modalPlaceholderActive = false;
-      tab.view.setVisible(this.contentVisible);
+      tab.view.setVisible(this.contentVisible && !this.win32ModalOccluded);
       return { active: false, applied: true };
     }
     const image = await tab.view.webContents.capturePage();
@@ -1432,7 +2130,10 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
 
   async setContentVisibility(visible: boolean, focus: boolean): Promise<void> {
     this.contentVisible = visible;
-    if (!visible) this.modalPlaceholderActive = false;
+    if (!visible) {
+      this.modalPlaceholderActive = false;
+      this.win32ModalOccluded = false;
+    }
     if (this.headless) return;
     const tab = this.activeTab('browser-content webview not found');
     if (tab.window !== null) {
@@ -1451,7 +2152,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     }
     if (tab.view === null) throw new Error('browser-content webview not found');
     try {
-      const effectiveVisible = visible && !this.modalPlaceholderActive;
+      const effectiveVisible = visible && !this.modalPlaceholderActive && !this.win32ModalOccluded;
       tab.view.setVisible(effectiveVisible);
       if (effectiveVisible) {
         this.inputHost?.raise();
@@ -1519,9 +2220,6 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   async click(target: string | BrowserClickOptions): Promise<unknown> {
     const tab = this.activeTab('webview not found: browser-content');
     const normalized: BrowserClickOptions = typeof target === 'string' ? { ref: target } : target;
-    if (normalized.ref !== undefined && !tab.cdp.hasRef(normalized.ref) && tab.cdp.getEpoch() === 0) {
-      return this.callBridge('click', JSON.stringify(normalized), DEFAULT_ACTION_TIMEOUT_MS);
-    }
     try {
       return await tab.cdp.click(normalized);
     } catch (error) {
@@ -1535,17 +2233,13 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     const tab = this.activeTab('webview not found: browser-content');
     const clear = options?.clear ?? false;
     const submit = options?.submit ?? false;
-    if (!tab.cdp.hasRef(ref) && tab.cdp.getEpoch() === 0) {
-      const args = JSON.stringify([ref, text, { clear, ...(submit ? { submit: true } : {}) }]);
-      return this.evalScript(buildTypeScript(args), DEFAULT_ACTION_TIMEOUT_MS);
-    }
     try {
       return await tab.cdp.typeText({ ref, text, clear, submit });
     } catch (error) {
       if (error instanceof BrowserBridgeError) throw error;
       this.options.log(`[browser.cdp] typeText failed, falling back to ax-lite bridge: ${messageOf(error)}`);
       const args = JSON.stringify([ref, text, { clear, ...(submit ? { submit: true } : {}) }]);
-      return this.evalScript(buildTypeScript(args), DEFAULT_ACTION_TIMEOUT_MS);
+      return this.evalScriptWithReadyRetry(buildTypeScript(args), DEFAULT_ACTION_TIMEOUT_MS);
     }
   }
 
@@ -1664,6 +2358,18 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   async waitForStability(options?: BrowserPageStabilityOptions): Promise<BrowserPageStabilityResult> {
     const tab = this.activeTab('webview not found: browser-content');
     return tab.cdp.waitForStability(options);
+  }
+
+  async videoControl(options: BrowserVideoControlOptions = {}): Promise<BrowserVideoControlResult> {
+    const tab = this.activeTab('webview not found: browser-content');
+    return tab.cdp.videoControl(options);
+  }
+
+  async captureVideoMoment(
+    options: BrowserCaptureVideoMomentOptions = {},
+  ): Promise<BrowserCaptureVideoMomentResult> {
+    const tab = this.activeTab('webview not found: browser-content');
+    return tab.cdp.captureVideoMoment(options);
   }
 
   async listTabs(): Promise<BrowserTabInfo[]> {
@@ -1875,14 +2581,18 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
         const scale = windowScale(main);
         tab.view.setBounds(toRoundedLogicalBounds(this.lastPhysicalBounds, scale));
       }
-      tab.view.setVisible(this.contentVisible);
-      if (this.contentVisible) {
+      const effectiveVisible =
+        this.contentVisible && !this.modalPlaceholderActive && !this.win32ModalOccluded;
+      tab.view.setVisible(effectiveVisible);
+      if (effectiveVisible) {
         this.inputHost?.raise();
         if (focus) tab.view.webContents.focus();
-        if (this.options.platform === 'darwin' && this.visualLogical.length > 0) {
-          void this.applyVisualOcclusions(tab).catch((error: unknown) => {
-            this.options.log(`[browser] failed to apply occlusions on tab switch: ${messageOf(error)}`);
-          });
+        if (this.options.platform === 'darwin') {
+          if (this.visualLogical.length > 0 || tab.visualOcclusionApplied) {
+            void this.applyVisualOcclusions(tab, this.visualLogical).catch((error: unknown) => {
+              this.options.log(`[browser] failed to apply occlusions on tab switch: ${messageOf(error)}`);
+            });
+          }
         }
       }
       return;
@@ -1926,10 +2636,30 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     return this.options.agentGuard.listLocalAccessGrants();
   }
 
+  private async evalScriptWithReadyRetry(script: string, timeoutMs: number): Promise<unknown> {
+    const retryDeadline = Date.now() + Math.min(timeoutMs, DEFAULT_READY_TIMEOUT_MS);
+    for (;;) {
+      try {
+        return await this.evalScript(script, timeoutMs);
+      } catch (error) {
+        const msg = messageOf(error);
+        const tab = this.activeTab('webview not found: browser-content');
+        const stillLoading =
+          tab.pendingLoad !== null ||
+          (!tab.webContents.isDestroyed() && tab.webContents.isLoading());
+        if (msg.includes('bridge error NOT_READY:') && stillLoading && Date.now() < retryDeadline) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
+
   private async callBridge(method: string, argsJson: string, timeoutMs: number): Promise<unknown> {
     const script = buildCallScript(method, argsJson);
     try {
-      return await this.evalScript(script, timeoutMs);
+      return await this.evalScriptWithReadyRetry(script, timeoutMs);
     } catch (error) {
       this.options.log(`[browser.bridge] bridge call failed method=${method} error=${messageOf(error)}`);
       throw error;

@@ -130,12 +130,54 @@ export function resolvedAddressesVerdictForLocalGrant(addresses: readonly string
 }
 
 function isDirectProxyString(proxy: string): boolean {
-  return proxy.split(';')[0]?.trim().toUpperCase() === 'DIRECT';
+  const directives = proxy
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part !== '');
+  if (directives.length === 0) return true;
+  return directives.some((part) => part.toUpperCase() === 'DIRECT');
+}
+
+function parseProxyHostLiteralsAndNames(proxy: string): { hasDirectFallback: boolean; hosts: string[] } {
+  const directives = proxy
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part !== '');
+  if (directives.length === 0) return { hasDirectFallback: true, hosts: [] };
+  let hasDirectFallback = false;
+  const hosts: string[] = [];
+  for (const directive of directives) {
+    const upper = directive.toUpperCase();
+    if (upper === 'DIRECT') {
+      hasDirectFallback = true;
+      continue;
+    }
+    const match = /^(?:PROXY|HTTPS|HTTP|SOCKS5|SOCKS4|SOCKS)\s+(.+)$/i.exec(directive);
+    if (!match) continue;
+    const endpoint = match[1]!.trim();
+    if (endpoint.startsWith('[')) {
+      const closeIdx = endpoint.indexOf(']');
+      if (closeIdx > 1) hosts.push(endpoint.slice(1, closeIdx).toLowerCase());
+    } else {
+      const lastColon = endpoint.lastIndexOf(':');
+      const hostPart = lastColon > 0 ? endpoint.slice(0, lastColon) : endpoint;
+      if (hostPart.trim() !== '') hosts.push(hostPart.trim().toLowerCase());
+    }
+  }
+  return { hasDirectFallback, hosts };
+}
+
+function normalizeIpKey(raw: string): string {
+  const parsed = parseAddress(raw.trim());
+  if (parsed === null) return raw.trim().toLowerCase();
+  if (parsed.version === 4) return parsed.octets.join('.');
+  return parsed.segments.map((s) => s.toString(16)).join(':');
 }
 
 export class AgentNavigationGuard {
-  /** 冷启动默认锁定态（fail-closed），待 Host/插件显式下发策略后再放开用户浏览（SEC-05）。 */
+  /** 冷启动默认锁定态（fail-closed），待 Host/插件显式下发策略或握手就绪后再同步用户态（SEC-05）。 */
   private state: AgentNavigationPolicyState = { agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false };
+  private policyExplicitlySet = false;
   private readonly timeoutMs: number;
   private readonly dnsCacheTtlMs: number;
   private readonly now: () => number;
@@ -174,6 +216,7 @@ export class AgentNavigationGuard {
     for (const field of ['agentPrivateNetworkGuard', 'agentAllowInsecureHttp'] as const) {
       if (typeof record[field] !== 'boolean') throw new Error(`invalid agent navigation policy: ${field} must be a boolean`);
     }
+    this.policyExplicitlySet = true;
     this.state = {
       agentPrivateNetworkGuard: record.agentPrivateNetworkGuard as boolean,
       agentAllowInsecureHttp: record.agentAllowInsecureHttp as boolean,
@@ -229,13 +272,26 @@ export class AgentNavigationGuard {
    */
   lockdown(): void {
     this.state = { agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false };
+    this.policyExplicitlySet = false;
     this.dnsCache.clear();
     this.localGrants.clear();
+  }
+
+  /**
+   * Host 进程完成握手进入 ready 态时调用：
+   * 若插件在启动期尚未显式推送 Agent 锁定策略，则对齐 Host `NavigationPolicyHandle` 的用户态初始默认值，
+   * 确保用户首屏浏览不被冷启动锁误杀；而任何 Agent 会话均会在建窗/导航前显式调用 `setPolicy({ agentPrivateNetworkGuard: true })`。
+   */
+  unlockForHostReady(): void {
+    if (this.policyExplicitlySet) return;
+    this.state = { agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false };
+    this.dnsCache.clear();
   }
 
   /** 显式关闭 Agent 防护并清空缓存与临时授权。 */
   reset(): void {
     this.state = { agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false };
+    this.policyExplicitlySet = true;
     this.dnsCache.clear();
     this.localGrants.clear();
   }
@@ -484,12 +540,37 @@ export class AgentNavigationGuard {
         callback({});
         return;
       }
-      void ses.resolveProxy(details.url).then(
-        isDirectProxyString,
-        () => true,
-      ).then((direct) => {
-        if (direct) this.onBlocked(details.url, reason, details.webContents ?? null);
-        callback(direct ? { cancel: true } : {});
+      const resolveProxyPromise = typeof ses.resolveProxy === 'function'
+        ? ses.resolveProxy(details.url).catch(() => 'DIRECT')
+        : Promise.resolve('DIRECT');
+      void resolveProxyPromise.then(async (proxyStr) => {
+        const { hasDirectFallback, hosts } = parseProxyHostLiteralsAndNames(proxyStr);
+        // 代理模式下仍保留远端连接 IP 校验：
+        // - 若含 `; DIRECT` 回退，绝不允许私网/回环连接 IP 借代理由头放行；
+        // - 若为纯代理（如本地 127.0.0.1:7890），仅当实际连接 IP 精确等于已配置代理服务器自身地址时才豁免，
+        //   任何其他私网/内网/元数据远端连接 IP 一律拦截。
+        if (!hasDirectFallback && hosts.length > 0 && ip !== undefined && ip !== '') {
+          const connectedKey = normalizeIpKey(ip);
+          for (const proxyHost of hosts) {
+            if (parseAddress(proxyHost) !== null) {
+              if (normalizeIpKey(proxyHost) === connectedKey) {
+                callback({});
+                return;
+              }
+            } else {
+              const resolvedProxy = await this.resolveHost(proxyHost);
+              if (
+                'addresses' in resolvedProxy &&
+                resolvedProxy.addresses.some((addr) => normalizeIpKey(addr) === connectedKey)
+              ) {
+                callback({});
+                return;
+              }
+            }
+          }
+        }
+        this.onBlocked(details.url, reason, details.webContents ?? null);
+        callback({ cancel: true });
       });
     });
   }

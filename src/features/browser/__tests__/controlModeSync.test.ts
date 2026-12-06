@@ -29,18 +29,21 @@ import {
   __applyScreencastFramePayloadForTest,
   __applyTitlePayloadForTest,
   __applyClosedPayloadForTest,
+  __applyVideoStateChangedPayloadForTest,
   __resetControlModeSyncForTest,
   BROWSER_CLOSED_EVENT,
   BROWSER_DOWNLOAD_FINISHED_EVENT,
   BROWSER_HANDOFF_UPDATED_EVENT,
   BROWSER_LOCAL_ACCESS_REQUIRED_EVENT,
   BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT,
+  BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT,
   BROWSER_NAVIGATED_EVENT,
   BROWSER_NAVIGATION_BLOCKED_EVENT,
   BROWSER_SCREENCAST_FRAME_EVENT,
   BROWSER_SURFACE_DISCONNECTED_EVENT,
   BROWSER_TAB_SHARE_CHANGED_EVENT,
   BROWSER_TITLE_CHANGED_EVENT,
+  BROWSER_VIDEO_STATE_CHANGED_EVENT,
   ensureBrowserControlModeSync,
 } from '../controlModeSync';
 import {
@@ -93,8 +96,34 @@ describe('browser controlModeSync R2-10', () => {
       BROWSER_DOWNLOAD_FINISHED_EVENT,
       BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT,
       BROWSER_LOCAL_ACCESS_REQUIRED_EVENT,
+      BROWSER_VIDEO_STATE_CHANGED_EVENT,
+      BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT,
     ]);
     dispose();
+  });
+
+  it('video-state-changed 同步更新 activeVideo，无视频时归零', () => {
+    __applyVideoStateChangedPayloadForTest({
+      sessionId: 'sess-br-1',
+      hasVideo: true,
+      currentTime: 252.4,
+      duration: 1800,
+      paused: false,
+      playbackRate: 1.5,
+      activeCaptionText: '我们来看分部积分法的核心定理',
+    });
+    expect(useBrowserSessionStore.getState().activeVideo).toMatchObject({
+      hasVideo: true,
+      currentTime: 252.4,
+      playbackRate: 1.5,
+      activeCaptionText: '我们来看分部积分法的核心定理',
+    });
+
+    __applyVideoStateChangedPayloadForTest({
+      sessionId: 'sess-br-1',
+      hasVideo: false,
+    });
+    expect(useBrowserSessionStore.getState().activeVideo).toBeNull();
   });
 
   it('download-finished 仅对安全学习文档触发一键入库通知，忽略可执行文件', () => {

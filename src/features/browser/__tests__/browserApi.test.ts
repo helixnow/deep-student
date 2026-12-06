@@ -18,6 +18,7 @@ vi.mock('../gates', async () => {
 import {
   BrowserApiError,
   captureRegion,
+  captureVideoMoment,
   captureViewportSnapshot,
   closeTab,
   extractContent,
@@ -42,6 +43,7 @@ import {
   setSurfaceVisibility,
   switchTab,
   toBrowserApiError,
+  videoControl,
 } from '../browserApi';
 
 describe('browserApi contracts', () => {
@@ -439,5 +441,73 @@ describe('browserApi contracts', () => {
       promptText: 'ok',
     });
     expect(dialog).toMatchObject({ ok: true, handled: true });
+  });
+
+  it('normalizes imageDataUrl + semanticMarkdown in captureRegion, pdfUrl in savePageToVfs, and videoControl/captureVideoMoment', async () => {
+    invokeMock
+      .mockResolvedValueOnce({
+        ok: true,
+        imageDataUrl: 'data:image/png;base64,FORMULA',
+        semanticMarkdown: '$$\\int u\\,dv = uv - \\int v\\,du$$',
+        rawTexList: ['\\int u\\,dv = uv - \\int v\\,du'],
+        nodeSummary: '<span class="katex-display">',
+        snappedRect: { x: 12, y: 24, width: 320, height: 64 },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        resourceId: 'res_arxiv',
+        path: '/Papers/arxiv.md',
+        academicMetadata: {
+          pdfUrl: 'https://arxiv.org/pdf/1706.03762.pdf',
+          bibtex: '@article{vaswani2017}',
+        },
+      })
+      .mockResolvedValueOnce({
+        has_video: true,
+        current_time: 125.5,
+        duration: 900,
+        paused: false,
+        playback_rate: 1.25,
+        active_caption_text: 'Attention weights sum to 1',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        imageDataUrl: 'data:image/jpeg;base64,FRAME',
+        currentTime: 128,
+        duration: 900,
+        pageUrl: 'https://www.bilibili.com/video/BV1xx411c7mD?p=2',
+        pageTitle: '线性代数第2讲',
+        activeCaptionText: '矩阵乘法不满足交换律',
+      });
+
+    const region = await captureRegion('bs_1', { x: 10, y: 20, width: 300, height: 60 });
+    expect(region).toMatchObject({
+      ok: true,
+      dataUrl: 'data:image/png;base64,FORMULA',
+      semanticMarkdown: '$$\\int u\\,dv = uv - \\int v\\,du$$',
+      rawTexList: ['\\int u\\,dv = uv - \\int v\\,du'],
+      nodeSummary: '<span class="katex-display">',
+      snappedRect: { x: 12, y: 24, width: 320, height: 64 },
+    });
+
+    const saved = await savePageToVfs('bs_1');
+    expect(saved.pdfUrl).toBe('https://arxiv.org/pdf/1706.03762.pdf');
+
+    const vState = await videoControl('bs_1', { action: 'inspect' });
+    expect(vState).toMatchObject({
+      hasVideo: true,
+      currentTime: 125.5,
+      playbackRate: 1.25,
+      activeCaptionText: 'Attention weights sum to 1',
+    });
+
+    const moment = await captureVideoMoment('bs_1', { hideOverlayChrome: true });
+    expect(moment).toMatchObject({
+      ok: true,
+      imageDataUrl: 'data:image/jpeg;base64,FRAME',
+      currentTime: 128,
+      pageUrl: 'https://www.bilibili.com/video/BV1xx411c7mD?p=2',
+      activeCaptionText: '矩阵乘法不满足交换律',
+    });
   });
 });

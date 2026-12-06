@@ -189,6 +189,10 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   onRagEnabledChange,
   webSearchEnabled = true,
   onWebSearchEnabledChange,
+  browserTabs,
+  onAttachBrowserTab,
+  onAttachAllBrowserTabs,
+  onRefreshBrowserTabs,
   pdfPageRefs,
   onRemovePdfPageRef,
   onClearPdfPageRefs,
@@ -1382,6 +1386,10 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
           onOpenAdvancedPanel={renderAdvancedPanel ? handleToggleAdvancedPanel : undefined}
           pluginWorkshopActive={pluginWorkshopActive}
           onTogglePluginWorkshop={onToggleSkill ? handleTogglePluginWorkshop : undefined}
+          browserTabs={browserTabs}
+          onAttachBrowserTab={onAttachBrowserTab}
+          onAttachAllBrowserTabs={onAttachAllBrowserTabs}
+          onRefreshBrowserTabs={onRefreshBrowserTabs}
           leftAccessory={leftAccessory}
           extraButtonsRight={extraButtonsRight}
           inputToolSlot={resolvedInputToolSlot}

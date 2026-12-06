@@ -12,13 +12,15 @@
  */
 
 import { requestKbScopePicker, useKbScope } from '../../kbScope/kbScope';
-import React, { useCallback } from 'react';
+import React, { useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Books,
   Camera,
+  Check,
   FolderOpen,
   FolderSimple,
+  Globe,
   Hammer,
   Lightning,
   LinkSimple,
@@ -26,6 +28,7 @@ import {
   Plus,
   PuzzlePiece,
   ShieldWarning,
+  Stack,
   Warning,
   X,
 } from '@phosphor-icons/react';
@@ -101,6 +104,18 @@ export interface ComposerPlusMenuProps {
   /** 插件工坊活跃状态胶囊展示与一键退出 */
   pluginWorkshopActive?: boolean;
   onTogglePluginWorkshop?: () => void | Promise<void>;
+  /** 内置浏览器当前打开的标签页列表（用于一键附加单个或全部标签页上下文） */
+  browserTabs?: ReadonlyArray<{
+    id: string;
+    title: string;
+    url: string;
+    host?: string;
+    active?: boolean;
+    attached?: boolean;
+  }>;
+  onAttachBrowserTab?: (tabId: string) => void | Promise<void>;
+  onAttachAllBrowserTabs?: () => void | Promise<void>;
+  onRefreshBrowserTabs?: () => void | Promise<void>;
 }
 
 // React.memo：输入栏每个按键都会重渲染，"+"菜单（AppMenu/Radix 子树）
@@ -133,6 +148,10 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = React.memo(({
   onRagEnabledChange,
   pluginWorkshopActive = false,
   onTogglePluginWorkshop,
+  browserTabs,
+  onAttachBrowserTab,
+  onAttachAllBrowserTabs,
+  onRefreshBrowserTabs,
 }) => {
   const { t } = useTranslation(['analysis', 'chatV2', 'skills', 'common']);
   const [permissionSyncing, setPermissionSyncing] = React.useState(false);
@@ -180,6 +199,26 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = React.memo(({
     onOpenSkillPanel?.();
   }, [onOpenChange, onOpenSkillPanel]);
 
+  useEffect(() => {
+    if (open) {
+      void onRefreshBrowserTabs?.();
+    }
+  }, [open, onRefreshBrowserTabs]);
+
+  const handleSelectBrowserTab = useCallback(
+    (tabId: string) => {
+      onOpenChange(false);
+      void onAttachBrowserTab?.(tabId);
+    },
+    [onAttachBrowserTab, onOpenChange],
+  );
+
+  const handleSelectAllBrowserTabs = useCallback(() => {
+    onOpenChange(false);
+    void onAttachAllBrowserTabs?.();
+  }, [onAttachAllBrowserTabs, onOpenChange]);
+
+  const showBrowserTabs = Boolean(browserTabs && browserTabs.length > 0 && onAttachBrowserTab);
   const showKnowledgeBase = Boolean(onKnowledgeBaseProactiveChange || onRagEnabledChange);
   const showSkills = Boolean(renderSkillPanel);
   const showConnectors = Boolean(renderMcpPanel && onOpenMcpPanel);
@@ -304,6 +343,45 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = React.memo(({
                 )}
               </AppMenuGroup>
 
+              {showBrowserTabs && browserTabs && (
+                <>
+                  <AppMenuSeparator />
+                  <AppMenuGroup
+                    label={t('chatV2:inputBar.plusMenu.browserTabs')}
+                    data-testid="plus-menu-browser-tabs-panel"
+                  >
+                    {browserTabs.length > 1 && onAttachAllBrowserTabs && (
+                      <AppMenuItem
+                        className={mobileItemClass}
+                        icon={<Stack className="w-4 h-4" />}
+                        onClick={handleSelectAllBrowserTabs}
+                        data-testid="plus-menu-browser-tabs-attach-all"
+                      >
+                        {t('chatV2:inputBar.plusMenu.browserTabsAttachAll', {
+                          count: browserTabs.length,
+                        })}
+                      </AppMenuItem>
+                    )}
+                    {browserTabs.map((tab) => (
+                      <AppMenuItem
+                        key={tab.id}
+                        className={mobileItemClass}
+                        icon={<Globe className="w-4 h-4" />}
+                        onClick={() => handleSelectBrowserTab(tab.id)}
+                        data-testid={`plus-menu-browser-tab-${tab.id}`}
+                        suffix={
+                          tab.attached ? (
+                            <Check className="w-3.5 h-3.5 text-primary" weight="bold" aria-hidden="true" />
+                          ) : undefined
+                        }
+                      >
+                        <span className="truncate">{tab.title || tab.host || tab.url}</span>
+                      </AppMenuItem>
+                    ))}
+                  </AppMenuGroup>
+                </>
+              )}
+
               {showKnowledgeBase && (
                 <>
                   <AppMenuSeparator />
@@ -377,6 +455,66 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = React.memo(({
                   )}
                 </AppMenuSubContent>
               </AppMenuSub>
+
+              {showBrowserTabs && browserTabs && (
+                <AppMenuSub openOnClick>
+                  <AppMenuSubTrigger
+                    icon={<Globe className="w-4 h-4" />}
+                    data-testid="plus-menu-browser-tabs"
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate">
+                        {t('chatV2:inputBar.plusMenu.browserTabs')}
+                      </span>
+                      <span className="rounded-full bg-muted px-1.5 text-2xs font-medium text-muted-foreground">
+                        {browserTabs.length}
+                      </span>
+                    </span>
+                  </AppMenuSubTrigger>
+                  <AppMenuSubContent
+                    className="w-[min(280px,calc(100vw-24px))]"
+                    data-testid="plus-menu-browser-tabs-panel"
+                  >
+                    {browserTabs.length > 1 && onAttachAllBrowserTabs && (
+                      <>
+                        <AppMenuItem
+                          icon={<Stack className="w-4 h-4" />}
+                          onClick={handleSelectAllBrowserTabs}
+                          data-testid="plus-menu-browser-tabs-attach-all"
+                        >
+                          {t('chatV2:inputBar.plusMenu.browserTabsAttachAll', {
+                            count: browserTabs.length,
+                          })}
+                        </AppMenuItem>
+                        <AppMenuSeparator />
+                      </>
+                    )}
+                    {browserTabs.map((tab) => (
+                      <AppMenuItem
+                        key={tab.id}
+                        icon={<Globe className="w-4 h-4" />}
+                        onClick={() => handleSelectBrowserTab(tab.id)}
+                        data-testid={`plus-menu-browser-tab-${tab.id}`}
+                        title={tab.url || tab.title}
+                        suffix={
+                          tab.attached ? (
+                            <Check className="w-3.5 h-3.5 text-primary" weight="bold" aria-hidden="true" />
+                          ) : undefined
+                        }
+                      >
+                        <span className="flex min-w-0 flex-col">
+                          <span className="truncate">{tab.title || tab.host || tab.url}</span>
+                          {tab.host && (
+                            <span className="truncate font-mono text-2xs text-muted-foreground">
+                              {tab.host}
+                            </span>
+                          )}
+                        </span>
+                      </AppMenuItem>
+                    ))}
+                  </AppMenuSubContent>
+                </AppMenuSub>
+              )}
 
               {showKnowledgeBase && (
                 <AppMenuSub openOnClick>

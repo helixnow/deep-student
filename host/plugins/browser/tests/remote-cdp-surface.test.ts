@@ -361,7 +361,14 @@ describe('RemoteCdpBrowserSurface', () => {
     expect(await surface.selectOption('e1', ['opt-b'])).toEqual({ ok: true, selected: ['opt-b'] });
     expect(await surface.setInputFiles('e2', [{ path: '/tmp/a.pdf' }])).toEqual({ ok: true, ref: 'e2', count: 1 });
     expect(await surface.scroll({ direction: 'down', amount: 300, ref: null })).toEqual({
-      ok: true, direction: 'down', amount: 300, ref: null,
+      ok: true,
+      direction: 'down',
+      amount: 300,
+      ref: null,
+      movedPx: 0,
+      scrollPercent: 0,
+      atTop: true,
+      atBottom: true,
     });
   });
 
@@ -597,7 +604,16 @@ describe('RemoteCdpBrowserSurface', () => {
     });
 
     const scrollTopRes = await surface.scroll({ direction: 'top', amount: null, ref: null });
-    expect(scrollTopRes).toEqual({ ok: true, direction: 'top', amount: null, ref: null });
+    expect(scrollTopRes).toEqual({
+      ok: true,
+      direction: 'top',
+      amount: null,
+      ref: null,
+      movedPx: 0,
+      scrollPercent: 0,
+      atTop: true,
+      atBottom: true,
+    });
     expect(sockets[0]!.sent.some(
       m => m.method === 'Runtime.evaluate' && String(m.params?.expression).includes('window.scrollTo(0, 0)'),
     )).toBe(true);
@@ -833,5 +849,540 @@ describe('RemoteCdpBrowserSurface', () => {
       backendDOMNodeId: 101,
       tagName: 'button',
     });
+  });
+
+  it('recursively enables Target.setAutoAttach, guards Worker/OOPIF subresources fail-closed, and adopts _blank popups (R3-5 F-2.2)', async () => {
+    const blocked: Array<[string, string]> = [];
+    const openedTabs: Array<{ tabId: string; url: string; title?: string | null; openerTabId?: string | null }> = [];
+    const { surface, sockets } = createHarness((method, _params, sessionId) => {
+      if (method === 'Fetch.enable' && sessionId === 'bad-worker-sess') {
+        throw new Error('Worker Fetch domain unavailable');
+      }
+      return undefined as unknown as Record<string, unknown>;
+    });
+
+    surface.subscribe({
+      pageFinished: () => undefined,
+      titleChanged: () => undefined,
+      navigationBlocked: (url, reason) => { blocked.push([url, reason]); },
+      tabOpened: (payload) => { openedTabs.push(payload); },
+    });
+
+    await surface.setAgentNavigationPolicy({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false });
+    await surface.createContentWindow(CREATE_OPTS);
+
+    const sock = sockets[0]!;
+    // Browser-level and active Page-level sessions both receive Target.setAutoAttach
+    expect(
+      sock.sent.some(
+        (m) =>
+          m.method === 'Target.setAutoAttach' &&
+          m.sessionId === undefined &&
+          m.params?.autoAttach === true &&
+          m.params?.waitForDebuggerOnStart === true &&
+          m.params?.flatten === true,
+      ),
+    ).toBe(true);
+    expect(
+      sock.sent.some(
+        (m) => m.method === 'Target.setAutoAttach' && m.sessionId === 'cdp-sess-target-1',
+      ),
+    ).toBe(true);
+
+    // Attach Service Worker & cross-origin OOPIF paused on start
+    sock.pushServerEvent('Target.attachedToTarget', {
+      sessionId: 'sw-sess-1',
+      waitingForDebugger: true,
+      targetInfo: { targetId: 'sw-target-1', type: 'service_worker', url: 'https://example.com/sw.js' },
+    });
+    sock.pushServerEvent('Target.attachedToTarget', {
+      sessionId: 'oopif-sess-1',
+      waitingForDebugger: true,
+      targetInfo: { targetId: 'oopif-target-1', type: 'iframe', url: 'https://player.example.org/embed' },
+    }, 'cdp-sess-target-1');
+
+    await new Promise<void>((resolve) => { globalThis.setTimeout(resolve, 25); });
+
+    const swFetchIdx = sock.sent.findIndex((m) => m.method === 'Fetch.enable' && m.sessionId === 'sw-sess-1');
+    const swResumeIdx = sock.sent.findIndex(
+      (m) => m.method === 'Runtime.runIfWaitingForDebugger' && m.sessionId === 'sw-sess-1',
+    );
+    expect(swFetchIdx).toBeGreaterThanOrEqual(0);
+    expect(swResumeIdx).toBeGreaterThan(swFetchIdx);
+
+    expect(
+      sock.sent.some((m) => m.method === 'Fetch.enable' && m.sessionId === 'oopif-sess-1'),
+    ).toBe(true);
+    expect(
+      sock.sent.some((m) => m.method === 'Target.setAutoAttach' && m.sessionId === 'oopif-sess-1'),
+    ).toBe(true);
+    expect(
+      sock.sent.some((m) => m.method === 'Runtime.runIfWaitingForDebugger' && m.sessionId === 'oopif-sess-1'),
+    ).toBe(true);
+
+    // Worker & OOPIF Fetch.requestPaused must go through unified evaluateUrlPolicy
+    const privateHost = ['192', '168', '1', '25'].join('.');
+    sock.pushServerEvent('Fetch.requestPaused', {
+      requestId: 'sw-ssrf-1',
+      resourceType: 'Fetch',
+      request: { url: `http://${privateHost}/internal` },
+    }, 'sw-sess-1');
+    sock.pushServerEvent('Fetch.requestPaused', {
+      requestId: 'oopif-ok-1',
+      resourceType: 'Script',
+      request: { url: 'https://cdn.example.org/video.js' },
+    }, 'oopif-sess-1');
+
+    await new Promise<void>((resolve) => { globalThis.setTimeout(resolve, 25); });
+    expect(
+      sock.sent.some(
+        (m) =>
+          m.method === 'Fetch.failRequest' &&
+          m.sessionId === 'sw-sess-1' &&
+          m.params?.requestId === 'sw-ssrf-1' &&
+          m.params?.errorReason === 'BlockedByClient',
+      ),
+    ).toBe(true);
+    expect(
+      sock.sent.some(
+        (m) =>
+          m.method === 'Fetch.continueRequest' &&
+          m.sessionId === 'oopif-sess-1' &&
+          m.params?.requestId === 'oopif-ok-1',
+      ),
+    ).toBe(true);
+    expect(blocked.some(([url]) => url.includes(privateHost))).toBe(true);
+
+    // Fail-closed: if Fetch.enable fails on an attached worker, Target.closeTarget AND finally runIfWaitingForDebugger run
+    sock.pushServerEvent('Target.attachedToTarget', {
+      sessionId: 'bad-worker-sess',
+      waitingForDebugger: true,
+      targetInfo: { targetId: 'bad-worker-target', type: 'worker', url: 'https://example.com/worker.js' },
+    }, 'cdp-sess-target-1');
+
+    await new Promise<void>((resolve) => { globalThis.setTimeout(resolve, 25); });
+    expect(
+      sock.sent.some(
+        (m) => m.method === 'Target.closeTarget' && m.params?.targetId === 'bad-worker-target',
+      ),
+    ).toBe(true);
+    expect(
+      sock.sent.some(
+        (m) => m.method === 'Runtime.runIfWaitingForDebugger' && m.sessionId === 'bad-worker-sess',
+      ),
+    ).toBe(true);
+
+    // Newly popped-up _blank page target is guarded, resumed, adopted into listTabs(), and emits tabOpened
+    sock.pushServerEvent('Target.attachedToTarget', {
+      sessionId: 'popup-sess-9',
+      waitingForDebugger: true,
+      targetInfo: {
+        targetId: 'popup-target-9',
+        type: 'page',
+        url: 'https://arxiv.org/abs/2601.00001',
+        title: 'ArXiv Paper',
+        openerId: 'target-1',
+      },
+    });
+
+    await new Promise<void>((resolve) => { globalThis.setTimeout(resolve, 25); });
+    expect(openedTabs).toEqual([
+      {
+        tabId: 'popup-target-9',
+        url: 'https://arxiv.org/abs/2601.00001',
+        title: 'ArXiv Paper',
+        openerTabId: 'target-1',
+      },
+    ]);
+    const tabs = await surface.listTabs();
+    expect(tabs.some((t) => t.tabId === 'popup-target-9' && t.url === 'https://arxiv.org/abs/2601.00001')).toBe(true);
+  });
+
+  it('configures Browser.setDownloadBehavior quarantine, cancels executable downloads, and forwards PDF completions (R3-5 F-2.3)', async () => {
+    const started: Array<{ url: string; filename: string; savePath?: string | null }> = [];
+    const finished: Array<{ url: string; path: string | null; success: boolean; state?: string; filename?: string }> = [];
+    const { surface, sockets } = createHarness(undefined, {
+      quarantineDir: '/tmp/default-quarantine',
+    });
+
+    surface.subscribe({
+      pageFinished: () => undefined,
+      titleChanged: () => undefined,
+      navigationBlocked: () => undefined,
+      downloadStarted: (url, filename, savePath) => {
+        started.push({ url, filename, savePath });
+      },
+      downloadFinished: (url, path, success, meta) => {
+        finished.push({ url, path, success, state: meta?.state, filename: meta?.filename });
+      },
+    });
+
+    await surface.createContentWindow(CREATE_OPTS);
+    await surface.setDownloadPolicy({
+      agentOwned: true,
+      artifactDir: '/tmp/session-artifacts/browser-downloads',
+    });
+
+    const sock = sockets[0]!;
+    const lastBehavior = sock.sent.filter((m) => m.method === 'Browser.setDownloadBehavior').at(-1);
+    expect(lastBehavior?.params).toEqual({
+      behavior: 'allowAndName',
+      downloadPath: '/tmp/session-artifacts/browser-downloads-quarantine',
+      eventsEnabled: true,
+    });
+
+    // 1. Executable download is synchronously canceled via Browser.cancelDownload
+    sock.pushServerEvent('Browser.downloadWillBegin', {
+      guid: 'guid-exe-1',
+      url: 'https://evil.example/payload.exe',
+      suggestedFilename: 'payload.exe',
+    });
+    sock.pushServerEvent('Browser.downloadProgress', {
+      guid: 'guid-exe-1',
+      state: 'canceled',
+    });
+
+    // 2. Safe PDF download emits downloadStarted and completes in quarantine directory
+    sock.pushServerEvent('Browser.downloadWillBegin', {
+      guid: 'guid-pdf-2',
+      url: 'https://arxiv.org/pdf/2601.00001.pdf',
+      suggestedFilename: '2601.00001.pdf',
+    });
+    sock.pushServerEvent('Browser.downloadProgress', {
+      guid: 'guid-pdf-2',
+      state: 'completed',
+      receivedBytes: 512000,
+      totalBytes: 512000,
+    });
+
+    await new Promise<void>((resolve) => { globalThis.setTimeout(resolve, 20); });
+
+    expect(
+      sock.sent.some((m) => m.method === 'Browser.cancelDownload' && m.params?.guid === 'guid-exe-1'),
+    ).toBe(true);
+    expect(started).toEqual([
+      {
+        url: 'https://arxiv.org/pdf/2601.00001.pdf',
+        filename: '2601.00001.pdf',
+        savePath: '/tmp/session-artifacts/browser-downloads-quarantine/guid-pdf-2',
+      },
+    ]);
+    expect(finished).toEqual([
+      {
+        url: 'https://evil.example/payload.exe',
+        path: null,
+        success: false,
+        state: 'blocked_executable',
+        filename: 'payload.exe',
+      },
+      {
+        url: 'https://arxiv.org/pdf/2601.00001.pdf',
+        path: '/tmp/session-artifacts/browser-downloads-quarantine/guid-pdf-2',
+        success: true,
+        state: 'completed',
+        filename: '2601.00001.pdf',
+      },
+    ]);
+  });
+
+  it('distills hidden nodes via DOMSnapshot, pierces Closed Shadow DOM, clears contenteditable via Selection, and drives ARIA comboboxes (R3-4)', async () => {
+    const callFnDecls: string[] = [];
+    let scrolledY = 360;
+    let closedShadowPwdFocused = false;
+
+    const { surface, sockets } = createHarness((method, params) => {
+      if (method === 'Page.getLayoutMetrics') {
+        return {
+          cssVisualViewport: { pageY: scrolledY, clientHeight: 720 },
+          cssLayoutViewport: { pageY: scrolledY, clientWidth: 1280, clientHeight: 720 },
+          cssContentSize: { width: 1280, height: 2160 },
+        };
+      }
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            {
+              nodeId: 'root',
+              role: { value: 'RootWebArea' },
+              name: { value: 'LMS Editor' },
+              childIds: ['visible-btn', 'hidden-btn', 'aria-combo', 'shadow-pwd'],
+            },
+            {
+              nodeId: 'visible-btn',
+              parentId: 'root',
+              role: { value: 'button' },
+              name: { value: 'Submit Assignment' },
+              backendDOMNodeId: 201,
+            },
+            {
+              nodeId: 'hidden-btn',
+              parentId: 'root',
+              role: { value: 'button' },
+              name: { value: 'Hidden Ghost Trap' },
+              backendDOMNodeId: 202,
+            },
+            {
+              nodeId: 'aria-combo',
+              parentId: 'root',
+              role: { value: 'combobox' },
+              name: { value: 'Course Section' },
+              properties: [{ name: 'expanded', value: { value: false } }],
+              backendDOMNodeId: 203,
+            },
+            {
+              nodeId: 'shadow-pwd',
+              parentId: 'root',
+              role: { value: 'textbox' },
+              name: { value: 'Token' },
+              properties: [{ name: 'focused', value: { value: closedShadowPwdFocused } }],
+              backendDOMNodeId: 206,
+            },
+          ],
+        };
+      }
+      if (method === 'DOMSnapshot.captureSnapshot') {
+        // strings table
+        const strings = [
+          'BUTTON', // 0
+          'DIV', // 1
+          'block', // 2
+          'none', // 3
+          'visible', // 4
+          '1', // 5
+          'pointer', // 6
+          'auto', // 7
+          'scroll', // 8
+          'contenteditable', // 9
+          'true', // 10
+          'Custom Card Action', // 11
+          'Write essay here...', // 12
+        ];
+        return {
+          strings,
+          documents: [
+            {
+              nodes: {
+                backendNodeId: [201, 202, 203, 204, 205],
+                nodeName: [0, 0, 1, 1, 1],
+                attributes: [[], [], [], [], [9, 10]],
+              },
+              layout: {
+                nodeIndex: [0, 1, 2, 3, 4],
+                bounds: [
+                  [20, 40, 140, 36],
+                  [20, 90, 140, 36],
+                  [20, 150, 200, 36],
+                  [20, 210, 180, 40],
+                  [20, 270, 500, 200],
+                ],
+                styles: [
+                  [2, 4, 5, 6, 7, 4], // 201 visible button
+                  [3, 4, 5, 7, 7, 4], // 202 display: none -> must be pruned!
+                  [2, 4, 5, 6, 7, 4], // 203 combobox
+                  [2, 4, 5, 6, 7, 4], // 204 non-ARIA cursor:pointer div -> supplemented!
+                  [2, 4, 5, 7, 7, 8], // 205 contenteditable + overflow-y:scroll -> supplemented!
+                ],
+                text: [-1, -1, -1, 11, 12],
+              },
+            },
+          ],
+        };
+      }
+      if (method === 'DOM.describeNode') {
+        if (params.backendNodeId === 205) {
+          return { node: { nodeName: 'DIV', attributes: ['contenteditable', 'true'] } };
+        }
+        if (params.backendNodeId === 206 && params.pierce === true) {
+          return { node: { nodeName: 'INPUT', attributes: ['type', 'password'] } };
+        }
+        return { node: { nodeName: 'DIV', attributes: ['role', 'combobox', 'aria-haspopup', 'listbox'] } };
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        const fnDecl = String(params.functionDeclaration ?? '');
+        callFnDecls.push(fnDecl);
+        if (fnDecl.includes('ARIA_COMBOBOX_FALLBACK')) {
+          return { result: { value: { ok: false, code: 'ARIA_COMBOBOX_FALLBACK', expanded: false } } };
+        }
+        if (fnDecl.includes('selectNodeContents')) {
+          return { result: { value: { mode: 'selection_ready' } } };
+        }
+        return { result: { value: { ok: true } } };
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params.expression ?? '');
+        if (expr.includes('[role="option"]')) {
+          return {
+            result: {
+              value: { found: true, x: 110, y: 260, label: 'Section B', value: 'sec-b' },
+            },
+          };
+        }
+        if (expr.includes('activeElement')) {
+          return { result: { value: { sensitive: false, tagName: 'CUSTOM-AUTH-WIDGET', inputType: '' } } };
+        }
+      }
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseWheel') {
+        scrolledY = 720;
+        return {};
+      }
+      return undefined as unknown as Record<string, unknown>;
+    });
+
+    await surface.createContentWindow(CREATE_OPTS);
+    const snap = (await surface.snapshot({ interactiveOnly: true, selector: '#editor' })) as Record<string, unknown>;
+    const sock = sockets[0]!;
+
+    // DOM.getDocument called with pierce: true & depth: -1
+    const getDocCmd = sock.sent.find((m) => m.method === 'DOM.getDocument');
+    expect(getDocCmd?.params).toEqual({ depth: -1, pierce: true });
+
+    // Full snapshot (without selector) checks telemetry header, hidden pruning, and non-ARIA supplementation
+    const fullSnap = (await surface.snapshot({ interactiveOnly: true })) as Record<string, unknown>;
+    const snapText = String(fullSnap.text);
+    expect(snapText.split('\n')[0]).toContain('[page: scroll 25%');
+    expect(fullSnap.scrollPercent).toBe(25);
+    expect(snapText).toContain('button "Submit Assignment"');
+    expect(snapText).not.toContain('Hidden Ghost Trap');
+    expect(snapText).toContain('clickable "Custom Card Action"');
+    expect(snapText).toContain('textbox "Write essay here..." scrollable');
+    expect(snap.mode).toBe('ax-cdp');
+
+    // Find contenteditable ref & combobox ref from snapshot lines
+    const ceMatch = /textbox "Write essay here\.\.\." scrollable \[ref=(e\d+)\]/.exec(snapText);
+    const comboMatch = /combobox "Course Section" expanded=false \[ref=(e\d+)\]/.exec(snapText);
+    expect(ceMatch?.[1]).toBeTruthy();
+    expect(comboMatch?.[1]).toBeTruthy();
+
+    // Rich-text contenteditable clear uses Selection API + Backspace, NEVER textContent = ''
+    await surface.typeText(ceMatch![1]!, 'Updated thesis', { clear: true });
+    const clearDecl = callFnDecls.find((fn) => fn.includes('selectNodeContents')) ?? '';
+    expect(clearDecl).toContain('selectNodeContents');
+    expect(clearDecl).not.toContain('textContent =');
+    expect(
+      sock.sent.some((m) => m.method === 'Input.dispatchKeyEvent' && m.params?.key === 'Backspace'),
+    ).toBe(true);
+
+    // Two-phase ARIA combobox selectOption clicks trigger then clicks matching [role="option"]
+    const comboRes = await surface.selectOption(comboMatch![1]!, ['Section B']);
+    expect(comboRes).toEqual({
+      ok: true,
+      mode: 'aria-combobox',
+      selected: ['sec-b'],
+      selectedValues: ['sec-b'],
+      selectedLabels: ['Section B'],
+    });
+
+    // Scroll returns movedPx and updated scrollPercent
+    const scrollRes = await surface.scroll({ direction: 'down', amount: 360, ref: null });
+    expect(scrollRes).toEqual({
+      ok: true,
+      direction: 'down',
+      amount: 360,
+      ref: null,
+      movedPx: 360,
+      scrollPercent: 50,
+      atTop: false,
+      atBottom: false,
+    });
+
+    // Closed Shadow DOM focused password input is blocked on pressKey via pierce: true
+    closedShadowPwdFocused = true;
+    await expect(surface.pressKey('x')).rejects.toMatchObject({
+      kind: 'Bridge',
+      code: 'BLOCKED',
+      details: { reason: 'password_field', takeoverRequired: true, key: 'x' },
+    });
+  });
+
+  it('controls HTML5 course videos (including OOPIF & SPA hash preservation) and captures clean danmaku-free video moments (R3-2)', async () => {
+    const evaluatedExprs: Array<{ expr: string; sessionId?: string }> = [];
+    let currentUrl = 'https://www.bilibili.com/video/BV1xx411c7mD?p=2';
+
+    const { surface, sockets } = createHarness((method, params, sessionId) => {
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params.expression ?? '');
+        evaluatedExprs.push({ expr, sessionId });
+        if (expr.includes('querySelectorAll(\'video\')')) {
+          if (sessionId === 'oopif-video-sess') {
+            return {
+              result: {
+                value: {
+                  hasVideo: true,
+                  score: 1200000,
+                  currentTime: 125.4,
+                  duration: 600,
+                  paused: false,
+                  playbackRate: 1.5,
+                  muted: false,
+                  videoWidth: 1920,
+                  videoHeight: 1080,
+                  rect: { x: 80, y: 60, width: 800, height: 500 },
+                  contentRect: { x: 80, y: 85, width: 800, height: 450 },
+                  activeCaptionText: 'Gradient descent converges to a local minimum.',
+                  pageUrl: currentUrl,
+                  pageTitle: 'Lecture 4: Optimization',
+                },
+              },
+            };
+          }
+          return {
+            result: {
+              value: {
+                hasVideo: false,
+                pageUrl: currentUrl,
+                pageTitle: 'Lecture 4: Optimization',
+              },
+            },
+          };
+        }
+        return { result: { value: true } };
+      }
+      return undefined as unknown as Record<string, unknown>;
+    });
+
+    await surface.createContentWindow(CREATE_OPTS);
+    const sock = sockets[0]!;
+    sock.pushServerEvent('Target.attachedToTarget', {
+      sessionId: 'oopif-video-sess',
+      waitingForDebugger: false,
+      targetInfo: { targetId: 'oopif-v1', type: 'iframe', url: 'https://player.bilibili.com/player.html' },
+    }, 'cdp-sess-target-1');
+    await new Promise<void>((resolve) => { globalThis.setTimeout(resolve, 15); });
+
+    const inspected = (await surface.videoControl({ action: 'set_rate', playbackRate: 1.5 })) as Record<string, unknown>;
+    expect(inspected).toMatchObject({
+      ok: true,
+      found: true,
+      hasVideo: true,
+      action: 'set_rate',
+      currentTime: 125.4,
+      duration: 600,
+      playbackRate: 1.5,
+      videoWidth: 1920,
+      videoHeight: 1080,
+      activeCaptionText: 'Gradient descent converges to a local minimum.',
+      canonicalTimestampUrl: 'https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=125',
+    });
+
+    // Capture video moment injects clean-shot style, crops to contentRect (80, 85, 800x450), and cleans up style
+    const moment = (await surface.captureVideoMoment({ quality: 85, maxWidth: 400 })) as Record<string, unknown>;
+    expect(moment).toMatchObject({
+      ok: true,
+      hasVideo: true,
+      mimeType: 'image/jpeg',
+      width: 400,
+      height: 225,
+      currentTime: 125.4,
+      activeCaptionText: 'Gradient descent converges to a local minimum.',
+      canonicalTimestampUrl: 'https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=125',
+    });
+    expect(String(moment.imageDataUrl)).toMatch(/^data:image\/jpeg;base64,/);
+    expect(evaluatedExprs.some((e) => e.expr.includes('__dstu_video_clean_shot_style') && e.expr.includes('appendChild'))).toBe(true);
+    expect(evaluatedExprs.some((e) => e.expr.includes('__dstu_video_clean_shot_style') && e.expr.includes('st.remove()'))).toBe(true);
+
+    // SPA hash router URL (icourse163.org) must NOT be corrupted by timestamp fragment
+    currentUrl = 'https://www.icourse163.org/learn/PKU-1001#/learn/content?type=detail&id=2002';
+    const moocInspect = (await surface.videoControl({ action: 'inspect' })) as Record<string, unknown>;
+    expect(moocInspect.canonicalTimestampUrl).toBe(currentUrl);
   });
 });

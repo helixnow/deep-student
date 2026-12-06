@@ -1,6 +1,7 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { addTypedEventListener } from '@/events';
 import { BrowserStepMicroCard } from '../BrowserStepMicroCard';
 import { BrowserHandoffCard, extractBrowserHandoffData } from '../BrowserHandoffCard';
 import { ToolOutputView } from '../ToolOutputView';
@@ -15,15 +16,42 @@ const mockTakeOver = vi.fn().mockResolvedValue(undefined);
 const mockResume = vi.fn().mockResolvedValue({ ok: true });
 const mockShowWindow = vi.fn().mockResolvedValue(undefined);
 const mockFocusContent = vi.fn().mockResolvedValue(undefined);
+const mockStoreResumeAgentControl = vi.fn();
 const mockLaunchWorkbenchApp = vi.fn();
 const mockNotify = vi.fn();
 
+const mockBrowserStoreState: {
+  sessionId: string | null;
+  pendingHandoff: { handoffId?: string | null; chatSessionId?: string | null } | null;
+  userTakeover: boolean;
+  errorMessage: string | null;
+  resumeAgentControl: (...args: unknown[]) => Promise<unknown>;
+} = {
+  sessionId: null,
+  pendingHandoff: null,
+  userTakeover: false,
+  errorMessage: null,
+  resumeAgentControl: (...args: unknown[]) => mockStoreResumeAgentControl(...args),
+};
+
+const storeSubscribers = new Set<(state: typeof mockBrowserStoreState) => void>();
+
 vi.mock('@/features/browser', () => ({
   BROWSER_APP_TYPE_ID: 'browser',
+  BROWSER_HANDBACK_RESUME_CHAT_EVENT: 'browser:handback-resume-chat',
   takeOverBrowserApi: (...args: unknown[]) => mockTakeOver(...args),
   resumeBrowserAgentControlApi: (...args: unknown[]) => mockResume(...args),
   showBrowserContentWindow: (...args: unknown[]) => mockShowWindow(...args),
   focusBrowserContentApi: (...args: unknown[]) => mockFocusContent(...args),
+  useBrowserSessionStore: {
+    getState: () => mockBrowserStoreState,
+    subscribe: (listener: (state: typeof mockBrowserStoreState) => void) => {
+      storeSubscribers.add(listener);
+      return () => {
+        storeSubscribers.delete(listener);
+      };
+    },
+  },
 }));
 
 vi.mock('@/shared/workbenchHost', () => ({
@@ -47,6 +75,10 @@ vi.mock('react-i18next', async (importOriginal) => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockBrowserStoreState.sessionId = null;
+  mockBrowserStoreState.pendingHandoff = null;
+  mockBrowserStoreState.userTakeover = false;
+  mockBrowserStoreState.errorMessage = null;
 });
 
 afterEach(() => cleanup());
@@ -173,6 +205,77 @@ describe('BrowserHandoffCard', () => {
       expect(screen.getByTestId('browser-handoff-resume-btn')).toBeTruthy();
     });
   });
+
+  it('extracts full continuation identifiers and triggers sessionStore.resumeAgentControl + continuation event (GAP-3)', async () => {
+    const extracted = extractBrowserHandoffData({
+      ok: false,
+      status: 'waiting_user',
+      waiting_user: true,
+      handoff_id: 'ho-77',
+      waiting_user_reason: {
+        kind: 'browser_takeover',
+        browserSessionId: 'bs-9',
+        tabId: 'tab-3',
+        origin: 'https://library.example.edu',
+        message: 'USER_TAKEOVER: Manual step needed',
+      },
+      chat_session_id: 'chat-77',
+      message_id: 'msg-77',
+      variant_id: 'var-1',
+      block_id: 'blk-77',
+      tool_call_id: 'tc-77',
+    });
+
+    expect(extracted).toMatchObject({
+      sessionId: 'bs-9',
+      handoffId: 'ho-77',
+      chatSessionId: 'chat-77',
+      messageId: 'msg-77',
+      variantId: 'var-1',
+      blockId: 'blk-77',
+      toolCallId: 'tc-77',
+      tabId: 'tab-3',
+      origin: 'https://library.example.edu',
+      urlHost: 'library.example.edu',
+    });
+
+    mockBrowserStoreState.sessionId = 'bs-9';
+    mockStoreResumeAgentControl.mockResolvedValueOnce({
+      resumed: true,
+      sessionId: 'bs-9',
+      handoffId: 'ho-77',
+      chatSessionId: null,
+      messageId: null,
+      snapshot: '- heading "Course Library"',
+    });
+
+    const receivedEvents: unknown[] = [];
+    const unsubscribe = addTypedEventListener('browser:handback-resume-chat', (detail) => {
+      receivedEvents.push(detail);
+    });
+
+    try {
+      render(<BrowserHandoffCard data={extracted!} />);
+      fireEvent.click(screen.getByTestId('browser-handoff-resume-btn'));
+
+      await waitFor(() => {
+        expect(mockStoreResumeAgentControl).toHaveBeenCalledWith('chat-77');
+        expect(receivedEvents).toHaveLength(1);
+        expect(receivedEvents[0]).toMatchObject({
+          handoffId: 'ho-77',
+          browserSessionId: 'bs-9',
+          chatSessionId: 'chat-77',
+          messageId: 'msg-77',
+          blockId: 'blk-77',
+          toolCallId: 'tc-77',
+          tabId: 'tab-3',
+          snapshot: '- heading "Course Library"',
+        });
+      });
+    } finally {
+      unsubscribe();
+    }
+  });
 });
 
 describe('browser-tools schema & bilingual i18n guardrails', () => {
@@ -199,6 +302,26 @@ describe('browser-tools schema & bilingual i18n guardrails', () => {
       enChatV2.blocks.mcpTool.browserMicroCard,
       zhChatV2.blocks.mcpTool.browserHandoff,
       enChatV2.blocks.mcpTool.browserHandoff,
+      {
+        browserTabs: zhChatV2.inputBar.plusMenu.browserTabs,
+        browserTabsAttachAll: zhChatV2.inputBar.plusMenu.browserTabsAttachAll,
+        browserTabAttached: zhChatV2.inputBar.plusMenu.browserTabAttached,
+        browserTabsAllAttached: zhChatV2.inputBar.plusMenu.browserTabsAllAttached,
+        browserTabAttachFailed: zhChatV2.inputBar.plusMenu.browserTabAttachFailed,
+        browserTabsSection: zhChatV2.modelMention.browserTabsSection,
+        activeTabBadge: zhChatV2.modelMention.activeTabBadge,
+        waitingUser: zhChatV2.timeline.tool.waitingUser,
+      },
+      {
+        browserTabs: enChatV2.inputBar.plusMenu.browserTabs,
+        browserTabsAttachAll: enChatV2.inputBar.plusMenu.browserTabsAttachAll,
+        browserTabAttached: enChatV2.inputBar.plusMenu.browserTabAttached,
+        browserTabsAllAttached: enChatV2.inputBar.plusMenu.browserTabsAllAttached,
+        browserTabAttachFailed: enChatV2.inputBar.plusMenu.browserTabAttachFailed,
+        browserTabsSection: enChatV2.modelMention.browserTabsSection,
+        activeTabBadge: enChatV2.modelMention.activeTabBadge,
+        waitingUser: enChatV2.timeline.tool.waitingUser,
+      },
       zhWorkbench.browser.contextMenu,
       enWorkbench.browser.contextMenu,
       zhWorkbench.browser.localAccessGrant,

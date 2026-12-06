@@ -54,6 +54,8 @@ export interface HostOptions {
   onEvent(event: BackendEvent): void;
   onShellRequest(request: ShellRequest): Promise<unknown>;
   onUnavailable(reason: string): void;
+  /** Host 进程握手通过并发出 HostReady 时触发（先于排队请求冲刷）。 */
+  onReady?(): void;
   /** 每次 Host 进程退出（含异常与有序退出）；Host 插件的内存状态随之失效。 */
   onProcessExit?(): void;
   // RUST-FIX(RF-W06-startup-recovery): 每次启动尝试与未就绪退出交给 shell 侧台账。
@@ -296,6 +298,7 @@ export class HostSupervisor {
           return;
         }
         this.ready = true;
+        this.options.onReady?.();
         if (this.isolatedUserPlugins) {
           this.options.onEvent({
             kind: 'event', event: 'host://plugin-profile-failed', target: { kind: 'Any' },

@@ -56,6 +56,7 @@ import {
   useModelMentionAutocomplete,
   type AgentMentionItem,
   type AgentMentionStatus,
+  type BrowserTabMentionItem,
 } from './useModelMentionAutocomplete';
 import {
   CLI_ENGINE_ID_PREFIX,
@@ -86,6 +87,7 @@ import { COMPOSER_PANEL_KEYS } from '../../core/types/common';
 import { QUEUE_HARD_CAP } from '../../core/types/queue';
 import { usePdfPageRefs } from './usePdfPageRefs';
 import { useBrowserInputBridge } from './useBrowserInputBridge';
+import { useBrowserTabsAttachment } from './useBrowserTabsAttachment';
 import { ComposerResourcePicker } from './ComposerResourcePicker';
 import {
   clearComposerDraft,
@@ -1360,6 +1362,17 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       setInputValue,
     });
 
+    const {
+      openTabs: openBrowserTabs,
+      refreshBrowserTabs,
+      attachBrowserTabById,
+      attachAllBrowserTabs,
+    } = useBrowserTabsAttachment({
+      chatSessionId: sessionId,
+      store,
+      pendingContextRefs,
+    });
+
     // 手动压缩上下文（放在 useInputBarV2 之后：依赖其解构出的 isStreaming）
     const handleCompactContext = useCallback(async (focusHint?: string) => {
       const targetSessionId = sessionId;
@@ -1689,9 +1702,53 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       setSelectedModels(prev => prev.slice(0, -1));
     }, []);
 
+    const availableBrowserTabs = useMemo<BrowserTabMentionItem[]>(() => {
+      const unattached = openBrowserTabs.filter((tab) => !tab.attached);
+      if (unattached.length === 0) return [];
+      const items: BrowserTabMentionItem[] = unattached.map((tab) => ({
+        id: `browser-tab:${tab.id}`,
+        name: tab.title || tab.host || tab.url,
+        model: '@tab',
+        aliases: ['tab', 'tabs', 'browser', tab.host, tab.url].filter(Boolean),
+        mentionKind: 'browser_tab',
+        tabId: tab.id,
+        tabUrl: tab.url,
+        tabHost: tab.host || undefined,
+        isActiveTab: tab.active,
+      }));
+      if (unattached.length >= 2) {
+        items.push({
+          id: 'browser-tab:__all__',
+          name: t('chatV2:inputBar.plusMenu.browserTabsAttachAll', {
+            count: openBrowserTabs.length,
+          }),
+          model: '@tabs',
+          aliases: ['tab', 'tabs', 'all', 'browser'],
+          mentionKind: 'browser_tab',
+          tabId: '__all__',
+          tabUrl: '',
+          isAttachAllTabs: true,
+          tabCount: openBrowserTabs.length,
+        });
+      }
+      return items;
+    }, [openBrowserTabs, t]);
+
+    const handleSelectBrowserTabMention = useCallback(
+      (item: BrowserTabMentionItem) => {
+        if (item.isAttachAllTabs || item.tabId === '__all__') {
+          void attachAllBrowserTabs();
+          return;
+        }
+        void attachBrowserTabById(item.tabId);
+      },
+      [attachAllBrowserTabs, attachBrowserTabById],
+    );
+
     const { state: modelMentionState, actions: modelMentionActions } = useModelMentionAutocomplete({
       availableModels,
       availableAgents,
+      availableBrowserTabs,
       inputValue,
       // 重试模式下模型选择走 ModelPicker 面板，避免两套选择心智叠加
       enabled: !modelRetryTarget,
@@ -1702,6 +1759,10 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       displaySelectedAgents: modelRetryTarget ? [] : selectedAgents,
       onSelectModel: handleSelectModel,
       onSelectAgent: handleSelectAgent,
+      onSelectBrowserTab: handleSelectBrowserTabMention,
+      onOpenMention: () => {
+        void refreshBrowserTabs();
+      },
       onDeselectModel: handleDeselectModel,
       onDeselectAgent: handleDeselectAgent,
       onRemoveLastModel: handleRemoveLastSelectedModel,
@@ -2385,6 +2446,14 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         onRagEnabledChange={handleRagEnabledChange}
         webSearchEnabled={webSearchEnabled}
         onWebSearchEnabledChange={handleWebSearchEnabledChange}
+        browserTabs={openBrowserTabs}
+        onAttachBrowserTab={async (tabId: string) => {
+          await attachBrowserTabById(tabId);
+        }}
+        onAttachAllBrowserTabs={async () => {
+          await attachAllBrowserTabs();
+        }}
+        onRefreshBrowserTabs={refreshBrowserTabs}
         // ★ PDF 页码引用
         pdfPageRefs={pdfPageRefs}
         onRemovePdfPageRef={removePdfPageRef}

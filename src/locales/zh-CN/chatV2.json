@@ -492,7 +492,12 @@
       "pluginWorkshop": "插件工坊",
       "pluginWorkshopHint": "开启插件工坊模式，在当前对话中用 AI 创建或修改插件",
       "pluginWorkshopActive": "插件工坊",
-      "pluginWorkshopExitHint": "正在使用插件工坊模式（点击退出）"
+      "pluginWorkshopExitHint": "正在使用插件工坊模式（点击退出）",
+      "browserTabs": "浏览器标签页",
+      "browserTabsAttachAll": "附加全部已开标签页（{{count}}）",
+      "browserTabAttached": "已将网页「{{title}}」加入对话参考",
+      "browserTabsAllAttached": "已将 {{count}} 个浏览器标签页加入对话参考",
+      "browserTabAttachFailed": "附加浏览器标签页失败：{{error}}"
     },
     "retryStarted": "已重新启动处理",
     "retryFailed": "重试失败: {{error}}",
@@ -1505,7 +1510,9 @@
     "multiSelectHint": "选择多个模型可启用对比模式",
     "selectedModels": "已选模型",
     "retry": "重试",
-    "retryParallel": "并行重试 ({{count}})"
+    "retryParallel": "并行重试 ({{count}})",
+    "browserTabsSection": "浏览器标签页",
+    "activeTabBadge": "当前页"
   },
   "tokenUsage": {
     "title": "Token 统计",
@@ -1724,6 +1731,7 @@
       "preparing": "正在准备...",
       "pending": "等待执行",
       "running": "执行中...",
+      "waitingUser": "等待你操作",
       "groupSummary": "已调用 {{count}} 个工具",
       "success": "执行完成",
       "completed": "执行完成",

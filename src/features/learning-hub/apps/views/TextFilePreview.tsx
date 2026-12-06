@@ -22,6 +22,7 @@
  */
 
 import React, { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -31,6 +32,7 @@ import 'katex/contrib/mhchem';
 import { ArrowsDownUp, CaretDown, CaretUp, Check, Copy, FileText, Globe, NotePencil, Quotes } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
 import {
   PreviewPortal,
@@ -42,6 +44,8 @@ import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { ensureKatexStyles } from '@/utils/lazyStyles';
+import { getAppKernel } from '@/ui-kernel/bootstrap';
+import { isSemanticAnchorUri } from '@/ui-kernel/contracts/interop';
 import {
   SourceImageViewer,
   parseSourceImageHref,
@@ -477,6 +481,58 @@ const MarkdownCodeBlock: React.FC<{ language: string | null; code: string }> = (
   );
 };
 
+const vfsMarkdownImageCache = new Map<string, string>();
+
+const VfsMarkdownImage: React.FC<{ src: string; alt?: string }> = ({ src, alt }) => {
+  const fileId = src.trim().replace(/^vfs:\/\/\/?/i, '');
+  const [resolvedSrc, setResolvedSrc] = useState<string | null>(
+    () => vfsMarkdownImageCache.get(fileId) ?? null,
+  );
+
+  useEffect(() => {
+    if (!fileId) return;
+    const cached = vfsMarkdownImageCache.get(fileId);
+    if (cached) {
+      setResolvedSrc(cached);
+      return;
+    }
+    let cancelled = false;
+    void Promise.all([
+      invoke<{ mimeType?: string } | null>('vfs_get_file', { fileId }).catch(() => null),
+      invoke<{ content?: string | null; found?: boolean }>('vfs_get_file_content', { fileId }),
+    ])
+      .then(([meta, body]) => {
+        if (cancelled || !body?.found || typeof body.content !== 'string' || !body.content) return;
+        const dataUrl = body.content.startsWith('data:')
+          ? body.content
+          : `data:${
+              typeof meta?.mimeType === 'string' && meta.mimeType.startsWith('image/')
+                ? meta.mimeType
+                : 'image/png'
+            };base64,${body.content}`;
+        if (vfsMarkdownImageCache.size >= 128) {
+          const oldest = vfsMarkdownImageCache.keys().next().value;
+          if (oldest !== undefined) vfsMarkdownImageCache.delete(oldest);
+        }
+        vfsMarkdownImageCache.set(fileId, dataUrl);
+        setResolvedSrc(dataUrl);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [fileId]);
+
+  if (!resolvedSrc) return null;
+  return (
+    <img
+      src={resolvedSrc}
+      alt={alt ?? ''}
+      className="my-2 max-w-full rounded-md border border-border/50"
+    />
+  );
+};
+
 const markdownComponents = {
   // 块级代码 / 块级数学：pre 层统一接管（子元素 props 仍是原始 className/children）
   pre: ({ children }: any) => {
@@ -536,6 +592,9 @@ const markdownComponents = {
           <SourceImageViewer href={src} alt={typeof alt === 'string' ? alt : undefined} />
         </div>
       );
+    }
+    if (typeof src === 'string' && /^vfs:\/\/[A-Za-z0-9._-]+$/i.test(src.trim())) {
+      return <VfsMarkdownImage src={src} alt={typeof alt === 'string' ? alt : undefined} />;
     }
     return <img src={src} alt={alt} {...props} />;
   },
@@ -969,6 +1028,27 @@ function normalizeHttpSourceUrl(raw?: string): string | null {
   return null;
 }
 
+function extractArchivedWebpageFrontmatterSource(markdown: string): string | null {
+  if (!markdown.startsWith('---\n') && !markdown.startsWith('---\r\n')) return null;
+  const endIdx = markdown.indexOf('\n---', 4);
+  if (endIdx < 0 || endIdx > 2000) return null;
+  const header = markdown.slice(0, endIdx);
+  const singleQuoted = /^source:\s*'((?:[^']|'')+)'\s*$/m.exec(header);
+  if (singleQuoted) {
+    return normalizeHttpSourceUrl(singleQuoted[1].replace(/''/g, "'"));
+  }
+  const sourceMatch = /^source:\s*"?(https?:\/\/[^\s"]+)"?\s*$/m.exec(header);
+  if (!sourceMatch) return null;
+  return normalizeHttpSourceUrl(sourceMatch[1]);
+}
+
+function allowSafeMarkdownHref(url: string): string {
+  const trimmed = url.trim();
+  if (/^(?:https?:|mailto:|ds-anchor:|vfs:)/i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('#') || trimmed.startsWith('/')) return trimmed;
+  return '';
+}
+
 const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
   content,
   fileName,
@@ -978,7 +1058,10 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
   bibtex,
 }) => {
   const { t } = useTranslation(['learningHub']);
-  const safeSourceUrl = useMemo(() => normalizeHttpSourceUrl(sourceUrl), [sourceUrl]);
+  const safeSourceUrl = useMemo(
+    () => normalizeHttpSourceUrl(sourceUrl) ?? extractArchivedWebpageFrontmatterSource(content),
+    [content, sourceUrl],
+  );
   const normalizedBibtex = useMemo(
     () => (typeof bibtex === 'string' && bibtex.trim().length > 0 ? bibtex.trim() : null),
     [bibtex],
@@ -1143,9 +1226,9 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
     setHasAgentCoEditBatch(false);
   }, [isMarkdown, cappedText]);
 
-  useEffect(() => {
-    if (!isMarkdown) return;
-    const handleAgentEdits = (event: Event) => {
+  const handleAgentEdits = useCallback(
+    (event: Event) => {
+      if (!isMarkdown) return;
       const detail = (event as CustomEvent<{ edits?: readonly AgentMarkdownEdit[]; fileName?: string }>).detail;
       if (!detail?.edits || (detail.fileName && detail.fileName !== fileName)) return;
       const mgr = coEditManagerRef.current;
@@ -1155,10 +1238,16 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
         setCoEditMarkdown(applied.markdown);
         setHasAgentCoEditBatch(mgr.hasAgentBatch());
       }
-    };
-    window.addEventListener('tfp:agent-markdown-edits', handleAgentEdits);
-    return () => window.removeEventListener('tfp:agent-markdown-edits', handleAgentEdits);
-  }, [isMarkdown, fileName]);
+    },
+    [isMarkdown, fileName],
+  );
+
+  useEventRegistry(
+    isMarkdown
+      ? [{ target: 'window', type: 'tfp:agent-markdown-edits', listener: handleAgentEdits }]
+      : [],
+    [isMarkdown, handleAgentEdits],
+  );
 
   const handleUndoAgentCoEdit = useCallback(() => {
     const mgr = coEditManagerRef.current;
@@ -1187,20 +1276,38 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
     if (isCodeLike) ensureSyntaxThemeStyles();
   }, [isCodeLike]);
 
-  // Markdown 链接：拦截并交给系统浏览器打开，避免劫持应用内导航
-  const handleMarkdownClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    const target = event.target instanceof Element
-      ? (event.target.closest('a[href]') as HTMLAnchorElement | null)
-      : null;
-    const href = target?.getAttribute('href');
-    if (!target || !href) return;
-    event.preventDefault();
-    event.stopPropagation();
-    if (/^(https?:|mailto:)/i.test(href)) {
-      void openUrl(href);
-    }
-    // 相对路径/锚点链接：文档预览内没有可导航目标，仅阻断默认行为
-  }, []);
+  // Markdown 链接：语义锚点走 AnchorRegistry 秒级揭示；归档网页内的 HTTP(S) 链接优先在内置 Workbench 浏览器打开
+  const handleMarkdownClick = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      const target = event.target instanceof Element
+        ? (event.target.closest('a[href]') as HTMLAnchorElement | null)
+        : null;
+      const href = target?.getAttribute('href')?.trim();
+      if (!target || !href) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (isSemanticAnchorUri(href)) {
+        try {
+          void getAppKernel()?.anchors.reveal(href, { splitIfClosed: true, pulse: true });
+        } catch {
+          // noop
+        }
+        return;
+      }
+      if (/^https?:/i.test(href) && safeSourceUrl && isWorkbenchHostEnabled()) {
+        launchWorkbenchApp({
+          typeId: 'browser',
+          payload: { url: href, showContent: true, fromAgent: false },
+          reason: 'api',
+        });
+        return;
+      }
+      if (/^(https?:|mailto:)/i.test(href)) {
+        void openUrl(href);
+      }
+    },
+    [safeSourceUrl],
+  );
 
   // 空文件 / 纯空白：给出明确空状态，避免呈现"看似加载失败"的空白区域
   if (content.trim() === '' && (!parsedCsv || parsedCsv.rows.length === 0)) {
@@ -1276,7 +1383,11 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
           {truncationNotice}
           {/* break-words：长 URL / 无空格长词在 375px 视口下不得撑出横向溢出 */}
           <div className="prose prose-sm dark:prose-invert max-w-none break-words">
-            <ReactMarkdown remarkPlugins={MARKDOWN_REMARK_PLUGINS} components={markdownComponents as any}>
+            <ReactMarkdown
+              remarkPlugins={MARKDOWN_REMARK_PLUGINS}
+              urlTransform={allowSafeMarkdownHref}
+              components={markdownComponents as any}
+            >
               {effectiveMarkdownText}
             </ReactMarkdown>
           </div>

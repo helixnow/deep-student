@@ -144,6 +144,10 @@ describe('dstu.browser mobile plugin', () => {
       browser_handle_dialog: { sessionId: 's1', accept: true },
       browser_grant_local_access: { origin: 'http://localhost:3000', scope: 'once' },
       browser_capture_region: { sessionId: 's1', rect: { x: 0, y: 0, width: 100, height: 100 } },
+      browser_video_control: { sessionId: 's1', action: 'inspect' },
+      browser_capture_video_moment: { sessionId: 's1' },
+      browser_screencast_ack: { sessionId: 's1', timestamp: 0 },
+      browser_reconnect_remote: { sessionId: 's1' },
     };
     for (const cmd of mobileCompat.meta.commands!.filter(name => name.startsWith('browser_'))) {
       await expect(host.invoke(cmd, sampleArgs[cmd] ?? {})).rejects.toMatch(/^UNSUPPORTED_ON_PLATFORM:/);

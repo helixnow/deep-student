@@ -492,7 +492,12 @@
       "pluginWorkshop": "Plugin Workshop",
       "pluginWorkshopHint": "Enable Plugin Workshop mode to create or modify plugins with AI in this chat",
       "pluginWorkshopActive": "Plugin Workshop",
-      "pluginWorkshopExitHint": "Plugin Workshop mode active (click to exit)"
+      "pluginWorkshopExitHint": "Plugin Workshop mode active (click to exit)",
+      "browserTabs": "Browser tabs",
+      "browserTabsAttachAll": "Attach all open tabs ({{count}})",
+      "browserTabAttached": "Added tab \"{{title}}\" to chat context",
+      "browserTabsAllAttached": "Added {{count}} browser tabs to chat context",
+      "browserTabAttachFailed": "Failed to attach browser tab: {{error}}"
     },
     "retryStarted": "Processing restarted",
     "retryFailed": "Retry failed: {{error}}",
@@ -1505,7 +1510,9 @@
     "multiSelectHint": "Select 2 or more models to enable parallel comparison mode",
     "selectedModels": "Selected Models",
     "retry": "Retry",
-    "retryParallel": "Parallel Retry ({{count}})"
+    "retryParallel": "Parallel Retry ({{count}})",
+    "browserTabsSection": "Browser Tabs",
+    "activeTabBadge": "Active"
   },
   "tokenUsage": {
     "title": "Token Usage",
@@ -1724,6 +1731,7 @@
       "preparing": "Preparing...",
       "pending": "Pending",
       "running": "Running...",
+      "waitingUser": "Waiting for you",
       "groupSummary": "Used {{count}} tools",
       "success": "Completed",
       "completed": "Completed",

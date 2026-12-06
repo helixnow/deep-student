@@ -5,8 +5,14 @@ import {
   type RemoteCdpSurfaceOptions,
   type RemoteCdpWebSocketLike,
 } from '../../../host/plugins/browser/api.ts';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
+  BROWSER_DOWNLOAD_FINISHED_EVENT,
+  BROWSER_DOWNLOAD_STARTED_EVENT,
   BROWSER_PAGE_FINISHED_EVENT,
+  BROWSER_TAB_OPENED_EVENT,
   WebBrowserBridge,
   type WebScreencastPayload,
 } from '../browser-bridge.ts';
@@ -826,6 +832,219 @@ describe('WebBrowserBridge', () => {
       ).toBe(true);
 
       await bridge.dispose();
+    });
+
+    it('integrates setDownloadPolicy quarantine, download-started/finished events, popup tab-opened, and videoControl/captureVideoMoment (Wave 3 I3-2)', async () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), 'ds-bridge-wave3-'));
+      try {
+        class Wave3TestCdpSocket extends TestCdpSocket {
+          override send(data: string): void {
+            const parsed = JSON.parse(data) as {
+              id: number;
+              method: string;
+              params?: Record<string, unknown>;
+              sessionId?: string;
+            };
+            if (parsed.method === 'Runtime.evaluate') {
+              const expr = String(parsed.params?.expression ?? '');
+              if (expr.includes('querySelectorAll(\'video\')')) {
+                this.sent.push(parsed);
+                queueMicrotask(() =>
+                  this.emitMessage({
+                    id: parsed.id,
+                    result: {
+                      result: {
+                        value: {
+                          hasVideo: true,
+                          score: 1100000,
+                          currentTime: 42,
+                          duration: 300,
+                          paused: true,
+                          playbackRate: 1,
+                          muted: false,
+                          videoWidth: 1280,
+                          videoHeight: 720,
+                          rect: { x: 0, y: 0, width: 640, height: 360 },
+                          contentRect: { x: 0, y: 0, width: 640, height: 360 },
+                          activeCaptionText: 'Eigenvalues and eigenvectors',
+                          pageUrl: 'https://www.youtube.com/watch?v=abc123',
+                          pageTitle: 'MIT 18.06 Lecture',
+                        },
+                      },
+                    },
+                  }),
+                );
+                return;
+              }
+            }
+            super.send(data);
+          }
+        }
+
+        const sock = new Wave3TestCdpSocket();
+        const nativeEvents: Array<{ event: string; payload: unknown }> = [];
+        const artifactBase = join(tempRoot, 'artifacts', 'browser-downloads');
+
+        const bridge = new WebBrowserBridge({
+          cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test',
+          quarantineRootDir: join(tempRoot, 'default-quarantine'),
+          surfaceFactory: (opts) => new RemoteCdpBrowserSurface({ ...opts, webSocketFactory: () => sock }),
+          onNativeEvent: (event, payload) => nativeEvents.push({ event, payload }),
+        });
+
+        await expect(
+          bridge.handleShellRequest('browser.setDownloadPolicy', { agentOwned: 'bad' }),
+        ).rejects.toThrow(/agentOwned must be a boolean/);
+        await expect(
+          bridge.handleShellRequest('browser.setDownloadPolicy', { agentOwned: true, artifactDir: 123 }),
+        ).rejects.toThrow(/artifactDir must be a string or null/);
+
+        await expect(
+          bridge.handleShellRequest('browser.setDownloadPolicy', {
+            agentOwned: true,
+            artifactDir: artifactBase,
+          }),
+        ).resolves.toBeNull();
+
+        await bridge.handleShellRequest('browser.createContentWindow', {
+          url: 'https://www.youtube.com/watch?v=abc123',
+          profileDir: join(tempRoot, 'profile'),
+          browserSessionId: 'bsess-wave3',
+        });
+
+        const downloadCmd = sock.sent.filter((m) => m.method === 'Browser.setDownloadBehavior').at(-1);
+        expect(downloadCmd?.params).toEqual({
+          behavior: 'allowAndName',
+          downloadPath: `${artifactBase}-quarantine`,
+          eventsEnabled: true,
+        });
+
+        // Emit executable download -> canceled & blocked_executable native event
+        sock.emitMessage({
+          method: 'Browser.downloadWillBegin',
+          params: {
+            guid: 'dl-exe-99',
+            url: 'https://bad.example/installer.dmg',
+            suggestedFilename: 'installer.dmg',
+          },
+        });
+        // Emit PDF download -> download-started & download-finished native events
+        sock.emitMessage({
+          method: 'Browser.downloadWillBegin',
+          params: {
+            guid: 'dl-pdf-100',
+            url: 'https://ocw.mit.edu/notes.pdf',
+            suggestedFilename: 'notes.pdf',
+          },
+        });
+        sock.emitMessage({
+          method: 'Browser.downloadProgress',
+          params: {
+            guid: 'dl-pdf-100',
+            state: 'completed',
+            receivedBytes: 102400,
+            totalBytes: 102400,
+          },
+        });
+
+        // Emit popup _blank target -> tab-opened native event
+        sock.emitMessage({
+          method: 'Target.attachedToTarget',
+          params: {
+            sessionId: 'popup-sess-2',
+            waitingForDebugger: true,
+            targetInfo: {
+              targetId: 'popup-tab-2',
+              type: 'page',
+              url: 'https://ocw.mit.edu/syllabus',
+              title: 'Syllabus',
+              openerId: 'target-1',
+            },
+          },
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 25));
+
+        expect(nativeEvents).toContainEqual({
+          event: BROWSER_DOWNLOAD_FINISHED_EVENT,
+          payload: expect.objectContaining({
+            url: 'https://bad.example/installer.dmg',
+            filename: 'installer.dmg',
+            path: null,
+            state: 'blocked_executable',
+            success: false,
+            browserSessionId: 'bsess-wave3',
+          }),
+        });
+        expect(nativeEvents).toContainEqual({
+          event: BROWSER_DOWNLOAD_STARTED_EVENT,
+          payload: {
+            url: 'https://ocw.mit.edu/notes.pdf',
+            filename: 'notes.pdf',
+            savePath: `${artifactBase}-quarantine/dl-pdf-100`,
+            browserSessionId: 'bsess-wave3',
+          },
+        });
+        expect(nativeEvents).toContainEqual({
+          event: BROWSER_DOWNLOAD_FINISHED_EVENT,
+          payload: expect.objectContaining({
+            url: 'https://ocw.mit.edu/notes.pdf',
+            filename: 'notes.pdf',
+            path: `${artifactBase}-quarantine/dl-pdf-100`,
+            savePath: `${artifactBase}-quarantine/dl-pdf-100`,
+            state: 'completed',
+            success: true,
+            receivedBytes: 102400,
+            browserSessionId: 'bsess-wave3',
+          }),
+        });
+        expect(nativeEvents).toContainEqual({
+          event: BROWSER_TAB_OPENED_EVENT,
+          payload: {
+            tabId: 'popup-tab-2',
+            url: 'https://ocw.mit.edu/syllabus',
+            title: 'Syllabus',
+            openerTabId: 'target-1',
+            browserSessionId: 'bsess-wave3',
+          },
+        });
+
+        // Video primitives validation + end-to-end forwarding
+        await expect(
+          bridge.handleShellRequest('browser.videoControl', { action: 'seek' }),
+        ).rejects.toThrow(/timeSec must be a finite number/);
+        await expect(
+          bridge.handleShellRequest('browser.videoControl', { action: 'set_rate' }),
+        ).rejects.toThrow(/playbackRate must be a finite number/);
+
+        const videoInfo = await bridge.handleShellRequest('browser.videoControl', {
+          action: 'seek',
+          timeSec: 42,
+        });
+        expect(videoInfo).toMatchObject({
+          ok: true,
+          found: true,
+          hasVideo: true,
+          currentTime: 42,
+          canonicalTimestampUrl: 'https://www.youtube.com/watch?v=abc123&t=42s',
+        });
+
+        const videoMoment = await bridge.handleShellRequest('browser.captureVideoMoment', {
+          quality: 80,
+          maxWidth: 320,
+        });
+        expect(videoMoment).toMatchObject({
+          ok: true,
+          hasVideo: true,
+          width: 320,
+          height: 180,
+          activeCaptionText: 'Eigenvalues and eigenvectors',
+        });
+
+        await bridge.dispose();
+      } finally {
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
     });
   });
 });

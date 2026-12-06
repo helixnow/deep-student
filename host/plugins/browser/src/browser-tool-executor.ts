@@ -42,6 +42,7 @@ import type {
   BrowserSavePageRequest, BrowserSavePageResult,
   PageStabilityOptions, PageStabilityResult,
 } from './browser-service.ts';
+import { isPathInsideDownloadQuarantine } from './download-runtime.ts';
 import {
   SearchConfigToolExecutor, type SearchConfigToolPorts,
 } from './search-config-executor.ts';
@@ -471,6 +472,26 @@ function isJsDialogBridgeError(error: unknown): boolean {
   return /javascript\s+dialog|js_dialog|dialog_open/i.test(errorText(error));
 }
 
+function canonicalSnapshotPageKey(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}${parsed.search}`;
+  } catch {
+    return url.trim();
+  }
+}
+
+function authorizedUserSharedTabs(state: BrowserSessionState): NonNullable<BrowserSessionState['sharedTab']>[] {
+  const fromList = Array.isArray(state.sharedTabs)
+    ? state.sharedTabs.filter(item => item.kind === 'user_tab')
+    : [];
+  if (fromList.length > 0) return fromList;
+  if (state.sharedTab !== null && state.sharedTab !== undefined && state.sharedTab.kind === 'user_tab') {
+    return [state.sharedTab];
+  }
+  return [];
+}
+
 /**
  * `BrowserToolExecutor` execution surface. `canHandle`/sensitivity/concurrency
  * are shared with `BrowserToolPolicy` so the policy and execution paths cannot
@@ -479,6 +500,7 @@ function isJsDialogBridgeError(error: unknown): boolean {
 export class BrowserToolExecutor {
   private readonly ports: BrowserToolExecutorPorts;
   private readonly searchConfig: SearchConfigToolExecutor | null;
+  private readonly lastSnapshotPageBySession = new Map<string, string>();
 
   constructor(ports: BrowserToolExecutorPorts) {
     this.ports = ports;
@@ -593,13 +615,18 @@ export class BrowserToolExecutor {
     if (state === null) return;
 
     const shared = state.sharedTab ?? null;
+    const sharedTabsList = authorizedUserSharedTabs(state);
     if (shared !== null) {
       if (shared.chatSessionId !== chatSessionId) {
         const delegatedMatch = delegatedShareGrant !== null
           && delegatedShareGrant !== undefined
           && delegatedShareGrant.browserSessionId === state.id
           && delegatedShareGrant.parentSessionId === shared.chatSessionId
-          && (!delegatedShareGrant.tabId || delegatedShareGrant.tabId === shared.tabId);
+          && (
+            !delegatedShareGrant.tabId
+            || delegatedShareGrant.tabId === shared.tabId
+            || sharedTabsList.some(item => item.tabId === delegatedShareGrant.tabId)
+          );
         if (delegatedMatch) {
           if (isMutatingBrowserTool(toolName, args)) {
             throw formatToolError(
@@ -616,21 +643,38 @@ export class BrowserToolExecutor {
         );
       }
       if (shared.kind === 'user_tab') {
+        const authorizedMap = new Map(sharedTabsList.map(item => [item.tabId, item]));
+        if (authorizedMap.size === 0) {
+          authorizedMap.set(shared.tabId, shared);
+        }
+        const tabsAction = toolName === TABS_TOOL && typeof args.action === 'string'
+          ? args.action.trim().toLowerCase()
+          : '';
+        const requestedSwitchTabId = tabsAction === 'switch' && typeof args.tab_id === 'string'
+          ? args.tab_id.trim()
+          : '';
+        const isAuthorizedTabDiscoveryOrSwitch = tabsAction === 'list'
+          || (tabsAction === 'switch' && requestedSwitchTabId !== '' && authorizedMap.has(requestedSwitchTabId));
+
         if (typeof service.resolveLiveTab === 'function') {
           const liveTab = await service.resolveLiveTab(state.id);
           this.assertNotTakenOver(service, toolName, initialGeneration);
-          if (liveTab.tabId !== shared.tabId) {
-            throw formatToolError(
-              'BROWSER_TAB_CHANGED',
-              '已共享的浏览器标签页不再是当前活动标签页，旧元素引用已失效；请确认并重新共享当前标签页',
-            );
-          }
-          const liveOrigin = sanitizeSharedOrigin(liveTab.url);
-          if (liveOrigin === null || liveOrigin !== shared.origin) {
-            throw formatToolError(
-              'BROWSER_ORIGIN_CHANGED',
-              '已共享标签页的站点已变更，旧元素引用与共享授权已失效；请确认并重新共享当前标签页',
-            );
+          const activeGrant = authorizedMap.get(liveTab.tabId);
+          if (activeGrant === undefined) {
+            if (!isAuthorizedTabDiscoveryOrSwitch) {
+              throw formatToolError(
+                'BROWSER_TAB_CHANGED',
+                '已共享的浏览器标签页不再是当前活动标签页，旧元素引用已失效；请确认并重新共享当前标签页',
+              );
+            }
+          } else {
+            const liveOrigin = sanitizeSharedOrigin(liveTab.url);
+            if ((liveOrigin === null || liveOrigin !== activeGrant.origin) && !isAuthorizedTabDiscoveryOrSwitch) {
+              throw formatToolError(
+                'BROWSER_ORIGIN_CHANGED',
+                '已共享标签页的站点已变更，旧元素引用与共享授权已失效；请确认并重新共享当前标签页',
+              );
+            }
           }
         }
         if (toolName === CLOSE_TOOL) {
@@ -640,22 +684,20 @@ export class BrowserToolExecutor {
           );
         }
         if (toolName === TABS_TOOL) {
-          const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
-          if (action === 'new') {
+          if (tabsAction === 'new') {
             throw formatToolError(
               'BROWSER_UNAUTHORIZED',
-              '当前仅授权单标签页共享，禁止在用户共享会话中自动新建其他标签页',
+              '当前仅授权受控共享标签页集，禁止在用户共享会话中自动新建其他标签页',
             );
           }
-          if (action === 'close') {
+          if (tabsAction === 'close') {
             throw formatToolError(
               'BROWSER_UNAUTHORIZED',
               '当前仅授权协作查看与操作该用户共享标签页，禁止由智能体关闭用户标签页',
             );
           }
-          if (action === 'switch') {
-            const requestedTabId = typeof args.tab_id === 'string' ? args.tab_id.trim() : '';
-            if (requestedTabId !== '' && requestedTabId !== shared.tabId) {
+          if (tabsAction === 'switch') {
+            if (requestedSwitchTabId !== '' && !authorizedMap.has(requestedSwitchTabId)) {
               throw formatToolError(
                 'BROWSER_UNAUTHORIZED',
                 '禁止切换到未授权的其他浏览器标签页',
@@ -689,10 +731,10 @@ export class BrowserToolExecutor {
         }
         return;
       }
-      if (toolName === OPEN_TOOL) return;
+      if (toolName === OPEN_TOOL && args.new_context === true) return;
       throw formatToolError(
         'BROWSER_UNAUTHORIZED',
-        '当前浏览器会话归属其他对话，禁止跨对话读取或操作',
+        '当前浏览器会话归属其他对话，禁止跨对话读取或操作（如需新建独立会话请传入 new_context: true）',
       );
     }
   }
@@ -747,6 +789,26 @@ export class BrowserToolExecutor {
     initialGeneration?: number,
   ): Promise<Record<string, JsonValue>> {
     this.assertNotTakenOver(service, SNAPSHOT_TOOL, initialGeneration);
+    if (state.sharedTab?.kind === 'user_tab' && typeof service.listTabs === 'function') {
+      try {
+        const tabsRaw = await service.listTabs(state.id);
+        const tabsList = Array.isArray(tabsRaw)
+          ? (tabsRaw as BrowserTabInfo[])
+          : (tabsRaw && typeof tabsRaw === 'object' && Array.isArray((tabsRaw as Record<string, unknown>).tabs)
+            ? ((tabsRaw as Record<string, unknown>).tabs as BrowserTabInfo[])
+            : []);
+        const activeLiveTab = tabsList.find(t => t.active);
+        const allowedIds = new Set<string>([
+          state.sharedTab.tabId,
+          ...((state.sharedTabs ?? []).map(item => item.tabId)),
+        ]);
+        if (activeLiveTab && !allowedIds.has(activeLiveTab.tabId) && typeof service.switchTab === 'function') {
+          await service.switchTab(state.id, state.sharedTab.tabId);
+        }
+      } catch (tabCheckErr) {
+        this.log('debug', `[BrowserToolExecutor] shared tab check skipped: ${errorText(tabCheckErr)}`);
+      }
+    }
     const extra: { diff?: boolean; selector?: string } = {};
     if (args.diff) extra.diff = true;
     if (args.selector !== undefined) extra.selector = args.selector;
@@ -764,6 +826,10 @@ export class BrowserToolExecutor {
     const exposedTitle = boundSharedTitle(data.title || latestState.title);
     const activeTabId = shared?.tabId ?? latestState.activeTabId ?? latestState.id;
     const raw = snapshotText(data.snapshot);
+    const pageKey = canonicalSnapshotPageKey(data.url || latestState.url);
+    if (!args.diff && pageKey !== '') {
+      this.lastSnapshotPageBySession.set(latestState.id, pageKey);
+    }
     const [slice, truncated, totalChars] = truncateSnapshot(raw, args.startIndex, args.maxChars);
     const body = truncated
       ? `${slice}\n[truncated] Use start_index=${args.startIndex + args.maxChars} to continue`
@@ -785,6 +851,25 @@ export class BrowserToolExecutor {
         next_start_index: truncated ? args.startIndex + args.maxChars : null,
       },
     };
+  }
+
+  private resolvePostActionDiff(
+    args: Record<string, JsonValue>,
+    service: BrowserToolService,
+    beforeState: BrowserSessionState,
+  ): boolean {
+    if (typeof args.diff_snapshot === 'boolean') {
+      return args.diff_snapshot;
+    }
+    const baselineKey = this.lastSnapshotPageBySession.get(beforeState.id);
+    if (baselineKey === undefined || baselineKey === '') {
+      return false;
+    }
+    const afterState = service.getActiveState() ?? beforeState;
+    if (afterState.loading) {
+      return false;
+    }
+    return canonicalSnapshotPageKey(afterState.url) === baselineKey;
   }
 
   private async executeOpen(args: Record<string, JsonValue>, ctx: ExecutionContext): Promise<Record<string, JsonValue>> {
@@ -889,7 +974,6 @@ export class BrowserToolExecutor {
   private async executeClick(args: Record<string, JsonValue>): Promise<Record<string, JsonValue>> {
     const target = this.resolveTarget(args);
     const includeSnapshot = optionalBoolean(args, 'include_snapshot', true);
-    const diffSnapshot = optionalBoolean(args, 'diff_snapshot', false);
     const doubleClick = optionalBoolean(args, 'double_click', false);
     const rawButton = args.button;
     const button: 'left' | 'middle' | 'right' | undefined =
@@ -917,19 +1001,21 @@ export class BrowserToolExecutor {
         () => service.clickAt!(state.id, target.x, target.y, clickOptions),
       );
     }
+    const afterState = service.getActiveState() ?? state;
     const output: Record<string, JsonValue> = {
       ok: true,
       action: 'click',
       ...('ref' in target ? { ref: target.ref } : { x: target.x, y: target.y }),
       element: args.element ?? null,
       result,
-      url: exposedStateUrl(state),
-      session_id: state.id,
+      url: exposedStateUrl(afterState),
+      session_id: afterState.id,
     };
     if (includeSnapshot) {
+      const diffSnapshot = this.resolvePostActionDiff(args, service, state);
       try {
         const snapshot = await this.takeSnapshot(
-          service, state, snapshotArgs(diffSnapshot ? { diff: true } : {}),
+          service, afterState, snapshotArgs(diffSnapshot ? { diff: true } : {}),
         );
         output.snapshot = snapshot.snapshot ?? null;
         output.title = snapshot.title ?? null;
@@ -946,7 +1032,6 @@ export class BrowserToolExecutor {
     const text = args.text;
     if (typeof text !== 'string') throw formatToolError('BROWSER_INVALID_ARGS', '缺少 text 参数');
     const includeSnapshot = optionalBoolean(args, 'include_snapshot', true);
-    const diffSnapshot = optionalBoolean(args, 'diff_snapshot', false);
     const clear = optionalBoolean(args, 'clear', false);
     const submit = optionalBoolean(args, 'submit', false);
     const service = this.service();
@@ -956,6 +1041,7 @@ export class BrowserToolExecutor {
       service,
       () => (clear ? service.type(state.id, ref, text, submit, clear) : service.type(state.id, ref, text, submit)),
     ));
+    const afterState = service.getActiveState() ?? state;
     const output: Record<string, JsonValue> = {
       ok: true,
       action: 'type',
@@ -963,13 +1049,14 @@ export class BrowserToolExecutor {
       element: args.element ?? null,
       submit,
       result,
-      url: exposedStateUrl(state),
-      session_id: state.id,
+      url: exposedStateUrl(afterState),
+      session_id: afterState.id,
     };
     if (includeSnapshot) {
+      const diffSnapshot = this.resolvePostActionDiff(args, service, state);
       try {
         const snapshot = await this.takeSnapshot(
-          service, state, snapshotArgs(diffSnapshot ? { diff: true } : {}),
+          service, afterState, snapshotArgs(diffSnapshot ? { diff: true } : {}),
         );
         output.snapshot = snapshot.snapshot ?? null;
         output.title = snapshot.title ?? null;
@@ -1073,6 +1160,7 @@ export class BrowserToolExecutor {
     const result = await this.withRefHighlight(service, state.id, ref, () => this.bridgeMaybeTakeover(
       service, () => service.selectOption!(state.id, ref, rawValues),
     ));
+    const afterState = service.getActiveState() ?? state;
     const output: Record<string, JsonValue> = {
       ok: true,
       action: 'select_option',
@@ -1080,12 +1168,15 @@ export class BrowserToolExecutor {
       values: rawValues,
       element: args.element ?? null,
       result,
-      url: exposedStateUrl(state),
-      session_id: state.id,
+      url: exposedStateUrl(afterState),
+      session_id: afterState.id,
     };
     if (includeSnapshot) {
+      const diffSnapshot = this.resolvePostActionDiff(args, service, state);
       try {
-        const snapshot = await this.takeSnapshot(service, state, snapshotArgs({}));
+        const snapshot = await this.takeSnapshot(
+          service, afterState, snapshotArgs(diffSnapshot ? { diff: true } : {}),
+        );
         output.snapshot = snapshot.snapshot ?? null;
         output.title = snapshot.title ?? null;
         output.ref_epoch = snapshot.ref_epoch ?? null;
@@ -1214,10 +1305,41 @@ export class BrowserToolExecutor {
     this.assertNotTakenOver(service, TABS_TOOL, initialGeneration);
     if (action === 'list') {
       if (state.sharedTab?.kind === 'user_tab') {
+        const authorizedMap = new Map(authorizedUserSharedTabs(state).map(item => [item.tabId, item]));
+        if (authorizedMap.size === 0) {
+          authorizedMap.set(state.sharedTab.tabId, state.sharedTab);
+        }
         const live = typeof service.resolveLiveTab === 'function'
           ? await service.resolveLiveTab(state.id)
           : { tabId: state.sharedTab.tabId, url: state.url, title: state.title, tabs: [] };
         this.assertNotTakenOver(service, TABS_TOOL, initialGeneration);
+        if (live.tabs.length > 0) {
+          const sanitizedSharedTabs = live.tabs
+            .filter((tab) => {
+              const grant = authorizedMap.get(tab.tabId);
+              if (grant === undefined) return false;
+              const tabOrigin = sanitizeSharedOrigin(tab.url);
+              return tabOrigin !== null && tabOrigin === grant.origin;
+            })
+            .map((tab) => {
+              const grant = authorizedMap.get(tab.tabId)!;
+              const origin = sanitizeSharedOrigin(tab.url) ?? grant.origin;
+              return {
+                tabId: tab.tabId,
+                url: origin,
+                origin,
+                title: boundSharedTitle(tab.title),
+                active: tab.active,
+              };
+            });
+          return {
+            ok: true,
+            action: 'tabs',
+            tab_action: 'list',
+            tabs: sanitizedSharedTabs as unknown as JsonValue,
+            session_id: state.id,
+          };
+        }
         const origin = sanitizeSharedOrigin(live.url) ?? state.sharedTab.origin;
         const bounded = boundSharedTitle(live.title);
         return {
@@ -1240,12 +1362,14 @@ export class BrowserToolExecutor {
       const tabs = await service.listTabs(state.id);
       this.assertNotTakenOver(service, TABS_TOOL, initialGeneration);
       const latestForList = service.getActiveState() ?? state;
+      const authorizedForList = new Map(authorizedUserSharedTabs(latestForList).map(item => [item.tabId, item]));
       const isUserTabList = latestForList.sharedTab?.kind === 'user_tab';
       const visibleTabs = isUserTabList
-        ? tabs.filter(tab => tab.tabId === latestForList.sharedTab!.tabId)
+        ? tabs.filter(tab => authorizedForList.has(tab.tabId))
         : tabs;
       const sanitizedTabs = visibleTabs.map(tab => {
-        const origin = sanitizeSharedOrigin(tab.url) ?? (isUserTabList ? latestForList.sharedTab!.origin : null);
+        const grant = authorizedForList.get(tab.tabId);
+        const origin = sanitizeSharedOrigin(tab.url) ?? (isUserTabList ? (grant?.origin ?? latestForList.sharedTab!.origin) : null);
         return {
           ...tab,
           url: isUserTabList ? (origin ?? '') : tab.url,
@@ -1268,6 +1392,7 @@ export class BrowserToolExecutor {
       }
       const tab = await service.newTab(state.id, url, true);
       this.assertNotTakenOver(service, TABS_TOOL, initialGeneration);
+      this.lastSnapshotPageBySession.delete(state.id);
       return {
         ok: true,
         action: 'tabs',
@@ -1290,6 +1415,7 @@ export class BrowserToolExecutor {
       }
       const tab = await service.switchTab(state.id, tabId);
       this.assertNotTakenOver(service, TABS_TOOL, initialGeneration);
+      this.lastSnapshotPageBySession.delete(state.id);
       const latestForSwitch = service.getActiveState() ?? state;
       const isUserTabSwitch = latestForSwitch.sharedTab?.kind === 'user_tab';
       const switchOrigin = sanitizeSharedOrigin(tab.url) ?? (isUserTabSwitch ? latestForSwitch.sharedTab!.origin : null);
@@ -1447,6 +1573,12 @@ export class BrowserToolExecutor {
           '文件不在所选 runtime root 内或不是普通文件',
         );
       }
+      if (isPathInsideDownloadQuarantine(targetCanonical) || isPathInsideDownloadQuarantine(normalized)) {
+        throw formatToolError(
+          'BROWSER_FILE_UNAUTHORIZED',
+          '禁止将浏览器下载隔离区中的文件回传上传至外部站点',
+        );
+      }
       // RUST-FIX(RF-W05-browser-upload-size-precheck): browser_executor.rs:771 reads the whole file before the
       // 16 MiB check; the stat size rejects an oversized file first. The post-read check still covers growth.
       if (totalBytes + statSize > MAX_UPLOAD_TOTAL_BYTES) {
@@ -1572,7 +1704,6 @@ export class BrowserToolExecutor {
 
   private async executeScroll(args: Record<string, JsonValue>): Promise<Record<string, JsonValue>> {
     const includeSnapshot = optionalBoolean(args, 'include_snapshot', true);
-    const diffSnapshot = optionalBoolean(args, 'diff_snapshot', false);
     const service = this.service();
     const state = service.getActiveState();
     if (state === null) throw formatToolError('BROWSER_NO_CONTEXT', '请先调用 browser_open');
@@ -1580,17 +1711,19 @@ export class BrowserToolExecutor {
     const ref = typeof args.ref === 'string' ? args.ref : null;
     const amount = typeof args.amount === 'number' ? args.amount : null;
     const result = await service.scroll(state.id, direction, amount, ref);
+    const afterState = service.getActiveState() ?? state;
     const output: Record<string, JsonValue> = {
       ok: true,
       action: 'scroll',
       result,
-      url: exposedStateUrl(state),
-      session_id: state.id,
+      url: exposedStateUrl(afterState),
+      session_id: afterState.id,
     };
     if (includeSnapshot) {
+      const diffSnapshot = this.resolvePostActionDiff(args, service, state);
       try {
         const snapshot = await this.takeSnapshot(
-          service, state, snapshotArgs(diffSnapshot ? { diff: true } : {}),
+          service, afterState, snapshotArgs(diffSnapshot ? { diff: true } : {}),
         );
         output.snapshot = snapshot.snapshot ?? null;
         output.title = snapshot.title ?? null;
@@ -1622,6 +1755,10 @@ export class BrowserToolExecutor {
   }
 
   private async executeClose(): Promise<Record<string, JsonValue>> {
+    const active = this.service().getActiveState();
+    if (active !== null) {
+      this.lastSnapshotPageBySession.delete(active.id);
+    }
     await this.service().closeSession();
     return { ok: true, closed: true };
   }
@@ -1906,6 +2043,8 @@ export class BrowserToolExecutor {
           ok: false,
           status: 'waiting_user',
           waiting_user: true,
+          error: formatted,
+          reason: refreshed.takeoverReason ?? 'user_takeover',
           handoff_id: handoff?.handoffId ?? null,
           waiting_user_reason: waitingReason,
           chat_session_id: ctx.ids.sessionId,
@@ -1914,10 +2053,10 @@ export class BrowserToolExecutor {
           block_id: rawBlockId ?? null,
           tool_call_id: call.id ?? null,
         };
-        safeHook('tool_call error emit failed', () => {
-          hooks.emitToolCallError?.(formatted);
+        safeHook('tool_call end emit failed', () => {
+          hooks.emitToolCallEnd?.({ result: waitingOutput, durationMs });
         });
-        result = { ...base, output: waitingOutput, success: false, error: formatted, durationMs };
+        result = { ...base, output: waitingOutput, success: true, durationMs };
       } else {
         const durationMs = Math.trunc(performance.now() - started);
         safeHook('tool_call error emit failed', () => {
@@ -2411,16 +2550,42 @@ export class BrowserToolExecutor {
       folderId,
       mode: rawMode,
     });
+    const isUserTab = state.sharedTab?.kind === 'user_tab';
+    const safePdfUrl = (() => {
+      if (!saved.pdfUrl) return null;
+      if (!isUserTab) return saved.pdfUrl;
+      try {
+        const parsed = new URL(saved.pdfUrl);
+        return parsed.search === '' && parsed.hash === '' ? saved.pdfUrl : null;
+      } catch {
+        return null;
+      }
+    })();
+    const exposedSaveUrl = isUserTab ? (sanitizeSharedOrigin(saved.url) ?? exposedStateUrl(state)) : saved.url;
+    const safeBibtex = (() => {
+      if (!saved.bibtex) return null;
+      const scrubbed = isUserTab
+        ? saved.bibtex.replace(/(url\s*=\s*\{)(https?:\/\/[^}\s]+)(\})/gi, (_, pre: string, rawUrl: string, post: string) => {
+          const cleanOrigin = sanitizeSharedOrigin(rawUrl);
+          return `${pre}${cleanOrigin ?? exposedSaveUrl}${post}`;
+        })
+        : saved.bibtex;
+      return wrapUntrustedSnapshot(exposedSaveUrl, scrubbed, this.now());
+    })();
     return {
       ok: saved.ok,
       action: 'save_page',
       session_id: state.id,
-      url: state.sharedTab?.kind === 'user_tab' ? (sanitizeSharedOrigin(saved.url) ?? exposedStateUrl(state)) : saved.url,
+      url: exposedSaveUrl,
       title: boundSharedTitle(saved.title),
       vfs_path: saved.vfsPath ?? null,
       document_id: saved.documentId ?? null,
+      ...(saved.fileId ? { file_id: saved.fileId } : {}),
       trust_origin: saved.trustOrigin,
       indexed: saved.indexed,
+      ...(safePdfUrl !== null ? { pdf_url: safePdfUrl } : {}),
+      ...(saved.doi ? { doi: saved.doi } : {}),
+      ...(safeBibtex !== null ? { bibtex: safeBibtex } : {}),
       ...(saved.chars !== undefined ? { chars: saved.chars } : {}),
       ...(saved.error !== undefined && saved.error !== null ? { error: saved.error } : {}),
     };

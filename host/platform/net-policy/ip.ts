@@ -181,6 +181,7 @@ export function isInternalIp(value: IpAddress | string): boolean {
       && isNonGlobalIpv4(ipv4FromSegments(s6, s7))) // IPv4-compatible ::a.b.c.d
     || (s0 === 0x0064 && s1 === 0xff9b && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0
       && isNonGlobalIpv4(ipv4FromSegments(s6, s7))) // NAT64 64:ff9b::/96
+    || (s0 === 0x0064 && s1 === 0xff9b && s2 === 0x0001) // RFC 8215 local-use NAT64 64:ff9b:1::/48
     || (mappedIpv4(address) !== null && isNonGlobalIpv4(mappedIpv4(address)!)); // IPv4-mapped
 }
 
@@ -214,17 +215,35 @@ export function isIpv4MappedLoopbackIp(value: IpAddress | string): boolean {
   return mapped !== null && mapped.octets[0] === 127;
 }
 
+export function isCloudMetadataIp(value: IpAddress | string): boolean {
+  const address = typeof value === 'string' ? parseIp(stripBrackets(value.trim())) : value;
+  if (address === null) return false;
+  if (address.version === 4) {
+    const [a, b, c, d] = address.octets;
+    return (a === 169 && b === 254 && c === 169 && d === 254)
+      || (a === 100 && b === 100 && c === 100 && d === 200);
+  }
+  const [s0, s1, s2, s3, s4, s5, s6, s7] = address.segments;
+  if (s0 === 0xfd00 && s1 === 0x0ec2 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0x0254) {
+    return true;
+  }
+  const mapped = mappedIpv4(address);
+  return mapped !== null && isCloudMetadataIp(mapped);
+}
+
 /**
  * 本地/内网授权入口必须硬拒的主机字面量：
- * `0.0.0.0`（含 `0.0.0.0/8`）、`[::]`、`[::ffff:0.0.0.0]`、`[::ffff:127.0.0.1]`（所有 IPv4-mapped loopback）。
+ * `0.0.0.0`（含 `0.0.0.0/8`）、`[::]`、`[::ffff:0.0.0.0]`、`[::ffff:127.0.0.1]`（所有 IPv4-mapped loopback）及云元数据端点。
  */
 export function isForbiddenLocalGrantHost(host: string): boolean {
   const trimmed = host.trim();
   if (trimmed === '') return true;
   const unwrapped = stripBrackets(trimmed);
+  const lowered = unwrapped.replace(/\.+$/, '').toLowerCase();
+  if (lowered === 'metadata.google.internal' || lowered === 'metadata.goog') return true;
   const parsed = parseIp(unwrapped);
   if (parsed === null) return false;
-  return isUnspecifiedIp(parsed) || isIpv4MappedLoopbackIp(parsed);
+  return isUnspecifiedIp(parsed) || isIpv4MappedLoopbackIp(parsed) || isCloudMetadataIp(parsed);
 }
 
 /**

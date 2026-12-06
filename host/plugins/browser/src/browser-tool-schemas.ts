@@ -1,6 +1,6 @@
 /**
  * Single source of truth for the JSON schemas of all `builtin-browser_*` + `builtin-webpage_save`
- * worker tools.
+ * worker tools (21 tools, <= 2,500 tokens static schema budget).
  * 100% Web-API portable (no Node builtins or globals).
  */
 
@@ -15,15 +15,15 @@ export interface BrowserWorkerToolSchema {
 export function webpageSaveWorkerToolSchema(): BrowserWorkerToolSchema {
   return {
     name: 'builtin-webpage_save',
-    description: 'Save extracted webpage Markdown content into the VFS knowledge base for indexing.',
+    description: 'Save Markdown webpage into VFS.',
     inputSchema: {
       type: 'object',
       properties: {
-        url: { type: 'string', description: 'Source absolute HTTP/HTTPS URL (no embedded credentials).' },
-        title: { type: 'string', description: 'Webpage title; derived from URL when omitted.' },
-        content: { type: 'string', description: 'Complete Markdown body of the webpage.' },
-        content_type: { type: 'string', description: 'Optional content MIME type metadata.' },
-        folder_id: { type: 'string', description: 'Optional target VFS folder ID.' },
+        url: { type: 'string' },
+        title: { type: 'string' },
+        content: { type: 'string' },
+        content_type: { type: 'string' },
+        folder_id: { type: 'string' },
       },
       required: ['url', 'content'],
       additionalProperties: false,
@@ -34,14 +34,14 @@ export function webpageSaveWorkerToolSchema(): BrowserWorkerToolSchema {
 const SCHEMAS: readonly BrowserWorkerToolSchema[] = [
   {
     name: 'builtin-browser_open',
-    description: 'Open a URL in the built-in browser session and return an accessibility snapshot.',
+    description: 'Open URL in browser session and return snapshot.',
     inputSchema: {
       type: 'object',
       properties: {
-        url: { type: 'string', description: 'Target http/https URL to open.' },
-        new_context: { type: 'boolean', description: 'Close any existing session and start fresh.' },
-        headless: { type: 'boolean', description: 'Prefer headless execution mode when supported.' },
-        ephemeral: { type: 'boolean', description: 'Use an isolated ephemeral browser context.' },
+        url: { type: 'string' },
+        new_context: { type: 'boolean' },
+        headless: { type: 'boolean' },
+        ephemeral: { type: 'boolean' },
       },
       required: ['url'],
       additionalProperties: false,
@@ -49,47 +49,46 @@ const SCHEMAS: readonly BrowserWorkerToolSchema[] = [
   },
   {
     name: 'builtin-browser_navigate',
-    description: 'Navigate the active browser session (goto URL, back, forward, or reload) and return a snapshot.',
+    description: 'Navigate session (goto/back/forward/reload) and return snapshot.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['goto', 'back', 'forward', 'reload'], description: 'Navigation action (default goto).' },
-        url: { type: 'string', description: 'Target http/https URL when action is goto.' },
+        action: { type: 'string', enum: ['goto', 'back', 'forward', 'reload'] },
+        url: { type: 'string' },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'builtin-browser_snapshot',
-    description: 'Capture a compact accessibility/DOM snapshot of the current page with e-prefixed element refs.',
+    description: 'Capture accessibility/DOM snapshot with e-refs.',
     inputSchema: {
       type: 'object',
       properties: {
-        interactive_only: { type: 'boolean', description: 'Include primarily interactive controls and landmarks (default true).' },
-        max_chars: { type: 'integer', minimum: 500, maximum: 24000, description: 'Maximum characters to return.' },
-        start_index: { type: 'integer', minimum: 0, description: 'Character offset for paging long snapshots.' },
-        diff: { type: 'boolean', description: 'Return only line-level changes relative to the previous snapshot.' },
-        selector: { type: 'string', description: 'Optional CSS selector to scope the snapshot.' },
+        interactive_only: { type: 'boolean' },
+        max_chars: { type: 'integer', minimum: 500, maximum: 24000 },
+        start_index: { type: 'integer', minimum: 0 },
+        diff: { type: 'boolean' },
+        selector: { type: 'string' },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'builtin-browser_screenshot',
-    description: 'Capture a real visual screenshot of the active browser page and store it as a task artifact.',
+    description: 'Capture screenshot artifact (optional annotations or [x0,y0,x1,y1] region).',
     inputSchema: {
       type: 'object',
       properties: {
-        full_page: { type: 'boolean', description: 'Capture beyond the current viewport when supported.' },
-        annotate: { type: 'boolean', description: 'Overlay interactive element ref labels on the screenshot.' },
-        max_width: { type: 'integer', minimum: 200, maximum: 4096, description: 'Optional target maximum width in pixels.' },
-        quality: { type: 'integer', minimum: 10, maximum: 100, description: 'Optional image quality (uses JPEG when below 100).' },
+        full_page: { type: 'boolean' },
+        annotate: { type: 'boolean' },
+        max_width: { type: 'integer', minimum: 200, maximum: 4096 },
+        quality: { type: 'integer', minimum: 10, maximum: 100 },
         region: {
           type: 'array',
           items: { type: 'number' },
           minItems: 4,
           maxItems: 4,
-          description: 'Optional [x0, y0, x1, y1] viewport crop.',
         },
       },
       additionalProperties: false,
@@ -97,35 +96,35 @@ const SCHEMAS: readonly BrowserWorkerToolSchema[] = [
   },
   {
     name: 'builtin-browser_click',
-    description: 'Click an element by snapshot ref (e.g. e12) or viewport coordinates (x, y).',
+    description: 'Click element by ref or (x, y) coordinates.',
     inputSchema: {
       type: 'object',
       properties: {
-        ref: { type: 'string', description: 'Element ref from the latest snapshot (e.g. e12).' },
-        x: { type: 'number', description: 'Viewport X coordinate when clicking by coordinates.' },
-        y: { type: 'number', description: 'Viewport Y coordinate when clicking by coordinates.' },
-        element: { type: 'string', description: 'Human-readable description of the target element.' },
-        double_click: { type: 'boolean', description: 'Perform a double-click instead of a single click.' },
-        button: { type: 'string', enum: ['left', 'middle', 'right'], description: 'Mouse button to click (default left).' },
-        include_snapshot: { type: 'boolean', description: 'Include an updated page snapshot after clicking (default true).' },
-        diff_snapshot: { type: 'boolean', description: 'Use diff mode for the post-action snapshot.' },
+        ref: { type: 'string' },
+        x: { type: 'number' },
+        y: { type: 'number' },
+        element: { type: 'string' },
+        double_click: { type: 'boolean' },
+        button: { type: 'string', enum: ['left', 'middle', 'right'] },
+        include_snapshot: { type: 'boolean' },
+        diff_snapshot: { type: 'boolean' },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'builtin-browser_type',
-    description: 'Focus and type text into an input element by snapshot ref. Password/OTP fields are blocked.',
+    description: 'Type into input by ref (password/OTP triggers user handoff).',
     inputSchema: {
       type: 'object',
       properties: {
-        ref: { type: 'string', description: 'Element ref from the latest snapshot (e.g. e5).' },
-        element: { type: 'string', description: 'Human-readable description of the input element.' },
-        text: { type: 'string', description: 'Text to type into the element.' },
-        clear: { type: 'boolean', description: 'Clear existing text before typing.' },
-        submit: { type: 'boolean', description: 'Press Enter after typing to submit.' },
-        include_snapshot: { type: 'boolean', description: 'Include an updated page snapshot after typing (default true).' },
-        diff_snapshot: { type: 'boolean', description: 'Use diff mode for the post-action snapshot.' },
+        ref: { type: 'string' },
+        element: { type: 'string' },
+        text: { type: 'string' },
+        clear: { type: 'boolean' },
+        submit: { type: 'boolean' },
+        include_snapshot: { type: 'boolean' },
+        diff_snapshot: { type: 'boolean' },
       },
       required: ['ref', 'text'],
       additionalProperties: false,
@@ -133,32 +132,31 @@ const SCHEMAS: readonly BrowserWorkerToolSchema[] = [
   },
   {
     name: 'builtin-browser_hover',
-    description: 'Move the pointer over an element by snapshot ref or viewport coordinates (x, y).',
+    description: 'Hover pointer over ref or (x, y) coordinates.',
     inputSchema: {
       type: 'object',
       properties: {
-        ref: { type: 'string', description: 'Element ref from the latest snapshot.' },
-        x: { type: 'number', description: 'Viewport X coordinate.' },
-        y: { type: 'number', description: 'Viewport Y coordinate.' },
-        element: { type: 'string', description: 'Human-readable description of the target element.' },
-        include_snapshot: { type: 'boolean', description: 'Include an updated page snapshot after hovering.' },
+        ref: { type: 'string' },
+        x: { type: 'number' },
+        y: { type: 'number' },
+        element: { type: 'string' },
+        include_snapshot: { type: 'boolean' },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'builtin-browser_press_key',
-    description: 'Send a keyboard key press (e.g. Enter, Escape, Tab, ArrowDown) with optional modifier keys.',
+    description: 'Press keyboard key (e.g. Enter, Escape, Tab) with optional modifiers.',
     inputSchema: {
       type: 'object',
       properties: {
-        key: { type: 'string', description: 'Key name to press (e.g. Enter, Escape, Tab, ArrowDown, a).' },
+        key: { type: 'string' },
         modifiers: {
           type: 'array',
           items: { type: 'string', enum: ['Alt', 'Control', 'Meta', 'Shift'] },
-          description: 'Optional modifier keys held during the key press.',
         },
-        include_snapshot: { type: 'boolean', description: 'Include an updated page snapshot after pressing the key.' },
+        include_snapshot: { type: 'boolean' },
       },
       required: ['key'],
       additionalProperties: false,
@@ -166,19 +164,19 @@ const SCHEMAS: readonly BrowserWorkerToolSchema[] = [
   },
   {
     name: 'builtin-browser_select_option',
-    description: 'Select one or more options in a <select> dropdown element by snapshot ref.',
+    description: 'Select option values/labels in a <select> element by ref.',
     inputSchema: {
       type: 'object',
       properties: {
-        ref: { type: 'string', description: 'Element ref of the select element.' },
+        ref: { type: 'string' },
         values: {
           type: 'array',
           items: { type: 'string' },
           minItems: 1,
-          description: 'Option values or labels to select.',
         },
-        element: { type: 'string', description: 'Human-readable description of the select element.' },
-        include_snapshot: { type: 'boolean', description: 'Include an updated page snapshot after selection.' },
+        element: { type: 'string' },
+        include_snapshot: { type: 'boolean' },
+        diff_snapshot: { type: 'boolean' },
       },
       required: ['ref', 'values'],
       additionalProperties: false,
@@ -186,47 +184,45 @@ const SCHEMAS: readonly BrowserWorkerToolSchema[] = [
   },
   {
     name: 'builtin-browser_wait_for',
-    description: 'Wait until specified text appears, a CSS selector matches, or a page load state is reached.',
+    description: 'Wait for visible text, CSS selector, or load_state.',
     inputSchema: {
       type: 'object',
       properties: {
-        text: { type: 'string', description: 'Substring to wait for in visible page text.' },
-        selector: { type: 'string', description: 'CSS selector to wait for in the DOM.' },
+        text: { type: 'string' },
+        selector: { type: 'string' },
         load_state: {
           type: 'string',
           enum: ['load', 'domcontentloaded', 'networkidle', 'stable'],
-          description: 'Page lifecycle or stability state to wait for.',
         },
-        timeout_ms: { type: 'integer', minimum: 100, maximum: 30000, description: 'Maximum time to wait in milliseconds.' },
-        include_snapshot: { type: 'boolean', description: 'Include an updated page snapshot once condition is met.' },
+        timeout_ms: { type: 'integer', minimum: 100, maximum: 30000 },
+        include_snapshot: { type: 'boolean' },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'builtin-browser_extract_content',
-    description: 'Extract the main readable or structured content of the current page.',
+    description: 'Extract clean Markdown/LaTeX/metadata content from active page.',
     inputSchema: {
       type: 'object',
       properties: {
         mode: {
           type: 'string',
           enum: ['article', 'table', 'list', 'formula', 'metadata'],
-          description: 'Structured extraction mode (default article).',
         },
-        max_chars: { type: 'integer', minimum: 500, maximum: 24000, description: 'Maximum characters to return.' },
-        start_index: { type: 'integer', minimum: 0, description: 'Character offset for paging long extracts.' },
+        max_chars: { type: 'integer', minimum: 500, maximum: 24000 },
+        start_index: { type: 'integer', minimum: 0 },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'builtin-browser_file_upload',
-    description: 'Attach authorized workspace or artifact files to a file input element by snapshot ref.',
+    description: 'Attach authorized runtime-root files to file input by ref.',
     inputSchema: {
       type: 'object',
       properties: {
-        ref: { type: 'string', description: 'Element ref of the file input.' },
+        ref: { type: 'string' },
         files: {
           type: 'array',
           minItems: 1,
@@ -234,15 +230,14 @@ const SCHEMAS: readonly BrowserWorkerToolSchema[] = [
           items: {
             type: 'object',
             properties: {
-              root_id: { type: 'string', description: 'Runtime root identifier (workspace, authorized root, or artifacts).' },
-              relative_path: { type: 'string', description: 'Relative path inside the runtime root.' },
+              root_id: { type: 'string' },
+              relative_path: { type: 'string' },
             },
             required: ['root_id', 'relative_path'],
           },
-          description: 'Authorized files to attach.',
         },
-        element: { type: 'string', description: 'Human-readable description of the file input.' },
-        include_snapshot: { type: 'boolean', description: 'Include an updated page snapshot after attaching files.' },
+        element: { type: 'string' },
+        include_snapshot: { type: 'boolean' },
       },
       required: ['ref', 'files'],
       additionalProperties: false,
@@ -250,47 +245,37 @@ const SCHEMAS: readonly BrowserWorkerToolSchema[] = [
   },
   {
     name: 'builtin-browser_downloads',
-    description: 'List downloads triggered in the active browser session, optionally waiting for pending ones to finish.',
+    description: 'List session downloads and optionally wait for completion.',
     inputSchema: {
       type: 'object',
       properties: {
-        wait_for_terminal: { type: 'boolean', description: 'Wait until in-progress downloads reach a terminal state (default true).' },
-        timeout_ms: { type: 'integer', minimum: 0, maximum: 30000, description: 'Maximum wait time in milliseconds.' },
+        wait_for_terminal: { type: 'boolean' },
+        timeout_ms: { type: 'integer', minimum: 0, maximum: 30000 },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'builtin-browser_scroll',
-    description: 'Scroll the page or a specific referenced element in a direction.',
+    description: 'Scroll page or ref element.',
     inputSchema: {
       type: 'object',
       properties: {
         direction: {
           type: 'string',
           enum: ['up', 'down', 'left', 'right', 'top', 'bottom'],
-          description: 'Scroll direction (default down).',
         },
-        amount: { type: 'number', description: 'Scroll amount in pixels or step units.' },
-        ref: { type: 'string', description: 'Optional element ref to scroll into view or scroll within.' },
-        include_snapshot: { type: 'boolean', description: 'Include an updated page snapshot after scrolling (default true).' },
-        diff_snapshot: { type: 'boolean', description: 'Use diff mode for the post-action snapshot.' },
+        amount: { type: 'number' },
+        ref: { type: 'string' },
+        include_snapshot: { type: 'boolean' },
+        diff_snapshot: { type: 'boolean' },
       },
       additionalProperties: false,
     },
   },
   {
-    name: 'builtin-browser_back',
-    description: 'Navigate back one entry in the browser session history.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-      additionalProperties: false,
-    },
-  },
-  {
     name: 'builtin-browser_close',
-    description: 'Close the active browser session and release its surface.',
+    description: 'Close active browser session.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -299,13 +284,13 @@ const SCHEMAS: readonly BrowserWorkerToolSchema[] = [
   },
   {
     name: 'builtin-browser_tabs',
-    description: 'List, open, switch, or close tabs in the active browser session.',
+    description: 'List, open, switch, or close browser tabs.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'new', 'switch', 'close'], description: 'Tab management operation.' },
-        url: { type: 'string', description: 'Target URL when action is new.' },
-        tab_id: { type: 'string', description: 'Target tab identifier when action is switch or close.' },
+        action: { type: 'string', enum: ['list', 'new', 'switch', 'close'] },
+        url: { type: 'string' },
+        tab_id: { type: 'string' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -313,14 +298,14 @@ const SCHEMAS: readonly BrowserWorkerToolSchema[] = [
   },
   {
     name: 'builtin-browser_observe',
-    description: 'Read recent browser console messages and/or network request logs for diagnostics.',
+    description: 'Read console and/or network logs.',
     inputSchema: {
       type: 'object',
       properties: {
-        kind: { type: 'string', enum: ['console', 'network', 'both'], description: 'Log stream to inspect.' },
-        level: { type: 'string', description: 'Optional console log level filter (e.g. error, warn, log).' },
-        status_min: { type: 'integer', minimum: 100, maximum: 599, description: 'Optional minimum HTTP status code filter for network logs.' },
-        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum number of entries to return.' },
+        kind: { type: 'string', enum: ['console', 'network', 'both'] },
+        level: { type: 'string' },
+        status_min: { type: 'integer', minimum: 100, maximum: 599 },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
       },
       required: ['kind'],
       additionalProperties: false,
@@ -328,7 +313,7 @@ const SCHEMAS: readonly BrowserWorkerToolSchema[] = [
   },
   {
     name: 'builtin-browser_batch',
-    description: 'Run up to 5 sequential actions with semantic checks and auto-halt.',
+    description: 'Run <=5 sequential actions with semantic checks and auto-halt.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -372,26 +357,26 @@ const SCHEMAS: readonly BrowserWorkerToolSchema[] = [
   },
   {
     name: 'builtin-browser_save_page',
-    description: 'Save the active webpage directly into the VFS knowledge base and queue indexing.',
+    description: 'Save active page directly to VFS knowledge base (zero copy).',
     inputSchema: {
       type: 'object',
       properties: {
-        title: { type: 'string', description: 'Optional custom document title.' },
-        folder_id: { type: 'string', description: 'Optional target VFS folder ID.' },
-        mode: { type: 'string', enum: ['article', 'full'], description: 'Extraction scope (default article).' },
+        title: { type: 'string' },
+        folder_id: { type: 'string' },
+        mode: { type: 'string', enum: ['article', 'full'] },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'builtin-browser_import_download',
-    description: 'Import a verified browser download into the VFS knowledge base.',
+    description: 'Import verified browser download into VFS knowledge base.',
     inputSchema: {
       type: 'object',
       properties: {
-        download_id: { type: 'string', description: 'Download ID from browser_downloads (default latest).' },
-        folder_id: { type: 'string', description: 'Optional target VFS folder ID.' },
-        title: { type: 'string', description: 'Optional custom VFS file title.' },
+        download_id: { type: 'string' },
+        folder_id: { type: 'string' },
+        title: { type: 'string' },
       },
       additionalProperties: false,
     },

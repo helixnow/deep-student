@@ -15,9 +15,9 @@ import type { VfsDatabase } from '../vfs/api.ts';
 import type { PdfProcessingService, UnitBuilderService, VfsIndexService } from '../vfs-index/api.ts';
 import type { VfsReposService } from '../vfs-repos/api.ts';
 import type {
-  BrowserCaptureRegionRect, BrowserCaptureRegionResult,
+  BrowserCaptureRegionRect, BrowserCaptureRegionResult, BrowserCaptureVideoMomentResult,
   BrowserGrantLocalAccessResult, BrowserHandleDialogResult,
-  BrowserImportDownloadToVfsResult, BrowserSavePageToVfsResult,
+  BrowserImportDownloadToVfsResult, BrowserSavePageToVfsResult, BrowserVideoControlResult,
 } from '../../../contracts/ipc/generated/L19-mcp-browser.ts';
 import { browserToolPolicy, indexWebpageToolPolicy } from './api.ts';
 import { BrowserToolExecutor } from './src/browser-tool-executor.ts';
@@ -69,6 +69,7 @@ export default definePlugin({
       'browser_close_tab', 'browser_extract_content', 'browser_remote_input', 'browser_get_host_facts',
       'browser_save_page_to_vfs', 'browser_import_download_to_vfs', 'browser_handle_dialog',
       'browser_grant_local_access', 'browser_capture_region',
+      'browser_video_control', 'browser_capture_video_moment',
       'browser_screencast_ack', 'browser_reconnect_remote'],
   },
   inject: ['settings', 'storage', 'log', 'featureFlags'],
@@ -237,33 +238,75 @@ export default definePlugin({
                       }
                     }
                   }
+                  const hasMetaTag = (...names: string[]): boolean => {
+                    const lower = new Set(names.map(item => item.toLowerCase()));
+                    return metaTags.some(tag => lower.has((tag.name ?? tag.property ?? '').trim().toLowerCase()));
+                  };
                   const metaObj = m.metadata !== null && typeof m.metadata === 'object' && !Array.isArray(m.metadata)
                     ? m.metadata as Record<string, JsonValue>
                     : m;
-                  if (typeof metaObj.title === 'string' && metaObj.title.trim() !== '') {
+                  if (
+                    !hasMetaTag('citation_title', 'dc.title', 'dcterms.title')
+                    && typeof metaObj.title === 'string'
+                    && metaObj.title.trim() !== ''
+                  ) {
                     metaTags.push({ name: 'citation_title', content: metaObj.title.trim() });
                   }
-                  if (Array.isArray(metaObj.authors)) {
-                    for (const author of metaObj.authors) {
-                      if (typeof author === 'string' && author.trim() !== '') {
-                        metaTags.push({ name: 'citation_author', content: author.trim() });
+                  if (!hasMetaTag('citation_author', 'dc.creator', 'dcterms.creator')) {
+                    if (Array.isArray(metaObj.authors)) {
+                      for (const author of metaObj.authors) {
+                        if (typeof author === 'string' && author.trim() !== '') {
+                          metaTags.push({ name: 'citation_author', content: author.trim() });
+                        }
                       }
-                    }
-                  } else if (typeof metaObj.authors === 'string' && metaObj.authors.trim() !== '') {
-                    for (const author of metaObj.authors.split(/[,;]/)) {
-                      if (author.trim() !== '') {
-                        metaTags.push({ name: 'citation_author', content: author.trim() });
+                    } else if (typeof metaObj.authors === 'string' && metaObj.authors.trim() !== '') {
+                      for (const author of metaObj.authors.split(/[,;]/)) {
+                        if (author.trim() !== '') {
+                          metaTags.push({ name: 'citation_author', content: author.trim() });
+                        }
                       }
                     }
                   }
-                  if (typeof metaObj.doi === 'string' && metaObj.doi.trim() !== '') {
+                  if (
+                    !hasMetaTag('citation_doi')
+                    && typeof metaObj.doi === 'string'
+                    && metaObj.doi.trim() !== ''
+                  ) {
                     metaTags.push({ name: 'citation_doi', content: metaObj.doi.trim() });
                   }
-                  if (typeof metaObj.year === 'string' && metaObj.year.trim() !== '') {
+                  if (
+                    !hasMetaTag('citation_publication_date', 'citation_date', 'citation_year', 'dc.date', 'dcterms.issued')
+                    && typeof metaObj.year === 'string'
+                    && metaObj.year.trim() !== ''
+                  ) {
                     metaTags.push({ name: 'citation_publication_date', content: metaObj.year.trim() });
                   }
-                  if (typeof metaObj.venue === 'string' && metaObj.venue.trim() !== '') {
-                    metaTags.push({ name: 'citation_journal_title', content: metaObj.venue.trim() });
+                  if (
+                    !hasMetaTag('citation_pdf_url', 'eprints.document_url', 'bepress_citation_pdf_url')
+                    && typeof metaObj.pdfUrl === 'string'
+                    && metaObj.pdfUrl.trim() !== ''
+                  ) {
+                    metaTags.push({ name: 'citation_pdf_url', content: metaObj.pdfUrl.trim() });
+                  }
+                  if (
+                    !hasMetaTag(
+                      'citation_journal_title',
+                      'citation_conference_title',
+                      'citation_inbook_title',
+                      'citation_book_title',
+                      'dc.source',
+                      'dcterms.ispartof',
+                    )
+                    && typeof metaObj.venue === 'string'
+                    && metaObj.venue.trim() !== ''
+                  ) {
+                    const venueTrimmed = metaObj.venue.trim();
+                    const isConference = metaObj.entryType === 'inproceedings'
+                      || /\b(?:proc\.|proceedings|conference|workshop|symposium|neurips|nips|icml|iclr|cvpr|iccv|eccv|acl|emnlp|naacl|aaai|ijcai|kdd|sigmod|vldb|osdi|sosp|chi|usenix)\b/i.test(venueTrimmed);
+                    metaTags.push({
+                      name: isConference ? 'citation_conference_title' : 'citation_journal_title',
+                      content: venueTrimmed,
+                    });
                   }
                 }
               } catch (metaError) {
@@ -301,10 +344,22 @@ export default definePlugin({
           ok: true,
           vfsPath: saved.path,
           documentId: saved.resourceId,
-          url: state?.url ?? '',
-          title: request.title ?? state?.title ?? saved.path,
+          fileId: saved.fileId,
+          url: saved.academicMetadata?.url ?? state?.url ?? '',
+          title: request.title ?? saved.academicMetadata?.title ?? state?.title ?? saved.path,
           trustOrigin: saved.trustOrigin,
           indexed: saved.indexed,
+          disposition: saved.disposition,
+          pdfUrl: saved.academicMetadata?.pdfUrl ?? null,
+          bibtex: saved.academicMetadata?.bibtex ?? null,
+          doi: saved.academicMetadata?.doi ?? null,
+          academicMetadata: saved.academicMetadata
+            ? {
+              ...saved.academicMetadata,
+              authors: [...saved.academicMetadata.authors],
+              sources: [...saved.academicMetadata.sources],
+            }
+            : null,
         };
       },
       importDownloadToVfs: async (request) => {
@@ -334,7 +389,9 @@ export default definePlugin({
             downloadId,
             folderId: request.folderId ?? null,
             browserSessionId: request.sessionId,
-            chatSessionId: request.chatSessionId,
+            ...(request.trustedUiImport
+              ? {}
+              : { chatSessionId: request.chatSessionId ?? '' }),
             title: request.title ?? null,
           },
         );
@@ -526,10 +583,14 @@ export default definePlugin({
         } catch (error) { return browserFail(error); }
       });
     ctx.commands.register('browser_get_surface_host_mode', () => browserService.getSurfaceHostMode());
+    const isUntrustedBrowserContentLabel = (label?: string | null): boolean =>
+      label === BROWSER_CONTENT_LABEL
+      || (typeof label === 'string' && label.startsWith(`${BROWSER_CONTENT_LABEL}-`));
+
     ctx.commands.register<{ sessionId: string; nonce: string; kind: string }>(
       'browser_content_user_input', (args, call) => {
         try {
-          if (call.source.webview !== BROWSER_CONTENT_LABEL) {
+          if (!isUntrustedBrowserContentLabel(call.source.webview)) {
             throw new CommandError('FORBIDDEN: trusted browser input requires browser-content Webview');
           }
           browserService.contentUserInput(args.sessionId, args.nonce, args.kind);
@@ -541,8 +602,8 @@ export default definePlugin({
       call?: { source?: { window?: string; webview?: string | null } },
     ): void => {
       if (
-        call?.source?.webview === BROWSER_CONTENT_LABEL
-        || call?.source?.window === BROWSER_CONTENT_LABEL
+        isUntrustedBrowserContentLabel(call?.source?.webview)
+        || isUntrustedBrowserContentLabel(call?.source?.window)
       ) {
         throw new CommandError(`FORBIDDEN: ${command} is restricted to trusted application UI`);
       }
@@ -561,6 +622,7 @@ export default definePlugin({
       sessionId?: string | null;
       chatSessionId: string;
       tabId?: string | null;
+      tabIds?: string[] | null;
       revoke?: boolean | null;
     }>('browser_share_tab', async (args, call) => {
       try {
@@ -569,6 +631,7 @@ export default definePlugin({
           sessionId: args.sessionId ?? null,
           chatSessionId: args.chatSessionId,
           tabId: args.tabId ?? null,
+          tabIds: args.tabIds ?? null,
           revoke: args.revoke ?? false,
         });
         return stateResult(
@@ -708,8 +771,16 @@ export default definePlugin({
           return {
             ok: true,
             ...(saved.documentId ? { resourceId: saved.documentId } : {}),
+            ...(saved.fileId ? { fileId: saved.fileId } : {}),
             ...(saved.vfsPath ? { path: saved.vfsPath } : {}),
             ...(saved.title ? { title: saved.title } : {}),
+            ...(saved.url ? { url: saved.url } : {}),
+            ...(saved.disposition ? { disposition: saved.disposition } : {}),
+            indexed: saved.indexed,
+            ...(saved.pdfUrl !== undefined ? { pdfUrl: saved.pdfUrl } : {}),
+            ...(saved.bibtex !== undefined ? { bibtex: saved.bibtex } : {}),
+            ...(saved.doi !== undefined ? { doi: saved.doi } : {}),
+            ...(saved.academicMetadata !== undefined ? { academicMetadata: saved.academicMetadata } : {}),
           };
         } catch (error) { return browserFail(error); }
       });
@@ -724,9 +795,10 @@ export default definePlugin({
           }
           const imported = await browserService.importDownloadToVfs({
             sessionId: active.id,
-            chatSessionId: active.chatSessionId ?? active.sharedTab?.chatSessionId ?? '',
+            chatSessionId: active.chatSessionId ?? active.sharedTab?.chatSessionId ?? null,
             downloadId: args.downloadId,
             folderId: args.folderId ?? null,
+            trustedUiImport: true,
           });
           if (!imported.ok) {
             return { ok: false, error: imported.error ?? 'import download failed' };
@@ -769,18 +841,59 @@ export default definePlugin({
           return await browserService.captureRegion(args?.sessionId ?? null, args?.rect ?? null);
         } catch (error) { return browserFail(error); }
       });
-    ctx.commands.register<{ sessionId?: string | null; frameSeq?: number | null }>(
-      'browser_screencast_ack', async args => {
+    ctx.commands.register<{
+      sessionId?: string | null;
+      action: 'inspect' | 'seek' | 'set_rate' | 'toggle_play' | 'play' | 'pause';
+      timeSec?: number | null;
+      playbackRate?: number | null;
+    }>(
+      'browser_video_control', async (args, call): Promise<BrowserVideoControlResult> => {
         try {
+          assertTrustedAppUiCaller('browser_video_control', call);
+          return await browserService.videoControl(args?.sessionId ?? null, {
+            action: args.action,
+            timeSec: args.timeSec ?? null,
+            playbackRate: args.playbackRate ?? null,
+          });
+        } catch (error) { return browserFail(error); }
+      });
+    ctx.commands.register<{
+      sessionId?: string | null;
+      quality?: number | null;
+      maxWidth?: number | null;
+      hideOverlayChrome?: boolean | null;
+    }>(
+      'browser_capture_video_moment', async (args, call): Promise<BrowserCaptureVideoMomentResult> => {
+        try {
+          assertTrustedAppUiCaller('browser_capture_video_moment', call);
+          return await browserService.captureVideoMoment(args?.sessionId ?? null, {
+            quality: args?.quality ?? null,
+            maxWidth: args?.maxWidth ?? null,
+            hideOverlayChrome: args?.hideOverlayChrome ?? null,
+          });
+        } catch (error) { return browserFail(error); }
+      });
+    ctx.commands.register<{
+      sessionId?: string | null;
+      frameSeq?: number | null;
+      timestamp?: number | null;
+      frameSessionId?: number | null;
+    }>(
+      'browser_screencast_ack', async (args, call) => {
+        try {
+          assertTrustedAppUiCaller('browser_screencast_ack', call);
           return await browserService.screencastAck({
             sessionId: args?.sessionId ?? null,
             frameSeq: args?.frameSeq ?? null,
+            timestamp: args?.timestamp ?? null,
+            frameSessionId: args?.frameSessionId ?? null,
           });
         } catch (error) { return browserFail(error); }
       });
     ctx.commands.register<{ sessionId?: string | null }>(
-      'browser_reconnect_remote', async args => {
+      'browser_reconnect_remote', async (args, call) => {
         try {
+          assertTrustedAppUiCaller('browser_reconnect_remote', call);
           const state = await browserService.reconnectRemote(args?.sessionId ?? null);
           return stateResult(
             state, browserService.getHistoryEntries(state.id), platform, browserService.agentAutomationSupported(),
@@ -851,7 +964,8 @@ export default definePlugin({
     });
 
     ctx.commands.register<{ url: string; method?: string | null; timeoutMs?: number | null }>(
-      'network_probe', async ({ url, method, timeoutMs }) => {
+      'network_probe', async ({ url, method, timeoutMs }, call) => {
+        assertTrustedAppUiCaller('network_probe', call);
         if (!url.startsWith('http://') && !url.startsWith('https://')) {
           throw new CommandError(`仅支持 http/https URL: ${url}`);
         }

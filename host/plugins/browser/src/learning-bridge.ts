@@ -18,9 +18,11 @@ import {
   deriveWebpageTitle, formatWebpageFileName, yamlScalar,
 } from './index-webpage.ts';
 import { validateWebUrlForSave } from './index-webpage-executor.ts';
+import { isBlockedForAgent, isLoopbackHost } from './policy.ts';
 
 export const TRUST_ORIGIN_WEB_UNTRUSTED = 'web_untrusted' as const;
 export const MAX_ACADEMIC_FIELD_CHARS = 200;
+const MAX_ACADEMIC_PDF_URL_CHARS = 512;
 const MAX_ACADEMIC_AUTHORS = 20;
 const MAX_SAVE_PAGE_BYTES = 4 * 1024 * 1024;
 
@@ -36,6 +38,7 @@ export interface AcademicMetadataSourceInput {
   readonly jsonLd?: readonly unknown[] | null;
   readonly coins?: readonly string[] | null;
   readonly url?: string | null;
+  readonly fallbackTitle?: string | null;
 }
 
 export type AcademicMetadataSourceKind =
@@ -43,7 +46,8 @@ export type AcademicMetadataSourceKind =
   | 'dublin_core'
   | 'json_ld'
   | 'coins'
-  | 'doi';
+  | 'doi'
+  | 'canonical_url';
 
 export interface StandardAcademicMetadata {
   readonly title: string | null;
@@ -281,6 +285,223 @@ function extractCoinsFromHtml(html: string): string[] {
   return results;
 }
 
+function extractAlternatePdfLinksFromHtml(html: string): string[] {
+  const links: string[] = [];
+  const linkRegex = /<link\b([^>]*)\/?>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = linkRegex.exec(html)) !== null) {
+    const attrs = parseTagAttributes(match[1]!);
+    const relTokens = (attrs.rel ?? '').toLowerCase().split(/\s+/);
+    const typeVal = (attrs.type ?? '').toLowerCase().trim();
+    const href = (attrs.href ?? '').trim();
+    if (href !== '' && relTokens.includes('alternate') && typeVal === 'application/pdf') {
+      links.push(href);
+    }
+  }
+  return links;
+}
+
+function sanitizeAcademicPdfUrl(raw: string | null | undefined, baseUrl?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = stripControlChars(decodeHtmlEntities(raw)).trim();
+  if (cleaned === '' || cleaned.length > MAX_ACADEMIC_PDF_URL_CHARS) return null;
+  let parsed: URL;
+  try {
+    parsed = baseUrl && baseUrl.trim() !== '' ? new URL(cleaned, baseUrl) : new URL(cleaned);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username !== '' || parsed.password !== '') return null;
+  const normalized = parsed.toString();
+  if (isLoopbackHost(parsed.hostname) || isBlockedForAgent(normalized)) return null;
+  return normalized.length <= MAX_ACADEMIC_PDF_URL_CHARS ? normalized : null;
+}
+
+function deriveCanonicalRepositoryPdf(rawPageUrl: string | null | undefined): {
+  pdfUrl: string;
+  doi?: string | null;
+} | null {
+  if (typeof rawPageUrl !== 'string' || rawPageUrl.trim() === '') return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawPageUrl.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname;
+
+  // 1. arXiv: /abs/<id> or /html/<id> -> https://arxiv.org/pdf/<id>.pdf
+  if (host === 'arxiv.org' || host === 'www.arxiv.org' || host === 'export.arxiv.org') {
+    const arxivMatch = /^\/(?:abs|html)\/((?:[a-z-]+\/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?)(?:\.html|\/)?$/i.exec(pathname);
+    if (arxivMatch !== null) {
+      const paperId = arxivMatch[1]!;
+      const baseId = paperId.replace(/v\d+$/i, '');
+      const inferredDoi = /^\d{4}\.\d{4,5}$/.test(baseId) ? `10.48550/arXiv.${baseId}` : null;
+      return {
+        pdfUrl: `https://arxiv.org/pdf/${paperId}.pdf`,
+        doi: inferredDoi,
+      };
+    }
+  }
+
+  // 2. ACL Anthology: https://aclanthology.org/<paperId>/ -> https://aclanthology.org/<paperId>.pdf
+  if (host === 'aclanthology.org' || host === 'www.aclanthology.org') {
+    const aclMatch = /^\/((?:\d{4}\.[a-z0-9-]+(?:\.[a-z0-9-]+)+|[A-Z]\d{2}-\d{3,4}))\/?$/i.exec(pathname);
+    if (aclMatch !== null && !aclMatch[1]!.toLowerCase().endsWith('.pdf')) {
+      return {
+        pdfUrl: `https://aclanthology.org/${aclMatch[1]!}.pdf`,
+      };
+    }
+  }
+
+  // 3. OpenReview: https://openreview.net/forum?id=<id> -> https://openreview.net/pdf?id=<id>
+  if (host === 'openreview.net' || host === 'www.openreview.net') {
+    const id = parsed.searchParams.get('id')?.trim() ?? '';
+    if (pathname === '/forum' && id !== '' && /^[A-Za-z0-9_-]+$/.test(id)) {
+      return {
+        pdfUrl: `https://openreview.net/pdf?id=${encodeURIComponent(id)}`,
+      };
+    }
+  }
+
+  // 4. bioRxiv / medRxiv: /content/10.1101/... -> .full.pdf
+  if (
+    host === 'biorxiv.org'
+    || host === 'www.biorxiv.org'
+    || host === 'medrxiv.org'
+    || host === 'www.medrxiv.org'
+  ) {
+    const canonicalHost = host.includes('medrxiv') ? 'www.medrxiv.org' : 'www.biorxiv.org';
+    const rxivMatch = /^\/content\/(10\.\d{4,9}\/[^/?#]+?)(?:\.(?:abstract|full(?:\.pdf)?|article-info|article-metrics))?\/?$/i.exec(pathname);
+    if (rxivMatch !== null) {
+      const doiPath = rxivMatch[1]!;
+      const baseDoi = doiPath.replace(/v\d+$/i, '');
+      return {
+        pdfUrl: `https://${canonicalHost}/content/${doiPath}.full.pdf`,
+        doi: normalizeDoi(baseDoi),
+      };
+    }
+  }
+
+  // 5. PubMed Central (PMC): /articles/PMC<digits>/ -> https://pmc.ncbi.nlm.nih.gov/articles/PMC<digits>/pdf/
+  if (host === 'pmc.ncbi.nlm.nih.gov' || (host === 'www.ncbi.nlm.nih.gov' && pathname.startsWith('/pmc/'))) {
+    const pmcMatch = /\/articles\/(PMC\d+)(?:\/|$)/i.exec(pathname);
+    if (pmcMatch !== null) {
+      const pmcId = pmcMatch[1]!.toUpperCase();
+      return {
+        pdfUrl: `https://pmc.ncbi.nlm.nih.gov/articles/${pmcId}/pdf/`,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Zero-maintenance two-tier academic PDF URL resolver (R3-1 O1):
+ * - Tier 1: Open meta/link/JSON-LD declarations (`citation_pdf_url`, `eprints.document_url`,
+ *   `bepress_citation_pdf_url`, `<link rel="alternate" type="application/pdf">`, JSON-LD `encoding`).
+ * - Tier 2: Deterministic canonical repository URL rules (arXiv, ACL Anthology, OpenReview,
+ *   bioRxiv/medRxiv, PubMed Central).
+ */
+export function resolveAssociatedAcademicPdfUrl(input: {
+  readonly pageUrl?: string | null;
+  readonly metaTags?: readonly MetaTagInput[] | null;
+  readonly html?: string | null;
+  readonly jsonLd?: readonly unknown[] | null;
+}): { pdfUrl: string | null; source: 'tier1' | 'tier2' | null; inferredDoi: string | null } {
+  const baseUrl = typeof input.pageUrl === 'string' && input.pageUrl.trim() !== '' ? input.pageUrl.trim() : null;
+  const html = typeof input.html === 'string' ? input.html : '';
+  const metaTags: MetaTagInput[] = [
+    ...(input.metaTags ?? []),
+    ...(html !== '' ? extractMetaTagsFromHtml(html) : []),
+  ];
+
+  // Tier 1a: <meta name="citation_pdf_url" | "eprints.document_url" | "bepress_citation_pdf_url">
+  for (const tag of metaTags) {
+    const name = (tag.name ?? tag.property ?? '').trim().toLowerCase();
+    if (
+      name === 'citation_pdf_url'
+      || name === 'eprints.document_url'
+      || name === 'bepress_citation_pdf_url'
+    ) {
+      const resolved = sanitizeAcademicPdfUrl(tag.content, baseUrl);
+      if (resolved !== null) {
+        return { pdfUrl: resolved, source: 'tier1', inferredDoi: null };
+      }
+    }
+  }
+
+  // Tier 1b: <link rel="alternate" type="application/pdf" href="...">
+  if (html !== '') {
+    for (const href of extractAlternatePdfLinksFromHtml(html)) {
+      const resolved = sanitizeAcademicPdfUrl(href, baseUrl);
+      if (resolved !== null) {
+        return { pdfUrl: resolved, source: 'tier1', inferredDoi: null };
+      }
+    }
+  }
+
+  // Tier 1c: Schema.org JSON-LD encoding / associatedMedia / distribution
+  const jsonLdBlocks: unknown[] = [
+    ...(input.jsonLd ?? []),
+    ...(html !== '' ? extractJsonLdFromHtml(html) : []),
+  ];
+  let jsonLdPdf: string | null = null;
+  const scanJsonLdMedia = (node: unknown): void => {
+    if (jsonLdPdf !== null || node === null || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) scanJsonLdMedia(item);
+      return;
+    }
+    const obj = node as Record<string, unknown>;
+    if (Array.isArray(obj['@graph'])) {
+      for (const child of obj['@graph']) scanJsonLdMedia(child);
+    }
+    for (const key of ['encoding', 'associatedMedia', 'distribution']) {
+      const mediaRaw = obj[key];
+      const list = Array.isArray(mediaRaw) ? mediaRaw : mediaRaw !== undefined ? [mediaRaw] : [];
+      for (const entry of list) {
+        if (entry === null || typeof entry !== 'object') continue;
+        const m = entry as Record<string, unknown>;
+        const fmt = String(m.encodingFormat ?? m.fileFormat ?? '').toLowerCase();
+        const candidateUrl = typeof m.contentUrl === 'string'
+          ? m.contentUrl
+          : (typeof m.url === 'string' ? m.url : null);
+        if (candidateUrl !== null && (fmt === 'application/pdf' || /\.pdf(?:$|[?#])/i.test(candidateUrl))) {
+          const resolved = sanitizeAcademicPdfUrl(candidateUrl, baseUrl);
+          if (resolved !== null) {
+            jsonLdPdf = resolved;
+            return;
+          }
+        }
+      }
+    }
+  };
+  for (const block of jsonLdBlocks) scanJsonLdMedia(block);
+  if (jsonLdPdf !== null) {
+    return { pdfUrl: jsonLdPdf, source: 'tier1', inferredDoi: null };
+  }
+
+  // Tier 2: Canonical academic repository URL rules
+  const tier2 = deriveCanonicalRepositoryPdf(baseUrl);
+  if (tier2 !== null) {
+    const resolved = sanitizeAcademicPdfUrl(tier2.pdfUrl, baseUrl);
+    if (resolved !== null) {
+      return {
+        pdfUrl: resolved,
+        source: 'tier2',
+        inferredDoi: tier2.doi ?? null,
+      };
+    }
+  }
+
+  return { pdfUrl: null, source: null, inferredDoi: null };
+}
+
 function escapeBibtexValue(value: string): string {
   return value
     .replace(/\\/g, '\\textbackslash{}')
@@ -419,7 +640,7 @@ export function extractStandardAcademicMetadata(
       case 'citation_issue': issue ??= clampAcademicField(content); break;
       case 'citation_firstpage': firstPage ??= clampAcademicField(content); break;
       case 'citation_lastpage': lastPage ??= clampAcademicField(content); break;
-      case 'citation_pdf_url': pdfUrl ??= clampAcademicField(content); break;
+      case 'citation_pdf_url': pdfUrl ??= sanitizeAcademicPdfUrl(content, input.url); break;
       case 'citation_abstract_html_url':
       case 'citation_fulltext_html_url':
         url ??= clampAcademicField(content);
@@ -590,6 +811,29 @@ export function extractStandardAcademicMetadata(
     }
   }
 
+  // 6. Two-tier associated PDF direct-link resolution (Tier-1 open tags/JSON-LD + Tier-2 canonical repo rules)
+  const resolvedPdf = resolveAssociatedAcademicPdfUrl({
+    pageUrl: input.url ?? url,
+    metaTags,
+    html,
+    jsonLd: jsonLdBlocks,
+  });
+  if (pdfUrl === null && resolvedPdf.pdfUrl !== null) {
+    pdfUrl = resolvedPdf.pdfUrl;
+    if (resolvedPdf.source === 'tier2') {
+      sources.add('canonical_url');
+    } else if (resolvedPdf.source === 'tier1' && sources.size === 0) {
+      sources.add('highwire');
+    }
+  }
+  if (doi === null && resolvedPdf.inferredDoi !== null) {
+    doi = resolvedPdf.inferredDoi;
+    sources.add('doi');
+  }
+  if (title === null && sources.size > 0 && typeof input.fallbackTitle === 'string') {
+    title = clampAcademicField(input.fallbackTitle);
+  }
+
   if (pages === null && firstPage !== null) {
     pages = clampAcademicField(lastPage !== null ? `${firstPage}--${lastPage}` : firstPage);
   }
@@ -728,11 +972,17 @@ export function sanitizeVisibleMarkdown(input: {
       (_, attrs: string, tex: string) => stashMath(tex, /display\s*=\s*["']block["']/i.test(attrs)),
     );
     cleaned = cleaned.replace(
-      /<([a-zA-Z0-9-]+)\b[^>]*\bdata-tex\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>[\s\S]*?<\/\1>/gi,
+      /<math\b([^>]*\balttext\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*)>[\s\S]*?<\/math>/gi,
+      (_, attrs: string, dq: string | undefined, sq: string | undefined) => (
+        stashMath(dq ?? sq ?? '', /display\s*=\s*["']block["']/i.test(attrs))
+      ),
+    );
+    cleaned = cleaned.replace(
+      /<([a-zA-Z0-9-]+)\b[^>]*\b(?:data-tex|data-latex)\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>[\s\S]*?<\/\1>/gi,
       (_, _tag: string, dq: string | undefined, sq: string | undefined) => stashMath(dq ?? sq ?? '', false),
     );
 
-    // 3. Preserve fenced code blocks from visible HTML before stripping remaining tags.
+    // 3. Preserve fenced code blocks and GFM tables from visible HTML before stripping remaining tags.
     const codePlaceholders: string[] = [];
     cleaned = cleaned.replace(
       /<pre\b[^>]*>\s*<code\b([^>]*)>([\s\S]*?)<\/code>\s*<\/pre>/gi,
@@ -744,6 +994,33 @@ export function sanitizeVisibleMarkdown(input: {
         return `@@DS_CODE_${idx}@@`;
       },
     );
+    cleaned = cleaned.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_, tableInner: string) => {
+      const rows: string[][] = [];
+      const rowRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+      let rowMatch: RegExpExecArray | null;
+      while ((rowMatch = rowRegex.exec(tableInner)) !== null) {
+        const cells: string[] = [];
+        const cellRegex = /<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi;
+        let cellMatch: RegExpExecArray | null;
+        while ((cellMatch = cellRegex.exec(rowMatch[1]!)) !== null) {
+          const cellText = decodeHtmlEntities(cellMatch[1]!.replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, ''))
+            .replace(/\s+/g, ' ')
+            .replace(/\|/g, '\\|')
+            .trim();
+          cells.push(cellText);
+        }
+        if (cells.length > 0) rows.push(cells);
+      }
+      if (rows.length === 0) return tableInner;
+      const colCount = Math.max(...rows.map(r => r.length));
+      const pad = (r: string[]): string[] => Array.from({ length: colCount }, (__, idx) => r[idx] ?? '');
+      const header = `| ${pad(rows[0]!).join(' | ')} |`;
+      const sep = `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`;
+      const bodyRows = rows.slice(1).map(r => `| ${pad(r).join(' | ')} |`);
+      const idx = codePlaceholders.length;
+      codePlaceholders.push(`\n${[header, sep, ...bodyRows].join('\n')}\n`);
+      return `@@DS_CODE_${idx}@@`;
+    });
 
     // 4. Convert semantic HTML blocks to Markdown.
     cleaned = cleaned
@@ -935,10 +1212,14 @@ export async function saveActivePageToVfs(
   }
 
   const metaTags = input.metaTags ?? capture?.metaTags ?? null;
-  const parsedAcademic = (html !== null && html.trim() !== '') || (metaTags !== null && metaTags.length > 0)
-    ? extractStandardAcademicMetadata({ html, metaTags, url })
-    : null;
-  const academicMetadata = parsedAcademic !== null && parsedAcademic.sources.length > 0
+  const fallbackTitle = (input.title ?? capture?.title ?? '').trim() || null;
+  const parsedAcademic = extractStandardAcademicMetadata({
+    html,
+    metaTags,
+    url,
+    fallbackTitle,
+  });
+  const academicMetadata = parsedAcademic.sources.length > 0
     ? parsedAcademic
     : null;
 
@@ -1014,6 +1295,7 @@ export async function saveActivePageToVfs(
       ...(academicMetadata !== null ? {
         doi: academicMetadata.doi,
         bibtex: academicMetadata.bibtex,
+        ...(academicMetadata.pdfUrl !== null ? { pdfUrl: academicMetadata.pdfUrl } : {}),
       } : {}),
     },
   };
@@ -1177,19 +1459,49 @@ export async function importDownloadToVfs(
   };
   if (importDisposition !== 'deduplicated') {
     repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(metadata), Date.now());
+  } else {
+    const currentRes = typeof repos.resources.getResource === 'function'
+      ? repos.resources.getResource(conn, resourceId)
+      : null;
+    const rawMeta = currentRes !== null
+      ? ((currentRes as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
+        ?? (currentRes as unknown as { metadata?: unknown }).metadata)
+      : null;
+    let currentObj: Record<string, unknown> | null = null;
+    if (typeof rawMeta === 'string') {
+      try { currentObj = JSON.parse(rawMeta) as Record<string, unknown>; }
+      catch (parseErr) { deps.log?.('debug', `[browser_import_download] existing metadata parse skipped: ${errorMessage(parseErr)}`); }
+    } else if (rawMeta !== null && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
+      currentObj = rawMeta as Record<string, unknown>;
+    }
+    const existingExtra = currentObj?.extra !== null && typeof currentObj?.extra === 'object' && !Array.isArray(currentObj?.extra)
+      ? (currentObj.extra as Record<string, unknown>)
+      : null;
+    if (existingExtra?.trust_origin !== TRUST_ORIGIN_WEB_UNTRUSTED) {
+      const nextExtra = (metadata.extra ?? {}) as Record<string, unknown>;
+      const merged = {
+        ...(currentObj ?? metadata),
+        extra: { ...(existingExtra ?? {}), ...nextExtra },
+      };
+      repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(merged), Date.now());
+    }
   }
 
-  unitBuilder.syncResourceUnits({
-    resourceId,
-    resourceType: 'file',
-    data: null,
-    ocrText: null,
-    ocrPagesJson: null,
-    blobHash,
-    pageCount: null,
-    extractedText,
-    previewJson: null,
-  });
+  try {
+    unitBuilder.syncResourceUnits({
+      resourceId,
+      resourceType: 'file',
+      data: null,
+      ocrText: null,
+      ocrPagesJson: null,
+      blobHash,
+      pageCount: null,
+      extractedText,
+      previewJson: null,
+    });
+  } catch (unitErr) {
+    deps.log?.('warn', `[browser_import_download] syncResourceUnits(${resourceId}) failed: ${errorMessage(unitErr)}`);
+  }
 
   let pipelineTriggered = false;
   if (verified.extension === '.pdf') {

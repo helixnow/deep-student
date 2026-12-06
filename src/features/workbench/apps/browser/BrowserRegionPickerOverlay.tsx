@@ -9,18 +9,16 @@
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, Crosshair, X } from '@phosphor-icons/react';
+import { Cards, ChatCircleText, Crosshair, NotePencil, X } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import type { BrowserCaptureRegionRect, BrowserRegionCaptureResult } from '@/features/browser/types';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 
 export const BROWSER_POINT_PROMPT_SELECTED_EVENT = 'browser:point-prompt-selected';
 
-export interface BrowserPointPromptRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
+export type BrowserPointPromptRect = BrowserCaptureRegionRect;
+
+export type BrowserRegionPickerAction = 'ask_ai' | 'save_to_note' | 'create_flashcard';
 
 export interface BrowserPointPromptPayload {
   kind: 'region' | 'point';
@@ -31,6 +29,10 @@ export interface BrowserPointPromptPayload {
   viewportWidth: number;
   viewportHeight: number;
   capturedAt: string;
+  semanticMarkdown?: string;
+  rawTexList?: string[];
+  codeBlocks?: string[];
+  nodeSummary?: string | null;
   /** 由对话区接收方同步调用以确认已挂载选区图片芯片，杜绝假成功。 */
   acknowledge?: (accepted: boolean) => void;
 }
@@ -44,6 +46,11 @@ export interface BrowserRegionPickerOverlayProps {
   pageTitle: string;
   onCancel: () => void;
   onConfirm: (payload: BrowserPointPromptPayload, acknowledged: boolean) => void;
+  onSaveToNote?: (payload: BrowserPointPromptPayload) => void | Promise<void>;
+  onCreateFlashcard?: (payload: BrowserPointPromptPayload) => void | Promise<void>;
+  onResolveRegionCapture?: (
+    rect: BrowserPointPromptRect,
+  ) => Promise<BrowserRegionCaptureResult | null>;
 }
 
 const MAX_EXPORT_EDGE = 1024;
@@ -118,6 +125,9 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
   pageTitle,
   onCancel,
   onConfirm,
+  onSaveToNote,
+  onCreateFlashcard,
+  onResolveRegionCapture,
 }) => {
   const { t } = useTranslation('workbench');
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -126,6 +136,7 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
   const [selection, setSelection] = useState<BrowserPointPromptRect | null>(null);
   const [selectionKind, setSelectionKind] = useState<'region' | 'point'>('region');
   const [imageReady, setImageReady] = useState(false);
+  const [submittingAction, setSubmittingAction] = useState<BrowserRegionPickerAction | null>(null);
 
   const safeW = Math.max(1, viewportWidth);
   const safeH = Math.max(1, viewportHeight);
@@ -298,42 +309,113 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
     [safeH, safeW, toCanvasCoords],
   );
 
-  const handleConfirm = useCallback(() => {
-    if (!selection || !imageDataUrl) return;
-    const cropRect: BrowserPointPromptRect =
-      selectionKind === 'region' && selection.width >= MIN_REGION_DRAG_PX && selection.height >= MIN_REGION_DRAG_PX
-        ? selection
-        : clampRect(
-            selection.x - 160,
-            selection.y - 120,
-            selection.x + 160,
-            selection.y + 120,
-            safeW,
-            safeH,
-          );
-    const cropped = cropFrozenImage(imageRef.current, imageDataUrl, cropRect, safeW, safeH);
-    let acknowledged = false;
-    const acknowledge = (accepted: boolean) => {
-      if (accepted) acknowledged = true;
-    };
-    const payload: BrowserPointPromptPayload = {
-      kind: selectionKind,
-      pageUrl,
+  const runPickerAction = useCallback(
+    async (action: BrowserRegionPickerAction) => {
+      if (!selection || !imageDataUrl || submittingAction) return;
+      setSubmittingAction(action);
+      try {
+        const cropRect: BrowserPointPromptRect =
+          selectionKind === 'region' &&
+          selection.width >= MIN_REGION_DRAG_PX &&
+          selection.height >= MIN_REGION_DRAG_PX
+            ? selection
+            : clampRect(
+                selection.x - 160,
+                selection.y - 120,
+                selection.x + 160,
+                selection.y + 120,
+                safeW,
+                safeH,
+              );
+        const localCropped = cropFrozenImage(
+          imageRef.current,
+          imageDataUrl,
+          cropRect,
+          safeW,
+          safeH,
+        );
+        let enriched: BrowserRegionCaptureResult | null = null;
+        if (onResolveRegionCapture) {
+          try {
+            enriched = await onResolveRegionCapture(cropRect);
+          } catch {
+            enriched = null;
+          }
+        }
+        const finalImage = enriched?.ok && enriched.dataUrl ? enriched.dataUrl : localCropped;
+
+        if (action === 'ask_ai') {
+          let acknowledged = false;
+          const acknowledge = (accepted: boolean) => {
+            if (accepted) acknowledged = true;
+          };
+          const payload: BrowserPointPromptPayload = {
+            kind: selectionKind,
+            pageUrl,
+            pageTitle,
+            rect: enriched?.snappedRect ?? cropRect,
+            imageDataUrl: finalImage,
+            viewportWidth: safeW,
+            viewportHeight: safeH,
+            capturedAt: new Date().toISOString(),
+            ...(enriched?.semanticMarkdown ? { semanticMarkdown: enriched.semanticMarkdown } : {}),
+            ...(enriched?.rawTexList ? { rawTexList: enriched.rawTexList } : {}),
+            ...(enriched?.codeBlocks ? { codeBlocks: enriched.codeBlocks } : {}),
+            ...(enriched?.nodeSummary !== undefined ? { nodeSummary: enriched.nodeSummary } : {}),
+            acknowledge,
+          };
+          try {
+            window.dispatchEvent(
+              new CustomEvent(BROWSER_POINT_PROMPT_SELECTED_EVENT, { detail: payload }),
+            );
+          } catch {
+            // Ignore event dispatch failure in isolated test sandboxes.
+          }
+          onConfirm(payload, acknowledged);
+          return;
+        }
+
+        const studyPayload: BrowserPointPromptPayload = {
+          kind: selectionKind,
+          pageUrl,
+          pageTitle,
+          rect: enriched?.snappedRect ?? cropRect,
+          imageDataUrl: finalImage,
+          viewportWidth: safeW,
+          viewportHeight: safeH,
+          capturedAt: new Date().toISOString(),
+          ...(enriched?.semanticMarkdown ? { semanticMarkdown: enriched.semanticMarkdown } : {}),
+          ...(enriched?.rawTexList ? { rawTexList: enriched.rawTexList } : {}),
+          ...(enriched?.codeBlocks ? { codeBlocks: enriched.codeBlocks } : {}),
+          ...(enriched?.nodeSummary !== undefined ? { nodeSummary: enriched.nodeSummary } : {}),
+        };
+        if (action === 'save_to_note') {
+          await onSaveToNote?.(studyPayload);
+          onCancel();
+        } else {
+          await onCreateFlashcard?.(studyPayload);
+          onCancel();
+        }
+      } finally {
+        setSubmittingAction(null);
+      }
+    },
+    [
+      imageDataUrl,
+      onCancel,
+      onConfirm,
+      onCreateFlashcard,
+      onResolveRegionCapture,
+      onSaveToNote,
       pageTitle,
-      rect: cropRect,
-      imageDataUrl: cropped,
-      viewportWidth: safeW,
-      viewportHeight: safeH,
-      capturedAt: new Date().toISOString(),
-      acknowledge,
-    };
-    try {
-      window.dispatchEvent(new CustomEvent(BROWSER_POINT_PROMPT_SELECTED_EVENT, { detail: payload }));
-    } catch {
-      // Ignore event dispatch failure in isolated test sandboxes.
-    }
-    onConfirm(payload, acknowledged);
-  }, [imageDataUrl, onConfirm, pageTitle, pageUrl, safeH, safeW, selection, selectionKind]);
+      pageUrl,
+      safeH,
+      safeW,
+      selection,
+      selectionKind,
+      submittingAction,
+    ],
+  );
 
   if (!open) return null;
 
@@ -341,7 +423,7 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
     <div
       className="wb-browser-picker-overlay"
       role="region"
-      aria-label={t('browser.regionPicker.title', { defaultValue: '框选页面区域提问' })}
+      aria-label={t('browser.regionPicker.title', { defaultValue: '框选页面区域' })}
       data-testid="wb-browser-region-picker"
       onPointerDown={(e) => e.stopPropagation()}
     >
@@ -358,7 +440,7 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
           <Crosshair size={14} weight="bold" aria-hidden />
           <span className="min-w-0 truncate">
             {t('browser.regionPicker.hint', {
-              defaultValue: '拖拽框选区域或单击目标位置，按 Esc 取消',
+              defaultValue: '拖拽框选区域或单击目标元素，按 Esc 取消',
             })}
           </span>
         </span>
@@ -366,18 +448,44 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
           <DsButton
             variant="ghost"
             size="sm"
-            disabled={!selection}
-            onClick={handleConfirm}
+            disabled={!selection || submittingAction !== null}
+            onClick={() => void runPickerAction('ask_ai')}
             className="wb-browser-picker-confirm"
+            data-testid="wb-browser-picker-ask-ai"
           >
-            <Check size={14} weight="bold" aria-hidden />
-            {t('browser.regionPicker.sendToChat', { defaultValue: '发送到对话' })}
+            <ChatCircleText size={14} weight="bold" aria-hidden />
+            {t('browser.regionPicker.askAi', { defaultValue: '问 AI' })}
           </DsButton>
+          {onSaveToNote ? (
+            <DsButton
+              variant="ghost"
+              size="sm"
+              disabled={!selection || submittingAction !== null}
+              onClick={() => void runPickerAction('save_to_note')}
+              data-testid="wb-browser-picker-save-note"
+            >
+              <NotePencil size={14} weight="bold" aria-hidden />
+              {t('browser.regionPicker.saveToNote', { defaultValue: '记入笔记' })}
+            </DsButton>
+          ) : null}
+          {onCreateFlashcard ? (
+            <DsButton
+              variant="ghost"
+              size="sm"
+              disabled={!selection || submittingAction !== null}
+              onClick={() => void runPickerAction('create_flashcard')}
+              data-testid="wb-browser-picker-make-flashcard"
+            >
+              <Cards size={14} weight="bold" aria-hidden />
+              {t('browser.regionPicker.makeFlashcard', { defaultValue: '制作闪卡' })}
+            </DsButton>
+          ) : null}
           <DsButton
             variant="ghost"
             size="sm"
+            disabled={submittingAction !== null}
             onClick={onCancel}
-            aria-label={t('browser.regionPicker.cancel', { defaultValue: '取消框选' })}
+            aria-label={t('browser.regionPicker.cancel', { defaultValue: '取消' })}
           >
             <X size={14} weight="bold" aria-hidden />
             {t('browser.regionPicker.cancel', { defaultValue: '取消' })}

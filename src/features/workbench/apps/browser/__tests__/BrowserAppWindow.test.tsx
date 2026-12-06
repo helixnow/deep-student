@@ -186,6 +186,32 @@ const mockBrowserApi = vi.hoisted(() => ({
     width: 1000,
     height: 600,
   })),
+  captureRegion: vi.fn(async () => ({
+    ok: true,
+    dataUrl: 'data:image/png;base64,CROPPED==',
+    mimeType: 'image/png',
+    width: 300,
+    height: 150,
+    semanticMarkdown: '$$E = mc^2$$',
+  })),
+  videoControl: vi.fn(async () => ({
+    hasVideo: false,
+    currentTime: 0,
+    duration: 0,
+    paused: true,
+    playbackRate: 1,
+    activeCaptionText: null,
+    rect: null,
+  })),
+  captureVideoMoment: vi.fn(async () => ({
+    ok: true,
+    imageDataUrl: 'data:image/jpeg;base64,VID==',
+    currentTime: 95,
+    duration: 600,
+    pageUrl: 'https://www.bilibili.com/video/BV1test',
+    pageTitle: '高等数学公开课',
+    activeCaptionText: '链式法则推导',
+  })),
   ackScreencastFrame: vi.fn(async () => undefined),
   reconnectRemote: vi.fn(async () => undefined),
 }));
@@ -852,6 +878,64 @@ describe('BrowserAppWindow chrome & host modes', () => {
           }),
         }),
       );
+    });
+  });
+
+  it('offers Fetch Paper PDF action when savePageToVfs returns pdfUrl, renders video companion bar, and mounts zero-flicker standin on occlusion', async () => {
+    mockBrowserApi.savePageToVfs.mockResolvedValueOnce({
+      ok: true,
+      resourceId: 'res_paper_2',
+      fileId: 'file_paper_2',
+      path: '/Papers/transformer.md',
+      pdfUrl: 'https://arxiv.org/pdf/1706.03762.pdf',
+      vectorIndexQueued: true,
+    });
+    useBrowserSessionStore.setState({
+      activeVideo: {
+        hasVideo: true,
+        currentTime: 252,
+        duration: 1800,
+        paused: false,
+        playbackRate: 1.5,
+      },
+      cachedSurfaceSnapshotUrl: 'data:image/png;base64,STANDIN==',
+      pendingLocalOriginPrompt: {
+        origin: 'http://localhost:8888',
+        url: 'http://localhost:8888/lab',
+        reason: 'local_network_blocked',
+      },
+    });
+    mockBrowserApi.videoControl.mockResolvedValue({
+      hasVideo: true,
+      currentTime: 252,
+      duration: 1800,
+      paused: false,
+      playbackRate: 1.5,
+    });
+
+    render(<BrowserAppWindow {...baseProps} />);
+    expect(screen.getByTestId('wb-browser-video-bar')).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByTestId('wb-browser-occlusion-standin')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'browser.saveToLearningSpace' }));
+    await waitFor(() => {
+      expect(showGlobalNotificationMock).toHaveBeenCalledWith(
+        'success',
+        'browser.savePageSuccessWithPath',
+        undefined,
+        expect.objectContaining({
+          action: expect.objectContaining({
+            label: 'browser.fetchPaperPdf',
+          }),
+        }),
+      );
+    });
+    useBrowserSessionStore.setState({
+      activeVideo: null,
+      cachedSurfaceSnapshotUrl: null,
+      pendingLocalOriginPrompt: null,
     });
   });
 });
