@@ -4,6 +4,7 @@
  * 尺寸与位置的返回值为物理像素（`PhysicalSize<u32>` / `PhysicalPosition<i32>`）。
  */
 import { app, nativeTheme, screen, type BrowserWindow, type Display } from 'electron';
+import koffi from 'koffi';
 import { optString, raw, reqBool, reqNumber, reqObject, type InvokeInput } from '../args.ts';
 import { invalidArgs, missingKey, ShellCommandError } from '../errors.ts';
 import type { TauriWindowConfig } from '../tauri-config.ts';
@@ -94,6 +95,87 @@ function setter(fn: (w: BrowserWindow, input: InvokeInput, sw: ShellWindow, ctx:
   };
 }
 
+/** Win32 `SetWindowPos` 仅移动位置、严禁修改窗口尺寸与焦点，避免 Electron `setPosition` 在 Windows + `useContentSize` 下每帧累计尺寸漂移（Issue #577）。 */
+const SWP_NOSIZE = 0x0001;
+const SWP_NOZORDER = 0x0004;
+const SWP_NOACTIVATE = 0x0010;
+const SWP_MOVE_ONLY = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+
+export type Win32SetWindowPos = (
+  hwnd: bigint,
+  insertAfter: bigint,
+  x: number,
+  y: number,
+  cx: number,
+  cy: number,
+  flags: number,
+) => number;
+
+let win32SetWindowPosCache: Win32SetWindowPos | null | undefined;
+let win32SetWindowPosOverride: Win32SetWindowPos | null | undefined;
+
+/** 测试注入点：在非 Windows 宿主上验证 Win32 `SWP_NOSIZE` 移动分支。 */
+export function setWin32SetWindowPosForTest(fn: Win32SetWindowPos | null | undefined): void {
+  win32SetWindowPosOverride = fn;
+}
+
+function getWin32SetWindowPos(): Win32SetWindowPos | null {
+  if (win32SetWindowPosOverride !== undefined) return win32SetWindowPosOverride;
+  if (win32SetWindowPosCache !== undefined) return win32SetWindowPosCache;
+  try {
+    win32SetWindowPosCache = koffi
+      .load('user32.dll')
+      .func('int __stdcall SetWindowPos(uintptr_t hWnd, uintptr_t hWndInsertAfter, int X, int Y, int cx, int cy, uint32 uFlags)') as Win32SetWindowPos;
+  } catch {
+    win32SetWindowPosCache = null;
+  }
+  return win32SetWindowPosCache;
+}
+
+function readNativeHwnd(win: BrowserWindow): bigint | null {
+  if (typeof win.getNativeWindowHandle !== 'function') return null;
+  const handle = win.getNativeWindowHandle();
+  if (!Buffer.isBuffer(handle) || handle.length < 4) return null;
+  const hwnd = handle.length >= 8 ? handle.readBigUInt64LE(0) : BigInt(handle.readUInt32LE(0));
+  return hwnd === 0n ? null : hwnd;
+}
+
+function tryMoveWin32NoResize(win: BrowserWindow, x: number, y: number): boolean {
+  const setWindowPos = getWin32SetWindowPos();
+  if (!setWindowPos) return false;
+  const hwnd = readNativeHwnd(win);
+  if (hwnd === null) return false;
+  if (typeof screen.dipToScreenPoint !== 'function') return false;
+  const phys = screen.dipToScreenPoint({ x, y });
+  try {
+    return setWindowPos(hwnd, 0n, Math.round(phys.x), Math.round(phys.y), 0, 0, SWP_MOVE_ONLY) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+interface LockedSize {
+  readonly width: number;
+  readonly height: number;
+}
+
+function moveWindowPreservingSize(
+  win: BrowserWindow,
+  x: number,
+  y: number,
+  lockedSize: LockedSize | null,
+  platform: string,
+): void {
+  if (platform === 'win32' && tryMoveWin32NoResize(win, x, y)) {
+    return;
+  }
+  if (lockedSize && typeof win.setBounds === 'function') {
+    win.setBounds({ x, y, width: lockedSize.width, height: lockedSize.height });
+    return;
+  }
+  win.setPosition(x, y);
+}
+
 /** Tauri `start_dragging` 的等价：main 以光标位移移动窗口，直到页面松开鼠标（preload 回报）。 */
 const activeDrags = new Map<string, { timer: NodeJS.Timeout; win: BrowserWindow; onBlur: () => void }>();
 
@@ -110,7 +192,16 @@ function startDragging(sw: ShellWindow, ctx: CommandContext): void {
   const win = sw.browserWindow;
   if (win.isMaximized() || win.isFullScreen()) return;
   const origin = screen.getCursorScreenPoint();
-  const [startX, startY] = win.getPosition() as [number, number];
+  const initialBounds = typeof win.getBounds === 'function' ? win.getBounds() : null;
+  const [startX, startY] = initialBounds
+    ? [initialBounds.x, initialBounds.y]
+    : (win.getPosition() as [number, number]);
+  const lockedSize: LockedSize | null = initialBounds
+    ? { width: Math.round(initialBounds.width), height: Math.round(initialBounds.height) }
+    : null;
+  const platform = ctx.runtime.platform ?? process.platform;
+  let lastX = Math.round(startX);
+  let lastY = Math.round(startY);
   ctx.runtime.sendToWebview(sw.label, { type: 'window-drag-start' });
   const timer = setInterval(() => {
     if (win.isDestroyed()) {
@@ -118,7 +209,12 @@ function startDragging(sw: ShellWindow, ctx: CommandContext): void {
       return;
     }
     const p = screen.getCursorScreenPoint();
-    win.setPosition(Math.round(startX + p.x - origin.x), Math.round(startY + p.y - origin.y));
+    const nextX = Math.round(startX + p.x - origin.x);
+    const nextY = Math.round(startY + p.y - origin.y);
+    if (nextX === lastX && nextY === lastY) return;
+    lastX = nextX;
+    lastY = nextY;
+    moveWindowPreservingSize(win, nextX, nextY, lockedSize, platform);
   }, 8);
   const onBlur = () => stopWindowDrag(sw.label);
   activeDrags.set(sw.label, { timer, win, onBlur });
@@ -302,9 +398,11 @@ export function windowPlugin(): BuiltinPlugin {
       w.setMinimumSize(dim('minWidth'), dim('minHeight'));
       w.setMaximumSize(dim('maxWidth'), dim('maxHeight'));
     }),
-    set_position: setter((w, input) => {
+    set_position: setter((w, input, _sw, ctx) => {
       const p = logicalPosition(input, value(input), w);
-      w.setPosition(Math.round(p.x), Math.round(p.y));
+      const bounds = typeof w.getBounds === 'function' ? w.getBounds() : null;
+      const lockedSize = bounds ? { width: Math.round(bounds.width), height: Math.round(bounds.height) } : null;
+      moveWindowPreservingSize(w, Math.round(p.x), Math.round(p.y), lockedSize, ctx.runtime.platform ?? process.platform);
     }),
     set_fullscreen: setter((w, input) => w.setFullScreen(reqBool(input, 'value'))),
     set_simple_fullscreen: setter((w, input, _sw, ctx) => {

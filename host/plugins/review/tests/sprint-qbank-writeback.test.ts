@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { createPaths } from '../../../platform/paths/index.ts';
 import qbankPlugin from '../../qbank/index.ts';
@@ -72,6 +72,40 @@ describe('Sprint writeback with real QBank and VFS repositories', () => {
       expect(unconfirmed).toMatchObject({ totalCompleted: 0, passedCount: 0, unconfirmedCount: 2,
         studyTimeRecordedSeconds: 0, masteryEventsWritten: 0 });
     } finally {
+      await host.dispose();
+      storage.dispose();
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps newly created mistake plans due during 00:00–04:00 before dayRolloverHour', async () => {
+    vi.useFakeTimers();
+    // 00:30 local time (< default dayRolloverHour = 4): logicalTodayKey is previous calendar day,
+    // while review_plans.next_review_date is written using todayLocal().
+    vi.setSystemTime(new Date(2026, 11, 6, 0, 30, 0, 0));
+    const base = mkdtempSync(join(tmpdir(), 'review-sprint-midnight-'));
+    const storage = createStorageService({ baseDir: base, dataLocalDir: base });
+    const migration = await storage.migrations.runAll();
+    expect(migration.success, String(migration.error)).toBe(true);
+    const host = await createTestHost({ plugins: [vfsReposPlugin, review, qbankPlugin], provide: {
+      storage, paths: createPaths({ dataDir: base, platform: 'linux', env: { DEVICE_ID: 'sprint-midnight' } }),
+    } });
+    try {
+      const db = storage.database('vfs');
+      db.run(`INSERT INTO exam_sheets (id, exam_name, status, temp_id, metadata_json, preview_json, created_at, updated_at)
+        VALUES ('exam_mid', 'Midnight', 'completed', 'temp_mid', '{}', '{}', '2026-01-01', '2026-01-01')`);
+      const qbank = host.ctx.get('qbank') as QbankService;
+      const question = qbank.createQuestion({ exam_id: 'exam_mid', content: 'Midnight check',
+        answer: 'OK', question_type: 'short_answer', tags: ['midnight.concept'] });
+      const mastery = host.ctx.get('mastery') as MasteryService;
+      const repos = host.ctx.get('vfsRepo') as VfsReposService;
+      new ReviewPlanService(db, repos, mastery).createReviewPlan(question.id, question.exam_id);
+      const sprint = new DailySprintService(host.ctx);
+      const plan = await sprint.buildDailySprintPlan({ spaceId: null, enableAiVariants: false });
+      const item = plan.items.find((entry) => entry.kind === 'mistake_question');
+      expect(item?.kind).toBe('mistake_question');
+    } finally {
+      vi.useRealTimers();
       await host.dispose();
       storage.dispose();
       rmSync(base, { recursive: true, force: true });

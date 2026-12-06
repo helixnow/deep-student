@@ -975,7 +975,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       });
   }, [creating, createCard, draftFront, draftBack, draftDeck, draftTags, draftTemplateId, draftMode, translate]);
 
-  const preferDomFileInput = !isTauriEnvironment() || usesAndroidSaf() || isWebUiShell();
+  const preferDomApkgInput = !isTauriEnvironment() || isWebUiShell();
+  const preferDomCsvInput = !isTauriEnvironment() || usesAndroidSaf() || isWebUiShell();
 
   const runImportApkg = useCallback((file?: File) => {
     if (importing) return;
@@ -2114,12 +2115,12 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 data-testid={importPanelMode === 'apkg' ? 'fc-lib-apkg-choose-btn' : 'fc-lib-csv-choose-btn'}
                 onClick={() => {
                   if (importPanelMode === 'apkg') {
-                    if (preferDomFileInput && apkgFileInputRef.current) {
+                    if (preferDomApkgInput && apkgFileInputRef.current) {
                       apkgFileInputRef.current.click();
                     } else {
                       runImportApkg();
                     }
-                  } else if (preferDomFileInput && csvFileInputRef.current) {
+                  } else if (preferDomCsvInput && csvFileInputRef.current) {
                     csvFileInputRef.current.click();
                   } else {
                     void pickCsvForPreview();

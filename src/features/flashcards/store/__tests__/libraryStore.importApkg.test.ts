@@ -13,6 +13,9 @@ const copyFileMock = vi.hoisted(() => vi.fn());
 const mkdirMock = vi.hoisted(() => vi.fn());
 const removeMock = vi.hoisted(() => vi.fn());
 const openMock = vi.hoisted(() => vi.fn());
+const writeFileMock = vi.hoisted(() => vi.fn());
+const usesAndroidSafMock = vi.hoisted(() => vi.fn(() => false));
+const isWebUiShellMock = vi.hoisted(() => vi.fn(() => false));
 
 function fakeHandle(bytes: number[]) {
   return {
@@ -33,6 +36,11 @@ vi.mock('@tauri-apps/plugin-fs', () => ({
   mkdir: mkdirMock,
   remove: removeMock,
   open: openMock,
+  writeFile: writeFileMock,
+}));
+vi.mock('@/utils/platform', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/utils/platform')>()),
+  isWebUiShell: isWebUiShellMock,
 }));
 vi.mock('@/utils/fileManager', () => ({
   fileManager: {
@@ -40,6 +48,7 @@ vi.mock('@/utils/fileManager', () => ({
   },
   isVirtualUri: (path: string) => path.startsWith('content://'),
   extractFileName: (path: string) => decodeURIComponent(path.split('/').pop() || path),
+  usesAndroidSaf: usesAndroidSafMock,
 }));
 vi.mock('@/utils/chatApi', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/utils/chatApi')>()),
@@ -54,6 +63,8 @@ const pickMock = fileManager.pickSingleFile as ReturnType<typeof vi.fn>;
 describe('libraryStore.importApkg virtual URI staging', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    usesAndroidSafMock.mockReturnValue(false);
+    isWebUiShellMock.mockReturnValue(false);
     useFlashcardsLibraryStore.getState().reset();
   });
 
@@ -154,5 +165,77 @@ describe('libraryStore.importApkg virtual URI staging', () => {
 
     expect(outcome).toEqual({ status: 'imported', importedCards: 1, reviewEnqueued: 0, reviewWithHistory: 0 });
     expect(removeMock).toHaveBeenCalled();
+  });
+
+  it('stages a dropped/picked DOM File via plugin-fs instead of /api/files/stage on native shells (Issue #612)', async () => {
+    isWebUiShellMock.mockReturnValue(false);
+    usesAndroidSafMock.mockReturnValue(true);
+    mkdirMock.mockResolvedValue(undefined);
+    writeFileMock.mockResolvedValue(undefined);
+    removeMock.mockResolvedValue(undefined);
+    invokeMock.mockResolvedValue({ importedCards: 8, reviewEnqueue: { enqueued: 8, withHistory: 0 } });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    const apkgFile = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00])], 'vocab.apkg', {
+      type: 'application/octet-stream',
+    });
+
+    const outcome = await useFlashcardsLibraryStore.getState().importApkg({ file: apkgFile });
+
+    expect(outcome).toEqual({ status: 'imported', importedCards: 8, reviewEnqueued: 8, reviewWithHistory: 0 });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(mkdirMock).toHaveBeenCalledWith('/data/app/com.deepstudent.app/tmp_apkg_import', { recursive: true });
+    expect(writeFileMock).toHaveBeenCalledWith(
+      '/data/app/com.deepstudent.app/tmp_apkg_import/vocab.apkg',
+      expect.any(Uint8Array),
+    );
+    expect(invokeMock).toHaveBeenCalledWith('import_apkg_to_library', {
+      path: '/data/app/com.deepstudent.app/tmp_apkg_import/vocab.apkg',
+    });
+    expect(removeMock).toHaveBeenCalledWith('/data/app/com.deepstudent.app/tmp_apkg_import/vocab.apkg');
+    fetchSpy.mockRestore();
+  });
+
+  it('uses /api/files/stage only in WebUI shell when importing a DOM File', async () => {
+    isWebUiShellMock.mockReturnValue(true);
+    invokeMock.mockResolvedValue({ importedCards: 5 });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ path: '/tmp/webui-staged/deck.apkg' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
+    const apkgFile = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], 'deck.apkg');
+    const outcome = await useFlashcardsLibraryStore.getState().importApkg({ file: apkgFile });
+
+    expect(outcome).toEqual({ status: 'imported', importedCards: 5, reviewEnqueued: 0, reviewWithHistory: 0 });
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/files/stage?name=deck.apkg',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    expect(writeFileMock).not.toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith('import_apkg_to_library', {
+      path: '/tmp/webui-staged/deck.apkg',
+    });
+    fetchSpy.mockRestore();
+  });
+
+  it('passes MIME fallbacks to Android file picker so .apkg files are selectable', async () => {
+    usesAndroidSafMock.mockReturnValue(true);
+    pickMock.mockResolvedValue('/deep-student/tmp/dialog-picks/uuid-1/vocab.apkg');
+    invokeMock.mockResolvedValue({ importedCards: 2 });
+
+    const outcome = await useFlashcardsLibraryStore.getState().importApkg();
+
+    expect(outcome).toEqual({ status: 'imported', importedCards: 2, reviewEnqueued: 0, reviewWithHistory: 0 });
+    expect(pickMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        filters: [{ name: 'Anki Deck', extensions: ['apkg', 'application/octet-stream', 'application/zip'] }],
+      }),
+    );
+    expect(invokeMock).toHaveBeenCalledWith('import_apkg_to_library', {
+      path: '/deep-student/tmp/dialog-picks/uuid-1/vocab.apkg',
+    });
   });
 });
