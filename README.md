@@ -96,7 +96,7 @@ Conventional AI study workflows split context across browser chat tabs, PDF read
 - **Transparent long-term memory**: Separates user-defined **standing interaction rules** (scoped globally, by subject, or by study mode) from an evolving **learner profile** synthesized from practice and grading weak spots. Includes version rollback and per-message attribution chips in chat to inspect, edit, or remove any applied rule.
 - **Flexible model & search providers**: Ships with 15 preset model providers (automatic API key detection and slot assignment, Codex OAuth and OpenCode Go subscriptions, official DeepSeek APIs, keyless local Ollama models, and side-by-side multi-model comparison); one-click local scan or paste import with incremental sync from **CC Switch** (including `ccswitch://` deep links and `.db`/`.sql` backups), **Magpie**, **OpenCode**, **Claude Code**, and **Codex** (auto-filtering local proxy placeholders to import real upstream providers); plus 9 web search engines and 6 OCR engines.
 - **Native local coding CLI collaboration (Desktop)**: Auto-detects and invokes local **Claude Code**, **Codex CLI**, **OpenCode**, **Pi Agent**, **Antigravity CLI**, **DeepSeek Harness**, and custom CLI tools directly in chat via the unified model picker or `@handle` (and `/swarm` / `/handoff` multi-agent collaboration), with per-CLI model and reasoning effort selection, inline tool approval, live steering, concurrent file leases, instant turn revert via hidden snapshots, and shared study context.
-- **Layered skills & plugins**: Includes 58 on-demand built-in skills, community skill repositories, and MCP server integration; supports zero-code `.dspack` Study Packs (sharing rubrics, prompts, and workflows) and the **AI Plugin Workshop** for generating, compiling, verifying, and hot-reloading `.dstuplugin` extensions from natural language.
+- **Layered skills & plugins**: Includes 59 on-demand built-in skills, community skill repositories, and MCP server integration; supports zero-code `.dspack` Study Packs (sharing rubrics, prompts, and workflows) and the **AI Plugin Workshop** for generating, compiling, verifying, and hot-reloading `.dstuplugin` extensions from natural language.
 
 ---
 
@@ -181,9 +181,9 @@ DeepStudent
 ├── Surfaces       Electron 45 (macOS · Windows · Linux) · WebUI & PWA (web/) · Capacitor 8.6 (Android · iOS)
 ├── Host Kernel    Cordis 4 plugin tree (host/kernel · host/platform · host/plugins · desktop.json 45 / mobile.json 37)
 ├── UI Kernel      20 official UI plugin directories (src/ui-plugins/official/) · slots & registries · UiErrorBudget
-├── IPC Contracts  contracts/ipc/ schema governance (1,072 commands · 128 events · 998 types)
+├── IPC Contracts  contracts/ipc/ schema governance (1,089 commands · 128 events · 1,015 types)
 ├── Data & Engines SQLite (better-sqlite3 / sqlite-wasm) · LanceDB · koffi FFI · f7-native-wasm (WASI-WASM)
-└── Ecosystem      58 built-in skills · MCP · local CLI mesh · 3-tier plugins (.dspack / .dstuplugin / Cordis) · 15 LLM vendors · 9 search · 6 OCR
+└── Ecosystem      59 built-in skills · MCP · local CLI mesh · 3-tier plugins (.dspack / .dstuplugin / Cordis) · 15 LLM vendors · 9 search · 6 OCR
 ```
 
 ### Tech Stack
@@ -283,7 +283,7 @@ DeepStudent
 │   ├── ui-sdk/                  #   defineUiPlugin & typed frontend services
 │   ├── features/                #   domain UI modules (chat, generative-ui, notes, mindmap, practice, flashcards, media, pdf, …)
 │   └── locales/                 #   i18n catalogs (zh-CN / en-US)
-├── contracts/ipc/               # 1,072 commands · 128 events · 998 types
+├── contracts/ipc/               # 1,089 commands · 128 events · 1,015 types
 ├── resources/                   # App config, SQL migrations, workshop templates & legal/ third-party notices
 └── .github/workflows/           # CI gates & multi-platform release pipelines
 ```
@@ -297,7 +297,7 @@ Starting in **v0.20.x**, DeepStudent retired the legacy Tauri 2 / Rust backend (
 
 | Dimension | `0.11.x` (Tauri 2 / Rust) | `0.20.x` (Node / Electron / Cordis) |
 |---|---|---|
-| **Runtime & Kernel** | Tauri 2 + 25-crate Rust Cargo workspace + system WebView; compile-time command wiring | Electron 45 + `UtilityProcess` Host (`MessagePortMain`) + Cordis 4 microkernel (`desktop.json`: 45 modules; `mobile.json`: 37 modules); `contracts/ipc/` governing 1,072 commands, 128 events, and 998 types; compatibility bridge preserving the `src/` React UI |
+| **Runtime & Kernel** | Tauri 2 + 25-crate Rust Cargo workspace + system WebView; compile-time command wiring | Electron 45 + `UtilityProcess` Host (`MessagePortMain`) + Cordis 4 microkernel (`desktop.json`: 45 modules; `mobile.json`: 37 modules); `contracts/ipc/` governing 1,089 commands, 128 events, and 1,015 types; compatibility bridge preserving the `src/` React UI |
 | **Plugin Ecosystem & Isolation** | Static built-in plugins only; no runtime package format or AI build loop | 3-tier extension model: zero-code `.dspack` Study Packs, AI Plugin Workshop (14 agent tools, `esbuild` compilation with up to 3 auto-repair passes, hot reload, and version rollback), and full Cordis plugins; Manifest v2 network permissions and Safe Mode recovery |
 | **Native + WASI-WASM Engines** | 30+ native Rust crates compiled into every binary; Rust toolchain required | Native bindings isolated to `host/platform/` and `electron/` (`better-sqlite3`, `@lancedb/lancedb`, `@embedpdf/pdfium`, `@napi-rs/keyring`, `@node-rs/argon2`, `koffi` FFI), paired with prebuilt `f7-native-wasm.wasm` (`wasm32-wasip1`) for document parsing, audio decoding, Starlark, and FSRS — zero Rust toolchain required |
 | **Multi-Surface Parity** | Tauri desktop + Tauri mobile | Shared `src/` UI and `host/` kernel across Desktop (Electron 45), WebUI & PWA (HTTP/WebSocket binary framing + HTTP 206 streaming), and Mobile (Capacitor 8.6 + Web Worker Host + SQLite WASM / OPFS with zero Node runtime dependencies) |

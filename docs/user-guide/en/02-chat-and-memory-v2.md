@@ -21,9 +21,10 @@
      - **Per-CLI model drill-down**: Inside **Local Coding CLI**, drill into any installed CLI to choose **Follow CLI Default**, pick a curated model, or type a custom model ID.
      - **Reasoning Effort**: Select the active model's **Reasoning Effort** directly from the inline radio list (adapts automatically to models that support configurable reasoning depth).
      - **Bottom footer bar**: Toggle **`Web`** (web search), **`Compare`** (multi-select parallel answers), **`Params`** (temperature / sampling controls), and the active **permission preset** (**Cautious / Relaxed / Full access / Danger full access**) in one row.
-4. **Continue cut-off or stopped answers in place**:
-   - If a long answer stops because it hit the output length limit (*"This response may have been cut off before finishing"*) or because you clicked **Stop** (*"Generation stopped — you can continue from here"*), an inline banner appears directly under the reply.
-   - Click **`Continue generating`** to resume seamlessly right inside the same assistant message — appending directly onto the existing reply without inserting an extra user turn.
+4. **Continue cut-off, stopped, or interrupted answers in place**:
+   - If a long answer stops because it hit the output length limit (*"This response may have been cut off before finishing"*), because you clicked **Stop** (*"Generation stopped — you can continue from here"*), or because a mid-stream network/provider error interrupted partial output, an inline banner appears directly under the reply.
+   - Click **`Continue generating`** to resume seamlessly right inside the same assistant message — appending directly onto the existing reply without inserting a phantom user turn or losing your typed draft.
+   - Large pasted images are accounted for cleanly in token estimation (without double-counting raw Base64 bytes), and Turn-1 hot-core tool definitions stay frozen to keep cross-vendor prompt caching warm while external MCP tools load via a deferred catalog.
 5. **Turn answers into study artifacts**:
    - AI can reply with clean interactive study cards, tables, diagrams, or runnable previews alongside normal Markdown — and you can turn any explanation directly into a note, mind map, flashcard batch, or draft question set.
 
@@ -36,7 +37,7 @@
 **What you want to do**: Work with locally installed command-line coding agents directly inside DeepStudent Chat — on a real project folder, with inline approvals, instant turn revert, and optional access to your study context.
 
 1. **Detect built-in CLIs or register custom ones**:
-   - Open **Settings → Tools & extensions → Coding CLI**. DeepStudent auto-detects **6 built-in CLIs**: **Claude Code**, **Codex CLI**, **OpenCode**, **Pi Agent**, **Antigravity CLI**, and **DeepSeek Harness**.
+   - Open **Settings → Tools & extensions → Coding CLI**. DeepStudent auto-detects **6 built-in CLIs**: **Claude Code**, **Codex CLI**, **OpenCode**, **Pi Agent**, **Antigravity CLI**, and **DeepSeek Harness** — dynamically probing live CLI model catalogs with multi-PATH lookup and macOS app-bundled Codex CLI fallback.
    - Click **Configure** on any CLI to override its executable path (**Browse…**) or add extra launch arguments, then click **Save & Test**. You can also add your own **Custom CLI Tools** (**Add Tool**) with a custom `@handle` ID, display name, executable command/path, and default arguments.
 2. **Invoke CLIs inline in Chat**:
    - Select an installed CLI from the T3 selector's **Local Coding CLI** rail, or mention it directly with `@handle` (`@claude`, `@codex`, `@opencode`, `@all`, etc.).
@@ -61,7 +62,7 @@
 2. **Configure goals and layout** (optional):
    - In **Goals & FSRS**, set a **Target Exam Date**, **Daily Budget (min)**, **Target Retention**, and **Default Flashcard Deck**.
    - In **Mounts & Workbench**, choose a **Workbench Layout Preset** (**Chat Focus**, **Split Reader & Chat**, **Split Notes & Chat**, **Practice & Flashcards**, or **Keep Freeform Layout**).
-3. **Choose how memory behaves in this space**: Set **Memory Scope** to control whether chats in this space share global memories or stay completely separated (see the 3-layer scope guide below).
+3. **Choose how memory behaves in this space**: Set **Memory Scope** to control whether chats and retrieval in this space share global memories or stay strictly scoped to the current study space topology (see the 3-layer scope guide below).
 
 **What you get**: Switching Study Spaces restores your course's files, exam countdown badge (`D-14`), search scope, memory boundary, and preferred window layout in a single click.
 
@@ -155,4 +156,4 @@ On Turn 1 of a new session, DeepStudent compiles your active L1 Hard Rules and L
 - Connect PDF highlights, split-pane notes, lectures, and translation → [03 · PDF Reading, Notes, Lectures & Translation](./03-pdf-notes-media-study-loop.md)
 - Turn weak points and chat explanations into FSRS-6 flashcards and daily exam sprints → [04 · Flashcards, FSRS-6, Exam Sprint & Question Sets](./04-flashcards-exams-fsrs.md)
 
-<!-- Baseline: DeepStudent v0.20.10 -->
+<!-- Baseline: DeepStudent v0.20.22 (2026-12-06) -->

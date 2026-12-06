@@ -22,9 +22,9 @@
 
 ### Local-Midnight & Daylight-Saving-Safe Scheduling
 
-- **Late-night friendly day boundary**: In Flashcard **Scheduling** settings, set **Next day starts at (hour)** (default `4` — 4:00 AM) so studying at 1:30 AM still counts cleanly toward today's streak and daily limits.
+- **Dedicated Scheduler Settings tab**: Switch to **Flashcards → Settings** (the fourth top tab alongside **Today**, **Library**, and **Statistics**) to configure daily new/review limits, target retention, learning/relearning steps, and **Next day starts at (hour)** (default `4` — 4:00 AM) so studying at 1:30 AM still counts cleanly toward today's streak and daily limits.
 - **No DST drift**: Daily due boundaries and streaks use local civil-calendar dates, so springing forward or falling back for Daylight Saving Time (or traveling across time zones) never shifts cards by a stray hour or breaks your streak.
-- **Optional on-device personalization**: After a few hundred reviews, open **Personalized Memory Pacing (FSRS Optimizer)** and click **Optimize from my reviews** to tune scheduling to your own forgetting curve — completely offline on your device (click **Restore defaults** anytime).
+- **Optional on-device personalization**: After a few hundred reviews, open **Personalized Memory Pacing (FSRS Optimizer)** in **Flashcards → Settings** and click **Optimize from my reviews** to tune scheduling to your own forgetting curve — completely offline on your device (click **Restore defaults** anytime).
 
 ---
 
@@ -75,9 +75,9 @@
 
 ### Import & Export `.apkg` (Full WebUI Media Parity)
 
-1. In **Flashcards** → **Library**, click **Import .apkg** to import an existing `.apkg` deck, or select cards and click **Export .apkg** (or **Export .csv** for spreadsheets).
+1. In **Flashcards** → **Library**, click **Import .apkg** to import an existing `.apkg` deck (supporting both classic `.apkg` and modern Anki `anki21b` zstd-compressed decks with streaming decompression, media deduplication, and full FSRS scheduling/progress fidelity), or select cards and click **Export .apkg** (or **Export .csv** for spreadsheets).
 2. Right after an `.apkg` import completes, a **post-import quick-study banner** (**Deck imported**) summarizes imported cards, media, and preserved Anki review history with one-click **Start Studying Now** and **Filter Deck in Library** actions.
-3. Card templates, styling, bundled math fonts (KaTeX), and embedded images or audio travel inside the `.apkg` archive.
+3. Card templates (editable in the streamlined 5-tab template editor with live split preview), styling, bundled math fonts (KaTeX), and embedded images or audio travel inside the `.apkg` archive.
 4. Review imported `.apkg` cards anywhere — embedded images and audio render with full parity across both the **Desktop App** and **self-hosted WebUI**.
 
 ### Push Directly to Desktop Anki via AnkiConnect v6
@@ -119,4 +119,4 @@
 - Add custom exam grading rubrics, study workflows, or AI-built study widgets → [05 · Plugins v2, Study Packs & Safe Mode Rescue](./05-plugins-v2-and-safe-mode.md)
 - Keep your flashcard streak synced across laptop, phone, and WebUI → [06 · Backups, Cloud Sync, Mobile & WebUI / PWA](./06-sync-backup-mobile-webui.md)
 
-<!-- Baseline: DeepStudent v0.20.10 -->
+<!-- Baseline: DeepStudent v0.20.22 (2026-12-06) -->

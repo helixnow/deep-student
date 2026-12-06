@@ -30,7 +30,7 @@
 
 ```
 my-plugin/
-  package.json   "engines": { "deepStudent": "^0.11" },
+  package.json   "engines": { "deepStudent": ">=0.20.0 <1.0.0" },
                  "deepStudent": { "manifestVersion": 1, "id": "alice.my-plugin", "platforms": ["desktop"], "host": "./index.ts", "ui": "./dist/ui.js" }
   index.ts       Host 半：definePlugin({ meta: { id, version, provides, ui: './dist/ui.js', remote }, apply })（host/kernel/api.ts）
   ui.tsx         UI 半：definePlugin({ meta: { id, version, host: true }, apply(ctx) { ctx.ui.views.register(…) } })（@deepstudent/ui）

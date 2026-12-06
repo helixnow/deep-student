@@ -80,7 +80,7 @@ host/ + electron/shell/             原样的 Host 与外壳运行时
 | `DS_HOST_PROFILE` | 由 `resolveHostProfile` 决定 | Host profile 覆盖 |
 | `DS_WEB_TRUST_PROXY` | 未设置 | `1` 时无条件采信反向代理写入的 `X-Forwarded-Host` / `X-Forwarded-Proto` / `X-Forwarded-For`；未设置时只对回环来源采信（见 §3.2） |
 
-服务端与桥接自测：`npx vitest run -c vitest.host.config.ts web/tests/`（18 个测试文件 / 152 个用例，覆盖真实 Host RPC、
+服务端与桥接自测：`npx vitest run -c vitest.host.config.ts web/tests/`（19 个测试文件 / 160 个用例，覆盖真实 Host RPC、
 SQLite、二进制 `Uint8Array` IPC 与 `installTauriBridge` 链路，以及鉴权限流、`Secure` Cookie 判定、
 压缩协商、静态缓存、Service Worker、重连、安全模式与 404 语义）。
 
@@ -226,8 +226,8 @@ profile host/profiles/mobile.json: 37 module(s), 0 reach Node-specific dependenc
 
 ```
 node scripts/portability/scan.mjs
-portability: 31 plugins, 1845 production files; 1692 (91.71%) without Node-specific imports,
-1677 (90.89%) runtime-portable; effort ≈ 40.54 person-days
+portability: 31 plugins, 1888 production files; 1732 (91.74%) without Node-specific imports,
+1717 (90.94%) runtime-portable; effort ≈ 41.63 person-days
 ```
 
 也就是说，OPFS 存储、Worker 装配以及 `host/profiles/mobile.json` 内的全部 37 个模块已经完成浏览器运行期去 Node 化；

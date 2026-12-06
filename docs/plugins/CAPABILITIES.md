@@ -4,7 +4,7 @@
 > 与 DeepSeek Harness 的 `docs/capability-seams.md` 对齐：服务是插件之间唯一的跨 lane 编程接口，
 > 命令与事件是面向 UI/main 的线缆。插件编写指南见 `docs/plugins/SDK.md`。
 
-统计：共 45 个桌面模块（30 个业务插件、13 个平台插件、1 个内核插件、1 个外壳插件）、159 个服务 seam、1082 / 1086 条契约命令（已注册 / 总计）、128 个契约事件。
+统计：共 45 个桌面模块（30 个业务插件、13 个平台插件、1 个内核插件、1 个外壳插件）、159 个服务 seam、1086 / 1089 条契约命令（已注册 / 总计）、128 个契约事件。
 
 ## 1. 服务 seam
 
@@ -27,21 +27,21 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `agentVfsResolver` | 插件 | dstu.agent-workspace | dstu.chat-pipeline | dstu.chat | host/plugins/agent-workspace/api.ts | 12 | 9 |
 | `agentWorkspace` | 插件 | dstu.agent-workspace | — | dstu.agent-orchestration<br>dstu.chat-pipeline<br>dstu.media | host/plugins/agent-workspace/api.ts | 12 | 9 |
 | `agentWorkspaceTools` | 插件 | dstu.agent-workspace | — | — | host/plugins/agent-workspace/api.ts | 12 | 9 |
-| `anki` | 插件 | dstu.anki | dstu.chatanki | — | host/plugins/anki/api.ts | 61 | 2 |
+| `anki` | 插件 | dstu.anki | dstu.chatanki | dstu.vfs | host/plugins/anki/api.ts | 61 | 2 |
 | `app` | kernel | kernel（根 context） | — | — | host/kernel/core.ts | 0 | 0 |
 | `appCommandState` | 插件 | dstu.integration | — | dstu.platform.storage<br>dstu.media | host/plugins/integration/api.ts | 0 | 0 |
 | `backendEvents` | kernel | kernel（根 context） | — | — | host/kernel/core.ts | 0 | 0 |
 | `backgroundTasks` | 插件 | dstu.platform.diagnostics | — | dstu.agent-orchestration<br>dstu.backup<br>dstu.chat-pipeline<br>dstu.qbank<br>dstu.review<br>dstu.vfs-index | host/platform/diagnostics/api.ts | 9 | 1 |
 | `backup` | 插件 | dstu.backup | dstu.sync<br>dstu.sync-providers | — | host/plugins/backup/api.ts | 33 | 2 |
-| `browser` | 插件 | dstu.browser | — | dstu.agent-orchestration<br>dstu.chat | host/plugins/browser/api.ts | 37 | 13 |
+| `browser` | 插件 | dstu.browser | — | dstu.agent-orchestration<br>dstu.chat | host/plugins/browser/api.ts | 39 | 13 |
 | `browserSurface` | 插件 | **缺失** | — | dstu.browser | host/plugins/browser/api.ts | 0 | 0 |
-| `browserToolPolicy` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 37 | 13 |
+| `browserToolPolicy` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 39 | 13 |
 | `chat.send@1` | 插件 | dstu.chat-pipeline | — | — | host/plugins/chat-pipeline/api.ts | 0 | 0 |
 | `chatankiTools` | 插件 | dstu.chatanki | — | — | host/plugins/chatanki/api.ts | 0 | 1 |
 | `chatAttachmentErrors` | 插件 | dstu.chat | — | — | host/plugins/chat/api.ts | 107 | 6 |
 | `chatPipeline` | 插件 | dstu.chat-pipeline | dstu.plugin-workshop | dstu.agent-orchestration<br>dstu.memory | host/plugins/chat-pipeline/api.ts | 0 | 0 |
 | `chatPipelineHooks` | 插件 | dstu.chat-pipeline | — | dstu.chat-pipeline | host/plugins/chat-pipeline/api.ts | 0 | 0 |
-| `chatRetrievalScope` | 插件 | dstu.chat | — | — | host/plugins/chat/api.ts | 107 | 6 |
+| `chatRetrievalScope` | 插件 | dstu.chat | — | dstu.chat-pipeline | host/plugins/chat/api.ts | 107 | 6 |
 | `chatSession` | 插件 | dstu.chat | dstu.chat-pipeline<br>dstu.plugin-workshop | dstu.agent-orchestration<br>dstu.agent-workspace<br>dstu.anki | host/plugins/chat/api.ts | 107 | 6 |
 | `chatState` | 插件 | dstu.chat | — | dstu.agent-mesh<br>dstu.agent-orchestration<br>dstu.chat-pipeline | host/plugins/chat/api.ts | 107 | 6 |
 | `chatToolRuntime` | 插件 | **缺失** | — | dstu.chat-pipeline | host/plugins/chat-pipeline/api.ts | 0 | 0 |
@@ -53,16 +53,16 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `declarativeAssets` | kernel | kernel（根 context） | — | — | — | 0 | 0 |
 | `diagnostics` | 插件 | dstu.platform.diagnostics | — | — | host/platform/diagnostics/api.ts | 9 | 1 |
 | `docs` | 插件 | dstu.media | — | dstu.agent-workspace<br>dstu.chat-pipeline<br>dstu.qbank<br>dstu.vfs<br>dstu.vfs-repos | host/plugins/media/api.ts | 75 | 7 |
-| `dstu` | 插件 | dstu.vfs | — | — | host/plugins/vfs/portable.ts | 58 | 6 |
+| `dstu` | 插件 | dstu.vfs | — | — | host/plugins/vfs/portable.ts | 59 | 6 |
 | `dstuPluginInstaller` | kernel | kernel（根 context） | dstu.plugin-workshop | — | host/kernel/plugin-admin.ts | 0 | 0 |
-| `dstuUpload` | 插件 | dstu.vfs | — | — | — | 58 | 6 |
+| `dstuUpload` | 插件 | dstu.vfs | — | — | — | 59 | 6 |
 | `embedding@1` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
 | `essayGrading` | 插件 | dstu.llm | — | dstu.review | host/plugins/llm/api.ts | 26 | 24 |
 | `examSheetSession` | 插件 | dstu.media | — | dstu.qbank | host/plugins/media/api.ts | 75 | 7 |
 | `externalLlmConfigs` | 插件 | dstu.platform.storage | — | — | host/platform/storage/api.ts | 33 | 0 |
 | `featureFlags` | 插件 | dstu.platform.storage | dstu.browser | dstu.agent-skills<br>dstu.notes | host/platform/storage/api.ts | 33 | 0 |
 | `fileManagerPaths` | 插件 | dstu.platform.storage | — | dstu.platform.backup-config<br>dstu.media | host/platform/storage/api.ts | 33 | 0 |
-| `files` | 插件 | dstu.platform.files | — | dstu.agent-skills<br>dstu.backup<br>dstu.media<br>dstu.qbank<br>dstu.sync-providers<br>dstu.sync-support<br>dstu.vfs-handlers | host/platform/files/api.ts | 0 | 0 |
+| `files` | 插件 | dstu.platform.files | — | dstu.agent-skills<br>dstu.backup<br>dstu.chat-pipeline<br>dstu.media<br>dstu.qbank<br>dstu.sync-providers<br>dstu.sync-support<br>dstu.vfs-handlers | host/platform/files/api.ts | 0 | 0 |
 | `governance` | 插件 | dstu.backup | — | dstu.agent-workspace<br>dstu.notes | host/plugins/backup/api.ts | 33 | 2 |
 | `gradingRubrics` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
 | `hpiasResearch` | 插件 | dstu.memory | — | — | host/plugins/memory/api.ts | 34 | 3 |
@@ -100,25 +100,25 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `llmStreamEvents` | 插件 | dstu.llm | — | dstu.chat-pipeline | host/plugins/llm/api.ts | 26 | 24 |
 | `llmStreaming` | 插件 | dstu.llm | — | dstu.anki<br>dstu.qbank | host/plugins/llm/api.ts | 26 | 24 |
 | `llmUsage` | 插件 | dstu.platform.storage | — | dstu.chat-pipeline | host/platform/storage/api.ts | 33 | 0 |
-| `llmWebSearchFallback` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 37 | 13 |
+| `llmWebSearchFallback` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 39 | 13 |
 | `log` | 插件 | dstu.platform.log | dstu.platform.secrets<br>dstu.platform.storage<br>dstu.browser<br>dstu.mcp<br>dstu.memory | — | host/platform/log/api.ts | 14 | 1 |
-| `mastery` | 插件 | dstu.review | dstu.sync | dstu.memory<br>dstu.qbank<br>dstu.review | host/plugins/review/api.ts | 70 | 1 |
+| `mastery` | 插件 | dstu.review | dstu.sync | dstu.memory<br>dstu.qbank<br>dstu.review | host/plugins/review/api.ts | 71 | 1 |
 | `masteryProfileSink` | 插件 | dstu.memory | — | dstu.review | host/plugins/memory/api.ts<br>host/plugins/review/api.ts | 34 | 3 |
 | `mcp` | 插件 | dstu.mcp | — | dstu.agent-skills<br>dstu.chat-pipeline | host/plugins/mcp/api.ts | 23 | 13 |
-| `media` | 插件 | dstu.media | — | dstu.memory | host/plugins/media/api.ts | 75 | 7 |
+| `media` | 插件 | dstu.media | — | dstu.media<br>dstu.memory<br>dstu.vfs | host/plugins/media/api.ts | 75 | 7 |
 | `mediaTranscriber` | 插件 | dstu.media | — | — | host/plugins/media/api.ts<br>host/plugins/vfs-index/api.ts | 75 | 7 |
-| `memory` | 插件 | dstu.memory | — | dstu.chat-pipeline | host/plugins/memory/api.ts | 34 | 3 |
+| `memory` | 插件 | dstu.memory | — | dstu.chat-pipeline<br>dstu.review | host/plugins/memory/api.ts | 34 | 3 |
 | `memoryConfig` | 插件 | dstu.memory | — | dstu.vfs | host/plugins/memory/api.ts | 34 | 3 |
 | `memoryProvider` | 插件 | dstu.memory | — | dstu.chat-pipeline<br>dstu.review | host/plugins/memory/api.ts | 34 | 3 |
-| `memoryRetrieval` | 插件 | dstu.memory | — | — | host/plugins/memory/api.ts | 34 | 3 |
+| `memoryRetrieval` | 插件 | dstu.memory | — | dstu.review | host/plugins/memory/api.ts | 34 | 3 |
 | `memoryToolMetadata` | 插件 | dstu.memory | — | — | host/plugins/memory/api.ts | 34 | 3 |
-| `mindmapXml` | 插件 | dstu.native | — | — | host/platform/native/xml/api.ts | 0 | 0 |
+| `mindmapXml` | 插件 | dstu.native | — | dstu.vfs | host/platform/native/xml/api.ts | 0 | 0 |
 | `nativeArgon2` | 插件 | dstu.native | — | — | host/platform/native/argon2/api.ts | 0 | 0 |
 | `nativeAudio` | 插件 | dstu.native | — | dstu.media | host/platform/native/audio/api.ts | 0 | 0 |
 | `nativeCompression` | 插件 | dstu.native | dstu.sync | dstu.anki | host/platform/native/compression/api.ts | 0 | 0 |
 | `nativeFsrs` | 插件 | dstu.native | — | dstu.review | host/platform/native/fsrs/api.ts | 0 | 0 |
 | `nativeHeic` | 插件 | dstu.native | — | dstu.media | host/platform/native/heic/api.ts | 0 | 0 |
-| `nativeImage` | 插件 | dstu.native | dstu.llm | dstu.media<br>dstu.qbank<br>dstu.vfs-repos | host/platform/native/image/api.ts | 0 | 0 |
+| `nativeImage` | 插件 | dstu.native | dstu.llm | dstu.chat-pipeline<br>dstu.media<br>dstu.qbank<br>dstu.vfs-repos | host/platform/native/image/api.ts | 0 | 0 |
 | `nativeOffice` | 插件 | dstu.native | — | dstu.agent-skills<br>dstu.media | host/platform/native/office/api.ts | 0 | 0 |
 | `nativeOfficeText` | 插件 | dstu.native | — | dstu.media<br>dstu.vfs-repos | host/platform/native/office/api.ts | 0 | 0 |
 | `nativeOfficeWriter` | 插件 | dstu.native | — | dstu.media<br>dstu.qbank | host/platform/native/office/api.ts | 0 | 0 |
@@ -132,10 +132,10 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `nativeWindowsFiles` | 插件 | dstu.native | — | dstu.agent-skills<br>dstu.agent-workspace<br>dstu.chat-pipeline | host/platform/native/windows/api.ts | 0 | 0 |
 | `nativeWindowsSandbox` | 插件 | dstu.native | — | — | host/platform/native/windows/sandbox-api.ts | 0 | 0 |
 | `noteAssets` | 插件 | dstu.platform.storage | — | — | host/platform/storage/api.ts | 33 | 0 |
-| `notes` | 插件 | dstu.notes | dstu.memory<br>dstu.sync<br>dstu.sync-support<br>dstu.vfs<br>dstu.vfs-handlers | dstu.media<br>dstu.qbank<br>dstu.vfs-repos | host/plugins/notes/api.ts<br>host/plugins/vfs/portable.ts | 81 | 9 |
+| `notes` | 插件 | dstu.notes | dstu.memory<br>dstu.sync<br>dstu.sync-support<br>dstu.vfs<br>dstu.vfs-handlers | dstu.chat-pipeline<br>dstu.media<br>dstu.qbank<br>dstu.vfs-repos | host/plugins/notes/api.ts<br>host/plugins/vfs/portable.ts | 81 | 9 |
 | `ocr` | 插件 | dstu.media | — | — | host/plugins/media/api.ts | 75 | 7 |
 | `pageRasterizer` | 插件 | dstu.media | — | dstu.qbank | host/plugins/media/api.ts | 75 | 7 |
-| `paperLibrary` | 插件 | dstu.vfs | — | — | host/plugins/vfs/portable.ts | 58 | 6 |
+| `paperLibrary` | 插件 | dstu.vfs | — | — | host/plugins/vfs/portable.ts | 59 | 6 |
 | `paths` | 插件 | dstu.platform.paths | dstu.sync-startup<br>dstu.platform.files<br>dstu.platform.log<br>dstu.platform.secrets<br>dstu.platform.backup-config<br>dstu.platform.storage<br>dstu.agent-mesh<br>dstu.agent-skills<br>dstu.anki<br>dstu.media<br>dstu.plugin-workshop<br>dstu.qbank<br>dstu.sync<br>dstu.sync-providers<br>dstu.vfs-repos | dstu.backup<br>dstu.chat-pipeline | host/platform/paths/api.ts | 0 | 0 |
 | `pendingMemoryCandidates` | 插件 | dstu.anki | — | — | host/plugins/anki/api.ts | 61 | 2 |
 | `pluginAgentTools` | kernel | kernel（根 context） | — | dstu.agent-skills | host/kernel/plugin-agent-tools.ts | 0 | 0 |
@@ -151,10 +151,10 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `questionImportVision` | 插件 | dstu.media | — | — | host/plugins/media/api.ts | 75 | 7 |
 | `retrieval` | 插件 | dstu.vfs-index | dstu.vfs-handlers | dstu.memory | host/plugins/vfs-index/api.ts | 3 | 7 |
 | `retrievalCancellable` | 插件 | dstu.vfs-index | — | — | host/plugins/vfs-index/api.ts | 3 | 7 |
-| `review` | 插件 | dstu.review | dstu.chatanki | dstu.anki<br>dstu.memory | host/plugins/review/api.ts | 70 | 1 |
-| `reviewPlan` | 插件 | dstu.review | — | dstu.memory<br>dstu.qbank | host/plugins/review/api.ts | 70 | 1 |
-| `reviewSchedulers` | 插件 | dstu.review | — | — | host/plugins/review/api.ts | 70 | 1 |
-| `runtimeRoots` | 插件 | dstu.agent-workspace | — | dstu.browser<br>dstu.chat-pipeline<br>dstu.media | host/plugins/agent-workspace/api.ts | 12 | 9 |
+| `review` | 插件 | dstu.review | dstu.chatanki | dstu.anki<br>dstu.memory<br>dstu.vfs | host/plugins/review/api.ts | 71 | 1 |
+| `reviewPlan` | 插件 | dstu.review | — | dstu.memory<br>dstu.qbank | host/plugins/review/api.ts | 71 | 1 |
+| `reviewSchedulers` | 插件 | dstu.review | — | — | host/plugins/review/api.ts | 71 | 1 |
+| `runtimeRoots` | 插件 | dstu.agent-workspace | — | dstu.browser<br>dstu.chat-pipeline<br>dstu.media<br>dstu.vfs | host/plugins/agent-workspace/api.ts | 12 | 9 |
 | `secrets` | 插件 | dstu.platform.secrets | dstu.platform.settings<br>dstu.platform.storage<br>dstu.backup<br>dstu.llm<br>dstu.mcp<br>dstu.sync<br>dstu.sync-providers | dstu.media | host/platform/secrets/api.ts | 11 | 1 |
 | `settings` | 插件 | dstu.platform.settings | dstu.plugins<br>dstu.platform.backup-config<br>dstu.agent-orchestration<br>dstu.agent-skills<br>dstu.agent-workspace<br>dstu.backup<br>dstu.browser<br>dstu.chat-pipeline<br>dstu.chatanki<br>dstu.llm<br>dstu.llm-providers<br>dstu.mcp<br>dstu.media<br>dstu.memory<br>dstu.plugin-services<br>dstu.vfs-handlers | dstu.shell<br>dstu.anki<br>dstu.chat<br>dstu.notes<br>dstu.plugin-workshop<br>dstu.vfs<br>dstu.vfs-index | host/platform/settings/api.ts | 11 | 0 |
 | `shell` | kernel | kernel（根 context） | — | — | host/kernel/core.ts | 0 | 0 |
@@ -170,8 +170,8 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `translation` | 插件 | dstu.translation | — | — | host/plugins/translation/api.ts | 6 | 24 |
 | `uiEvents` | kernel | kernel（根 context） | — | — | host/kernel/core.ts | 0 | 0 |
 | `vector` | 插件 | dstu.vector | — | — | host/platform/vector/api.ts | 0 | 0 |
-| `vfs` | 插件 | dstu.vfs | dstu.chat<br>dstu.vfs-handlers | dstu.agent-workspace<br>dstu.chat-pipeline<br>dstu.media<br>dstu.memory | host/plugins/vfs/portable.ts | 58 | 6 |
-| `vfsDatabase` | 插件 | dstu.vfs | dstu.llm<br>dstu.sync<br>dstu.vfs-handlers | dstu.shell<br>dstu.anki<br>dstu.browser<br>dstu.media<br>dstu.memory<br>dstu.vfs<br>dstu.vfs-repos | host/plugins/vfs/portable.ts | 58 | 6 |
+| `vfs` | 插件 | dstu.vfs | dstu.chat<br>dstu.vfs-handlers | dstu.agent-workspace<br>dstu.chat-pipeline<br>dstu.media<br>dstu.memory | host/plugins/vfs/portable.ts | 59 | 6 |
+| `vfsDatabase` | 插件 | dstu.vfs | dstu.llm<br>dstu.sync<br>dstu.vfs-handlers | dstu.shell<br>dstu.anki<br>dstu.browser<br>dstu.media<br>dstu.memory<br>dstu.review<br>dstu.vfs<br>dstu.vfs-repos | host/plugins/vfs/portable.ts | 59 | 6 |
 | `vfsHooks` | 插件 | dstu.vfs-handlers | — | — | host/plugins/vfs-handlers/api.ts | 157 | 6 |
 | `vfsIndex` | 插件 | dstu.vfs-index | dstu.vfs<br>dstu.vfs-handlers | dstu.browser<br>dstu.media<br>dstu.qbank | host/plugins/vfs-index/api.ts | 3 | 7 |
 | `vfsIndexMaintenance` | 插件 | dstu.vfs-index | dstu.vfs-handlers | — | host/plugins/vfs-index/api.ts | 3 | 7 |
@@ -181,8 +181,8 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `vfsUnitBuilder` | 插件 | dstu.vfs-index | dstu.vfs-handlers | dstu.browser<br>dstu.vfs | — | 3 | 7 |
 | `vfsWorker` | 插件 | dstu.vfs-repos | — | — | host/plugins/vfs-repos/types/services.ts | 0 | 0 |
 | `virtualFilePolicy` | 插件 | dstu.platform.storage | — | dstu.vfs | host/platform/storage/api.ts | 33 | 0 |
-| `webpageToolPolicy` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 37 | 13 |
-| `webSearch` | 插件 | dstu.browser | dstu.mcp | — | host/plugins/mcp/api.ts | 37 | 13 |
+| `webpageToolPolicy` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 39 | 13 |
+| `webSearch` | 插件 | dstu.browser | dstu.mcp | — | host/plugins/mcp/api.ts | 39 | 13 |
 
 说明：平台插件（`host/platform/*`）与 kernel 服务也列入表中；kernel 服务挂在根 context，插件无需 inject。
 服务版本见提供方 `api.ts` 导出的描述对象（如 `export const ankiService = { name: 'anki', version: '1.0.0' }`）。
@@ -283,6 +283,7 @@ graph LR
   s_anki(["anki"]):::service
   p_dstu_anki -->|provides| s_anki
   s_anki -->|inject| p_dstu_chatanki
+  s_anki -.->|get| p_dstu_vfs
   s_appCommandState(["appCommandState"]):::service
   p_dstu_integration -->|provides| s_appCommandState
   s_appCommandState -.->|get| p_dstu_platform_storage
@@ -323,6 +324,7 @@ graph LR
   s_chatPipelineHooks -.->|get| p_dstu_chat_pipeline
   s_chatRetrievalScope(["chatRetrievalScope"]):::service
   p_dstu_chat -->|provides| s_chatRetrievalScope
+  s_chatRetrievalScope -.->|get| p_dstu_chat_pipeline
   s_chatSession(["chatSession"]):::service
   p_dstu_chat -->|provides| s_chatSession
   s_chatSession -->|inject| p_dstu_chat_pipeline
@@ -389,6 +391,7 @@ graph LR
   p_dstu_platform_files -->|provides| s_files
   s_files -.->|get| p_dstu_agent_skills
   s_files -.->|get| p_dstu_backup
+  s_files -.->|get| p_dstu_chat_pipeline
   s_files -.->|get| p_dstu_media
   s_files -.->|get| p_dstu_qbank
   s_files -.->|get| p_dstu_sync_providers
@@ -534,12 +537,15 @@ graph LR
   s_mcp -.->|get| p_dstu_chat_pipeline
   s_media(["media"]):::service
   p_dstu_media -->|provides| s_media
+  s_media -.->|get| p_dstu_media
   s_media -.->|get| p_dstu_memory
+  s_media -.->|get| p_dstu_vfs
   s_mediaTranscriber(["mediaTranscriber"]):::service
   p_dstu_media -->|provides| s_mediaTranscriber
   s_memory(["memory"]):::service
   p_dstu_memory -->|provides| s_memory
   s_memory -.->|get| p_dstu_chat_pipeline
+  s_memory -.->|get| p_dstu_review
   s_memoryConfig(["memoryConfig"]):::service
   p_dstu_memory -->|provides| s_memoryConfig
   s_memoryConfig -.->|get| p_dstu_vfs
@@ -549,10 +555,12 @@ graph LR
   s_memoryProvider -.->|get| p_dstu_review
   s_memoryRetrieval(["memoryRetrieval"]):::service
   p_dstu_memory -->|provides| s_memoryRetrieval
+  s_memoryRetrieval -.->|get| p_dstu_review
   s_memoryToolMetadata(["memoryToolMetadata"]):::service
   p_dstu_memory -->|provides| s_memoryToolMetadata
   s_mindmapXml(["mindmapXml"]):::service
   p_dstu_native -->|provides| s_mindmapXml
+  s_mindmapXml -.->|get| p_dstu_vfs
   s_nativeArgon2(["nativeArgon2"]):::service
   p_dstu_native -->|provides| s_nativeArgon2
   s_nativeAudio(["nativeAudio"]):::service
@@ -571,6 +579,7 @@ graph LR
   s_nativeImage(["nativeImage"]):::service
   p_dstu_native -->|provides| s_nativeImage
   s_nativeImage -->|inject| p_dstu_llm
+  s_nativeImage -.->|get| p_dstu_chat_pipeline
   s_nativeImage -.->|get| p_dstu_media
   s_nativeImage -.->|get| p_dstu_qbank
   s_nativeImage -.->|get| p_dstu_vfs_repos
@@ -625,6 +634,7 @@ graph LR
   s_notes -->|inject| p_dstu_sync_support
   s_notes -->|inject| p_dstu_vfs
   s_notes -->|inject| p_dstu_vfs_handlers
+  s_notes -.->|get| p_dstu_chat_pipeline
   s_notes -.->|get| p_dstu_media
   s_notes -.->|get| p_dstu_qbank
   s_notes -.->|get| p_dstu_vfs_repos
@@ -686,6 +696,7 @@ graph LR
   s_review -->|inject| p_dstu_chatanki
   s_review -.->|get| p_dstu_anki
   s_review -.->|get| p_dstu_memory
+  s_review -.->|get| p_dstu_vfs
   s_reviewPlan(["reviewPlan"]):::service
   p_dstu_review -->|provides| s_reviewPlan
   s_reviewPlan -.->|get| p_dstu_memory
@@ -697,6 +708,7 @@ graph LR
   s_runtimeRoots -.->|get| p_dstu_browser
   s_runtimeRoots -.->|get| p_dstu_chat_pipeline
   s_runtimeRoots -.->|get| p_dstu_media
+  s_runtimeRoots -.->|get| p_dstu_vfs
   s_secrets(["secrets"]):::service
   p_dstu_platform_secrets -->|provides| s_secrets
   s_secrets -->|inject| p_dstu_platform_settings
@@ -804,6 +816,7 @@ graph LR
   s_vfsDatabase -.->|get| p_dstu_browser
   s_vfsDatabase -.->|get| p_dstu_media
   s_vfsDatabase -.->|get| p_dstu_memory
+  s_vfsDatabase -.->|get| p_dstu_review
   s_vfsDatabase -.->|get| p_dstu_vfs
   s_vfsDatabase -.->|get| p_dstu_vfs_repos
   s_vfsHooks(["vfsHooks"]):::service
@@ -887,7 +900,7 @@ graph LR
 | `dstu.agent-workspace` | L05-agent-workspace | 业务 | `agentApproval`<br>`agentWorkspace`<br>`agentWorkspaceTools`<br>`agentVfsResolver`<br>`agentCompletionOutbox`<br>`runtimeRoots`<br>`agentTransformSandbox`<br>`agentCardReadScope` | `settings`<br>`storage` | 12 | host/plugins/agent-workspace/index.ts |
 | `dstu.anki` | L16-anki | 业务 | `anki`<br>`pendingMemoryCandidates` | `paths`<br>`storage` | 61 | host/plugins/anki/index.ts |
 | `dstu.backup` | L21-backup-governance | 业务 | `backup`<br>`governance`<br>`cloudConfig` | `storage`<br>`settings`<br>`secrets` | 33 | host/plugins/backup/index.ts |
-| `dstu.browser` | L19-mcp-browser | 业务 | `webSearch`<br>`llmWebSearchFallback`<br>`browser`<br>`browserToolPolicy`<br>`webpageToolPolicy` | `settings`<br>`storage`<br>`log`<br>`featureFlags` | 37 | host/plugins/browser/index.ts |
+| `dstu.browser` | L19-mcp-browser | 业务 | `webSearch`<br>`llmWebSearchFallback`<br>`browser`<br>`browserToolPolicy`<br>`webpageToolPolicy` | `settings`<br>`storage`<br>`log`<br>`featureFlags` | 39 | host/plugins/browser/index.ts |
 | `dstu.chat` | L04-chat-session | 业务 | `chatState`<br>`chatSession`<br>`chatAttachmentErrors`<br>`chatRetrievalScope`<br>`chatWorkerRuntime` | `storage`<br>`vfs` | 107 | host/plugins/chat/index.ts |
 | `dstu.chat-pipeline` | L03-chat-pipeline | 业务 | `chatPipeline`<br>`chatPipelineHooks`<br>`chat.send@1` | `nativeTokenizer`<br>`chatSession`<br>`settings`<br>`storage`<br>`vfsRepo`<br>`agentVfsResolver` | 0 | host/plugins/chat-pipeline/index.ts |
 | `dstu.chatanki` | L24-chatanki | 业务 | `chatankiTools` | `settings`<br>`review`<br>`llm`<br>`anki` | 0 | host/plugins/chatanki/index.ts |
@@ -901,12 +914,12 @@ graph LR
 | `dstu.plugin-services` | — | 业务 | `pluginSecrets`<br>`pluginNotify`<br>`pluginSchedule`<br>`studyData` | `settings` | 0 | host/plugins/plugin-services/index.ts |
 | `dstu.plugin-workshop` | — | 业务 | `pluginWorkshop` | `paths`<br>`agentTools`<br>`chatSession`<br>`chatPipeline`<br>`dstuPluginInstaller` | 0 | host/plugins/plugin-workshop/index.ts |
 | `dstu.qbank` | L14-qbank | 业务 | `qbank` | `storage`<br>`paths` | 88 | host/plugins/qbank/index.ts |
-| `dstu.review` | L15-review-analytics | 业务 | `mastery`<br>`review`<br>`reviewPlan`<br>`reviewSchedulers` | `storage` | 70 | host/plugins/review/index.ts |
+| `dstu.review` | L15-review-analytics | 业务 | `mastery`<br>`review`<br>`reviewPlan`<br>`reviewSchedulers` | `storage` | 71 | host/plugins/review/index.ts |
 | `dstu.sync` | L20-sync | 业务 | `sync` | `storage`<br>`paths`<br>`notes`<br>`backup`<br>`syncProvider`<br>`secrets`<br>`vfsDatabase`<br>`syncSupport`<br>`nativeCompression`<br>`vfsRepo`<br>`mastery` | 31 | host/plugins/sync/index.ts |
 | `dstu.sync-providers` | L23-sync-providers | 业务 | `syncProvider` | `secrets`<br>`backup`<br>`paths` | 14 | host/plugins/sync-providers/index.ts |
 | `dstu.sync-support` | L20-sync | 业务 | `syncSupport` | `storage`<br>`notes`<br>`vfsRepo` | 0 | host/plugins/sync-support/index.ts |
 | `dstu.translation` | L02-llm-manager | 业务 | `translation` | `llm`<br>`llmCodexAuth`<br>`llmHttp` | 6 | host/plugins/translation/index.ts |
-| `dstu.vfs` | L13-vfs-api | 业务 | `vfsDatabase`<br>`vfs`<br>`dstu`<br>`dstuUpload`<br>`paperLibrary` | `storage`<br>`notes`<br>`vfsRepo`<br>`vfsIndex` | 58 | host/plugins/vfs/index.ts |
+| `dstu.vfs` | L13-vfs-api | 业务 | `vfsDatabase`<br>`vfs`<br>`dstu`<br>`dstuUpload`<br>`paperLibrary` | `storage`<br>`notes`<br>`vfsRepo`<br>`vfsIndex` | 59 | host/plugins/vfs/index.ts |
 | `dstu.vfs-handlers` | L13-vfs-api | 业务 | `vfsHooks`<br>`vfsRefText` | `vfsDatabase`<br>`vfs`<br>`vfsRepo`<br>`vfsMaintenance`<br>`notes`<br>`vfsIndex`<br>`vfsIndexMaintenance`<br>`vfsUnitBuilder`<br>`retrieval`<br>`settings` | 157 | host/plugins/vfs-handlers/index.ts |
 | `dstu.vfs-index` | L12-vfs-index | 业务 | `lanceEngine`<br>`retrieval`<br>`retrievalCancellable`<br>`vfsIndex`<br>`vfsUnitBuilder`<br>`vfsIndexMaintenance` | `storage` | 3 | host/plugins/vfs-index/index.ts |
 | `dstu.vfs-repos` | L11-vfs-repos | 业务 | `vfsRepo`<br>`vfsMaintenance`<br>`vfsWorker` | `storage`<br>`paths` | 0 | host/plugins/vfs-repos/index.ts |
@@ -1252,7 +1265,7 @@ graph LR
 
 </details>
 
-<details><summary><code>dstu.browser</code>（37）</summary>
+<details><summary><code>dstu.browser</code>（39）</summary>
 
 - `get_cn_whitelist_config`
 - `get_provider_strategies_config`
@@ -1276,6 +1289,8 @@ graph LR
 - `browser_get_surface_host_mode`
 - `browser_content_user_input`
 - `browser_take_over`
+- `browser_share_tab`
+- `browser_resume_agent_control`
 - `browser_snapshot`
 - `browser_click`
 - `browser_type`
@@ -1773,7 +1788,7 @@ graph LR
 
 </details>
 
-<details><summary><code>dstu.review</code>（70）</summary>
+<details><summary><code>dstu.review</code>（71）</summary>
 
 - `study_time_add`
 - `study_time_range`
@@ -1782,6 +1797,7 @@ graph LR
 - `fsrs_get_due`
 - `fsrs_preview_intervals`
 - `fsrs_rate`
+- `fsrs_get_last_undoable_review`
 - `fsrs_undo_last_review`
 - `fsrs_suspend_card`
 - `fsrs_bury_card`
@@ -1914,7 +1930,7 @@ graph LR
 
 </details>
 
-<details><summary><code>dstu.vfs</code>（58）</summary>
+<details><summary><code>dstu.vfs</code>（59）</summary>
 
 - `dstu_parse_path`
 - `dstu_watch`
@@ -1974,6 +1990,7 @@ graph LR
 - `vfs_upload_file`
 - `vfs_update_file_content`
 - `vfs_download_paper`
+- `vfs_import_directory`
 
 </details>
 
@@ -2332,9 +2349,15 @@ graph LR
 
 无。
 
-### 5.7 命令声明与契约（未知 0，重复 0，契约未注册 4）
+### 5.7 命令声明与契约（未知 1，重复 0，契约未注册 4）
 
-契约中已定义但桌面 profile 未注册（已注册 1082 / 总计 1086）：
+契约中不存在：
+
+| 插件 | 命令 |
+| --- | --- |
+| `dstu.vfs` | `vfs_import_directory` |
+
+契约中已定义但桌面 profile 未注册（已注册 1086 / 总计 1089）：
 
 | 命令 | lane |
 | --- | --- |
@@ -2362,7 +2385,7 @@ graph LR
 | `chat.send@1` | dstu.chat-pipeline |
 | `embedding@1` | dstu.llm |
 
-### 5.10 已提供但无运行时消费方（67）
+### 5.10 已提供但无运行时消费方（64）
 
 提供方已注册服务，但除提供方自身外没有 `inject` / `ctx.get` 使用；可能是生产路径未接线，需确认。
 
@@ -2381,7 +2404,6 @@ graph LR
 | `chatankiTools` | dstu.chatanki |
 | `chatAttachmentErrors` | dstu.chat |
 | `chatPipelineHooks` | dstu.chat-pipeline |
-| `chatRetrievalScope` | dstu.chat |
 | `dataSpace` | dstu.platform.storage |
 | `diagnostics` | dstu.platform.diagnostics |
 | `dstu` | dstu.vfs |
@@ -2408,9 +2430,7 @@ graph LR
 | `llmReranker` | dstu.llm |
 | `llmWebSearchFallback` | dstu.browser |
 | `mediaTranscriber` | dstu.media |
-| `memoryRetrieval` | dstu.memory |
 | `memoryToolMetadata` | dstu.memory |
-| `mindmapXml` | dstu.native |
 | `nativeArgon2` | dstu.native |
 | `nativeProtobuf` | dstu.native |
 | `nativeSqliteBusy` | dstu.native |

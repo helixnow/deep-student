@@ -12,7 +12,7 @@
 2. **Connect an AI provider**:
    - **Already configured**: If your workspace or self-hosted server already has a model configured, you will see an **AI service is ready** card and can jump straight in (click **Manage AI Models** anytime later).
    - **Fastest setup (Welcome dialog)**: Use the embedded **Connect an AI Service** card right inside the Welcome dialog — switch between **Paste Key** (paste an API key or a `ccswitch://` import link) and **Import Tools**, then click **Connect & Set Up** to auto-detect the provider, probe available models, and assign study feature slots automatically.
-   - **15 built-in providers** (**Settings → Model Service**): Click **Open AI Settings** to configure any of the **15 built-in providers** — including **SiliconFlow**, **OpenCode Go**, **DeepSeek**, **Alibaba Qwen**, **Zhipu AI**, **ByteDance Doubao**, **MiniMax**, **Moonshot AI**, **OpenAI**, **Codex** (ChatGPT OAuth), **Anthropic**, **Mistral**, **NVIDIA**, **Xiaomi MiMo**, and **Google Gemini**. Paste your key, click **Save API key** first, and then click **Test Connection**.
+   - **15 built-in providers** (**Settings → Model Service**): Click **Open AI Settings** to configure any of the **15 built-in providers** — including **SiliconFlow**, **OpenCode Go**, **DeepSeek**, **Alibaba Qwen**, **Zhipu AI**, **ByteDance Doubao**, **MiniMax**, **Moonshot AI**, **OpenAI**, **Codex** (ChatGPT OAuth), **Anthropic**, **Mistral**, **NVIDIA**, **Xiaomi MiMo**, and **Google Gemini**. Paste your key, click **Save API key** first, and then click **Test Connection**. *(Saved keys stay strictly isolated on your device and ask for confirmation before clearing.)*
    - **Add Provider (19 custom provider types)**: Need **OpenRouter**, **xAI (Grok)**, **Baidu ERNIE**, or a keyless local **Ollama** server (toggle **No API key required**)? Click **Add Provider** in **Settings → Model Service** and choose from **19 provider types** (including **General Adapter** and **Custom**).
    - **Import Tools** (**Settings → Model Service** or the Welcome dialog): Run a one-click local scan on Desktop for **CC Switch**, **Magpie**, **OpenCode**, **Claude Code**, and **Codex**, pick `.db` / `.sql` / `.json` / `.toml` / `.env` config or backup files (**Select Config File**), or paste `ccswitch://` deep links directly into the key box. DeepStudent automatically filters out local proxy takeover placeholders so only real upstream providers are imported, and supports incremental re-sync (**Re-sync All** / **Import Selected**) as your configs evolve.
    - **Local coding CLIs (Desktop)**: If you already have local coding CLIs installed on Desktop (such as Claude Code, Codex CLI, or OpenCode), you can also invoke them directly inside Chat without duplicating API keys — see [02 · AI Chat, Study Spaces & Memory v2](./02-chat-and-memory-v2.md).
@@ -26,7 +26,7 @@
 
 ## Know Your Workspace in 30 Seconds
 
-On Desktop (and on desktop-width WebUI browsers), DeepStudent opens in **Study Desktop** — a multi-window workspace built for keeping a textbook, your notes, and AI side by side:
+On Desktop (and on desktop-width WebUI browsers), DeepStudent opens in **Study Desktop** — a multi-window workspace with adaptive Liquid Glass surfaces and a unified top navigation bar built for keeping a textbook, your notes, and AI side by side:
 
 - **Dock** (bottom bar): Launch and switch between apps, or click **All Apps** to see everything. On narrow screens or while typing, you can click **Collapse Dock** (or use the compact bottom handle pill) to keep the screen clear.
 - **4 one-click stage presets** (top bar): Rearrange windows instantly for what you are doing right now:
@@ -116,4 +116,4 @@ On Desktop (and on desktop-width WebUI browsers), DeepStudent opens in **Study D
 - Master PDF annotations, Notes backlinks, lectures, and translation → [03 · PDF Reading, Notes, Lectures & Translation](./03-pdf-notes-media-study-loop.md)
 - Sync across your laptop, phone, and self-hosted WebUI → [06 · Backups, Cloud Sync, Mobile & WebUI / PWA](./06-sync-backup-mobile-webui.md)
 
-<!-- Baseline: DeepStudent v0.20.10 -->
+<!-- Baseline: DeepStudent v0.20.22 (2026-12-06) -->

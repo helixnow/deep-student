@@ -20,13 +20,13 @@
    - Toggle **Fit single column (185%)** to make two-column journal PDFs effortless to read.
    - Click **Read alongside chat** to open AI next to the PDF with page context attached automatically.
    - Click **Ask about a region** and drag over any diagram, table, or equation: choose **Ask AI** to transcribe it into clean LaTeX or a Markdown table, or **Pin Reference** to float the figure on screen while you read later pages.
-3. **Highlight with 5 semantic colors (`1`–`5`)**: Select text and press a number key (or click a color swatch) to tag meaning as you read:
+3. **Highlight with 5 semantic colors (`1`–`5`)**: Select text to open the unified desktop selection popover (5-color highlights, notes, citations, drag-to-mindmap, and AI actions with bottom-edge auto-flip) or press a number key to tag meaning as you read:
    - `1` — **Yellow · Core Claim (1)**
    - `2` — **Green · Methodology (2)**
    - `3` — **Blue · Definition & Context (3)**
    - `4` — **Red · Limitation & Question (4)**
    - `5` — **Purple · Formula & Metric (5)**
-   - Click **Add note** on any highlight to jot down a question or takeaway, and filter your **Highlights** sidebar by keyword or color anytime.
+   - Click **Add note** on any highlight to jot down a question or takeaway, and filter your **Highlights** sidebar by keyword or color anytime. *(Desktop PDF and EPUB sidebars slide as GPU-composited overlay drawers so toggling them never reflows the page, and desktop page navigation sits cleanly in the topbar center.)*
 
 *(Note: Text highlighting is paused while a page is manually rotated in the viewer — restore the original orientation to add new text highlights.)*
 
@@ -68,8 +68,8 @@ When you keep multiple similarly titled notes open at once — for example, `Cal
 - Type `[[` anywhere to link to another note (and explore connections in the local link graph).
 - Press `Backspace` / `⌘+Backspace` / `Delete` on a focused note in the Notes list to move it safely to Trash.
 - Press `⌘/Ctrl+K` while editing a note: when the caret is not on a link or word, it forwards straight to the global **Command Palette** so you never lose quick navigation.
-- Ask AI to polish, expand, or organize a note: AI presents edits as clear block-by-block suggestions you can review and undo cleanly instead of silently overwriting your writing.
-- Turn any finished note straight into a **Mind Map** or a batch of **Flashcards** from the note toolbar.
+- Ask AI to polish, expand, or organize a note: AI presents edits as clear block-by-block non-destructive review suggestions you can inspect and undo cleanly instead of silently overwriting your writing.
+- Currency symbols and LaTeX math expressions are preserved with AST-accurate escaping during edits, and you can open **Export PDF / Print Preview** directly from the note menu or turn any finished note straight into a **Mind Map** or a batch of **Flashcards**.
 
 ---
 
@@ -79,7 +79,7 @@ When you keep multiple similarly titled notes open at once — for example, `Cal
 
 ![Media Studio with timestamped transcript and lecture notes](../images/en/media-desktop-light.webp)
 
-1. **Import and add a transcript**: Drag a video/audio file (or supported lecture link) into **Media Studio**. Click **Transcribe** — or if you already have subtitles, use **Import subtitle file…** from the item menu to import **`.srt`, `.vtt`, `.ass`, `.txt`, or Bilibili `.json`** files directly and skip transcription time and cost. Non-subtitle files are rejected cleanly instead of corrupting the transcript, and importing over an existing transcript asks for overwrite confirmation (**Replace existing subtitles?**).
+1. **Import and add a transcript**: Drag a video/audio file, `.url` shortcut, or supported lecture link into **Media Studio** (you can also paste a Bilibili lecture link directly in Chat for the AI Agent to parse and import). Local videos automatically bind matching `.srt` files in the same folder; click **Transcribe** — or if you already have subtitles, use **Import subtitle file…** from the item menu to import **`.srt`, `.vtt`, `.ass`, `.txt`, or Bilibili `.json`** files directly and skip transcription time and cost. Non-subtitle files are rejected cleanly instead of corrupting the transcript, and importing over an existing transcript asks for overwrite confirmation (**Replace existing subtitles?**).
 2. **Use Grounded Companion Q&A while watching**:
    - Open the **Ask** tab beside the player and click **Ask about what I just watched** (or type your own question).
    - Companion Q&A automatically anchors its answer to your **current playhead timestamp and active chapter** (`At mm:ss (Chapter: ...)`), pulling the nearby transcript lines so the explanation stays strictly grounded in what the speaker actually said, and renders full **Markdown + KaTeX math** cleanly.
@@ -115,4 +115,4 @@ When you keep multiple similarly titled notes open at once — for example, `Cal
 - Schedule your new highlights, lecture takeaways, and notes for long-term retention → [04 · Flashcards, FSRS-6, Exam Sprint & Question Sets](./04-flashcards-exams-fsrs.md)
 - Pair your phone to read notes and review on the go → [06 · Backups, Cloud Sync, Mobile & WebUI / PWA](./06-sync-backup-mobile-webui.md)
 
-<!-- Baseline: DeepStudent v0.20.10 -->
+<!-- Baseline: DeepStudent v0.20.22 (2026-12-06) -->

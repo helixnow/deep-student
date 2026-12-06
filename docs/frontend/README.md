@@ -29,15 +29,15 @@
 
 | 欠账 | 存量 | 对应规则 |
 |---|---|---|
-| `text-[Npx]` 等硬编码字号（不随界面字号缩放） | 816（棘轮基线） | `ds-components/no-arbitrary-font-size`（全局 warn，`src/components/ui/**` error；`npm run check:lint-ratchet` 冻结） |
-| JSX `className` / `style` 中的硬编码颜色（hex、`rgb()`/`hsl()` 字面量、`bg-[#…]` 等） | 22（棘轮基线） | `ds-components/no-hardcoded-color`（warn；`npm run check:lint-ratchet` 冻结）；见 [design-tokens.md §颜色](./design-tokens.md#color) |
-| `z-[N]` 与内联 `style.zIndex` 数字魔数 | 28（棘轮基线） | `ds-components/no-arbitrary-z-index`（warn；`npm run check:lint-ratchet` 冻结）；见 [design-tokens.md §z-index](./design-tokens.md#z-index) |
+| `text-[Npx]` 等硬编码字号（不随界面字号缩放） | 543（棘轮基线） | `ds-components/no-arbitrary-font-size`（全局 warn，`src/components/ui/**` error；`npm run check:lint-ratchet` 冻结） |
+| JSX `className` / `style` 中的硬编码颜色（hex、`rgb()`/`hsl()` 字面量、`bg-[#…]` 等） | 18（棘轮基线） | `ds-components/no-hardcoded-color`（warn；`npm run check:lint-ratchet` 冻结）；见 [design-tokens.md §颜色](./design-tokens.md#color) |
+| `z-[N]` 与内联 `style.zIndex` 数字魔数 | 22（棘轮基线） | `ds-components/no-arbitrary-z-index`（warn；`npm run check:lint-ratchet` 冻结）；见 [design-tokens.md §z-index](./design-tokens.md#z-index) |
 | Tailwind 原色板类（`bg-gray-100`、`text-blue-500`、`bg-white` 等） | 2400+ | 无 lint |
 | 内联 `style={{…}}` 对象 | 1000 | 无 lint；仅允许运行时计算值 |
-| 原生 `<button>`（lint 生效范围内） | 754（棘轮基线） | `ds-components/no-native-button`（warn；`npm run check:lint-ratchet` 冻结） |
-| `CommonTooltip` 调用点 | 44 个文件 | `ds-components/no-legacy-tooltip`（error，存量按 `scripts/lint/eslint-rules/common-tooltip.allowlist.json` 豁免） |
-| `CustomScrollArea`（已 `@deprecated`）调用点 | 228 个文件 | 无 lint |
-| coarse 触控散点覆盖 | 1515（棘轮基线，另豁免 7 个文件） | `ds-components/coarse-touch-target`（全局 warn，`input-bar` error；`npm run check:lint-ratchet` 冻结，白名单见 `scripts/lint/eslint-rules/coarse-touch-target.allowlist.json`） |
+| 原生 `<button>`（lint 生效范围内） | 553（棘轮基线） | `ds-components/no-native-button`（warn；`npm run check:lint-ratchet` 冻结） |
+| `CommonTooltip` 调用点 | 43 个文件（白名单） | `ds-components/no-legacy-tooltip`（error，存量按 `scripts/lint/eslint-rules/common-tooltip.allowlist.json` 豁免） |
+| `CustomScrollArea`（已 `@deprecated`）调用点 | 194 个文件 | 无 lint |
+| coarse 触控散点覆盖 | 907（棘轮基线，另豁免 7 个文件） | `ds-components/coarse-touch-target`（全局 warn，`input-bar` error；`npm run check:lint-ratchet` 冻结，白名单见 `scripts/lint/eslint-rules/coarse-touch-target.allowlist.json`） |
 
 ## 其他参考
 

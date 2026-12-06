@@ -51,7 +51,7 @@ Host 半（Cordis 插件，跑在 Host 进程里），以及可选的 UI 半（�
   "name": "@alice/deepstudent-plugin-greeter",
   "version": "1.0.0",
   "type": "module",
-  "engines": { "deepStudent": "^0.11" },
+  "engines": { "deepStudent": ">=0.20.0 <1.0.0" },
   "deepStudent": { "manifestVersion": 1, "id": "alice.greeter", "platforms": ["desktop"], "host": "./index.ts" }
 }
 ```
