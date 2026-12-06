@@ -10,6 +10,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.23](https://github.com/helixnow/deep-student/compare/v0.20.22...v0.20.23) (2026-12-06)
+
+
+### Features
+
+* **browser:** upgrade next-gen agent browser engine, security hardening, and study workflow ([#616](https://github.com/helixnow/deep-student/issues/616)) ([ddcdaee](https://github.com/helixnow/deep-student/commit/ddcdaeec69a48018ead9d1a18f72a8e016e78a49))
+* **mindmap:** SOTA 10k-node architecture, mixed/fishbone layouts, BVH culling, pure SVG/Mermaid/FreeMind IO, and flyweight outline ([#618](https://github.com/helixnow/deep-student/issues/618)) ([8b7edae](https://github.com/helixnow/deep-student/commit/8b7edaed59f1ec23837ca79b34972eead74feea9))
+
+
+### Bug Fixes
+
+* **android:** use safe-zone adaptive foreground and white background for launcher icon ([#611](https://github.com/helixnow/deep-student/issues/611)) ([ece33df](https://github.com/helixnow/deep-student/commit/ece33dfb5bb4bc09bc1209f812e6521e3b1bf3f9))
+* harden learning workflows, anti-spoiler practice, multi-profile routing, and responsive UI ([#619](https://github.com/helixnow/deep-student/issues/619)) ([c61fbb5](https://github.com/helixnow/deep-student/commit/c61fbb5a364a9a99aa1acde37b8320f85428eb43))
+* resolve Android APKG import, Windows drag growth, midnight sprint due date, and plugin manager refresh races ([#613](https://github.com/helixnow/deep-student/issues/613)) ([d95292f](https://github.com/helixnow/deep-student/commit/d95292f86fcc3d58160c65f084f7fc6489e2d7f8))
+
 ## [0.20.22](https://github.com/helixnow/deep-student/compare/v0.20.21...v0.20.22) (2026-12-05)
 
 
