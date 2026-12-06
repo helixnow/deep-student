@@ -203,7 +203,7 @@ class RecordingCheckpointPort implements CheckpointPort {
   async revertToCheckpoint(
     _rootPath: string,
     target: MeshCheckpointRecord | string,
-    options?: { paths?: string[] },
+    options?: { paths?: string[]; postTurnHashes?: Record<string, string> },
   ): Promise<{ revertedPaths: string[]; skippedUserModifiedPaths: string[] }> {
     const ref = typeof target === 'string' ? target : target.ref;
     this.reverted.push({ ref, paths: options?.paths });
@@ -560,6 +560,7 @@ describe('MeshOrchestrator, Tools, PromptHook & Cordis Host Plugin', () => {
       async runAfterReply() {},
     };
 
+    const checkpoints = new RecordingCheckpointPort();
     const host = await createTestHost({
       provide: {
         paths: { appDataDir: ':memory:' },
@@ -577,7 +578,7 @@ describe('MeshOrchestrator, Tools, PromptHook & Cordis Host Plugin', () => {
             inMemoryDb: true,
             swarmCoalesceMs: 25,
             ports: {
-              checkpoints: new RecordingCheckpointPort(),
+              checkpoints,
               adapters: new TestAdapterRegistry({
                 claude: {
                   adapter: claudeAdapter,
@@ -668,7 +669,9 @@ describe('MeshOrchestrator, Tools, PromptHook & Cordis Host Plugin', () => {
       ]);
       expect(turn.status).toBe('idle');
 
-      const snap = await callRemote<{ checkpoints: Array<{ checkpointId: string }> }>(
+      const snap = await callRemote<{
+        checkpoints: Array<{ checkpointId: string; kind: 'before' | 'after'; ref: string }>;
+      }>(
         'getSessionSnapshot',
         [{ sessionId: 'chat-multi' }],
       );
@@ -679,12 +682,24 @@ describe('MeshOrchestrator, Tools, PromptHook & Cordis Host Plugin', () => {
       ]);
       expect(diff.totalAdditions).toBe(28);
 
+      const afterCheckpoint = snap.checkpoints.find((c) => c.kind === 'after')!;
+      const beforeCheckpoint = snap.checkpoints.find((c) => c.kind === 'before')!;
+      expect(afterCheckpoint).toBeDefined();
+      expect(beforeCheckpoint).toBeDefined();
+
       const revertRes = await callRemote<{
         revertedPaths: string[];
         skippedUserModifiedPaths: string[];
-      }>('revertCheckpoint', [{ checkpointId: snap.checkpoints[0]!.checkpointId }]);
+      }>('revertCheckpoint', [{ checkpointId: afterCheckpoint.checkpointId }]);
       expect(revertRes.revertedPaths).toEqual(['src/parser.ts']);
       expect(revertRes.skippedUserModifiedPaths).toEqual(['src/user-hand-edited.ts']);
+      expect(checkpoints.reverted.at(-1)?.ref).toBe(beforeCheckpoint.ref);
+
+      // Partial/skipped revert must NOT lock out retries by persisting revertedAt
+      const snapAfterSkippedRevert = await callRemote<{
+        threads: Array<{ threadId: string; revertedAt?: number }>;
+      }>('getSessionSnapshot', [{ sessionId: 'chat-multi' }]);
+      expect(snapAfterSkippedRevert.threads[0]?.revertedAt).toBeUndefined();
 
       // 5) Execute registered `AgentToolExecutor` (`mesh_delegate_agent`, `mesh_swarm_control`, `mesh_inspect_changes`)
       const executors = executorRegistry.all();

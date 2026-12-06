@@ -462,12 +462,28 @@ const CallerDistribution: React.FC<{ data: CallerTypeSummary[] }> = ({ data }) =
     const total = data.reduce((sum, c) => sum + Number(c.requestCount), 0);
     return [...data]
       .sort((a, b) => Number(b.requestCount) - Number(a.requestCount))
-      .map((c, i) => ({
-        name: c.displayName || getCallerDisplayName(c.callerType, t),
-        value: Number(c.requestCount),
-        percent: formatPercentage(Number(c.requestCount), total),
-        fill: CHART_COLORS[i % CHART_COLORS.length],
-      }));
+      .map((c, i) => {
+        const localized = c.callerType ? getCallerDisplayName(c.callerType, t) : '';
+        const hasLocalized =
+          Boolean(c.callerType) &&
+          Boolean(localized) &&
+          localized !== c.callerType &&
+          localized !== `callerTypes.${c.callerType}` &&
+          localized !== `llm_usage:callerTypes.${c.callerType}`;
+        const name = hasLocalized
+          ? localized
+          : c.displayName === '文本嵌入'
+            ? getCallerDisplayName('embedding', t)
+            : c.displayName === '其他'
+              ? getCallerDisplayName('other', t)
+              : c.displayName || localized;
+        return {
+          name,
+          value: Number(c.requestCount),
+          percent: formatPercentage(Number(c.requestCount), total),
+          fill: CHART_COLORS[i % CHART_COLORS.length],
+        };
+      });
   }, [data, t]);
 
   return (

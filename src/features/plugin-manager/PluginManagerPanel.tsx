@@ -464,13 +464,13 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
         setUrlDialogOpen(false);
         setUrlInput('');
       } else if (result?.status === 'rejected') {
-        setUrlError(result.detail || result.code);
+        setUrlError(describeManagerError(t, result.code, result.detail).explanation);
       } else if (result?.status === 'rolled-back') {
-        setUrlError(result.reason);
+        setUrlError(describeManagerError(t, 'PLUGIN_INSTALL_FAILED', result.reason).explanation);
       } else {
         const snapshotError = controller.getSnapshot().error;
         if (snapshotError) {
-          setUrlError(snapshotError.detail ?? snapshotError.code);
+          setUrlError(describeManagerError(t, snapshotError.code, snapshotError.detail).explanation);
         }
       }
     } finally {

@@ -213,18 +213,20 @@ export function ServerListItem({
           </div>
         </div>
 
-        {/* 右侧单行操作簇 + 启停开关 */}
+        {/* 右侧单行操作簇 + 启停开关（窄容器 <480px 始终将操作收进下方展开条，避免把启停开关挤出卡片） */}
         <div className="flex shrink-0 items-center gap-2">
           <div
             className={cn(
-              'flex items-center gap-1 transition-opacity duration-100',
-              showActions || isExpanded
+              'hidden @[480px]:flex items-center gap-1 transition-opacity duration-100',
+              isExpanded
                 ? 'opacity-100'
-                : 'opacity-0 pointer-events-none [@media(pointer:coarse)]:opacity-100 [@media(pointer:coarse)]:pointer-events-auto'
+                : showActions
+                  ? 'opacity-100'
+                  : 'opacity-0 pointer-events-none [@media(pointer:coarse)]:opacity-100 [@media(pointer:coarse)]:pointer-events-auto',
             )}
           >
             {!(actionsWarm || isExpanded) ? (
-              <div className="h-7" style={{ width: isBuiltin ? 28 : 124 }} aria-hidden="true" />
+              <div className="hidden h-7 @[480px]:block" style={{ width: isBuiltin ? 28 : 124 }} aria-hidden="true" />
             ) : (
               <>
                 <DsButton
@@ -313,6 +315,70 @@ export function ServerListItem({
           )}
         </div>
       </div>
+
+      {/* 窄容器 (<480px) 展开时的紧凑操作条：与头部开关分离，确保 360px 零横向溢出 */}
+      {isExpanded && (
+        <div
+          className="flex flex-wrap items-center gap-1 border-t border-border/30 px-3 py-1.5 @[480px]:hidden"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <DsButton
+            variant="ghost"
+            size="sm"
+            onClick={() => onToggleExpand(expandedPanel === 'preview' ? null : 'preview')}
+            className={cn('gap-1 text-xs', expandedPanel === 'preview' && 'text-primary bg-primary/10')}
+            aria-label={t('settings:mcp_descriptions.action_preview')}
+          >
+            <Eye className="h-3.5 w-3.5" />
+            <span>{t('settings:mcp_descriptions.action_preview')}</span>
+          </DsButton>
+          {!isBuiltin && (
+            <>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                onClick={onTest}
+                disabled={disableTest || isTesting}
+                className="gap-1 text-xs"
+                aria-label={t('settings:mcp_descriptions.action_test')}
+              >
+                {isTesting ? (
+                  <ArrowClockwise className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+                ) : (
+                  <Flask className="h-3.5 w-3.5" />
+                )}
+                <span>{t('settings:mcp_descriptions.action_test')}</span>
+              </DsButton>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  if (onEditInPanel) {
+                    onEditInPanel();
+                  } else {
+                    onToggleExpand(expandedPanel === 'edit' ? null : 'edit');
+                  }
+                }}
+                className={cn('gap-1 text-xs', expandedPanel === 'edit' && 'text-primary bg-primary/10')}
+                aria-label={t('settings:a11y.edit')}
+              >
+                <PencilSimple className="h-3.5 w-3.5" />
+                <span>{t('settings:mcp_descriptions.action_edit')}</span>
+              </DsButton>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                onClick={() => setConfirmingDelete(true)}
+                className="gap-1 text-xs hover:text-destructive"
+                aria-label={t('settings:a11y.delete')}
+              >
+                <Trash className="h-3.5 w-3.5" />
+                <span>{t('settings:mcp_descriptions.action_delete')}</span>
+              </DsButton>
+            </>
+          )}
+        </div>
+      )}
 
       {/* 展开区域 - 仅预览 */}
       {isExpanded && expandedPanel === 'preview' && (

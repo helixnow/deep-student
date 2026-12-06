@@ -29,6 +29,7 @@ import { assetResponse } from '../../electron/shell/asset-protocol.ts';
 import { checkRendererMessage, MAX_LOCAL_INVOKE_PAYLOAD, type MainToRenderer } from '../../electron/shell/bridge-messages.ts';
 import { deriveScopes, type DerivedScopes } from '../../electron/shell/capabilities.ts';
 import { invalidArgs, missingKey, ShellCommandError } from '../../electron/shell/errors.ts';
+import { emitToFilter } from '../../electron/shell/events.ts';
 import type { PendingInvoke, ProtocolSink } from '../../electron/shell/host.ts';
 import { resolveHostProfile } from '../../electron/shell/host-profile.ts';
 import { hostPathEnv, resolveShellOsDirs, type ShellOsDirMap } from '../../electron/shell/os-dirs.ts';
@@ -1031,38 +1032,73 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
     const bridge = new InProcessHostBridge({
       onEvent: (event) => {
         syncPluginUiFromEvent(event);
-        if (event.event === 'acr:bridge-request' && tabs.size === 0) {
-          let reqPayload: Record<string, unknown> | null = null;
-          if (event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload)) {
-            reqPayload = event.payload as Record<string, unknown>;
-          } else if (typeof event.payloadJson === 'string') {
-            try {
-              const parsed = JSON.parse(event.payloadJson) as unknown;
-              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                reqPayload = parsed as Record<string, unknown>;
+        if (event.event === 'acr:bridge-request') {
+          const matchedListeners = runtime.listeners.collect(
+            event.event,
+            emitToFilter(event.target),
+            runtime.windows.labels(),
+          );
+          let hasActiveListener = false;
+          for (const [label] of matchedListeners) {
+            if (label === 'main') {
+              for (const tab of tabs.values()) {
+                if (tab.ws.open) {
+                  hasActiveListener = true;
+                  break;
+                }
               }
-            } catch {
-              reqPayload = null;
+            } else if (tabs.get(label)?.ws.open) {
+              hasActiveListener = true;
             }
+            if (hasActiveListener) break;
           }
-          if (reqPayload?.command === 'probe' && typeof reqPayload.correlationId === 'string') {
-            const corrId = reqPayload.correlationId;
-            const token = typeof reqPayload.bridgeToken === 'string' ? reqPayload.bridgeToken : undefined;
-            queueMicrotask(() => {
-              bridge.sendMessage({
-                kind: 'frontend-event',
-                event: `acr:bridge-response:${corrId}`,
-                payload: {
-                  correlationId: corrId,
-                  ...(token !== undefined ? { bridgeToken: token } : {}),
-                  ok: true,
-                  data: { state: 'closed', windowId: null },
-                },
-                target: { kind: 'Any' },
-                source: { window: 'main', webview: 'main' },
+          if (!hasActiveListener) {
+            let reqPayload: Record<string, unknown> | null = null;
+            if (event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload)) {
+              reqPayload = event.payload as Record<string, unknown>;
+            } else if (typeof event.payloadJson === 'string') {
+              try {
+                const parsed = JSON.parse(event.payloadJson) as unknown;
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                  reqPayload = parsed as Record<string, unknown>;
+                }
+              } catch (err) {
+                void err;
+                reqPayload = null;
+              }
+            }
+            if (
+              reqPayload &&
+              typeof reqPayload.correlationId === 'string' &&
+              typeof reqPayload.bridgeToken === 'string'
+            ) {
+              const corrId = reqPayload.correlationId;
+              const token = reqPayload.bridgeToken;
+              const isProbe = reqPayload.command === 'probe';
+              queueMicrotask(() => {
+                if (bridge !== activeBridge || !bridge.readyState) return;
+                bridge.sendMessage({
+                  kind: 'frontend-event',
+                  event: `acr:bridge-response:${corrId}`,
+                  payload: isProbe
+                    ? {
+                        correlationId: corrId,
+                        bridgeToken: token,
+                        ok: true,
+                        data: { state: 'closed', windowId: null },
+                      }
+                    : {
+                        correlationId: corrId,
+                        bridgeToken: token,
+                        ok: false,
+                        error: 'NO_FRONTEND_BRIDGE: no active WebUI tab is listening for ACR bridge requests',
+                      },
+                  target: { kind: 'Any' },
+                  source: { window: 'main', webview: 'main' },
+                });
               });
-            });
-            return;
+              return;
+            }
           }
         }
         const payloadJson =

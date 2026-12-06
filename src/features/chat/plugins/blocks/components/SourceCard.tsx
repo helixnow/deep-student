@@ -178,12 +178,27 @@ export const SourceCard: React.FC<SourceCardProps> = ({
             )}
           </div>
 
-          {/* 来源类型标签 */}
-          <div className="flex items-center gap-1 mt-0.5">
-            <Icon size={12} className="text-muted-foreground" />
-            <span className="text-xs text-muted-foreground">
-              {typeLabel}
+          {/* 来源类型与学术元信息标签 */}
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 mt-0.5 text-xs text-muted-foreground">
+            <span className="inline-flex items-center gap-1">
+              <Icon size={12} className="text-muted-foreground" />
+              <span>
+                {isAcademic && typeof source.metadata?.academicSource === 'string'
+                  ? source.metadata.academicSource
+                  : typeLabel}
+              </span>
             </span>
+            {isAcademic && typeof source.metadata?.year === 'number' && source.metadata.year > 0 && (
+              <span className="tabular-nums">· {source.metadata.year}</span>
+            )}
+            {isAcademic && typeof source.metadata?.citationCount === 'number' && (
+              <span className="tabular-nums">
+                · {t('blocks.academicSearch.citationsCount', {
+                  count: source.metadata.citationCount,
+                  defaultValue: `${source.metadata.citationCount.toLocaleString()} 引用`,
+                })}
+              </span>
+            )}
           </div>
         </div>
 

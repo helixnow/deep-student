@@ -166,8 +166,8 @@ export function PluginCard({
     : autoUninstalled || fault
       ? 'manager.problemStatus'
       : pluginStatusKey(plugin, uiStatus, safeMode);
-  // 还没被允许的插件实际上不在运行：开关如实显示为关，由「允许并启用」打开。
-  const switchChecked = pendingEnabled ?? (plugin.enabled && !consentRequired);
+  // 还没被允许或启用失败已被熔断停用的插件实际上不在运行：开关如实显示为关。
+  const switchChecked = pendingEnabled ?? (plugin.enabled && !consentRequired && !(fault !== null && plugin.runtime === 'stopped'));
   // 安全模式下禁止启用社区插件，但允许停用已启用的社区插件以隔离排查故障。
   const switchDisabled = busy || !supported || (blockedBySafeMode && !switchChecked);
   const additions = pluginAdditions(plugin, livePoints);
@@ -301,7 +301,7 @@ export function PluginCard({
             <Export className="size-3.5" aria-hidden="true" />{t('card.exportShort')}
           </DsButton>
         ) : null}
-        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground/70" data-testid="plugin-card-origin">
+        <span className="min-w-[5rem] flex-1 truncate text-xs text-muted-foreground/70" data-testid="plugin-card-origin">
           {pluginProvenance(plugin, t)}{plugin.version && plugin.version !== '—' ? ` · v${plugin.version}` : ''}
         </span>
         <AppMenu>

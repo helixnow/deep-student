@@ -1103,10 +1103,19 @@ export class CliAgentProber {
         }
       } else if (driver === 'opencode') {
         const xdgConfig = this.env.XDG_CONFIG_HOME || path.join(this.homeDir, '.config');
-        const [rawJson, cliModelsRes] = await Promise.all([
+        const modelsTimeoutMs = Math.min(4_000, this.timeoutMs + 1_000);
+        const [rawJson, initialCliModelsRes] = await Promise.all([
           this.readTextFile(path.join(xdgConfig, 'opencode', 'opencode.json')),
-          this.safeRun(resolvedCommand, ['models'], Math.min(4_000, this.timeoutMs + 1_000)),
+          this.safeRun(resolvedCommand, ['models', '--standalone'], modelsTimeoutMs),
         ]);
+        let cliModelsRes = initialCliModelsRes;
+        if (
+          !cliModelsRes.notFound &&
+          !cliModelsRes.timedOut &&
+          (cliModelsRes.exitCode !== 0 || !cliModelsRes.stdout.trim())
+        ) {
+          cliModelsRes = await this.safeRun(resolvedCommand, ['models'], modelsTimeoutMs);
+        }
         if (rawJson) {
           const parsed = JSON.parse(rawJson) as Record<string, unknown>;
           if (typeof parsed.model === 'string' && parsed.model.trim()) {
@@ -1116,10 +1125,14 @@ export class CliAgentProber {
           if (typeof parsed.small_model === 'string' && parsed.small_model.trim()) {
             addConfig(parsed.small_model.trim());
           }
-          if (parsed.provider && typeof parsed.provider === 'object') {
-            for (const [providerId, providerVal] of Object.entries(
-              parsed.provider as Record<string, unknown>,
-            )) {
+          const providerMap =
+            parsed.provider && typeof parsed.provider === 'object'
+              ? (parsed.provider as Record<string, unknown>)
+              : parsed.providers && typeof parsed.providers === 'object'
+                ? (parsed.providers as Record<string, unknown>)
+                : null;
+          if (providerMap) {
+            for (const [providerId, providerVal] of Object.entries(providerMap)) {
               if (!providerVal || typeof providerVal !== 'object') continue;
               const modelsObj = (providerVal as Record<string, unknown>).models;
               if (modelsObj && typeof modelsObj === 'object') {

@@ -19,6 +19,7 @@ import {
 } from '../../hooks/useAvailableModels';
 import { inferCapabilities } from '@/utils/modelCapabilities';
 import { isAvailableChatModel } from '@/utils/chatModelEligibility';
+import { resolveDistinctModelDisplayLabel } from '@/utils/modelDisplayLabel';
 import { LOG_PREFIX, adapterConsole as console } from './diagnostics';
 import type { NormalizedChatModelSelection } from './requestHelpers';
 import type { TauriAdapterHost } from './adapterHost';
@@ -248,7 +249,11 @@ export async function normalizeChatModelSelection(
   const effectiveModelId = normalizedOverrideId || normalizedModelId;
   await host.ensureModelMetadataReady(effectiveModelId);
   const modelInfo = getModelInfoByConfigId(effectiveModelId);
-  const modelDisplayName = modelInfo?.model || modelInfo?.name || effectiveModelId;
+  const modelDisplayName =
+    resolveDistinctModelDisplayLabel(modelInfo, getCachedModels()) ||
+    modelInfo?.model ||
+    modelInfo?.name ||
+    effectiveModelId;
   // 用户固定的模型已被删除 / 停用（不在当前可用列表）而被回退替换
   const trimmedPinned = candidateModelId?.trim();
   const pinnedModelUnavailable = Boolean(

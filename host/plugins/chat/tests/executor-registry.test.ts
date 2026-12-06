@@ -124,8 +124,8 @@ describe('tools/executor_registry.rs through provided chatSession factory', () =
       // Host-only plugin workshop builds: multi-round generate/compile needs the long watchdog.
       if (['dstu_plugin_propose_install', 'dstu_plugin_validate'].includes(bare)) return 600;
       if (['web_search', 'arxiv_search', 'scholar_search', 'web_fetch', 'rag_search', 'multimodal_search', 'unified_search'].includes(bare)) return 180;
-      // Host-only network probes: same watchdog as the legacy web-search family.
-      if (['llm_config_models_fetch', 'llm_config_test', 'dstu_config_search_test'].includes(bare)) return 180;
+      // Host-only network probes & long-running browser workflows: same 180s watchdog as the legacy web-search family.
+      if (['llm_config_models_fetch', 'llm_config_test', 'dstu_config_search_test', 'browser_batch', 'browser_save_page', 'browser_import_download'].includes(bare)) return 180;
       if (bare === 'cite_format') return 30;
       if (['webpage_save', 'docx_create', 'pptx_create', 'xlsx_create', 'docx_to_spec', 'pptx_to_spec', 'xlsx_to_spec', 'docx_replace_text', 'pptx_replace_text', 'xlsx_replace_text'].includes(bare)) return 300;
       if (bare === 'chatanki_wait') return 3660;

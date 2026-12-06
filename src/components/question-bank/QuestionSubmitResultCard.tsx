@@ -15,6 +15,7 @@ import { MarkdownRenderer, StreamingMarkdownRenderer } from '@/features/chat/com
 import { formatAnswerMathMarkdown } from '@/components/practice/practiceAnswerText';
 import { GradingDiagnosticsView } from '@/components/practice/GradingDiagnosticsView';
 import { QuestionFollowUpBar } from '@/components/practice/QuestionFollowUpBar';
+import { QuestionAnswerImagesBlock } from './QuestionMediaPrimitives';
 import { ImageAnswerDisplay } from '@/components/question-types';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import type { useQbankAiGrading } from '@/hooks/useQbankAiGrading';
@@ -31,6 +32,7 @@ export interface QuestionSubmitResultCardProps {
   structuredRevealsAnswer: boolean;
   onRetry: () => void;
   currentQuestion: Question;
+  questionImageUrls?: Record<string, string>;
   sessionId: string;
   selectedAnswer: string;
   extraClassName?: string;
@@ -51,6 +53,7 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
   structuredRevealsAnswer,
   onRetry,
   currentQuestion,
+  questionImageUrls,
   sessionId,
   selectedAnswer,
   extraClassName,
@@ -342,6 +345,12 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
             isCorrect={submitResult?.isCorrect}
           />
         </>
+      )}
+      {currentQuestion.images && currentQuestion.images.length > 0 && questionImageUrls && (
+        <QuestionAnswerImagesBlock
+          images={currentQuestion.images}
+          imageUrls={questionImageUrls}
+        />
       )}
       {aiGrading.state.diagnostics?.status === 'completed' && (
         <GradingDiagnosticsView diagnostics={aiGrading.state.diagnostics} />

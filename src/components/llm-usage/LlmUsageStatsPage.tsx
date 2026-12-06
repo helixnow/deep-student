@@ -165,7 +165,8 @@ export const LlmUsageStatsPage: React.FC<LlmUsageStatsPageProps> = ({ onBack, em
   };
 
   const getCallerDisplayName = (callerType: string): string => {
-    const key = `callerTypes.${callerType}`;
+    const normalized = callerType.startsWith('other:') ? 'other' : callerType;
+    const key = `callerTypes.${normalized}`;
     const translated = t(key);
     return translated !== key ? translated : callerType;
   };

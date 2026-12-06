@@ -1027,6 +1027,26 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
 
     const snippetText = sanitizeSnippet(entry.item.snippet);
     const domain = extractDomain(entry.item.link);
+    const academicMeta = entry.item.academicMeta;
+    const academicMetaParts: string[] = [];
+    if (academicMeta?.sourceLabel) academicMetaParts.push(academicMeta.sourceLabel);
+    if (academicMeta?.year !== undefined) academicMetaParts.push(String(academicMeta.year));
+    if (academicMeta?.citationCount !== undefined) {
+      academicMetaParts.push(
+        t('chatV2:blocks.academicSearch.citationsCount', {
+          count: academicMeta.citationCount,
+          defaultValue: `${academicMeta.citationCount.toLocaleString()} 引用`,
+        }),
+      );
+    }
+    const footerMetaText =
+      academicMetaParts.length > 0
+        ? academicMetaParts.join(' · ')
+        : (domain ?? groupLabelOf(entry.item.origin));
+    const footerMetaTitle =
+      academicMetaParts.length > 0
+        ? [academicMetaParts.join(' · '), domain].filter(Boolean).join(' · ')
+        : (domain ?? undefined);
 
     return (
       <div
@@ -1063,9 +1083,9 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
         <div className="flex items-center justify-between gap-2 mt-auto pt-1.5 border-t border-border/50">
           <span
             className="usp-card-meta truncate"
-            title={domain ?? undefined}
+            title={footerMetaTitle}
           >
-            {domain ?? groupLabelOf(entry.item.origin)}
+            {footerMetaText}
           </span>
           {renderItemAction(entry.item, true)}
         </div>

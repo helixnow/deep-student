@@ -330,7 +330,7 @@
     "answerLabel": "答案:",
     "questionCreated": "题目已创建",
     "emptyChoosePath": "选择一种方式开始构建你的题目集",
-    "emptyCreateDesc": "逐题手动编辑，支持九种题型",
+    "emptyCreateDesc": "逐题手动编辑，支持十三种题型",
     "emptyImportDesc": "拍照、截图或文档，AI 自动识别题目",
     "emptyCsvDesc": "从 CSV 表格批量导入题目",
     "emptyDropHint": "也可以把图片或文档直接拖到这里",

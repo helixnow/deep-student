@@ -152,12 +152,8 @@ const InlineCopyButton: React.FC<{ text: string; label: string; copiedLabel: str
   );
 };
 
-/** 渲染标记卡片的内容区 */
+/** 渲染标记卡片的内容区（纯展示，不含可点击按钮，避免 nested interactive controls） */
 const MarkerContent: React.FC<{ marker: StreamingMarker }> = ({ marker }) => {
-  const { t } = useTranslation(['common', 'essay_grading']);
-  const copyLabel = t('common:copy');
-  const copiedLabel = t('essay_grading:sections.copied');
-
   switch (marker.type) {
     case 'replace':
       return (
@@ -165,9 +161,6 @@ const MarkerContent: React.FC<{ marker: StreamingMarker }> = ({ marker }) => {
           <span className="max-w-full break-words text-destructive/80 line-through decoration-destructive/50 bg-destructive/[0.05] px-1 rounded-sm">{marker.oldText}</span>
           <ArrowRight size={15} className="text-muted-foreground/40 shrink-0 mt-0.5" />
           <span className="max-w-full break-words text-warning font-medium bg-warning/[0.08] px-1 rounded-sm">{marker.newText}</span>
-          {marker.newText && (
-            <InlineCopyButton text={marker.newText} label={copyLabel} copiedLabel={copiedLabel} />
-          )}
         </div>
       );
     case 'del':
@@ -180,7 +173,6 @@ const MarkerContent: React.FC<{ marker: StreamingMarker }> = ({ marker }) => {
       return (
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <span className="max-w-full break-words text-warning bg-warning/[0.08] px-1 rounded-sm">{marker.content}</span>
-          <InlineCopyButton text={marker.content} label={copyLabel} copiedLabel={copiedLabel} />
         </div>
       );
     case 'err':
@@ -408,116 +400,124 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
                       if (el) cardRefs.current.set(originalIndex, el);
                       else cardRefs.current.delete(originalIndex);
                     }}
-                    role={onMarkerSelect ? 'button' : undefined}
-                    tabIndex={onMarkerSelect ? 0 : undefined}
-                    aria-pressed={onMarkerSelect ? isActive : undefined}
-                    onClick={() => handleCardClick(originalIndex)}
-                    onKeyDown={(e) => {
-                      if (onMarkerSelect && (e.key === 'Enter' || e.key === ' ')) {
-                        e.preventDefault();
-                        handleCardClick(originalIndex);
-                      }
-                    }}
                     className={cn(
                       'px-4 py-3 scroll-mt-12 transition-colors duration-150 motion-reduce:transition-none',
                       isActive
                         ? 'bg-primary/[0.06] shadow-[inset_2px_0_0_hsl(var(--primary))]'
                         : 'bg-transparent',
-                      onMarkerSelect && !isActive && 'cursor-pointer hover:bg-foreground/[0.025]',
-                      onMarkerSelect && isActive && 'cursor-pointer'
+                      onMarkerSelect && !isActive && 'hover:bg-foreground/[0.025]',
                     )}
                   >
-                    {/* 条目头部：原文段落锚点 (#M · ¶P) + 轻量语义标签 */}
-                    <div className="flex flex-wrap items-center gap-2 mb-1.5">
-                      <span className="font-mono text-2xs tabular-nums text-muted-foreground/65 select-none">
-                        {anchorText}
-                      </span>
-                      {marker.type === 'err' ? (
-                        <span className={cn(
-                          'px-1.5 py-0.5 text-2xs font-medium rounded',
-                          getErrBadgeStyle(marker)
-                        )}>
-                          {badgeLabel}
+                    <div
+                      role={onMarkerSelect ? 'button' : undefined}
+                      tabIndex={onMarkerSelect ? 0 : undefined}
+                      aria-pressed={onMarkerSelect ? isActive : undefined}
+                      onClick={() => handleCardClick(originalIndex)}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if (onMarkerSelect && (e.key === 'Enter' || e.key === ' ')) {
+                          e.preventDefault();
+                          handleCardClick(originalIndex);
+                        }
+                      }}
+                      className={cn(onMarkerSelect && 'cursor-pointer')}
+                    >
+                      {/* 条目头部：原文段落锚点 (#M · ¶P) + 轻量语义标签 */}
+                      <div className="flex flex-wrap items-center gap-2 mb-1.5">
+                        <span className="font-mono text-2xs tabular-nums text-muted-foreground/65 select-none">
+                          {anchorText}
                         </span>
-                      ) : MARKER_BADGE_CONFIG[marker.type] ? (() => {
-                        const cfg = MARKER_BADGE_CONFIG[marker.type]!;
-                        const BadgeIcon = cfg.icon;
-                        return (
-                          <span className={cn('inline-flex items-center gap-1 px-1.5 py-0.5 text-2xs font-medium rounded', cfg.style)}>
-                            <BadgeIcon size={11} />
+                        {marker.type === 'err' ? (
+                          <span className={cn(
+                            'px-1.5 py-0.5 text-2xs font-medium rounded',
+                            getErrBadgeStyle(marker)
+                          )}>
                             {badgeLabel}
                           </span>
-                        );
-                      })() : null}
+                        ) : MARKER_BADGE_CONFIG[marker.type] ? (() => {
+                          const cfg = MARKER_BADGE_CONFIG[marker.type]!;
+                          const BadgeIcon = cfg.icon;
+                          return (
+                            <span className={cn('inline-flex items-center gap-1 px-1.5 py-0.5 text-2xs font-medium rounded', cfg.style)}>
+                              <BadgeIcon size={11} />
+                              {badgeLabel}
+                            </span>
+                          );
+                        })() : null}
+                      </div>
+
+                      {/* 条目内容 */}
+                      <div className="space-y-1.5">
+                        <MarkerContent marker={marker} />
+                        {marker.type === 'err' && suggestionText && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                            <span className="text-muted-foreground/60">{t('essay_grading:annotation_card.suggestion')}</span>
+                            <ArrowRight size={12} className="text-muted-foreground/40 shrink-0" />
+                            <span className="font-medium text-warning bg-warning/[0.08] px-1.5 py-0.5 rounded-sm">
+                              {suggestionText}
+                            </span>
+                          </div>
+                        )}
+
+                        {/* 详细解释：无重复内嵌边框，依靠排版层级呼吸 */}
+                        {explanation && (
+                          <div className="text-xs text-muted-foreground/80 leading-relaxed pt-0.5">
+                            {explanation}
+                          </div>
+                        )}
+                      </div>
                     </div>
 
-                    {/* 条目内容 */}
-                    <div className="space-y-1.5">
-                      <MarkerContent marker={marker} />
-                      {marker.type === 'err' && suggestionText && (
-                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                          <span className="text-muted-foreground/60">{t('essay_grading:annotation_card.suggestion')}</span>
-                          <ArrowRight size={12} className="text-muted-foreground/40 shrink-0" />
-                          <span className="font-medium text-warning bg-warning/[0.08] px-1.5 py-0.5 rounded-sm">
-                            {suggestionText}
-                          </span>
-                        </div>
+                    {/* 操作栏：与可点击主体平级，避免 button 嵌套在 role="button" 内 */}
+                    <div className="flex flex-wrap items-center justify-end gap-1 pt-1.5">
+                      {((marker.type === 'replace' && marker.newText) || (marker.type === 'ins' && marker.content)) && (
+                        <InlineCopyButton
+                          text={marker.type === 'replace' ? marker.newText : marker.content}
+                          label={t('common:copy')}
+                          copiedLabel={t('essay_grading:sections.copied')}
+                        />
                       )}
-
-                      {/* 详细解释：无重复内嵌边框，依靠排版层级呼吸 */}
-                      {explanation && (
-                        <div className="text-xs text-muted-foreground/80 leading-relaxed pt-0.5">
-                          {explanation}
-                        </div>
+                      {applyChange && onApplySuggestion && (
+                        isApplied ? (
+                          <>
+                            <span className="inline-flex items-center gap-1 px-2 text-xs text-success select-none">
+                              <Check size={12} weight="bold" />
+                              {t('essay_grading:markers.applied')}
+                            </span>
+                            {onUndoSuggestion && (
+                              <DsButton
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => onUndoSuggestion(applyChange)}
+                                className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-muted-foreground/65 hover:text-foreground hover:bg-[var(--interactive-hover)]')}
+                              >
+                                <ArrowCounterClockwise size={12} />
+                                {t('essay_grading:markers.undo')}
+                              </DsButton>
+                            )}
+                          </>
+                        ) : (
+                          <DsButton
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => onApplySuggestion(applyChange)}
+                            className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-primary/85 hover:text-primary hover:bg-primary/10')}
+                          >
+                            <Check size={12} />
+                            {t('essay_grading:markers.apply')}
+                          </DsButton>
+                        )
                       )}
-
-                      {/* 操作栏：应用修改 / 已采纳 / 撤销 / 追问 AI */}
-                      <div
-                        className="flex flex-wrap items-center justify-end gap-1 pt-0.5"
-                        onClick={(e) => e.stopPropagation()}
+                      <DsButton
+                        variant="ghost"
+                        size="sm"
+                        data-testid="annotation-ask-ai"
+                        onClick={handleAskAi}
+                        className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-muted-foreground/70 hover:text-primary hover:bg-primary/10')}
                       >
-                        {applyChange && onApplySuggestion && (
-                          isApplied ? (
-                            <>
-                              <span className="inline-flex items-center gap-1 px-2 text-xs text-success select-none">
-                                <Check size={12} weight="bold" />
-                                {t('essay_grading:markers.applied')}
-                              </span>
-                              {onUndoSuggestion && (
-                                <DsButton
-                                  variant="ghost"
-                                  size="sm"
-                                  onClick={() => onUndoSuggestion(applyChange)}
-                                  className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-muted-foreground/65 hover:text-foreground hover:bg-[var(--interactive-hover)]')}
-                                >
-                                  <ArrowCounterClockwise size={12} />
-                                  {t('essay_grading:markers.undo')}
-                                </DsButton>
-                              )}
-                            </>
-                          ) : (
-                            <DsButton
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => onApplySuggestion(applyChange)}
-                              className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-primary/85 hover:text-primary hover:bg-primary/10')}
-                            >
-                              <Check size={12} />
-                              {t('essay_grading:markers.apply')}
-                            </DsButton>
-                          )
-                        )}
-                        <DsButton
-                          variant="ghost"
-                          size="sm"
-                          data-testid="annotation-ask-ai"
-                          onClick={handleAskAi}
-                          className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-muted-foreground/70 hover:text-primary hover:bg-primary/10')}
-                        >
-                          <ChatCircleText size={12} />
-                          {t('essay_grading:annotation_card.ask_ai', { defaultValue: '追问 AI' })}
-                        </DsButton>
-                      </div>
+                        <ChatCircleText size={12} />
+                        {t('essay_grading:annotation_card.ask_ai', { defaultValue: '追问 AI' })}
+                      </DsButton>
                     </div>
                   </div>
                 );

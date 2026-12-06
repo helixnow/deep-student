@@ -138,7 +138,7 @@ export interface QuestionImage {
   role?: QuestionImageRole | null;
 }
 
-export type QuestionImageRole = 'question' | 'material' | 'option' | 'source';
+export type QuestionImageRole = 'question' | 'material' | 'option' | 'source' | 'answer';
 
 /**
  * 判断图片是否为「原始来源截图」。

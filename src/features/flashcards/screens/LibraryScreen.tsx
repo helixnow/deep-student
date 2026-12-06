@@ -35,6 +35,7 @@ import { coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem } from '@/components/ui/app-menu/AppMenu';
 import { AppSelect, type AppSelectOption } from '@/components/ui/app-menu';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
+import { useMobileLayoutSafe } from '@/components/layout/MobileLayoutContext';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { cn } from '@/utils/cn';
 import { UiPresence } from '@/components/ui/UiPresence';
@@ -259,6 +260,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
   const { t, i18n } = useTranslation(['flashcards', 'common']);
   const { isSmallScreen } = useBreakpoint();
+  const mobileLayout = useMobileLayoutSafe();
+  const useMobileSingleScroll = mobileLayout ? mobileLayout.isMobile : isSmallScreen;
   const translate = t as Translate;
   const startBatchSession = useFsrsReviewStore((s) => s.startBatchSession);
   const setScreen = useFsrsReviewStore((s) => s.setScreen);
@@ -448,7 +451,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         saveLibraryViewState({ scrollTop: viewport.scrollTop });
       }
     };
-  }, [isSmallScreen, composerOpen]);
+  }, [useMobileSingleScroll, composerOpen]);
 
   // Persist active library filter, pagination, expanded row, and scroll offset into session view state.
   useEffect(() => {
@@ -1814,7 +1817,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   );
 
   const content = (
-    <div className="wb-fc-screen fc-lib-screen">
+    <div className="wb-fc-screen fc-lib-screen" data-single-scroll={useMobileSingleScroll ? 'true' : undefined}>
       <div className="wb-fc-toolbar">
         <LibrarySearchBar
           storeQuery={query}
@@ -2621,8 +2624,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         </div>
       ) : null}
 
-      {isSmallScreen ? (
-        <div className="wb-fc-list min-h-0 flex-1">{listBody}</div>
+      {useMobileSingleScroll ? (
+        <div className="wb-fc-list flex-none">{listBody}</div>
       ) : (
         <ScrollArea applyDefaultViewportClassName={false} viewportRef={scrollViewportRef} className="wb-fc-list min-h-0 flex-1">
           {listBody}
@@ -2764,5 +2767,5 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       </footer>
     </div>
   );
-  return isSmallScreen ? <ScrollArea applyDefaultViewportClassName={false} viewportRef={scrollViewportRef}>{content}</ScrollArea> : content;
+  return useMobileSingleScroll ? <ScrollArea applyDefaultViewportClassName={false} viewportRef={scrollViewportRef}>{content}</ScrollArea> : content;
 };

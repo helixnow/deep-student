@@ -57,30 +57,96 @@ describe('paper save executor pure layer', () => {
   });
 
   it('test_format_bibtex', () => {
-    const paper = {
+    const conferencePaper = {
       title: 'Attention Is All You Need',
       authors: ['Ashish Vaswani', 'Noam Shazeer'],
       year: 2017,
       venue: 'NeurIPS',
       doi: '10.5555/3295222.3295349',
     };
-    const bib = formatBibtex(paper);
-    expect(bib).toContain('@article{vaswani2017');
-    expect(bib).toContain('Attention Is All You Need');
-    expect(bib).toContain('Ashish Vaswani and Noam Shazeer');
+    const confBib = formatBibtex(conferencePaper);
+    expect(confBib).toContain('@inproceedings{vaswani2017');
+    expect(confBib).toContain('booktitle = {NeurIPS}');
+    expect(confBib).toContain('Attention Is All You Need');
+    expect(confBib).toContain('Ashish Vaswani and Noam Shazeer');
+
+    const journalBib = formatBibtex({
+      title: 'Deep Learning',
+      authors: ['Yann LeCun'],
+      year: 2015,
+      venue: 'Nature',
+    });
+    expect(journalBib).toContain('@article{lecun2015');
+    expect(journalBib).toContain('journal = {Nature}');
+
+    const preprintBib = formatBibtex({
+      title: 'Graph RAG',
+      authors: ['Darren Edge'],
+      year: 2024,
+      doi: '10.48550/arXiv.2404.16130',
+    });
+    expect(preprintBib).toContain('@misc{edge2024');
+    expect(preprintBib).toContain('eprint = {2404.16130}');
+    expect(preprintBib).toContain('archivePrefix = {arXiv}');
+
+    // Journal venues containing conference-like tokens or paired with arXiv DOI remain @article
+    expect(formatBibtex({
+      title: 'Columnar Storage',
+      authors: ['Alice Smith'],
+      year: 2023,
+      venue: 'The VLDB Journal',
+    })).toContain('@article{smith2023');
+    expect(formatBibtex({
+      title: 'Neural Circuits',
+      authors: ['Bob Lee'],
+      year: 2022,
+      venue: 'Proceedings of the National Academy of Sciences',
+    })).toContain('@article{lee2022');
+    expect(formatBibtex({
+      title: 'Quantum Biology',
+      authors: ['Carol Lin'],
+      year: 2024,
+      venue: 'Nature',
+      doi: '10.48550/arXiv.2401.00001',
+    })).toContain('journal = {Nature}');
+
+    // URL-form arXiv DOI and trimmed arxiv_id normalize cleanly
+    const urlDoiBib = formatBibtex({
+      title: 'Preprint Study',
+      authors: ['Dan Wu'],
+      year: 2025,
+      doi: 'https://doi.org/10.48550/arXiv.2501.12345',
+    });
+    expect(urlDoiBib).toContain('@misc{wu2025');
+    expect(urlDoiBib).toContain('eprint = {2501.12345}');
   });
 
   it('test_format_gbt7714', () => {
-    const paper = {
+    const conferencePaper = {
       title: 'Attention Is All You Need',
       authors: ['Ashish Vaswani', 'Noam Shazeer'],
       year: 2017,
       venue: 'NeurIPS',
     };
-    const citation = formatGbt7714(paper);
+    const citation = formatGbt7714(conferencePaper);
     expect(citation).toContain('Ashish Vaswani, Noam Shazeer.');
-    expect(citation).toContain('Attention Is All You Need[J].');
-    expect(citation).toContain('NeurIPS, 2017.');
+    expect(citation).toContain('Attention Is All You Need[C]//NeurIPS, 2017.');
+
+    const journalCitation = formatGbt7714({
+      title: 'Deep Learning',
+      authors: ['Yann LeCun'],
+      year: 2015,
+      venue: 'Nature',
+    });
+    expect(journalCitation).toContain('Deep Learning[J]. Nature, 2015.');
+
+    const preprintCitation = formatGbt7714({
+      title: 'Graph RAG',
+      authors: ['Darren Edge'],
+      year: 2024,
+      doi: '10.48550/arXiv.2404.16130',
+    });
+    expect(preprintCitation).toContain('Graph RAG[EB/OL]. arXiv:2404.16130, 2024.');
   });
 
   it('test_format_apa', () => {
@@ -105,5 +171,14 @@ describe('paper save executor pure layer', () => {
     };
     const citation = formatGbt7714(paper);
     expect(citation).toContain('Author A, Author B, Author C, 等.');
+
+    const noYearCitation = formatGbt7714({
+      title: 'Undated Study',
+      authors: ['Jane Doe'],
+      year: 0,
+      venue: 'Nature',
+    });
+    expect(noYearCitation).toBe('Jane Doe. Undated Study[J]. Nature.');
+    expect(noYearCitation).not.toContain(', .');
   });
 });

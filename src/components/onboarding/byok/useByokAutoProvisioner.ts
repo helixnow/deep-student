@@ -45,7 +45,7 @@ export function useByokAutoProvisioner(
   options: UseByokAutoProvisionerOptions = {},
 ): UseByokAutoProvisionerReturn {
   const { i18n } = useTranslation(['settings', 'common']);
-  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? 'zh-CN').toLowerCase().startsWith('zh');
+  const isZh = (i18n.language || i18n.resolvedLanguage || 'zh-CN').toLowerCase().startsWith('zh');
   const {
     fetcher,
     mode = 'settings',

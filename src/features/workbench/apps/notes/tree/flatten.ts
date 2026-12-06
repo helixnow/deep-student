@@ -1,5 +1,7 @@
 import type { FlattenedTreeRow, NotesWorkspaceTreeItem } from './types';
 import {
+  ATTACHMENT_FOLDER_LABEL_KEY,
+  ATTACHMENT_ROOT_DEFAULT_TITLE,
   getMemoryFolderLabelKey,
   isMemoryRootFolder,
   type MemoryRootRef,
@@ -199,10 +201,17 @@ export function mapWorkspaceTreeFolder(
      * the memory root is used as fallback.
      */
     memoryRoot?: MemoryRootRef | null;
+    /**
+     * When provided, only the folder matching `attachmentRoot.id` is localized
+     * as the built-in attachment root. When omitted, a top-level folder titled
+     * like the default attachment root is used as fallback.
+     */
+    attachmentRoot?: MemoryRootRef | null;
   },
 ): NotesWorkspaceTreeItem[] {
   const includeRootChildrenOnly = options?.includeRootChildrenOnly ?? true;
   const memoryRoot = options?.memoryRoot ?? null;
+  const attachmentRoot = options?.attachmentRoot ?? null;
 
   const mapFolder = (
     node: WorkspaceTreeFolderSource,
@@ -215,7 +224,14 @@ export function mapWorkspaceTreeFolder(
     }
     const inMemory = parentInMemory
       || isMemoryRootFolder({ id: node.id ?? null, title: node.name }, memoryRoot, { topLevel });
-    const displayNameKey = inMemory ? getMemoryFolderLabelKey(node.name) ?? undefined : undefined;
+    const isAttachmentRoot =
+      node.name.trim() === ATTACHMENT_ROOT_DEFAULT_TITLE &&
+      (attachmentRoot?.id ? node.id === attachmentRoot.id : topLevel);
+    const displayNameKey = inMemory
+      ? getMemoryFolderLabelKey(node.name) ?? undefined
+      : isAttachmentRoot
+        ? ATTACHMENT_FOLDER_LABEL_KEY
+        : undefined;
     const childFolders = listChildFolders(node.folders)
       .sort((a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path))
       .map((child) => mapFolder(child, false, inMemory))

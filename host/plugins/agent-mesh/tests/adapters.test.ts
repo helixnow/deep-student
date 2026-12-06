@@ -1003,6 +1003,7 @@ describe('OpenCodeAdapter', () => {
 
     expect(capturedArgs).toEqual([
       'run',
+      '--standalone',
       '--format',
       'json',
       '--session',

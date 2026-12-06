@@ -35,6 +35,8 @@ import type { ChatStore, Block } from '../core/types';
 import { sessionSwitchPerf } from '../debug/sessionSwitchPerf';
 import { isStoreSubagentSession } from '../core/subagentSession';
 import { getModelDisplayName, formatMessageTime } from '@/utils/formatUtils';
+import { resolveDistinctModelDisplayLabel } from '@/utils/modelDisplayLabel';
+import { getCachedModels } from '../hooks/useAvailableModels';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useLongPress } from '@/hooks/mobile';
@@ -1898,8 +1900,20 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                         </DsButton>
                       </div>
                     )}
-                    {!isUser && !isMultiVariant && singleVariantModelId && (
-                      isFailedOrEmptyAssistantTurn ? (
+                    {!isUser && !isMultiVariant && singleVariantModelId && (() => {
+                      const cachedModels = getCachedModels();
+                      const execConfigId = (activeVariant?.meta?.executionSnapshot as { configId?: string } | undefined)?.configId;
+                      const matchedModel =
+                        !message._meta?.modelDisplayName && cachedModels
+                          ? (execConfigId ? cachedModels.find((m) => m.id === execConfigId) : undefined) ??
+                            cachedModels.find((m) => m.id === singleVariantModelId)
+                          : undefined;
+                      const resolvedSingleModelLabel =
+                        message._meta?.modelDisplayName
+                          ? getModelDisplayName(message._meta.modelDisplayName)
+                          : (matchedModel ? resolveDistinctModelDisplayLabel(matchedModel, cachedModels) : undefined) ??
+                            getModelDisplayName(singleVariantModelId);
+                      return isFailedOrEmptyAssistantTurn ? (
                         <DsButton
                           variant="ghost"
                           size="sm"
@@ -1914,17 +1928,17 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                           )}
                           title={t('messageItem.modelRetry.clickToRetry')}
                         >
-                          {getModelDisplayName(message._meta?.modelDisplayName || singleVariantModelId)}
+                          {resolvedSingleModelLabel}
                         </DsButton>
                       ) : (
                         <span
                           data-testid="chat-message-model-label"
                           className="inline-flex h-7 items-center px-1.5 text-xs text-muted-foreground/70 select-none"
                         >
-                          {getModelDisplayName(message._meta?.modelDisplayName || singleVariantModelId)}
+                          {resolvedSingleModelLabel}
                         </span>
-                      )
-                    )}
+                      );
+                    })()}
                     {!isUser && !isReadOnlySession && !isLocked && (
                       <MemoryKernelAttributionPill
                         messageId={messageId}

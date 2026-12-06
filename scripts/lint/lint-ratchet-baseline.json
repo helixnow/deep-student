@@ -8,7 +8,7 @@
     "ds-components/no-native-button": 553,
     "no-console": 500,
     "no-restricted-syntax": 568,
-    "react-hooks/exhaustive-deps": 148
+    "react-hooks/exhaustive-deps": 147
   },
   "counts": {
     "ds-components/coarse-touch-target": {
@@ -150,7 +150,7 @@
       "features/notes": 15,
       "features/pdf": 7,
       "features/plugin-workshop": 1,
-      "features/settings": 24,
+      "features/settings": 23,
       "features/study-space": 1,
       "features/todo": 2,
       "features/workbench": 8,

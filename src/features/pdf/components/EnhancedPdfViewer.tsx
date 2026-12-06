@@ -1525,7 +1525,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
       jumpTo(pageIndex + 1);
     } catch (err) {
-      console.error('Failed to navigate to outline item:', err);
+      console.warn('Failed to navigate to outline item:', err);
       showOutlineTip(t('pdf:toolbar.outline_nav_failed'));
     }
   }, [onPageChange, outlinePages, showOutlineTip, t]);

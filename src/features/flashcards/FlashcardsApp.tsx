@@ -8,6 +8,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Books, ChartBar, Lightning, SlidersHorizontal } from '@phosphor-icons/react';
 import { useMobileHeader } from '@/components/layout/MobileHeaderContext';
+import { useMobileLayoutSafe } from '@/components/layout/MobileLayoutContext';
 import { MobileSlidingLayout } from '@/components/layout/MobileSlidingLayout';
 import {
   mobileDrawerNavRowClassName,
@@ -71,6 +72,10 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
 }) => {
   const { t } = useTranslation(['flashcards', 'sidebar']);
   const { isSmallScreen } = useBreakpoint();
+  const mobileLayout = useMobileLayoutSafe();
+  // 在桌面学习桌面（viewport >= 768px）的窄窗/平板 768×1024 最大化窗内，MobileSlidingLayout 不会渲染
+  // MobileInFlowHeader；此时必须沿用顶部 4 页签栏，而非按容器宽误切到无顶栏的移动端分支。
+  const useMobileChrome = mobileLayout ? mobileLayout.isMobile : isSmallScreen;
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [mobileChrome, setMobileChrome] = useState<FlashcardsMobileChrome | null>(null);
   const [pendingComposerRequest, setPendingComposerRequest] = useState<{
@@ -137,7 +142,7 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
   }, [endSession, setScreen]);
 
   const hasDesktopHeaderHost = useHasDesktopHeaderHost();
-  const useClassicDesktopHeader = !isSmallScreen && !embedded && hasDesktopHeaderHost;
+  const useClassicDesktopHeader = !useMobileChrome && !embedded && hasDesktopHeaderHost;
 
   useEffect(() => {
     if (embedded) return;
@@ -240,15 +245,15 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
     showMenu: !onBack,
     showBackArrow: Boolean(onBack),
     onMenuClick: onBack ?? toggleSidebar,
-  }, [t, screen, mobileChrome, onBack, toggleSidebar, isActive], isActive);
+  }, [t, screen, mobileChrome, onBack, toggleSidebar, isActive], isActive && useMobileChrome);
 
   useEffect(() => {
-    if (!isSmallScreen || !isActive || !onBack) return;
+    if (!useMobileChrome || !isActive || !onBack) return;
     return registerVisibilityGuardedBackHandler(rootRef, () => {
       onBack();
       return true;
     }, BACK_PRIORITY.view);
-  }, [isSmallScreen, isActive, onBack]);
+  }, [useMobileChrome, isActive, onBack]);
 
   useEffect(() => {
     applyLaunchPayload(launchPayload);
@@ -274,11 +279,11 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
 
   const content = screen === 'session' ? (
     <div key="session" className="wb-fcx-screen-anim flex min-h-0 flex-1 flex-col">
-      <ReviewSessionScreen isActive={isActive} onExit={isSmallScreen ? exitReview : undefined} />
+      <ReviewSessionScreen isActive={isActive} onExit={useMobileChrome ? exitReview : undefined} />
     </div>
   ) : (
     <>
-      {!isSmallScreen && (
+      {!useMobileChrome && (
         useClassicDesktopHeader ? (
           <CardsHubDesktopNav
             activeSection={screen}
@@ -374,8 +379,8 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
 
   return (
     <div ref={rootRef} className="wb-fc-root flex flex-col overflow-hidden" data-flashcards-app>
-      <FlashcardsMobileChromeContext.Provider value={isSmallScreen && isActive ? setMobileChrome : null}>
-        {isSmallScreen ? (
+      <FlashcardsMobileChromeContext.Provider value={useMobileChrome && isActive ? setMobileChrome : null}>
+        {useMobileChrome ? (
           <MobileSlidingLayout
             sidebar={sidebarOpen ? mobileSidebar : <div aria-hidden="true" />}
             sidebarOpen={sidebarOpen}

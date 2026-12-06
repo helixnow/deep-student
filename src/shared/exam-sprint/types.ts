@@ -118,7 +118,7 @@ export interface SprintMistakeQuestionImage {
   name: string;
   mime: string;
   hash: string;
-  role?: 'question' | 'material' | 'option' | 'source' | null;
+  role?: 'question' | 'material' | 'option' | 'source' | 'answer' | null;
 }
 
 export interface SprintMistakeMaterial {

@@ -22,6 +22,12 @@ export { isInternalMemoryVfsName, isInternalMemoryVfsNode };
 /** 记忆根目录默认标题（与 config.rs DEFAULT_FOLDER_TITLE 一致） */
 export const MEMORY_ROOT_DEFAULT_TITLE = '记忆';
 
+/** 附件根目录默认标题（与 host attachment-config.ts DEFAULT_ATTACHMENT_FOLDER_TITLE 一致） */
+export const ATTACHMENT_ROOT_DEFAULT_TITLE = '附件';
+
+/** 附件根目录显示名 i18n 键 */
+export const ATTACHMENT_FOLDER_LABEL_KEY = 'learningHub:systemFolders.attachments';
+
 /** 系统定义的记忆文件夹存储名 → i18n 键（learningHub:memoryFolders.*） */
 const MEMORY_FOLDER_LABEL_KEYS: Readonly<Record<string, string>> = {
   [MEMORY_ROOT_DEFAULT_TITLE]: 'root',
@@ -77,6 +83,14 @@ const MEMORY_SUBJECT_LABELS_ZH: Readonly<Record<string, string>> = {
   translation: '翻译',
   exam: '测验',
   quiz: '测验',
+  ielts: '雅思',
+  toefl: '托福',
+  cet4: '大学英语四级',
+  cet6: '大学英语六级',
+  kaoyan: '考研英语',
+  gaokao: '高考作文',
+  gre: 'GRE',
+  sat: 'SAT',
 };
 
 const MEMORY_SUBJECT_LABELS_EN: Readonly<Record<string, string>> = {
@@ -110,6 +124,14 @@ const MEMORY_SUBJECT_LABELS_EN: Readonly<Record<string, string>> = {
   translation: 'Translation',
   exam: 'Quiz',
   quiz: 'Quiz',
+  ielts: 'IELTS',
+  toefl: 'TOEFL',
+  cet4: 'CET-4',
+  cet6: 'CET-6',
+  kaoyan: 'Kaoyan English',
+  gaokao: 'Gaokao Essay',
+  gre: 'GRE',
+  sat: 'SAT',
 };
 
 function humanizeSlug(slug: string, isEn: boolean): string {

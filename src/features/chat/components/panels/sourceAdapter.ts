@@ -301,6 +301,49 @@ function citationsToSourceItems(
  *
  * @param block - 知识检索块（rag, memory, web_search, multimodal_rag）
  */
+function formatAcademicSourceLabel(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return undefined;
+  if (lower === 'arxiv') return 'arXiv';
+  if (lower === 'openalex') return 'OpenAlex';
+  if (lower === 'openalex_arxiv_fallback') return 'OpenAlex (arXiv)';
+  return raw.trim();
+}
+
+function extractAcademicMeta(
+  source: Record<string, unknown>,
+  metadata: Record<string, unknown>,
+  blockOutputSource?: unknown,
+  paperEntry?: Record<string, unknown>,
+): UnifiedSourceItem['academicMeta'] | undefined {
+  const sourceLabel = formatAcademicSourceLabel(
+    paperEntry?.source ?? metadata.academicSource ?? metadata.source ?? blockOutputSource,
+  );
+  const rawYear = paperEntry?.year ?? source.year ?? metadata.year ?? metadata.publication_year;
+  const year = typeof rawYear === 'number' && Number.isFinite(rawYear) && rawYear > 0
+    ? rawYear
+    : (typeof rawYear === 'string' && /^\d{4}$/.test(rawYear) ? Number(rawYear) : undefined);
+  const rawCitations =
+    paperEntry?.citationCount ??
+    paperEntry?.citation_count ??
+    paperEntry?.cited_by_count ??
+    source.citationCount ??
+    metadata.citationCount ??
+    metadata.citation_count ??
+    metadata.cited_by_count;
+  const citationCount =
+    typeof rawCitations === 'number' && Number.isFinite(rawCitations) && rawCitations >= 0
+      ? rawCitations
+      : undefined;
+  const rawVenue = paperEntry?.venue ?? source.venue ?? metadata.venue;
+  const venue = typeof rawVenue === 'string' && rawVenue.trim() ? rawVenue.trim() : undefined;
+  if (!sourceLabel && year === undefined && citationCount === undefined && !venue) {
+    return undefined;
+  }
+  return { sourceLabel, year, citationCount, venue };
+}
+
 function retrievalOutputToSourceItems(block: Block): UnifiedSourceItem[] {
   const items: UnifiedSourceItem[] = [];
   const output = block.toolOutput;
@@ -344,11 +387,19 @@ function retrievalOutputToSourceItems(block: Block): UnifiedSourceItem[] {
     mediaCitation?: string;
   }> = [];
 
+  const outputRecord = !Array.isArray(output) && typeof output === 'object'
+    ? (output as Record<string, unknown>)
+    : null;
+  const blockOutputSource = outputRecord?.source;
+  const outputPapers = Array.isArray(outputRecord?.papers)
+    ? (outputRecord.papers as Array<Record<string, unknown>>)
+    : null;
+
   if (Array.isArray(output)) {
     // 格式 2: 直接是数组
     sources = output;
-  } else if (typeof output === 'object') {
-    const outputObj = output as Record<string, unknown>;
+  } else if (outputRecord) {
+    const outputObj = outputRecord;
     if (Array.isArray(outputObj.citations)) {
       // 格式 1: { citations: [...] }
       sources = outputObj.citations;
@@ -361,6 +412,14 @@ function retrievalOutputToSourceItems(block: Block): UnifiedSourceItem[] {
     } else if (Array.isArray(outputObj.results)) {
       // 格式 5: { results: [...] }（多模态检索结果）
       sources = outputObj.results;
+    } else if (outputPapers) {
+      // 格式 6: { papers: [...] }（学术搜索直出结果）
+      sources = outputPapers.map((p) => ({
+        title: typeof p.title === 'string' ? p.title : '',
+        snippet: typeof p.abstract === 'string' ? p.abstract : (typeof p.snippet === 'string' ? p.snippet : ''),
+        url: typeof p.url === 'string' ? p.url : (typeof p.doi === 'string' ? `https://doi.org/${p.doi}` : undefined),
+        metadata: p,
+      }));
     }
   }
 
@@ -445,6 +504,23 @@ function retrievalOutputToSourceItems(block: Block): UnifiedSourceItem[] {
       source_type: sourceType,
     };
 
+    const matchedPaper =
+      groupType === 'academic_search' && outputPapers
+        ? (outputPapers[index] ??
+            outputPapers.find(
+              (p) => typeof p.title === 'string' && p.title.trim() === resolvedTitle.trim(),
+            ))
+        : undefined;
+    const academicMeta =
+      groupType === 'academic_search'
+        ? extractAcademicMeta(
+            source as unknown as Record<string, unknown>,
+            metadata,
+            blockOutputSource,
+            matchedPaper,
+          )
+        : undefined;
+
     // 构建基础 item
     const item: UnifiedSourceItem = {
       id: `${block.id}-source-${index}`,
@@ -472,6 +548,7 @@ function retrievalOutputToSourceItems(block: Block): UnifiedSourceItem[] {
       typeIndex: backendTypeIndex,
       ...(timeRange ? { timeRange } : {}),
       ...(mediaCitation ? { mediaCitation } : {}),
+      ...(academicMeta ? { academicMeta } : {}),
     };
 
     // 多模态结果：填充 multimodal 扩展字段

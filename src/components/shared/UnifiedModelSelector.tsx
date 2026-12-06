@@ -21,6 +21,7 @@ import {
   PopoverTrigger,
 } from '@/components/ui/shad/Popover';
 import { sortUnifiedModelInfosForSelector } from '@/utils/modelSorting';
+import { resolveDistinctModelDisplayLabel } from '@/utils/modelDisplayLabel';
 
 // ============================================================================
 // 类型
@@ -46,6 +47,8 @@ export interface UnifiedModelInfo {
   disabledTone?: 'warning' | 'destructive';
   /** 是否收藏（收藏的模型在列表中优先显示） */
   isFavorite?: boolean;
+  /** 推理强度默认值（同模型多档位配置区分显示） */
+  reasoningEffort?: string;
 }
 
 interface UnifiedModelSelectorProps {
@@ -162,7 +165,7 @@ export const UnifiedModelSelector: React.FC<UnifiedModelSelectorProps> = ({
         ...m,
         searchable: `${m.name ?? ''} ${m.model ?? ''} ${m.vendorName ?? ''} ${m.providerType ?? ''}`.toLowerCase(),
         providerName: m.vendorName ?? extractProviderName(m.name),
-        modelName: extractModelName(m.name, m.model),
+        modelName: resolveDistinctModelDisplayLabel(m, models) ?? extractModelName(m.name, m.model),
         sourceIndex,
       })),
     [models]
@@ -324,7 +327,9 @@ export const UnifiedModelSelector: React.FC<UnifiedModelSelectorProps> = ({
 
     // full 模式显示更详细的信息
     if (variant === 'full') {
-      const modelName = extractModelName(selectedModel.name, selectedModel.model);
+      const modelName =
+        resolveDistinctModelDisplayLabel(selectedModel, models) ??
+        extractModelName(selectedModel.name, selectedModel.model);
       const providerName = selectedModel.vendorName ?? extractProviderName(selectedModel.name);
       return (
         <span className="flex items-center gap-2">
@@ -335,8 +340,11 @@ export const UnifiedModelSelector: React.FC<UnifiedModelSelectorProps> = ({
       );
     }
 
-    return extractModelName(selectedModel.name, selectedModel.model);
-  }, [selectedModel, placeholder, t, isEmptySelected, allowEmpty, defaultEmptyLabel, variant]);
+    return (
+      resolveDistinctModelDisplayLabel(selectedModel, models) ??
+      extractModelName(selectedModel.name, selectedModel.model)
+    );
+  }, [selectedModel, models, placeholder, t, isEmptySelected, allowEmpty, defaultEmptyLabel, variant]);
 
   // 渲染触发器
   const renderTrigger = () => {

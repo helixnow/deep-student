@@ -13,6 +13,10 @@ import { useTranslation } from 'react-i18next';
 import { CheckSquare, CircleNotch, FilmStrip, MusicNotes, Television, UploadSimple } from '@phosphor-icons/react';
 import { stripBilibiliExtension } from '@/features/learning-hub/apps/views/media/bilibiliLinkApi';
 import { useMobileHeader } from '@/components/layout/MobileHeaderContext';
+import {
+  MobileSubviewChromeProvider,
+  useMobileSubviewChromeHost,
+} from '@/components/layout/MobileSubviewChromeContext';
 import { MobileSlidingLayout } from '@/components/layout/MobileSlidingLayout';
 import {
   mobileDrawerNavRowClassName,
@@ -169,14 +173,20 @@ export const MediaStudioApp: React.FC<MediaStudioAppProps> = ({
     );
   }, [hasLibraryError, hasLibraryItems, importer.importing, importer.pick, inStudy, librarySelectMode, t]);
 
+  const { activeSubviewChrome, subviewChromeHost } = useMobileSubviewChromeHost();
+  const effectiveMobileRightActions =
+    inStudy && activeSubviewChrome?.rightActions !== undefined
+      ? activeSubviewChrome.rightActions
+      : mobileLibraryRightActions;
+
   useMobileHeader('media', {
     title,
     subtitle: inStudy ? t('mediaStudio:title') : undefined,
     showMenu: !inStudy,
     showBackArrow: inStudy,
     onMenuClick: inStudy ? handleBack : () => setDrawerOpen((open) => !open),
-    rightActions: mobileLibraryRightActions,
-  }, [title, inStudy, handleBack, mobileLibraryRightActions, t, isActive], isActive && !embedded);
+    rightActions: effectiveMobileRightActions,
+  }, [title, inStudy, handleBack, effectiveMobileRightActions, t, isActive], isActive && !embedded);
 
   // Android 返回：学习页 → 库页（菜单 / 弹窗以 overlay 档先行处理）
   useEffect(() => {
@@ -268,7 +278,9 @@ export const MediaStudioApp: React.FC<MediaStudioAppProps> = ({
           showContentOverlay
           className="flex-1 min-h-0"
         >
-          {content}
+          <MobileSubviewChromeProvider value={subviewChromeHost}>
+            {content}
+          </MobileSubviewChromeProvider>
         </MobileSlidingLayout>
       ) : content}
     </div>

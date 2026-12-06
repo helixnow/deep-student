@@ -58,10 +58,10 @@ const PASSWORD_NOT_NEEDED_RE =
   /不是加密全保真备份.*无需提供备份密码|请去掉密码后重试导入|password\s+is\s+not\s+needed|not\s+password[- ]encrypted/i;
 
 const DECRYPT_FAILED_RE =
-  /E_BACKUP_SEALED_DECRYPT_FAILED|解封加密备份失败|无法解封备份中的敏感材料|备份密码错误|密封载荷损坏|密封载荷已损坏|incorrect\s+backup\s+password|wrong\s+(?:backup\s+)?password|decryption\s+failed|sealed\s+payload\s+is\s+corrupted|aead.*(?:decrypt|tag|auth)/i;
+  /E_BACKUP_SEALED_DECRYPT_FAILED|E_SYNC_E2EE_WRONG_PASSWORD|解封加密备份失败|无法解封备份中的敏感材料|备份密码错误|密码不正确|密封载荷损坏|密封载荷已损坏|incorrect\s+backup\s+password|wrong\s+(?:backup\s+)?password|bad\s*decrypt|decryption\s+failed|sealed\s+payload\s+is\s+corrupted|auth(?:entication)?\s*tag|aead.*(?:decrypt|tag|auth)/i;
 
 const RAW_DECRYPT_DIAGNOSTIC_RE =
-  /E_BACKUP_SEALED_DECRYPT_FAILED|解封加密备份失败|ZIP\s*导入失败|decryptBackupFile|\baead\b/i;
+  /E_BACKUP_SEALED_DECRYPT_FAILED|E_SYNC_E2EE_WRONG_PASSWORD|解封加密备份失败|ZIP\s*导入失败|decryptBackupFile|\baead\b|bad\s*decrypt|decryption\s+failed|auth(?:entication)?\s*tag|wrong\s+(?:backup\s+)?password|密码不正确|密码错误/i;
 
 const CORRUPT_OR_TRUNCATED_ZIP_RE =
   /ZIP\s+error:|无法读取\s*ZIP\s*文件|invalid\s+zip\s+header|could\s+not\s+find\s+(?:zip64\s+)?central\s+directory\s+end|file\s+cannot\s+contain\s+zip64|invalid\s+central\s+directory|central\s+directory\s+too\s+large|invalid\s+local\s+file\s+header|zip64\s+value\s+exceeds|truncated\s+raw\s+deflate|invalid\s+raw\s+deflate|unexpected\s+bytes\s+after\s+raw\s+deflate|failed\s+to\s+fill\s+whole\s+buffer|invalid\s+checksum|\bcrc(?:\s*32)?\s*(?:mismatch|error|failed|invalid)|ZIP\s*校验和不匹配|校验和(?:文件格式无效|格式无效|路径缺失或重复|文件未覆盖|条目必须是普通文件)|校验和不匹配|条目实际大小与中央目录不一致|密封载荷实际大小与中央目录不一致|密封载荷不是有效\s*ZIP|压缩比异常|总压缩比异常|解压总量超限|实际解压总量超限|文件数量超限|非空条目压缩大小为零|总压缩大小异常为零|compression\s+method\s+not\s+supported|multi-disk\s+files|unexpected\s+eof|truncated\s+(?:zip|archive|backup|file|stream)|corrupt(?:ed)?\s*(?:zip|archive|backup|file)|damaged\s+(?:zip|archive|backup)|not\s+a\s+valid\s+zip|bad\s+zip|invalid\s+zip|备份文件可能已损坏|压缩包.*损坏|归档.*损坏|数据库完整性检查失败/i;

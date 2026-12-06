@@ -80,11 +80,11 @@ describe('ModelPicker favorites', () => {
     await waitFor(() => expect(profiles.find((p) => p.id === 'ds')?.isFavorite).toBe(true));
   });
 
-  it('filters blank untitled rows and deduplicates favorite models sharing (vendorId, model) (G22)', async () => {
+  it('filters blank untitled rows and deduplicates favorite models sharing identical (vendorId, model, name) (G22)', async () => {
     const dirtyConfigs = [
       { ...base, id: 'blank', name: '', model: '   ', vendorId: 'v-oa' },
       { ...base, id: 'gpt-1', name: 'GPT', model: 'gpt-4o', vendorId: 'v-oa' },
-      { ...base, id: 'gpt-2', name: 'GPT Copy', model: ' GPT-4O ', vendorId: 'v-oa' },
+      { ...base, id: 'gpt-2', name: 'GPT', model: ' GPT-4O ', vendorId: 'v-oa' },
       { ...base, id: 'ds', name: 'DeepSeek', model: 'deepseek-chat', vendorId: 'v-ds' },
     ];
     profiles = [

@@ -92,7 +92,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
   className,
 }) => {
   const { t, i18n } = useTranslation(['settings', 'common']);
-  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? 'zh-CN').toLowerCase().startsWith('zh');
+  const isZh = (i18n.language || i18n.resolvedLanguage || 'zh-CN').toLowerCase().startsWith('zh');
   const [isCollapsed, setIsCollapsed] = useState<boolean>(
     mode === 'settings' ? defaultCollapsed : false,
   );

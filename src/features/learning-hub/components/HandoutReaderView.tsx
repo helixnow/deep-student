@@ -703,13 +703,13 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
       data-testid="handout-reader-view"
       data-print-mode={isPrintPreview ? 'true' : 'false'}
       className={cn(
-        'flex flex-col w-full bg-background text-foreground border border-border/35 rounded-xl overflow-hidden',
+        '@container/handout flex flex-col w-full bg-background text-foreground border border-border/35 rounded-xl overflow-hidden',
         isPrintPreview && 'bg-background text-foreground shadow-sm print:border-0',
         className,
       )}
     >
       {/* 顶栏操作与全局状态区 */}
-      <header className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-border/35 bg-muted/20">
+      <header className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-3 @[520px]/handout:gap-3 @[520px]/handout:px-5 @[520px]/handout:py-3.5 border-b border-border/35 bg-muted/20">
         <div className="flex items-center gap-3 min-w-0">
           <BookOpen className="w-4 h-4 text-primary shrink-0" />
           <div className="min-w-0">
@@ -897,12 +897,12 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
         </div>
       )}
 
-      {/* 主体：左侧 TOC 目录导航 + 右侧印刷级正文排版 */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 min-h-[520px]">
+      {/* 主体：左侧 TOC 目录导航 + 右侧印刷级正文排版（按容器宽自适应，避免 380px 伴读栏误切双栏） */}
+      <div className="grid grid-cols-1 @[720px]/handout:grid-cols-12 min-h-[320px] @[720px]/handout:min-h-[520px]">
         {/* 左侧目录导航与难度筛选 */}
         <aside
           aria-label={t('learningHub:handoutReader.tocAria', { defaultValue: '章节目录导航' })}
-          className="lg:col-span-3 border-b lg:border-b-0 lg:border-r border-border/35 bg-muted/10 p-4 flex flex-col gap-4"
+          className="@[720px]/handout:col-span-3 border-b @[720px]/handout:border-b-0 @[720px]/handout:border-r border-border/35 bg-muted/10 p-3 @[520px]/handout:p-4 flex flex-col gap-3 @[520px]/handout:gap-4"
         >
           <div>
             <div className="flex items-center justify-between mb-2">
@@ -1022,7 +1022,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
         </aside>
 
         {/* 右侧印刷级讲义正文 */}
-        <main className="lg:col-span-9 p-6 lg:p-8 flex flex-col gap-8">
+        <main className="@[720px]/handout:col-span-9 p-3.5 @[520px]/handout:p-6 @[720px]/handout:p-8 flex flex-col gap-6 @[520px]/handout:gap-8">
           {/* 讲义标题与导读摘要 */}
           <div className="pb-6 border-b border-border/35">
             <h1 className="text-2xl font-bold tracking-tight text-foreground mb-3">
@@ -1058,7 +1058,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                 data-active={isActive ? 'true' : 'false'}
                 className={cn(
                   'scroll-mt-4 flex flex-col gap-4 pb-8 border-b border-border/35 last:border-b-0 transition-[background-color,box-shadow] duration-200 motion-reduce:transition-none',
-                  isActive && 'ring-1 ring-primary/20 rounded-lg p-4 -mx-4 bg-muted/5',
+                  isActive && 'ring-1 ring-primary/20 rounded-lg p-3 -mx-2 @[520px]/handout:p-4 @[520px]/handout:-mx-4 bg-muted/5',
                 )}
               >
                 {/* 章节标题行 */}

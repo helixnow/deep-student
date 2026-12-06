@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassForBadge16 } from '@/components/ui/coarseHit';
 import { formatDistanceToNow } from 'date-fns';
 import { zhCN, enUS } from 'date-fns/locale';
 import { Star, DotsThree, Check, ArrowCounterClockwise, Trash } from '@phosphor-icons/react';
@@ -423,9 +424,9 @@ export const FinderFileItem = React.memo(function FinderFileItem({
           className={cn(
             'flex h-4 w-4 items-center justify-center rounded border transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
             isSelected
-              ? 'shrink-0 opacity-100 border-primary-foreground/80 bg-primary-foreground text-primary'
+              ? cn('relative shrink-0 opacity-100 border-primary-foreground/80 bg-primary-foreground text-primary', coarseHitClassForBadge16)
               : multiSelectMode
-                ? 'shrink-0 opacity-100 border-border bg-background/80 text-transparent hover:border-primary/70'
+                ? cn('relative shrink-0 opacity-100 border-border bg-background/80 text-transparent hover:border-primary/70', coarseHitClassForBadge16)
                 : 'absolute left-1.5 top-1/2 -translate-y-1/2 z-10 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:pointer-events-none [@media(pointer:coarse)]:opacity-0 border-border bg-background/95 shadow-xs text-transparent hover:border-primary/70',
           )}
         >
@@ -708,6 +709,9 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         onDoubleClick={(e) => e.stopPropagation()}
         className={cn(
           'absolute top-1.5 left-1.5 z-20 flex h-4 w-4 items-center justify-center rounded border transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+          // 网格模式下仅向卡片内侧扩出 44x44 触控区（top/left 贴齐卡片边缘，避免越界抢占相邻卡片点击）
+          (isSelected || multiSelectMode) &&
+            "[@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-top-1.5 [@media(pointer:coarse)]:after:-left-1.5 [@media(pointer:coarse)]:after:-right-5 [@media(pointer:coarse)]:after:-bottom-5 [@media(pointer:coarse)]:after:content-['']",
           isSelected
             ? 'opacity-100 border-primary bg-primary text-primary-foreground'
             : multiSelectMode

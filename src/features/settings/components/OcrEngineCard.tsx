@@ -21,6 +21,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { invoke } from '@tauri-apps/api/core';
 import { OcrEngineTestPanel } from './OcrEngineTestPanel';
+import { formatOcrEngineDisplayName } from './ocrEngineDisplayName';
 import { cn } from '@/lib/utils';
 import { GroupTitle } from './settingsTabPrimitives';
 import { UnifiedModelSelector } from '@/components/shared/UnifiedModelSelector';
@@ -276,7 +277,7 @@ export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({ className, apiConf
                       "text-sm truncate",
                       engine.enabled ? "text-foreground" : "text-foreground/50"
                     )}>
-                      {engine.name}
+                      {formatOcrEngineDisplayName(engine.engineType, engine.name, t)}
                     </span>
                     
                     {engine.isFree && (
@@ -306,7 +307,7 @@ export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({ className, apiConf
                   
                   <p className="text-2xs text-muted-foreground/50 leading-relaxed line-clamp-1">
                     {engine.engineType === 'system_ocr'
-                      ? (engine.description || t('forms:ocr.system_engine_description'))
+                      ? t('forms:ocr.system_engine_description')
                       : engine.engineType === 'generic_vlm'
                         ? engine.model
                         : (engine.description || engine.model)}

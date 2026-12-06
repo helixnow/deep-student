@@ -338,26 +338,82 @@ export function isAppViewCandidate(card: Pick<WorkshopCard, 'places' | 'expected
 export function verificationCriteria(card: Pick<WorkshopCard, 'description' | 'changes'>): string[] {
   return [card.description, ...card.changes];
 }
+function extractBalancedJsonObjects(text: string): string[] {
+  const candidates: string[] = [];
+  const openStarts: number[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      if (openStarts.length > 0) {
+        inString = true;
+      }
+      continue;
+    }
+    if (ch === '{') {
+      openStarts.push(i);
+    } else if (ch === '}' && openStarts.length > 0) {
+      const start = openStarts.pop()!;
+      candidates.push(text.slice(start, i + 1));
+    }
+  }
+  return candidates;
+}
+
+function tryParseJsonCandidate(candidate: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(candidate) };
+  } catch (error) {
+    return error instanceof Error ? { ok: false } : { ok: false };
+  }
+}
+
 function jsonAnswer(text: string): unknown {
   const trimmed = text.trim();
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    // Allow model commentary before/after JSON fences or objects.
-  }
-  const fenceRegex = /```(?:json)?\s*([\s\S]*?)\s*```/g;
+  const direct = tryParseJsonCandidate(trimmed);
+  if (direct.ok) return direct.value;
+  let fallbackPrimitive: { ok: true; value: unknown } | null = null;
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)\s*```/gi;
+  const fencedMatches: string[] = [];
   for (let match = fenceRegex.exec(trimmed); match !== null; match = fenceRegex.exec(trimmed)) {
-    try {
-      return JSON.parse(match[1]!);
-    } catch {
-      // Try subsequent fenced blocks if an earlier block wasn't valid JSON.
+    fencedMatches.push(match[1]!);
+  }
+  for (const fenced of fencedMatches.reverse()) {
+    const parsed = tryParseJsonCandidate(fenced);
+    if (parsed.ok) {
+      if (asObject(parsed.value)) return parsed.value;
+      fallbackPrimitive ??= parsed;
     }
   }
   const firstBrace = trimmed.indexOf('{');
   const lastBrace = trimmed.lastIndexOf('}');
   if (firstBrace !== -1 && lastBrace > firstBrace) {
-    return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+    const parsed = tryParseJsonCandidate(trimmed.slice(firstBrace, lastBrace + 1));
+    if (parsed.ok) {
+      if (asObject(parsed.value)) return parsed.value;
+      fallbackPrimitive ??= parsed;
+    }
   }
+  const balanced = extractBalancedJsonObjects(trimmed);
+  for (let i = balanced.length - 1; i >= 0; i -= 1) {
+    const parsed = tryParseJsonCandidate(balanced[i]!);
+    if (parsed.ok) {
+      if (asObject(parsed.value)) return parsed.value;
+      fallbackPrimitive ??= parsed;
+    }
+  }
+  if (fallbackPrimitive) return fallbackPrimitive.value;
   return JSON.parse(trimmed);
 }
 function asObject(value: unknown): Record<string, unknown> | undefined {

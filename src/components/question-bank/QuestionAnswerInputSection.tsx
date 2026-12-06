@@ -274,8 +274,11 @@ export const QuestionAnswerInputSection: React.FC<QuestionAnswerInputSectionProp
   );
 };
 
+import { QuestionAnswerImagesBlock } from './QuestionMediaPrimitives';
+
 export interface QuestionBrowseAnswerViewProps {
   currentQuestion: Question;
+  questionImageUrls?: Record<string, string>;
   isChoiceQuestion: boolean;
   structuredAnswerSummaryNode: React.ReactNode;
   explanationNode: React.ReactNode;
@@ -285,6 +288,7 @@ export interface QuestionBrowseAnswerViewProps {
 /** 浏览模式：只读选项高亮、参考答案、无答案提示与解析 */
 export const QuestionBrowseAnswerView: React.FC<QuestionBrowseAnswerViewProps> = ({
   currentQuestion,
+  questionImageUrls,
   isChoiceQuestion,
   structuredAnswerSummaryNode,
   explanationNode,
@@ -292,6 +296,7 @@ export const QuestionBrowseAnswerView: React.FC<QuestionBrowseAnswerViewProps> =
 }) => {
   const { t } = useTranslation('practice');
   const isDesktop = variant === 'desktop';
+  const hasAnswerImages = (currentQuestion.images ?? []).some((img) => img.role === 'answer');
 
   return (
     <div className={isDesktop ? 'space-y-4' : 'space-y-3'}>
@@ -325,7 +330,7 @@ export const QuestionBrowseAnswerView: React.FC<QuestionBrowseAnswerViewProps> =
         </div>
       )}
 
-      {(structuredAnswerSummaryNode || currentQuestion.answer) && (
+      {(structuredAnswerSummaryNode || currentQuestion.answer || hasAnswerImages) && (
         <div className="rounded-xl border border-success/35 bg-success/[0.05] p-3.5">
           <div className={cn('flex items-center', isDesktop ? 'gap-2 mb-2' : 'gap-1.5 mb-1')}>
             <Check size={isDesktop ? 16 : 14} className="text-success" />
@@ -334,14 +339,23 @@ export const QuestionBrowseAnswerView: React.FC<QuestionBrowseAnswerViewProps> =
             </span>
           </div>
           {structuredAnswerSummaryNode ?? (
-            <div className="min-w-0 text-sm text-foreground">
-              <MarkdownRenderer content={formatAnswerMathMarkdown(currentQuestion.answer!)} />
-            </div>
+            currentQuestion.answer ? (
+              <div className="min-w-0 text-sm text-foreground">
+                <MarkdownRenderer content={formatAnswerMathMarkdown(currentQuestion.answer)} />
+              </div>
+            ) : null
+          )}
+          {hasAnswerImages && currentQuestion.images && questionImageUrls && (
+            <QuestionAnswerImagesBlock
+              images={currentQuestion.images}
+              imageUrls={questionImageUrls}
+              collapsedClassName={isDesktop ? 'max-h-64' : 'max-h-48'}
+            />
           )}
         </div>
       )}
 
-      {!structuredAnswerSummaryNode && !currentQuestion.answer && !currentQuestion.explanation && (
+      {!structuredAnswerSummaryNode && !currentQuestion.answer && !currentQuestion.explanation && !hasAnswerImages && (
         <div className="rounded-xl bg-muted/40 p-3.5 text-center">
           <p className="text-sm text-muted-foreground">{t('editor.noAnswerOrExplanation')}</p>
         </div>

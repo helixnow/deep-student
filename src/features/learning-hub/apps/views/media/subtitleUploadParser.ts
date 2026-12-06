@@ -1,3 +1,5 @@
+import i18n from 'i18next';
+
 function pad2(n: number): string {
   return String(Math.max(0, Math.floor(n))).padStart(2, '0');
 }
@@ -165,6 +167,13 @@ async function readBlobText(blob: Blob): Promise<string> {
 export const UNSUPPORTED_SUBTITLE_FORMAT_ERROR =
   'This file type is not a recognized subtitle format. Supported formats: .srt, .vtt, .ass, .txt, .json';
 
+function subtitleParserError(key: string, defaultValue: string): string {
+  const translated = i18n.t(`learningHub:mediaTranscript.${key}`, { defaultValue });
+  return typeof translated === 'string' && translated && translated !== `learningHub:mediaTranscript.${key}`
+    ? translated
+    : defaultValue;
+}
+
 const PASSTHROUGH_SUBTITLE_EXTENSIONS = ['.srt', '.vtt', '.json', '.bcc'] as const;
 const CONVERTIBLE_SUBTITLE_EXTENSIONS = ['.ass', '.ssa', '.txt'] as const;
 
@@ -182,18 +191,18 @@ export async function normalizeSubtitleFileForImport(file: File): Promise<File> 
     return file;
   }
   if (!CONVERTIBLE_SUBTITLE_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
-    throw new Error(UNSUPPORTED_SUBTITLE_FORMAT_ERROR);
+    throw new Error(subtitleParserError('unsupportedFormat', UNSUPPORTED_SUBTITLE_FORMAT_ERROR));
   }
   const raw = await readBlobText(file);
   const trimmed = raw.trim();
   if (!trimmed) {
-    throw new Error('Subtitle file is empty');
+    throw new Error(subtitleParserError('emptySubtitleFile', 'Subtitle file is empty'));
   }
   const baseName = file.name.replace(/\.[^.]+$/, '') || 'subtitles';
   if (lower.endsWith('.ass') || lower.endsWith('.ssa')) {
     const converted = convertAssToSrt(raw);
     if (!converted) {
-      throw new Error('No subtitle dialogue entries found in ASS/SSA file');
+      throw new Error(subtitleParserError('noDialogueEntries', 'No subtitle dialogue entries found in ASS/SSA file'));
     }
     return new File([converted], `${baseName}.srt`, { type: 'text/plain;charset=utf-8' });
   }
@@ -202,7 +211,7 @@ export async function normalizeSubtitleFileForImport(file: File): Promise<File> 
   }
   const converted = convertTxtToSrt(raw);
   if (!converted) {
-    throw new Error('Subtitle file is empty');
+    throw new Error(subtitleParserError('emptySubtitleFile', 'Subtitle file is empty'));
   }
   return new File([converted], `${baseName}.srt`, { type: 'text/plain;charset=utf-8' });
 }

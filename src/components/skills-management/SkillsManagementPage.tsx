@@ -1633,7 +1633,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
           <SelectTrigger
             aria-label={t('skills:location.all')}
             className={cn(
-              'w-auto min-w-[7.5rem] shrink-0 gap-1.5 border-border/50 bg-[color:var(--surface-muted)] px-2.5 text-xs shadow-none',
+              '!w-auto min-w-[6.5rem] max-w-[8.5rem] sm:max-w-[10.5rem] shrink-0 gap-1.5 border-border/50 bg-[color:var(--surface-muted)] px-2.5 text-xs shadow-none',
               isSmallScreen ? 'h-11 rounded-xl' : 'lg:h-8 lg:min-h-0 rounded-lg',
             )}
           >
@@ -1651,7 +1651,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
     })();
 
     const searchInputControl = (
-      <div className="relative flex-1 min-w-0">
+      <div className="relative flex-1 min-w-[140px]">
         <MagnifyingGlass size={isSmallScreen ? 16 : 14} className={cn("absolute top-1/2 -translate-y-1/2 text-muted-foreground/60", isSmallScreen ? "left-3" : "left-2.5")} />
         <Input
           type="search"
@@ -1728,7 +1728,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
         {isSmallScreen ? (
           <>
             {hiddenFileInput}
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {searchInputControl}
               {locationFilterControl}
               {mobileOverflowMenu}

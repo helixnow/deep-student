@@ -271,6 +271,7 @@
     "risk_signal_external_urls": "内容包含外部链接（http / https）",
     "risk_signal_credential_keywords": "内容出现凭据相关关键字（token / secret / password 等）",
     "risk_signal_binary_files": "包含二进制文件（.exe / .dll 等）",
+    "risk_signal_prompt_injection": "包含疑似提示词注入指令（如尝试覆盖系统规则）",
     "requires_heading": "运行时依赖",
     "requires_bin": "bin {{name}}",
     "requires_env": "env {{name}}",

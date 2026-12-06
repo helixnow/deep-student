@@ -100,7 +100,11 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
 
   const visibleImages = useMemo(
-    () => (Array.isArray(item.images) ? item.images.filter((img) => img.role !== 'source') : []),
+    () => (Array.isArray(item.images) ? item.images.filter((img) => img.role !== 'source' && img.role !== 'answer') : []),
+    [item.images],
+  );
+  const answerImages = useMemo(
+    () => (Array.isArray(item.images) ? item.images.filter((img) => img.role === 'answer') : []),
     [item.images],
   );
 
@@ -110,13 +114,14 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
   );
 
   useEffect(() => {
-    if (visibleImages.length === 0) {
+    const imagesToLoad = revealed ? [...visibleImages, ...answerImages] : visibleImages;
+    if (imagesToLoad.length === 0) {
       setImageUrls({});
       return undefined;
     }
     let cancelled = false;
     const directUrls: Record<string, string> = {};
-    const toFetch = visibleImages.filter((img) => {
+    const toFetch = imagesToLoad.filter((img) => {
       if (/^(?:data:image\/|https?:\/\/|blob:)/i.test(img.id)) {
         directUrls[img.id] = img.id;
         return false;
@@ -135,7 +140,7 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [visibleImages]);
+  }, [answerImages, revealed, visibleImages]);
 
   const anchors = useMemo(
     () => externalAnchors ?? resolveItemSourceAnchors(item),
@@ -372,14 +377,48 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
               </div>
             ) : null}
 
-            {item.answer ? (
+            {(item.answer || answerImages.length > 0) ? (
               <div className="space-y-1">
                 <div className="text-xs font-medium text-muted-foreground">
                   {t('examSprint.player.canonicalAnswer')}
                 </div>
-                <div className="font-mono text-sm font-semibold tabular-nums text-foreground">
-                  <SprintMathOrPlainText text={item.answer} className="font-sans" />
-                </div>
+                {item.answer ? (
+                  <div className="font-mono text-sm font-semibold tabular-nums text-foreground">
+                    <SprintMathOrPlainText text={item.answer} className="font-sans" />
+                  </div>
+                ) : null}
+                {answerImages.length > 0 ? (
+                  <div className="mt-2 flex flex-col gap-2" data-testid="sprint-mistake-answer-images">
+                    {answerImages.map((image) => {
+                      const src = imageUrls[image.id];
+                      if (src && src !== QUESTION_IMAGE_LOAD_ERROR) {
+                        return (
+                          <div
+                            key={image.id}
+                            className="overflow-hidden rounded-lg border border-border/35 bg-background/60 p-1.5"
+                          >
+                            <img
+                              src={src}
+                              alt={image.name || image.id}
+                              className="block max-h-72 max-w-full rounded object-contain"
+                            />
+                          </div>
+                        );
+                      }
+                      if (src === QUESTION_IMAGE_LOAD_ERROR) {
+                        return (
+                          <div
+                            key={image.id}
+                            className="rounded-lg border border-border/35 bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
+                          >
+                            {t('examSprint.player.imageLoadFailed', { defaultValue: '题图加载失败' })}
+                          </div>
+                        );
+                      }
+                      return null;
+                    })}
+                  </div>
+                ) : null}
               </div>
             ) : null}
 

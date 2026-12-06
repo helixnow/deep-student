@@ -389,6 +389,7 @@ export interface MemoryHardRule {
   binding?: MemoryScopeBinding;
   origin: MemoryHardRuleOrigin;
   pinned: boolean;
+  expiresAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -451,6 +452,7 @@ export type MemoryKernelMutation =
       binding?: MemoryScopeBinding | null;
       origin?: MemoryHardRuleOrigin;
       pinned?: boolean;
+      expiresAt?: string | null;
     };
   }
   | { kind: 'remove_rule'; idOrInstruction: string }

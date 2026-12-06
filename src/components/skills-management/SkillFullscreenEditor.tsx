@@ -216,44 +216,45 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
     }
   }, [formData.description, open]);
 
-  // 当 skill prop 变化时，同步更新表单数据
+  // 当 skill prop 变化或开关切换时，同步重置表单与编辑器状态（关闭时同时清掉旧草稿与高亮模式，避免下次打开闪现旧内容）
   useEffect(() => {
-    if (open) {
-      setFormData({
-        id: skill?.id ?? '',
-        name: skill?.name ?? '',
-        description: skill?.description ?? '',
-        version: skill?.version ?? '',
-        author: skill?.author ?? '',
-        priority: skill?.priority ?? SKILL_DEFAULT_PRIORITY,
-        disableAutoInvoke: skill?.disableAutoInvoke ?? false,
-        skillType: skill?.skillType ?? 'standalone',
-        relatedSkills: normalizeSkillIdList(skill?.relatedSkills),
-        dependencies: normalizeSkillIdList(skill?.dependencies),
-        allowedTools: normalizeSkillIdList(skill?.allowedTools),
-        content: skill?.content ?? '',
-        embeddedTools: skill?.embeddedTools ?? [],
-      });
-      initialSnapshotRef.current = serializeFormData({
-        id: skill?.id ?? '',
-        name: skill?.name ?? '',
-        description: skill?.description ?? '',
-        version: skill?.version ?? '',
-        author: skill?.author ?? '',
-        priority: skill?.priority ?? SKILL_DEFAULT_PRIORITY,
-        disableAutoInvoke: skill?.disableAutoInvoke ?? false,
-        skillType: skill?.skillType ?? 'standalone',
-        relatedSkills: normalizeSkillIdList(skill?.relatedSkills),
-        dependencies: normalizeSkillIdList(skill?.dependencies),
-        allowedTools: normalizeSkillIdList(skill?.allowedTools),
-        content: skill?.content ?? '',
-        embeddedTools: skill?.embeddedTools ?? [],
-      });
-      setErrors({});
-      setActiveTab('basic');
-      // 重置动画状态
-      setIsAnimationComplete(false);
-    }
+    const nextData: SkillFormData = open
+      ? {
+          id: skill?.id ?? '',
+          name: skill?.name ?? '',
+          description: skill?.description ?? '',
+          version: skill?.version ?? '',
+          author: skill?.author ?? '',
+          priority: skill?.priority ?? SKILL_DEFAULT_PRIORITY,
+          disableAutoInvoke: skill?.disableAutoInvoke ?? false,
+          skillType: skill?.skillType ?? 'standalone',
+          relatedSkills: normalizeSkillIdList(skill?.relatedSkills),
+          dependencies: normalizeSkillIdList(skill?.dependencies),
+          allowedTools: normalizeSkillIdList(skill?.allowedTools),
+          content: skill?.content ?? '',
+          embeddedTools: skill?.embeddedTools ?? [],
+        }
+      : {
+          id: '',
+          name: '',
+          description: '',
+          version: '',
+          author: '',
+          priority: SKILL_DEFAULT_PRIORITY,
+          disableAutoInvoke: false,
+          skillType: 'standalone',
+          relatedSkills: [],
+          dependencies: [],
+          allowedTools: [],
+          content: '',
+          embeddedTools: [],
+        };
+    setFormData(nextData);
+    initialSnapshotRef.current = serializeFormData(nextData);
+    setErrors({});
+    setActiveTab('basic');
+    setUseHighlightEditor(false);
+    setIsAnimationComplete(false);
   }, [skill, open]);
 
   const isDirty = useMemo(() => serializeFormData(formData) !== initialSnapshotRef.current, [formData]);
@@ -372,9 +373,10 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
   const editorTheme = theme === 'dark' ? vscodeDark : vscodeLight;
 
   return (
-    <AnimatePresence mode="wait">
+    <AnimatePresence>
       {open && (
         <motion.div
+          key={skill?.id ? `edit-${skill.id}` : 'create-new'}
           ref={containerRef}
           layoutId={layoutId}
           className="absolute inset-0 z-30 bg-background overflow-hidden"

@@ -509,41 +509,50 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     // 关闭上一题遗留的内联删除确认，避免误删旧题
     setDeleteConfirmOpen(false);
     setDeleteTargetId(null);
-    // 加载题目图片（带竞态保护和缓存控制；通过 ref 读取缓存避免依赖循环）
-    let cancelled = false;
-    if (currentQuestion?.images && currentQuestion.images.length > 0) {
-      const loadImages = async () => {
-        const cachedSnapshot = questionImageUrlsRef.current;
-        const imagesToLoad = currentQuestion.images!.filter(
-          img => !cachedSnapshot[img.id] || cachedSnapshot[img.id] === QUESTION_IMAGE_LOAD_ERROR
-        );
-        const cachedUrls: Record<string, string> = {};
-        currentQuestion.images!.forEach(img => {
-          if (cachedSnapshot[img.id] && cachedSnapshot[img.id] !== QUESTION_IMAGE_LOAD_ERROR) {
-            cachedUrls[img.id] = cachedSnapshot[img.id];
-          }
-        });
-        // 失败也写入 'error' 哨兵，占位显示加载失败而不是无限转圈（#465）
-        const loadedUrls = await loadQuestionImageUrls(imagesToLoad);
-        if (cancelled) return;
-        const urls: Record<string, string> = { ...cachedUrls, ...loadedUrls };
-        setQuestionImageUrls(prev => {
-          const merged = { ...prev, ...urls };
-          const keys = Object.keys(merged);
-          if (keys.length > 50) {
-            const toRemove = keys.slice(0, keys.length - 50);
-            toRemove.forEach(k => delete merged[k]);
-          }
-          return merged;
-        });
-      };
-      loadImages();
-    }
     return () => {
-      cancelled = true;
       answerImageUploadRef.current = null;
     };
-  }, [sessionId, practiceSessionKey, currentIndex, currentQuestion?.id, qType, fillBlankCount, orderingItemsSignature, imageRefreshKey, resetAiGrading]);
+  }, [sessionId, practiceSessionKey, currentIndex, currentQuestion?.id, qType, fillBlankCount, orderingItemsSignature, resetAiGrading]);
+
+  // 答案配图仅在浏览模式或提交/揭示答案后按需加载，防止答题前预取或渲染剧透
+  const canRevealAnswerImages = browseMode || Boolean(submitResult) || (hideAnswerMode && answerRevealed);
+  useEffect(() => {
+    let cancelled = false;
+    const allImages = currentQuestion?.images ?? [];
+    const eligibleImages = allImages.filter((img) => canRevealAnswerImages || img.role !== 'answer');
+    if (eligibleImages.length === 0) return;
+
+    const loadImages = async () => {
+      const cachedSnapshot = questionImageUrlsRef.current;
+      const imagesToLoad = eligibleImages.filter(
+        (img) => !cachedSnapshot[img.id] || cachedSnapshot[img.id] === QUESTION_IMAGE_LOAD_ERROR,
+      );
+      const cachedUrls: Record<string, string> = {};
+      eligibleImages.forEach((img) => {
+        if (cachedSnapshot[img.id] && cachedSnapshot[img.id] !== QUESTION_IMAGE_LOAD_ERROR) {
+          cachedUrls[img.id] = cachedSnapshot[img.id];
+        }
+      });
+      if (imagesToLoad.length === 0) return;
+      // 失败也写入 'error' 哨兵，占位显示加载失败而不是无限转圈（#465）
+      const loadedUrls = await loadQuestionImageUrls(imagesToLoad);
+      if (cancelled) return;
+      const urls: Record<string, string> = { ...cachedUrls, ...loadedUrls };
+      setQuestionImageUrls((prev) => {
+        const merged = { ...prev, ...urls };
+        const keys = Object.keys(merged);
+        if (keys.length > 50) {
+          const toRemove = keys.slice(0, keys.length - 50);
+          toRemove.forEach((k) => delete merged[k]);
+        }
+        return merged;
+      });
+    };
+    void loadImages();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentQuestion?.id, currentQuestion?.images, canRevealAnswerImages, imageRefreshKey]);
 
   // 题目搜索过滤
   const filteredQuestionIndices = useMemo(() => {
@@ -1265,6 +1274,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
         structuredRevealsAnswer={structuredRevealsAnswer}
         onRetry={handleRetry}
         currentQuestion={currentQuestion}
+        questionImageUrls={questionImageUrls}
         sessionId={sessionId}
         selectedAnswer={formattedSubmittedAnswer}
         extraClassName={extraClassName}

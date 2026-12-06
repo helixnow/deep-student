@@ -330,7 +330,7 @@
     "answerLabel": "Answer:",
     "questionCreated": "Question created",
     "emptyChoosePath": "Choose a way to start building your question set",
-    "emptyCreateDesc": "Edit questions one by one, with nine question types",
+    "emptyCreateDesc": "Edit questions one by one, with thirteen question types",
     "emptyImportDesc": "Photos, screenshots or documents, recognized by AI",
     "emptyCsvDesc": "Batch import questions from a CSV sheet",
     "emptyDropHint": "You can also drag images or documents here",

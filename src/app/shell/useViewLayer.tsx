@@ -3,7 +3,6 @@ import type { TFunction } from 'i18next';
 import type { CurrentView } from '@/types/navigation';
 import { runUnifiedBack } from '@/app/navigation/androidBackCoordinator';
 import { MobilePageScaffold } from '@/components/layout';
-import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { FeatureUnavailablePanel } from '@/components/system-status/FeatureUnavailablePanel';
 import {
@@ -329,11 +328,34 @@ export function useViewLayer(options: ViewLayerOptions): React.ReactNode[] {
   } = useAuxiliaryViewContents(setCurrentView);
 
   const workshop = usePluginManagerWorkshop();
+  const workshopOnModify = workshop?.onModify;
   const [, setRetryGeneration] = useState(0);
   const retryHandlers = useMemo(() => new Map(viewEntries.map(({ value }) => [value.id, () => {
     invalidateShellViewComponent(value);
     setRetryGeneration(generation => generation + 1);
   }])), [viewEntries]);
+  const refineHandlers = useMemo(
+    () =>
+      new Map(
+        viewEntries
+          .filter(({ owner }) => Boolean(owner?.startsWith('workshop.plugin-')))
+          .map(({ owner, value }) => [
+            value.id,
+            () => {
+              if (workshopOnModify && owner) {
+                workshopOnModify(owner);
+              } else {
+                setCurrentView('chat-v2');
+              }
+            },
+          ]),
+      ),
+    [viewEntries, workshopOnModify, setCurrentView],
+  );
+
+  const refineLabel = t('plugin_manager:workshop.actions.refineWithAi', 'Refine with AI');
+  const workshopQuickBarAriaLabel = t('plugin_manager:workshop.quickBarAriaLabel', 'Plugin Workshop quick bar');
+  const workshopBadgeLabel = t('plugin_manager:workshop.creationBadge', 'Workshop Creation');
 
   const viewContents: Record<string, React.ReactNode> = {
     dashboardContent, settingsContent, taskDashboardContent, skillsManagementContent,
@@ -341,7 +363,18 @@ export function useViewLayer(options: ViewLayerOptions): React.ReactNode[] {
     mediaStudioContent, sandboxWorkbenchContent, pdfReaderContent, todoContent,
     flashcardsContent, crepeDemoContent, chatV2TestContent, llmPlaygroundContent, chatV2Content,
   };
-  return viewEntries.filter(({ value }) => !value.visible || value.visible({ dev: import.meta.env.DEV, uiLabEnabled })).map(({ owner, value }) => (
+  return viewEntries.filter(({ value }) => !value.visible || value.visible({ dev: import.meta.env.DEV, uiLabEnabled })).map(({ owner, origin, value }) => {
+    const isCommunity = origin === 'community';
+    const isWorkshop = Boolean(owner?.startsWith('workshop.plugin-'));
+    const handleRefine = isWorkshop ? refineHandlers.get(value.id) : undefined;
+    const communityTitleKey =
+      isCommunity && owner && !value.titleKey.includes(':')
+        ? `${owner}:${value.titleKey}`
+        : value.titleKey;
+    const communityTitle = isCommunity
+      ? t(communityTitleKey, { defaultValue: value.titleKey })
+      : undefined;
+    return (
       <RegisteredViewLayer
         key={value.id}
         entry={value}
@@ -349,31 +382,13 @@ export function useViewLayer(options: ViewLayerOptions): React.ReactNode[] {
         onRetry={retryHandlers.get(value.id)}
         suspenseFallback={viewLoadingFallback}
         content={value.contentKey ? viewContents[value.contentKey] : undefined}
-        footerOverlay={owner?.startsWith('workshop.plugin-') ? (
-          <div
-            aria-label={t('plugin_manager:workshop.quickBarAriaLabel', 'Plugin Workshop quick bar')}
-            className="fixed bottom-5 right-6 z-30 flex items-center gap-2 rounded-full border border-border/70 bg-background/95 px-3 py-1.5 text-xs shadow-sm backdrop-blur"
-          >
-            <span className="text-muted-foreground">
-              {t('plugin_manager:workshop.creationBadge', 'Workshop Creation')}
-            </span>
-            <DsButton
-              variant="ghost"
-              size="sm"
-              data-testid="workshop-refine-with-ai"
-              onClick={() => {
-                if (workshop?.onModify) {
-                  workshop.onModify(owner);
-                } else {
-                  setCurrentView('chat-v2');
-                }
-              }}
-              className="rounded-full bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground"
-            >
-              {t('plugin_manager:workshop.actions.refineWithAi', 'Refine with AI')}
-            </DsButton>
-          </div>
-        ) : undefined}
+        mobileScaffold={isCommunity && isSmallScreen}
+        mobileHeaderTitle={isCommunity && isSmallScreen ? communityTitle : undefined}
+        onMobileBack={isCommunity && isSmallScreen ? handleDataManagementBack : undefined}
+        workshopQuickBarAriaLabel={isWorkshop && !isSmallScreen ? workshopQuickBarAriaLabel : undefined}
+        workshopBadgeLabel={isWorkshop && !isSmallScreen ? workshopBadgeLabel : undefined}
+        workshopRefineLabel={isWorkshop ? refineLabel : undefined}
+        onWorkshopRefine={handleRefine}
         view={value.id as CurrentView}
         currentView={currentView}
         visitedViews={visitedViews}
@@ -381,5 +396,6 @@ export function useViewLayer(options: ViewLayerOptions): React.ReactNode[] {
         navDirection={viewNavDirection}
         extraClass={value.extraClass}
       />
-  ));
+    );
+  });
 }

@@ -8,6 +8,7 @@ import {
   isMemoryKernelSummaryFresh,
   mutateMemoryKernel,
   subscribeMemoryKernelSummary,
+  type MemoryHardRule,
   type MemoryInspectionView,
 } from '@/api/memoryApi';
 import { DsButton } from '@/components/ui/DsButton';
@@ -222,7 +223,15 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
   );
   const [open, setOpen] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [lastRemovedRule, setLastRemovedRule] = useState<{ instruction: string; scope: string; pinned: boolean } | null>(null);
+  const [lastRemovedRule, setLastRemovedRule] = useState<{
+    id: string;
+    instruction: string;
+    scope: string;
+    binding?: MemoryHardRule['binding'];
+    origin: MemoryHardRule['origin'];
+    pinned: boolean;
+    expiresAt?: string | null;
+  } | null>(null);
   const prevPrefetchOnlyRef = useRef(prefetchOnly);
 
   const { skills, pillSummary: skillSummary, formatSourceLabel, tSkills } =
@@ -262,6 +271,7 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
 
   useEffect(() => {
     setPersistedSnapshot(snapshotKey ? getPersistedMessageMemorySnapshot(snapshotKey) : null);
+    setLastRemovedRule(null);
   }, [snapshotKey]);
 
   // Freeze Turn-1 session baseline into per-message persisted store as soon as Turn 1 settles.
@@ -408,13 +418,34 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
     : skillPillLabel;
 
   const handleRemoveRule = async (id: string) => {
+    const liveRule = liveRulesById.get(id);
     const targetRule = rules.find((r) => r.id === id);
+    const ruleToSnapshot = liveRule
+      ? {
+          id: liveRule.id,
+          instruction: liveRule.instruction,
+          scope: liveRule.scope,
+          binding: liveRule.binding,
+          origin: liveRule.origin,
+          pinned: liveRule.pinned,
+          expiresAt: liveRule.expiresAt ?? null,
+        }
+      : targetRule
+        ? {
+            id: targetRule.id,
+            instruction: targetRule.instruction,
+            scope: targetRule.scope,
+            origin: 'user_explicit' as const,
+            pinned: targetRule.pinned,
+            expiresAt: null,
+          }
+        : null;
     setBusyKey(`rule:${id}`);
     try {
       const updated = await mutateMemoryKernel({ kind: 'remove_rule', idOrInstruction: id });
       invalidateMemoryKernelAttributionCache(updated);
-      if (targetRule) {
-        setLastRemovedRule({ instruction: targetRule.instruction, scope: targetRule.scope, pinned: targetRule.pinned });
+      if (ruleToSnapshot) {
+        setLastRemovedRule(ruleToSnapshot);
       }
       showGlobalNotification('success', t('memoryAttribution.ruleRemovedSuccess'));
     } catch {
@@ -431,10 +462,13 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
       const updated = await mutateMemoryKernel({
         kind: 'upsert_rule',
         input: {
+          id: lastRemovedRule.id,
           instruction: lastRemovedRule.instruction,
           scope: lastRemovedRule.scope,
-          origin: 'user_explicit',
+          ...(lastRemovedRule.binding !== undefined ? { binding: lastRemovedRule.binding } : {}),
+          origin: lastRemovedRule.origin,
           pinned: lastRemovedRule.pinned,
+          ...(lastRemovedRule.expiresAt !== undefined ? { expiresAt: lastRemovedRule.expiresAt } : {}),
         },
       });
       invalidateMemoryKernelAttributionCache(updated);

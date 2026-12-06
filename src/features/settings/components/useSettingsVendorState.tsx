@@ -95,7 +95,9 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     for (const profile of selectedVendorProfiles) {
       const trimmedModel = (profile.model ?? '').trim();
       if (!trimmedModel) continue;
-      const modelKey = trimmedModel.toLowerCase();
+      const normalizedLabel = (profile.label ?? '').trim().toLowerCase() || trimmedModel.toLowerCase();
+      const normalizedEffort = (profile.reasoningEffort ?? '').trim().toLowerCase();
+      const modelKey = `${trimmedModel.toLowerCase()}\u0000${normalizedLabel}\u0000${normalizedEffort}`;
       if (seenIds.has(profile.id) || seenModels.has(modelKey)) continue;
       const api = convertProfileToApiConfig(profile, selectedVendor);
       if (!api) continue;
@@ -676,16 +678,24 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       return null;
     }
     const normalizedModelKey = trimmedModel.toLowerCase();
+    const explicitCustomName = (api.name ?? '').trim();
     const normalizedApi: ApiConfig = {
       ...api,
       model: trimmedModel,
-      name: (api.name ?? '').trim() || trimmedModel,
+      name: explicitCustomName || trimmedModel,
     };
+    const normalizedNameKey = normalizedApi.name.trim().toLowerCase();
+    const normalizedEffortKey = normalizedApi.reasoningEffort ?? '';
     const duplicate = modelProfiles.find(
       profile =>
         profile.vendorId === vendorId
         && profile.id !== normalizedApi.id
         && profile.model.trim().toLowerCase() === normalizedModelKey
+        && (
+          !explicitCustomName
+          || (profile.label ?? profile.model).trim().toLowerCase() === normalizedNameKey
+        )
+        && (profile.reasoningEffort ?? '') === normalizedEffortKey
     );
     const mergedApi: ApiConfig = duplicate
       ? {
@@ -703,6 +713,18 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
         .filter(profile => profile.id !== existingProfileId && profile.id !== duplicate.id);
       nextProfiles.push(toSave);
       await persistModelProfiles(nextProfiles);
+
+      const remappedAssignments: ModelAssignments = { ...modelAssignments };
+      let assignmentsChanged = false;
+      for (const key of Object.keys(remappedAssignments) as Array<keyof ModelAssignments>) {
+        if (remappedAssignments[key] === existingProfileId) {
+          (remappedAssignments as unknown as Record<string, unknown>)[key] = duplicate.id;
+          assignmentsChanged = true;
+        }
+      }
+      if (assignmentsChanged) {
+        await persistAssignments(remappedAssignments);
+      }
       return toSave;
     }
 
@@ -1154,6 +1176,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       isDisabled: api._isDisabledInList || false,
       isFavorite: api.isFavorite || false,
       isImageGeneration: api.isImageGeneration,
+      reasoningEffort: api.reasoningEffort,
     }));
   };
 

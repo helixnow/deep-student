@@ -194,7 +194,7 @@ const formatIcons: Record<ExportFormat, React.ReactNode> = {
 
 const formatLabels: Record<ExportFormat, string> = {
   json: 'JSON',
-  txt: 'TXT/Markdown',
+  txt: 'Markdown',
   csv: 'CSV',
   zip: 'ZIP',
 };

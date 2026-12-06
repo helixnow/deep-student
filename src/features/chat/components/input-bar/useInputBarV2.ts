@@ -13,6 +13,8 @@ import { COMPOSER_PANEL_KEYS, type AttachmentMeta, type PanelStates, type PdfPro
 import { QUEUE_HARD_CAP } from '../../core/types/queue';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
+import { resolveDistinctModelDisplayLabel } from '@/utils/modelDisplayLabel';
+import { getCachedModels } from '../../hooks/useAvailableModels';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import i18n from 'i18next';
 import type { ModelInfo } from '../../utils/parseModelMentions';
@@ -362,7 +364,10 @@ export function useInputBarV2(
         state.setChatParams({
           modelId: selectedModelId,
           model2OverrideId: selectedModelId,
-          modelDisplayName: selectedModel.model || selectedModel.name,
+          modelDisplayName:
+            resolveDistinctModelDisplayLabel(selectedModel, getCachedModels() ?? selectedModels) ||
+            selectedModel.model ||
+            selectedModel.name,
           modelIdPinnedByUser: true,
         });
         state.setPendingParallelModelIds(null);

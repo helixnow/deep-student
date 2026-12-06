@@ -391,3 +391,39 @@ it('G29: localizes generation and verification subsession titles for en-US witho
   await zhGen.verify(zhCard, source, new AbortController().signal);
   expect(zhChat.createSession).toHaveBeenLastCalledWith(expect.objectContaining({ title: '插件验收：公式表' }));
 });
+
+it('extracts JSON payload even when prose before JSON contains unpaired quote or stray opening brace', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'dstu-generation-prose-'));
+  const ops = new WorkshopOperations({ dataDir, version: '0.20.0', debug: true } as AppInfo);
+  const card = await ops.propose({
+    sessionId: 'parent-prose',
+    title: 'Ruler Helper',
+    description: 'Measure a 12" ruler',
+    template: 'learning-tool',
+    changes: ['Add ruler conversion'],
+    capabilities: [],
+  });
+  const source = join(ops.store.directory(card.id), 'source');
+  await mkdir(source, { recursive: true });
+
+  const noisyReply =
+    'Here is the updated 12" ruler helper {draft note before payload}:\n' +
+    '```JSON\n{"files":[{"path":"index.ts","content":"export const ruler = 12;"}]}\n```\n' +
+    'Trailing numeric snippet:\n```\n42\n```';
+
+  const chat = {
+    createSession: vi.fn(),
+    getSession: () => null,
+    getMessageBlocks: () => [{ type: 'content', content: noisyReply }],
+    getMessage: () => ({ _meta: { toolResults: [] } }),
+  } as unknown as ChatSessionService;
+  const gen = new PipelineWorkshopGeneration(
+    chat,
+    { execute: vi.fn(async () => 'msg_prose') } as unknown as ChatPipelineService,
+    new WorkshopToolExecutor(ops, new WorkshopCatalog(() => [])),
+  );
+
+  await gen.generate(card, source, new AbortController().signal);
+  const generated = await readFile(join(source, 'index.ts'), 'utf8');
+  expect(generated).toBe('export const ruler = 12;');
+});

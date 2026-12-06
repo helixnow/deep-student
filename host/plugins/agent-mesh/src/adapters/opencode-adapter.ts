@@ -46,6 +46,7 @@ export interface OpenCodeAdapterOptions {
 
 interface ActiveOpenCodeTurn {
   readonly threadId: string;
+  readonly cwd: string;
   readonly queue: AsyncEventQueue<NormalizedRuntimeEvent>;
   readonly quiescence: QuiescenceTracker;
   readonly mode: 'cli' | 'server';
@@ -143,6 +144,7 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
     const mode: 'cli' | 'server' = this.serverUrl ? 'server' : 'cli';
     const turn: ActiveOpenCodeTurn = {
       threadId: input.threadId,
+      cwd: input.cwd,
       queue,
       quiescence,
       mode,
@@ -184,7 +186,7 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
       `${turn.serverBaseUrl}/session/${encodeURIComponent(turn.externalSessionId)}/prompt_async`,
       {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: this.buildServerHeaders(turn, { 'content-type': 'application/json' }),
         body: JSON.stringify({
           parts: [{ type: 'text', text: message }],
         }),
@@ -210,7 +212,10 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
       try {
         await this.fetchImpl(
           `${turn.serverBaseUrl}/session/${encodeURIComponent(turn.externalSessionId)}/abort`,
-          { method: 'POST' },
+          {
+            method: 'POST',
+            headers: this.buildServerHeaders(turn),
+          },
         );
       } catch (err) {
         if (err instanceof Error) {
@@ -249,7 +254,7 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
       `${turn.serverBaseUrl}/session/${encodeURIComponent(turn.externalSessionId)}/permissions/${encodeURIComponent(requestId)}`,
       {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: this.buildServerHeaders(turn, { 'content-type': 'application/json' }),
         body: JSON.stringify({ response: replyValue }),
       },
     );
@@ -275,24 +280,37 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
     }
   }
 
+  private buildServerHeaders(
+    turn: ActiveOpenCodeTurn,
+    extra: Record<string, string> = {},
+  ): Record<string, string> {
+    return turn.cwd
+      ? { 'x-opencode-directory': turn.cwd, ...extra }
+      : { ...extra };
+  }
+
+  private buildCliArgs(input: ExternalTurnStartInput, useStandalone: boolean): string[] {
+    const args: string[] = useStandalone
+      ? ['run', '--standalone', '--format', 'json']
+      : ['run', '--format', 'json'];
+    if (input.resumeSessionId) {
+      args.push('--session', input.resumeSessionId);
+    }
+    if (input.model) {
+      args.push('--model', input.model);
+    }
+    if (input.readOnly) {
+      args.push('--agent', 'plan');
+    }
+    args.push(...this.extraArgs, input.prompt);
+    return args;
+  }
+
   private async runCliModeTurn(
     turn: ActiveOpenCodeTurn,
     input: ExternalTurnStartInput,
   ): Promise<void> {
-    let stderrBuf = '';
     try {
-      const args: string[] = ['run', '--format', 'json'];
-      if (input.resumeSessionId) {
-        args.push('--session', input.resumeSessionId);
-      }
-      if (input.model) {
-        args.push('--model', input.model);
-      }
-      if (input.readOnly) {
-        args.push('--agent', 'plan');
-      }
-      args.push(...this.extraArgs, input.prompt);
-
       const env = buildInjectedSubprocessEnv({
         baseEnv: process.env,
         extraEnv: {
@@ -303,27 +321,46 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
         mcp: input.mcp,
       });
 
-      const tree = this.supervisor.spawn({
-        command: this.command,
-        args,
-        cwd: input.cwd,
-        env,
-        signal: input.signal,
-      });
-      turn.tree = tree;
-      tree.endStdin();
+      const runAttempt = async (useStandalone: boolean) => {
+        let attemptStderr = '';
+        const tree = this.supervisor.spawn({
+          command: this.command,
+          args: this.buildCliArgs(input, useStandalone),
+          cwd: input.cwd,
+          env,
+          signal: input.signal,
+        });
+        turn.tree = tree;
+        tree.endStdin();
 
-      const stdoutReader = attachLineReader(tree.stdout, (line) => {
-        this.handleCliJsonLine(turn, line);
-      });
-      attachLineReader(tree.stderr, (line) => {
-        if (stderrBuf.length < 4_096 && line.trim().length > 0) {
-          stderrBuf += (stderrBuf ? '\n' : '') + line.trim();
-        }
-      });
+        const stdoutReader = attachLineReader(tree.stdout, (line) => {
+          this.handleCliJsonLine(turn, line);
+        });
+        attachLineReader(tree.stderr, (line) => {
+          if (attemptStderr.length < 4_096 && line.trim().length > 0) {
+            attemptStderr += (attemptStderr ? '\n' : '') + line.trim();
+          }
+        });
 
-      const outcome = await tree.exited;
-      stdoutReader.flush();
+        const outcome = await tree.exited;
+        stdoutReader.flush();
+        return { outcome, stderrBuf: attemptStderr };
+      };
+
+      let { outcome, stderrBuf } = await runAttempt(true);
+      if (
+        !turn.interrupted &&
+        !input.signal?.aborted &&
+        !outcome.spawnError &&
+        outcome.exitCode !== 0 &&
+        outcome.exitCode !== null &&
+        turn.quiescence.phase !== 'quiescent' &&
+        /(?:unknown|unrecognized|invalid|unexpected)\s+(?:option|flag|argument)[^\n]*--standalone|unknown\s+flag:\s*--standalone/i.test(
+          stderrBuf,
+        )
+      ) {
+        ({ outcome, stderrBuf } = await runAttempt(false));
+      }
 
       if (turn.interrupted || input.signal?.aborted) {
         turn.quiescence.markInterrupted('Turn interrupted');
@@ -378,7 +415,7 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
       if (!sessionId) {
         const createRes = await this.fetchImpl(`${baseUrl}/session`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: this.buildServerHeaders(turn, { 'content-type': 'application/json' }),
           body: JSON.stringify({
             directory: input.cwd,
             ...(input.readOnly
@@ -423,7 +460,7 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
         `${baseUrl}/session/${encodeURIComponent(sessionId)}/prompt_async`,
         {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: this.buildServerHeaders(turn, { 'content-type': 'application/json' }),
           body: JSON.stringify({
             parts: [{ type: 'text', text: input.prompt }],
             ...(input.model ? { model: input.model } : {}),
@@ -457,7 +494,7 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
     sessionId: string,
   ): Promise<void> {
     const res = await this.fetchImpl(`${baseUrl}/event`, {
-      headers: { accept: 'text/event-stream' },
+      headers: this.buildServerHeaders(turn, { accept: 'text/event-stream' }),
       signal: turn.sseAbort?.signal,
     });
     if (!res.ok || !res.body) {

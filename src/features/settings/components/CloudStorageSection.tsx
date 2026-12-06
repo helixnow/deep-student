@@ -9,6 +9,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { WarningCircle } from '@phosphor-icons/react';
 import { GroupTitle } from './settingsTabPrimitives';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import * as cloudApi from '@/utils/cloudStorageApi';
 import { DataGovernanceApi } from '@/api/dataGovernance';
@@ -38,13 +39,27 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
   const [pairingRevision, setPairingRevision] = useState(0);
   const [opProgress, setOpProgress] = useState<SyncOpProgress | null>(null);
   const onPairingApplied = () => {
-    setPairingRevision((value) => value + 1);
     onConfigChanged?.();
   };
 
   useEffect(() => {
     void useGlobalSyncStore?.getState?.()?.hydrateSyncStrategy?.();
   }, []);
+
+  useEventRegistry(
+    [
+      {
+        target: 'window',
+        type: 'data-governance:cloud-config-changed',
+        listener: (event: Event) => {
+          const detail = (event as CustomEvent<{ source?: string }>).detail;
+          if (detail?.source === 'cloud-storage-section') return;
+          setPairingRevision((value) => value + 1);
+        },
+      },
+    ],
+    [],
+  );
 
   const handlePairingRunSync = useCallback(
     async (direction: 'upload' | 'download' | 'bidirectional'): Promise<boolean> => {
