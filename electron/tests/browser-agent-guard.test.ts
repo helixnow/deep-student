@@ -20,8 +20,11 @@ function guard(lookup: (host: string) => Promise<string[]>, timeoutMs = AGENT_DN
 const publicLookup = async () => ['93.184.216.34'];
 
 describe('AgentNavigationGuard', () => {
-  it('is inert until the browser plugin turns the agent guard on (user browsing keeps Tauri behaviour)', async () => {
+  it('defaults to fail-closed on cold start and becomes inert when the browser plugin explicitly disables the agent guard', async () => {
     const { guard: g, lookups } = guard(publicLookup);
+    expect(g.policy).toEqual({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false });
+    expect(g.precheck('http://10.0.0.1/')).toEqual({ block: 'http navigation is limited to loopback hosts' });
+    g.setPolicy({ agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false });
     expect(g.precheck('http://10.0.0.1/')).toEqual({ allow: true });
     expect(await g.check('http://intranet.corp/')).toBeNull();
     expect(lookups).toEqual([]);
@@ -31,7 +34,7 @@ describe('AgentNavigationGuard', () => {
     const { guard: g } = guard(publicLookup);
     expect(() => g.setPolicy({ agentPrivateNetworkGuard: 'yes', agentAllowInsecureHttp: false })).toThrow(/agentPrivateNetworkGuard/);
     expect(() => g.setPolicy(null)).toThrow();
-    expect(g.policy).toEqual({ agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false });
+    expect(g.policy).toEqual({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false });
   });
 
   it('applies the canonical policy with http limited to loopback unless network mode is full, then the private-network block', () => {
@@ -110,6 +113,7 @@ describe('AgentNavigationGuard', () => {
 
   it('DNS rebinding: the address the browser actually connected to is classified with the same rules', () => {
     const { guard: g } = guard(publicLookup);
+    g.setPolicy({ agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false });
     expect(g.connectedAddressBlocked('127.0.0.1')).toBeNull();
     g.setPolicy({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false });
     expect(g.connectedAddressBlocked('127.0.0.1')).toBe('DNS resolved to private/internal address 127.0.0.1');

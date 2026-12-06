@@ -535,7 +535,13 @@ export class IndexWebpageToolExecutor {
         'Retry only if the webpage still needs to be archived.', true);
     }
 
-    const markdown = formatWebpageMarkdown(title, url, content);
+    // Strip hidden HTML injection blocks when raw HTML tags are embedded, without altering plain Markdown.
+    const sanitizedContent = /<!--|<(?:div|span|p|section|aside|style|script|template|noscript)\b[^>]*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?\b|font-size\s*:\s*0(?:px|em|rem|%)?\b|aria-hidden\s*=\s*["']?true|\bhidden\b)/i.test(content)
+      ? content
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<(div|span|p|section|aside)\b[^>]*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?\b|font-size\s*:\s*0(?:px|em|rem|%)?\b|aria-hidden\s*=\s*["']?true|\bhidden\b)[^>]*>[\s\S]*?<\/\1>/gi, '')
+      : content;
+    const markdown = formatWebpageMarkdown(title, url, sanitizedContent);
     if (Buffer.byteLength(markdown, 'utf8') > MAX_WEBPAGE_CONTENT_BYTES_LIMIT) {
       throw invalidArgument('content',
         `the archived Markdown, including source metadata, exceeds ${MAX_WEBPAGE_CONTENT_BYTES_LIMIT} bytes`);
@@ -624,7 +630,10 @@ export class IndexWebpageToolExecutor {
         'Use a current VFS folder ID or omit folder_id to save at the root.', false);
     }
 
-    const needsBlob = existing === null || existing.status !== 'active';
+    const disposition: 'Created' | 'Existing' | 'Restored' = existing === null
+      ? 'Created'
+      : existing.status === 'active' ? 'Existing' : 'Restored';
+    const needsBlob = existing === null || existing.blobHash === null;
     let blobHash = existing?.blobHash ?? null;
     if (needsBlob) {
       const blob = repos.blobs.storeBlob(
@@ -671,7 +680,35 @@ export class IndexWebpageToolExecutor {
         trust_origin: 'web_untrusted',
       },
     };
-    updateResourceMetadata(conn, resourceId, JSON.stringify(metadata), Date.now());
+    if (disposition !== 'Existing') {
+      updateResourceMetadata(conn, resourceId, JSON.stringify(metadata), Date.now());
+    } else {
+      const currentRes = typeof repos.resources.getResource === 'function'
+        ? repos.resources.getResource(conn, resourceId)
+        : null;
+      const rawMeta = currentRes !== null
+        ? ((currentRes as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
+          ?? (currentRes as unknown as { metadata?: unknown }).metadata)
+        : null;
+      let currentObj: Record<string, unknown> | null = null;
+      if (typeof rawMeta === 'string') {
+        try { currentObj = JSON.parse(rawMeta) as Record<string, unknown>; }
+        catch (parseErr) { this.log('debug', `[IndexWebpageToolExecutor] existing metadata parse skipped: ${errorText(parseErr)}`); }
+      } else if (rawMeta !== null && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
+        currentObj = rawMeta as Record<string, unknown>;
+      }
+      const existingExtra = currentObj?.extra !== null && typeof currentObj?.extra === 'object' && !Array.isArray(currentObj?.extra)
+        ? (currentObj.extra as Record<string, unknown>)
+        : null;
+      if (existingExtra?.trust_origin !== 'web_untrusted') {
+        const nextExtra = (metadata.extra ?? {}) as Record<string, unknown>;
+        const merged = {
+          ...(currentObj ?? metadata),
+          extra: { ...(existingExtra ?? {}), ...nextExtra },
+        };
+        updateResourceMetadata(conn, resourceId, JSON.stringify(merged), Date.now());
+      }
+    }
     const units = unitBuilder.syncResourceUnits({
       resourceId,
       resourceType: 'file',
@@ -687,7 +724,7 @@ export class IndexWebpageToolExecutor {
       file,
       resourceId,
       unitsCreated: units.length,
-      disposition: existing === null ? 'Created' : existing.status === 'active' ? 'Existing' : 'Restored',
+      disposition,
     };
   }
 }

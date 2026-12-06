@@ -100,25 +100,84 @@ export function resolvedAddressesVerdict(addresses: readonly string[]): string |
   return null;
 }
 
-/** 精确内网（`local`）授权域名的 DNS 判定：允许 RFC1918/ULA 等内网或公网，但仍硬拒未指定地址与回环重绑定。 */
+function isLinkLocalOrMulticastIp(address: NonNullable<ReturnType<typeof parseAddress>>): boolean {
+  if (address.version === 4) {
+    const [a, b] = address.octets;
+    return (a === 169 && b === 254) || (a >= 224 && a <= 239);
+  }
+  const [s0, s1, s2, s3, s4, s5, s6, s7] = address.segments;
+  if ((s0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((s0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0xffff) {
+    const a = (s6 >> 8) & 0xff;
+    const b = s6 & 0xff;
+    return (a === 169 && b === 254) || (a >= 224 && a <= 239);
+  }
+  return false;
+}
+
+/** 精确内网（`local`）授权域名的 DNS 判定：允许 RFC1918/ULA 等内网或公网，但硬拒未指定、回环、Link-Local（含云元数据）及组播地址（A2-C3）。 */
 export function resolvedAddressesVerdictForLocalGrant(addresses: readonly string[]): string | null {
   if (addresses.length === 0) return 'DNS resolution returned no addresses';
   for (const raw of addresses) {
     const address = parseAddress(raw);
     if (address === null) return `DNS resolution failed: unexpected address ${JSON.stringify(raw)}`;
-    if (isUnspecifiedIp(address) || isLoopbackIp(address)) {
-      return `DNS resolved to forbidden unspecified/loopback address ${raw} for local grant`;
+    if (isUnspecifiedIp(address) || isLoopbackIp(address) || isLinkLocalOrMulticastIp(address)) {
+      return `DNS resolved to forbidden unspecified/loopback/link-local/multicast address ${raw} for local grant`;
     }
   }
   return null;
 }
 
 function isDirectProxyString(proxy: string): boolean {
-  return proxy.split(';')[0]?.trim().toUpperCase() === 'DIRECT';
+  const directives = proxy
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part !== '');
+  if (directives.length === 0) return true;
+  return directives.some((part) => part.toUpperCase() === 'DIRECT');
+}
+
+function parseProxyHostLiteralsAndNames(proxy: string): { hasDirectFallback: boolean; hosts: string[] } {
+  const directives = proxy
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part !== '');
+  if (directives.length === 0) return { hasDirectFallback: true, hosts: [] };
+  let hasDirectFallback = false;
+  const hosts: string[] = [];
+  for (const directive of directives) {
+    const upper = directive.toUpperCase();
+    if (upper === 'DIRECT') {
+      hasDirectFallback = true;
+      continue;
+    }
+    const match = /^(?:PROXY|HTTPS|HTTP|SOCKS5|SOCKS4|SOCKS)\s+(.+)$/i.exec(directive);
+    if (!match) continue;
+    const endpoint = match[1]!.trim();
+    if (endpoint.startsWith('[')) {
+      const closeIdx = endpoint.indexOf(']');
+      if (closeIdx > 1) hosts.push(endpoint.slice(1, closeIdx).toLowerCase());
+    } else {
+      const lastColon = endpoint.lastIndexOf(':');
+      const hostPart = lastColon > 0 ? endpoint.slice(0, lastColon) : endpoint;
+      if (hostPart.trim() !== '') hosts.push(hostPart.trim().toLowerCase());
+    }
+  }
+  return { hasDirectFallback, hosts };
+}
+
+function normalizeIpKey(raw: string): string {
+  const parsed = parseAddress(raw.trim());
+  if (parsed === null) return raw.trim().toLowerCase();
+  if (parsed.version === 4) return parsed.octets.join('.');
+  return parsed.segments.map((s) => s.toString(16)).join(':');
 }
 
 export class AgentNavigationGuard {
-  private state: AgentNavigationPolicyState = { agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false };
+  /** 冷启动默认锁定态（fail-closed），待 Host/插件显式下发策略或握手就绪后再同步用户态（SEC-05）。 */
+  private state: AgentNavigationPolicyState = { agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false };
+  private policyExplicitlySet = false;
   private readonly timeoutMs: number;
   private readonly dnsCacheTtlMs: number;
   private readonly now: () => number;
@@ -129,6 +188,8 @@ export class AgentNavigationGuard {
   private readonly contents = new WeakSet<WebContents>();
   private readonly dnsCache = new Map<string, DnsCacheEntry>();
   private readonly localGrants = new Map<string, LocalAccessGrant>();
+  /** 按 webContents.id 维护前一次已提交文档的权威 Origin，防 initiator 剥离/'null' 绕过跨地址空间校验（A2-C3）。 */
+  private readonly committedOriginByContentsId = new Map<number, string>();
   /** 按 hostname 隔离的超时未决计数，避免单慢域名 2s 超时阻塞全局解析（RT-B1）。 */
   private readonly stuckByHost = new Map<string, number>();
 
@@ -155,6 +216,7 @@ export class AgentNavigationGuard {
     for (const field of ['agentPrivateNetworkGuard', 'agentAllowInsecureHttp'] as const) {
       if (typeof record[field] !== 'boolean') throw new Error(`invalid agent navigation policy: ${field} must be a boolean`);
     }
+    this.policyExplicitlySet = true;
     this.state = {
       agentPrivateNetworkGuard: record.agentPrivateNetworkGuard as boolean,
       agentAllowInsecureHttp: record.agentAllowInsecureHttp as boolean,
@@ -210,13 +272,26 @@ export class AgentNavigationGuard {
    */
   lockdown(): void {
     this.state = { agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false };
+    this.policyExplicitlySet = false;
     this.dnsCache.clear();
     this.localGrants.clear();
+  }
+
+  /**
+   * Host 进程完成握手进入 ready 态时调用：
+   * 若插件在启动期尚未显式推送 Agent 锁定策略，则对齐 Host `NavigationPolicyHandle` 的用户态初始默认值，
+   * 确保用户首屏浏览不被冷启动锁误杀；而任何 Agent 会话均会在建窗/导航前显式调用 `setPolicy({ agentPrivateNetworkGuard: true })`。
+   */
+  unlockForHostReady(): void {
+    if (this.policyExplicitlySet) return;
+    this.state = { agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false };
+    this.dnsCache.clear();
   }
 
   /** 显式关闭 Agent 防护并清空缓存与临时授权。 */
   reset(): void {
     this.state = { agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false };
+    this.policyExplicitlySet = true;
     this.dnsCache.clear();
     this.localGrants.clear();
   }
@@ -306,7 +381,7 @@ export class AgentNavigationGuard {
   async check(url: string, options: AgentRequestCheckOptions = {}): Promise<string | null> {
     if (!this.state.agentPrivateNetworkGuard) return null;
     const matchedGrant = this.findGrant(url);
-    if (options.isRedirect && options.initiator) {
+    if ((options.isRedirect || matchedGrant !== null) && options.initiator) {
       const crossSpace = checkCrossAddressSpaceAccess({
         targetUrl: url,
         targetAddressSpace: matchedGrant?.scope,
@@ -426,7 +501,12 @@ export class AgentNavigationGuard {
 
       void proxyCheck.then((isDirect) => {
         const bypassCache = !isDirect || isNonIdempotentMethod(details.method);
-        const initiator = (details as typeof details & { initiator?: string }).initiator ?? null;
+        const rawInitiator = (details as typeof details & { initiator?: string }).initiator ?? null;
+        const contentsId = (details as typeof details & { webContentsId?: number }).webContentsId ?? details.webContents?.id;
+        const initiator = (rawInitiator === null || rawInitiator === '' || rawInitiator === 'null')
+          && typeof contentsId === 'number'
+          ? (this.committedOriginByContentsId.get(contentsId) ?? rawInitiator)
+          : rawInitiator;
         const checkOptions: AgentRequestCheckOptions = {
           method: details.method,
           bypassCache,
@@ -460,12 +540,37 @@ export class AgentNavigationGuard {
         callback({});
         return;
       }
-      void ses.resolveProxy(details.url).then(
-        isDirectProxyString,
-        () => true,
-      ).then((direct) => {
-        if (direct) this.onBlocked(details.url, reason, details.webContents ?? null);
-        callback(direct ? { cancel: true } : {});
+      const resolveProxyPromise = typeof ses.resolveProxy === 'function'
+        ? ses.resolveProxy(details.url).catch(() => 'DIRECT')
+        : Promise.resolve('DIRECT');
+      void resolveProxyPromise.then(async (proxyStr) => {
+        const { hasDirectFallback, hosts } = parseProxyHostLiteralsAndNames(proxyStr);
+        // 代理模式下仍保留远端连接 IP 校验：
+        // - 若含 `; DIRECT` 回退，绝不允许私网/回环连接 IP 借代理由头放行；
+        // - 若为纯代理（如本地 127.0.0.1:7890），仅当实际连接 IP 精确等于已配置代理服务器自身地址时才豁免，
+        //   任何其他私网/内网/元数据远端连接 IP 一律拦截。
+        if (!hasDirectFallback && hosts.length > 0 && ip !== undefined && ip !== '') {
+          const connectedKey = normalizeIpKey(ip);
+          for (const proxyHost of hosts) {
+            if (parseAddress(proxyHost) !== null) {
+              if (normalizeIpKey(proxyHost) === connectedKey) {
+                callback({});
+                return;
+              }
+            } else {
+              const resolvedProxy = await this.resolveHost(proxyHost);
+              if (
+                'addresses' in resolvedProxy &&
+                resolvedProxy.addresses.some((addr) => normalizeIpKey(addr) === connectedKey)
+              ) {
+                callback({});
+                return;
+              }
+            }
+          }
+        }
+        this.onBlocked(details.url, reason, details.webContents ?? null);
+        callback({ cancel: true });
       });
     });
   }
@@ -474,6 +579,31 @@ export class AgentNavigationGuard {
   attachContents(contents: WebContents): void {
     if (this.contents.has(contents)) return;
     this.contents.add(contents);
+    const recordCommittedOrigin = (rawUrl: string): void => {
+      if (typeof contents.id !== 'number') return;
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          this.committedOriginByContentsId.set(contents.id, parsed.origin);
+        } else {
+          this.committedOriginByContentsId.delete(contents.id);
+        }
+      } catch {
+        this.committedOriginByContentsId.delete(contents.id);
+      }
+    };
+    if (typeof contents.getURL === 'function') {
+      const initialUrl = contents.getURL();
+      if (initialUrl) recordCommittedOrigin(initialUrl);
+    }
+    contents.on('did-navigate', (_event, url) => {
+      recordCommittedOrigin(url || (typeof contents.getURL === 'function' ? contents.getURL() : ''));
+    });
+    contents.on('destroyed', () => {
+      if (typeof contents.id === 'number') {
+        this.committedOriginByContentsId.delete(contents.id);
+      }
+    });
     contents.on('will-navigate', (event: Event<WebContentsWillNavigateEventParams>) => {
       if (!event.isMainFrame || event.isSameDocument) return;
       const verdict = this.precheck(event.url);

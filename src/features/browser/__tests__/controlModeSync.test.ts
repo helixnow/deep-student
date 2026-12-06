@@ -22,20 +22,28 @@ vi.mock('../browserApi', async (importOriginal) => {
 
 import {
   __applyControlModePayloadForTest,
+  __applyDownloadFinishedPayloadForTest,
+  __applyLocalAccessRequiredPayloadForTest,
   __applyNavigatedPayloadForTest,
   __applyNavigationBlockedPayloadForTest,
   __applyScreencastFramePayloadForTest,
   __applyTitlePayloadForTest,
   __applyClosedPayloadForTest,
+  __applyVideoStateChangedPayloadForTest,
   __resetControlModeSyncForTest,
   BROWSER_CLOSED_EVENT,
+  BROWSER_DOWNLOAD_FINISHED_EVENT,
   BROWSER_HANDOFF_UPDATED_EVENT,
+  BROWSER_LOCAL_ACCESS_REQUIRED_EVENT,
+  BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT,
+  BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT,
   BROWSER_NAVIGATED_EVENT,
   BROWSER_NAVIGATION_BLOCKED_EVENT,
   BROWSER_SCREENCAST_FRAME_EVENT,
   BROWSER_SURFACE_DISCONNECTED_EVENT,
   BROWSER_TAB_SHARE_CHANGED_EVENT,
   BROWSER_TITLE_CHANGED_EVENT,
+  BROWSER_VIDEO_STATE_CHANGED_EVENT,
   ensureBrowserControlModeSync,
 } from '../controlModeSync';
 import {
@@ -85,8 +93,86 @@ describe('browser controlModeSync R2-10', () => {
       BROWSER_SURFACE_DISCONNECTED_EVENT,
       BROWSER_HANDOFF_UPDATED_EVENT,
       BROWSER_TAB_SHARE_CHANGED_EVENT,
+      BROWSER_DOWNLOAD_FINISHED_EVENT,
+      BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT,
+      BROWSER_LOCAL_ACCESS_REQUIRED_EVENT,
+      BROWSER_VIDEO_STATE_CHANGED_EVENT,
+      BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT,
     ]);
     dispose();
+  });
+
+  it('video-state-changed 同步更新 activeVideo，无视频时归零', () => {
+    __applyVideoStateChangedPayloadForTest({
+      sessionId: 'sess-br-1',
+      hasVideo: true,
+      currentTime: 252.4,
+      duration: 1800,
+      paused: false,
+      playbackRate: 1.5,
+      activeCaptionText: '我们来看分部积分法的核心定理',
+    });
+    expect(useBrowserSessionStore.getState().activeVideo).toMatchObject({
+      hasVideo: true,
+      currentTime: 252.4,
+      playbackRate: 1.5,
+      activeCaptionText: '我们来看分部积分法的核心定理',
+    });
+
+    __applyVideoStateChangedPayloadForTest({
+      sessionId: 'sess-br-1',
+      hasVideo: false,
+    });
+    expect(useBrowserSessionStore.getState().activeVideo).toBeNull();
+  });
+
+  it('download-finished 仅对安全学习文档触发一键入库通知，忽略可执行文件', () => {
+    __applyDownloadFinishedPayloadForTest({
+      downloadId: 'dl_exe',
+      sessionId: 'sess-br-1',
+      filename: 'installer.exe',
+      state: 'completed',
+    });
+    expect(useBrowserSessionStore.getState().pendingDownloadNotice).toBeNull();
+
+    __applyDownloadFinishedPayloadForTest({
+      downloadId: 'dl_pdf_1',
+      sessionId: 'sess-br-1',
+      filename: 'attention-is-all-you-need.pdf',
+      state: 'completed',
+      sizeBytes: 204800,
+    });
+    expect(useBrowserSessionStore.getState().pendingDownloadNotice).toMatchObject({
+      downloadId: 'dl_pdf_1',
+      filename: 'attention-is-all-you-need.pdf',
+      extension: '.pdf',
+    });
+  });
+
+  it('本地/内网导航被拦截时自动生成精确 origin 按需授权请求', () => {
+    __applyNavigationBlockedPayloadForTest({
+      sessionId: 'sess-br-1',
+      url: 'http://localhost:8888/lab/tree/calculus.ipynb',
+      reason: 'local_network_blocked',
+    });
+    expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toMatchObject({
+      origin: 'http://localhost:8888',
+      url: 'http://localhost:8888/lab/tree/calculus.ipynb',
+    });
+
+    useBrowserSessionStore.getState().dismissLocalOriginPrompt();
+    expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toBeNull();
+
+    __applyLocalAccessRequiredPayloadForTest({
+      sessionId: 'sess-br-1',
+      origin: 'http://192.168.1.20:8080',
+      url: 'http://192.168.1.20:8080/courses',
+      reason: 'campus_intranet',
+    });
+    expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toMatchObject({
+      origin: 'http://192.168.1.20:8080',
+      reason: 'campus_intranet',
+    });
   });
 
   it('screencast-frame 事件更新最新远程画面帧', () => {

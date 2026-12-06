@@ -8,14 +8,23 @@
  */
 
 import type { IpAddress } from '../../../platform/net-policy/api.ts';
-import { isInternalIp, parseIp } from '../../../platform/net-policy/ip.ts';
 import {
-  allowNavigationWithOptions, isBlockedForAgent, navigationDenyMessage,
+  isInternalIp, isLoopbackIp, isUnspecifiedIp, parseIp,
+} from '../../../platform/net-policy/ip.ts';
+import {
+  allowNavigationWithOptions,
+  isBlockedForAgent,
+  matchesLocalAccessGrant,
+  navigationDenyMessage,
+  validateLocalAccessGrant,
+  type LocalAccessGrant,
+  type LocalAccessScope,
 } from '../../../platform/net-policy/navigation.ts';
 import type {
   AgentNavigationPolicy, BrowserSurfaceCreateOptions, BrowserSurfaceHost, SurfaceEventCallbacks,
 } from '../api.ts';
 import type { BridgeError, JsonValue } from './command-result.ts';
+import { isBlockedExecutableFilename } from './download-runtime.ts';
 
 export interface BrowserScreencastFrame {
   dataBase64: string;
@@ -33,6 +42,7 @@ export type BrowserRemoteInputEvent =
       x: number;
       y: number;
       button?: 'left' | 'middle' | 'right';
+      buttons?: number;
       modifiers?: number;
       clickCount?: number;
     }
@@ -57,6 +67,7 @@ export type BrowserRemoteInputEvent =
       x?: number;
       y?: number;
       button?: 'left' | 'middle' | 'right';
+      buttons?: number;
       clickCount?: number;
       deltaX?: number;
       deltaY?: number;
@@ -134,11 +145,48 @@ export interface RemoteCdpWebSocketLike {
   removeEventListener?(type: 'open' | 'message' | 'error' | 'close', listener: (event: unknown) => void): void;
 }
 
+export interface BrowserVideoControlOptions {
+  action?: 'inspect' | 'seek' | 'set_rate' | 'toggle_play' | 'play' | 'pause';
+  timeSec?: number;
+  playbackRate?: number;
+}
+
+export interface BrowserCaptureVideoMomentOptions {
+  hideOverlayChrome?: boolean;
+  quality?: number;
+  maxWidth?: number;
+}
+
+export interface RemoteCdpDownloadFinishedMeta {
+  guid: string;
+  filename: string;
+  state: 'completed' | 'canceled' | 'blocked_executable';
+  receivedBytes?: number;
+  totalBytes?: number;
+}
+
+export type RemoteCdpSurfaceCallbacks = Omit<SurfaceEventCallbacks, 'downloadFinished'> & {
+  tabOpened?(payload: {
+    tabId: string;
+    url: string;
+    title?: string | null;
+    openerTabId?: string | null;
+  }): void;
+  downloadFinished?(
+    url: string,
+    path: string | null,
+    success: boolean,
+    meta?: RemoteCdpDownloadFinishedMeta,
+  ): void;
+};
+
 export interface RemoteCdpSurfaceOptions {
   /** HTTP endpoint (e.g. `http://127.0.0.1:9222`) or WebSocket URL (`ws://...`). */
   endpoint: string;
   commandTimeoutMs?: number;
   connectTimeoutMs?: number;
+  /** Default isolated quarantine directory for `Browser.setDownloadBehavior` (`allowAndName`). */
+  quarantineDir?: string | null;
   webSocketFactory?: (url: string) => RemoteCdpWebSocketLike;
   fetchImpl?: typeof globalThis.fetch;
   resolveAgentHost?: (host: string, port: number) => Promise<IpAddress[] | string> | IpAddress[] | string;
@@ -298,12 +346,24 @@ function isSensitiveNodeAttributes(nodeName: string, attrs: Map<string, string>)
   return false;
 }
 
+function stripSnapshotRefTokens(line: string): string {
+  return line
+    .replace(/\s*\[ref=e\d+\]/g, '')
+    .replace(/^\s*\[e\d+\]\s*/, match => match.replace(/\[e\d+\]\s*/, ''))
+    .trimEnd();
+}
+
 function computeLineDiff(previous: string, current: string): string {
   if (previous === current) return '(no changes)';
   const prevLines = previous.split('\n');
   const nextLines = current.split('\n');
-  const prevSet = new Set(prevLines);
-  const nextSet = new Set(nextLines);
+  const prevNorm = prevLines.map(stripSnapshotRefTokens);
+  const nextNorm = nextLines.map(stripSnapshotRefTokens);
+  if (prevNorm.length === nextNorm.length && prevNorm.every((val, idx) => val === nextNorm[idx])) {
+    return '(no changes)';
+  }
+  const prevSet = new Set(prevNorm);
+  const nextSet = new Set(nextNorm);
   const out: string[] = [];
   let unchangedStreak = 0;
   const flushUnchanged = (): void => {
@@ -317,15 +377,17 @@ function computeLineDiff(previous: string, current: string): string {
   while (i < prevLines.length || j < nextLines.length) {
     const p = i < prevLines.length ? prevLines[i]! : null;
     const n = j < nextLines.length ? nextLines[j]! : null;
-    if (p !== null && n !== null && p === n) {
+    const pKey = i < prevNorm.length ? prevNorm[i]! : null;
+    const nKey = j < nextNorm.length ? nextNorm[j]! : null;
+    if (p !== null && n !== null && pKey === nKey) {
       unchangedStreak += 1;
       i += 1;
       j += 1;
-    } else if (p !== null && !nextSet.has(p)) {
+    } else if (p !== null && pKey !== null && !nextSet.has(pKey)) {
       flushUnchanged();
       out.push(`- ${p}`);
       i += 1;
-    } else if (n !== null && !prevSet.has(n)) {
+    } else if (n !== null && nKey !== null && !prevSet.has(nKey)) {
       flushUnchanged();
       out.push(`+ ${n}`);
       j += 1;
@@ -364,10 +426,122 @@ function defaultWebSocketFactory(url: string): RemoteCdpWebSocketLike {
   return new Ctor(url) as unknown as RemoteCdpWebSocketLike;
 }
 
+const CLOUD_METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata',
+  'instance-data',
+]);
+
+function isLinkLocalOrMetadataIp(address: IpAddress): boolean {
+  if (isUnspecifiedIp(address)) return true;
+  if (address.version === 4) {
+    const [a, b, c, d] = address.octets;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+    return false;
+  }
+  const [s0, s1, s2, s3, s4, s5, s6, s7] = address.segments;
+  if ((s0 & 0xffc0) === 0xfe80) return true; // IPv6 link-local fe80::/10
+  if (s0 === 0xfd00 && s1 === 0x0ec2 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0x0254) {
+    return true; // AWS IMDSv2 IPv6 fd00:ec2::254
+  }
+  // IPv4-mapped IPv6 ::ffff:a.b.c.d
+  if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0xffff) {
+    const a = (s6 >> 8) & 0xff;
+    const b = s6 & 0xff;
+    const c = (s7 >> 8) & 0xff;
+    const d = s7 & 0xff;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  }
+  return false;
+}
+
+function isLinkLocalOrMetadataHost(host: string): boolean {
+  const normalized = host.trim().replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (CLOUD_METADATA_HOSTS.has(normalized)) return true;
+  const parsed = parseIp(normalized);
+  return parsed !== null && isLinkLocalOrMetadataIp(parsed);
+}
+
+function buildCanonicalVideoTimestampUrl(rawUrl: string, timeSec: number): string {
+  const sec = Math.max(0, Math.floor(Number.isFinite(timeSec) ? timeSec : 0));
+  if (!rawUrl || rawUrl === 'about:blank') return rawUrl;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return rawUrl;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const path = parsed.pathname.toLowerCase();
+
+  // Preserve SPA hash routers such as icourse163.org (#/learn/content?...) and Canvas LMS untouched.
+  if (host.includes('icourse163.org') || path.includes('/courses/')) {
+    return parsed.toString();
+  }
+  if (host.includes('youtube.com') || host === 'youtu.be') {
+    parsed.searchParams.set('t', `${sec}s`);
+    return parsed.toString();
+  }
+  if (host.includes('bilibili.com')) {
+    parsed.searchParams.set('t', String(sec));
+    return parsed.toString();
+  }
+  if (/\.(?:mp4|webm|ogg|mov)(?:$)/i.test(path)) {
+    parsed.hash = `t=${sec}`;
+    return parsed.toString();
+  }
+  if (host.includes('coursera.org') && (parsed.hash === '' || /^#t=\d+/i.test(parsed.hash))) {
+    parsed.hash = `t=${sec}`;
+    return parsed.toString();
+  }
+  return parsed.toString();
+}
+
+interface DomSnapshotNodeMetric {
+  backendDOMNodeId: number;
+  tagName: string;
+  isPassword: boolean;
+  isContentEditable: boolean;
+  hasLayout: boolean;
+  visible: boolean;
+  cursorPointer: boolean;
+  scrollable: boolean;
+  text: string;
+  box: { x: number; y: number; w: number; h: number };
+}
+
+interface AttachedChildTargetInfo {
+  targetId: string;
+  type: string;
+  url: string;
+  title: string;
+  openerId?: string;
+  parentSessionId?: string;
+}
+
+interface TrackedCdpDownload {
+  guid: string;
+  url: string;
+  filename: string;
+  savePath: string | null;
+}
+
+interface AttachedSocketListeners {
+  socket: RemoteCdpWebSocketLike;
+  onOpen: () => void;
+  onError: (event: unknown) => void;
+  onClose: () => void;
+  onMessage: (event: unknown) => void;
+}
+
 export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   private readonly endpoint: string;
   private readonly commandTimeoutMs: number;
   private readonly connectTimeoutMs: number;
+  private readonly defaultQuarantineDir: string | null;
   private readonly webSocketFactory: (url: string) => RemoteCdpWebSocketLike;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly resolveAgentHostFn: ((host: string, port: number) => Promise<IpAddress[] | string> | IpAddress[] | string) | null;
@@ -376,11 +550,16 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   private readonly log: (level: 'debug' | 'info' | 'warn' | 'error', message: string) => void;
 
   private ws: RemoteCdpWebSocketLike | null = null;
+  private wsListeners: AttachedSocketListeners | null = null;
   private isBrowserLevelWs = false;
   private present = false;
   private activeTargetId: string | null = null;
   private activeSessionId: string | null = null;
   private readonly targetSessions = new Map<string, string>();
+  private readonly attachedChildSessions = new Map<string, AttachedChildTargetInfo>();
+  private readonly managedPageTargets = new Map<string, { tabId: string; url: string; title: string; openerTabId?: string }>();
+  private readonly autoAttachSessions = new Set<string>();
+  private creatingPageTargetDepth = 0;
   private nextCommandId = 1;
   private readonly pending = new Map<number, PendingCommand>();
 
@@ -392,7 +571,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   private lastSnapshotText: string | null = null;
   private readonly refMap = new Map<string, TrackedRef>();
 
-  private subscriber: SurfaceEventCallbacks | null = null;
+  private subscriber: RemoteCdpSurfaceCallbacks | null = null;
   private screencastListener: ((frame: BrowserScreencastFrame) => void) | null = null;
   private screencastFormat: 'jpeg' | 'png' = 'jpeg';
   private screencastOptions: { format?: 'jpeg' | 'png'; quality?: number; maxWidth?: number; maxHeight?: number } | null = null;
@@ -400,7 +579,16 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     agentPrivateNetworkGuard: false,
     agentAllowInsecureHttp: false,
   };
+  private downloadPolicy: { agentOwned: boolean; artifactDir: string | null; quarantineDir: string | null } = {
+    agentOwned: false,
+    artifactDir: null,
+    quarantineDir: null,
+  };
+  private readonly activeDownloads = new Map<string, TrackedCdpDownload>();
+  private readonly blockedDownloadGuids = new Set<string>();
+  private readonly localAccessGrants = new Map<string, LocalAccessGrant>();
   private readonly fetchEnabledSessions = new Set<string>();
+  private fetchInterceptionFailed = false;
   private pendingDialog: BrowserJavaScriptDialogInfo | null = null;
   private highlightClearTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
@@ -413,6 +601,11 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.endpoint = options.endpoint.replace(/\/+$/, '');
     this.commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    this.defaultQuarantineDir =
+      typeof options.quarantineDir === 'string' && options.quarantineDir.trim() !== ''
+        ? options.quarantineDir.trim()
+        : null;
+    this.downloadPolicy.quarantineDir = this.defaultQuarantineDir;
     this.webSocketFactory = options.webSocketFactory ?? defaultWebSocketFactory;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.resolveAgentHostFn = options.resolveAgentHost ?? null;
@@ -436,16 +629,29 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     await this.ensureConnected();
 
     if (this.isBrowserLevelWs) {
-      const created = await this.sendCdp<{ targetId?: string }>('Target.createTarget', {
-        url: options.url,
-      });
+      await this.syncDownloadBehavior();
+      this.creatingPageTargetDepth += 1;
+      let created: { targetId?: string };
+      try {
+        created = await this.sendCdp<{ targetId?: string }>('Target.createTarget', {
+          url: options.url,
+        });
+      } finally {
+        this.creatingPageTargetDepth -= 1;
+      }
       if (typeof created.targetId !== 'string' || created.targetId === '') {
         throw new Error('CDP Target.createTarget did not return a targetId');
       }
       this.activeTargetId = created.targetId;
+      this.managedPageTargets.set(created.targetId, {
+        tabId: created.targetId,
+        url: options.url,
+        title: options.title,
+      });
       await this.attachTarget(created.targetId);
     } else {
       await this.enablePageDomains();
+      await this.enableAutoAttachForSession(undefined);
       await this.sendSessionCdp('Page.navigate', { url: options.url });
     }
 
@@ -476,6 +682,11 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.activeTargetId = null;
     this.activeSessionId = null;
     this.targetSessions.clear();
+    this.attachedChildSessions.clear();
+    this.managedPageTargets.clear();
+    this.autoAttachSessions.clear();
+    this.activeDownloads.clear();
+    this.blockedDownloadGuids.clear();
     this.fetchEnabledSessions.clear();
     this.inflightRequests.clear();
     this.refMap.clear();
@@ -485,6 +696,21 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
 
   async navigate(url: string): Promise<void> {
     this.ensureSessionReady();
+    if (url.endsWith('#__ds_download=1')) {
+      const cleanUrl = url.slice(0, -'#__ds_download=1'.length);
+      await this.assertUrlAllowed(cleanUrl, false);
+      await this.evalValue(`(() => {
+        const a = document.createElement('a');
+        a.href = ${JSON.stringify(cleanUrl)};
+        a.setAttribute('download', '');
+        a.style.display = 'none';
+        (document.body || document.documentElement).appendChild(a);
+        a.click();
+        a.remove();
+        return true;
+      })()`);
+      return;
+    }
     await this.assertUrlAllowed(url, false);
     this.inflightRequests.clear();
     this.lastNetworkActivityAt = Date.now();
@@ -576,15 +802,27 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       agentPrivateNetworkGuard: policy.agentPrivateNetworkGuard,
       agentAllowInsecureHttp: policy.agentAllowInsecureHttp,
     };
-    if (this.present && this.ws !== null && this.ws.readyState === WS_OPEN) {
+    if (this.ws !== null && this.ws.readyState === WS_OPEN) {
       if (this.isBrowserLevelWs) {
+        const guardedTypes = new Set(['service_worker', 'shared_worker', 'worker', 'iframe', 'page']);
         const sessionIds = new Set<string>(this.targetSessions.values());
         if (this.activeSessionId !== null) sessionIds.add(this.activeSessionId);
+        for (const [sid, info] of this.attachedChildSessions.entries()) {
+          if (guardedTypes.has(info.type)) {
+            sessionIds.add(sid);
+          }
+        }
         for (const sid of sessionIds) {
           await this.syncFetchInterceptionForSession(sid);
         }
-      } else {
+      } else if (this.present) {
+        const guardedTypes = new Set(['service_worker', 'shared_worker', 'worker', 'iframe', 'page']);
         await this.syncFetchInterceptionForSession(undefined);
+        for (const [sid, info] of this.attachedChildSessions.entries()) {
+          if (guardedTypes.has(info.type)) {
+            await this.syncFetchInterceptionForSession(sid);
+          }
+        }
       }
     }
   }
@@ -593,7 +831,88 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     return { ...this.navigationPolicy };
   }
 
-  subscribe(callbacks: SurfaceEventCallbacks): () => void {
+  async setDownloadPolicy(policy: {
+    agentOwned: boolean;
+    artifactDir: string | null;
+    quarantineDir?: string | null;
+  }): Promise<void> {
+    const normalizedArtifactDir =
+      typeof policy.artifactDir === 'string' && policy.artifactDir.trim() !== ''
+        ? policy.artifactDir.trim()
+        : null;
+    const explicitQuarantine =
+      typeof policy.quarantineDir === 'string' && policy.quarantineDir.trim() !== ''
+        ? policy.quarantineDir.trim()
+        : null;
+    const derivedQuarantine =
+      explicitQuarantine
+      ?? (normalizedArtifactDir !== null ? `${normalizedArtifactDir.replace(/\/+$/, '')}-quarantine` : null)
+      ?? this.defaultQuarantineDir;
+    this.downloadPolicy = {
+      agentOwned: policy.agentOwned === true,
+      artifactDir: normalizedArtifactDir,
+      quarantineDir: derivedQuarantine,
+    };
+    if (this.ws !== null && this.ws.readyState === WS_OPEN && this.isBrowserLevelWs) {
+      await this.syncDownloadBehavior();
+    }
+  }
+
+  async grantLocalAccess(origin: string, scope: LocalAccessScope): Promise<JsonValue> {
+    const validated = validateLocalAccessGrant(origin, scope);
+    if (!validated.ok) {
+      const code = /hard-blocked|forbidden|metadata|link-local/i.test(validated.reason)
+        ? 'BLOCKED'
+        : 'INVALID_ARGS';
+      throw makeBridgeError(code, validated.reason, { origin, scope });
+    }
+    if (isLinkLocalOrMetadataHost(validated.grant.host)) {
+      throw makeBridgeError(
+        'BLOCKED',
+        `link-local or cloud metadata host '${validated.grant.host}' cannot be granted local access`,
+        { origin, scope },
+      );
+    }
+    this.localAccessGrants.set(validated.grant.origin, validated.grant);
+    return {
+      ok: true,
+      origin: validated.grant.origin,
+      scope: validated.grant.scope,
+      scheme: validated.grant.scheme,
+      host: validated.grant.host,
+      port: validated.grant.port,
+    };
+  }
+
+  async revokeLocalAccess(origin: string): Promise<boolean> {
+    const trimmed = origin.trim();
+    if (trimmed === '') return false;
+    if (this.localAccessGrants.delete(trimmed)) return true;
+    try {
+      const parsed = new URL(trimmed);
+      const scheme = parsed.protocol.slice(0, -1).toLowerCase();
+      const host = parsed.hostname.replace(/\.+$/, '').toLowerCase();
+      const port = parsed.port !== '' ? Number(parsed.port) : scheme === 'http' ? 80 : 443;
+      const defaultPort = scheme === 'http' ? 80 : 443;
+      const normalized = port === defaultPort ? `${scheme}://${host}` : `${scheme}://${host}:${port}`;
+      return this.localAccessGrants.delete(normalized);
+    } catch (error) {
+      this.log('debug', `[remote-cdp] revokeLocalAccess invalid URL ignored: ${String(error)}`);
+      return false;
+    }
+  }
+
+  async listLocalAccessGrants(): Promise<JsonValue> {
+    return Array.from(this.localAccessGrants.values()).map(grant => ({
+      origin: grant.origin,
+      scope: grant.scope,
+      scheme: grant.scheme,
+      host: grant.host,
+      port: grant.port,
+    }));
+  }
+
+  subscribe(callbacks: RemoteCdpSurfaceCallbacks): () => void {
     this.subscriber = callbacks;
     return () => {
       if (this.subscriber === callbacks) this.subscriber = null;
@@ -612,8 +931,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     const axTree = await this.sendSessionCdp<{ nodes?: CdpAXNode[] }>('Accessibility.getFullAXTree', {});
     const nodes = Array.isArray(axTree.nodes) ? axTree.nodes : [];
 
-    // Best-effort DOMSnapshot capture to detect shadow/iframe documents and password inputs.
+    // Capture DOMSnapshot with full visibility/cursor/scroll computed styles.
     const passwordBackendIds = new Set<number>();
+    const domMetrics = new Map<number, DomSnapshotNodeMetric>();
     let extraDocuments = 0;
     try {
       const domSnap = await this.sendSessionCdp<{
@@ -623,31 +943,108 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
             nodeName?: number[];
             attributes?: number[][];
           };
+          layout?: {
+            nodeIndex?: number[];
+            bounds?: number[][];
+            styles?: number[][];
+            text?: number[];
+          };
         }>;
         strings?: string[];
-      }>('DOMSnapshot.captureSnapshot', { computedStyles: [] });
+      }>('DOMSnapshot.captureSnapshot', {
+        computedStyles: ['display', 'visibility', 'opacity', 'cursor', 'pointer-events', 'overflow-y'],
+      });
       const strings = Array.isArray(domSnap.strings) ? domSnap.strings : [];
+      const readStr = (idx: number | undefined): string =>
+        typeof idx === 'number' && idx >= 0 && idx < strings.length ? (strings[idx] ?? '') : '';
       const documents = Array.isArray(domSnap.documents) ? domSnap.documents : [];
       if (documents.length > 1) extraDocuments = documents.length - 1;
       for (const doc of documents) {
         const backendIds = doc.nodes?.backendNodeId ?? [];
         const nodeNames = doc.nodes?.nodeName ?? [];
         const attrLists = doc.nodes?.attributes ?? [];
+        const layout = doc.layout;
+        const layoutByNodeIndex = new Map<number, number>();
+        if (layout && Array.isArray(layout.nodeIndex)) {
+          for (let lIdx = 0; lIdx < layout.nodeIndex.length; lIdx += 1) {
+            const nIdx = layout.nodeIndex[lIdx];
+            if (typeof nIdx === 'number' && !layoutByNodeIndex.has(nIdx)) {
+              layoutByNodeIndex.set(nIdx, lIdx);
+            }
+          }
+        }
+        const docHasLayout = layoutByNodeIndex.size > 0;
         for (let idx = 0; idx < backendIds.length; idx += 1) {
           const backendId = backendIds[idx];
+          if (typeof backendId !== 'number' || backendId <= 0) continue;
           const pairs = attrLists[idx];
-          if (typeof backendId !== 'number' || !Array.isArray(pairs)) continue;
           const attrMap = new Map<string, string>();
-          for (let p = 0; p + 1 < pairs.length; p += 2) {
-            const k = strings[pairs[p]!] ?? '';
-            const v = strings[pairs[p + 1]!] ?? '';
-            if (k !== '') attrMap.set(k.toLowerCase(), v);
+          if (Array.isArray(pairs)) {
+            for (let p = 0; p + 1 < pairs.length; p += 2) {
+              const k = readStr(pairs[p]);
+              const v = readStr(pairs[p + 1]);
+              if (k !== '') attrMap.set(k.toLowerCase(), v);
+            }
           }
           const nameIdx = nodeNames[idx];
-          const realNodeName = typeof nameIdx === 'number' ? (strings[nameIdx] ?? 'INPUT') : 'INPUT';
-          if (isSensitiveNodeAttributes(realNodeName, attrMap)) {
+          const realNodeName = typeof nameIdx === 'number' ? (readStr(nameIdx) || 'DIV') : 'DIV';
+          const isPassword = isSensitiveNodeAttributes(realNodeName, attrMap);
+          if (isPassword) {
             passwordBackendIds.add(backendId);
           }
+          const ceAttr = attrMap.get('contenteditable');
+          const isContentEditable = ceAttr !== undefined && ceAttr.trim().toLowerCase() !== 'false';
+
+          const layoutIdx = layoutByNodeIndex.get(idx);
+          let box = { x: 0, y: 0, w: 0, h: 0 };
+          let visible = !docHasLayout;
+          let cursorPointer = false;
+          let scrollable = false;
+          let text = '';
+          if (layoutIdx !== undefined && layout) {
+            const bounds = layout.bounds?.[layoutIdx];
+            if (Array.isArray(bounds) && bounds.length >= 4) {
+              box = {
+                x: Math.round(bounds[0] ?? 0),
+                y: Math.round(bounds[1] ?? 0),
+                w: Math.round(bounds[2] ?? 0),
+                h: Math.round(bounds[3] ?? 0),
+              };
+            }
+            const styleIdx = layout.styles?.[layoutIdx];
+            const display = readStr(styleIdx?.[0]).toLowerCase();
+            const visibility = readStr(styleIdx?.[1]).toLowerCase();
+            const opacityRaw = readStr(styleIdx?.[2]);
+            const cursor = readStr(styleIdx?.[3]).toLowerCase();
+            const pointerEvents = readStr(styleIdx?.[4]).toLowerCase();
+            const overflowY = readStr(styleIdx?.[5]).toLowerCase();
+            const opacity = opacityRaw === '' ? 1 : Number(opacityRaw);
+            const hasArea = box.w >= 1 && box.h >= 1;
+            visible =
+              hasArea &&
+              display !== 'none' &&
+              visibility !== 'hidden' &&
+              visibility !== 'collapse' &&
+              !(Number.isFinite(opacity) && opacity <= 0.01);
+            cursorPointer = visible && cursor === 'pointer' && pointerEvents !== 'none';
+            scrollable = visible && (overflowY === 'auto' || overflowY === 'scroll');
+            text = readStr(layout.text?.[layoutIdx]).replace(/\s+/g, ' ').trim();
+          } else if (docHasLayout) {
+            visible = false;
+          }
+
+          domMetrics.set(backendId, {
+            backendDOMNodeId: backendId,
+            tagName: realNodeName.toLowerCase(),
+            isPassword,
+            isContentEditable,
+            hasLayout: docHasLayout,
+            visible,
+            cursorPointer,
+            scrollable,
+            text,
+            box,
+          });
         }
       }
     } catch (error) {
@@ -657,7 +1054,10 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     let scopedBackendId: number | null = null;
     if (typeof options.selector === 'string' && options.selector.trim() !== '') {
       try {
-        const doc = await this.sendSessionCdp<{ root?: { nodeId?: number } }>('DOM.getDocument', { depth: 1 });
+        const doc = await this.sendSessionCdp<{ root?: { nodeId?: number } }>('DOM.getDocument', {
+          depth: -1,
+          pierce: true,
+        });
         const rootId = doc.root?.nodeId;
         if (typeof rootId === 'number') {
           const queried = await this.sendSessionCdp<{ nodeId?: number }>('DOM.querySelector', {
@@ -667,6 +1067,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           if (typeof queried.nodeId === 'number' && queried.nodeId > 0) {
             const desc = await this.sendSessionCdp<{ node?: { backendNodeId?: number } }>('DOM.describeNode', {
               nodeId: queried.nodeId,
+              pierce: true,
             });
             if (typeof desc.node?.backendNodeId === 'number') {
               scopedBackendId = desc.node.backendNodeId;
@@ -677,6 +1078,13 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         this.log('debug', `[remote-cdp] selector scoping skipped: ${String(error)}`);
       }
     }
+
+    const telemetry = await this.readScrollTelemetry();
+    const maxScroll = Math.max(0, telemetry.scrollHeight - telemetry.clientHeight);
+    const pagesAbove = telemetry.clientHeight > 0 ? (telemetry.scrollTop / telemetry.clientHeight).toFixed(1) : '0.0';
+    const pagesBelow = telemetry.clientHeight > 0
+      ? (Math.max(0, maxScroll - telemetry.scrollTop) / telemetry.clientHeight).toFixed(1)
+      : '0.0';
 
     const byId = new Map<string, CdpAXNode>();
     for (const node of nodes) byId.set(node.nodeId, node);
@@ -689,16 +1097,35 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
 
     this.refMap.clear();
     let refCounter = 0;
-    const lines: string[] = [];
+    const emittedBackendIds = new Set<number>();
+    const lines: string[] = [
+      `[page: scroll ${telemetry.scrollPercent}% (${pagesAbove}p above, ${pagesBelow}p below) | viewport ${this.viewportWidth}x${telemetry.clientHeight}]`,
+    ];
     const visited = new Set<string>();
 
     const visit = (node: CdpAXNode, depth: number): void => {
       if (visited.has(node.nodeId)) return;
       visited.add(node.nodeId);
-      const role = typeof node.role?.value === 'string' ? node.role.value : '';
-      const name = typeof node.name?.value === 'string' ? node.name.value.replace(/\s+/g, ' ').trim() : '';
+      const rawRole = typeof node.role?.value === 'string' ? node.role.value : '';
+      const metric = typeof node.backendDOMNodeId === 'number'
+        ? domMetrics.get(node.backendDOMNodeId)
+        : undefined;
+      const isFocused = Boolean(node.properties?.some(p => p.name === 'focused' && p.value?.value === true));
+      const confirmedHidden = metric !== undefined && metric.hasLayout && !metric.visible && !isFocused;
+
+      const isClickableNonAria = !INTERACTIVE_ROLES.has(rawRole) && metric?.cursorPointer === true;
+      const isRichEditable = !INTERACTIVE_ROLES.has(rawRole) && metric?.isContentEditable === true && metric.visible;
+      const isScrollableContainer = !INTERACTIVE_ROLES.has(rawRole) && metric?.scrollable === true;
+      const role = isRichEditable
+        ? 'textbox'
+        : isClickableNonAria
+          ? (metric?.tagName && metric.tagName !== 'div' && metric.tagName !== 'span' ? metric.tagName : 'clickable')
+          : (rawRole || (isScrollableContainer ? 'region' : ''));
+
+      const rawName = typeof node.name?.value === 'string' ? node.name.value.replace(/\s+/g, ' ').trim() : '';
+      const name = rawName || metric?.text || '';
       const rawValue = typeof node.value?.value === 'string' ? node.value.value : '';
-      const isInteractive = INTERACTIVE_ROLES.has(role);
+      const isInteractive = INTERACTIVE_ROLES.has(role) || isClickableNonAria || isRichEditable || isScrollableContainer;
       const isStructural = STRUCTURAL_ROLES.has(role);
       const isText = role === 'StaticText' || role === 'InlineTextBox';
 
@@ -708,7 +1135,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         isPassword = true;
       }
 
-      const shouldEmit = !node.ignored && (
+      const shouldEmit = !confirmedHidden && (!node.ignored || isClickableNonAria || isRichEditable) && (
         isInteractive
         || (!options.interactiveOnly && (isStructural || (isText && name !== '')))
         || (options.interactiveOnly && isStructural && name !== '')
@@ -720,6 +1147,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         if (name !== '') parts.push(JSON.stringify(name));
         if (rawValue !== '') {
           parts.push(`value=${JSON.stringify(isPassword ? '[REDACTED]' : rawValue)}`);
+        }
+        if (metric?.scrollable) {
+          parts.push('scrollable');
         }
         if (node.properties) {
           for (const prop of node.properties) {
@@ -737,6 +1167,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         if (isInteractive && typeof node.backendDOMNodeId === 'number') {
           refCounter += 1;
           const ref = `e${refCounter}`;
+          emittedBackendIds.add(node.backendDOMNodeId);
           this.refMap.set(ref, {
             backendDOMNodeId: node.backendDOMNodeId,
             role,
@@ -758,6 +1189,35 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     };
 
     for (const root of rootNodes) visit(root, 0);
+
+    // Supplement visible clickable, contenteditable, or scrollable elements omitted from AXTree
+    if (scopedBackendId === null) {
+      for (const metric of domMetrics.values()) {
+        if (!metric.visible || emittedBackendIds.has(metric.backendDOMNodeId)) continue;
+        if (!metric.cursorPointer && !metric.isContentEditable && !metric.scrollable) continue;
+        refCounter += 1;
+        const ref = `e${refCounter}`;
+        emittedBackendIds.add(metric.backendDOMNodeId);
+        const role = metric.isContentEditable
+          ? 'textbox'
+          : metric.cursorPointer
+            ? (metric.tagName !== 'div' && metric.tagName !== 'span' && metric.tagName !== '' ? metric.tagName : 'clickable')
+            : 'region';
+        const name = metric.text.slice(0, 120);
+        this.refMap.set(ref, {
+          backendDOMNodeId: metric.backendDOMNodeId,
+          role,
+          name,
+          isPassword: metric.isPassword,
+        });
+        const parts: string[] = [role];
+        if (name !== '') parts.push(JSON.stringify(name));
+        if (metric.scrollable) parts.push('scrollable');
+        parts.push(`[ref=${ref}]`);
+        lines.push(`  ${parts.join(' ')}`);
+      }
+    }
+
     if (extraDocuments > 0) {
       lines.push(`[frames/shadow_documents=${extraDocuments}]`);
     }
@@ -780,6 +1240,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       epoch: this.snapshotEpoch,
       mode: 'ax-cdp',
       diff: usedDiff,
+      scrollPercent: telemetry.scrollPercent,
     };
   }
 
@@ -793,8 +1254,61 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     const entry = this.requireRefEntry(ref);
     await this.assertNotPasswordOrOtp(ref, entry);
     const { x, y } = await this.resolveElementCenter(entry.backendDOMNodeId);
+    await this.assertNotOccludedAt(ref, entry.backendDOMNodeId, x, y);
     await this.dispatchMouseClick(x, y, options);
     return { ok: true, ref, x, y };
+  }
+
+  private async assertNotOccludedAt(ref: string, targetBackendNodeId: number, x: number, y: number): Promise<void> {
+    let hitBackendId: number | null = null;
+    try {
+      const located = await this.sendSessionCdp<{ backendNodeId?: number }>('DOM.getNodeForLocation', {
+        x: Math.round(x),
+        y: Math.round(y),
+        includeUserAgentShadowDOM: true,
+      });
+      if (typeof located.backendNodeId === 'number') {
+        hitBackendId = located.backendNodeId;
+      }
+    } catch {
+      return;
+    }
+    if (hitBackendId === null || hitBackendId === targetBackendNodeId) return;
+    try {
+      const resolvedTarget = await this.sendSessionCdp<{ object?: { objectId?: string } }>('DOM.resolveNode', {
+        backendNodeId: targetBackendNodeId,
+      });
+      const resolvedHit = await this.sendSessionCdp<{ object?: { objectId?: string } }>('DOM.resolveNode', {
+        backendNodeId: hitBackendId,
+      });
+      if (typeof resolvedTarget.object?.objectId === 'string' && typeof resolvedHit.object?.objectId === 'string') {
+        const rel = await this.sendSessionCdp<{ result?: { value?: { related?: boolean; blockerTag?: string } } }>('Runtime.callFunctionOn', {
+          objectId: resolvedTarget.object.objectId,
+          arguments: [{ objectId: resolvedHit.object.objectId }],
+          returnByValue: true,
+          functionDeclaration: `function(hitNode) {
+            if (!this || !hitNode) return { related: true };
+            if (this === hitNode || this.contains(hitNode) || hitNode.contains(this)) return { related: true };
+            if (this.tagName === 'INPUT' || this.tagName === 'SELECT' || this.tagName === 'TEXTAREA') {
+              const id = this.getAttribute && this.getAttribute('id');
+              if (id && hitNode.closest && hitNode.closest('label[for="' + CSS.escape(id) + '"]')) return { related: true };
+            }
+            return { related: false, blockerTag: (hitNode.tagName || '').toLowerCase() };
+          }`,
+        });
+        if (rel.result?.value?.related === false) {
+          throw makeBridgeError(
+            'ELEMENT_OCCLUDED',
+            `[ELEMENT_OCCLUDED] target ${ref} at (${Math.round(x)},${Math.round(y)}) is covered by <${rel.result.value.blockerTag || 'overlay'}>; dismiss the dialog/overlay first`,
+            { ref, x: Math.round(x), y: Math.round(y), blockerTag: rel.result.value.blockerTag ?? null },
+          );
+        }
+      }
+    } catch (err) {
+      if (err !== null && typeof err === 'object' && 'kind' in err && (err as { kind?: unknown }).kind === 'Bridge') {
+        throw err;
+      }
+    }
   }
 
   async clickAt(
@@ -814,20 +1328,44 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         hitBackendId = located.backendNodeId;
       }
     } catch (error) {
-      this.log('debug', `[remote-cdp] DOM.getNodeForLocation optional check skipped: ${String(error)}`);
+      this.log('warn', `[remote-cdp] DOM.getNodeForLocation failed during clickAt (fail-closed): ${String(error)}`);
+      throw makeBridgeError(
+        'BLOCKED',
+        'failed to verify click target is not a password or OTP field (fail-closed)',
+        { reason: 'password_check_failed', takeoverRequired: true, x, y },
+      );
     }
     if (hitBackendId !== null) {
       const described = await this.sendSessionCdp<{
-        node?: { nodeName?: string; attributes?: unknown };
-      }>('DOM.describeNode', { backendNodeId: hitBackendId });
+        node?: { nodeName?: string; attributes?: unknown; shadowRoots?: unknown[] };
+      }>('DOM.describeNode', { backendNodeId: hitBackendId, pierce: true, depth: -1 });
       const nodeName = described.node?.nodeName ?? '';
       const attrs = parseAttributes(described.node?.attributes);
       if (isSensitiveNodeAttributes(nodeName, attrs)) {
         throw makeBridgeError(
           'BLOCKED',
           'password or OTP fields cannot be accessed by agent bridge',
-          { reason: 'password_field', x, y },
+          { reason: 'password_field', takeoverRequired: true, x, y },
         );
+      }
+      if (nodeName.toUpperCase() === 'LABEL') {
+        const htmlFor = attrs.get('for');
+        if (htmlFor) {
+          const linkedSensitive = await this.evalValue<boolean>(`(() => {
+            const target = document.getElementById(${JSON.stringify(htmlFor)});
+            if (!target) return false;
+            const type = (target.getAttribute('type') || '').trim().toLowerCase();
+            const ac = (target.getAttribute('autocomplete') || '').trim().toLowerCase();
+            return type === 'password' || ac.includes('password') || ac.includes('one-time-code');
+          })()`).catch(() => true);
+          if (linkedSensitive) {
+            throw makeBridgeError(
+              'BLOCKED',
+              'password or OTP label cannot be clicked by agent bridge',
+              { reason: 'password_field', takeoverRequired: true, x, y },
+            );
+          }
+        }
       }
     }
     await this.dispatchMouseClick(x, y, options);
@@ -841,14 +1379,38 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   ): Promise<JsonValue> {
     this.ensureSessionReady();
     const entry = this.requireRefEntry(ref);
-    await this.assertNotPasswordOrOtp(ref, entry);
+    const isContentEditable = await this.assertNotPasswordOrOtp(ref, entry);
     await this.scrollIntoViewBestEffort(entry.backendDOMNodeId);
-    await this.sendSessionCdp('DOM.focus', { backendNodeId: entry.backendDOMNodeId });
+    let clickedEditable = false;
+    if (isContentEditable) {
+      try {
+        const center = await this.resolveElementCenter(entry.backendDOMNodeId);
+        await this.dispatchMouseClick(center.x, center.y);
+        clickedEditable = true;
+      } catch (clickErr) {
+        this.log('debug', `[remote-cdp] contenteditable pre-focus click skipped: ${String(clickErr)}`);
+      }
+    }
+    if (!clickedEditable) {
+      await this.sendSessionCdp('DOM.focus', { backendNodeId: entry.backendDOMNodeId });
+    }
 
     if (options?.clear === true) {
       await this.clearElementValue(entry.backendDOMNodeId);
     }
-    await this.sendSessionCdp('Input.insertText', { text });
+    if (isContentEditable && text.includes('\n')) {
+      const lines = text.split('\n');
+      for (let idx = 0; idx < lines.length; idx += 1) {
+        if (lines[idx] !== '') {
+          await this.sendSessionCdp('Input.insertText', { text: lines[idx] });
+        }
+        if (idx < lines.length - 1) {
+          await this.dispatchKeySequence('Enter', ['Shift']);
+        }
+      }
+    } else {
+      await this.sendSessionCdp('Input.insertText', { text });
+    }
     if (options?.submit === true) {
       await this.dispatchKeySequence('Enter');
     }
@@ -906,8 +1468,21 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       arguments: [{ value: values }],
       returnByValue: true,
       functionDeclaration: `function(targetValues) {
-        if (!this || this.tagName !== 'SELECT') {
-          return { ok: false, code: 'NOT_INTERACTABLE', error: 'not a select element' };
+        if (!this) {
+          return { ok: false, code: 'NOT_INTERACTABLE', error: 'missing target element' };
+        }
+        if (this.tagName !== 'SELECT') {
+          const role = (this.getAttribute && (this.getAttribute('role') || '') || '').trim().toLowerCase();
+          const hasPopup = (this.getAttribute && (this.getAttribute('aria-haspopup') || '') || '').trim().toLowerCase();
+          const hasAriaExpand = this.hasAttribute && (this.hasAttribute('aria-expanded') || this.hasAttribute('aria-controls'));
+          if (role === 'combobox' || role === 'listbox' || hasPopup === 'listbox' || hasPopup === 'menu' || hasPopup === 'true' || hasAriaExpand) {
+            return {
+              ok: false,
+              code: 'ARIA_COMBOBOX_FALLBACK',
+              expanded: this.getAttribute && this.getAttribute('aria-expanded') === 'true',
+            };
+          }
+          return { ok: false, code: 'INVALID_TARGET', error: 'not a select element' };
         }
         const wanted = new Set(targetValues.map(String));
         const selected = [];
@@ -926,10 +1501,86 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         }
         this.dispatchEvent(new Event('input', { bubbles: true }));
         this.dispatchEvent(new Event('change', { bubbles: true }));
-        return { ok: true, selected };
+        return { ok: true, selected, selectedValues: selected };
       }`,
     });
     const value = callResult.result?.value;
+    if (
+      value !== null &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      (value.code === 'ARIA_COMBOBOX_FALLBACK' ||
+        (value.ok === false && (entry.role === 'combobox' || entry.role === 'listbox')))
+    ) {
+      const alreadyExpanded = value.expanded === true;
+      if (!alreadyExpanded) {
+        const triggerCenter = await this.resolveElementCenter(entry.backendDOMNodeId);
+        await this.dispatchMouseClick(triggerCenter.x, triggerCenter.y);
+        await new Promise<void>(resolve => { globalThis.setTimeout(resolve, 120); });
+      }
+      const optionMatch = await this.evalValue<{
+        found: boolean;
+        x?: number;
+        y?: number;
+        label?: string;
+        value?: string;
+        availableOptions?: string[];
+      }>(`(() => {
+        const wanted = new Set(${JSON.stringify(values)}.map(v => String(v).trim().toLowerCase()));
+        const candidates = [];
+        const collect = (root) => {
+          if (!root || !root.querySelectorAll) return;
+          const nodes = root.querySelectorAll('[role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="listbox"] li');
+          for (const el of Array.from(nodes)) candidates.push(el);
+          for (const host of Array.from(root.querySelectorAll('*'))) {
+            if (host.shadowRoot) collect(host.shadowRoot);
+          }
+        };
+        collect(document);
+        const visibleLabels = [];
+        for (const opt of candidates) {
+          if (opt.hasAttribute && opt.hasAttribute('hidden')) continue;
+          if (opt.getAttribute && opt.getAttribute('aria-hidden') === 'true') continue;
+          const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(opt) : null;
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || Number.parseFloat(cs.opacity || '1') <= 0.01)) continue;
+          const label = ((opt.getAttribute && opt.getAttribute('aria-label')) || opt.textContent || '').replace(/\\s+/g, ' ').trim();
+          const dataVal = (opt.getAttribute && (opt.getAttribute('data-value') || opt.getAttribute('value'))) || '';
+          if (label) visibleLabels.push(label);
+          if (wanted.has(label.toLowerCase()) || (dataVal && wanted.has(String(dataVal).trim().toLowerCase()))) {
+            if (typeof opt.scrollIntoView === 'function') {
+              opt.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            }
+            const rect = opt.getBoundingClientRect();
+            if (rect && rect.width > 0 && rect.height > 0) {
+              return {
+                found: true,
+                x: Math.round(rect.left + rect.width / 2),
+                y: Math.round(rect.top + rect.height / 2),
+                label,
+                value: dataVal || label,
+              };
+            }
+          }
+        }
+        return { found: false, availableOptions: visibleLabels.slice(0, 12) };
+      })()`);
+      if (optionMatch?.found === true && typeof optionMatch.x === 'number' && typeof optionMatch.y === 'number') {
+        await this.dispatchMouseClick(optionMatch.x, optionMatch.y);
+        const chosen = [optionMatch.value ?? optionMatch.label ?? values[0] ?? ''];
+        return {
+          ok: true,
+          mode: 'aria-combobox',
+          selected: chosen,
+          selectedValues: chosen,
+          selectedLabels: [optionMatch.label ?? values[0] ?? ''],
+        };
+      }
+      throw makeBridgeError('NOT_FOUND', `no matching ARIA combobox option found for ${ref}`, {
+        ref,
+        values,
+        availableOptions: (optionMatch?.availableOptions ?? []) as unknown as JsonValue,
+      });
+    }
     if (value !== null && typeof value === 'object' && !Array.isArray(value) && value.ok === false) {
       const code = typeof value.code === 'string' ? value.code : 'NOT_INTERACTABLE';
       const message = typeof value.error === 'string' ? value.error : `selectOption failed for ${ref}`;
@@ -960,9 +1611,114 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     return { ok: true, ref, count: paths.length };
   }
 
+  private async readScrollTelemetry(targetRef?: string | null): Promise<{
+    scrollTop: number;
+    scrollHeight: number;
+    clientHeight: number;
+    scrollPercent: number;
+    atTop: boolean;
+    atBottom: boolean;
+  }> {
+    let scrollTop = 0;
+    let scrollHeight = this.viewportHeight;
+    let clientHeight = this.viewportHeight;
+    let resolved = false;
+
+    if (typeof targetRef === 'string' && targetRef !== '' && this.refMap.has(targetRef)) {
+      try {
+        const entry = this.requireRefEntry(targetRef);
+        const obj = await this.sendSessionCdp<{ object?: { objectId?: string } }>('DOM.resolveNode', {
+          backendNodeId: entry.backendDOMNodeId,
+        });
+        if (typeof obj.object?.objectId === 'string') {
+          const res = await this.sendSessionCdp<{
+            result?: { value?: { scrollTop?: number; scrollHeight?: number; clientHeight?: number } };
+          }>('Runtime.callFunctionOn', {
+            objectId: obj.object.objectId,
+            returnByValue: true,
+            functionDeclaration: `function() {
+              return {
+                scrollTop: Number(this.scrollTop || 0),
+                scrollHeight: Number(this.scrollHeight || 0),
+                clientHeight: Number(this.clientHeight || 0),
+              };
+            }`,
+          });
+          const val = res.result?.value;
+          if (val && typeof val.scrollHeight === 'number' && val.scrollHeight > 0) {
+            scrollTop = Math.max(0, val.scrollTop ?? 0);
+            clientHeight = Math.max(1, val.clientHeight ?? this.viewportHeight);
+            scrollHeight = Math.max(clientHeight, val.scrollHeight);
+            resolved = true;
+          }
+        }
+      } catch (error) {
+        this.log('debug', `[remote-cdp] element scroll telemetry skipped: ${String(error)}`);
+      }
+    }
+
+    if (!resolved) {
+      try {
+        const metrics = await this.sendSessionCdp<{
+          cssVisualViewport?: { pageY?: number; clientHeight?: number };
+          cssLayoutViewport?: { pageY?: number; clientHeight?: number };
+          cssContentSize?: { height?: number };
+        }>('Page.getLayoutMetrics');
+        const vpHeight = metrics.cssVisualViewport?.clientHeight ?? metrics.cssLayoutViewport?.clientHeight;
+        const pageY = metrics.cssVisualViewport?.pageY ?? metrics.cssLayoutViewport?.pageY;
+        const contentH = metrics.cssContentSize?.height;
+        if (typeof vpHeight === 'number' && vpHeight > 0) {
+          clientHeight = Math.max(1, Math.round(vpHeight));
+        }
+        if (typeof pageY === 'number' && Number.isFinite(pageY) && typeof contentH === 'number' && contentH > 0) {
+          scrollTop = Math.max(0, Math.round(pageY));
+          scrollHeight = Math.max(clientHeight, Math.round(contentH));
+          resolved = true;
+        }
+      } catch (error) {
+        this.log('debug', `[remote-cdp] getLayoutMetrics scroll telemetry skipped: ${String(error)}`);
+      }
+    }
+
+    if (!resolved) {
+      try {
+        const winMetrics = await this.evalValue<{
+          scrollTop?: number;
+          scrollHeight?: number;
+          clientHeight?: number;
+        }>(`(() => {
+          const doc = document.scrollingElement || document.documentElement || document.body;
+          const scrollTop = window.scrollY || (doc ? doc.scrollTop : 0) || 0;
+          const clientHeight = window.innerHeight || (doc ? doc.clientHeight : 0) || 720;
+          const scrollHeight = Math.max(
+            clientHeight,
+            doc ? doc.scrollHeight : 0,
+            document.body ? document.body.scrollHeight : 0,
+          );
+          return { scrollTop, scrollHeight, clientHeight };
+        })()`);
+        if (winMetrics && typeof winMetrics.scrollHeight === 'number' && winMetrics.scrollHeight > 0) {
+          scrollTop = Math.max(0, Math.round(winMetrics.scrollTop ?? 0));
+          clientHeight = Math.max(1, Math.round(winMetrics.clientHeight ?? clientHeight));
+          scrollHeight = Math.max(clientHeight, Math.round(winMetrics.scrollHeight));
+        }
+      } catch (error) {
+        this.log('debug', `[remote-cdp] window scroll telemetry fallback skipped: ${String(error)}`);
+      }
+    }
+
+    const maxScroll = Math.max(0, scrollHeight - clientHeight);
+    const scrollPercent = maxScroll <= 0 ? 0 : Math.min(100, Math.max(0, Math.round((scrollTop / maxScroll) * 100)));
+    const atTop = scrollTop <= 1;
+    const atBottom = scrollTop + clientHeight >= scrollHeight - 1;
+    return { scrollTop, scrollHeight, clientHeight, scrollPercent, atTop, atBottom };
+  }
+
   async scroll(options: { direction: string | null; amount: number | null; ref: string | null }): Promise<JsonValue> {
     this.ensureSessionReady();
     const direction = (options.direction ?? 'down').toLowerCase();
+    const before = await this.readScrollTelemetry(options.ref);
+
     if (direction === 'top' || direction === 'bottom') {
       if (options.ref !== null && options.ref !== '') {
         const entry = this.requireRefEntry(options.ref);
@@ -987,8 +1743,19 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
             : 'window.scrollTo(0, Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0))',
         );
       }
-      return { ok: true, direction, amount: null, ref: options.ref };
+      const after = await this.readScrollTelemetry(options.ref);
+      return {
+        ok: true,
+        direction,
+        amount: null,
+        ref: options.ref,
+        movedPx: Math.round(after.scrollTop - before.scrollTop),
+        scrollPercent: after.scrollPercent,
+        atTop: after.atTop,
+        atBottom: after.atBottom,
+      };
     }
+
     let x = Math.round(this.viewportWidth / 2);
     let y = Math.round(this.viewportHeight / 2);
     if (options.ref !== null && options.ref !== '') {
@@ -1016,7 +1783,398 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       deltaX,
       deltaY,
     });
-    return { ok: true, direction, amount: magnitude, ref: options.ref };
+    const after = await this.readScrollTelemetry(options.ref);
+    return {
+      ok: true,
+      direction,
+      amount: magnitude,
+      ref: options.ref,
+      movedPx: Math.round(after.scrollTop - before.scrollTop),
+      scrollPercent: after.scrollPercent,
+      atTop: after.atTop,
+      atBottom: after.atBottom,
+    };
+  }
+
+  // ---------------------------------------------------------------- HTML5 course video primitives (R3-2)
+
+  private async evaluateVideoProbe(
+    options: BrowserVideoControlOptions,
+    sessionId?: string,
+  ): Promise<{
+    hasVideo: boolean;
+    score?: number;
+    currentTime?: number;
+    duration?: number | null;
+    paused?: boolean;
+    playbackRate?: number;
+    muted?: boolean;
+    videoWidth?: number;
+    videoHeight?: number;
+    rect?: { x: number; y: number; width: number; height: number };
+    contentRect?: { x: number; y: number; width: number; height: number };
+    activeCaptionText?: string | null;
+    pageUrl?: string;
+    pageTitle?: string;
+  } | null> {
+    const action = options.action ?? 'inspect';
+    const timeSec = typeof options.timeSec === 'number' && Number.isFinite(options.timeSec)
+      ? Math.max(0, options.timeSec)
+      : null;
+    const playbackRate = typeof options.playbackRate === 'number' && Number.isFinite(options.playbackRate)
+      ? Math.max(0.25, Math.min(4, options.playbackRate))
+      : null;
+
+    const expr = `(async () => {
+      const action = ${JSON.stringify(action)};
+      const targetTime = ${JSON.stringify(timeSec)};
+      const targetRate = ${JSON.stringify(playbackRate)};
+      const videos = [];
+      const walk = (root) => {
+        if (!root || !root.querySelectorAll) return;
+        for (const v of Array.from(root.querySelectorAll('video'))) videos.push(v);
+        for (const el of Array.from(root.querySelectorAll('*'))) {
+          if (el.shadowRoot) walk(el.shadowRoot);
+        }
+      };
+      walk(document);
+      if (videos.length === 0) {
+        return { hasVideo: false, pageUrl: location.href, pageTitle: document.title || '' };
+      }
+
+      let best = null;
+      let bestScore = -1;
+      let bestRect = null;
+      for (const v of videos) {
+        const r = typeof v.getBoundingClientRect === 'function'
+          ? v.getBoundingClientRect()
+          : { left: 0, top: 0, width: v.videoWidth || 640, height: v.videoHeight || 360 };
+        const w = Number(r.width || 0);
+        const h = Number(r.height || 0);
+        const isTiny = w < 160 || h < 90;
+        if (isTiny && videos.length > 1) continue;
+        if (v.readyState === 0 && !v.currentSrc && !v.src && videos.length > 1) continue;
+        const score = (!v.paused ? 1000000 : 0) + (v.currentTime > 0 ? 100000 : 0) + Math.min(w * h, 400000);
+        if (score > bestScore) {
+          bestScore = score;
+          best = v;
+          bestRect = { x: Math.round(r.left || 0), y: Math.round(r.top || 0), width: Math.round(w), height: Math.round(h) };
+        }
+      }
+      if (!best || !bestRect) {
+        return { hasVideo: false, pageUrl: location.href, pageTitle: document.title || '' };
+      }
+
+      if (action === 'seek' && typeof targetTime === 'number') {
+        best.currentTime = targetTime;
+      } else if (action === 'set_rate' && typeof targetRate === 'number') {
+        best.playbackRate = targetRate;
+      } else if (action === 'toggle_play') {
+        if (best.paused) {
+          try { await best.play(); } catch (_playErr) { best.paused; }
+        } else {
+          best.pause();
+        }
+      } else if (action === 'play') {
+        if (best.paused) {
+          try { await best.play(); } catch (_playErr) { best.paused; }
+        }
+      } else if (action === 'pause') {
+        best.pause();
+      }
+
+      let contentRect = { ...bestRect };
+      const vw = Number(best.videoWidth || 0);
+      const vh = Number(best.videoHeight || 0);
+      if (vw > 0 && vh > 0 && bestRect.width > 0 && bestRect.height > 0) {
+        const elemRatio = bestRect.width / bestRect.height;
+        const videoRatio = vw / vh;
+        if (Math.abs(elemRatio - videoRatio) > 0.02) {
+          if (videoRatio > elemRatio) {
+            const ch = Math.max(1, Math.round(bestRect.width / videoRatio));
+            contentRect = {
+              x: bestRect.x,
+              y: Math.round(bestRect.y + (bestRect.height - ch) / 2),
+              width: bestRect.width,
+              height: ch,
+            };
+          } else {
+            const cw = Math.max(1, Math.round(bestRect.height * videoRatio));
+            contentRect = {
+              x: Math.round(bestRect.x + (bestRect.width - cw) / 2),
+              y: bestRect.y,
+              width: cw,
+              height: bestRect.height,
+            };
+          }
+        }
+      }
+
+      let caption = '';
+      if (best.textTracks && best.textTracks.length > 0) {
+        for (let i = 0; i < best.textTracks.length; i += 1) {
+          const track = best.textTracks[i];
+          if (track && (track.mode === 'showing' || track.mode === 'hidden') && track.activeCues && track.activeCues.length > 0) {
+            const texts = [];
+            for (let c = 0; c < track.activeCues.length; c += 1) {
+              const cue = track.activeCues[c];
+              if (cue && cue.text) texts.push(String(cue.text).trim());
+            }
+            if (texts.length > 0) {
+              caption = texts.join(' ');
+              break;
+            }
+          }
+        }
+      }
+      if (!caption) {
+        const capSelectors = [
+          '.bpx-player-subtitle-panel-text',
+          '.ytp-caption-segment',
+          '.rc-Phrase.active',
+          '.vjs-text-track-display',
+          '[class*="subtitle-panel"] span',
+        ];
+        for (const sel of capSelectors) {
+          const els = Array.from(document.querySelectorAll(sel));
+          const text = els.map(e => (e.textContent || '').trim()).filter(Boolean).join(' ');
+          if (text) {
+            caption = text;
+            break;
+          }
+        }
+      }
+
+      const rawDur = Number(best.duration);
+      const duration = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur * 100) / 100 : null;
+      const currentTime = Math.round(Number(best.currentTime || 0) * 100) / 100;
+      return {
+        hasVideo: true,
+        score: bestScore,
+        currentTime,
+        duration,
+        paused: Boolean(best.paused),
+        playbackRate: Number(best.playbackRate || 1),
+        muted: Boolean(best.muted),
+        videoWidth: vw,
+        videoHeight: vh,
+        rect: bestRect,
+        contentRect,
+        activeCaptionText: caption ? caption.slice(0, 500) : null,
+        pageUrl: location.href,
+        pageTitle: document.title || '',
+      };
+    })()`;
+
+    const res = await this.sendCdp<{ result?: { value?: unknown } }>(
+      'Runtime.evaluate',
+      { expression: expr, returnByValue: true, awaitPromise: true },
+      sessionId ?? this.activeSessionId ?? undefined,
+    );
+    const val = res.result?.value;
+    if (val !== null && typeof val === 'object' && !Array.isArray(val)) {
+      return val as {
+        hasVideo: boolean;
+        score?: number;
+        currentTime?: number;
+        duration?: number | null;
+        paused?: boolean;
+        playbackRate?: number;
+        muted?: boolean;
+        videoWidth?: number;
+        videoHeight?: number;
+        rect?: { x: number; y: number; width: number; height: number };
+        contentRect?: { x: number; y: number; width: number; height: number };
+        activeCaptionText?: string | null;
+        pageUrl?: string;
+        pageTitle?: string;
+      };
+    }
+    return null;
+  }
+
+  async videoControl(options: BrowserVideoControlOptions = {}): Promise<JsonValue> {
+    this.ensureSessionReady();
+    const action = options.action ?? 'inspect';
+    let bestProbe = await this.evaluateVideoProbe(options, this.activeSessionId ?? undefined);
+    const topPageUrl = bestProbe?.pageUrl ?? this.currentUrl;
+    const topPageTitle = bestProbe?.pageTitle ?? this.currentTitle;
+
+    if (!bestProbe?.hasVideo) {
+      for (const [childSessionId, info] of this.attachedChildSessions.entries()) {
+        if (info.type !== 'iframe') continue;
+        try {
+          const childProbe = await this.evaluateVideoProbe(options, childSessionId);
+          if (childProbe?.hasVideo && (childProbe.score ?? 0) > (bestProbe?.score ?? -1)) {
+            bestProbe = childProbe;
+          }
+        } catch (error) {
+          this.log('debug', `[remote-cdp] videoControl iframe probe skipped (${childSessionId}): ${String(error)}`);
+        }
+      }
+    }
+
+    if (!bestProbe?.hasVideo) {
+      return {
+        ok: false,
+        found: false,
+        hasVideo: false,
+        action,
+        currentTime: 0,
+        duration: null,
+        paused: true,
+        playbackRate: 1,
+        muted: false,
+        videoWidth: 0,
+        videoHeight: 0,
+        rect: null,
+        contentRect: null,
+        activeCaptionText: '',
+        pageUrl: topPageUrl,
+        pageTitle: topPageTitle,
+        canonicalTimestampUrl: topPageUrl,
+        reason: 'no_video_element',
+      };
+    }
+
+    const currentTime = bestProbe.currentTime ?? 0;
+    return {
+      ok: true,
+      found: true,
+      hasVideo: true,
+      action,
+      currentTime,
+      duration: bestProbe.duration ?? null,
+      paused: bestProbe.paused ?? true,
+      playbackRate: bestProbe.playbackRate ?? 1,
+      muted: bestProbe.muted ?? false,
+      videoWidth: bestProbe.videoWidth ?? bestProbe.rect?.width ?? 0,
+      videoHeight: bestProbe.videoHeight ?? bestProbe.rect?.height ?? 0,
+      rect: (bestProbe.rect ?? null) as unknown as JsonValue,
+      contentRect: (bestProbe.contentRect ?? bestProbe.rect ?? null) as unknown as JsonValue,
+      activeCaptionText: bestProbe.activeCaptionText ?? null,
+      pageUrl: topPageUrl,
+      pageTitle: topPageTitle,
+      canonicalTimestampUrl: buildCanonicalVideoTimestampUrl(topPageUrl, currentTime),
+    };
+  }
+
+  async captureVideoMoment(options: BrowserCaptureVideoMomentOptions = {}): Promise<JsonValue> {
+    this.ensureSessionReady();
+    const hideOverlayChrome = options.hideOverlayChrome !== false;
+    const inspected = await this.videoControl({ action: 'inspect' }) as Record<string, unknown>;
+    if (inspected.hasVideo !== true) {
+      return {
+        ok: false,
+        hasVideo: false,
+        imageDataUrl: '',
+        currentTime: 0,
+        duration: null,
+        pageUrl: (inspected.pageUrl ?? this.currentUrl) as JsonValue,
+        pageTitle: (inspected.pageTitle ?? this.currentTitle) as JsonValue,
+        canonicalTimestampUrl: (inspected.canonicalTimestampUrl ?? this.currentUrl) as JsonValue,
+        activeCaptionText: null,
+        reason: 'no_video_element',
+        error: 'No active HTML5 video element found on the current page.',
+      };
+    }
+
+    const rawRect = (inspected.contentRect ?? inspected.rect) as
+      | { x: number; y: number; width: number; height: number }
+      | null;
+    const clipRegion: [number, number, number, number] | undefined =
+      rawRect && rawRect.width >= 1 && rawRect.height >= 1
+        ? [
+            Math.max(0, rawRect.x),
+            Math.max(0, rawRect.y),
+            Math.max(0, rawRect.x) + rawRect.width,
+            Math.max(0, rawRect.y) + rawRect.height,
+          ]
+        : undefined;
+
+    const targetSessions: Array<string | undefined> = [
+      this.activeSessionId ?? undefined,
+      ...Array.from(this.attachedChildSessions.entries())
+        .filter(([, info]) => info.type === 'iframe')
+        .map(([sid]) => sid),
+    ];
+
+    const injectHideChromeExpr = `(() => {
+      if (document.getElementById('__dstu_video_clean_shot_style')) return true;
+      const st = document.createElement('style');
+      st.id = '__dstu_video_clean_shot_style';
+      st.textContent = '.bpx-player-row-dm-wrap,.bpx-player-dm-wrap,.bpx-player-control-wrap,.bpx-player-top-wrap,.ytp-chrome-bottom,.ytp-chrome-top,.ytp-gradient-bottom,.vjs-control-bar,.u-edu-h5player-controlwrap{opacity:0 !important;visibility:hidden !important;transition:none !important;}';
+      (document.head || document.documentElement).appendChild(st);
+      return true;
+    })()`;
+
+    const removeHideChromeExpr = `(() => {
+      const st = document.getElementById('__dstu_video_clean_shot_style');
+      if (st) st.remove();
+      return true;
+    })()`;
+
+    try {
+      if (hideOverlayChrome) {
+        for (const sid of targetSessions) {
+          try {
+            await this.sendCdp('Runtime.evaluate', { expression: injectHideChromeExpr, returnByValue: true }, sid);
+          } catch (error) {
+            this.log('debug', `[remote-cdp] hide video overlay style skipped: ${String(error)}`);
+          }
+        }
+        await new Promise<void>(resolve => { globalThis.setTimeout(resolve, 60); });
+      }
+
+      const shot = await this.screenshot({
+        ...(clipRegion !== undefined ? { region: clipRegion } : {}),
+        quality: options.quality ?? 88,
+        ...(typeof options.maxWidth === 'number' ? { maxWidth: options.maxWidth } : {}),
+      });
+      if (!shot.available) {
+        return {
+          ok: false,
+          hasVideo: true,
+          imageDataUrl: '',
+          currentTime: (inspected.currentTime ?? 0) as JsonValue,
+          duration: (inspected.duration ?? null) as JsonValue,
+          pageUrl: (inspected.pageUrl ?? this.currentUrl) as JsonValue,
+          pageTitle: (inspected.pageTitle ?? this.currentTitle) as JsonValue,
+          canonicalTimestampUrl: (inspected.canonicalTimestampUrl ?? this.currentUrl) as JsonValue,
+          activeCaptionText: (inspected.activeCaptionText ?? null) as JsonValue,
+          reason: shot.reasonCode,
+          error: shot.reason,
+        };
+      }
+
+      return {
+        ok: true,
+        hasVideo: true,
+        imageDataUrl: `data:${shot.mimeType};base64,${shot.dataBase64}`,
+        dataBase64: shot.dataBase64,
+        mimeType: shot.mimeType,
+        width: shot.width,
+        height: shot.height,
+        currentTime: (inspected.currentTime ?? 0) as JsonValue,
+        duration: (inspected.duration ?? null) as JsonValue,
+        paused: (inspected.paused ?? true) as JsonValue,
+        playbackRate: (inspected.playbackRate ?? 1) as JsonValue,
+        pageUrl: (inspected.pageUrl ?? this.currentUrl) as JsonValue,
+        pageTitle: (inspected.pageTitle ?? this.currentTitle) as JsonValue,
+        canonicalTimestampUrl: (inspected.canonicalTimestampUrl ?? this.currentUrl) as JsonValue,
+        activeCaptionText: (inspected.activeCaptionText ?? null) as JsonValue,
+      };
+    } finally {
+      if (hideOverlayChrome) {
+        for (const sid of targetSessions) {
+          try {
+            await this.sendCdp('Runtime.evaluate', { expression: removeHideChromeExpr, returnByValue: true }, sid);
+          } catch (error) {
+            this.log('debug', `[remote-cdp] restore video overlay style skipped: ${String(error)}`);
+          }
+        }
+      }
+    }
   }
 
   // ---------------------------------------------------------------- screenshot / wait / extract
@@ -1132,7 +2290,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       let matched = true;
       if (options.loadState !== undefined) {
         const ready = await this.evalValue<string>('document.readyState');
-        if (options.loadState === 'networkidle') {
+        if (options.loadState === 'networkidle' || options.loadState === 'stable') {
           const isQuietNow = ready === 'complete' && this.inflightRequests.size === 0;
           if (isQuietNow) {
             const nowMs = Date.now();
@@ -1469,6 +2627,293 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     };
   }
 
+  /** 别名转发至 `highlightNode`，兼容直接按 ref 高亮的调用方。 */
+  async highlightRef(ref: string, durationMs?: number): Promise<JsonValue> {
+    return this.highlightNode({ ref, durationMs });
+  }
+
+  /**
+   * 基于 `document.readyState === 'complete'` 与 `this.inflightRequests.size === 0` 的真实页面稳定等待器。
+   */
+  async waitForStability(options: { timeoutMs?: number; quietMs?: number } = {}): Promise<JsonValue> {
+    this.ensureSessionReady();
+    const timeoutMs = Math.max(100, Math.min(30_000, options.timeoutMs ?? 5_000));
+    const quietTargetMs = Math.max(50, Math.min(5_000, options.quietMs ?? 400));
+    const started = Date.now();
+    const deadline = started + timeoutMs;
+    let quietSince: number | null = null;
+
+    for (;;) {
+      const ready = await this.evalValue<string>('document.readyState');
+      const inflight = this.inflightRequests.size;
+      const isQuietNow = ready === 'complete' && inflight === 0;
+      if (isQuietNow) {
+        const nowMs = Date.now();
+        if (quietSince === null) quietSince = nowMs;
+        const quietElapsed = nowMs - Math.max(quietSince, this.lastNetworkActivityAt);
+        if (quietElapsed >= quietTargetMs) {
+          return {
+            ok: true,
+            stable: true,
+            elapsedMs: nowMs - started,
+            inflightRequests: inflight,
+            readyState: ready ?? null,
+          };
+        }
+      } else {
+        quietSince = null;
+      }
+      if (Date.now() >= deadline) {
+        return {
+          ok: true,
+          stable: false,
+          timedOut: true,
+          elapsedMs: Date.now() - started,
+          inflightRequests: this.inflightRequests.size,
+          readyState: ready ?? null,
+        };
+      }
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 60));
+    }
+  }
+
+  async verifyRefSemantics(options: {
+    ref: string;
+    expectedRole: string;
+    expectedName: string;
+  }): Promise<JsonValue> {
+    this.ensureSessionReady();
+    const { ref, expectedRole, expectedName } = options;
+    const entry = this.requireRefEntry(ref);
+    let actualRole = '';
+    let actualName = '';
+    let resolved = false;
+
+    try {
+      const partial = await this.sendSessionCdp<{ nodes?: CdpAXNode[] }>('Accessibility.getPartialAXTree', {
+        backendNodeId: entry.backendDOMNodeId,
+        fetchRelatives: false,
+      });
+      const nodes = Array.isArray(partial?.nodes) ? partial.nodes : [];
+      const matched =
+        nodes.find((n) => n.backendDOMNodeId === entry.backendDOMNodeId) ??
+        nodes.find((n) => n.ignored !== true) ??
+        nodes[0];
+      if (matched) {
+        actualRole = typeof matched.role?.value === 'string' ? matched.role.value : '';
+        actualName = typeof matched.name?.value === 'string' ? matched.name.value : '';
+        resolved = true;
+      }
+    } catch (error) {
+      this.log('debug', `[remote-cdp] getPartialAXTree fallback during verifyRefSemantics: ${String(error)}`);
+    }
+
+    if (!resolved) {
+      try {
+        const described = await this.sendSessionCdp<{ node?: { nodeName?: string; attributes?: unknown } }>(
+          'DOM.describeNode',
+          { backendNodeId: entry.backendDOMNodeId, pierce: true },
+        );
+        if (described?.node) {
+          const attrs = parseAttributes(described.node.attributes);
+          actualRole = (attrs.get('role') ?? described.node.nodeName ?? '').toLowerCase();
+          actualName = (attrs.get('aria-label') ?? attrs.get('title') ?? attrs.get('placeholder') ?? '').trim();
+          resolved = true;
+        }
+      } catch (error) {
+        this.log('debug', `[remote-cdp] describeNode failed during verifyRefSemantics: ${String(error)}`);
+      }
+    }
+
+    const normRole = (value: string): string => value.trim().toLowerCase();
+    const normName = (value: string): string => value.replace(/\s+/g, ' ').trim().toLowerCase();
+    const roleMatches = normRole(expectedRole) === '' || normRole(actualRole) === normRole(expectedRole);
+    const nameMatches = normName(actualName) === normName(expectedName);
+
+    if (!resolved || !roleMatches || !nameMatches) {
+      throw makeBridgeError(
+        'STALE_SEMANTIC_TARGET',
+        `semantic target drifted for ${ref}: expected (${expectedRole}, "${expectedName}"), got (${actualRole}, "${actualName}")`,
+        {
+          ref,
+          expectedRole,
+          expectedName,
+          actualRole,
+          actualName,
+          resolved,
+        },
+      );
+    }
+
+    return {
+      ok: true,
+      ref,
+      expectedRole,
+      expectedName,
+      actualRole,
+      actualName,
+    };
+  }
+
+  async hasNewModalDialog(prevDialogCount: number): Promise<JsonValue> {
+    this.ensureSessionReady();
+    const safePrev = Math.max(0, Math.round(Number.isFinite(prevDialogCount) ? prevDialogCount : 0));
+    const dialogs = await this.evalValue<Array<{ role: string; label: string }>>(
+      `(function(){
+        var els = document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open]');
+        var out = [];
+        for (var i = 0; i < els.length; i += 1) {
+          var el = els[i];
+          if (!el) continue;
+          if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') continue;
+          if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+            var style = window.getComputedStyle(el);
+            if (style) {
+              if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') continue;
+              var op = parseFloat(style.opacity);
+              if (!Number.isNaN(op) && op <= 0.01) continue;
+            }
+          }
+          if (typeof el.getBoundingClientRect === 'function') {
+            var r = el.getBoundingClientRect();
+            if (r && (r.width < 1 || r.height < 1)) continue;
+          }
+          var role = (typeof el.getAttribute === 'function' && el.getAttribute('role')) || 'dialog';
+          var label = (typeof el.getAttribute === 'function' && el.getAttribute('aria-label')) || '';
+          if (!label && typeof el.getAttribute === 'function') {
+            var labelledBy = el.getAttribute('aria-labelledby');
+            if (labelledBy) {
+              var lblEl = document.getElementById(labelledBy);
+              if (lblEl && lblEl.textContent) label = lblEl.textContent.replace(/\\s+/g, ' ').trim();
+            }
+          }
+          if (!label && el.textContent) {
+            label = el.textContent.replace(/\\s+/g, ' ').trim().slice(0, 80);
+          }
+          out.push({ role: String(role).toLowerCase(), label: label.slice(0, 120) });
+        }
+        return out;
+      })()`,
+    );
+    const list = Array.isArray(dialogs) ? dialogs : [];
+    return {
+      hasNewModal: list.length > safePrev,
+      currentCount: list.length,
+      prevCount: safePrev,
+      dialogs: list as unknown as JsonValue,
+    };
+  }
+
+  async captureRegion(
+    rect: { x: number; y: number; width: number; height: number },
+    options: { quality?: number; maxWidth?: number } = {},
+  ): Promise<BrowserScreenshotResult> {
+    this.ensureSessionReady();
+    if (
+      !rect ||
+      !Number.isFinite(rect.x) ||
+      !Number.isFinite(rect.y) ||
+      !Number.isFinite(rect.width) ||
+      !Number.isFinite(rect.height) ||
+      rect.width < 1 ||
+      rect.height < 1
+    ) {
+      throw makeBridgeError(
+        'INVALID_ARGS',
+        'captureRegion requires finite rect with width >= 1 and height >= 1',
+        { rect: rect as unknown as JsonValue },
+      );
+    }
+    const x = Math.max(0, rect.x);
+    const y = Math.max(0, rect.y);
+    return this.screenshot({
+      region: [x, y, x + rect.width, y + rect.height],
+      ...(typeof options.quality === 'number' ? { quality: options.quality } : {}),
+      ...(typeof options.maxWidth === 'number' ? { maxWidth: options.maxWidth } : {}),
+    });
+  }
+
+  async getNodeForLocation(x: number, y: number): Promise<JsonValue> {
+    this.ensureSessionReady();
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      throw makeBridgeError(
+        'INVALID_ARGS',
+        'getNodeForLocation requires finite x and y coordinates',
+        { x, y },
+      );
+    }
+    const roundedX = Math.round(x);
+    const roundedY = Math.round(y);
+    const located = await this.sendSessionCdp<{ backendNodeId?: number; nodeId?: number; frameId?: string }>(
+      'DOM.getNodeForLocation',
+      {
+        x: roundedX,
+        y: roundedY,
+        includeUserAgentShadowDOM: true,
+        ignorePointerEventsNone: false,
+      },
+    );
+    const backendDOMNodeId = located?.backendNodeId;
+    if (typeof backendDOMNodeId !== 'number' || backendDOMNodeId <= 0) {
+      return { found: false, x: roundedX, y: roundedY };
+    }
+
+    let tagName: string | undefined;
+    let role: string | undefined;
+    let name: string | undefined;
+    let box: { x: number; y: number; width: number; height: number } | undefined;
+
+    try {
+      const described = await this.sendSessionCdp<{ node?: { nodeName?: string; attributes?: unknown } }>(
+        'DOM.describeNode',
+        { backendNodeId: backendDOMNodeId, pierce: true },
+      );
+      if (described?.node) {
+        if (typeof described.node.nodeName === 'string' && described.node.nodeName !== '') {
+          tagName = described.node.nodeName.toLowerCase();
+        }
+        const attrs = parseAttributes(described.node.attributes);
+        role = attrs.get('role') || undefined;
+        name = (attrs.get('aria-label') ?? attrs.get('title') ?? attrs.get('placeholder') ?? '').trim() || undefined;
+      }
+    } catch (error) {
+      this.log('debug', `[remote-cdp] describeNode in getNodeForLocation skipped: ${String(error)}`);
+    }
+
+    try {
+      const model = await this.sendSessionCdp<{ model?: { content?: number[]; border?: number[] } }>(
+        'DOM.getBoxModel',
+        { backendNodeId: backendDOMNodeId },
+      );
+      const quad = model.model?.border ?? model.model?.content;
+      if (Array.isArray(quad) && quad.length >= 8) {
+        const xs = [quad[0]!, quad[2]!, quad[4]!, quad[6]!];
+        const ys = [quad[1]!, quad[3]!, quad[5]!, quad[7]!];
+        const minX = Math.min(...xs);
+        const minY = Math.min(...ys);
+        box = {
+          x: Math.round(minX),
+          y: Math.round(minY),
+          width: Math.round(Math.max(...xs) - minX),
+          height: Math.round(Math.max(...ys) - minY),
+        };
+      }
+    } catch (error) {
+      this.log('debug', `[remote-cdp] getBoxModel in getNodeForLocation skipped: ${String(error)}`);
+    }
+
+    return {
+      found: true,
+      x: roundedX,
+      y: roundedY,
+      backendDOMNodeId,
+      ...(tagName !== undefined ? { tagName } : {}),
+      ...(role !== undefined ? { role } : {}),
+      ...(name !== undefined ? { name } : {}),
+      ...(box !== undefined ? { box } : {}),
+    };
+  }
+
   async hideHighlight(): Promise<void> {
     this.clearHighlightTimer();
     if (!this.present || this.ws === null || this.ws.readyState !== WS_OPEN) return;
@@ -1495,14 +2940,33 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       targetInfos?: Array<{ targetId: string; type: string; url?: string; title?: string }>;
     }>('Target.getTargets');
     const infos = Array.isArray(res.targetInfos) ? res.targetInfos : [];
-    return infos
-      .filter(info => info.type === 'page')
-      .map(info => ({
+    const byId = new Map<string, BrowserTabInfo>();
+    for (const info of infos) {
+      if (info.type !== 'page') continue;
+      const tab: BrowserTabInfo = {
         tabId: info.targetId,
         url: info.url ?? 'about:blank',
         title: info.title ?? '',
         active: info.targetId === this.activeTargetId,
-      }));
+      };
+      byId.set(info.targetId, tab);
+      const existingManaged = this.managedPageTargets.get(info.targetId);
+      if (existingManaged !== undefined) {
+        existingManaged.url = tab.url;
+        existingManaged.title = tab.title;
+      }
+    }
+    for (const [tabId, managed] of this.managedPageTargets.entries()) {
+      if (!byId.has(tabId)) {
+        byId.set(tabId, {
+          tabId,
+          url: managed.url,
+          title: managed.title,
+          active: tabId === this.activeTargetId,
+        });
+      }
+    }
+    return Array.from(byId.values());
   }
 
   async newTab(url: string): Promise<BrowserTabInfo> {
@@ -1513,10 +2977,21 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       return { tabId: this.activeTargetId ?? 'default', url, title: '', active: true };
     }
     const previousSessionId = this.activeSessionId;
-    const created = await this.sendCdp<{ targetId?: string }>('Target.createTarget', { url });
+    this.creatingPageTargetDepth += 1;
+    let created: { targetId?: string };
+    try {
+      created = await this.sendCdp<{ targetId?: string }>('Target.createTarget', { url });
+    } finally {
+      this.creatingPageTargetDepth -= 1;
+    }
     if (typeof created.targetId !== 'string' || created.targetId === '') {
       throw new Error('CDP Target.createTarget did not return a targetId');
     }
+    this.managedPageTargets.set(created.targetId, {
+      tabId: created.targetId,
+      url,
+      title: '',
+    });
     await this.attachTarget(created.targetId);
     await this.sendCdp('Target.activateTarget', { targetId: created.targetId });
     this.activeTargetId = created.targetId;
@@ -1584,8 +3059,11 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     }
     await this.sendCdp('Target.closeTarget', { targetId: tabId });
     this.targetSessions.delete(tabId);
+    this.managedPageTargets.delete(tabId);
     if (closingSessionId !== null) {
       this.fetchEnabledSessions.delete(closingSessionId);
+      this.autoAttachSessions.delete(closingSessionId);
+      this.attachedChildSessions.delete(closingSessionId);
     }
     if (wasActive) {
       this.activeTargetId = null;
@@ -1750,7 +3228,8 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           type: event.type,
           x: event.x ?? 0,
           y: event.y ?? 0,
-          button: event.type === 'mouseMoved' ? 'none' : (event.button ?? 'left'),
+          button: event.type === 'mouseMoved' ? (event.button ?? 'none') : (event.button ?? 'left'),
+          ...(typeof event.buttons === 'number' && Number.isFinite(event.buttons) ? { buttons: event.buttons } : {}),
           clickCount: event.clickCount ?? 1,
           modifiers: modifierBitmask(event.modifiers),
         });
@@ -1760,17 +3239,21 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     if (event.kind === 'mouse') {
       const button = event.button ?? 'left';
       const modifiers = event.modifiers ?? 0;
+      const buttonsField =
+        typeof event.buttons === 'number' && Number.isFinite(event.buttons)
+          ? { buttons: event.buttons }
+          : {};
       if (event.action === 'move') {
         await this.sendSessionCdp('Input.dispatchMouseEvent', {
-          type: 'mouseMoved', x: event.x, y: event.y, button: 'none', modifiers,
+          type: 'mouseMoved', x: event.x, y: event.y, button: event.button ?? 'none', ...buttonsField, modifiers,
         });
       } else if (event.action === 'down') {
         await this.sendSessionCdp('Input.dispatchMouseEvent', {
-          type: 'mousePressed', x: event.x, y: event.y, button, modifiers, clickCount: event.clickCount ?? 1,
+          type: 'mousePressed', x: event.x, y: event.y, button, ...buttonsField, modifiers, clickCount: event.clickCount ?? 1,
         });
       } else if (event.action === 'up') {
         await this.sendSessionCdp('Input.dispatchMouseEvent', {
-          type: 'mouseReleased', x: event.x, y: event.y, button, modifiers, clickCount: event.clickCount ?? 1,
+          type: 'mouseReleased', x: event.x, y: event.y, button, ...buttonsField, modifiers, clickCount: event.clickCount ?? 1,
         });
       } else {
         await this.dispatchMouseClick(event.x, event.y, {
@@ -1817,6 +3300,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     if (this.ws !== null && this.ws.readyState === WS_OPEN) return;
     const { wsUrl, browserLevel } = await this.resolveWebSocketUrl();
     await this.openSocket(wsUrl, browserLevel);
+    if (this.isBrowserLevelWs) {
+      await this.enableAutoAttachForSession(undefined);
+    }
   }
 
   private async resolveWebSocketUrl(): Promise<{ wsUrl: string; browserLevel: boolean }> {
@@ -1855,13 +3341,41 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     return { wsUrl: pageTarget.webSocketDebuggerUrl, browserLevel: false };
   }
 
+  private detachSocketListeners(socket?: RemoteCdpWebSocketLike | null): void {
+    const attached = this.wsListeners;
+    if (attached === null) return;
+    if (socket !== undefined && socket !== null && attached.socket !== socket) return;
+    this.wsListeners = null;
+    try {
+      attached.socket.removeEventListener?.('open', attached.onOpen);
+      attached.socket.removeEventListener?.('error', attached.onError);
+      attached.socket.removeEventListener?.('close', attached.onClose);
+      attached.socket.removeEventListener?.('message', attached.onMessage);
+    } catch (error) {
+      this.log('debug', `[remote-cdp] removeEventListener ignored: ${String(error)}`);
+    }
+  }
+
   private openSocket(wsUrl: string, browserLevel: boolean): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const socket = this.webSocketFactory(wsUrl);
       let settled = false;
+
+      const detachLocal = (): void => {
+        try {
+          socket.removeEventListener?.('open', onOpen);
+          socket.removeEventListener?.('error', onError);
+          socket.removeEventListener?.('close', onClose);
+          socket.removeEventListener?.('message', onMessage);
+        } catch (error) {
+          this.log('debug', `[remote-cdp] socket listener cleanup ignored: ${String(error)}`);
+        }
+      };
+
       const timer = globalThis.setTimeout(() => {
         if (settled) return;
         settled = true;
+        detachLocal();
         try { socket.close(); } catch (error) { this.log('debug', `[remote-cdp] timed-out socket close ignored: ${String(error)}`); }
         reject(new Error(`CDP WebSocket connect timed out after ${this.connectTimeoutMs}ms`));
       }, this.connectTimeoutMs);
@@ -1870,7 +3384,11 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         if (settled) return;
         settled = true;
         globalThis.clearTimeout(timer);
+        if (this.ws !== null && this.ws !== socket) {
+          this.detachSocketListeners(this.ws);
+        }
         this.ws = socket;
+        this.wsListeners = { socket, onOpen, onError, onClose, onMessage };
         this.isBrowserLevelWs = browserLevel;
         resolve();
       };
@@ -1879,6 +3397,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         if (!settled) {
           settled = true;
           globalThis.clearTimeout(timer);
+          detachLocal();
           reject(new Error(`CDP WebSocket connection error: ${String(event)}`));
         }
       };
@@ -1887,13 +3406,16 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         if (!settled) {
           settled = true;
           globalThis.clearTimeout(timer);
+          detachLocal();
           reject(new Error('CDP WebSocket closed before opening'));
           return;
         }
+        if (this.ws !== socket) return;
         this.handleSocketClosed('remote peer closed');
       };
 
       const onMessage = (event: unknown): void => {
+        if (this.ws !== socket) return;
         const raw = event !== null && typeof event === 'object' && 'data' in event
           ? (event as { data: unknown }).data
           : event;
@@ -1915,6 +3437,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   private closeSocket(reason: string): void {
     const socket = this.ws;
     this.ws = null;
+    this.detachSocketListeners(socket);
     this.rejectAllPending(new Error(`CDP connection closed: ${reason}`));
     if (socket !== null) {
       try { socket.close(1000, reason); }
@@ -1923,10 +3446,16 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   }
 
   private handleSocketClosed(reason: string): void {
+    const socket = this.ws;
     this.ws = null;
+    this.detachSocketListeners(socket);
     this.present = false;
     this.clearHighlightTimer();
     this.pendingDialog = null;
+    this.autoAttachSessions.clear();
+    this.attachedChildSessions.clear();
+    this.activeDownloads.clear();
+    this.blockedDownloadGuids.clear();
     this.fetchEnabledSessions.clear();
     this.inflightRequests.clear();
     this.rejectAllPending(new Error(`CDP connection closed: ${reason}`));
@@ -1979,6 +3508,74 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       if (requestId !== '') {
         void this.handleFetchRequestPaused(requestId, reqUrl, sessionId, resourceType);
       }
+      return;
+    }
+
+    if (method === 'Target.attachedToTarget') {
+      void this.handleTargetAttached(params, sessionId);
+      return;
+    }
+
+    if (method === 'Target.detachedFromTarget') {
+      const detachedSessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+      if (detachedSessionId !== '') {
+        const info = this.attachedChildSessions.get(detachedSessionId);
+        this.attachedChildSessions.delete(detachedSessionId);
+        this.fetchEnabledSessions.delete(detachedSessionId);
+        this.autoAttachSessions.delete(detachedSessionId);
+        if (info?.type === 'page' && info.targetId !== '') {
+          this.targetSessions.delete(info.targetId);
+          this.managedPageTargets.delete(info.targetId);
+        }
+      }
+      return;
+    }
+
+    if (method === 'Target.targetDestroyed') {
+      const destroyedTargetId = typeof params.targetId === 'string' ? params.targetId : '';
+      if (destroyedTargetId !== '') {
+        const sid = this.targetSessions.get(destroyedTargetId);
+        this.targetSessions.delete(destroyedTargetId);
+        this.managedPageTargets.delete(destroyedTargetId);
+        if (sid !== undefined) {
+          this.attachedChildSessions.delete(sid);
+          this.fetchEnabledSessions.delete(sid);
+          this.autoAttachSessions.delete(sid);
+        }
+      }
+      return;
+    }
+
+    if (method === 'Target.targetInfoChanged') {
+      const info = params.targetInfo as { targetId?: string; type?: string; url?: string; title?: string } | undefined;
+      if (info && info.type === 'page' && typeof info.targetId === 'string') {
+        const managed = this.managedPageTargets.get(info.targetId);
+        if (managed !== undefined) {
+          if (typeof info.url === 'string' && info.url !== '') managed.url = info.url;
+          if (typeof info.title === 'string') managed.title = info.title;
+        }
+        if (info.targetId === this.activeTargetId && typeof info.title === 'string' && info.title !== this.currentTitle) {
+          this.currentTitle = info.title;
+          this.subscriber?.titleChanged(info.title, info.url ?? this.currentUrl);
+        }
+      }
+      return;
+    }
+
+    if (method === 'Inspector.targetReloadedAfterCrash') {
+      void this.sendCdp('Runtime.runIfWaitingForDebugger', {}, sessionId).catch((error: unknown) => {
+        this.log('debug', `[remote-cdp] runIfWaitingForDebugger after crash skipped: ${String(error)}`);
+      });
+      return;
+    }
+
+    if (method === 'Browser.downloadWillBegin') {
+      this.handleDownloadWillBegin(params);
+      return;
+    }
+
+    if (method === 'Browser.downloadProgress') {
+      this.handleDownloadProgress(params);
       return;
     }
 
@@ -2102,9 +3699,33 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         break;
       }
       case 'Network.responseReceived': {
+        const resp = params.response as { status?: number; statusText?: string; url?: string; remoteIPAddress?: string } | undefined;
+        if (this.navigationPolicy.agentPrivateNetworkGuard && typeof resp?.remoteIPAddress === 'string' && resp.remoteIPAddress.trim() !== '') {
+          const rawIp = resp.remoteIPAddress.trim().replace(/^\[|\]$/g, '');
+          const parsedRemoteIp = parseIp(rawIp);
+          const respUrl = typeof resp.url === 'string' ? resp.url : '';
+          if (parsedRemoteIp !== null && (isLinkLocalOrMetadataIp(parsedRemoteIp) || isInternalIp(parsedRemoteIp))) {
+            const matchedGrant = respUrl !== '' ? matchesLocalAccessGrant(respUrl, this.localAccessGrants.values()) : null;
+            const grantAllows = matchedGrant !== null
+              && !isLinkLocalOrMetadataIp(parsedRemoteIp)
+              && (matchedGrant.scope === 'loopback' ? isLoopbackIp(parsedRemoteIp) : !isLoopbackIp(parsedRemoteIp));
+            if (!grantAllows) {
+              const reason = `DNS rebinding / private remote IP blocked (${rawIp})`;
+              this.subscriber?.navigationBlocked(respUrl || this.currentUrl, reason);
+              const reqId = typeof params.requestId === 'string' ? params.requestId : '';
+              if (reqId !== '') {
+                void this.sendCdp('Network.Interception.cancel', { requestId: reqId }, sessionId).catch(() => undefined);
+              }
+              void this.sendCdp('Page.stopLoading', {}, sessionId).catch(() => undefined);
+              if (params.type === 'Document') {
+                void this.sendCdp('Page.navigate', { url: 'about:blank' }, sessionId).catch(() => undefined);
+              }
+              break;
+            }
+          }
+        }
         if (isOtherTabSession) break;
         const requestId = typeof params.requestId === 'string' ? params.requestId : '';
-        const resp = params.response as { status?: number; statusText?: string; url?: string } | undefined;
         const existing = this.networkBuffer.find(entry => entry.requestId === requestId);
         if (existing) {
           existing.status = typeof resp?.status === 'number' ? resp.status : existing.status;
@@ -2165,38 +3786,69 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     if (allowBlankForNonAgent && !this.navigationPolicy.agentPrivateNetworkGuard && url === 'about:blank') {
       return null;
     }
+    const matchedGrant = matchesLocalAccessGrant(url, this.localAccessGrants.values());
     const effectiveAllowHttp = !this.navigationPolicy.agentPrivateNetworkGuard
-      || this.navigationPolicy.agentAllowInsecureHttp;
+      || this.navigationPolicy.agentAllowInsecureHttp
+      || (matchedGrant !== null && matchedGrant.scheme === 'http');
     const denial = allowNavigationWithOptions(url, effectiveAllowHttp);
     if (denial !== null) {
       return navigationDenyMessage(denial);
     }
     if (this.navigationPolicy.agentPrivateNetworkGuard) {
-      if (isBlockedForAgent(url)) {
-        return 'private/internal address literal is blocked for agent navigation';
+      if (this.fetchInterceptionFailed) {
+        return 'Fetch subresource interception failed to enable (fail-closed)';
       }
-      if (this.resolveAgentHostFn !== null) {
-        let parsed: URL;
-        try { parsed = new URL(url); }
-        catch { return 'invalid URL'; }
-        const host = parsed.hostname;
-        const literal = host.startsWith('[') && host.endsWith(']')
-          ? parseIp(host.slice(1, -1))
-          : parseIp(host);
-        if (literal === null && host !== '') {
-          const port = parsed.port !== ''
-            ? Number(parsed.port)
-            : parsed.protocol === 'http:' ? 80 : 443;
-          let resolved: IpAddress[] | string;
-          try {
-            resolved = await this.resolveAgentHostFn(host, port);
-          } catch (error) {
-            return `DNS resolver unavailable: ${error instanceof Error ? error.message : String(error)}`;
-          }
-          if (typeof resolved === 'string') return resolved;
-          if (resolved.length === 0) return 'DNS resolution returned no addresses';
+      let parsed: URL;
+      try { parsed = new URL(url); }
+      catch { return 'invalid URL'; }
+      const host = parsed.hostname;
+      if (isLinkLocalOrMetadataHost(host)) {
+        return 'link-local or cloud metadata address is hard-blocked for agent navigation';
+      }
+      const literal = host.startsWith('[') && host.endsWith(']')
+        ? parseIp(host.slice(1, -1))
+        : parseIp(host);
+      if (matchedGrant === null) {
+        if (isBlockedForAgent(url)) {
+          return 'private/internal address literal is blocked for agent navigation';
+        }
+      } else if (literal !== null) {
+        if (isLinkLocalOrMetadataIp(literal)) {
+          return 'link-local or cloud metadata address is hard-blocked for agent navigation';
+        }
+        if (matchedGrant.scope === 'loopback' && !isLoopbackIp(literal)) {
+          return 'loopback local access grant does not allow non-loopback IP';
+        }
+        if (matchedGrant.scope === 'local' && isLoopbackIp(literal)) {
+          return 'local access grant with scope "local" does not allow loopback IP';
+        }
+      }
+      if (this.resolveAgentHostFn !== null && literal === null && host !== '') {
+        const port = parsed.port !== ''
+          ? Number(parsed.port)
+          : parsed.protocol === 'http:' ? 80 : 443;
+        let resolved: IpAddress[] | string;
+        try {
+          resolved = await this.resolveAgentHostFn(host, port);
+        } catch (error) {
+          return `DNS resolver unavailable: ${error instanceof Error ? error.message : String(error)}`;
+        }
+        if (typeof resolved === 'string') return resolved;
+        if (resolved.length === 0) return 'DNS resolution returned no addresses';
+        if (resolved.some(addr => isLinkLocalOrMetadataIp(addr))) {
+          return 'DNS resolved to link-local or cloud metadata address (hard-blocked)';
+        }
+        if (matchedGrant === null) {
           if (resolved.some(addr => isInternalIp(addr))) {
             return 'DNS resolved to private/internal address';
+          }
+        } else if (matchedGrant.scope === 'loopback') {
+          if (!resolved.every(addr => isLoopbackIp(addr))) {
+            return 'DNS for granted loopback origin resolved to non-loopback address';
+          }
+        } else if (matchedGrant.scope === 'local') {
+          if (resolved.some(addr => isLoopbackIp(addr))) {
+            return 'DNS for granted local origin resolved to loopback address';
           }
         }
       }
@@ -2222,11 +3874,19 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           patterns: [{ urlPattern: '*', requestStage: 'Request' }],
         }, sessionId);
         this.fetchEnabledSessions.add(key);
+        this.fetchInterceptionFailed = false;
       } catch (error) {
-        this.log('debug', `[remote-cdp] Fetch.enable skipped: ${String(error)}`);
+        this.fetchInterceptionFailed = true;
+        this.log('warn', `[remote-cdp] Fetch.enable failed (fail-closed): ${String(error)}`);
+        throw makeBridgeError(
+          'FETCH_INTERCEPTION_UNAVAILABLE',
+          `Fetch.enable failed while agentPrivateNetworkGuard is active: ${error instanceof Error ? error.message : String(error)}`,
+          null,
+        );
       }
       return;
     }
+    this.fetchInterceptionFailed = false;
     if (this.fetchEnabledSessions.has(key)) {
       this.fetchEnabledSessions.delete(key);
       try {
@@ -2286,11 +3946,257 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.networkBuffer.push(entry);
   }
 
+  private async enableAutoAttachForSession(sessionId?: string): Promise<void> {
+    if (this.ws === null || this.ws.readyState !== WS_OPEN) return;
+    const key = sessionId ?? '__browser__';
+    if (this.autoAttachSessions.has(key)) return;
+    try {
+      await this.sendCdp(
+        'Target.setAutoAttach',
+        {
+          autoAttach: true,
+          waitForDebuggerOnStart: true,
+          flatten: true,
+        },
+        sessionId,
+      );
+      this.autoAttachSessions.add(key);
+    } catch (error) {
+      this.log('debug', `[remote-cdp] Target.setAutoAttach skipped (${key}): ${String(error)}`);
+    }
+  }
+
+  private async handleTargetAttached(
+    params: Record<string, unknown>,
+    parentSessionId?: string,
+  ): Promise<void> {
+    const childSessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+    if (childSessionId === '') return;
+
+    const targetInfo = (params.targetInfo ?? {}) as {
+      targetId?: string;
+      type?: string;
+      url?: string;
+      title?: string;
+      openerId?: string;
+    };
+    const targetId = typeof targetInfo.targetId === 'string' ? targetInfo.targetId : '';
+    const targetType = typeof targetInfo.type === 'string' ? targetInfo.type : '';
+    const targetUrl = typeof targetInfo.url === 'string' ? targetInfo.url : '';
+    const targetTitle = typeof targetInfo.title === 'string' ? targetInfo.title : '';
+    const openerId = typeof targetInfo.openerId === 'string' && targetInfo.openerId !== ''
+      ? targetInfo.openerId
+      : undefined;
+
+    this.attachedChildSessions.set(childSessionId, {
+      targetId,
+      type: targetType,
+      url: targetUrl,
+      title: targetTitle,
+      ...(openerId !== undefined ? { openerId } : {}),
+      ...(parentSessionId !== undefined ? { parentSessionId } : {}),
+    });
+
+    const guardedTypes = new Set(['service_worker', 'shared_worker', 'worker', 'iframe', 'page']);
+    const isPopupPage =
+      targetType === 'page' &&
+      this.creatingPageTargetDepth === 0 &&
+      targetId !== '' &&
+      !this.managedPageTargets.has(targetId) &&
+      targetId !== this.activeTargetId;
+
+    try {
+      if (isPopupPage && this.navigationPolicy.agentPrivateNetworkGuard && targetUrl !== '' && targetUrl !== 'about:blank') {
+        const navDenyReason = await this.evaluateUrlPolicy(targetUrl, false);
+        if (navDenyReason !== null) {
+          this.subscriber?.navigationBlocked(targetUrl, navDenyReason);
+          await this.closeTargetFailClosed(targetId, childSessionId);
+          return;
+        }
+      }
+
+      if (guardedTypes.has(targetType) && this.navigationPolicy.agentPrivateNetworkGuard) {
+        try {
+          await this.sendCdp(
+            'Fetch.enable',
+            { patterns: [{ urlPattern: '*', requestStage: 'Request' }] },
+            childSessionId,
+          );
+          this.fetchEnabledSessions.add(childSessionId);
+        } catch (fetchError) {
+          const reason = `Fetch.enable failed on attached ${targetType} target (fail-closed): ${fetchError instanceof Error ? fetchError.message : String(fetchError)}`;
+          this.log('warn', `[remote-cdp] ${reason}`);
+          this.subscriber?.navigationBlocked(targetUrl || `target://${targetType}/${targetId}`, reason);
+          await this.closeTargetFailClosed(targetId, childSessionId);
+          return;
+        }
+      }
+
+      if (targetType === 'page' || targetType === 'iframe') {
+        await this.enableAutoAttachForSession(childSessionId);
+      }
+
+      if (targetType === 'iframe') {
+        for (const domain of ['Runtime.enable', 'DOM.enable', 'Accessibility.enable', 'Page.enable']) {
+          try {
+            await this.sendCdp(domain, {}, childSessionId);
+          } catch (error) {
+            this.log('debug', `[remote-cdp] iframe domain ${domain} skipped (${childSessionId}): ${String(error)}`);
+          }
+        }
+      } else if (targetType === 'page') {
+        if (targetId !== '') {
+          this.targetSessions.set(targetId, childSessionId);
+        }
+        await this.enableDomainsForSession(childSessionId);
+        if (isPopupPage) {
+          const resolvedUrl = targetUrl || 'about:blank';
+          const resolvedOpener = openerId ?? this.activeTargetId ?? undefined;
+          this.managedPageTargets.set(targetId, {
+            tabId: targetId,
+            url: resolvedUrl,
+            title: targetTitle,
+            ...(resolvedOpener !== undefined ? { openerTabId: resolvedOpener } : {}),
+          });
+          this.subscriber?.tabOpened?.({
+            tabId: targetId,
+            url: resolvedUrl,
+            title: targetTitle || null,
+            openerTabId: resolvedOpener ?? null,
+          });
+        }
+      }
+    } finally {
+      try {
+        await this.sendCdp('Runtime.runIfWaitingForDebugger', {}, childSessionId);
+      } catch (resumeError) {
+        this.log(
+          'debug',
+          `[remote-cdp] Runtime.runIfWaitingForDebugger ignored for ${childSessionId}: ${String(resumeError)}`,
+        );
+      }
+    }
+  }
+
+  private async closeTargetFailClosed(targetId: string, sessionId: string): Promise<void> {
+    this.attachedChildSessions.delete(sessionId);
+    this.fetchEnabledSessions.delete(sessionId);
+    this.autoAttachSessions.delete(sessionId);
+    if (targetId !== '') {
+      this.targetSessions.delete(targetId);
+      this.managedPageTargets.delete(targetId);
+      try {
+        await this.sendCdp('Target.closeTarget', { targetId });
+        return;
+      } catch (closeErr) {
+        this.log('warn', `[remote-cdp] Target.closeTarget fail-closed fallback triggered: ${String(closeErr)}`);
+      }
+    }
+    this.fetchInterceptionFailed = true;
+  }
+
+  private async syncDownloadBehavior(): Promise<void> {
+    if (this.ws === null || this.ws.readyState !== WS_OPEN || !this.isBrowserLevelWs) return;
+    const quarantineDir = this.downloadPolicy.quarantineDir ?? this.defaultQuarantineDir;
+    if (quarantineDir === null || quarantineDir === '') return;
+    try {
+      await this.sendCdp('Browser.setDownloadBehavior', {
+        behavior: 'allowAndName',
+        downloadPath: quarantineDir,
+        eventsEnabled: true,
+      });
+    } catch (error) {
+      this.log('warn', `[remote-cdp] Browser.setDownloadBehavior skipped: ${String(error)}`);
+    }
+  }
+
+  private handleDownloadWillBegin(params: Record<string, unknown>): void {
+    const guid = typeof params.guid === 'string' ? params.guid : '';
+    const url = typeof params.url === 'string' ? params.url : this.currentUrl;
+    const rawSuggested = typeof params.suggestedFilename === 'string' ? params.suggestedFilename.trim() : '';
+    const filename = rawSuggested !== '' ? rawSuggested : (guid !== '' ? guid : 'download');
+    if (guid === '') return;
+
+    if (isBlockedExecutableFilename(filename)) {
+      this.blockedDownloadGuids.add(guid);
+      this.log('warn', `[remote-cdp] blocked executable download before completion: ${filename} (${url})`);
+      void this.sendCdp('Browser.cancelDownload', { guid }).catch((cancelErr: unknown) => {
+        this.log('warn', `[remote-cdp] Browser.cancelDownload failed for ${guid}: ${String(cancelErr)}`);
+      });
+      this.subscriber?.downloadFinished?.(url, null, false, {
+        guid,
+        filename,
+        state: 'blocked_executable',
+        receivedBytes: 0,
+      });
+      return;
+    }
+
+    const safeGuidSegment = guid.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const quarantineDir = this.downloadPolicy.quarantineDir ?? this.defaultQuarantineDir;
+    const normalizedQuarantine = quarantineDir !== null && quarantineDir !== ''
+      ? quarantineDir.replace(/[\\/]+$/, '')
+      : null;
+    const savePath = normalizedQuarantine !== null
+      ? `${normalizedQuarantine}/${safeGuidSegment}`
+      : null;
+
+    this.activeDownloads.set(guid, {
+      guid,
+      url,
+      filename,
+      savePath,
+    });
+    this.subscriber?.downloadStarted?.(url, filename, savePath);
+  }
+
+  private handleDownloadProgress(params: Record<string, unknown>): void {
+    const guid = typeof params.guid === 'string' ? params.guid : '';
+    const state = typeof params.state === 'string' ? params.state : '';
+    if (guid === '') return;
+
+    if (this.blockedDownloadGuids.has(guid)) {
+      if (state === 'completed' || state === 'canceled') {
+        this.blockedDownloadGuids.delete(guid);
+      }
+      return;
+    }
+
+    if (state !== 'completed' && state !== 'canceled') {
+      return;
+    }
+
+    const tracked = this.activeDownloads.get(guid);
+    this.activeDownloads.delete(guid);
+    const url = tracked?.url ?? this.currentUrl;
+    const filename = tracked?.filename ?? guid;
+    const reportedFilePath =
+      typeof params.filePath === 'string' && params.filePath.trim() !== ''
+        ? params.filePath.trim()
+        : null;
+    const finalPath = state === 'completed' ? (reportedFilePath ?? tracked?.savePath ?? null) : null;
+    const receivedBytes = typeof params.receivedBytes === 'number' && Number.isFinite(params.receivedBytes)
+      ? params.receivedBytes
+      : undefined;
+    const totalBytes = typeof params.totalBytes === 'number' && Number.isFinite(params.totalBytes)
+      ? params.totalBytes
+      : undefined;
+
+    this.subscriber?.downloadFinished?.(url, finalPath, state === 'completed', {
+      guid,
+      filename,
+      state,
+      ...(receivedBytes !== undefined ? { receivedBytes } : {}),
+      ...(totalBytes !== undefined ? { totalBytes } : {}),
+    });
+  }
+
   private async attachTarget(targetId: string): Promise<void> {
     const existing = this.targetSessions.get(targetId);
     if (existing !== undefined) {
       this.activeSessionId = existing;
-      await this.syncFetchInterceptionForSession(existing);
+      await this.enableDomainsForSession(existing);
+      await this.enableAutoAttachForSession(existing);
       return;
     }
     const attached = await this.sendCdp<{ sessionId?: string }>('Target.attachToTarget', {
@@ -2302,22 +4208,27 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     }
     this.targetSessions.set(targetId, attached.sessionId);
     this.activeSessionId = attached.sessionId;
-    await this.enablePageDomains();
+    await this.enableDomainsForSession(attached.sessionId);
+    await this.enableAutoAttachForSession(attached.sessionId);
   }
 
   private async enablePageDomains(): Promise<void> {
+    await this.enableDomainsForSession(this.activeSessionId ?? undefined);
+  }
+
+  private async enableDomainsForSession(sessionId?: string): Promise<void> {
     const domains = [
       'Page.enable', 'DOM.enable', 'Runtime.enable', 'Accessibility.enable',
       'Network.enable', 'Log.enable', 'Overlay.enable',
     ];
     for (const method of domains) {
       try {
-        await this.sendSessionCdp(method, {});
+        await this.sendCdp(method, {}, sessionId);
       } catch (error) {
         this.log('debug', `[remote-cdp] optional domain ${method} skipped: ${String(error)}`);
       }
     }
-    await this.syncFetchInterceptionForSession(this.activeSessionId ?? undefined);
+    await this.syncFetchInterceptionForSession(sessionId);
   }
 
   private async applyViewportMetrics(width: number, height: number): Promise<void> {
@@ -2403,6 +4314,42 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   }
 
   private async assertActiveElementNotPasswordOrOtp(context: Record<string, JsonValue>): Promise<void> {
+    // 1. Pierce Closed Shadow DOM / Web Components via Accessibility + DOM.describeNode({ pierce: true })
+    try {
+      const axTree = await this.sendSessionCdp<{ nodes?: CdpAXNode[] }>('Accessibility.getFullAXTree', {});
+      const nodes = Array.isArray(axTree.nodes) ? axTree.nodes : [];
+      const focusedAxNode = nodes.find(
+        (n) =>
+          typeof n.backendDOMNodeId === 'number' &&
+          n.properties?.some((p) => p.name === 'focused' && p.value?.value === true),
+      );
+      if (focusedAxNode && typeof focusedAxNode.backendDOMNodeId === 'number') {
+        const described = await this.sendSessionCdp<{
+          node?: { nodeName?: string; attributes?: unknown };
+        }>('DOM.describeNode', { backendNodeId: focusedAxNode.backendDOMNodeId, pierce: true });
+        const nodeName = described.node?.nodeName ?? '';
+        const attrs = parseAttributes(described.node?.attributes);
+        if (isSensitiveNodeAttributes(nodeName, attrs)) {
+          throw makeBridgeError(
+            'BLOCKED',
+            'password or OTP fields cannot be accessed by agent bridge; user takeover required',
+            { reason: 'password_field', takeoverRequired: true, ...context },
+          );
+        }
+      }
+    } catch (axCheckErr) {
+      if (
+        axCheckErr !== null &&
+        typeof axCheckErr === 'object' &&
+        'kind' in axCheckErr &&
+        (axCheckErr as { kind?: unknown }).kind === 'Bridge'
+      ) {
+        throw axCheckErr;
+      }
+      this.log('debug', `[remote-cdp] AX focused node probe fell back to activeElement: ${String(axCheckErr)}`);
+    }
+
+    // 2. Verify document/open-ShadowDOM/same-origin-iframe activeElement (Fail-Closed on evaluation failure)
     let activeInfo: { sensitive?: boolean; tagName?: string; inputType?: string } | null | undefined;
     try {
       activeInfo = await this.evalValue<{ sensitive?: boolean; tagName?: string; inputType?: string }>(`(() => {
@@ -2418,7 +4365,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
                 el = el.contentDocument.activeElement;
                 continue;
               }
-            } catch {
+            } catch (_crossOriginFrameErr) {
               break;
             }
           }
@@ -2446,8 +4393,12 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         return { sensitive: false, tagName: tag, inputType: type };
       })()`);
     } catch (error) {
-      this.log('debug', `[remote-cdp] activeElement password/OTP check skipped: ${String(error)}`);
-      return;
+      this.log('warn', `[remote-cdp] activeElement password/OTP check failed (fail-closed): ${String(error)}`);
+      throw makeBridgeError(
+        'BLOCKED',
+        'failed to verify active element is not a password or OTP field; blocking keystroke (fail-closed)',
+        { reason: 'password_check_failed', takeoverRequired: true, ...context },
+      );
     }
     if (activeInfo?.sensitive === true) {
       throw makeBridgeError(
@@ -2458,7 +4409,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     }
   }
 
-  private async assertNotPasswordOrOtp(ref: string, entry: TrackedRef): Promise<void> {
+  private async assertNotPasswordOrOtp(ref: string, entry: TrackedRef): Promise<boolean> {
     if (entry.isPassword) {
       throw makeBridgeError(
         'BLOCKED',
@@ -2468,7 +4419,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     }
     const described = await this.sendSessionCdp<{
       node?: { nodeName?: string; attributes?: unknown };
-    }>('DOM.describeNode', { backendNodeId: entry.backendDOMNodeId });
+    }>('DOM.describeNode', { backendNodeId: entry.backendDOMNodeId, pierce: true });
     const nodeName = described.node?.nodeName ?? '';
     const attrs = parseAttributes(described.node?.attributes);
     if (isSensitiveNodeAttributes(nodeName, attrs)) {
@@ -2479,6 +4430,8 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         { reason: 'password_field', ref },
       );
     }
+    const ceAttr = attrs.get('contenteditable');
+    return ceAttr !== undefined && ceAttr.trim().toLowerCase() !== 'false';
   }
 
   private async scrollIntoViewBestEffort(backendNodeId: number): Promise<void> {
@@ -2536,18 +4489,43 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         backendNodeId,
       });
       if (typeof resolved.object?.objectId === 'string') {
-        await this.sendSessionCdp('Runtime.callFunctionOn', {
+        const clearRes = await this.sendSessionCdp<{ result?: { value?: { mode?: string } } }>('Runtime.callFunctionOn', {
           objectId: resolved.object.objectId,
+          returnByValue: true,
           functionDeclaration: `function() {
-            if ('value' in this) {
+            if ('value' in this && !this.isContentEditable) {
               this.value = '';
               this.dispatchEvent(new Event('input', { bubbles: true }));
-            } else if (this.isContentEditable) {
-              this.textContent = '';
+              return { mode: 'input_value' };
             }
+            const ceAttr = this.getAttribute ? this.getAttribute('contenteditable') : null;
+            if (this.isContentEditable || (ceAttr !== null && ceAttr !== 'false')) {
+              if (typeof this.focus === 'function') this.focus();
+              const doc = this.ownerDocument || document;
+              const win = doc.defaultView || window;
+              if (doc.createRange && win.getSelection) {
+                const range = doc.createRange();
+                range.selectNodeContents(this);
+                const sel = win.getSelection();
+                if (sel) {
+                  sel.removeAllRanges();
+                  sel.addRange(range);
+                  return { mode: 'selection_ready' };
+                }
+              }
+              return { mode: 'fallback_keys' };
+            }
+            return { mode: 'fallback_keys' };
           }`,
         });
-        return;
+        const mode = clearRes.result?.value?.mode;
+        if (mode === 'input_value' || mode === undefined) {
+          return;
+        }
+        if (mode === 'selection_ready') {
+          await this.dispatchKeySequence('Backspace');
+          return;
+        }
       }
     } catch (error) {
       this.log('debug', `[remote-cdp] clear via callFunctionOn fell back to Backspace: ${String(error)}`);

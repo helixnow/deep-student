@@ -290,6 +290,30 @@ export const createImageBlockConfig = (
         });
         return url;
       }
+
+      // 对于内置浏览器学习摘录持久化的 vfs://<fileId> 图片资产，经 VFS 命令解析为 data URL
+      if (/^vfs:\/\/[A-Za-z0-9._-]+$/i.test(url.trim())) {
+        const fileId = url.trim().replace(/^vfs:\/\/\/?/i, '');
+        try {
+          const [meta, body] = await Promise.all([
+            invoke<{ mimeType?: string } | null>('vfs_get_file', { fileId }).catch(() => null),
+            invoke<{ content?: string | null; found?: boolean }>('vfs_get_file_content', { fileId }),
+          ]);
+          if (body?.found && typeof body.content === 'string' && body.content.length > 0) {
+            if (body.content.startsWith('data:')) return body.content;
+            const mime =
+              typeof meta?.mimeType === 'string' && meta.mimeType.startsWith('image/')
+                ? meta.mimeType
+                : 'image/png';
+            return `data:${mime};base64,${body.content}`;
+          }
+        } catch (e) {
+          emitImageUploadDebug('error', 'error', 'proxyDomURL: VFS 图片读取失败', {
+            url: url.slice(0, 100),
+            error: getErrorMessage(e),
+          });
+        }
+      }
       
       // 🔧 关键修复：对于 asset:// URL，通过后端命令获取 data URL
       // macOS WebView 的 asset 协议可能有 scope 限制，使用后端绕过

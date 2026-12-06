@@ -49,11 +49,18 @@ export interface ToolHookContext {
 
 const HIGH_CONFIDENTIALITY_TTL_MS = 60 * 60 * 1000;
 const HIGH_CONFIDENTIALITY_MAX_ENTRIES = 256;
+/** Session-scoped taint map (`sessionId` -> source) so confidentiality escalation persists across turns. */
 const highConfidentialityTurns = new Map<string, { source: string; at: number }>();
-const turnTaintKey = (sessionId: string, messageId: string) => `${sessionId}\u0000${messageId}`;
+const sessionTaintKey = (sessionId: string) => sessionId;
 
 const LOCAL_PRIVATE_READ_TOOLS = new Set([
   'resource_read',
+  'resource_list',
+  'resource_search',
+  'workspace_file_read',
+  'paper_read',
+  'shell_execute',
+  'local_shell_execute',
   'rag_search',
   'unified_search',
   'multimodal_search',
@@ -69,6 +76,7 @@ const LOCAL_PRIVATE_READ_TOOLS = new Set([
 const OUTBOUND_SENSITIVE_TOOLS = new Set([
   'browser_open',
   'browser_navigate',
+  'browser_tabs',
   'browser_click',
   'browser_type',
   'browser_press_key',
@@ -79,10 +87,10 @@ const OUTBOUND_SENSITIVE_TOOLS = new Set([
   'web_search',
 ]);
 
-/** Marks a turn as carrying local private study/knowledge data (`HIGH_CONFIDENTIALITY`). */
-export function markHighConfidentialityTurn(sessionId: string, messageId: string, source: string): void {
-  if (!sessionId || !messageId) return;
-  const key = turnTaintKey(sessionId, messageId);
+/** Marks a session as carrying local private study/knowledge data (`HIGH_CONFIDENTIALITY`, cross-turn). */
+export function markHighConfidentialityTurn(sessionId: string, _messageId: string, source: string): void {
+  if (!sessionId) return;
+  const key = sessionTaintKey(sessionId);
   highConfidentialityTurns.delete(key);
   highConfidentialityTurns.set(key, { source, at: Date.now() });
   while (highConfidentialityTurns.size > HIGH_CONFIDENTIALITY_MAX_ENTRIES) {
@@ -90,15 +98,19 @@ export function markHighConfidentialityTurn(sessionId: string, messageId: string
   }
 }
 
-/** Returns the local private data source that tainted this turn, or null. */
-export function highConfidentialitySource(sessionId: string, messageId: string): string | null {
-  const key = turnTaintKey(sessionId, messageId);
+/** Returns the local private data source that tainted this session, or null. */
+export function highConfidentialitySource(sessionId: string, _messageId?: string): string | null {
+  if (!sessionId) return null;
+  const key = sessionTaintKey(sessionId);
   const entry = highConfidentialityTurns.get(key);
   if (!entry) return null;
   if (Date.now() - entry.at > HIGH_CONFIDENTIALITY_TTL_MS) {
     highConfidentialityTurns.delete(key);
     return null;
   }
+  // LRU touch so active sessions stay retained within HIGH_CONFIDENTIALITY_MAX_ENTRIES.
+  highConfidentialityTurns.delete(key);
+  highConfidentialityTurns.set(key, entry);
   return entry.source;
 }
 
@@ -108,7 +120,8 @@ export function resetHighConfidentialityTurnsForTest(): void {
 }
 
 export function isLocalPrivateReadTool(toolName: string): boolean {
-  return LOCAL_PRIVATE_READ_TOOLS.has(canonicalShortName(toolName));
+  const shortName = canonicalShortName(toolName);
+  return LOCAL_PRIVATE_READ_TOOLS.has(shortName) || shortName.startsWith('notes_');
 }
 
 function normalizeExactOrigin(rawUrl: string): string | null {
@@ -179,13 +192,17 @@ export function summarizeBrowserBatchSteps(args: JsonValue): string[] {
     const parts: string[] = [action];
     const ref = typeof raw.ref === 'string' ? raw.ref.trim() : '';
     if (ref !== '') parts.push(`ref=${ref}`);
-    const targetLabel = typeof raw.target_name === 'string'
-      ? raw.target_name
-      : typeof raw.name === 'string'
-        ? raw.name
-        : typeof raw.label === 'string'
-          ? raw.label
-          : '';
+    const targetLabel = typeof raw.expected_name === 'string' && raw.expected_name.trim() !== ''
+      ? raw.expected_name
+      : typeof raw.element === 'string' && raw.element.trim() !== ''
+        ? raw.element
+        : typeof raw.target_name === 'string' && raw.target_name.trim() !== ''
+          ? raw.target_name
+          : typeof raw.name === 'string' && raw.name.trim() !== ''
+            ? raw.name
+            : typeof raw.label === 'string'
+              ? raw.label
+              : '';
     if (targetLabel.trim() !== '') parts.push(`目标="${truncateApprovalSnippet(targetLabel, 40)}"`);
     const textVal = typeof raw.text === 'string'
       ? raw.text

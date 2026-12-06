@@ -413,6 +413,68 @@ describe('browser-cdp::pure helpers', () => {
     expect(page2.truncated).toBe(false);
     expect(Array.from(page2.markdown)).toHaveLength(145);
     expect(page2.markdown).toContain('\u{1D400}');
+
+    // Runtime execution check for KaTeX .katex-html dedup, code fence language + line-number stripping, and multiline table cells
+    const mkText = (val: string) => ({ nodeType: 3, nodeValue: val, textContent: val, nextSibling: null as unknown });
+    const katexClone = {
+      nodeType: 1,
+      tagName: 'SPAN',
+      textContent: 'E=mc^2',
+      querySelectorAll: () => [],
+      querySelector: (sel: string) => (sel.includes('annotation') ? { textContent: 'E=mc^2' } : null),
+    };
+    const katexNode = {
+      nodeType: 1,
+      tagName: 'SPAN',
+      className: 'katex',
+      classList: { contains: (c: string) => c === 'katex' },
+      getAttribute: () => '',
+      hasAttribute: () => false,
+      cloneNode: () => katexClone,
+      textContent: 'E=mc^2E=mc2',
+      nextSibling: null as unknown,
+    };
+    const preNode = {
+      nodeType: 1,
+      tagName: 'PRE',
+      className: 'language-python',
+      getAttribute: () => '',
+      hasAttribute: () => false,
+      cloneNode: () => ({
+        textContent: 'def f():\n  return 1',
+        querySelectorAll: () => [],
+      }),
+      querySelector: () => null,
+      parentElement: null,
+      textContent: '1\n2\ndef f():\n  return 1',
+      nextSibling: null as unknown,
+    };
+    const th1 = { nodeType: 1, tagName: 'TH', getAttribute: () => '', hasAttribute: () => false, className: '', firstChild: mkText('Key') };
+    const th2 = { nodeType: 1, tagName: 'TH', getAttribute: () => '', hasAttribute: () => false, className: '', firstChild: mkText('Desc') };
+    const td1 = { nodeType: 1, tagName: 'TD', getAttribute: () => '', hasAttribute: () => false, className: '', firstChild: mkText('Row') };
+    const brNode = { nodeType: 1, tagName: 'BR', getAttribute: () => '', hasAttribute: () => false, className: '', nextSibling: mkText('Line2') };
+    const line1Text = { nodeType: 3, nodeValue: 'Line1', nextSibling: brNode };
+    const td2 = { nodeType: 1, tagName: 'TD', getAttribute: () => '', hasAttribute: () => false, className: '', firstChild: line1Text };
+    const trHead = { nodeType: 1, tagName: 'TR', getAttribute: () => '', hasAttribute: () => false, className: '', children: [th1, th2] };
+    const trBody = { nodeType: 1, tagName: 'TR', getAttribute: () => '', hasAttribute: () => false, className: '', children: [td1, td2] };
+    const tableNode = {
+      nodeType: 1,
+      tagName: 'TABLE',
+      getAttribute: () => '',
+      hasAttribute: () => false,
+      className: '',
+      querySelectorAll: (sel: string) => (sel === 'tr' ? [trHead, trBody] : []),
+      nextSibling: null as unknown,
+    };
+    katexNode.nextSibling = preNode;
+    preNode.nextSibling = tableNode;
+    (fakeDoc.body as Record<string, unknown>).firstChild = katexNode;
+
+    const richPage = runExtract(4_000, 0);
+    expect(richPage.markdown).toContain('$E=mc^2$');
+    expect(richPage.markdown).not.toContain('E=mc2');
+    expect(richPage.markdown).toContain('```python\ndef f():\n  return 1\n```');
+    expect(richPage.markdown).toContain('| Row | Line1 Line2 |');
   });
 });
 
@@ -468,7 +530,7 @@ describe('browser-cdp::BrowserCdpSession', () => {
 
     const scoped = await session.snapshot({ interactiveOnly: true, selector: '#only-search' });
     expect(scoped.count).toBe(1);
-    expect(scoped.tree).toBe('[e1] button "Search"');
+    expect(scoped.tree).toBe('[page: viewport=1200x800 scrollY=0/800 (0%, 0.0p above, 0.0p below)]\n[e1] button "Search"');
   });
 
   it('strictly blocks typing into password and OTP fields before focusing or inserting text', async () => {
@@ -557,7 +619,8 @@ describe('browser-cdp::BrowserCdpSession', () => {
     )).toBe(true);
     expect(dbg.commands.some((c) =>
       c.method === 'Runtime.callFunctionOn' &&
-      String(c.params?.functionDeclaration ?? '').includes('isContentEditable'),
+      String(c.params?.functionDeclaration ?? '').includes('HTMLInputElement') &&
+      !String(c.params?.functionDeclaration ?? '').includes('textContent ='),
     )).toBe(true);
     expect(dbg.commands.some((c) => c.method === 'Input.insertText' && c.params?.text === 'hello')).toBe(true);
     expect(dbg.commands.some((c) =>
@@ -881,12 +944,16 @@ describe('browser-cdp::BrowserCdpSession', () => {
     // Must wait at least ~400ms of sustained quiet after navigation cleared pendingRequests
     expect(Date.now() - started).toBeGreaterThanOrEqual(420);
 
-    // Pending request also clears on Target.detachedFromTarget
-    dbg.emitCdpEvent('Network.requestWillBeSent', {
-      requestId: 'stuck-2',
-      request: { url: 'https://example.com/iframe-req', method: 'GET' },
-      type: 'Fetch',
-    });
+    // Pending child-iframe request clears on Target.detachedFromTarget without wiping main-frame requests
+    dbg.emitCdpEvent(
+      'Network.requestWillBeSent',
+      {
+        requestId: 'stuck-2',
+        request: { url: 'https://example.com/iframe-req', method: 'GET' },
+        type: 'Fetch',
+      },
+      'oopif-9',
+    );
     dbg.emitCdpEvent('Target.detachedFromTarget', { sessionId: 'oopif-9' });
     const idleAfterDetach = await session.waitFor({ loadState: 'networkidle', timeoutMs: 1_500 }) as { matched: boolean };
     expect(idleAfterDetach.matched).toBe(true);

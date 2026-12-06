@@ -62,8 +62,9 @@ describe('browser-content page events (real Electron)', () => {
     expect(results).toEqual({
       titled: [title('One', '/titled'), finished('/titled')],
       scriptTitle: [title('Changed by script', '/titled')],
-      // pushState 不是页面加载：与 wry 一样只有标题事件，插件据其携带的 URL 识别 SPA 导航。
-      spa: [title('SPA route', '/spa-route')],
+      // pushState 与 hash 路由触发 did-navigate-in-page：即使页面不改 document.title 也能同步 SPA 路由地址。
+      spa: [finished('/spa-route'), title('SPA route', '/spa-route')],
+      hashSpa: [finished('/spa-route#/chapter-2')],
       // 没有 <title>：Chromium 用 URL 合成的标题不转发。
       untitled: [finished('/untitled')],
       linkClick: [title('Next', '/next'), finished('/next')],

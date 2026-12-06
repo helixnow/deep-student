@@ -8,7 +8,7 @@
  */
 
 import type React from 'react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ModelInfo } from '../../utils/parseModelMentions';
 import type { ModelMentionState, ModelMentionActions } from './types';
 
@@ -56,12 +56,33 @@ export interface AgentMentionItem extends ModelInfo {
   sessionId?: string;
 }
 
+export interface BrowserTabMentionItem extends ModelInfo {
+  mentionKind: 'browser_tab';
+  tabId: string;
+  tabUrl: string;
+  tabHost?: string;
+  isActiveTab?: boolean;
+  isAttachAllTabs?: boolean;
+  tabCount?: number;
+}
+
 export function isAgentMentionItem(item: ModelInfo | undefined | null): item is AgentMentionItem {
   return Boolean(
     item &&
       item.mentionKind === 'agent' &&
       typeof item.agentHandle === 'string' &&
       item.agentHandle.length > 0,
+  );
+}
+
+export function isBrowserTabMentionItem(
+  item: ModelInfo | undefined | null,
+): item is BrowserTabMentionItem {
+  return Boolean(
+    item &&
+      item.mentionKind === 'browser_tab' &&
+      typeof item.tabId === 'string' &&
+      item.tabId.length > 0,
   );
 }
 
@@ -83,6 +104,7 @@ const MENTION_CONTEXT_RE = /(^|[\s([（【])@([^\s@]*)$/;
 
 const MAX_MODEL_SUGGESTIONS = 12;
 const MAX_AGENT_SUGGESTIONS = 8;
+const MAX_BROWSER_TAB_SUGGESTIONS = 8;
 
 interface MentionContext {
   /** `@` 字符所在位置 */
@@ -102,9 +124,35 @@ function detectMentionContext(inputValue: string, caretPos: number): MentionCont
 
 function candidateMatchesQuery(candidate: ModelInfo, query: string): number {
   if (query.length === 0) return 2;
+
+  if (isBrowserTabMentionItem(candidate)) {
+    const isTabPrefix = /^tabs?(?:[:/]|$)/i.test(query);
+    if (isTabPrefix) {
+      const subQuery = query.replace(/^tabs?[:/]?/i, '').trim();
+      if (!subQuery) {
+        return candidate.isAttachAllTabs ? 1 : 0;
+      }
+      const tabFields = [
+        candidate.name,
+        candidate.tabHost,
+        candidate.tabUrl,
+        ...(Array.isArray(candidate.aliases) ? candidate.aliases : []),
+      ]
+        .filter((v): v is string => typeof v === 'string' && v.length > 0)
+        .map((v) => v.toLowerCase());
+      if (tabFields.some((v) => v.startsWith(subQuery))) return 0;
+      if (tabFields.some((v) => v.includes(subQuery))) return 1;
+      return -1;
+    }
+  }
+
   const agentHandle = isAgentMentionItem(candidate) ? candidate.agentHandle : undefined;
+  const tabHost = isBrowserTabMentionItem(candidate) ? candidate.tabHost : undefined;
+  const tabUrl = isBrowserTabMentionItem(candidate) ? candidate.tabUrl : undefined;
   const haystacks = [
     agentHandle,
+    tabHost,
+    tabUrl,
     candidate.name,
     candidate.model?.replace(/^@/, ''),
     candidate.model,
@@ -124,10 +172,12 @@ function candidateMatchesQuery(candidate: ModelInfo, query: string): number {
 // ============================================================================
 
 export interface UseModelMentionAutocompleteOptions {
-  /** 可用模型列表；与 availableAgents 同时为空时整体禁用 */
+  /** 可用模型列表；与 availableAgents / availableBrowserTabs 同时为空时整体禁用 */
   availableModels?: ModelInfo[];
   /** 可用智能体列表（仅当存在已安装外部 CLI 或活跃蜂群时传入非空数组） */
   availableAgents?: AgentMentionItem[];
+  /** 可用浏览器已开标签页列表（支持 `@tab` / `@` 快速引用） */
+  availableBrowserTabs?: BrowserTabMentionItem[];
   /** 当前输入值（来自 Store） */
   inputValue: string;
   /** 是否启用（重试模式等场景可关闭） */
@@ -144,6 +194,10 @@ export interface UseModelMentionAutocompleteOptions {
   onSelectModel: (model: ModelInfo) => void;
   /** 选中一个智能体（追加到智能体 chips） */
   onSelectAgent?: (agent: AgentMentionItem) => void;
+  /** 选中一个浏览器标签页（附加为会话上下文引用芯片） */
+  onSelectBrowserTab?: (tab: BrowserTabMentionItem) => void;
+  /** 当触发 `@` 自动完成时回调（可懒刷新浏览器标签页列表） */
+  onOpenMention?: () => void;
   /** 移除一个模型 chip */
   onDeselectModel: (modelId: string) => void;
   /** 移除一个智能体 chip */
@@ -160,6 +214,7 @@ export interface UseModelMentionAutocompleteReturn {
 export function useModelMentionAutocomplete({
   availableModels,
   availableAgents,
+  availableBrowserTabs,
   inputValue,
   enabled = true,
   selectedModels,
@@ -168,6 +223,8 @@ export function useModelMentionAutocomplete({
   displaySelectedAgents,
   onSelectModel,
   onSelectAgent,
+  onSelectBrowserTab,
+  onOpenMention,
   onDeselectModel,
   onDeselectAgent,
   onRemoveLastModel,
@@ -178,16 +235,39 @@ export function useModelMentionAutocomplete({
 
   const hasModels = !!availableModels && availableModels.length > 0;
   const hasAgents = !!availableAgents && availableAgents.length > 0;
-  const hasCandidates = hasModels || hasAgents;
+  const hasBrowserTabs = !!availableBrowserTabs && availableBrowserTabs.length > 0;
+  const hasCandidates = hasModels || hasAgents || hasBrowserTabs;
 
-  const context = useMemo(
-    () => (enabled && hasCandidates ? detectMentionContext(inputValue, caretPos) : null),
-    [enabled, hasCandidates, inputValue, caretPos],
+  const rawMentionContext = useMemo(
+    () => (enabled ? detectMentionContext(inputValue, caretPos) : null),
+    [enabled, inputValue, caretPos],
   );
+  const context = hasCandidates ? rawMentionContext : null;
+
+  const hasRawMention = Boolean(rawMentionContext);
+  const onOpenMentionRef = useRef(onOpenMention);
+  onOpenMentionRef.current = onOpenMention;
+  useEffect(() => {
+    if (hasRawMention) {
+      onOpenMentionRef.current?.();
+    }
+  }, [hasRawMention]);
 
   const suggestions = useMemo<ModelInfo[]>(() => {
     if (!context) return [];
     const query = context.query.toLowerCase();
+    const prioritizeTabs = /^tabs?(?:[:/]|$)/i.test(query);
+
+    const matchedBrowserTabs: ModelInfo[] = [];
+    if (availableBrowserTabs && availableBrowserTabs.length > 0) {
+      const rankedTabs = availableBrowserTabs
+        .map((tab, order) => ({ tab, order, rank: candidateMatchesQuery(tab, query) }))
+        .filter((entry) => entry.rank >= 0)
+        .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.order - b.order))
+        .slice(0, MAX_BROWSER_TAB_SUGGESTIONS)
+        .map((entry) => entry.tab);
+      matchedBrowserTabs.push(...rankedTabs);
+    }
 
     const matchedAgents: ModelInfo[] = [];
     if (availableAgents && availableAgents.length > 0) {
@@ -213,8 +293,11 @@ export function useModelMentionAutocomplete({
       matchedModels.push(...rankedModels);
     }
 
-    return [...matchedAgents, ...matchedModels];
-  }, [context, availableAgents, availableModels, selectedAgents, selectedModels]);
+    if (prioritizeTabs) {
+      return [...matchedBrowserTabs, ...matchedAgents, ...matchedModels];
+    }
+    return [...matchedAgents, ...matchedBrowserTabs, ...matchedModels];
+  }, [context, availableAgents, availableBrowserTabs, availableModels, selectedAgents, selectedModels]);
 
   const query = context?.query ?? '';
 
@@ -224,7 +307,10 @@ export function useModelMentionAutocomplete({
     setDismissedQuery((prev) => (prev !== null && prev !== query ? null : prev));
   }, [query]);
 
-  const showAutoComplete = !!context && dismissedQuery !== query;
+  const showAutoComplete =
+    !!context
+    && dismissedQuery !== query
+    && (hasModels || hasAgents || hasBrowserTabs);
 
   const applySuggestion = useCallback(
     (candidate: ModelInfo): { value: string; caret: number } => {
@@ -232,7 +318,9 @@ export function useModelMentionAutocomplete({
       const removeEnd = context ? context.mentionStart + 1 + context.query.length : caretPos;
       const removeStart = context ? context.mentionStart : caretPos;
       const value = inputValue.slice(0, removeStart) + inputValue.slice(removeEnd);
-      if (isAgentMentionItem(candidate) && onSelectAgent) {
+      if (isBrowserTabMentionItem(candidate) && onSelectBrowserTab) {
+        onSelectBrowserTab(candidate);
+      } else if (isAgentMentionItem(candidate) && onSelectAgent) {
         onSelectAgent(candidate);
       } else {
         onSelectModel(candidate);
@@ -240,7 +328,7 @@ export function useModelMentionAutocomplete({
       setDismissedQuery(null);
       return { value, caret: removeStart };
     },
-    [context, caretPos, inputValue, onSelectAgent, onSelectModel],
+    [context, caretPos, inputValue, onSelectAgent, onSelectBrowserTab, onSelectModel],
   );
 
   const combinedSelectedChips = useMemo<ModelInfo[]>(() => {
@@ -293,7 +381,7 @@ export function useModelMentionAutocomplete({
   }, [hasCandidates, combinedSelectedChips, showAutoComplete, query, suggestions, selectedIndex]);
 
   const actions = useMemo<ModelMentionActions | undefined>(() => {
-    if (!hasCandidates && combinedSelectedChips.length === 0) return undefined;
+    if (!hasCandidates && combinedSelectedChips.length === 0 && !onOpenMention) return undefined;
     return {
       selectSuggestion: applySuggestion,
       removeSelectedModel: handleRemoveChip,
@@ -322,6 +410,7 @@ export function useModelMentionAutocomplete({
   }, [
     hasCandidates,
     combinedSelectedChips.length,
+    onOpenMention,
     applySuggestion,
     handleRemoveChip,
     suggestions,

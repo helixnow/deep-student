@@ -44,6 +44,13 @@ export function forwardBrowserContentEvents(contents: WebContents, emit: Browser
     if (failed || contents.isDestroyed()) return;
     emit(PAGE_FINISHED_EVENT, { url: contents.getURL() });
   });
+  contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+    if (!isMainFrame || failed || contents.isDestroyed()) return;
+    const resolvedUrl = typeof url === 'string' && url !== '' ? url : contents.getURL();
+    if (resolvedUrl !== '') {
+      emit(PAGE_FINISHED_EVENT, { url: resolvedUrl });
+    }
+  });
   contents.on('page-title-updated', (_event, title, explicitSet) => {
     if (!explicitSet || failed || contents.isDestroyed()) return;
     const url = contents.getURL();

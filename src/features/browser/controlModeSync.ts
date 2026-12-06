@@ -6,7 +6,12 @@
  * 写回 sessionStore，避免 chrome 与 content Webview / Rust 权威漂移。
  */
 import { hubListen } from '@/features/workbench/core/eventHub';
-import { getState as getBrowserState, parseControlMode, parsePendingHandoffInfo } from './browserApi';
+import {
+  getState as getBrowserState,
+  parseBrowserVideoState,
+  parseControlMode,
+  parsePendingHandoffInfo,
+} from './browserApi';
 import { browserMessages } from './browserMessages';
 import {
   __resetClosedBrowserSessionsForTest,
@@ -33,6 +38,65 @@ export const BROWSER_CONTENT_USER_INPUT_EVENT = 'browser:content-user-input';
 export const BROWSER_SCREENCAST_FRAME_EVENT = 'browser:screencast-frame';
 /** Remote CDP surface disconnected notification for WebUI reconnect banner. */
 export const BROWSER_SURFACE_DISCONNECTED_EVENT = 'browser:surface-disconnected';
+/** Completed browser download notification (Host forwarded & native channel). */
+export const BROWSER_DOWNLOAD_FINISHED_EVENT = 'browser:download-finished';
+export const BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT = 'dstu-browser://download-finished';
+/** Context-menu learning actions emitted from native Electron WebContentsView. */
+export const BROWSER_CONTEXT_MENU_LEARNING_ACTION_EVENT = 'browser:context-menu-learning-action';
+export const BROWSER_NATIVE_CONTEXT_MENU_LEARNING_ACTION_EVENT =
+  'dstu-browser://context-menu-learning-action';
+/** Explicit prompt when local/private origin access is blocked and can be granted. */
+export const BROWSER_LOCAL_ACCESS_REQUIRED_EVENT = 'browser:local-access-required';
+/** Live HTML5 <video> state update emitted by host/native browser surface. */
+export const BROWSER_VIDEO_STATE_CHANGED_EVENT = 'browser:video-state-changed';
+export const BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT = 'dstu-browser://video-state-changed';
+
+const SAFE_LEARNING_DOCUMENT_EXTENSIONS = new Set([
+  '.pdf',
+  '.epub',
+  '.docx',
+  '.pptx',
+  '.md',
+  '.csv',
+  '.ipynb',
+]);
+
+function extractFileExtension(filename: string): string {
+  const trimmed = filename.trim().toLowerCase();
+  const lastDot = trimmed.lastIndexOf('.');
+  return lastDot >= 0 ? trimmed.slice(lastDot) : '';
+}
+
+function isLocalOrPrivateHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0.0.0.0') {
+    return true;
+  }
+  if (host.endsWith('.local') || host.endsWith('.localhost') || host.endsWith('.internal')) {
+    return true;
+  }
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  return false;
+}
+
+function extractGrantableLocalOrigin(rawUrl: string, reason: string): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const reasonHintsLocal =
+      /local|loopback|private|intranet|本地|内网/i.test(reason);
+    if (!isLocalOrPrivateHostname(parsed.hostname) && !reasonHintsLocal) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
 
 export interface BrowserControlModeChangedPayload {
   sessionId?: string;
@@ -189,6 +253,7 @@ function applyNavigationBlockedPayload(payload: unknown): void {
   const rollbackDraft =
     typeof currentUrl === 'string' &&
     (!state.addressDraft || state.addressDraft === state.currentUrl || state.addressDraft === url);
+  const grantableOrigin = extractGrantableLocalOrigin(url, reason);
   useBrowserSessionStore.setState({
     ...(sessionId ? { sessionId } : {}),
     ...(typeof currentUrl === 'string' ? { currentUrl } : {}),
@@ -200,6 +265,16 @@ function applyNavigationBlockedPayload(payload: unknown): void {
     loading: false,
     lastError: message,
     error: message,
+    ...(grantableOrigin
+      ? {
+          pendingLocalOriginPrompt: {
+            origin: grantableOrigin,
+            url,
+            reason: detail,
+            sessionId: sessionId ?? state.sessionId ?? null,
+          },
+        }
+      : {}),
   });
   if (sessionId) void refreshRuntimeSnapshot(sessionId);
 }
@@ -272,6 +347,8 @@ function applyTabShareChangedPayload(payload: unknown): void {
 function applyScreencastFramePayload(payload: unknown): void {
   if (!payload || typeof payload !== 'object') return;
   const p = payload as {
+    sessionId?: unknown;
+    frameSeq?: unknown;
     data?: unknown;
     dataBase64?: unknown;
     mimeType?: unknown;
@@ -279,6 +356,9 @@ function applyScreencastFramePayload(payload: unknown): void {
     height?: unknown;
     timestamp?: unknown;
   };
+  if (typeof p.sessionId === 'string' && p.sessionId !== '' && !matchesCurrentSession(p.sessionId)) {
+    return;
+  }
   const data = typeof p.data === 'string' && p.data.length > 0
     ? p.data
     : typeof p.dataBase64 === 'string' && p.dataBase64.length > 0
@@ -289,9 +369,8 @@ function applyScreencastFramePayload(payload: unknown): void {
   const width = typeof p.width === 'number' && Number.isFinite(p.width) && p.width > 0 ? p.width : 1280;
   const height = typeof p.height === 'number' && Number.isFinite(p.height) && p.height > 0 ? p.height : 720;
   const timestamp = typeof p.timestamp === 'number' && Number.isFinite(p.timestamp) ? p.timestamp : Date.now();
-  const frameSessionId = typeof (p as { sessionId?: unknown }).sessionId === 'number'
-    ? (p as { sessionId: number }).sessionId
-    : undefined;
+  const frameSeq = typeof p.frameSeq === 'number' && Number.isFinite(p.frameSeq) ? p.frameSeq : undefined;
+  const frameSessionId = typeof p.sessionId === 'number' ? p.sessionId : undefined;
   useBrowserSessionStore.setState({
     screencastFrame: {
       data,
@@ -299,8 +378,10 @@ function applyScreencastFramePayload(payload: unknown): void {
       width,
       height,
       timestamp,
+      ...(frameSeq != null ? { frameSeq } : {}),
       ...(frameSessionId != null ? { sessionId: frameSessionId } : {}),
     },
+    cachedSurfaceSnapshotUrl: `data:${mimeType};base64,${data}`,
     remoteDisconnected: false,
     remoteDisconnectReason: null,
   });
@@ -315,6 +396,111 @@ function applySurfaceDisconnectedPayload(payload: unknown): void {
   useBrowserSessionStore.setState({
     remoteDisconnected: true,
     remoteDisconnectReason: typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : null,
+  });
+}
+
+function applyDownloadFinishedPayload(payload: unknown): void {
+  if (!payload || typeof payload !== 'object') return;
+  const p = payload as Record<string, unknown>;
+  const sessionId =
+    typeof p.browserSessionId === 'string'
+      ? p.browserSessionId
+      : typeof p.browser_session_id === 'string'
+        ? p.browser_session_id
+        : typeof p.sessionId === 'string'
+          ? p.sessionId
+          : typeof p.session_id === 'string'
+            ? p.session_id
+            : undefined;
+  if (sessionId && isBrowserSessionClosed(sessionId)) return;
+  if (sessionId && !matchesCurrentSession(sessionId)) return;
+  const state = typeof p.state === 'string' ? p.state.toLowerCase() : 'completed';
+  if (state !== 'completed') return;
+  const downloadId =
+    typeof p.downloadId === 'string'
+      ? p.downloadId
+      : typeof p.download_id === 'string'
+        ? p.download_id
+        : typeof p.id === 'string'
+          ? p.id
+          : '';
+  const filename =
+    typeof p.filename === 'string'
+      ? p.filename.trim()
+      : typeof p.fileName === 'string'
+        ? p.fileName.trim()
+        : '';
+  if (!downloadId || !filename) return;
+  const extension = extractFileExtension(filename);
+  if (!SAFE_LEARNING_DOCUMENT_EXTENSIONS.has(extension)) return;
+  const url = typeof p.url === 'string' ? p.url : undefined;
+  const sizeBytes =
+    typeof p.sizeBytes === 'number'
+      ? p.sizeBytes
+      : typeof p.size_bytes === 'number'
+        ? p.size_bytes
+        : null;
+  const finishedAt =
+    typeof p.finishedAt === 'string'
+      ? p.finishedAt
+      : typeof p.finished_at === 'string'
+        ? p.finished_at
+        : null;
+  useBrowserSessionStore.setState({
+    pendingDownloadNotice: {
+      downloadId,
+      browserSessionId: sessionId ?? useBrowserSessionStore.getState().sessionId ?? null,
+      filename,
+      extension,
+      url,
+      sizeBytes,
+      finishedAt,
+    },
+  });
+}
+
+function applyLocalAccessRequiredPayload(payload: unknown): void {
+  if (!payload || typeof payload !== 'object') return;
+  const p = payload as Record<string, unknown>;
+  const sessionId =
+    typeof p.sessionId === 'string'
+      ? p.sessionId
+      : typeof p.session_id === 'string'
+        ? p.session_id
+        : undefined;
+  if (sessionId && !matchesCurrentSession(sessionId)) return;
+  const url = typeof p.url === 'string' ? p.url.trim() : '';
+  const rawOrigin = typeof p.origin === 'string' ? p.origin.trim() : '';
+  const reason =
+    typeof p.reason === 'string' && p.reason.trim()
+      ? p.reason.trim()
+      : browserMessages.securityPolicy();
+  const origin = rawOrigin || extractGrantableLocalOrigin(url, reason) || '';
+  if (!origin) return;
+  useBrowserSessionStore.setState({
+    pendingLocalOriginPrompt: {
+      origin,
+      url: url || origin,
+      reason,
+      sessionId: sessionId ?? useBrowserSessionStore.getState().sessionId ?? null,
+    },
+  });
+}
+
+function applyVideoStateChangedPayload(payload: unknown): void {
+  if (!payload || typeof payload !== 'object') return;
+  const p = payload as Record<string, unknown>;
+  const sessionId =
+    typeof p.sessionId === 'string'
+      ? p.sessionId
+      : typeof p.session_id === 'string'
+        ? p.session_id
+        : undefined;
+  if (sessionId && isBrowserSessionClosed(sessionId)) return;
+  if (sessionId && !matchesCurrentSession(sessionId)) return;
+  const parsed = parseBrowserVideoState(p);
+  useBrowserSessionStore.setState({
+    activeVideo: parsed.hasVideo ? parsed : null,
   });
 }
 
@@ -334,6 +520,11 @@ export function ensureBrowserControlModeSync(): () => void {
       hubListen(BROWSER_SURFACE_DISCONNECTED_EVENT, applySurfaceDisconnectedPayload),
       hubListen(BROWSER_HANDOFF_UPDATED_EVENT, applyHandoffUpdatedPayload),
       hubListen(BROWSER_TAB_SHARE_CHANGED_EVENT, applyTabShareChangedPayload),
+      hubListen(BROWSER_DOWNLOAD_FINISHED_EVENT, applyDownloadFinishedPayload),
+      hubListen(BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT, applyDownloadFinishedPayload),
+      hubListen(BROWSER_LOCAL_ACCESS_REQUIRED_EVENT, applyLocalAccessRequiredPayload),
+      hubListen(BROWSER_VIDEO_STATE_CHANGED_EVENT, applyVideoStateChangedPayload),
+      hubListen(BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT, applyVideoStateChangedPayload),
     ];
   }
   let disposed = false;
@@ -371,6 +562,18 @@ export function __applyClosedPayloadForTest(payload: unknown): void {
 
 export function __applyScreencastFramePayloadForTest(payload: unknown): void {
   applyScreencastFramePayload(payload);
+}
+
+export function __applyDownloadFinishedPayloadForTest(payload: unknown): void {
+  applyDownloadFinishedPayload(payload);
+}
+
+export function __applyLocalAccessRequiredPayloadForTest(payload: unknown): void {
+  applyLocalAccessRequiredPayload(payload);
+}
+
+export function __applyVideoStateChangedPayloadForTest(payload: unknown): void {
+  applyVideoStateChangedPayload(payload);
 }
 
 /** 单测：重置订阅计数 */

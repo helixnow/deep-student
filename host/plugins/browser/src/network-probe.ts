@@ -2,8 +2,21 @@
 // one `ClientBuilder::timeout` budget covers the whole redirect chain, and the default
 // `redirect::Policy::limited(10)` errors once 10 URLs are in the chain (9 redirects followed).
 
+import { checkCrossAddressSpaceAccess } from '../../../platform/net-policy/navigation.ts';
+import { isCloudMetadataIp, parseIp } from '../../../platform/net-policy/ip.ts';
+
 const REDIRECT_LIMIT = 10;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function isMetadataTarget(target: URL): boolean {
+  const rawHost = target.hostname.startsWith('[') && target.hostname.endsWith(']')
+    ? target.hostname.slice(1, -1)
+    : target.hostname;
+  const lowered = rawHost.replace(/\.+$/, '').toLowerCase();
+  if (lowered === 'metadata.google.internal' || lowered === 'metadata.goog') return true;
+  const parsed = parseIp(rawHost);
+  return parsed !== null && isCloudMetadataIp(parsed);
+}
 
 export interface NetworkProbeResult {
   ok: boolean;
@@ -40,6 +53,14 @@ export async function networkProbe(
   let current: URL;
   try { current = new URL(url); }
   catch (error) { return fail(reqwestError('builder error', null, causeText(error))); }
+  if (isMetadataTarget(current)) {
+    return fail(reqwestError('builder error', current.href, 'cloud metadata endpoint is blocked'));
+  }
+
+  const normalizedMethod = typeof method === 'string' && method.trim() !== '' ? method.trim().toUpperCase() : 'HEAD';
+  if (normalizedMethod !== 'GET' && normalizedMethod !== 'HEAD') {
+    return fail(reqwestError('builder error', current.href, `method '${normalizedMethod}' is not allowed for network_probe`));
+  }
 
   const signal = AbortSignal.timeout(timeout);
   const chain: string[] = [];
@@ -72,6 +93,18 @@ export async function networkProbe(
     }
     if (next.protocol !== 'http:' && next.protocol !== 'https:') {
       return fail(reqwestError('builder error', next.href, 'URL scheme is not allowed'));
+    }
+    if (isMetadataTarget(next)) {
+      return fail(reqwestError('error following redirect', next.href, 'cloud metadata endpoint is blocked'));
+    }
+    const crossSpaceDeny = checkCrossAddressSpaceAccess({
+      targetUrl: next.href,
+      initiator: current.href,
+      isMainFrame: true,
+      isRedirect: true,
+    });
+    if (crossSpaceDeny !== null) {
+      return fail(reqwestError('error following redirect', next.href, crossSpaceDeny));
     }
     current = next;
   }

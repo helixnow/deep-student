@@ -110,6 +110,7 @@ import {
 import {
   TRUST_ORIGIN_WEB_UNTRUSTED,
   importDownloadToVfs,
+  resolveAssociatedAcademicPdfUrl,
   saveActivePageToVfs,
 } from '../learning-bridge.ts';
 
@@ -276,7 +277,47 @@ describe('saveActivePageToVfs', () => {
     const extra = resource.metadata?.extra as Record<string, unknown>;
     expect(extra.trust_origin).toBe('web_untrusted');
     expect(extra.doi).toBe('10.48550/arXiv.1706.03762');
+    expect(extra.pdfUrl).toBe('https://arxiv.org/pdf/1706.03762.pdf');
+    expect(res.academicMetadata?.pdfUrl).toBe('https://arxiv.org/pdf/1706.03762.pdf');
     expect(h.events.some(([ev]) => ev === 'dstu:change')).toBe(true);
+  });
+
+  it('derives Tier-1 and Tier-2 academic PDF URLs across arXiv, ACL Anthology, OpenReview, bioRxiv/medRxiv, and PMC while blocking loopback PDFs', () => {
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://arxiv.org/abs/2401.12345v2',
+    })).toEqual({
+      pdfUrl: 'https://arxiv.org/pdf/2401.12345v2.pdf',
+      source: 'tier2',
+      inferredDoi: '10.48550/arXiv.2401.12345',
+    });
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://arxiv.org/html/2401.12345v1',
+    }).pdfUrl).toBe('https://arxiv.org/pdf/2401.12345v1.pdf');
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://aclanthology.org/2024.acl-long.1/',
+    }).pdfUrl).toBe('https://aclanthology.org/2024.acl-long.1.pdf');
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://openreview.net/forum?id=VtmBAGCN7o',
+    }).pdfUrl).toBe('https://openreview.net/pdf?id=VtmBAGCN7o');
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://www.biorxiv.org/content/10.1101/2024.05.01.592001v2.abstract',
+    }).pdfUrl).toBe('https://www.biorxiv.org/content/10.1101/2024.05.01.592001v2.full.pdf');
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/',
+    }).pdfUrl).toBe('https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/pdf/');
+
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://dl.example.org/paper/42',
+      html: '<html><head><link rel="alternate" type="application/pdf" href="/paper/42.pdf"></head></html>',
+    })).toEqual({
+      pdfUrl: 'https://dl.example.org/paper/42.pdf',
+      source: 'tier1',
+      inferredDoi: null,
+    });
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://dl.example.org/paper/42',
+      metaTags: [{ name: 'citation_pdf_url', content: 'http://127.0.0.1:8080/secret.pdf' }],
+    }).pdfUrl).toBeNull();
   });
 
   it('blocks loopback targets aligned with net-policy', async () => {

@@ -246,6 +246,88 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
       return sharedCrossFolderNoteResourceIdsWithConn(database.getConnSafe(), allowedFolders);
     } catch { return []; }
   }
+  private spotlightUntrustedWebSources(ctx: Context, sources: SourceInfo[]): SourceInfo[] {
+    if (sources.length === 0) return sources;
+    const trustCache = new Map<string, { untrusted: boolean; sourceUrl: string | null }>();
+    const database = ctx.get('vfsDatabase');
+    const conn = database !== undefined && typeof database.getConnSafe === 'function' ? database.getConnSafe() : null;
+    const repos = conn !== null ? (() => {
+      try { return toolVfsRepos(ctx); }
+      catch (error) {
+        ctx.logger.debug('[BuiltinRetrievalExecutor] vfsRepos unavailable for trust_origin check: %s', detail(error));
+        return null;
+      }
+    })() : null;
+
+    const lookupTrust = (resourceId: string): { untrusted: boolean; sourceUrl: string | null } => {
+      const cached = trustCache.get(resourceId);
+      if (cached !== undefined) return cached;
+      let result: { untrusted: boolean; sourceUrl: string | null } = { untrusted: false, sourceUrl: null };
+      if (conn !== null && repos !== null) {
+        try {
+          const row = repos.resources.getResource(conn, resourceId);
+          const rawMeta = row !== null
+            ? ((row as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
+              ?? (row as unknown as { metadata?: unknown }).metadata)
+            : null;
+          const metaObj = typeof rawMeta === 'string'
+            ? (JSON.parse(rawMeta) as Record<string, unknown>)
+            : (rawMeta !== null && typeof rawMeta === 'object' && !Array.isArray(rawMeta) ? rawMeta as Record<string, unknown> : null);
+          const extraRaw = metaObj?.extra;
+          const extraObj = extraRaw !== null && typeof extraRaw === 'object' && !Array.isArray(extraRaw)
+            ? (extraRaw as Record<string, unknown>)
+            : null;
+          const trust = extraObj?.trust_origin ?? extraObj?.trustOrigin ?? metaObj?.trust_origin ?? metaObj?.trustOrigin;
+          if (trust === 'web_untrusted') {
+            const sourceUrl = (typeof extraObj?.sourceUrl === 'string' && extraObj.sourceUrl)
+              || (typeof extraObj?.source_url === 'string' && extraObj.source_url)
+              || (typeof metaObj?.source === 'string' && metaObj.source)
+              || null;
+            result = { untrusted: true, sourceUrl };
+          }
+        } catch (error) {
+          ctx.logger.debug('[BuiltinRetrievalExecutor] trust_origin check failed for %s: %s', resourceId, detail(error));
+        }
+      }
+      trustCache.set(resourceId, result);
+      return result;
+    };
+
+    const randomNonce = (): string => {
+      const bytes = new Uint8Array(6);
+      if (typeof globalThis.crypto?.getRandomValues === 'function') {
+        globalThis.crypto.getRandomValues(bytes);
+      } else {
+        for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+      }
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    };
+    const escapeAttr = (value: string): string =>
+      value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const fmBlockRe = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+    const fmUntrustedRe = /^\s*trust_origin\s*:\s*['"]?web_untrusted['"]?\s*$/m;
+    const fmUrlRe = /^\s*(?:source_url|source|url)\s*:\s*['"]?([^'"\r\n]+)['"]?\s*$/m;
+
+    return sources.map((source) => {
+      const meta = objectOf(source.metadata);
+      if (meta.sourceType === 'memory') return source;
+      if (typeof source.snippet !== 'string' || source.snippet.length === 0) return source;
+      const resId = stringOf(meta.resourceId) ?? stringOf(meta.sourceId);
+      const fromMeta = resId !== null ? lookupTrust(resId) : { untrusted: false, sourceUrl: null };
+      const fmMatch = fmBlockRe.exec(source.snippet);
+      const fromFrontmatter = fmMatch !== null && fmUntrustedRe.test(fmMatch[1]!);
+      if (!fromMeta.untrusted && !fromFrontmatter) return source;
+      const fmUrl = fmMatch ? fmUrlRe.exec(fmMatch[1]!)?.[1]?.trim() ?? null : null;
+      const sourceAttr = fromMeta.sourceUrl ?? fmUrl ?? source.url ?? resId ?? 'saved_webpage';
+      const safeSnippet = source.snippet.replace(/<\/\s*untrusted_web_content\b/gi, '&lt;/untrusted_web_content');
+      const wrapped = `<untrusted_web_content nonce="${randomNonce()}" source="${escapeAttr(sourceAttr)}" kind="saved_webpage">\n${safeSnippet}\n</untrusted_web_content>`;
+      return {
+        ...source,
+        snippet: wrapped,
+        metadata: { ...meta, trustOrigin: 'web_untrusted' },
+      };
+    });
+  }
   async memorySources(
     query: string,
     topK: number,
@@ -451,6 +533,7 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
         sources = [...sources.slice(0, kbActual), ...memory.slice(0, Math.min(reserved + Math.max(0, kbSlots - kbActual), memory.length, topK))];
       }
     }
+    sources = this.spotlightUntrustedWebSources(ctx.services, sources);
     const numbered = buildNumberedSources(sources, ctx.services.chatPipeline.citationLedgerForReply(ctx.session_id, ctx.message_id, ctx.variant_id));
     const durationMs = elapsed(start), rerank = { requested, applied };
     const shared = { sources: numbered, count: sources.length, durationMs, source: toolName, routeFailures: failures, rerank,

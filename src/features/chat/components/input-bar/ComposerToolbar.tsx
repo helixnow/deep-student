@@ -404,6 +404,17 @@ export interface ComposerToolbarProps {
   onOpenAdvancedPanel?: () => void;
   pluginWorkshopActive?: boolean;
   onTogglePluginWorkshop?: () => void | Promise<void>;
+  browserTabs?: ReadonlyArray<{
+    id: string;
+    title: string;
+    url: string;
+    host?: string;
+    active?: boolean;
+    attached?: boolean;
+  }>;
+  onAttachBrowserTab?: (tabId: string) => void | Promise<void>;
+  onAttachAllBrowserTabs?: () => void | Promise<void>;
+  onRefreshBrowserTabs?: () => void | Promise<void>;
 
   // ── 宿主插槽 ──
   leftAccessory?: React.ReactNode;
@@ -499,6 +510,10 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
   onOpenAdvancedPanel,
   pluginWorkshopActive,
   onTogglePluginWorkshop,
+  browserTabs,
+  onAttachBrowserTab,
+  onAttachAllBrowserTabs,
+  onRefreshBrowserTabs,
   leftAccessory,
   extraButtonsRight,
   inputToolSlot,
@@ -739,6 +754,10 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
           onOpenAdvancedPanel={onOpenAdvancedPanel}
           pluginWorkshopActive={pluginWorkshopActive}
           onTogglePluginWorkshop={onTogglePluginWorkshop}
+          browserTabs={browserTabs}
+          onAttachBrowserTab={onAttachBrowserTab}
+          onAttachAllBrowserTabs={onAttachAllBrowserTabs}
+          onRefreshBrowserTabs={onRefreshBrowserTabs}
         />
 
         {leftAccessory}

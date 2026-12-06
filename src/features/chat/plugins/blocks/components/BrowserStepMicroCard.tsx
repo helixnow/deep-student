@@ -1,14 +1,21 @@
 /**
  * Chat V2 - 单行浏览器步骤微缩卡
  *
- * 接通 `blocksDigest.browserActivity` 或单个浏览器工具状态，
+ * 接通 `blocksDigest.browserActivity` 或连续 `browser_*` 时间线节点组，
  * 在聊天流 / 任务条中以克制的单行状态条展示：
- * `Globe` 图标 + 中文意图 + 步数 + 耗时，执行中附单一「接管」按钮。
+ * `Globe` 图标 + 当前操作域名 + 中文意图 + 步数 + 耗时，执行中附单一「接管」按钮。
  */
 
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CheckCircle, CircleNotch, Globe, HandPalm, WarningCircle } from '@phosphor-icons/react';
+import {
+  CaretRight,
+  CheckCircle,
+  CircleNotch,
+  Globe,
+  HandPalm,
+  WarningCircle,
+} from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import {
@@ -27,12 +34,20 @@ export interface BrowserStepMicroCardProps {
   entries?: readonly BrowserToolDigestEntry[];
   /** 可选单步覆盖：当前意图描述 */
   intent?: string;
+  /** 可选单步覆盖：当前操作域名 */
+  domain?: string;
   /** 可选单步覆盖：总步数 */
   stepCount?: number;
   /** 可选单步覆盖：总耗时（毫秒） */
   durationMs?: number;
   /** 可选单步覆盖：运行状态 */
   status?: 'pending' | 'running' | 'success' | 'error';
+  /** 可选：时间线分组展开状态 */
+  isExpanded?: boolean;
+  /** 可选：点击切换展开明细 */
+  onToggleExpand?: () => void;
+  /** 可选：无障碍关联展开面板 ID */
+  contentId?: string;
   /** 可选覆盖：点击「接管」回调 */
   onTakeOver?: () => void | Promise<void>;
   className?: string;
@@ -52,6 +67,17 @@ function extractHost(url?: string): string | null {
   } catch {
     return url;
   }
+}
+
+function resolveLatestHost(entries: readonly BrowserToolDigestEntry[]): string | null {
+  for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
+    const entry = entries[idx];
+    if ('url' in entry && entry.url) {
+      const host = extractHost(entry.url);
+      if (host) return host;
+    }
+  }
+  return null;
 }
 
 function resolveEntryIntent(
@@ -86,9 +112,13 @@ function resolveEntryIntent(
 export const BrowserStepMicroCard: React.FC<BrowserStepMicroCardProps> = ({
   entries,
   intent,
+  domain,
   stepCount,
   durationMs,
   status,
+  isExpanded,
+  onToggleExpand,
+  contentId,
   onTakeOver,
   className,
 }) => {
@@ -124,7 +154,7 @@ export const BrowserStepMicroCard: React.FC<BrowserStepMicroCardProps> = ({
       }, 0);
 
     const hasRunning = list.some((entry) => entry.status === 'running' || entry.status === 'pending');
-    const hasError = !hasRunning && latest?.status === 'error';
+    const hasError = !hasRunning && list.some((entry) => entry.status === 'error');
     const resolvedStatus: 'pending' | 'running' | 'success' | 'error' =
       status ?? (hasRunning ? 'running' : hasError ? 'error' : 'success');
 
@@ -134,13 +164,18 @@ export const BrowserStepMicroCard: React.FC<BrowserStepMicroCardProps> = ({
         ? resolveEntryIntent(latest, t)
         : t('blocks.mcpTool.browserMicroCard.defaultIntent'));
 
+    const resolvedHost = domain ?? resolveLatestHost(list) ?? undefined;
+    const showSeparateDomain = Boolean(resolvedHost && !resolvedIntent.includes(resolvedHost));
+
     return {
       totalSteps,
       durationText: computedDuration > 0 ? formatDurationMs(computedDuration) : '',
       resolvedStatus,
       resolvedIntent,
+      resolvedHost,
+      showSeparateDomain,
     };
-  }, [durationMs, entries, intent, status, stepCount, t]);
+  }, [domain, durationMs, entries, intent, status, stepCount, t]);
 
   const handleTakeOver = useCallback(async () => {
     if (takeOverLockRef.current) return;
@@ -182,28 +217,83 @@ export const BrowserStepMicroCard: React.FC<BrowserStepMicroCardProps> = ({
         className,
       )}
     >
-      <Globe size={14} className="shrink-0 text-muted-foreground" />
-
-      <span
-        className="min-w-0 flex-1 truncate text-foreground"
-        title={derived.resolvedIntent}
-      >
-        {derived.resolvedIntent}
-      </span>
-
-      {derived.totalSteps > 0 && (
-        <span className="shrink-0 tabular-nums text-2xs text-muted-foreground">
-          {t('blocks.mcpTool.browserMicroCard.stepsCount', {
-            ns: 'chatV2',
-            count: derived.totalSteps,
-          })}
-        </span>
-      )}
-
-      {derived.durationText && (
-        <span className="shrink-0 font-mono tabular-nums text-2xs text-muted-foreground">
-          {derived.durationText}
-        </span>
+      {onToggleExpand ? (
+        <DsButton
+          variant="ghost"
+          size="sm"
+          onClick={onToggleExpand}
+          aria-expanded={isExpanded}
+          aria-controls={contentId}
+          data-testid="browser-micro-card-expand-trigger"
+          className="!h-auto !min-h-0 min-w-0 flex-1 !justify-start !gap-2 !p-0 text-xs font-normal hover:!bg-transparent"
+        >
+          <Globe size={14} className="shrink-0 text-muted-foreground" />
+          {derived.showSeparateDomain && derived.resolvedHost && (
+            <span
+              data-testid="browser-micro-card-domain"
+              className="shrink-0 max-w-[160px] truncate rounded bg-background/70 px-1.5 py-0.5 font-mono text-2xs text-muted-foreground"
+              title={derived.resolvedHost}
+            >
+              {derived.resolvedHost}
+            </span>
+          )}
+          <span
+            className="min-w-0 flex-1 truncate text-left text-foreground"
+            title={derived.resolvedIntent}
+          >
+            {derived.resolvedIntent}
+          </span>
+          {derived.totalSteps > 0 && (
+            <span className="shrink-0 tabular-nums text-2xs text-muted-foreground">
+              {t('blocks.mcpTool.browserMicroCard.stepsCount', {
+                ns: 'chatV2',
+                count: derived.totalSteps,
+              })}
+            </span>
+          )}
+          {derived.durationText && (
+            <span className="shrink-0 font-mono tabular-nums text-2xs text-muted-foreground">
+              {derived.durationText}
+            </span>
+          )}
+          <CaretRight
+            size={12}
+            className={cn('shrink-0 text-muted-foreground transition-transform', isExpanded && 'rotate-90')}
+            aria-hidden="true"
+          />
+        </DsButton>
+      ) : (
+        <>
+          <Globe size={14} className="shrink-0 text-muted-foreground" />
+          {derived.showSeparateDomain && derived.resolvedHost && (
+            <span
+              data-testid="browser-micro-card-domain"
+              className="shrink-0 max-w-[160px] truncate rounded bg-background/70 px-1.5 py-0.5 font-mono text-2xs text-muted-foreground"
+              title={derived.resolvedHost}
+            >
+              {derived.resolvedHost}
+            </span>
+          )}
+          <span
+            className="min-w-0 flex-1 truncate text-foreground"
+            title={derived.resolvedIntent}
+          >
+            {derived.resolvedIntent}
+          </span>
+          {derived.totalSteps > 0 && (
+            <span className="shrink-0 tabular-nums text-2xs text-muted-foreground">
+              {t('blocks.mcpTool.browserMicroCard.stepsCount', {
+                ns: 'chatV2',
+                count: derived.totalSteps,
+              })}
+            </span>
+          )}
+          {derived.durationText && (
+            <span className="shrink-0 font-mono tabular-nums text-2xs text-muted-foreground">
+              {derived.durationText}
+            </span>
+          )}
+        </>
       )}
 
       {isRunning ? (

@@ -3621,13 +3621,13 @@
     }
   },
   "workbenchBrowserCdpUrl": {
-    "title": "远程 CDP 端点",
-    "desc": "用于自托管 WebUI 或外部 Chromium 的 Chrome DevTools Protocol 地址（支持 http(s):// 与 ws(s)://）。环境变量 DS_BROWSER_CDP_URL 优先级更高。",
+    "title": "外部浏览器连接地址",
+    "desc": "用于自托管网页版或连接受管浏览器的远程调试地址（支持 http(s):// 与 ws(s)://）。环境变量 DS_BROWSER_CDP_URL 优先级更高。",
     "placeholder": "http://127.0.0.1:9222",
     "save": "保存",
     "clear": "清除",
-    "saved": "远程 CDP 端点已保存",
-    "cleared": "远程 CDP 端点已清除",
+    "saved": "外部浏览器连接地址已保存",
+    "cleared": "外部浏览器连接地址已清除",
     "invalidUrl": "请输入以 http://、https://、ws:// 或 wss:// 开头的有效地址"
   }
 }

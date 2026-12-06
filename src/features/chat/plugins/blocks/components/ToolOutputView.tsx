@@ -390,7 +390,7 @@ const LoadSkillsSummary: React.FC<{ data: LoadSkillsSummaryData }> = ({ data }) 
   );
 };
 
-interface BrowserScreenshotSummaryData {
+export interface BrowserScreenshotSummaryData {
   available: boolean;
   width?: number;
   height?: number;
@@ -406,7 +406,9 @@ interface BrowserScreenshotSummaryData {
 function resolveBrowserScreenshotImageSrc(data: Record<string, unknown>): string | undefined {
   const candidates = [
     data.image_data_url,
+    data.imageDataUrl,
     data.data_url,
+    data.dataUrl,
     data.image_url,
     data.imageUrl,
     data.preview_url,
@@ -448,12 +450,28 @@ function extractUrlHost(rawUrl: string): string {
   }
 }
 
-function extractBrowserScreenshotSummary(output: unknown): BrowserScreenshotSummaryData | null {
+export function extractBrowserScreenshotSummary(
+  output: unknown,
+  options?: { forceScreenshotTool?: boolean },
+): BrowserScreenshotSummaryData | null {
   const data = unwrapLoadSkillsPayload(output);
   if (!data) return null;
 
+  if (
+    data.waiting_user === true
+    || data.status === 'waiting_user'
+    || data.handback_resumed === true
+    || data.status === 'resumed_after_user_takeover'
+  ) {
+    return null;
+  }
+
   const action = typeof data.action === 'string' ? data.action : '';
-  if (action !== 'screenshot' && action !== 'screenshot_capability') {
+  if (
+    !options?.forceScreenshotTool
+    && action !== 'screenshot'
+    && action !== 'screenshot_capability'
+  ) {
     return null;
   }
 
@@ -470,7 +488,9 @@ function extractBrowserScreenshotSummary(output: unknown): BrowserScreenshotSumm
   const locator = typeof data.locator === 'string' && data.locator.trim() ? data.locator.trim() : undefined;
   const artifactPath = typeof data.artifact_path === 'string' && data.artifact_path.trim()
     ? data.artifact_path.trim()
-    : undefined;
+    : typeof data.artifactPath === 'string' && data.artifactPath.trim()
+      ? data.artifactPath.trim()
+      : undefined;
   const imageSrc = resolveBrowserScreenshotImageSrc(data);
   const reason = typeof data.reason === 'string' && data.reason.trim() ? data.reason.trim() : undefined;
 
@@ -492,7 +512,7 @@ function extractBrowserScreenshotSummary(output: unknown): BrowserScreenshotSumm
   };
 }
 
-const BrowserScreenshotSummary: React.FC<{ data: BrowserScreenshotSummaryData }> = ({ data }) => {
+export const BrowserScreenshotSummary: React.FC<{ data: BrowserScreenshotSummaryData }> = ({ data }) => {
   const { t } = useTranslation('chatV2');
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const artifactRef = data.locator ?? data.artifactPath;
