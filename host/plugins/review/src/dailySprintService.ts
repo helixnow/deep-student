@@ -1246,10 +1246,15 @@ export class DailySprintService {
       vfsDb,
       (msg) => log.debug(msg),
     );
+    const logicalTodayDayNum = parseYmdUtcDayNumber(params.logicalTodayKey);
+    const calendarTodayDayNum = parseYmdUtcDayNumber(localDateKey(new Date(params.nowMs)));
+    // review_plans.next_review_date 由 vfs-repos 按本地日历日期（todayLocal）写入；
+    // 在 00:00~dayRolloverHour 之间 logicalTodayKey 仍停留在前一天，取两者较大值避免
+    // 刚加入复习或今日日历到期的错题在凌晨被误判为「明天才到期」。
     const todayDayNum =
-      parseYmdUtcDayNumber(params.logicalTodayKey) ??
-      parseYmdUtcDayNumber(localDateKey(new Date(params.nowMs))) ??
-      Math.floor(params.nowMs / MS_PER_DAY);
+      logicalTodayDayNum !== null && calendarTodayDayNum !== null
+        ? Math.max(logicalTodayDayNum, calendarTodayDayNum)
+        : (logicalTodayDayNum ?? calendarTodayDayNum ?? Math.floor(params.nowMs / MS_PER_DAY));
 
     const candidates: MistakeTriageCandidate[] = [];
     for (const plan of scopedPlans) {

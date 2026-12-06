@@ -65,7 +65,18 @@ export function createMediaHandlers(rt: AnkiPluginRuntime): Record<string, Comma
             logger: ctx.logger,
           });
           service.withReviewEnqueue().withDeduplicateExisting();
-          if (readPicked && rawPath.startsWith(ctx.app.dataDir + '/tmp/dialog-picks/')) {
+          const isMobileStagedPath = (prefix: string): boolean => {
+            if (!rawPath.startsWith(prefix)) return false;
+            const rel = rawPath.slice(prefix.length);
+            return rel.length > 0 && !rel.split('/').includes('..');
+          };
+          if (
+            readPicked
+            && (
+              isMobileStagedPath(ctx.app.dataDir + '/tmp/dialog-picks/')
+              || isMobileStagedPath(ctx.app.dataDir + '/tmp_apkg_import/')
+            )
+          ) {
             result = await service.importBytesAsync(await readPicked(rawPath, MAX_APKG_ARCHIVE_BYTES), path.basename(rawPath));
           } else {
             result = await service.importPathAsync(await validateApkgPath(rawPath), null);

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useLayoutEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ChatToolResultContribution, ChatToolResultProps } from '@/ui-kernel/contracts/chat';
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
@@ -129,7 +129,8 @@ function Proposal({ adapter, id, viewRevision, sessionId, sessions, modify, bind
   const found = state.items.find(entry => entry.proposalId === id);
   const item = found ? workshopCardView(found, followLatest ? undefined : viewRevision) : undefined;
   // Keyed by card (record + its proposal revision): two cards of one work can show different steps.
-  useEffect(() => { if (item) publishWorkshopStage(stageKey(id, viewRevision), { phase: item.phase, progress: item.progress, labelKey: workshopPhaseKey(item) }); }, [id, viewRevision, item]);
+  // Use layout effect so sibling ToolStatus in the chat header updates in the same commit without a stale-frame flash.
+  useLayoutEffect(() => { if (item) publishWorkshopStage(stageKey(id, viewRevision), { phase: item.phase, progress: item.progress, labelKey: workshopPhaseKey(item) }); }, [id, viewRevision, item]);
   // Never trust toolOutput as current authority after reopening a conversation.
   if (!item) return <div role="status" className="space-y-2 text-sm text-muted-foreground">
     <p>{state.loading ? t('workshop.loading') : t('workshop.notFound')}</p>

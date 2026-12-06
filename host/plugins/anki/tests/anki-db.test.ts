@@ -218,6 +218,65 @@ describe('增强 Anki 卡片/任务命令（真实 mistakes 库）', () => {
     expect(second.warnings).toContain('跳过 1 张已存在的重复卡片');
   });
 
+  it('import_apkg_to_library accepts mobile staged tmp_apkg_import and dialog-picks paths via readPickedArchive and blocks traversal (Issue #612)', async () => {
+    const colPath = path.join(env.dir, 'mobile-col.anki2');
+    const colDb = env.storage.openFile(colPath);
+    try {
+      colDb.exec(`
+        PRAGMA journal_mode = DELETE;
+        CREATE TABLE col (models TEXT NOT NULL, decks TEXT NOT NULL);
+        CREATE TABLE notes (id INTEGER PRIMARY KEY, mid INTEGER NOT NULL, tags TEXT NOT NULL, flds TEXT NOT NULL);
+        CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER NOT NULL, did INTEGER NOT NULL, ord INTEGER NOT NULL);
+      `);
+      colDb.run('INSERT INTO col (models, decks) VALUES (?1, ?2)', [
+        JSON.stringify({
+          100: { name: 'Basic', type: 0, flds: [{ name: 'Front', ord: 0 }, { name: 'Back', ord: 1 }] },
+        }),
+        JSON.stringify({ 1: { name: 'MobileDeck' } }),
+      ]);
+      colDb.run("INSERT INTO notes (id, mid, tags, flds) VALUES (1, 100, '', 'MobileQ\u001fMobileA')");
+      colDb.run('INSERT INTO cards (id, nid, did, ord) VALUES (10, 1, 1, 0)');
+    } finally {
+      env.storage.close(colDb);
+    }
+    const apkgBytes = buildZip([{ name: 'collection.anki2', data: fs.readFileSync(colPath) }]);
+    fs.rmSync(colPath, { force: true });
+
+    const { ankiLocalRuntime, setAnkiLocalRuntime } = await import('../src/local-runtime.ts');
+    const previous = ankiLocalRuntime();
+    const readPickedPaths: string[] = [];
+    setAnkiLocalRuntime({
+      ...previous,
+      async readPickedArchive(targetPath) {
+        readPickedPaths.push(targetPath);
+        return apkgBytes;
+      },
+    });
+    try {
+      const stagedRes = await env.host.invoke<{ importedCards: number }>('import_apkg_to_library', {
+        path: `${env.dir}/tmp_apkg_import/mobile-deck.apkg`,
+      });
+      expect(stagedRes.importedCards).toBe(1);
+      expect(readPickedPaths).toEqual([`${env.dir}/tmp_apkg_import/mobile-deck.apkg`]);
+
+      const pickedRes = await env.host.invoke<{ importedCards: number }>('import_apkg_to_library', {
+        path: `${env.dir}/tmp/dialog-picks/uuid-1/mobile-deck.apkg`,
+      });
+      expect(pickedRes.importedCards).toBe(0); // deduplicated against first import
+      expect(readPickedPaths).toHaveLength(2);
+
+      // Path traversal must NOT bypass into readPickedArchive
+      await expect(
+        env.host.invoke('import_apkg_to_library', {
+          path: `${env.dir}/tmp_apkg_import/../escape.apkg`,
+        }),
+      ).rejects.toMatchObject({ error_type: 'NotFound' });
+      expect(readPickedPaths).toHaveLength(2);
+    } finally {
+      setAnkiLocalRuntime(previous);
+    }
+  });
+
   it('get_document_tasks_uses_anki_database', async () => {
     insertTask(db, { id: 'task-b', segmentIndex: 1, status: 'Paused' });
     insertTask(db, { id: 'task-a', segmentIndex: 0, status: 'Completed' });

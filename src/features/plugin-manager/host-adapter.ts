@@ -88,6 +88,7 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
   subscribe?: (listener: () => void) => () => void;
   private revision: string | null = null;
   private revisionEpoch = 0;
+  private appliedRevisionEpoch = 0;
   private inventory: PluginManagerInventory | undefined;
   private consented: string | undefined;
 
@@ -96,7 +97,8 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
   async list() {
     const epoch = ++this.revisionEpoch;
     const inventory = await this.transport.invoke<RawPluginManagerInventory>(MANAGER_COMMANDS.list, {});
-    if (epoch === this.revisionEpoch) {
+    if (epoch > this.appliedRevisionEpoch) {
+      this.appliedRevisionEpoch = epoch;
       this.inventory = inventory;
       this.revision = inventory.revision;
     }
@@ -125,7 +127,7 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
 
   async resetProfile(): Promise<PluginProfileResetResult> {
     const result = await this.transport.invoke<PluginProfileResetResult>(MANAGER_COMMANDS.resetProfile, {});
-    this.revisionEpoch += 1;
+    this.appliedRevisionEpoch = ++this.revisionEpoch;
     this.revision = result.revision;
     this.inventory = undefined;
     return {
@@ -150,7 +152,10 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
 
   private async failure(error: unknown, id?: string): Promise<PluginOperationResult> {
     const parsed = managerError(error);
-    // A failed mutation may have rolled back to a new CAS token. Never retry using an old revision.
+    // A failed mutation may have rolled back to a new CAS token. Invalidate any stale cached revision
+    // and ensure the subsequent list() result is never dropped by a concurrent refresh.
+    this.appliedRevisionEpoch = ++this.revisionEpoch;
+    this.revision = null;
     await this.list().catch((refreshError) => { console.warn('[plugin-manager] failed to refresh after mutation error', refreshError); });
     const subject = id && parsed.code === 'CONSENT_REQUIRED' ? consentSubject(parsed.details, id) : undefined;
     return subject ? { ok: false, code: 'CONSENT_REQUIRED', consent: subject }
@@ -161,7 +166,7 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
     try {
       const result = await this.transport.invoke<{ revision: string }>(MANAGER_COMMANDS.setEnabled,
         { id, enabled, revision: await this.profileRevision() });
-      this.revisionEpoch += 1;
+      this.appliedRevisionEpoch = ++this.revisionEpoch;
       this.revision = result.revision;
       return { ok: true };
     } catch (error) { return this.failure(error, id); }
@@ -171,7 +176,7 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
     try {
       const result = await this.transport.invoke<{ revision: string }>(MANAGER_COMMANDS.uninstall,
         { id, revision: await this.profileRevision() });
-      this.revisionEpoch += 1;
+      this.appliedRevisionEpoch = ++this.revisionEpoch;
       this.revision = result.revision;
       return { ok: true };
     } catch (error) { return this.failure(error, id); }
@@ -198,7 +203,8 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
   async readConfig(id: string): Promise<PluginConfigState> {
     const epoch = ++this.revisionEpoch;
     const result = await this.transport.invoke<PluginManagerConfigView>(MANAGER_COMMANDS.config, { id });
-    if (epoch === this.revisionEpoch) {
+    if (epoch > this.appliedRevisionEpoch) {
+      this.appliedRevisionEpoch = epoch;
       this.revision = result.revision;
     }
     if (!result.revision) throw new Error('PROFILE_READ_FAILED: config has no profile revision');
@@ -213,6 +219,8 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
       return { ok: true, values: current.values, revision: current.revision };
     } catch (error) {
       const parsed = managerError(error);
+      this.appliedRevisionEpoch = ++this.revisionEpoch;
+      this.revision = null;
       await this.list().catch((refreshError) => { console.warn('[plugin-manager] failed to refresh after configuration error', refreshError); });
       return { ok: false, code: parsed.code === 'PROFILE_CONFLICT' ? 'REVISION_CONFLICT' : parsed.code, detail: parsed.detail };
     }
@@ -227,13 +235,15 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
       const result = source.kind === 'path'
         ? await this.transport.invoke<PluginManagerInstallResult>(MANAGER_COMMANDS.install, { path: source.path, revision })
         : await this.transport.invoke<PluginManagerInstallResult>(MANAGER_COMMANDS.installUrl, { url: source.url, revision });
-      this.revisionEpoch += 1;
+      this.appliedRevisionEpoch = ++this.revisionEpoch;
       this.revision = result.revision;
       return { status: 'installed', id: result.id, version: result.version, enabled: result.enabled,
         previousVersion: previous?.plugins.find((entry) => entry.id === result.id)?.version ?? null,
         consentRequired: result.consentRequired };
     } catch (error) {
       const parsed = managerError(error);
+      this.appliedRevisionEpoch = ++this.revisionEpoch;
+      this.revision = null;
       await this.list().catch((refreshError) => { console.warn('[plugin-manager] failed to refresh after package error', refreshError); });
       return { status: 'rejected', code: parsed.code, detail: parsed.detail,
         rollback: parsed.details?.rollback === 'failed' ? 'failed' : parsed.details?.rollback === 'restored' ? 'restored' : 'unchanged' };

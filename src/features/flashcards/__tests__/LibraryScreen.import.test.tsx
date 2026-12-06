@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   isWebUiShell: vi.fn(() => true),
   isTauriEnvironment: vi.fn(() => false),
+  usesAndroidSaf: vi.fn(() => false),
 }));
 
 vi.mock('@/utils/chatApi', async (importOriginal) => ({
@@ -28,7 +29,7 @@ vi.mock('@/utils/stagedUpload', () => ({
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
 vi.mock('@/utils/fileManager', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/utils/fileManager')>()),
-  usesAndroidSaf: () => false,
+  usesAndroidSaf: mocks.usesAndroidSaf,
 }));
 vi.mock('@/utils/platform', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/utils/platform')>()),
@@ -79,6 +80,7 @@ describe('LibraryScreen .apkg / .csv import & targetDeck (S2-09)', () => {
     mocks.stageFileForImport.mockClear();
     mocks.isWebUiShell.mockReturnValue(true);
     mocks.isTauriEnvironment.mockReturnValue(false);
+    mocks.usesAndroidSaf.mockReturnValue(false);
 
     mocks.listAnkiLibraryCards.mockResolvedValue({
       items: [],
@@ -111,6 +113,31 @@ describe('LibraryScreen .apkg / .csv import & targetDeck (S2-09)', () => {
     const apkgInput = screen.getByTestId('fc-lib-apkg-file-input') as HTMLInputElement;
     expect(apkgInput).toHaveAttribute('type', 'file');
     expect(apkgInput.getAttribute('accept')).toContain('.apkg');
+  });
+
+  it('routes Android native shell .apkg choose button through importApkg() picker instead of DOM file input (Issue #612)', async () => {
+    mocks.isWebUiShell.mockReturnValue(false);
+    mocks.isTauriEnvironment.mockReturnValue(true);
+    mocks.usesAndroidSaf.mockReturnValue(true);
+    const importApkgSpy = vi
+      .spyOn(useFlashcardsLibraryStore.getState(), 'importApkg')
+      .mockResolvedValue({ status: 'canceled' });
+
+    render(<LibraryScreen />);
+    fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+    fireEvent.click(screen.getByTestId('fc-lib-import-apkg'));
+
+    const apkgInput = screen.getByTestId('fc-lib-apkg-file-input') as HTMLInputElement;
+    const inputClickSpy = vi.spyOn(apkgInput, 'click');
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('fc-lib-apkg-choose-btn'));
+    });
+
+    expect(inputClickSpy).not.toHaveBeenCalled();
+    expect(importApkgSpy).toHaveBeenCalledWith(undefined);
+    importApkgSpy.mockRestore();
+    inputClickSpy.mockRestore();
   });
 
   it('shows explicit CSV target deck summary, previews card count & deck before saving, and saves into targetDeck on confirm', async () => {

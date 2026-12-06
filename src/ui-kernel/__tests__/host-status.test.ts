@@ -75,4 +75,21 @@ describe('UiHostStatusService', () => {
     expect(service.degraded('missing.plugin')).toBeUndefined();
     expect(service.availability(['dstu.anki', 'acme.notes'])).toBe('degraded');
   });
+
+  it('notifies subscribers when an installed plugin upgrades or rolls back its version in place', () => {
+    const service = new UiHostStatusService();
+    const listener = vi.fn();
+    service.subscribe(listener);
+
+    service.update({ plugins: [{ id: 'workshop.recall', version: '1.0.0' }], degraded: [] });
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // Identical inventory stays silent
+    service.update({ plugins: [{ id: 'workshop.recall', version: '1.0.0' }], degraded: [] });
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // In-place upgrade 1.0.0 -> 1.0.1 notifies PluginManagerController to refresh version badge
+    service.update({ plugins: [{ id: 'workshop.recall', version: '1.0.1' }], degraded: [] });
+    expect(listener).toHaveBeenCalledTimes(2);
+  });
 });
