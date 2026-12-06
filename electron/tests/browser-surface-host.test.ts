@@ -267,7 +267,7 @@ describe('browser surface host (real Electron + stub Host)', () => {
       pathAfterNavigation: '/security',
     });
     expect((report.securityPath as SnapshotState).state?.path).toBe('/security');
-    expect(output).toContain('[security] browser: blocked new window for tauri://localhost');
+    expect(output).toContain('[browser] refused window.open tab for non-http(s) url tauri://localhost/popup');
     expect(output).toContain('[security] browser: blocked navigate to tauri://localhost');
     expect(report.agentGuardOn).toEqual({ ok: true, value: null });
     expect(report.agentGuardOff).toEqual({ ok: true, value: null });
