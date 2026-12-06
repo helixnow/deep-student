@@ -321,16 +321,21 @@ describe('compactSiblingSubtrees contour optimization', () => {
     );
     expect(uncompacted.nodes.length).toBeGreaterThanOrEqual(700);
 
-    const optMap = cloneNodeMap(uncompacted.nodes);
-    const refMap = cloneNodeMap(uncompacted.nodes);
+    let optMap = cloneNodeMap(uncompacted.nodes);
+    let refMap = cloneNodeMap(uncompacted.nodes);
+    let optMs = Infinity;
+    let refMs = Infinity;
+    for (let sample = 0; sample < 3; sample += 1) {
+      optMap = cloneNodeMap(uncompacted.nodes);
+      const tOptStart = performance.now();
+      compactSiblingSubtrees(wideRoot, optMap, config, true);
+      optMs = Math.min(optMs, performance.now() - tOptStart);
 
-    const tOptStart = performance.now();
-    compactSiblingSubtrees(wideRoot, optMap, config, true);
-    const optMs = performance.now() - tOptStart;
-
-    const tRefStart = performance.now();
-    compactSiblingSubtreesReference(wideRoot, refMap, config, true);
-    const refMs = performance.now() - tRefStart;
+      refMap = cloneNodeMap(uncompacted.nodes);
+      const tRefStart = performance.now();
+      compactSiblingSubtreesReference(wideRoot, refMap, config, true);
+      refMs = Math.min(refMs, performance.now() - tRefStart);
+    }
 
     // 坐标 100% 等价
     for (const [id, refNode] of refMap.entries()) {

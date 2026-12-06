@@ -1,6 +1,13 @@
 import React from 'react';
 import { BaseEdge, EdgeProps, Position } from '@xyflow/react';
-import { getEdgeEmphasis, emphasizedEdgeStyle, withEmphasisClass } from './edgeEmphasis';
+import {
+  buildTreeEdgeInlineStyle,
+  getEdgeEmphasis,
+  getEdgeSpotlightDimmed,
+  resolveTaperedStrokeWidth,
+  withTreeEdgeStateClasses,
+  type TreeEdgeVisualData,
+} from './edgeEmphasis';
 import './edges.css';
 
 // 计算阶梯路径（按主轴方向适配：垂直布局先竖、水平布局先横）
@@ -65,7 +72,7 @@ function getStepPath(
   }
 }
 
-export const StepEdge: React.FC<EdgeProps> = ({
+const StepEdgeComponent: React.FC<EdgeProps> = ({
   sourceX,
   sourceY,
   targetX,
@@ -75,15 +82,28 @@ export const StepEdge: React.FC<EdgeProps> = ({
   data,
   markerEnd,
   markerStart,
-  interactionWidth,
   style,
 }) => {
-  // 源 Handle 在左/右边 ⇒ 水平布局，阶梯主轴应为横向
+  // 源 Handle 在左/右边 -> 水平布局，阶梯主轴应为横向
   const horizontalFirst =
     sourcePosition === Position.Left || sourcePosition === Position.Right;
   const edgePath = getStepPath(sourceX, sourceY, targetX, targetY, 4, horizontalFirst);
 
+  const edgeData = data as TreeEdgeVisualData | undefined;
   const emphasized = getEdgeEmphasis(data);
+  const dimmedBySpotlight = getEdgeSpotlightDimmed(data);
+  const hasTargetDepth =
+    typeof edgeData?.targetDepth === 'number' && Number.isFinite(edgeData.targetDepth);
+  const numericStyleWidth =
+    typeof style?.strokeWidth === 'number' && Number.isFinite(style.strokeWidth)
+      ? style.strokeWidth
+      : undefined;
+  const resolvedStrokeWidth = resolveTaperedStrokeWidth({
+    baseWidth: numericStyleWidth ?? 1.5,
+    targetDepth: edgeData?.targetDepth,
+    tapered: edgeData?.tapered,
+    emphasized,
+  });
 
   return (
     <BaseEdge
@@ -91,17 +111,18 @@ export const StepEdge: React.FC<EdgeProps> = ({
       path={edgePath}
       markerEnd={markerEnd}
       markerStart={markerStart}
-      interactionWidth={interactionWidth}
-      className={withEmphasisClass('step-edge mm-tree-edge', emphasized)}
-      style={{
-        strokeWidth: 1.5,
-        stroke: 'var(--mm-edge)',
-        strokeLinecap: 'round',
-        strokeLinejoin: 'round',
-        fill: 'none',
-        ...style,
-        ...emphasizedEdgeStyle(emphasized),
-      }}
+      interactionWidth={0}
+      className={withTreeEdgeStateClasses('step-edge mm-tree-edge', emphasized, dimmedBySpotlight)}
+      style={buildTreeEdgeInlineStyle({
+        resolvedStrokeWidth,
+        hasTargetDepth,
+        emphasized,
+        dimmedBySpotlight,
+        style,
+      })}
     />
   );
 };
+
+export const StepEdge = React.memo(StepEdgeComponent);
+StepEdge.displayName = 'StepEdge';

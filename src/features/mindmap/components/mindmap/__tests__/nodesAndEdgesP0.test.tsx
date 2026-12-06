@@ -27,17 +27,27 @@ vi.mock('@xyflow/react', () => ({
       style={style}
     />
   ),
-  BaseEdge: ({ id, path, style, className }: Record<string, unknown>) => (
+  BaseEdge: ({
+    id,
+    path,
+    style,
+    className,
+    interactionWidth,
+  }: Record<string, unknown>) => (
     <path
       data-testid="rf-base-edge"
       id={id as string}
       d={path as string}
+      data-interaction-width={
+        interactionWidth !== undefined ? String(interactionWidth) : 'default-20'
+      }
       className={className as string}
       style={style as React.CSSProperties}
     />
   ),
   EdgeLabelRenderer: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   getBezierPath: () => ['M0,0 C10,0 20,10 30,10', 15, 5],
+  getStraightPath: () => ['M0,0 L30,10', 15, 5],
 }));
 
 vi.mock('react-i18next', async (importOriginal) => {
@@ -55,13 +65,27 @@ import { builtinThemes } from '../../../styles/themes';
 import { getBranchColor } from '../../../constants/colors';
 import { BranchNode, type BranchNodeData } from '../nodes/BranchNode';
 import { RootNode, type RootNodeData } from '../nodes/RootNode';
+import { ConnectorNode } from '../nodes/ConnectorNode';
 import { NodeContent } from '../nodes/NodeContent';
 import { CurvedEdge } from '../edges/CurvedEdge';
+import { OrthogonalEdge } from '../edges/OrthogonalEdge';
+import { StepEdge } from '../edges/StepEdge';
+import { StraightEdge } from '../edges/StraightEdge';
+import { OrgChartEdge, OrgChartHorizontalEdge } from '../edges/OrgChartEdge';
 import { AssociationEdge } from '../edges/AssociationEdge';
+import { emphasizedEdgeStyle } from '../edges/edgeEmphasis';
 import { SummaryBraceOverlay } from '../SummaryBraceOverlay';
 import { BlankedText } from '../../shared/BlankedText';
-import { PriorityBadge } from '../../shared/NodeDecorationBadges';
+import {
+  CompletedCheckbox,
+  NodeLinkButton,
+  PriorityBadge,
+  ProgressRing,
+} from '../../shared/NodeDecorationBadges';
+import { NodeRefCard, NodeRefList } from '../../shared/NodeRefCard';
 import { NodeSourcePills } from '../../shared/NodeSourcePills';
+import { MindMapThemeContext } from '../../../hooks/useMindMapTheme';
+import { defaultTheme } from '../../../styles/themes/default';
 
 function makeBranchProps(overrides: Partial<BranchNodeData> = {}) {
   const data: BranchNodeData = {
@@ -125,11 +149,164 @@ describe('Nodes & Edges P0 fixes', () => {
     vi.restoreAllMocks();
   });
 
-  it('wraps BranchNode, RootNode, and CurvedEdge in React.memo', () => {
+  it('wraps all custom nodes, custom edges, and rich sub-components in React.memo and reuses frozen edge emphasis styles', () => {
     const memoSymbol = Symbol.for('react.memo');
-    expect((BranchNode as unknown as { $$typeof?: symbol }).$$typeof).toBe(memoSymbol);
-    expect((RootNode as unknown as { $$typeof?: symbol }).$$typeof).toBe(memoSymbol);
-    expect((CurvedEdge as unknown as { $$typeof?: symbol }).$$typeof).toBe(memoSymbol);
+    for (const comp of [
+      BranchNode,
+      RootNode,
+      ConnectorNode,
+      NodeContent,
+      CurvedEdge,
+      OrthogonalEdge,
+      StepEdge,
+      StraightEdge,
+      OrgChartEdge,
+      OrgChartHorizontalEdge,
+      AssociationEdge,
+      BlankedText,
+      PriorityBadge,
+      ProgressRing,
+      NodeLinkButton,
+      CompletedCheckbox,
+      NodeRefCard,
+      NodeRefList,
+      NodeSourcePills,
+    ]) {
+      expect((comp as unknown as { $$typeof?: symbol }).$$typeof).toBe(memoSymbol);
+    }
+    expect(emphasizedEdgeStyle(false)).toBe(emphasizedEdgeStyle(false));
+    expect(emphasizedEdgeStyle(true)).toBe(emphasizedEdgeStyle(true));
+  });
+
+  it('sets interactionWidth={0} on all 5 tree edge types while keeping AssociationEdge interactive', () => {
+    const baseEdgeProps = {
+      id: 'e1',
+      source: 'a',
+      target: 'b',
+      sourceX: 0,
+      sourceY: 0,
+      targetX: 100,
+      targetY: 40,
+      sourcePosition: 'right' as never,
+      targetPosition: 'left' as never,
+    };
+
+    for (const TreeEdgeComp of [
+      CurvedEdge,
+      OrthogonalEdge,
+      StepEdge,
+      StraightEdge,
+      OrgChartEdge,
+      OrgChartHorizontalEdge,
+    ]) {
+      const { unmount } = render(<TreeEdgeComp {...baseEdgeProps} />);
+      expect(screen.getByTestId('rf-base-edge')).toHaveAttribute('data-interaction-width', '0');
+      unmount();
+    }
+
+    const { unmount: unmountAssoc } = render(
+      <AssociationEdge
+        {...baseEdgeProps}
+        data={{ kind: 'association', associationId: 'assoc-w' }}
+      />,
+    );
+    expect(screen.getByTestId('rf-base-edge')).toHaveAttribute('data-interaction-width', '20');
+    unmountAssoc();
+  });
+
+  it('converges BranchNode store subscriptions to a single listener and applies zoom < 0.45 semantic LOD', () => {
+    const store = createMindMapStore();
+    const rootId = store.getState().document.root.id;
+    const nodeId = store.getState().addNode(rootId)!;
+    store.getState().updateNode(nodeId, {
+      text: 'Rich Node',
+      excerptQuote: 'Quoted content',
+    });
+
+    const subscribeSpy = vi.spyOn(store, 'subscribe');
+    const onBlanksPresented = vi.fn();
+    let ioCreated = 0;
+    const OriginalIO = globalThis.IntersectionObserver;
+    class CountingIO {
+      observe() {
+        ioCreated += 1;
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('IntersectionObserver', CountingIO);
+
+    try {
+      const props = makeBranchProps({
+        nodeId,
+        label: 'Rich Node',
+        hasChildren: true,
+        collapsed: false,
+        childCount: 3,
+        refs: [{ sourceId: 'pdf_1', name: 'Paper.pdf', type: 'pdf' }],
+        blankedRanges: [{ start: 0, end: 4 }],
+      });
+      store.setState({ reciteMode: false });
+
+      const { container, rerender } = render(
+        <MindMapStoreContext.Provider value={store}>
+          <MindMapThemeContext.Provider
+            value={{
+              styleId: 'default',
+              theme: defaultTheme,
+              isDark: false,
+              usesCanvasCssVars: true,
+              isLargeGraph: false,
+              isFarZoom: true,
+            }}
+          >
+            <BranchNode {...props} />
+          </MindMapThemeContext.Provider>
+        </MindMapStoreContext.Provider>,
+      );
+
+      // Single merged store subscription per mounted BranchNode (down from 12)
+      expect(subscribeSpy).toHaveBeenCalledTimes(1);
+      // Far LOD (< 0.45) suppresses hover + actions, uncollapsed dot, source pills, and ref cards
+      expect(container.querySelector('.mm-node-actions')).toBeNull();
+      expect(container.querySelector('.mm-collapse-wrap')).toBeNull();
+      expect(container.querySelector('[data-testid="mm-node-source-pills"]')).toBeNull();
+      expect(screen.queryByText('Paper.pdf')).toBeNull();
+
+      // Far LOD in reciteMode skips IntersectionObserver registration on BlankedText
+      act(() => {
+        store.setState({ reciteMode: true });
+      });
+      expect(ioCreated).toBe(0);
+      expect(onBlanksPresented).not.toHaveBeenCalled();
+
+      // Zooming back in (isFarZoom: false) restores rich elements and recite observer
+      act(() => {
+        store.setState({ reciteMode: false });
+      });
+      rerender(
+        <MindMapStoreContext.Provider value={store}>
+          <MindMapThemeContext.Provider
+            value={{
+              styleId: 'default',
+              theme: defaultTheme,
+              isDark: false,
+              usesCanvasCssVars: true,
+              isLargeGraph: false,
+              isFarZoom: false,
+            }}
+          >
+            <BranchNode {...props} />
+          </MindMapThemeContext.Provider>
+        </MindMapStoreContext.Provider>,
+      );
+      expect(container.querySelector('.mm-node-actions')).not.toBeNull();
+      expect(container.querySelector('.mm-collapse-wrap')).not.toBeNull();
+      expect(container.querySelector('[data-testid="mm-node-source-pills"]')).not.toBeNull();
+      expect(screen.getByText('Paper.pdf')).toBeInTheDocument();
+    } finally {
+      vi.stubGlobal('IntersectionObserver', OriginalIO);
+    }
   });
 
   it('isolates BranchNode re-renders via atomic per-nodeId selectors', () => {

@@ -5,9 +5,14 @@
  */
 
 export type {
-  // 视图类型
+  // 视图与渲染密度类型
   MindMapViewType,
-  
+  SubtreeStructureClass,
+  SpacingTier,
+  AssociationArrowMode,
+  BlankRange,
+  MindMapNodeRef,
+
   // 节点类型
   NodeId,
   NodeStyle,
@@ -23,19 +28,25 @@ export type {
   UpdateNodeParams,
   NodePath,
   NodeWithParent,
-  
-  // 文档类型
+
+  // 文档与关联线类型
   MindMapMeta,
   MindMapSheetMeta,
   DocumentMeta,
+  AssociationStyle,
+  MindMapAssociation,
   MindMapDocument,
   DocumentSettings,
   CreateDocumentParams,
-  
-  // 布局类型
+
+  // 布局与渲染配置类型
   LayoutDirection,
+  LayoutCategory,
+  EdgeType,
   LayoutType,
   LayoutConfig,
+  MindMapRenderConfig,
+  PresetConfig,
   LayoutNode,
   LayoutResult,
   SubtreeSize,

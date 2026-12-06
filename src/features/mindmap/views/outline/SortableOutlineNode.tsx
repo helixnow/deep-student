@@ -1,23 +1,27 @@
 /**
- * 大纲可排序行组件（从 OutlineView 拆出）。
+ * 大纲可排序行组件（Flyweight 单一活跃编辑器架构）。
  *
  * 性能契约：
- * - React.memo + 自定义比较器：flatNode 按字段比较（node 引用依赖 store 的
- *   结构共享），其余 props 要求父组件传稳定引用/原始值；
- * - store 只做细粒度订阅（isFocused / reciteMode / 本节点 revealedBlanks），
- *   actions 走 useOutlineStoreActions 的稳定引用，避免每行 ~25 个 selector。
- *
- * 交互契约（经典大纲编辑习惯）：
- * - 六点手柄专职拖拽；bullet 单击=选中聚焦，Mod+单击=聚焦缩放（zoom in）；
- * - Esc 第一次只退出编辑保留行焦点，再按 Esc 才清焦点；
- * - commit 保留用户首尾空格，仅纯空白视为空行；
- * - IME 组字期间所有结构性按键直接放行给输入法。
+ * - Single-Active-Editor：非活跃/非编辑行仅渲染与 <textarea> 排版属性 100% 像素对齐的
+ *   轻量 Flyweight 文本层（0px 激活高度跳变），完全跳过挂载 <TextareaAutosize> 与
+ *   浮动选区气泡 useTextSelectionBubble（避免非活跃行常驻监听与阴影测量节点）；
+ * - 点击精确落点：点击非聚焦行进入编辑时，经 caretPositionFromPoint / caretRangeFromPoint
+ *   换算精确 UTF-16 字符偏移并同步还原光标；
+ * - 键盘大师流：支持 Alt+Shift+↑/↓ 原子兄弟子树调序（保持焦点与选区偏移）及 Alt+0..5 层级折叠，
+ *   全链路严守中文 IME 组合态护栏（isComposing || keyCode === 229）。
  */
 
-import React, { useRef, useEffect, useCallback, useState, useMemo } from 'react';
+import React, {
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useState,
+  useMemo,
+  useContext,
+} from 'react';
 import { useTranslation } from 'react-i18next';
-import { useSortable } from '@dnd-kit/sortable';
-import { CSS } from '@dnd-kit/utilities';
+import { useDraggable, useDroppable } from '@dnd-kit/core';
 import { motion } from 'framer-motion';
 import TextareaAutosize from 'react-textarea-autosize';
 import { DotsSixVertical, MagnifyingGlassPlus, Plus } from '@phosphor-icons/react';
@@ -25,10 +29,12 @@ import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { motionSafe } from '@/styles/motion-springs';
 import { useMindMapStore, useMindMapStoreApi } from '../../store';
+import type { MindMapStoreApi } from '../../store/mindmapStore';
+import type { MindMapStoreState } from '../../store/mindmapStoreTypes';
+import type { BlankRange } from '../../types';
 import type { MindMapDescriptionPreview, MindMapKeymap } from '../../utils/mindmapPreferences';
 import { NodeRefList } from '../../components/shared/NodeRefCard';
 import { NodeSourcePills } from '../../components/shared/NodeSourcePills';
-import { selectNodeExcerptMeta } from '../../utils/nodeAnchors';
 import { BlankedText } from '../../components/shared/BlankedText';
 import { InlineLatex } from '../../components/shared/InlineLatex';
 import { containsLatex } from '../../utils/renderLatex';
@@ -36,15 +42,18 @@ import { findNodeById } from '../../utils/node/find';
 import { getAncestors } from '../../utils/node/traverse';
 import { shouldHideCompletedNode } from '../../utils/hideCompleted';
 import { openNodeRef } from '../../utils/openNodeRef';
+import { ensureOutlineFocusTargetVisible } from '../../utils/viewContinuity';
 import { useTextSelectionBubble } from '../../hooks/useTextSelectionBubble';
-import { useCoarsePointer } from '../../hooks/useCoarsePointer';
 import {
   createOutlineCaretController,
   getOutlineElementFont,
   measureOutlineTextWidth,
   shouldNavigateAcrossOutlineNode,
   isOutlineCompositionActive,
+  parseOutlineAltCollapseLevel,
+  resolveOutlineCaretOffsetFromPoint,
   countDescendants,
+  type OutlineSelectionRange,
 } from '../../utils/outlineCaret';
 import {
   htmlOutlineToMarkdown,
@@ -53,13 +62,17 @@ import {
 import {
   BASE_PADDING,
   LEVEL_INDENT,
+  OutlineRowEnvContext,
   SearchHighlightedText,
+  useOutlineCoarsePointer,
+  useOutlineNodeExcerpt,
+  useOutlineReciteMode,
   useOutlineStoreActions,
   type DropPosition,
   type FlatNode,
 } from './outlineShared';
 import { OutlineNodeMenu } from './OutlineNodeMenu';
-import { runOutlineStructureAction } from './outlineStructureActions';
+import { canOutdentOutlineNode, runOutlineStructureAction } from './outlineStructureActions';
 import {
   animateOutlineCollapse,
   animateOutlineRowsExit,
@@ -67,6 +80,173 @@ import {
 } from './collapseMotion';
 
 export type OutlineNavigateDirection = 'up' | 'down' | 'prevEnd' | 'nextStart';
+
+/**
+ * 与 <textarea className="node-input"> 100% 像素级对齐的换行盒模型属性，
+ * 确保 Flyweight 展示层切换到活跃 <textarea> 前后行高 0px 跳变。
+ */
+const FLYWEIGHT_TEXT_LAYOUT_STYLE = {
+  whiteSpace: 'pre-wrap',
+  wordBreak: 'break-word',
+  overflowWrap: 'break-word',
+} as const satisfies React.CSSProperties;
+
+function executeOutlineLevelFold(storeApi: MindMapStoreApi, level: number): void {
+  const state = storeApi.getState() as MindMapStoreState & {
+    collapseToLevel?: (targetLevel: number) => void;
+  };
+  if (level === 0) {
+    state.expandAll();
+    return;
+  }
+  if (typeof state.collapseToLevel === 'function') {
+    state.collapseToLevel(level);
+  } else {
+    state.collapseToDepth(level);
+  }
+  const focusedId = storeApi.getState().focusedNodeId;
+  if (focusedId) {
+    ensureOutlineFocusTargetVisible(storeApi, focusedId, {
+      expandCollapsedAncestors: false,
+    });
+  }
+}
+
+type OutlineAutosizeCompatibleStyle = Omit<
+  React.CSSProperties,
+  'height' | 'minHeight' | 'maxHeight'
+>;
+
+interface ActiveOutlineTitleEditorProps {
+  inputRef: React.RefObject<HTMLTextAreaElement | null>;
+  nodeId: string;
+  isRoot: boolean;
+  isFocused: boolean;
+  completed?: boolean;
+  isBold: boolean;
+  blankedRanges?: BlankRange[];
+  textStyle: OutlineAutosizeCompatibleStyle;
+  value: string;
+  placeholder: string;
+  takePendingSelection: (nodeId: string) => OutlineSelectionRange | null;
+  clearOutlineGoalColumn: () => void;
+  onChangeText: (next: string) => void;
+  onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
+  onCompositionStart: () => void;
+  onCompositionEnd: () => void;
+  onPaste: (e: React.ClipboardEvent<HTMLTextAreaElement>) => void;
+  onFocus: () => void;
+  onBlur: () => void;
+  onCommitLiveText: (text: string) => void;
+  onAddBlank: (range: BlankRange) => void;
+  onRemoveBlank: (rangeIndex: number) => void;
+  onToggleBold: () => void;
+}
+
+/**
+ * 单一活跃行标题编辑器：仅在当前正在编辑的那 1 行挂载，
+ * 非活跃行完全跳过挂载 useTextSelectionBubble 与 TextareaAutosize。
+ */
+const ActiveOutlineTitleEditor: React.FC<ActiveOutlineTitleEditorProps> = ({
+  inputRef,
+  nodeId,
+  isRoot,
+  isFocused,
+  completed,
+  isBold,
+  blankedRanges,
+  textStyle,
+  value,
+  placeholder,
+  takePendingSelection,
+  clearOutlineGoalColumn,
+  onChangeText,
+  onKeyDown,
+  onCompositionStart,
+  onCompositionEnd,
+  onPaste,
+  onFocus,
+  onBlur,
+  onCommitLiveText,
+  onAddBlank,
+  onRemoveBlank,
+  onToggleBold,
+}) => {
+  const { handleMouseUp, bubble } = useTextSelectionBubble({
+    blankedRanges,
+    isBold,
+    onCommitLiveText,
+    onAddBlank,
+    onRemoveBlank,
+    onToggleBold,
+  });
+
+  // 同步聚焦并恢复精确光标/选区偏移（消除首帧闪烁并保证点击字符落点瞬时就位）
+  useLayoutEffect(() => {
+    if (!isFocused) return;
+    const el = inputRef.current;
+    if (!el) return;
+    if (globalThis.document.activeElement !== el) {
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        el.focus();
+      }
+    }
+    const pending = takePendingSelection(nodeId);
+    if (pending !== null) {
+      const len = el.value.length;
+      const start = Math.max(0, Math.min(pending.start, len));
+      const end = Math.max(start, Math.min(pending.end, len));
+      el.setSelectionRange(start, end);
+    } else {
+      clearOutlineGoalColumn();
+    }
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    el.scrollIntoView?.({
+      block: 'nearest',
+      behavior: prefersReduced ? 'auto' : 'smooth',
+    });
+  }, [isFocused, nodeId, inputRef, takePendingSelection, clearOutlineGoalColumn]);
+
+  return (
+    <>
+      <TextareaAutosize
+        ref={inputRef}
+        data-mm-outline-input="true"
+        className={cn(
+          'node-input resize-none overflow-hidden block w-full',
+          isRoot && 'root',
+          'transition-colors duration-200',
+          completed && 'line-through text-muted-foreground',
+        )}
+        style={{
+          ...FLYWEIGHT_TEXT_LAYOUT_STYLE,
+          ...textStyle,
+        }}
+        minRows={1}
+        value={value}
+        onChange={(e) => {
+          clearOutlineGoalColumn();
+          onChangeText(e.target.value);
+        }}
+        placeholder={placeholder}
+        onKeyDown={onKeyDown}
+        onCompositionStart={onCompositionStart}
+        onCompositionEnd={onCompositionEnd}
+        onPaste={onPaste}
+        onFocus={onFocus}
+        onMouseDown={clearOutlineGoalColumn}
+        onMouseUp={handleMouseUp}
+        onTouchEnd={handleMouseUp}
+        onBlur={onBlur}
+      />
+      {bubble}
+    </>
+  );
+};
 
 export interface SortableOutlineNodeProps {
   flatNode: FlatNode;
@@ -82,7 +262,7 @@ export interface SortableOutlineNodeProps {
   /** ACR 4.0 A4：Agent update 内容更新高亮（背景一次渐隐 flash） */
   isUpdated?: boolean;
   isSelected: boolean;
-  /** 批量态（多选 ≥2 或触屏多选模式）：阻止行内编辑，键盘走批量 handler */
+  /** 批量态（多选 >=2 或触屏多选模式）：阻止行内编辑，键盘走批量 handler */
   isMultiSelectActive: boolean;
   /** 触屏多选模式：单击切换选中，不进入编辑、不显示行操作栏 */
   isSelectMode?: boolean;
@@ -143,15 +323,22 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   const { node, level, parentId, indexInParent } = flatNode;
 
   const storeApi = useMindMapStoreApi();
-  // E01 B1：caret / goal column 按 store 实例隔离，多份导图并存不串扰
+  const rowEnv = useContext(OutlineRowEnvContext);
+  const fallbackCaret = useMemo(
+    () => (rowEnv ? null : createOutlineCaretController(storeApi)),
+    [rowEnv, storeApi],
+  );
   const {
     requestOutlineCaret,
+    requestOutlineSelection,
     takeOutlineCaret,
+    takeOutlineSelection,
     setOutlineGoalColumn,
     getOutlineGoalColumn,
     setOutlineGoalVisual,
     clearOutlineGoalColumn,
-  } = useMemo(() => createOutlineCaretController(storeApi), [storeApi]);
+  } = rowEnv?.caret ?? fallbackCaret!;
+
   const {
     updateNode,
     addNode,
@@ -172,19 +359,19 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     addBlankRange,
     removeBlankRange,
     removeNodeRef,
+    removeNodeAnchor,
+    removeNodeExcerptSlot,
+    setNodeCardNote,
+    toggleNodeExpandedCard,
+    toggleNodeFlashcard,
     pasteMarkdownChildren,
   } = useOutlineStoreActions();
 
-  // 细粒度订阅：焦点变化只重渲染新旧两行，而非整个列表
-  const isFocused = useMindMapStore(state => state.focusedNodeId === node.id);
-  const reciteMode = useMindMapStore(state => state.reciteMode);
-  const revealedForNode = useMindMapStore(state => state.revealedBlanks[node.id]);
-  const excerpt = useMindMapStore(state => selectNodeExcerptMeta(state.document.root, node.id));
-  const removeNodeAnchor = useMindMapStore(state => state.removeNodeAnchor);
-  const removeNodeExcerptSlot = useMindMapStore(state => state.removeNodeExcerptSlot);
-  const setNodeCardNote = useMindMapStore(state => state.setNodeCardNote);
-  const toggleNodeExpandedCard = useMindMapStore(state => state.toggleNodeExpandedCard);
-  const toggleNodeFlashcard = useMindMapStore(state => state.toggleNodeFlashcard);
+  // 细粒度订阅：OutlineView 下每行仅保留 2 个 store 监听器
+  const isFocused = useMindMapStore((state) => state.focusedNodeId === node.id);
+  const revealedForNode = useMindMapStore((state) => state.revealedBlanks[node.id]);
+  const reciteMode = useOutlineReciteMode(storeApi, rowEnv);
+  const excerpt = useOutlineNodeExcerpt(storeApi, node.id, rowEnv);
 
   const toggleBold = useCallback(() => {
     updateNode(node.id, {
@@ -206,6 +393,8 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   const localTextRef = useRef(localText);
   localTextRef.current = localText;
   const skipNextBlurCommitRef = useRef(false);
+  /** 兄弟调序 DOM 移动期间锁住编辑态，防止浏览器在重排 DOM 时触发瞬态 blur 卸载编辑器 */
+  const preserveEditingAcrossMoveRef = useRef(false);
   /** IME 护栏：compositionend 后延一帧复位，挡住 Safari 尾随的确认 keydown */
   const composingRef = useRef(false);
 
@@ -218,104 +407,122 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     });
   }, []);
 
-  const { handleMouseUp: handleEditSelectionMouseUp, bubble: editSelectionBubble } =
-    useTextSelectionBubble({
-      blankedRanges: node.blankedRanges,
-      isBold: node.style?.fontWeight === 'bold',
-      onCommitLiveText: !reciteMode
-        ? (text) => {
-            localTextRef.current = text;
-            setLocalText(text);
-            if (text !== (node.text || '')) {
-              updateNode(node.id, { text }, { preserveBlankedRanges: true, skipHistory: true });
-            }
-          }
-        : undefined,
-      onAddBlank: !reciteMode ? (range) => addBlankRange(node.id, range) : undefined,
-      onRemoveBlank: !reciteMode ? (rangeIndex) => removeBlankRange(node.id, rangeIndex) : undefined,
-      onToggleBold: !reciteMode ? toggleBold : undefined,
-    });
+  const handleCommitLiveText = useCallback(
+    (text: string) => {
+      localTextRef.current = text;
+      setLocalText(text);
+      if (text !== (node.text || '')) {
+        updateNode(node.id, { text }, { preserveBlankedRanges: true, skipHistory: true });
+      }
+    },
+    [node.id, node.text, updateNode],
+  );
+  const handleAddBlank = useCallback(
+    (range: BlankRange) => addBlankRange(node.id, range),
+    [addBlankRange, node.id],
+  );
+  const handleRemoveBlank = useCallback(
+    (rangeIndex: number) => removeBlankRange(node.id, rangeIndex),
+    [node.id, removeBlankRange],
+  );
+  const handleOpenEditNote = useCallback(() => {
+    setIsEditingNote(true);
+  }, []);
 
-  const hasChildren = node.children && node.children.length > 0;
+  const hasChildren = Boolean(node.children && node.children.length > 0);
   const isCollapsed = node.collapsed;
   const showTextHighlight = isSearchMatch && !!searchQuery.trim() && !reciteMode;
   const multiSelectBlocksEdit = !!isMultiSelectActive;
 
+  const dndDisabled = isRoot || reciteMode;
   const {
     attributes,
     listeners,
-    setNodeRef,
+    setNodeRef: setDraggableNodeRef,
     setActivatorNodeRef,
-    transform,
-    transition,
     isDragging,
-  } = useSortable({
+  } = useDraggable({
     id: node.id,
-    disabled: isRoot || reciteMode,
+    disabled: dndDisabled,
   });
 
-  const style: React.CSSProperties = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-    opacity: isDragging ? 0.4 : 1,
-  };
+  const { setNodeRef: setDroppableNodeRef } = useDroppable({
+    id: node.id,
+    disabled: dndDisabled || isBeingDragged,
+  });
 
-  // 触屏没有 hover 手柄，保留 bullet 作为拖拽表面（长按激活）
-  // useCoarsePointer 订阅 change 事件：外接/断开鼠标、二合一设备旋转后实时更新
-  const isCoarsePointer = useCoarsePointer();
+  const measureRowRef = rowEnv?.measureRowRef;
+  const setRowNodeRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      setDroppableNodeRef(el);
+      setDraggableNodeRef(el);
+      measureRowRef?.(node.id, el);
+    },
+    [setDroppableNodeRef, setDraggableNodeRef, measureRowRef, node.id],
+  );
 
-  useEffect(() => {
-    if (isFocused && !isEditingNote && !reciteMode && !multiSelectBlocksEdit && !isEscaped) {
-      if (inputRef.current) {
-        inputRef.current.focus();
-        const caret = takeOutlineCaret(node.id);
-        if (caret !== null) {
-          const el = inputRef.current;
-          const pos = Math.max(0, Math.min(caret, el.value.length));
-          el.setSelectionRange(pos, pos);
-        } else {
-          // 非 ↑↓/←→ 导航进入（点击等）：重置 goal column
-          clearOutlineGoalColumn();
-        }
-        // ★ 空间锚定：确保焦点节点在可视区域内
-        const prefersReduced =
-          typeof window !== 'undefined' &&
-          !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-        inputRef.current.scrollIntoView({
-          block: 'nearest',
-          behavior: prefersReduced ? 'auto' : 'smooth',
-        });
-      } else if (!isEditing) {
-        // ★ 非编辑态渲染为静态 div（纯文本/LaTeX 均无 input 可聚焦）。
-        // 进入编辑态让 input 挂载，下一轮 effect 完成聚焦。
-        // 否则 ArrowUp/Down 导航到该节点时 DOM 焦点仍滞留在旧 input，
-        // 后续按键继续由旧节点处理，键盘导航在第二个节点处断裂。
-        //
-        // 仅当焦点空闲或在另一个大纲节点输入框（键盘导航中）时才接管，
-        // 避免抢走搜索框/备注框等其它输入控件的焦点。
-        const active = globalThis.document.activeElement as HTMLElement | null;
-        const isOtherInputFocused =
-          !!active &&
-          active !== globalThis.document.body &&
-          (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable) &&
-          active.dataset.mmOutlineInput !== 'true';
-        if (!isOtherInputFocused) {
-          setIsEditing(true);
-        }
+  const rowStyle: React.CSSProperties | undefined =
+    isDragging || isBeingDragged ? { opacity: 0.4 } : undefined;
+
+  const isCoarsePointer = useOutlineCoarsePointer(rowEnv);
+
+  // Flyweight 晋升：当焦点落入本行且无外部输入框占用时，同步切换为单一活跃编辑器
+  useLayoutEffect(() => {
+    if (
+      isFocused &&
+      !isEditing &&
+      !isEditingNote &&
+      !reciteMode &&
+      !multiSelectBlocksEdit &&
+      !isEscaped
+    ) {
+      const active = globalThis.document.activeElement as HTMLElement | null;
+      const isOtherInputFocused =
+        !!active &&
+        active !== globalThis.document.body &&
+        (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable) &&
+        active.dataset.mmOutlineInput !== 'true';
+      if (!isOtherInputFocused) {
+        setIsEditing(true);
       }
     }
-  }, [isFocused, isEditingNote, isEditing, reciteMode, multiSelectBlocksEdit, isEscaped, node.id, takeOutlineCaret, clearOutlineGoalColumn]);
+  }, [isFocused, isEditing, isEditingNote, reciteMode, multiSelectBlocksEdit, isEscaped]);
 
-  // 焦点离开本行时退出「Esc 保持焦点」态
+  const commitText = useCallback((nextText?: string) => {
+    const value = nextText ?? localTextRef.current ?? '';
+    const committed = value.trim() === '' ? '' : value;
+    if (committed !== (node.text || '')) {
+      updateNode(node.id, { text: committed });
+    }
+  }, [node.id, node.text, updateNode]);
+
+  const commitNote = useCallback((nextNote?: string) => {
+    const val = nextNote ?? localNote;
+    if (val !== (node.note || '')) {
+      updateNode(node.id, { note: val });
+    }
+  }, [localNote, node.id, node.note, updateNode]);
+
+  // 严格维持 Single-Active-Editor 不变量：焦点离开本行时立即卸载本行活跃编辑器回到 Flyweight
   useEffect(() => {
-    if (!isFocused && isEscaped) setIsEscaped(false);
-  }, [isFocused, isEscaped]);
+    if (!isFocused) {
+      if (isEscaped) setIsEscaped(false);
+      if (isEditing && !preserveEditingAcrossMoveRef.current) {
+        if (!skipNextBlurCommitRef.current) {
+          commitText();
+        }
+        skipNextBlurCommitRef.current = false;
+        setIsEditing(false);
+      }
+    }
+  }, [isFocused, isEscaped, isEditing, commitText]);
 
   // Esc 保持焦点态：Enter 恢复编辑、再 Esc 清焦点、↑↓ 继续行间导航
   useEffect(() => {
     if (!isEscaped || !isFocused || reciteMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
+      if (isOutlineCompositionActive(e)) return;
       if (globalThis.document.querySelector('[data-wb-apps-open="true"], [role="dialog"][aria-modal="true"]')) return;
       const target = e.target as HTMLElement | null;
       if (
@@ -349,7 +556,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   useEffect(() => {
     if (isEditingNote && noteRef.current) {
       noteRef.current.focus();
-      // Auto-resize height
       noteRef.current.style.height = 'auto';
       noteRef.current.style.height = noteRef.current.scrollHeight + 'px';
     }
@@ -367,23 +573,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     }
   }, [node.note, isEditingNote, localNote]);
 
-  const commitText = useCallback((nextText?: string) => {
-    // 用 ref：拆分后 blur 时闭包里的 localText 可能仍是拆分前全文
-    const value = nextText ?? localTextRef.current ?? '';
-    // 仅纯空白按空行处理；用户显式输入的首尾空格保留
-    const committed = value.trim() === '' ? '' : value;
-    if (committed !== (node.text || '')) {
-      updateNode(node.id, { text: committed });
-    }
-  }, [node.id, node.text, updateNode]);
-
-  const commitNote = useCallback((nextNote?: string) => {
-    const val = nextNote ?? localNote;
-    if (val !== (node.note || '')) {
-      updateNode(node.id, { note: val });
-    }
-  }, [localNote, node.id, node.note, updateNode]);
-
   // 多选时退出标题/备注编辑，避免与批量快捷键冲突
   useEffect(() => {
     if (multiSelectBlocksEdit && isEditing) {
@@ -397,7 +586,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   }, [multiSelectBlocksEdit, isEditing, isEditingNote, commitText, commitNote]);
 
   const handleRowMouseDown = useCallback((e: React.MouseEvent) => {
-    // 修饰键多选在行容器上处理；编辑态内普通点击不劫持文本选区
     if (e.shiftKey || e.metaKey || e.ctrlKey) {
       e.preventDefault();
     }
@@ -418,6 +606,30 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   }, [node.id, onRowSelect]);
 
   /**
+   * 点击 Flyweight 文本层进入编辑：通过几何坐标命中计算精确字符偏移，
+   * 同步挂载 <textarea> 并将光标落到用户点击的那一个字上。
+   */
+  const handleFlyweightTextClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.shiftKey || e.metaKey || e.ctrlKey) return;
+      e.stopPropagation();
+      const caretOffset = resolveOutlineCaretOffsetFromPoint(
+        e.currentTarget,
+        localTextRef.current,
+        e.clientX,
+        e.clientY,
+      );
+      requestOutlineCaret(node.id, caretOffset);
+      onRowSelect(node.id, e);
+      if (!isMultiSelectActive && !isSelectMode) {
+        setIsEscaped(false);
+        setIsEditing(true);
+      }
+    },
+    [isMultiSelectActive, isSelectMode, node.id, onRowSelect, requestOutlineCaret],
+  );
+
+  /**
    * 统一合并后的 caret 恢复：目标即本节点且输入框仍挂载时就地恢复；
    * 否则写入 pending caret 交给目标行的聚焦 effect 消费。
    */
@@ -427,7 +639,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       setFocusedNodeId(targetId);
       requestAnimationFrame(() => {
         const el = inputRef.current;
-        if (!el) return; // 输入框已卸载：pending 留给聚焦 effect
+        if (!el) return;
         const pos = Math.max(0, Math.min(offset, el.value.length));
         el.focus();
         el.setSelectionRange(pos, pos);
@@ -440,14 +652,82 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.defaultPrevented) return;
-    // IME 组字期间 Enter/Backspace/方向键等必须完全交给输入法。
+    // 中文 IME 组字期间严密放行（覆盖 isComposing 与 keyCode === 229）
     if (composingRef.current || isOutlineCompositionActive(e.nativeEvent)) return;
 
     const isMod = e.metaKey || e.ctrlKey;
-    // Cmd/Ctrl+K 留给全局命令面板，大纲输入态不消费、不改动任何节点
+    // Cmd/Ctrl+K 留给全局命令面板
     if (isMod && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === 'k' || e.code === 'KeyK')) {
       return;
     }
+
+    // Alt + Shift + ArrowUp / ArrowDown：调用 Store 原子移动当前兄弟子树，保持焦点与原选区偏移不丢失
+    if (
+      !isMod &&
+      e.altKey &&
+      e.shiftKey &&
+      (e.key === 'ArrowUp' || e.key === 'ArrowDown')
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      clearOutlineGoalColumn();
+      if (isRoot) return;
+
+      const target = e.currentTarget;
+      const selStart = target.selectionStart ?? localText.length;
+      const selEnd = target.selectionEnd ?? selStart;
+      const committedDraft = localText.trim() === '' ? '' : localText;
+      if (committedDraft !== (node.text || '')) {
+        commitText(localText);
+      }
+
+      const siblingOffset: -1 | 1 = e.key === 'ArrowUp' ? -1 : 1;
+      preserveEditingAcrossMoveRef.current = true;
+      requestOutlineSelection(node.id, selStart, selEnd);
+
+      const moved = storeApi.getState().moveNodeBySiblingOffset(node.id, siblingOffset);
+      if (moved) {
+        setFocusedNodeId(node.id);
+        setIsEditing(true);
+        const restoreSelection = () => {
+          const liveInput = inputRef.current;
+          if (!liveInput) return;
+          if (globalThis.document.activeElement !== liveInput) {
+            try {
+              liveInput.focus({ preventScroll: true });
+            } catch {
+              liveInput.focus();
+            }
+          }
+          const len = liveInput.value.length;
+          const clampedStart = Math.max(0, Math.min(selStart, len));
+          const clampedEnd = Math.max(clampedStart, Math.min(selEnd, len));
+          liveInput.setSelectionRange(clampedStart, clampedEnd);
+          takeOutlineSelection(node.id);
+        };
+        restoreSelection();
+        requestAnimationFrame(() => {
+          preserveEditingAcrossMoveRef.current = false;
+          restoreSelection();
+        });
+      } else {
+        preserveEditingAcrossMoveRef.current = false;
+        takeOutlineSelection(node.id);
+      }
+      return;
+    }
+
+    // Alt + 1..5 按层级深度整齐收起全树 / Alt + 0 全部展开
+    const altCollapseLevel = parseOutlineAltCollapseLevel(e.nativeEvent);
+    if (altCollapseLevel !== null) {
+      e.preventDefault();
+      e.stopPropagation();
+      clearOutlineGoalColumn();
+      commitText(localText);
+      executeOutlineLevelFold(storeApi, altCollapseLevel);
+      return;
+    }
+
     const undoKey = e.key.toLowerCase() === 'z';
     const redoKey = (undoKey && e.shiftKey) || e.key.toLowerCase() === 'y';
     if (isMod && (undoKey || redoKey)) {
@@ -455,8 +735,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       e.stopPropagation();
       clearOutlineGoalColumn();
       const caret = e.currentTarget.selectionStart ?? localText.length;
-      // A pending draft is a new document mutation. Commit it before history
-      // navigation so redo cannot silently replace uncommitted text.
       const committedDraft = localText.trim() === '' ? '' : localText;
       const hasUncommittedText = committedDraft !== (node.text || '');
       if (hasUncommittedText) {
@@ -464,8 +742,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       }
       skipNextBlurCommitRef.current = true;
       setIsEditing(false);
-      // U1 修复：commit 后仍继续执行对应方向的历史操作。
-      // redo 时若草稿提交清空了 future，canRedo() 自然为 false（标准编辑器语义）。
       const store = storeApi.getState();
       if (redoKey) {
         if (store.canRedo()) store.redo();
@@ -541,13 +817,11 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       const target = e.currentTarget;
       const start = target.selectionStart ?? localText.length;
       const end = target.selectionEnd ?? start;
-      // E01 B11：非空选区先删除选中文本，再在选区起点拆分（标准编辑器语义）
       const effectiveText =
         start === end ? localText : localText.slice(0, start) + localText.slice(end);
       const offset = start;
       const textLen = effectiveText.length;
 
-      // 末尾：新建下方同级
       if (offset >= textLen) {
         if (effectiveText !== localText) {
           localTextRef.current = effectiveText;
@@ -564,9 +838,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         return;
       }
 
-      // 行首（非根）：上方插入空同级，本行文本与子树原地不动（常见大纲编辑语义）。
-      // 旧实现走 splitNode 把全文移入下方新节点，子树却留在原节点——
-      // 表现为「子树挂在上方空行下」，层级被打断且光标行为不可预期。
       if (offset === 0 && !isRoot && parentId) {
         if (effectiveText !== localText) {
           localTextRef.current = effectiveText;
@@ -574,12 +845,10 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         }
         commitText(effectiveText);
         addNode(parentId, indexInParent);
-        // addNode 默认聚焦新节点；拉回本行，光标零跳动地停在行首
         setFocusedNodeId(node.id);
         return;
       }
 
-      // 行中 / 根行首：splitNode（传 effectiveText 避免未 commit 丢字）
       const leftText = effectiveText.slice(0, offset);
       localTextRef.current = leftText;
       setLocalText(leftText);
@@ -588,7 +857,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       const newId = splitNode(node.id, offset, effectiveText);
       if (!newId) return;
 
-      // 根行首：原节点变空并保持焦点（上方空行手感）；否则焦点到新节点开头
       if (offset === 0) {
         requestOutlineCaret(node.id, 0);
         setFocusedNodeId(node.id);
@@ -616,12 +884,17 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       return;
     }
 
-    // Outdent: Shift + Tab
+    // Outdent: Shift + Tab（遵守 viewRootId 专注边界）
     if (e.key === 'Tab' && e.shiftKey) {
       e.preventDefault();
       clearOutlineGoalColumn();
       commitText();
-      if (!isRoot) outdentNode(node.id);
+      if (!isRoot) {
+        const liveState = storeApi.getState();
+        if (canOutdentOutlineNode(liveState.document.root, node.id, liveState.viewRootId)) {
+          outdentNode(node.id);
+        }
+      }
       return;
     }
 
@@ -633,8 +906,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       if (!isRoot && localText === '') {
         e.preventDefault();
         clearOutlineGoalColumn();
-        // 光标连续性：Backspace 删空行回上一可见行行尾，Delete 落到下一行行首
-        //（而非旧行为的跳到父节点）。目标行在删除后依然存在（上/下方行不受影响）。
         const continuityTargetId =
           e.key === 'Backspace'
             ? prevVisibleNodeId
@@ -660,9 +931,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         clearOutlineGoalColumn();
         skipNextBlurCommitRef.current = true;
         setIsEditing(false);
-        // E01 B7：专注模式下以 viewRoot 为界解析「上一可见」，不并到范围外节点；
-        // C：传入可见列表的上一行（尊重 hideCompleted / 搜索过滤 / 折叠），
-        // 保证合并目标就是视觉上方那一行，而不是被隐藏的上一同级。
         const result = mergeWithPrevious(
           node.id,
           localText,
@@ -690,24 +958,26 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     if ((e.metaKey || e.ctrlKey) && e.key === 'ArrowUp') {
       e.preventDefault();
       clearOutlineGoalColumn();
-      runOutlineStructureAction(storeApi.getState(), 'moveUp', {
+      const state = storeApi.getState();
+      runOutlineStructureAction(state, 'moveUp', {
         nodeId: node.id,
         parentId,
         indexInParent,
+        viewRootId: state.viewRootId,
       });
       return;
     }
 
     // Move Down: Mod + ArrowDown
-    // E08 B1：moveNodes 会按「已移除的原位置」回调 index，同父下移需传 +2
-    //（+1 经调整后等于原位，表现为无效），与画布快捷键实现一致。
     if ((e.metaKey || e.ctrlKey) && e.key === 'ArrowDown') {
       e.preventDefault();
       clearOutlineGoalColumn();
-      runOutlineStructureAction(storeApi.getState(), 'moveDown', {
+      const state = storeApi.getState();
+      runOutlineStructureAction(state, 'moveDown', {
         nodeId: node.id,
         parentId,
         indexInParent,
+        viewRootId: state.viewRootId,
       });
       return;
     }
@@ -732,7 +1002,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         if (!viewRootId || viewRootId === doc.root.id) {
           collapseAll();
         } else {
-          // 单 history 步折叠专注子树；随后无痕展开专注根本身，保持范围可见
           collapseSubtree(viewRootId);
           const liveRoot = findNodeById(storeApi.getState().document.root, viewRootId);
           if (liveRoot?.collapsed) {
@@ -798,13 +1067,10 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     }
 
     // Navigate Up（保持 goal column；视觉列对 CJK 混排更准）
-    if (e.key === 'ArrowUp' && !(e.metaKey || e.ctrlKey)) {
+    if (e.key === 'ArrowUp' && !(e.metaKey || e.ctrlKey || e.altKey)) {
       const start = e.currentTarget.selectionStart ?? 0;
       if (!shouldNavigateAcrossOutlineNode(localText, start, 'up')) return;
       const target = e.currentTarget;
-      // The first logical line can still contain several visual lines due to
-      // textarea wrapping. Let the browser move first; cross nodes only when
-      // it reports no caret movement (the true visual boundary).
       requestAnimationFrame(() => {
         if (!target.isConnected || globalThis.document.activeElement !== target) return;
         if ((target.selectionStart ?? 0) !== start) return;
@@ -826,7 +1092,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     }
 
     // Navigate Down
-    if (e.key === 'ArrowDown' && !(e.metaKey || e.ctrlKey)) {
+    if (e.key === 'ArrowDown' && !(e.metaKey || e.ctrlKey || e.altKey)) {
       const start = e.currentTarget.selectionStart ?? 0;
       if (!shouldNavigateAcrossOutlineNode(localText, start, 'down')) return;
       const target = e.currentTarget;
@@ -853,8 +1119,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     if (e.key === 'Escape') {
       e.preventDefault();
       clearOutlineGoalColumn();
-      // 两段式 Esc：第一次仅退出编辑、保留行焦点；
-      // isEscaped 同时挡住聚焦 effect 的自动回编辑，再按 Esc 才清焦点。
       setLocalText(node.text || '');
       localTextRef.current = node.text || '';
       skipNextBlurCommitRef.current = true;
@@ -864,7 +1128,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       return;
     }
 
-    // 修饰键 ←→ / Home / End 等水平移动（无 mod 的 ←→ 已在上方 return）
     if (
       e.key === 'ArrowLeft' ||
       e.key === 'ArrowRight' ||
@@ -875,18 +1138,55 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       return;
     }
 
-    // 普通输入 / 其它按键：重置 goal column
     if (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete') {
       clearOutlineGoalColumn();
     }
-  }, [isRoot, parentId, indexInParent, node, hasChildren, localText, addNode, setFocusedNodeId, indentNode, outdentNode, deleteNode, commitText, toggleCollapse, collapseAll, expandAll, collapseSubtree, expandSubtree, onNavigate, onZoomIn, onZoomOut, multiSelectBlocksEdit, onBatchIndent, onBatchOutdent, onBatchDelete, nextVisibleNodeId, prevVisibleNodeId, splitNode, mergeWithPrevious, mergeNextIntoCurrent, restoreCaretAfterMerge, storeApi, keymap, updateNode, clearOutlineGoalColumn, requestOutlineCaret, takeOutlineCaret, getOutlineGoalColumn, setOutlineGoalColumn, setOutlineGoalVisual]);
+  }, [
+    isRoot,
+    parentId,
+    indexInParent,
+    node,
+    hasChildren,
+    localText,
+    addNode,
+    setFocusedNodeId,
+    indentNode,
+    outdentNode,
+    deleteNode,
+    commitText,
+    toggleCollapse,
+    collapseAll,
+    expandAll,
+    collapseSubtree,
+    expandSubtree,
+    onNavigate,
+    onZoomIn,
+    onZoomOut,
+    multiSelectBlocksEdit,
+    onBatchIndent,
+    onBatchOutdent,
+    onBatchDelete,
+    nextVisibleNodeId,
+    prevVisibleNodeId,
+    splitNode,
+    mergeWithPrevious,
+    mergeNextIntoCurrent,
+    restoreCaretAfterMerge,
+    storeApi,
+    keymap,
+    updateNode,
+    clearOutlineGoalColumn,
+    requestOutlineCaret,
+    requestOutlineSelection,
+    takeOutlineCaret,
+    takeOutlineSelection,
+    getOutlineGoalColumn,
+    setOutlineGoalColumn,
+    setOutlineGoalVisual,
+  ]);
 
   /**
-   * 粘贴语义（E01 C0.2）：
-   * - 结构化列表：光标处拆分当前行（选区被替换），森林以同级插到当前节点之后；
-   * - 无结构多行文本：首行并入光标处，其余行按「每行一同级节点」粘贴；
-   * - 单行普通文本：走 textarea 原生粘贴；
-   * - 「粘贴为子节点」保留在 ⋯ 菜单（内部剪贴板 pasteNodes）。
+   * 粘贴语义（E01 C0.2）
    */
   const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const plainText = e.clipboardData.getData('text/plain');
@@ -901,14 +1201,12 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     const left = localText.slice(0, start);
     const right = localText.slice(end);
 
-    // 无结构：多行按行拆同级；单行交给原生粘贴
     let forestMarkdown = structuredText;
     let currentTextOverride: string | null = null;
     if (!structuredText) {
       const lines = plainText.replace(/\r\n?/g, '\n').split('\n');
       const nonEmpty = lines.filter((l) => l.trim().length > 0);
       if (nonEmpty.length <= 1) return;
-      // 首行并入光标处，其余行成为同级森林（plain 行解析为扁平节点）
       currentTextOverride = left + nonEmpty[0];
       forestMarkdown = nonEmpty
         .slice(1)
@@ -922,10 +1220,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     skipNextBlurCommitRef.current = true;
     setIsEditing(false);
 
-    // 根节点无法有同级：store 对 root 自动回退为 child，此处直接透传
     if (right.length > 0) {
-      // 光标后仍有文本：先按标准语义在光标处拆分（选区被替换、右半成为下方
-      // 同级、子树随右半），再把森林插到当前节点与右半之间。
       const leftPart = currentTextOverride ?? left;
       const baseText = leftPart + right;
       localTextRef.current = leftPart;
@@ -944,7 +1239,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   }, [localText, node.id, pasteMarkdownChildren, splitNode, clearOutlineGoalColumn]);
 
   const handleNoteKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    // 备注区同样需要 IME 护栏，避免组字确认键误触发退出/删除
     if (composingRef.current || isOutlineCompositionActive(e.nativeEvent)) return;
 
     if (e.key === 'Escape') {
@@ -954,7 +1248,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       return;
     }
 
-    // Backspace on empty note -> Delete note
     if (e.key === 'Backspace' && localNote === '') {
       e.preventDefault();
       setIsEditingNote(false);
@@ -963,34 +1256,86 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       return;
     }
 
-    // Arrow Up at start of note -> Focus title
     if (e.key === 'ArrowUp' && noteRef.current?.selectionStart === 0) {
       e.preventDefault();
       inputRef.current?.focus();
     }
   };
 
+  const handleEditorChangeText = useCallback((next: string) => {
+    localTextRef.current = next;
+    setLocalText(next);
+  }, []);
+
+  const handleEditorFocus = useCallback(() => {
+    setIsEditing(true);
+  }, []);
+
+  const handleEditorBlur = useCallback(() => {
+    if (preserveEditingAcrossMoveRef.current) {
+      return;
+    }
+    setIsEditing(false);
+    if (skipNextBlurCommitRef.current) {
+      skipNextBlurCommitRef.current = false;
+      return;
+    }
+    commitText();
+  }, [commitText]);
+
   const indentLevel = isRoot ? 0 : level;
   const paddingLeft = BASE_PADDING + indentLevel * LEVEL_INDENT;
   const isTaskNode = Boolean(node.style?.showCheckbox) || node.completed !== undefined;
   const collapsedDescendantCount =
     !isRoot && hasChildren && isCollapsed ? countDescendants(node) : 0;
+  const hasBlankRanges = Boolean(node.blankedRanges && node.blankedRanges.length > 0);
+  const placeholderText = isRoot ? t('placeholder.root') : t('placeholder.node');
+  const hasTrailingNewline = localText.endsWith('\n');
 
-  // 不显式标注为 React.CSSProperties：用 satisfies 保留推断出的具体属性类型，
-  // 使其同时兼容普通元素 style 与 react-textarea-autosize 的 Style
-  //（后者 Omit 了 maxHeight/minHeight 且要求 height 为 number）。
-  const textStyle = {
-    color: node.style?.textColor,
-    fontWeight: node.style?.fontWeight === 'bold' ? 'bold' : 'normal',
-    fontStyle: node.style?.fontStyle === 'italic' ? 'italic' : undefined,
-    textDecoration: node.style?.textDecoration && node.style.textDecoration !== 'none' ? node.style.textDecoration : undefined,
-    fontSize: node.style?.headingLevel === 'h1' ? '22px' : node.style?.headingLevel === 'h2' ? '18px' : node.style?.headingLevel === 'h3' ? '16px' : undefined,
-  } satisfies React.CSSProperties;
+  const textStyle = useMemo<OutlineAutosizeCompatibleStyle>(
+    () => ({
+      color: node.style?.textColor,
+      fontWeight: node.style?.fontWeight === 'bold' ? 'bold' : 'normal',
+      fontStyle: node.style?.fontStyle === 'italic' ? 'italic' : undefined,
+      textDecoration:
+        node.style?.textDecoration && node.style.textDecoration !== 'none'
+          ? node.style.textDecoration
+          : undefined,
+      fontSize:
+        node.style?.headingLevel === 'h1'
+          ? '22px'
+          : node.style?.headingLevel === 'h2'
+            ? '18px'
+            : node.style?.headingLevel === 'h3'
+              ? '16px'
+              : undefined,
+    }),
+    [
+      node.style?.textColor,
+      node.style?.fontWeight,
+      node.style?.fontStyle,
+      node.style?.textDecoration,
+      node.style?.headingLevel,
+    ],
+  );
+
+  const flyweightStyle = useMemo<React.CSSProperties>(
+    () => ({
+      ...FLYWEIGHT_TEXT_LAYOUT_STYLE,
+      ...textStyle,
+    }),
+    [textStyle],
+  );
+
+  const textHighlightBg =
+    node.style?.bgColor && node.style.bgColor !== 'transparent'
+      ? node.style.bgColor
+      : undefined;
 
   return (
     <div
-      ref={setNodeRef}
-      style={style}
+      ref={setRowNodeRef}
+      style={rowStyle}
       data-node-id={node.id}
       data-outline-node-id={node.id}
       className={cn(
@@ -1000,7 +1345,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         isSearchMatch && "search-match",
         isCurrentSearchMatch && "search-match-current",
         isRoot && "root",
-        isDragging && "is-dragging",
+        (isDragging || isBeingDragged) && "is-dragging",
         isEntering && "entering",
         isExiting && "agent-exiting",
         isUpdated && "agent-updated"
@@ -1008,7 +1353,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       onMouseDown={handleRowMouseDown}
       onClick={handleRowClick}
     >
-      {/* 缩进参考线 - 常驻弱显示，悬停加深；焦点节点子树的那条参考线高亮成焦点路径 */}
+      {/* 缩进参考线 */}
       {!isRoot && indentLevel > 0 && Array.from({ length: indentLevel }).map((_, i) => {
         return (
           <div
@@ -1055,7 +1400,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         className="node-left-controls"
         style={{ paddingLeft: `${paddingLeft}px` }}
       >
-        {/* 独立拖拽手柄（hover 淡入）：与 zoom/选中彻底解耦 */}
         {!isRoot && !reciteMode && (
           <div className="w-[18px] h-[18px] -ml-[36px] flex items-center justify-center">
             <button
@@ -1079,7 +1423,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
             (isRoot || reciteMode) && "-ml-[18px]"
           )}
         >
-          {/* 展开/折叠三角：单击切换；⌥ 整个子树；⌘ 全图折叠到此层级 */}
           {!isRoot && hasChildren && (
             <button
               type="button"
@@ -1093,14 +1436,12 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
               onClick={(e) => {
                 e.stopPropagation();
                 const rowEl = (e.currentTarget as HTMLElement).closest<HTMLElement>('[data-node-id]');
-                // ⌘/Ctrl+点击：整图折叠到本行所在层级
                 if (e.metaKey || e.ctrlKey) {
                   const state = storeApi.getState();
                   const depth = getAncestors(state.document.root, node.id).length;
                   state.collapseToDepth(depth);
                   return;
                 }
-                // ⌥+点击：折叠/展开整个子树
                 if (e.altKey) {
                   if (isCollapsed) {
                     expandSubtree(node.id);
@@ -1124,7 +1465,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
           )}
         </div>
 
-        {/* 节点 Bullet / 任务 checkbox：单击=选中聚焦，Mod+单击=聚焦缩放 */}
+        {/* 节点 Bullet / 任务 checkbox */}
         {!isRoot && (
           <div
             className="node-bullet-container"
@@ -1150,7 +1491,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
             {isTaskNode ? (
               <motion.span
                 className="inline-flex items-center justify-center"
-                // 勾选一次「弹一下」：多关键帧只能走 tween，spring 不支持
                 animate={node.completed ? { scale: [1, 1.3, 1] } : { scale: 1 }}
                 transition={motionSafe({ type: 'tween', duration: 0.25, ease: [0.22, 1, 0.36, 1] })}
               >
@@ -1173,8 +1513,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
                     if (reciteMode) return;
                     const checked = e.target.checked;
                     const state = storeApi.getState();
-                    // hideCompleted 下勾选即隐藏：先播行退场过渡再提交，
-                    // 避免整枝瞬间消失（搜索过滤模式优先级更高时不预测）
                     const searchFilterActive =
                       state.searchFilterMode && !!state.searchQuery.trim();
                     const willHide =
@@ -1233,13 +1571,13 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         <span className="flex-shrink-0 text-base leading-none pt-[5px]">{node.style.icon}</span>
       )}
 
-      {/* 内容区域 */}
+      {/* 内容区域：仅当前正在编辑的行挂载 ActiveOutlineTitleEditor，其余走 Flyweight 零开销展示 */}
       <div
         className="flex-1 flex flex-col min-w-0 pr-2 pl-1.5 justify-center"
         onClick={(e) => {
           if (e.shiftKey || e.metaKey || e.ctrlKey) return;
-          // 触屏多选模式：冒泡到行容器切换选中，不进入编辑
-          if (isSelectMode) return;
+          if (isSelectMode || isMultiSelectActive || reciteMode) return;
+          requestOutlineCaret(node.id, localTextRef.current.length);
           setIsEscaped(false);
           setIsEditing(true);
           setFocusedNodeId(node.id);
@@ -1247,137 +1585,109 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       >
         {reciteMode ? (
           <BlankedText
-            text={node.text || (isRoot ? t('placeholder.root') : t('placeholder.node'))}
+            text={node.text || placeholderText}
             blankedRanges={node.blankedRanges || []}
             revealedIndices={revealedForNode}
             reciteMode={reciteMode}
             onRevealBlank={(rangeIndex) => revealBlank(node.id, rangeIndex)}
             onBlanksPresented={(rangeIndices) => markBlanksPresented(node.id, rangeIndices)}
-            onAddBlank={(range) => addBlankRange(node.id, range)}
-            onRemoveBlank={(rangeIndex) => removeBlankRange(node.id, rangeIndex)}
+            onAddBlank={handleAddBlank}
+            onRemoveBlank={handleRemoveBlank}
             className={cn(
-              "node-input cursor-default select-text",
+              "node-input block w-full cursor-default select-text",
               isRoot && "root",
               "transition-colors duration-200",
-            node.completed && "line-through text-muted-foreground"
+              node.completed && "line-through text-muted-foreground"
             )}
-            style={textStyle}
+            style={flyweightStyle}
           />
         ) : isEditing ? (
-        <>
-        <TextareaAutosize
-          ref={inputRef}
-          data-mm-outline-input="true"
-          className={cn(
-            "node-input resize-none overflow-hidden block w-full",
-            isRoot && "root",
-            "transition-colors duration-200",
-            node.completed && "line-through text-muted-foreground"
-          )}
-          style={textStyle}
-          minRows={1}
-          value={localText}
-          onChange={(e) => {
-            clearOutlineGoalColumn();
-            setLocalText(e.target.value);
-          }}
-          placeholder={isRoot ? t('placeholder.root') : t('placeholder.node')}
-          onKeyDown={handleKeyDown}
-          onCompositionStart={handleCompositionStart}
-          onCompositionEnd={handleCompositionEnd}
-          onPaste={handlePaste}
-          onFocus={() => setIsEditing(true)}
-          onMouseDown={() => {
-            // 鼠标改光标后不应继续沿用旧 goal column
-            clearOutlineGoalColumn();
-          }}
-          onMouseUp={handleEditSelectionMouseUp}
-          onTouchEnd={handleEditSelectionMouseUp}
-          onBlur={() => {
-            setIsEditing(false);
-            if (skipNextBlurCommitRef.current) {
-              skipNextBlurCommitRef.current = false;
-              return;
-            }
-            commitText();
-          }}
-        />
-        {editSelectionBubble}
-        </>
+          <ActiveOutlineTitleEditor
+            inputRef={inputRef}
+            nodeId={node.id}
+            isRoot={isRoot}
+            isFocused={isFocused}
+            completed={node.completed}
+            isBold={node.style?.fontWeight === 'bold'}
+            blankedRanges={node.blankedRanges}
+            textStyle={textStyle}
+            value={localText}
+            placeholder={placeholderText}
+            takePendingSelection={takeOutlineSelection}
+            clearOutlineGoalColumn={clearOutlineGoalColumn}
+            onChangeText={handleEditorChangeText}
+            onKeyDown={handleKeyDown}
+            onCompositionStart={handleCompositionStart}
+            onCompositionEnd={handleCompositionEnd}
+            onPaste={handlePaste}
+            onFocus={handleEditorFocus}
+            onBlur={handleEditorBlur}
+            onCommitLiveText={handleCommitLiveText}
+            onAddBlank={handleAddBlank}
+            onRemoveBlank={handleRemoveBlank}
+            onToggleBold={toggleBold}
+          />
         ) : !containsLatex(localText || '') && !showTextHighlight ? (
           <div
+            data-outline-flyweight="true"
             className={cn(
-              "node-input cursor-text",
+              "node-input block w-full cursor-text",
               isRoot && "root",
               "transition-colors duration-200",
-            node.completed && "line-through text-muted-foreground"
+              node.completed && "line-through text-muted-foreground"
             )}
-            style={textStyle}
-            onClick={(e) => {
-              if (e.shiftKey || e.metaKey || e.ctrlKey) return;
-              e.stopPropagation();
-              onRowSelect(node.id, e);
-              if (!isMultiSelectActive) {
-                setIsEscaped(false);
-                setIsEditing(true);
-                requestAnimationFrame(() => inputRef.current?.focus());
-              }
-            }}
+            style={flyweightStyle}
+            onClick={handleFlyweightTextClick}
           >
-            <BlankedText
-              text={localText || (isRoot ? t('placeholder.root') : t('placeholder.node'))}
-              blankedRanges={node.blankedRanges || []}
-              revealedIndices={revealedForNode}
-              reciteMode={false}
-              allowSelectionActions
-              isBold={node.style?.fontWeight === 'bold'}
-              onAddBlank={(range) => addBlankRange(node.id, range)}
-              onRemoveBlank={(rangeIndex) => removeBlankRange(node.id, rangeIndex)}
-              onToggleBold={toggleBold}
-              className="select-text"
-              style={{
-                backgroundColor:
-                  node.style?.bgColor && node.style.bgColor !== 'transparent'
-                    ? node.style.bgColor
-                    : undefined,
-              }}
-            />
+            {hasBlankRanges ? (
+              <BlankedText
+                text={localText || placeholderText}
+                blankedRanges={node.blankedRanges || []}
+                revealedIndices={revealedForNode}
+                reciteMode={false}
+                allowSelectionActions={false}
+                isBold={node.style?.fontWeight === 'bold'}
+                className="select-text"
+                style={{ backgroundColor: textHighlightBg }}
+              />
+            ) : localText ? (
+              <>
+                <span
+                  className="outline-text-highlight select-text"
+                  style={{ backgroundColor: textHighlightBg }}
+                >
+                  {localText}
+                </span>
+                {hasTrailingNewline && <br aria-hidden="true" data-trailing-newline="true" />}
+              </>
+            ) : (
+              <span className="text-[var(--mm-text-muted)] opacity-60 select-none">
+                {placeholderText}
+              </span>
+            )}
           </div>
         ) : (
           <div
+            data-outline-flyweight="true"
             className={cn(
-              "node-input cursor-text",
+              "node-input block w-full cursor-text",
               isRoot && "root",
               "transition-colors duration-200",
-            node.completed && "line-through text-muted-foreground"
+              node.completed && "line-through text-muted-foreground"
             )}
-            style={textStyle}
-            onClick={(e) => {
-              if (e.shiftKey || e.metaKey || e.ctrlKey) return;
-              e.stopPropagation();
-              onRowSelect(node.id, e);
-              if (!isMultiSelectActive) {
-                setIsEscaped(false);
-                setIsEditing(true);
-                requestAnimationFrame(() => inputRef.current?.focus());
-              }
-            }}
+            style={flyweightStyle}
+            onClick={handleFlyweightTextClick}
           >
             <span
               className="outline-text-highlight"
-              style={{
-                backgroundColor:
-                  node.style?.bgColor && node.style.bgColor !== 'transparent'
-                    ? node.style.bgColor
-                    : undefined,
-              }}
+              style={{ backgroundColor: textHighlightBg }}
             >
               {containsLatex(localText) ? (
-                <InlineLatex text={localText || (isRoot ? t('placeholder.root') : t('placeholder.node'))} />
+                <InlineLatex text={localText || placeholderText} />
               ) : localText ? (
                 <SearchHighlightedText text={localText} query={searchQuery} enabled={showTextHighlight} />
               ) : (
-                <span className="text-[var(--mm-text-muted)] opacity-60">{isRoot ? t('placeholder.root') : t('placeholder.node')}</span>
+                <span className="text-[var(--mm-text-muted)] opacity-60 select-none">{placeholderText}</span>
               )}
             </span>
           </div>
@@ -1388,7 +1698,10 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
               "node-note px-[6px] pb-1 text-[13px] text-[var(--mm-text-secondary)] whitespace-pre-wrap cursor-text",
               descriptionPreview === 'first-line' && 'node-note-first-line',
             )}
-            onClick={() => !reciteMode && !isSelectMode && setIsEditingNote(true)}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (!reciteMode && !isSelectMode) setIsEditingNote(true);
+            }}
             title={descriptionPreview === 'first-line' ? node.note : undefined}
           >
             {containsLatex(node.note) || !showTextHighlight ? (
@@ -1461,47 +1774,45 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         )}
       </div>
 
-      {/* 悬停操作栏 - hidden in recite mode / touch select mode */}
+      {/* 悬停操作栏 */}
       {!reciteMode && !isSelectMode && (
-      <div className="node-actions">
-        {!isRoot && (
-          <>
-            <DsButton variant="ghost"
-              className="action-btn"
-              onClick={(e) => {
-                e.stopPropagation();
-                const newNodeId = addNode(node.id, 0);
-                setFocusedNodeId(newNodeId);
-              }}
-              title={t('actions.addChild')}
-            >
-              <Plus className="w-4 h-4" />
-            </DsButton>
-            <DsButton variant="ghost"
-              className="action-btn"
-              onClick={(e) => {
-                e.stopPropagation();
-                onZoomIn(node.id);
-              }}
-              title={t('outline.enterFocusMode')}
-            >
-              <MagnifyingGlassPlus size={16} />
-            </DsButton>
-            <OutlineNodeMenu
-              node={node}
-              isRoot={isRoot}
-              parentId={parentId}
-              indexInParent={indexInParent}
-              keymap={keymap}
-              onEditNote={() => setIsEditingNote(true)}
-              onOpenResourcePicker={onOpenResourcePicker}
-              onEnterSelectMode={
-                onEnterSelectMode ? () => onEnterSelectMode(node.id) : undefined
-              }
-            />
-          </>
-        )}
-      </div>
+        <div className="node-actions">
+          {!isRoot && (
+            <>
+              <DsButton variant="ghost"
+                className="action-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const newNodeId = addNode(node.id, 0);
+                  setFocusedNodeId(newNodeId);
+                }}
+                title={t('actions.addChild')}
+              >
+                <Plus className="w-4 h-4" />
+              </DsButton>
+              <DsButton variant="ghost"
+                className="action-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onZoomIn(node.id);
+                }}
+                title={t('outline.enterFocusMode')}
+              >
+                <MagnifyingGlassPlus size={16} />
+              </DsButton>
+              <OutlineNodeMenu
+                node={node}
+                isRoot={isRoot}
+                parentId={parentId}
+                indexInParent={indexInParent}
+                keymap={keymap}
+                onEditNote={handleOpenEditNote}
+                onOpenResourcePicker={onOpenResourcePicker}
+                onEnterSelectModeForNode={onEnterSelectMode}
+              />
+            </>
+          )}
+        </div>
       )}
 
       {/* 下方拖拽指示器 */}
@@ -1540,11 +1851,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   );
 };
 
-/**
- * flatNode 每次 flatten 都是新包装对象，按字段比较；
- * node 引用依赖 store immer 的结构共享，未变更子树保持同一引用。
- * dropPosition 仅在拖拽悬停到本行时才有意义，其余情况忽略其抖动。
- */
 function areRowPropsEqual(
   prev: Readonly<SortableOutlineNodeProps>,
   next: Readonly<SortableOutlineNodeProps>,

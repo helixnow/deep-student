@@ -61,4 +61,21 @@ describe('mind map chrome has no duplicated entries or restated text', () => {
     expect(formatSource).not.toContain('chatV2:selectionToolbar.addAsContext');
     expect(outlineMenuSource).not.toContain('chatV2:selectionToolbar.addAsContext');
   });
+
+  it('aligns CanvasZoomIndicator, CanvasContextMenu, StylePanel, and StructureSelector with unified Tooltip, ScrollArea, and @/utils/cn', () => {
+    const zoomSource = read('src/features/mindmap/components/mindmap/CanvasZoomIndicator.tsx');
+    const contextMenuSource = read('src/features/mindmap/components/mindmap/CanvasContextMenu.tsx');
+    const styleSource = read('src/features/mindmap/components/toolbar/StylePanel.tsx');
+    const structureSource = read('src/features/mindmap/components/mindmap/StructureSelector.tsx');
+
+    expect(zoomSource).not.toContain('CommonTooltip');
+    expect(zoomSource).toContain('@/components/ui/shad/Tooltip');
+
+    expect(contextMenuSource).not.toContain('CustomScrollArea');
+    expect(styleSource).not.toContain('CustomScrollArea');
+    expect(structureSource).not.toContain('CustomScrollArea');
+
+    expect(styleSource).not.toContain('@/lib/utils');
+    expect(structureSource).not.toContain('@/lib/utils');
+  });
 });

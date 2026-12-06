@@ -1,6 +1,5 @@
-import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { useTranslation } from 'react-i18next';
 import { X } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { BlankedText } from '../../shared/BlankedText';
@@ -26,6 +25,10 @@ import {
 import type { NodeDecorations } from '../../../utils/nodeDecorations';
 import type { NodeExcerptMeta } from '../../../utils/nodeAnchors';
 import { NodeSourcePills } from '../../shared/NodeSourcePills';
+import { useMindMapStoreApi } from '../../../store';
+import { useMindMapFarZoom, useMindMapTranslate } from '../../../hooks/useMindMapTheme';
+import { findNodeById, findParentNode } from '../../../utils/node/find';
+import { openNodeRef } from '../../../utils/openNodeRef';
 import '../../../styles/node-edge-enhancements.css';
 
 export interface NodeContentProps {
@@ -45,6 +48,10 @@ export interface NodeContentProps {
   revealedIndices?: Record<number, boolean>;
   reciteMode?: boolean;
   isBold?: boolean;
+  /** 只读预览模式（如 MindMapEmbed）：禁用 Store 写操作与选区挖空入口 */
+  readonly?: boolean;
+  /** 远景缩放（zoom < 0.45）语义降级门控 */
+  isFarZoom?: boolean;
   /** 装饰角标（priority / progress / href），由节点壳层从 store 读取后传入 */
   decorations?: NodeDecorations | null;
   /** 摘录出处与原文（anchors / excerptQuote），由节点壳层从 store 索引读取后传入 */
@@ -89,6 +96,11 @@ export interface NodeContentProps {
   className?: string;
 }
 
+const TITLE_TEXT_STATIC_STYLE: React.CSSProperties = Object.freeze({
+  userSelect: 'none',
+  WebkitUserSelect: 'none',
+});
+
 interface NodeTitleEditorProps {
   nodeId?: string;
   text: string;
@@ -126,7 +138,7 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
   onRemoveBlank,
   onToggleBold,
 }) => {
-  const { t } = useTranslation('mindmap');
+  const t = useMindMapTranslate();
   const [editValue, setEditValue] = useState(text);
   const editValueRef = useRef(editValue);
   editValueRef.current = editValue;
@@ -187,8 +199,6 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
   const handleSave = useCallback(() => {
     if (titleCanceledRef.current) return;
     const live = inputRef.current ? inputRef.current.value : editValueRef.current;
-    // 新建后从未输入内容的空节点：失焦时交由壳层处理（通常删除空节点），
-    // 壳层自带 editingNodeId 守卫，连续建点（Enter 后旧 textarea blur）不受影响
     if (live.trim() === '' && text.trim() === '' && onEmptyCommit) {
       onEmptyCommit();
       return;
@@ -198,12 +208,10 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
   }, [commitText, text, onEmptyCommit, onEndEdit]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
-    // IME 组字中 Enter/Tab/Escape 属于输入法确认键，不得触发提交/建点
     if (titleIme.isComposingKeyEvent(e)) return;
 
     if (e.key === 'Enter') {
       if (e.shiftKey) {
-        // 画布约定：Shift+Enter = 编辑备注（不得插入正文换行，否则备注写进标题）
         if (onCommitAndEditNote) {
           e.preventDefault();
           e.stopPropagation();
@@ -231,8 +239,6 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
       return;
     }
     if (e.key === 'Escape') {
-      // Escape 单一路径：此处恢复 draft 并结束编辑，随后阻断冒泡，
-      // 防止全局监听（useMindMapKeyboard）二次清 editingNodeId / 抢跑
       e.preventDefault();
       e.stopPropagation();
       titleCanceledRef.current = true;
@@ -247,7 +253,6 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
     }
   }, [titleIme, commitText, editValue, text, onEmptyCommit, onEndEdit, onCommitAndCreateSibling, onCommitAndCreateChild, onCommitAndEditNote]);
 
-  // 镜像文本驱动宽高：textarea 绝对定位覆盖，彻底绕开原生 <textarea cols=20> 固定固有宽度
   const mirrorText = editValue
     ? (editValue.endsWith('\n') ? `${editValue}\u200b` : editValue)
     : (text || unnamedLabel || '\u200b');
@@ -307,7 +312,7 @@ const NodeNoteEditor: React.FC<NodeNoteEditorProps> = ({
   onNoteChange,
   onEndEditNote,
 }) => {
-  const { t } = useTranslation('mindmap');
+  const t = useMindMapTranslate();
   const [editNoteValue, setEditNoteValue] = useState(note || '');
   const noteRef = useRef<HTMLTextAreaElement>(null);
   const noteCanceledRef = useRef(false);
@@ -381,13 +386,13 @@ const NodeNoteEditor: React.FC<NodeNoteEditorProps> = ({
       onClick={(e) => e.stopPropagation()}
       placeholder={t('contextMenu.addNote')}
       className={cn(
-        "text-xs px-1 mt-0.5 leading-tight resize-none",
-        "nopan nodrag",
-        "bg-[var(--mm-bg-elevated)] shadow-[var(--mm-shadow-sm)] rounded-sm",
-        "border-none outline-none ring-0 focus:ring-0",
-        "text-[var(--mm-text)] placeholder:text-[var(--mm-text-muted)]",
-        "min-w-[80px] min-h-[1.5em] w-full",
-        isRoot ? "text-center" : "text-left",
+        'text-xs px-1 mt-0.5 leading-tight resize-none',
+        'nopan nodrag',
+        'bg-[var(--mm-bg-elevated)] shadow-[var(--mm-shadow-sm)] rounded-sm',
+        'border-none outline-none ring-0 focus:ring-0',
+        'text-[var(--mm-text)] placeholder:text-[var(--mm-text-muted)]',
+        'min-w-[80px] min-h-[1.5em] w-full',
+        isRoot ? 'text-center' : 'text-left',
       )}
       rows={1}
     />
@@ -398,8 +403,7 @@ const NodeImageLightbox: React.FC<{ image: MindMapImage; onClose: () => void }> 
   image,
   onClose,
 }) => {
-  const { t } = useTranslation('mindmap');
-
+  const t = useMindMapTranslate();
   useEffect(() => {
     const handleLightboxKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -414,11 +418,13 @@ const NodeImageLightbox: React.FC<{ image: MindMapImage; onClose: () => void }> 
 
   if (typeof document === 'undefined') return null;
 
+  const fallbackAlt = image.name || t('node.imageAlt', { defaultValue: '节点图片' });
+
   return createPortal(
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={image.name || t('node.imageAlt', { defaultValue: '节点图片' })}
+      aria-label={fallbackAlt}
       data-testid="mm-image-lightbox"
       className="mindmap-container fixed inset-0 z-modal flex flex-col items-center justify-center bg-[hsl(var(--shadow-base)/0.72)] p-6"
       style={{ background: 'hsl(var(--shadow-base) / 0.72)' }}
@@ -444,7 +450,7 @@ const NodeImageLightbox: React.FC<{ image: MindMapImage; onClose: () => void }> 
       >
         <img
           src={image.src}
-          alt={image.name || t('node.imageAlt', { defaultValue: '节点图片' })}
+          alt={fallbackAlt}
           draggable={false}
           className="max-w-[90vw] max-h-[82vh] object-contain rounded-lg shadow-[0_12px_36px_hsl(var(--shadow-base)/0.38)]"
         />
@@ -474,6 +480,8 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
   revealedIndices,
   reciteMode = false,
   isBold = false,
+  readonly = false,
+  isFarZoom: isFarZoomProp,
   decorations,
   excerpt,
   isSelected = false,
@@ -503,7 +511,253 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
   onClickRef,
   className,
 }) => {
-  const { t } = useTranslation('mindmap');
+  const t = useMindMapTranslate();
+  const storeApi = useMindMapStoreApi();
+  const isFarZoom = useMindMapFarZoom(isFarZoomProp);
+  const effectiveFarLod = isFarZoom && !isEditing && !isEditingNote;
+
+  const refsRef = useRef(refs);
+  refsRef.current = refs;
+  const isCompletedRef = useRef(isCompleted);
+  isCompletedRef.current = isCompleted;
+
+  const canStoreMutate = Boolean(nodeId && !readonly);
+
+  const defaultStartEdit = useCallback(() => {
+    if (!nodeId || readonly) return;
+    const state = storeApi.getState();
+    if (state.editingNodeId === nodeId) return;
+    state.setSelection([nodeId]);
+    state.setFocusedNodeId(nodeId);
+    state.setEditingNodeId(nodeId);
+  }, [nodeId, readonly, storeApi]);
+
+  const defaultEndEdit = useCallback(() => {
+    if (!nodeId) return;
+    const state = storeApi.getState();
+    if (state.editingNodeId === nodeId) {
+      state.setEditingNodeId(null);
+    }
+  }, [nodeId, storeApi]);
+
+  const defaultEmptyCommit = useCallback(() => {
+    if (!nodeId || readonly || isRoot) return;
+    const state = storeApi.getState();
+    if (state.editingNodeId !== nodeId) return;
+    state.setEditingNodeId(null);
+    const node = findNodeById(state.document.root, nodeId);
+    if (node && (node.children?.length ?? 0) === 0 && node.text.trim() === '') {
+      state.deleteNode(nodeId);
+    }
+  }, [isRoot, nodeId, readonly, storeApi]);
+
+  const defaultTextChange = useCallback(
+    (nextText: string) => {
+      if (!nodeId || readonly) return;
+      storeApi.getState().updateNode(nodeId, { text: nextText });
+    },
+    [nodeId, readonly, storeApi],
+  );
+
+  const defaultCommitLiveText = useCallback(
+    (nextText: string) => {
+      if (!nodeId || readonly) return;
+      storeApi
+        .getState()
+        .updateNode(nodeId, { text: nextText }, { preserveBlankedRanges: true, skipHistory: true });
+    },
+    [nodeId, readonly, storeApi],
+  );
+
+  const defaultCommitAndCreateSibling = useCallback(() => {
+    if (!nodeId || readonly) return;
+    const state = storeApi.getState();
+    const root = state.document.root;
+    if (isRoot || root.id === nodeId) {
+      const newId = isRoot ? state.addNode(nodeId) : state.addNode(nodeId, 0);
+      if (newId) {
+        state.setFocusedNodeId(newId);
+        state.setEditingNodeId(newId);
+      }
+      return;
+    }
+    const parent = findParentNode(root, nodeId);
+    if (!parent) return;
+    const idx = parent.children.findIndex((c) => c.id === nodeId);
+    const newId = state.addNode(parent.id, idx + 1);
+    if (newId) {
+      state.setFocusedNodeId(newId);
+      state.setEditingNodeId(newId);
+    }
+  }, [isRoot, nodeId, readonly, storeApi]);
+
+  const defaultCommitAndCreateChild = useCallback(() => {
+    if (!nodeId || readonly) return;
+    const state = storeApi.getState();
+    const newId = state.addNode(nodeId);
+    if (newId) {
+      state.setFocusedNodeId(newId);
+      state.setEditingNodeId(newId);
+    }
+  }, [nodeId, readonly, storeApi]);
+
+  const defaultCommitAndEditNote = useCallback(() => {
+    if (!nodeId || readonly) return;
+    const state = storeApi.getState();
+    state.setEditingNodeId(null);
+    state.setEditingNoteNodeId(nodeId);
+  }, [nodeId, readonly, storeApi]);
+
+  const defaultNoteChange = useCallback(
+    (nextNote: string | undefined) => {
+      if (!nodeId || readonly) return;
+      storeApi.getState().updateNode(nodeId, { note: nextNote });
+    },
+    [nodeId, readonly, storeApi],
+  );
+
+  const defaultEndEditNote = useCallback(() => {
+    if (readonly) return;
+    storeApi.getState().setEditingNoteNodeId(null);
+  }, [readonly, storeApi]);
+
+  const defaultToggleCompleted = useCallback(() => {
+    if (!nodeId || readonly) return;
+    const state = storeApi.getState();
+    const current = findNodeById(state.document.root, nodeId)?.completed ?? isCompletedRef.current;
+    state.updateNode(nodeId, { completed: !current });
+  }, [nodeId, readonly, storeApi]);
+
+  const defaultRevealBlank = useCallback(
+    (rangeIndex: number) => {
+      if (!nodeId) return;
+      storeApi.getState().revealBlank(nodeId, rangeIndex);
+    },
+    [nodeId, storeApi],
+  );
+
+  const defaultBlanksPresented = useCallback(
+    (rangeIndices: number[]) => {
+      if (!nodeId || readonly) return;
+      storeApi.getState().markBlanksPresented(nodeId, rangeIndices);
+    },
+    [nodeId, readonly, storeApi],
+  );
+
+  const defaultAddBlank = useCallback(
+    (range: BlankRange) => {
+      if (!nodeId || readonly) return;
+      storeApi.getState().addBlankRange(nodeId, range);
+    },
+    [nodeId, readonly, storeApi],
+  );
+
+  const defaultRemoveBlank = useCallback(
+    (rangeIndex: number) => {
+      if (!nodeId || readonly) return;
+      storeApi.getState().removeBlankRange(nodeId, rangeIndex);
+    },
+    [nodeId, readonly, storeApi],
+  );
+
+  const defaultToggleBold = useCallback(() => {
+    if (!nodeId || readonly) return;
+    const state = storeApi.getState();
+    const curStyle = findNodeById(state.document.root, nodeId)?.style;
+    state.updateNode(nodeId, {
+      style: {
+        ...curStyle,
+        fontWeight: curStyle?.fontWeight === 'bold' ? undefined : 'bold',
+      },
+    });
+  }, [nodeId, readonly, storeApi]);
+
+  const defaultRemoveAnchor = useCallback(
+    (anchorUri: string) => {
+      if (!nodeId || readonly) return;
+      storeApi.getState().removeNodeAnchor(nodeId, anchorUri);
+    },
+    [nodeId, readonly, storeApi],
+  );
+
+  const defaultRemoveExcerptSlot = useCallback(
+    (slotId: string) => {
+      if (!nodeId || readonly) return;
+      storeApi.getState().removeNodeExcerptSlot(nodeId, slotId);
+    },
+    [nodeId, readonly, storeApi],
+  );
+
+  const defaultCardNoteChange = useCallback(
+    (cardNote: string | undefined) => {
+      if (!nodeId || readonly) return;
+      storeApi.getState().setNodeCardNote(nodeId, cardNote);
+    },
+    [nodeId, readonly, storeApi],
+  );
+
+  const defaultToggleExpandedCard = useCallback(() => {
+    if (!nodeId || readonly) return;
+    storeApi.getState().toggleNodeExpandedCard(nodeId);
+  }, [nodeId, readonly, storeApi]);
+
+  const defaultToggleFlashcard = useCallback(() => {
+    if (!nodeId || readonly) return;
+    storeApi.getState().toggleNodeFlashcard(nodeId);
+  }, [nodeId, readonly, storeApi]);
+
+  const defaultRemoveRef = useCallback(
+    (sourceId: string) => {
+      if (!nodeId || readonly) return;
+      storeApi.getState().removeNodeRef(nodeId, sourceId);
+    },
+    [nodeId, readonly, storeApi],
+  );
+
+  const defaultClickRef = useCallback(
+    (sourceId: string) => {
+      if (readonly) return;
+      const ref = refsRef.current?.find((r) => r.sourceId === sourceId);
+      void openNodeRef(sourceId, { type: ref?.type, name: ref?.name });
+    },
+    [readonly],
+  );
+
+  const resolvedStartEdit = onStartEdit ?? (!reciteMode && canStoreMutate ? defaultStartEdit : undefined);
+  const resolvedEndEdit = onEndEdit ?? (nodeId ? defaultEndEdit : undefined);
+  const resolvedEmptyCommit =
+    onEmptyCommit ?? (!isRoot && canStoreMutate ? defaultEmptyCommit : undefined);
+  const resolvedTextChange = onTextChange ?? (canStoreMutate ? defaultTextChange : undefined);
+  const resolvedCommitLiveText =
+    onCommitLiveText ?? (canStoreMutate ? defaultCommitLiveText : undefined);
+  const resolvedCommitSibling =
+    onCommitAndCreateSibling ?? (!reciteMode && canStoreMutate ? defaultCommitAndCreateSibling : undefined);
+  const resolvedCommitChild =
+    onCommitAndCreateChild ?? (!reciteMode && canStoreMutate ? defaultCommitAndCreateChild : undefined);
+  const resolvedCommitEditNote =
+    onCommitAndEditNote ?? (!reciteMode && canStoreMutate ? defaultCommitAndEditNote : undefined);
+  const resolvedNoteChange = onNoteChange ?? (canStoreMutate ? defaultNoteChange : undefined);
+  const resolvedEndEditNote = onEndEditNote ?? (canStoreMutate ? defaultEndEditNote : undefined);
+  const resolvedToggleCompleted =
+    onToggleCompleted ?? (canStoreMutate ? defaultToggleCompleted : undefined);
+  const resolvedRevealBlank = onRevealBlank ?? (nodeId ? defaultRevealBlank : undefined);
+  const resolvedBlanksPresented =
+    onBlanksPresented ?? (canStoreMutate ? defaultBlanksPresented : undefined);
+  const resolvedAddBlank = onAddBlank ?? (canStoreMutate ? defaultAddBlank : undefined);
+  const resolvedRemoveBlank = onRemoveBlank ?? (canStoreMutate ? defaultRemoveBlank : undefined);
+  const resolvedToggleBold = onToggleBold ?? (canStoreMutate ? defaultToggleBold : undefined);
+  const resolvedRemoveAnchor = onRemoveAnchor ?? (canStoreMutate ? defaultRemoveAnchor : undefined);
+  const resolvedRemoveExcerptSlot =
+    onRemoveExcerptSlot ?? (canStoreMutate ? defaultRemoveExcerptSlot : undefined);
+  const resolvedCardNoteChange =
+    onCardNoteChange ?? (canStoreMutate ? defaultCardNoteChange : undefined);
+  const resolvedToggleExpandedCard =
+    onToggleExpandedCard ?? (canStoreMutate ? defaultToggleExpandedCard : undefined);
+  const resolvedToggleFlashcard =
+    onToggleFlashcard ?? (canStoreMutate ? defaultToggleFlashcard : undefined);
+  const resolvedRemoveRef = onRemoveRef ?? (canStoreMutate ? defaultRemoveRef : undefined);
+  const resolvedClickRef = onClickRef ?? (!readonly && nodeId ? defaultClickRef : undefined);
+
   const [previewImage, setPreviewImage] = useState<MindMapImage | null>(null);
   const [blankResetNonce, setBlankResetNonce] = useState(0);
   const dismissBlankPopupRef = useRef<() => void>(() => {});
@@ -517,9 +771,7 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
   };
 
   useEffect(() => {
-    if (!reciteMode) {
-      releaseActiveSelectionBubble(dismissBlankPopupRef.current);
-    }
+    if (!reciteMode) return;
     return () => {
       releaseActiveSelectionBubble(dismissBlankPopupRef.current);
     };
@@ -536,30 +788,29 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
         window.getSelection?.()?.removeAllRanges();
       }
       dismissActiveSelectionBubble();
-      onRevealBlank?.(rangeIndex);
+      resolvedRevealBlank?.(rangeIndex);
     },
-    [onRevealBlank],
+    [resolvedRevealBlank],
   );
 
-  const handleDoubleClick = useCallback((e: React.MouseEvent) => {
-    if (isEditing || reciteMode) return;
-    e.stopPropagation();
-    onStartEdit?.();
-  }, [isEditing, onStartEdit, reciteMode]);
+  const handleDoubleClick = useCallback(
+    (e: React.MouseEvent) => {
+      if (isEditing || reciteMode) return;
+      e.stopPropagation();
+      resolvedStartEdit?.();
+    },
+    [isEditing, resolvedStartEdit, reciteMode],
+  );
 
   const handleClosePreview = useCallback(() => setPreviewImage(null), []);
 
   const unnamedLabel = !text || isEditing ? t('node.unnamed') : '';
   const displayText = text || unnamedLabel;
-  const hasLatex = containsLatex(text);
+  const hasLatex = useMemo(() => containsLatex(text), [text]);
+  const noteHasLatex = useMemo(() => (note ? containsLatex(note) : false), [note]);
   const hasBlanks = (blankedRanges?.length ?? 0) > 0;
   const usePlainText = !reciteMode && !hasBlanks && !hasLatex;
-  const displayWithBlanks = reciteMode || !!onAddBlank;
-  // LaTeX 与挖空共存降级策略：
-  // - 已有挖空区间（含背诵模式）：走 BlankedText（遮罩 / 挖空管理正确性优先），公式显示为原文（降级）
-  // - 仅 LaTeX 无挖空：走 InlineLatex 渲染公式——背诵模式下这类节点没有可遮的内容，
-  //   此前也走 BlankedText，一进背诵整张图的公式都变回 $…$ 源码
-  //   （编辑态选区气泡仍可新增挖空）
+  const displayWithBlanks = reciteMode || !!resolvedAddBlank;
   const useBlankedDisplay = !usePlainText && displayWithBlanks && (hasBlanks || !hasLatex);
   const titleTextClassName = cn(
     'mm-node-text inline-block whitespace-pre-wrap break-words px-1 min-h-[1.2em] rounded-sm',
@@ -569,66 +820,69 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
 
   const noteClassName = !isEditingNote && note
     ? cn(
-        "text-xs [color:color-mix(in_srgb,currentColor_68%,transparent)] px-1 mt-0.5 whitespace-pre-wrap leading-tight",
-        getMindMapPreferences().descriptionPreview === 'first-line' && "mm-note-first-line",
-        isRoot ? "text-center" : "text-left",
-        isCompleted && "line-through opacity-70",
+        'text-xs [color:color-mix(in_srgb,currentColor_68%,transparent)] px-1 mt-0.5 whitespace-pre-wrap leading-tight',
+        getMindMapPreferences().descriptionPreview === 'first-line' && 'mm-note-first-line',
+        isRoot ? 'text-center' : 'text-left',
+        isCompleted && 'line-through opacity-70',
       )
     : undefined;
 
   return (
     <div
       className={cn(
-        "relative flex w-full min-w-0 max-w-[600px] flex-col",
-        className
+        'relative flex w-full min-w-0 max-w-[600px] flex-col',
+        className,
       )}
       onDoubleClick={handleDoubleClick}
     >
       {images && images.length > 0 && (
         <div className="flex flex-wrap gap-1 mb-1 justify-start" data-testid="mm-node-images">
-          {images.map((image, index) => (
-            <button
-              key={index}
-              type="button"
-              className="nodrag nopan inline-flex rounded overflow-hidden cursor-zoom-in border border-[var(--mm-border)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[hsl(var(--ring))]"
-              aria-label={t('node.previewImage', {
-                name: image.name || t('node.imageAlt', { defaultValue: '节点图片' }),
-                defaultValue: '预览图片',
-              })}
-              onPointerDown={(e) => e.stopPropagation()}
-              onMouseDown={(e) => e.stopPropagation()}
-              onDoubleClick={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                setPreviewImage(image);
-              }}
-            >
-              <img
-                src={image.src}
-                alt={image.name || t('node.imageAlt', { defaultValue: '节点图片' })}
-                title={image.name}
-                loading="lazy"
-                draggable={false}
-                className="block object-contain select-none"
-                style={{
-                  // 保留导入宽高比例信息但限制缩略尺寸，超限时按 max 约束等比缩放
-                  maxWidth: 160,
-                  maxHeight: 90,
-                  ...(image.width && image.height
-                    ? { aspectRatio: `${image.width} / ${image.height}` }
-                    : {}),
+          {images.map((image, index) => {
+            const fallbackAlt =
+              image.name || t('node.imageAlt', { defaultValue: '节点图片' });
+            return (
+              <button
+                key={image.src ? `${image.src}-${index}` : index}
+                type="button"
+                className="nodrag nopan inline-flex rounded overflow-hidden cursor-zoom-in border border-[var(--mm-border)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[hsl(var(--ring))]"
+                aria-label={t('node.previewImage', {
+                  name: fallbackAlt,
+                  defaultValue: '预览图片',
+                })}
+                onPointerDown={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setPreviewImage(image);
                 }}
-              />
-            </button>
-          ))}
+              >
+                <img
+                  src={image.src}
+                  alt={fallbackAlt}
+                  title={image.name}
+                  loading="lazy"
+                  draggable={false}
+                  className="block object-contain select-none"
+                  style={{
+                    maxWidth: 160,
+                    maxHeight: 90,
+                    ...(image.width && image.height
+                      ? { aspectRatio: `${image.width} / ${image.height}` }
+                      : {}),
+                  }}
+                />
+              </button>
+            );
+          })}
         </div>
       )}
       <div className="relative flex items-center gap-1">
         {showCheckbox && !isEditing && (
           <CompletedCheckbox
             completed={isCompleted}
-            disabled={reciteMode || !onToggleCompleted}
-            onToggle={onToggleCompleted}
+            disabled={reciteMode || !resolvedToggleCompleted}
+            onToggle={resolvedToggleCompleted}
           />
         )}
         {decorations?.priority != null && !isEditing && (
@@ -650,21 +904,21 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
               reciteMode={reciteMode}
               isBold={isBold}
               blankedRanges={blankedRanges}
-              onEmptyCommit={onEmptyCommit}
-              onTextChange={onTextChange}
-              onCommitLiveText={onCommitLiveText}
-              onEndEdit={onEndEdit}
-              onCommitAndCreateSibling={onCommitAndCreateSibling}
-              onCommitAndCreateChild={onCommitAndCreateChild}
-              onCommitAndEditNote={onCommitAndEditNote}
-              onAddBlank={onAddBlank}
-              onRemoveBlank={onRemoveBlank}
-              onToggleBold={onToggleBold}
+              onEmptyCommit={resolvedEmptyCommit}
+              onTextChange={resolvedTextChange}
+              onCommitLiveText={resolvedCommitLiveText}
+              onEndEdit={resolvedEndEdit}
+              onCommitAndCreateSibling={resolvedCommitSibling}
+              onCommitAndCreateChild={resolvedCommitChild}
+              onCommitAndEditNote={resolvedCommitEditNote}
+              onAddBlank={resolvedAddBlank}
+              onRemoveBlank={resolvedRemoveBlank}
+              onToggleBold={resolvedToggleBold}
             />
           ) : usePlainText ? (
             <span
               className={titleTextClassName}
-              style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
+              style={TITLE_TEXT_STATIC_STYLE}
             >
               {displayText}
             </span>
@@ -672,16 +926,17 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
             <BlankedText
               key={blankResetNonce}
               text={displayText}
-              blankedRanges={blankedRanges || []}
+              blankedRanges={blankedRanges}
               revealedIndices={revealedIndices}
               reciteMode={reciteMode}
               allowSelectionActions={false}
               isBold={isBold}
-              onRevealBlank={onRevealBlank ? handleRevealBlank : undefined}
-              onBlanksPresented={onBlanksPresented}
-              onAddBlank={text.length > 0 ? onAddBlank : undefined}
-              onRemoveBlank={onRemoveBlank}
-              onToggleBold={onToggleBold}
+              isFarZoom={isFarZoom}
+              onRevealBlank={resolvedRevealBlank ? handleRevealBlank : undefined}
+              onBlanksPresented={resolvedBlanksPresented}
+              onAddBlank={text.length > 0 ? resolvedAddBlank : undefined}
+              onRemoveBlank={resolvedRemoveBlank}
+              onToggleBold={resolvedToggleBold}
               className={titleTextClassName}
             />
           ) : (
@@ -691,25 +946,25 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
             />
           )}
         </div>
-      {decorations?.href && !isEditing && <NodeLinkButton href={decorations.href} />}
+        {decorations?.href && !isEditing && <NodeLinkButton href={decorations.href} />}
       </div>
 
       {isEditingNote ? (
         <NodeNoteEditor
           note={note}
           isRoot={isRoot}
-          onNoteChange={onNoteChange}
-          onEndEditNote={onEndEditNote}
+          onNoteChange={resolvedNoteChange}
+          onEndEditNote={resolvedEndEditNote}
         />
       ) : note ? (
-        containsLatex(note) ? (
+        noteHasLatex ? (
           <InlineLatex text={note} className={noteClassName} />
         ) : (
           <span className={noteClassName}>{note}</span>
         )
       ) : null}
 
-      {excerpt && !isEditing && (
+      {!effectiveFarLod && excerpt && !isEditing && (
         <NodeSourcePills
           anchors={excerpt.anchors}
           excerptQuote={excerpt.excerptQuote}
@@ -717,23 +972,23 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
           cardNote={excerpt.cardNote}
           isExpandedCard={excerpt.isExpandedCard}
           isFlashcard={excerpt.isFlashcard}
-          readonly={reciteMode || !onRemoveAnchor}
+          readonly={reciteMode || readonly || !resolvedRemoveAnchor}
           selected={isSelected}
-          onRemoveAnchor={onRemoveAnchor}
-          onRemoveExcerptSlot={onRemoveExcerptSlot}
-          onCardNoteChange={onCardNoteChange}
-          onToggleExpandedCard={onToggleExpandedCard}
-          onToggleFlashcard={onToggleFlashcard}
+          onRemoveAnchor={resolvedRemoveAnchor}
+          onRemoveExcerptSlot={resolvedRemoveExcerptSlot}
+          onCardNoteChange={resolvedCardNoteChange}
+          onToggleExpandedCard={resolvedToggleExpandedCard}
+          onToggleFlashcard={resolvedToggleFlashcard}
           className={isRoot ? 'items-center' : 'items-start'}
         />
       )}
 
-      {refs && refs.length > 0 && (
+      {!effectiveFarLod && refs && refs.length > 0 && (
         <NodeRefList
           refs={refs}
-          onRemove={onRemoveRef}
-          onClick={onClickRef}
-          readonly={reciteMode}
+          onRemove={resolvedRemoveRef}
+          onClick={resolvedClickRef}
+          readonly={reciteMode || readonly}
         />
       )}
 

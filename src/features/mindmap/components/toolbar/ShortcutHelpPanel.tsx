@@ -16,7 +16,7 @@ import type { TFunction } from 'i18next';
 import { ArrowLeft, Keyboard, X } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { getShortcutGroups, detectShortcutPlatform } from '../../constants/shortcuts';
 import { useCanvasDragMode } from '../../hooks/useCanvasDragMode';
 import type { MindMapKeymap } from '../../utils/mindmapPreferences';
@@ -153,11 +153,36 @@ export const ShortcutHelpPanel: React.FC<ShortcutHelpPanelProps> = ({
       console.error('[ShortcutHelpPanel] getShortcutGroups failed:', error);
     }
 
-    // 画布手势提示（依赖运行时拖拽模式，不属于 W07 静态键表）
+    const isMac = platform === 'mac';
+    const existingLabels = new Set(
+      groups.flatMap((group) => group.items.map((item) => item.label)),
+    );
+
+    const wave2Shortcuts: NormalizedShortcutItem[] = [
+      {
+        keys: isMac ? ['⌥1–5', '⌥0'] : ['Alt+1–5', 'Alt+0'],
+        label: t('mindmap:shortcuts.collapseLevel1To5'),
+      },
+      {
+        keys: isMac ? ['⌥⇧↑', '⌥⇧↓'] : ['Alt+Shift+↑', 'Alt+Shift+↓'],
+        label: t('mindmap:shortcuts.moveSibling'),
+      },
+      ...(view === 'mindmap'
+        ? [
+            {
+              keys: isMac ? ['⇧F'] : ['Shift+F'],
+              label: t('mindmap:shortcuts.spotlightMode'),
+            },
+          ]
+        : []),
+    ].filter((item) => !existingLabels.has(item.label));
+
+    // 画布手势与高阶快捷键提示（依赖运行时拖拽模式及 SOTA 快捷键组）
     const gestureGroup: NormalizedShortcutGroup = {
       id: 'canvas-gestures',
       title: t('mindmap:shortcuts.groupCanvas'),
       items: [
+        ...wave2Shortcuts,
         {
           keys: [
             canvasDragMode === 'pan'
@@ -181,6 +206,15 @@ export const ShortcutHelpPanel: React.FC<ShortcutHelpPanelProps> = ({
       ],
     };
 
+    const outlineExtraGroup: NormalizedShortcutGroup | null =
+      view === 'outline' && wave2Shortcuts.length > 0
+        ? {
+            id: 'outline-sota-shortcuts',
+            title: t('mindmap:shortcuts.groupCanvas'),
+            items: wave2Shortcuts,
+          }
+        : null;
+
     // 背诵模式快捷键组：W07 表未覆盖时补齐（导航/揭示/退出）
     const reciteTitle = t('mindmap:shortcuts.groupRecite');
     const hasReciteGroup = groups.some(
@@ -199,6 +233,7 @@ export const ShortcutHelpPanel: React.FC<ShortcutHelpPanelProps> = ({
     return [
       ...groups,
       ...(view === 'mindmap' ? [gestureGroup] : []),
+      ...(outlineExtraGroup ? [outlineExtraGroup] : []),
       ...(hasReciteGroup ? [] : [reciteGroup]),
     ];
   }, [view, keymap, canvasDragMode, t]);
@@ -276,7 +311,7 @@ export const ShortcutHelpPanel: React.FC<ShortcutHelpPanelProps> = ({
         )}
       </div>
 
-      <CustomScrollArea
+      <ScrollArea
         className={cn(
           'flex-1 min-h-0',
           mobile && 'max-h-none',
@@ -285,10 +320,9 @@ export const ShortcutHelpPanel: React.FC<ShortcutHelpPanelProps> = ({
           'px-4 py-3',
           mobile && 'mm-mobile-subview-scroll max-h-none',
         )}
-        fullHeight={false}
       >
         {gridContent}
-      </CustomScrollArea>
+      </ScrollArea>
     </div>
   );
 };

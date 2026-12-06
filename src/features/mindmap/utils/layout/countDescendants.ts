@@ -24,6 +24,7 @@ interface SubtreeStats {
 // count, cached by node and level budget so a count near the limit cannot poison a later one.
 const subtreeStatsCache = new WeakMap<MindMapNode, SubtreeStats>();
 const truncatedCountCache = new WeakMap<MindMapNode, Map<number, number>>();
+const nonTreeCountCache = new WeakMap<MindMapNode, Map<number, number>>();
 
 /**
  * 整棵子树的后代数与高度，迭代计算（不受深度上限约束，也不会栈溢出），子孙的结果一并缓存。
@@ -59,13 +60,24 @@ function subtreeStats(root: MindMapNode): SubtreeStats | undefined {
   return subtreeStatsCache.get(root);
 }
 
-/** 相对层数不超过 `levels` 的后代数，按定义递归（只用于不是树的结构）。 */
+/** 相对层数不超过 `levels` 的后代数，带 (node, levels) 记忆化（防御 DAG/环路指数级重复展开）。 */
 function countWithin(node: MindMapNode, levels: number): number {
-  if (levels <= 0 || !node.children) return 0;
+  if (levels <= 0) return 0;
+  const children = node.children;
+  if (!children || children.length === 0) return 0;
+  let byLevel = nonTreeCountCache.get(node);
+  if (byLevel) {
+    const cached = byLevel.get(levels);
+    if (cached !== undefined) return cached;
+  } else {
+    byLevel = new Map();
+    nonTreeCountCache.set(node, byLevel);
+  }
   let sum = 0;
-  for (const child of node.children) {
+  for (const child of children) {
     sum += 1 + countWithin(child, levels - 1);
   }
+  byLevel.set(levels, sum);
   return sum;
 }
 
@@ -112,4 +124,12 @@ export function countAllDescendants(node: MindMapNode, depth: number = 0): numbe
   if (cached !== undefined) return cached;
   cacheTruncatedCounts(node, levels);
   return truncatedCountCache.get(node)!.get(levels)!;
+}
+
+/**
+ * O(1) 查询已统计节点子树的最大深度是否超出 MAX_TREE_DEPTH（供布局引擎在删除冗余全树预扫描后仍保留折叠深树截断检测）
+ */
+export function isTreeDepthExceeded(root: MindMapNode): boolean {
+  const stats = subtreeStats(root);
+  return stats ? stats.height > MAX_TREE_DEPTH : true;
 }

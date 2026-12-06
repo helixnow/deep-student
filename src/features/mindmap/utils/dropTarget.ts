@@ -1,4 +1,4 @@
-/** 画布节点拖放落点解析：最近邻 + 沿兄弟排列轴三分 + 可选滞回 */
+/** 画布节点拖放落点解析：二维空间网格邻域索引 + 最近邻 + 沿兄弟排列轴三分 + 可选滞回 */
 
 import type { LayoutDirection } from '../types';
 
@@ -21,6 +21,8 @@ export function dropOrientationForDirection(
 }
 
 export const DROP_TARGET_RADIUS = 150;
+/** 二维空间哈希桶边长（>= DROP_TARGET_RADIUS，查询仅落入最多 3x3 邻域桶） */
+export const DROP_GRID_CELL_SIZE = 250;
 /** 已命中目标相对新 closest 的距离余量内保持不变，减少目标跳动 */
 export const DROP_CLOSEST_HYSTERESIS = 24;
 /** 相对目标高度的上下带（约垂直三分） */
@@ -36,6 +38,77 @@ export interface DropCandidate {
   height: number;
 }
 
+/** 二维空间网格索引：按 cellX -> cellY -> 桶内候选列表组织，避免字符串键分配与哈希冲突 */
+export interface DropSpatialGrid {
+  readonly cellSize: number;
+  readonly buckets: ReadonlyMap<number, ReadonlyMap<number, readonly DropCandidate[]>>;
+  readonly byId: ReadonlyMap<string, DropCandidate>;
+}
+
+/** 在拖拽开始时一次性 O(N) 构建非拖拽子树节点的空间网格索引 */
+export function buildDropSpatialGrid(
+  candidates: readonly DropCandidate[],
+  cellSize = DROP_GRID_CELL_SIZE,
+): DropSpatialGrid {
+  const safeCellSize = cellSize > 0 ? cellSize : DROP_GRID_CELL_SIZE;
+  const buckets = new Map<number, Map<number, DropCandidate[]>>();
+  const byId = new Map<string, DropCandidate>();
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const c = candidates[i]!;
+    byId.set(c.id, c);
+    const cx = c.x + c.width / 2;
+    const cy = c.y + c.height / 2;
+    const gx = Math.floor(cx / safeCellSize);
+    const gy = Math.floor(cy / safeCellSize);
+    let col = buckets.get(gx);
+    if (!col) {
+      col = new Map<number, DropCandidate[]>();
+      buckets.set(gx, col);
+    }
+    let cell = col.get(gy);
+    if (!cell) {
+      cell = [];
+      col.set(gy, cell);
+    }
+    cell.push(c);
+  }
+
+  return { cellSize: safeCellSize, buckets, byId };
+}
+
+/** 在空间网格中按半径做 O(1) 邻域查询，返回轴向包围盒落入半径内的候选列表 */
+export function queryDropSpatialGrid(
+  grid: DropSpatialGrid,
+  dragCenterX: number,
+  dragCenterY: number,
+  radius = DROP_TARGET_RADIUS,
+): DropCandidate[] {
+  const { cellSize, buckets } = grid;
+  const minGx = Math.floor((dragCenterX - radius) / cellSize);
+  const maxGx = Math.floor((dragCenterX + radius) / cellSize);
+  const minGy = Math.floor((dragCenterY - radius) / cellSize);
+  const maxGy = Math.floor((dragCenterY + radius) / cellSize);
+  const result: DropCandidate[] = [];
+
+  for (let gx = minGx; gx <= maxGx; gx += 1) {
+    const col = buckets.get(gx);
+    if (!col) continue;
+    for (let gy = minGy; gy <= maxGy; gy += 1) {
+      const cell = col.get(gy);
+      if (!cell) continue;
+      for (let i = 0; i < cell.length; i += 1) {
+        const c = cell[i]!;
+        if (isWithinDropRadius(dragCenterX, dragCenterY, c, radius)) {
+          result.push(c);
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
 export interface ResolveDropTargetInput {
   dragCenterX: number;
   dragCenterY: number;
@@ -44,6 +117,8 @@ export interface ResolveDropTargetInput {
   previousMode: DropMode;
   /** 兄弟排列轴，默认 vertical（保持旧行为） */
   orientation?: DropOrientation;
+  /** 当前视图根节点 ID：命中该节点时强制钳制为 child 模式，禁止生成根级兄弟落点 */
+  lockedChildOnlyId?: string | null;
   radius?: number;
   closestHysteresis?: number;
   modeBandRatio?: number;
@@ -103,7 +178,7 @@ export function pickClosestDropTarget(
   return { targetId: closestId, dist: closestDist };
 }
 
-/** 沿排列轴的相对位移 → 落点模式；对当前模式做滞回，减少边界闪烁（轴无关核心） */
+/** 沿排列轴的相对位移 -> 落点模式；对当前模式做滞回，减少边界闪烁（轴无关核心） */
 function resolveDropModeAlongAxis(
   rel: number,
   extent: number,
@@ -130,7 +205,7 @@ function resolveDropModeAlongAxis(
   return 'child';
 }
 
-/** 相对目标垂直位置 → 落点模式（vertical 轴便捷入口，保持既有 API） */
+/** 相对目标垂直位置 -> 落点模式（vertical 轴便捷入口，保持既有 API） */
 export function resolveDropMode(
   dragCenterY: number,
   target: DropCandidate,
@@ -149,7 +224,7 @@ export function resolveDropMode(
   );
 }
 
-/** 相对目标水平位置 → 落点模式（horizontal 轴：up/down 布局的左右三分） */
+/** 相对目标水平位置 -> 落点模式（horizontal 轴：up/down 布局的左右三分） */
 export function resolveDropModeHorizontal(
   dragCenterX: number,
   target: DropCandidate,
@@ -176,6 +251,7 @@ export function resolveDropTarget(input: ResolveDropTargetInput): ResolveDropTar
     previousTargetId,
     previousMode,
     orientation = 'vertical',
+    lockedChildOnlyId = null,
     radius = DROP_TARGET_RADIUS,
     closestHysteresis = DROP_CLOSEST_HYSTERESIS,
     modeBandRatio = DROP_MODE_BAND_RATIO,
@@ -193,6 +269,10 @@ export function resolveDropTarget(input: ResolveDropTargetInput): ResolveDropTar
 
   if (!targetId) {
     return { targetId: null, mode: 'child', dist };
+  }
+
+  if (lockedChildOnlyId && targetId === lockedChildOnlyId) {
+    return { targetId, mode: 'child', dist };
   }
 
   const target = candidates.find(c => c.id === targetId);

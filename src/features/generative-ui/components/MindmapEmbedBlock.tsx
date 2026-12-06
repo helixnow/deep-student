@@ -8,6 +8,8 @@ import { MindMapErrorBoundary } from '@/features/mindmap/MindMapErrorBoundary';
 
 export type MindmapEmbedBlockProps = z.infer<typeof mindmapEmbedPropsSchema>;
 
+const DEFAULT_MINDMAP_EMBED_HEIGHT = 280;
+
 const LazyMindMapEmbed = React.lazy(() =>
   import('@/features/mindmap/components/mindmap/MindMapEmbed').then((m) => ({
     default: m.MindMapEmbed,
@@ -19,6 +21,7 @@ export function MindmapEmbedBlock({ mindmapId, versionId, title, height }: Mindm
   const titleId = React.useId();
   const resolvedMindmapId = mindmapId ?? (versionId?.startsWith('mv_') ? undefined : versionId);
   const resolvedVersionId = versionId ?? (mindmapId?.startsWith('mv_') ? mindmapId : undefined);
+  const effectiveHeight = height ?? DEFAULT_MINDMAP_EMBED_HEIGHT;
 
   return (
     <div
@@ -30,7 +33,7 @@ export function MindmapEmbedBlock({ mindmapId, versionId, title, height }: Mindm
     >
       {title ? <h4 id={titleId} dir="auto" className="text-sm font-medium">{title}</h4> : null}
       <MindMapErrorBoundary>
-        <Suspense fallback={<Skeleton className="w-full rounded-lg" style={{ height }} />}>
+        <Suspense fallback={<Skeleton className="w-full rounded-lg" style={{ height: effectiveHeight }} />}>
           <LazyMindMapEmbed
             mindmapId={resolvedMindmapId}
             versionId={resolvedVersionId}

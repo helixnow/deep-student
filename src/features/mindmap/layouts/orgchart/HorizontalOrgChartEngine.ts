@@ -12,13 +12,15 @@ import { BaseLayoutEngine, MAX_TREE_DEPTH } from '../base/LayoutEngine';
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
 import { getSiblingGap, getLevelGap, depthGapScale } from '../../constants/layout';
 import {
+  calculateSubtreeHeight,
   calculateNodeWidth,
   calculateNodeHeight,
-  calculateBounds,
+  calculatePlacedNodesBounds,
   resolveSubtreeOverlaps,
   recenterParents,
   normalizeLayoutRoot,
 } from '../../utils/layout/helpers';
+import { isTreeDepthExceeded } from '../../utils/layout/countDescendants';
 
 /** 组织结构图节点数据类型 */
 interface OrgChartNodeData extends Record<string, unknown> {
@@ -52,36 +54,6 @@ export class HorizontalOrgChartEngine extends BaseLayoutEngine {
   readonly defaultDirection: LayoutDirection = 'right';
 
   /**
-   * 计算子树高度（垂直方向占用的空间）
-   * ★ P0 修复：添加深度限制参数
-   * ★ P1 修复：传入 isRoot（根节点更高），兄弟间距改用语义化 siblingGap
-   *
-   * @param depth 节点绝对层级（callsite 传 level）；直接子节点间的兄弟距
-   *   = siblingGap × depthGapScale(config, depth)，与布局阶段一致
-   */
-  private calculateSubtreeHeight(node: MindMapNode, config: LayoutConfig, depth: number = 0, isRoot: boolean = false): number {
-    // 深度限制检查
-    if (depth > MAX_TREE_DEPTH) {
-      console.warn(`[HorizontalOrgChartEngine] calculateSubtreeHeight depth exceeds limit (${MAX_TREE_DEPTH})`);
-      return config.nodeHeight;
-    }
-
-    const nodeHeight = calculateNodeHeight(node, isRoot, config);
-
-    if (!node.children || node.children.length === 0 || node.collapsed) {
-      return nodeHeight;
-    }
-
-    const siblingGap = getSiblingGap(config) * depthGapScale(config, depth);
-    const childrenHeight = node.children.reduce(
-      (sum, child, i) => sum + this.calculateSubtreeHeight(child, config, depth + 1, false) + (i > 0 ? siblingGap : 0),
-      0
-    );
-
-    return Math.max(nodeHeight, childrenHeight);
-  }
-
-  /**
    * 计算水平组织结构图布局
    */
   calculate(
@@ -98,21 +70,8 @@ export class HorizontalOrgChartEngine extends BaseLayoutEngine {
     const edges: Edge[] = [];
     const siblingGap = getSiblingGap(config);
     const levelGap = getLevelGap(config);
-    const mindmapNodeById = new Map<string, MindMapNode>();
-    // 深度超限截断标记（随 bounds 返回，供上层提示）
-    let truncated = false;
-
-    // ★ P0 修复：添加深度限制，防止栈溢出
-    const collectMindMapNode = (current: MindMapNode, depth: number = 0) => {
-      if (depth > MAX_TREE_DEPTH) {
-        console.warn(`[HorizontalOrgChartEngine] Tree depth exceeds limit (${MAX_TREE_DEPTH})`);
-        truncated = true;
-        return;
-      }
-      mindmapNodeById.set(current.id, current);
-      current.children?.forEach(child => collectMindMapNode(child, depth + 1));
-    };
-    collectMindMapNode(root, 0);
+    // 深度超限截断标记（随 bounds 返回，供上层提示；折叠深树由 countDescendants 缓存 O(1) 兜底检测）
+    let truncated = isTreeDepthExceeded(root);
 
     /**
      * 递归布局节点
@@ -138,7 +97,7 @@ export class HorizontalOrgChartEngine extends BaseLayoutEngine {
       const nodeWidth = calculateNodeWidth(node, config, isRootNode);
       const nodeHeight = calculateNodeHeight(node, isRootNode, config);
 
-      const subtreeHeight = this.calculateSubtreeHeight(node, config, level, isRootNode);
+      const subtreeHeight = calculateSubtreeHeight(node, config, isRootNode, level, siblingGap);
       const nodeY = y + (subtreeHeight - nodeHeight) / 2;
 
       // 计算节点实际 X 位置（向左展开时需要调整）
@@ -206,13 +165,14 @@ export class HorizontalOrgChartEngine extends BaseLayoutEngine {
         childX = x + nodeWidth + levelGapAt;
       }
 
-      // 布局子节点（垂直排列）
+      // 布局子节点（垂直排列，直接命中 WeakMap 子树高度缓存，消除 O(N·D) 重复递归）
       let currentY = y;
-      node.children!.forEach((child) => {
-        const childHeight = this.calculateSubtreeHeight(child, config, level + 1);
+      for (let i = 0; i < node.children!.length; i++) {
+        const child = node.children![i];
+        const childHeight = calculateSubtreeHeight(child, config, false, level + 1, siblingGap);
         layoutNode(child, childX, currentY, level + 1, node.id);
         currentY += childHeight + siblingGapAt;
-      });
+      }
 
       return subtreeHeight;
     };
@@ -226,16 +186,9 @@ export class HorizontalOrgChartEngine extends BaseLayoutEngine {
     resolveSubtreeOverlaps(root, nodesById, config, true, 0, siblingGap);
     recenterParents(root, nodesById, config, true);
 
-    // 基于最终位置重新计算边界
-    const layoutBoxes = nodes.map(node => {
-      const mmNode = mindmapNodeById.get(node.id);
-      const isRootNode = !!node.data?.isRoot || node.type === 'rootNode';
-      const width = mmNode ? calculateNodeWidth(mmNode, config, isRootNode) : config.nodeMinWidth;
-      const height = mmNode ? calculateNodeHeight(mmNode, isRootNode, config) : config.nodeHeight;
-      return { x: node.position.x, y: node.position.y, width, height };
-    });
+    // 直接从已布局节点的最终坐标与自身尺寸单趟计算边界
     const bounds: LayoutBoundsWithMeta = {
-      ...calculateBounds(layoutBoxes),
+      ...calculatePlacedNodesBounds(nodes),
       ...(truncated ? { truncated: true } : {}),
     };
 

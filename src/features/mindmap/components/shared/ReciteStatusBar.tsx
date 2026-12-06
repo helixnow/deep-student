@@ -29,12 +29,11 @@ function scrollNodeRowIntoView(nodeId: string, scope: HTMLElement | null) {
   });
 }
 
-export const ReciteStatusBar: React.FC = () => {
+const ReciteStatusBarContent: React.FC = () => {
   const { t } = useTranslation('mindmap');
   const storeApi = useMindMapStoreApi();
   /** 状态条自身渲染在 .mindmap-container 内，经 closest 反查即为本实例容器 */
   const barRef = useRef<HTMLDivElement>(null);
-  const reciteMode = useMindMapStore(s => s.reciteMode);
   const document = useMindMapStore(s => s.document);
   const revealedBlanks = useMindMapStore(s => s.revealedBlanks);
   const revealAllBlanks = useMindMapStore(s => s.revealAllBlanks);
@@ -49,22 +48,23 @@ export const ReciteStatusBar: React.FC = () => {
   const reciteSessionLog = useMindMapStore(s => s.reciteSessionLog);
   const mindmapId = useMindMapStore(s => s.mindmapId);
 
-  const progress = useMemo(() => {
-    if (!reciteMode) return { total: 0, revealed: 0 };
-    return countBlankProgress(document.root, revealedBlanks);
-  }, [reciteMode, document.root, revealedBlanks]);
+  const progress = useMemo(
+    () => countBlankProgress(document.root, revealedBlanks),
+    [document.root, revealedBlanks],
+  );
 
-  // 本次背诵里翻开过的空 → 卡片；已存过的节点不重复存（同一会话连点两次；切换导图/退出背诵/全部重盖后重置）
+  // 本次背诵里翻开过的空 -> 卡片；已存过的节点不重复存（同一会话连点两次；切换导图/退出背诵/全部重盖后重置）
   const [savedNodeIds, setSavedNodeIds] = useState<ReadonlySet<string>>(() => new Set());
   React.useEffect(() => {
-    if (!reciteMode) {
-      setSavedNodeIds(new Set());
-    }
-  }, [reciteMode, mindmapId]);
+    setSavedNodeIds(new Set());
+  }, [mindmapId]);
   const [savingCards, setSavingCards] = useState(false);
   const missCards = useMemo(
-    () => (reciteMode ? buildReciteMissCards(document.root, reciteSessionLog).filter((card) => !savedNodeIds.has(card.nodeId)) : []),
-    [reciteMode, document.root, reciteSessionLog, savedNodeIds],
+    () =>
+      buildReciteMissCards(document.root, reciteSessionLog).filter(
+        (card) => !savedNodeIds.has(card.nodeId),
+      ),
+    [document.root, reciteSessionLog, savedNodeIds],
   );
   const saveMissCards = useCallback(async () => {
     if (savingCards || missCards.length === 0) return;
@@ -105,8 +105,6 @@ export const ReciteStatusBar: React.FC = () => {
     stepReciteReview(delta);
     scrollToCurrentReviewNode();
   }, [stepReciteReview, scrollToCurrentReviewNode]);
-
-  if (!reciteMode) return null;
 
   const inReview = !!reviewQueue && reviewQueue.length > 0;
 
@@ -274,4 +272,11 @@ export const ReciteStatusBar: React.FC = () => {
       </DsButton>
     </div>
   );
+};
+
+/** 非背诵模式下零文档/挖空订阅门控壳 */
+export const ReciteStatusBar: React.FC = () => {
+  const reciteMode = useMindMapStore((s) => s.reciteMode);
+  if (!reciteMode) return null;
+  return <ReciteStatusBarContent />;
 };

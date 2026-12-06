@@ -2,7 +2,72 @@
  * 节点遍历工具
  */
 
+import { isDraft } from 'immer';
 import type { MindMapNode, NodeId, NodeWithParent, NodePath } from '../../types';
+
+/** 只读树索引（同一不可变 root 引用经 WeakMap O(1) 复用） */
+export interface NodeIndex {
+  nodeById: Map<string, MindMapNode>;
+  parentById: Map<string, MindMapNode | null>;
+  depthById: Map<string, number>;
+  indexById: Map<string, number>;
+  totalCount: number;
+}
+
+const nodeIndexCache = new WeakMap<MindMapNode, NodeIndex>();
+
+export function buildNodeIndex(root: MindMapNode): NodeIndex {
+  const nodeById = new Map<string, MindMapNode>();
+  const parentById = new Map<string, MindMapNode | null>();
+  const depthById = new Map<string, number>();
+  const indexById = new Map<string, number>();
+  const stack: Array<{
+    node: MindMapNode;
+    parent: MindMapNode | null;
+    depth: number;
+    index: number;
+  }> = [{ node: root, parent: null, depth: 0, index: 0 }];
+
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    nodeById.set(current.node.id, current.node);
+    parentById.set(current.node.id, current.parent);
+    depthById.set(current.node.id, current.depth);
+    indexById.set(current.node.id, current.index);
+    const children = current.node.children;
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push({
+        node: children[i],
+        parent: current.node,
+        depth: current.depth + 1,
+        index: i,
+      });
+    }
+  }
+
+  return {
+    nodeById,
+    parentById,
+    depthById,
+    indexById,
+    totalCount: nodeById.size,
+  };
+}
+
+/**
+ * 获取不可变树 `root` 的缓存索引（WeakMap O(1) 命中）。
+ * 若传入的是 Immer Draft 代理，则实时构建而不写入缓存，避免可变草稿污染缓存。
+ */
+export function getCachedNodeIndex(root: MindMapNode): NodeIndex {
+  if (isDraft(root)) {
+    return buildNodeIndex(root);
+  }
+  const cached = nodeIndexCache.get(root);
+  if (cached) return cached;
+  const built = buildNodeIndex(root);
+  nodeIndexCache.set(root, built);
+  return built;
+}
 
 /** 遍历回调 */
 export type TraverseCallback = (
@@ -30,7 +95,7 @@ export function traverseDFS(
   return true;
 }
 
-/** 广度优先遍历 */
+/** 广度优先遍历（游标队列，O(N) 避免 shift 头部搬移） */
 export function traverseBFS(
   root: MindMapNode,
   callback: TraverseCallback
@@ -38,16 +103,38 @@ export function traverseBFS(
   const queue: Array<{ node: MindMapNode; parent: MindMapNode | null; index: number; depth: number }> = [
     { node: root, parent: null, index: 0, depth: 0 }
   ];
+  let head = 0;
 
-  while (queue.length > 0) {
-    const { node, parent, index, depth } = queue.shift()!;
+  while (head < queue.length) {
+    const { node, parent, index, depth } = queue[head++]!;
     const result = callback(node, parent, index, depth);
     if (result === false) return;
 
-    node.children.forEach((child, i) => {
-      queue.push({ node: child, parent: node, index: i, depth: depth + 1 });
-    });
+    const children = node.children;
+    for (let i = 0; i < children.length; i++) {
+      queue.push({ node: children[i], parent: node, index: i, depth: depth + 1 });
+    }
   }
+}
+
+/**
+ * 轻量展平可见节点引用（不构造每层 path 数组与包装对象，供键盘导航等高频场景使用）
+ */
+export function flattenVisibleNodeRefs(root: MindMapNode): MindMapNode[] {
+  const result: MindMapNode[] = [];
+  const stack: MindMapNode[] = [root];
+
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    result.push(node);
+    if (!node.collapsed && node.children.length > 0) {
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        stack.push(node.children[i]);
+      }
+    }
+  }
+
+  return result;
 }
 
 /** 展平节点树为数组（仅可见节点） */

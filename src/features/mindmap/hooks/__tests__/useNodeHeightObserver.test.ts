@@ -159,4 +159,108 @@ describe('useNodeHeightObserver (shared ResizeObserver)', () => {
     expect(instances).toHaveLength(0);
     expect(setHeight).not.toHaveBeenCalled();
   });
+
+  it('avoids synchronous offsetWidth reflow and removeProperty on initial non-editing mount, and restores width lock lifecycle on edit toggle', () => {
+    const el = document.createElement('div');
+    let offsetWidthReads = 0;
+    let currentWidth = 148;
+    Object.defineProperty(el, 'offsetWidth', {
+      configurable: true,
+      get: () => {
+        offsetWidthReads += 1;
+        return currentWidth;
+      },
+    });
+    const removePropSpy = vi.spyOn(el.style, 'removeProperty');
+    const ref: RefObject<HTMLElement> = { current: el };
+    const setHeight = vi.fn();
+
+    const { rerender } = renderHook(
+      ({ editing }) => useNodeHeightObserver(ref, 'node_edit_guard', setHeight, true, editing),
+      { initialProps: { editing: false } },
+    );
+
+    // 初始非编辑挂载：0 次同步 offsetWidth 读取、0 次 removeProperty
+    expect(offsetWidthReads).toBe(0);
+    expect(removePropSpy).not.toHaveBeenCalled();
+
+    // ResizeObserver 异步批量回调填充展示宽度（仍 0 次 offsetWidth 读取）
+    const ro = instances[0];
+    ro.callback(
+      [{ target: el, borderBoxSize: [{ blockSize: 36, inlineSize: 148 }] } as unknown as ResizeObserverEntry],
+      ro as unknown as ResizeObserver,
+    );
+    expect(offsetWidthReads).toBe(0);
+
+    // 进入编辑态：直接使用缓存的 lastDisplayWidthRef 锁定 --mm-edit-min-width，无需强制回流
+    rerender({ editing: true });
+    expect(el.style.getPropertyValue('--mm-edit-min-width')).toBe('148px');
+    expect(offsetWidthReads).toBe(0);
+
+    // 退出编辑态：清除 --mm-edit-min-width 并同步回采最新宽度
+    currentWidth = 180;
+    rerender({ editing: false });
+    expect(removePropSpy).toHaveBeenCalledWith('--mm-edit-min-width');
+    expect(el.style.getPropertyValue('--mm-edit-min-width')).toBe('');
+    expect(offsetWidthReads).toBe(1);
+  });
+
+  it('skips redundant initial store writeback when measured height matches .react-flow__node layout height (<= 2px), preventing pan relayout storms', () => {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'react-flow__node';
+    wrapper.style.height = '36px';
+
+    const nodeEl = document.createElement('div');
+    wrapper.appendChild(nodeEl);
+
+    const ref: RefObject<HTMLElement> = { current: nodeEl };
+    const setHeight = vi.fn();
+
+    renderHook(() => useNodeHeightObserver(ref, 'node_pan_mount', setHeight, true, false));
+    const ro = instances[0];
+
+    // 视口平移首次挂载普通节点：实测 36px（及 37px 亚像素取整）与布局赋予的 36px 误差 <= 2px → 跳过回写
+    ro.callback(
+      [{ target: nodeEl, borderBoxSize: [{ blockSize: 37, inlineSize: 120 }] } as unknown as ResizeObserverEntry],
+      ro as unknown as ResizeObserver,
+    );
+    expect(setHeight).not.toHaveBeenCalled();
+
+    // 后续节点内容真实撑高（如换行/图片加载至 68px）→ 正常上报
+    ro.callback(
+      [{ target: nodeEl, borderBoxSize: [{ blockSize: 68, inlineSize: 120 }] } as unknown as ResizeObserverEntry],
+      ro as unknown as ResizeObserver,
+    );
+    expect(setHeight).toHaveBeenCalledTimes(1);
+    expect(setHeight).toHaveBeenLastCalledWith('node_pan_mount', 68);
+
+    // 随后节点内容删短回缩回 36px → 因 lastHeightRef 已为 68，仍正常上报回缩
+    ro.callback(
+      [{ target: nodeEl, borderBoxSize: [{ blockSize: 36, inlineSize: 120 }] } as unknown as ResizeObserverEntry],
+      ro as unknown as ResizeObserver,
+    );
+    expect(setHeight).toHaveBeenCalledTimes(2);
+    expect(setHeight).toHaveBeenLastCalledWith('node_pan_mount', 36);
+  });
+
+  it('reports immediately on initial mount inside .react-flow__node when real height exceeds expected height by > 2px', () => {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'react-flow__node';
+    wrapper.style.height = '34px';
+    const nodeEl = document.createElement('div');
+    wrapper.appendChild(nodeEl);
+
+    const ref: RefObject<HTMLElement> = { current: nodeEl };
+    const setHeight = vi.fn();
+
+    renderHook(() => useNodeHeightObserver(ref, 'node_tall_mount', setHeight, true, false));
+    const ro = instances[0];
+
+    ro.callback(
+      [{ target: nodeEl, borderBoxSize: [{ blockSize: 64, inlineSize: 220 }] } as unknown as ResizeObserverEntry],
+      ro as unknown as ResizeObserver,
+    );
+    expect(setHeight).toHaveBeenCalledTimes(1);
+    expect(setHeight).toHaveBeenLastCalledWith('node_tall_mount', 64);
+  });
 });

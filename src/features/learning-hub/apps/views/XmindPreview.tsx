@@ -3,11 +3,13 @@
  *
  * 同时兼容现代 XMind ZEN（content.json）与经典 XMind 8（content.xml），
  * 支持多画布切换、层级折叠/展开、备注/标签/优先级与完成态展示；
- * 对损坏或截断的 .xmind 压缩包展示统一错误态。
+ * 对大工作簿（> 300 节点）默认折叠深层分支，并采用扁平可见行列表 + 视口窗口虚拟化渲染，
+ * 避免万级节点递归直出 DOM 卡死主线程。
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   CaretDown,
   CaretRight,
@@ -36,7 +38,14 @@ const MAX_XMIND_CONTENT_BYTES = 32 * 1024 * 1024;
 const MAX_XMIND_DEPTH = 60;
 const MAX_XMIND_NODES = 10_000;
 
-interface XmindPreviewNode {
+/** 超过该节点数时默认收起 depth >= 2 的深层分支，确保打开万级节点工作簿首屏瞬开 */
+export const XMIND_AUTO_COLLAPSE_NODE_THRESHOLD = 300;
+const XMIND_AUTO_COLLAPSE_DEPTH = 2;
+/** 可见行数超过该阈值时切换为 @tanstack/react-virtual 窗口虚拟化渲染 */
+const XMIND_VIRTUALIZE_ROW_THRESHOLD = 80;
+const XMIND_INDENT_PX = 20;
+
+export interface XmindPreviewNode {
   id: string;
   title: string;
   note?: string;
@@ -46,11 +55,17 @@ interface XmindPreviewNode {
   children: XmindPreviewNode[];
 }
 
-interface XmindPreviewSheet {
+export interface XmindPreviewSheet {
   id: string;
   title: string;
   root: XmindPreviewNode;
   nodeCount: number;
+}
+
+interface FlatXmindRow {
+  node: XmindPreviewNode;
+  depth: number;
+  isCollapsed: boolean;
 }
 
 interface XmindJsonTopic {
@@ -266,34 +281,85 @@ async function parseXmindBase64(
   throw new Error('INVALID_ARCHIVE');
 }
 
-function collectBranchIds(node: XmindPreviewNode, out: Set<string>): void {
-  if (node.children.length > 0) {
-    out.add(node.id);
-    for (const child of node.children) {
-      collectBranchIds(child, out);
+function collectBranchIdsIterative(
+  root: XmindPreviewNode,
+  minDepth = 0,
+): Set<string> {
+  const out = new Set<string>();
+  const stack: Array<{ node: XmindPreviewNode; depth: number }> = [{ node: root, depth: 0 }];
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop()!;
+    if (node.children.length > 0) {
+      if (depth >= minDepth) {
+        out.add(node.id);
+      }
+      for (let i = node.children.length - 1; i >= 0; i -= 1) {
+        stack.push({ node: node.children[i]!, depth: depth + 1 });
+      }
     }
   }
+  return out;
 }
 
-interface XmindTreeItemProps {
+/** 大画布（> 300 节点）默认折叠 depth >= 2 的分支，小画布默认全展开 */
+export function buildInitialXmindCollapsedIds(sheet: XmindPreviewSheet | undefined): Set<string> {
+  if (!sheet || sheet.nodeCount <= XMIND_AUTO_COLLAPSE_NODE_THRESHOLD) {
+    return new Set<string>();
+  }
+  return collectBranchIdsIterative(sheet.root, XMIND_AUTO_COLLAPSE_DEPTH);
+}
+
+/** 迭代式按折叠状态展平可见行（零递归调用栈，支持任意深度与万级节点） */
+export function flattenVisibleXmindRows(
+  root: XmindPreviewNode,
+  collapsed: ReadonlySet<string>,
+): FlatXmindRow[] {
+  const rows: FlatXmindRow[] = [];
+  const stack: Array<{ node: XmindPreviewNode; depth: number }> = [{ node: root, depth: 0 }];
+
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop()!;
+    const hasChildren = node.children.length > 0;
+    const isCollapsed = hasChildren && collapsed.has(node.id);
+    rows.push({ node, depth, isCollapsed });
+    if (hasChildren && !isCollapsed) {
+      for (let i = node.children.length - 1; i >= 0; i -= 1) {
+        stack.push({ node: node.children[i]!, depth: depth + 1 });
+      }
+    }
+  }
+
+  return rows;
+}
+
+interface XmindRowProps {
   node: XmindPreviewNode;
   depth: number;
-  collapsed: ReadonlySet<string>;
+  isCollapsed: boolean;
   onToggle: (id: string) => void;
 }
 
-const XmindTreeItem: React.FC<XmindTreeItemProps> = ({ node, depth, collapsed, onToggle }) => {
+const XmindRow = React.memo(function XmindRow({
+  node,
+  depth,
+  isCollapsed,
+  onToggle,
+}: XmindRowProps) {
   const { t } = useTranslation(['learningHub']);
   const hasChildren = node.children.length > 0;
-  const isCollapsed = collapsed.has(node.id);
   const isRoot = depth === 0;
+  const indentStyle = !isRoot
+    ? ({ paddingLeft: `${depth * XMIND_INDENT_PX}px` } satisfies React.CSSProperties)
+    : undefined;
 
   return (
-    <div className={cn(!isRoot && 'ml-5 border-l border-border/60 pl-3')}>
+    <div style={indentStyle} data-xmind-node-id={node.id}>
       <div
         className={cn(
           'group flex items-start gap-2 rounded-md px-2 py-1.5 transition-colors hover:bg-muted/50',
-          isRoot && 'border-b border-border/60 pb-2.5 mb-2',
+          isRoot
+            ? 'border-b border-border/60 pb-2.5 mb-2'
+            : 'border-l border-border/60 pl-3',
         )}
       >
         {hasChildren ? (
@@ -302,13 +368,20 @@ const XmindTreeItem: React.FC<XmindTreeItemProps> = ({ node, depth, collapsed, o
             size="icon"
             className="mt-0.5 shrink-0 text-muted-foreground"
             onClick={() => onToggle(node.id)}
-            aria-label={isCollapsed ? t('learningHub:xmindPreview.expandNode') : t('learningHub:xmindPreview.collapseNode')}
+            aria-label={
+              isCollapsed
+                ? t('learningHub:xmindPreview.expandNode')
+                : t('learningHub:xmindPreview.collapseNode')
+            }
             aria-expanded={!isCollapsed}
           >
             {isCollapsed ? <CaretRight size={14} /> : <CaretDown size={14} />}
           </DsButton>
         ) : (
-          <span className="mt-2 ml-2 mr-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/45" aria-hidden />
+          <span
+            className="mt-2 ml-2 mr-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/45"
+            aria-hidden
+          />
         )}
 
         <div className="min-w-0 flex-1">
@@ -365,23 +438,9 @@ const XmindTreeItem: React.FC<XmindTreeItemProps> = ({ node, depth, collapsed, o
           )}
         </div>
       </div>
-
-      {hasChildren && !isCollapsed && (
-        <div className="mt-0.5 space-y-0.5">
-          {node.children.map((child) => (
-            <XmindTreeItem
-              key={child.id}
-              node={child}
-              depth={depth + 1}
-              collapsed={collapsed}
-              onToggle={onToggle}
-            />
-          ))}
-        </div>
-      )}
     </div>
   );
-};
+});
 
 export interface XmindPreviewProps {
   base64Content: string;
@@ -403,6 +462,7 @@ export const XmindPreview: React.FC<XmindPreviewProps> = ({
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const scrollViewportRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let isMounted = true;
@@ -424,6 +484,7 @@ export const XmindPreview: React.FC<XmindPreviewProps> = ({
         );
         if (!isMounted) return;
         setSheets(parsed);
+        setCollapsedIds(buildInitialXmindCollapsedIds(parsed[0]));
         setIsLoading(false);
       } catch {
         if (!isMounted) return;
@@ -436,17 +497,31 @@ export const XmindPreview: React.FC<XmindPreviewProps> = ({
     return () => {
       isMounted = false;
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- t 切换语言不重新解析二进制
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- t 切换语言不重新解析二进制
   }, [base64Content]);
 
   const activeSheet = sheets[activeSheetIdx] ?? sheets[0] ?? null;
 
   const totalBranchCount = useMemo(() => {
     if (!activeSheet) return 0;
-    const ids = new Set<string>();
-    collectBranchIds(activeSheet.root, ids);
-    return ids.size;
+    return collectBranchIdsIterative(activeSheet.root, 0).size;
   }, [activeSheet]);
+
+  const flatRows = useMemo<FlatXmindRow[]>(() => {
+    if (!activeSheet) return [];
+    return flattenVisibleXmindRows(activeSheet.root, collapsedIds);
+  }, [activeSheet, collapsedIds]);
+
+  const shouldVirtualize = flatRows.length > XMIND_VIRTUALIZE_ROW_THRESHOLD;
+
+  const rowVirtualizer = useVirtualizer({
+    count: shouldVirtualize ? flatRows.length : 0,
+    getScrollElement: () => scrollViewportRef.current,
+    getItemKey: (index) => flatRows[index]?.node.id ?? index,
+    estimateSize: (index) => (flatRows[index]?.node.note ? 64 : 38),
+    overscan: 12,
+    initialRect: { width: 800, height: 640 },
+  });
 
   const handleToggle = useCallback((id: string) => {
     setCollapsedIds((prev) => {
@@ -463,11 +538,7 @@ export const XmindPreview: React.FC<XmindPreviewProps> = ({
 
   const handleCollapseAll = useCallback(() => {
     if (!activeSheet) return;
-    const ids = new Set<string>();
-    for (const child of activeSheet.root.children) {
-      collectBranchIds(child, ids);
-    }
-    setCollapsedIds(ids);
+    setCollapsedIds(collectBranchIdsIterative(activeSheet.root, 1));
   }, [activeSheet]);
 
   if (isLoading) {
@@ -500,6 +571,10 @@ export const XmindPreview: React.FC<XmindPreviewProps> = ({
       />
     );
   }
+
+  const virtualItems = shouldVirtualize ? rowVirtualizer.getVirtualItems() : [];
+  const fallbackHeadlessSlice =
+    shouldVirtualize && virtualItems.length === 0 ? flatRows.slice(0, 40) : null;
 
   return (
     <div className={cn('flex h-full min-h-0 flex-col bg-background', className)} data-testid="xmind-preview">
@@ -537,14 +612,68 @@ export const XmindPreview: React.FC<XmindPreviewProps> = ({
         </div>
       </div>
 
-      <ScrollArea className="min-h-0 flex-1">
+      <ScrollArea className="min-h-0 flex-1" viewportRef={scrollViewportRef}>
         <div className="mx-auto max-w-4xl px-5 py-4">
-          <XmindTreeItem
-            node={activeSheet.root}
-            depth={0}
-            collapsed={collapsedIds}
-            onToggle={handleToggle}
-          />
+          {!shouldVirtualize ? (
+            <div className="space-y-0.5">
+              {flatRows.map((row) => (
+                <XmindRow
+                  key={row.node.id}
+                  node={row.node}
+                  depth={row.depth}
+                  isCollapsed={row.isCollapsed}
+                  onToggle={handleToggle}
+                />
+              ))}
+            </div>
+          ) : fallbackHeadlessSlice ? (
+            <div className="space-y-0.5" data-virtualized="fallback">
+              {fallbackHeadlessSlice.map((row) => (
+                <XmindRow
+                  key={row.node.id}
+                  node={row.node}
+                  depth={row.depth}
+                  isCollapsed={row.isCollapsed}
+                  onToggle={handleToggle}
+                />
+              ))}
+            </div>
+          ) : (
+            <div
+              data-virtualized="true"
+              style={{
+                height: `${rowVirtualizer.getTotalSize()}px`,
+                width: '100%',
+                position: 'relative',
+              }}
+            >
+              {virtualItems.map((virtualRow) => {
+                const row = flatRows[virtualRow.index];
+                if (!row) return null;
+                return (
+                  <div
+                    key={row.node.id}
+                    data-index={virtualRow.index}
+                    ref={rowVirtualizer.measureElement}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                  >
+                    <XmindRow
+                      node={row.node}
+                      depth={row.depth}
+                      isCollapsed={row.isCollapsed}
+                      onToggle={handleToggle}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </ScrollArea>
 
@@ -566,7 +695,7 @@ export const XmindPreview: React.FC<XmindPreviewProps> = ({
                 size="sm"
                 onClick={() => {
                   setActiveSheetIdx(idx);
-                  setCollapsedIds(new Set());
+                  setCollapsedIds(buildInitialXmindCollapsedIds(sheets[idx]));
                 }}
                 className={cn(
                   'h-6 shrink-0 rounded-sm border py-0 text-xs',

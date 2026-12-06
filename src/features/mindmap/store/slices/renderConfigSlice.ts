@@ -2,18 +2,45 @@
  * mindmapStore slice：布局/样式/边类型、实测高度、预设、渲染配置与 ReactFlow 实例注册。
  */
 
-import type { LayoutDirection, EdgeType, MindMapRenderConfig } from '../../types';
+import type { LayoutDirection, EdgeType, SpacingTier, MindMapRenderConfig } from '../../types';
 import { PresetRegistry } from '../../registry';
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
 import { normalizeStyleId } from '../mindmapStoreHelpers';
+import type { MindMapStoreState } from '../mindmapStoreTypes';
 import { syncMindMapAnchorEdges } from '../../utils/excerptIngest';
 import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
+
+export function normalizeSpacingTier(tier: unknown): SpacingTier {
+  return tier === 'compact' || tier === 'default' || tier === 'spacious' ? tier : 'default';
+}
+
+function syncDocumentMetaRenderConfig(state: MindMapStoreState): void {
+  if (!state.document.meta) {
+    state.document.meta = { createdAt: new Date().toISOString() };
+  }
+  state.document.meta.renderConfig = {
+    layoutId: state.layoutId,
+    direction: state.layoutDirection,
+    styleId: state.styleId,
+    edgeType: state.edgeType,
+    spacingTier: state.spacingTier,
+    taperedEdges: state.taperedEdges,
+    layoutConfig: {
+      ...DEFAULT_LAYOUT_CONFIG,
+      direction: state.layoutDirection,
+      spacingTier: state.spacingTier,
+    },
+  };
+}
 
 export const createRenderConfigSlice: MindMapSliceCreator<
   | 'setLayoutId'
   | 'setLayoutDirection'
   | 'setStyleId'
   | 'setEdgeType'
+  | 'setSpacingTier'
+  | 'setTaperedEdges'
+  | 'setSpotlightMode'
   | 'setMeasuredNodeHeight'
   | 'applyPreset'
   | 'getRenderConfig'
@@ -28,6 +55,7 @@ export const createRenderConfigSlice: MindMapSliceCreator<
       if (get().layoutId === layoutId) return;
       applyRenderConfigChange((state) => {
         state.layoutId = layoutId;
+        syncDocumentMetaRenderConfig(state);
       });
     },
 
@@ -36,6 +64,7 @@ export const createRenderConfigSlice: MindMapSliceCreator<
       if (get().layoutDirection === direction) return;
       applyRenderConfigChange((state) => {
         state.layoutDirection = direction;
+        syncDocumentMetaRenderConfig(state);
       });
     },
 
@@ -45,6 +74,7 @@ export const createRenderConfigSlice: MindMapSliceCreator<
       if (get().styleId === normalizedStyleId) return;
       applyRenderConfigChange((state) => {
         state.styleId = normalizedStyleId;
+        syncDocumentMetaRenderConfig(state);
       });
       const after = get();
       syncMindMapAnchorEdges(after.mindmapId, after.document.root, { styleId: after.styleId });
@@ -55,6 +85,48 @@ export const createRenderConfigSlice: MindMapSliceCreator<
       if (get().edgeType === edgeType) return;
       applyRenderConfigChange((state) => {
         state.edgeType = edgeType;
+        syncDocumentMetaRenderConfig(state);
+      });
+    },
+
+    // 设置间距密度档位（随 renderConfig 持久化）
+    setSpacingTier: (tier: SpacingTier) => {
+      const normalizedTier = normalizeSpacingTier(tier);
+      const s = get();
+      if (
+        s.spacingTier === normalizedTier &&
+        s.document.meta?.renderConfig?.spacingTier === normalizedTier
+      ) {
+        return;
+      }
+      applyRenderConfigChange((state) => {
+        state.spacingTier = normalizedTier;
+        syncDocumentMetaRenderConfig(state);
+      });
+    },
+
+    // 设置层级连线粗细渐缩开关（随 renderConfig 持久化）
+    setTaperedEdges: (enabled: boolean) => {
+      const nextEnabled = Boolean(enabled);
+      const s = get();
+      if (
+        s.taperedEdges === nextEnabled &&
+        s.document.meta?.renderConfig?.taperedEdges === nextEnabled
+      ) {
+        return;
+      }
+      applyRenderConfigChange((state) => {
+        state.taperedEdges = nextEnabled;
+        syncDocumentMetaRenderConfig(state);
+      });
+    },
+
+    // 设置聚光灯专注模式（纯 UI 会话状态，不标脏、不持久化）
+    setSpotlightMode: (enabled: boolean) => {
+      const nextEnabled = Boolean(enabled);
+      if (get().spotlightMode === nextEnabled) return;
+      set((state) => {
+        state.spotlightMode = nextEnabled;
       });
     },
 
@@ -103,6 +175,7 @@ export const createRenderConfigSlice: MindMapSliceCreator<
         state.layoutDirection = preset.layoutDirection as LayoutDirection;
         state.styleId = nextStyleId;
         state.edgeType = nextEdgeType;
+        syncDocumentMetaRenderConfig(state);
       });
       const after = get();
       syncMindMapAnchorEdges(after.mindmapId, after.document.root, { styleId: after.styleId });
@@ -116,7 +189,13 @@ export const createRenderConfigSlice: MindMapSliceCreator<
         direction: state.layoutDirection,
         styleId: state.styleId,
         edgeType: state.edgeType,
-        layoutConfig: { ...DEFAULT_LAYOUT_CONFIG, direction: state.layoutDirection },
+        spacingTier: state.spacingTier,
+        taperedEdges: state.taperedEdges,
+        layoutConfig: {
+          ...DEFAULT_LAYOUT_CONFIG,
+          direction: state.layoutDirection,
+          spacingTier: state.spacingTier,
+        },
       };
     },
 

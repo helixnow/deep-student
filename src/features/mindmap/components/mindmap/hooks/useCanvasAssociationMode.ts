@@ -10,11 +10,16 @@ import type { MindMapStoreApi } from '../../../store';
 import type { MindMapAssociation } from '../../../types';
 import type { AssociationEdgeData } from '../edges';
 
+/** 无关联线时复用的冻结空数组，避免每次 layoutNodes 变化返回新 [] 击穿下游 allEdges / styledEdges */
+export const EMPTY_ASSOCIATION_EDGES: readonly Edge[] = Object.freeze([]);
+
 export interface UseCanvasAssociationModeOptions {
   canvasContainerRef: React.RefObject<HTMLDivElement | null>;
   reactFlowInstance: ReactFlowInstance;
   storeApi: MindMapStoreApi;
   layoutNodes: Node[];
+  /** 可选 O(1) 节点查找表；提供时跳过对 layoutNodes 的线性 find 与 Set 重建 */
+  layoutNodeById?: ReadonlyMap<string, Node>;
   associations: MindMapAssociation[] | undefined;
   focusedNodeId: string | null;
   selection: string[];
@@ -47,7 +52,7 @@ export interface UseCanvasAssociationModeResult {
 /**
  * 画布关联线模式与关联线选中/编辑态管理 Hook：
  * - 关联线创建模式（associatingFromId）、跟手虚线预览坐标（rAF 节流）
- * - 关联线 ReactFlow Edge 构建 + 点击/右键菜单交互
+ * - 关联线 ReactFlow Edge 构建（O(A) 查找 + 空数组常量复用）
  * - Esc / Mod+L / Enter / F2 / Delete 快捷键 + Android 返回手势优先级注册
  */
 export function useCanvasAssociationMode({
@@ -55,6 +60,7 @@ export function useCanvasAssociationMode({
   reactFlowInstance,
   storeApi,
   layoutNodes,
+  layoutNodeById,
   associations,
   focusedNodeId,
   selection,
@@ -106,10 +112,12 @@ export function useCanvasAssociationMode({
     };
   }, [associatingFromId, canvasContainerRef, reactFlowInstance]);
 
-  // 关联线预览的源节点中心（flow 坐标）
+  // 关联线预览的源节点中心（flow 坐标，优先走 O(1) Map 查询）
   const associationSourceCenter = useMemo(() => {
     if (!associatingFromId) return null;
-    const source = layoutNodes.find((n) => n.id === associatingFromId);
+    const source = layoutNodeById
+      ? layoutNodeById.get(associatingFromId)
+      : layoutNodes.find((n) => n.id === associatingFromId);
     if (!source) return null;
     const width = (source.width as number | undefined) ?? source.measured?.width ?? 100;
     const height = (source.height as number | undefined) ?? source.measured?.height ?? 36;
@@ -117,7 +125,7 @@ export function useCanvasAssociationMode({
       x: source.position.x + width / 2,
       y: source.position.y + height / 2,
     };
-  }, [associatingFromId, layoutNodes]);
+  }, [associatingFromId, layoutNodeById, layoutNodes]);
 
   const handleStartAssociation = useCallback(
     (nodeId: string) => {
@@ -180,44 +188,60 @@ export function useCanvasAssociationMode({
     [storeApi],
   );
 
+  const handleGetZoom = useCallback(() => reactFlowInstance.getZoom(), [reactFlowInstance]);
+
   const associationEdges = useMemo<Edge[]>(() => {
-    const list = associations ?? [];
-    if (list.length === 0) return [];
-    const visibleNodeIds = new Set(layoutNodes.map((n) => n.id));
-    return list
-      .filter((a) => visibleNodeIds.has(a.source) && visibleNodeIds.has(a.target))
-      .map((a) => {
-        const data: AssociationEdgeData = {
-          kind: 'association',
-          associationId: a.id,
-          label: a.label,
-          editing: editingAssociationId === a.id,
-          onLabelChange: handleAssociationLabelChange,
-          onLabelEditEnd: handleAssociationLabelEditEnd,
-          onLabelEditStart: handleAssociationLabelEditStart,
-        };
-        return {
-          id: a.id,
-          source: a.source,
-          target: a.target,
-          type: 'association',
-          selectable: true,
-          selected: selectedAssociationId === a.id,
-          style: a.style
-            ? {
-                stroke: a.style.stroke,
-                strokeWidth: a.style.strokeWidth,
-                strokeDasharray: a.style.strokeDasharray,
-              }
-            : undefined,
-          data,
-        } satisfies Edge;
+    if (!associations || associations.length === 0) {
+      return EMPTY_ASSOCIATION_EDGES as Edge[];
+    }
+    const fallbackNodeIds = layoutNodeById
+      ? null
+      : new Set(layoutNodes.map((n) => n.id));
+    const hasNode = (id: string) =>
+      layoutNodeById ? layoutNodeById.has(id) : fallbackNodeIds!.has(id);
+
+    const result: Edge[] = [];
+    for (let i = 0; i < associations.length; i += 1) {
+      const a = associations[i]!;
+      if (!hasNode(a.source) || !hasNode(a.target)) continue;
+      const data: AssociationEdgeData = {
+        kind: 'association',
+        associationId: a.id,
+        label: a.label,
+        editing: editingAssociationId === a.id,
+        controlOffset1: a.controlOffset1,
+        controlOffset2: a.controlOffset2,
+        arrowMode: a.arrowMode,
+        getZoom: handleGetZoom,
+        onLabelChange: handleAssociationLabelChange,
+        onLabelEditEnd: handleAssociationLabelEditEnd,
+        onLabelEditStart: handleAssociationLabelEditStart,
+      };
+      result.push({
+        id: a.id,
+        source: a.source,
+        target: a.target,
+        type: 'association',
+        selectable: true,
+        selected: selectedAssociationId === a.id,
+        style: a.style
+          ? {
+              stroke: a.style.stroke,
+              strokeWidth: a.style.strokeWidth,
+              strokeDasharray: a.style.strokeDasharray,
+            }
+          : undefined,
+        data,
       });
+    }
+    return result.length > 0 ? result : (EMPTY_ASSOCIATION_EDGES as Edge[]);
   }, [
     associations,
+    layoutNodeById,
     layoutNodes,
     editingAssociationId,
     selectedAssociationId,
+    handleGetZoom,
     handleAssociationLabelChange,
     handleAssociationLabelEditEnd,
     handleAssociationLabelEditStart,
@@ -345,21 +369,37 @@ export function useCanvasAssociationMode({
     }, BACK_PRIORITY.overlay);
   }, [associatingFromId, clearAssociationMode, isCanvasActive, selectedAssociationId]);
 
-  return {
-    associatingFromId,
-    selectedAssociationId,
-    editingAssociationId,
-    setSelectedAssociationId,
-    setEditingAssociationId,
-    associationPointer,
-    associationSourceCenter,
-    associationEdges,
-    lastAssociationIdRef,
-    clearAssociationMode,
-    handleStartAssociation,
-    handleEditAssociationLabel,
-    handleDeleteAssociation,
-    onEdgeClick,
-    onEdgeContextMenu,
-  };
+  return useMemo(
+    () => ({
+      associatingFromId,
+      selectedAssociationId,
+      editingAssociationId,
+      setSelectedAssociationId,
+      setEditingAssociationId,
+      associationPointer,
+      associationSourceCenter,
+      associationEdges,
+      lastAssociationIdRef,
+      clearAssociationMode,
+      handleStartAssociation,
+      handleEditAssociationLabel,
+      handleDeleteAssociation,
+      onEdgeClick,
+      onEdgeContextMenu,
+    }),
+    [
+      associatingFromId,
+      selectedAssociationId,
+      editingAssociationId,
+      associationPointer,
+      associationSourceCenter,
+      associationEdges,
+      clearAssociationMode,
+      handleStartAssociation,
+      handleEditAssociationLabel,
+      handleDeleteAssociation,
+      onEdgeClick,
+      onEdgeContextMenu,
+    ],
+  );
 }

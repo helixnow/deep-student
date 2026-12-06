@@ -67,7 +67,12 @@
     "masteryOverlay": "掌握度",
     "masteryOverlayHint": "显示 FSRS 记忆与背诵掌握度热力",
     "nodeFormat": "节点格式",
-    "quoteToChat": "引用到 AI 对话"
+    "quoteToChat": "引用到 AI 对话",
+    "spotlightMode": "聚光灯",
+    "spotlightModeHint": "聚焦高亮当前选中分支并淡化其余分支",
+    "autoFoldBanner": "检测到 {{count}} 个节点，已智能折叠深层分支以保障流畅度",
+    "autoFoldExpandAll": "一键展开全部",
+    "autoFoldDismiss": "知道了"
   },
   "preferences": {
     "classicKeymap": "经典大纲键位",
@@ -108,7 +113,15 @@
     "pdfPrintHint": "将打开系统打印对话框，请选择「另存为 PDF」",
     "pdfPrintDegradeHint": "将打开系统打印对话框，请选择「另存为 PDF」。若打印对话框未弹出，当前系统可能不支持此功能，请改用 PNG/SVG 导出",
     "exportText": "导出纯文本",
-    "dialogExportText": "导出纯文本"
+    "dialogExportText": "导出纯文本",
+    "exportMermaid": "导出 Mermaid",
+    "dialogExportMermaid": "导出 Mermaid 导图代码",
+    "filterMermaid": "Mermaid 文件",
+    "exportFreemind": "导出 FreeMind (.mm)",
+    "dialogExportFreemind": "导出 FreeMind (.mm)",
+    "filterFreemind": "FreeMind 导图文件",
+    "exportPureSvg": "导出纯矢量 SVG",
+    "dialogPureSvg": "导出纯矢量 SVG"
   },
   "import": {
     "title": "导入",
@@ -133,7 +146,9 @@
     "imagePlaceholderNote_other": "[图片占位] 原主题包含 {{count}} 张图片，未能随导入嵌入（缺少资源或超出内嵌大小限制）",
     "importing": "正在导入导图，请稍候…",
     "saveAndImport": "保存并导入",
-    "reportTitle": "导入完成（含兼容提示）"
+    "reportTitle": "导入完成（含兼容提示）",
+    "filterMermaid": "Mermaid 导图文件",
+    "filterFreemind": "FreeMind 导图文件"
   },
   "presentation": {
     "enter": "演示模式",
@@ -213,7 +228,10 @@
     "italic": "斜体",
     "underline": "下划线",
     "indent": "缩进",
-    "outdent": "反缩进"
+    "outdent": "反缩进",
+    "collapseLevel1To5": "折叠到第 1-5 层",
+    "spotlightMode": "切换聚光灯专注模式",
+    "moveSibling": "在同级兄弟间上移 / 下移"
   },
   "versions": {
     "title": "版本历史",
@@ -259,6 +277,7 @@
     "mindmap": "思维导图",
     "logic": "逻辑图",
     "orgchart": "组织结构图",
+    "fishbone": "鱼骨图",
     "selectorLabel": "结构选择器",
     "current": "当前:"
   },
@@ -273,7 +292,11 @@
     "orgchartUp": "组织结构图(向上)",
     "orgchartRight": "组织结构图(向右)",
     "orgchartLeft": "组织结构图(向左)",
-    "timelineRight": "时间轴(向右)"
+    "timelineRight": "时间轴(向右)",
+    "fishboneRight": "鱼骨图(向右)",
+    "fishboneLeft": "鱼骨图(向左)",
+    "fishboneRightDesc": "主骨向右延伸的因果分析鱼骨图",
+    "fishboneLeftDesc": "主骨向左延伸的因果分析鱼骨图"
   },
   "themes": {
     "default": "青瓷微染",
@@ -304,7 +327,9 @@
     "orgchartHorizontal": "水平组织结构图",
     "orgchartHorizontalDesc": "从左到右的层级结构图",
     "timeline": "时间轴",
-    "timelineDesc": "一级节点沿水平主轴排布的时间轴布局"
+    "timelineDesc": "一级节点沿水平主轴排布的时间轴布局",
+    "fishbone": "鱼骨图",
+    "fishboneDesc": "因果分析鱼骨图布局，分支沿主骨斜向排布"
   },
   "store": {
     "draftRecovered": "已恢复未保存的本地草稿",
@@ -343,7 +368,18 @@
     "invalidHref": "请输入有效的 http/https/mailto 链接",
     "showCheckbox": "待办勾选框",
     "checkboxOn": "已开启",
-    "checkboxOff": "关闭"
+    "checkboxOff": "关闭",
+    "spacingTier": "间距密度",
+    "spacingCompact": "紧凑",
+    "spacingDefault": "标准",
+    "spacingSpacious": "宽松",
+    "taperedEdges": "层级渐变线宽",
+    "branchStructure": "子分支结构",
+    "branchStructureInherit": "跟随画布",
+    "preferredSide": "分支朝向",
+    "sideAuto": "自动均衡",
+    "sideLeft": "固定左侧",
+    "sideRight": "固定右侧"
   },
   "outline": {
     "dragToMove": "拖拽移动",
@@ -443,7 +479,13 @@
     "aiCloze": "AI 智能生成挖空",
     "aiClozePrompt": "请为以下知识点智能生成背诵挖空建议：",
     "aiAsk": "追问当前知识点",
-    "aiAskPrompt": "请深入讲解以下知识点："
+    "aiAskPrompt": "请深入讲解以下知识点：",
+    "branchStructure": "子分支结构",
+    "structureInherit": "跟随画布默认",
+    "pinSide": "平衡布局朝向",
+    "pinSideAuto": "自动均衡",
+    "pinSideLeft": "固定在左侧",
+    "pinSideRight": "固定在右侧"
   },
   "association": {
     "add": "添加关联线",
@@ -455,7 +497,12 @@
     "closeActions": "关闭",
     "labelPlaceholder": "标签",
     "doubleClickHint": "双击编辑",
-    "cancel": "取消"
+    "cancel": "取消",
+    "resetCurve": "重置为自动曲线",
+    "controlPointHint": "拖拽控制柄调整弧度，双击控制柄重置",
+    "arrowEnd": "单向箭头",
+    "arrowBoth": "双向箭头",
+    "arrowNone": "无箭头"
   },
   "refs": {
     "pickerTitle": "关联资源",

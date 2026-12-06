@@ -8,12 +8,12 @@
 import React, { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { Z_INDEX } from '@/config/zIndex';
+import { useMotionPresence } from '@/hooks/useMotionPresence';
 import { DsButton } from '@/components/ui/DsButton';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
-import { UiPresence } from '@/components/ui/UiPresence';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import {
   BACK_PRIORITY,
   registerBackHandler,
@@ -37,8 +37,10 @@ import {
 // 类型定义
 // ============================================================================
 
+type StructureDisplayCategoryId = Exclude<PresetCategory, 'custom'> | 'fishbone';
+
 interface CategoryConfig {
-  id: PresetCategory;
+  id: StructureDisplayCategoryId;
   name: string;
   icon: React.ReactNode;
 }
@@ -67,14 +69,93 @@ interface StructureSelectorProps {
 // 分类图标配置（名称由 i18n 动态提供）
 // ============================================================================
 
-const categoryIcons: Record<PresetCategory, React.ReactNode> = {
+const FishboneCategoryIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg
+    className={className}
+    width="16"
+    height="16"
+    viewBox="0 0 16 16"
+    fill="none"
+    aria-hidden="true"
+  >
+    <line
+      x1="2"
+      y1="8"
+      x2="12"
+      y2="8"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+    />
+    <rect x="11.5" y="5.5" width="3" height="5" rx="1" fill="currentColor" />
+    <line x1="4" y1="3" x2="6.8" y2="8" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+    <line x1="8" y1="3" x2="10.8" y2="8" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+    <line x1="5" y1="13" x2="7.8" y2="8" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+    <line x1="9" y1="13" x2="11.8" y2="8" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+  </svg>
+);
+
+const FishbonePresetIcon: React.FC<{
+  direction: IPreset['layoutDirection'];
+  className?: string;
+}> = ({ direction, className }) => {
+  const isLeft = direction === 'left';
+  return (
+    <svg
+      className={className}
+      width="40"
+      height="28"
+      viewBox="0 0 40 28"
+      fill="none"
+      data-testid={`mm-fishbone-icon-${isLeft ? 'left' : 'right'}`}
+      data-fishbone-direction={isLeft ? 'left' : 'right'}
+    >
+      <g transform={isLeft ? 'translate(40, 0) scale(-1, 1)' : undefined}>
+        {/* 尾鳍与水平主脊骨 */}
+        <path
+          d="M2.5 10.5 L5 14 L2.5 17.5"
+          stroke="currentColor"
+          strokeWidth="1.3"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <line
+          x1="5"
+          y1="14"
+          x2="30"
+          y2="14"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+        />
+        {/* 鱼头主干卡片 */}
+        <rect x="30" y="9.5" width="7.5" height="9" rx="2" fill="currentColor" />
+        {/* 上下交替斜向主骨肋与水平细骨刺 */}
+        <line x1="9" y1="4.5" x2="14.5" y2="14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        <line x1="7" y1="8" x2="10.8" y2="8" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" opacity="0.78" />
+        <line x1="19" y1="4.5" x2="24.5" y2="14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        <line x1="17" y1="8" x2="20.8" y2="8" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" opacity="0.78" />
+        <line x1="11.5" y1="23.5" x2="17" y2="14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        <line x1="9.5" y1="20" x2="13.3" y2="20" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" opacity="0.78" />
+        <line x1="21.5" y1="23.5" x2="27" y2="14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        <line x1="19.5" y1="20" x2="23.3" y2="20" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" opacity="0.78" />
+      </g>
+    </svg>
+  );
+};
+
+const categoryIcons: Record<StructureDisplayCategoryId, React.ReactNode> = {
   mindmap: <SquaresFour className="w-4 h-4" />,
   logic: <GitBranch className="w-4 h-4" />,
   orgchart: <Users className="w-4 h-4" />,
-  custom: <SquaresFour className="w-4 h-4" />,
+  fishbone: <FishboneCategoryIcon className="w-4 h-4" />,
 };
 
-const categoryIds: PresetCategory[] = ['mindmap', 'logic', 'orgchart'];
+const categoryIds: StructureDisplayCategoryId[] = ['mindmap', 'logic', 'orgchart', 'fishbone'];
+
+function isFishbonePreset(preset: IPreset): boolean {
+  return preset.layoutId === 'fishbone' || (preset.category as string) === 'fishbone';
+}
 
 // ============================================================================
 // 预设项组件
@@ -83,6 +164,10 @@ const categoryIds: PresetCategory[] = ['mindmap', 'logic', 'orgchart'];
 const PresetItem: React.FC<PresetItemProps> = ({ preset, isActive, onClick }) => {
   const { t } = useTranslation('mindmap');
   const resolvedName = t(preset.name);
+  const iconClassName = cn(
+    'transition-colors motion-reduce:transition-none',
+    isActive ? 'text-primary' : 'text-muted-foreground',
+  );
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -100,18 +185,21 @@ const PresetItem: React.FC<PresetItemProps> = ({ preset, isActive, onClick }) =>
             disabled={preset.locked}
             aria-pressed={isActive}
             aria-label={resolvedName}
+            data-preset-id={preset.id}
           >
             {/* 预设图标 */}
-            <PresetIcon
-              category={preset.category}
-              direction={preset.layoutDirection}
-              className={cn(
-                'transition-colors motion-reduce:transition-none',
-                isActive
-                  ? 'text-primary'
-                  : 'text-muted-foreground'
-              )}
-            />
+            {isFishbonePreset(preset) ? (
+              <FishbonePresetIcon
+                direction={preset.layoutDirection}
+                className={iconClassName}
+              />
+            ) : (
+              <PresetIcon
+                category={preset.category}
+                direction={preset.layoutDirection}
+                className={iconClassName}
+              />
+            )}
 
             {/* 选中标记 */}
             {isActive && (
@@ -172,7 +260,97 @@ const CategorySection: React.FC<{
 };
 
 // ============================================================================
-// 主组件
+// 仅在打开态或 inline 模式下挂载的面板体（避免外层关闭态订阅 Store 与预构建面板 JSX）
+// ============================================================================
+
+const StructureSelectorPanelBody: React.FC<{
+  isInline: boolean;
+  onSelectPreset: () => void;
+}> = ({ isInline, onSelectPreset }) => {
+  const { t } = useTranslation('mindmap');
+
+  const categories: CategoryConfig[] = useMemo(
+    () =>
+      categoryIds.map((id) => ({
+        id,
+        name: t(`structure.${id}`),
+        icon: categoryIcons[id],
+      })),
+    [t],
+  );
+
+  const layoutId = useMindMapStore((s) => s.layoutId);
+  const layoutDirection = useMindMapStore((s) => s.layoutDirection);
+  const applyPreset = useMindMapStore((s) => s.applyPreset);
+
+  const allPresets = useMemo(() => {
+    ensureInitialized();
+    return PresetRegistry.getAll();
+  }, []);
+
+  const getPresetsForCategory = useCallback(
+    (categoryId: StructureDisplayCategoryId): IPreset[] => {
+      if (categoryId === 'fishbone') {
+        return allPresets.filter(isFishbonePreset);
+      }
+      return allPresets.filter((p) => p.category === categoryId && !isFishbonePreset(p));
+    },
+    [allPresets],
+  );
+
+  const activePreset = useMemo(
+    () =>
+      allPresets.find(
+        (p) => p.layoutId === layoutId && p.layoutDirection === layoutDirection,
+      ) || null,
+    [allPresets, layoutId, layoutDirection],
+  );
+
+  const handlePresetSelect = useCallback(
+    (preset: IPreset) => {
+      if (!preset.locked) {
+        applyPreset(preset.id);
+        onSelectPreset();
+      }
+    },
+    [applyPreset, onSelectPreset],
+  );
+
+  return (
+    <>
+      {!isInline && (
+        <div className="mm-panel-heading">
+          <h3>{t('selectStructure')}</h3>
+          {activePreset && (
+            <span className="mm-panel-current">{t(activePreset.name)}</span>
+          )}
+        </div>
+      )}
+
+      {isInline && activePreset && (
+        <div className="mb-3 text-xs text-[var(--mm-text-secondary)]">
+          {t('structure.current')}{' '}
+          <span className="text-[var(--mm-primary)] font-medium">{t(activePreset.name)}</span>
+        </div>
+      )}
+
+      <div>
+        {categories.map((category) => (
+          <CategorySection
+            key={category.id}
+            category={category}
+            presets={getPresetsForCategory(category.id)}
+            activePreset={activePreset}
+            onPresetSelect={handlePresetSelect}
+          />
+        ))}
+      </div>
+    </>
+  );
+};
+
+// ============================================================================
+// 主组件（外层触发壳零 Store 订阅、零死 JSX 构建）
 // ============================================================================
 
 export const StructureSelector: React.FC<StructureSelectorProps> = ({
@@ -205,65 +383,21 @@ export const StructureSelector: React.FC<StructureSelectorProps> = ({
 
   // inline 模式下始终显示面板
   const isInline = placement === 'inline';
+  const presence = useMotionPresence(isOpen && !isInline, {
+    exitMs: 150,
+    enter: 'animation',
+  });
 
-  // 构建分类配置（使用 i18n）
-  const categories: CategoryConfig[] = useMemo(() => 
-    categoryIds.map((id) => ({
-      id,
-      name: t(`structure.${id}`),
-      icon: categoryIcons[id],
-    })),
-    [t]
-  );
-
-  // 确保模块已初始化
-  useEffect(() => {
-    ensureInitialized();
-  }, []);
-
-  // 从 store 获取状态
-  const layoutId = useMindMapStore((s) => s.layoutId);
-  const layoutDirection = useMindMapStore((s) => s.layoutDirection);
-  const applyPreset = useMindMapStore((s) => s.applyPreset);
-
-  // 获取所有预设（在组件挂载时获取，确保初始化已完成）
-  const allPresets = useMemo(() => {
-    ensureInitialized();
-    return PresetRegistry.getAll();
-  }, []);
-
-  // 获取所有分类的预设
-  const getPresetsForCategory = useCallback((categoryId: PresetCategory): IPreset[] => {
-    return allPresets.filter((p) => p.category === categoryId);
-  }, [allPresets]);
-
-  // 查找当前激活的预设
-  const findActivePreset = useCallback((): IPreset | null => {
-    return (
-      allPresets.find(
-        (p) => p.layoutId === layoutId && p.layoutDirection === layoutDirection
-      ) || null
-    );
-  }, [allPresets, layoutId, layoutDirection]);
-
-  const activePreset = findActivePreset();
-
-  // 处理预设选择
-  const handlePresetSelect = useCallback(
-    (preset: IPreset) => {
-      if (!preset.locked) {
-        applyPreset(preset.id);
-        if (!isInline) {
-          setIsOpen(false);
-        }
-        onSelect?.();
-      }
-    },
-    [applyPreset, isInline, onSelect, setIsOpen]
-  );
+  const handleSelectComplete = useCallback(() => {
+    if (!isInline) {
+      setIsOpen(false);
+    }
+    onSelect?.();
+  }, [isInline, onSelect, setIsOpen]);
 
   // 处理点击外部关闭
   useEffect(() => {
+    if (!isOpen || isInline) return;
     const handleClickOutside = (event: MouseEvent) => {
       if (
         panelRef.current &&
@@ -274,11 +408,9 @@ export const StructureSelector: React.FC<StructureSelectorProps> = ({
       }
     };
 
-    if (isOpen) {
-      document.addEventListener('mousedown', handleClickOutside);
-      return () => document.removeEventListener('mousedown', handleClickOutside);
-    }
-  }, [isOpen, setIsOpen]);
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isInline, isOpen, setIsOpen]);
 
   // 处理键盘事件（capture 阶段优先消费 Escape，避免透传触发外层演示/背诵退出）
   useEffect(() => {
@@ -358,52 +490,11 @@ export const StructureSelector: React.FC<StructureSelectorProps> = ({
     };
   }, [isOpen, isInline, placement]);
 
-  // 面板内容（共用）
-  const panelContent = (
-    <>
-      {/* 标题栏 - inline 模式下隐藏 */}
-      {!isInline && (
-        <div className="mm-panel-heading">
-          <h3>
-            {t('selectStructure')}
-          </h3>
-          {activePreset && (
-            <span className="mm-panel-current">
-              {t(activePreset.name)}
-            </span>
-          )}
-        </div>
-      )}
-
-      {/* 当前选中 - inline 模式显示 */}
-      {isInline && activePreset && (
-        <div className="mb-3 text-xs text-[var(--mm-text-secondary)]">
-          {t('structure.current')} <span className="text-[var(--mm-primary)] font-medium">{t(activePreset.name)}</span>
-        </div>
-      )}
-
-      {/* 分类列表 */}
-      <div>
-        {categories.map((category) => (
-          <CategorySection
-            key={category.id}
-            category={category}
-            presets={getPresetsForCategory(category.id)}
-            activePreset={activePreset}
-            onPresetSelect={handlePresetSelect}
-          />
-        ))}
-      </div>
-
-      {/* 底部「选择不同结构可改变导图的布局方式」只是复述标题，已去掉 */}
-    </>
-  );
-
   // inline 模式：直接渲染面板内容
   if (isInline) {
     return (
       <div className={cn('p-2', className)}>
-        {panelContent}
+        <StructureSelectorPanelBody isInline onSelectPreset={handleSelectComplete} />
       </div>
     );
   }
@@ -418,7 +509,6 @@ export const StructureSelector: React.FC<StructureSelectorProps> = ({
           onClick={() => setIsOpen(!isOpen)}
           className={cn(
             'flex items-center gap-2 px-2 h-7 rounded',
-            // 触控目标：视觉保持 28px（工具栏空间受限），触屏用透明伪元素把命中区扩到 ≥44px（28 + 2×8）
             "relative [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2 [@media(pointer:coarse)]:after:content-['']",
             'bg-transparent border border-transparent',
             'hover:bg-[var(--mm-bg-hover)]',
@@ -441,15 +531,17 @@ export const StructureSelector: React.FC<StructureSelectorProps> = ({
         </DsButton>
       )}
 
-      {/* 弹出面板（Portal + fixed 锚点定位，彻底免受 <= 520px 工具栏 overflow-x 裁切） */}
-      {typeof document !== 'undefined' &&
+      {/* 弹出面板（仅在 presence.mounted 时挂载并订阅 Store） */}
+      {presence.mounted &&
+        typeof document !== 'undefined' &&
         createPortal(
-          <UiPresence
-            open={isOpen}
-            inClass="ui-zoom-fade-in"
-            outClass="ui-zoom-fade-out"
-            exitMs={150}
-            className="mindmap-container fixed mm-settings-popover mm-structure-popover"
+          <div
+            data-state={presence.exiting ? 'closed' : 'open'}
+            aria-hidden={presence.exiting ? true : undefined}
+            className={cn(
+              presence.exiting ? 'ui-zoom-fade-out' : 'ui-zoom-fade-in',
+              'mindmap-container fixed mm-settings-popover mm-structure-popover',
+            )}
             style={{
               zIndex: Z_INDEX.popover,
               left: popoverPos?.left ?? 0,
@@ -459,17 +551,16 @@ export const StructureSelector: React.FC<StructureSelectorProps> = ({
             }}
             data-testid="mm-structure-popover"
           >
-            <CustomScrollArea
+            <ScrollArea
               ref={panelRef}
               className="h-full w-full"
-              viewportClassName="mm-settings-popover-viewport p-2"
+              viewportClassName="h-full max-h-[inherit] min-h-0 w-full min-w-0 mm-settings-popover-viewport p-2"
               role="dialog"
               aria-label={t('structure.selectorLabel')}
-              fullHeight={false}
             >
-              {panelContent}
-            </CustomScrollArea>
-          </UiPresence>,
+              <StructureSelectorPanelBody isInline={false} onSelectPreset={handleSelectComplete} />
+            </ScrollArea>
+          </div>,
           document.body,
         )}
     </div>

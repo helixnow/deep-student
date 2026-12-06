@@ -4,6 +4,7 @@
  * 支持向左和向右两种方向的单向树形布局
  */
 
+import type React from 'react';
 import type { Node, Edge } from '@xyflow/react';
 import type { MindMapNode, LayoutConfig, LayoutResult, NodeStyle } from '../../types';
 import type { LayoutCategory, LayoutDirection } from '../../registry/types';
@@ -11,16 +12,23 @@ import type { LayoutBoundsWithMeta } from '../../registry/types';
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
 import { getDepthHorizontalGap, getDepthVerticalGap } from '../../constants/layout';
 import {
+  applySpacingTierToConfig,
   calculateSubtreeHeight,
   calculateNodeWidth,
   calculateNodeHeight,
-  calculateBounds,
+  calculatePlacedNodesBounds,
   resolveSubtreeOverlaps,
   recenterParents,
   normalizeLayoutRoot,
 } from '../../utils/layout/helpers';
+import { isTreeDepthExceeded } from '../../utils/layout/countDescendants';
 import { compactSiblingSubtrees, isCompactionEnabled } from '../../utils/layout/compactTree';
 import { BaseLayoutEngine, MAX_TREE_DEPTH } from '../base/LayoutEngine';
+import { FishboneEdge } from '../fishbone/FishboneLayoutEngine';
+import {
+  composeMixedSubtreeLayout,
+  registerStructureEngineFallback,
+} from '../mixedSubtreeComposer';
 
 /** 节点数据类型 */
 interface TreeNodeData extends Record<string, unknown> {
@@ -51,6 +59,9 @@ export class TreeLayoutEngine extends BaseLayoutEngine {
   readonly category: LayoutCategory = 'mindmap';
   readonly directions: LayoutDirection[] = ['right', 'left'];
   readonly defaultDirection: LayoutDirection = 'right';
+  readonly customEdgeTypes: Record<string, React.ComponentType<any>> = {
+    fishbone: FishboneEdge,
+  };
 
   /**
    * 计算树形布局
@@ -64,28 +75,36 @@ export class TreeLayoutEngine extends BaseLayoutEngine {
     config: LayoutConfig = DEFAULT_LAYOUT_CONFIG,
     direction: LayoutDirection = this.defaultDirection
   ): LayoutResult {
-    // 入口防御：children 缺失时补空数组
+    // 入口防御：children 缺失时补空数组，并按 spacingTier 缩放间距
     root = normalizeLayoutRoot(root);
+    config = applySpacingTierToConfig(config);
     const validDirection = this.getValidDirection(direction);
     const isLeftDirection = validDirection === 'left';
 
+    const mixedResult = composeMixedSubtreeLayout({
+      root,
+      config,
+      defaultBranchSide: isLeftDirection ? 'left' : 'right',
+      runHostLayout: (proxyRoot, macroConfig) =>
+        this.calculateCore(proxyRoot, macroConfig, isLeftDirection),
+    });
+    if (mixedResult) {
+      return mixedResult;
+    }
+
+    return this.calculateCore(root, config, isLeftDirection);
+  }
+
+  private calculateCore(
+    root: MindMapNode,
+    config: LayoutConfig,
+    isLeftDirection: boolean
+  ): LayoutResult {
+
     const nodes: Node<TreeNodeData>[] = [];
     const edges: Edge[] = [];
-    const mindmapNodeById = new Map<string, MindMapNode>();
-    // 深度超限截断标记（随 bounds 返回，供上层提示）
-    let truncated = false;
-
-    // ★ P0 修复：添加深度限制，防止栈溢出
-    const collectMindMapNode = (current: MindMapNode, depth: number = 0) => {
-      if (depth > MAX_TREE_DEPTH) {
-        console.warn(`[TreeLayoutEngine] Tree depth exceeds limit (${MAX_TREE_DEPTH})`);
-        truncated = true;
-        return;
-      }
-      mindmapNodeById.set(current.id, current);
-      current.children?.forEach(child => collectMindMapNode(child, depth + 1));
-    };
-    collectMindMapNode(root, 0);
+    // 深度超限截断标记（随 bounds 返回，供上层提示；折叠深树由 countDescendants 缓存 O(1) 兜底检测）
+    let truncated = isTreeDepthExceeded(root);
 
     /**
      * 递归布局节点
@@ -211,20 +230,14 @@ export class TreeLayoutEngine extends BaseLayoutEngine {
       compactSiblingSubtrees(root, nodesById, config, true);
     }
 
-    // 重新计算边界
-    // ★ P0 修复：宽度估算传入 isRoot，保证 bounds 与实际渲染宽度一致
-    const layoutBoxes = nodes.map(node => {
-      const mmNode = mindmapNodeById.get(node.id);
-      const isRootNode = !!node.data?.isRoot || node.type === 'rootNode';
-      const width = mmNode ? calculateNodeWidth(mmNode, config, isRootNode) : config.nodeMinWidth;
-      const height = mmNode ? calculateNodeHeight(mmNode, isRootNode, config) : config.nodeHeight;
-      return { x: node.position.x, y: node.position.y, width, height };
-    });
+    // 直接从已布局节点的最终坐标与自身尺寸单趟计算边界（零中间数组分配、零重复测宽测高）
     const bounds: LayoutBoundsWithMeta = {
-      ...calculateBounds(layoutBoxes),
+      ...calculatePlacedNodesBounds(nodes),
       ...(truncated ? { truncated: true } : {}),
     };
 
     return { nodes, edges, bounds };
   }
 }
+
+registerStructureEngineFallback('tree', () => new TreeLayoutEngine());

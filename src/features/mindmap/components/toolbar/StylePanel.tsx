@@ -1,25 +1,34 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { Z_INDEX } from '@/config/zIndex';
+import { useMotionPresence } from '@/hooks/useMotionPresence';
 import { DsButton } from '@/components/ui/DsButton';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import {
   BACK_PRIORITY,
   registerBackHandler,
 } from '@/app/navigation/androidBackCoordinator';
-import { useMindMapStore } from '../../store';
+import { useMindMapStore, useMindMapStoreApi } from '../../store';
+import { getCachedNodeIndex } from '../../store/mindmapStoreHelpers';
+import type { MindMapBatchNodeUpdate } from '../../store/mindmapStoreTypes';
 import { useMindMapIsActive } from '../../MindMapActiveContext';
 import { StyleRegistry } from '../../registry';
 import { ensureInitialized } from '../../init';
-import { findNodeById } from '../../utils/node/find';
-import type { MindMapNode, NodeStyle, UpdateNodeParams } from '../../types';
+import type {
+  MindMapNode,
+  NodeStyle,
+  SpacingTier,
+  SubtreeStructureClass,
+  UpdateNodeParams,
+} from '../../types';
 import {
   Palette,
   CaretDown,
   Check,
+  GitBranch,
   TextT,
   TextB,
   TextItalic,
@@ -38,26 +47,36 @@ import {
 // ============================================================================
 import { getFullTextColors, getFullBgColors } from '../../constants';
 import { useMindMapDarkMode, useMindMapTheme } from '../../hooks/useMindMapTheme';
-import { useImeCompositionGuard } from '../../hooks/useImeCompositionGuard';
+import { useImeCompositionGuard, type ImeCompositionGuard } from '../../hooks/useImeCompositionGuard';
 import type { IStyleTheme } from '../../registry/types';
 
 const PRIORITY_LEVELS = [1, 2, 3, 4, 5, 6] as const;
 const PROGRESS_STEPS = [0, 25, 50, 75, 100] as const;
-
-/** 计算节点在树中的深度（Root = 0, L1 = 1, L2+ >= 2） */
-function findNodeWithDepth(
-  root: MindMapNode | undefined,
-  nodeId: string,
-  depth = 0,
-): { node: MindMapNode; depth: number } | null {
-  if (!root) return null;
-  if (root.id === nodeId) return { node: root, depth };
-  for (const child of root.children ?? []) {
-    const found = findNodeWithDepth(child, nodeId, depth + 1);
-    if (found) return found;
-  }
-  return null;
-}
+const SPACING_TIERS: ReadonlyArray<{ value: SpacingTier; labelKey: string }> = [
+  { value: 'compact', labelKey: 'style.spacingCompact' },
+  { value: 'default', labelKey: 'style.spacingDefault' },
+  { value: 'spacious', labelKey: 'style.spacingSpacious' },
+];
+const SUBTREE_STRUCTURE_OPTIONS: ReadonlyArray<{
+  value: SubtreeStructureClass | null;
+  labelKey: string;
+}> = [
+  { value: null, labelKey: 'style.branchStructureInherit' },
+  { value: 'tree', labelKey: 'layouts.tree' },
+  { value: 'logic-tree', labelKey: 'layouts.logicTree' },
+  { value: 'orgchart-vertical', labelKey: 'layouts.orgchartVertical' },
+  { value: 'orgchart-horizontal', labelKey: 'layouts.orgchartHorizontal' },
+  { value: 'timeline', labelKey: 'layouts.timeline' },
+  { value: 'fishbone', labelKey: 'layouts.fishbone' },
+];
+const PREFERRED_SIDE_OPTIONS: ReadonlyArray<{
+  value: 'left' | 'right' | null;
+  labelKey: string;
+}> = [
+  { value: null, labelKey: 'style.sideAuto' },
+  { value: 'left', labelKey: 'style.sideLeft' },
+  { value: 'right', labelKey: 'style.sideRight' },
+];
 
 /** 按节点真实层级与当前主题推算默认字号（Root 18 / L1 15 / L2+ 14） */
 function resolveDefaultFontSize(depth: number, theme: IStyleTheme | undefined): number {
@@ -160,56 +179,35 @@ const ColorPicker: React.FC<{
 );
 
 // ============================================================================
-// 主组件
+// 仅在打开态或 inline 模式下挂载的面板体（外层触发按钮零 Store 订阅、零死 JSX 构建）
 // ============================================================================
-export const StyleSettings: React.FC<{
-  className?: string;
-  trigger?: React.ReactNode;
-  placement?: 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right' | 'inline';
-  /** 受控模式：面板开关状态 */
-  open?: boolean;
-  /** 受控模式：面板开关状态变化回调 */
-  onOpenChange?: (open: boolean) => void;
-}> = ({ className, trigger, placement = 'bottom-right', open: controlledOpen, onOpenChange }) => {
+const StyleSettingsPanelBody: React.FC<{
+  hrefImeGuard: ImeCompositionGuard;
+}> = ({ hrefImeGuard }) => {
   const { t } = useTranslation('mindmap');
   const isDark = useMindMapDarkMode();
   const textColors = useMemo(() => getFullTextColors(isDark) as unknown as string[], [isDark]);
   const presetColors = useMemo(() => getFullBgColors(isDark) as unknown as string[], [isDark]);
-  const isMindMapActive = useMindMapIsActive();
-  const [internalOpen, setInternalOpen] = useState(false);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLDivElement>(null);
-  // Portal fixed 锚点定位（防止 <= 520px 工具栏横向滚动容器裁切样式设置面板）
-  const [popoverPos, setPopoverPos] = useState<{
-    left: number;
-    top: number;
-    maxHeight: number;
-  } | null>(null);
-  const {
-    onCompositionStart: onHrefCompositionStart,
-    onCompositionEnd: onHrefCompositionEnd,
-    isComposingKeyEvent: isHrefComposingKeyEvent,
-  } = useImeCompositionGuard();
+  const storeApi = useMindMapStoreApi();
 
-  // 受控/非受控模式
-  const isControlled = controlledOpen !== undefined;
-  const isOpen = isControlled ? controlledOpen : internalOpen;
-  const setIsOpen = useCallback((next: boolean) => {
-    if (!isControlled) setInternalOpen(next);
-    onOpenChange?.(next);
-  }, [isControlled, onOpenChange]);
-
-  // inline 模式下始终显示面板
-  const isInline = placement === 'inline';
-
-  // Store actions
   const styleId = useMindMapStore((s) => s.styleId);
   const setStyleId = useMindMapStore((s) => s.setStyleId);
+  const spacingTier = useMindMapStore((s) => s.spacingTier);
+  const setSpacingTier = useMindMapStore((s) => s.setSpacingTier);
+  const taperedEdges = useMindMapStore((s) => s.taperedEdges);
+  const setTaperedEdges = useMindMapStore((s) => s.setTaperedEdges);
+  const layoutId = useMindMapStore((s) => s.layoutId);
+  const layoutDirection = useMindMapStore((s) => s.layoutDirection);
   const focusedNodeId = useMindMapStore((s) => s.focusedNodeId);
   const selection = useMindMapStore((s) => s.selection);
   const updateNode = useMindMapStore((s) => s.updateNode);
   const mindMapDocument = useMindMapStore((s) => s.document);
   const activeTheme = useMindMapTheme(styleId);
+
+  const effectiveSpacingTier: SpacingTier = spacingTier ?? 'default';
+  const effectiveTaperedEdges = taperedEdges ?? true;
+  const isBalancedCanvasLayout =
+    layoutId === 'balanced' || layoutId === 'logic-balanced' || layoutDirection === 'both';
 
   // 支持多选批量改样式：selection 非空优先，否则回退 focusedNodeId
   const targetIds = useMemo(() => {
@@ -217,15 +215,23 @@ export const StyleSettings: React.FC<{
     return focusedNodeId ? [focusedNodeId] : [];
   }, [selection, focusedNodeId]);
 
-  // 获取代表节点及其层级深度
+  const treeIndex = useMemo(
+    () => (mindMapDocument?.root ? getCachedNodeIndex(mindMapDocument.root) : null),
+    [mindMapDocument?.root],
+  );
+
+  // 获取代表节点及其层级深度（O(1) 缓存索引命中）
   const primaryEntry = useMemo(() => {
-    if (!mindMapDocument?.root) return null;
+    if (!treeIndex) return null;
     for (const id of targetIds) {
-      const found = findNodeWithDepth(mindMapDocument.root, id);
-      if (found) return found;
+      const node = treeIndex.nodeById.get(id);
+      if (node) {
+        const depth = treeIndex.depthById.get(id) ?? 0;
+        return { node, depth };
+      }
     }
     return null;
-  }, [mindMapDocument, targetIds]);
+  }, [treeIndex, targetIds]);
 
   const primaryNode = primaryEntry?.node ?? null;
   const defaultFontSize = useMemo(
@@ -241,11 +247,6 @@ export const StyleSettings: React.FC<{
     setHrefInvalid(false);
   }, [primaryNode?.id, primaryNode?.href]);
 
-  // 确保模块已初始化
-  useEffect(() => {
-    ensureInitialized();
-  }, []);
-
   // 获取所有主题，并在暗色模式下解析对应的真实暗色变体用于缩略图预览
   const themeEntries = useMemo(() => {
     ensureInitialized();
@@ -260,25 +261,28 @@ export const StyleSettings: React.FC<{
     });
   }, [isDark]);
 
-  // 批量更新节点：首节点记录历史，其余 skipHistory: true，聚合为单步 Undo
+  // 批量更新节点：单事务 updateNodesBatch({ coalesceKey: null })，兼容回退逐个 updateNode
   const applyBatchNodeUpdates = useCallback(
     (buildPatch: (node: MindMapNode) => UpdateNodeParams | null) => {
-      if (!mindMapDocument?.root || targetIds.length === 0) return;
-      let recordedHistory = false;
+      if (!treeIndex || targetIds.length === 0) return;
+      const updates: MindMapBatchNodeUpdate[] = [];
       for (const id of targetIds) {
-        const node = findNodeById(mindMapDocument.root, id);
+        const node = treeIndex.nodeById.get(id);
         if (!node) continue;
         const patch = buildPatch(node);
-        if (!patch) continue;
-        if (!recordedHistory) {
-          updateNode(id, patch, { coalesceKey: null });
-          recordedHistory = true;
-        } else {
-          updateNode(id, patch, { skipHistory: true });
-        }
+        if (patch) updates.push({ nodeId: id, patch });
+      }
+      if (updates.length === 0) return;
+      const storeState = storeApi.getState();
+      if (typeof storeState.updateNodesBatch === 'function') {
+        storeState.updateNodesBatch(updates, { coalesceKey: null });
+      } else {
+        updates.forEach(({ nodeId, patch }, idx) => {
+          updateNode(nodeId, patch, idx === 0 ? { coalesceKey: null } : { skipHistory: true });
+        });
       }
     },
-    [mindMapDocument, targetIds, updateNode],
+    [storeApi, targetIds, treeIndex, updateNode],
   );
 
   const handleNodeStyleUpdate = useCallback(
@@ -303,102 +307,13 @@ export const StyleSettings: React.FC<{
     applyBatchNodeUpdates(() => ({ href: normalized }));
   }, [applyBatchNodeUpdates, hrefDraft]);
 
-  // 点击外部关闭
-  useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (
-        panelRef.current &&
-        !panelRef.current.contains(event.target as Node) &&
-        !triggerRef.current?.contains(event.target as Node)
-      ) {
-        setIsOpen(false);
-      }
-    };
+  const {
+    onCompositionStart: onHrefCompositionStart,
+    onCompositionEnd: onHrefCompositionEnd,
+    isComposingKeyEvent: isHrefComposingKeyEvent,
+  } = hrefImeGuard;
 
-    if (isOpen) {
-      document.addEventListener('mousedown', handleClickOutside);
-      return () => document.removeEventListener('mousedown', handleClickOutside);
-    }
-  }, [isOpen, setIsOpen]);
-
-  useEffect(() => {
-    if (!isOpen || isInline) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || isHrefComposingKeyEvent(event)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      setIsOpen(false);
-      triggerRef.current?.querySelector<HTMLElement>('button')?.focus();
-    };
-    document.addEventListener('keydown', handleKeyDown, true);
-    return () => document.removeEventListener('keydown', handleKeyDown, true);
-  }, [isHrefComposingKeyEvent, isInline, isOpen, setIsOpen]);
-
-  useEffect(() => {
-    if (!isOpen || isInline || !isMindMapActive) return;
-    return registerBackHandler(() => {
-      setIsOpen(false);
-      return true;
-    }, BACK_PRIORITY.overlay);
-  }, [isInline, isMindMapActive, isOpen, setIsOpen]);
-
-  // Portal fixed 锚点定位与视口钳位：resize 与祖先滚动时实时重算，杜绝窄屏工具栏裁切
-  useLayoutEffect(() => {
-    if (!isOpen || isInline) return;
-    const measure = () => {
-      const triggerEl = triggerRef.current;
-      if (!triggerEl) return;
-      const rect = triggerEl.getBoundingClientRect();
-      const margin = 8;
-      const gap = 8;
-      const panelWidth = panelRef.current?.offsetWidth || 296;
-      const panelHeight = panelRef.current?.offsetHeight || 0;
-      const isLeftAligned = placement === 'bottom-left' || placement === 'top-left';
-      const isTopAligned = placement === 'top-left' || placement === 'top-right';
-
-      const rawLeft = isLeftAligned ? rect.left : rect.right - panelWidth;
-      const maxLeft = Math.max(margin, window.innerWidth - margin - panelWidth);
-      const left = Math.min(Math.max(rawLeft, margin), maxLeft);
-
-      let top: number;
-      let maxHeight: number;
-      if (isTopAligned) {
-        maxHeight = Math.max(160, Math.min(680, Math.floor(rect.top - gap - margin)));
-        const effectiveHeight = panelHeight > 0 ? Math.min(panelHeight, maxHeight) : maxHeight;
-        top = Math.max(margin, rect.top - gap - effectiveHeight);
-      } else {
-        const rawTop = rect.bottom + gap;
-        maxHeight = Math.max(160, Math.min(680, Math.floor(window.innerHeight - rawTop - margin)));
-        top = Math.min(Math.max(margin, rawTop), Math.max(margin, window.innerHeight - margin - 160));
-      }
-
-      setPopoverPos((prev) =>
-        prev && prev.left === left && prev.top === top && prev.maxHeight === maxHeight
-          ? prev
-          : { left, top, maxHeight },
-      );
-    };
-
-    const handleScroll = (event: Event) => {
-      if (panelRef.current && event.target instanceof Node && panelRef.current.contains(event.target)) {
-        return;
-      }
-      measure();
-    };
-
-    measure();
-    const frameId = requestAnimationFrame(measure);
-    window.addEventListener('resize', measure, { passive: true });
-    window.addEventListener('scroll', handleScroll, { capture: true, passive: true });
-    return () => {
-      cancelAnimationFrame(frameId);
-      window.removeEventListener('resize', measure);
-      window.removeEventListener('scroll', handleScroll, true);
-    };
-  }, [isOpen, isInline, placement]);
-
-  // 面板内容（共用）
-  const panelContent = (
+  return (
     <div className="mm-style-panel">
       {/* 全局主题 */}
       <div>
@@ -423,6 +338,61 @@ export const StyleSettings: React.FC<{
             </DsButton>
           ))}
         </div>
+      </div>
+
+      {/* 画布间距密度与层级渐变线宽 */}
+      <div className="space-y-2 pt-2">
+        <div className="space-y-1">
+          <div className="mm-style-label">{t('style.spacingTier')}</div>
+          <div
+            className="grid grid-cols-3 gap-1"
+            role="group"
+            aria-label={t('style.spacingTier')}
+            data-testid="mm-style-spacing-tier"
+          >
+            {SPACING_TIERS.map(({ value, labelKey }) => {
+              const active = effectiveSpacingTier === value;
+              return (
+                <DsButton
+                  key={value}
+                  variant="ghost"
+                  className={cn(
+                    '!h-7 px-2 rounded-[var(--mm-radius-control,5px)] text-xs border transition-colors motion-reduce:transition-none justify-center',
+                    active
+                      ? 'border-[var(--mm-primary)] bg-[var(--mm-primary-soft)] text-[var(--mm-primary)] font-medium'
+                      : 'border-[var(--mm-border)] text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
+                  )}
+                  aria-pressed={active}
+                  onClick={() => setSpacingTier?.(value)}
+                  data-testid={`mm-style-spacing-${value}`}
+                >
+                  {t(labelKey)}
+                </DsButton>
+              );
+            })}
+          </div>
+        </div>
+
+        <DsButton
+          variant="ghost"
+          role="switch"
+          aria-checked={Boolean(effectiveTaperedEdges)}
+          className={cn(
+            'flex w-full items-center justify-between gap-2 rounded-[var(--mm-radius-control,5px)] border px-2 py-1.5 !h-auto text-xs transition-colors motion-reduce:transition-none',
+            effectiveTaperedEdges
+              ? 'border-[var(--mm-primary)] bg-[var(--mm-primary-soft)] text-[var(--mm-primary)] font-medium'
+              : 'border-[var(--mm-border)] text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
+          )}
+          onClick={() => setTaperedEdges?.(!effectiveTaperedEdges)}
+          data-testid="mm-style-tapered-edges"
+        >
+          <span>{t('style.taperedEdges')}</span>
+          <span className="text-2xs opacity-80">
+            {effectiveTaperedEdges
+              ? t('style.checkboxOn', { defaultValue: '已开启' })
+              : t('style.checkboxOff', { defaultValue: '关闭' })}
+          </span>
+        </DsButton>
       </div>
 
       <div className="mm-panel-separator" />
@@ -721,6 +691,82 @@ export const StyleSettings: React.FC<{
                   : t('style.checkboxOff', { defaultValue: '关闭' })}
               </span>
             </button>
+
+            {/* 单选非根节点：异构子分支结构 + 平衡布局固定左右侧 */}
+            {targetIds.length === 1 && primaryEntry && primaryEntry.depth > 0 && (
+              <div className="space-y-2.5 pt-1" data-testid="mm-style-heterogeneous-section">
+                <div className="space-y-1">
+                  <div className="mm-style-label flex items-center gap-1">
+                    <GitBranch size={12} />
+                    <span>{t('style.branchStructure')}</span>
+                  </div>
+                  <div
+                    className="flex flex-wrap items-center gap-1"
+                    role="group"
+                    aria-label={t('style.branchStructure')}
+                    data-testid="mm-style-branch-structure"
+                  >
+                    {SUBTREE_STRUCTURE_OPTIONS.map((opt) => {
+                      const currentStructure = primaryNode.structureClass ?? null;
+                      const active = currentStructure === opt.value;
+                      const slug = opt.value ?? 'inherit';
+                      return (
+                        <DsButton
+                          key={slug}
+                          variant="ghost"
+                          className={cn(
+                            '!h-6 px-2 rounded-[var(--mm-radius-control,5px)] text-2xs border transition-colors motion-reduce:transition-none',
+                            active
+                              ? 'border-[var(--mm-primary)] bg-[var(--mm-primary-soft)] text-[var(--mm-primary)] font-medium'
+                              : 'border-[var(--mm-border)] text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
+                          )}
+                          aria-pressed={active}
+                          onClick={() => updateNode(primaryNode.id, { structureClass: opt.value })}
+                          data-testid={`mm-style-structure-${slug}`}
+                        >
+                          {t(opt.labelKey)}
+                        </DsButton>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {primaryEntry.depth === 1 && isBalancedCanvasLayout && (
+                  <div className="space-y-1">
+                    <div className="mm-style-label">{t('style.preferredSide')}</div>
+                    <div
+                      className="grid grid-cols-3 gap-1"
+                      role="group"
+                      aria-label={t('style.preferredSide')}
+                      data-testid="mm-style-preferred-side"
+                    >
+                      {PREFERRED_SIDE_OPTIONS.map((opt) => {
+                        const currentSide = primaryNode.preferredSide ?? null;
+                        const active = currentSide === opt.value;
+                        const slug = opt.value ?? 'auto';
+                        return (
+                          <DsButton
+                            key={slug}
+                            variant="ghost"
+                            className={cn(
+                              '!h-6 px-1.5 rounded-[var(--mm-radius-control,5px)] text-2xs border transition-colors motion-reduce:transition-none justify-center',
+                              active
+                                ? 'border-[var(--mm-primary)] bg-[var(--mm-primary-soft)] text-[var(--mm-primary)] font-medium'
+                                : 'border-[var(--mm-border)] text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
+                            )}
+                            aria-pressed={active}
+                            onClick={() => updateNode(primaryNode.id, { preferredSide: opt.value })}
+                            data-testid={`mm-style-side-${slug}`}
+                          >
+                            {t(opt.labelKey)}
+                          </DsButton>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       ) : (
@@ -730,12 +776,146 @@ export const StyleSettings: React.FC<{
       )}
     </div>
   );
+};
+
+// ============================================================================
+// 主组件（外层触发按钮零 Store 订阅、零死 JSX 构建）
+// ============================================================================
+export const StyleSettings: React.FC<{
+  className?: string;
+  trigger?: React.ReactNode;
+  placement?: 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right' | 'inline';
+  /** 受控模式：面板开关状态 */
+  open?: boolean;
+  /** 受控模式：面板开关状态变化回调 */
+  onOpenChange?: (open: boolean) => void;
+}> = ({ className, trigger, placement = 'bottom-right', open: controlledOpen, onOpenChange }) => {
+  const { t } = useTranslation('mindmap');
+  const isMindMapActive = useMindMapIsActive();
+  const [internalOpen, setInternalOpen] = useState(false);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLDivElement>(null);
+  const [popoverPos, setPopoverPos] = useState<{
+    left: number;
+    top: number;
+    maxHeight: number;
+  } | null>(null);
+  const hrefImeGuard = useImeCompositionGuard();
+  const { isComposingKeyEvent: isHrefComposingKeyEvent } = hrefImeGuard;
+
+  // 受控/非受控模式
+  const isControlled = controlledOpen !== undefined;
+  const isOpen = isControlled ? controlledOpen : internalOpen;
+  const setIsOpen = useCallback((next: boolean) => {
+    if (!isControlled) setInternalOpen(next);
+    onOpenChange?.(next);
+  }, [isControlled, onOpenChange]);
+
+  // inline 模式下始终显示面板
+  const isInline = placement === 'inline';
+  const presence = useMotionPresence(isOpen && !isInline, {
+    exitMs: 150,
+    enter: 'animation',
+  });
+
+  // 点击外部关闭
+  useEffect(() => {
+    if (!isOpen || isInline) return;
+    const handleClickOutside = (event: MouseEvent) => {
+      if (
+        panelRef.current &&
+        !panelRef.current.contains(event.target as Node) &&
+        !triggerRef.current?.contains(event.target as Node)
+      ) {
+        setIsOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isInline, isOpen, setIsOpen]);
+
+  useEffect(() => {
+    if (!isOpen || isInline) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || isHrefComposingKeyEvent(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setIsOpen(false);
+      triggerRef.current?.querySelector<HTMLElement>('button')?.focus();
+    };
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => document.removeEventListener('keydown', handleKeyDown, true);
+  }, [isHrefComposingKeyEvent, isInline, isOpen, setIsOpen]);
+
+  useEffect(() => {
+    if (!isOpen || isInline || !isMindMapActive) return;
+    return registerBackHandler(() => {
+      setIsOpen(false);
+      return true;
+    }, BACK_PRIORITY.overlay);
+  }, [isInline, isMindMapActive, isOpen, setIsOpen]);
+
+  // Portal fixed 锚点定位与视口钳位：resize 与祖先滚动时实时重算，杜绝窄屏工具栏裁切
+  useLayoutEffect(() => {
+    if (!isOpen || isInline) return;
+    const measure = () => {
+      const triggerEl = triggerRef.current;
+      if (!triggerEl) return;
+      const rect = triggerEl.getBoundingClientRect();
+      const margin = 8;
+      const gap = 8;
+      const panelWidth = panelRef.current?.offsetWidth || 296;
+      const panelHeight = panelRef.current?.offsetHeight || 0;
+      const isLeftAligned = placement === 'bottom-left' || placement === 'top-left';
+      const isTopAligned = placement === 'top-left' || placement === 'top-right';
+
+      const rawLeft = isLeftAligned ? rect.left : rect.right - panelWidth;
+      const maxLeft = Math.max(margin, window.innerWidth - margin - panelWidth);
+      const left = Math.min(Math.max(rawLeft, margin), maxLeft);
+
+      let top: number;
+      let maxHeight: number;
+      if (isTopAligned) {
+        maxHeight = Math.max(160, Math.min(680, Math.floor(rect.top - gap - margin)));
+        const effectiveHeight = panelHeight > 0 ? Math.min(panelHeight, maxHeight) : maxHeight;
+        top = Math.max(margin, rect.top - gap - effectiveHeight);
+      } else {
+        const rawTop = rect.bottom + gap;
+        maxHeight = Math.max(160, Math.min(680, Math.floor(window.innerHeight - rawTop - margin)));
+        top = Math.min(Math.max(margin, rawTop), Math.max(margin, window.innerHeight - margin - 160));
+      }
+
+      setPopoverPos((prev) =>
+        prev && prev.left === left && prev.top === top && prev.maxHeight === maxHeight
+          ? prev
+          : { left, top, maxHeight },
+      );
+    };
+
+    const handleScroll = (event: Event) => {
+      if (panelRef.current && event.target instanceof Node && panelRef.current.contains(event.target)) {
+        return;
+      }
+      measure();
+    };
+
+    measure();
+    const frameId = requestAnimationFrame(measure);
+    window.addEventListener('resize', measure, { passive: true });
+    window.addEventListener('scroll', handleScroll, { capture: true, passive: true });
+    return () => {
+      cancelAnimationFrame(frameId);
+      window.removeEventListener('resize', measure);
+      window.removeEventListener('scroll', handleScroll, true);
+    };
+  }, [isOpen, isInline, placement]);
 
   // inline 模式：直接渲染面板内容
   if (isInline) {
     return (
       <div className={cn('p-2', className)}>
-        {panelContent}
+        <StyleSettingsPanelBody hrefImeGuard={hrefImeGuard} />
       </div>
     );
   }
@@ -770,14 +950,19 @@ export const StyleSettings: React.FC<{
         </DsButton>
       )}
 
-      {/* 弹出面板（Portal + fixed 锚点定位，彻底免受 <= 520px 工具栏 overflow-x 裁切） */}
-      {isOpen &&
+      {/* 弹出面板（仅在 presence.mounted 时挂载并订阅 Store） */}
+      {presence.mounted &&
         typeof document !== 'undefined' &&
         createPortal(
-          <CustomScrollArea
+          <ScrollArea
             ref={panelRef}
-            className="mindmap-container fixed mm-settings-popover mm-style-popover ui-zoom-fade-in"
-            viewportClassName="mm-settings-popover-viewport p-2"
+            data-state={presence.exiting ? 'closed' : 'open'}
+            aria-hidden={presence.exiting ? true : undefined}
+            className={cn(
+              'mindmap-container fixed mm-settings-popover mm-style-popover',
+              presence.exiting ? 'ui-zoom-fade-out' : 'ui-zoom-fade-in',
+            )}
+            viewportClassName="h-full max-h-[inherit] min-h-0 w-full min-w-0 mm-settings-popover-viewport p-2"
             style={{
               zIndex: Z_INDEX.popover,
               left: popoverPos?.left ?? 0,
@@ -788,10 +973,9 @@ export const StyleSettings: React.FC<{
             role="dialog"
             aria-label={t('style.globalTheme')}
             data-testid="mm-style-popover"
-            fullHeight={false}
           >
-            {panelContent}
-          </CustomScrollArea>,
+            <StyleSettingsPanelBody hrefImeGuard={hrefImeGuard} />
+          </ScrollArea>,
           document.body,
         )}
     </div>

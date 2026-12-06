@@ -24,6 +24,40 @@
     stroke-width var(--notes-hover-transition, 120ms ease);
 }
 
+/* --- 聚光灯专注模式与异构子结构微徽章 --- */
+.mindmap-container .mm-spotlight-dimmed,
+.mindmap-container .react-flow__node.mm-spotlight-dimmed {
+  opacity: 0.22;
+  transition: opacity 160ms ease-out;
+}
+
+.mindmap-container .mm-spotlight-dimmed:hover,
+.mindmap-container .react-flow__node.mm-spotlight-dimmed:hover {
+  opacity: 0.62;
+}
+
+.mindmap-container .react-flow__node.mm-spotlight-dimmed > .mm-spotlight-dimmed {
+  opacity: 1;
+}
+
+.mindmap-container .mm-edge-spotlight-dimmed {
+  opacity: 0.16;
+  transition: opacity 160ms ease-out;
+}
+
+.mm-structure-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--mm-text-secondary, var(--mm-text-muted)) 10%, transparent);
+  color: var(--mm-text-secondary, var(--mm-text-muted));
+  line-height: 1;
+}
+
 /* --- 节点装饰角标 --- */
 .mm-deco-priority {
   display: inline-flex;
@@ -147,19 +181,27 @@
 
 @media (prefers-reduced-motion: reduce) {
   .mindmap-container .mm-edge-emphasized,
+  .mindmap-container .mm-spotlight-dimmed,
+  .mindmap-container .react-flow__node.mm-spotlight-dimmed,
+  .mindmap-container .mm-edge-spotlight-dimmed,
+  .mm-spotlight-dimmed,
+  .mm-edge-spotlight-dimmed,
   .mm-deco-link,
   .mm-deco-checkbox {
     transition: none;
   }
 }
 
-[data-large-graph='true'] .react-flow__node,
-[data-large-graph='true'] .react-flow__node *,
-[data-large-graph='true'] .react-flow__edge path {
-  transition: none !important;
-}
-
 [data-large-graph='true'] {
+  --mm-root-shadow: none;
+  --mm-branch-shadow: none;
+  --mm-shadow-node: none;
+  --mm-shadow-sm: none;
+  --mm-hover-transition: 0ms;
+  --notes-hover-transition: 0ms;
+  --mm-dur-structure: 0ms;
+  --notes-popup-enter-duration: 0ms;
+
   contain: layout style;
 }
 
@@ -170,9 +212,21 @@
 [data-large-graph='true'] .react-flow__node {
   text-rendering: auto;
   contain: layout style;
+  transition: none;
 }
 
-[data-large-graph='true'] .mm-node-card {
+[data-large-graph='true'] .mm-root-node,
+[data-large-graph='true'] .mm-branch-node,
+[data-large-graph='true'] [data-node-chrome='underline'],
+[data-large-graph='true'] .react-flow__edge-path,
+[data-large-graph='true'] .mm-tree-edge {
+  /* stylelint-disable-next-line declaration-no-important */
+  transition: none !important;
+  animation: none;
+}
+
+[data-large-graph='true'] .mm-root-node:not(.selected, .editing, .search-match, .search-match-current),
+[data-large-graph='true'] .mm-branch-node:not(.selected, .editing, .search-match, .search-match-current) {
   box-shadow: none;
 }
 

@@ -9,62 +9,75 @@
  */
 
 import React from 'react';
-import { useTranslation } from 'react-i18next';
 import { Check, LinkSimple } from '@phosphor-icons/react';
 import { openUrl } from '@/utils/urlOpener';
+import { useMindMapTranslate } from '../../hooks/useMindMapTheme';
 
-/** 优先级 → 语义底色与配对前景色（1 最高）。确保明暗模式对比度均 ≥ 4.5:1 */
+const PRIORITY_STYLE_P1: React.CSSProperties = Object.freeze({
+  backgroundColor: 'hsl(var(--destructive))',
+  color: 'hsl(var(--destructive-foreground))',
+});
+
+const PRIORITY_STYLE_P2: React.CSSProperties = Object.freeze({
+  backgroundColor: 'hsl(var(--warning, 38 92% 50%))',
+  color: 'hsl(var(--warning-foreground, 222 47% 11%))',
+});
+
+const PRIORITY_STYLE_P3: React.CSSProperties = Object.freeze({
+  backgroundColor: 'hsl(var(--primary))',
+  color: 'hsl(var(--primary-foreground))',
+});
+
+const PRIORITY_STYLE_DEFAULT: React.CSSProperties = Object.freeze({
+  backgroundColor: 'var(--mm-text-muted)',
+  color: 'var(--mm-bg-elevated)',
+});
+
+/** 优先级 -> 语义底色与配对前景色（1 最高），复用冻结常量对象 */
 function priorityStyle(priority: number): React.CSSProperties {
-  if (priority <= 1) {
-    return {
-      backgroundColor: 'hsl(var(--destructive))',
-      color: 'hsl(var(--destructive-foreground))',
-    };
-  }
-  if (priority === 2) {
-    return {
-      backgroundColor: 'hsl(var(--warning, 38 92% 50%))',
-      color: 'hsl(var(--warning-foreground, 222 47% 11%))',
-    };
-  }
-  if (priority === 3) {
-    return {
-      backgroundColor: 'hsl(var(--primary))',
-      color: 'hsl(var(--primary-foreground))',
-    };
-  }
-  return {
-    backgroundColor: 'var(--mm-text-muted)',
-    color: 'var(--mm-bg-elevated)',
-  };
+  if (priority <= 1) return PRIORITY_STYLE_P1;
+  if (priority === 2) return PRIORITY_STYLE_P2;
+  if (priority === 3) return PRIORITY_STYLE_P3;
+  return PRIORITY_STYLE_DEFAULT;
 }
 
-export const PriorityBadge: React.FC<{ priority: number }> = ({ priority }) => {
-  const { t } = useTranslation('mindmap');
+const PriorityBadgeComponent: React.FC<{ priority: number }> = ({ priority }) => {
+  const t = useMindMapTranslate();
   const level = Math.max(1, Math.min(6, Math.round(priority)));
+  const label = t('node.priorityBadge', {
+    level,
+    defaultValue: `优先级 ${level}`,
+  });
   return (
     <span
       className="mm-deco-priority select-none"
       style={priorityStyle(level)}
-      title={t('node.priorityBadge', { level, defaultValue: `优先级 ${level}` })}
-      aria-label={t('node.priorityBadge', { level, defaultValue: `优先级 ${level}` })}
+      title={label}
+      aria-label={label}
     >
       {level}
     </span>
   );
 };
 
-export const ProgressRing: React.FC<{ progress: number }> = ({ progress }) => {
-  const { t } = useTranslation('mindmap');
+export const PriorityBadge = React.memo(PriorityBadgeComponent);
+PriorityBadge.displayName = 'PriorityBadge';
+
+const ProgressRingComponent: React.FC<{ progress: number }> = ({ progress }) => {
+  const t = useMindMapTranslate();
   const percent = Math.max(0, Math.min(100, Math.round(progress)));
   const radius = 5;
   const circumference = 2 * Math.PI * radius;
   const dash = (percent / 100) * circumference;
+  const label = t('node.progressLabel', {
+    percent,
+    defaultValue: `进度 ${percent}%`,
+  });
   return (
     <span
       className="mm-deco-progress select-none"
-      title={t('node.progressLabel', { percent, defaultValue: `进度 ${percent}%` })}
-      aria-label={t('node.progressLabel', { percent, defaultValue: `进度 ${percent}%` })}
+      title={label}
+      aria-label={label}
     >
       <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
         <circle
@@ -91,14 +104,18 @@ export const ProgressRing: React.FC<{ progress: number }> = ({ progress }) => {
   );
 };
 
-export const NodeLinkButton: React.FC<{ href: string }> = ({ href }) => {
-  const { t } = useTranslation('mindmap');
+export const ProgressRing = React.memo(ProgressRingComponent);
+ProgressRing.displayName = 'ProgressRing';
+
+const NodeLinkButtonComponent: React.FC<{ href: string }> = ({ href }) => {
+  const t = useMindMapTranslate();
+  const label = t('node.openLink', { defaultValue: '打开链接' });
   return (
     <button
       type="button"
       className="mm-deco-link nodrag nopan"
       title={href}
-      aria-label={t('node.openLink', { defaultValue: '打开链接' })}
+      aria-label={label}
       onClick={(e) => {
         e.stopPropagation();
         void openUrl(href);
@@ -111,12 +128,16 @@ export const NodeLinkButton: React.FC<{ href: string }> = ({ href }) => {
   );
 };
 
-export const CompletedCheckbox: React.FC<{
+export const NodeLinkButton = React.memo(NodeLinkButtonComponent);
+NodeLinkButton.displayName = 'NodeLinkButton';
+
+const CompletedCheckboxComponent: React.FC<{
   completed: boolean;
   disabled?: boolean;
   onToggle?: () => void;
 }> = ({ completed, disabled = false, onToggle }) => {
-  const { t } = useTranslation('mindmap');
+  const t = useMindMapTranslate();
+  const label = t('node.toggleComplete', { defaultValue: '切换完成状态' });
   return (
     <button
       type="button"
@@ -124,7 +145,7 @@ export const CompletedCheckbox: React.FC<{
       aria-checked={completed}
       disabled={disabled}
       className={`mm-deco-checkbox nodrag nopan${completed ? ' is-checked' : ''}`}
-      aria-label={t('node.toggleComplete', { defaultValue: '切换完成状态' })}
+      aria-label={label}
       onClick={(e) => {
         e.stopPropagation();
         if (!disabled) onToggle?.();
@@ -136,3 +157,6 @@ export const CompletedCheckbox: React.FC<{
     </button>
   );
 };
+
+export const CompletedCheckbox = React.memo(CompletedCheckboxComponent);
+CompletedCheckbox.displayName = 'CompletedCheckbox';

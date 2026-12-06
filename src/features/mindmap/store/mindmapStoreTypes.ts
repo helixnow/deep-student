@@ -9,6 +9,8 @@ import type {
   MindMapNodeRef,
   LayoutDirection,
   EdgeType,
+  SpacingTier,
+  AssociationArrowMode,
   MindMapRenderConfig,
   UpdateNodeParams,
   BlankRange,
@@ -19,9 +21,17 @@ import type {
 import type { SearchOptions } from '../utils/searchFilter';
 import type { ReciteReviewItem, ReciteSessionLog } from '../utils/reciteStats';
 import type { ExcerptDragPayload, SemanticAnchor } from '@/ui-kernel/contracts/interop';
-import type { ExcerptInsertContext, IngestExcerptOptions } from '../utils/excerptIngest';
+import type {
+  ExcerptInsertContext,
+  IngestExcerptBatchOptions,
+  IngestExcerptOptions,
+} from '../utils/excerptIngest';
 
-export type { ExcerptInsertContext, IngestExcerptOptions } from '../utils/excerptIngest';
+export type {
+  ExcerptInsertContext,
+  IngestExcerptBatchOptions,
+  IngestExcerptOptions,
+} from '../utils/excerptIngest';
 
 /** 大纲 / 导图双模视口状态（内存态，切视图时保留） */
 export interface MindMapViewports {
@@ -53,6 +63,36 @@ export interface MindMapHistoryEntry {
   ui?: MindMapHistoryUiSnapshot;
 }
 
+/** 批量节点补丁项 */
+export interface MindMapBatchNodeUpdate {
+  nodeId: string;
+  patch: UpdateNodeParams;
+}
+
+/** 批量节点更新选项 */
+export interface UpdateNodesBatchOptions {
+  skipHistory?: boolean;
+  skipSave?: boolean;
+  markDirty?: boolean;
+  preserveBlankedRanges?: boolean;
+  coalesceKey?: string | null;
+}
+
+/** 跨分支关联线双控制点与箭头补丁 */
+export interface AssociationCurvePatch {
+  controlOffset1?: { dx: number; dy: number } | null;
+  controlOffset2?: { dx: number; dy: number } | null;
+  arrowMode?: AssociationArrowMode;
+}
+
+/** 关联线控制点更新选项（支持拖拽合并历史步） */
+export interface UpdateAssociationCurveOptions {
+  coalesceKey?: string | null;
+  skipHistory?: boolean;
+  skipSave?: boolean;
+  markDirty?: boolean;
+}
+
 // ============================================================================
 // Store 状态定义
 // ============================================================================
@@ -70,6 +110,8 @@ export interface MindMapConflictSnapshot {
   layoutDirection: LayoutDirection;
   styleId: string;
   edgeType: EdgeType;
+  spacingTier?: SpacingTier;
+  taperedEdges?: boolean;
 }
 
 export interface MindMapStoreState {
@@ -149,6 +191,12 @@ export interface MindMapStoreState {
   layoutDirection: LayoutDirection; // 布局方向，默认 'right'
   styleId: string;            // 样式主题ID，默认 'default'
   edgeType: EdgeType;         // 边类型，默认 'bezier'
+  spacingTier: SpacingTier;   // 节点间距密度档位，默认 'default'
+  taperedEdges: boolean;      // 层级连线粗细渐缩，默认 true
+  spotlightMode: boolean;     // 聚光灯专注模式（纯 UI 会话状态，换图重置为 false）
+  /** 大导图首开智能自动折叠保护提示计数（null = 未触发或已关闭提示） */
+  autoFoldedInitialCount: number | null;
+  dismissAutoFoldNotice: () => void;
   measuredNodeHeights: Record<string, number>;
 
   // 历史记录（条目含文档引用与变更前 UI 快照）
@@ -304,6 +352,23 @@ export interface MindMapStoreState {
       coalesceKey?: string | null;
     }
   ) => void;
+  /**
+   * 批量更新多个节点（单次 applyMutation、单次 history、按只读索引路径 O(depth) 直达 Draft 节点）。
+   * 支持 `updateNodesBatch([{ nodeId, patch }], options)` 或同构便捷形式 `updateNodesBatch(nodeIds, patchOrBuilder, options)`。
+   */
+  updateNodesBatch: {
+    (
+      updates: ReadonlyArray<MindMapBatchNodeUpdate>,
+      options?: UpdateNodesBatchOptions,
+    ): void;
+    (
+      nodeIds: readonly string[],
+      patchOrBuilder:
+        | UpdateNodeParams
+        | ((node: MindMapNode) => UpdateNodeParams | null | undefined),
+      options?: UpdateNodesBatchOptions,
+    ): void;
+  };
   addNode: (parentId: string, index?: number) => string;
   /**
    * 在各节点原位置之后插入其深拷贝（全部重新生成 id；style/refs/blankedRanges 深拷贝）。
@@ -316,6 +381,8 @@ export interface MindMapStoreState {
   deleteNodes: (nodeIds: string[]) => void;
   moveNode: (nodeId: string, newParentId: string, index: number) => void;
   moveNodes: (nodeIds: string[], newParentId: string, index: number) => boolean;
+  /** 在同父 children 内原子上移 (-1) 或下移 (+1) 单个节点（单步 Undo，保持结构共享） */
+  moveNodeBySiblingOffset: (nodeId: string, offset: -1 | 1) => boolean;
   toggleCollapse: (
     nodeId: string,
     options?: {
@@ -407,6 +474,14 @@ export interface MindMapStoreState {
    * 把一条摘录写入导图（单个 undo 步）。返回新建或合并的节点 id；无法放置时返回 null。
    */
   ingestExcerpt: (payload: ExcerptDragPayload, options: IngestExcerptOptions) => string | null;
+  /**
+   * 将多条摘录原子批量写入导图（自动幂等去重、单次状态提交、单步 Undo、单次画布重排）。
+   * 返回实际新建或合并的节点 id 列表；全部幂等跳过或无法放置时返回空数组。
+   */
+  ingestExcerptsBatch: (
+    payloads: readonly ExcerptDragPayload[],
+    options?: IngestExcerptBatchOptions,
+  ) => string[];
   /** 划选即入图：按入图策略及选中态分流至目标节点或待整理池（单个 undo 步） */
   ingestAutoExcerpt: (payload: ExcerptDragPayload) => string | null;
   /** 把一条摘录暂存进文档级待整理池（单个 undo 步） */
@@ -439,6 +514,11 @@ export interface MindMapStoreState {
   // 跨分支关联线
   addAssociation: (source: string, target: string, label?: string) => string | null;
   updateAssociationLabel: (id: string, label: string) => void;
+  updateAssociationCurve: (
+    id: string,
+    patch: AssociationCurvePatch,
+    options?: UpdateAssociationCurveOptions,
+  ) => void;
   removeAssociation: (id: string) => void;
 
   // Undo/Redo
@@ -517,7 +597,10 @@ export interface MindMapStoreState {
   setLayoutDirection: (direction: LayoutDirection) => void;
   setStyleId: (styleId: string) => void;
   setEdgeType: (edgeType: EdgeType) => void;
-  setMeasuredNodeHeight: (nodeId: string, height: number) => void;
+  setSpacingTier: (tier: SpacingTier) => void;
+  setTaperedEdges: (enabled: boolean) => void;
+  setSpotlightMode: (enabled: boolean) => void;
+  setMeasuredNodeHeight: (nodeId: string, height: number, expectedHeight?: number) => void;
   applyPreset: (presetId: string) => void;
   getRenderConfig: () => MindMapRenderConfig;
 

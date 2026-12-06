@@ -16,6 +16,7 @@
  */
 import i18n from '@/i18n';
 import {
+  buildNodeIndex,
   getMindMapVersions,
   restoreMindMapVersion,
   reconcileMindMapProjectedFlashcards,
@@ -26,11 +27,11 @@ import {
   type MindMapDocument,
   type MindMapNode,
   type MindMapStoreApi,
+  type UpdateNodeParams,
   type VfsMindMap,
 } from '@/features/mindmap';
 import {
   findNodeById,
-  findParentNode,
 } from '@/shared/mindmap/find';
 import { readCssTimeMs } from '@/shared/utils/cssTime';
 import type {
@@ -88,6 +89,17 @@ export {
 };
 
 const TYPE_ID = 'mindmap';
+
+const driverNodeIndexCache = new WeakMap<MindMapNode, ReturnType<typeof buildNodeIndex>>();
+
+function getDriverNodeIndex(root: MindMapNode): ReturnType<typeof buildNodeIndex> {
+  let cached = driverNodeIndexCache.get(root);
+  if (!cached) {
+    cached = buildNodeIndex(root);
+    driverNodeIndexCache.set(root, cached);
+  }
+  return cached;
+}
 /**
  * 演出优化轮：标记 TTL 从「CSS 动画时长（--mm-agent-*-ms 单源）+ 缓冲」推导。
  * 旧值 entering=3000 远大于动画 260ms——3 秒内节点重挂载（虚拟化/布局切换）
@@ -338,6 +350,7 @@ function applyOneOp(
   storeApi: MindMapStoreApi,
   resourceId: string,
   op: AgentOp,
+  options?: { skipLedger?: boolean },
 ): { entityId: string | null; ok: boolean; reason?: string } {
   const anchor = parseAnchor(op);
   const payload = parsePayload(op);
@@ -346,6 +359,7 @@ function applyOneOp(
     return { entityId: null, ok: false, reason: fail };
   }
 
+  const skipLedger = options?.skipLedger === true;
   const skipOpts = { skipHistory: true } as const;
   const assertResource = () => {
     if (storeApi.getState().mindmapId !== resourceId) {
@@ -365,8 +379,9 @@ function applyOneOp(
       const data = payload.data ?? {};
       const explicitId =
         typeof data.id === 'string' && data.id.trim().length > 0 ? data.id.trim() : null;
+      const rootBefore = storeApi.getState().document.root;
       const validation = validateMindmapSubtreeInput(
-        storeApi.getState().document.root,
+        rootBefore,
         parentId,
         data.children,
         explicitId ? [explicitId] : undefined,
@@ -390,11 +405,11 @@ function applyOneOp(
       applyValidatedOptionalNodeFields(nodeData, data);
 
       let newId = '';
-      if (explicitId && !findNodeById(storeApi.getState().document.root, explicitId)) {
+      if (explicitId && !getDriverNodeIndex(rootBefore).nodeById.has(explicitId)) {
         const prevFocused = storeApi.getState().focusedNodeId;
         const explicitNode: MindMapNode = { ...nodeData, id: explicitId };
         storeApi.getState().agentInsertSubtree(parentId, explicitNode, index);
-        if (findNodeById(storeApi.getState().document.root, explicitId)) {
+        if (getDriverNodeIndex(storeApi.getState().document.root).nodeById.has(explicitId)) {
           if (storeApi.getState().focusedNodeId !== prevFocused) {
             storeApi.getState().setFocusedNodeId(prevFocused);
           }
@@ -412,63 +427,85 @@ function applyOneOp(
           }),
         };
       }
-      const expectedAdded = deepCloneNode(
-        findNodeById(storeApi.getState().document.root, newId)!,
-      );
+      if (!skipLedger) {
+        const addedNode = getDriverNodeIndex(storeApi.getState().document.root).nodeById.get(newId)!;
+        const expectedAdded = deepCloneNode(addedNode);
 
-      run.ledger.record(
-        run.runId,
-        async () => {
-          assertResource();
-          const current = findNodeById(storeApi.getState().document.root, newId);
-          if (current) {
-            if (stableValue(current) !== stableValue(expectedAdded)) {
+        run.ledger.record(
+          run.runId,
+          async () => {
+            assertResource();
+            const current = getDriverNodeIndex(storeApi.getState().document.root).nodeById.get(newId);
+            if (current) {
+              if (stableValue(current) !== stableValue(expectedAdded)) {
+                throw new Error(
+                  i18n.t('mindmap:agent.undo_add_conflict', {
+                    id: newId,
+                    defaultValue: '撤销添加冲突：节点 {{id}} 已被继续编辑',
+                  }),
+                );
+              }
+              storeApi.getState().agentDeleteNode(newId);
+            }
+            if (!(await storeApi.getState().save())) {
               throw new Error(
-                i18n.t('mindmap:agent.undo_add_conflict', {
-                  id: newId,
-                  defaultValue: '撤销添加冲突：节点 {{id}} 已被继续编辑',
+                i18n.t('mindmap:agent.undo_add_save_failed', {
+                  defaultValue: '撤销添加失败：更改未能保存',
                 }),
               );
             }
-            storeApi.getState().agentDeleteNode(newId);
-          }
-          if (!(await storeApi.getState().save())) {
-            throw new Error(
-              i18n.t('mindmap:agent.undo_add_save_failed', {
-                defaultValue: '撤销添加失败：更改未能保存',
-              }),
-            );
-          }
-        },
-        op.label,
-      );
+          },
+          op.label,
+        );
+      }
       return { entityId: newId, ok: true };
     }
 
     case 'update_node': {
       const nodeId = anchor.node_id!;
-      const node = findNodeById(storeApi.getState().document.root, nodeId)!;
-      const before = snapshotNodeFields(node);
+      const node = getDriverNodeIndex(storeApi.getState().document.root).nodeById.get(nodeId)!;
+      const before = skipLedger ? null : snapshotNodeFields(node);
       const normalizedPatch = normalizeUpdateNodePatch(node, payload.patch ?? {});
       storeApi.getState().updateNode(nodeId, normalizedPatch, skipOpts);
-      const after = snapshotNodeFields(
-        findNodeById(storeApi.getState().document.root, nodeId)!,
-      );
-      run.ledger.record(
-        run.runId,
-        async () => {
-          assertResource();
-          const currentNode = findNodeById(storeApi.getState().document.root, nodeId);
-          if (!currentNode) {
-            throw new Error(
-              i18n.t('mindmap:agent.undo_update_missing', {
-                id: nodeId,
-                defaultValue: '撤销更新失败：节点 {{id}} 不存在',
-              }),
+      if (!skipLedger && before) {
+        const after = snapshotNodeFields(
+          getDriverNodeIndex(storeApi.getState().document.root).nodeById.get(nodeId)!,
+        );
+        run.ledger.record(
+          run.runId,
+          async () => {
+            assertResource();
+            const currentNode = getDriverNodeIndex(storeApi.getState().document.root).nodeById.get(
+              nodeId,
             );
-          }
-          const current = snapshotNodeFields(currentNode);
-          if (stableValue(current) === stableValue(before)) {
+            if (!currentNode) {
+              throw new Error(
+                i18n.t('mindmap:agent.undo_update_missing', {
+                  id: nodeId,
+                  defaultValue: '撤销更新失败：节点 {{id}} 不存在',
+                }),
+              );
+            }
+            const current = snapshotNodeFields(currentNode);
+            if (stableValue(current) === stableValue(before)) {
+              if (!(await storeApi.getState().save())) {
+                throw new Error(
+                  i18n.t('mindmap:agent.undo_update_save_failed', {
+                    defaultValue: '撤销更新失败：更改未能保存',
+                  }),
+                );
+              }
+              return;
+            }
+            if (stableValue(current) !== stableValue(after)) {
+              throw new Error(
+                i18n.t('mindmap:agent.undo_update_conflict', {
+                  id: nodeId,
+                  defaultValue: '撤销更新冲突：节点 {{id}} 已被继续编辑',
+                }),
+              );
+            }
+            storeApi.getState().updateNode(nodeId, before, skipOpts);
             if (!(await storeApi.getState().save())) {
               throw new Error(
                 i18n.t('mindmap:agent.undo_update_save_failed', {
@@ -476,35 +513,19 @@ function applyOneOp(
                 }),
               );
             }
-            return;
-          }
-          if (stableValue(current) !== stableValue(after)) {
-            throw new Error(
-              i18n.t('mindmap:agent.undo_update_conflict', {
-                id: nodeId,
-                defaultValue: '撤销更新冲突：节点 {{id}} 已被继续编辑',
-              }),
-            );
-          }
-          storeApi.getState().updateNode(nodeId, before, skipOpts);
-          if (!(await storeApi.getState().save())) {
-            throw new Error(
-              i18n.t('mindmap:agent.undo_update_save_failed', {
-                defaultValue: '撤销更新失败：更改未能保存',
-              }),
-            );
-          }
-        },
-        op.label,
-      );
+          },
+          op.label,
+        );
+      }
       return { entityId: nodeId, ok: true };
     }
 
     case 'delete_node': {
       const nodeId = anchor.node_id!;
       const root = storeApi.getState().document.root;
-      const node = findNodeById(root, nodeId)!;
-      const parent = findParentNode(root, nodeId);
+      const treeIndex = getDriverNodeIndex(root);
+      const node = treeIndex.nodeById.get(nodeId)!;
+      const parent = treeIndex.parentById.get(nodeId) ?? null;
       if (!parent) {
         return {
           entityId: null,
@@ -514,43 +535,46 @@ function applyOneOp(
           }),
         };
       }
-      const index = parent.children.findIndex((c) => c.id === nodeId);
-      const snapshot = deepCloneNode(node);
+      const index = treeIndex.indexById.get(nodeId) ?? parent.children.findIndex((c) => c.id === nodeId);
+      const snapshot = skipLedger ? null : deepCloneNode(node);
       const parentId = parent.id;
       storeApi.getState().agentDeleteNode(nodeId);
-      run.ledger.record(
-        run.runId,
-        async () => {
-          assertResource();
-          if (!findNodeById(storeApi.getState().document.root, parentId)) {
-            throw new Error(
-              i18n.t('mindmap:agent.undo_delete_parent_missing', {
-                id: parentId,
-                defaultValue: '撤销删除失败：父节点 {{id}} 不存在',
-              }),
-            );
-          }
-          const existing = findNodeById(storeApi.getState().document.root, nodeId);
-          if (!existing) {
-            storeApi.getState().agentInsertSubtree(parentId, snapshot, index);
-          } else if (stableValue(existing) !== stableValue(snapshot)) {
-            throw new Error(
-              i18n.t('mindmap:agent.undo_delete_conflict', {
-                id: nodeId,
-                defaultValue: '撤销删除冲突：节点 id {{id}} 已被其他内容占用',
-              }),
-            );
-          }
-          if (!(await storeApi.getState().save())) {
-            throw new Error(
-              i18n.t('mindmap:agent.undo_delete_save_failed', {
-                defaultValue: '撤销删除失败：更改未能保存',
-              }),
-            );
-          }
-        },
-        op.label,
-      );
+      if (!skipLedger && snapshot) {
+        run.ledger.record(
+          run.runId,
+          async () => {
+            assertResource();
+            const currentIdx = getDriverNodeIndex(storeApi.getState().document.root);
+            if (!currentIdx.nodeById.has(parentId)) {
+              throw new Error(
+                i18n.t('mindmap:agent.undo_delete_parent_missing', {
+                  id: parentId,
+                  defaultValue: '撤销删除失败：父节点 {{id}} 不存在',
+                }),
+              );
+            }
+            const existing = currentIdx.nodeById.get(nodeId);
+            if (!existing) {
+              storeApi.getState().agentInsertSubtree(parentId, snapshot, index);
+            } else if (stableValue(existing) !== stableValue(snapshot)) {
+              throw new Error(
+                i18n.t('mindmap:agent.undo_delete_conflict', {
+                  id: nodeId,
+                  defaultValue: '撤销删除冲突：节点 id {{id}} 已被其他内容占用',
+                }),
+              );
+            }
+            if (!(await storeApi.getState().save())) {
+              throw new Error(
+                i18n.t('mindmap:agent.undo_delete_save_failed', {
+                  defaultValue: '撤销删除失败：更改未能保存',
+                }),
+              );
+            }
+          },
+          op.label,
+        );
+      }
       return { entityId: nodeId, ok: true };
     }
 
@@ -558,7 +582,8 @@ function applyOneOp(
       const nodeId = anchor.node_id!;
       const newParentId = anchor.new_parent_id!;
       const root = storeApi.getState().document.root;
-      const parent = findParentNode(root, nodeId);
+      const treeIndex = getDriverNodeIndex(root);
+      const parent = treeIndex.parentById.get(nodeId) ?? null;
       if (!parent) {
         return {
           entityId: null,
@@ -569,8 +594,9 @@ function applyOneOp(
         };
       }
       const oldParentId = parent.id;
-      const oldIndex = parent.children.findIndex((c) => c.id === nodeId);
-      const nextParent = findNodeById(root, newParentId);
+      const oldIndex =
+        treeIndex.indexById.get(nodeId) ?? parent.children.findIndex((c) => c.id === nodeId);
+      const nextParent = treeIndex.nodeById.get(newParentId);
       const targetIndex =
         typeof payload.index === 'number'
           ? payload.index
@@ -585,7 +611,13 @@ function applyOneOp(
           }),
         };
       }
-      const movedLocation = nodeLocation(storeApi.getState().document.root, nodeId);
+      const movedIndex = getDriverNodeIndex(storeApi.getState().document.root);
+      const movedParent = movedIndex.parentById.get(nodeId);
+      const movedChildIndex = movedIndex.indexById.get(nodeId);
+      const movedLocation =
+        movedParent && movedChildIndex !== undefined
+          ? { parentId: movedParent.id, index: movedChildIndex }
+          : nodeLocation(storeApi.getState().document.root, nodeId);
       if (!movedLocation) {
         return {
           entityId: null,
@@ -595,21 +627,52 @@ function applyOneOp(
           }),
         };
       }
-      run.ledger.record(
-        run.runId,
-        async () => {
-          assertResource();
-          const currentRoot = storeApi.getState().document.root;
-          const currentLocation = nodeLocation(currentRoot, nodeId);
-          if (!currentLocation) {
-            throw new Error(
-              i18n.t('mindmap:agent.undo_move_missing', {
-                id: nodeId,
-                defaultValue: '撤销移动失败：节点 {{id}} 不存在',
-              }),
-            );
-          }
-          if (currentLocation.parentId === oldParentId && currentLocation.index === oldIndex) {
+      if (!skipLedger) {
+        run.ledger.record(
+          run.runId,
+          async () => {
+            assertResource();
+            const currentRoot = storeApi.getState().document.root;
+            const currentLocation = nodeLocation(currentRoot, nodeId);
+            if (!currentLocation) {
+              throw new Error(
+                i18n.t('mindmap:agent.undo_move_missing', {
+                  id: nodeId,
+                  defaultValue: '撤销移动失败：节点 {{id}} 不存在',
+                }),
+              );
+            }
+            if (currentLocation.parentId === oldParentId && currentLocation.index === oldIndex) {
+              if (!(await storeApi.getState().save())) {
+                throw new Error(
+                  i18n.t('mindmap:agent.undo_move_save_failed', {
+                    defaultValue: '撤销移动失败：更改未能保存',
+                  }),
+                );
+              }
+              return;
+            }
+            if (
+              currentLocation.parentId !== movedLocation.parentId ||
+              currentLocation.index !== movedLocation.index
+            ) {
+              throw new Error(
+                i18n.t('mindmap:agent.undo_move_conflict', {
+                  id: nodeId,
+                  defaultValue: '撤销移动冲突：节点 {{id}} 已被再次移动',
+                }),
+              );
+            }
+            if (currentLocation.parentId !== oldParentId || currentLocation.index !== oldIndex) {
+              if (!storeApi.getState().agentMoveNode(nodeId, oldParentId, oldIndex)) {
+                throw new Error(
+                  i18n.t('mindmap:agent.undo_move_restore_failed', {
+                    id: nodeId,
+                    defaultValue: '撤销移动失败：节点 {{id}} 无法返回原位置',
+                  }),
+                );
+              }
+            }
             if (!(await storeApi.getState().save())) {
               throw new Error(
                 i18n.t('mindmap:agent.undo_move_save_failed', {
@@ -617,39 +680,10 @@ function applyOneOp(
                 }),
               );
             }
-            return;
-          }
-          if (
-            currentLocation.parentId !== movedLocation.parentId
-            || currentLocation.index !== movedLocation.index
-          ) {
-            throw new Error(
-              i18n.t('mindmap:agent.undo_move_conflict', {
-                id: nodeId,
-                defaultValue: '撤销移动冲突：节点 {{id}} 已被再次移动',
-              }),
-            );
-          }
-          if (currentLocation.parentId !== oldParentId || currentLocation.index !== oldIndex) {
-            if (!storeApi.getState().agentMoveNode(nodeId, oldParentId, oldIndex)) {
-              throw new Error(
-                i18n.t('mindmap:agent.undo_move_restore_failed', {
-                  id: nodeId,
-                  defaultValue: '撤销移动失败：节点 {{id}} 无法返回原位置',
-                }),
-              );
-            }
-          }
-          if (!(await storeApi.getState().save())) {
-            throw new Error(
-              i18n.t('mindmap:agent.undo_move_save_failed', {
-                defaultValue: '撤销移动失败：更改未能保存',
-              }),
-            );
-          }
-        },
-        op.label,
-      );
+          },
+          op.label,
+        );
+      }
       return { entityId: nodeId, ok: true };
     }
 
@@ -1107,14 +1141,68 @@ async function applySuggestionOpsBatch(
 
   const before = storeApi.getState();
 
-  for (const op of opsToApply) {
+  for (let i = 0; i < opsToApply.length; i += 1) {
     if (storeApi.getState().mindmapId !== mindmapId) {
-      for (const rest of opsToApply.slice(applied + failed.length)) {
+      for (const rest of opsToApply.slice(i)) {
         failed.push(rest.label);
       }
       break;
     }
-    const result = applyOneOp(syntheticRun, storeApi, mindmapId, op);
+
+    const op = opsToApply[i];
+
+    // 连续 update_node 段聚合为单次 updateNodesBatch 原子事务，避免大批量建议触发 N 次布局重算
+    if (op.kind === 'update_node' && typeof storeApi.getState().updateNodesBatch === 'function') {
+      const batchUpdates: Array<{ nodeId: string; patch: UpdateNodeParams }> = [];
+      const simulatedNodeById = new Map<string, MindMapNode>();
+      const treeIndex = getDriverNodeIndex(storeApi.getState().document.root);
+
+      let j = i;
+      while (j < opsToApply.length && opsToApply[j].kind === 'update_node') {
+        const curOp = opsToApply[j];
+        const anchor = parseAnchor(curOp);
+        const failReason = resolveFailureReason(storeApi, curOp, anchor);
+        if (failReason) {
+          failed.push(
+            i18n.t('mindmap:agent.op_undone_with_reason', {
+              label: curOp.label,
+              reason: failReason,
+              defaultValue: '{{label}}（{{reason}}）',
+            }),
+          );
+          j += 1;
+          continue;
+        }
+        const nodeId = anchor.node_id!;
+        const baseNode = simulatedNodeById.get(nodeId) ?? treeIndex.nodeById.get(nodeId);
+        if (!baseNode) {
+          failed.push(
+            i18n.t('mindmap:agent.op_undone_with_reason', {
+              label: curOp.label,
+              reason: '',
+              defaultValue: '{{label}}（）',
+            }),
+          );
+          j += 1;
+          continue;
+        }
+        const payload = parsePayload(curOp);
+        const normalizedPatch = normalizeUpdateNodePatch(baseNode, payload.patch ?? {});
+        simulatedNodeById.set(nodeId, { ...baseNode, ...normalizedPatch });
+        batchUpdates.push({ nodeId, patch: normalizedPatch });
+        updatedIds.push(nodeId);
+        applied += 1;
+        j += 1;
+      }
+
+      if (batchUpdates.length > 0) {
+        storeApi.getState().updateNodesBatch(batchUpdates, { skipHistory: true });
+      }
+      i = j - 1;
+      continue;
+    }
+
+    const result = applyOneOp(syntheticRun, storeApi, mindmapId, op, { skipLedger: true });
     if (!result.ok) {
       failed.push(
         i18n.t('mindmap:agent.op_undone_with_reason', {
@@ -1130,7 +1218,12 @@ async function applySuggestionOpsBatch(
       if (op.kind === 'update_node') {
         updatedIds.push(result.entityId);
       } else if (op.kind === 'add_node') {
-        const subtreeIds = collectSubtreeIds(storeApi.getState().document.root, result.entityId);
+        const addedSubtree = getDriverNodeIndex(storeApi.getState().document.root).nodeById.get(
+          result.entityId,
+        );
+        const subtreeIds = addedSubtree
+          ? collectSubtreeIds(addedSubtree, addedSubtree.id)
+          : [result.entityId];
         enteredIds.push(...(subtreeIds.length > 0 ? subtreeIds : [result.entityId]));
       } else if (op.kind !== 'delete_node') {
         enteredIds.push(result.entityId);

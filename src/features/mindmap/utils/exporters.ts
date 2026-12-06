@@ -22,6 +22,47 @@ import {
   defaultMindMapStore,
   type MindMapStoreApi,
 } from '../store/mindmapStore';
+import {
+  exportToFreemindXml,
+  exportToMermaidMindmap,
+  exportToPureVectorSvg,
+  type PureVectorSvgExportOptions,
+} from './sotaIoFormats';
+
+export {
+  exportToFreemindXml,
+  exportToMermaidMindmap,
+  exportToPureVectorSvg,
+  type PureVectorSvgExportOptions,
+};
+
+/** 超过该节点规模的 SVG 导出自动切换至零 DOM 纯矢量几何快路径，彻底消除万节点卡死 */
+export const PURE_VECTOR_SVG_NODE_THRESHOLD = 600;
+
+function countDocumentNodes(root: MindMapNode | undefined | null): number {
+  if (!root) return 0;
+  let count = 0;
+  const stack: MindMapNode[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    count += 1;
+    const children = node.children;
+    for (let i = 0; i < children.length; i += 1) {
+      stack.push(children[i]);
+    }
+  }
+  return count;
+}
+
+/**
+ * 纯几何矢量 SVG 序列化接口（零 DOM 克隆，支持万级节点瞬时导出）
+ */
+export function exportToSvg(
+  doc: MindMapDocument,
+  options?: PureVectorSvgExportOptions,
+): string {
+  return exportToPureVectorSvg(doc, options);
+}
 
 // ============================================================================
 // OPML 导出
@@ -432,11 +473,21 @@ export function exportToPlainText(doc: MindMapDocument): string {
 // 通用导出接口
 // ============================================================================
 
-export type ExportFormat = 'opml' | 'markdown' | 'json' | 'json-compact' | 'text';
+export type ExportFormat =
+  | 'opml'
+  | 'markdown'
+  | 'mermaid'
+  | 'freemind'
+  | 'mm'
+  | 'pure-svg'
+  | 'json'
+  | 'json-compact'
+  | 'text';
 
 export interface ExportOptions {
   format: ExportFormat;
   title?: string;
+  svgOptions?: PureVectorSvgExportOptions;
 }
 
 /**
@@ -459,6 +510,25 @@ export function exportMindMap(
         mimeType: 'text/markdown',
         extension: 'md',
       };
+    case 'mermaid':
+      return {
+        content: exportToMermaidMindmap(doc),
+        mimeType: 'text/vnd.mermaid',
+        extension: 'mmd',
+      };
+    case 'freemind':
+    case 'mm':
+      return {
+        content: exportToFreemindXml(doc),
+        mimeType: 'application/x-freemind',
+        extension: 'mm',
+      };
+    case 'pure-svg':
+      return {
+        content: exportToPureVectorSvg(doc, options.svgOptions),
+        mimeType: 'image/svg+xml',
+        extension: 'svg',
+      };
     case 'json':
       return {
         content: exportToJson(doc),
@@ -480,6 +550,58 @@ export function exportMindMap(
     default:
       throw new Error(`Unsupported export format: ${options.format}`);
   }
+}
+
+/**
+ * 导出 Mermaid mindmap 文件（.mmd）
+ */
+export async function exportToMermaidFile(
+  doc: MindMapDocument,
+  filename = 'mindmap',
+): Promise<{ saved: boolean }> {
+  const sanitized = sanitizeFilename(filename);
+  const saveResult = await fileManager.saveTextFile({
+    title: i18n.t('mindmap:export.dialogExportMermaid'),
+    defaultFileName: `${sanitized}.mmd`,
+    content: exportToMermaidMindmap(doc),
+    filters: [{ name: i18n.t('mindmap:export.filterMermaid'), extensions: ['mmd', 'mermaid'] }],
+  });
+  return { saved: !saveResult.canceled };
+}
+
+/**
+ * 导出 FreeMind 导图文件（.mm）
+ */
+export async function exportToFreemindFile(
+  doc: MindMapDocument,
+  filename = 'mindmap',
+): Promise<{ saved: boolean }> {
+  const sanitized = sanitizeFilename(filename);
+  const saveResult = await fileManager.saveTextFile({
+    title: i18n.t('mindmap:export.dialogExportFreemind'),
+    defaultFileName: `${sanitized}.mm`,
+    content: exportToFreemindXml(doc),
+    filters: [{ name: i18n.t('mindmap:export.filterFreemind'), extensions: ['mm'] }],
+  });
+  return { saved: !saveResult.canceled };
+}
+
+/**
+ * 导出零 DOM 纯矢量几何 SVG 文件（.svg）
+ */
+export async function exportToPureVectorSvgFile(
+  doc: MindMapDocument,
+  filename = 'mindmap',
+  svgOptions?: PureVectorSvgExportOptions,
+): Promise<{ saved: boolean }> {
+  const sanitized = sanitizeFilename(filename);
+  const saveResult = await fileManager.saveTextFile({
+    title: i18n.t('mindmap:export.dialogPureSvg'),
+    defaultFileName: `${sanitized}.svg`,
+    content: exportToPureVectorSvg(doc, svgOptions),
+    filters: [{ name: i18n.t('mindmap:export.filterSvg'), extensions: ['svg'] }],
+  });
+  return { saved: !saveResult.canceled };
 }
 
 /**
@@ -585,6 +707,9 @@ async function printImageBlobAsPdf(blob: Blob, title: string): Promise<void> {
 
 // 额外 padding 用于防止 bezier 曲线等 edge 被裁剪
 const EDGE_PADDING = 20;
+/** 浏览器/WebKit/Skia Canvas 单边最大安全像素上限与总面积上限 */
+export const MAX_CANVAS_DIMENSION = 16_384;
+export const MAX_CANVAS_AREA = 268_000_000;
 
 // 等待所有节点完成 measured（DOM 渲染 + 尺寸测量），最长等待 maxMs
 async function waitForNodesMeasured(rfInstance: { getNodes: () => unknown[] }, maxMs = 2000): Promise<void> {
@@ -638,10 +763,41 @@ export async function exportToImage(
   // SVG 是矢量格式，不需要像素缩放
   const effectiveScale = format === 'svg' ? 1 : scale;
 
+  const currentState = storeApi.getState();
   // 从 store 获取 ReactFlow 实例
-  const rfGetter = storeApi.getState()._reactFlowGetter;
+  const rfGetter = currentState._reactFlowGetter;
   const rfInstance = rfGetter?.();
   const initialNodes = rfInstance?.getNodes() ?? [];
+  const precheckScopeRoot =
+    container || (typeof document !== 'undefined' ? document.querySelector('.mindmap-container') : null);
+  const precheckReactFlowContainer = precheckScopeRoot?.querySelector('.react-flow') as HTMLElement | null;
+
+  // 万级大图或无挂载 DOM 容器的 SVG 导出自动切换纯矢量几何快路径（绕过虚拟化全量挂载与 snapdom 克隆）
+  if (format === 'svg' && currentState.document?.root) {
+    const totalNodeCount = countDocumentNodes(currentState.document.root);
+    if (
+      totalNodeCount > PURE_VECTOR_SVG_NODE_THRESHOLD ||
+      initialNodes.length === 0 ||
+      !precheckReactFlowContainer
+    ) {
+      const sanitizedFilename = sanitizeFilename(filename);
+      const svgContent = exportToPureVectorSvg(currentState.document, {
+        layoutId: currentState.layoutId,
+        direction: currentState.layoutDirection,
+        styleId: currentState.styleId,
+        backgroundColor,
+        padding,
+      });
+      const saveResult = await fileManager.saveTextFile({
+        title: i18n.t('mindmap:export.dialogSvg'),
+        defaultFileName: `${sanitizedFilename}.svg`,
+        content: svgContent,
+        filters: [{ name: i18n.t('mindmap:export.filterSvg'), extensions: ['svg'] }],
+      });
+      return { saved: !saveResult.canceled };
+    }
+  }
+
   if (initialNodes.length === 0) {
     throw new Error('No nodes to export');
   }
@@ -717,21 +873,26 @@ export async function exportToImage(
     totalPadding,
   );
 
-  // [安全修复] 检查 Canvas 尺寸限制 (浏览器通常限制 ~268MP)
-  // 如果尺寸过大，强制降低缩放比例
-  const MAX_CANVAS_AREA = 268_000_000; // 安全余量
+  // [安全修复] 同时校验 Canvas 总像素上限 (~268MP) 与单边最大像素上限 (16384px)
+  // 宽扁树或超深单链导图极易先触碰单边纹理上限而未超面积上限，必须双重钳制缩放比例
   let safeScale = effectiveScale;
-  const estimatedArea = (contentWidth * effectiveScale) * (contentHeight * effectiveScale);
-  
-  if (estimatedArea > MAX_CANVAS_AREA) {
-    safeScale = Math.sqrt(MAX_CANVAS_AREA / (contentWidth * contentHeight));
-    // 向下取整保留2位小数，防止精度问题溢出
-    safeScale = Math.floor(safeScale * 100) / 100;
+  const maxDimension = Math.max(contentWidth, contentHeight);
+  const areaLimitScale =
+    contentWidth > 0 && contentHeight > 0
+      ? Math.sqrt(MAX_CANVAS_AREA / (contentWidth * contentHeight))
+      : effectiveScale;
+  const dimensionLimitScale =
+    maxDimension > 0 ? MAX_CANVAS_DIMENSION / maxDimension : effectiveScale;
+  const maxAllowedScale = Math.min(areaLimitScale, dimensionLimitScale);
+
+  if (effectiveScale > maxAllowedScale) {
+    // 向下取整保留 2 位小数，防止浮点精度微溢触发 Canvas 0x0 静默失败
+    safeScale = Math.floor(maxAllowedScale * 100) / 100;
     console.warn(`Export size exceeds limit, downsizing scale from ${effectiveScale} to ${safeScale}`);
-    
+
     // 如果缩放后甚至小于 0.1，说明图太大无法导出清晰图，抛出错误让用户拆分
     if (safeScale < 0.1) {
-       throw new Error('Mind map is too large to export as image. Please try splitting it.');
+      throw new Error('Mind map is too large to export as image. Please try splitting it.');
     }
   }
 

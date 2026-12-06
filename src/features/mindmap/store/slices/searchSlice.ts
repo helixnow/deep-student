@@ -3,17 +3,31 @@
  */
 
 import type { MindMapNode } from '../../types';
-import { findNodeById } from '../../utils/node/find';
+import {
+  mergeRanges,
+  validateRanges,
+  remapRangesAfterTextEdit,
+} from '../../utils/node/blankRanges';
 import { traverseDFS } from '../../utils/node/traverse';
 import { searchMindMapNodeIds, type SearchOptions } from '../../utils/searchFilter';
-import { buildNodeIndex } from '../mindmapStoreHelpers';
+import {
+  getCachedNodeIndex,
+  collectSteinerAncestorIds,
+  resolveDraftNodesById,
+} from '../mindmapStoreHelpers';
+import { getNodeExcerptMetaMap } from '../../utils/nodeAnchors';
+import { syncMindMapAnchorEdges } from '../../utils/excerptIngest';
+import {
+  reconcileMindMapProjectedFlashcards,
+  scheduleMindMapInteropSync,
+} from '../../interop/mindmapCardProjection';
 import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
 
 export const createReplaceSlice: MindMapSliceCreator<'replaceInMindMap'> = (set, get, rt) => {
   const { applyMutation } = rt;
 
   return {
-    // P2：查找替换。先在当前树上规划补丁，再单次 applyMutation（一次 undo）
+    // P2：查找替换。先在只读树上规划补丁，再单次 applyMutation 仅沿命中祖先脊柱修改 Draft（一次 undo）
     replaceInMindMap: (query, replacement, options) => {
       if (!query) return 0;
       const caseSensitive = options?.caseSensitive ?? false;
@@ -38,6 +52,7 @@ export const createReplaceSlice: MindMapSliceCreator<'replaceInMindMap'> = (set,
 
       const { document } = get();
       const plans: Array<{ id: string; text?: string; note?: string }> = [];
+      const targetIds = new Set<string>();
       traverseDFS(document.root, (node) => {
         if (scope && !scope.has(node.id)) return;
         const nextText = replaceAllOccurrences(node.text ?? '');
@@ -46,6 +61,7 @@ export const createReplaceSlice: MindMapSliceCreator<'replaceInMindMap'> = (set,
         const textChanged = nextText !== (node.text ?? '');
         const noteChanged = nextNote !== undefined && nextNote !== node.note;
         if (!textChanged && !noteChanged) return;
+        targetIds.add(node.id);
         plans.push({
           id: node.id,
           ...(textChanged ? { text: nextText } : {}),
@@ -54,22 +70,51 @@ export const createReplaceSlice: MindMapSliceCreator<'replaceInMindMap'> = (set,
       });
       if (plans.length === 0) return 0;
 
+      const treeIndex = getCachedNodeIndex(document.root);
+      const steinerAncestors = collectSteinerAncestorIds(treeIndex, targetIds);
+
       applyMutation((state) => {
-        const liveNodeById = buildNodeIndex(state.document.root).nodeById;
+        const liveNodeById = resolveDraftNodesById(state.document.root, targetIds, steinerAncestors);
         for (const plan of plans) {
           const node = liveNodeById.get(plan.id);
           if (!node) continue;
           if (plan.text !== undefined) {
+            if (node.blankedRanges?.length) {
+              const prevRanges = mergeRanges(
+                validateRanges(node.blankedRanges, node.text.length),
+              );
+              const remapped = remapRangesAfterTextEdit(node.text, plan.text, prevRanges);
+              if (remapped.length === 0) {
+                delete node.blankedRanges;
+                delete state.revealedBlanks[plan.id];
+              } else {
+                node.blankedRanges = remapped;
+                if (remapped.length !== prevRanges.length) {
+                  delete state.revealedBlanks[plan.id];
+                }
+              }
+            }
             node.text = plan.text;
-            // 文本变更后挖空字符索引失效（与 updateNode 语义一致）
-            delete node.blankedRanges;
-            delete state.revealedBlanks[plan.id];
           }
           if (plan.note !== undefined) {
             node.note = plan.note;
           }
         }
       });
+
+      const after = get();
+      if (after.mindmapId) {
+        const expectedMindmapId = after.mindmapId;
+        scheduleMindMapInteropSync(expectedMindmapId, () => {
+          const latest = get();
+          if (!latest.mindmapId || latest.mindmapId !== expectedMindmapId) return;
+          if (getNodeExcerptMetaMap(latest.document.root).size > 0) {
+            syncMindMapAnchorEdges(latest.mindmapId, latest.document.root, { styleId: latest.styleId });
+          }
+          reconcileMindMapProjectedFlashcards(latest.mindmapId, latest.document.root);
+        });
+      }
+
       return plans.length;
     },
   };
@@ -166,29 +211,32 @@ export const createSearchSlice: MindMapSliceCreator<
       });
     },
 
-    // 展开到指定节点
+    // 展开到指定节点（O(depth) 索引祖先回溯；若祖先均未折叠则零拷贝直接返回）
     expandToNode: (nodeId: string, options) => {
       const { document } = get();
+      const treeIndex = getCachedNodeIndex(document.root);
+      if (!treeIndex.nodeById.has(nodeId)) return;
 
-      const findPath = (
-        node: MindMapNode,
-        targetId: string,
-        path: string[]
-      ): string[] | null => {
-        if (node.id === targetId) return path;
-        for (const child of node.children) {
-          const result = findPath(child, targetId, [...path, node.id]);
-          if (result) return result;
+      const collapsedAncestorIds = new Set<string>();
+      let currentParent: MindMapNode | null = treeIndex.parentById.get(nodeId) ?? null;
+      while (currentParent) {
+        if (currentParent.collapsed === true) {
+          collapsedAncestorIds.add(currentParent.id);
         }
-        return null;
-      };
+        currentParent = treeIndex.parentById.get(currentParent.id) ?? null;
+      }
 
-      const path = findPath(document.root, nodeId, []);
-      if (!path) return;
+      if (collapsedAncestorIds.size === 0) return;
 
+      const steinerAncestors = collectSteinerAncestorIds(treeIndex, collapsedAncestorIds);
       applyMutation((state) => {
-        for (const id of path) {
-          const node = findNodeById(state.document.root, id);
+        const liveNodes = resolveDraftNodesById(
+          state.document.root,
+          collapsedAncestorIds,
+          steinerAncestors,
+        );
+        for (const id of collapsedAncestorIds) {
+          const node = liveNodes.get(id);
           if (node) {
             node.collapsed = false;
           }

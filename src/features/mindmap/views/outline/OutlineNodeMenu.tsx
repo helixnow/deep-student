@@ -1,10 +1,11 @@
 /**
  * 大纲行「⋯」菜单：结构操作 / 文本格式 / 颜色 / 学习与 AI / 剪贴板 / 折叠 / 删除。
- * 快捷键文案随当前 keymap 与平台变化；删除为菜单内两段式内联确认（无弹窗）。
  *
- * 缩进 / 反缩进 / 上移 / 下移与键盘快捷键共用 runOutlineStructureAction，
- * 是触屏（无 Tab / Mod+方向键）唯一的精确结构编辑入口；触屏另提供「多选」
- * 进入多选模式（桌面用 Shift/⌘ 单击，入口不显示）。
+ * 性能架构（双层懒挂载）：
+ * - 外层触发壳 OutlineNodeMenu：菜单未打开时仅渲染单个触发按钮，0 个 Zustand 订阅、
+ *   0 个媒体/暗色监听器、0 次 i18n 翻译调用、0 个菜单项 JSX 预构建；
+ * - 内层面板 OutlineNodeMenuPanel：仅在用户点击/键盘激活打开（及关闭退场过渡期）挂载，
+ *   消除大纲百/千行常驻菜单带来的订阅与虚拟 DOM 分配开销。
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -61,16 +62,21 @@ import type { MindMapNode } from '../../types';
 import type { MindMapKeymap } from '../../utils/mindmapPreferences';
 import { getQuickTextColors, getQuickBgColors } from '../../constants';
 import { useMindMapDarkMode } from '../../hooks/useMindMapTheme';
-import { useCoarsePointer } from '../../hooks/useCoarsePointer';
 import { exportMindMapSelectionToHandoutNote } from '../../interop/handoutExport';
 import { serializeNodesToOutlineText } from '../../utils/node/outlineText';
-import { getOutlineShortcutLabels, useOutlineStoreActions } from './outlineShared';
+import {
+  getOutlineShortcutLabels,
+  useOutlineStoreActions,
+  useSharedOutlineCoarsePointer,
+} from './outlineShared';
 import {
   OUTLINE_STRUCTURE_FLAG,
   getOutlineStructureFlags,
   runOutlineStructureAction,
   type OutlineStructureAction,
 } from './outlineStructureActions';
+
+const MENU_CLOSE_UNMOUNT_MS = 180;
 
 export interface OutlineNodeMenuProps {
   node: MindMapNode;
@@ -82,9 +88,16 @@ export interface OutlineNodeMenuProps {
   onOpenResourcePicker: (nodeId: string) => void;
   /** 进入触屏多选模式；仅粗指针设备显示入口 */
   onEnterSelectMode?: () => void;
+  /** 稳定节点级回调（避免父级每行创建内联闭包） */
+  onEnterSelectModeForNode?: (nodeId: string) => void;
 }
 
-export const OutlineNodeMenu: React.FC<OutlineNodeMenuProps> = ({
+interface OutlineNodeMenuPanelProps extends OutlineNodeMenuProps {
+  open: boolean;
+  onOpenChange: (next: boolean) => void;
+}
+
+const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
   node,
   isRoot,
   parentId,
@@ -93,6 +106,9 @@ export const OutlineNodeMenu: React.FC<OutlineNodeMenuProps> = ({
   onEditNote,
   onOpenResourcePicker,
   onEnterSelectMode,
+  onEnterSelectModeForNode,
+  open,
+  onOpenChange,
 }) => {
   const { t } = useTranslation('mindmap');
   const isDark = useMindMapDarkMode();
@@ -108,10 +124,10 @@ export const OutlineNodeMenu: React.FC<OutlineNodeMenuProps> = ({
     copyNodes,
     cutNodes,
     pasteNodes,
+    toggleNodeFlashcard,
+    blankBranchNodes,
   } = useOutlineStoreActions();
   const hasClipboard = useMindMapStore((state) => !!state.clipboard);
-  const toggleNodeFlashcard = useMindMapStore((state) => state.toggleNodeFlashcard);
-  const blankBranchNodes = useMindMapStore((state) => state.blankBranchNodes);
   const mindmapId = useMindMapStore((state) => state.mindmapId);
   const mapTitle = useMindMapStore((state) => state.metadata?.title);
   const rootTitle = useMindMapStore((state) => state.document.root.text);
@@ -122,21 +138,22 @@ export const OutlineNodeMenu: React.FC<OutlineNodeMenuProps> = ({
   const isFlashcard = node.isFlashcard === true;
   const shortcuts = getOutlineShortcutLabels(keymap);
 
-  const isCoarsePointer = useCoarsePointer();
+  const isCoarsePointer = useSharedOutlineCoarsePointer();
   const storeApi = useMindMapStoreApi();
 
-  // 受控开合：进入删除确认态时拦截 AppMenuItem 的自动关闭，菜单保持打开
-  const [open, setOpen] = useState(false);
-  // 结构操作可用性：仅菜单打开时按实时树计算（关闭时恒 0，不给每行增加遍历开销）
+  // 结构操作可用性：结合 viewRootId 防止专注根直接子节点反缩进逃逸
   const structureFlags = useMindMapStore((state) =>
-    open ? getOutlineStructureFlags(state.document.root, node.id) : 0,
+    open ? getOutlineStructureFlags(state.document.root, node.id, state.viewRootId) : 0,
   );
-  const runStructure = (action: OutlineStructureAction) =>
-    runOutlineStructureAction(storeApi.getState(), action, {
+  const runStructure = (action: OutlineStructureAction) => {
+    const state = storeApi.getState();
+    runOutlineStructureAction(state, action, {
       nodeId: node.id,
       parentId,
       indexInParent,
+      viewRootId: state.viewRootId,
     });
+  };
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const suppressNextCloseRef = useRef(false);
   const cancelDeleteRef = useRef<HTMLButtonElement>(null);
@@ -211,6 +228,15 @@ export const OutlineNodeMenu: React.FC<OutlineNodeMenuProps> = ({
     [mindmapId, node.id, sendNodeToChat],
   );
 
+  const canEnterSelectMode = Boolean(onEnterSelectMode || onEnterSelectModeForNode);
+  const triggerSelectMode = () => {
+    if (onEnterSelectMode) {
+      onEnterSelectMode();
+    } else {
+      onEnterSelectModeForNode?.(node.id);
+    }
+  };
+
   return (
     <AppMenu
       open={open}
@@ -219,7 +245,7 @@ export const OutlineNodeMenu: React.FC<OutlineNodeMenuProps> = ({
           suppressNextCloseRef.current = false;
           return;
         }
-        setOpen(next);
+        onOpenChange(next);
         if (!next) setConfirmingDelete(false);
       }}
     >
@@ -303,10 +329,10 @@ export const OutlineNodeMenu: React.FC<OutlineNodeMenuProps> = ({
             >
               {t('outline.moveDown')}
             </AppMenuItem>
-            {isCoarsePointer && onEnterSelectMode && (
+            {isCoarsePointer && canEnterSelectMode && (
               <AppMenuItem
                 icon={<ListChecks size={16} />}
-                onClick={onEnterSelectMode}
+                onClick={triggerSelectMode}
               >
                 {t('outline.selectMultiple')}
               </AppMenuItem>
@@ -401,7 +427,7 @@ export const OutlineNodeMenu: React.FC<OutlineNodeMenuProps> = ({
         )}
 
         <AppMenuSeparator />
-        {/* 文本格式 B / I / U / S；DsButton 内建 coarse ≥44px 触控命中 */}
+        {/* 文本格式 B / I / U / S；DsButton 内建 coarse >=44px 触控命中 */}
         <div className="flex flex-wrap items-center gap-1 px-2 py-1">
           <DsButton
             variant="ghost"
@@ -657,7 +683,7 @@ export const OutlineNodeMenu: React.FC<OutlineNodeMenuProps> = ({
                   className="gap-1 [@media(pointer:coarse)]:!min-h-11"
                   onClick={() => {
                     setConfirmingDelete(false);
-                    setOpen(false);
+                    onOpenChange(false);
                     deleteNode(node.id);
                   }}
                 >
@@ -693,3 +719,88 @@ export const OutlineNodeMenu: React.FC<OutlineNodeMenuProps> = ({
     </AppMenu>
   );
 };
+
+const OutlineNodeMenuShell: React.FC<OutlineNodeMenuProps> = (props) => {
+  const [open, setOpen] = useState(false);
+  const [mounted, setMounted] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const openMenu = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setMounted(true);
+    setOpen(true);
+  }, []);
+
+  const handleTriggerClick = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      openMenu();
+    },
+    [openMenu],
+  );
+
+  const handleTriggerKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        openMenu();
+      }
+    },
+    [openMenu],
+  );
+
+  const handleOpenChange = useCallback((next: boolean) => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setOpen(next);
+    if (next) {
+      setMounted(true);
+    } else {
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = null;
+        setMounted(false);
+      }, MENU_CLOSE_UNMOUNT_MS);
+    }
+  }, []);
+
+  if (!mounted) {
+    return (
+      <DsButton
+        variant="ghost"
+        className="action-btn app-menu-trigger"
+        aria-haspopup="menu"
+        aria-expanded={false}
+        onClick={handleTriggerClick}
+        onKeyDown={handleTriggerKeyDown}
+      >
+        <DotsThree size={16} />
+      </DsButton>
+    );
+  }
+
+  return (
+    <OutlineNodeMenuPanel
+      {...props}
+      open={open}
+      onOpenChange={handleOpenChange}
+    />
+  );
+};
+
+export const OutlineNodeMenu = React.memo(OutlineNodeMenuShell);
+OutlineNodeMenu.displayName = 'OutlineNodeMenu';

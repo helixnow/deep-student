@@ -65,24 +65,64 @@ function getSharedResizeObserver(): ResizeObserver | null {
   return sharedObserver;
 }
 
+/** 首次挂载实测高度与布局已分配预期高度一致时的免回写容差（px），阻断视口平移挂载普通节点触发全图重排风暴 */
+const INITIAL_EXPECTED_HEIGHT_TOLERANCE_PX = 2;
+
+function readLayoutAssignedHeight(
+  element: HTMLElement,
+  explicitExpectedHeight?: number,
+): number {
+  if (
+    typeof explicitExpectedHeight === 'number' &&
+    Number.isFinite(explicitExpectedHeight) &&
+    explicitExpectedHeight > 0
+  ) {
+    return explicitExpectedHeight;
+  }
+  const wrapper = element.parentElement;
+  if (wrapper && wrapper.classList.contains('react-flow__node')) {
+    const inlineHeight = wrapper.style.height;
+    if (inlineHeight) {
+      const parsed = Number.parseFloat(inlineHeight);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  }
+  return 0;
+}
+
 export function useNodeHeightObserver(
   nodeRef: RefObject<HTMLElement>,
   nodeId: string,
   setMeasuredNodeHeight: (nodeId: string, height: number) => void,
   enabled: boolean,
   isEditing = false,
+  expectedHeight?: number,
 ): void {
   const lastHeightRef = useRef(0);
   const lastDisplayWidthRef = useRef(0);
   const isEditingRef = useRef(isEditing);
   isEditingRef.current = isEditing;
+  const wasEditingRef = useRef(false);
+  const expectedHeightRef = useRef(expectedHeight);
+  expectedHeightRef.current = expectedHeight;
 
   // 进入编辑态前锁定当前非编辑展示宽度到 `--mm-edit-min-width`，
-  // 退出编辑态立即清除并同步回采展示宽度（避免新节点首次退出编辑且宽度未变时 ResizeObserver 未二次回调）。
+  // 退出编辑态立即清除并同步回采展示宽度；
+  // ★ 性能守卫（wasEditingRef）：初始挂载非编辑态（isEditing === false）直接跳过，
+  //   绝不执行 removeProperty 或读取 element.offsetWidth，彻底消除批量挂载视口节点时的强制同步布局（Forced Synchronous Layout）。
   useLayoutEffect(() => {
     const element = nodeRef.current;
-    if (!element) return;
+    if (!element) {
+      wasEditingRef.current = isEditing;
+      return;
+    }
     if (!isEditing) {
+      if (!wasEditingRef.current) {
+        return;
+      }
+      wasEditingRef.current = false;
       element.style.removeProperty('--mm-edit-min-width');
       const measured = Math.round(element.offsetWidth);
       if (measured > 0) {
@@ -90,6 +130,7 @@ export function useNodeHeightObserver(
       }
       return;
     }
+    wasEditingRef.current = true;
     const lockedWidth = lastDisplayWidthRef.current || Math.round(element.offsetWidth);
     if (lockedWidth > 0) {
       element.style.setProperty('--mm-edit-min-width', `${lockedWidth}px`);
@@ -109,10 +150,23 @@ export function useNodeHeightObserver(
       if (!isEditingRef.current && width > 0) {
         lastDisplayWidthRef.current = width;
       }
-      if (height > 0 && height !== lastHeightRef.current) {
-        lastHeightRef.current = height;
-        setMeasuredNodeHeight(nodeId, height);
+      if (height <= 0 || height === lastHeightRef.current) {
+        return;
       }
+      // 首次挂载回调：若实测高度与布局已赋予的预期高度一致（<= 2px），
+      // 仅记录本地基准高度而不写回 store，避免开启虚拟化后平移画布挂载普通节点触发全图重排风暴
+      if (lastHeightRef.current === 0 && !isEditingRef.current) {
+        const assignedHeight = readLayoutAssignedHeight(element, expectedHeightRef.current);
+        if (
+          assignedHeight > 0 &&
+          Math.abs(height - assignedHeight) <= INITIAL_EXPECTED_HEIGHT_TOLERANCE_PX
+        ) {
+          lastHeightRef.current = height;
+          return;
+        }
+      }
+      lastHeightRef.current = height;
+      setMeasuredNodeHeight(nodeId, height);
     };
 
     const observer = getSharedResizeObserver();

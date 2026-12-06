@@ -22,6 +22,7 @@ import {
 import { DsButton } from '@/components/ui/DsButton';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { UiPresence } from '@/components/ui/UiPresence';
+import { readCssDurationMs } from '@/hooks/useMotionPresence';
 import { cn } from '@/utils/cn';
 import { isMacOS } from '@/utils/platform';
 import { prefersReducedMotion } from '@/styles/motion-springs';
@@ -654,6 +655,21 @@ export function useCanvasContextMenuState(params: {
   const closeContextMenu = useCallback(() => {
     setContextMenu((prev) => (prev.isOpen ? { ...prev, isOpen: false } : prev));
   }, []);
+
+  // 菜单退场动画结束后清理残留 nodeId / associationId / pane，释放已删除或旧目标引用
+  useEffect(() => {
+    if (contextMenu.isOpen) return undefined;
+    if (contextMenu.nodeId === null && contextMenu.associationId === null && !contextMenu.pane) {
+      return undefined;
+    }
+    const exitMs = readCssDurationMs('--dropdown-close-dur', 150);
+    const timer = window.setTimeout(() => {
+      setContextMenu((prev) =>
+        prev.isOpen ? prev : { ...prev, nodeId: null, associationId: null, pane: false },
+      );
+    }, exitMs + 16);
+    return () => window.clearTimeout(timer);
+  }, [contextMenu.associationId, contextMenu.isOpen, contextMenu.nodeId, contextMenu.pane]);
 
   useEffect(() => {
     if (!contextMenu.isOpen) return undefined;

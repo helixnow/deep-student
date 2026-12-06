@@ -17,17 +17,22 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { findNodeById } from '../../utils/node/find';
 import {
   appendExcerptImage,
+  appendExcerptNote,
   appendExcerptQuote,
   appendExcerptSlot,
   buildExcerptSlotFromPayload,
+  buildExcerptsBatchTree,
   buildStagingExcerptFromPayload,
   distillExcerpt,
+  extractVerbatimExcerptText,
   hasExplicitAutoExcerptTarget,
   resolveAutoExcerptParent,
   resolveExcerptPlacement,
   stagingExcerptToDragPayload,
   syncMindMapAnchorEdges,
   upsertNodeAnchorEdges,
+  upsertNodesAnchorEdges,
+  type IngestExcerptBatchOptions,
   type IngestExcerptOptions,
 } from '../../utils/excerptIngest';
 import {
@@ -40,7 +45,14 @@ import {
   sanitizeSummaryLabel,
 } from '../../utils/summaryBraces';
 import { reconcileMindMapProjectedFlashcards } from '../../interop/mindmapCardProjection';
-import { MAX_MINDMAP_DEPTH, MAX_MINDMAP_NODES, countNodes } from '../mindmapStoreHelpers';
+import {
+  MAX_MINDMAP_DEPTH,
+  MAX_MINDMAP_NODES,
+  countNodes,
+  getCachedNodeIndex,
+  getNodeAtIndexPath,
+  resolveNodeIndexPath,
+} from '../mindmapStoreHelpers';
 import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
 
 /** 入场标记保留时长：--mm-agent-enter-ms(260ms) + 余量，之后自动清除 */
@@ -50,6 +62,7 @@ const EXCERPT_UPDATED_CLEAR_MS = 1100;
 
 export const createExcerptSlice: MindMapSliceCreator<
   | 'ingestExcerpt'
+  | 'ingestExcerptsBatch'
   | 'ingestAutoExcerpt'
   | 'stageExcerpt'
   | 'commitStagingExcerpt'
@@ -67,14 +80,16 @@ export const createExcerptSlice: MindMapSliceCreator<
 > = (_set, get, rt) => {
   const { applyMutation } = rt;
 
-  const scheduleFlagClear = (nodeId: string, kind: 'entering' | 'updated') => {
+  const scheduleFlagsClear = (nodeIds: readonly string[], kind: 'entering' | 'updated') => {
+    if (nodeIds.length === 0) return;
     setTimeout(() => {
       const state = get();
-      if (kind === 'entering' && state.agentEnteringIds.has(nodeId)) {
-        state.clearAgentEntering([nodeId]);
-      }
-      if (kind === 'updated' && state.agentUpdatedIds.has(nodeId)) {
-        state.clearAgentUpdated([nodeId]);
+      if (kind === 'entering') {
+        const pending = nodeIds.filter((id) => state.agentEnteringIds.has(id));
+        if (pending.length > 0) state.clearAgentEntering(pending);
+      } else {
+        const pending = nodeIds.filter((id) => state.agentUpdatedIds.has(id));
+        if (pending.length > 0) state.clearAgentUpdated(pending);
       }
     }, kind === 'entering' ? EXCERPT_ENTERING_CLEAR_MS : EXCERPT_UPDATED_CLEAR_MS);
   };
@@ -107,12 +122,17 @@ export const createExcerptSlice: MindMapSliceCreator<
       regionDefaultTitle: i18next.t('mn5.regionExcerptDefaultTitle', { ns: 'mindmap' }),
     });
     const slot = buildExcerptSlotFromPayload(payload, distilled);
+    const readOnlyIndex = getCachedNodeIndex(before.document.root);
 
     if (placement.kind === 'merge') {
+      const mergePath = resolveNodeIndexPath(readOnlyIndex, placement.nodeId);
+      if (!mergePath) return null;
       let merged = false;
       applyMutation(
         (state) => {
-          const node = findNodeById(state.document.root, placement.nodeId);
+          const node =
+            getNodeAtIndexPath(state.document.root, mergePath) ??
+            findNodeById(state.document.root, placement.nodeId);
           if (!node) return;
           removeStagedEntryInDraft(state.document, removeStagingId);
           node.anchors = dedupeSemanticAnchors(node.anchors, [payload.anchor]);
@@ -126,28 +146,39 @@ export const createExcerptSlice: MindMapSliceCreator<
               ? appendExcerptQuote(node.excerptQuote, distilled.excerptQuote)
               : node.excerptQuote;
             if (quote) node.excerptQuote = quote;
+            if (distilled.note) {
+              const mergedNote = appendExcerptNote(node.note, distilled.note);
+              if (mergedNote) node.note = mergedNote;
+            }
           } else {
-            const quote = appendExcerptQuote(node.excerptQuote, payload.text || distilled.text);
+            const rawIncoming = extractVerbatimExcerptText(payload.text ?? '') || distilled.text;
+            const quote = appendExcerptQuote(node.excerptQuote, rawIncoming);
             if (quote) node.excerptQuote = quote;
+            if (distilled.note) {
+              const mergedNote = appendExcerptNote(node.note, distilled.note);
+              if (mergedNote) node.note = mergedNote;
+            }
           }
           if (distilled.imageAssetId && !node.imageAssetId) {
             node.imageAssetId = distilled.imageAssetId;
           }
           const images = appendExcerptImage(node.images, distilled.image);
           if (images) node.images = images;
+          const nextUpdated = new Set(state.agentUpdatedIds);
+          nextUpdated.add(placement.nodeId);
+          state.agentUpdatedIds = nextUpdated;
           merged = true;
         },
         { coalesceKey: null },
       );
       if (!merged) return null;
       const after = get();
-      after.markAgentUpdated([placement.nodeId]);
-      scheduleFlagClear(placement.nodeId, 'updated');
-      upsertNodeAnchorEdges(
-        after.mindmapId,
-        findNodeById(after.document.root, placement.nodeId),
-        { root: after.document.root, styleId: after.styleId },
-      );
+      scheduleFlagsClear([placement.nodeId], 'updated');
+      const updatedNode = getCachedNodeIndex(after.document.root).nodeById.get(placement.nodeId);
+      upsertNodeAnchorEdges(after.mindmapId, updatedNode, {
+        root: after.document.root,
+        styleId: after.styleId,
+      });
       reconcileMindMapProjectedFlashcards(after.mindmapId, after.document.root);
       return placement.nodeId;
     }
@@ -157,9 +188,13 @@ export const createExcerptSlice: MindMapSliceCreator<
       return null;
     }
 
+    const parentPath = resolveNodeIndexPath(readOnlyIndex, placement.parentId);
+    if (!parentPath) return null;
+
     const newNode: MindMapNode = {
       id: `node_${nanoid(10)}`,
       text: distilled.text,
+      ...(distilled.note ? { note: distilled.note } : {}),
       children: [],
       anchors: [payload.anchor],
       excerpts: [slot],
@@ -171,7 +206,9 @@ export const createExcerptSlice: MindMapSliceCreator<
     let inserted = false;
     applyMutation(
       (state) => {
-        const parent = findNodeById(state.document.root, placement.parentId);
+        const parent =
+          getNodeAtIndexPath(state.document.root, parentPath) ??
+          findNodeById(state.document.root, placement.parentId);
         if (!parent) return;
         removeStagedEntryInDraft(state.document, removeStagingId);
         if (parent.collapsed) parent.collapsed = false;
@@ -181,7 +218,10 @@ export const createExcerptSlice: MindMapSliceCreator<
         state.selection = [];
         state.selectionAnchorId = null;
         state.lastExcerptContext = { parentId: parent.id, createdId: newNode.id };
-        // 与焦点同一提交写入视口跟随请求：画布在同一帧内判定是否需要平移
+        // 与焦点、入场动画同一提交写入，避免二次 set() 广播
+        const nextEntering = new Set(state.agentEnteringIds);
+        nextEntering.add(newNode.id);
+        state.agentEnteringIds = nextEntering;
         state.excerptRevealRequest = {
           nodeId: newNode.id,
           nonce: (state.excerptRevealRequest?.nonce ?? 0) + 1,
@@ -193,14 +233,108 @@ export const createExcerptSlice: MindMapSliceCreator<
     if (!inserted) return null;
 
     const after = get();
-    after.markAgentEntering([newNode.id]);
-    scheduleFlagClear(newNode.id, 'entering');
+    scheduleFlagsClear([newNode.id], 'entering');
     upsertNodeAnchorEdges(after.mindmapId, newNode, {
       root: after.document.root,
       styleId: after.styleId,
     });
     reconcileMindMapProjectedFlashcards(after.mindmapId, after.document.root);
     return newNode.id;
+  };
+
+  const ingestExcerptsBatch = (
+    payloads: readonly ExcerptDragPayload[],
+    options?: IngestExcerptBatchOptions,
+  ): string[] => {
+    if (!Array.isArray(payloads) || payloads.length === 0) return [];
+    const before = get();
+    if (before.reciteMode) return [];
+
+    const resolvedMode = options?.mode ?? 'child';
+    const resolvedTargetNodeId =
+      resolvedMode === 'branch'
+        ? undefined
+        : (options?.targetNodeId ??
+          resolveAutoExcerptParent(before.document.root, {
+            focusedNodeId: before.focusedNodeId,
+            selection: before.selection,
+            viewRootId: before.viewRootId,
+            lastExcerptContext: before.lastExcerptContext,
+          }));
+
+    const batchResult = buildExcerptsBatchTree(
+      before.document.root,
+      payloads,
+      {
+        ...options,
+        mode: resolvedMode,
+        targetNodeId: resolvedTargetNodeId,
+      },
+      {
+        viewRootId: before.viewRootId,
+        maxDepth: MAX_MINDMAP_DEPTH,
+        maxNodes: MAX_MINDMAP_NODES,
+        regionDefaultTitle: i18next.t('mn5.regionExcerptDefaultTitle', { ns: 'mindmap' }),
+      },
+    );
+
+    if (batchResult.truncatedByLimitCount > 0) {
+      showGlobalNotification('warning', i18next.t('store.nodeCountExceeded', { ns: 'mindmap' }));
+    }
+    if (!batchResult.changed || batchResult.affectedNodeIds.length === 0) {
+      return [];
+    }
+
+    const { createdNodeIds, mergedNodeId, affectedNodeIds, parentId } = batchResult;
+    const primaryRevealId = createdNodeIds[0] ?? mergedNodeId!;
+    const lastCreatedId = createdNodeIds[createdNodeIds.length - 1];
+
+    // 单次 Store set() 提交：历史栈仅推入 1 步，画布布局仅重算 1 次，未变子树保持严格结构共享
+    applyMutation(
+      (state) => {
+        state.document.root = batchResult.root;
+        if (lastCreatedId) {
+          state.focusedNodeId = lastCreatedId;
+          state.selection = createdNodeIds.length > 1 ? [...createdNodeIds] : [];
+          state.selectionAnchorId = createdNodeIds.length > 1 ? createdNodeIds[0] : null;
+          if (parentId) {
+            state.lastExcerptContext = { parentId, createdId: lastCreatedId };
+          }
+          state.excerptRevealRequest = {
+            nodeId: primaryRevealId,
+            nonce: (state.excerptRevealRequest?.nonce ?? 0) + 1,
+          };
+          const nextEntering = new Set(state.agentEnteringIds);
+          for (let i = 0; i < createdNodeIds.length; i += 1) {
+            nextEntering.add(createdNodeIds[i]);
+          }
+          state.agentEnteringIds = nextEntering;
+        }
+        if (mergedNodeId) {
+          const nextUpdated = new Set(state.agentUpdatedIds);
+          nextUpdated.add(mergedNodeId);
+          state.agentUpdatedIds = nextUpdated;
+        }
+      },
+      { coalesceKey: null },
+    );
+
+    const after = get();
+    if (createdNodeIds.length > 0) {
+      scheduleFlagsClear(createdNodeIds, 'entering');
+    }
+    if (mergedNodeId) {
+      scheduleFlagsClear([mergedNodeId], 'updated');
+    }
+
+    const afterIndex = getCachedNodeIndex(after.document.root);
+    const affectedNodes = affectedNodeIds.map((id) => afterIndex.nodeById.get(id));
+    upsertNodesAnchorEdges(after.mindmapId, affectedNodes, {
+      root: after.document.root,
+      styleId: after.styleId,
+    });
+    reconcileMindMapProjectedFlashcards(after.mindmapId, after.document.root);
+    return affectedNodeIds;
   };
 
   const stageExcerpt = (payload: ExcerptDragPayload): string | null => {
@@ -236,6 +370,8 @@ export const createExcerptSlice: MindMapSliceCreator<
 
   return {
     ingestExcerpt: (payload, options) => ingestExcerptInternal(payload, options),
+
+    ingestExcerptsBatch,
 
     stageExcerpt,
 

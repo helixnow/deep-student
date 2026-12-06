@@ -271,26 +271,30 @@ export function buildProjectedFlashcardPayload(
 ): MindMapProjectedFlashcardPayload | null {
   if (!mapId || !targetNodeId) return null;
   const mapTitle = (root.text ?? '').trim();
+  const ancestorStack: string[] = [];
 
-  const walk = (
-    current: MindMapNode,
-    ancestors: string[],
-  ): MindMapProjectedFlashcardPayload | null => {
+  const walk = (current: MindMapNode): MindMapProjectedFlashcardPayload | null => {
     if (current.id === targetNodeId) {
-      return buildPayloadFromResolvedNode(mapId, mapTitle, current, ancestors);
+      return buildPayloadFromResolvedNode(mapId, mapTitle, current, ancestorStack);
     }
-    const nextAncestors = [...ancestors, current.text ?? ''];
-    for (const child of current.children ?? []) {
-      const found = walk(child, nextAncestors);
-      if (found) return found;
+    const children = current.children;
+    if (!children || children.length === 0) return null;
+    ancestorStack.push(current.text ?? '');
+    try {
+      for (let i = 0; i < children.length; i += 1) {
+        const found = walk(children[i]);
+        if (found) return found;
+      }
+      return null;
+    } finally {
+      ancestorStack.pop();
     }
-    return null;
   };
 
-  return walk(root, []);
+  return walk(root);
 }
 
-/** 收集整棵树所有开启 `isFlashcard` 的节点载荷 */
+/** 收集整棵树所有开启 `isFlashcard` 的节点载荷（单可变祖先栈 push/pop，避免深树逐层拷贝数组） */
 export function collectProjectedFlashcards(
   mapId: string,
   root: MindMapNode,
@@ -298,18 +302,22 @@ export function collectProjectedFlashcards(
   if (!mapId) return [];
   const mapTitle = (root.text ?? '').trim();
   const out: MindMapProjectedFlashcardPayload[] = [];
+  const ancestorStack: string[] = [];
 
-  const walk = (current: MindMapNode, ancestors: string[]) => {
+  const walk = (current: MindMapNode) => {
     if (current.isFlashcard === true) {
-      out.push(buildPayloadFromResolvedNode(mapId, mapTitle, current, ancestors));
+      out.push(buildPayloadFromResolvedNode(mapId, mapTitle, current, ancestorStack));
     }
-    const nextAncestors = [...ancestors, current.text ?? ''];
-    for (const child of current.children ?? []) {
-      walk(child, nextAncestors);
+    const children = current.children;
+    if (!children || children.length === 0) return;
+    ancestorStack.push(current.text ?? '');
+    for (let i = 0; i < children.length; i += 1) {
+      walk(children[i]);
     }
+    ancestorStack.pop();
   };
 
-  walk(root, []);
+  walk(root);
   return out;
 }
 
@@ -963,8 +971,80 @@ export async function loadMindMapMasterySummary(
   }
 }
 
+export const MINDMAP_INTEROP_DEBOUNCE_MS = 250;
+
+const pendingInteropSyncByMap = new Map<
+  string,
+  { timer: ReturnType<typeof setTimeout>; run: () => void }
+>();
+
+/**
+ * 按 `mindmapId` 防抖调度导图跨模块对账（闪卡投影 + 出处反向边）。
+ * 普通打字、批注微调与批量改样式在 250ms 窗口内合并为 1 次全树扫描。
+ */
+export function scheduleMindMapInteropSync(
+  mindmapId: string | null,
+  run: () => void,
+  delayMs = MINDMAP_INTEROP_DEBOUNCE_MS,
+): void {
+  const cleanId = mindmapId?.trim();
+  if (!cleanId) return;
+  const prev = pendingInteropSyncByMap.get(cleanId);
+  if (prev) {
+    clearTimeout(prev.timer);
+  }
+  const timer = setTimeout(() => {
+    pendingInteropSyncByMap.delete(cleanId);
+    run();
+  }, delayMs);
+  pendingInteropSyncByMap.set(cleanId, { timer, run });
+}
+
+/**
+ * 立即同步冲刷挂起的导图跨模块对账（用于显式 `save()`、卸载前刷新及单测断言前）。
+ * 省略 `mindmapId` 时冲刷全部挂起导图。
+ */
+export function flushPendingMindMapInteropSync(mindmapId?: string | null): void {
+  if (mindmapId !== undefined) {
+    const cleanId = mindmapId?.trim();
+    if (!cleanId) return;
+    const entry = pendingInteropSyncByMap.get(cleanId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    pendingInteropSyncByMap.delete(cleanId);
+    entry.run();
+    return;
+  }
+  const entries = Array.from(pendingInteropSyncByMap.entries());
+  pendingInteropSyncByMap.clear();
+  for (const [, entry] of entries) {
+    clearTimeout(entry.timer);
+    entry.run();
+  }
+}
+
+/**
+ * 取消挂起的导图跨模块防抖定时器而不执行回调（用于 `reset()` / `destroy()` / 切图重载）。
+ */
+export function cancelPendingMindMapInteropSync(mindmapId?: string | null): void {
+  if (mindmapId !== undefined) {
+    const cleanId = mindmapId?.trim();
+    if (!cleanId) return;
+    const entry = pendingInteropSyncByMap.get(cleanId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    pendingInteropSyncByMap.delete(cleanId);
+    return;
+  }
+  for (const [, entry] of pendingInteropSyncByMap) {
+    clearTimeout(entry.timer);
+  }
+  pendingInteropSyncByMap.clear();
+}
+
 /** 仅供测试重置内部状态 */
 export function __resetMindMapCardProjectionForTests(): void {
+  cancelPendingMindMapInteropSync();
   projectionSinks.length = 0;
   projectedSignaturesByMap.clear();
   enqueuedCardIds.clear();

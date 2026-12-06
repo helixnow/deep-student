@@ -1,26 +1,41 @@
-import React, { useCallback, useContext, useRef, useState } from 'react';
-import { useTranslation } from 'react-i18next';
+import React, { useCallback, useContext, useRef, useState, useSyncExternalStore } from 'react';
 import { Handle, Position, NodeProps, Node } from '@xyflow/react';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
-import { Plus } from '@phosphor-icons/react';
+import { Plus, TreeStructure } from '@phosphor-icons/react';
 import { NodeContent } from './NodeContent';
 import { useNodeHeightObserver } from './useNodeHeightObserver';
 import { pickDefined } from './styleUtils';
-import { useMindMapStore, useMindMapStoreApi } from '../../../store';
-import { MindMapThemeContext, useMindMapDarkMode, useMindMapTheme } from '../../../hooks/useMindMapTheme';
+import {
+  useMindMapStoreApi,
+  type MindMapStoreApi,
+  type MindMapStoreState,
+} from '../../../store';
+import {
+  MindMapThemeContext,
+  useMindMapDarkMode,
+  useMindMapTheme,
+  useMindMapTranslate,
+} from '../../../hooks/useMindMapTheme';
 import { getThemeFontMetrics, MM_NODE_LINE_HEIGHT_RATIO } from '../../../styles/themes';
 import { getBranchColor } from '../../../constants/colors';
-import { findParentNode, findNodeById } from '../../../utils/node/find';
-import { openNodeRef } from '../../../utils/openNodeRef';
 import { getSearchResultIdSet } from '../../../utils/searchFilter';
 import {
-  selectNodeDecorationKey,
   parseNodeDecorations,
+  type NodeDecorations,
 } from '../../../utils/nodeDecorations';
-import { selectNodeImages } from '../../../utils/nodeImages';
-import { selectNodeExcerptMeta } from '../../../utils/nodeAnchors';
-import type { NodeStyle, BlankRange, MindMapNode, MindMapNodeRef } from '../../../types';
+import {
+  selectNodeExcerptMeta,
+  type NodeExcerptMeta,
+} from '../../../utils/nodeAnchors';
+import type {
+  NodeStyle,
+  BlankRange,
+  MindMapImage,
+  MindMapNode,
+  MindMapNodeRef,
+  SubtreeStructureClass,
+} from '../../../types';
 import './nodes.css';
 
 export type NodeMasteryStatus = 'due' | 'learning' | 'mastered' | 'struggling';
@@ -40,7 +55,7 @@ export interface BranchNodeData extends Record<string, unknown> {
   // Handle 位置
   sourcePosition?: 'left' | 'right' | 'top' | 'bottom';
   targetPosition?: 'left' | 'right' | 'top' | 'bottom';
-  side?: 'left' | 'right' | 'center';  // 节点所在侧
+  side?: 'left' | 'right' | 'center';
   branchColor?: string;
   /** 一级分支索引（可选，未传时按文档树 O(1) 缓存解析） */
   branchIndex?: number;
@@ -51,63 +66,304 @@ export interface BranchNodeData extends Record<string, unknown> {
   /** 嵌入预览指定主题 ID（优先于全局 store styleId） */
   embedStyleId?: string;
   /**
-   * 明确开启 Handle 拖拽连接（onConnect → reparent）。
+   * 明确开启 Handle 拖拽连接（onConnect -> reparent）。
    * 默认关闭：普通拖动锚点极易误触 reparent，改父级请用节点整体拖拽（drop target）。
    */
   handlesConnectable?: boolean;
+  /** 聚光灯专注模式：非聚焦分支节点淡化 */
+  dimmedBySpotlight?: boolean;
+  /** 节点显式指定的异构子树结构 */
+  structureClass?: SubtreeStructureClass | null;
+  /** 可选原始导图节点引用（供跨模块直接透传 node.structureClass 等字段） */
+  node?: MindMapNode;
+  /** 可选语义缩放层级标识（compact / overview 等极简态下隐藏微徽章） */
+  lod?: string;
+  lodTier?: string;
   onOpenMenu?: (nodeId: string, position: { x: number; y: number }) => void;
 }
 
-const branchIndexCache = new WeakMap<MindMapNode, ReadonlyMap<string, number>>();
-const nodeCheckboxCache = new WeakMap<MindMapNode, ReadonlySet<string>>();
+// ============================================================================
+// 单次树扫描派生索引 + 单掩码 Store 订阅（RootNode / BranchNode 共用）
+// ============================================================================
 
-/** O(1) 查询节点所属的一级分支序号（按文档根引用缓存，整棵树仅遍历一次） */
-function selectNodeBranchIndex(root: MindMapNode, nodeId: string): number {
-  let map = branchIndexCache.get(root);
-  if (!map) {
-    const built = new Map<string, number>();
-    root.children.forEach((branch, index) => {
-      const stack: MindMapNode[] = [branch];
-      while (stack.length > 0) {
-        const current = stack.pop()!;
-        built.set(current.id, index);
-        for (const child of current.children) stack.push(child);
-      }
+export const UI_FLAG_EDITING = 1 << 0;
+export const UI_FLAG_EDITING_NOTE = 1 << 1;
+export const UI_FLAG_RECITE = 1 << 2;
+export const UI_FLAG_SEARCH_MATCH = 1 << 3;
+export const UI_FLAG_CURRENT_SEARCH_MATCH = 1 << 4;
+
+export const EMPTY_NODE_IMAGES: MindMapImage[] = [];
+const EMPTY_CUSTOM_STYLE: React.CSSProperties = Object.freeze({});
+const FAST_DECO_SEP = '\u0000';
+const noopSubscribe = () => () => {};
+
+export interface UnifiedNodeDocMeta {
+  readonly decorations: NodeDecorations | null;
+  readonly images: MindMapImage[];
+  readonly excerpt: NodeExcerptMeta | null;
+  readonly showCheckbox: boolean;
+  readonly branchIndex: number;
+  readonly structureClass?: SubtreeStructureClass;
+}
+
+export const EMPTY_NODE_DOC_META: UnifiedNodeDocMeta = Object.freeze({
+  decorations: null,
+  images: EMPTY_NODE_IMAGES,
+  excerpt: null,
+  showCheckbox: false,
+  branchIndex: -1,
+  structureClass: undefined,
+});
+
+const plainBranchMetaSingletons = new Map<number, UnifiedNodeDocMeta>([
+  [-1, EMPTY_NODE_DOC_META],
+]);
+
+function getPlainBranchMeta(branchIndex: number): UnifiedNodeDocMeta {
+  let meta = plainBranchMetaSingletons.get(branchIndex);
+  if (!meta) {
+    meta = Object.freeze({
+      decorations: null,
+      images: EMPTY_NODE_IMAGES,
+      excerpt: null,
+      showCheckbox: false,
+      branchIndex,
     });
-    branchIndexCache.set(root, built);
-    map = built;
+    plainBranchMetaSingletons.set(branchIndex, meta);
   }
-  return map.get(nodeId) ?? -1;
+  return meta;
+}
+
+const unifiedTreeIndexCache = new WeakMap<
+  MindMapNode,
+  ReadonlyMap<string, UnifiedNodeDocMeta>
+>();
+const perNodeDocMetaCache = new WeakMap<MindMapNode, UnifiedNodeDocMeta>();
+
+function hasNonEmptyStr(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function nodeMayHaveExcerpt(node: MindMapNode): boolean {
+  return (
+    (Array.isArray(node.anchors) && node.anchors.length > 0) ||
+    (Array.isArray(node.excerpts) && node.excerpts.length > 0) ||
+    hasNonEmptyStr(node.excerptQuote) ||
+    hasNonEmptyStr(node.imageAssetId) ||
+    hasNonEmptyStr(node.cardNote) ||
+    typeof node.isExpandedCard === 'boolean' ||
+    node.isFlashcard === true
+  );
+}
+
+function resolveNodeDecorations(node: MindMapNode): NodeDecorations | null {
+  if (node.priority == null && node.progress == null && node.href == null) {
+    return null;
+  }
+  const canUseFastKey = !node.href || !node.href.includes(FAST_DECO_SEP);
+  const key = canUseFastKey
+    ? `${node.priority ?? ''}${FAST_DECO_SEP}${node.progress ?? ''}${FAST_DECO_SEP}${node.href ?? ''}`
+    : JSON.stringify({
+        ...(node.priority != null ? { priority: node.priority } : {}),
+        ...(node.progress != null ? { progress: node.progress } : {}),
+        ...(node.href != null ? { href: node.href } : {}),
+      });
+  return parseNodeDecorations(key);
+}
+
+function resolveNodeShowCheckbox(node: MindMapNode): boolean {
+  const topLevelFlag = (node as MindMapNode & { showCheckbox?: unknown }).showCheckbox === true;
+  const styleFlag = node.style?.showCheckbox;
+  return styleFlag === false
+    ? false
+    : Boolean(styleFlag) || topLevelFlag || typeof node.completed === 'boolean';
+}
+
+function resolveUnifiedMetaForNode(
+  root: MindMapNode,
+  node: MindMapNode,
+  branchIndex: number,
+): UnifiedNodeDocMeta {
+  const cached = perNodeDocMetaCache.get(node);
+  if (cached && cached.branchIndex === branchIndex) {
+    return cached;
+  }
+
+  const decorations = resolveNodeDecorations(node);
+  const images = node.images && node.images.length > 0 ? node.images : EMPTY_NODE_IMAGES;
+  const excerpt = nodeMayHaveExcerpt(node) ? selectNodeExcerptMeta(root, node.id) : null;
+  const showCheckbox = resolveNodeShowCheckbox(node);
+  const structureClass = node.structureClass ?? undefined;
+
+  if (
+    decorations === null &&
+    images === EMPTY_NODE_IMAGES &&
+    excerpt === null &&
+    !showCheckbox &&
+    structureClass === undefined
+  ) {
+    const singleton = getPlainBranchMeta(branchIndex);
+    perNodeDocMetaCache.set(node, singleton);
+    return singleton;
+  }
+
+  const built: UnifiedNodeDocMeta = Object.freeze({
+    decorations,
+    images,
+    excerpt,
+    showCheckbox,
+    branchIndex,
+    structureClass,
+  });
+  perNodeDocMetaCache.set(node, built);
+  return built;
 }
 
 /**
- * O(1) 查询画布节点是否应显示待办勾选框：与大纲视图（SortableOutlineNode）保持一致，
- * 支持 `style.showCheckbox`、节点顶层 `showCheckbox` 以及带布尔 `completed` 状态的任务节点
- * （若 `style.showCheckbox === false` 则显式隐藏）。
+ * 单次迭代 DFS 构建整棵文档树的节点派生元数据索引：
+ * 将原先分散在 5 个选择器中的 5 次独立全树遍历收敛为 1 次，且利用 Immer 节点级结构共享保持未变节点引用恒定。
  */
-function selectNodeShowCheckbox(root: MindMapNode, nodeId: string): boolean {
-  let set = nodeCheckboxCache.get(root);
-  if (!set) {
-    const built = new Set<string>();
-    const stack: MindMapNode[] = [root];
+export function getUnifiedTreeDocMetaMap(
+  root: MindMapNode,
+): ReadonlyMap<string, UnifiedNodeDocMeta> {
+  const cached = unifiedTreeIndexCache.get(root);
+  if (cached) return cached;
+
+  const built = new Map<string, UnifiedNodeDocMeta>();
+  built.set(root.id, resolveUnifiedMetaForNode(root, root, -1));
+
+  const topBranches = root.children ?? [];
+  for (let branchIdx = 0; branchIdx < topBranches.length; branchIdx += 1) {
+    const stack: MindMapNode[] = [topBranches[branchIdx]];
     while (stack.length > 0) {
       const current = stack.pop()!;
-      const topLevelFlag = (current as MindMapNode & { showCheckbox?: unknown }).showCheckbox === true;
-      const styleFlag = current.style?.showCheckbox;
-      const shouldShow =
-        styleFlag === false
-          ? false
-          : Boolean(styleFlag) || topLevelFlag || typeof current.completed === 'boolean';
-      if (shouldShow) built.add(current.id);
-      if (current.children?.length) {
-        for (const child of current.children) stack.push(child);
+      built.set(current.id, resolveUnifiedMetaForNode(root, current, branchIdx));
+      const children = current.children;
+      if (children && children.length > 0) {
+        for (let i = children.length - 1; i >= 0; i -= 1) {
+          stack.push(children[i]);
+        }
       }
     }
-    nodeCheckboxCache.set(root, built);
-    set = built;
   }
-  return set.has(nodeId);
+
+  unifiedTreeIndexCache.set(root, built);
+  return built;
 }
+
+export interface NodeRuntimeStoreSlice {
+  readonly uiFlags: number;
+  readonly styleId: string;
+  readonly revealedIndices: Record<number, boolean> | undefined;
+  readonly docMeta: UnifiedNodeDocMeta;
+}
+
+const EMBED_DEFAULT_SLICE: NodeRuntimeStoreSlice = Object.freeze({
+  uiFlags: 0,
+  styleId: 'default',
+  revealedIndices: undefined,
+  docMeta: EMPTY_NODE_DOC_META,
+});
+
+function computeNodeUiFlags(state: MindMapStoreState, nodeId: string): number {
+  let flags = 0;
+  if (state.editingNodeId === nodeId) flags |= UI_FLAG_EDITING;
+  if (state.editingNoteNodeId === nodeId) flags |= UI_FLAG_EDITING_NOTE;
+  if (state.reciteMode) flags |= UI_FLAG_RECITE;
+  if (state.searchResults.length > 0) {
+    if (getSearchResultIdSet(state.searchResults).has(nodeId)) {
+      flags |= UI_FLAG_SEARCH_MATCH;
+    }
+    if (state.searchResults[state.currentSearchIndex] === nodeId) {
+      flags |= UI_FLAG_CURRENT_SEARCH_MATCH;
+    }
+  }
+  return flags;
+}
+
+/**
+ * 节点单一合并 Store 订阅：
+ * - 将原先每节点 10~12 个 useMindMapStore 订阅收敛为 1 个 useSyncExternalStore；
+ * - isEmbed 只读卡片短路跳过全局 Store 订阅与文档读取，杜绝聊天预览卡片串染全局 Store。
+ */
+export function useNodeRuntimeStoreSlice(
+  storeApi: MindMapStoreApi,
+  nodeId: string,
+  isEmbed: boolean,
+  explicitStyleId?: string,
+): NodeRuntimeStoreSlice {
+  const themeCtx = useContext(MindMapThemeContext);
+  const pinnedStyleId = explicitStyleId || themeCtx?.styleId;
+  const sliceRef = useRef<NodeRuntimeStoreSlice | null>(null);
+
+  const subscribeStore = useCallback(
+    (listener: () => void) => storeApi.subscribe(listener),
+    [storeApi],
+  );
+
+  const getSnapshot = useCallback((): NodeRuntimeStoreSlice => {
+    if (isEmbed) {
+      if (!explicitStyleId || explicitStyleId === 'default') {
+        return EMBED_DEFAULT_SLICE;
+      }
+      const prevEmbed = sliceRef.current;
+      if (
+        prevEmbed &&
+        prevEmbed.uiFlags === 0 &&
+        prevEmbed.styleId === explicitStyleId &&
+        prevEmbed.docMeta === EMPTY_NODE_DOC_META
+      ) {
+        return prevEmbed;
+      }
+      const nextEmbed: NodeRuntimeStoreSlice = {
+        uiFlags: 0,
+        styleId: explicitStyleId,
+        revealedIndices: undefined,
+        docMeta: EMPTY_NODE_DOC_META,
+      };
+      sliceRef.current = nextEmbed;
+      return nextEmbed;
+    }
+
+    const state = storeApi.getState();
+    const uiFlags = computeNodeUiFlags(state, nodeId);
+    const styleId = pinnedStyleId || state.styleId;
+    const revealedIndices =
+      uiFlags & UI_FLAG_RECITE ? state.revealedBlanks[nodeId] : undefined;
+    const docMeta =
+      getUnifiedTreeDocMetaMap(state.document.root).get(nodeId) ?? EMPTY_NODE_DOC_META;
+
+    const prev = sliceRef.current;
+    if (
+      prev &&
+      prev.uiFlags === uiFlags &&
+      prev.styleId === styleId &&
+      prev.revealedIndices === revealedIndices &&
+      prev.docMeta === docMeta
+    ) {
+      return prev;
+    }
+
+    const next: NodeRuntimeStoreSlice = {
+      uiFlags,
+      styleId,
+      revealedIndices,
+      docMeta,
+    };
+    sliceRef.current = next;
+    return next;
+  }, [explicitStyleId, isEmbed, nodeId, pinnedStyleId, storeApi]);
+
+  return useSyncExternalStore(
+    isEmbed ? noopSubscribe : subscribeStore,
+    getSnapshot,
+    getSnapshot,
+  );
+}
+
+// ============================================================================
+// 静态位置与样式常量复用
+// ============================================================================
 
 function getPosition(pos: string): Position {
   switch (pos) {
@@ -134,144 +390,178 @@ export function getMasteryBorderColor(status: NodeMasteryStatus | undefined): st
   }
 }
 
-interface BranchStaticLabels {
-  lang: string;
-  expand: string;
-  collapse: string;
-  addChild: string;
-  addChildShortcut: string;
-}
+const COLLAPSE_BTN_STYLE_BY_POS: Record<string, React.CSSProperties> = {
+  left: Object.freeze({
+    position: 'absolute',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    right: '100%',
+    marginRight: '4px',
+    top: '50%',
+    marginTop: '-10px',
+  }),
+  right: Object.freeze({
+    position: 'absolute',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    left: '100%',
+    marginLeft: '4px',
+    top: '50%',
+    marginTop: '-10px',
+  }),
+  top: Object.freeze({
+    position: 'absolute',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    bottom: '100%',
+    marginBottom: '4px',
+    left: '50%',
+    transform: 'translateX(-50%)',
+  }),
+  bottom: Object.freeze({
+    position: 'absolute',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    top: '100%',
+    marginTop: '4px',
+    left: '50%',
+    transform: 'translateX(-50%)',
+  }),
+};
 
-let cachedBranchLabels: BranchStaticLabels | null = null;
+const UNDERLINE_HANDLE_STYLE_BY_POS: Record<string, React.CSSProperties> = {
+  top: Object.freeze({
+    top: '-3px',
+    bottom: 'auto',
+    left: '50%',
+    right: 'auto',
+    transform: 'translateX(-50%)',
+  }),
+  bottom: Object.freeze({
+    top: 'auto',
+    bottom: '-4px',
+    left: '50%',
+    right: 'auto',
+    transform: 'translateX(-50%)',
+  }),
+  left: Object.freeze({
+    top: 'auto',
+    bottom: '-4px',
+    transform: 'none',
+    left: 0,
+    right: 'auto',
+    marginLeft: '-3px',
+    marginRight: 0,
+  }),
+  right: Object.freeze({
+    top: 'auto',
+    bottom: '-4px',
+    transform: 'none',
+    left: 'auto',
+    right: 0,
+    marginLeft: 0,
+    marginRight: '-3px',
+  }),
+};
 
-function getBranchStaticLabels(
-  t: (key: string) => string,
-  lang: string,
-): BranchStaticLabels {
-  if (lang && cachedBranchLabels && cachedBranchLabels.lang === lang) {
-    return cachedBranchLabels;
-  }
-  const next: BranchStaticLabels = {
-    lang,
-    expand: t('actions.expand'),
-    collapse: t('actions.collapse'),
-    addChild: t('actions.addChild'),
-    addChildShortcut: t('node.addChildShortcut'),
-  };
-  if (lang) {
-    cachedBranchLabels = next;
-  }
-  return next;
-}
+const SPAWN_ORIGIN_CLASS_BY_POS: Record<string, string> = {
+  left: 'mm-node-origin-left',
+  right: 'mm-node-origin-right',
+  top: 'mm-node-origin-top',
+  bottom: 'mm-node-origin-bottom',
+};
+
+const STRUCTURE_CLASS_I18N_KEY: Record<SubtreeStructureClass, string> = {
+  tree: 'layouts.tree',
+  'logic-tree': 'layouts.logicTree',
+  'orgchart-vertical': 'layouts.orgchartVertical',
+  'orgchart-horizontal': 'layouts.orgchartHorizontal',
+  timeline: 'layouts.timeline',
+  fishbone: 'layouts.fishbone',
+};
 
 const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
   data,
   selected,
 }) => {
-  const { t, i18n } = useTranslation('mindmap');
-  const staticLabels = getBranchStaticLabels(t, i18n?.resolvedLanguage || i18n?.language || '');
+  const t = useMindMapTranslate();
   const storeApi = useMindMapStoreApi();
   const nodeId = data.nodeId;
+  const isEmbed = Boolean((data as Record<string, unknown>).isEmbed);
+  const hasEmbedStyle = Boolean(data.embedStyleId);
 
-  // 精细原子订阅：仅订阅当前 nodeId 相关的原始/稳定值，避免编辑/搜索/揭空触发全图 500+ 节点重渲染
-  const isEditing = useMindMapStore(useCallback((state) => state.editingNodeId === nodeId, [nodeId]));
-  const isEditingNote = useMindMapStore(useCallback((state) => state.editingNoteNodeId === nodeId, [nodeId]));
-  const storeStyleId = useMindMapStore((state) => state.styleId);
-  const styleId = data.embedStyleId ?? storeStyleId;
-  const reciteMode = useMindMapStore((state) => state.reciteMode);
-  const isSearchMatch = useMindMapStore(
-    useCallback((state) => getSearchResultIdSet(state.searchResults).has(nodeId), [nodeId]),
-  );
-  const isCurrentSearchMatch = useMindMapStore(
-    useCallback(
-      (state) => state.searchResults[state.currentSearchIndex] === nodeId,
-      [nodeId],
-    ),
-  );
-  const revealedIndices = useMindMapStore(
-    useCallback((state) => state.revealedBlanks[nodeId], [nodeId]),
-  );
-  // 装饰字段（priority/progress/href）：布局引擎未拷贝，经索引直接读 store（值稳定 key，无装饰不触发重渲染）
-  const decorationKey = useMindMapStore(
-    useCallback((state) => selectNodeDecorationKey(state.document.root, nodeId), [nodeId]),
-  );
-  const decorations = parseNodeDecorations(decorationKey);
-  // 内嵌图片：同样经索引直接读 store（数组引用稳定，无图不触发重渲染）
-  const images = useMindMapStore(
-    useCallback((state) => selectNodeImages(state.document.root, nodeId), [nodeId]),
-  );
-  // 摘录出处 / 原文：同一索引模式（无摘录节点恒为 null，不触发重渲染）
-  const excerpt = useMindMapStore(
-    useCallback((state) => selectNodeExcerptMeta(state.document.root, nodeId), [nodeId]),
-  );
-  // 待办勾选框：与大纲视图保持同一判定（布局引擎会把 completed 归一化为 boolean，需直读文档树）
-  const storeShowCheckbox = useMindMapStore(
-    useCallback((state) => selectNodeShowCheckbox(state.document.root, nodeId), [nodeId]),
-  );
+  const slice = useNodeRuntimeStoreSlice(storeApi, nodeId, isEmbed, data.embedStyleId);
+  const { uiFlags, styleId, revealedIndices, docMeta } = slice;
+
+  const isEditing = Boolean(uiFlags & UI_FLAG_EDITING);
+  const isEditingNote = Boolean(uiFlags & UI_FLAG_EDITING_NOTE);
+  const reciteMode = Boolean(uiFlags & UI_FLAG_RECITE);
+  const isSearchMatch = Boolean(uiFlags & UI_FLAG_SEARCH_MATCH);
+  const isCurrentSearchMatch = Boolean(uiFlags & UI_FLAG_CURRENT_SEARCH_MATCH);
+
+  const decorations =
+    ((data as { decorations?: NodeDecorations | null }).decorations ?? docMeta.decorations);
+  const images =
+    ((data as { images?: MindMapImage[] }).images ?? docMeta.images);
+  const excerpt =
+    ((data as { excerpt?: NodeExcerptMeta | null }).excerpt ?? docMeta.excerpt);
   const effectiveShowCheckbox =
     data.style?.showCheckbox === false
       ? false
-      : Boolean(data.style?.showCheckbox) || storeShowCheckbox;
+      : Boolean(data.style?.showCheckbox) || docMeta.showCheckbox;
 
   const themeCtx = useContext(MindMapThemeContext);
-  const hasEmbedStyle = Boolean(data.embedStyleId);
+  const theme = useMindMapTheme(styleId, hasEmbedStyle);
+  const isDark = useMindMapDarkMode(hasEmbedStyle);
   const usesCanvasCssVars = Boolean(themeCtx?.usesCanvasCssVars && !hasEmbedStyle);
   const isLargeGraph = Boolean(themeCtx?.isLargeGraph && !hasEmbedStyle);
+  const isFarZoom = Boolean(themeCtx?.isFarZoom && !hasEmbedStyle);
+
   const [hoveredForActions, setHoveredForActions] = useState(false);
-  // 从 StyleRegistry 解析主题（订阅暗色模式切换与注册变更，见 useMindMapTheme）
-  const theme = useMindMapTheme(styleId, { bypassContext: hasEmbedStyle });
-  const isDark = useMindMapDarkMode(hasEmbedStyle);
+
   const isDarkTheme =
     isDark || theme?.id === 'dark' || Boolean(theme?.id?.endsWith('-dark'));
-
   const useBranchPalette = Boolean(theme?.useBranchPalette);
-  const needsDerivedBranchIndex =
-    useBranchPalette && !data.branchColor && typeof data.branchIndex !== 'number';
-  const derivedBranchIndex = useMindMapStore(
-    useCallback(
-      (state) => (needsDerivedBranchIndex ? selectNodeBranchIndex(state.document.root, nodeId) : -1),
-      [needsDerivedBranchIndex, nodeId],
-    ),
-  );
 
   const nodeRef = useRef<HTMLDivElement>(null);
 
   const hasChildren = data.hasChildren;
   const isCollapsed = data.collapsed;
 
-  // Handle 位置
   const targetPos = data.targetPosition || 'left';
   const sourcePos = data.sourcePosition || 'right';
   const sourcePositionEnum = getPosition(sourcePos);
   const targetPositionEnum = getPosition(targetPos);
 
-  const isEmbed = !!(data as Record<string, unknown>).isEmbed;
-  const showCollapseButton = hasChildren && (!isEmbed || isCollapsed);
+  const effectiveFarLod = isFarZoom && !isEditing && !isEditingNote;
+  const dimmedBySpotlight = data.dimmedBySpotlight === true;
+  const explicitStructureClass: SubtreeStructureClass | undefined =
+    (data.structureClass ?? data.node?.structureClass ?? docMeta.structureClass) || undefined;
+  const rawLod =
+    data.lod ??
+    data.lodTier ??
+    (data as { lodLevel?: string }).lodLevel;
+  const isLowDetailLod =
+    effectiveFarLod ||
+    Boolean((data as { isFarZoom?: boolean }).isFarZoom) ||
+    rawLod === 'compact' ||
+    rawLod === 'overview' ||
+    rawLod === 'minimal' ||
+    rawLod === 'far';
+  const showStructureBadge = Boolean(explicitStructureClass) && !isLowDetailLod && !isEditing;
+  const structureBadgeLabel = explicitStructureClass
+    ? `${t('style.branchStructure', { defaultValue: '子分支结构' })}: ${t(
+        STRUCTURE_CLASS_I18N_KEY[explicitStructureClass] ?? 'layouts.tree',
+        { defaultValue: explicitStructureClass },
+      )}`
+    : undefined;
+  const showCollapseButton =
+    hasChildren && (isCollapsed || (!isEmbed && (!effectiveFarLod || Boolean(selected))));
 
-  // 根据 sourcePosition 计算折叠按钮位置（锚定在子节点外侧，支持 >=100 自适应胶囊宽度）
-  const getCollapseButtonStyle = (): React.CSSProperties => {
-    const baseStyle: React.CSSProperties = {
-      position: 'absolute',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-    };
-    switch (sourcePos) {
-      case 'left':
-        return { ...baseStyle, right: '100%', marginRight: '4px', top: '50%', marginTop: '-10px' };
-      case 'right':
-        return { ...baseStyle, left: '100%', marginLeft: '4px', top: '50%', marginTop: '-10px' };
-      case 'top':
-        return { ...baseStyle, bottom: '100%', marginBottom: '4px', left: '50%', transform: 'translateX(-50%)' };
-      case 'bottom':
-        return { ...baseStyle, top: '100%', marginTop: '4px', left: '50%', transform: 'translateX(-50%)' };
-      default:
-        return { ...baseStyle, left: '100%', marginLeft: '4px', top: '50%', marginTop: '-10px' };
-    }
-  };
-
-  // 新建子节点「+」按钮锚定在子节点生长外侧偏移处（若有折叠胶囊则按位数顺延至其外侧），
-  // 彻底避开上下相邻兄弟节点文字，杜绝垂直遮挡。
   const outerActionOffset = !showCollapseButton
     ? '6px'
     : isCollapsed && data.childCount >= 100
@@ -279,42 +569,40 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
       : isCollapsed && data.childCount >= 10
         ? '30px'
         : '26px';
-  const actionsStyle: React.CSSProperties = (() => {
-    switch (sourcePos) {
-      case 'left':
-        return {
+
+  const actionsStyle: React.CSSProperties | undefined = effectiveFarLod
+    ? undefined
+    : sourcePos === 'left'
+      ? {
           right: '100%',
           marginRight: outerActionOffset,
           top: '50%',
           transform: 'translateY(-50%)',
           zIndex: 20,
-        };
-      case 'top':
-        return {
-          bottom: '100%',
-          marginBottom: outerActionOffset,
-          left: '50%',
-          transform: 'translateX(-50%)',
-          zIndex: 20,
-        };
-      case 'bottom':
-        return {
-          top: '100%',
-          marginTop: outerActionOffset,
-          left: '50%',
-          transform: 'translateX(-50%)',
-          zIndex: 20,
-        };
-      default:
-        return {
-          left: '100%',
-          marginLeft: outerActionOffset,
-          top: '50%',
-          transform: 'translateY(-50%)',
-          zIndex: 20,
-        };
-    }
-  })();
+        }
+      : sourcePos === 'top'
+        ? {
+            bottom: '100%',
+            marginBottom: outerActionOffset,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 20,
+          }
+        : sourcePos === 'bottom'
+          ? {
+              top: '100%',
+              marginTop: outerActionOffset,
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 20,
+            }
+          : {
+              left: '100%',
+              marginLeft: outerActionOffset,
+              top: '50%',
+              transform: 'translateY(-50%)',
+              zIndex: 20,
+            };
 
   const setMeasuredNodeHeight = useCallback(
     (id: string, height: number) => {
@@ -322,14 +610,6 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
     },
     [storeApi],
   );
-
-  const handleTextChange = useCallback((text: string) => {
-    storeApi.getState().updateNode(nodeId, { text });
-  }, [nodeId, storeApi]);
-
-  const handleCommitLiveText = useCallback((text: string) => {
-    storeApi.getState().updateNode(nodeId, { text }, { preserveBlankedRanges: true, skipHistory: true });
-  }, [nodeId, storeApi]);
 
   const handleStartEdit = useCallback(() => {
     const state = storeApi.getState();
@@ -339,83 +619,61 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
     state.setEditingNodeId(nodeId);
   }, [nodeId, storeApi]);
 
-  // 按 nodeId 守卫：连续建点时旧 textarea blur 不得清掉新节点的 editingNodeId
-  const handleEndEdit = useCallback(() => {
-    const state = storeApi.getState();
-    if (state.editingNodeId === nodeId) {
-      state.setEditingNodeId(null);
-    }
-  }, [nodeId, storeApi]);
-
-  const handleCommitAndCreateSibling = useCallback(() => {
-    const { document: doc, addNode: add, setFocusedNodeId: focus, setEditingNodeId: edit } =
-      storeApi.getState();
-    const root = doc.root;
-    if (root.id === nodeId) {
-      const newId = add(nodeId, 0);
+  const handleAddChild = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      const state = storeApi.getState();
+      const newId = state.addNode(nodeId);
       if (newId) {
-        focus(newId);
-        edit(newId);
+        state.setFocusedNodeId(newId);
+        state.setEditingNodeId(newId);
       }
-      return;
-    }
-    const parent = findParentNode(root, nodeId);
-    if (!parent) return;
-    const idx = parent.children.findIndex((c) => c.id === nodeId);
-    const newId = add(parent.id, idx + 1);
-    if (newId) {
-      focus(newId);
-      edit(newId);
-    }
-  }, [nodeId, storeApi]);
+    },
+    [nodeId, storeApi],
+  );
 
-  const handleCommitAndCreateChild = useCallback(() => {
-    const state = storeApi.getState();
-    const newId = state.addNode(nodeId);
-    if (newId) {
-      state.setFocusedNodeId(newId);
-      state.setEditingNodeId(newId);
-    }
-  }, [nodeId, storeApi]);
+  const handleToggleCollapse = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      storeApi.getState().toggleCollapse(nodeId);
+    },
+    [nodeId, storeApi],
+  );
 
-  // 空文本失焦策略：新建后从未输入内容的空节点，真正结束编辑时删除（不留「未命名」残留）。
-  // 守卫与 handleEndEdit 同源：连续建点（Enter 后 editingNodeId 已移至新节点）时不删除。
-  const handleEmptyCommit = useCallback(() => {
-    const state = storeApi.getState();
-    if (state.editingNodeId !== nodeId) return;
-    state.setEditingNodeId(null);
-    const node = findNodeById(state.document.root, nodeId);
-    // 有子节点或已有正文（如经 live commit 写入）的节点不删
-    if (node && (node.children?.length ?? 0) === 0 && node.text.trim() === '') {
-      state.deleteNode(nodeId);
-    }
-  }, [nodeId, storeApi]);
+  const handleNodeClick = useCallback(() => {
+    if (!isEmbed) storeApi.getState().setFocusedNodeId(nodeId);
+  }, [isEmbed, nodeId, storeApi]);
 
-  const handleAddChild = useCallback((e: React.MouseEvent) => {
-    e.stopPropagation();
-    handleCommitAndCreateChild();
-  }, [handleCommitAndCreateChild]);
+  const handleNodeDoubleClick = useCallback(
+    (e: React.MouseEvent) => {
+      if (isEditing || reciteMode || isEmbed) return;
+      e.stopPropagation();
+      handleStartEdit();
+    },
+    [handleStartEdit, isEditing, isEmbed, reciteMode],
+  );
 
+  const handleMouseEnter = useCallback(() => setHoveredForActions(true), []);
+  const handleMouseLeave = useCallback(() => setHoveredForActions(false), []);
 
+  // 远景鸟瞰（isFarZoom）下冻结高度观察并锁住已知布局高度，避免富子组件卸载引发全图重排风暴
+  useNodeHeightObserver(
+    nodeRef,
+    nodeId,
+    setMeasuredNodeHeight,
+    !isEmbed && !effectiveFarLod,
+    isEditing,
+  );
+  const lockedFarHeight = effectiveFarLod
+    ? storeApi.getState().measuredNodeHeights[nodeId]
+    : undefined;
 
-  const handleToggleCollapse = useCallback((e: React.MouseEvent) => {
-    e.stopPropagation();
-    storeApi.getState().toggleCollapse(nodeId);
-  }, [nodeId, storeApi]);
-
-  // 记录节点实测高度，避免布局重叠
-  // ★ 2026-02 优化：embed 模式下跳过测量，防止小容器的测量值覆盖主编辑器
-  useNodeHeightObserver(nodeRef, nodeId, setMeasuredNodeHeight, !isEmbed, isEditing);
-
-  // 节点外观只由层级决定，避免新增子节点时在 branch/leaf 样式间跳变。
   const nodeTheme = data.level === 1 ? theme?.node?.branch : theme?.node?.leaf;
-  // fallback 字号走主题度量单一数据源（default 主题 branch 实为 15px，勿再硬编码 14px）
   const branchMetrics = getThemeFontMetrics(theme, false);
 
-  // 二级及以下使用下划线风格。
   const isUnderlineNode = data.level >= 2;
   const effectiveBranchIndex =
-    typeof data.branchIndex === 'number' ? data.branchIndex : derivedBranchIndex;
+    typeof data.branchIndex === 'number' ? data.branchIndex : docMeta.branchIndex;
   const branchColor =
     data.branchColor ??
     (useBranchPalette && effectiveBranchIndex >= 0
@@ -425,18 +683,28 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
   const activeMasteryStatus = data.showMasteryOverlay ? data.masteryStatus : undefined;
   const masteryBorderColor = getMasteryBorderColor(activeMasteryStatus);
 
-  // 自定义样式（来自 data.style）优先级高于主题样式
-  // ★ 修复：剔除 undefined 字段——直接展开会把主题样式同名键覆盖为 undefined，
-  //   导致主题 foreground / fontSize 等被静默丢弃
-  const customStyle: React.CSSProperties = pickDefined({
-    color: data.style?.textColor,
-    fontWeight: data.style?.fontWeight,
-    fontStyle: data.style?.fontStyle === 'italic' ? 'italic' : undefined,
-    textDecoration: data.style?.textDecoration && data.style.textDecoration !== 'none' ? data.style.textDecoration : undefined,
-    fontSize: data.style?.headingLevel === 'h1' ? '22px' : data.style?.headingLevel === 'h2' ? '18px' : data.style?.headingLevel === 'h3' ? '16px' : data.style?.fontSize ? `${data.style.fontSize}px` : undefined,
-  });
+  const customStyle: React.CSSProperties = data.style
+    ? pickDefined({
+        color: data.style.textColor,
+        fontWeight: data.style.fontWeight,
+        fontStyle: data.style.fontStyle === 'italic' ? 'italic' : undefined,
+        textDecoration:
+          data.style.textDecoration && data.style.textDecoration !== 'none'
+            ? data.style.textDecoration
+            : undefined,
+        fontSize:
+          data.style.headingLevel === 'h1'
+            ? '22px'
+            : data.style.headingLevel === 'h2'
+              ? '18px'
+              : data.style.headingLevel === 'h3'
+                ? '16px'
+                : data.style.fontSize
+                  ? `${data.style.fontSize}px`
+                  : undefined,
+      })
+    : EMPTY_CUSTOM_STYLE;
 
-  // 下划线语义色优先级：掌握度热力边色 > 自定义背景派生色 > 彩虹分支色
   const underlineColor = masteryBorderColor
     ? masteryBorderColor
     : hasCustomBg
@@ -454,12 +722,11 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
   const themeBorder = usesCanvasCssVars
     ? (nodeTheme?.border ? `var(--mm-branch-border, ${nodeTheme.border})` : 'var(--mm-branch-border, 1px solid var(--mm-border))')
     : (nodeTheme?.border || '1px solid var(--mm-border)');
-  const themeShadow = nodeTheme?.shadow
-    ? (usesCanvasCssVars ? `var(--mm-branch-shadow, ${nodeTheme.shadow})` : nodeTheme.shadow)
-    : undefined;
+  const themeShadow =
+    !isLargeGraph && !effectiveFarLod && nodeTheme?.shadow
+      ? (usesCanvasCssVars ? `var(--mm-branch-shadow, ${nodeTheme.shadow})` : nodeTheme.shadow)
+      : undefined;
 
-  // Box 边框统一经单一 `border` 简写合成（禁止与条件 `borderColor` 混用，
-  // 否则关闭热力图或切出彩虹主题时 React 清空 `borderColor` 会把边框退化为 currentColor）
   const resolvedBoxBorder = masteryBorderColor
     ? `1px solid ${masteryBorderColor}`
     : hasCustomBg
@@ -468,107 +735,68 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
         ? `1px solid ${branchColor}`
         : themeBorder;
 
-  // 合并主题样式和自定义样式
-  // ★ 修复「框内黄补丁 Bug」：当用户设置 data.style?.bgColor 时，直接微染整个节点卡片外壳；
-  //   Level 2+ 枝叶节点仅在显式设置 bgColor 时呈现 6px 圆角轻量微染胶囊，未设置时保持纯净透明排版流
   const resolvedLeafFontSize =
     data.level >= 3 ? 12.5 : (nodeTheme?.fontSize ?? branchMetrics.fontSize);
-  const themeStyle: React.CSSProperties = isUnderlineNode ? {
-    background: hasCustomBg ? data.style!.bgColor : 'transparent',
-    color: themeFg,
-    fontSize: `${resolvedLeafFontSize}px`,
-    // 行高与布局估算（getThemeFontMetrics）保持同一系数，编辑态 textarea 继承后不跳动
-    lineHeight: MM_NODE_LINE_HEIGHT_RATIO,
-    // 自定义样式优先级更高
-    ...customStyle,
-    border: 'none',
-    boxShadow: 'none',
-    borderRadius: hasCustomBg ? '6px' : '0px',
-    padding: hasCustomBg ? '4px 8px 5px 8px' : (nodeTheme?.padding || '4px 6px 5px'),
-    borderBottom: '1.5px solid var(--mm-underline-color, var(--mm-border))',
-  } : {
-    background: hasCustomBg ? data.style!.bgColor : themeBg,
-    color: themeFg,
-    border: resolvedBoxBorder,
-    borderRadius: nodeTheme?.borderRadius ? `${nodeTheme.borderRadius}px` : '8px',
-    fontSize: nodeTheme?.fontSize ? `${nodeTheme.fontSize}px` : `${branchMetrics.fontSize}px`,
-    fontWeight: nodeTheme?.fontWeight || 500,
-    // 行高与布局估算（getThemeFontMetrics）保持同一系数，编辑态 textarea 继承后不跳动
-    lineHeight: MM_NODE_LINE_HEIGHT_RATIO,
-    padding: nodeTheme?.padding || '7px 14px',
-    ...(themeShadow ? { boxShadow: themeShadow } : {}),
-    // 自定义样式优先级更高
-    ...customStyle,
-  };
 
-  // 下划线节点 Handle 定位：
-  // - 水平方向（left/right）：锚点贴在下划线两端（bottom: -4px）
-  // - 垂直组织图方向（top/bottom）：按真实 Position.Top / Position.Bottom 水平居中对齐，防止连线穿透节点文字
-  const getUnderlineHandleStyle = (pos: string): React.CSSProperties => {
-    if (!isUnderlineNode) return {};
-    if (pos === 'top') {
-      return {
-        top: '-3px',
-        bottom: 'auto',
-        left: '50%',
-        right: 'auto',
-        transform: 'translateX(-50%)',
+  const rootInlineStyle: React.CSSProperties = isUnderlineNode
+    ? {
+        background: hasCustomBg ? data.style!.bgColor : 'transparent',
+        color: themeFg,
+        fontSize: `${resolvedLeafFontSize}px`,
+        lineHeight: MM_NODE_LINE_HEIGHT_RATIO,
+        ...(lockedFarHeight ? { minHeight: `${lockedFarHeight}px` } : {}),
+        ...customStyle,
+        border: 'none',
+        boxShadow: 'none',
+        borderRadius: hasCustomBg ? '6px' : '0px',
+        padding: hasCustomBg ? '4px 8px 5px 8px' : (nodeTheme?.padding || '4px 6px 5px'),
+        borderBottom: '1.5px solid var(--mm-underline-color, var(--mm-border))',
+        ...(underlineColor
+          ? ({ '--mm-underline-color': underlineColor } as React.CSSProperties)
+          : {}),
+      }
+    : {
+        background: hasCustomBg ? data.style!.bgColor : themeBg,
+        color: themeFg,
+        border: resolvedBoxBorder,
+        borderRadius: nodeTheme?.borderRadius ? `${nodeTheme.borderRadius}px` : '8px',
+        fontSize: nodeTheme?.fontSize ? `${nodeTheme.fontSize}px` : `${branchMetrics.fontSize}px`,
+        fontWeight: nodeTheme?.fontWeight || 500,
+        lineHeight: MM_NODE_LINE_HEIGHT_RATIO,
+        padding: nodeTheme?.padding || '7px 14px',
+        ...(lockedFarHeight ? { minHeight: `${lockedFarHeight}px` } : {}),
+        ...(themeShadow ? { boxShadow: themeShadow } : {}),
+        ...customStyle,
       };
-    }
-    if (pos === 'bottom') {
-      return {
-        top: 'auto',
-        bottom: '-4px',
-        left: '50%',
-        right: 'auto',
-        transform: 'translateX(-50%)',
-      };
-    }
-    return {
-      top: 'auto',
-      bottom: '-4px',
-      transform: 'none',
-      left: pos === 'left' ? 0 : 'auto',
-      right: pos === 'right' ? 0 : 'auto',
-      marginLeft: pos === 'left' ? '-3px' : 0,
-      marginRight: pos === 'right' ? '-3px' : 0,
-    };
-  };
 
-  const targetHandleStyle = getUnderlineHandleStyle(targetPos);
-  const sourceHandleStyle = getUnderlineHandleStyle(sourcePos);
+  const targetHandleStyle = isUnderlineNode
+    ? (UNDERLINE_HANDLE_STYLE_BY_POS[targetPos] ?? UNDERLINE_HANDLE_STYLE_BY_POS.left)
+    : undefined;
+  const sourceHandleStyle = isUnderlineNode
+    ? (UNDERLINE_HANDLE_STYLE_BY_POS[sourcePos] ?? UNDERLINE_HANDLE_STYLE_BY_POS.right)
+    : undefined;
 
-  // 锚点统一视觉（默认隐藏、hover/选中淡入），样式见 nodes.css
   const handlesConnectable = data.handlesConnectable === true;
-  const handleClassName = cn(
-    'mm-node-handle',
-    handlesConnectable && 'mm-node-handle--connectable',
-  );
+  const handleClassName = handlesConnectable
+    ? 'mm-node-handle mm-node-handle--connectable'
+    : 'mm-node-handle';
 
-  // 下划线节点选中/hover 状态走 data-node-chrome + --mm-underline-color CSS 变量
-  // （见 styles/node-edge-enhancements.css），替代 [style*="border-bottom-color"] 属性选择器黑客
-
-  // 入场动画的生长起点朝向父节点一侧（transform-origin，常驻无副作用）
-  const spawnOriginClass = {
-    left: 'mm-node-origin-left',
-    right: 'mm-node-origin-right',
-    top: 'mm-node-origin-top',
-    bottom: 'mm-node-origin-bottom',
-  }[targetPos] ?? 'mm-node-origin-left';
+  const spawnOriginClass = SPAWN_ORIGIN_CLASS_BY_POS[targetPos] ?? 'mm-node-origin-left';
+  const trackHoverActions = isLargeGraph && !effectiveFarLod;
 
   return (
     <div
       ref={nodeRef}
       className={cn(
-        // mm-node--underline 为语义类（mindmap.css 已备好全套状态 twin 规则），与旧类并存兼容
-        isUnderlineNode ? "mindmap-node-underline mm-node--underline" : "mm-branch-node",
-        "group relative flex items-center justify-center gap-1",
+        isUnderlineNode ? 'mindmap-node-underline mm-node--underline' : 'mm-branch-node',
+        'group relative flex items-center justify-center gap-1',
         spawnOriginClass,
-        selected && "selected",
-        isEditing && "editing",
-        isSearchMatch && "search-match",
-        isCurrentSearchMatch && "search-match-current",
-        data.completed && "mm-completed"
+        selected && 'selected',
+        isEditing && 'editing',
+        isSearchMatch && 'search-match',
+        isCurrentSearchMatch && 'search-match-current',
+        data.completed && 'mm-completed',
+        dimmedBySpotlight && 'mm-spotlight-dimmed',
       )}
       data-node-chrome={isUnderlineNode ? 'underline' : 'box'}
       data-has-bg={hasCustomBg ? 'true' : undefined}
@@ -577,23 +805,16 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
       role={isEmbed ? undefined : 'treeitem'}
       tabIndex={isEmbed ? undefined : 0}
       aria-selected={isEmbed ? undefined : Boolean(selected)}
-      aria-label={isEmbed ? undefined : (data.label || t('outline.unnamedNode', { defaultValue: '未命名节点' }))}
-      style={{
-        ...themeStyle,
-        ...(isUnderlineNode && underlineColor
-          ? ({ '--mm-underline-color': underlineColor } as React.CSSProperties)
-          : {}),
-      }}
-      onMouseEnter={isLargeGraph ? () => setHoveredForActions(true) : undefined}
-      onMouseLeave={isLargeGraph ? () => setHoveredForActions(false) : undefined}
-      onClick={() => {
-        if (!isEmbed) storeApi.getState().setFocusedNodeId(nodeId);
-      }}
-      onDoubleClick={(e) => {
-        if (isEditing || reciteMode || isEmbed) return;
-        e.stopPropagation();
-        handleStartEdit();
-      }}
+      aria-label={
+        isEmbed
+          ? undefined
+          : (data.label || t('outline.unnamedNode', { defaultValue: '未命名节点' }))
+      }
+      style={rootInlineStyle}
+      onMouseEnter={trackHoverActions ? handleMouseEnter : undefined}
+      onMouseLeave={trackHoverActions ? handleMouseLeave : undefined}
+      onClick={handleNodeClick}
+      onDoubleClick={handleNodeDoubleClick}
     >
       {activeMasteryStatus && (
         <span
@@ -604,29 +825,29 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
         />
       )}
 
-      {/* Collapse/Expand Toggle - 位置根据 sourcePosition 调整
-          触屏无 hover：mm-collapse-wrap 在 coarse 媒体查询下常驻淡色显示
-          ★ embed（只读预览）：节点组件共用全局 store，embed 文档不在全局 store 中，
-          折叠钮点击会误写当前打开的导图——仅在已折叠时保留计数徽标作纯展示 */}
       {showCollapseButton && (
         <div
           className={cn(
-            "mm-collapse-wrap min-w-5 h-5 z-20",
-            isEmbed && "pointer-events-none",
-            !selected && !isCollapsed ? "invisible group-hover:visible" : "visible"
+            'mm-collapse-wrap min-w-5 h-5 z-20',
+            isEmbed && 'pointer-events-none',
+            !selected && !isCollapsed ? 'invisible group-hover:visible' : 'visible',
           )}
-          style={getCollapseButtonStyle()}
+          style={COLLAPSE_BTN_STYLE_BY_POS[sourcePos] ?? COLLAPSE_BTN_STYLE_BY_POS.right}
         >
           <button
             type="button"
             onClick={handleToggleCollapse}
             disabled={isEmbed}
-            aria-label={isCollapsed ? staticLabels.expand : staticLabels.collapse}
-            className={cn(
-              "mm-collapse-btn border",
+            aria-label={
               isCollapsed
-                ? "is-collapsed min-w-5 h-5 px-1 rounded-full border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] hover:bg-[var(--mm-bg-hover)]"
-                : "w-5 h-5 bg-transparent hover:bg-[var(--mm-bg-hover)] border-transparent hover:border-[var(--mm-border)]"
+                ? t('actions.expand')
+                : t('actions.collapse')
+            }
+            className={cn(
+              'mm-collapse-btn border',
+              isCollapsed
+                ? 'is-collapsed min-w-5 h-5 px-1 rounded-full border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] hover:bg-[var(--mm-bg-hover)]'
+                : 'w-5 h-5 bg-transparent hover:bg-[var(--mm-bg-hover)] border-transparent hover:border-[var(--mm-border)]',
             )}
           >
             {isCollapsed ? (
@@ -648,7 +869,7 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
         style={targetHandleStyle}
       />
 
-      <div className="flex w-full min-w-0 items-center">
+      <div className="flex w-full min-w-0 items-center gap-1">
         <NodeContent
           nodeId={nodeId}
           text={data.label}
@@ -662,82 +883,56 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
           blankedRanges={data.blankedRanges}
           revealedIndices={revealedIndices}
           reciteMode={reciteMode}
+          isBold={data.style?.fontWeight === 'bold'}
+          readonly={isEmbed}
+          isFarZoom={isFarZoom}
           decorations={decorations}
           excerpt={excerpt}
           isSelected={selected}
-          onRemoveAnchor={isEmbed ? undefined : (anchorUri) => storeApi.getState().removeNodeAnchor(nodeId, anchorUri)}
-          onRemoveExcerptSlot={isEmbed ? undefined : (slotId) => storeApi.getState().removeNodeExcerptSlot(nodeId, slotId)}
-          onCardNoteChange={isEmbed ? undefined : (cardNote) => storeApi.getState().setNodeCardNote(nodeId, cardNote)}
-          onToggleExpandedCard={isEmbed ? undefined : () => storeApi.getState().toggleNodeExpandedCard(nodeId)}
-          onToggleFlashcard={isEmbed ? undefined : () => storeApi.getState().toggleNodeFlashcard(nodeId)}
           showCheckbox={effectiveShowCheckbox}
-          onToggleCompleted={() => storeApi.getState().updateNode(nodeId, { completed: !data.completed })}
-          onEmptyCommit={handleEmptyCommit}
-          onTextChange={handleTextChange}
-          onCommitLiveText={handleCommitLiveText}
-          onNoteChange={(note) => storeApi.getState().updateNode(nodeId, { note })}
-          onStartEdit={reciteMode ? undefined : handleStartEdit}
-          onEndEdit={handleEndEdit}
-          onEndEditNote={() => storeApi.getState().setEditingNoteNodeId(null)}
-          onCommitAndCreateSibling={reciteMode ? undefined : handleCommitAndCreateSibling}
-          onCommitAndCreateChild={reciteMode ? undefined : handleCommitAndCreateChild}
-          onCommitAndEditNote={reciteMode ? undefined : () => {
-            const state = storeApi.getState();
-            state.setEditingNodeId(null);
-            state.setEditingNoteNodeId(nodeId);
-          }}
-          isBold={data.style?.fontWeight === 'bold'}
-          onRevealBlank={(rangeIndex) => storeApi.getState().revealBlank(nodeId, rangeIndex)}
-          onBlanksPresented={(rangeIndices) => storeApi.getState().markBlanksPresented(nodeId, rangeIndices)}
-          onAddBlank={(range) => storeApi.getState().addBlankRange(nodeId, range)}
-          onRemoveBlank={(rangeIndex) => storeApi.getState().removeBlankRange(nodeId, rangeIndex)}
-          onToggleBold={() =>
-            storeApi.getState().updateNode(nodeId, {
-              style: {
-                ...data.style,
-                fontWeight: data.style?.fontWeight === 'bold' ? undefined : 'bold',
-              },
-            })
-          }
-          onRemoveRef={isEmbed ? undefined : (sourceId) => storeApi.getState().removeNodeRef(nodeId, sourceId)}
-          onClickRef={
-            isEmbed
-              ? undefined
-              : (sourceId) => {
-                  const ref = data.refs?.find((r) => r.sourceId === sourceId);
-                  void openNodeRef(sourceId, { type: ref?.type, name: ref?.name });
-                }
-          }
         />
+        {showStructureBadge && explicitStructureClass && (
+          <span
+            className="mm-structure-badge"
+            data-testid="mm-structure-badge"
+            data-structure-class={explicitStructureClass}
+            title={structureBadgeLabel}
+            aria-label={structureBadgeLabel}
+          >
+            <TreeStructure size={11} weight="regular" aria-hidden="true" />
+          </span>
+        )}
       </div>
 
-      {/* 新建子节点按钮：锚定在外侧偏移处，避免遮挡上下相邻兄弟节点文字 */}
-      {!reciteMode && !isEmbed && (!isLargeGraph || selected || hoveredForActions) && (
-      <div
-        className={cn(
-          "mm-node-actions nodrag nopan",
-          isEditing
-            ? "invisible pointer-events-none"
-            : selected
-              ? "visible pointer-events-auto"
-              : "invisible pointer-events-none group-hover:visible group-hover:pointer-events-auto"
+      {!reciteMode &&
+        !isEmbed &&
+        !effectiveFarLod &&
+        (!isLargeGraph || selected || hoveredForActions) && (
+          <div
+            className={cn(
+              "mm-node-actions nodrag nopan",
+              isEditing
+                ? 'invisible pointer-events-none'
+                : selected
+                  ? 'visible pointer-events-auto'
+                  : 'invisible pointer-events-none group-hover:visible group-hover:pointer-events-auto',
+            )}
+            style={actionsStyle}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <DsButton
+              variant="ghost"
+              size="icon"
+              iconOnly
+              onClick={handleAddChild}
+              className="mm-action-btn mm-action-btn--add !w-[22px] !h-[22px] !min-w-0 !min-h-0 !p-0"
+              aria-label={t('actions.addChild')}
+              title={t('node.addChildShortcut')}
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </DsButton>
+          </div>
         )}
-        style={actionsStyle}
-        onPointerDown={(e) => e.stopPropagation()}
-      >
-        <DsButton
-          variant="ghost"
-          size="icon"
-          iconOnly
-          onClick={handleAddChild}
-          className="mm-action-btn mm-action-btn--add !w-[22px] !h-[22px] !min-w-0 !min-h-0 !p-0"
-          aria-label={staticLabels.addChild}
-          title={staticLabels.addChildShortcut}
-        >
-          <Plus className="w-3.5 h-3.5" />
-        </DsButton>
-      </div>
-      )}
 
       <Handle
         type="source"
