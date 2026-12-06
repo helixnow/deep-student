@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { DstuNode } from '@/dstu';
 import { getMemoryConfig } from '@/api/memoryApi';
+import { attachmentConfigApi } from '@/api/attachmentConfigApi';
 import {
+  ATTACHMENT_FOLDER_LABEL_KEY,
+  ATTACHMENT_ROOT_DEFAULT_TITLE,
   getMemoryFolderLabelKey,
   isPathInMemoryRoot,
   localizeMemoryBreadcrumbs,
@@ -24,8 +27,10 @@ export function useMemoryFolderDisplay({
   // ★ 记忆系统改造：跟踪记忆根文件夹 ID，用于高亮侧边栏
   // 在组件挂载和 viewKind 变化时刷新（用户可能通过 MemoryView 设置了根文件夹后返回）
   const [memoryRootFolderId, setMemoryRootFolderId] = useState<string | null>(null);
+  const [attachmentRootFolderId, setAttachmentRootFolderId] = useState<string | null>(null);
   const refreshMemoryRootFolderId = useCallback(() => {
     getMemoryConfig().then(c => setMemoryRootFolderId(c.memoryRootFolderId)).catch(() => {});
+    attachmentConfigApi.getConfig().then(c => setAttachmentRootFolderId(c.attachmentRootFolderId)).catch(() => undefined);
   }, []);
   useEffect(() => { refreshMemoryRootFolderId(); }, [refreshMemoryRootFolderId, effectivePath.viewKind]);
 
@@ -42,16 +47,37 @@ export function useMemoryFolderDisplay({
     () => (memoryRootFolderId ? { id: memoryRootFolderId } : null),
     [memoryRootFolderId],
   );
-  const displayBreadcrumbs = useMemo(
-    () => localizeMemoryBreadcrumbs(effectivePath.breadcrumbs, memoryRoot, t),
-    [effectivePath.breadcrumbs, memoryRoot, t],
-  );
+  const displayBreadcrumbs = useMemo(() => {
+    const base = localizeMemoryBreadcrumbs(effectivePath.breadcrumbs, memoryRoot, t);
+    if (!base || base.length === 0) return base;
+    let changed = false;
+    const mapped = base.map((crumb, idx) => {
+      const isAttachmentRoot =
+        crumb.name.trim() === ATTACHMENT_ROOT_DEFAULT_TITLE &&
+        (attachmentRootFolderId != null ? crumb.id === attachmentRootFolderId : idx === 0);
+      if (!isAttachmentRoot) return crumb;
+      const localized = t(ATTACHMENT_FOLDER_LABEL_KEY, { defaultValue: crumb.name });
+      if (localized === crumb.name) return crumb;
+      changed = true;
+      return { ...crumb, name: localized };
+    });
+    return changed ? mapped : base;
+  }, [attachmentRootFolderId, effectivePath.breadcrumbs, memoryRoot, t]);
   const getItemDisplayName = useCallback((item: DstuNode): string | undefined => {
-    if (item.type !== 'folder' || !getMemoryFolderLabelKey(item.name)) return undefined;
+    if (item.type !== 'folder') return undefined;
+    if (
+      item.name.trim() === ATTACHMENT_ROOT_DEFAULT_TITLE &&
+      (attachmentRootFolderId != null
+        ? item.id === attachmentRootFolderId
+        : item.path === `/${ATTACHMENT_ROOT_DEFAULT_TITLE}`)
+    ) {
+      return t(ATTACHMENT_FOLDER_LABEL_KEY, { defaultValue: item.name });
+    }
+    if (!getMemoryFolderLabelKey(item.name)) return undefined;
     const inMemory = isInMemoryFolder
       || (memoryRootFolderId != null && item.id === memoryRootFolderId)
       || isPathInMemoryRoot(item.path, memoryRoot);
     return inMemory ? localizeMemoryFolderTitle(item.name, t) : undefined;
-  }, [isInMemoryFolder, memoryRoot, memoryRootFolderId, t]);
+  }, [attachmentRootFolderId, isInMemoryFolder, memoryRoot, memoryRootFolderId, t]);
   return { isInMemoryFolder, currentQuickAccessType, displayBreadcrumbs, getItemDisplayName };
 }

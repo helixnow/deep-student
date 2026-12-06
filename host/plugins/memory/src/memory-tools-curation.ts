@@ -579,11 +579,31 @@ const EN_MONTH_MAP: Readonly<Record<string, number>> = {
 const EN_MONTH_CUTOFF_RE =
   /(?:until|through|expires?\s*(?:on|at)?)\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+([0-9]{1,2})(?:st|nd|rd|th)?(?:,?\s*([0-9]{4}))?\b/i;
 const TEMPORARY_RULE_CUE_RE =
-  /(?:暂时|临时|近期|仅|只|期间|考前|考试结束|冲刺|有效|失效|过期|截止|考完|这两天|最近两天|for\s+now|temporar(?:y|ily)|only\s+(?:until|for|before)|valid\s+until|pre-exam|before\s+(?:the\s+)?exam|until\s+(?:the\s+)?exam)/i;
+  /(?:暂时|临时|近期|(?:仅限?|只限?)(?:在?(?:这|本|今|近|考前|本次|今天|本周|这周|本月|期间|阶段|冲刺|期末|期中)|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}|[0-9]{1,2}\s*月\s*[0-9]{1,2}\s*[日号]?)|期间|考前|考试结束|冲刺|有效期|有效至|有效到|失效|过期|截止|考完|这两天|最近两天|for\s+now|temporar(?:y|ily)|only\s+(?:until|for|before)|valid\s+until|pre-exam|before\s+(?:the\s+)?exam|until\s+(?:the\s+)?exam)/i;
+const NO_EXPIRY_NEGATION_RE =
+  /(?:不(?:再|用再)?设(?:置)?|不要再?设(?:置)?|别再?设(?:置)?|无|没有|取消|移除|去除)\s*(?:任何|原(?:定|来)?的?)?(?:(?:[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}|[0-9]{1,2}\s*月\s*[0-9]{1,2}\s*(?:日|号)?)\s*(?:日|号)?\s*)?(?:过期|失效|截止)(?:时间|日期|期限)?|(?:不再|不要再|别再|不用再|无需|取消)\s*(?:仅限?|只限?|临时|暂时|限时)(?:本|这|今|明|下|当)?(?:周|星期|天|日|月|次|轮|考前|冲刺期?|考试结束|阶段|期)?|(?:永久|长期|一直|始终|永远)有效|\b(?:no|without)\s+(?:expir(?:y|ation)|deadline|end\s+date)\b|\bno\s+longer\s+(?:temporary|pre-exam|only\s+(?:until|for|before|this\s+\w+))\b|\bnever\s+expires?\b/gi;
 const PERMANENT_RULE_CUE_RE =
-  /(?:长期|永久|一直|始终|常态|以后都|往后都|\balways\b|\bpermanently\b|\bstanding\s+rule\b|\bfrom\s+now\s+on\b)/i;
+  /(?:长期|永久|永远|一直|始终|常态|以后都|往后都|(?:不(?:再|用再)?|不要再?|别再?)设(?:置)?(?:过期|失效|截止)|(?:取消|移除|去除)\s*(?:任何)?(?:过期|失效|截止)(?:时间|日期|期限)?|无过期时间|\balways\b|\bpermanent(?:ly)?\b|\bstanding\s+rule\b|\bfrom\s+now\s+on\b|\bnever\s+expires?\b|\b(?:no|without)\s+expir(?:y|ation)\b)/i;
 const PRE_EXAM_TEMP_RE =
   /(?:考前|考试结束|冲刺期|考完|这两天|最近两天|before\s+(?:the\s+)?exam|until\s+(?:the\s+)?exam|pre-exam)/i;
+const DATE_CUTOFF_NEGATION_PREFIX_RE =
+  /(?:取消|移除|去除|不再|不要再|别再|不用再|无需|no\s+longer|remove|clear|drop)\s*(?:原(?:定|来)?的?|the\s+)?(?:截止|过期|失效|有效期|deadline|expir(?:y|ation))?\s*$/i;
+const EXPLICIT_UNTIL_ISO_RE =
+  /(?:至|到)\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})\s*(?:日|号)?\s*(?:前|之前|以前|为止|止)|\b(?:before|by)\s+([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})\b/i;
+
+function scrubNoExpiryNegations(instruction: string): string {
+  return instruction.replace(NO_EXPIRY_NEGATION_RE, ' ');
+}
+
+function isNegatedCutoffMatch(instruction: string, matchIndex: number): boolean {
+  const prefix = instruction.slice(Math.max(0, matchIndex - 18), matchIndex);
+  return DATE_CUTOFF_NEGATION_PREFIX_RE.test(prefix);
+}
+
+function hasTemporaryRuleCue(instruction: string): boolean {
+  const scrubbed = scrubNoExpiryNegations(instruction);
+  return TEMPORARY_RULE_CUE_RE.test(scrubbed);
+}
 
 function endOfUtcCalendarDayIso(year: number, month: number, day: number): string | undefined {
   if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return undefined;
@@ -631,32 +651,41 @@ export function inferTemporaryRuleExpiresAt(
   scope: string,
   service: MemoryServiceImpl,
 ): string | undefined {
+  const scrubbed = scrubNoExpiryNegations(instruction);
   const strongIso = STRONG_CUTOFF_ISO_RE.exec(instruction);
-  if (strongIso) {
+  if (strongIso && !isNegatedCutoffMatch(instruction, strongIso.index)) {
     const iso = endOfUtcCalendarDayIso(Number(strongIso[1]), Number(strongIso[2]), Number(strongIso[3]));
     if (iso !== undefined) return iso;
   }
-  if (TEMPORARY_RULE_CUE_RE.test(instruction)) {
+  const explicitUntilIso = EXPLICIT_UNTIL_ISO_RE.exec(instruction);
+  if (explicitUntilIso && !isNegatedCutoffMatch(instruction, explicitUntilIso.index)) {
+    const y = Number(explicitUntilIso[1] ?? explicitUntilIso[4]);
+    const m = Number(explicitUntilIso[2] ?? explicitUntilIso[5]);
+    const d = Number(explicitUntilIso[3] ?? explicitUntilIso[6]);
+    const iso = endOfUtcCalendarDayIso(y, m, d);
+    if (iso !== undefined) return iso;
+  }
+  if (hasTemporaryRuleCue(instruction)) {
     const condIso = CONDITIONAL_CUTOFF_ISO_RE.exec(instruction);
-    if (condIso) {
+    if (condIso && !isNegatedCutoffMatch(instruction, condIso.index)) {
       const iso = endOfUtcCalendarDayIso(Number(condIso[1]), Number(condIso[2]), Number(condIso[3]));
       if (iso !== undefined) return iso;
     }
   }
   const suffixIso = SUFFIX_CUTOFF_ISO_RE.exec(instruction) ?? ONLY_DAY_ISO_RE.exec(instruction);
-  if (suffixIso) {
+  if (suffixIso && !isNegatedCutoffMatch(instruction, suffixIso.index)) {
     const iso = endOfUtcCalendarDayIso(Number(suffixIso[1]), Number(suffixIso[2]), Number(suffixIso[3]));
     if (iso !== undefined) return iso;
   }
   const zhMd = ZH_MONTH_DAY_CUTOFF_RE.exec(instruction);
-  if (zhMd) {
+  if (zhMd && !isNegatedCutoffMatch(instruction, zhMd.index)) {
     const month = Number(zhMd[1] ?? zhMd[3]);
     const day = Number(zhMd[2] ?? zhMd[4]);
     const iso = resolveYearlessMonthDayIso(month, day);
     if (iso !== undefined) return iso;
   }
   const enMd = EN_MONTH_CUTOFF_RE.exec(instruction);
-  if (enMd) {
+  if (enMd && !isNegatedCutoffMatch(instruction, enMd.index)) {
     const month = EN_MONTH_MAP[enMd[1]!.toLowerCase()];
     const day = Number(enMd[2]);
     if (month !== undefined) {
@@ -666,7 +695,7 @@ export function inferTemporaryRuleExpiresAt(
       if (iso !== undefined) return iso;
     }
   }
-  if (PRE_EXAM_TEMP_RE.test(instruction)) {
+  if (PRE_EXAM_TEMP_RE.test(scrubbed)) {
     const parsedScope = parseScopeBinding(scope);
     const spaceId = parsedScope.kind === 'space' && parsedScope.id
       ? parsedScope.id.trim()
@@ -724,7 +753,7 @@ export async function memoryRuleUpsert(
     expiry = typeof rawExpiry === 'string' ? rawExpiry.trim() : rawExpiry;
   } else {
     expiry = inferTemporaryRuleExpiresAt(instruction, scope, service);
-    if (expiry === undefined && PERMANENT_RULE_CUE_RE.test(instruction) && !TEMPORARY_RULE_CUE_RE.test(instruction)) {
+    if (expiry === undefined && PERMANENT_RULE_CUE_RE.test(instruction) && !hasTemporaryRuleCue(instruction)) {
       const canonicalScope = formatScopeBinding(parseScopeBinding(scope, binding));
       const normalizedInst = normalizeRuleInstruction(instruction).toLowerCase();
       const existing = service.loadHardRules().rules.find(r =>

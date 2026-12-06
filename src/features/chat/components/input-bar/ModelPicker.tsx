@@ -12,6 +12,7 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { pinnedVendorRank } from '@/utils/modelSorting';
+import { resolveDistinctModelDisplayLabel } from '@/utils/modelDisplayLabel';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import {
@@ -81,6 +82,8 @@ interface ApiModelConfig {
   is_audio_transcription?: boolean;
   isFavorite?: boolean;
   is_favorite?: boolean;
+  reasoningEffort?: string;
+  reasoning_effort?: string;
 }
 
 interface VendorConfigSlim {
@@ -133,7 +136,7 @@ export interface ModelPickerProps {
 // Component
 // ============================================================================
 
-type NormalizedModel = ApiModelConfig & { searchable: string; isFavorite: boolean };
+type NormalizedModel = ApiModelConfig & { searchable: string; isFavorite: boolean; displayLabel: string };
 
 export const ModelPicker: React.FC<ModelPickerProps> = ({
   mode,
@@ -262,18 +265,22 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
       if (indexById.has(id)) continue;
 
       const resolvedVendorName = m.vendorName ?? (m.vendorId ? vendorNameMap.get(m.vendorId) : undefined);
+      const reasoningEffort = (m.reasoningEffort ?? m.reasoning_effort ?? '').trim() || undefined;
       const candidate: NormalizedModel = {
         ...m,
         id,
         model,
         name,
         vendorName: resolvedVendorName,
+        reasoningEffort,
         searchable: `${name} ${model} ${resolvedVendorName ?? ''}`.toLowerCase(),
         isFavorite: favoriteIds.has(id),
+        displayLabel: model || name,
       };
 
       const vendorScope = (m.vendorId ?? resolvedVendorName ?? m.baseUrl ?? '').trim().toLowerCase();
-      const dedupeKey = `${vendorScope}\u0000${model.toLowerCase()}`;
+      const effortKey = (reasoningEffort ?? '').toLowerCase();
+      const dedupeKey = `${vendorScope}\u0000${model.toLowerCase()}\u0000${name.toLowerCase()}\u0000${effortKey}`;
       const existingIndex = indexByVendorModel.get(dedupeKey);
       if (existingIndex !== undefined) {
         const previous = result[existingIndex];
@@ -297,6 +304,10 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
       result.push(candidate);
       indexById.set(id, nextIndex);
       indexByVendorModel.set(dedupeKey, nextIndex);
+    }
+
+    for (const item of result) {
+      item.displayLabel = resolveDistinctModelDisplayLabel(item, result) || item.model || item.name;
     }
 
     return result;
@@ -565,7 +576,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
               compact ? 'text-[12px] leading-4' : isMobile ? 'text-ui leading-4' : 'text-[12px] leading-4'
             )}
           >
-            {option.model || option.name}
+            {option.displayLabel}
             {(() => {
               if (!isOpenCodeGoConfig(option)) return null;
               const quota = getOpenCodeGoModelQuota(option.model, openCodeGoPlan);
@@ -588,7 +599,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
           role="button"
           tabIndex={-1}
           aria-pressed={option.isFavorite}
-          aria-label={`${option.isFavorite ? t('chatV2:modelPicker.unfavorite') : t('chatV2:modelPicker.favorite')}: ${option.model || option.name}`}
+          aria-label={`${option.isFavorite ? t('chatV2:modelPicker.unfavorite') : t('chatV2:modelPicker.favorite')}: ${option.displayLabel}`}
           title={option.isFavorite ? t('chatV2:modelPicker.unfavorite') : t('chatV2:modelPicker.favorite')}
           data-testid="model-picker-favorite-toggle"
           onMouseDown={(e) => e.preventDefault()}

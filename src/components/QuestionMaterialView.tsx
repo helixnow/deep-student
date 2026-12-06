@@ -325,13 +325,22 @@ const MaterialBlock: React.FC<{
     setFaithfulHtmlOpen(false);
   }, [material]);
 
+  const visibleMaterialImages = useMemo(
+    () =>
+      localMaterial.images.filter((image) => {
+        const role = (image as { role?: string }).role;
+        return role !== 'answer' && role !== 'source';
+      }),
+    [localMaterial.images],
+  );
+
   useEffect(() => {
-    if (!expanded || localMaterial.images.length === 0) return;
+    if (!expanded || visibleMaterialImages.length === 0) return;
     const token = ++loadTokenRef.current;
-    void loadQuestionImageUrls(localMaterial.images).then((urls) => {
+    void loadQuestionImageUrls(visibleMaterialImages).then((urls) => {
       if (loadTokenRef.current === token) setImageUrls(urls);
     });
-  }, [expanded, localMaterial.images]);
+  }, [expanded, visibleMaterialImages]);
 
   const handleSaved = useCallback(async (updated: QuestionMaterial) => {
     setLocalMaterial(updated);
@@ -423,7 +432,7 @@ const MaterialBlock: React.FC<{
                   className="prose prose-sm dark:prose-invert max-w-none whitespace-pre-wrap leading-relaxed"
                 />
               )}
-              <MaterialImageGrid images={localMaterial.images} urls={imageUrls} />
+              <MaterialImageGrid images={visibleMaterialImages} urls={imageUrls} />
               {localMaterial.source_refs && localMaterial.source_refs.length > 0 && (
                 <div className="mt-1 text-xs text-muted-foreground">
                   {t('materials.source', { defaultValue: '来源：' })}

@@ -232,6 +232,13 @@ function normalizeHostThreadState(raw: unknown): MeshThreadState | null {
       : Array.isArray(rec.activeBgTasks)
         ? rec.activeBgTasks.length
         : 0;
+  const metaRec = asRecord(rec.meta);
+  const rawTimelineMode = rec.timelineMode ?? metaRec?.timelineMode;
+  const timelineMode =
+    rawTimelineMode === 'native_chat' || rawTimelineMode === 'headless'
+      ? rawTimelineMode
+      : undefined;
+  const rawRevertedAt = rec.revertedAt ?? metaRec?.revertedAt;
   return {
     threadId,
     chatSessionId,
@@ -252,10 +259,11 @@ function normalizeHostThreadState(raw: unknown): MeshThreadState | null {
     childSubagents,
     activeBgTaskCount,
     pendingApproval,
-    diffSummary: normalizeHostDiffSummary(rec.diffSummary),
+    diffSummary: normalizeHostDiffSummary(rec.diffSummary ?? metaRec?.diffSummary),
     lastCheckpointId: typeof rec.lastCheckpointId === 'string' ? rec.lastCheckpointId : undefined,
-    revertedAt: typeof rec.revertedAt === 'number' ? rec.revertedAt : undefined,
+    revertedAt: typeof rawRevertedAt === 'number' ? rawRevertedAt : undefined,
     humanControlled: Boolean(rec.humanControlled),
+    timelineMode,
     errorMessage: typeof rec.errorMessage === 'string' ? rec.errorMessage : undefined,
     createdAt: toEpochMs(rec.createdAt, now),
     updatedAt: toEpochMs(rec.updatedAt, now),

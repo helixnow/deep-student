@@ -521,11 +521,13 @@ export const T3ModelSelectorPopover: React.FC<T3ModelSelectorPopoverProps> = ({
   useEffect(() => {
     if (activeRailKey !== CODING_CLI_RAIL_KEY || !isAgentMeshHostConnected()) return;
     const storeAgents = useAgentMeshStore.getState().agents;
-    const needsCatalogRefresh = storeAgents.some(
-      (a) => a.driverKind !== 'builtin' && a.installed && (!a.availableModels || a.availableModels.length === 0),
-    );
+    const needsCatalogRefresh =
+      storeAgents.length === 0 ||
+      storeAgents.some(
+        (a) => a.driverKind !== 'builtin' && a.installed && (!a.availableModels || a.availableModels.length === 0),
+      );
     if (needsCatalogRefresh) {
-      void probeAgents({ forceRefresh: true });
+      void probeAgents({ forceRefresh: storeAgents.length > 0 });
     }
   }, [activeRailKey]);
 
@@ -1726,16 +1728,16 @@ export const T3ModelSelectorPopover: React.FC<T3ModelSelectorPopoverProps> = ({
           )}
         </div>
 
-        {/* 窄屏 / 移动端紧凑推理强度单行横条（仅模型选择视图展示） */}
+        {/* 窄屏 / 移动端紧凑推理强度横条（允许换行，避免 390px 下裁切末项按钮） */}
         {isCompactTier && viewMode === 'models' && (
           <div
             data-testid="t3-reasoning-pane-mobile"
-            className="flex shrink-0 items-center justify-between gap-2 border-t border-border/60 px-3 py-1.5"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-t border-border/60 px-3 py-1.5"
           >
             <span className="shrink-0 text-xs font-medium text-muted-foreground">
               {t('chatV2:inputBar.thinkingDepthTitle', { defaultValue: '推理强度' })}
             </span>
-            <div className="flex min-w-0 items-center gap-1 overflow-x-auto scrollbar-none">
+            <div className="flex min-w-0 flex-wrap items-center gap-1">
               {activeCliForReasoning ? (
                 cliReasoningLevels.length === 0 ? (
                   <span

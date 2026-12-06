@@ -559,7 +559,9 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
           ? localized
           : c.displayName === '文本嵌入'
             ? getCallerDisplayName('embedding', tLlm)
-            : c.displayName || localized;
+            : c.displayName === '其他'
+              ? getCallerDisplayName('other', tLlm)
+              : c.displayName || localized;
         const cachedTokens = sanitizePositiveTokens(c.cachedTokens);
         const promptTokens = sanitizeNonNegativeTokens(c.promptTokens);
         const metrics =

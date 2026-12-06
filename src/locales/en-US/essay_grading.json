@@ -467,6 +467,7 @@
     "table_header": "| Dimension | Score | Max | Comment |",
     "table_separator": "| :--- | :---: | :---: | :--- |",
     "delete_reason": "Deleted: ",
+    "insert": "Suggested addition",
     "original_sentence": "**{{index}}. Original**:",
     "polished_sentence": "**Polished**:",
     "original_text": "### Original Text"

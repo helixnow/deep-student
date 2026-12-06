@@ -105,6 +105,8 @@ import { QuickSyncNowButton, probeStoredCloudConfigured } from './QuickSyncNowBu
 import {
   BackupImportDialog,
   buildSnapshotAriaLabelMap,
+  classifyBackupImportError,
+  formatBackupImportError,
   isPreRestoreSafetySnapshot,
 } from './data-governance/BackupImportDialog';
 import { open, save } from '@tauri-apps/plugin-dialog';
@@ -1197,12 +1199,18 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       setIsBackupRunning(false);
       stopTabLoading('backup');
       setBackupJobId(null);
+      const op = currentJobOperationRef.current;
       setJobOperation(null);
       void reconcileMaintenanceMode();
-      const localizedError = localizeBackupJobError(
-        localizeCloudStorageError(event.result?.error || event.message, t, i18n?.language),
-        t,
-      );
+      const rawErr = event.result?.error || event.message;
+      const isImportOp = op === 'zip_import' || event.kind === 'import';
+      const localizedError =
+        isImportOp && classifyBackupImportError(rawErr) !== 'generic'
+          ? formatBackupImportError(rawErr, t, i18n?.language).message
+          : localizeBackupJobError(
+              localizeCloudStorageError(rawErr, t, i18n?.language),
+              t,
+            );
       notifyBackupJobError(localizedError);
       resolveJobOutcome(event.job_id, {
         success: false,
@@ -1265,10 +1273,14 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       await startListening(response.job_id);
       return await outcomePromise;
     } catch (error: unknown) {
-      const msg = localizeBackupJobError(
-        localizeCloudStorageError(error, t, i18n?.language),
-        t,
-      );
+      const rawErr = getErrorMessage(error);
+      const msg =
+        classifyBackupImportError(rawErr) !== 'generic'
+          ? formatBackupImportError(rawErr, t, i18n?.language).message
+          : localizeBackupJobError(
+              localizeCloudStorageError(error, t, i18n?.language),
+              t,
+            );
       notifyBackupJobError(msg);
       setIsBackupRunning(false);
       void reconcileMaintenanceMode();
@@ -1684,10 +1696,14 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       return await outcomePromise;
     } catch (error: unknown) {
       console.error('ZIP 导入失败:', error);
-      const msg = localizeBackupJobError(
-        localizeCloudStorageError(error, t),
-        t,
-      );
+      const rawErr = getErrorMessage(error);
+      const msg =
+        classifyBackupImportError(rawErr) !== 'generic'
+          ? formatBackupImportError(rawErr, t, i18n?.language).message
+          : localizeBackupJobError(
+              localizeCloudStorageError(error, t, i18n?.language),
+              t,
+            );
       notifyBackupJobError(msg);
       setIsBackupRunning(false);
       void reconcileMaintenanceMode();

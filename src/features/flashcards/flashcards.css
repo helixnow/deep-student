@@ -58,6 +58,8 @@
   padding: 6px 10px 0;
   border-bottom: 1px solid var(--wb-glass-border, hsl(var(--border) / 50%));
   background: transparent;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
 .wb-fc-host .wb-fc-nav,
@@ -67,9 +69,11 @@
 
 .wb-fc-tab {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 6px;
   padding: 7px 12px;
+  white-space: nowrap;
   border: none;
   border-bottom: 2px solid transparent;
   border-radius: 6px 6px 0 0;

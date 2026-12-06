@@ -900,7 +900,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
   return (
     // 外层：滑动舞台 + 容器查询宿主（保证详情抽屉/四象限/390px 窄屏下右侧次要按钮收进「更多」，主标题永不挤压消失）。
     // data-no-screen-swipe：豁免 MobileSlidingLayout 页级三屏手势（非边缘起手）。
-    <div ref={wrapRef} data-no-screen-swipe className="@container/todo-row relative" onClickCapture={handleClickCapture}>
+    <div ref={wrapRef} data-no-screen-swipe className="@container/todo-row relative overflow-x-clip" onClickCapture={handleClickCapture}>
       {/* 左滑完成背景（绿色勾）：过阈值时整块转实色示意「松手即完成」；
           首次使用提示播放期间同样露出，暗示行可左滑 */}
       {(swipeRevealRight || swipeHintPlaying) && (
@@ -973,7 +973,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
         data-checked={isChecked || undefined}
         data-agent-entity={`todo:${item.id}`}
         className={cn(
-          'group relative flex min-w-0 cursor-pointer items-center gap-2 px-2.5 py-2.5 @[460px]/todo-row:gap-3 @[460px]/todo-row:px-4 @[600px]/todo-row:px-6 [@media(pointer:coarse)]:min-h-11',
+          'group relative flex min-w-0 cursor-pointer items-center gap-2 px-3 py-2.5 @[460px]/todo-row:gap-3 @[460px]/todo-row:px-4 @[600px]/todo-row:px-6 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:py-3',
           dragging
             ? 'transition-none'
             : 'transition-[background-color,opacity,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
@@ -1032,7 +1032,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
         data-testid={`todo-row-toggle-${item.id}`}
         onClick={handleToggleClick}
         // 触屏与窄屏：扩大命中区但不向右侵入标题热区；按压微缩放提供弹性触感
-        className="relative z-[1] flex-shrink-0 rounded-full transition-transform duration-150 ease-out active:scale-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-[color:hsl(var(--primary))] focus-visible:ring-offset-1 motion-reduce:transition-none motion-reduce:active:scale-100 max-md:p-2 max-md:-ml-2 max-md:-my-2 max-md:mr-0 [@media(pointer:coarse)]:p-2 [@media(pointer:coarse)]:-ml-2 [@media(pointer:coarse)]:-my-2 [@media(pointer:coarse)]:mr-0"
+        className="relative z-[1] flex-shrink-0 rounded-full transition-transform duration-150 ease-out active:scale-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-[color:hsl(var(--primary))] focus-visible:ring-offset-1 motion-reduce:transition-none motion-reduce:active:scale-100 max-md:p-2 max-md:-ml-1.5 max-md:-my-2 max-md:mr-0 [@media(pointer:coarse)]:p-2 [@media(pointer:coarse)]:-ml-1.5 [@media(pointer:coarse)]:-my-2 [@media(pointer:coarse)]:mr-0"
         aria-label={isCompleted ? t('todo:actions.markPending') : t('todo:actions.markCompleted')}
       >
         {showCheckFilled ? (
@@ -1081,7 +1081,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
             <button
               type="button"
               data-testid={`todo-row-title-${item.id}`}
-              className="min-w-0 max-w-full cursor-pointer truncate bg-transparent p-0 text-left text-sm focus:outline-none focus-visible:underline"
+              className="min-w-0 max-w-full cursor-pointer truncate bg-transparent p-0 text-left text-sm focus:outline-none focus-visible:underline [@media(pointer:coarse)]:-my-3 [@media(pointer:coarse)]:py-3"
               title={onRename && !isCompleted ? t('todo:actions.editTitleHint') : item.title}
               onClick={(e) => {
                 e.stopPropagation();
@@ -1445,7 +1445,7 @@ export const SortableTodoItemRow: React.FC<Omit<TodoItemRowProps, 'dragHandle'>>
               // -ml-4/-mr-2 抵消增量：图标中心与行内布局均与原 w-7 版本一致
               '[@media(pointer:coarse)]:text-muted-foreground/50',
               '[@media(pointer:coarse)]:touch-none [@media(pointer:coarse)]:h-11',
-              '[@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:-ml-4 [@media(pointer:coarse)]:-mr-2',
+              '[@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:-ml-3 [@media(pointer:coarse)]:-mr-2',
             )}
           >
             <DotsSixVertical size={14} weight="bold" />

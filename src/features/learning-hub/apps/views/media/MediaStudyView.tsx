@@ -47,7 +47,7 @@ import {
 import { cn } from '@/utils/cn';
 import { base64ToBlob, dstu, type DstuNode } from '@/dstu';
 import { useIsMobile } from '@/hooks/useBreakpoint';
-import { useMobileHeader, useMobileHeaderContextSafe } from '@/components/layout/MobileHeaderContext';
+import { useMobileSubviewChrome } from '@/components/layout/MobileSubviewChromeContext';
 import { SaveAsNoteFolderPicker, useSaveAsNoteFlow } from '@/shared/notes';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
@@ -279,7 +279,6 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
 }) => {
   const { t } = useTranslation(['learningHub', 'common', 'mediaStudio', 'workbench']);
   const isMobileViewport = useIsMobile();
-  const mobileHeaderCtx = useMobileHeaderContextSafe();
   const hasPreviewToolbarSlots = Boolean(usePreviewToolbarSlots());
   const tintDark = useMediaTintDarkTheme();
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -339,6 +338,8 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     resourceId,
     aliasIds: [sourceId],
   });
+  const transcriptStateRef = useRef(transcriptState);
+  transcriptStateRef.current = transcriptState;
   const { transcript, estimate, estimating, starting, cancelling } = transcriptState;
   const segments = useMemo(() => transcript?.segments ?? [], [transcript]);
   const status = transcript?.status ?? 'none';
@@ -782,13 +783,13 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
 
   const doImportFromNativePath = useCallback(async (path: string) => {
     try {
-      const count = await transcriptState.importFromPath(path);
+      const count = await transcriptStateRef.current.importFromPath(path);
       setPanelPref(true);
       showGlobalNotification('success', t('learningHub:mediaTranscript.importSuccess', { count }));
     } catch (err: unknown) {
       showGlobalNotification('error', getErrorMessage(err), t('learningHub:mediaTranscript.importFailed'));
     }
-  }, [transcriptState, t]);
+  }, [t]);
 
   const handleImport = useCallback(async () => {
     if (usesAndroidSaf() || isWebUiShell() || !isTauriEnvironment()) {
@@ -913,12 +914,12 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
 
   const handleOpenAsrSettings = useCallback(() => {
     setConfirmOpen(false);
-    transcriptState.clearEstimate();
+    transcriptStateRef.current.clearEstimate();
     setPendingSettingsRoute({ tab: 'models' });
     dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_TAB, { tabName: 'settings' });
     dispatchAppEvent(APP_EVENTS.SETTINGS_NAVIGATE_TAB, { tab: 'models' });
     dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'settings' });
-  }, [transcriptState]);
+  }, []);
 
   // ---------------------------------------------------------------- B 站字幕 / 在 B 站打开
   const [bilibiliDialogOpen, setBilibiliDialogOpen] = useState(false);
@@ -931,11 +932,11 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   );
   const handleBilibiliDone = useCallback(
     (result: { segments: number }) => {
-      void transcriptState.refresh();
+      void transcriptStateRef.current.refresh();
       setPanelPref(true);
       showGlobalNotification('success', t('learningHub:mediaBilibili.attached', { count: result.segments }));
     },
-    [transcriptState, t],
+    [t],
   );
   const handleOpenOnBilibili = useCallback(() => {
     if (!bilibili) return;
@@ -948,7 +949,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
         const base = fileName.replace(/\.[^.]+$/, '') || 'transcript';
         if (usesAndroidSaf()) {
           const staged = `/deep-student/recovery/exports/${crypto.randomUUID()}.${format}`;
-          await transcriptState.exportToPath(format, staged);
+          await transcriptStateRef.current.exportToPath(format, staged);
           if (!await saveAndroidStagedFile(staged, `${base}.${format}`, format === 'vtt' ? 'text/vtt' : 'text/plain')) return;
           showGlobalNotification('success', t('learningHub:mediaTranscript.exportSuccess'));
           return;
@@ -958,13 +959,13 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           filters: [{ name: format.toUpperCase(), extensions: [format] }],
         });
         if (!dest) return;
-        await transcriptState.exportToPath(format, dest);
+        await transcriptStateRef.current.exportToPath(format, dest);
         showGlobalNotification('success', t('learningHub:mediaTranscript.exportSuccess'));
       } catch (err: unknown) {
         showGlobalNotification('error', getErrorMessage(err), t('learningHub:mediaTranscript.exportFailed'));
       }
     },
-    [fileName, transcriptState, t],
+    [fileName, t],
   );
 
   // ---------------------------------------------------------------- 截帧 → 引用到聊天
@@ -1465,45 +1466,29 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   );
 
   // <768px 移动端且已有全局 UnifiedMobileHeader 时：若次级工具栏只剩唯一溢出菜单，
-  // 直接并入全局顶栏右侧动作槽，彻底消除顶栏下方的空工具栏
-  const mergeOverflowIntoMobileHeader =
+  // 经 MobileSubviewChrome 宿主并入全局顶栏右侧动作槽，保持单一 useMobileHeader 写者
+  const wantsMergeOverflowIntoMobileHeader =
     isMobileViewport &&
     isActive &&
     Boolean(companion) &&
-    !hasNonOverflowToolbarItems &&
-    mobileHeaderCtx !== null;
-
-  const preservedMobileTitle = mobileHeaderCtx?.config.title || fileName;
-  const preservedMobileSubtitle = mobileHeaderCtx?.config.subtitle;
-  const preservedMobileShowMenu = mobileHeaderCtx?.config.showMenu;
-  const preservedMobileShowBackArrow = mobileHeaderCtx?.config.showBackArrow;
-  const preservedMobileOnMenuClick = mobileHeaderCtx?.config.onMenuClick;
+    !hasNonOverflowToolbarItems;
 
   const mobileHeaderRightAction = useMemo(
-    () => (mergeOverflowIntoMobileHeader ? renderOverflowMenu(true) : undefined),
-    [mergeOverflowIntoMobileHeader, renderOverflowMenu],
+    () => (wantsMergeOverflowIntoMobileHeader ? renderOverflowMenu(true) : undefined),
+    [wantsMergeOverflowIntoMobileHeader, renderOverflowMenu],
   );
 
-  useMobileHeader(
-    'media',
+  const noopMobileBack = useCallback(() => undefined, []);
+  const hasMobileSubviewHost = useMobileSubviewChrome(
     {
-      title: preservedMobileTitle,
-      subtitle: preservedMobileSubtitle,
-      showMenu: preservedMobileShowMenu,
-      showBackArrow: preservedMobileShowBackArrow,
-      onMenuClick: preservedMobileOnMenuClick,
+      title: fileName,
+      onBack: noopMobileBack,
       rightActions: mobileHeaderRightAction,
     },
-    [
-      preservedMobileTitle,
-      preservedMobileSubtitle,
-      preservedMobileShowMenu,
-      preservedMobileShowBackArrow,
-      preservedMobileOnMenuClick,
-      mobileHeaderRightAction,
-    ],
-    mergeOverflowIntoMobileHeader,
+    wantsMergeOverflowIntoMobileHeader,
   );
+  const mergeOverflowIntoMobileHeader =
+    wantsMergeOverflowIntoMobileHeader && hasMobileSubviewHost;
 
   return (
     <div

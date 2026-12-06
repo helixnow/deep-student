@@ -47,8 +47,22 @@ export function useSettingsConfigSources({
         };
       });
       setConfig((prev) => {
-        if (prev.apiConfigs.length === mappedApiConfigs.length &&
-            prev.apiConfigs.every((c, i) => c.id === mappedApiConfigs[i]?.id && c.enabled === mappedApiConfigs[i]?.enabled)) {
+        if (
+          prev.apiConfigs.length === mappedApiConfigs.length &&
+          prev.apiConfigs.every((c, i) => {
+            const next = mappedApiConfigs[i];
+            return (
+              next !== undefined &&
+              c.id === next.id &&
+              c.enabled === next.enabled &&
+              c.name === next.name &&
+              c.model === next.model &&
+              c.isFavorite === next.isFavorite &&
+              c.reasoningEffort === next.reasoningEffort &&
+              c.vendorId === next.vendorId
+            );
+          })
+        ) {
           return prev;
         }
         return { ...prev, apiConfigs: mappedApiConfigs };

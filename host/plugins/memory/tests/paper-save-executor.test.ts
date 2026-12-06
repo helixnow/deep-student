@@ -170,7 +170,7 @@ describe('PaperSaveExecutor', () => {
     expect(result.success).toBe(true);
     expect(events).toEqual(['start', 'end', 'save']);
     expect(http.requests.map(request => [request.url, request.timeout])).toEqual([
-      ['https://arxiv.org/pdf/2401.00001', 60000], ['https://export.arxiv.org/pdf/2401.00001', 60000],
+      ['https://arxiv.org/pdf/2401.00001', null], ['https://export.arxiv.org/pdf/2401.00001', null],
     ]);
     expect(http.requests[0]!.userAgent).toBe('DeepStudent/1.0 (Academic Paper Save; mailto:support@deepstudent.app)');
     const sha256 = createHash('sha256').update(bytes).digest('hex');
@@ -224,7 +224,7 @@ describe('PaperSaveExecutor', () => {
     const again = await call(executor, 'paper_save', { papers: [{ title: 'Again', doi: 'https://doi.org/10.1/x' }] });
     expect(http.requests.slice(1).map(request => [request.url, request.timeout])).toEqual([
       ['https://api.unpaywall.org/v2/10.1/x?email=support@deepstudent.app', 15000],
-      [`https://papers.test/same.pdf`, 60000],
+      [`https://papers.test/same.pdf`, null],
     ]);
     expect(store.blobs).toHaveLength(1);
     expect(again.output['results'][0]).toMatchObject({
@@ -295,10 +295,9 @@ describe('PaperSaveExecutor', () => {
     expect(moved.output).toMatchObject({ success_count: 1, failed_count: 0 });
     expect(store.created[0]!.sha256).toBe(createHash('sha256').update(bytes).digest('hex'));
     expect(http.requests.map(request => [request.url, request.destination, request.redirect, request.timeout])).toEqual([
-      ['https://papers.test/hop', 'public', 'manual', 60000],
-      ['https://papers.test/moved.pdf', 'public', 'manual', expect.any(Number)],
+      ['https://papers.test/hop', 'public', 'manual', null],
+      ['https://papers.test/moved.pdf', 'public', 'manual', null],
     ]);
-    expect(http.requests[1]!.timeout).toBeLessThanOrEqual(60000);
     expect(http.requests[1]!.userAgent).toBe('DeepStudent/1.0 (Academic Paper Save; mailto:support@deepstudent.app)');
 
     http.requests.length = 0;
@@ -453,7 +452,7 @@ describe('PaperSaveExecutor', () => {
     expect(bibtex.result.success).toBe(true);
     expect(bibtex.output).toMatchObject({ format: 'bibtex', count: 1 });
     expect(bibtex.output['citations'][0]['title']).toBe('Attention Is All You Need');
-    expect(bibtex.output['citations'][0]['citation']).toMatch(/^@article\{/);
+    expect(bibtex.output['citations'][0]['citation']).toMatch(/^@inproceedings\{/);
     const apa = await call(executor, 'cite_format', { papers, format: 'apa' });
     expect(apa.output['citations'][0]['citation']).toContain('(2017)');
 

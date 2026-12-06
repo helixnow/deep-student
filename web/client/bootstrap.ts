@@ -1152,10 +1152,19 @@ export function bootstrapWebClient(): BootstrappedWebClient {
     for (const sub of bridgeSubscribers) sub(message);
   };
 
-  const pendingSavesByPath = new Map<string, { exportId: string; fileName: string }>();
+const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
+  const pendingSavesByPath = new Map<string, { exportId: string; fileName: string; expiresAt: number }>();
   const pendingBackupExportJobs = new Map<string, string>();
   const openRidToPath = new Map<number, string>();
   const pendingOpenCallbacks = new Map<number, string>();
+  const pruneExpiredPendingSaves = () => {
+    const now = Date.now();
+    for (const [savePath, entry] of pendingSavesByPath) {
+      if (entry.expiresAt <= now) {
+        pendingSavesByPath.delete(savePath);
+      }
+    }
+  };
 
   // Track active JS listeners so WebSocket reconnects re-register seamlessly
   const activeListeners = new Map<number, ActiveListenerRecord>();
@@ -1680,6 +1689,7 @@ export function bootstrapWebClient(): BootstrappedWebClient {
   };
 
   const maybeTriggerSavedExport = (writtenPath: string | null) => {
+    pruneExpiredPendingSaves();
     if (!writtenPath) return;
     const pending = pendingSavesByPath.get(writtenPath);
     if (!pending) return;
@@ -1811,9 +1821,11 @@ export function bootstrapWebClient(): BootstrappedWebClient {
           })
           .then(
             (prepared) => {
+              pruneExpiredPendingSaves();
               pendingSavesByPath.set(prepared.path, {
                 exportId: prepared.exportId,
                 fileName: prepared.fileName,
+                expiresAt: Date.now() + PENDING_SAVE_TTL_MS,
               });
               replyLocal(msg, true, prepared.path);
             },
@@ -1951,7 +1963,49 @@ export function bootstrapWebClient(): BootstrappedWebClient {
     return false;
   };
 
+  const findPendingSavePath = (value: unknown, depth = 0): string | null => {
+    if (pendingSavesByPath.size === 0 || depth > 6 || value == null) return null;
+    if (typeof value === 'string') {
+      return pendingSavesByPath.has(value) ? value : null;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const hit = findPendingSavePath(item, depth + 1);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (typeof value === 'object') {
+      for (const entry of Object.values(value as Record<string, unknown>)) {
+        const hit = findPendingSavePath(entry, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+
+  const isNonExportSaveObserverCommand = (cmd: string): boolean => {
+    if (
+      cmd.startsWith('plugin:path|') ||
+      cmd.startsWith('plugin:event|') ||
+      cmd.startsWith('plugin:fs|read_') ||
+      COALESCED_READ_CMDS.has(cmd)
+    ) {
+      return true;
+    }
+    return (
+      cmd === 'plugin:fs|exists' ||
+      cmd === 'plugin:fs|stat' ||
+      cmd === 'plugin:fs|lstat' ||
+      cmd === 'plugin:fs|mkdir' ||
+      cmd === 'plugin:fs|remove' ||
+      cmd === 'plugin:fs|rename'
+    );
+  };
+
   const watchSaveSideEffects = (msg: InvokeMessage) => {
+    pruneExpiredPendingSaves();
+    if (pendingSavesByPath.size === 0 && msg.cmd !== 'plugin:resources|close') return;
     if (msg.cmd === 'plugin:fs|write_file' || msg.cmd === 'plugin:fs|write_text_file') {
       const headerPath = msg.headers.path ? decodeURIComponent(msg.headers.path) : null;
       if (headerPath && pendingSavesByPath.has(headerPath)) {
@@ -1960,45 +2014,6 @@ export function bootstrapWebClient(): BootstrappedWebClient {
           if (incoming.type === 'result' && (incoming.callbackId === origCb || incoming.otherId === origCb)) {
             bridgeSubscribers.delete(watcher);
             if (incoming.callbackId === origCb) maybeTriggerSavedExport(headerPath);
-          }
-        };
-        bridgeSubscribers.add(watcher);
-      }
-      return;
-    }
-    if (
-      msg.cmd === 'save_text_to_file' ||
-      msg.cmd === 'copy_file' ||
-      msg.cmd === 'export_multi_template_apkg' ||
-      msg.cmd === 'export_startup_recovery_report' ||
-      msg.cmd === 'export_startup_recovery_incident' ||
-      msg.cmd === 'export_diagnostics_bundle'
-    ) {
-      const args = parseJsonArgs(msg);
-      const nestedOpts =
-        args.options && typeof args.options === 'object' && !Array.isArray(args.options)
-          ? (args.options as Record<string, unknown>)
-          : null;
-      const targetPath =
-        typeof args.path === 'string'
-          ? args.path
-          : typeof args.destination === 'string'
-            ? args.destination
-            : typeof nestedOpts?.destination === 'string'
-              ? nestedOpts.destination
-              : typeof args.destPath === 'string'
-                ? args.destPath
-                : typeof args.outputPath === 'string'
-                  ? args.outputPath
-                  : typeof args.output_path === 'string'
-                    ? args.output_path
-                    : null;
-      if (targetPath && pendingSavesByPath.has(targetPath)) {
-        const origCb = msg.callback;
-        const watcher = (incoming: MainToRenderer) => {
-          if (incoming.type === 'result' && (incoming.callbackId === origCb || incoming.otherId === origCb)) {
-            bridgeSubscribers.delete(watcher);
-            if (incoming.callbackId === origCb) maybeTriggerSavedExport(targetPath);
           }
         };
         bridgeSubscribers.add(watcher);
@@ -2021,16 +2036,19 @@ export function bootstrapWebClient(): BootstrappedWebClient {
         const watcher = (incoming: MainToRenderer) => {
           if (incoming.type === 'result' && (incoming.callbackId === origCb || incoming.otherId === origCb)) {
             bridgeSubscribers.delete(watcher);
+            let trackedJob = false;
             if (incoming.callbackId === origCb && incoming.body.kind === 'json') {
               try {
                 const parsed = JSON.parse(incoming.body.data) as { job_id?: unknown };
-                if (typeof parsed?.job_id === 'string') {
+                if (typeof parsed?.job_id === 'string' && parsed.job_id.trim().length > 0) {
                   pendingBackupExportJobs.set(parsed.job_id, targetPath);
+                  trackedJob = true;
                 }
-              } catch {
-                /* ignore malformed job response */
+              } catch (err) {
+                void err;
               }
-            } else {
+            }
+            if (!trackedJob) {
               pendingSavesByPath.delete(targetPath);
             }
           }
@@ -2039,7 +2057,7 @@ export function bootstrapWebClient(): BootstrappedWebClient {
       }
       return;
     }
-    if (msg.cmd === 'plugin:fs|open') {
+    if (msg.cmd === 'plugin:fs|open' || msg.cmd === 'plugin:fs|create') {
       const args = parseJsonArgs(msg);
       if (typeof args.path === 'string' && pendingSavesByPath.has(args.path)) {
         pendingOpenCallbacks.set(msg.callback, args.path);
@@ -2062,6 +2080,20 @@ export function bootstrapWebClient(): BootstrappedWebClient {
           bridgeSubscribers.add(watcher);
         }
       }
+      return;
+    }
+    if (isNonExportSaveObserverCommand(msg.cmd)) return;
+    const args = parseJsonArgs(msg);
+    const targetPath = findPendingSavePath(args);
+    if (targetPath) {
+      const origCb = msg.callback;
+      const watcher = (incoming: MainToRenderer) => {
+        if (incoming.type === 'result' && (incoming.callbackId === origCb || incoming.otherId === origCb)) {
+          bridgeSubscribers.delete(watcher);
+          if (incoming.callbackId === origCb) maybeTriggerSavedExport(targetPath);
+        }
+      };
+      bridgeSubscribers.add(watcher);
     }
   };
 

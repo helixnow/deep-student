@@ -89,7 +89,7 @@ function escapeRegExp(value: string): string {
 }
 
 /** 阅读器容器窄于此宽度时目录默认收起（正文至少留出舒适的阅读宽度） */
-const EPUB_COMPACT_WIDTH_PX = 720;
+const EPUB_COMPACT_WIDTH_PX = 1040;
 
 const EpubPreview: React.FC<EpubPreviewProps> = ({
   base64Content,

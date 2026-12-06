@@ -467,6 +467,7 @@
     "table_header": "| 维度 | 得分 | 满分 | 评语 |",
     "table_separator": "| :--- | :---: | :---: | :--- |",
     "delete_reason": "删除: ",
+    "insert": "建议增加",
     "original_sentence": "**{{index}}. 原句**：",
     "polished_sentence": "**润色**：",
     "original_text": "### 原文"

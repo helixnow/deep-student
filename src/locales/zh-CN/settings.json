@@ -1313,6 +1313,7 @@
     "upload_formats": "支持 JPG、PNG、WebP，最大 50MB",
     "test_results": "测试结果对比",
     "free": "免费",
+    "system_engine_name": "系统 OCR",
     "chars": "字符",
     "coord_regions": "个坐标区域",
     "view_regions": "查看",

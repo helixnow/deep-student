@@ -278,7 +278,7 @@ export const TodoQuickAdd: React.FC<{
           onFocus={() => setIsExpanded(true)}
           placeholder={t('todo:actions.quickAddPlaceholder')}
           data-todo-quick-add
-          className="order-2 min-w-0 flex-1 border-0 bg-transparent text-base shadow-none placeholder:text-muted-foreground/50 focus-visible:ring-0 sm:order-none sm:text-sm [@media(pointer:coarse)]:text-base"
+          className="order-2 min-w-0 flex-1 border-0 bg-transparent pr-2 text-base text-ellipsis shadow-none placeholder:text-muted-foreground/50 focus-visible:ring-0 sm:order-none sm:text-sm [@media(pointer:coarse)]:text-base"
         />
         {!isExpanded && !title.trim() && (
           <kbd

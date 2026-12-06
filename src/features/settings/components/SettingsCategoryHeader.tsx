@@ -53,9 +53,9 @@ export function SettingsCategoryHeader({
   }, [category.items.length, updateScrollHints]);
 
   const maskImage = scrollHints.left && scrollHints.right
-    ? 'linear-gradient(to right, transparent, black 16px, black calc(100% - 24px), transparent)'
+    ? 'linear-gradient(to right, transparent, black 16px, black calc(100% - 40px), transparent calc(100% - 16px))'
     : scrollHints.right
-      ? 'linear-gradient(to right, black calc(100% - 24px), transparent)'
+      ? 'linear-gradient(to right, black calc(100% - 40px), transparent calc(100% - 16px))'
       : scrollHints.left
         ? 'linear-gradient(to right, transparent, black 16px)'
         : undefined;
@@ -72,7 +72,7 @@ export function SettingsCategoryHeader({
         aria-orientation="horizontal"
         onScroll={updateScrollHints}
         style={maskImage ? { maskImage, WebkitMaskImage: maskImage } : undefined}
-        className="!flex flex h-auto min-h-10 w-full min-w-0 max-w-full flex-nowrap overflow-x-auto overflow-y-hidden overscroll-x-contain pb-2 pr-4 scrollbar-none"
+        className="!flex flex h-auto min-h-10 w-full min-w-0 max-w-full flex-nowrap overflow-x-auto overflow-y-hidden overscroll-x-contain pb-2 pr-8 scrollbar-none"
       >
         {category.items.map((item) => (
           <TabsTrigger

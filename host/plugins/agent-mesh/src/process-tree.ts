@@ -162,9 +162,11 @@ export function buildInjectedSubprocessEnv(options: {
     }
   }
 
-  // Strip parent Claude session markers so nested `claude -p` invocations never refuse startup.
+  // Strip parent Claude session markers so nested `claude -p` invocations never refuse startup,
+  // and clear inherited POSIX PWD so child processes resolve their own spawn cwd instead of the parent shell's.
   delete merged.CLAUDECODE;
   delete merged.CLAUDE_CODE_ENTRYPOINT;
+  delete merged.PWD;
 
   if (options.extraEnv) {
     for (const [key, value] of Object.entries(options.extraEnv)) {
@@ -301,7 +303,11 @@ export class ProcessTreeSupervisor {
   }
 
   spawn(input: SpawnProcessGroupInput): ManagedProcessTree {
-    const env = input.env ?? { ...process.env };
+    const baseEnv = input.env ? { ...input.env } : { ...process.env };
+    const env =
+      this.platform !== 'win32' && input.cwd && baseEnv.PWD === undefined
+        ? { ...baseEnv, PWD: input.cwd }
+        : baseEnv;
     const plan = prepareCrossPlatformSpawn(input.command, input.args, this.platform, env);
     const detached = this.platform !== 'win32';
 

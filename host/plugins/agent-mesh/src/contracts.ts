@@ -461,6 +461,8 @@ export interface MeshThreadSnapshot extends MeshThreadRecord {
   pendingApproval: PendingToolApproval | null;
   queuedCount: number;
   diffSummary: { filesChanged: number; additions: number; deletions: number } | null;
+  timelineMode?: 'native_chat' | 'headless';
+  revertedAt?: number;
 }
 
 export type PeerExchangeKind = 'ask_peer' | 'handoff';

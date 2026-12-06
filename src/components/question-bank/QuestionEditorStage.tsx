@@ -215,6 +215,7 @@ export const QuestionEditorStage: React.FC<QuestionEditorStageProps> = ({
         {browseMode ? (
           <QuestionBrowseAnswerView
             currentQuestion={currentQuestion}
+            questionImageUrls={questionImageUrls}
             isChoiceQuestion={isChoiceQuestion}
             structuredAnswerSummaryNode={structuredAnswerSummaryNode}
             explanationNode={browseExplanationNode}

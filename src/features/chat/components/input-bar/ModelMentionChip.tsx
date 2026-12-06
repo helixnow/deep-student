@@ -162,6 +162,7 @@ export interface ModelMentionChipsProps {
   disabled?: boolean;
   sessionId?: string | null;
   sessionCliAgent?: { id: string; name: string; selectedModel?: string | null } | null;
+  hasBoundWorkspace?: boolean;
   onClearSessionCli?: () => void;
   className?: string;
 }
@@ -172,14 +173,16 @@ export const ModelMentionChips: React.FC<ModelMentionChipsProps> = ({
   disabled = false,
   sessionId,
   sessionCliAgent,
+  hasBoundWorkspace = false,
   onClearSessionCli,
   className,
 }) => {
   const { t } = useTranslation(['common', 'chatV2', 'agentMesh']);
   const firstExternalAgent = models.find(isExternalCliMentionItem);
-  const showWorkspacePill = Boolean(firstExternalAgent) || Boolean(sessionCliAgent);
+  const showWorkspacePill =
+    Boolean(firstExternalAgent) || Boolean(sessionCliAgent) || Boolean(hasBoundWorkspace);
 
-  if (models.length === 0 && !sessionCliAgent) {
+  if (models.length === 0 && !sessionCliAgent && !hasBoundWorkspace) {
     return null;
   }
 
@@ -194,7 +197,11 @@ export const ModelMentionChips: React.FC<ModelMentionChipsProps> = ({
 
   return (
     <div
-      data-testid={models.length === 0 && sessionCliAgent ? 'session-cli-workspace-bar' : undefined}
+      data-testid={
+        models.length === 0 && (sessionCliAgent || hasBoundWorkspace)
+          ? 'session-cli-workspace-bar'
+          : undefined
+      }
       className={cn('contents', className)}
     >
       {models.length === 0 && sessionCliAgent && (

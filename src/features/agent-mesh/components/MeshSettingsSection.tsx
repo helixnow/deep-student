@@ -28,6 +28,7 @@ async function resolveErrorMessage(error: unknown): Promise<string> {
 import { cn } from '@/lib/utils';
 import { isImeComposing } from '@/utils/keyboard';
 import type { MeshAgentInfo, MeshCustomCliTemplate } from '../workbench-types';
+import { useAgentMeshStore } from '../store/useAgentMeshStore';
 import { useAgentMeshWorkbenchStore } from '../workbenchBridge';
 
 export type MeshSettingsSectionProps = Partial<SettingsSectionRenderProps>;
@@ -64,6 +65,7 @@ export const MeshSettingsSection: React.FC<MeshSettingsSectionProps> = () => {
   );
 
   const agents = useAgentMeshWorkbenchStore((s) => s.agents);
+  const meshHostConnected = useAgentMeshStore((s) => s.hostBridgeConnected);
   const customTemplates = useAgentMeshWorkbenchStore((s) => s.customTemplates);
   const probing = useAgentMeshWorkbenchStore((s) => s.probing);
   const safetyPreferences = useAgentMeshWorkbenchStore((s) => s.safetyPreferences);
@@ -110,7 +112,7 @@ export const MeshSettingsSection: React.FC<MeshSettingsSectionProps> = () => {
 
   useEffect(() => {
     void probeDetectedAgents(false);
-  }, [probeDetectedAgents]);
+  }, [meshHostConnected, probeDetectedAgents]);
 
   const builtInExternalAgents = useMemo(
     () => agents.filter((agent) => agent.driver !== 'builtin' && agent.driver !== 'custom'),

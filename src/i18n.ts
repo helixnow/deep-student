@@ -114,6 +114,9 @@ if (!i18n.isInitialized) {
   isolateCommunityNamespaces();
 }
 
+const rawChangeLanguage =
+  typeof i18n.changeLanguage === 'function' ? i18n.changeLanguage.bind(i18n) : null;
+
 /**
  * fallbackNS 是 i18next 的全局选项：任何命名空间里缺失的键都会继续到官方命名空间里找。
  * 社区插件（addBundle 注册的非官方命名空间）的键因此会串到无关的官方文案（例如 `acme:title` → “系统设置”）。
@@ -213,12 +216,25 @@ async function loadDeferredNamespaces(lang: string): Promise<void> {
   }
 
   const batch = Promise.allSettled(tasks).then(() => undefined);
-  state.inFlight = batch;
+  const trackedBatch = batch.then(async () => {
+    // 冷启动（如 en-US 刷新重载）时，同步初始化 resources 仅含 zh-CN，i18next 会把
+    // resolvedLanguage 暂落到 zh-CN；延迟命名空间加载完成后必须重新解析当前活动语言，
+    // 让依赖 i18n.resolvedLanguage 的组件同步刷新到真实语种。
+    if (
+      rawChangeLanguage &&
+      state.loadedNamespaces.size > 0 &&
+      normalizeSupportedLanguage(i18n.language) === resolvedLang &&
+      i18n.resolvedLanguage !== resolvedLang
+    ) {
+      await rawChangeLanguage(resolvedLang).catch(() => undefined);
+    }
+  });
+  state.inFlight = trackedBatch;
 
   try {
-    await batch;
+    await trackedBatch;
   } finally {
-    if (state.inFlight === batch) {
+    if (state.inFlight === trackedBatch) {
       state.inFlight = null;
     }
   }
@@ -244,14 +260,21 @@ i18n.on('languageChanged', (newLang) => {
 });
 
 // Ensure await i18n.changeLanguage(...) waits for deferred namespaces of the target language
-// so synchronous/non-React callers (e.g. error/gate message helpers) don't fall back to defaultValue.
-if (typeof i18n.changeLanguage === 'function') {
-  const originalChangeLanguage = i18n.changeLanguage.bind(i18n);
+// so synchronous/non-React callers (e.g. error/gate message helpers) don't fall back to defaultValue,
+// while guarding rapid back-to-back toggles with a monotonic sequence so an older switch never overwrites a newer one.
+let changeLanguageSeq = 0;
+if (rawChangeLanguage) {
   i18n.changeLanguage = async (lng, callback) => {
+    const seq = ++changeLanguageSeq;
     if (lng && !IS_DEMO_BUILD) {
-      await loadDeferredNamespaces(normalizeSupportedLanguage(lng)).catch(() => {});
+      await loadDeferredNamespaces(normalizeSupportedLanguage(lng)).catch(() => undefined);
     }
-    return originalChangeLanguage(lng, callback);
+    if (seq !== changeLanguageSeq) {
+      const currentT = i18n.getFixedT(i18n.language);
+      callback?.(null, currentT);
+      return currentT;
+    }
+    return rawChangeLanguage(lng, callback);
   };
 }
 

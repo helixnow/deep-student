@@ -51,28 +51,7 @@ const AcademicSearchBlock: React.FC<BlockComponentProps> = React.memo(({ block, 
   // 将后端 SourceInfo 转换为前端 RetrievalSource
   // 🔧 P0 修复：基础 type 保持 'web_search'（引用/来源面板的联合类型约束），
   // 但通过 metadata._sourceKind 标记学术来源，SourceCard 据此显示学术图标与标签
-  const sources = useMemo(() => {
-    return convertBackendSources(data?.sources, 'web_search', block.id).map((source) => ({
-      ...source,
-      metadata: { ...source.metadata, _sourceKind: 'academic' },
-    }));
-  }, [data?.sources, block.id]);
-
   const searchSource = data?.source;
-  const totalResults = data?.total_results ?? sources.length;
-
-  // 状态判断
-  const isPending = block.status === 'pending';
-  const isRunning = block.status === 'running' || isStreaming;
-  const isActive = isPending || isRunning;
-  const isError = block.status === 'error';
-  const isSuccess = block.status === 'success';
-  const [isExpanded, setIsExpanded] = useState(true);
-
-  const durationMs =
-    block.startedAt && block.endedAt ? block.endedAt - block.startedAt : undefined;
-
-  // 搜索来源标签
   const sourceLabel = useMemo(() => {
     if (!searchSource) return null;
     switch (searchSource) {
@@ -86,6 +65,52 @@ const AcademicSearchBlock: React.FC<BlockComponentProps> = React.memo(({ block, 
         return searchSource;
     }
   }, [searchSource]);
+
+  const sources = useMemo(() => {
+    const papers = Array.isArray(data?.papers) ? data.papers : [];
+    const converted = convertBackendSources(data?.sources, 'web_search', block.id);
+    if (converted.length > 0) {
+      return converted.map((source, idx) => {
+        const paper = papers[idx];
+        return {
+          ...source,
+          metadata: {
+            ...source.metadata,
+            _sourceKind: 'academic',
+            ...(sourceLabel ? { academicSource: sourceLabel } : {}),
+            ...(paper?.year !== undefined ? { year: paper.year } : {}),
+            ...(paper?.citationCount !== undefined ? { citationCount: paper.citationCount } : {}),
+            ...(paper?.venue ? { venue: paper.venue } : {}),
+          },
+        };
+      });
+    }
+    return papers.map((paper, idx) => ({
+      id: `${block.id}-paper-${idx}`,
+      type: 'web_search' as const,
+      title: typeof paper.title === 'string' ? paper.title : '',
+      snippet: typeof paper.abstract === 'string' ? paper.abstract : '',
+      url: typeof paper.url === 'string' ? paper.url : (typeof paper.doi === 'string' ? `https://doi.org/${paper.doi}` : undefined),
+      metadata: {
+        ...paper,
+        _sourceKind: 'academic',
+        ...(sourceLabel ? { academicSource: sourceLabel } : {}),
+      },
+    }));
+  }, [data?.papers, data?.sources, block.id, sourceLabel]);
+
+  const totalResults = data?.total_results ?? sources.length;
+
+  // 状态判断
+  const isPending = block.status === 'pending';
+  const isRunning = block.status === 'running' || isStreaming;
+  const isActive = isPending || isRunning;
+  const isError = block.status === 'error';
+  const isSuccess = block.status === 'success';
+  const [isExpanded, setIsExpanded] = useState(true);
+
+  const durationMs =
+    block.startedAt && block.endedAt ? block.endedAt - block.startedAt : undefined;
 
   // 统计信息
   const statsText = useMemo(() => {

@@ -495,18 +495,27 @@ export default function BatchPracticeWorkspace({
   useEffect(() => {
     setOverrideOpen(false);
   }, [current?.id, attempt?.id]);
+  const hasSubmittedAttempt = Boolean(attempt);
+  const lastLoadedImageQuestionIdRef = useRef<string | null>(null);
   useEffect(() => {
     let cancelled = false;
+    const currentId = current?.id ?? null;
+    if (lastLoadedImageQuestionIdRef.current !== currentId) {
+      lastLoadedImageQuestionIdRef.current = currentId;
+      setImages({});
+    }
     if (!current) return;
-    void loadQuestionImageUrls(
-      (current.images ?? []).filter((image) => image.role !== 'source'),
-    ).then((next) => {
+    const targetImages = (current.images ?? []).filter(
+      (image) => image.role !== 'source' && (hasSubmittedAttempt || image.role !== 'answer'),
+    );
+    if (targetImages.length === 0) return;
+    void loadQuestionImageUrls(targetImages).then((next) => {
       if (!cancelled) setImages(next);
     });
     return () => {
       cancelled = true;
     };
-  }, [current?.id]);
+  }, [current?.id, current?.images, hasSubmittedAttempt]);
   const answers = attempt?.answers ?? draft?.answers ?? {};
   const marked = attempt?.marked_ids ?? draft?.marked_ids ?? [];
   const answeredCount = questions.filter((q) => hasAnswer(answers[q.id])).length;
@@ -1389,7 +1398,7 @@ export default function BatchPracticeWorkspace({
               <MarkdownRenderer content={question.content} />
             </div>
             {(current.images ?? [])
-              .filter((image) => image.role !== 'source')
+              .filter((image) => image.role !== 'source' && image.role !== 'answer')
               .map((image) =>
                 images[image.id] && images[image.id] !== 'error' ? (
                   <img
@@ -1577,6 +1586,26 @@ export default function BatchPracticeWorkspace({
                         content={formatAnswerMathMarkdown(paperAnswer(current)) || t('batch.noReference')}
                       />
                     </div>
+                    {(current.images ?? []).some((image) => image.role === 'answer') && (
+                      <div className="mt-2.5 space-y-2" data-testid="practice-answer-images">
+                        {(current.images ?? [])
+                          .filter((image) => image.role === 'answer')
+                          .map((image) =>
+                            images[image.id] && images[image.id] !== 'error' ? (
+                              <img
+                                key={image.id}
+                                src={images[image.id]}
+                                alt={image.name}
+                                className="max-h-[480px] max-w-full rounded-lg border border-border/40 object-contain"
+                              />
+                            ) : images[image.id] === 'error' ? (
+                              <p key={image.id} className="text-sm text-destructive">
+                                {t('batch.imageMissing')}
+                              </p>
+                            ) : null,
+                          )}
+                      </div>
+                    )}
                   </div>
                 </div>
                 <QuestionExplanation

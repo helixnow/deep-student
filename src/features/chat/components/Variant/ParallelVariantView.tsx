@@ -47,6 +47,8 @@ import type { ChatStore } from '../../core/types/store';
 import type { Variant } from '../../core/types/message';
 import type { Block } from '../../core/types/block';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
+import { resolveDistinctModelDisplayLabel } from '@/utils/modelDisplayLabel';
+import { getCachedModels } from '../../hooks/useAvailableModels';
 
 // ============================================================================
 // Props 定义
@@ -127,6 +129,24 @@ function defaultGetModelDisplayName(modelId: string): string {
   
   // 返回原始模型名称，保持其可读性
   return modelName;
+}
+
+function resolveVariantModelDisplayName(
+  variant: Variant,
+  fallbackFormatter: (modelId: string) => string,
+): string {
+  const cached = getCachedModels();
+  if (cached && cached.length > 0) {
+    const execConfigId = (variant.meta?.executionSnapshot as { configId?: string } | undefined)?.configId;
+    const matched =
+      (execConfigId ? cached.find((m) => m.id === execConfigId) : undefined) ??
+      cached.find((m) => m.id === variant.modelId);
+    if (matched) {
+      const distinct = resolveDistinctModelDisplayLabel(matched, cached);
+      if (distinct) return distinct;
+    }
+  }
+  return fallbackFormatter(variant.modelId);
 }
 
 /**
@@ -1025,7 +1045,7 @@ export const ParallelVariantView: React.FC<ParallelVariantViewProps> = ({
               messageId={messageId}
               variant={variant}
               blockIds={variant.blockIds}
-              modelName={getModelDisplayName(variant.modelId)}
+              modelName={resolveVariantModelDisplayName(variant, getModelDisplayName)}
               modelId={variant.modelId}
               modelIcon={getModelIcon?.(variant.modelId)}
               isActive={isActive}

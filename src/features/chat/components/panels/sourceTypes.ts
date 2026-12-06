@@ -131,6 +131,13 @@ export interface UnifiedSourceItem {
    * 存在时作为 typeIndex 的权威来源；仅作展示/解析用途，可缺失。
    */
   citationTag?: string;
+  /** 学术论文附加元信息（来源库 / 发表年份 / 被引次数 / 会议期刊） */
+  academicMeta?: {
+    sourceLabel?: string;
+    year?: number;
+    citationCount?: number;
+    venue?: string;
+  };
   /** 多模态扩展信息（可选） */
   multimodal?: {
     /** 来源类型 */

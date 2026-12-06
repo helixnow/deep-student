@@ -341,4 +341,44 @@ describe('MemoryToolExecutor curation tools', () => {
       expect(blocked.output).toMatchObject({ event: 'FILTERED', is_new: false });
     }
   });
+
+  it('memory_rule_upsert clears pre-exam expiry on negated promotion and preserves explicit future cutoff dates', async () => {
+    const { executor, service } = await setup();
+    service.getSpaceExamDate = () => '2026-06-15';
+
+    const tempRule = await call(executor, 'memory_rule_upsert', {
+      instruction: '考前优先按真题模板作答',
+      scope: 'space:math',
+    });
+    expect(tempRule.result.success).toBe(true);
+    const createdRule = tempRule.output.rule as { id: string; expiresAt?: string | null };
+    expect(createdRule.expiresAt).toBe('2026-06-15T23:59:59.999Z');
+
+    // Promoting to permanent with "不再仅限考前" must NOT re-trigger PRE_EXAM_TEMP_RE
+    const promoted = await call(executor, 'memory_rule_upsert', {
+      id: createdRule.id,
+      instruction: '改为长期有效，不再仅限考前，一直按真题模板作答',
+      scope: 'space:math',
+    });
+    expect(promoted.result.success).toBe(true);
+    expect((promoted.output.rule as { expiresAt?: string | null }).expiresAt).toBeNull();
+
+    // Explicit cutoff date with negated temporary phrase keeps its date cutoff
+    const explicitCutoff = await call(executor, 'memory_rule_upsert', {
+      instruction: '到 2026-06-01 之前，不再临时跳过步骤，一直展示推导',
+      scope: 'space:math',
+    });
+    expect(explicitCutoff.result.success).toBe(true);
+    expect((explicitCutoff.output.rule as { expiresAt?: string | null }).expiresAt).toBe('2026-06-01T23:59:59.999Z');
+
+    // Cancelling an explicit deadline clears expiry cleanly
+    const explicitId = (explicitCutoff.output.rule as { id: string }).id;
+    const cleared = await call(executor, 'memory_rule_upsert', {
+      id: explicitId,
+      instruction: '取消 2026-06-01 截止日期，改为永久规则',
+      scope: 'space:math',
+    });
+    expect(cleared.result.success).toBe(true);
+    expect((cleared.output.rule as { expiresAt?: string | null }).expiresAt).toBeNull();
+  });
 });

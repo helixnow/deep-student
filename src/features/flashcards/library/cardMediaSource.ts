@@ -22,10 +22,15 @@ export type CardMediaSource = MediaRefTarget;
  */
 const FLEXIBLE_MEDIA_REF_PATTERN_SOURCE =
   '\\[(?:媒体|media)\\s*@\\s*([^\\s:\\]]+?)\\s*:\\s*(\\d{1,3}(?::\\d{1,3}){1,2})\\]';
-const FLEXIBLE_MEDIA_REF_RE = new RegExp(FLEXIBLE_MEDIA_REF_PATTERN_SOURCE, 'gi');
-const HAS_MEDIA_REF_HINT_RE = /\[(?:媒体|media)\s*@/i;
+const BARE_MEDIA_REF_PATTERN_SOURCE =
+  '(?:文献\\s+)?(?:媒体|media)\\s*@\\s*((?:file|att|res|tb)_[A-Za-z0-9_-]+)\\s*:\\s*(\\d{1,3}(?::\\d{1,3}){1,2})';
+const FLEXIBLE_MEDIA_REF_RE = new RegExp(
+  `${FLEXIBLE_MEDIA_REF_PATTERN_SOURCE}|${BARE_MEDIA_REF_PATTERN_SOURCE}`,
+  'gi',
+);
+const HAS_MEDIA_REF_HINT_RE = /(?:\[(?:媒体|media)\s*@|(?:媒体|media)\s*@\s*(?:file|att|res|tb)_)/i;
 
-/** 依次扫描文本，返回第一个合法的媒体出处（兼容空格与中英文前缀） */
+/** 依次扫描文本，返回第一个合法的媒体出处（兼容空格、中英文前缀与裸 ID） */
 export function findCardMediaSource(texts: Array<string | null | undefined>): CardMediaSource | null {
   const canonical = findFirstMediaRef(texts);
   if (canonical) return canonical;
@@ -34,8 +39,8 @@ export function findCardMediaSource(texts: Array<string | null | undefined>): Ca
     FLEXIBLE_MEDIA_REF_RE.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = FLEXIBLE_MEDIA_REF_RE.exec(text)) !== null) {
-      const resourceId = (match[1] ?? '').trim();
-      const seconds = parseMediaRefTimestamp(match[2] ?? '');
+      const resourceId = (match[1] ?? match[3] ?? '').trim();
+      const seconds = parseMediaRefTimestamp(match[2] ?? match[4] ?? '');
       if (resourceId && seconds !== null) {
         return { resourceId, seconds, label: formatMediaRefTimestamp(seconds) };
       }
@@ -46,11 +51,11 @@ export function findCardMediaSource(texts: Array<string | null | undefined>): Ca
 
 /** 行首的「出处：」标签连同锚点一起去掉；$1 保留行首分隔符 */
 const LABELED_MEDIA_REF_RE = new RegExp(
-  `(^|\\n|>)[ \\t]*(?:(?:出处|来源|依据|source)[ \\t]*[:：]?[ \\t]*)?(?:${MEDIA_REF_PATTERN_SOURCE}|${FLEXIBLE_MEDIA_REF_PATTERN_SOURCE})`,
+  `(^|\\n|>)[ \\t]*(?:(?:出处|来源|依据|文献|source)[ \\t]*[:：]?[ \\t]*)?(?:${MEDIA_REF_PATTERN_SOURCE}|${FLEXIBLE_MEDIA_REF_PATTERN_SOURCE}|${BARE_MEDIA_REF_PATTERN_SOURCE})`,
   'gi',
 );
 const ANY_MEDIA_REF_RE = new RegExp(
-  `${MEDIA_REF_PATTERN_SOURCE}|${FLEXIBLE_MEDIA_REF_PATTERN_SOURCE}`,
+  `${MEDIA_REF_PATTERN_SOURCE}|${FLEXIBLE_MEDIA_REF_PATTERN_SOURCE}|${BARE_MEDIA_REF_PATTERN_SOURCE}`,
   'gi',
 );
 

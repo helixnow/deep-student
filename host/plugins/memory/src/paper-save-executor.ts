@@ -20,7 +20,9 @@ import { runResearchTool, toolErrorText, type ResearchToolLog } from './research
 import { withLocalizedMessage } from './tool-errors.ts';
 
 const MAX_BATCH_SIZE = 5;
-const PDF_DOWNLOAD_TIMEOUT_MS = 60_000;
+const PDF_CONNECT_TIMEOUT_MS = 60_000;
+const PDF_READ_IDLE_TIMEOUT_MS = 45_000;
+const PDF_DOWNLOAD_MAX_TOTAL_MS = 300_000;
 const MAX_PDF_SIZE = 50 * 1024 * 1024;
 export const UNPAYWALL_API_URL = 'https://api.unpaywall.org/v2';
 const UNPAYWALL_TIMEOUT_MS = 15_000;
@@ -468,20 +470,42 @@ export class PaperSaveExecutor implements ToolExecutor {
   }
 
   /**
-   * GET with reqwest's redirect policy and one 60 s deadline over the whole chain. Redirects are followed here
-   * and every hop is checked before it is requested; `allowLoopback: false` also refuses names resolving to loopback.
+   * GET with redirect policy: connect/header budget covers redirect hops, while body streaming
+   * uses per-chunk idle timeout + overall ceiling so slow-but-active PDF downloads are not aborted at 60 s.
    */
   private async fetchPublicPdf(http: Pick<HttpService, 'fetch'>, url: string,
-    signal: AbortSignal | null): Promise<Response> {
-    const deadline = Date.now() + PDF_DOWNLOAD_TIMEOUT_MS;
+    signal: AbortSignal | null, streamAbort: AbortController): Promise<Response> {
+    const connectDeadline = Date.now() + PDF_CONNECT_TIMEOUT_MS;
     let current = url;
     for (let hop = 0; ; hop += 1) {
-      const timeoutMs = hop === 0 ? PDF_DOWNLOAD_TIMEOUT_MS : Math.max(1, deadline - Date.now());
-      // RUST-FIX(RF-W03-paper-save-public-destination): private, link-local, metadata and local targets are refused on every redirect hop.
-      const response = await http.fetch(current, {
-        headers: { 'user-agent': UA }, destination: 'public', allowLoopback: false, redirect: 'manual', timeoutMs,
-        ...(signal === null ? {} : { signal }),
-      });
+      if (signal?.aborted === true) throw new DownloadCancelled();
+      const remaining = hop === 0 ? PDF_CONNECT_TIMEOUT_MS : connectDeadline - Date.now();
+      if (remaining <= 0) {
+        streamAbort.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      }
+      let headerTimedOut = false;
+      const headerTimer = setTimeout(() => {
+        headerTimedOut = true;
+        streamAbort.abort(new DOMException(`The operation was aborted due to timeout (${remaining}ms)`, 'TimeoutError'));
+      }, remaining);
+      headerTimer.unref?.();
+      const fetchSignal = signal === null
+        ? streamAbort.signal
+        : AbortSignal.any([signal, streamAbort.signal]);
+      let response: Response;
+      try {
+        // RUST-FIX(RF-W03-paper-save-public-destination): private, link-local, metadata and local targets are refused on every redirect hop.
+        response = await http.fetch(current, {
+          headers: { 'user-agent': UA }, destination: 'public', allowLoopback: false, redirect: 'manual', timeoutMs: null,
+          signal: fetchSignal,
+        });
+      } catch (error) {
+        if (headerTimedOut) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+        throw error;
+      } finally {
+        clearTimeout(headerTimer);
+      }
       if (!REDIRECT_STATUSES.has(response.status)) return response;
       const location = response.headers.get('location');
       if (location === null) return response;
@@ -503,20 +527,27 @@ export class PaperSaveExecutor implements ToolExecutor {
     const signal = ctx.cancellation_token;
     const http = this.deps.publicHttp();
     if (http === null) throw new Error('http service is not available');
+    const streamAbort = new AbortController();
     let response: Response;
     try {
-      response = await this.raceCancel(this.fetchPublicPdf(http, url, signal), signal);
+      response = await this.raceCancel(this.fetchPublicPdf(http, url, signal, streamAbort), signal);
     } catch (error) {
       if (error instanceof DownloadCancelled || signal?.aborted === true) throw new DownloadCancelled();
       throw new Error(`PDF download failed: ${toolErrorText(error)}`);
     }
-    if (!response.ok) throw new Error(`PDF download returned HTTP ${response.status} from ${url}`);
+    if (!response.ok) {
+      streamAbort.abort();
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`PDF download returned HTTP ${response.status} from ${url}`);
+    }
 
     const lengthHeader = response.headers.get('content-length');
     const totalSize = lengthHeader !== null && /^[0-9]+$/.test(lengthHeader) ? Number(lengthHeader) : null;
     const item = progress[index]!;
     if (totalSize !== null) {
       if (totalSize > MAX_PDF_SIZE) {
+        streamAbort.abort();
+        await response.body?.cancel().catch(() => undefined);
         throw new Error(`PDF too large: ${Math.floor(totalSize / MB)} MB (limit: ${MAX_PDF_SIZE / MB} MB)`);
       }
       item.totalBytes = totalSize;
@@ -527,17 +558,40 @@ export class PaperSaveExecutor implements ToolExecutor {
     let downloaded = 0;
     let lastEmitAt = 0;
     const reader = response.body?.getReader() ?? null;
+    const totalDeadline = Date.now() + PDF_DOWNLOAD_MAX_TOTAL_MS;
     while (reader !== null) {
+      const remainingTotal = totalDeadline - Date.now();
+      if (remainingTotal <= 0) {
+        streamAbort.abort(new DOMException('PDF download exceeded total timeout', 'TimeoutError'));
+        await reader.cancel().catch(() => undefined);
+        throw new Error('PDF read failed: The operation was aborted due to timeout');
+      }
+      const readBudget = Math.min(PDF_READ_IDLE_TIMEOUT_MS, remainingTotal);
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
       let chunk: ReadableStreamReadResult<Uint8Array>;
-      try { chunk = await this.raceCancel(reader.read(), signal); }
+      try {
+        const idleTimeout = new Promise<never>((_resolve, reject) => {
+          idleTimer = setTimeout(() => {
+            streamAbort.abort(new DOMException('PDF stream idle timeout', 'TimeoutError'));
+            reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+          }, readBudget);
+          idleTimer.unref?.();
+        });
+        chunk = await this.raceCancel(Promise.race([reader.read(), idleTimeout]), signal);
+      }
       catch (error) {
+        streamAbort.abort();
+        await reader.cancel().catch(() => undefined);
         if (error instanceof DownloadCancelled || signal?.aborted === true) throw new DownloadCancelled();
         throw new Error(`PDF read failed: ${toolErrorText(error)}`);
+      } finally {
+        if (idleTimer !== null) clearTimeout(idleTimer);
       }
       if (chunk.done) break;
       downloaded += chunk.value.length;
       if (buffered + chunk.value.length > MAX_PDF_SIZE) {
-        await reader.cancel();
+        streamAbort.abort();
+        await reader.cancel().catch(() => undefined);
         throw new Error(`PDF too large: >${MAX_PDF_SIZE / MB} MB (limit: ${MAX_PDF_SIZE / MB} MB)`);
       }
       chunks.push(chunk.value);

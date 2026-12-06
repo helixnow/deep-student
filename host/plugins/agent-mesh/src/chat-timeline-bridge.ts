@@ -135,7 +135,7 @@ export function formatDiffMarkdownFooter(diff: MeshDiffReport): string {
     .map((f) => '`' + f.path + '`')
     .join('、');
   const suffix = diff.files.length > 5 ? ' 等' : '';
-  return `\n\n---\n*📁 修改 ${diff.files.length} 个文件（+${diff.totalAdditions} / -${diff.totalDeletions}）：${fileNames}${suffix}*`;
+  return `\n\n---\n*修改 ${diff.files.length} 个文件（+${diff.totalAdditions} / -${diff.totalDeletions}）：${fileNames}${suffix}*`;
 }
 
 function createBridgeEventSink(

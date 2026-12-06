@@ -537,7 +537,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
           onClick={handleToggleExpand}
           className={cn(
             coarseHitClassFor32,
-            'h-8 [@media(pointer:coarse)]:!min-h-0 min-w-0 flex-1 !justify-start gap-1.5 border-transparent px-1 text-left font-medium text-foreground hover:bg-[var(--interactive-hover)]',
+            'h-8 [@media(pointer:coarse)]:!min-h-0 max-w-full shrink-0 @[520px]/kernel:min-w-0 @[520px]/kernel:flex-1 !justify-start gap-1.5 border-transparent px-1 text-left font-medium text-foreground hover:bg-[var(--interactive-hover)]',
           )}
         >
           {expanded ? (
@@ -573,7 +573,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
           </span>
         )}
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex max-w-full flex-wrap items-center gap-1">
           {bindingViewOptions.length > 1 && (
             <AppSelect
               value={selectedBindingValue}

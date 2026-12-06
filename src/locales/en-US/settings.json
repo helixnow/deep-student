@@ -1313,6 +1313,7 @@
     "upload_formats": "Supports JPG, PNG, WebP, max 50MB",
     "test_results": "Test Results Comparison",
     "free": "Free",
+    "system_engine_name": "System OCR",
     "chars": "characters",
     "coord_regions": "coordinate regions",
     "view_regions": "View",

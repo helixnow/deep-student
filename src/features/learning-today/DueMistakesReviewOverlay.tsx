@@ -199,16 +199,23 @@ export const DueMistakesReviewOverlay: React.FC = () => {
             ) : null}
           </>
         ) : (
-          <div className="flex flex-shrink-0 items-baseline gap-2 border-b border-border/50 px-4 py-2.5">
+          <div className="flex flex-shrink-0 items-center gap-2 border-b border-border/50 px-4 py-2.5">
             <h2 className="text-sm font-semibold text-foreground">{title}</h2>
             <span className="truncate text-xs text-muted-foreground">
               {baseSubtitle}
             </span>
-            {phase.kind === 'ready' && phase.missing > 0 && (
-              <span className="ml-auto flex-shrink-0 text-xs text-muted-foreground">
-                {t('review:dueAll.skipped', { count: phase.missing, defaultValue: '已跳过 {{count}} 道已删除的题' })}
-              </span>
-            )}
+            <div className="ml-auto flex flex-shrink-0 items-center gap-2">
+              {phase.kind === 'ready' && phase.missing > 0 && (
+                <span className="text-xs text-muted-foreground">
+                  {t('review:dueAll.skipped', { count: phase.missing, defaultValue: '已跳过 {{count}} 道已删除的题' })}
+                </span>
+              )}
+              {phase.kind === 'ready' && (
+                <DsButton variant="ghost" size="sm" onClick={openAllMistakes} className="h-7 px-2 text-xs">
+                  {t('review:dueAll.openMistakeBook', { defaultValue: '查看全部错题' })}
+                </DsButton>
+              )}
+            </div>
           </div>
         )}
         {phase.kind === 'ready' ? (

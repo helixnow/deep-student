@@ -135,7 +135,7 @@ export const SourceImagesBubble: React.FC<{
   );
 };
 
-/** 题目图片区：区分确认图片（裁剪/上传）与自动关联来源截图 */
+/** 题目图片区：区分确认图片（裁剪/上传）与自动关联来源截图（不含答案图，防止答题前剧透） */
 export const QuestionImagesSection: React.FC<{
   images: QuestionImage[];
   imageUrls: Record<string, string>;
@@ -152,9 +152,10 @@ export const QuestionImagesSection: React.FC<{
   singleGridClassName = 'grid-cols-1',
 }) => {
   if (images.length === 0) return null;
-  // 新数据用 role 区分题干/材料/选项图与来源截图；旧数据回退 crop_ 命名
-  const confirmedImages = images.filter(img => !isSourceQuestionImage(img));
+  // 新数据用 role 区分题干/材料/选项图与来源截图；答案图仅在答案区渲染，避免未提交前剧透
+  const confirmedImages = images.filter(img => !isSourceQuestionImage(img) && img.role !== 'answer');
   const sourceImages = images.filter(img => isSourceQuestionImage(img));
+  if (confirmedImages.length === 0 && sourceImages.length === 0) return null;
   return (
     <>
       {confirmedImages.length > 0 && (
@@ -179,6 +180,39 @@ export const QuestionImagesSection: React.FC<{
         <SourceImagesBubble images={sourceImages} imageUrls={imageUrls} />
       )}
     </>
+  );
+};
+
+/** 答案/解析配图区：仅在浏览模式或提交/揭示答案后渲染 */
+export const QuestionAnswerImagesBlock: React.FC<{
+  images: QuestionImage[];
+  imageUrls: Record<string, string>;
+  collapsedClassName?: string;
+  placeholderClassName?: string;
+  iconSize?: number;
+}> = ({
+  images,
+  imageUrls,
+  collapsedClassName = 'max-h-64',
+  placeholderClassName = 'h-24',
+  iconSize = 18,
+}) => {
+  const answerImages = images.filter((img) => img.role === 'answer');
+  if (answerImages.length === 0) return null;
+  return (
+    <div className="mt-2 grid grid-cols-1 gap-2" data-testid="qbank-answer-images">
+      {answerImages.map((img) => (
+        <div key={img.id} className="rounded-lg overflow-hidden border border-border/40 bg-muted/20">
+          <QuestionImageSlot
+            url={imageUrls[img.id]}
+            alt={img.name}
+            collapsedClassName={collapsedClassName}
+            placeholderClassName={placeholderClassName}
+            iconSize={iconSize}
+          />
+        </div>
+      ))}
+    </div>
   );
 };
 

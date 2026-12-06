@@ -125,7 +125,8 @@ async function fetchAvailableModelInfos(): Promise<ModelInfo[]> {
     const vendorId = config.vendorId ?? config.vendor_id;
     const vendorName = config.vendorName ?? config.vendor_name;
     const vendorScope = (vendorId ?? vendorName ?? config.baseUrl ?? '').trim().toLowerCase();
-    const vendorModelKey = `${vendorScope}\u0000${model.toLowerCase()}`;
+    const reasoningEffortKey = (config.reasoningEffort ?? config.reasoning_effort ?? '').trim().toLowerCase();
+    const vendorModelKey = `${vendorScope}\u0000${model.toLowerCase()}\u0000${name.toLowerCase()}\u0000${reasoningEffortKey}`;
     if (seenIds.has(id) || seenVendorModels.has(vendorModelKey)) continue;
     seenIds.add(id);
     seenVendorModels.add(vendorModelKey);

@@ -47,10 +47,14 @@ const ThinkingBlock: React.FC<BlockComponentProps> = React.memo(({ block, isStre
 
   const autoCollapseEnabled = readAutoCollapseSetting();
   const isNarrowViewport = isNarrowThinkingViewport();
+  const isBlockStreaming =
+    Boolean(isStreaming) &&
+    block.status !== 'success' &&
+    block.status !== 'error';
 
   const [isExpanded, setIsExpanded] = useState(() => {
     if (isNarrowThinkingViewport()) return false;
-    if (isStreaming) return true;
+    if (isBlockStreaming) return true;
     return !readAutoCollapseSetting();
   });
   const isManuallyControlled = useRef(false);
@@ -60,12 +64,12 @@ const ThinkingBlock: React.FC<BlockComponentProps> = React.memo(({ block, isStre
 
     if (isNarrowViewport) {
       setIsExpanded(false);
-    } else if (isStreaming) {
+    } else if (isBlockStreaming) {
       setIsExpanded(true);
     } else if (autoCollapseEnabled) {
       setIsExpanded(false);
     }
-  }, [isStreaming, autoCollapseEnabled, isNarrowViewport]);
+  }, [isBlockStreaming, autoCollapseEnabled, isNarrowViewport]);
 
   const toggleExpanded = useCallback(() => {
     isManuallyControlled.current = true;

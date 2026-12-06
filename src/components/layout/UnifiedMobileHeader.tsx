@@ -350,32 +350,27 @@ export const UnifiedMobileHeader: React.FC<UnifiedMobileHeaderProps> = ({
         )}
       </nav>
 
-      {/* 中间：标题区域（绝对居中以消除左右不对称动作槽位导致的 22-40px 偏心，同时保留交互面包屑点击） */}
-      <div
-        className="pointer-events-none absolute inset-x-14 bottom-0 z-10 flex items-center justify-center overflow-hidden"
-        style={{ top: isPhoneLandscape ? '0px' : 'var(--mobile-safe-area-top, 0px)' }}
-      >
-        <div className="pointer-events-auto flex max-w-full min-w-0 flex-col items-center justify-center overflow-hidden">
-          {config.titleNode ? (
-            config.titleNode
-          ) : (config.title || fallbackTitle) ? (
-            <h1 className="max-w-full truncate text-md font-semibold text-[color:var(--shell-navigation-foreground)]">
-              {config.title || fallbackTitle}
-            </h1>
-          ) : null}
-          {config.subtitle && (
-            <p className="max-w-full truncate text-caption text-[color:var(--shell-navigation-muted)]">
-              {config.subtitle}
-            </p>
-          )}
-        </div>
+      {/* 中间：文档流弹性居中标题，避免长标题在双右侧操作按钮下与搜索/新建图标重叠 */}
+      <div className="relative z-10 flex min-w-0 flex-1 flex-col items-center justify-center overflow-hidden px-1">
+        {config.titleNode ? (
+          config.titleNode
+        ) : (config.title || fallbackTitle) ? (
+          <h1 className="max-w-full truncate text-md font-semibold text-[color:var(--shell-navigation-foreground)]">
+            {config.title || fallbackTitle}
+          </h1>
+        ) : null}
+        {config.subtitle && (
+          <p className="max-w-full truncate text-caption text-[color:var(--shell-navigation-muted)]">
+            {config.subtitle}
+          </p>
+        )}
       </div>
 
       {/* 右侧：操作按钮。
           约定：<= 2 个动作（每个 >= 44px 触控目标）。头部无溢出收纳机制，
           超过 2 个会挤压中间标题区并在 320-375px 窄屏溢出；
           更多动作请收进页面内的「更多」菜单，而不是继续往这里塞。 */}
-      <div className="relative z-10 ml-auto flex min-w-[var(--touch-target-size)] shrink-0 items-center justify-end gap-1" data-no-drag>
+      <div className="relative z-10 flex min-w-[var(--touch-target-size)] shrink-0 items-center justify-end gap-1" data-no-drag>
         <MobileSyncConflictBadge count={unresolvedConflictCount} />
         {config.rightActions}
       </div>

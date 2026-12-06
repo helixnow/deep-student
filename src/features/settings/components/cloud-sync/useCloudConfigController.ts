@@ -153,6 +153,7 @@ export function useCloudConfigController({
     ]);
     if (prevFormKeyRef.current === null || prevFormKeyRef.current === currentFormKey) {
       prevFormKeyRef.current = currentFormKey;
+      hydratingFormRef.current = false;
       return;
     }
     prevFormKeyRef.current = currentFormKey;
@@ -444,7 +445,7 @@ export function useCloudConfigController({
       localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(published.config));
       localStorage.setItem(cloudApi.CLOUD_STORAGE_SSOT_MIGRATED_STORAGE_KEY, '1');
       showGlobalNotification('success', t('cloudStorage:messages.configSaved'));
-      window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed'));
+      window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed', { detail: { source: 'cloud-storage-section' } }));
       onConfigChanged?.();
 
       try {
@@ -888,7 +889,7 @@ export function useCloudConfigController({
       clearFailed ? 'error' : 'info',
       t(clearFailed ? 'cloudStorage:messages.configClearPartial' : 'cloudStorage:messages.configCleared'),
     );
-    window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed'));
+    window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed', { detail: { source: 'cloud-storage-section' } }));
     onConfigChanged?.();
   }, [t, onConfigChanged, setOpProgress]);
 
@@ -900,7 +901,7 @@ export function useCloudConfigController({
       setShowEncryptionPwd(false);
       setSecureStoreIssue(null);
       showGlobalNotification('info', t('cloudStorage:encryption.disabledNotice'));
-      window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed'));
+      window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed', { detail: { source: 'cloud-storage-section' } }));
       onConfigChanged?.();
     } catch (e: unknown) {
       console.error('Failed to disable end-to-end encryption:', e);

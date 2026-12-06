@@ -523,6 +523,11 @@ export class MeshOrchestrator implements AgentMeshService {
       });
     }
 
+    const nextMeta: Record<string, unknown> = {
+      ...(reusable?.meta ?? {}),
+      ...(rawInput.timelineMode ? { timelineMode: rawInput.timelineMode } : {}),
+    };
+
     const record = this.storage.upsertThread({
       threadId,
       chatSessionId,
@@ -532,6 +537,7 @@ export class MeshOrchestrator implements AgentMeshService {
       externalSessionId: resumeSessionId,
       status: reusable && this.isActorBusy(threadId) ? reusable.status : 'running',
       humanControlled: reusable?.humanControlled ?? false,
+      meta: nextMeta,
     });
 
     const actor = this.getOrCreateActor(record);
@@ -1005,6 +1011,21 @@ export class MeshOrchestrator implements AgentMeshService {
       throw new Error(`AGENT_MESH_CHECKPOINT_NOT_FOUND: ${input.checkpointId}`);
     }
     const sessionCheckpoints = this.storage.listCheckpointsBySession(checkpoint.chatSessionId);
+    let targetCheckpoint = checkpoint;
+    if (checkpoint.kind === 'after') {
+      const pairedBefore = sessionCheckpoints.find(
+        (c) =>
+          c.threadId === checkpoint.threadId &&
+          c.turnSeq === checkpoint.turnSeq &&
+          c.kind === 'before',
+      );
+      if (!pairedBefore) {
+        throw new Error(
+          `AGENT_MESH_CHECKPOINT_BEFORE_MISSING: No paired before-turn checkpoint exists for ${checkpoint.checkpointId}`,
+        );
+      }
+      targetCheckpoint = pairedBefore;
+    }
     const matchingAfter =
       checkpoint.kind === 'before'
         ? sessionCheckpoints.find(
@@ -1016,14 +1037,32 @@ export class MeshOrchestrator implements AgentMeshService {
         : checkpoint;
 
     const result = await this.checkpoints.revertToCheckpoint(
-      input.rootPath ?? checkpoint.rootPath,
-      checkpoint,
+      input.rootPath ?? targetCheckpoint.rootPath,
+      targetCheckpoint,
       {
         paths: input.paths,
         postTurnHashes: matchingAfter?.postTurnHashes ?? checkpoint.postTurnHashes,
         forceOverwriteUserEdits: input.forceOverwriteUserEdits,
       },
     );
+
+    const existingThread = this.storage.getThread(checkpoint.threadId);
+    const isFullUnconditionalRevert =
+      (!input.paths || input.paths.length === 0) &&
+      result.skippedUserModifiedPaths.length === 0 &&
+      Boolean(existingThread) &&
+      (!existingThread!.lastCheckpointId ||
+        existingThread!.lastCheckpointId === checkpoint.checkpointId ||
+        existingThread!.lastCheckpointId === matchingAfter?.checkpointId);
+    if (existingThread && isFullUnconditionalRevert) {
+      this.storage.updateThreadPatch(checkpoint.threadId, {
+        meta: {
+          ...(existingThread.meta ?? {}),
+          revertedAt: Date.now(),
+        },
+      });
+      this.emitThreadUpdated(checkpoint.threadId);
+    }
 
     this.emit({
       type: 'checkpoint_reverted',
@@ -1490,6 +1529,14 @@ export class MeshOrchestrator implements AgentMeshService {
     actor.pendingApproval = null;
     actor.mainTurnSettled = false;
     actor.lastTurnError = null;
+    actor.diffSummary = null;
+
+    const startMeta: Record<string, unknown> = { ...(this.storage.getThread(actor.threadId)?.meta ?? {}) };
+    if ('diffSummary' in startMeta || 'revertedAt' in startMeta) {
+      delete startMeta.diffSummary;
+      delete startMeta.revertedAt;
+      this.storage.updateThreadPatch(actor.threadId, { meta: startMeta });
+    }
 
     const abortController = new AbortController();
     actor.activeTurnAbort = abortController;
@@ -1702,9 +1749,18 @@ export class MeshOrchestrator implements AgentMeshService {
       actor.activeTurnReadOnly = false;
     }
 
+    const latestThreadMeta: Record<string, unknown> = {
+      ...(this.storage.getThread(actor.threadId)?.meta ?? {}),
+    };
+    if (actor.diffSummary) {
+      latestThreadMeta.diffSummary = actor.diffSummary;
+    } else {
+      delete latestThreadMeta.diffSummary;
+    }
     this.storage.updateThreadPatch(actor.threadId, {
       status: terminalStatus,
       ...(afterCheckpoint ? { lastCheckpointId: afterCheckpoint.checkpointId } : {}),
+      meta: latestThreadMeta,
     });
     this.emitThreadUpdated(actor.threadId);
 
@@ -2224,6 +2280,30 @@ export class MeshOrchestrator implements AgentMeshService {
 
   private toThreadSnapshot(record: MeshThreadRecord): MeshThreadSnapshot {
     const actor = this.actors.get(record.threadId);
+    const meta = record.meta ?? {};
+    const metaTimelineMode =
+      meta.timelineMode === 'native_chat' || meta.timelineMode === 'headless'
+        ? meta.timelineMode
+        : undefined;
+    const rawMetaDiff =
+      meta.diffSummary && typeof meta.diffSummary === 'object'
+        ? (meta.diffSummary as Record<string, unknown>)
+        : null;
+    const persistedDiffSummary =
+      rawMetaDiff &&
+      typeof rawMetaDiff.filesChanged === 'number' &&
+      typeof rawMetaDiff.additions === 'number' &&
+      typeof rawMetaDiff.deletions === 'number'
+        ? {
+            filesChanged: rawMetaDiff.filesChanged,
+            additions: rawMetaDiff.additions,
+            deletions: rawMetaDiff.deletions,
+          }
+        : null;
+    const persistedRevertedAt =
+      typeof meta.revertedAt === 'number' && Number.isFinite(meta.revertedAt)
+        ? meta.revertedAt
+        : undefined;
     return {
       ...record,
       assistantText: actor?.assistantText ?? '',
@@ -2233,7 +2313,9 @@ export class MeshOrchestrator implements AgentMeshService {
       activeBgTasks: actor ? [...actor.activeBgTasks] : [],
       pendingApproval: actor?.pendingApproval ? { ...actor.pendingApproval } : null,
       queuedCount: actor?.queue.length ?? 0,
-      diffSummary: actor?.diffSummary ? { ...actor.diffSummary } : null,
+      diffSummary: actor?.diffSummary ? { ...actor.diffSummary } : persistedDiffSummary,
+      ...(metaTimelineMode ? { timelineMode: metaTimelineMode } : {}),
+      ...(persistedRevertedAt !== undefined ? { revertedAt: persistedRevertedAt } : {}),
     };
   }
 

@@ -563,8 +563,8 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
     endSession,
   } = useReviewPlanStore();
 
-  // 本地状态
-  const [showAnswer, setShowAnswer] = useState(false);
+  // 本地状态：按「会话 + 索引 + 题号」绑定已翻面键，切题首帧同步隐藏答案（零闪烁、不提前拉答案图）
+  const [revealedItemKey, setRevealedItemKey] = useState<string | null>(null);
   const [elapsedTime, setElapsedTime] = useState(0);
   // 退出改行内二次确认（无模态框）：首次点击进入待确认态，超时自动回退
   const [exitArmed, setExitArmed] = useState(false);
@@ -588,24 +588,44 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [draftAnswer, setDraftAnswer] = useState('');
   const [questionImageUrls, setQuestionImageUrls] = useState<Record<string, string>>({});
+  const loadedQuestionIdRef = useRef<string | null>(null);
   const currentQuestion = currentItem?.question;
+  const currentItemKey = currentItem && currentQuestion
+    ? `${session.startTime ?? 0}:${session.currentIndex}:${currentQuestion.id}`
+    : null;
+  const showAnswer = Boolean(currentItemKey && revealedItemKey === currentItemKey);
+  const revealAnswer = useCallback(() => {
+    if (currentItemKey) setRevealedItemKey(currentItemKey);
+  }, [currentItemKey]);
   const visibleQuestionImages = useMemo(
-    () => (currentQuestion?.images ?? []).filter((image) => image.role !== 'source'),
+    () => (currentQuestion?.images ?? []).filter((image) => image.role !== 'source' && image.role !== 'answer'),
+    [currentQuestion?.images],
+  );
+  const visibleAnswerImages = useMemo(
+    () => (currentQuestion?.images ?? []).filter((image) => image.role === 'answer'),
     [currentQuestion?.images],
   );
   useEffect(() => {
     let cancelled = false;
-    if (visibleQuestionImages.length === 0) {
+    const questionId = currentQuestion?.id ?? null;
+    if (loadedQuestionIdRef.current !== questionId) {
+      loadedQuestionIdRef.current = questionId;
+      setQuestionImageUrls({});
+    }
+    const imagesToLoad = showAnswer
+      ? [...visibleQuestionImages, ...visibleAnswerImages]
+      : visibleQuestionImages;
+    if (imagesToLoad.length === 0) {
       setQuestionImageUrls({});
       return;
     }
-    void loadQuestionImageUrls(visibleQuestionImages).then((next) => {
+    void loadQuestionImageUrls(imagesToLoad).then((next) => {
       if (!cancelled) setQuestionImageUrls(next);
     });
     return () => {
       cancelled = true;
     };
-  }, [currentQuestion?.id, visibleQuestionImages]);
+  }, [currentQuestion?.id, showAnswer, visibleAnswerImages, visibleQuestionImages]);
   const choiceOptions = currentQuestion?.options && currentQuestion.options.length > 0 ? currentQuestion.options : null;
   const correctKeys = useMemo(
     () => (choiceOptions
@@ -646,9 +666,9 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
     return () => clearInterval(interval);
   }, [session.isActive, session.startTime, isSessionComplete, belongsToOtherExam]);
 
-  // 重置答案显示状态
+  // 重置作答草稿与已翻面键
   useEffect(() => {
-    setShowAnswer(false);
+    setRevealedItemKey(null);
     setSelectedKeys([]);
     setDraftAnswer('');
   }, [session.currentIndex, session.startTime]);
@@ -723,7 +743,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
     if (!showAnswer) {
       if (isSpace || e.key === 'Enter') {
         e.preventDefault();
-        setShowAnswer(true);
+        revealAnswer();
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         handleSkip();
@@ -748,7 +768,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
       e.preventDefault();
       void handleRate(suggestedQuality ?? REVIEW_RATING_QUALITY.good);
     }
-  }, [session.isActive, currentItem, showAnswer, handleRate, handleSkip, belongsToOtherExam, isActive, choiceOptions, toggleOption, suggestedQuality]);
+  }, [session.isActive, currentItem, showAnswer, revealAnswer, handleRate, handleSkip, belongsToOtherExam, isActive, choiceOptions, toggleOption, suggestedQuality]);
 
   useEventRegistry(
     session.isActive && currentItem && !belongsToOtherExam && isActive !== false
@@ -1082,14 +1102,41 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
             {showAnswer && (
               <div className="ui-rise-in">
                 {/* 答案（结构化题型优先渲染答案对照，否则回退 Markdown 文本） */}
-                {(structuredAnswer || question?.answer) && (
+                {(structuredAnswer || question?.answer || visibleAnswerImages.length > 0) && (
                   <div className="mb-4">
                     <h3 className="text-xs font-medium text-success mb-2">
                       {t('review:card.answer')}
                     </h3>
                     <div className="p-3.5 rounded-xl bg-success/5 border border-success/20 text-foreground">
-                      {structuredAnswer ?? (
-                        <MarkdownRenderer content={question?.answer || ''} />
+                      {(structuredAnswer || question?.answer) && (
+                        structuredAnswer ?? (
+                          <MarkdownRenderer content={question?.answer || ''} />
+                        )
+                      )}
+                      {visibleAnswerImages.length > 0 && (
+                        <div className="mt-2.5 space-y-2" data-testid="review-answer-images">
+                          {visibleAnswerImages.map((image) => {
+                            const url = questionImageUrls[image.id];
+                            if (url && url !== QUESTION_IMAGE_LOAD_ERROR) {
+                              return (
+                                <img
+                                  key={image.id}
+                                  src={url}
+                                  alt={image.name}
+                                  className="max-h-[420px] max-w-full rounded-lg border border-border/40 object-contain"
+                                />
+                              );
+                            }
+                            if (url === QUESTION_IMAGE_LOAD_ERROR) {
+                              return (
+                                <p key={image.id} className="text-xs text-destructive">
+                                  {t('review:card.imageMissing', { defaultValue: '图片加载失败' })}
+                                </p>
+                              );
+                            }
+                            return null;
+                          })}
+                        </div>
                       )}
                     </div>
                   </div>
@@ -1131,7 +1178,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
             </DsButton>
             <DsButton
               variant="primary"
-              onClick={() => setShowAnswer(true)}
+              onClick={revealAnswer}
               className="min-h-12 flex-1 gap-2 rounded-xl border-primary/40 bg-primary/15 px-5 font-medium text-primary hover:bg-primary/25 hover:text-primary"
             >
               <Eye size={17} />

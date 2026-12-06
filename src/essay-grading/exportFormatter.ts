@@ -207,9 +207,13 @@ function formatMarkersToMarkdown(markers: StreamingMarker[]): string {
         return `~~${marker.content}~~${delReason}`;
       }
 
-      case 'ins':
+      case 'ins': {
         // 插入：[+建议增加: text]
-        return `[+${et('insert')}: **${marker.content}**]`;
+        const insertLabel = i18next.t('essay_grading:export.insert', {
+          defaultValue: markerTypeLabel('ins') || '建议增加',
+        });
+        return `[+${insertLabel}: **${marker.content}**]`;
+      }
 
       case 'replace': {
         // 替换：~~old~~ -> **new**

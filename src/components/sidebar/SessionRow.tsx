@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
-import { Archive, ArrowSquareOut, Check, PencilSimple, PushPin, Trash } from '@phosphor-icons/react';
+import { Archive, ArrowSquareOut, Check, DotsThree, PencilSimple, PushPin, Trash } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
@@ -308,7 +308,7 @@ export const SessionRow = React.memo(function SessionRow({
       exit={prefersReducedMotion ? undefined : { opacity: 0, scale: 0.98 }}
       transition={{ duration: prefersReducedMotion ? 0 : 0.15, ease: [0.22, 1, 0.36, 1] }}
       className={cn(
-        'group/thread-row relative',
+        '@container/session-row group/thread-row relative',
         isDragged && 'opacity-55'
       )}
       data-session-variant={variant}
@@ -346,7 +346,8 @@ export const SessionRow = React.memo(function SessionRow({
             hideLeadingSlot
             className={cn(
               '!pl-3 !pr-2.5 [@media(pointer:fine)]:min-h-[2.125rem] [@media(pointer:fine)]:h-[2.125rem]',
-              '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:!pr-[4.25rem]',
+              '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
+              !isSuper && '[@media(pointer:coarse)]:!pr-11 [@media(pointer:coarse)]:@[240px]/session-row:!pr-[5.75rem]',
             )}
             rightSlot={isSessionStreaming || hasBlockingInteraction || hasUnreadAssistantReply ? (
               <span className="inline-flex items-center transition-opacity group-hover/thread-row:opacity-0 group-focus-within/thread-row:opacity-0">
@@ -359,8 +360,8 @@ export const SessionRow = React.memo(function SessionRow({
                 )}
               </span>
             ) : (
-              <span className="ml-1 shrink-0 text-2xs font-normal tabular-nums text-[color:var(--shell-navigation-muted)] transition-opacity group-hover/thread-row:opacity-0 group-focus-within/thread-row:opacity-0">
-                <span className="[@media(pointer:coarse)]:opacity-0">{relativeTime}</span>
+              <span className="ml-1 shrink-0 text-2xs font-normal tabular-nums text-[color:var(--shell-navigation-muted)] transition-opacity group-hover/thread-row:opacity-0 group-focus-within/thread-row:opacity-0 [@media(pointer:coarse)]:hidden">
+                {relativeTime}
               </span>
             )}
           >
@@ -476,17 +477,18 @@ export const SessionRow = React.memo(function SessionRow({
         </div>
       )}
 
-      {/* 右侧渐变遮罩悬浮操作簇：细指针 hover/focus 时平滑浮现，常态不挤压标题可用宽度 */}
+      {/* 右侧渐变遮罩悬浮操作簇：细指针 hover/focus 时平滑浮现；粗指针在宽抽屉（>=240px）常显双钮，窄平板侧栏收口为单一更多菜单避免挤没标题 */}
       {!collapsed && !isSuper && (
-        <div
-          className={cn(
-            'pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[var(--shell-nav-row-radius)] pl-5 pr-1.5 opacity-0 transition-opacity',
-            'bg-gradient-to-l from-[var(--shell-navigation-surface)] via-[var(--shell-navigation-surface)]/92 to-transparent',
-            'group-hover/thread-row:pointer-events-auto group-hover/thread-row:opacity-100',
-            'group-focus-within/thread-row:pointer-events-auto group-focus-within/thread-row:opacity-100',
-            '[@media(pointer:coarse)]:pointer-events-auto [@media(pointer:coarse)]:bg-none [@media(pointer:coarse)]:pl-0 [@media(pointer:coarse)]:opacity-100',
-          )}
-        >
+        <>
+          <div
+            className={cn(
+              'pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[var(--shell-nav-row-radius)] pl-5 pr-1.5 opacity-0 transition-opacity',
+              'bg-gradient-to-l from-[var(--shell-navigation-surface)] via-[var(--shell-navigation-surface)]/92 to-transparent',
+              'group-hover/thread-row:pointer-events-auto group-hover/thread-row:opacity-100',
+              'group-focus-within/thread-row:pointer-events-auto group-focus-within/thread-row:opacity-100',
+              '[@media(pointer:coarse)]:hidden [@media(pointer:coarse)]:@[240px]/session-row:pointer-events-auto [@media(pointer:coarse)]:@[240px]/session-row:flex [@media(pointer:coarse)]:@[240px]/session-row:bg-none [@media(pointer:coarse)]:@[240px]/session-row:pl-0 [@media(pointer:coarse)]:@[240px]/session-row:opacity-100',
+            )}
+          >
           <DsButton
             variant="ghost"
             size="icon"
@@ -552,7 +554,79 @@ export const SessionRow = React.memo(function SessionRow({
               </TooltipContent>
             </Tooltip>
           )}
-        </div>
+          </div>
+          <div className="hidden absolute inset-y-0 right-0 items-center pr-0.5 [@media(pointer:coarse)]:flex [@media(pointer:coarse)]:@[240px]/session-row:hidden">
+            <AppMenu mode="dropdown">
+              <AppMenuTrigger asChild>
+                <DsButton
+                  variant="ghost"
+                  size="icon"
+                  iconOnly
+                  type="button"
+                  aria-label={t('common:more')}
+                  className="shrink-0 rounded-md p-0 text-[color:var(--shell-navigation-muted)] hover:bg-transparent hover:text-[color:var(--shell-navigation-foreground)]"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                  }}
+                >
+                  <DotsThree size={16} weight="bold" />
+                </DsButton>
+              </AppMenuTrigger>
+              <AppMenuContent align="end" width={180}>
+                <AppMenuGroup>
+                  {canOpenInNewWindow && (
+                    <AppMenuItem
+                      icon={<ArrowSquareOut size={16} />}
+                      onClick={() => {
+                        void import('@/features/workbench/apps/chat/newSession')
+                          .then(({ openChatSessionInNewWindow }) => {
+                            openChatSessionInNewWindow(sessionId);
+                          })
+                          .catch((error) => {
+                            console.warn('[ModernSidebar] open session in new window failed:', error);
+                          });
+                      }}
+                    >
+                      {t('chatV2:page.openInNewWindow')}
+                    </AppMenuItem>
+                  )}
+                  <AppMenuItem
+                    icon={<PencilSimple size={16} />}
+                    onClick={() => {
+                      actions.startRename(sessionId);
+                    }}
+                  >
+                    {t('sidebar:actions.rename_session')}
+                  </AppMenuItem>
+                  <AppMenuItem
+                    icon={<PushPin size={16} />}
+                    onClick={() => {
+                      void actions.togglePin(sessionId);
+                    }}
+                  >
+                    {pinned ? t('chatV2:page.unpinSession') : t('chatV2:page.pinSession')}
+                  </AppMenuItem>
+                  <AppMenuItem
+                    icon={<Archive size={16} />}
+                    onClick={() => {
+                      void actions.archive(sessionId);
+                    }}
+                  >
+                    {t('chatV2:page.archiveSession')}
+                  </AppMenuItem>
+                  <AppMenuSeparator />
+                  <AppMenuItem
+                    icon={<Trash size={16} />}
+                    destructive
+                    onClick={() => actions.beginDeleteConfirmation(sessionId)}
+                  >
+                    {t('sidebar:actions.delete_session')}
+                  </AppMenuItem>
+                </AppMenuGroup>
+              </AppMenuContent>
+            </AppMenu>
+          </div>
+        </>
       )}
     </motion.div>
   );

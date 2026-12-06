@@ -69,6 +69,7 @@ import {
   formatCompactCliModelName,
   isAgentMeshHostConnected,
   normalizeAgentHandle,
+  getSessionSnapshot,
   probeAgents,
   resolveAgentDisplayName,
   resolveCliAvailableModels,
@@ -107,6 +108,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { setPendingSettingsTab } from '@/utils/pendingSettingsTab';
 import { isAvailableChatModel, type ChatModelEligibilityInput } from '@/utils/chatModelEligibility';
+import { resolveDistinctModelDisplayLabel } from '@/utils/modelDisplayLabel';
 import {
   coerceReasoningLevel,
   type ReasoningLevel,
@@ -152,6 +154,8 @@ interface ModelProfileDisplayRecord {
   id: string;
   label?: string;
   model?: string;
+  vendorId?: string;
+  reasoningEffort?: string;
 }
 
 // 值 → i18n 键后缀（chatV2:inputBar.thinkingDepth.*）。
@@ -203,8 +207,12 @@ function matchesModelIdentity(model: ModelInfo, candidates: unknown[]): boolean 
   );
 }
 
-function getModelDisplayLabel(model: ModelInfo | undefined): string | undefined {
+function getModelDisplayLabel(
+  model: ModelInfo | undefined,
+  siblings?: readonly ModelInfo[],
+): string | undefined {
   return (
+    resolveDistinctModelDisplayLabel(model, siblings) ||
     model?.model ||
     model?.name ||
     (!looksLikeInternalModelConfigId(model?.id) ? model?.id : undefined) ||
@@ -978,6 +986,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
     selectedAgentsRef.current = selectedAgents;
 
     const meshAgents = useAgentMeshStore((meshState) => meshState.agents);
+    const meshHostConnected = useAgentMeshStore((meshState) => meshState.hostBridgeConnected);
     const activeSwarm = useAgentMeshStore((meshState) =>
       sessionId && meshState.swarmBySession[sessionId]?.status !== 'completed'
         ? (meshState.swarmBySession[sessionId] ?? null)
@@ -1024,10 +1033,16 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
     }, [meshThreadsMap, sessionThreadIds]);
 
     useEffect(() => {
-      if (isAgentMeshHostConnected() && useAgentMeshStore.getState().agents.length === 0) {
+      if ((meshHostConnected || isAgentMeshHostConnected()) && useAgentMeshStore.getState().agents.length === 0) {
         void probeAgents();
       }
-    }, []);
+    }, [meshHostConnected]);
+
+    useEffect(() => {
+      if (sessionId && (meshHostConnected || isAgentMeshHostConnected())) {
+        void getSessionSnapshot(sessionId);
+      }
+    }, [meshHostConnected, sessionId]);
 
     useEffect(() => {
       setSelectedAgents([]);
@@ -1040,16 +1055,24 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       void invoke<ModelProfileDisplayRecord[]>('get_model_profiles')
         .then((profiles) => {
           if (!active) return;
+          const normalizedProfiles = (profiles || []).map((profile) => ({
+            id: typeof profile.id === 'string' ? profile.id.trim() : '',
+            name: typeof profile.label === 'string' ? profile.label.trim() : '',
+            model: typeof profile.model === 'string' ? profile.model.trim() : '',
+            vendorId: typeof profile.vendorId === 'string' ? profile.vendorId.trim() : undefined,
+            reasoningEffort:
+              typeof profile.reasoningEffort === 'string' ? profile.reasoningEffort.trim() : undefined,
+          }));
           const displayMap = new Map<string, string>();
-          (profiles || []).forEach((profile) => {
-            const profileId = typeof profile.id === 'string' ? profile.id.trim() : '';
-            if (!profileId) return;
+          normalizedProfiles.forEach((profile) => {
+            if (!profile.id) return;
             const displayName =
-              (typeof profile.model === 'string' ? profile.model.trim() : '') ||
-              (typeof profile.label === 'string' ? profile.label.trim() : '') ||
-              (!looksLikeInternalModelConfigId(profileId) ? profileId : '');
+              resolveDistinctModelDisplayLabel(profile, normalizedProfiles) ||
+              profile.model ||
+              profile.name ||
+              (!looksLikeInternalModelConfigId(profile.id) ? profile.id : '');
             if (displayName) {
-              displayMap.set(profileId, displayName);
+              displayMap.set(profile.id, displayName);
             }
           });
           setModelProfileDisplayMap(displayMap);
@@ -1094,10 +1117,10 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
           : baseName;
       }
       return (
-        getModelDisplayLabel(runtimeOverrideModelInfo) ||
+        getModelDisplayLabel(runtimeOverrideModelInfo, availableModels) ||
         (model2OverrideId ? resolvedStoredModelDisplayName : undefined) ||
         (!looksLikeInternalModelConfigId(model2OverrideId) ? model2OverrideId : undefined) ||
-        getModelDisplayLabel(currentModelInfo) ||
+        getModelDisplayLabel(currentModelInfo, availableModels) ||
         resolvedStoredModelDisplayName ||
         (!looksLikeInternalModelConfigId(effectiveUnpinnedModelId) ? effectiveUnpinnedModelId : undefined) ||
         undefined
@@ -1105,6 +1128,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
     }, [
       selectedSessionCliAgent,
       selectedCliModel,
+      availableModels,
       currentModelInfo,
       model2OverrideId,
       effectiveUnpinnedModelId,
@@ -1218,13 +1242,17 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       }
       setChatParams({
         model2OverrideId: model.id,
-        modelDisplayName: model.model || model.name || model.id,
+        modelDisplayName:
+          resolveDistinctModelDisplayLabel(model, availableModels) ||
+          model.model ||
+          model.name ||
+          model.id,
       });
       recordSelection(model.id);
       setSelectedModels([]);
       setCompareMode(false);
       store.getState().setPanelState('model', false);
-    }, [recordSelection, sessionId, setChatParams, store]);
+    }, [availableModels, recordSelection, sessionId, setChatParams, store]);
 
     // 🆕 对比/重试模式行点击：切换选中
     const handleToggleCompareModel = useCallback((model: ModelInfo) => {
@@ -1768,16 +1796,28 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         return cliOptions;
       }
       const recentRankById = new Map(recentModels.map((model, index) => [model.id, index] as const));
-      const llmOptions = availableModels.map((model) => ({
-        id: model.id,
-        label: model.model || model.name || model.id,
-        providerLabel: model.vendorName,
-        providerId: model.vendorId,
-        providerType: typeof model.providerType === 'string' ? model.providerType : undefined,
-        iconId: model.model || model.name || model.id,
-        isRecent: recentRankById.has(model.id),
-        recentRank: recentRankById.get(model.id),
-      }));
+      const modelScopeCounts = new Map<string, number>();
+      for (const model of availableModels) {
+        const scopeKey = `${(model.vendorId ?? model.vendorName ?? '').trim().toLowerCase()}\u0000${(model.model ?? '').trim().toLowerCase()}`;
+        modelScopeCounts.set(scopeKey, (modelScopeCounts.get(scopeKey) ?? 0) + 1);
+      }
+      const llmOptions = availableModels.map((model) => {
+        const scopeKey = `${(model.vendorId ?? model.vendorName ?? '').trim().toLowerCase()}\u0000${(model.model ?? '').trim().toLowerCase()}`;
+        const hasSameModelSiblings = (modelScopeCounts.get(scopeKey) ?? 0) > 1;
+        const label = hasSameModelSiblings
+          ? (model.name || model.model || model.id)
+          : (model.model || model.name || model.id);
+        return {
+          id: model.id,
+          label,
+          providerLabel: model.vendorName,
+          providerId: model.vendorId,
+          providerType: typeof model.providerType === 'string' ? model.providerType : undefined,
+          iconId: model.model || model.name || model.id,
+          isRecent: recentRankById.has(model.id),
+          recentRank: recentRankById.get(model.id),
+        };
+      });
       return cliOptions.length > 0 ? [...cliOptions, ...llmOptions] : llmOptions;
     }, [availableModels, installedExternalAgents, recentModels, t]);
 
@@ -2094,10 +2134,14 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       }
     }, [store, activeSkillIds, activateSkill, steerMessage, abortStream, sendMessage]);
 
+    const hasBoundWorkspace = useAgentMeshStore((s) =>
+      Boolean(sessionId && s.workspaceBindings[sessionId]),
+    );
     const hasExternalMentionChip = Boolean(
       modelMentionState?.selectedModels.some(isExternalCliMentionItem),
     );
-    const showSessionCliWorkspaceRow = Boolean(selectedSessionCliAgent) && !hasExternalMentionChip;
+    const showSessionCliWorkspaceRow =
+      (Boolean(selectedSessionCliAgent) || hasBoundWorkspace) && !hasExternalMentionChip;
     const pendingExternalApproval = activeExternalThread?.pendingApproval ?? null;
 
     const mergedComposerInlinePanel = useMemo(() => {
@@ -2115,17 +2159,22 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
               />
             </React.Suspense>
           )}
-          {showSessionCliWorkspaceRow && selectedSessionCliAgent && (
+          {showSessionCliWorkspaceRow && (selectedSessionCliAgent || hasBoundWorkspace) && (
             <ModelMentionChips
               models={[]}
               onRemove={handleDeselectModel}
               disabled={isStreaming}
               sessionId={sessionId}
-              sessionCliAgent={{
-                id: selectedSessionCliAgent.id,
-                name: selectedSessionCliAgent.name,
-                selectedModel: selectedCliModel,
-              }}
+              sessionCliAgent={
+                selectedSessionCliAgent
+                  ? {
+                      id: selectedSessionCliAgent.id,
+                      name: selectedSessionCliAgent.name,
+                      selectedModel: selectedCliModel,
+                    }
+                  : null
+              }
+              hasBoundWorkspace={hasBoundWorkspace}
               onClearSessionCli={handleClearSessionCli}
               className="mb-0"
             />
@@ -2137,6 +2186,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       composerInlinePanel,
       handleClearSessionCli,
       handleDeselectModel,
+      hasBoundWorkspace,
       isStreaming,
       pendingExternalApproval,
       selectedCliModel,

@@ -187,7 +187,7 @@ describe('todo_executor.rs TodoListExecutor', () => {
     const get = await call('todo_get', {});
     expect(get.output).toMatchObject({ progress: '0/3', currentRunning: { id: 'step_1', status: 'running' } });
     const done = await call('todo_update', { stepId: 'step_1', status: 'completed' });
-    expect(done.output).toMatchObject({ isAllDone: true, message: '🎉 所有任务已完成！', continue_execution: false });
+    expect(done.output).toMatchObject({ isAllDone: true, message: '所有任务已完成', continue_execution: false });
     expect(getTodoList('todo_sess', { messageId: ctx.message_id, variantId: ctx.variant_id })?.steps.map(step => step.status))
       .toEqual(['completed', 'skipped', 'failed']);
   });

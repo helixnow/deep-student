@@ -24,6 +24,7 @@ import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { invoke } from '@tauri-apps/api/core';
 import { UnifiedDragDropZone, FILE_TYPES } from '@/components/shared/UnifiedDragDropZone';
+import { formatOcrEngineDisplayName } from './ocrEngineDisplayName';
 
 /** OCR 测试区域 */
 interface OcrTestRegion {
@@ -292,7 +293,9 @@ export const OcrEngineTestPanel: React.FC<OcrEngineTestPanelProps> = ({
                     ) : (
                       <XCircle size={16} className="text-destructive" />
                     )}
-                    <span className="font-medium text-sm">{result.engineName}</span>
+                    <span className="font-medium text-sm">
+                      {formatOcrEngineDisplayName(result.engineType, result.engineName, t)}
+                    </span>
                     {!engineModels[index]?.enabled && (
                       <span className="text-xs px-1.5 py-0.5 bg-muted text-muted-foreground rounded">
                         {t('settings:ocr.disabled')}
@@ -372,23 +375,32 @@ export const OcrEngineTestPanel: React.FC<OcrEngineTestPanelProps> = ({
                 <p className="flex items-center gap-1.5">
                   <Timer size={12} className="shrink-0" />
                   <span>
-                    {t('settings:ocr.fastest_engine')}: {results.reduce((a, b) => a.elapsedMs < b.elapsedMs ? a : b).engineName}
+                    {t('settings:ocr.fastest_engine')}: {(() => {
+                      const winner = results.reduce((a, b) => a.elapsedMs < b.elapsedMs ? a : b);
+                      return formatOcrEngineDisplayName(winner.engineType, winner.engineName, t);
+                    })()}
                     {' '}({Math.min(...results.map(r => r.elapsedMs))} ms)
                   </span>
                 </p>
                 <p className="flex items-center gap-1.5">
                   <FileText size={12} className="shrink-0" />
                   <span>
-                    {t('settings:ocr.most_text')}: {results.reduce((a, b) => a.text.length > b.text.length ? a : b).engineName}
+                    {t('settings:ocr.most_text')}: {(() => {
+                      const winner = results.reduce((a, b) => a.text.length > b.text.length ? a : b);
+                      return formatOcrEngineDisplayName(winner.engineType, winner.engineName, t);
+                    })()}
                     {' '}({Math.max(...results.map(r => r.text.length))} {t('settings:ocr.chars')})
                   </span>
                 </p>
                 <p className="flex items-center gap-1.5">
                   <MapPin size={12} className="shrink-0" />
                   <span>
-                    {t('settings:ocr.most_coords')}: {results.reduce((a, b) => 
-                      a.regions.filter(r => r.bbox).length > b.regions.filter(r => r.bbox).length ? a : b
-                    ).engineName}
+                    {t('settings:ocr.most_coords')}: {(() => {
+                      const winner = results.reduce((a, b) =>
+                        a.regions.filter(r => r.bbox).length > b.regions.filter(r => r.bbox).length ? a : b
+                      );
+                      return formatOcrEngineDisplayName(winner.engineType, winner.engineName, t);
+                    })()}
                     {' '}({Math.max(...results.map(r => r.regions.filter(rr => rr.bbox).length))} {t('settings:ocr.regions')})
                   </span>
                 </p>

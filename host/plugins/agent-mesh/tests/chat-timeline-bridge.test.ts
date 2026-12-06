@@ -333,7 +333,7 @@ describe('Native Chat V2 Timeline Bridge & Safe Scratch Workspace', () => {
 
       expect(asstBlocks[3]?.status).toBe('success');
       expect(asstBlocks[3]?.content).toBe(
-        'Fixed the parser bug in `src/parser.ts`.\n\n---\n*📁 修改 2 个文件（+19 / -4）：`src/parser.ts`、`tests/parser.test.ts`*',
+        'Fixed the parser bug in `src/parser.ts`.\n\n---\n*修改 2 个文件（+19 / -4）：`src/parser.ts`、`tests/parser.test.ts`*',
       );
 
       // 2. Verify live backend events order (all chunks flushed BEFORE stream_complete)!
@@ -393,7 +393,7 @@ describe('Native Chat V2 Timeline Bridge & Safe Scratch Workspace', () => {
           (e) =>
             e.type === EVENT_TYPE.CONTENT &&
             e.phase === EVENT_PHASE.CHUNK &&
-            e.chunk?.includes('📁 修改 2 个文件'),
+            e.chunk?.includes('修改 2 个文件'),
         ),
       ).toBe(true);
     } finally {

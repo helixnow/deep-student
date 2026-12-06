@@ -1201,8 +1201,38 @@
   border-radius: 9999px;
   background: hsl(var(--popover) / 94%);
   backdrop-filter: blur(10px);
+  --ds-pdf-sidebar-w: 256px;
+  max-width: calc(100cqi - 24px);
   border: 1px solid hsl(var(--border) / 35%);
   box-shadow: var(--shadow-content-elevated);
+  transition: left var(--page-slide-dur, 180ms) var(--ease-shell, cubic-bezier(0.25, 0.1, 0.25, 1));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ds-pdf__jump-pill {
+    transition: none;
+  }
+}
+
+@container (max-width: 899.98px) {
+  .ds-pdf__jump-pill {
+    --ds-pdf-sidebar-w: 232px;
+  }
+}
+
+@container (max-width: 560px) {
+  .ds-pdf__jump-pill {
+    --ds-pdf-sidebar-w: 208px;
+  }
+}
+
+@media (min-width: 640px) {
+  @container (min-width: 541px) {
+    .ds-pdf-viewer:has(.ds-pdf__sidebar--open) .ds-pdf__jump-pill {
+      left: calc(var(--ds-pdf-sidebar-w, 256px) + 12px);
+      max-width: calc(100cqi - var(--ds-pdf-sidebar-w, 256px) - 24px);
+    }
+  }
 }
 
 .ds-pdf__search-bar ~ .ds-pdf__jump-pill {

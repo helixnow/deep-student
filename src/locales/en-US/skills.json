@@ -271,6 +271,7 @@
     "risk_signal_external_urls": "Content contains external links (http / https)",
     "risk_signal_credential_keywords": "Content mentions credential keywords (token / secret / password, etc.)",
     "risk_signal_binary_files": "Contains binary files (.exe / .dll, etc.)",
+    "risk_signal_prompt_injection": "Contains potential prompt-injection directives (e.g. overriding system rules)",
     "requires_heading": "Runtime dependencies",
     "requires_bin": "bin {{name}}",
     "requires_env": "env {{name}}",

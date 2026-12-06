@@ -130,10 +130,10 @@ export class TodoListExecutor {
     const next = todoNextPending(list);
     setTodoList(sessionId, target, list);
     const output = {
-      success: true, stepId, newStatus: statusText, progress: `${completed}/${total}`,
+      success: true, todoListId: list.id, stepId, newStatus: statusText, progress: `${completed}/${total}`,
       completedCount: completed, totalCount: total, isAllDone: done,
       nextStep: next === null ? null : stepJson(next), title: list.title, steps: list.steps.map(stepJson),
-      message: done ? '🎉 所有任务已完成！' : `已更新步骤状态，进度: ${completed}/${total}`,
+      message: done ? '所有任务已完成' : `已更新步骤状态，进度: ${completed}/${total}`,
     };
     return [output, !done];
   }
@@ -153,7 +153,7 @@ export class TodoListExecutor {
     const total = todoTotalCount(list), done = todoIsAllDone(list);
     setTodoList(sessionId, target, list);
     const output = {
-      success: true, stepId, description, totalSteps: total, completedCount: todoCompletedCount(list),
+      success: true, todoListId: list.id, stepId, description, totalSteps: total, completedCount: todoCompletedCount(list),
       totalCount: total, isAllDone: done, title: list.title, steps: list.steps.map(stepJson),
       message: `已添加新步骤: ${description}`,
     };

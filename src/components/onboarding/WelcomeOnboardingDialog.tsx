@@ -411,7 +411,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
   );
 
   const currentLanguage = i18n.language === 'zh-CN' ? 'zh-CN' : 'en-US';
-  const isZh = (i18n.resolvedLanguage ?? i18n.language).toLowerCase().startsWith('zh');
+  const isZh = (i18n.language || i18n.resolvedLanguage || 'zh-CN').toLowerCase().startsWith('zh');
 
   const features: FeatureRow[] = [
     {

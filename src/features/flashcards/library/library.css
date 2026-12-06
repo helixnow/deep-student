@@ -637,21 +637,22 @@
   }
 }
 
+/* 单滚动容器模式（仅在真实移动端单页滚动时生效，避免桌面窄分屏与内层 ScrollArea 冲突） */
+.fc-lib-screen[data-single-scroll='true'] {
+  height: auto;
+  min-height: 100%;
+}
+
+.fc-lib-screen[data-single-scroll='true'] > .wb-fc-list {
+  flex: none;
+  border: 0;
+  border-top: 1px solid hsl(var(--border) / 60%);
+  border-radius: 0;
+  background: transparent;
+}
+
 /* ===== 移动端库页 ======================================================== */
 @media (width <= 767.98px) {
-  .fc-lib-screen {
-    height: auto;
-    min-height: 100%;
-  }
-
-  .fc-lib-screen > .wb-fc-list {
-    flex: none;
-    border: 0;
-    border-top: 1px solid hsl(var(--border) / 60%);
-    border-radius: 0;
-    background: transparent;
-  }
-
   .fc-lib-screen .wb-fc-search input {
     border-radius: 8px;
     background: hsl(var(--muted) / 35%);

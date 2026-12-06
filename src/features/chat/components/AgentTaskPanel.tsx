@@ -77,6 +77,7 @@ import { getBlocksDigest } from './agent-task/blocksDigest';
 import { PlanSteps } from './agent-task/PlanSteps';
 import { RuntimeSection } from './agent-task/RuntimeSection';
 import { ChangesSection } from './agent-task/ChangesSection';
+import { BrowserStepMicroCard } from '../plugins/blocks/components/BrowserStepMicroCard';
 import {
   ProjectKnowledgeDagDrawer,
   type KnowledgePlan,
@@ -95,7 +96,12 @@ import { extractGenerativeUIIntent } from '@/features/generative-ui/bridge/chatB
 import { GenerativeUIPanel } from '@/features/generative-ui/components/GenerativeUIPanel';
 import { resolveGenerativeUIChatActionHandlers } from '@/features/generative-ui/bridge/resolveGenerativeUIChatActionHandlers';
 import { AnkiCardsBlock } from '../plugins/blocks/ankiCardsBlock';
-import { LazySwarmCapsuleBar, useAgentMeshWorkbenchStore } from '@/features/agent-mesh';
+import {
+  getSessionSnapshot,
+  LazySwarmCapsuleBar,
+  useAgentMeshStore,
+  useAgentMeshWorkbenchStore,
+} from '@/features/agent-mesh';
 
 // 兼容既有消费方/测试的提取函数出口（实现已迁移到 agent-task/extractors）
 export {
@@ -221,12 +227,18 @@ export const AgentTaskPanel: React.FC<Props> = ({
         s.swarmBySession[sessionId].status !== 'completed',
     ),
   );
+  const meshHostConnected = useAgentMeshStore((s) => s.hostBridgeConnected);
   useEffect(() => {
     useAgentMeshWorkbenchStore.getState().setActiveSessionId(sessionId ?? null);
-  }, [sessionId]);
+    if (sessionId && meshHostConnected) {
+      void getSessionSnapshot(sessionId);
+      void useAgentMeshWorkbenchStore.getState().refreshSessionSnapshot(sessionId);
+    }
+  }, [meshHostConnected, sessionId]);
   const streaming = useStore(store, (s) => (s.activeBlockIds?.size ?? 0) > 0);
   const hasRuntimeActivity = useStore(store, (s) => getBlocksDigest(s.blocks).runtimeActivity);
   const todoBlocks = useStore(store, (s) => getBlocksDigest(s.blocks).todoBlocks);
+  const browserActivity = useStore(store, (s) => getBlocksDigest(s.blocks).browserActivity);
   const [workspacePage, setWorkspacePage] = useState<RuntimeDirectoryPage | null>(null);
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
   const [browserDownloads, setBrowserDownloads] = useState<BrowserDownloadObservation[]>([]);
@@ -744,6 +756,16 @@ export const AgentTaskPanel: React.FC<Props> = ({
                 <>
                   <SectionDivider />
                   <RuntimeSection items={runtimeItems} environment={runtimeEnvironment} />
+                </>
+              )}
+
+              {/* ── 区 3b：浏览器步骤微缩条 ── */}
+              {browserActivity.length > 0 && (
+                <>
+                  <SectionDivider />
+                  <div className="px-4 py-2">
+                    <BrowserStepMicroCard entries={browserActivity} />
+                  </div>
                 </>
               )}
 

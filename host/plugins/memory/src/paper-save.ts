@@ -68,7 +68,47 @@ function yearField(paper: unknown): number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0;
 }
 
-/** Rust `format_bibtex`. */
+const PREPRINT_VENUE_RE = /\b(arxiv|biorxiv|medrxiv|chemrxiv|ssrn|preprint|openreview)\b/i;
+const ARXIV_DOI_RE = /^10\.48550\/arxiv\.(.+)$/i;
+const JOURNAL_VENUE_RE =
+  /\b(journal|transactions|letters|magazine|record|review|nature|science|cell|lancet|nejm|bmj|pnas|proceedings\s+of\s+the\s+national\s+academy|proceedings\s+of\s+the\s+ieee|ieee\s+micro|acm\s+sigmod\s+record|pacmpl|pacm\s*pl)\b/i;
+const CONFERENCE_VENUE_RE =
+  /\b(proceedings|conference|symposium|workshop|neurips|nips|icml|iclr|ijcai|aaai|acl|emnlp|naacl|eacl|coling|cvpr|iccv|eccv|wacv|kdd|sigir|cikm|www|chi|uist|cscw|osdi|sosp|eurosys|asplos|sigmod|vldb|usenix|ccs|ndss|popl|pldi|oopsla|icfp|cav|icse|fse|ase|isca|micro|hpca|sigcomm|nsdi|infocom|mobicom|podc|stoc|focs|soda|siggraph|crypto|eurocrypt|miccai|icra|iros|rss|corl|colt|aistats|uai|wsdm|recsys|icassp|interspeech)\b/i;
+
+type CitationKind = 'preprint' | 'conference' | 'journal';
+
+function normalizeDoi(raw: string): string {
+  return raw.trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '');
+}
+
+function inferCitationKind(paper: unknown, venue: string, doi: string): CitationKind {
+  const rawType = (stringField(paper, 'type', '') || stringField(paper, 'doc_type', '') || stringField(paper, 'publication_type', '')).toLowerCase();
+  const source = stringField(paper, 'source', '').toLowerCase();
+  const arxivId = (stringField(paper, 'arxiv_id', '') || stringField(paper, 'arxivId', '')).trim();
+  const normalizedDoi = normalizeDoi(doi);
+  if (rawType.includes('preprint') || rawType === 'misc' || rawType === 'posted-content') return 'preprint';
+  if (rawType.includes('proceeding') || rawType.includes('conference') || rawType === 'inproceedings') return 'conference';
+  if (rawType.includes('journal')) return 'journal';
+  if (venue !== '' && !JOURNAL_VENUE_RE.test(venue) && CONFERENCE_VENUE_RE.test(venue)) return 'conference';
+  if (
+    PREPRINT_VENUE_RE.test(venue)
+    || ((venue === '' || PREPRINT_VENUE_RE.test(venue)) && ARXIV_DOI_RE.test(normalizedDoi))
+    || (venue === '' && (source === 'arxiv' || arxivId !== ''))
+  ) {
+    return 'preprint';
+  }
+  if (rawType === 'article') return 'journal';
+  return 'journal';
+}
+
+function extractArxivEprint(paper: unknown, doi: string): string {
+  const explicit = (stringField(paper, 'arxiv_id', '') || stringField(paper, 'arxivId', '')).trim();
+  if (explicit !== '') return explicit.replace(/^arxiv:/i, '').trim();
+  const match = ARXIV_DOI_RE.exec(normalizeDoi(doi));
+  return match?.[1] ?? '';
+}
+
+/** Rust `format_bibtex` (extended with conference & preprint entry types). */
 export function formatBibtex(paper: unknown): string {
   const title = stringField(paper, 'title', 'Untitled');
   const year = yearField(paper);
@@ -83,18 +123,32 @@ export function formatBibtex(paper: unknown): string {
   const clean = Array.from(lastName)
     .filter(char => /[\p{L}\p{N}]/u.test(char)).join('').toLowerCase();
   const citeKey = `${clean}${year}`;
+  const kind = inferCitationKind(paper, venue, doi);
+  const entryType = kind === 'conference' ? 'inproceedings' : kind === 'preprint' ? 'misc' : 'article';
 
-  let bib = `@article{${citeKey},\n`;
+  let bib = `@${entryType}{${citeKey},\n`;
   bib += `  title = {${title}},\n`;
   if (authorStr !== '') bib += `  author = {${authorStr}},\n`;
   if (year > 0) bib += `  year = {${year}},\n`;
-  if (venue !== '') bib += `  journal = {${venue}},\n`;
+  if (kind === 'conference') {
+    if (venue !== '') bib += `  booktitle = {${venue}},\n`;
+  } else if (kind === 'preprint') {
+    const eprint = extractArxivEprint(paper, doi);
+    if (eprint !== '') {
+      bib += `  eprint = {${eprint}},\n`;
+      bib += '  archivePrefix = {arXiv},\n';
+    } else if (venue !== '') {
+      bib += `  howpublished = {${venue}},\n`;
+    }
+  } else if (venue !== '') {
+    bib += `  journal = {${venue}},\n`;
+  }
   if (doi !== '') bib += `  doi = {${doi}},\n`;
   bib += '}';
   return bib;
 }
 
-/** Rust `format_gbt7714`. */
+/** Rust `format_gbt7714` (extended with conference [C]// & preprint [EB/OL]). */
 export function formatGbt7714(paper: unknown): string {
   const title = stringField(paper, 'title', 'Untitled');
   const year = yearField(paper);
@@ -104,14 +158,24 @@ export function formatGbt7714(paper: unknown): string {
   const authorStr = authors.length > 3
     ? `${authors.slice(0, 3).join(', ')}, 等`
     : authors.join(', ');
+  const kind = inferCitationKind(paper, venue, doi);
 
+  const yearPart = year > 0 ? String(year) : '';
   let citation = '';
   if (authorStr !== '') citation += `${authorStr}. `;
   citation += title;
-  citation += '[J]. ';
-  if (venue !== '') citation += `${venue}, `;
-  if (year > 0) citation += `${year}`;
-  citation += '.';
+  if (kind === 'conference') {
+    const tail = [venue, yearPart].filter(Boolean).join(', ');
+    citation += `[C]//${tail}.`;
+  } else if (kind === 'preprint') {
+    const eprint = extractArxivEprint(paper, doi);
+    const sourcePart = eprint !== '' ? `arXiv:${eprint}` : venue;
+    const tail = [sourcePart, yearPart].filter(Boolean).join(', ');
+    citation += tail ? `[EB/OL]. ${tail}.` : '[EB/OL].';
+  } else {
+    const tail = [venue, yearPart].filter(Boolean).join(', ');
+    citation += tail ? `[J]. ${tail}.` : '[J].';
+  }
   if (doi !== '') citation += ` DOI: ${doi}.`;
   return citation;
 }
