@@ -486,12 +486,16 @@ describe('RemoteCdpBrowserSurface', () => {
     await surface.setAgentNavigationPolicy({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false });
     await surface.createContentWindow(CREATE_OPTS);
 
-    expect(sockets[0]!.sent.some(m => m.method === 'Fetch.enable')).toBe(true);
+    const fetchEnable = sockets[0]!.sent.find(m => m.method === 'Fetch.enable');
+    expect(fetchEnable?.params).toEqual({
+      patterns: [{ urlPattern: '*', requestStage: 'Request' }],
+    });
     await expect(surface.navigate('http://169.254.169.254/latest/meta-data/')).rejects.toThrow(/navigation_blocked/);
 
-    // Simulate HTTP 302 redirect to private IP intercepted via Fetch.requestPaused
+    // Simulate HTTP 302 redirect and subresource Fetch to private IP intercepted via Fetch.requestPaused
     sockets[0]!.pushServerEvent('Fetch.requestPaused', {
       requestId: 'fetch-req-ssrf',
+      resourceType: 'Fetch',
       request: { url: 'http://127.0.0.1:8080/admin' },
     }, 'cdp-sess-target-1');
     sockets[0]!.pushServerEvent('Fetch.requestPaused', {
@@ -618,5 +622,100 @@ describe('RemoteCdpBrowserSurface', () => {
       details: { reason: 'password_field', x: 140, y: 220 },
     });
     expect(sockets[0]!.sent.filter(m => m.method === 'Input.dispatchMouseEvent')).toHaveLength(beforeMouseCount);
+  });
+
+  it('applies maxWidth downscaling and region cropping via Page.captureScreenshot clip', async () => {
+    const { surface, sockets } = createHarness();
+    await surface.createContentWindow(CREATE_OPTS);
+
+    const scaled = await surface.screenshot({ maxWidth: 640 });
+    expect(scaled).toMatchObject({ available: true, width: 640, height: 360 });
+    const scaledCmd = sockets[0]!.sent.find(
+      m => m.method === 'Page.captureScreenshot' && (m.params?.clip as { scale?: number } | undefined)?.scale === 0.5,
+    );
+    expect(scaledCmd?.params?.clip).toEqual({ x: 0, y: 0, width: 1280, height: 720, scale: 0.5 });
+
+    const cropped = await surface.screenshot({ region: [100, 80, 500, 280], maxWidth: 200 });
+    expect(cropped).toMatchObject({ available: true, width: 200, height: 100 });
+    const croppedCmd = sockets[0]!.sent.filter(m => m.method === 'Page.captureScreenshot').at(-1);
+    expect(croppedCmd?.params?.clip).toEqual({ x: 100, y: 80, width: 400, height: 200, scale: 0.5 });
+  });
+
+  it('handles JS dialogs with retry and highlights nodes via Overlay.highlightNode', async () => {
+    let dialogAttempts = 0;
+    const { surface, sockets } = createHarness(method => {
+      if (method === 'Page.handleJavaScriptDialog') {
+        dialogAttempts += 1;
+        if (dialogAttempts === 1) throw new Error('No dialog is showing');
+        return {};
+      }
+      return undefined as unknown as Record<string, unknown>;
+    });
+    await surface.createContentWindow(CREATE_OPTS);
+    await surface.snapshot({ interactiveOnly: true });
+
+    sockets[0]!.pushServerEvent('Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Confirm action?',
+      url: 'https://example.com/quiz',
+    }, 'cdp-sess-target-1');
+    expect(surface.getPendingDialog()?.message).toBe('Confirm action?');
+
+    const res = await surface.handleDialog({ accept: true });
+    expect(res).toMatchObject({ ok: true, handled: true, accept: true });
+    expect(dialogAttempts).toBe(2);
+    expect(surface.getPendingDialog()).toBeNull();
+
+    const hl = await surface.highlightNode({ ref: 'e1', durationMs: 0 });
+    expect(hl).toEqual({ ok: true, backendNodeId: 101, ref: 'e1', zeroDomInjection: true });
+    expect(sockets[0]!.sent.some(m => m.method === 'Overlay.highlightNode' && m.params?.backendNodeId === 101)).toBe(true);
+    await surface.hideHighlight();
+    expect(sockets[0]!.sent.some(m => m.method === 'Overlay.hideHighlight')).toBe(true);
+  });
+
+  it('blocks pressKey on focused sensitive input and applies visibility filter plus mode in extractContent', async () => {
+    const evals: string[] = [];
+    const { surface, sockets } = createHarness((method, params) => {
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params.expression ?? '');
+        evals.push(expr);
+        if (expr.includes('activeElement')) {
+          return { result: { value: { sensitive: true } } };
+        }
+        if (expr.includes('mode = "metadata"')) {
+          return {
+            result: {
+              value: {
+                url: 'https://example.com/paper',
+                title: 'Paper',
+                markdown: 'Title: Paper',
+                metadata: { title: 'Paper', authors: [], doi: '10.1000/test', year: '2026', venue: '' },
+              },
+            },
+          };
+        }
+      }
+      return undefined as unknown as Record<string, unknown>;
+    });
+    await surface.createContentWindow(CREATE_OPTS);
+
+    const beforeKeys = sockets[0]!.sent.filter(m => m.method === 'Input.dispatchKeyEvent').length;
+    await expect(surface.pressKey('a')).rejects.toMatchObject({
+      kind: 'Bridge',
+      code: 'BLOCKED',
+      details: { reason: 'password_field', takeoverRequired: true, key: 'a' },
+    });
+    expect(sockets[0]!.sent.filter(m => m.method === 'Input.dispatchKeyEvent')).toHaveLength(beforeKeys);
+
+    const article = await surface.extractContent({ maxChars: 1000 }) as Record<string, unknown>;
+    expect(article.mode).toBe('article');
+    const articleExpr = evals.find(e => e.includes('mode = "article"')) ?? '';
+    expect(articleExpr).toContain('getComputedStyle');
+    expect(articleExpr).toContain('aria-hidden');
+    expect(articleExpr).toContain('getBoundingClientRect');
+
+    const meta = await surface.extractContent({ mode: 'metadata' }) as Record<string, unknown>;
+    expect(meta.mode).toBe('metadata');
+    expect(meta.metadata).toMatchObject({ doi: '10.1000/test' });
   });
 });

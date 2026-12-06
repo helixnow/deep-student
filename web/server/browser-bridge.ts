@@ -27,11 +27,36 @@ import {
 export const BROWSER_PAGE_FINISHED_EVENT = 'dstu-browser://page-finished';
 export const BROWSER_TITLE_CHANGED_EVENT = 'dstu-browser://title-changed';
 export const BROWSER_NAVIGATION_BLOCKED_EVENT = 'dstu-browser://navigation-blocked';
+export const BROWSER_JAVASCRIPT_DIALOG_EVENT = 'dstu-browser://javascript-dialog';
+export const BROWSER_SURFACE_DISCONNECTED_EVENT = 'browser:surface-disconnected';
+export const BROWSER_SURFACE_RECONNECTED_EVENT = 'browser:surface-reconnected';
 
 const DEFAULT_VIEWPORT_WIDTH = 1_280;
 const DEFAULT_VIEWPORT_HEIGHT = 720;
 const CHROMIUM_LAUNCH_TIMEOUT_MS = 10_000;
 const DNS_TIMEOUT_MS = 5_000;
+const DEFAULT_MAX_IN_FLIGHT_FRAMES = 2;
+const DEFAULT_RECONNECT_MAX_ATTEMPTS = 5;
+const DEFAULT_RECONNECT_BASE_DELAY_MS = 500;
+const DEFAULT_RECONNECT_MAX_DELAY_MS = 10_000;
+
+export type WebCdpErrorCode =
+  | 'CDP_NOT_CONFIGURED'
+  | 'CDP_AUTO_LAUNCH_BINARY_NOT_FOUND'
+  | 'CDP_AUTO_LAUNCH_FAILED'
+  | 'CDP_AUTO_LAUNCH_TIMEOUT'
+  | 'CDP_CONNECTION_REFUSED'
+  | 'CDP_CONNECTION_TIMEOUT'
+  | 'CDP_DISCOVERY_FAILED'
+  | 'CDP_CONNECTION_FAILED';
+
+export interface StructuredCdpError extends Error {
+  data: {
+    code: WebCdpErrorCode;
+    message: string;
+    details: Record<string, unknown>;
+  };
+}
 
 export interface WebScreencastPayload {
   data: string;
@@ -39,6 +64,31 @@ export interface WebScreencastPayload {
   width: number;
   height: number;
   timestamp: number;
+  browserSessionId?: string;
+  frameSeq?: number;
+}
+
+export interface WebSurfaceDisconnectedPayload {
+  browserSessionId?: string;
+  endpoint: string;
+  reason: string;
+  reconnecting: boolean;
+  attempt: number;
+  maxAttempts: number;
+  nextRetryMs: number | null;
+}
+
+export interface WebSurfaceReconnectedPayload {
+  browserSessionId?: string;
+  endpoint: string;
+  attempt: number;
+}
+
+export interface WebBrowserBridgeReconnectOptions {
+  enabled?: boolean;
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
 }
 
 export interface WebBrowserBridgeOptions {
@@ -52,23 +102,101 @@ export interface WebBrowserBridgeOptions {
   chromiumBinaryPath?: string;
   /** Isolated profile root directory for auto-launched Chromium. */
   profileRootDir?: string;
+  /** Maximum unacknowledged screencast frames allowed in flight before dropping stale intermediate frames. Defaults to 2. */
+  maxInFlightFrames?: number;
+  /** Backoff auto-reconnect configuration when the underlying CDP socket drops unexpectedly. */
+  reconnect?: WebBrowserBridgeReconnectOptions;
   /** Optional factory override for creating the underlying `RemoteCdpBrowserSurface`. */
   surfaceFactory?: (options: RemoteCdpSurfaceOptions) => RemoteCdpBrowserSurface;
   /** Callback invoked for each incoming CDP screencast frame. */
   onScreencastFrame?: (frame: WebScreencastPayload) => void;
+  /** Callback invoked when the underlying CDP connection drops unexpectedly. */
+  onSurfaceDisconnected?: (payload: WebSurfaceDisconnectedPayload) => void;
+  /** Callback invoked when an automatic CDP reconnect succeeds. */
+  onSurfaceReconnected?: (payload: WebSurfaceReconnectedPayload) => void;
   /** Callback invoked for `dstu-browser://*` native frontend events forwarded to Host. */
   onNativeEvent?: (event: string, payload: unknown) => void;
   /** Structured logger. */
   log?: (message: string) => void;
 }
 
-function unconfiguredCdpError(): Error {
-  return new Error(
+function createStructuredCdpError(
+  code: WebCdpErrorCode,
+  message: string,
+  details: Record<string, unknown>,
+): StructuredCdpError {
+  const err = new Error(message) as StructuredCdpError;
+  err.data = { code, message, details };
+  return err;
+}
+
+function unconfiguredCdpError(): StructuredCdpError {
+  const message =
     'Remote CDP browser is not configured for WebUI mode. '
     + 'Set DS_BROWSER_CDP_URL (for example, http://127.0.0.1:9222), '
     + 'configure Remote CDP Endpoint in Workbench Browser settings (desktop.workbenchBrowserCdpUrl), '
-    + 'or enable DS_BROWSER_AUTO_LAUNCH=1 with a local Chrome, Chromium, or Edge installation.',
-  );
+    + 'or enable DS_BROWSER_AUTO_LAUNCH=1 with a local Chrome, Chromium, or Edge installation.';
+  return createStructuredCdpError('CDP_NOT_CONFIGURED', message, {
+    envVar: 'DS_BROWSER_CDP_URL',
+    settingKey: 'desktop.workbenchBrowserCdpUrl',
+    autoLaunchEnv: 'DS_BROWSER_AUTO_LAUNCH=1',
+    hints: [
+      'Start Chrome/Chromium with --remote-debugging-port=9222 and set DS_BROWSER_CDP_URL=http://127.0.0.1:9222',
+      'Or configure Remote CDP Endpoint in Workbench Browser settings (desktop.workbenchBrowserCdpUrl)',
+      'Or start the WebUI server with DS_BROWSER_AUTO_LAUNCH=1 to auto-launch local headless Chromium',
+    ],
+  });
+}
+
+function autoLaunchBinaryMissingError(searchedPaths: readonly string[]): StructuredCdpError {
+  const message =
+    'DS_BROWSER_AUTO_LAUNCH=1 is enabled, but no local Chrome, Chromium, or Edge executable was found. '
+    + 'Install a Chromium-based browser, set DS_BROWSER_CHROMIUM_PATH, or set DS_BROWSER_CDP_URL to a running remote CDP endpoint.';
+  return createStructuredCdpError('CDP_AUTO_LAUNCH_BINARY_NOT_FOUND', message, {
+    envVar: 'DS_BROWSER_CDP_URL',
+    autoLaunchEnv: 'DS_BROWSER_AUTO_LAUNCH=1',
+    binaryPathEnv: 'DS_BROWSER_CHROMIUM_PATH',
+    searchedPaths: [...searchedPaths],
+    hints: [
+      'Set DS_BROWSER_CHROMIUM_PATH=/path/to/chrome to point directly to your browser executable',
+      'Or disable auto-launch and set DS_BROWSER_CDP_URL=http://127.0.0.1:9222',
+    ],
+  });
+}
+
+function classifyCdpConnectionError(
+  error: unknown,
+  endpoint: string,
+  autoLaunchEnabled: boolean,
+): StructuredCdpError {
+  if (
+    error instanceof Error &&
+    typeof (error as { data?: { code?: unknown } }).data?.code === 'string'
+  ) {
+    return error as StructuredCdpError;
+  }
+  const cause = error instanceof Error ? error.message : String(error);
+  let code: WebCdpErrorCode = 'CDP_CONNECTION_FAILED';
+  if (/ECONNREFUSED|connection refused/i.test(cause)) {
+    code = 'CDP_CONNECTION_REFUSED';
+  } else if (/timed?\s*out/i.test(cause)) {
+    code = 'CDP_CONNECTION_TIMEOUT';
+  } else if (/\/json\/(version|list)|target discovery|attachable page target/i.test(cause)) {
+    code = 'CDP_DISCOVERY_FAILED';
+  }
+  const message = `Failed to connect to Remote CDP endpoint (${endpoint}): ${cause}`;
+  return createStructuredCdpError(code, message, {
+    endpoint,
+    cause,
+    autoLaunchEnabled,
+    envVar: 'DS_BROWSER_CDP_URL',
+    settingKey: 'desktop.workbenchBrowserCdpUrl',
+    autoLaunchEnv: 'DS_BROWSER_AUTO_LAUNCH=1',
+    hints: [
+      `Verify Chromium is running with --remote-debugging-port and reachable at ${endpoint}`,
+      'If running locally without a manually launched browser, start WebUI with DS_BROWSER_AUTO_LAUNCH=1',
+    ],
+  });
 }
 
 function candidateChromiumBinaries(
@@ -257,8 +385,15 @@ export class WebBrowserBridge {
   private readonly autoLaunch: boolean;
   private readonly chromiumBinaryPath?: string;
   private readonly profileRootDir?: string;
+  private readonly maxInFlightFrames: number;
+  private readonly reconnectEnabled: boolean;
+  private readonly reconnectMaxAttempts: number;
+  private readonly reconnectBaseDelayMs: number;
+  private readonly reconnectMaxDelayMs: number;
   private readonly surfaceFactory?: (options: RemoteCdpSurfaceOptions) => RemoteCdpBrowserSurface;
   private readonly onScreencastFrame?: (frame: WebScreencastPayload) => void;
+  private readonly onSurfaceDisconnected?: (payload: WebSurfaceDisconnectedPayload) => void;
+  private readonly onSurfaceReconnected?: (payload: WebSurfaceReconnectedPayload) => void;
   private readonly onNativeEvent?: (event: string, payload: unknown) => void;
   private readonly log: (message: string) => void;
 
@@ -269,6 +404,17 @@ export class WebBrowserBridge {
   private launchedEndpoint: string | null = null;
   private agentNavigationPolicy: AgentNavigationPolicy | null = null;
 
+  private activeBrowserSessionId: string | null = null;
+  private lastCreateOptions: BrowserSurfaceCreateOptions | null = null;
+  private lastSentFrameSeq = 0;
+  private lastAckedFrameSeq = 0;
+  private pendingLatestFrame: Omit<WebScreencastPayload, 'frameSeq'> | null = null;
+  private droppedFrameCount = 0;
+
+  private suppressDisconnectHandling = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+
   constructor(options: WebBrowserBridgeOptions = {}) {
     this.configuredCdpUrl = (options.cdpUrl ?? process.env.DS_BROWSER_CDP_URL ?? '').trim();
     this.resolveConfiguredCdpUrl = options.resolveConfiguredCdpUrl;
@@ -276,8 +422,27 @@ export class WebBrowserBridge {
     this.autoLaunch = options.autoLaunch ?? (envAuto === '1' || envAuto === 'true');
     this.chromiumBinaryPath = options.chromiumBinaryPath;
     this.profileRootDir = options.profileRootDir;
+    this.maxInFlightFrames = Math.max(
+      1,
+      Math.floor(options.maxInFlightFrames ?? DEFAULT_MAX_IN_FLIGHT_FRAMES),
+    );
+    this.reconnectEnabled = options.reconnect?.enabled ?? true;
+    this.reconnectMaxAttempts = Math.max(
+      0,
+      Math.floor(options.reconnect?.maxAttempts ?? DEFAULT_RECONNECT_MAX_ATTEMPTS),
+    );
+    this.reconnectBaseDelayMs = Math.max(
+      10,
+      Math.floor(options.reconnect?.baseDelayMs ?? DEFAULT_RECONNECT_BASE_DELAY_MS),
+    );
+    this.reconnectMaxDelayMs = Math.max(
+      this.reconnectBaseDelayMs,
+      Math.floor(options.reconnect?.maxDelayMs ?? DEFAULT_RECONNECT_MAX_DELAY_MS),
+    );
     this.surfaceFactory = options.surfaceFactory;
     this.onScreencastFrame = options.onScreencastFrame;
+    this.onSurfaceDisconnected = options.onSurfaceDisconnected;
+    this.onSurfaceReconnected = options.onSurfaceReconnected;
     this.onNativeEvent = options.onNativeEvent;
     this.log = options.log ?? (() => undefined);
   }
@@ -288,6 +453,45 @@ export class WebBrowserBridge {
 
   hasActiveSurface(): boolean {
     return this.surface !== null && this.surface.hasContentWindow();
+  }
+
+  getActiveBrowserSessionId(): string | null {
+    return this.activeBrowserSessionId;
+  }
+
+  ackScreencastFrame(frameSeq: number, browserSessionId?: string): void {
+    if (!Number.isFinite(frameSeq)) return;
+    if (
+      typeof browserSessionId === 'string' &&
+      browserSessionId !== '' &&
+      this.activeBrowserSessionId !== null &&
+      browserSessionId !== this.activeBrowserSessionId
+    ) {
+      return;
+    }
+    const normalized = Math.floor(frameSeq);
+    if (normalized > this.lastAckedFrameSeq) {
+      this.lastAckedFrameSeq = normalized;
+    }
+    this.flushPendingScreencastFrame();
+  }
+
+  getScreencastBackpressureStats(): {
+    lastSentFrameSeq: number;
+    lastAckedFrameSeq: number;
+    inFlight: number;
+    maxInFlightFrames: number;
+    hasBufferedLatest: boolean;
+    droppedFrameCount: number;
+  } {
+    return {
+      lastSentFrameSeq: this.lastSentFrameSeq,
+      lastAckedFrameSeq: this.lastAckedFrameSeq,
+      inFlight: Math.max(0, this.lastSentFrameSeq - this.lastAckedFrameSeq),
+      maxInFlightFrames: this.maxInFlightFrames,
+      hasBufferedLatest: this.pendingLatestFrame !== null,
+      droppedFrameCount: this.droppedFrameCount,
+    };
   }
 
   async handleShellRequest(op: string, rawArgs: unknown): Promise<unknown> {
@@ -306,6 +510,15 @@ export class WebBrowserBridge {
       }
 
       case 'browser.createContentWindow': {
+        this.cancelReconnectTimer();
+        const sessionCandidate =
+          typeof args.browserSessionId === 'string' && args.browserSessionId.trim() !== ''
+            ? args.browserSessionId.trim()
+            : typeof args.sessionId === 'string' && args.sessionId.trim() !== ''
+              ? args.sessionId.trim()
+              : null;
+        this.activeBrowserSessionId = sessionCandidate;
+        this.resetScreencastBackpressure();
         const createOptions: BrowserSurfaceCreateOptions = {
           url: requireString(args, 'url'),
           title: typeof args.title === 'string' ? args.title : 'Browser',
@@ -317,11 +530,14 @@ export class WebBrowserBridge {
           ...(typeof args.headless === 'boolean' ? { headless: args.headless } : {}),
         };
         const surface = await this.ensureSurface(createOptions.profileDir);
+        const attemptedEndpoint = this.surfaceEndpoint ?? '';
         try {
           if (this.agentNavigationPolicy !== null) {
             await surface.setAgentNavigationPolicy(this.agentNavigationPolicy);
           }
           await surface.createContentWindow(createOptions);
+          this.lastCreateOptions = { ...createOptions };
+          this.reconnectAttempt = 0;
           await this.startSurfaceScreencast(surface);
           return null;
         } catch (error) {
@@ -329,14 +545,20 @@ export class WebBrowserBridge {
           this.unsubscribeSurface = null;
           this.surface = null;
           this.surfaceEndpoint = null;
+          this.suppressDisconnectHandling = true;
           try {
             await surface.destroyContentWindow();
           } catch (destroyError) {
             this.log(
               `[web-browser] cleanup after createContentWindow failure ignored: ${destroyError instanceof Error ? destroyError.message : String(destroyError)}`,
             );
+          } finally {
+            this.suppressDisconnectHandling = false;
           }
-          throw error;
+          if (error instanceof Error && /^navigation_blocked:/i.test(error.message)) {
+            throw error;
+          }
+          throw classifyCdpConnectionError(error, attemptedEndpoint, this.autoLaunch);
         }
       }
 
@@ -386,6 +608,13 @@ export class WebBrowserBridge {
         if (typeof args.annotate === 'boolean') shotOptions.annotate = args.annotate;
         if (typeof args.maxWidth === 'number' && Number.isFinite(args.maxWidth)) shotOptions.maxWidth = args.maxWidth;
         if (typeof args.quality === 'number' && Number.isFinite(args.quality)) shotOptions.quality = args.quality;
+        if (
+          Array.isArray(args.region) &&
+          args.region.length === 4 &&
+          args.region.every((v) => typeof v === 'number' && Number.isFinite(v))
+        ) {
+          shotOptions.region = args.region as [number, number, number, number];
+        }
         return this.requireActiveSurface().screenshot(shotOptions);
       }
 
@@ -460,14 +689,58 @@ export class WebBrowserBridge {
       }
 
       case 'browser.extractContent': {
-        const extractOptions: { maxChars?: number; startIndex?: number } = {};
+        const extractOptions: Parameters<RemoteCdpBrowserSurface['extractContent']>[0] = {};
         if (typeof args.maxChars === 'number' && Number.isFinite(args.maxChars)) {
           extractOptions.maxChars = args.maxChars;
         }
         if (typeof args.startIndex === 'number' && Number.isFinite(args.startIndex)) {
           extractOptions.startIndex = args.startIndex;
         }
+        if (
+          args.mode === 'article' ||
+          args.mode === 'table' ||
+          args.mode === 'list' ||
+          args.mode === 'formula' ||
+          args.mode === 'metadata' ||
+          args.mode === 'pdf_bytes'
+        ) {
+          extractOptions.mode = args.mode;
+        }
         return this.requireActiveSurface().extractContent(extractOptions);
+      }
+
+      case 'browser.handleDialog': {
+        return this.requireActiveSurface().handleDialog({
+          accept: args.accept !== false,
+          ...(typeof args.promptText === 'string' ? { promptText: args.promptText } : {}),
+        });
+      }
+
+      case 'browser.highlightNode': {
+        return this.requireActiveSurface().highlightNode({
+          ...(typeof args.ref === 'string' ? { ref: args.ref } : {}),
+          ...(typeof args.backendNodeId === 'number' && Number.isFinite(args.backendNodeId)
+            ? { backendNodeId: args.backendNodeId }
+            : {}),
+          ...(typeof args.durationMs === 'number' && Number.isFinite(args.durationMs)
+            ? { durationMs: args.durationMs }
+            : {}),
+        });
+      }
+
+      case 'browser.hideHighlight': {
+        if (this.surface !== null) {
+          await this.surface.hideHighlight();
+        }
+        return null;
+      }
+
+      case 'browser.screencastAck': {
+        this.ackScreencastFrame(
+          requireFiniteNumber(args.frameSeq, 'frameSeq'),
+          typeof args.browserSessionId === 'string' ? args.browserSessionId : undefined,
+        );
+        return null;
       }
 
       case 'browser.setInputFiles': {
@@ -594,11 +867,15 @@ export class WebBrowserBridge {
   }
 
   async invalidateSurface(): Promise<void> {
+    this.cancelReconnectTimer();
+    this.lastCreateOptions = null;
     await this.destroySurface();
     await this.stopLaunchedProcess();
   }
 
   async dispose(): Promise<void> {
+    this.cancelReconnectTimer();
+    this.lastCreateOptions = null;
     await this.destroySurface();
     await this.stopLaunchedProcess();
   }
@@ -616,13 +893,22 @@ export class WebBrowserBridge {
       if (this.surfaceEndpoint === endpoint && this.surface.hasContentWindow()) {
         return this.surface;
       }
-      await this.destroySurface();
+      await this.destroySurface({ preserveSessionMetadata: true });
     }
     if (this.launchedProcess !== null && endpoint !== this.launchedEndpoint) {
       await this.stopLaunchedProcess();
     }
     const surfaceOptions: RemoteCdpSurfaceOptions = {
       endpoint,
+      onDisconnected: (reason) => {
+        this.handleSurfaceDisconnected(endpoint, reason);
+      },
+      onDialogOpening: (dialog) => {
+        this.onNativeEvent?.(BROWSER_JAVASCRIPT_DIALOG_EVENT, {
+          ...dialog,
+          ...(this.activeBrowserSessionId ? { browserSessionId: this.activeBrowserSessionId } : {}),
+        });
+      },
       log: (level, message) => {
         if (level === 'warn' || level === 'error') {
           this.log(`[web-browser:${level}] ${message}`);
@@ -654,12 +940,13 @@ export class WebBrowserBridge {
     if (!this.onScreencastFrame) return;
     try {
       await surface.startScreencast((frame: BrowserScreencastFrame) => {
-        this.onScreencastFrame?.({
+        this.emitOrBufferScreencastFrame({
           data: frame.dataBase64,
           mimeType: frame.mimeType,
           width: frame.width,
           height: frame.height,
           timestamp: frame.timestamp ?? Date.now(),
+          ...(this.activeBrowserSessionId !== null ? { browserSessionId: this.activeBrowserSessionId } : {}),
         });
       });
     } catch (error) {
@@ -667,18 +954,149 @@ export class WebBrowserBridge {
     }
   }
 
-  private async destroySurface(): Promise<boolean> {
+  private resetScreencastBackpressure(): void {
+    this.lastSentFrameSeq = 0;
+    this.lastAckedFrameSeq = 0;
+    this.pendingLatestFrame = null;
+    this.droppedFrameCount = 0;
+  }
+
+  private emitOrBufferScreencastFrame(frame: Omit<WebScreencastPayload, 'frameSeq'>): void {
+    if (!this.onScreencastFrame) return;
+    if (this.lastSentFrameSeq - this.lastAckedFrameSeq >= this.maxInFlightFrames) {
+      if (this.pendingLatestFrame !== null) {
+        this.droppedFrameCount += 1;
+      }
+      this.pendingLatestFrame = frame;
+      return;
+    }
+    this.lastSentFrameSeq += 1;
+    this.onScreencastFrame({
+      ...frame,
+      frameSeq: this.lastSentFrameSeq,
+    });
+  }
+
+  private flushPendingScreencastFrame(): void {
+    if (!this.onScreencastFrame || this.pendingLatestFrame === null) return;
+    if (this.lastSentFrameSeq - this.lastAckedFrameSeq >= this.maxInFlightFrames) return;
+    const next = this.pendingLatestFrame;
+    this.pendingLatestFrame = null;
+    this.lastSentFrameSeq += 1;
+    this.onScreencastFrame({
+      ...next,
+      frameSeq: this.lastSentFrameSeq,
+    });
+  }
+
+  private cancelReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private handleSurfaceDisconnected(endpoint: string, reason: string): void {
+    if (this.suppressDisconnectHandling) return;
+    this.surface = null;
+    this.surfaceEndpoint = null;
+    this.unsubscribeSurface?.();
+    this.unsubscribeSurface = null;
+    this.resetScreencastBackpressure();
+
+    const canReconnect =
+      this.reconnectEnabled &&
+      this.lastCreateOptions !== null &&
+      this.reconnectAttempt < this.reconnectMaxAttempts;
+
+    if (!canReconnect) {
+      this.onSurfaceDisconnected?.({
+        ...(this.activeBrowserSessionId !== null ? { browserSessionId: this.activeBrowserSessionId } : {}),
+        endpoint,
+        reason,
+        reconnecting: false,
+        attempt: this.reconnectAttempt,
+        maxAttempts: this.reconnectMaxAttempts,
+        nextRetryMs: null,
+      });
+      return;
+    }
+
+    const delayMs = Math.min(
+      this.reconnectMaxDelayMs,
+      this.reconnectBaseDelayMs * 2 ** this.reconnectAttempt,
+    );
+    this.reconnectAttempt += 1;
+    const attempt = this.reconnectAttempt;
+
+    this.onSurfaceDisconnected?.({
+      ...(this.activeBrowserSessionId !== null ? { browserSessionId: this.activeBrowserSessionId } : {}),
+      endpoint,
+      reason,
+      reconnecting: true,
+      attempt,
+      maxAttempts: this.reconnectMaxAttempts,
+      nextRetryMs: delayMs,
+    });
+
+    this.cancelReconnectTimer();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.attemptReconnect(endpoint, attempt);
+    }, delayMs);
+    this.reconnectTimer.unref?.();
+  }
+
+  private async attemptReconnect(previousEndpoint: string, attempt: number): Promise<void> {
+    const createOptions = this.lastCreateOptions;
+    if (createOptions === null) return;
+    try {
+      const surface = await this.ensureSurface(createOptions.profileDir);
+      const activeEndpoint = this.surfaceEndpoint ?? previousEndpoint;
+      if (this.agentNavigationPolicy !== null) {
+        await surface.setAgentNavigationPolicy(this.agentNavigationPolicy);
+      }
+      await surface.createContentWindow(createOptions);
+      await this.startSurfaceScreencast(surface);
+      this.reconnectAttempt = 0;
+      this.onSurfaceReconnected?.({
+        ...(this.activeBrowserSessionId !== null ? { browserSessionId: this.activeBrowserSessionId } : {}),
+        endpoint: activeEndpoint,
+        attempt,
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.log(`[web-browser] reconnect attempt ${attempt}/${this.reconnectMaxAttempts} failed: ${reason}`);
+      this.surface = null;
+      this.surfaceEndpoint = null;
+      this.unsubscribeSurface?.();
+      this.unsubscribeSurface = null;
+      this.handleSurfaceDisconnected(previousEndpoint, reason);
+    }
+  }
+
+  private async destroySurface(options?: { preserveSessionMetadata?: boolean }): Promise<boolean> {
+    if (!options?.preserveSessionMetadata) {
+      this.cancelReconnectTimer();
+      this.lastCreateOptions = null;
+      this.activeBrowserSessionId = null;
+      this.reconnectAttempt = 0;
+    }
+    this.resetScreencastBackpressure();
     const surface = this.surface;
     this.surface = null;
     this.surfaceEndpoint = null;
     this.unsubscribeSurface?.();
     this.unsubscribeSurface = null;
     if (surface === null) return false;
+    this.suppressDisconnectHandling = true;
     try {
       return await surface.destroyContentWindow();
     } catch (error) {
       this.log(`[web-browser] destroyContentWindow error: ${error instanceof Error ? error.message : String(error)}`);
       return false;
+    } finally {
+      this.suppressDisconnectHandling = false;
     }
   }
 
@@ -706,7 +1124,10 @@ export class WebBrowserBridge {
     }
     const binary = findLocalChromiumBinary(this.chromiumBinaryPath);
     if (binary === null) {
-      throw unconfiguredCdpError();
+      const searched = this.chromiumBinaryPath?.trim()
+        ? [this.chromiumBinaryPath.trim()]
+        : candidateChromiumBinaries();
+      throw autoLaunchBinaryMissingError(searched);
     }
     return this.launchHeadlessChromium(binary, requestedProfileDir);
   }
@@ -774,19 +1195,58 @@ export class WebBrowserBridge {
       };
 
       const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        const message =
+          `Auto-launched Chromium exited before exposing a CDP endpoint (code=${String(code)}, signal=${String(signal)}). `
+          + 'Check DS_BROWSER_AUTO_LAUNCH=1 environment permissions or specify DS_BROWSER_CDP_URL.';
         fail(
-          new Error(
-            `Auto-launched Chromium exited before exposing a CDP endpoint (code=${String(code)}, signal=${String(signal)})`,
-          ),
+          createStructuredCdpError('CDP_AUTO_LAUNCH_FAILED', message, {
+            binary,
+            exitCode: code,
+            signal,
+            autoLaunchEnv: 'DS_BROWSER_AUTO_LAUNCH=1',
+            envVar: 'DS_BROWSER_CDP_URL',
+            hints: [
+              'Ensure the Chromium binary can run headless in this environment (e.g. sandbox/shared memory limits)',
+              'Or launch Chrome manually with --remote-debugging-port=9222 and set DS_BROWSER_CDP_URL',
+            ],
+          }),
         );
       };
 
       const onError = (error: Error) => {
-        fail(new Error(`Failed to auto-launch Chromium (${binary}): ${error.message}`));
+        const message =
+          `Failed to auto-launch Chromium (${binary}): ${error.message}. `
+          + 'Verify DS_BROWSER_CHROMIUM_PATH or disable DS_BROWSER_AUTO_LAUNCH=1 and set DS_BROWSER_CDP_URL.';
+        fail(
+          createStructuredCdpError('CDP_AUTO_LAUNCH_FAILED', message, {
+            binary,
+            cause: error.message,
+            autoLaunchEnv: 'DS_BROWSER_AUTO_LAUNCH=1',
+            binaryPathEnv: 'DS_BROWSER_CHROMIUM_PATH',
+            envVar: 'DS_BROWSER_CDP_URL',
+            hints: [
+              'Verify execute permissions on the Chromium binary',
+              'Or set DS_BROWSER_CDP_URL to an externally managed Chromium CDP endpoint',
+            ],
+          }),
+        );
       };
 
       const timer = setTimeout(() => {
-        fail(new Error(`Timed out after ${CHROMIUM_LAUNCH_TIMEOUT_MS}ms waiting for Chromium CDP endpoint`));
+        const message =
+          `Timed out after ${CHROMIUM_LAUNCH_TIMEOUT_MS}ms waiting for auto-launched Chromium CDP endpoint (DS_BROWSER_AUTO_LAUNCH=1).`;
+        fail(
+          createStructuredCdpError('CDP_AUTO_LAUNCH_TIMEOUT', message, {
+            binary,
+            timeoutMs: CHROMIUM_LAUNCH_TIMEOUT_MS,
+            autoLaunchEnv: 'DS_BROWSER_AUTO_LAUNCH=1',
+            envVar: 'DS_BROWSER_CDP_URL',
+            hints: [
+              'Check if Chromium is blocked by OS firewall/sandbox dialogs on first launch',
+              'Or start Chrome manually with --remote-debugging-port=9222 and set DS_BROWSER_CDP_URL',
+            ],
+          }),
+        );
       }, CHROMIUM_LAUNCH_TIMEOUT_MS);
       timer.unref?.();
 

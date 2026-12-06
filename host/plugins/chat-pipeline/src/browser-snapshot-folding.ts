@@ -1,10 +1,11 @@
 /**
  * Sliding-window browser snapshot folding for request-local LLM histories.
  *
- * Keeps the most recent N (default 2) browser snapshot / extract_content tool
- * outputs intact and folds older ones down to a single compact summary line
+ * Keeps the most recent N (default 2) browser snapshot / extract_content /
+ * `builtin-browser_batch` (top-level `snapshot` with `kind="browser_snapshot"`)
+ * tool outputs intact and folds older ones down to a single compact summary line
  * while preserving tool-call metadata (`ok`, `url`, `title`, `action`, `ref`,
- * `session_id`, `ref_epoch`, etc.).
+ * `steps`, `halted_reason`, `session_id`, `ref_epoch`, etc.).
  *
  * Non-destructive: never mutates the caller's message array or persisted DB
  * messages. 100% Web-API portable (no Node builtins or globals).

@@ -43,6 +43,171 @@ export interface ToolHookContext {
   variantId: string | null; skillStateVersion: number | null; roundId: string | null;
   skillPackageRoots: Record<string, string> | null; executionAllowedTools: string[] | null;
   cancellation: AbortSignal | null; memoryEnabled: boolean; ragEnabled: boolean; webSearchEnabled: boolean;
+  /** Optional exact-origin allowlist (`https://host[:port]`) exempt from HIGH_CONFIDENTIALITY outbound escalation. */
+  egressAllowlistOrigins?: readonly string[] | null;
+}
+
+const HIGH_CONFIDENTIALITY_TTL_MS = 60 * 60 * 1000;
+const HIGH_CONFIDENTIALITY_MAX_ENTRIES = 256;
+const highConfidentialityTurns = new Map<string, { source: string; at: number }>();
+const turnTaintKey = (sessionId: string, messageId: string) => `${sessionId}\u0000${messageId}`;
+
+const LOCAL_PRIVATE_READ_TOOLS = new Set([
+  'resource_read',
+  'rag_search',
+  'unified_search',
+  'multimodal_search',
+  'note_read',
+  'note_get',
+  'memory_read',
+  'memory_list',
+  'chatanki_get_cards',
+  'file_read',
+  'read_file',
+]);
+
+const OUTBOUND_SENSITIVE_TOOLS = new Set([
+  'browser_open',
+  'browser_navigate',
+  'browser_click',
+  'browser_type',
+  'browser_press_key',
+  'browser_select_option',
+  'browser_file_upload',
+  'browser_batch',
+  'web_fetch',
+  'web_search',
+]);
+
+/** Marks a turn as carrying local private study/knowledge data (`HIGH_CONFIDENTIALITY`). */
+export function markHighConfidentialityTurn(sessionId: string, messageId: string, source: string): void {
+  if (!sessionId || !messageId) return;
+  const key = turnTaintKey(sessionId, messageId);
+  highConfidentialityTurns.delete(key);
+  highConfidentialityTurns.set(key, { source, at: Date.now() });
+  while (highConfidentialityTurns.size > HIGH_CONFIDENTIALITY_MAX_ENTRIES) {
+    highConfidentialityTurns.delete(highConfidentialityTurns.keys().next().value!);
+  }
+}
+
+/** Returns the local private data source that tainted this turn, or null. */
+export function highConfidentialitySource(sessionId: string, messageId: string): string | null {
+  const key = turnTaintKey(sessionId, messageId);
+  const entry = highConfidentialityTurns.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at > HIGH_CONFIDENTIALITY_TTL_MS) {
+    highConfidentialityTurns.delete(key);
+    return null;
+  }
+  return entry.source;
+}
+
+/** Tests only. */
+export function resetHighConfidentialityTurnsForTest(): void {
+  highConfidentialityTurns.clear();
+}
+
+export function isLocalPrivateReadTool(toolName: string): boolean {
+  return LOCAL_PRIVATE_READ_TOOLS.has(canonicalShortName(toolName));
+}
+
+function normalizeExactOrigin(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function extractTargetOrigin(args: JsonValue): string | null {
+  if (!isObject(args)) return null;
+  const raw = typeof args.url === 'string'
+    ? args.url
+    : typeof args.target_url === 'string'
+      ? args.target_url
+      : typeof args.origin === 'string'
+        ? args.origin
+        : null;
+  return raw === null ? null : normalizeExactOrigin(raw);
+}
+
+/**
+ * Returns true if `toolName` can exfiltrate data to an external destination that is
+ * NOT explicitly present in `allowlistedOrigins` (exact origin match only).
+ */
+export function isOutboundSensitiveTool(
+  toolName: string,
+  args: JsonValue,
+  allowlistedOrigins?: readonly string[] | null,
+  isExternalMcp = false,
+): boolean {
+  if (isExternalMcp) return true;
+  const shortName = canonicalShortName(toolName);
+  if (!OUTBOUND_SENSITIVE_TOOLS.has(shortName)) return false;
+  if (allowlistedOrigins && allowlistedOrigins.length > 0) {
+    const targetOrigin = extractTargetOrigin(args);
+    if (targetOrigin !== null) {
+      const normalized = new Set(
+        allowlistedOrigins.map(origin => normalizeExactOrigin(origin) ?? origin.trim().toLowerCase()),
+      );
+      if (normalized.has(targetOrigin)) return false;
+    }
+  }
+  return true;
+}
+
+function truncateApprovalSnippet(value: string, maxLen = 60): string {
+  const singleLine = value.replace(/\s+/g, ' ').trim();
+  return singleLine.length <= maxLen ? singleLine : `${singleLine.slice(0, maxLen)}…`;
+}
+
+/** Formats each step of a `builtin-browser_batch` call into concise, line-by-line strings. */
+export function summarizeBrowserBatchSteps(args: JsonValue): string[] {
+  if (!isObject(args)) return [];
+  const rawSteps = Array.isArray(args.actions) ? args.actions : Array.isArray(args.steps) ? args.steps : null;
+  if (rawSteps === null || rawSteps.length === 0) return [];
+  return rawSteps.map((raw, index) => {
+    const stepNo = index + 1;
+    if (!isObject(raw)) return `${stepNo}. ${truncateApprovalSnippet(String(raw))}`;
+    const action = typeof raw.action === 'string'
+      ? raw.action
+      : typeof raw.type === 'string'
+        ? raw.type
+        : 'step';
+    const parts: string[] = [action];
+    const ref = typeof raw.ref === 'string' ? raw.ref.trim() : '';
+    if (ref !== '') parts.push(`ref=${ref}`);
+    const targetLabel = typeof raw.target_name === 'string'
+      ? raw.target_name
+      : typeof raw.name === 'string'
+        ? raw.name
+        : typeof raw.label === 'string'
+          ? raw.label
+          : '';
+    if (targetLabel.trim() !== '') parts.push(`目标="${truncateApprovalSnippet(targetLabel, 40)}"`);
+    const textVal = typeof raw.text === 'string'
+      ? raw.text
+      : typeof raw.value === 'string'
+        ? raw.value
+        : '';
+    if (textVal !== '') {
+      const masked = raw.sensitive === true || raw.secret === true ? '***' : truncateApprovalSnippet(textVal, 40);
+      parts.push(`内容="${masked}"`);
+    }
+    if (typeof raw.key === 'string' && raw.key.trim() !== '') parts.push(`key=${raw.key.trim()}`);
+    if (typeof raw.direction === 'string' && raw.direction.trim() !== '') parts.push(`direction=${raw.direction.trim()}`);
+    if (raw.submit === true) parts.push('submit=true');
+    return `${stepNo}. ${parts.join(' ')}`;
+  });
+}
+
+/** Builds a multi-line approval description for `builtin-browser_batch`, listing every step. */
+export function formatBrowserBatchApprovalDescription(args: JsonValue, fallbackDescription?: string): string {
+  const steps = summarizeBrowserBatchSteps(args);
+  if (steps.length === 0) return fallbackDescription ?? '批量浏览器操作';
+  return `批量浏览器操作（共 ${steps.length} 步）：\n${steps.join('\n')}`;
 }
 
 /** Plan state written through the L04 owner (types.rs PlanAuthorityState). */
@@ -231,14 +396,21 @@ export class ApprovalGateHook {
     if (tainted !== null) {
       log.info(`[ChatV2::pipeline] external plugin data in this turn (${tainted}): approval forced for ${highSensitivity ? 'high-sensitivity' : 'write'} tool '${call.name}'`);
     }
-    const approvalRequired = tainted !== null || (planCovers ? false
+    const confidentialitySource = highConfidentialitySource(ctx.sessionId, ctx.messageId);
+    const confidentialityEscalated = confidentialitySource !== null
+      && isOutboundSensitiveTool(call.name, call.arguments, ctx.egressAllowlistOrigins, isExternalMcp);
+    if (confidentialityEscalated) {
+      log.info(`[ChatV2::pipeline] HIGH_CONFIDENTIALITY taint in this turn (${confidentialitySource}): escalating outbound tool '${call.name}' to high-sensitivity approval`);
+    }
+    const approvalRequired = tainted !== null || confidentialityEscalated || (planCovers ? false
       : requiresToolApproval(authority, sensitivity, effective, guardAsks, isExternalMcp, privilege));
     if (privilege && approvalRequired && authority.authorityMode === 'craft'
       && (authority.permissionPreset === 'full_access' || authority.permissionPreset === 'danger_full_access')) {
       log.info(`[ChatV2::audit] privilege_escalation=true approval_forced=true permission_preset=${authority.permissionPreset} session=${ctx.sessionId} tool_call_id=${call.id} tool=${call.name}`);
     }
     let satisfied = false;
-    const trusted = !guardAsks && tainted === null && ports.trustedAutomationPreauthorized(ctx.sessionId, call.name, call.arguments);
+    const trusted = !guardAsks && tainted === null && !confidentialityEscalated
+      && ports.trustedAutomationPreauthorized(ctx.sessionId, call.name, call.arguments);
     if (trusted && approvalRequired) {
       satisfied = true;
       log.info(`[ChatV2::pipeline] trusted_automation_preauthorized: skipping ApprovalManager for tool '${call.name}' (session=${ctx.sessionId}, tool_call_id=${call.id}, sensitivity=${effective === null ? 'None' : `Some(${cap(effective)})`})`);
@@ -250,7 +422,8 @@ export class ApprovalGateHook {
         return block('审批服务不可用，已阻止中高风险工具执行');
       }
       const irreversible = ports.neverRememberApproval(call.name, approvalArguments);
-      const canRemember = !guardAsks && tainted === null && authority.authorityMode === 'craft' && authority.permissionPreset === 'relaxed'
+      const canRemember = !guardAsks && tainted === null && !confidentialityEscalated
+        && authority.authorityMode === 'craft' && authority.permissionPreset === 'relaxed'
         && sensitivity === 'medium' && effective === 'medium' && !irreversible;
       const remembered = canRemember ? manager.checkSessionRemembered(ctx.sessionId, call.name, approvalArguments) : null;
       if (remembered !== null) {
@@ -258,10 +431,17 @@ export class ApprovalGateHook {
         if (!remembered) return block('用户已拒绝此工具执行');
         satisfied = true;
       } else {
-        const actual: ToolSensitivity = guardAsks || sensitivity === 'high' || effective === 'high' ? 'high'
+        const actual: ToolSensitivity = guardAsks || confidentialityEscalated || sensitivity === 'high' || effective === 'high' ? 'high'
           : effective ?? sensitivity ?? 'medium';
         const preset: PermissionPreset = authority.authorityMode === 'craft' ? authority.permissionPreset : 'cautious';
-        const outcome = await this.requestToolApproval(ctx, approvalArguments, actual, preset, manager);
+        const outcome = await this.requestToolApproval(
+          ctx,
+          approvalArguments,
+          actual,
+          preset,
+          manager,
+          confidentialityEscalated ? confidentialitySource : null,
+        );
         switch (outcome.kind) {
           case 'approved': satisfied = true; break;
           case 'rejected': return block(outcome.reason === null ? '用户拒绝执行此工具' : `用户拒绝执行此工具。用户说明：${outcome.reason}`);
@@ -291,7 +471,7 @@ export class ApprovalGateHook {
       return block('执行前无法复核会话权限，已安全阻止工具执行');
     }
     const currentCovers = planBindingSatisfiesToolApproval(current, planKey, privilege, planJustApproved, new Date());
-    const currentRequired = tainted !== null || (!currentCovers
+    const currentRequired = tainted !== null || confidentialityEscalated || (!currentCovers
       && requiresToolApproval(current, sensitivity, effective, guardAsks, isExternalMcp, privilege));
     if (currentRequired && !satisfied) return block('会话审批策略在执行前发生变化，当前调用需要重新审批');
     const recheck = evaluateAuthorityGate(current, call.name, effective, planKey, new Date());
@@ -318,15 +498,23 @@ export class ApprovalGateHook {
 
   /** hooks.rs:1274 request_tool_approval */
   private async requestToolApproval(ctx: ToolHookContext, approvalArguments: JsonValue, sensitivity: ToolSensitivity,
-    preset: PermissionPreset, manager: ToolApprovalManagerPort): Promise<Outcome> {
+    preset: PermissionPreset, manager: ToolApprovalManagerPort, confidentialityTaint: string | null = null): Promise<Outcome> {
     const { ports, log } = this;
     const call = ctx.toolCall;
     const timeout = manager.defaultTimeout();
     const approvalBlockId = `approval_${call.id}`;
+    const baseDescription = manager.generateDescription(call.name, approvalArguments);
+    const isBrowserBatch = canonicalShortName(call.name) === 'browser_batch';
+    const batchSteps = isBrowserBatch ? summarizeBrowserBatchSteps(approvalArguments) : [];
+    const description = isBrowserBatch
+      ? formatBrowserBatchApprovalDescription(approvalArguments, baseDescription)
+      : baseDescription;
     const request = { sessionId: ctx.sessionId, toolCallId: call.id, toolName: call.name,
       arguments: ports.redactForDisplay(call.name, approvalArguments), sensitivity, permissionPreset: preset,
-      description: manager.generateDescription(call.name, approvalArguments), timeoutSeconds: timeout,
-      runtimeScope: ports.runtimeApprovalScope(call.name, approvalArguments, sensitivity) };
+      description, timeoutSeconds: timeout,
+      runtimeScope: ports.runtimeApprovalScope(call.name, approvalArguments, sensitivity),
+      ...(batchSteps.length > 0 ? { batchSteps } : {}),
+      ...(confidentialityTaint !== null ? { confidentialityTaint } : {}) };
     const pending = manager.registerWithPermissionPreset(ctx.sessionId, call.id, call.name, approvalArguments, preset, sensitivity);
     log.info(`[ChatV2::pipeline] Emitting tool approval request: tool=${call.name}, sensitivity=${cap(sensitivity)}`);
     log.debug(`[ChatV2::pipeline] tool approval block mapping: tool_block_id=${ctx.blockId}, approval_block_id=${approvalBlockId}`);
@@ -415,6 +603,9 @@ export class ApprovalGateHook {
 /** hooks.rs:1014–1104 TaskAuditHook::after_tool */
 export function taskAuditAfterTool(ctx: ToolHookContext, admission: ToolAdmission, result: ToolResultInfo, log: Log): void {
   const call = ctx.toolCall;
+  if (result.success && isLocalPrivateReadTool(call.name)) {
+    markHighConfidentialityTurn(ctx.sessionId, ctx.messageId, canonicalShortName(call.name));
+  }
   const authority = admission.authorityAdmission();
   if (authority !== null) {
     const [mode, preset] = authority;

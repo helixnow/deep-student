@@ -4,7 +4,15 @@
  * other turns and pure read-only / meta tools keep the preset's behaviour.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { ApprovalGateHook, type ApprovalGatePorts, type ToolHookContext } from '../src/approval-gate.ts';
+import {
+  ApprovalGateHook,
+  formatBrowserBatchApprovalDescription,
+  markHighConfidentialityTurn,
+  resetHighConfidentialityTurnsForTest,
+  taskAuditAfterTool,
+  type ApprovalGatePorts,
+  type ToolHookContext,
+} from '../src/approval-gate.ts';
 import { ToolAdmission } from '../src/hooks.ts';
 import { markExternalPluginData } from '../../agent-skills/api.ts';
 
@@ -73,5 +81,84 @@ describe('external plugin data forces approval of high-sensitivity and medium wr
     expect(highOutcome.kind).toBe('block');
     const medOutcome = await new ApprovalGateHook(ports('medium', register), log).beforeTool(context('msg_rejected', 'builtin-note_delete'), new ToolAdmission());
     expect(medOutcome.kind).toBe('block');
+  });
+});
+
+describe('browser_batch approval summary and confidentiality egress gate', () => {
+  it('renders step-by-step summary lines for builtin-browser_batch approval cards', async () => {
+    const register = vi.fn(async () => ({ approved: true, reason: null }));
+    const ctx = context('msg_batch', 'builtin-browser_batch');
+    ctx.toolCall.arguments = {
+      actions: [
+        { action: 'click', ref: 'e12', target_name: 'Search box' },
+        { action: 'type', ref: 'e12', text: 'linear algebra' },
+        { action: 'press_key', key: 'Enter', submit: true },
+      ],
+    };
+    const description = formatBrowserBatchApprovalDescription(ctx.toolCall.arguments);
+    expect(description).toContain('1. click ref=e12 目标="Search box"');
+    expect(description).toContain('2. type ref=e12 内容="linear algebra"');
+    expect(description).toContain('3. press_key key=Enter submit=true');
+
+    const outcome = await new ApprovalGateHook(ports('high', register, { preset: 'relaxed' }), log)
+      .beforeTool(ctx, new ToolAdmission());
+    expect(outcome).toEqual({ kind: 'proceed' });
+    const emitStart = (ctx.emitter as unknown as { emitStart: ReturnType<typeof vi.fn> }).emitStart;
+    expect(emitStart).toHaveBeenCalledWith(
+      'tool_approval_request',
+      'msg_batch',
+      'approval_call_1',
+      expect.objectContaining({
+        description,
+        batchSteps: [
+          '1. click ref=e12 目标="Search box"',
+          '2. type ref=e12 内容="linear algebra"',
+          '3. press_key key=Enter submit=true',
+        ],
+      }),
+      null,
+    );
+  });
+
+  it('escalates non-allowlisted outbound requests when HIGH_CONFIDENTIALITY is active', async () => {
+    resetHighConfidentialityTurnsForTest();
+    const register = vi.fn(async () => ({ approved: true, reason: null }));
+
+    const readCtx = context('msg_conf', 'builtin-resource_read');
+    taskAuditAfterTool(
+      readCtx,
+      new ToolAdmission(),
+      { toolCallId: 'c_read', toolName: 'builtin-resource_read', input: {}, output: { ok: true }, success: true },
+      log,
+    );
+
+    const outboundCtx = context('msg_conf', 'builtin-browser_navigate');
+    outboundCtx.toolCall.arguments = { url: 'https://example.org/docs' };
+    await expect(
+      new ApprovalGateHook(ports('medium', register, { preset: 'full_access', trustedAutomation: true }), log)
+        .beforeTool(outboundCtx, new ToolAdmission()),
+    ).resolves.toEqual({ kind: 'proceed' });
+    expect(register).toHaveBeenCalledTimes(1);
+    expect(register).toHaveBeenCalledWith(
+      'sess', 'call_1', 'builtin-browser_navigate', outboundCtx.toolCall.arguments, 'full_access', 'high',
+    );
+
+    register.mockClear();
+    const allowlistedCtx = context('msg_conf', 'builtin-browser_navigate');
+    allowlistedCtx.toolCall.arguments = { url: 'https://lms.example.edu/course/101' };
+    allowlistedCtx.egressAllowlistOrigins = ['https://lms.example.edu'];
+    await expect(
+      new ApprovalGateHook(ports('medium', register, { preset: 'full_access' }), log)
+        .beforeTool(allowlistedCtx, new ToolAdmission()),
+    ).resolves.toEqual({ kind: 'proceed' });
+    expect(register).not.toHaveBeenCalled();
+
+    markHighConfidentialityTurn('sess', 'msg_conf_2', 'note_read');
+    const localReadCtx = context('msg_conf_2', 'builtin-note_read');
+    await expect(
+      new ApprovalGateHook(ports('low', register, { preset: 'full_access' }), log)
+        .beforeTool(localReadCtx, new ToolAdmission()),
+    ).resolves.toEqual({ kind: 'proceed' });
+    expect(register).not.toHaveBeenCalled();
   });
 });

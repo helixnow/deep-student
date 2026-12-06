@@ -58,7 +58,7 @@ describe('built-in least-privilege browser subagent profile', () => {
       'builtin-web_search',
       'builtin-webpage_save',
     ];
-    expect(BROWSER_WORKER_TOOL_NAMES).toHaveLength(19);
+    expect(BROWSER_WORKER_TOOL_NAMES).toHaveLength(22);
     expect(BROWSER_WORKER_TOOL_NAMES).toContain('builtin-webpage_save');
     expect(workspaceProfile.allowedTools).toEqual(expectedTools);
     expect(orchestrationProfile.allowedTools).toEqual(expectedTools);

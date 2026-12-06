@@ -3,6 +3,46 @@
 /* eslint-disable */
 import type * as Shared from './_shared.ts';
 
+/** BrowserCaptureRegionRect */
+export type BrowserCaptureRegionRect = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+/** BrowserCaptureRegionResult */
+export type BrowserCaptureRegionResult = {
+  ok: boolean;
+  imageDataUrl?: string;
+  nodeSummary?: string;
+  error?: string;
+};
+/** BrowserGrantLocalAccessResult */
+export type BrowserGrantLocalAccessResult = {
+  ok: boolean;
+  grantedOrigin?: string;
+  error?: string;
+};
+/** BrowserHandleDialogResult */
+export type BrowserHandleDialogResult = {
+  ok: boolean;
+  error?: string;
+};
+/** BrowserImportDownloadToVfsResult */
+export type BrowserImportDownloadToVfsResult = {
+  ok: boolean;
+  resourceId?: string;
+  path?: string;
+  error?: string;
+};
+/** BrowserSavePageToVfsResult */
+export type BrowserSavePageToVfsResult = {
+  ok: boolean;
+  resourceId?: string;
+  path?: string;
+  title?: string;
+  error?: string;
+};
 /** dstu_browser::browser::events::BrowserClosedPayload */
 export type BrowserClosedPayload = {
   sessionId: string;
@@ -411,6 +451,33 @@ export interface Commands {
     result: BrowserStateResult;
     error: string;
   };
+  /** host/plugins/browser/index.ts:1 `browser_capture_region` */
+  browser_capture_region: {
+    args: {
+      sessionId?: string | null;
+      rect?: BrowserCaptureRegionRect | null;
+    };
+    result: BrowserCaptureRegionResult;
+    error: string;
+  };
+  /** host/plugins/browser/index.ts:1 `browser_reconnect_remote` */
+  browser_reconnect_remote: {
+    args: {
+      sessionId?: string | null;
+    };
+    result: { [key: string]: unknown };
+    error: string;
+  };
+  /** host/plugins/browser/index.ts:1 `browser_screencast_ack` */
+  browser_screencast_ack: {
+    args: {
+      sessionId: string;
+      timestamp?: number | null;
+      frameSessionId?: number | null;
+    };
+    result: null;
+    error: string;
+  };
   /** crates/dstu-browser/src/cmd/browser.rs:390 `browser_click` */
   browser_click: {
     args: {
@@ -493,6 +560,34 @@ export interface Commands {
   browser_get_surface_host_mode: {
     args: Record<string, never>;
     result: string;
+    error: string;
+  };
+  /** host/plugins/browser/index.ts:1 `browser_grant_local_access` */
+  browser_grant_local_access: {
+    args: {
+      origin: string;
+      scope: "session" | "once";
+    };
+    result: BrowserGrantLocalAccessResult;
+    error: string;
+  };
+  /** host/plugins/browser/index.ts:1 `browser_handle_dialog` */
+  browser_handle_dialog: {
+    args: {
+      sessionId?: string | null;
+      accept: boolean;
+      promptText?: string | null;
+    };
+    result: BrowserHandleDialogResult;
+    error: string;
+  };
+  /** host/plugins/browser/index.ts:1 `browser_import_download_to_vfs` */
+  browser_import_download_to_vfs: {
+    args: {
+      downloadId: string;
+      folderId?: string | null;
+    };
+    result: BrowserImportDownloadToVfsResult;
     error: string;
   };
   /** crates/dstu-browser/src/cmd/browser.rs:443 `browser_list_downloads` */
@@ -596,6 +691,15 @@ export interface Commands {
       cancel?: boolean | null;
     };
     result: BrowserResumeAgentControlResult;
+    error: string;
+  };
+  /** host/plugins/browser/index.ts:1 `browser_save_page_to_vfs` */
+  browser_save_page_to_vfs: {
+    args: {
+      sessionId?: string | null;
+      folderId?: string | null;
+    };
+    result: BrowserSavePageToVfsResult;
     error: string;
   };
   /** host/plugins/browser/index.ts:1 `browser_screenshot` */
@@ -1199,6 +1303,12 @@ export interface Events {
 export type CommandName = keyof Commands;
 export type BrowserBackCommandArgs = Commands['browser_back']['args'];
 export type BrowserBackCommandResult = Commands['browser_back']['result'];
+export type BrowserCaptureRegionCommandArgs = Commands['browser_capture_region']['args'];
+export type BrowserCaptureRegionCommandResult = Commands['browser_capture_region']['result'];
+export type BrowserReconnectRemoteCommandArgs = Commands['browser_reconnect_remote']['args'];
+export type BrowserReconnectRemoteCommandResult = Commands['browser_reconnect_remote']['result'];
+export type BrowserScreencastAckCommandArgs = Commands['browser_screencast_ack']['args'];
+export type BrowserScreencastAckCommandResult = Commands['browser_screencast_ack']['result'];
 export type BrowserClickCommandArgs = Commands['browser_click']['args'];
 export type BrowserClickCommandResult = Commands['browser_click']['result'];
 export type BrowserCloseCommandArgs = Commands['browser_close']['args'];
@@ -1219,6 +1329,12 @@ export type BrowserGetStateCommandArgs = Commands['browser_get_state']['args'];
 export type BrowserGetStateCommandResult = Commands['browser_get_state']['result'];
 export type BrowserGetSurfaceHostModeCommandArgs = Commands['browser_get_surface_host_mode']['args'];
 export type BrowserGetSurfaceHostModeCommandResult = Commands['browser_get_surface_host_mode']['result'];
+export type BrowserGrantLocalAccessCommandArgs = Commands['browser_grant_local_access']['args'];
+export type BrowserGrantLocalAccessCommandResult = Commands['browser_grant_local_access']['result'];
+export type BrowserHandleDialogCommandArgs = Commands['browser_handle_dialog']['args'];
+export type BrowserHandleDialogCommandResult = Commands['browser_handle_dialog']['result'];
+export type BrowserImportDownloadToVfsCommandArgs = Commands['browser_import_download_to_vfs']['args'];
+export type BrowserImportDownloadToVfsCommandResult = Commands['browser_import_download_to_vfs']['result'];
 export type BrowserListDownloadsCommandArgs = Commands['browser_list_downloads']['args'];
 export type BrowserListDownloadsCommandResult = Commands['browser_list_downloads']['result'];
 export type BrowserListTabsCommandArgs = Commands['browser_list_tabs']['args'];
@@ -1241,6 +1357,8 @@ export type BrowserRemoteInputCommandArgs = Commands['browser_remote_input']['ar
 export type BrowserRemoteInputCommandResult = Commands['browser_remote_input']['result'];
 export type BrowserResumeAgentControlCommandArgs = Commands['browser_resume_agent_control']['args'];
 export type BrowserResumeAgentControlCommandResult = Commands['browser_resume_agent_control']['result'];
+export type BrowserSavePageToVfsCommandArgs = Commands['browser_save_page_to_vfs']['args'];
+export type BrowserSavePageToVfsCommandResult = Commands['browser_save_page_to_vfs']['result'];
 export type BrowserScreenshotCommandArgs = Commands['browser_screenshot']['args'];
 export type BrowserScreenshotCommandResult = Commands['browser_screenshot']['result'];
 export type BrowserScrollCommandArgs = Commands['browser_scroll']['args'];

@@ -57,6 +57,8 @@ export function useBrowserSession(options?: {
   const pendingHandoff = useBrowserSessionStore((s) => s.pendingHandoff);
   const endedHandoffNotice = useBrowserSessionStore((s) => s.endedHandoffNotice);
   const handbackBusy = useBrowserSessionStore((s) => s.handbackBusy);
+  const remoteDisconnected = useBrowserSessionStore((s) => s.remoteDisconnected);
+  const remoteDisconnectReason = useBrowserSessionStore((s) => s.remoteDisconnectReason);
 
   const navigate = useBrowserSessionStore((s) => s.navigate);
   const back = useBrowserSessionStore((s) => s.back);
@@ -76,7 +78,9 @@ export function useBrowserSession(options?: {
   const switchTab = useBrowserSessionStore((s) => s.switchTab);
   const closeTab = useBrowserSessionStore((s) => s.closeTab);
   const sendRemoteInput = useBrowserSessionStore((s) => s.sendRemoteInput);
+  const reconnectRemote = useBrowserSessionStore((s) => s.reconnectRemote);
   const promoteToInteractive = useBrowserSessionStore((s) => s.promoteToInteractive);
+  const clearError = useBrowserSessionStore((s) => s.clearError);
 
   const handleGateChange = useCallback(
     (event: Event) => {
@@ -154,6 +158,8 @@ export function useBrowserSession(options?: {
     pendingHandoff,
     endedHandoffNotice,
     handbackBusy,
+    remoteDisconnected,
+    remoteDisconnectReason,
     navigate,
     back,
     forward,
@@ -172,7 +178,9 @@ export function useBrowserSession(options?: {
     switchTab,
     closeTab,
     sendRemoteInput,
+    reconnectRemote,
     promoteToInteractive,
+    clearError,
     hydrateFromRust,
   };
 }

@@ -291,7 +291,7 @@ export class FeatureFlagManager {
     add(disableFlag(newFeatureFlag('anki.fsrs_export_scheduling', 'FSRS 导出调度', 'anki')));
     add(enableFlag(newFeatureFlag('ui.workbench_browser', '学习桌面内置浏览器', 'ui')));
     add(withDependencies(
-      disableFlag(newFeatureFlag('tools.browser_agent', 'ChatV2 Agent 操控内置浏览器', 'tools')),
+      enableFlag(newFeatureFlag('tools.browser_agent', 'ChatV2 Agent 操控内置浏览器', 'tools')),
       ['ui.workbench_browser'],
     ));
     add(enableFlag(newFeatureFlag('tools.workbench_agent', 'ChatV2 Agent 操控学习桌面', 'tools')));

@@ -14,8 +14,8 @@ export const browserToolsSkill: SkillDefinition = {
   id: 'browser-tools',
   name: 'browser-tools',
   description:
-    '内置浏览器操控：在用户可见的共享网页会话中查看已共享标签页、打开、导航、AXTree 快照、正文提取、按需截图、点击、输入、悬停、按键、下拉选择、等待、滚动、多标签页管理与日志观测。静态只读内容请优先用 web-fetch；登录密码/验证码由用户手动接管并点击「我已完成，继续」交回，Agent 不得代填。',
-  version: '2.1.0',
+    '内置浏览器操控：在共享网页会话中查看已共享标签页、打开、导航、AXTree 快照、正文提取、按需截图、受控批处理（≤5 步）、点击、输入、等待、滚动、一键存入学习空间、导入已下载学习文档、多标签管理与日志观测。静态只读页优先用 web-fetch；密码/验证码由用户手动接管并点击「我已完成，继续」交回。',
+  version: '2.2.0',
   author: 'Deep Student',
   priority: 8,
   location: 'builtin',
@@ -59,9 +59,9 @@ export const browserToolsSkill: SkillDefinition = {
 
 ## 推荐循环与最佳实践
 
-1. **先读 AXTree 快照，再动作**：已共享标签页直接 \`builtin-browser_snapshot\`；需要新开网址时再 \`builtin-browser_open\`（High 审批，默认附带 snapshot）；多步连续操作中优先开启 \`diff: true\` / \`diff_snapshot: true\`，仅返回增量变化以显著节省 token。
-2. **阅读长文与论文**：对已打开（含需登录）的文章、论文或文档页，优先调用 \`builtin-browser_extract_content\` 提取干净 Markdown 正文；需要沉淀到知识库时配合 \`builtin-webpage_save\`（index-webpage）入库 VFS。
-3. **按需视觉截图**：仅在需要确认图表、Canvas、数学公式或视觉排版时调用 \`builtin-browser_screenshot\`（可设 \`annotate: true\` 叠加 ref 标注）；常规交互坚持使用 snapshot \`ref\`，仅在无可用语义节点时以 \`builtin-browser_click({ x, y })\` 作为视觉兜底。
+1. **先读 AXTree 快照，再动作**：已共享标签页直接 \`builtin-browser_snapshot\`；需要新开网址时再 \`builtin-browser_open\`（High 审批，默认附带 snapshot）；连续交互优先用 \`builtin-browser_batch\`（硬限 ≤5 步，提交/回车强制末步终止，弹窗或节点语义漂移立即短路）并配合 \`diff: true\` 节省 token。
+2. **阅读与知识沉淀**：阅读当前页用 \`builtin-browser_extract_content\`（支持 \`article\`/\`table\`/\`list\`/\`formula\`/\`metadata\`/\`pdf_bytes\`）；一键存入学习空间并自动建索引请用 \`builtin-browser_save_page\`；将已校验的下载学习文档导入学习空间请用 \`builtin-browser_import_download\`。
+3. **按需视觉截图**：仅在需要确认图表、Canvas、数学公式或视觉排版时调用 \`builtin-browser_screenshot\`（可设 \`annotate: true\` 叠加 ref 标注，或传 \`region\` 局部高清放大）；常规交互坚持使用 snapshot \`ref\`，仅在无可用语义节点时以 \`builtin-browser_click({ x, y })\` 作为视觉兜底。
 4. **显式等待，禁止盲目重试**：页面异步渲染或请求未完成时，使用 \`builtin-browser_wait_for\`（支持 \`text\`、\`selector\`、\`load_state\`）替代空转重试。
 5. **交互与诊断**：支持 \`builtin-browser_hover\`、\`builtin-browser_press_key\`、\`builtin-browser_select_option\`、\`builtin-browser_scroll\`、\`builtin-browser_back\`、\`builtin-browser_tabs\`（多标签页）以及 \`builtin-browser_observe\`（控制台与网络日志诊断）。
 6. **下载与上传**：下载后用 \`builtin-browser_downloads\` 等待完成并取得受控 runtime locator/hash；上传只用 \`builtin-browser_file_upload\`，文件必须来自已授权 runtime root 或本任务 artifacts（不会自动提交表单）。
@@ -82,6 +82,7 @@ export const browserToolsSkill: SkillDefinition = {
           url: { type: 'string', description: 'Target http/https URL to open.' },
           new_context: { type: 'boolean', description: 'Close any existing session and start fresh.' },
           headless: { type: 'boolean', description: 'Prefer headless execution mode when supported.' },
+          ephemeral: { type: 'boolean', description: 'Use a temporary non-persistent browser session.' },
         },
         required: ['url'],
         additionalProperties: false,
@@ -152,6 +153,13 @@ export const browserToolsSkill: SkillDefinition = {
             minimum: 10,
             maximum: 100,
             description: 'Optional image quality (uses JPEG when below 100).',
+          },
+          region: {
+            type: 'array',
+            items: { type: 'number' },
+            minItems: 4,
+            maxItems: 4,
+            description: 'Optional [x0, y0, x1, y1] viewport crop box.',
           },
         },
         additionalProperties: false,
@@ -315,6 +323,11 @@ export const browserToolsSkill: SkillDefinition = {
             minimum: 0,
             description: 'Character offset for paging long extracts.',
           },
+          mode: {
+            type: 'string',
+            enum: ['article', 'table', 'list', 'formula', 'metadata', 'pdf_bytes'],
+            description: 'Extraction mode (default article).',
+          },
         },
         additionalProperties: false,
       },
@@ -386,7 +399,7 @@ export const browserToolsSkill: SkillDefinition = {
         properties: {
           direction: {
             type: 'string',
-            enum: ['up', 'down', 'left', 'right'],
+            enum: ['up', 'down', 'left', 'right', 'top', 'bottom'],
             description: 'Scroll direction (default down).',
           },
           amount: { type: 'number', description: 'Scroll amount in pixels or step units.' },
@@ -468,6 +481,80 @@ export const browserToolsSkill: SkillDefinition = {
           },
         },
         required: ['kind'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'builtin-browser_batch',
+      description:
+        '受控批处理（硬限 ≤5 步）：顺序执行 click/type/select_option/press_key/hover/scroll/wait_for；提交类点击或 Enter 强制末步终止，每步校验语义不变式，遇弹窗或需用户接管立即短路并返回顶层 snapshot。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          actions: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 5,
+            description: 'Ordered actions to execute (max 5 steps).',
+            items: {
+              type: 'object',
+              properties: {
+                action: {
+                  type: 'string',
+                  enum: ['click', 'type', 'select_option', 'press_key', 'hover', 'scroll', 'wait_for'],
+                  description: 'Step action type.',
+                },
+                ref: { type: 'string', description: 'Snapshot element ref.' },
+                element: { type: 'string', description: 'Target element label.' },
+                text: { type: 'string', description: 'Text to type or wait for.' },
+                clear: { type: 'boolean', description: 'Clear input before typing.' },
+                submit: { type: 'boolean', description: 'Press Enter after typing (must be last step).' },
+                values: { type: 'array', items: { type: 'string' }, description: 'Select option values.' },
+                key: { type: 'string', description: 'Key name to press.' },
+                direction: { type: 'string', enum: ['up', 'down', 'left', 'right', 'top', 'bottom'], description: 'Scroll direction.' },
+                amount: { type: 'number', description: 'Scroll amount.' },
+                selector: { type: 'string', description: 'CSS selector to wait for.' },
+                load_state: { type: 'string', enum: ['load', 'domcontentloaded', 'networkidle'], description: 'Target load state.' },
+                timeout_ms: { type: 'integer', minimum: 100, maximum: 30000, description: 'Step wait timeout in ms.' },
+              },
+              required: ['action'],
+              additionalProperties: false,
+            },
+          },
+          return_observation: {
+            type: 'string',
+            enum: ['diff', 'snapshot', 'none'],
+            description: 'Post-batch observation mode (default diff).',
+          },
+        },
+        required: ['actions'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'builtin-browser_save_page',
+      description: '将当前活跃网页经可见性清洗后一键存入学习空间（保留公式并自动建立检索索引）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'Optional custom title for the saved page.' },
+          folder_id: { type: 'string', description: 'Optional destination folder id in study space.' },
+          include_snapshot: { type: 'boolean', description: 'Also save a compact offline snapshot.' },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'builtin-browser_import_download',
+      description: '将浏览器已下载并完成校验的学习文档（PDF/EPUB/DOCX/PPTX/MD/CSV/IPYNB）导入学习空间并自动解析建索引。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          download_id: { type: 'string', description: 'Download record id from browser_downloads.' },
+          locator: { type: 'string', description: 'Controlled download artifact locator.' },
+          folder_id: { type: 'string', description: 'Optional destination folder id in study space.' },
+          title: { type: 'string', description: 'Optional display title for the imported file.' },
+        },
         additionalProperties: false,
       },
     },

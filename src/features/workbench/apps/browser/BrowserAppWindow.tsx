@@ -19,10 +19,14 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowSquareOut,
+  BookmarkSimple,
+  Crosshair,
+  DotsThree,
   EyeSlash,
   FileText,
   Globe,
   LinkBreak,
+  LinkSimple,
   LockSimple,
   LockOpen,
   Plus,
@@ -30,9 +34,11 @@ import {
   Robot,
   ShareNetwork,
   WarningCircle,
+  WifiSlash,
   X,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { AppMenu, AppMenuContent, AppMenuItem, AppMenuTrigger } from '@/components/ui/app-menu';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { cn } from '@/utils/cn';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
@@ -69,6 +75,10 @@ import {
   BROWSER_FOCUS_ADDRESS_EVENT,
   type BrowserFocusAddressEventDetail,
 } from './browserChromeEvents';
+import {
+  BrowserRegionPickerOverlay,
+  type BrowserPointPromptPayload,
+} from './BrowserRegionPickerOverlay';
 import './BrowserAppWindow.css';
 import {
   activateBrowserCoVision,
@@ -314,14 +324,46 @@ const UnsupportedPageHint: React.FC = () => {
   );
 };
 
+const TabFavicon: React.FC<{ url?: string | null; loading?: boolean }> = ({ url, loading }) => {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [url]);
+
+  if (loading) {
+    return <span className="wb-browser-tab-spinner" aria-hidden />;
+  }
+  if (url && !failed) {
+    return (
+      <img
+        src={url}
+        alt=""
+        aria-hidden
+        className="wb-browser-tab-favicon"
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+  return <Globe size={12} weight="regular" aria-hidden className="wb-browser-tab-favicon-fallback" />;
+};
+
 const TabStrip: React.FC<{
   tabs: BrowserTabInfo[];
   activeTabId: string | null;
+  sharedTabId?: string | null;
   inTitlebar?: boolean;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onNewTab: () => void;
-}> = ({ tabs, activeTabId, inTitlebar = false, onSelectTab, onCloseTab, onNewTab }) => {
+}> = ({
+  tabs,
+  activeTabId,
+  sharedTabId = null,
+  inTitlebar = false,
+  onSelectTab,
+  onCloseTab,
+  onNewTab,
+}) => {
   const { t } = useTranslation('workbench');
   if (tabs.length === 0) return null;
 
@@ -335,12 +377,14 @@ const TabStrip: React.FC<{
       <div className="wb-browser-tab-list">
         {tabs.map((tab) => {
           const isActiveTab = activeTabId ? tab.tabId === activeTabId : tab.active;
+          const isSharedTab = Boolean(sharedTabId && tab.tabId === sharedTabId);
           const label = tab.title.trim() || tab.url.trim() || t('browser.tabs.untitled');
           return (
             <div
               key={tab.tabId}
               className={cn('wb-browser-tab', isActiveTab && 'is-active')}
               data-active={isActiveTab ? 'true' : 'false'}
+              data-shared={isSharedTab ? 'true' : 'false'}
               onPointerDown={inTitlebar ? (e) => e.stopPropagation() : undefined}
               onDoubleClick={inTitlebar ? (e) => e.stopPropagation() : undefined}
             >
@@ -353,7 +397,17 @@ const TabStrip: React.FC<{
                 className="wb-browser-tab-trigger"
                 onClick={() => onSelectTab(tab.tabId)}
               >
+                <TabFavicon url={tab.faviconUrl} loading={tab.loading} />
                 <span className="min-w-0 truncate">{label}</span>
+                {isSharedTab ? (
+                  <LinkSimple
+                    size={12}
+                    weight="bold"
+                    aria-hidden
+                    className="wb-browser-tab-shared"
+                    data-testid="wb-browser-tab-shared-badge"
+                  />
+                ) : null}
               </DsButton>
               <DsButton
                 variant="ghost"
@@ -411,22 +465,105 @@ const REMOTE_POINTER_MOVE_THROTTLE_MS = 60;
 
 const RemoteScreencastViewport: React.FC<{
   frame: BrowserScreencastFrame | null;
+  controlMode: BrowserControlMode;
   onRemoteInput: (event: BrowserRemoteInputEvent) => void;
-}> = ({ frame, onRemoteInput }) => {
+  onFrameAck?: (frame: BrowserScreencastFrame) => void;
+  onViewportResize?: (width: number, height: number) => void;
+  onAutoTakeOver?: () => void;
+}> = ({
+  frame,
+  controlMode,
+  onRemoteInput,
+  onFrameAck,
+  onViewportResize,
+  onAutoTakeOver,
+}) => {
   const { t } = useTranslation('workbench');
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const isComposingRef = useRef(false);
   const lastMoveAtRef = useRef(0);
   const lastCompositionRef = useRef<{ text: string; at: number } | null>(null);
+  const pendingFrameRef = useRef<BrowserScreencastFrame | null>(null);
+  const paintRafRef = useRef<number | null>(null);
+  const resizeRafRef = useRef<number | null>(null);
+  const lastReportedSizeRef = useRef('');
+  const [imeAnchor, setImeAnchor] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || !onViewportResize || typeof ResizeObserver !== 'function') return;
+    const notifySize = () => {
+      const rect = viewport.getBoundingClientRect();
+      const width = Math.round(rect.width);
+      const height = Math.round(rect.height);
+      if (width <= 0 || height <= 0) return;
+      const key = `${width}x${height}`;
+      if (key === lastReportedSizeRef.current) return;
+      lastReportedSizeRef.current = key;
+      onViewportResize(width, height);
+    };
+    const observer = new ResizeObserver(() => {
+      if (resizeRafRef.current != null) return;
+      resizeRafRef.current = requestAnimationFrame(() => {
+        resizeRafRef.current = null;
+        notifySize();
+      });
+    });
+    observer.observe(viewport);
+    notifySize();
+    return () => {
+      observer.disconnect();
+      if (resizeRafRef.current != null) cancelAnimationFrame(resizeRafRef.current);
+      resizeRafRef.current = null;
+    };
+  }, [onViewportResize]);
+
+  useEffect(() => {
+    if (!frame) return;
+    pendingFrameRef.current = frame;
+    let cancelled = false;
+    const decodeAndPaint = () => {
+      const targetFrame = pendingFrameRef.current;
+      if (!targetFrame || cancelled) return;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const img = new Image();
+      img.onload = () => {
+        if (cancelled) return;
+        if (paintRafRef.current != null) cancelAnimationFrame(paintRafRef.current);
+        paintRafRef.current = requestAnimationFrame(() => {
+          paintRafRef.current = null;
+          if (cancelled || !canvasRef.current) return;
+          const targetCanvas = canvasRef.current;
+          if (targetCanvas.width !== targetFrame.width || targetCanvas.height !== targetFrame.height) {
+            targetCanvas.width = targetFrame.width;
+            targetCanvas.height = targetFrame.height;
+          }
+          const ctx = targetCanvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, targetFrame.width, targetFrame.height);
+          }
+          onFrameAck?.(targetFrame);
+        });
+      };
+      img.src = `data:${targetFrame.mimeType};base64,${targetFrame.data}`;
+    };
+    decodeAndPaint();
+    return () => {
+      cancelled = true;
+      if (paintRafRef.current != null) cancelAnimationFrame(paintRafRef.current);
+      paintRafRef.current = null;
+    };
+  }, [frame, onFrameAck]);
 
   const mapPointerCoords = useCallback(
     (clientX: number, clientY: number): { x: number; y: number } | null => {
-      if (!frame || !imgRef.current) return null;
+      if (!frame || !canvasRef.current) return null;
       if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
       if (frame.width <= 0 || frame.height <= 0) return null;
-      const rect = imgRef.current.getBoundingClientRect();
+      const rect = canvasRef.current.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return null;
       const scale = Math.min(rect.width / frame.width, rect.height / frame.height);
       if (!Number.isFinite(scale) || scale <= 0) return null;
@@ -464,6 +601,15 @@ const RemoteScreencastViewport: React.FC<{
   const handlePointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
       event.preventDefault();
+      if (viewportRef.current) {
+        const vpRect = viewportRef.current.getBoundingClientRect();
+        if (vpRect.width > 0 && vpRect.height > 0) {
+          setImeAnchor({
+            left: Math.max(0, Math.min(vpRect.width - 2, Math.round(event.clientX - vpRect.left))),
+            top: Math.max(0, Math.min(vpRect.height - 2, Math.round(event.clientY - vpRect.top))),
+          });
+        }
+      }
       if (imeInputRef.current) {
         imeInputRef.current.focus({ preventScroll: true });
       } else {
@@ -471,16 +617,20 @@ const RemoteScreencastViewport: React.FC<{
       }
       const coords = mapPointerCoords(event.clientX, event.clientY);
       if (!coords) return;
+      if (controlMode === 'agent') {
+        onAutoTakeOver?.();
+      }
       onRemoteInput({
         type: 'mousePressed',
         x: coords.x,
         y: coords.y,
         button: pointerButtonName(event.button),
+        buttons: event.buttons,
         clickCount: Math.max(1, event.detail || 1),
         modifiers: eventModifiers(event),
       });
     },
-    [mapPointerCoords, onRemoteInput],
+    [controlMode, mapPointerCoords, onAutoTakeOver, onRemoteInput],
   );
 
   const handlePointerMove = useCallback(
@@ -494,6 +644,7 @@ const RemoteScreencastViewport: React.FC<{
         type: 'mouseMoved',
         x: coords.x,
         y: coords.y,
+        ...(event.buttons ? { buttons: event.buttons } : {}),
         modifiers: eventModifiers(event),
       });
     },
@@ -572,6 +723,16 @@ const RemoteScreencastViewport: React.FC<{
     [onRemoteInput],
   );
 
+  const handlePaste = useCallback(
+    (event: React.ClipboardEvent<HTMLElement>) => {
+      const text = event.clipboardData?.getData('text/plain');
+      if (!text) return;
+      event.preventDefault();
+      onRemoteInput({ type: 'insertText', text });
+    },
+    [onRemoteInput],
+  );
+
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
       if (
@@ -581,6 +742,10 @@ const RemoteScreencastViewport: React.FC<{
         event.keyCode === 229 ||
         event.key === 'Unidentified'
       ) {
+        return;
+      }
+      // 允许本机 Cmd/Ctrl+V 触发浏览器原生 paste 事件，由 handlePaste 转发剪贴板文本
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'v') {
         return;
       }
       const modifiers = eventModifiers(event);
@@ -605,6 +770,9 @@ const RemoteScreencastViewport: React.FC<{
         event.keyCode === 229 ||
         event.key === 'Unidentified'
       ) {
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'v') {
         return;
       }
       const isPrintable =
@@ -632,12 +800,14 @@ const RemoteScreencastViewport: React.FC<{
       onCompositionEnd={handleCompositionEnd}
       onKeyDown={handleKeyDown}
       onKeyUp={handleKeyUp}
+      onPaste={handlePaste}
       onContextMenu={(event) => event.preventDefault()}
     >
       <input
         ref={imeInputRef}
         type="text"
         className="wb-browser-ime-input"
+        style={{ left: `${imeAnchor.left}px`, top: `${imeAnchor.top}px` }}
         aria-label={t('browser.remoteViewportHint')}
         autoComplete="off"
         autoCorrect="off"
@@ -645,14 +815,16 @@ const RemoteScreencastViewport: React.FC<{
         spellCheck={false}
         tabIndex={-1}
         onChange={handleImeChange}
+        onPaste={handlePaste}
       />
       {frame ? (
-        <img
-          ref={imgRef}
-          className="wb-browser-remote-image"
-          src={`data:${frame.mimeType};base64,${frame.data}`}
-          alt={t('browser.remoteViewportHint')}
-          draggable={false}
+        <canvas
+          ref={canvasRef}
+          width={frame.width}
+          height={frame.height}
+          className="wb-browser-remote-canvas wb-browser-remote-image"
+          aria-label={t('browser.remoteViewportHint')}
+          data-wb-browser-remote-canvas
         />
       ) : (
         <div className="wb-browser-remote-placeholder" role="status">
@@ -1437,12 +1609,49 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   );
   const appsPanelOpen = useAppsPanelOpen();
   const transientPhase = useWindowTransientPhase(windowId);
+  const [regionPickerState, setRegionPickerState] = useState<{
+    open: boolean;
+    imageDataUrl: string | null;
+    width: number;
+    height: number;
+  }>({ open: false, imageDataUrl: null, width: 1280, height: 720 });
+  const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null);
+  const [isWideToolbar, setIsWideToolbar] = useState(true);
+  const setCombinedRootRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (typeof sizeRef === 'function') {
+        (sizeRef as (el: HTMLDivElement | null) => void)(node);
+      } else if (sizeRef && 'current' in sizeRef) {
+        (sizeRef as React.MutableRefObject<HTMLDivElement | null>).current = node;
+      }
+      setRootEl(node);
+    },
+    [sizeRef],
+  );
+
+  useEffect(() => {
+    if (!rootEl || typeof ResizeObserver !== 'function') return;
+    const syncWidth = () => {
+      const width = rootEl.getBoundingClientRect().width;
+      // 在无真实布局测量的测试环境中（width === 0）维持宽栏默认态，真实视口严格以 760px 分界。
+      if (width > 0) setIsWideToolbar(width >= 760);
+    };
+    const observer = new ResizeObserver(syncWidth);
+    observer.observe(rootEl);
+    syncWidth();
+    return () => observer.disconnect();
+  }, [rootEl]);
+
   const { hostMode, recordHostMode, refreshHostMode } = useNativeBrowserSurface({
     windowId,
     slotRef: pageSlotRef,
     sessionId: session.sessionId,
     isVisible: isVisible && session.contentVisible,
-    overlayOpen: workbenchOverlayOpen || appsPanelOpen || transientPhase != null,
+    overlayOpen:
+      workbenchOverlayOpen ||
+      appsPanelOpen ||
+      transientPhase != null ||
+      regionPickerState.open,
   });
 
   useEffect(() => {
@@ -1485,12 +1694,16 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     }
   }, [launchPayload]);
 
+  const pendingNavigateUrlRef = useRef<string | null>(null);
+
   const handleNavigate = useCallback(
     (url: string) => {
       if (gatesDisabled) {
-        // Never invoke Tauri while gated — reject_closed_gate hides the native child window.
+        // Queue navigation submitted during activation so it replays once unlocked.
+        pendingNavigateUrlRef.current = url;
         return;
       }
+      pendingNavigateUrlRef.current = null;
       // loading 期允许直接改道：先停止在途导航，再发起新导航（Chrome 语义）
       if (session.loading) session.stopLoading();
       void session.navigate(url).catch(() => {
@@ -1499,6 +1712,16 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     },
     [session, gatesDisabled],
   );
+
+  useEffect(() => {
+    if (gatesDisabled) return;
+    const queuedUrl = pendingNavigateUrlRef.current;
+    if (!queuedUrl) return;
+    pendingNavigateUrlRef.current = null;
+    void session.navigate(queuedUrl).catch(() => {
+      // Store 已记录 lastError。
+    });
+  }, [gatesDisabled, session]);
 
   const handleBack = useCallback(() => {
     if (session.loading) session.stopLoading();
@@ -1520,7 +1743,12 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   }, [session]);
 
   const [extracting, setExtracting] = useState(false);
+  const [savingPage, setSavingPage] = useState(false);
+  const [activatingBrowser, setActivatingBrowser] = useState(false);
+  const [reconnectingRemote, setReconnectingRemote] = useState(false);
+  const [capturingRegion, setCapturingRegion] = useState(false);
   const [sharingBusy, setSharingBusy] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
 
   const resolveActiveChatSessionId = useCallback(async (): Promise<string | null> => {
     const winState = useWindowStore.getState();
@@ -1626,7 +1854,14 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         if (!copied) {
           throw new Error('Clipboard copy failed');
         }
-        showGlobalNotification('success', t('browser.extractSuccess'));
+        showGlobalNotification(
+          'success',
+          result.truncated
+            ? t('browser.extractSuccessTruncated', {
+                defaultValue: '已复制网页正文（内容较长已节选）',
+              })
+            : t('browser.extractSuccess'),
+        );
       })
       .catch((err: unknown) => {
         showGlobalNotification(
@@ -1638,6 +1873,151 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         setExtracting(false);
       });
   }, [extracting, gatesDisabled, session.sessionId, t]);
+
+  const handleSavePage = useCallback(() => {
+    if (gatesDisabled || !session.sessionId || savingPage) return;
+    setSavingPage(true);
+    void browserApi
+      .savePageToVfs(session.sessionId)
+      .then((result) => {
+        if (!result.ok) {
+          throw new Error(t('browser.savePageFailedGeneric', { defaultValue: '未能保存当前网页' }));
+        }
+        showGlobalNotification(
+          'success',
+          t('browser.savePageSuccess', { defaultValue: '已存入学习空间' }),
+        );
+      })
+      .catch((err: unknown) => {
+        showGlobalNotification(
+          'error',
+          t('browser.savePageFailed', {
+            error: getErrorMessage(err),
+            defaultValue: '存入学习空间失败：{{error}}',
+          }),
+        );
+      })
+      .finally(() => {
+        setSavingPage(false);
+      });
+  }, [gatesDisabled, savingPage, session.sessionId, t]);
+
+  const handleActivateBrowser = useCallback(() => {
+    if (activatingBrowser) return;
+    setActivatingBrowser(true);
+    void activateBrowserCoVision()
+      .then(async ({ ok, capability }) => {
+        if (!ok) {
+          showGlobalNotification(
+            'error',
+            capability.closeMessage ?? t('browser.needBrowserEnabled'),
+          );
+          return;
+        }
+        try {
+          window.dispatchEvent(
+            new CustomEvent('workbench:settings-changed', {
+              detail: { key: 'desktop.workbenchBrowserEnabled', value: true },
+            }),
+          );
+        } catch {
+          // noop
+        }
+        refreshLaunchability();
+        await hydrateFromRust().catch(() => {});
+        showGlobalNotification(
+          'success',
+          t('browser.activateSuccess', { defaultValue: '已开启内置学习浏览器' }),
+        );
+      })
+      .catch((err: unknown) => {
+        showGlobalNotification('error', getErrorMessage(err));
+      })
+      .finally(() => {
+        setActivatingBrowser(false);
+      });
+  }, [activatingBrowser, hydrateFromRust, refreshLaunchability, t]);
+
+  const handleStartRegionPicker = useCallback(() => {
+    if (gatesDisabled || !session.sessionId || capturingRegion || regionPickerState.open) return;
+    if (hostMode === 'remote' && session.screencastFrame) {
+      const f = session.screencastFrame;
+      setRegionPickerState({
+        open: true,
+        imageDataUrl: `data:${f.mimeType};base64,${f.data}`,
+        width: f.width,
+        height: f.height,
+      });
+      return;
+    }
+    setCapturingRegion(true);
+    void browserApi
+      .captureViewportSnapshot(session.sessionId)
+      .then((shot) => {
+        if (!shot.ok || !shot.dataUrl) {
+          throw new Error(
+            t('browser.regionPicker.captureUnavailable', {
+              defaultValue: '当前页面暂无法截取静帧',
+            }),
+          );
+        }
+        setRegionPickerState({
+          open: true,
+          imageDataUrl: shot.dataUrl,
+          width: shot.width,
+          height: shot.height,
+        });
+      })
+      .catch((err: unknown) => {
+        showGlobalNotification('error', getErrorMessage(err));
+      })
+      .finally(() => {
+        setCapturingRegion(false);
+      });
+  }, [
+    capturingRegion,
+    gatesDisabled,
+    hostMode,
+    regionPickerState.open,
+    session.screencastFrame,
+    session.sessionId,
+    t,
+  ]);
+
+  const handleCancelRegionPicker = useCallback(() => {
+    setRegionPickerState((prev) => ({ ...prev, open: false }));
+  }, []);
+
+  const handleConfirmRegionPicker = useCallback(
+    (_payload: BrowserPointPromptPayload) => {
+      setRegionPickerState((prev) => ({ ...prev, open: false }));
+      showGlobalNotification(
+        'success',
+        t('browser.regionPicker.sentSuccess', { defaultValue: '已将选区发送到对话' }),
+      );
+    },
+    [t],
+  );
+
+  useEventRegistry(
+    isActive && !gatesDisabled && Boolean(session.sessionId)
+      ? [
+          {
+            target: 'window',
+            type: 'keydown',
+            listener: (rawEvent) => {
+              const event = rawEvent as KeyboardEvent;
+              if (event.isComposing || event.keyCode === 229) return;
+              if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'c') {
+                event.preventDefault();
+                handleStartRegionPicker();
+              }
+            },
+          },
+        ]
+      : [],
+    [gatesDisabled, handleStartRegionPicker, isActive, session.sessionId],
+  );
 
   const handleTakeOver = useCallback(() => {
     void session.takeOver().catch(() => {
@@ -1699,6 +2079,56 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     [session],
   );
 
+  const handleRemoteFrameAck = useCallback(
+    (frame: BrowserScreencastFrame) => {
+      if (!session.sessionId) return;
+      void browserApi.ackScreencastFrame(session.sessionId, frame.timestamp, frame.sessionId);
+    },
+    [session.sessionId],
+  );
+
+  const handleRemoteViewportResize = useCallback(
+    (width: number, height: number) => {
+      if (!session.sessionId || hostMode !== 'remote') return;
+      void browserApi
+        .setSurfaceBounds(
+          session.sessionId,
+          {
+            x: 0,
+            y: 0,
+            width,
+            height,
+            viewportWidth: width,
+            viewportHeight: height,
+          },
+          nextSurfaceSequence(),
+        )
+        .catch(() => {
+          // Non-fatal in remote mode when backend ignores dynamic bounds.
+        });
+    },
+    [hostMode, session.sessionId],
+  );
+
+  const handleReconnectRemote = useCallback(() => {
+    if (reconnectingRemote || !session.sessionId) return;
+    setReconnectingRemote(true);
+    void session
+      .reconnectRemote()
+      .then(() => {
+        showGlobalNotification(
+          'success',
+          t('browser.remoteReconnected', { defaultValue: '已重新连接远程浏览器' }),
+        );
+      })
+      .catch((err: unknown) => {
+        showGlobalNotification('error', getErrorMessage(err));
+      })
+      .finally(() => {
+        setReconnectingRemote(false);
+      });
+  }, [reconnectingRemote, session, t]);
+
   const refreshTabs = session.refreshTabs;
   useEffect(() => {
     if (!session.sessionId) return;
@@ -1706,6 +2136,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   }, [refreshTabs, session.sessionId, session.currentUrl, session.title]);
 
   const visibleTabs = !gatesDisabled && session.sessionId ? session.tabs : [];
+  const sharedTabId = session.sharedTab?.kind === 'user_tab' ? session.sharedTab.tabId : null;
 
   return (
     <>
@@ -1713,6 +2144,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         <TabStrip
           tabs={visibleTabs}
           activeTabId={session.activeTabId}
+          sharedTabId={sharedTabId}
           inTitlebar
           onSelectTab={handleSelectTab}
           onCloseTab={handleCloseTab}
@@ -1721,17 +2153,19 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         titlebarTarget,
       ) : null}
       <div
-        ref={sizeRef}
+        ref={setCombinedRootRef}
         className="wb-browser-root"
         data-wb-browser-app
         data-wb-browser-chrome
         data-active={isActive ? 'true' : 'false'}
         data-loading={session.loading ? 'true' : 'false'}
+        data-toolbar-layout={isWideToolbar ? 'wide' : 'compact'}
       >
         {!titlebarTarget ? (
           <TabStrip
             tabs={visibleTabs}
             activeTabId={session.activeTabId}
+            sharedTabId={sharedTabId}
             onSelectTab={handleSelectTab}
             onCloseTab={handleCloseTab}
             onNewTab={handleNewTab}
@@ -1741,7 +2175,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         <NavControls
           canGoBack={!gatesDisabled && session.canGoBack}
           canGoForward={!gatesDisabled && session.canGoForward}
-          canReload={!gatesDisabled && Boolean(session.sessionId)}
+          canReload={isWideToolbar && !gatesDisabled && Boolean(session.sessionId)}
           loading={session.loading}
           onBack={handleBack}
           onForward={handleForward}
@@ -1763,10 +2197,13 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
               <DsButton
                 variant="ghost"
                 size="sm"
-                iconOnly
+                iconOnly={!isWideToolbar || session.sharedTab?.kind !== 'user_tab'}
                 disabled={!session.sessionId || sharingBusy}
                 aria-pressed={session.sharedTab?.kind === 'user_tab'}
-                className={cn(session.sharedTab?.kind === 'user_tab' && 'wb-browser-share-active')}
+                className={cn(
+                  session.sharedTab?.kind === 'user_tab' && 'wb-browser-share-active',
+                  isWideToolbar && session.sharedTab?.kind === 'user_tab' && 'wb-browser-share-pill',
+                )}
                 onClick={handleToggleShareTab}
                 aria-label={
                   session.sharedTab?.kind === 'user_tab'
@@ -1784,37 +2221,132 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
                 ) : (
                   <ShareNetwork size={16} weight="bold" aria-hidden />
                 )}
+                {isWideToolbar && session.sharedTab?.kind === 'user_tab' ? (
+                  <span className="wb-browser-share-pill-text min-w-0 truncate">
+                    {session.sharedTab.origin}
+                  </span>
+                ) : null}
               </DsButton>
-              {session.sessionId ? (
+              <DsButton
+                variant="ghost"
+                size="sm"
+                iconOnly
+                disabled={!session.sessionId || savingPage}
+                onClick={handleSavePage}
+                aria-label={t('browser.saveToLearningSpace', { defaultValue: '存入学习空间' })}
+                title={t('browser.saveToLearningSpace', { defaultValue: '存入学习空间' })}
+              >
+                <BookmarkSimple size={16} weight="bold" aria-hidden />
+              </DsButton>
+              {isWideToolbar ? (
                 <DsButton
                   variant="ghost"
                   size="sm"
                   iconOnly
-                  disabled={extracting}
-                  onClick={handleExtractContent}
-                  aria-label={t('browser.extractContent')}
-                  title={t('browser.extractContent')}
+                  disabled={!session.sessionId || capturingRegion}
+                  onClick={handleStartRegionPicker}
+                  aria-label={t('browser.regionPicker.trigger', { defaultValue: '框选提问' })}
+                  title={t('browser.regionPicker.trigger', { defaultValue: '框选提问' })}
                 >
-                  <FileText size={16} weight="bold" aria-hidden />
+                  <Crosshair size={16} weight="bold" aria-hidden />
                 </DsButton>
               ) : null}
-              {visibleTabs.length === 0 ? (
-                <DsButton
-                  variant="ghost"
-                  size="sm"
-                  iconOnly
-                  onClick={handleNewTab}
-                  aria-label={t('browser.newTab')}
-                  title={t('browser.newTab')}
-                >
-                  <Plus size={16} weight="bold" aria-hidden />
-                </DsButton>
-              ) : null}
+              <AppMenu open={moreMenuOpen} onOpenChange={setMoreMenuOpen}>
+                <AppMenuTrigger>
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    iconOnly
+                    aria-label={t('browser.moreActions', { defaultValue: '更多浏览器操作' })}
+                    title={t('browser.moreActions', { defaultValue: '更多浏览器操作' })}
+                    data-testid="wb-browser-more-menu"
+                  >
+                    <DotsThree size={16} weight="bold" aria-hidden />
+                  </DsButton>
+                </AppMenuTrigger>
+                <AppMenuContent align="end">
+                  {!isWideToolbar && session.sessionId ? (
+                    <>
+                      <AppMenuItem
+                        icon={<ArrowClockwise size={14} />}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          handleReload();
+                        }}
+                      >
+                        {t('browser.reload')}
+                      </AppMenuItem>
+                      <AppMenuItem
+                        icon={<Crosshair size={14} />}
+                        disabled={capturingRegion}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          handleStartRegionPicker();
+                        }}
+                      >
+                        {t('browser.regionPicker.trigger', { defaultValue: '框选提问' })}
+                      </AppMenuItem>
+                    </>
+                  ) : null}
+                  {session.sessionId ? (
+                    <AppMenuItem
+                      icon={<FileText size={14} />}
+                      disabled={extracting}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        handleExtractContent();
+                      }}
+                    >
+                      {t('browser.copyMarkdown', { defaultValue: '复制网页正文' })}
+                    </AppMenuItem>
+                  ) : null}
+                  {visibleTabs.length === 0 ? (
+                    <AppMenuItem
+                      icon={<Plus size={14} />}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        handleNewTab();
+                      }}
+                    >
+                      {t('browser.newTab')}
+                    </AppMenuItem>
+                  ) : null}
+                </AppMenuContent>
+              </AppMenu>
             </>
           ) : null}
           <ToolbarControlStatus controlMode={session.controlMode} onTakeOver={handleTakeOver} />
         </div>
       </div>
+      {!gatesDisabled &&
+      hostMode === 'remote' &&
+      session.sessionId &&
+      session.remoteDisconnected ? (
+        <div
+          className="wb-browser-reconnect"
+          role="status"
+          data-testid="wb-browser-remote-reconnect"
+        >
+          <span className="wb-browser-reconnect-copy">
+            <WifiSlash size={14} weight="bold" aria-hidden />
+            <span className="min-w-0 truncate">
+              {session.remoteDisconnectReason ??
+                t('browser.remoteDisconnected', {
+                  defaultValue: '远程浏览器连接已断开，请重新连接以继续浏览',
+                })}
+            </span>
+          </span>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            disabled={reconnectingRemote}
+            onClick={handleReconnectRemote}
+            className="wb-browser-handback-resume"
+          >
+            {t('browser.remoteReconnectAction', { defaultValue: '重新连接' })}
+          </DsButton>
+        </div>
+      ) : null}
       {!gatesDisabled &&
       session.sessionId &&
       (session.userTakeover || session.pendingHandoff !== null) ? (
@@ -1872,12 +2404,23 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         </div>
       ) : null}
       {!gatesDisabled && session.lastError ? (
-        <p className="wb-browser-error" role="alert">
+        <div className="wb-browser-error" role="alert" data-testid="wb-browser-error">
           <WarningCircle size={14} weight="fill" aria-hidden />
           <span className="wb-browser-error-text">
             {localizeBrowserGateMessage(session.lastError ?? '')}
           </span>
-        </p>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            iconOnly
+            className="wb-browser-error-dismiss"
+            onClick={session.clearError}
+            aria-label={t('browser.dismissError', { defaultValue: '关闭错误提示' })}
+            title={t('browser.dismissError', { defaultValue: '关闭错误提示' })}
+          >
+            <X size={12} weight="bold" aria-hidden />
+          </DsButton>
+        </div>
       ) : null}
       <div
         className="wb-browser-page-frame"
@@ -1889,22 +2432,50 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
           {session.sessionId && hostMode === 'remote' ? (
             <RemoteScreencastViewport
               frame={session.screencastFrame}
+              controlMode={session.controlMode}
               onRemoteInput={handleRemoteInput}
+              onFrameAck={handleRemoteFrameAck}
+              onViewportResize={handleRemoteViewportResize}
+              onAutoTakeOver={handleTakeOver}
             />
           ) : null}
         </div>
+        <BrowserRegionPickerOverlay
+          open={regionPickerState.open}
+          imageDataUrl={regionPickerState.imageDataUrl}
+          viewportWidth={regionPickerState.width}
+          viewportHeight={regionPickerState.height}
+          pageUrl={session.currentUrl}
+          pageTitle={session.title}
+          onCancel={handleCancelRegionPicker}
+          onConfirm={handleConfirmRegionPicker}
+        />
         {!session.sessionId ? (
           <div className="wb-browser-empty" data-wb-browser-empty data-wb-browser-disabled={gatesDisabled ? 'true' : undefined}>
-            <Globe size={30} weight="duotone" aria-hidden className="wb-browser-empty-icon" />
+            <Globe size={28} weight="regular" aria-hidden className="wb-browser-empty-icon" />
             <span className="wb-browser-empty-title">
               {gatesDisabled
-                ? (gatesDisabledMessage ?? t('browser.needBrowserEnabled'))
+                ? t('browser.activateEmptyTitle')
                 : t('browser.emptyHint')}
             </span>
             {gatesDisabled ? (
-              <span className="wb-browser-empty-sub">
-                {t('browser.gatedHint')}
-              </span>
+              <>
+                <span className="wb-browser-empty-sub">
+                  {t('browser.activateEmptySubtitle')}
+                </span>
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  disabled={activatingBrowser}
+                  className="wb-browser-hint-action"
+                  onClick={handleActivateBrowser}
+                  data-testid="wb-browser-activate-btn"
+                >
+                  {activatingBrowser
+                    ? t('browser.activatingButton', { defaultValue: '正在开启…' })
+                    : t('browser.activateButton', { defaultValue: '开启内置学习浏览器' })}
+                </DsButton>
+              </>
             ) : null}
           </div>
         ) : null}

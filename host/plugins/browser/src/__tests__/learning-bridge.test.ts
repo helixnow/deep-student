@@ -1,0 +1,366 @@
+import { describe, expect, it } from 'vitest';
+import {
+  MAX_ACADEMIC_FIELD_CHARS,
+  extractStandardAcademicMetadata,
+} from '../learning-bridge.ts';
+
+describe('extractStandardAcademicMetadata', () => {
+  it('parses Highwire Press citation_* tags and formats BibTeX', () => {
+    const longTitle = 'Attention Is All You Need '.repeat(12).trim();
+    const html = `<!doctype html><html><head>
+      <meta name="citation_title" content="${longTitle}">
+      <meta name="citation_author" content="Ashish Vaswani">
+      <meta name="citation_author" content="Noam Shazeer">
+      <meta name="citation_publication_date" content="2017/06/12">
+      <meta name="citation_conference_title" content="NeurIPS 2017">
+      <meta name="citation_doi" content="https://doi.org/10.48550/arXiv.1706.03762">
+      <meta name="citation_firstpage" content="5998">
+      <meta name="citation_lastpage" content="6008">
+    </head><body></body></html>`;
+
+    const meta = extractStandardAcademicMetadata(html);
+    expect(meta.sources).toContain('highwire');
+    expect(meta.sources).toContain('doi');
+    expect(meta.title).not.toBeNull();
+    expect([...meta.title!].length).toBeLessThanOrEqual(MAX_ACADEMIC_FIELD_CHARS);
+    expect(meta.authors).toEqual(['Ashish Vaswani', 'Noam Shazeer']);
+    expect(meta.year).toBe('2017');
+    expect(meta.venue).toBe('NeurIPS 2017');
+    expect(meta.doi).toBe('10.48550/arXiv.1706.03762');
+    expect(meta.pages).toBe('5998--6008');
+    expect(meta.entryType).toBe('inproceedings');
+    expect(meta.bibtex).toContain('@inproceedings{vaswani2017attention,');
+  });
+});
+
+import {
+  sanitizeVisibleMarkdown,
+} from '../learning-bridge.ts';
+
+describe('extractStandardAcademicMetadata (DC / JSON-LD / COinS)', () => {
+  it('parses Dublin Core, Schema.org JSON-LD, and COinS uniformly', () => {
+    const html = `<html><head>
+      <meta name="DC.title" content="Deep Residual Learning">
+      <meta name="DC.creator" content="Kaiming He">
+      <meta name="DC.date" content="2016-06-27">
+      <meta name="DC.identifier" content="doi:10.1109/CVPR.2016.90">
+      <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"ScholarlyArticle","headline":"Ignored Duplicate","author":[{"name":"Xiangyu Zhang"}],"publisher":{"name":"IEEE"},"isPartOf":{"name":"CVPR 2016"}}
+      </script>
+    </head><body>
+      <span class="Z3988" title="ctx_ver=Z39.88-2004&amp;rft.volume=1&amp;rft.spage=770&amp;rft.epage=778"></span>
+    </body></html>`;
+
+    const meta = extractStandardAcademicMetadata(html);
+    expect(meta.sources).toEqual(expect.arrayContaining(['dublin_core', 'json_ld', 'coins', 'doi']));
+    expect(meta.title).toBe('Deep Residual Learning');
+    expect(meta.authors).toEqual(['Kaiming He', 'Xiangyu Zhang']);
+    expect(meta.year).toBe('2016');
+    expect(meta.publisher).toBe('IEEE');
+    expect(meta.venue).toBe('CVPR 2016');
+    expect(meta.volume).toBe('1');
+    expect(meta.pages).toBe('770--778');
+    expect(meta.doi).toBe('10.1109/CVPR.2016.90');
+    expect(meta.bibtex).toContain('@article{he2016deep,');
+  });
+});
+
+describe('sanitizeVisibleMarkdown', () => {
+  it('strips hidden DOM nodes while preserving LaTeX formulas and fenced code blocks', () => {
+    const html = `
+      <article>
+        <h1>Transformer Notes</h1>
+        <p>Visible explanation of scaled dot-product attention.</p>
+        <span class="katex-display"><math><annotation encoding="application/x-tex">\\text{Attention}(Q,K,V)=\\text{softmax}\\left(\\frac{QK^T}{\\sqrt{d_k}}\\right)V</annotation></math></span>
+        <div style="display:none">HIDDEN_DISPLAY_NONE_MARKER</div>
+        <span style="opacity:0">HIDDEN_OPACITY_ZERO_MARKER</span>
+        <p aria-hidden="true">HIDDEN_ARIA_MARKER</p>
+        <p style="font-size: 0px">HIDDEN_FONT_ZERO_MARKER</p>
+        <!-- HIDDEN_COMMENT_MARKER -->
+        <pre><code class="language-python">def softmax(x): return x</code></pre>
+      </article>
+    `;
+
+    const cleaned = sanitizeVisibleMarkdown({ html });
+    expect(cleaned).toContain('# Transformer Notes');
+    expect(cleaned).toContain('\\text{Attention}(Q,K,V)');
+    expect(cleaned).toContain('```python\ndef softmax(x): return x\n```');
+    expect(cleaned).not.toContain('HIDDEN_DISPLAY_NONE_MARKER');
+    expect(cleaned).not.toContain('HIDDEN_OPACITY_ZERO_MARKER');
+    expect(cleaned).not.toContain('HIDDEN_ARIA_MARKER');
+    expect(cleaned).not.toContain('HIDDEN_FONT_ZERO_MARKER');
+    expect(cleaned).not.toContain('HIDDEN_COMMENT_MARKER');
+  });
+});
+
+import { createHash } from 'node:crypto';
+import { vi } from 'vitest';
+import type { SqlExecutor } from '../../../../platform/storage/api.ts';
+import type {
+  PdfProcessingService, UnitBuilderService, VfsIndexingApi,
+} from '../../../vfs-index/api.ts';
+import type {
+  VfsFile, VfsReposService, VfsResource, VfsResourceMetadata,
+} from '../../../vfs-repos/api.ts';
+import {
+  isBlockedExecutableFilename,
+  isPathInsideDownloadQuarantine,
+  validateLearningDocumentBytes,
+} from '../download-runtime.ts';
+import {
+  TRUST_ORIGIN_WEB_UNTRUSTED,
+  importDownloadToVfs,
+  saveActivePageToVfs,
+} from '../learning-bridge.ts';
+
+function createMockVfsHarness() {
+  const filesById = new Map<string, VfsFile>();
+  const filesBySha = new Map<string, VfsFile>();
+  const resourcesById = new Map<string, VfsResource>();
+  let seq = 0;
+
+  const conn = {} as SqlExecutor;
+  const repos = {
+    folders: {
+      folderExists: (_c: SqlExecutor, folderId: string) => folderId === 'folder_1',
+    },
+    blobs: {
+      storeBlob: (_c: SqlExecutor, _dir: string, data: Uint8Array) => ({
+        hash: createHash('sha256').update(data).digest('hex'),
+      }),
+      decrementRef: () => undefined,
+      cleanupBlob: () => undefined,
+    },
+    files: {
+      getBySha256: (_c: SqlExecutor, sha256: string) => filesBySha.get(sha256) ?? null,
+      getFile: (_c: SqlExecutor, id: string) => filesById.get(id) ?? null,
+      createFileWithDocDataInFolderOutcome: (
+        _c: SqlExecutor,
+        sha256: string,
+        fileName: string,
+        size: number,
+        fileType: string,
+        mimeType: string | null,
+        blobHash: string | null,
+        _originalPath: string | null,
+        _folderId: string | null,
+        _previewJson: string | null,
+        extractedText: string | null,
+      ): [VfsFile, boolean] => {
+        const existing = filesBySha.get(sha256);
+        if (existing) return [existing, false];
+        seq += 1;
+        const id = `file_${seq}`;
+        const resourceId = `res_${seq}`;
+        const nowIso = '2026-12-06T08:00:00.000Z';
+        const file: VfsFile = {
+          id,
+          resourceId,
+          blobHash: blobHash ?? undefined,
+          sha256,
+          fileName,
+          size,
+          fileType,
+          mimeType: mimeType ?? undefined,
+          tags: [],
+          isFavorite: false,
+          bookmarks: [],
+          extractedText: extractedText ?? undefined,
+          status: 'active',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        filesById.set(id, file);
+        filesBySha.set(sha256, file);
+        resourcesById.set(resourceId, {
+          id: resourceId,
+          hash: sha256,
+          type: 'file',
+          sourceId: id,
+          sourceTable: 'files',
+          storageMode: 'external',
+          refCount: 1,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+        return [file, true];
+      },
+    },
+    resources: {
+      getResource: (_c: SqlExecutor, id: string) => resourcesById.get(id) ?? null,
+      exists: (_c: SqlExecutor, id: string) => resourcesById.has(id),
+      updateResourceMetadataWithConn: (_c: SqlExecutor, resourceId: string, metadataJson: string) => {
+        const existing = resourcesById.get(resourceId);
+        if (existing) {
+          existing.metadata = JSON.parse(metadataJson) as VfsResourceMetadata;
+        }
+      },
+    },
+  } as unknown as VfsReposService;
+
+  const unitBuilder = {
+    syncResourceUnits: vi.fn(() => [{ id: 'unit_1' }]),
+  } as unknown as UnitBuilderService;
+
+  const pendingCalls: string[] = [];
+  const indexCalls: Array<{ resourceId: string; folderId: string | null | undefined }> = [];
+  const indexing = {
+    markResourcePending: vi.fn((resourceId: string) => { pendingCalls.push(resourceId); }),
+    indexResource: vi.fn(async (resourceId: string, folderId?: string | null) => {
+      indexCalls.push({ resourceId, folderId });
+      return [1, 1536] as [number, number];
+    }),
+  } as unknown as VfsIndexingApi;
+
+  const pdfStarts: string[] = [];
+  const pdfProcessing = {
+    startPipeline: vi.fn(async (fileId: string) => { pdfStarts.push(fileId); }),
+  } as unknown as PdfProcessingService;
+
+  const events: Array<[string, unknown]> = [];
+
+  return {
+    conn,
+    repos,
+    filesById,
+    resourcesById,
+    unitBuilder,
+    indexing,
+    pdfProcessing,
+    pendingCalls,
+    indexCalls,
+    pdfStarts,
+    events,
+    deps: {
+      connection: () => conn,
+      blobsDir: () => 'mock-blobs',
+      repos: () => repos,
+      unitBuilder: () => unitBuilder,
+      indexing: () => indexing,
+      pdfProcessing: () => pdfProcessing,
+      emit: (event: string, payload: unknown) => { events.push([event, payload]); },
+      now: () => new Date('2026-12-06T08:00:00.000Z'),
+      dnsLookup: async () => ['93.184.216.34'],
+    },
+  };
+}
+
+describe('saveActivePageToVfs', () => {
+  it('persists active page via handle-direct bridge, marks web_untrusted, and enqueues vfsIndex', async () => {
+    const h = createMockVfsHarness();
+    const res = await saveActivePageToVfs({
+      ...h.deps,
+      readActivePage: async () => ({
+        url: 'https://arxiv.org/abs/1706.03762',
+        title: 'Attention Notes',
+        html: `<html><head><meta name="citation_doi" content="10.48550/arXiv.1706.03762"></head>
+          <body><p>Core theorem.</p><div style="display:none">HIDDEN_NODE_SAMPLE</div></body></html>`,
+      }),
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.indexed).toBe(true);
+    expect(res.trustOrigin).toBe(TRUST_ORIGIN_WEB_UNTRUSTED);
+    expect(res.disposition).toBe('created');
+    expect(res.path).toBeTruthy();
+    expect(h.pendingCalls).toEqual([res.resourceId]);
+    expect(h.indexCalls).toEqual([{ resourceId: res.resourceId, folderId: null }]);
+
+    const file = h.filesById.get(res.fileId)!;
+    expect(file.extractedText).toContain("trust_origin: 'web_untrusted'");
+    expect(file.extractedText).toContain('Core theorem.');
+    expect(file.extractedText).not.toContain('HIDDEN_NODE_SAMPLE');
+
+    const resource = h.resourcesById.get(res.resourceId)!;
+    const extra = resource.metadata?.extra as Record<string, unknown>;
+    expect(extra.trust_origin).toBe('web_untrusted');
+    expect(extra.doi).toBe('10.48550/arXiv.1706.03762');
+    expect(h.events.some(([ev]) => ev === 'dstu:change')).toBe(true);
+  });
+
+  it('blocks loopback targets aligned with net-policy', async () => {
+    const h = createMockVfsHarness();
+    const res = await saveActivePageToVfs({
+      ...h.deps,
+      dnsLookup: async () => ['127.0.0.1'],
+    }, {
+      url: 'https://internal.example/page',
+      markdown: 'Internal body',
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.code).toBe('URL_BLOCKED');
+  });
+});
+
+describe('download validation & importDownloadToVfs', () => {
+  it('validates learning document magic+SHA256, quarantine isolation, and imports verified PDF', async () => {
+    expect(isBlockedExecutableFilename('page.html')).toBe(true);
+    expect(isBlockedExecutableFilename('paper.pdf')).toBe(false);
+    expect(isPathInsideDownloadQuarantine('/session/browser-downloads/a.pdf')).toBe(true);
+    expect(isPathInsideDownloadQuarantine('/session/uploads/a.pdf')).toBe(false);
+
+    const plainText = Buffer.from('just plain text');
+    expect(validateLearningDocumentBytes('paper.pdf', plainText)).toMatchObject({
+      ok: false,
+      code: 'INVALID_MAGIC_BYTES',
+    });
+
+    const validPdf = Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n');
+    const pdfSha = createHash('sha256').update(validPdf).digest('hex');
+    expect(validateLearningDocumentBytes('paper.pdf', validPdf, pdfSha)).toMatchObject({
+      ok: true,
+      extension: '.pdf',
+      mimeType: 'application/pdf',
+      fileType: 'pdf',
+      sha256: pdfSha,
+    });
+    expect(validateLearningDocumentBytes('paper.pdf', validPdf, '0'.repeat(64))).toMatchObject({
+      ok: false,
+      code: 'SHA256_MISMATCH',
+    });
+
+    const validNotebook = Buffer.from(JSON.stringify({ cells: [], metadata: {}, nbformat: 4 }));
+    expect(validateLearningDocumentBytes('lab.ipynb', validNotebook)).toMatchObject({
+      ok: true,
+      extension: '.ipynb',
+      mimeType: 'application/x-ipynb+json',
+    });
+
+    const h = createMockVfsHarness();
+    const imported = await importDownloadToVfs({
+      ...h.deps,
+      downloads: {
+        readVerifiedDownloadBytes: async () => ({
+          ok: true,
+          downloadId: 'bd_1',
+          browserSessionId: 'bs_1',
+          chatSessionId: 'chat_1',
+          url: 'https://arxiv.org/pdf/1706.03762.pdf',
+          filename: 'lecture.pdf',
+          extension: '.pdf',
+          mimeType: 'application/pdf',
+          fileType: 'pdf',
+          sha256: pdfSha,
+          sizeBytes: validPdf.byteLength,
+          bytes: validPdf,
+        }),
+      },
+    }, {
+      downloadId: 'bd_1',
+      chatSessionId: 'chat_1',
+    });
+
+    expect(imported.ok).toBe(true);
+    if (!imported.ok) return;
+    expect(imported.indexed).toBe(true);
+    expect(imported.pipelineTriggered).toBe(true);
+    expect(imported.trustOrigin).toBe(TRUST_ORIGIN_WEB_UNTRUSTED);
+    expect(imported.sha256).toBe(pdfSha);
+    expect(h.pdfStarts).toEqual([imported.fileId]);
+    expect(h.pendingCalls).toEqual([imported.resourceId]);
+
+    const resRecord = h.resourcesById.get(imported.resourceId)!;
+    expect((resRecord.metadata?.extra as Record<string, unknown>).trust_origin).toBe('web_untrusted');
+  });
+});

@@ -73,6 +73,7 @@ export interface BrowserSessionStore extends BrowserSessionState {
   switchTab: (tabId: string) => Promise<void>;
   closeTab: (tabId: string) => Promise<void>;
   sendRemoteInput: (event: BrowserRemoteInputEvent) => Promise<void>;
+  reconnectRemote: () => Promise<void>;
   extractCurrentPage: (options?: BrowserExtractContentOptions) => Promise<BrowserExtractedContent>;
   promoteToInteractive: () => Promise<BrowserSurfaceHostMode | null>;
   setScreencastFrame: (frame: BrowserScreencastFrame | null) => void;
@@ -173,6 +174,8 @@ export const INITIAL_BROWSER_SESSION_STATE: BrowserSessionState = {
   pendingHandoff: null,
   endedHandoffNotice: false,
   handbackBusy: false,
+  remoteDisconnected: false,
+  remoteDisconnectReason: null,
 };
 
 function parseLaunchPayload(payload: unknown): BrowserLaunchPayload | null {
@@ -821,6 +824,31 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
     const sessionId = get().sessionId;
     if (!sessionId) return;
     await browserApi.remoteInput(sessionId, event);
+  },
+
+  reconnectRemote: async () => {
+    const current = get();
+    const sessionId = current.sessionId;
+    if (!sessionId) return;
+    set({ loading: true, lastError: null, error: null });
+    try {
+      const snapshot = await browserApi.reconnectRemote(sessionId, current.currentUrl || undefined);
+      set(
+        applySnapshot(snapshot, {
+          loading: false,
+          remoteDisconnected: false,
+          remoteDisconnectReason: null,
+        }),
+      );
+    } catch (err) {
+      const message = errorMessage(err);
+      set({
+        loading: false,
+        lastError: message,
+        error: message,
+      });
+      throw err;
+    }
   },
 
   extractCurrentPage: async (options) => {

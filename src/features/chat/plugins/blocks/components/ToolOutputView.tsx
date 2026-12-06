@@ -9,13 +9,15 @@ import React, { useMemo, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/utils/cn';
 import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
-import { CheckCircle, FileJs, FileText, Globe, Table, Image as ImageIcon, Copy, Check } from '@phosphor-icons/react';
+import { CheckCircle, FileJs, FileText, Globe, Table, Image as ImageIcon, Copy, Check, MagnifyingGlassPlus } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { DsDialog } from '@/components/ui/DsDialog';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { getReadableToolName } from '@/features/chat/utils/toolDisplayName';
 import { builtinToolSkills } from '@/features/chat/skills/builtin-tools';
+import { BrowserHandoffCard, extractBrowserHandoffData } from './BrowserHandoffCard';
 
 // ============================================================================
 // 类型定义
@@ -397,7 +399,45 @@ interface BrowserScreenshotSummaryData {
   urlHost?: string;
   locator?: string;
   artifactPath?: string;
+  imageSrc?: string;
   reason?: string;
+}
+
+function resolveBrowserScreenshotImageSrc(data: Record<string, unknown>): string | undefined {
+  const candidates = [
+    data.image_data_url,
+    data.data_url,
+    data.image_url,
+    data.imageUrl,
+    data.preview_url,
+    data.image,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      const trimmed = candidate.trim();
+      if (
+        trimmed.startsWith('data:image/')
+        || trimmed.startsWith('blob:')
+        || trimmed.startsWith('http://')
+        || trimmed.startsWith('https://')
+        || trimmed.startsWith('asset://')
+      ) {
+        return trimmed;
+      }
+    }
+  }
+  const base64 = typeof data.base64 === 'string' && data.base64.trim()
+    ? data.base64.trim()
+    : typeof data.data_base64 === 'string' && data.data_base64.trim()
+      ? data.data_base64.trim()
+      : undefined;
+  if (base64) {
+    const mime = typeof data.mime_type === 'string' && data.mime_type.startsWith('image/')
+      ? data.mime_type
+      : 'image/png';
+    return `data:${mime};base64,${base64}`;
+  }
+  return undefined;
 }
 
 function extractUrlHost(rawUrl: string): string {
@@ -431,9 +471,10 @@ function extractBrowserScreenshotSummary(output: unknown): BrowserScreenshotSumm
   const artifactPath = typeof data.artifact_path === 'string' && data.artifact_path.trim()
     ? data.artifact_path.trim()
     : undefined;
+  const imageSrc = resolveBrowserScreenshotImageSrc(data);
   const reason = typeof data.reason === 'string' && data.reason.trim() ? data.reason.trim() : undefined;
 
-  if (available && width === undefined && height === undefined && !urlHost && !locator && !artifactPath) {
+  if (available && width === undefined && height === undefined && !urlHost && !locator && !artifactPath && !imageSrc) {
     return null;
   }
 
@@ -446,19 +487,21 @@ function extractBrowserScreenshotSummary(output: unknown): BrowserScreenshotSumm
     urlHost,
     locator,
     artifactPath,
+    imageSrc,
     reason,
   };
 }
 
 const BrowserScreenshotSummary: React.FC<{ data: BrowserScreenshotSummaryData }> = ({ data }) => {
   const { t } = useTranslation('chatV2');
+  const [lightboxOpen, setLightboxOpen] = useState(false);
   const artifactRef = data.locator ?? data.artifactPath;
   const hasResolution = data.width !== undefined && data.height !== undefined;
 
   return (
     <div
       data-testid="browser-screenshot-summary"
-      className="mb-2 space-y-1.5 border-l-2 border-border/50 pl-2.5 py-0.5 text-xs"
+      className="space-y-2 border-l-2 border-border/50 pl-2.5 py-0.5 text-xs"
     >
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         {hasResolution && (
@@ -490,6 +533,60 @@ const BrowserScreenshotSummary: React.FC<{ data: BrowserScreenshotSummaryData }>
         )}
       </div>
 
+      {data.available && data.imageSrc && (
+        <div className="space-y-1">
+          <DsButton
+            variant="ghost"
+            onClick={() => setLightboxOpen(true)}
+            aria-label={t('blocks.mcpTool.browserScreenshot.openLightbox')}
+            title={t('blocks.mcpTool.browserScreenshot.zoomHint')}
+            data-testid="browser-screenshot-thumbnail-btn"
+            className="!h-auto !p-0 group relative inline-flex max-w-full overflow-hidden rounded-lg border border-border/45 bg-muted/20 hover:border-border"
+          >
+            <img
+              src={data.imageSrc}
+              alt={t('blocks.mcpTool.browserScreenshot.previewAlt')}
+              className="max-h-48 max-w-full object-contain"
+              loading="lazy"
+            />
+            <span className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md bg-background/85 px-1.5 py-0.5 text-2xs text-foreground shadow-sm opacity-90 transition-opacity group-hover:opacity-100">
+              <MagnifyingGlassPlus size={12} className="shrink-0" />
+              <span>{t('blocks.mcpTool.browserScreenshot.openLightbox')}</span>
+            </span>
+          </DsButton>
+
+          <DsDialog
+            open={lightboxOpen}
+            onOpenChange={setLightboxOpen}
+            maxWidth="max-w-4xl"
+            aria-label={t('blocks.mcpTool.browserScreenshot.lightboxTitle')}
+          >
+            <div data-testid="browser-screenshot-lightbox" className="space-y-3 p-4">
+              <div className="flex flex-wrap items-center gap-2 pr-8 text-xs text-muted-foreground">
+                <span className="font-medium text-foreground">
+                  {t('blocks.mcpTool.browserScreenshot.lightboxTitle')}
+                </span>
+                {hasResolution && (
+                  <span className="font-mono tabular-nums">{`${data.width} × ${data.height}`}</span>
+                )}
+                {data.urlHost && (
+                  <span className="min-w-0 truncate font-mono" title={data.url ?? data.urlHost}>
+                    {data.urlHost}
+                  </span>
+                )}
+              </div>
+              <div className="flex max-h-[75vh] items-center justify-center overflow-auto rounded-lg bg-muted/25 p-2">
+                <img
+                  src={data.imageSrc}
+                  alt={t('blocks.mcpTool.browserScreenshot.previewAlt')}
+                  className="max-h-[70vh] max-w-full rounded object-contain"
+                />
+              </div>
+            </div>
+          </DsDialog>
+        </div>
+      )}
+
       {artifactRef && (
         <div className="flex min-w-0 items-center gap-1.5 text-2xs text-muted-foreground">
           <span className="shrink-0">{t('blocks.mcpTool.browserScreenshot.artifact')}</span>
@@ -517,6 +614,8 @@ export const ToolOutputView: React.FC<ToolOutputViewProps> = ({
   const outputType = useMemo(() => detectOutputType(output), [output]);
   const loadSkillsSummary = useMemo(() => extractLoadSkillsSummary(output), [output]);
   const browserScreenshotSummary = useMemo(() => extractBrowserScreenshotSummary(output), [output]);
+  const browserHandoff = useMemo(() => extractBrowserHandoffData(output), [output]);
+  const suppressRawJson = Boolean(browserScreenshotSummary || browserHandoff);
   const [copied, setCopied] = useState(false);
 
   const copyableText = useMemo(() => {
@@ -591,13 +690,14 @@ export const ToolOutputView: React.FC<ToolOutputViewProps> = ({
       <div>
         {loadSkillsSummary && <LoadSkillsSummary data={loadSkillsSummary} />}
         {browserScreenshotSummary && <BrowserScreenshotSummary data={browserScreenshotSummary} />}
-        {outputType === 'json' && <JsonOutput data={output} />}
-        {outputType === 'text' && <TextOutput text={String(output)} />}
-        {outputType === 'table' && (
+        {browserHandoff && <BrowserHandoffCard data={browserHandoff} />}
+        {!suppressRawJson && outputType === 'json' && <JsonOutput data={output} />}
+        {!suppressRawJson && outputType === 'text' && <TextOutput text={String(output)} />}
+        {!suppressRawJson && outputType === 'table' && (
           <TableOutput data={output as Record<string, unknown>[]} />
         )}
-        {outputType === 'image' && <ImageOutput output={output} />}
-        {outputType === 'unknown' && (
+        {!suppressRawJson && outputType === 'image' && <ImageOutput output={output} />}
+        {!suppressRawJson && outputType === 'unknown' && (
           <div className="text-xs text-muted-foreground">
             {String(output)}
           </div>

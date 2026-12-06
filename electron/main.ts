@@ -332,8 +332,8 @@ function createHostSupervisor(
       pluginUi.invalidate();
       log(`[host] unavailable: ${reason}`);
     },
-    // 新的 Host 里 browser 插件从“非 Agent 控制”开始，只在之后变化时推送。
-    onProcessExit: () => agentGuard.reset(),
+    // Host 异常退出或重启时保持默认锁定态（fail-closed），避免意外放开私网访问；待新 Host 显式推送策略后再变更。
+    onProcessExit: () => agentGuard.lockdown(),
     // RUST-FIX(RF-W06-startup-recovery): 启动台账在每次 Host 启动前置 pending。
     onStartAttempt: () => recovery.beginStart(),
     onUnexpectedExit: () => recovery.unexpectedExit(),

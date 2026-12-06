@@ -21,7 +21,9 @@ import {
   extractContent,
   getHostFacts,
   listTabs,
+  localizeBrowserGateMessage,
   newTab,
+  normalizeNavigationInput,
   openSession,
   parseBrowserExtractedContent,
   parseBrowserHostFacts,
@@ -316,5 +318,24 @@ describe('browserApi contracts', () => {
       visible: true,
       focus: true,
     });
+  });
+
+  it('dual-routes URLs/localhost vs natural-language search queries in normalizeNavigationInput', () => {
+    expect(normalizeNavigationInput('https://arxiv.org/abs/2401.00001')).toBe('https://arxiv.org/abs/2401.00001');
+    expect(normalizeNavigationInput('arxiv.org/list/cs.AI/recent')).toBe('https://arxiv.org/list/cs.AI/recent');
+    expect(normalizeNavigationInput('localhost:5173/demo')).toBe('http://localhost:5173/demo');
+    expect(normalizeNavigationInput('127.0.0.1:8888')).toBe('http://127.0.0.1:8888');
+    expect(normalizeNavigationInput('微积分 分部积分法')).toBe(
+      `https://www.bing.com/search?q=${encodeURIComponent('微积分 分部积分法')}`,
+    );
+    expect(normalizeNavigationInput('linear algebra eigenvalues')).toBe(
+      `https://www.bing.com/search?q=${encodeURIComponent('linear algebra eigenvalues')}`,
+    );
+  });
+
+  it('preserves actionable Remote CDP setup hints in localizeBrowserGateMessage instead of swallowing them', () => {
+    const detailed =
+      'Remote CDP browser is not configured for WebUI mode. Set DS_BROWSER_CDP_URL (http://127.0.0.1:9222) or enable DS_BROWSER_AUTO_LAUNCH=1.';
+    expect(localizeBrowserGateMessage(detailed)).toBe(detailed);
   });
 });

@@ -70,7 +70,7 @@ describe('registerBrowserApp', () => {
     expect(def?.instanceMode).toBe('single');
     expect(def?.memoryWeight).toBe(2);
     expect(def?.defaultFrame).toEqual({ w: 920, h: 600 });
-    expect(def?.minSize).toEqual({ w: 640, h: 420 });
+    expect(def?.minSize).toEqual({ w: 460, h: 420 });
     expect(def?.onActivation).toBeTypeOf('function');
     expect(def?.canClose).toBeTypeOf('function');
     expect(def?.render).toBeTruthy();

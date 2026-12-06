@@ -38,8 +38,12 @@ export const RETRIEVAL_PAGE_IMAGES_METADATA_KIND = 'retrieval_page_images';
 export const RETRIEVAL_PAGE_IMAGES_TAG = '<retrieval_page_images>';
 /** Transient browser-screenshot message metadata kind (hysteresis batch retention for KV-cache prefix stability). */
 export const BROWSER_SCREENSHOT_IMAGE_METADATA_KIND = 'browser_screenshot_image';
-/** Single browser screenshot byte cap (4 MiB). */
-export const MAX_BROWSER_SCREENSHOT_IMAGE_BYTES = 4 * 1024 * 1024;
+/** Single browser screenshot raw read ceiling (16 MiB) before `prepareChatImage` adaptive resize/compression. */
+export const MAX_BROWSER_SCREENSHOT_IMAGE_BYTES = 16 * 1024 * 1024;
+/** Fallback raw passthrough cap (4 MiB) when no `NativeImage` codec is available to compress. */
+export const MAX_BROWSER_SCREENSHOT_RAW_FALLBACK_BYTES = 4 * 1024 * 1024;
+/** Max edge (px) for Point & Prompt region-capture Context Chips. */
+export const MAX_POINT_AND_PROMPT_IMAGE_EDGE = 1024;
 /** Low-water mark after a batch eviction of transient browser screenshots. */
 export const DEFAULT_BROWSER_SCREENSHOT_KEEP_RECENT = 1;
 /** Hysteresis batch stride: allow up to keepRecent + batchStride - 1 screenshots append-only before batch-evicting. */
@@ -59,6 +63,8 @@ export interface BrowserScreenshotCandidate {
   height: number | null;
   annotated: boolean;
   locator: string | null;
+  /** True when produced by a Point & Prompt region capture (`browser_capture_region`). */
+  isRegionCapture?: boolean;
 }
 
 const BUILTIN_NAMESPACE = 'builtin-';
@@ -512,7 +518,14 @@ export async function buildRetrievalPageImageInjection(results: readonly ToolRes
 }
 
 function isBrowserScreenshotTool(toolName: string): boolean {
-  return toolName === 'builtin-browser_screenshot' || toolName === 'browser_screenshot';
+  return toolName === 'builtin-browser_screenshot'
+    || toolName === 'browser_screenshot'
+    || toolName === 'builtin-browser_capture_region'
+    || toolName === 'browser_capture_region';
+}
+
+function isBrowserRegionCaptureTool(toolName: string): boolean {
+  return toolName === 'builtin-browser_capture_region' || toolName === 'browser_capture_region';
 }
 
 function escapeXmlAttr(value: string): string {
@@ -528,7 +541,94 @@ function optionalFiniteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
-/** Extracts the latest successful `browser_screenshot` artifact candidate from a round's results. */
+/**
+ * Compresses raw browser screenshot or Point & Prompt region-capture bytes via
+ * `prepareChatImage`, with optional `maxEdge` downscale (e.g., 1024px for Point & Prompt).
+ */
+export async function prepareBrowserImagePayload(
+  bytes: Uint8Array,
+  options?: {
+    codec?: NativeImage | null;
+    maxEdge?: number;
+  },
+): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+  const mimeType = sniffImageMime(bytes);
+  if (mimeType === null) return null;
+  const effectiveCodec = options?.codec ?? (typeof createImageBitmap === 'function' ? webImage : undefined);
+  const maxEdge = typeof options?.maxEdge === 'number' && Number.isFinite(options.maxEdge) && options.maxEdge > 0
+    ? Math.trunc(options.maxEdge)
+    : null;
+
+  let workingBytes = bytes;
+  if (effectiveCodec !== undefined && maxEdge !== null) {
+    const dims = await effectiveCodec.dimensions(bytes).catch(() => null);
+    if (dims !== null && Math.max(dims.width, dims.height) > maxEdge) {
+      try {
+        const decoded = await effectiveCodec.decodeRgba(bytes);
+        const size = effectiveCodec.resizeDimensions(decoded.width, decoded.height, maxEdge, maxEdge);
+        const resized = effectiveCodec.resizeRgba(decoded, size.width, size.height, 'triangle');
+        workingBytes = await effectiveCodec.encodeJpegWithinLimit(resized, 1_200_000, [86, 75, 60, 45]);
+        return { bytes: workingBytes, mimeType: 'image/jpeg' };
+      } catch {
+        workingBytes = bytes;
+      }
+    }
+  }
+
+  const prepared = await prepareChatImage(workingBytes, effectiveCodec);
+  if (prepared !== null) return prepared;
+
+  // Fallback for runtimes without a NativeImage codec: preserve legacy <= 4 MiB passthrough.
+  if (effectiveCodec === undefined && bytes.length <= MAX_BROWSER_SCREENSHOT_RAW_FALLBACK_BYTES) {
+    return { bytes, mimeType };
+  }
+  return null;
+}
+
+/**
+ * Prepares a Point & Prompt image Context Chip (resized to <= 1024px and compressed
+ * via `prepareChatImage`) as a transient browser-screenshot message so it shares the
+ * 1/3 hysteresis eviction budget.
+ */
+export async function preparePointAndPromptImageChip(
+  bytes: Uint8Array,
+  options?: {
+    codec?: NativeImage | null;
+    url?: string;
+    label?: string | null;
+    id?: string;
+    width?: number | null;
+    height?: number | null;
+  },
+): Promise<{ payload: ResolvedCanonicalImage; message: LegacyChatMessage } | null> {
+  if (bytes.length === 0 || bytes.length > MAX_BROWSER_SCREENSHOT_IMAGE_BYTES) return null;
+  const prepared = await prepareBrowserImagePayload(bytes, {
+    codec: options?.codec,
+    maxEdge: MAX_POINT_AND_PROMPT_IMAGE_EDGE,
+  });
+  if (prepared === null) return null;
+  const payload: ResolvedCanonicalImage = {
+    mimeType: prepared.mimeType,
+    base64: toBase64(prepared.bytes),
+  };
+  const candidate: BrowserScreenshotCandidate = {
+    toolCallId: options?.id ?? 'point_and_prompt',
+    artifactPath: '',
+    url: options?.url ?? 'about:blank',
+    mimeType: prepared.mimeType,
+    width: options?.width ?? null,
+    height: options?.height ?? null,
+    annotated: false,
+    locator: options?.label ?? null,
+    isRegionCapture: true,
+  };
+  return {
+    payload,
+    message: buildBrowserScreenshotImageMessage(candidate, payload),
+  };
+}
+
+/** Extracts the latest successful `browser_screenshot` or `browser_capture_region` artifact candidate from a round's results. */
 export function collectBrowserScreenshotCandidate(
   results: readonly ToolResultInfo[],
 ): BrowserScreenshotCandidate | null {
@@ -554,6 +654,7 @@ export function collectBrowserScreenshotCandidate(
       height: optionalFiniteNumber(record.height),
       annotated: record.annotated === true,
       locator: textField(record, 'locator'),
+      isRegionCapture: isBrowserRegionCaptureTool(result.toolName),
     };
   }
   return null;
@@ -600,8 +701,9 @@ export function buildBrowserScreenshotImageMessage(
 }
 
 /**
- * Resolves the latest `browser_screenshot` artifact in `results` into a transient
- * multimodal user message, enforcing `imageBudget` and the 4 MiB byte cap.
+ * Resolves the latest `browser_screenshot` or Point & Prompt region capture artifact
+ * in `results` into a transient multimodal user message, compressing oversized PNGs
+ * via `prepareChatImage` while enforcing `imageBudget`.
  */
 export async function buildBrowserScreenshotImageInjection(
   results: readonly ToolResultInfo[],
@@ -609,6 +711,8 @@ export async function buildBrowserScreenshotImageInjection(
     imageBudget: number;
     imagesInRequest: number;
     readArtifactBytes?: ArtifactBytesReader | null;
+    codec?: NativeImage | null;
+    maxEdge?: number;
     logger: Pick<Context['logger'], 'warn' | 'info'>;
   },
 ): Promise<LegacyChatMessage | null> {
@@ -642,11 +746,19 @@ export async function buildBrowserScreenshotImageInjection(
     options.logger.warn(`[ChatV2::ContextCompiler] skipping oversized browser screenshot (${bytes.length} bytes, path=${candidate.artifactPath})`);
     return null;
   }
-  const mimeType = sniffImageMime(bytes);
-  if (mimeType === null) {
+  const rawMime = sniffImageMime(bytes);
+  if (rawMime === null) {
     options.logger.warn(`[ChatV2::ContextCompiler] skipping browser screenshot with unrecognized image bytes (path=${candidate.artifactPath})`);
     return null;
   }
-  options.logger.info(`[ChatV2::ContextCompiler] injecting browser screenshot image for multimodal model (url=${candidate.url}, bytes=${bytes.length})`);
-  return buildBrowserScreenshotImageMessage(candidate, { mimeType, base64: toBase64(bytes) });
+  const prepared = await prepareBrowserImagePayload(bytes, {
+    codec: options.codec,
+    maxEdge: candidate.isRegionCapture ? MAX_POINT_AND_PROMPT_IMAGE_EDGE : options.maxEdge,
+  });
+  if (prepared === null) {
+    options.logger.warn(`[ChatV2::ContextCompiler] skipping oversized browser screenshot that could not be compressed (${bytes.length} bytes, path=${candidate.artifactPath})`);
+    return null;
+  }
+  options.logger.info(`[ChatV2::ContextCompiler] injecting browser screenshot image for multimodal model (url=${candidate.url}, rawBytes=${bytes.length}, preparedBytes=${prepared.bytes.length}, mimeType=${prepared.mimeType})`);
+  return buildBrowserScreenshotImageMessage(candidate, { mimeType: prepared.mimeType, base64: toBase64(prepared.bytes) });
 }

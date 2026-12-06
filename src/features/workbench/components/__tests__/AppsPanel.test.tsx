@@ -617,6 +617,18 @@ describe('AppsPanel browser availability updates', () => {
     act(() => window.dispatchEvent(new Event('focus')));
     await waitFor(() => expect(screen.queryByTestId('wb-apps-item-browser')).toBeNull());
   });
+
+  it('keeps browser entry discoverable when feature flag is enabled but user toggle is not yet activated', async () => {
+    vi.mocked(browserGates.resolveBrowserLaunchability).mockResolvedValueOnce({
+      ...available,
+      browserEnabled: false,
+      open: false,
+      featureFlagEnabled: true,
+    });
+    render(<AppsPanel />);
+    act(() => openAppsPanel());
+    await screen.findByTestId('wb-apps-item-browser');
+  });
 });
 
 describe('AppsPanel closed backdrop inertness (S5-14)', () => {

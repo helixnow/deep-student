@@ -122,6 +122,7 @@ function settingsForAgent(enabled: boolean): MemorySettings {
   const manager = loadF3Flags(settings);
   manager.enableFeature('ui.workbench_browser');
   if (enabled) manager.enableFeature('tools.browser_agent');
+  else manager.disableFeature('tools.browser_agent');
   f3FeatureFlags.save(manager, settingsStore(settings));
   return settings;
 }
@@ -1133,5 +1134,126 @@ describe('Tab-scoped co-vision and persistent USER_TAKEOVER gating', () => {
     } finally {
       await dispose();
     }
+  });
+
+  it('executes controlled browser_batch (<=5 steps), enforces terminal/semantic/dialog halts, and returns foldable top-level snapshot', async () => {
+    const { executor, surface, service, events } = harness();
+    const ctx = context(events);
+    await executor.execute(call('browser_open', { url: 'https://1.1.1.1/form' }), ctx);
+
+    // 1) Reject > 5 steps
+    const tooMany = await executor.execute(call('builtin-browser_batch', {
+      actions: Array.from({ length: 6 }, (_, i) => ({ action: 'scroll', direction: 'down', amount: i + 1 })),
+    }), ctx);
+    expect(tooMany.success).toBe(false);
+    expect(String(tooMany.error)).toContain('BROWSER_INVALID_ARGS');
+
+    // 2) Reject non-final Enter / submit / destructive click
+    const nonFinalSubmit = await executor.execute(call('builtin-browser_batch', {
+      actions: [
+        { action: 'click', ref: 'e2', element: '提交作业' },
+        { action: 'scroll', direction: 'down' },
+      ],
+    }), ctx);
+    expect(nonFinalSubmit.success).toBe(false);
+    expect(String(nonFinalSubmit.error)).toContain('BROWSER_INVALID_ARGS');
+
+    // 3) Happy path with top-level foldable snapshot
+    surface.snapshot = async () => ({
+      tree: '- textbox "Query" [ref=e1]\n- button "Search" [ref=e2]',
+      epoch: 1,
+    });
+    const okBatch = await executor.execute(call('builtin-browser_batch', {
+      actions: [
+        { action: 'type', ref: 'e1', text: 'linear algebra' },
+        { action: 'click', ref: 'e2', element: 'Search' },
+      ],
+      return_observation: 'diff',
+    }), ctx);
+    expect(okBatch.success, String(okBatch.error)).toBe(true);
+    const okOut = okBatch.output as Record<string, unknown>;
+    expect(okOut.executed_count).toBe(2);
+    expect(okOut.halted).toBe(false);
+    expect(String(okOut.snapshot)).toContain('<untrusted_web_content');
+    expect(String(okOut.snapshot)).toContain('kind="browser_snapshot"');
+    expect(String(okOut.approval_summary)).toContain('1. type [e1]');
+
+    // 4) Semantic drift mid-batch halts with STALE_SEMANTIC_TARGET
+    let snapCall = 0;
+    surface.snapshot = async () => {
+      snapCall += 1;
+      if (snapCall === 1) {
+        return { tree: '- textbox "Name" [ref=e1]\n- button "Next" [ref=e2]', epoch: 2 };
+      }
+      return { tree: '- textbox "Name" [ref=e1]\n- button "Delete Account" [ref=e2]', epoch: 3 };
+    };
+    const drifted = await executor.execute(call('builtin-browser_batch', {
+      actions: [
+        { action: 'type', ref: 'e1', text: 'Alice' },
+        { action: 'click', ref: 'e2', element: 'Next' },
+      ],
+    }), ctx);
+    expect(drifted.success).toBe(true);
+    const driftOut = drifted.output as Record<string, unknown>;
+    expect(driftOut.halted).toBe(true);
+    expect(driftOut.halt_code).toBe('STALE_SEMANTIC_TARGET');
+    const driftSteps = driftOut.steps as Array<Record<string, unknown>>;
+    expect(driftSteps[0]?.status).toBe('ok');
+    expect(driftSteps[1]?.status).toBe('skipped_due_to_halt');
+
+    // 5) New role="dialog" mid-batch halts with MODAL_DIALOG_OPENED
+    let dialogSnapCall = 0;
+    surface.snapshot = async () => {
+      dialogSnapCall += 1;
+      if (dialogSnapCall === 1) {
+        return { tree: '- button "Open" [ref=e1]\n- button "Continue" [ref=e2]', epoch: 4 };
+      }
+      return {
+        tree: '- button "Open" [ref=e1]\n- dialog "Confirm Action"\n- button "Continue" [ref=e2]',
+        epoch: 5,
+      };
+    };
+    const dialogHalt = await executor.execute(call('builtin-browser_batch', {
+      actions: [
+        { action: 'click', ref: 'e1', element: 'Open' },
+        { action: 'click', ref: 'e2', element: 'Continue' },
+      ],
+    }), ctx);
+    expect(dialogHalt.success).toBe(true);
+    const dialogOut = dialogHalt.output as Record<string, unknown>;
+    expect(dialogOut.halted).toBe(true);
+    expect(dialogOut.halt_code).toBe('MODAL_DIALOG_OPENED');
+
+    // 6) save_page and import_download dispatch to BrowserService learningBridge
+    service.setLearningBridge({
+      savePageToVfs: async (req) => ({
+        ok: true,
+        vfsPath: '/web/form.md',
+        documentId: 'doc-1',
+        url: 'https://1.1.1.1/form',
+        title: req.title ?? 'Form',
+        trustOrigin: 'web_untrusted',
+        indexed: true,
+        chars: 512,
+      }),
+      importDownloadToVfs: async (req) => ({
+        ok: true,
+        downloadId: req.downloadId ?? 'dl-latest',
+        vfsPath: '/downloads/paper.pdf',
+        documentId: 'doc-2',
+        filename: 'paper.pdf',
+        sha256: 'abc123',
+        indexed: true,
+      }),
+    });
+
+    const saved = await executor.execute(call('builtin-browser_save_page', { title: 'Lecture Notes' }), ctx);
+    expect(saved.success, String(saved.error)).toBe(true);
+    expect((saved.output as Record<string, unknown>).trust_origin).toBe('web_untrusted');
+    expect((saved.output as Record<string, unknown>).vfs_path).toBe('/web/form.md');
+
+    const imported = await executor.execute(call('builtin-browser_import_download', { download_id: 'dl-1' }), ctx);
+    expect(imported.success, String(imported.error)).toBe(true);
+    expect((imported.output as Record<string, unknown>).vfs_path).toBe('/downloads/paper.pdf');
   });
 });

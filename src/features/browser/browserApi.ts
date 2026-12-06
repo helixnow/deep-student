@@ -19,8 +19,10 @@ import type {
   BrowserHostFactsBlockedNavigation,
   BrowserHostFactsScreenshot,
   BrowserPendingHandoffInfo,
+  BrowserRegionCaptureResult,
   BrowserRemoteInputEvent,
   BrowserResumeAgentControlResult,
+  BrowserSavePageResult,
   BrowserSessionSnapshot,
   BrowserSharedTabInfo,
   BrowserSurfaceBounds,
@@ -89,6 +91,16 @@ export function localizeBrowserGateMessage(message: string): string {
     .trim();
   const stripped = withoutGenericPrefix.replace(/^GATES_CLOSED:\s*/i, '').trim();
   const lower = stripped.toLowerCase();
+  const hasActionableRemoteSetupHint =
+    lower.includes('ds_browser_cdp_url') ||
+    lower.includes('ds_browser_auto_launch') ||
+    lower.includes('workbenchbrowsercdpurl') ||
+    lower.includes('127.0.0.1:9222') ||
+    lower.includes('chromium');
+  if (hasActionableRemoteSetupHint) {
+    // 保留后端返回的精确远程浏览器配置与排障指引，避免被笼统文案吞掉。
+    return stripped;
+  }
   if (
     lower.includes('remote cdp') ||
     lower.includes('webui mode') ||
@@ -215,6 +227,8 @@ export function parseBrowserTabInfo(raw: unknown): BrowserTabInfo | null {
     url: pickString(obj, 'url') ?? '',
     title: pickString(obj, 'title') ?? '',
     active: pickBool(obj, 'active') ?? false,
+    faviconUrl: pickString(obj, 'faviconUrl', 'favicon_url', 'favIconUrl') ?? null,
+    loading: pickBool(obj, 'loading', 'isLoading', 'is_loading') ?? false,
   };
 }
 
@@ -231,16 +245,48 @@ function parseHistoryEntry(raw: unknown): BrowserHistoryEntry | null {
   };
 }
 
+const DEFAULT_SEARCH_ENGINE_TEMPLATE = 'https://www.bing.com/search?q={{query}}';
+
+function looksLikeLocalAddress(input: string): boolean {
+  return (
+    /^localhost(?::\d+)?(?:[/?#].*)?$/i.test(input) ||
+    /^127(?:\.\d{1,3}){3}(?::\d+)?(?:[/?#].*)?$/.test(input) ||
+    /^\[::1\](?::\d+)?(?:[/?#].*)?$/.test(input)
+  );
+}
+
+function looksLikeHostOrIp(input: string): boolean {
+  if (/\s/.test(input)) return false;
+  if (looksLikeLocalAddress(input)) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:[/?#].*)?$/.test(input)) return true;
+  if (/^\[[0-9a-fA-F:]+\](?::\d+)?(?:[/?#].*)?$/.test(input)) return true;
+  // 合法域名需含点且顶级域至少 2 个 ASCII 字母（排除中文关键词或带空格自然语言）
+  return /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,}(?::\d+)?(?:[/?#].*)?$/.test(input);
+}
+
 /**
- * 地址栏输入归一：裸域名 / 搜索词补 https://
- * 已有 scheme 的保持原样（由 Rust policy 最终裁决）。
+ * 地址栏输入双路由：
+ * - 已有 scheme（http/https/about 等）保持原样（由后端安全策略最终裁决）；
+ * - 合法域名 / IP / localhost 自动补全协议；
+ * - 自然语言或中文搜索关键词路由至搜索引擎，避免拼成非法 `https://中文`。
  */
-export function normalizeNavigationInput(input: string): string {
+export function normalizeNavigationInput(
+  input: string,
+  searchEngineTemplate = DEFAULT_SEARCH_ENGINE_TEMPLATE,
+): string {
   const trimmed = input.trim();
   if (!trimmed) return trimmed;
+  if (looksLikeLocalAddress(trimmed)) {
+    return `http://${trimmed}`;
+  }
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
-  // localhost / IP / 含点主机名 → https；其余当搜索词也先走 https 主机（一期不做搜索引擎）
-  return `https://${trimmed}`;
+  if (looksLikeHostOrIp(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  const encoded = encodeURIComponent(trimmed);
+  return searchEngineTemplate.includes('{{query}}')
+    ? searchEngineTemplate.replace('{{query}}', encoded)
+    : `${searchEngineTemplate}${encoded}`;
 }
 
 function parseSharedTabInfo(raw: unknown): BrowserSharedTabInfo | null {
@@ -659,6 +705,95 @@ export async function extractContent(
   return parseBrowserExtractedContent(raw);
 }
 
+/** 一键将当前网页正文与离线快照存入学习空间资料库（等待真实回执）。 */
+export async function savePageToVfs(sessionId: string): Promise<BrowserSavePageResult> {
+  await ensureGatesOpen('browser_save_page_to_vfs');
+  const raw = await invokeBrowser<unknown>('browser_save_page_to_vfs', { sessionId });
+  const obj = asRecord(raw) ?? {};
+  const ok = pickBool(obj, 'ok') ?? Boolean(pickString(obj, 'resourceId', 'resource_id', 'fileId', 'file_id'));
+  return {
+    ok,
+    resourceId: pickString(obj, 'resourceId', 'resource_id') ?? null,
+    fileId: pickString(obj, 'fileId', 'file_id') ?? null,
+    title: pickString(obj, 'title'),
+    url: pickString(obj, 'url'),
+    vectorIndexQueued: pickBool(obj, 'vectorIndexQueued', 'vector_index_queued') ?? false,
+  };
+}
+
+/** 抓取当前视口静帧供 Point & Prompt 冻结画布框选使用。 */
+export async function captureViewportSnapshot(sessionId: string): Promise<BrowserRegionCaptureResult> {
+  await ensureGatesOpen('browser_capture_region');
+  let raw: unknown;
+  try {
+    raw = await invokeBrowser<unknown>('browser_capture_region', { sessionId });
+  } catch (err) {
+    if (
+      (err instanceof BrowserApiError && err.code === 'BROWSER_COMMAND_MISSING') ||
+      isCommandMissingError(err)
+    ) {
+      raw = await invokeBrowser<unknown>('browser_screenshot', {
+        sessionId,
+        fullPage: false,
+        annotate: false,
+      });
+    } else {
+      throw err;
+    }
+  }
+  const obj = asRecord(raw) ?? {};
+  const mimeType = pickString(obj, 'mimeType', 'mime_type') ?? 'image/png';
+  const directDataUrl = pickString(obj, 'dataUrl', 'data_url');
+  const base64 = pickString(obj, 'dataBase64', 'data_base64', 'data');
+  const dataUrl = directDataUrl ?? (base64 ? `data:${mimeType};base64,${base64}` : '');
+  const ok = Boolean(dataUrl) && pickBool(obj, 'available') !== false && pickBool(obj, 'ok') !== false;
+  return {
+    ok,
+    dataUrl,
+    mimeType,
+    width: pickNumber(obj, 'width') ?? 1280,
+    height: pickNumber(obj, 'height') ?? 720,
+    url: pickString(obj, 'url'),
+    title: pickString(obj, 'title'),
+  };
+}
+
+/** 向远程浏览器服务确认已消费当前帧，形成客户端背压闭环（非致命）。 */
+export async function ackScreencastFrame(
+  sessionId: string,
+  frameTimestamp?: number,
+  frameSessionId?: number,
+): Promise<void> {
+  try {
+    await invokeBrowser('browser_screencast_ack', {
+      sessionId,
+      ...(frameTimestamp != null ? { timestamp: frameTimestamp } : {}),
+      ...(frameSessionId != null ? { frameSessionId } : {}),
+    });
+  } catch {
+    // 兼容尚未支持客户端 ack 的旧桥接端。
+  }
+}
+
+/** 远程浏览器断连后尝试重新连接。 */
+export async function reconnectRemote(
+  sessionId: string,
+  fallbackUrl?: string,
+): Promise<BrowserSessionSnapshot> {
+  await ensureGatesOpen('browser_reconnect_remote');
+  try {
+    return await invokeState('browser_reconnect_remote', { sessionId });
+  } catch (err) {
+    if (
+      (err instanceof BrowserApiError && err.code === 'BROWSER_COMMAND_MISSING') ||
+      isCommandMissingError(err)
+    ) {
+      return openSession(fallbackUrl || undefined, { fromAgent: false });
+    }
+    throw err;
+  }
+}
+
 function parseBlockedNavigationFact(raw: unknown): BrowserHostFactsBlockedNavigation | null {
   const obj = asRecord(raw);
   if (!obj) return null;
@@ -743,6 +878,10 @@ export const browserApi = {
   closeTab,
   remoteInput,
   extractContent,
+  savePageToVfs,
+  captureViewportSnapshot,
+  ackScreencastFrame,
+  reconnectRemote,
   getHostFacts,
   normalizeNavigationInput,
   parseBrowserSessionSnapshot,

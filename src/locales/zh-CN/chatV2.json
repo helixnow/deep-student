@@ -746,7 +746,8 @@
       "stats": "显示 {{shown}} / {{total}} 篇论文",
       "statsSimple": "{{count}} 篇论文",
       "statsSimple_one": "{{count}} 篇论文",
-      "statsSimple_other": "{{count}} 篇论文"
+      "statsSimple_other": "{{count}} 篇论文",
+      "citationsCount": "引用 {{count}}"
     },
     "mcpTool": {
       "title": "工具调用",
@@ -787,7 +788,35 @@
       "browserScreenshot": {
         "annotated": "已标注 ref",
         "artifact": "产物：",
-        "unavailable": "截图不可用"
+        "unavailable": "截图不可用",
+        "openLightbox": "查看大图",
+        "lightboxTitle": "网页截图预览",
+        "previewAlt": "网页截图缩略图",
+        "zoomHint": "点击打开高清预览",
+        "closeLightbox": "关闭预览"
+      },
+      "browserMicroCard": {
+        "defaultIntent": "正在浏览网页",
+        "stepsCount": "{{count}} 步",
+        "running": "执行中",
+        "completed": "已完成",
+        "failed": "执行失败",
+        "takeOver": "接管",
+        "takingOver": "接管中…",
+        "takeOverFailed": "接管浏览器失败：{{error}}"
+      },
+      "browserHandoff": {
+        "title": "需要你在浏览器中完成操作",
+        "passwordPrompt": "检测到密码或动态验证码输入，助手已暂停。请切到浏览器窗口手动输入，完成后点击「我已完成，继续」。",
+        "captchaPrompt": "当前页面需要人工验证，助手已暂停。请切到浏览器窗口完成验证，再点击「我已完成，继续」。",
+        "loginPrompt": "当前页面需要登录后继续，请切到浏览器窗口完成登录，再点击「我已完成，继续」。",
+        "defaultPrompt": "当前步骤需要你手动确认或操作，完成后点击「我已完成，继续」交回助手。",
+        "switchToBrowser": "切到浏览器窗口",
+        "resumeContinue": "我已完成，继续",
+        "resuming": "正在恢复…",
+        "resumed": "已交回助手继续执行",
+        "resumeFailed": "恢复助手执行失败：{{error}}",
+        "switchFailed": "切换到浏览器窗口失败：{{error}}"
       }
     },
     "workbenchOps": {
@@ -2167,6 +2196,9 @@
       "browserDownloads": "将查询内置浏览器的下载记录",
       "browserFileUpload": "将向网页上传 {{count}} 个已授权文件：{{element}}",
       "browserType": "将向网页元素输入文本：{{element}}（ref={{ref}}；内容已隐藏）",
+      "browserBatch": "将在网页中顺序执行 {{count}} 步操作",
+      "browserSavePage": "将把当前网页存入学习空间并建立检索索引",
+      "browserImportDownload": "将把已下载的学习文档导入学习空间",
       "browserOperation": "将执行浏览器操作：{{tool}}",
       "mediaTranscribe": "将把已授权音频文件 {{file}} 发送至语音识别模型所属的外部提供方（设置 › 模型分配，默认 SiliconFlow），并将转写结果写入任务产物",
       "skillEnable": "将启用技能：{{skillId}}",

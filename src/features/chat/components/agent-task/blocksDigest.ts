@@ -70,11 +70,24 @@ export interface BrowserObserveDigest {
   networkCount?: number;
 }
 
+export interface BrowserActionDigest {
+  kind: 'browser_action';
+  blockId: string;
+  toolName: string;
+  status: Block['status'];
+  url?: string;
+  intent?: string;
+  stepCount?: number;
+  startedAt?: number;
+  endedAt?: number;
+}
+
 export type BrowserToolDigestEntry =
   | BrowserScreenshotDigest
   | BrowserExtractContentDigest
   | BrowserTabsDigest
-  | BrowserObserveDigest;
+  | BrowserObserveDigest
+  | BrowserActionDigest;
 
 export interface BlocksDigest {
   /** blocks Map 规模（O(1)） */
@@ -175,17 +188,35 @@ export function summarizeBrowserToolBlock(block: Block): BrowserToolDigestEntry 
   const toolName = block?.toolName;
   if (typeof toolName !== 'string' || toolName.length === 0) return null;
   const short = normalizeToolName(toolName);
+  if (!short.startsWith('browser_')) {
+    return null;
+  }
+
+  const data = unwrapToolData(block.toolOutput);
+  const input = asRecord(block.toolInput);
+
   if (
     short !== 'browser_screenshot'
     && short !== 'browser_extract_content'
     && short !== 'browser_tabs'
     && short !== 'browser_observe'
   ) {
-    return null;
+    const actions = Array.isArray(input?.actions) ? input.actions : undefined;
+    const stepCount = short === 'browser_batch'
+      ? finiteNumber(data.executed_steps) ?? actions?.length ?? 1
+      : 1;
+    return {
+      kind: 'browser_action',
+      blockId: block.id,
+      toolName: short,
+      status: block.status,
+      url: firstString(data.url, input?.url),
+      intent: firstString(data.intent, input?.element, input?.title),
+      stepCount,
+      startedAt: finiteNumber(block.startedAt),
+      endedAt: finiteNumber(block.endedAt),
+    };
   }
-
-  const data = unwrapToolData(block.toolOutput);
-  const input = asRecord(block.toolInput);
 
   if (short === 'browser_screenshot') {
     const handle = asRecord(data.object_handle);

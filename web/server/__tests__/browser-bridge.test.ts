@@ -171,6 +171,7 @@ describe('WebBrowserBridge', () => {
         width: 1280,
         height: 720,
         timestamp: 1700000000,
+        frameSeq: 1,
       },
     ]);
 
@@ -343,7 +344,7 @@ describe('WebBrowserBridge', () => {
           url: 'https://example.com',
           profileDir: '/tmp/profile',
         }),
-      ).rejects.toThrow(/DS_BROWSER_CDP_URL.*DS_BROWSER_AUTO_LAUNCH=1/);
+      ).rejects.toThrow(/DS_BROWSER_AUTO_LAUNCH=1.*DS_BROWSER_CDP_URL/);
       expect(log).toHaveBeenCalledWith(expect.stringContaining('settings store unavailable'));
     });
   });
@@ -477,6 +478,188 @@ describe('WebBrowserBridge', () => {
         code: 'TIMEOUT',
         message: 'bridge call timed out after 5000ms',
         details: { milliseconds: 5000 },
+      });
+    });
+
+    it('tags screencast frames with browserSessionId and applies cumulative Ack backpressure dropping stale intermediate frames', async () => {
+      const socket = new TestCdpSocket();
+      const frames: WebScreencastPayload[] = [];
+      const bridge = new WebBrowserBridge({
+        cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test',
+        maxInFlightFrames: 1,
+        surfaceFactory: (opts) =>
+          new RemoteCdpBrowserSurface({
+            ...opts,
+            webSocketFactory: () => socket,
+          }),
+        onScreencastFrame: (frame) => frames.push(frame),
+      });
+
+      await bridge.handleShellRequest('browser.createContentWindow', {
+        url: 'https://example.com',
+        profileDir: '/tmp/profile',
+        browserSessionId: 'bsess-42',
+      });
+
+      // Frame 1 emitted immediately; frames 2 & 3 arrive while unacked -> frame 2 dropped, frame 3 buffered as latest.
+      socket.emitMessage({
+        method: 'Page.screencastFrame',
+        params: { sessionId: 1, data: 'frame-1', metadata: { deviceWidth: 1280, deviceHeight: 720, timestamp: 1 } },
+      });
+      socket.emitMessage({
+        method: 'Page.screencastFrame',
+        params: { sessionId: 2, data: 'frame-2-stale', metadata: { deviceWidth: 1280, deviceHeight: 720, timestamp: 2 } },
+      });
+      socket.emitMessage({
+        method: 'Page.screencastFrame',
+        params: { sessionId: 3, data: 'frame-3-latest', metadata: { deviceWidth: 1280, deviceHeight: 720, timestamp: 3 } },
+      });
+
+      expect(frames).toHaveLength(1);
+      expect(frames[0]).toMatchObject({
+        browserSessionId: 'bsess-42',
+        frameSeq: 1,
+        data: 'frame-1',
+      });
+      expect(bridge.getScreencastBackpressureStats()).toMatchObject({
+        lastSentFrameSeq: 1,
+        lastAckedFrameSeq: 0,
+        hasBufferedLatest: true,
+        droppedFrameCount: 1,
+      });
+
+      // Cumulative Ack flushes only the latest buffered frame (frame-3-latest).
+      await bridge.handleShellRequest('browser.screencastAck', {
+        browserSessionId: 'bsess-42',
+        frameSeq: 1,
+      });
+      expect(frames).toHaveLength(2);
+      expect(frames[1]).toMatchObject({
+        browserSessionId: 'bsess-42',
+        frameSeq: 2,
+        data: 'frame-3-latest',
+      });
+
+      await bridge.dispose();
+    });
+
+    it('emits browser:surface-disconnected on unexpected CDP close and auto-reconnects with backoff', async () => {
+      const sockets: TestCdpSocket[] = [];
+      const disconnectedEvents: Array<Record<string, unknown>> = [];
+      const reconnectedEvents: Array<Record<string, unknown>> = [];
+
+      const bridge = new WebBrowserBridge({
+        cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test',
+        reconnect: { enabled: true, maxAttempts: 3, baseDelayMs: 15, maxDelayMs: 50 },
+        surfaceFactory: (opts) => {
+          const sock = new TestCdpSocket();
+          sockets.push(sock);
+          return new RemoteCdpBrowserSurface({
+            ...opts,
+            webSocketFactory: () => sock,
+          });
+        },
+        onSurfaceDisconnected: (payload) => disconnectedEvents.push({ ...payload }),
+        onSurfaceReconnected: (payload) => reconnectedEvents.push({ ...payload }),
+      });
+
+      await bridge.handleShellRequest('browser.createContentWindow', {
+        url: 'https://example.com',
+        profileDir: '/tmp/profile',
+        browserSessionId: 'bsess-reconnect',
+      });
+      expect(sockets).toHaveLength(1);
+
+      // Simulate unexpected remote socket drop by firing 'close' listener on socket 0.
+      const closeListeners = (sockets[0] as unknown as { listeners: Map<string, Set<(e: unknown) => void>> }).listeners.get('close');
+      for (const fn of closeListeners ?? []) fn({});
+
+      expect(disconnectedEvents).toHaveLength(1);
+      expect(disconnectedEvents[0]).toMatchObject({
+        browserSessionId: 'bsess-reconnect',
+        reconnecting: true,
+        attempt: 1,
+        maxAttempts: 3,
+        nextRetryMs: 15,
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(reconnectedEvents).toEqual([
+        {
+          browserSessionId: 'bsess-reconnect',
+          endpoint: 'ws://127.0.0.1:9222/devtools/browser/test',
+          attempt: 1,
+        },
+      ]);
+      expect(sockets.length).toBeGreaterThanOrEqual(2);
+      expect(bridge.hasActiveSurface()).toBe(true);
+
+      await bridge.dispose();
+    });
+
+    it('exposes structured CDP error codes and DS_BROWSER_AUTO_LAUNCH=1 troubleshooting hints through formatShellRequestError', async () => {
+      const unconfigured = new WebBrowserBridge({ cdpUrl: '', autoLaunch: false });
+      let caughtUnconfigured: unknown;
+      try {
+        await unconfigured.handleShellRequest('browser.createContentWindow', {
+          url: 'https://example.com',
+          profileDir: '/tmp/profile',
+        });
+      } catch (err) {
+        caughtUnconfigured = err;
+      }
+      const formattedUnconfigured = formatShellRequestError(caughtUnconfigured);
+      expect(formattedUnconfigured.errorData?.code).toBe('CDP_NOT_CONFIGURED');
+      expect(formattedUnconfigured.errorData?.details).toMatchObject({
+        envVar: 'DS_BROWSER_CDP_URL',
+        autoLaunchEnv: 'DS_BROWSER_AUTO_LAUNCH=1',
+      });
+
+      const missingBinary = new WebBrowserBridge({
+        cdpUrl: '',
+        autoLaunch: true,
+        chromiumBinaryPath: '/definitely/missing/chromium',
+      });
+      let caughtMissing: unknown;
+      try {
+        await missingBinary.handleShellRequest('browser.createContentWindow', {
+          url: 'https://example.com',
+          profileDir: '/tmp/profile',
+        });
+      } catch (err) {
+        caughtMissing = err;
+      }
+      const formattedMissing = formatShellRequestError(caughtMissing);
+      expect(formattedMissing.errorData?.code).toBe('CDP_AUTO_LAUNCH_BINARY_NOT_FOUND');
+      expect(formattedMissing.errorData?.details).toMatchObject({
+        autoLaunchEnv: 'DS_BROWSER_AUTO_LAUNCH=1',
+        binaryPathEnv: 'DS_BROWSER_CHROMIUM_PATH',
+      });
+
+      const refusedBridge = new WebBrowserBridge({
+        cdpUrl: 'ws://127.0.0.1:9999/devtools/browser/refused',
+        surfaceFactory: (opts) => {
+          const surface = new RemoteCdpBrowserSurface({ ...opts, webSocketFactory: () => new TestCdpSocket() });
+          vi.spyOn(surface, 'createContentWindow').mockRejectedValueOnce(
+            new Error('connect ECONNREFUSED 127.0.0.1:9999'),
+          );
+          return surface;
+        },
+      });
+      let caughtRefused: unknown;
+      try {
+        await refusedBridge.handleShellRequest('browser.createContentWindow', {
+          url: 'https://example.com',
+          profileDir: '/tmp/profile',
+        });
+      } catch (err) {
+        caughtRefused = err;
+      }
+      const formattedRefused = formatShellRequestError(caughtRefused);
+      expect(formattedRefused.errorData?.code).toBe('CDP_CONNECTION_REFUSED');
+      expect(formattedRefused.errorData?.details).toMatchObject({
+        endpoint: 'ws://127.0.0.1:9999/devtools/browser/refused',
+        autoLaunchEnv: 'DS_BROWSER_AUTO_LAUNCH=1',
       });
     });
   });

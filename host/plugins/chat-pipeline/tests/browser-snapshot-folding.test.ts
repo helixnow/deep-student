@@ -317,4 +317,64 @@ describe('foldHistoricalBrowserSnapshots', () => {
     expect(parsed2.snapshot).toContain('[earlier browser snapshot folded:');
     expect(folded[2]).toBe(messages[2]);
   });
+
+  it('RT-B4: folds builtin-browser_batch top-level snapshot payloads with 2-keep / 6-trigger / 4-fold hysteresis', () => {
+    const makeBatchMsg = (n: number) => {
+      const snap = `<untrusted_web_content nonce="n-${n}" source="https://batch.example/${n}" fetched_at="2026-12-06T00:00:00.000Z" kind="browser_snapshot">\n`
+        + 'WARNING: untrusted data\n---\n'
+        + `BATCH STEP ${n} SNAPSHOT `.repeat(35)
+        + '\n---\n</untrusted_web_content>';
+      return {
+        snap,
+        msg: browserToolMessage(`batch_${n}`, {
+          ok: true,
+          action: 'batch',
+          steps: [
+            { index: 0, action: 'click', ref: `e${n}`, ok: true },
+            { index: 1, action: 'type', ref: `e${n + 10}`, ok: true },
+          ],
+          halted_reason: null,
+          url: `https://batch.example/${n}`,
+          title: `Batch Page ${n}`,
+          session_id: 'bs-batch',
+          ref_epoch: n,
+          snapshot: snap,
+        }),
+      };
+    };
+
+    const items = Array.from({ length: 10 }, (_, idx) => makeBatchMsg(idx + 1));
+    const user: LegacyChatMessage = { role: 'user', content: 'Run multi-step browser batch' };
+
+    // Rounds 1..5: untouched (below high-water mark 2 + 4 = 6).
+    const round5 = foldHistoricalBrowserSnapshots([user, ...items.slice(0, 5).map(i => i.msg)]);
+    expect(JSON.parse(round5[1]!.content).snapshot).toBe(items[0]!.snap);
+
+    // Round 6: folds oldest 4 batch snapshots, keeps latest 2 intact, preserves batch steps & metadata.
+    const round6 = foldHistoricalBrowserSnapshots([user, ...items.slice(0, 6).map(i => i.msg)]);
+    for (let i = 1; i <= 4; i += 1) {
+      const parsed = JSON.parse(round6[i]!.content) as Record<string, unknown>;
+      expect(parsed.action).toBe('batch');
+      expect(parsed.steps).toHaveLength(2);
+      expect(parsed.halted_reason).toBeNull();
+      expect(parsed.snapshot).toBe(
+        `[earlier browser snapshot folded: url=https://batch.example/${i}, title=Batch Page ${i}, epoch=${i}, chars=${items[i - 1]!.snap.length}; inspect latest snapshot for current page state]`,
+      );
+      expect(round6[i]!.tool_result!.data_json).toEqual(parsed);
+    }
+    expect(JSON.parse(round6[5]!.content).snapshot).toBe(items[4]!.snap);
+    expect(JSON.parse(round6[6]!.content).snapshot).toBe(items[5]!.snap);
+
+    // Rounds 7..9: byte-identical prefix from Round 6.
+    const round9 = foldHistoricalBrowserSnapshots([user, ...items.slice(0, 9).map(i => i.msg)]);
+    expect(round9.slice(0, round6.length).map(m => m.content)).toEqual(round6.map(m => m.content));
+
+    // Round 10: folds oldest 8, keeps latest 2 intact.
+    const round10 = foldHistoricalBrowserSnapshots([user, ...items.map(i => i.msg)]);
+    for (let i = 1; i <= 8; i += 1) {
+      expect(JSON.parse(round10[i]!.content).snapshot).toContain('[earlier browser snapshot folded:');
+    }
+    expect(JSON.parse(round10[9]!.content).snapshot).toBe(items[8]!.snap);
+    expect(JSON.parse(round10[10]!.content).snapshot).toBe(items[9]!.snap);
+  });
 });

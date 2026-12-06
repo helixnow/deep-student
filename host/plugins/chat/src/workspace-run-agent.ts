@@ -50,6 +50,16 @@ const RESTORE_REMINDER = '继续执行上次中断任务（恢复）';
 /** McpToolSchema serialized shape (`rename_all = "camelCase"`, None fields skipped). */
 export interface WorkerToolSchema { name: string; description?: string; inputSchema?: unknown }
 
+/** Explicit read-only delegation of a parent session's shared browser tab to a `browser` subagent. */
+export interface DelegatedBrowserShareGrant {
+  grantId: string;
+  parentSessionId: string;
+  browserSessionId: string;
+  tabId?: string | null;
+  mode: 'read_only';
+  expiresAt?: string | null;
+}
+
 // ============================================================
 // Late-published cross-lane surfaces
 // ============================================================
@@ -95,6 +105,10 @@ export interface WorkerRuntimeDeps {
   emit: (event: string, payload: unknown) => void;
   log: ChatLogger;
   getBrowserHostFacts?: (sessionId?: string | null) => BrowserHostFacts | null;
+  /** Optional resolver for parent-to-child read-only shared browser tab grant. */
+  resolveDelegatedShareGrant?: (parentSessionId: string, agentSessionId: string) => DelegatedBrowserShareGrant | null;
+  /** Optional resolver for a shared artifact directory accessible to both parent and browser subagent. */
+  resolveSharedArtifactRoot?: (parentSessionId: string, agentSessionId: string) => string | null;
 }
 
 // ============================================================
@@ -329,6 +343,7 @@ interface AgentCompletionEnvelopeInput {
   runId: string; correlationId: string | null; status: AgentCompletionStatus; finalOutput: string | null;
   error: string | null; completedAt: string; tokenUsage: TokenUsage | null;
   hostFacts?: BrowserHostFacts | null;
+  sharedArtifactRoot?: string | null;
 }
 /** Serde field order with `skip_serializing_if = "Option::is_none"`. */
 /** `AgentCompletionEnvelope::metadata` = `serde_json::to_value(self)`. */
@@ -357,6 +372,29 @@ export function agentCompletionEnvelope(input: AgentCompletionEnvelopeInput): Re
     completed_at: input.completedAt,
     ...(input.tokenUsage === null ? {} : { token_usage: input.tokenUsage }),
     ...(input.hostFacts == null ? {} : { host_facts: formatBrowserHostFactsReceipt(input.hostFacts) }),
+    ...(input.sharedArtifactRoot == null ? {} : { shared_artifact_root: input.sharedArtifactRoot }),
+  };
+}
+
+function parseDelegatedBrowserShareGrant(raw: unknown): DelegatedBrowserShareGrant | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const grantId = asStr(obj.grantId ?? obj.grant_id)?.trim() ?? '';
+  const parentSessionId = asStr(obj.parentSessionId ?? obj.parent_session_id)?.trim() ?? '';
+  const browserSessionId = asStr(obj.browserSessionId ?? obj.browser_session_id)?.trim() ?? '';
+  const mode = obj.mode === undefined ? 'read_only' : obj.mode;
+  if (grantId === '' || parentSessionId === '' || browserSessionId === '' || mode !== 'read_only') {
+    return null;
+  }
+  const tabId = asStr(obj.tabId ?? obj.tab_id);
+  const expiresAt = asStr(obj.expiresAt ?? obj.expires_at);
+  return {
+    grantId,
+    parentSessionId,
+    browserSessionId,
+    ...(tabId === null ? {} : { tabId }),
+    mode: 'read_only',
+    ...(expiresAt === null ? {} : { expiresAt }),
   };
 }
 
@@ -366,7 +404,11 @@ export function agentCompletionEnvelope(input: AgentCompletionEnvelopeInput): Re
 
 class ValueError extends Error {}
 /** `SendOptions.strict_model_id` is `serde(skip)` (types.rs:2156); L03 reads it from the backend options. */
-type WorkerSendOptions = NonNullable<BackendSendRequest['options']> & { strictModelId: boolean };
+type WorkerSendOptions = NonNullable<BackendSendRequest['options']> & {
+  strictModelId: boolean;
+  delegatedShareGrant?: DelegatedBrowserShareGrant | null;
+  artifactRoot?: string | null;
+};
 
 function isCancelled(error: unknown): boolean {
   return error instanceof ChatV2Error && error.kind === 'Cancelled';
@@ -513,9 +555,36 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     const parentSessionId = asStr(metadataField(metadata, 'parent_session_id'));
     if (selectedModel !== null) log.info(`[Workspace::handlers] Using model: ${selectedModel} for agent: ${agentSessionId}`);
 
+    let profileHash = '';
+    let resolvedProfileId: string | null = null;
+    try {
+      const resolvedProfile = AgentProfileResolver.resolveForAgent(agent);
+      resolvedProfileId = resolvedProfile.id;
+      profileHash = AgentProfileResolver.computedHash(resolvedProfile);
+    } catch {
+      profileHash = '';
+      resolvedProfileId = null;
+    }
+
     const workerSchemas = workspaceCollaborationSchemas();
     let workerAllowedTools: string[];
-    if (runtimeConfig !== null) {
+    if (resolvedProfileId === BROWSER_PROFILE_ID) {
+      // RT-B4: Enforce globally constant Turn-1 tool list for `browser` subagent to protect Prompt Prefix Cache.
+      // Converge canonical profile tools + static browser worker schemas in deterministic order (never task-conditional).
+      const canonicalBrowserTools = AgentProfileResolver.builtIn(BROWSER_PROFILE_ID)?.allowedTools
+        ?? runtimeConfig?.allowedTools
+        ?? [];
+      const staticBrowserWorkerTools = (deps.surfaces.browserWorkerToolSchemas?.() ?? []).map(schema => schema.name);
+      const seen = new Set<string>();
+      workerAllowedTools = [];
+      for (const toolName of [...canonicalBrowserTools, ...staticBrowserWorkerTools]) {
+        if (!seen.has(toolName)) {
+          seen.add(toolName);
+          workerAllowedTools.push(toolName);
+        }
+      }
+      extendWorkerToolSchemas(workerSchemas, workerAllowedTools, deps.surfaces);
+    } else if (runtimeConfig !== null) {
       extendWorkerToolSchemas(workerSchemas, runtimeConfig.allowedTools, deps.surfaces);
       workerAllowedTools = [...runtimeConfig.allowedTools];
     } else {
@@ -529,19 +598,26 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     let childTaskId = agentSessionId;
     try { childTaskId = coordinator.getTaskManager(workspaceId).getAgentTask(agentSessionId)?.id ?? agentSessionId; }
     catch { childTaskId = agentSessionId; }
-    let profileHash = '';
-    let resolvedProfileId: string | null = null;
-    try {
-      const resolvedProfile = AgentProfileResolver.resolveForAgent(agent);
-      resolvedProfileId = resolvedProfile.id;
-      profileHash = AgentProfileResolver.computedHash(resolvedProfile);
-    } catch {
-      profileHash = '';
-      resolvedProfileId = null;
-    }
     const isBrowserWorker = resolvedProfileId === BROWSER_PROFILE_ID
       || workerAllowedTools.some(tool => tool.startsWith('builtin-browser_') || tool.startsWith('browser_'));
     const parentTaskId = parentSessionId ?? request.requester_session_id;
+    const delegatedShareGrant: DelegatedBrowserShareGrant | null = isBrowserWorker
+      ? (parseDelegatedBrowserShareGrant(
+        metadataField(metadata, 'delegated_share_grant') ?? metadataField(metadata, 'delegatedShareGrant'),
+      ) ?? deps.resolveDelegatedShareGrant?.(parentTaskId, agentSessionId) ?? null)
+      : null;
+    const rawSharedArtifactRoot = asStr(
+      metadataField(metadata, 'shared_artifact_root')
+      ?? metadataField(metadata, 'artifact_root')
+      ?? metadataField(metadata, 'artifactRoot'),
+    )?.trim() ?? '';
+    const sharedArtifactRoot: string | null = isBrowserWorker
+      ? (rawSharedArtifactRoot !== '' ? rawSharedArtifactRoot : (deps.resolveSharedArtifactRoot?.(parentTaskId, agentSessionId) ?? null))
+      : null;
+    if (delegatedShareGrant !== null && systemPrompt !== null) {
+      const tabPart = delegatedShareGrant.tabId ? `, tab_id=${delegatedShareGrant.tabId}` : '';
+      systemPrompt = `${systemPrompt}\n- 共享标签页只读委托: grant_id=${delegatedShareGrant.grantId}, browser_session_id=${delegatedShareGrant.browserSessionId}${tabPart}, mode=read_only`;
+    }
     const budgetAttachment = deps.pipeline.attachChildToTree(parentTaskId, agentSessionId, null);
     const grantRegistration: GrantRegistrationGuard = issueWorkerGrant(agentSessionId, parentTaskId, childTaskId,
       workerAllowedTools, profileHash, { ...budgetAttachment.effectiveBudget }, log);
@@ -562,6 +638,8 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
       activeSkillIds: profileSkillIds.length > 0 ? profileSkillIds : null,
       skillContents: profileSkillContents.size > 0 ? Object.fromEntries(profileSkillContents) : null,
       streamGeneration,
+      ...(delegatedShareGrant === null ? {} : { delegatedShareGrant }),
+      ...(sharedArtifactRoot === null ? {} : { artifactRoot: sharedArtifactRoot }),
     };
     const sendRequest: BackendSendRequest = {
       sessionId: agentSessionId,
@@ -579,7 +657,7 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     void state.spawnTracked(runWorkerPipeline(deps, {
       window, sendRequest, cancelToken, workspaceId, agentSessionId, isWorker, isBrowserWorker, assistantMessageId,
       parentSessionId, taskId: childTaskId === agentSessionId ? null : childTaskId,
-      originalMessageIds, skillId: agent.skillId,
+      originalMessageIds, skillId: agent.skillId, sharedArtifactRoot,
       releasePermit, cardReadScope, streamGuard: guard, grantRegistration, budgetAttachment,
     }));
 
@@ -610,6 +688,7 @@ interface WorkerPipelineRun {
   window: WindowRef; sendRequest: BackendSendRequest; cancelToken: AbortController;
   workspaceId: string; agentSessionId: string; isWorker: boolean; isBrowserWorker: boolean; assistantMessageId: string;
   parentSessionId: string | null; taskId: string | null; originalMessageIds: string[]; skillId: string | null;
+  sharedArtifactRoot: string | null;
   releasePermit: () => void; cardReadScope: WorkspaceCardReadScopeGuard | null; streamGuard: StreamGuard;
   grantRegistration: GrantRegistrationGuard; budgetAttachment: ChildBudgetAttachment;
 }
@@ -678,6 +757,7 @@ async function runWorkerPipeline(deps: WorkerRuntimeDeps, run: WorkerPipelineRun
           runId: run.assistantMessageId, correlationId, status: 'completed', finalOutput, error: null,
           completedAt: toRfc3339(), tokenUsage: workerMessageUsage(db, run.assistantMessageId),
           hostFacts: resolveHostFacts(),
+          sharedArtifactRoot: run.sharedArtifactRoot,
         };
         const envelope = agentCompletionEnvelope(input);
         const payload = JSON.stringify(envelope);
@@ -736,6 +816,7 @@ async function runWorkerPipeline(deps: WorkerRuntimeDeps, run: WorkerPipelineRun
         runId: run.assistantMessageId, correlationId, status, finalOutput: null, error,
         completedAt: toRfc3339(), tokenUsage: workerMessageUsage(db, run.assistantMessageId),
         hostFacts: resolveHostFacts(),
+        sharedArtifactRoot: run.sharedArtifactRoot,
       };
       const envelope = agentCompletionEnvelope(input);
       const payload = JSON.stringify(envelope);

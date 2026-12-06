@@ -12,12 +12,22 @@ import type {} from '../vfs-index/api.ts';
 import type {} from '../vfs-repos/api.ts';
 import type { AgentToolsService } from '../agent-skills/api.ts';
 import type { VfsDatabase } from '../vfs/api.ts';
-import type { UnitBuilderService, VfsIndexService } from '../vfs-index/api.ts';
+import type { PdfProcessingService, UnitBuilderService, VfsIndexService } from '../vfs-index/api.ts';
 import type { VfsReposService } from '../vfs-repos/api.ts';
+import type {
+  BrowserCaptureRegionRect, BrowserCaptureRegionResult,
+  BrowserGrantLocalAccessResult, BrowserHandleDialogResult,
+  BrowserImportDownloadToVfsResult, BrowserSavePageToVfsResult,
+} from '../../../contracts/ipc/generated/L19-mcp-browser.ts';
 import { browserToolPolicy, indexWebpageToolPolicy } from './api.ts';
 import { BrowserToolExecutor } from './src/browser-tool-executor.ts';
 import { createWebSearchFallback } from './src/web-search-fallback.ts';
 import { IndexWebpageToolExecutor } from './src/index-webpage-executor.ts';
+import {
+  importDownloadToVfs as runLearningImportDownload,
+  saveActivePageToVfs as runLearningSaveActivePage,
+  type BrowserLearningVfsDeps,
+} from './src/learning-bridge.ts';
 import { doSearch, hasValidKeys, loadToolConfig, toolConfigFromEnv } from '../mcp/api.ts';
 import { createWebSearchToolRegistry } from '../mcp/api.ts';
 import type { SearchInput, SearchResult, ToolConfig } from '../mcp/api.ts';
@@ -56,7 +66,9 @@ export default definePlugin({
       'browser_resume_agent_control', 'browser_snapshot', 'browser_click',
       'browser_type', 'browser_set_input_files', 'browser_list_downloads', 'browser_list_task_downloads',
       'browser_scroll', 'browser_screenshot', 'browser_list_tabs', 'browser_new_tab', 'browser_switch_tab',
-      'browser_close_tab', 'browser_extract_content', 'browser_remote_input', 'browser_get_host_facts'],
+      'browser_close_tab', 'browser_extract_content', 'browser_remote_input', 'browser_get_host_facts',
+      'browser_save_page_to_vfs', 'browser_import_download_to_vfs', 'browser_handle_dialog',
+      'browser_grant_local_access', 'browser_capture_region'],
   },
   inject: ['settings', 'storage', 'log', 'featureFlags'],
   apply(ctx) {
@@ -164,6 +176,130 @@ export default definePlugin({
     });
     const vfsDatabase = (): VfsDatabase | undefined =>
       ctx.get('vfsDatabase') as VfsDatabase | undefined;
+    const learningVfsDeps: BrowserLearningVfsDeps = {
+      connection: () => {
+        const database = vfsDatabase();
+        if (database === undefined) return null;
+        try { return database.getConnSafe(); }
+        catch (error) {
+          ctx.log?.logger?.('dstu_browser_agent')?.warn?.(
+            `[BrowserLearningBridge] VFS connection unavailable: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return null;
+        }
+      },
+      blobsDir: () => vfsDatabase()?.blobsDir() ?? null,
+      repos: () => (ctx.get('vfsRepo') as VfsReposService | undefined) ?? null,
+      unitBuilder: () => (ctx.get('vfsUnitBuilder') as UnitBuilderService | undefined) ?? null,
+      indexing: () => (ctx.get('vfsIndex') as VfsIndexService | undefined)?.indexing ?? null,
+      pdfProcessing: () => (ctx.get('vfsPdfProcessing') as PdfProcessingService | undefined) ?? null,
+      emit: (event, payload) => { ctx.backendEvents.emit(event, payload); },
+      log: (level, message) => { ctx.log?.logger?.('dstu_browser_agent')?.[level]?.(message); },
+    };
+    browserService.setLearningBridge({
+      savePageToVfs: async (request) => {
+        const state = browserService.getState(request.sessionId) ?? browserService.getActiveState();
+        const saved = await runLearningSaveActivePage(
+          {
+            ...learningVfsDeps,
+            readActivePage: async () => {
+              const extracted = await browserService.extractContent(request.sessionId, {
+                mode: request.mode === 'full' ? 'article' : 'article',
+              });
+              const obj = extracted !== null && typeof extracted === 'object' && !Array.isArray(extracted)
+                ? extracted as Record<string, JsonValue>
+                : {};
+              const url = typeof obj.url === 'string' && obj.url.trim() !== ''
+                ? obj.url
+                : (state?.url ?? '');
+              const title = request.title
+                ?? (typeof obj.title === 'string' && obj.title.trim() !== '' ? obj.title : state?.title ?? null);
+              const markdown = typeof obj.markdown === 'string'
+                ? obj.markdown
+                : (typeof extracted === 'string' ? extracted : '');
+              return { url, title, markdown };
+            },
+          },
+          {
+            title: request.title ?? null,
+            folderId: request.folderId ?? null,
+          },
+        );
+        if (!saved.ok) {
+          return {
+            ok: false,
+            vfsPath: null,
+            documentId: null,
+            url: state?.url ?? '',
+            title: request.title ?? state?.title ?? '',
+            trustOrigin: 'web_untrusted',
+            indexed: false,
+            error: saved.error,
+          };
+        }
+        return {
+          ok: true,
+          vfsPath: saved.path,
+          documentId: saved.resourceId,
+          url: state?.url ?? '',
+          title: request.title ?? state?.title ?? saved.path,
+          trustOrigin: saved.trustOrigin,
+          indexed: saved.indexed,
+        };
+      },
+      importDownloadToVfs: async (request) => {
+        let downloadId = request.downloadId?.trim() ?? '';
+        if (downloadId === '') {
+          const all = browserService.listDownloads(request.sessionId);
+          const latest = [...all].reverse().find(item => item.state === 'completed') ?? all.at(-1);
+          downloadId = latest?.id ?? '';
+        }
+        if (downloadId === '') {
+          return {
+            ok: false,
+            downloadId: '',
+            vfsPath: null,
+            documentId: null,
+            filename: '',
+            indexed: false,
+            error: 'no_download_available: 当前浏览器会话暂无可导入的已完成下载',
+          };
+        }
+        const imported = await runLearningImportDownload(
+          {
+            ...learningVfsDeps,
+            downloads: browserService.downloadRuntime(),
+          },
+          {
+            downloadId,
+            folderId: request.folderId ?? null,
+            browserSessionId: request.sessionId,
+            chatSessionId: request.chatSessionId,
+            title: request.title ?? null,
+          },
+        );
+        if (!imported.ok) {
+          return {
+            ok: false,
+            downloadId,
+            vfsPath: null,
+            documentId: null,
+            filename: '',
+            indexed: false,
+            error: imported.error,
+          };
+        }
+        return {
+          ok: true,
+          downloadId,
+          vfsPath: imported.path,
+          documentId: imported.resourceId,
+          filename: imported.filename,
+          sha256: imported.sha256,
+          indexed: imported.indexed,
+        };
+      },
+    });
     const indexExecutor = new IndexWebpageToolExecutor({
       connection: () => {
         const database = vfsDatabase();
@@ -490,6 +626,89 @@ export default definePlugin({
         return browserService.getHostFacts(sessionId ?? null);
       } catch (error) { return browserFail(error); }
     });
+    ctx.commands.register<{ sessionId?: string | null; folderId?: string | null }>(
+      'browser_save_page_to_vfs', async (args, call): Promise<BrowserSavePageToVfsResult> => {
+        try {
+          assertTrustedAppUiCaller('browser_save_page_to_vfs', call);
+          await browserService.assertGatesOpen();
+          const active = args?.sessionId != null && args.sessionId !== ''
+            ? browserService.getState(args.sessionId)
+            : browserService.getActiveState();
+          if (active === null) {
+            return { ok: false, error: 'NOT_FOUND: no active browser session' };
+          }
+          const saved = await browserService.savePageToVfs({
+            sessionId: active.id,
+            chatSessionId: active.chatSessionId ?? active.sharedTab?.chatSessionId ?? '',
+            folderId: args?.folderId ?? null,
+          });
+          if (!saved.ok) {
+            return { ok: false, error: saved.error ?? 'save page failed' };
+          }
+          return {
+            ok: true,
+            ...(saved.documentId ? { resourceId: saved.documentId } : {}),
+            ...(saved.vfsPath ? { path: saved.vfsPath } : {}),
+            ...(saved.title ? { title: saved.title } : {}),
+          };
+        } catch (error) { return browserFail(error); }
+      });
+    ctx.commands.register<{ downloadId: string; folderId?: string | null }>(
+      'browser_import_download_to_vfs', async (args, call): Promise<BrowserImportDownloadToVfsResult> => {
+        try {
+          assertTrustedAppUiCaller('browser_import_download_to_vfs', call);
+          await browserService.assertGatesOpen();
+          const active = browserService.getActiveState();
+          if (active === null) {
+            return { ok: false, error: 'NOT_FOUND: no active browser session' };
+          }
+          const imported = await browserService.importDownloadToVfs({
+            sessionId: active.id,
+            chatSessionId: active.chatSessionId ?? active.sharedTab?.chatSessionId ?? '',
+            downloadId: args.downloadId,
+            folderId: args.folderId ?? null,
+          });
+          if (!imported.ok) {
+            return { ok: false, error: imported.error ?? 'import download failed' };
+          }
+          return {
+            ok: true,
+            ...(imported.documentId ? { resourceId: imported.documentId } : {}),
+            ...(imported.vfsPath ? { path: imported.vfsPath } : {}),
+          };
+        } catch (error) { return browserFail(error); }
+      });
+    ctx.commands.register<{ sessionId?: string | null; accept: boolean; promptText?: string | null }>(
+      'browser_handle_dialog', async (args, call): Promise<BrowserHandleDialogResult> => {
+        try {
+          assertTrustedAppUiCaller('browser_handle_dialog', call);
+          await browserService.assertGatesOpen();
+          const targetId = args.sessionId ?? browserService.getActiveState()?.id ?? null;
+          if (targetId === null) {
+            return { ok: false, error: 'NOT_FOUND: no active browser session' };
+          }
+          await browserService.handleDialog(targetId, {
+            accept: args.accept,
+            ...(args.promptText != null ? { promptText: args.promptText } : {}),
+          });
+          return { ok: true };
+        } catch (error) { return browserFail(error); }
+      });
+    ctx.commands.register<{ origin: string; scope: 'session' | 'once' }>(
+      'browser_grant_local_access', async (args, call): Promise<BrowserGrantLocalAccessResult> => {
+        try {
+          assertTrustedAppUiCaller('browser_grant_local_access', call);
+          await browserService.assertGatesOpen();
+          return browserService.grantLocalAccess(args.origin, args.scope);
+        } catch (error) { return browserFail(error); }
+      });
+    ctx.commands.register<{ sessionId?: string | null; rect: BrowserCaptureRegionRect }>(
+      'browser_capture_region', async (args, call): Promise<BrowserCaptureRegionResult> => {
+        try {
+          assertTrustedAppUiCaller('browser_capture_region', call);
+          return await browserService.captureRegion(args.sessionId ?? null, args.rect);
+        } catch (error) { return browserFail(error); }
+      });
     registerSearchSettings(ctx, () => {
       ctx.log?.logger?.('deep_student::cmd::web_search')?.info?.('Provider策略配置已保存');
     });

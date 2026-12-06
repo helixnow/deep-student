@@ -78,6 +78,24 @@ export interface BrowserScreenshotOptions {
   annotate?: boolean;
   maxWidth?: number;
   quality?: number;
+  region?: [number, number, number, number];
+}
+
+export type BrowserExtractContentMode =
+  | 'article'
+  | 'table'
+  | 'list'
+  | 'formula'
+  | 'metadata'
+  | 'pdf_bytes';
+
+export interface BrowserJavaScriptDialogInfo {
+  type: 'alert' | 'confirm' | 'prompt' | 'beforeunload' | string;
+  message: string;
+  url: string;
+  defaultPrompt?: string;
+  hasBrowserHandler?: boolean;
+  openedAt: number;
 }
 
 export type BrowserScreenshotResult =
@@ -104,7 +122,7 @@ export type BrowserTarget =
 export interface BrowserWaitOptions {
   text?: string;
   selector?: string;
-  loadState?: 'load' | 'domcontentloaded' | 'networkidle';
+  loadState?: 'load' | 'domcontentloaded' | 'networkidle' | 'stable';
   timeoutMs?: number;
 }
 
@@ -124,6 +142,8 @@ export interface RemoteCdpSurfaceOptions {
   webSocketFactory?: (url: string) => RemoteCdpWebSocketLike;
   fetchImpl?: typeof globalThis.fetch;
   resolveAgentHost?: (host: string, port: number) => Promise<IpAddress[] | string> | IpAddress[] | string;
+  onDisconnected?: (reason: string) => void;
+  onDialogOpening?: (dialog: BrowserJavaScriptDialogInfo) => void;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', message: string) => void;
 }
 
@@ -351,6 +371,8 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   private readonly webSocketFactory: (url: string) => RemoteCdpWebSocketLike;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly resolveAgentHostFn: ((host: string, port: number) => Promise<IpAddress[] | string> | IpAddress[] | string) | null;
+  private readonly onDisconnectedFn: ((reason: string) => void) | null;
+  private readonly onDialogOpeningFn: ((dialog: BrowserJavaScriptDialogInfo) => void) | null;
   private readonly log: (level: 'debug' | 'info' | 'warn' | 'error', message: string) => void;
 
   private ws: RemoteCdpWebSocketLike | null = null;
@@ -379,6 +401,8 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     agentAllowInsecureHttp: false,
   };
   private readonly fetchEnabledSessions = new Set<string>();
+  private pendingDialog: BrowserJavaScriptDialogInfo | null = null;
+  private highlightClearTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
   private readonly consoleBuffer: ConsoleEntry[] = [];
   private readonly networkBuffer: NetworkEntry[] = [];
@@ -392,6 +416,8 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.webSocketFactory = options.webSocketFactory ?? defaultWebSocketFactory;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.resolveAgentHostFn = options.resolveAgentHost ?? null;
+    this.onDisconnectedFn = options.onDisconnected ?? null;
+    this.onDialogOpeningFn = options.onDialogOpening ?? null;
     this.log = options.log ?? (() => undefined);
   }
 
@@ -444,6 +470,8 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       }
     }
     this.closeSocket('destroyContentWindow');
+    this.clearHighlightTimer();
+    this.pendingDialog = null;
     this.present = false;
     this.activeTargetId = null;
     this.activeSessionId = null;
@@ -858,6 +886,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
 
   async pressKey(key: string, modifiers?: string[]): Promise<JsonValue> {
     this.ensureSessionReady();
+    await this.assertActiveElementNotPasswordOrOtp({ key });
     await this.dispatchKeySequence(key, modifiers);
     return { ok: true, key, modifiers: modifiers ?? [] };
   }
@@ -1011,20 +1040,6 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       if (options.annotate === true && this.refMap.size > 0) {
         overlayApplied = await this.injectAnnotationOverlay();
       }
-      const captureParams: Record<string, unknown> = {
-        format,
-        ...(quality === undefined ? {} : { quality }),
-        ...(options.fullPage === true ? { captureBeyondViewport: true } : {}),
-      };
-      const shot = await this.sendSessionCdp<{ data?: string }>('Page.captureScreenshot', captureParams);
-      if (typeof shot.data !== 'string' || shot.data === '') {
-        return {
-          available: false,
-          capability: 'browser_visible_webview_screenshot',
-          reasonCode: 'PLATFORM_API_UNAVAILABLE',
-          reason: 'Page.captureScreenshot returned empty payload',
-        };
-      }
       let width = this.viewportWidth;
       let height = this.viewportHeight;
       try {
@@ -1042,13 +1057,61 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       } catch (error) {
         this.log('debug', `[remote-cdp] layout metrics fallback to cached viewport: ${String(error)}`);
       }
+
+      const hasValidRegion = Array.isArray(options.region)
+        && options.region.length === 4
+        && options.region.every(v => typeof v === 'number' && Number.isFinite(v));
+      const requestedMaxWidth = typeof options.maxWidth === 'number'
+        && Number.isFinite(options.maxWidth)
+        && options.maxWidth > 0
+        ? options.maxWidth
+        : null;
+
+      let clip: { x: number; y: number; width: number; height: number; scale: number } | undefined;
+      let baseWidth = width;
+      let baseHeight = height;
+      if (hasValidRegion) {
+        const [rx0, ry0, rx1, ry1] = options.region!;
+        const x = Math.max(0, Math.min(rx0, rx1));
+        const y = Math.max(0, Math.min(ry0, ry1));
+        const clipWidth = Math.max(1, Math.abs(rx1 - rx0));
+        const clipHeight = Math.max(1, Math.abs(ry1 - ry0));
+        const scale = requestedMaxWidth !== null && requestedMaxWidth < clipWidth
+          ? requestedMaxWidth / clipWidth
+          : 1;
+        clip = { x, y, width: clipWidth, height: clipHeight, scale };
+        baseWidth = clipWidth;
+        baseHeight = clipHeight;
+      } else if (requestedMaxWidth !== null && width > 0 && requestedMaxWidth < width) {
+        const scale = requestedMaxWidth / width;
+        clip = { x: 0, y: 0, width, height, scale };
+      }
+
+      const captureParams: Record<string, unknown> = {
+        format,
+        ...(quality === undefined ? {} : { quality }),
+        ...(options.fullPage === true && !hasValidRegion ? { captureBeyondViewport: true } : {}),
+        ...(clip === undefined ? {} : { clip }),
+      };
+      const shot = await this.sendSessionCdp<{ data?: string }>('Page.captureScreenshot', captureParams);
+      if (typeof shot.data !== 'string' || shot.data === '') {
+        return {
+          available: false,
+          capability: 'browser_visible_webview_screenshot',
+          reasonCode: 'PLATFORM_API_UNAVAILABLE',
+          reason: 'Page.captureScreenshot returned empty payload',
+        };
+      }
+      const outScale = clip?.scale ?? 1;
+      const outWidth = Math.max(1, Math.round(baseWidth * outScale));
+      const outHeight = Math.max(1, Math.round(baseHeight * outScale));
       return {
         available: true,
         capability: 'browser_visible_webview_screenshot',
         mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
         dataBase64: shot.data,
-        width,
-        height,
+        width: outWidth,
+        height: outHeight,
         ...(overlayApplied ? { annotated: true } : {}),
       };
     } finally {
@@ -1108,13 +1171,169 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     }
   }
 
-  async extractContent(options?: { maxChars?: number; startIndex?: number }): Promise<JsonValue> {
+  async extractContent(options?: {
+    maxChars?: number;
+    startIndex?: number;
+    mode?: BrowserExtractContentMode;
+  }): Promise<JsonValue> {
     this.ensureSessionReady();
-    const extracted = await this.evalValue<{ url?: string; title?: string; markdown?: string }>(`(() => {
+    const mode: BrowserExtractContentMode = options?.mode ?? 'article';
+    const extracted = await this.evalValue<{
+      url?: string;
+      title?: string;
+      markdown?: string;
+      metadata?: Record<string, JsonValue>;
+      isPdf?: boolean;
+      pdfUrl?: string | null;
+    }>(`(() => {
+      const mode = ${JSON.stringify(mode)};
       const root = document.querySelector('main, article, [role="main"]') || document.body;
-      if (!root) return { url: location.href, title: document.title || '', markdown: '' };
-      const lines = [];
+      const baseUrl = location.href;
+      const pageTitle = document.title || '';
+      if (!root) return { url: baseUrl, title: pageTitle, markdown: '' };
+
       const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
+      const isVisible = (el) => {
+        if (!el || el.nodeType !== 1) return true;
+        if (el.hasAttribute && el.hasAttribute('hidden')) return false;
+        if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
+        let display = '';
+        if (typeof window.getComputedStyle === 'function') {
+          const cs = window.getComputedStyle(el);
+          if (cs) {
+            display = cs.display || '';
+            if (display === 'none') return false;
+            if (cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+            const opacity = Number.parseFloat(cs.opacity || '1');
+            if (Number.isFinite(opacity) && opacity <= 0) return false;
+            const fontSize = Number.parseFloat(cs.fontSize || '16');
+            if (Number.isFinite(fontSize) && fontSize <= 0) return false;
+          }
+        }
+        if (display !== 'contents' && typeof el.getBoundingClientRect === 'function') {
+          const rect = el.getBoundingClientRect();
+          if (rect && (rect.width <= 0 || rect.height <= 0)) return false;
+        }
+        return true;
+      };
+
+      const visibleText = (node) => {
+        const parts = [];
+        const collect = (n) => {
+          if (!n) return;
+          if (n.nodeType === 3) {
+            const t = (n.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (t) parts.push(t);
+            return;
+          }
+          if (n.nodeType !== 1) return;
+          if (skip.has(n.tagName) || !isVisible(n)) return;
+          for (const c of n.childNodes) collect(c);
+        };
+        collect(node);
+        return parts.join(' ').replace(/\\s+/g, ' ').trim();
+      };
+
+      if (mode === 'metadata') {
+        const cap = (v) => String(v || '').replace(/\\s+/g, ' ').trim().slice(0, 200);
+        const metaVal = (selectors) => {
+          for (const sel of selectors) {
+            const el = document.querySelector(sel);
+            const content = el && el.getAttribute ? el.getAttribute('content') : '';
+            if (content && content.trim()) return cap(content);
+          }
+          return '';
+        };
+        const authorEls = Array.from(document.querySelectorAll('meta[name="citation_author"], meta[name="DC.creator"], meta[name="author"]'));
+        const authors = authorEls
+          .map(el => cap(el.getAttribute('content')))
+          .filter(Boolean)
+          .slice(0, 12);
+        const metadata = {
+          title: metaVal(['meta[name="citation_title"]', 'meta[name="DC.title"]', 'meta[property="og:title"]']) || cap(pageTitle),
+          authors,
+          doi: metaVal(['meta[name="citation_doi"]', 'meta[name="DC.identifier"][scheme="doi"]', 'meta[name="prism.doi"]']),
+          year: metaVal(['meta[name="citation_publication_date"]', 'meta[name="citation_date"]', 'meta[name="DC.date"]']),
+          venue: metaVal(['meta[name="citation_journal_title"]', 'meta[name="citation_conference_title"]', 'meta[name="citation_publisher"]']),
+        };
+        const mdLines = [
+          metadata.title ? ('Title: ' + metadata.title) : '',
+          metadata.authors.length ? ('Authors: ' + metadata.authors.join(', ')) : '',
+          metadata.doi ? ('DOI: ' + metadata.doi) : '',
+          metadata.year ? ('Year: ' + metadata.year) : '',
+          metadata.venue ? ('Venue: ' + metadata.venue) : '',
+        ].filter(Boolean);
+        return { url: baseUrl, title: pageTitle, markdown: mdLines.join('\\n'), metadata };
+      }
+
+      if (mode === 'pdf_bytes') {
+        const embed = document.querySelector('embed[type="application/pdf"], iframe[src*=".pdf"], object[type="application/pdf"]');
+        const embedSrc = embed && (embed.getAttribute('src') || embed.getAttribute('data')) || null;
+        const isPdf = (document.contentType || '').toLowerCase() === 'application/pdf'
+          || /\\.pdf(?:$|[?#])/i.test(baseUrl)
+          || Boolean(embedSrc);
+        const pdfUrl = embedSrc ? new URL(embedSrc, baseUrl).href : (isPdf ? baseUrl : null);
+        return {
+          url: baseUrl,
+          title: pageTitle,
+          isPdf,
+          pdfUrl,
+          markdown: pdfUrl ? ('[PDF](' + pdfUrl + ')') : '',
+        };
+      }
+
+      if (mode === 'table') {
+        const tables = Array.from(root.querySelectorAll('table')).filter(isVisible);
+        const out = [];
+        for (const table of tables) {
+          const rows = Array.from(table.querySelectorAll('tr')).filter(isVisible);
+          if (rows.length === 0) continue;
+          const matrix = rows.map(row =>
+            Array.from(row.querySelectorAll('th, td'))
+              .filter(isVisible)
+              .map(cell => visibleText(cell).replace(/\\|/g, '\\\\|')),
+          ).filter(r => r.length > 0);
+          if (matrix.length === 0) continue;
+          const colCount = Math.max(...matrix.map(r => r.length));
+          const norm = (r) => Array.from({ length: colCount }, (_, i) => r[i] || '');
+          const header = norm(matrix[0]);
+          out.push('| ' + header.join(' | ') + ' |');
+          out.push('| ' + header.map(() => '---').join(' | ') + ' |');
+          for (let i = 1; i < matrix.length; i += 1) {
+            out.push('| ' + norm(matrix[i]).join(' | ') + ' |');
+          }
+          out.push('');
+        }
+        return { url: baseUrl, title: pageTitle, markdown: out.join('\\n').trim() };
+      }
+
+      if (mode === 'list') {
+        const items = Array.from(root.querySelectorAll('li')).filter(isVisible);
+        const out = items.map(li => visibleText(li)).filter(Boolean).map(t => '- ' + t);
+        return { url: baseUrl, title: pageTitle, markdown: out.join('\\n') };
+      }
+
+      if (mode === 'formula') {
+        const formulas = [];
+        const seen = new Set();
+        const pushFormula = (tex) => {
+          const cleaned = String(tex || '').trim();
+          if (cleaned && !seen.has(cleaned)) {
+            seen.add(cleaned);
+            formulas.push('$$' + cleaned + '$$');
+          }
+        };
+        for (const ann of Array.from(root.querySelectorAll('annotation[encoding="application/x-tex"], annotation[encoding="application/x-latex"]'))) {
+          const container = ann.closest('.katex, .MathJax, math');
+          if (!container || isVisible(container)) pushFormula(ann.textContent);
+        }
+        for (const scriptEl of Array.from(root.querySelectorAll('script[type^="math/tex"]'))) {
+          pushFormula(scriptEl.textContent);
+        }
+        return { url: baseUrl, title: pageTitle, markdown: formulas.join('\\n\\n') };
+      }
+
+      const lines = [];
       const walk = (node) => {
         if (!node) return;
         if (node.nodeType === 3) {
@@ -1124,31 +1343,31 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         }
         if (node.nodeType !== 1) return;
         const tag = node.tagName;
-        if (skip.has(tag)) return;
+        if (skip.has(tag) || !isVisible(node)) return;
         if (/^H[1-6]$/.test(tag)) {
-          const text = (node.innerText || '').replace(/\\s+/g, ' ').trim();
+          const text = visibleText(node);
           if (text) lines.push('#'.repeat(Number(tag[1])) + ' ' + text);
           return;
         }
         if (tag === 'LI') {
-          const text = (node.innerText || '').replace(/\\s+/g, ' ').trim();
+          const text = visibleText(node);
           if (text) lines.push('- ' + text);
           return;
         }
         if (tag === 'PRE') {
-          const text = (node.innerText || '').trim();
+          const text = visibleText(node);
           if (text) lines.push('\`\`\`\\n' + text + '\\n\`\`\`');
           return;
         }
         if (tag === 'A' && node.getAttribute('href')) {
-          const text = (node.innerText || '').replace(/\\s+/g, ' ').trim();
+          const text = visibleText(node);
           if (text) lines.push('[' + text + '](' + node.href + ')');
           return;
         }
         for (const child of node.childNodes) walk(child);
       };
       walk(root);
-      return { url: location.href, title: document.title || '', markdown: lines.join('\\n\\n') };
+      return { url: baseUrl, title: pageTitle, markdown: lines.join('\\n\\n') };
     })()`);
 
     const fullMarkdown = typeof extracted?.markdown === 'string' ? extracted.markdown : '';
@@ -1164,7 +1383,100 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       markdown: slice,
       totalChars,
       truncated,
+      mode,
+      ...(extracted?.metadata ? { metadata: extracted.metadata } : {}),
+      ...(typeof extracted?.isPdf === 'boolean' ? { isPdf: extracted.isPdf, pdfUrl: extracted.pdfUrl ?? null } : {}),
     };
+  }
+
+  getPendingDialog(): BrowserJavaScriptDialogInfo | null {
+    return this.pendingDialog ? { ...this.pendingDialog } : null;
+  }
+
+  async handleDialog(options: { accept: boolean; promptText?: string }): Promise<JsonValue> {
+    this.ensureSessionReady();
+    const params: Record<string, unknown> = {
+      accept: options.accept === true,
+      ...(typeof options.promptText === 'string' ? { promptText: options.promptText } : {}),
+    };
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await this.sendSessionCdp('Page.handleJavaScriptDialog', params);
+        const handledDialog = this.pendingDialog;
+        this.pendingDialog = null;
+        return {
+          ok: true,
+          handled: true,
+          accept: options.accept === true,
+          ...(handledDialog ? { dialog: handledDialog as unknown as JsonValue } : {}),
+        };
+      } catch (error) {
+        lastError = error;
+        const msg = error instanceof Error ? error.message : String(error);
+        if (attempt === 0 && /No dialog is showing/i.test(msg)) {
+          await new Promise<void>(resolve => { globalThis.setTimeout(resolve, 80); });
+          continue;
+        }
+        break;
+      }
+    }
+    throw makeBridgeError(
+      'DIALOG_ERROR',
+      `Page.handleJavaScriptDialog failed: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+      { accept: options.accept === true },
+    );
+  }
+
+  async highlightNode(options: {
+    ref?: string;
+    backendNodeId?: number;
+    durationMs?: number;
+  }): Promise<JsonValue> {
+    this.ensureSessionReady();
+    let backendNodeId: number;
+    if (typeof options.backendNodeId === 'number' && Number.isFinite(options.backendNodeId)) {
+      backendNodeId = Math.round(options.backendNodeId);
+    } else if (typeof options.ref === 'string' && options.ref !== '') {
+      backendNodeId = this.requireRefEntry(options.ref).backendDOMNodeId;
+    } else {
+      throw makeBridgeError('INVALID_ARGS', 'highlightNode requires ref or backendNodeId', null);
+    }
+    this.clearHighlightTimer();
+    await this.sendSessionCdp('Overlay.highlightNode', {
+      backendNodeId,
+      highlightConfig: {
+        showInfo: false,
+        showStyles: false,
+        contentColor: { r: 59, g: 130, b: 246, a: 0.14 },
+        borderColor: { r: 59, g: 130, b: 246, a: 0.9 },
+      },
+    });
+    const durationMs = typeof options.durationMs === 'number' && Number.isFinite(options.durationMs)
+      ? options.durationMs
+      : 1_200;
+    if (durationMs > 0) {
+      this.highlightClearTimer = globalThis.setTimeout(() => {
+        this.highlightClearTimer = null;
+        void this.hideHighlight();
+      }, durationMs);
+    }
+    return {
+      ok: true,
+      backendNodeId,
+      ...(typeof options.ref === 'string' ? { ref: options.ref } : {}),
+      zeroDomInjection: true,
+    };
+  }
+
+  async hideHighlight(): Promise<void> {
+    this.clearHighlightTimer();
+    if (!this.present || this.ws === null || this.ws.readyState !== WS_OPEN) return;
+    try {
+      await this.sendSessionCdp('Overlay.hideHighlight', {});
+    } catch (error) {
+      this.log('debug', `[remote-cdp] Overlay.hideHighlight ignored: ${String(error)}`);
+    }
   }
 
   // ---------------------------------------------------------------- tabs
@@ -1613,9 +1925,12 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   private handleSocketClosed(reason: string): void {
     this.ws = null;
     this.present = false;
+    this.clearHighlightTimer();
+    this.pendingDialog = null;
     this.fetchEnabledSessions.clear();
     this.inflightRequests.clear();
     this.rejectAllPending(new Error(`CDP connection closed: ${reason}`));
+    this.onDisconnectedFn?.(reason);
   }
 
   private rejectAllPending(error: Error): void {
@@ -1660,8 +1975,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       const requestId = typeof params.requestId === 'string' ? params.requestId : '';
       const req = params.request as { url?: string } | undefined;
       const reqUrl = typeof req?.url === 'string' ? req.url : '';
+      const resourceType = typeof params.resourceType === 'string' ? params.resourceType : undefined;
       if (requestId !== '') {
-        void this.handleFetchRequestPaused(requestId, reqUrl, sessionId);
+        void this.handleFetchRequestPaused(requestId, reqUrl, sessionId, resourceType);
       }
       return;
     }
@@ -1672,6 +1988,30 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       && sessionId !== this.activeSessionId;
 
     switch (method) {
+      case 'Page.javascriptDialogOpening': {
+        if (isOtherTabSession) break;
+        const dialog: BrowserJavaScriptDialogInfo = {
+          type: typeof params.type === 'string' ? params.type : 'alert',
+          message: typeof params.message === 'string' ? params.message : '',
+          url: typeof params.url === 'string' ? params.url : this.currentUrl,
+          ...(typeof params.defaultPrompt === 'string' ? { defaultPrompt: params.defaultPrompt } : {}),
+          ...(typeof params.hasBrowserHandler === 'boolean' ? { hasBrowserHandler: params.hasBrowserHandler } : {}),
+          openedAt: Date.now(),
+        };
+        this.pendingDialog = dialog;
+        this.onDialogOpeningFn?.(dialog);
+        if (dialog.type === 'alert') {
+          void this.handleDialog({ accept: true }).catch(() => {
+            this.pendingDialog = null;
+          });
+        }
+        break;
+      }
+      case 'Page.javascriptDialogClosed': {
+        if (isOtherTabSession) break;
+        this.pendingDialog = null;
+        break;
+      }
       case 'Page.frameNavigated': {
         if (isOtherTabSession) break;
         const frame = params.frame as { parentId?: string; url?: string } | undefined;
@@ -1879,7 +2219,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       if (this.fetchEnabledSessions.has(key)) return;
       try {
         await this.sendCdp('Fetch.enable', {
-          patterns: [{ resourceType: 'Document', requestStage: 'Request' }],
+          patterns: [{ urlPattern: '*', requestStage: 'Request' }],
         }, sessionId);
         this.fetchEnabledSessions.add(key);
       } catch (error) {
@@ -1901,10 +2241,22 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     requestId: string,
     url: string,
     sessionId?: string,
+    resourceType?: string,
   ): Promise<void> {
-    const reason = this.navigationPolicy.agentPrivateNetworkGuard
-      ? await this.evaluateUrlPolicy(url, false)
-      : null;
+    let reason: string | null = null;
+    if (this.navigationPolicy.agentPrivateNetworkGuard) {
+      const isSubresource = resourceType !== undefined && resourceType !== 'Document';
+      if (isSubresource && (url.startsWith('data:') || url.startsWith('blob:'))) {
+        reason = null;
+      } else {
+        const normalizedUrl = url.startsWith('ws://')
+          ? `http://${url.slice(5)}`
+          : url.startsWith('wss://')
+            ? `https://${url.slice(6)}`
+            : url;
+        reason = await this.evaluateUrlPolicy(normalizedUrl, false);
+      }
+    }
     if (reason !== null) {
       this.subscriber?.navigationBlocked(url, reason);
       try {
@@ -1954,7 +2306,10 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   }
 
   private async enablePageDomains(): Promise<void> {
-    const domains = ['Page.enable', 'DOM.enable', 'Runtime.enable', 'Accessibility.enable', 'Network.enable', 'Log.enable'];
+    const domains = [
+      'Page.enable', 'DOM.enable', 'Runtime.enable', 'Accessibility.enable',
+      'Network.enable', 'Log.enable', 'Overlay.enable',
+    ];
     for (const method of domains) {
       try {
         await this.sendSessionCdp(method, {});
@@ -2038,6 +2393,69 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       throw makeBridgeError('REF_NOT_FOUND', `ref ${ref} was not found in the latest snapshot`, { ref });
     }
     return entry;
+  }
+
+  private clearHighlightTimer(): void {
+    if (this.highlightClearTimer !== null) {
+      globalThis.clearTimeout(this.highlightClearTimer);
+      this.highlightClearTimer = null;
+    }
+  }
+
+  private async assertActiveElementNotPasswordOrOtp(context: Record<string, JsonValue>): Promise<void> {
+    let activeInfo: { sensitive?: boolean; tagName?: string; inputType?: string } | null | undefined;
+    try {
+      activeInfo = await this.evalValue<{ sensitive?: boolean; tagName?: string; inputType?: string }>(`(() => {
+        let el = document.activeElement;
+        while (el) {
+          if (el.shadowRoot && el.shadowRoot.activeElement) {
+            el = el.shadowRoot.activeElement;
+            continue;
+          }
+          if (el.tagName === 'IFRAME') {
+            try {
+              if (el.contentDocument && el.contentDocument.activeElement) {
+                el = el.contentDocument.activeElement;
+                continue;
+              }
+            } catch {
+              break;
+            }
+          }
+          break;
+        }
+        if (!el || el.nodeType !== 1) return { sensitive: false };
+        const tag = (el.tagName || '').toUpperCase();
+        const type = (el.getAttribute && (el.getAttribute('type') || '') || '').trim().toLowerCase();
+        const ac = (el.getAttribute && (el.getAttribute('autocomplete') || '') || '').trim().toLowerCase();
+        if (type === 'password' || ac.includes('current-password') || ac.includes('new-password') || ac.includes('one-time-code')) {
+          return { sensitive: true, tagName: tag, inputType: type };
+        }
+        if (tag === 'INPUT' || tag === 'TEXTAREA') {
+          const re = /password|passwd|passcode|otp|one[-_ ]?time|totp|2fa|mfa|verification[-_ ]?code|验证码|密码/i;
+          const probes = [
+            el.getAttribute('name') || '',
+            el.getAttribute('id') || '',
+            el.getAttribute('aria-label') || '',
+            el.getAttribute('placeholder') || '',
+          ];
+          if (probes.some(p => p !== '' && re.test(p))) {
+            return { sensitive: true, tagName: tag, inputType: type };
+          }
+        }
+        return { sensitive: false, tagName: tag, inputType: type };
+      })()`);
+    } catch (error) {
+      this.log('debug', `[remote-cdp] activeElement password/OTP check skipped: ${String(error)}`);
+      return;
+    }
+    if (activeInfo?.sensitive === true) {
+      throw makeBridgeError(
+        'BLOCKED',
+        'password or OTP fields cannot be accessed by agent bridge; user takeover required',
+        { reason: 'password_field', takeoverRequired: true, ...context },
+      );
+    }
   }
 
   private async assertNotPasswordOrOtp(ref: string, entry: TrackedRef): Promise<void> {

@@ -169,10 +169,54 @@ function mainWebContentsView(a: ObjCApi, contentView: Pointer): Pointer {
   return mainView;
 }
 
+export interface OcclusionSyncAdapters {
+  applyVisual(visualRects: readonly LogicalRect[]): Promise<void>;
+  commitInput(inputRects: readonly LogicalRect[]): void;
+}
+
+/**
+ * 同步协调视觉挖洞（异步渲染进程 CSS/JS）与原生输入穿透（同步 Cocoa hitTest）：
+ * - 每次更新分配单调递增值 `revision`，丢弃过期的并发更新，防止快速缩放/拖拽浮层时乱序覆写；
+ * - 新增/变更遮挡时先等待视觉挖洞生效，再校验 revision 未过期后提交原生输入矩形，根治幽灵点击竞态；
+ * - 清空遮挡时立即撤销输入穿透并恢复视觉样式，避免主页面误吞事件。
+ */
+export class OcclusionSyncCoordinator {
+  private revision = 0;
+
+  currentRevision(): number {
+    return this.revision;
+  }
+
+  invalidate(): void {
+    this.revision += 1;
+  }
+
+  async sync(
+    visualRects: readonly LogicalRect[],
+    inputRects: readonly LogicalRect[],
+    adapters: OcclusionSyncAdapters,
+  ): Promise<{ revision: number; committed: boolean }> {
+    const rev = ++this.revision;
+    const clearing = visualRects.length === 0 && inputRects.length === 0;
+    if (clearing) {
+      adapters.commitInput([]);
+      await adapters.applyVisual([]);
+      return { revision: rev, committed: rev === this.revision };
+    }
+    await adapters.applyVisual(visualRects);
+    if (rev !== this.revision) {
+      return { revision: rev, committed: false };
+    }
+    adapters.commitInput(inputRects);
+    return { revision: rev, committed: true };
+  }
+}
+
 export class MacInputOcclusionHost {
   private readonly contentView: Pointer;
   private readonly overlay: Pointer;
   private readonly mainView: Pointer;
+  private pendingRevision = 0;
 
   private constructor(contentView: Pointer, overlay: Pointer, mainView: Pointer) {
     this.contentView = contentView;
@@ -200,7 +244,28 @@ export class MacInputOcclusionHost {
     return backingScale(loadObjCApi(), this.contentView);
   }
 
+  beginSync(): number {
+    this.pendingRevision += 1;
+    return this.pendingRevision;
+  }
+
+  commitInputOcclusions(revision: number, rects: readonly LogicalRect[]): boolean {
+    if (revision !== this.pendingRevision) return false;
+    const state = states.get(this.overlay as bigint);
+    if (state === undefined) throw new Error('browser input host was not installed');
+    states.set(this.overlay as bigint, { ...state, inputOcclusions: [...rects] });
+    return true;
+  }
+
+  clearInputOcclusions(): void {
+    this.pendingRevision += 1;
+    const state = states.get(this.overlay as bigint);
+    if (state === undefined) return;
+    states.set(this.overlay as bigint, { ...state, inputOcclusions: [] });
+  }
+
   setInputOcclusions(rects: readonly LogicalRect[]): void {
+    this.pendingRevision += 1;
     const state = states.get(this.overlay as bigint);
     if (state === undefined) throw new Error('browser input host was not installed');
     states.set(this.overlay as bigint, { ...state, inputOcclusions: [...rects] });
@@ -218,6 +283,7 @@ export class MacInputOcclusionHost {
   }
 
   remove(): void {
+    this.pendingRevision += 1;
     if (!isNil(this.overlay)) {
       const a = loadObjCApi();
       a.send('void', [])(this.overlay, a.sel('removeFromSuperview'));

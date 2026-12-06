@@ -815,5 +815,61 @@ describe('browser runtime service (service.rs state machine)', () => {
         await host.dispose();
       }
     });
+
+    it('records host facts in user_tab mode (chatSessionId === null), splits succeeded/failed actions, runs composite stability waiter, and bounds session pool', async () => {
+      const { service, surface, settings, events } = harness({ shellResolver: true });
+      settings.save('desktop.workbenchBrowserAgentControl', 'true');
+      const flags = loadF3Flags(settings, false);
+      flags.enableFeature('tools.browser_agent');
+      f3FeatureFlags.save(flags, settingsStore(settings));
+      surface.resolveAnswer = [{ version: 4, octets: [93, 184, 216, 34] }];
+
+      Object.assign(surface, {
+        listTabs: async () => [{ tabId: 'tab-u1', url: 'https://course.example.edu/notes?a=1', title: 'Notes', active: true }],
+        handleDialog: async (opts: { accept: boolean; promptText?: string }) => ({ handled: true, accept: opts.accept }),
+      });
+
+      // User-opened session has session.chatSessionId === null; shareTab binds user_tab to chat-user-tab-1
+      const opened = await service.openSession({ url: 'https://course.example.edu/notes?a=1' });
+      await service.shareTab({ sessionId: opened.id, chatSessionId: 'chat-user-tab-1' });
+      await service.click(opened.id, 'e1');
+
+      // Simulate a failing action: failedActions must increment without incrementing succeededActions
+      const origClick = surface.click.bind(surface);
+      surface.click = async () => { throw new Error('element detached'); };
+      await expect(service.click(opened.id, 'e99')).rejects.toThrow(/element detached/);
+      surface.click = origClick;
+
+      const userTabFacts = service.getHostFactsForChatSession('chat-user-tab-1');
+      expect(userTabFacts).not.toBeNull();
+      expect(userTabFacts?.succeededActions).toBe(1);
+      expect(userTabFacts?.failedActions).toBe(1);
+      expect(userTabFacts?.actionCount).toBe(1);
+      expect(userTabFacts?.visitedUrls).toContain('https://course.example.edu/notes');
+
+      // Three-signal composite page stability waiter via waitFor({ loadState: 'stable' })
+      const stability = await service.waitFor(opened.id, { loadState: 'stable', timeoutMs: 1_500 }) as Record<string, unknown>;
+      expect(stability.stable).toBe(true);
+      expect(stability.timedOut).toBe(false);
+
+      // handleDialog delegation and event emission
+      const dialogRes = await service.handleDialog(opened.id, { accept: true });
+      expect(dialogRes).toEqual({ handled: true, accept: true });
+      expect(events.some(entry => entry.event === 'browser:dialog-handled')).toBe(true);
+
+      // Bounded session pool: 1 interactive + at most 1 background headless
+      const bg = await service.openBackgroundHeadlessSession({
+        url: 'https://course.example.edu/bg',
+        chatSessionId: 'chat-bg-1',
+      });
+      expect(bg.id).toMatch(/^bs_bg_/);
+      expect(service.getSessionPoolSummary().backgroundHeadless?.id).toBe(bg.id);
+      await expect(service.openBackgroundHeadlessSession({
+        url: 'https://course.example.edu/bg2',
+        chatSessionId: 'chat-bg-2',
+      })).rejects.toThrow(/session_pool_limit/);
+      service.closeBackgroundHeadlessSession();
+      expect(service.getBackgroundHeadlessState()).toBeNull();
+    });
   });
 });

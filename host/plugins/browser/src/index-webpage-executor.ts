@@ -29,7 +29,7 @@ import {
   optionalResourceId, optionalString, optionalU32, parseOcrPages, requiredResourceId,
   requiredString, validateWebUrl, type IndexToolArgumentError,
 } from './index-webpage.ts';
-import { parseIp } from './policy.ts';
+import { isBlockedForAgent, isInternalIp, isLoopbackHost, parseIp } from './policy.ts';
 import type { IpAddress } from './policy.ts';
 
 const MAX_PREVIEW_CHARS = 2_000;
@@ -53,6 +53,8 @@ export interface IndexWebpageExecutorPorts {
   /** L12 `VfsIndexService::get_status_summary`; null only before service startup. */
   statusSummary(): IndexStatusSummary | null;
   log?(level: 'debug' | 'info' | 'warn' | 'error', message: string): void;
+  /** Optional DNS lookup override for testing; defaults to `node:dns/promises`. */
+  dnsLookup?(hostname: string): Promise<readonly string[]>;
 }
 
 interface PersistedWebpage {
@@ -160,26 +162,49 @@ function sha256Hex(value: string): string {
   return createHash('sha256').update(Buffer.from(value, 'utf8')).digest('hex');
 }
 
-async function validateWebUrlForSave(url: string): Promise<void> {
+export async function validateWebUrlForSave(
+  url: string,
+  dnsLookup?: (hostname: string) => Promise<readonly string[]>,
+): Promise<void> {
   let parsed: URL;
   try { parsed = new URL(url); }
   catch (error) {
     throw invalidArgument('url', errorText(error));
   }
+  const scheme = parsed.protocol.endsWith(':') ? parsed.protocol.slice(0, -1).toLowerCase() : parsed.protocol.toLowerCase();
+  if ((scheme !== 'http' && scheme !== 'https') || parsed.hostname === '') {
+    throw invalidArgument('url', 'must be an absolute HTTP or HTTPS URL');
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw invalidArgument('url', 'must not contain embedded credentials');
+  }
   const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
-  // IP literals are classified locally; domains need the same DNS resolution
-  // the Rust command performs before classifying every address.
-  if (hostname === '' || parseIp(hostname) !== null) {
+  // Align with host/platform/net-policy: block loopback (localhost, 127/8, ::1,
+  // IPv4-mapped loopback) as well as all non-global/private/link-local targets.
+  if (isBlockedForAgent(url) || isLoopbackHost(hostname)) {
+    throw invalidArgument('url', 'resolves to a blocked internal or loopback IP address');
+  }
+  const literal = parseIp(hostname);
+  if (literal !== null) {
+    if (isInternalIp(literal)) {
+      throw invalidArgument('url', 'resolves to a blocked internal or loopback IP address');
+    }
     validateWebUrl(url);
     return;
   }
   try {
-    const addresses = await lookup(parsed.hostname, { all: true, verbatim: true });
-    const mapped = addresses
-      .map(address => parseIp(address.address))
+    const rawAddresses = dnsLookup
+      ? await dnsLookup(hostname)
+      : (await lookup(hostname, { all: true, verbatim: true })).map(entry => entry.address);
+    const mapped = rawAddresses
+      .map(address => parseIp(address))
       .filter((address): address is IpAddress => address !== null);
-    validateWebUrl(url, () => (mapped.length === 0 ? 'no addresses' : mapped));
+    if (mapped.length === 0 || mapped.some(address => isInternalIp(address))) {
+      throw invalidArgument('url', 'resolves to a blocked internal or loopback IP address');
+    }
+    validateWebUrl(url, () => mapped);
   } catch (error) {
+    if (typeof error === 'string') throw error;
     if (error instanceof Error && error.name === 'IndexToolArgumentError') throw error;
     throw invalidArgument('url', `DNS resolution failed: ${errorText(error)}`);
   }
@@ -481,7 +506,7 @@ export class IndexWebpageToolExecutor {
       argumentsValue, ['url', 'title', 'content', 'content_type', 'folder_id'],
     );
     const url = requiredString(args, 'url', MAX_URL_CHARS);
-    await validateWebUrlForSave(url);
+    await validateWebUrlForSave(url, this.ports.dnsLookup);
     const content = requiredString(args, 'content', MAX_WEBPAGE_CONTENT_CHARS_LIMIT);
     if (content.includes(TRUNCATION_MARKER)) {
       throw tryToolError('INCOMPLETE_WEB_FETCH',
@@ -525,6 +550,19 @@ export class IndexWebpageToolExecutor {
     const persisted = this.persistWebpage({
       conn, repos, blobsDir, unitBuilder, title, url, contentType, markdown, folderId,
     });
+    const indexing = this.ports.indexing();
+    let indexQueued = false;
+    if (indexing !== null) {
+      try {
+        indexing.markResourcePending(persisted.resourceId);
+        indexQueued = true;
+        void indexing.indexResource(persisted.resourceId, folderId).catch(error => {
+          this.log('warn', `[IndexWebpageToolExecutor] async indexResource(${persisted.resourceId}) failed: ${errorText(error)}`);
+        });
+      } catch (error) {
+        this.log('warn', `[IndexWebpageToolExecutor] enqueue vector index failed: ${errorText(error)}`);
+      }
+    }
     const node = fileToDstuNode(persisted.file);
     const event = {
       type: persisted.disposition === 'Created' ? 'created'
@@ -561,7 +599,8 @@ export class IndexWebpageToolExecutor {
       indexStatusTool: 'builtin-index_status',
       disposition,
       deduplicated: persisted.disposition === 'Existing',
-      indexQueued: true,
+      indexQueued,
+      trustOrigin: 'web_untrusted',
     }, 'chat.tools.index.webpage_saved', { url, disposition },
     messages[0]!, messages[1]!);
   }
@@ -629,6 +668,7 @@ export class IndexWebpageToolExecutor {
         sourceUrl: url,
         archivedBy: 'builtin-webpage_save',
         contentType,
+        trust_origin: 'web_untrusted',
       },
     };
     updateResourceMetadata(conn, resourceId, JSON.stringify(metadata), Date.now());

@@ -746,7 +746,8 @@
       "stats": "Showing {{shown}} / {{total}} papers",
       "statsSimple": "{{count}} papers",
       "statsSimple_one": "{{count}} paper",
-      "statsSimple_other": "{{count}} papers"
+      "statsSimple_other": "{{count}} papers",
+      "citationsCount": "{{count}} citations"
     },
     "mcpTool": {
       "title": "Tool Call",
@@ -787,7 +788,35 @@
       "browserScreenshot": {
         "annotated": "Annotated refs",
         "artifact": "Artifact:",
-        "unavailable": "Screenshot unavailable"
+        "unavailable": "Screenshot unavailable",
+        "openLightbox": "View full image",
+        "lightboxTitle": "Webpage screenshot preview",
+        "previewAlt": "Webpage screenshot thumbnail",
+        "zoomHint": "Click to open full-size preview",
+        "closeLightbox": "Close preview"
+      },
+      "browserMicroCard": {
+        "defaultIntent": "Browsing webpage",
+        "stepsCount": "{{count}} step(s)",
+        "running": "Running",
+        "completed": "Completed",
+        "failed": "Failed",
+        "takeOver": "Take over",
+        "takingOver": "Taking over…",
+        "takeOverFailed": "Failed to take over browser: {{error}}"
+      },
+      "browserHandoff": {
+        "title": "Action needed in the browser",
+        "passwordPrompt": "A password or one-time code field was detected. Switch to the browser window to enter it manually, then click \"Done, continue\".",
+        "captchaPrompt": "This page requires human verification. Complete the check in the browser window, then click \"Done, continue\".",
+        "loginPrompt": "Please sign in to continue. Complete sign-in in the browser window, then click \"Done, continue\".",
+        "defaultPrompt": "This step needs your manual confirmation in the browser. Click \"Done, continue\" when ready.",
+        "switchToBrowser": "Switch to browser",
+        "resumeContinue": "Done, continue",
+        "resuming": "Resuming…",
+        "resumed": "Handed back to assistant",
+        "resumeFailed": "Failed to resume assistant: {{error}}",
+        "switchFailed": "Failed to switch to browser window: {{error}}"
       }
     },
     "workbenchOps": {
@@ -2167,6 +2196,9 @@
       "browserDownloads": "Will list downloads from the built-in browser session",
       "browserFileUpload": "Will upload {{count}} authorized file(s) to: {{element}}",
       "browserType": "Will type into webpage element: {{element}} (ref={{ref}}; content hidden)",
+      "browserBatch": "Will run {{count}} sequential browser step(s)",
+      "browserSavePage": "Will save the current webpage to your study space and index it",
+      "browserImportDownload": "Will import the downloaded study document into your study space",
       "browserOperation": "Will perform browser operation: {{tool}}",
       "mediaTranscribe": "Will send authorized audio file {{file}} to the external provider of your speech recognition model (Settings › Model Assignment, SiliconFlow by default) and write the transcript to a task artifact",
       "skillEnable": "Will enable skill: {{skillId}}",

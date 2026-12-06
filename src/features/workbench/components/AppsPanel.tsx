@@ -198,18 +198,20 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
   const searching = query.trim().length > 0;
   const contentSearchReady = query.trim().length >= 1;
 
-  const [browserLaunchable, setBrowserLaunchable] = useState(false);
+  const [browserDiscoverable, setBrowserDiscoverable] = useState(true);
   useEffect(() => {
     if (!open && !rendered) return;
     let cancelled = false;
     let generation = 0;
     const refresh = () => {
       const request = ++generation;
-      setBrowserLaunchable(false);
       void resolveBrowserLaunchability().then((snap) => {
-        if (!cancelled && request === generation) setBrowserLaunchable(snap.open);
+        // 只要平台/宿主策略未禁用功能开关，就在全部应用中保留入口，点击后由空态一键激活。
+        if (!cancelled && request === generation) {
+          setBrowserDiscoverable(snap.open || snap.featureFlagEnabled);
+        }
       }).catch(() => {
-        if (!cancelled && request === generation) setBrowserLaunchable(false);
+        if (!cancelled && request === generation) setBrowserDiscoverable(false);
       });
     };
     refresh();
@@ -228,10 +230,10 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
     void registryVersion;
     return appRegistry.list().filter((app) => {
       if (app.showInLauncher === false) return false;
-      if (app.typeId === BROWSER_APP_TYPE_ID && !browserLaunchable) return false;
+      if (app.typeId === BROWSER_APP_TYPE_ID && !browserDiscoverable) return false;
       return true;
     });
-  }, [registryVersion, browserLaunchable]);
+  }, [registryVersion, browserDiscoverable]);
 
   const companionApps = useMemo(() => {
     void registryVersion;

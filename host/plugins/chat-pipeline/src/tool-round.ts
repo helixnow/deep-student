@@ -116,8 +116,35 @@ export function scopeOf(ctx: PipelineContext): ToolCallScope {
 }
 
 const HEARTBEAT_TOOLS = ['coordinator_sleep', 'builtin-coordinator_sleep'];
+const READ_ONLY_BROWSER_TOOLS = new Set([
+  'browser_snapshot',
+  'browser_screenshot',
+  'browser_extract_content',
+  'browser_observe',
+  'browser_downloads',
+  'browser_wait_for',
+  'browser_capture_region',
+]);
 const field = (value: unknown, key: string): unknown =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>)[key] : undefined;
+
+/**
+ * Identifies read-only browser tools that run in the serial segment (shared tab lock)
+ * yet are safe to perform up to 1 transient backoff retry on flaky transport/CDP errors.
+ */
+export function isReadOnlyBrowserTool(toolName: string, args?: JsonValue): boolean {
+  const bare = toolName.startsWith('builtin-')
+    ? toolName.slice(8)
+    : toolName.startsWith('builtin:')
+      ? toolName.slice(8)
+      : toolName;
+  if (READ_ONLY_BROWSER_TOOLS.has(bare)) return true;
+  if (bare === 'browser_tabs') {
+    const action = field(args, 'action');
+    return typeof action === 'string' && action.trim().toLowerCase() === 'list';
+  }
+  return false;
+}
 
 export function extractWaitingUserReason(output: unknown): WaitingUserToolReason | null {
   const candidate = field(output, 'waiting_user_reason') ?? field(field(output, 'result'), 'waiting_user_reason');
@@ -464,8 +491,10 @@ export class ToolRounds implements ToolRoundRunner {
         if (batch.length > 1) log.info(`[ChatV2::pipeline] ⚡ Executing ${batch.length} parallel-safe tools concurrently (limit=${PARALLEL_TOOL_CONCURRENCY}): ${JSON.stringify(batch.map(call => call.name))}`);
         results.push(...await runBoundedOrdered(batch.map(call => () => {
           const fixed = this.fixupDocumentResourceId(call, created) ?? call;
-          return this.executeWithTransientRetry(fixed, this.ports.concurrencyClass(fixed.name) === 'read_only',
-            emitter, scope, roundId, authoring);
+          const maxRetries = this.ports.concurrencyClass(fixed.name) === 'read_only'
+            ? TOOL_TRANSIENT_RETRY_BACKOFF_MS.length
+            : 0;
+          return this.executeWithTransientRetry(fixed, maxRetries, emitter, scope, roundId, authoring);
         }), PARALLEL_TOOL_CONCURRENCY));
         continue;
       }
@@ -487,7 +516,8 @@ export class ToolRounds implements ToolRoundRunner {
           continue;
         }
         const target = this.fixupDocumentResourceId(call, created) ?? call;
-        const info = await this.executeWithTransientRetry(target, false, emitter, scope, roundId, authoring);
+        const serialMaxRetries = isReadOnlyBrowserTool(target.name, target.arguments) ? 1 : 0;
+        const info = await this.executeWithTransientRetry(target, serialMaxRetries, emitter, scope, roundId, authoring);
         if (info.success) this.captureCreatedFileId(target.name, info.output, created);
         results.push(info);
       }
@@ -504,10 +534,11 @@ export class ToolRounds implements ToolRoundRunner {
   }
 
   /** tool_loop.rs:3101 */
-  private async executeWithTransientRetry(call: DispatchToolCall, allowRetry: boolean, emitter: ChatV2Emitter,
+  private async executeWithTransientRetry(call: DispatchToolCall, maxRetries: number, emitter: ChatV2Emitter,
     scope: ToolCallScope, roundId: string, authoring: ApiConfig | null): Promise<ToolResultInfo> {
     const { log } = this.ports;
     let retries = 0;
+    const effectiveMaxRetries = Math.min(Math.max(0, Math.trunc(maxRetries)), TOOL_TRANSIENT_RETRY_BACKOFF_MS.length);
     const blockId = ChatV2StreamingAdapter.generateBlockId();
     const signal = scope.cancellation;
     for (;;) {
@@ -525,12 +556,12 @@ export class ToolRounds implements ToolRoundRunner {
         info = { toolCallId: call.id, blockId, toolName: call.name, input: call.arguments, output: null, success: false, error: message };
       }
       if (extractWaitingUserReason(info.output) !== null) return info;
-      if (info.success || !allowRetry || retries >= TOOL_TRANSIENT_RETRY_BACKOFF_MS.length) return annotateAutoRetry(info, retries);
+      if (info.success || retries >= effectiveMaxRetries) return annotateAutoRetry(info, retries);
       const errorText = info.error ?? '';
       if (!isTransientToolError(errorText) || signal?.aborted) return annotateAutoRetry(info, retries);
       const backoff = TOOL_TRANSIENT_RETRY_BACKOFF_MS[retries]!;
       retries += 1;
-      log.info(`[ChatV2::pipeline] 🔁 Read-only tool ${call.name} hit transient failure, auto-retrying (${retries}/${TOOL_TRANSIENT_RETRY_BACKOFF_MS.length}) after ${backoff}ms: ${errorText}`);
+      log.info(`[ChatV2::pipeline] 🔁 Read-only tool ${call.name} hit transient failure, auto-retrying (${retries}/${effectiveMaxRetries}) after ${backoff}ms: ${errorText}`);
       const cancelled = await new Promise<boolean>(resolve => {
         const abort = () => { clearTimeout(timer); resolve(true); };
         const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(false); }, backoff);
