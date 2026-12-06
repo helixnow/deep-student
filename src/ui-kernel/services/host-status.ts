@@ -62,7 +62,7 @@ export interface HostDegradedPlugin {
 
 /** `UiManifestV2` 中内核关心的部分（`host/kernel/core.ts`）。 */
 export interface HostPluginInventory {
-  plugins: readonly { id: string }[];
+  plugins: readonly { id: string; version?: string; file?: string }[];
   degraded: readonly HostDegradedPlugin[];
   /** W06/W01：本次会话是安全模式（只装载官方插件）。缺省 = false。 */
   safeMode?: boolean;
@@ -85,10 +85,6 @@ export interface UiHostStatusHandle {
   subscribe(listener: () => void): () => void;
 }
 
-function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
-  return a.size === b.size && [...a].every((id) => b.has(id));
-}
-
 function sameMap(a: ReadonlyMap<string, string>, b: ReadonlyMap<string, string>): boolean {
   return a.size === b.size && [...a].every(([id, reason]) => b.get(id) === reason);
 }
@@ -101,8 +97,18 @@ function degradedMap(list: readonly HostDegradedPlugin[]): Map<string, string> {
   return map;
 }
 
+function installedMap(list: readonly { id: string; version?: string; file?: string }[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const item of list) {
+    if (item && typeof item.id === 'string' && item.id) {
+      map.set(item.id, `${item.version ?? ''}\0${item.file ?? ''}`);
+    }
+  }
+  return map;
+}
+
 export class UiHostStatusService {
-  private _installed: ReadonlySet<string> | undefined;
+  private _installed: ReadonlyMap<string, string> | undefined;
   private _degraded: ReadonlyMap<string, string> = new Map();
   private _safeMode = false;
   private readonly _listeners = new Set<() => void>();
@@ -157,13 +163,13 @@ export class UiHostStatusService {
     this._emit();
   }
 
-  /** v2 清单：已安装插件全集、降级项与安全模式一起替换。 */
+  /** v2 清单：已安装插件全集（含版本/入口指纹）、降级项与安全模式一起替换。 */
   update(inventory: HostPluginInventory): void {
-    const installed = new Set(inventory.plugins.map((p) => p.id));
+    const installed = installedMap(inventory.plugins);
     const degraded = degradedMap(inventory.degraded);
     const safeMode = inventory.safeMode === true;
     const changed = this._safeMode !== safeMode
-      || !this._installed || !sameSet(this._installed, installed) || !sameMap(this._degraded, degraded);
+      || !this._installed || !sameMap(this._installed, installed) || !sameMap(this._degraded, degraded);
     this._installed = installed;
     this._degraded = degraded;
     this._safeMode = safeMode;

@@ -587,36 +587,87 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
     importApkg: async (options) => {
       set({ importing: true, actionError: null });
       try {
-        const [{ fileManager, isVirtualUri, extractFileName }, { invoke }] = await Promise.all([
+        const [{ fileManager, isVirtualUri, extractFileName, usesAndroidSaf }, { invoke }, { isWebUiShell }] = await Promise.all([
           import('@/utils/fileManager'),
           import('@tauri-apps/api/core'),
+          import('@/utils/platform'),
         ]);
+        const webUiShell = isWebUiShell();
+        const androidSaf = typeof usesAndroidSaf === 'function' && usesAndroidSaf();
         let path: string | null = null;
+        let importPath: string | null = null;
+        let stagedPath: string | null = null;
+        let removeStaged: ((targetPath: string) => Promise<void>) | null = null;
         if (options?.file) {
           const pickedFile = options.file;
-          const lower = pickedFile.name.toLowerCase();
-          if (!lower.endsWith('.apkg') && hasRecognizableExtension(pickedFile.name)) {
+          // Control bytes are intentionally rejected in a filesystem name.
+          // eslint-disable-next-line no-control-regex
+          const sanitizedName = (pickedFile.name || '').replace(/[\\/:*?<>|\x00-\x1f]/g, '_').trim();
+          const hasApkgName = sanitizedName.toLowerCase().endsWith('.apkg');
+          if (!hasApkgName && hasRecognizableExtension(sanitizedName)) {
             const message = i18n.t('flashcards:library.import.notApkg');
             set({ actionError: message });
             return { status: 'failed' as const, error: message };
           }
-          const stageRes = await fetch(`/api/files/stage?name=${encodeURIComponent(pickedFile.name)}`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': pickedFile.type || 'application/octet-stream',
-              'X-File-Name': encodeURIComponent(pickedFile.name),
-            },
-            body: pickedFile,
-          });
-          if (!stageRes.ok) {
-            throw new Error(`Stage APKG upload failed (${stageRes.status})`);
+          if (webUiShell) {
+            const stageRes = await fetch(`/api/files/stage?name=${encodeURIComponent(pickedFile.name)}`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': pickedFile.type || 'application/octet-stream',
+                'X-File-Name': encodeURIComponent(pickedFile.name),
+              },
+              body: pickedFile,
+            });
+            if (!stageRes.ok) {
+              throw new Error(`Stage APKG upload failed (${stageRes.status})`);
+            }
+            const contentType = stageRes.headers?.get?.('content-type') ?? '';
+            if (contentType && !contentType.toLowerCase().includes('json')) {
+              throw new Error(`Stage APKG upload returned unexpected content type (${contentType})`);
+            }
+            const staged = (await stageRes.json()) as { path?: string };
+            path = staged.path ?? null;
+          } else {
+            // 原生桌面（Electron）与原生移动壳（Android Capacitor）没有 WebUI 的 `/api/files/stage` 接口：
+            // 当经由拖放或 DOM `<input type="file">` 拿到 File 对象时，直接经 plugin-fs 写入应用私有临时目录。
+            const buffer =
+              typeof pickedFile.arrayBuffer === 'function'
+                ? await pickedFile.arrayBuffer()
+                : await new Response(pickedFile).arrayBuffer();
+            const bytes = new Uint8Array(buffer);
+            if (
+              !hasApkgName &&
+              !(bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04)
+            ) {
+              const message = i18n.t('flashcards:library.import.notApkg');
+              set({ actionError: message });
+              return { status: 'failed' as const, error: message };
+            }
+            const [{ appDataDir, join }, { mkdir, remove, writeFile }] = await Promise.all([
+              import('@tauri-apps/api/path'),
+              import('@tauri-apps/plugin-fs'),
+            ]);
+            const stagedDir = await join(await appDataDir(), 'tmp_apkg_import');
+            await mkdir(stagedDir, { recursive: true });
+            stagedPath = await join(
+              stagedDir,
+              hasApkgName ? sanitizedName : `import_${Date.now()}.apkg`,
+            );
+            await writeFile(stagedPath, bytes);
+            removeStaged = remove;
+            path = stagedPath;
+            importPath = stagedPath;
           }
-          const staged = (await stageRes.json()) as { path?: string };
-          path = staged.path ?? null;
         } else {
           path = await fileManager.pickSingleFile({
             title: i18n.t('flashcards:library.import.pickTitle'),
-            filters: [{ name: 'Anki Deck', extensions: ['apkg'] }],
+            filters: [
+              {
+                name: 'Anki Deck',
+                // Android WebView 的 MimeTypeMap 不认识 .apkg，只传 .apkg 会导致部分系统文件管理器把文件置灰
+                extensions: androidSaf ? ['apkg', 'application/octet-stream', 'application/zip'] : ['apkg'],
+              },
+            ],
           });
         }
         if (!path) return { status: 'canceled' as const };
@@ -625,10 +676,10 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
         // import_apkg_to_library 只认真实路径：先经后端 copy_file（unified 层支持
         // 虚拟源、自动建父目录、SHA 回读校验）落盘到应用私有 tmp，再走同一条导入
         // 命令；桌面端真实路径保持原逻辑直传。
-        let importPath = path;
-        let stagedPath: string | null = null;
-        let removeStaged: ((path: string) => Promise<void>) | null = null;
-        if (isVirtualUri(path)) {
+        if (!importPath) {
+          importPath = path;
+        }
+        if (!stagedPath && isVirtualUri(path)) {
           // SAF document ID 解码后可能含 `:` 等文件名非法字符（如 `abc:deck.apkg`），
           // 统一净化为 `_` 再落盘
           // Control bytes are intentionally rejected in a filesystem name.

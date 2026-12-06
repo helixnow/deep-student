@@ -11,6 +11,7 @@ import { UploadSimple } from '@phosphor-icons/react';
 import { open as dialogOpen } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
 import { getErrorMessage } from '@/utils/errorUtils';
+import { usesAndroidSaf } from '@/utils/fileManager';
 import type { Command } from '../registry/types';
 
 /** 后端 import_apkg_to_library 返回结构（字段与 Rust ApkgImportResult serde 输出一致） */
@@ -42,7 +43,12 @@ export const ankiCommands: Command[] = [
       try {
         const selected = await dialogOpen({
           multiple: false,
-          filters: [{ name: 'Anki Deck', extensions: ['apkg'] }],
+          filters: [
+            {
+              name: 'Anki Deck',
+              extensions: usesAndroidSaf() ? ['apkg', 'application/octet-stream', 'application/zip'] : ['apkg'],
+            },
+          ],
           title: i18next.t('command_palette:commands.anki.import-apkg', 'Import Anki Deck (.apkg)'),
         });
         // 用户取消选择时静默返回
