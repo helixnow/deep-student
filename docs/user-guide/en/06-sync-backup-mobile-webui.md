@@ -17,9 +17,10 @@
    - **Large Assets (Media Files)** — full archive including PDFs, images, audio, and video files.
    - **Portable vs. full-slot restore**: Running local **Export Backup** **without a backup password** strips local secrets and produces a **portable archive** that **cannot full-slot-restore** onto a new device. To migrate an entire device, set a **backup password** at export time — it seals sensitive credentials (API keys, tokens, and secrets) so entering the same password on import enables full-slot restore. *(Note: this backup password seals sensitive credentials rather than encrypting general archive content such as notes or chats, so do not share local backup ZIPs through untrusted channels.)*
 2. **Restore with an automatic safety net**: Select any snapshot in your backup list (or import a ZIP archive) and confirm restore.
-3. **Undo a restore if needed**: Before overwriting your active data, DeepStudent **automatically creates a `[Pre-restore safety snapshot]`** (suffixed with `_pre_restore`) and **keeps it visible in your backup list** after the restore finishes and the app reloads. If you realize you restored the wrong date, just select that `[Pre-restore safety snapshot]` and roll right back.
+3. **Undo a restore if needed**: Before overwriting your active data, DeepStudent **automatically creates a `[Pre-restore safety snapshot]`** (suffixed with `_pre_restore`), validates complete domains, swaps `audit.db` atomically after cutover, and **keeps the safety snapshot visible in your backup list** after the restore finishes and the app reloads. If you realize you restored the wrong date, just select that `[Pre-restore safety snapshot]` and roll right back.
+4. **Export a redacted diagnostic bundle for troubleshooting**: Under **Settings → General → Diagnostics and feedback** (or press `⌘/Ctrl+K` and run **Export diagnostic bundle**), DeepStudent collects current and legacy logs plus a frontend diagnostics snapshot into a redacted ZIP — automatically stripping credentials and local paths and never including databases or user documents. *(Desktop saves the ZIP locally; self-hosted WebUI triggers a direct browser ZIP download; the **Android native app** supports exporting and invoking the system share sheet (**Share ZIP**); only **iOS** does not yet support share export.)*
 
-**What you get**: Truly reversible restores — you can recover from mistakes without ever losing your pre-restore state.
+**What you get**: Truly reversible restores and privacy-safe diagnostic exports — you can recover from mistakes or report issues without ever risking your study data or secrets.
 
 ---
 
@@ -56,8 +57,8 @@
 ### Protected Against Weak Wi-Fi & Mid-Sync Drops
 
 - While syncing, DeepStudent holds a temporary cloud sync lock and refreshes its heartbeat automatically.
-- **No blind writes on dropped connections**: If your Wi-Fi or cellular signal drops mid-sync and the heartbeat stops, DeepStudent halts remote writes safely instead of corrupting cloud data.
-- **Automatic lock recovery**: On your next sync, your device cleanly reclaims its own leftover lock (or if a lock is still active from another device or a recent abrupt close, DeepStudent explains the exact auto-clear time rather than letting two devices overwrite each other).
+- **No blind writes on dropped connections**: If your Wi-Fi or cellular signal drops mid-sync and the heartbeat stops (or the distributed sync lease is lost), DeepStudent halts remote transfers and writes promptly with conditional CAS / WebDAV `If-Match` protection instead of corrupting cloud data.
+- **Keep-Local isolation & automatic lock recovery**: Keep-Local conflict resolution isolates linked-note writes so sibling content is never overwritten. On your next sync, your device cleanly reclaims its own leftover lock (or if a lock is still active from another device or a recent abrupt close, DeepStudent explains the exact auto-clear time rather than letting two devices overwrite each other).
 
 ### Unlocking an `.encryption-marker` Password Mismatch
 
@@ -113,7 +114,7 @@ Whether you use the **Android native app** or open **Mobile WebUI** in your phon
 ![Mobile one-handed chat and study layout](../images/en/mobile-mobile-light.webp)
 
 - **Smart Dock Reveal Handle & Typing Clearance**: Whenever you tap into the chat composer to type, the bottom **Dock** automatically tucks out of the way so it never covers the Send button or overlaps your phone keyboard. Whenever you want to switch apps, tap or swipe up the compact bottom **`Dock`** handle pill — and tap **Collapse Dock** to tuck it back away.
-- **In-Flow Sidebar Bar & Compact Drawer**: Inside narrow windows, the sidebar bar sits cleanly in-flow rather than floating on top of page titles or action buttons, keeping every tap target unobstructed.
+- **In-Flow Sidebar Bar, 360px Zoom Polish & Stability**: Inside narrow windows, the sidebar bar sits cleanly in-flow rather than floating on top of page titles or action buttons; at 360px width and 130% zoom, composer pills, Files grid titles, batch toolbars, and drawer labels stay unclipped, and mobile state-loop hangs (React #185) are eliminated.
 - **On-the-go workflows**: Review daily FSRS flashcards, read notes with math formulas, ask Companion Q&A during lectures, and share links or files directly into DeepStudent from Android's system share sheet.
 
 ---
@@ -128,7 +129,7 @@ Whether you use the **Android native app** or open **Mobile WebUI** in your phon
    - **Desktop-width browser**: Runs the **full windowed Study Desktop** by default — the same Dock, multi-window tiling, and 4 stage presets as the Desktop app (you can still switch to classic single-pane layout in Settings if you prefer).
    - **Phone / narrow browser**: Automatically switches to the touch-friendly mobile shell with the compact **Dock** handle and in-flow sidebar.
 2. **Sign in & install as a PWA**: Sign in with your server token (persisted via a 30-day session cookie), then use your browser's **Install App** / **Add to Home Screen** option for a clean, distraction-free full-screen study window.
-3. **Full study loop & Cordis Host plugin ecosystem in the browser**: Self-hosted WebUI runs the full Node.js Cordis Host, so Chat with Memory v2, PDF reading and highlights, Markdown notes, Flashcards with **full `.apkg` embedded media parity**, Question Sets, **WebDAV + S3** cloud sync, **Plugin Manager**, **AI Plugin Workshop**, `.dspack` / `.dstuplugin` packages, **Safe Mode**, and **WeChat iLink** all work right in WebUI. *(Only Desktop OS integrations — such as local **AnkiConnect**, the built-in native browser, global hotkeys, and the desktop auto-updater — remain Desktop-only.)*
+3. **Full study loop, fast-fail boot preflight & browser diagnostics download**: Self-hosted WebUI runs the full Node.js Cordis Host with bridge-first entry loading and fail-fast browser-only startup preflight, so Chat with Memory v2, PDF reading and highlights, Markdown notes, Flashcards with **full `.apkg` embedded media parity**, Question Sets, **WebDAV + S3** cloud sync, **Export diagnostic bundle** (direct browser ZIP download), **Plugin Manager**, **AI Plugin Workshop**, `.dspack` / `.dstuplugin` packages, **Safe Mode**, and **WeChat iLink** all work right in WebUI. *(Only Desktop OS integrations — such as local **AnkiConnect**, the built-in native browser, global hotkeys, and the desktop auto-updater — remain Desktop-only.)*
 
 ---
 
@@ -138,4 +139,4 @@ Whether you use the **Android native app** or open **Mobile WebUI** in your phon
 - Revisit the 3-Minute Quickstarts → [01 · Quickstart & Three-Minute Workflows](./01-quickstart.md)
 - Need the full 21-chapter Chinese documentation? → [Chinese User Guide](../README.md)
 
-<!-- Baseline: DeepStudent v0.20.10 -->
+<!-- Baseline: DeepStudent v0.20.22 (2026-12-06) -->

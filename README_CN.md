@@ -96,7 +96,7 @@
 - **透明可控的长期记忆**：区分按全局、学科或模式生效的「固定交互规则」与自动归纳错题及批改薄弱点的「学习者画像」；支持历史版本一键回退，每条回答底部均标注所引用的记忆条目，可随时查看、编辑或移除。
 - **多模型与检索自由**：预置 15 家模型服务商（支持粘贴 API Key 自动识别并分配能力槽位、Codex OAuth 与 OpenCode Go 订阅、DeepSeek 官方全套 API、Ollama 等本地模型无密钥接入，以及同屏多模型并排对比）；支持从 **CC Switch**（含 `ccswitch://` 深链与 `.db`/`.sql` 备份）、**Magpie**、**OpenCode**、**Claude Code** 与 **Codex** 一键扫描本机配置或粘贴导入并增量同步（自动过滤本地代理占位地址，导入真实上游服务商）；内置 9 个联网搜索引擎与 6 种 OCR 引擎。
 - **本地编程 CLI 原生协同（桌面端）**：自动探测并在对话中直接调用本机 **Claude Code**、**Codex CLI**、**OpenCode**、**Pi Agent**、**Antigravity CLI**、**DeepSeek Harness** 及自定义 CLI 工具——可通过统一模型选择器或 `@handle` 直呼（支持 `/swarm`、`/handoff` 多代理协作），提供分 CLI 的模型与推理强度选择、内联工具审批、运行中实时引导、并发文件租约、隐藏快照一键回合回退与共享学习上下文。
-- **分层插件与技能生态**：内置 58 个按需加载技能并支持社区技能市场与 MCP 外部工具接入；支持导入零代码 `.dspack` 学习包（共享评分标准、提示词与工作流），或通过内置 **AI 插件工坊**以自然语言生成、自动编译校验并热加载 `.dstuplugin` 扩展。
+- **分层插件与技能生态**：内置 59 个按需加载技能并支持社区技能市场与 MCP 外部工具接入；支持导入零代码 `.dspack` 学习包（共享评分标准、提示词与工作流），或通过内置 **AI 插件工坊**以自然语言生成、自动编译校验并热加载 `.dstuplugin` 扩展。
 
 ---
 
@@ -181,9 +181,9 @@ DeepStudent
 ├── 运行形态       Electron 45 (macOS · Windows · Linux) · WebUI & PWA (web/) · Capacitor 8.6 (Android · iOS)
 ├── Host 内核      Cordis 4 插件树 (host/kernel · host/platform · host/plugins · desktop.json 45 / mobile.json 37)
 ├── UI 内核        20 个官方 UI 插件目录 (src/ui-plugins/official/) · 插槽与注册表 · UiErrorBudget
-├── IPC 契约       contracts/ipc/ 统一治理 (1,072 条命令 · 128 个事件 · 998 个类型定义)
+├── IPC 契约       contracts/ipc/ 统一治理 (1,089 条命令 · 128 个事件 · 1,015 个类型定义)
 ├── 数据与原生层   SQLite (better-sqlite3 / sqlite-wasm) · LanceDB · koffi FFI · f7-native-wasm (WASI-WASM)
-└── 扩展与集成     58 个内置技能 · MCP · 本地 CLI 协同 · 三层插件体系 (.dspack / .dstuplugin / Cordis) · 15 家模型商 · 9 搜索 · 6 OCR
+└── 扩展与集成     59 个内置技能 · MCP · 本地 CLI 协同 · 三层插件体系 (.dspack / .dstuplugin / Cordis) · 15 家模型商 · 9 搜索 · 6 OCR
 ```
 
 ### 技术栈
@@ -283,7 +283,7 @@ DeepStudent
 │   ├── ui-sdk/                  #   defineUiPlugin 与类型化前端服务
 │   ├── features/                #   各业务域界面模块 (chat, generative-ui, notes, mindmap, practice, flashcards, media, pdf 等)
 │   └── locales/                 #   国际化词条 (zh-CN / en-US)
-├── contracts/ipc/               # 1,072 条命令 · 128 个事件 · 998 个类型定义
+├── contracts/ipc/               # 1,089 条命令 · 128 个事件 · 1,015 个类型定义
 ├── resources/                   # 应用配置、SQL 迁移、插件工坊模板及 legal/ 第三方许可证声明
 └── .github/workflows/           # CI 门禁与多平台发布流水线
 ```
@@ -297,7 +297,7 @@ DeepStudent
 
 | 维度 | `0.11.x`（Tauri 2 / Rust） | `0.20.x`（Node / Electron / Cordis） |
 |---|---|---|
-| **运行时与内核** | Tauri 2 + 25 个 crate 的 Cargo workspace + 系统 WebView，编译期静态注册命令 | Electron 45 + `UtilityProcess` Host（`MessagePortMain`）+ Cordis 4 微内核（`desktop.json` 装配 45 个模块，`mobile.json` 装配 37 个模块）；`contracts/ipc/` 治理 1,072 条命令、128 个事件与 998 个类型定义；兼容桥使 `src/` React 前端平滑保留 |
+| **运行时与内核** | Tauri 2 + 25 个 crate 的 Cargo workspace + 系统 WebView，编译期静态注册命令 | Electron 45 + `UtilityProcess` Host（`MessagePortMain`）+ Cordis 4 微内核（`desktop.json` 装配 45 个模块，`mobile.json` 装配 37 个模块）；`contracts/ipc/` 治理 1,089 条命令、128 个事件与 1,015 个类型定义；兼容桥使 `src/` React 前端平滑保留 |
 | **插件体系与故障隔离** | 仅支持编译期内置插件，无运行时插件包与 AI 构建闭环 | 三层插件架构：零代码 `.dspack` 学习包、AI 插件工坊（14 个 Agent 工具、`esbuild` 编译与最多 3 轮自动修复、热安装与版本回滚）、完整 Cordis 插件；Manifest v2 细粒度网络权限与安全模式隔离恢复 |
 | **原生性能与无 Rust 构建** | 30+ 个原生 Rust crate 编入二进制，强依赖 Rust 工具链 | 原生绑定收敛于 `host/platform/` 与 `electron/`（`better-sqlite3`、`@lancedb/lancedb`、`@embedpdf/pdfium`、`@napi-rs/keyring`、`@node-rs/argon2`、`koffi` FFI），文档解析、音频解码、Starlark 与 FSRS 等通过预编译 `f7-native-wasm.wasm`（`wasm32-wasip1`）运行 |
 | **多端同构** | Tauri 桌面端 + Tauri 移动端 | 同一套 `src/` 与 `host/` 覆盖桌面端（Electron 45）、自托管 WebUI & PWA（HTTP/WebSocket 二进制帧 + HTTP 206 流式读取）与移动端（Capacitor 8.6 + Web Worker Host + SQLite WASM / OPFS，移动端内核零 Node 运行时依赖） |
