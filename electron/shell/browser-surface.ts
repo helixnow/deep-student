@@ -1431,7 +1431,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
         : this.createEmbeddedTab(options, false);
     this.tabs.set(tab.id, tab);
     this.activeTabId = tab.id;
-    if (tab.initialReady !== undefined) {
+    if (tab.initialReady !== undefined && options.url.trim().toLowerCase() !== 'about:blank') {
       await tab.initialReady;
     }
   }

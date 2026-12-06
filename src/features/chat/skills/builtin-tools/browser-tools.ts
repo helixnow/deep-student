@@ -84,7 +84,7 @@ export const browserToolsSkill: SkillDefinition = {
     },
     {
       name: 'builtin-browser_screenshot',
-      description: 'Capture screenshot artifact (optional annotations or [x0,y0,x1,y1] region).',
+      description: 'Capture screenshot artifact (optional annotations or [x0,y0,x1,y1] region). Unavailable backends return available=false + reasonCode (绝不伪造).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -226,7 +226,7 @@ export const browserToolsSkill: SkillDefinition = {
     },
     {
       name: 'builtin-browser_file_upload',
-      description: 'Attach authorized runtime root files to file input ref.',
+      description: 'Attach authorized runtime root files to file input ref (不会自动提交表单).',
       inputSchema: {
         type: 'object',
         properties: {

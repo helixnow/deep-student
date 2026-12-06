@@ -336,7 +336,7 @@ function toLiveActivityItem(node: TimelineNodeData): LiveActivityItem & { node: 
     kind: isInteractiveTool ? (normalizedTool || 'ask_user') : node.type === 'thinking' ? 'thinking' : 'tool',
     toolName: node.toolName,
     status: node.toolStatus ?? node.block.status,
-    requiresUserAction: Boolean(rawBlock.requiresUserAction || waitingUserHandoff),
+    requiresUserAction: waitingUserHandoff ? true : rawBlock.requiresUserAction,
     startedAtMs: node.block.startedAt,
     endedAtMs: node.block.endedAt,
     input: node.toolInput,
