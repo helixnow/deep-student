@@ -100,14 +100,30 @@ export function resolvedAddressesVerdict(addresses: readonly string[]): string |
   return null;
 }
 
-/** 精确内网（`local`）授权域名的 DNS 判定：允许 RFC1918/ULA 等内网或公网，但仍硬拒未指定地址与回环重绑定。 */
+function isLinkLocalOrMulticastIp(address: NonNullable<ReturnType<typeof parseAddress>>): boolean {
+  if (address.version === 4) {
+    const [a, b] = address.octets;
+    return (a === 169 && b === 254) || (a >= 224 && a <= 239);
+  }
+  const [s0, s1, s2, s3, s4, s5, s6, s7] = address.segments;
+  if ((s0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((s0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0xffff) {
+    const a = (s6 >> 8) & 0xff;
+    const b = s6 & 0xff;
+    return (a === 169 && b === 254) || (a >= 224 && a <= 239);
+  }
+  return false;
+}
+
+/** 精确内网（`local`）授权域名的 DNS 判定：允许 RFC1918/ULA 等内网或公网，但硬拒未指定、回环、Link-Local（含云元数据）及组播地址（A2-C3）。 */
 export function resolvedAddressesVerdictForLocalGrant(addresses: readonly string[]): string | null {
   if (addresses.length === 0) return 'DNS resolution returned no addresses';
   for (const raw of addresses) {
     const address = parseAddress(raw);
     if (address === null) return `DNS resolution failed: unexpected address ${JSON.stringify(raw)}`;
-    if (isUnspecifiedIp(address) || isLoopbackIp(address)) {
-      return `DNS resolved to forbidden unspecified/loopback address ${raw} for local grant`;
+    if (isUnspecifiedIp(address) || isLoopbackIp(address) || isLinkLocalOrMulticastIp(address)) {
+      return `DNS resolved to forbidden unspecified/loopback/link-local/multicast address ${raw} for local grant`;
     }
   }
   return null;
@@ -118,7 +134,8 @@ function isDirectProxyString(proxy: string): boolean {
 }
 
 export class AgentNavigationGuard {
-  private state: AgentNavigationPolicyState = { agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false };
+  /** 冷启动默认锁定态（fail-closed），待 Host/插件显式下发策略后再放开用户浏览（SEC-05）。 */
+  private state: AgentNavigationPolicyState = { agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false };
   private readonly timeoutMs: number;
   private readonly dnsCacheTtlMs: number;
   private readonly now: () => number;
@@ -129,6 +146,8 @@ export class AgentNavigationGuard {
   private readonly contents = new WeakSet<WebContents>();
   private readonly dnsCache = new Map<string, DnsCacheEntry>();
   private readonly localGrants = new Map<string, LocalAccessGrant>();
+  /** 按 webContents.id 维护前一次已提交文档的权威 Origin，防 initiator 剥离/'null' 绕过跨地址空间校验（A2-C3）。 */
+  private readonly committedOriginByContentsId = new Map<number, string>();
   /** 按 hostname 隔离的超时未决计数，避免单慢域名 2s 超时阻塞全局解析（RT-B1）。 */
   private readonly stuckByHost = new Map<string, number>();
 
@@ -306,7 +325,7 @@ export class AgentNavigationGuard {
   async check(url: string, options: AgentRequestCheckOptions = {}): Promise<string | null> {
     if (!this.state.agentPrivateNetworkGuard) return null;
     const matchedGrant = this.findGrant(url);
-    if (options.isRedirect && options.initiator) {
+    if ((options.isRedirect || matchedGrant !== null) && options.initiator) {
       const crossSpace = checkCrossAddressSpaceAccess({
         targetUrl: url,
         targetAddressSpace: matchedGrant?.scope,
@@ -426,7 +445,12 @@ export class AgentNavigationGuard {
 
       void proxyCheck.then((isDirect) => {
         const bypassCache = !isDirect || isNonIdempotentMethod(details.method);
-        const initiator = (details as typeof details & { initiator?: string }).initiator ?? null;
+        const rawInitiator = (details as typeof details & { initiator?: string }).initiator ?? null;
+        const contentsId = (details as typeof details & { webContentsId?: number }).webContentsId ?? details.webContents?.id;
+        const initiator = (rawInitiator === null || rawInitiator === '' || rawInitiator === 'null')
+          && typeof contentsId === 'number'
+          ? (this.committedOriginByContentsId.get(contentsId) ?? rawInitiator)
+          : rawInitiator;
         const checkOptions: AgentRequestCheckOptions = {
           method: details.method,
           bypassCache,
@@ -474,6 +498,31 @@ export class AgentNavigationGuard {
   attachContents(contents: WebContents): void {
     if (this.contents.has(contents)) return;
     this.contents.add(contents);
+    const recordCommittedOrigin = (rawUrl: string): void => {
+      if (typeof contents.id !== 'number') return;
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          this.committedOriginByContentsId.set(contents.id, parsed.origin);
+        } else {
+          this.committedOriginByContentsId.delete(contents.id);
+        }
+      } catch {
+        this.committedOriginByContentsId.delete(contents.id);
+      }
+    };
+    if (typeof contents.getURL === 'function') {
+      const initialUrl = contents.getURL();
+      if (initialUrl) recordCommittedOrigin(initialUrl);
+    }
+    contents.on('did-navigate', (_event, url) => {
+      recordCommittedOrigin(url || (typeof contents.getURL === 'function' ? contents.getURL() : ''));
+    });
+    contents.on('destroyed', () => {
+      if (typeof contents.id === 'number') {
+        this.committedOriginByContentsId.delete(contents.id);
+      }
+    });
     contents.on('will-navigate', (event: Event<WebContentsWillNavigateEventParams>) => {
       if (!event.isMainFrame || event.isSameDocument) return;
       const verdict = this.precheck(event.url);

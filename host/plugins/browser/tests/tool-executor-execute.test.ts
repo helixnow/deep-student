@@ -1256,4 +1256,69 @@ describe('Tab-scoped co-vision and persistent USER_TAKEOVER gating', () => {
     expect(imported.success, String(imported.error)).toBe(true);
     expect((imported.output as Record<string, unknown>).vfs_path).toBe('/downloads/paper.pdf');
   });
+
+  it('uses single-point verifyRefSemantics + hasNewModalDialog, fails closed on baseline error, highlights refs, and enforces delegatedShareGrant read-only', async () => {
+    const { executor, surface, service, events } = harness();
+    const ctx = context(events);
+    const opened = await executor.execute(call('browser_open', { url: 'https://1.1.1.1/app' }), ctx);
+    const browserSessionId = (opened.output as Record<string, unknown>).session_id as string;
+
+    // 1) Highlight before/after click
+    const highlighted: string[] = [];
+    let hiddenCount = 0;
+    Object.assign(surface, {
+      highlightRef: async (ref: string) => { highlighted.push(ref); return { ok: true }; },
+      hideHighlight: async () => { hiddenCount += 1; },
+      verifyRefSemantics: async () => ({ ok: true }),
+      hasNewModalDialog: async (prev: number) => ({ hasNew: false, currentCount: prev }),
+    });
+    await executor.execute(call('browser_click', { ref: 'e3', element: 'Tab', include_snapshot: false }), ctx);
+    expect(highlighted).toEqual(['e3']);
+    expect(hiddenCount).toBe(1);
+
+    // 2) Batch with point verify + DOM modal probe avoids mid-batch full snapshots (only 1 baseline + 0 mid-batch)
+    let snapCount = 0;
+    surface.snapshot = async () => {
+      snapCount += 1;
+      return { tree: '- textbox "Search" [ref=e1]\n- button "Filter" [ref=e2]', epoch: 10 };
+    };
+    const fastBatch = await executor.execute(call('builtin-browser_batch', {
+      actions: [
+        { action: 'type', ref: 'e1', text: 'calculus' },
+        { action: 'click', ref: 'e2', element: 'Filter' },
+      ],
+      return_observation: 'none',
+    }), ctx);
+    expect(fastBatch.success, String(fastBatch.error)).toBe(true);
+    expect(snapCount).toBe(1);
+
+    // 3) Fail-Closed when baseline snapshot throws
+    surface.snapshot = async () => { throw new Error('cdp_disconnected'); };
+    const failedBase = await executor.execute(call('builtin-browser_batch', {
+      actions: [{ action: 'click', ref: 'e2', element: 'Filter' }],
+      return_observation: 'none',
+    }), ctx);
+    expect(failedBase.success).toBe(true);
+    expect((failedBase.output as Record<string, unknown>).halted).toBe(true);
+    expect((failedBase.output as Record<string, unknown>).halt_code).toBe('BASELINE_SNAPSHOT_FAILED');
+
+    // 4) delegatedShareGrant: child session can read, cannot mutate
+    surface.snapshot = async () => ({ tree: '- heading "Course"', epoch: 11 });
+    const childCtx = {
+      ...ctx,
+      ids: { ...ctx.ids, sessionId: 'child-worker-1' },
+      delegatedShareGrant: {
+        grantId: 'grant-1',
+        parentSessionId: 'session-1',
+        browserSessionId,
+        mode: 'read_only',
+      },
+    } as unknown as ExecutionContext;
+    const childRead = await executor.execute(call('browser_snapshot'), childCtx);
+    expect(childRead.success, String(childRead.error)).toBe(true);
+    const childWrite = await executor.execute(call('browser_click', { ref: 'e2', element: 'Filter' }), childCtx);
+    expect(childWrite.success).toBe(false);
+    expect(String(childWrite.error)).toContain('BROWSER_UNAUTHORIZED');
+    expect(service.getActiveState()?.id).toBe(browserSessionId);
+  });
 });

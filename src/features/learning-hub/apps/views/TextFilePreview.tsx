@@ -28,9 +28,10 @@ import remarkMath from 'remark-math';
 import katex from 'katex';
 // 对齐聊天 MarkdownRenderer：注册 mhchem 扩展，使 \ce{}/\pu{} 化学式可渲染
 import 'katex/contrib/mhchem';
-import { ArrowsDownUp, CaretDown, CaretUp, Check, Copy, FileText, NotePencil } from '@phosphor-icons/react';
+import { ArrowsDownUp, CaretDown, CaretUp, Check, Copy, FileText, Globe, NotePencil, Quotes } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
+import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
 import {
   PreviewPortal,
   usePreviewShellTrailingHost,
@@ -599,6 +600,10 @@ export interface TextFilePreviewProps {
   className?: string;
   /** Markdown 资料：提供时在信息栏显示「转为笔记」（用笔记应用编辑） */
   onConvertToNote?: () => void;
+  /** 网页入库原地址（只读 extra.sourceUrl） */
+  sourceUrl?: string;
+  /** 学术论文 BibTeX 引文（只读 extra.bibtex） */
+  bibtex?: string;
 }
 
 interface ParsedCsv {
@@ -949,8 +954,111 @@ function useProgressiveReveal(contentKey: string, isLarge: boolean): boolean {
 // 主组件
 // ============================================================================
 
-const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({ content, fileName, className, onConvertToNote }) => {
+function normalizeHttpSourceUrl(raw?: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
+  content,
+  fileName,
+  className,
+  onConvertToNote,
+  sourceUrl,
+  bibtex,
+}) => {
   const { t } = useTranslation(['learningHub']);
+  const safeSourceUrl = useMemo(() => normalizeHttpSourceUrl(sourceUrl), [sourceUrl]);
+  const normalizedBibtex = useMemo(
+    () => (typeof bibtex === 'string' && bibtex.trim().length > 0 ? bibtex.trim() : null),
+    [bibtex],
+  );
+  const [bibtexCopied, setBibtexCopied] = useState(false);
+  const bibtexTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    setBibtexCopied(false);
+    return () => {
+      if (bibtexTimerRef.current) {
+        clearTimeout(bibtexTimerRef.current);
+        bibtexTimerRef.current = null;
+      }
+    };
+  }, [normalizedBibtex]);
+
+  const handleOpenSourceUrl = useCallback(() => {
+    if (!safeSourceUrl) return;
+    if (isWorkbenchHostEnabled()) {
+      launchWorkbenchApp({
+        typeId: 'browser',
+        payload: { url: safeSourceUrl, showContent: true, fromAgent: false },
+        reason: 'api',
+      });
+      return;
+    }
+    void openUrl(safeSourceUrl);
+  }, [safeSourceUrl]);
+
+  const handleCopyBibtex = useCallback(async () => {
+    if (!normalizedBibtex) return;
+    try {
+      await copyTextToClipboard(normalizedBibtex);
+      setBibtexCopied(true);
+      showGlobalNotification('success', t('learningHub:filePreview.bibtexCopied'));
+      if (bibtexTimerRef.current) clearTimeout(bibtexTimerRef.current);
+      bibtexTimerRef.current = setTimeout(() => setBibtexCopied(false), 1800);
+    } catch (error: unknown) {
+      showGlobalNotification('error', getErrorMessage(error));
+    }
+  }, [normalizedBibtex, t]);
+
+  const webpageMetaActions = (safeSourceUrl || normalizedBibtex) ? (
+    <>
+      {safeSourceUrl && (
+        <DsButton
+          variant="ghost"
+          size="sm"
+          data-testid="tfp-open-source-url"
+          onClick={handleOpenSourceUrl}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-[var(--interactive-hover)] hover:text-foreground"
+          title={safeSourceUrl}
+        >
+          <Globe size={12} aria-hidden="true" />
+          <span>{t('learningHub:filePreview.openOriginalWebpage')}</span>
+        </DsButton>
+      )}
+      {normalizedBibtex && (
+        <DsButton
+          variant="ghost"
+          size="sm"
+          data-testid="tfp-copy-bibtex"
+          onClick={() => void handleCopyBibtex()}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-[var(--interactive-hover)] hover:text-foreground"
+          title={t('learningHub:filePreview.copyBibtexHint')}
+        >
+          {bibtexCopied ? (
+            <Check size={12} className="text-success" aria-hidden="true" />
+          ) : (
+            <Quotes size={12} aria-hidden="true" />
+          )}
+          <span>
+            {bibtexCopied
+              ? t('learningHub:filePreview.bibtexCopiedShort')
+              : t('learningHub:filePreview.copyBibtex')}
+          </span>
+        </DsButton>
+      )}
+    </>
+  ) : null;
   const ext = getExtension(fileName);
   const isTabular = ext === 'csv' || ext === 'tsv';
   const isMarkdown = ext === 'md' || ext === 'markdown';
@@ -1133,6 +1241,7 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({ content, fil
         data-md-hidden-ranges={mdSyntaxVisibility?.hiddenRanges.length ?? 0}
       >
         <FileMetaBar ext={ext} items={textMetaItems} copyText={effectiveMarkdownText}>
+          {webpageMetaActions}
           {hasAgentCoEditBatch && (
             <DsButton
               variant="ghost"
@@ -1267,7 +1376,9 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({ content, fil
   return (
     <div className={cn('min-h-full', className)}>
       <div className="sticky left-0">
-        <FileMetaBar ext={ext} items={textMetaItems} copyText={content} />
+        <FileMetaBar ext={ext} items={textMetaItems} copyText={content}>
+          {webpageMetaActions}
+        </FileMetaBar>
         {truncationNotice && <div className="px-4">{truncationNotice}</div>}
       </div>
       <pre className="m-0 whitespace-pre-wrap break-words px-4 pb-4 pt-1 font-mono text-sm leading-6 text-foreground">

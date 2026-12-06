@@ -2098,6 +2098,8 @@
     "skillTrustApprove": "Approve & Trust",
     "skillTrustReject": "Reject",
     "awaitingApproval": "Awaiting approval",
+    "confidentialityWarning": "High-confidentiality egress warning: this chat has read local private material ({{source}}). Verify the external destination carefully.",
+    "batchStepsHeader": "The following {{count}} sequential step(s) will run:",
     "allowSession": "Allow for Session",
     "allowScope": "Allow Scope",
     "reject": "Reject Once",

@@ -14,6 +14,8 @@ import {
   type BrowserExtractOptions,
   type BrowserHoverOptions,
   type BrowserNetworkEntry,
+  type BrowserPageStabilityOptions,
+  type BrowserPageStabilityResult,
   type BrowserPressKeyOptions,
   type BrowserRemoteInputOptions,
   type BrowserScreenshotOptions,
@@ -29,6 +31,10 @@ export const DEFAULT_MAX_SNAPSHOT_CHARS = 40_000;
 export const DEFAULT_EXTRACT_MAX_CHARS = 24_000;
 export const DEFAULT_WAIT_TIMEOUT_MS = 10_000;
 export const MAX_WAIT_TIMEOUT_MS = 30_000;
+export const DEFAULT_CDP_COMMAND_TIMEOUT_MS = 15_000;
+export const MAX_PENDING_REQUESTS = 500;
+export const PENDING_REQUEST_TTL_MS = 30_000;
+export const MAX_JS_DIALOG_TEXT_CHARS = 300;
 export const DEFAULT_SCREENSHOT_MAX_WIDTH = 1280;
 export const DEFAULT_SCREENSHOT_QUALITY = 80;
 
@@ -131,7 +137,7 @@ const PASSWORD_AUTOCOMPLETE_TOKENS: ReadonlySet<string> = new Set([
 ]);
 
 const PASSWORD_OR_OTP_FIELD_RE =
-  /(?:^|[^a-z0-9])(otp|one[-_ ]?time|2fa|mfa|totp|passcode|pin[-_ ]?code|verification[-_ ]?code|security[-_ ]?code|password)(?:$|[^a-z0-9])/i;
+  /(?:(?:^|[^a-z0-9])(otp|one[-_ ]?time|2fa|mfa|totp|passcode|pin[-_ ]?code|verification[-_ ]?code|security[-_ ]?code|password)(?:$|[^a-z0-9])|(密码|验证码|口令|动态码))/i;
 
 export interface CdpBase64FilePayload {
   name: string;
@@ -186,6 +192,7 @@ export interface BrowserCdpSessionOptions {
   log?: (message: string) => void;
   resizeImage?: CdpImageResizer;
   logCapacity?: number;
+  commandTimeoutMs?: number;
   onDialog?: (dialog: CdpJavaScriptDialogInfo) => void;
 }
 
@@ -440,10 +447,15 @@ export function isPasswordOrOtpAttributes(
   }
   const normalizedTag = (tagName ?? '').trim().toUpperCase();
   const roleAttr = (attrs.get('role') ?? '').trim().toLowerCase();
+  const contentEditableAttr = attrs.get('contenteditable');
+  const isContentEditable =
+    contentEditableAttr !== undefined &&
+    contentEditableAttr.trim().toLowerCase() !== 'false';
   const isTextField =
     normalizedTag === 'INPUT' ||
     normalizedTag === 'TEXTAREA' ||
-    roleAttr === 'textbox';
+    roleAttr === 'textbox' ||
+    isContentEditable;
   if (isTextField) {
     const hintText = [
       attrs.get('name') ?? '',
@@ -1339,14 +1351,14 @@ export function buildExtractContentScript(
     }
     var metadata = {
       title: clampMeta(title),
-      authors: clampMeta(authorsList.join(', ')),
+      authors: authorsList.slice(0, 12),
       doi: clampMeta(doi),
       year: clampMeta(year),
       venue: clampMeta(venue),
     };
     var mdLines = [];
     if (metadata.title) mdLines.push('title: ' + metadata.title);
-    if (metadata.authors) mdLines.push('authors: ' + metadata.authors);
+    if (metadata.authors.length > 0) mdLines.push('authors: ' + metadata.authors.join(', '));
     if (metadata.doi) mdLines.push('doi: ' + metadata.doi);
     if (metadata.year) mdLines.push('year: ' + metadata.year);
     if (metadata.venue) mdLines.push('venue: ' + metadata.venue);
@@ -1595,10 +1607,14 @@ export class BrowserCdpSession {
   private readonly log: (message: string) => void;
   private readonly resizeImage: CdpImageResizer | null;
   private readonly onDialog: ((dialog: CdpJavaScriptDialogInfo) => void) | null;
+  private readonly commandTimeoutMs: number;
   private readonly consoleRing: RingBuffer<BrowserConsoleEntry>;
   private readonly networkRing: RingBuffer<BrowserNetworkEntry>;
   private readonly childSessions = new Map<string, { targetId: string; frameId?: string }>();
-  private readonly pendingRequests = new Map<string, { url: string; method: string; resourceType: string; timestamp: number }>();
+  private readonly pendingRequests = new Map<
+    string,
+    { url: string; method: string; resourceType: string; startedAt: number; sessionId?: string }
+  >();
   private readonly overlayEnabledSessions = new Set<string>();
   private refs = new Map<string, CdpRefEntry>();
   private epoch = 0;
@@ -1621,6 +1637,10 @@ export class BrowserCdpSession {
     this.log = options.log ?? (() => undefined);
     this.resizeImage = options.resizeImage ?? null;
     this.onDialog = options.onDialog ?? null;
+    this.commandTimeoutMs = Math.max(
+      100,
+      Math.min(60_000, Math.trunc(options.commandTimeoutMs ?? DEFAULT_CDP_COMMAND_TIMEOUT_MS)),
+    );
     const capacity = options.logCapacity ?? DEFAULT_LOG_RING_CAPACITY;
     this.consoleRing = new RingBuffer<BrowserConsoleEntry>(capacity);
     this.networkRing = new RingBuffer<BrowserNetworkEntry>(capacity);
@@ -1764,6 +1784,20 @@ export class BrowserCdpSession {
     }
   }
 
+  private prunePendingRequests(now = Date.now()): void {
+    const cutoff = now - PENDING_REQUEST_TTL_MS;
+    for (const [id, req] of this.pendingRequests.entries()) {
+      if (req.startedAt < cutoff) {
+        this.pendingRequests.delete(id);
+      }
+    }
+    while (this.pendingRequests.size > MAX_PENDING_REQUESTS) {
+      const oldestKey = this.pendingRequests.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.pendingRequests.delete(oldestKey);
+    }
+  }
+
   private async send<T = Record<string, unknown>>(
     method: string,
     params?: Record<string, unknown>,
@@ -1772,23 +1806,48 @@ export class BrowserCdpSession {
     assertAllowedCdpMethod(method);
     await this.ensureAttached();
     const dbg = this.webContents.debugger;
-    const result = sessionId !== undefined
-      ? await dbg.sendCommand(method, params, sessionId)
-      : await dbg.sendCommand(method, params);
-    return result as T;
+    const cmdPromise = sessionId !== undefined
+      ? dbg.sendCommand(method, params, sessionId)
+      : dbg.sendCommand(method, params);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(
+          new BrowserBridgeError({
+            code: 'CDP_TIMEOUT',
+            message: `CDP command ${method} timed out after ${this.commandTimeoutMs}ms`,
+            details: { method, timeoutMs: this.commandTimeoutMs },
+          }),
+        );
+      }, this.commandTimeoutMs);
+    });
+    try {
+      const result = await Promise.race([cmdPromise, timeoutPromise]);
+      return result as T;
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   private handleProtocolEvent(method: string, params: Record<string, unknown>, sessionId?: string): void {
+    const normalizedSessionId = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined;
     if (method === 'Page.javascriptDialogOpening') {
       const rawType = typeof params.type === 'string' ? params.type : 'alert';
       const type: CdpJavaScriptDialogType =
         rawType === 'confirm' || rawType === 'prompt' || rawType === 'beforeunload' ? rawType : 'alert';
-      const normalizedSessionId = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined;
+      const clampedMessage = typeof params.message === 'string'
+        ? params.message.slice(0, MAX_JS_DIALOG_TEXT_CHARS)
+        : '';
+      const clampedDefaultPrompt = typeof params.defaultPrompt === 'string'
+        ? params.defaultPrompt.slice(0, MAX_JS_DIALOG_TEXT_CHARS)
+        : undefined;
       const info: CdpJavaScriptDialogInfo = {
         type,
-        message: typeof params.message === 'string' ? params.message : '',
+        message: clampedMessage,
         url: typeof params.url === 'string' ? params.url : this.webContents.getURL(),
-        ...(typeof params.defaultPrompt === 'string' ? { defaultPrompt: params.defaultPrompt } : {}),
+        ...(clampedDefaultPrompt !== undefined ? { defaultPrompt: clampedDefaultPrompt } : {}),
         ...(typeof params.hasBrowserHandler === 'boolean' ? { hasBrowserHandler: params.hasBrowserHandler } : {}),
         openedAt: Date.now(),
         autoHandled: false,
@@ -1821,7 +1880,7 @@ export class BrowserCdpSession {
           this.pendingDialog.accepted = params.result;
         }
         if (typeof params.userInput === 'string') {
-          this.pendingDialog.promptText = params.userInput;
+          this.pendingDialog.promptText = params.userInput.slice(0, MAX_JS_DIALOG_TEXT_CHARS);
         }
         this.lastDialog = { ...this.pendingDialog };
         this.pendingDialog = null;
@@ -1841,8 +1900,15 @@ export class BrowserCdpSession {
     }
     if (method === 'Target.detachedFromTarget') {
       const targetSessionId = typeof params.sessionId === 'string' ? params.sessionId : null;
-      if (targetSessionId !== null) this.childSessions.delete(targetSessionId);
-      this.pendingRequests.clear();
+      if (targetSessionId !== null) {
+        this.childSessions.delete(targetSessionId);
+        // Only remove in-flight requests belonging to the detached child target; preserve main-frame requests.
+        for (const [reqId, req] of this.pendingRequests.entries()) {
+          if (req.sessionId === targetSessionId) {
+            this.pendingRequests.delete(reqId);
+          }
+        }
+      }
       this.lastNetworkActivityAt = Date.now();
       return;
     }
@@ -1876,13 +1942,16 @@ export class BrowserCdpSession {
       const requestId = typeof params.requestId === 'string' ? params.requestId : null;
       const request = (params.request ?? {}) as Record<string, unknown>;
       if (requestId !== null) {
-        this.lastNetworkActivityAt = Date.now();
+        const now = Date.now();
+        this.lastNetworkActivityAt = now;
         this.pendingRequests.set(requestId, {
           url: typeof request.url === 'string' ? request.url : '',
           method: typeof request.method === 'string' ? request.method : 'GET',
           resourceType: typeof params.type === 'string' ? params.type : 'Other',
-          timestamp: Date.now(),
+          startedAt: now,
+          ...(normalizedSessionId !== undefined ? { sessionId: normalizedSessionId } : {}),
         });
+        this.prunePendingRequests(now);
       }
       return;
     }
@@ -1976,6 +2045,50 @@ export class BrowserCdpSession {
     return { w: 0, h: 0, dpr: 1 };
   }
 
+  private async resolveFrameViewportOffset(
+    frameId: string | undefined,
+  ): Promise<{ offsetX: number; offsetY: number }> {
+    if (typeof frameId !== 'string' || frameId === '') {
+      return { offsetX: 0, offsetY: 0 };
+    }
+    try {
+      const owner = await this.send<{ backendNodeId?: number; nodeId?: number }>('DOM.getFrameOwner', { frameId });
+      const backendNodeId = owner?.backendNodeId;
+      const nodeId = owner?.nodeId;
+      if (typeof backendNodeId !== 'number' && typeof nodeId !== 'number') {
+        return { offsetX: 0, offsetY: 0 };
+      }
+      const boxModel = await this.send<{
+        model?: { content?: number[]; border?: number[]; padding?: number[] };
+      }>(
+        'DOM.getBoxModel',
+        typeof backendNodeId === 'number' && backendNodeId > 0 ? { backendNodeId } : { nodeId },
+      );
+      const quad = boxModel?.model?.content ?? boxModel?.model?.border ?? boxModel?.model?.padding;
+      if (Array.isArray(quad) && quad.length >= 8) {
+        const xs = [quad[0]!, quad[2]!, quad[4]!, quad[6]!];
+        const ys = [quad[1]!, quad[3]!, quad[5]!, quad[7]!];
+        if (xs.every(Number.isFinite) && ys.every(Number.isFinite)) {
+          return {
+            offsetX: Math.round(Math.min(...xs)),
+            offsetY: Math.round(Math.min(...ys)),
+          };
+        }
+      }
+    } catch (error) {
+      this.log(`[browser.cdp] OOPIF frame offset fallback (${frameId}): ${messageOf(error)}`);
+    }
+    return { offsetX: 0, offsetY: 0 };
+  }
+
+  private pendingDialogAttachment(): Record<string, unknown> {
+    if (this.pendingDialog === null) return {};
+    return {
+      dialogOpened: true,
+      jsDialog: { ...this.pendingDialog },
+    };
+  }
+
   private async resolveSelectorBackendIds(selector: string): Promise<Set<number>> {
     const doc = await this.send<{ root?: { nodeId?: number } }>('DOM.getDocument', { depth: 1, pierce: true });
     const rootNodeId = doc?.root?.nodeId;
@@ -2021,10 +2134,13 @@ export class BrowserCdpSession {
       try {
         const childAx = await this.send<{ nodes?: CdpAXNode[] }>('Accessibility.getFullAXTree', {}, childSessionId);
         if (Array.isArray(childAx?.nodes) && childAx.nodes.length > 0) {
+          const { offsetX, offsetY } = await this.resolveFrameViewportOffset(info.frameId);
           axFrames.push({
             nodes: childAx.nodes,
             frameId: info.frameId,
             sessionId: childSessionId,
+            offsetX,
+            offsetY,
           });
         }
       } catch (error) {
@@ -2172,7 +2288,12 @@ export class BrowserCdpSession {
       }
     } catch (error) {
       if (error instanceof BrowserBridgeError) throw error;
-      this.log(`[browser.cdp] DOM.getNodeForLocation check skipped: ${messageOf(error)}`);
+      this.log(`[browser.cdp] DOM.getNodeForLocation check failed (fail-closed): ${messageOf(error)}`);
+      throw new BrowserBridgeError({
+        code: 'BLOCKED',
+        message: 'coordinate password/OTP verification failed (fail-closed)',
+        details: { reason: 'password_check_failed', takeoverRequired: true, point: { x: roundedX, y: roundedY } },
+      });
     }
 
     try {
@@ -2225,7 +2346,12 @@ export class BrowserCdpSession {
       }
     } catch (error) {
       if (error instanceof BrowserBridgeError) throw error;
-      this.log(`[browser.cdp] coordinate hit-test check skipped: ${messageOf(error)}`);
+      this.log(`[browser.cdp] coordinate hit-test check failed (fail-closed): ${messageOf(error)}`);
+      throw new BrowserBridgeError({
+        code: 'BLOCKED',
+        message: 'coordinate password/OTP verification failed (fail-closed)',
+        details: { reason: 'password_check_failed', takeoverRequired: true, point: { x: roundedX, y: roundedY } },
+      });
     }
   }
 
@@ -2275,7 +2401,12 @@ export class BrowserCdpSession {
         }
       } catch (error) {
         if (error instanceof BrowserBridgeError) throw error;
-        this.log(`[browser.cdp] activeElement password/OTP check skipped: ${messageOf(error)}`);
+        this.log(`[browser.cdp] activeElement password/OTP check failed (fail-closed): ${messageOf(error)}`);
+        throw new BrowserBridgeError({
+          code: 'BLOCKED',
+          message: 'focused element password/OTP verification failed (fail-closed)',
+          details: { reason: 'password_check_failed', takeoverRequired: true, key },
+        });
       }
     }
   }
@@ -2335,6 +2466,7 @@ export class BrowserCdpSession {
       button,
       doubleClick,
       engine: 'ax-cdp',
+      ...this.pendingDialogAttachment(),
     };
   }
 
@@ -2505,6 +2637,7 @@ export class BrowserCdpSession {
       cleared: clear,
       submitted: submit,
       engine: 'ax-cdp',
+      ...this.pendingDialogAttachment(),
     };
   }
 
@@ -2535,6 +2668,7 @@ export class BrowserCdpSession {
       code: spec.code,
       modifiers: spec.modifiers,
       engine: 'ax-cdp',
+      ...this.pendingDialogAttachment(),
     };
   }
 
@@ -2615,6 +2749,7 @@ export class BrowserCdpSession {
       selectedValues: payload.selectedValues ?? [],
       selectedLabels: payload.selectedLabels ?? [],
       engine: 'ax-cdp',
+      ...this.pendingDialogAttachment(),
     };
   }
 
@@ -2908,6 +3043,188 @@ export class BrowserCdpSession {
     });
   }
 
+  async waitForStability(
+    options: BrowserPageStabilityOptions = {},
+  ): Promise<BrowserPageStabilityResult> {
+    await this.ensureAttached();
+    const timeoutMs = Math.max(100, Math.min(MAX_WAIT_TIMEOUT_MS, Math.trunc(options.timeoutMs ?? 5_000)));
+    const domSettleMs = Math.max(20, Math.min(2_000, Math.trunc(options.domSettleMs ?? 200)));
+    const networkQuietMs = Math.max(20, Math.min(2_000, Math.trunc(options.networkQuietMs ?? 250)));
+    const layoutSettleMs = Math.max(20, Math.min(2_000, Math.trunc(options.layoutSettleMs ?? 150)));
+    const pollIntervalMs = Math.max(15, Math.min(250, Math.trunc(options.pollIntervalMs ?? 50)));
+
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
+    const probeKey = `__dsStabilityProbe_${startedAt}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const installProbeScript = `(function(key){
+      var now = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? function(){ return performance.now(); } : function(){ return Date.now(); };
+      var t0 = now();
+      function layoutSig() {
+        var doc = document.documentElement;
+        var sig = doc ? (doc.scrollWidth + 'x' + doc.scrollHeight) : '0x0';
+        var body = document.body;
+        if (body && body.children) {
+          var limit = Math.min(body.children.length, 12);
+          for (var i = 0; i < limit; i += 1) {
+            var c = body.children[i];
+            if (c && typeof c.getBoundingClientRect === 'function') {
+              var r = c.getBoundingClientRect();
+              sig += '|' + Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + ',' + Math.round(r.height);
+            }
+          }
+        }
+        return sig;
+      }
+      var state = {
+        lastMutationAt: t0,
+        lastLayoutChangeAt: t0,
+        lastLayoutSig: layoutSig(),
+        observer: null,
+        rafId: 0,
+        stopped: false,
+      };
+      if (typeof MutationObserver === 'function' && document.documentElement) {
+        try {
+          state.observer = new MutationObserver(function(){ state.lastMutationAt = now(); });
+          state.observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+        } catch (_e) {}
+      }
+      function tick() {
+        if (state.stopped) return;
+        var nextSig = layoutSig();
+        if (nextSig !== state.lastLayoutSig) {
+          state.lastLayoutSig = nextSig;
+          state.lastLayoutChangeAt = now();
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          state.rafId = requestAnimationFrame(tick);
+        }
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        state.rafId = requestAnimationFrame(tick);
+      }
+      window[key] = state;
+      return true;
+    })(${JSON.stringify(probeKey)})`;
+
+    const readProbeScript = `(function(key){
+      var now = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
+      var state = typeof window !== 'undefined' ? window[key] : null;
+      if (!state) {
+        return { domQuietMs: 0, layoutQuietMs: 0, readyState: typeof document !== 'undefined' ? String(document.readyState || 'complete') : 'complete' };
+      }
+      return {
+        domQuietMs: Math.max(0, Math.round(now - state.lastMutationAt)),
+        layoutQuietMs: Math.max(0, Math.round(now - state.lastLayoutChangeAt)),
+        readyState: typeof document !== 'undefined' ? String(document.readyState || 'complete') : 'complete',
+      };
+    })(${JSON.stringify(probeKey)})`;
+
+    const cleanupProbeScript = `(function(key){
+      var state = typeof window !== 'undefined' ? window[key] : null;
+      if (state) {
+        state.stopped = true;
+        try { if (state.observer) state.observer.disconnect(); } catch (_e) {}
+        try { if (state.rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(state.rafId); } catch (_e) {}
+        try { delete window[key]; } catch (_e) {}
+      }
+      return true;
+    })(${JSON.stringify(probeKey)})`;
+
+    let probeInstalled = false;
+    try {
+      await this.evaluateInternal<boolean>(installProbeScript);
+      probeInstalled = true;
+    } catch (error) {
+      this.log(`[browser.cdp] waitForStability probe install fallback: ${messageOf(error)}`);
+    }
+
+    let networkQuietSince: number | null = null;
+    let domSettled = false;
+    let inflightNetworkSettled = false;
+    let layoutSettled = false;
+
+    try {
+      for (;;) {
+        const now = Date.now();
+
+        // Signal 1 & 3: DOM mutation settle (MutationObserver) + layout stability (rAF bounding rect check)
+        let domQuietMs = now - startedAt;
+        let layoutQuietMs = now - startedAt;
+        let readyState = 'complete';
+        if (probeInstalled) {
+          try {
+            const sample = await this.evaluateInternal<{
+              domQuietMs?: number;
+              layoutQuietMs?: number;
+              readyState?: string;
+            }>(readProbeScript);
+            if (sample && typeof sample.domQuietMs === 'number' && Number.isFinite(sample.domQuietMs)) {
+              domQuietMs = sample.domQuietMs;
+            }
+            if (sample && typeof sample.layoutQuietMs === 'number' && Number.isFinite(sample.layoutQuietMs)) {
+              layoutQuietMs = sample.layoutQuietMs;
+            }
+            if (sample && typeof sample.readyState === 'string') {
+              readyState = sample.readyState;
+            }
+          } catch (error) {
+            this.log(`[browser.cdp] waitForStability probe read skipped: ${messageOf(error)}`);
+          }
+        }
+        const docReady = readyState === 'interactive' || readyState === 'complete';
+        domSettled = docReady && domQuietMs >= domSettleMs;
+        layoutSettled = docReady && layoutQuietMs >= layoutSettleMs;
+
+        // Signal 2: Real in-flight XHR/fetch count from CDP pendingRequests (excluding persistent WebSocket/EventSource)
+        this.prunePendingRequests(now);
+        let activeInflightCount = 0;
+        for (const req of this.pendingRequests.values()) {
+          const rt = req.resourceType.toLowerCase();
+          if (rt === 'websocket' || rt === 'eventsource') continue;
+          activeInflightCount += 1;
+        }
+        if (activeInflightCount === 0 && docReady) {
+          if (networkQuietSince === null) networkQuietSince = now;
+          const quietAnchor = Math.max(networkQuietSince, this.lastNetworkActivityAt);
+          inflightNetworkSettled = now - quietAnchor >= networkQuietMs;
+        } else {
+          networkQuietSince = null;
+          inflightNetworkSettled = false;
+        }
+
+        if (domSettled && inflightNetworkSettled && layoutSettled) {
+          return {
+            stable: true,
+            timedOut: false,
+            elapsedMs: Math.max(0, now - startedAt),
+            signals: { domSettled, inflightNetworkSettled, layoutSettled },
+          };
+        }
+
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          return {
+            stable: false,
+            timedOut: true,
+            elapsedMs: Math.max(0, Date.now() - startedAt),
+            signals: { domSettled, inflightNetworkSettled, layoutSettled },
+          };
+        }
+        await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
+      }
+    } finally {
+      if (probeInstalled) {
+        try {
+          await this.evaluateInternal<boolean>(cleanupProbeScript);
+        } catch (error) {
+          this.log(`[browser.cdp] waitForStability probe cleanup skipped: ${messageOf(error)}`);
+        }
+      }
+    }
+  }
+
   async extractContent(options: CdpExtractOptions = {}): Promise<unknown> {
     await this.ensureAttached();
     const maxChars = options.maxChars ?? DEFAULT_EXTRACT_MAX_CHARS;
@@ -2942,10 +3259,41 @@ export class BrowserCdpSession {
         overlayApplied = true;
       }
 
+      let clip: { x: number; y: number; width: number; height: number; scale: number } | undefined;
+      if (Array.isArray(options.region) && options.region.length === 4 && options.region.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+        const [rx0, ry0, rx1, ry1] = options.region;
+        clip = {
+          x: Math.max(0, Math.min(rx0, rx1)),
+          y: Math.max(0, Math.min(ry0, ry1)),
+          width: Math.max(1, Math.abs(rx1 - rx0)),
+          height: Math.max(1, Math.abs(ry1 - ry0)),
+          scale: 1,
+        };
+      } else if (typeof options.region === 'object' && options.region !== null && !Array.isArray(options.region)) {
+        const r = options.region;
+        if (
+          Number.isFinite(r.x) &&
+          Number.isFinite(r.y) &&
+          Number.isFinite(r.width) &&
+          Number.isFinite(r.height) &&
+          r.width >= 1 &&
+          r.height >= 1
+        ) {
+          clip = {
+            x: Math.max(0, r.x),
+            y: Math.max(0, r.y),
+            width: r.width,
+            height: r.height,
+            scale: 1,
+          };
+        }
+      }
+
       const params: Record<string, unknown> = {
         format,
         ...(format === 'jpeg' ? { quality } : {}),
-        ...(fullPage ? { captureBeyondViewport: true } : {}),
+        ...(fullPage && clip === undefined ? { captureBeyondViewport: true } : {}),
+        ...(clip !== undefined ? { clip } : {}),
       };
       const result = await this.send<{ data?: string }>('Page.captureScreenshot', params);
       const rawBase64 = result?.data;

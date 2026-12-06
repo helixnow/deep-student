@@ -2098,6 +2098,8 @@
     "skillTrustApprove": "同意并信任",
     "skillTrustReject": "拒绝",
     "awaitingApproval": "等待审批",
+    "confidentialityWarning": "高密外泄警示：当前对话已读取本地私密资料（{{source}}），请仔细核对本次外部发送或浏览目标。",
+    "batchStepsHeader": "本次将顺序执行以下 {{count}} 步操作：",
     "allowSession": "本会话允许",
     "allowScope": "允许此范围",
     "reject": "本次拒绝",

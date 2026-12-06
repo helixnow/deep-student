@@ -5,12 +5,14 @@ import {
   buildAxSnapshotTree,
   buildExtractContentScript,
   diffSnapshotTrees,
+  isPasswordOrOtpNode,
   stripRefPrefix,
   type CdpAXNode,
   type CdpJavaScriptDialogInfo,
   type CdpWebContentsLike,
   type DebuggerLike,
 } from '../browser-cdp.ts';
+import { isBlockedExecutableFilename } from '../browser-protocol.ts';
 
 interface SentCommand {
   method: string;
@@ -247,5 +249,227 @@ describe('browser-cdp::Lane W2 next-gen capabilities', () => {
       }),
     });
     expect(dbg.commands.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+  });
+
+  it('Lane F2: clips screenshot({ region }) for both tuple and rect shapes', async () => {
+    const fakePng = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x32,
+    ]).toString('base64');
+    const { dbg, session } = createSession((method) => {
+      if (method === 'Page.captureScreenshot') return { data: fakePng };
+      return {};
+    });
+
+    await session.screenshot({ region: [20, 40, 120, 90], quality: 100 });
+    const tupleClip = dbg.commands.filter((c) => c.method === 'Page.captureScreenshot')[0]?.params?.clip;
+    expect(tupleClip).toEqual({ x: 20, y: 40, width: 100, height: 50, scale: 1 });
+
+    await session.screenshot({ region: { x: 15, y: 25, width: 80, height: 45 }, quality: 100 });
+    const rectClip = dbg.commands.filter((c) => c.method === 'Page.captureScreenshot')[1]?.params?.clip;
+    expect(rectClip).toEqual({ x: 15, y: 25, width: 80, height: 45, scale: 1 });
+  });
+
+  it('Lane F2: waitForStability checks MutationObserver + pendingRequests (ignoring WebSocket) + rAF layout without touching epoch/refs', async () => {
+    let evalCount = 0;
+    const { dbg, session } = createSession((method) => {
+      if (method === 'Accessibility.getFullAXTree') {
+        return { nodes: [{ nodeId: '1', role: { type: 'role', value: 'button' }, name: { type: 'computedString', value: 'Go' }, backendDOMNodeId: 10 }] };
+      }
+      if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 1280, clientHeight: 800 } };
+      if (method === 'Runtime.evaluate') {
+        evalCount += 1;
+        if (evalCount === 1) return { result: { value: true } };
+        return { result: { value: { domQuietMs: 300, layoutQuietMs: 200, readyState: 'complete' } } };
+      }
+      return {};
+    });
+
+    await session.snapshot();
+    const epochBefore = session.getEpoch();
+    expect(session.hasRef('e1')).toBe(true);
+    dbg.commands.length = 0;
+
+    // Persistent WebSocket should NOT block stability
+    dbg.emitCdpEvent('Network.requestWillBeSent', {
+      requestId: 'ws-1',
+      type: 'WebSocket',
+      request: { url: 'wss://example.com/live', method: 'GET' },
+    });
+    // In-flight XHR should block stability until loadingFinished
+    dbg.emitCdpEvent('Network.requestWillBeSent', {
+      requestId: 'xhr-1',
+      type: 'XHR',
+      request: { url: 'https://example.com/api', method: 'GET' },
+    });
+    setTimeout(() => {
+      dbg.emitCdpEvent('Network.loadingFinished', { requestId: 'xhr-1' });
+    }, 30);
+
+    const stability = await session.waitForStability({
+      timeoutMs: 1_000,
+      domSettleMs: 50,
+      networkQuietMs: 40,
+      layoutSettleMs: 50,
+      pollIntervalMs: 20,
+    });
+    expect(stability.stable).toBe(true);
+    expect(stability.timedOut).toBe(false);
+    expect(stability.signals).toEqual({ domSettled: true, inflightNetworkSettled: true, layoutSettled: true });
+    expect(session.getEpoch()).toBe(epochBefore);
+    expect(session.hasRef('e1')).toBe(true);
+    expect(dbg.commands.some((c) => c.method === 'Accessibility.getFullAXTree')).toBe(false);
+    expect(dbg.commands.some((c) => c.method === 'DOMSnapshot.captureSnapshot')).toBe(false);
+  });
+
+  it('Lane F2: injects OOPIF viewport offsetX/offsetY via DOM.getFrameOwner + DOM.getBoxModel and surfaces pendingDialog on click/pressKey', async () => {
+    const { dbg, session } = createSession((method, params, sessionId) => {
+      if (method === 'Accessibility.getFullAXTree' && !sessionId) {
+        return { nodes: [{ nodeId: 'm1', role: { type: 'role', value: 'button' }, name: { type: 'computedString', value: 'MainBtn' }, backendDOMNodeId: 100 }] };
+      }
+      if (method === 'Accessibility.getFullAXTree' && sessionId === 'oopif-sess-1') {
+        return { nodes: [{ nodeId: 'c1', role: { type: 'role', value: 'button' }, name: { type: 'computedString', value: 'FrameBtn' }, backendDOMNodeId: 200 }] };
+      }
+      if (method === 'DOM.getFrameOwner' && params?.frameId === 'frame-oopif-1') {
+        return { backendNodeId: 999 };
+      }
+      if (method === 'DOM.getBoxModel' && params?.backendNodeId === 999) {
+        return { model: { content: [120, 80, 520, 80, 520, 380, 120, 380] } };
+      }
+      if (method === 'DOM.getBoxModel' && params?.backendNodeId === 100) {
+        return { model: { border: [10, 10, 90, 10, 90, 40, 10, 40] } };
+      }
+      if (method === 'DOMSnapshot.captureSnapshot') {
+        return {
+          strings: ['', 'BUTTON', 'block', 'visible', '1', 'pointer', 'auto'],
+          documents: [{
+            nodes: { backendNodeId: [200], nodeName: [1], attributes: [[]] },
+            layout: { nodeIndex: [0], bounds: [[10, 20, 60, 30]], styles: [[2, 3, 4, 5, 6]], text: [0] },
+          }],
+        };
+      }
+      if (method === 'DOM.describeNode') {
+        return { node: { nodeName: 'BUTTON', attributes: [] } };
+      }
+      if (method === 'Page.getLayoutMetrics') {
+        return { cssVisualViewport: { clientWidth: 1280, clientHeight: 800 } };
+      }
+      if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+        dbg.emitCdpEvent('Page.javascriptDialogOpening', {
+          type: 'confirm',
+          message: 'Confirm action?',
+          url: 'https://example.com/course/101',
+        });
+      }
+      return {};
+    });
+
+    await session.ensureAttached();
+    dbg.emitCdpEvent('Target.attachedToTarget', {
+      sessionId: 'oopif-sess-1',
+      targetInfo: { targetId: 'frame-oopif-1', type: 'iframe' },
+    });
+
+    const snap = await session.snapshot();
+    const frameNode = snap.nodes.find((n) => n.name === 'FrameBtn');
+    expect(frameNode?.box).toEqual({ x: 130, y: 100, w: 60, h: 30 });
+
+    const clickRes = (await session.click({ ref: 'e1' })) as Record<string, unknown>;
+    expect(clickRes.dialogOpened).toBe(true);
+    expect((clickRes.jsDialog as Record<string, unknown>)?.message).toBe('Confirm action?');
+
+    const metaScript = buildExtractContentScript(4000, 0, 'metadata');
+    expect(metaScript).toContain('authors: authorsList.slice(0, 12)');
+  });
+
+  it('Lane P2: enforces CDP send() hard timeout, per-session pendingRequests cleanup, Fail-Closed password guard, Chinese/contenteditable OTP, dialog 300-char clamp, and executable download block', async () => {
+    const hangDbg = new MockDebugger((method) => {
+      if (method === 'Accessibility.getFullAXTree') {
+        return new Promise(() => {
+          // intentionally unresolved to simulate frozen renderer
+        });
+      }
+      return {};
+    });
+    const hangSession = new BrowserCdpSession({
+      webContents: {
+        debugger: hangDbg,
+        isDestroyed: () => false,
+        getURL: () => 'https://example.com',
+        getTitle: () => 'Hang',
+      },
+      commandTimeoutMs: 120,
+    });
+    await expect(hangSession.snapshot()).rejects.toMatchObject({
+      data: expect.objectContaining({ code: 'CDP_TIMEOUT' }),
+    });
+
+    const { dbg, session } = createSession((method) => {
+      if (method === 'Runtime.evaluate') {
+        return { result: { value: { domQuietMs: 300, layoutQuietMs: 300, readyState: 'complete' } } };
+      }
+      return {};
+    });
+    await session.ensureAttached();
+    dbg.emitCdpEvent('Network.requestWillBeSent', {
+      requestId: 'main-xhr',
+      type: 'XHR',
+      request: { url: 'https://example.com/main', method: 'GET' },
+    });
+    dbg.emitCdpEvent(
+      'Network.requestWillBeSent',
+      {
+        requestId: 'child-xhr',
+        type: 'XHR',
+        request: { url: 'https://example.com/sub', method: 'GET' },
+      },
+      'child-sess-1',
+    );
+    dbg.emitCdpEvent('Target.detachedFromTarget', { sessionId: 'child-sess-1' });
+    const unstable = await session.waitForStability({
+      timeoutMs: 120,
+      domSettleMs: 20,
+      networkQuietMs: 20,
+      layoutSettleMs: 20,
+      pollIntervalMs: 20,
+    });
+    expect(unstable.stable).toBe(false);
+    expect(unstable.signals.inflightNetworkSettled).toBe(false);
+
+    dbg.emitCdpEvent('Page.javascriptDialogOpening', {
+      type: 'prompt',
+      message: 'M'.repeat(450),
+      defaultPrompt: 'P'.repeat(420),
+      url: 'https://example.com',
+    });
+    const pending = session.getPendingDialog();
+    expect(pending?.message).toHaveLength(300);
+    expect(pending?.defaultPrompt).toHaveLength(300);
+
+    expect(isPasswordOrOtpNode({ nodeName: 'INPUT', attributes: ['placeholder', '请输入短信验证码'] })).toBe(true);
+    expect(isPasswordOrOtpNode({ nodeName: 'DIV', attributes: ['contenteditable', 'true', 'aria-label', '登录密码'] })).toBe(true);
+    expect(isPasswordOrOtpNode({ nodeName: 'INPUT', attributes: ['aria-label', '动态口令'] })).toBe(true);
+    expect(isPasswordOrOtpNode({ nodeName: 'INPUT', attributes: ['aria-label', '课程搜索'] })).toBe(false);
+
+    const failSession = createSession((method) => {
+      if (method === 'Runtime.evaluate') {
+        throw new Error('Execution context was destroyed');
+      }
+      return {};
+    }).session;
+    await expect(failSession.pressKey({ key: 'a' })).rejects.toMatchObject({
+      data: expect.objectContaining({
+        code: 'BLOCKED',
+        details: expect.objectContaining({ reason: 'password_check_failed', takeoverRequired: true }),
+      }),
+    });
+
+    expect(isBlockedExecutableFilename('setup.exe')).toBe(true);
+    expect(isBlockedExecutableFilename('install.DMG')).toBe(true);
+    expect(isBlockedExecutableFilename('runner.sh ')).toBe(true);
+    expect(isBlockedExecutableFilename('script.ps1')).toBe(true);
+    expect(isBlockedExecutableFilename('lecture-notes.pdf')).toBe(false);
+    expect(isBlockedExecutableFilename('slides.pptx')).toBe(false);
   });
 });

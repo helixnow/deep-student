@@ -423,7 +423,9 @@ describe('worker runtime commands (production entry)', () => {
       mode: 'read_only',
     });
     expect(options.artifactRoot).toBe('/shared/artifacts/owner-session');
-    expect(options.systemPromptOverride).toContain('grant_id=grant-tab-42');
+    // Dynamic delegatedShareGrant must stay out of systemPromptOverride to preserve Turn-1 Prefix Cache
+    expect(options.systemPromptOverride).not.toContain('grant_id=grant-tab-42');
+    expect(requests[0]!.content).toContain('grant_id=grant-tab-42');
 
     const inbox = host.ctx.agentWorkspace.drainInbox(ws, 'owner', 10);
     expect(inbox).toHaveLength(1);

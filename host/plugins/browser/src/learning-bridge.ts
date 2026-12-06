@@ -179,10 +179,18 @@ function decodeHtmlEntities(input: string): string {
     });
 }
 
+function stripControlChars(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    out += (code <= 0x1f || code === 0x7f) ? ' ' : raw[i]!;
+  }
+  return out;
+}
+
 function clampAcademicField(raw: string | null | undefined, maxChars = MAX_ACADEMIC_FIELD_CHARS): string | null {
   if (typeof raw !== 'string') return null;
-  const cleaned = decodeHtmlEntities(raw)
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+  const cleaned = stripControlChars(decodeHtmlEntities(raw))
     .replace(/\s+/g, ' ')
     .trim();
   if (cleaned === '') return null;
@@ -617,11 +625,12 @@ const HIDDEN_STYLE_PATTERNS: readonly RegExp[] = [
 ];
 
 function isHiddenAttributeList(attrText: string): boolean {
-  if (/\bhidden(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/i.test(attrText)) return true;
-  if (/\baria-hidden\s*=\s*(?:"true"|'true'|true)\b/i.test(attrText)) return true;
-  const styleMatch = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrText);
+  const decodedAttrs = decodeHtmlEntities(attrText);
+  if (/\bhidden(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/i.test(decodedAttrs)) return true;
+  if (/\baria-hidden\s*=\s*(?:"true"|'true'|true)\b/i.test(decodedAttrs)) return true;
+  const styleMatch = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(decodedAttrs);
   if (styleMatch !== null) {
-    const styleValue = styleMatch[1] ?? styleMatch[2] ?? '';
+    const styleValue = decodeHtmlEntities(styleMatch[1] ?? styleMatch[2] ?? '');
     if (HIDDEN_STYLE_PATTERNS.some(pattern => pattern.test(styleValue))) return true;
     const zeroW = /\bwidth\s*:\s*0(?:px)?(?:\s*;|\s*$)/i.test(styleValue);
     const zeroH = /\bheight\s*:\s*0(?:px)?(?:\s*;|\s*$)/i.test(styleValue);
@@ -631,7 +640,7 @@ function isHiddenAttributeList(attrText: string): boolean {
 }
 
 function stripHiddenHtmlBlocks(html: string): string {
-  let out = html
+  const out = html
     .replace(/<!--[\s\S]*?-->/g, '')
     .replace(/<(script|style|noscript|template|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
 
@@ -697,10 +706,11 @@ export function sanitizeVisibleMarkdown(input: {
   readonly markdown?: string | null;
 }): string {
   if (typeof input.html === 'string' && input.html.trim() !== '') {
-    let cleaned = input.html;
+    // 1. Strip hidden/invisible elements FIRST (with decoded HTML entity attribute checks)
+    // so attackers cannot smuggle hidden prompt injections inside <pre><code> or data-tex placeholders.
+    let cleaned = stripHiddenHtmlBlocks(input.html);
 
-    // 1. Preserve MathJax/KaTeX LaTeX annotations before stripping visual math markup
-    // (KaTeX often wraps visual HTML in aria-hidden="true" while keeping MathML annotation).
+    // 2. Preserve MathJax/KaTeX LaTeX annotations (MathML <annotation> is not aria-hidden).
     const mathPlaceholders: string[] = [];
     const stashMath = (tex: string, display: boolean): string => {
       const idx = mathPlaceholders.length;
@@ -722,7 +732,7 @@ export function sanitizeVisibleMarkdown(input: {
       (_, _tag: string, dq: string | undefined, sq: string | undefined) => stashMath(dq ?? sq ?? '', false),
     );
 
-    // 2. Preserve fenced code blocks before stripping tags.
+    // 3. Preserve fenced code blocks from visible HTML before stripping remaining tags.
     const codePlaceholders: string[] = [];
     cleaned = cleaned.replace(
       /<pre\b[^>]*>\s*<code\b([^>]*)>([\s\S]*?)<\/code>\s*<\/pre>/gi,
@@ -734,9 +744,6 @@ export function sanitizeVisibleMarkdown(input: {
         return `@@DS_CODE_${idx}@@`;
       },
     );
-
-    // 3. Strip hidden/invisible elements (Stored IPI defense).
-    cleaned = stripHiddenHtmlBlocks(cleaned);
 
     // 4. Convert semantic HTML blocks to Markdown.
     cleaned = cleaned
@@ -957,7 +964,10 @@ export async function saveActivePageToVfs(
 
   const sha256 = sha256Hex(markdownBytes);
   const existing = repos.files.getBySha256(conn, sha256);
-  const needsBlob = existing === null || existing.status !== 'active';
+  const disposition: 'created' | 'restored' | 'deduplicated' = existing === null
+    ? 'created'
+    : existing.status === 'active' ? 'deduplicated' : 'restored';
+  const needsBlob = existing === null || existing.blobHash === null;
   let blobHash = existing?.blobHash ?? null;
   if (needsBlob) {
     const blob = repos.blobs.storeBlob(
@@ -1007,7 +1017,35 @@ export async function saveActivePageToVfs(
       } : {}),
     },
   };
-  repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(metadata), Date.now());
+  if (disposition !== 'deduplicated') {
+    repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(metadata), Date.now());
+  } else {
+    const currentRes = typeof repos.resources.getResource === 'function'
+      ? repos.resources.getResource(conn, resourceId)
+      : null;
+    const rawMeta = currentRes !== null
+      ? ((currentRes as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
+        ?? (currentRes as unknown as { metadata?: unknown }).metadata)
+      : null;
+    let currentObj: Record<string, unknown> | null = null;
+    if (typeof rawMeta === 'string') {
+      try { currentObj = JSON.parse(rawMeta) as Record<string, unknown>; }
+      catch (parseErr) { deps.log?.('debug', `[browser_save_page] existing metadata parse skipped: ${errorMessage(parseErr)}`); }
+    } else if (rawMeta !== null && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
+      currentObj = rawMeta as Record<string, unknown>;
+    }
+    const existingExtra = currentObj?.extra !== null && typeof currentObj?.extra === 'object' && !Array.isArray(currentObj?.extra)
+      ? (currentObj.extra as Record<string, unknown>)
+      : null;
+    if (existingExtra?.trust_origin !== TRUST_ORIGIN_WEB_UNTRUSTED) {
+      const nextExtra = (metadata.extra ?? {}) as Record<string, unknown>;
+      const merged = {
+        ...(currentObj ?? metadata),
+        extra: { ...(existingExtra ?? {}), ...nextExtra },
+      };
+      repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(merged), Date.now());
+    }
+  }
 
   const units = unitBuilder.syncResourceUnits({
     resourceId,
@@ -1022,9 +1060,6 @@ export async function saveActivePageToVfs(
   });
 
   const indexed = enqueueVectorIndex(deps, resourceId, folderId, 'browser_save_page');
-  const disposition: 'created' | 'restored' | 'deduplicated' = existing === null
-    ? 'created'
-    : existing.status === 'active' ? 'deduplicated' : 'restored';
   const path = emitDstuChange(deps, file, disposition, 'browser_save_page');
 
   return {
@@ -1071,7 +1106,10 @@ export async function importDownloadToVfs(
   }
 
   const existing = repos.files.getBySha256(conn, verified.sha256);
-  const needsBlob = existing === null || existing.status !== 'active';
+  const importDisposition: 'created' | 'restored' | 'deduplicated' = existing === null
+    ? 'created'
+    : existing.status === 'active' ? 'deduplicated' : 'restored';
+  const needsBlob = existing === null || existing.blobHash === null;
   let blobHash = existing?.blobHash ?? null;
   if (needsBlob) {
     const extNoDot = verified.extension.slice(1);
@@ -1137,7 +1175,9 @@ export async function importDownloadToVfs(
       trust_origin: TRUST_ORIGIN_WEB_UNTRUSTED,
     },
   };
-  repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(metadata), Date.now());
+  if (importDisposition !== 'deduplicated') {
+    repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(metadata), Date.now());
+  }
 
   unitBuilder.syncResourceUnits({
     resourceId,

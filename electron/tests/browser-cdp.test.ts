@@ -881,12 +881,16 @@ describe('browser-cdp::BrowserCdpSession', () => {
     // Must wait at least ~400ms of sustained quiet after navigation cleared pendingRequests
     expect(Date.now() - started).toBeGreaterThanOrEqual(420);
 
-    // Pending request also clears on Target.detachedFromTarget
-    dbg.emitCdpEvent('Network.requestWillBeSent', {
-      requestId: 'stuck-2',
-      request: { url: 'https://example.com/iframe-req', method: 'GET' },
-      type: 'Fetch',
-    });
+    // Pending child-iframe request clears on Target.detachedFromTarget without wiping main-frame requests
+    dbg.emitCdpEvent(
+      'Network.requestWillBeSent',
+      {
+        requestId: 'stuck-2',
+        request: { url: 'https://example.com/iframe-req', method: 'GET' },
+        type: 'Fetch',
+      },
+      'oopif-9',
+    );
     dbg.emitCdpEvent('Target.detachedFromTarget', { sessionId: 'oopif-9' });
     const idleAfterDetach = await session.waitFor({ loadState: 'networkidle', timeoutMs: 1_500 }) as { matched: boolean };
     expect(idleAfterDetach.matched).toBe(true);

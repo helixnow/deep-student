@@ -9,6 +9,8 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
+import { isLoopbackHost, parseIp } from '../../host/platform/net-policy/ip.ts';
+import type { LocalAccessScope } from '../../host/platform/net-policy/navigation.ts';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -300,6 +302,47 @@ function parseRectList(value: unknown, key: string): Array<{ x: number; y: numbe
   return value.map((item, idx) => parseRect(item, `${key}[${idx}]`));
 }
 
+const LOOPBACK_CDP_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+function assertLoopbackCdpEndpoint(endpoint: string, sourceLabel: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    throw createStructuredCdpError(
+      'CDP_CONNECTION_FAILED',
+      `Invalid Remote CDP endpoint from ${sourceLabel}: ${endpoint}`,
+      { endpoint, source: sourceLabel },
+    );
+  }
+  const scheme = parsed.protocol.toLowerCase();
+  if (scheme !== 'http:' && scheme !== 'https:' && scheme !== 'ws:' && scheme !== 'wss:') {
+    throw createStructuredCdpError(
+      'CDP_CONNECTION_FAILED',
+      `Unsupported Remote CDP endpoint scheme (${parsed.protocol}) from ${sourceLabel}`,
+      { endpoint, source: sourceLabel },
+    );
+  }
+  const host = parsed.hostname.replace(/\.+$/, '').toLowerCase();
+  if (!LOOPBACK_CDP_HOSTS.has(host)) {
+    throw createStructuredCdpError(
+      'CDP_CONNECTION_FAILED',
+      `Remote CDP endpoint from ${sourceLabel} must target a local loopback host (127.0.0.1, localhost, or [::1]); rejected '${host}'`,
+      { endpoint, host, source: sourceLabel },
+    );
+  }
+  return endpoint;
+}
+
+function isLoopbackOriginHost(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    return isLoopbackHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function parseRemoteInputEvent(args: Record<string, unknown>): BrowserRemoteInputEvent {
   const source =
     typeof args.event === 'object' && args.event !== null && !Array.isArray(args.event)
@@ -318,6 +361,7 @@ function parseRemoteInputEvent(args: Record<string, unknown>): BrowserRemoteInpu
         x: requireFiniteNumber(source.x, 'x'),
         y: requireFiniteNumber(source.y, 'y'),
         ...(parseMouseButton(source.button) ? { button: parseMouseButton(source.button) } : {}),
+        ...(typeof source.buttons === 'number' && Number.isFinite(source.buttons) ? { buttons: source.buttons } : {}),
         ...(typeof source.modifiers === 'number' ? { modifiers: source.modifiers } : {}),
         ...(typeof source.clickCount === 'number' ? { clickCount: source.clickCount } : {}),
       };
@@ -368,6 +412,7 @@ function parseRemoteInputEvent(args: Record<string, unknown>): BrowserRemoteInpu
   if (typeof source.y === 'number' && Number.isFinite(source.y)) event.y = source.y;
   const button = parseMouseButton(source.button);
   if (button !== undefined) event.button = button;
+  if (typeof source.buttons === 'number' && Number.isFinite(source.buttons)) event.buttons = source.buttons;
   if (typeof source.clickCount === 'number' && Number.isFinite(source.clickCount)) {
     event.clickCount = source.clickCount;
   }
@@ -402,10 +447,13 @@ export class WebBrowserBridge {
   private unsubscribeSurface: (() => void) | null = null;
   private launchedProcess: ChildProcess | null = null;
   private launchedEndpoint: string | null = null;
+  private launchingPromise: Promise<string> | null = null;
   private agentNavigationPolicy: AgentNavigationPolicy | null = null;
+  private readonly localAccessGrants = new Map<string, LocalAccessScope>();
 
   private activeBrowserSessionId: string | null = null;
   private lastCreateOptions: BrowserSurfaceCreateOptions | null = null;
+  private surfaceGeneration = 0;
   private lastSentFrameSeq = 0;
   private lastAckedFrameSeq = 0;
   private pendingLatestFrame: Omit<WebScreencastPayload, 'frameSeq'> | null = null;
@@ -511,6 +559,7 @@ export class WebBrowserBridge {
 
       case 'browser.createContentWindow': {
         this.cancelReconnectTimer();
+        this.surfaceGeneration += 1;
         const sessionCandidate =
           typeof args.browserSessionId === 'string' && args.browserSessionId.trim() !== ''
             ? args.browserSessionId.trim()
@@ -535,6 +584,7 @@ export class WebBrowserBridge {
           if (this.agentNavigationPolicy !== null) {
             await surface.setAgentNavigationPolicy(this.agentNavigationPolicy);
           }
+          await this.syncLocalAccessGrantsToSurface(surface);
           await surface.createContentWindow(createOptions);
           this.lastCreateOptions = { ...createOptions };
           this.reconnectAttempt = 0;
@@ -677,15 +727,33 @@ export class WebBrowserBridge {
         const waitOptions: BrowserWaitOptions = {};
         if (typeof args.text === 'string') waitOptions.text = args.text;
         if (typeof args.selector === 'string') waitOptions.selector = args.selector;
-        if (args.loadState === 'load' || args.loadState === 'domcontentloaded' || args.loadState === 'networkidle') {
+        if (
+          args.loadState === 'load' ||
+          args.loadState === 'domcontentloaded' ||
+          args.loadState === 'networkidle' ||
+          args.loadState === 'stable'
+        ) {
           waitOptions.loadState = args.loadState;
         } else if (args.loadState !== undefined) {
-          throw new Error('browser shell op argument loadState must be load, domcontentloaded, or networkidle');
+          throw new Error('browser shell op argument loadState must be load, domcontentloaded, networkidle, or stable');
         }
         if (typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)) {
           waitOptions.timeoutMs = args.timeoutMs;
         }
         return this.requireActiveSurface().waitFor(waitOptions);
+      }
+
+      case 'browser.waitForStability': {
+        const stabilityOptions: { timeoutMs?: number; quietMs?: number } = {};
+        if (typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)) {
+          stabilityOptions.timeoutMs = args.timeoutMs;
+        }
+        if (typeof args.quietMs === 'number' && Number.isFinite(args.quietMs)) {
+          stabilityOptions.quietMs = args.quietMs;
+        } else if (typeof args.networkQuietMs === 'number' && Number.isFinite(args.networkQuietMs)) {
+          stabilityOptions.quietMs = args.networkQuietMs;
+        }
+        return this.requireActiveSurface().waitForStability(stabilityOptions);
       }
 
       case 'browser.extractContent': {
@@ -716,6 +784,7 @@ export class WebBrowserBridge {
         });
       }
 
+      case 'browser.highlightRef':
       case 'browser.highlightNode': {
         return this.requireActiveSurface().highlightNode({
           ...(typeof args.ref === 'string' ? { ref: args.ref } : {}),
@@ -735,11 +804,102 @@ export class WebBrowserBridge {
         return null;
       }
 
-      case 'browser.screencastAck': {
-        this.ackScreencastFrame(
-          requireFiniteNumber(args.frameSeq, 'frameSeq'),
-          typeof args.browserSessionId === 'string' ? args.browserSessionId : undefined,
+      case 'browser.verifyRefSemantics': {
+        return this.requireActiveSurface().verifyRefSemantics({
+          ref: requireString(args, 'ref'),
+          expectedRole: requireString(args, 'expectedRole'),
+          expectedName: requireString(args, 'expectedName'),
+        });
+      }
+
+      case 'browser.hasNewModalDialog': {
+        const prevDialogCount =
+          args.prevDialogCount === undefined
+            ? 0
+            : requireFiniteNumber(args.prevDialogCount, 'prevDialogCount');
+        return this.requireActiveSurface().hasNewModalDialog(prevDialogCount);
+      }
+
+      case 'browser.captureRegion': {
+        const rectSource = args.rect !== undefined ? args.rect : args;
+        const rect = parseRect(rectSource, 'rect');
+        const regionOptions: { quality?: number; maxWidth?: number } = {};
+        if (typeof args.quality === 'number' && Number.isFinite(args.quality)) {
+          regionOptions.quality = args.quality;
+        }
+        if (typeof args.maxWidth === 'number' && Number.isFinite(args.maxWidth)) {
+          regionOptions.maxWidth = args.maxWidth;
+        }
+        return this.requireActiveSurface().captureRegion(rect, regionOptions);
+      }
+
+      case 'browser.getNodeForLocation': {
+        return this.requireActiveSurface().getNodeForLocation(
+          requireFiniteNumber(args.x, 'x'),
+          requireFiniteNumber(args.y, 'y'),
         );
+      }
+
+      case 'browser.setModalPlaceholder': {
+        return { applied: false, reason: 'webui_unsupported' };
+      }
+
+      case 'browser.grantLocalAccess': {
+        const origin = requireString(args, 'origin');
+        const rawScope = requireString(args, 'scope');
+        let resolvedScope: LocalAccessScope;
+        if (rawScope === 'loopback' || rawScope === 'local') {
+          resolvedScope = rawScope;
+        } else if (rawScope === 'session' || rawScope === 'once') {
+          resolvedScope = isLoopbackOriginHost(origin) ? 'loopback' : 'local';
+        } else {
+          throw new Error('browser shell op argument scope must be loopback, local, session, or once');
+        }
+        if (this.surface !== null) {
+          const result = await this.surface.grantLocalAccess(origin, resolvedScope);
+          const grantedOrigin =
+            result !== null && typeof result === 'object' && !Array.isArray(result) && typeof result.origin === 'string'
+              ? result.origin
+              : origin;
+          this.localAccessGrants.set(grantedOrigin, resolvedScope);
+          return result;
+        }
+        this.localAccessGrants.set(origin, resolvedScope);
+        return { ok: true, origin, scope: resolvedScope };
+      }
+
+      case 'browser.revokeLocalAccess': {
+        const origin = requireString(args, 'origin');
+        const removedFromBridge = this.localAccessGrants.delete(origin);
+        if (this.surface !== null) {
+          const removedFromSurface = await this.surface.revokeLocalAccess(origin);
+          return removedFromSurface || removedFromBridge;
+        }
+        return removedFromBridge;
+      }
+
+      case 'browser.listLocalAccessGrants': {
+        if (this.surface !== null) {
+          return this.surface.listLocalAccessGrants();
+        }
+        return Array.from(this.localAccessGrants.entries()).map(([origin, scope]) => ({ origin, scope }));
+      }
+
+      case 'browser.screencastAck': {
+        const sessionId =
+          typeof args.browserSessionId === 'string' && args.browserSessionId.trim() !== ''
+            ? args.browserSessionId.trim()
+            : typeof args.sessionId === 'string' && args.sessionId.trim() !== ''
+              ? args.sessionId.trim()
+              : undefined;
+        if (typeof args.frameSeq === 'number' && Number.isFinite(args.frameSeq)) {
+          this.ackScreencastFrame(args.frameSeq, sessionId);
+          return null;
+        }
+        if (typeof args.timestamp === 'number' && Number.isFinite(args.timestamp)) {
+          this.ackScreencastFrame(this.lastSentFrameSeq, sessionId);
+          return null;
+        }
         return null;
       }
 
@@ -867,6 +1027,7 @@ export class WebBrowserBridge {
   }
 
   async invalidateSurface(): Promise<void> {
+    this.surfaceGeneration += 1;
     this.cancelReconnectTimer();
     this.lastCreateOptions = null;
     await this.destroySurface();
@@ -874,10 +1035,17 @@ export class WebBrowserBridge {
   }
 
   async dispose(): Promise<void> {
+    this.surfaceGeneration += 1;
     this.cancelReconnectTimer();
     this.lastCreateOptions = null;
     await this.destroySurface();
     await this.stopLaunchedProcess();
+  }
+
+  private async syncLocalAccessGrantsToSurface(surface: RemoteCdpBrowserSurface): Promise<void> {
+    for (const [origin, scope] of this.localAccessGrants.entries()) {
+      await surface.grantLocalAccess(origin, scope);
+    }
   }
 
   private requireActiveSurface(): RemoteCdpBrowserSurface {
@@ -900,6 +1068,19 @@ export class WebBrowserBridge {
     }
     const surfaceOptions: RemoteCdpSurfaceOptions = {
       endpoint,
+      resolveAgentHost: async (host) => {
+        const answer = await this.resolveHostAddresses(host);
+        if ('error' in answer) return answer.error;
+        const parsedAddresses = [];
+        for (const raw of answer.addresses) {
+          const parsed = parseIp(raw);
+          if (parsed === null) {
+            return `DNS resolution failed: unexpected address ${JSON.stringify(raw)}`;
+          }
+          parsedAddresses.push(parsed);
+        }
+        return parsedAddresses;
+      },
       onDisconnected: (reason) => {
         this.handleSurfaceDisconnected(endpoint, reason);
       },
@@ -1039,25 +1220,76 @@ export class WebBrowserBridge {
       nextRetryMs: delayMs,
     });
 
+    const expectedGeneration = this.surfaceGeneration;
     this.cancelReconnectTimer();
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      void this.attemptReconnect(endpoint, attempt);
+      void this.attemptReconnect(endpoint, attempt, expectedGeneration);
     }, delayMs);
     this.reconnectTimer.unref?.();
   }
 
-  private async attemptReconnect(previousEndpoint: string, attempt: number): Promise<void> {
-    const createOptions = this.lastCreateOptions;
-    if (createOptions === null) return;
+  private async attemptReconnect(
+    previousEndpoint: string,
+    attempt: number,
+    expectedGeneration: number,
+  ): Promise<void> {
+    const isStale = (): boolean =>
+      this.lastCreateOptions === null || this.surfaceGeneration !== expectedGeneration;
+    if (isStale()) return;
+    const createOptions = { ...this.lastCreateOptions! };
+
+    let createdSurface: RemoteCdpBrowserSurface | null = null;
+    const discardOrphanSurface = async (surface: RemoteCdpBrowserSurface | null): Promise<void> => {
+      if (surface === null) return;
+      if (this.surface === surface) {
+        this.surface = null;
+        this.surfaceEndpoint = null;
+        this.unsubscribeSurface?.();
+        this.unsubscribeSurface = null;
+      }
+      this.suppressDisconnectHandling = true;
+      try {
+        await surface.destroyContentWindow();
+      } catch (destroyError) {
+        this.log(
+          `[web-browser] stale reconnect surface cleanup ignored: ${destroyError instanceof Error ? destroyError.message : String(destroyError)}`,
+        );
+      } finally {
+        this.suppressDisconnectHandling = false;
+      }
+    };
+
     try {
       const surface = await this.ensureSurface(createOptions.profileDir);
+      createdSurface = surface;
+      if (isStale()) {
+        await discardOrphanSurface(surface);
+        return;
+      }
       const activeEndpoint = this.surfaceEndpoint ?? previousEndpoint;
       if (this.agentNavigationPolicy !== null) {
         await surface.setAgentNavigationPolicy(this.agentNavigationPolicy);
+        if (isStale()) {
+          await discardOrphanSurface(surface);
+          return;
+        }
+      }
+      await this.syncLocalAccessGrantsToSurface(surface);
+      if (isStale()) {
+        await discardOrphanSurface(surface);
+        return;
       }
       await surface.createContentWindow(createOptions);
+      if (isStale()) {
+        await discardOrphanSurface(surface);
+        return;
+      }
       await this.startSurfaceScreencast(surface);
+      if (isStale()) {
+        await discardOrphanSurface(surface);
+        return;
+      }
       this.reconnectAttempt = 0;
       this.onSurfaceReconnected?.({
         ...(this.activeBrowserSessionId !== null ? { browserSessionId: this.activeBrowserSessionId } : {}),
@@ -1065,6 +1297,10 @@ export class WebBrowserBridge {
         attempt,
       });
     } catch (error) {
+      if (isStale()) {
+        await discardOrphanSurface(createdSurface);
+        return;
+      }
       const reason = error instanceof Error ? error.message : String(error);
       this.log(`[web-browser] reconnect attempt ${attempt}/${this.reconnectMaxAttempts} failed: ${reason}`);
       this.surface = null;
@@ -1077,6 +1313,7 @@ export class WebBrowserBridge {
 
   private async destroySurface(options?: { preserveSessionMetadata?: boolean }): Promise<boolean> {
     if (!options?.preserveSessionMetadata) {
+      this.surfaceGeneration += 1;
       this.cancelReconnectTimer();
       this.lastCreateOptions = null;
       this.activeBrowserSessionId = null;
@@ -1105,15 +1342,16 @@ export class WebBrowserBridge {
       return this.configuredCdpUrl;
     }
     if (this.resolveConfiguredCdpUrl !== undefined) {
+      let dynamicUrl = '';
       try {
-        const dynamicUrl = (await this.resolveConfiguredCdpUrl())?.trim() ?? '';
-        if (dynamicUrl !== '') {
-          return dynamicUrl;
-        }
+        dynamicUrl = (await this.resolveConfiguredCdpUrl())?.trim() ?? '';
       } catch (error) {
         this.log(
           `[web-browser] failed to resolve configured CDP URL: ${error instanceof Error ? error.message : String(error)}`,
         );
+      }
+      if (dynamicUrl !== '') {
+        return assertLoopbackCdpEndpoint(dynamicUrl, 'desktop.workbenchBrowserCdpUrl');
       }
     }
     if (this.launchedEndpoint !== null && this.launchedProcess !== null && this.launchedProcess.exitCode === null) {
@@ -1122,6 +1360,9 @@ export class WebBrowserBridge {
     if (!this.autoLaunch) {
       throw unconfiguredCdpError();
     }
+    if (this.launchingPromise !== null) {
+      return this.launchingPromise;
+    }
     const binary = findLocalChromiumBinary(this.chromiumBinaryPath);
     if (binary === null) {
       const searched = this.chromiumBinaryPath?.trim()
@@ -1129,7 +1370,13 @@ export class WebBrowserBridge {
         : candidateChromiumBinaries();
       throw autoLaunchBinaryMissingError(searched);
     }
-    return this.launchHeadlessChromium(binary, requestedProfileDir);
+    const launchPromise = this.launchHeadlessChromium(binary, requestedProfileDir).finally(() => {
+      if (this.launchingPromise === launchPromise) {
+        this.launchingPromise = null;
+      }
+    });
+    this.launchingPromise = launchPromise;
+    return launchPromise;
   }
 
   private launchHeadlessChromium(binary: string, requestedProfileDir: string): Promise<string> {
@@ -1162,9 +1409,9 @@ export class WebBrowserBridge {
       let settled = false;
       let stderrBuf = '';
 
-      const cleanupListeners = () => {
+      const cleanupStartupListeners = () => {
         child.stderr?.off('data', onData);
-        child.off('exit', onExit);
+        child.off('exit', onStartupExit);
         child.off('error', onError);
       };
 
@@ -1172,7 +1419,7 @@ export class WebBrowserBridge {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        cleanupListeners();
+        cleanupStartupListeners();
         void this.stopLaunchedProcess();
         rejectEndpoint(error);
       };
@@ -1181,8 +1428,14 @@ export class WebBrowserBridge {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        cleanupListeners();
+        cleanupStartupListeners();
         this.launchedEndpoint = wsUrl;
+        child.once('exit', () => {
+          if (this.launchedProcess === child) {
+            this.launchedProcess = null;
+            this.launchedEndpoint = null;
+          }
+        });
         resolveEndpoint(wsUrl);
       };
 
@@ -1194,7 +1447,11 @@ export class WebBrowserBridge {
         }
       };
 
-      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      const onStartupExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (this.launchedProcess === child) {
+          this.launchedProcess = null;
+          this.launchedEndpoint = null;
+        }
         const message =
           `Auto-launched Chromium exited before exposing a CDP endpoint (code=${String(code)}, signal=${String(signal)}). `
           + 'Check DS_BROWSER_AUTO_LAUNCH=1 environment permissions or specify DS_BROWSER_CDP_URL.';
@@ -1214,6 +1471,10 @@ export class WebBrowserBridge {
       };
 
       const onError = (error: Error) => {
+        if (this.launchedProcess === child) {
+          this.launchedProcess = null;
+          this.launchedEndpoint = null;
+        }
         const message =
           `Failed to auto-launch Chromium (${binary}): ${error.message}. `
           + 'Verify DS_BROWSER_CHROMIUM_PATH or disable DS_BROWSER_AUTO_LAUNCH=1 and set DS_BROWSER_CDP_URL.';
@@ -1251,7 +1512,7 @@ export class WebBrowserBridge {
       timer.unref?.();
 
       child.stderr?.on('data', onData);
-      child.once('exit', onExit);
+      child.once('exit', onStartupExit);
       child.once('error', onError);
     });
   }
@@ -1261,22 +1522,39 @@ export class WebBrowserBridge {
     this.launchedProcess = null;
     this.launchedEndpoint = null;
     if (child === null || child.exitCode !== null) return;
-    try {
-      child.kill('SIGTERM');
-    } catch (error) {
-      this.log(`[web-browser] failed to terminate Chromium process: ${error instanceof Error ? error.message : String(error)}`);
-      return;
-    }
-    const forceTimer = setTimeout(() => {
-      if (child.exitCode === null) {
-        try {
-          child.kill('SIGKILL');
-        } catch (error) {
-          this.log(`[web-browser] SIGKILL Chromium ignored: ${error instanceof Error ? error.message : String(error)}`);
+
+    await new Promise<void>((resolveStop) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(forceTimer);
+        child.off('exit', finish);
+        child.off('close', finish);
+        resolveStop();
+      };
+
+      const forceTimer = setTimeout(() => {
+        if (child.exitCode === null) {
+          try {
+            child.kill('SIGKILL');
+          } catch (error) {
+            this.log(`[web-browser] SIGKILL Chromium ignored: ${error instanceof Error ? error.message : String(error)}`);
+          }
         }
+        finish();
+      }, 2_000);
+      forceTimer.unref?.();
+
+      child.once('exit', finish);
+      child.once('close', finish);
+      try {
+        child.kill('SIGTERM');
+      } catch (error) {
+        this.log(`[web-browser] failed to terminate Chromium process: ${error instanceof Error ? error.message : String(error)}`);
+        finish();
       }
-    }, 2_000);
-    forceTimer.unref?.();
+    });
   }
 
   private async resolveHostAddresses(host: string): Promise<{ addresses: string[] } | { error: string }> {

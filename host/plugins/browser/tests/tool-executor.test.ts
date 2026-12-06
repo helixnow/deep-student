@@ -162,7 +162,7 @@ describe('src/chat_v2/tools/browser_executor.rs::tests', () => {
     expect(scrollProps.direction?.enum).toEqual(['up', 'down', 'left', 'right', 'top', 'bottom']);
 
     const extractProps = ((schemas.find(s => s.name === 'builtin-browser_extract_content')?.inputSchema as Record<string, unknown>)?.properties as Record<string, Record<string, unknown>>);
-    expect(extractProps.mode?.enum).toEqual(['article', 'table', 'list', 'formula', 'metadata', 'pdf_bytes']);
+    expect(extractProps.mode?.enum).toEqual(['article', 'table', 'list', 'formula', 'metadata']);
 
     const shotProps = ((schemas.find(s => s.name === 'builtin-browser_screenshot')?.inputSchema as Record<string, unknown>)?.properties as Record<string, Record<string, unknown>>);
     expect(shotProps.region?.minItems).toBe(4);
@@ -186,6 +186,21 @@ describe('src/chat_v2/tools/browser_executor.rs::tests', () => {
     })).toBe('medium');
     expect(browserToolSensitivityForCall('browser_batch', {
       actions: [{ action: 'type', ref: 'e2', text: 'ans' }, { action: 'click', ref: 'e9', element: '交卷' }],
+    })).toBe('high');
+    expect(browserToolSensitivityForCall('browser_batch', {
+      actions: [{ action: 'click', ref: 'e9', element: '確認送出' }],
+    })).toBe('high');
+    expect(browserToolSensitivityForCall('browser_batch', {
+      actions: [{ action: 'click', ref: 'e9', element: 'Publish Post' }],
+    })).toBe('high');
+    expect(browserToolSensitivityForCall('browser_batch', {
+      actions: [{ action: 'type', ref: 'e2', text: 'q', submit: true }],
+    })).toBe('high');
+    expect(browserToolSensitivityForCall('browser_batch', {
+      actions: [{ action: 'press_key', key: 'Enter' }],
+    })).toBe('high');
+    expect(browserToolSensitivityForCall('browser_batch', {
+      actions: [{ action: 'click', ref: 'e9' }],
     })).toBe('high');
 
     const summary = formatBrowserBatchApprovalSummary({

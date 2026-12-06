@@ -31,6 +31,8 @@ export interface BrowserPointPromptPayload {
   viewportWidth: number;
   viewportHeight: number;
   capturedAt: string;
+  /** 由对话区接收方同步调用以确认已挂载选区图片芯片，杜绝假成功。 */
+  acknowledge?: (accepted: boolean) => void;
 }
 
 export interface BrowserRegionPickerOverlayProps {
@@ -41,7 +43,7 @@ export interface BrowserRegionPickerOverlayProps {
   pageUrl: string;
   pageTitle: string;
   onCancel: () => void;
-  onConfirm: (payload: BrowserPointPromptPayload) => void;
+  onConfirm: (payload: BrowserPointPromptPayload, acknowledged: boolean) => void;
 }
 
 const MAX_EXPORT_EDGE = 1024;
@@ -310,6 +312,10 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
             safeH,
           );
     const cropped = cropFrozenImage(imageRef.current, imageDataUrl, cropRect, safeW, safeH);
+    let acknowledged = false;
+    const acknowledge = (accepted: boolean) => {
+      if (accepted) acknowledged = true;
+    };
     const payload: BrowserPointPromptPayload = {
       kind: selectionKind,
       pageUrl,
@@ -319,13 +325,14 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
       viewportWidth: safeW,
       viewportHeight: safeH,
       capturedAt: new Date().toISOString(),
+      acknowledge,
     };
     try {
       window.dispatchEvent(new CustomEvent(BROWSER_POINT_PROMPT_SELECTED_EVENT, { detail: payload }));
     } catch {
       // Ignore event dispatch failure in isolated test sandboxes.
     }
-    onConfirm(payload);
+    onConfirm(payload, acknowledged);
   }, [imageDataUrl, onConfirm, pageTitle, pageUrl, safeH, safeW, selection, selectionKind]);
 
   if (!open) return null;

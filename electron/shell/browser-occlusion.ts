@@ -217,6 +217,7 @@ export class MacInputOcclusionHost {
   private readonly overlay: Pointer;
   private readonly mainView: Pointer;
   private pendingRevision = 0;
+  private windowClosed = false;
 
   private constructor(contentView: Pointer, overlay: Pointer, mainView: Pointer) {
     this.contentView = contentView;
@@ -236,8 +237,17 @@ export class MacInputOcclusionHost {
     sendUnsignedLong(a, overlay, 'setAutoresizingMask:', WIDTH_SIZABLE | HEIGHT_SIZABLE);
     sendPointerArg(a, contentView, 'addSubview:', overlay);
     const host = new MacInputOcclusionHost(contentView, overlay, mainView);
+    window.once('closed', () => {
+      host.handleWindowClosed();
+    });
     host.raise();
     return host;
+  }
+
+  private handleWindowClosed(): void {
+    this.windowClosed = true;
+    this.pendingRevision += 1;
+    states.delete(this.overlay as bigint);
   }
 
   scaleFactor(): number {
@@ -284,7 +294,7 @@ export class MacInputOcclusionHost {
 
   remove(): void {
     this.pendingRevision += 1;
-    if (!isNil(this.overlay)) {
+    if (!this.windowClosed && !isNil(this.overlay)) {
       const a = loadObjCApi();
       a.send('void', [])(this.overlay, a.sel('removeFromSuperview'));
     }

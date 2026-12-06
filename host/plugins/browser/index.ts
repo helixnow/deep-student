@@ -68,7 +68,8 @@ export default definePlugin({
       'browser_scroll', 'browser_screenshot', 'browser_list_tabs', 'browser_new_tab', 'browser_switch_tab',
       'browser_close_tab', 'browser_extract_content', 'browser_remote_input', 'browser_get_host_facts',
       'browser_save_page_to_vfs', 'browser_import_download_to_vfs', 'browser_handle_dialog',
-      'browser_grant_local_access', 'browser_capture_region'],
+      'browser_grant_local_access', 'browser_capture_region',
+      'browser_screencast_ack', 'browser_reconnect_remote'],
   },
   inject: ['settings', 'storage', 'log', 'featureFlags'],
   apply(ctx) {
@@ -217,7 +218,66 @@ export default definePlugin({
               const markdown = typeof obj.markdown === 'string'
                 ? obj.markdown
                 : (typeof extracted === 'string' ? extracted : '');
-              return { url, title, markdown };
+              const metaTags: Array<{ name?: string | null; property?: string | null; content?: string | null }> = [];
+              let html: string | null = typeof obj.html === 'string' ? obj.html : null;
+              try {
+                const metaRaw = await browserService.extractContent(request.sessionId, { mode: 'metadata' });
+                if (metaRaw !== null && typeof metaRaw === 'object' && !Array.isArray(metaRaw)) {
+                  const m = metaRaw as Record<string, JsonValue>;
+                  if (typeof m.html === 'string' && html === null) html = m.html;
+                  if (Array.isArray(m.metaTags)) {
+                    for (const tag of m.metaTags) {
+                      if (tag !== null && typeof tag === 'object' && !Array.isArray(tag)) {
+                        const t = tag as Record<string, JsonValue>;
+                        metaTags.push({
+                          name: typeof t.name === 'string' ? t.name : null,
+                          property: typeof t.property === 'string' ? t.property : null,
+                          content: typeof t.content === 'string' ? t.content : null,
+                        });
+                      }
+                    }
+                  }
+                  const metaObj = m.metadata !== null && typeof m.metadata === 'object' && !Array.isArray(m.metadata)
+                    ? m.metadata as Record<string, JsonValue>
+                    : m;
+                  if (typeof metaObj.title === 'string' && metaObj.title.trim() !== '') {
+                    metaTags.push({ name: 'citation_title', content: metaObj.title.trim() });
+                  }
+                  if (Array.isArray(metaObj.authors)) {
+                    for (const author of metaObj.authors) {
+                      if (typeof author === 'string' && author.trim() !== '') {
+                        metaTags.push({ name: 'citation_author', content: author.trim() });
+                      }
+                    }
+                  } else if (typeof metaObj.authors === 'string' && metaObj.authors.trim() !== '') {
+                    for (const author of metaObj.authors.split(/[,;]/)) {
+                      if (author.trim() !== '') {
+                        metaTags.push({ name: 'citation_author', content: author.trim() });
+                      }
+                    }
+                  }
+                  if (typeof metaObj.doi === 'string' && metaObj.doi.trim() !== '') {
+                    metaTags.push({ name: 'citation_doi', content: metaObj.doi.trim() });
+                  }
+                  if (typeof metaObj.year === 'string' && metaObj.year.trim() !== '') {
+                    metaTags.push({ name: 'citation_publication_date', content: metaObj.year.trim() });
+                  }
+                  if (typeof metaObj.venue === 'string' && metaObj.venue.trim() !== '') {
+                    metaTags.push({ name: 'citation_journal_title', content: metaObj.venue.trim() });
+                  }
+                }
+              } catch (metaError) {
+                ctx.log?.logger?.('dstu_browser_agent')?.debug?.(
+                  `[BrowserLearningBridge] metadata extraction skipped: ${metaError instanceof Error ? metaError.message : String(metaError)}`,
+                );
+              }
+              return {
+                url,
+                title,
+                markdown,
+                ...(html !== null ? { html } : {}),
+                ...(metaTags.length > 0 ? { metaTags } : {}),
+              };
             },
           },
           {
@@ -699,14 +759,32 @@ export default definePlugin({
         try {
           assertTrustedAppUiCaller('browser_grant_local_access', call);
           await browserService.assertGatesOpen();
-          return browserService.grantLocalAccess(args.origin, args.scope);
+          return await browserService.grantLocalAccess(args.origin, args.scope);
         } catch (error) { return browserFail(error); }
       });
-    ctx.commands.register<{ sessionId?: string | null; rect: BrowserCaptureRegionRect }>(
+    ctx.commands.register<{ sessionId?: string | null; rect?: BrowserCaptureRegionRect | null }>(
       'browser_capture_region', async (args, call): Promise<BrowserCaptureRegionResult> => {
         try {
           assertTrustedAppUiCaller('browser_capture_region', call);
-          return await browserService.captureRegion(args.sessionId ?? null, args.rect);
+          return await browserService.captureRegion(args?.sessionId ?? null, args?.rect ?? null);
+        } catch (error) { return browserFail(error); }
+      });
+    ctx.commands.register<{ sessionId?: string | null; frameSeq?: number | null }>(
+      'browser_screencast_ack', async args => {
+        try {
+          return await browserService.screencastAck({
+            sessionId: args?.sessionId ?? null,
+            frameSeq: args?.frameSeq ?? null,
+          });
+        } catch (error) { return browserFail(error); }
+      });
+    ctx.commands.register<{ sessionId?: string | null }>(
+      'browser_reconnect_remote', async args => {
+        try {
+          const state = await browserService.reconnectRemote(args?.sessionId ?? null);
+          return stateResult(
+            state, browserService.getHistoryEntries(state.id), platform, browserService.agentAutomationSupported(),
+          );
         } catch (error) { return browserFail(error); }
       });
     registerSearchSettings(ctx, () => {

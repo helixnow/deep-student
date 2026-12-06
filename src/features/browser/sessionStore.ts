@@ -81,6 +81,8 @@ export interface BrowserSessionStore extends BrowserSessionState {
   hideContent: () => Promise<void>;
   ensureContent: () => Promise<boolean>;
   clearError: () => void;
+  dismissDownloadNotice: () => void;
+  dismissLocalOriginPrompt: () => void;
   reset: () => void;
 }
 
@@ -176,6 +178,8 @@ export const INITIAL_BROWSER_SESSION_STATE: BrowserSessionState = {
   handbackBusy: false,
   remoteDisconnected: false,
   remoteDisconnectReason: null,
+  pendingDownloadNotice: null,
+  pendingLocalOriginPrompt: null,
 };
 
 function parseLaunchPayload(payload: unknown): BrowserLaunchPayload | null {
@@ -898,6 +902,10 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
   },
 
   clearError: () => set({ lastError: null, error: null }),
+
+  dismissDownloadNotice: () => set({ pendingDownloadNotice: null }),
+
+  dismissLocalOriginPrompt: () => set({ pendingLocalOriginPrompt: null }),
 
   reset: () => {
     snapshotGeneration += 1;

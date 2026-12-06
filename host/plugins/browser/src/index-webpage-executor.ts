@@ -624,7 +624,10 @@ export class IndexWebpageToolExecutor {
         'Use a current VFS folder ID or omit folder_id to save at the root.', false);
     }
 
-    const needsBlob = existing === null || existing.status !== 'active';
+    const disposition: 'Created' | 'Existing' | 'Restored' = existing === null
+      ? 'Created'
+      : existing.status === 'active' ? 'Existing' : 'Restored';
+    const needsBlob = existing === null || existing.blobHash === null;
     let blobHash = existing?.blobHash ?? null;
     if (needsBlob) {
       const blob = repos.blobs.storeBlob(
@@ -671,7 +674,35 @@ export class IndexWebpageToolExecutor {
         trust_origin: 'web_untrusted',
       },
     };
-    updateResourceMetadata(conn, resourceId, JSON.stringify(metadata), Date.now());
+    if (disposition !== 'Existing') {
+      updateResourceMetadata(conn, resourceId, JSON.stringify(metadata), Date.now());
+    } else {
+      const currentRes = typeof repos.resources.getResource === 'function'
+        ? repos.resources.getResource(conn, resourceId)
+        : null;
+      const rawMeta = currentRes !== null
+        ? ((currentRes as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
+          ?? (currentRes as unknown as { metadata?: unknown }).metadata)
+        : null;
+      let currentObj: Record<string, unknown> | null = null;
+      if (typeof rawMeta === 'string') {
+        try { currentObj = JSON.parse(rawMeta) as Record<string, unknown>; }
+        catch (parseErr) { this.log('debug', `[IndexWebpageToolExecutor] existing metadata parse skipped: ${errorText(parseErr)}`); }
+      } else if (rawMeta !== null && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
+        currentObj = rawMeta as Record<string, unknown>;
+      }
+      const existingExtra = currentObj?.extra !== null && typeof currentObj?.extra === 'object' && !Array.isArray(currentObj?.extra)
+        ? (currentObj.extra as Record<string, unknown>)
+        : null;
+      if (existingExtra?.trust_origin !== 'web_untrusted') {
+        const nextExtra = (metadata.extra ?? {}) as Record<string, unknown>;
+        const merged = {
+          ...(currentObj ?? metadata),
+          extra: { ...(existingExtra ?? {}), ...nextExtra },
+        };
+        updateResourceMetadata(conn, resourceId, JSON.stringify(merged), Date.now());
+      }
+    }
     const units = unitBuilder.syncResourceUnits({
       resourceId,
       resourceType: 'file',
@@ -687,7 +718,7 @@ export class IndexWebpageToolExecutor {
       file,
       resourceId,
       unitsCreated: units.length,
-      disposition: existing === null ? 'Created' : existing.status === 'active' ? 'Existing' : 'Restored',
+      disposition,
     };
   }
 }

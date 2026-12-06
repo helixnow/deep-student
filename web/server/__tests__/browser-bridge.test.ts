@@ -662,5 +662,170 @@ describe('WebBrowserBridge', () => {
         autoLaunchEnv: 'DS_BROWSER_AUTO_LAUNCH=1',
       });
     });
+
+    it('rejects non-loopback desktop.workbenchBrowserCdpUrl endpoints (A2-M1)', async () => {
+      const nonLoopbackUrl = `http://${['192', '168', '1', '50'].join('.')}:9222`;
+      const bridge = new WebBrowserBridge({
+        cdpUrl: '',
+        autoLaunch: false,
+        resolveConfiguredCdpUrl: async () => nonLoopbackUrl,
+      });
+      await expect(
+        bridge.handleShellRequest('browser.createContentWindow', {
+          url: 'https://example.com',
+          profileDir: '/tmp/profile',
+        }),
+      ).rejects.toThrow(/local loopback host/i);
+    });
+
+    it('aborts in-flight reconnect when destroyContentWindow advances surfaceGeneration (A1-High-1)', async () => {
+      const sockets: TestCdpSocket[] = [];
+      let resolveSecondCreate!: () => void;
+      const reconnectedEvents: Array<Record<string, unknown>> = [];
+      let createCount = 0;
+
+      const bridge = new WebBrowserBridge({
+        cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test',
+        reconnect: { enabled: true, maxAttempts: 2, baseDelayMs: 10, maxDelayMs: 20 },
+        surfaceFactory: (opts) => {
+          const sock = new TestCdpSocket();
+          sockets.push(sock);
+          const surface = new RemoteCdpBrowserSurface({ ...opts, webSocketFactory: () => sock });
+          createCount += 1;
+          if (createCount === 2) {
+            const origCreate = surface.createContentWindow.bind(surface);
+            vi.spyOn(surface, 'createContentWindow').mockImplementation(async (createOpts) => {
+              await new Promise<void>((resolve) => { resolveSecondCreate = resolve; });
+              return origCreate(createOpts);
+            });
+          }
+          return surface;
+        },
+        onSurfaceReconnected: (payload) => reconnectedEvents.push({ ...payload }),
+      });
+
+      await bridge.handleShellRequest('browser.createContentWindow', {
+        url: 'https://example.com',
+        profileDir: '/tmp/profile',
+        browserSessionId: 'bsess-gen',
+      });
+
+      const closeListeners = (sockets[0] as unknown as { listeners: Map<string, Set<(e: unknown) => void>> }).listeners.get('close');
+      for (const fn of closeListeners ?? []) fn({});
+
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(typeof resolveSecondCreate).toBe('function');
+
+      await bridge.handleShellRequest('browser.destroyContentWindow', {});
+      resolveSecondCreate();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      expect(reconnectedEvents).toHaveLength(0);
+      expect(bridge.hasActiveSurface()).toBe(false);
+      await bridge.dispose();
+    });
+
+    it('routes all P3 WebUI shell ops, screencastAck timestamp fallback, and remoteInput buttons mask', async () => {
+      class ExtendedTestCdpSocket extends TestCdpSocket {
+        override send(data: string): void {
+          const parsed = JSON.parse(data) as { id: number; method: string; params?: Record<string, unknown> };
+          if (parsed.method === 'DOM.getNodeForLocation') {
+            this.sent.push(parsed);
+            queueMicrotask(() => this.emitMessage({ id: parsed.id, result: { backendNodeId: 42, nodeId: 7 } }));
+            return;
+          }
+          if (parsed.method === 'DOM.describeNode') {
+            this.sent.push(parsed);
+            queueMicrotask(() =>
+              this.emitMessage({ id: parsed.id, result: { node: { nodeName: 'BUTTON', attributes: ['aria-label', 'Save'] } } }),
+            );
+            return;
+          }
+          if (parsed.method === 'Accessibility.getPartialAXTree') {
+            this.sent.push(parsed);
+            queueMicrotask(() =>
+              this.emitMessage({
+                id: parsed.id,
+                result: { nodes: [{ nodeId: 'ax1', backendDOMNodeId: 101, role: { value: 'button' }, name: { value: 'Go' } }] },
+              }),
+            );
+            return;
+          }
+          if (parsed.method === 'Runtime.evaluate') {
+            const expr = String(parsed.params?.expression ?? '');
+            if (expr === 'document.readyState') {
+              this.sent.push(parsed);
+              queueMicrotask(() => this.emitMessage({ id: parsed.id, result: { result: { value: 'complete' } } }));
+              return;
+            }
+            if (expr.includes('role="dialog"')) {
+              this.sent.push(parsed);
+              queueMicrotask(() =>
+                this.emitMessage({ id: parsed.id, result: { result: { value: [{ role: 'dialog', label: 'Confirm' }] } } }),
+              );
+              return;
+            }
+          }
+          super.send(data);
+        }
+      }
+      const sock = new ExtendedTestCdpSocket();
+
+      const bridge = new WebBrowserBridge({
+        cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test',
+        surfaceFactory: (opts) => new RemoteCdpBrowserSurface({ ...opts, webSocketFactory: () => sock }),
+      });
+
+      await bridge.handleShellRequest('browser.createContentWindow', {
+        url: 'https://example.com',
+        profileDir: '/tmp/profile',
+        browserSessionId: 'bsess-ops',
+      });
+
+      expect(await bridge.handleShellRequest('browser.setModalPlaceholder', { active: true })).toEqual({
+        applied: false,
+        reason: 'webui_unsupported',
+      });
+
+      const grant = await bridge.handleShellRequest('browser.grantLocalAccess', {
+        origin: 'http://localhost:5173',
+        scope: 'session',
+      });
+      expect(grant).toMatchObject({ ok: true, origin: 'http://localhost:5173', scope: 'loopback' });
+      expect(await bridge.handleShellRequest('browser.listLocalAccessGrants', {})).toEqual([
+        expect.objectContaining({ origin: 'http://localhost:5173', scope: 'loopback' }),
+      ]);
+      expect(await bridge.handleShellRequest('browser.revokeLocalAccess', { origin: 'http://localhost:5173' })).toBe(true);
+
+      const hl = await bridge.handleShellRequest('browser.highlightRef', { backendNodeId: 101, durationMs: 0 });
+      expect(hl).toMatchObject({ ok: true, backendNodeId: 101 });
+      const region = await bridge.handleShellRequest('browser.captureRegion', {
+        rect: { x: 10, y: 20, width: 100, height: 80 },
+        maxWidth: 100,
+      });
+      expect(region).toMatchObject({ available: true, width: 100, height: 80 });
+      const node = await bridge.handleShellRequest('browser.getNodeForLocation', { x: 10, y: 20 });
+      expect(node).toMatchObject({ found: true, backendDOMNodeId: 42, tagName: 'button' });
+      const modal = await bridge.handleShellRequest('browser.hasNewModalDialog', { prevDialogCount: 0 });
+      expect(modal).toMatchObject({ hasNewModal: true, currentCount: 1 });
+      const stable = await bridge.handleShellRequest('browser.waitForStability', { timeoutMs: 200, quietMs: 50 });
+      expect(stable).toMatchObject({ ok: true, stable: true });
+
+      expect(await bridge.handleShellRequest('browser.screencastAck', { timestamp: Date.now() })).toBeNull();
+
+      await bridge.handleShellRequest('browser.remoteInput', {
+        type: 'mouseMoved',
+        x: 50,
+        y: 60,
+        buttons: 1,
+      });
+      expect(
+        sock.sent.some(
+          (m) => m.method === 'Input.dispatchMouseEvent' && m.params?.type === 'mouseMoved' && m.params?.buttons === 1,
+        ),
+      ).toBe(true);
+
+      await bridge.dispose();
+    });
   });
 });

@@ -78,7 +78,7 @@ const BATCH_TOOL = 'browser_batch';
 const SAVE_PAGE_TOOL = 'browser_save_page';
 const IMPORT_DOWNLOAD_TOOL = 'browser_import_download';
 
-const EXTRACT_CONTENT_MODES = new Set(['article', 'table', 'list', 'formula', 'metadata', 'pdf_bytes']);
+const EXTRACT_CONTENT_MODES = new Set(['article', 'table', 'list', 'formula', 'metadata']);
 
 /** The subset of `BrowserRuntimeService` the agent executor consumes. */
 export interface BrowserToolService {
@@ -123,6 +123,16 @@ export interface BrowserToolService {
   waitFor?(sessionId: string, options: BrowserWaitOptions): Promise<JsonValue>;
   waitForPageStability?(sessionId: string, options?: PageStabilityOptions): Promise<PageStabilityResult>;
   handleDialog?(sessionId: string, options: { accept: boolean; promptText?: string }): Promise<JsonValue>;
+  highlightRef?(sessionId: string, ref: string): Promise<void>;
+  hideHighlight?(sessionId: string): Promise<void>;
+  verifyRefSemantics?(
+    sessionId: string,
+    params: { ref: string; expectedRole: string; expectedName: string },
+  ): Promise<{ ok: boolean; actualRole?: string; actualName?: string; reason?: string } | null>;
+  hasNewModalDialog?(
+    sessionId: string,
+    prevDialogCount?: number,
+  ): Promise<{ hasNew: boolean; currentCount: number; dialogs?: string[] } | null>;
   savePageToVfs?(request: BrowserSavePageRequest): Promise<BrowserSavePageResult>;
   importDownloadToVfs?(request: BrowserImportDownloadRequest): Promise<BrowserImportDownloadResult>;
   extractContent?(sessionId: string, options?: { maxChars?: number; startIndex?: number; mode?: string }): Promise<JsonValue>;
@@ -403,8 +413,8 @@ interface ParsedSnapshotSemantics {
   dialogs: Set<string>;
 }
 
-const SNAPSHOT_REF_PREFIX_RE = /^\s*(?:[-*]\s+)?\[(?:ref=)?(e[0-9]+)\]\s+([a-zA-Z0-9_-]+)(?:\s+"([^"]*)")?/;
-const SNAPSHOT_REF_SUFFIX_RE = /^\s*(?:[-*]\s+)?([a-zA-Z0-9_-]+)(?:\s+"([^"]*)")?[^\n]*?\[(?:ref=)?(e[0-9]+)\]/;
+const SNAPSHOT_REF_PREFIX_RE = /^\s*(?:[-*]\s+)?\[(?:ref=)?(e[0-9]+)\]\s+([a-zA-Z0-9_-]+)(?:\s+"((?:[^"\\]|\\.)*)")?/;
+const SNAPSHOT_REF_SUFFIX_RE = /^\s*(?:[-*]\s+)?([a-zA-Z0-9_-]+)(?:\s+"((?:[^"\\]|\\.)*)")?[^\n]*?\[(?:ref=)?(e[0-9]+)\]/;
 const SNAPSHOT_DIALOG_RE = /\brole\s*=\s*["']?(alertdialog|dialog)["']?|^\s*(?:[-*]\s+)?(?:\[(?:ref=)?e[0-9]+\]\s+)?(alertdialog|dialog)\b/i;
 
 function parseSnapshotSemantics(rawSnapshot: string): ParsedSnapshotSemantics {
@@ -538,12 +548,45 @@ export class BrowserToolExecutor {
     }
   }
 
+  private async withRefHighlight<T>(
+    service: BrowserToolService,
+    sessionId: string,
+    ref: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    if (typeof service.highlightRef === 'function') {
+      try {
+        await service.highlightRef(sessionId, ref);
+      } catch (error) {
+        this.log('warn', `[BrowserToolExecutor] highlightRef(${ref}) failed: ${errorText(error)}`);
+      }
+    }
+    try {
+      return await operation();
+    } finally {
+      if (typeof service.hideHighlight === 'function') {
+        try {
+          await service.hideHighlight(sessionId);
+        } catch (error) {
+          this.log('warn', `[BrowserToolExecutor] hideHighlight failed: ${errorText(error)}`);
+        }
+      }
+    }
+  }
+
   private async verifySessionAccessForChat(
     service: BrowserToolService,
     toolName: string,
     args: Record<string, JsonValue>,
     chatSessionId: string,
     initialGeneration?: number,
+    delegatedShareGrant?: {
+      grantId: string;
+      parentSessionId: string;
+      browserSessionId: string;
+      tabId?: string | null;
+      mode?: string;
+    } | null,
   ): Promise<void> {
     this.assertNotTakenOver(service, toolName, initialGeneration);
     const state = service.getActiveState();
@@ -552,6 +595,20 @@ export class BrowserToolExecutor {
     const shared = state.sharedTab ?? null;
     if (shared !== null) {
       if (shared.chatSessionId !== chatSessionId) {
+        const delegatedMatch = delegatedShareGrant !== null
+          && delegatedShareGrant !== undefined
+          && delegatedShareGrant.browserSessionId === state.id
+          && delegatedShareGrant.parentSessionId === shared.chatSessionId
+          && (!delegatedShareGrant.tabId || delegatedShareGrant.tabId === shared.tabId);
+        if (delegatedMatch) {
+          if (isMutatingBrowserTool(toolName, args)) {
+            throw formatToolError(
+              'BROWSER_UNAUTHORIZED',
+              '当前仅持有父对话共享标签页的只读委托（delegatedShareGrant），禁止执行写入或交互操作',
+            );
+          }
+          return;
+        }
         if (toolName === OPEN_TOOL && optionalBoolean(args, 'new_context', false)) return;
         throw formatToolError(
           'BROWSER_UNAUTHORIZED',
@@ -619,6 +676,19 @@ export class BrowserToolExecutor {
     }
 
     if (state.chatSessionId !== chatSessionId) {
+      const delegatedMatch = delegatedShareGrant !== null
+        && delegatedShareGrant !== undefined
+        && delegatedShareGrant.browserSessionId === state.id
+        && delegatedShareGrant.parentSessionId === state.chatSessionId;
+      if (delegatedMatch) {
+        if (isMutatingBrowserTool(toolName, args)) {
+          throw formatToolError(
+            'BROWSER_UNAUTHORIZED',
+            '当前仅持有父对话的只读委托（delegatedShareGrant），禁止执行写入或交互操作',
+          );
+        }
+        return;
+      }
       if (toolName === OPEN_TOOL) return;
       throw formatToolError(
         'BROWSER_UNAUTHORIZED',
@@ -834,10 +904,10 @@ export class BrowserToolExecutor {
     if (state === null) throw formatToolError('BROWSER_NO_CONTEXT', '请先调用 browser_open');
     let result: JsonValue;
     if ('ref' in target) {
-      result = await this.bridgeMaybeTakeover(
+      result = await this.withRefHighlight(service, state.id, target.ref, () => this.bridgeMaybeTakeover(
         service,
         () => (clickOptions === undefined ? service.click(state.id, target.ref) : service.click(state.id, target.ref, clickOptions)),
-      );
+      ));
     } else {
       if (typeof service.clickAt !== 'function') {
         throw formatToolError('BROWSER_BRIDGE_UNSUPPORTED', '当前浏览器面不支持按坐标点击');
@@ -882,10 +952,10 @@ export class BrowserToolExecutor {
     const service = this.service();
     const state = service.getActiveState();
     if (state === null) throw formatToolError('BROWSER_NO_CONTEXT', '请先调用 browser_open');
-    const result = await this.bridgeMaybeTakeover(
+    const result = await this.withRefHighlight(service, state.id, ref, () => this.bridgeMaybeTakeover(
       service,
       () => (clear ? service.type(state.id, ref, text, submit, clear) : service.type(state.id, ref, text, submit)),
-    );
+    ));
     const output: Record<string, JsonValue> = {
       ok: true,
       action: 'type',
@@ -920,7 +990,9 @@ export class BrowserToolExecutor {
     if (typeof service.hover !== 'function') {
       throw formatToolError('BROWSER_BRIDGE_UNSUPPORTED', '当前浏览器面不支持悬停操作');
     }
-    const result = await this.bridgeMaybeTakeover(service, () => service.hover!(state.id, target));
+    const result = 'ref' in target
+      ? await this.withRefHighlight(service, state.id, target.ref, () => this.bridgeMaybeTakeover(service, () => service.hover!(state.id, target)))
+      : await this.bridgeMaybeTakeover(service, () => service.hover!(state.id, target));
     const output: Record<string, JsonValue> = {
       ok: true,
       action: 'hover',
@@ -998,9 +1070,9 @@ export class BrowserToolExecutor {
     if (typeof service.selectOption !== 'function') {
       throw formatToolError('BROWSER_BRIDGE_UNSUPPORTED', '当前浏览器面不支持下拉选择操作');
     }
-    const result = await this.bridgeMaybeTakeover(
+    const result = await this.withRefHighlight(service, state.id, ref, () => this.bridgeMaybeTakeover(
       service, () => service.selectOption!(state.id, ref, rawValues),
-    );
+    ));
     const output: Record<string, JsonValue> = {
       ok: true,
       action: 'select_option',
@@ -1088,7 +1160,7 @@ export class BrowserToolExecutor {
     if (rawMode !== undefined && rawMode !== '' && !EXTRACT_CONTENT_MODES.has(rawMode)) {
       throw formatToolError(
         'BROWSER_INVALID_ARGS',
-        'mode 必须为 article、table、list、formula、metadata 或 pdf_bytes',
+        'mode 必须为 article、table、list、formula 或 metadata',
       );
     }
     const mode = rawMode !== undefined && rawMode !== '' ? rawMode : undefined;
@@ -1759,7 +1831,16 @@ export class BrowserToolExecutor {
       const args = argsOf(call);
       const service = this.service();
       const initialGeneration = service.getTakeoverGeneration?.();
-      await this.verifySessionAccessForChat(service, toolName, args, ctx.ids.sessionId, initialGeneration);
+      const rawDelegated = (ctx as unknown as {
+        delegatedShareGrant?: {
+          grantId: string;
+          parentSessionId: string;
+          browserSessionId: string;
+          tabId?: string | null;
+          mode?: string;
+        } | null;
+      }).delegatedShareGrant ?? null;
+      await this.verifySessionAccessForChat(service, toolName, args, ctx.ids.sessionId, initialGeneration, rawDelegated);
       if (isMutatingBrowserTool(toolName, args)) {
         const claim = this.ensureAgentControlForMutate(toolName);
         const output = await this.executeMutating(toolName, args, ctx, initialGeneration);
@@ -1902,12 +1983,45 @@ export class BrowserToolExecutor {
     this.assertNotTakenOver(service, BATCH_TOOL, initialGeneration);
 
     const baselineUrl = normalizeUrlForNavigationCheck(initialState.url);
-    let baselineSemantics: ParsedSnapshotSemantics = { refs: new Map(), dialogs: new Set() };
+    let baselineSemantics: ParsedSnapshotSemantics;
     try {
       const baseSnap = await service.snapshot(initialState.id, MAX_SNAPSHOT_MAX_CHARS, true);
       baselineSemantics = parseSnapshotSemantics(snapshotText(baseSnap.snapshot));
-    } catch {
-      baselineSemantics = { refs: new Map(), dialogs: new Set() };
+    } catch (baselineError) {
+      // Fail-Closed: refuse to run batch actions without a verified baseline snapshot.
+      const reason = mapAnyError(baselineError);
+      return {
+        ok: false,
+        action: 'batch',
+        session_id: initialState.id,
+        url: exposedStateUrl(initialState),
+        title: boundSharedTitle(initialState.title),
+        total_steps: stepsInput.length,
+        executed_count: 0,
+        halted: true,
+        halt_code: 'BASELINE_SNAPSHOT_FAILED',
+        halt_reason: `基准快照获取失败（Fail-Closed 短路）: ${reason}`,
+        approval_summary: formatBrowserBatchApprovalSummary(args),
+        steps: stepsInput.map((step, index) => ({
+          index,
+          action: String(step.action).trim().toLowerCase(),
+          status: 'skipped_due_to_halt',
+          reason: 'BASELINE_SNAPSHOT_FAILED',
+        })),
+        snapshot: null,
+      };
+    }
+
+    let baselineModalCount: number | null = null;
+    if (typeof service.hasNewModalDialog === 'function') {
+      try {
+        const modalBase = await service.hasNewModalDialog(initialState.id, 0);
+        if (modalBase !== null) {
+          baselineModalCount = modalBase.currentCount;
+        }
+      } catch (modalInitError) {
+        this.log('warn', `[BrowserToolExecutor] baseline modal count probe failed: ${errorText(modalInitError)}`);
+      }
     }
 
     const stepResults: Array<Record<string, JsonValue>> = [];
@@ -1984,35 +2098,107 @@ export class BrowserToolExecutor {
 
       const currentState = service.getActiveState() ?? initialState;
       let currentSemantics = baselineSemantics;
+      let usedPointVerify = false;
 
       if (i > 0) {
-        try {
-          const liveSnap = await service.snapshot(currentState.id, MAX_SNAPSHOT_MAX_CHARS, true);
-          currentSemantics = parseSnapshotSemantics(snapshotText(liveSnap.snapshot));
-          if (hasNewModalDialog(baselineSemantics.dialogs, currentSemantics.dialogs)) {
+        // 1. Prefer real DOM modal dialog check (immune to interactiveOnly pruning & ref drift)
+        let modalCheckedViaDom = false;
+        if (baselineModalCount !== null && typeof service.hasNewModalDialog === 'function') {
+          try {
+            const modalCheck = await service.hasNewModalDialog(currentState.id, baselineModalCount);
+            if (modalCheck !== null) {
+              modalCheckedViaDom = true;
+              if (modalCheck.hasNew) {
+                halted = true;
+                haltCode = 'MODAL_DIALOG_OPENED';
+                haltReason = '页面出现新增模态对话框（role="dialog"/"alertdialog"），批次已自动短路';
+                stepResults.push({ index: i, action, status: 'skipped_due_to_halt', reason: haltCode });
+                continue;
+              }
+            }
+          } catch (modalError) {
             halted = true;
-            haltCode = 'MODAL_DIALOG_OPENED';
-            haltReason = '页面出现新增模态对话框（role="dialog"/"alertdialog"），批次已自动短路';
+            haltCode = 'MODAL_CHECK_FAILED';
+            haltReason = `模态框校验失败（Fail-Closed 短路）: ${mapAnyError(modalError)}`;
             stepResults.push({ index: i, action, status: 'skipped_due_to_halt', reason: haltCode });
             continue;
           }
-        } catch {
-          currentSemantics = baselineSemantics;
+        }
+
+        // 2. Prefer single-point verifyRefSemantics (~10ms, zero full-tree rebuild & zero ref drift)
+        const stepRef = typeof step.ref === 'string' && step.ref.trim() !== '' ? requireRef(step) : null;
+        if (stepRef !== null && typeof service.verifyRefSemantics === 'function') {
+          const baseEntry = baselineSemantics.refs.get(stepRef);
+          const expectedRole = typeof step.expected_role === 'string' && step.expected_role.trim() !== ''
+            ? step.expected_role.trim()
+            : (baseEntry?.role ?? '');
+          const expectedName = typeof step.expected_name === 'string' && step.expected_name.trim() !== ''
+            ? step.expected_name.trim()
+            : (baseEntry?.name ?? '');
+          try {
+            const pointResult = await service.verifyRefSemantics(currentState.id, {
+              ref: stepRef,
+              expectedRole,
+              expectedName,
+            });
+            if (pointResult !== null) {
+              usedPointVerify = true;
+              if (!pointResult.ok) {
+                halted = true;
+                haltCode = 'STALE_SEMANTIC_TARGET';
+                haltReason = pointResult.reason
+                  ?? `ref ${stepRef} 语义校验未通过（actualRole=${pointResult.actualRole ?? 'unknown'}, actualName=${pointResult.actualName ?? ''}）`;
+                stepResults.push({ index: i, action, ref: stepRef, status: 'skipped_due_to_halt', reason: haltCode });
+                continue;
+              }
+            }
+          } catch (pointError) {
+            halted = true;
+            haltCode = 'STALE_SEMANTIC_TARGET';
+            haltReason = `单点语义校验异常（Fail-Closed 短路）: ${mapAnyError(pointError)}`;
+            stepResults.push({ index: i, action, ref: stepRef, status: 'skipped_due_to_halt', reason: haltCode });
+            continue;
+          }
+        }
+
+        // 3. Fallback only when surface does not expose single-point DOM/CDP probes (Fail-Closed on error)
+        if (!modalCheckedViaDom || (stepRef !== null && !usedPointVerify)) {
+          try {
+            const liveSnap = await service.snapshot(currentState.id, MAX_SNAPSHOT_MAX_CHARS, true);
+            currentSemantics = parseSnapshotSemantics(snapshotText(liveSnap.snapshot));
+            if (!modalCheckedViaDom && hasNewModalDialog(baselineSemantics.dialogs, currentSemantics.dialogs)) {
+              halted = true;
+              haltCode = 'MODAL_DIALOG_OPENED';
+              haltReason = '页面出现新增模态对话框（role="dialog"/"alertdialog"），批次已自动短路';
+              stepResults.push({ index: i, action, status: 'skipped_due_to_halt', reason: haltCode });
+              continue;
+            }
+          } catch (liveSnapError) {
+            halted = true;
+            haltCode = 'SEMANTIC_CHECK_FAILED';
+            haltReason = `步间快照校验失败（Fail-Closed 短路）: ${mapAnyError(liveSnapError)}`;
+            stepResults.push({ index: i, action, status: 'skipped_due_to_halt', reason: haltCode });
+            continue;
+          }
         }
       }
 
       let resolvedName: string | null = null;
       if (typeof step.ref === 'string' && step.ref.trim() !== '') {
         const ref = requireRef(step);
-        const check = verifyRefSemantics(step, ref, currentSemantics, i === 0);
-        if (!check.ok) {
-          halted = true;
-          haltCode = 'STALE_SEMANTIC_TARGET';
-          haltReason = check.reason;
-          stepResults.push({ index: i, action, ref, status: 'skipped_due_to_halt', reason: haltCode });
-          continue;
+        if (!usedPointVerify) {
+          const check = verifyRefSemantics(step, ref, currentSemantics, i === 0);
+          if (!check.ok) {
+            halted = true;
+            haltCode = 'STALE_SEMANTIC_TARGET';
+            haltReason = check.reason;
+            stepResults.push({ index: i, action, ref, status: 'skipped_due_to_halt', reason: haltCode });
+            continue;
+          }
+          resolvedName = check.resolvedName;
+        } else {
+          resolvedName = baselineSemantics.refs.get(ref)?.name ?? null;
         }
-        resolvedName = check.resolvedName;
       }
 
       const runtimeTerminal = isTerminalBatchStep(step, resolvedName);
@@ -2028,10 +2214,10 @@ export class BrowserToolExecutor {
             ? { ...(doubleClick ? { doubleClick: true } : {}), ...(button !== undefined ? { button } : {}) }
             : undefined;
           if ('ref' in target) {
-            stepResult = await this.bridgeMaybeTakeover(
+            stepResult = await this.withRefHighlight(service, currentState.id, target.ref, () => this.bridgeMaybeTakeover(
               service,
               () => (clickOpts === undefined ? service.click(currentState.id, target.ref) : service.click(currentState.id, target.ref, clickOpts)),
-            );
+            ));
           } else {
             if (typeof service.clickAt !== 'function') {
               throw formatToolError('BROWSER_BRIDGE_UNSUPPORTED', '当前浏览器面不支持按坐标点击');
@@ -2047,10 +2233,10 @@ export class BrowserToolExecutor {
           const clear = optionalBoolean(step, 'clear', false);
           const submit = optionalBoolean(step, 'submit', false);
           const text = step.text;
-          stepResult = await this.bridgeMaybeTakeover(
+          stepResult = await this.withRefHighlight(service, currentState.id, ref, () => this.bridgeMaybeTakeover(
             service,
             () => (clear ? service.type(currentState.id, ref, text, submit, clear) : service.type(currentState.id, ref, text, submit)),
-          );
+          ));
         } else if (action === 'select_option') {
           const ref = requireRef(step);
           const rawValues = step.values;
@@ -2060,7 +2246,9 @@ export class BrowserToolExecutor {
           if (typeof service.selectOption !== 'function') {
             throw formatToolError('BROWSER_BRIDGE_UNSUPPORTED', '当前浏览器面不支持下拉选择操作');
           }
-          stepResult = await this.bridgeMaybeTakeover(service, () => service.selectOption!(currentState.id, ref, rawValues));
+          stepResult = await this.withRefHighlight(service, currentState.id, ref, () => this.bridgeMaybeTakeover(
+            service, () => service.selectOption!(currentState.id, ref, rawValues),
+          ));
         } else if (action === 'press_key') {
           const key = typeof step.key === 'string' && step.key.trim() !== '' ? step.key : '';
           if (key === '') throw formatToolError('BROWSER_INVALID_ARGS', '缺少 key 参数');
@@ -2076,7 +2264,9 @@ export class BrowserToolExecutor {
           if (typeof service.hover !== 'function') {
             throw formatToolError('BROWSER_BRIDGE_UNSUPPORTED', '当前浏览器面不支持悬停操作');
           }
-          stepResult = await this.bridgeMaybeTakeover(service, () => service.hover!(currentState.id, target));
+          stepResult = 'ref' in target
+            ? await this.withRefHighlight(service, currentState.id, target.ref, () => this.bridgeMaybeTakeover(service, () => service.hover!(currentState.id, target)))
+            : await this.bridgeMaybeTakeover(service, () => service.hover!(currentState.id, target));
         } else if (action === 'scroll') {
           const direction = typeof step.direction === 'string' ? step.direction : null;
           const amount = typeof step.amount === 'number' ? step.amount : null;

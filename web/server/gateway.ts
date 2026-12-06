@@ -230,7 +230,12 @@ interface PreparedExport {
 }
 
 function sanitizeUploadFileName(rawName: string): string {
-  const base = basename(rawName.trim().replace(/\\/g, '/')).replace(/[\u0000-\u001f<>:"|?*\u007f]/g, '_').replace(/[. ]+$/, '');
+  const sanitized = Array.from(basename(rawName.trim().replace(/\\/g, '/')), (ch) => {
+    const code = ch.charCodeAt(0);
+    if (code <= 0x1f || code === 0x7f || '<>:"|?*'.includes(ch)) return '_';
+    return ch;
+  }).join('');
+  const base = sanitized.replace(/[. ]+$/, '');
   if (!base || base === '.' || base === '..') return 'file.bin';
   // 文件系统按 UTF-8 字节限制单个文件名，不能按 JS UTF-16 字符数截断。
   const suffix = extname(base);

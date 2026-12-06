@@ -85,6 +85,7 @@ import { useRecentChatModels } from '../../hooks/useRecentChatModels';
 import { COMPOSER_PANEL_KEYS } from '../../core/types/common';
 import { QUEUE_HARD_CAP } from '../../core/types/queue';
 import { usePdfPageRefs } from './usePdfPageRefs';
+import { useBrowserInputBridge } from './useBrowserInputBridge';
 import { ComposerResourcePicker } from './ComposerResourcePicker';
 import {
   clearComposerDraft,
@@ -1351,6 +1352,13 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       clearAttachments,
       setPanelState,
     } = useInputBarV2(store, inputBarOptions);
+
+    useBrowserInputBridge({
+      sessionId,
+      store,
+      addAttachment,
+      setInputValue,
+    });
 
     // 手动压缩上下文（放在 useInputBarV2 之后：依赖其解构出的 isStreaming）
     const handleCompactContext = useCallback(async (focusHint?: string) => {

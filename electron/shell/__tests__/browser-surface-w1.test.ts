@@ -614,9 +614,23 @@ describe('W1::BrowserContentSurface Electron integration', () => {
     expect(revoked).toBe(true);
     expect(await handleBrowserShellRequest(surface, 'browser.listLocalAccessGrants', {})).toEqual([]);
 
+    const sessionLoopback = await handleBrowserShellRequest(surface, 'browser.grantLocalAccess', {
+      origin: 'http://localhost:5173',
+      scope: 'session',
+    });
+    expect(sessionLoopback).toMatchObject({ scope: 'loopback' });
+    await handleBrowserShellRequest(surface, 'browser.revokeLocalAccess', { origin: 'http://localhost:5173' });
+
+    const onceLocal = await handleBrowserShellRequest(surface, 'browser.grantLocalAccess', {
+      origin: 'https://intranet.example.com',
+      scope: 'once',
+    });
+    expect(onceLocal).toMatchObject({ scope: 'local' });
+    await handleBrowserShellRequest(surface, 'browser.revokeLocalAccess', { origin: 'https://intranet.example.com' });
+
     await expect(
       handleBrowserShellRequest(surface, 'browser.grantLocalAccess', { origin: 'http://localhost:5173', scope: 'wildcard' }),
-    ).rejects.toThrow('browser shell op argument scope must be loopback or local');
+    ).rejects.toThrow('browser shell op argument scope must be loopback, local, session, or once');
 
     // W2: handleDialog / hideHighlight / hasNewModalDialog / captureRegion / getNodeForLocation / extractContent(mode)
     const view = electronMocks.createdViews[0] as unknown as InstanceType<typeof electronMocks.MockWebContentsView>;

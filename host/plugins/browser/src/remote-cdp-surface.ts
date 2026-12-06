@@ -8,9 +8,17 @@
  */
 
 import type { IpAddress } from '../../../platform/net-policy/api.ts';
-import { isInternalIp, parseIp } from '../../../platform/net-policy/ip.ts';
 import {
-  allowNavigationWithOptions, isBlockedForAgent, navigationDenyMessage,
+  isInternalIp, isLoopbackIp, isUnspecifiedIp, parseIp,
+} from '../../../platform/net-policy/ip.ts';
+import {
+  allowNavigationWithOptions,
+  isBlockedForAgent,
+  matchesLocalAccessGrant,
+  navigationDenyMessage,
+  validateLocalAccessGrant,
+  type LocalAccessGrant,
+  type LocalAccessScope,
 } from '../../../platform/net-policy/navigation.ts';
 import type {
   AgentNavigationPolicy, BrowserSurfaceCreateOptions, BrowserSurfaceHost, SurfaceEventCallbacks,
@@ -33,6 +41,7 @@ export type BrowserRemoteInputEvent =
       x: number;
       y: number;
       button?: 'left' | 'middle' | 'right';
+      buttons?: number;
       modifiers?: number;
       clickCount?: number;
     }
@@ -57,6 +66,7 @@ export type BrowserRemoteInputEvent =
       x?: number;
       y?: number;
       button?: 'left' | 'middle' | 'right';
+      buttons?: number;
       clickCount?: number;
       deltaX?: number;
       deltaY?: number;
@@ -364,6 +374,53 @@ function defaultWebSocketFactory(url: string): RemoteCdpWebSocketLike {
   return new Ctor(url) as unknown as RemoteCdpWebSocketLike;
 }
 
+const CLOUD_METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata',
+  'instance-data',
+]);
+
+function isLinkLocalOrMetadataIp(address: IpAddress): boolean {
+  if (isUnspecifiedIp(address)) return true;
+  if (address.version === 4) {
+    const [a, b, c, d] = address.octets;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+    return false;
+  }
+  const [s0, s1, s2, s3, s4, s5, s6, s7] = address.segments;
+  if ((s0 & 0xffc0) === 0xfe80) return true; // IPv6 link-local fe80::/10
+  if (s0 === 0xfd00 && s1 === 0x0ec2 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0x0254) {
+    return true; // AWS IMDSv2 IPv6 fd00:ec2::254
+  }
+  // IPv4-mapped IPv6 ::ffff:a.b.c.d
+  if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0xffff) {
+    const a = (s6 >> 8) & 0xff;
+    const b = s6 & 0xff;
+    const c = (s7 >> 8) & 0xff;
+    const d = s7 & 0xff;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  }
+  return false;
+}
+
+function isLinkLocalOrMetadataHost(host: string): boolean {
+  const normalized = host.trim().replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (CLOUD_METADATA_HOSTS.has(normalized)) return true;
+  const parsed = parseIp(normalized);
+  return parsed !== null && isLinkLocalOrMetadataIp(parsed);
+}
+
+interface AttachedSocketListeners {
+  socket: RemoteCdpWebSocketLike;
+  onOpen: () => void;
+  onError: (event: unknown) => void;
+  onClose: () => void;
+  onMessage: (event: unknown) => void;
+}
+
 export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   private readonly endpoint: string;
   private readonly commandTimeoutMs: number;
@@ -376,6 +433,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   private readonly log: (level: 'debug' | 'info' | 'warn' | 'error', message: string) => void;
 
   private ws: RemoteCdpWebSocketLike | null = null;
+  private wsListeners: AttachedSocketListeners | null = null;
   private isBrowserLevelWs = false;
   private present = false;
   private activeTargetId: string | null = null;
@@ -400,7 +458,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     agentPrivateNetworkGuard: false,
     agentAllowInsecureHttp: false,
   };
+  private readonly localAccessGrants = new Map<string, LocalAccessGrant>();
   private readonly fetchEnabledSessions = new Set<string>();
+  private fetchInterceptionFailed = false;
   private pendingDialog: BrowserJavaScriptDialogInfo | null = null;
   private highlightClearTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
@@ -591,6 +651,56 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
 
   getAgentNavigationPolicy(): AgentNavigationPolicy {
     return { ...this.navigationPolicy };
+  }
+
+  async grantLocalAccess(origin: string, scope: LocalAccessScope): Promise<JsonValue> {
+    const validated = validateLocalAccessGrant(origin, scope);
+    if (!validated.ok) {
+      throw makeBridgeError('INVALID_ARGS', validated.reason, { origin, scope });
+    }
+    if (isLinkLocalOrMetadataHost(validated.grant.host)) {
+      throw makeBridgeError(
+        'BLOCKED',
+        `link-local or cloud metadata host '${validated.grant.host}' cannot be granted local access`,
+        { origin, scope },
+      );
+    }
+    this.localAccessGrants.set(validated.grant.origin, validated.grant);
+    return {
+      ok: true,
+      origin: validated.grant.origin,
+      scope: validated.grant.scope,
+      scheme: validated.grant.scheme,
+      host: validated.grant.host,
+      port: validated.grant.port,
+    };
+  }
+
+  async revokeLocalAccess(origin: string): Promise<boolean> {
+    const trimmed = origin.trim();
+    if (trimmed === '') return false;
+    if (this.localAccessGrants.delete(trimmed)) return true;
+    try {
+      const parsed = new URL(trimmed);
+      const scheme = parsed.protocol.slice(0, -1).toLowerCase();
+      const host = parsed.hostname.replace(/\.+$/, '').toLowerCase();
+      const port = parsed.port !== '' ? Number(parsed.port) : scheme === 'http' ? 80 : 443;
+      const defaultPort = scheme === 'http' ? 80 : 443;
+      const normalized = port === defaultPort ? `${scheme}://${host}` : `${scheme}://${host}:${port}`;
+      return this.localAccessGrants.delete(normalized);
+    } catch {
+      return false;
+    }
+  }
+
+  async listLocalAccessGrants(): Promise<JsonValue> {
+    return Array.from(this.localAccessGrants.values()).map(grant => ({
+      origin: grant.origin,
+      scope: grant.scope,
+      scheme: grant.scheme,
+      host: grant.host,
+      port: grant.port,
+    }));
   }
 
   subscribe(callbacks: SurfaceEventCallbacks): () => void {
@@ -1132,7 +1242,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       let matched = true;
       if (options.loadState !== undefined) {
         const ready = await this.evalValue<string>('document.readyState');
-        if (options.loadState === 'networkidle') {
+        if (options.loadState === 'networkidle' || options.loadState === 'stable') {
           const isQuietNow = ready === 'complete' && this.inflightRequests.size === 0;
           if (isQuietNow) {
             const nowMs = Date.now();
@@ -1469,6 +1579,293 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     };
   }
 
+  /** 别名转发至 `highlightNode`，兼容直接按 ref 高亮的调用方。 */
+  async highlightRef(ref: string, durationMs?: number): Promise<JsonValue> {
+    return this.highlightNode({ ref, durationMs });
+  }
+
+  /**
+   * 基于 `document.readyState === 'complete'` 与 `this.inflightRequests.size === 0` 的真实页面稳定等待器。
+   */
+  async waitForStability(options: { timeoutMs?: number; quietMs?: number } = {}): Promise<JsonValue> {
+    this.ensureSessionReady();
+    const timeoutMs = Math.max(100, Math.min(30_000, options.timeoutMs ?? 5_000));
+    const quietTargetMs = Math.max(50, Math.min(5_000, options.quietMs ?? 400));
+    const started = Date.now();
+    const deadline = started + timeoutMs;
+    let quietSince: number | null = null;
+
+    for (;;) {
+      const ready = await this.evalValue<string>('document.readyState');
+      const inflight = this.inflightRequests.size;
+      const isQuietNow = ready === 'complete' && inflight === 0;
+      if (isQuietNow) {
+        const nowMs = Date.now();
+        if (quietSince === null) quietSince = nowMs;
+        const quietElapsed = nowMs - Math.max(quietSince, this.lastNetworkActivityAt);
+        if (quietElapsed >= quietTargetMs) {
+          return {
+            ok: true,
+            stable: true,
+            elapsedMs: nowMs - started,
+            inflightRequests: inflight,
+            readyState: ready ?? null,
+          };
+        }
+      } else {
+        quietSince = null;
+      }
+      if (Date.now() >= deadline) {
+        return {
+          ok: true,
+          stable: false,
+          timedOut: true,
+          elapsedMs: Date.now() - started,
+          inflightRequests: this.inflightRequests.size,
+          readyState: ready ?? null,
+        };
+      }
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 60));
+    }
+  }
+
+  async verifyRefSemantics(options: {
+    ref: string;
+    expectedRole: string;
+    expectedName: string;
+  }): Promise<JsonValue> {
+    this.ensureSessionReady();
+    const { ref, expectedRole, expectedName } = options;
+    const entry = this.requireRefEntry(ref);
+    let actualRole = '';
+    let actualName = '';
+    let resolved = false;
+
+    try {
+      const partial = await this.sendSessionCdp<{ nodes?: CdpAXNode[] }>('Accessibility.getPartialAXTree', {
+        backendNodeId: entry.backendDOMNodeId,
+        fetchRelatives: false,
+      });
+      const nodes = Array.isArray(partial?.nodes) ? partial.nodes : [];
+      const matched =
+        nodes.find((n) => n.backendDOMNodeId === entry.backendDOMNodeId) ??
+        nodes.find((n) => n.ignored !== true) ??
+        nodes[0];
+      if (matched) {
+        actualRole = typeof matched.role?.value === 'string' ? matched.role.value : '';
+        actualName = typeof matched.name?.value === 'string' ? matched.name.value : '';
+        resolved = true;
+      }
+    } catch (error) {
+      this.log('debug', `[remote-cdp] getPartialAXTree fallback during verifyRefSemantics: ${String(error)}`);
+    }
+
+    if (!resolved) {
+      try {
+        const described = await this.sendSessionCdp<{ node?: { nodeName?: string; attributes?: unknown } }>(
+          'DOM.describeNode',
+          { backendNodeId: entry.backendDOMNodeId },
+        );
+        if (described?.node) {
+          const attrs = parseAttributes(described.node.attributes);
+          actualRole = (attrs.get('role') ?? described.node.nodeName ?? '').toLowerCase();
+          actualName = (attrs.get('aria-label') ?? attrs.get('title') ?? attrs.get('placeholder') ?? '').trim();
+          resolved = true;
+        }
+      } catch (error) {
+        this.log('debug', `[remote-cdp] describeNode failed during verifyRefSemantics: ${String(error)}`);
+      }
+    }
+
+    const normRole = (value: string): string => value.trim().toLowerCase();
+    const normName = (value: string): string => value.replace(/\s+/g, ' ').trim().toLowerCase();
+    const roleMatches = normRole(expectedRole) === '' || normRole(actualRole) === normRole(expectedRole);
+    const nameMatches = normName(actualName) === normName(expectedName);
+
+    if (!resolved || !roleMatches || !nameMatches) {
+      throw makeBridgeError(
+        'STALE_SEMANTIC_TARGET',
+        `semantic target drifted for ${ref}: expected (${expectedRole}, "${expectedName}"), got (${actualRole}, "${actualName}")`,
+        {
+          ref,
+          expectedRole,
+          expectedName,
+          actualRole,
+          actualName,
+          resolved,
+        },
+      );
+    }
+
+    return {
+      ok: true,
+      ref,
+      expectedRole,
+      expectedName,
+      actualRole,
+      actualName,
+    };
+  }
+
+  async hasNewModalDialog(prevDialogCount: number): Promise<JsonValue> {
+    this.ensureSessionReady();
+    const safePrev = Math.max(0, Math.round(Number.isFinite(prevDialogCount) ? prevDialogCount : 0));
+    const dialogs = await this.evalValue<Array<{ role: string; label: string }>>(
+      `(function(){
+        var els = document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open]');
+        var out = [];
+        for (var i = 0; i < els.length; i += 1) {
+          var el = els[i];
+          if (!el) continue;
+          if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') continue;
+          if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+            var style = window.getComputedStyle(el);
+            if (style) {
+              if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') continue;
+              var op = parseFloat(style.opacity);
+              if (!Number.isNaN(op) && op <= 0.01) continue;
+            }
+          }
+          if (typeof el.getBoundingClientRect === 'function') {
+            var r = el.getBoundingClientRect();
+            if (r && (r.width < 1 || r.height < 1)) continue;
+          }
+          var role = (typeof el.getAttribute === 'function' && el.getAttribute('role')) || 'dialog';
+          var label = (typeof el.getAttribute === 'function' && el.getAttribute('aria-label')) || '';
+          if (!label && typeof el.getAttribute === 'function') {
+            var labelledBy = el.getAttribute('aria-labelledby');
+            if (labelledBy) {
+              var lblEl = document.getElementById(labelledBy);
+              if (lblEl && lblEl.textContent) label = lblEl.textContent.replace(/\\s+/g, ' ').trim();
+            }
+          }
+          if (!label && el.textContent) {
+            label = el.textContent.replace(/\\s+/g, ' ').trim().slice(0, 80);
+          }
+          out.push({ role: String(role).toLowerCase(), label: label.slice(0, 120) });
+        }
+        return out;
+      })()`,
+    );
+    const list = Array.isArray(dialogs) ? dialogs : [];
+    return {
+      hasNewModal: list.length > safePrev,
+      currentCount: list.length,
+      prevCount: safePrev,
+      dialogs: list as unknown as JsonValue,
+    };
+  }
+
+  async captureRegion(
+    rect: { x: number; y: number; width: number; height: number },
+    options: { quality?: number; maxWidth?: number } = {},
+  ): Promise<BrowserScreenshotResult> {
+    this.ensureSessionReady();
+    if (
+      !rect ||
+      !Number.isFinite(rect.x) ||
+      !Number.isFinite(rect.y) ||
+      !Number.isFinite(rect.width) ||
+      !Number.isFinite(rect.height) ||
+      rect.width < 1 ||
+      rect.height < 1
+    ) {
+      throw makeBridgeError(
+        'INVALID_ARGS',
+        'captureRegion requires finite rect with width >= 1 and height >= 1',
+        { rect: rect as unknown as JsonValue },
+      );
+    }
+    const x = Math.max(0, rect.x);
+    const y = Math.max(0, rect.y);
+    return this.screenshot({
+      region: [x, y, x + rect.width, y + rect.height],
+      ...(typeof options.quality === 'number' ? { quality: options.quality } : {}),
+      ...(typeof options.maxWidth === 'number' ? { maxWidth: options.maxWidth } : {}),
+    });
+  }
+
+  async getNodeForLocation(x: number, y: number): Promise<JsonValue> {
+    this.ensureSessionReady();
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      throw makeBridgeError(
+        'INVALID_ARGS',
+        'getNodeForLocation requires finite x and y coordinates',
+        { x, y },
+      );
+    }
+    const roundedX = Math.round(x);
+    const roundedY = Math.round(y);
+    const located = await this.sendSessionCdp<{ backendNodeId?: number; nodeId?: number; frameId?: string }>(
+      'DOM.getNodeForLocation',
+      {
+        x: roundedX,
+        y: roundedY,
+        includeUserAgentShadowDOM: true,
+        ignorePointerEventsNone: false,
+      },
+    );
+    const backendDOMNodeId = located?.backendNodeId;
+    if (typeof backendDOMNodeId !== 'number' || backendDOMNodeId <= 0) {
+      return { found: false, x: roundedX, y: roundedY };
+    }
+
+    let tagName: string | undefined;
+    let role: string | undefined;
+    let name: string | undefined;
+    let box: { x: number; y: number; width: number; height: number } | undefined;
+
+    try {
+      const described = await this.sendSessionCdp<{ node?: { nodeName?: string; attributes?: unknown } }>(
+        'DOM.describeNode',
+        { backendNodeId: backendDOMNodeId },
+      );
+      if (described?.node) {
+        if (typeof described.node.nodeName === 'string' && described.node.nodeName !== '') {
+          tagName = described.node.nodeName.toLowerCase();
+        }
+        const attrs = parseAttributes(described.node.attributes);
+        role = attrs.get('role') || undefined;
+        name = (attrs.get('aria-label') ?? attrs.get('title') ?? attrs.get('placeholder') ?? '').trim() || undefined;
+      }
+    } catch (error) {
+      this.log('debug', `[remote-cdp] describeNode in getNodeForLocation skipped: ${String(error)}`);
+    }
+
+    try {
+      const model = await this.sendSessionCdp<{ model?: { content?: number[]; border?: number[] } }>(
+        'DOM.getBoxModel',
+        { backendNodeId: backendDOMNodeId },
+      );
+      const quad = model.model?.border ?? model.model?.content;
+      if (Array.isArray(quad) && quad.length >= 8) {
+        const xs = [quad[0]!, quad[2]!, quad[4]!, quad[6]!];
+        const ys = [quad[1]!, quad[3]!, quad[5]!, quad[7]!];
+        const minX = Math.min(...xs);
+        const minY = Math.min(...ys);
+        box = {
+          x: Math.round(minX),
+          y: Math.round(minY),
+          width: Math.round(Math.max(...xs) - minX),
+          height: Math.round(Math.max(...ys) - minY),
+        };
+      }
+    } catch (error) {
+      this.log('debug', `[remote-cdp] getBoxModel in getNodeForLocation skipped: ${String(error)}`);
+    }
+
+    return {
+      found: true,
+      x: roundedX,
+      y: roundedY,
+      backendDOMNodeId,
+      ...(tagName !== undefined ? { tagName } : {}),
+      ...(role !== undefined ? { role } : {}),
+      ...(name !== undefined ? { name } : {}),
+      ...(box !== undefined ? { box } : {}),
+    };
+  }
+
   async hideHighlight(): Promise<void> {
     this.clearHighlightTimer();
     if (!this.present || this.ws === null || this.ws.readyState !== WS_OPEN) return;
@@ -1750,7 +2147,8 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           type: event.type,
           x: event.x ?? 0,
           y: event.y ?? 0,
-          button: event.type === 'mouseMoved' ? 'none' : (event.button ?? 'left'),
+          button: event.type === 'mouseMoved' ? (event.button ?? 'none') : (event.button ?? 'left'),
+          ...(typeof event.buttons === 'number' && Number.isFinite(event.buttons) ? { buttons: event.buttons } : {}),
           clickCount: event.clickCount ?? 1,
           modifiers: modifierBitmask(event.modifiers),
         });
@@ -1760,17 +2158,21 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     if (event.kind === 'mouse') {
       const button = event.button ?? 'left';
       const modifiers = event.modifiers ?? 0;
+      const buttonsField =
+        typeof event.buttons === 'number' && Number.isFinite(event.buttons)
+          ? { buttons: event.buttons }
+          : {};
       if (event.action === 'move') {
         await this.sendSessionCdp('Input.dispatchMouseEvent', {
-          type: 'mouseMoved', x: event.x, y: event.y, button: 'none', modifiers,
+          type: 'mouseMoved', x: event.x, y: event.y, button: event.button ?? 'none', ...buttonsField, modifiers,
         });
       } else if (event.action === 'down') {
         await this.sendSessionCdp('Input.dispatchMouseEvent', {
-          type: 'mousePressed', x: event.x, y: event.y, button, modifiers, clickCount: event.clickCount ?? 1,
+          type: 'mousePressed', x: event.x, y: event.y, button, ...buttonsField, modifiers, clickCount: event.clickCount ?? 1,
         });
       } else if (event.action === 'up') {
         await this.sendSessionCdp('Input.dispatchMouseEvent', {
-          type: 'mouseReleased', x: event.x, y: event.y, button, modifiers, clickCount: event.clickCount ?? 1,
+          type: 'mouseReleased', x: event.x, y: event.y, button, ...buttonsField, modifiers, clickCount: event.clickCount ?? 1,
         });
       } else {
         await this.dispatchMouseClick(event.x, event.y, {
@@ -1855,13 +2257,41 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     return { wsUrl: pageTarget.webSocketDebuggerUrl, browserLevel: false };
   }
 
+  private detachSocketListeners(socket?: RemoteCdpWebSocketLike | null): void {
+    const attached = this.wsListeners;
+    if (attached === null) return;
+    if (socket !== undefined && socket !== null && attached.socket !== socket) return;
+    this.wsListeners = null;
+    try {
+      attached.socket.removeEventListener?.('open', attached.onOpen);
+      attached.socket.removeEventListener?.('error', attached.onError);
+      attached.socket.removeEventListener?.('close', attached.onClose);
+      attached.socket.removeEventListener?.('message', attached.onMessage);
+    } catch (error) {
+      this.log('debug', `[remote-cdp] removeEventListener ignored: ${String(error)}`);
+    }
+  }
+
   private openSocket(wsUrl: string, browserLevel: boolean): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const socket = this.webSocketFactory(wsUrl);
       let settled = false;
+
+      const detachLocal = (): void => {
+        try {
+          socket.removeEventListener?.('open', onOpen);
+          socket.removeEventListener?.('error', onError);
+          socket.removeEventListener?.('close', onClose);
+          socket.removeEventListener?.('message', onMessage);
+        } catch (error) {
+          this.log('debug', `[remote-cdp] socket listener cleanup ignored: ${String(error)}`);
+        }
+      };
+
       const timer = globalThis.setTimeout(() => {
         if (settled) return;
         settled = true;
+        detachLocal();
         try { socket.close(); } catch (error) { this.log('debug', `[remote-cdp] timed-out socket close ignored: ${String(error)}`); }
         reject(new Error(`CDP WebSocket connect timed out after ${this.connectTimeoutMs}ms`));
       }, this.connectTimeoutMs);
@@ -1870,7 +2300,11 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         if (settled) return;
         settled = true;
         globalThis.clearTimeout(timer);
+        if (this.ws !== null && this.ws !== socket) {
+          this.detachSocketListeners(this.ws);
+        }
         this.ws = socket;
+        this.wsListeners = { socket, onOpen, onError, onClose, onMessage };
         this.isBrowserLevelWs = browserLevel;
         resolve();
       };
@@ -1879,6 +2313,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         if (!settled) {
           settled = true;
           globalThis.clearTimeout(timer);
+          detachLocal();
           reject(new Error(`CDP WebSocket connection error: ${String(event)}`));
         }
       };
@@ -1887,13 +2322,16 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         if (!settled) {
           settled = true;
           globalThis.clearTimeout(timer);
+          detachLocal();
           reject(new Error('CDP WebSocket closed before opening'));
           return;
         }
+        if (this.ws !== socket) return;
         this.handleSocketClosed('remote peer closed');
       };
 
       const onMessage = (event: unknown): void => {
+        if (this.ws !== socket) return;
         const raw = event !== null && typeof event === 'object' && 'data' in event
           ? (event as { data: unknown }).data
           : event;
@@ -1915,6 +2353,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   private closeSocket(reason: string): void {
     const socket = this.ws;
     this.ws = null;
+    this.detachSocketListeners(socket);
     this.rejectAllPending(new Error(`CDP connection closed: ${reason}`));
     if (socket !== null) {
       try { socket.close(1000, reason); }
@@ -1923,7 +2362,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   }
 
   private handleSocketClosed(reason: string): void {
+    const socket = this.ws;
     this.ws = null;
+    this.detachSocketListeners(socket);
     this.present = false;
     this.clearHighlightTimer();
     this.pendingDialog = null;
@@ -2165,38 +2606,69 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     if (allowBlankForNonAgent && !this.navigationPolicy.agentPrivateNetworkGuard && url === 'about:blank') {
       return null;
     }
+    const matchedGrant = matchesLocalAccessGrant(url, this.localAccessGrants.values());
     const effectiveAllowHttp = !this.navigationPolicy.agentPrivateNetworkGuard
-      || this.navigationPolicy.agentAllowInsecureHttp;
+      || this.navigationPolicy.agentAllowInsecureHttp
+      || (matchedGrant !== null && matchedGrant.scheme === 'http');
     const denial = allowNavigationWithOptions(url, effectiveAllowHttp);
     if (denial !== null) {
       return navigationDenyMessage(denial);
     }
     if (this.navigationPolicy.agentPrivateNetworkGuard) {
-      if (isBlockedForAgent(url)) {
-        return 'private/internal address literal is blocked for agent navigation';
+      if (this.fetchInterceptionFailed) {
+        return 'Fetch subresource interception failed to enable (fail-closed)';
       }
-      if (this.resolveAgentHostFn !== null) {
-        let parsed: URL;
-        try { parsed = new URL(url); }
-        catch { return 'invalid URL'; }
-        const host = parsed.hostname;
-        const literal = host.startsWith('[') && host.endsWith(']')
-          ? parseIp(host.slice(1, -1))
-          : parseIp(host);
-        if (literal === null && host !== '') {
-          const port = parsed.port !== ''
-            ? Number(parsed.port)
-            : parsed.protocol === 'http:' ? 80 : 443;
-          let resolved: IpAddress[] | string;
-          try {
-            resolved = await this.resolveAgentHostFn(host, port);
-          } catch (error) {
-            return `DNS resolver unavailable: ${error instanceof Error ? error.message : String(error)}`;
-          }
-          if (typeof resolved === 'string') return resolved;
-          if (resolved.length === 0) return 'DNS resolution returned no addresses';
+      let parsed: URL;
+      try { parsed = new URL(url); }
+      catch { return 'invalid URL'; }
+      const host = parsed.hostname;
+      if (isLinkLocalOrMetadataHost(host)) {
+        return 'link-local or cloud metadata address is hard-blocked for agent navigation';
+      }
+      const literal = host.startsWith('[') && host.endsWith(']')
+        ? parseIp(host.slice(1, -1))
+        : parseIp(host);
+      if (matchedGrant === null) {
+        if (isBlockedForAgent(url)) {
+          return 'private/internal address literal is blocked for agent navigation';
+        }
+      } else if (literal !== null) {
+        if (isLinkLocalOrMetadataIp(literal)) {
+          return 'link-local or cloud metadata address is hard-blocked for agent navigation';
+        }
+        if (matchedGrant.scope === 'loopback' && !isLoopbackIp(literal)) {
+          return 'loopback local access grant does not allow non-loopback IP';
+        }
+        if (matchedGrant.scope === 'local' && isLoopbackIp(literal)) {
+          return 'local access grant with scope "local" does not allow loopback IP';
+        }
+      }
+      if (this.resolveAgentHostFn !== null && literal === null && host !== '') {
+        const port = parsed.port !== ''
+          ? Number(parsed.port)
+          : parsed.protocol === 'http:' ? 80 : 443;
+        let resolved: IpAddress[] | string;
+        try {
+          resolved = await this.resolveAgentHostFn(host, port);
+        } catch (error) {
+          return `DNS resolver unavailable: ${error instanceof Error ? error.message : String(error)}`;
+        }
+        if (typeof resolved === 'string') return resolved;
+        if (resolved.length === 0) return 'DNS resolution returned no addresses';
+        if (resolved.some(addr => isLinkLocalOrMetadataIp(addr))) {
+          return 'DNS resolved to link-local or cloud metadata address (hard-blocked)';
+        }
+        if (matchedGrant === null) {
           if (resolved.some(addr => isInternalIp(addr))) {
             return 'DNS resolved to private/internal address';
+          }
+        } else if (matchedGrant.scope === 'loopback') {
+          if (!resolved.every(addr => isLoopbackIp(addr))) {
+            return 'DNS for granted loopback origin resolved to non-loopback address';
+          }
+        } else if (matchedGrant.scope === 'local') {
+          if (resolved.some(addr => isLoopbackIp(addr))) {
+            return 'DNS for granted local origin resolved to loopback address';
           }
         }
       }
@@ -2222,11 +2694,19 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           patterns: [{ urlPattern: '*', requestStage: 'Request' }],
         }, sessionId);
         this.fetchEnabledSessions.add(key);
+        this.fetchInterceptionFailed = false;
       } catch (error) {
-        this.log('debug', `[remote-cdp] Fetch.enable skipped: ${String(error)}`);
+        this.fetchInterceptionFailed = true;
+        this.log('warn', `[remote-cdp] Fetch.enable failed (fail-closed): ${String(error)}`);
+        throw makeBridgeError(
+          'FETCH_INTERCEPTION_UNAVAILABLE',
+          `Fetch.enable failed while agentPrivateNetworkGuard is active: ${error instanceof Error ? error.message : String(error)}`,
+          null,
+        );
       }
       return;
     }
+    this.fetchInterceptionFailed = false;
     if (this.fetchEnabledSessions.has(key)) {
       this.fetchEnabledSessions.delete(key);
       try {
@@ -2446,8 +2926,12 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         return { sensitive: false, tagName: tag, inputType: type };
       })()`);
     } catch (error) {
-      this.log('debug', `[remote-cdp] activeElement password/OTP check skipped: ${String(error)}`);
-      return;
+      this.log('warn', `[remote-cdp] activeElement password/OTP check failed (fail-closed): ${String(error)}`);
+      throw makeBridgeError(
+        'BLOCKED',
+        'failed to verify active element is not a password or OTP field; blocking keystroke (fail-closed)',
+        { reason: 'password_check_failed', takeoverRequired: true, ...context },
+      );
     }
     if (activeInfo?.sensitive === true) {
       throw makeBridgeError(

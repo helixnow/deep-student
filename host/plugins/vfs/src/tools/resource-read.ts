@@ -168,6 +168,112 @@ function pagedContent(ctx: Context, file: VfsFile, total: number | null, range: 
   }
   return { content, hint, indexedPageCount, missingPageRanges };
 }
+
+const TRUST_ORIGIN_WEB_UNTRUSTED = 'web_untrusted';
+const FRONTMATTER_BLOCK_RE = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const FRONTMATTER_UNTRUSTED_RE = /^\s*trust_origin\s*:\s*['"]?web_untrusted['"]?\s*$/m;
+const FRONTMATTER_URL_RE = /^\s*(?:source_url|source|url)\s*:\s*['"]?([^'"\r\n]+)['"]?\s*$/m;
+
+function randomUntrustedNonce(): string {
+  const bytes = new Uint8Array(6);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function escapeXmlAttr(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function parseExtraRecord(value: unknown): Record<string, unknown> | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function detectUntrustedWebOrigin(
+  ctx: Context,
+  resourceId: string | null | undefined,
+  metadata: Record<string, unknown> | null,
+  content: string,
+): { untrusted: boolean; source: string } {
+  const extraFromDto = parseExtraRecord(metadata?.extra);
+  const dtoTrust = extraFromDto?.trust_origin ?? extraFromDto?.trustOrigin ?? metadata?.trust_origin ?? metadata?.trustOrigin;
+  let metaRecord: Record<string, unknown> | null = metadata;
+  if (dtoTrust !== TRUST_ORIGIN_WEB_UNTRUSTED && resourceId) {
+    try {
+      const conn = toolVfsDatabase(ctx).getConnSafe();
+      const row = toolVfsRepos(ctx).resources.getResource(conn, resourceId);
+      const rawMeta = row !== null
+        ? ((row as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
+          ?? (row as unknown as { metadata?: unknown }).metadata)
+        : null;
+      const fromRow = parseExtraRecord(rawMeta);
+      if (fromRow !== null) metaRecord = fromRow;
+    } catch (error) {
+      ctx.logger.debug('[BuiltinResourceExecutor] trust_origin metadata lookup skipped for %s: %s', resourceId, detail(error));
+    }
+  }
+  const extra = parseExtraRecord(metaRecord?.extra);
+  const metaTrust = dtoTrust ?? extra?.trust_origin ?? extra?.trustOrigin ?? metaRecord?.trust_origin ?? metaRecord?.trustOrigin;
+  const metaSource = (typeof extra?.sourceUrl === 'string' && extra.sourceUrl)
+    || (typeof extra?.source_url === 'string' && extra.source_url)
+    || (typeof metaRecord?.source === 'string' && metaRecord.source)
+    || resourceId
+    || 'saved_webpage';
+  if (metaTrust === TRUST_ORIGIN_WEB_UNTRUSTED) {
+    return { untrusted: true, source: metaSource };
+  }
+  const fmMatch = FRONTMATTER_BLOCK_RE.exec(content);
+  if (fmMatch && FRONTMATTER_UNTRUSTED_RE.test(fmMatch[1]!)) {
+    const urlMatch = FRONTMATTER_URL_RE.exec(fmMatch[1]!);
+    return { untrusted: true, source: urlMatch?.[1]?.trim() || metaSource };
+  }
+  return { untrusted: false, source: metaSource };
+}
+
+function neutralizeClosingTag(text: string): string {
+  return text.replace(/<\/\s*untrusted_web_content\b/gi, '&lt;/untrusted_web_content');
+}
+
+function wrapUntrustedSavedWebpage(content: string, source: string): string {
+  const nonce = randomUntrustedNonce();
+  const safeBody = neutralizeClosingTag(content);
+  return `<untrusted_web_content nonce="${nonce}" source="${escapeXmlAttr(source)}" kind="saved_webpage">\n${safeBody}\n</untrusted_web_content>`;
+}
+
+function sanitizeUntrustedMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+  const clampField = (val: unknown, maxLen = 512): unknown => {
+    if (typeof val !== 'string') return val;
+    const neutralized = neutralizeClosingTag(val).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return neutralized.length > maxLen ? `${neutralized.slice(0, maxLen)}…` : neutralized;
+  };
+  const next: Record<string, unknown> = { ...metadata };
+  if ('title' in next) next.title = clampField(next.title, 256);
+  if ('name' in next) next.name = clampField(next.name, 256);
+  if ('bibtex' in next) next.bibtex = clampField(next.bibtex, 512);
+  const extra = parseExtraRecord(next.extra);
+  if (extra !== null) {
+    const cleanExtra: Record<string, unknown> = { ...extra };
+    if ('title' in cleanExtra) cleanExtra.title = clampField(cleanExtra.title, 256);
+    if ('bibtex' in cleanExtra) cleanExtra.bibtex = clampField(cleanExtra.bibtex, 512);
+    next.extra = cleanExtra;
+  }
+  return next;
+}
+
 export function executeResourceRead(
   ctx: Context,
   argumentsValue: unknown,
@@ -218,15 +324,18 @@ export function executeResourceRead(
   const hash = sha256HexSync(logical);
   if (expected !== null) checkExpectedHash(expected, hash);
   const page = pageUtf8Text(logical, offset, maxBytes), count = charCount(logical);
+  const trustCheck = detectUntrustedWebOrigin(ctx, file?.resourceId ?? resolved.readId, metadata, logical);
+  const safeContent = trustCheck.untrusted ? wrapUntrustedSavedWebpage(page.content, trustCheck.source) : page.content;
   const availability = collectReadAvailability(resolved.resourceType, logical, metadata);
   const degradation = buildDegradationInfo(resolved.resourceType, logical, availability, metadataError);
   const durationMs = Math.floor(performance.now() - startTime);
-  ctx.logger.debug('[BuiltinResourceExecutor] resource_read completed: requested_id=%s, resolved_id=%s, content_len=%d, total_pages=%d, %dms', resolved.requestedId, resolved.readId, utf8ByteLength(page.content), pages, durationMs);
+  ctx.logger.debug('[BuiltinResourceExecutor] resource_read completed: requested_id=%s, resolved_id=%s, content_len=%d, total_pages=%d, %dms', resolved.requestedId, resolved.readId, utf8ByteLength(safeContent), pages, durationMs);
   const result: Record<string, unknown> = { success: true, resourceId: resolved.requestedId, resolvedResourceId: resolved.readId,
-    resolvedBy: resolved.resolvedBy, resolvedFromArg: picked[1], type: resolved.resourceType, content: page.content,
-    contentLength: utf8ByteLength(page.content), contentTruncated: page.truncated, sha256: hash, offset: page.offset,
+    resolvedBy: resolved.resolvedBy, resolvedFromArg: picked[1], type: resolved.resourceType, content: safeContent,
+    contentLength: utf8ByteLength(safeContent), contentTruncated: page.truncated, sha256: hash, offset: page.offset,
     returned_bytes: page.returned_bytes, next_offset: page.next_offset, eof: page.eof, truncated: page.truncated,
-    availability, previewImages: images, degradation, durationMs };
+    availability, previewImages: images, degradation, durationMs,
+    ...(trustCheck.untrusted ? { trustOrigin: TRUST_ORIGIN_WEB_UNTRUSTED } : {}) };
   if (file && !media) result.totalPages = pages;
   if (range && selected) {
     result.pageStart = range.start;
@@ -261,7 +370,9 @@ export function executeResourceRead(
       result.hint = `${result.hint}可用 builtin-pdf_page_image 核对第 ${missingPreview.pageIndex + 1} 页，resource_id=${file.resourceId}，page_index=${missingPreview.pageIndex}。`;
     }
   }
-  if (metadata !== null && includeMetadata) result.metadata = metadata;
+  if (metadata !== null && includeMetadata) {
+    result.metadata = trustCheck.untrusted ? sanitizeUntrustedMetadata(metadata) : metadata;
+  }
   if (metadataError !== null) result.metadata_error = `Failed to retrieve metadata for '${resolved.readId}': ${metadataError}. The content is still available.`;
   else if (metadata === null && includeMetadata) result.metadata_error = 'Metadata not found for this resource. The content is still available.';
   fitResourceReadResult(result, page.offset, utf8ByteLength(logical));

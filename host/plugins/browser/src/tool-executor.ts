@@ -62,7 +62,7 @@ export const BROWSER_BATCH_ALLOWED_ACTIONS = [
 export type BrowserBatchStepAction = (typeof BROWSER_BATCH_ALLOWED_ACTIONS)[number];
 
 export const SUBMIT_OR_DESTRUCTIVE_TARGET_RE =
-  /提交|发送|删除|确认|交卷|选课|支付|付款|结账|购买|转账|下单|注销|清空|\b(submit|send|delete|remove|confirm|checkout|pay|purchase|order|enroll|register)\b/i;
+  /提交|发送|删除|确认|交卷|选课|支付|付款|结账|购买|转账|下单|注销|清空|確認|刪除|發送|結帳|購買|轉帳|註銷|繳交|送出|\b(submit|send|delete|remove|confirm|checkout|pay|purchase|order|enroll|register|apply|save|post|publish|finish|complete|buy|book|transfer|drop|withdraw|approve|authorize|destroy|reset|revoke)\b/i;
 
 export const BROWSER_PASSWORD_BLOCKED = 'BROWSER_PASSWORD_BLOCKED';
 export const BROWSER_USER_TAKEOVER = 'USER_TAKEOVER';
@@ -116,15 +116,17 @@ export function isTerminalBatchStep(
     return { terminal: true, reason: 'type_submit' };
   }
   if (action === 'click') {
-    const candidates = [
-      typeof step.element === 'string' ? step.element : '',
-      typeof step.expected_name === 'string' ? step.expected_name : '',
-      typeof resolvedTargetName === 'string' ? resolvedTargetName : '',
-    ];
+    const elementLabel = typeof step.element === 'string' ? step.element.trim() : '';
+    const expectedLabel = typeof step.expected_name === 'string' ? step.expected_name.trim() : '';
+    const resolvedLabel = typeof resolvedTargetName === 'string' ? resolvedTargetName.trim() : '';
+    const candidates = [elementLabel, expectedLabel, resolvedLabel];
     for (const label of candidates) {
       if (label !== '' && SUBMIT_OR_DESTRUCTIVE_TARGET_RE.test(label)) {
         return { terminal: true, reason: 'submit_or_destructive_click' };
       }
+    }
+    if (elementLabel === '' && expectedLabel === '' && resolvedLabel === '') {
+      return { terminal: true, reason: 'unlabeled_click' };
     }
   }
   return { terminal: false, reason: null };
@@ -140,9 +142,9 @@ export function browserBatchStepSensitivity(step: unknown): ToolSensitivity {
     case 'wait_for':
       return 'low';
     case 'click':
-      return isTerminalBatchStep(rec).terminal ? 'high' : 'medium';
     case 'type':
     case 'press_key':
+      return isTerminalBatchStep(rec).terminal ? 'high' : 'medium';
     case 'select_option':
       return 'medium';
     default:

@@ -61,6 +61,7 @@ import {
   buildTypeScript,
   classifyWindowOpenMode,
   durationDebug,
+  isBlockedExecutableFilename,
   isBrowserPermissionAllowed,
   messageOf,
   parseBridgeEnvelope,
@@ -78,6 +79,8 @@ import {
   type BrowserModalPlaceholderOptions,
   type BrowserModalPlaceholderResult,
   type BrowserNetworkEntry,
+  type BrowserPageStabilityOptions,
+  type BrowserPageStabilityResult,
   type BrowserPressKeyOptions,
   type BrowserRemoteInputOptions,
   type BrowserScreenshotOptions,
@@ -304,6 +307,8 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   private activeEphemeralSession: Session | null = null;
   private downloadPolicy: BrowserDownloadPolicy = { agentOwned: false, artifactDir: null };
   private downloadSequence = 0;
+  private sessionGeneration = 0;
+  private promoteInFlight: Promise<{ promoted: boolean; headless: boolean }> | null = null;
 
   private readonly options: BrowserSurfaceOptions;
 
@@ -416,14 +421,34 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     if (this.downloadSessions.has(browserSession)) return;
     this.downloadSessions.add(browserSession);
     browserSession.on('will-download', (_event, item, webContents) => {
+      if (this.tabs.size === 0) {
+        this.options.log('[browser] blocked download while no browser tabs are active');
+        item.cancel();
+        return;
+      }
       const ownsWebContents = [...this.tabs.values()].some((tab) => tab.webContents === webContents);
-      if (!ownsWebContents && this.tabs.size > 0) return;
+      if (!ownsWebContents) return;
 
       const url = item.getURL();
       const filename = item.getFilename();
       const mimeType = item.getMimeType();
       const totalBytes = item.getTotalBytes();
       const windowLabel = this.platformHostMode() === SURFACE_HOST_DETACHED ? BROWSER_CONTENT_LABEL : MAIN_WINDOW_LABEL;
+
+      if (isBlockedExecutableFilename(filename)) {
+        this.options.log(`[browser] blocked executable download before disk write: ${filename} (${url})`);
+        item.cancel();
+        this.options.emitNativeEvent?.(windowLabel, DOWNLOAD_FINISHED_EVENT, {
+          url,
+          filename,
+          path: null,
+          savePath: null,
+          state: 'blocked_executable',
+          success: false,
+          receivedBytes: 0,
+        });
+        return;
+      }
 
       let targetPath: string | null = null;
       if (this.downloadPolicy.agentOwned && this.downloadPolicy.artifactDir !== null) {
@@ -509,6 +534,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       this.emitNavigationBlocked(url, syncVerdict.block);
       return;
     }
+    const capturedGeneration = this.sessionGeneration;
     const launch = async (): Promise<void> => {
       if ('resolve' in syncVerdict) {
         const dnsBlock = await this.options.agentGuard.check(url);
@@ -517,6 +543,12 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
           this.emitNavigationBlocked(url, dnsBlock);
           return;
         }
+      }
+      if (capturedGeneration !== this.sessionGeneration || !this.hasContentWindow()) {
+        this.options.log(
+          `[browser] dropped stale window.open tab for ${url} (session generation ${capturedGeneration} != ${this.sessionGeneration})`,
+        );
+        return;
       }
       const created = await this.newTab({ url, active: true });
       this.options.emitNativeEvent?.(this.eventWindowLabel(), TAB_OPENED_EVENT, {
@@ -546,7 +578,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       view: null,
       window: childWindow,
       webContents: childWindow.webContents,
-      cdp: this.createCdpSession(childWindow.webContents),
+      cdp: this.createCdpSession(childWindow.webContents, tabId),
       hasOpener: true,
       openerTabId,
       url: initialUrl,
@@ -559,11 +591,21 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     this.installContentsGuards(childWindow.webContents, browserSession, tab);
     this.options.registerWebview(
       childWindow.webContents,
-      BROWSER_CONTENT_LABEL,
+      `${BROWSER_CONTENT_LABEL}-popup-${tab.id}`,
       this.eventWindowLabel(),
       this.lastCreateOptions?.initializationScript ?? '',
     );
 
+    childWindow.webContents.on('did-navigate', (_event, navUrl) => {
+      if (typeof navUrl === 'string' && navUrl !== '') {
+        tab.url = navUrl;
+      }
+    });
+    childWindow.webContents.on('did-navigate-in-page', (_event, navUrl) => {
+      if (typeof navUrl === 'string' && navUrl !== '') {
+        tab.url = navUrl;
+      }
+    });
     childWindow.webContents.on('did-finish-load', () => {
       if (!childWindow.webContents.isDestroyed()) {
         tab.url = childWindow.webContents.getURL() || tab.url;
@@ -581,7 +623,9 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
           : [...this.tabs.values()].find((candidate) => this.isTabAlive(candidate));
         this.activeTabId = fallback?.id ?? null;
         if (fallback !== undefined) {
-          void this.syncActiveTabPresentation(fallback, true);
+          void this.syncActiveTabPresentation(fallback, true).catch((error: unknown) => {
+            this.options.log(`[browser] failed to restore opener presentation after popup close: ${messageOf(error)}`);
+          });
         }
       }
     });
@@ -610,6 +654,30 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       this.options.log(
         `[browser] bypassed beforeunload prompt for ${contents.isDestroyed() ? '(destroyed)' : contents.getURL()}`,
       );
+    });
+    contents.on('render-process-gone', (_event, details) => {
+      const reason = typeof details?.reason === 'string' ? details.reason : 'crashed';
+      const exitCode = typeof details?.exitCode === 'number' ? details.exitCode : -1;
+      this.options.log(`[browser] render-process-gone tab=${tab.id} reason=${reason} exitCode=${exitCode}`);
+      tab.cdp.detach();
+      this.tabs.delete(tab.id);
+      if (this.activeTabId === tab.id) {
+        const fallback = [...this.tabs.values()].find((candidate) => this.isTabAlive(candidate));
+        this.activeTabId = fallback?.id ?? null;
+      }
+      this.options.emitNativeEvent?.(this.eventWindowLabel(), 'dstu-browser://render-process-gone', {
+        tabId: tab.id,
+        url: tab.url,
+        reason,
+        exitCode,
+      });
+    });
+    contents.on('unresponsive', () => {
+      this.options.log(`[browser] renderer unresponsive tab=${tab.id} url=${tab.url}`);
+      this.options.emitNativeEvent?.(this.eventWindowLabel(), 'dstu-browser://unresponsive', {
+        tabId: tab.id,
+        url: tab.url,
+      });
     });
     contents.on('context-menu', (_event, params) => {
       const selectionText = typeof params.selectionText === 'string' ? params.selectionText.trim() : '';
@@ -706,17 +774,28 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     }
   }
 
-  private createCdpSession(contents: WebContents): BrowserCdpSession {
+  private createCdpSession(contents: WebContents, tabId?: string): BrowserCdpSession {
     return new BrowserCdpSession({
       webContents: contents,
       platform: this.options.platform,
       log: this.options.log,
       resizeImage: resizeCapturedImage,
+      onDialog: (dialog) => {
+        this.options.emitNativeEvent?.(
+          this.eventWindowLabel(),
+          'dstu-browser://javascript-dialog',
+          {
+            ...(tabId !== undefined ? { tabId } : {}),
+            ...dialog,
+          },
+        );
+      },
     });
   }
 
   async createContentWindow(options: BrowserCreateOptions): Promise<void> {
     if (this.hasContentWindow()) return;
+    this.sessionGeneration += 1;
     if (options.ephemeral === true) {
       this.activeEphemeralPartition = `dstu-browser-ephemeral-${randomUUID()}`;
       this.activeEphemeralSession = null;
@@ -1074,6 +1153,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   }
 
   async destroyContentWindow(): Promise<boolean> {
+    this.sessionGeneration += 1;
     const existing = [...this.tabs.values()];
     const ephemeralSession = this.activeEphemeralSession;
     this.tabs.clear();
@@ -1581,6 +1661,11 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     return tab.cdp.getNodeForLocation(x, y);
   }
 
+  async waitForStability(options?: BrowserPageStabilityOptions): Promise<BrowserPageStabilityResult> {
+    const tab = this.activeTab('webview not found: browser-content');
+    return tab.cdp.waitForStability(options);
+  }
+
   async listTabs(): Promise<BrowserTabInfo[]> {
     const list: BrowserTabInfo[] = [];
     for (const tab of this.tabs.values()) {
@@ -1682,6 +1767,19 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   }
 
   async promoteToInteractive(): Promise<{ promoted: boolean; headless: boolean }> {
+    if (this.promoteInFlight !== null) {
+      return this.promoteInFlight;
+    }
+    const run = this.promoteToInteractiveInternal().finally(() => {
+      if (this.promoteInFlight === run) {
+        this.promoteInFlight = null;
+      }
+    });
+    this.promoteInFlight = run;
+    return run;
+  }
+
+  private async promoteToInteractiveInternal(): Promise<{ promoted: boolean; headless: boolean }> {
     if (!this.headless) {
       return { promoted: false, headless: false };
     }

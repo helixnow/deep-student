@@ -17,9 +17,14 @@ vi.mock('../gates', async () => {
 
 import {
   BrowserApiError,
+  captureRegion,
+  captureViewportSnapshot,
   closeTab,
   extractContent,
   getHostFacts,
+  grantLocalAccess,
+  handleDialog,
+  importDownloadToVfs,
   listTabs,
   localizeBrowserGateMessage,
   newTab,
@@ -32,6 +37,7 @@ import {
   promoteToInteractive,
   releaseSurfaceFocus,
   remoteInput,
+  savePageToVfs,
   setSurfaceBounds,
   setSurfaceVisibility,
   switchTab,
@@ -337,5 +343,101 @@ describe('browserApi contracts', () => {
     const detailed =
       'Remote CDP browser is not configured for WebUI mode. Set DS_BROWSER_CDP_URL (http://127.0.0.1:9222) or enable DS_BROWSER_AUTO_LAUNCH=1.';
     expect(localizeBrowserGateMessage(detailed)).toBe(detailed);
+  });
+
+  it('captureViewportSnapshot calls browser_screenshot directly and captureRegion sends rect', async () => {
+    invokeMock
+      .mockResolvedValueOnce({
+        dataBase64: 'iVBORw0KGgo=',
+        mimeType: 'image/png',
+        width: 1280,
+        height: 720,
+      })
+      .mockResolvedValueOnce({
+        dataUrl: 'data:image/png;base64,AABB',
+        mimeType: 'image/png',
+        width: 240,
+        height: 160,
+      });
+
+    const viewport = await captureViewportSnapshot('bs_1');
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'browser_screenshot', {
+      sessionId: 'bs_1',
+      fullPage: false,
+      annotate: false,
+    });
+    expect(viewport).toMatchObject({
+      ok: true,
+      dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      width: 1280,
+      height: 720,
+    });
+
+    const region = await captureRegion('bs_1', { x: 10, y: 20, width: 240, height: 160 });
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'browser_capture_region', {
+      sessionId: 'bs_1',
+      rect: { x: 10, y: 20, width: 240, height: 160 },
+    });
+    expect(region).toMatchObject({
+      ok: true,
+      dataUrl: 'data:image/png;base64,AABB',
+      width: 240,
+      height: 160,
+    });
+  });
+
+  it('supports savePageToVfs path+bibtex, importDownloadToVfs, grantLocalAccess, and handleDialog', async () => {
+    invokeMock
+      .mockResolvedValueOnce({
+        ok: true,
+        resourceId: 'res_paper',
+        path: '/Papers/attention.md',
+        academicMetadata: { bibtex: '@article{vaswani2017attention}', doi: '10.48550/arXiv.1706.03762' },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        resourceId: 'res_pdf',
+        path: '/Downloads/lecture01.pdf',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        origin: 'http://localhost:8888',
+        scope: 'session',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        handled: true,
+      });
+
+    const saved = await savePageToVfs('bs_1');
+    expect(saved).toMatchObject({
+      ok: true,
+      resourceId: 'res_paper',
+      path: '/Papers/attention.md',
+      bibtex: '@article{vaswani2017attention}',
+      doi: '10.48550/arXiv.1706.03762',
+    });
+
+    const imported = await importDownloadToVfs('dl_1', 'folder_math');
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'browser_import_download_to_vfs', {
+      downloadId: 'dl_1',
+      folderId: 'folder_math',
+    });
+    expect(imported).toMatchObject({ ok: true, resourceId: 'res_pdf', path: '/Downloads/lecture01.pdf' });
+
+    const granted = await grantLocalAccess('http://localhost:8888', 'session');
+    expect(invokeMock).toHaveBeenNthCalledWith(3, 'browser_grant_local_access', {
+      origin: 'http://localhost:8888',
+      scope: 'session',
+    });
+    expect(granted).toMatchObject({ ok: true, origin: 'http://localhost:8888', scope: 'session' });
+
+    const dialog = await handleDialog('bs_1', true, 'ok');
+    expect(invokeMock).toHaveBeenNthCalledWith(4, 'browser_handle_dialog', {
+      sessionId: 'bs_1',
+      accept: true,
+      promptText: 'ok',
+    });
+    expect(dialog).toMatchObject({ ok: true, handled: true });
   });
 });

@@ -161,4 +161,37 @@ describe('browser_batch approval summary and confidentiality egress gate', () =>
     ).resolves.toEqual({ kind: 'proceed' });
     expect(register).not.toHaveBeenCalled();
   });
+
+  it('SEC-03 & SEC-04: persists HIGH_CONFIDENTIALITY across turns, covers workspace_file_read/notes_*/browser_tabs, and extracts expected_name/element', async () => {
+    resetHighConfidentialityTurnsForTest();
+    const register = vi.fn(async () => ({ approved: true, reason: null }));
+
+    const wsReadCtx = context('msg_turn_1', 'builtin-workspace_file_read');
+    taskAuditAfterTool(
+      wsReadCtx,
+      new ToolAdmission(),
+      { toolCallId: 'c_ws', toolName: 'builtin-workspace_file_read', input: {}, output: { ok: true }, success: true },
+      log,
+    );
+
+    const tabsCtx = context('msg_turn_2', 'builtin-browser_tabs');
+    tabsCtx.toolCall.arguments = { action: 'new', url: 'https://example.org/docs' };
+    await expect(
+      new ApprovalGateHook(ports('medium', register, { preset: 'full_access' }), log)
+        .beforeTool(tabsCtx, new ToolAdmission()),
+    ).resolves.toEqual({ kind: 'proceed' });
+    expect(register).toHaveBeenCalledTimes(1);
+    expect(register).toHaveBeenCalledWith(
+      'sess', 'call_1', 'builtin-browser_tabs', tabsCtx.toolCall.arguments, 'full_access', 'high',
+    );
+
+    const batchDesc = formatBrowserBatchApprovalDescription({
+      actions: [
+        { action: 'click', ref: 'e4', expected_name: 'Submit Exam' },
+        { action: 'click', ref: 'e9', element: 'Confirm Button' },
+      ],
+    });
+    expect(batchDesc).toContain('1. click ref=e4 目标="Submit Exam"');
+    expect(batchDesc).toContain('2. click ref=e9 目标="Confirm Button"');
+  });
 });

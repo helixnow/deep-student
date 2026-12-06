@@ -239,11 +239,35 @@ export interface BrowserNetworkEntry {
   timestamp: number;
 }
 
+export type BrowserScreenshotRegion =
+  | [number, number, number, number]
+  | { x: number; y: number; width: number; height: number };
+
 export interface BrowserScreenshotOptions {
   fullPage?: boolean;
   annotate?: boolean;
   maxWidth?: number;
   quality?: number;
+  region?: BrowserScreenshotRegion;
+}
+
+export interface BrowserPageStabilityOptions {
+  timeoutMs?: number;
+  domSettleMs?: number;
+  networkQuietMs?: number;
+  layoutSettleMs?: number;
+  pollIntervalMs?: number;
+}
+
+export interface BrowserPageStabilityResult {
+  stable: boolean;
+  timedOut: boolean;
+  elapsedMs: number;
+  signals: {
+    domSettled: boolean;
+    inflightNetworkSettled: boolean;
+    layoutSettled: boolean;
+  };
 }
 
 export interface BrowserWaitOptions {
@@ -371,6 +395,7 @@ export interface BrowserSurfaceLike {
   pressKey?(options: BrowserPressKeyOptions): Promise<unknown>;
   selectOption?(options: BrowserSelectOptionOptions): Promise<unknown>;
   waitFor?(options: BrowserWaitOptions): Promise<unknown>;
+  waitForStability?(options?: BrowserPageStabilityOptions): Promise<BrowserPageStabilityResult>;
   extractContent?(options: BrowserExtractOptions): Promise<unknown>;
   listTabs?(): Promise<BrowserTabInfo[]>;
   newTab?(options: { url?: string; active?: boolean }): Promise<BrowserTabInfo>;
@@ -422,6 +447,54 @@ export function translateAxLiteScrollOptions(options: {
 }
 
 const WINDOWS_RESERVED_FILENAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+export const BLOCKED_EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.exe',
+  '.bat',
+  '.cmd',
+  '.sh',
+  '.bash',
+  '.zsh',
+  '.csh',
+  '.command',
+  '.msi',
+  '.msp',
+  '.dmg',
+  '.pkg',
+  '.app',
+  '.scr',
+  '.vbs',
+  '.vbe',
+  '.js',
+  '.jse',
+  '.mjs',
+  '.cjs',
+  '.ps1',
+  '.psm1',
+  '.com',
+  '.pif',
+  '.lnk',
+  '.jar',
+  '.hta',
+  '.wsf',
+  '.wsh',
+  '.reg',
+  '.dll',
+  '.sys',
+  '.apk',
+  '.deb',
+  '.rpm',
+]);
+
+/** 判断下载文件名是否为高危可执行/脚本扩展名（用于 will-download 落盘前硬拦截）。 */
+export function isBlockedExecutableFilename(rawFilename: string): boolean {
+  const base = rawFilename.split(/[/\\]/).pop() ?? '';
+  const cleaned = base.replace(/[\s.]+$/, '').toLowerCase();
+  const dotIdx = cleaned.lastIndexOf('.');
+  if (dotIdx <= 0) return false;
+  const ext = cleaned.slice(dotIdx);
+  return BLOCKED_EXECUTABLE_EXTENSIONS.has(ext);
+}
 
 /** 清洗下载文件名：去掉路径分隔符、控制字符、前导点与非法字符，避免路径穿越或平台非法名。 */
 export function sanitizeDownloadFilename(rawFilename: string): string {
@@ -771,7 +844,32 @@ function parseScreenshotOptions(args: Record<string, unknown>): BrowserScreensho
     options.quality = args.quality;
     hasOption = true;
   }
+  if (Array.isArray(args.region) && args.region.length === 4 && args.region.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    options.region = [args.region[0]!, args.region[1]!, args.region[2]!, args.region[3]!];
+    hasOption = true;
+  } else if (typeof args.region === 'object' && args.region !== null && !Array.isArray(args.region)) {
+    const r = args.region as Record<string, unknown>;
+    if (
+      typeof r.x === 'number' && Number.isFinite(r.x) &&
+      typeof r.y === 'number' && Number.isFinite(r.y) &&
+      typeof r.width === 'number' && Number.isFinite(r.width) &&
+      typeof r.height === 'number' && Number.isFinite(r.height)
+    ) {
+      options.region = { x: r.x, y: r.y, width: r.width, height: r.height };
+      hasOption = true;
+    }
+  }
   return hasOption ? options : undefined;
+}
+
+function isLoopbackOriginHost(origin: string): boolean {
+  try {
+    const parsed = new URL(origin.includes('://') ? origin : `http://${origin}`);
+    const host = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    return host === 'localhost' || host === '::1' || host === '127.0.0.1' || host.startsWith('127.');
+  } catch {
+    return false;
+  }
 }
 
 function requireCapability<T>(fn: T | undefined, op: string): T {
@@ -1091,14 +1189,30 @@ export async function handleBrowserShellRequest(
       const getNodeForLocation = requireCapability(surface.getNodeForLocation, op).bind(surface);
       return getNodeForLocation(requireFiniteNumber(args.x, 'x'), requireFiniteNumber(args.y, 'y'));
     }
+    case 'browser.waitForStability': {
+      const waitForStability = requireCapability(surface.waitForStability, op).bind(surface);
+      const stabilityOptions: BrowserPageStabilityOptions = {
+        ...(typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) ? { timeoutMs: args.timeoutMs } : {}),
+        ...(typeof args.domSettleMs === 'number' && Number.isFinite(args.domSettleMs) ? { domSettleMs: args.domSettleMs } : {}),
+        ...(typeof args.networkQuietMs === 'number' && Number.isFinite(args.networkQuietMs) ? { networkQuietMs: args.networkQuietMs } : {}),
+        ...(typeof args.layoutSettleMs === 'number' && Number.isFinite(args.layoutSettleMs) ? { layoutSettleMs: args.layoutSettleMs } : {}),
+        ...(typeof args.pollIntervalMs === 'number' && Number.isFinite(args.pollIntervalMs) ? { pollIntervalMs: args.pollIntervalMs } : {}),
+      };
+      return waitForStability(stabilityOptions);
+    }
     case 'browser.grantLocalAccess': {
       const grantLocalAccess = requireCapability(surface.grantLocalAccess, op).bind(surface);
       const origin = requireString(args, 'origin');
-      const scope = requireString(args, 'scope');
-      if (scope !== 'loopback' && scope !== 'local') {
-        throw new Error('browser shell op argument scope must be loopback or local');
+      const rawScope = requireString(args, 'scope');
+      let resolvedScope: 'loopback' | 'local';
+      if (rawScope === 'loopback' || rawScope === 'local') {
+        resolvedScope = rawScope;
+      } else if (rawScope === 'session' || rawScope === 'once') {
+        resolvedScope = isLoopbackOriginHost(origin) ? 'loopback' : 'local';
+      } else {
+        throw new Error('browser shell op argument scope must be loopback, local, session, or once');
       }
-      return grantLocalAccess(origin, scope);
+      return grantLocalAccess(origin, resolvedScope);
     }
     case 'browser.revokeLocalAccess': {
       const revokeLocalAccess = requireCapability(surface.revokeLocalAccess, op).bind(surface);

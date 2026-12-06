@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   RemoteCdpBrowserSurface,
   type BrowserScreencastFrame,
+  type RemoteCdpSurfaceOptions,
   type RemoteCdpWebSocketLike,
 } from '../src/remote-cdp-surface.ts';
 
@@ -82,7 +83,7 @@ class InMemoryCdpSocket implements RemoteCdpWebSocketLike {
   }
 }
 
-function createHarness(customHandler?: CdpHandler) {
+function createHarness(customHandler?: CdpHandler, extraOptions?: Partial<RemoteCdpSurfaceOptions>) {
   const sockets: InMemoryCdpSocket[] = [];
   const tabs: Array<{ targetId: string; type: string; url: string; title: string }> = [];
   let axVersion = 1;
@@ -256,6 +257,7 @@ function createHarness(customHandler?: CdpHandler) {
       return socket;
     },
     fetchImpl,
+    ...extraOptions,
   });
 
   return {
@@ -717,5 +719,119 @@ describe('RemoteCdpBrowserSurface', () => {
     const meta = await surface.extractContent({ mode: 'metadata' }) as Record<string, unknown>;
     expect(meta.mode).toBe('metadata');
     expect(meta.metadata).toMatchObject({ doi: '10.1000/test' });
+  });
+
+  it('ignores stale socket close events after reconnect and detaches listeners on closeSocket (A1-Critical-2)', async () => {
+    const disconnected: string[] = [];
+    const { surface, sockets } = createHarness(undefined, {
+      onDisconnected: (reason) => disconnected.push(reason),
+    });
+
+    await surface.createContentWindow(CREATE_OPTS);
+    const firstSocket = sockets[0]!;
+    await surface.destroyContentWindow();
+    await surface.createContentWindow(CREATE_OPTS);
+    const secondSocket = sockets[1]!;
+
+    expect(surface.hasContentWindow()).toBe(true);
+    firstSocket.emit('close', {});
+    expect(surface.hasContentWindow()).toBe(true);
+    expect(disconnected).toHaveLength(0);
+
+    secondSocket.emit('close', {});
+    expect(surface.hasContentWindow()).toBe(false);
+    expect(disconnected).toHaveLength(1);
+  });
+
+  it('fails closed on pressKey when activeElement check throws and forwards buttons mask in remoteInput (A2-C4)', async () => {
+    const { surface, sockets } = createHarness((method, params) => {
+      if (method === 'Runtime.evaluate' && String(params.expression ?? '').includes('activeElement')) {
+        throw new Error('Execution context was destroyed');
+      }
+      return undefined as unknown as Record<string, unknown>;
+    });
+
+    await surface.createContentWindow(CREATE_OPTS);
+    await expect(surface.pressKey('a')).rejects.toMatchObject({
+      kind: 'Bridge',
+      code: 'BLOCKED',
+      details: { reason: 'password_check_failed', takeoverRequired: true, key: 'a' },
+    });
+
+    await surface.remoteInput({ kind: 'mouse', action: 'move', x: 120, y: 80, buttons: 1 });
+    expect(
+      sockets[0]!.sent.some(
+        (m) => m.method === 'Input.dispatchMouseEvent' && m.params?.type === 'mouseMoved' && m.params?.buttons === 1,
+      ),
+    ).toBe(true);
+  });
+
+  it('enforces local access grants while hard-blocking link-local and cloud metadata targets', async () => {
+    const { surface } = createHarness(undefined, {
+      resolveAgentHost: async (host) => {
+        if (host === 'localhost') return [{ version: 4, octets: [127, 0, 0, 1] }];
+        if (host === 'campus.internal') return [{ version: 4, octets: [10, 0, 0, 5] }];
+        return [{ version: 4, octets: [93, 184, 216, 34] }];
+      },
+    });
+    await surface.setAgentNavigationPolicy({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false });
+    await surface.createContentWindow(CREATE_OPTS);
+
+    const linkLocalOrigin = `http://${['169', '254', '169', '254'].join('.')}`;
+    const metadataOrigin = `http://${['metadata', 'google', 'internal'].join('.')}`;
+    await expect(surface.grantLocalAccess(linkLocalOrigin, 'local')).rejects.toMatchObject({
+      kind: 'Bridge',
+      code: 'BLOCKED',
+    });
+    await expect(surface.grantLocalAccess(metadataOrigin, 'local')).rejects.toMatchObject({
+      kind: 'Bridge',
+      code: 'BLOCKED',
+    });
+
+    await expect(surface.navigate('http://localhost:5173/app')).rejects.toThrow(/navigation_blocked/);
+
+    await surface.grantLocalAccess('http://localhost:5173', 'loopback');
+    await expect(surface.navigate('http://localhost:5173/app')).resolves.toBeUndefined();
+
+    expect(await surface.revokeLocalAccess('http://localhost:5173')).toBe(true);
+    await expect(surface.navigate('http://localhost:5173/app')).rejects.toThrow(/navigation_blocked/);
+  });
+
+  it('supports verifyRefSemantics, hasNewModalDialog, captureRegion, and getNodeForLocation', async () => {
+    const { surface } = createHarness((method, params) => {
+      if (method === 'Accessibility.getPartialAXTree') {
+        return { nodes: [{ nodeId: 'ax1', backendDOMNodeId: 101, role: { value: 'button' }, name: { value: 'Submit' } }] };
+      }
+      if (method === 'DOM.getNodeForLocation') return { backendNodeId: 101, nodeId: 9 };
+      if (method === 'DOM.describeNode') return { node: { nodeName: 'BUTTON', attributes: ['aria-label', 'Submit'] } };
+      if (method === 'Runtime.evaluate' && String(params.expression ?? '').includes('role="dialog"')) {
+        return { result: { value: [{ role: 'dialog', label: 'Confirm' }] } };
+      }
+      if (method === 'Page.captureScreenshot') return { data: 'iVBORw0KGgo=' };
+      return undefined as unknown as Record<string, unknown>;
+    });
+
+    await surface.createContentWindow(CREATE_OPTS);
+    await surface.snapshot({ interactiveOnly: true });
+
+    expect(
+      await surface.verifyRefSemantics({ ref: 'e1', expectedRole: 'button', expectedName: 'Submit' }),
+    ).toMatchObject({ ok: true, ref: 'e1', actualRole: 'button', actualName: 'Submit' });
+
+    await expect(
+      surface.verifyRefSemantics({ ref: 'e1', expectedRole: 'button', expectedName: 'Delete' }),
+    ).rejects.toMatchObject({ kind: 'Bridge', code: 'STALE_SEMANTIC_TARGET' });
+
+    expect(await surface.hasNewModalDialog(0)).toMatchObject({ hasNewModal: true, currentCount: 1 });
+    expect(await surface.captureRegion({ x: 5, y: 10, width: 120, height: 60 }, { maxWidth: 120 })).toMatchObject({
+      available: true,
+      width: 120,
+      height: 60,
+    });
+    expect(await surface.getNodeForLocation(20, 30)).toMatchObject({
+      found: true,
+      backendDOMNodeId: 101,
+      tagName: 'button',
+    });
   });
 });

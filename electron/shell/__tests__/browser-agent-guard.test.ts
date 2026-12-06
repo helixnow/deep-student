@@ -167,4 +167,80 @@ describe('AgentNavigationGuard RT-B1 P0 hardening', () => {
     currentUrl = 'http://localhost:5173/a';
     expect(emitRedirect('http://localhost:5173/b')).toBe(false);
   });
+
+  it('SEC-05: starts fail-closed on cold boot and blocks public-initiator mainFrame navigation to granted localhost', async () => {
+    const g = new AgentNavigationGuard({ lookup: async () => ['93.184.216.34'] });
+    expect(g.policy).toEqual({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false });
+
+    const { session, hooks, call } = fakeSession('DIRECT');
+    g.installSession(session);
+    g.grantLocalAccess('http://localhost:5173', 'loopback');
+
+    // Direct navigation (no initiator) is allowed
+    expect(await call(hooks.beforeRequest, {
+      url: 'http://localhost:5173/app',
+      resourceType: 'mainFrame',
+      method: 'GET',
+    })).toEqual({});
+
+    // JS location.href / Meta Refresh from public origin to granted localhost is BLOCKED
+    expect(await call(hooks.beforeRequest, {
+      url: 'http://localhost:5173/app',
+      resourceType: 'mainFrame',
+      method: 'GET',
+      initiator: 'https://public.test',
+    })).toEqual({ cancel: true });
+
+    // Same-origin mainFrame navigation is ALLOWED
+    expect(await call(hooks.beforeRequest, {
+      url: 'http://localhost:5173/next',
+      resourceType: 'mainFrame',
+      method: 'GET',
+      initiator: 'http://localhost:5173',
+    })).toEqual({});
+  });
+
+  it('A2-C3: rejects link-local/multicast DNS for local grants and blocks stripped/null initiator via committed document origin', async () => {
+    const g = new AgentNavigationGuard({
+      lookup: async (host) => (host === 'meta.test' ? ['169.254.169.254'] : host === 'mcast.test' ? ['224.0.0.1'] : ['10.1.2.3']),
+    });
+    const { session, hooks, call } = fakeSession('DIRECT');
+    g.installSession(session);
+    g.grantLocalAccess('https://meta.test', 'local');
+    g.grantLocalAccess('https://mcast.test', 'local');
+    g.grantLocalAccess('http://localhost:5173', 'loopback');
+
+    expect(await call(hooks.beforeRequest, { url: 'https://meta.test/', resourceType: 'mainFrame', method: 'GET' })).toEqual({ cancel: true });
+    expect(await call(hooks.beforeRequest, { url: 'https://mcast.test/', resourceType: 'mainFrame', method: 'GET' })).toEqual({ cancel: true });
+
+    const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+    const contents = {
+      id: 42,
+      getURL: () => 'https://public.test/page',
+      on: (name: string, fn: (...args: unknown[]) => void) => {
+        const list = listeners.get(name) ?? [];
+        list.push(fn);
+        listeners.set(name, list);
+      },
+    } as unknown as Parameters<AgentNavigationGuard['attachContents']>[0];
+    g.attachContents(contents);
+
+    // Stripped / 'null' initiator from committed public document (webContentsId=42) is BLOCKED
+    expect(await call(hooks.beforeRequest, {
+      url: 'http://localhost:5173/app',
+      resourceType: 'mainFrame',
+      method: 'GET',
+      initiator: 'null',
+      webContentsId: 42,
+    })).toEqual({ cancel: true });
+
+    // Once webContents is destroyed, committed origin is cleaned up
+    for (const fn of listeners.get('destroyed') ?? []) fn();
+    expect(await call(hooks.beforeRequest, {
+      url: 'http://localhost:5173/app',
+      resourceType: 'mainFrame',
+      method: 'GET',
+      webContentsId: 42,
+    })).toEqual({});
+  });
 });

@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useBrowserSessionStore } from '@/features/browser/sessionStore';
 
 const mockSession = vi.hoisted(() => ({
   sessionId: 'bs_1' as string | null,
@@ -134,6 +135,18 @@ const mockSession = vi.hoisted(() => ({
   reconnectRemote: vi.fn(async () => undefined),
   promoteToInteractive: vi.fn(async () => 'embedded' as const),
   clearError: vi.fn(),
+  dismissDownloadNotice: vi.fn(),
+  dismissLocalOriginPrompt: vi.fn(),
+  pendingDownloadNotice: null as {
+    downloadId: string;
+    filename: string;
+    extension: string;
+  } | null,
+  pendingLocalOriginPrompt: null as {
+    origin: string;
+    url: string;
+    reason: string;
+  } | null,
   hydrateFromRust: vi.fn(async () => undefined),
 }));
 
@@ -155,6 +168,16 @@ const mockBrowserApi = vi.hoisted(() => ({
     resourceId: 'res_1',
     fileId: 'file_1',
     vectorIndexQueued: true,
+  })),
+  importDownloadToVfs: vi.fn(async () => ({
+    ok: true,
+    resourceId: 'res_dl_1',
+    path: '/Downloads/paper.pdf',
+  })),
+  grantLocalAccess: vi.fn(async (origin: string, scope: 'session' | 'once') => ({
+    ok: true,
+    origin,
+    scope,
   })),
   captureViewportSnapshot: vi.fn(async () => ({
     ok: true,
@@ -726,6 +749,109 @@ describe('BrowserAppWindow chrome & host modes', () => {
     });
     await waitFor(() => {
       expect(screen.queryByTestId('wb-browser-region-picker')).toBeNull();
+    });
+  });
+
+  it('shows one-click import banner for completed PDF download and imports into VFS', async () => {
+    useBrowserSessionStore.setState({
+      pendingDownloadNotice: {
+        downloadId: 'dl_pdf_9',
+        filename: 'attention.pdf',
+        extension: '.pdf',
+      },
+    });
+    render(<BrowserAppWindow {...baseProps} />);
+    expect(screen.getByTestId('wb-browser-download-notice')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('wb-browser-import-download-btn'));
+    await waitFor(() => {
+      expect(mockBrowserApi.importDownloadToVfs).toHaveBeenCalledWith('dl_pdf_9');
+      expect(useBrowserSessionStore.getState().pendingDownloadNotice).toBeNull();
+      expect(showGlobalNotificationMock).toHaveBeenCalledWith(
+        'success',
+        'browser.importDownloadSuccessWithPath',
+      );
+    });
+  });
+
+  it('shows LocalhostOriginGrantDialog and grants session access on click', async () => {
+    useBrowserSessionStore.setState({
+      pendingLocalOriginPrompt: {
+        origin: 'http://localhost:8888',
+        url: 'http://localhost:8888/lab',
+        reason: 'local_network_blocked',
+      },
+    });
+    render(<BrowserAppWindow {...baseProps} />);
+    expect(screen.getByTestId('wb-browser-local-origin-dialog')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('wb-browser-grant-session-btn'));
+    await waitFor(() => {
+      expect(mockBrowserApi.grantLocalAccess).toHaveBeenCalledWith(
+        'http://localhost:8888',
+        'session',
+      );
+      expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toBeNull();
+    });
+  });
+
+  it('routes native context-menu learning action events to chat/note/flashcard channels', async () => {
+    const received: Array<{ event: string; detail: unknown }> = [];
+    const onAsk = (e: Event) => {
+      const detail = (e as CustomEvent<{ acknowledge?: (ok: boolean) => void }>).detail;
+      detail.acknowledge?.(true);
+      received.push({ event: 'ask_ai', detail });
+    };
+    const eventTarget: EventTarget = window;
+    eventTarget.addEventListener('browser:context-menu-ask-ai', onAsk);
+    try {
+      render(<BrowserAppWindow {...baseProps} />);
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent('dstu-browser://context-menu-learning-action', {
+            detail: {
+              action: 'ask_ai',
+              selectionText: 'Attention(Q, K, V)',
+              pageUrl: 'https://arxiv.org/abs/1706.03762',
+              pageTitle: 'Attention Is All You Need',
+            },
+          }),
+        );
+      });
+      await waitFor(() => {
+        expect(received).toHaveLength(1);
+        expect(received[0].detail).toMatchObject({
+          action: 'ask_ai',
+          selectionText: 'Attention(Q, K, V)',
+        });
+      });
+    } finally {
+      eventTarget.removeEventListener('browser:context-menu-ask-ai', onAsk);
+    }
+  });
+
+  it('includes BibTeX copy action in save-page notification when bibtex is returned', async () => {
+    mockBrowserApi.savePageToVfs.mockResolvedValueOnce({
+      ok: true,
+      resourceId: 'res_paper',
+      fileId: 'file_paper',
+      path: '/Papers/attention.md',
+      bibtex: '@article{vaswani2017}',
+      vectorIndexQueued: true,
+    });
+    render(<BrowserAppWindow {...baseProps} />);
+    fireEvent.click(screen.getByRole('button', { name: 'browser.saveToLearningSpace' }));
+    await waitFor(() => {
+      expect(showGlobalNotificationMock).toHaveBeenCalledWith(
+        'success',
+        'browser.savePageSuccessWithPath',
+        undefined,
+        expect.objectContaining({
+          action: expect.objectContaining({
+            label: 'browser.copyBibtex',
+          }),
+        }),
+      );
     });
   });
 });
