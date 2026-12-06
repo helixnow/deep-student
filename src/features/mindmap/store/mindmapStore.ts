@@ -9,7 +9,7 @@ import { useStore } from 'zustand';
 import { createStore, type StoreApi } from 'zustand/vanilla';
 import { immer } from 'zustand/middleware/immer';
 import { enableMapSet } from 'immer';
-import type { LayoutDirection, EdgeType } from '../types';
+import type { LayoutDirection, EdgeType, SpacingTier } from '../types';
 import type { MindMapStoreState } from './mindmapStoreTypes';
 import { createDefaultDocument } from './mindmapStoreHelpers';
 import { createMindMapStoreRuntime } from './mindmapStoreRuntime';
@@ -35,6 +35,8 @@ export type {
   MindMapHistoryEntry,
   MindMapBatchNodeUpdate,
   UpdateNodesBatchOptions,
+  AssociationCurvePatch,
+  UpdateAssociationCurveOptions,
   MindMapConflictSnapshot,
   MindMapStoreState,
   IngestExcerptOptions,
@@ -85,6 +87,10 @@ export function createMindMapStore(): MindMapStoreApi {
       layoutDirection: 'right' as LayoutDirection,
       styleId: 'default',
       edgeType: 'bezier' as EdgeType,
+      spacingTier: 'default' as SpacingTier,
+      taperedEdges: true,
+      spotlightMode: false,
+      autoFoldedInitialCount: null,
       measuredNodeHeights: {},
 
       history: { past: [], future: [] },

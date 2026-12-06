@@ -174,6 +174,56 @@ const ExportProgressBanner: React.FC = React.memo(() => {
 });
 ExportProgressBanner.displayName = 'ExportProgressBanner';
 
+/** 巨型导图首开智能折叠顶部提示条：窄化订阅 autoFoldedInitialCount，常态零重渲染 */
+const AutoFoldNoticeBanner: React.FC = React.memo(() => {
+  const { t } = useTranslation(['mindmap']);
+  const autoFoldedInitialCount = useMindMapStore((state) => state.autoFoldedInitialCount);
+  const expandAll = useMindMapStore((state) => state.expandAll);
+  const dismissAutoFoldNotice = useMindMapStore((state) => state.dismissAutoFoldNotice);
+
+  const handleExpandAll = useCallback(() => {
+    expandAll();
+    dismissAutoFoldNotice();
+  }, [dismissAutoFoldNotice, expandAll]);
+
+  return (
+    <AnimatePresence initial={false}>
+      {autoFoldedInitialCount !== null && (
+        <InlineCollapse role="status" aria-live="polite">
+          <div
+            className="mm-inline-banner flex flex-wrap items-center gap-x-2.5 gap-y-1 px-4 py-1.5 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] text-[var(--mm-text)]"
+            data-testid="mm-auto-fold-banner"
+          >
+            <Info size={15} className="shrink-0 text-[var(--mm-primary)]" />
+            <span className="text-xs flex-1 min-w-[180px] text-[var(--mm-text-secondary)]">
+              {t('mindmap:toolbar.autoFoldBanner', { count: autoFoldedInitialCount })}
+            </span>
+            <DsButton
+              variant="ghost"
+              className="ds-btn shrink-0 text-[var(--mm-primary)] hover:bg-[var(--mm-primary-soft)]"
+              onClick={handleExpandAll}
+              data-testid="mm-auto-fold-expand-all"
+            >
+              <span className="text-xs font-medium">
+                {t('mindmap:toolbar.autoFoldExpandAll')}
+              </span>
+            </DsButton>
+            <DsButton
+              variant="ghost"
+              className="ds-btn shrink-0 text-[var(--mm-text-muted)] hover:bg-[var(--mm-bg-hover)]"
+              onClick={dismissAutoFoldNotice}
+              data-testid="mm-auto-fold-dismiss"
+            >
+              <span className="text-xs">{t('mindmap:toolbar.autoFoldDismiss')}</span>
+            </DsButton>
+          </div>
+        </InlineCollapse>
+      )}
+    </AnimatePresence>
+  );
+});
+AutoFoldNoticeBanner.displayName = 'AutoFoldNoticeBanner';
+
 export interface MindMapSearchBannerProps {
   showSearch: boolean;
   searchInput: string;
@@ -687,6 +737,8 @@ export const MindMapStatusBanners: React.FC<MindMapStatusBannersProps> = React.m
         <AnimatePresence initial={false}>
           {activeTransientBanner}
         </AnimatePresence>
+
+        <AutoFoldNoticeBanner />
 
         {/* P2 人机双写：AI 建议确认条（组件内部空态返回 null，不套 InlineCollapse） */}
         {resourceId && <MindmapAgentSuggestionBar mindmapId={resourceId} />}

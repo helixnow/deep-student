@@ -188,6 +188,8 @@ export function useCanvasAssociationMode({
     [storeApi],
   );
 
+  const handleGetZoom = useCallback(() => reactFlowInstance.getZoom(), [reactFlowInstance]);
+
   const associationEdges = useMemo<Edge[]>(() => {
     if (!associations || associations.length === 0) {
       return EMPTY_ASSOCIATION_EDGES as Edge[];
@@ -207,6 +209,10 @@ export function useCanvasAssociationMode({
         associationId: a.id,
         label: a.label,
         editing: editingAssociationId === a.id,
+        controlOffset1: a.controlOffset1,
+        controlOffset2: a.controlOffset2,
+        arrowMode: a.arrowMode,
+        getZoom: handleGetZoom,
         onLabelChange: handleAssociationLabelChange,
         onLabelEditEnd: handleAssociationLabelEditEnd,
         onLabelEditStart: handleAssociationLabelEditStart,
@@ -235,6 +241,7 @@ export function useCanvasAssociationMode({
     layoutNodes,
     editingAssociationId,
     selectedAssociationId,
+    handleGetZoom,
     handleAssociationLabelChange,
     handleAssociationLabelEditEnd,
     handleAssociationLabelEditStart,

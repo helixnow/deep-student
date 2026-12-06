@@ -12,7 +12,9 @@ import {
   computeNodeDropZone,
   consumeActiveStagingExcerptDragId,
   createExcerptDragDepthTracker,
+  hasCanvasExcerptDragMime,
   isScreenRectWithinViewportInset,
+  readExcerptDragPayloads,
 } from '../../../utils/excerptIngest';
 import { normalizeMindMapViewport } from '../../../utils/viewport';
 import { NODE_LOCATE_REQUEST_TTL_MS } from '../../../utils/nodeTarget';
@@ -234,7 +236,10 @@ export function useCanvasExcerptDrop({
   }, []);
 
   const acceptsExcerptDrag = useCallback(
-    (event: React.DragEvent) => !reciteMode && !isExporting && hasExcerptMime(event.nativeEvent),
+    (event: React.DragEvent) =>
+      !reciteMode &&
+      !isExporting &&
+      hasCanvasExcerptDragMime(event.nativeEvent, hasExcerptMime),
     [isExporting, reciteMode],
   );
 
@@ -264,7 +269,7 @@ export function useCanvasExcerptDrop({
 
   const handleExcerptDragLeave = useCallback(
     (event: React.DragEvent) => {
-      if (!hasExcerptMime(event.nativeEvent)) return;
+      if (!hasCanvasExcerptDragMime(event.nativeEvent, hasExcerptMime)) return;
       const leftByDepth = excerptDragDepthRef.current.leave();
       const related = event.relatedTarget;
       if (
@@ -286,7 +291,7 @@ export function useCanvasExcerptDrop({
       event.stopPropagation();
       const target = resolveExcerptDropTarget(event);
       const stagingId = consumeActiveStagingExcerptDragId();
-      const payload = readExcerptDrag(event.nativeEvent);
+      const parsedDrag = readExcerptDragPayloads(event.nativeEvent, readExcerptDrag);
       clearActiveExcerptDrag();
       clearExcerptDropTarget();
       const state = storeApi.getState();
@@ -301,8 +306,21 @@ export function useCanvasExcerptDrop({
         state.commitStagingExcerpt(stagingId, dropOptions);
         return;
       }
-      if (!payload) return;
-      state.ingestExcerpt(payload, dropOptions);
+      if (parsedDrag.payloads.length === 0) return;
+      if (
+        (parsedDrag.isBatch || parsedDrag.payloads.length > 1) &&
+        typeof state.ingestExcerptsBatch === 'function'
+      ) {
+        state.ingestExcerptsBatch(parsedDrag.payloads, dropOptions);
+        return;
+      }
+      if (parsedDrag.payloads.length === 1) {
+        state.ingestExcerpt(parsedDrag.payloads[0], dropOptions);
+        return;
+      }
+      for (const item of parsedDrag.payloads) {
+        state.ingestExcerpt(item, dropOptions);
+      }
     },
     [acceptsExcerptDrag, clearExcerptDropTarget, resolveExcerptDropTarget, storeApi],
   );

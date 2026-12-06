@@ -47,6 +47,7 @@ import {
   Article,
   Flag,
   ChartPieSlice,
+  GitBranch,
   X,
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
@@ -78,7 +79,7 @@ import {
   writeMindMapClipboard,
 } from '../../utils/clipboardCodec';
 import { looksLikeMarkdownList, markdownListToNodes } from '../../utils/pasteMarkdown';
-import type { MindMapNode, UpdateNodeParams } from '../../types';
+import type { MindMapNode, SubtreeStructureClass, UpdateNodeParams } from '../../types';
 import { getQuickTextColors, getQuickBgColors } from '../../constants';
 import { EmojiPicker } from '../shared/EmojiPicker';
 
@@ -86,6 +87,26 @@ export type MindMapAiNodeAction = 'expand' | 'summarize' | 'cloze' | 'ask';
 
 const PRIORITY_LEVELS = [1, 2, 3, 4, 5, 6] as const;
 const PROGRESS_PRESETS = [0, 25, 50, 75, 100] as const;
+const CONTEXT_SUBTREE_STRUCTURES: ReadonlyArray<{
+  value: SubtreeStructureClass | null;
+  labelKey: string;
+}> = [
+  { value: null, labelKey: 'contextMenu.structureInherit' },
+  { value: 'tree', labelKey: 'layouts.tree' },
+  { value: 'logic-tree', labelKey: 'layouts.logicTree' },
+  { value: 'orgchart-vertical', labelKey: 'layouts.orgchartVertical' },
+  { value: 'orgchart-horizontal', labelKey: 'layouts.orgchartHorizontal' },
+  { value: 'timeline', labelKey: 'layouts.timeline' },
+  { value: 'fishbone', labelKey: 'layouts.fishbone' },
+];
+const CONTEXT_PIN_SIDES: ReadonlyArray<{
+  value: 'left' | 'right' | null;
+  labelKey: string;
+}> = [
+  { value: null, labelKey: 'contextMenu.pinSideAuto' },
+  { value: 'left', labelKey: 'contextMenu.pinSideLeft' },
+  { value: 'right', labelKey: 'contextMenu.pinSideRight' },
+];
 const SAFE_HREF_SCHEMES = new Set(['http:', 'https:', 'mailto:']);
 
 function normalizeSafeHref(raw: string): { ok: true; href: string | undefined } | { ok: false } {
@@ -449,6 +470,8 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
   const selection = useMindMapStore(s => s.selection);
   const toggleNodeFlashcard = useMindMapStore(s => s.toggleNodeFlashcard);
   const addSummaryBrace = useMindMapStore(s => s.addSummaryBrace);
+  const layoutId = useMindMapStore(s => s.layoutId);
+  const layoutDirection = useMindMapStore(s => s.layoutDirection);
 
   /** 「添加图标」内联展开的 emoji 面板 */
   const [showIconPanel, setShowIconPanel] = useState(false);
@@ -493,6 +516,11 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
   const treeIndex = useMemo(() => getCachedNodeIndex(document.root), [document.root]);
   const node = nodeId ? (treeIndex.nodeById.get(nodeId) ?? null) : null;
   const isRoot = nodeId === document.root.id;
+  const isFirstLevelChild = Boolean(
+    nodeId && treeIndex.parentById.get(nodeId)?.id === document.root.id,
+  );
+  const isBalancedCanvasLayout =
+    layoutId === 'balanced' || layoutId === 'logic-balanced' || layoutDirection === 'both';
   const hasChildren = node ? node.children.length > 0 : false;
   const isCollapsed = node?.collapsed ?? false;
 
@@ -1004,6 +1032,97 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
             if (nodeId) onFocusBranch?.(nodeId);
           })}
         />
+      )}
+
+      {/* 单选非根节点：异构子分支结构与平衡布局左右侧锁定 */}
+      {!isBatchSelection && !isRoot && !reciteMode && (
+        <>
+          <MenuSeparator />
+          <div className="flex items-center gap-2 px-2 pt-1 pb-0.5 text-xs text-muted-foreground select-none">
+            <GitBranch className="w-4 h-4 flex-shrink-0" />
+            <span>{t('contextMenu.branchStructure')}</span>
+          </div>
+          <div
+            className="flex flex-wrap items-center gap-1 px-2 py-1"
+            role="group"
+            aria-label={t('contextMenu.branchStructure')}
+            data-testid="mm-ctx-branch-structure"
+          >
+            {CONTEXT_SUBTREE_STRUCTURES.map((opt) => {
+              const currentStructure = node.structureClass ?? null;
+              const active = currentStructure === opt.value;
+              const slug = opt.value ?? 'inherit';
+              return (
+                <DsButton
+                  key={slug}
+                  variant="ghost"
+                  size="sm"
+                  {...{ [MENU_ITEM_ATTR]: '' }}
+                  className={cn(
+                    '!h-6 !px-1.5 text-2xs rounded-[var(--menu-shell-row-radius)]',
+                    active
+                      ? 'bg-[var(--menu-shell-row-active)] text-primary font-medium'
+                      : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
+                  )}
+                  aria-pressed={active}
+                  onClick={() =>
+                    exec(
+                      () => updateNode(nodeId, { structureClass: opt.value }),
+                      { keepOpen: true },
+                    )
+                  }
+                  data-testid={`mm-ctx-structure-${slug}`}
+                >
+                  {t(opt.labelKey)}
+                </DsButton>
+              );
+            })}
+          </div>
+
+          {isFirstLevelChild && isBalancedCanvasLayout && (
+            <>
+              <div className="flex items-center gap-2 px-2 pt-1 pb-0.5 text-xs text-muted-foreground select-none">
+                <span>{t('contextMenu.pinSide')}</span>
+              </div>
+              <div
+                className="flex flex-wrap items-center gap-1 px-2 py-1"
+                role="group"
+                aria-label={t('contextMenu.pinSide')}
+                data-testid="mm-ctx-pin-side"
+              >
+                {CONTEXT_PIN_SIDES.map((opt) => {
+                  const currentSide = node.preferredSide ?? null;
+                  const active = currentSide === opt.value;
+                  const slug = opt.value ?? 'auto';
+                  return (
+                    <DsButton
+                      key={slug}
+                      variant="ghost"
+                      size="sm"
+                      {...{ [MENU_ITEM_ATTR]: '' }}
+                      className={cn(
+                        '!h-6 !px-1.5 text-2xs rounded-[var(--menu-shell-row-radius)]',
+                        active
+                          ? 'bg-[var(--menu-shell-row-active)] text-primary font-medium'
+                          : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
+                      )}
+                      aria-pressed={active}
+                      onClick={() =>
+                        exec(
+                          () => updateNode(nodeId, { preferredSide: opt.value }),
+                          { keepOpen: true },
+                        )
+                      }
+                      data-testid={`mm-ctx-pin-side-${slug}`}
+                    >
+                      {t(opt.labelKey)}
+                    </DsButton>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </>
       )}
 
       <MenuSeparator />

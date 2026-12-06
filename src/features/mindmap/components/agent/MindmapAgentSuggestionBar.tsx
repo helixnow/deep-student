@@ -1,5 +1,16 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { ArrowCounterClockwise, CaretDown, Check, X } from '@phosphor-icons/react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import {
+  ArrowBendUpRight,
+  ArrowCounterClockwise,
+  CaretDown,
+  Check,
+  Crosshair,
+  GitBranch,
+  PencilSimple,
+  Plus,
+  Trash,
+  X,
+} from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -11,9 +22,6 @@ import {
   dismissMindmapSuggestion,
   rejectMindmapSuggestionBranch,
   revertLastAcceptedMindmapSuggestion,
-  type MindmapSuggestionApplyResult,
-} from '@/stores/mindmapSuggestionStore';
-import {
   CHECKPOINT_TTL_MS,
   clearAcceptedMindmapCheckpoint,
   getAcceptedMindmapCheckpoint,
@@ -22,8 +30,10 @@ import {
   summarizeSuggestionOps,
   type GhostBranchKind,
   type MindmapAgentSuggestion,
+  type MindmapSuggestionApplyResult,
 } from '@/stores/mindmapSuggestionStore';
-import { useMindMapStore } from '../../store';
+import { useMindMapStore, useMindMapStoreApi } from '../../store';
+import { requestGhostProposalCameraFocus } from './MindMapGhostProposalLayer';
 import '../../styles/ghost-proposal.css';
 
 // ============================================================================
@@ -34,6 +44,20 @@ export interface MindmapAgentSuggestionBarProps {
   mindmapId: string;
 }
 
+function renderBranchKindIcon(kind: GhostBranchKind): React.ReactNode {
+  switch (kind) {
+    case 'add_branch':
+      return <Plus size={11} weight="bold" className="shrink-0" aria-hidden="true" />;
+    case 'remove_subtree':
+      return <Trash size={11} weight="bold" className="shrink-0" aria-hidden="true" />;
+    case 'move_branch':
+      return <ArrowBendUpRight size={11} weight="bold" className="shrink-0" aria-hidden="true" />;
+    case 'modify_node':
+    default:
+      return <PencilSimple size={11} weight="bold" className="shrink-0" aria-hidden="true" />;
+  }
+}
+
 // ============================================================================
 // 组件实现
 // ============================================================================
@@ -42,6 +66,10 @@ export const MindmapAgentSuggestionBar: React.FC<MindmapAgentSuggestionBarProps>
   mindmapId,
 }) => {
   const { t } = useTranslation(['mindmap', 'graph_conflict']);
+  const storeApi = useMindMapStoreApi();
+  const branchListDomId = useId();
+  const branchListRef = useRef<HTMLDivElement>(null);
+
   const [, setVersion] = useState(0);
   const [applying, setApplying] = useState(false);
   const [manualExpanded, setManualExpanded] = useState<boolean | null>(null);
@@ -152,10 +180,60 @@ export const MindmapAgentSuggestionBar: React.FC<MindmapAgentSuggestionBarProps>
       rejectMindmapSuggestionBranch(suggestion.id, mindmapId, branchId);
       showGlobalNotification(
         'info',
-        t('mindmap:agent.suggestion_bar.branch_rejected', '已放弃该分支建议'),
+        t('mindmap:agent.suggestion_bar.branch_rejected', {
+          defaultValue: '已放弃该分支建议',
+        }),
       );
     },
     [suggestion, applying, mindmapId, t],
+  );
+
+  const handleLocateProposal = useCallback(
+    (branchId?: string | null) => {
+      if (!suggestion) return;
+      if (storeApi.getState().currentView !== 'mindmap') {
+        storeApi.getState().setCurrentView('mindmap');
+      }
+      requestGhostProposalCameraFocus(mindmapId, branchId ?? null);
+    },
+    [suggestion, mindmapId, storeApi],
+  );
+
+  const handleBranchListKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.key === 'Escape' && currentView === 'mindmap') {
+        e.preventDefault();
+        e.stopPropagation();
+        setManualExpanded(false);
+        return;
+      }
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      const listEl = branchListRef.current;
+      if (!listEl) return;
+      const focusables = Array.from(
+        listEl.querySelectorAll<HTMLButtonElement>(
+          'button[data-ghost-row-primary="true"]:not(:disabled)',
+        ),
+      );
+      if (focusables.length === 0) return;
+      const activeEl = document.activeElement;
+      const currentRow =
+        activeEl instanceof HTMLElement ? activeEl.closest('[data-branch-id]') : null;
+      const currentPrimary = currentRow?.querySelector<HTMLButtonElement>(
+        'button[data-ghost-row-primary="true"]',
+      );
+      const currentIdx = currentPrimary ? focusables.indexOf(currentPrimary) : -1;
+      e.preventDefault();
+      const delta = e.key === 'ArrowDown' ? 1 : -1;
+      const nextIdx =
+        currentIdx < 0
+          ? delta > 0
+            ? 0
+            : focusables.length - 1
+          : (currentIdx + delta + focusables.length) % focusables.length;
+      focusables[nextIdx]?.focus();
+    },
+    [currentView],
   );
 
   const handleRevertCheckpoint = useCallback(async () => {
@@ -205,22 +283,45 @@ export const MindmapAgentSuggestionBar: React.FC<MindmapAgentSuggestionBarProps>
 
   if (suggestion) {
     const summary = summarizeSuggestionOps(suggestion.ops);
-    const parts: string[] = [];
+    const statItems: Array<{ key: string; text: string; tone: 'add' | 'remove' | 'neutral' }> = [];
     if (summary.added > 0) {
-      parts.push(t('mindmap:agent.suggestion_bar.added', { count: summary.added }));
+      statItems.push({
+        key: 'added',
+        text: t('mindmap:agent.suggestion_bar.added', { count: summary.added }),
+        tone: 'add',
+      });
     }
     if (summary.updated > 0) {
-      parts.push(t('mindmap:agent.suggestion_bar.updated', { count: summary.updated }));
+      statItems.push({
+        key: 'updated',
+        text: t('mindmap:agent.suggestion_bar.updated', { count: summary.updated }),
+        tone: 'neutral',
+      });
     }
     if (summary.removed > 0) {
-      parts.push(t('mindmap:agent.suggestion_bar.removed', { count: summary.removed }));
+      statItems.push({
+        key: 'removed',
+        text: t('mindmap:agent.suggestion_bar.removed', { count: summary.removed }),
+        tone: 'remove',
+      });
     }
     if (summary.moved > 0) {
-      parts.push(t('mindmap:agent.suggestion_bar.moved', { count: summary.moved }));
+      statItems.push({
+        key: 'moved',
+        text: t('mindmap:agent.suggestion_bar.moved', { count: summary.moved }),
+        tone: 'neutral',
+      });
     }
 
     const isBranchListExpanded =
       manualExpanded !== null ? manualExpanded : currentView === 'outline';
+
+    const locateProposalLabel = t('graph_conflict:mindmapGhost.locateProposal', {
+      defaultValue: '定位预览',
+    });
+    const locateBranchLabel = t('graph_conflict:mindmapGhost.locateBranch', {
+      defaultValue: '定位分支',
+    });
 
     return (
       <div
@@ -229,20 +330,44 @@ export const MindmapAgentSuggestionBar: React.FC<MindmapAgentSuggestionBarProps>
         aria-live="polite"
       >
         <div className="flex flex-wrap items-center gap-2 px-3.5 py-1.5">
-          <span className="text-xs font-medium shrink-0">
-            {t('mindmap:agent.suggestion_bar.title')}
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium shrink-0">
+            <GitBranch
+              size={13}
+              weight="bold"
+              className="shrink-0 text-[var(--mm-ghost-accent)]"
+              aria-hidden="true"
+            />
+            <span>{t('mindmap:agent.suggestion_bar.title')}</span>
           </span>
-          {parts.length > 0 && (
-            <span className="font-mono tabular-nums text-xs text-[var(--mm-text-secondary)] min-w-0 truncate">
-              {parts.join(' · ')}
-            </span>
+
+          {statItems.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1 min-w-0">
+              {statItems.map((item) => (
+                <span
+                  key={item.key}
+                  className={cn(
+                    'inline-flex items-center rounded-full border px-1.5 py-0.5 font-mono tabular-nums text-2xs leading-none',
+                    item.tone === 'add' &&
+                      'border-[var(--mm-celadon-border)] bg-[var(--mm-celadon-pill-bg)] text-[var(--mm-ghost-accent)]',
+                    item.tone === 'remove' &&
+                      'border-[var(--mm-ghost-remove-border)] bg-[var(--mm-ghost-remove-bg)] text-[var(--mm-ghost-remove-fg)]',
+                    item.tone === 'neutral' &&
+                      'border-border/40 bg-transparent text-[var(--mm-text-secondary)]',
+                  )}
+                >
+                  {item.text}
+                </span>
+              ))}
+            </div>
           )}
+
           {suggestion.branches.length > 0 && (
             <DsButton
               variant="ghost"
               size="sm"
               className="h-auto rounded-full border border-border/35 px-2 py-0.5 text-2xs font-mono tabular-nums text-[var(--mm-text-secondary)] hover:bg-[var(--mm-celadon-pill-bg)] transition-colors motion-reduce:transition-none"
               aria-expanded={isBranchListExpanded}
+              aria-controls={isBranchListExpanded ? branchListDomId : undefined}
               onClick={() => setManualExpanded(!isBranchListExpanded)}
             >
               <span>
@@ -252,6 +377,7 @@ export const MindmapAgentSuggestionBar: React.FC<MindmapAgentSuggestionBarProps>
               </span>
               <CaretDown
                 size={12}
+                aria-hidden="true"
                 className={cn(
                   'shrink-0 transition-transform duration-150 motion-reduce:transition-none',
                   isBranchListExpanded && 'rotate-180',
@@ -259,6 +385,21 @@ export const MindmapAgentSuggestionBar: React.FC<MindmapAgentSuggestionBarProps>
               />
             </DsButton>
           )}
+
+          <DsButton
+            variant="ghost"
+            size="sm"
+            data-testid="mindmap-ghost-locate-btn"
+            className="h-auto rounded-full border border-border/35 px-2 py-0.5 text-2xs text-[var(--mm-text-secondary)] hover:text-[var(--mm-primary)] hover:bg-[var(--mm-celadon-pill-bg)] transition-colors motion-reduce:transition-none"
+            disabled={applying}
+            onClick={() => handleLocateProposal(null)}
+            aria-label={locateProposalLabel}
+            title={locateProposalLabel}
+          >
+            <Crosshair size={12} weight="bold" className="mr-1 shrink-0" aria-hidden="true" />
+            <span>{locateProposalLabel}</span>
+          </DsButton>
+
           <div className="ml-auto flex shrink-0 items-center gap-1">
             <DsButton
               variant="ghost"
@@ -268,7 +409,7 @@ export const MindmapAgentSuggestionBar: React.FC<MindmapAgentSuggestionBarProps>
                 void handleAcceptAll();
               }}
             >
-              <Check size={13} className="mr-1 shrink-0" />
+              <Check size={13} className="mr-1 shrink-0" aria-hidden="true" />
               <span>{t('graph_conflict:mindmapGhost.acceptAll')}</span>
             </DsButton>
             <DsButton
@@ -278,7 +419,7 @@ export const MindmapAgentSuggestionBar: React.FC<MindmapAgentSuggestionBarProps>
               onClick={handleDismissPending}
               aria-label={t('graph_conflict:mindmapGhost.revertAll')}
             >
-              <X size={13} className="mr-1 shrink-0" />
+              <X size={13} className="mr-1 shrink-0" aria-hidden="true" />
               <span>{t('graph_conflict:mindmapGhost.revertAll')}</span>
             </DsButton>
           </div>
@@ -286,24 +427,30 @@ export const MindmapAgentSuggestionBar: React.FC<MindmapAgentSuggestionBarProps>
 
         {isBranchListExpanded && suggestion.branches.length > 0 && (
           <div
+            id={branchListDomId}
+            ref={branchListRef}
+            role="list"
+            onKeyDown={handleBranchListKeyDown}
             className="border-t border-border/35 divide-y divide-border/35 px-3.5 py-1"
             data-testid="mindmap-ghost-branch-list"
           >
             {suggestion.branches.map((branch) => (
               <div
                 key={branch.branchId}
+                role="listitem"
                 data-branch-id={branch.branchId}
                 className="flex items-center gap-2 py-1 text-xs"
               >
                 <span
                   className={cn(
-                    'shrink-0 text-2xs font-medium',
+                    'inline-flex shrink-0 items-center gap-1 text-2xs font-medium',
                     branch.kind === 'remove_subtree'
                       ? 'text-[var(--mm-ghost-remove-fg)]'
                       : 'text-[var(--mm-ghost-accent)]',
                   )}
                 >
-                  {formatBranchKind(branch.kind)}
+                  {renderBranchKindIcon(branch.kind)}
+                  <span>{formatBranchKind(branch.kind)}</span>
                 </span>
                 <span className="min-w-0 flex-1 truncate text-[var(--mm-text)]">
                   {branch.summaryLabel}
@@ -319,13 +466,26 @@ export const MindmapAgentSuggestionBar: React.FC<MindmapAgentSuggestionBarProps>
                   <DsButton
                     variant="ghost"
                     size="sm"
+                    data-ghost-row-primary="true"
+                    data-testid={`mindmap-ghost-locate-branch-${branch.branchId}`}
+                    className="mm-ghost-action-btn mm-ghost-action-btn--reject motion-reduce:transition-none motion-reduce:transform-none"
+                    disabled={applying}
+                    onClick={() => handleLocateProposal(branch.branchId)}
+                    aria-label={`${locateBranchLabel}: ${branch.summaryLabel}`}
+                    title={locateBranchLabel}
+                  >
+                    <Crosshair size={11} weight="bold" className="shrink-0" aria-hidden="true" />
+                  </DsButton>
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
                     className="mm-ghost-action-btn motion-reduce:transition-none motion-reduce:transform-none"
                     disabled={applying}
                     onClick={() => {
                       void handleAcceptBranch(branch.branchId);
                     }}
                   >
-                    <Check size={12} weight="bold" className="shrink-0" />
+                    <Check size={12} weight="bold" className="shrink-0" aria-hidden="true" />
                     <span>{t('graph_conflict:mindmapGhost.acceptBranch')}</span>
                   </DsButton>
                   <DsButton
@@ -335,7 +495,7 @@ export const MindmapAgentSuggestionBar: React.FC<MindmapAgentSuggestionBarProps>
                     disabled={applying}
                     onClick={() => handleRejectBranch(branch.branchId)}
                   >
-                    <X size={12} weight="bold" className="shrink-0" />
+                    <X size={12} weight="bold" className="shrink-0" aria-hidden="true" />
                     <span>{t('graph_conflict:mindmapGhost.rejectBranch')}</span>
                   </DsButton>
                 </div>
@@ -373,7 +533,7 @@ export const MindmapAgentSuggestionBar: React.FC<MindmapAgentSuggestionBarProps>
               void handleRevertCheckpoint();
             }}
           >
-            <ArrowCounterClockwise size={13} className="mr-1 shrink-0" />
+            <ArrowCounterClockwise size={13} className="mr-1 shrink-0" aria-hidden="true" />
             <span>{t('graph_conflict:mindmapGhost.revertAll')}</span>
           </DsButton>
           <DsButton

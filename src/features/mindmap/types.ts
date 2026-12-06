@@ -8,6 +8,21 @@ import type { ExcerptContentKind, SemanticAnchor } from '@/ui-kernel/contracts/i
 
 export type MindMapViewType = 'outline' | 'mindmap';
 
+/** 同画布子树异构布局类别（允许任意分支局部覆盖全局布局） */
+export type SubtreeStructureClass =
+  | 'tree'
+  | 'logic-tree'
+  | 'orgchart-vertical'
+  | 'orgchart-horizontal'
+  | 'timeline'
+  | 'fishbone';
+
+/** 画布节点排版间距密度档位 */
+export type SpacingTier = 'compact' | 'default' | 'spacious';
+
+/** 跨分支关联线箭头显示模式 */
+export type AssociationArrowMode = 'end' | 'both' | 'none';
+
 /** 摘录入图策略：直挂节点 | 先入待整理池 */
 export type ExcerptIntakeMode = 'direct' | 'staging';
 
@@ -190,6 +205,10 @@ export interface MindMapNode {
   isExpandedCard?: boolean;
   /** 是否投影至当前课题 FSRS 闪卡牌组（`card_mm_${mapId}_${nodeId}`） */
   isFlashcard?: boolean;
+  /** 分支异构子结构类别（局部覆盖全局布局，缺省继承祖先或全局布局） */
+  structureClass?: SubtreeStructureClass;
+  /** 平衡布局左右侧粘性锚定（防止增删子节点时左右剧烈跳变） */
+  preferredSide?: 'left' | 'right';
   // 运行时注入属性
   branchColor?: string;
 }
@@ -236,6 +255,10 @@ export interface UpdateNodeParams {
   isExpandedCard?: boolean | null;
   /** 闪卡投影开关（null / undefined / false 移除） */
   isFlashcard?: boolean | null;
+  /** 分支异构子结构类别（null / undefined 移除并恢复继承） */
+  structureClass?: SubtreeStructureClass | null;
+  /** 平衡布局左右侧粘性锚定（null / undefined 移除并恢复自动分配） */
+  preferredSide?: 'left' | 'right' | null;
 }
 
 /** 节点路径（从根到当前节点的 ID 数组） */
@@ -298,6 +321,12 @@ export interface MindMapAssociation {
   target: NodeId;
   label?: string;
   style?: AssociationStyle;
+  /** 起点侧贝塞尔控制点相对偏移（缺省按自动平滑曲线计算） */
+  controlOffset1?: { dx: number; dy: number };
+  /** 终点侧贝塞尔控制点相对偏移（缺省按自动平滑曲线计算） */
+  controlOffset2?: { dx: number; dy: number };
+  /** 箭头显示模式（缺省 'end' 单向终点箭头） */
+  arrowMode?: AssociationArrowMode;
 }
 
 export interface MindMapDocument {
@@ -341,7 +370,15 @@ export type LayoutCategory = RegistryLayoutCategory;
 export type EdgeType = RegistryEdgeType;
 
 /** 布局类型 */
-export type LayoutType = 'tree' | 'balanced' | 'logic-tree' | 'logic-balanced' | 'orgchart-vertical' | 'orgchart-horizontal';
+export type LayoutType =
+  | 'tree'
+  | 'balanced'
+  | 'logic-tree'
+  | 'logic-balanced'
+  | 'orgchart-vertical'
+  | 'orgchart-horizontal'
+  | 'timeline'
+  | 'fishbone';
 
 /** 布局配置 */
 export interface LayoutConfig {
@@ -367,6 +404,8 @@ export interface LayoutConfig {
   layoutType?: LayoutType;
   /** 边类型 */
   edgeType?: EdgeType;
+  /** 节点间距密度档位（可选） */
+  spacingTier?: SpacingTier;
 }
 
 /** 思维导图渲染配置 */
@@ -381,6 +420,10 @@ export interface MindMapRenderConfig {
   edgeType: EdgeType;
   /** 布局参数配置 */
   layoutConfig: LayoutConfig;
+  /** 节点间距密度档位（默认 'default'） */
+  spacingTier?: SpacingTier;
+  /** 是否开启层级连线粗细渐缩（默认 true） */
+  taperedEdges?: boolean;
 }
 
 /** 预设配置 */

@@ -1,11 +1,11 @@
 /**
- * 大纲拆分/合并后恢复光标位置（跨节点 remount 时由聚焦 effect 消费）
- * 以及 ↑↓ 导航的 goal column（目标列）状态。
+ * 大纲拆分/合并/点击激活/兄弟调序后恢复光标与选区位置（跨节点 remount 时由聚焦 effect 消费）
+ * 以及 ↑↓ 导航的 goal column（目标列）状态与点击坐标字符落点换算。
  *
  * E01 B1：状态按 scope（通常传 store api 对象）隔离，避免多份思维导图
  * 同时打开时 ↑↓ 目标列 / 拆分光标串到错误实例。scope 缺省时落到共享的
  * 默认 scope —— 供无法拿到 store 的调用方（如视图切换的 resume 逻辑）；
- * takeOutlineCaret 在 scoped 未命中时回落默认 scope 消费这类跨边界写入。
+ * takeOutlineCaret / takeOutlineSelection 在 scoped 未命中时回落默认 scope 消费这类跨边界写入。
  */
 
 import type { MindMapNode } from '../types';
@@ -13,8 +13,13 @@ import type { MindMapNode } from '../types';
 /** 状态隔离的 key：任意稳定对象（大纲组件传 store api）。 */
 export type OutlineCaretScope = object;
 
+export interface OutlineSelectionRange {
+  start: number;
+  end: number;
+}
+
 interface OutlineCaretState {
-  pending: { nodeId: string; offset: number } | null;
+  pending: { nodeId: string; start: number; end: number } | null;
   /** 连续 ↑↓ 时沿用的水平字符列；←→ / 输入后清空 */
   goalColumn: number | null;
   /** 视觉 goal column：起跳行的像素列 + 测量字体；CJK 混排时比字符列更准 */
@@ -39,31 +44,55 @@ function resolveState(scope?: OutlineCaretScope | null): OutlineCaretState {
   return state;
 }
 
+export function requestOutlineSelection(
+  nodeId: string,
+  start: number,
+  end: number = start,
+  scope?: OutlineCaretScope | null,
+): void {
+  const safeStart = Number.isFinite(start) ? Math.max(0, Math.floor(start)) : 0;
+  const safeEnd = Number.isFinite(end) ? Math.max(0, Math.floor(end)) : safeStart;
+  resolveState(scope).pending = {
+    nodeId,
+    start: Math.min(safeStart, safeEnd),
+    end: Math.max(safeStart, safeEnd),
+  };
+}
+
 export function requestOutlineCaret(
   nodeId: string,
   offset: number,
   scope?: OutlineCaretScope | null,
 ): void {
-  resolveState(scope).pending = { nodeId, offset };
+  requestOutlineSelection(nodeId, offset, offset, scope);
 }
 
-function takeFromState(state: OutlineCaretState, nodeId: string): number | null {
+function takeSelectionFromState(
+  state: OutlineCaretState,
+  nodeId: string,
+): OutlineSelectionRange | null {
   if (!state.pending || state.pending.nodeId !== nodeId) return null;
-  const offset = state.pending.offset;
+  const { start, end } = state.pending;
   state.pending = null;
-  return offset;
+  return { start, end };
+}
+
+export function takeOutlineSelection(
+  nodeId: string,
+  scope?: OutlineCaretScope | null,
+): OutlineSelectionRange | null {
+  const scoped = takeSelectionFromState(resolveState(scope), nodeId);
+  if (scoped !== null) return scoped;
+  if (scope) return takeSelectionFromState(defaultState, nodeId);
+  return null;
 }
 
 export function takeOutlineCaret(
   nodeId: string,
   scope?: OutlineCaretScope | null,
 ): number | null {
-  const scoped = takeFromState(resolveState(scope), nodeId);
-  if (scoped !== null) return scoped;
-  // 无 scope 的写入方（viewContinuity 等）落在默认 scope；nodeId 全局唯一，
-  // 命中即可安全消费。
-  if (scope) return takeFromState(defaultState, nodeId);
-  return null;
+  const range = takeOutlineSelection(nodeId, scope);
+  return range ? range.start : null;
 }
 
 export function setOutlineGoalColumn(
@@ -102,7 +131,9 @@ export function clearOutlineGoalColumn(scope?: OutlineCaretScope | null): void {
 
 export interface OutlineCaretController {
   requestOutlineCaret: (nodeId: string, offset: number) => void;
+  requestOutlineSelection: (nodeId: string, start: number, end?: number) => void;
   takeOutlineCaret: (nodeId: string) => number | null;
+  takeOutlineSelection: (nodeId: string) => OutlineSelectionRange | null;
   setOutlineGoalColumn: (column: number | null) => void;
   getOutlineGoalColumn: () => number | null;
   setOutlineGoalVisual: (px: number, font?: string | null) => void;
@@ -119,7 +150,10 @@ export function createOutlineCaretController(
 ): OutlineCaretController {
   return {
     requestOutlineCaret: (nodeId, offset) => requestOutlineCaret(nodeId, offset, scope),
+    requestOutlineSelection: (nodeId, start, end) =>
+      requestOutlineSelection(nodeId, start, end ?? start, scope),
     takeOutlineCaret: (nodeId) => takeOutlineCaret(nodeId, scope),
+    takeOutlineSelection: (nodeId) => takeOutlineSelection(nodeId, scope),
     setOutlineGoalColumn: (column) => setOutlineGoalColumn(column, scope),
     getOutlineGoalColumn: () => getOutlineGoalColumn(scope),
     setOutlineGoalVisual: (px, font) => setOutlineGoalVisual(px, font, scope),
@@ -140,6 +174,141 @@ export function resolveGoalColumnOffset(
   const len = Math.max(0, textLength);
   const raw = goal == null ? fallbackOffset : goal;
   return Math.max(0, Math.min(Math.floor(raw), len));
+}
+
+/* ---------- 点击 Flyweight 文本层的精确字符落点换算 ---------- */
+
+interface CaretPositionLike {
+  readonly offsetNode: Node | null;
+  readonly offset: number;
+}
+
+type DocumentWithCaretPointApis = Document & {
+  caretPositionFromPoint?: (x: number, y: number) => CaretPositionLike | null;
+  caretRangeFromPoint?: (x: number, y: number) => Range | null;
+};
+
+function computeOffsetWithinContainer(
+  container: HTMLElement,
+  hitNode: Node,
+  hitOffset: number,
+  maxLength: number,
+): number | null {
+  if (hitNode === container) {
+    return hitOffset <= 0 ? 0 : maxLength;
+  }
+  if (!container.contains(hitNode)) {
+    return null;
+  }
+  if (
+    hitNode.nodeType === 3 &&
+    hitNode.parentNode === container &&
+    container.childNodes.length === 1
+  ) {
+    return Math.max(0, Math.min(hitOffset, maxLength));
+  }
+  try {
+    const ownerDoc = container.ownerDocument ?? globalThis.document;
+    const prefixRange = ownerDoc.createRange();
+    prefixRange.selectNodeContents(container);
+    prefixRange.setEnd(hitNode, hitOffset);
+    return Math.max(0, Math.min(prefixRange.toString().length, maxLength));
+  } catch {
+    if (hitNode.nodeType === 3) {
+      return Math.max(0, Math.min(hitOffset, maxLength));
+    }
+    return null;
+  }
+}
+
+/**
+ * 根据鼠标点击坐标（clientX, clientY）计算 Flyweight 静态文本层内的精确 UTF-16 字符偏移：
+ * 1. 优先使用标准 document.caretPositionFromPoint；
+ * 2. 退化使用 WebKit/Blink 的 document.caretRangeFromPoint；
+ * 3. 无头环境（如 JSDOM 未实现上述几何命中 API）或命中落在容器外时，安全回退至文本末尾。
+ */
+export function resolveOutlineCaretOffsetFromPoint(
+  container: HTMLElement | null,
+  text: string,
+  clientX: number,
+  clientY: number,
+  docOverride?: Document | null,
+): number {
+  if (!text) return 0;
+  const maxLength = text.length;
+  if (!container || !Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+    return maxLength;
+  }
+
+  const doc = (docOverride ??
+    container.ownerDocument ??
+    (typeof document !== 'undefined' ? document : null)) as DocumentWithCaretPointApis | null;
+  if (!doc) return maxLength;
+
+  if (typeof doc.caretPositionFromPoint === 'function') {
+    try {
+      const pos = doc.caretPositionFromPoint(clientX, clientY);
+      if (pos?.offsetNode) {
+        const resolved = computeOffsetWithinContainer(
+          container,
+          pos.offsetNode,
+          pos.offset,
+          maxLength,
+        );
+        if (resolved !== null) return resolved;
+      }
+    } catch {
+      // 忽略个别宿主边界异常，继续尝试 caretRangeFromPoint
+    }
+  }
+
+  if (typeof doc.caretRangeFromPoint === 'function') {
+    try {
+      const range = doc.caretRangeFromPoint(clientX, clientY);
+      if (range?.startContainer) {
+        const resolved = computeOffsetWithinContainer(
+          container,
+          range.startContainer,
+          range.startOffset,
+          maxLength,
+        );
+        if (resolved !== null) return resolved;
+      }
+    } catch {
+      // 忽略并回退到文本末尾
+    }
+  }
+
+  return maxLength;
+}
+
+/**
+ * 解析 Alt+0..5 层级折叠快捷键（兼容 macOS Option+数字键重映射字符与标准 Digit0..5 code）：
+ * - Alt+0 返回 0（全部展开）；
+ * - Alt+1..5 返回对应层级深度 1..5；
+ * - 其余组合返回 null。
+ */
+export function parseOutlineAltCollapseLevel(event: {
+  altKey: boolean;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  key: string;
+  code?: string;
+}): number | null {
+  if (!event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) {
+    return null;
+  }
+  const code = event.code ?? '';
+  if (code.length === 6 && code.startsWith('Digit')) {
+    const digit = code.charCodeAt(5) - 48;
+    if (digit >= 0 && digit <= 5) return digit;
+  }
+  if (event.key.length === 1) {
+    const digit = event.key.charCodeAt(0) - 48;
+    if (digit >= 0 && digit <= 5) return digit;
+  }
+  return null;
 }
 
 /* ---------- 视觉列测量（canvas measureText，环境缺失时退化为估宽） ---------- */

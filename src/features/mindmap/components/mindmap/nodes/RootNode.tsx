@@ -45,6 +45,8 @@ export interface RootNodeData extends Record<string, unknown> {
   showMasteryOverlay?: boolean;
   /** 嵌入预览指定主题 ID（优先于全局 store styleId） */
   embedStyleId?: string;
+  /** 聚光灯专注模式：非激活节点淡化 */
+  dimmedBySpotlight?: boolean;
 }
 
 const EMPTY_CUSTOM_STYLE: React.CSSProperties = Object.freeze({});
@@ -263,6 +265,7 @@ const RootNodeComponent: React.FC<NodeProps<Node<RootNodeData>>> = ({
         isSearchMatch && 'search-match',
         isCurrentSearchMatch && 'search-match-current',
         data.completed && 'mm-completed',
+        data.dimmedBySpotlight === true && 'mm-spotlight-dimmed',
       )}
       data-node-editing={isEditing ? 'true' : undefined}
       data-mastery-status={activeMasteryStatus}

@@ -16,19 +16,24 @@ import { MindMapErrorBoundary } from './MindMapErrorBoundary';
 import { getMindMapViewController, registerMindMapViewController } from './viewController';
 import { dstu } from '@/dstu';
 import {
+  exportToFreemindFile,
   exportToImage,
   exportToJson,
   exportToMarkdown,
+  exportToMermaidFile,
   exportToOpml,
   exportToPlainText,
+  exportToPureVectorSvgFile,
   exportToXmindFile,
 } from './utils/exporters';
 import {
   createXmindImportReport,
+  getMindMapImportDialogFilters,
   importFromFile,
   importFromMmapZip,
   importFromXmindZip,
   importMindMap,
+  MINDMAP_SUPPORTED_IMPORT_EXTENSIONS,
 } from './utils/importers';
 import { fileManager } from '@/utils/fileManager';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -78,8 +83,7 @@ import './styles/mindmap.css';
 
 const EMPTY_MASTERY_STATUS: Record<string, MindMapNodeMasteryStatus> = {};
 const EMPTY_FIRST_LEVEL_BRANCH_IDS: readonly string[] = [];
-const MINDMAP_IMPORT_EXTENSIONS = ['xmind', 'mmap', 'opml', 'md', 'markdown', 'json', 'mm', 'txt'] as const;
-const MINDMAP_IMPORT_ACCEPT = MINDMAP_IMPORT_EXTENSIONS.map((ext) => `.${ext}`).join(',');
+const MINDMAP_IMPORT_ACCEPT = MINDMAP_SUPPORTED_IMPORT_EXTENSIONS.map((ext) => `.${ext}`).join(',');
 
 function isNativeFileDialogAvailable(): boolean {
   if (typeof window === 'undefined') return false;
@@ -752,6 +756,43 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
         return;
       }
 
+      if (format === 'mermaid') {
+        try {
+          const result = await exportToMermaidFile(doc, filename);
+          if (result.saved) showGlobalNotification('success', t('mindmap:export.success'));
+        } catch (error: unknown) {
+          console.error('Mermaid export failed:', error);
+          showGlobalNotification('error', t('mindmap:export.failed'));
+        }
+        return;
+      }
+
+      if (format === 'freemind' || format === 'mm') {
+        try {
+          const result = await exportToFreemindFile(doc, filename);
+          if (result.saved) showGlobalNotification('success', t('mindmap:export.success'));
+        } catch (error: unknown) {
+          console.error('FreeMind export failed:', error);
+          showGlobalNotification('error', t('mindmap:export.failed'));
+        }
+        return;
+      }
+
+      if (format === 'pure-svg') {
+        try {
+          const result = await exportToPureVectorSvgFile(doc, filename, {
+            layoutId: currentState.layoutId,
+            direction: currentState.layoutDirection,
+            styleId: currentState.styleId,
+          });
+          if (result.saved) showGlobalNotification('success', t('mindmap:export.success'));
+        } catch (error: unknown) {
+          console.error('Pure vector SVG export failed:', error);
+          showGlobalNotification('error', t('mindmap:export.failed'));
+        }
+        return;
+      }
+
       const spec = TEXT_EXPORT_SPECS[format];
       if (!spec) return;
       try {
@@ -944,9 +985,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
     try {
       const filePath = await fileManager.pickSingleFile({
         title: t('mindmap:import.dialogTitle'),
-        filters: [
-          { name: t('mindmap:import.filterName'), extensions: [...MINDMAP_IMPORT_EXTENSIONS] },
-        ],
+        filters: getMindMapImportDialogFilters(),
       });
       if (!filePath || !isCurrent()) return;
       setIsImporting(true);
@@ -957,7 +996,11 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
         ? await importFromXmindZip(await TauriAPI.readFileAsBytes(filePath), report)
         : lowerPath.endsWith('.mmap')
           ? await importFromMmapZip(await TauriAPI.readFileAsBytes(filePath))
-          : importMindMap(await fileManager.readTextFile(filePath), 'auto');
+          : lowerPath.endsWith('.mm')
+            ? importMindMap(await fileManager.readTextFile(filePath), 'freemind')
+            : lowerPath.endsWith('.mmd') || lowerPath.endsWith('.mermaid')
+              ? importMindMap(await fileManager.readTextFile(filePath), 'mermaid')
+              : importMindMap(await fileManager.readTextFile(filePath), 'auto');
       await finalizeImportedDocument(imported, report, initialDocument, isCurrent);
     } catch (error: unknown) {
       reportImportError(error, isCurrent);

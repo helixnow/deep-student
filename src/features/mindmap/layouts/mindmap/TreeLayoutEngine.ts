@@ -4,6 +4,7 @@
  * 支持向左和向右两种方向的单向树形布局
  */
 
+import type React from 'react';
 import type { Node, Edge } from '@xyflow/react';
 import type { MindMapNode, LayoutConfig, LayoutResult, NodeStyle } from '../../types';
 import type { LayoutCategory, LayoutDirection } from '../../registry/types';
@@ -11,6 +12,7 @@ import type { LayoutBoundsWithMeta } from '../../registry/types';
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
 import { getDepthHorizontalGap, getDepthVerticalGap } from '../../constants/layout';
 import {
+  applySpacingTierToConfig,
   calculateSubtreeHeight,
   calculateNodeWidth,
   calculateNodeHeight,
@@ -22,6 +24,11 @@ import {
 import { isTreeDepthExceeded } from '../../utils/layout/countDescendants';
 import { compactSiblingSubtrees, isCompactionEnabled } from '../../utils/layout/compactTree';
 import { BaseLayoutEngine, MAX_TREE_DEPTH } from '../base/LayoutEngine';
+import { FishboneEdge } from '../fishbone/FishboneLayoutEngine';
+import {
+  composeMixedSubtreeLayout,
+  registerStructureEngineFallback,
+} from '../mixedSubtreeComposer';
 
 /** 节点数据类型 */
 interface TreeNodeData extends Record<string, unknown> {
@@ -52,6 +59,9 @@ export class TreeLayoutEngine extends BaseLayoutEngine {
   readonly category: LayoutCategory = 'mindmap';
   readonly directions: LayoutDirection[] = ['right', 'left'];
   readonly defaultDirection: LayoutDirection = 'right';
+  readonly customEdgeTypes: Record<string, React.ComponentType<any>> = {
+    fishbone: FishboneEdge,
+  };
 
   /**
    * 计算树形布局
@@ -65,10 +75,31 @@ export class TreeLayoutEngine extends BaseLayoutEngine {
     config: LayoutConfig = DEFAULT_LAYOUT_CONFIG,
     direction: LayoutDirection = this.defaultDirection
   ): LayoutResult {
-    // 入口防御：children 缺失时补空数组
+    // 入口防御：children 缺失时补空数组，并按 spacingTier 缩放间距
     root = normalizeLayoutRoot(root);
+    config = applySpacingTierToConfig(config);
     const validDirection = this.getValidDirection(direction);
     const isLeftDirection = validDirection === 'left';
+
+    const mixedResult = composeMixedSubtreeLayout({
+      root,
+      config,
+      defaultBranchSide: isLeftDirection ? 'left' : 'right',
+      runHostLayout: (proxyRoot, macroConfig) =>
+        this.calculateCore(proxyRoot, macroConfig, isLeftDirection),
+    });
+    if (mixedResult) {
+      return mixedResult;
+    }
+
+    return this.calculateCore(root, config, isLeftDirection);
+  }
+
+  private calculateCore(
+    root: MindMapNode,
+    config: LayoutConfig,
+    isLeftDirection: boolean
+  ): LayoutResult {
 
     const nodes: Node<TreeNodeData>[] = [];
     const edges: Edge[] = [];
@@ -208,3 +239,5 @@ export class TreeLayoutEngine extends BaseLayoutEngine {
     return { nodes, edges, bounds };
   }
 }
+
+registerStructureEngineFallback('tree', () => new TreeLayoutEngine());

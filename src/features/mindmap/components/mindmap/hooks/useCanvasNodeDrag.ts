@@ -258,6 +258,8 @@ export interface UseCanvasNodeDragOptions {
   root: MindMapNode;
   /** 当前视图根节点 ID（分支聚焦时锁死 viewRootId 不可拖拽且仅允许作为父级接收子节点；默认回退 document.root.id） */
   effectiveRootId?: string;
+  /** 当前激活的布局引擎 ID（balanced / logic-balanced 下支持左右侧粘性锚定 preferredSide） */
+  layoutId?: string;
   /** 是否禁用节点拖拽（背诵/关联线模式等，拖拽中禁用会立即中断并复位状态） */
   disabled?: boolean;
   selection: string[];
@@ -266,9 +268,30 @@ export interface UseCanvasNodeDragOptions {
   setSelection: (ids: string[]) => void;
   setFocusedNodeId: (id: string | null) => void;
   moveNodes: (nodeIds: string[], newParentId: string, index: number) => boolean;
+  updateNode?: (
+    nodeId: string,
+    patch: { preferredSide?: 'left' | 'right' | null },
+  ) => void;
+  updateNodesBatch?: (
+    nodeIds: readonly string[],
+    patch: { preferredSide?: 'left' | 'right' | null },
+  ) => void;
   prevFocusedNodeIdRef: React.MutableRefObject<string | null>;
   /** 单叶节点拖拽时是否仍同步回写 dragPositionOverride（如画布存在归纳大括号需实时跟随） */
   trackSingleNodePosition?: boolean;
+}
+
+/** 判断当前布局是否支持根下一级分支左右侧粘性锚定 */
+export function isBalancedSideAnchorLayout(layoutId: string | undefined): boolean {
+  return layoutId === 'balanced' || layoutId === 'logic-balanced';
+}
+
+/** 根据释放中心 X 坐标与根节点中心 X 坐标判定平衡布局左右侧归属 */
+export function resolveBalancedPreferredSide(
+  dropCenterX: number,
+  rootCenterX: number,
+): 'left' | 'right' {
+  return dropCenterX < rootCenterX ? 'left' : 'right';
 }
 
 export interface UseCanvasNodeDragResult {
@@ -462,7 +485,8 @@ export function enrichCanvasNodes({
         excerptNodeTargetMerge ? 'mm-mn5-drop-node mm-mn5-drop-merge' : 'mm-mn5-drop-node',
       );
     }
-    if (spotlightActiveIds && !spotlightActiveIds.has(node.id)) {
+    const dimmedBySpotlight = Boolean(spotlightActiveIds && !spotlightActiveIds.has(node.id));
+    if (dimmedBySpotlight) {
       classes.push('mm-spotlight-dimmed');
     }
 
@@ -475,7 +499,8 @@ export function enrichCanvasNodes({
       data.onOpenMenu !== openNodeContextMenu ||
       data.branchIndex !== branchIndex ||
       data.showMasteryOverlay !== masteryActive ||
-      data.masteryStatus !== masteryStatus
+      data.masteryStatus !== masteryStatus ||
+      data.dimmedBySpotlight !== dimmedBySpotlight
     ) {
       data = {
         ...node.data,
@@ -483,6 +508,7 @@ export function enrichCanvasNodes({
         ...(branchIndex !== undefined ? { branchIndex } : {}),
         showMasteryOverlay: masteryActive,
         masteryStatus,
+        dimmedBySpotlight,
       };
       dataCache.set(layoutData, data);
     }
@@ -558,6 +584,7 @@ export function enrichCanvasNodes({
 export function useCanvasNodeDrag({
   root,
   effectiveRootId,
+  layoutId,
   disabled = false,
   selection,
   effectiveLayoutDirection,
@@ -565,12 +592,20 @@ export function useCanvasNodeDrag({
   setSelection,
   setFocusedNodeId,
   moveNodes,
+  updateNode,
+  updateNodesBatch,
   prevFocusedNodeIdRef,
   trackSingleNodePosition = false,
 }: UseCanvasNodeDragOptions): UseCanvasNodeDragResult {
   const lockedRootId = effectiveRootId ?? root.id;
   const lockedRootIdRef = useRef(lockedRootId);
   lockedRootIdRef.current = lockedRootId;
+  const layoutIdRef = useRef(layoutId);
+  layoutIdRef.current = layoutId;
+  const updateNodeRef = useRef(updateNode);
+  updateNodeRef.current = updateNode;
+  const updateNodesBatchRef = useRef(updateNodesBatch);
+  updateNodesBatchRef.current = updateNodesBatch;
   const trackSingleRef = useRef(trackSingleNodePosition);
   trackSingleRef.current = trackSingleNodePosition;
 
@@ -583,6 +618,9 @@ export function useCanvasNodeDrag({
   const dragRootIdsRef = useRef<string[]>([]);
   const dragSubtreeIdsRef = useRef<Set<string>>(new Set());
   const spatialGridRef = useRef<DropSpatialGrid | null>(null);
+  const dragStartPosRef = useRef<{ x: number; y: number } | null>(null);
+  const lastDraggedNodeRef = useRef<Node | null>(null);
+  const rootCenterXRef = useRef<number | null>(null);
 
   const [dropPreview, setDropPreview] = useState<DropPreviewRect | null>(null);
   const dropPreviewRef = useRef<DropPreviewRect | null>(null);
@@ -717,6 +755,9 @@ export function useCanvasNodeDrag({
     dragSubtreeOffsetsListRef.current = [];
     dragSubtreeOffsetsRef.current = {};
     spatialGridRef.current = null;
+    dragStartPosRef.current = null;
+    lastDraggedNodeRef.current = null;
+    rootCenterXRef.current = null;
     cancelPendingDragOverride();
     dropTargetIdRef.current = null;
     dropModeRef.current = 'child';
@@ -734,6 +775,7 @@ export function useCanvasNodeDrag({
   // 拖拽中断清理：窗口失焦或按下 Escape 时立即复位所有拖拽状态，并终止底层 d3-drag 会话
   useEffect(() => {
     if (!isDragging) return;
+    const win = window;
     const handleBlur = () => {
       resetDragState();
     };
@@ -743,15 +785,15 @@ export function useCanvasNodeDrag({
         event.stopPropagation();
         resetDragState();
         if (typeof MouseEvent === 'function') {
-          window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+          win.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
         }
       }
     };
-    window.addEventListener('blur', handleBlur);
-    window.addEventListener('keydown', handleKeyDown, true);
+    win.addEventListener('blur', handleBlur);
+    win.addEventListener('keydown', handleKeyDown, true);
     return () => {
-      window.removeEventListener('blur', handleBlur);
-      window.removeEventListener('keydown', handleKeyDown, true);
+      win.removeEventListener('blur', handleBlur);
+      win.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [isDragging, resetDragState]);
 
@@ -777,6 +819,8 @@ export function useCanvasNodeDrag({
       setFocusedNodeId(node.id);
       dragNodeIdRef.current = node.id;
       dragRootIdsRef.current = dragRootIds;
+      dragStartPosRef.current = { x: node.position.x, y: node.position.y };
+      lastDraggedNodeRef.current = node;
       const draggedTreeIds = collectCanvasDragSubtreeIds(root, dragRootIds);
       dragSubtreeIdsRef.current = draggedTreeIds;
       dropTargetIdRef.current = null;
@@ -792,13 +836,18 @@ export function useCanvasNodeDrag({
       dropPreviewRef.current = null;
       setDropPreview(null);
 
-      // 一次扫描同时收集：(a) 后代偏移列表与字典；(b) 非拖拽子树节点的二维空间哈希网格
+      // 一次扫描同时收集：(a) 后代偏移列表与字典；(b) 非拖拽子树节点的二维空间哈希网格；(c) 根节点中心 X
       const allNodes = getNodes();
       const nodeById = new Map<string, Node>();
       const staticCandidates: DropCandidate[] = [];
+      let foundRootCenterX: number | null = null;
       for (let i = 0; i < allNodes.length; i += 1) {
         const n = allNodes[i]!;
         nodeById.set(n.id, n);
+        if (n.id === lockedRootId) {
+          const rw = n.measured?.width || n.width || 140;
+          foundRootCenterX = n.position.x + rw / 2;
+        }
         if (n.id === node.id || draggedTreeIds.has(n.id) || n.type === 'connectorNode') {
           continue;
         }
@@ -810,6 +859,7 @@ export function useCanvasNodeDrag({
           height: n.measured?.height || n.height || 36,
         });
       }
+      rootCenterXRef.current = foundRootCenterX;
       spatialGridRef.current = buildDropSpatialGrid(staticCandidates, DROP_GRID_CELL_SIZE);
 
       const offsets: Record<string, { dx: number; dy: number }> = {};
@@ -852,6 +902,7 @@ export function useCanvasNodeDrag({
   const onNodeDrag = useCallback<OnNodeDrag>(
     (_, draggedNode) => {
       if (!dragNodeIdRef.current) return;
+      lastDraggedNodeRef.current = draggedNode;
       // 首事件立即做一次 O(1) 网格落点评估保证零延迟反馈，同帧后续高频指针事件合并到下一 rAF 统一处理
       if (dragFrameRafRef.current == null) {
         evaluateDropForNode(draggedNode);
@@ -873,46 +924,148 @@ export function useCanvasNodeDrag({
     [commitDragPositionForNode, evaluateDropForNode],
   );
 
-  const onNodeDragStop = useCallback<OnNodeDrag>(() => {
-    // 若最后一帧仍有尚未冲刷的指针采样，先同步评估落点确保快速甩放准确命中
-    if (pendingDragNodeRef.current) {
-      const lastPending = pendingDragNodeRef.current;
-      pendingDragNodeRef.current = null;
-      evaluateDropForNode(lastPending);
-    }
+  const applyPreferredSidePatch = useCallback(
+    (nodeIds: readonly string[], preferredSide: 'left' | 'right' | null) => {
+      if (nodeIds.length === 0) return;
+      const fnSingle = updateNodeRef.current;
+      const fnBatch = updateNodesBatchRef.current;
+      if (nodeIds.length > 1 && fnBatch) {
+        fnBatch(nodeIds, { preferredSide });
+        return;
+      }
+      if (fnSingle) {
+        for (let i = 0; i < nodeIds.length; i += 1) {
+          fnSingle(nodeIds[i]!, { preferredSide });
+        }
+      }
+    },
+    [],
+  );
 
-    const draggedId = dragNodeIdRef.current;
-    const draggedRootIds = dragRootIdsRef.current;
-    const draggedSubtreeIds = dragSubtreeIdsRef.current;
-    const finalTargetId = dropTargetIdRef.current;
-    const finalMode =
-      finalTargetId === lockedRootIdRef.current ? 'child' : dropModeRef.current;
+  const onNodeDragStop = useCallback<OnNodeDrag>(
+    (_, stoppedNode) => {
+      // 若最后一帧仍有尚未冲刷的指针采样，先同步评估落点确保快速甩放准确命中
+      if (pendingDragNodeRef.current) {
+        const lastPending = pendingDragNodeRef.current;
+        pendingDragNodeRef.current = null;
+        lastDraggedNodeRef.current = lastPending;
+        evaluateDropForNode(lastPending);
+      }
 
-    resetDragState();
+      const draggedId = dragNodeIdRef.current;
+      const draggedRootIds = dragRootIdsRef.current;
+      const draggedSubtreeIds = dragSubtreeIdsRef.current;
+      const finalTargetId = dropTargetIdRef.current;
+      const curLockedRootId = lockedRootIdRef.current;
+      const finalMode = finalTargetId === curLockedRootId ? 'child' : dropModeRef.current;
+      const startPos = dragStartPosRef.current;
+      const latestNode = lastDraggedNodeRef.current;
+      // 若测试向 onNodeDragStop 传入了未移动的初始节点引用而 onNodeDrag 已推进坐标，优先取实际更新过位置的节点
+      const resolvedStoppedNode =
+        stoppedNode &&
+        startPos &&
+        stoppedNode.position.x === startPos.x &&
+        stoppedNode.position.y === startPos.y &&
+        latestNode &&
+        (latestNode.position.x !== startPos.x || latestNode.position.y !== startPos.y)
+          ? latestNode
+          : (stoppedNode ?? latestNode);
+      const cachedRootCenterX = rootCenterXRef.current;
+      const draggedSize = dragNodeSizeRef.current;
 
-    if (draggedId && finalTargetId && draggedId !== finalTargetId) {
-      const isInvalidSelfDrop =
-        draggedSubtreeIds.size > 0
-          ? draggedSubtreeIds.has(finalTargetId)
-          : isDescendantOf(root, draggedId, finalTargetId);
-      if (!isInvalidSelfDrop) {
-        const idsToMove = draggedRootIds.length > 0 ? draggedRootIds : [draggedId];
-        if (finalMode === 'child') {
-          moveNodes(idsToMove, finalTargetId, resolveChildAppendIndex(root, finalTargetId));
-        } else {
-          const indexCache = getCachedNodeIndex(root);
-          const parent = indexCache.parentById.get(finalTargetId) ?? null;
-          const idx = indexCache.indexById.get(finalTargetId);
-          if (parent && idx !== undefined) {
-            const insertIdx = finalMode === 'sibling-before' ? idx : idx + 1;
-            moveNodes(idsToMove, parent.id, insertIdx);
-          } else {
+      resetDragState();
+      if (!draggedId) return;
+
+      const balancedAnchorActive = isBalancedSideAnchorLayout(layoutIdRef.current);
+      const resolveCurrentRootCenterX = (): number | null => {
+        if (cachedRootCenterX !== null && Number.isFinite(cachedRootCenterX)) {
+          return cachedRootCenterX;
+        }
+        const rfRoot = getNodes().find((n) => n.id === curLockedRootId);
+        if (!rfRoot) return null;
+        const rw = rfRoot.measured?.width || rfRoot.width || 140;
+        return rfRoot.position.x + rw / 2;
+      };
+      const resolveDropCenterX = (): number | null => {
+        if (!resolvedStoppedNode) return null;
+        const w =
+          resolvedStoppedNode.measured?.width ||
+          resolvedStoppedNode.width ||
+          draggedSize.width ||
+          100;
+        return resolvedStoppedNode.position.x + w / 2;
+      };
+
+      if (finalTargetId && draggedId !== finalTargetId) {
+        const isInvalidSelfDrop =
+          draggedSubtreeIds.size > 0
+            ? draggedSubtreeIds.has(finalTargetId)
+            : isDescendantOf(root, draggedId, finalTargetId);
+        if (!isInvalidSelfDrop) {
+          const idsToMove = draggedRootIds.length > 0 ? draggedRootIds : [draggedId];
+          let resolvedNewParentId = finalTargetId;
+          if (finalMode === 'child') {
             moveNodes(idsToMove, finalTargetId, resolveChildAppendIndex(root, finalTargetId));
+          } else {
+            const indexCache = getCachedNodeIndex(root);
+            const parent = indexCache.parentById.get(finalTargetId) ?? null;
+            const idx = indexCache.indexById.get(finalTargetId);
+            if (parent && idx !== undefined) {
+              const insertIdx = finalMode === 'sibling-before' ? idx : idx + 1;
+              resolvedNewParentId = parent.id;
+              moveNodes(idsToMove, parent.id, insertIdx);
+            } else {
+              moveNodes(idsToMove, finalTargetId, resolveChildAppendIndex(root, finalTargetId));
+            }
+          }
+
+          if (balancedAnchorActive) {
+            if (resolvedNewParentId === curLockedRootId) {
+              const dropCenterX = resolveDropCenterX();
+              const rootCenterX = resolveCurrentRootCenterX();
+              if (dropCenterX !== null && rootCenterX !== null) {
+                applyPreferredSidePatch(
+                  idsToMove,
+                  resolveBalancedPreferredSide(dropCenterX, rootCenterX),
+                );
+              }
+            } else {
+              applyPreferredSidePatch(idsToMove, null);
+            }
+          }
+          return;
+        }
+      }
+
+      // 平衡布局下：拖拽现有一级分支越过根节点中轴线释放至空白区时，直接更新左右侧粘性锚定
+      if (
+        balancedAnchorActive &&
+        resolvedStoppedNode &&
+        startPos &&
+        Math.hypot(
+          resolvedStoppedNode.position.x - startPos.x,
+          resolvedStoppedNode.position.y - startPos.y,
+        ) >= 4
+      ) {
+        const indexCache = getCachedNodeIndex(root);
+        const candidateIds = draggedRootIds.length > 0 ? draggedRootIds : [draggedId];
+        const directRootChildIds = candidateIds.filter(
+          (id) => indexCache.parentById.get(id)?.id === curLockedRootId,
+        );
+        if (directRootChildIds.length > 0) {
+          const dropCenterX = resolveDropCenterX();
+          const rootCenterX = resolveCurrentRootCenterX();
+          if (dropCenterX !== null && rootCenterX !== null) {
+            applyPreferredSidePatch(
+              directRootChildIds,
+              resolveBalancedPreferredSide(dropCenterX, rootCenterX),
+            );
           }
         }
       }
-    }
-  }, [root, moveNodes, resetDragState, evaluateDropForNode]);
+    },
+    [root, getNodes, moveNodes, resetDragState, evaluateDropForNode, applyPreferredSidePatch],
+  );
 
   return {
     isDragging,

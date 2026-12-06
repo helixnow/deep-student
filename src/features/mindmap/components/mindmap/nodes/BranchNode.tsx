@@ -2,7 +2,7 @@ import React, { useCallback, useContext, useRef, useState, useSyncExternalStore 
 import { Handle, Position, NodeProps, Node } from '@xyflow/react';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
-import { Plus } from '@phosphor-icons/react';
+import { Plus, TreeStructure } from '@phosphor-icons/react';
 import { NodeContent } from './NodeContent';
 import { useNodeHeightObserver } from './useNodeHeightObserver';
 import { pickDefined } from './styleUtils';
@@ -34,6 +34,7 @@ import type {
   MindMapImage,
   MindMapNode,
   MindMapNodeRef,
+  SubtreeStructureClass,
 } from '../../../types';
 import './nodes.css';
 
@@ -69,6 +70,15 @@ export interface BranchNodeData extends Record<string, unknown> {
    * 默认关闭：普通拖动锚点极易误触 reparent，改父级请用节点整体拖拽（drop target）。
    */
   handlesConnectable?: boolean;
+  /** 聚光灯专注模式：非聚焦分支节点淡化 */
+  dimmedBySpotlight?: boolean;
+  /** 节点显式指定的异构子树结构 */
+  structureClass?: SubtreeStructureClass | null;
+  /** 可选原始导图节点引用（供跨模块直接透传 node.structureClass 等字段） */
+  node?: MindMapNode;
+  /** 可选语义缩放层级标识（compact / overview 等极简态下隐藏微徽章） */
+  lod?: string;
+  lodTier?: string;
   onOpenMenu?: (nodeId: string, position: { x: number; y: number }) => void;
 }
 
@@ -93,6 +103,7 @@ export interface UnifiedNodeDocMeta {
   readonly excerpt: NodeExcerptMeta | null;
   readonly showCheckbox: boolean;
   readonly branchIndex: number;
+  readonly structureClass?: SubtreeStructureClass;
 }
 
 export const EMPTY_NODE_DOC_META: UnifiedNodeDocMeta = Object.freeze({
@@ -101,6 +112,7 @@ export const EMPTY_NODE_DOC_META: UnifiedNodeDocMeta = Object.freeze({
   excerpt: null,
   showCheckbox: false,
   branchIndex: -1,
+  structureClass: undefined,
 });
 
 const plainBranchMetaSingletons = new Map<number, UnifiedNodeDocMeta>([
@@ -181,12 +193,14 @@ function resolveUnifiedMetaForNode(
   const images = node.images && node.images.length > 0 ? node.images : EMPTY_NODE_IMAGES;
   const excerpt = nodeMayHaveExcerpt(node) ? selectNodeExcerptMeta(root, node.id) : null;
   const showCheckbox = resolveNodeShowCheckbox(node);
+  const structureClass = node.structureClass ?? undefined;
 
   if (
     decorations === null &&
     images === EMPTY_NODE_IMAGES &&
     excerpt === null &&
-    !showCheckbox
+    !showCheckbox &&
+    structureClass === undefined
   ) {
     const singleton = getPlainBranchMeta(branchIndex);
     perNodeDocMetaCache.set(node, singleton);
@@ -199,6 +213,7 @@ function resolveUnifiedMetaForNode(
     excerpt,
     showCheckbox,
     branchIndex,
+    structureClass,
   });
   perNodeDocMetaCache.set(node, built);
   return built;
@@ -460,6 +475,15 @@ const SPAWN_ORIGIN_CLASS_BY_POS: Record<string, string> = {
   bottom: 'mm-node-origin-bottom',
 };
 
+const STRUCTURE_CLASS_I18N_KEY: Record<SubtreeStructureClass, string> = {
+  tree: 'layouts.tree',
+  'logic-tree': 'layouts.logicTree',
+  'orgchart-vertical': 'layouts.orgchartVertical',
+  'orgchart-horizontal': 'layouts.orgchartHorizontal',
+  timeline: 'layouts.timeline',
+  fishbone: 'layouts.fishbone',
+};
+
 const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
   data,
   selected,
@@ -514,6 +538,27 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
   const targetPositionEnum = getPosition(targetPos);
 
   const effectiveFarLod = isFarZoom && !isEditing && !isEditingNote;
+  const dimmedBySpotlight = data.dimmedBySpotlight === true;
+  const explicitStructureClass: SubtreeStructureClass | undefined =
+    (data.structureClass ?? data.node?.structureClass ?? docMeta.structureClass) || undefined;
+  const rawLod =
+    data.lod ??
+    data.lodTier ??
+    (data as { lodLevel?: string }).lodLevel;
+  const isLowDetailLod =
+    effectiveFarLod ||
+    Boolean((data as { isFarZoom?: boolean }).isFarZoom) ||
+    rawLod === 'compact' ||
+    rawLod === 'overview' ||
+    rawLod === 'minimal' ||
+    rawLod === 'far';
+  const showStructureBadge = Boolean(explicitStructureClass) && !isLowDetailLod && !isEditing;
+  const structureBadgeLabel = explicitStructureClass
+    ? `${t('style.branchStructure', { defaultValue: '子分支结构' })}: ${t(
+        STRUCTURE_CLASS_I18N_KEY[explicitStructureClass] ?? 'layouts.tree',
+        { defaultValue: explicitStructureClass },
+      )}`
+    : undefined;
   const showCollapseButton =
     hasChildren && (isCollapsed || (!isEmbed && (!effectiveFarLod || Boolean(selected))));
 
@@ -751,6 +796,7 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
         isSearchMatch && 'search-match',
         isCurrentSearchMatch && 'search-match-current',
         data.completed && 'mm-completed',
+        dimmedBySpotlight && 'mm-spotlight-dimmed',
       )}
       data-node-chrome={isUnderlineNode ? 'underline' : 'box'}
       data-has-bg={hasCustomBg ? 'true' : undefined}
@@ -823,7 +869,7 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
         style={targetHandleStyle}
       />
 
-      <div className="flex w-full min-w-0 items-center">
+      <div className="flex w-full min-w-0 items-center gap-1">
         <NodeContent
           nodeId={nodeId}
           text={data.label}
@@ -845,6 +891,17 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
           isSelected={selected}
           showCheckbox={effectiveShowCheckbox}
         />
+        {showStructureBadge && explicitStructureClass && (
+          <span
+            className="mm-structure-badge"
+            data-testid="mm-structure-badge"
+            data-structure-class={explicitStructureClass}
+            title={structureBadgeLabel}
+            aria-label={structureBadgeLabel}
+          >
+            <TreeStructure size={11} weight="regular" aria-hidden="true" />
+          </span>
+        )}
       </div>
 
       {!reciteMode &&

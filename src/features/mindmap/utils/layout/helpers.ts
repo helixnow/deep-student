@@ -2,7 +2,7 @@
  * 布局辅助函数
  */
 
-import type { MindMapNode, LayoutConfig, SubtreeSize } from '../../types';
+import type { MindMapNode, LayoutConfig, SpacingTier, SubtreeSize } from '../../types';
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
 import {
   DEFAULT_DEPTH_GAP_SCALING,
@@ -13,12 +13,71 @@ import {
   depthGapScale,
   getSiblingGap,
   type DepthGapScalingConfig,
+  type SemanticSpacingConfig,
 } from '../../constants/layout';
 import {
   getThemeFontMetrics,
   MM_NODE_LINE_HEIGHT_RATIO,
   type ThemeFontMetrics,
 } from '../../styles/themes';
+import {
+  measureMindMapTextWidth,
+  measureMindMapWrappedLines,
+} from './glyphMeasure';
+
+/** 异构子树合成阶段使用的内部扩展布局配置（允许为虚拟宏节点指定精确外包围盒宽度） */
+export interface MacroLayoutConfig extends LayoutConfig {
+  macroNodeWidths?: Readonly<Record<string, number>>;
+}
+
+const tierAppliedConfigs = new WeakSet<object>();
+
+/**
+ * 解析三档间距密度缩放系数
+ * - compact:  { h: 0.76, v: 0.72 }
+ * - default:  { h: 1,    v: 1 }
+ * - spacious: { h: 1.32, v: 1.35 }
+ */
+export function resolveSpacingTierMultipliers(tier?: SpacingTier): { h: number; v: number } {
+  if (tier === 'compact') {
+    return { h: 0.76, v: 0.72 };
+  }
+  if (tier === 'spacious') {
+    return { h: 1.32, v: 1.35 };
+  }
+  return { h: 1, v: 1 };
+}
+
+/**
+ * 将 `config.spacingTier` 按比例缩放应用至水平/垂直（及语义化 levelGap/siblingGap）间距。
+ * 通过 WeakSet 标记保证幂等性：嵌套调用或子引擎复用同一已缩放 config 时绝不二次累乘。
+ */
+export function applySpacingTierToConfig<T extends LayoutConfig>(config: T): T {
+  if (!config || !config.spacingTier || config.spacingTier === 'default') {
+    return config;
+  }
+  if (tierAppliedConfigs.has(config)) {
+    return config;
+  }
+  const { h, v } = resolveSpacingTierMultipliers(config.spacingTier);
+  if (h === 1 && v === 1) {
+    return config;
+  }
+  const sem = config as unknown as SemanticSpacingConfig;
+  const scaled: T = {
+    ...config,
+    horizontalGap: config.horizontalGap * h,
+    verticalGap: config.verticalGap * v,
+    ...(typeof sem.levelGap === 'number' && Number.isFinite(sem.levelGap)
+      ? { levelGap: sem.levelGap * h }
+      : {}),
+    ...(typeof sem.siblingGap === 'number' && Number.isFinite(sem.siblingGap)
+      ? { siblingGap: sem.siblingGap * v }
+      : {}),
+  };
+  tierAppliedConfigs.add(scaled);
+  return scaled;
+}
 
 /**
  * 最大递归深度限制
@@ -157,6 +216,13 @@ function resolveNodeFontSize(node: MindMapNode, isRoot: boolean): number {
   return node.style?.fontSize || defaultFontMetrics(isRoot).fontSize;
 }
 
+/** 节点估算字重（对接 glyphMeasure 比例字宽与 OffscreenCanvas 字体描述符） */
+function resolveNodeFontWeight(node: MindMapNode, isRoot: boolean): string {
+  if (node.style?.fontWeight === 'bold') return '700';
+  if (node.style?.fontWeight === 'normal') return '400';
+  return defaultFontMetrics(isRoot).fontWeight || (isRoot ? '600' : '500');
+}
+
 /** 节点水平占位合计（主题 paddingX + 分支装饰预留 / 根节点文本渲染预留） */
 function resolveNodeHPadding(isRoot: boolean): number {
   return defaultFontMetrics(isRoot).paddingX
@@ -164,73 +230,136 @@ function resolveNodeHPadding(isRoot: boolean): number {
 }
 
 interface IntrinsicNodeSizeEntry {
+  sizeKey: string;
   width: number;
   height: number;
   textRef: string | undefined;
   noteRef: string | undefined;
   refsLen: number;
   fontSize: number | undefined;
+  fontWeight: string | undefined;
   headingLevel: string | undefined;
+  overflow?: Map<string, IntrinsicNodeSizeEntry>;
 }
 
 const MAX_PER_NODE_SIZE_VARIANTS = 4;
 /**
- * 节点纯估算固有尺寸缓存（WeakMap<MindMapNode, Map<staticSizeKey, { width, height }>>）
- *
- * 键仅包含静态几何参数与 isRoot，不绑定 config 对象身份或 measuredNodeHeights 引用，
- * 消除单趟布局中对同一节点 9~18 次重复文本扫描，并在跨帧结构共享下实现 O(1) 命中。
+ * 节点纯估算固有尺寸缓存（主槽直挂 WeakMap，省去单配置场景下每节点分配 Map 实例的开销；
+ * 多配置档位切换时再惰性挂载有界 overflow Map）
  */
-const intrinsicNodeSizeCache = new WeakMap<MindMapNode, Map<string, IntrinsicNodeSizeEntry>>();
+const intrinsicNodeSizeCache = new WeakMap<MindMapNode, IntrinsicNodeSizeEntry>();
+
+let cachedSizeKeyConfig: LayoutConfig | null = null;
+let cachedRootPrefix = '';
+let cachedBranchPrefix = '';
+
+let hotIntrinsicNode: MindMapNode | null = null;
+let hotIntrinsicKey = '';
+let hotIntrinsicEntry: IntrinsicNodeSizeEntry | null = null;
+
+function resolveStaticSizeKey(node: MindMapNode, config: LayoutConfig, isRoot: boolean): string {
+  if (config !== cachedSizeKeyConfig) {
+    cachedSizeKeyConfig = config;
+    cachedRootPrefix = `1|${config.nodeMinWidth}|${config.nodeMaxWidth}|${config.rootNodeHeight}`;
+    cachedBranchPrefix = `0|${config.nodeMinWidth}|${config.nodeMaxWidth}|${config.nodeHeight}`;
+  }
+  const prefix = isRoot ? cachedRootPrefix : cachedBranchPrefix;
+  if (node.text) {
+    return prefix;
+  }
+  return config.unnamedNodeLabel ? `${prefix}|${config.unnamedNodeLabel}` : prefix;
+}
+
+function matchesIntrinsicNodeState(
+  entry: IntrinsicNodeSizeEntry,
+  node: MindMapNode,
+  refsLen: number,
+  styleFontSize: number | undefined,
+  styleFontWeight: string | undefined,
+  headingLevel: string | undefined
+): boolean {
+  return (
+    entry.textRef === node.text &&
+    entry.noteRef === node.note &&
+    entry.refsLen === refsLen &&
+    entry.fontSize === styleFontSize &&
+    entry.fontWeight === styleFontWeight &&
+    entry.headingLevel === headingLevel
+  );
+}
 
 function getIntrinsicNodeSize(
   node: MindMapNode,
   config: LayoutConfig,
   isRoot: boolean
 ): IntrinsicNodeSizeEntry {
-  const baseHeight = isRoot ? config.rootNodeHeight : config.nodeHeight;
-  const unnamedFallback = node.text ? '' : (config.unnamedNodeLabel || '');
-  const sizeKey = `${isRoot ? 1 : 0}|${config.nodeMinWidth}|${config.nodeMaxWidth}|${baseHeight}|${unnamedFallback}`;
-
-  let perNode = intrinsicNodeSizeCache.get(node);
+  const sizeKey = resolveStaticSizeKey(node, config, isRoot);
   const refsLen = node.refs ? node.refs.length : 0;
   const styleFontSize = node.style?.fontSize;
+  const styleFontWeight = node.style?.fontWeight;
   const headingLevel = node.style?.headingLevel;
 
-  if (perNode) {
-    const cached = perNode.get(sizeKey);
+  // 紧邻调用（如 calculateNodeWidth 后紧跟 calculateNodeHeight）寄存器级 O(1) 直通，免 WeakMap 哈希查找
+  if (
+    node === hotIntrinsicNode &&
+    sizeKey === hotIntrinsicKey &&
+    hotIntrinsicEntry !== null &&
+    matchesIntrinsicNodeState(hotIntrinsicEntry, node, refsLen, styleFontSize, styleFontWeight, headingLevel)
+  ) {
+    return hotIntrinsicEntry;
+  }
+
+  const primary = intrinsicNodeSizeCache.get(node);
+  if (primary) {
     if (
-      cached !== undefined &&
-      cached.textRef === node.text &&
-      cached.noteRef === node.note &&
-      cached.refsLen === refsLen &&
-      cached.fontSize === styleFontSize &&
-      cached.headingLevel === headingLevel
+      primary.sizeKey === sizeKey &&
+      matchesIntrinsicNodeState(primary, node, refsLen, styleFontSize, styleFontWeight, headingLevel)
     ) {
-      return cached;
+      hotIntrinsicNode = node;
+      hotIntrinsicKey = sizeKey;
+      hotIntrinsicEntry = primary;
+      return primary;
+    }
+    const alt = primary.overflow?.get(sizeKey);
+    if (
+      alt !== undefined &&
+      matchesIntrinsicNodeState(alt, node, refsLen, styleFontSize, styleFontWeight, headingLevel)
+    ) {
+      hotIntrinsicNode = node;
+      hotIntrinsicKey = sizeKey;
+      hotIntrinsicEntry = alt;
+      return alt;
     }
   }
 
+  const baseHeight = isRoot ? config.rootNodeHeight : config.nodeHeight;
+  const unnamedFallback = node.text ? '' : (config.unnamedNodeLabel || '');
   const fontSize = resolveNodeFontSize(node, isRoot);
+  const fontWeight = resolveNodeFontWeight(node, isRoot);
   const rawText = node.text || unnamedFallback;
-  const textWidth = estimateTextWidth(rawText, fontSize);
+  const textWidth = measureMindMapTextWidth(rawText, fontSize, fontWeight);
   const padding = resolveNodeHPadding(isRoot);
   const rawWidth = textWidth + padding;
   const finalWidth = node.note ? Math.max(rawWidth, 100) : rawWidth;
   const width = Math.max(config.nodeMinWidth, Math.min(finalWidth, config.nodeMaxWidth));
 
-  // 文本行高估算：默认 line-height 1.5
-  // 单段无换行文本直接复用已算出的 textWidth，避免二次扫描字符串
+  // 文本折行估算：使用 glyphMeasure 词元/公式感知折行；+0.5px 消除未触顶节点的浮点相减舍入误折行
   const textLineHeight = Math.ceil(fontSize * MM_NODE_LINE_HEIGHT_RATIO);
-  const contentWidth = width - padding;
+  const contentWidth = Math.max(1, width - padding);
   const textLines =
-    rawText.indexOf('\n') === -1
-      ? Math.max(1, Math.ceil(textWidth / Math.max(1, contentWidth)))
-      : Math.max(1, estimateWrappedLines(rawText, fontSize, contentWidth));
+    rawText.length === 0
+      ? 1
+      : rawText.indexOf('\n') === -1 && rawWidth <= config.nodeMaxWidth
+        ? 1
+        : Math.max(1, measureMindMapWrappedLines(rawText, contentWidth + 0.5, fontSize, fontWeight).lines);
   let height = baseHeight + (textLines - 1) * textLineHeight;
 
   if (node.note) {
-    const noteContentWidth = width - 16;
-    const noteLines = estimateWrappedLines(node.note, NOTE_FONT_SIZE, noteContentWidth);
+    const noteContentWidth = Math.max(1, width - 16);
+    const noteLines = Math.max(
+      1,
+      measureMindMapWrappedLines(node.note, noteContentWidth + 0.5, NOTE_FONT_SIZE, '400').lines
+    );
     const noteLineHeight = Math.ceil(NOTE_FONT_SIZE * NOTE_LINE_HEIGHT_RATIO);
     height += noteLines * noteLineHeight + 4;
   }
@@ -240,25 +369,36 @@ function getIntrinsicNodeSize(
   }
 
   const entry: IntrinsicNodeSizeEntry = {
+    sizeKey,
     width,
     height,
     textRef: node.text,
     noteRef: node.note,
     refsLen,
     fontSize: styleFontSize,
+    fontWeight: styleFontWeight,
     headingLevel,
   };
 
-  if (!perNode) {
-    perNode = new Map([[sizeKey, entry]]);
-    intrinsicNodeSizeCache.set(node, perNode);
+  if (!primary) {
+    intrinsicNodeSizeCache.set(node, entry);
+  } else if (primary.sizeKey === sizeKey) {
+    entry.overflow = primary.overflow;
+    intrinsicNodeSizeCache.set(node, entry);
   } else {
-    if (perNode.size >= MAX_PER_NODE_SIZE_VARIANTS) {
-      perNode.clear();
+    let overflow = primary.overflow;
+    if (!overflow) {
+      overflow = new Map();
+      primary.overflow = overflow;
+    } else if (overflow.size >= MAX_PER_NODE_SIZE_VARIANTS) {
+      overflow.clear();
     }
-    perNode.set(sizeKey, entry);
+    overflow.set(sizeKey, entry);
   }
 
+  hotIntrinsicNode = node;
+  hotIntrinsicKey = sizeKey;
+  hotIntrinsicEntry = entry;
   return entry;
 }
 
@@ -268,6 +408,10 @@ export function calculateNodeWidth(
   config: LayoutConfig = DEFAULT_LAYOUT_CONFIG,
   isRoot: boolean = false
 ): number {
+  const macroWidth = (config as MacroLayoutConfig).macroNodeWidths?.[node.id];
+  if (typeof macroWidth === 'number' && Number.isFinite(macroWidth) && macroWidth > 0) {
+    return macroWidth;
+  }
   return getIntrinsicNodeSize(node, config, isRoot).width;
 }
 
@@ -326,11 +470,11 @@ function resolveDepthScalingKey(config: LayoutConfig): string {
   return `${ratio}:${min}`;
 }
 
-function hasAnyMeasuredHeights(
-  heights: Record<string, number> | undefined
-): heights is Record<string, number> {
-  if (!heights) return false;
-  for (const _ in heights) {
+function hasAnyRecordEntries(
+  record: Readonly<Record<string, number>> | undefined
+): record is Readonly<Record<string, number>> {
+  if (!record) return false;
+  for (const _ in record) {
     return true;
   }
   return false;
@@ -340,7 +484,12 @@ function getSubtreeHeightCacheMap(
   config: LayoutConfig,
   baseSiblingGap: number
 ): WeakMap<MindMapNode, SubtreeMetricCacheEntry> {
-  const metricKey = `${config.nodeMinWidth}|${config.nodeMaxWidth}|${config.nodeHeight}|${config.rootNodeHeight}|${config.unnamedNodeLabel ?? ''}|${baseSiblingGap}|${resolveDepthScalingKey(config)}`;
+  const macroWidths = (config as MacroLayoutConfig).macroNodeWidths;
+  if (hasAnyRecordEntries(macroWidths)) {
+    return new WeakMap();
+  }
+  const tierKey = config.spacingTier ?? 'default';
+  const metricKey = `${tierKey}|${config.nodeMinWidth}|${config.nodeMaxWidth}|${config.nodeHeight}|${config.rootNodeHeight}|${config.unnamedNodeLabel ?? ''}|${baseSiblingGap}|${resolveDepthScalingKey(config)}`;
   let slot = subtreeHeightCacheSlots.get(metricKey);
   if (slot) {
     subtreeHeightCacheSlots.delete(metricKey);
@@ -361,7 +510,7 @@ function getSubtreeHeightCacheMap(
   }
 
   const heights = config.measuredNodeHeights;
-  if (!hasAnyMeasuredHeights(heights)) {
+  if (!hasAnyRecordEntries(heights)) {
     return slot.unmeasuredMap;
   }
   if (slot.heightsRef !== heights) {
@@ -375,7 +524,12 @@ function getSubtreeWidthCacheMap(
   config: LayoutConfig,
   baseSiblingGap: number
 ): WeakMap<MindMapNode, SubtreeMetricCacheEntry> {
-  const metricKey = `${config.nodeMinWidth}|${config.nodeMaxWidth}|${config.unnamedNodeLabel ?? ''}|${baseSiblingGap}|${resolveDepthScalingKey(config)}`;
+  const macroWidths = (config as MacroLayoutConfig).macroNodeWidths;
+  if (hasAnyRecordEntries(macroWidths)) {
+    return new WeakMap();
+  }
+  const tierKey = config.spacingTier ?? 'default';
+  const metricKey = `${tierKey}|${config.nodeMinWidth}|${config.nodeMaxWidth}|${config.unnamedNodeLabel ?? ''}|${baseSiblingGap}|${resolveDepthScalingKey(config)}`;
   let map = subtreeWidthCacheSlots.get(metricKey);
   if (map) {
     subtreeWidthCacheSlots.delete(metricKey);
@@ -464,10 +618,12 @@ export function calculateSubtreeHeight(
   config: LayoutConfig = DEFAULT_LAYOUT_CONFIG,
   isRoot: boolean = false,
   depth: number = 0,
-  baseSiblingGap: number = config.verticalGap
+  baseSiblingGap?: number
 ): number {
-  const cacheMap = getSubtreeHeightCacheMap(config, baseSiblingGap);
-  return computeSubtreeHeightCached(node, config, isRoot, depth, baseSiblingGap, cacheMap);
+  const effectiveConfig = applySpacingTierToConfig(config);
+  const resolvedSiblingGap = baseSiblingGap ?? effectiveConfig.verticalGap;
+  const cacheMap = getSubtreeHeightCacheMap(effectiveConfig, resolvedSiblingGap);
+  return computeSubtreeHeightCached(node, effectiveConfig, isRoot, depth, resolvedSiblingGap, cacheMap);
 }
 
 function computeSubtreeWidthCached(
@@ -535,10 +691,12 @@ export function calculateSubtreeWidth(
   config: LayoutConfig = DEFAULT_LAYOUT_CONFIG,
   isRoot: boolean = false,
   depth: number = 0,
-  baseSiblingGap: number = getSiblingGap(config)
+  baseSiblingGap?: number
 ): number {
-  const cacheMap = getSubtreeWidthCacheMap(config, baseSiblingGap);
-  return computeSubtreeWidthCached(node, config, isRoot, depth, baseSiblingGap, cacheMap);
+  const effectiveConfig = applySpacingTierToConfig(config);
+  const resolvedSiblingGap = baseSiblingGap ?? getSiblingGap(effectiveConfig);
+  const cacheMap = getSubtreeWidthCacheMap(effectiveConfig, resolvedSiblingGap);
+  return computeSubtreeWidthCached(node, effectiveConfig, isRoot, depth, resolvedSiblingGap, cacheMap);
 }
 
 /**

@@ -8,10 +8,17 @@
 
 import React from 'react';
 import { BaseEdge, type EdgeProps } from '@xyflow/react';
-import { getEdgeEmphasis, emphasizedEdgeStyle, withEmphasisClass } from './edgeEmphasis';
+import {
+  buildTreeEdgeInlineStyle,
+  getEdgeEmphasis,
+  getEdgeSpotlightDimmed,
+  resolveTaperedStrokeWidth,
+  withTreeEdgeStateClasses,
+  type TreeEdgeVisualData,
+} from './edgeEmphasis';
 import './edges.css';
 
-interface OrgChartEdgeData {
+interface OrgChartEdgeData extends TreeEdgeVisualData {
   /** 边类型: trunk=主干线, branch=分支线 */
   edgeMode?: 'trunk' | 'branch';
   /** 布局方向 */
@@ -147,6 +154,19 @@ function renderOrgChartEdge(
       : getBranchPath(sourceX, sourceY, targetX, targetY, direction, railOffset);
 
   const emphasized = getEdgeEmphasis(data);
+  const dimmedBySpotlight = getEdgeSpotlightDimmed(data);
+  const hasTargetDepth =
+    typeof edgeData?.targetDepth === 'number' && Number.isFinite(edgeData.targetDepth);
+  const numericStyleWidth =
+    typeof style?.strokeWidth === 'number' && Number.isFinite(style.strokeWidth)
+      ? style.strokeWidth
+      : undefined;
+  const resolvedStrokeWidth = resolveTaperedStrokeWidth({
+    baseWidth: numericStyleWidth ?? 1.5,
+    targetDepth: edgeData?.targetDepth,
+    tapered: edgeData?.tapered,
+    emphasized,
+  });
 
   return (
     <BaseEdge
@@ -155,16 +175,18 @@ function renderOrgChartEdge(
       markerEnd={markerEnd}
       markerStart={markerStart}
       interactionWidth={0}
-      className={withEmphasisClass('orgchart-edge mm-tree-edge', emphasized)}
-      style={{
-        strokeWidth: 1.5,
-        stroke: 'var(--mm-edge)',
-        strokeLinecap: 'round',
-        strokeLinejoin: 'round',
-        fill: 'none',
-        ...style,
-        ...emphasizedEdgeStyle(emphasized),
-      }}
+      className={withTreeEdgeStateClasses(
+        'orgchart-edge mm-tree-edge',
+        emphasized,
+        dimmedBySpotlight,
+      )}
+      style={buildTreeEdgeInlineStyle({
+        resolvedStrokeWidth,
+        hasTargetDepth,
+        emphasized,
+        dimmedBySpotlight,
+        style,
+      })}
     />
   );
 }

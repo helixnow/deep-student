@@ -71,7 +71,14 @@ export const createPersistenceSlice: MindMapSliceCreator<
       });
 
       try {
-        const { layoutId: savingLayoutId, layoutDirection: savingLayoutDirection, styleId: savingStyleId, edgeType: savingEdgeType } = get();
+        const {
+          layoutId: savingLayoutId,
+          layoutDirection: savingLayoutDirection,
+          styleId: savingStyleId,
+          edgeType: savingEdgeType,
+          spacingTier: savingSpacingTier,
+          taperedEdges: savingTaperedEdges,
+        } = get();
         const docWithViewState = {
           ...document,
           meta: {
@@ -83,7 +90,13 @@ export const createPersistenceSlice: MindMapSliceCreator<
               direction: savingLayoutDirection,
               styleId: savingStyleId,
               edgeType: savingEdgeType,
-              layoutConfig: { ...DEFAULT_LAYOUT_CONFIG, direction: savingLayoutDirection },
+              spacingTier: savingSpacingTier,
+              taperedEdges: savingTaperedEdges,
+              layoutConfig: {
+                ...DEFAULT_LAYOUT_CONFIG,
+                direction: savingLayoutDirection,
+                spacingTier: savingSpacingTier,
+              },
             },
           },
         };
@@ -166,6 +179,8 @@ export const createPersistenceSlice: MindMapSliceCreator<
                 layoutDirection: get().layoutDirection,
                 styleId: get().styleId,
                 edgeType: get().edgeType,
+                spacingTier: get().spacingTier,
+                taperedEdges: get().taperedEdges,
               }
             : null;
           // 清除过期本地草稿，避免 loadMindMap 恢复出冲突的旧版本
@@ -265,6 +280,8 @@ export const createPersistenceSlice: MindMapSliceCreator<
         state.layoutDirection = snap.layoutDirection;
         state.styleId = normalizeStyleId(snap.styleId);
         state.edgeType = snap.edgeType;
+        if (snap.spacingTier) state.spacingTier = snap.spacingTier;
+        if (typeof snap.taperedEdges === 'boolean') state.taperedEdges = snap.taperedEdges;
         state.isDirty = true;
         state._documentVersion += 1;
         state.conflictSnapshot = null;

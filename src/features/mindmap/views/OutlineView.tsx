@@ -21,6 +21,7 @@ import {
   registerBackHandler,
 } from '@/app/navigation/androidBackCoordinator';
 import { useMindMapStore, useMindMapStoreApi } from '../store';
+import type { MindMapStoreState } from '../store/mindmapStoreTypes';
 import { cn } from '@/utils/cn';
 import { ListBullets } from '@phosphor-icons/react';
 import type { MindMapNode } from '../types';
@@ -28,8 +29,14 @@ import { MindMapResourcePicker } from '../components/mindmap/MindMapResourcePick
 import { findNodeById, findParentNode, isDescendantOf } from '../utils/node/find';
 import {
   createOutlineCaretController,
+  isOutlineCompositionActive,
+  parseOutlineAltCollapseLevel,
   resolveGoalEntryOffset,
 } from '../utils/outlineCaret';
+import {
+  consumeOutlineResumeIntent,
+  ensureOutlineFocusTargetVisible,
+} from '../utils/viewContinuity';
 import { collectTopLevelNodeIds, getAncestors } from '../utils/node/traverse';
 import { NODE_LOCATE_REQUEST_TTL_MS } from '../utils/nodeTarget';
 import { getNodeExcerptMetaMap } from '../utils/nodeAnchors';
@@ -63,7 +70,6 @@ import {
 import {
   computeOutlineWindow,
   createOutlineHeightIndex,
-  estimateScrollTopForIndex,
   shouldVirtualizeOutline,
 } from './outline/outlineVirtual';
 import {
@@ -81,14 +87,15 @@ import {
 
 const EMPTY_ENTERING_IDS: ReadonlySet<string> = new Set();
 const MAX_ENTERING_ANIMATED_ROWS = 40;
+const EMPTY_DROPPABLE_IDS: UniqueIdentifier[] = [];
+/** 视口尚未完成首次布局测量（如无头环境 clientHeight=0）时的保守默认视口高度 */
+const DEFAULT_FALLBACK_VIEWPORT_HEIGHT = 600;
 
 const dropAnimationConfig: DropAnimation = {
   sideEffects: defaultDropAnimationSideEffects({
     styles: { active: { opacity: '0.4' } },
   }),
 };
-
-const EMPTY_DROPPABLE_IDS: UniqueIdentifier[] = [];
 
 /**
  * 拖拽期随虚拟窗口滑动按需重新测量当前挂载的 ~45 个 Droppable，
@@ -131,24 +138,29 @@ function getPathToNode(root: MindMapNode, targetId: string): MindMapNode[] {
   return target ? [...ancestors, target] : ancestors;
 }
 
+export interface OutlineScrollToIndexOptions {
+  align?: 'center' | 'nearest';
+  behavior?: ScrollBehavior;
+}
+
 export interface OutlineViewHandle {
   getScrollTop: () => number;
   setScrollTop: (top: number) => void;
+  scrollToIndex: (index: number, options?: OutlineScrollToIndexOptions) => number;
   scrollFocusedIntoView: () => void;
 }
 
 export interface OutlineViewProps {
-  /** 切回大纲时恢复的 scrollTop；随后再把焦点行滚到中部 */
+  /** 切回大纲时恢复的 scrollTop；若目标焦点行不在该视口内则自动居中定位 */
   initialScrollTop?: number | null;
   keymap?: MindMapKeymap;
   descriptionPreview?: MindMapDescriptionPreview;
 }
 
 export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>(
-  function OutlineView({ initialScrollTop = null, keymap = 'deep-student', descriptionPreview = 'full' }, ref) {
+  function OutlineView({ initialScrollTop, keymap = 'deep-student', descriptionPreview = 'full' }, ref) {
   const { t } = useTranslation('mindmap');
   const storeApi = useMindMapStoreApi();
-  // E01 B1：caret / goal column 状态按 store 实例隔离
   const caret = useMemo(() => createOutlineCaretController(storeApi), [storeApi]);
   const document = useMindMapStore(state => state.document);
   const hideCompleted = useMindMapStore(state => state.hideCompleted);
@@ -167,12 +179,9 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
   const viewRootId = useMindMapStore(state => state.viewRootId);
   const setViewRootId = useMindMapStore(state => state.setViewRootId);
   const reciteMode = useMindMapStore(state => state.reciteMode);
-  /** ACR R2-02：与画布共用 agentEnteringIds，保证大纲同步入场动画 */
   const agentEnteringIds = useMindMapStore(state => state.agentEnteringIds);
-  /** ACR 4.0 A4：delete 退场 / update 内容更新高亮（与画布同步） */
   const agentExitingIds = useMindMapStore(state => state.agentExitingIds);
   const agentUpdatedIds = useMindMapStore(state => state.agentUpdatedIds);
-  /** 引用回链定位：locateNode 发出的请求，大纲侧滚入视口中央 */
   const nodeLocateRequest = useMindMapStore(state => state.nodeLocateRequest);
 
   const isCoarsePointer = useSharedOutlineCoarsePointer();
@@ -183,23 +192,35 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
   const [dropPosition, setDropPosition] = useState<DropPosition>('inside');
   const [projectedLevel, setProjectedLevel] = useState<number | null>(null);
   const [resourcePickerNodeId, setResourcePickerNodeId] = useState<string | null>(null);
-  /**
-   * 触屏多选模式：触屏没有 Shift/⌘ 修饰键，由行「⋯」菜单「多选」进入；
-   * 模式内单击切换选中（不进入编辑），即便只选 1 项也显示批量操作条。
-   * 经操作条清除、系统返回或选中清空退出。桌面不进入此模式。
-   */
   const [touchSelectMode, setTouchSelectMode] = useState(false);
   const touchSelectModeRef = useRef(touchSelectMode);
   touchSelectModeRef.current = touchSelectMode;
+
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
-  /** 窗口化滚动状态（大列表时订阅 scroll/resize 更新） */
   const [viewportEl, setViewportEl] = useState<HTMLDivElement | null>(null);
-  const [scrollWindowState, setScrollWindowState] = useState({ top: 0, height: 0 });
+
+  const hasExplicitScrollContinuity = initialScrollTop !== undefined;
+  const resumeIntentRef = useRef<boolean | null>(null);
+  if (resumeIntentRef.current === null) {
+    resumeIntentRef.current = consumeOutlineResumeIntent(focusedNodeId);
+  }
+
+  const validInitialScrollTop =
+    initialScrollTop != null && Number.isFinite(initialScrollTop) && initialScrollTop >= 0
+      ? initialScrollTop
+      : null;
+
+  // 初始窗口直接使用历史保存的 scrollTop，杜绝首帧 scrollOffset = 0 冲掉历史记忆位置
+  const [scrollWindowState, setScrollWindowState] = useState(() => ({
+    top: validInitialScrollTop ?? 0,
+    height: DEFAULT_FALLBACK_VIEWPORT_HEIGHT,
+  }));
+  const lastValidScrollTopRef = useRef<number>(validInitialScrollTop ?? 0);
   const restoredScrollRef = useRef(false);
-  const pendingScrollTopRef = useRef<number | null>(
-    initialScrollTop != null && initialScrollTop >= 0 ? initialScrollTop : null,
-  );
+  const pendingScrollTopRef = useRef<number | null>(validInitialScrollTop);
+  /** OverlayScrollbars 在子组件 useEffect 初始化时可能重置 viewport.scrollTop=0，父级 useEffect 二次锚定 */
+  const postOverlayScrollTopRef = useRef<number | null>(validInitialScrollTop);
 
   // 可变行高实测缓存 + 64 行分块前缀和索引 + 单一共享 ResizeObserver
   const measuredHeightsRef = useRef<Map<string, number>>(new Map());
@@ -253,7 +274,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     [allFlatNodes],
   );
 
-  // 摘录元数据按 document.root WeakMap 缓存，全表每轮至多计算一次并通过 Context 共享给行
   const excerptById = useMemo(
     () => getNodeExcerptMetaMap(document.root),
     [document.root],
@@ -268,7 +288,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     }
   }, [hideCompleted, searchPathIds, focusedNodeId, document.root, setFocusedNodeId]);
 
-  // 追踪新出现的节点（展开动画，超过 40 行自动熔断跳过逐行动画）+ ACR agentEnteringIds
+  // 追踪新出现的节点（展开动画，超过 40 行自动熔断跳过逐行动画）
   const isInitialRender = useRef(true);
   const prevNodeIdsRef = useRef<Set<string>>(new Set());
   const enteringViewRootRef = useRef(viewRootId);
@@ -313,7 +333,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     prevNodeIdsRef.current = new Set(allFlatNodes.map((fn) => fn.id));
   }, [allFlatNodes, viewRootId]);
 
-  // 拖拽时收集被拖节点（及多选组其它成员）的后代 ID，用于隐藏子树
   const dragHiddenIds = useMemo(() => {
     if (!activeId) return new Set<string>();
     const ids = new Set<string>();
@@ -330,7 +349,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     return ids;
   }, [activeId, dragGroupIds, allFlatNodeById]);
 
-  // 拖拽期间过滤掉后代/组内其它节点，使子树跟随父节点一起移动
   const flatNodes = useMemo(() => {
     if (dragHiddenIds.size === 0) return allFlatNodes;
     return allFlatNodes.filter(fn => !dragHiddenIds.has(fn.id));
@@ -345,7 +363,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     [flatNodes],
   );
 
-  // 行组件走 React.memo：事件回调一律通过 ref 读取最新列表，保持引用稳定
   const allFlatNodesRef = useRef(allFlatNodes);
   allFlatNodesRef.current = allFlatNodes;
   const allFlatNodeByIdRef = useRef(allFlatNodeById);
@@ -359,11 +376,10 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
   const flatNodeIndexByIdRef = useRef(flatNodeIndexById);
   flatNodeIndexByIdRef.current = flatNodeIndexById;
 
-  // ============ 大图窗口化渲染（拖拽期间保持常开，靠 pinnedIndices 保活源行） ============
   const virtualEnabled = shouldVirtualizeOutline(flatNodes.length);
   virtualEnabledRef.current = virtualEnabled;
 
-  // 树结构或预览模式变化时同步重建 64 行分块前缀和索引（单次线性扫描）
+  // 树结构或预览模式变化时同步重建 64 行分块前缀和索引
   const heightIndex = useMemo(() => {
     const idx = heightIndexRef.current;
     idx.syncNodes(flatNodes, { isCoarsePointer, descriptionPreview });
@@ -408,7 +424,9 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
       if (!hasChange || !virtualEnabledRef.current) return;
 
       if (anchorCompensation !== 0 && vp) {
-        vp.scrollTop = Math.max(0, vp.scrollTop + anchorCompensation);
+        const compensated = Math.max(0, vp.scrollTop + anchorCompensation);
+        vp.scrollTop = compensated;
+        lastValidScrollTopRef.current = compensated;
       }
 
       if (!rafId) {
@@ -416,11 +434,13 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
           rafId = 0;
           const liveVp = scrollViewportRef.current;
           if (liveVp) {
-            setScrollWindowState((prev) => {
-              const top = liveVp.scrollTop;
-              const height = liveVp.clientHeight;
-              return prev.top === top && prev.height === height ? prev : { top, height };
-            });
+            const top = liveVp.scrollTop;
+            const height =
+              liveVp.clientHeight > 0 ? liveVp.clientHeight : DEFAULT_FALLBACK_VIEWPORT_HEIGHT;
+            lastValidScrollTopRef.current = top;
+            setScrollWindowState((prev) =>
+              prev.top === top && prev.height === height ? prev : { top, height },
+            );
           }
           setHeightVersion((v) => v + 1);
         });
@@ -451,88 +471,156 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     }
   }, []);
 
+  /**
+   * 虚拟列表核心定位原语：先将 scrollWindowState 与真实视口同步就位，使目标窗口挂载。
+   */
+  const scrollToIndex = useCallback(
+    (index: number, options?: OutlineScrollToIndexOptions): number => {
+      const align = options?.align ?? 'center';
+      const el = scrollViewportRef.current;
+      const viewHeight =
+        el && el.clientHeight > 0 ? el.clientHeight : DEFAULT_FALLBACK_VIEWPORT_HEIGHT;
+      const currentTop = el ? el.scrollTop : lastValidScrollTopRef.current;
+      const nextTop = heightIndexRef.current.getScrollTopForIndex(
+        index,
+        viewHeight,
+        align,
+        currentTop,
+      );
+      lastValidScrollTopRef.current = nextTop;
+      postOverlayScrollTopRef.current = nextTop;
+      if (el) {
+        el.scrollTop = nextTop;
+      }
+      setScrollWindowState((prev) =>
+        prev.top === nextTop && prev.height === viewHeight
+          ? prev
+          : { top: nextTop, height: viewHeight },
+      );
+      return nextTop;
+    },
+    [],
+  );
+
+  const isIndexVisibleInScrollRange = useCallback(
+    (index: number, scrollTop: number, viewportHeight: number): boolean => {
+      const count = heightIndexRef.current.getCount();
+      if (index < 0 || index >= count) return false;
+      const rowTop = heightIndexRef.current.getOffsetBefore(index);
+      const rowBottom = rowTop + heightIndexRef.current.getRowHeight(index);
+      const effectiveHeight =
+        viewportHeight > 0 ? viewportHeight : DEFAULT_FALLBACK_VIEWPORT_HEIGHT;
+      return rowBottom > scrollTop && rowTop < scrollTop + effectiveHeight;
+    },
+    [],
+  );
+
   const scrollRowIntoViewById = useCallback(
-    (id: string, behavior: ScrollBehavior = 'auto') => {
+    (
+      id: string,
+      options?: { behavior?: ScrollBehavior; onlyIfOutside?: boolean },
+    ) => {
       const root = containerRef.current;
       if (!root || !id) return;
+      const behavior = options?.behavior ?? 'auto';
+      const onlyIfOutside = options?.onlyIfOutside ?? false;
+      const el = scrollViewportRef.current;
+      const viewHeight =
+        el && el.clientHeight > 0 ? el.clientHeight : DEFAULT_FALLBACK_VIEWPORT_HEIGHT;
+      const currentTop = el ? el.scrollTop : lastValidScrollTopRef.current;
+
+      const index = flatNodeIndexByIdRef.current?.get(id);
+      if (
+        onlyIfOutside &&
+        index !== undefined &&
+        isIndexVisibleInScrollRange(index, currentTop, viewHeight)
+      ) {
+        return;
+      }
+
       const escaped =
         typeof globalThis.CSS?.escape === 'function'
           ? globalThis.CSS.escape(id)
           : id.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
       const existingRow = root.querySelector<HTMLElement>(`[data-node-id="${escaped}"]`);
-      if (existingRow) {
-        existingRow.scrollIntoView({ block: 'center', behavior });
+      if (existingRow && !virtualEnabledRef.current) {
+        existingRow.scrollIntoView?.({ block: 'center', behavior });
         return;
       }
-      // 窗口化未挂载：第一阶段按分块前缀和精准推算 scrollTop 并刷新挂载窗口
-      const el = scrollViewportRef.current;
-      const index = flatNodeIndexByIdRef.current?.get(id);
-      if (!el || index === undefined) return;
-      el.scrollTop = estimateScrollTopForIndex(
-        index,
-        el.clientHeight,
-        undefined,
-        heightIndexRef.current,
-      );
-      setScrollWindowState((prev) => {
-        const top = el.scrollTop;
-        const height = el.clientHeight;
-        return prev.top === top && prev.height === height ? prev : { top, height };
-      });
+
+      if (index !== undefined) {
+        scrollToIndex(index, { align: 'center', behavior });
+      } else if (existingRow) {
+        existingRow.scrollIntoView?.({ block: 'center', behavior });
+        return;
+      }
+
       // 第二阶段：目标窗口挂载后精确居中校准
       requestAnimationFrame(() => {
         const mountedRow = containerRef.current?.querySelector<HTMLElement>(
           `[data-node-id="${escaped}"]`,
         );
-        if (mountedRow) {
-          mountedRow.scrollIntoView({ block: 'center', behavior: 'auto' });
+        if (mountedRow && el && el.clientHeight > 0) {
+          mountedRow.scrollIntoView?.({ block: 'center', behavior: 'auto' });
+          lastValidScrollTopRef.current = el.scrollTop;
         }
       });
     },
-    [],
+    [isIndexVisibleInScrollRange, scrollToIndex],
   );
 
   const scrollFocusedRowIntoView = useCallback(() => {
     const id = storeApi.getState().focusedNodeId;
     if (!id) return;
-    scrollRowIntoViewById(id, 'auto');
+    // 确保折叠祖先已展开，随后在保持已可见视口的前提下居中视口外目标行
+    const resolvedId =
+      ensureOutlineFocusTargetVisible(storeApi, id, {
+        expandCollapsedAncestors: !storeApi.getState().reciteMode,
+      }) ?? id;
+    scrollRowIntoViewById(resolvedId, {
+      behavior: 'auto',
+      onlyIfOutside: restoredScrollRef.current && lastValidScrollTopRef.current > 0,
+    });
   }, [scrollRowIntoViewById, storeApi]);
 
   const restoreScrollIfNeeded = useCallback(
     (el: HTMLDivElement | null) => {
       if (!el || restoredScrollRef.current) return;
       restoredScrollRef.current = true;
-      const top = pendingScrollTopRef.current;
+      const savedTop = pendingScrollTopRef.current;
       pendingScrollTopRef.current = null;
-      if (top != null) {
-        el.scrollTop = top;
-        setScrollWindowState({ top: el.scrollTop, height: el.clientHeight });
+      const viewHeight =
+        el.clientHeight > 0 ? el.clientHeight : DEFAULT_FALLBACK_VIEWPORT_HEIGHT;
+
+      if (savedTop != null) {
+        el.scrollTop = savedTop;
+        lastValidScrollTopRef.current = savedTop;
+        setScrollWindowState((prev) =>
+          prev.top === savedTop && prev.height === viewHeight
+            ? prev
+            : { top: savedTop, height: viewHeight },
+        );
       }
-      // 仅当焦点行完全在视口外时再滚入，避免冲掉双模滚动保真
-      requestAnimationFrame(() => {
-        const id = storeApi.getState().focusedNodeId;
-        if (!id || !containerRef.current) return;
-        const escaped =
-          typeof globalThis.CSS?.escape === 'function'
-            ? globalThis.CSS.escape(id)
-            : id.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-        const row = containerRef.current.querySelector(
-          `[data-node-id="${escaped}"]`,
-        ) as HTMLElement | null;
-        if (!row) {
-          scrollRowIntoViewById(id, 'auto');
-          return;
+
+      const id = storeApi.getState().focusedNodeId;
+      if (!id) return;
+
+      const resolvedId =
+        ensureOutlineFocusTargetVisible(storeApi, id, {
+          expandCollapsedAncestors: !storeApi.getState().reciteMode,
+        }) ?? id;
+      const index = flatNodeIndexByIdRef.current?.get(resolvedId);
+      if (
+        index !== undefined &&
+        (hasExplicitScrollContinuity || resumeIntentRef.current === true || el.clientHeight > 0)
+      ) {
+        const baseTop = savedTop ?? el.scrollTop;
+        if (!isIndexVisibleInScrollRange(index, baseTop, viewHeight)) {
+          scrollToIndex(index, { align: 'center' });
         }
-        const rowRect = row.getBoundingClientRect();
-        const viewRect = el.getBoundingClientRect();
-        const fullyOutside =
-          rowRect.bottom < viewRect.top || rowRect.top > viewRect.bottom;
-        if (fullyOutside) {
-          row.scrollIntoView({ block: 'center', behavior: 'auto' });
-        }
-      });
+      }
     },
-    [scrollRowIntoViewById, storeApi],
+    [hasExplicitScrollContinuity, isIndexVisibleInScrollRange, scrollToIndex, storeApi],
   );
 
   const setScrollViewport = useCallback(
@@ -548,23 +636,99 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
   );
 
   React.useImperativeHandle(ref, () => ({
-    getScrollTop: () => scrollViewportRef.current?.scrollTop ?? 0,
-    setScrollTop: (top: number) => {
+    getScrollTop: () => {
       const el = scrollViewportRef.current;
-      if (el) {
-        el.scrollTop = top;
-        setScrollWindowState({ top: el.scrollTop, height: el.clientHeight });
-      }
+      return el ? el.scrollTop : lastValidScrollTopRef.current;
     },
+    setScrollTop: (top: number) => {
+      const safeTop = Math.max(0, top);
+      lastValidScrollTopRef.current = safeTop;
+      postOverlayScrollTopRef.current = safeTop;
+      const el = scrollViewportRef.current;
+      const viewHeight =
+        el && el.clientHeight > 0 ? el.clientHeight : DEFAULT_FALLBACK_VIEWPORT_HEIGHT;
+      if (el) {
+        el.scrollTop = safeTop;
+      }
+      setScrollWindowState((prev) =>
+        prev.top === safeTop && prev.height === viewHeight
+          ? prev
+          : { top: safeTop, height: viewHeight },
+      );
+    },
+    scrollToIndex,
     scrollFocusedIntoView: scrollFocusedRowIntoView,
-  }), [scrollFocusedRowIntoView]);
+  }), [scrollFocusedRowIntoView, scrollToIndex]);
 
-  // 兜底：viewport 已就绪时再恢复一次（native ScrollArea 同步挂载路径）
-  useEffect(() => {
+  // 布局阶段同步恢复历史 scrollTop，彻底阻断被动 scroll 事件用 0 覆盖历史位置
+  useLayoutEffect(() => {
     restoreScrollIfNeeded(scrollViewportRef.current);
   }, [restoreScrollIfNeeded]);
 
-  // 移动端虚拟键盘：键盘弹起（visualViewport 缩小）后，把正在编辑的输入框滚回可视区中部
+  /**
+   * 双模切换与焦点连续性零竞态收敛：
+   * - 初次挂载或外部改变 focusedNodeId 时，若目标节点被折叠祖先遮挡，自动无痕展开祖先链；
+   * - 展开后在布局阶段先通过 scrollToIndex(..., { align: 'center' }) 将虚拟窗口稳定就位，再聚焦目标行；
+   * - 若用户在大纲内主动折叠父分支（focusedNodeId 未变但节点从可见列表消失），则不反向展开，而是上移焦点至最近可见祖先。
+   */
+  const prevContinuityFocusRef = useRef<string | null | undefined>(undefined);
+  const pendingCenterAfterExpandRef = useRef<string | null>(null);
+
+  useLayoutEffect(() => {
+    const prevFocus = prevContinuityFocusRef.current;
+    const isMountOrExternalFocusChange = prevFocus !== focusedNodeId;
+    prevContinuityFocusRef.current = focusedNodeId;
+
+    if (!focusedNodeId || searchPathIds !== null) {
+      pendingCenterAfterExpandRef.current = null;
+      return;
+    }
+
+    const visibleIndex = flatNodeIndexById.get(focusedNodeId);
+    if (visibleIndex === undefined) {
+      if (isMountOrExternalFocusChange) {
+        pendingCenterAfterExpandRef.current = focusedNodeId;
+        ensureOutlineFocusTargetVisible(storeApi, focusedNodeId, {
+          expandCollapsedAncestors: !reciteMode,
+        });
+      } else {
+        // 用户在当前焦点子树主动触发了折叠（如点击折叠三角或 Alt+1..5）：焦点安全上移至可见祖先
+        ensureOutlineFocusTargetVisible(storeApi, focusedNodeId, {
+          expandCollapsedAncestors: false,
+        });
+      }
+      return;
+    }
+
+    const el = scrollViewportRef.current;
+    const shouldCenterNow =
+      pendingCenterAfterExpandRef.current === focusedNodeId ||
+      (prevFocus === undefined &&
+        (hasExplicitScrollContinuity ||
+          resumeIntentRef.current === true ||
+          (el?.clientHeight ?? 0) > 0) &&
+        !isIndexVisibleInScrollRange(
+          visibleIndex,
+          lastValidScrollTopRef.current,
+          el?.clientHeight ?? DEFAULT_FALLBACK_VIEWPORT_HEIGHT,
+        ));
+
+    if (shouldCenterNow) {
+      pendingCenterAfterExpandRef.current = null;
+      scrollToIndex(visibleIndex, { align: 'center' });
+    }
+  }, [
+    focusedNodeId,
+    flatNodeIndexById,
+    hasExplicitScrollContinuity,
+    isIndexVisibleInScrollRange,
+    reciteMode,
+    scrollToIndex,
+    searchPathIds,
+    storeApi,
+  ]);
+
+  // 移动端虚拟键盘弹起适配
   useEffect(() => {
     if (!window.matchMedia?.('(pointer: coarse)').matches) return;
     const vv = window.visualViewport;
@@ -576,7 +740,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
         (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT') &&
         containerRef.current?.contains(active)
       ) {
-        active.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        active.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
       }
     };
     vv.addEventListener('resize', handleResize);
@@ -586,7 +750,26 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
   useEffect(() => {
     if (!virtualEnabled || !viewportEl) return;
     let raf = 0;
-    const update = () => {
+
+    // 子组件 ScrollArea 的 useEffect(initializeOverlay) 先于父组件 useEffect 执行，
+    // 初始化期间可能把 viewport.scrollTop 归零；此处在初始化之后立即回写目标偏移。
+    if (postOverlayScrollTopRef.current !== null) {
+      const targetTop = postOverlayScrollTopRef.current;
+      postOverlayScrollTopRef.current = null;
+      if (targetTop > 0 && viewportEl.scrollTop !== targetTop) {
+        viewportEl.scrollTop = targetTop;
+      }
+      lastValidScrollTopRef.current = targetTop;
+      const initHeight =
+        viewportEl.clientHeight > 0 ? viewportEl.clientHeight : DEFAULT_FALLBACK_VIEWPORT_HEIGHT;
+      setScrollWindowState((prev) =>
+        prev.top === targetTop && prev.height === initHeight
+          ? prev
+          : { top: targetTop, height: initHeight },
+      );
+    }
+
+    const syncScrollState = () => {
       raf = 0;
       const width = viewportEl.clientWidth;
       if (
@@ -604,15 +787,17 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
       } else if (width > 0) {
         lastViewportWidthRef.current = width;
       }
-      setScrollWindowState((prev) => {
-        const top = viewportEl.scrollTop;
-        const height = viewportEl.clientHeight;
-        return prev.top === top && prev.height === height ? prev : { top, height };
-      });
+      const top = viewportEl.scrollTop;
+      const height =
+        viewportEl.clientHeight > 0 ? viewportEl.clientHeight : DEFAULT_FALLBACK_VIEWPORT_HEIGHT;
+      lastValidScrollTopRef.current = top;
+      setScrollWindowState((prev) =>
+        prev.top === top && prev.height === height ? prev : { top, height },
+      );
     };
-    update();
     const onScroll = () => {
-      if (!raf) raf = requestAnimationFrame(update);
+      postOverlayScrollTopRef.current = null;
+      if (!raf) raf = requestAnimationFrame(syncScrollState);
     };
     viewportEl.addEventListener('scroll', onScroll, { passive: true });
     const resizeObserver =
@@ -641,7 +826,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
 
   const outlineWindow = useMemo(() => {
     if (!virtualEnabled) return null;
-    // 读取 heightVersion 建立实测高度变化依赖
     void heightVersion;
     return computeOutlineWindow({
       totalCount: flatNodes.length,
@@ -668,12 +852,82 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     [reciteMode, isCoarsePointer, searchOptions, excerptById, caret, measureRowRef],
   );
 
-  // 无焦点节点时的键盘入口：↓/Enter 聚焦首行、↑ 聚焦末行
   const outlineKeyboardActive = useMindMapIsActive();
+
+  // 大纲视图级大师快捷键兜底（非输入框聚焦态下同样响应 Alt+0..5 层级折叠与 Alt+Shift+↑/↓ 兄弟调序，严守 IME 护栏）
+  useEffect(() => {
+    if (!outlineKeyboardActive || reciteMode) return;
+    const handleGlobalOutlineShortcuts = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (isOutlineCompositionActive(e)) return;
+      if (
+        globalThis.document.querySelector(
+          '[data-wb-apps-open="true"], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+        )
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
+        // 活跃大纲行 <textarea> 已在行级 handleKeyDown 内处理并 stopPropagation；其余外部输入框不劫持
+        return;
+      }
+
+      const altLevel = parseOutlineAltCollapseLevel(e);
+      if (altLevel !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        const state = storeApi.getState() as MindMapStoreState & {
+          collapseToLevel?: (lvl: number) => void;
+        };
+        if (altLevel === 0) {
+          state.expandAll();
+        } else if (typeof state.collapseToLevel === 'function') {
+          state.collapseToLevel(altLevel);
+        } else {
+          state.collapseToDepth(altLevel);
+        }
+        const liveFocus = storeApi.getState().focusedNodeId;
+        if (liveFocus) {
+          ensureOutlineFocusTargetVisible(storeApi, liveFocus, {
+            expandCollapsedAncestors: false,
+          });
+        }
+        return;
+      }
+
+      if (
+        !e.metaKey &&
+        !e.ctrlKey &&
+        e.altKey &&
+        e.shiftKey &&
+        (e.key === 'ArrowUp' || e.key === 'ArrowDown')
+      ) {
+        const focusedId = storeApi.getState().focusedNodeId;
+        if (!focusedId) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const moved = storeApi
+          .getState()
+          .moveNodeBySiblingOffset(focusedId, e.key === 'ArrowUp' ? -1 : 1);
+        if (moved) {
+          storeApi.getState().setFocusedNodeId(focusedId);
+        }
+      }
+    };
+    globalThis.document.addEventListener('keydown', handleGlobalOutlineShortcuts);
+    return () => globalThis.document.removeEventListener('keydown', handleGlobalOutlineShortcuts);
+  }, [outlineKeyboardActive, reciteMode, storeApi]);
+
+  // 无焦点节点时的键盘入口：↓/Enter 聚焦首行、↑ 聚焦末行
   useEffect(() => {
     if (!outlineKeyboardActive || reciteMode) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
+      if (isOutlineCompositionActive(e)) return;
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       if (
         globalThis.document.querySelector(
@@ -701,12 +955,12 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     return () => globalThis.document.removeEventListener('keydown', handleKeyDown);
   }, [outlineKeyboardActive, reciteMode, setFocusedNodeId, storeApi]);
 
-  // 有焦点但输入框未挂载/未聚焦时（静态展示行、Esc 退出编辑后、焦点在容器上）：
-  // Enter = 同级，Tab/Shift+Tab = 缩进/反缩进。
+  // 有焦点但输入框未挂载/未聚焦时：Enter = 同级，Tab/Shift+Tab = 缩进/反缩进
   useEffect(() => {
     if (!outlineKeyboardActive || reciteMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
+      if (isOutlineCompositionActive(e)) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (
         globalThis.document.querySelector(
@@ -744,7 +998,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
         return;
       }
 
-      // Enter → 同级（根或专注根则子级）
       if (e.shiftKey) return;
       e.preventDefault();
       e.stopPropagation();
@@ -808,7 +1061,9 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     const raf = requestAnimationFrame(() => {
       const prefersReduced =
         !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-      scrollRowIntoViewById(currentSearchResultId, prefersReduced ? 'auto' : 'smooth');
+      scrollRowIntoViewById(currentSearchResultId, {
+        behavior: prefersReduced ? 'auto' : 'smooth',
+      });
     });
     return () => cancelAnimationFrame(raf);
   }, [currentSearchResultId, scrollRowIntoViewById]);
@@ -820,21 +1075,31 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     if (!request || request.nonce === handledLocateNonceRef.current) return;
     handledLocateNonceRef.current = request.nonce;
     if (Date.now() - request.requestedAt > NODE_LOCATE_REQUEST_TTL_MS) return;
-    const timer = setTimeout(() => scrollFocusedRowIntoView(), 60);
+    const timer = setTimeout(() => {
+      const id = storeApi.getState().focusedNodeId;
+      if (id) {
+        const resolved =
+          ensureOutlineFocusTargetVisible(storeApi, id, { expandCollapsedAncestors: true }) ?? id;
+        scrollRowIntoViewById(resolved, { behavior: 'auto' });
+      }
+    }, 60);
     return () => clearTimeout(timer);
-  }, [nodeLocateRequest, scrollFocusedRowIntoView]);
+  }, [nodeLocateRequest, scrollRowIntoViewById, storeApi]);
 
   // 背诵复习导航
   useEffect(() => {
     if (!reciteMode || !focusedNodeId) return;
-    const raf = requestAnimationFrame(() => scrollFocusedRowIntoView());
+    const raf = requestAnimationFrame(() =>
+      scrollRowIntoViewById(focusedNodeId, { behavior: 'auto' }),
+    );
     return () => cancelAnimationFrame(raf);
-  }, [reciteMode, focusedNodeId, scrollFocusedRowIntoView]);
+  }, [reciteMode, focusedNodeId, scrollRowIntoViewById]);
 
   // 专注模式 Esc 逐级返回
   useEffect(() => {
     if (!outlineKeyboardActive || reciteMode) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isOutlineCompositionActive(e)) return;
       if (e.key !== 'Escape' || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       if (e.defaultPrevented) return;
       if (
@@ -905,7 +1170,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     state.setFocusedNodeId(nodeId);
   }, [storeApi]);
 
-  /** 当前多选的顶层节点（后代随父操作），按需计算避免订阅膨胀 */
   const getTopLevelSelectedIds = useCallback(() => {
     const state = storeApi.getState();
     return collectTopLevelNodeIds(state.document.root, state.selection, {
@@ -942,8 +1206,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     state.toggleCompleted(state.selection);
   }, [storeApi]);
 
-  // 批量折叠选中节点：走 store.updateNodesBatch 单次 applyMutation + 单步 undo，
-  // 全部已折叠时支持反向批量展开
   const handleBatchCollapse = useCallback(() => {
     const state = storeApi.getState();
     const branchIds = getTopLevelSelectedIds().filter((id) => {
@@ -963,7 +1225,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     }
   }, [getTopLevelSelectedIds, storeApi]);
 
-  // 复制到内部剪贴板 + 系统剪贴板（与 useMindMapClipboard 的 Mod+C 行为对齐）
   const handleBatchCopy = useCallback(() => {
     const state = storeApi.getState();
     const ids = collectTopLevelNodeIds(state.document.root, state.selection, {
@@ -982,7 +1243,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     setSelection([]);
   }, [setSelection]);
 
-  /** 行「⋯」菜单「多选」：以该行为首个选中项进入触屏多选模式 */
   const handleEnterSelectMode = useCallback((nodeId: string) => {
     const state = storeApi.getState();
     if (nodeId === state.document.root.id || nodeId === state.viewRootId) return;
@@ -992,12 +1252,13 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     state.setSelectionAnchorId(nodeId);
   }, [storeApi]);
 
-  // 多选时 document 级快捷键（退出编辑后焦点可能不在行内）
+  // 多选时 document 级快捷键
   useEffect(() => {
     if (!isBatchSelectActive) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
+      if (isOutlineCompositionActive(e)) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (
         globalThis.document.querySelector(
@@ -1046,7 +1307,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     return () => globalThis.document.removeEventListener('keydown', onKeyDown, true);
   }, [isBatchSelectActive, handleBatchIndent, handleBatchOutdent, handleBatchDelete, setSelection]);
 
-  /** 行间垂直/水平导航（稳定引用；视觉列优先，CJK 混排不漂移） */
   const handleNavigate = useCallback((
     nodeId: string,
     direction: OutlineNavigateDirection,
@@ -1058,7 +1318,8 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     const focus = storeApi.getState().setFocusedNodeId;
 
     if (direction === 'up' || direction === 'down') {
-      const target = direction === 'up' ? list[index - 1] : list[index + 1];
+      const targetIndex = direction === 'up' ? index - 1 : index + 1;
+      const target = list[targetIndex];
       if (!target) return;
       const visual = caret.getOutlineGoalVisual();
       const offset = resolveGoalEntryOffset(
@@ -1071,21 +1332,26 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
         },
       );
       caret.requestOutlineCaret(target.id, offset);
+      scrollToIndex(targetIndex, { align: 'nearest' });
       focus(target.id);
       return;
     }
     if (direction === 'prevEnd') {
-      const prev = list[index - 1];
+      const prevIndex = index - 1;
+      const prev = list[prevIndex];
       if (!prev) return;
       caret.requestOutlineCaret(prev.id, (prev.node.text || '').length);
+      scrollToIndex(prevIndex, { align: 'nearest' });
       focus(prev.id);
       return;
     }
-    const next = list[index + 1];
+    const nextIndex = index + 1;
+    const next = list[nextIndex];
     if (!next) return;
     caret.requestOutlineCaret(next.id, 0);
+    scrollToIndex(nextIndex, { align: 'nearest' });
     focus(next.id);
-  }, [storeApi, caret]);
+  }, [storeApi, caret, scrollToIndex]);
 
   const handleZoomIn = useCallback((nodeId: string) => {
     storeApi.getState().setViewRootId(nodeId);
@@ -1113,7 +1379,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     if (newId) state.setFocusedNodeId(newId);
   }, [storeApi]);
 
-  // E01 C2.4：焦点节点子树的缩进线高亮（焦点路径）
   const focusGuide = useMemo(() => {
     if (!focusedNodeId) return null;
     const entry = allFlatNodeById.get(focusedNodeId);
@@ -1130,7 +1395,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     return { ids, guideIndex: entry.level };
   }, [focusedNodeId, allFlatNodeById]);
 
-  // E01 C3.1：专注模式切换容器级 WAAPI 过渡
   const contentRef = useRef<HTMLDivElement | null>(null);
   const prevViewRootIdRef = useRef<string | null | undefined>(viewRootId);
   useEffect(() => {
@@ -1159,8 +1423,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     return allFlatNodeById.get(String(activeId))?.node ?? null;
   }, [activeId, allFlatNodeById]);
 
-  // 拖拽状态 refs：使 handleDragMove / handleDragOver / resolveDropTarget 零闭包抖动，
-  // 仅当推导出的 projectedLevel 实际变化时才更新 React state（告别每像素整表重渲染）
   const activeIdRef = useRef<UniqueIdentifier | null>(null);
   activeIdRef.current = activeId;
   const overIdRef = useRef<UniqueIdentifier | null>(null);
@@ -1254,7 +1516,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     setProjectedLevel((prev) => (prev === nextProjected ? prev : nextProjected));
   }, [computeProjectedLevel]);
 
-  // 拖拽悬停折叠节点约 600ms 自动展开（spring-loading）
   const dragExpandRef = useRef<{ nodeId: string; timer: number } | null>(null);
   const clearDragExpandTimer = useCallback(() => {
     if (dragExpandRef.current) {
@@ -1430,7 +1691,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
   const hasOnlyRoot = document.root.children.length === 0;
 
   // ============================================================================
-  // 摘录投放（DS_EXCERPT_MIME）：行高亮直接切换 DOM class（拖拽期间零 React 重渲染）
+  // 摘录投放（DS_EXCERPT_MIME）
   // ============================================================================
   const excerptDragDepthRef = useRef(createExcerptDragDepthTracker());
   const excerptHighlightRef = useRef<HTMLElement | null>(null);
@@ -1599,7 +1860,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
               ref={contentRef}
               className={cn(
                 "max-w-3xl mx-auto pb-32 outline-content-enter",
-                // 非窗口化小列表保留 content-visibility；窗口化时直接走 JS 窗口与实测行高
                 !virtualEnabled && !activeId && "outline-cv"
               )}
               style={{ overflowAnchor: virtualEnabled ? 'none' : undefined }}
@@ -1659,7 +1919,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
                 ),
               )}
 
-              {/* 幽灵新行：点击在当前范围末尾新增（拖拽/背诵时隐藏） */}
               {!hasOnlyRoot && !reciteMode && !activeId && (
                 <div
                   className="outline-ghost-row"
@@ -1684,7 +1943,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
                 </div>
               )}
 
-              {/* Click empty area to add node if empty */}
               {hasOnlyRoot && (
                 <div
                   className="outline-empty-action"

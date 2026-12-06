@@ -24,6 +24,40 @@
     stroke-width var(--notes-hover-transition, 120ms ease);
 }
 
+/* --- 聚光灯专注模式与异构子结构微徽章 --- */
+.mindmap-container .mm-spotlight-dimmed,
+.mindmap-container .react-flow__node.mm-spotlight-dimmed {
+  opacity: 0.22;
+  transition: opacity 160ms ease-out;
+}
+
+.mindmap-container .mm-spotlight-dimmed:hover,
+.mindmap-container .react-flow__node.mm-spotlight-dimmed:hover {
+  opacity: 0.62;
+}
+
+.mindmap-container .react-flow__node.mm-spotlight-dimmed > .mm-spotlight-dimmed {
+  opacity: 1;
+}
+
+.mindmap-container .mm-edge-spotlight-dimmed {
+  opacity: 0.16;
+  transition: opacity 160ms ease-out;
+}
+
+.mm-structure-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--mm-text-secondary, var(--mm-text-muted)) 10%, transparent);
+  color: var(--mm-text-secondary, var(--mm-text-muted));
+  line-height: 1;
+}
+
 /* --- 节点装饰角标 --- */
 .mm-deco-priority {
   display: inline-flex;
@@ -147,6 +181,11 @@
 
 @media (prefers-reduced-motion: reduce) {
   .mindmap-container .mm-edge-emphasized,
+  .mindmap-container .mm-spotlight-dimmed,
+  .mindmap-container .react-flow__node.mm-spotlight-dimmed,
+  .mindmap-container .mm-edge-spotlight-dimmed,
+  .mm-spotlight-dimmed,
+  .mm-edge-spotlight-dimmed,
   .mm-deco-link,
   .mm-deco-checkbox {
     transition: none;

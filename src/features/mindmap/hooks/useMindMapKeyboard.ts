@@ -132,6 +132,16 @@ function createSyntheticDomRect(x: number, y: number, width: number, height: num
   } as DOMRect;
 }
 
+function resolveAltDigitKey(e: KeyboardEvent): number | null {
+  if (/^[0-5]$/.test(e.key)) {
+    return Number(e.key);
+  }
+  if (/^Digit[0-5]$/.test(e.code)) {
+    return Number(e.code.slice(5));
+  }
+  return null;
+}
+
 export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
   const containerRefRef = useRef(options?.containerRef);
   containerRefRef.current = options?.containerRef;
@@ -307,6 +317,38 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
             if (!focusedNodeId) storeState.setFocusedNodeId(visibleIds[0]);
           }
         }
+        return;
+      }
+
+      // Alt+1..5 -> 按层级一键折叠；Alt+0 -> 展开全部（兼容 macOS Option 符号键码 e.code）
+      if (!isMod && e.altKey && !e.shiftKey && !reciteMode) {
+        const altDigit = resolveAltDigitKey(e);
+        if (altDigit !== null) {
+          e.preventDefault();
+          handled();
+          if (altDigit === 0) {
+            storeState.expandAll();
+          } else {
+            const collapseFn =
+              (storeState as unknown as { collapseToLevel?: (level: number) => void })
+                .collapseToLevel ?? storeState.collapseToDepth;
+            collapseFn(altDigit);
+          }
+          return;
+        }
+      }
+
+      // Shift+F -> 切换聚光灯专注模式（优先于单字符 Type-to-Edit，避免误覆盖节点正文）
+      if (
+        !isMod &&
+        !e.altKey &&
+        e.shiftKey &&
+        !reciteMode &&
+        (lowerKey === 'f' || e.code === 'KeyF')
+      ) {
+        e.preventDefault();
+        handled();
+        storeState.setSpotlightMode(!storeState.spotlightMode);
         return;
       }
 
@@ -508,6 +550,32 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
           ((e.key === '[' && !node.collapsed) || (e.key === ']' && node.collapsed))
         ) {
           storeState.toggleCollapse(focusedNodeId);
+        }
+        return;
+      }
+
+      // Alt+Shift+ArrowUp/Down -> 对当前单选节点执行原子同级兄弟移位
+      if (
+        !isMod &&
+        e.altKey &&
+        e.shiftKey &&
+        (e.key === 'ArrowUp' || e.key === 'ArrowDown')
+      ) {
+        e.preventDefault();
+        handled();
+        const singleNodeId =
+          selection.length === 1
+            ? selection[0]
+            : selection.length === 0
+              ? focusedNodeId
+              : null;
+        if (singleNodeId && singleNodeId !== root.id) {
+          const offset: -1 | 1 = e.key === 'ArrowUp' ? -1 : 1;
+          if (typeof storeState.moveNodeBySiblingOffset === 'function') {
+            storeState.moveNodeBySiblingOffset(singleNodeId, offset);
+          } else {
+            moveFocusedOrSelection(offset < 0 ? 'up' : 'down');
+          }
         }
         return;
       }

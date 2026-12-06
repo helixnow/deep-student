@@ -43,7 +43,7 @@ import {
   scheduleMindMapInteropSync,
 } from '../../interop/mindmapCardProjection';
 
-/** 摘录与复合卡片字段：patch 中显式 null 等同 undefined（清除该字段） */
+/** 摘录与复合卡片字段：patch 中显式 null 等同 undefined（清除该字段并执行摘录归一化） */
 const EXCERPT_NULLABLE_KEYS: ReadonlySet<keyof UpdateNodeParams> = new Set([
   'anchors',
   'excerptQuote',
@@ -52,6 +52,13 @@ const EXCERPT_NULLABLE_KEYS: ReadonlySet<keyof UpdateNodeParams> = new Set([
   'cardNote',
   'isExpandedCard',
   'isFlashcard',
+]);
+
+/** 支持显式传 null 从节点上 delete 的全部可选字段（含摘录字段与分支异构/朝向锚定字段） */
+const NULLABLE_PATCH_KEYS: ReadonlySet<keyof UpdateNodeParams> = new Set([
+  ...EXCERPT_NULLABLE_KEYS,
+  'structureClass',
+  'preferredSide',
 ]);
 
 const SMALL_BG_COLOR_SUBTREE_LIMIT = 64;
@@ -96,7 +103,7 @@ function applyPatchToDraftNode(
   for (const key of patchKeys as Array<keyof UpdateNodeParams>) {
     const value = patch[key];
     const record = node as unknown as Record<string, unknown>;
-    if (value === undefined || (value === null && EXCERPT_NULLABLE_KEYS.has(key))) {
+    if (value === undefined || (value === null && NULLABLE_PATCH_KEYS.has(key))) {
       delete record[key];
     } else {
       record[key] = value;
@@ -132,7 +139,7 @@ function isPatchRedundantOnReadOnlyNode(
   const record = node as unknown as Record<string, unknown>;
   for (const key of patchKeys as Array<keyof UpdateNodeParams>) {
     const nextVal = patch[key];
-    if (nextVal === undefined || (nextVal === null && EXCERPT_NULLABLE_KEYS.has(key))) {
+    if (nextVal === undefined || (nextVal === null && NULLABLE_PATCH_KEYS.has(key))) {
       if (key in record && record[key] !== undefined) return false;
       continue;
     }
@@ -204,6 +211,7 @@ export const createNodeEditSlice: MindMapSliceCreator<
   | 'deleteNodes'
   | 'moveNode'
   | 'moveNodes'
+  | 'moveNodeBySiblingOffset'
   | 'toggleCollapse'
   | 'collapseAll'
   | 'expandAll'
@@ -638,6 +646,43 @@ export const createNodeEditSlice: MindMapSliceCreator<
         const after = get();
         syncMindMapAnchorEdges(after.mindmapId, after.document.root, { styleId: after.styleId });
         reconcileMindMapProjectedFlashcards(after.mindmapId, after.document.root);
+      }
+      return moved;
+    },
+
+    // 兄弟节点原子上下调序（Alt+Shift+ArrowUp/ArrowDown，99.9%+ 结构共享，单步 Undo）
+    moveNodeBySiblingOffset: (nodeId: string, offset: -1 | 1) => {
+      if (!nodeId || (offset !== -1 && offset !== 1)) return false;
+      const { document } = get();
+      if (nodeId === document.root.id) return false;
+
+      const treeIndex = getCachedNodeIndex(document.root);
+      const parent = treeIndex.parentById.get(nodeId);
+      const currentIndex = treeIndex.indexById.get(nodeId);
+      if (!parent || currentIndex === undefined || currentIndex < 0) return false;
+
+      const targetIndex = currentIndex + offset;
+      if (targetIndex < 0 || targetIndex >= parent.children.length) return false;
+
+      const parentPath = resolveNodeIndexPath(treeIndex, parent.id);
+      if (!parentPath) return false;
+
+      let moved = false;
+      applyMutation((state) => {
+        const liveParent = getNodeAtIndexPath(state.document.root, parentPath);
+        if (!liveParent || liveParent.id !== parent.id) return;
+        const fromIdx = liveParent.children.findIndex((child) => child.id === nodeId);
+        if (fromIdx < 0) return;
+        const toIdx = fromIdx + offset;
+        if (toIdx < 0 || toIdx >= liveParent.children.length) return;
+        const [movedNode] = liveParent.children.splice(fromIdx, 1);
+        liveParent.children.splice(toIdx, 0, movedNode);
+        reconcileSummariesWithTree(state.document);
+        moved = true;
+      });
+
+      if (moved) {
+        scheduleDeferredInteropReconcile(get().mindmapId);
       }
       return moved;
     },

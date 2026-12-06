@@ -17,11 +17,18 @@ import type { MindMapBatchNodeUpdate } from '../../store/mindmapStoreTypes';
 import { useMindMapIsActive } from '../../MindMapActiveContext';
 import { StyleRegistry } from '../../registry';
 import { ensureInitialized } from '../../init';
-import type { MindMapNode, NodeStyle, UpdateNodeParams } from '../../types';
+import type {
+  MindMapNode,
+  NodeStyle,
+  SpacingTier,
+  SubtreeStructureClass,
+  UpdateNodeParams,
+} from '../../types';
 import {
   Palette,
   CaretDown,
   Check,
+  GitBranch,
   TextT,
   TextB,
   TextItalic,
@@ -45,6 +52,31 @@ import type { IStyleTheme } from '../../registry/types';
 
 const PRIORITY_LEVELS = [1, 2, 3, 4, 5, 6] as const;
 const PROGRESS_STEPS = [0, 25, 50, 75, 100] as const;
+const SPACING_TIERS: ReadonlyArray<{ value: SpacingTier; labelKey: string }> = [
+  { value: 'compact', labelKey: 'style.spacingCompact' },
+  { value: 'default', labelKey: 'style.spacingDefault' },
+  { value: 'spacious', labelKey: 'style.spacingSpacious' },
+];
+const SUBTREE_STRUCTURE_OPTIONS: ReadonlyArray<{
+  value: SubtreeStructureClass | null;
+  labelKey: string;
+}> = [
+  { value: null, labelKey: 'style.branchStructureInherit' },
+  { value: 'tree', labelKey: 'layouts.tree' },
+  { value: 'logic-tree', labelKey: 'layouts.logicTree' },
+  { value: 'orgchart-vertical', labelKey: 'layouts.orgchartVertical' },
+  { value: 'orgchart-horizontal', labelKey: 'layouts.orgchartHorizontal' },
+  { value: 'timeline', labelKey: 'layouts.timeline' },
+  { value: 'fishbone', labelKey: 'layouts.fishbone' },
+];
+const PREFERRED_SIDE_OPTIONS: ReadonlyArray<{
+  value: 'left' | 'right' | null;
+  labelKey: string;
+}> = [
+  { value: null, labelKey: 'style.sideAuto' },
+  { value: 'left', labelKey: 'style.sideLeft' },
+  { value: 'right', labelKey: 'style.sideRight' },
+];
 
 /** 按节点真实层级与当前主题推算默认字号（Root 18 / L1 15 / L2+ 14） */
 function resolveDefaultFontSize(depth: number, theme: IStyleTheme | undefined): number {
@@ -160,11 +192,22 @@ const StyleSettingsPanelBody: React.FC<{
 
   const styleId = useMindMapStore((s) => s.styleId);
   const setStyleId = useMindMapStore((s) => s.setStyleId);
+  const spacingTier = useMindMapStore((s) => s.spacingTier);
+  const setSpacingTier = useMindMapStore((s) => s.setSpacingTier);
+  const taperedEdges = useMindMapStore((s) => s.taperedEdges);
+  const setTaperedEdges = useMindMapStore((s) => s.setTaperedEdges);
+  const layoutId = useMindMapStore((s) => s.layoutId);
+  const layoutDirection = useMindMapStore((s) => s.layoutDirection);
   const focusedNodeId = useMindMapStore((s) => s.focusedNodeId);
   const selection = useMindMapStore((s) => s.selection);
   const updateNode = useMindMapStore((s) => s.updateNode);
   const mindMapDocument = useMindMapStore((s) => s.document);
   const activeTheme = useMindMapTheme(styleId);
+
+  const effectiveSpacingTier: SpacingTier = spacingTier ?? 'default';
+  const effectiveTaperedEdges = taperedEdges ?? true;
+  const isBalancedCanvasLayout =
+    layoutId === 'balanced' || layoutId === 'logic-balanced' || layoutDirection === 'both';
 
   // 支持多选批量改样式：selection 非空优先，否则回退 focusedNodeId
   const targetIds = useMemo(() => {
@@ -295,6 +338,61 @@ const StyleSettingsPanelBody: React.FC<{
             </DsButton>
           ))}
         </div>
+      </div>
+
+      {/* 画布间距密度与层级渐变线宽 */}
+      <div className="space-y-2 pt-2">
+        <div className="space-y-1">
+          <div className="mm-style-label">{t('style.spacingTier')}</div>
+          <div
+            className="grid grid-cols-3 gap-1"
+            role="group"
+            aria-label={t('style.spacingTier')}
+            data-testid="mm-style-spacing-tier"
+          >
+            {SPACING_TIERS.map(({ value, labelKey }) => {
+              const active = effectiveSpacingTier === value;
+              return (
+                <DsButton
+                  key={value}
+                  variant="ghost"
+                  className={cn(
+                    '!h-7 px-2 rounded-[var(--mm-radius-control,5px)] text-xs border transition-colors motion-reduce:transition-none justify-center',
+                    active
+                      ? 'border-[var(--mm-primary)] bg-[var(--mm-primary-soft)] text-[var(--mm-primary)] font-medium'
+                      : 'border-[var(--mm-border)] text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
+                  )}
+                  aria-pressed={active}
+                  onClick={() => setSpacingTier?.(value)}
+                  data-testid={`mm-style-spacing-${value}`}
+                >
+                  {t(labelKey)}
+                </DsButton>
+              );
+            })}
+          </div>
+        </div>
+
+        <DsButton
+          variant="ghost"
+          role="switch"
+          aria-checked={Boolean(effectiveTaperedEdges)}
+          className={cn(
+            'flex w-full items-center justify-between gap-2 rounded-[var(--mm-radius-control,5px)] border px-2 py-1.5 !h-auto text-xs transition-colors motion-reduce:transition-none',
+            effectiveTaperedEdges
+              ? 'border-[var(--mm-primary)] bg-[var(--mm-primary-soft)] text-[var(--mm-primary)] font-medium'
+              : 'border-[var(--mm-border)] text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
+          )}
+          onClick={() => setTaperedEdges?.(!effectiveTaperedEdges)}
+          data-testid="mm-style-tapered-edges"
+        >
+          <span>{t('style.taperedEdges')}</span>
+          <span className="text-2xs opacity-80">
+            {effectiveTaperedEdges
+              ? t('style.checkboxOn', { defaultValue: '已开启' })
+              : t('style.checkboxOff', { defaultValue: '关闭' })}
+          </span>
+        </DsButton>
       </div>
 
       <div className="mm-panel-separator" />
@@ -593,6 +691,82 @@ const StyleSettingsPanelBody: React.FC<{
                   : t('style.checkboxOff', { defaultValue: '关闭' })}
               </span>
             </button>
+
+            {/* 单选非根节点：异构子分支结构 + 平衡布局固定左右侧 */}
+            {targetIds.length === 1 && primaryEntry && primaryEntry.depth > 0 && (
+              <div className="space-y-2.5 pt-1" data-testid="mm-style-heterogeneous-section">
+                <div className="space-y-1">
+                  <div className="mm-style-label flex items-center gap-1">
+                    <GitBranch size={12} />
+                    <span>{t('style.branchStructure')}</span>
+                  </div>
+                  <div
+                    className="flex flex-wrap items-center gap-1"
+                    role="group"
+                    aria-label={t('style.branchStructure')}
+                    data-testid="mm-style-branch-structure"
+                  >
+                    {SUBTREE_STRUCTURE_OPTIONS.map((opt) => {
+                      const currentStructure = primaryNode.structureClass ?? null;
+                      const active = currentStructure === opt.value;
+                      const slug = opt.value ?? 'inherit';
+                      return (
+                        <DsButton
+                          key={slug}
+                          variant="ghost"
+                          className={cn(
+                            '!h-6 px-2 rounded-[var(--mm-radius-control,5px)] text-2xs border transition-colors motion-reduce:transition-none',
+                            active
+                              ? 'border-[var(--mm-primary)] bg-[var(--mm-primary-soft)] text-[var(--mm-primary)] font-medium'
+                              : 'border-[var(--mm-border)] text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
+                          )}
+                          aria-pressed={active}
+                          onClick={() => updateNode(primaryNode.id, { structureClass: opt.value })}
+                          data-testid={`mm-style-structure-${slug}`}
+                        >
+                          {t(opt.labelKey)}
+                        </DsButton>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {primaryEntry.depth === 1 && isBalancedCanvasLayout && (
+                  <div className="space-y-1">
+                    <div className="mm-style-label">{t('style.preferredSide')}</div>
+                    <div
+                      className="grid grid-cols-3 gap-1"
+                      role="group"
+                      aria-label={t('style.preferredSide')}
+                      data-testid="mm-style-preferred-side"
+                    >
+                      {PREFERRED_SIDE_OPTIONS.map((opt) => {
+                        const currentSide = primaryNode.preferredSide ?? null;
+                        const active = currentSide === opt.value;
+                        const slug = opt.value ?? 'auto';
+                        return (
+                          <DsButton
+                            key={slug}
+                            variant="ghost"
+                            className={cn(
+                              '!h-6 px-1.5 rounded-[var(--mm-radius-control,5px)] text-2xs border transition-colors motion-reduce:transition-none justify-center',
+                              active
+                                ? 'border-[var(--mm-primary)] bg-[var(--mm-primary-soft)] text-[var(--mm-primary)] font-medium'
+                                : 'border-[var(--mm-border)] text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
+                            )}
+                            aria-pressed={active}
+                            onClick={() => updateNode(primaryNode.id, { preferredSide: opt.value })}
+                            data-testid={`mm-style-side-${slug}`}
+                          >
+                            {t(opt.labelKey)}
+                          </DsButton>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       ) : (

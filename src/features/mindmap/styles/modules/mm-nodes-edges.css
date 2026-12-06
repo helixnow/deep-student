@@ -240,6 +240,26 @@
   --mm-hover-opacity: 1;
 }
 
+/* --- 聚光灯专注模式降噪过渡（仅动合成透明度，严禁模糊滤镜与合成层预提升） --- */
+.mm-spotlight-dimmed {
+  opacity: 0.22;
+  transition: opacity 160ms ease-out;
+}
+
+.mm-spotlight-dimmed:hover {
+  opacity: 0.62;
+}
+
+.react-flow__node.mm-spotlight-dimmed > .mm-spotlight-dimmed {
+  opacity: 1;
+}
+
+.mm-edge-spotlight-dimmed,
+.mindmap-container .react-flow__edge-path.mm-edge-spotlight-dimmed {
+  opacity: 0.16;
+  transition: opacity 160ms ease-out;
+}
+
 /* --- 拖拽放置目标高亮 --- */
 .mindmap-container .react-flow__node.mm-dragging {
   opacity: 0.85;

@@ -37,8 +37,10 @@ import {
 // 类型定义
 // ============================================================================
 
+type StructureDisplayCategoryId = Exclude<PresetCategory, 'custom'> | 'fishbone';
+
 interface CategoryConfig {
-  id: PresetCategory;
+  id: StructureDisplayCategoryId;
   name: string;
   icon: React.ReactNode;
 }
@@ -67,14 +69,93 @@ interface StructureSelectorProps {
 // 分类图标配置（名称由 i18n 动态提供）
 // ============================================================================
 
-const categoryIcons: Record<PresetCategory, React.ReactNode> = {
+const FishboneCategoryIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg
+    className={className}
+    width="16"
+    height="16"
+    viewBox="0 0 16 16"
+    fill="none"
+    aria-hidden="true"
+  >
+    <line
+      x1="2"
+      y1="8"
+      x2="12"
+      y2="8"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+    />
+    <rect x="11.5" y="5.5" width="3" height="5" rx="1" fill="currentColor" />
+    <line x1="4" y1="3" x2="6.8" y2="8" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+    <line x1="8" y1="3" x2="10.8" y2="8" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+    <line x1="5" y1="13" x2="7.8" y2="8" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+    <line x1="9" y1="13" x2="11.8" y2="8" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+  </svg>
+);
+
+const FishbonePresetIcon: React.FC<{
+  direction: IPreset['layoutDirection'];
+  className?: string;
+}> = ({ direction, className }) => {
+  const isLeft = direction === 'left';
+  return (
+    <svg
+      className={className}
+      width="40"
+      height="28"
+      viewBox="0 0 40 28"
+      fill="none"
+      data-testid={`mm-fishbone-icon-${isLeft ? 'left' : 'right'}`}
+      data-fishbone-direction={isLeft ? 'left' : 'right'}
+    >
+      <g transform={isLeft ? 'translate(40, 0) scale(-1, 1)' : undefined}>
+        {/* 尾鳍与水平主脊骨 */}
+        <path
+          d="M2.5 10.5 L5 14 L2.5 17.5"
+          stroke="currentColor"
+          strokeWidth="1.3"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <line
+          x1="5"
+          y1="14"
+          x2="30"
+          y2="14"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+        />
+        {/* 鱼头主干卡片 */}
+        <rect x="30" y="9.5" width="7.5" height="9" rx="2" fill="currentColor" />
+        {/* 上下交替斜向主骨肋与水平细骨刺 */}
+        <line x1="9" y1="4.5" x2="14.5" y2="14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        <line x1="7" y1="8" x2="10.8" y2="8" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" opacity="0.78" />
+        <line x1="19" y1="4.5" x2="24.5" y2="14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        <line x1="17" y1="8" x2="20.8" y2="8" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" opacity="0.78" />
+        <line x1="11.5" y1="23.5" x2="17" y2="14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        <line x1="9.5" y1="20" x2="13.3" y2="20" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" opacity="0.78" />
+        <line x1="21.5" y1="23.5" x2="27" y2="14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        <line x1="19.5" y1="20" x2="23.3" y2="20" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" opacity="0.78" />
+      </g>
+    </svg>
+  );
+};
+
+const categoryIcons: Record<StructureDisplayCategoryId, React.ReactNode> = {
   mindmap: <SquaresFour className="w-4 h-4" />,
   logic: <GitBranch className="w-4 h-4" />,
   orgchart: <Users className="w-4 h-4" />,
-  custom: <SquaresFour className="w-4 h-4" />,
+  fishbone: <FishboneCategoryIcon className="w-4 h-4" />,
 };
 
-const categoryIds: PresetCategory[] = ['mindmap', 'logic', 'orgchart'];
+const categoryIds: StructureDisplayCategoryId[] = ['mindmap', 'logic', 'orgchart', 'fishbone'];
+
+function isFishbonePreset(preset: IPreset): boolean {
+  return preset.layoutId === 'fishbone' || (preset.category as string) === 'fishbone';
+}
 
 // ============================================================================
 // 预设项组件
@@ -83,6 +164,10 @@ const categoryIds: PresetCategory[] = ['mindmap', 'logic', 'orgchart'];
 const PresetItem: React.FC<PresetItemProps> = ({ preset, isActive, onClick }) => {
   const { t } = useTranslation('mindmap');
   const resolvedName = t(preset.name);
+  const iconClassName = cn(
+    'transition-colors motion-reduce:transition-none',
+    isActive ? 'text-primary' : 'text-muted-foreground',
+  );
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -100,18 +185,21 @@ const PresetItem: React.FC<PresetItemProps> = ({ preset, isActive, onClick }) =>
             disabled={preset.locked}
             aria-pressed={isActive}
             aria-label={resolvedName}
+            data-preset-id={preset.id}
           >
             {/* 预设图标 */}
-            <PresetIcon
-              category={preset.category}
-              direction={preset.layoutDirection}
-              className={cn(
-                'transition-colors motion-reduce:transition-none',
-                isActive
-                  ? 'text-primary'
-                  : 'text-muted-foreground'
-              )}
-            />
+            {isFishbonePreset(preset) ? (
+              <FishbonePresetIcon
+                direction={preset.layoutDirection}
+                className={iconClassName}
+              />
+            ) : (
+              <PresetIcon
+                category={preset.category}
+                direction={preset.layoutDirection}
+                className={iconClassName}
+              />
+            )}
 
             {/* 选中标记 */}
             {isActive && (
@@ -201,7 +289,12 @@ const StructureSelectorPanelBody: React.FC<{
   }, []);
 
   const getPresetsForCategory = useCallback(
-    (categoryId: PresetCategory): IPreset[] => allPresets.filter((p) => p.category === categoryId),
+    (categoryId: StructureDisplayCategoryId): IPreset[] => {
+      if (categoryId === 'fishbone') {
+        return allPresets.filter(isFishbonePreset);
+      }
+      return allPresets.filter((p) => p.category === categoryId && !isFishbonePreset(p));
+    },
     [allPresets],
   );
 

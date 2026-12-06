@@ -30,6 +30,7 @@ import {
   FilePdf,
   Tray,
   Faders,
+  Flashlight,
   FolderOpen,
   TextAa,
 } from '@phosphor-icons/react';
@@ -396,6 +397,44 @@ const ToolbarLearningGroup: React.FC = React.memo(() => {
 });
 ToolbarLearningGroup.displayName = 'ToolbarLearningGroup';
 
+/** 聚光灯专注模式切换按钮：独立窄化订阅 spotlightMode，避免牵连整条工具栏重渲染 */
+const ToolbarSpotlightToggle: React.FC = React.memo(() => {
+  const { t } = useTranslation(['mindmap']);
+  const spotlightMode = useMindMapStore((state) => state.spotlightMode);
+  const setSpotlightMode = useMindMapStore((state) => state.setSpotlightMode);
+  const reciteMode = useMindMapStore((state) => state.reciteMode);
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className="inline-flex shrink-0">
+          <DsButton
+            variant="ghost"
+            className={cn(
+              'mm-toolbar-button shrink-0 hidden md:flex motion-reduce:transition-none',
+              spotlightMode && 'is-active bg-[var(--mm-primary-soft)] text-[var(--mm-primary)]',
+            )}
+            onClick={() => setSpotlightMode(!spotlightMode)}
+            disabled={reciteMode}
+            aria-label={t('mindmap:toolbar.spotlightMode')}
+            aria-pressed={spotlightMode}
+            data-testid="mm-spotlight-toggle"
+          >
+            <Flashlight size={16} />
+          </DsButton>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" shortcut="⇧F">
+        <div className="flex flex-col gap-0.5">
+          <span className="font-medium">{t('mindmap:toolbar.spotlightMode')}</span>
+          <span className="text-2xs opacity-80">{t('mindmap:toolbar.spotlightModeHint')}</span>
+        </div>
+      </TooltipContent>
+    </Tooltip>
+  );
+});
+ToolbarSpotlightToggle.displayName = 'ToolbarSpotlightToggle';
+
 /** 更多菜单中的「显示与学习」二级子菜单：隔离 autoExcerpt / reciteMode / hideCompleted 订阅 */
 const MoreMenuDisplaySubmenu: React.FC<{
   isMindMapView: boolean;
@@ -701,6 +740,8 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                   </Tooltip>
                 }
               />
+
+              <ToolbarSpotlightToggle />
             </>
           )}
 
@@ -866,10 +907,24 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                     {t('mindmap:export.exportMarkdown')}
                   </AppMenuItem>
                   <AppMenuItem
+                    icon={<FileCode size={16} />}
+                    onClick={() => onExport('mermaid')}
+                    data-testid="mm-export-mermaid"
+                  >
+                    {t('mindmap:export.exportMermaid')}
+                  </AppMenuItem>
+                  <AppMenuItem
                     icon={<TreeStructure size={16} />}
                     onClick={() => onExport('opml')}
                   >
                     {t('mindmap:export.exportOpml')}
+                  </AppMenuItem>
+                  <AppMenuItem
+                    icon={<GitBranch size={16} />}
+                    onClick={() => onExport('freemind')}
+                    data-testid="mm-export-freemind"
+                  >
+                    {t('mindmap:export.exportFreemind')}
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<FileCode size={16} />}
@@ -901,6 +956,13 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                     onClick={() => onExport('svg')}
                   >
                     {t('mindmap:export.svgVector')}
+                  </AppMenuItem>
+                  <AppMenuItem
+                    icon={<FileSvg size={16} />}
+                    onClick={() => onExport('pure-svg')}
+                    data-testid="mm-export-pure-svg"
+                  >
+                    {t('mindmap:export.exportPureSvg')}
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<FilePdf size={16} />}
