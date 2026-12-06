@@ -61,6 +61,21 @@ describe('mindmap_repo.rs', { timeout: 120_000 }, () => {
     expect(root.text).toBe('Named');
     expect(root.note).toBe('');
     expect(root.children).toEqual([]);
+
+    const withEmptyEditorNode = mindmaps().normalizeContent(JSON.stringify({
+      root: {
+        id: 'root',
+        text: 'Root',
+        children: [
+          { id: 'empty_leaf', text: '', children: [] },
+          { id: 'missing_text', children: [] },
+        ],
+      },
+    }));
+    const rootWithEmpty = rootOf(withEmptyEditorNode);
+    const children = rootWithEmpty.children as Array<Record<string, JsonValue>>;
+    expect(children[0]!.text).toBe('');
+    expect(children[1]!.text).toBe('未命名');
   });
 
   it('regenerates duplicate node ids and keeps the first occurrence', () => {

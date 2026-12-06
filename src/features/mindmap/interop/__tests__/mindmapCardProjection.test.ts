@@ -18,9 +18,14 @@ vi.mock('@/services/ankiApiAdapter', () => ({
 import {
   __resetMindMapCardProjectionForTests,
   buildMindMapFlashcardId,
+  buildProjectedFlashcardPayload,
+  cancelPendingMindMapInteropSync,
+  collectProjectedFlashcards,
+  flushPendingMindMapInteropSync,
   hydrateMindMapProjectedFlashcardStates,
   loadMindMapMasterySummary,
   removeProjectedFlashcard,
+  scheduleMindMapInteropSync,
   seedMindMapProjectedFlashcardsBaseline,
 } from '../mindmapCardProjection';
 import { saveReciteStats } from '../../utils/reciteStats';
@@ -458,5 +463,56 @@ describe('mindmapCardProjection — restart-safe FSRS suspend & mastery summary'
 
     await expect(loadMindMapMasterySummary('mm_broken')).resolves.toEqual({});
     await expect(loadMindMapMasterySummary('')).resolves.toEqual({});
+  });
+
+  it('preserves exact ancestor paths on 250-level deep chains with single mutable stack', () => {
+    let tail: MindMapNode = {
+      id: 'n_250',
+      text: 'Leaf 250',
+      isFlashcard: true,
+      children: [],
+    };
+    for (let d = 249; d >= 1; d -= 1) {
+      tail = {
+        id: `n_${d}`,
+        text: `Level ${d}`,
+        children: [tail],
+      };
+    }
+    const root: MindMapNode = {
+      id: 'root',
+      text: 'Deep Root',
+      children: [tail],
+    };
+
+    const cards = collectProjectedFlashcards('mm_deep_250', root);
+    expect(cards).toHaveLength(1);
+    expect(cards[0].ancestorPath).toHaveLength(250);
+    expect(cards[0].ancestorPath[0]).toBe('Deep Root');
+    expect(cards[0].ancestorPath[249]).toBe('Level 249');
+
+    const single = buildProjectedFlashcardPayload('mm_deep_250', root, 'n_250');
+    expect(single?.front).toBe(cards[0].front);
+  });
+
+  it('coalesces scheduleMindMapInteropSync calls and supports deterministic flush/cancel', () => {
+    vi.useFakeTimers();
+    try {
+      const spy = vi.fn();
+      scheduleMindMapInteropSync('mm_1', () => spy('first'), 250);
+      scheduleMindMapInteropSync('mm_1', () => spy('second'), 250);
+      expect(spy).not.toHaveBeenCalled();
+
+      flushPendingMindMapInteropSync('mm_1');
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenLastCalledWith('second');
+
+      scheduleMindMapInteropSync('mm_1', () => spy('cancelled'), 250);
+      cancelPendingMindMapInteropSync('mm_1');
+      vi.advanceTimersByTime(300);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

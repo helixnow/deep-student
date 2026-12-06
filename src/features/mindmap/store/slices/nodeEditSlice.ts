@@ -6,7 +6,7 @@ import { nanoid } from 'nanoid';
 import i18next from 'i18next';
 import type { MindMapNode, UpdateNodeParams } from '../../types';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { findNodeById, findParentNode } from '../../utils/node/find';
+import { findNodeById } from '../../utils/node/find';
 import {
   mergeRanges,
   validateRanges,
@@ -16,22 +16,34 @@ import { collectTopLevelNodeIds, traverseDFS } from '../../utils/node/traverse';
 import {
   MAX_MINDMAP_DEPTH,
   MAX_MINDMAP_NODES,
-  getNodeDepth,
   countNodes,
   getSubtreeHeight,
-  buildNodeIndex,
+  getCachedNodeIndex,
+  resolveNodeIndexPath,
+  getNodeAtIndexPath,
+  collectSteinerAncestorIds,
+  resolveDraftNodesById,
   collectNodeAndDescendantIds,
   removeNodesById,
   afterRemoveNodes,
   deepCloneNode,
 } from '../mindmapStoreHelpers';
+import type {
+  MindMapBatchNodeUpdate,
+  MindMapStoreState,
+  UpdateNodesBatchOptions,
+} from '../mindmapStoreTypes';
 import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
 import { getNodeExcerptMetaMap, normalizeNodeExcerptFields } from '../../utils/nodeAnchors';
-import { syncMindMapAnchorEdges } from '../../utils/excerptIngest';
+import { syncMindMapAnchorEdges, upsertNodeAnchorEdges } from '../../utils/excerptIngest';
 import { reconcileSummariesWithTree } from '../../utils/summaryBraces';
-import { reconcileMindMapProjectedFlashcards } from '../../interop/mindmapCardProjection';
+import {
+  cancelPendingMindMapInteropSync,
+  reconcileMindMapProjectedFlashcards,
+  scheduleMindMapInteropSync,
+} from '../../interop/mindmapCardProjection';
 
-/** 摘录与复合卡片字段：patch 中显式 null 等同 undefined（清除该字段） */
+/** 摘录与复合卡片字段：patch 中显式 null 等同 undefined（清除该字段并执行摘录归一化） */
 const EXCERPT_NULLABLE_KEYS: ReadonlySet<keyof UpdateNodeParams> = new Set([
   'anchors',
   'excerptQuote',
@@ -42,14 +54,164 @@ const EXCERPT_NULLABLE_KEYS: ReadonlySet<keyof UpdateNodeParams> = new Set([
   'isFlashcard',
 ]);
 
+/** 支持显式传 null 从节点上 delete 的全部可选字段（含摘录字段与分支异构/朝向锚定字段） */
+const NULLABLE_PATCH_KEYS: ReadonlySet<keyof UpdateNodeParams> = new Set([
+  ...EXCERPT_NULLABLE_KEYS,
+  'structureClass',
+  'preferredSide',
+]);
+
+const SMALL_BG_COLOR_SUBTREE_LIMIT = 64;
+
+function applyPatchToDraftNode(
+  state: MindMapStoreState,
+  node: MindMapNode,
+  patch: UpdateNodeParams,
+  patchKeys: readonly string[],
+  preserveBlankedRanges?: boolean,
+): void {
+  // 文本变更时对挖空区间做编辑重映射（替代旧「一改就全清」）；
+  // 无法映射（区间文本被改写/删除）的区间被丢弃，全部失效才清除。
+  // 挖空前 commit 文本走 preserveBlankedRanges 原样保留。
+  if (
+    patch.text !== undefined &&
+    patch.text !== node.text &&
+    !preserveBlankedRanges
+  ) {
+    if (node.blankedRanges?.length) {
+      const prevRanges = mergeRanges(
+        validateRanges(node.blankedRanges, node.text.length),
+      );
+      const remapped = remapRangesAfterTextEdit(
+        node.text,
+        patch.text,
+        prevRanges,
+      );
+      if (remapped.length === 0) {
+        delete node.blankedRanges;
+        delete state.revealedBlanks[node.id];
+      } else {
+        node.blankedRanges = remapped;
+        // 区间数变化时索引不再可靠，丢弃揭示状态；数目不变则保留
+        if (remapped.length !== prevRanges.length) {
+          delete state.revealedBlanks[node.id];
+        }
+      }
+    }
+  }
+
+  for (const key of patchKeys as Array<keyof UpdateNodeParams>) {
+    const value = patch[key];
+    const record = node as unknown as Record<string, unknown>;
+    if (value === undefined || (value === null && NULLABLE_PATCH_KEYS.has(key))) {
+      delete record[key];
+    } else {
+      record[key] = value;
+    }
+  }
+
+  if (patchKeys.some((key) => EXCERPT_NULLABLE_KEYS.has(key as keyof UpdateNodeParams))) {
+    normalizeNodeExcerptFields(node);
+  }
+}
+
+function areShallowObjectsEqual(
+  a: Record<string, unknown>,
+  b: Record<string, unknown>,
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!Object.is(a[k], b[k])) return false;
+  }
+  return true;
+}
+
+function isPatchRedundantOnReadOnlyNode(
+  node: MindMapNode,
+  patch: UpdateNodeParams,
+  patchKeys: readonly string[],
+): boolean {
+  if (patchKeys.length === 0) return true;
+  const record = node as unknown as Record<string, unknown>;
+  for (const key of patchKeys as Array<keyof UpdateNodeParams>) {
+    const nextVal = patch[key];
+    if (nextVal === undefined || (nextVal === null && NULLABLE_PATCH_KEYS.has(key))) {
+      if (key in record && record[key] !== undefined) return false;
+      continue;
+    }
+    if (EXCERPT_NULLABLE_KEYS.has(key)) {
+      return false;
+    }
+    if (
+      key === 'style' &&
+      nextVal &&
+      typeof nextVal === 'object' &&
+      node.style &&
+      typeof node.style === 'object'
+    ) {
+      if (
+        !areShallowObjectsEqual(
+          node.style as unknown as Record<string, unknown>,
+          nextVal as unknown as Record<string, unknown>,
+        )
+      ) {
+        return false;
+      }
+      continue;
+    }
+    if (!Object.is(record[key], nextVal)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function syncSmallSubtreeAnchorBgColorsImmediately(
+  mindmapId: string | null,
+  root: MindMapNode,
+  styleId: string,
+  targetNodeId: string,
+): void {
+  if (!mindmapId) return;
+  const target = getCachedNodeIndex(root).nodeById.get(targetNodeId);
+  if (!target) return;
+
+  const anchoredNodes: MindMapNode[] = [];
+  const stack: MindMapNode[] = [target];
+  let visited = 0;
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    visited += 1;
+    if (visited > SMALL_BG_COLOR_SUBTREE_LIMIT) {
+      return;
+    }
+    if ((current.anchors && current.anchors.length > 0) || (current.excerpts && current.excerpts.length > 0)) {
+      anchoredNodes.push(current);
+    }
+    for (let i = current.children.length - 1; i >= 0; i -= 1) {
+      stack.push(current.children[i]);
+    }
+  }
+
+  for (const anchored of anchoredNodes) {
+    upsertNodeAnchorEdges(mindmapId, anchored, { root, styleId });
+  }
+}
+
 export const createNodeEditSlice: MindMapSliceCreator<
   | 'updateNode'
+  | 'updateNodesBatch'
   | 'addNode'
   | 'duplicateNodes'
   | 'deleteNode'
   | 'deleteNodes'
   | 'moveNode'
   | 'moveNodes'
+  | 'moveNodeBySiblingOffset'
   | 'toggleCollapse'
   | 'collapseAll'
   | 'expandAll'
@@ -63,9 +225,26 @@ export const createNodeEditSlice: MindMapSliceCreator<
 > = (set, get, rt) => {
   const { applyMutation } = rt;
 
+  const scheduleDeferredInteropReconcile = (expectedMindmapId: string | null) => {
+    if (!expectedMindmapId) return;
+    scheduleMindMapInteropSync(expectedMindmapId, () => {
+      const latest = get();
+      if (!latest.mindmapId || latest.mindmapId !== expectedMindmapId) return;
+      if (getNodeExcerptMetaMap(latest.document.root).size > 0) {
+        syncMindMapAnchorEdges(latest.mindmapId, latest.document.root, { styleId: latest.styleId });
+      }
+      reconcileMindMapProjectedFlashcards(latest.mindmapId, latest.document.root);
+    });
+  };
+
   return {
     // 更新节点（patch 中显式 undefined 的键会 delete，便于移除任务 completed 等可选字段）
     updateNode: (nodeId: string, patch: UpdateNodeParams, options) => {
+      const before = get();
+      const beforeIndex = getCachedNodeIndex(before.document.root);
+      const indexPath = resolveNodeIndexPath(beforeIndex, nodeId);
+      if (!indexPath) return;
+
       // U5：文本/备注/样式补丁默认按「节点+字段集」合并 history，
       // 连续打字/连点样式不再逐击键占用 undo 步；结构性字段（collapsed 等）不合并
       const patchKeys = Object.keys(patch).sort();
@@ -80,73 +259,158 @@ export const createNodeEditSlice: MindMapSliceCreator<
           : autoCoalescible
             ? `update:${nodeId}:${patchKeys.join(',')}`
             : null;
+
       applyMutation((state) => {
-        const node = findNodeById(state.document.root, nodeId);
-        if (node) {
-          // 文本变更时对挖空区间做编辑重映射（替代旧「一改就全清」）；
-          // 无法映射（区间文本被改写/删除）的区间被丢弃，全部失效才清除。
-          // 挖空前 commit 文本走 preserveBlankedRanges 原样保留。
-          if (
-            patch.text !== undefined &&
-            patch.text !== node.text &&
-            !options?.preserveBlankedRanges
-          ) {
-            if (node.blankedRanges?.length) {
-              const prevRanges = mergeRanges(
-                validateRanges(node.blankedRanges, node.text.length),
-              );
-              const remapped = remapRangesAfterTextEdit(
-                node.text,
-                patch.text,
-                prevRanges,
-              );
-              if (remapped.length === 0) {
-                delete node.blankedRanges;
-                delete state.revealedBlanks[nodeId];
-              } else {
-                node.blankedRanges = remapped;
-                // 区间数变化时索引不再可靠，丢弃揭示状态；数目不变则保留
-                if (remapped.length !== prevRanges.length) {
-                  delete state.revealedBlanks[nodeId];
-                }
-              }
-            }
-          }
-          for (const key of Object.keys(patch) as Array<keyof UpdateNodeParams>) {
-            const value = patch[key];
-            const record = node as unknown as Record<string, unknown>;
-            if (value === undefined || (value === null && EXCERPT_NULLABLE_KEYS.has(key))) {
-              delete record[key];
-            } else {
-              record[key] = value;
-            }
-          }
-          if (patchKeys.some((key) => EXCERPT_NULLABLE_KEYS.has(key as keyof UpdateNodeParams))) {
-            normalizeNodeExcerptFields(node);
-          }
+        const node = getNodeAtIndexPath(state.document.root, indexPath);
+        if (node && node.id === nodeId) {
+          applyPatchToDraftNode(state, node, patch, patchKeys, options?.preserveBlankedRanges);
         }
       }, { ...options, coalesceKey });
 
       const after = get();
+      if (!after.mindmapId) return;
+
       const touchesAnchors =
         patchKeys.includes('anchors') || patchKeys.includes('excerpts');
-      const touchesLabelOrStyle =
-        patchKeys.includes('style') || patchKeys.includes('text');
-      if (
-        touchesAnchors ||
-        (touchesLabelOrStyle && getNodeExcerptMetaMap(after.document.root).size > 0)
-      ) {
-        syncMindMapAnchorEdges(after.mindmapId, after.document.root, { styleId: after.styleId });
+      const touchesFlashcardToggle = patchKeys.includes('isFlashcard');
+      const touchesBgColor = Boolean(
+        patch.style && typeof patch.style === 'object' && 'bgColor' in patch.style,
+      );
+
+      if (touchesAnchors || touchesFlashcardToggle) {
+        cancelPendingMindMapInteropSync(after.mindmapId);
+        if (touchesAnchors) {
+          syncMindMapAnchorEdges(after.mindmapId, after.document.root, { styleId: after.styleId });
+        }
+        reconcileMindMapProjectedFlashcards(after.mindmapId, after.document.root);
+        return;
       }
-      reconcileMindMapProjectedFlashcards(after.mindmapId, after.document.root);
+
+      if (touchesBgColor) {
+        syncSmallSubtreeAnchorBgColorsImmediately(
+          after.mindmapId,
+          after.document.root,
+          after.styleId,
+          nodeId,
+        );
+      }
+
+      scheduleDeferredInteropReconcile(after.mindmapId);
+    },
+
+    // 批量更新多个节点（单次 applyMutation、按索引路径 O(depth) 直达 Draft，绝不在 Draft 上全树 buildNodeIndex）
+    updateNodesBatch: (
+      updatesOrIds: ReadonlyArray<MindMapBatchNodeUpdate> | readonly string[],
+      patchOrOptions?:
+        | UpdateNodeParams
+        | ((node: MindMapNode) => UpdateNodeParams | null | undefined)
+        | UpdateNodesBatchOptions,
+      maybeOptions?: UpdateNodesBatchOptions,
+    ) => {
+      if (!Array.isArray(updatesOrIds) || updatesOrIds.length === 0) return;
+
+      const before = get();
+      const treeIndex = getCachedNodeIndex(before.document.root);
+
+      let resolvedOptions: UpdateNodesBatchOptions | undefined;
+      const mergedByNodeId = new Map<string, UpdateNodeParams>();
+
+      const firstItem = updatesOrIds[0];
+      if (typeof firstItem === 'string') {
+        const nodeIds = updatesOrIds as readonly string[];
+        const builderOrPatch = patchOrOptions as
+          | UpdateNodeParams
+          | ((node: MindMapNode) => UpdateNodeParams | null | undefined);
+        resolvedOptions = maybeOptions;
+        if (!builderOrPatch) return;
+
+        for (const nodeId of nodeIds) {
+          const node = treeIndex.nodeById.get(nodeId);
+          if (!node) continue;
+          const computedPatch =
+            typeof builderOrPatch === 'function' ? builderOrPatch(node) : builderOrPatch;
+          if (!computedPatch) continue;
+          const prevPatch = mergedByNodeId.get(nodeId);
+          mergedByNodeId.set(nodeId, prevPatch ? { ...prevPatch, ...computedPatch } : computedPatch);
+        }
+      } else {
+        const entries = updatesOrIds as ReadonlyArray<MindMapBatchNodeUpdate>;
+        resolvedOptions = patchOrOptions as UpdateNodesBatchOptions | undefined;
+        for (const entry of entries) {
+          if (!entry?.nodeId || !entry.patch) continue;
+          if (!treeIndex.nodeById.has(entry.nodeId)) continue;
+          const prevPatch = mergedByNodeId.get(entry.nodeId);
+          mergedByNodeId.set(
+            entry.nodeId,
+            prevPatch ? { ...prevPatch, ...entry.patch } : entry.patch,
+          );
+        }
+      }
+
+      if (mergedByNodeId.size === 0) return;
+
+      const plans: Array<{
+        nodeId: string;
+        indexPath: number[];
+        patch: UpdateNodeParams;
+        patchKeys: string[];
+      }> = [];
+      let hasImmediateInteropKeys = false;
+
+      for (const [nodeId, patch] of mergedByNodeId) {
+        const readOnlyNode = treeIndex.nodeById.get(nodeId);
+        if (!readOnlyNode) continue;
+        const patchKeys = Object.keys(patch).sort();
+        if (isPatchRedundantOnReadOnlyNode(readOnlyNode, patch, patchKeys)) continue;
+        const indexPath = resolveNodeIndexPath(treeIndex, nodeId);
+        if (!indexPath) continue;
+        if (
+          patchKeys.includes('anchors') ||
+          patchKeys.includes('excerpts') ||
+          patchKeys.includes('isFlashcard')
+        ) {
+          hasImmediateInteropKeys = true;
+        }
+        plans.push({ nodeId, indexPath, patch, patchKeys });
+      }
+
+      if (plans.length === 0) return;
+
+      applyMutation((state) => {
+        for (let i = 0; i < plans.length; i += 1) {
+          const plan = plans[i];
+          const node = getNodeAtIndexPath(state.document.root, plan.indexPath);
+          if (node && node.id === plan.nodeId) {
+            applyPatchToDraftNode(
+              state,
+              node,
+              plan.patch,
+              plan.patchKeys,
+              resolvedOptions?.preserveBlankedRanges,
+            );
+          }
+        }
+      }, resolvedOptions);
+
+      const after = get();
+      if (!after.mindmapId) return;
+
+      if (hasImmediateInteropKeys) {
+        cancelPendingMindMapInteropSync(after.mindmapId);
+        syncMindMapAnchorEdges(after.mindmapId, after.document.root, { styleId: after.styleId });
+        reconcileMindMapProjectedFlashcards(after.mindmapId, after.document.root);
+      } else {
+        scheduleDeferredInteropReconcile(after.mindmapId);
+      }
     },
 
     // 添加节点（M-070: 前端深度/节点数限制）
     addNode: (parentId: string, index?: number) => {
       const state = get();
+      const treeIndex = getCachedNodeIndex(state.document.root);
 
-      // M-070: 深度限制
-      const parentDepth = getNodeDepth(state.document.root, parentId);
+      // M-070: 深度限制（O(1) 命中缓存索引）
+      const parentDepth = treeIndex.depthById.get(parentId) ?? -1;
       if (parentDepth < 0 || parentDepth >= MAX_MINDMAP_DEPTH - 1) {
         if (parentDepth >= 0) {
           showGlobalNotification('warning', i18next.t('store.depthExceeded', { ns: 'mindmap' }));
@@ -155,11 +419,13 @@ export const createNodeEditSlice: MindMapSliceCreator<
       }
 
       // M-070: 节点数限制
-      const totalNodes = countNodes(state.document.root);
-      if (totalNodes >= MAX_MINDMAP_NODES) {
+      if (treeIndex.totalCount >= MAX_MINDMAP_NODES) {
         showGlobalNotification('warning', i18next.t('store.nodeCountExceeded', { ns: 'mindmap' }));
         return '';
       }
+
+      const parentPath = resolveNodeIndexPath(treeIndex, parentId);
+      if (!parentPath) return '';
 
       const newId = `node_${nanoid(10)}`;
       const newNode: MindMapNode = {
@@ -168,8 +434,8 @@ export const createNodeEditSlice: MindMapSliceCreator<
         children: [],
       };
       applyMutation((s) => {
-        const parent = findNodeById(s.document.root, parentId);
-        if (parent) {
+        const parent = getNodeAtIndexPath(s.document.root, parentPath);
+        if (parent && parent.id === parentId) {
           // 折叠父下新建时自动展开，避免节点存在但不可见
           if (parent.collapsed) parent.collapsed = false;
           const insertIndex = index ?? parent.children.length;
@@ -189,14 +455,14 @@ export const createNodeEditSlice: MindMapSliceCreator<
       });
       if (normalizedIds.length === 0) return null;
 
-      const treeIndex = buildNodeIndex(document.root);
+      const treeIndex = getCachedNodeIndex(document.root);
       const sources = normalizedIds
         .map((id) => treeIndex.nodeById.get(id))
         .filter((node): node is MindMapNode => Boolean(node));
       if (sources.length !== normalizedIds.length) return null;
 
       const pendingCount = sources.reduce((sum, node) => sum + countNodes(node), 0);
-      if (countNodes(document.root) + pendingCount > MAX_MINDMAP_NODES) {
+      if (treeIndex.totalCount + pendingCount > MAX_MINDMAP_NODES) {
         showGlobalNotification('warning', i18next.t('store.nodeCountExceeded', { ns: 'mindmap' }));
         return null;
       }
@@ -214,15 +480,31 @@ export const createNodeEditSlice: MindMapSliceCreator<
         id: nextNodeId(),
         children: node.children.map(regenerateIds),
       });
-      const plans = normalizedIds.map((sourceId, index) => ({
-        sourceId,
-        clone: regenerateIds(deepCloneNode(sources[index])),
-      }));
+      const plans: Array<{ sourceId: string; parentId: string; clone: MindMapNode }> = [];
+      const parentIdSet = new Set<string>();
+      for (let i = 0; i < normalizedIds.length; i += 1) {
+        const sourceId = normalizedIds[i];
+        const parent = treeIndex.parentById.get(sourceId);
+        if (!parent) continue;
+        parentIdSet.add(parent.id);
+        plans.push({
+          sourceId,
+          parentId: parent.id,
+          clone: regenerateIds(deepCloneNode(sources[i])),
+        });
+      }
+      if (plans.length === 0) return null;
 
+      const steinerAncestors = collectSteinerAncestorIds(treeIndex, parentIdSet);
       const newIds: string[] = [];
       applyMutation((state) => {
+        const liveParents = resolveDraftNodesById(
+          state.document.root,
+          parentIdSet,
+          steinerAncestors,
+        );
         for (const plan of plans) {
-          const liveParent = findParentNode(state.document.root, plan.sourceId);
+          const liveParent = liveParents.get(plan.parentId);
           if (!liveParent) continue;
           const sourceIndex = liveParent.children.findIndex(
             (child) => child.id === plan.sourceId,
@@ -256,19 +538,22 @@ export const createNodeEditSlice: MindMapSliceCreator<
       const { document } = get();
       const normalizedIds = collectTopLevelNodeIds(document.root, nodeIds, { excludeRoot: true });
       if (normalizedIds.length === 0) return;
+
+      const treeIndex = getCachedNodeIndex(document.root);
       const removedIds = collectNodeAndDescendantIds(document.root, normalizedIds);
 
       let nextFocusedNodeId = document.root.id;
       for (const nodeId of normalizedIds) {
-        const parent = findParentNode(document.root, nodeId);
+        const parent = treeIndex.parentById.get(nodeId);
         if (parent) {
           nextFocusedNodeId = parent.id;
           break;
         }
       }
 
+      const removeIdSet = new Set(normalizedIds);
       applyMutation((state) => {
-        removeNodesById(state.document.root, new Set(normalizedIds));
+        removeNodesById(state.document.root, removeIdSet);
         afterRemoveNodes(state, removedIds, nextFocusedNodeId);
       });
 
@@ -289,11 +574,13 @@ export const createNodeEditSlice: MindMapSliceCreator<
       });
       if (normalizedIds.length === 0) return false;
 
-      const treeIndex = buildNodeIndex(document.root);
+      const treeIndex = getCachedNodeIndex(document.root);
       const nextParent = treeIndex.nodeById.get(newParentId);
       const nextParentDepth = treeIndex.depthById.get(newParentId);
       if (!nextParent || nextParentDepth === undefined) return false;
 
+      const lookupIds = new Set<string>([newParentId]);
+      const sourceParentIds: string[] = [];
       for (const nodeId of normalizedIds) {
         let currentId: string | null = newParentId;
         while (currentId) {
@@ -305,6 +592,12 @@ export const createNodeEditSlice: MindMapSliceCreator<
           showGlobalNotification('warning', i18next.t('store.depthExceeded', { ns: 'mindmap' }));
           return false;
         }
+        lookupIds.add(nodeId);
+        const srcParent = treeIndex.parentById.get(nodeId);
+        if (srcParent) {
+          lookupIds.add(srcParent.id);
+          sourceParentIds.push(srcParent.id);
+        }
       }
 
       const requestedIndex = Math.max(0, Math.floor(index));
@@ -312,31 +605,32 @@ export const createNodeEditSlice: MindMapSliceCreator<
       for (const nodeId of normalizedIds) {
         const parent = treeIndex.parentById.get(nodeId);
         if (parent?.id !== newParentId) continue;
-        const sourceIndex = parent.children.findIndex((child) => child.id === nodeId);
+        const sourceIndex = treeIndex.indexById.get(nodeId) ?? -1;
         if (sourceIndex >= 0 && sourceIndex < requestedIndex) removedBeforeTarget += 1;
       }
       const adjustedIndex = requestedIndex - removedBeforeTarget;
+      const steinerAncestors = collectSteinerAncestorIds(treeIndex, lookupIds);
 
       let moved = false;
       applyMutation((state) => {
-        const liveIndex = buildNodeIndex(state.document.root);
+        const liveNodes = resolveDraftNodesById(state.document.root, lookupIds, steinerAncestors);
         const movingNodes = normalizedIds.flatMap((nodeId) => {
-          const node = liveIndex.nodeById.get(nodeId);
+          const node = liveNodes.get(nodeId);
           return node ? [node] : [];
         });
         if (movingNodes.length !== normalizedIds.length) return;
 
         const movingIdSet = new Set(normalizedIds);
         const touchedParents = new Set<MindMapNode>();
-        for (const nodeId of normalizedIds) {
-          const parent = liveIndex.parentById.get(nodeId);
+        for (const parentId of sourceParentIds) {
+          const parent = liveNodes.get(parentId);
           if (parent) touchedParents.add(parent);
         }
         for (const parent of touchedParents) {
           parent.children = parent.children.filter((child) => !movingIdSet.has(child.id));
         }
 
-        const liveNextParent = liveIndex.nodeById.get(newParentId);
+        const liveNextParent = liveNodes.get(newParentId);
         if (!liveNextParent) return;
         const boundedIndex = Math.max(
           0,
@@ -356,69 +650,196 @@ export const createNodeEditSlice: MindMapSliceCreator<
       return moved;
     },
 
+    // 兄弟节点原子上下调序（Alt+Shift+ArrowUp/ArrowDown，99.9%+ 结构共享，单步 Undo）
+    moveNodeBySiblingOffset: (nodeId: string, offset: -1 | 1) => {
+      if (!nodeId || (offset !== -1 && offset !== 1)) return false;
+      const { document } = get();
+      if (nodeId === document.root.id) return false;
+
+      const treeIndex = getCachedNodeIndex(document.root);
+      const parent = treeIndex.parentById.get(nodeId);
+      const currentIndex = treeIndex.indexById.get(nodeId);
+      if (!parent || currentIndex === undefined || currentIndex < 0) return false;
+
+      const targetIndex = currentIndex + offset;
+      if (targetIndex < 0 || targetIndex >= parent.children.length) return false;
+
+      const parentPath = resolveNodeIndexPath(treeIndex, parent.id);
+      if (!parentPath) return false;
+
+      let moved = false;
+      applyMutation((state) => {
+        const liveParent = getNodeAtIndexPath(state.document.root, parentPath);
+        if (!liveParent || liveParent.id !== parent.id) return;
+        const fromIdx = liveParent.children.findIndex((child) => child.id === nodeId);
+        if (fromIdx < 0) return;
+        const toIdx = fromIdx + offset;
+        if (toIdx < 0 || toIdx >= liveParent.children.length) return;
+        const [movedNode] = liveParent.children.splice(fromIdx, 1);
+        liveParent.children.splice(toIdx, 0, movedNode);
+        reconcileSummariesWithTree(state.document);
+        moved = true;
+      });
+
+      if (moved) {
+        scheduleDeferredInteropReconcile(get().mindmapId);
+      }
+      return moved;
+    },
+
     // 切换折叠
     toggleCollapse: (nodeId: string, options) => {
+      const beforeIndex = getCachedNodeIndex(get().document.root);
+      const indexPath = resolveNodeIndexPath(beforeIndex, nodeId);
+      if (!indexPath) return;
+
       applyMutation((state) => {
-        const node = findNodeById(state.document.root, nodeId);
-        if (node) {
+        const node = getNodeAtIndexPath(state.document.root, indexPath);
+        if (node && node.id === nodeId) {
           node.collapsed = !node.collapsed;
         }
       }, options);
     },
 
     collapseAll: () => {
+      const { document } = get();
+      const treeIndex = getCachedNodeIndex(document.root);
+      const toCollapseIds = new Set<string>();
+      const toExpandIds = new Set<string>();
+
+      traverseDFS(document.root, (node, parent) => {
+        const shouldCollapse = parent !== null && node.children.length > 0;
+        if (shouldCollapse) {
+          if (node.collapsed !== true) toCollapseIds.add(node.id);
+        } else if (node.collapsed === true) {
+          toExpandIds.add(node.id);
+        }
+      });
+
+      if (toCollapseIds.size === 0 && toExpandIds.size === 0) return;
+
+      const changedIds = new Set<string>([...toCollapseIds, ...toExpandIds]);
+      const steinerAncestors = collectSteinerAncestorIds(treeIndex, changedIds);
+
       applyMutation((state) => {
-        traverseDFS(state.document.root, (node, parent) => {
-          // 根不折叠；有子节点的非根节点全部折叠
-          node.collapsed = parent !== null && node.children.length > 0;
-        });
+        const liveNodes = resolveDraftNodesById(state.document.root, changedIds, steinerAncestors);
+        for (const id of toCollapseIds) {
+          const node = liveNodes.get(id);
+          if (node) node.collapsed = true;
+        }
+        for (const id of toExpandIds) {
+          const node = liveNodes.get(id);
+          if (node) node.collapsed = false;
+        }
       });
     },
 
     expandAll: () => {
+      const { document } = get();
+      const treeIndex = getCachedNodeIndex(document.root);
+      const toExpandIds = new Set<string>();
+
+      traverseDFS(document.root, (node) => {
+        // 仅展开真正折叠的节点，绝不向叶子或已展开节点写入 collapsed = false（保护全部 WeakMap 结构共享缓存）
+        if (node.collapsed === true) {
+          toExpandIds.add(node.id);
+        }
+      });
+
+      if (toExpandIds.size === 0) return;
+
+      const steinerAncestors = collectSteinerAncestorIds(treeIndex, toExpandIds);
       applyMutation((state) => {
-        traverseDFS(state.document.root, (node) => {
-          node.collapsed = false;
-        });
+        const liveNodes = resolveDraftNodesById(state.document.root, toExpandIds, steinerAncestors);
+        for (const id of toExpandIds) {
+          const node = liveNodes.get(id);
+          if (node) node.collapsed = false;
+        }
       });
     },
 
     // 折叠整个子树（单 history 步；替代 UI 层 forEach toggleCollapse + skipHistory 拼事务）
     collapseSubtree: (nodeId: string) => {
       const { document } = get();
-      if (!findNodeById(document.root, nodeId)) return;
+      const treeIndex = getCachedNodeIndex(document.root);
+      const targetReadOnly = treeIndex.nodeById.get(nodeId);
+      if (!targetReadOnly) return;
+
+      const isDocRoot = nodeId === document.root.id;
+      const toCollapseIds = new Set<string>();
+      traverseDFS(targetReadOnly, (node) => {
+        if (isDocRoot && node.id === nodeId) return;
+        if (node.children.length > 0 && node.collapsed !== true) {
+          toCollapseIds.add(node.id);
+        }
+      });
+      if (toCollapseIds.size === 0) return;
+
+      const steinerAncestors = collectSteinerAncestorIds(treeIndex, toCollapseIds);
       applyMutation((state) => {
-        const target = findNodeById(state.document.root, nodeId);
-        if (!target) return;
-        const isDocRoot = nodeId === state.document.root.id;
-        traverseDFS(target, (node) => {
-          // 文档根保持展开；叶子不写 collapsed，避免污染树快照
-          if (isDocRoot && node.id === nodeId) return;
-          if (node.children.length > 0) node.collapsed = true;
-        });
+        const liveNodes = resolveDraftNodesById(state.document.root, toCollapseIds, steinerAncestors);
+        for (const id of toCollapseIds) {
+          const node = liveNodes.get(id);
+          if (node) node.collapsed = true;
+        }
       });
     },
 
     // 展开整个子树（单 history 步）
     expandSubtree: (nodeId: string) => {
       const { document } = get();
-      if (!findNodeById(document.root, nodeId)) return;
+      const treeIndex = getCachedNodeIndex(document.root);
+      const targetReadOnly = treeIndex.nodeById.get(nodeId);
+      if (!targetReadOnly) return;
+
+      const toExpandIds = new Set<string>();
+      traverseDFS(targetReadOnly, (node) => {
+        if (node.collapsed === true) {
+          toExpandIds.add(node.id);
+        }
+      });
+      if (toExpandIds.size === 0) return;
+
+      const steinerAncestors = collectSteinerAncestorIds(treeIndex, toExpandIds);
       applyMutation((state) => {
-        const target = findNodeById(state.document.root, nodeId);
-        if (!target) return;
-        traverseDFS(target, (node) => {
-          // 仅在确为折叠时展开，不给未折叠节点写入 collapsed:false
-          if (node.collapsed === true) node.collapsed = false;
-        });
+        const liveNodes = resolveDraftNodesById(state.document.root, toExpandIds, steinerAncestors);
+        for (const id of toExpandIds) {
+          const node = liveNodes.get(id);
+          if (node) node.collapsed = false;
+        }
       });
     },
 
     collapseToDepth: (depth: number) => {
       const targetDepth = Math.max(0, Math.floor(depth));
+      const { document } = get();
+      const treeIndex = getCachedNodeIndex(document.root);
+      const toCollapseIds = new Set<string>();
+      const toExpandIds = new Set<string>();
+
+      traverseDFS(document.root, (node, _parent, _index, currentDepth) => {
+        const shouldCollapse = currentDepth >= targetDepth && node.children.length > 0;
+        if (shouldCollapse) {
+          if (node.collapsed !== true) toCollapseIds.add(node.id);
+        } else if (node.collapsed === true) {
+          toExpandIds.add(node.id);
+        }
+      });
+
+      if (toCollapseIds.size === 0 && toExpandIds.size === 0) return;
+
+      const changedIds = new Set<string>([...toCollapseIds, ...toExpandIds]);
+      const steinerAncestors = collectSteinerAncestorIds(treeIndex, changedIds);
       applyMutation((state) => {
-        traverseDFS(state.document.root, (node, _parent, _index, currentDepth) => {
-          node.collapsed = currentDepth >= targetDepth && node.children.length > 0;
-        });
+        const liveNodes = resolveDraftNodesById(state.document.root, changedIds, steinerAncestors);
+        for (const id of toCollapseIds) {
+          const node = liveNodes.get(id);
+          if (node) node.collapsed = true;
+        }
+        for (const id of toExpandIds) {
+          const node = liveNodes.get(id);
+          if (node) node.collapsed = false;
+        }
       });
     },
 
@@ -435,9 +856,10 @@ export const createNodeEditSlice: MindMapSliceCreator<
       if (normalizedIds.length === 0) return;
 
       const selectedIds = new Set(normalizedIds);
-      const treeIndex = buildNodeIndex(document.root);
+      const treeIndex = getCachedNodeIndex(document.root);
 
       const plans: Array<{ parentId: string; targetId: string; nodeIds: string[] }> = [];
+      const lookupIds = new Set<string>();
       let exceedsDepth = false;
       traverseDFS(document.root, (parent) => {
         let index = 0;
@@ -464,6 +886,8 @@ export const createNodeEditSlice: MindMapSliceCreator<
             exceedsDepth = true;
             continue;
           }
+          lookupIds.add(parent.id);
+          lookupIds.add(target.id);
           plans.push({ parentId: parent.id, targetId: target.id, nodeIds: blockIds });
         }
       });
@@ -474,8 +898,9 @@ export const createNodeEditSlice: MindMapSliceCreator<
       }
       if (plans.length === 0) return;
 
+      const steinerAncestors = collectSteinerAncestorIds(treeIndex, lookupIds);
       applyMutation((state) => {
-        const liveNodeById = buildNodeIndex(state.document.root).nodeById;
+        const liveNodeById = resolveDraftNodesById(state.document.root, lookupIds, steinerAncestors);
         for (const plan of plans) {
           const parent = liveNodeById.get(plan.parentId);
           const target = liveNodeById.get(plan.targetId);
@@ -506,7 +931,9 @@ export const createNodeEditSlice: MindMapSliceCreator<
       });
       if (normalizedIds.length === 0) return;
 
+      const treeIndex = getCachedNodeIndex(document.root);
       const selectedIds = new Set(normalizedIds);
+      const lookupIds = new Set<string>();
       const plans: Array<{
         parentId: string;
         grandParentId: string;
@@ -528,6 +955,8 @@ export const createNodeEditSlice: MindMapSliceCreator<
               .slice(lastSelectedIndex + 1)
               .filter((child) => !selectedIds.has(child.id))
               .map((child) => child.id);
+            lookupIds.add(parent.id);
+            lookupIds.add(grandParent.id);
             plans.push({
               parentId: parent.id,
               grandParentId: grandParent.id,
@@ -541,8 +970,9 @@ export const createNodeEditSlice: MindMapSliceCreator<
       visit(document.root, null);
       if (plans.length === 0) return;
 
+      const steinerAncestors = collectSteinerAncestorIds(treeIndex, lookupIds);
       applyMutation((state) => {
-        const liveNodeById = buildNodeIndex(state.document.root).nodeById;
+        const liveNodeById = resolveDraftNodesById(state.document.root, lookupIds, steinerAncestors);
         for (const plan of plans) {
           const parent = liveNodeById.get(plan.parentId);
           const grandParent = liveNodeById.get(plan.grandParentId);

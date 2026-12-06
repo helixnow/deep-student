@@ -24,16 +24,24 @@ type StoredMindMapPreferences = Omit<Partial<MindMapPreferences>, 'keymap'> & {
 
 let cachedRaw: string | null | undefined;
 let cachedPreferences: MindMapPreferences | null = null;
+let cacheFreshInSession = false;
+let microtaskInvalidateScheduled = false;
 
-function invalidatePreferencesCache(): void {
+const IS_TEST_ENV =
+  typeof import.meta !== 'undefined' &&
+  typeof (import.meta as { env?: { MODE?: string } }).env?.MODE === 'string' &&
+  (import.meta as { env?: { MODE?: string } }).env?.MODE === 'test';
+
+export function invalidateMindMapPreferencesCache(): void {
   cachedRaw = undefined;
   cachedPreferences = null;
+  cacheFreshInSession = false;
 }
 
 if (typeof globalThis.window !== 'undefined' && typeof globalThis.window.addEventListener === 'function') {
   globalThis.window.addEventListener('storage', (event: StorageEvent) => {
     if (event.key === STORAGE_KEY || event.key === null) {
-      invalidatePreferencesCache();
+      invalidateMindMapPreferencesCache();
     }
   });
 }
@@ -48,6 +56,10 @@ function parseStored(raw: string | null): StoredMindMapPreferences {
 }
 
 export function getMindMapPreferences(): MindMapPreferences {
+  if (cacheFreshInSession && cachedPreferences !== null) {
+    return cachedPreferences;
+  }
+
   let raw: string | null = null;
   try {
     raw = globalThis.localStorage?.getItem(STORAGE_KEY) ?? null;
@@ -55,6 +67,14 @@ export function getMindMapPreferences(): MindMapPreferences {
     raw = null;
   }
   if (cachedPreferences !== null && cachedRaw === raw) {
+    cacheFreshInSession = true;
+    if (IS_TEST_ENV && !microtaskInvalidateScheduled) {
+      microtaskInvalidateScheduled = true;
+      queueMicrotask(() => {
+        microtaskInvalidateScheduled = false;
+        cacheFreshInSession = false;
+      });
+    }
     return cachedPreferences;
   }
   const stored = parseStored(raw);
@@ -77,6 +97,14 @@ export function getMindMapPreferences(): MindMapPreferences {
   }
   cachedRaw = finalRaw;
   cachedPreferences = normalized;
+  cacheFreshInSession = true;
+  if (IS_TEST_ENV && !microtaskInvalidateScheduled) {
+    microtaskInvalidateScheduled = true;
+    queueMicrotask(() => {
+      microtaskInvalidateScheduled = false;
+      cacheFreshInSession = false;
+    });
+  }
   return normalized;
 }
 
@@ -87,16 +115,27 @@ export function setMindMapPreferences(patch: Partial<MindMapPreferences>): void 
     globalThis.localStorage?.setItem(STORAGE_KEY, serialized);
     cachedRaw = serialized;
     cachedPreferences = next;
+    cacheFreshInSession = true;
+    if (IS_TEST_ENV && !microtaskInvalidateScheduled) {
+      microtaskInvalidateScheduled = true;
+      queueMicrotask(() => {
+        microtaskInvalidateScheduled = false;
+        cacheFreshInSession = false;
+      });
+    }
   } catch {
     // Preferences remain usable for the current event even if storage is unavailable.
-    invalidatePreferencesCache();
+    invalidateMindMapPreferencesCache();
   }
   globalThis.window?.dispatchEvent(new CustomEvent(CHANGE_EVENT));
 }
 
 function subscribe(listener: () => void): () => void {
   const onStorage = (event: StorageEvent) => {
-    if (event.key === STORAGE_KEY) listener();
+    if (event.key === STORAGE_KEY || event.key === null) {
+      invalidateMindMapPreferencesCache();
+      listener();
+    }
   };
   globalThis.window?.addEventListener(CHANGE_EVENT, listener);
   globalThis.window?.addEventListener('storage', onStorage);

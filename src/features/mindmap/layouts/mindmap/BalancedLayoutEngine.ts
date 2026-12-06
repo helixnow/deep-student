@@ -4,6 +4,7 @@
  * 根节点居中，子节点左右分布的平衡布局
  */
 
+import type React from 'react';
 import type { Node, Edge } from '@xyflow/react';
 import type { MindMapNode, LayoutConfig, LayoutResult, NodeStyle } from '../../types';
 import type { LayoutCategory, LayoutDirection } from '../../registry/types';
@@ -11,16 +12,22 @@ import type { LayoutBoundsWithMeta } from '../../registry/types';
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
 import { getDepthHorizontalGap, getDepthVerticalGap } from '../../constants/layout';
 import {
+  applySpacingTierToConfig,
   calculateSubtreeHeight,
   calculateNodeWidth,
   calculateNodeHeight,
-  calculateBounds,
+  calculatePlacedNodesBounds,
   resolveSubtreeOverlaps,
   recenterParents,
   normalizeLayoutRoot,
 } from '../../utils/layout/helpers';
+import { isTreeDepthExceeded } from '../../utils/layout/countDescendants';
 import { compactSiblingSubtrees, isCompactionEnabled } from '../../utils/layout/compactTree';
 import { BaseLayoutEngine, MAX_TREE_DEPTH } from '../base/LayoutEngine';
+import { FishboneEdge } from '../fishbone/FishboneLayoutEngine';
+import { composeMixedSubtreeLayout } from '../mixedSubtreeComposer';
+import './TreeLayoutEngine';
+import '../logic/LogicTreeLayoutEngine';
 
 /** 节点数据类型 */
 interface BalancedNodeData extends Record<string, unknown> {
@@ -53,13 +60,17 @@ export class BalancedLayoutEngine extends BaseLayoutEngine {
   readonly category: LayoutCategory = 'mindmap';
   readonly directions: LayoutDirection[] = ['both'];
   readonly defaultDirection: LayoutDirection = 'both';
+  readonly customEdgeTypes: Record<string, React.ComponentType<any>> = {
+    fishbone: FishboneEdge,
+  };
 
   /**
-   * 按子树视觉高度分配左右
+   * 按子树视觉高度与粘性侧锚定（preferredSide）分配左右
    *
-   * 使用实际子树像素高度（而非节点数量）作为权重，
-   * 并将间距纳入累计高度，确保视觉上左右两侧高度接近。
-   * 分配完成后恢复子节点的原始顺序，保持用户编辑顺序。
+   * 1. 若一级子节点显式指定 `preferredSide === 'left' | 'right'`，严格尊重其锚定侧并先行累计侧高度，
+   *    彻底消除其他分支增删节点导致的左右侧跳变；
+   * 2. 未指定 `preferredSide` 的自由子节点按视觉高度降序贪心补充到当前累计高度较矮的一侧；
+   * 3. 分配完成后恢复子节点在文档中的原始顺序。
    */
   private distributeChildren(
     children: MindMapNode[],
@@ -69,25 +80,36 @@ export class BalancedLayoutEngine extends BaseLayoutEngine {
       return { left: [], right: [] };
     }
 
-    // 计算每个子树的实际视觉高度，并记录原始顺序
-    // （children 恒为根的直接子节点 → 绝对层级 1，供深度间距收敛）
     const childrenWithHeight = children.map((child, originalIndex) => ({
       node: child,
       height: calculateSubtreeHeight(child, config, false, 1),
       originalIndex,
     }));
 
-    // 按视觉高度降序排列——大的先分配，贪心效果更好
-    const sorted = [...childrenWithHeight].sort((a, b) => b.height - a.height);
-
     const leftIndices: number[] = [];
     const rightIndices: number[] = [];
     let leftHeight = 0;
     let rightHeight = 0;
+    const unpinned: typeof childrenWithHeight = [];
 
-    // 贪心分配：将子树放到累计高度较小的一侧（含间距）
-    // ★ P1 修复：高度相等时不再恒偏左——先比子树数量，再默认右侧
-    //   （首条分支默认出现在右侧，等高兄弟左右交替）
+    // 第一阶段：先行固定显式设置 preferredSide 的粘性分支
+    for (let i = 0; i < childrenWithHeight.length; i++) {
+      const item = childrenWithHeight[i];
+      if (item.node.preferredSide === 'left') {
+        const gap = leftIndices.length > 0 ? config.verticalGap : 0;
+        leftIndices.push(item.originalIndex);
+        leftHeight += item.height + gap;
+      } else if (item.node.preferredSide === 'right') {
+        const gap = rightIndices.length > 0 ? config.verticalGap : 0;
+        rightIndices.push(item.originalIndex);
+        rightHeight += item.height + gap;
+      } else {
+        unpinned.push(item);
+      }
+    }
+
+    // 第二阶段：未锚定分支按视觉高度降序贪心填充较矮一侧
+    const sorted = [...unpinned].sort((a, b) => b.height - a.height);
     for (const item of sorted) {
       const placeRight =
         rightHeight < leftHeight ||
@@ -125,25 +147,31 @@ export class BalancedLayoutEngine extends BaseLayoutEngine {
     config: LayoutConfig = DEFAULT_LAYOUT_CONFIG,
     _direction: LayoutDirection = this.defaultDirection
   ): LayoutResult {
-    // 入口防御：children 缺失时补空数组
+    // 入口防御：children 缺失时补空数组，并按 spacingTier 缩放间距
     root = normalizeLayoutRoot(root);
+    config = applySpacingTierToConfig(config);
+
+    const mixedResult = composeMixedSubtreeLayout({
+      root,
+      config,
+      defaultBranchSide: 'right',
+      runHostLayout: (proxyRoot, macroConfig) => this.calculateCore(proxyRoot, macroConfig),
+    });
+    if (mixedResult) {
+      return mixedResult;
+    }
+
+    return this.calculateCore(root, config);
+  }
+
+  private calculateCore(
+    root: MindMapNode,
+    config: LayoutConfig
+  ): LayoutResult {
     const nodes: Node<BalancedNodeData>[] = [];
     const edges: Edge[] = [];
-    const mindmapNodeById = new Map<string, MindMapNode>();
-    // 深度超限截断标记（随 bounds 返回，供上层提示）
-    let truncated = false;
-
-    // ★ P0 修复：添加深度限制，防止栈溢出
-    const collectMindMapNode = (current: MindMapNode, depth: number = 0) => {
-      if (depth > MAX_TREE_DEPTH) {
-        console.warn(`[BalancedLayoutEngine] Tree depth exceeds limit (${MAX_TREE_DEPTH})`);
-        truncated = true;
-        return;
-      }
-      mindmapNodeById.set(current.id, current);
-      current.children?.forEach(child => collectMindMapNode(child, depth + 1));
-    };
-    collectMindMapNode(root, 0);
+    // 深度超限截断标记（随 bounds 返回，供上层提示；折叠深树由 countDescendants 缓存 O(1) 兜底检测）
+    let truncated = isTreeDepthExceeded(root);
 
     // 根节点
     const rootWidth = calculateNodeWidth(root, config, true);
@@ -346,17 +374,9 @@ export class BalancedLayoutEngine extends BaseLayoutEngine {
       compactSiblingSubtrees(root, nodesById, config, true);
     }
 
-    // 计算边界
-    // ★ P0 修复：宽度估算传入 isRoot，保证 bounds 与实际渲染宽度一致
-    const layoutBoxes = nodes.map(node => {
-      const mmNode = mindmapNodeById.get(node.id);
-      const isRootNode = !!node.data?.isRoot || node.type === 'rootNode';
-      const width = mmNode ? calculateNodeWidth(mmNode, config, isRootNode) : config.nodeMinWidth;
-      const height = mmNode ? calculateNodeHeight(mmNode, isRootNode, config) : config.nodeHeight;
-      return { x: node.position.x, y: node.position.y, width, height };
-    });
+    // 直接从已布局节点的最终坐标与自身尺寸单趟计算边界
     const bounds: LayoutBoundsWithMeta = {
-      ...calculateBounds(layoutBoxes),
+      ...calculatePlacedNodesBounds(nodes),
       ...(truncated ? { truncated: true } : {}),
     };
 

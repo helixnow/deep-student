@@ -15,11 +15,13 @@
 
 import { nanoid } from 'nanoid';
 import {
+  DS_EXCERPT_MIME,
   fnv1a64Hex,
   sanitizeExcerptDragPayload,
   type AnchorEdgeUpsertInput,
   type ExcerptDragPayload,
   type MindmapSemanticAnchor,
+  type SemanticAnchor,
 } from '@/ui-kernel/contracts/interop';
 import { StyleRegistry } from '../registry';
 import {
@@ -45,11 +47,17 @@ import {
   formatMindMapSourcePill,
   safeSerializeAnchor,
 } from './nodeAnchors';
+import { getCachedNodeIndex, type NodeIndex } from './node/traverse';
 
 /** 节点标题最大码点数（超出截断并补省略号） */
 export const EXCERPT_TITLE_MAX_CODE_POINTS = 72;
-/** 摘录原文最大字符数 */
-export const EXCERPT_QUOTE_MAX_CHARS = 2000;
+/** 摘录原文最大字符数（对齐 interop / nodeAnchors 4000 上限，确保 500 词级长学术摘录零截断） */
+export const EXCERPT_QUOTE_MAX_CHARS = 4000;
+/** 多摘录批量拖拽扩展 MIME */
+export const DS_EXCERPT_BATCH_MIME = 'application/x-deepstudent-excerpts';
+export const DS_EXCERPT_BATCH_ALT_MIME = 'application/x-deepstudent-excerpt-batch';
+/** 单次批量摘录上限（防御性保护） */
+export const MAX_EXCERPT_BATCH_SIZE = 500;
 /** 区域截图缩略图默认显示宽度 */
 export const EXCERPT_REGION_IMAGE_WIDTH = 220;
 /** 视口安全边距（占可视区宽高比例）：新节点落在此内缩矩形内则镜头不动 */
@@ -61,26 +69,72 @@ export const AUTO_EXCERPT_DEDUPE_WINDOW_MS = 400;
 // 文本提炼与复合摘录槽
 // ============================================================================
 
+export interface ExcerptSourceRef {
+  sourceId: string;
+  type: SemanticAnchor['kind'];
+  name: string;
+  locator: string;
+  page?: number;
+  anchorUri: string;
+  anchor: SemanticAnchor;
+}
+
 export interface DistilledExcerpt {
   text: string;
   excerptQuote?: string;
+  /** 渐进式长摘录沉淀：完整一字不差原文 + 页码/出处溯源尾注 */
+  note?: string;
+  /** 结构化页码与来源溯源引用摘要 */
+  sourceRef?: ExcerptSourceRef;
   imageAssetId?: string;
   image?: MindMapImage;
 }
 
-const SENTENCE_END_RE = /[。！？!?；;]|\.(?=\s|$)/u;
-
-function truncateCodePoints(value: string, max: number): string {
-  const cps = Array.from(value);
-  if (cps.length <= max) return value;
-  return `${cps.slice(0, max - 1).join('').trimEnd()}\u2026`;
-}
+const CJK_SENTENCE_END_SET = new Set(['。', '！', '？', '；']);
+const ASCII_PUNCT_END_SET = new Set(['!', '?', ';']);
+const ACADEMIC_ABBREV_SET = new Set([
+  'e.g',
+  'i.e',
+  'et al',
+  'etc',
+  'cf',
+  'vs',
+  'v',
+  'fig',
+  'figs',
+  'eq',
+  'eqs',
+  'thm',
+  'lem',
+  'prop',
+  'cor',
+  'def',
+  'rem',
+  'ex',
+  'sec',
+  'sect',
+  'ch',
+  'chap',
+  'vol',
+  'no',
+  'nos',
+  'pp',
+  'p',
+  'dr',
+  'prof',
+  'mr',
+  'mrs',
+  'ms',
+  'st',
+]);
+const MAJOR_CLAUSE_BREAK_CHARS = new Set(['：', ':', '—', '；', ';']);
+const MINOR_CLAUSE_BREAK_CHARS = new Set(['，', ',', '、', '）', ')']);
 
 function collapseInlineWhitespace(value: string): string {
   return value.replace(/[ \t\f\v\u00a0\u3000]+/g, ' ').trim();
 }
 
-/** 规范化摘录正文：统一换行、去首尾空白、行内空白压缩、去掉空行 */
+/** 规范化摘录正文（供标题提炼与去重指纹使用）：统一换行、压缩行内空白、去掉空行 */
 export function normalizeExcerptText(raw: string): string {
   return raw
     .replace(/\r\n?/g, '\n')
@@ -90,12 +144,212 @@ export function normalizeExcerptText(raw: string): string {
     .join('\n');
 }
 
-/** 首句（或首行）作为节点标题，超过 72 码点截断并补省略号 */
-export function distillExcerptTitle(normalized: string): string {
-  const firstLine = normalized.split('\n')[0] ?? '';
-  const match = SENTENCE_END_RE.exec(firstLine);
-  const sentence = match ? firstLine.slice(0, match.index + match[0].length).trim() : firstLine;
-  return truncateCodePoints(sentence || firstLine, EXCERPT_TITLE_MAX_CODE_POINTS);
+/**
+ * 提取一字不差的完整摘录原文：仅统一 CRLF 换行符并去除首尾外层空白，
+ * 完整保留内部段落空行、缩进、数学公式与标点字符。
+ */
+export function extractVerbatimExcerptText(raw: string): string {
+  return raw.replace(/\r\n?/g, '\n').trim();
+}
+
+/** 格式化出处与页码溯源文本，如 "Linear Algebra Done Right (P.218)" 或 "P.218" */
+export function formatExcerptProvenance(
+  payload: Pick<ExcerptDragPayload, 'anchor' | 'sourceTitle'>,
+): string {
+  const pill = formatMindMapSourcePill(payload.anchor);
+  const title = (payload.sourceTitle ?? payload.anchor.label ?? '').trim();
+  if (title && title !== pill) {
+    return `${title} (${pill})`;
+  }
+  return pill;
+}
+
+export function buildExcerptSourceRef(payload: ExcerptDragPayload): ExcerptSourceRef {
+  const locator = formatMindMapSourcePill(payload.anchor);
+  const name = formatExcerptProvenance(payload);
+  return {
+    sourceId: payload.anchor.resourceId,
+    type: payload.anchor.kind,
+    name,
+    locator,
+    ...(payload.anchor.kind === 'pdf' ? { page: payload.anchor.page } : {}),
+    anchorUri: payload.anchorUri,
+    anchor: payload.anchor,
+  };
+}
+
+/** 构造完整原文 + 页码溯源的节点备注（保证一字不差包含原文与页码标识） */
+export function buildProgressiveExcerptNote(verbatimText: string, provenance: string): string {
+  const cleanProv = provenance.trim();
+  if (!cleanProv || verbatimText.endsWith(cleanProv)) {
+    return verbatimText;
+  }
+  return `${verbatimText}\n\n\u2014 ${cleanProv}`;
+}
+
+function stripLeadingMarkdownDecorators(line: string): string {
+  let cleaned = line.trim();
+  cleaned = cleaned.replace(/^#{1,6}\s+/, '');
+  cleaned = cleaned.replace(/^>\s*/, '');
+  return cleaned.trim() || line.trim();
+}
+
+function isAbbreviationBeforeDot(prefixBeforeDot: string): boolean {
+  const trimmed = prefixBeforeDot.trimEnd();
+  if (!trimmed) return false;
+  if (/^\d+(?:\.\d+)*$/.test(trimmed)) return true;
+  if (/(?:^|\s)[A-Z]$/.test(trimmed)) return true;
+  const twoWordMatch = /(?:^|\s)(et\s+al)$/i.exec(trimmed);
+  if (twoWordMatch) return true;
+  const tokenMatch = /([A-Za-z]+(?:\.[A-Za-z]+)*)$/.exec(trimmed);
+  if (!tokenMatch) return false;
+  return ACADEMIC_ABBREV_SET.has(tokenMatch[1].toLowerCase());
+}
+
+/**
+ * 智能提取首句：跳过行内公式 `$...$`、括号内引用 `(cf. p. 218)` 与常见学术缩写 `e.g.` / `Fig. 1.`，
+ * 若命中的前缀仅是极短编号标签（如 `Theorem 2.1.`）且后方仍有正文，则继续扫描以涵盖命题主干。
+ */
+function extractFirstSemanticSentence(line: string): string {
+  const cps = Array.from(line);
+  let inInlineMath = false;
+  let bracketDepth = 0;
+
+  for (let i = 0; i < cps.length; i += 1) {
+    const ch = cps[i];
+    const prev = i > 0 ? cps[i - 1] : '';
+    const next = i + 1 < cps.length ? cps[i + 1] : '';
+
+    if (ch === '$' && prev !== '\\') {
+      inInlineMath = !inInlineMath;
+      continue;
+    }
+    if (inInlineMath) continue;
+
+    if (ch === '(' || ch === '[' || ch === '（' || ch === '【') {
+      bracketDepth += 1;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '）' || ch === '】') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      continue;
+    }
+    if (bracketDepth > 0) continue;
+
+    let isSentenceEnd = false;
+    if (CJK_SENTENCE_END_SET.has(ch)) {
+      isSentenceEnd = true;
+    } else if (ASCII_PUNCT_END_SET.has(ch) && (next === '' || /\s/u.test(next))) {
+      isSentenceEnd = true;
+    } else if (ch === '.' && (next === '' || /\s/u.test(next))) {
+      const prefix = cps.slice(0, i).join('');
+      if (!isAbbreviationBeforeDot(prefix)) {
+        isSentenceEnd = true;
+      }
+    }
+
+    if (isSentenceEnd) {
+      const candidate = cps.slice(0, i + 1).join('').trim();
+      const hasRemainingText = cps.slice(i + 1).join('').trim().length > 0;
+      const isShortTheoremPrefix =
+        hasRemainingText &&
+        i + 1 < 15 &&
+        /^(?:(?:theorem|lemma|proposition|corollary|definition|remark|example|claim|proof|step|part|定理|引理|命题|推论|定义|注记|例)\s*[\dA-Za-z.]*|\d+(?:\.\d+)*)[.。：:;；!]$/iu.test(
+          candidate,
+        );
+      if (isShortTheoremPrefix) {
+        continue;
+      }
+      return candidate;
+    }
+  }
+  return line.trim();
+}
+
+/**
+ * 超长句语义断点截断：当首句仍超过 `max` 码点时，优先在冒号/破折号/分号、逗号/顿号/右括号、
+ * 或英文单词空格边界处优雅收束并补省略号，同时避免把未闭合的 `$...$` 行内公式拦腰截断。
+ */
+export function truncateCodePointsAtSemanticBoundary(value: string, max: number): string {
+  const cps = Array.from(value);
+  if (cps.length <= max) return value;
+
+  const hardLimit = Math.max(1, max - 1);
+  const inMathAt = new Array<boolean>(cps.length).fill(false);
+  let mathOpen = false;
+  let lastMathOpenIdx = -1;
+  for (let i = 0; i < cps.length; i += 1) {
+    if (cps[i] === '$' && (i === 0 || cps[i - 1] !== '\\')) {
+      mathOpen = !mathOpen;
+      if (mathOpen) lastMathOpenIdx = i;
+    }
+    inMathAt[i] = mathOpen;
+  }
+
+  let cutIndex = -1;
+  const majorMin = Math.min(18, Math.floor(hardLimit * 0.35));
+  for (let i = hardLimit - 1; i >= majorMin; i -= 1) {
+    if (inMathAt[i]) continue;
+    const ch = cps[i];
+    if (MAJOR_CLAUSE_BREAK_CHARS.has(ch)) {
+      if ((ch === ':' || ch === ';') && i + 1 < cps.length && !/\s/u.test(cps[i + 1])) {
+        continue;
+      }
+      cutIndex = ch === '—' && i > 0 && cps[i - 1] === '—' ? i - 1 : i;
+      break;
+    }
+  }
+
+  if (cutIndex < 0) {
+    const minorMin = Math.min(28, Math.floor(hardLimit * 0.45));
+    for (let i = hardLimit - 1; i >= minorMin; i -= 1) {
+      if (inMathAt[i]) continue;
+      const ch = cps[i];
+      if (MINOR_CLAUSE_BREAK_CHARS.has(ch)) {
+        if (ch === ',' && i + 1 < cps.length && /\d/.test(cps[i + 1]) && i > 0 && /\d/.test(cps[i - 1])) {
+          continue;
+        }
+        cutIndex = ch === '）' || ch === ')' ? i + 1 : i;
+        break;
+      }
+    }
+  }
+
+  if (cutIndex < 0) {
+    const wordMin = Math.floor(hardLimit * 0.55);
+    for (let i = hardLimit; i >= wordMin; i -= 1) {
+      if (!inMathAt[i] && cps[i] === ' ') {
+        cutIndex = i;
+        break;
+      }
+    }
+  }
+
+  if (cutIndex < 0) {
+    if (inMathAt[hardLimit - 1] && lastMathOpenIdx >= Math.floor(hardLimit * 0.6)) {
+      cutIndex = lastMathOpenIdx;
+    } else {
+      cutIndex = hardLimit;
+    }
+  }
+
+  const prefix = cps
+    .slice(0, cutIndex)
+    .join('')
+    .replace(/[,，、:：;；\-—\s]+$/u, '')
+    .trimEnd();
+  return `${prefix || cps.slice(0, hardLimit).join('').trimEnd()}\u2026`;
+}
+
+/** 首句（或语义断点子句）作为节点标题，超过 72 码点在语义断点处截断并补省略号 */
+export function distillExcerptTitle(
+  normalized: string,
+  maxCodePoints = EXCERPT_TITLE_MAX_CODE_POINTS,
+): string {
+  const rawFirstLine = normalized.split('\n')[0] ?? '';
+  const firstLine = stripLeadingMarkdownDecorators(rawFirstLine);
+  const sentence = extractFirstSemanticSentence(firstLine);
+  return truncateCodePointsAtSemanticBoundary(sentence || firstLine, maxCodePoints);
 }
 
 export function buildExcerptImageAssetId(
@@ -105,29 +359,45 @@ export function buildExcerptImageAssetId(
 }
 
 /**
- * 摘录载荷 → 节点字段。
- * - region-image：标题优先用短说明文字，否则「来源标题 (P.12)」；附 imageAssetId，
- *   内联 data:image 截图（通过导图图片白名单与体积预算时）作为缩略图。
- * - text / transcript-cue：首句作标题；完整原文与标题不同时存入 excerptQuote。
+ * 摘录载荷 → 节点字段（支持渐进式长摘录降噪排版）。
+ * - 显式短标题（`options.explicitTitle` 或载荷携带的 `title`）在不超过上限时直接采用；
+ * - region-image：标题优先用短说明文字，否则「来源标题 (P.12)」；附 imageAssetId 与安全缩略图；
+ * - text / transcript-cue：智能提取首句或语义断点作精炼标题；当完整原文与标题不同时，
+ *   将一字不差的完整原文保存至 `excerptQuote`，并将「完整原文 + 页码溯源」沉淀至 `note` / `sourceRef`。
  */
 export function distillExcerpt(
-  payload: ExcerptDragPayload,
-  options: { regionDefaultTitle: string },
+  payload: ExcerptDragPayload & { title?: string },
+  options: { regionDefaultTitle: string; explicitTitle?: string },
 ): DistilledExcerpt {
-  const normalized = normalizeExcerptText(payload.text ?? '');
+  const rawText = payload.text ?? '';
+  const verbatim = extractVerbatimExcerptText(rawText);
+  const normalized = normalizeExcerptText(rawText);
   const pill = formatMindMapSourcePill(payload.anchor);
+  const provenance = formatExcerptProvenance(payload);
+  const sourceRef = buildExcerptSourceRef(payload);
   const fallbackTitle = `${payload.sourceTitle ?? payload.anchor.label ?? options.regionDefaultTitle} (${pill})`;
+
+  const rawExplicitTitle = (options.explicitTitle ?? payload.title ?? '').trim();
+  const cleanExplicitTitle = rawExplicitTitle
+    ? collapseInlineWhitespace(stripLeadingMarkdownDecorators(rawExplicitTitle))
+    : '';
+  const validExplicitTitle =
+    cleanExplicitTitle && Array.from(cleanExplicitTitle).length <= EXCERPT_TITLE_MAX_CODE_POINTS
+      ? cleanExplicitTitle
+      : '';
 
   if (payload.excerptKind === 'region-image') {
     const caption = normalized.replace(/\n/g, ' ');
     const text =
-      caption && Array.from(caption).length <= EXCERPT_TITLE_MAX_CODE_POINTS
+      validExplicitTitle ||
+      (caption && Array.from(caption).length <= EXCERPT_TITLE_MAX_CODE_POINTS
         ? caption
-        : `${payload.sourceTitle ?? options.regionDefaultTitle} (${pill})`;
+        : `${payload.sourceTitle ?? options.regionDefaultTitle} (${pill})`);
     const imageAssetId = buildExcerptImageAssetId(payload);
-    const result: DistilledExcerpt = { text, imageAssetId };
-    if (caption && caption !== text) {
-      result.excerptQuote = normalized.slice(0, EXCERPT_QUOTE_MAX_CHARS);
+    const result: DistilledExcerpt = { text, imageAssetId, sourceRef };
+    if (verbatim && verbatim !== text) {
+      result.excerptQuote = verbatim.slice(0, EXCERPT_QUOTE_MAX_CHARS);
+      result.note = buildProgressiveExcerptNote(verbatim, provenance);
     }
     const src = payload.imageDataUrl;
     if (src && src.startsWith('data:image/') && isSafeImageSrc(src)) {
@@ -136,13 +406,14 @@ export function distillExcerpt(
     return result;
   }
 
-  if (!normalized) {
-    return { text: fallbackTitle };
+  if (!normalized && !validExplicitTitle) {
+    return { text: fallbackTitle, sourceRef };
   }
-  const text = distillExcerptTitle(normalized);
-  const result: DistilledExcerpt = { text };
-  if (text !== normalized) {
-    result.excerptQuote = normalized.slice(0, EXCERPT_QUOTE_MAX_CHARS);
+  const text = validExplicitTitle || distillExcerptTitle(normalized);
+  const result: DistilledExcerpt = { text, sourceRef };
+  if (verbatim && verbatim !== text) {
+    result.excerptQuote = verbatim.slice(0, EXCERPT_QUOTE_MAX_CHARS);
+    result.note = buildProgressiveExcerptNote(verbatim, provenance);
   }
   return result;
 }
@@ -154,12 +425,13 @@ function resolveSlotKindFromPayload(payload: ExcerptDragPayload): MindMapExcerpt
   return 'text';
 }
 
-/** 从标准化摘录载荷构造复合卡片摘录槽 */
+/** 从标准化摘录载荷构造复合卡片摘录槽（去重 ID 用归一化指纹，槽正文保留一字不差原文） */
 export function buildExcerptSlotFromPayload(
   payload: ExcerptDragPayload,
   distilled?: DistilledExcerpt,
 ): MindMapExcerptSlot {
-  const normalizedText = normalizeExcerptText(payload.text ?? '').slice(0, EXCERPT_QUOTE_MAX_CHARS);
+  const normalizedForId = normalizeExcerptText(payload.text ?? '').slice(0, EXCERPT_QUOTE_MAX_CHARS);
+  const verbatimText = extractVerbatimExcerptText(payload.text ?? '').slice(0, EXCERPT_QUOTE_MAX_CHARS);
   const kind = resolveSlotKindFromPayload(payload);
   const rawImage = payload.imageDataUrl?.trim();
   const safeImage =
@@ -170,11 +442,11 @@ export function buildExcerptSlotFromPayload(
     distilled?.imageAssetId ??
     (safeImage ? buildExcerptImageAssetId(payload) : undefined);
 
-  const id = `slot_${fnv1a64Hex(`${payload.anchorUri}:${normalizedText}:${imageAssetId ?? ''}`)}`;
+  const id = `slot_${fnv1a64Hex(`${payload.anchorUri}:${normalizedForId}:${imageAssetId ?? ''}`)}`;
   return {
     id,
     kind,
-    ...(normalizedText ? { text: normalizedText } : {}),
+    ...(verbatimText ? { text: verbatimText } : {}),
     ...(safeImage ? { imageDataUrl: safeImage } : {}),
     ...(imageAssetId ? { imageAssetId } : {}),
     ...(payload.anchor.kind === 'media' ? { startMs: payload.anchor.startMs } : {}),
@@ -197,12 +469,13 @@ export function appendExcerptSlot(
 ): MindMapExcerptSlot[] {
   const list = existing ? [...existing] : [];
   const incomingAnchorUri = safeSerializeAnchor(slot.anchor) ?? '';
+  const incomingNormText = normalizeExcerptText(slot.text ?? '');
   const isDup = list.some((item) => {
     if (item.id === slot.id) return true;
     const uri = safeSerializeAnchor(item.anchor) ?? '';
     return (
       uri === incomingAnchorUri &&
-      (item.text ?? '') === (slot.text ?? '') &&
+      normalizeExcerptText(item.text ?? '') === incomingNormText &&
       (item.imageAssetId ?? item.imageDataUrl ?? '') ===
         (slot.imageAssetId ?? slot.imageDataUrl ?? '')
     );
@@ -215,11 +488,23 @@ export function appendExcerptSlot(
 
 /** 合并模式：把新摘录原文追加到已有 excerptQuote（空行分隔，总长受限） */
 export function appendExcerptQuote(existing: string | undefined, incoming: string): string | undefined {
-  const next = incoming.trim();
+  const next = extractVerbatimExcerptText(incoming);
   if (!next) return existing;
   if (!existing?.trim()) return next.slice(0, EXCERPT_QUOTE_MAX_CHARS * 2);
   if (existing.includes(next)) return existing;
   return `${existing}\n\n${next}`.slice(0, EXCERPT_QUOTE_MAX_CHARS * 2);
+}
+
+/** 去重合并长摘录完整备注（保持原文一字不差与出处尾注） */
+export function appendExcerptNote(
+  existing: string | undefined,
+  incomingNote: string | undefined,
+): string | undefined {
+  const next = incomingNote ? extractVerbatimExcerptText(incomingNote) : '';
+  if (!next) return existing;
+  if (!existing?.trim()) return next;
+  if (existing.includes(next)) return existing;
+  return `${existing}\n\n${next}`;
 }
 
 /** 按 id 去重追加区域截图 */
@@ -428,6 +713,582 @@ export function resolveExcerptPlacement(
     return { kind: 'insert', parentId: target.parent.id, index: siblingIndex + 1 };
   }
   return { kind: 'insert', parentId: target.node.id, index: target.node.children.length };
+}
+
+// ============================================================================
+// 多条摘录原子批量入图（MarginNote 5 SOTA：幂等去重 + O(depth) 路径结构共享）
+// ============================================================================
+
+export interface IngestExcerptBatchOptions {
+  /**
+   * 'child'  = 在 targetNodeId 下批量新建子节点（默认）；
+   * 'merge'  = 把全部摘录合并进 targetNodeId 形成复合摘录卡片；
+   * 'branch' = 在 viewRootId ?? root 下按 insertIndex 连续新建一级分支。
+   */
+  mode?: 'child' | 'merge' | 'branch';
+  targetNodeId?: string;
+  insertIndex?: number;
+  /** 可选：按输入下标覆盖某条摘录的显式短标题 */
+  explicitTitles?: Readonly<Record<number, string>>;
+  /** 幂等去重范围：默认 'tree'（自动跳过树中已存在的相同摘录引用与批内重复项） */
+  dedupeScope?: 'tree' | 'target' | 'batch-only';
+}
+
+export interface ExcerptsBatchTreeContext {
+  viewRootId?: string | null;
+  maxDepth?: number;
+  maxNodes?: number;
+  regionDefaultTitle?: string;
+  idFactory?: () => string;
+}
+
+export interface ExcerptsBatchTreeResult {
+  root: MindMapNode;
+  createdNodeIds: string[];
+  mergedNodeId: string | null;
+  affectedNodeIds: string[];
+  skippedCount: number;
+  truncatedByLimitCount: number;
+  parentId: string | null;
+  changed: boolean;
+}
+
+const existingExcerptKeysCache = new WeakMap<MindMapNode, ReadonlySet<string>>();
+
+/** 构造单条摘录载荷的确定性幂等指纹 */
+export function buildExcerptDedupeKey(payload: ExcerptDragPayload): string {
+  const normText = normalizeExcerptText(payload.text ?? '');
+  const rawImg = payload.imageDataUrl?.trim();
+  const imgKey =
+    rawImg && (rawImg.startsWith('vfs://') || isSafeImageSrc(rawImg))
+      ? buildExcerptImageAssetId(payload)
+      : '';
+  return `${payload.anchorUri}\u0000${normText}\u0000${imgKey}`;
+}
+
+function collectExcerptKeysFromSubtree(subtreeRoot: MindMapNode, out: Set<string>): void {
+  const stack: MindMapNode[] = [subtreeRoot];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (Array.isArray(node.excerpts) && node.excerpts.length > 0) {
+      for (let i = 0; i < node.excerpts.length; i += 1) {
+        const slot = node.excerpts[i];
+        out.add(`slot:${slot.id}`);
+        const uri = safeSerializeAnchor(slot.anchor);
+        if (uri) {
+          const normText = normalizeExcerptText(slot.text ?? '');
+          const imgKey = slot.imageAssetId ?? '';
+          out.add(`${uri}\u0000${normText}\u0000${imgKey}`);
+        }
+      }
+    }
+    if (Array.isArray(node.anchors) && node.anchors.length > 0) {
+      const fallbackNorm = normalizeExcerptText(node.excerptQuote ?? node.text ?? '');
+      const imgKey = node.imageAssetId ?? '';
+      for (let i = 0; i < node.anchors.length; i += 1) {
+        const uri = safeSerializeAnchor(node.anchors[i]);
+        if (uri) {
+          out.add(`${uri}\u0000${fallbackNorm}\u0000${imgKey}`);
+        }
+      }
+    }
+    const children = node.children;
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      stack.push(children[i]);
+    }
+  }
+}
+
+/** 提取树中所有已存在摘录的幂等去重键集合（按不可变 root 引用 WeakMap 缓存） */
+export function collectExistingExcerptKeys(root: MindMapNode): ReadonlySet<string> {
+  const cached = existingExcerptKeysCache.get(root);
+  if (cached) return cached;
+  const keys = new Set<string>();
+  collectExcerptKeysFromSubtree(root, keys);
+  existingExcerptKeysCache.set(root, keys);
+  return keys;
+}
+
+function replaceNodeAlongSpine(
+  root: MindMapNode,
+  index: NodeIndex,
+  targetId: string,
+  updater: (target: MindMapNode) => MindMapNode,
+): MindMapNode | null {
+  const target = index.nodeById.get(targetId);
+  if (!target) return null;
+  const nextTarget = updater(target);
+  if (nextTarget === target) return root;
+  if (targetId === root.id) return nextTarget;
+
+  let childId = targetId;
+  let updatedChild = nextTarget;
+  let parent = index.parentById.get(childId) ?? null;
+  while (parent) {
+    const hintIdx = index.indexById.get(childId);
+    const actualIdx =
+      hintIdx !== undefined && parent.children[hintIdx]?.id === childId
+        ? hintIdx
+        : parent.children.findIndex((c) => c.id === childId);
+    if (actualIdx < 0) return null;
+    const nextChildren = parent.children.slice();
+    nextChildren[actualIdx] = updatedChild;
+    updatedChild = {
+      ...parent,
+      children: nextChildren,
+    };
+    childId = parent.id;
+    parent = index.parentById.get(childId) ?? null;
+  }
+  return updatedChild;
+}
+
+interface PreparedBatchExcerpt {
+  payload: ExcerptDragPayload;
+  distilled: DistilledExcerpt;
+  slot: MindMapExcerptSlot;
+}
+
+function buildMindMapNodeFromPreparedExcerpt(
+  item: PreparedBatchExcerpt,
+  nodeId: string,
+): MindMapNode {
+  const { payload, distilled, slot } = item;
+  return {
+    id: nodeId,
+    text: distilled.text,
+    ...(distilled.note ? { note: distilled.note } : {}),
+    children: [],
+    anchors: [payload.anchor],
+    excerpts: [slot],
+    ...(distilled.excerptQuote ? { excerptQuote: distilled.excerptQuote } : {}),
+    ...(distilled.imageAssetId ? { imageAssetId: distilled.imageAssetId } : {}),
+    ...(distilled.image ? { images: [distilled.image] } : {}),
+  };
+}
+
+function mergePreparedExcerptsIntoNode(
+  node: MindMapNode,
+  items: readonly PreparedBatchExcerpt[],
+): MindMapNode {
+  let nextText = node.text;
+  let nextNote = node.note;
+  let nextAnchors = node.anchors;
+  let nextExcerpts = node.excerpts;
+  let nextQuote = node.excerptQuote;
+  let nextImageAssetId = node.imageAssetId;
+  let nextImages = node.images;
+  let nextExpanded = node.isExpandedCard;
+
+  for (let i = 0; i < items.length; i += 1) {
+    const { payload, distilled, slot } = items[i];
+    nextAnchors = dedupeSemanticAnchors(nextAnchors, [payload.anchor]);
+    nextExcerpts = appendExcerptSlot(nextExcerpts, slot);
+    if (nextExcerpts.length >= 2 && nextExpanded === undefined) {
+      nextExpanded = true;
+    }
+    if (!nextText.trim()) {
+      nextText = distilled.text;
+      if (distilled.excerptQuote) {
+        nextQuote = appendExcerptQuote(nextQuote, distilled.excerptQuote);
+      }
+      if (distilled.note) {
+        nextNote = appendExcerptNote(nextNote, distilled.note);
+      }
+    } else {
+      const rawIncoming = extractVerbatimExcerptText(payload.text ?? '') || distilled.text;
+      nextQuote = appendExcerptQuote(nextQuote, rawIncoming);
+      if (distilled.note) {
+        nextNote = appendExcerptNote(nextNote, distilled.note);
+      }
+    }
+    if (distilled.imageAssetId && !nextImageAssetId) {
+      nextImageAssetId = distilled.imageAssetId;
+    }
+    nextImages = appendExcerptImage(nextImages, distilled.image);
+  }
+
+  return {
+    ...node,
+    text: nextText,
+    ...(nextNote ? { note: nextNote } : {}),
+    ...(nextAnchors && nextAnchors.length > 0 ? { anchors: nextAnchors } : {}),
+    ...(nextExcerpts && nextExcerpts.length > 0 ? { excerpts: nextExcerpts } : {}),
+    ...(nextQuote ? { excerptQuote: nextQuote } : {}),
+    ...(nextImageAssetId ? { imageAssetId: nextImageAssetId } : {}),
+    ...(nextImages && nextImages.length > 0 ? { images: nextImages } : {}),
+    ...(nextExpanded !== undefined ? { isExpandedCard: nextExpanded } : {}),
+  };
+}
+
+/**
+ * 纯函数批量摘录树构造器（零副作用，99.9%+ 路径结构共享）：
+ * - 自动对树中已有相同摘录引用及同一批次内的重复项进行幂等去重；
+ * - 仅沿 root → 目标父节点（或合并目标）的 O(depth) 脊柱浅拷贝，其余全部分支与兄弟节点保持严格引用相等；
+ * - 一次计算生成包含全部新增摘录卡片的新树根。
+ */
+export function buildExcerptsBatchTree(
+  root: MindMapNode,
+  payloads: readonly (ExcerptDragPayload & { title?: string })[],
+  options: IngestExcerptBatchOptions = {},
+  context: ExcerptsBatchTreeContext = {},
+): ExcerptsBatchTreeResult {
+  const noOpResult = (skippedCount = 0, truncatedByLimitCount = 0): ExcerptsBatchTreeResult => ({
+    root,
+    createdNodeIds: [],
+    mergedNodeId: null,
+    affectedNodeIds: [],
+    skippedCount,
+    truncatedByLimitCount,
+    parentId: null,
+    changed: false,
+  });
+
+  if (!Array.isArray(payloads) || payloads.length === 0) {
+    return noOpResult(0);
+  }
+
+  const maxDepth = context.maxDepth ?? 100;
+  const maxNodes = context.maxNodes ?? 10000;
+  const regionDefaultTitle = context.regionDefaultTitle ?? 'Excerpt';
+  const makeId = context.idFactory ?? (() => `node_${nanoid(10)}`);
+  const mode = options.mode ?? 'child';
+
+  const placement = resolveExcerptPlacement(
+    root,
+    {
+      mode,
+      targetNodeId: options.targetNodeId,
+      insertIndex: options.insertIndex,
+    },
+    {
+      viewRootId: context.viewRootId ?? null,
+      maxDepth,
+    },
+  );
+  if (!placement) {
+    return noOpResult(0);
+  }
+
+  const index = getCachedNodeIndex(root);
+  const dedupeScope = options.dedupeScope ?? 'tree';
+  const seenKeys = new Set<string>();
+  if (dedupeScope === 'tree') {
+    for (const key of collectExistingExcerptKeys(root)) {
+      seenKeys.add(key);
+    }
+  } else if (dedupeScope === 'target') {
+    const scopeId = placement.kind === 'merge' ? placement.nodeId : placement.parentId;
+    const scopeNode = index.nodeById.get(scopeId);
+    if (scopeNode) collectExcerptKeysFromSubtree(scopeNode, seenKeys);
+  }
+
+  const prepared: PreparedBatchExcerpt[] = [];
+  let skippedCount = 0;
+  const boundedPayloads =
+    payloads.length > MAX_EXCERPT_BATCH_SIZE ? payloads.slice(0, MAX_EXCERPT_BATCH_SIZE) : payloads;
+
+  for (let i = 0; i < boundedPayloads.length; i += 1) {
+    const rawItem = boundedPayloads[i];
+    if (!rawItem) {
+      skippedCount += 1;
+      continue;
+    }
+    const explicitTitle = options.explicitTitles?.[i] ?? rawItem.title;
+    const distilled = distillExcerpt(rawItem, {
+      regionDefaultTitle,
+      ...(explicitTitle ? { explicitTitle } : {}),
+    });
+    const slot = buildExcerptSlotFromPayload(rawItem, distilled);
+    const dedupeKey = buildExcerptDedupeKey(rawItem);
+    const slotKey = `slot:${slot.id}`;
+    if (seenKeys.has(dedupeKey) || seenKeys.has(slotKey)) {
+      skippedCount += 1;
+      continue;
+    }
+    seenKeys.add(dedupeKey);
+    seenKeys.add(slotKey);
+    prepared.push({ payload: rawItem, distilled, slot });
+  }
+
+  if (prepared.length === 0) {
+    return noOpResult(skippedCount);
+  }
+
+  // Case 1: 显式合并模式（或单条摘录落到空白非根叶子）
+  if (placement.kind === 'merge' && (mode === 'merge' || prepared.length === 1)) {
+    const nextRoot = replaceNodeAlongSpine(root, index, placement.nodeId, (target) =>
+      mergePreparedExcerptsIntoNode(target, prepared),
+    );
+    if (!nextRoot) return noOpResult(skippedCount);
+    const parentNode = index.parentById.get(placement.nodeId) ?? null;
+    return {
+      root: nextRoot,
+      createdNodeIds: [],
+      mergedNodeId: placement.nodeId,
+      affectedNodeIds: [placement.nodeId],
+      skippedCount,
+      truncatedByLimitCount: 0,
+      parentId: parentNode?.id ?? null,
+      changed: true,
+    };
+  }
+
+  // Case 2: 多条摘录以 'child' 投放到空白非根叶子 -> 第 1 条填充空白叶子，其余作为同级紧随其后
+  if (placement.kind === 'merge' && mode === 'child' && prepared.length > 1) {
+    const blankNode = index.nodeById.get(placement.nodeId);
+    const blankParent = index.parentById.get(placement.nodeId) ?? null;
+    if (!blankNode || !blankParent) return noOpResult(skippedCount);
+
+    const availableForSiblings = Math.max(0, maxNodes - index.totalCount);
+    const extraSlice = prepared.slice(1, 1 + availableForSiblings);
+    const truncatedByLimitCount = Math.max(0, prepared.length - 1 - extraSlice.length);
+    const usedIds = new Set<string>(index.nodeById.keys());
+    const allocUniqueId = (): string => {
+      let id = makeId();
+      while (usedIds.has(id)) id = makeId();
+      usedIds.add(id);
+      return id;
+    };
+
+    const filledBlank = mergePreparedExcerptsIntoNode(blankNode, [prepared[0]]);
+    const extraNodes = extraSlice.map((item) =>
+      buildMindMapNodeFromPreparedExcerpt(item, allocUniqueId()),
+    );
+    const createdNodeIds = extraNodes.map((n) => n.id);
+
+    const nextRoot = replaceNodeAlongSpine(root, index, blankParent.id, (parentNode) => {
+      const siblingIdx = parentNode.children.findIndex((c) => c.id === blankNode.id);
+      if (siblingIdx < 0) return parentNode;
+      const nextChildren = parentNode.children.slice();
+      nextChildren.splice(siblingIdx, 1, filledBlank, ...extraNodes);
+      return {
+        ...parentNode,
+        ...(parentNode.collapsed ? { collapsed: false } : {}),
+        children: nextChildren,
+      };
+    });
+    if (!nextRoot) return noOpResult(skippedCount, truncatedByLimitCount);
+    return {
+      root: nextRoot,
+      createdNodeIds,
+      mergedNodeId: blankNode.id,
+      affectedNodeIds: [blankNode.id, ...createdNodeIds],
+      skippedCount,
+      truncatedByLimitCount,
+      parentId: blankParent.id,
+      changed: true,
+    };
+  }
+
+  // Case 3: 标准批量插入子节点或一级分支
+  const insertPlacement = placement as Extract<ExcerptPlacement, { kind: 'insert' }>;
+  const availableSlots = Math.max(0, maxNodes - index.totalCount);
+  if (availableSlots <= 0) {
+    return noOpResult(skippedCount, prepared.length);
+  }
+  const acceptedSlice = prepared.slice(0, availableSlots);
+  const truncatedByLimitCount = Math.max(0, prepared.length - acceptedSlice.length);
+
+  const usedIds = new Set<string>(index.nodeById.keys());
+  const allocUniqueId = (): string => {
+    let id = makeId();
+    while (usedIds.has(id)) id = makeId();
+    usedIds.add(id);
+    return id;
+  };
+
+  const createdNodes = acceptedSlice.map((item) =>
+    buildMindMapNodeFromPreparedExcerpt(item, allocUniqueId()),
+  );
+  const createdNodeIds = createdNodes.map((n) => n.id);
+
+  const nextRoot = replaceNodeAlongSpine(root, index, insertPlacement.parentId, (parentNode) => {
+    const boundedIdx = Math.max(0, Math.min(insertPlacement.index, parentNode.children.length));
+    const nextChildren = parentNode.children.slice();
+    nextChildren.splice(boundedIdx, 0, ...createdNodes);
+    return {
+      ...parentNode,
+      ...(parentNode.collapsed ? { collapsed: false } : {}),
+      children: nextChildren,
+    };
+  });
+
+  if (!nextRoot) {
+    return noOpResult(skippedCount, truncatedByLimitCount);
+  }
+
+  return {
+    root: nextRoot,
+    createdNodeIds,
+    mergedNodeId: null,
+    affectedNodeIds: createdNodeIds,
+    skippedCount,
+    truncatedByLimitCount,
+    parentId: insertPlacement.parentId,
+    changed: true,
+  };
+}
+
+// ============================================================================
+// 多摘录拖拽数据包解析（JSON 数组 / 包络对象 / NDJSON / 单载荷全兼容）
+// ============================================================================
+
+export interface ParsedExcerptDragBatch {
+  payloads: Array<ExcerptDragPayload & { title?: string }>;
+  isBatch: boolean;
+}
+
+function sanitizeExcerptPayloadWithOptionalTitle(
+  raw: unknown,
+): (ExcerptDragPayload & { title?: string }) | null {
+  const sanitized = sanitizeExcerptDragPayload(raw);
+  if (!sanitized) return null;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const rawTitle = (raw as Record<string, unknown>).title;
+    if (typeof rawTitle === 'string' && rawTitle.trim().length > 0) {
+      return { ...sanitized, title: rawTitle.trim() };
+    }
+  }
+  return sanitized;
+}
+
+/**
+ * 解析任意拖拽输入（单对象、JSON 数组、`{ excerpts | payloads | items | batch }` 包络、或 NDJSON 字符串）。
+ */
+export function parseExcerptDragPayloads(raw: unknown): ParsedExcerptDragBatch {
+  if (!raw) return { payloads: [], isBatch: false };
+
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return { payloads: [], isBatch: false };
+    try {
+      return parseExcerptDragPayloads(JSON.parse(trimmed));
+    } catch {
+      const lines = trimmed
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith('{'));
+      if (lines.length > 1) {
+        const items: Array<ExcerptDragPayload & { title?: string }> = [];
+        for (const line of lines.slice(0, MAX_EXCERPT_BATCH_SIZE)) {
+          try {
+            const parsed = sanitizeExcerptPayloadWithOptionalTitle(JSON.parse(line));
+            if (parsed) items.push(parsed);
+          } catch {
+            // Skip malformed line
+          }
+        }
+        return { payloads: items, isBatch: items.length > 0 };
+      }
+      return { payloads: [], isBatch: false };
+    }
+  }
+
+  if (Array.isArray(raw)) {
+    const out: Array<ExcerptDragPayload & { title?: string }> = [];
+    for (const entry of raw.slice(0, MAX_EXCERPT_BATCH_SIZE)) {
+      const item = sanitizeExcerptPayloadWithOptionalTitle(entry);
+      if (item) out.push(item);
+    }
+    return { payloads: out, isBatch: true };
+  }
+
+  if (typeof raw === 'object') {
+    const record = raw as Record<string, unknown>;
+    const envelopeArray =
+      Array.isArray(record.excerpts)
+        ? record.excerpts
+        : Array.isArray(record.payloads)
+          ? record.payloads
+          : Array.isArray(record.items)
+            ? record.items
+            : Array.isArray(record.batch)
+              ? record.batch
+              : null;
+    if (envelopeArray) {
+      const out: Array<ExcerptDragPayload & { title?: string }> = [];
+      for (const entry of envelopeArray.slice(0, MAX_EXCERPT_BATCH_SIZE)) {
+        const item = sanitizeExcerptPayloadWithOptionalTitle(entry);
+        if (item) out.push(item);
+      }
+      return { payloads: out, isBatch: true };
+    }
+
+    const single = sanitizeExcerptPayloadWithOptionalTitle(record);
+    return single ? { payloads: [single], isBatch: false } : { payloads: [], isBatch: false };
+  }
+
+  return { payloads: [], isBatch: false };
+}
+
+/** 判定 DragEvent 是否携带单条或批量摘录专属 MIME（严禁误吞 Files 或工作台资源拖拽） */
+export function hasCanvasExcerptDragMime(
+  event: Pick<DragEvent, 'dataTransfer'> | null | undefined,
+  hasSingleMime?: (event: Pick<DragEvent, 'dataTransfer'> | null | undefined) => boolean,
+): boolean {
+  const dt = event?.dataTransfer;
+  let types: string[] = [];
+  if (dt?.types) {
+    try {
+      types = Array.from(dt.types);
+    } catch {
+      types = [];
+    }
+  }
+  if (
+    types.includes(DS_EXCERPT_MIME) ||
+    types.includes(DS_EXCERPT_BATCH_MIME) ||
+    types.includes(DS_EXCERPT_BATCH_ALT_MIME)
+  ) {
+    return true;
+  }
+  if (types.length > 0) {
+    return false;
+  }
+  if (dt && typeof dt.getData === 'function') {
+    for (const mime of [DS_EXCERPT_BATCH_MIME, DS_EXCERPT_BATCH_ALT_MIME, DS_EXCERPT_MIME]) {
+      try {
+        if (dt.getData(mime)) return true;
+      } catch {
+        // Ignore cross-origin security error
+      }
+    }
+  }
+  return hasSingleMime ? hasSingleMime(event) : false;
+}
+
+/** 从原生 DragEvent 读取单条或批量摘录载荷 */
+export function readExcerptDragPayloads(
+  event: Pick<DragEvent, 'dataTransfer'> | null | undefined,
+  fallbackSingleReader?: (
+    event: Pick<DragEvent, 'dataTransfer'> | null | undefined,
+  ) => ExcerptDragPayload | null,
+): ParsedExcerptDragBatch {
+  if (!hasCanvasExcerptDragMime(event, fallbackSingleReader ? (e) => fallbackSingleReader(e) !== null : undefined)) {
+    return { payloads: [], isBatch: false };
+  }
+
+  const dt = event?.dataTransfer;
+  if (dt && typeof dt.getData === 'function') {
+    for (const mime of [DS_EXCERPT_BATCH_MIME, DS_EXCERPT_BATCH_ALT_MIME, DS_EXCERPT_MIME]) {
+      let raw = '';
+      try {
+        raw = dt.getData(mime) ?? '';
+      } catch {
+        raw = '';
+      }
+      if (!raw) continue;
+      const parsed = parseExcerptDragPayloads(raw);
+      if (parsed.payloads.length > 0) {
+        const isBatchMime = mime === DS_EXCERPT_BATCH_MIME || mime === DS_EXCERPT_BATCH_ALT_MIME;
+        return { payloads: parsed.payloads, isBatch: parsed.isBatch || isBatchMime };
+      }
+    }
+  }
+
+  const fallback = fallbackSingleReader?.(event) ?? null;
+  return fallback ? { payloads: [fallback], isBatch: false } : { payloads: [], isBatch: false };
 }
 
 // ============================================================================
@@ -821,6 +1682,39 @@ export function upsertNodeAnchorEdges(
     lastSyncedSignature.delete(mindmapId);
   } catch (error) {
     console.warn('[MindMapAnchorEdges::upsertNode] sync failed', error);
+  }
+}
+
+/** 批量上报多个节点的出处边（单次色彩树解析 + 单次 IPC 批量 upsert） */
+export function upsertNodesAnchorEdges(
+  mindmapId: string | null,
+  nodes: readonly (MindMapNode | null | undefined)[],
+  options?: {
+    studySpaceId?: string | null;
+    root?: MindMapNode | null;
+    styleId?: string;
+  },
+): void {
+  const sink = activeSink();
+  if (!sink || !mindmapId || nodes.length === 0) return;
+  try {
+    const resolvedSpaceId =
+      options?.studySpaceId === undefined ? readActiveStudySpaceId() : options.studySpaceId;
+    const colorMap = options?.root
+      ? resolveNodeBranchColors(options.root, options.styleId ?? 'default')
+      : null;
+    const edges: MindMapAnchorEdgeUpsertInput[] = [];
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i];
+      if (!node) continue;
+      const resolvedColor = colorMap?.get(node.id);
+      nodeEdgeInputs(mindmapId, node, resolvedColor, resolvedSpaceId, edges);
+    }
+    if (edges.length === 0) return;
+    swallow(sink.upsertAnchorEdges(edges), 'upsertNodesBatch');
+    lastSyncedSignature.delete(mindmapId);
+  } catch (error) {
+    console.warn('[MindMapAnchorEdges::upsertNodesBatch] sync failed', error);
   }
 }
 

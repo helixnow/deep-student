@@ -88,4 +88,17 @@ describe(ID, () => {
     expect(countAllDescendants(root)).toBe(definition(root));
     expect(countAllDescendants(root, MAX_TREE_DEPTH - 1)).toBe(definition(root, MAX_TREE_DEPTH - 1));
   });
+
+  it(`${ID}: memoizes countWithin on deep diamond DAGs without exponential blowup`, () => {
+    // 40 层菱形 DAG：无记忆化时路径数为 2^40（卡死），带 (node, levels) 记忆化后为 O(40)
+    let tip: MindMapNode = { id: 'dag_40', text: 'tip', children: [] };
+    for (let i = 39; i >= 0; i--) {
+      tip = { id: `dag_${i}`, text: `d${i}`, children: [tip, tip] };
+    }
+    const start = performance.now();
+    const count = countAllDescendants(tip, MAX_TREE_DEPTH - 5);
+    const elapsed = performance.now() - start;
+    expect(count).toBe(definition(tip, MAX_TREE_DEPTH - 5));
+    expect(elapsed).toBeLessThan(25);
+  });
 });

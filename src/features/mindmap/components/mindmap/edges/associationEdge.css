@@ -8,6 +8,33 @@
   }
 }
 
+.mm-association-defs-svg {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.mm-association-guides-svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.mm-association-guide-line {
+  stroke: color-mix(in srgb, hsl(var(--primary)) 62%, var(--mm-text-muted));
+  stroke-width: 1.15px;
+  stroke-dasharray: 3 3;
+  stroke-linecap: round;
+  fill: none;
+  opacity: 0.85;
+}
+
 .mm-association-edge {
   --mm-association-stroke: color-mix(in srgb, var(--mm-text-muted) 85%, transparent);
 
@@ -27,7 +54,7 @@
 
 .mm-association-label {
   position: absolute;
-  z-index: 1;
+  z-index: 2;
   max-width: 160px;
   padding: 1px 6px;
   border-radius: 4px;
@@ -82,6 +109,108 @@
 .mm-association-label-input:focus {
   border-color: var(--mm-text-muted);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--mm-text-muted) 25%, transparent);
+}
+
+/* 选中态贝塞尔控制点手柄 */
+.mm-association-control-handle {
+  position: absolute;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+}
+
+.mm-association-control-handle::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
+}
+
+.mm-association-control-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 9999px;
+  border: 1.75px solid hsl(var(--primary));
+  background: var(--mm-bg-elevated, var(--mm-bg));
+  box-shadow: 0 1px 4px hsl(var(--shadow-base) / 22%);
+  transition:
+    transform var(--notes-hover-transition, 120ms ease),
+    background-color var(--notes-hover-transition, 120ms ease),
+    border-color var(--notes-hover-transition, 120ms ease);
+}
+
+.mm-association-control-handle.is-customized .mm-association-control-dot {
+  background: color-mix(in srgb, hsl(var(--primary)) 22%, var(--mm-bg-elevated, var(--mm-bg)));
+}
+
+.mm-association-control-handle:hover .mm-association-control-dot,
+.mm-association-control-handle:focus-visible .mm-association-control-dot {
+  transform: scale(1.22);
+}
+
+.mm-association-control-handle:focus-visible .mm-association-control-dot {
+  box-shadow: 0 0 0 2px color-mix(in srgb, hsl(var(--primary)) 32%, transparent);
+}
+
+.mm-association-control-handle.is-dragging {
+  cursor: grabbing;
+}
+
+.mm-association-control-handle.is-dragging .mm-association-control-dot {
+  transform: scale(1.28);
+  background: hsl(var(--primary));
+}
+
+/* 选中态轻量悬浮小工具胶囊（箭头方向切换 + 重置弧线） */
+.mm-association-toolbar {
+  position: absolute;
+  z-index: 7;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--notes-radius-popup, 8px);
+  border: 1px solid var(--mm-border);
+  background: color-mix(in srgb, var(--mm-bg-elevated, var(--mm-bg)) 94%, transparent);
+  backdrop-filter: var(--wb-glass-blur, none);
+  box-shadow: var(--mm-popover-shadow, 0 4px 14px hsl(var(--shadow-base) / 16%));
+  user-select: none;
+}
+
+.mm-association-toolbar .mm-association-tool-btn {
+  height: 24px;
+  width: 24px;
+  min-width: 24px;
+  padding: 0;
+  border-radius: 5px;
+  color: var(--mm-text-muted);
+}
+
+.mm-association-toolbar .mm-association-tool-btn:hover {
+  color: var(--mm-text);
+  background: color-mix(in srgb, var(--mm-border) 45%, transparent);
+}
+
+.mm-association-toolbar .mm-association-tool-btn.is-active {
+  color: hsl(var(--primary));
+  background: color-mix(in srgb, hsl(var(--primary)) 14%, transparent);
+}
+
+.mm-association-toolbar .mm-association-tool-btn.is-customized {
+  color: var(--mm-text);
+}
+
+.mm-association-toolbar-divider {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: color-mix(in srgb, var(--mm-border) 80%, transparent);
 }
 
 @keyframes mm-association-hint-enter {
@@ -175,6 +304,26 @@
     font-size: 16px;
   }
 
+  .mm-association-control-handle::after {
+    inset: -16px;
+  }
+
+  .mm-association-control-dot {
+    width: 12px;
+    height: 12px;
+  }
+
+  .mm-association-toolbar {
+    gap: 4px;
+    padding: 4px;
+  }
+
+  .mm-association-toolbar .mm-association-tool-btn {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+  }
+
   .mm-association-hint .mm-association-cancel {
     min-height: 44px;
     height: 44px;
@@ -188,6 +337,8 @@
   }
 
   .mm-association-label,
+  .mm-association-control-dot,
+  .mm-association-toolbar .mm-association-tool-btn,
   .mm-association-hint .mm-association-cancel {
     transition: none;
   }

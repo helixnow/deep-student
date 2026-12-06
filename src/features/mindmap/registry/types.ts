@@ -9,7 +9,7 @@ import type { MindMapNode, LayoutConfig, LayoutResult, NodeStyle } from '../type
 // ============================================================================
 
 /** 布局类别 */
-export type LayoutCategory = 'mindmap' | 'logic' | 'orgchart' | 'custom';
+export type LayoutCategory = 'mindmap' | 'logic' | 'orgchart' | 'fishbone' | 'custom';
 
 /** 布局方向 */
 export type LayoutDirection = 'left' | 'right' | 'both' | 'up' | 'down' | 'radial';

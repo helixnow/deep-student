@@ -5,6 +5,7 @@ import {
   computeLayoutNodesBounds,
   LARGE_GRAPH_BATCH_DELAY_MS,
   LARGE_GRAPH_INITIAL_BATCH,
+  LARGE_GRAPH_MAX_BATCHES,
   useProgressiveLargeGraph,
 } from '../useProgressiveLargeGraph';
 
@@ -77,5 +78,51 @@ describe('useProgressiveLargeGraph', () => {
     ]);
     expect(bounds).toEqual({ x: -100, y: 20, width: 660, height: 290 });
     expect(computeLayoutNodesBounds([])).toBeNull();
+  });
+
+  it('prioritizes viewport bounds, shallow backbone (level <= 2), and pinned nodes on frame 0 and finishes 3,000 nodes within LARGE_GRAPH_MAX_BATCHES steps', () => {
+    const nodes: Node[] = Array.from({ length: 3000 }, (_, i) => ({
+      id: `n_${i}`,
+      type: i === 0 ? 'rootNode' : 'branchNode',
+      position: { x: (i % 100) * 200, y: Math.floor(i / 100) * 80 },
+      width: 120,
+      height: 36,
+      data: {
+        label: `Node ${i}`,
+        // Simulate DFS ordering where main branches are scattered at indices 0, 500, 1000, 1500, 2000, 2500
+        level: i === 0 ? 0 : i % 500 === 0 ? 1 : i % 500 === 1 ? 2 : 5,
+      },
+    }));
+    const edges: Edge[] = Array.from({ length: 2999 }, (_, i) => ({
+      id: `e_${i}`,
+      source: i % 500 === 0 ? 'n_0' : `n_${i - 1}`,
+      target: `n_${i + 1}`,
+    }));
+
+    const { result } = renderHook(() =>
+      useProgressiveLargeGraph(nodes, edges, {
+        resetKey: 'root_3000',
+        priorityBounds: { x: 0, y: 0, width: 600, height: 300 },
+        pinnedNodeIds: ['n_2999'],
+      }),
+    );
+
+    expect(result.current.isComplete).toBe(false);
+    const initialIds = new Set(result.current.nodes.map((n) => n.id));
+    // Scattered level-1 branches and pinned tail node are immediately mounted in Batch 0
+    expect(initialIds.has('n_0')).toBe(true);
+    expect(initialIds.has('n_500')).toBe(true);
+    expect(initialIds.has('n_2500')).toBe(true);
+    expect(initialIds.has('n_2999')).toBe(true);
+
+    for (let step = 0; step < LARGE_GRAPH_MAX_BATCHES; step += 1) {
+      act(() => {
+        vi.advanceTimersByTime(LARGE_GRAPH_BATCH_DELAY_MS + 20);
+      });
+    }
+
+    expect(result.current.isComplete).toBe(true);
+    expect(result.current.nodes).toHaveLength(3000);
+    expect(result.current.edges).toHaveLength(2999);
   });
 });

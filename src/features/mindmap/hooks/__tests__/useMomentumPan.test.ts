@@ -2,12 +2,15 @@
  * useMomentumPan — 惯性平移速度估算与限幅（纯函数部分）
  */
 import { describe, expect, it } from 'vitest';
+import { act, renderHook } from '@testing-library/react';
+import { vi } from 'vitest';
 import {
   MOMENTUM_MAX_SPEED,
   MOMENTUM_MIN_LAUNCH_SPEED,
   MOMENTUM_SAMPLE_WINDOW_MS,
   clampSpeed,
   estimatePanVelocity,
+  useMomentumPan,
   type PanSample,
 } from '../useMomentumPan';
 
@@ -69,5 +72,55 @@ describe('clampSpeed', () => {
 
   it('零速度不产生 NaN', () => {
     expect(clampSpeed(0, 0)).toEqual({ vx: 0, vy: 0 });
+  });
+});
+
+describe('useMomentumPan pinch-zoom & multi-touch guard', () => {
+  it('suppresses momentum fling after two-finger pinch zoom (including asymmetric single-finger lift)', () => {
+    const setViewport = vi.fn();
+    let now = 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const rafSpy = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(() => 1);
+
+    try {
+      const { result } = renderHook(() =>
+        useMomentumPan({
+          getViewport: () => ({ x: -600, y: -400, zoom: 1.5 }),
+          setViewport,
+        }),
+      );
+
+      const twoFingerTouch = { touches: [{ clientX: 100, clientY: 100 }, { clientX: 300, clientY: 300 }] };
+      const oneFingerTrailing = { touches: [{ clientX: 120, clientY: 120 }] };
+
+      act(() => {
+        result.current.onMoveStart(twoFingerTouch, { x: 0, y: 0, zoom: 0.5 });
+        now = 1040;
+        result.current.onMove(twoFingerTouch, { x: -300, y: -200, zoom: 1.0 });
+        now = 1080;
+        // One finger lifts slightly earlier while viewport focal offset shifts rapidly
+        result.current.onMove(oneFingerTrailing, { x: -600, y: -400, zoom: 1.5 });
+        now = 1095;
+        result.current.onMoveEnd({ touches: [] }, { x: -600, y: -400, zoom: 1.5 });
+      });
+
+      expect(rafSpy).not.toHaveBeenCalled();
+      expect(setViewport).not.toHaveBeenCalled();
+
+      // Single-finger pan with constant zoom still launches momentum normally
+      act(() => {
+        now = 2000;
+        result.current.onMoveStart(oneFingerTrailing, { x: 0, y: 0, zoom: 1.0 });
+        now = 2050;
+        result.current.onMove(oneFingerTrailing, { x: 80, y: 40, zoom: 1.0 });
+        now = 2090;
+        result.current.onMoveEnd({ touches: [] }, { x: 160, y: 80, zoom: 1.0 });
+      });
+
+      expect(rafSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      nowSpy.mockRestore();
+      rafSpy.mockRestore();
+    }
   });
 });

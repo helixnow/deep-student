@@ -27,7 +27,11 @@ import { HorizontalOrgChartEngine } from '../../../layouts/orgchart/HorizontalOr
 import { TimelineLayoutEngine } from '../../../layouts/timeline/TimelineLayoutEngine';
 import {
   calculateNodeHeight,
+  calculateNodeWidth,
+  calculateSubtreeHeight,
+  calculateSubtreeWidth,
   calculateSubtreeSize,
+  estimateTextWidth,
   normalizeLayoutRoot,
 } from '../helpers';
 import { resolveSpacingConfig, normalizeSpacingTier } from '../spacingPresets';
@@ -677,5 +681,148 @@ describe('subtree size cache', () => {
     const third = calculateSubtreeSize(child, freshConfig());
     expect(third).not.toBe(first);
     expect(third).toEqual(first);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Track 1 性能优化回归：零正则字宽、跨帧字面量 config 子树缓存、组织图深链与延迟偏移
+// ---------------------------------------------------------------------------
+
+describe('Track 1 layout perf & caching regressions', () => {
+  it('estimates CJK, full-width punctuation, Kana/Hangul, and surrogate-pair emoji widths without regex', () => {
+    const size = 20;
+    expect(estimateTextWidth('', size)).toBe(0);
+    expect(estimateTextWidth('ABC12', size)).toBeCloseTo(5 * (size * 0.6), 6);
+    // 中文汉字 + 全角标点均按 1.0 × fontSize 计宽
+    expect(estimateTextWidth('你好，世界！', size)).toBeCloseTo(6 * size, 6);
+    // 代理对 Emoji（每个占 2 个 UTF-16 code unit，但只计 1 个全角字符宽度）
+    expect(estimateTextWidth('🚀🎯', size)).toBeCloseTo(2 * size, 6);
+    expect(estimateTextWidth('Hi🚀', size)).toBeCloseTo(2 * (size * 0.6) + size, 6);
+  });
+
+  it('overlays measuredNodeHeights without poisoning intrinsic node size WeakMap cache', () => {
+    const node = n('缓存隔离验证节点');
+    const baseCfg = freshConfig();
+    const intrinsicHeight = calculateNodeHeight(node, false, baseCfg);
+    const intrinsicWidth = calculateNodeWidth(node, baseCfg, false);
+
+    const measuredCfg = freshConfig({ measuredNodeHeights: { [node.id]: 128 } });
+    expect(calculateNodeHeight(node, false, measuredCfg)).toBe(128);
+    expect(calculateNodeWidth(node, measuredCfg, false)).toBe(intrinsicWidth);
+
+    // 移除 measuredNodeHeights 后仍精确返回固有估算高度
+    expect(calculateNodeHeight(node, false, freshConfig())).toBe(intrinsicHeight);
+  });
+
+  it('preserves >99% subtreeHeightCache and subtreeWidthCache hits across fresh config object literals and alternating callers', () => {
+    // 构造 4 个大分支，模拟编辑第 0 分支的一个叶子（immer 结构共享：第 1..3 分支引用不变）
+    const buildSubtree = (prefix: string, depth: number, fanout: number): MindMapNode => {
+      if (depth <= 0) return n(`${prefix}-leaf`);
+      const children: MindMapNode[] = [];
+      for (let i = 0; i < fanout; i++) {
+        children.push(buildSubtree(`${prefix}-${i}`, depth - 1, fanout));
+      }
+      return n(prefix, children);
+    };
+
+    const untouchedBranch1 = buildSubtree('b1', 4, 3);
+    const untouchedBranch2 = buildSubtree('b2', 4, 3);
+    const untouchedBranch3 = buildSubtree('b3', 4, 3);
+    const editedBranchV1 = buildSubtree('b0', 4, 3);
+    const rootV1 = n('root', [editedBranchV1, untouchedBranch1, untouchedBranch2, untouchedBranch3]);
+
+    // 首帧计算（预热子树缓存）
+    const sharedMeasured = { [editedBranchV1.id]: 52 };
+    tree.calculate(rootV1, freshConfig({ measuredNodeHeights: sharedMeasured }), 'right');
+    verticalOrg.calculate(rootV1, freshConfig({ measuredNodeHeights: sharedMeasured }), 'down');
+
+    // 交替插入另一组不同配置（如 Ghost 预览层无实测高度 + compact 档位），验证多槽 LRU 不互相冲刷
+    tree.calculate(rootV1, resolveSpacingConfig('compact'), 'right');
+    tree.calculate(rootV1, freshConfig(), 'right');
+
+    // 在未变分支的深层内部节点挂计数器：下一帧传入全新 `{ ...DEFAULT_LAYOUT_CONFIG }` 字面量时，
+    // calculateSubtreeHeight / calculateSubtreeWidth 应在分支根处直接 O(1) 命中 WeakMap，不深入孙层读取 children
+    let deepChildrenReads = 0;
+    const deepProbe = untouchedBranch1.children[0].children[0];
+    const rawDeepChildren = deepProbe.children;
+    Object.defineProperty(deepProbe, 'children', {
+      configurable: true,
+      get: () => {
+        deepChildrenReads += 1;
+        return rawDeepChildren;
+      },
+    });
+
+    const h1 = calculateSubtreeHeight(
+      untouchedBranch1,
+      freshConfig({ measuredNodeHeights: sharedMeasured }),
+      false,
+      1,
+    );
+    const w1 = calculateSubtreeWidth(
+      untouchedBranch1,
+      freshConfig({ measuredNodeHeights: sharedMeasured }),
+      false,
+      1,
+    );
+    expect(h1).toBeGreaterThan(0);
+    expect(w1).toBeGreaterThan(0);
+    expect(deepChildrenReads).toBe(0);
+  });
+
+  it('eliminates O(N²) blowup on 250-level deep chains in HorizontalOrgChartEngine and VerticalOrgChartEngine', () => {
+    const deepChain = chain(250);
+
+    const tH = performance.now();
+    const hRes = horizontalOrg.calculate(deepChain, freshConfig(), 'right');
+    const hMs = performance.now() - tH;
+
+    const tV = performance.now();
+    const vRes = verticalOrg.calculate(deepChain, freshConfig(), 'down');
+    const vMs = performance.now() - tV;
+
+    expect(hRes.nodes).toHaveLength(251);
+    expect(vRes.nodes).toHaveLength(251);
+    assertNoOverlaps(hRes.nodes);
+    assertNoOverlaps(vRes.nodes);
+    expect(hMs, `HorizontalOrgChart 250-chain took ${hMs.toFixed(2)}ms`).toBeLessThan(25);
+    expect(vMs, `VerticalOrgChart 250-chain took ${vMs.toFixed(2)}ms`).toBeLessThan(25);
+  });
+
+  it('resolves cascading multi-level measured height overlaps in O(N) via deferred single-pass shifts', () => {
+    // 构造 120 层毛毛虫树，每层首子注入超预期的实测高度迫使每层都产生子树推移
+    const measuredNodeHeights: Record<string, number> = {};
+    const root = n('caterpillar-root');
+    let cursor = root;
+    for (let d = 0; d < 120; d++) {
+      const tallSibling = n(`tall-${d}`);
+      measuredNodeHeights[tallSibling.id] = 96;
+      const spine = n(`spine-${d}`);
+      cursor.children.push(tallSibling, spine);
+      cursor = spine;
+    }
+
+    const cfg = freshConfig({ measuredNodeHeights });
+    const treeRes = tree.calculate(root, cfg, 'right');
+    const hOrgRes = horizontalOrg.calculate(root, cfg, 'right');
+    const vOrgRes = verticalOrg.calculate(root, cfg, 'down');
+
+    assertNoOverlaps(treeRes.nodes);
+    assertNoOverlaps(hOrgRes.nodes);
+    assertNoOverlaps(vOrgRes.nodes);
+  });
+
+  it('does not pull depth-500 boundary parent toward (0,0) when depth-501 children are truncated', () => {
+    const deepBranch = chain(510);
+    const root = n('root', [
+      n('upper-tall-branch', [n('u1'), n('u2'), n('u3'), n('u4'), n('u5')]),
+      deepBranch,
+    ]);
+    const res = tree.calculate(root, freshConfig(), 'right');
+    expect((res.bounds as LayoutBoundsWithMeta).truncated).toBe(true);
+    // 第 500 层节点不得被第 501 层未入表幽灵盒拉回 y=0，应与第 499 层父节点保持正常垂直对齐
+    const level499 = res.nodes[res.nodes.length - 2];
+    const level500 = res.nodes[res.nodes.length - 1];
+    expect(Math.abs(level500.position.y - level499.position.y)).toBeLessThan(1);
   });
 });

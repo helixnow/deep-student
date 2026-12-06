@@ -1,8 +1,8 @@
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
 import { ensureInitialized } from '../../init';
 import { LayoutRegistry } from '../../registry';
+import { getCachedNodeIndex } from '../../store/mindmapStoreHelpers';
 import type { LayoutDirection, MindMapNode } from '../../types';
-import { findNodeById } from '../../utils/node/find';
 import type {
   GhostProposalBranch,
   MindmapAgentSuggestion,
@@ -238,239 +238,278 @@ export function computeGhostCanvasProjection(
     return { ghostNodes: [], ghostEdges: [], annotations: [] };
   }
 
+  const rootIndex = getCachedNodeIndex(root);
   const visibleSourceRoot = viewRootId
-    ? (findNodeById(root, viewRootId) ?? root)
+    ? (rootIndex.nodeById.get(viewRootId) ?? root)
     : root;
+  const sourceIndex =
+    visibleSourceRoot === root ? rootIndex : getCachedNodeIndex(visibleSourceRoot);
+  const sourceNodeById = sourceIndex.nodeById;
 
-  const virtualRoot = cloneTreeSafe(visibleSourceRoot);
-  const virtualNodeMap = new Map<string, MindMapNode>();
-  const parentMap = new Map<string, string>();
-  indexTree(virtualRoot, virtualNodeMap, parentMap);
+  const hasAddBranch = suggestion.branches.some(
+    (branch) => branch.kind === 'add_branch' && sourceNodeById.has(branch.anchorNodeId),
+  );
 
-  // Expand collapsed ancestors for any valid in-scope proposal anchor
-  for (const branch of suggestion.branches) {
-    if (!virtualNodeMap.has(branch.anchorNodeId)) continue;
-    expandAncestorsInMap(branch.anchorNodeId, virtualNodeMap, parentMap);
-    if (branch.kind === 'add_branch') {
-      const anchorNode = virtualNodeMap.get(branch.anchorNodeId);
-      if (anchorNode && anchorNode.collapsed) {
-        anchorNode.collapsed = false;
+  // 快路径：无 add_branch 且所有涉及的锚点/目标父节点在当前画布均已有实测坐标时，
+  // 完全跳过整树深拷贝与第二遍全图布局引擎计算（5,000 节点下 O(K) 零分配完成注解投影）
+  const canProjectFromRealPositionsOnly =
+    !hasAddBranch &&
+    Boolean(realRenderedNodePositions && realRenderedNodePositions.size > 0) &&
+    suggestion.branches.every((branch) => {
+      if (!sourceNodeById.has(branch.anchorNodeId)) return true;
+      if (!realRenderedNodePositions!.has(branch.anchorNodeId)) return false;
+      if (
+        branch.kind === 'move_branch' &&
+        branch.targetParentId &&
+        sourceNodeById.has(branch.targetParentId) &&
+        !realRenderedNodePositions!.has(branch.targetParentId)
+      ) {
+        return false;
       }
-    } else if (branch.kind === 'move_branch' && branch.targetParentId) {
-      if (virtualNodeMap.has(branch.targetParentId)) {
-        expandAncestorsInMap(branch.targetParentId, virtualNodeMap, parentMap);
-      }
+      return true;
+    });
+
+  const ghostNodes: ProjectedGhostNode[] = [];
+  const ghostEdges: ProjectedGhostEdge[] = [];
+  let virtualLayoutMap: Map<string, RenderedNodeBox> | null = null;
+  let parentMap: Map<string, string> | null = null;
+
+  if (!canProjectFromRealPositionsOnly) {
+    const engine = LayoutRegistry.get(layoutId) ?? LayoutRegistry.get('tree');
+    if (!engine) {
+      return { ghostNodes: [], ghostEdges: [], annotations: [] };
     }
-  }
 
-  const ghostMetaById = new Map<string, GhostNodeMeta>();
+    const virtualRoot = cloneTreeSafe(visibleSourceRoot);
+    const virtualNodeMap = new Map<string, MindMapNode>();
+    parentMap = new Map<string, string>();
+    indexTree(virtualRoot, virtualNodeMap, parentMap);
 
-  const injectAddBranch = (branch: GhostProposalBranch): void => {
-    if (!virtualNodeMap.has(branch.anchorNodeId)) return;
-    let seq = 0;
-    let entryAssigned = false;
-    const proposedToGhostId = new Map<string, string>();
-
-    const buildVirtualSubtree = (
-      rawData: Record<string, unknown>,
-      parentVirtualId: string,
-      isEntry: boolean,
-      seenObjects: WeakSet<object>,
-    ): MindMapNode => {
-      seenObjects.add(rawData);
-      const ghostId = `__ghost__${branch.branchId}__${seq++}`;
-      if (typeof rawData.id === 'string' && rawData.id.trim().length > 0) {
-        proposedToGhostId.set(rawData.id.trim(), ghostId);
-      }
-      const text = typeof rawData.text === 'string' ? rawData.text : '';
-      const note = typeof rawData.note === 'string' ? rawData.note : undefined;
-      const rawChildren = Array.isArray(rawData.children) ? rawData.children : [];
-      const children: MindMapNode[] = [];
-
-      for (const childItem of rawChildren) {
-        const childRec = asRecord(childItem);
-        if (!childRec || seenObjects.has(childRec)) continue;
-        const childGhost = buildVirtualSubtree(childRec, ghostId, false, seenObjects);
-        children.push(childGhost);
-      }
-
-      const ghostNode: MindMapNode = {
-        id: ghostId,
-        text,
-        ...(note !== undefined ? { note } : {}),
-        children,
-      };
-      virtualNodeMap.set(ghostId, ghostNode);
-      parentMap.set(ghostId, parentVirtualId);
-      ghostMetaById.set(ghostId, {
-        branchId: branch.branchId,
-        parentId: parentVirtualId,
-        anchorNodeId: branch.anchorNodeId,
-        text,
-        note,
-        isBranchEntry: isEntry,
-      });
-      return ghostNode;
-    };
-
-    for (const op of branch.ops) {
-      const anchor = asRecord(op.anchor) ?? {};
-      const payload = asRecord(op.payload) ?? {};
-
-      if (op.kind === 'add_node') {
-        const rawParentId = typeof anchor.parent_id === 'string' ? anchor.parent_id : '';
-        const resolvedParentId = proposedToGhostId.get(rawParentId) ?? rawParentId;
-        const parentNode = resolvedParentId ? virtualNodeMap.get(resolvedParentId) : undefined;
-        if (!parentNode) continue;
-        if (parentNode.collapsed) parentNode.collapsed = false;
-
-        const data = asRecord(payload.data) ?? {};
-        const isEntry = !entryAssigned && resolvedParentId === branch.anchorNodeId;
-        if (isEntry) entryAssigned = true;
-
-        const gNode = buildVirtualSubtree(data, resolvedParentId, isEntry, new WeakSet<object>());
-        const rawIndex =
-          typeof payload.index === 'number' && Number.isFinite(payload.index)
-            ? payload.index
-            : parentNode.children.length;
-        const clampedIndex = Math.max(0, Math.min(rawIndex, parentNode.children.length));
-        parentNode.children.splice(clampedIndex, 0, gNode);
-      } else if (op.kind === 'update_node') {
-        const rawNodeId = typeof anchor.node_id === 'string' ? anchor.node_id : '';
-        const ghostId = proposedToGhostId.get(rawNodeId);
-        if (!ghostId) continue;
-        const gNode = virtualNodeMap.get(ghostId);
-        const meta = ghostMetaById.get(ghostId);
-        const patch = asRecord(payload.patch);
-        if (gNode && meta && patch) {
-          if (typeof patch.text === 'string') {
-            gNode.text = patch.text;
-            meta.text = patch.text;
-          }
-          if (typeof patch.note === 'string') {
-            gNode.note = patch.note;
-            meta.note = patch.note;
-          }
+    for (const branch of suggestion.branches) {
+      if (!virtualNodeMap.has(branch.anchorNodeId)) continue;
+      expandAncestorsInMap(branch.anchorNodeId, virtualNodeMap, parentMap);
+      if (branch.kind === 'add_branch') {
+        const anchorNode = virtualNodeMap.get(branch.anchorNodeId);
+        if (anchorNode && anchorNode.collapsed) {
+          anchorNode.collapsed = false;
+        }
+      } else if (branch.kind === 'move_branch' && branch.targetParentId) {
+        if (virtualNodeMap.has(branch.targetParentId)) {
+          expandAncestorsInMap(branch.targetParentId, virtualNodeMap, parentMap);
         }
       }
     }
-  };
 
-  for (const branch of suggestion.branches) {
-    if (branch.kind === 'add_branch') {
-      injectAddBranch(branch);
-    }
-  }
+    const ghostMetaById = new Map<string, GhostNodeMeta>();
 
-  const engine = LayoutRegistry.get(layoutId) ?? LayoutRegistry.get('tree');
-  if (!engine) {
-    return { ghostNodes: [], ghostEdges: [], annotations: [] };
-  }
+    const injectAddBranch = (branch: GhostProposalBranch): void => {
+      if (!virtualNodeMap.has(branch.anchorNodeId)) return;
+      let seq = 0;
+      let entryAssigned = false;
+      const proposedToGhostId = new Map<string, string>();
 
-  const effectiveDirection = engine.directions.includes(layoutDirection)
-    ? layoutDirection
-    : engine.defaultDirection;
+      const buildVirtualSubtree = (
+        rawData: Record<string, unknown>,
+        parentVirtualId: string,
+        isEntry: boolean,
+        seenObjects: WeakSet<object>,
+      ): MindMapNode => {
+        seenObjects.add(rawData);
+        const ghostId = `__ghost__${branch.branchId}__${seq++}`;
+        if (typeof rawData.id === 'string' && rawData.id.trim().length > 0) {
+          proposedToGhostId.set(rawData.id.trim(), ghostId);
+        }
+        const text = typeof rawData.text === 'string' ? rawData.text : '';
+        const note = typeof rawData.note === 'string' ? rawData.note : undefined;
+        const rawChildren = Array.isArray(rawData.children) ? rawData.children : [];
+        const children: MindMapNode[] = [];
 
-  const layoutConfig = {
-    ...DEFAULT_LAYOUT_CONFIG,
-    direction: effectiveDirection,
-    measuredNodeHeights,
-  };
+        for (const childItem of rawChildren) {
+          const childRec = asRecord(childItem);
+          if (!childRec || seenObjects.has(childRec)) continue;
+          const childGhost = buildVirtualSubtree(childRec, ghostId, false, seenObjects);
+          children.push(childGhost);
+        }
 
-  const layoutResult = engine.calculate(virtualRoot, layoutConfig, effectiveDirection);
-  const virtualLayoutMap = new Map<string, RenderedNodeBox>();
-  for (const n of layoutResult.nodes) {
-    virtualLayoutMap.set(n.id, {
-      x: Math.round(n.position.x),
-      y: Math.round(n.position.y),
-      width: n.width ?? DEFAULT_LAYOUT_CONFIG.nodeMinWidth,
-      height: n.height ?? DEFAULT_LAYOUT_CONFIG.nodeHeight,
-    });
-  }
-
-  const deltaByAnchorId = new Map<string, { dx: number; dy: number }>();
-  const getDeltaForAnchor = (anchorId: string): { dx: number; dy: number } => {
-    const cached = deltaByAnchorId.get(anchorId);
-    if (cached) return cached;
-    const computed = resolveAlignmentDelta(
-      anchorId,
-      parentMap,
-      virtualLayoutMap,
-      realRenderedNodePositions,
-    );
-    deltaByAnchorId.set(anchorId, computed);
-    return computed;
-  };
-
-  const alignedGhostBoxById = new Map<string, RenderedNodeBox>();
-  const ghostNodes: ProjectedGhostNode[] = [];
-  const ghostEdges: ProjectedGhostEdge[] = [];
-
-  for (const [ghostId, meta] of ghostMetaById.entries()) {
-    const vbox = virtualLayoutMap.get(ghostId);
-    if (!vbox) continue;
-    const { dx, dy } = getDeltaForAnchor(meta.anchorNodeId);
-    const alignedBox: RenderedNodeBox = {
-      x: Math.round(vbox.x + dx),
-      y: Math.round(vbox.y + dy),
-      width: vbox.width,
-      height: vbox.height,
-    };
-    alignedGhostBoxById.set(ghostId, alignedBox);
-    ghostNodes.push({
-      ghostId,
-      branchId: meta.branchId,
-      parentId: meta.parentId,
-      text: meta.text,
-      ...(meta.note !== undefined ? { note: meta.note } : {}),
-      x: alignedBox.x,
-      y: alignedBox.y,
-      width: alignedBox.width,
-      height: alignedBox.height,
-      isBranchEntry: meta.isBranchEntry,
-    });
-  }
-
-  for (const [ghostId, meta] of ghostMetaById.entries()) {
-    const targetBox = alignedGhostBoxById.get(ghostId);
-    if (!targetBox) continue;
-    let sourceBox: RenderedNodeBox | undefined = alignedGhostBoxById.get(meta.parentId);
-    if (!sourceBox) {
-      sourceBox = realRenderedNodePositions?.get(meta.parentId);
-    }
-    if (!sourceBox) {
-      const vParent = virtualLayoutMap.get(meta.parentId);
-      if (vParent) {
-        const { dx, dy } = getDeltaForAnchor(meta.anchorNodeId);
-        sourceBox = {
-          x: Math.round(vParent.x + dx),
-          y: Math.round(vParent.y + dy),
-          width: vParent.width,
-          height: vParent.height,
+        const ghostNode: MindMapNode = {
+          id: ghostId,
+          text,
+          ...(note !== undefined ? { note } : {}),
+          children,
         };
+        virtualNodeMap.set(ghostId, ghostNode);
+        parentMap!.set(ghostId, parentVirtualId);
+        ghostMetaById.set(ghostId, {
+          branchId: branch.branchId,
+          parentId: parentVirtualId,
+          anchorNodeId: branch.anchorNodeId,
+          text,
+          note,
+          isBranchEntry: isEntry,
+        });
+        return ghostNode;
+      };
+
+      for (const op of branch.ops) {
+        const anchor = asRecord(op.anchor) ?? {};
+        const payload = asRecord(op.payload) ?? {};
+
+        if (op.kind === 'add_node') {
+          const rawParentId = typeof anchor.parent_id === 'string' ? anchor.parent_id : '';
+          const resolvedParentId = proposedToGhostId.get(rawParentId) ?? rawParentId;
+          const parentNode = resolvedParentId ? virtualNodeMap.get(resolvedParentId) : undefined;
+          if (!parentNode) continue;
+          if (parentNode.collapsed) parentNode.collapsed = false;
+
+          const data = asRecord(payload.data) ?? {};
+          const isEntry = !entryAssigned && resolvedParentId === branch.anchorNodeId;
+          if (isEntry) entryAssigned = true;
+
+          const gNode = buildVirtualSubtree(data, resolvedParentId, isEntry, new WeakSet<object>());
+          const rawIndex =
+            typeof payload.index === 'number' && Number.isFinite(payload.index)
+              ? payload.index
+              : parentNode.children.length;
+          const clampedIndex = Math.max(0, Math.min(rawIndex, parentNode.children.length));
+          parentNode.children.splice(clampedIndex, 0, gNode);
+        } else if (op.kind === 'update_node') {
+          const rawNodeId = typeof anchor.node_id === 'string' ? anchor.node_id : '';
+          const ghostId = proposedToGhostId.get(rawNodeId);
+          if (!ghostId) continue;
+          const gNode = virtualNodeMap.get(ghostId);
+          const meta = ghostMetaById.get(ghostId);
+          const patch = asRecord(payload.patch);
+          if (gNode && meta && patch) {
+            if (typeof patch.text === 'string') {
+              gNode.text = patch.text;
+              meta.text = patch.text;
+            }
+            if (typeof patch.note === 'string') {
+              gNode.note = patch.note;
+              meta.note = patch.note;
+            }
+          }
+        }
+      }
+    };
+
+    if (hasAddBranch) {
+      for (const branch of suggestion.branches) {
+        if (branch.kind === 'add_branch') {
+          injectAddBranch(branch);
+        }
       }
     }
-    if (!sourceBox) continue;
 
-    ghostEdges.push({
-      edgeId: `ge_${ghostId}`,
-      branchId: meta.branchId,
-      sourceId: meta.parentId,
-      targetId: ghostId,
-      pathD: buildCubicBezierEdgePath(sourceBox, targetBox, effectiveDirection),
-      kind: 'add_branch',
-    });
+    const effectiveDirection = engine.directions.includes(layoutDirection)
+      ? layoutDirection
+      : engine.defaultDirection;
+
+    const layoutConfig = {
+      ...DEFAULT_LAYOUT_CONFIG,
+      direction: effectiveDirection,
+      measuredNodeHeights,
+    };
+
+    const layoutResult = engine.calculate(virtualRoot, layoutConfig, effectiveDirection);
+    virtualLayoutMap = new Map<string, RenderedNodeBox>();
+    for (const n of layoutResult.nodes) {
+      virtualLayoutMap.set(n.id, {
+        x: Math.round(n.position.x),
+        y: Math.round(n.position.y),
+        width: n.width ?? DEFAULT_LAYOUT_CONFIG.nodeMinWidth,
+        height: n.height ?? DEFAULT_LAYOUT_CONFIG.nodeHeight,
+      });
+    }
+
+    const deltaByAnchorId = new Map<string, { dx: number; dy: number }>();
+    const getDeltaForAnchor = (anchorId: string): { dx: number; dy: number } => {
+      const cached = deltaByAnchorId.get(anchorId);
+      if (cached) return cached;
+      const computed = resolveAlignmentDelta(
+        anchorId,
+        parentMap!,
+        virtualLayoutMap!,
+        realRenderedNodePositions,
+      );
+      deltaByAnchorId.set(anchorId, computed);
+      return computed;
+    };
+
+    const alignedGhostBoxById = new Map<string, RenderedNodeBox>();
+
+    for (const [ghostId, meta] of ghostMetaById.entries()) {
+      const vbox = virtualLayoutMap.get(ghostId);
+      if (!vbox) continue;
+      const { dx, dy } = getDeltaForAnchor(meta.anchorNodeId);
+      const alignedBox: RenderedNodeBox = {
+        x: Math.round(vbox.x + dx),
+        y: Math.round(vbox.y + dy),
+        width: vbox.width,
+        height: vbox.height,
+      };
+      alignedGhostBoxById.set(ghostId, alignedBox);
+      ghostNodes.push({
+        ghostId,
+        branchId: meta.branchId,
+        parentId: meta.parentId,
+        text: meta.text,
+        ...(meta.note !== undefined ? { note: meta.note } : {}),
+        x: alignedBox.x,
+        y: alignedBox.y,
+        width: alignedBox.width,
+        height: alignedBox.height,
+        isBranchEntry: meta.isBranchEntry,
+      });
+    }
+
+    for (const [ghostId, meta] of ghostMetaById.entries()) {
+      const targetBox = alignedGhostBoxById.get(ghostId);
+      if (!targetBox) continue;
+      let sourceBox: RenderedNodeBox | undefined = alignedGhostBoxById.get(meta.parentId);
+      if (!sourceBox) {
+        sourceBox = realRenderedNodePositions?.get(meta.parentId);
+      }
+      if (!sourceBox) {
+        const vParent = virtualLayoutMap.get(meta.parentId);
+        if (vParent) {
+          const { dx, dy } = getDeltaForAnchor(meta.anchorNodeId);
+          sourceBox = {
+            x: Math.round(vParent.x + dx),
+            y: Math.round(vParent.y + dy),
+            width: vParent.width,
+            height: vParent.height,
+          };
+        }
+      }
+      if (!sourceBox) continue;
+
+      ghostEdges.push({
+        edgeId: `ge_${ghostId}`,
+        branchId: meta.branchId,
+        sourceId: meta.parentId,
+        targetId: ghostId,
+        pathD: buildCubicBezierEdgePath(sourceBox, targetBox, effectiveDirection),
+        kind: 'add_branch',
+      });
+    }
   }
 
+  const fallbackDeltaCache = new Map<string, { dx: number; dy: number }>();
   const resolveRealOrVirtualBox = (nodeId: string): RenderedNodeBox | null => {
     const real = realRenderedNodePositions?.get(nodeId);
     if (real) return real;
+    if (!virtualLayoutMap || !parentMap) return null;
     const v = virtualLayoutMap.get(nodeId);
     if (!v) return null;
-    const { dx, dy } = getDeltaForAnchor(nodeId);
+    let delta = fallbackDeltaCache.get(nodeId);
+    if (!delta) {
+      delta = resolveAlignmentDelta(nodeId, parentMap, virtualLayoutMap, realRenderedNodePositions);
+      fallbackDeltaCache.set(nodeId, delta);
+    }
     return {
-      x: Math.round(v.x + dx),
-      y: Math.round(v.y + dy),
+      x: Math.round(v.x + delta.dx),
+      y: Math.round(v.y + delta.dy),
       width: v.width,
       height: v.height,
     };
@@ -481,7 +520,7 @@ export function computeGhostCanvasProjection(
   for (const branch of suggestion.branches) {
     if (branch.kind === 'add_branch') continue;
 
-    const sourceNode = findNodeById(visibleSourceRoot, branch.anchorNodeId);
+    const sourceNode = sourceNodeById.get(branch.anchorNodeId);
     if (!sourceNode) continue;
     const box = resolveRealOrVirtualBox(branch.anchorNodeId);
     if (!box) continue;
@@ -531,7 +570,7 @@ export function computeGhostCanvasProjection(
       });
     } else if (branch.kind === 'move_branch') {
       const targetParent = branch.targetParentId
-        ? findNodeById(visibleSourceRoot, branch.targetParentId)
+        ? (sourceNodeById.get(branch.targetParentId) ?? null)
         : null;
       annotations.push({
         nodeId: branch.anchorNodeId,
@@ -545,7 +584,7 @@ export function computeGhostCanvasProjection(
         height: box.height,
       });
 
-      if (branch.targetParentId && findNodeById(visibleSourceRoot, branch.targetParentId)) {
+      if (branch.targetParentId && targetParent) {
         const destBox = resolveRealOrVirtualBox(branch.targetParentId);
         if (destBox) {
           ghostEdges.push({

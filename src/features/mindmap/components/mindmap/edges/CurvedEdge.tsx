@@ -1,6 +1,13 @@
 import React from 'react';
 import { BaseEdge, EdgeProps, Position } from '@xyflow/react';
-import { getEdgeEmphasis, emphasizedEdgeStyle, withEmphasisClass } from './edgeEmphasis';
+import {
+  buildTreeEdgeInlineStyle,
+  getEdgeEmphasis,
+  getEdgeSpotlightDimmed,
+  resolveTaperedStrokeWidth,
+  withTreeEdgeStateClasses,
+  type TreeEdgeVisualData,
+} from './edgeEmphasis';
 import './edges.css';
 
 /**
@@ -93,7 +100,6 @@ const CurvedEdgeComponent: React.FC<EdgeProps> = ({
   data,
   markerEnd,
   markerStart,
-  interactionWidth,
   style,
 }) => {
   const edgePath = getMindMapPath({
@@ -105,12 +111,35 @@ const CurvedEdgeComponent: React.FC<EdgeProps> = ({
     targetPosition,
   });
 
+  const edgeData = data as TreeEdgeVisualData | undefined;
   const emphasized = getEdgeEmphasis(data);
-  const sourceLevel = (data as { sourceLevel?: number } | undefined)?.sourceLevel;
-  const taperedStrokeWidth =
+  const dimmedBySpotlight = getEdgeSpotlightDimmed(data);
+  const hasTargetDepth =
+    typeof edgeData?.targetDepth === 'number' && Number.isFinite(edgeData.targetDepth);
+  const hasExplicitTaperedContract = hasTargetDepth || edgeData?.tapered !== undefined;
+  const sourceLevel = edgeData?.sourceLevel;
+  const legacyBaseWidth =
     sourceLevel === 0 ? 1.8 : sourceLevel === 1 ? 1.35 : sourceLevel != null ? 1.05 : 1.5;
-  const taperedOpacity =
-    sourceLevel === 0 ? 0.92 : sourceLevel === 1 ? 0.78 : sourceLevel != null ? 0.65 : 1;
+  const numericStyleWidth =
+    typeof style?.strokeWidth === 'number' && Number.isFinite(style.strokeWidth)
+      ? style.strokeWidth
+      : undefined;
+  const resolvedStrokeWidth = resolveTaperedStrokeWidth({
+    baseWidth: numericStyleWidth ?? (hasExplicitTaperedContract ? 1.5 : legacyBaseWidth),
+    targetDepth: edgeData?.targetDepth,
+    tapered: edgeData?.tapered,
+    emphasized,
+  });
+  const defaultOpacity =
+    edgeData?.tapered === false
+      ? 1
+      : sourceLevel === 0
+        ? 0.92
+        : sourceLevel === 1
+          ? 0.78
+          : sourceLevel != null
+            ? 0.65
+            : 1;
 
   return (
     <BaseEdge
@@ -118,18 +147,16 @@ const CurvedEdgeComponent: React.FC<EdgeProps> = ({
       path={edgePath}
       markerEnd={markerEnd}
       markerStart={markerStart}
-      interactionWidth={interactionWidth}
-      className={withEmphasisClass('tree-edge mm-tree-edge', emphasized)}
-      style={{ 
-        strokeWidth: taperedStrokeWidth,
-        opacity: taperedOpacity,
-        stroke: 'var(--mm-edge)',
-        strokeLinecap: 'round',
-        strokeLinejoin: 'round',
-        fill: 'none',
-        ...style,
-        ...emphasizedEdgeStyle(emphasized),
-      }}
+      interactionWidth={0}
+      className={withTreeEdgeStateClasses('tree-edge mm-tree-edge', emphasized, dimmedBySpotlight)}
+      style={buildTreeEdgeInlineStyle({
+        resolvedStrokeWidth,
+        hasTargetDepth,
+        emphasized,
+        dimmedBySpotlight,
+        style,
+        defaultOpacity,
+      })}
     />
   );
 };

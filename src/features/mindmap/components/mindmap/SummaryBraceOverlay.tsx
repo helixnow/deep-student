@@ -3,6 +3,11 @@
  *
  * 挂载在 `<ViewportPortal>` 内，直接使用导图布局引擎产出的 flow 坐标绘制确定性三次贝塞尔
  * 大括号与可点击编辑标签胶囊，不引入自由连线画布的混乱状态。
+ *
+ * 性能优化：
+ * - React.memo 隔离无关画布渲染；
+ * - 复用 getCachedNodeIndex(root) 做 O(1) 父节点与子节点下标查找；
+ * - 仅针对 summaries 实际覆盖的兄弟子树构建局部 boxMap（O(S) 替代全图 O(N) 遍历）。
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -10,6 +15,7 @@ import { useTranslation } from 'react-i18next';
 import { X } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import type { LayoutDirection, MindMapNode, MindMapSummaryBrace } from '../../types';
+import { getCachedNodeIndex } from '../../store/mindmapStoreHelpers';
 import {
   computeSummaryBraceGeometry,
   type NodeBoxGeometry,
@@ -18,22 +24,54 @@ import {
 import { useImeCompositionGuard } from '../../hooks/useImeCompositionGuard';
 import '../../styles/mn5-excerpt.css';
 
+export interface SummaryBraceNodeLayoutLike {
+  position: { x: number; y: number };
+  width?: number;
+  height?: number;
+  measured?: { width?: number; height?: number };
+}
+
 export interface SummaryBraceOverlayProps {
   summaries: readonly MindMapSummaryBrace[] | undefined;
   root: MindMapNode;
-  layoutNodeById: ReadonlyMap<
-    string,
-    {
-      position: { x: number; y: number };
-      width?: number;
-      height?: number;
-      measured?: { width?: number; height?: number };
-    }
-  >;
+  layoutNodeById: ReadonlyMap<string, SummaryBraceNodeLayoutLike>;
   direction: LayoutDirection;
   readonly?: boolean;
   onUpdateLabel?: (id: string, label: string) => void;
   onRemove?: (id: string) => void;
+}
+
+/**
+ * 为 SummaryBraceOverlay 按需叠加实测尺寸与活跃拖拽偏移；
+ * 无 summaries 时直接原样返回 layoutNodeById，切焦点与框选期间零 Map 克隆。
+ */
+export function buildSummaryLayoutNodeById<T extends SummaryBraceNodeLayoutLike>(
+  hasSummaries: boolean,
+  layoutNodeById: Map<string, T>,
+  measuredMap: ReadonlyMap<string, { width: number; height: number }>,
+  dragPositionOverride: Record<string, { x: number; y: number }>,
+): Map<string, T> {
+  if (!hasSummaries) return layoutNodeById;
+  const overrideKeys = Object.keys(dragPositionOverride);
+  if (overrideKeys.length === 0 && measuredMap.size === 0) return layoutNodeById;
+  const merged = new Map(layoutNodeById);
+  if (measuredMap.size > 0) {
+    measuredMap.forEach((dim, id) => {
+      const base = merged.get(id);
+      if (base && (!base.measured || base.measured.width !== dim.width || base.measured.height !== dim.height)) {
+        merged.set(id, { ...base, measured: dim });
+      }
+    });
+  }
+  for (let i = 0; i < overrideKeys.length; i += 1) {
+    const id = overrideKeys[i]!;
+    const base = merged.get(id);
+    const pos = dragPositionOverride[id];
+    if (base && pos) {
+      merged.set(id, { ...base, position: pos });
+    }
+  }
+  return merged;
 }
 
 const stopEvent = (e: React.SyntheticEvent) => {
@@ -53,21 +91,15 @@ function labelTransformForOrientation(orientation: SummaryBraceOrientation): str
   }
 }
 
-function findParentAndChildIndex(
+function findParentAndChildIndexFast(
   root: MindMapNode,
   targetId: string,
 ): { parent: MindMapNode; index: number } | null {
-  const stack: MindMapNode[] = [root];
-  while (stack.length > 0) {
-    const current = stack.pop()!;
-    const children = current.children ?? [];
-    for (let i = 0; i < children.length; i += 1) {
-      const child = children[i]!;
-      if (child.id === targetId) return { parent: current, index: i };
-      stack.push(child);
-    }
-  }
-  return null;
+  const indexCache = getCachedNodeIndex(root);
+  const parent = indexCache.parentById.get(targetId);
+  const index = indexCache.indexById.get(targetId);
+  if (!parent || index === undefined) return null;
+  return { parent, index };
 }
 
 /**
@@ -98,24 +130,26 @@ function normalizeSummaryCandidate(
           : '';
   let parentId = typeof raw.parentId === 'string' ? raw.parentId.trim() : '';
   let startChildId =
-    (typeof raw.startChildId === 'string' && raw.startChildId.trim())
-    || (typeof raw.startId === 'string' && raw.startId.trim())
-    || (typeof raw.startNodeId === 'string' && raw.startNodeId.trim())
-    || '';
+    (typeof raw.startChildId === 'string' && raw.startChildId.trim()) ||
+    (typeof raw.startId === 'string' && raw.startId.trim()) ||
+    (typeof raw.startNodeId === 'string' && raw.startNodeId.trim()) ||
+    '';
   let endChildId =
-    (typeof raw.endChildId === 'string' && raw.endChildId.trim())
-    || (typeof raw.endId === 'string' && raw.endId.trim())
-    || (typeof raw.endNodeId === 'string' && raw.endNodeId.trim())
-    || '';
+    (typeof raw.endChildId === 'string' && raw.endChildId.trim()) ||
+    (typeof raw.endId === 'string' && raw.endId.trim()) ||
+    (typeof raw.endNodeId === 'string' && raw.endNodeId.trim()) ||
+    '';
 
   if ((!startChildId || !endChildId) && Array.isArray(raw.nodeIds)) {
-    const ids = raw.nodeIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+    const ids = raw.nodeIds.filter(
+      (id): id is string => typeof id === 'string' && id.trim().length > 0,
+    );
     if (ids.length > 0) {
       let sharedParent: MindMapNode | null = null;
       let minIndex = Infinity;
       let maxIndex = -Infinity;
       for (const id of ids) {
-        const hit = findParentAndChildIndex(root, id.trim());
+        const hit = findParentAndChildIndexFast(root, id.trim());
         if (!hit) continue;
         if (!sharedParent) sharedParent = hit.parent;
         else if (sharedParent.id !== hit.parent.id) continue;
@@ -131,7 +165,7 @@ function normalizeSummaryCandidate(
   }
 
   if (!parentId && startChildId) {
-    parentId = findParentAndChildIndex(root, startChildId)?.parent.id ?? '';
+    parentId = findParentAndChildIndexFast(root, startChildId)?.parent.id ?? '';
   }
   if (!parentId || !startChildId || !endChildId) return null;
 
@@ -148,7 +182,42 @@ function normalizeSummaryCandidate(
   };
 }
 
-export const SummaryBraceOverlay: React.FC<SummaryBraceOverlayProps> = ({
+function putNodeBox(
+  boxMap: Map<string, NodeBoxGeometry>,
+  layoutNodeById: ReadonlyMap<string, SummaryBraceNodeLayoutLike>,
+  nodeId: string,
+): void {
+  if (boxMap.has(nodeId)) return;
+  const laid = layoutNodeById.get(nodeId);
+  if (!laid) return;
+  const width = laid.measured?.width ?? laid.width ?? 120;
+  const height = laid.measured?.height ?? laid.height ?? 36;
+  boxMap.set(nodeId, {
+    x: laid.position.x,
+    y: laid.position.y,
+    width: Number.isFinite(width) && width > 0 ? width : 120,
+    height: Number.isFinite(height) && height > 0 ? height : 36,
+  });
+}
+
+function populateVisibleSubtreeBoxes(
+  node: MindMapNode,
+  boxMap: Map<string, NodeBoxGeometry>,
+  layoutNodeById: ReadonlyMap<string, SummaryBraceNodeLayoutLike>,
+): void {
+  const stack: MindMapNode[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    putNodeBox(boxMap, layoutNodeById, current.id);
+    if (!current.collapsed && current.children?.length) {
+      for (let i = current.children.length - 1; i >= 0; i -= 1) {
+        stack.push(current.children[i]!);
+      }
+    }
+  }
+}
+
+const SummaryBraceOverlayComponent: React.FC<SummaryBraceOverlayProps> = ({
   summaries,
   root,
   layoutNodeById,
@@ -164,30 +233,41 @@ export const SummaryBraceOverlay: React.FC<SummaryBraceOverlayProps> = ({
   const editingRef = useRef<string | null>(null);
   const { onCompositionStart, onCompositionEnd, isComposingKeyEvent } = useImeCompositionGuard();
 
-  const boxMap = useMemo(() => {
-    const map = new Map<string, NodeBoxGeometry>();
-    for (const [id, laid] of layoutNodeById.entries()) {
-      const width = laid.measured?.width ?? laid.width ?? 120;
-      const height = laid.measured?.height ?? laid.height ?? 36;
-      map.set(id, {
-        x: laid.position.x,
-        y: laid.position.y,
-        width: Number.isFinite(width) && width > 0 ? width : 120,
-        height: Number.isFinite(height) && height > 0 ? height : 36,
-      });
-    }
-    return map;
-  }, [layoutNodeById]);
-
   const geometries = useMemo(() => {
     if (!summaries?.length) return [];
-    return summaries
-      .map((item, idx) => {
-        const normalized = normalizeSummaryCandidate(item, root, idx);
-        return normalized ? computeSummaryBraceGeometry(normalized, root, boxMap, direction) : null;
-      })
+    const indexCache = getCachedNodeIndex(root);
+    const scopedBoxMap = new Map<string, NodeBoxGeometry>();
+    const normalizedList: MindMapSummaryBrace[] = [];
+
+    for (let idx = 0; idx < summaries.length; idx += 1) {
+      const normalized = normalizeSummaryCandidate(summaries[idx]!, root, idx);
+      if (!normalized) continue;
+      const parent = indexCache.nodeById.get(normalized.parentId);
+      if (!parent || parent.collapsed || !parent.children?.length) continue;
+      const idxA = indexCache.indexById.get(normalized.startChildId);
+      const idxB = indexCache.indexById.get(normalized.endChildId);
+      if (
+        idxA === undefined ||
+        idxB === undefined ||
+        indexCache.parentById.get(normalized.startChildId)?.id !== parent.id ||
+        indexCache.parentById.get(normalized.endChildId)?.id !== parent.id
+      ) {
+        continue;
+      }
+      putNodeBox(scopedBoxMap, layoutNodeById, parent.id);
+      const startIdx = Math.min(idxA, idxB);
+      const endIdx = Math.max(idxA, idxB);
+      for (let c = startIdx; c <= endIdx; c += 1) {
+        const child = parent.children[c];
+        if (child) populateVisibleSubtreeBoxes(child, scopedBoxMap, layoutNodeById);
+      }
+      normalizedList.push(normalized);
+    }
+
+    return normalizedList
+      .map((normalized) => computeSummaryBraceGeometry(normalized, root, scopedBoxMap, direction))
       .filter((item): item is NonNullable<typeof item> => item !== null);
-  }, [boxMap, direction, root, summaries]);
+  }, [direction, layoutNodeById, root, summaries]);
 
   useEffect(() => {
     if (editingId && inputRef.current) {
@@ -348,5 +428,8 @@ export const SummaryBraceOverlay: React.FC<SummaryBraceOverlayProps> = ({
     </div>
   );
 };
+
+export const SummaryBraceOverlay = React.memo(SummaryBraceOverlayComponent);
+SummaryBraceOverlay.displayName = 'SummaryBraceOverlay';
 
 export default SummaryBraceOverlay;

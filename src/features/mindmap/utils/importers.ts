@@ -23,6 +23,43 @@ import {
   sanitizeStagingExcerpts,
 } from './nodeAnchors';
 import { sanitizeDocumentSummaries } from './summaryBraces';
+import {
+  importFromFreemindXml,
+  importFromMermaidMindmap,
+  unwrapMermaidNodeToken,
+} from './sotaIoFormats';
+
+export { importFromFreemindXml, importFromMermaidMindmap, unwrapMermaidNodeToken };
+
+export const MINDMAP_SUPPORTED_IMPORT_EXTENSIONS = [
+  'xmind',
+  'mmap',
+  'opml',
+  'md',
+  'markdown',
+  'mmd',
+  'mermaid',
+  'json',
+  'mm',
+  'txt',
+] as const;
+
+export function getMindMapImportDialogFilters(): Array<{ name: string; extensions: string[] }> {
+  return [
+    {
+      name: i18n.t('mindmap:import.filterName'),
+      extensions: [...MINDMAP_SUPPORTED_IMPORT_EXTENSIONS],
+    },
+    {
+      name: i18n.t('mindmap:import.filterMermaid'),
+      extensions: ['mmd', 'mermaid'],
+    },
+    {
+      name: i18n.t('mindmap:import.filterFreemind'),
+      extensions: ['mm'],
+    },
+  ];
+}
 
 /**
  * 最大导入深度限制，防止恶意数据导致栈溢出
@@ -1277,137 +1314,12 @@ export function importFromMarkdown(markdown: string): MindMapDocument {
 // ============================================================================
 
 /**
- * 提取 .mm 节点的 richcontent 文本。
- * - TYPE="NODE"：富文本正文（替代 TEXT 属性），折叠为单行；
- * - TYPE="NOTE"：备注，保留行结构（逐行 trim 后以 \n 连接）。
- */
-function mmRichContentText(
-  element: Element,
-  type: 'NODE' | 'NOTE',
-): string | undefined {
-  const rich = directChildrenByLocalName(element, 'richcontent').find(
-    (el) => (el.getAttribute('TYPE') || el.getAttribute('type') || '').toUpperCase() === type,
-  );
-  if (!rich) return undefined;
-  const raw = rich.textContent?.replace(/\u00a0/g, ' ');
-  if (!raw) return undefined;
-  if (type === 'NODE') {
-    const collapsed = raw.replace(/\s+/g, ' ').trim();
-    return collapsed || undefined;
-  }
-  const lines = raw
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean);
-  return lines.length > 0 ? lines.join('\n') : undefined;
-}
-
-function mmNodeToNode(
-  element: Element,
-  depth: number,
-  stats: { nodeCount: number },
-  usedIds: Set<string>,
-  idMap: Map<string, string>,
-  arrows: Array<{ end1?: string; end2?: string; label?: string }>,
-  forceRoot = false,
-): MindMapNode {
-  claimImportedNode(stats, depth, '.mm');
-  const attrText = element.getAttribute('TEXT') ?? element.getAttribute('text');
-  const text =
-    attrText?.trim()
-    || mmRichContentText(element, 'NODE')
-    || i18n.t('mindmap:import.unnamedTopic');
-  const note = mmRichContentText(element, 'NOTE');
-
-  const originalId = element.getAttribute('ID') || element.getAttribute('id') || undefined;
-  const assignedId = allocateXmindNodeId(originalId, usedIds, forceRoot);
-  // 源 ID → 实际节点 ID；无源 ID 时登记 assignedId 自映射，供 arrowlink 端点重映射
-  const mapKey = originalId ?? assignedId;
-  if (!idMap.has(mapKey)) idMap.set(mapKey, assignedId);
-
-  // .mm 完成态图标：button_ok → 已完成，button_cancel → 未完成任务
-  const icons = directChildrenByLocalName(element, 'icon')
-    .map((icon) => icon.getAttribute('BUILTIN'))
-    .filter((id): id is string => !!id);
-  const completed = icons.includes('button_ok')
-    ? true
-    : icons.includes('button_cancel')
-      ? false
-      : undefined;
-
-  // <arrowlink DESTINATION="…"/>：.mm 自由连线 → 关联线
-  for (const arrow of directChildrenByLocalName(element, 'arrowlink')) {
-    const destination = arrow.getAttribute('DESTINATION') || arrow.getAttribute('destination');
-    if (destination) {
-      arrows.push({
-        end1: mapKey,
-        end2: destination,
-        label: arrow.getAttribute('MIDDLE_LABEL') ?? undefined,
-      });
-    }
-  }
-
-  return {
-    id: assignedId,
-    text,
-    note,
-    ...(completed !== undefined ? { completed } : {}),
-    children: directChildrenByLocalName(element, 'node').map((child) =>
-      mmNodeToNode(child, depth + 1, stats, usedIds, idMap, arrows)),
-  };
-}
-
-/**
- * 从 `.mm`（XML）导入：标题 + 备注层级、
- * button_ok/button_cancel 图标 → 完成态、arrowlink → 关联线。
- * 不支持（静默丢弃）：云朵（cloud）、节点样式/颜色/字体、内嵌图片、
- * 属性（attribute）、hook 插件数据。
+ * 从 `.mm`（FreeMind / Freeplane XML）导入：
+ * 委托至显式工作栈版 `importFromFreemindXml`，支持 FOLDED 折叠、POSITION 左右朝向、
+ * richcontent 正文与备注、优先级/完成态内置图标、背景与字体安全颜色及 arrowlink 关联线。
  */
 export function importFromMmOutline(xmlContent: string): MindMapDocument {
-  const doc = new DOMParser().parseFromString(xmlContent, 'text/xml');
-  const parserError = doc.querySelector('parsererror');
-  if (parserError) {
-    throw new Error(`Invalid .mm XML: ${parserError.textContent}`);
-  }
-
-  const mapElement = doc.documentElement?.localName?.toLowerCase() === 'map'
-    ? doc.documentElement
-    : null;
-  if (!mapElement) {
-    throw new Error('Invalid .mm: missing map element');
-  }
-
-  const rootElements = directChildrenByLocalName(mapElement, 'node');
-  if (rootElements.length === 0) {
-    throw new Error('Invalid .mm: no node elements found');
-  }
-
-  const stats = createImportStats();
-  const usedIds = new Set<string>();
-  const idMap = new Map<string, string>();
-  const arrows: Array<{ end1?: string; end2?: string; label?: string }> = [];
-
-  let root: MindMapNode;
-  if (rootElements.length === 1) {
-    root = mmNodeToNode(rootElements[0], 0, stats, usedIds, idMap, arrows, true);
-  } else {
-    claimImportedNode(stats, 0, '.mm');
-    usedIds.add('root');
-    root = {
-      id: 'root',
-      text: i18n.t('mindmap:import.importedMap'),
-      children: rootElements.map((element) =>
-        mmNodeToNode(element, 1, stats, usedIds, idMap, arrows)),
-    };
-  }
-
-  const associations = remapXmindRelationships(arrows, idMap);
-  return {
-    version: '1.0',
-    root,
-    meta: { createdAt: new Date().toISOString() },
-    ...(associations.length > 0 ? { associations } : {}),
-  };
+  return importFromFreemindXml(xmlContent);
 }
 
 // ============================================================================
@@ -1532,7 +1444,14 @@ export function importFromJson(jsonContent: string): MindMapDocument {
 // ============================================================================
 
 export type ImportFormat =
-  | 'opml' | 'markdown' | 'json' | 'mm' | 'xmind' | 'mmap'
+  | 'opml'
+  | 'markdown'
+  | 'mermaid'
+  | 'json'
+  | 'mm'
+  | 'freemind'
+  | 'xmind'
+  | 'mmap'
   /** 已确认是 XML 但既非 OPML 也非 .mm（importMindMap 报明确错误，不再误报 Invalid OPML） */
   | 'unknown-xml'
   | 'auto';
@@ -1545,11 +1464,48 @@ function looksLikeZip(bytes: Uint8Array): boolean {
 }
 
 /**
+ * 嗅探文本是否为 Mermaid `mindmap` 语法（兼容可选 ```mermaid 代码围栏、YAML 头及 %%{init:...}%% 指令）。
+ * 要求首条有效指令行匹配 `mindmap` 且至少包含一个后续或内联节点，避免把单行普通单词误判为 Mermaid。
+ */
+export function looksLikeMermaidMindmap(content: string): boolean {
+  let body = content.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+  if (!body) return false;
+  const fenceMatch = /^```(?:mermaid)?\s*\n([\s\S]*?)\n```\s*$/i.exec(body);
+  if (fenceMatch) {
+    body = fenceMatch[1].trim();
+  }
+  if (body.startsWith('---\n')) {
+    const endIdx = body.indexOf('\n---\n', 4);
+    if (endIdx >= 0) {
+      body = body.slice(endIdx + 5).trim();
+    }
+  }
+  const withoutDirectives = body.replace(/%%\{[\s\S]*?\}%%/g, '');
+  const lines = withoutDirectives.split('\n');
+  let headerFound = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith('%%')) continue;
+    if (!headerFound) {
+      if (!/^mindmap(?:\s|$)/i.test(trimmed)) return false;
+      headerFound = true;
+      const inlineRest = trimmed.slice('mindmap'.length).trim();
+      if (inlineRest) return true;
+      continue;
+    }
+    if (trimmed.startsWith('::icon(') || trimmed.startsWith(':::')) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
  * 自动检测格式（基于文本内容）。
  * - zip 魔数被解码为文本时也能识别为 xmind（但二进制内容需走 importFromFile /
  *   importFromXmindZip 的字节路径，本函数只做提示性识别）；
  * - XML 按根元素区分 opml / mm；其他 XML 根元素返回 'unknown-xml'——
- *   不再回退 opml 导致「Invalid OPML: missing body element」这类误导性报错。
+ *   不再回退 opml 导致「Invalid OPML: missing body element」这类误导性报错；
+ * - 含 `mindmap` 头的缩进导图代码识别为 'mermaid'。
  */
 export function detectFormat(content: string): Exclude<ImportFormat, 'auto'> {
   const trimmed = content.trim();
@@ -1574,6 +1530,10 @@ export function detectFormat(content: string): Exclude<ImportFormat, 'auto'> {
     return 'json';
   }
 
+  if (looksLikeMermaidMindmap(trimmed)) {
+    return 'mermaid';
+  }
+
   return 'markdown';
 }
 
@@ -1593,10 +1553,13 @@ export function importMindMap(
       return importFromOpml(content);
     case 'markdown':
       return importFromMarkdown(content);
+    case 'mermaid':
+      return importFromMermaidMindmap(content);
     case 'json':
       return importFromJson(content);
     case 'mm':
-      return importFromMmOutline(content);
+    case 'freemind':
+      return importFromFreemindXml(content);
     case 'xmind':
       throw new Error('.xmind import requires binary data; use importFromFile or importFromXmindZip');
     case 'mmap':
@@ -1640,6 +1603,31 @@ function looksLikeUnsupportedBinary(bytes: Uint8Array): boolean {
   return false;
 }
 
+async function readBlobAsArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return blob.arrayBuffer();
+  }
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () =>
+      resolve(reader.result instanceof ArrayBuffer ? reader.result : new ArrayBuffer(0));
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read binary file'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+async function readBlobAsText(blob: Blob): Promise<string> {
+  if (typeof blob.text === 'function') {
+    return blob.text();
+  }
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read text file'));
+    reader.readAsText(blob);
+  });
+}
+
 export async function importFromFile(file: File): Promise<MindMapDocument> {
   const hasDot = file.name.includes('.');
   const extension = hasDot ? file.name.split('.').pop()?.toLowerCase() : undefined;
@@ -1648,30 +1636,39 @@ export async function importFromFile(file: File): Promise<MindMapDocument> {
     throw new Error(
       i18n.t('mindmap:import.unsupportedFileType', {
         ext: `.${extension}`,
-        defaultValue: `不支持将 .${extension} 文件导入为思维导图（仅支持 .xmind、.mmap、.opml、.md、.json、.mm、.txt；PDF/Office/EPUB 请在资源库导入）`,
+        defaultValue: `不支持将 .${extension} 文件导入为思维导图（仅支持 .xmind、.mmap、.opml、.md、.mmd、.json、.mm、.txt；PDF/Office/EPUB 请在资源库导入）`,
       }),
     );
   }
 
   if (extension === 'xmind') {
-    return importFromXmindZip(await file.arrayBuffer());
+    return importFromXmindZip(await readBlobAsArrayBuffer(file));
   }
 
   if (extension === 'mmap') {
-    return importFromMmapZip(await file.arrayBuffer());
+    return importFromMmapZip(await readBlobAsArrayBuffer(file));
   }
+
+  const isKnownTextExt =
+    extension === 'opml' ||
+    extension === 'json' ||
+    extension === 'md' ||
+    extension === 'markdown' ||
+    extension === 'mmd' ||
+    extension === 'mermaid' ||
+    extension === 'mm' ||
+    extension === 'txt';
 
   const headBlob = typeof file.slice === 'function' ? file.slice(0, 512) : null;
   const probeSlice =
-    headBlob && typeof headBlob.arrayBuffer === 'function'
-      ? new Uint8Array(await headBlob.arrayBuffer())
-      : typeof file.arrayBuffer === 'function' && extension !== 'md' && extension !== 'markdown' && extension !== 'json' && extension !== 'opml' && extension !== 'mm' && extension !== 'txt'
-        ? new Uint8Array((await file.arrayBuffer()).slice(0, 512))
+    headBlob && !isKnownTextExt
+      ? new Uint8Array(await readBlobAsArrayBuffer(headBlob))
+      : !isKnownTextExt
+        ? new Uint8Array((await readBlobAsArrayBuffer(file)).slice(0, 512))
         : null;
-  if (extension !== 'opml' && extension !== 'json' && extension !== 'md'
-    && extension !== 'markdown' && extension !== 'mm' && extension !== 'txt') {
+  if (!isKnownTextExt) {
     if (probeSlice && looksLikeZip(probeSlice)) {
-      const bytes = await file.arrayBuffer();
+      const bytes = await readBlobAsArrayBuffer(file);
       try {
         return await importFromXmindZip(bytes);
       } catch (xmindError) {
@@ -1696,7 +1693,7 @@ export async function importFromFile(file: File): Promise<MindMapDocument> {
     );
   }
 
-  const content = await file.text();
+  const content = await readBlobAsText(file);
   if (content.startsWith('%PDF-') || content.slice(0, 512).includes('\u0000')) {
     throw new Error(
       i18n.t('mindmap:import.binaryFileRejected', {
@@ -1710,9 +1707,11 @@ export async function importFromFile(file: File): Promise<MindMapDocument> {
     format = 'opml';
   } else if (extension === 'json') {
     format = 'json';
+  } else if (extension === 'mmd' || extension === 'mermaid') {
+    format = 'mermaid';
   } else if (extension === 'md' || extension === 'markdown' || extension === 'txt') {
-    // .txt：纯缩进大纲，与 Markdown 共用 markdownListToNodes 解析（支持无项目符号的缩进层级）
-    format = 'markdown';
+    // 若 .md / .txt 内整体为 Mermaid mindmap 块则自动分流，否则走 Markdown / 纯缩进大纲
+    format = looksLikeMermaidMindmap(content) ? 'mermaid' : 'markdown';
   } else if (extension === 'mm') {
     format = 'mm';
   }

@@ -1,16 +1,15 @@
 /**
- * 节点出处胶囊与复合摘录卡片内容区（Mineral 青瓷微染，W08 + C7 §3）：
+ * 节点出处胶囊与复合摘录卡片内容区（Mineral 青瓷微染）：
  * - 单摘录胶囊：`P.218` / `14:22` / `#blk_9f8a` / `Q.q_12`；
  * - 复合卡片槽（`excerpts[]`）：支持多段引文、框选截图、视频关键帧+时间片、题库题目引用归并；
  * - 个人理解批注（`cardNote`）：可折叠内联批注编辑；
  * - 闪卡投影角标（`isFlashcard`）：`CARD` 胶囊指示。
  *
- * 交互隔离（C6 §2.1）：胶囊、摘录槽、批注区均带 `nodrag nopan`，并在 pointerdown / mousedown /
+ * 交互隔离：胶囊、摘录槽、批注区均带 `nodrag nopan`，并在 pointerdown / mousedown /
  * click / dblclick 上 stopPropagation——点击永远不会拖动节点、进入标题编辑、折叠分支或清空多选。
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useTranslation } from 'react-i18next';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cards,
   CaretDown,
@@ -38,7 +37,10 @@ import {
 } from '../../utils/nodeAnchors';
 import { openNodeRef } from '../../utils/openNodeRef';
 import { useImeCompositionGuard } from '../../hooks/useImeCompositionGuard';
+import { useMindMapTranslate } from '../../hooks/useMindMapTheme';
 import '../../styles/mn5-excerpt.css';
+
+const EMPTY_SLOTS: readonly MindMapExcerptSlot[] = [];
 
 // ============================================================================
 // 出处定位
@@ -49,20 +51,20 @@ export function dispatchMindMapSourceFallback(anchor: SemanticAnchor): void {
   if (typeof window === 'undefined') return;
   if (anchor.kind === 'pdf') {
     dispatchTypedEvent('DSTU_FOCUS_PDF', {
-          sourceId: anchor.resourceId,
-          page: anchor.page,
-          rect: anchor.rect,
-          quote: anchor.quote,
+      sourceId: anchor.resourceId,
+      page: anchor.page,
+      rect: anchor.rect,
+      quote: anchor.quote,
     });
     return;
   }
   if (anchor.kind === 'media') {
     dispatchTypedEvent('DSTU_FOCUS_MEDIA', {
-          resourceId: anchor.resourceId,
-          seconds: anchor.startMs / 1000,
-          startMs: anchor.startMs,
-          endMs: anchor.endMs,
-          quote: anchor.quote,
+      resourceId: anchor.resourceId,
+      seconds: anchor.startMs / 1000,
+      startMs: anchor.startMs,
+      endMs: anchor.endMs,
+      quote: anchor.quote,
     });
     return;
   }
@@ -157,7 +159,7 @@ export interface NodeSourcePillsProps {
 // 组件实现
 // ============================================================================
 
-export const NodeSourcePills: React.FC<NodeSourcePillsProps> = ({
+const NodeSourcePillsComponent: React.FC<NodeSourcePillsProps> = ({
   anchors,
   excerptQuote,
   excerpts,
@@ -175,7 +177,7 @@ export const NodeSourcePills: React.FC<NodeSourcePillsProps> = ({
   anchorsService,
   className,
 }) => {
-  const { t } = useTranslation('mindmap');
+  const t = useMindMapTranslate();
   const kernel = useOptionalUiKernel();
   const [quoteExpanded, setQuoteExpanded] = useState(false);
   const [localSlotsExpanded, setLocalSlotsExpanded] = useState(true);
@@ -227,15 +229,18 @@ export const NodeSourcePills: React.FC<NodeSourcePillsProps> = ({
     setEditingCardNote(false);
   }, [cardNoteDraft, onCardNoteChange]);
 
-  const slotList = excerpts ?? [];
-  const hasCompoundSlots =
-    !compact &&
-    (slotList.length >= 2 ||
-      slotList.some(
-        (slot) =>
-          slot.kind === 'qbank' ||
-          (slot.kind === 'media' && (slot.imageDataUrl || slot.endMs !== undefined)),
-      ));
+  const slotList = excerpts ?? EMPTY_SLOTS;
+  const hasCompoundSlots = useMemo(
+    () =>
+      !compact &&
+      (slotList.length >= 2 ||
+        slotList.some(
+          (slot) =>
+            slot.kind === 'qbank' ||
+            (slot.kind === 'media' && (slot.imageDataUrl || slot.endMs !== undefined)),
+        )),
+    [compact, slotList],
+  );
   const slotsExpanded = isExpandedCard ?? localSlotsExpanded;
   const showSingleQuote =
     !compact &&
@@ -244,6 +249,20 @@ export const NodeSourcePills: React.FC<NodeSourcePillsProps> = ({
     excerptQuote.trim().length > 0;
   const hasCardNote = !compact && typeof cardNote === 'string' && cardNote.trim().length > 0;
   const canEditCardNote = !compact && !readonly && Boolean(onCardNoteChange);
+
+  const bottomAnchors = useMemo(() => {
+    if (!hasCompoundSlots || !slotsExpanded) return anchors;
+    const expandedUris = new Set<string>();
+    for (const slot of slotList) {
+      const uri = safeSerializeAnchor(slot.anchor);
+      if (uri) expandedUris.add(uri);
+    }
+    if (expandedUris.size === 0) return anchors;
+    return anchors.filter((anchor) => {
+      const uri = safeSerializeAnchor(anchor);
+      return !uri || !expandedUris.has(uri);
+    });
+  }, [anchors, hasCompoundSlots, slotsExpanded, slotList]);
 
   if (
     anchors.length === 0 &&
@@ -257,20 +276,6 @@ export const NodeSourcePills: React.FC<NodeSourcePillsProps> = ({
   }
 
   const canRemove = !readonly && selected && !!onRemoveAnchor;
-  const expandedSlotAnchorUris =
-    hasCompoundSlots && slotsExpanded
-      ? new Set(
-          slotList
-            .map((slot) => safeSerializeAnchor(slot.anchor))
-            .filter((uri): uri is string => Boolean(uri)),
-        )
-      : null;
-  const bottomAnchors = expandedSlotAnchorUris
-    ? anchors.filter((anchor) => {
-        const uri = safeSerializeAnchor(anchor);
-        return !uri || !expandedSlotAnchorUris.has(uri);
-      })
-    : anchors;
   const showAddCardNotePill =
     canEditCardNote && !hasCompoundSlots && !hasCardNote && !editingCardNote && selected;
 
@@ -303,7 +308,7 @@ export const NodeSourcePills: React.FC<NodeSourcePillsProps> = ({
         </DsButton>
       )}
 
-      {/* 复合卡片多源摘录槽（C7 §3.2） */}
+      {/* 复合卡片多源摘录槽 */}
       {hasCompoundSlots && (
         <div className="mm-mn5-compound-card nodrag nopan" data-testid="mm-compound-card">
           <div className="flex items-center justify-between gap-2">
@@ -317,7 +322,11 @@ export const NodeSourcePills: React.FC<NodeSourcePillsProps> = ({
                 else setLocalSlotsExpanded((prev) => !prev);
               }}
               aria-expanded={slotsExpanded}
-              title={slotsExpanded ? t('mn5.collapseCardSlots') : t('mn5.expandCardSlots')}
+              title={
+                slotsExpanded
+                  ? t('mn5.collapseCardSlots')
+                  : t('mn5.expandCardSlots')
+              }
               data-testid="mm-compound-card-toggle"
             >
               {slotsExpanded ? <CaretDown size={10} /> : <CaretRight size={10} />}
@@ -461,7 +470,7 @@ export const NodeSourcePills: React.FC<NodeSourcePillsProps> = ({
         </div>
       )}
 
-      {/* 出处胶囊条 + 闪卡投影角标（复合槽展开时隐藏已在槽头展示的同源胶囊，收起时完整回显） */}
+      {/* 出处胶囊条 + 闪卡投影角标 */}
       {(bottomAnchors.length > 0 || isFlashcard || showAddCardNotePill) && (
         <div className="mm-mn5-sources" data-compact={compact ? 'true' : 'false'}>
           {isFlashcard && (
@@ -485,6 +494,9 @@ export const NodeSourcePills: React.FC<NodeSourcePillsProps> = ({
             const locator = formatMindMapSourcePill(anchor);
             const quote = 'quote' in anchor && anchor.quote ? `\n${anchor.quote}` : '';
             const title = `${anchor.label ? `${anchor.label} \u00b7 ` : ''}${locator}${quote}`;
+            const removeSourceLabel = canRemove
+              ? t('mn5.removeSourceAnchor')
+              : undefined;
             return (
               <span
                 key={`${safeSerializeAnchor(anchor) ?? anchor.resourceId}:${index}`}
@@ -513,8 +525,8 @@ export const NodeSourcePills: React.FC<NodeSourcePillsProps> = ({
                     variant="ghost"
                     size="icon"
                     className="mm-mn5-source-remove h-auto w-auto min-h-0 min-w-0 p-0 nodrag nopan"
-                    title={t('mn5.removeSourceAnchor')}
-                    aria-label={t('mn5.removeSourceAnchor')}
+                    title={removeSourceLabel}
+                    aria-label={removeSourceLabel}
                     onPointerDown={stopOnly}
                     onMouseDown={stopOnly}
                     onDoubleClick={stopOnly}
@@ -550,5 +562,8 @@ export const NodeSourcePills: React.FC<NodeSourcePillsProps> = ({
     </div>
   );
 };
+
+export const NodeSourcePills = React.memo(NodeSourcePillsComponent);
+NodeSourcePills.displayName = 'NodeSourcePills';
 
 export default NodeSourcePills;

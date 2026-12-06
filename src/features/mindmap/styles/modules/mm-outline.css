@@ -120,7 +120,6 @@
   bottom: 0;
   width: 1px;
   background-color: hsl(var(--border) / 28%);
-  transition: background-color var(--mm-hover-transition, 120ms ease);
   pointer-events: none;
 }
 
@@ -390,6 +389,13 @@
 .outline-node-row.focused .node-actions {
   opacity: 1;
   pointer-events: auto;
+  padding-left: 14px;
+  background: linear-gradient(90deg, transparent 0%, var(--mm-bg-hover) 24%, var(--mm-bg-hover) 100%);
+}
+
+.outline-node-row.selected:hover .node-actions,
+.outline-node-row.selected.focused .node-actions {
+  background: linear-gradient(90deg, transparent 0%, var(--mm-selection-hover) 24%, var(--mm-selection-hover) 100%);
 }
 
 .action-btn {
@@ -424,7 +430,6 @@
   gap: 8px;
   font-size: 14px;
   opacity: 0.95;
-  transform: scale(1.02);
 }
 
 .outline-node-row.search-match {

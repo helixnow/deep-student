@@ -9,7 +9,7 @@ import React, { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useReactFlow, useStore } from '@xyflow/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { cn } from '@/utils/cn';
 import { prefersReducedMotion } from '@/styles/motion-springs';
 import { isMacOS } from '@/utils/platform';
@@ -28,29 +28,30 @@ export const CanvasZoomIndicator: React.FC = () => {
   }, [zoomTo]);
 
   return (
-    <CommonTooltip
-      content={t('canvasV2.zoomResetTooltipDetail', {
-        defaultValue: '当前缩放；点击恢复 100%（{{fitShortcut}} 适应画布）',
-        fitShortcut,
-      })}
-      shortcut={resetShortcut}
-      position="top"
-    >
-      <DsButton
-        variant="ghost"
-        size="sm"
-        className={cn(
-          'mm-canvas-mode-button mm-canvas-zoom-indicator tabular-nums active:scale-95 transition-transform duration-100 motion-reduce:transition-none motion-reduce:transform-none',
-          zoomPercent !== 100 && 'text-[var(--mm-text)] font-medium',
-        )}
-        onClick={resetZoom}
-        aria-label={t('canvasV2.zoomLevel', {
-          defaultValue: '缩放 {{percent}}%，点击恢复 100%',
-          percent: zoomPercent,
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <DsButton
+          variant="ghost"
+          size="sm"
+          className={cn(
+            'mm-canvas-mode-button mm-canvas-zoom-indicator tabular-nums active:scale-95 transition-transform duration-100 motion-reduce:transition-none motion-reduce:transform-none',
+            zoomPercent !== 100 && 'text-[var(--mm-text)] font-medium',
+          )}
+          onClick={resetZoom}
+          aria-label={t('canvasV2.zoomLevel', {
+            defaultValue: '缩放 {{percent}}%，点击恢复 100%',
+            percent: zoomPercent,
+          })}
+        >
+          <span>{zoomPercent}%</span>
+        </DsButton>
+      </TooltipTrigger>
+      <TooltipContent side="top" shortcut={resetShortcut}>
+        {t('canvasV2.zoomResetTooltipDetail', {
+          defaultValue: '当前缩放；点击恢复 100%（{{fitShortcut}} 适应画布）',
+          fitShortcut,
         })}
-      >
-        <span>{zoomPercent}%</span>
-      </DsButton>
-    </CommonTooltip>
+      </TooltipContent>
+    </Tooltip>
   );
 };

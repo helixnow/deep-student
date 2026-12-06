@@ -2,14 +2,22 @@
  * mindmapStore 纯函数辅助：节点深度/数量限制、树索引、删除后清理、挖空区间重映射、默认文档。
  */
 
+import { isDraft } from 'immer';
 import { nanoid } from 'nanoid';
 import i18next from 'i18next';
 import type { MindMapDocument, MindMapNode, MindMapAssociation, BlankRange } from '../types';
 import { findNodeById } from '../utils/node/find';
 import { mergeRanges, validateRanges, remapRangesAfterTextEdit } from '../utils/node/blankRanges';
+import {
+  buildNodeIndex,
+  getCachedNodeIndex,
+  type NodeIndex,
+} from '../utils/node/traverse';
 import { normalizeTreeExcerptFields, treeHasExcerptFields } from '../utils/nodeAnchors';
 import { reconcileSummariesWithTree } from '../utils/summaryBraces';
 import type { MindMapStoreState } from './mindmapStoreTypes';
+
+export { buildNodeIndex, getCachedNodeIndex, type NodeIndex };
 
 /** 将历史保存的主题 ID 规范化为中性命名。 */
 export function normalizeStyleId(styleId: string): string {
@@ -24,6 +32,9 @@ export const MAX_MINDMAP_DEPTH = 100;
 export const MAX_MINDMAP_NODES = 10000;
 
 export function getNodeDepth(root: MindMapNode, targetId: string, depth = 0): number {
+  if (depth === 0 && !isDraft(root)) {
+    return getCachedNodeIndex(root).depthById.get(targetId) ?? -1;
+  }
   if (root.id === targetId) return depth;
   for (const child of root.children) {
     const found = getNodeDepth(child, targetId, depth + 1);
@@ -33,6 +44,10 @@ export function getNodeDepth(root: MindMapNode, targetId: string, depth = 0): nu
 }
 
 export function countNodes(node: MindMapNode): number {
+  if (!isDraft(node)) {
+    const cached = getCachedNodeIndex(node);
+    return cached.totalCount;
+  }
   return 1 + node.children.reduce((sum, child) => sum + countNodes(child), 0);
 }
 
@@ -44,44 +59,92 @@ export function getSubtreeHeight(node: MindMapNode): number {
   return height;
 }
 
-export function buildNodeIndex(root: MindMapNode): {
-  nodeById: Map<string, MindMapNode>;
-  parentById: Map<string, MindMapNode | null>;
-  depthById: Map<string, number>;
-  indexById: Map<string, number>;
-} {
-  const nodeById = new Map<string, MindMapNode>();
-  const parentById = new Map<string, MindMapNode | null>();
-  const depthById = new Map<string, number>();
-  const indexById = new Map<string, number>();
-  const stack: Array<{
-    node: MindMapNode;
-    parent: MindMapNode | null;
-    depth: number;
-    index: number;
-  }> = [
-    { node: root, parent: null, depth: 0, index: 0 },
-  ];
-  while (stack.length > 0) {
-    const current = stack.pop()!;
-    nodeById.set(current.node.id, current.node);
-    parentById.set(current.node.id, current.parent);
-    depthById.set(current.node.id, current.depth);
-    indexById.set(current.node.id, current.index);
-    for (let i = current.node.children.length - 1; i >= 0; i--) {
-      stack.push({
-        node: current.node.children[i],
-        parent: current.node,
-        depth: current.depth + 1,
-        index: i,
-      });
+/**
+ * 基于只读树索引解析目标节点从根出发的子下标路径 `number[]`（根节点为 `[]`）。
+ * 供 Immer `applyMutation` 内按路径 O(depth) 直达 Draft 节点，避免全树实例化 Draft Proxy。
+ */
+export function resolveNodeIndexPath(index: NodeIndex, nodeId: string): number[] | null {
+  if (!index.nodeById.has(nodeId)) return null;
+  const reversed: number[] = [];
+  let currentId: string | null = nodeId;
+  while (currentId !== null) {
+    const parent = index.parentById.get(currentId) ?? null;
+    if (!parent) break;
+    const childIndex = index.indexById.get(currentId);
+    if (childIndex === undefined) return null;
+    reversed.push(childIndex);
+    currentId = parent.id;
+  }
+  reversed.reverse();
+  return reversed;
+}
+
+/** 按预先计算的子下标路径在树/Draft 上 O(depth) 直达目标节点 */
+export function getNodeAtIndexPath(
+  root: MindMapNode,
+  path: readonly number[],
+): MindMapNode | null {
+  let current: MindMapNode | undefined = root;
+  for (let i = 0; i < path.length; i += 1) {
+    if (!current) return null;
+    current = current.children[path[i]];
+  }
+  return current ?? null;
+}
+
+/**
+ * 计算目标节点集合在只读树上的严格祖先集合（用于限定 Immer Draft 遍历仅走必要脊柱，不触碰无关子树）。
+ */
+export function collectSteinerAncestorIds(
+  index: NodeIndex,
+  targetIds: Iterable<string>,
+): Set<string> {
+  const ancestors = new Set<string>();
+  for (const id of targetIds) {
+    let parent = index.parentById.get(id) ?? null;
+    while (parent && !ancestors.has(parent.id)) {
+      ancestors.add(parent.id);
+      parent = index.parentById.get(parent.id) ?? null;
     }
   }
-  return { nodeById, parentById, depthById, indexById };
+  return ancestors;
+}
+
+/**
+ * 在 Immer Draft 上仅沿 `ancestorIds` 脊柱查找 `targetIds`，避免对整棵 Draft 树调用 `buildNodeIndex`。
+ */
+export function resolveDraftNodesById(
+  draftRoot: MindMapNode,
+  targetIds: ReadonlySet<string>,
+  ancestorIds: ReadonlySet<string>,
+): Map<string, MindMapNode> {
+  const result = new Map<string, MindMapNode>();
+  if (targetIds.size === 0) return result;
+
+  const visit = (node: MindMapNode) => {
+    if (targetIds.has(node.id)) {
+      result.set(node.id, node);
+      if (result.size === targetIds.size && !ancestorIds.has(node.id)) return;
+    }
+    if (!ancestorIds.has(node.id)) return;
+    for (let i = 0; i < node.children.length; i += 1) {
+      const child = node.children[i];
+      if (targetIds.has(child.id) || ancestorIds.has(child.id)) {
+        visit(child);
+        if (result.size === targetIds.size) {
+          // 仍需确认当前分支无需继续：若全部目标均已命中即可提前结束
+          return;
+        }
+      }
+    }
+  };
+
+  visit(draftRoot);
+  return result;
 }
 
 export function collectNodeAndDescendantIds(root: MindMapNode, nodeIds: readonly string[]): Set<string> {
-  const nodeById = buildNodeIndex(root).nodeById;
+  const nodeById = getCachedNodeIndex(root).nodeById;
   const result = new Set<string>();
   const stack = nodeIds.flatMap((id) => {
     const node = nodeById.get(id);
@@ -96,9 +159,46 @@ export function collectNodeAndDescendantIds(root: MindMapNode, nodeIds: readonly
   return result;
 }
 
-export function removeNodesById(root: MindMapNode, ids: ReadonlySet<string>): void {
-  root.children = root.children.filter((child) => !ids.has(child.id));
-  for (const child of root.children) removeNodesById(child, ids);
+/**
+ * 从树/Draft 中移除 `ids` 指定的节点，严格保持未受影响分支的 Immer 结构共享：
+ * - 仅在直接子节点命中 `ids` 时才替换该父节点的 `children` 数组；
+ * - 命中全部目标后立即停止递归，避免在 5,000 节点 Draft 上触发全树 Proxy 克隆。
+ */
+export function removeNodesById(root: MindMapNode, ids: ReadonlySet<string>): number {
+  if (ids.size === 0) return 0;
+  const remaining = { count: ids.size };
+  let removedCount = 0;
+
+  const walk = (node: MindMapNode): void => {
+    if (remaining.count <= 0) return;
+    const children = node.children;
+    if (children.length === 0) return;
+
+    let hasDirectHit = false;
+    for (let i = 0; i < children.length; i += 1) {
+      if (ids.has(children[i].id)) {
+        hasDirectHit = true;
+        remaining.count -= 1;
+        removedCount += 1;
+      }
+    }
+
+    if (hasDirectHit) {
+      node.children = children.filter((child) => !ids.has(child.id));
+    }
+
+    if (remaining.count <= 0) return;
+    const nextChildren = node.children;
+    for (let i = 0; i < nextChildren.length; i += 1) {
+      if (remaining.count <= 0) break;
+      if (nextChildren[i].children.length > 0) {
+        walk(nextChildren[i]);
+      }
+    }
+  };
+
+  walk(root);
+  return removedCount;
 }
 
 /** 节点删除时级联清理关联线 */
@@ -143,7 +243,9 @@ export function afterRemoveNodes(
   if (state.editingNoteNodeId && removedIds.has(state.editingNoteNodeId)) {
     state.editingNoteNodeId = null;
   }
-  state.selection = state.selection.filter((id) => !removedIds.has(id));
+  if (state.selection.some((id) => removedIds.has(id))) {
+    state.selection = state.selection.filter((id) => !removedIds.has(id));
+  }
   if (state.selectionAnchorId && removedIds.has(state.selectionAnchorId)) {
     state.selectionAnchorId = null;
   }
@@ -219,4 +321,116 @@ export function createDefaultDocument(title?: string): MindMapDocument {
       updatedAt: new Date().toISOString(),
     },
   };
+}
+
+function areJsonLikeValuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!areJsonLikeValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  let definedCountA = 0;
+  for (const key of Object.keys(objA)) {
+    const valA = objA[key];
+    if (valA === undefined) continue;
+    definedCountA += 1;
+    if (!Object.prototype.hasOwnProperty.call(objB, key) || objB[key] === undefined) {
+      return false;
+    }
+    if (!areJsonLikeValuesEqual(valA, objB[key])) return false;
+  }
+
+  let definedCountB = 0;
+  for (const key of Object.keys(objB)) {
+    if (objB[key] !== undefined) definedCountB += 1;
+  }
+  return definedCountA === definedCountB;
+}
+
+function areMindMapNodePropsEqualExcludingChildren(
+  nodeA: MindMapNode,
+  nodeB: MindMapNode,
+): boolean {
+  if (nodeA.id !== nodeB.id || nodeA.text !== nodeB.text) return false;
+
+  const recA = nodeA as unknown as Record<string, unknown>;
+  const recB = nodeB as unknown as Record<string, unknown>;
+  let definedCountA = 0;
+  for (const key of Object.keys(recA)) {
+    if (key === 'children') continue;
+    const valA = recA[key];
+    if (valA === undefined) continue;
+    definedCountA += 1;
+    if (!Object.prototype.hasOwnProperty.call(recB, key) || recB[key] === undefined) {
+      return false;
+    }
+    if (key === 'id' || key === 'text') continue;
+    if (!areJsonLikeValuesEqual(valA, recB[key])) return false;
+  }
+
+  let definedCountB = 0;
+  for (const key of Object.keys(recB)) {
+    if (key === 'children') continue;
+    if (recB[key] !== undefined) definedCountB += 1;
+  }
+  return definedCountA === definedCountB;
+}
+
+/**
+ * 短路结构化比较两份 `MindMapDocument` 是否语义等价（忽略值为 `undefined` 的可选键，与 JSON 序列化语义一致）。
+ * 使用显式栈迭代比较节点树，首处差异 O(1) 短路返回，彻底消除加载期双倍 `JSON.stringify` 阻塞与大字符串分配。
+ */
+export function areMindMapDocumentsEquivalent(
+  a: MindMapDocument,
+  b: MindMapDocument,
+): boolean {
+  if (a === b) return true;
+  if (a.version !== b.version) return false;
+
+  const recA = a as unknown as Record<string, unknown>;
+  const recB = b as unknown as Record<string, unknown>;
+  let topDefinedA = 0;
+  for (const key of Object.keys(recA)) {
+    if (key === 'root') continue;
+    const valA = recA[key];
+    if (valA === undefined) continue;
+    topDefinedA += 1;
+    if (!Object.prototype.hasOwnProperty.call(recB, key) || recB[key] === undefined) {
+      return false;
+    }
+    if (!areJsonLikeValuesEqual(valA, recB[key])) return false;
+  }
+
+  let topDefinedB = 0;
+  for (const key of Object.keys(recB)) {
+    if (key === 'root') continue;
+    if (recB[key] !== undefined) topDefinedB += 1;
+  }
+  if (topDefinedA !== topDefinedB) return false;
+
+  if (a.root === b.root) return true;
+  const stack: Array<[MindMapNode, MindMapNode]> = [[a.root, b.root]];
+  while (stack.length > 0) {
+    const [nodeA, nodeB] = stack.pop()!;
+    if (nodeA === nodeB) continue;
+    const childrenA = nodeA.children ?? [];
+    const childrenB = nodeB.children ?? [];
+    if (childrenA.length !== childrenB.length) return false;
+    if (!areMindMapNodePropsEqualExcludingChildren(nodeA, nodeB)) return false;
+    for (let i = childrenA.length - 1; i >= 0; i -= 1) {
+      if (childrenA[i] !== childrenB[i]) {
+        stack.push([childrenA[i], childrenB[i]]);
+      }
+    }
+  }
+  return true;
 }

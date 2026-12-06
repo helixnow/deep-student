@@ -21,17 +21,24 @@ vi.mock('@/styles/motion-springs', () => ({
   prefersReducedMotion: () => true,
 }));
 
-vi.mock('@/components/shared/CommonTooltip', () => ({
-  CommonTooltip: ({
-    content,
-    shortcut,
+vi.mock('@/components/ui/shad/Tooltip', () => ({
+  Tooltip: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  TooltipTrigger: ({ children }: { children: React.ReactNode; asChild?: boolean }) => <>{children}</>,
+  TooltipContent: ({
     children,
+    shortcut,
+    side,
   }: {
-    content: React.ReactNode;
-    shortcut?: string;
     children: React.ReactNode;
+    shortcut?: string;
+    side?: string;
   }) => (
-    <div data-testid="zoom-tooltip" data-content={String(content)} data-shortcut={shortcut ?? ''}>
+    <div
+      data-testid="zoom-tooltip"
+      data-content={String(children)}
+      data-shortcut={shortcut ?? ''}
+      data-side={side ?? ''}
+    >
       {children}
     </div>
   ),
@@ -59,6 +66,7 @@ describe('CanvasZoomIndicator', () => {
     render(<CanvasZoomIndicator />);
 
     const tooltip = screen.getByTestId('zoom-tooltip');
+    expect(tooltip.dataset.side).toBe('top');
     expect(tooltip.dataset.shortcut).toBe('⌘1');
     expect(tooltip.dataset.content).toContain('100%');
     expect(tooltip.dataset.content).toContain('⌘0');

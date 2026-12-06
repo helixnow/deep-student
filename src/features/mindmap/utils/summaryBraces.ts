@@ -5,8 +5,10 @@
  * - 画布 flow 坐标系下的子树包络与三次贝塞尔大括号 SVG 路径（computeSummaryBraceGeometry）
  */
 
+import { isDraft } from 'immer';
 import type { LayoutDirection, MindMapDocument, MindMapNode, MindMapSummaryBrace } from '../types';
 import { findNodeById } from './node/find';
+import { getCachedNodeIndex } from './node/traverse';
 
 export interface SiblingSummaryRange {
   parentId: string;
@@ -63,6 +65,41 @@ function buildParentChildMap(root: MindMapNode): Map<string, { parent: MindMapNo
   return map;
 }
 
+function lookupParentAndIndex(
+  root: MindMapNode,
+  fallbackMap: Map<string, { parent: MindMapNode; index: number }> | null,
+  nodeId: string,
+): { parent: MindMapNode; index: number; getFallbackMap: () => Map<string, { parent: MindMapNode; index: number }> } {
+  let mapRef = fallbackMap;
+  const ensureMap = () => {
+    if (!mapRef) mapRef = buildParentChildMap(root);
+    return mapRef;
+  };
+  if (!isDraft(root)) {
+    const cached = getCachedNodeIndex(root);
+    const parent = cached.parentById.get(nodeId) ?? null;
+    const index = cached.indexById.get(nodeId);
+    return {
+      parent: parent as MindMapNode,
+      index: parent && index !== undefined ? index : -1,
+      getFallbackMap: ensureMap,
+    };
+  }
+  const hit = ensureMap().get(nodeId);
+  return {
+    parent: (hit?.parent ?? null) as MindMapNode,
+    index: hit ? hit.index : -1,
+    getFallbackMap: ensureMap,
+  };
+}
+
+function lookupNodeByIdFast(root: MindMapNode, nodeId: string): MindMapNode | null {
+  if (!isDraft(root)) {
+    return getCachedNodeIndex(root).nodeById.get(nodeId) ?? null;
+  }
+  return findNodeById(root, nodeId);
+}
+
 /**
  * 判断选中的节点集合是否构成同一父节点下至少 2 个兄弟节点的连续或跨度区间。
  * 满足时返回 `[minIndex .. maxIndex]` 兄弟区间；否则返回 null。
@@ -75,14 +112,15 @@ export function resolveSiblingRangeForSummary(
   const uniqueIds = Array.from(new Set(selectedNodeIds.filter(Boolean)));
   if (uniqueIds.length < 2) return null;
 
-  const parentMap = buildParentChildMap(root);
+  let draftParentMap: Map<string, { parent: MindMapNode; index: number }> | null = null;
   let sharedParent: MindMapNode | null = null;
   let minIndex = Infinity;
   let maxIndex = -Infinity;
 
   for (const nodeId of uniqueIds) {
-    const entry = parentMap.get(nodeId);
-    if (!entry) return null; // root 或不存在的节点
+    const entry = lookupParentAndIndex(root, draftParentMap, nodeId);
+    if (isDraft(root)) draftParentMap = entry.getFallbackMap();
+    if (!entry.parent || entry.index < 0) return null; // root 或不存在的节点
     if (!sharedParent) {
       sharedParent = entry.parent;
     } else if (sharedParent.id !== entry.parent.id) {
@@ -134,6 +172,7 @@ export function sanitizeDocumentSummaries(
     }
   }
 
+  let draftParentMap: Map<string, { parent: MindMapNode; index: number }> | null = null;
   for (let idx = 0; idx < raw.length; idx += 1) {
     const item = raw[idx];
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
@@ -161,13 +200,13 @@ export function sanitizeDocumentSummaries(
       ? candidate.nodeIds.filter((value): value is string => typeof value === 'string' && value.trim().length > 0).map((value) => value.trim())
       : [];
     if ((!parentId || !rawStart || !rawEnd) && rawNodeIds.length > 0) {
-      const parentMap = buildParentChildMap(root);
       let inferredParent: MindMapNode | null = null;
       let minIdx = Infinity;
       let maxIdx = -1;
       for (const nid of rawNodeIds) {
-        const hit = parentMap.get(nid);
-        if (!hit) {
+        const hit = lookupParentAndIndex(root, draftParentMap, nid);
+        if (isDraft(root)) draftParentMap = hit.getFallbackMap();
+        if (!hit.parent || hit.index < 0) {
           inferredParent = null;
           break;
         }
@@ -187,17 +226,18 @@ export function sanitizeDocumentSummaries(
       }
     }
     if (!parentId && rawStart && rawEnd) {
-      const parentMap = buildParentChildMap(root);
-      const hitA = parentMap.get(rawStart);
-      const hitB = parentMap.get(rawEnd);
-      if (hitA && hitB && hitA.parent.id === hitB.parent.id) {
+      const hitA = lookupParentAndIndex(root, draftParentMap, rawStart);
+      if (isDraft(root)) draftParentMap = hitA.getFallbackMap();
+      const hitB = lookupParentAndIndex(root, draftParentMap, rawEnd);
+      if (isDraft(root)) draftParentMap = hitB.getFallbackMap();
+      if (hitA.parent && hitB.parent && hitA.parent.id === hitB.parent.id) {
         parentId = hitA.parent.id;
       }
     }
     if (!parentId || !rawStart || !rawEnd) continue;
     if (rawId && seenIds.has(rawId)) continue;
 
-    const parent = findNodeById(root, parentId);
+    const parent = lookupNodeByIdFast(root, parentId);
     if (!parent || !Array.isArray(parent.children) || parent.children.length < 1) continue;
 
     const idxA = parent.children.findIndex((c) => c.id === rawStart);
@@ -338,7 +378,7 @@ export function computeSummaryBraceGeometry(
   layoutById: ReadonlyMap<string, NodeBoxGeometry>,
   direction: LayoutDirection,
 ): SummaryBraceGeometry | null {
-  const parent = findNodeById(root, summary.parentId);
+  const parent = lookupNodeByIdFast(root, summary.parentId);
   if (!parent || parent.collapsed || !parent.children?.length) return null;
 
   const idxA = parent.children.findIndex((c) => c.id === summary.startChildId);

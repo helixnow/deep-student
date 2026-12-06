@@ -67,7 +67,12 @@
     "masteryOverlay": "Mastery",
     "masteryOverlayHint": "Show FSRS & recall mastery heatmap",
     "nodeFormat": "Node format",
-    "quoteToChat": "Quote to AI Chat"
+    "quoteToChat": "Quote to AI Chat",
+    "spotlightMode": "Spotlight",
+    "spotlightModeHint": "Highlight the active branch and dim surrounding branches",
+    "autoFoldBanner": "Auto-folded deep branches across {{count}} nodes to keep interaction smooth",
+    "autoFoldExpandAll": "Expand all",
+    "autoFoldDismiss": "Dismiss"
   },
   "preferences": {
     "classicKeymap": "Classic outline keymap",
@@ -108,7 +113,15 @@
     "pdfPrintHint": "The system print dialog will open; choose \"Save as PDF\"",
     "pdfPrintDegradeHint": "The system print dialog will open; choose \"Save as PDF\". If no dialog appears, PDF export may not be supported on this system — use PNG/SVG instead",
     "exportText": "Export Plain Text",
-    "dialogExportText": "Export Plain Text"
+    "dialogExportText": "Export Plain Text",
+    "exportMermaid": "Export Mermaid",
+    "dialogExportMermaid": "Export Mermaid Diagram",
+    "filterMermaid": "Mermaid File",
+    "exportFreemind": "Export FreeMind (.mm)",
+    "dialogExportFreemind": "Export FreeMind (.mm)",
+    "filterFreemind": "FreeMind Map",
+    "exportPureSvg": "Export Pure Vector SVG",
+    "dialogPureSvg": "Export Pure Vector SVG"
   },
   "import": {
     "title": "Import",
@@ -133,7 +146,9 @@
     "imagePlaceholderNote_other": "[Image placeholder] The original topic contained {{count}} images that could not be embedded (missing resource or above the inline size limit)",
     "importing": "Importing mind map…",
     "saveAndImport": "Save & Import",
-    "reportTitle": "Import completed (with compatibility notes)"
+    "reportTitle": "Import completed (with compatibility notes)",
+    "filterMermaid": "Mermaid Diagram",
+    "filterFreemind": "FreeMind Map"
   },
   "presentation": {
     "enter": "Presentation mode",
@@ -216,7 +231,10 @@
     "italic": "Italic",
     "underline": "Underline",
     "indent": "Indent",
-    "outdent": "Outdent"
+    "outdent": "Outdent",
+    "collapseLevel1To5": "Collapse to level 1-5",
+    "spotlightMode": "Toggle spotlight focus mode",
+    "moveSibling": "Move node up / down among siblings"
   },
   "versions": {
     "title": "Version History",
@@ -262,6 +280,7 @@
     "mindmap": "Mind Map",
     "logic": "Logic Diagram",
     "orgchart": "Org Chart",
+    "fishbone": "Fishbone",
     "selectorLabel": "Structure Selector",
     "current": "Current:"
   },
@@ -276,7 +295,11 @@
     "orgchartUp": "Org Chart (Up)",
     "orgchartRight": "Org Chart (Right)",
     "orgchartLeft": "Org Chart (Left)",
-    "timelineRight": "Timeline (Right)"
+    "timelineRight": "Timeline (Right)",
+    "fishboneRight": "Fishbone (Right)",
+    "fishboneLeft": "Fishbone (Left)",
+    "fishboneRightDesc": "Cause-and-effect fishbone diagram extending right",
+    "fishboneLeftDesc": "Cause-and-effect fishbone diagram extending left"
   },
   "themes": {
     "default": "Mineral Zen",
@@ -307,7 +330,9 @@
     "orgchartHorizontal": "Horizontal Org Chart",
     "orgchartHorizontalDesc": "Left-right hierarchical chart",
     "timeline": "Timeline",
-    "timelineDesc": "Timeline layout with first-level topics along a horizontal axis"
+    "timelineDesc": "Timeline layout with first-level topics along a horizontal axis",
+    "fishbone": "Fishbone",
+    "fishboneDesc": "Cause-and-effect fishbone diagram with angled ribs along a spine"
   },
   "store": {
     "draftRecovered": "Restored unsaved local draft",
@@ -346,7 +371,18 @@
     "invalidHref": "Please enter a valid http, https, or mailto URL",
     "showCheckbox": "Checkbox",
     "checkboxOn": "On",
-    "checkboxOff": "Off"
+    "checkboxOff": "Off",
+    "spacingTier": "Spacing density",
+    "spacingCompact": "Compact",
+    "spacingDefault": "Default",
+    "spacingSpacious": "Spacious",
+    "taperedEdges": "Tapered branch lines",
+    "branchStructure": "Subtree structure",
+    "branchStructureInherit": "Inherit from map",
+    "preferredSide": "Branch side",
+    "sideAuto": "Auto balance",
+    "sideLeft": "Pin left",
+    "sideRight": "Pin right"
   },
   "outline": {
     "dragToMove": "Drag to move",
@@ -446,7 +482,13 @@
     "aiCloze": "AI Generate Cloze Blanks",
     "aiClozePrompt": "Please suggest smart cloze-deletion blanks for studying this concept:",
     "aiAsk": "Ask AI About Concept",
-    "aiAskPrompt": "Please explain this concept in depth:"
+    "aiAskPrompt": "Please explain this concept in depth:",
+    "branchStructure": "Subtree Structure",
+    "structureInherit": "Inherit Map Default",
+    "pinSide": "Balanced Side",
+    "pinSideAuto": "Auto Balance",
+    "pinSideLeft": "Pin to Left",
+    "pinSideRight": "Pin to Right"
   },
   "association": {
     "add": "Add association",
@@ -458,7 +500,12 @@
     "closeActions": "Close",
     "labelPlaceholder": "Label",
     "doubleClickHint": "Double-click to edit",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "resetCurve": "Reset curve",
+    "controlPointHint": "Drag control handles to adjust curvature; double-click handle to reset",
+    "arrowEnd": "End arrow",
+    "arrowBoth": "Both arrows",
+    "arrowNone": "No arrows"
   },
   "refs": {
     "pickerTitle": "Link Resource",

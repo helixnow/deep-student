@@ -1,6 +1,13 @@
 import React from 'react';
 import { BaseEdge, EdgeProps, Position } from '@xyflow/react';
-import { getEdgeEmphasis, emphasizedEdgeStyle, withEmphasisClass } from './edgeEmphasis';
+import {
+  buildTreeEdgeInlineStyle,
+  getEdgeEmphasis,
+  getEdgeSpotlightDimmed,
+  resolveTaperedStrokeWidth,
+  withTreeEdgeStateClasses,
+  type TreeEdgeVisualData,
+} from './edgeEmphasis';
 import './edges.css';
 
 // 计算直角折线路径（支持水平和垂直主轴方向）
@@ -57,7 +64,7 @@ function getOrthogonalPath(
           L ${targetX} ${targetY}`;
 }
 
-export const OrthogonalEdge: React.FC<EdgeProps> = ({
+const OrthogonalEdgeComponent: React.FC<EdgeProps> = ({
   sourceX,
   sourceY,
   targetX,
@@ -67,14 +74,27 @@ export const OrthogonalEdge: React.FC<EdgeProps> = ({
   data,
   markerEnd,
   markerStart,
-  interactionWidth,
   style,
 }) => {
-  // 源 Handle 在上/下边 ⇒ 垂直布局，折线主轴应为竖向
+  // 源 Handle 在上/下边 -> 垂直布局，折线主轴应为竖向
   const verticalFirst = sourcePosition === Position.Top || sourcePosition === Position.Bottom;
   const edgePath = getOrthogonalPath(sourceX, sourceY, targetX, targetY, 8, verticalFirst);
 
+  const edgeData = data as TreeEdgeVisualData | undefined;
   const emphasized = getEdgeEmphasis(data);
+  const dimmedBySpotlight = getEdgeSpotlightDimmed(data);
+  const hasTargetDepth =
+    typeof edgeData?.targetDepth === 'number' && Number.isFinite(edgeData.targetDepth);
+  const numericStyleWidth =
+    typeof style?.strokeWidth === 'number' && Number.isFinite(style.strokeWidth)
+      ? style.strokeWidth
+      : undefined;
+  const resolvedStrokeWidth = resolveTaperedStrokeWidth({
+    baseWidth: numericStyleWidth ?? 1.5,
+    targetDepth: edgeData?.targetDepth,
+    tapered: edgeData?.tapered,
+    emphasized,
+  });
 
   return (
     <BaseEdge
@@ -82,17 +102,22 @@ export const OrthogonalEdge: React.FC<EdgeProps> = ({
       path={edgePath}
       markerEnd={markerEnd}
       markerStart={markerStart}
-      interactionWidth={interactionWidth}
-      className={withEmphasisClass('orthogonal-edge mm-tree-edge', emphasized)}
-      style={{
-        strokeWidth: 1.5,
-        stroke: 'var(--mm-edge)',
-        strokeLinecap: 'round',
-        strokeLinejoin: 'round',
-        fill: 'none',
-        ...style,
-        ...emphasizedEdgeStyle(emphasized),
-      }}
+      interactionWidth={0}
+      className={withTreeEdgeStateClasses(
+        'orthogonal-edge mm-tree-edge',
+        emphasized,
+        dimmedBySpotlight,
+      )}
+      style={buildTreeEdgeInlineStyle({
+        resolvedStrokeWidth,
+        hasTargetDepth,
+        emphasized,
+        dimmedBySpotlight,
+        style,
+      })}
     />
   );
 };
+
+export const OrthogonalEdge = React.memo(OrthogonalEdgeComponent);
+OrthogonalEdge.displayName = 'OrthogonalEdge';

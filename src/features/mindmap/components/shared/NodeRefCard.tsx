@@ -6,13 +6,12 @@
  */
 
 import React, { useCallback } from 'react';
-import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
 import { X } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { getResourceIcon, type ResourceIconType } from '@/features/learning-hub/icons';
+import { useMindMapTranslate } from '../../hooks/useMindMapTheme';
 import type { MindMapNodeRef } from '../../types';
-
 
 // ============================================================================
 // 组件
@@ -26,14 +25,14 @@ export interface NodeRefCardProps {
   className?: string;
 }
 
-export const NodeRefCard: React.FC<NodeRefCardProps> = ({
+const NodeRefCardComponent: React.FC<NodeRefCardProps> = ({
   ref_,
   onRemove,
   onClick,
   readonly = false,
   className,
 }) => {
-  const { t } = useTranslation('mindmap');
+  const t = useMindMapTranslate();
   const IconComp = getResourceIcon(ref_.type as ResourceIconType);
 
   const handleClick = useCallback(
@@ -41,7 +40,7 @@ export const NodeRefCard: React.FC<NodeRefCardProps> = ({
       e.stopPropagation();
       onClick?.(ref_.sourceId);
     },
-    [onClick, ref_.sourceId]
+    [onClick, ref_.sourceId],
   );
 
   const handleRemove = useCallback(
@@ -50,7 +49,7 @@ export const NodeRefCard: React.FC<NodeRefCardProps> = ({
       e.preventDefault();
       onRemove?.(ref_.sourceId);
     },
-    [onRemove, ref_.sourceId]
+    [onRemove, ref_.sourceId],
   );
 
   return (
@@ -63,7 +62,7 @@ export const NodeRefCard: React.FC<NodeRefCardProps> = ({
         'bg-[var(--mm-bg-elevated)] hover:bg-[var(--mm-bg-hover)]',
         'border border-border/30 hover:border-border/60',
         'cursor-pointer transition-colors duration-150 motion-reduce:transition-none',
-        className
+        className,
       )}
       onClick={handleClick}
       title={`${ref_.name} (${ref_.sourceId})`}
@@ -71,13 +70,23 @@ export const NodeRefCard: React.FC<NodeRefCardProps> = ({
       <IconComp size={14} className="shrink-0 text-[var(--mm-text-secondary)]" />
       <span className="whitespace-nowrap max-w-[200px] truncate">{ref_.name}</span>
       {!readonly && onRemove && (
-        <DsButton variant="ghost" size="icon" iconOnly onClick={handleRemove} className="!ml-0.5 !-mr-0.5 !p-0.5 !h-auto !w-auto !min-w-0 !rounded-sm opacity-0 group-hover/ref:opacity-60 hover:!opacity-100 hover:bg-destructive/10 [@media(pointer:coarse)]:opacity-60 [@media(pointer:coarse)]:!p-1 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11" aria-label={t('refs.remove', { name: ref_.name })}>
+        <DsButton
+          variant="ghost"
+          size="icon"
+          iconOnly
+          onClick={handleRemove}
+          className="!ml-0.5 !-mr-0.5 !p-0.5 !h-auto !w-auto !min-w-0 !rounded-sm opacity-0 group-hover/ref:opacity-60 hover:!opacity-100 hover:bg-destructive/10 [@media(pointer:coarse)]:opacity-60 [@media(pointer:coarse)]:!p-1 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11"
+          aria-label={t('refs.remove', { name: ref_.name })}
+        >
           <X className="w-2.5 h-2.5" />
         </DsButton>
       )}
     </div>
   );
 };
+
+export const NodeRefCard = React.memo(NodeRefCardComponent);
+NodeRefCard.displayName = 'NodeRefCard';
 
 // ============================================================================
 // 引用列表组件
@@ -91,7 +100,7 @@ export interface NodeRefListProps {
   className?: string;
 }
 
-export const NodeRefList: React.FC<NodeRefListProps> = ({
+const NodeRefListComponent: React.FC<NodeRefListProps> = ({
   refs,
   onRemove,
   onClick,
@@ -114,3 +123,6 @@ export const NodeRefList: React.FC<NodeRefListProps> = ({
     </div>
   );
 };
+
+export const NodeRefList = React.memo(NodeRefListComponent);
+NodeRefList.displayName = 'NodeRefList';

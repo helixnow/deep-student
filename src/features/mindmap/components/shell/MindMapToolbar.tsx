@@ -30,6 +30,7 @@ import {
   FilePdf,
   Tray,
   Faders,
+  Flashlight,
   FolderOpen,
   TextAa,
 } from '@phosphor-icons/react';
@@ -50,10 +51,11 @@ import {
   AppMenuSubTrigger,
   AppMenuSubContent,
 } from '@/components/ui/app-menu/AppMenu';
+import { useShallow } from 'zustand/react/shallow';
 import { useMindMapStore } from '../../store';
+import { getCachedNodeIndex } from '../../store/mindmapStoreHelpers';
 import { StructureSelector } from '../mindmap/StructureSelector';
 import { StyleSettings } from '../toolbar/StylePanel';
-import { getAliveSheetTabs, resolveActiveSheet } from '../../utils/sheetTabs';
 import {
   setMindMapPreferences,
   useMindMapPreferences,
@@ -82,21 +84,66 @@ export interface MindMapToolbarProps {
   onToggleMobileFormat?: () => void;
 }
 
-/** 仅当文档含 ≥2 个 sheet 元数据时才挂载，常态单画布文档零订阅开销 */
+/** 仅当文档含 >=2 个 sheet 元数据时才挂载，常态单画布文档零订阅开销；打开态仅窄化订阅 sheets 与一级节点 {id, text} 摘要 */
 const ToolbarSheetSwitcherInner: React.FC<{
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }> = React.memo(({ open, onOpenChange }) => {
   const { t } = useTranslation(['mindmap']);
-  const doc = useMindMapStore((state) => state.document);
-  const viewRootId = useMindMapStore((state) => state.viewRootId);
-  const setViewRootId = useMindMapStore((state) => state.setViewRootId);
+  const { sheets, firstLevelSummaryKey, activeFirstLevelRootId, setViewRootId } = useMindMapStore(
+    useShallow((state) => {
+      const root = state.document.root;
+      const rawSheets = state.document.meta.sheets;
+      const firstLevelSummaryKey = root.children
+        .map((c) => `${c.id}\u0001${c.text}`)
+        .join('\u0000');
 
-  const sheetTabs = useMemo(() => getAliveSheetTabs(doc), [doc]);
-  const activeSheet = useMemo(
-    () => resolveActiveSheet(doc, sheetTabs, viewRootId),
-    [doc, sheetTabs, viewRootId],
+      let activeFirstLevelRootId: string | null = null;
+      const viewRootId = state.viewRootId;
+      if (viewRootId && viewRootId !== root.id) {
+        if (root.children.some((c) => c.id === viewRootId)) {
+          activeFirstLevelRootId = viewRootId;
+        } else {
+          const { parentById } = getCachedNodeIndex(root);
+          let curId: string | null = viewRootId;
+          while (curId) {
+            const parent = parentById.get(curId) ?? null;
+            if (!parent) break;
+            if (parent.id === root.id) {
+              activeFirstLevelRootId = curId;
+              break;
+            }
+            curId = parent.id;
+          }
+        }
+      }
+
+      return {
+        sheets: rawSheets,
+        firstLevelSummaryKey,
+        activeFirstLevelRootId,
+        setViewRootId: state.setViewRootId,
+      };
+    }),
   );
+
+  const sheetTabs = useMemo(() => {
+    if (!sheets || sheets.length < 2) return null;
+    const childIds = new Set<string>();
+    if (firstLevelSummaryKey) {
+      for (const item of firstLevelSummaryKey.split('\u0000')) {
+        const sep = item.indexOf('\u0001');
+        childIds.add(sep >= 0 ? item.slice(0, sep) : item);
+      }
+    }
+    const alive = sheets.filter((sheet) => childIds.has(sheet.rootNodeId));
+    return alive.length >= 2 ? alive : null;
+  }, [sheets, firstLevelSummaryKey]);
+
+  const activeSheet = useMemo(() => {
+    if (!sheetTabs || !activeFirstLevelRootId) return null;
+    return sheetTabs.find((sheet) => sheet.rootNodeId === activeFirstLevelRootId) ?? null;
+  }, [sheetTabs, activeFirstLevelRootId]);
 
   const handleSelectSheet = useCallback(
     (rootNodeId: string | null) => {
@@ -349,6 +396,44 @@ const ToolbarLearningGroup: React.FC = React.memo(() => {
   );
 });
 ToolbarLearningGroup.displayName = 'ToolbarLearningGroup';
+
+/** 聚光灯专注模式切换按钮：独立窄化订阅 spotlightMode，避免牵连整条工具栏重渲染 */
+const ToolbarSpotlightToggle: React.FC = React.memo(() => {
+  const { t } = useTranslation(['mindmap']);
+  const spotlightMode = useMindMapStore((state) => state.spotlightMode);
+  const setSpotlightMode = useMindMapStore((state) => state.setSpotlightMode);
+  const reciteMode = useMindMapStore((state) => state.reciteMode);
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className="inline-flex shrink-0">
+          <DsButton
+            variant="ghost"
+            className={cn(
+              'mm-toolbar-button shrink-0 hidden md:flex motion-reduce:transition-none',
+              spotlightMode && 'is-active bg-[var(--mm-primary-soft)] text-[var(--mm-primary)]',
+            )}
+            onClick={() => setSpotlightMode(!spotlightMode)}
+            disabled={reciteMode}
+            aria-label={t('mindmap:toolbar.spotlightMode')}
+            aria-pressed={spotlightMode}
+            data-testid="mm-spotlight-toggle"
+          >
+            <Flashlight size={16} />
+          </DsButton>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" shortcut="⇧F">
+        <div className="flex flex-col gap-0.5">
+          <span className="font-medium">{t('mindmap:toolbar.spotlightMode')}</span>
+          <span className="text-2xs opacity-80">{t('mindmap:toolbar.spotlightModeHint')}</span>
+        </div>
+      </TooltipContent>
+    </Tooltip>
+  );
+});
+ToolbarSpotlightToggle.displayName = 'ToolbarSpotlightToggle';
 
 /** 更多菜单中的「显示与学习」二级子菜单：隔离 autoExcerpt / reciteMode / hideCompleted 订阅 */
 const MoreMenuDisplaySubmenu: React.FC<{
@@ -655,6 +740,8 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                   </Tooltip>
                 }
               />
+
+              <ToolbarSpotlightToggle />
             </>
           )}
 
@@ -820,10 +907,24 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                     {t('mindmap:export.exportMarkdown')}
                   </AppMenuItem>
                   <AppMenuItem
+                    icon={<FileCode size={16} />}
+                    onClick={() => onExport('mermaid')}
+                    data-testid="mm-export-mermaid"
+                  >
+                    {t('mindmap:export.exportMermaid')}
+                  </AppMenuItem>
+                  <AppMenuItem
                     icon={<TreeStructure size={16} />}
                     onClick={() => onExport('opml')}
                   >
                     {t('mindmap:export.exportOpml')}
+                  </AppMenuItem>
+                  <AppMenuItem
+                    icon={<GitBranch size={16} />}
+                    onClick={() => onExport('freemind')}
+                    data-testid="mm-export-freemind"
+                  >
+                    {t('mindmap:export.exportFreemind')}
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<FileCode size={16} />}
@@ -855,6 +956,13 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                     onClick={() => onExport('svg')}
                   >
                     {t('mindmap:export.svgVector')}
+                  </AppMenuItem>
+                  <AppMenuItem
+                    icon={<FileSvg size={16} />}
+                    onClick={() => onExport('pure-svg')}
+                    data-testid="mm-export-pure-svg"
+                  >
+                    {t('mindmap:export.exportPureSvg')}
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<FilePdf size={16} />}

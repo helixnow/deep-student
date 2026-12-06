@@ -1,6 +1,7 @@
 /**
  * 聚焦模式（zoom in）面包屑导航 - Clean Style。
- * 路径变化时逐段淡入/滑动过渡（reduced-motion 退化为瞬时）。
+ * 路径变化时逐段淡入/滑动过渡（reduced-motion 退化为瞬时）；
+ * 按节点 id + 标题做相等性比对，专注分支内编辑子节点时不重渲染面包屑。
  */
 
 import React from 'react';
@@ -13,10 +14,12 @@ import { cn } from '@/lib/utils';
 import { tweenFast, transitionInstant } from '@/styles/motion-springs';
 import type { MindMapNode } from '../../types';
 
-export const OutlineBreadcrumb: React.FC<{
+export interface OutlineBreadcrumbProps {
   path: MindMapNode[];
   onNavigate: (nodeId: string | null) => void;
-}> = ({ path, onNavigate }) => {
+}
+
+const OutlineBreadcrumbImpl: React.FC<OutlineBreadcrumbProps> = ({ path, onNavigate }) => {
   const { t } = useTranslation('mindmap');
   const prefersReducedMotion = useReducedMotion();
   if (path.length <= 1) return null;
@@ -41,36 +44,59 @@ export const OutlineBreadcrumb: React.FC<{
         </DsButton>
       </CommonTooltip>
       <AnimatePresence initial={false}>
-        {path.map((node, index) => (
-          <motion.span
-            key={node.id}
-            className="flex items-center gap-0.5 min-w-0"
-            initial={prefersReducedMotion ? false : { opacity: 0, x: -6 }}
-            animate={{ opacity: 1, x: 0 }}
-            exit={prefersReducedMotion ? undefined : { opacity: 0, x: 6 }}
-            transition={transition}
-          >
-            <CaretRight
-              size={11}
-              weight="bold"
-              className="text-[var(--mm-text-muted)] flex-shrink-0 opacity-70"
-              aria-hidden="true"
-            />
-            <DsButton variant="ghost"
-              onClick={() => onNavigate(node.id)}
-              className={cn(
-                "px-1 py-0.5 rounded hover:bg-[var(--mm-bg-hover)] transition-colors truncate max-w-[120px] [@media(pointer:coarse)]:!min-h-11",
-                index === path.length - 1
-                  ? "text-[var(--mm-text)] font-medium"
-                  : ""
-              )}
-              title={node.text || t('outline.untitled')}
+        {path.map((node, index) => {
+          const isCurrent = index === path.length - 1;
+          return (
+            <motion.span
+              key={node.id}
+              className="flex items-center gap-0.5 min-w-0"
+              initial={prefersReducedMotion ? false : { opacity: 0, x: -6 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={prefersReducedMotion ? undefined : { opacity: 0, x: 6 }}
+              transition={transition}
             >
-              {node.text || t('outline.untitled')}
-            </DsButton>
-          </motion.span>
-        ))}
+              <CaretRight
+                size={11}
+                weight="bold"
+                className="text-[var(--mm-text-muted)] flex-shrink-0 opacity-70"
+                aria-hidden="true"
+              />
+              <DsButton variant="ghost"
+                onClick={() => {
+                  if (!isCurrent) onNavigate(node.id);
+                }}
+                aria-current={isCurrent ? 'page' : undefined}
+                className={cn(
+                  "px-1 py-0.5 rounded hover:bg-[var(--mm-bg-hover)] transition-colors truncate max-w-[120px] [@media(pointer:coarse)]:!min-h-11",
+                  isCurrent
+                    ? "text-[var(--mm-text)] font-medium"
+                    : ""
+                )}
+                title={node.text || t('outline.untitled')}
+              >
+                {node.text || t('outline.untitled')}
+              </DsButton>
+            </motion.span>
+          );
+        })}
       </AnimatePresence>
     </div>
   );
 };
+
+function areBreadcrumbPropsEqual(
+  prev: Readonly<OutlineBreadcrumbProps>,
+  next: Readonly<OutlineBreadcrumbProps>,
+): boolean {
+  if (prev.onNavigate !== next.onNavigate) return false;
+  if (prev.path.length !== next.path.length) return false;
+  for (let i = 0; i < prev.path.length; i += 1) {
+    if (prev.path[i]!.id !== next.path[i]!.id || prev.path[i]!.text !== next.path[i]!.text) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export const OutlineBreadcrumb = React.memo(OutlineBreadcrumbImpl, areBreadcrumbPropsEqual);
+OutlineBreadcrumb.displayName = 'OutlineBreadcrumb';

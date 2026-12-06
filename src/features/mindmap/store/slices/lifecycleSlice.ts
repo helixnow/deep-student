@@ -3,24 +3,84 @@
  */
 
 import i18next from 'i18next';
-import type { MindMapDocument, LayoutDirection, EdgeType } from '../../types';
+import type { MindMapDocument, MindMapNode, LayoutDirection, EdgeType } from '../../types';
 import * as api from '../../api/mindmapApi';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { findNodeById } from '../../utils/node/find';
-import { normalizeStyleId, createDefaultDocument } from '../mindmapStoreHelpers';
+import {
+  normalizeStyleId,
+  createDefaultDocument,
+  getCachedNodeIndex,
+  areMindMapDocumentsEquivalent,
+} from '../mindmapStoreHelpers';
 import { readDraft, removeDraftFromStorage } from '../mindmapDraftStorage';
+import { normalizeSpacingTier } from './renderConfigSlice';
 import {
   normalizeDocumentStagingExcerpts,
   normalizeTreeExcerptFields,
   treeHasExcerptFields,
 } from '../../utils/nodeAnchors';
 import { reconcileSummariesWithTree } from '../../utils/summaryBraces';
-import { seedMindMapProjectedFlashcardsBaseline } from '../../interop/mindmapCardProjection';
+import {
+  cancelPendingMindMapInteropSync,
+  seedMindMapProjectedFlashcardsBaseline,
+} from '../../interop/mindmapCardProjection';
 import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
+
+const AUTO_FOLD_VISIBLE_THRESHOLD = 1500;
+const AUTO_FOLD_MIN_DEPTH = 3;
+
+/**
+ * 大导图首开智能自动折叠扫描：
+ * 仅当整棵树无任何手动 `collapsed === true` 节点且展开可见节点数 > 1500 时，
+ * 在内存中将 `depth >= 3` 且带子节点的分支标记为 `collapsed = true`。
+ * 返回触发自动折叠时的全树总节点数（未触发则返回 null）。
+ */
+function applySmartInitialAutoFoldIfNeeded(root: MindMapNode): number | null {
+  let totalCount = 0;
+  let visibleCount = 0;
+  let hasAnyCollapsed = false;
+  const deepBranches: MindMapNode[] = [];
+
+  const stack: Array<{ node: MindMapNode; depth: number; ancestorCollapsed: boolean }> = [
+    { node: root, depth: 0, ancestorCollapsed: false },
+  ];
+
+  while (stack.length > 0) {
+    const { node, depth, ancestorCollapsed } = stack.pop()!;
+    totalCount += 1;
+    if (!ancestorCollapsed) {
+      visibleCount += 1;
+    }
+    if (node.collapsed === true) {
+      hasAnyCollapsed = true;
+    }
+    if (depth >= AUTO_FOLD_MIN_DEPTH && node.children.length > 0) {
+      deepBranches.push(node);
+    }
+    const nextAncestorCollapsed = ancestorCollapsed || node.collapsed === true;
+    for (let i = node.children.length - 1; i >= 0; i -= 1) {
+      stack.push({
+        node: node.children[i],
+        depth: depth + 1,
+        ancestorCollapsed: nextAncestorCollapsed,
+      });
+    }
+  }
+
+  if (hasAnyCollapsed || visibleCount <= AUTO_FOLD_VISIBLE_THRESHOLD) {
+    return null;
+  }
+
+  for (let i = 0; i < deepBranches.length; i += 1) {
+    deepBranches[i].collapsed = true;
+  }
+  return totalCount;
+}
 
 export const createLifecycleSlice: MindMapSliceCreator<
   | 'loadMindMap'
   | 'createNewMindMap'
+  | 'dismissAutoFoldNotice'
   | 'destroy'
   | 'clearDraft'
   | 'reset'
@@ -42,6 +102,10 @@ export const createLifecycleSlice: MindMapSliceCreator<
 
       // 清除 pending timer，防止跨文档保存/重试
       clearPendingTimers();
+      if (initialState.mindmapId && initialState.mindmapId !== mindmapId) {
+        cancelPendingMindMapInteropSync(initialState.mindmapId);
+      }
+      cancelPendingMindMapInteropSync(mindmapId);
       rt.pendingSaveRequested = false;
 
       // M-066: 递增加载序列号，防止快速切换时旧请求覆盖新数据
@@ -94,12 +158,20 @@ export const createLifecycleSlice: MindMapSliceCreator<
         reconcileSummariesWithTree(document);
 
         rt.documentGeneration += 1;
+        const hasConflictDraft = Boolean(
+          localDraft &&
+            !recoveredDraft &&
+            !areMindMapDocumentsEquivalent(localDraft.document, document),
+        );
+        const autoFoldedInitialCount = recoveredDraft
+          ? null
+          : applySmartInitialAutoFoldIfNeeded(document.root);
+        const loadedNodeIndex = getCachedNodeIndex(document.root);
         set((state) => {
           state.mindmapId = mindmapId;
           state.metadata = metadata;
           state.document = document;
-          state.conflictSnapshot = localDraft && !recoveredDraft
-            && JSON.stringify(localDraft.document) !== JSON.stringify(document)
+          state.conflictSnapshot = hasConflictDraft && localDraft
             ? {
               mindmapId,
               document: localDraft.document,
@@ -109,6 +181,13 @@ export const createLifecycleSlice: MindMapSliceCreator<
               layoutDirection: localDraft.layoutDirection || 'right',
               styleId: normalizeStyleId(localDraft.styleId || 'default'),
               edgeType: localDraft.edgeType || 'bezier',
+              spacingTier: normalizeSpacingTier(
+                localDraft.document.meta?.renderConfig?.spacingTier,
+              ),
+              taperedEdges:
+                typeof localDraft.document.meta?.renderConfig?.taperedEdges === 'boolean'
+                  ? localDraft.document.meta.renderConfig.taperedEdges
+                  : true,
             }
             : null;
           if (!opts?.preserveViewports) {
@@ -121,7 +200,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
             ? state.focusedNodeId
             : (recoveredDraft ? localDraft?.focusedNodeId : undefined) ||
               document.meta?.lastFocusId || null;
-          state.focusedNodeId = focusedNodeId && findNodeById(document.root, focusedNodeId)
+          state.focusedNodeId = focusedNodeId && loadedNodeIndex.nodeById.has(focusedNodeId)
             ? focusedNodeId
             : null;
           state.editingNodeId = null; // 修复: 重置编辑状态
@@ -136,10 +215,18 @@ export const createLifecycleSlice: MindMapSliceCreator<
           state.measuredNodeHeights = {};
           // P1-3: 恢复布局/样式配置（优先草稿 > 文档 meta > 默认值）
           const rc = recoveredDraft ? localDraft : undefined;
-          state.layoutId = rc?.layoutId || document.meta?.renderConfig?.layoutId || 'tree';
-          state.layoutDirection = (rc?.layoutDirection || document.meta?.renderConfig?.direction || 'right') as LayoutDirection;
-          state.styleId = normalizeStyleId(rc?.styleId || document.meta?.renderConfig?.styleId || 'default');
-          state.edgeType = (rc?.edgeType || document.meta?.renderConfig?.edgeType || 'bezier') as EdgeType;
+          const persistedRenderConfig = document.meta?.renderConfig;
+          state.layoutId = rc?.layoutId || persistedRenderConfig?.layoutId || 'tree';
+          state.layoutDirection = (rc?.layoutDirection || persistedRenderConfig?.direction || 'right') as LayoutDirection;
+          state.styleId = normalizeStyleId(rc?.styleId || persistedRenderConfig?.styleId || 'default');
+          state.edgeType = (rc?.edgeType || persistedRenderConfig?.edgeType || 'bezier') as EdgeType;
+          state.spacingTier = normalizeSpacingTier(persistedRenderConfig?.spacingTier);
+          state.taperedEdges =
+            typeof persistedRenderConfig?.taperedEdges === 'boolean'
+              ? persistedRenderConfig.taperedEdges
+              : true;
+          state.spotlightMode = false;
+          state.autoFoldedInitialCount = autoFoldedInitialCount;
           // 修复: 重置搜索状态
           state.searchQuery = '';
           state.searchOptions = {};
@@ -231,6 +318,10 @@ export const createLifecycleSlice: MindMapSliceCreator<
         state.layoutDirection = 'right';
         state.styleId = 'default';
         state.edgeType = 'bezier';
+        state.spacingTier = 'default';
+        state.taperedEdges = true;
+        state.spotlightMode = false;
+        state.autoFoldedInitialCount = null;
         state.viewRootId = null;
         state.viewports = {};
         state.lastExcerptContext = null;
@@ -250,8 +341,17 @@ export const createLifecycleSlice: MindMapSliceCreator<
       return result.id;
     },
 
+    dismissAutoFoldNotice: () => {
+      if (get().autoFoldedInitialCount === null) return;
+      set((state) => {
+        state.autoFoldedInitialCount = null;
+      });
+    },
+
     // 清全部 pending 定时器（宿主换 store 实例前调用）；幂等，不重置状态
     destroy: () => {
+      const currentId = get().mindmapId;
+      if (currentId) cancelPendingMindMapInteropSync(currentId);
       rt.documentGeneration += 1;
       set({ _loadSeq: get()._loadSeq + 1 });
       rt.pendingSaveRequested = false;
@@ -275,6 +375,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
       rt.pendingSaveRequested = false;
       const currentId = get().mindmapId;
       if (currentId) {
+        cancelPendingMindMapInteropSync(currentId);
         removeDraftFromStorage(currentId);
         lastDraftVersionByMindmap.delete(currentId);
       }
@@ -301,6 +402,10 @@ export const createLifecycleSlice: MindMapSliceCreator<
         state.layoutDirection = 'right';
         state.styleId = 'default';
         state.edgeType = 'bezier';
+        state.spacingTier = 'default';
+        state.taperedEdges = true;
+        state.spotlightMode = false;
+        state.autoFoldedInitialCount = null;
         state.history = { past: [], future: [] };
         state.isDirty = false;
         state.isSaving = false;

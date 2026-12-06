@@ -371,4 +371,23 @@ describe('MindMapGhostProposalLayer & MindmapAgentSuggestionBar UI', () => {
       );
     });
   });
+
+  it('does not subscribe to document.root or measuredNodeHeights when no AI suggestion is active', () => {
+    const getterSpy = vi.fn(() => ({ getNodes: () => [] }));
+    act(() => {
+      useMindMapStore.setState({ _reactFlowGetter: getterSpy });
+    });
+
+    render(<GhostTestHarness />);
+    expect(screen.queryByTestId('mindmap-ghost-proposal-layer')).toBeNull();
+    expect(getterSpy).not.toHaveBeenCalled();
+
+    // Mutate document.root and measuredNodeHeights while suggestion === null
+    act(() => {
+      useMindMapStore.getState().updateNode('node_rv', { text: '无提案编辑零开销' });
+      useMindMapStore.setState({ measuredNodeHeights: { node_rv: 64 } });
+    });
+
+    expect(getterSpy).not.toHaveBeenCalled();
+  });
 });

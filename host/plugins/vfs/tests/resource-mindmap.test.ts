@@ -109,6 +109,8 @@ it('preserves historical version snapshots immutably via copy-on-write and diffs
   const diff = await execute('mindmap_diff_versions', { mindmap_id: old.mindmap.id, from_version_id: old.versionId, to_version_id: post.versionId });
   expect(diff.success).toBe(true);
   expect(diff.output).toMatchObject({ summary: { fromNodeCount: 2, toNodeCount: 4, added: 2, removed: 0, modified: 0, moved: 0, totalChanges: 2 } });
+  // Only initial chat_create + single post-edit chat_edit_nodes version rows exist (no duplicate pre/post chat_edit_nodes pair)
+  expect(repo.getVersions(db(), old.mindmap.id)).toHaveLength(2);
 });
 it('preserves Rust soft-delete reference counting and the legacy deleted path', async () => {
   const result = await execute('mindmap_create', { title: 'Delete map', content: { root: { id: 'delete-root', text: 'Unique delete fixture' } } });

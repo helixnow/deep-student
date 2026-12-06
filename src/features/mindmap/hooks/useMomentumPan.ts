@@ -3,10 +3,10 @@
  * 对齐常见导图软件与原生触控的「甩动」手感。
  *
  * 设计约束：
- * - 只在指针拖拽平移（mouse/touch）松手时启动；滚轮平移（WheelEvent）
- *   交给系统自带惯性，不叠加，避免双重惯性
- * - 程序化 setViewport（fitView / setCenter / 恢复视口）触发的 onMove
- *   event 为 null，不采样也不启动
+ * - 只在单指/鼠标拖拽平移松手时启动；滚轮平移（WheelEvent）交给系统自带惯性，不叠加
+ * - 双指/多指触控捏合缩放（TouchEvent.touches.length > 1 或手势期间 zoom 发生变化）
+ *   全程染色熔断，防止缩放焦距中心补偿引起的 viewport(x,y) 大幅位移在松手（含双指先后抬起）时把画布甩飞
+ * - 程序化 setViewport（fitView / setCenter / 恢复视口）触发的 onMove event 为 null，不采样也不启动
  * - 新手势开始（onMoveStart / 指针按下 / 滚轮）立即取消滑行
  * - prefers-reduced-motion：完全禁用
  * - 指数衰减（时间常数 ~ MOMENTUM_FRICTION_TAU），速度低于阈值即停
@@ -52,8 +52,10 @@ export const MOMENTUM_MIN_LAUNCH_SPEED = 0.4;
 export const MOMENTUM_MAX_SPEED = 3.5;
 /** 停止阈值（px/ms）：衰减到该速度以下即结束 */
 export const MOMENTUM_MIN_STOP_SPEED = 0.02;
-/** 指数衰减时间常数（ms）：v(t) = v0 · e^(−t/τ)，越大滑得越远 */
+/** 指数衰减时间常数（ms）：v(t) = v0 * e^(-t/tau)，越大滑得越远 */
 export const MOMENTUM_FRICTION_TAU = 260;
+
+const ZOOM_CHANGE_EPSILON = 1e-4;
 
 export interface PanSample {
   time: number;
@@ -103,16 +105,34 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-/** 是否是应当参与惯性的指针手势事件（排除滚轮与程序化 null） */
+/** 检测事件是否为多指触控（双指捏合缩放 / 多指平移） */
+export function isMultiTouchGestureEvent(event: unknown): boolean {
+  if (!event || typeof event !== 'object') return false;
+  const touches = (event as { touches?: { length?: number } }).touches;
+  if (touches && typeof touches.length === 'number' && touches.length > 1) {
+    return true;
+  }
+  return false;
+}
+
+/** 是否是应当参与惯性的指针手势事件（排除滚轮、多指捏合与程序化 null） */
 function isPointerGestureEvent(event: unknown): boolean {
   if (!event) return false;
   if (typeof WheelEvent !== 'undefined' && event instanceof WheelEvent) {
+    return false;
+  }
+  if (isMultiTouchGestureEvent(event)) {
     return false;
   }
   if (typeof MouseEvent !== 'undefined' && event instanceof MouseEvent) {
     return true;
   }
   if (typeof TouchEvent !== 'undefined' && event instanceof TouchEvent) {
+    return true;
+  }
+  // 兼容测试/合成类 Touch 对象（具备单点 touches 列表且非 WheelEvent）
+  const maybeTouches = (event as { touches?: { length?: number } }).touches;
+  if (maybeTouches && typeof maybeTouches.length === 'number') {
     return true;
   }
   return false;
@@ -131,6 +151,8 @@ export function useMomentumPan(
 
   const samplesRef = useRef<PanSample[]>([]);
   const trackingRef = useRef(false);
+  const pinchPoisonedRef = useRef(false);
+  const initialZoomRef = useRef<number | null>(null);
   const rafRef = useRef<number | null>(null);
   const velocityRef = useRef({ vx: 0, vy: 0 });
   const lastFrameTimeRef = useRef(0);
@@ -148,7 +170,7 @@ export function useMomentumPan(
     const dt = Math.min(64, now - lastFrameTimeRef.current);
     lastFrameTimeRef.current = now;
 
-    // 指数衰减：v ← v · e^(−dt/τ)
+    // 指数衰减：v <- v * e^(-dt/tau)
     const decay = Math.exp(-dt / MOMENTUM_FRICTION_TAU);
     const v = velocityRef.current;
     v.vx *= decay;
@@ -168,22 +190,45 @@ export function useMomentumPan(
     rafRef.current = requestAnimationFrame(step);
   }, []);
 
+  const poisonCurrentGesture = useCallback(() => {
+    pinchPoisonedRef.current = true;
+    trackingRef.current = false;
+    samplesRef.current = [];
+  }, []);
+
   const onMoveStart = useCallback((event: unknown, viewport: MomentumViewport) => {
-    // 程序化 setViewport（fitView / setCenter / 惯性自身逐帧写入）event 为
-    // null：不打断滑行，也不进入采样。真实用户手势（含滚轮）才接管画布。
+    // 程序化 setViewport（fitView / setCenter / 惯性自身逐帧写入）event 为 null：
+    // 不打断滑行，也不进入采样。真实用户手势（含滚轮）才接管画布。
     if (!event) return;
     cancelMomentum();
-    if (!isPointerGestureEvent(event)) {
-      trackingRef.current = false;
+    if (isMultiTouchGestureEvent(event)) {
+      poisonCurrentGesture();
       return;
     }
+    if (!isPointerGestureEvent(event)) {
+      trackingRef.current = false;
+      pinchPoisonedRef.current = false;
+      initialZoomRef.current = null;
+      return;
+    }
+    pinchPoisonedRef.current = false;
+    initialZoomRef.current = viewport.zoom;
     trackingRef.current = true;
     samplesRef.current = [
       { time: performance.now(), x: viewport.x, y: viewport.y },
     ];
-  }, [cancelMomentum]);
+  }, [cancelMomentum, poisonCurrentGesture]);
 
   const onMove = useCallback((event: unknown, viewport: MomentumViewport) => {
+    if (pinchPoisonedRef.current) return;
+    if (
+      isMultiTouchGestureEvent(event) ||
+      (initialZoomRef.current !== null &&
+        Math.abs(viewport.zoom - initialZoomRef.current) > ZOOM_CHANGE_EPSILON)
+    ) {
+      poisonCurrentGesture();
+      return;
+    }
     if (!trackingRef.current || !isPointerGestureEvent(event)) return;
     const now = performance.now();
     const samples = samplesRef.current;
@@ -193,14 +238,21 @@ export function useMomentumPan(
     while (samples.length > 2 && samples[0].time < cutoff) {
       samples.shift();
     }
-  }, []);
+  }, [poisonCurrentGesture]);
 
   const onMoveEnd = useCallback((event: unknown, viewport: MomentumViewport) => {
     const wasTracking = trackingRef.current;
+    const wasPoisoned =
+      pinchPoisonedRef.current ||
+      isMultiTouchGestureEvent(event) ||
+      (initialZoomRef.current !== null &&
+        Math.abs(viewport.zoom - initialZoomRef.current) > ZOOM_CHANGE_EPSILON);
     trackingRef.current = false;
+    pinchPoisonedRef.current = false;
+    initialZoomRef.current = null;
     const samples = samplesRef.current;
     samplesRef.current = [];
-    if (!wasTracking || !enabledRef.current) return;
+    if (wasPoisoned || !wasTracking || !enabledRef.current) return;
     if (!isPointerGestureEvent(event)) return;
     if (prefersReducedMotion()) return;
 

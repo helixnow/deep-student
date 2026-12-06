@@ -25,9 +25,10 @@
 
 import { useEffect, useCallback, useRef } from 'react';
 import i18next from 'i18next';
-import { useMindMapStore, useMindMapStoreApi } from '../store';
+import { useMindMapStoreApi } from '../store';
+import { getCachedNodeIndex } from '../store/mindmapStoreHelpers';
 import { useMindMapIsActive } from '../MindMapActiveContext';
-import { collectTopLevelNodeIds, traverseDFS } from '../utils/node/traverse';
+import { collectTopLevelNodeIds } from '../utils/node/traverse';
 import type { MindMapNode } from '../types';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { looksLikeMarkdownList, markdownListToNodes } from '../utils/pasteMarkdown';
@@ -67,11 +68,7 @@ function resolveClipboardNodes(
   options?: { excludeRoot?: boolean },
 ): { ids: string[]; nodes: MindMapNode[] } {
   const ids = collectTopLevelNodeIds(root, nodeIds, options);
-  const wanted = new Set(ids);
-  const nodeById = new Map<string, MindMapNode>();
-  traverseDFS(root, (node) => {
-    if (wanted.has(node.id)) nodeById.set(node.id, node);
-  });
+  const { nodeById } = getCachedNodeIndex(root);
   return {
     ids,
     nodes: ids.flatMap((id) => {
@@ -82,23 +79,14 @@ function resolveClipboardNodes(
 }
 
 export function useMindMapClipboard(): void {
-  // ★ 标签页保活：非活跃实例不响应复制/剪切/粘贴，避免多个全局监听器重复执行
+  // 标签页保活：非活跃实例不响应复制/剪切/粘贴；顶层零 Store 状态订阅，由稳定监听器按需读取 getState()
   const isActive = useMindMapIsActive();
   const storeApi = useMindMapStoreApi();
-  const document = useMindMapStore(s => s.document);
-  const focusedNodeId = useMindMapStore(s => s.focusedNodeId);
-  const selection = useMindMapStore(s => s.selection);
-  const editingNodeId = useMindMapStore(s => s.editingNodeId);
-  const copyNodes = useMindMapStore(s => s.copyNodes);
-  const cutNodes = useMindMapStore(s => s.cutNodes);
-  const pasteNodes = useMindMapStore(s => s.pasteNodes);
-  const pasteTextChildren = useMindMapStore(s => s.pasteTextChildren);
-  const pasteMarkdownChildren = useMindMapStore(s => s.pasteMarkdownChildren);
 
   /**
    * 本实例最近一次写入系统剪贴板的文本指纹。
    * 粘贴时以它判断系统剪贴板是否仍是「我们自己复制的内容」：
-   * 一致 → 内部剪贴板未过期；不一致 → 用户后来复制了别的东西，走外部粘贴路径。
+   * 一致 -> 内部剪贴板未过期；不一致 -> 用户后来复制了别的东西，走外部粘贴路径。
    */
   const lastWrittenRef = useRef<{ fingerprint: string; copiedAt: number } | null>(null);
 
@@ -116,18 +104,14 @@ export function useMindMapClipboard(): void {
       );
       return;
     }
-    pasteMarkdownChildren(targetId, markdown);
-  }, [pasteMarkdownChildren]);
+    storeApi.getState().pasteMarkdownChildren(targetId, markdown);
+  }, [storeApi]);
 
   /** 统一粘贴入口（见文件头的优先级说明） */
   const handlePaste = useCallback(async (
     targetId: string,
     options?: {
       forceText?: boolean;
-      /**
-       * 大纲编辑态传入的 textarea：外部内容是单行纯文本时插入光标处
-       * （而非降级为子节点），与文本编辑直觉一致。
-       */
       inlineSingleLineTarget?: HTMLTextAreaElement;
     },
   ) => {
@@ -135,7 +119,7 @@ export function useMindMapClipboard(): void {
 
     // 系统剪贴板不可读（权限被拒等）：退化为旧行为，直接粘内部剪贴板
     if (read.kind === 'empty') {
-      const { clipboard } = storeApi.getState();
+      const { clipboard, pasteNodes } = storeApi.getState();
       if (clipboard && clipboard.nodes.length > 0) {
         pasteNodes(targetId);
       }
@@ -143,9 +127,8 @@ export function useMindMapClipboard(): void {
     }
 
     if (!options?.forceText) {
-      // 内部剪贴板是否仍然新鲜：系统剪贴板文本正是本实例最近一次 copy/cut 写入的
       const written = lastWrittenRef.current;
-      const { clipboard } = storeApi.getState();
+      const { clipboard, pasteNodes } = storeApi.getState();
       const internalFresh =
         !!clipboard &&
         clipboard.nodes.length > 0 &&
@@ -158,8 +141,6 @@ export function useMindMapClipboard(): void {
       }
 
       if (read.kind === 'structured') {
-        // 跨导图结构化粘贴：把载荷灌回本实例剪贴板后复用 pasteNodes
-        // （沿用其深度/数量守卫与 id 重生成；copiedAt 为 store 并行新增字段，做兼容性携带）
         const hydrated = {
           nodes: read.payload.nodes,
           sourceOperation: 'copy' as const,
@@ -167,12 +148,12 @@ export function useMindMapClipboard(): void {
         };
         type ClipboardState = ReturnType<(typeof storeApi)['getState']>['clipboard'];
         storeApi.setState({ clipboard: hydrated as unknown as ClipboardState });
-        pasteNodes(targetId);
+        storeApi.getState().pasteNodes(targetId);
         return;
       }
     }
 
-    // ── 外部文本粘贴路径 ──
+    // 外部文本粘贴路径
     const text = read.text;
     if (!text?.trim()) return;
 
@@ -180,7 +161,6 @@ export function useMindMapClipboard(): void {
       pasteMarkdownSafely(targetId, read.markdown);
       return;
     }
-    // forceText 时 structured 也按文本处理
     if (looksLikeMarkdownList(text)) {
       pasteMarkdownSafely(targetId, text);
       return;
@@ -191,8 +171,6 @@ export function useMindMapClipboard(): void {
       : text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     if (lines.length === 0) return;
 
-    // 大纲编辑态 + 单行纯文本 → 插入到光标处（execCommand 会触发 input 事件，
-    // React 受控组件正常收到 onChange）；失败或多行时退化为子节点粘贴
     const inlineTarget = options?.inlineSingleLineTarget;
     if (
       lines.length === 1 &&
@@ -205,15 +183,15 @@ export function useMindMapClipboard(): void {
         /* execCommand 不可用：退化为子节点粘贴 */
       }
     }
-    pasteTextChildren(targetId, lines);
-  }, [storeApi, pasteNodes, pasteMarkdownSafely, pasteTextChildren]);
+    storeApi.getState().pasteTextChildren(targetId, lines);
+  }, [storeApi, pasteMarkdownSafely]);
 
   useEffect(() => {
     if (!isActive) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       // IME 组字期间短路，避免组字确认键误触发剪贴板操作
-      if (e.isComposing) return;
+      if (e.isComposing || e.keyCode === 229) return;
       // 全局应用面板或模态弹窗开启时，不拦截剪贴板快捷键
       if (
         typeof globalThis.document !== 'undefined' &&
@@ -221,6 +199,10 @@ export function useMindMapClipboard(): void {
       ) {
         return;
       }
+
+      const state = storeApi.getState();
+      const { document, focusedNodeId, selection, editingNodeId, copyNodes, cutNodes } = state;
+
       // 画布编辑态 textarea 内仍让系统默认复制/粘贴
       if (editingNodeId) return;
 
@@ -234,20 +216,17 @@ export function useMindMapClipboard(): void {
       const isMod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
 
-      // ── 大纲编辑态节点级剪贴板（B2）──
-      // 大纲行 textarea 带 data-mm-outline-input 标记；无文本选区时
-      // Cmd+C/X/V 升级为节点级操作，有选区时保持原生文本行为。
+      // 大纲编辑态节点级剪贴板（B2）
       const isOutlineInput =
         target instanceof HTMLTextAreaElement &&
         target.dataset.mmOutlineInput === 'true';
       if (isOutlineInput) {
         if (!isMod || e.altKey) return;
-        if (target.selectionStart !== target.selectionEnd) return; // 有文本选区 → 原生
+        if (target.selectionStart !== target.selectionEnd) return;
         if (!focusedNodeId) return;
 
         if (key === 'c' && !e.shiftKey) {
           e.preventDefault();
-          // 根行复制降级为其子树森林（与画布 Cmd+C 的根保护语义一致）
           const sourceIds =
             focusedNodeId === document.root.id && document.root.children.length > 0
               ? document.root.children.map((child) => child.id)
@@ -262,7 +241,6 @@ export function useMindMapClipboard(): void {
             notifyClipboardWrite('copy', nodes);
           }
         } else if (key === 'x' && !e.shiftKey) {
-          // 根节点不可剪切（resolveClipboardNodes excludeRoot 后为空则直接放行）
           const { ids, nodes } = resolveClipboardNodes(document.root, [focusedNodeId], {
             excludeRoot: true,
           });
@@ -276,12 +254,9 @@ export function useMindMapClipboard(): void {
             notifyClipboardWrite('cut', nodes);
           }
         } else if (key === 'v' && !e.shiftKey) {
-          // 无内部剪贴板时不拦截：原生粘贴 + 行内 onPaste 的结构化解析已足够；
-          // Cmd+Shift+V 也不拦截（原生文本粘贴即「强制按文本」）。
           const { clipboard } = storeApi.getState();
           if (!clipboard || clipboard.nodes.length === 0) return;
           e.preventDefault();
-          // 内部新鲜 → 粘节点树；外部有新内容 → 结构化/Markdown/文本仲裁（B3）
           void handlePaste(focusedNodeId, { inlineSingleLineTarget: target });
         }
         return;
@@ -296,8 +271,6 @@ export function useMindMapClipboard(): void {
       if (key === 'c' && !e.shiftKey) {
         if (activeNodes.length === 0) return;
         e.preventDefault();
-        // C6：copy/cut 语义统一 —— 根节点不可整棵复制（与 cut 禁 root 对齐），
-        // 复制根时降级为复制其子树森林；根无子节点时仅复制根文本（不带子树引用）
         let sourceIds = activeNodes;
         if (activeNodes.includes(document.root.id)) {
           sourceIds = document.root.children.length > 0
@@ -327,7 +300,6 @@ export function useMindMapClipboard(): void {
           notifyClipboardWrite('cut', nodes);
         }
       } else if (key === 'v') {
-        // 优先粘到焦点节点，其次选中集中的第一个
         const pasteTargetId =
           (focusedNodeId &&
           (selection.length === 0 || selection.includes(focusedNodeId))
@@ -337,12 +309,11 @@ export function useMindMapClipboard(): void {
           document.root.id;
         if (!pasteTargetId) return;
         e.preventDefault();
-        // Cmd+Shift+V：强制按纯文本粘贴（忽略结构化载荷）
         void handlePaste(pasteTargetId, { forceText: e.shiftKey });
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isActive, storeApi, document.root, focusedNodeId, selection, editingNodeId, copyNodes, cutNodes, handlePaste]);
+  }, [isActive, storeApi, handlePaste]);
 }

@@ -236,8 +236,19 @@ export class MindmapRepo implements MindmapRepository {
     seenIds.add(uniqueId);
     node.id = uniqueId;
 
-    const textAlreadyValid = typeof node.text === 'string' && node.text.trim() !== '';
-    if (!textAlreadyValid) {
+    if (typeof node.text === 'string') {
+      if (node.text === '') {
+        const fallbackKeys = ['name', 'label', 'title', 'value', 'content'] as const;
+        for (const key of fallbackKeys) {
+          if (!Object.prototype.hasOwnProperty.call(node, key)) continue;
+          const aliasText = valueToString(node[key]!);
+          if (aliasText !== null && aliasText.trim() !== '') {
+            node.text = aliasText;
+            break;
+          }
+        }
+      }
+    } else {
       let textValue = node.text === undefined ? null : valueToString(node.text);
       if (textValue === null || textValue.trim() === '') {
         const fallbackKeys = ['name', 'label', 'title', 'value', 'content'] as const;

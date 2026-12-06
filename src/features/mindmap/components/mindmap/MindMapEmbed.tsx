@@ -1,12 +1,10 @@
 /**
  * 嵌入式思维导图组件
- * 
- * 用于在聊天消息等场景中内联渲染思维导图预览
- * 特点：
- * - 独立加载数据（不依赖全局 store）
- * - 只读模式（禁用编辑、拖拽）
- * - 无工具栏、无 MiniMap
- * - 自适应容器尺寸
+ *
+ * 用于在聊天消息等场景中内联渲染思维导图预览：
+ * - 独立只读 Store 与 ThemeContext 隔离，不串染全局 defaultMindMapStore，消除 2N 独立主题订阅
+ * - 开启 onlyRenderVisibleElements + 预注入静态 handles，实现零屏外 DOM 挂载
+ * - 大图（> 400 节点）预览副本默认自动折叠深层分支，兼顾可读性与渲染帧率
  */
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
@@ -24,8 +22,16 @@ import '../../styles/mindmap.css';
 
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
-import { WarningCircle, ArrowsOut, ArrowClockwise, MagnifyingGlassPlus, MagnifyingGlassMinus, Crosshair, GitFork } from '@phosphor-icons/react';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
+import {
+  WarningCircle,
+  ArrowsOut,
+  ArrowClockwise,
+  MagnifyingGlassPlus,
+  MagnifyingGlassMinus,
+  Crosshair,
+  GitFork,
+} from '@phosphor-icons/react';
 import { dstu } from '@/dstu';
 
 import {
@@ -34,19 +40,33 @@ import {
   getMindMapVersion,
   getMindMapVersionContent,
 } from '../../api';
-import { DEFAULT_LAYOUT_CONFIG, REACTFLOW_CONFIG, ROOT_NODE_STYLE, calculateBaseNodeHeight } from '../../constants';
+import {
+  DEFAULT_LAYOUT_CONFIG,
+  REACTFLOW_CONFIG,
+  ROOT_NODE_STYLE,
+  calculateBaseNodeHeight,
+} from '../../constants';
+import { createMindMapStore, MindMapStoreContext, type MindMapStoreApi } from '../../store';
+import { getCachedNodeIndex } from '../../store/mindmapStoreHelpers';
 import { LayoutRegistry } from '../../registry';
 import type { IStyleTheme } from '../../registry/types';
 import { useCoarsePointer } from '../../hooks/useCoarsePointer';
-import { useMindMapTheme } from '../../hooks/useMindMapTheme';
+import {
+  MindMapThemeContext,
+  useMindMapDarkMode,
+  useMindMapTheme,
+  useStableCanvasThemeContext,
+} from '../../hooks/useMindMapTheme';
 import { ensureInitialized } from '../../init';
+import { buildCanvasThemeVars } from './CanvasBottomControls';
+import { computeStaticNodeHandles } from './hooks/useCanvasNodeDrag';
 import { nodeTypes } from './nodes';
 import { edgeTypes } from './edges';
-import type { MindMapDocument, VfsMindMap } from '../../types';
+import type { MindMapDocument, MindMapNode, VfsMindMap } from '../../types';
 import { expandAncestorsInTree, resolveMindmapNodeTarget } from '../../utils/nodeTarget';
 
 // ============================================================================
-// 类型定义
+// 类型与常量定义
 // ============================================================================
 
 export interface MindMapEmbedProps {
@@ -54,7 +74,7 @@ export interface MindMapEmbedProps {
   mindmapId?: string;
   /** 思维导图版本 ID（历史版本快照） */
   versionId?: string;
-  /** 容器高度（默认 300px） */
+  /** 容器高度（默认 280px） */
   height?: number;
   /** 自定义类名 */
   className?: string;
@@ -77,12 +97,28 @@ interface LoadState {
   error: string | null;
   metadata: VfsMindMap | null;
   document: MindMapDocument | null;
-  /** ★ 2026-02-13: 版本引用时保存父导图 ID，用于"打开导图"导航 */
   parentMindmapId: string | null;
 }
 
-// 节点数阈值：超过此数量时使用 2 倍高度
 const LARGE_MAP_NODE_THRESHOLD = 10;
+/** 超大图预览自动折叠阈值：超过后默认折叠 depth >= 2 的分支，保护聊天流流畅度 */
+export const EMBED_AUTO_COLLAPSE_NODE_THRESHOLD = 400;
+const EMBED_AUTO_COLLAPSE_MAX_DEPTH = 2;
+const EMBED_TARGET_MIN_ZOOM = 0.75;
+
+const EMBED_FIT_VIEW_OPTIONS = Object.freeze({ padding: REACTFLOW_CONFIG.fitViewPadding });
+const EMBED_PRO_OPTIONS = Object.freeze({ hideAttribution: true });
+const EMBED_MEASURED_NODE_HEIGHTS: Record<string, number> = Object.freeze({});
+const NOOP_NODE_HANDLER = () => {};
+
+const EMBED_EDGE_TYPE_MAP: Record<string, string> = {
+  bezier: 'curved',
+  curved: 'curved',
+  straight: 'straight',
+  orthogonal: 'orthogonal',
+  step: 'step',
+  smoothstep: 'smoothstep',
+};
 
 /** 嵌入卡片角落控制按钮的统一外观（缩放/布局/打开等） */
 const EMBED_CONTROL_BUTTON_CLASS = cn(
@@ -96,17 +132,28 @@ const EMBED_CONTROL_BUTTON_CLASS = cn(
 );
 
 /**
- * 递归统计导图节点总数
+ * 在只读预览副本上自动收起超过指定深度的非空分支，不触碰原文档对象引用。
  */
-function countNodes(node: MindMapDocument['root']): number {
-  if (!node) return 0;
-  let count = 1;
-  if (node.children?.length) {
-    for (const child of node.children) {
-      count += countNodes(child);
+export function collapseDeepBranchesForEmbedPreview(
+  root: MindMapNode,
+  maxExpandedDepth = EMBED_AUTO_COLLAPSE_MAX_DEPTH,
+): MindMapNode {
+  const cloneUpTo = (node: MindMapNode, depth: number): MindMapNode => {
+    if (!node.children || node.children.length === 0) {
+      return node;
     }
-  }
-  return count;
+    if (depth >= maxExpandedDepth) {
+      return node.collapsed ? node : { ...node, collapsed: true };
+    }
+    let changed = false;
+    const nextChildren = node.children.map((child) => {
+      const nextChild = cloneUpTo(child, depth + 1);
+      if (nextChild !== child) changed = true;
+      return nextChild;
+    });
+    return changed ? { ...node, children: nextChildren } : node;
+  };
+  return cloneUpTo(root, 0);
 }
 
 // ============================================================================
@@ -115,7 +162,7 @@ function countNodes(node: MindMapDocument['root']): number {
 
 type EmbedStyleTheme = IStyleTheme & { useBranchPalette?: boolean };
 
-/** 彩虹分支策略与主画布 100% 统一：优先读取主题 `useBranchPalette`，缺省仅 `colorful`/`colorful-dark` 开启 */
+/** 彩虹分支策略与主画布统一：优先读取主题 `useBranchPalette`，缺省仅 `colorful`/`colorful-dark` 开启 */
 export function shouldApplyEmbedBranchPalette(
   theme?: EmbedStyleTheme | null,
 ): boolean {
@@ -131,19 +178,11 @@ interface MindMapEmbedInnerProps {
   metadata: VfsMindMap | null;
   /** 引用定位到的节点（已在 document 中展开祖先） */
   targetNodeId?: string | null;
-  /** 嵌入导图绑定的主题 ID（注入所有节点 data，确保与容器 100% 同步） */
+  /** 嵌入导图绑定的主题 ID（与独立 store 及 ThemeContext 保持同步） */
   embedStyleId: string;
   /** 实时响应暗色模式切换的主题对象（来自 useMindMapTheme） */
   theme?: EmbedStyleTheme;
 }
-
-/** 预览居中目标节点时的最小缩放（整图 fit 很小时仍看得清目标） */
-const EMBED_TARGET_MIN_ZOOM = 0.75;
-
-// ★ 2026-07-08（审计 27-P1-2）：提为模块级常量。
-// 原先是组件体内每次渲染新建的 {} 字面量，又被列入布局 useMemo 的依赖数组，
-// 导致 memo 实质失效——每次父组件重渲染（聊天流式输出期间高频发生）都会全量重跑布局引擎。
-const EMBED_MEASURED_NODE_HEIGHTS: Record<string, number> = Object.freeze({});
 
 const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
   document,
@@ -152,7 +191,8 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
   theme,
 }) => {
   ensureInitialized();
-  const { t } = useTranslation('mindmap');
+  const { t, i18n } = useTranslation('mindmap');
+  const resolvedLang = i18n?.resolvedLanguage || i18n?.language || '';
   const ariaLabelConfig = useMemo(
     () => ({
       'controls.ariaLabel': t('canvas.controlsAriaLabel', { defaultValue: '画布控制' }),
@@ -165,59 +205,44 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
       'minimap.ariaLabel': t('canvas.minimapAriaLabel', { defaultValue: '缩略导航图' }),
       'handle.ariaLabel': t('canvas.handleAriaLabel', { defaultValue: '连接锚点' }),
     }),
-    [t],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 按语言标识稳定引用
+    [resolvedLang],
   );
   const { fitView, zoomIn, zoomOut, setCenter, getZoom } = useReactFlow();
   const hasFitView = useRef(false);
-  // 触屏（粗指针）设备：嵌入卡片放行单指滑动给聊天滚动；响应运行时输入设备变化
   const isCoarsePointer = useCoarsePointer();
 
-  // ★ 2026-02 修复：Embed 使用独立的默认配置，不订阅全局 store
-  // 避免主编辑器切换布局/样式时导致所有 Embed 实例重新渲染
   const measuredNodeHeights = EMBED_MEASURED_NODE_HEIGHTS;
   const [isBothLayout, setIsBothLayout] = useState(true);
   const layoutId = isBothLayout ? 'balanced' : 'tree';
   const layoutDirection = isBothLayout ? 'both' : 'right';
   const edgeType = 'bezier';
 
-  // 切换单侧/两翼布局
   const handleToggleLayout = useCallback(() => {
-    setIsBothLayout(prev => !prev);
-    hasFitView.current = false; // 切换布局后重新 fitView
+    setIsBothLayout((prev) => !prev);
+    hasFitView.current = false;
   }, []);
 
-  const layoutEngine = useMemo(() => {
-    const engine = LayoutRegistry.get(layoutId);
-    if (!engine) {
-      return LayoutRegistry.get('tree');
-    }
-    return engine;
-  }, [layoutId]);
+  const layoutEngine = useMemo(
+    () => LayoutRegistry.get(layoutId) ?? LayoutRegistry.get('tree'),
+    [layoutId],
+  );
 
-  const defaultEdgeType = useMemo(() => {
-    const edgeTypeMap: Record<string, string> = {
-      bezier: 'curved',
-      curved: 'curved',
-      straight: 'straight',
-      orthogonal: 'orthogonal',
-      step: 'step',
-      smoothstep: 'smoothstep',
-    };
-    return edgeTypeMap[edgeType] || 'curved';
-  }, [edgeType]);
+  const defaultEdgeOptions = useMemo(
+    () => ({ type: EMBED_EDGE_TYPE_MAP[edgeType] || 'curved' }),
+    [edgeType],
+  );
 
-  // 缩放控制函数
   const handleZoomIn = useCallback(() => zoomIn({ duration: 200 }), [zoomIn]);
   const handleZoomOut = useCallback(() => zoomOut({ duration: 200 }), [zoomOut]);
-  const handleFitView = useCallback(() => fitView({ padding: 0.15, duration: 200, minZoom: 0.55, maxZoom: 1 }), [fitView]);
+  const handleFitView = useCallback(
+    () => fitView({ padding: 0.15, duration: 200, minZoom: 0.55, maxZoom: 1 }),
+    [fitView],
+  );
 
-  // 计算布局
+  // 计算布局并预注入 measured + handles（实现视口外节点零 DOM 首帧挂载）
   const { nodes, edges } = useMemo(() => {
-    if (!document?.root) {
-      return { nodes: [] as Node[], edges: [] as Edge[] };
-    }
-
-    if (!layoutEngine) {
+    if (!document?.root || !layoutEngine) {
       return { nodes: [] as Node[], edges: [] as Edge[] };
     }
 
@@ -231,11 +256,11 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
       nodeHeight: Math.max(
         DEFAULT_LAYOUT_CONFIG.nodeHeight,
         calculateBaseNodeHeight(theme?.node?.branch, 15, '6px 12px'),
-        calculateBaseNodeHeight(theme?.node?.leaf, 14, '4px 8px')
+        calculateBaseNodeHeight(theme?.node?.leaf, 14, '4px 8px'),
       ),
       rootNodeHeight: Math.max(
         DEFAULT_LAYOUT_CONFIG.rootNodeHeight,
-        calculateBaseNodeHeight(ROOT_NODE_STYLE, 18, '12px 24px')
+        calculateBaseNodeHeight(ROOT_NODE_STYLE, 18, '12px 24px'),
       ),
       measuredNodeHeights,
       unnamedNodeLabel: t('node.unnamed'),
@@ -243,48 +268,54 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
 
     const layoutResult = layoutEngine.calculate(document.root, layoutConfig, validDirection);
 
+    const colorMap = new Map<string, string>();
     if (shouldApplyEmbedBranchPalette(theme) && theme?.palette) {
       const palette = theme.palette;
-      const colorMap = new Map<string, string>();
       document.root.children?.forEach((child, index) => {
         const color = palette[index % palette.length];
-        const assignColor = (node: typeof child, assignedColor: string) => {
-          colorMap.set(node.id, assignedColor);
-          node.children?.forEach(c => assignColor(c, assignedColor));
-        };
-        assignColor(child, color);
-      });
-
-      layoutResult.nodes.forEach(node => {
-        const color = colorMap.get(node.id);
-        if (color) {
-          node.data = {
-            ...node.data,
-            branchColor: color,
-          };
-        }
-      });
-
-      layoutResult.edges.forEach(edge => {
-        const color = colorMap.get(edge.target);
-        if (color) {
-          edge.style = {
-            ...edge.style,
-            stroke: color,
-          };
+        const stack: MindMapNode[] = [child];
+        while (stack.length > 0) {
+          const cur = stack.pop()!;
+          colorMap.set(cur.id, color);
+          for (let i = 0; i < cur.children.length; i += 1) {
+            stack.push(cur.children[i]!);
+          }
         }
       });
     }
 
-    // ★ 2026-02 修复：标记所有节点为 embed 模式，禁止节点组件写入全局 store 的 measuredNodeHeights；
-    //   同时注入 embedStyleId，确保节点主题与容器 100% 同步
-    layoutResult.nodes.forEach(node => {
-      node.data = { ...node.data, isEmbed: true, embedStyleId };
-      // 引用定位目标：沿用节点的选中态外观作为静态高亮
-      if (targetNodeId && node.id === targetNodeId) node.selected = true;
+    const preparedNodes = layoutResult.nodes.map((node) => {
+      const color = colorMap.get(node.id);
+      const width = typeof node.width === 'number' && node.width > 0 ? node.width : 100;
+      const height = typeof node.height === 'number' && node.height > 0 ? node.height : 36;
+      const nextData: Record<string, unknown> = {
+        ...(node.data as Record<string, unknown>),
+        isEmbed: true,
+        ...(color ? { branchColor: color } : {}),
+      };
+      return {
+        ...node,
+        measured: { width, height },
+        handles: computeStaticNodeHandles(node.type, nextData, width, height),
+        data: nextData,
+        selected: Boolean(targetNodeId && node.id === targetNodeId),
+      };
     });
 
-    return layoutResult;
+    const preparedEdges =
+      colorMap.size > 0
+        ? layoutResult.edges.map((edge) => {
+            const color = colorMap.get(edge.target);
+            return color
+              ? { ...edge, style: { ...edge.style, stroke: color } }
+              : edge;
+          })
+        : layoutResult.edges;
+
+    // embedStyleId 已同步至外层独立 Store 与 MindMapThemeContext，节点直接走 Context O(1) 读取主题
+    void embedStyleId;
+
+    return { nodes: preparedNodes, edges: preparedEdges };
   }, [document, layoutEngine, layoutDirection, measuredNodeHeights, theme, targetNodeId, embedStyleId, t]);
 
   // 初始化时及布局切换后自适应视图
@@ -292,11 +323,9 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
     if (nodes.length === 0) return;
     if (!hasFitView.current) {
       hasFitView.current = true;
-      // 延迟执行 fitView，确保 ReactFlow 已完成初始化
       const timer = setTimeout(() => {
         fitView({ padding: 0.15, duration: 0, minZoom: 0.55, maxZoom: 1 });
-        // 有定位目标：整图 fit 后再居中到目标节点（右下「适应」按钮可回到全图）
-        const target = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
+        const target = targetNodeId ? nodes.find((n) => n.id === targetNodeId) : undefined;
         if (target) {
           const width = target.measured?.width || target.width || 100;
           const height = target.measured?.height || target.height || 36;
@@ -311,8 +340,6 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅首次/布局切换时 fit；nodes 引用变化不重跑
   }, [nodes.length, fitView, isBothLayout, targetNodeId, setCenter, getZoom]);
 
-  // 有定位目标：等 ReactFlow 完成节点测量后再居中到目标（固定延时定时器常早于测量，
-  // 居中被忽略，预览停在缩得很小的全图）
   const nodesInitialized = useNodesInitialized();
   const centeredTargetRef = useRef<string | null>(null);
   useEffect(() => {
@@ -322,13 +349,10 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
     return () => cancelAnimationFrame(frame);
   }, [nodesInitialized, targetNodeId]);
 
-  // 容器宽度明显变化（右侧面板打开、分栏拖动）时重新自适应：此前只在首次 fit，
-  // 回答区变窄后预览被裁掉一半
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const fitRef = useRef<() => void>(() => {});
   fitRef.current = () => {
-    const target = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
-    // 有定位目标：只居中到目标（不先缩回全图，否则窄宽度下节点小到看不出定位在哪）
+    const target = targetNodeId ? nodes.find((n) => n.id === targetNodeId) : undefined;
     if (!target) fitView({ padding: 0.15, duration: 150, minZoom: 0.55, maxZoom: 1 });
     if (target) {
       const width = target.measured?.width || target.width || 100;
@@ -358,6 +382,8 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
     };
   }, []);
 
+  const layoutTooltipText = isBothLayout ? t('embed.layoutSingle') : t('embed.layoutBoth');
+
   return (
     <div ref={wrapperRef} className="w-full h-full relative">
       <ReactFlow
@@ -365,70 +391,78 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
         edges={edges}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
-        defaultEdgeOptions={{ type: defaultEdgeType }}
-        // 有定位目标时不让 ReactFlow 在节点测量后再自动全图 fit（会覆盖居中到目标）
+        defaultEdgeOptions={defaultEdgeOptions}
         fitView={!targetNodeId}
-        fitViewOptions={{ padding: REACTFLOW_CONFIG.fitViewPadding }}
+        fitViewOptions={EMBED_FIT_VIEW_OPTIONS}
         minZoom={0.1}
         maxZoom={1.5}
-        // 只读模式配置
+        onlyRenderVisibleElements
         nodesDraggable={false}
         nodesConnectable={false}
         elementsSelectable={false}
-        // ★ 嵌入聊天流中：滚轮不缩放、不拦截，穿透给聊天容器滚动，
-        // 避免"滚到导图上页面卡住开始缩放"。缩放走按钮/触控板捏合。
-        // 触屏上单指滑动同样放行给聊天滚动（panOnDrag 关闭），
-        // 画布平移用两指捏合附带的平移；桌面鼠标拖拽平移保留。
         panOnScroll={false}
         zoomOnScroll={false}
         preventScrolling={false}
         zoomOnDoubleClick={false}
         panOnDrag={!isCoarsePointer}
-        // 隐藏交互元素
-        proOptions={{ hideAttribution: true }}
+        proOptions={EMBED_PRO_OPTIONS}
         ariaLabelConfig={ariaLabelConfig}
-        // 禁用节点点击
-        onNodeClick={() => {}}
-        onNodeDoubleClick={() => {}}
+        onNodeClick={NOOP_NODE_HANDLER}
+        onNodeDoubleClick={NOOP_NODE_HANDLER}
       />
-      {/* 缩放控制按钮 + 布局切换（tooltip 统一 CommonTooltip，禁用原生 title） */}
       <div className="absolute bottom-2 left-2 flex gap-1">
-        <CommonTooltip content={isBothLayout ? t('embed.layoutSingle') : t('embed.layoutBoth')} position="top">
-          <DsButton variant="ghost"
-            onClick={handleToggleLayout}
-            className={EMBED_CONTROL_BUTTON_CLASS}
-            aria-label={isBothLayout ? t('embed.layoutSingle') : t('embed.layoutBoth')}
-          >
-            <GitFork className={cn('w-3.5 h-3.5', isBothLayout && 'text-primary')} />
-          </DsButton>
-        </CommonTooltip>
-        <CommonTooltip content={t('embed.zoomIn')} position="top">
-          <DsButton variant="ghost"
-            onClick={handleZoomIn}
-            className={EMBED_CONTROL_BUTTON_CLASS}
-            aria-label={t('embed.zoomIn')}
-          >
-            <MagnifyingGlassPlus size={14} />
-          </DsButton>
-        </CommonTooltip>
-        <CommonTooltip content={t('embed.zoomOut')} position="top">
-          <DsButton variant="ghost"
-            onClick={handleZoomOut}
-            className={EMBED_CONTROL_BUTTON_CLASS}
-            aria-label={t('embed.zoomOut')}
-          >
-            <MagnifyingGlassMinus size={14} />
-          </DsButton>
-        </CommonTooltip>
-        <CommonTooltip content={t('embed.fitView')} position="top">
-          <DsButton variant="ghost"
-            onClick={handleFitView}
-            className={EMBED_CONTROL_BUTTON_CLASS}
-            aria-label={t('embed.fitView')}
-          >
-            <Crosshair className="w-3.5 h-3.5" />
-          </DsButton>
-        </CommonTooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DsButton
+              variant="ghost"
+              onClick={handleToggleLayout}
+              className={EMBED_CONTROL_BUTTON_CLASS}
+              aria-label={layoutTooltipText}
+            >
+              <GitFork className={cn('w-3.5 h-3.5', isBothLayout && 'text-primary')} />
+            </DsButton>
+          </TooltipTrigger>
+          <TooltipContent side="top">{layoutTooltipText}</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DsButton
+              variant="ghost"
+              onClick={handleZoomIn}
+              className={EMBED_CONTROL_BUTTON_CLASS}
+              aria-label={t('embed.zoomIn')}
+            >
+              <MagnifyingGlassPlus size={14} />
+            </DsButton>
+          </TooltipTrigger>
+          <TooltipContent side="top">{t('embed.zoomIn')}</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DsButton
+              variant="ghost"
+              onClick={handleZoomOut}
+              className={EMBED_CONTROL_BUTTON_CLASS}
+              aria-label={t('embed.zoomOut')}
+            >
+              <MagnifyingGlassMinus size={14} />
+            </DsButton>
+          </TooltipTrigger>
+          <TooltipContent side="top">{t('embed.zoomOut')}</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DsButton
+              variant="ghost"
+              onClick={handleFitView}
+              className={EMBED_CONTROL_BUTTON_CLASS}
+              aria-label={t('embed.fitView')}
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+            </DsButton>
+          </TooltipTrigger>
+          <TooltipContent side="top">{t('embed.fitView')}</TooltipContent>
+        </Tooltip>
       </div>
     </div>
   );
@@ -459,10 +493,25 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
     parentMindmapId: null,
   });
 
+  // 独立只读 Store 实例：隔离全局 defaultMindMapStore，使节点装饰/图片/完成框精准读取本预览文档
+  const embedStoreRef = useRef<MindMapStoreApi | null>(null);
+  if (!embedStoreRef.current) {
+    embedStoreRef.current = createMindMapStore();
+  }
+  const embedStore = embedStoreRef.current;
+
+  useEffect(() => {
+    return () => {
+      try {
+        embedStore.getState().destroy();
+      } catch {
+        // 忽略销毁阶段异常
+      }
+    };
+  }, [embedStore]);
+
   const targetId = mindmapId || versionId;
 
-  // B-10（轻量失效）：当前导图（非版本快照）在别处被更新时，静默重新拉取预览，
-  // 避免聊天卡片与打开的编辑器短暂不一致。版本引用（mv_）不可变，无需订阅。
   const [reloadNonce, setReloadNonce] = useState(0);
   useEffect(() => {
     if (!targetId || targetId.startsWith('mv_')) return;
@@ -474,31 +523,23 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
     return unwatch;
   }, [targetId]);
 
-  // 计算节点数量
+  // 单次 O(1) 缓存统计导图节点总数，供标题计数、容器高度与大图保护共同复用
   const nodeCount = useMemo(() => {
     if (!state.document?.root) return 0;
-    return countNodes(state.document.root);
+    return getCachedNodeIndex(state.document.root).totalCount;
   }, [state.document]);
 
-  // 根据节点数量计算实际高度
-  const actualHeight = useMemo(() => {
-    if (!state.document?.root) return height;
-    const nodeCount = countNodes(state.document.root);
-    // 节点数超过阈值时使用 2 倍高度
-    return nodeCount > LARGE_MAP_NODE_THRESHOLD ? height * 2 : height;
-  }, [state.document, height]);
+  const actualHeight = nodeCount > LARGE_MAP_NODE_THRESHOLD ? height * 2 : height;
 
-  // 加载思维导图数据
   useEffect(() => {
     let cancelled = false;
 
     const loadMindMap = async () => {
       try {
-        // 静默刷新：已有文档时不回退到 loading 卡片，避免 watch 失效重载闪烁
-        setState(prev => ({ ...prev, loading: !prev.document, error: null }));
+        setState((prev) => ({ ...prev, loading: !prev.document, error: null }));
 
         if (!targetId) {
-          setState(prev => ({ ...prev, loading: false, error: t('embed.notFound') }));
+          setState((prev) => ({ ...prev, loading: false, error: t('embed.notFound') }));
           return;
         }
 
@@ -520,7 +561,7 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
               resourceId: versionMeta.resourceId,
               title: versionMeta.title,
               description: versionMeta.source
-                  ? t('embed.versionSource', { source: versionMeta.source })
+                ? t('embed.versionSource', { source: versionMeta.source })
                 : undefined,
               isFavorite: false,
               defaultView: 'mindmap',
@@ -540,7 +581,7 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
         if (cancelled) return;
 
         if (!metadata && !contentStr) {
-          setState(prev => ({ ...prev, loading: false, error: t('embed.notFound') }));
+          setState((prev) => ({ ...prev, loading: false, error: t('embed.notFound') }));
           return;
         }
 
@@ -553,7 +594,6 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
           }
         }
 
-        // M-068 修复：空内容时渲染默认根节点而非报错，使新建导图可正常预览
         if (!document?.root) {
           document = {
             root: {
@@ -569,69 +609,75 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
           error: null,
           metadata,
           document,
-          // ★ 2026-02-13: 版本引用时保存父导图 ID，用于打开按钮导航
           parentMindmapId: parentMmId,
         });
       } catch (err: unknown) {
         if (cancelled) return;
         console.error('[MindMapEmbed] Load failed:', err);
-        setState(prev => ({ ...prev, loading: false, error: t('embed.loadFailed') }));
+        setState((prev) => ({ ...prev, loading: false, error: t('embed.loadFailed') }));
       }
     };
 
-    loadMindMap();
+    void loadMindMap();
 
     return () => {
       cancelled = true;
     };
   }, [displayTitle, t, targetId, reloadNonce]);
 
-  // 引用定位：解析目标节点，并在只读副本中展开其祖先（不影响导图本身的折叠状态）
+  // 大图自动折叠深层分支 + 引用目标祖先展开（均在只读预览副本上完成）
   const { targetNodeId, previewDocument } = useMemo(() => {
     const doc = state.document;
-    if (!doc?.root || !focusNodeHint) return { targetNodeId: null, previewDocument: doc };
-    const target = resolveMindmapNodeTarget(doc.root, { text: focusNodeHint });
-    if (!target) return { targetNodeId: null, previewDocument: doc };
-    const root = expandAncestorsInTree(doc.root, target.nodeId);
+    if (!doc?.root) return { targetNodeId: null, previewDocument: doc };
+
+    const target = focusNodeHint
+      ? resolveMindmapNodeTarget(doc.root, { text: focusNodeHint })
+      : null;
+
+    let nextRoot = doc.root;
+    if (nodeCount > EMBED_AUTO_COLLAPSE_NODE_THRESHOLD) {
+      nextRoot = collapseDeepBranchesForEmbedPreview(nextRoot, EMBED_AUTO_COLLAPSE_MAX_DEPTH);
+    }
+    if (target) {
+      nextRoot = expandAncestorsInTree(nextRoot, target.nodeId);
+    }
+
     return {
-      targetNodeId: target.nodeId,
-      previewDocument: root === doc.root ? doc : { ...doc, root },
+      targetNodeId: target?.nodeId ?? null,
+      previewDocument: nextRoot === doc.root ? doc : { ...doc, root: nextRoot },
     };
-  }, [state.document, focusNodeHint]);
+  }, [state.document, focusNodeHint, nodeCount]);
 
   const embedStyleId =
     previewDocument?.meta?.renderConfig?.styleId ||
     state.metadata?.theme ||
     'default';
-  const activeTheme = useMindMapTheme(embedStyleId) as EmbedStyleTheme | undefined;
-  const embedThemeVars = useMemo<React.CSSProperties | undefined>(() => {
-    if (!activeTheme) return undefined;
-    const vars: Record<string, string> = {};
-    if (activeTheme.canvas?.background) vars['--mm-bg'] = activeTheme.canvas.background;
-    if (activeTheme.edge?.stroke) vars['--mm-edge'] = activeTheme.edge.stroke;
-    if (activeTheme.edge?.strokeActive) vars['--mm-edge-active'] = activeTheme.edge.strokeActive;
-    const isExplicitDark =
-      activeTheme.id === 'dark' || Boolean(activeTheme.id?.endsWith('-dark'));
-    if (isExplicitDark) {
-      const text = activeTheme.node?.branch?.foreground;
-      const textSecondary = activeTheme.node?.leaf?.foreground;
-      const bgElevated = activeTheme.node?.branch?.background;
-      const border = activeTheme.edge?.stroke;
-      if (text) vars['--mm-text'] = text;
-      if (textSecondary) {
-        vars['--mm-text-secondary'] = textSecondary;
-        vars['--mm-text-muted'] = `color-mix(in srgb, ${textSecondary} 82%, transparent)`;
-      }
-      if (bgElevated) vars['--mm-bg-elevated'] = bgElevated;
-      if (border) vars['--mm-border'] = border;
-    }
-    return vars as React.CSSProperties;
-  }, [activeTheme]);
 
-  // 打开思维导图
+  useEffect(() => {
+    if (!previewDocument) return;
+    embedStore.setState({
+      document: previewDocument,
+      styleId: embedStyleId,
+      reciteMode: false,
+      editingNodeId: null,
+      editingNoteNodeId: null,
+    });
+  }, [embedStore, previewDocument, embedStyleId]);
+
+  const activeTheme = useMindMapTheme(embedStyleId) as EmbedStyleTheme | undefined;
+  const isDark = useMindMapDarkMode();
+  const embedThemeVars = useMemo<React.CSSProperties | undefined>(
+    () => (activeTheme ? buildCanvasThemeVars(activeTheme, isDark) : undefined),
+    [activeTheme, isDark],
+  );
+  const embedThemeContextValue = useStableCanvasThemeContext(
+    embedStyleId,
+    (activeTheme ?? {}) as IStyleTheme,
+    isDark,
+    nodeCount > 120,
+  );
+
   const handleOpen = useCallback(() => {
-    // ★ 2026-02-13 修复：版本引用时跳转到父导图，而不是跳过
-    // 优先使用父导图 ID（版本引用），否则使用当前 targetId（mm_xxx 引用）
     const openId = state.parentMindmapId || (targetId?.startsWith('mv_') ? null : targetId);
     if (!openId) return;
     if (onOpen) {
@@ -639,9 +685,9 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
       return;
     }
     const dstuPath = openId.startsWith('/') ? openId : `/${openId}`;
-    
+
     const navEvent = new CustomEvent('NAVIGATE_TO_VIEW', {
-      detail: { 
+      detail: {
         view: 'learning-hub',
         openResource: dstuPath,
       },
@@ -649,14 +695,13 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
     window.dispatchEvent(navEvent);
   }, [onOpen, targetId, state.parentMindmapId]);
 
-  // 渲染加载状态：模拟「根节点 + 两翼分支」的骨架屏（reduced-motion 下不闪烁）
   if (state.loading) {
     return (
       <div
         className={cn(
           'relative flex flex-col items-center justify-center rounded-lg overflow-hidden',
           'bg-muted/30 border border-border/50',
-          className
+          className,
         )}
         style={{ height }}
         role="status"
@@ -690,14 +735,13 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
     );
   }
 
-  // 渲染错误状态（带重试：重新触发一次数据拉取）
   if (state.error) {
     return (
       <div
         className={cn(
           'flex flex-col items-center justify-center gap-2 rounded-lg',
           'bg-destructive/5 border border-destructive/20',
-          className
+          className,
         )}
         style={{ height }}
         role="alert"
@@ -718,29 +762,32 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
     );
   }
 
-  // 渲染思维导图
+  const resolvedOpenLabel = openLabel ?? t('embed.openInNewWindow');
+
   return (
     <div
       className={cn(
         'mindmap-container relative rounded-lg overflow-hidden',
         'border border-border/50',
         'group',
-        className
+        className,
       )}
       style={{ height: actualHeight, ...embedThemeVars }}
     >
-      {/* ReactFlow 容器 */}
-      <ReactFlowProvider>
-        <MindMapEmbedInner
-          document={previewDocument!}
-          metadata={state.metadata}
-          targetNodeId={targetNodeId}
-          embedStyleId={embedStyleId}
-          theme={activeTheme}
-        />
-      </ReactFlowProvider>
+      <MindMapStoreContext.Provider value={embedStore}>
+        <MindMapThemeContext.Provider value={embedThemeContextValue}>
+          <ReactFlowProvider>
+            <MindMapEmbedInner
+              document={previewDocument!}
+              metadata={state.metadata}
+              targetNodeId={targetNodeId}
+              embedStyleId={embedStyleId}
+              theme={activeTheme}
+            />
+          </ReactFlowProvider>
+        </MindMapThemeContext.Provider>
+      </MindMapStoreContext.Provider>
 
-      {/* 标题栏 */}
       {(state.metadata || displayTitle) && (
         <div className="absolute top-0 left-0 right-0 px-3 py-1.5 bg-gradient-to-b from-[var(--mm-bg)]/85 to-transparent pointer-events-none">
           <span className="text-sm font-medium text-[var(--mm-text)] truncate">
@@ -754,22 +801,24 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
         </div>
       )}
 
-      {/* 打开按钮 */}
       {showOpenButton && (
         <div className="absolute top-2 right-2">
-          <CommonTooltip content={openLabel ?? t('embed.openInNewWindow')} position="left">
-            <DsButton variant="ghost"
-              onClick={handleOpen}
-              className={EMBED_CONTROL_BUTTON_CLASS}
-              aria-label={openLabel ?? t('embed.openInNewWindow')}
-            >
-              <ArrowsOut size={16} />
-            </DsButton>
-          </CommonTooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <DsButton
+                variant="ghost"
+                onClick={handleOpen}
+                className={EMBED_CONTROL_BUTTON_CLASS}
+                aria-label={resolvedOpenLabel}
+              >
+                <ArrowsOut size={16} />
+              </DsButton>
+            </TooltipTrigger>
+            <TooltipContent side="left">{resolvedOpenLabel}</TooltipContent>
+          </Tooltip>
         </div>
       )}
 
-      {/* 底部渐变遮罩 */}
       <div className="absolute bottom-0 left-0 right-0 h-8 bg-gradient-to-t from-[var(--mm-bg)] to-transparent pointer-events-none" />
     </div>
   );

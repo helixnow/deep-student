@@ -10,7 +10,10 @@ import type { MindMapConflictSnapshot } from '../mindmapStoreTypes';
 import { normalizeStyleId } from '../mindmapStoreHelpers';
 import { removeDraftFromStorage } from '../mindmapDraftStorage';
 import { syncMindMapAnchorEdges } from '../../utils/excerptIngest';
-import { reconcileMindMapProjectedFlashcards } from '../../interop/mindmapCardProjection';
+import {
+  cancelPendingMindMapInteropSync,
+  reconcileMindMapProjectedFlashcards,
+} from '../../interop/mindmapCardProjection';
 import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
 
 export const createPersistenceSlice: MindMapSliceCreator<
@@ -68,7 +71,14 @@ export const createPersistenceSlice: MindMapSliceCreator<
       });
 
       try {
-        const { layoutId: savingLayoutId, layoutDirection: savingLayoutDirection, styleId: savingStyleId, edgeType: savingEdgeType } = get();
+        const {
+          layoutId: savingLayoutId,
+          layoutDirection: savingLayoutDirection,
+          styleId: savingStyleId,
+          edgeType: savingEdgeType,
+          spacingTier: savingSpacingTier,
+          taperedEdges: savingTaperedEdges,
+        } = get();
         const docWithViewState = {
           ...document,
           meta: {
@@ -80,7 +90,13 @@ export const createPersistenceSlice: MindMapSliceCreator<
               direction: savingLayoutDirection,
               styleId: savingStyleId,
               edgeType: savingEdgeType,
-              layoutConfig: { ...DEFAULT_LAYOUT_CONFIG, direction: savingLayoutDirection },
+              spacingTier: savingSpacingTier,
+              taperedEdges: savingTaperedEdges,
+              layoutConfig: {
+                ...DEFAULT_LAYOUT_CONFIG,
+                direction: savingLayoutDirection,
+                spacingTier: savingSpacingTier,
+              },
             },
           },
         };
@@ -107,7 +123,8 @@ export const createPersistenceSlice: MindMapSliceCreator<
           }
         });
 
-        // 出处反向链接与闪卡投影：按已保存文档对账（无内核 / IPC 时静默跳过，永不影响保存结果）
+        // 出处反向链接与闪卡投影：取消防抖挂起并按已保存文档立即对账（无内核 / IPC 时静默跳过，永不影响保存结果）
+        cancelPendingMindMapInteropSync(savingMindmapId);
         syncMindMapAnchorEdges(savingMindmapId, document.root, { styleId: savingStyleId });
         reconcileMindMapProjectedFlashcards(savingMindmapId, document.root);
 
@@ -162,6 +179,8 @@ export const createPersistenceSlice: MindMapSliceCreator<
                 layoutDirection: get().layoutDirection,
                 styleId: get().styleId,
                 edgeType: get().edgeType,
+                spacingTier: get().spacingTier,
+                taperedEdges: get().taperedEdges,
               }
             : null;
           // 清除过期本地草稿，避免 loadMindMap 恢复出冲突的旧版本
@@ -261,6 +280,8 @@ export const createPersistenceSlice: MindMapSliceCreator<
         state.layoutDirection = snap.layoutDirection;
         state.styleId = normalizeStyleId(snap.styleId);
         state.edgeType = snap.edgeType;
+        if (snap.spacingTier) state.spacingTier = snap.spacingTier;
+        if (typeof snap.taperedEdges === 'boolean') state.taperedEdges = snap.taperedEdges;
         state.isDirty = true;
         state._documentVersion += 1;
         state.conflictSnapshot = null;

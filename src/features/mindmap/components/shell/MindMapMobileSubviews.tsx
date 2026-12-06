@@ -334,9 +334,19 @@ const MobileMorePanel: React.FC<{
             onClick={closeThen(() => onExport('markdown'))}
           />
           <MobileMenuRow
+            icon={<FileCode size={18} />}
+            label={t('mindmap:export.exportMermaid')}
+            onClick={closeThen(() => onExport('mermaid'))}
+          />
+          <MobileMenuRow
             icon={<TreeStructure size={18} />}
             label={t('mindmap:export.exportOpml')}
             onClick={closeThen(() => onExport('opml'))}
+          />
+          <MobileMenuRow
+            icon={<TreeStructure size={18} />}
+            label={t('mindmap:export.exportFreemind')}
+            onClick={closeThen(() => onExport('freemind'))}
           />
           <MobileMenuRow
             icon={<FileCode size={18} />}
@@ -362,6 +372,11 @@ const MobileMorePanel: React.FC<{
             icon={<FileSvg size={18} />}
             label={t('mindmap:export.svgVector')}
             onClick={closeThen(() => onExport('svg'))}
+          />
+          <MobileMenuRow
+            icon={<FileSvg size={18} />}
+            label={t('mindmap:export.exportPureSvg')}
+            onClick={closeThen(() => onExport('pure-svg'))}
           />
           <MobileMenuRow
             icon={<FilePdf size={18} />}

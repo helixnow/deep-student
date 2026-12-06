@@ -85,51 +85,102 @@ export function expandToNode(
   return result;
 }
 
-/** 折叠所有节点 */
+function mapChildrenPreservingSharing(
+  children: MindMapNode[],
+  mapper: (child: MindMapNode) => MindMapNode,
+): MindMapNode[] {
+  let nextChildren: MindMapNode[] | null = null;
+  for (let i = 0; i < children.length; i++) {
+    const prevChild = children[i];
+    const nextChild = mapper(prevChild);
+    if (nextChild !== prevChild) {
+      if (!nextChildren) {
+        nextChildren = children.slice(0, i);
+      }
+    }
+    if (nextChildren) {
+      nextChildren.push(nextChild);
+    }
+  }
+  return nextChildren ?? children;
+}
+
+/** 折叠所有节点（保留叶子与未变更节点的结构共享，不向叶子写入 collapsed:false） */
 export function collapseAll(root: MindMapNode): MindMapNode {
+  const nextChildren = mapChildrenPreservingSharing(root.children, collapseAllRecursive);
+  const rootNeedsExpand = root.collapsed === true;
+  if (!rootNeedsExpand && nextChildren === root.children) {
+    return root;
+  }
   return {
     ...root,
-    collapsed: false, // 根节点不折叠
-    children: root.children.map(child => collapseAllRecursive(child)),
+    ...(rootNeedsExpand ? { collapsed: false } : {}),
+    children: nextChildren,
   };
 }
 
 function collapseAllRecursive(node: MindMapNode): MindMapNode {
+  if (node.children.length === 0) {
+    if (node.collapsed === true) {
+      return { ...node, collapsed: false };
+    }
+    return node;
+  }
+  const nextChildren = mapChildrenPreservingSharing(node.children, collapseAllRecursive);
+  const needsCollapse = node.collapsed !== true;
+  if (!needsCollapse && nextChildren === node.children) {
+    return node;
+  }
   return {
     ...node,
-    collapsed: node.children.length > 0,
-    children: node.children.map(collapseAllRecursive),
+    collapsed: true,
+    children: nextChildren,
   };
 }
 
-/** 展开所有节点 */
+/** 展开所有节点（仅修改确为折叠的节点，不向未折叠节点或叶子写入 collapsed:false） */
 export function expandAll(root: MindMapNode): MindMapNode {
-  return {
-    ...root,
-    collapsed: false,
-    children: root.children.map(expandAllRecursive),
-  };
+  return expandAllRecursive(root);
 }
 
 function expandAllRecursive(node: MindMapNode): MindMapNode {
+  const nextChildren =
+    node.children.length > 0
+      ? mapChildrenPreservingSharing(node.children, expandAllRecursive)
+      : node.children;
+  const needsExpand = node.collapsed === true;
+  if (!needsExpand && nextChildren === node.children) {
+    return node;
+  }
   return {
     ...node,
-    collapsed: false,
-    children: node.children.map(expandAllRecursive),
+    ...(needsExpand ? { collapsed: false } : {}),
+    children: nextChildren,
   };
 }
 
-/** 展开到指定深度（更深节点折叠） */
+/** 展开到指定深度（更深节点折叠，保留未变更节点与叶子的对象身份） */
 export function expandToDepth(root: MindMapNode, depth: number): MindMapNode {
+  const targetDepth = Math.max(0, Math.floor(depth));
   function expand(node: MindMapNode, currentDepth: number): MindMapNode {
-    const shouldCollapse = currentDepth >= depth && node.children.length > 0;
+    const hasChildren = node.children.length > 0;
+    const shouldCollapse = currentDepth >= targetDepth && hasChildren;
+    const nextChildren = hasChildren
+      ? mapChildrenPreservingSharing(node.children, (child) => expand(child, currentDepth + 1))
+      : node.children;
+    const needsCollapseChange = shouldCollapse
+      ? node.collapsed !== true
+      : node.collapsed === true;
+    if (!needsCollapseChange && nextChildren === node.children) {
+      return node;
+    }
     return {
       ...node,
       collapsed: shouldCollapse,
-      children: node.children.map(child => expand(child, currentDepth + 1)),
+      children: nextChildren,
     };
   }
-  
+
   return expand(root, 0);
 }
 

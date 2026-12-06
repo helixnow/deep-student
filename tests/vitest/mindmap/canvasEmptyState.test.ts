@@ -3,10 +3,16 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 describe('mind map canvas empty-state contract', () => {
-  const source = readFileSync(
-    resolve(process.cwd(), 'src/features/mindmap/components/mindmap/MindMapCanvas.tsx'),
-    'utf-8',
-  );
+  const source = [
+    readFileSync(
+      resolve(process.cwd(), 'src/features/mindmap/components/mindmap/MindMapCanvas.tsx'),
+      'utf-8',
+    ),
+    readFileSync(
+      resolve(process.cwd(), 'src/features/mindmap/components/mindmap/hooks/useCanvasHoverPath.ts'),
+      'utf-8',
+    ),
+  ].join('\n');
 
   it('does not treat a root without children as an empty canvas', () => {
     expect(source).not.toContain('canvas.emptyTitle');

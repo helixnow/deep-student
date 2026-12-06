@@ -1,9 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useTranslation } from 'react-i18next';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
 import { splitTextByRanges } from '../../utils/node/blankRanges';
 import type { BlankRange } from '../../types';
+import { useMindMapFarZoom, useMindMapTranslate } from '../../hooks/useMindMapTheme';
 import { BlankActionPopup } from './BlankActionPopup';
+
+const EMPTY_BLANK_RANGES: BlankRange[] = [];
 
 function getSelectionOffsets(container: HTMLElement, range: Range): { start: number; end: number } | null {
   const fullLength = (container.textContent ?? '').length;
@@ -12,7 +14,6 @@ function getSelectionOffsets(container: HTMLElement, range: Range): { start: num
   const startInside = container.contains(range.startContainer);
   const endInside = container.contains(range.endContainer);
   if (!startInside && !endInside) {
-    // 仅当选区完全跨越整个容器时才允许；否则与本节点无关
     const fullRange = document.createRange();
     fullRange.selectNodeContents(container);
     const startsBefore =
@@ -24,8 +25,6 @@ function getSelectionOffsets(container: HTMLElement, range: Range): { start: num
 
   let start = 0;
   if (startInside) {
-    // WebKit may expose element-boundary containers for a visual text selection.
-    // Measuring the prefix ranges works for both element and text-node boundaries.
     const startRange = document.createRange();
     startRange.selectNodeContents(container);
     startRange.setEnd(range.startContainer, range.startOffset);
@@ -56,6 +55,8 @@ interface BlankedTextProps {
   /** 非背诵时也允许选区弹出「加粗 | 标记挖空」 */
   allowSelectionActions?: boolean;
   isBold?: boolean;
+  /** 远景缩放（zoom < 0.45）下跳过挂载 IntersectionObserver，避免鸟瞰总览误计已呈现统计 */
+  isFarZoom?: boolean;
   onRevealBlank?: (rangeIndex: number) => void;
   /**
    * 背诵会话统计的「实际呈现」信号：遮盖态挖空渲染进视口并驻留
@@ -70,13 +71,14 @@ interface BlankedTextProps {
   style?: React.CSSProperties;
 }
 
-export const BlankedText: React.FC<BlankedTextProps> = ({
+const BlankedTextComponent: React.FC<BlankedTextProps> = ({
   text,
   blankedRanges,
   revealedIndices,
   reciteMode,
   allowSelectionActions = false,
   isBold = false,
+  isFarZoom: isFarZoomProp,
   onRevealBlank,
   onBlanksPresented,
   onAddBlank,
@@ -85,7 +87,8 @@ export const BlankedText: React.FC<BlankedTextProps> = ({
   className,
   style,
 }) => {
-  const { t } = useTranslation('mindmap');
+  const t = useMindMapTranslate();
+  const isFarZoom = useMindMapFarZoom(isFarZoomProp);
   const containerRef = useRef<HTMLSpanElement>(null);
   const selectionFrameRef = useRef<number | null>(null);
   const [popup, setPopup] = useState<{
@@ -97,11 +100,14 @@ export const BlankedText: React.FC<BlankedTextProps> = ({
     overlappingRangeIndex: number;
   } | null>(null);
 
-  const segments = splitTextByRanges(text, blankedRanges || []);
+  const segments = useMemo(
+    () => splitTextByRanges(text, blankedRanges || EMPTY_BLANK_RANGES),
+    [text, blankedRanges],
+  );
 
   // 「实际呈现」信号：遮盖态挖空在视口内稳定驻留后上报一次。
-  // 用逗号串做依赖键，避免每次渲染新数组导致 effect 反复重挂。
-  const coveredIndicesKey = reciteMode && onBlanksPresented
+  // 远景鸟瞰（isFarZoom）下不启用观察器，避免缩小看全局时数百个不可读微缩空被误记为已呈现。
+  const coveredIndicesKey = reciteMode && !isFarZoom && onBlanksPresented
     ? segments
       .filter((seg) => seg.isBlanked && !(revealedIndices?.[seg.rangeIndex] ?? false))
       .map((seg) => seg.rangeIndex)
@@ -110,7 +116,7 @@ export const BlankedText: React.FC<BlankedTextProps> = ({
   const onBlanksPresentedRef = useRef(onBlanksPresented);
   onBlanksPresentedRef.current = onBlanksPresented;
   useEffect(() => {
-    if (!reciteMode || coveredIndicesKey === '') return;
+    if (!reciteMode || isFarZoom || coveredIndicesKey === '') return;
     const element = containerRef.current;
     if (!element || typeof IntersectionObserver === 'undefined') return;
     const indices = coveredIndicesKey.split(',').map(Number);
@@ -132,7 +138,7 @@ export const BlankedText: React.FC<BlankedTextProps> = ({
       observer.disconnect();
       if (dwellTimer != null) window.clearTimeout(dwellTimer);
     };
-  }, [reciteMode, coveredIndicesKey]);
+  }, [reciteMode, isFarZoom, coveredIndicesKey]);
 
   const selectionEnabled = !!onAddBlank && (reciteMode || allowSelectionActions);
   const selectableTextStyle: React.CSSProperties = selectionEnabled
@@ -181,7 +187,6 @@ export const BlankedText: React.FC<BlankedTextProps> = ({
 
   const scheduleSelectionPopup = useCallback((e?: React.MouseEvent | React.PointerEvent) => {
     if (!selectionEnabled) return;
-    // 非背诵态下双击用于进入节点编辑，不弹选区气泡抢夺焦点
     if (!reciteMode && e && 'detail' in e && e.detail >= 2) {
       setPopup(null);
       return;
@@ -236,8 +241,6 @@ export const BlankedText: React.FC<BlankedTextProps> = ({
     setPopup(null);
   }, []);
 
-  // 选区模式下阻止 mousedown 冒泡，防止 ReactFlow 将文本选择拦截为节点拖拽；
-  // 非背诵态双击（detail >= 2）放行，保证双击挖空节点能正常触发进入编辑。
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     if (selectionEnabled && (reciteMode || e.detail < 2)) {
       e.stopPropagation();
@@ -249,6 +252,10 @@ export const BlankedText: React.FC<BlankedTextProps> = ({
       e.stopPropagation();
     }
   }, [selectionEnabled, reciteMode]);
+
+  const revealBlankLabel = onRevealBlank
+    ? t('recite.revealBlank', { defaultValue: '揭示挖空' })
+    : undefined;
 
   return (
     <>
@@ -282,7 +289,6 @@ export const BlankedText: React.FC<BlankedTextProps> = ({
 
           const isRevealed = revealedIndices?.[seg.rangeIndex] ?? false;
 
-          // 非背诵：挖空区间用下划虚线标记，不遮挡正文
           if (!reciteMode) {
             return (
               <span
@@ -315,10 +321,9 @@ export const BlankedText: React.FC<BlankedTextProps> = ({
             <span
               key={i}
               data-blank-state="covered"
-              // 遮罩可键盘揭示（Tab 到遮罩 → Enter / 空格），读屏读作「揭示挖空」按钮
               role={onRevealBlank ? 'button' : undefined}
               tabIndex={onRevealBlank ? 0 : undefined}
-              aria-label={onRevealBlank ? t('recite.revealBlank', { defaultValue: '揭示挖空' }) : undefined}
+              aria-label={revealBlankLabel}
               className="rounded-sm px-0.5 cursor-pointer select-none transition-colors duration-200 motion-reduce:transition-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--mm-warning)]"
               style={{
                 backgroundColor: 'color-mix(in srgb, currentColor 82%, transparent)',
@@ -357,3 +362,6 @@ export const BlankedText: React.FC<BlankedTextProps> = ({
     </>
   );
 };
+
+export const BlankedText = React.memo(BlankedTextComponent);
+BlankedText.displayName = 'BlankedText';
