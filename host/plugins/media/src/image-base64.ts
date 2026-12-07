@@ -208,12 +208,12 @@ export async function getNoteExportImageAsBase64(
   if (vfsMatch !== null) {
     const fileId = vfsMatch[1]!;
     if (deps.vfsDatabase === undefined) {
-      throw new ImageBase64Error(AppError.configuration('VFS 数据库未提供，无法读取 vfs:// 图片资产'));
+      throw new ImageBase64Error(AppError.configuration('图片资源库尚未就绪，暂时无法读取笔记图片'));
     }
     const conn = deps.vfsDatabase.getConnSafe();
     const record = resolveVfsImageLookup(conn, fileId);
     if (record === null) {
-      throw new ImageBase64Error(AppError.not_found(`VFS 图片不存在: ${fileId}`));
+      throw new ImageBase64Error(AppError.not_found(`未找到笔记中的图片: ${fileId}`));
     }
     const mime = strictWhitelistedImageMime(
       record.blobRelativePath ?? record.fileName,
@@ -225,27 +225,27 @@ export async function getNoteExportImageAsBase64(
     if (record.blobRelativePath !== null) {
       const blobPath = containedBlobPath(deps.vfsDatabase.blobsDir(), record.blobRelativePath, realpathSync);
       if (blobPath === null || !existsSync(blobPath)) {
-        throw new ImageBase64Error(AppError.not_found(`VFS 图片 Blob 不存在: ${fileId}`));
+        throw new ImageBase64Error(AppError.not_found(`图片文件已丢失或尚未同步完成: ${fileId}`));
       }
       const stat = statSync(blobPath);
       if (!stat.isFile()) {
-        throw new ImageBase64Error(AppError.validation('VFS 图片路径不是普通文件'));
+        throw new ImageBase64Error(AppError.validation('图片文件路径无效，无法导出'));
       }
       if (stat.size > MAX_NOTE_EXPORT_IMAGE_BYTES) {
-        throw new ImageBase64Error(AppError.validation('VFS 图片超过 50 MB 导出上限'));
+        throw new ImageBase64Error(AppError.validation('图片体积超过 50 MB 导出上限'));
       }
       const bytes = await readFile(blobPath);
       return `data:${mime};base64,${bytes.toString('base64')}`;
     }
     if (record.inlineData !== null) {
       if (record.inlineData.length > MAX_INLINE_IMAGE_BASE64_CHARS) {
-        throw new ImageBase64Error(AppError.validation('VFS 内联图片超过 50 MB 导出上限'));
+        throw new ImageBase64Error(AppError.validation('内联图片体积超过 50 MB 导出上限'));
       }
       return record.inlineData.startsWith('data:')
         ? record.inlineData
         : `data:${mime};base64,${record.inlineData}`;
     }
-    throw new ImageBase64Error(AppError.not_found(`VFS 图片无可用数据: ${fileId}`));
+    throw new ImageBase64Error(AppError.not_found(`图片内容为空或已损坏: ${fileId}`));
   }
 
   let base: string;

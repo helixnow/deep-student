@@ -55,8 +55,8 @@ export default tseslint.config(
       'no-empty': ['error', { allowEmptyCatch: true }],
 
       // ============================================================
-      // AGENTS.md 组件规范检查规则
-      // 参见: AGENTS.md
+      // 前端组件与界面规范检查规则
+      // 参见: docs/CODE_STYLE.md 与 docs/frontend/README.md
       // ============================================================
 
       // 1. 禁止使用 shadcn Button - 必须使用 DsButton
@@ -67,19 +67,19 @@ export default tseslint.config(
           // === Button 相关 ===
           {
             name: '@/components/ui/shad/Button',
-            message: '❌ 禁止使用 shadcn Button。请使用 DsButton (@/components/ui/DsButton)。参见 AGENTS.md 规范。'
+            message: '禁止使用 shadcn Button。请使用 DsButton (@/components/ui/DsButton)。参见 docs/frontend/README.md 规范。'
           },
           {
             name: '@/components/ui/button',
             importNames: ['Button'],
-            message: '❌ 禁止使用 shadcn Button。请使用 DsButton (@/components/ui/DsButton)。参见 AGENTS.md 规范。'
+            message: '禁止使用 shadcn Button。请使用 DsButton (@/components/ui/DsButton)。参见 docs/frontend/README.md 规范。'
           }
         ],
         patterns: [
           // Button 模式匹配（相对路径导入）
           {
             group: ['**/shad/Button', '**/shad/Button.tsx'],
-            message: '❌ 禁止使用 shadcn Button。请使用 DsButton (@/components/ui/DsButton)。参见 AGENTS.md 规范。'
+            message: '禁止使用 shadcn Button。请使用 DsButton (@/components/ui/DsButton)。参见 docs/frontend/README.md 规范。'
           }
         ]
       }],
@@ -93,7 +93,7 @@ export default tseslint.config(
         'warn',
         {
           selector: "CallExpression[callee.property.name='addEventListener'][callee.object.name=/^(window|document)$/]",
-          message: '❌ 禁止裸 window/document.addEventListener。请使用 @/events（dispatchAppEvent / useAppEvent / addAppEventListener）或 useEventRegistry。'
+          message: '禁止裸 window/document.addEventListener。请使用 @/events（dispatchAppEvent / useAppEvent / addAppEventListener）或 useEventRegistry。参见 docs/CODE_STYLE.md。'
         }
       ],
 
@@ -140,7 +140,7 @@ export default tseslint.config(
   // 例外配置：允许在特定目录使用受限组件
   // ============================================================
   
-  // 调试面板插件目录（根据 AGENTS.md 允许使用 shadcn Button 和原生组件）
+  // 调试面板插件目录（允许使用 shadcn Button 和原生组件，见 docs/frontend/README.md）
   {
     files: ['src/debug-panel/plugins/**/*.{ts,tsx}'],
     rules: {
@@ -214,7 +214,7 @@ export default tseslint.config(
         'error',
         {
           selector: "CallExpression[callee.property.name='addEventListener'][callee.object.name=/^(window|document)$/]",
-          message: '❌ App.tsx 已迁移至 @/events / useEventRegistry，禁止新增裸 window/document.addEventListener。'
+          message: 'App.tsx 已迁移至 @/events / useEventRegistry，禁止新增裸 window/document.addEventListener。参见 docs/CODE_STYLE.md。'
         }
       ]
     }

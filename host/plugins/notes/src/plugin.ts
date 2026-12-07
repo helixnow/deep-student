@@ -137,6 +137,7 @@ export function createNotesPlugin(options: NotesPluginOptions = {}): HostPlugin 
     const repos = ctx.get('vfsRepo') as VfsReposService;
     configureNoteResourceRepos({
       noteOwnerWrites: repos.noteOwnerWrites,
+      files: repos.files,
       resources: repos.resources,
       indexStates: repos.indexStates,
       embeddingUnits: repos.embeddingUnits,

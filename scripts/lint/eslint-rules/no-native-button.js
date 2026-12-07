@@ -1,13 +1,13 @@
 /**
  * ESLint 自定义规则：禁止使用原生 <button> 元素
- * 
- * 根据 AGENTS.md 规范，所有按钮必须使用 DsButton 组件。
- * 
+ *
+ * 根据 docs/frontend/README.md 与 docs/CODE_STYLE.md 规范，所有按钮必须使用 DsButton 组件。
+ *
  * @example
- * // ❌ 错误
+ * // 错误写法
  * <button onClick={handleClick}>点击</button>
- * 
- * // ✅ 正确
+ *
+ * // 正确写法
  * <DsButton onClick={handleClick}>点击</DsButton>
  */
 
@@ -20,7 +20,7 @@ export default {
       recommended: true,
     },
     messages: {
-      noNativeButton: '❌ 禁止使用原生 <button> 元素。请使用 DsButton (@/components/ui/DsButton)。参见 AGENTS.md 规范。',
+      noNativeButton: '禁止使用原生 <button> 元素。请使用 DsButton (@/components/ui/DsButton)。参见 docs/frontend/README.md 规范。',
     },
     schema: [], // 无配置选项
   },

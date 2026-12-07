@@ -748,4 +748,13 @@ export class BlobRepo implements BlobRepository {
     }
     if (removed > 0) logInfo(`[VFS::BlobRepo] Removed ${removed} stale temp files from blobs dir`);
   }
+
+  getBlobRelativePath(conn: SqlExecutor, hash: string): string | null {
+    return readBlobRelativePath(conn, hash);
+  }
+}
+
+/** Owner read of `blobs.relative_path` by hash; returns null when absent. */
+export function readBlobRelativePath(conn: SqlExecutor, hash: string): string | null {
+  return conn.pluck<string>('SELECT relative_path FROM blobs WHERE hash = ?1', [hash]) ?? null;
 }

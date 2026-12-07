@@ -530,7 +530,7 @@ export class MindmapRepo implements MindmapRepository {
     }
 
     let afterVersion: VfsMindMapVersion | null = null;
-    if (snapshotAfter) {
+    if (snapshotAfter && contentChanged) {
       let finalContent: string | null = null;
       if (finalNormalizedContent !== null) {
         finalContent = finalNormalizedContent;
@@ -813,10 +813,16 @@ export class MindmapRepo implements MindmapRepository {
 
   setFavoriteWithConn(conn: SqlExecutor, mindmapId: string, isFavorite: boolean): void {
     databaseResult(() => {
-      const affected = conn.run(
+      const row = conn.get<{ is_favorite: number | bigint | null }>(
+        'SELECT is_favorite FROM mindmaps WHERE id = ?1 AND deleted_at IS NULL',
+        [mindmapId],
+      );
+      if (row === undefined) throw notFound('MindMap', mindmapId);
+      if ((Number(row.is_favorite ?? 0) !== 0) === isFavorite) return;
+      conn.run(
         'UPDATE mindmaps SET is_favorite = ?1 WHERE id = ?2 AND deleted_at IS NULL',
-        [isFavorite ? 1 : 0, mindmapId]).changes;
-      if (affected === 0) throw notFound('MindMap', mindmapId);
+        [isFavorite ? 1 : 0, mindmapId],
+      );
     });
   }
 

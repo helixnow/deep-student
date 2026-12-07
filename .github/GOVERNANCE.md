@@ -11,7 +11,7 @@ DeepStudent follows a transparent, trunk-based open-source governance model.
 
 ## Public Repository Surface Policy
 
-`helixnow/deep-student` contains **only** product source code, runtime/test fixtures, build & release configs, and user/contributor documentation. Internal roadmaps, competitor research, private benchmarks, and scratch process logs belong outside this repository and are blocked in CI by `npm run check:public-surface`.
+`helixnow/deep-student` contains **only** product source code, runtime/test fixtures, build & release configs, and user/contributor documentation. Unrelated scratch files, process logs, and ad-hoc scripts are rejected in CI by `npm run check:public-surface`.
 
 ## Roles & Decision Making
 

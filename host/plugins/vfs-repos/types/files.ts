@@ -33,6 +33,16 @@ export interface ReplaceFileContentOutcome {
   file: VfsFile;
   previousBlobHash: string | null;
 }
+export interface VfsImageAssetLookup {
+  readonly fileId: string;
+  readonly resourceId: string | null;
+  readonly fileName: string;
+  readonly fileType: string;
+  readonly mimeType: string | null;
+  readonly blobRelativePath: string | null;
+  readonly blobMimeType: string | null;
+  readonly inlineData: string | null;
+}
 export interface FileRepository {
   createFile(conn: SqlExecutor, sha256: string, fileName: string, size: number, fileType: string,
     mimeType?: string | null, blobHash?: string | null, originalPath?: string | null): VfsFile;
@@ -124,6 +134,8 @@ export interface FileRepository {
    * `[QuestionImport] ensure_vfs_file: 创建 file 条目失败: {e}` warn and `None` fallback.
    */
   ensureFileForBlobWithConn(conn: SqlExecutor, blobHash: string, fileName: string, mime: string): string;
+  getFileBlobHash?(conn: SqlExecutor, fileId: string): string | null;
+  lookupVfsImageAsset?(conn: SqlExecutor, idOrResourceId: string, options?: { probeTables?: boolean }): VfsImageAssetLookup | null;
 }
 export type VfsResourceType =
   | 'note' | 'textbook' | 'exam' | 'translation' | 'essay' | 'image'

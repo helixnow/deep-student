@@ -13,6 +13,7 @@ import { NotesExporterError } from '../repository/exporter.ts';
 import { AssetError } from '../repository/assets.ts';
 import { noteFormatRepository } from '../repository/format.ts';
 import { invalid, NoteDocumentError } from '../repository/errors.ts';
+import { notesLog } from '../repository/log.ts';
 import { noteRepository } from '../repository/notes.ts';
 
 export function errorMessage(error: unknown): string {
@@ -118,8 +119,8 @@ export function materializeImportSource(rawPath: string): MaterializedImportSour
       disposed = true;
       try {
         staged.dispose();
-      } catch {
-        // Best-effort cleanup of temp staged upload file.
+      } catch (disposeError) {
+        notesLog.debugError('[notes] staged upload cleanup failed', disposeError);
       }
     };
     const stagedPath = staged.path();

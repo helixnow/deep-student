@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from '../../../plat
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { notesLocalRuntime } from '../src/local-runtime.ts';
 import { extractAssetRefs, noteRevisionRepository } from './revisions.ts';
+import { noteResourceRepos, vfsRepoCall } from './resource-deps.ts';
 import { decodeJson } from './json.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 
@@ -253,8 +254,14 @@ export function scanOrphanAssets(
   const refs = new Set<string>();
   let contents: Array<{ data: string }>;
   try {
-    contents = conn.all<{ data: string }>(
-      "SELECT COALESCE(r.data, '') AS data FROM notes n JOIN resources r ON r.id = n.resource_id");
+    const noteRows = conn.all<{ resource_id: string }>('SELECT resource_id FROM notes');
+    const dataMap = vfsRepoCall(
+      () => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(
+        conn,
+        noteRows.map((row) => row.resource_id),
+      ),
+    );
+    contents = noteRows.map((row) => ({ data: dataMap.get(row.resource_id) ?? '' }));
   } catch (error) {
     // Rust: `AppError::database(e.to_string())` for prepare/query failures.
     throw new AssetError('database', message(error));
@@ -445,14 +452,19 @@ export function collectImportedAssetDeletionCandidatesForNotes(
     for (let start = 0; start < uniqueIds.length; start += CHUNK_SIZE) {
       const chunk = uniqueIds.slice(start, start + CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(', ');
-      const noteRows = conn.all<{ data: string | null; props: string | null }>(
-        `SELECT COALESCE(r.data, '') AS data, n.props AS props
-           FROM notes n
-           LEFT JOIN resources r ON r.id = n.resource_id
-          WHERE n.id IN (${placeholders})`,
+      const noteRows = conn.all<{ resource_id: string; props: string | null }>(
+        `SELECT resource_id, props
+           FROM notes
+          WHERE id IN (${placeholders})`,
         chunk,
       );
-      for (const row of noteRows) scanTextAndProps(row.data, row.props);
+      const dataMap = vfsRepoCall(
+        () => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(
+          conn,
+          noteRows.map((row) => row.resource_id),
+        ),
+      );
+      for (const row of noteRows) scanTextAndProps(dataMap.get(row.resource_id) ?? '', row.props);
 
       const revRows = conn.all<{ content_md: string; props_json: string | null; asset_refs_json: string }>(
         `SELECT content_md, props_json, asset_refs_json

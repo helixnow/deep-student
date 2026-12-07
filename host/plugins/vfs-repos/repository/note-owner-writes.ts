@@ -62,4 +62,62 @@ export class NoteOwnerWritesRepo implements NoteOwnerWrites {
         VALUES ('maintenance.note_links_backfill_done', 'true', ?1)`, [updatedAtMs]);
     });
   }
+
+  readResourceDataByIdWithConn(conn: SqlExecutor, resourceId: string): { hash: string; data: string } | null {
+    return databaseResult(() => {
+      const row = conn.get<{ hash: string; data: string | null }>(
+        'SELECT hash, data FROM resources WHERE id = ?',
+        [resourceId],
+      );
+      if (row === undefined) return null;
+      return { hash: row.hash, data: row.data ?? '' };
+    });
+  }
+
+  readResourceDataMapWithConn(conn: SqlExecutor, resourceIds: readonly string[]): Map<string, string> {
+    return databaseResult(() => {
+      const map = new Map<string, string>();
+      const unique = [...new Set(resourceIds.filter((id) => id.length > 0))];
+      if (unique.length === 0) return map;
+      const BATCH = 100;
+      for (let start = 0; start < unique.length; start += BATCH) {
+        const chunk = unique.slice(start, start + BATCH);
+        const placeholders = chunk.map(() => '?').join(', ');
+        for (const row of conn.all<{ id: string; data: string | null }>(
+          `SELECT id, data FROM resources WHERE id IN (${placeholders})`,
+          chunk,
+        )) {
+          map.set(row.id, row.data ?? '');
+        }
+      }
+      return map;
+    });
+  }
+
+  findResourceIdsByDataLikeWithConn(conn: SqlExecutor, likePattern: string): Set<string> {
+    return databaseResult(() => {
+      const rows = conn.all<{ id: string }>(
+        "SELECT id FROM resources WHERE COALESCE(data, '') LIKE ? ESCAPE '\\'",
+        [likePattern],
+      );
+      return new Set(rows.map((row) => row.id));
+    });
+  }
+
+  listNoteResourceIdsByNoteIdWithConn(conn: SqlExecutor, noteId: string): string[] {
+    return databaseResult(() =>
+      conn
+        .all<{ id: string }>("SELECT id FROM resources WHERE source_id = ? AND source_table = 'notes'", [noteId])
+        .map((row) => row.id),
+    );
+  }
+
+  isNoteLinksBackfillDoneWithConn(conn: SqlExecutor): boolean {
+    return databaseResult(() => {
+      const row = conn.get<{ value: string }>(
+        "SELECT value FROM vfs_indexing_config WHERE key = 'maintenance.note_links_backfill_done'",
+      );
+      return row?.value === 'true';
+    });
+  }
 }

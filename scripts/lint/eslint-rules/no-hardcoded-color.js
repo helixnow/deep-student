@@ -20,10 +20,10 @@
  * 本轮 warn，存量由 config/lint-ratchet-baseline.json 冻结。
  *
  * @example
- * // ❌ 错误
+ * // 错误
  * <div className="bg-[#1e1e1e]" />
  * <div style={{ color: '#333', background: 'rgba(0,0,0,0.5)' }} />
- * // ✅ 正确
+ * // 正确
  * <div className="bg-muted text-foreground" />
  * <div style={{ color: 'hsl(var(--foreground))' }} />
  */
@@ -64,12 +64,12 @@ export default {
     },
     messages: {
       hardcodedColor:
-        '❌ 硬编码颜色 "{{value}}"。它不随主题/暗色模式切换。'
-        + '请改用主题 token 类（bg-muted / text-foreground / border-border …）'
+        '硬编码颜色 "{{value}}"。它不随主题/暗色模式切换。'
+        + '请改用主题 token 类（bg-muted / text-foreground / border-border …，见 docs/frontend/README.md）'
         + '或 CSS 变量（hsl(var(--primary))）。',
       arbitraryColorClass:
-        '❌ Tailwind 任意值颜色类 "{{value}}"。它不随主题/暗色模式切换。'
-        + '请改用 tailwind.config.js 中的语义色（bg-primary / text-muted-foreground …），'
+        'Tailwind 任意值颜色类 "{{value}}"。它不随主题/暗色模式切换。'
+        + '请改用 docs/frontend/README.md 中的语义色（bg-primary / text-muted-foreground …），'
         + '确需任意值时写 bg-[hsl(var(--x))]。',
     },
     schema: [],

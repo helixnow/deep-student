@@ -10,6 +10,7 @@ import { decodeJson, decodeJsonExact, NoteSerializationError } from './json.ts';
 import { noteTransaction } from './transaction.ts';
 import { noteFormatRepository } from './format.ts';
 import { noteRepository } from './notes.ts';
+import { noteResourceRepos, vfsRepoCall } from './resource-deps.ts';
 import { blocks, marker, roots } from '../src/structure.ts';
 import { now, nowEpochNanos, parseRfc3339, toRfc3339Opts } from '../../../platform/time/index.ts';
 import { rustTrim, takeChars } from '../../../platform/util/index.ts';
@@ -201,7 +202,11 @@ export const noteRevisionRepository = {
     const note = noteRepository.getNoteIncludingDeleted(noteId, conn, true);
     if (note === null) missing(noteId);
     const props = note.props === null ? undefined : note.props;
-    const content = conn.one<{ data: string }>('SELECT data FROM resources WHERE id=?1', [note.resourceId]).data;
+    const resource = vfsRepoCall(
+      () => noteResourceRepos().noteOwnerWrites.readResourceDataByIdWithConn(conn, note.resourceId),
+    );
+    if (resource === null) throw new NoteDatabaseError(`Resource not found: ${note.resourceId}`);
+    const content = resource.data;
     const format = noteFormatRepository.get(conn, noteId);
     const latest = conn.get<{ version_id: string; edit_bucket: number; created_at: string }>(
       'SELECT version_id, edit_bucket, created_at FROM note_document_revisions WHERE note_id=?1 ORDER BY seq DESC LIMIT 1', [noteId]);
@@ -314,7 +319,9 @@ export const noteRevisionRepository = {
   setPinned(conn: SqlExecutor, noteId: string, versionId: string, pinned: boolean): NoteRevisionSummary {
     return this.transaction(conn, () => {
       const revision = this.get(conn, noteId, versionId);
-      conn.run('UPDATE note_document_revisions SET pinned=?1 WHERE note_id=?2 AND version_id=?3', [pinned, noteId, versionId]);
+      if (revision.pinned !== pinned) {
+        conn.run('UPDATE note_document_revisions SET pinned=?1 WHERE note_id=?2 AND version_id=?3', [pinned, noteId, versionId]);
+      }
       return { ...summary(revision), pinned };
     });
   },
@@ -326,7 +333,9 @@ export const noteRevisionRepository = {
   readAndPin(conn: SqlExecutor, noteId: string, versionId: string, exactProps: boolean): ExactRevision {
     return this.transaction(conn, () => {
       const revision = this.read(conn, noteId, versionId, exactProps);
-      conn.run('UPDATE note_document_revisions SET pinned=1 WHERE version_id=?1', [versionId]);
+      if (!revision.pinned) {
+        conn.run('UPDATE note_document_revisions SET pinned=1 WHERE version_id=?1', [versionId]);
+      }
       return { ...revision, pinned: true };
     });
   },
@@ -344,7 +353,7 @@ export const noteRevisionRepository = {
       });
       const content = this.selectedContent(revision, selection);
       const currentId = this.snapshot(conn, noteId, 'before_restore');
-      conn.run('UPDATE note_document_revisions SET pinned=1 WHERE version_id=?1', [currentId]);
+      conn.run('UPDATE note_document_revisions SET pinned=1 WHERE version_id=?1 AND pinned=0', [currentId]);
       const base = takeChars(revision.title, 450);
       const title = noteRepository.generateUniqueNoteTitle(conn, `${base}（历史副本）`, null);
       const note = noteRepository.createNoteInFolder({ title, content, tags: revision.tags }, null, conn);
@@ -428,11 +437,16 @@ export const noteRevisionRepository = {
   },
 
   current(conn: SqlExecutor, noteId: string): NoteHistoryCurrent {
-    const row = conn.get<{ data: string; updated_at: string; title: string }>(
-      `SELECT r.data, n.updated_at, n.title FROM notes n JOIN resources r ON r.id=n.resource_id
-       WHERE n.id=?1 AND n.deleted_at IS NULL`, [noteId]);
-    if (row === undefined) invalid('Current note missing or deleted');
-    return { content_md: row.data, updated_at: row.updated_at, title: row.title };
+    const noteRow = conn.get<{ resource_id: string; updated_at: string; title: string }>(
+      'SELECT resource_id, updated_at, title FROM notes WHERE id=?1 AND deleted_at IS NULL',
+      [noteId],
+    );
+    if (noteRow === undefined) invalid('Current note missing or deleted');
+    const resource = vfsRepoCall(
+      () => noteResourceRepos().noteOwnerWrites.readResourceDataByIdWithConn(conn, noteRow.resource_id),
+    );
+    if (resource === null) invalid('Current note missing or deleted');
+    return { content_md: resource.data, updated_at: noteRow.updated_at, title: noteRow.title };
   },
 
   setRetention(conn: SqlExecutor, policy: { edit_bucket_seconds: number; max_edit_versions: number | null }): { edit_bucket_seconds: number; max_edit_versions: number | null } {
@@ -479,14 +493,24 @@ export const noteRevisionRepository = {
 
   retainedAssetPaths(conn: SqlExecutor): Set<string> {
     const paths = new Set<string>();
-    for (const row of conn.all<{ data: string | null; props: string | null }>(
-      `SELECT COALESCE(r.data, '') AS data, n.props
-       FROM notes n JOIN resources r ON r.id = n.resource_id
-       WHERE INSTR(COALESCE(r.data, ''), 'notes_assets') > 0
-          OR (n.props IS NOT NULL AND INSTR(n.props, 'notes_assets') > 0)`)) {
-      const props: unknown = row.props === null ? null : decodeJson(row.props);
-      for (const ref of documentAssetRefs(row.data ?? '', props)) {
-        if (ref.kind === 'notes_asset') paths.add(ref.value);
+    const assetResourceIds = vfsRepoCall(
+      () => noteResourceRepos().noteOwnerWrites.findResourceIdsByDataLikeWithConn(conn, '%notes_assets%'),
+    );
+    const candidateNotes = conn.all<{ resource_id: string; props: string | null }>(
+      'SELECT resource_id, props FROM notes',
+    ).filter((row) => assetResourceIds.has(row.resource_id) || (row.props !== null && row.props.includes('notes_assets')));
+    if (candidateNotes.length > 0) {
+      const noteDataMap = vfsRepoCall(
+        () => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(
+          conn,
+          candidateNotes.filter((row) => assetResourceIds.has(row.resource_id)).map((row) => row.resource_id),
+        ),
+      );
+      for (const row of candidateNotes) {
+        const props: unknown = row.props === null ? null : decodeJson(row.props);
+        for (const ref of documentAssetRefs(noteDataMap.get(row.resource_id) ?? '', props)) {
+          if (ref.kind === 'notes_asset') paths.add(ref.value);
+        }
       }
     }
     for (const row of conn.all<{ asset_refs_json: string }>(
@@ -501,11 +525,17 @@ export const noteRevisionRepository = {
         if (ref.kind === 'notes_asset') paths.add(ref.value);
       }
     }
-    for (const row of conn.all<{ data: string }>(
-      `SELECT DISTINCT r.data FROM note_learning_relations l JOIN resources r ON r.id=l.resource_id
-       WHERE r.data IS NOT NULL AND INSTR(r.data, 'notes_assets') > 0`)) {
-      for (const ref of extractAssetRefs(row.data)) {
-        if (ref.kind === 'notes_asset') paths.add(ref.value);
+    const relResourceIds = conn.all<{ resource_id: string }>(
+      'SELECT DISTINCT resource_id FROM note_learning_relations',
+    ).map((row) => row.resource_id).filter((id) => assetResourceIds.has(id));
+    if (relResourceIds.length > 0) {
+      const relDataMap = vfsRepoCall(
+        () => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(conn, relResourceIds),
+      );
+      for (const data of relDataMap.values()) {
+        for (const ref of extractAssetRefs(data)) {
+          if (ref.kind === 'notes_asset') paths.add(ref.value);
+        }
       }
     }
     return paths;
@@ -532,21 +562,37 @@ export const noteRevisionRepository = {
         return true;
       }
     }
-    for (const row of conn.all<{ data: string | null; props: string | null }>(
-      `SELECT COALESCE(r.data, '') AS data, n.props
-       FROM notes n JOIN resources r ON r.id = n.resource_id
-       WHERE INSTR(COALESCE(r.data, ''), 'notes_assets') > 0
-          OR (n.props IS NOT NULL AND INSTR(n.props, 'notes_assets') > 0)`)) {
-      const props: unknown = row.props === null ? null : decodeJson(row.props);
-      if (documentAssetRefs(row.data ?? '', props).some((ref) => ref.kind === 'notes_asset' && ref.value === path)) {
-        return true;
+    const assetResourceIds = vfsRepoCall(
+      () => noteResourceRepos().noteOwnerWrites.findResourceIdsByDataLikeWithConn(conn, '%notes_assets%'),
+    );
+    const candidateNotes = conn.all<{ resource_id: string; props: string | null }>(
+      'SELECT resource_id, props FROM notes',
+    ).filter((row) => assetResourceIds.has(row.resource_id) || (row.props !== null && row.props.includes('notes_assets')));
+    if (candidateNotes.length > 0) {
+      const noteDataMap = vfsRepoCall(
+        () => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(
+          conn,
+          candidateNotes.filter((row) => assetResourceIds.has(row.resource_id)).map((row) => row.resource_id),
+        ),
+      );
+      for (const row of candidateNotes) {
+        const props: unknown = row.props === null ? null : decodeJson(row.props);
+        if (documentAssetRefs(noteDataMap.get(row.resource_id) ?? '', props).some((ref) => ref.kind === 'notes_asset' && ref.value === path)) {
+          return true;
+        }
       }
     }
-    for (const row of conn.all<{ data: string }>(
-      `SELECT DISTINCT r.data FROM note_learning_relations l JOIN resources r ON r.id=l.resource_id
-       WHERE r.data IS NOT NULL AND INSTR(r.data, 'notes_assets') > 0`)) {
-      if (extractAssetRefs(row.data).some((ref) => ref.kind === 'notes_asset' && ref.value === path)) {
-        return true;
+    const relResourceIds = conn.all<{ resource_id: string }>(
+      'SELECT DISTINCT resource_id FROM note_learning_relations',
+    ).map((row) => row.resource_id).filter((id) => assetResourceIds.has(id));
+    if (relResourceIds.length > 0) {
+      const relDataMap = vfsRepoCall(
+        () => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(conn, relResourceIds),
+      );
+      for (const data of relDataMap.values()) {
+        if (extractAssetRefs(data).some((ref) => ref.kind === 'notes_asset' && ref.value === path)) {
+          return true;
+        }
       }
     }
     return false;

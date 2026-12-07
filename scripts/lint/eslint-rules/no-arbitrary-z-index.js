@@ -16,10 +16,10 @@
  * 本轮 warn，存量由 config/lint-ratchet-baseline.json 冻结。
  *
  * @example
- * // ❌ 错误
+ * // 错误
  * <div className="z-[9999]" />
  * <div style={{ zIndex: 3001 }} />
- * // ✅ 正确
+ * // 正确
  * <div className="z-modal" />
  * <div style={{ zIndex: Z_INDEX.modal }} />
  */
@@ -51,11 +51,11 @@ export default {
     },
     messages: {
       arbitraryZClass:
-        '❌ 任意值 z-index 类 "{{value}}"。请改用层级 token 类'
+        '任意值 z-index 类 "{{value}}"。请改用层级 token 类'
         + '（z-dropdown / z-sticky / z-overlay / z-modal / z-popover / z-toast / z-tooltip，'
-        + '见 tailwind.config.js zIndex），或 z-[var(--z-*)]。',
+        + '见 docs/frontend/README.md），或 z-[var(--z-*)]。',
       numericStyleZIndex:
-        '❌ style 中硬编码 zIndex: {{value}}。请改用 src/config/zIndex.ts 的 Z_INDEX 常量，'
+        'style 中硬编码 zIndex: {{value}}。请改用 src/config/zIndex.ts 的 Z_INDEX 常量，'
         + '新增层级须同步 Z_INDEX 与 theme-colors.css 的 --z-* 变量。',
     },
     schema: [],

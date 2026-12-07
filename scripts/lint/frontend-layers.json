@@ -72,7 +72,6 @@
         "dev",
         "debug-panel",
         "mcp-debug",
-        "demo",
         "button-audit",
         "ui-plugins",
         "__tests__"

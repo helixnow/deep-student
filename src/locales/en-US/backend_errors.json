@@ -144,5 +144,18 @@
     "full_replace_persist_failed": "Full-document replacement failed persistence verification",
     "refresh_after_note_switch": "The note switched; the previous editor cannot be refreshed.",
     "refresh_after_commit_failed": "The note update was committed but the refresh failed; retry the refresh before continuing to edit."
+  },
+  "note_export": {
+    "image_library_unavailable": "Image library is not ready yet; unable to read note images right now",
+    "image_not_found": "Image referenced in the note was not found",
+    "image_format_unsupported": "This image format is not supported for export",
+    "image_file_missing": "Image file is missing or has not finished syncing yet",
+    "image_path_invalid": "Invalid image file path; unable to export",
+    "image_too_large": "Image exceeds the 50 MB export size limit",
+    "inline_image_too_large": "Embedded image exceeds the 50 MB export size limit",
+    "image_empty_or_corrupted": "Image content is empty or corrupted"
+  },
+  "canvas_note": {
+    "regex_replace_unavailable": "Regular expression replacement is unavailable in this environment; use plain-text search and replace instead"
   }
 }

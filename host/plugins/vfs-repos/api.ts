@@ -16,6 +16,8 @@ export * from './types/note-owner-writes.ts';
 export * from './types/study-spaces.ts';
 export { StudySpaceRepo, fnv1a64Hex } from './repository/study-spaces.ts';
 export { runWithoutChangeLogEcho } from './repository/change-log-echo.ts';
+export { lookupVfsImageAsset, readFileBlobHash } from './repository/files.ts';
+export { readBlobRelativePath } from './repository/blobs.ts';
 export {
   DEFAULT_PDF_PREVIEW_CONFIG, type PdfPreviewConfig, type PdfPreviewResult,
 } from './repository/pdf-preview.ts';

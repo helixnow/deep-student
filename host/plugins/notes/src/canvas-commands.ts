@@ -210,7 +210,7 @@ export async function replaceContent(
       return { replacedSlice: targetSlice.split(search).join(replace), count };
     }
     if (nativeRegex === undefined) {
-      throw new CommandError(AppError.internal('正则引擎不可用（Context.nativeRegex）'));
+      throw new CommandError(AppError.internal('当前环境暂不支持正则表达式替换，请改用普通文本查找替换'));
     }
     let pattern: NativeRegexPattern;
     try {
