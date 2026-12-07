@@ -47,7 +47,7 @@ function Harness({
 }
 
 describe('useBrowserInputBridge', () => {
-  it('converts browser:point-prompt-selected into an image attachment, appends source, focuses input, and acknowledges', () => {
+  it('converts browser:point-prompt-selected into an image attachment, consumes rich region fields, focuses input, and acknowledges', () => {
     const attachments: AttachmentMeta[] = [];
     const inputs: string[] = [];
     const acknowledge = vi.fn();
@@ -70,9 +70,14 @@ describe('useBrowserInputBridge', () => {
         new CustomEvent(BROWSER_POINT_PROMPT_SELECTED_EVENT, {
           detail: {
             kind: 'region',
+            sessionId: 'bs_browser_99',
             pageTitle: 'Attention Is All You Need',
             pageUrl: 'https://arxiv.org/abs/1706.03762',
             imageDataUrl: 'data:image/png;base64,QUFBQQ==',
+            semanticMarkdown: 'Scaled Dot-Product Attention computes weighted values.',
+            rawTexList: ['\\text{Attention}(Q,K,V)=\\text{softmax}(QK^T/\\sqrt{d_k})V'],
+            codeBlocks: ['def attention(q, k, v):\n    return q @ k.T'],
+            nodeSummary: 'Equation (1) in Section 3.2',
             acknowledge,
           },
         }),
@@ -91,13 +96,18 @@ describe('useBrowserInputBridge', () => {
       injectModes: { image: ['image'] },
     });
     expect(attachments[0].name).toBe('Attention-Is-All-You-Need.png');
-    expect(inputs[inputs.length - 1]).toContain('请解释这个公式');
-    expect(inputs[inputs.length - 1]).toContain('[Attention Is All You Need](https://arxiv.org/abs/1706.03762)');
+    const latestDraft = inputs[inputs.length - 1];
+    expect(latestDraft).toContain('请解释这个公式');
+    expect(latestDraft).toContain('> Scaled Dot-Product Attention computes weighted values.');
+    expect(latestDraft).toContain('> Equation (1) in Section 3.2');
+    expect(latestDraft).toContain('$$\\text{Attention}(Q,K,V)=\\text{softmax}(QK^T/\\sqrt{d_k})V$$');
+    expect(latestDraft).toContain('```\ndef attention(q, k, v):\n    return q @ k.T\n```');
+    expect(latestDraft).toContain('[Attention Is All You Need](https://arxiv.org/abs/1706.03762)');
     expect(acknowledge).toHaveBeenCalledWith(true);
     expect(focusListener).toHaveBeenCalledTimes(1);
   });
 
-  it('fills quoted selection and source URL on browser:context-menu-ask-ai and focuses input', () => {
+  it('fills quoted selection and source URL on browser:context-menu-ask-ai even when browser sessionId differs from chat sessionId (P0-6)', () => {
     const attachments: AttachmentMeta[] = [];
     const inputs: string[] = [];
     const acknowledge = vi.fn();
@@ -108,7 +118,7 @@ describe('useBrowserInputBridge', () => {
 
     render(
       <Harness
-        sessionId="sess-2"
+        sessionId="chat-sess-2"
         onAttachment={(att) => attachments.push(att)}
         onInputChange={(val) => inputs.push(val)}
       />
@@ -118,9 +128,10 @@ describe('useBrowserInputBridge', () => {
       window.dispatchEvent(
         new CustomEvent(BROWSER_CONTEXT_MENU_ASK_AI_EVENT, {
           detail: {
-            selectionText: 'Self-attention relates different positions of a single sequence.',
-            pageTitle: 'Transformer Paper',
-            pageUrl: 'https://example.edu/paper',
+            sessionId: 'bs_browser_session_1',
+            selectionMarkdown: 'Self-attention relates different positions of a single sequence.',
+            title: 'Transformer Paper',
+            url: 'https://example.edu/paper',
             acknowledge,
           },
         }),
@@ -137,7 +148,7 @@ describe('useBrowserInputBridge', () => {
     expect(focusListener).toHaveBeenCalledTimes(1);
   });
 
-  it('ignores events targeting a different sessionId or already acknowledged', () => {
+  it('ignores events targeting a different chatSessionId or already acknowledged', () => {
     const attachments: AttachmentMeta[] = [];
     const inputs: string[] = [];
     const acknowledge = vi.fn();
@@ -154,7 +165,7 @@ describe('useBrowserInputBridge', () => {
       window.dispatchEvent(
         new CustomEvent(BROWSER_POINT_PROMPT_SELECTED_EVENT, {
           detail: {
-            sessionId: 'sess-other',
+            chatSessionId: 'sess-other',
             imageDataUrl: 'data:image/png;base64,QUFBQQ==',
             acknowledge,
           },

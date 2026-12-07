@@ -1029,10 +1029,11 @@ function normalizeHttpSourceUrl(raw?: string): string | null {
 }
 
 function extractArchivedWebpageFrontmatterSource(markdown: string): string | null {
-  if (!markdown.startsWith('---\n') && !markdown.startsWith('---\r\n')) return null;
-  const endIdx = markdown.indexOf('\n---', 4);
+  const withoutBom = markdown.replace(/^\uFEFF/, '');
+  if (!withoutBom.startsWith('---\n') && !withoutBom.startsWith('---\r\n')) return null;
+  const endIdx = withoutBom.indexOf('\n---', 4);
   if (endIdx < 0 || endIdx > 2000) return null;
-  const header = markdown.slice(0, endIdx);
+  const header = withoutBom.slice(0, endIdx);
   const singleQuoted = /^source:\s*'((?:[^']|'')+)'\s*$/m.exec(header);
   if (singleQuoted) {
     return normalizeHttpSourceUrl(singleQuoted[1].replace(/''/g, "'"));
@@ -1040,6 +1041,21 @@ function extractArchivedWebpageFrontmatterSource(markdown: string): string | nul
   const sourceMatch = /^source:\s*"?(https?:\/\/[^\s"]+)"?\s*$/m.exec(header);
   if (!sourceMatch) return null;
   return normalizeHttpSourceUrl(sourceMatch[1]);
+}
+
+/** 渲染归档网页 Markdown 前剥离顶部的 `trust_origin: web_untrusted` YAML frontmatter */
+export function stripArchivedWebpageFrontmatter(markdown: string): string {
+  const withoutBom = markdown.replace(/^\uFEFF/, '');
+  if (!withoutBom.startsWith('---\n') && !withoutBom.startsWith('---\r\n')) {
+    return markdown;
+  }
+  const match = /^---\r?\n([\s\S]{1,2000}?)\r?\n---(?:\r?\n|$)/.exec(withoutBom);
+  if (!match) return markdown;
+  const header = match[1] ?? '';
+  if (!/^trust_origin:\s*['"]?web_untrusted['"]?\s*$/m.test(header)) {
+    return markdown;
+  }
+  return withoutBom.slice(match[0].length).replace(/^(?:[ \t]*\r?\n)+/, '');
 }
 
 function allowSafeMarkdownHref(url: string): string {
@@ -1164,8 +1180,11 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
   }
   const csvHasHeader = csvHeaderState.key === content ? csvHeaderState.hasHeader : true;
 
-  // 单行压缩 JSON 自动格式化（已格式化/超大文件保持原样）
+  // 归档网页剥离 YAML frontmatter；单行压缩 JSON 自动格式化（已格式化/超大文件保持原样）
   const displayContent = useMemo(() => {
+    if (isMarkdown) {
+      return stripArchivedWebpageFrontmatter(content);
+    }
     if (ext === 'json' && content.length <= TEXT_MAX_RENDER_CHARS && !content.includes('\n')) {
       try {
         return JSON.stringify(JSON.parse(content), null, 2);
@@ -1174,7 +1193,7 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
       }
     }
     return content;
-  }, [ext, content]);
+  }, [ext, isMarkdown, content]);
 
   const isTextTruncated = displayContent.length > TEXT_MAX_RENDER_CHARS;
   const cappedText = isTextTruncated ? sliceSafe(displayContent, TEXT_MAX_RENDER_CHARS) : displayContent;

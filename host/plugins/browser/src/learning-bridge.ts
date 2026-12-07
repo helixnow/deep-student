@@ -859,6 +859,11 @@ export function extractStandardAcademicMetadata(
   };
 }
 
+const HTML5_VOID_ELEMENTS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img',
+  'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
+
 const HIDDEN_STYLE_PATTERNS: readonly RegExp[] = [
   /display\s*:\s*none\b/i,
   /visibility\s*:\s*(?:hidden|collapse)\b/i,
@@ -869,16 +874,25 @@ const HIDDEN_STYLE_PATTERNS: readonly RegExp[] = [
 ];
 
 function isHiddenAttributeList(attrText: string): boolean {
-  const decodedAttrs = decodeHtmlEntities(attrText);
-  if (/\bhidden(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/i.test(decodedAttrs)) return true;
-  if (/\baria-hidden\s*=\s*(?:"true"|'true'|true)\b/i.test(decodedAttrs)) return true;
-  const styleMatch = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(decodedAttrs);
-  if (styleMatch !== null) {
-    const styleValue = decodeHtmlEntities(styleMatch[1] ?? styleMatch[2] ?? '');
-    if (HIDDEN_STYLE_PATTERNS.some(pattern => pattern.test(styleValue))) return true;
-    const zeroW = /\bwidth\s*:\s*0(?:px)?(?:\s*;|\s*$)/i.test(styleValue);
-    const zeroH = /\bheight\s*:\s*0(?:px)?(?:\s*;|\s*$)/i.test(styleValue);
-    if (zeroW && zeroH) return true;
+  const attrTokenRegex = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let match: RegExpExecArray | null;
+  while ((match = attrTokenRegex.exec(attrText)) !== null) {
+    const key = match[1]!.toLowerCase();
+    const hasValue = match[2] !== undefined || match[3] !== undefined || match[4] !== undefined;
+    const rawVal = match[2] ?? match[3] ?? match[4] ?? '';
+    const decodedVal = decodeHtmlEntities(rawVal);
+
+    if (key === 'hidden') {
+      if (!hasValue) return true;
+      if (decodedVal.trim().toLowerCase() !== 'false') return true;
+    } else if (key === 'aria-hidden') {
+      if (decodedVal.trim().toLowerCase() === 'true') return true;
+    } else if (key === 'style') {
+      if (HIDDEN_STYLE_PATTERNS.some(pattern => pattern.test(decodedVal))) return true;
+      const zeroW = /\bwidth\s*:\s*0(?:px)?(?:\s*;|\s*$)/i.test(decodedVal);
+      const zeroH = /\bheight\s*:\s*0(?:px)?(?:\s*;|\s*$)/i.test(decodedVal);
+      if (zeroW && zeroH) return true;
+    }
   }
   return false;
 }
@@ -890,7 +904,7 @@ function stripHiddenHtmlBlocks(html: string): string {
 
   // Stack-aware removal of any element whose opening tag carries hidden
   // computed-style / aria-hidden / hidden attributes (handles arbitrary nesting).
-  const openTagRegex = /<([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*)>/g;
+  const openTagRegex = /<([a-zA-Z][a-zA-Z0-9-]*)\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
   let result = '';
   let cursor = 0;
 
@@ -913,13 +927,14 @@ function stripHiddenHtmlBlocks(html: string): string {
     }
 
     result += out.slice(cursor, matchStart);
-    if (attrs.trimEnd().endsWith('/')) {
+    const lowerTagName = tagName.toLowerCase();
+    if (attrs.trimEnd().endsWith('/') || HTML5_VOID_ELEMENTS.has(lowerTagName)) {
       cursor = matchEnd;
       continue;
     }
 
-    // Scan forward for the matching closing tag of the same tagName.
-    const nestedRegex = new RegExp(`<(\\/?)${tagName}\\b[^>]*>`, 'gi');
+    // Scan forward for the matching closing tag of the same non-void tagName.
+    const nestedRegex = new RegExp(`<(\\/?)${tagName}\\b(?:"[^"]*"|'[^']*'|[^>"'])*>`, 'gi');
     nestedRegex.lastIndex = matchEnd;
     let depth = 1;
     let scanEnd = out.length;
@@ -941,25 +956,53 @@ function stripHiddenHtmlBlocks(html: string): string {
   return result;
 }
 
+function formatTableCellMath(rawTex: string): string {
+  const collapsed = rawTex
+    .replace(/\s*\r?\n\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (collapsed === '') return '';
+  const escapedPipes = collapsed
+    .replace(/\\\|(?=[a-zA-Z])/g, '\\Vert ')
+    .replace(/\\\|/g, '\\Vert')
+    .replace(/\|(?=[a-zA-Z])/g, '\\vert ')
+    .replace(/\|/g, '\\vert');
+  return `$${escapedPipes}$`;
+}
+
 /**
- * Cleans HTML or Markdown by removing hidden/invisible DOM nodes (anti-Stored-IPI
- * per RT-B4) while preserving fenced code blocks and KaTeX/MathJax LaTeX formulas.
+ * Cleans HTML or Markdown by removing hidden/invisible DOM nodes
+ * while preserving fenced code blocks, GFM tables, and KaTeX/MathJax LaTeX formulas.
  */
 export function sanitizeVisibleMarkdown(input: {
   readonly html?: string | null;
   readonly markdown?: string | null;
 }): string {
   if (typeof input.html === 'string' && input.html.trim() !== '') {
-    // 1. Strip hidden/invisible elements FIRST (with decoded HTML entity attribute checks)
-    // so attackers cannot smuggle hidden prompt injections inside <pre><code> or data-tex placeholders.
+    // 1. Strip hidden/invisible elements FIRST (with per-attribute entity checks)
+    // so untrusted pages cannot smuggle hidden text inside <pre><code> or data-tex placeholders.
     let cleaned = stripHiddenHtmlBlocks(input.html);
 
-    // 2. Preserve MathJax/KaTeX LaTeX annotations (MathML <annotation> is not aria-hidden).
-    const mathPlaceholders: string[] = [];
+    // 2. Stash real fenced <pre><code> blocks before math/table extraction so literal code
+    // is never mutated by math or table placeholder expansion.
+    const codePlaceholders: string[] = [];
+    cleaned = cleaned.replace(
+      /<pre\b[^>]*>\s*<code\b([^>]*)>([\s\S]*?)<\/code>\s*<\/pre>/gi,
+      (_, attrs: string, body: string) => {
+        const langMatch = /class\s*=\s*["'][^"']*language-([a-zA-Z0-9_+-]+)/i.exec(attrs);
+        const lang = langMatch ? langMatch[1]! : '';
+        const idx = codePlaceholders.length;
+        codePlaceholders.push(`\n\`\`\`${lang}\n${decodeHtmlEntities(body).replace(/\n+$/, '')}\n\`\`\`\n`);
+        return `@@DS_CODE_${idx}@@`;
+      },
+    );
+
+    // 3. Preserve MathJax/KaTeX LaTeX annotations (MathML <annotation> is not aria-hidden).
+    const mathEntries: Array<{ tex: string; display: boolean }> = [];
     const stashMath = (tex: string, display: boolean): string => {
-      const idx = mathPlaceholders.length;
+      const idx = mathEntries.length;
       const trimmed = decodeHtmlEntities(tex).trim();
-      mathPlaceholders.push(display ? `\n$$\n${trimmed}\n$$\n` : `$${trimmed}$`);
+      mathEntries.push({ tex: trimmed, display });
       return `@@DS_MATH_${idx}@@`;
     };
 
@@ -982,18 +1025,9 @@ export function sanitizeVisibleMarkdown(input: {
       (_, _tag: string, dq: string | undefined, sq: string | undefined) => stashMath(dq ?? sq ?? '', false),
     );
 
-    // 3. Preserve fenced code blocks and GFM tables from visible HTML before stripping remaining tags.
-    const codePlaceholders: string[] = [];
-    cleaned = cleaned.replace(
-      /<pre\b[^>]*>\s*<code\b([^>]*)>([\s\S]*?)<\/code>\s*<\/pre>/gi,
-      (_, attrs: string, body: string) => {
-        const langMatch = /class\s*=\s*["'][^"']*language-([a-zA-Z0-9_+-]+)/i.exec(attrs);
-        const lang = langMatch ? langMatch[1]! : '';
-        const idx = codePlaceholders.length;
-        codePlaceholders.push(`\n\`\`\`${lang}\n${decodeHtmlEntities(body).replace(/\n+$/, '')}\n\`\`\`\n`);
-        return `@@DS_CODE_${idx}@@`;
-      },
-    );
+    // 4. Preserve GFM tables separately from code blocks, expanding cell math inline with
+    // pipe (`|` -> `\vert`) and newline folding so Markdown table cells stay intact.
+    const tablePlaceholders: string[] = [];
     cleaned = cleaned.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_, tableInner: string) => {
       const rows: string[][] = [];
       const rowRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
@@ -1003,11 +1037,15 @@ export function sanitizeVisibleMarkdown(input: {
         const cellRegex = /<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi;
         let cellMatch: RegExpExecArray | null;
         while ((cellMatch = cellRegex.exec(rowMatch[1]!)) !== null) {
-          const cellText = decodeHtmlEntities(cellMatch[1]!.replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, ''))
+          const baseCellText = decodeHtmlEntities(cellMatch[1]!.replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, ''))
             .replace(/\s+/g, ' ')
             .replace(/\|/g, '\\|')
             .trim();
-          cells.push(cellText);
+          const cellWithMath = baseCellText.replace(/@@DS_MATH_(\d+)@@/g, (full, idxStr: string) => {
+            const entry = mathEntries[Number(idxStr)];
+            return entry ? formatTableCellMath(entry.tex) : full;
+          });
+          cells.push(cellWithMath);
         }
         if (cells.length > 0) rows.push(cells);
       }
@@ -1017,12 +1055,12 @@ export function sanitizeVisibleMarkdown(input: {
       const header = `| ${pad(rows[0]!).join(' | ')} |`;
       const sep = `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`;
       const bodyRows = rows.slice(1).map(r => `| ${pad(r).join(' | ')} |`);
-      const idx = codePlaceholders.length;
-      codePlaceholders.push(`\n${[header, sep, ...bodyRows].join('\n')}\n`);
-      return `@@DS_CODE_${idx}@@`;
+      const idx = tablePlaceholders.length;
+      tablePlaceholders.push(`\n${[header, sep, ...bodyRows].join('\n')}\n`);
+      return `@@DS_TABLE_${idx}@@`;
     });
 
-    // 4. Convert semantic HTML blocks to Markdown.
+    // 5. Convert semantic HTML blocks to Markdown.
     cleaned = cleaned
       .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_, level: string, body: string) => (
         `\n${'#'.repeat(Number(level))} ${body.replace(/<[^>]+>/g, '').trim()}\n`
@@ -1044,9 +1082,14 @@ export function sanitizeVisibleMarkdown(input: {
       .replace(/<[^>]+>/g, '');
 
     cleaned = decodeHtmlEntities(cleaned);
-    for (let i = 0; i < mathPlaceholders.length; i += 1) {
-      const value = mathPlaceholders[i]!;
-      cleaned = cleaned.replaceAll(`@@DS_MATH_${i}@@`, () => value);
+    for (let i = 0; i < tablePlaceholders.length; i += 1) {
+      const value = tablePlaceholders[i]!;
+      cleaned = cleaned.replaceAll(`@@DS_TABLE_${i}@@`, () => value);
+    }
+    for (let i = 0; i < mathEntries.length; i += 1) {
+      const entry = mathEntries[i]!;
+      const rendered = entry.display ? `\n$$\n${entry.tex}\n$$\n` : `$${entry.tex}$`;
+      cleaned = cleaned.replaceAll(`@@DS_MATH_${i}@@`, () => rendered);
     }
     for (let i = 0; i < codePlaceholders.length; i += 1) {
       const value = codePlaceholders[i]!;
@@ -1251,10 +1294,14 @@ export async function saveActivePageToVfs(
   const needsBlob = existing === null || existing.blobHash === null;
   let blobHash = existing?.blobHash ?? null;
   if (needsBlob) {
-    const blob = repos.blobs.storeBlob(
-      conn, blobsDir, markdownBytes, 'text/markdown; charset=utf-8', 'md',
-    );
-    blobHash = blob.hash;
+    try {
+      const blob = repos.blobs.storeBlob(
+        conn, blobsDir, markdownBytes, 'text/markdown; charset=utf-8', 'md',
+      );
+      blobHash = blob.hash;
+    } catch (error) {
+      return { ok: false, code: 'VFS_WRITE_FAILED', error: errorMessage(error) };
+    }
   }
 
   let file: VfsFile;
@@ -1276,8 +1323,31 @@ export async function saveActivePageToVfs(
     return { ok: false, code: 'VFS_WRITE_FAILED', error: errorMessage(error) };
   }
 
+  const rollbackPersistedFile = (): void => {
+    try {
+      if (disposition === 'created') {
+        if (typeof repos.files.purgeFile === 'function') {
+          repos.files.purgeFile(conn, blobsDir, file.id);
+          return;
+        }
+        if (typeof repos.files.deleteFile === 'function') {
+          repos.files.deleteFile(conn, file.id);
+        }
+        if (needsBlob && blobHash !== null) {
+          repos.blobs.decrementRef(conn, blobHash);
+          repos.blobs.cleanupBlob(conn, blobsDir, blobHash);
+        }
+      } else if (disposition === 'restored' && typeof repos.files.deleteFile === 'function') {
+        repos.files.deleteFile(conn, file.id);
+      }
+    } catch (rollbackError) {
+      deps.log?.('warn', `[browser_save_page] rollback failed for ${file.id}: ${errorMessage(rollbackError)}`);
+    }
+  };
+
   const resourceId = file.resourceId ?? null;
   if (resourceId === null) {
+    rollbackPersistedFile();
     return { ok: false, code: 'VFS_WRITE_FAILED', error: 'Saved file has no VFS resource ID.' };
   }
 
@@ -1299,47 +1369,56 @@ export async function saveActivePageToVfs(
       } : {}),
     },
   };
-  if (disposition !== 'deduplicated') {
-    repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(metadata), Date.now());
-  } else {
-    const currentRes = typeof repos.resources.getResource === 'function'
-      ? repos.resources.getResource(conn, resourceId)
-      : null;
-    const rawMeta = currentRes !== null
-      ? ((currentRes as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
-        ?? (currentRes as unknown as { metadata?: unknown }).metadata)
-      : null;
-    let currentObj: Record<string, unknown> | null = null;
-    if (typeof rawMeta === 'string') {
-      try { currentObj = JSON.parse(rawMeta) as Record<string, unknown>; }
-      catch (parseErr) { deps.log?.('debug', `[browser_save_page] existing metadata parse skipped: ${errorMessage(parseErr)}`); }
-    } else if (rawMeta !== null && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
-      currentObj = rawMeta as Record<string, unknown>;
-    }
-    const existingExtra = currentObj?.extra !== null && typeof currentObj?.extra === 'object' && !Array.isArray(currentObj?.extra)
-      ? (currentObj.extra as Record<string, unknown>)
-      : null;
-    if (existingExtra?.trust_origin !== TRUST_ORIGIN_WEB_UNTRUSTED) {
-      const nextExtra = (metadata.extra ?? {}) as Record<string, unknown>;
-      const merged = {
-        ...(currentObj ?? metadata),
-        extra: { ...(existingExtra ?? {}), ...nextExtra },
-      };
-      repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(merged), Date.now());
-    }
-  }
 
-  const units = unitBuilder.syncResourceUnits({
-    resourceId,
-    resourceType: 'file',
-    data: null,
-    ocrText: null,
-    ocrPagesJson: null,
-    blobHash,
-    pageCount: null,
-    extractedText: markdown,
-    previewJson: null,
-  });
+  let unitsCreated = 0;
+  try {
+    if (disposition !== 'deduplicated') {
+      repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(metadata), Date.now());
+    } else {
+      const currentRes = typeof repos.resources.getResource === 'function'
+        ? repos.resources.getResource(conn, resourceId)
+        : null;
+      const rawMeta = currentRes !== null
+        ? ((currentRes as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
+          ?? (currentRes as unknown as { metadata?: unknown }).metadata)
+        : null;
+      let currentObj: Record<string, unknown> | null = null;
+      if (typeof rawMeta === 'string') {
+        try { currentObj = JSON.parse(rawMeta) as Record<string, unknown>; }
+        catch (parseErr) { deps.log?.('debug', `[browser_save_page] existing metadata parse skipped: ${errorMessage(parseErr)}`); }
+      } else if (rawMeta !== null && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
+        currentObj = rawMeta as Record<string, unknown>;
+      }
+      const existingExtra = currentObj?.extra !== null && typeof currentObj?.extra === 'object' && !Array.isArray(currentObj?.extra)
+        ? (currentObj.extra as Record<string, unknown>)
+        : null;
+      if (existingExtra?.trust_origin !== TRUST_ORIGIN_WEB_UNTRUSTED) {
+        const nextExtra = (metadata.extra ?? {}) as Record<string, unknown>;
+        const merged = {
+          ...(currentObj ?? metadata),
+          extra: { ...(existingExtra ?? {}), ...nextExtra },
+        };
+        repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(merged), Date.now());
+      }
+    }
+
+    const units = unitBuilder.syncResourceUnits({
+      resourceId,
+      resourceType: 'file',
+      data: null,
+      ocrText: null,
+      ocrPagesJson: null,
+      blobHash,
+      pageCount: null,
+      extractedText: markdown,
+      previewJson: null,
+    });
+    unitsCreated = units.length;
+  } catch (error) {
+    deps.log?.('warn', `[browser_save_page] syncResourceUnits(${resourceId}) failed, rolling back: ${errorMessage(error)}`);
+    rollbackPersistedFile();
+    return { ok: false, code: 'VFS_WRITE_FAILED', error: errorMessage(error) };
+  }
 
   const indexed = enqueueVectorIndex(deps, resourceId, folderId, 'browser_save_page');
   const path = emitDstuChange(deps, file, disposition, 'browser_save_page');
@@ -1351,7 +1430,7 @@ export async function saveActivePageToVfs(
     path,
     indexed,
     disposition,
-    unitsCreated: units.length,
+    unitsCreated,
     trustOrigin: TRUST_ORIGIN_WEB_UNTRUSTED,
     academicMetadata,
   };

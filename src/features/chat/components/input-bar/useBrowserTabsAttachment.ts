@@ -181,6 +181,10 @@ export function useBrowserTabsAttachment({
           title: nextTitle,
         };
       });
+      if (!nextTyped.sessionId) {
+        setFetchedSessionId(null);
+        setFetchedTabs([]);
+      }
     });
   }, []);
 

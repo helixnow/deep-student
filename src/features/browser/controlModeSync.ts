@@ -15,6 +15,7 @@ import {
 import { browserMessages } from './browserMessages';
 import {
   __resetClosedBrowserSessionsForTest,
+  getBrowserSnapshotGeneration,
   hasPendingBrowserNavigation,
   invalidateBrowserNavigationSnapshot,
   isBrowserSessionClosed,
@@ -140,9 +141,11 @@ function matchesCurrentSession(sessionId: string | undefined): boolean {
 
 async function refreshRuntimeSnapshot(sessionId: string): Promise<void> {
   const generation = ++refreshGeneration;
+  const startSnapshotGen = getBrowserSnapshotGeneration();
   try {
     const snapshot = await getBrowserState(sessionId);
     if (generation !== refreshGeneration) return;
+    if (getBrowserSnapshotGeneration() !== startSnapshotGen) return;
     if (isBrowserSessionClosed(snapshot.sessionId)) return;
     const current = useBrowserSessionStore.getState();
     if (current.sessionId && current.sessionId !== sessionId) return;
@@ -195,14 +198,24 @@ function applyControlModePayload(payload: unknown): void {
       p.reason === 'password_blocked' ||
       p.reason === 'trusted_content_input' ||
       p.reason === 'user_navigation');
-  const isResumed = mode === 'agent' && p.reason === 'user_resume';
+  const isAgentClaimOrResume =
+    mode === 'agent' &&
+    (p.reason === 'user_resume' || p.reason === 'agent_claim' || !p.reason);
+
+  if (!hasPendingBrowserNavigation()) {
+    invalidateBrowserNavigationSnapshot();
+  }
+  refreshGeneration += 1;
+  if (isAgentClaimOrResume) {
+    writePersistedPendingHandoff(null);
+  }
 
   useBrowserSessionStore.setState({
     controlMode: mode,
     ...(isTakeoverReason
       ? { userTakeover: true, takeoverReason: p.reason ?? 'user_takeover', endedHandoffNotice: false }
       : {}),
-    ...(isResumed
+    ...(isAgentClaimOrResume
       ? { userTakeover: false, takeoverReason: null, pendingHandoff: null, endedHandoffNotice: false }
       : {}),
   });
@@ -327,6 +340,10 @@ function applyHandoffUpdatedPayload(payload: unknown): void {
   if (!matchesCurrentSession(p.sessionId)) return;
   const parsed = parsePendingHandoffInfo(p.handoff);
   if (!parsed) return;
+  if (!hasPendingBrowserNavigation()) {
+    invalidateBrowserNavigationSnapshot();
+  }
+  refreshGeneration += 1;
   writePersistedPendingHandoff(parsed);
   useBrowserSessionStore.setState({
     userTakeover: true,

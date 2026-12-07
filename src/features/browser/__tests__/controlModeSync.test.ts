@@ -201,14 +201,80 @@ describe('browser controlModeSync R2-10', () => {
     expect(useBrowserSessionStore.getState().controlMode).toBe('user');
   });
 
-  it('权威事件 agent_claim → 镜像 controlMode=agent', () => {
-    useBrowserSessionStore.setState({ controlMode: 'user' });
+  it('权威事件 agent_claim → 镜像 controlMode=agent 并复位 userTakeover=false', () => {
+    useBrowserSessionStore.setState({
+      controlMode: 'user',
+      userTakeover: true,
+      takeoverReason: 'user_takeover',
+      pendingHandoff: {
+        handoffId: 'h1',
+        browserSessionId: 'sess-br-1',
+        chatSessionId: 'chat-1',
+        messageId: 'm1',
+        variantId: null,
+        blockId: null,
+        toolCallId: null,
+        tabId: 't1',
+        origin: 'https://example.com',
+        reason: 'user_takeover',
+        createdAt: '2026-12-06T00:00:00.000Z',
+      },
+    });
     __applyControlModePayloadForTest({
       session_id: 'sess-br-1',
       control_mode: 'Agent',
       reason: 'agent_claim',
     });
-    expect(useBrowserSessionStore.getState().controlMode).toBe('agent');
+    expect(useBrowserSessionStore.getState()).toMatchObject({
+      controlMode: 'agent',
+      userTakeover: false,
+      takeoverReason: null,
+      pendingHandoff: null,
+    });
+  });
+
+  it('在途旧 refreshRuntimeSnapshot 被 sessionStore 新世代作废，不回滚新状态', async () => {
+    let resolveSlowRefresh!: (val: unknown) => void;
+    getBrowserStateMock.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSlowRefresh = resolve; }),
+    );
+
+    __applyNavigatedPayloadForTest({
+      sessionId: 'sess-br-1',
+      url: 'https://example.com/step1',
+      loading: false,
+    });
+
+    useBrowserSessionStore.setState({ loading: true });
+    useBrowserSessionStore.getState().stopLoading();
+    useBrowserSessionStore.setState({
+      controlMode: 'user',
+      userTakeover: true,
+      currentUrl: 'https://example.com/manual',
+    });
+
+    resolveSlowRefresh({
+      sessionId: 'sess-br-1',
+      currentUrl: 'https://example.com/stale-old',
+      title: 'Stale',
+      canGoBack: false,
+      canGoForward: false,
+      controlMode: 'agent',
+      userTakeover: false,
+      loading: false,
+      history: [],
+      historyIndex: 0,
+      agentAutomationSupported: true,
+      error: null,
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useBrowserSessionStore.getState()).toMatchObject({
+      controlMode: 'user',
+      userTakeover: true,
+      currentUrl: 'https://example.com/manual',
+    });
   });
 
   it('异 sessionId 的事件不污染当前镜像', () => {
