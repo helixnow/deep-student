@@ -1,7 +1,12 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useBrowserSessionStore } from '@/features/browser/sessionStore';
+import { useBrowserSessionStore } from '@/features/browser';
+import {
+  __resetBrowserChatHandoffForTests,
+  peekPendingBrowserChatHandoffs,
+  registerBrowserChatHandoffConsumer,
+} from '@/shared/browserChatHandoff';
 
 const mockSession = vi.hoisted(() => ({
   sessionId: 'bs_1' as string | null,
@@ -343,10 +348,19 @@ describe('BrowserAppWindow chrome & host modes', () => {
     mockWindowStoreState.windows = { w1: { minimized: false } };
     mockWindowStoreState.focusStack = ['w1'];
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    __resetBrowserChatHandoffForTests();
   });
 
   afterEach(() => {
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    __resetBrowserChatHandoffForTests();
+    useBrowserSessionStore.setState({
+      pendingAnchorReveal: null,
+      pendingDownloadNotice: null,
+      pendingLocalOriginPrompt: null,
+      activeVideo: null,
+      cachedSurfaceSnapshotUrl: null,
+    });
   });
 
   it('renders single-row toolbar with reload, extract, new-tab and preserves data-control-mode', async () => {
@@ -747,6 +761,25 @@ describe('BrowserAppWindow chrome & host modes', () => {
     mockSession.controlMode = 'agent';
     mockSession.remoteDisconnected = true;
     mockSession.remoteDisconnectReason = 'Remote disconnected';
+    mockSession.pendingHandoff = {
+      handoffId: 'bs_1:handoff:arb',
+      chatSessionId: 'chat_1',
+      messageId: 'msg_1',
+      variantId: null,
+      blockId: 'blk_1',
+      toolCallId: 'call_1',
+      tabId: 't1',
+      origin: 'https://example.com',
+      reason: 'user_takeover',
+      createdAt: '2026-11-30T00:00:00.000Z',
+    };
+    useBrowserSessionStore.setState({
+      pendingDownloadNotice: {
+        downloadId: 'dl_arb_1',
+        filename: 'lecture.pdf',
+        extension: '.pdf',
+      },
+    });
     mockSession.screencastFrame = {
       data: 'AA==',
       mimeType: 'image/png',
@@ -754,18 +787,43 @@ describe('BrowserAppWindow chrome & host modes', () => {
       height: 500,
       timestamp: 3,
     };
-    mockBrowserApi.getSurfaceHostMode.mockResolvedValueOnce('remote');
+    mockBrowserApi.getSurfaceHostMode.mockResolvedValue('remote');
 
-    const { container } = render(<BrowserAppWindow {...baseProps} />);
+    const { container, rerender } = render(<BrowserAppWindow {...baseProps} />);
+
+    // Single-slot banner priority 1: error wins over reconnect, handback, and download
     await waitFor(() => {
-      expect(screen.getByTestId('wb-browser-remote-reconnect')).toBeTruthy();
+      expect(screen.getByTestId('wb-browser-error')).toBeTruthy();
     });
+    expect(screen.queryByTestId('wb-browser-remote-reconnect')).toBeNull();
+    expect(screen.queryByTestId('wb-browser-handback')).toBeNull();
+    expect(screen.queryByTestId('wb-browser-download-notice')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'browser.dismissError' }));
     expect(mockSession.clearError).toHaveBeenCalledTimes(1);
 
+    // Priority 2: once error clears, reconnect takes the single slot
+    mockSession.lastError = null;
+    rerender(<BrowserAppWindow {...baseProps} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('wb-browser-remote-reconnect')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('wb-browser-handback')).toBeNull();
+    expect(screen.queryByTestId('wb-browser-download-notice')).toBeNull();
+
     fireEvent.click(screen.getByRole('button', { name: 'browser.remoteReconnectAction' }));
     expect(mockSession.reconnectRemote).toHaveBeenCalledTimes(1);
+
+    // Priority 3: once reconnect clears, handback takes the single slot
+    mockSession.remoteDisconnected = false;
+    rerender(<BrowserAppWindow {...baseProps} />);
+    expect(screen.getByTestId('wb-browser-handback')).toBeTruthy();
+    expect(screen.queryByTestId('wb-browser-download-notice')).toBeNull();
+
+    // Priority 4: once handback clears, download notice takes the single slot
+    mockSession.pendingHandoff = null;
+    rerender(<BrowserAppWindow {...baseProps} />);
+    expect(screen.getByTestId('wb-browser-download-notice')).toBeTruthy();
 
     const viewport = container.querySelector('[data-wb-browser-remote-viewport]') as HTMLElement;
     const canvas = container.querySelector('[data-wb-browser-remote-canvas]') as HTMLCanvasElement;
@@ -1054,5 +1112,234 @@ describe('BrowserAppWindow chrome & host modes', () => {
       cachedSurfaceSnapshotUrl: null,
       pendingLocalOriginPrompt: null,
     });
+  });
+
+  it('guards AddressBar and RemoteScreencastViewport against CJK IME composition and macOS 120Hz trailing Enter', async () => {
+    mockBrowserApi.getSurfaceHostMode.mockResolvedValueOnce('remote');
+    mockSession.screencastFrame = {
+      data: 'AA==',
+      mimeType: 'image/png',
+      width: 1000,
+      height: 500,
+      timestamp: 5,
+    };
+    mockSession.addressDraft = 'https://arxiv.org';
+
+    const nowSpy = vi.spyOn(Date, 'now');
+    nowSpy.mockReturnValue(10_000);
+
+    const { container } = render(<BrowserAppWindow {...baseProps} />);
+    await waitFor(() => {
+      expect(container.querySelector('[data-wb-browser-remote-viewport]')).toBeTruthy();
+    });
+
+    const addressInput = container.querySelector('[data-wb-browser-address]') as HTMLInputElement;
+    const addressForm = addressInput.closest('form') as HTMLFormElement;
+
+    // 1. AddressBar: Enter during composition and within 80ms after compositionEnd MUST NOT submit
+    act(() => {
+      fireEvent.compositionStart(addressInput);
+      fireEvent.keyDown(addressInput, { key: 'Enter' });
+      fireEvent.submit(addressForm);
+    });
+    expect(mockSession.navigate).not.toHaveBeenCalled();
+
+    act(() => {
+      nowSpy.mockReturnValue(10_100);
+      fireEvent.compositionEnd(addressInput, { data: '注意力机制' });
+      nowSpy.mockReturnValue(10_130); // +30ms < 80ms trailing Enter window
+      const trailingEnter = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        bubbles: true,
+        cancelable: true,
+      });
+      addressInput.dispatchEvent(trailingEnter);
+      expect(trailingEnter.defaultPrevented).toBe(true);
+      fireEvent.submit(addressForm);
+    });
+    expect(mockSession.navigate).not.toHaveBeenCalled();
+
+    // After >= 80ms window, deliberate Enter submits normally
+    act(() => {
+      nowSpy.mockReturnValue(10_200);
+      fireEvent.submit(addressForm);
+    });
+    expect(mockSession.navigate).toHaveBeenCalledWith('https://arxiv.org');
+
+    // 2. RemoteScreencastViewport: trailing Enter within 80ms of compositionEnd MUST NOT send extra Enter
+    mockSession.sendRemoteInput.mockClear();
+    const imeInput = container.querySelector('.wb-browser-ime-input') as HTMLInputElement;
+    const viewport = container.querySelector('[data-wb-browser-remote-viewport]') as HTMLElement;
+
+    act(() => {
+      nowSpy.mockReturnValue(20_000);
+      fireEvent.compositionStart(imeInput);
+      fireEvent.compositionEnd(imeInput, { data: '线性代数' });
+    });
+    expect(mockSession.sendRemoteInput).toHaveBeenCalledTimes(1);
+    expect(mockSession.sendRemoteInput).toHaveBeenCalledWith({
+      type: 'insertText',
+      text: '线性代数',
+    });
+
+    act(() => {
+      nowSpy.mockReturnValue(20_040); // +40ms < 80ms trailing Enter guard
+      fireEvent.keyDown(viewport, { key: 'Enter' });
+      fireEvent.keyUp(viewport, { key: 'Enter' });
+    });
+    expect(mockSession.sendRemoteInput).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      nowSpy.mockReturnValue(20_120); // +120ms >= 80ms -> real Enter forwarded
+      fireEvent.keyDown(viewport, { key: 'Enter' });
+    });
+    expect(mockSession.sendRemoteInput).toHaveBeenLastCalledWith({
+      type: 'keyDown',
+      key: 'Enter',
+      modifiers: [],
+    });
+
+    nowSpy.mockRestore();
+  });
+
+  it('queues cold-start context-menu Ask AI into persistent browserChatHandoff without setTimeout and drains on consumer mount', () => {
+    render(<BrowserAppWindow {...baseProps} />);
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('dstu-browser://context-menu-learning-action', {
+          detail: {
+            action: 'explain',
+            sessionId: 'bs_1',
+            selectionText: 'Eigenvalue decomposition',
+            selectionMarkdown: '$$A v = \\lambda v$$',
+            url: 'https://ocw.mit.edu/18-06',
+            title: 'MIT 18.06',
+          },
+        }),
+      );
+    });
+
+    expect(peekPendingBrowserChatHandoffs()).toHaveLength(1);
+    expect(peekPendingBrowserChatHandoffs()[0]).toMatchObject({
+      kind: 'context_menu',
+      action: 'explain',
+      pageUrl: 'https://ocw.mit.edu/18-06',
+      pageTitle: 'MIT 18.06',
+      semanticMarkdown: '$$A v = \\lambda v$$',
+    });
+
+    const drained: unknown[] = [];
+    const unregister = registerBrowserChatHandoffConsumer((item) => {
+      drained.push(item);
+      return true;
+    });
+    unregister();
+
+    expect(drained).toHaveLength(1);
+    expect(peekPendingBrowserChatHandoffs()).toHaveLength(0);
+  });
+
+  it('retries pendingAnchorReveal video seek until player is ready and notifies honestly when no video exists', async () => {
+    vi.useFakeTimers();
+    try {
+      mockSession.currentUrl = 'https://www.bilibili.com/video/BV1course?p=1';
+      let seekCall = 0;
+      mockBrowserApi.videoControl.mockImplementation(async (_sid: string, opts?: { action?: string }) => {
+        if (opts?.action === 'seek') {
+          seekCall += 1;
+          if (seekCall < 3) {
+            return {
+              hasVideo: false,
+              currentTime: 0,
+              duration: 0,
+              paused: true,
+              playbackRate: 1,
+              activeCaptionText: null,
+              rect: null,
+            };
+          }
+          return {
+            hasVideo: true,
+            currentTime: 128,
+            duration: 900,
+            paused: false,
+            playbackRate: 1,
+            activeCaptionText: null,
+            rect: null,
+          };
+        }
+        return {
+          hasVideo: false,
+          currentTime: 0,
+          duration: 0,
+          paused: true,
+          playbackRate: 1,
+          activeCaptionText: null,
+          rect: null,
+        };
+      });
+
+      useBrowserSessionStore.setState({
+        pendingAnchorReveal: {
+          mode: 'video',
+          url: 'https://www.bilibili.com/video/BV1course?p=1&t=128',
+          timeSec: 128,
+          createdAt: Date.now(),
+        },
+      });
+
+      const { unmount } = render(<BrowserAppWindow {...baseProps} />);
+
+      // First attempt returns hasVideo=false -> pendingAnchorReveal MUST NOT be cleared prematurely
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(seekCall).toBe(1);
+      expect(useBrowserSessionStore.getState().pendingAnchorReveal).not.toBeNull();
+
+      // Advance 250ms x 2 -> 3rd attempt returns hasVideo=true -> clears pendingAnchorReveal
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(seekCall).toBe(3);
+      expect(useBrowserSessionStore.getState().pendingAnchorReveal).toBeNull();
+      expect(useBrowserSessionStore.getState().activeVideo).toMatchObject({
+        hasVideo: true,
+        currentTime: 128,
+      });
+      unmount();
+
+      // Now simulate a page where <video> never mounts within budget -> honest warning notice
+      showGlobalNotificationMock.mockClear();
+      mockBrowserApi.videoControl.mockResolvedValue({
+        hasVideo: false,
+        currentTime: 0,
+        duration: 0,
+        paused: true,
+        playbackRate: 1,
+        activeCaptionText: null,
+        rect: null,
+      });
+      useBrowserSessionStore.setState({
+        pendingAnchorReveal: {
+          mode: 'video',
+          url: 'https://www.bilibili.com/video/BV1course?p=1&t=60',
+          timeSec: 60,
+          createdAt: Date.now(),
+        },
+      });
+
+      render(<BrowserAppWindow {...baseProps} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_500);
+      });
+      expect(useBrowserSessionStore.getState().pendingAnchorReveal).toBeNull();
+      expect(showGlobalNotificationMock).toHaveBeenCalledWith(
+        'warning',
+        'browser.videoCompanion.seekVideoNotFound',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -38,6 +38,10 @@ const VALID_MODES: ReadonlySet<string> = new Set<MediaInjectMode>(['text', 'ocr'
 export type LibraryAttachmentProcessingPatch = Pick<AttachmentMeta, 'status'> &
   Partial<Pick<AttachmentMeta, 'processingStatus' | 'error'>>;
 
+export function getLivePdfProcessingStatus(sourceId: string): StorePdfProcessingStatus | undefined {
+  return usePdfProcessingStore.getState().get(sourceId);
+}
+
 /** sourceId 是否能在后端处理状态表里查到（其余 ID 前缀后端会直接跳过） */
 export function isProcessingTrackedSourceId(sourceId: string | undefined | null): sourceId is string {
   return !!sourceId && PROCESSING_TRACKED_PREFIXES.some((prefix) => sourceId.startsWith(prefix));

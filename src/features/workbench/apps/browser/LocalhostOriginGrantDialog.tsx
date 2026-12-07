@@ -9,7 +9,7 @@ import { useTranslation } from 'react-i18next';
 import { ShieldWarning } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { DsDialog } from '@/components/ui/DsDialog';
-import type { BrowserLocalAccessScope } from '@/features/browser/types';
+import type { BrowserLocalAccessScope } from '@/features/browser';
 
 export interface LocalhostOriginGrantDialogProps {
   open: boolean;

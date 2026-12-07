@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { WORKBENCH_MODE_SETTING_KEY } from '@/features/settings/components/workbenchMode';
+import { WORKBENCH_MODE_SETTING_KEY } from '../gates';
 import { shouldCloseBrowserForGateChange } from '../hooks/useBrowserSession';
 import { BROWSER_SETTING_KEYS } from '../navigationPolicy';
 

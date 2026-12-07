@@ -7,10 +7,14 @@
 export {
   BROWSER_APP_TYPE_ID,
   BROWSER_CONTENT_LABEL,
+  type BrowserCaptureRegionRect,
   type BrowserCommandName,
+  type BrowserContextMenuLearningAction,
+  type BrowserContextMenuLearningPayload,
   type BrowserControlMode,
   type BrowserHistoryEntry,
   type BrowserLaunchPayload,
+  type BrowserLocalAccessScope,
   type BrowserPendingHandoffInfo,
   type BrowserRegionCaptureResult,
   type BrowserRemoteInputEvent,
@@ -20,7 +24,9 @@ export {
   type BrowserSessionSnapshot,
   type BrowserSessionState,
   type BrowserSharedTabInfo,
+  type BrowserSurfaceBounds,
   type BrowserSurfaceHostMode,
+  type BrowserSurfaceOcclusion,
   type BrowserTabInfo,
 } from './types';
 
@@ -35,6 +41,7 @@ export {
   goForward as browserGoForwardApi,
   isCommandMissingError,
   listTabs as listBrowserTabsApi,
+  localizeBrowserGateMessage,
   navigate as navigateBrowserApi,
   newTab as newBrowserTabApi,
   normalizeNavigationInput,
@@ -56,6 +63,8 @@ export {
 
 export {
   BROWSER_CONTROL_MODE_CHANGED_EVENT,
+  BROWSER_CONTEXT_MENU_LEARNING_ACTION_EVENT,
+  BROWSER_NATIVE_CONTEXT_MENU_LEARNING_ACTION_EVENT,
   BROWSER_NAVIGATED_EVENT,
   BROWSER_NAVIGATION_BLOCKED_EVENT,
   BROWSER_TITLE_CHANGED_EVENT,
@@ -66,6 +75,16 @@ export {
   ensureBrowserControlModeSync,
   type BrowserControlModeChangedPayload,
 } from './controlModeSync';
+
+export {
+  browserSurfaceBoundsFromRect,
+  browserSurfaceOcclusionsFromRects,
+  shouldShowBrowserSurface,
+  shouldSuspendBrowserSurfaceForShellMotion,
+  type BrowserSurfaceShellMotionState,
+  type BrowserSurfaceViewport,
+  type BrowserSurfaceVisibilityState,
+} from './nativeSurface';
 
 export {
   closeBrowserContentWindow,
@@ -100,6 +119,7 @@ export {
 export { browserMessages } from './browserMessages';
 
 export {
+  __resetWorkbenchModeCacheForTest,
   activateBrowserCoVision,
   assertBrowserGatesOpen,
   assertBrowserLaunchable,
@@ -107,13 +127,20 @@ export {
   BrowserGateClosedError,
   deriveEffectiveBrowserCapability,
   evaluateBrowserSettingsGates,
+  getCachedWorkbenchModeEnabled,
   interpretBrowserChildGateEnabled,
+  interpretWorkbenchModeEnabled,
   peekBrowserParentGateFromCache,
   resolveBrowserGates,
   resolveBrowserLaunchability,
   resolveEffectiveBrowserCapability,
+  resolveWorkbenchModeEnabled,
+  setCachedWorkbenchModeEnabled,
   WORKBENCH_BROWSER_FEATURE_FLAG,
+  WORKBENCH_MODE_MIGRATED_KEY,
+  WORKBENCH_MODE_SETTING_KEY,
   type BrowserCapabilityStatus,
   type BrowserEffectiveCapabilitySnapshot,
   type BrowserGatesSnapshot,
+  type WorkbenchModeResolveResult,
 } from './gates';

@@ -579,12 +579,12 @@ export const BrowserScreenshotSummary: React.FC<{ data: BrowserScreenshotSummary
       {data.available && data.imageSrc && (
         <div className="space-y-1">
           <DsButton
-            variant="ghost"
+            variant="nav"
             onClick={() => setLightboxOpen(true)}
             aria-label={t('blocks.mcpTool.browserScreenshot.openLightbox')}
             title={t('blocks.mcpTool.browserScreenshot.zoomHint')}
             data-testid="browser-screenshot-thumbnail-btn"
-            className="!h-auto !p-0 group relative inline-flex max-w-full overflow-hidden rounded-lg border border-border/45 bg-muted/20 hover:border-border"
+            className="group relative inline-flex w-auto max-w-full overflow-hidden rounded-lg border border-border/45 bg-muted/20 p-0 hover:border-border hover:bg-muted/30"
           >
             <img
               src={data.imageSrc}

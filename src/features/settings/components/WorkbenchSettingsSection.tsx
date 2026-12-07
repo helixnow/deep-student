@@ -56,9 +56,10 @@ import {
   BROWSER_AGENT_FEATURE_FLAG,
   deriveEffectiveBrowserCapability,
   interpretBrowserChildGateEnabled,
+  isLoopbackHost,
   WORKBENCH_BROWSER_FEATURE_FLAG,
-} from '@/features/browser/gates';
-import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
+} from '@/features/browser';
+import { isMobilePlatform, isWebUiShell, isWindows } from '@/utils/platform';
 import { useRegisterSettingsDirtyCheck } from '@/stores/settingsShellStore';
 import { runWorkbenchDeactivationTransaction } from '@/features/workbench/core/deactivationTransaction';
 // 接缝三 handoff（r5 边界审阅接线）：与 workbenchMode.persistWorkbenchModeEnabled
@@ -306,14 +307,8 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
           .then((enabled) => (typeof enabled === 'boolean' ? enabled : null))
           .catch(() => false),
         tauriInvoke<string>('browser_get_surface_host_mode')
-          .then((raw) =>
-            typeof raw === 'string' && raw.trim() !== ''
-              ? raw.trim().toLowerCase()
-              : isWebUiShell()
-                ? 'remote'
-                : 'embedded',
-          )
-          .catch(() => (isWebUiShell() ? 'remote' : 'embedded')),
+          .then((raw) => (typeof raw === 'string' && raw.trim() !== '' ? raw.trim().toLowerCase() : null))
+          .catch(() => null),
       ]);
       if (cancelled) return;
       setMode(modeResult.enabled);
@@ -333,7 +328,26 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
       setTitleBarDoubleClick(parseTitleBarDoubleClickAction(titleBarDoubleClickVal));
       setDevPanel(String(devPanelVal ?? '') === 'true');
       setBrowserFeatureFlagEnabled(browserFeatureFlagVal);
-      setBrowserHostMode(isMobilePlatform() && !isWebUiShell() ? 'unsupported' : hostModeVal);
+      const normalizedCdpUrl = typeof browserCdpUrlVal === 'string' ? browserCdpUrlVal.trim() : '';
+      const hasValidPersistedCdp = (() => {
+        if (!normalizedCdpUrl || !isValidBrowserCdpUrl(normalizedCdpUrl)) return false;
+        try {
+          return isLoopbackHost(new URL(normalizedCdpUrl).hostname);
+        } catch {
+          return false;
+        }
+      })();
+      const resolvedInitialHostMode =
+        isMobilePlatform() && !isWebUiShell()
+          ? 'unsupported'
+          : hostModeVal !== null
+            ? hostModeVal
+            : isWebUiShell()
+              ? hasValidPersistedCdp
+                ? 'remote'
+                : 'unsupported'
+              : 'embedded';
+      setBrowserHostMode(resolvedInitialHostMode);
       setBrowserEnabled(interpretBrowserChildGateEnabled(browserEnabledVal));
       setBrowserNetworkMode(parseBrowserNetworkMode(browserNetworkModeVal));
       const agentSettingOn = interpretBrowserChildGateEnabled(browserAgentControlVal);
@@ -341,7 +355,6 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
       setBrowserAgentFlagEnabled(effectiveAgentFlag);
       setBrowserAgentControl(agentSettingOn && effectiveAgentFlag);
       setBrowserCdpWindows(String(browserCdpWindowsVal ?? '') === 'true');
-      const normalizedCdpUrl = typeof browserCdpUrlVal === 'string' ? browserCdpUrlVal.trim() : '';
       setBrowserCdpUrl(normalizedCdpUrl);
       setBrowserCdpUrlDraft(normalizedCdpUrl);
       setAgentControl(parseAgentControl(agentControlVal));
@@ -506,6 +519,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
 
   const workbenchControlsDisabled = !mode;
   const isNativeMobile = isMobilePlatform() && !isWebUiShell();
+  const showWindowsBrowserCdpToggle = isWindows() && !isWebUiShell() && !isNativeMobile;
   const browserAutomationSupported =
     !isNativeMobile &&
     (browserHostMode === 'embedded' ||
@@ -525,10 +539,14 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
   const browserSurfaceUnsupported = isNativeMobile || browserHostMode === 'unsupported';
   const browserControlsDisabled =
     workbenchControlsDisabled || browserPolicyDisabled || browserSurfaceUnsupported;
+  const browserCdpConfigDisabled =
+    workbenchControlsDisabled || browserPolicyDisabled || isNativeMobile;
   const browserDisabledReason = browserUnavailableInWebUi
     ? t('workbench:settings.browserEnabled.webUiUnavailable')
     : browserSurfaceUnsupported
-      ? t('settings:browserRuntime.unsupported')
+      ? isWebUiShell()
+        ? t('workbench:settings.browserEnabled.webUiNeedCdp')
+        : t('settings:browserRuntime.unsupported')
       : browserPolicyDisabled
         ? t('settings:browserRuntime.flagDisabled')
         : t('workbench:settings.browserEnabled.needWorkbench');
@@ -683,8 +701,30 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
     void saveBrowserNetworkMode('full');
   }, [saveBrowserNetworkMode]);
 
+  const refreshBrowserHostModeAfterCdpChange = useCallback(async (nextCdpUrl: string) => {
+    try {
+      const raw = await tauriInvoke<string>('browser_get_surface_host_mode');
+      if (typeof raw === 'string' && raw.trim() !== '') {
+        setBrowserHostMode(raw.trim().toLowerCase());
+        return;
+      }
+    } catch {
+      // Fall back to local setting check when the IPC call is unavailable.
+    }
+    if (!isWebUiShell()) return;
+    if (!nextCdpUrl || !isValidBrowserCdpUrl(nextCdpUrl)) {
+      setBrowserHostMode('unsupported');
+      return;
+    }
+    try {
+      setBrowserHostMode(isLoopbackHost(new URL(nextCdpUrl).hostname) ? 'remote' : 'unsupported');
+    } catch {
+      setBrowserHostMode('unsupported');
+    }
+  }, []);
+
   const handleClearBrowserCdpUrl = useCallback(async () => {
-    if (!loaded || browserControlsDisabled || browserCdpUrlSaving) return;
+    if (!loaded || browserCdpConfigDisabled || browserCdpUrlSaving) return;
     setBrowserCdpUrlError(null);
     if (browserCdpUrl === '') {
       setBrowserCdpUrlDraft('');
@@ -696,16 +736,24 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
       dispatchSettingsChanged(WORKBENCH_SETTING_KEYS.browserCdpUrl, '');
       setBrowserCdpUrl('');
       setBrowserCdpUrlDraft('');
+      await refreshBrowserHostModeAfterCdpChange('');
       showGlobalNotification('success', t('settings:workbenchBrowserCdpUrl.cleared'));
     } catch (error: unknown) {
       showGlobalNotification('error', getErrorMessage(error));
     } finally {
       setBrowserCdpUrlSaving(false);
     }
-  }, [browserCdpUrl, browserCdpUrlSaving, browserControlsDisabled, loaded, t]);
+  }, [
+    browserCdpConfigDisabled,
+    browserCdpUrl,
+    browserCdpUrlSaving,
+    loaded,
+    refreshBrowserHostModeAfterCdpChange,
+    t,
+  ]);
 
   const handleSaveBrowserCdpUrl = useCallback(async () => {
-    if (!loaded || browserControlsDisabled || browserCdpUrlSaving) return;
+    if (!loaded || browserCdpConfigDisabled || browserCdpUrlSaving) return;
     const trimmed = browserCdpUrlDraft.trim();
     if (trimmed === '') {
       await handleClearBrowserCdpUrl();
@@ -722,18 +770,20 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
       if (ok) {
         setBrowserCdpUrl(trimmed);
         setBrowserCdpUrlDraft(trimmed);
+        await refreshBrowserHostModeAfterCdpChange(trimmed);
         showGlobalNotification('success', t('settings:workbenchBrowserCdpUrl.saved'));
       }
     } finally {
       setBrowserCdpUrlSaving(false);
     }
   }, [
+    browserCdpConfigDisabled,
     browserCdpUrlDraft,
     browserCdpUrlSaving,
-    browserControlsDisabled,
     handleClearBrowserCdpUrl,
     loaded,
     persist,
+    refreshBrowserHostModeAfterCdpChange,
     t,
   ]);
 
@@ -1105,62 +1155,66 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
         }}
       />
 
-      <SwitchRow
-        title={t('workbench:settings.browserEnabled.title')}
-        description={browserEnabledDescription}
-        checked={browserControlsDisabled ? false : browserEnabled}
-        loading={!loaded}
-        disabled={browserControlsDisabled || browserGateSaving}
-        onCheckedChange={(next) => {
-          void handleBrowserEnabledChange(next);
-        }}
-      />
+      {!isNativeMobile && (
+        <>
+          <SwitchRow
+            title={t('workbench:settings.browserEnabled.title')}
+            description={browserEnabledDescription}
+            checked={browserControlsDisabled ? false : browserEnabled}
+            loading={!loaded}
+            disabled={browserControlsDisabled || browserGateSaving}
+            onCheckedChange={(next) => {
+              void handleBrowserEnabledChange(next);
+            }}
+          />
 
-      <SettingRow
-        title={t('workbench:settings.browserNetworkMode.title')}
-        description={
-          browserControlsDisabled
-            ? browserDisabledReason
-            : t('workbench:settings.browserNetworkMode.desc')
-        }
-        className="items-center"
-      >
-        <SegmentedControl
-          ariaLabel={t('workbench:settings.browserNetworkMode.title')}
-          value={browserNetworkMode}
-          onValueChange={(next) => {
-            handleBrowserNetworkModeChange(next as BrowserNetworkMode);
-          }}
-          itemClassName="[@media(pointer:coarse)]:!min-h-11"
-          options={[
-            {
-              value: 'local_whitelist',
-              label: t('workbench:settings.browserNetworkMode.local_whitelist'),
-              disabled: browserControlsDisabled || browserNetworkModeSaving,
-            },
-            {
-              value: 'full',
-              label: t('workbench:settings.browserNetworkMode.full'),
-              disabled: browserControlsDisabled || browserNetworkModeSaving,
-            },
-          ]}
-        />
-      </SettingRow>
+          <SettingRow
+            title={t('workbench:settings.browserNetworkMode.title')}
+            description={
+              browserControlsDisabled
+                ? browserDisabledReason
+                : t('workbench:settings.browserNetworkMode.desc')
+            }
+            className="items-center"
+          >
+            <SegmentedControl
+              ariaLabel={t('workbench:settings.browserNetworkMode.title')}
+              value={browserNetworkMode}
+              onValueChange={(next) => {
+                handleBrowserNetworkModeChange(next as BrowserNetworkMode);
+              }}
+              itemClassName="[@media(pointer:coarse)]:!min-h-11"
+              options={[
+                {
+                  value: 'local_whitelist',
+                  label: t('workbench:settings.browserNetworkMode.local_whitelist'),
+                  disabled: browserControlsDisabled || browserNetworkModeSaving,
+                },
+                {
+                  value: 'full',
+                  label: t('workbench:settings.browserNetworkMode.full'),
+                  disabled: browserControlsDisabled || browserNetworkModeSaving,
+                },
+              ]}
+            />
+          </SettingRow>
 
-      <SwitchRow
-        title={t('workbench:settings.browserAgentControl.title')}
-        description={
-          browserAgentControlsDisabled
-            ? browserAgentDisabledReason
-            : t('workbench:settings.browserAgentControl.desc')
-        }
-        checked={browserAgentControlsDisabled ? false : browserAgentControl}
-        loading={!loaded}
-        disabled={browserAgentControlsDisabled || browserGateSaving}
-        onCheckedChange={(next) => {
-          void handleBrowserAgentControlChange(next);
-        }}
-      />
+          <SwitchRow
+            title={t('workbench:settings.browserAgentControl.title')}
+            description={
+              browserAgentControlsDisabled
+                ? browserAgentDisabledReason
+                : t('workbench:settings.browserAgentControl.desc')
+            }
+            checked={browserAgentControlsDisabled ? false : browserAgentControl}
+            loading={!loaded}
+            disabled={browserAgentControlsDisabled || browserGateSaving}
+            onCheckedChange={(next) => {
+              void handleBrowserAgentControlChange(next);
+            }}
+          />
+        </>
+      )}
 
       <SettingRow
         title={t('workbench:settings.agentControl.title')}
@@ -1263,113 +1317,117 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
         />
       </SettingRow>
 
-      <div className="px-1">
-        <DsButton
-          variant="ghost"
-          size="sm"
-          aria-expanded={browserAdvancedOpen}
-          disabled={browserControlsDisabled}
-          onClick={() => {
-            if (browserControlsDisabled) return;
-            setBrowserAdvancedOpen((prev) => !prev);
-          }}
-          className="justify-start gap-1.5 px-1 font-normal"
-        >
-          <span
-            aria-hidden="true"
-            className={`inline-block transition-transform ${browserAdvancedOpen ? 'rotate-90' : ''}`}
+      {!isNativeMobile && (
+        <div className="px-1">
+          <DsButton
+            variant="ghost"
+            size="sm"
+            aria-expanded={browserAdvancedOpen}
+            disabled={browserCdpConfigDisabled}
+            onClick={() => {
+              if (browserCdpConfigDisabled) return;
+              setBrowserAdvancedOpen((prev) => !prev);
+            }}
+            className="justify-start gap-1.5 px-1 font-normal"
           >
-            ▸
-          </span>
-          {t('workbench:settings.browserAdvanced')}
-        </DsButton>
-        {browserAdvancedOpen && !browserControlsDisabled && (
-          <div className="space-y-1">
-            <SwitchRow
-              title={t('workbench:settings.browserCdpWindows.title')}
-              description={t('workbench:settings.browserCdpWindows.desc')}
-              checked={browserCdpWindows}
-              loading={!loaded}
-              disabled={browserControlsDisabled}
-              onCheckedChange={(next) => {
-                if (!loaded || browserControlsDisabled) return;
-                setBrowserCdpWindows(next);
-                void persist(WORKBENCH_SETTING_KEYS.browserCdpWindows, String(next), next);
-              }}
-            />
-            <SettingRow
-              title={t('settings:workbenchBrowserCdpUrl.title')}
-              description={t('settings:workbenchBrowserCdpUrl.desc')}
-              controlClassName="min-w-0 [@container_(min-width:600px)]:w-[380px] [@container_(min-width:600px)]:shrink"
+            <span
+              aria-hidden="true"
+              className={`inline-block transition-transform ${browserAdvancedOpen ? 'rotate-90' : ''}`}
             >
-              <div className="w-full min-w-0 space-y-1.5">
-                <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
-                  <input
-                    type="url"
-                    aria-label={t('settings:workbenchBrowserCdpUrl.title')}
-                    aria-invalid={browserCdpUrlError !== null}
-                    aria-describedby={browserCdpUrlError ? 'workbench-browser-cdp-url-error' : undefined}
-                    {...TECHNICAL_INPUT_PROPS}
-                    value={browserCdpUrlDraft}
-                    placeholder={t('settings:workbenchBrowserCdpUrl.placeholder')}
-                    disabled={!loaded || browserControlsDisabled || browserCdpUrlSaving}
-                    onChange={(event) => {
-                      setBrowserCdpUrlDraft(event.target.value);
-                      if (browserCdpUrlError !== null) setBrowserCdpUrlError(null);
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') {
-                        if (isImeComposing(event)) return;
-                        event.preventDefault();
-                        void handleSaveBrowserCdpUrl();
-                      }
-                    }}
-                    className={cn(
-                      inputShellClass,
-                      'h-11 min-w-0 flex-1 sm:h-9',
-                      browserCdpUrlError && 'border-destructive focus:border-destructive focus-visible:border-destructive',
-                    )}
-                  />
-                  <DsButton
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={
-                      !loaded ||
-                      browserControlsDisabled ||
-                      browserCdpUrlSaving ||
-                      browserCdpUrlDraft.trim() === browserCdpUrl
-                    }
-                    onClick={() => void handleSaveBrowserCdpUrl()}
-                  >
-                    {t('settings:workbenchBrowserCdpUrl.save')}
-                  </DsButton>
-                  {(browserCdpUrl !== '' || browserCdpUrlDraft !== '') && (
+              ▸
+            </span>
+            {t('workbench:settings.browserAdvanced')}
+          </DsButton>
+          {browserAdvancedOpen && !browserCdpConfigDisabled && (
+            <div className="space-y-1">
+              {showWindowsBrowserCdpToggle && (
+                <SwitchRow
+                  title={t('workbench:settings.browserCdpWindows.title')}
+                  description={t('workbench:settings.browserCdpWindows.desc')}
+                  checked={browserCdpWindows}
+                  loading={!loaded}
+                  disabled={browserControlsDisabled}
+                  onCheckedChange={(next) => {
+                    if (!loaded || browserControlsDisabled) return;
+                    setBrowserCdpWindows(next);
+                    void persist(WORKBENCH_SETTING_KEYS.browserCdpWindows, String(next), next);
+                  }}
+                />
+              )}
+              <SettingRow
+                title={t('settings:workbenchBrowserCdpUrl.title')}
+                description={t('settings:workbenchBrowserCdpUrl.desc')}
+                controlClassName="min-w-0 [@container_(min-width:600px)]:w-[380px] [@container_(min-width:600px)]:shrink"
+              >
+                <div className="w-full min-w-0 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+                    <input
+                      type="url"
+                      aria-label={t('settings:workbenchBrowserCdpUrl.title')}
+                      aria-invalid={browserCdpUrlError !== null}
+                      aria-describedby={browserCdpUrlError ? 'workbench-browser-cdp-url-error' : undefined}
+                      {...TECHNICAL_INPUT_PROPS}
+                      value={browserCdpUrlDraft}
+                      placeholder={t('settings:workbenchBrowserCdpUrl.placeholder')}
+                      disabled={!loaded || browserCdpConfigDisabled || browserCdpUrlSaving}
+                      onChange={(event) => {
+                        setBrowserCdpUrlDraft(event.target.value);
+                        if (browserCdpUrlError !== null) setBrowserCdpUrlError(null);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') {
+                          if (isImeComposing(event)) return;
+                          event.preventDefault();
+                          void handleSaveBrowserCdpUrl();
+                        }
+                      }}
+                      className={cn(
+                        inputShellClass,
+                        'h-11 min-w-0 flex-1 sm:h-9',
+                        browserCdpUrlError && 'border-destructive focus:border-destructive focus-visible:border-destructive',
+                      )}
+                    />
                     <DsButton
                       type="button"
-                      variant="ghost"
+                      variant="outline"
                       size="sm"
-                      disabled={!loaded || browserControlsDisabled || browserCdpUrlSaving}
-                      onClick={() => void handleClearBrowserCdpUrl()}
+                      disabled={
+                        !loaded ||
+                        browserCdpConfigDisabled ||
+                        browserCdpUrlSaving ||
+                        browserCdpUrlDraft.trim() === browserCdpUrl
+                      }
+                      onClick={() => void handleSaveBrowserCdpUrl()}
                     >
-                      {t('settings:workbenchBrowserCdpUrl.clear')}
+                      {t('settings:workbenchBrowserCdpUrl.save')}
                     </DsButton>
+                    {(browserCdpUrl !== '' || browserCdpUrlDraft !== '') && (
+                      <DsButton
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={!loaded || browserCdpConfigDisabled || browserCdpUrlSaving}
+                        onClick={() => void handleClearBrowserCdpUrl()}
+                      >
+                        {t('settings:workbenchBrowserCdpUrl.clear')}
+                      </DsButton>
+                    )}
+                  </div>
+                  {browserCdpUrlError && (
+                    <p
+                      id="workbench-browser-cdp-url-error"
+                      role="alert"
+                      className="text-xs text-destructive"
+                    >
+                      {browserCdpUrlError}
+                    </p>
                   )}
                 </div>
-                {browserCdpUrlError && (
-                  <p
-                    id="workbench-browser-cdp-url-error"
-                    role="alert"
-                    className="text-xs text-destructive"
-                  >
-                    {browserCdpUrlError}
-                  </p>
-                )}
-              </div>
-            </SettingRow>
-          </div>
-        )}
-      </div>
+              </SettingRow>
+            </div>
+          )}
+        </div>
+      )}
 
       <DsAlertDialog
         open={browserFullNetworkConfirmOpen}

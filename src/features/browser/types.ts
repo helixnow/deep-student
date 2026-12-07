@@ -153,6 +153,8 @@ export interface BrowserBlockedLocalOriginPrompt {
 }
 
 export type BrowserContextMenuLearningAction =
+  | 'explain'
+  | 'translate'
   | 'ask_ai'
   | 'save_to_note'
   | 'create_flashcard';
@@ -162,6 +164,8 @@ export interface BrowserContextMenuLearningPayload {
   selectionText: string;
   semanticMarkdown?: string;
   rawTexList?: string[];
+  codeBlocks?: string[];
+  nodeSummary?: string | null;
   pageUrl: string;
   pageTitle: string;
   sessionId?: string | null;

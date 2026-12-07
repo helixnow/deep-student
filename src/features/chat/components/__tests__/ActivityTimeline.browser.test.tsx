@@ -33,6 +33,7 @@ vi.mock('../renderers', () => ({
 }));
 
 vi.mock('@/shared/workbenchHost', () => ({
+  isWorkbenchHostEnabled: () => true,
   launchWorkbenchApp: (...args: unknown[]) => mockLaunchWorkbenchApp(...args),
 }));
 

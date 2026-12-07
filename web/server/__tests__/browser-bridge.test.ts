@@ -356,13 +356,31 @@ describe('WebBrowserBridge', () => {
   });
 
   describe('hostMode, downloadPolicy, surface lifecycle recovery & BridgeError formatting', () => {
-    it('handles browser.hostMode and browser.setDownloadPolicy shell ops', async () => {
-      const bridge = new WebBrowserBridge({ cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test' });
-
-      await expect(bridge.handleShellRequest('browser.hostMode', {})).resolves.toBe('remote');
+    it('handles browser.hostMode honestly for configured vs unconfigured WebUI and browser.setDownloadPolicy shell ops', async () => {
+      const configuredBridge = new WebBrowserBridge({ cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test' });
+      await expect(configuredBridge.handleShellRequest('browser.hostMode', {})).resolves.toBe('remote');
       await expect(
-        bridge.handleShellRequest('browser.setDownloadPolicy', { allow: true }),
+        configuredBridge.handleShellRequest('browser.setDownloadPolicy', { allow: true }),
       ).resolves.toBeNull();
+
+      let dynamicCdpUrl = '';
+      const unconfiguredBridge = new WebBrowserBridge({
+        cdpUrl: '',
+        autoLaunch: false,
+        resolveConfiguredCdpUrl: async () => dynamicCdpUrl,
+      });
+      expect(unconfiguredBridge.hostMode()).toBe('unsupported');
+      await expect(unconfiguredBridge.handleShellRequest('browser.hostMode', {})).resolves.toBe('unsupported');
+
+      dynamicCdpUrl = 'http://10.0.0.5:9222';
+      await expect(unconfiguredBridge.handleShellRequest('browser.hostMode', {})).resolves.toBe('unsupported');
+
+      dynamicCdpUrl = 'http://127.0.0.1:9222';
+      await expect(unconfiguredBridge.handleShellRequest('browser.hostMode', {})).resolves.toBe('remote');
+
+      const autoLaunchBridge = new WebBrowserBridge({ cdpUrl: '', autoLaunch: true });
+      expect(autoLaunchBridge.hostMode()).toBe('remote');
+      await expect(autoLaunchBridge.handleShellRequest('browser.hostMode', {})).resolves.toBe('remote');
     });
 
     it('does not wedge subsequent retries after a failed createContentWindow', async () => {
@@ -834,10 +852,10 @@ describe('WebBrowserBridge', () => {
       await bridge.dispose();
     });
 
-    it('integrates setDownloadPolicy quarantine, download-started/finished events, popup tab-opened, and videoControl/captureVideoMoment (Wave 3 I3-2)', async () => {
-      const tempRoot = mkdtempSync(join(tmpdir(), 'ds-bridge-wave3-'));
+    it('integrates setDownloadPolicy quarantine, download-started/finished events, popup tab-opened, and videoControl/captureVideoMoment', async () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), 'ds-bridge-quarantine-'));
       try {
-        class Wave3TestCdpSocket extends TestCdpSocket {
+        class VideoTestCdpSocket extends TestCdpSocket {
           override send(data: string): void {
             const parsed = JSON.parse(data) as {
               id: number;
@@ -881,7 +899,7 @@ describe('WebBrowserBridge', () => {
           }
         }
 
-        const sock = new Wave3TestCdpSocket();
+        const sock = new VideoTestCdpSocket();
         const nativeEvents: Array<{ event: string; payload: unknown }> = [];
         const artifactBase = join(tempRoot, 'artifacts', 'browser-downloads');
 
@@ -909,7 +927,7 @@ describe('WebBrowserBridge', () => {
         await bridge.handleShellRequest('browser.createContentWindow', {
           url: 'https://www.youtube.com/watch?v=abc123',
           profileDir: join(tempRoot, 'profile'),
-          browserSessionId: 'bsess-wave3',
+          browserSessionId: 'bsess-quarantine',
         });
 
         const downloadCmd = sock.sent.filter((m) => m.method === 'Browser.setDownloadBehavior').at(-1);
@@ -973,7 +991,7 @@ describe('WebBrowserBridge', () => {
             path: null,
             state: 'blocked_executable',
             success: false,
-            browserSessionId: 'bsess-wave3',
+            browserSessionId: 'bsess-quarantine',
           }),
         });
         expect(nativeEvents).toContainEqual({
@@ -982,7 +1000,7 @@ describe('WebBrowserBridge', () => {
             url: 'https://ocw.mit.edu/notes.pdf',
             filename: 'notes.pdf',
             savePath: `${artifactBase}-quarantine/dl-pdf-100`,
-            browserSessionId: 'bsess-wave3',
+            browserSessionId: 'bsess-quarantine',
           },
         });
         expect(nativeEvents).toContainEqual({
@@ -995,7 +1013,7 @@ describe('WebBrowserBridge', () => {
             state: 'completed',
             success: true,
             receivedBytes: 102400,
-            browserSessionId: 'bsess-wave3',
+            browserSessionId: 'bsess-quarantine',
           }),
         });
         expect(nativeEvents).toContainEqual({
@@ -1005,7 +1023,7 @@ describe('WebBrowserBridge', () => {
             url: 'https://ocw.mit.edu/syllabus',
             title: 'Syllabus',
             openerTabId: 'target-1',
-            browserSessionId: 'bsess-wave3',
+            browserSessionId: 'bsess-quarantine',
           },
         });
 
@@ -1048,7 +1066,7 @@ describe('WebBrowserBridge', () => {
     });
 
     it('P0-2, P1-3 & P1-4: enforces DS_BROWSER_CDP_URL loopback, passes WebRTC lockdown flags on auto-launch, and unlinks cancelled/oversized quarantine downloads', async () => {
-      const tempRoot = mkdtempSync(join(tmpdir(), 'ds-lane6-bridge-'));
+      const tempRoot = mkdtempSync(join(tmpdir(), 'ds-loopback-bridge-'));
       const previousEnv = process.env.DS_BROWSER_CDP_URL;
       try {
         // 1. Rejects non-loopback DS_BROWSER_CDP_URL and explicit cdpUrl

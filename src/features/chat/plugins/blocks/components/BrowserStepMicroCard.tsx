@@ -25,10 +25,21 @@ import {
   showBrowserContentWindow,
   takeOverBrowserApi,
 } from '@/features/browser';
-import { launchWorkbenchApp } from '@/shared/workbenchHost';
+import * as workbenchHost from '@/shared/workbenchHost';
 import type { BrowserToolDigestEntry } from '@/features/chat/components/agent-task/blocksDigest';
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
+import { isMobilePlatform } from '@/utils/platform';
+
+function safeIsWorkbenchHostEnabled(): boolean {
+  try {
+    return typeof workbenchHost.isWorkbenchHostEnabled === 'function'
+      ? workbenchHost.isWorkbenchHostEnabled()
+      : true;
+  } catch {
+    return true;
+  }
+}
 
 export interface BrowserStepMicroCardProps {
   /** 来自 `blocksDigest.browserActivity` 的摘要序列 */
@@ -178,8 +189,11 @@ export const BrowserStepMicroCard: React.FC<BrowserStepMicroCardProps> = ({
     };
   }, [domain, durationMs, entries, intent, status, stepCount, t]);
 
+  const workbenchHostEnabled = safeIsWorkbenchHostEnabled();
+  const canTakeOverInShell = Boolean(onTakeOver) || (!isMobilePlatform() && workbenchHostEnabled);
+
   const handleTakeOver = useCallback(async () => {
-    if (takeOverLockRef.current) return;
+    if (takeOverLockRef.current || !canTakeOverInShell) return;
     takeOverLockRef.current = true;
     setTakingOver(true);
     try {
@@ -187,7 +201,7 @@ export const BrowserStepMicroCard: React.FC<BrowserStepMicroCardProps> = ({
         await onTakeOver();
       } else {
         await takeOverBrowserApi();
-        launchWorkbenchApp({ typeId: BROWSER_APP_TYPE_ID, reason: 'api' });
+        workbenchHost.launchWorkbenchApp({ typeId: BROWSER_APP_TYPE_ID, reason: 'api' });
         await Promise.allSettled([showBrowserContentWindow(), focusBrowserContentApi()]);
       }
     } catch (error: unknown) {
@@ -202,7 +216,7 @@ export const BrowserStepMicroCard: React.FC<BrowserStepMicroCardProps> = ({
       takeOverLockRef.current = false;
       setTakingOver(false);
     }
-  }, [onTakeOver, t]);
+  }, [canTakeOverInShell, onTakeOver, t]);
 
   if (!intent && (!entries || entries.length === 0)) {
     return null;
@@ -227,7 +241,7 @@ export const BrowserStepMicroCard: React.FC<BrowserStepMicroCardProps> = ({
           aria-controls={contentId}
           data-testid="browser-micro-card-expand-trigger"
           className={cn(
-            '!h-auto !min-h-0 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] min-w-0 flex-1 !justify-start !gap-2 !p-0 text-xs font-normal hover:!bg-transparent',
+            '!h-auto !min-h-0 min-w-0 flex-1 !justify-start !gap-2 !p-0 text-xs font-normal hover:!bg-transparent',
             coarseHitClassFor24,
           )}
         >
@@ -300,7 +314,7 @@ export const BrowserStepMicroCard: React.FC<BrowserStepMicroCardProps> = ({
         </>
       )}
 
-      {isRunning ? (
+      {isRunning && canTakeOverInShell ? (
         <DsButton
           variant="ghost"
           size="sm"
@@ -320,6 +334,12 @@ export const BrowserStepMicroCard: React.FC<BrowserStepMicroCardProps> = ({
               : t('blocks.mcpTool.browserMicroCard.takeOver', { ns: 'chatV2' })}
           </span>
         </DsButton>
+      ) : isRunning ? (
+        <CircleNotch
+          size={14}
+          className="shrink-0 animate-spin text-muted-foreground"
+          aria-label={t('blocks.mcpTool.browserMicroCard.running', { ns: 'chatV2' })}
+        />
       ) : derived.resolvedStatus === 'error' ? (
         <WarningCircle
           size={14}

@@ -20,6 +20,9 @@ const mockFocusContent = vi.fn().mockResolvedValue(undefined);
 const mockStoreResumeAgentControl = vi.fn();
 const mockLaunchWorkbenchApp = vi.fn();
 const mockNotify = vi.fn();
+const mockOpenUrl = vi.fn().mockResolvedValue(undefined);
+let mockWorkbenchHostEnabled = true;
+let mockIsMobilePlatform = false;
 
 const mockBrowserStoreState: {
   sessionId: string | null;
@@ -60,7 +63,17 @@ vi.mock('@/features/browser', () => ({
 }));
 
 vi.mock('@/shared/workbenchHost', () => ({
+  isWorkbenchHostEnabled: () => mockWorkbenchHostEnabled,
   launchWorkbenchApp: (...args: unknown[]) => mockLaunchWorkbenchApp(...args),
+}));
+
+vi.mock('@/utils/platform', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/utils/platform')>()),
+  isMobilePlatform: () => mockIsMobilePlatform,
+}));
+
+vi.mock('@/utils/urlOpener', () => ({
+  openUrl: (...args: unknown[]) => mockOpenUrl(...args),
 }));
 
 vi.mock('@/components/UnifiedNotification', () => ({
@@ -80,6 +93,8 @@ vi.mock('react-i18next', async (importOriginal) => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockWorkbenchHostEnabled = true;
+  mockIsMobilePlatform = false;
   mockBrowserStoreState.sessionId = null;
   mockBrowserStoreState.controlMode = 'user';
   mockBrowserStoreState.pendingHandoff = null;
@@ -149,7 +164,8 @@ describe('BrowserStepMicroCard', () => {
     expect(screen.queryByTestId('browser-micro-card-takeover-btn')).toBeNull();
     expect(screen.getByTestId('browser-step-micro-card').textContent).toContain('450ms');
     const expandTrigger = screen.getByTestId('browser-micro-card-expand-trigger');
-    expect(expandTrigger.className).toContain('[@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]');
+    expect(expandTrigger.className).toContain('[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]');
+    expect(expandTrigger.className).not.toContain('[@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]');
     expect(expandTrigger.className).toContain('[@media(pointer:coarse)]:after:-inset-2.5');
   });
 });
@@ -486,5 +502,43 @@ describe('ToolOutputView browser screenshot lightbox, path redaction, and frontm
     expect(screen.getByTestId('browser-handoff-card')).toBeTruthy();
     expect(screen.getByTestId('browser-handoff-switch-btn')).toBeTruthy();
     expect(screen.getByTestId('browser-handoff-resume-btn')).toBeTruthy();
+  });
+
+  it('hides desktop-only takeover controls on mobile or non-Workbench shells and offers openUrl fallback for HTTP(S) URLs', () => {
+    mockIsMobilePlatform = true;
+    mockWorkbenchHostEnabled = false;
+
+    const { rerender } = render(
+      <>
+        <BrowserStepMicroCard intent="访问课程主页" status="running" />
+        <BrowserHandoffCard
+          data={{
+            reasonKind: 'login',
+            url: 'https://courses.example.edu/login',
+            urlHost: 'courses.example.edu',
+          }}
+        />
+      </>,
+    );
+
+    expect(screen.queryByTestId('browser-micro-card-takeover-btn')).toBeNull();
+    expect(screen.queryByTestId('browser-handoff-switch-btn')).toBeNull();
+    expect(screen.queryByTestId('browser-handoff-resume-btn')).toBeNull();
+    expect(screen.getByText('blocks.mcpTool.browserHandoff.unsupportedShellPrompt')).toBeTruthy();
+
+    const externalBtn = screen.getByTestId('browser-handoff-open-external-btn');
+    fireEvent.click(externalBtn);
+    expect(mockOpenUrl).toHaveBeenCalledWith('https://courses.example.edu/login');
+
+    // Non-HTTP(S) URL hides the external link button too
+    rerender(
+      <BrowserHandoffCard
+        data={{
+          reasonKind: 'login',
+          url: 'about:blank',
+        }}
+      />,
+    );
+    expect(screen.queryByTestId('browser-handoff-open-external-btn')).toBeNull();
   });
 });

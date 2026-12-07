@@ -8,9 +8,15 @@
  * 2. `browser:context-menu-ask-ai`：将网页选中引文（优先富文本 Markdown）与来源 URL 填入草稿并聚焦输入框。
  */
 
-import { useMemo } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
 import type { StoreApi } from 'zustand';
 import { useEventRegistry, type EventRegistryEntry } from '@/hooks/useEventRegistry';
+import {
+  isBrowserChatHandoffConsumed,
+  markBrowserChatHandoffConsumed,
+  registerBrowserChatHandoffConsumer,
+  type BrowserChatHandoffItem,
+} from '@/shared/browserChatHandoff';
 import type { ChatStore } from '../../core/types';
 import type { AttachmentMeta } from '../../core/types/common';
 
@@ -18,6 +24,7 @@ export const BROWSER_POINT_PROMPT_SELECTED_EVENT = 'browser:point-prompt-selecte
 export const BROWSER_CONTEXT_MENU_ASK_AI_EVENT = 'browser:context-menu-ask-ai';
 
 export interface BrowserPointPromptEventDetail {
+  handoffId?: string;
   kind?: 'region' | 'point';
   pageUrl?: string;
   url?: string;
@@ -39,6 +46,8 @@ export interface BrowserPointPromptEventDetail {
 }
 
 export interface BrowserContextMenuAskAiDetail {
+  handoffId?: string;
+  action?: 'explain' | 'translate' | 'ask_ai';
   selectionText?: string;
   selectionMarkdown?: string;
   semanticMarkdown?: string;
@@ -204,6 +213,126 @@ export function useBrowserInputBridge({
   addAttachment,
   setInputValue,
 }: UseBrowserInputBridgeOptions): void {
+  const consumePointPrompt = useCallback(
+    (detail: BrowserPointPromptEventDetail): boolean => {
+      if (detail.handoffId && isBrowserChatHandoffConsumed(detail.handoffId)) {
+        return false;
+      }
+      if (isTargetedToDifferentChatSession(detail.chatSessionId, sessionId)) {
+        return false;
+      }
+
+      const imageDataUrl = typeof detail.imageDataUrl === 'string' ? detail.imageDataUrl.trim() : '';
+      if (!imageDataUrl) {
+        return false;
+      }
+
+      const { mimeType, size } = parseDataUrlMeta(imageDataUrl);
+      const pageTitle = (detail.pageTitle ?? detail.title ?? '').trim();
+      const pageUrl = (detail.pageUrl ?? detail.url ?? '').trim();
+
+      const attachment: AttachmentMeta = {
+        id: `browser-region-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: buildSafeImageFilename(pageTitle, mimeType),
+        type: 'image',
+        resourceType: 'image',
+        mimeType,
+        size,
+        previewUrl: imageDataUrl,
+        status: 'ready',
+        injectModes: { image: ['image'] },
+      };
+
+      addAttachment(attachment);
+
+      const richSections = collectRichRegionSections(detail);
+      const sourceLine = formatSourceLine(pageTitle, pageUrl);
+      const combined = [...richSections, sourceLine].filter(Boolean).join('\n\n');
+      if (combined) {
+        appendDraftSnippet(store, setInputValue, combined);
+      }
+
+      if (detail.handoffId) {
+        markBrowserChatHandoffConsumed(detail.handoffId);
+      }
+      focusChatComposerInput(sessionId);
+      return true;
+    },
+    [addAttachment, sessionId, setInputValue, store],
+  );
+
+  const consumeContextMenuAskAi = useCallback(
+    (detail: BrowserContextMenuAskAiDetail): boolean => {
+      if (detail.handoffId && isBrowserChatHandoffConsumed(detail.handoffId)) {
+        return false;
+      }
+      if (isTargetedToDifferentChatSession(detail.chatSessionId, sessionId)) {
+        return false;
+      }
+
+      const fallbackSelection = (detail.selectionText ?? detail.text ?? '').trim();
+      const richSections = collectRichRegionSections({
+        semanticMarkdown: detail.semanticMarkdown,
+        selectionMarkdown: detail.selectionMarkdown,
+        rawTexList: detail.rawTexList,
+        codeBlocks: detail.codeBlocks,
+        nodeSummary: detail.nodeSummary,
+        fallbackSelection,
+      });
+      const pageUrl = (detail.pageUrl ?? detail.url ?? '').trim();
+      const pageTitle = (detail.pageTitle ?? detail.title ?? '').trim();
+      if (richSections.length === 0 && !pageUrl) {
+        return false;
+      }
+
+      const sourceLine = formatSourceLine(pageTitle, pageUrl);
+      const combined = [...richSections, sourceLine].filter(Boolean).join('\n\n');
+
+      appendDraftSnippet(store, setInputValue, combined);
+      if (detail.handoffId) {
+        markBrowserChatHandoffConsumed(detail.handoffId);
+      }
+      focusChatComposerInput(sessionId);
+      return true;
+    },
+    [sessionId, setInputValue, store],
+  );
+
+  useEffect(() => {
+    const handleHandoffItem = (item: BrowserChatHandoffItem): boolean => {
+      if (item.kind === 'point_prompt') {
+        return consumePointPrompt({
+          handoffId: item.handoffId,
+          kind: item.selectionKind,
+          pageUrl: item.pageUrl,
+          pageTitle: item.pageTitle,
+          imageDataUrl: item.imageDataUrl,
+          semanticMarkdown: item.semanticMarkdown,
+          rawTexList: item.rawTexList,
+          codeBlocks: item.codeBlocks,
+          nodeSummary: item.nodeSummary,
+          browserSessionId: item.browserSessionId,
+          chatSessionId: item.chatSessionId,
+        });
+      }
+      return consumeContextMenuAskAi({
+        handoffId: item.handoffId,
+        action: item.action,
+        selectionText: item.selectionText,
+        selectionMarkdown: item.selectionMarkdown,
+        semanticMarkdown: item.semanticMarkdown,
+        rawTexList: item.rawTexList,
+        codeBlocks: item.codeBlocks,
+        nodeSummary: item.nodeSummary,
+        pageUrl: item.pageUrl,
+        pageTitle: item.pageTitle,
+        browserSessionId: item.browserSessionId,
+        chatSessionId: item.chatSessionId,
+      });
+    };
+    return registerBrowserChatHandoffConsumer(handleHandoffItem);
+  }, [consumeContextMenuAskAi, consumePointPrompt]);
+
   const entries = useMemo<EventRegistryEntry[]>(() => [
     {
       target: 'window',
@@ -212,41 +341,13 @@ export function useBrowserInputBridge({
         const detail = (event as CustomEvent<BrowserPointPromptEventDetail>).detail;
         if (!detail || detail.acknowledged) return;
         if (isTargetedToDifferentChatSession(detail.chatSessionId, sessionId)) return;
-
-        const imageDataUrl = typeof detail.imageDataUrl === 'string' ? detail.imageDataUrl.trim() : '';
-        if (!imageDataUrl) {
+        const accepted = consumePointPrompt(detail);
+        if (accepted) {
+          detail.acknowledged = true;
+          detail.acknowledge?.(true);
+        } else if (!detail.imageDataUrl?.trim()) {
           detail.acknowledge?.(false);
-          return;
         }
-
-        const { mimeType, size } = parseDataUrlMeta(imageDataUrl);
-        const pageTitle = (detail.pageTitle ?? detail.title ?? '').trim();
-        const pageUrl = (detail.pageUrl ?? detail.url ?? '').trim();
-
-        const attachment: AttachmentMeta = {
-          id: `browser-region-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          name: buildSafeImageFilename(pageTitle, mimeType),
-          type: 'image',
-          resourceType: 'image',
-          mimeType,
-          size,
-          previewUrl: imageDataUrl,
-          status: 'ready',
-          injectModes: { image: ['image'] },
-        };
-
-        addAttachment(attachment);
-
-        const richSections = collectRichRegionSections(detail);
-        const sourceLine = formatSourceLine(pageTitle, pageUrl);
-        const combined = [...richSections, sourceLine].filter(Boolean).join('\n\n');
-        if (combined) {
-          appendDraftSnippet(store, setInputValue, combined);
-        }
-
-        detail.acknowledged = true;
-        detail.acknowledge?.(true);
-        focusChatComposerInput(sessionId);
       },
     },
     {
@@ -256,33 +357,16 @@ export function useBrowserInputBridge({
         const detail = (event as CustomEvent<BrowserContextMenuAskAiDetail>).detail;
         if (!detail || detail.acknowledged) return;
         if (isTargetedToDifferentChatSession(detail.chatSessionId, sessionId)) return;
-
-        const fallbackSelection = (detail.selectionText ?? detail.text ?? '').trim();
-        const richSections = collectRichRegionSections({
-          semanticMarkdown: detail.semanticMarkdown,
-          selectionMarkdown: detail.selectionMarkdown,
-          rawTexList: detail.rawTexList,
-          codeBlocks: detail.codeBlocks,
-          nodeSummary: detail.nodeSummary,
-          fallbackSelection,
-        });
-        const pageUrl = (detail.pageUrl ?? detail.url ?? '').trim();
-        const pageTitle = (detail.pageTitle ?? detail.title ?? '').trim();
-        if (richSections.length === 0 && !pageUrl) {
+        const accepted = consumeContextMenuAskAi(detail);
+        if (accepted) {
+          detail.acknowledged = true;
+          detail.acknowledge?.(true);
+        } else {
           detail.acknowledge?.(false);
-          return;
         }
-
-        const sourceLine = formatSourceLine(pageTitle, pageUrl);
-        const combined = [...richSections, sourceLine].filter(Boolean).join('\n\n');
-
-        appendDraftSnippet(store, setInputValue, combined);
-        detail.acknowledged = true;
-        detail.acknowledge?.(true);
-        focusChatComposerInput(sessionId);
       },
     },
-  ], [addAttachment, sessionId, setInputValue, store]);
+  ], [consumeContextMenuAskAi, consumePointPrompt, sessionId]);
 
   useEventRegistry(entries, [entries]);
 }

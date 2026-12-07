@@ -6,12 +6,20 @@ import { registerEventEntries } from '@/hooks/useEventRegistry';
 import type { ChatStore } from '../../../core/types';
 import type { AttachmentMeta } from '../../../core/types/common';
 import {
+  __resetBrowserChatHandoffForTests,
+  enqueueBrowserChatHandoff,
+  peekPendingBrowserChatHandoffs,
+} from '@/shared/browserChatHandoff';
+import {
   BROWSER_CONTEXT_MENU_ASK_AI_EVENT,
   BROWSER_POINT_PROMPT_SELECTED_EVENT,
   useBrowserInputBridge,
 } from '../useBrowserInputBridge';
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  __resetBrowserChatHandoffForTests();
+});
 
 function Harness({
   sessionId,
@@ -185,5 +193,62 @@ describe('useBrowserInputBridge', () => {
     expect(attachments).toHaveLength(0);
     expect(inputs).toHaveLength(0);
     expect(acknowledge).not.toHaveBeenCalled();
+  });
+
+  it('drains cold-start queued point_prompt and context_menu handoffs idempotently on mount without duplicate replay', () => {
+    __resetBrowserChatHandoffForTests();
+    const consumedCallback = vi.fn();
+
+    enqueueBrowserChatHandoff({
+      kind: 'point_prompt',
+      selectionKind: 'region',
+      pageUrl: 'https://arxiv.org/abs/1706.03762',
+      pageTitle: 'Attention Paper',
+      rect: { x: 10, y: 20, width: 120, height: 60 },
+      imageDataUrl: 'data:image/webp;base64,UklGRg==',
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      capturedAt: '2026-12-06T00:00:00.000Z',
+      semanticMarkdown: '$$Q K^T / \\sqrt{d_k}$$',
+      onConsumed: consumedCallback,
+    });
+    enqueueBrowserChatHandoff({
+      kind: 'context_menu',
+      action: 'translate',
+      selectionText: 'Multi-Head Attention runs several attention layers in parallel.',
+      pageUrl: 'https://arxiv.org/abs/1706.03762',
+      pageTitle: 'Attention Paper',
+    });
+
+    expect(peekPendingBrowserChatHandoffs()).toHaveLength(2);
+
+    const attachments: AttachmentMeta[] = [];
+    const inputs: string[] = [];
+    const { unmount } = render(
+      <Harness
+        sessionId="cold-start-sess"
+        onAttachment={(att) => attachments.push(att)}
+        onInputChange={(val) => inputs.push(val)}
+      />,
+    );
+
+    expect(consumedCallback).toHaveBeenCalledTimes(1);
+    expect(attachments).toHaveLength(1);
+    expect(attachments[0].previewUrl).toBe('data:image/webp;base64,UklGRg==');
+    const latestDraft = inputs[inputs.length - 1];
+    expect(latestDraft).toContain('$$Q K^T / \\sqrt{d_k}$$');
+    expect(latestDraft).toContain('> Multi-Head Attention runs several attention layers in parallel.');
+    expect(peekPendingBrowserChatHandoffs()).toHaveLength(0);
+
+    // Remounting MUST NOT re-consume already drained handoffs
+    unmount();
+    render(
+      <Harness
+        sessionId="cold-start-sess"
+        onAttachment={(att) => attachments.push(att)}
+        onInputChange={(val) => inputs.push(val)}
+      />,
+    );
+    expect(attachments).toHaveLength(1);
   });
 });

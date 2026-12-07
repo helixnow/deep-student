@@ -505,7 +505,52 @@ export class WebBrowserBridge {
   }
 
   hostMode(): string {
-    return 'remote';
+    if (this.configuredCdpUrl !== '') {
+      try {
+        assertLoopbackCdpEndpoint(this.configuredCdpUrl, 'DS_BROWSER_CDP_URL');
+        return 'remote';
+      } catch {
+        return 'unsupported';
+      }
+    }
+    if (this.launchedEndpoint !== null && this.launchedProcess !== null && this.launchedProcess.exitCode === null) {
+      return 'remote';
+    }
+    if (this.autoLaunch) {
+      return 'remote';
+    }
+    return 'unsupported';
+  }
+
+  private async resolveHostMode(): Promise<string> {
+    if (this.configuredCdpUrl !== '') {
+      try {
+        assertLoopbackCdpEndpoint(this.configuredCdpUrl, 'DS_BROWSER_CDP_URL');
+        return 'remote';
+      } catch {
+        return 'unsupported';
+      }
+    }
+    if (this.resolveConfiguredCdpUrl !== undefined) {
+      try {
+        const dynamicUrl = (await this.resolveConfiguredCdpUrl())?.trim() ?? '';
+        if (dynamicUrl !== '') {
+          assertLoopbackCdpEndpoint(dynamicUrl, 'desktop.workbenchBrowserCdpUrl');
+          return 'remote';
+        }
+      } catch (error) {
+        this.log(
+          `[web-browser] failed to validate configured CDP URL for hostMode: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    if (this.launchedEndpoint !== null && this.launchedProcess !== null && this.launchedProcess.exitCode === null) {
+      return 'remote';
+    }
+    if (this.autoLaunch) {
+      return 'remote';
+    }
+    return 'unsupported';
   }
 
   hasActiveSurface(): boolean {
@@ -559,7 +604,7 @@ export class WebBrowserBridge {
 
     switch (op) {
       case 'browser.hostMode': {
-        return this.hostMode();
+        return await this.resolveHostMode();
       }
 
       case 'browser.setDownloadPolicy': {
