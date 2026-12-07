@@ -3,11 +3,16 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DstuNode } from '@/dstu';
 
-const { listTrash, restoreItem, permanentlyDelete, emptyTrash } = vi.hoisted(() => ({
+const { listTrash, restoreItem, permanentlyDelete, emptyTrash, notifyMock } = vi.hoisted(() => ({
   listTrash: vi.fn(),
   restoreItem: vi.fn(),
   permanentlyDelete: vi.fn(),
   emptyTrash: vi.fn(),
+  notifyMock: vi.fn(),
+}));
+
+vi.mock('@/components/UnifiedNotification', () => ({
+  showGlobalNotification: notifyMock,
 }));
 
 vi.mock('@/dstu', () => ({
@@ -56,6 +61,7 @@ describe('NotesTrashDialog', () => {
     restoreItem.mockReset();
     permanentlyDelete.mockReset();
     emptyTrash.mockReset();
+    notifyMock.mockReset();
     listTrash.mockResolvedValue({ ok: true, value: [] });
     restoreItem.mockResolvedValue({ ok: true, value: undefined });
     permanentlyDelete.mockResolvedValue({ ok: true, value: undefined });
@@ -238,5 +244,43 @@ describe('NotesTrashDialog', () => {
     const errorBar = screen.getByRole('alert');
     fireEvent.click(within(errorBar).getByRole('button', { name: /重试|Retry/i }));
     await waitFor(() => expect(listTrash).toHaveBeenCalledTimes(2));
+  });
+
+  it('prevents duplicate restoreItem calls on rapid clicks, keeps row on failure, and guards capture-phase Escape within 80ms post-IME window', async () => {
+    let resolveRestore!: (res: { ok: boolean; value?: undefined; error?: { toUserMessage: () => string } }) => void;
+    restoreItem.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveRestore = resolve; }),
+    );
+    listTrash.mockResolvedValueOnce({ ok: true, value: [node({ name: 'Guarded Note' })] });
+
+    let fakeNow = 5_000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+    const { onOpenChange } = renderDialog();
+
+    const restoreBtn = await screen.findByRole('button', { name: /恢复 Guarded Note|Restore Guarded Note/i });
+    fireEvent.click(restoreBtn);
+    fireEvent.click(restoreBtn);
+    expect(restoreItem).toHaveBeenCalledTimes(1);
+    expect(restoreBtn).toBeDisabled();
+    // Honest receipt: row remains visible while restore is still in flight
+    expect(screen.getByText('Guarded Note')).toBeInTheDocument();
+
+    resolveRestore({ ok: false, error: { toUserMessage: () => '恢复冲突' } });
+    await waitFor(() => expect(notifyMock).toHaveBeenCalledWith('error', '恢复冲突'));
+    expect(screen.getByText('Guarded Note')).toBeInTheDocument();
+    await waitFor(() => expect(restoreBtn).not.toBeDisabled());
+
+    // Capture-phase Escape within 80ms after compositionend does NOT dismiss dialog
+    const panel = screen.getByRole('region', { name: /回收站|Trash/i });
+    fireEvent.compositionStart(panel);
+    fireEvent.compositionEnd(panel);
+    fakeNow = 5_040;
+    fireEvent.keyDown(panel, { key: 'Escape', bubbles: true });
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    fakeNow = 5_150;
+    fireEvent.keyDown(panel, { key: 'Escape', bubbles: true });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    nowSpy.mockRestore();
   });
 });

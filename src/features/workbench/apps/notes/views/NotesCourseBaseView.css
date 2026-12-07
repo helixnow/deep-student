@@ -96,14 +96,18 @@
 .ncb-filter-select {
   box-sizing: border-box;
   height: 30px;
+  min-width: 0;
   max-width: 148px;
   padding: 0 8px;
+  overflow: hidden;
   border: 1px solid hsl(var(--border) / 65%);
   border-radius: 6px;
   background: hsl(var(--background));
   color: hsl(var(--foreground));
   font: inherit;
   font-size: 0.8125rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   cursor: pointer;
   outline: none;
   transition: border-color 120ms ease, background-color 120ms ease;
@@ -312,7 +316,8 @@
   box-shadow: 0 0 0 2px hsl(var(--ring) / 18%);
 }
 
-.ncb-inline-select[data-mastery='mastered'] {
+.ncb-inline-select[data-mastery='mastered'],
+.ncb-inline-select[data-value='mastered'] {
   color: hsl(var(--primary));
   font-weight: 500;
 }
@@ -660,14 +665,63 @@
   .ncb-inline-select,
   .ncb-inline-date,
   .ncb-kanban-move-select {
-    min-height: 40px;
-    height: 40px;
+    min-height: var(--touch-target-size, 44px);
+    height: var(--touch-target-size, 44px);
     font-size: 1rem;
   }
 
   .ncb-kanban-item {
     cursor: default;
   }
+}
+
+.ncb-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+}
+
+.ncb-skeleton-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 2.2fr) minmax(80px, 1.1fr) minmax(80px, 1fr) minmax(72px, 0.9fr) minmax(84px, 0.9fr);
+  align-items: center;
+  gap: 12px;
+  min-height: 34px;
+  border-bottom: 1px solid hsl(var(--border) / 40%);
+  padding-bottom: 6px;
+}
+
+.ncb-skeleton-bar {
+  display: block;
+  height: 12px;
+  border-radius: 4px;
+  background: linear-gradient(
+    90deg,
+    hsl(var(--muted) / 42%) 0%,
+    hsl(var(--muted) / 70%) 45%,
+    hsl(var(--muted) / 42%) 100%
+  );
+  background-size: 200% 100%;
+  animation: ncb-shimmer 1.15s ease-in-out infinite;
+}
+
+.ncb-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 180px;
+  padding: 24px 16px;
+  color: hsl(var(--destructive));
+  font-size: var(--font-size-ui);
+  text-align: center;
+}
+
+@keyframes ncb-shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -680,5 +734,10 @@
   .ncb-kanban-col,
   .ncb-kanban-item {
     transition: none;
+  }
+
+  .ncb-skeleton-bar {
+    animation: none;
+    background: hsl(var(--muted) / 56%);
   }
 }

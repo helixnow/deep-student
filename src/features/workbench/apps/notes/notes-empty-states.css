@@ -1,5 +1,3 @@
-/* stylelint-disable selector-class-pattern */
-
 /**
  * Notes workspace empty / loading states (V6)
  * Class prefix: nes-
@@ -16,6 +14,7 @@
   padding: 24px 16px;
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
 .nes-empty-pane__inner {
   display: flex;
   flex-direction: column;
@@ -25,22 +24,23 @@
   text-align: center;
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
 .nes-empty-pane__icon {
   color: hsl(var(--muted-foreground) / 50%);
   line-height: 0;
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
 .nes-empty-pane__title {
   margin: 0;
-  font-size: 15px;
+  font-size: var(--font-size-md);
   font-weight: 500;
   line-height: 1.4;
   color: hsl(var(--foreground) / 88%);
-
-  /* 中文两行折行时左右均衡，避免孤字行 */
   text-wrap: balance;
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
 .nes-empty-pane__actions {
   display: flex;
   flex-wrap: wrap;
@@ -49,6 +49,7 @@
   gap: 8px;
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
 .nes-empty-pane__hints {
   display: flex;
   flex-wrap: wrap;
@@ -59,10 +60,11 @@
   padding: 0;
   list-style: none;
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: var(--font-size-xs);
   line-height: 1.4;
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
 .nes-empty-pane__hint {
   display: inline-flex;
   align-items: center;
@@ -81,7 +83,7 @@
   background: hsl(var(--muted) / 40%);
   color: hsl(var(--muted-foreground));
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 10px;
+  font-size: var(--font-size-2xs);
   font-weight: 500;
   line-height: 1;
 }
@@ -100,7 +102,7 @@
   background: hsl(var(--background));
   color: hsl(var(--foreground) / 88%);
   font: inherit;
-  font-size: 12px;
+  font-size: var(--font-size-sm);
   font-weight: 500;
   line-height: 1;
   cursor: pointer;
@@ -122,12 +124,14 @@
   outline-offset: 1px;
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 修饰符与历史契约一致 */
 .nes-action--ghost {
   border-color: transparent;
   background: transparent;
   color: hsl(var(--muted-foreground));
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 修饰符与历史契约一致 */
 .nes-action--ghost:hover {
   border-color: hsl(var(--border));
   color: hsl(var(--foreground) / 88%);
@@ -147,20 +151,23 @@
   text-align: center;
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
 .nes-tree-empty__icon {
   color: hsl(var(--muted-foreground) / 50%);
   line-height: 0;
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
 .nes-tree-empty__title {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--font-size-ui);
   font-weight: 500;
   line-height: 1.35;
   color: hsl(var(--foreground) / 82%);
   text-wrap: balance;
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
 .nes-tree-empty__actions {
   display: flex;
   flex-wrap: wrap;
@@ -172,18 +179,20 @@
 .nes-tree-empty .nes-action {
   height: 26px;
   padding: 0 9px;
-  font-size: 11px;
+  font-size: var(--font-size-xs);
 }
 
 /* Filter / no-match empty keeps legacy message layout but shares actions */
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 修饰符与历史契约一致 */
 .nes-tree-empty--filtered {
   gap: 9px;
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
 .nes-tree-empty__message {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--font-size-sm);
   line-height: 1.4;
   color: hsl(var(--muted-foreground));
 }
@@ -197,6 +206,7 @@
   gap: 4px;
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
 .nes-tree-skeleton__row {
   display: flex;
   align-items: center;
@@ -204,6 +214,7 @@
   padding-inline-start: calc(var(--nes-indent, 0) * 14px);
 }
 
+/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
 .nes-tree-skeleton__bar {
   display: block;
   height: 14px;
@@ -225,6 +236,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  /* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
   .nes-empty-pane__inner.ui-zoom-fade-in {
     animation: none;
   }
@@ -233,6 +245,7 @@
     transition: none;
   }
 
+  /* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
   .nes-tree-skeleton__bar {
     animation: none;
     background: hsl(var(--muted) / 56%);
@@ -243,7 +256,7 @@
    min-height wins over the compact tree-empty height override too. */
 @media (pointer: coarse) {
   .nes-action {
-    min-height: 44px;
+    min-height: var(--touch-target-size, 44px);
     height: auto;
   }
 }

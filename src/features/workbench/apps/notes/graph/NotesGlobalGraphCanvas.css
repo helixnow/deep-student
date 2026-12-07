@@ -186,10 +186,10 @@
   text-align: center;
 }
 
-@media (pointer: coarse) {
+@media (width <= 767.98px), (pointer: coarse) {
   .notes-global-graph-select,
   .notes-global-graph-search-input {
-    min-height: 2.75rem;
+    min-height: var(--touch-target-size, 44px);
     font-size: 1rem;
   }
 }

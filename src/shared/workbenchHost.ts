@@ -112,6 +112,27 @@ export function launchWorkbenchApp(request: WorkbenchLaunchRequest): void {
   bridge?.launch(request);
 }
 
+/**
+ * Launch or focus a Note resource in the Workbench Notes app via the host bridge.
+ * Returns `true` when an active Workbench bridge handled the launch.
+ */
+export function launchWorkbenchNote(noteId: string, title?: string): boolean {
+  const trimmedId = noteId.trim();
+  if (!trimmedId || !bridge || !bridge.isEnabled()) return false;
+  const resolvedTypeId = bridge.hasApp('notes') ? 'notes' : 'note';
+  const windowId = bridge.launch({
+    typeId: resolvedTypeId,
+    instanceKey: `note:${trimmedId}`,
+    payload: {
+      resourceType: 'note',
+      resourceId: trimmedId,
+      ...(title ? { title } : {}),
+    },
+    reason: 'command',
+  });
+  return Boolean(windowId);
+}
+
 export function isPdfPageActivationType(typeId: string): boolean {
   return bridge?.isPdfPageActivationType(typeId) ?? false;
 }

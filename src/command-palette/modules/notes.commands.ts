@@ -26,7 +26,14 @@ import {
   SplitHorizontal,
   Table,
 } from '@phosphor-icons/react';
-import { getWorkspaceActiveResourceType } from '@/shared/workbenchHost';
+import {
+  getWorkspaceActiveResourceType,
+  isWorkbenchHostEnabled,
+  launchWorkbenchNote,
+} from '@/shared/workbenchHost';
+import { openOrCreateDailyNoteWithMeta } from '@/shared/notes';
+import { getErrorMessage } from '@/utils/errorUtils';
+import { openFileFromPalette } from '../hooks/useResourceSearch';
 import type { Command, CommandView, DependencyResolver } from '../registry/types';
 
 export const NOTES_WORKSPACE_COMMAND_EVENT = 'notes:workspace-command' as const;
@@ -161,6 +168,48 @@ function dispatchNotesCommand(
   }
 }
 
+async function executeOpenDailyNoteCommand(deps: DependencyResolver): Promise<void> {
+  const view = deps.getCurrentView();
+  if (view === 'workbench' && deps.getFocusedWorkbenchAppTypeId() === 'notes') {
+    window.dispatchEvent(
+      new CustomEvent<NotesWorkspaceCommandDetail>(NOTES_WORKSPACE_COMMAND_EVENT, {
+        detail: { action: 'open-daily' },
+      }),
+    );
+    return;
+  }
+
+  const claimableEvent = new CustomEvent('NOTES_OPEN_DAILY', { cancelable: true });
+  const unclaimed = window.dispatchEvent(claimableEvent);
+  if (!unclaimed || claimableEvent.defaultPrevented) {
+    return;
+  }
+
+  try {
+    const { node } = await openOrCreateDailyNoteWithMeta();
+    if (view === 'workbench' || isWorkbenchHostEnabled()) {
+      const launched = launchWorkbenchNote(node.id, node.name);
+      if (!launched) {
+        await openFileFromPalette(deps, node);
+      }
+      return;
+    }
+    await openFileFromPalette(deps, node);
+  } catch (error) {
+    const hasRawMessage = !(error instanceof Error && !error.message.trim());
+    deps.showNotification(
+      'error',
+      error && hasRawMessage
+        ? getErrorMessage(error)
+        : tBilingual(
+            'notes:dailyNote.openFailed',
+            '无法打开今日学习日记',
+            'Could not open daily study note',
+          ),
+    );
+  }
+}
+
 const notesCommandScope = {
   visibleInViews: NOTES_COMMAND_VIEWS,
   workbenchApps: ['notes'],
@@ -274,8 +323,7 @@ export const notesCommands: Command[] = [
       );
     },
     priority: 96,
-    ...workbenchNotesCommandScope,
-    execute: (deps) => dispatchNotesCommand(deps, 'NOTES_OPEN_DAILY', 'open-daily'),
+    execute: (deps) => executeOpenDailyNoteCommand(deps),
   },
   {
     id: 'notes.open-course-base',

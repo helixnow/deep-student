@@ -679,4 +679,47 @@ describe('NotesSearchOverlay', () => {
     expect(handleAndroidBack()).toBe(true);
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('renders only a single clear X button when query is non-empty (zero duplicate close X) and guards 80ms post-IME Enter/Escape', async () => {
+    let fakeNow = 3_000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+    const onOpenResource = vi.fn();
+    const onClose = vi.fn();
+
+    render(
+      <NotesSearchOverlay
+        open
+        resources={[node({ name: '线性空间' })]}
+        onOpenResource={onOpenResource}
+        onClose={onClose}
+      />,
+    );
+
+    // Empty query: neither Clear search nor Close search X button is rendered
+    expect(screen.queryByRole('button', { name: /Clear search|清空/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Close search|关闭搜索/i })).toBeNull();
+
+    const input = screen.getByRole('combobox', { name: 'Search notes' });
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: '线性' } });
+    fireEvent.compositionEnd(input);
+
+    // Non-empty query: single Clear X DsButton, zero duplicate Close X
+    const clearBtn = screen.getByRole('button', { name: /Clear search|清空/i });
+    expect(clearBtn).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Close search|关闭搜索/i })).toBeNull();
+
+    // Trailing Enter & Escape within 80ms after compositionend do NOT open result or close overlay
+    fakeNow = 3_030;
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(onOpenResource).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Clicking Clear clears query and removes the clear button
+    fireEvent.click(clearBtn);
+    expect(input).toHaveValue('');
+    expect(screen.queryByRole('button', { name: /Clear search|清空/i })).toBeNull();
+    nowSpy.mockRestore();
+  });
 });

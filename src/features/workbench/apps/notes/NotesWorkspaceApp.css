@@ -70,6 +70,8 @@
   display: inline-grid;
   width: 28px;
   height: 28px;
+  min-width: 0;
+  min-height: 0;
   padding: 0;
   place-items: center;
   border: 0;
@@ -703,7 +705,15 @@
   outline-offset: -2px;
 }
 
-.notes-tabs-overflow-menu button span {
+.notes-tabs-overflow-menu button .app-menu-item-content {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+}
+
+.notes-tabs-overflow-menu button span:not(.app-menu-item-content) {
   min-width: 0;
   flex: 1 1 auto;
   overflow: hidden;
@@ -824,6 +834,7 @@
 
 .notes-tab > button:first-child {
   min-width: 0;
+  min-height: 0;
   flex: 1;
   height: 100%;
   padding: 0 3px 0 10px;
@@ -831,6 +842,7 @@
   align-items: center;
   gap: 6px;
   border: 0;
+  border-radius: 0;
   color: inherit;
   background: transparent;
   font: inherit;
@@ -1393,7 +1405,7 @@
 }
 
 .notes-files-subscreen-title {
-  font-size: 13px;
+  font-size: var(--font-size-ui);
   font-weight: 600;
   color: hsl(var(--foreground) / 90%);
 }
@@ -1403,7 +1415,7 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding-bottom: var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0));
+  padding-bottom: var(--mobile-safe-area-bottom, 0);
 }
 
 .notes-files-subscreen-body .notes-explorer {

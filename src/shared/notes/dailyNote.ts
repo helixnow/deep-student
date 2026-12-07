@@ -1,5 +1,7 @@
 import i18n from '@/i18n';
 import { dstu, updatedAtToVersionToken, type DstuNode } from '@/dstu';
+import { isWorkbenchHostEnabled, launchWorkbenchNote } from '@/shared/workbenchHost';
+import { openSavedNote } from './saveTextAsNote';
 
 /** System property key stamping a note's canonical local daily date (`YYYY-MM-DD`). */
 export const DAILY_NOTE_DATE_PROP_KEY = '_daily_date' as const;
@@ -406,4 +408,27 @@ export function getInFlightDailyNoteCount(): number {
 
 export function resetDailyNoteInFlightForTests(): void {
   inFlightMap.clear();
+}
+
+/**
+ * Resolve or create today's daily study note and navigate to it across all 3 shells:
+ * - Workbench: launches/focuses the Notes workspace on the daily note via `workbenchHost`
+ *   and `DSTU_OPEN_NOTE` (`source: 'save-as-note'`).
+ * - Classic Desktop & Mobile: dispatches `DSTU_OPEN_NOTE` (`source: 'save-as-note'`) so
+ *   `useCrossFeatureHandoffs` switches to `learning-hub` (including cold mount) and opens the tab.
+ */
+export async function openAndNavigateDailyNote(
+  options: OpenOrCreateDailyNoteOptions = {},
+): Promise<DailyNoteResolution> {
+  const resolution = await openOrCreateDailyNoteWithMeta(options);
+  const { node } = resolution;
+  if (isWorkbenchHostEnabled()) {
+    const launched = launchWorkbenchNote(node.id, node.name);
+    if (!launched && typeof window !== 'undefined') {
+      openSavedNote(node.id, 'save-as-note');
+    }
+  } else if (typeof window !== 'undefined') {
+    openSavedNote(node.id, 'save-as-note');
+  }
+  return resolution;
 }

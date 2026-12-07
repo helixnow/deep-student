@@ -16,6 +16,7 @@ import { dstu, type DstuNode } from '@/dstu';
 import { DsButton } from '@/components/ui/DsButton';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { pLimit } from '@/utils/concurrency';
+import { getErrorMessage as formatSystemError } from '@/utils/errorUtils';
 import { learningPropsFromMetadata } from '@/features/notes/noteLearningProps';
 import {
   createWikiLinkIndex,
@@ -96,11 +97,18 @@ function projectEdgesFromOutgoingMap(
   return edges;
 }
 
+interface GlobalOutgoingPopulationResult {
+  outgoingBySource: Map<string, OutgoingTargetEntry[]>;
+  source: 'backend' | 'client';
+  backendError: unknown | null;
+  clientAllFailed: boolean;
+}
+
 async function populateGlobalOutgoingMap(
   workspaceNotes: readonly DstuNode[],
   existingCache: Map<string, OutgoingTargetEntry[]> | null,
   dirtySourceIds: ReadonlySet<string> | null,
-): Promise<Map<string, OutgoingTargetEntry[]>> {
+): Promise<GlobalOutgoingPopulationResult> {
   const validIds = new Set(workspaceNotes.map((node) => node.id));
   if (existingCache && dirtySourceIds && dirtySourceIds.size > 0) {
     const nextCache = new Map<string, OutgoingTargetEntry[]>();
@@ -113,17 +121,19 @@ async function populateGlobalOutgoingMap(
       (node) => dirtySourceIds.has(node.id) || !nextCache.has(node.id),
     );
     if (nodesToRefresh.length === 0) {
-      return nextCache;
+      return {
+        outgoingBySource: nextCache,
+        source: 'backend',
+        backendError: null,
+        clientAllFailed: false,
+      };
     }
     try {
       const limit = pLimit(12);
       const refreshed = await Promise.all(
-        nodesToRefresh.map((node, index) =>
+        nodesToRefresh.map((node) =>
           limit(async () => {
-            const rows =
-              index === 0
-                ? await fetchOutgoingLinksFromBackend(node.id)
-                : await fetchOutgoingLinksFromBackend(node.id).catch(() => []);
+            const rows = await fetchOutgoingLinksFromBackend(node.id);
             return {
               sourceId: node.id,
               entries: rows
@@ -139,36 +149,38 @@ async function populateGlobalOutgoingMap(
       for (const { sourceId, entries } of refreshed) {
         nextCache.set(sourceId, entries);
       }
-      return nextCache;
+      return {
+        outgoingBySource: nextCache,
+        source: 'backend',
+        backendError: null,
+        clientAllFailed: false,
+      };
     } catch {
       // Fall through to full rebuild / client fallback if backend became unavailable
     }
   }
 
   const nextCache = new Map<string, OutgoingTargetEntry[]>();
-  if (workspaceNotes.length <= 1) return nextCache;
+  if (workspaceNotes.length <= 1) {
+    return {
+      outgoingBySource: nextCache,
+      source: 'backend',
+      backendError: null,
+      clientAllFailed: false,
+    };
+  }
 
   try {
-    const firstRows = await fetchOutgoingLinksFromBackend(workspaceNotes[0]!.id);
-    nextCache.set(
-      workspaceNotes[0]!.id,
-      firstRows
-        .filter((row): row is typeof row & { targetId: string } => Boolean(row.targetId))
-        .map((row) => ({
-          targetId: row.targetId,
-          kind: row.linkType === 'noteref' ? 'noteref' : 'wikilink',
-        })),
-    );
     const limit = pLimit(12);
-    const restResults = await Promise.all(
-      workspaceNotes.slice(1).map((node) =>
+    const results = await Promise.all(
+      workspaceNotes.map((node) =>
         limit(async () => ({
           sourceId: node.id,
-          rows: await fetchOutgoingLinksFromBackend(node.id).catch(() => []),
+          rows: await fetchOutgoingLinksFromBackend(node.id),
         })),
       ),
     );
-    for (const { sourceId, rows } of restResults) {
+    for (const { sourceId, rows } of results) {
       nextCache.set(
         sourceId,
         rows
@@ -179,19 +191,33 @@ async function populateGlobalOutgoingMap(
           })),
       );
     }
-    return nextCache;
-  } catch {
-    // 后端链接图不可用时降级为有界并发扫描客户端正文双链
+    return {
+      outgoingBySource: nextCache,
+      source: 'backend',
+      backendError: null,
+      clientAllFailed: false,
+    };
+  } catch (backendError) {
+    // 后端链接图不可用时降级为有界并发扫描客户端正文双链；若正文读取也全部失败则显式进入错误态
     const index = createWikiLinkIndex(
       workspaceNotes.map((node) => ({ id: node.id, title: node.name })),
     );
     const limit = pLimit(8);
+    const candidateNotes = workspaceNotes.slice(0, MAX_GLOBAL_CLIENT_SCAN_NOTES);
+    let readableCount = 0;
     const scanned = await Promise.all(
-      workspaceNotes.slice(0, MAX_GLOBAL_CLIENT_SCAN_NOTES).map((node) =>
-        limit(async () => ({
-          sourceId: node.id,
-          content: await readNoteTextSafe(node.path).catch(() => ''),
-        })),
+      candidateNotes.map((node) =>
+        limit(async () => {
+          try {
+            const res = await dstu.getContent(node.path);
+            if (!res.ok) return { sourceId: node.id, content: '' };
+            readableCount += 1;
+            const content = typeof res.value === 'string' ? res.value : await res.value.text();
+            return { sourceId: node.id, content };
+          } catch {
+            return { sourceId: node.id, content: '' };
+          }
+        }),
       ),
     );
     for (const { sourceId, content } of scanned) {
@@ -206,7 +232,12 @@ async function populateGlobalOutgoingMap(
       }
       nextCache.set(sourceId, entries);
     }
-    return nextCache;
+    return {
+      outgoingBySource: nextCache,
+      source: 'client',
+      backendError,
+      clientAllFailed: candidateNotes.length > 0 && readableCount === 0,
+    };
   }
 }
 
@@ -231,11 +262,12 @@ function getErrorMessage(error: unknown, fallback: string): string {
     const toUserMessage = (error as { toUserMessage?: unknown }).toUserMessage;
     if (typeof toUserMessage === 'function') {
       const message = toUserMessage.call(error);
-      if (typeof message === 'string' && message.trim()) return message;
+      if (typeof message === 'string' && message.trim()) return formatSystemError(message);
     }
   }
-  if (error instanceof Error && error.message.trim()) return error.message;
-  return fallback;
+  if (error === null || error === undefined) return fallback;
+  const formatted = formatSystemError(error);
+  return formatted && formatted.trim() ? formatted : fallback;
 }
 
 const MAX_CLIENT_FALLBACK_NOTES = 60;
@@ -400,10 +432,13 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
   const [depth, setDepth] = useState<LocalGraphDepth>(readInitialDepth);
   const [loadState, setLoadState] = useState<GraphLoadState>({ status: 'idle' });
   const [globalEdges, setGlobalEdges] = useState<GlobalGraphEdgeInput[]>([]);
+  const [globalLoadStatus, setGlobalLoadStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [globalBackendError, setGlobalBackendError] = useState<string | null>(null);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [openError, setOpenError] = useState<string | null>(null);
   const loadSequenceRef = useRef(0);
   const globalSequenceRef = useRef(0);
+  const hasLoadedGlobalOnceRef = useRef(false);
   const appliedScopeRequestIdRef = useRef<number | null>(null);
   const watchTimerRef = useRef<number | null>(null);
   const globalOutgoingCacheRef = useRef<Map<string, OutgoingTargetEntry[]> | null>(null);
@@ -563,14 +598,41 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
       dirtyGlobalNoteIdsRef.current.size > 0 ? new Set(dirtyGlobalNoteIdsRef.current) : null;
     dirtyGlobalNoteIdsRef.current.clear();
 
+    if (workspaceNotes.length <= 1) {
+      hasLoadedGlobalOnceRef.current = true;
+      setGlobalEdges([]);
+      setGlobalBackendError(null);
+      setGlobalLoadStatus('ready');
+      return undefined;
+    }
+
+    if (!hasLoadedGlobalOnceRef.current || !globalOutgoingCacheRef.current) {
+      setGlobalLoadStatus('loading');
+    }
+
     void populateGlobalOutgoingMap(
       workspaceNotes,
       globalOutgoingCacheRef.current,
       dirtySnapshot,
-    ).then((nextCache) => {
+    ).then((result) => {
       if (disposed || seq !== globalSequenceRef.current) return;
-      globalOutgoingCacheRef.current = nextCache;
-      setGlobalEdges(projectEdgesFromOutgoingMap(workspaceNotes, nextCache));
+      globalOutgoingCacheRef.current = result.outgoingBySource;
+      setGlobalEdges(projectEdgesFromOutgoingMap(workspaceNotes, result.outgoingBySource));
+      if (result.backendError) {
+        const msg = getErrorMessage(
+          result.backendError,
+          tRef.current('notesWorkspace.graph.loadFailed', { defaultValue: '无法加载局部图谱。' }),
+        );
+        setGlobalBackendError(msg);
+        if (result.clientAllFailed) {
+          setGlobalLoadStatus('error');
+          return;
+        }
+      } else {
+        setGlobalBackendError(null);
+      }
+      hasLoadedGlobalOnceRef.current = true;
+      setGlobalLoadStatus('ready');
     });
     return () => {
       disposed = true;
@@ -677,8 +739,19 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
     && !isEmptyGraph
     && Boolean(loadState.data.hasCycle);
 
+  const isGlobalInitialLoading =
+    graphScope === 'global'
+    && globalNodes.length > 1
+    && (globalLoadStatus === 'loading' || globalLoadStatus === 'idle')
+    && !hasLoadedGlobalOnceRef.current;
+  const isGlobalFatalError =
+    graphScope === 'global' && globalLoadStatus === 'error' && Boolean(globalBackendError);
   const hasLocalCanvas = graphScope === 'local' && Boolean(activeNote) && loadState.status === 'ready' && !isEmptyGraph;
-  const hasGlobalCanvas = graphScope === 'global' && globalNodes.length > 0;
+  const hasGlobalCanvas =
+    graphScope === 'global'
+    && globalNodes.length > 0
+    && !isGlobalInitialLoading
+    && !isGlobalFatalError;
   const hasCanvasGraph = hasLocalCanvas || hasGlobalCanvas;
   const graphDensity =
     hasLocalCanvas && loadState.status === 'ready' && loadState.data.nodes.length <= 4
@@ -768,6 +841,19 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
         )}
       </div>
 
+      {graphScope === 'global' && globalBackendError && !isGlobalFatalError && (
+        <div
+          className="notes-global-graph-error-banner"
+          data-testid="notes-global-graph-error-banner"
+          role="alert"
+        >
+          <span>{globalBackendError}</span>
+          <DsButton variant="ghost" size="sm" onClick={refresh}>
+            {t('notesWorkspace.backlinks.retry')}
+          </DsButton>
+        </div>
+      )}
+
       <div
         className="notes-graph-body"
         data-state={hasCanvasGraph ? 'canvas' : 'message'}
@@ -778,6 +864,31 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
             <div className="notes-backlinks-panel-message">
               <Graph size={22} aria-hidden="true" />
               {t('notesWorkspace.graph.globalEmpty', { defaultValue: '当前知识库还没有笔记节点。' })}
+            </div>
+          ) : isGlobalInitialLoading ? (
+            <div
+              className="notes-global-graph-skeleton"
+              data-testid="notes-global-graph-loading"
+              role="status"
+              aria-label={t('notesWorkspace.graph.loading', { defaultValue: '正在构建图谱…' })}
+            >
+              <div className="notes-global-graph-skeleton-bar" />
+              <div className="notes-global-graph-skeleton-stage" aria-hidden="true">
+                <i className="notes-global-graph-skeleton-node is-hub" />
+                <i className="notes-global-graph-skeleton-node is-sat-1" />
+                <i className="notes-global-graph-skeleton-node is-sat-2" />
+                <i className="notes-global-graph-skeleton-node is-sat-3" />
+              </div>
+              <span className="notes-global-graph-skeleton-label">
+                {t('notesWorkspace.graph.loading', { defaultValue: '正在构建图谱…' })}
+              </span>
+            </div>
+          ) : isGlobalFatalError ? (
+            <div className="notes-backlinks-panel-message notes-backlinks-panel-message-error" role="alert">
+              <span>{globalBackendError}</span>
+              <DsButton variant="ghost" size="sm" onClick={refresh}>
+                {t('notesWorkspace.backlinks.retry')}
+              </DsButton>
             </div>
           ) : (
             <Suspense

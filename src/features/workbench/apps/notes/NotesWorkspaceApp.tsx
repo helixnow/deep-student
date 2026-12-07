@@ -4,8 +4,14 @@ import { createPortal } from 'react-dom';
 import i18next from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { Panel, PanelGroup, PanelResizeHandle, type ImperativePanelGroupHandle } from 'react-resizable-panels';
-import { ArrowLeft, CaretLeft } from '@phosphor-icons/react';
+import { CaretLeft } from '@phosphor-icons/react';
 import { dstu, createEmpty, folderApi, trashApi, type DstuNode } from '@/dstu';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
+import {
+  useMobileHeader,
+  useMobileHeaderContextSafe,
+  useMobileSubviewChrome,
+} from '@/components/layout';
 import { DsButton } from '@/components/ui/DsButton';
 import { DSTU_FOLDER_CHANGE_EVENT } from '@/dstu/folderEvents';
 import { exportResourceById } from '@/features/learning-hub/utils/exportResource';
@@ -18,14 +24,16 @@ import {
 } from '@/command-palette/modules/notes.commands';
 import { publishNotesFindQuery } from '@/features/notes/findQueryBridge';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
+import { useIsMobile } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { getErrorMessage } from '@/utils/errorUtils';
 import type { VfsFolder } from '@/dstu/types/folder';
 import { requestContentCloseDecision } from '../content/ContentCloseConfirmation';
 import {
   hasContentSaveHandler,
   isContentDirty,
   saveContentNow,
-} from '../content/contentDirtyRegistry';
+} from '@/shared/content/contentDirtyRegistry';
 import type { AppWindowProps } from '../../core/types';
 import { setWindowDirty } from '../../core/windowCloseGuard';
 import { useDragRenderPause } from '../../hooks/useDragRenderPause';
@@ -740,8 +748,9 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       }
     } catch (error) {
       if (requestSequence !== loadSequenceRef.current) return;
-      const message = error instanceof Error && error.message.trim()
-        ? error.message
+      const hasRawMessage = !(error instanceof Error && !error.message.trim());
+      const message = error && hasRawMessage
+        ? getErrorMessage(error)
         : t('notesWorkspace.tree.loadFailed', 'Could not load files');
       if (blocking || !hasLoadedResourcesRef.current) setLoadError(message);
       setStatus(message);
@@ -2182,8 +2191,9 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       await openResource({ type: 'note', id: node.id }, node.name);
       closeExplorerIfCompact();
     } catch (error) {
-      const message = error instanceof Error && error.message.trim()
-        ? error.message
+      const hasRawMessage = !(error instanceof Error && !error.message.trim());
+      const message = error && hasRawMessage
+        ? getErrorMessage(error)
         : t('notes:dailyNote.openFailed', { defaultValue: '无法打开今日学习日记' });
       setStatus(message);
       showGlobalNotification('error', message);
@@ -2207,7 +2217,8 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     closeExplorerIfCompact();
   }, [closeExplorerIfCompact]);
 
-  const openDailyNoteFromEvent = useCallback(() => {
+  const openDailyNoteFromEvent = useCallback((event?: Event) => {
+    event?.preventDefault();
     void handleOpenDailyNote();
   }, [handleOpenDailyNote]);
 
@@ -2254,6 +2265,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       ? [
         { target: 'window', type: 'notes:open-course-base', listener: openCourseBaseFromEvent },
         { target: 'window', type: 'notes:open-daily-note', listener: openDailyNoteFromEvent },
+        { target: 'window', type: COMMAND_EVENTS.NOTES_OPEN_DAILY, listener: openDailyNoteFromEvent },
         { target: 'window', type: 'notes:open-global-graph', listener: openGlobalGraphFromEvent },
         { target: 'window', type: 'notes:split-right', listener: onSplitRightEvent },
       ]
@@ -2495,13 +2507,42 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     onCreateMindmap: () => { void createResource('mindmap'); },
     onOpenSearch: () => openSearchOverlay('quick-open'),
     onImport: () => setLibraryDialog({ open: true, tab: 'import' }),
-    onAskAgent: () => { void openQuickAssistantWindow().catch((error) => showGlobalNotification('error', String(error))); },
+    onAskAgent: () => { void openQuickAssistantWindow().catch((error) => showGlobalNotification('error', getErrorMessage(error))); },
     recentResources: welcomeRecentResources,
     onOpenRecent: (node: DstuNode) => { void openWorkspaceSearchResult(node); },
     getNoteBreadcrumbs,
     onNoteBreadcrumbClick: handleNoteBreadcrumbClick,
     suppressFloatingToc: backlinksOpen && !backlinksOverlay,
   };
+
+  const isViewportMobile = useIsMobile();
+  const mobileHeaderCtx = useMobileHeaderContextSafe();
+  const closeFilesSubscreen = useCallback(() => {
+    setExplorerOpen(false);
+  }, []);
+  const filesTitle = t('notesWorkspace.explorer.title', 'Files');
+  const filesSubscreenActive = isActive && paneVisible && sizeClass === 'compact' && explorerOpen;
+  const subviewHosted = useMobileSubviewChrome(
+    { title: filesTitle, onBack: closeFilesSubscreen },
+    filesSubscreenActive,
+  );
+  const hasMobileHeaderDom =
+    isViewportMobile &&
+    mobileHeaderCtx !== null &&
+    typeof document !== 'undefined' &&
+    document.querySelector('[data-mobile-shell="header"]') !== null;
+  useMobileHeader(
+    'workbench',
+    {
+      title: filesTitle,
+      showBackArrow: true,
+      onMenuClick: closeFilesSubscreen,
+    },
+    [filesTitle, closeFilesSubscreen],
+    filesSubscreenActive && hasMobileHeaderDom && !subviewHosted,
+  );
+  const hideLocalFilesSubscreenHeader =
+    subviewHosted || (filesSubscreenActive && hasMobileHeaderDom);
 
   const canRenderEditorPanes = hasBeenVisible && (!loading || hasInteractiveTabOpen || tabs.length === 0);
 
@@ -2562,37 +2603,29 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
               <div className="notes-main-content" data-backlinks-open={backlinksOpen ? 'true' : 'false'} data-backlinks-overlay={backlinksOverlay ? 'true' : 'false'}>
                 {courseBaseOpen && (
                   <div className="flex h-full min-h-0 min-w-0 flex-col bg-background" data-testid="notes-course-base-host">
-                    <div className="flex items-center justify-between border-b border-border/60 px-3 py-1.5">
-                      <span className="text-xs font-medium text-muted-foreground">
-                        {t('notes:courseBase.workspaceHeader', { defaultValue: '课程知识库视图' })}
-                      </span>
-                      <DsButton
-                        variant="ghost"
-                        size="sm"
-                        data-testid="notes-course-base-back-btn"
-                        onClick={() => setCourseBaseOpen(false)}
-                      >
-                        <ArrowLeft size={13} aria-hidden="true" />
-                        <span>{t('notes:courseBase.backToEditor', { defaultValue: '返回编辑器' })}</span>
-                      </DsButton>
-                    </div>
-                    <React.Suspense fallback={<div className="notes-mindmap-loading" aria-hidden="true"><i /><i /><i /></div>}>
-                      <LazyNotesCourseBaseView
-                        className="min-h-0 flex-1"
-                        notes={resourcesWithFavorites}
-                        activeNoteId={activeResource?.id ?? null}
-                        storageScopeId={windowId}
-                        loading={loading}
-                        onOpenNote={(node) => {
-                          setCourseBaseOpen(false);
-                          void openWorkspaceSearchResult(node);
-                        }}
-                        onUpdateNoteProps={handleUpdateCourseBaseProps}
-                        onOpenDailyNote={() => {
-                          void handleOpenDailyNote();
-                        }}
-                      />
-                    </React.Suspense>
+                    <ErrorBoundary name="NotesCourseBaseView">
+                      <React.Suspense fallback={<div className="notes-mindmap-loading" aria-hidden="true"><i /><i /><i /></div>}>
+                        <LazyNotesCourseBaseView
+                          className="min-h-0 flex-1"
+                          notes={resourcesWithFavorites}
+                          activeNoteId={activeResource?.id ?? null}
+                          storageScopeId={windowId}
+                          loading={loading}
+                          error={loadError}
+                          onRetry={() => { void loadResources({ blocking: true }); }}
+                          onBackToEditor={() => setCourseBaseOpen(false)}
+                          hideDailyNoteAction={explorerVisible}
+                          onOpenNote={(node) => {
+                            setCourseBaseOpen(false);
+                            void openWorkspaceSearchResult(node);
+                          }}
+                          onUpdateNoteProps={handleUpdateCourseBaseProps}
+                          onOpenDailyNote={() => {
+                            void handleOpenDailyNote();
+                          }}
+                        />
+                      </React.Suspense>
+                    </ErrorBoundary>
                   </div>
                 )}
                 <PanelGroup
@@ -2691,39 +2724,45 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
                           </React.Suspense>
                         )}
                         propertiesContent={(
-                          <React.Suspense fallback={null}>
-                            <LazyNotesPropertiesTab
-                              key={activeResource?.id ?? 'no-note'}
-                              activeResource={activeResource}
-                              hideOutline
-                              onRefresh={() => { void loadResources({ blocking: false }); }}
-                            />
-                          </React.Suspense>
+                          <ErrorBoundary name="NotesPropertiesTab">
+                            <React.Suspense fallback={null}>
+                              <LazyNotesPropertiesTab
+                                key={activeResource?.id ?? 'no-note'}
+                                activeResource={activeResource}
+                                hideOutline
+                                onRefresh={() => { void loadResources({ blocking: false }); }}
+                              />
+                            </React.Suspense>
+                          </ErrorBoundary>
                         )}
                         graphContent={(
-                          <React.Suspense fallback={null}>
-                            <LazyNotesGraphTab
-                              open={backlinksOpen}
-                              activeResource={activeResource}
-                              notes={resourcesWithFavorites}
-                              requestedScope={graphScopeRequest}
-                              onOpenResource={openWorkspaceSearchResult}
-                            />
-                          </React.Suspense>
+                          <ErrorBoundary name="NotesGraphTab">
+                            <React.Suspense fallback={null}>
+                              <LazyNotesGraphTab
+                                open={backlinksOpen}
+                                activeResource={activeResource}
+                                notes={resourcesWithFavorites}
+                                requestedScope={graphScopeRequest}
+                                onOpenResource={openWorkspaceSearchResult}
+                              />
+                            </React.Suspense>
+                          </ErrorBoundary>
                         )}
                       />
                       {backlinksOpen && inspectorTab === 'links' && activeResource?.type === 'note' && (
-                        <React.Suspense fallback={null}>
-                          <LazyNoteAmbientRelatedPanel
-                            className="max-h-[42%] shrink-0 overflow-y-auto border-t border-border/60 p-2.5"
-                            noteId={activeResource.id}
-                            noteTitle={activeResource.name}
-                            activeHeading={ambientHeading}
-                            markdown={ambientMarkdown}
-                            onInsertWikilink={(payload) => { void handleInsertAmbientWikilink(payload); }}
-                            onOpenNote={handleOpenAmbientCompare}
-                          />
-                        </React.Suspense>
+                        <ErrorBoundary name="NoteAmbientRelatedPanel">
+                          <React.Suspense fallback={null}>
+                            <LazyNoteAmbientRelatedPanel
+                              className="max-h-[42%] shrink-0 overflow-hidden border-t border-border/60"
+                              noteId={activeResource.id}
+                              noteTitle={activeResource.name}
+                              activeHeading={ambientHeading}
+                              markdown={ambientMarkdown}
+                              onInsertWikilink={(payload) => { void handleInsertAmbientWikilink(payload); }}
+                              onOpenNote={handleOpenAmbientCompare}
+                            />
+                          </React.Suspense>
+                        </ErrorBoundary>
                       )}
                     </div>
                   </React.Suspense>
@@ -2757,21 +2796,21 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
         {/* 窄窗「文件」全屏内联子屏（移动端契约：无遮罩抽屉；顶栏返回 + Android back） */}
         {sizeClass === 'compact' && explorerOpen && (
           <div className="notes-files-subscreen" data-notes-files-subscreen>
-            <div className="notes-files-subscreen-header">
-              <DsButton
-                variant="ghost"
-                size="sm"
-                className="notes-files-subscreen-back"
-                onClick={() => setExplorerOpen(false)}
-                aria-label={t('notesWorkspace.explorer.closeFiles', 'Close files')}
-              >
-                <CaretLeft size={16} aria-hidden />
-                <span>{t('notesWorkspace.navigation.back', 'Back')}</span>
-              </DsButton>
-              <span className="notes-files-subscreen-title">
-                {t('notesWorkspace.explorer.title', 'Files')}
-              </span>
-            </div>
+            {!hideLocalFilesSubscreenHeader && (
+              <div className="notes-files-subscreen-header">
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  className="notes-files-subscreen-back"
+                  onClick={closeFilesSubscreen}
+                  aria-label={t('notesWorkspace.explorer.closeFiles', 'Close files')}
+                >
+                  <CaretLeft size={16} aria-hidden />
+                  <span>{t('notesWorkspace.navigation.back', 'Back')}</span>
+                </DsButton>
+                <span className="notes-files-subscreen-title">{filesTitle}</span>
+              </div>
+            )}
             <div className="notes-files-subscreen-body">{explorerSurface}</div>
           </div>
         )}

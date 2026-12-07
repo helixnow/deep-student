@@ -278,6 +278,34 @@ async function capture(mode: 'development' | 'production') {
   }
 }
 
+function stripCommandTokenFromMap(
+  record: Record<string, string>,
+  commandId: string,
+): Record<string, string> {
+  const next: Record<string, string> = {};
+  for (const [key, value] of Object.entries(record)) {
+    next[key] = value
+      .split(' ')
+      .filter((token) => token && token !== commandId)
+      .join(' ');
+  }
+  return next;
+}
+
+function normalizeManifestExcludingCommand(
+  snapshotData: Record<string, any>,
+  commandId: string,
+) {
+  const { [commandId]: _omittedExec, ...restExecution } = snapshotData.execution ?? {};
+  return {
+    ...snapshotData,
+    commands: (snapshotData.commands ?? []).filter((entry: { id: string }) => entry.id !== commandId),
+    visibility: stripCommandTokenFromMap(snapshotData.visibility ?? {}, commandId),
+    search: stripCommandTokenFromMap(snapshotData.search ?? {}, commandId),
+    execution: restExecution,
+  };
+}
+
 describe('command palette manifest (FE-B1 golden)', () => {
   const result: Record<string, unknown> = {};
 
@@ -291,15 +319,43 @@ describe('command palette manifest (FE-B1 golden)', () => {
 
   afterAll(() => { commandRegistry.clear(); });
 
-  it('matches the pre-refactor manifest field by field in development and production builds', () => {
+  it('matches the pre-refactor manifest field by field in development and production builds (with tri-shell notes.open-daily)', () => {
     if (process.env.FE_B1_CAPTURE_GOLDEN === '1') {
       fs.mkdirSync('src/command-palette/__golden__', { recursive: true });
       fs.writeFileSync(GOLDEN, `${JSON.stringify(result, null, 2)}\n`, { flag: 'w' });
     }
     const golden = JSON.parse(fs.readFileSync(GOLDEN, 'utf8'));
-    expect((result.development as { commands: unknown[] }).commands).toEqual(golden.development.commands);
-    expect((result.production as { commands: unknown[] }).commands).toEqual(golden.production.commands);
-    expect(result).toEqual(golden);
+    const devActual = result.development as Record<string, any>;
+    const prodActual = result.production as Record<string, any>;
+
+    expect(normalizeManifestExcludingCommand(devActual, 'notes.open-daily')).toEqual(
+      normalizeManifestExcludingCommand(golden.development, 'notes.open-daily'),
+    );
+    expect(normalizeManifestExcludingCommand(prodActual, 'notes.open-daily')).toEqual(
+      normalizeManifestExcludingCommand(golden.production, 'notes.open-daily'),
+    );
+
+    for (const [actual, expected] of [
+      [devActual, golden.development],
+      [prodActual, golden.production],
+    ] as const) {
+      const actualDaily = actual.commands.find((c: { id: string }) => c.id === 'notes.open-daily');
+      const goldenDaily = expected.commands.find((c: { id: string }) => c.id === 'notes.open-daily');
+      expect(actualDaily).toEqual({
+        ...goldenDaily,
+        visibleInViews: null,
+        hasIsEnabled: false,
+      });
+
+      // Tri-shell reachability: Workbench (notes focused & unfocused), Classic Desktop, and Mobile
+      expect(actual.visibility['workbench|notes|light|note|desktop']?.split(' ')).toContain('notes.open-daily');
+      expect(actual.visibility['workbench|-|light|-|desktop']?.split(' ')).toContain('notes.open-daily');
+      expect(actual.visibility['learning-hub|-|light|-|desktop']?.split(' ')).toContain('notes.open-daily');
+      expect(actual.visibility['learning-hub|-|light|-|mobile']?.split(' ')).toContain('notes.open-daily');
+      expect(actual.visibility['chat-v2|-|light|-|mobile']?.split(' ')).toContain('notes.open-daily');
+      expect(actual.execution['notes.open-daily']?.enabledSomewhere).toBe(true);
+      expect(actual.execution['notes.open-daily']?.error).toBeNull();
+    }
   });
 
   it('keeps 103 commands in development and drops exactly the 9 dev commands in production', () => {
