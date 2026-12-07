@@ -191,7 +191,7 @@ function parseXmlTopic(
   };
 }
 
-async function parseXmindBase64(
+export async function parseXmindBase64(
   base64Content: string,
   untitledLabel: string,
   sheetFallbackPrefix: string,
@@ -216,12 +216,74 @@ async function parseXmindBase64(
   const { default: JSZip } = await import('jszip');
   const zip = await JSZip.loadAsync(cleanBytes);
 
-  const jsonEntry = zip.file('content.json');
-  if (jsonEntry) {
-    const rawText = await jsonEntry.async('string');
-    if (rawText.length > MAX_XMIND_CONTENT_BYTES) {
+  const readPreviewEntryTextWithLimit = async (
+    entry: {
+      async(type: 'string'): Promise<string>;
+      _data?: { uncompressedSize?: number };
+      internalStream?: (type: 'uint8array') => {
+        on(event: 'data', cb: (chunk: Uint8Array) => void): unknown;
+        on(event: 'error', cb: (err: unknown) => void): unknown;
+        on(event: 'end', cb: () => void): unknown;
+        pause(): void;
+        resume(): void;
+      };
+    },
+    maxBytes: number,
+  ): Promise<string> => {
+    const advertisedSize = entry._data?.uncompressedSize;
+    if (typeof advertisedSize === 'number' && Number.isFinite(advertisedSize) && advertisedSize > maxBytes) {
       throw new Error('XMIND_TOO_LARGE');
     }
+    if (typeof entry.internalStream === 'function') {
+      const stream = entry.internalStream('uint8array');
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      const bytesOut = await new Promise<Uint8Array>((resolve, reject) => {
+        let settled = false;
+        stream.on('data', (chunk: Uint8Array) => {
+          if (settled) return;
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            settled = true;
+            stream.pause();
+            reject(new Error('XMIND_TOO_LARGE'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        stream.on('error', (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        });
+        stream.on('end', () => {
+          if (settled) return;
+          settled = true;
+          const combined = new Uint8Array(totalBytes);
+          let offset = 0;
+          for (const chunk of chunks) {
+            combined.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+          resolve(combined);
+        });
+        stream.resume();
+      });
+      return new TextDecoder().decode(bytesOut);
+    }
+    const text = await entry.async('string');
+    if (text.length > maxBytes) {
+      throw new Error('XMIND_TOO_LARGE');
+    }
+    return text;
+  };
+
+  const jsonEntry = zip.file('content.json');
+  if (jsonEntry) {
+    const rawText = await readPreviewEntryTextWithLimit(
+      jsonEntry as unknown as Parameters<typeof readPreviewEntryTextWithLimit>[0],
+      MAX_XMIND_CONTENT_BYTES,
+    );
     const parsed = JSON.parse(rawText) as unknown;
     const rawSheets = Array.isArray(parsed) ? parsed : [parsed];
     const sheets: XmindPreviewSheet[] = [];
@@ -248,9 +310,12 @@ async function parseXmindBase64(
 
   const xmlEntry = zip.file('content.xml');
   if (xmlEntry && typeof DOMParser !== 'undefined') {
-    const rawXml = await xmlEntry.async('string');
-    if (rawXml.length > MAX_XMIND_CONTENT_BYTES) {
-      throw new Error('XMIND_TOO_LARGE');
+    const rawXml = await readPreviewEntryTextWithLimit(
+      xmlEntry as unknown as Parameters<typeof readPreviewEntryTextWithLimit>[0],
+      MAX_XMIND_CONTENT_BYTES,
+    );
+    if (/<!ENTITY\b/i.test(rawXml)) {
+      throw new Error('INVALID_XML');
     }
     const doc = new DOMParser().parseFromString(rawXml, 'application/xml');
     if (doc.getElementsByTagName('parsererror').length > 0) {

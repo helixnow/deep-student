@@ -949,13 +949,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                     icon={<FilePng size={16} />}
                     onClick={() => onExport('png')}
                   >
-                    {t('mindmap:export.pngImage')}
-                  </AppMenuItem>
-                  <AppMenuItem
-                    icon={<FileSvg size={16} />}
-                    onClick={() => onExport('svg')}
-                  >
-                    {t('mindmap:export.svgVector')}
+                    {t('mindmap:export.exportPng')}
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<FileSvg size={16} />}

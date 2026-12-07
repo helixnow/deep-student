@@ -24,6 +24,8 @@ import {
   Presentation,
   SelectionPlus,
   ShareNetwork,
+  TextAa,
+  Tray,
   TreeStructure,
   Upload,
 } from '@phosphor-icons/react';
@@ -35,6 +37,7 @@ import { useMindMapStore, useMindMapStoreApi } from '../../store';
 import { StructureSelector } from '../mindmap/StructureSelector';
 import { StyleSettings } from '../toolbar/StylePanel';
 import { ShortcutHelpPanel } from '../toolbar/ShortcutHelpPanel';
+import { VersionHistoryPanel } from '../toolbar/VersionHistoryPanel';
 import { exportMindMapSelectionToHandoutNote } from '../../interop/handoutExport';
 import { findNodeById } from '../../utils/node/find';
 import type { MindMapKeymap } from '../../utils/mindmapPreferences';
@@ -48,6 +51,8 @@ export interface MindMapMobileSubviewsProps {
   overlayPanel: MindMapMobileOverlay;
   onOverlayPanelChange: (panel: MindMapMobileOverlay) => void;
   showMasteryOverlay: boolean;
+  mobileFormatOpen?: boolean;
+  onToggleMobileFormat?: () => void;
   onOpenSearch: () => void;
   onEnterPresentation: () => void;
   onToggleMasteryOverlay: () => void;
@@ -102,6 +107,8 @@ const MobileMorePanel: React.FC<{
   resourceId?: string;
   currentView: 'outline' | 'mindmap';
   showMasteryOverlay: boolean;
+  mobileFormatOpen?: boolean;
+  onToggleMobileFormat?: () => void;
   onClose: () => void;
   onOpenMobileStructure: () => void;
   onOpenMobileStyle: () => void;
@@ -116,6 +123,8 @@ const MobileMorePanel: React.FC<{
   resourceId,
   currentView,
   showMasteryOverlay,
+  mobileFormatOpen = false,
+  onToggleMobileFormat,
   onClose,
   onOpenMobileStructure,
   onOpenMobileStyle,
@@ -133,6 +142,9 @@ const MobileMorePanel: React.FC<{
   const isDirty = useMindMapStore((state) => state.isDirty);
   const isSaving = useMindMapStore((state) => state.isSaving);
   const save = useMindMapStore((state) => state.save);
+  const stagingCount = useMindMapStore((state) => state.document.stagingExcerpts?.length ?? 0);
+  const stagingTrayOpen = useMindMapStore((state) => state.stagingTrayOpen);
+  const setStagingTrayOpen = useMindMapStore((state) => state.setStagingTrayOpen);
   const autoExcerptEnabled = useMindMapStore((state) => state.autoExcerptEnabled);
   const setAutoExcerptEnabled = useMindMapStore((state) => state.setAutoExcerptEnabled);
   const reciteMode = useMindMapStore((state) => state.reciteMode);
@@ -221,8 +233,25 @@ const MobileMorePanel: React.FC<{
                 label={t('mindmap:toolbar.style')}
                 onClick={onOpenMobileStyle}
               />
+              {onToggleMobileFormat && (
+                <MobileMenuRow
+                  icon={<TextAa size={18} />}
+                  label={t('mindmap:toolbar.nodeFormat')}
+                  checked={mobileFormatOpen}
+                  disabled={reciteMode}
+                  onClick={closeThen(onToggleMobileFormat)}
+                />
+              )}
             </>
           )}
+          <MobileMenuRow
+            icon={<Tray size={18} />}
+            label={t('mindmap:mn5.stagingTrayTitle')}
+            badge={stagingCount}
+            checked={stagingTrayOpen}
+            disabled={reciteMode}
+            onClick={closeThen(() => setStagingTrayOpen(!stagingTrayOpen))}
+          />
           <MobileMenuRow
             icon={<MagnifyingGlass size={18} />}
             label={t('mindmap:toolbar.search')}
@@ -370,12 +399,8 @@ const MobileMorePanel: React.FC<{
           />
           <MobileMenuRow
             icon={<FileSvg size={18} />}
-            label={t('mindmap:export.svgVector')}
-            onClick={closeThen(() => onExport('svg'))}
-          />
-          <MobileMenuRow
-            icon={<FileSvg size={18} />}
             label={t('mindmap:export.exportPureSvg')}
+            testId="mm-mobile-export-pure-svg"
             onClick={closeThen(() => onExport('pure-svg'))}
           />
           <MobileMenuRow
@@ -401,6 +426,8 @@ export const MindMapMobileSubviews: React.FC<MindMapMobileSubviewsProps> = React
     overlayPanel,
     onOverlayPanelChange,
     showMasteryOverlay,
+    mobileFormatOpen,
+    onToggleMobileFormat,
     onOpenSearch,
     onEnterPresentation,
     onToggleMasteryOverlay,
@@ -419,6 +446,19 @@ export const MindMapMobileSubviews: React.FC<MindMapMobileSubviewsProps> = React
               mobile
               view={currentView}
               keymap={keymap}
+              onClose={close}
+            />
+          </div>
+        )}
+
+        {overlayPanel === 'versions' && resourceId && (
+          <div
+            className="mm-mobile-subview absolute inset-0 z-50 md:hidden flex flex-col bg-[var(--mm-bg)]"
+            data-testid="mm-mobile-versions-subview"
+          >
+            <VersionHistoryPanel
+              mindmapId={resourceId}
+              mobile
               onClose={close}
             />
           </div>
@@ -477,6 +517,8 @@ export const MindMapMobileSubviews: React.FC<MindMapMobileSubviewsProps> = React
             resourceId={resourceId}
             currentView={currentView}
             showMasteryOverlay={showMasteryOverlay}
+            mobileFormatOpen={mobileFormatOpen}
+            onToggleMobileFormat={onToggleMobileFormat}
             onClose={close}
             onOpenMobileStructure={() => onOverlayPanelChange('structure')}
             onOpenMobileStyle={() => onOverlayPanelChange('style')}

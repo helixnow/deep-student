@@ -2,7 +2,7 @@ import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo
 import './init';
 import { useShallow } from 'zustand/react/shallow';
 import { useTranslation } from 'react-i18next';
-import { ArrowClockwise, DotsThree, WarningCircle } from '@phosphor-icons/react';
+import { ArrowClockwise, DotsThree, FileText, TreeStructure, WarningCircle } from '@phosphor-icons/react';
 import {
   createMindMapStore,
   MindMapStoreContext,
@@ -1227,13 +1227,18 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   useMindMapHandoutSync({ mindmapId: resourceId, isLoading: isLoadingDoc });
 
   const hasMobileSubview =
-    overlayPanel === 'structure' || overlayPanel === 'style' || overlayPanel === 'more' || overlayPanel === 'shortcuts';
+    overlayPanel === 'structure' ||
+    overlayPanel === 'style' ||
+    overlayPanel === 'more' ||
+    overlayPanel === 'shortcuts' ||
+    overlayPanel === 'versions';
 
   const mobileHeaderTitle = useMemo(() => {
     if (overlayPanel === 'structure') return t('mindmap:selectStructure');
     if (overlayPanel === 'style') return t('mindmap:toolbar.styleSettings');
     if (overlayPanel === 'more') return t('mindmap:toolbar.moreActions');
     if (overlayPanel === 'shortcuts') return t('mindmap:shortcuts.title');
+    if (overlayPanel === 'versions') return t('mindmap:versions.title');
     return docRootTitle || t('mindmap:defaultRootText');
   }, [docRootTitle, overlayPanel, t]);
 
@@ -1253,9 +1258,25 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
     window.dispatchEvent(new CustomEvent('learning-hub:mobile-reset'));
   }, [overlayPanel, reciteMode, stagingTrayOpen, storeApi]);
 
-  const mobileHeaderRightActions = useMemo(
-    () =>
-      !hasMobileSubview && !presentationMode ? (
+  const mobileHeaderRightActions = useMemo(() => {
+    if (hasMobileSubview || presentationMode) return undefined;
+    const nextView = normalizedView === 'outline' ? 'mindmap' : 'outline';
+    const nextViewLabel =
+      nextView === 'mindmap' ? t('mindmap:toolbar.mindmap') : t('mindmap:toolbar.outline');
+    return (
+      <>
+        <DsButton
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="!min-h-11 !min-w-11"
+          aria-label={nextViewLabel}
+          title={nextViewLabel}
+          data-testid="mm-mobile-header-view-toggle"
+          onClick={() => switchView(nextView)}
+        >
+          {nextView === 'mindmap' ? <TreeStructure size={20} /> : <FileText size={20} />}
+        </DsButton>
         <DsButton
           type="button"
           variant="ghost"
@@ -1268,9 +1289,9 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
         >
           <DotsThree size={22} weight="bold" />
         </DsButton>
-      ) : undefined,
-    [hasMobileSubview, presentationMode, t],
-  );
+      </>
+    );
+  }, [hasMobileSubview, normalizedView, presentationMode, switchView, t]);
 
   const mobileChromeEnabled = isMobileScreen && isActive !== false;
   const hasMobileSubviewHost = useMobileSubviewChrome(
@@ -1340,7 +1361,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
             importError={importError}
             importReport={importReport}
             showImportConfirm={showImportConfirm}
-            showVersionHistory={overlayPanel === 'versions'}
+            showVersionHistory={!isMobileScreen && overlayPanel === 'versions'}
             showShortcutHelp={overlayPanel === 'shortcuts'}
             onRetryImport={() => void doImport()}
             onDismissImportError={() => setImportError(null)}
@@ -1433,6 +1454,8 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
             overlayPanel={overlayPanel}
             onOverlayPanelChange={setOverlayPanel}
             showMasteryOverlay={showMasteryOverlay}
+            mobileFormatOpen={mobileFormatOpen}
+            onToggleMobileFormat={handleToggleMobileFormat}
             onOpenSearch={() => setShowSearch(true)}
             onEnterPresentation={handleEnterPresentation}
             onToggleMasteryOverlay={handleToggleMasteryOverlay}

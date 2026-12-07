@@ -111,6 +111,7 @@
   /* 布局尺寸 */
   --mm-toolbar-height: 36px;
   --mm-line-height: 28px;
+  --mm-outline-base-pad: 12px;
   --mm-indent-width: 28px;
   --mm-bullet-size: 6px;
 

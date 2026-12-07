@@ -14,6 +14,7 @@ import type { TFunction } from 'i18next';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowCounterClockwise,
+  CaretLeft,
   CircleNotch,
   ClockCounterClockwise,
   Eye,
@@ -23,7 +24,7 @@ import {
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -40,6 +41,7 @@ import type { MindMapDocument, MindMapNode } from '../../types';
 export interface VersionHistoryPanelProps {
   mindmapId: string;
   onClose: () => void;
+  mobile?: boolean;
   className?: string;
 }
 
@@ -160,6 +162,7 @@ function buildPreview(
 export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
   mindmapId,
   onClose,
+  mobile = false,
   className,
 }) => {
   const { t } = useTranslation(['mindmap', 'common']);
@@ -267,30 +270,52 @@ export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
     <div
       className={cn(
         'flex flex-col border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]',
+        mobile && 'h-full min-h-0 border-b-0 bg-[var(--mm-bg)]',
         className,
       )}
       role="region"
       aria-label={t('mindmap:versions.title')}
     >
-      <div className="mm-version-history-header flex items-center gap-2 px-4 py-2 border-b border-[var(--mm-border)]">
-        <ClockCounterClockwise size={15} className="shrink-0 text-[var(--mm-text-muted)]" />
+      <div
+        className={cn(
+          'mm-version-history-header flex items-center gap-2 px-4 py-2 border-b border-[var(--mm-border)]',
+          mobile && 'mm-mobile-subview-header',
+        )}
+      >
+        {mobile ? (
+          <DsButton
+            variant="ghost"
+            className="mm-mobile-subview-back"
+            onClick={onClose}
+            aria-label={t('common:back')}
+          >
+            <CaretLeft className="w-5 h-5" />
+          </DsButton>
+        ) : (
+          <ClockCounterClockwise size={15} className="shrink-0 text-[var(--mm-text-muted)]" />
+        )}
         <h3 className="text-sm font-medium flex-1 text-[var(--mm-text)]">
           {t('mindmap:versions.title')}
         </h3>
-        <DsButton
-          variant="ghost"
-          className="mm-version-history-close p-1 hover:bg-[var(--mm-bg-hover)] rounded [@media(pointer:coarse)]:!min-w-11 [@media(pointer:coarse)]:!min-h-11"
-          onClick={onClose}
-          aria-label={t('mindmap:versions.close')}
-        >
-          <X className="w-4 h-4" />
-        </DsButton>
+        {!mobile && (
+          <DsButton
+            variant="ghost"
+            className="mm-version-history-close p-1 hover:bg-[var(--mm-bg-hover)] rounded [@media(pointer:coarse)]:!min-w-11 [@media(pointer:coarse)]:!min-h-11"
+            onClick={onClose}
+            aria-label={t('mindmap:versions.close')}
+          >
+            <X className="w-4 h-4" />
+          </DsButton>
+        )}
       </div>
 
       <CustomScrollArea
-        className="mm-version-history-list max-h-64"
-        viewportClassName="mm-version-history-list-viewport overscroll-contain"
-        fullHeight={false}
+        className={cn('mm-version-history-list', mobile ? 'flex-1 min-h-0' : 'max-h-64')}
+        viewportClassName={cn(
+          'mm-version-history-list-viewport overscroll-contain',
+          mobile && 'mm-mobile-subview-scroll',
+        )}
+        fullHeight={mobile}
       >
         {loading ? (
           <div className="flex items-center gap-2 px-4 py-3 text-sm text-[var(--mm-text-muted)]">

@@ -29,6 +29,7 @@ import {
   getThemeFontMetrics,
   MM_NODE_LINE_HEIGHT_RATIO,
 } from '../styles/themes';
+import { registerBuiltinLayouts } from '../layouts';
 import { TreeLayoutEngine } from '../layouts/mindmap/TreeLayoutEngine';
 import { BalancedLayoutEngine } from '../layouts/mindmap/BalancedLayoutEngine';
 import { LogicTreeLayoutEngine } from '../layouts/logic/LogicTreeLayoutEngine';
@@ -44,6 +45,7 @@ import {
 import { estimateTextWidth } from './layout/helpers';
 import {
   computeSummaryBraceGeometry,
+  precomputeVisibleSubtreeBounds,
   sanitizeDocumentSummaries,
   type NodeBoxGeometry,
 } from './summaryBraces';
@@ -52,11 +54,13 @@ import { sanitizeDocumentAssociations } from './importers';
 /** 导入深度与总节点数安全硬顶（与 importers.ts 对齐，防止恶意载荷引发爆栈或 OOM） */
 export const MAX_SOTA_IMPORT_DEPTH = 100;
 export const MAX_SOTA_IMPORT_NODES = 10_000;
+export const MAX_SOTA_XML_CHARS = 32 * 1024 * 1024;
 const MAX_EXPORT_DEPTH = 500;
 
 const SAFE_HEX_OR_RGB_COLOR_RE =
   /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgba?|hsla?)\([\d\s.,%/+-]+\)|[a-z]{3,24})$/i;
 const UNSAFE_CSS_VALUE_RE = /[;<>"'\\]|url\s*\(|expression\s*\(/i;
+const SAFE_SVG_DASHARRAY_RE = /^[\d.\s,%]{1,64}$/;
 
 function sanitizeColorAttr(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -66,12 +70,91 @@ function sanitizeColorAttr(raw: unknown): string | undefined {
   return SAFE_HEX_OR_RGB_COLOR_RE.test(trimmed) ? trimmed : undefined;
 }
 
+export function sanitizeFiniteNumber(
+  raw: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
+  return Math.min(max, Math.max(min, raw));
+}
+
+function sanitizeSvgFontWeight(raw: unknown, fallback: '400' | '500' | '600' | '700'): string {
+  if (raw === 'bold') return '700';
+  if (raw === 'normal') return '400';
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const rounded = Math.round(raw / 100) * 100;
+    if (rounded >= 100 && rounded <= 900) return String(rounded);
+    return fallback;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^[1-9]00$/.test(trimmed)) return trimmed;
+  }
+  return fallback;
+}
+
+// eslint-disable-next-line no-control-regex
+const XML10_MAY_CONTAIN_ILLEGAL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uD800-\uDFFF\uFFFE\uFFFF]/;
+
+/**
+ * 剥离 XML 1.0 严禁出现的控制字符（U+0000..0008, U+000B, U+000C, U+000E..001F, U+FFFE, U+FFFF）
+ * 及未成对的孤立 UTF-16 代理项；对干净字符串保持 O(1) 原引用直通。
+ */
+export function stripIllegalXml10Chars(str: string): string {
+  if (!str || !XML10_MAY_CONTAIN_ILLEGAL_RE.test(str)) return str;
+  let out = '';
+  let lastValidStart = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      if (i > lastValidStart) out += str.slice(lastValidStart, i);
+      lastValidStart = i + 1;
+      continue;
+    }
+    const isIllegal =
+      (code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      (code >= 0xdc00 && code <= 0xdfff) ||
+      code === 0xfffe ||
+      code === 0xffff;
+    if (isIllegal) {
+      if (i > lastValidStart) out += str.slice(lastValidStart, i);
+      lastValidStart = i + 1;
+    }
+  }
+  if (lastValidStart === 0) return str;
+  if (lastValidStart < str.length) out += str.slice(lastValidStart);
+  return out;
+}
+
+export function assertSafeXmlSource(
+  xml: string,
+  formatLabel: string,
+  maxChars: number = MAX_SOTA_XML_CHARS,
+): void {
+  if (xml.length > maxChars) {
+    throw new Error(`${formatLabel} exceeds maximum size (${maxChars} chars)`);
+  }
+  if (/<!ENTITY\b/i.test(xml)) {
+    throw new Error(
+      `Invalid ${formatLabel}: XML entity declarations (<!ENTITY>) are not permitted`,
+    );
+  }
+}
+
 const XML_SPECIAL_RE = /[&<>"']/;
 const XML_ATTR_SPECIAL_RE = /[&<>"'\r\n\t]/;
 
 function escapeXml(str: string): string {
-  if (!XML_SPECIAL_RE.test(str)) return str;
-  return str
+  const clean = stripIllegalXml10Chars(str);
+  if (!XML_SPECIAL_RE.test(clean)) return clean;
+  return clean
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -80,8 +163,9 @@ function escapeXml(str: string): string {
 }
 
 function escapeXmlAttr(str: string): string {
-  if (!XML_ATTR_SPECIAL_RE.test(str)) return str;
-  return escapeXml(str)
+  const clean = stripIllegalXml10Chars(str);
+  if (!XML_ATTR_SPECIAL_RE.test(clean)) return clean;
+  return escapeXml(clean)
     .replace(/\r/g, '&#13;')
     .replace(/\n/g, '&#10;')
     .replace(/\t/g, '&#9;');
@@ -107,13 +191,18 @@ function fallbackImportedMapTitle(): string {
 // 1. Mermaid Mindmap 导出与导入
 // ============================================================================
 
-const MERMAID_NEEDS_MARKDOWN_WRAP_RE = /[\r\n()[\]{}"`:;%#]|^\s*[-*+]|::/;
+const MERMAID_NEEDS_MARKDOWN_WRAP_RE = /[\r\n()[\]{}"'`:;%#&<>]|^\s*[-*+]|::/;
 
 function encodeMermaidInnerText(text: string): string {
   return text
     .replace(/\r\n?/g, '\n')
+    .replace(/&/g, '&amp;')
+    .replace(/#/g, '#35;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
     .replace(/`/g, '#96;')
     .replace(/"/g, '#quot;')
+    .replace(/'/g, '#39;')
     .replace(/\n/g, '<br/>');
 }
 
@@ -121,6 +210,7 @@ function decodeMermaidEntities(text: string): string {
   return text
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/#quot;|&quot;/gi, '"')
+    .replace(/#39;|&#39;|&apos;/gi, "'")
     .replace(/#96;|&#96;/g, '`')
     .replace(/#40;|&#40;/g, '(')
     .replace(/#41;|&#41;/g, ')')
@@ -128,9 +218,9 @@ function decodeMermaidEntities(text: string): string {
     .replace(/#93;|&#93;/g, ']')
     .replace(/#59;|&#59;/g, ';')
     .replace(/#35;|&#35;/g, '#')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&amp;/gi, '&');
+    .replace(/&lt;|#60;|&#60;/gi, '<')
+    .replace(/&gt;|#62;|&#62;/gi, '>')
+    .replace(/&amp;|#38;|&#38;/gi, '&');
 }
 
 function formatMermaidNodeLine(
@@ -200,9 +290,91 @@ const MERMAID_SHAPES: ReadonlyArray<{ open: string; close: string }> = [
 ];
 
 /**
+ * 校验候选内部文本在剥离首尾定界符后括号层级是否精确平衡（跳过引号 / Markdown 字符串内部括号）。
+ * 既防止把 `Transformer(自注意力)与BERT(双向编码)` 错误识别为 `id(label)` 剥离，
+ * 也兼容 `root((核心架构(V2)))` 这类包含内嵌成对括号的双层定界符。
+ */
+function isBalancedMermaidCandidate(
+  candidate: string,
+  open: string,
+  close: string,
+): boolean {
+  let balance = 0;
+  let quoteMode: 'none' | 'md' | 'double' | 'single' | 'backtick' = 'none';
+  const isReverseAsymmetric = open[0] === ')';
+  const openCh = open[0];
+  const closeCh = close[0];
+
+  let i = 0;
+  while (i < candidate.length) {
+    if (quoteMode === 'md') {
+      if (candidate.startsWith('`"', i)) {
+        quoteMode = 'none';
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (quoteMode === 'double') {
+      if (candidate[i] === '"') quoteMode = 'none';
+      i += 1;
+      continue;
+    }
+    if (quoteMode === 'single') {
+      if (candidate[i] === "'") quoteMode = 'none';
+      i += 1;
+      continue;
+    }
+    if (quoteMode === 'backtick') {
+      if (candidate[i] === '`') quoteMode = 'none';
+      i += 1;
+      continue;
+    }
+
+    if (candidate.startsWith('"`', i)) {
+      quoteMode = 'md';
+      i += 2;
+      continue;
+    }
+    if (candidate[i] === '"') {
+      quoteMode = 'double';
+      i += 1;
+      continue;
+    }
+    if (candidate[i] === "'") {
+      quoteMode = 'single';
+      i += 1;
+      continue;
+    }
+    if (candidate[i] === '`') {
+      quoteMode = 'backtick';
+      i += 1;
+      continue;
+    }
+
+    if (isReverseAsymmetric) {
+      if (candidate.startsWith(close, i)) return false;
+      i += 1;
+      continue;
+    }
+
+    if (candidate[i] === openCh) {
+      balance += 1;
+    } else if (candidate[i] === closeCh) {
+      balance -= 1;
+      if (balance < 0) return false;
+    }
+    i += 1;
+  }
+
+  return isReverseAsymmetric ? true : balance === 0;
+}
+
+/**
  * 剥离单行 Mermaid 节点上的 ID 前缀与形状定界符（如 `root((标题))`、`id1[方框]`、`(圆角)`、`n1["\`多行\`"]`）。
- * 仅在左定界符前为合法无空格标识符（或整行以定界符起始）且整行以对应右定界符结尾时剥离，
- * 避免误伤正文末尾的自然括号如 `机器学习 (ML)`。
+ * 仅在左定界符前为合法无空格标识符（或整行以定界符起始）且配对右定界符精确落在行尾时剥离，
+ * 避免误伤 `机器学习 (ML)` 或 `Transformer(自注意力)与BERT(双向编码)`。
  */
 export function unwrapMermaidNodeToken(rawToken: string): string {
   const trimmed = rawToken.trim();
@@ -212,13 +384,16 @@ export function unwrapMermaidNodeToken(rawToken: string): string {
   for (const { open, close } of MERMAID_SHAPES) {
     if (!trimmed.endsWith(close)) continue;
     const openIdx = trimmed.indexOf(open);
-    if (openIdx < 0) continue;
+    if (openIdx < 0 || openIdx + open.length > trimmed.length - close.length) continue;
     const prefix = trimmed.slice(0, openIdx);
     // 前缀必须为空或合法 Mermaid 节点 ID（不含空格与引号）
     if (prefix.length > 0 && !/^[A-Za-z0-9_.-]+$/.test(prefix)) {
       continue;
     }
     const candidate = trimmed.slice(openIdx + open.length, trimmed.length - close.length);
+    if (!isBalancedMermaidCandidate(candidate, open, close)) {
+      continue;
+    }
     if (candidate.length > 0 || prefix.length > 0) {
       inner = candidate;
       break;
@@ -266,10 +441,54 @@ function stripMermaidCodeFenceAndFrontmatter(source: string): string {
   return body;
 }
 
+function hasUnclosedMermaidMarkdownString(text: string): boolean {
+  let inMd = false;
+  for (let i = 0; i < text.length - 1; i++) {
+    if (!inMd && text[i] === '"' && text[i + 1] === '`') {
+      inMd = true;
+      i += 1;
+    } else if (inMd && text[i] === '`' && text[i + 1] === '"') {
+      inMd = false;
+      i += 1;
+    }
+  }
+  return inMd;
+}
+
+/**
+ * 合并跨物理行的官方 Mermaid Markdown 字符串节点（如 `id["\`第一行\n第二行\`"]`），
+ * 保留起始行缩进并将内部真实换行编码为 `<br/>` 供后续统一反转义。
+ */
+function coalesceMultilineMermaidLines(rawLines: string[]): string[] {
+  const coalesced: string[] = [];
+  let i = 0;
+  while (i < rawLines.length) {
+    const first = rawLines[i];
+    if (!hasUnclosedMermaidMarkdownString(first)) {
+      coalesced.push(first);
+      i += 1;
+      continue;
+    }
+    let combined = first;
+    i += 1;
+    while (i < rawLines.length) {
+      combined += `<br/>${rawLines[i]}`;
+      const closedNow = !hasUnclosedMermaidMarkdownString(combined);
+      i += 1;
+      if (closedNow) break;
+    }
+    coalesced.push(combined);
+  }
+  return coalesced;
+}
+
 /**
  * 从官方 Mermaid `mindmap` 缩进语法导入思维导图文档。
  */
 export function importFromMermaidMindmap(source: string): MindMapDocument {
+  if (source.length > MAX_SOTA_XML_CHARS) {
+    throw new Error(`Mermaid mindmap exceeds maximum size (${MAX_SOTA_XML_CHARS} chars)`);
+  }
   const cleaned = stripMermaidCodeFenceAndFrontmatter(source);
   if (!cleaned) {
     throw new Error('Invalid Mermaid mindmap: empty input');
@@ -277,7 +496,7 @@ export function importFromMermaidMindmap(source: string): MindMapDocument {
 
   // 移除多行 %%{init: ...}%% 指令块
   const withoutDirectives = cleaned.replace(/%%\{[\s\S]*?\}%%/g, '');
-  const rawLines = withoutDirectives.split('\n');
+  const rawLines = coalesceMultilineMermaidLines(withoutDirectives.split('\n'));
 
   let headerFound = false;
   const contentLines: Array<{ indent: number; raw: string }> = [];
@@ -460,7 +679,12 @@ export function exportToFreemindXml(doc: MindMapDocument): string {
     ];
 
     if (depth === 1) {
-      const pos = siblingIndex % 2 === 0 ? 'right' : 'left';
+      const pos =
+        node.preferredSide === 'left' || node.preferredSide === 'right'
+          ? node.preferredSide
+          : siblingIndex % 2 === 0
+            ? 'right'
+            : 'left';
       attrs.push(`POSITION="${pos}"`);
     }
     if (depth > 0 && node.collapsed) {
@@ -567,6 +791,66 @@ function directChildElementsByTag(parent: Element, localName: string): Element[]
   return res;
 }
 
+const IGNORED_RICHCONTENT_TAGS = new Set(['head', 'style', 'script', 'meta', 'title']);
+const RICHCONTENT_BLOCK_TAGS = new Set(['p', 'div', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+
+function findRichContentBodyRoot(rich: Element): Element {
+  const stack: Element[] = [rich];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    const tag = (cur.localName || cur.tagName).toLowerCase();
+    if (tag === 'body') return cur;
+    for (let i = cur.children.length - 1; i >= 0; i--) {
+      stack.push(cur.children[i]);
+    }
+  }
+  return rich;
+}
+
+function serializeRichInlineText(rootEl: Element, brReplacement: string): string {
+  let out = '';
+  const stack: Node[] = [];
+  for (let i = rootEl.childNodes.length - 1; i >= 0; i--) {
+    stack.push(rootEl.childNodes[i] as unknown as Node);
+  }
+  const domStack: globalThis.Node[] = [];
+  for (let i = rootEl.childNodes.length - 1; i >= 0; i--) {
+    domStack.push(rootEl.childNodes[i]);
+  }
+  void stack;
+  while (domStack.length > 0) {
+    const cur = domStack.pop()!;
+    if (cur.nodeType === 3) {
+      out += (cur.nodeValue ?? '').replace(/\u00a0/g, ' ');
+      continue;
+    }
+    if (cur.nodeType === 1) {
+      const el = cur as Element;
+      const tag = (el.localName || el.tagName).toLowerCase();
+      if (IGNORED_RICHCONTENT_TAGS.has(tag)) continue;
+      if (tag === 'br') {
+        out += brReplacement;
+        continue;
+      }
+      for (let i = el.childNodes.length - 1; i >= 0; i--) {
+        domStack.push(el.childNodes[i]);
+      }
+    }
+  }
+  return out;
+}
+
+function hasNestedRichBlockElement(el: Element): boolean {
+  for (let i = 0; i < el.children.length; i++) {
+    const child = el.children[i];
+    const tag = (child.localName || child.tagName).toLowerCase();
+    if (RICHCONTENT_BLOCK_TAGS.has(tag) || hasNestedRichBlockElement(child)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function extractFreemindRichContent(element: Element, targetType: 'NODE' | 'NOTE'): string | undefined {
   const richList = directChildElementsByTag(element, 'richcontent');
   const rich = richList.find(
@@ -574,25 +858,37 @@ function extractFreemindRichContent(element: Element, targetType: 'NODE' | 'NOTE
   );
   if (!rich) return undefined;
 
+  const contentRoot = findRichContentBodyRoot(rich);
+
   if (targetType === 'NODE') {
-    const collapsed = rich.textContent?.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+    const collapsed = serializeRichInlineText(contentRoot, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
     return collapsed || undefined;
   }
 
-  // 优先按 <p> / <div> / <li> 段落还原备注多行结构，兼容纯文本回退
-  const paragraphs = Array.from(rich.getElementsByTagName('*')).filter((el) => {
+  // 仅取 <body> 内不包含子块级段落的叶级块（p / div / li / h1..h6），消除 <li><p>Item</p></li> 重复两遍与 <head><style> CSS 泄漏
+  const leafBlocks = Array.from(contentRoot.getElementsByTagName('*')).filter((el) => {
     const tag = (el.localName || el.tagName).toLowerCase();
-    return tag === 'p' || tag === 'li';
+    if (!RICHCONTENT_BLOCK_TAGS.has(tag)) return false;
+    return !hasNestedRichBlockElement(el);
   });
 
-  if (paragraphs.length > 0) {
-    const lines = paragraphs.map((p) => (p.textContent ?? '').replace(/\u00a0/g, ' ').trim());
+  if (leafBlocks.length > 0) {
+    const lines: string[] = [];
+    for (let i = 0; i < leafBlocks.length; i++) {
+      const blockText = serializeRichInlineText(leafBlocks[i], '\n');
+      const subLines = blockText.split('\n').map((s) => s.trim());
+      for (const sl of subLines) {
+        lines.push(sl);
+      }
+    }
     while (lines.length > 0 && lines[0] === '') lines.shift();
     while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
     return lines.length > 0 ? lines.join('\n') : undefined;
   }
 
-  const raw = rich.textContent?.replace(/\u00a0/g, ' ');
+  const raw = serializeRichInlineText(contentRoot, '\n');
   if (!raw) return undefined;
   const fallbackLines = raw
     .split(/\r?\n/)
@@ -632,6 +928,7 @@ export function importFromFreemindXml(xml: string): MindMapDocument {
   if (!xml || !xml.trim()) {
     throw new Error('Invalid FreeMind XML: empty input');
   }
+  assertSafeXmlSource(xml, 'FreeMind XML');
 
   const parsedDoc = new DOMParser().parseFromString(xml, 'text/xml');
   const parserError = parsedDoc.querySelector('parsererror');
@@ -701,6 +998,11 @@ export function importFromFreemindXml(xml: string): MindMapDocument {
     const note = extractFreemindRichContent(el, 'NOTE');
     const foldedAttr = (el.getAttribute('FOLDED') ?? el.getAttribute('folded') ?? '').toLowerCase();
     const collapsed = foldedAttr === 'true' ? true : undefined;
+    const rawPos = (el.getAttribute('POSITION') ?? el.getAttribute('position') ?? '')
+      .trim()
+      .toLowerCase();
+    const preferredSide: 'left' | 'right' | undefined =
+      depth === 1 && (rawPos === 'left' || rawPos === 'right') ? rawPos : undefined;
 
     const rawId = el.getAttribute('ID') ?? el.getAttribute('id') ?? undefined;
     const assignedId = allocateFreemindNodeId(rawId, usedIds, forceRoot);
@@ -767,6 +1069,7 @@ export function importFromFreemindXml(xml: string): MindMapDocument {
       ...(collapsed ? { collapsed: true } : {}),
       ...(completed !== undefined ? { completed } : {}),
       ...(priority !== undefined ? { priority } : {}),
+      ...(preferredSide ? { preferredSide } : {}),
       ...(style ? { style } : {}),
       children: [],
     };
@@ -840,6 +1143,9 @@ const FALLBACK_ENGINE_INSTANCES: Record<string, ILayoutEngine> = {
 };
 
 function resolveVectorLayoutEngine(layoutId: string | undefined): ILayoutEngine {
+  if (LayoutRegistry.size === 0) {
+    registerBuiltinLayouts();
+  }
   if (layoutId) {
     const registered = LayoutRegistry.get(layoutId);
     if (registered) return registered;
@@ -1185,7 +1491,7 @@ export function exportToPureVectorSvg(
     isDark,
     isDark ? '#6B9EBD' : '#2A6F5E',
   );
-  const defaultEdgeWidth = theme.edge?.strokeWidth ?? 1.5;
+  const defaultEdgeWidth = sanitizeFiniteNumber(theme.edge?.strokeWidth, 1.5, 0.25, 24);
   const fallbackEdgeType = renderCfg?.edgeType ?? theme.edge?.type ?? 'bezier';
   const edgePathsByGroup = new Map<string, { stroke: string; width: number; dParts: string[] }>();
 
@@ -1221,10 +1527,11 @@ export function exportToPureVectorSvg(
     group.dParts.push(d);
   }
 
-  // 2. 计算归纳总结大括号（Summary Braces）几何并扩展画布边界
+  // 2. 计算归纳总结大括号（Summary Braces）几何并扩展画布边界（单趟 O(N) 预计算子树包围盒）
   const summaryFragments: string[] = [];
   const validSummaries = sanitizeDocumentSummaries(doc.summaries, doc.root);
   if (validSummaries && validSummaries.length > 0) {
+    const precomputedSubtreeBounds = precomputeVisibleSubtreeBounds(doc.root, boxById);
     const pillBg = resolveStandaloneSvgPaint(
       theme.node?.branch.background,
       isDark,
@@ -1236,7 +1543,13 @@ export function exportToPureVectorSvg(
       isDark ? '#E4E7EC' : '#182220',
     );
     for (let i = 0; i < validSummaries.length; i++) {
-      const geom = computeSummaryBraceGeometry(validSummaries[i], doc.root, boxById, direction);
+      const geom = computeSummaryBraceGeometry(
+        validSummaries[i],
+        doc.root,
+        boxById,
+        direction,
+        precomputedSubtreeBounds,
+      );
       if (!geom) continue;
       if (geom.bounds.minX < minX) minX = geom.bounds.minX;
       if (geom.bounds.minY < minY) minY = geom.bounds.minY;
@@ -1276,9 +1589,11 @@ export function exportToPureVectorSvg(
 
   // 3. 计算跨分支自由关联线（Associations）几何
   const associationFragments: string[] = [];
+  let hasAssociationArrowMarkers = false;
   if (Array.isArray(doc.associations) && doc.associations.length > 0) {
     for (let i = 0; i < doc.associations.length; i++) {
       const assoc = doc.associations[i];
+      if (!assoc || typeof assoc !== 'object') continue;
       const sBox = boxById.get(assoc.source);
       const tBox = boxById.get(assoc.target);
       if (!sBox || !tBox) continue;
@@ -1291,8 +1606,24 @@ export function exportToPureVectorSvg(
       const dy = ty - sy;
       const dist = Math.hypot(dx, dy) || 1;
       const offset = Math.min(80, dist * 0.25);
-      const ctrlX = roundCoord((sx + tx) / 2 - (dy / dist) * offset);
-      const ctrlY = roundCoord((sy + ty) / 2 + (dx / dist) * offset);
+      const extraDx =
+        ((typeof assoc.controlOffset1?.dx === 'number' && Number.isFinite(assoc.controlOffset1.dx)
+          ? assoc.controlOffset1.dx
+          : 0) +
+          (typeof assoc.controlOffset2?.dx === 'number' && Number.isFinite(assoc.controlOffset2.dx)
+            ? assoc.controlOffset2.dx
+            : 0)) *
+        0.5;
+      const extraDy =
+        ((typeof assoc.controlOffset1?.dy === 'number' && Number.isFinite(assoc.controlOffset1.dy)
+          ? assoc.controlOffset1.dy
+          : 0) +
+          (typeof assoc.controlOffset2?.dy === 'number' && Number.isFinite(assoc.controlOffset2.dy)
+            ? assoc.controlOffset2.dy
+            : 0)) *
+        0.5;
+      const ctrlX = roundCoord((sx + tx) / 2 - (dy / dist) * offset + extraDx);
+      const ctrlY = roundCoord((sy + ty) / 2 + (dx / dist) * offset + extraDy);
 
       if (ctrlX < minX) minX = ctrlX;
       if (ctrlY < minY) minY = ctrlY;
@@ -1300,12 +1631,25 @@ export function exportToPureVectorSvg(
       if (ctrlY > maxY) maxY = ctrlY;
 
       const stroke = sanitizeColorAttr(assoc.style?.stroke) ?? activeEdgeStroke;
-      const strokeW = assoc.style?.strokeWidth ?? 1.5;
-      const dash = assoc.style?.strokeDasharray ?? '6 4';
+      const strokeW = sanitizeFiniteNumber(assoc.style?.strokeWidth, 1.5, 0.25, 24);
+      const rawDash = typeof assoc.style?.strokeDasharray === 'string' ? assoc.style.strokeDasharray.trim() : '';
+      const dash = rawDash && SAFE_SVG_DASHARRAY_RE.test(rawDash) ? rawDash : '6 4';
+      const arrowMode =
+        assoc.arrowMode === 'both' || assoc.arrowMode === 'none' || assoc.arrowMode === 'end'
+          ? assoc.arrowMode
+          : 'end';
+      if (arrowMode !== 'none') hasAssociationArrowMarkers = true;
+      const markerAttrs =
+        arrowMode === 'none'
+          ? ''
+          : arrowMode === 'both'
+            ? ' marker-start="url(#mm-assoc-arrow)" marker-end="url(#mm-assoc-arrow)"'
+            : ' marker-end="url(#mm-assoc-arrow)"';
+
       associationFragments.push(
-        `<path d="M${sx} ${sy}Q${ctrlX} ${ctrlY} ${tx} ${ty}" fill="none" stroke="${escapeXmlAttr(stroke)}" stroke-width="${strokeW}" stroke-dasharray="${escapeXmlAttr(dash)}" marker-end="url(#mm-assoc-arrow)"/>`,
+        `<path d="M${sx} ${sy}Q${ctrlX} ${ctrlY} ${tx} ${ty}" fill="none" stroke="${escapeXmlAttr(stroke)}" stroke-width="${strokeW}" stroke-dasharray="${escapeXmlAttr(dash)}"${markerAttrs}/>`,
       );
-      if (assoc.label) {
+      if (typeof assoc.label === 'string' && assoc.label) {
         const midX = roundCoord(0.25 * sx + 0.5 * ctrlX + 0.25 * tx);
         const midY = roundCoord(0.25 * sy + 0.5 * ctrlY + 0.25 * ty);
         associationFragments.push(
@@ -1369,10 +1713,10 @@ export function exportToPureVectorSvg(
     const isRoot = Boolean(data.isRoot) || n.type === 'rootNode';
     const level = typeof data.level === 'number' ? data.level : isRoot ? 0 : 1;
     const nodeStyle = data.style as MindMapNode['style'] | undefined;
-    const x = roundCoord(n.position.x);
-    const y = roundCoord(n.position.y);
-    const w = roundCoord(n.width ?? 120);
-    const h = roundCoord(n.height ?? 36);
+    const x = roundCoord(sanitizeFiniteNumber(n.position.x, 0, -1e7, 1e7));
+    const y = roundCoord(sanitizeFiniteNumber(n.position.y, 0, -1e7, 1e7));
+    const w = roundCoord(sanitizeFiniteNumber(n.width, 120, 1, 10000));
+    const h = roundCoord(sanitizeFiniteNumber(n.height, 36, 1, 10000));
 
     const levelTheme = isRoot ? rootThemeStyle : level === 1 ? branchThemeStyle : leafThemeStyle;
     const customBg = nodeStyle?.bgColor ? sanitizeColorAttr(nodeStyle.bgColor) : undefined;
@@ -1391,23 +1735,21 @@ export function exportToPureVectorSvg(
       (nodeStyle?.textColor ? sanitizeColorAttr(nodeStyle.textColor) : undefined) ??
       (isRoot ? resolvedRootFg : level === 1 ? resolvedBranchFg : resolvedLeafFg);
 
-    const fontSize =
+    const defaultFontSize = isRoot ? rootMetrics.fontSize : branchMetrics.fontSize;
+    const rawFontSize =
       nodeStyle?.headingLevel === 'h1'
         ? 22
         : nodeStyle?.headingLevel === 'h2'
           ? 18
           : nodeStyle?.headingLevel === 'h3'
             ? 16
-            : nodeStyle?.fontSize ??
-              levelTheme.fontSize ??
-              (isRoot ? rootMetrics.fontSize : branchMetrics.fontSize);
+            : nodeStyle?.fontSize ?? levelTheme.fontSize ?? defaultFontSize;
+    const fontSize = sanitizeFiniteNumber(rawFontSize, defaultFontSize, 8, 96);
 
-    const fontWeight =
-      nodeStyle?.fontWeight === 'bold'
-        ? '700'
-        : nodeStyle?.fontWeight === 'normal'
-          ? '400'
-          : levelTheme.fontWeight ?? (isRoot ? '600' : '400');
+    const fontWeight = sanitizeSvgFontWeight(
+      nodeStyle?.fontWeight ?? levelTheme.fontWeight,
+      isRoot ? '600' : '400',
+    );
 
     const fontStyleAttr = nodeStyle?.fontStyle === 'italic' ? ' font-style="italic"' : '';
     const completed = Boolean(data.completed);
@@ -1429,7 +1771,7 @@ export function exportToPureVectorSvg(
       }
       shapeSvg = `<line x1="${x}" y1="${roundCoord(y + h)}" x2="${roundCoord(x + w)}" y2="${roundCoord(y + h)}" stroke="${underlineStroke}" stroke-width="1.5"/>`;
     } else {
-      const rx = levelTheme.borderRadius ?? (isRoot ? 10 : 8);
+      const rx = sanitizeFiniteNumber(levelTheme.borderRadius, isRoot ? 10 : 8, 0, 120);
       let strokeAttrs = isRoot ? defaultRootStrokeAttr : defaultBranchStrokeAttr;
       if (!isRoot && useRainbow && level === 1) {
         const bIdx = branchIdxById.get(n.id);
@@ -1469,10 +1811,12 @@ export function exportToPureVectorSvg(
     if (lines.length === 1) {
       tspans = `<tspan x="${textAnchorX}">${escapeXml(lines[0])}</tspan>`;
     } else {
+      const tspanParts = new Array<string>(lines.length);
       for (let l = 0; l < lines.length; l++) {
         const dyAttr = l === 0 ? '' : ` dy="${lineHeight}"`;
-        tspans += `<tspan x="${textAnchorX}"${dyAttr}>${escapeXml(lines[l])}</tspan>`;
+        tspanParts[l] = `<tspan x="${textAnchorX}"${dyAttr}>${escapeXml(lines[l])}</tspan>`;
       }
+      tspans = tspanParts.join('');
     }
 
     let noteSvg = '';
@@ -1481,12 +1825,12 @@ export function exportToPureVectorSvg(
         startBaselineY + (lines.length - 1) * lineHeight + noteLineHeight + 2,
       );
       const noteX = roundCoord(x + 8);
-      let noteTspans = '';
+      const noteParts = new Array<string>(noteLines.length);
       for (let nl = 0; nl < noteLines.length; nl++) {
         const dyAttr = nl === 0 ? '' : ` dy="${noteLineHeight}"`;
-        noteTspans += `<tspan x="${noteX}"${dyAttr}>${escapeXml(noteLines[nl])}</tspan>`;
+        noteParts[nl] = `<tspan x="${noteX}"${dyAttr}>${escapeXml(noteLines[nl])}</tspan>`;
       }
-      noteSvg = `<text x="${noteX}" y="${noteStartY}" font-size="${NOTE_FONT_SIZE}" fill="${escapeXmlAttr(textColor)}" fill-opacity="0.68">${noteTspans}</text>`;
+      noteSvg = `<text x="${noteX}" y="${noteStartY}" font-size="${NOTE_FONT_SIZE}" fill="${escapeXmlAttr(textColor)}" fill-opacity="0.68">${noteParts.join('')}</text>`;
     }
 
     // 折叠数量徽章
@@ -1522,9 +1866,9 @@ export function exportToPureVectorSvg(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${vbW}" height="${vbH}" viewBox="${vbX} ${vbY} ${vbW} ${vbH}" style="font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;">`,
   ];
 
-  if (associationFragments.length > 0) {
+  if (hasAssociationArrowMarkers) {
     out.push(
-      `<defs><marker id="mm-assoc-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="${escapeXmlAttr(activeEdgeStroke)}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>`,
+      `<defs><marker id="mm-assoc-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>`,
     );
   }
 
@@ -1538,7 +1882,7 @@ export function exportToPureVectorSvg(
   out.push('<g data-layer="edges" fill="none" stroke-linecap="round" stroke-linejoin="round">');
   for (const [, group] of edgePathsByGroup) {
     out.push(
-      `<path stroke="${escapeXmlAttr(group.stroke)}" stroke-width="${group.width}" d="${group.dParts.join(' ')}"/>`,
+      `<path stroke="${escapeXmlAttr(group.stroke)}" stroke-width="${sanitizeFiniteNumber(group.width, 1.5, 0.25, 24)}" d="${group.dParts.join(' ')}"/>`,
     );
   }
   out.push('</g>');

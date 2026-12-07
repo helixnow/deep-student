@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { MindMapDocument, MindMapNode } from '../../types';
+import { LayoutRegistry } from '../../registry/LayoutRegistry';
+import { mergeHandoutDraftIntoMindMap } from '../../interop/handoutSync';
 import {
   exportToFreemindXml,
   exportToMermaidMindmap,
@@ -9,6 +11,20 @@ import {
   MAX_SOTA_IMPORT_DEPTH,
   unwrapMermaidNodeToken,
 } from '../sotaIoFormats';
+import {
+  importFromFile,
+  importFromJson,
+  importFromOpml,
+  importMindMap,
+  looksLikeMermaidMindmap,
+  MAX_TEXT_IMPORT_BYTES,
+} from '../importers';
+import {
+  exportToMarkdown,
+  exportToOpml,
+  exportToPlainText,
+  exportToXmindZip,
+} from '../exporters';
 
 function createSampleDoc(): MindMapDocument {
   return {
@@ -329,5 +345,316 @@ describe('exportToPureVectorSvg pure geometric vector exporter', () => {
     const maxBudgetMs = process.env.CI ? 250 : 120;
     expect(bestElapsedMs).toBeLessThan(maxBudgetMs);
     expect(svg.length).toBeGreaterThan(500_000);
+  });
+
+  it('prevents stored XSS via malicious node.style.fontSize / fontWeight and assoc.style.strokeWidth in both JSON import and direct pure SVG export', () => {
+    const rawMaliciousJson = JSON.stringify({
+      version: '1.0',
+      root: {
+        id: 'root',
+        text: 'XSS Security Root',
+        style: {
+          fontSize: '14"><script>alert(1)</script><text font-size="14',
+          fontWeight: '700" onload="alert(2)',
+        },
+        children: [
+          {
+            id: 'child_xss',
+            text: 'SingleLineTarget',
+            style: {
+              fontSize: '16"><script>alert("node")</script><text font-size="16',
+              icon: '"><img src=x onerror=alert(1)>',
+            },
+            children: [],
+          },
+        ],
+      },
+      associations: [
+        {
+          id: 'assoc_xss',
+          source: 'root',
+          target: 'child_xss',
+          arrowMode: 'both',
+          style: {
+            stroke: '#e11d48',
+            strokeWidth: '2"><script>alert("assoc")</script><path stroke-width="2' as unknown as number,
+          },
+        },
+      ],
+      meta: { createdAt: '2026-12-07T00:00:00.000Z' },
+    });
+
+    // 1. JSON 导入入口白名单清洗
+    const sanitizedDoc = importFromJson(rawMaliciousJson);
+    expect(sanitizedDoc.root.style).toBeUndefined();
+    expect(sanitizedDoc.root.children[0]!.style).toBeUndefined();
+
+    // 2. 即便绕过导入器直接构造脏内存文档交给 exportToPureVectorSvg，也绝不产出可执行 <script> 且 SVG 100% 合法
+    const unvalidatedDoc: MindMapDocument = {
+      version: '1.0',
+      root: {
+        id: 'root',
+        text: 'Raw Memory Doc',
+        style: {
+          fontSize: '14"><script>alert(1)</script><text font-size="14' as unknown as number,
+          fontWeight: 'bold"><script>alert(2)</script>' as unknown as 'bold',
+        },
+        children: [
+          {
+            id: 'c1',
+            text: 'Leaf',
+            children: [],
+          },
+        ],
+      },
+      associations: [
+        {
+          id: 'a1',
+          source: 'root',
+          target: 'c1',
+          arrowMode: 'both',
+          style: {
+            stroke: '#e11d48',
+            strokeWidth: '2"><script>alert(3)</script><path d="M0 0' as unknown as number,
+            strokeDasharray: '4 2"><script>alert(4)</script>',
+          },
+        },
+      ],
+      meta: { createdAt: '2026-12-07T00:00:00.000Z' },
+    };
+
+    const svg = exportToPureVectorSvg(unvalidatedDoc);
+    expect(svg).not.toContain('<script>');
+    expect(svg).toContain('stroke="context-stroke"');
+    expect(svg).toContain('marker-start="url(#mm-assoc-arrow)" marker-end="url(#mm-assoc-arrow)"');
+
+    const parsedSvg = new DOMParser().parseFromString(svg, 'image/svg+xml');
+    expect(parsedSvg.querySelector('parsererror')).toBeNull();
+    expect(parsedSvg.querySelectorAll('script')).toHaveLength(0);
+  });
+
+  it('strips illegal XML 1.0 control chars and lone UTF-16 surrogates across SVG, FreeMind .mm, and OPML exports', () => {
+    const dirtyText = `PDF摘录\x00含换页\x0C与连字\x02\x1F及孤立高代理\uD800与合法Emoji\uD83D\uDE80\uFFFF`;
+    const dirtyDoc: MindMapDocument = {
+      version: '1.0',
+      root: {
+        id: 'root',
+        text: dirtyText,
+        note: `备注首行\x0B\x0C\n第二行\uDC00末尾`,
+        children: [{ id: 'c1', text: `子项\x07标题`, children: [] }],
+      },
+      meta: { createdAt: '2026-12-07T00:00:00.000Z' },
+    };
+
+    const svg = exportToPureVectorSvg(dirtyDoc);
+    const mmXml = exportToFreemindXml(dirtyDoc);
+    const opmlXml = exportToOpml(dirtyDoc);
+
+    for (const xmlPayload of [svg, mmXml, opmlXml]) {
+      const parsed = new DOMParser().parseFromString(xmlPayload, 'text/xml');
+      expect(parsed.querySelector('parsererror')).toBeNull();
+    }
+
+    const roundtrippedMm = importFromFreemindXml(mmXml);
+    expect(roundtrippedMm.root.text).toContain('PDF摘录含换页与连字');
+    expect(roundtrippedMm.root.text).toContain('🚀');
+    expect(roundtrippedMm.root.note).toBe('备注首行\n第二行末尾');
+
+    const roundtrippedOpml = importFromOpml(opmlXml);
+    expect(roundtrippedOpml.root.text).toContain('PDF摘录含换页与连字');
+  });
+
+  it('rejects XML <!ENTITY> expansion bombs, enforces 32MiB text size limits, cleans Freeplane <richcontent> CSS/nested tags, and round-trips POSITION <-> preferredSide', async () => {
+    const entityBombMm = `<?xml version="1.0"?>
+<!DOCTYPE map [
+  <!ENTITY lol "lol">
+  <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;">
+]>
+<map version="1.0.1"><node TEXT="&lol2;"/></map>`;
+
+    expect(() => importFromFreemindXml(entityBombMm)).toThrow(/<!ENTITY>/i);
+    expect(() =>
+      importFromOpml(
+        `<?xml version="1.0"?><!DOCTYPE opml [<!ENTITY x "boom">]><opml version="2.0"><body><outline text="&x;"/></body></opml>`,
+      ),
+    ).toThrow(/<!ENTITY>/i);
+
+    const oversizedFile = {
+      name: 'huge.md',
+      size: MAX_TEXT_IMPORT_BYTES + 1024,
+      slice: () => new Blob([]),
+      text: async () => '# Huge',
+    } as unknown as File;
+    await expect(importFromFile(oversizedFile)).rejects.toThrow(/exceeds maximum size/i);
+
+    const freeplaneXml = `<?xml version="1.0" encoding="UTF-8"?>
+<map version="1.0.1">
+  <node ID="ID_root">
+    <richcontent TYPE="NODE">
+      <html>
+        <head><style type="text/css">p { margin-top: 0; color: red; }</style></head>
+        <body><p>Freeplane 富文本根标题</p></body>
+      </html>
+    </richcontent>
+    <node ID="ID_left" TEXT="左翼固定分支" POSITION="left">
+      <richcontent TYPE="NOTE">
+        <html>
+          <head><style type="text/css">body { font-size: 12pt; }</style></head>
+          <body>
+            <ul>
+              <li><p>列表项一</p></li>
+              <li><p>列表项二</p></li>
+            </ul>
+            <div>补充第一行<br/>补充第二行</div>
+          </body>
+        </html>
+      </richcontent>
+    </node>
+    <node ID="ID_right" TEXT="右翼固定分支" POSITION="right"/>
+  </node>
+</map>`;
+
+    const imported = importFromFreemindXml(freeplaneXml);
+    expect(imported.root.text).toBe('Freeplane 富文本根标题');
+    expect(imported.root.text).not.toContain('margin-top');
+    expect(imported.root.children[0]!.preferredSide).toBe('left');
+    expect(imported.root.children[1]!.preferredSide).toBe('right');
+    expect(imported.root.children[0]!.note).toBe('列表项一\n列表项二\n补充第一行\n补充第二行');
+
+    // 修改 preferredSide 后重新导出 .mm 应忠实写回 POSITION
+    imported.root.children[0]!.preferredSide = 'left';
+    imported.root.children[1]!.preferredSide = 'left';
+    const reExportedMm = exportToFreemindXml(imported);
+    expect(reExportedMm).toContain('ID="ID_left" TEXT="左翼固定分支" POSITION="left"');
+    expect(reExportedMm).toContain('ID="ID_right" TEXT="右翼固定分支" POSITION="left"');
+  });
+
+  it('preserves balanced parentheses, single quotes, literal <br/>/#/& and multiline nodes in Mermaid while avoiding Markdown hijacking', () => {
+    expect(unwrapMermaidNodeToken('Transformer(自注意力)与BERT(双向编码)')).toBe(
+      'Transformer(自注意力)与BERT(双向编码)',
+    );
+    expect(unwrapMermaidNodeToken('HTTP(80)/HTTPS(443)')).toBe('HTTP(80)/HTTPS(443)');
+    expect(unwrapMermaidNodeToken('root((核心架构(V2)))')).toBe('核心架构(V2)');
+
+    const trickyDoc: MindMapDocument = {
+      version: '1.0',
+      root: {
+        id: 'root',
+        text: "'use strict' & <br/> #tag",
+        children: [
+          {
+            id: 'c1',
+            text: 'Transformer(自注意力)与BERT(双向编码)',
+            children: [],
+          },
+          {
+            id: 'c2',
+            text: "Line 1 with '<br/>' literal\nLine 2 real newline",
+            children: [],
+          },
+        ],
+      },
+      meta: { createdAt: '2026-12-07T00:00:00.000Z' },
+    };
+
+    const mmd = exportToMermaidMindmap(trickyDoc);
+    const roundtripped = importFromMermaidMindmap(mmd);
+    expect(roundtripped.root.text).toBe("'use strict' & <br/> #tag");
+    expect(roundtripped.root.children[0]!.text).toBe('Transformer(自注意力)与BERT(双向编码)');
+    expect(roundtripped.root.children[1]!.text).toBe(
+      "Line 1 with '<br/>' literal\nLine 2 real newline",
+    );
+
+    // 官方多行 Markdown 字符串语法兼容
+    const multilineMmd = [
+      'mindmap',
+      '  root((Topic))',
+      '    id1["`First physical line',
+      'Second physical line`"]',
+    ].join('\n');
+    const parsedMulti = importFromMermaidMindmap(multilineMmd);
+    expect(parsedMulti.root.children).toHaveLength(1);
+    expect(parsedMulti.root.children[0]!.text).toBe('First physical line\nSecond physical line');
+
+    // 普通英文笔记以 Mindmap 开头（或小写 mindmap 后紧跟 Markdown 列表）不得被误嗅探为 Mermaid
+    const normalNote = 'Mindmap of Cell Biology\n- Nucleus\n- Mitochondria';
+    expect(looksLikeMermaidMindmap(normalNote)).toBe(false);
+    expect(looksLikeMermaidMindmap('mindmap\n- Nucleus\n- Mitochondria')).toBe(false);
+    const noteDoc = importMindMap(normalNote, 'auto');
+    expect(noteDoc.root.children.map((c) => c.text)).toEqual(['Nucleus', 'Mitochondria']);
+  });
+
+  it('sanitizes handout sync images via whitelist, registers mixed layouts headlessly, and exports deep legacy trees iteratively', async () => {
+    // 1. Handout sync 图片安全白名单过滤
+    const baseDoc: MindMapDocument = {
+      version: '1.0',
+      root: { id: 'root', text: 'Lecture', children: [] },
+      meta: { createdAt: '2026-12-07T00:00:00.000Z' },
+    };
+    const merged = mergeHandoutDraftIntoMindMap(
+      baseDoc,
+      {
+        id: 'd_root',
+        text: 'New Section',
+        images: [
+          { src: 'javascript:alert(1)', name: 'xss' },
+          { src: 'http://127.0.0.1:8080/probe.png', name: 'ssrf' },
+          { src: 'https://example.com/safe-diagram.png', name: 'diagram' },
+        ],
+        excerpts: [
+          {
+            excerptKind: 'region-image',
+            imageDataUrl: 'javascript:evil()',
+            text: 'Safe fallback text',
+            anchor: { kind: 'pdf', resourceId: 'pdf_1', page: 3 },
+          },
+        ],
+        children: [],
+      },
+      { mindmapId: 'mm_sec_1' },
+    );
+    const addedBranch = merged.document.root.children[0]!;
+    expect(addedBranch.images).toEqual([
+      { src: 'https://example.com/safe-diagram.png', name: 'diagram' },
+    ]);
+    expect(addedBranch.excerpts?.[0]?.imageDataUrl).toBeUndefined();
+
+    // 2. LayoutRegistry 清空后的纯无头异构子布局 SVG 导出
+    LayoutRegistry.clear();
+    const mixedDoc: MindMapDocument = {
+      version: '1.0',
+      root: {
+        id: 'root',
+        text: 'Timeline Host',
+        children: [
+          {
+            id: 'm1',
+            text: 'Fishbone Subtree',
+            structureClass: 'fishbone',
+            children: [{ id: 'm1_1', text: 'Cause A', children: [] }],
+          },
+        ],
+      },
+      meta: { createdAt: '2026-12-07T00:00:00.000Z' },
+    };
+    const mixedSvg = exportToPureVectorSvg(mixedDoc, { layoutId: 'timeline' });
+    expect(mixedSvg).toContain('Fishbone Subtree');
+    expect(mixedSvg).toContain('Cause A');
+
+    // 3. 深链导图迭代导出 OPML / Markdown / PlainText / XMind 不爆栈
+    let cursor: MindMapNode = { id: 'leaf_300', text: 'Deep Leaf', children: [] };
+    for (let d = 299; d >= 1; d -= 1) {
+      cursor = { id: `n_${d}`, text: `Level ${d}`, children: [cursor] };
+    }
+    const deepDoc: MindMapDocument = {
+      version: '1.0',
+      root: { id: 'root', text: 'Deep Root', children: [cursor] },
+      meta: { createdAt: '2026-12-07T00:00:00.000Z' },
+    };
+    expect(exportToOpml(deepDoc)).toContain('Deep Leaf');
+    expect(exportToMarkdown(deepDoc)).toContain('Deep Leaf');
+    expect(exportToPlainText(deepDoc)).toContain('Deep Leaf');
+    const zipBytes = await exportToXmindZip(deepDoc);
+    expect(zipBytes.byteLength).toBeGreaterThan(100);
   });
 });
