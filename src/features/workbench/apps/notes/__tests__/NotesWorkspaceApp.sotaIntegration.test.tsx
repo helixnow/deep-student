@@ -801,7 +801,7 @@ describe('NotesWorkspaceApp Wave-2 SOTA Integration', () => {
     try {
       render(
         <MobileHeaderProvider>
-          <MobileHeaderActiveViewSync activeView="workbench" />
+          <MobileHeaderActiveViewSync activeView="learning-hub" />
           <UnifiedMobileHeader />
           <NotesWorkspaceApp {...makeWindowProps()} />
         </MobileHeaderProvider>,

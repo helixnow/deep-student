@@ -2532,7 +2532,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     typeof document !== 'undefined' &&
     document.querySelector('[data-mobile-shell="header"]') !== null;
   useMobileHeader(
-    'workbench',
+    'learning-hub',
     {
       title: filesTitle,
       showBackArrow: true,

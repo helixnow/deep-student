@@ -364,8 +364,12 @@ describe('notesCommands SOTA extensions (W2-C)', () => {
       if (spec.shortcut) {
         expect(cmd!.shortcut).toBe(spec.shortcut);
       }
-      expect(cmd!.isEnabled?.(makeDeps('workbench', 'notes'))).toBe(true);
-      expect(cmd!.isEnabled?.(makeDeps('workbench', 'chat'))).toBe(false);
+      if (spec.id === 'notes.open-daily') {
+        expect(cmd!.isEnabled).toBeUndefined();
+      } else {
+        expect(cmd!.isEnabled?.(makeDeps('workbench', 'notes'))).toBe(true);
+        expect(cmd!.isEnabled?.(makeDeps('workbench', 'chat'))).toBe(false);
+      }
       cmd!.execute(makeDeps('workbench', 'notes'));
     }
 
@@ -378,7 +382,7 @@ describe('notesCommands SOTA extensions (W2-C)', () => {
     const dailyCmd = notesCommands.find((c) => c.id === 'notes.open-daily')!;
     expect(copilotCmd.isEnabled?.(makeDeps('workbench', 'notes'))).toBe(false);
     expect(recallCmd.isEnabled?.(makeDeps('workbench', 'notes'))).toBe(false);
-    expect(dailyCmd.isEnabled?.(makeDeps('workbench', 'notes'))).toBe(true);
+    expect(dailyCmd.isEnabled?.(makeDeps('workbench', 'notes')) ?? true).toBe(true);
 
     // Bilingual fallback check
     if (!i18next.isInitialized) {

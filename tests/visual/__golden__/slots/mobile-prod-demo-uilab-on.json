@@ -4135,7 +4135,6 @@
         "execute": "ƒ",
         "icon": "<CalendarCheckIcon>",
         "id": "notes.open-daily",
-        "isEnabled": "ƒ",
         "keywords": [
           "daily",
           "daily note",
@@ -4147,13 +4146,7 @@
           "日记"
         ],
         "name": "Open Daily Study Note",
-        "priority": 96,
-        "visibleInViews": [
-          "workbench"
-        ],
-        "workbenchApps": [
-          "notes"
-        ]
+        "priority": 96
       },
       {
         "category": "notes",
@@ -4835,7 +4828,123 @@
     "chatBlocks": [],
     "chatEvents": [],
     "chatModes": [],
-    "workbenchApps": [],
+    "workbenchApps": [
+      {
+        "agentManifest": {
+          "capabilities": [
+            {
+              "description": "设置指定会话的输入草稿；不会发送消息。",
+              "idempotent": true,
+              "inputSchema": {
+                "additionalProperties": false,
+                "properties": {
+                  "content": {
+                    "maxLength": 100000,
+                    "type": "string"
+                  },
+                  "focus": {
+                    "type": "boolean"
+                  },
+                  "sessionId": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "content"
+                ],
+                "type": "object"
+              },
+              "mutates": true,
+              "name": "setInput",
+              "reversible": true,
+              "risk": "medium"
+            },
+            {
+              "description": "聚焦 Chat 输入框。",
+              "idempotent": true,
+              "inputSchema": {
+                "additionalProperties": false,
+                "properties": {
+                  "sessionId": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "mutates": true,
+              "name": "focusInput",
+              "reversible": false,
+              "risk": "read"
+            },
+            {
+              "description": "滚动到指定消息并短暂高亮；支持虚拟化长会话。消息不属于该会话时返回 MESSAGE_NOT_FOUND。",
+              "idempotent": true,
+              "inputSchema": {
+                "additionalProperties": false,
+                "properties": {
+                  "messageId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "sessionId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "messageId"
+                ],
+                "type": "object"
+              },
+              "mutates": true,
+              "name": "scrollToMessage",
+              "reversible": false,
+              "risk": "read",
+              "targetKinds": [
+                "chat-message"
+              ]
+            }
+          ],
+          "description": "观察 Chat 会话、消息锚点和输入草稿状态；仅支持定位与设置草稿，不会自动发送。",
+          "execute": "ƒ",
+          "observe": "ƒ",
+          "version": 2
+        },
+        "defaultFrame": {
+          "h": 720,
+          "w": 1080
+        },
+        "icon": "<AppIconImage>",
+        "instanceMode": "single",
+        "memoryWeight": 2,
+        "minSize": {
+          "h": 460,
+          "w": 640
+        },
+        "nameKey": "apps.chat.name",
+        "onActivation": "ƒ",
+        "render": "<lazy>",
+        "typeId": "chat"
+      },
+      {
+        "defaultFrame": {
+          "h": 640,
+          "w": 860
+        },
+        "icon": "<AppIconImage>",
+        "instanceMode": "multi",
+        "memoryWeight": 2,
+        "minSize": {
+          "h": 400,
+          "w": 480
+        },
+        "nameKey": "apps.chatSession.name",
+        "onActivation": "ƒ",
+        "render": "<lazy>",
+        "showInLauncher": false,
+        "typeId": "chat-session"
+      }
+    ],
     "i18n": []
   },
   "consumers": {

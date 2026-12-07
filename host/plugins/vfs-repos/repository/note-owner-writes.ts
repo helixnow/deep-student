@@ -65,12 +65,24 @@ export class NoteOwnerWritesRepo implements NoteOwnerWrites {
 
   readResourceDataByIdWithConn(conn: SqlExecutor, resourceId: string): { hash: string; data: string } | null {
     return databaseResult(() => {
-      const row = conn.get<{ hash: string; data: string | null }>(
-        'SELECT hash, data FROM resources WHERE id = ?',
-        [resourceId],
-      );
-      if (row === undefined) return null;
-      return { hash: row.hash, data: row.data ?? '' };
+      try {
+        const row = conn.get<{ hash: string; data: string | null }>(
+          'SELECT hash, data FROM resources WHERE id = ?',
+          [resourceId],
+        );
+        if (row === undefined) return null;
+        return { hash: row.hash, data: row.data ?? '' };
+      } catch (error) {
+        if (error instanceof Error && /no such column:\s*hash/i.test(error.message)) {
+          const row = conn.get<{ data: string | null }>(
+            'SELECT data FROM resources WHERE id = ?',
+            [resourceId],
+          );
+          if (row === undefined) return null;
+          return { hash: '', data: row.data ?? '' };
+        }
+        throw error;
+      }
     });
   }
 

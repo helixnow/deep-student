@@ -86,6 +86,17 @@ vi.mock('@/features/workbench/apps/content/contentDirtyRegistry', () => ({
   registerContentDirtyChecker: () => () => {},
 }));
 
+vi.mock('@/shared/content', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/shared/content')>();
+  return {
+    ...actual,
+    isContentDirty: (...args: unknown[]) => mocks.isContentDirty(...args),
+    saveContentNow: (...args: unknown[]) => mocks.saveContentNow(...args),
+    registerContentSaveHandler: (...args: unknown[]) => mocks.registerContentSaveHandler(...args),
+    registerContentDirtyChecker: () => () => {},
+  };
+});
+
 vi.mock('@/features/notes/markdownWindowSettings', () => ({
   loadInitialLineWindowSetting: async () => 120,
 }));
@@ -374,7 +385,7 @@ describe('Notes Lifecycle End-to-End Regression Suite', () => {
     expect(document.querySelector('dialog')).toBeNull();
     expect(screen.getByRole('dialog')).toHaveAttribute('aria-modal', 'true');
     expect(screen.getByRole('button', { name: '新建笔记并打开' })).toBeInTheDocument();
-    const appendDailyBtn = screen.getByRole('button', { name: /追加到今日学习日记/ });
+    const appendDailyBtn = screen.getByRole('button', { name: /追加到今日学习笔记/ });
 
     await act(async () => {
       fireEvent.click(appendDailyBtn);

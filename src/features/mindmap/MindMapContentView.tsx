@@ -1317,7 +1317,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
     mobileChromeEnabled,
   );
   useMobileHeader(
-    'mindmap',
+    'learning-hub',
     {
       title: mobileHeaderTitle,
       showMenu: true,
