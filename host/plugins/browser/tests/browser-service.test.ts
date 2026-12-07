@@ -13,7 +13,7 @@ import type {
 } from '../api.ts';
 import type { IpAddress } from '../src/policy.ts';
 import { BrowserFailure } from '../src/error.ts';
-import { BrowserRuntimeService } from '../src/browser-service.ts';
+import { BrowserRuntimeService, buildCanonicalVideoTimestampUrl } from '../src/browser-service.ts';
 import type { BrowserDatabase } from '../src/database.ts';
 import { f3FeatureFlags, loadF3Flags, settingsStore } from './support/f3-feature-flags.ts';
 import type { JsonValue } from '../src/command-result.ts';
@@ -810,6 +810,19 @@ describe('browser runtime service (service.rs state machine)', () => {
           chatSessionId: 'chat-1',
         }, { window: 'main', webview: 'main' });
         expect(shared.sharedTab?.tabId).toBe('t1');
+
+        await expect(host.invoke('browser_video_control', {
+          sessionId: opened.id,
+          action: 'inspect',
+        }, { window: 'main', webview: 'browser-content' })).rejects.toMatch(/^FORBIDDEN:/);
+        await expect(host.invoke('browser_capture_video_moment', {
+          sessionId: opened.id,
+        }, { window: 'main', webview: 'browser-content' })).rejects.toMatch(/^FORBIDDEN:/);
+        const videoInspect = await host.invoke<{ ok: boolean; hasVideo?: boolean }>('browser_video_control', {
+          sessionId: opened.id,
+          action: 'inspect',
+        }, { window: 'main', webview: 'main' });
+        expect(videoInspect.ok).toBe(false);
       } finally {
         storage.dispose();
         await host.dispose();
@@ -870,6 +883,70 @@ describe('browser runtime service (service.rs state machine)', () => {
       })).rejects.toThrow(/session_pool_limit/);
       service.closeBackgroundHeadlessSession();
       expect(service.getBackgroundHeadlessState()).toBeNull();
+    });
+
+    it('wires browser_video_control and browser_capture_video_moment with canonical timestamp URLs across YouTube, Bilibili, Coursera, and hash-routed MOOCs', async () => {
+      expect(buildCanonicalVideoTimestampUrl('https://www.youtube.com/watch?v=abc123XYZ', 125.8))
+        .toBe('https://www.youtube.com/watch?v=abc123XYZ&t=125s');
+      expect(buildCanonicalVideoTimestampUrl('https://www.bilibili.com/video/BV1xx411c7mD?p=2', 90))
+        .toBe('https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=90');
+      expect(buildCanonicalVideoTimestampUrl('https://www.icourse163.org/learn/PKU-1001#/learn/content?type=detail&id=2002', 310))
+        .toBe('https://www.icourse163.org/learn/PKU-1001#/learn/content?type=detail&id=2002&t=310');
+      expect(buildCanonicalVideoTimestampUrl('https://www.coursera.org/learn/ml/lecture/1a2b/linear-regression', 45))
+        .toBe('https://www.coursera.org/learn/ml/lecture/1a2b/linear-regression#t=45');
+
+      const { service, surface } = harness({ shellResolver: true });
+      let pausedState = false;
+      let currentRate = 1.0;
+      let currentSec = 64.2;
+      Object.assign(surface, {
+        videoControl: async (opts: { action: string; timeSec?: number; playbackRate?: number }) => {
+          if (opts.action === 'seek' && typeof opts.timeSec === 'number') currentSec = opts.timeSec;
+          if (opts.action === 'set_rate' && typeof opts.playbackRate === 'number') currentRate = opts.playbackRate;
+          if (opts.action === 'toggle_play') pausedState = !pausedState;
+          return {
+            ok: true,
+            found: true,
+            action: opts.action,
+            currentTime: currentSec,
+            duration: 1800,
+            paused: pausedState,
+            playbackRate: currentRate,
+            videoWidth: 1920,
+            videoHeight: 1080,
+            activeCaptionText: 'Gradient descent converges to local minima.',
+          };
+        },
+        captureVideoMoment: async () => ({
+          ok: true,
+          imageDataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+          currentTime: currentSec,
+          duration: 1800,
+          pageUrl: 'https://www.bilibili.com/video/BV1xx411c7mD?p=3',
+          pageTitle: 'Deep Learning Lecture 3',
+          activeCaptionText: 'Gradient descent converges to local minima.',
+          width: 1280,
+          height: 720,
+        }),
+      });
+
+      const opened = await service.openSession({ url: 'https://www.bilibili.com/video/BV1xx411c7mD?p=3' });
+      const pauseRes = await service.videoControl(opened.id, { action: 'pause' });
+      expect(pauseRes.ok).toBe(true);
+      expect(pauseRes.hasVideo).toBe(true);
+      expect(pauseRes.paused).toBe(true);
+
+      const rateRes = await service.videoControl(opened.id, { action: 'set_rate', playbackRate: 1.5 });
+      expect(rateRes.playbackRate).toBe(1.5);
+
+      const seekRes = await service.videoControl(opened.id, { action: 'seek', timeSec: 185 });
+      expect(seekRes.currentTime).toBe(185);
+
+      const moment = await service.captureVideoMoment(opened.id, { quality: 82, maxWidth: 1280 });
+      expect(moment.ok).toBe(true);
+      expect(moment.imageDataUrl).toContain('data:image/jpeg;base64,');
+      expect(moment.canonicalTimestampUrl).toBe('https://www.bilibili.com/video/BV1xx411c7mD?p=3&t=185');
+      expect(moment.activeCaptionText).toBe('Gradient descent converges to local minima.');
     });
   });
 });

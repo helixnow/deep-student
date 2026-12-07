@@ -6,7 +6,7 @@
   "remote": {
     "urls": ["https://*/*", "http://*/*"]
   },
-  "webviews": ["browser-content"],
+  "webviews": ["browser-content", "browser-content-popup-*"],
   "platforms": ["linux", "macOS", "windows"],
   "permissions": ["allow-browser-content-user-input"]
 }

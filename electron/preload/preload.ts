@@ -82,8 +82,10 @@ contextBridge.exposeInMainWorld('__DS_PLATFORM__', Object.freeze({ kind: 'deskto
 contextBridge.executeInMainWorld({ func: installBootDiagnostics });
 
 // Tauri `initialization_script`：必须在页面脚本前执行（content 的 `__dsBrowserBridge` 依赖此时机）。
+// 使用 webFrame.executeJavaScript 走 Blink kBypassCSP 通道同步启动求值，避免严格 CSP 页面报 unsafe-eval 违规。
 if (typeof init.initializationScript === 'string' && init.initializationScript !== '') {
-  void webFrame.executeJavaScript(init.initializationScript).catch((error: unknown) => {
+  const pendingInit = webFrame.executeJavaScript(init.initializationScript, false);
+  void pendingInit.catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     sendToMain({ type: 'script-error', message });
   });

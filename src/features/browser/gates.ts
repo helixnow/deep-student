@@ -239,6 +239,15 @@ export function deriveEffectiveBrowserCapability(input: {
 export async function resolveBrowserLaunchability(): Promise<
   BrowserGatesSnapshot & { featureFlagEnabled: boolean; closeMessage: string | null }
 > {
+  if (isMobilePlatform() && !isWebUiShell()) {
+    return {
+      workbenchModeEnabled: false,
+      browserEnabled: false,
+      open: false,
+      featureFlagEnabled: false,
+      closeMessage: browserMessages.unsupported(),
+    };
+  }
   const gates = await resolveBrowserGates();
   let featureFlagEnabled = false;
   let featureFlagUnavailable = false;

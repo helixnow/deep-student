@@ -614,10 +614,12 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     const sharedArtifactRoot: string | null = isBrowserWorker
       ? (rawSharedArtifactRoot !== '' ? rawSharedArtifactRoot : (deps.resolveSharedArtifactRoot?.(parentTaskId, agentSessionId) ?? null))
       : null;
-    if (delegatedShareGrant !== null && systemPrompt !== null) {
-      const tabPart = delegatedShareGrant.tabId ? `, tab_id=${delegatedShareGrant.tabId}` : '';
-      systemPrompt = `${systemPrompt}\n- 共享标签页只读委托: grant_id=${delegatedShareGrant.grantId}, browser_session_id=${delegatedShareGrant.browserSessionId}${tabPart}, mode=read_only`;
-    }
+    // Keep `systemPrompt` byte-identical across browser subagent invocations to preserve Turn-1 Prefix Cache;
+    // inject dynamic per-run `delegatedShareGrant` into the first runtime context message instead.
+    const delegatedContextPrefix = delegatedShareGrant !== null
+      ? `[Runtime Context] 共享标签页只读委托: grant_id=${delegatedShareGrant.grantId}, browser_session_id=${delegatedShareGrant.browserSessionId}${delegatedShareGrant.tabId ? `, tab_id=${delegatedShareGrant.tabId}` : ''}, mode=read_only\n\n`
+      : '';
+    const effectiveContent = delegatedContextPrefix !== '' ? `${delegatedContextPrefix}${content}` : content;
     const budgetAttachment = deps.pipeline.attachChildToTree(parentTaskId, agentSessionId, null);
     const grantRegistration: GrantRegistrationGuard = issueWorkerGrant(agentSessionId, parentTaskId, childTaskId,
       workerAllowedTools, profileHash, { ...budgetAttachment.effectiveBudget }, log);
@@ -643,7 +645,7 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     };
     const sendRequest: BackendSendRequest = {
       sessionId: agentSessionId,
-      content,
+      content: effectiveContent,
       userContextRefs: null,
       pathMap: null,
       workspaceId,

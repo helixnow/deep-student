@@ -39,8 +39,16 @@ export type BrowserImportDownloadToVfsResult = {
 export type BrowserSavePageToVfsResult = {
   ok: boolean;
   resourceId?: string;
+  fileId?: string;
   path?: string;
   title?: string;
+  url?: string;
+  disposition?: string;
+  indexed?: boolean;
+  pdfUrl?: string | null;
+  bibtex?: string | null;
+  doi?: string | null;
+  academicMetadata?: BrowserAcademicMetadata | null;
   error?: string;
 };
 /** dstu_browser::browser::events::BrowserClosedPayload */
@@ -175,6 +183,7 @@ export type BrowserStateResult = {
   activeTabId?: string | null;
   refEpoch?: number;
   sharedTab?: BrowserSharedTabState | null;
+  sharedTabs?: BrowserSharedTabState[];
   pendingHandoff?: BrowserPendingHandoffState | null;
 };
 /** BrowserSharedTabState */
@@ -437,6 +446,60 @@ export type ToolConflict = {
   suggested_mcp_name: string;
   resolution: ConflictResolution;
 };
+/** BrowserAcademicMetadata */
+export type BrowserAcademicMetadata = {
+  title?: string | null;
+  authors: string[];
+  year?: string | null;
+  doi?: string | null;
+  venue?: string | null;
+  publisher?: string | null;
+  volume?: string | null;
+  issue?: string | null;
+  pages?: string | null;
+  pdfUrl?: string | null;
+  url?: string | null;
+  entryType: "article" | "inproceedings" | "book" | "misc";
+  sources: string[];
+  bibtex?: string | null;
+};
+/** BrowserVideoControlResult */
+export type BrowserVideoControlResult = {
+  ok: boolean;
+  found?: boolean;
+  hasVideo?: boolean;
+  action?: string;
+  currentTime?: number;
+  duration?: number;
+  paused?: boolean;
+  playbackRate?: number;
+  videoWidth?: number;
+  videoHeight?: number;
+  rect?: BrowserCaptureRegionRect | null;
+  activeCaptionText?: string | null;
+  pageUrl?: string;
+  pageTitle?: string;
+  reason?: string;
+  error?: string;
+};
+/** BrowserCaptureVideoMomentResult */
+export type BrowserCaptureVideoMomentResult = {
+  ok: boolean;
+  imageDataUrl?: string;
+  currentTime?: number;
+  duration?: number;
+  paused?: boolean;
+  playbackRate?: number;
+  pageUrl?: string;
+  pageTitle?: string;
+  canonicalTimestampUrl?: string;
+  activeCaptionText?: string | null;
+  width?: number;
+  height?: number;
+  drmProtected?: boolean;
+  reason?: string;
+  error?: string;
+};
 
 /* ---------- 历史导出名（兼容既有 import，勿删） ---------- */
 /** 兼容导出：保留旧名 BrowserSessionState */
@@ -460,6 +523,17 @@ export interface Commands {
     result: BrowserCaptureRegionResult;
     error: string;
   };
+  /** host/plugins/browser/index.ts:1 `browser_capture_video_moment` */
+  browser_capture_video_moment: {
+    args: {
+      sessionId?: string | null;
+      quality?: number | null;
+      maxWidth?: number | null;
+      hideOverlayChrome?: boolean | null;
+    };
+    result: BrowserCaptureVideoMomentResult;
+    error: string;
+  };
   /** host/plugins/browser/index.ts:1 `browser_reconnect_remote` */
   browser_reconnect_remote: {
     args: {
@@ -472,6 +546,7 @@ export interface Commands {
   browser_screencast_ack: {
     args: {
       sessionId: string;
+      frameSeq?: number | null;
       timestamp?: number | null;
       frameSessionId?: number | null;
     };
@@ -768,6 +843,7 @@ export interface Commands {
       sessionId?: string | null;
       chatSessionId: string;
       tabId?: string | null;
+      tabIds?: string[] | null;
       revoke?: boolean | null;
     };
     result: BrowserStateResult;
@@ -806,6 +882,17 @@ export interface Commands {
       submit?: boolean | null;
     };
     result: unknown;
+    error: string;
+  };
+  /** host/plugins/browser/index.ts:1 `browser_video_control` */
+  browser_video_control: {
+    args: {
+      sessionId?: string | null;
+      action: "inspect" | "seek" | "set_rate" | "toggle_play" | "play" | "pause";
+      timeSec?: number | null;
+      playbackRate?: number | null;
+    };
+    result: BrowserVideoControlResult;
     error: string;
   };
   /** crates/dstu-mcp/src/mcp/commands.rs:43 `cancel_mcp_oauth` */
@@ -1305,6 +1392,8 @@ export type BrowserBackCommandArgs = Commands['browser_back']['args'];
 export type BrowserBackCommandResult = Commands['browser_back']['result'];
 export type BrowserCaptureRegionCommandArgs = Commands['browser_capture_region']['args'];
 export type BrowserCaptureRegionCommandResult = Commands['browser_capture_region']['result'];
+export type BrowserCaptureVideoMomentCommandArgs = Commands['browser_capture_video_moment']['args'];
+export type BrowserCaptureVideoMomentCommandResult = Commands['browser_capture_video_moment']['result'];
 export type BrowserReconnectRemoteCommandArgs = Commands['browser_reconnect_remote']['args'];
 export type BrowserReconnectRemoteCommandResult = Commands['browser_reconnect_remote']['result'];
 export type BrowserScreencastAckCommandArgs = Commands['browser_screencast_ack']['args'];
@@ -1379,6 +1468,8 @@ export type BrowserTakeOverCommandArgs = Commands['browser_take_over']['args'];
 export type BrowserTakeOverCommandResult = Commands['browser_take_over']['result'];
 export type BrowserTypeCommandArgs = Commands['browser_type']['args'];
 export type BrowserTypeCommandResult = Commands['browser_type']['result'];
+export type BrowserVideoControlCommandArgs = Commands['browser_video_control']['args'];
+export type BrowserVideoControlCommandResult = Commands['browser_video_control']['result'];
 export type CancelMcpOauthCommandArgs = Commands['cancel_mcp_oauth']['args'];
 export type CancelMcpOauthCommandResult = Commands['cancel_mcp_oauth']['result'];
 export type DeleteSettingCommandArgs = Commands['delete_setting']['args'];

@@ -109,12 +109,17 @@ import { goalToolsSkill } from './goal-tools';
 import { selfConfigToolsSkill } from './self-config-tools';
 import { pluginWorkshopToolsSkill } from './plugin-workshop-tools';
 import type { SkillDefinition } from '../types';
-import { getPlatform } from '@/utils/platform';
+import * as platformUtils from '@/utils/platform';
 
 export function filterBuiltinToolSkillsForPlatform(
   skills: readonly SkillDefinition[],
   platform: string,
 ): SkillDefinition[] {
+  const isWebUi =
+    'isWebUiShell' in platformUtils &&
+    typeof (platformUtils as { isWebUiShell?: unknown }).isWebUiShell === 'function' &&
+    Boolean((platformUtils as { isWebUiShell: () => boolean }).isWebUiShell());
+  if (isWebUi) return [...skills];
   const p = platform.toLowerCase();
   // Desktop (Windows / macOS / Linux) and WebUI remote CDP surfaces support browser Agent tools.
   if (p === 'windows' || p === 'macos' || p === 'linux') return [...skills];
@@ -192,7 +197,9 @@ export const builtinToolSkills: SkillDefinition[] = /*#__PURE__*/ (() => {
     }
   }
   const runtimePlatform =
-    typeof window === 'undefined' || typeof navigator === 'undefined' ? 'unknown' : getPlatform();
+    typeof window === 'undefined' || typeof navigator === 'undefined'
+      ? 'unknown'
+      : platformUtils.getPlatform();
   return filterBuiltinToolSkillsForPlatform(allBuiltinToolSkills, runtimePlatform);
 })();
 

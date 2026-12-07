@@ -29,7 +29,29 @@ async function openAnchorViaHost(
   anchor: SemanticAnchor,
   options: { splitIfClosed: boolean },
 ): Promise<boolean> {
-  if (anchor.kind === 'custom') return false;
+  if (anchor.kind === 'custom') {
+    if (anchor.namespace === 'browser' && /^https?:/i.test(anchor.locator.trim())) {
+      const targetUrl = anchor.locator.trim();
+      try {
+        const wbHost = await import('../shared/workbenchHost');
+        if (wbHost.isWorkbenchHostEnabled()) {
+          wbHost.launchWorkbenchApp({
+            typeId: 'browser',
+            payload: { url: targetUrl, showContent: true, fromAgent: false },
+            reason: 'api',
+          });
+          return true;
+        }
+      } catch {
+        // Fallback to external URL opener when workbench host is unavailable.
+      }
+      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(targetUrl, '_blank', 'noopener,noreferrer');
+        return true;
+      }
+    }
+    return false;
+  }
 
   const hasWindow = typeof window !== 'undefined' && typeof CustomEvent === 'function';
   const hasDocument = typeof document !== 'undefined' && typeof CustomEvent === 'function';

@@ -61,6 +61,10 @@ interface ApprovalRequestPayload {
   expiresAt?: number | string;
   // shell / skill_install / skill_workshop / skill_lifecycle 等 scope 联合类型
   runtimeScope?: RuntimeApprovalScope;
+  /** 高密出站门控来源标识（SEC-03） */
+  confidentialityTaint?: string;
+  /** 浏览器批处理逐行步骤摘要（SEC-04） */
+  batchSteps?: string[];
 }
 
 type ApprovalResolutionStatus = 'approved' | 'rejected' | 'timeout' | 'expired' | 'error';
@@ -122,6 +126,16 @@ function getExistingApprovalRuntime(store: ChatStore): ApprovalRuntimeState | nu
 }
 
 function toStoreApproval(request: ApprovalRequestPayload) {
+  const confidentialityTaint =
+    typeof request.confidentialityTaint === 'string' && request.confidentialityTaint.trim()
+      ? request.confidentialityTaint.trim()
+      : undefined;
+  const batchSteps = Array.isArray(request.batchSteps)
+    ? request.batchSteps
+        .filter((step): step is string => typeof step === 'string' && step.trim().length > 0)
+        .map((step) => step.trim())
+    : undefined;
+
   return {
     toolCallId: request.toolCallId,
     toolName: request.toolName,
@@ -131,6 +145,8 @@ function toStoreApproval(request: ApprovalRequestPayload) {
     description: request.description || '',
     timeoutSeconds: request.timeoutSeconds || 30,
     runtimeScope: request.runtimeScope,
+    ...(confidentialityTaint ? { confidentialityTaint } : {}),
+    ...(batchSteps && batchSteps.length > 0 ? { batchSteps } : {}),
   };
 }
 

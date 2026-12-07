@@ -9,15 +9,20 @@ import { invoke } from '@tauri-apps/api/core';
 import { browserMessages } from './browserMessages';
 import { assertBrowserLaunchable, BrowserGateClosedError } from './gates';
 import type {
+  BrowserCaptureRegionRect,
   BrowserCommandName,
   BrowserControlMode,
   BrowserDownloadObservation,
   BrowserExtractContentOptions,
   BrowserExtractedContent,
+  BrowserGrantLocalAccessResult,
+  BrowserHandleDialogResult,
   BrowserHistoryEntry,
   BrowserHostFacts,
   BrowserHostFactsBlockedNavigation,
   BrowserHostFactsScreenshot,
+  BrowserImportDownloadResult,
+  BrowserLocalAccessScope,
   BrowserPendingHandoffInfo,
   BrowserRegionCaptureResult,
   BrowserRemoteInputEvent,
@@ -28,6 +33,9 @@ import type {
   BrowserSurfaceBounds,
   BrowserSurfaceHostMode,
   BrowserTabInfo,
+  BrowserVideoControlOptions,
+  BrowserVideoMomentCaptureResult,
+  BrowserVideoState,
 } from './types';
 
 export class BrowserApiError extends Error {
@@ -560,6 +568,7 @@ export async function shareTab(options: {
   sessionId?: string | null;
   chatSessionId: string;
   tabId?: string | null;
+  tabIds?: readonly string[] | null;
   revoke?: boolean;
 }): Promise<BrowserSessionSnapshot> {
   await ensureGatesOpen('browser_share_tab');
@@ -568,6 +577,7 @@ export async function shareTab(options: {
   };
   if (options.sessionId != null) args.sessionId = options.sessionId;
   if (options.tabId != null) args.tabId = options.tabId;
+  if (options.tabIds != null) args.tabIds = [...options.tabIds];
   if (options.revoke != null) args.revoke = options.revoke;
   return invokeState('browser_share_tab', args);
 }
@@ -706,55 +716,273 @@ export async function extractContent(
 }
 
 /** 一键将当前网页正文与离线快照存入学习空间资料库（等待真实回执）。 */
-export async function savePageToVfs(sessionId: string): Promise<BrowserSavePageResult> {
+export async function savePageToVfs(
+  sessionId: string,
+  folderId?: string | null,
+): Promise<BrowserSavePageResult> {
   await ensureGatesOpen('browser_save_page_to_vfs');
-  const raw = await invokeBrowser<unknown>('browser_save_page_to_vfs', { sessionId });
+  const raw = await invokeBrowser<unknown>('browser_save_page_to_vfs', {
+    sessionId,
+    ...(folderId != null ? { folderId } : {}),
+  });
   const obj = asRecord(raw) ?? {};
-  const ok = pickBool(obj, 'ok') ?? Boolean(pickString(obj, 'resourceId', 'resource_id', 'fileId', 'file_id'));
+  const academic = asRecord(obj.academicMetadata ?? obj.academic_metadata);
+  const ok =
+    pickBool(obj, 'ok') ?? Boolean(pickString(obj, 'resourceId', 'resource_id', 'fileId', 'file_id'));
   return {
     ok,
     resourceId: pickString(obj, 'resourceId', 'resource_id') ?? null,
     fileId: pickString(obj, 'fileId', 'file_id') ?? null,
+    path: pickString(obj, 'path', 'vfsPath', 'vfs_path') ?? null,
     title: pickString(obj, 'title'),
     url: pickString(obj, 'url'),
-    vectorIndexQueued: pickBool(obj, 'vectorIndexQueued', 'vector_index_queued') ?? false,
+    bibtex:
+      pickString(obj, 'bibtex') ??
+      (academic ? pickString(academic, 'bibtex') : undefined) ??
+      null,
+    doi:
+      pickString(obj, 'doi') ??
+      (academic ? pickString(academic, 'doi') : undefined) ??
+      null,
+    pdfUrl:
+      pickString(obj, 'pdfUrl', 'pdf_url') ??
+      (academic ? pickString(academic, 'pdfUrl', 'pdf_url') : undefined) ??
+      null,
+    disposition: pickString(obj, 'disposition') ?? null,
+    vectorIndexQueued:
+      pickBool(obj, 'vectorIndexQueued', 'vector_index_queued', 'indexed') ?? false,
+    error: pickString(obj, 'error') ?? null,
   };
 }
 
-/** 抓取当前视口静帧供 Point & Prompt 冻结画布框选使用。 */
-export async function captureViewportSnapshot(sessionId: string): Promise<BrowserRegionCaptureResult> {
-  await ensureGatesOpen('browser_capture_region');
-  let raw: unknown;
-  try {
-    raw = await invokeBrowser<unknown>('browser_capture_region', { sessionId });
-  } catch (err) {
-    if (
-      (err instanceof BrowserApiError && err.code === 'BROWSER_COMMAND_MISSING') ||
-      isCommandMissingError(err)
-    ) {
-      raw = await invokeBrowser<unknown>('browser_screenshot', {
-        sessionId,
-        fullPage: false,
-        annotate: false,
-      });
-    } else {
-      throw err;
+/** 将已校验完成的学习文档下载（PDF/EPUB/DOCX/PPTX/MD/CSV/IPYNB）导入学习空间。 */
+export async function importDownloadToVfs(
+  downloadId: string,
+  folderId?: string | null,
+): Promise<BrowserImportDownloadResult> {
+  await ensureGatesOpen('browser_import_download_to_vfs');
+  const raw = await invokeBrowser<unknown>('browser_import_download_to_vfs', {
+    downloadId,
+    ...(folderId != null ? { folderId } : {}),
+  });
+  const obj = asRecord(raw) ?? {};
+  const ok =
+    pickBool(obj, 'ok') ?? Boolean(pickString(obj, 'resourceId', 'resource_id', 'fileId', 'file_id'));
+  return {
+    ok,
+    resourceId: pickString(obj, 'resourceId', 'resource_id') ?? null,
+    fileId: pickString(obj, 'fileId', 'file_id') ?? null,
+    path: pickString(obj, 'path', 'vfsPath', 'vfs_path') ?? null,
+    error: pickString(obj, 'error') ?? null,
+  };
+}
+
+/** 显式授权指定本地/内网 origin（精确到端口）在本次或本次会话内访问。 */
+export async function grantLocalAccess(
+  origin: string,
+  scope: BrowserLocalAccessScope,
+): Promise<BrowserGrantLocalAccessResult> {
+  await ensureGatesOpen('browser_grant_local_access');
+  const raw = await invokeBrowser<unknown>('browser_grant_local_access', { origin, scope });
+  const obj = asRecord(raw) ?? {};
+  const rawScope = pickString(obj, 'scope');
+  return {
+    ok: pickBool(obj, 'ok') ?? true,
+    origin: pickString(obj, 'grantedOrigin') ?? pickString(obj, 'origin') ?? origin,
+    scope: rawScope === 'once' || rawScope === 'session' ? rawScope : scope,
+    error: pickString(obj, 'error') ?? null,
+  };
+}
+
+/** 显式处理网页原生 JS 对话框（alert / confirm / prompt）。 */
+export async function handleDialog(
+  sessionId: string | null,
+  accept: boolean,
+  promptText?: string | null,
+): Promise<BrowserHandleDialogResult> {
+  await ensureGatesOpen('browser_handle_dialog');
+  const raw = await invokeBrowser<unknown>('browser_handle_dialog', {
+    ...(sessionId ? { sessionId } : {}),
+    accept,
+    ...(promptText != null ? { promptText } : {}),
+  });
+  const obj = asRecord(raw) ?? {};
+  return {
+    ok: pickBool(obj, 'ok') ?? true,
+    handled: pickBool(obj, 'handled') ?? true,
+    error: pickString(obj, 'error') ?? null,
+  };
+}
+
+function parseCaptureRect(raw: unknown): BrowserCaptureRegionRect | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const x = pickNumber(obj, 'x');
+  const y = pickNumber(obj, 'y');
+  const width = pickNumber(obj, 'width');
+  const height = pickNumber(obj, 'height');
+  if (x == null || y == null || width == null || height == null) return null;
+  return { x, y, width, height };
+}
+
+function pickStringArray(obj: Record<string, unknown>, ...keys: string[]): string[] | undefined {
+  for (const key of keys) {
+    const val = obj[key];
+    if (Array.isArray(val)) {
+      return val.filter((item): item is string => typeof item === 'string');
     }
   }
+  return undefined;
+}
+
+function normalizeCaptureResult(raw: unknown): BrowserRegionCaptureResult {
   const obj = asRecord(raw) ?? {};
   const mimeType = pickString(obj, 'mimeType', 'mime_type') ?? 'image/png';
-  const directDataUrl = pickString(obj, 'dataUrl', 'data_url');
+  const directDataUrl = pickString(
+    obj,
+    'dataUrl',
+    'data_url',
+    'imageDataUrl',
+    'image_data_url',
+  );
   const base64 = pickString(obj, 'dataBase64', 'data_base64', 'data');
   const dataUrl = directDataUrl ?? (base64 ? `data:${mimeType};base64,${base64}` : '');
   const ok = Boolean(dataUrl) && pickBool(obj, 'available') !== false && pickBool(obj, 'ok') !== false;
+  const semanticMarkdown = pickString(obj, 'semanticMarkdown', 'semantic_markdown');
+  const rawTexList = pickStringArray(obj, 'rawTexList', 'raw_tex_list');
+  const codeBlocks = pickStringArray(obj, 'codeBlocks', 'code_blocks');
+  const nodeSummary = pickString(obj, 'nodeSummary', 'node_summary') ?? null;
+  const snappedRect = parseCaptureRect(obj.snappedRect ?? obj.snapped_rect);
   return {
     ok,
     dataUrl,
     mimeType,
-    width: pickNumber(obj, 'width') ?? 1280,
-    height: pickNumber(obj, 'height') ?? 720,
+    width: pickNumber(obj, 'width') ?? snappedRect?.width ?? 1280,
+    height: pickNumber(obj, 'height') ?? snappedRect?.height ?? 720,
     url: pickString(obj, 'url'),
     title: pickString(obj, 'title'),
+    ...(semanticMarkdown ? { semanticMarkdown } : {}),
+    ...(rawTexList ? { rawTexList } : {}),
+    ...(codeBlocks ? { codeBlocks } : {}),
+    nodeSummary,
+    snappedRect,
+  };
+}
+
+/** 抓取当前全视口静帧供 Point & Prompt 冻结画布框选使用（直接走 browser_screenshot，避免缺 rect 崩溃）。 */
+export async function captureViewportSnapshot(sessionId: string): Promise<BrowserRegionCaptureResult> {
+  await ensureGatesOpen('browser_screenshot');
+  const raw = await invokeBrowser<unknown>('browser_screenshot', {
+    sessionId,
+    fullPage: false,
+    annotate: false,
+  });
+  return normalizeCaptureResult(raw);
+}
+
+/** 按精确矩形区域抓取页面高清截图与原生公式/代码语义（供框选确认后按需调用）。 */
+export async function captureRegion(
+  sessionId: string,
+  rect: BrowserCaptureRegionRect,
+): Promise<BrowserRegionCaptureResult> {
+  await ensureGatesOpen('browser_capture_region');
+  const raw = await invokeBrowser<unknown>('browser_capture_region', {
+    sessionId,
+    rect,
+  });
+  return normalizeCaptureResult(raw);
+}
+
+export function parseBrowserVideoState(raw: unknown): BrowserVideoState {
+  const obj = asRecord(raw) ?? {};
+  const hasVideo = pickBool(obj, 'hasVideo', 'has_video', 'found') ?? false;
+  return {
+    hasVideo,
+    currentTime: Math.max(0, pickNumber(obj, 'currentTime', 'current_time') ?? 0),
+    duration: Math.max(0, pickNumber(obj, 'duration') ?? 0),
+    paused: pickBool(obj, 'paused') ?? true,
+    playbackRate: Math.max(0.25, pickNumber(obj, 'playbackRate', 'playback_rate') ?? 1),
+    activeCaptionText: pickString(obj, 'activeCaptionText', 'active_caption_text') ?? null,
+    rect: parseCaptureRect(obj.rect),
+  };
+}
+
+/** 探测或控制活跃页内的主 HTML5 <video>（inspect / seek / set_rate / toggle_play / play / pause）。 */
+export async function videoControl(
+  sessionId: string,
+  options: BrowserVideoControlOptions,
+): Promise<BrowserVideoState> {
+  await ensureGatesOpen('browser_video_control');
+  try {
+    const raw = await invokeBrowser<unknown>('browser_video_control', {
+      sessionId,
+      action: options.action,
+      ...(options.timeSec != null ? { timeSec: options.timeSec } : {}),
+      ...(options.playbackRate != null ? { playbackRate: options.playbackRate } : {}),
+    });
+    return parseBrowserVideoState(raw);
+  } catch (err) {
+    if (
+      options.action === 'inspect' &&
+      ((err instanceof BrowserApiError && err.code === 'BROWSER_COMMAND_MISSING') ||
+        isCommandMissingError(err))
+    ) {
+      return {
+        hasVideo: false,
+        currentTime: 0,
+        duration: 0,
+        paused: true,
+        playbackRate: 1,
+        activeCaptionText: null,
+        rect: null,
+      };
+    }
+    throw err;
+  }
+}
+
+/** 瞬态遮蔽弹幕/控制栏并截取当前 HTML5 <video> 纯净板书画面 + 时间戳 + 当前句字幕。 */
+export async function captureVideoMoment(
+  sessionId: string,
+  options?: { hideOverlayChrome?: boolean; quality?: number; maxWidth?: number },
+): Promise<BrowserVideoMomentCaptureResult> {
+  await ensureGatesOpen('browser_capture_video_moment');
+  const raw = await invokeBrowser<unknown>('browser_capture_video_moment', {
+    sessionId,
+    hideOverlayChrome: options?.hideOverlayChrome ?? true,
+    ...(options?.quality != null ? { quality: options.quality } : {}),
+    ...(options?.maxWidth != null ? { maxWidth: options.maxWidth } : {}),
+  });
+  const obj = asRecord(raw) ?? {};
+  const mimeType = pickString(obj, 'mimeType', 'mime_type') ?? 'image/jpeg';
+  const directDataUrl = pickString(
+    obj,
+    'imageDataUrl',
+    'image_data_url',
+    'dataUrl',
+    'data_url',
+  );
+  const base64 = pickString(obj, 'dataBase64', 'data_base64', 'data');
+  const imageDataUrl = directDataUrl ?? (base64 ? `data:${mimeType};base64,${base64}` : '');
+  const drmProtected = pickBool(obj, 'drmProtected', 'drm_protected') ?? false;
+  const ok =
+    pickBool(obj, 'ok') ?? (Boolean(imageDataUrl) || drmProtected);
+  return {
+    ok,
+    imageDataUrl,
+    currentTime: Math.max(0, pickNumber(obj, 'currentTime', 'current_time') ?? 0),
+    duration: Math.max(0, pickNumber(obj, 'duration') ?? 0),
+    playbackRate: pickNumber(obj, 'playbackRate', 'playback_rate'),
+    pageUrl: pickString(obj, 'pageUrl', 'page_url', 'url') ?? '',
+    pageTitle: pickString(obj, 'pageTitle', 'page_title', 'title') ?? '',
+    canonicalTimestampUrl: pickString(
+      obj,
+      'canonicalTimestampUrl',
+      'canonical_timestamp_url',
+    ),
+    activeCaptionText: pickString(obj, 'activeCaptionText', 'active_caption_text') ?? null,
+    drmProtected,
+    error: pickString(obj, 'error') ?? null,
   };
 }
 
@@ -763,15 +991,17 @@ export async function ackScreencastFrame(
   sessionId: string,
   frameTimestamp?: number,
   frameSessionId?: number,
+  frameSeq?: number,
 ): Promise<void> {
   try {
     await invokeBrowser('browser_screencast_ack', {
       sessionId,
+      ...(frameSeq != null ? { frameSeq } : {}),
       ...(frameTimestamp != null ? { timestamp: frameTimestamp } : {}),
       ...(frameSessionId != null ? { frameSessionId } : {}),
     });
-  } catch {
-    // 兼容尚未支持客户端 ack 的旧桥接端。
+  } catch (ackErr) {
+    void ackErr;
   }
 }
 
@@ -879,7 +1109,13 @@ export const browserApi = {
   remoteInput,
   extractContent,
   savePageToVfs,
+  importDownloadToVfs,
+  grantLocalAccess,
+  handleDialog,
   captureViewportSnapshot,
+  captureRegion,
+  videoControl,
+  captureVideoMoment,
   ackScreencastFrame,
   reconnectRemote,
   getHostFacts,
@@ -889,6 +1125,7 @@ export const browserApi = {
   parseBrowserTabInfo,
   parseBrowserExtractedContent,
   parseBrowserHostFacts,
+  parseBrowserVideoState,
   isCommandMissingError,
   toBrowserApiError,
   BrowserApiError,

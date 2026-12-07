@@ -22,7 +22,11 @@ describe('tests/browser_capability_contract.rs', () => {
     const browserCapability = capability('browser-content');
 
     assertWebviewScope(defaultCapability, 'main');
-    assertWebviewScope(browserCapability, BROWSER_CONTENT_LABEL);
+    expect(browserCapability.windows).toBeUndefined();
+    expect(browserCapability.webviews).toEqual([
+      BROWSER_CONTENT_LABEL,
+      'browser-content-popup-*',
+    ]);
 
     expect(browserCapability.permissions).toEqual(['allow-browser-content-user-input']);
     expect(browserCapability.local).toBe(false);

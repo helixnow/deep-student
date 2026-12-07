@@ -25,6 +25,7 @@ async function run(): Promise<unknown> {
   results.titled = await scenario(() => contents.loadURL(`${base}/titled`));
   results.scriptTitle = await scenario(() => contents.executeJavaScript(`document.title = 'Changed by script'; 0`));
   results.spa = await scenario(() => contents.executeJavaScript(`history.pushState({}, '', '/spa-route'); document.title = 'SPA route'; 0`));
+  results.hashSpa = await scenario(() => contents.executeJavaScript(`location.hash = '#/chapter-2'; 0`));
   results.untitled = await scenario(() => contents.loadURL(`${base}/untitled`));
   results.linkClick = await scenario(async () => {
     await contents.loadURL(`${base}/link`);

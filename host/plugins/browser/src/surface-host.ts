@@ -25,6 +25,25 @@ export const TITLE_CHANGED_EVENT = 'dstu-browser://title-changed';
 export const DOWNLOAD_STARTED_EVENT = 'dstu-browser://download-started';
 /** `{ url, path, success }`: Electron `will-download` reached a terminal state. */
 export const DOWNLOAD_FINISHED_EVENT = 'dstu-browser://download-finished';
+/** `{ action, selectionText, url, title }`: Electron native context-menu learning action. */
+export const CONTEXT_MENU_LEARNING_ACTION_EVENT = 'dstu-browser://context-menu-learning-action';
+/** `{ tabId, url, title, openerTabId? }`: Electron adopted a new tab (`_blank` or OAuth popup). */
+export const TAB_OPENED_EVENT = 'dstu-browser://tab-opened';
+
+export type ExtendedSurfaceEventCallbacks = SurfaceEventCallbacks & {
+  contextMenuLearningAction?(payload: {
+    action: string;
+    selectionText: string;
+    url?: string | null;
+    title?: string | null;
+  }): void;
+  tabOpened?(payload: {
+    tabId: string;
+    url: string;
+    title?: string | null;
+    openerTabId?: string | null;
+  }): void;
+};
 
 const OP = {
   hostMode: 'browser.hostMode',
@@ -48,6 +67,7 @@ const OP = {
   pressKey: 'browser.pressKey',
   selectOption: 'browser.selectOption',
   waitFor: 'browser.waitFor',
+  waitForStability: 'browser.waitForStability',
   extractContent: 'browser.extractContent',
   listTabs: 'browser.listTabs',
   newTab: 'browser.newTab',
@@ -62,6 +82,19 @@ const OP = {
   agentPolicy: 'browser.setAgentNavigationPolicy',
   downloadPolicy: 'browser.setDownloadPolicy',
   resolveAgentHost: 'browser.resolveAgentHost',
+  handleDialog: 'browser.handleDialog',
+  highlightRef: 'browser.highlightRef',
+  hideHighlight: 'browser.hideHighlight',
+  verifyRefSemantics: 'browser.verifyRefSemantics',
+  hasNewModalDialog: 'browser.hasNewModalDialog',
+  grantLocalAccess: 'browser.grantLocalAccess',
+  revokeLocalAccess: 'browser.revokeLocalAccess',
+  captureRegion: 'browser.captureRegion',
+  getNodeForLocation: 'browser.getNodeForLocation',
+  setModalPlaceholder: 'browser.setModalPlaceholder',
+  screencastAck: 'browser.screencastAck',
+  videoControl: 'browser.videoControl',
+  captureVideoMoment: 'browser.captureVideoMoment',
 } as const;
 
 const VALID_HOST_MODES = new Set(['remote', 'headless', 'embedded', 'detached', 'unsupported']);
@@ -168,7 +201,7 @@ export class ShellBrowserSurface implements BrowserSurfaceHost {
   private readonly shell: ShellBridge;
   private readonly platform: string;
   private readonly events: Pick<BackendEvents, 'listen'> | null;
-  private subscriber: SurfaceEventCallbacks | null = null;
+  private subscriber: ExtendedSurfaceEventCallbacks | null = null;
   private listening = false;
 
   constructor(shell: ShellBridge, platform: string, events: Pick<BackendEvents, 'listen'> | null = null) {
@@ -322,6 +355,105 @@ export class ShellBrowserSurface implements BrowserSurfaceHost {
     return runBridgeOp(() => this.shell.request<JsonValue>(OP.waitFor, options));
   }
 
+  async waitForStability(options?: {
+    timeoutMs?: number;
+    domSettleMs?: number;
+    networkQuietMs?: number;
+    layoutSettleMs?: number;
+    pollIntervalMs?: number;
+  }): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.waitForStability, options ?? {}));
+  }
+
+  async handleDialog(options: { accept: boolean; promptText?: string }): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.handleDialog, {
+      accept: options.accept,
+      ...(options.promptText !== undefined ? { promptText: options.promptText } : {}),
+    }));
+  }
+
+  async highlightRef(ref: string): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.highlightRef, { ref }));
+  }
+
+  async hideHighlight(sessionId?: string): Promise<void> {
+    await runBridgeOp(() => this.shell.request(OP.hideHighlight, sessionId ? { sessionId } : {}));
+  }
+
+  async verifyRefSemantics(params: {
+    ref: string;
+    expectedRole: string;
+    expectedName: string;
+  }): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.verifyRefSemantics, params));
+  }
+
+  async hasNewModalDialog(prevDialogCount = 0): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.hasNewModalDialog, { prevDialogCount }));
+  }
+
+  async grantLocalAccess(origin: string, scope: 'loopback' | 'local'): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.grantLocalAccess, { origin, scope }));
+  }
+
+  async revokeLocalAccess(origin: string): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.revokeLocalAccess, { origin }));
+  }
+
+  async captureRegion(
+    rect: { x: number; y: number; width: number; height: number },
+    options?: { quality?: number; maxWidth?: number },
+  ): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.captureRegion, {
+      rect,
+      ...(options?.quality !== undefined ? { quality: options.quality } : {}),
+      ...(options?.maxWidth !== undefined ? { maxWidth: options.maxWidth } : {}),
+    }));
+  }
+
+  async getNodeForLocation(x: number, y: number): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.getNodeForLocation, { x, y }));
+  }
+
+  async setModalPlaceholder(options: { active: boolean; modalOnly?: boolean }): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.setModalPlaceholder, options));
+  }
+
+  async screencastAck(payload?: {
+    sessionId?: string | null;
+    frameSeq?: number | null;
+    timestamp?: number | null;
+    frameSessionId?: number | null;
+  }): Promise<JsonValue> {
+    return this.shell.request<JsonValue>(OP.screencastAck, payload ?? {});
+  }
+
+  async videoControl(options: {
+    action: 'inspect' | 'seek' | 'set_rate' | 'toggle_play';
+    timeSec?: number;
+    playbackRate?: number;
+  }): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.videoControl, {
+      action: options.action,
+      ...(typeof options.timeSec === 'number' && Number.isFinite(options.timeSec) ? { timeSec: options.timeSec } : {}),
+      ...(typeof options.playbackRate === 'number' && Number.isFinite(options.playbackRate)
+        ? { playbackRate: options.playbackRate }
+        : {}),
+    }));
+  }
+
+  async captureVideoMoment(options?: {
+    quality?: number;
+    maxWidth?: number;
+    hideOverlayChrome?: boolean;
+  }): Promise<JsonValue> {
+    return runBridgeOp(() => this.shell.request<JsonValue>(OP.captureVideoMoment, {
+      ...(typeof options?.quality === 'number' && Number.isFinite(options.quality) ? { quality: options.quality } : {}),
+      ...(typeof options?.maxWidth === 'number' && Number.isFinite(options.maxWidth) ? { maxWidth: options.maxWidth } : {}),
+      ...(typeof options?.hideOverlayChrome === 'boolean' ? { hideOverlayChrome: options.hideOverlayChrome } : {}),
+    }));
+  }
+
   async extractContent(options?: { maxChars?: number; startIndex?: number }): Promise<JsonValue> {
     return runBridgeOp(() => this.shell.request<JsonValue>(OP.extractContent, options ?? {}));
   }
@@ -459,7 +591,7 @@ export class ShellBrowserSurface implements BrowserSurfaceHost {
    * as {@link NAVIGATION_BLOCKED_EVENT}; page/title callbacks still arrive only through a richer
    * `ctx.browserSurface` service when F2 registers one.
    */
-  subscribe(callbacks: SurfaceEventCallbacks): () => void {
+  subscribe(callbacks: ExtendedSurfaceEventCallbacks): () => void {
     this.subscriber = callbacks;
     if (this.events !== null && !this.listening) {
       this.listening = true;
@@ -491,6 +623,24 @@ export class ShellBrowserSurface implements BrowserSurfaceHost {
         if (typeof url !== 'string' || typeof success !== 'boolean') return;
         const resolvedPath = typeof path === 'string' ? path : null;
         this.subscriber?.downloadFinished?.(url, resolvedPath, success);
+      });
+      fromContent(CONTEXT_MENU_LEARNING_ACTION_EVENT, ({ action, selectionText, url, title }) => {
+        if (typeof action !== 'string' || typeof selectionText !== 'string') return;
+        this.subscriber?.contextMenuLearningAction?.({
+          action,
+          selectionText,
+          url: typeof url === 'string' ? url : null,
+          title: typeof title === 'string' ? title : null,
+        });
+      });
+      fromContent(TAB_OPENED_EVENT, ({ tabId, url, title, openerTabId }) => {
+        if (typeof tabId !== 'string' || typeof url !== 'string') return;
+        this.subscriber?.tabOpened?.({
+          tabId,
+          url,
+          title: typeof title === 'string' ? title : null,
+          openerTabId: typeof openerTabId === 'string' ? openerTabId : null,
+        });
       });
     }
     return () => {
