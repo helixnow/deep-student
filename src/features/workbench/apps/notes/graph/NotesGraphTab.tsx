@@ -61,7 +61,10 @@ type GraphLoadState =
 
 const GRAPH_DEPTH_STORAGE_KEY = 'notes-local-graph:depth';
 const GRAPH_WATCH_REFRESH_DEBOUNCE_MS = 400;
+const GLOBAL_GRAPH_WATCH_DEBOUNCE_MS = 1200;
 const MAX_GLOBAL_CLIENT_SCAN_NOTES = 200;
+
+type OutgoingTargetEntry = { targetId: string; kind: 'wikilink' | 'noteref' };
 
 function toGlobalMasteryBand(raw: unknown): GlobalGraphMasteryBand {
   if (raw === 'mastered') return 'mastered';
@@ -70,28 +73,92 @@ function toGlobalMasteryBand(raw: unknown): GlobalGraphMasteryBand {
   return 'unlearned';
 }
 
-async function buildGlobalGraphEdges(
+function projectEdgesFromOutgoingMap(
   workspaceNotes: readonly DstuNode[],
-): Promise<GlobalGraphEdgeInput[]> {
+  outgoingBySource: ReadonlyMap<string, readonly OutgoingTargetEntry[]>,
+): GlobalGraphEdgeInput[] {
   if (workspaceNotes.length <= 1) return [];
   const noteIds = new Set(workspaceNotes.map((node) => node.id));
   const edges: GlobalGraphEdgeInput[] = [];
   const edgeKeys = new Set<string>();
-  const pushEdge = (source: string, target: string, kind: 'wikilink' | 'noteref' = 'wikilink') => {
-    if (!noteIds.has(source) || !noteIds.has(target) || source === target) return;
-    const key = `${source}->${target}:${kind}`;
-    if (edgeKeys.has(key)) return;
-    edgeKeys.add(key);
-    edges.push({ id: `ge-${edges.length}`, source, target, kind });
-  };
+
+  for (const node of workspaceNotes) {
+    const targets = outgoingBySource.get(node.id);
+    if (!targets) continue;
+    for (const { targetId, kind } of targets) {
+      if (!noteIds.has(targetId) || node.id === targetId) continue;
+      const key = `${node.id}->${targetId}:${kind}`;
+      if (edgeKeys.has(key)) continue;
+      edgeKeys.add(key);
+      edges.push({ id: `ge-${edges.length}`, source: node.id, target: targetId, kind });
+    }
+  }
+  return edges;
+}
+
+async function populateGlobalOutgoingMap(
+  workspaceNotes: readonly DstuNode[],
+  existingCache: Map<string, OutgoingTargetEntry[]> | null,
+  dirtySourceIds: ReadonlySet<string> | null,
+): Promise<Map<string, OutgoingTargetEntry[]>> {
+  const validIds = new Set(workspaceNotes.map((node) => node.id));
+  if (existingCache && dirtySourceIds && dirtySourceIds.size > 0) {
+    const nextCache = new Map<string, OutgoingTargetEntry[]>();
+    for (const [sourceId, entries] of existingCache.entries()) {
+      if (validIds.has(sourceId)) {
+        nextCache.set(sourceId, entries);
+      }
+    }
+    const nodesToRefresh = workspaceNotes.filter(
+      (node) => dirtySourceIds.has(node.id) || !nextCache.has(node.id),
+    );
+    if (nodesToRefresh.length === 0) {
+      return nextCache;
+    }
+    try {
+      const limit = pLimit(12);
+      const refreshed = await Promise.all(
+        nodesToRefresh.map((node, index) =>
+          limit(async () => {
+            const rows =
+              index === 0
+                ? await fetchOutgoingLinksFromBackend(node.id)
+                : await fetchOutgoingLinksFromBackend(node.id).catch(() => []);
+            return {
+              sourceId: node.id,
+              entries: rows
+                .filter((row): row is typeof row & { targetId: string } => Boolean(row.targetId))
+                .map((row) => ({
+                  targetId: row.targetId,
+                  kind: (row.linkType === 'noteref' ? 'noteref' : 'wikilink') as 'wikilink' | 'noteref',
+                })),
+            };
+          }),
+        ),
+      );
+      for (const { sourceId, entries } of refreshed) {
+        nextCache.set(sourceId, entries);
+      }
+      return nextCache;
+    } catch {
+      // Fall through to full rebuild / client fallback if backend became unavailable
+    }
+  }
+
+  const nextCache = new Map<string, OutgoingTargetEntry[]>();
+  if (workspaceNotes.length <= 1) return nextCache;
 
   try {
     const firstRows = await fetchOutgoingLinksFromBackend(workspaceNotes[0]!.id);
-    for (const row of firstRows) {
-      if (row.targetId) {
-        pushEdge(workspaceNotes[0]!.id, row.targetId, row.linkType === 'noteref' ? 'noteref' : 'wikilink');
-      }
-    }
+    nextCache.set(
+      workspaceNotes[0]!.id,
+      firstRows
+        .filter((row): row is typeof row & { targetId: string } => Boolean(row.targetId))
+        .map((row) => ({
+          targetId: row.targetId,
+          kind: row.linkType === 'noteref' ? 'noteref' : 'wikilink',
+        })),
+    );
     const limit = pLimit(12);
     const restResults = await Promise.all(
       workspaceNotes.slice(1).map((node) =>
@@ -102,13 +169,17 @@ async function buildGlobalGraphEdges(
       ),
     );
     for (const { sourceId, rows } of restResults) {
-      for (const row of rows) {
-        if (row.targetId) {
-          pushEdge(sourceId, row.targetId, row.linkType === 'noteref' ? 'noteref' : 'wikilink');
-        }
-      }
+      nextCache.set(
+        sourceId,
+        rows
+          .filter((row): row is typeof row & { targetId: string } => Boolean(row.targetId))
+          .map((row) => ({
+            targetId: row.targetId,
+            kind: row.linkType === 'noteref' ? 'noteref' : 'wikilink',
+          })),
+      );
     }
-    return edges;
+    return nextCache;
   } catch {
     // 后端链接图不可用时降级为有界并发扫描客户端正文双链
     const index = createWikiLinkIndex(
@@ -125,15 +196,17 @@ async function buildGlobalGraphEdges(
     );
     for (const { sourceId, content } of scanned) {
       if (!content) continue;
+      const entries: OutgoingTargetEntry[] = [];
       for (const link of parseNoteLinks(content)) {
         const resolved = index.resolve(link.target);
         if (resolved.noteId) {
           const isNoteref = link.raw.startsWith('[') && !link.raw.startsWith('[[');
-          pushEdge(sourceId, resolved.noteId, isNoteref ? 'noteref' : 'wikilink');
+          entries.push({ targetId: resolved.noteId, kind: isNoteref ? 'noteref' : 'wikilink' });
         }
       }
+      nextCache.set(sourceId, entries);
     }
-    return edges;
+    return nextCache;
   }
 }
 
@@ -333,6 +406,10 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
   const globalSequenceRef = useRef(0);
   const appliedScopeRequestIdRef = useRef<number | null>(null);
   const watchTimerRef = useRef<number | null>(null);
+  const globalOutgoingCacheRef = useRef<Map<string, OutgoingTargetEntry[]> | null>(null);
+  const dirtyGlobalNoteIdsRef = useRef<Set<string>>(new Set());
+  const globalNodeMemoByIdRef = useRef<Map<string, GlobalGraphNodeInput>>(new Map());
+  const prevGlobalNodesArrayRef = useRef<GlobalGraphNodeInput[]>([]);
   const notesRef = useRef(notes);
   notesRef.current = notes;
   const tRef = useRef(t);
@@ -357,23 +434,39 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
   }, []);
 
   const refresh = useCallback(() => {
+    globalOutgoingCacheRef.current = null;
+    dirtyGlobalNoteIdsRef.current.clear();
     setRefreshVersion((value) => value + 1);
   }, []);
 
-  const scheduleWatchRefresh = useCallback(() => {
-    if (watchTimerRef.current !== null) window.clearTimeout(watchTimerRef.current);
-    watchTimerRef.current = window.setTimeout(() => {
-      watchTimerRef.current = null;
-      setRefreshVersion((value) => value + 1);
-    }, GRAPH_WATCH_REFRESH_DEBOUNCE_MS);
-  }, []);
+  const scheduleWatchRefresh = useCallback(
+    (changedNoteId?: string) => {
+      if (typeof changedNoteId === 'string' && changedNoteId) {
+        dirtyGlobalNoteIdsRef.current.add(changedNoteId);
+      } else {
+        globalOutgoingCacheRef.current = null;
+      }
+      if (watchTimerRef.current !== null) window.clearTimeout(watchTimerRef.current);
+      const debounceMs =
+        graphScope === 'global' ? GLOBAL_GRAPH_WATCH_DEBOUNCE_MS : GRAPH_WATCH_REFRESH_DEBOUNCE_MS;
+      watchTimerRef.current = window.setTimeout(() => {
+        watchTimerRef.current = null;
+        setRefreshVersion((value) => value + 1);
+      }, debounceMs);
+    },
+    [graphScope],
+  );
 
-  // 图谱可见期间监听笔记更新：保存/改名/幽灵节点创建后延迟刷新（防抖合并连续保存）
+  // 图谱可见期间监听笔记更新：保存/改名/幽灵节点创建后延迟刷新（全库模式仅增量拉取变更笔记出链）
   useEffect(() => {
     if (!open || (!activeNoteId && graphScope === 'local')) return undefined;
     const unwatch = dstu.watch('*', (event) => {
       if (event.type === 'deleted' || event.type === 'purged') {
         const deletedId = event.node?.id ?? event.path.replace(/^\/(?:_trash\/)?/, '');
+        if (deletedId) {
+          globalOutgoingCacheRef.current?.delete(deletedId);
+          dirtyGlobalNoteIdsRef.current.delete(deletedId);
+        }
         if (deletedId === activeNoteId && watchTimerRef.current !== null) {
           window.clearTimeout(watchTimerRef.current);
           watchTimerRef.current = null;
@@ -381,7 +474,7 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
         return;
       }
       if (event.type !== 'updated' || event.node?.type !== 'note') return;
-      scheduleWatchRefresh();
+      scheduleWatchRefresh(event.node.id);
     });
     return () => {
       unwatch();
@@ -396,7 +489,11 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
     open
       ? [
         ...(activeNoteId || graphScope === 'global'
-          ? [{ target: 'window' as const, type: 'notes:created', listener: scheduleWatchRefresh }]
+          ? [{
+              target: 'window' as const,
+              type: 'notes:created',
+              listener: () => scheduleWatchRefresh(),
+            }]
           : []),
         { target: 'window' as const, type: 'notes:open-global-graph', listener: switchToGlobalGraph },
       ]
@@ -406,23 +503,53 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
 
   const globalNodes = useMemo<GlobalGraphNodeInput[]>(() => {
     if (!open || graphScope !== 'global') return [];
-    return notes
-      .filter((node) => node.type === 'note' && !node.path.startsWith('/_trash'))
-      .map((node) => {
-        const props = learningPropsFromMetadata(node.metadata);
-        const courseName = typeof props.course === 'string' && props.course.trim()
+    const prevById = globalNodeMemoByIdRef.current;
+    const nextById = new Map<string, GlobalGraphNodeInput>();
+    const projected: GlobalGraphNodeInput[] = [];
+
+    for (const node of notes) {
+      if (node.type !== 'note' || node.path.startsWith('/_trash')) continue;
+      const props = learningPropsFromMetadata(node.metadata);
+      const courseName =
+        typeof props.course === 'string' && props.course.trim()
           ? props.course.trim()
           : undefined;
-        return {
+      const masteryBand = toGlobalMasteryBand(props.mastery);
+      const prev = prevById.get(node.id);
+      if (
+        prev &&
+        prev.title === node.name &&
+        prev.courseId === courseName &&
+        prev.courseName === courseName &&
+        prev.masteryBand === masteryBand
+      ) {
+        nextById.set(node.id, prev);
+        projected.push(prev);
+      } else {
+        const created: GlobalGraphNodeInput = {
           id: node.id,
           title: node.name,
           exists: true,
           courseId: courseName,
           courseName,
-          masteryBand: toGlobalMasteryBand(props.mastery),
+          masteryBand,
           updatedAt: node.updatedAt,
         };
-      });
+        nextById.set(node.id, created);
+        projected.push(created);
+      }
+    }
+
+    globalNodeMemoByIdRef.current = nextById;
+    const prevArr = prevGlobalNodesArrayRef.current;
+    if (
+      prevArr.length === projected.length &&
+      projected.every((item, idx) => item === prevArr[idx])
+    ) {
+      return prevArr;
+    }
+    prevGlobalNodesArrayRef.current = projected;
+    return projected;
   }, [graphScope, notes, open]);
 
   useEffect(() => {
@@ -432,9 +559,18 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
     const workspaceNotes = notesRef.current.filter(
       (node) => node.type === 'note' && !node.path.startsWith('/_trash'),
     );
-    void buildGlobalGraphEdges(workspaceNotes).then((edges) => {
+    const dirtySnapshot =
+      dirtyGlobalNoteIdsRef.current.size > 0 ? new Set(dirtyGlobalNoteIdsRef.current) : null;
+    dirtyGlobalNoteIdsRef.current.clear();
+
+    void populateGlobalOutgoingMap(
+      workspaceNotes,
+      globalOutgoingCacheRef.current,
+      dirtySnapshot,
+    ).then((nextCache) => {
       if (disposed || seq !== globalSequenceRef.current) return;
-      setGlobalEdges(edges);
+      globalOutgoingCacheRef.current = nextCache;
+      setGlobalEdges(projectEdgesFromOutgoingMap(workspaceNotes, nextCache));
     });
     return () => {
       disposed = true;

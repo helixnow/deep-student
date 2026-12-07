@@ -465,7 +465,9 @@ describe('NotesCrepeEditor Wave 2 Host Integration', () => {
         expect(prefillEvents.length).toBe(1);
       });
       expect(prefillEvents[0]?.autoSend).toBe(true);
-      expect(prefillEvents[0]?.content).toContain('请勿调用 note_replace');
+      expect(prefillEvents[0]?.content).toContain('请勿直接改动或覆盖当前笔记正文');
+      expect(prefillEvents[0]?.content).not.toContain('note_replace');
+      expect(prefillEvents[0]?.content).not.toContain('OCC');
       expect(prefillEvents[0]?.content).toContain('第二章 动量');
       expect(mocks.selectionToChatMock).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -474,7 +476,7 @@ describe('NotesCrepeEditor Wave 2 Host Integration', () => {
         }),
       );
 
-      // Re-open via custom event and trigger Refine preset -> guides companion to use note_replace for AIDiffPanel OCC
+      // Re-open via custom event and trigger Refine preset -> learner-friendly review guidance with zero OCC / tool jargon
       act(() => {
         window.dispatchEvent(
           new CustomEvent(OPEN_INLINE_COPILOT_EVENT, {
@@ -490,8 +492,10 @@ describe('NotesCrepeEditor Wave 2 Host Integration', () => {
       await waitFor(() => {
         expect(prefillEvents.length).toBe(2);
       });
-      expect(prefillEvents[1]?.content).toContain('note_replace');
-      expect(prefillEvents[1]?.content).toContain('OCC');
+      expect(prefillEvents[1]?.content).toContain('修改审阅面板');
+      expect(prefillEvents[1]?.content).not.toContain('note_replace');
+      expect(prefillEvents[1]?.content).not.toContain('note_append');
+      expect(prefillEvents[1]?.content).not.toContain('OCC');
     } finally {
       unlistenPrefill();
     }

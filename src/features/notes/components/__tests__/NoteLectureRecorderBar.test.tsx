@@ -208,4 +208,112 @@ describe('lectureAudioSync & NoteLectureRecorderBar', () => {
     expect(result.paragraphAnchors[0].formattedTime).toBe('00:08');
     expect(stopTrackSpy).toHaveBeenCalled();
   });
+
+  it('releases microphone tracks and discards buffered chunks immediately when bar closes, noteId switches, or getUserMedia resolves after close', async () => {
+    const stopTrackA = vi.fn();
+    const stopTrackLate = vi.fn();
+    let resolvePendingMedia: ((stream: unknown) => void) | null = null;
+    let callIndex = 0;
+
+    Object.defineProperty(globalThis, 'MediaRecorder', {
+      configurable: true,
+      writable: true,
+      value: MockMediaRecorder,
+    });
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      writable: true,
+      value: {
+        getUserMedia: vi.fn(() => {
+          callIndex += 1;
+          if (callIndex === 1) {
+            return Promise.resolve({ getTracks: () => [{ stop: stopTrackA }] });
+          }
+          if (callIndex === 2) {
+            return new Promise((resolve) => {
+              resolvePendingMedia = resolve;
+            });
+          }
+          return Promise.resolve({ getTracks: () => [{ stop: vi.fn() }] });
+        }),
+      },
+    });
+
+    const onFinishRecording = vi.fn();
+    const { rerender } = render(
+      <NoteLectureRecorderBar
+        open
+        noteId="note-a"
+        onClose={vi.fn()}
+        onFinishRecording={onFinishRecording}
+      />,
+    );
+
+    const startBtn = await screen.findByRole('button', { name: '开始课堂录音' });
+    await waitFor(() => expect(startBtn).not.toBeDisabled());
+    fireEvent.click(startBtn);
+    await screen.findByRole('button', { name: '标记困惑点' });
+
+    // Switching noteId while recording must immediately stop Note A's microphone track
+    rerender(
+      <NoteLectureRecorderBar
+        open={false}
+        noteId="note-b"
+        onClose={vi.fn()}
+        onFinishRecording={onFinishRecording}
+      />,
+    );
+    expect(stopTrackA).toHaveBeenCalledTimes(1);
+
+    // Reopen on Note B, start recording, then close bar BEFORE getUserMedia resolves
+    rerender(
+      <NoteLectureRecorderBar
+        open
+        noteId="note-b"
+        onClose={vi.fn()}
+        onFinishRecording={onFinishRecording}
+      />,
+    );
+    const startBtnB = await screen.findByRole('button', { name: '开始课堂录音' });
+    await waitFor(() => expect(startBtnB).not.toBeDisabled());
+    fireEvent.click(startBtnB);
+
+    rerender(
+      <NoteLectureRecorderBar
+        open={false}
+        noteId="note-b"
+        onClose={vi.fn()}
+        onFinishRecording={onFinishRecording}
+      />,
+    );
+
+    await act(async () => {
+      resolvePendingMedia?.({ getTracks: () => [{ stop: stopTrackLate }] });
+    });
+    expect(stopTrackLate).toHaveBeenCalledTimes(1);
+    expect(onFinishRecording).not.toHaveBeenCalled();
+  });
+
+  it('degrades honestly when no ASR transcript exists and uses parseable mediaref:// links for relative asset paths', async () => {
+    const { parseMediaRefHref } = await import('@/components/crepe/plugins/mediaRef/protocol');
+
+    const honestPrompt = buildLectureSynthesisPrompt({
+      roughOutlineMarkdown: '## 格林公式\n- 正向边界曲线规定',
+      transcriptText: '',
+      courseTitle: '高等数学（下）',
+      audioAssetId: 'notes_assets/note_1/lec_01.webm',
+      durationSeconds: 95,
+    });
+
+    expect(honestPrompt).toContain('未提供逐字语音转写文本');
+    expect(honestPrompt).toContain('严禁凭空编造');
+    expect(honestPrompt).not.toContain('【课堂录音转写稿】');
+    expect(honestPrompt).toContain('mediaref://notes_assets%2Fnote_1%2Flec_01.webm?t=');
+    expect(honestPrompt).not.toContain('[媒体@notes_assets/');
+
+    expect(parseMediaRefHref('mediaref://notes_assets%2Fnote_1%2Flec_01.webm?t=84')).toEqual({
+      resourceId: 'notes_assets/note_1/lec_01.webm',
+      seconds: 84,
+    });
+  });
 });

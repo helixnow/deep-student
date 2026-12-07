@@ -91,6 +91,8 @@ export function useNoteConflict({
         event as CustomEvent<{
           noteId?: string;
           restoreMine?: () => void;
+          /** 可选：发起方携带的完整本地冲突草稿（长文档分窗下包含未展开尾部，避免截断） */
+          mineContent?: string;
           /** 可选：发起方随事件带来的远端胜出版本（向后兼容旧发起方） */
           serverContent?: string;
           /** 可选：发起方携带的共同基线版本（用于三路合并） */
@@ -110,11 +112,12 @@ export function useNoteConflict({
       }
       const resolvedBase =
         typeof detail.baseContent === 'string' ? detail.baseContent : fallbackBase;
+      const resolvedMine =
+        typeof detail.mineContent === 'string' ? detail.mineContent : contentRef.current;
       setConflictAction({
         restoreMine: detail.restoreMine,
-        // 事件同步派发于发起方 refreshFromDisk(force) 之前，
-        // 此刻 contentRef 仍是被冲突顶掉的用户版本。
-        mineContent: contentRef.current,
+        // 优先使用宿主分窗合成的全文快照；未提供时回退至当前编辑器内容。
+        mineContent: resolvedMine,
         serverContent: typeof detail.serverContent === 'string' ? detail.serverContent : undefined,
         ...(typeof resolvedBase === 'string' ? { baseContent: resolvedBase } : {}),
         ...(typeof detail.applyMerged === 'function' ? { applyMerged: detail.applyMerged } : {}),

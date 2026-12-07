@@ -408,6 +408,8 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   } = save;
 
   const handleApplyMergedConflict = useCallback((mergedContent: string, targetNoteId: string) => {
+    (editorApi as FullDocumentViewHost | null)?.acceptFullDocumentView?.(mergedContent);
+    save.fullViewMaterializedRef.current = true;
     contentRef.current = mergedContent;
     draftByNoteRef.current.set(targetNoteId, mergedContent);
     setSourceDraft(mergedContent);
@@ -429,7 +431,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     }
     setIsDirty(true);
     void queueSave(mergedContent, targetNoteId).catch(() => {});
-  }, [contentRef, draftByNoteRef, editorApi, queueSave, setIsDirty]);
+  }, [contentRef, draftByNoteRef, editorApi, queueSave, save.fullViewMaterializedRef, setIsDirty]);
 
   // ── 3. 保存冲突与内联 Diff 对比（接入共同基线与三路无损合并） ──
   const conflict = useNoteConflict({
@@ -804,7 +806,10 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     if (editorApi && crepeCurrent !== latest) {
       programmaticUpdateRef.current = true;
       try {
-        editorApi.setMarkdown(latest);
+        (editorApi.setMarkdown as (md: string, opts?: { addToHistory?: boolean }) => boolean)(
+          latest,
+          { addToHistory: true },
+        );
       } catch {
         /* 编辑器正在重挂载时由 initialContent 接管 */
       }
@@ -1094,6 +1099,8 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       const remoteContent = action.serverContent ?? conflict.conflictRemoteFetched;
       conflict.resolveConflict('remote', action);
       if (typeof remoteContent === 'string') {
+        (editorApi as FullDocumentViewHost | null)?.acceptFullDocumentView?.(remoteContent);
+        save.fullViewMaterializedRef.current = true;
         save.contentRef.current = remoteContent;
         if (noteId) {
           save.draftByNoteRef.current.set(noteId, remoteContent);
@@ -2358,9 +2365,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
                     {t('notes:editorV2.conflict_clean_merge_ready', '检测到本地与云端修改位于不同段落，可一键无损合并双方内容')}
                   </span>
                   <DsButton
-                    variant="secondary"
+                    variant="ghost"
                     size="sm"
-                    className="px-2.5 text-xs"
+                    className="border border-border/60 bg-background px-2.5 text-xs hover:bg-accent"
                     data-testid="notes-conflict-apply-merged"
                     onClick={() => {
                       if (conflict.conflictAction && conflict.conflictMergedCandidate !== null) {
@@ -2502,6 +2509,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         {!readOnly && (
           <NoteLectureRecorderBar
             open={lectureRecorderOpen && !effectiveReadOnly}
+            noteId={noteId}
             onClose={() => setLectureRecorderOpen(false)}
             onFinishRecording={handleFinishLectureRecording}
             onInsertConfusedSpot={handleInsertConfusedSpot}
@@ -2632,7 +2640,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
             className="notes-editor-content notes-column w-full min-w-0 min-h-full relative flex flex-col"
             style={{
               paddingBottom: showMobileToolbar
-                ? 'calc(var(--mobile-toolbar-height, 52px) + var(--mobile-toolbar-keyboard-offset, 0px) + var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px)) + 12vh)'
+                ? 'calc(var(--mobile-toolbar-height, 52px) + var(--mobile-toolbar-keyboard-offset, 0px) + var(--mobile-safe-area-bottom, var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px))) + 12vh)'
                 : '30vh',
             }}
             ref={attachEditorSurfaceRefs}

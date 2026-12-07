@@ -2634,17 +2634,35 @@
     "sendAction": "发送指令",
     "submitFailed": "请求处理失败，请重试。",
     "submitRejected": "未能发起编辑建议，请稍后重试。",
-    "trigger": "AI 微指令"
+    "trigger": "AI 微指令",
+    "context": {
+      "noteTitle": "笔记标题：{{title}}",
+      "activeHeading": "所在章节：{{heading}}",
+      "selectedText": "选中内容：\n{{text}}",
+      "surroundingExcerpt": "光标附近上下文：\n{{excerpt}}",
+      "instruction": "处理要求：{{instruction}}"
+    },
+    "companion": {
+      "header": "【协作审阅说明】",
+      "targetNote": "（当前笔记：{{title}}）",
+      "socraticNoRewrite": "- 当前为启发式自检追问模式：请勿直接改动或覆盖当前笔记正文；",
+      "socraticGuide": "- 请围绕上述选中片段或上下文，在对话中提出 2 至 3 个由浅入深的启发式问题，帮助我定位概念盲区并自主完成推导。",
+      "appendToReview": "- 请将补充内容直接提交为当前笔记的新增建议，使其进入编辑器顶部的修改审阅面板供我逐处确认或微调；",
+      "replaceToReview": "- 请对目标段落直接提交原位改写建议，使其进入编辑器顶部的修改审阅面板供我逐处确认，切勿仅在对话中输出未落地的纯文本；",
+      "preserveSyntax": "- 严禁丢失或破坏原有的双链（[[...]]）、块引用标识（^id）、教材页码引用或 LaTeX 公式定界符。"
+    }
   },
   "lectureRecorder": {
     "closeAction": "关闭录音栏",
     "confusedSpotLabel": "此处待复盘",
     "errors": {
+      "archiveFailed": "课堂录音本地保存失败（已保留手敲提纲与打点记录）：{{message}}",
       "finishFailed": "保存并整理课堂录音失败，请重试。",
       "insecureContext": "当前连接非安全上下文，浏览器已禁用麦克风录音。",
       "micBusy": "麦克风正被其他应用占用，请关闭后重试。",
       "noMicrophone": "未检测到可用麦克风设备。",
       "permissionDenied": "麦克风权限未开启，请在系统或浏览器设置中允许访问麦克风。",
+      "readAudioFailed": "读取录音数据失败",
       "unsupported": "当前运行环境暂不支持课堂音频录制。"
     },
     "finishAction": "结束并整理",
@@ -2659,7 +2677,33 @@
     "statusReady": "边听课边敲提纲，课后可回听原话并补全推导",
     "statusRecording_zero": "正在同步记录敲字时间轴（回跳自动前移 4 秒）",
     "statusRecording_one": "正在同步记录敲字时间轴 · 已标 {{count}} 处困惑点",
-    "statusRecording_other": "正在同步记录敲字时间轴 · 已标 {{count}} 处困惑点"
+    "statusRecording_other": "正在同步记录敲字时间轴 · 已标 {{count}} 处困惑点",
+    "synthesis": {
+      "courseHeader": "所属课程/主题：{{title}}",
+      "defaultCourseTitle": "课堂听讲笔记",
+      "archivedAudioNote": "已归档课堂录音文件：{{assetId}}（录制时长约 {{seconds}} 秒）",
+      "anchorRuleMarker": "凡从课堂原声转写中补全的关键定理、推导步骤或例题结论，必须在句末附上精确可回跳的原声锚点，严格使用格式 `[媒体@{{assetId}}:mm:ss]`（例如 `[媒体@{{assetId}}:12:34]`）。",
+      "anchorRuleHref": "凡结合课堂录音时间点整理的关键定理、推导步骤或困惑点解析，请在句末附上可点击回跳的原声链接，严格使用格式 `[mm:ss]({{hrefPrefix}}?t=秒数)`（例如 `[01:24]({{hrefPrefix}}?t=84)`）。",
+      "anchorRulePlain": "凡对应特定课堂时间点的关键结论或困惑点解析，请在句末保留对应时间点标记 `[mm:ss]`。",
+      "anchorTableHeader": "【学生敲字时间轴对齐索引（已扣除 4 秒听课编码滞后）】",
+      "confusedHeader": "【学生课堂实时标记的困惑点】",
+      "confusedWithContext": "- [{{time}}] {{label}}（上下文：{{context}}）",
+      "dualStreamIntro": "你正在协助大学生将「课堂手敲提纲」与「课堂录音转写稿」融合整理为结构严密的复习笔记。",
+      "outlineOnlyIntro": "你正在协助大学生基于「课堂手敲提纲」与「课堂实时困惑打点」整理结构严密的课后复习笔记（当前未提供逐字语音转写文本）。",
+      "rulesHeader": "【整理准则】",
+      "ruleSkeleton": "1. 以学生的「课堂手敲提纲」为最高优先级的章节骨架与个人思考主线，保留学生原有的标题层级、重点排序与个人批注，严禁推翻重写成空泛摘要。",
+      "ruleTranscriptExpand": "2. 利用「课堂录音转写稿」补全学生因听课来不及敲完的公式推导跳步、前提假设、边界反例与老师反复强调的考点。",
+      "ruleOutlineHonestExpand": "2. 当前没有语音逐字转写稿：严禁凭空编造老师未讲过的原话引述或虚假课堂案例；仅围绕手敲提纲中的学科概念、公式上下文与标记的困惑点补充标准定理前提与推导说明，不确定处请明确标注待回听核对。",
+      "ruleFormatting": "4. 过滤口头禅与寒暄闲聊；数学与物理表达式统一规范为标准 LaTeX。",
+      "outlineHeader": "【学生课堂手敲提纲】",
+      "emptyOutline": "（本节课未手敲提纲，请围绕课程主题与困惑点梳理复习提纲框架）",
+      "transcriptHeader": "【课堂录音转写稿】",
+      "companionDirective": "请围绕上述提纲与困惑点时间轴生成补充修改建议，并直接提交至当前笔记的修改审阅面板供我逐处确认，保留文中已有的录音回跳链接。"
+    }
+  },
+  "conflict": {
+    "copyTitleFormat": "{{title}} (冲突副本 {{timestamp}})",
+    "saveCopyFailed": "另存为冲突副本失败"
   },
   "mathLivePreview": {
     "badge": "预览",

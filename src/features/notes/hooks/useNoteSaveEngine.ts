@@ -764,6 +764,8 @@ export function useNoteSaveEngine({
         contentRef.current = newContent;
         draftByNoteRef.current.set(currentNoteId, newContent);
         lastSavedMapRef.current.set(currentNoteId, newContent);
+        unsavedDocChangeRef.current = false;
+        setIsDirty(false);
         onCharCountChange(countNoteChars(newContent));
         onExternalContentSyncRef.current?.(newContent);
       },

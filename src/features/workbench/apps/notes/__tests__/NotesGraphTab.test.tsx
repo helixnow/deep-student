@@ -282,4 +282,50 @@ describe('NotesGraphTab', () => {
     fireEvent.click(screen.getByRole('button', { name: '出链笔记' }));
     await waitFor(() => expect(onOpenResource).toHaveBeenCalledWith(outNote));
   });
+
+  it('incrementally refreshes only the modified note outgoing links in global scope instead of re-querying all notes', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let watchHandler: ((ev: { type: string; path: string; node?: DstuNode }) => void) | null = null;
+    watch.mockImplementation((_pattern: string, cb: typeof watchHandler) => {
+      watchHandler = cb;
+      return () => {
+        watchHandler = null;
+      };
+    });
+    fetchOutgoing.mockResolvedValue([]);
+
+    const notesList = [
+      node({ id: 'n_1', path: '/n_1', name: '笔记1' }),
+      node({ id: 'n_2', path: '/n_2', name: '笔记2' }),
+      node({ id: 'n_3', path: '/n_3', name: '笔记3' }),
+    ];
+
+    try {
+      render(
+        <NotesGraphTab
+          open
+          activeResource={null}
+          notes={notesList}
+          requestedScope={{ mode: 'global', requestId: 1 }}
+          onOpenResource={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => expect(fetchOutgoing).toHaveBeenCalledTimes(3));
+      fetchOutgoing.mockClear();
+
+      // Single note save event in global scope -> after debounce, ONLY n_2 is re-queried (1 IPC, not 3)
+      watchHandler?.({
+        type: 'updated',
+        path: '/n_2',
+        node: { ...notesList[1]!, updatedAt: 999 },
+      });
+      await vi.advanceTimersByTimeAsync(1300);
+
+      await waitFor(() => expect(fetchOutgoing).toHaveBeenCalledTimes(1));
+      expect(fetchOutgoing).toHaveBeenCalledWith('n_2');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

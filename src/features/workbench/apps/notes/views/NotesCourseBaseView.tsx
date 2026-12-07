@@ -97,8 +97,6 @@ interface EditingCellState {
   error?: string;
 }
 
-const DRAG_DATA_MIME = 'application/x-ds-course-base-note-id';
-
 function formatUpdatedDate(timestampMs: number): string {
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return '—';
   return localCalendarDate(new Date(timestampMs));
@@ -109,14 +107,12 @@ interface KanbanCardItemProps {
   isActive: boolean;
   canEdit: boolean;
   isSaving: boolean;
-  isHtmlDragging: boolean;
+  isActiveDrag: boolean;
   masteryLabels: Record<MasteryState, string>;
   uncategorizedLabel: string;
   moveAriaLabel: string;
   onOpen: (node: DstuNode) => void;
   onSelectMastery: (row: CourseBaseRow, nextState: MasteryState) => void;
-  onHtmlDragStart: (noteId: string) => void;
-  onHtmlDragEnd: () => void;
 }
 
 const KanbanCardItem: React.FC<KanbanCardItemProps> = ({
@@ -124,14 +120,12 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = ({
   isActive,
   canEdit,
   isSaving,
-  isHtmlDragging,
+  isActiveDrag,
   masteryLabels,
   uncategorizedLabel,
   moveAriaLabel,
   onOpen,
   onSelectMastery,
-  onHtmlDragStart,
-  onHtmlDragEnd,
 }) => {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({
     id: row.id,
@@ -139,7 +133,7 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = ({
   });
 
   const style = transform ? { transform: CSS.Translate.toString(transform) } : undefined;
-  const dragging = isDragging || isHtmlDragging;
+  const dragging = isDragging || isActiveDrag;
 
   return (
     <div
@@ -149,17 +143,6 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = ({
       data-kanban-card={row.id}
       data-active={isActive ? 'true' : undefined}
       data-dragging={dragging ? 'true' : undefined}
-      draggable={canEdit && !isSaving}
-      onDragStart={(event) => {
-        if (!canEdit || isSaving) return;
-        event.dataTransfer?.setData(DRAG_DATA_MIME, row.id);
-        event.dataTransfer?.setData('text/plain', row.id);
-        if (event.dataTransfer) {
-          event.dataTransfer.effectAllowed = 'move';
-        }
-        onHtmlDragStart(row.id);
-      }}
-      onDragEnd={onHtmlDragEnd}
       {...attributes}
       {...listeners}
     >
@@ -220,18 +203,12 @@ interface KanbanColumnSectionProps {
   activeNoteId?: string | null;
   canEdit: boolean;
   savingIds: ReadonlySet<string>;
-  htmlDraggingId: string | null;
-  isHtmlDropTarget: boolean;
+  activeDragId: string | null;
   masteryLabels: Record<MasteryState, string>;
   uncategorizedLabel: string;
   getMoveAriaLabel: (noteName: string) => string;
   onOpen: (node: DstuNode) => void;
   onSelectMastery: (row: CourseBaseRow, nextState: MasteryState) => void;
-  onHtmlDragStart: (noteId: string) => void;
-  onHtmlDragEnd: () => void;
-  onHtmlDragEnterColumn: (state: MasteryState) => void;
-  onHtmlDragLeaveColumn: (state: MasteryState) => void;
-  onHtmlDropOnColumn: (state: MasteryState, noteIdFromTransfer: string) => void;
 }
 
 const KanbanColumnSection: React.FC<KanbanColumnSectionProps> = ({
@@ -242,25 +219,19 @@ const KanbanColumnSection: React.FC<KanbanColumnSectionProps> = ({
   activeNoteId,
   canEdit,
   savingIds,
-  htmlDraggingId,
-  isHtmlDropTarget,
+  activeDragId,
   masteryLabels,
   uncategorizedLabel,
   getMoveAriaLabel,
   onOpen,
   onSelectMastery,
-  onHtmlDragStart,
-  onHtmlDragEnd,
-  onHtmlDragEnterColumn,
-  onHtmlDragLeaveColumn,
-  onHtmlDropOnColumn,
 }) => {
   const { isOver, setNodeRef } = useDroppable({
     id: state,
     disabled: !canEdit,
   });
 
-  const dropActive = (isOver || isHtmlDropTarget) && canEdit;
+  const dropActive = isOver && canEdit;
 
   return (
     <section
@@ -269,26 +240,6 @@ const KanbanColumnSection: React.FC<KanbanColumnSectionProps> = ({
       data-kanban-column={state}
       data-drop-over={dropActive ? 'true' : undefined}
       aria-label={title}
-      onDragOver={(event) => {
-        if (!canEdit) return;
-        event.preventDefault();
-        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-        onHtmlDragEnterColumn(state);
-      }}
-      onDragLeave={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-          onHtmlDragLeaveColumn(state);
-        }
-      }}
-      onDrop={(event) => {
-        if (!canEdit) return;
-        event.preventDefault();
-        const transferred =
-          event.dataTransfer?.getData(DRAG_DATA_MIME) ||
-          event.dataTransfer?.getData('text/plain') ||
-          '';
-        onHtmlDropOnColumn(state, transferred.trim());
-      }}
     >
       <header className="ncb-kanban-col-head">
         <h3 className="ncb-kanban-col-title">{title}</h3>
@@ -305,14 +256,12 @@ const KanbanColumnSection: React.FC<KanbanColumnSectionProps> = ({
               isActive={activeNoteId === row.id}
               canEdit={canEdit}
               isSaving={savingIds.has(row.id)}
-              isHtmlDragging={htmlDraggingId === row.id}
+              isActiveDrag={activeDragId === row.id}
               masteryLabels={masteryLabels}
               uncategorizedLabel={uncategorizedLabel}
               moveAriaLabel={getMoveAriaLabel(row.name)}
               onOpen={onOpen}
               onSelectMastery={onSelectMastery}
-              onHtmlDragStart={onHtmlDragStart}
-              onHtmlDragEnd={onHtmlDragEnd}
             />
           ))
         )}
@@ -345,8 +294,7 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
   const [editingCell, setEditingCell] = useState<EditingCellState | null>(null);
   const [savingIds, setSavingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [dailyBusy, setDailyBusy] = useState(false);
-  const [htmlDraggingId, setHtmlDraggingId] = useState<string | null>(null);
-  const [htmlDropColumn, setHtmlDropColumn] = useState<MasteryState | null>(null);
+  const [activeDragId, setActiveDragId] = useState<string | null>(null);
   const skipNextBlurCommitRef = useRef(false);
 
   useEffect(() => {
@@ -383,8 +331,7 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
   // 切换视图或目标行被移除时自动清理局部原位编辑状态
   useEffect(() => {
     setEditingCell(null);
-    setHtmlDraggingId(null);
-    setHtmlDropColumn(null);
+    setActiveDragId(null);
   }, [prefs.viewMode]);
 
   useEffect(() => {
@@ -491,17 +438,17 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
     [canEdit, onUpdateNoteProps, savingIds, t],
   );
 
-  const commitActiveCellEdit = useCallback(async () => {
-    if (!editingCell) return;
+  const commitActiveCellEdit = useCallback(async (): Promise<boolean> => {
+    if (!editingCell) return true;
     const row = rowById.get(editingCell.noteId);
     if (!row) {
       setEditingCell(null);
-      return;
+      return true;
     }
     const nextValue = editingCell.draft.trim();
     if (nextValue === editingCell.initial) {
       setEditingCell(null);
-      return;
+      return true;
     }
     const ok = await commitPropPatch(row, { [editingCell.field]: nextValue });
     if (ok) {
@@ -510,7 +457,9 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
           ? null
           : current,
       );
+      return true;
     }
+    return false;
   }, [commitPropPatch, editingCell, rowById]);
 
   const handleSortHeaderClick = useCallback(
@@ -562,13 +511,12 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
   );
 
   const handleDndStart = useCallback((event: DragStartEvent) => {
-    setHtmlDraggingId(String(event.active.id));
+    setActiveDragId(String(event.active.id));
   }, []);
 
   const handleDndEnd = useCallback(
     (event: DragEndEvent) => {
-      setHtmlDraggingId(null);
-      setHtmlDropColumn(null);
+      setActiveDragId(null);
       const overId = event.over?.id;
       if (!overId) return;
       const targetState = String(overId) as MasteryState;
@@ -578,19 +526,6 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
       handleMoveToMastery(row, targetState);
     },
     [handleMoveToMastery, rowById],
-  );
-
-  const handleHtmlDrop = useCallback(
-    (targetState: MasteryState, transferredNoteId: string) => {
-      const resolvedId = transferredNoteId || htmlDraggingId || '';
-      setHtmlDraggingId(null);
-      setHtmlDropColumn(null);
-      if (!resolvedId) return;
-      const row = rowById.get(resolvedId);
-      if (!row) return;
-      handleMoveToMastery(row, targetState);
-    },
-    [handleMoveToMastery, htmlDraggingId, rowById],
   );
 
   const handleOpenDaily = useCallback(async () => {
@@ -667,7 +602,11 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
               if (event.key === 'Enter') {
                 event.preventDefault();
                 skipNextBlurCommitRef.current = true;
-                void commitActiveCellEdit();
+                void commitActiveCellEdit().then((closed) => {
+                  if (!closed) {
+                    skipNextBlurCommitRef.current = false;
+                  }
+                });
               } else if (event.key === 'Escape') {
                 event.preventDefault();
                 event.stopPropagation();
@@ -1234,8 +1173,7 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
             onDragStart={handleDndStart}
             onDragEnd={handleDndEnd}
             onDragCancel={() => {
-              setHtmlDraggingId(null);
-              setHtmlDropColumn(null);
+              setActiveDragId(null);
             }}
           >
             <div className="ncb-kanban">
@@ -1251,8 +1189,7 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
                   activeNoteId={activeNoteId}
                   canEdit={canEdit}
                   savingIds={savingIds}
-                  htmlDraggingId={htmlDraggingId}
-                  isHtmlDropTarget={htmlDropColumn === state}
+                  activeDragId={activeDragId}
                   masteryLabels={masteryLabels}
                   uncategorizedLabel={uncategorizedCourseLabel}
                   getMoveAriaLabel={(noteName) =>
@@ -1263,16 +1200,6 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
                   }
                   onOpen={onOpenNote}
                   onSelectMastery={handleMoveToMastery}
-                  onHtmlDragStart={setHtmlDraggingId}
-                  onHtmlDragEnd={() => {
-                    setHtmlDraggingId(null);
-                    setHtmlDropColumn(null);
-                  }}
-                  onHtmlDragEnterColumn={setHtmlDropColumn}
-                  onHtmlDragLeaveColumn={(col) =>
-                    setHtmlDropColumn((curr) => (curr === col ? null : curr))
-                  }
-                  onHtmlDropOnColumn={handleHtmlDrop}
                 />
               ))}
             </div>

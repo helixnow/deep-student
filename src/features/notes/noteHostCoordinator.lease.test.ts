@@ -236,3 +236,43 @@ it('preserves dirty local draft without refreshing when re-registering an expire
     vi.useRealTimers();
   }
 });
+
+it('stops the 15s heartbeat loop after all 4 reconnect attempts fail so expired participants do not loop forever', async () => {
+  vi.useFakeTimers();
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    let initialRegistered = false;
+    const baseImpl = ipc.call.getMockImplementation()!;
+    ipc.call.mockImplementation(async (command: string, args: any) => {
+      if (command === 'notes_editor_heartbeat') {
+        throw new Error('CONFLICT(notes.participant_expired): participant expired');
+      }
+      if (command === 'notes_editor_register') {
+        if (initialRegistered) {
+          throw new Error('Permanent backend unavailability');
+        }
+        initialRegistered = true;
+      }
+      return baseImpl(command, args);
+    });
+
+    const host = new NoteHostCoordinator();
+    const { entry } = mount(host, 'exhausted-pane', 'source', 'saved');
+    await vi.advanceTimersByTimeAsync(10);
+
+    // 1st heartbeat at 15s -> triggers 4 reconnect attempts (0ms, +200ms, +800ms, +2000ms) -> invalidates & stops timer
+    await vi.advanceTimersByTimeAsync(15_000 + 3_500);
+    expect(entry.invalidate).toHaveBeenCalledTimes(1);
+
+    const callsAfterExhaustion = ipc.call.mock.calls.length;
+
+    // Advance another 45 seconds (3 full heartbeat intervals): zero further heartbeat/register calls must occur
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(ipc.call.mock.calls.length).toBe(callsAfterExhaustion);
+  } finally {
+    warnSpy.mockRestore();
+    cleanups.splice(0).forEach(cleanup => cleanup());
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+});

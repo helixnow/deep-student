@@ -55,6 +55,7 @@ export interface ConfusedSpotInsertionPayload {
 
 export interface NoteLectureRecorderBarProps {
   open: boolean;
+  noteId?: string;
   onClose: () => void;
   onFinishRecording: (result: LectureRecordingResult) => void | Promise<void>;
   onInsertConfusedSpot?: (payload: ConfusedSpotInsertionPayload) => void;
@@ -69,6 +70,7 @@ export interface NoteLectureRecorderBarProps {
 
 export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
   open,
+  noteId,
   onClose,
   onFinishRecording,
   onInsertConfusedSpot,
@@ -92,6 +94,11 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
   const chunksRef = useRef<Blob[]>([]);
   const prevMarkdownRef = useRef<string>(liveMarkdown ?? '');
   const finishingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const sessionEpochRef = useRef(0);
+  const activeSessionNoteIdRef = useRef<string | undefined>(noteId);
 
   const stopTracks = useCallback(() => {
     if (streamRef.current) {
@@ -99,6 +106,33 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
       streamRef.current = null;
     }
   }, []);
+
+  const abortRecordingSession = useCallback(() => {
+    sessionEpochRef.current += 1;
+    const recorder = mediaRecorderRef.current;
+    mediaRecorderRef.current = null;
+    if (recorder) {
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      try {
+        if (recorder.state !== 'inactive') {
+          recorder.stop();
+        }
+      } catch {
+        // Ignore recorder teardown errors during abort/switch
+      }
+    }
+    stopTracks();
+    chunksRef.current = [];
+    trackerRef.current = null;
+    finishingRef.current = false;
+    if (mountedRef.current) {
+      setFinishing(false);
+      setStatus('idle');
+      setElapsedSeconds(0);
+      setConfusedCount(0);
+    }
+  }, [stopTracks]);
 
   // Detect MediaRecorder & microphone capability when bar opens
   useEffect(() => {
@@ -127,20 +161,33 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
     };
   }, [open]);
 
+  // Immediately release microphone & discard chunks if bar closes or noteId switches
+  useEffect(() => {
+    const noteSwitched = activeSessionNoteIdRef.current !== noteId;
+    activeSessionNoteIdRef.current = noteId;
+    if (!open || noteSwitched) {
+      if (
+        !finishingRef.current &&
+        (streamRef.current !== null ||
+          mediaRecorderRef.current !== null ||
+          chunksRef.current.length > 0 ||
+          trackerRef.current !== null)
+      ) {
+        abortRecordingSession();
+      } else if (!open || noteSwitched) {
+        sessionEpochRef.current += 1;
+      }
+    }
+  }, [abortRecordingSession, noteId, open]);
+
   // Clean up active stream and recorder on unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      try {
-        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-          mediaRecorderRef.current.stop();
-        }
-      } catch {
-        // Ignore recorder teardown errors during unmount
-      }
-      mediaRecorderRef.current = null;
-      stopTracks();
+      mountedRef.current = false;
+      abortRecordingSession();
     };
-  }, [stopTracks]);
+  }, [abortRecordingSession]);
 
   // Update displayed timer while recording
   useEffect(() => {
@@ -209,8 +256,19 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
       return;
     }
 
+    const requestEpoch = ++sessionEpochRef.current;
+    const requestedNoteId = noteId;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (
+        !mountedRef.current ||
+        !openRef.current ||
+        sessionEpochRef.current !== requestEpoch ||
+        activeSessionNoteIdRef.current !== requestedNoteId
+      ) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       const mimeType = pickSupportedAudioMimeType();
       const recorder = mimeType
         ? new MediaRecorder(stream, { mimeType })
@@ -218,6 +276,7 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
 
       chunksRef.current = [];
       recorder.ondataavailable = (event: BlobEvent) => {
+        if (sessionEpochRef.current !== requestEpoch) return;
         if (event.data && event.data.size > 0) {
           chunksRef.current.push(event.data);
         }
@@ -237,10 +296,11 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
       setStatus('recording');
     } catch (error) {
       stopTracks();
+      if (!mountedRef.current || !openRef.current) return;
       const mappedCode = mapGetUserMediaErrorCode(error);
       setErrorMessage(resolveSupportReasonText(mappedCode));
     }
-  }, [liveMarkdown, preRollMs, resolveSupportReasonText, status, stopTracks, support?.reasonCode]);
+  }, [liveMarkdown, noteId, preRollMs, resolveSupportReasonText, status, stopTracks, support?.reasonCode]);
 
   const handleTogglePause = useCallback(() => {
     const recorder = mediaRecorderRef.current;
@@ -428,7 +488,10 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
                 disabled={finishing}
                 aria-label={t('lectureRecorder.closeAction', { defaultValue: '关闭录音栏' })}
                 title={t('lectureRecorder.closeAction', { defaultValue: '关闭录音栏' })}
-                onClick={() => onClose()}
+                onClick={() => {
+                  abortRecordingSession();
+                  onClose();
+                }}
               >
                 <X size={15} />
               </DsButton>

@@ -45,13 +45,13 @@ import { RENAME_SYNC_SOURCE_LIMIT, syncWikiLinksAfterNoteRename } from './wikili
 import type { NoteBreadcrumbItem } from '@/features/notes/components/NotesEditorHeader';
 import type { NotesGraphScopeRequest } from './graph/NotesGraphTab';
 import type { NotesSearchMode } from './NotesSearchOverlay';
-import { openOrCreateDailyNoteWithMeta } from '@/features/notes/dailyNote';
-import type { InsertAmbientWikilinkPayload } from '@/features/notes/components/NoteAmbientRelatedPanel';
-import type { AmbientRelatedMatch } from '@/features/notes/ambientRelatedService';
+import { openOrCreateDailyNoteWithMeta } from '@/shared/notes/dailyNote';
+import type { InsertAmbientWikilinkPayload } from '@/shared/notes/NoteAmbientRelatedPanel';
+import type { AmbientRelatedMatch } from '@/shared/notes/ambientRelatedService';
 import {
   NOTES_ACTIVE_HEADING_EVENT,
   type NotesActiveHeadingDetail,
-} from '@/features/notes/components/outlineActiveHeadingBridge';
+} from '@/shared/notes/outlineActiveHeadingBridge';
 import {
   persistCourseBaseNoteProps,
   type CourseBasePropPatch,
@@ -160,7 +160,7 @@ const LazyWorkbenchNotesLibraryDialog = React.lazy(() =>
 import { CreateLearningNoteDialog } from '@/features/notes/components/CreateLearningNoteDialog';
 const LazyNotesCourseBaseView = React.lazy(() => import('./views/NotesCourseBaseView'));
 const LazyNoteAmbientRelatedPanel = React.lazy(
-  () => import('@/features/notes/components/NoteAmbientRelatedPanel'),
+  () => import('@/shared/notes/NoteAmbientRelatedPanel'),
 );
 
 export {
@@ -1560,6 +1560,18 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       return true;
     }, BACK_PRIORITY.overlay);
   }, [explorerOpen, sizeClass]);
+
+  // 课程知识库视图打开时接入 Android 返回栈：优先退回编辑器，不直接退出笔记窗口
+  useEffect(() => {
+    if (!courseBaseOpen) return;
+    return registerBackHandler(() => {
+      const el = hostRef.current;
+      if (!el || !el.isConnected || el.getClientRects().length === 0) return false;
+      if (window.getComputedStyle(el).visibility === 'hidden') return false;
+      setCourseBaseOpen(false);
+      return true;
+    }, BACK_PRIORITY.view);
+  }, [courseBaseOpen]);
 
   const onFocusModeChanged = useCallback((event: Event) => {
     const nextOwners = updateFocusModeOwners(
