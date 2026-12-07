@@ -13,6 +13,8 @@ jobs:
   release-please:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
+    env:
+      BOT_TOKEN_CONFIGURED: ${{ secrets.RELEASE_PLEASE_TOKEN != '' && 'true' || 'false' }}
     steps:
       - name: Reconcile labels for existing release tags
         env:
@@ -37,7 +39,7 @@ jobs:
           skip-github-release: true
 
       - name: Enable auto-merge on release PR
-        if: secrets.RELEASE_PLEASE_TOKEN != ''
+        if: env.BOT_TOKEN_CONFIGURED == 'true'
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -77,7 +79,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          BOT_TOKEN_CONFIGURED: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
         run: |
           set -euo pipefail
           release_pr=$(gh api --paginate --slurp --method GET "repos/$GH_REPO/pulls" -f state=open -f base=main -F per_page=100 |
