@@ -226,8 +226,8 @@ profile host/profiles/mobile.json: 37 module(s), 0 reach Node-specific dependenc
 
 ```
 node scripts/portability/scan.mjs
-portability: 31 plugins, 1888 production files; 1732 (91.74%) without Node-specific imports,
-1717 (90.94%) runtime-portable; effort ≈ 41.63 person-days
+portability: 31 plugins, 1889 production files; 1733 (91.74%) without Node-specific imports,
+1718 (90.95%) runtime-portable; effort ≈ 41.64 person-days
 ```
 
 也就是说，OPFS 存储、Worker 装配以及 `host/profiles/mobile.json` 内的全部 37 个模块已经完成浏览器运行期去 Node 化；

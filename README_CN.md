@@ -9,7 +9,7 @@
 ### 只专注学习本身就够了，剩下的都交给我。
 
 开源、本地优先的 AI 学习工作台。<br />
-集成 12 个原生学习应用，由学习 Agent 直接跨应用读写、检索、制卡、组卷与规划复习。
+集成 13 个原生学习应用，由学习 Agent 直接跨应用读写、检索、制卡、组卷与规划复习。
 
 [![Release](https://img.shields.io/github/v/release/helixnow/deep-student?color=blue&label=release)](https://github.com/helixnow/deep-student/releases/latest)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](./LICENSE)
@@ -50,7 +50,7 @@
 
 ### 1. 跨应用执行与任务协同
 
-- **直接写入应用**：笔记、思维导图、题目集、闪卡、待办、作文批改与翻译均配备原生 Agent 工具，生成结果直接落入对应应用；同时支持生成 Word、PPT、Excel 文档，并在对话中渲染交互式图表、动态 SVG 与 HTML 沙箱。
+- **直接写入应用**：笔记、思维导图、浏览器、题目集、闪卡、待办、作文批改与翻译均配备原生 Agent 工具，生成结果直接落入对应应用；同时支持生成 Word、PPT、Excel 文档，并在对话中渲染交互式图表、动态 SVG 与 HTML 沙箱。
 - **长程与并行调度**：支持目标模式跨轮自动续跑、多子代理并行调研、定时自动化执行，并可通过内置微信通道远程下达任务与接收汇报。
 - **风险分级与可逆编辑**：提供 Ask / Plan / Craft 三档权限模式；高风险操作执行前需经用户确认，对笔记与桌面状态的修改均高亮标识并支持按回合一键回退。
 
@@ -61,7 +61,7 @@
 ### 2. 资料精读、文献检索与音视频伴读
 
 - **文档深度阅读**：支持 PDF、Word、EPUB 阅读，提供 AI 论文导读、五色语义高亮、框选提问、跨页视图固定对照及带批注 PDF 导出（兼容旋转与加密 PDF）。
-- **学术文献与翻译**：内置 arXiv 与 OpenAlex 双路论文检索、批量下载入库及标准引用生成；配备 7 类领域预设的整篇逐段对照翻译与版本回退。
+- **学术文献、学习浏览器与翻译**：内置 arXiv 与 OpenAlex 双路论文检索及批量入库，配备内置学习浏览器支持多标签页上下文共享、静帧框选提问、网页摘录转笔记/闪卡、网课无弹幕截帧、论文 PDF 一键入库与登录/验证码人工接管卡片；提供 7 类领域预设的整篇逐段对照翻译与版本回退。
 - **网课与录音精学**：支持本地音视频流式转写及 B 站链接（含多 P 合集）字幕导入，提供锚定播放时刻（`mm:ss`）的伴读问答、课中检查点答错自动回跳，以及一键整理章节化图文讲义。
 - **全链路出处回跳**：对话回答、笔记摘录与闪卡均保留精确来源反向链接，点击即可跳转至原 PDF 页码、导图节点或音视频对应时刻。
 
@@ -71,7 +71,7 @@
 
 ### 3. 笔记、题库、闪卡与批改闭环
 
-- **结构化笔记与思维导图**：支持双向链接、标签、数学公式与模板库的 Markdown 笔记，可一键转换为思维导图；导图提供大纲与画布双视图，支持挖空背诵自测并将未掌握节点直接转为闪卡。
+- **学术笔记与万级节点思维导图**：笔记支持 Markdown 与康奈尔双栏布局、`⌘/Ctrl+J` 原位 AI 写作推导助手、`⌘/Ctrl+Shift+M` 主动回忆遮罩、课程知识库多维视图（表格 / 掌握看板 / 复习日程）、5,000 节点全库知识图谱、`![[笔记#标题]]` 块级嵌入、课堂录音时间轴打点及三路自动无损合并；思维导图支持 10,000 节点大画布与虚拟化大纲、鱼骨图与混合布局、`Shift+F` 聚光灯专注、掌握度热力叠层、挖空背诵制卡，以及 `.xmind` / FreeMind（`.mm`）/ Mermaid / 纯矢量 SVG 导入导出。
 - **全题型练习与模拟考**：支持导入试卷文档或拍照识题生成题目集，覆盖 13 种题型与 9 种练习模式，主观题与填空题支持手写图片作答与多模态批改，做错题目自动汇入跨题集错题本。
 - **间隔重复与考前冲刺**：内置 FSRS-6 调度算法与考前冲刺规划（按考期与每日预算动态整合到期闪卡、错题与薄弱节点），支持 `.apkg` 保留进度双向导入导出与 AnkiConnect 同步，无需安装外部客户端即可独立完成复习。
 - **量表级批改与学习看板**：作文批改内置高考、雅思、考研等 10 种标准并支持自定义评分量表，提供分项打分、原文批注、逐句润色与错点入库；待办、番茄钟、学习热力图与学习周报统一汇总进度，支持 `⌘K` / `Ctrl+K` 全局检索直达闪卡、笔记与会话正文。
@@ -108,10 +108,11 @@
 |---|---|
 | **对话** | 文档优先分栏阅读问答、交互式讲解卡片、多模型对比、记忆引用标注与精确出处跳转。 |
 | **资源库** | 教材、讲义、论文、笔记、题集与音视频统一管理，导入自动建立全文与向量检索索引。 |
+| **浏览器** | 安全隔离内置学习浏览器（桌面端与连接远程服务的 WebUI），支持 460px 分屏、静帧框选提问、网页摘录制卡、网课无弹幕截帧与登录/验证码人工接管。 |
 | **音视频** | 本地音视频转写与 B 站课程导入，时间戳字幕同步、锚定时刻伴读问答、课中测验与图文讲义生成。 |
 | **教材** | PDF / Word / EPUB 阅读器，提供 AI 论文导读、五色语义高亮、框选提问、固定对照与带批注 PDF 导出。 |
-| **笔记** | 支持双链、公式、标签与出处反向跳转的 Markdown 笔记，AI 编辑高亮且可按回合撤销。 |
-| **思维导图** | 支持大纲与画布双视图的导图工具，内置挖空背诵模式与未掌握节点一键制卡。 |
+| **笔记** | 支持康奈尔双栏、`⌘/Ctrl+J` 原位 AI 助写、`⌘/Ctrl+Shift+M` 主动回忆遮罩、课程知识库三视图、5,000 节点图谱、`![[笔记#标题]]` 块嵌入、课堂录音打点与无损合并。 |
+| **思维导图** | 支持 10,000 节点大画布与大纲双视图、鱼骨图与混合布局、`Shift+F` 聚光灯、挖空背诵制卡及 `.xmind` / FreeMind（`.mm`）/ Mermaid / 纯矢量 SVG 互通。 |
 | **题目集** | 试卷与图片识题建库，支持 13 种题型、9 种练习模式、手写作答批改与跨题集错题本。 |
 | **闪卡** | 集成制卡、模板管理与 FSRS-6 复习调度，支持考前冲刺、`.apkg` 双向互通与 AnkiConnect 同步。 |
 | **作文批改** | 基于 10 种内置考试标准或自定义量表进行分项评分、原文标注、润色与薄弱项归档。 |
@@ -181,7 +182,7 @@ DeepStudent
 ├── 运行形态       Electron 45 (macOS · Windows · Linux) · WebUI & PWA (web/) · Capacitor 8.6 (Android · iOS)
 ├── Host 内核      Cordis 4 插件树 (host/kernel · host/platform · host/plugins · desktop.json 45 / mobile.json 37)
 ├── UI 内核        20 个官方 UI 插件目录 (src/ui-plugins/official/) · 插槽与注册表 · UiErrorBudget
-├── IPC 契约       contracts/ipc/ 统一治理 (1,089 条命令 · 128 个事件 · 1,015 个类型定义)
+├── IPC 契约       contracts/ipc/ 统一治理 (1,098 条命令 · 128 个事件 · 1,024 个类型定义)
 ├── 数据与原生层   SQLite (better-sqlite3 / sqlite-wasm) · LanceDB · koffi FFI · f7-native-wasm (WASI-WASM)
 └── 扩展与集成     59 个内置技能 · MCP · 本地 CLI 协同 · 三层插件体系 (.dspack / .dstuplugin / Cordis) · 15 家模型商 · 9 搜索 · 6 OCR
 ```
@@ -283,7 +284,7 @@ DeepStudent
 │   ├── ui-sdk/                  #   defineUiPlugin 与类型化前端服务
 │   ├── features/                #   各业务域界面模块 (chat, generative-ui, notes, mindmap, practice, flashcards, media, pdf 等)
 │   └── locales/                 #   国际化词条 (zh-CN / en-US)
-├── contracts/ipc/               # 1,089 条命令 · 128 个事件 · 1,015 个类型定义
+├── contracts/ipc/               # 1,098 条命令 · 128 个事件 · 1,024 个类型定义
 ├── resources/                   # 应用配置、SQL 迁移、插件工坊模板及 legal/ 第三方许可证声明
 └── .github/workflows/           # CI 门禁与多平台发布流水线
 ```
@@ -297,7 +298,7 @@ DeepStudent
 
 | 维度 | `0.11.x`（Tauri 2 / Rust） | `0.20.x`（Node / Electron / Cordis） |
 |---|---|---|
-| **运行时与内核** | Tauri 2 + 25 个 crate 的 Cargo workspace + 系统 WebView，编译期静态注册命令 | Electron 45 + `UtilityProcess` Host（`MessagePortMain`）+ Cordis 4 微内核（`desktop.json` 装配 45 个模块，`mobile.json` 装配 37 个模块）；`contracts/ipc/` 治理 1,089 条命令、128 个事件与 1,015 个类型定义；兼容桥使 `src/` React 前端平滑保留 |
+| **运行时与内核** | Tauri 2 + 25 个 crate 的 Cargo workspace + 系统 WebView，编译期静态注册命令 | Electron 45 + `UtilityProcess` Host（`MessagePortMain`）+ Cordis 4 微内核（`desktop.json` 装配 45 个模块，`mobile.json` 装配 37 个模块）；`contracts/ipc/` 治理 1,098 条命令、128 个事件与 1,024 个类型定义；兼容桥使 `src/` React 前端平滑保留 |
 | **插件体系与故障隔离** | 仅支持编译期内置插件，无运行时插件包与 AI 构建闭环 | 三层插件架构：零代码 `.dspack` 学习包、AI 插件工坊（14 个 Agent 工具、`esbuild` 编译与最多 3 轮自动修复、热安装与版本回滚）、完整 Cordis 插件；Manifest v2 细粒度网络权限与安全模式隔离恢复 |
 | **原生性能与无 Rust 构建** | 30+ 个原生 Rust crate 编入二进制，强依赖 Rust 工具链 | 原生绑定收敛于 `host/platform/` 与 `electron/`（`better-sqlite3`、`@lancedb/lancedb`、`@embedpdf/pdfium`、`@napi-rs/keyring`、`@node-rs/argon2`、`koffi` FFI），文档解析、音频解码、Starlark 与 FSRS 等通过预编译 `f7-native-wasm.wasm`（`wasm32-wasip1`）运行 |
 | **多端同构** | Tauri 桌面端 + Tauri 移动端 | 同一套 `src/` 与 `host/` 覆盖桌面端（Electron 45）、自托管 WebUI & PWA（HTTP/WebSocket 二进制帧 + HTTP 206 流式读取）与移动端（Capacitor 8.6 + Web Worker Host + SQLite WASM / OPFS，移动端内核零 Node 运行时依赖） |
