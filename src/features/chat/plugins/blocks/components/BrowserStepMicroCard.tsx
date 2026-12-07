@@ -306,7 +306,7 @@ export const BrowserStepMicroCard: React.FC<BrowserStepMicroCardProps> = ({
           size="sm"
           disabled={takingOver}
           onClick={() => void handleTakeOver()}
-          className="relative z-[1] shrink-0 gap-1 border border-border/55 bg-background/80 px-2 text-xs text-foreground hover:bg-[var(--interactive-hover)]"
+          className="relative z-10 shrink-0 gap-1 border border-border/55 bg-background/80 px-2 text-xs text-foreground hover:bg-[var(--interactive-hover)]"
           data-testid="browser-micro-card-takeover-btn"
         >
           {takingOver ? (

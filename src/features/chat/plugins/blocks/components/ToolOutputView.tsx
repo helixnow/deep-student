@@ -460,7 +460,13 @@ export function sanitizeScreenshotArtifactDisplayName(raw?: string): string | un
     .split(/[\\/]+/)
     .filter((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
   if (segments.length === 0) return undefined;
-  const basename = segments[segments.length - 1]!.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  const basename = Array.from(segments[segments.length - 1]!)
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code > 0x1f && code !== 0x7f;
+    })
+    .join('')
+    .trim();
   if (!basename || /^[a-zA-Z]:$/.test(basename)) return undefined;
   return basename;
 }
