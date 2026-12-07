@@ -691,10 +691,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
         profile.vendorId === vendorId
         && profile.id !== normalizedApi.id
         && profile.model.trim().toLowerCase() === normalizedModelKey
-        && (
-          !explicitCustomName
-          || (profile.label ?? profile.model).trim().toLowerCase() === normalizedNameKey
-        )
+        && (profile.label ?? profile.model).trim().toLowerCase() === normalizedNameKey
         && (profile.reasoningEffort ?? '') === normalizedEffortKey
     );
     const mergedApi: ApiConfig = duplicate

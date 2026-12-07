@@ -78,18 +78,19 @@ describe('libraryStore.importApkg virtual URI staging', () => {
     const outcome = await useFlashcardsLibraryStore.getState().importApkg();
 
     expect(outcome).toEqual({ status: 'imported', importedCards: 12, reviewEnqueued: 12, reviewWithHistory: 5 });
-    // 落盘目录与文件名（SAF document ID 中的 `:` 净化为 `_`，扩展名保留）
+    // 落盘目录与文件名（带随机 UUID 前缀防并发覆盖；SAF document ID 中的 `:` 净化为 `_`，扩展名保留）
+    const stagedArg = copyFileMock.mock.calls[0]?.[1] as string;
     expect(copyFileMock).toHaveBeenCalledWith(
       'content://com.android.providers.downloads/documents/abc%3Adeck.apkg',
-      '/data/app/com.deepstudent.app/tmp_apkg_import/abc_deck.apkg',
+      expect.stringMatching(/^\/data\/app\/com\.deepstudent\.app\/tmp_apkg_import\/[^/]+_abc_deck\.apkg$/),
     );
     // 走原导入命令的是落盘后的真实路径
     expect(invokeMock).toHaveBeenCalledWith('import_apkg_to_library', {
-      path: '/data/app/com.deepstudent.app/tmp_apkg_import/abc_deck.apkg',
+      path: stagedArg,
     });
     // 导入后清理 tmp（含目录递归建）
     expect(mkdirMock).toHaveBeenCalledWith('/data/app/com.deepstudent.app/tmp_apkg_import', { recursive: true });
-    expect(removeMock).toHaveBeenCalledWith('/data/app/com.deepstudent.app/tmp_apkg_import/abc_deck.apkg');
+    expect(removeMock).toHaveBeenCalledWith(stagedArg);
   });
 
   it('keeps the desktop path flow unchanged without staging', async () => {
@@ -128,7 +129,8 @@ describe('libraryStore.importApkg virtual URI staging', () => {
 
     const outcome = await useFlashcardsLibraryStore.getState().importApkg();
 
-    const staged = '/data/app/com.deepstudent.app/tmp_apkg_import/import_1700000000000.apkg';
+    const staged = copyFileMock.mock.calls[0]?.[1] as string;
+    expect(staged).toMatch(/^\/data\/app\/com\.deepstudent\.app\/tmp_apkg_import\/[^/]+_import\.apkg$/);
     expect(outcome).toEqual({ status: 'imported', importedCards: 4, reviewEnqueued: 0, reviewWithHistory: 0 });
     expect(copyFileMock).toHaveBeenCalledWith(
       'content://com.android.providers.downloads.documents/document/msf%3A1234',
@@ -182,17 +184,19 @@ describe('libraryStore.importApkg virtual URI staging', () => {
 
     const outcome = await useFlashcardsLibraryStore.getState().importApkg({ file: apkgFile });
 
+    const stagedFile = writeFileMock.mock.calls[0]?.[0] as string;
     expect(outcome).toEqual({ status: 'imported', importedCards: 8, reviewEnqueued: 8, reviewWithHistory: 0 });
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(mkdirMock).toHaveBeenCalledWith('/data/app/com.deepstudent.app/tmp_apkg_import', { recursive: true });
+    expect(stagedFile).toMatch(/^\/data\/app\/com\.deepstudent\.app\/tmp_apkg_import\/[^/]+_vocab\.apkg$/);
     expect(writeFileMock).toHaveBeenCalledWith(
-      '/data/app/com.deepstudent.app/tmp_apkg_import/vocab.apkg',
+      stagedFile,
       expect.any(Uint8Array),
     );
     expect(invokeMock).toHaveBeenCalledWith('import_apkg_to_library', {
-      path: '/data/app/com.deepstudent.app/tmp_apkg_import/vocab.apkg',
+      path: stagedFile,
     });
-    expect(removeMock).toHaveBeenCalledWith('/data/app/com.deepstudent.app/tmp_apkg_import/vocab.apkg');
+    expect(removeMock).toHaveBeenCalledWith(stagedFile);
     fetchSpy.mockRestore();
   });
 
@@ -221,8 +225,9 @@ describe('libraryStore.importApkg virtual URI staging', () => {
     fetchSpy.mockRestore();
   });
 
-  it('passes MIME fallbacks to Android file picker so .apkg files are selectable', async () => {
+  it('passes MIME fallbacks to Android file picker and cleans up /deep-student/tmp/dialog-picks in finally', async () => {
     usesAndroidSafMock.mockReturnValue(true);
+    removeMock.mockResolvedValue(undefined);
     pickMock.mockResolvedValue('/deep-student/tmp/dialog-picks/uuid-1/vocab.apkg');
     invokeMock.mockResolvedValue({ importedCards: 2 });
 
@@ -237,5 +242,29 @@ describe('libraryStore.importApkg virtual URI staging', () => {
     expect(invokeMock).toHaveBeenCalledWith('import_apkg_to_library', {
       path: '/deep-student/tmp/dialog-picks/uuid-1/vocab.apkg',
     });
+    expect(removeMock).toHaveBeenCalledWith('/deep-student/tmp/dialog-picks/uuid-1', { recursive: true });
+  });
+
+  it('cleans up /deep-student/tmp/dialog-picks even when import_apkg_to_library throws and uses distinct UUID prefixes for concurrent staging', async () => {
+    usesAndroidSafMock.mockReturnValue(true);
+    removeMock.mockResolvedValue(undefined);
+    pickMock.mockResolvedValue('/deep-student/tmp/dialog-picks/uuid-fail/broken.apkg');
+    invokeMock.mockRejectedValueOnce(new Error('corrupt zip'));
+
+    const failed = await useFlashcardsLibraryStore.getState().importApkg();
+    expect(failed.status).toBe('failed');
+    expect(removeMock).toHaveBeenCalledWith('/deep-student/tmp/dialog-picks/uuid-fail', { recursive: true });
+
+    writeFileMock.mockResolvedValue(undefined);
+    invokeMock.mockResolvedValue({ importedCards: 1 });
+    const fileA = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], 'same.apkg');
+    const fileB = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], 'same.apkg');
+    await Promise.all([
+      useFlashcardsLibraryStore.getState().importApkg({ file: fileA }),
+      useFlashcardsLibraryStore.getState().importApkg({ file: fileB }),
+    ]);
+    const writtenPaths = writeFileMock.mock.calls.map(([p]) => p as string);
+    expect(writtenPaths).toHaveLength(2);
+    expect(writtenPaths[0]).not.toBe(writtenPaths[1]);
   });
 });

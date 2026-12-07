@@ -352,7 +352,18 @@ describe('MemoryToolExecutor curation tools', () => {
     });
     expect(tempRule.result.success).toBe(true);
     const createdRule = tempRule.output.rule as { id: string; expiresAt?: string | null };
-    expect(createdRule.expiresAt).toBe('2026-06-15T23:59:59.999Z');
+    const expectedExamEnd = new Date(2026, 5, 15, 23, 59, 59, 999);
+    expect(createdRule.expiresAt).toBe(expectedExamEnd.toISOString());
+    const parsedExamEnd = new Date(createdRule.expiresAt!);
+    expect([
+      parsedExamEnd.getFullYear(),
+      parsedExamEnd.getMonth(),
+      parsedExamEnd.getDate(),
+      parsedExamEnd.getHours(),
+      parsedExamEnd.getMinutes(),
+      parsedExamEnd.getSeconds(),
+      parsedExamEnd.getMilliseconds(),
+    ]).toEqual([2026, 5, 15, 23, 59, 59, 999]);
 
     // Promoting to permanent with "不再仅限考前" must NOT re-trigger PRE_EXAM_TEMP_RE
     const promoted = await call(executor, 'memory_rule_upsert', {
@@ -363,22 +374,42 @@ describe('MemoryToolExecutor curation tools', () => {
     expect(promoted.result.success).toBe(true);
     expect((promoted.output.rule as { expiresAt?: string | null }).expiresAt).toBeNull();
 
-    // Explicit cutoff date with negated temporary phrase keeps its date cutoff
+    // Explicit cutoff date with negated temporary phrase keeps its local calendar day-end cutoff
     const explicitCutoff = await call(executor, 'memory_rule_upsert', {
       instruction: '到 2026-06-01 之前，不再临时跳过步骤，一直展示推导',
       scope: 'space:math',
     });
     expect(explicitCutoff.result.success).toBe(true);
-    expect((explicitCutoff.output.rule as { expiresAt?: string | null }).expiresAt).toBe('2026-06-01T23:59:59.999Z');
+    expect((explicitCutoff.output.rule as { expiresAt?: string | null }).expiresAt).toBe(
+      new Date(2026, 5, 1, 23, 59, 59, 999).toISOString(),
+    );
 
-    // Cancelling an explicit deadline clears expiry cleanly
+    // Broadened date-cancellation negation phrasings clear expiry cleanly or pivot to a new date
     const explicitId = (explicitCutoff.output.rule as { id: string }).id;
     const cleared = await call(executor, 'memory_rule_upsert', {
       id: explicitId,
-      instruction: '取消 2026-06-01 截止日期，改为永久规则',
+      instruction: '取消之前设置的 2026-06-01 的截止日期',
       scope: 'space:math',
     });
     expect(cleared.result.success).toBe(true);
     expect((cleared.output.rule as { expiresAt?: string | null }).expiresAt).toBeNull();
+
+    const reDated = await call(executor, 'memory_rule_upsert', {
+      id: explicitId,
+      instruction: '删除原有的 2026-06-01 到期限制，改为有效期至 2026-09-15',
+      scope: 'space:math',
+    });
+    expect(reDated.result.success).toBe(true);
+    expect((reDated.output.rule as { expiresAt?: string | null }).expiresAt).toBe(
+      new Date(2026, 8, 15, 23, 59, 59, 999).toISOString(),
+    );
+
+    const clearedEn = await call(executor, 'memory_rule_upsert', {
+      id: explicitId,
+      instruction: 'Remove the previously configured 2026-09-15 deadline and do not expire on September 15, 2026',
+      scope: 'space:math',
+    });
+    expect(clearedEn.result.success).toBe(true);
+    expect((clearedEn.output.rule as { expiresAt?: string | null }).expiresAt).toBeNull();
   });
 });

@@ -231,4 +231,28 @@ describe('QuestionBankEditor 浏览模式（#466 / #467）', () => {
     expect(screen.getByText('批改反馈草稿（非正式成绩）')).toBeInTheDocument();
     expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === 'qbank_update_question')).toBe(false);
   });
+
+  it('does not prefetch answer-role images when revealing options in hideAnswerMode before submitting', async () => {
+    const choiceWithAnswerImage: Question = {
+      ...choice,
+      id: 'q_hide_spoiler',
+      images: [
+        { id: 'att_stem_1', name: 'crop_stem.png', mime: 'image/png', hash: 'h1', role: 'question' },
+        { id: 'att_ans_1', name: 'crop_ans.png', mime: 'image/png', hash: 'h2', role: 'Answer' as never },
+      ],
+    };
+
+    renderBrowse([choiceWithAnswerImage], {
+      browseMode: false,
+      hideAnswerMode: true,
+    });
+
+    // Reveal masked options in memory mode without submitting
+    const revealBtn = screen.getByRole('button', { name: /点击显示/ });
+    fireEvent.click(revealBtn);
+
+    await waitFor(() => expect(screen.getByText('2')).toBeInTheDocument());
+    const touchedIds = JSON.stringify(mocks.invoke.mock.calls);
+    expect(touchedIds).not.toContain('att_ans_1');
+  });
 });

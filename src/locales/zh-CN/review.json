@@ -92,7 +92,8 @@
     "question": "题目",
     "answer": "答案",
     "explanation": "解析",
-    "correctOption": "正确选项"
+    "correctOption": "正确选项",
+    "imageMissing": "图片加载失败"
   },
 
   "action": {
@@ -391,6 +392,7 @@
       "scratchpadLabel": "作答草稿（可选）",
       "scratchpadPlaceholder": "先写下关键推导或答案，再核对解析…",
       "canonicalAnswer": "参考答案",
+      "imageLoadFailed": "题图加载失败",
       "explanation": "解析",
       "noteExcerpt": "关联笔记摘录",
       "personalNote": "理解批注",

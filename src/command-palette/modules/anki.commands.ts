@@ -30,6 +30,32 @@ interface ApkgImportResult {
 const kw = (key: string): string[] =>
   i18next.t(`command_palette:keywords.${key}`, { returnObjects: true, defaultValue: [] }) as string[];
 
+const MOBILE_DIALOG_PICKS_PREFIX = '/deep-student/tmp/dialog-picks/';
+
+async function cleanupPickedDialogFile(rawPath: string | null): Promise<void> {
+  if (!rawPath) return;
+  const normalized = rawPath.replace(/\\/g, '/').trim();
+  if (!normalized.startsWith(MOBILE_DIALOG_PICKS_PREFIX) || normalized.split('/').includes('..')) {
+    return;
+  }
+  const parts = normalized.slice(MOBILE_DIALOG_PICKS_PREFIX.length).split('/').filter(Boolean);
+  if (parts.length === 0) return;
+  try {
+    const { remove } = await import('@tauri-apps/plugin-fs');
+    if (parts.length >= 2) {
+      try {
+        await remove(`${MOBILE_DIALOG_PICKS_PREFIX}${parts[0]}`, { recursive: true });
+        return;
+      } catch {
+        // Fall back to direct file removal
+      }
+    }
+    await remove(`${MOBILE_DIALOG_PICKS_PREFIX}${parts.join('/')}`);
+  } catch {
+    // Best-effort cleanup of mobile OPFS dialog pick
+  }
+}
+
 export const ankiCommands: Command[] = [
   {
     id: 'anki.import-apkg',
@@ -40,6 +66,7 @@ export const ankiCommands: Command[] = [
     get keywords() { return kw('anki.import-apkg'); },
     priority: 90,
     execute: async (deps) => {
+      let pickedPath: string | null = null;
       try {
         const selected = await dialogOpen({
           multiple: false,
@@ -53,6 +80,7 @@ export const ankiCommands: Command[] = [
         });
         // 用户取消选择时静默返回
         if (!selected || Array.isArray(selected)) return;
+        pickedPath = selected;
 
         const result = await invoke<ApkgImportResult>('import_apkg_to_library', { path: selected });
         try {
@@ -87,6 +115,8 @@ export const ankiCommands: Command[] = [
             defaultValue: 'Failed to import Anki deck: {{error}}',
           }),
         );
+      } finally {
+        await cleanupPickedDialogFile(pickedPath);
       }
     },
   },

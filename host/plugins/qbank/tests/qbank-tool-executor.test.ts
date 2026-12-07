@@ -506,4 +506,30 @@ describe('qbank_ai_grade', () => {
     const failure = errorOf((await call(executor, 'qbank_ai_grade', { question_id: 'q1', mode: 'analyze' })).result);
     expect(failure.detail).toBe('LLM manager not available');
   });
+
+  it('qbank_get_next_question strips answer and source role images case-insensitively', async () => {
+    const { executor, db } = await fixture();
+    const created = await call(executor, 'qbank_create_question', {
+      session_id: 'exam_1',
+      card_id: 'c_img_roles',
+      content: '读图计算电流',
+      question_type: 'short_answer',
+      answer: '2A',
+    });
+    const qid = created.output.question.id as string;
+    const rawImages = [
+      { id: 'img_q', name: 'stem.png', mime: 'image/png', hash: 'hq', role: 'question' },
+      { id: 'img_ans_lc', name: 'ans1.png', mime: 'image/png', hash: 'ha1', role: 'answer' },
+      { id: 'img_ans_uc', name: 'ans2.png', mime: 'image/png', hash: 'ha2', role: 'Answer' },
+      { id: 'img_src_uc', name: 'src.png', mime: 'image/png', hash: 'hs', role: 'Source' },
+    ];
+    db.run('UPDATE questions SET images_json = ?1 WHERE id = ?2', [JSON.stringify(rawImages), qid]);
+
+    const next = await call(executor, 'qbank_get_next_question', { session_id: 'exam_1' });
+    expect(next.output).toMatchObject({
+      card_id: 'c_img_roles',
+      source: 'questions_table',
+      images: [{ id: 'img_q', name: 'stem.png', mime: 'image/png', hash: 'hq', role: 'question' }],
+    });
+  });
 });

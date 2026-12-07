@@ -48,7 +48,7 @@ interface ActiveOpenCodeTurn {
   readonly threadId: string;
   readonly cwd: string;
   readonly queue: AsyncEventQueue<NormalizedRuntimeEvent>;
-  readonly quiescence: QuiescenceTracker;
+  quiescence: QuiescenceTracker;
   readonly mode: 'cli' | 'server';
   readonly partLengths: Map<string, number>;
   tree: ManagedProcessTree | null;
@@ -56,6 +56,25 @@ interface ActiveOpenCodeTurn {
   serverBaseUrl: string | undefined;
   externalSessionId: string | undefined;
   interrupted: boolean;
+}
+
+const STANDALONE_FLAG_ERROR_RE =
+  /(?:unknown|unrecognized|invalid|unexpected)\s+(?:option|flag|argument)[^\n]*--standalone|unknown\s+flag:\s*--standalone/i;
+
+function formatOpenCodeServerModel(
+  rawModel: string | undefined,
+): { providerID: string; modelID: string } | undefined {
+  const trimmed = rawModel?.trim();
+  if (!trimmed) return undefined;
+  const slashIdx = trimmed.indexOf('/');
+  if (slashIdx > 0 && slashIdx < trimmed.length - 1) {
+    const providerID = trimmed.slice(0, slashIdx).trim();
+    const modelID = trimmed.slice(slashIdx + 1).trim();
+    if (providerID && modelID) {
+      return { providerID, modelID };
+    }
+  }
+  return { providerID: '', modelID: trimmed };
 }
 
 function buildOpenCodeInlineConfig(
@@ -321,8 +340,33 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
         mcp: input.mcp,
       });
 
+      const resetTurnStateForCliRetry = () => {
+        turn.partLengths.clear();
+        turn.tree = null;
+        turn.externalSessionId = input.resumeSessionId;
+        turn.quiescence.dispose();
+        const freshQuiescence = new QuiescenceTracker({
+          threadId: input.threadId,
+          safetyIdleTimeoutMs: this.safetyIdleTimeoutMs,
+          now: this.now,
+          onEvent: (event) => {
+            turn.queue.push(event);
+          },
+        });
+        freshQuiescence.markTurnStarted();
+        if (input.resumeSessionId) {
+          freshQuiescence.setExternalSessionId(input.resumeSessionId);
+        }
+        turn.quiescence = freshQuiescence;
+      };
+
       const runAttempt = async (useStandalone: boolean) => {
         let attemptStderr = '';
+        const appendDiagnostic = (msg: string) => {
+          if (attemptStderr.length < 4_096 && msg.trim().length > 0) {
+            attemptStderr += (attemptStderr ? '\n' : '') + msg.trim();
+          }
+        };
         const tree = this.supervisor.spawn({
           command: this.command,
           args: this.buildCliArgs(input, useStandalone),
@@ -334,12 +378,10 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
         tree.endStdin();
 
         const stdoutReader = attachLineReader(tree.stdout, (line) => {
-          this.handleCliJsonLine(turn, line);
+          this.handleCliJsonLine(turn, line, useStandalone ? appendDiagnostic : undefined);
         });
         attachLineReader(tree.stderr, (line) => {
-          if (attemptStderr.length < 4_096 && line.trim().length > 0) {
-            attemptStderr += (attemptStderr ? '\n' : '') + line.trim();
-          }
+          appendDiagnostic(line);
         });
 
         const outcome = await tree.exited;
@@ -355,10 +397,9 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
         outcome.exitCode !== 0 &&
         outcome.exitCode !== null &&
         turn.quiescence.phase !== 'quiescent' &&
-        /(?:unknown|unrecognized|invalid|unexpected)\s+(?:option|flag|argument)[^\n]*--standalone|unknown\s+flag:\s*--standalone/i.test(
-          stderrBuf,
-        )
+        STANDALONE_FLAG_ERROR_RE.test(stderrBuf)
       ) {
+        resetTurnStateForCliRetry();
         ({ outcome, stderrBuf } = await runAttempt(false));
       }
 
@@ -456,6 +497,7 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
       // Start SSE event listener before dispatching prompt so zero deltas are missed.
       const ssePromise = this.consumeServerSse(turn, baseUrl, sessionId);
 
+      const serverModel = formatOpenCodeServerModel(input.model);
       const promptRes = await this.fetchImpl(
         `${baseUrl}/session/${encodeURIComponent(sessionId)}/prompt_async`,
         {
@@ -463,7 +505,7 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
           headers: this.buildServerHeaders(turn, { 'content-type': 'application/json' }),
           body: JSON.stringify({
             parts: [{ type: 'text', text: input.prompt }],
-            ...(input.model ? { model: input.model } : {}),
+            ...(serverModel ? { model: serverModel } : {}),
             ...(input.readOnly ? { agent: 'plan' } : {}),
           }),
           signal: turn.sseAbort?.signal,
@@ -663,7 +705,11 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
     });
   }
 
-  private handleCliJsonLine(turn: ActiveOpenCodeTurn, rawLine: string): void {
+  private handleCliJsonLine(
+    turn: ActiveOpenCodeTurn,
+    rawLine: string,
+    onRetryableStandaloneError?: (message: string) => void,
+  ): void {
     const frame = tryParseJsonObject(rawLine);
     if (!frame) return;
 
@@ -772,11 +818,12 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
 
     if (frameType === 'error') {
       const errRec = asRecord(frame.error);
-      turn.quiescence.markFailed(
-        asString(errRec?.message) ?? asString(frame.message) ?? 'OpenCode error',
-        'OPENCODE_ERROR',
-        true,
-      );
+      const errMessage = asString(errRec?.message) ?? asString(frame.message) ?? 'OpenCode error';
+      if (onRetryableStandaloneError && STANDALONE_FLAG_ERROR_RE.test(errMessage)) {
+        onRetryableStandaloneError(errMessage);
+        return;
+      }
+      turn.quiescence.markFailed(errMessage, 'OPENCODE_ERROR', true);
       turn.queue.close();
     }
   }

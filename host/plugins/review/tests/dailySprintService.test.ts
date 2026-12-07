@@ -1031,4 +1031,47 @@ describe('DailySprintService & dstu.review remote integration', () => {
       baseTargetRetention: 0.90,
     });
   });
+
+  it('preserves normalized answer/source roles on sprint mistake images and materials so front face never leaks answer figures', async () => {
+    const { sprint: sprintSvc, questions } = await mistakeSprintHarness(1);
+    const mistakeWithAnswerImg = questions.get('question_0')!;
+    mistakeWithAnswerImg.images = [
+      { id: 'img_stem', name: 'stem.png', mime: 'image/png', hash: 'h_stem', role: 'Question' as never },
+      { id: 'img_ans_lower', name: 'crop_ans1.png', mime: 'image/png', hash: 'h_ans1', role: 'answer' as never },
+      { id: 'img_ans_mixed', name: 'crop_ans2.png', mime: 'image/png', hash: 'h_ans2', role: ' Answer ' as never },
+      { id: 'img_src_mixed', name: 'crop_src.png', mime: 'image/png', hash: 'h_src', role: 'Source' as never },
+    ];
+    (mistakeWithAnswerImg as unknown as { materials: unknown[] }).materials = [
+      {
+        id: 'mat_bode_1',
+        content: 'Shared Bode circuit diagram',
+        version: 1,
+        images: [
+          { id: 'mat_img_q', name: 'circuit.png', mime: 'image/png', hash: 'hm1', role: 'material' },
+          { id: 'mat_img_ans', name: 'solution_curve.png', mime: 'image/png', hash: 'hm2', role: 'Answer' },
+        ],
+      },
+    ];
+
+    const sprint = await sprintSvc.buildDailySprintPlan({ spaceId: null });
+    const mistakeItem = sprint.items.find((it) => it.kind === 'mistake_question') as
+      | (DailySprintPlan['items'][number] & {
+          images?: unknown[];
+          materials?: Array<{ images?: unknown[] }>;
+        })
+      | undefined;
+    expect(mistakeItem).toBeDefined();
+    if (!mistakeItem || mistakeItem.kind !== 'mistake_question') return;
+
+    expect(mistakeItem.images).toEqual([
+      { id: 'img_stem', name: 'stem.png', mime: 'image/png', hash: 'h_stem', role: 'question' },
+      { id: 'img_ans_lower', name: 'crop_ans1.png', mime: 'image/png', hash: 'h_ans1', role: 'answer' },
+      { id: 'img_ans_mixed', name: 'crop_ans2.png', mime: 'image/png', hash: 'h_ans2', role: 'answer' },
+      { id: 'img_src_mixed', name: 'crop_src.png', mime: 'image/png', hash: 'h_src', role: 'source' },
+    ]);
+    expect(mistakeItem.materials?.[0]?.images).toEqual([
+      { id: 'mat_img_q', name: 'circuit.png', mime: 'image/png', hash: 'hm1', role: 'material' },
+      { id: 'mat_img_ans', name: 'solution_curve.png', mime: 'image/png', hash: 'hm2', role: 'answer' },
+    ]);
+  });
 });

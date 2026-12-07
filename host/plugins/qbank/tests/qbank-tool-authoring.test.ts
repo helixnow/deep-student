@@ -333,6 +333,78 @@ describe('qbank_generate_paper', () => {
       messageKey: 'chat.tools.qbank.paper_markdown_created' });
     expect(output.export_path).toMatch(/exports[\\/]qbank[\\/]练习试卷-[0-9a-f-]+\.docx$/);
   });
+
+  it('strips answer/source images and structured_data answer keys when include_answers=false', async () => {
+    const { executor, db } = await fixture();
+    const batch = await call(executor, 'qbank_batch_import', {
+      session_id: 'exam_1',
+      questions: [
+        {
+          content: '填空：水的化学式是 ____',
+          question_type: 'fill_blank',
+          answer: 'H2O',
+          structured_data: { blanks: [{ answers: ['H2O'], case_sensitive: true, trim: true }] },
+        },
+        {
+          content: '配对题',
+          question_type: 'matching',
+          structured_data: {
+            left: [{ key: 'L1', content: '牛顿' }],
+            right: [{ key: 'R1', content: '力学' }],
+            pairs: [{ left: 'L1', right: 'R1' }],
+          },
+        },
+        {
+          content: '排序题',
+          question_type: 'ordering',
+          structured_data: {
+            items: [{ key: 'A', content: '第一步' }, { key: 'B', content: '第二步' }],
+            correct_order: ['B', 'A'],
+          },
+        },
+        {
+          content: '数值题',
+          question_type: 'numeric',
+          structured_data: { answer_value: 9.8, tolerance: 0.1, unit: 'm/s^2', tolerance_mode: 'absolute' },
+        },
+      ],
+    });
+    const ids = batch.output.question_ids as string[];
+    db.run('UPDATE questions SET images_json = ?1 WHERE id = ?2', [
+      JSON.stringify([
+        { id: 'img_stem', name: 'stem.png', mime: 'image/png', hash: 'h1', role: 'question' },
+        { id: 'img_ans', name: 'ans.png', mime: 'image/png', hash: 'h2', role: 'Answer' },
+        { id: 'img_src', name: 'src.png', mime: 'image/png', hash: 'h3', role: 'Source' },
+      ]),
+      ids[0]!,
+    ]);
+
+    const { output } = await call(executor, 'qbank_generate_paper', {
+      session_id: 'exam_1',
+      config: { title: '无答案卷', question_count: 10, include_answers: false, shuffle: false },
+    });
+
+    const previews = output.questions as Array<Record<string, any>>;
+    expect(previews).toHaveLength(4);
+    expect(previews.every(q => q.answer === null)).toBe(true);
+    const byId = new Map(previews.map(q => [q.id as string, q]));
+    expect(byId.get(ids[0]!)?.images).toEqual([
+      { id: 'img_stem', name: 'stem.png', mime: 'image/png', hash: 'h1', role: 'question' },
+    ]);
+    expect(byId.get(ids[0]!)?.structured_data).toEqual({
+      blanks: [{ case_sensitive: true, trim: true }],
+    });
+    expect(byId.get(ids[1]!)?.structured_data).toEqual({
+      left: [{ key: 'L1', content: '牛顿' }],
+      right: [{ key: 'R1', content: '力学' }],
+    });
+    expect(byId.get(ids[2]!)?.structured_data).toEqual({
+      items: [{ key: 'A', content: '第一步' }, { key: 'B', content: '第二步' }],
+    });
+    expect(byId.get(ids[3]!)?.structured_data).toEqual({
+      unit: 'm/s^2',
+    });
+  });
 });
 
 describe('qbank_export', () => {

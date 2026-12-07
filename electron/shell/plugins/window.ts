@@ -62,13 +62,83 @@ function logicalSize(input: InvokeInput, value: unknown, win: BrowserWindow): { 
   throw invalidArgs(input.command, 'value', 'unknown variant, expected `Physical` or `Logical`');
 }
 
-function logicalPosition(input: InvokeInput, value: unknown, win: BrowserWindow): { x: number; y: number } {
+function displayPhysicalOrigin(display: Display, platform: string): { x: number; y: number } {
+  if (platform === 'win32' && typeof screen.dipToScreenPoint === 'function') {
+    return screen.dipToScreenPoint({ x: display.bounds.x, y: display.bounds.y });
+  }
+  return {
+    x: display.bounds.x * display.scaleFactor,
+    y: display.bounds.y * display.scaleFactor,
+  };
+}
+
+function physicalToDipPosition(
+  phys: { x: number; y: number },
+  win: BrowserWindow,
+  platform: string,
+): { x: number; y: number } {
+  const screenWithDip = screen as typeof screen & {
+    screenToDipPoint?: (pt: { x: number; y: number }) => { x: number; y: number };
+    getAllDisplays?: () => Display[];
+  };
+  if (platform === 'win32' && typeof screenWithDip.screenToDipPoint === 'function') {
+    return screenWithDip.screenToDipPoint({ x: phys.x, y: phys.y });
+  }
+  const displays = typeof screenWithDip.getAllDisplays === 'function' ? screenWithDip.getAllDisplays() : [];
+  if (displays.length > 0) {
+    let matched: { display: Display; origin: { x: number; y: number } } | null = null;
+    let bestDistSq = Number.POSITIVE_INFINITY;
+    for (const d of displays) {
+      if (!d?.bounds || !(d.scaleFactor > 0)) continue;
+      const origin = displayPhysicalOrigin(d, platform);
+      const physW = d.bounds.width * d.scaleFactor;
+      const physH = d.bounds.height * d.scaleFactor;
+      if (
+        phys.x >= origin.x
+        && phys.x < origin.x + physW
+        && phys.y >= origin.y
+        && phys.y < origin.y + physH
+      ) {
+        matched = { display: d, origin };
+        break;
+      }
+      const clampedX = Math.max(origin.x, Math.min(phys.x, origin.x + physW));
+      const clampedY = Math.max(origin.y, Math.min(phys.y, origin.y + physH));
+      const dx = phys.x - clampedX;
+      const dy = phys.y - clampedY;
+      const distSq = dx * dx + dy * dy;
+      if (distSq < bestDistSq) {
+        bestDistSq = distSq;
+        matched = { display: d, origin };
+      }
+    }
+    if (matched) {
+      return {
+        x: matched.display.bounds.x + (phys.x - matched.origin.x) / matched.display.scaleFactor,
+        y: matched.display.bounds.y + (phys.y - matched.origin.y) / matched.display.scaleFactor,
+      };
+    }
+  }
+  const s = scaleOf(win);
+  return { x: phys.x / s, y: phys.y / s };
+}
+
+function parsePositionInput(
+  input: InvokeInput,
+  value: unknown,
+  win: BrowserWindow,
+  platform: string,
+): { dip: { x: number; y: number }; physical: { x: number; y: number } | null } {
   if (value !== null && typeof value === 'object') {
-    const v = value as { Logical?: { x: number; y: number }; Physical?: { x: number; y: number } };
-    if (v.Logical) return { x: v.Logical.x, y: v.Logical.y };
+    const v = value as { Logical?: { x: number; y: number }; Physical?: { width?: number; height?: number; x: number; y: number } };
+    if (v.Logical) {
+      return { dip: { x: v.Logical.x, y: v.Logical.y }, physical: null };
+    }
     if (v.Physical) {
-      const s = scaleOf(win);
-      return { x: v.Physical.x / s, y: v.Physical.y / s };
+      return {
+        dip: physicalToDipPosition(v.Physical, win, platform),
+        physical: { x: v.Physical.x, y: v.Physical.y },
+      };
     }
   }
   throw invalidArgs(input.command, 'value', 'unknown variant, expected `Physical` or `Logical`');
@@ -140,18 +210,51 @@ function readNativeHwnd(win: BrowserWindow): bigint | null {
   return hwnd === 0n ? null : hwnd;
 }
 
-function tryMoveWin32NoResize(win: BrowserWindow, x: number, y: number): boolean {
+function tryMoveWin32PhysicalNoResize(win: BrowserWindow, physX: number, physY: number): boolean {
   const setWindowPos = getWin32SetWindowPos();
   if (!setWindowPos) return false;
   const hwnd = readNativeHwnd(win);
   if (hwnd === null) return false;
-  if (typeof screen.dipToScreenPoint !== 'function') return false;
-  const phys = screen.dipToScreenPoint({ x, y });
   try {
-    return setWindowPos(hwnd, 0n, Math.round(phys.x), Math.round(phys.y), 0, 0, SWP_MOVE_ONLY) !== 0;
+    return setWindowPos(hwnd, 0n, Math.round(physX), Math.round(physY), 0, 0, SWP_MOVE_ONLY) !== 0;
   } catch {
     return false;
   }
+}
+
+function resolveWin32WindowStartPhysical(
+  win: BrowserWindow,
+  initialBounds: { x: number; y: number; width: number; height: number } | null,
+  fallbackDipX: number,
+  fallbackDipY: number,
+): { x: number; y: number } {
+  const screenExt = screen as typeof screen & {
+    dipToScreenRect?: (
+      window: BrowserWindow | null,
+      rect: { x: number; y: number; width: number; height: number },
+    ) => { x: number; y: number; width: number; height: number };
+  };
+  if (initialBounds && typeof screenExt.dipToScreenRect === 'function') {
+    const physRect = screenExt.dipToScreenRect(win, initialBounds);
+    return { x: physRect.x, y: physRect.y };
+  }
+  if (initialBounds && typeof screen.getDisplayMatching === 'function') {
+    const disp = screen.getDisplayMatching(initialBounds) as Partial<Display> | undefined;
+    if (disp?.bounds && typeof disp.scaleFactor === 'number' && disp.scaleFactor > 0) {
+      const dispPhysOrigin = screen.dipToScreenPoint({ x: disp.bounds.x, y: disp.bounds.y });
+      return {
+        x: Math.round(dispPhysOrigin.x + (initialBounds.x - disp.bounds.x) * disp.scaleFactor),
+        y: Math.round(dispPhysOrigin.y + (initialBounds.y - disp.bounds.y) * disp.scaleFactor),
+      };
+    }
+  }
+  return screen.dipToScreenPoint({ x: fallbackDipX, y: fallbackDipY });
+}
+
+function tryMoveWin32NoResize(win: BrowserWindow, x: number, y: number): boolean {
+  if (typeof screen.dipToScreenPoint !== 'function') return false;
+  const phys = screen.dipToScreenPoint({ x, y });
+  return tryMoveWin32PhysicalNoResize(win, phys.x, phys.y);
 }
 
 interface LockedSize {
@@ -165,9 +268,15 @@ function moveWindowPreservingSize(
   y: number,
   lockedSize: LockedSize | null,
   platform: string,
+  explicitPhysical: { x: number; y: number } | null = null,
 ): void {
-  if (platform === 'win32' && tryMoveWin32NoResize(win, x, y)) {
-    return;
+  if (platform === 'win32') {
+    if (explicitPhysical && tryMoveWin32PhysicalNoResize(win, explicitPhysical.x, explicitPhysical.y)) {
+      return;
+    }
+    if (!explicitPhysical && tryMoveWin32NoResize(win, x, y)) {
+      return;
+    }
   }
   if (lockedSize && typeof win.setBounds === 'function') {
     win.setBounds({ x, y, width: lockedSize.width, height: lockedSize.height });
@@ -200,8 +309,21 @@ function startDragging(sw: ShellWindow, ctx: CommandContext): void {
     ? { width: Math.round(initialBounds.width), height: Math.round(initialBounds.height) }
     : null;
   const platform = ctx.runtime.platform ?? process.platform;
+  const useWin32PhysicalDrag =
+    platform === 'win32'
+    && getWin32SetWindowPos() !== null
+    && readNativeHwnd(win) !== null
+    && typeof screen.dipToScreenPoint === 'function';
+  const originPhys = useWin32PhysicalDrag ? screen.dipToScreenPoint(origin) : null;
+  const startPhys = useWin32PhysicalDrag
+    ? resolveWin32WindowStartPhysical(win, initialBounds, startX, startY)
+    : null;
+  let lastCursorX = origin.x;
+  let lastCursorY = origin.y;
   let lastX = Math.round(startX);
   let lastY = Math.round(startY);
+  let lastPhysX = startPhys ? Math.round(startPhys.x) : 0;
+  let lastPhysY = startPhys ? Math.round(startPhys.y) : 0;
   ctx.runtime.sendToWebview(sw.label, { type: 'window-drag-start' });
   const timer = setInterval(() => {
     if (win.isDestroyed()) {
@@ -209,6 +331,24 @@ function startDragging(sw: ShellWindow, ctx: CommandContext): void {
       return;
     }
     const p = screen.getCursorScreenPoint();
+    if (p.x === lastCursorX && p.y === lastCursorY) return;
+    lastCursorX = p.x;
+    lastCursorY = p.y;
+    if (useWin32PhysicalDrag && originPhys && startPhys) {
+      // 在连续物理像素平面累加位移，彻底消除异构 DPI 双屏跨界时对窗口左上角调用 dipToScreenPoint 的阶跃跳变
+      const cursorPhys = screen.dipToScreenPoint(p);
+      const nextPhysX = Math.round(startPhys.x + cursorPhys.x - originPhys.x);
+      const nextPhysY = Math.round(startPhys.y + cursorPhys.y - originPhys.y);
+      if (nextPhysX === lastPhysX && nextPhysY === lastPhysY) return;
+      lastPhysX = nextPhysX;
+      lastPhysY = nextPhysY;
+      if (tryMoveWin32PhysicalNoResize(win, nextPhysX, nextPhysY)) {
+        return;
+      }
+      const fallbackDip = physicalToDipPosition({ x: nextPhysX, y: nextPhysY }, win, platform);
+      moveWindowPreservingSize(win, Math.round(fallbackDip.x), Math.round(fallbackDip.y), lockedSize, platform);
+      return;
+    }
     const nextX = Math.round(startX + p.x - origin.x);
     const nextY = Math.round(startY + p.y - origin.y);
     if (nextX === lastX && nextY === lastY) return;
@@ -319,10 +459,12 @@ export function windowPlugin(): BuiltinPlugin {
       target(input, ctx);
       const x = reqNumber(input, 'x');
       const y = reqNumber(input, 'y');
+      const platform = ctx.runtime.platform ?? process.platform;
       const display = screen.getAllDisplays().find((d) => {
-        const s = d.scaleFactor;
-        const b = d.bounds;
-        return x >= b.x * s && x < (b.x + b.width) * s && y >= b.y * s && y < (b.y + b.height) * s;
+        const origin = displayPhysicalOrigin(d, platform);
+        const physW = d.bounds.width * d.scaleFactor;
+        const physH = d.bounds.height * d.scaleFactor;
+        return x >= origin.x && x < origin.x + physW && y >= origin.y && y < origin.y + physH;
       });
       return display ? monitor(display) : null;
     },
@@ -399,10 +541,18 @@ export function windowPlugin(): BuiltinPlugin {
       w.setMaximumSize(dim('maxWidth'), dim('maxHeight'));
     }),
     set_position: setter((w, input, _sw, ctx) => {
-      const p = logicalPosition(input, value(input), w);
+      const platform = ctx.runtime.platform ?? process.platform;
+      const parsed = parsePositionInput(input, value(input), w, platform);
       const bounds = typeof w.getBounds === 'function' ? w.getBounds() : null;
       const lockedSize = bounds ? { width: Math.round(bounds.width), height: Math.round(bounds.height) } : null;
-      moveWindowPreservingSize(w, Math.round(p.x), Math.round(p.y), lockedSize, ctx.runtime.platform ?? process.platform);
+      moveWindowPreservingSize(
+        w,
+        Math.round(parsed.dip.x),
+        Math.round(parsed.dip.y),
+        lockedSize,
+        platform,
+        parsed.physical,
+      );
     }),
     set_fullscreen: setter((w, input) => w.setFullScreen(reqBool(input, 'value'))),
     set_simple_fullscreen: setter((w, input, _sw, ctx) => {

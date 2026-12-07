@@ -83,7 +83,9 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
       pinned: true,
     });
     expect((explicitCutoff.output as Record<string, any>).success).toBe(true);
-    expect((explicitCutoff.output as Record<string, any>).rule.expiresAt).toBe('2026-12-06T23:59:59.999Z');
+    expect((explicitCutoff.output as Record<string, any>).rule.expiresAt).toBe(
+      new Date(2026, 11, 6, 23, 59, 59, 999).toISOString(),
+    );
 
     // Space-scoped pre-exam rule without explicit date falls back to vfs_study_space_profiles.exam_date.
     current!.db.run(
@@ -96,7 +98,9 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
       pinned: true,
     });
     expect((spaceScoped.output as Record<string, any>).success).toBe(true);
-    expect((spaceScoped.output as Record<string, any>).rule.expiresAt).toBe('2026-12-07T23:59:59.999Z');
+    expect((spaceScoped.output as Record<string, any>).rule.expiresAt).toBe(
+      new Date(2026, 11, 7, 23, 59, 59, 999).toISOString(),
+    );
 
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-10T00:00:00Z'));
     try {
@@ -770,7 +774,7 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
       scope: 'global',
     });
     const tempRule = (tempEn.output as Record<string, any>).rule;
-    expect(tempRule.expiresAt).toBe('2026-12-06T23:59:59.999Z');
+    expect(tempRule.expiresAt).toBe(new Date(2026, 11, 6, 23, 59, 59, 999).toISOString());
 
     const promotedCue = await callTool(executor, 'builtin-memory_rule_upsert', {
       id: tempRule.id,
@@ -803,6 +807,8 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
       instruction: '考前冲刺期只练高频错题',
       scope: '空间:space_iso',
     });
-    expect((localizedSpace.output as Record<string, any>).rule.expiresAt).toBe('2026-12-20T23:59:59.999Z');
+    expect((localizedSpace.output as Record<string, any>).rule.expiresAt).toBe(
+      new Date(2026, 11, 20, 23, 59, 59, 999).toISOString(),
+    );
   });
 });
