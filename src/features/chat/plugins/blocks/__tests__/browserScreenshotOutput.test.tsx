@@ -33,7 +33,8 @@ describe('ToolOutputView browser_screenshot summary', () => {
     expect(summary.textContent).toContain('1440 × 900');
     expect(summary.textContent).toContain('blocks.mcpTool.browserScreenshot.annotated');
     expect(summary.textContent).toContain('docs.example.com');
-    expect(summary.textContent).toContain('runtime://artifacts/browser-screenshots/shot-1.png');
+    expect(summary.textContent).toContain('shot-1.png');
+    expect(summary.textContent).not.toContain('runtime://');
   });
 
   it('omits annotated badge when annotated is false and falls back to artifact_path when locator is absent', () => {
@@ -56,7 +57,8 @@ describe('ToolOutputView browser_screenshot summary', () => {
     expect(summary.textContent).toContain('800 × 600');
     expect(summary.textContent).not.toContain('blocks.mcpTool.browserScreenshot.annotated');
     expect(summary.textContent).toContain('example.org');
-    expect(summary.textContent).toContain('browser-screenshots/shot-2.png');
+    expect(summary.textContent).toContain('shot-2.png');
+    expect(summary.textContent).not.toContain('browser-screenshots/');
   });
 
   it('renders unavailable screenshot capability status cleanly', () => {

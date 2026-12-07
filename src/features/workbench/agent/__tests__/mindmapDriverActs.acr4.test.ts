@@ -230,7 +230,7 @@ describe('暂存式建议回执的诚实指令式文案', () => {
     expect(receipt.suggestionPending).toBe(true);
     expect(receipt.message).toBe(SUGGESTION_MESSAGE);
     // P2 暂存语义要素：已暂存待确认、接受自动应用、禁止重复提交（双重应用防护）
-    expect(receipt.message).toContain('已暂存为建议');
+    expect(receipt.message).toContain('已转为待确认建议');
     expect(receipt.message).toContain('确认条');
     expect(receipt.message).toContain('请勿重复提交');
     // 文档未被改动

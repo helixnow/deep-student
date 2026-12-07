@@ -40,8 +40,12 @@ describe('windowed markdown source contracts', () => {
       read('src/components/crepe/CrepeEditor.tsx'),
       read('src/components/crepe/crepeApiBuilder.ts'),
     ].join('\n');
+    const sanitizer = read('src/components/crepe/crepeMarkdownSanitizer.ts');
 
-    expect(source).toMatch(/const normalizedInput = normalizeSingleLineDisplayMath\((?:markdown|sanitizedInput)\);/);
+    expect(source).toMatch(
+      /const normalizedInput = (?:normalizeSingleLineDisplayMath|preprocessMarkdownForCrepe)\((?:markdown|sanitizedInput)(?:,\s*preprocessOptions)?\);/,
+    );
+    expect(sanitizer).toContain('next = normalizeSingleLineDisplayMath(next);');
     expect(source).toContain('replaceAll(normalizedInput)');
   });
 
