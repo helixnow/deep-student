@@ -17,7 +17,7 @@
  * `MacInputOcclusionHost` 负责。Windows/Linux 与 Rust 一样不应用遮挡。
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
   BrowserWindow,
@@ -26,6 +26,7 @@ import {
   screen,
   session as electronSession,
   WebContentsView,
+  type DownloadItem,
   type HandlerDetails,
   type NativeImage,
   type Session,
@@ -700,6 +701,13 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   private modalPlaceholderActive = false;
   private win32ModalOccluded = false;
   private pendingPopupAllowanceCount = 0;
+  private readonly activeDownloads = new Set<{
+    item: DownloadItem;
+    url: string;
+    filename: string;
+    targetPath: string | null;
+    cleanupQuarantine: () => void;
+  }>();
   private readonly managedSessions = new WeakSet<Session>();
   private readonly downloadSessions = new WeakSet<Session>();
   private readonly permissionSessions = new WeakSet<Session>();
@@ -749,6 +757,26 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
           ? policy.artifactDir
           : null,
     };
+  }
+
+  cancelDownload(options: { url?: string | null; filename?: string | null; savePath?: string | null }): boolean {
+    let cancelledAny = false;
+    for (const active of [...this.activeDownloads]) {
+      const matchesSavePath = options.savePath != null && options.savePath !== '' && active.targetPath === options.savePath;
+      const matchesUrl = options.url != null && options.url !== '' && active.url === options.url;
+      const matchesFilename = options.filename != null && options.filename !== '' && active.filename === options.filename;
+      if (matchesSavePath || matchesUrl || (options.url == null && matchesFilename)) {
+        this.activeDownloads.delete(active);
+        try {
+          active.item.cancel();
+        } catch (cancelErr) {
+          this.options.log(`[browser] cancelDownload item.cancel failed: ${messageOf(cancelErr)}`);
+        }
+        active.cleanupQuarantine();
+        cancelledAny = true;
+      }
+    }
+    return cancelledAny;
   }
 
   private allocateAgentDownloadPath(downloadsDir: string, rawFilename: string, url: string): string {
@@ -841,6 +869,8 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       const totalBytes = item.getTotalBytes();
       const windowLabel = this.platformHostMode() === SURFACE_HOST_DETACHED ? BROWSER_CONTENT_LABEL : MAIN_WINDOW_LABEL;
 
+      const MAX_ELECTRON_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+
       if (isBlockedExecutableFilename(filename)) {
         this.options.log(`[browser] blocked executable download before disk write: ${filename} (${url})`);
         item.cancel();
@@ -850,6 +880,21 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
           path: null,
           savePath: null,
           state: 'blocked_executable',
+          success: false,
+          receivedBytes: 0,
+        });
+        return;
+      }
+
+      if (totalBytes > MAX_ELECTRON_DOWNLOAD_BYTES) {
+        this.options.log(`[browser] blocked oversized download before disk write (${totalBytes} bytes): ${filename} (${url})`);
+        item.cancel();
+        this.options.emitNativeEvent?.(windowLabel, DOWNLOAD_FINISHED_EVENT, {
+          url,
+          filename,
+          path: null,
+          savePath: null,
+          state: 'size_exceeded',
           success: false,
           receivedBytes: 0,
         });
@@ -871,6 +916,46 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       }
 
       const startedSavePath = targetPath ?? (item.getSavePath() || null);
+      const unlinkStagedBestEffort = () => {
+        const candidatePath = targetPath ?? (item.getSavePath() || null);
+        if (candidatePath !== null && targetPath !== null) {
+          try {
+            if (existsSync(candidatePath)) unlinkSync(candidatePath);
+          } catch (unlinkErr) {
+            this.options.log(`[browser] failed to unlink aborted download '${candidatePath}': ${messageOf(unlinkErr)}`);
+          }
+        }
+      };
+
+      const trackedEntry = {
+        item,
+        url,
+        filename,
+        targetPath: startedSavePath,
+        cleanupQuarantine: unlinkStagedBestEffort,
+      };
+      this.activeDownloads.add(trackedEntry);
+
+      let abortedBySize = false;
+      item.on('updated', () => {
+        if (abortedBySize) return;
+        const rx = item.getReceivedBytes();
+        const total = item.getTotalBytes();
+        if (rx > MAX_ELECTRON_DOWNLOAD_BYTES || (total > 0 && total > MAX_ELECTRON_DOWNLOAD_BYTES)) {
+          abortedBySize = true;
+          this.activeDownloads.delete(trackedEntry);
+          this.options.log(
+            `[browser] aborted in-progress download exceeding ${MAX_ELECTRON_DOWNLOAD_BYTES} bytes (rx=${rx}, total=${total}): ${filename}`,
+          );
+          try {
+            item.cancel();
+          } catch (cancelErr) {
+            this.options.log(`[browser] size-exceeded item.cancel failed: ${messageOf(cancelErr)}`);
+          }
+          unlinkStagedBestEffort();
+        }
+      });
+
       this.options.emitNativeEvent?.(windowLabel, DOWNLOAD_STARTED_EVENT, {
         url,
         filename,
@@ -880,14 +965,19 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
       });
 
       item.once('done', (_doneEvent, state) => {
-        const finalPath = targetPath ?? (item.getSavePath() || null);
+        this.activeDownloads.delete(trackedEntry);
+        if (abortedBySize || state !== 'completed') {
+          unlinkStagedBestEffort();
+        }
+        const succeeded = !abortedBySize && state === 'completed';
+        const finalPath = succeeded ? (targetPath ?? (item.getSavePath() || null)) : null;
         this.options.emitNativeEvent?.(windowLabel, DOWNLOAD_FINISHED_EVENT, {
           url,
           filename,
           path: finalPath,
           savePath: finalPath,
-          state,
-          success: state === 'completed',
+          state: abortedBySize ? 'size_exceeded' : state,
+          success: succeeded,
           receivedBytes: item.getReceivedBytes(),
         });
       });
@@ -1021,6 +1111,9 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
 
     let loadTask: Promise<void>;
     try {
+      if (typeof tab.webContents.id === 'number') {
+        this.options.agentGuard.allowHostInitiatedNavigation?.(tab.webContents.id, url);
+      }
       loadTask = Promise.resolve(target.loadURL(url))
         .then(() => undefined)
         .catch((error: unknown) => {
@@ -1044,13 +1137,33 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     return readyPromise;
   }
 
+  private countActivePopupTabs(): number {
+    let count = 0;
+    for (const candidate of this.tabs.values()) {
+      if (candidate.hasOpener && this.isTabAlive(candidate)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   private adoptOpenerPopupWindow(
     childWindow: BrowserWindow,
     browserSession: Session,
     initialUrl: string,
     openerTabId: string,
-  ): TabState {
+  ): TabState | null {
     this.pendingPopupAllowanceCount = Math.max(0, this.pendingPopupAllowanceCount - 1);
+    if (this.countActivePopupTabs() >= 4) {
+      this.options.log(`[security] browser: closed popup exceeding max per-session popup limit (4) from opener=${openerTabId}`);
+      try {
+        if (!childWindow.isDestroyed()) childWindow.destroy();
+      } catch (destroyErr) {
+        this.options.log(`[browser] failed to destroy excess popup window: ${messageOf(destroyErr)}`);
+      }
+      return null;
+    }
+    const openerTab = this.tabs.get(openerTabId);
     const tabId = this.nextTabId();
     const tab: TabState = {
       id: tabId,
@@ -1074,6 +1187,13 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     this.tabs.set(tab.id, tab);
     this.activeTabId = tab.id;
     this.options.agentGuard.attachContents(childWindow.webContents);
+    if (typeof childWindow.webContents.id === 'number') {
+      this.options.agentGuard.inheritCommittedOrigin?.(
+        childWindow.webContents.id,
+        openerTab?.webContents.id ?? null,
+        openerTab?.url ?? null,
+      );
+    }
     this.installContentsGuards(childWindow.webContents, browserSession, tab);
 
     childWindow.webContents.on('did-navigate', (_event, navUrl) => {
@@ -1310,6 +1430,10 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
         postBody: details.postBody,
       });
       if (mode === 'preserve_opener') {
+        if (this.countActivePopupTabs() + this.pendingPopupAllowanceCount >= 4) {
+          this.options.log(`[security] browser: denied popup exceeding max per-session popup limit (4) for ${describeUrl(details.url)}`);
+          return { action: 'deny' };
+        }
         const trimmedUrl = details.url.trim();
         const isBlankPopup = trimmedUrl === '' || trimmedUrl.toLowerCase() === 'about:blank';
         if (!isBlankPopup) {

@@ -13,6 +13,7 @@ interface SetupOptions {
   secrets?: Record<string, string>;
   debug?: boolean;
   acl?: CapabilityAcl;
+  networkProbeLookup?: (hostname: string) => Promise<ReadonlyArray<{ readonly address: string } | string>>;
 }
 async function setup(options: SetupOptions = {}) {
   const values = new Map(Object.entries(options.settings ?? {}));
@@ -47,6 +48,7 @@ async function setup(options: SetupOptions = {}) {
         load: () => { throw new Error('feature flags are not read by search commands'); },
         save: () => undefined,
       },
+      networkProbeLookup: options.networkProbeLookup ?? (async () => [{ address: '93.184.216.34' }]),
     },
     app: { ...APP, debug: options.debug ?? true },
   });
@@ -269,7 +271,7 @@ describe('src/cmd/network.rs network_probe', () => {
       ok: true, statusCode: 503, error: null,
     });
   });
-  it('rejects non-http URLs and uses GET when requested', async () => {
+  it('rejects non-http URLs, blocks loopback/internal IPs, and uses GET when requested on public targets', async () => {
     const { host } = await setup();
     await expect(host.invoke('network_probe', { url: 'ftp://example.com' })).rejects.toBe('仅支持 http/https URL: ftp://example.com');
     const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
@@ -278,6 +280,10 @@ describe('src/cmd/network.rs network_probe', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
     expect(await host.invoke('network_probe', { url: 'http://127.0.0.1:9', method: 'get' })).toMatchObject({
+      ok: false, statusCode: null,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await host.invoke('network_probe', { url: 'https://93.184.216.34:443', method: 'get' })).toMatchObject({
       ok: true, statusCode: 204,
     });
   });
@@ -291,8 +297,12 @@ describe('src/cmd/network.rs network_probe', () => {
 });
 
 describe('src/cmd/network.rs network_probe over a real HTTP transport (reqwest 0.11 redirect/timeout)', () => {
+  const realFetch = globalThis.fetch;
   const servers: Server[] = [];
-  afterEach(async () => { await Promise.all(servers.splice(0).map(server => new Promise(resolve => server.close(resolve)))); });
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    await Promise.all(servers.splice(0).map(server => new Promise(resolve => server.close(resolve))));
+  });
   async function serve(handler: Parameters<typeof createServer>[1]): Promise<string> {
     const server = createServer(handler);
     servers.push(server);
@@ -301,7 +311,21 @@ describe('src/cmd/network.rs network_probe over a real HTTP transport (reqwest 0
     if (address === null || typeof address === 'string') throw new Error('no port');
     return `http://127.0.0.1:${address.port}`;
   }
-  const hopServer = (methods: string[], delayMs = 0) => serve((req, res) => {
+  async function servePublicAlias(handler: Parameters<typeof createServer>[1]): Promise<string> {
+    const localBase = await serve(handler);
+    const localPort = new URL(localBase).port;
+    vi.stubGlobal('fetch', ((input: RequestInfo | URL, init?: RequestInit) => {
+      const raw = input instanceof Request ? input.url : String(input);
+      const parsed = new URL(raw);
+      if (parsed.hostname === 'probe-public.example') {
+        parsed.hostname = '127.0.0.1';
+        return realFetch(parsed.href, init);
+      }
+      return realFetch(input, init);
+    }) as typeof fetch);
+    return `http://probe-public.example:${localPort}`;
+  }
+  const hopServer = (methods: string[], delayMs = 0) => servePublicAlias((req, res) => {
     methods.push(req.method ?? '');
     const hop = Number(new URL(req.url ?? '/', 'http://x').searchParams.get('hop') ?? '0');
     const left = Number(new URL(req.url ?? '/', 'http://x').searchParams.get('left') ?? '0');
@@ -373,9 +397,9 @@ describe('src/cmd/network.rs network_probe over a real HTTP transport (reqwest 0
 
   it('a 3xx without Location is returned as the response; a non-http Location is a builder error', async () => {
     const { host } = await setup();
-    const bare = await serve((_req, res) => { res.writeHead(302); res.end(); });
+    const bare = await servePublicAlias((_req, res) => { res.writeHead(302); res.end(); });
     expect(await host.invoke('network_probe', { url: `${bare}/` })).toMatchObject({ ok: true, statusCode: 302, error: null });
-    const ftp = await serve((_req, res) => { res.writeHead(301, { location: 'ftp://example.com/file' }); res.end(); });
+    const ftp = await servePublicAlias((_req, res) => { res.writeHead(301, { location: 'ftp://example.com/file' }); res.end(); });
     expect(await host.invoke('network_probe', { url: `${ftp}/` })).toMatchObject({
       ok: false, statusCode: null, error: 'builder error for url (ftp://example.com/file): URL scheme is not allowed',
     });

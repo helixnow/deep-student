@@ -417,6 +417,59 @@ function isCancelled(error: unknown): boolean {
 /** Rust `{:?}` of AgentStatus/SubagentTaskStatus lowercased by `to_lowercase()` in responses. */
 function titleCase(value: string): string { return value.charAt(0).toUpperCase() + value.slice(1); }
 
+const HIGH_CONFIDENTIALITY_TAINT_SYMBOL = Symbol.for('dstu.chatPipeline.highConfidentialityTurns');
+const HIGH_CONFIDENTIALITY_TTL_MS = 60 * 60 * 1000;
+const HIGH_CONFIDENTIALITY_MAX_ENTRIES = 256;
+
+function getSharedHighConfidentialityMap(): Map<string, { source: string; at: number }> {
+  const carrier = globalThis as Record<symbol, unknown>;
+  const existing = carrier[HIGH_CONFIDENTIALITY_TAINT_SYMBOL];
+  if (existing instanceof Map) {
+    return existing as Map<string, { source: string; at: number }>;
+  }
+  const created = new Map<string, { source: string; at: number }>();
+  carrier[HIGH_CONFIDENTIALITY_TAINT_SYMBOL] = created;
+  return created;
+}
+
+function lookupActiveHighConfidentialitySource(sessionId: string | null | undefined): string | null {
+  if (typeof sessionId !== 'string' || sessionId === '') return null;
+  const store = getSharedHighConfidentialityMap();
+  const entry = store.get(sessionId);
+  if (entry === undefined) return null;
+  if (Date.now() - entry.at > HIGH_CONFIDENTIALITY_TTL_MS) {
+    store.delete(sessionId);
+    return null;
+  }
+  store.delete(sessionId);
+  store.set(sessionId, entry);
+  return entry.source;
+}
+
+function propagateHighConfidentialityTaint(
+  candidateParentSessionIds: readonly (string | null | undefined)[],
+  agentSessionId: string,
+  log?: ChatLogger,
+): void {
+  if (!agentSessionId) return;
+  for (const candidateId of candidateParentSessionIds) {
+    const source = lookupActiveHighConfidentialitySource(candidateId);
+    if (source !== null) {
+      const store = getSharedHighConfidentialityMap();
+      const inheritedSource = source.startsWith('inherited:') ? source : `inherited:${source}`;
+      store.delete(agentSessionId);
+      store.set(agentSessionId, { source: inheritedSource, at: Date.now() });
+      while (store.size > HIGH_CONFIDENTIALITY_MAX_ENTRIES) {
+        store.delete(store.keys().next().value!);
+      }
+      log?.info(
+        `[Workspace::handlers] Propagated HIGH_CONFIDENTIALITY taint (${inheritedSource}) from ${candidateId} to subagent ${agentSessionId}`,
+      );
+      return;
+    }
+  }
+}
+
 /** Pipeline with the wall-clock cap and a cancel grace window (headless-aligned). */
 async function executeWithTimeout(deps: WorkerRuntimeDeps, window: WindowRef, request: BackendSendRequest,
   token: AbortController, agentSessionId: string): Promise<string> {
@@ -601,6 +654,11 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     const isBrowserWorker = resolvedProfileId === BROWSER_PROFILE_ID
       || workerAllowedTools.some(tool => tool.startsWith('builtin-browser_') || tool.startsWith('browser_'));
     const parentTaskId = parentSessionId ?? request.requester_session_id;
+    propagateHighConfidentialityTaint(
+      [parentTaskId, parentSessionId, request.requester_session_id, ...messages.map(m => m.senderSessionId)],
+      agentSessionId,
+      log,
+    );
     const delegatedShareGrant: DelegatedBrowserShareGrant | null = isBrowserWorker
       ? (parseDelegatedBrowserShareGrant(
         metadataField(metadata, 'delegated_share_grant') ?? metadataField(metadata, 'delegatedShareGrant'),
@@ -902,6 +960,7 @@ export async function workspaceCreateAgentAction(deps: WorkerRuntimeDeps, reques
   }
 
   const agent = coordinator.registerAgent(request.workspace_id, agentSessionId, role, skillId, null);
+  propagateHighConfidentialityTaint([request.requester_session_id], agentSessionId, log);
   const initialTask = request.initial_task ?? null;
   if (initialTask !== null) {
     coordinator.sendMessage(request.workspace_id, request.requester_session_id, agentSessionId, 'task', initialTask);

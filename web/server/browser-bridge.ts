@@ -11,9 +11,9 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
 import { isLoopbackHost, parseIp } from '../../host/platform/net-policy/ip.ts';
 import type { LocalAccessScope } from '../../host/platform/net-policy/navigation.ts';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 
 import {
   RemoteCdpBrowserSurface,
@@ -582,6 +582,19 @@ export class WebBrowserBridge {
         return null;
       }
 
+      case 'browser.cancelDownload': {
+        const url = typeof args.url === 'string' && args.url.trim() !== '' ? args.url.trim() : null;
+        const filename = typeof args.filename === 'string' && args.filename.trim() !== '' ? args.filename.trim() : null;
+        const savePath = typeof args.savePath === 'string' && args.savePath.trim() !== '' ? args.savePath.trim() : null;
+        const cancelled = this.surface !== null
+          ? await this.surface.cancelDownload({ url, filename, savePath })
+          : false;
+        if (savePath !== null) {
+          this.unlinkQuarantineFileIfContained(savePath);
+        }
+        return { cancelled };
+      }
+
       case 'browser.createContentWindow': {
         this.cancelReconnectTimer();
         this.surfaceGeneration += 1;
@@ -1139,6 +1152,27 @@ export class WebBrowserBridge {
     return resolvedDir;
   }
 
+  private unlinkQuarantineFileIfContained(candidatePath: string): void {
+    const activeQuarantine = this.downloadPolicy?.quarantineDir ?? this.quarantineRootDir ?? null;
+    const roots = [
+      activeQuarantine,
+      join(tmpdir(), `ds-browser-cdp-quarantine-${process.pid}`),
+    ].filter((dir): dir is string => typeof dir === 'string' && dir.trim() !== '');
+    try {
+      const resolvedFile = resolve(candidatePath);
+      const insideQuarantine = roots.some(root => {
+        const resolvedRoot = resolve(root);
+        const prefix = resolvedRoot.endsWith(sep) ? resolvedRoot : `${resolvedRoot}${sep}`;
+        return resolvedFile.startsWith(prefix);
+      });
+      if (insideQuarantine && existsSync(resolvedFile)) {
+        unlinkSync(resolvedFile);
+      }
+    } catch (err) {
+      this.log(`[web-browser] failed to unlink quarantined download (${candidatePath}): ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   private async ensureSurface(requestedProfileDir: string): Promise<RemoteCdpBrowserSurface> {
     const endpoint = await this.resolveCdpEndpoint(requestedProfileDir);
     if (this.surface !== null) {
@@ -1206,11 +1240,15 @@ export class WebBrowserBridge {
         });
       },
       downloadFinished: (url, path, success, meta) => {
+        if (!success && typeof path === 'string' && path !== '') {
+          this.unlinkQuarantineFileIfContained(path);
+        }
+        const exposedPath = success ? path : null;
         this.onNativeEvent?.(BROWSER_DOWNLOAD_FINISHED_EVENT, {
           url,
           filename: meta?.filename ?? '',
-          path,
-          savePath: path,
+          path: exposedPath,
+          savePath: exposedPath,
           state: meta?.state ?? (success ? 'completed' : 'canceled'),
           success,
           receivedBytes: meta?.receivedBytes ?? 0,
@@ -1462,7 +1500,7 @@ export class WebBrowserBridge {
 
   private async resolveCdpEndpoint(requestedProfileDir: string): Promise<string> {
     if (this.configuredCdpUrl !== '') {
-      return this.configuredCdpUrl;
+      return assertLoopbackCdpEndpoint(this.configuredCdpUrl, 'DS_BROWSER_CDP_URL');
     }
     if (this.resolveConfiguredCdpUrl !== undefined) {
       let dynamicUrl = '';
@@ -1518,6 +1556,8 @@ export class WebBrowserBridge {
       '--no-default-browser-check',
       '--disable-background-networking',
       '--disable-gpu',
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--enforce-webrtc-ip-permission-check',
       'about:blank',
     ];
 

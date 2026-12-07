@@ -5,16 +5,54 @@
  * `fetchBinaryWithCache`。移动端没有 DNS 解析，http 策略层对 `destination: 'public'` 失败关闭。
  */
 import { lookup } from 'node:dns/promises';
-import { isBlockedInternalIp, parseIp } from './ip.ts';
+import {
+  isBlockedInternalIp,
+  isForbiddenLocalGrantHost,
+  isInternalIp,
+  isLoopbackHost,
+  parseIp,
+} from './ip.ts';
+
+export interface SafeRemoteUrlOptions {
+  /**
+   * 是否放行回环地址（默认 `true` 以兼容 `fetch.rs::is_safe_remote_url` 本地桥接场景）。
+   * 设为 `false` 时对全部 `isInternalIp`（含 `127.0.0.1`、`::1`、`::ffff:127.0.0.1`、`localhost`、
+   * `169.254.169.254`、RFC1918、CGNAT、NAT64 `64:ff9b:1::/48`）及多记录 DNS 重绑定硬拦截。
+   */
+  readonly allowLoopback?: boolean;
+  /** 可选受控 DNS 解析注入（返回 A/AAAA 地址列表），便于确定性单测与宿主受控解析。 */
+  readonly lookup?: (hostname: string) => Promise<ReadonlyArray<{ readonly address: string } | string>>;
+  /** DNS 解析超时毫秒数（默认 2000ms）。 */
+  readonly timeoutMs?: number;
+}
+
+function isDisallowedLocalHostname(host: string): boolean {
+  const lowered = host.replace(/\.+$/, '').toLowerCase();
+  return isLoopbackHost(lowered)
+    || isForbiddenLocalGrantHost(lowered)
+    || lowered.endsWith('.local')
+    || lowered.endsWith('.internal')
+    || lowered === 'metadata.goog';
+}
+
+function isBlockedResolvedIp(rawAddress: string, allowLoopback: boolean): boolean {
+  const trimmed = rawAddress.trim().replace(/^\[|\]$/g, '');
+  const parsed = parseIp(trimmed);
+  if (parsed === null) return true;
+  return allowLoopback ? isBlockedInternalIp(parsed) : isInternalIp(parsed);
+}
 
 /**
  * `dstu-util/src/utils/fetch.rs::is_safe_remote_url`。
  *
- * 只允许 http/https；IPv4/IPv6 字面量直接按 `is_blocked_internal_ip` 判定；
- * 域名先解析全部地址，任一地址被封锁即失败关闭（DNS 失败也返回 false）。
- * Rust 的 `to_socket_addrs` 是同步的，Node 侧用 `dns.lookup` 的 Promise API。
+ * 只允许 http/https；IPv4/IPv6 字面量直接按 `is_blocked_internal_ip`（或 `allowLoopback: false` 时 `is_internal_ip`）判定；
+ * 域名先解析全部 A/AAAA 地址，任一地址被封锁或非法即失败关闭（DNS 失败/超时也返回 false）。
  */
-export async function isSafeRemoteUrl(url: string): Promise<boolean> {
+export async function isSafeRemoteUrl(
+  url: string,
+  options?: SafeRemoteUrlOptions,
+): Promise<boolean> {
+  const allowLoopback = options?.allowLoopback ?? true;
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -22,27 +60,48 @@ export async function isSafeRemoteUrl(url: string): Promise<boolean> {
     return false;
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (!allowLoopback && (parsed.username !== '' || parsed.password !== '')) return false;
   // url crate 对 IPv6 host 的序列化带方括号；Node `URL.hostname` 同样保留。
   let host = parsed.hostname;
   if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
   if (host === '') return false;
 
+  if (!allowLoopback && isDisallowedLocalHostname(host)) {
+    return false;
+  }
+
   const literal = parseIp(host);
-  if (literal !== null) return !isBlockedInternalIp(literal);
+  if (literal !== null) {
+    return allowLoopback ? !isBlockedInternalIp(literal) : !isInternalIp(literal);
+  }
 
   const port = parsed.port === ''
     ? (parsed.protocol === 'https:' ? 443 : 80)
     : Number(parsed.port);
   if (!Number.isInteger(port) || port < 0 || port > 65535) return false;
 
-  let resolved: Array<{ address: string }>;
+  const dnsTimeoutMs = Math.max(100, Math.min(options?.timeoutMs ?? 2_000, 10_000));
+  const runLookup = options?.lookup ?? ((hostname: string) => lookup(hostname, { all: true, verbatim: true }));
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let resolved: ReadonlyArray<{ readonly address: string } | string>;
   try {
-    resolved = await lookup(host, { all: true, verbatim: true });
+    resolved = await Promise.race([
+      runLookup(host),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('DNS lookup timed out')), dnsTimeoutMs);
+        timer.unref?.();
+      }),
+    ]);
   } catch {
     return false;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
-  if (resolved.length === 0) return false;
-  return resolved.every(entry => !isBlockedInternalIp(entry.address));
+  if (!Array.isArray(resolved) || resolved.length === 0) return false;
+  return resolved.every(entry => {
+    const address = typeof entry === 'string' ? entry : entry?.address;
+    return typeof address === 'string' && !isBlockedResolvedIp(address, allowLoopback);
+  });
 }
 
 export interface CachedBinary {

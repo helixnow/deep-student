@@ -5,7 +5,7 @@ import {
   type RemoteCdpSurfaceOptions,
   type RemoteCdpWebSocketLike,
 } from '../../../host/plugins/browser/api.ts';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -1043,6 +1043,129 @@ describe('WebBrowserBridge', () => {
 
         await bridge.dispose();
       } finally {
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('P0-2, P1-3 & P1-4: enforces DS_BROWSER_CDP_URL loopback, passes WebRTC lockdown flags on auto-launch, and unlinks cancelled/oversized quarantine downloads', async () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), 'ds-lane6-bridge-'));
+      const previousEnv = process.env.DS_BROWSER_CDP_URL;
+      try {
+        // 1. Rejects non-loopback DS_BROWSER_CDP_URL and explicit cdpUrl
+        process.env.DS_BROWSER_CDP_URL = 'ws://10.0.0.8:9222/devtools/browser/remote';
+        const envBridge = new WebBrowserBridge({ autoLaunch: false });
+        await expect(
+          envBridge.handleShellRequest('browser.createContentWindow', {
+            url: 'https://example.com',
+            profileDir: join(tempRoot, 'p1'),
+          }),
+        ).rejects.toThrow(/must target a local loopback host/);
+        delete process.env.DS_BROWSER_CDP_URL;
+
+        const remoteBridge = new WebBrowserBridge({
+          cdpUrl: 'http://evil.example.com:9222',
+          autoLaunch: false,
+        });
+        await expect(
+          remoteBridge.handleShellRequest('browser.createContentWindow', {
+            url: 'https://example.com',
+            profileDir: join(tempRoot, 'p2'),
+          }),
+        ).rejects.toThrow(/must target a local loopback host/);
+
+        // 2. Auto-launched headless Chromium passes WebRTC non-proxied UDP lockdown flags
+        const argsOutPath = join(tempRoot, 'spawned-args.txt');
+        const fakeChromium = join(tempRoot, 'fake-chromium.sh');
+        writeFileSync(
+          fakeChromium,
+          `#!/bin/sh\nprintf '%s\\n' "$@" > "${argsOutPath}"\necho "DevTools listening on ws://127.0.0.1:9555/devtools/browser/webrtc" >&2\nsleep 5\n`,
+          'utf8',
+        );
+        chmodSync(fakeChromium, 0o755);
+
+        const quarantineDir = join(tempRoot, 'quarantine');
+        const socket = new TestCdpSocket();
+        const nativeEvents: Array<{ event: string; payload: unknown }> = [];
+        const bridge = new WebBrowserBridge({
+          cdpUrl: '',
+          autoLaunch: true,
+          chromiumBinaryPath: fakeChromium,
+          profileRootDir: join(tempRoot, 'profiles'),
+          quarantineRootDir: quarantineDir,
+          surfaceFactory: (opts) =>
+            new RemoteCdpBrowserSurface({
+              ...opts,
+              webSocketFactory: () => socket,
+            }),
+          onNativeEvent: (event, payload) => nativeEvents.push({ event, payload }),
+        });
+
+        await bridge.handleShellRequest('browser.createContentWindow', {
+          url: 'https://example.com',
+          profileDir: join(tempRoot, 'p3'),
+        });
+
+        const launchedArgs = readFileSync(argsOutPath, 'utf8').split('\n');
+        expect(launchedArgs).toContain('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
+        expect(launchedArgs).toContain('--enforce-webrtc-ip-permission-check');
+
+        // 3. Oversized in-progress download triggers byte fuse (> 64 MiB) and unlinks quarantined partial file
+        const oversizedFile = join(quarantineDir, 'guid-oversized');
+        writeFileSync(oversizedFile, 'partial-bytes', 'utf8');
+        expect(existsSync(oversizedFile)).toBe(true);
+
+        socket.emitMessage({
+          method: 'Browser.downloadWillBegin',
+          params: {
+            guid: 'guid-oversized',
+            url: 'https://cdn.example.com/huge.pdf',
+            suggestedFilename: 'huge.pdf',
+          },
+        });
+        socket.emitMessage({
+          method: 'Browser.downloadProgress',
+          params: {
+            guid: 'guid-oversized',
+            state: 'inProgress',
+            receivedBytes: 65 * 1024 * 1024,
+            totalBytes: 128 * 1024 * 1024,
+            filePath: oversizedFile,
+          },
+        });
+        await new Promise((r) => setTimeout(r, 20));
+
+        expect(socket.sent.some((m) => m.method === 'Browser.cancelDownload')).toBe(true);
+        expect(existsSync(oversizedFile)).toBe(false);
+        const finishedEvt = nativeEvents.find((e) => e.event === BROWSER_DOWNLOAD_FINISHED_EVENT);
+        expect(finishedEvt?.payload).toMatchObject({
+          url: 'https://cdn.example.com/huge.pdf',
+          success: false,
+          state: 'size_exceeded',
+        });
+
+        // 4. Explicit browser.cancelDownload unlinks quarantined file and cancels active CDP guid
+        const rejectedFile = join(quarantineDir, 'guid-rejected');
+        writeFileSync(rejectedFile, 'blocked-data', 'utf8');
+        socket.emitMessage({
+          method: 'Browser.downloadWillBegin',
+          params: {
+            guid: 'guid-rejected',
+            url: 'https://cdn.example.com/blocked.pdf',
+            suggestedFilename: 'blocked.pdf',
+          },
+        });
+        const cancelRes = await bridge.handleShellRequest('browser.cancelDownload', {
+          url: 'https://cdn.example.com/blocked.pdf',
+          filename: 'blocked.pdf',
+          savePath: rejectedFile,
+        });
+        expect(cancelRes).toEqual({ cancelled: true });
+        expect(existsSync(rejectedFile)).toBe(false);
+
+        await bridge.dispose();
+      } finally {
+        if (previousEnv === undefined) delete process.env.DS_BROWSER_CDP_URL;
+        else process.env.DS_BROWSER_CDP_URL = previousEnv;
         rmSync(tempRoot, { recursive: true, force: true });
       }
     });

@@ -432,4 +432,47 @@ describe('worker runtime commands (production entry)', () => {
     const envelope = JSON.parse(inbox[0]!.content) as Record<string, unknown>;
     expect(envelope.shared_artifact_root).toBe('/shared/artifacts/owner-session');
   });
+
+  it('P0-3: propagates parent HIGH_CONFIDENTIALITY taint to child agentSessionId on both workspace_create_agent and workspace_run_agent', async () => {
+    const taintSymbol = Symbol.for('dstu.chatPipeline.highConfidentialityTurns');
+    type TaintEntry = { source: string; at: number };
+    const taintStore = ((globalThis as Record<symbol, unknown>)[taintSymbol] as Map<string, TaintEntry> | undefined)
+      ?? new Map<string, TaintEntry>();
+    (globalThis as Record<symbol, unknown>)[taintSymbol] = taintStore;
+    taintStore.clear();
+
+    try {
+      const ws = await newWorkspace('taint-propagation');
+      taintStore.set('owner', { source: 'note_read', at: Date.now() });
+
+      // 1. Dispatch via workspace_create_agent inherits parent HIGH_CONFIDENTIALITY taint immediately
+      const created = await host.invoke<{ agent_session_id: string }>('workspace_create_agent', {
+        request: {
+          workspace_id: ws,
+          requester_session_id: 'owner',
+          role: 'worker',
+          initial_task: 'summarize confidential notes',
+        },
+      });
+      await waitFor(() => host.ctx.agentWorkspace.getAgent(ws, created.agent_session_id)?.status === 'completed');
+      expect(taintStore.get(created.agent_session_id)?.source).toBe('inherited:note_read');
+
+      // 2. Continuation via workspace_run_agent propagates taint even if parent became tainted after child creation
+      const cleanChild = newSession('worker_late_taint', 'agent');
+      cleanChild.metadata = { parent_session_id: 'owner' };
+      host.ctx.chatSession.createSession(cleanChild);
+      host.ctx.agentWorkspace.registerAgent(ws, 'worker_late_taint', 'worker', null, null);
+      expect(taintStore.has('worker_late_taint')).toBe(false);
+
+      taintStore.set('owner', { source: 'workspace_file_read', at: Date.now() });
+      host.ctx.agentWorkspace.sendMessage(ws, 'owner', 'worker_late_taint', 'task', 'follow-up task');
+      await host.invoke('workspace_run_agent', {
+        request: { workspace_id: ws, agent_session_id: 'worker_late_taint', requester_session_id: 'owner' },
+      });
+      await waitFor(() => host.ctx.agentWorkspace.getAgent(ws, 'worker_late_taint')?.status === 'completed');
+      expect(taintStore.get('worker_late_taint')?.source).toBe('inherited:workspace_file_read');
+    } finally {
+      taintStore.clear();
+    }
+  });
 });

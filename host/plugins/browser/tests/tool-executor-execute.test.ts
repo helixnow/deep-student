@@ -826,11 +826,16 @@ describe('BrowserToolExecutor extended 18-tool surface', () => {
       expect(shotOut.annotated).toBe(true);
       expect(shotOut.dataBase64).toBeUndefined();
       expect(typeof shotOut.artifact_path).toBe('string');
-      expect(fs.existsSync(String(shotOut.artifact_path))).toBe(true);
-      expect(fs.readFileSync(String(shotOut.artifact_path)).toString()).toBe('fake-png-bytes');
+      expect(String(shotOut.artifact_path)).not.toContain('/');
+      expect(String(shotOut.artifact_path)).not.toContain('\\');
+      expect(String(shotOut.artifact_path)).toMatch(/\.png$/);
+      const recordedPath = service.getHostFacts().latestScreenshot?.path;
+      expect(typeof recordedPath).toBe('string');
+      expect(fs.existsSync(String(recordedPath))).toBe(true);
+      expect(fs.readFileSync(String(recordedPath)).toString()).toBe('fake-png-bytes');
+      expect(String(recordedPath).endsWith(String(shotOut.artifact_path))).toBe(true);
       expect(String(shotOut.locator)).toMatch(/^runtime:\/\/artifacts\/browser-screenshots\/.+\.png$/);
       expect((shotOut.object_handle as Record<string, unknown>).kind).toBe('file');
-      expect(service.getHostFacts().latestScreenshot?.path).toBe(shotOut.artifact_path);
 
       // 6. Hover
       const hovered = await executor.execute(call('builtin-browser_hover', { ref: 'e1' }), ctx);

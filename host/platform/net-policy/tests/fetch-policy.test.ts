@@ -41,4 +41,36 @@ describe('dstu-util fetch.rs::is_safe_remote_url', () => {
   it('allows_public_ip_literal', async () => {
     expect(await isSafeRemoteUrl('https://1.1.1.1/image.png')).toBe(true);
   });
+
+  it('P0-1: allowLoopback=false rejects loopback, metadata, RFC1918, CGNAT, NAT64, and multi-record DNS rebinding', async () => {
+    const strict = { allowLoopback: false } as const;
+    expect(await isSafeRemoteUrl('http://127.0.0.1/probe', strict)).toBe(false);
+    expect(await isSafeRemoteUrl('http://localhost/probe', strict)).toBe(false);
+    expect(await isSafeRemoteUrl('http://[::1]/probe', strict)).toBe(false);
+    expect(await isSafeRemoteUrl('http://[::ffff:127.0.0.1]/probe', strict)).toBe(false);
+    expect(await isSafeRemoteUrl('http://169.254.169.254/latest/meta-data/', strict)).toBe(false);
+    expect(await isSafeRemoteUrl('http://100.64.0.1/cgnat', strict)).toBe(false);
+    expect(await isSafeRemoteUrl('http://[64:ff9b:1::a00:1]/nat64', strict)).toBe(false);
+    expect(await isSafeRemoteUrl('https://1.1.1.1/ok', strict)).toBe(true);
+
+    // Multi-record DNS rebinding: if ANY A/AAAA record is internal, reject.
+    expect(
+      await isSafeRemoteUrl('https://rebind.example/api', {
+        allowLoopback: false,
+        lookup: async () => ['93.184.216.34', '127.0.0.1'],
+      }),
+    ).toBe(false);
+    expect(
+      await isSafeRemoteUrl('https://nat64-rebind.example/api', {
+        allowLoopback: false,
+        lookup: async () => ['64:ff9b:1::10.0.0.1'],
+      }),
+    ).toBe(false);
+    expect(
+      await isSafeRemoteUrl('https://public-dualstack.example/api', {
+        allowLoopback: false,
+        lookup: async () => ['93.184.216.34', '2606:2800:220:1:248:1893:25c8:1946'],
+      }),
+    ).toBe(true);
+  });
 });

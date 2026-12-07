@@ -535,12 +535,74 @@ export class IndexWebpageToolExecutor {
         'Retry only if the webpage still needs to be archived.', true);
     }
 
-    // Strip hidden HTML injection blocks when raw HTML tags are embedded, without altering plain Markdown.
-    const sanitizedContent = /<!--|<(?:div|span|p|section|aside|style|script|template|noscript)\b[^>]*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?\b|font-size\s*:\s*0(?:px|em|rem|%)?\b|aria-hidden\s*=\s*["']?true|\bhidden\b)/i.test(content)
-      ? content
-        .replace(/<!--[\s\S]*?-->/g, '')
-        .replace(/<(div|span|p|section|aside)\b[^>]*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?\b|font-size\s*:\s*0(?:px|em|rem|%)?\b|aria-hidden\s*=\s*["']?true|\bhidden\b)[^>]*>[\s\S]*?<\/\1>/gi, '')
-      : content;
+    // Strip HTML comments, script/style/template/noscript blocks, and nested hidden DOM containers in a bounded loop.
+    const sanitizedContent = (() => {
+      if (!/<!--|<(?:script|style|template|noscript)\b|<[a-z][a-z0-9-]*\b[^>]*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?\b|font-size\s*:\s*0(?:px|em|rem|%)?\b|aria-hidden\s*=\s*["']?true|\bhidden\b)/i.test(content)) {
+        return content;
+      }
+      let current = content.replace(/<!--[\s\S]*?-->/g, '');
+      const inertBlockRe = /<(script|style|template|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+      const unclosedInertRe = /<(?:script|style|template|noscript)\b[^>]*>[\s\S]*$/gi;
+      const hiddenAttrPattern = '(?:display\\s*:\\s*none|visibility\\s*:\\s*(?:hidden|collapse)|opacity\\s*:\\s*0(?:\\.0+)?\\b|font-size\\s*:\\s*0(?:px|em|rem|%)?\\b|aria-hidden\\s*=\\s*["\']?true|\\bhidden(?:\\s*=\\s*["\']?(?:hidden|true|until-found|)["\']?|(?=\\s|>|\\/)))';
+      const leafHiddenTagRe = new RegExp(
+        `<([a-z][a-z0-9-]*)\\b[^>]*${hiddenAttrPattern}[^>]*>(?:(?!<\\1\\b)[\\s\\S])*?<\\/\\1\\s*>`,
+        'gi',
+      );
+      for (let pass = 0; pass < 32; pass += 1) {
+        const next = current
+          .replace(/<!--[\s\S]*?-->/g, '')
+          .replace(inertBlockRe, '')
+          .replace(leafHiddenTagRe, '');
+        if (next === current) {
+          current = next;
+          break;
+        }
+        current = next;
+      }
+      // Second sweep for hidden outer wrappers containing different nested tags that still have an opening same-tag sibling.
+      const anyHiddenTagRe = new RegExp(
+        `<([a-z][a-z0-9-]*)\\b[^>]*${hiddenAttrPattern}[^>]*>[\\s\\S]*?<\\/\\1\\s*>`,
+        'gi',
+      );
+      const innerBalancedNonHiddenRe = /<([a-z][a-z0-9-]*)\b(?![^>]*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?\b|font-size\s*:\s*0(?:px|em|rem|%)?\b|aria-hidden\s*=\s*["']?true|\bhidden\b))[^>]*>(?:(?!<\1\b)[\s\S])*?<\/\1\s*>/gi;
+      if (new RegExp(`<([a-z][a-z0-9-]*)\\b[^>]*${hiddenAttrPattern}`, 'i').test(current)) {
+        // Iteratively remove hidden subtrees using stack-aware tag matching for any remaining nested same-tag blocks.
+        const openHiddenRe = new RegExp(`<([a-z][a-z0-9-]*)\\b[^>]*${hiddenAttrPattern}[^>]*>`, 'i');
+        for (let guard = 0; guard < 64; guard += 1) {
+          const match = openHiddenRe.exec(current);
+          if (match === null) break;
+          const tag = match[1]!.toLowerCase();
+          const startIdx = match.index;
+          const tagTokenRe = new RegExp(`<(\\/?)${tag}\\b[^>]*>`, 'gi');
+          tagTokenRe.lastIndex = startIdx + match[0].length;
+          let depth = 1;
+          let endIdx = -1;
+          let tok: RegExpExecArray | null;
+          while ((tok = tagTokenRe.exec(current)) !== null) {
+            const fullToken = tok[0];
+            const isClosing = tok[1] === '/';
+            const isSelfClosing = !isClosing && /\/\s*>$/.test(fullToken);
+            if (isClosing) {
+              depth -= 1;
+              if (depth === 0) {
+                endIdx = tok.index + fullToken.length;
+                break;
+              }
+            } else if (!isSelfClosing) {
+              depth += 1;
+            }
+          }
+          if (endIdx > startIdx) {
+            current = current.slice(0, startIdx) + current.slice(endIdx);
+          } else {
+            current = current.replace(anyHiddenTagRe, '');
+            void innerBalancedNonHiddenRe;
+            break;
+          }
+        }
+      }
+      return current.replace(unclosedInertRe, '');
+    })();
     const markdown = formatWebpageMarkdown(title, url, sanitizedContent);
     if (Buffer.byteLength(markdown, 'utf8') > MAX_WEBPAGE_CONTENT_BYTES_LIMIT) {
       throw invalidArgument('content',

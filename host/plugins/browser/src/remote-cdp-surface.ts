@@ -9,10 +9,11 @@
 
 import type { IpAddress } from '../../../platform/net-policy/api.ts';
 import {
-  isInternalIp, isLoopbackIp, isUnspecifiedIp, parseIp,
+  isInternalIp, isLoopbackHost, isLoopbackIp, isUnspecifiedIp, parseIp,
 } from '../../../platform/net-policy/ip.ts';
 import {
   allowNavigationWithOptions,
+  checkCrossAddressSpaceAccess,
   isBlockedForAgent,
   matchesLocalAccessGrant,
   navigationDenyMessage,
@@ -25,6 +26,7 @@ import type {
 } from '../api.ts';
 import type { BridgeError, JsonValue } from './command-result.ts';
 import { isBlockedExecutableFilename } from './download-runtime.ts';
+import { MAX_BROWSER_DOWNLOAD_BYTES } from './service.ts';
 
 export interface BrowserScreencastFrame {
   dataBase64: string;
@@ -160,7 +162,7 @@ export interface BrowserCaptureVideoMomentOptions {
 export interface RemoteCdpDownloadFinishedMeta {
   guid: string;
   filename: string;
-  state: 'completed' | 'canceled' | 'blocked_executable';
+  state: 'completed' | 'canceled' | 'blocked_executable' | 'size_exceeded';
   receivedBytes?: number;
   totalBytes?: number;
 }
@@ -595,6 +597,12 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   private readonly consoleBuffer: ConsoleEntry[] = [];
   private readonly networkBuffer: NetworkEntry[] = [];
   private readonly inflightRequests = new Set<string>();
+  private readonly committedOriginByFrameId = new Map<string, string>();
+  private readonly committedOriginBySessionId = new Map<string, string>();
+  private readonly mainFrameIdBySessionId = new Map<string, string>();
+  private readonly hostNavigationTokens = new Map<string, { targetKey: string; expiresAt: number }>();
+  private readonly responseIpByNetworkId = new Map<string, string>();
+  private readonly pausedFetchByNetworkId = new Map<string, { requestId: string; sessionId?: string }>();
   private lastNetworkActivityAt = 0;
 
   constructor(options: RemoteCdpSurfaceOptions) {
@@ -628,13 +636,18 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.viewportHeight = options.height;
     await this.ensureConnected();
 
+    const trimmedUrl = options.url.trim();
+    const isBlankTarget = trimmedUrl === '' || trimmedUrl.toLowerCase() === 'about:blank';
+
     if (this.isBrowserLevelWs) {
       await this.syncDownloadBehavior();
       this.creatingPageTargetDepth += 1;
       let created: { targetId?: string };
       try {
+        // Always open `about:blank` first so `attachTarget` + `Fetch.enable` (Request & Response stages)
+        // are armed before any network request fires for `options.url`.
         created = await this.sendCdp<{ targetId?: string }>('Target.createTarget', {
-          url: options.url,
+          url: 'about:blank',
         });
       } finally {
         this.creatingPageTargetDepth -= 1;
@@ -649,15 +662,33 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         title: options.title,
       });
       await this.attachTarget(created.targetId);
+      await this.applyViewportMetrics(this.viewportWidth, this.viewportHeight);
+      if (typeof options.initializationScript === 'string' && options.initializationScript.trim() !== '') {
+        try {
+          await this.sendSessionCdp('Page.addScriptToEvaluateOnNewDocument', {
+            source: options.initializationScript,
+          });
+        } catch (scriptErr) {
+          this.log('debug', `[remote-cdp] addScriptToEvaluateOnNewDocument skipped: ${String(scriptErr)}`);
+        }
+      }
+      if (!isBlankTarget) {
+        this.allowHostInitiatedNavigation(this.activeSessionId ?? undefined, options.url);
+        await this.sendSessionCdp('Page.navigate', { url: options.url });
+      }
     } else {
       await this.enablePageDomains();
       await this.enableAutoAttachForSession(undefined);
-      await this.sendSessionCdp('Page.navigate', { url: options.url });
+      await this.applyViewportMetrics(this.viewportWidth, this.viewportHeight);
+      if (!isBlankTarget) {
+        this.allowHostInitiatedNavigation(this.activeSessionId ?? undefined, options.url);
+        await this.sendSessionCdp('Page.navigate', { url: options.url });
+      }
     }
 
-    await this.applyViewportMetrics(this.viewportWidth, this.viewportHeight);
     this.currentUrl = options.url;
     this.currentTitle = options.title;
+    this.recordCommittedOriginForSession(this.activeSessionId ?? undefined, options.url, true);
     this.lastSnapshotText = null;
     this.refMap.clear();
     this.inflightRequests.clear();
@@ -688,6 +719,12 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.activeDownloads.clear();
     this.blockedDownloadGuids.clear();
     this.fetchEnabledSessions.clear();
+    this.committedOriginByFrameId.clear();
+    this.committedOriginBySessionId.clear();
+    this.mainFrameIdBySessionId.clear();
+    this.hostNavigationTokens.clear();
+    this.responseIpByNetworkId.clear();
+    this.pausedFetchByNetworkId.clear();
     this.inflightRequests.clear();
     this.refMap.clear();
     this.lastSnapshotText = null;
@@ -714,8 +751,14 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     await this.assertUrlAllowed(url, false);
     this.inflightRequests.clear();
     this.lastNetworkActivityAt = Date.now();
+    this.allowHostInitiatedNavigation(this.activeSessionId ?? undefined, url);
     await this.sendSessionCdp('Page.navigate', { url });
     this.currentUrl = url;
+    if (this.activeTargetId !== null) {
+      const managed = this.managedPageTargets.get(this.activeTargetId);
+      if (managed !== undefined) managed.url = url;
+    }
+    this.recordCommittedOriginForSession(this.activeSessionId ?? undefined, url, true);
     this.refMap.clear();
     this.snapshotEpoch += 1;
   }
@@ -1311,44 +1354,76 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     }
   }
 
-  async clickAt(
-    x: number,
-    y: number,
-    options?: { doubleClick?: boolean; button?: 'left' | 'middle' | 'right' },
-  ): Promise<JsonValue> {
-    this.ensureSessionReady();
+  private containsSensitiveDescribedSubtree(rawNode: unknown, depth = 0): boolean {
+    if (!rawNode || typeof rawNode !== 'object' || depth > 8) return false;
+    const node = rawNode as {
+      nodeName?: string;
+      attributes?: unknown;
+      children?: unknown[];
+      shadowRoots?: unknown[];
+    };
+    const nodeName = typeof node.nodeName === 'string' ? node.nodeName : '';
+    const attrs = parseAttributes(node.attributes);
+    if (isSensitiveNodeAttributes(nodeName, attrs)) return true;
+    for (const sr of Array.isArray(node.shadowRoots) ? node.shadowRoots : []) {
+      if (this.containsSensitiveDescribedSubtree(sr, depth + 1)) return true;
+    }
+    if (nodeName.toUpperCase() === 'LABEL' || depth > 0) {
+      for (const child of Array.isArray(node.children) ? node.children : []) {
+        if (this.containsSensitiveDescribedSubtree(child, depth + 1)) return true;
+      }
+    }
+    return false;
+  }
+
+  private async assertCoordinateNotPasswordOrOtp(x: number, y: number): Promise<void> {
+    const rx = Math.round(x);
+    const ry = Math.round(y);
     let hitBackendId: number | null = null;
     try {
       const located = await this.sendSessionCdp<{ backendNodeId?: number }>('DOM.getNodeForLocation', {
-        x: Math.round(x),
-        y: Math.round(y),
+        x: rx,
+        y: ry,
         includeUserAgentShadowDOM: true,
       });
       if (typeof located.backendNodeId === 'number') {
         hitBackendId = located.backendNodeId;
       }
     } catch (error) {
-      this.log('warn', `[remote-cdp] DOM.getNodeForLocation failed during clickAt (fail-closed): ${String(error)}`);
+      this.log('warn', `[remote-cdp] DOM.getNodeForLocation failed (fail-closed): ${String(error)}`);
       throw makeBridgeError(
         'BLOCKED',
-        'failed to verify click target is not a password or OTP field (fail-closed)',
-        { reason: 'password_check_failed', takeoverRequired: true, x, y },
+        'failed to verify target coordinate is not a password or OTP field (fail-closed)',
+        { reason: 'password_check_failed', takeoverRequired: true, x: rx, y: ry },
       );
     }
+
     if (hitBackendId !== null) {
-      const described = await this.sendSessionCdp<{
-        node?: { nodeName?: string; attributes?: unknown; shadowRoots?: unknown[] };
-      }>('DOM.describeNode', { backendNodeId: hitBackendId, pierce: true, depth: -1 });
-      const nodeName = described.node?.nodeName ?? '';
-      const attrs = parseAttributes(described.node?.attributes);
-      if (isSensitiveNodeAttributes(nodeName, attrs)) {
+      let described: { node?: { nodeName?: string; attributes?: unknown; children?: unknown[]; shadowRoots?: unknown[] } };
+      try {
+        described = await this.sendSessionCdp('DOM.describeNode', {
+          backendNodeId: hitBackendId,
+          pierce: true,
+          depth: 4,
+        });
+      } catch (error) {
+        this.log('warn', `[remote-cdp] DOM.describeNode failed during coordinate guard (fail-closed): ${String(error)}`);
+        throw makeBridgeError(
+          'BLOCKED',
+          'failed to inspect target node for password or OTP field (fail-closed)',
+          { reason: 'password_check_failed', takeoverRequired: true, x: rx, y: ry },
+        );
+      }
+      if (this.containsSensitiveDescribedSubtree(described.node)) {
         throw makeBridgeError(
           'BLOCKED',
           'password or OTP fields cannot be accessed by agent bridge',
-          { reason: 'password_field', takeoverRequired: true, x, y },
+          { reason: 'password_field', takeoverRequired: true, x: rx, y: ry },
         );
       }
-      if (nodeName.toUpperCase() === 'LABEL') {
+      const nodeName = (described.node?.nodeName ?? '').toUpperCase();
+      const attrs = parseAttributes(described.node?.attributes);
+      if (nodeName === 'LABEL') {
         const htmlFor = attrs.get('for');
         if (htmlFor) {
           const linkedSensitive = await this.evalValue<boolean>(`(() => {
@@ -1356,18 +1431,108 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
             if (!target) return false;
             const type = (target.getAttribute('type') || '').trim().toLowerCase();
             const ac = (target.getAttribute('autocomplete') || '').trim().toLowerCase();
-            return type === 'password' || ac.includes('password') || ac.includes('one-time-code');
+            const re = /password|passwd|passcode|otp|one[-_ ]?time|totp|2fa|mfa|verification[-_ ]?code|验证码|密码/i;
+            const probes = [
+              target.getAttribute('name') || '',
+              target.getAttribute('id') || '',
+              target.getAttribute('aria-label') || '',
+              target.getAttribute('placeholder') || '',
+            ];
+            return type === 'password'
+              || ac.includes('password')
+              || ac.includes('one-time-code')
+              || probes.some(p => p !== '' && re.test(p));
           })()`).catch(() => true);
-          if (linkedSensitive) {
+          if (linkedSensitive === true) {
             throw makeBridgeError(
               'BLOCKED',
               'password or OTP label cannot be clicked by agent bridge',
-              { reason: 'password_field', takeoverRequired: true, x, y },
+              { reason: 'password_field', takeoverRequired: true, x: rx, y: ry },
             );
           }
         }
       }
     }
+
+    // Supplement with live DOM / open Shadow DOM / ancestor label / split single-char OTP group hit check.
+    let pageHit: { sensitive?: boolean; reason?: string } | undefined;
+    try {
+      pageHit = await this.evalValue<{ sensitive?: boolean; reason?: string }>(`(() => {
+        if (typeof document === 'undefined' || typeof document.elementFromPoint !== 'function') {
+          return { sensitive: false };
+        }
+        let el = document.elementFromPoint(${rx}, ${ry});
+        while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {
+          const inner = el.shadowRoot.elementFromPoint(${rx}, ${ry});
+          if (!inner || inner === el) break;
+          el = inner;
+        }
+        if (!el || el.nodeType !== 1) return { sensitive: false };
+        const re = /password|passwd|passcode|otp|one[-_ ]?time|totp|2fa|mfa|verification[-_ ]?code|验证码|密码/i;
+        const isSensitiveInput = (node) => {
+          if (!node || node.nodeType !== 1) return false;
+          const tag = (node.tagName || '').toUpperCase();
+          const type = (node.getAttribute && (node.getAttribute('type') || '') || '').trim().toLowerCase();
+          const ac = (node.getAttribute && (node.getAttribute('autocomplete') || '') || '').trim().toLowerCase();
+          if (type === 'password' || ac.includes('current-password') || ac.includes('new-password') || ac.includes('one-time-code')) {
+            return true;
+          }
+          if (tag === 'INPUT' || tag === 'TEXTAREA') {
+            const probes = [
+              node.getAttribute('name') || '',
+              node.getAttribute('id') || '',
+              node.getAttribute('aria-label') || '',
+              node.getAttribute('placeholder') || '',
+            ];
+            if (probes.some(p => p !== '' && re.test(p))) return true;
+            if (tag === 'INPUT' && Number(node.getAttribute('maxlength')) === 1) {
+              const scope = node.closest('form, [role="group"], fieldset, div') || node.parentElement;
+              if (scope && scope.querySelectorAll) {
+                const singleCharInputs = scope.querySelectorAll('input[maxlength="1"]');
+                if (singleCharInputs.length >= 4) return true;
+              }
+            }
+          }
+          return false;
+        };
+        if (isSensitiveInput(el)) return { sensitive: true };
+        const label = el.closest ? el.closest('label') : null;
+        if (label) {
+          if (label.control && isSensitiveInput(label.control)) return { sensitive: true };
+          const htmlFor = label.getAttribute('for');
+          if (htmlFor) {
+            const linked = document.getElementById(htmlFor);
+            if (linked && isSensitiveInput(linked)) return { sensitive: true };
+          }
+          const nested = label.querySelector ? label.querySelector('input, textarea') : null;
+          if (nested && isSensitiveInput(nested)) return { sensitive: true };
+        }
+        return { sensitive: false };
+      })()`);
+    } catch (error) {
+      this.log('warn', `[remote-cdp] page hit password/OTP check failed (fail-closed): ${String(error)}`);
+      throw makeBridgeError(
+        'BLOCKED',
+        'failed to verify click coordinate is not a password or OTP field (fail-closed)',
+        { reason: 'password_check_failed', takeoverRequired: true, x: rx, y: ry },
+      );
+    }
+    if (pageHit?.sensitive === true) {
+      throw makeBridgeError(
+        'BLOCKED',
+        'password or OTP fields cannot be accessed by agent bridge',
+        { reason: 'password_field', takeoverRequired: true, x: rx, y: ry },
+      );
+    }
+  }
+
+  async clickAt(
+    x: number,
+    y: number,
+    options?: { doubleClick?: boolean; button?: 'left' | 'middle' | 'right' },
+  ): Promise<JsonValue> {
+    this.ensureSessionReady();
+    await this.assertCoordinateNotPasswordOrOtp(x, y);
     await this.dispatchMouseClick(x, y, options);
     return { ok: true, x, y };
   }
@@ -2943,14 +3108,21 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     const byId = new Map<string, BrowserTabInfo>();
     for (const info of infos) {
       if (info.type !== 'page') continue;
+      const existingManaged = this.managedPageTargets.get(info.targetId);
+      const rawInfoUrl = info.url ?? '';
+      const resolvedUrl = (rawInfoUrl !== '' && rawInfoUrl !== 'about:blank')
+        ? rawInfoUrl
+        : (existingManaged?.url && existingManaged.url !== '' ? existingManaged.url : (rawInfoUrl || 'about:blank'));
+      const resolvedTitle = (info.title && info.title !== '')
+        ? info.title
+        : (existingManaged?.title ?? info.title ?? '');
       const tab: BrowserTabInfo = {
         tabId: info.targetId,
-        url: info.url ?? 'about:blank',
-        title: info.title ?? '',
+        url: resolvedUrl,
+        title: resolvedTitle,
         active: info.targetId === this.activeTargetId,
       };
       byId.set(info.targetId, tab);
-      const existingManaged = this.managedPageTargets.get(info.targetId);
       if (existingManaged !== undefined) {
         existingManaged.url = tab.url;
         existingManaged.title = tab.title;
@@ -2980,7 +3152,8 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.creatingPageTargetDepth += 1;
     let created: { targetId?: string };
     try {
-      created = await this.sendCdp<{ targetId?: string }>('Target.createTarget', { url });
+      // Open `about:blank` first and arm `attachTarget` + `Fetch.enable` (Request & Response) before navigating.
+      created = await this.sendCdp<{ targetId?: string }>('Target.createTarget', { url: 'about:blank' });
     } finally {
       this.creatingPageTargetDepth -= 1;
     }
@@ -2995,8 +3168,14 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     await this.attachTarget(created.targetId);
     await this.sendCdp('Target.activateTarget', { targetId: created.targetId });
     this.activeTargetId = created.targetId;
+    const trimmedUrl = url.trim();
+    if (trimmedUrl !== '' && trimmedUrl.toLowerCase() !== 'about:blank') {
+      this.allowHostInitiatedNavigation(this.activeSessionId ?? undefined, url);
+      await this.sendSessionCdp('Page.navigate', { url });
+    }
     this.currentUrl = url;
     this.currentTitle = '';
+    this.recordCommittedOriginForSession(this.activeSessionId ?? undefined, url, true);
     this.refMap.clear();
     this.lastSnapshotText = null;
     this.inflightRequests.clear();
@@ -3207,8 +3386,10 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.ensureSessionReady();
     if ('type' in event) {
       if (event.type === 'insertText') {
+        await this.assertActiveElementNotPasswordOrOtp({ action: 'insertText' });
         await this.sendSessionCdp('Input.insertText', { text: event.text ?? '' });
       } else if (event.type === 'keyDown' || event.type === 'keyUp') {
+        await this.assertActiveElementNotPasswordOrOtp({ key: event.key ?? event.type });
         const mask = modifierBitmask(event.modifiers);
         await this.sendSessionCdp(
           'Input.dispatchKeyEvent',
@@ -3224,10 +3405,15 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           modifiers: modifierBitmask(event.modifiers),
         });
       } else {
+        const mx = event.x ?? 0;
+        const my = event.y ?? 0;
+        if (event.type === 'mousePressed' || event.type === 'mouseReleased') {
+          await this.assertCoordinateNotPasswordOrOtp(mx, my);
+        }
         await this.sendSessionCdp('Input.dispatchMouseEvent', {
           type: event.type,
-          x: event.x ?? 0,
-          y: event.y ?? 0,
+          x: mx,
+          y: my,
           button: event.type === 'mouseMoved' ? (event.button ?? 'none') : (event.button ?? 'left'),
           ...(typeof event.buttons === 'number' && Number.isFinite(event.buttons) ? { buttons: event.buttons } : {}),
           clickCount: event.clickCount ?? 1,
@@ -3248,14 +3434,17 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           type: 'mouseMoved', x: event.x, y: event.y, button: event.button ?? 'none', ...buttonsField, modifiers,
         });
       } else if (event.action === 'down') {
+        await this.assertCoordinateNotPasswordOrOtp(event.x, event.y);
         await this.sendSessionCdp('Input.dispatchMouseEvent', {
           type: 'mousePressed', x: event.x, y: event.y, button, ...buttonsField, modifiers, clickCount: event.clickCount ?? 1,
         });
       } else if (event.action === 'up') {
+        await this.assertCoordinateNotPasswordOrOtp(event.x, event.y);
         await this.sendSessionCdp('Input.dispatchMouseEvent', {
           type: 'mouseReleased', x: event.x, y: event.y, button, ...buttonsField, modifiers, clickCount: event.clickCount ?? 1,
         });
       } else {
+        await this.assertCoordinateNotPasswordOrOtp(event.x, event.y);
         await this.dispatchMouseClick(event.x, event.y, {
           doubleClick: event.action === 'dblclick',
           button,
@@ -3275,6 +3464,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       return;
     }
     if (event.kind === 'key') {
+      await this.assertActiveElementNotPasswordOrOtp({ key: event.key ?? event.action });
       const modifiers = event.modifiers ?? 0;
       if (event.action === 'text') {
         await this.sendSessionCdp('Input.insertText', { text: event.text ?? '' });
@@ -3305,28 +3495,77 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     }
   }
 
+  private assertLoopbackCdpUrl(rawUrl: string, label: string): string {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error(`Invalid ${label}: ${rawUrl}`);
+    }
+    if (!isLoopbackHost(parsed.hostname)) {
+      throw new Error(`${label} must target a loopback host (127.0.0.1, [::1], or localhost), got '${parsed.hostname}'`);
+    }
+    return rawUrl;
+  }
+
+  private assertLoopbackDebuggerWsUrl(rawWsUrl: string): string {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawWsUrl);
+    } catch {
+      throw new Error(`Invalid webSocketDebuggerUrl returned by CDP endpoint: ${rawWsUrl}`);
+    }
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+      throw new Error(`Unsupported webSocketDebuggerUrl scheme '${parsed.protocol}': ${rawWsUrl}`);
+    }
+    if (!isLoopbackHost(parsed.hostname)) {
+      throw new Error(`CDP webSocketDebuggerUrl must point to a loopback host, got '${parsed.hostname}'`);
+    }
+    return rawWsUrl;
+  }
+
   private async resolveWebSocketUrl(): Promise<{ wsUrl: string; browserLevel: boolean }> {
     if (this.endpoint.startsWith('ws://') || this.endpoint.startsWith('wss://')) {
+      this.assertLoopbackDebuggerWsUrl(this.endpoint);
       const isPage = this.endpoint.includes('/devtools/page/');
       return { wsUrl: this.endpoint, browserLevel: !isPage };
     }
     if (!this.endpoint.startsWith('http://') && !this.endpoint.startsWith('https://')) {
       throw new Error(`Unsupported CDP endpoint scheme: ${this.endpoint}`);
     }
+    this.assertLoopbackCdpUrl(this.endpoint, 'CDP endpoint');
 
+    let versionWsRejection: Error | null = null;
     try {
-      const versionResp = await this.fetchImpl(`${this.endpoint}/json/version`);
+      const versionResp = await this.fetchImpl(`${this.endpoint}/json/version`, { redirect: 'error' });
+      if (versionResp.redirected) {
+        throw new Error('CDP /json/version redirect is forbidden');
+      }
       if (versionResp.ok) {
         const versionJson = await versionResp.json() as { webSocketDebuggerUrl?: unknown };
         if (typeof versionJson.webSocketDebuggerUrl === 'string' && versionJson.webSocketDebuggerUrl !== '') {
-          return { wsUrl: versionJson.webSocketDebuggerUrl, browserLevel: true };
+          let validatedWs: string;
+          try {
+            validatedWs = this.assertLoopbackDebuggerWsUrl(versionJson.webSocketDebuggerUrl);
+          } catch (wsErr) {
+            versionWsRejection = wsErr instanceof Error ? wsErr : new Error(String(wsErr));
+            throw versionWsRejection;
+          }
+          return { wsUrl: validatedWs, browserLevel: true };
         }
       }
     } catch (error) {
+      if (versionWsRejection !== null) throw versionWsRejection;
+      if (error instanceof Error && /redirect/i.test(error.message)) {
+        throw error;
+      }
       this.log('debug', `[remote-cdp] /json/version lookup fell back to /json/list: ${String(error)}`);
     }
 
-    const listResp = await this.fetchImpl(`${this.endpoint}/json/list`);
+    const listResp = await this.fetchImpl(`${this.endpoint}/json/list`, { redirect: 'error' });
+    if (listResp.redirected) {
+      throw new Error('CDP /json/list redirect is forbidden');
+    }
     if (!listResp.ok) {
       throw new Error(`CDP target discovery failed: HTTP ${listResp.status}`);
     }
@@ -3337,8 +3576,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     if (pageTarget === undefined || typeof pageTarget.webSocketDebuggerUrl !== 'string') {
       throw new Error('CDP /json/list returned no attachable page target');
     }
+    const validatedPageWs = this.assertLoopbackDebuggerWsUrl(pageTarget.webSocketDebuggerUrl);
     if (typeof pageTarget.id === 'string') this.activeTargetId = pageTarget.id;
-    return { wsUrl: pageTarget.webSocketDebuggerUrl, browserLevel: false };
+    return { wsUrl: validatedPageWs, browserLevel: false };
   }
 
   private detachSocketListeners(socket?: RemoteCdpWebSocketLike | null): void {
@@ -3502,11 +3742,8 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   private handleCdpEvent(method: string, params: Record<string, unknown>, sessionId?: string): void {
     if (method === 'Fetch.requestPaused') {
       const requestId = typeof params.requestId === 'string' ? params.requestId : '';
-      const req = params.request as { url?: string } | undefined;
-      const reqUrl = typeof req?.url === 'string' ? req.url : '';
-      const resourceType = typeof params.resourceType === 'string' ? params.resourceType : undefined;
       if (requestId !== '') {
-        void this.handleFetchRequestPaused(requestId, reqUrl, sessionId, resourceType);
+        void this.handleFetchRequestPaused(params, sessionId);
       }
       return;
     }
@@ -3523,6 +3760,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         this.attachedChildSessions.delete(detachedSessionId);
         this.fetchEnabledSessions.delete(detachedSessionId);
         this.autoAttachSessions.delete(detachedSessionId);
+        this.committedOriginBySessionId.delete(detachedSessionId);
+        this.mainFrameIdBySessionId.delete(detachedSessionId);
+        this.hostNavigationTokens.delete(detachedSessionId);
         if (info?.type === 'page' && info.targetId !== '') {
           this.targetSessions.delete(info.targetId);
           this.managedPageTargets.delete(info.targetId);
@@ -3541,6 +3781,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           this.attachedChildSessions.delete(sid);
           this.fetchEnabledSessions.delete(sid);
           this.autoAttachSessions.delete(sid);
+          this.committedOriginBySessionId.delete(sid);
+          this.mainFrameIdBySessionId.delete(sid);
+          this.hostNavigationTokens.delete(sid);
         }
       }
       return;
@@ -3610,8 +3853,32 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         break;
       }
       case 'Page.frameNavigated': {
+        const frame = params.frame as { id?: string; parentId?: string; url?: string; securityOrigin?: string } | undefined;
+        if (frame && typeof frame.url === 'string') {
+          const isMainFrame = !frame.parentId;
+          const sessionKey = sessionId ?? '__default__';
+          if (typeof frame.id === 'string' && frame.id !== '') {
+            if (isMainFrame) {
+              this.mainFrameIdBySessionId.set(sessionKey, frame.id);
+            }
+            const derivedOrigin = this.deriveCommittedOrigin(frame.url, frame.securityOrigin);
+            if (derivedOrigin !== null) {
+              this.committedOriginByFrameId.set(frame.id, derivedOrigin);
+            }
+          }
+          if (isMainFrame) {
+            this.recordCommittedOriginForSession(sessionId, frame.url, false, frame.securityOrigin);
+            for (const [tid, sid] of this.targetSessions.entries()) {
+              if (sid === sessionId) {
+                const managed = this.managedPageTargets.get(tid);
+                if (managed !== undefined && frame.url !== '') {
+                  managed.url = frame.url;
+                }
+              }
+            }
+          }
+        }
         if (isOtherTabSession) break;
-        const frame = params.frame as { parentId?: string; url?: string } | undefined;
         if (frame && !frame.parentId && typeof frame.url === 'string') {
           this.currentUrl = frame.url;
           this.refMap.clear();
@@ -3700,32 +3967,52 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       }
       case 'Network.responseReceived': {
         const resp = params.response as { status?: number; statusText?: string; url?: string; remoteIPAddress?: string } | undefined;
-        if (this.navigationPolicy.agentPrivateNetworkGuard && typeof resp?.remoteIPAddress === 'string' && resp.remoteIPAddress.trim() !== '') {
+        const reqId = typeof params.requestId === 'string' ? params.requestId : '';
+        if (typeof resp?.remoteIPAddress === 'string' && resp.remoteIPAddress.trim() !== '') {
           const rawIp = resp.remoteIPAddress.trim().replace(/^\[|\]$/g, '');
-          const parsedRemoteIp = parseIp(rawIp);
-          const respUrl = typeof resp.url === 'string' ? resp.url : '';
-          if (parsedRemoteIp !== null && (isLinkLocalOrMetadataIp(parsedRemoteIp) || isInternalIp(parsedRemoteIp))) {
-            const matchedGrant = respUrl !== '' ? matchesLocalAccessGrant(respUrl, this.localAccessGrants.values()) : null;
-            const grantAllows = matchedGrant !== null
-              && !isLinkLocalOrMetadataIp(parsedRemoteIp)
-              && (matchedGrant.scope === 'loopback' ? isLoopbackIp(parsedRemoteIp) : !isLoopbackIp(parsedRemoteIp));
-            if (!grantAllows) {
-              const reason = `DNS rebinding / private remote IP blocked (${rawIp})`;
-              this.subscriber?.navigationBlocked(respUrl || this.currentUrl, reason);
-              const reqId = typeof params.requestId === 'string' ? params.requestId : '';
-              if (reqId !== '') {
-                void this.sendCdp('Network.Interception.cancel', { requestId: reqId }, sessionId).catch(() => undefined);
+          if (reqId !== '') {
+            if (this.responseIpByNetworkId.size >= 1024) {
+              const oldest = this.responseIpByNetworkId.keys().next().value;
+              if (oldest !== undefined) this.responseIpByNetworkId.delete(oldest);
+            }
+            this.responseIpByNetworkId.set(reqId, rawIp);
+          }
+          if (this.navigationPolicy.agentPrivateNetworkGuard) {
+            const respUrl = typeof resp.url === 'string' ? resp.url : '';
+            const rebindReason = this.checkRemoteIpRebinding(respUrl, rawIp);
+            if (rebindReason !== null) {
+              const pausedFetch = reqId !== '' ? this.pausedFetchByNetworkId.get(reqId) : undefined;
+              if (pausedFetch !== undefined) {
+                this.pausedFetchByNetworkId.delete(reqId);
+                this.subscriber?.navigationBlocked(respUrl || this.currentUrl, rebindReason);
+                void this.sendCdp(
+                  'Fetch.failRequest',
+                  { requestId: pausedFetch.requestId, errorReason: 'BlockedByClient' },
+                  pausedFetch.sessionId ?? sessionId,
+                ).catch((err: unknown) => {
+                  this.log('debug', `[remote-cdp] Fetch.failRequest on responseReceived failed: ${String(err)}`);
+                });
+                break;
               }
-              void this.sendCdp('Page.stopLoading', {}, sessionId).catch(() => undefined);
-              if (params.type === 'Document') {
-                void this.sendCdp('Page.navigate', { url: 'about:blank' }, sessionId).catch(() => undefined);
+              // Fallback when response arrived before Response-stage Fetch.requestPaused:
+              // Response-stage Fetch.requestPaused will consume `responseIpByNetworkId` and invoke `Fetch.failRequest`.
+              if (!this.fetchEnabledSessions.has(sessionId ?? '__default__')) {
+                this.subscriber?.navigationBlocked(respUrl || this.currentUrl, rebindReason);
+                void this.sendCdp('Page.stopLoading', {}, sessionId).catch((err: unknown) => {
+                  this.log('debug', `[remote-cdp] Page.stopLoading fallback failed: ${String(err)}`);
+                });
+                if (params.type === 'Document') {
+                  void this.sendCdp('Page.navigate', { url: 'about:blank' }, sessionId).catch((err: unknown) => {
+                    this.log('debug', `[remote-cdp] blank fallback failed: ${String(err)}`);
+                  });
+                }
+                break;
               }
-              break;
             }
           }
         }
         if (isOtherTabSession) break;
-        const requestId = typeof params.requestId === 'string' ? params.requestId : '';
+        const requestId = reqId;
         const existing = this.networkBuffer.find(entry => entry.requestId === requestId);
         if (existing) {
           existing.status = typeof resp?.status === 'number' ? resp.status : existing.status;
@@ -3745,17 +4032,26 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         break;
       }
       case 'Network.loadingFinished': {
+        const netReqId = typeof params.requestId === 'string' ? params.requestId : '';
+        if (netReqId !== '') {
+          this.responseIpByNetworkId.delete(netReqId);
+          this.pausedFetchByNetworkId.delete(netReqId);
+        }
         if (isOtherTabSession) break;
-        const requestId = typeof params.requestId === 'string' ? params.requestId : '';
-        if (requestId !== '') {
-          this.inflightRequests.delete(requestId);
+        if (netReqId !== '') {
+          this.inflightRequests.delete(netReqId);
           this.lastNetworkActivityAt = Date.now();
         }
         break;
       }
       case 'Network.loadingFailed': {
+        const failedReqId = typeof params.requestId === 'string' ? params.requestId : '';
+        if (failedReqId !== '') {
+          this.responseIpByNetworkId.delete(failedReqId);
+          this.pausedFetchByNetworkId.delete(failedReqId);
+        }
         if (isOtherTabSession) break;
-        const requestId = typeof params.requestId === 'string' ? params.requestId : '';
+        const requestId = failedReqId;
         this.inflightRequests.delete(requestId);
         this.lastNetworkActivityAt = Date.now();
         const existing = this.networkBuffer.find(entry => entry.requestId === requestId);
@@ -3864,6 +4160,144 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     }
   }
 
+  private deriveCommittedOrigin(rawUrl: string, securityOrigin?: string): string | null {
+    const trimmed = rawUrl.trim();
+    if (trimmed === '' || trimmed.toLowerCase() === 'about:blank') {
+      if (securityOrigin === 'null') return 'null';
+      return null;
+    }
+    if (trimmed.startsWith('data:') || trimmed.startsWith('javascript:')) {
+      return 'null';
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return securityOrigin === 'null' ? 'null' : parsed.origin;
+      }
+      return 'null';
+    } catch {
+      return null;
+    }
+  }
+
+  private recordCommittedOriginForSession(
+    sessionId: string | undefined,
+    rawUrl: string,
+    clearOnBlank: boolean,
+    securityOrigin?: string,
+  ): void {
+    const key = sessionId ?? '__default__';
+    const derived = this.deriveCommittedOrigin(rawUrl, securityOrigin);
+    if (derived !== null) {
+      this.committedOriginBySessionId.set(key, derived);
+    } else if (clearOnBlank) {
+      this.committedOriginBySessionId.delete(key);
+    }
+  }
+
+  private normalizeHostNavigationKey(rawUrl: string): string | null {
+    const trimmed = rawUrl.trim();
+    if (trimmed === '') return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin.toLowerCase();
+      }
+      return parsed.href;
+    } catch {
+      return trimmed;
+    }
+  }
+
+  private allowHostInitiatedNavigation(sessionId: string | undefined, url: string, ttlMs = 15_000): void {
+    const targetKey = this.normalizeHostNavigationKey(url);
+    if (targetKey === null) return;
+    this.hostNavigationTokens.set(sessionId ?? '__default__', {
+      targetKey,
+      expiresAt: Date.now() + Math.max(500, ttlMs),
+    });
+  }
+
+  private consumeHostInitiatedNavigation(sessionId: string | undefined, url: string): boolean {
+    const key = sessionId ?? '__default__';
+    const token = this.hostNavigationTokens.get(key);
+    if (token === undefined) return false;
+    if (Date.now() > token.expiresAt) {
+      this.hostNavigationTokens.delete(key);
+      return false;
+    }
+    const reqKey = this.normalizeHostNavigationKey(url);
+    if (reqKey !== null && reqKey === token.targetKey) {
+      this.hostNavigationTokens.delete(key);
+      return true;
+    }
+    return false;
+  }
+
+  private resolveFrameInitiatorOrigin(
+    frameId: string | undefined,
+    sessionId: string | undefined,
+    requestHeaders?: Record<string, unknown>,
+  ): string | null {
+    if (typeof frameId === 'string' && frameId !== '') {
+      const byFrame = this.committedOriginByFrameId.get(frameId);
+      if (byFrame !== undefined) return byFrame;
+    }
+    const sessionKey = sessionId ?? '__default__';
+    const bySession = this.committedOriginBySessionId.get(sessionKey);
+    if (bySession !== undefined) return bySession;
+
+    if (sessionId !== undefined) {
+      const childInfo = this.attachedChildSessions.get(sessionId);
+      if (childInfo !== undefined) {
+        if (childInfo.url !== '' && childInfo.url !== 'about:blank') {
+          const fromChildUrl = this.deriveCommittedOrigin(childInfo.url);
+          if (fromChildUrl !== null) return fromChildUrl;
+        }
+        if (childInfo.parentSessionId !== undefined) {
+          const fromParent = this.committedOriginBySessionId.get(childInfo.parentSessionId);
+          if (fromParent !== undefined) return fromParent;
+        }
+      }
+    }
+
+    if (requestHeaders && typeof requestHeaders === 'object') {
+      for (const [k, v] of Object.entries(requestHeaders)) {
+        const lk = k.toLowerCase();
+        if (lk === 'origin' && typeof v === 'string' && v.trim() !== '') {
+          return v.trim();
+        }
+      }
+      for (const [k, v] of Object.entries(requestHeaders)) {
+        const lk = k.toLowerCase();
+        if (lk === 'referer' && typeof v === 'string' && v.trim() !== '') {
+          try {
+            return new URL(v.trim()).origin;
+          } catch (refErr) {
+            this.log('debug', `[remote-cdp] invalid Referer header ignored: ${String(refErr)}`);
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  private checkRemoteIpRebinding(url: string, rawIp: string): string | null {
+    const cleanedIp = rawIp.trim().replace(/^\[|\]$/g, '');
+    if (cleanedIp === '') return null;
+    const parsedRemoteIp = parseIp(cleanedIp);
+    if (parsedRemoteIp === null) return null;
+    if (!isLinkLocalOrMetadataIp(parsedRemoteIp) && !isInternalIp(parsedRemoteIp)) {
+      return null;
+    }
+    const matchedGrant = url !== '' ? matchesLocalAccessGrant(url, this.localAccessGrants.values()) : null;
+    const grantAllows = matchedGrant !== null
+      && !isLinkLocalOrMetadataIp(parsedRemoteIp)
+      && (matchedGrant.scope === 'loopback' ? isLoopbackIp(parsedRemoteIp) : !isLoopbackIp(parsedRemoteIp));
+    if (grantAllows) return null;
+    return `DNS rebinding / private remote IP blocked (${cleanedIp})`;
+  }
+
   private async syncFetchInterceptionForSession(sessionId?: string): Promise<void> {
     if (this.ws === null || this.ws.readyState !== WS_OPEN) return;
     const key = sessionId ?? '__default__';
@@ -3871,7 +4305,10 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       if (this.fetchEnabledSessions.has(key)) return;
       try {
         await this.sendCdp('Fetch.enable', {
-          patterns: [{ urlPattern: '*', requestStage: 'Request' }],
+          patterns: [
+            { urlPattern: '*', requestStage: 'Request' },
+            { urlPattern: '*', requestStage: 'Response' },
+          ],
         }, sessionId);
         this.fetchEnabledSessions.add(key);
         this.fetchInterceptionFailed = false;
@@ -3898,15 +4335,90 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   }
 
   private async handleFetchRequestPaused(
-    requestId: string,
-    url: string,
+    params: Record<string, unknown>,
     sessionId?: string,
-    resourceType?: string,
   ): Promise<void> {
+    const requestId = typeof params.requestId === 'string' ? params.requestId : '';
+    if (requestId === '') return;
+    const req = (params.request ?? {}) as { url?: string; headers?: Record<string, unknown> };
+    const url = typeof req.url === 'string' ? req.url : '';
+    const resourceType = typeof params.resourceType === 'string' ? params.resourceType : undefined;
+    const frameId = typeof params.frameId === 'string' ? params.frameId : undefined;
+    const networkId = typeof params.networkId === 'string' && params.networkId !== '' ? params.networkId : requestId;
+    const isRedirect = typeof params.redirectedRequestId === 'string' && params.redirectedRequestId !== '';
+    const responseStatusCode = typeof params.responseStatusCode === 'number' ? params.responseStatusCode : undefined;
+    const isResponseStage = responseStatusCode !== undefined
+      || params.responseErrorReason !== undefined
+      || Array.isArray(params.responseHeaders);
+
+    const sessionKey = sessionId ?? '__default__';
+    const childInfo = sessionId !== undefined ? this.attachedChildSessions.get(sessionId) : undefined;
+    const knownMainFrameId = this.mainFrameIdBySessionId.get(sessionKey);
+    const isChildNonPage = childInfo !== undefined && childInfo.type !== 'page';
+    const isTopLevelDocument = resourceType === 'Document'
+      && !isChildNonPage
+      && (knownMainFrameId === undefined || frameId === undefined || frameId === knownMainFrameId);
+
+    if (isResponseStage) {
+      this.pausedFetchByNetworkId.delete(networkId);
+      let responseDenyReason: string | null = null;
+      if (this.navigationPolicy.agentPrivateNetworkGuard) {
+        const rawRemoteIp = this.responseIpByNetworkId.get(networkId)
+          ?? (typeof params.remoteIPAddress === 'string' ? params.remoteIPAddress : undefined);
+        this.responseIpByNetworkId.delete(networkId);
+        if (typeof rawRemoteIp === 'string' && rawRemoteIp !== '') {
+          responseDenyReason = this.checkRemoteIpRebinding(url, rawRemoteIp);
+        }
+        if (
+          responseDenyReason === null
+          && responseStatusCode !== undefined
+          && (responseStatusCode === 301 || responseStatusCode === 302 || responseStatusCode === 303
+            || responseStatusCode === 307 || responseStatusCode === 308)
+          && Array.isArray(params.responseHeaders)
+        ) {
+          const locHeader = (params.responseHeaders as Array<{ name?: string; value?: string }>)
+            .find(h => typeof h?.name === 'string' && h.name.toLowerCase() === 'location');
+          if (typeof locHeader?.value === 'string' && locHeader.value.trim() !== '') {
+            try {
+              const redirectTarget = new URL(locHeader.value.trim(), url).href;
+              const redirectGrant = matchesLocalAccessGrant(redirectTarget, this.localAccessGrants.values());
+              responseDenyReason = checkCrossAddressSpaceAccess({
+                targetUrl: redirectTarget,
+                targetAddressSpace: redirectGrant?.scope,
+                initiator: url,
+                isMainFrame: isTopLevelDocument,
+                isRedirect: true,
+                matchedGrant: redirectGrant,
+              }) ?? await this.evaluateUrlPolicy(redirectTarget, false);
+            } catch {
+              responseDenyReason = 'invalid redirect Location URL';
+            }
+          }
+        }
+      }
+      if (responseDenyReason !== null) {
+        this.subscriber?.navigationBlocked(url, responseDenyReason);
+        try {
+          await this.sendCdp('Fetch.failRequest', {
+            requestId,
+            errorReason: 'BlockedByClient',
+          }, sessionId);
+        } catch (error) {
+          this.log('debug', `[remote-cdp] Fetch.failRequest (Response stage) failed: ${String(error)}`);
+        }
+        return;
+      }
+      try {
+        await this.sendCdp('Fetch.continueRequest', { requestId }, sessionId);
+      } catch (error) {
+        this.log('debug', `[remote-cdp] Fetch.continueRequest (Response stage) failed: ${String(error)}`);
+      }
+      return;
+    }
+
     let reason: string | null = null;
     if (this.navigationPolicy.agentPrivateNetworkGuard) {
-      const isSubresource = resourceType !== undefined && resourceType !== 'Document';
-      if (isSubresource && (url.startsWith('data:') || url.startsWith('blob:'))) {
+      if (!isTopLevelDocument && (url.startsWith('data:') || url.startsWith('blob:'))) {
         reason = null;
       } else {
         const normalizedUrl = url.startsWith('ws://')
@@ -3914,10 +4426,30 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           : url.startsWith('wss://')
             ? `https://${url.slice(6)}`
             : url;
-        reason = await this.evaluateUrlPolicy(normalizedUrl, false);
+        const isHostTopLevel = isTopLevelDocument
+          && !isRedirect
+          && this.consumeHostInitiatedNavigation(sessionId, normalizedUrl);
+        const matchedGrant = matchesLocalAccessGrant(normalizedUrl, this.localAccessGrants.values());
+        if (!isHostTopLevel) {
+          const initiatorOrigin = this.resolveFrameInitiatorOrigin(frameId, sessionId, req.headers);
+          if (!isTopLevelDocument || isRedirect || matchedGrant !== null || initiatorOrigin !== null) {
+            reason = checkCrossAddressSpaceAccess({
+              targetUrl: normalizedUrl,
+              targetAddressSpace: matchedGrant?.scope,
+              initiator: initiatorOrigin,
+              isMainFrame: isTopLevelDocument,
+              isRedirect: isRedirect || (isTopLevelDocument && initiatorOrigin !== null),
+              matchedGrant,
+            });
+          }
+        }
+        if (reason === null) {
+          reason = await this.evaluateUrlPolicy(normalizedUrl, false);
+        }
       }
     }
     if (reason !== null) {
+      this.pausedFetchByNetworkId.delete(networkId);
       this.subscriber?.navigationBlocked(url, reason);
       try {
         await this.sendCdp('Fetch.failRequest', {
@@ -3929,9 +4461,15 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       }
       return;
     }
+    if (this.pausedFetchByNetworkId.size >= 1024) {
+      const oldest = this.pausedFetchByNetworkId.keys().next().value;
+      if (oldest !== undefined) this.pausedFetchByNetworkId.delete(oldest);
+    }
+    this.pausedFetchByNetworkId.set(networkId, { requestId, ...(sessionId !== undefined ? { sessionId } : {}) });
     try {
       await this.sendCdp('Fetch.continueRequest', { requestId }, sessionId);
     } catch (error) {
+      this.pausedFetchByNetworkId.delete(networkId);
       this.log('debug', `[remote-cdp] Fetch.continueRequest failed: ${String(error)}`);
     }
   }
@@ -4006,8 +4544,39 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       targetId !== this.activeTargetId;
 
     try {
+      if (isPopupPage) {
+        let popupCount = 0;
+        for (const entry of this.managedPageTargets.values()) {
+          if (entry.openerTabId !== undefined) popupCount += 1;
+        }
+        if (popupCount >= 4) {
+          this.log('warn', `[remote-cdp] blocked popup target ${targetId} exceeding max popup limit (4)`);
+          await this.closeTargetFailClosed(targetId, childSessionId);
+          return;
+        }
+        const openerTargetId = openerId ?? this.activeTargetId ?? undefined;
+        const openerSessionId = openerTargetId !== undefined ? this.targetSessions.get(openerTargetId) : undefined;
+        const inheritedOrigin =
+          (openerSessionId !== undefined ? this.committedOriginBySessionId.get(openerSessionId) : undefined)
+          ?? (parentSessionId !== undefined ? this.committedOriginBySessionId.get(parentSessionId) : undefined)
+          ?? this.committedOriginBySessionId.get(this.activeSessionId ?? '__default__');
+        if (inheritedOrigin !== undefined) {
+          this.committedOriginBySessionId.set(childSessionId, inheritedOrigin);
+        }
+      }
+
       if (isPopupPage && this.navigationPolicy.agentPrivateNetworkGuard && targetUrl !== '' && targetUrl !== 'about:blank') {
-        const navDenyReason = await this.evaluateUrlPolicy(targetUrl, false);
+        const inheritedInitiator = this.committedOriginBySessionId.get(childSessionId) ?? null;
+        const matchedPopupGrant = matchesLocalAccessGrant(targetUrl, this.localAccessGrants.values());
+        const lnaReason = checkCrossAddressSpaceAccess({
+          targetUrl,
+          targetAddressSpace: matchedPopupGrant?.scope,
+          initiator: inheritedInitiator,
+          isMainFrame: true,
+          isRedirect: true,
+          matchedGrant: matchedPopupGrant,
+        });
+        const navDenyReason = lnaReason ?? await this.evaluateUrlPolicy(targetUrl, false);
         if (navDenyReason !== null) {
           this.subscriber?.navigationBlocked(targetUrl, navDenyReason);
           await this.closeTargetFailClosed(targetId, childSessionId);
@@ -4019,7 +4588,12 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         try {
           await this.sendCdp(
             'Fetch.enable',
-            { patterns: [{ urlPattern: '*', requestStage: 'Request' }] },
+            {
+              patterns: [
+                { urlPattern: '*', requestStage: 'Request' },
+                { urlPattern: '*', requestStage: 'Response' },
+              ],
+            },
             childSessionId,
           );
           this.fetchEnabledSessions.add(childSessionId);
@@ -4037,6 +4611,14 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       }
 
       if (targetType === 'iframe') {
+        if (targetUrl !== '' && targetUrl !== 'about:blank') {
+          this.recordCommittedOriginForSession(childSessionId, targetUrl, false);
+        } else if (parentSessionId !== undefined) {
+          const parentOrigin = this.committedOriginBySessionId.get(parentSessionId);
+          if (parentOrigin !== undefined) {
+            this.committedOriginBySessionId.set(childSessionId, parentOrigin);
+          }
+        }
         for (const domain of ['Runtime.enable', 'DOM.enable', 'Accessibility.enable', 'Page.enable']) {
           try {
             await this.sendCdp(domain, {}, childSessionId);
@@ -4150,6 +4732,38 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.subscriber?.downloadStarted?.(url, filename, savePath);
   }
 
+  async cancelDownload(options: {
+    guid?: string | null;
+    url?: string | null;
+    filename?: string | null;
+    savePath?: string | null;
+  }): Promise<boolean> {
+    let cancelledAny = false;
+    for (const [guid, tracked] of [...this.activeDownloads.entries()]) {
+      const matchGuid = options.guid != null && options.guid !== '' && guid === options.guid;
+      const matchSavePath = options.savePath != null && options.savePath !== '' && tracked.savePath === options.savePath;
+      const matchUrl = options.url != null && options.url !== '' && tracked.url === options.url;
+      const matchFilename = options.filename != null && options.filename !== '' && tracked.filename === options.filename;
+      if (matchGuid || matchSavePath || matchUrl || (options.url == null && matchFilename)) {
+        this.activeDownloads.delete(guid);
+        this.blockedDownloadGuids.add(guid);
+        cancelledAny = true;
+        try {
+          await this.sendCdp('Browser.cancelDownload', { guid });
+        } catch (cancelErr) {
+          this.log('warn', `[remote-cdp] Browser.cancelDownload failed for ${guid}: ${String(cancelErr)}`);
+        }
+        this.subscriber?.downloadFinished?.(tracked.url, tracked.savePath, false, {
+          guid,
+          filename: tracked.filename,
+          state: 'canceled',
+          receivedBytes: 0,
+        });
+      }
+    }
+    return cancelledAny;
+  }
+
   private handleDownloadProgress(params: Record<string, unknown>): void {
     const guid = typeof params.guid === 'string' ? params.guid : '';
     const state = typeof params.state === 'string' ? params.state : '';
@@ -4162,6 +4776,44 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       return;
     }
 
+    const receivedBytes = typeof params.receivedBytes === 'number' && Number.isFinite(params.receivedBytes)
+      ? params.receivedBytes
+      : undefined;
+    const totalBytes = typeof params.totalBytes === 'number' && Number.isFinite(params.totalBytes)
+      ? params.totalBytes
+      : undefined;
+    const reportedFilePath =
+      typeof params.filePath === 'string' && params.filePath.trim() !== ''
+        ? params.filePath.trim()
+        : null;
+
+    if (
+      (receivedBytes !== undefined && receivedBytes > MAX_BROWSER_DOWNLOAD_BYTES)
+      || (totalBytes !== undefined && totalBytes > 0 && totalBytes > MAX_BROWSER_DOWNLOAD_BYTES)
+    ) {
+      const tracked = this.activeDownloads.get(guid);
+      this.activeDownloads.delete(guid);
+      this.blockedDownloadGuids.add(guid);
+      const url = tracked?.url ?? this.currentUrl;
+      const filename = tracked?.filename ?? guid;
+      const quarantinePath = reportedFilePath ?? tracked?.savePath ?? null;
+      this.log(
+        'warn',
+        `[remote-cdp] aborted download exceeding ${MAX_BROWSER_DOWNLOAD_BYTES} bytes (rx=${String(receivedBytes)}, total=${String(totalBytes)}): ${filename}`,
+      );
+      void this.sendCdp('Browser.cancelDownload', { guid }).catch((cancelErr: unknown) => {
+        this.log('warn', `[remote-cdp] Browser.cancelDownload on size_exceeded failed for ${guid}: ${String(cancelErr)}`);
+      });
+      this.subscriber?.downloadFinished?.(url, quarantinePath, false, {
+        guid,
+        filename,
+        state: 'size_exceeded',
+        ...(receivedBytes !== undefined ? { receivedBytes } : {}),
+        ...(totalBytes !== undefined ? { totalBytes } : {}),
+      });
+      return;
+    }
+
     if (state !== 'completed' && state !== 'canceled') {
       return;
     }
@@ -4170,17 +4822,8 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.activeDownloads.delete(guid);
     const url = tracked?.url ?? this.currentUrl;
     const filename = tracked?.filename ?? guid;
-    const reportedFilePath =
-      typeof params.filePath === 'string' && params.filePath.trim() !== ''
-        ? params.filePath.trim()
-        : null;
-    const finalPath = state === 'completed' ? (reportedFilePath ?? tracked?.savePath ?? null) : null;
-    const receivedBytes = typeof params.receivedBytes === 'number' && Number.isFinite(params.receivedBytes)
-      ? params.receivedBytes
-      : undefined;
-    const totalBytes = typeof params.totalBytes === 'number' && Number.isFinite(params.totalBytes)
-      ? params.totalBytes
-      : undefined;
+    const candidatePath = reportedFilePath ?? tracked?.savePath ?? null;
+    const finalPath = state === 'completed' ? candidatePath : candidatePath;
 
     this.subscriber?.downloadFinished?.(url, finalPath, state === 'completed', {
       guid,
@@ -4388,6 +5031,12 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           ];
           if (probes.some(p => p !== '' && re.test(p))) {
             return { sensitive: true, tagName: tag, inputType: type };
+          }
+          if (tag === 'INPUT' && Number(el.getAttribute('maxlength')) === 1) {
+            const scope = el.closest ? (el.closest('form, [role="group"], fieldset, div') || el.parentElement) : el.parentElement;
+            if (scope && scope.querySelectorAll && scope.querySelectorAll('input[maxlength="1"]').length >= 4) {
+              return { sensitive: true, tagName: tag, inputType: 'otp-single-char' };
+            }
           }
         }
         return { sensitive: false, tagName: tag, inputType: type };

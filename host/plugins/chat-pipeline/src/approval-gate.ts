@@ -45,12 +45,24 @@ export interface ToolHookContext {
   cancellation: AbortSignal | null; memoryEnabled: boolean; ragEnabled: boolean; webSearchEnabled: boolean;
   /** Optional exact-origin allowlist (`https://host[:port]`) exempt from HIGH_CONFIDENTIALITY outbound escalation. */
   egressAllowlistOrigins?: readonly string[] | null;
+  /** Optional runtime-verified active browser tab origin (`https://host[:port]`), never derived from untrusted tool arguments. */
+  activeBrowserOrigin?: string | null;
 }
 
 const HIGH_CONFIDENTIALITY_TTL_MS = 60 * 60 * 1000;
 const HIGH_CONFIDENTIALITY_MAX_ENTRIES = 256;
-/** Session-scoped taint map (`sessionId` -> source) so confidentiality escalation persists across turns. */
-const highConfidentialityTurns = new Map<string, { source: string; at: number }>();
+const HIGH_CONFIDENTIALITY_TAINT_SYMBOL = Symbol.for('dstu.chatPipeline.highConfidentialityTurns');
+/** Process-shared session-scoped taint map (`sessionId` -> source) so confidentiality escalation persists across turns & subagents. */
+const highConfidentialityTurns: Map<string, { source: string; at: number }> = (() => {
+  const carrier = globalThis as Record<symbol, unknown>;
+  const existing = carrier[HIGH_CONFIDENTIALITY_TAINT_SYMBOL];
+  if (existing instanceof Map) {
+    return existing as Map<string, { source: string; at: number }>;
+  }
+  const created = new Map<string, { source: string; at: number }>();
+  carrier[HIGH_CONFIDENTIALITY_TAINT_SYMBOL] = created;
+  return created;
+})();
 const sessionTaintKey = (sessionId: string) => sessionId;
 
 const LOCAL_PRIVATE_READ_TOOLS = new Set([
@@ -83,6 +95,11 @@ const OUTBOUND_SENSITIVE_TOOLS = new Set([
   'browser_select_option',
   'browser_file_upload',
   'browser_batch',
+  'browser_back',
+  'browser_hover',
+  'browser_scroll',
+  'browser_save_page',
+  'webpage_save',
   'web_fetch',
   'web_search',
 ]);
@@ -134,16 +151,42 @@ function normalizeExactOrigin(rawUrl: string): string | null {
   }
 }
 
-function extractTargetOrigin(args: JsonValue): string | null {
-  if (!isObject(args)) return null;
-  const raw = typeof args.url === 'string'
-    ? args.url
-    : typeof args.target_url === 'string'
-      ? args.target_url
-      : typeof args.origin === 'string'
-        ? args.origin
-        : null;
-  return raw === null ? null : normalizeExactOrigin(raw);
+/**
+ * Extracts target origin ONLY from tools/branches that genuinely perform top-level URL navigation.
+ * Interactive or history/tab-switch tools (`browser_type`, `browser_click`, `browser_press_key`,
+ * `browser_tabs(switch)`, `browser_navigate(back/forward/reload)`, etc.) MUST NEVER trust a forged
+ * `args.url`; they may only match `allowlistedOrigins` via a runtime-verified `runtimeActiveOrigin`.
+ */
+export function extractTargetOrigin(
+  toolName: string,
+  args: JsonValue,
+  runtimeActiveOrigin?: string | null,
+): string | null {
+  const shortName = canonicalShortName(toolName);
+  if (shortName === 'web_fetch' || shortName === 'browser_open') {
+    if (!isObject(args) || typeof args.url !== 'string') return null;
+    return normalizeExactOrigin(args.url);
+  }
+  if (shortName === 'browser_navigate') {
+    if (!isObject(args)) return null;
+    const rawAction = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+    if (rawAction !== '' && rawAction !== 'goto') {
+      return typeof runtimeActiveOrigin === 'string' ? normalizeExactOrigin(runtimeActiveOrigin) : null;
+    }
+    return typeof args.url === 'string' ? normalizeExactOrigin(args.url) : null;
+  }
+  if (shortName === 'browser_tabs') {
+    if (!isObject(args)) return null;
+    const rawAction = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+    if (rawAction === 'new') {
+      return typeof args.url === 'string' ? normalizeExactOrigin(args.url) : null;
+    }
+    return null;
+  }
+  if (shortName === 'web_search' || shortName === 'webpage_save') {
+    return null;
+  }
+  return typeof runtimeActiveOrigin === 'string' ? normalizeExactOrigin(runtimeActiveOrigin) : null;
 }
 
 /**
@@ -155,12 +198,13 @@ export function isOutboundSensitiveTool(
   args: JsonValue,
   allowlistedOrigins?: readonly string[] | null,
   isExternalMcp = false,
+  runtimeActiveOrigin?: string | null,
 ): boolean {
   if (isExternalMcp) return true;
   const shortName = canonicalShortName(toolName);
   if (!OUTBOUND_SENSITIVE_TOOLS.has(shortName)) return false;
   if (allowlistedOrigins && allowlistedOrigins.length > 0) {
-    const targetOrigin = extractTargetOrigin(args);
+    const targetOrigin = extractTargetOrigin(shortName, args, runtimeActiveOrigin);
     if (targetOrigin !== null) {
       const normalized = new Set(
         allowlistedOrigins.map(origin => normalizeExactOrigin(origin) ?? origin.trim().toLowerCase()),
@@ -415,7 +459,13 @@ export class ApprovalGateHook {
     }
     const confidentialitySource = highConfidentialitySource(ctx.sessionId, ctx.messageId);
     const confidentialityEscalated = confidentialitySource !== null
-      && isOutboundSensitiveTool(call.name, call.arguments, ctx.egressAllowlistOrigins, isExternalMcp);
+      && isOutboundSensitiveTool(
+        call.name,
+        call.arguments,
+        ctx.egressAllowlistOrigins,
+        isExternalMcp,
+        ctx.activeBrowserOrigin,
+      );
     if (confidentialityEscalated) {
       log.info(`[ChatV2::pipeline] HIGH_CONFIDENTIALITY taint in this turn (${confidentialitySource}): escalating outbound tool '${call.name}' to high-sensitivity approval`);
     }

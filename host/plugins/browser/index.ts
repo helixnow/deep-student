@@ -31,10 +31,11 @@ import {
 import { doSearch, hasValidKeys, loadToolConfig, toolConfigFromEnv } from '../mcp/api.ts';
 import { createWebSearchToolRegistry } from '../mcp/api.ts';
 import type { SearchInput, SearchResult, ToolConfig } from '../mcp/api.ts';
+import { isSafeRemoteUrl } from '../../platform/net-policy/node.ts';
 import { networkProbe } from './src/network-probe.ts';
 import { BrowserRuntimeService, type BrowserPlatform } from './src/browser-service.ts';
 import { BrowserDatabase } from './src/database.ts';
-import { ShellBrowserSurface } from './src/surface-host.ts';
+import { CONTEXT_MENU_LEARNING_ACTION_EVENT, ShellBrowserSurface } from './src/surface-host.ts';
 import { BrowserFailure } from './src/error.ts';
 import { mapBrowserError, stateResult, type JsonValue } from './src/command-result.ts';
 import { BROWSER_CONTENT_LABEL } from './src/session.ts';
@@ -124,8 +125,54 @@ export default definePlugin({
     });
     const featureFlagEnabled = (name: string): boolean => flagCommands.isFeatureEnabled({ featureName: name });
     const platform = ctx.app.platform as BrowserPlatform;
-    const surface = ctx.get('browserSurface')
-      ?? new ShellBrowserSurface(ctx.shell, platform, ctx.backendEvents);
+    const injectedSurface = ctx.get('browserSurface');
+    const rawSurface = injectedSurface ?? new ShellBrowserSurface(ctx.shell, platform, ctx.backendEvents);
+    const surface = injectedSurface !== undefined
+      ? rawSurface
+      : new Proxy(rawSurface, {
+        get(target, prop, receiver) {
+          if (prop === 'subscribe') {
+            return (callbacks: Record<string, unknown>) => {
+              const wrappedCallbacks = {
+                ...callbacks,
+                // Suppress stripped contextMenuLearningAction from ShellBrowserSurface when backendEvents carries full fields.
+                ...(ctx.backendEvents !== undefined && typeof callbacks.contextMenuLearningAction === 'function'
+                  ? { contextMenuLearningAction: undefined }
+                  : {}),
+              };
+              const unsubInner = target.subscribe(wrappedCallbacks as Parameters<typeof target.subscribe>[0]);
+              let activeRichHandler: ((arg: Record<string, unknown>) => void) | null =
+                typeof callbacks.contextMenuLearningAction === 'function'
+                  ? (callbacks.contextMenuLearningAction as (arg: Record<string, unknown>) => void)
+                  : null;
+              if (ctx.backendEvents !== undefined && activeRichHandler !== null) {
+                ctx.backendEvents.listen(CONTEXT_MENU_LEARNING_ACTION_EVENT, (payload, source) => {
+                  if (activeRichHandler === null) return;
+                  if (source?.native !== true || source.webview !== BROWSER_CONTENT_LABEL) return;
+                  const rec = (payload ?? {}) as Record<string, unknown>;
+                  if (typeof rec.action !== 'string' || typeof rec.selectionText !== 'string') return;
+                  activeRichHandler({
+                    action: rec.action,
+                    selectionText: rec.selectionText,
+                    ...(typeof rec.selectionMarkdown === 'string' ? { selectionMarkdown: rec.selectionMarkdown } : {}),
+                    ...(typeof rec.highlightUrl === 'string' ? { highlightUrl: rec.highlightUrl } : {}),
+                    pageUrl: typeof rec.pageUrl === 'string' ? rec.pageUrl : (typeof rec.url === 'string' ? rec.url : null),
+                    pageTitle: typeof rec.pageTitle === 'string' ? rec.pageTitle : (typeof rec.title === 'string' ? rec.title : null),
+                    url: typeof rec.url === 'string' ? rec.url : (typeof rec.pageUrl === 'string' ? rec.pageUrl : null),
+                    title: typeof rec.title === 'string' ? rec.title : (typeof rec.pageTitle === 'string' ? rec.pageTitle : null),
+                  });
+                });
+              }
+              return () => {
+                activeRichHandler = null;
+                unsubInner();
+              };
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
     const browserService = new BrowserRuntimeService({
       db: new BrowserDatabase({
         database: name => ctx.storage.database(name),
@@ -133,6 +180,11 @@ export default definePlugin({
       }),
       settings: ctx.settings,
       surface,
+      ...(injectedSurface === undefined ? {
+        cancelDownload: async ({ url, filename, savePath }) => {
+          await ctx.shell.request('browser.cancelDownload', { url, filename, savePath });
+        },
+      } : {}),
       platform,
       featureFlags: { isEnabled: featureFlagEnabled },
       emit: (event, payload) => { ctx.backendEvents.emit(event, payload); },
@@ -969,7 +1021,15 @@ export default definePlugin({
         if (!url.startsWith('http://') && !url.startsWith('https://')) {
           throw new CommandError(`仅支持 http/https URL: ${url}`);
         }
-        return networkProbe(url, method, timeoutMs);
+        const customLookup = ctx.get('networkProbeLookup' as never) as
+          | ((hostname: string) => Promise<ReadonlyArray<{ readonly address: string } | string>>)
+          | undefined;
+        return networkProbe(url, method, timeoutMs, undefined, {
+          isSafeUrl: targetUrl => isSafeRemoteUrl(targetUrl, {
+            allowLoopback: false,
+            ...(customLookup !== undefined ? { lookup: customLookup } : {}),
+          }),
+        });
       });
   },
 });

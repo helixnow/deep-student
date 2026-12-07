@@ -276,9 +276,17 @@ export function checkCrossAddressSpaceAccess(input: CrossAddressSpaceCheckInput)
   if (targetSpace === 'public') return null;
 
   const rawInitiator = input.initiator?.trim() ?? '';
-  const hasInitiator = rawInitiator !== '' && rawInitiator !== 'null';
+  const isExplicitOpaqueNull = rawInitiator === 'null';
+  const hasInitiator = rawInitiator !== '' && !isExplicitOpaqueNull;
+
+  if (isExplicitOpaqueNull && input.matchedGrant) {
+    return `opaque 'null' initiator is not allowed to access granted ${targetSpace} origin '${targetNormalized.origin}'`;
+  }
 
   if (input.isRedirect) {
+    if (isExplicitOpaqueNull) {
+      return `cross-address-space redirect from opaque 'null' origin to ${targetSpace} target is blocked`;
+    }
     if (!hasInitiator) return null;
     const initiatorNormalized = normalizeHttpOrWsOrigin(rawInitiator);
     if (initiatorNormalized !== null && initiatorNormalized.origin === targetNormalized.origin) {

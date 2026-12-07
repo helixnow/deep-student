@@ -497,7 +497,10 @@ describe('RemoteCdpBrowserSurface', () => {
 
     const fetchEnable = sockets[0]!.sent.find(m => m.method === 'Fetch.enable');
     expect(fetchEnable?.params).toEqual({
-      patterns: [{ urlPattern: '*', requestStage: 'Request' }],
+      patterns: [
+        { urlPattern: '*', requestStage: 'Request' },
+        { urlPattern: '*', requestStage: 'Response' },
+      ],
     });
     await expect(surface.navigate('http://169.254.169.254/latest/meta-data/')).rejects.toThrow(/navigation_blocked/);
 

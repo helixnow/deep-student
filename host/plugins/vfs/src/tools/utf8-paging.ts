@@ -61,39 +61,116 @@ export function pageUtf8Text(text: string, offset: number, maxBytes: number): Ut
   return { content, offset, returned_bytes: end - offset, next_offset: end, eof, truncated: !eof };
 }
 
+export const PAGED_CONTENT_WRAPPER_SYMBOL: unique symbol = Symbol.for('dstu.vfs.pagedContentWrapper');
+
+export interface PagedContentWrapperSpec {
+  readonly rawContent: string;
+  readonly wrap: (rawSlice: string) => string;
+}
+
+export function attachPagedContentWrapper(
+  output: Record<string, unknown>,
+  spec: PagedContentWrapperSpec,
+): void {
+  Object.defineProperty(output, PAGED_CONTENT_WRAPPER_SYMBOL, {
+    value: spec,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+}
+
+function readPagedContentWrapper(output: Record<string, unknown>): PagedContentWrapperSpec | null {
+  const candidate = (output as Record<symbol, unknown>)[PAGED_CONTENT_WRAPPER_SYMBOL];
+  if (candidate !== null && typeof candidate === 'object') {
+    const rec = candidate as { rawContent?: unknown; wrap?: unknown };
+    if (typeof rec.rawContent === 'string' && typeof rec.wrap === 'function') {
+      return { rawContent: rec.rawContent, wrap: rec.wrap as (rawSlice: string) => string };
+    }
+  }
+  return null;
+}
+
 export function serializedCharLen(value: unknown): number { return [...JSON.stringify(value)].length; }
 
-export function applyPagingFields(output: Record<string, unknown>, contentKey: string, content: string, offset: number, totalBytes: number): void {
-  const returnedBytes = encodeUtf8(content).length; const nextOffset = offset + returnedBytes; const eof = nextOffset >= totalBytes;
-  output[contentKey] = content; output.offset = offset; output.returned_bytes = returnedBytes; output.next_offset = nextOffset;
-  output.eof = eof; output.truncated = !eof;
-  if (Object.hasOwn(output, 'contentLength')) output.contentLength = returnedBytes;
+export function applyPagingFields(
+  output: Record<string, unknown>,
+  contentKey: string,
+  content: string,
+  offset: number,
+  totalBytes: number,
+  wrap?: (rawSlice: string) => string,
+): void {
+  const returnedBytes = encodeUtf8(content).length;
+  const nextOffset = offset + returnedBytes;
+  const eof = nextOffset >= totalBytes;
+  const exposedContent = wrap !== undefined ? wrap(content) : content;
+  output[contentKey] = exposedContent;
+  output.offset = offset;
+  output.returned_bytes = returnedBytes;
+  output.next_offset = nextOffset;
+  output.eof = eof;
+  output.truncated = !eof;
+  if (Object.hasOwn(output, 'contentLength')) output.contentLength = encodeUtf8(exposedContent).length;
   if (Object.hasOwn(output, 'contentTruncated')) output.contentTruncated = !eof;
 }
 
-export function fitPagedContentToBudget(output: Record<string, unknown>, contentKey: string, offset: number, totalBytes: number, budget: number): boolean {
-  const original = output[contentKey];
-  if (typeof original !== 'string') return serializedCharLen(output) <= budget;
-  applyPagingFields(output, contentKey, original, offset, totalBytes);
+export function fitPagedContentToBudget(
+  output: Record<string, unknown>,
+  contentKey: string,
+  offset: number,
+  totalBytes: number,
+  budget: number,
+): boolean {
+  const wrapper = readPagedContentWrapper(output);
+  const originalRaw = wrapper !== null ? wrapper.rawContent : output[contentKey];
+  const wrapFn = wrapper?.wrap;
+  if (typeof originalRaw !== 'string') return serializedCharLen(output) <= budget;
+
+  applyPagingFields(output, contentKey, originalRaw, offset, totalBytes, wrapFn);
   if (serializedCharLen(output) <= budget) return true;
-  applyPagingFields(output, contentKey, '', offset, totalBytes);
-  if (serializedCharLen(output) > budget) { applyPagingFields(output, contentKey, original, offset, totalBytes); return false; }
-  const chars = [...original]; let best = 0; let low = 0; let high = chars.length;
+
+  applyPagingFields(output, contentKey, '', offset, totalBytes, wrapFn);
+  if (serializedCharLen(output) > budget) {
+    applyPagingFields(output, contentKey, originalRaw, offset, totalBytes, wrapFn);
+    return false;
+  }
+
+  const chars = [...originalRaw];
+  let best = 0;
+  let low = 0;
+  let high = chars.length;
   while (low <= high) {
     const mid = low + Math.floor((high - low) / 2);
-    applyPagingFields(output, contentKey, chars.slice(0, mid).join(''), offset, totalBytes);
+    applyPagingFields(output, contentKey, chars.slice(0, mid).join(''), offset, totalBytes, wrapFn);
     if (serializedCharLen(output) <= budget) {
       best = mid;
       if (mid === chars.length) break;
       low = mid + 1;
-    } else if (mid === 0) { best = 0; break; }
-    else high = mid - 1;
+    } else if (mid === 0) {
+      best = 0;
+      break;
+    } else {
+      high = mid - 1;
+    }
   }
-  if (best === 0 && original !== '') { applyPagingFields(output, contentKey, original, offset, totalBytes); return false; }
-  applyPagingFields(output, contentKey, chars.slice(0, best).join(''), offset, totalBytes);
+  if (best === 0 && originalRaw !== '') {
+    applyPagingFields(output, contentKey, originalRaw, offset, totalBytes, wrapFn);
+    return false;
+  }
+  const finalRawSlice = chars.slice(0, best).join('');
+  applyPagingFields(output, contentKey, finalRawSlice, offset, totalBytes, wrapFn);
+  if (wrapper !== null) {
+    attachPagedContentWrapper(output, { rawContent: finalRawSlice, wrap: wrapper.wrap });
+  }
   return true;
 }
 
-export function fitPagedReadToDefaultBudget(output: Record<string, unknown>, contentKey: string, offset: number, totalBytes: number): boolean {
+export function fitPagedReadToDefaultBudget(
+  output: Record<string, unknown>,
+  contentKey: string,
+  offset: number,
+  totalBytes: number,
+): boolean {
   return fitPagedContentToBudget(output, contentKey, offset, totalBytes, DEFAULT_TOOL_RESULT_CHAR_BUDGET - 400);
 }

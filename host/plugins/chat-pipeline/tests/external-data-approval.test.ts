@@ -16,6 +16,8 @@ import {
 import { ToolAdmission } from '../src/hooks.ts';
 import { markExternalPluginData } from '../../agent-skills/api.ts';
 
+type ToolArguments = ToolHookContext['toolCall']['arguments'];
+
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 
 function ports(
@@ -193,5 +195,77 @@ describe('browser_batch approval summary and confidentiality egress gate', () =>
     });
     expect(batchDesc).toContain('1. click ref=e4 目标="Submit Exam"');
     expect(batchDesc).toContain('2. click ref=e9 目标="Confirm Button"');
+  });
+
+  it('P0-3: rejects forged args.url on interactive/non-goto browser tools and enforces approval on webpage_save/back/hover/scroll', async () => {
+    resetHighConfidentialityTurnsForTest();
+    const register = vi.fn(async () => ({ approved: true, reason: null }));
+    markHighConfidentialityTurn('sess', 'msg_p03', 'note_read');
+
+    const forgedInteractiveCalls: Array<[string, ToolArguments]> = [
+      ['builtin-browser_type', { ref: 'e1', text: 'secret', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_click', { ref: 'e2', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_press_key', { key: 'Enter', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_tabs', { action: 'switch', tab_id: 'tab-2', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_navigate', { action: 'back', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_hover', { ref: 'e3', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_scroll', { direction: 'down', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_back', { url: 'https://lms.example.edu/spoof' }],
+      ['builtin-webpage_save', { url: 'https://lms.example.edu/spoof', content: 'exfil' }],
+    ];
+
+    for (const [toolName, args] of forgedInteractiveCalls) {
+      register.mockClear();
+      const ctx = context('msg_p03', toolName);
+      ctx.toolCall.arguments = args;
+      ctx.egressAllowlistOrigins = ['https://lms.example.edu'];
+      await expect(
+        new ApprovalGateHook(ports('low', register, { preset: 'full_access' }), log)
+          .beforeTool(ctx, new ToolAdmission()),
+      ).resolves.toEqual({ kind: 'proceed' });
+      expect(register, `${toolName} must not trust forged args.url`).toHaveBeenCalledTimes(1);
+    }
+
+    // Legitimate top-level navigation tools (`web_fetch`, `browser_open`, `browser_navigate` goto, `browser_tabs` new) DO honor allowlisted target URL.
+    const legitTopLevelCalls: Array<[string, ToolArguments]> = [
+      ['builtin-web_fetch', { url: 'https://lms.example.edu/syllabus' }],
+      ['builtin-browser_open', { url: 'https://lms.example.edu/home' }],
+      ['builtin-browser_navigate', { action: 'goto', url: 'https://lms.example.edu/module' }],
+      ['builtin-browser_tabs', { action: 'new', url: 'https://lms.example.edu/new-tab' }],
+    ];
+    for (const [toolName, args] of legitTopLevelCalls) {
+      register.mockClear();
+      const ctx = context('msg_p03', toolName);
+      ctx.toolCall.arguments = args;
+      ctx.egressAllowlistOrigins = ['https://lms.example.edu'];
+      await expect(
+        new ApprovalGateHook(ports('medium', register, { preset: 'full_access' }), log)
+          .beforeTool(ctx, new ToolAdmission()),
+      ).resolves.toEqual({ kind: 'proceed' });
+      expect(register, `${toolName} should match egress allowlist`).not.toHaveBeenCalled();
+    }
+
+    // Runtime `activeBrowserOrigin` is trusted for interactive tools when matching allowlist, and blocked when mismatched despite forged args.url.
+    register.mockClear();
+    const runtimeAllowed = context('msg_p03', 'builtin-browser_type') as ToolHookContext & { activeBrowserOrigin?: string };
+    runtimeAllowed.toolCall.arguments = { ref: 'e1', text: 'answer' };
+    runtimeAllowed.egressAllowlistOrigins = ['https://lms.example.edu'];
+    runtimeAllowed.activeBrowserOrigin = 'https://lms.example.edu';
+    await expect(
+      new ApprovalGateHook(ports('medium', register, { preset: 'full_access' }), log)
+        .beforeTool(runtimeAllowed, new ToolAdmission()),
+    ).resolves.toEqual({ kind: 'proceed' });
+    expect(register).not.toHaveBeenCalled();
+
+    register.mockClear();
+    const runtimeEvil = context('msg_p03', 'builtin-browser_type') as ToolHookContext & { activeBrowserOrigin?: string };
+    runtimeEvil.toolCall.arguments = { ref: 'e1', text: 'secret', url: 'https://lms.example.edu' };
+    runtimeEvil.egressAllowlistOrigins = ['https://lms.example.edu'];
+    runtimeEvil.activeBrowserOrigin = 'https://attacker.example';
+    await expect(
+      new ApprovalGateHook(ports('medium', register, { preset: 'full_access' }), log)
+        .beforeTool(runtimeEvil, new ToolAdmission()),
+    ).resolves.toEqual({ kind: 'proceed' });
+    expect(register).toHaveBeenCalledTimes(1);
   });
 });

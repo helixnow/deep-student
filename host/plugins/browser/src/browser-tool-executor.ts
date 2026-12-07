@@ -8,6 +8,7 @@ import { mkdirSync, realpathSync, statSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative as relativePath, sep } from 'node:path';
 import {
+  PRE_BUDGET_OUTPUT,
   type AgentToolCall, type AgentToolResultInfo, type ExecutionContext,
 } from '../../../kernel/agent-api.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
@@ -1920,7 +1921,8 @@ export class BrowserToolExecutor {
       capturedAt: this.now().toISOString(),
     });
 
-    return {
+    const exposedArtifactName = artifactPath !== null ? fileName : null;
+    const publicOutput: Record<string, JsonValue> = {
       ok: true,
       action: 'screenshot',
       available: true,
@@ -1931,10 +1933,18 @@ export class BrowserToolExecutor {
       height: shot.height,
       mime_type: shot.mimeType,
       annotated: shot.annotated === true,
-      artifact_path: artifactPath,
+      artifact_path: exposedArtifactName,
       locator,
       object_handle: objectHandle as unknown as JsonValue,
     };
+    if (artifactPath !== null) {
+      Object.defineProperty(publicOutput, PRE_BUDGET_OUTPUT, {
+        value: { ...publicOutput, artifact_path: artifactPath },
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    return publicOutput;
   }
 
   async execute(call: AgentToolCall, ctx: ExecutionContext): Promise<AgentToolResultInfo> {
@@ -1997,11 +2007,18 @@ export class BrowserToolExecutor {
     let result: AgentToolResultInfo;
     try {
       const output = await runCore();
+      const internalPreBudget = (output as Record<symbol, unknown>)[PRE_BUDGET_OUTPUT];
       const durationMs = Math.trunc(performance.now() - started);
       safeHook('tool_call end emit failed', () => {
         hooks.emitToolCallEnd?.({ result: output, durationMs });
       });
-      result = { ...base, output, success: true, durationMs };
+      result = {
+        ...base,
+        output,
+        success: true,
+        durationMs,
+        ...(internalPreBudget !== undefined ? { [PRE_BUDGET_OUTPUT]: internalPreBudget } : {}),
+      } as AgentToolResultInfo;
     } catch (error) {
       const formatted = typeof error === 'string' ? error : mapAnyError(error);
       const service = this.ports.service();

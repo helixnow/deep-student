@@ -2,7 +2,9 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { charCount, rustTrim, utf8ByteLength } from '../../../../platform/util/portable.ts';
 import { sha256HexSync } from '../../../../platform/crypto/sync.ts';
-import { checkExpectedHash, optionalExpectedHash, pageUtf8Text, parseMaxBytes, parseOffset } from './utf8-paging.ts';
+import {
+  attachPagedContentWrapper, checkExpectedHash, optionalExpectedHash, pageUtf8Text, parseMaxBytes, parseOffset,
+} from './utf8-paging.ts';
 import { getContentByType } from '../dstu-content.ts';
 import { parseOcrPages } from '../ocr.ts';
 import { joinOcrPagesText, resolveFileIdForReadWithConn } from '../../repository/resources.ts';
@@ -203,35 +205,74 @@ function parseExtraRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
+function resolveResourceRecordForTrustCheck(
+  ctx: Context,
+  candidateIds: readonly (string | null | undefined)[],
+  resourceType: ReadResourceType,
+  readId: string,
+): unknown {
+  const conn = toolVfsDatabase(ctx).getConnSafe();
+  const repos = toolVfsRepos(ctx);
+  for (const rawId of candidateIds) {
+    if (typeof rawId !== 'string' || rawId === '') continue;
+    const direct = repos.resources.getResource(conn, rawId);
+    if (direct !== null) return direct;
+    const bySource = repos.resources.getBySourceId(conn, rawId);
+    if (bySource !== null) return bySource;
+  }
+  if (resourceType === 'notes' || readId.startsWith('note_')) {
+    try {
+      const note = toolNotes(ctx).repository.getNote(readId, conn);
+      if (note?.resourceId) {
+        const noteRes = repos.resources.getResource(conn, note.resourceId);
+        if (noteRes !== null) return noteRes;
+      }
+    } catch (noteErr) {
+      ctx.logger.debug('[BuiltinResourceExecutor] note resourceId fallback skipped for %s: %s', readId, detail(noteErr));
+    }
+  }
+  return null;
+}
+
 function detectUntrustedWebOrigin(
   ctx: Context,
-  resourceId: string | null | undefined,
+  candidateIds: readonly (string | null | undefined)[],
+  resourceType: ReadResourceType,
+  readId: string,
   metadata: Record<string, unknown> | null,
   content: string,
 ): { untrusted: boolean; source: string } {
   const extraFromDto = parseExtraRecord(metadata?.extra);
-  const dtoTrust = extraFromDto?.trust_origin ?? extraFromDto?.trustOrigin ?? metadata?.trust_origin ?? metadata?.trustOrigin;
+  const propsFromDto = parseExtraRecord(metadata?.props);
+  const dtoTrust = extraFromDto?.trust_origin
+    ?? extraFromDto?.trustOrigin
+    ?? propsFromDto?.trust_origin
+    ?? propsFromDto?.trustOrigin
+    ?? metadata?.trust_origin
+    ?? metadata?.trustOrigin;
   let metaRecord: Record<string, unknown> | null = metadata;
-  if (dtoTrust !== TRUST_ORIGIN_WEB_UNTRUSTED && resourceId) {
+  if (dtoTrust !== TRUST_ORIGIN_WEB_UNTRUSTED) {
     try {
-      const conn = toolVfsDatabase(ctx).getConnSafe();
-      const row = toolVfsRepos(ctx).resources.getResource(conn, resourceId);
+      const row = resolveResourceRecordForTrustCheck(ctx, candidateIds, resourceType, readId);
       const rawMeta = row !== null
-        ? ((row as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
-          ?? (row as unknown as { metadata?: unknown }).metadata)
+        ? ((row as { metadataJson?: unknown; metadata?: unknown }).metadataJson
+          ?? (row as { metadata?: unknown }).metadata)
         : null;
       const fromRow = parseExtraRecord(rawMeta);
       if (fromRow !== null) metaRecord = fromRow;
     } catch (error) {
-      ctx.logger.debug('[BuiltinResourceExecutor] trust_origin metadata lookup skipped for %s: %s', resourceId, detail(error));
+      ctx.logger.debug('[BuiltinResourceExecutor] trust_origin metadata lookup skipped for %s: %s', readId, detail(error));
     }
   }
   const extra = parseExtraRecord(metaRecord?.extra);
   const metaTrust = dtoTrust ?? extra?.trust_origin ?? extra?.trustOrigin ?? metaRecord?.trust_origin ?? metaRecord?.trustOrigin;
+  const fallbackId = candidateIds.find(id => typeof id === 'string' && id !== '') ?? readId;
   const metaSource = (typeof extra?.sourceUrl === 'string' && extra.sourceUrl)
     || (typeof extra?.source_url === 'string' && extra.source_url)
+    || (typeof propsFromDto?.source_url === 'string' && propsFromDto.source_url)
+    || (typeof propsFromDto?.sourceUrl === 'string' && propsFromDto.sourceUrl)
     || (typeof metaRecord?.source === 'string' && metaRecord.source)
-    || resourceId
+    || fallbackId
     || 'saved_webpage';
   if (metaTrust === TRUST_ORIGIN_WEB_UNTRUSTED) {
     return { untrusted: true, source: metaSource };
@@ -244,20 +285,25 @@ function detectUntrustedWebOrigin(
   return { untrusted: false, source: metaSource };
 }
 
-function neutralizeClosingTag(text: string): string {
-  return text.replace(/<\/\s*untrusted_web_content\b/gi, '&lt;/untrusted_web_content');
+function neutralizeUntrustedTags(text: string): string {
+  return text
+    .replace(/<\s*untrusted_web_content\b/gi, '&lt;untrusted_web_content')
+    .replace(/<\/\s*untrusted_web_content\b/gi, '&lt;/untrusted_web_content');
 }
 
-function wrapUntrustedSavedWebpage(content: string, source: string): string {
-  const nonce = randomUntrustedNonce();
-  const safeBody = neutralizeClosingTag(content);
-  return `<untrusted_web_content nonce="${nonce}" source="${escapeXmlAttr(source)}" kind="saved_webpage">\n${safeBody}\n</untrusted_web_content>`;
+function wrapUntrustedSavedWebpageWithNonce(content: string, source: string, nonce: string): string {
+  const safeBody = neutralizeUntrustedTags(content);
+  return `<untrusted_web_content nonce="${nonce}" source="${escapeXmlAttr(source)}" kind="saved_webpage">\n`
+    + `---UNTRUSTED_BOUNDARY_${nonce}---\n`
+    + `${safeBody}\n`
+    + `---/UNTRUSTED_BOUNDARY_${nonce}---\n`
+    + '</untrusted_web_content>';
 }
 
 function sanitizeUntrustedMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
   const clampField = (val: unknown, maxLen = 512): unknown => {
     if (typeof val !== 'string') return val;
-    const neutralized = neutralizeClosingTag(val).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const neutralized = neutralizeUntrustedTags(val).replace(/</g, '&lt;').replace(/>/g, '&gt;');
     return neutralized.length > maxLen ? `${neutralized.slice(0, maxLen)}…` : neutralized;
   };
   const next: Record<string, unknown> = { ...metadata };
@@ -323,9 +369,30 @@ export function executeResourceRead(
   const logical = selected?.content ?? media?.content ?? readContent();
   const hash = sha256HexSync(logical);
   if (expected !== null) checkExpectedHash(expected, hash);
-  const page = pageUtf8Text(logical, offset, maxBytes), count = charCount(logical);
-  const trustCheck = detectUntrustedWebOrigin(ctx, file?.resourceId ?? resolved.readId, metadata, logical);
-  const safeContent = trustCheck.untrusted ? wrapUntrustedSavedWebpage(page.content, trustCheck.source) : page.content;
+  const trustCheck = detectUntrustedWebOrigin(
+    ctx,
+    [file?.resourceId, resolved.requestedId, resolved.readId],
+    resolved.resourceType,
+    resolved.readId,
+    metadata,
+    logical,
+  );
+  const wrapperNonce = trustCheck.untrusted ? randomUntrustedNonce() : null;
+  const wrapPageFn = wrapperNonce !== null
+    ? (rawSlice: string) => wrapUntrustedSavedWebpageWithNonce(rawSlice, trustCheck.source, wrapperNonce)
+    : undefined;
+  const wrapperByteOverhead = wrapPageFn !== undefined ? utf8ByteLength(wrapPageFn('')) : 0;
+  const effectiveMaxBytes = wrapPageFn !== undefined && maxBytes > wrapperByteOverhead
+    ? Math.max(1, maxBytes - wrapperByteOverhead)
+    : maxBytes;
+  let page = pageUtf8Text(logical, offset, effectiveMaxBytes);
+  if (wrapPageFn !== undefined && utf8ByteLength(wrapPageFn(page.content)) > maxBytes && maxBytes > wrapperByteOverhead) {
+    const escapedOverflow = utf8ByteLength(wrapPageFn(page.content)) - maxBytes;
+    const adjustedBudget = Math.max(1, page.returned_bytes - escapedOverflow);
+    page = pageUtf8Text(logical, offset, adjustedBudget);
+  }
+  const count = charCount(logical);
+  const safeContent = wrapPageFn !== undefined ? wrapPageFn(page.content) : page.content;
   const availability = collectReadAvailability(resolved.resourceType, logical, metadata);
   const degradation = buildDegradationInfo(resolved.resourceType, logical, availability, metadataError);
   const durationMs = Math.floor(performance.now() - startTime);
@@ -336,6 +403,9 @@ export function executeResourceRead(
     returned_bytes: page.returned_bytes, next_offset: page.next_offset, eof: page.eof, truncated: page.truncated,
     availability, previewImages: images, degradation, durationMs,
     ...(trustCheck.untrusted ? { trustOrigin: TRUST_ORIGIN_WEB_UNTRUSTED } : {}) };
+  if (wrapPageFn !== undefined) {
+    attachPagedContentWrapper(result, { rawContent: page.content, wrap: wrapPageFn });
+  }
   if (file && !media) result.totalPages = pages;
   if (range && selected) {
     result.pageStart = range.start;

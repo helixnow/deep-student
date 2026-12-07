@@ -577,11 +577,19 @@ export class BrowserSession {
     return completed;
   }
 
-  /** Explicit user cancellation of pending handback: dismisses the handoff while keeping manual control. */
+  /** Explicit user cancellation of pending handback: dismisses the handoff while keeping manual takeover locked. */
   cancelPendingHandoff(now: Date = new Date()): BrowserPendingHandoffState | null {
     const cancelled = this.pendingHandoff === null ? null : { ...this.pendingHandoff };
     this.pendingHandoff = null;
     this.controlMode = 'user';
+    this.userTakeoverActive = true;
+    if (this.userTakeoverAt === null) {
+      this.userTakeoverAt = now;
+    }
+    if (this.takeoverReason === null) {
+      this.takeoverReason = cancelled?.reason ?? 'user_takeover';
+    }
+    this.takeoverNoticePending = true;
     this.bumpRefEpoch();
     this.updatedAt = now;
     return cancelled;
