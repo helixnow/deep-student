@@ -1,14 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CaretDown, CaretUp, Check, Sparkle, X } from '@phosphor-icons/react';
+import { CaretDown, CaretUp, Check, GitBranch, X } from '@phosphor-icons/react';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
 import { normalizeQuestionImageRole } from '@/api/questionBankApi';
 import { DsButton } from '@/components/ui/DsButton';
+import { Textarea } from '@/components/ui/shad/Textarea';
 import {
   loadQuestionImageUrls,
   QUESTION_IMAGE_LOAD_ERROR,
 } from '@/components/questionImageLoader';
 import { cn } from '@/utils/cn';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { parseCompoundSprintItem } from '../compoundCardModel';
 import { resolveItemSourceAnchors } from '../sourceAnchorBridge';
 import type {
@@ -217,7 +219,7 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
               data-testid="sprint-variant-badge"
               className="inline-flex items-center gap-1 rounded-md border border-primary/30 bg-primary/[0.08] px-2 py-0.5 text-xs font-medium text-primary"
             >
-              <Sparkle size={12} weight="bold" aria-hidden="true" />
+              <GitBranch size={12} weight="bold" aria-hidden="true" />
               <span>{t('examSprint.player.variantBadge')}</span>
             </span>
           ) : null}
@@ -343,7 +345,7 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
             >
               {t('examSprint.player.scratchpadLabel')}
             </label>
-            <textarea
+            <Textarea
               id="sprint-mistake-scratchpad"
               data-testid="sprint-mistake-scratchpad"
               rows={3}
@@ -355,14 +357,14 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
                 }
               }}
               onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing) return;
+                if (isComposingKeyEvent(event)) return;
                 if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
                   event.preventDefault();
                   onReveal();
                 }
               }}
               placeholder={t('examSprint.player.scratchpadPlaceholder')}
-              className="w-full resize-y rounded-lg border border-border/35 bg-background/70 px-3 py-2 text-base text-foreground placeholder:text-muted-foreground/70 focus:border-primary/50 focus:outline-none sm:text-sm"
+              className="w-full resize-y rounded-lg border border-border/35 bg-background/70 px-3 py-2 text-lg sm:text-sm [@media(pointer:coarse)]:text-lg text-foreground placeholder:text-muted-foreground/70"
             />
           </div>
         ) : null}

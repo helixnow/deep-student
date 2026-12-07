@@ -12,8 +12,8 @@ import {
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { translationDstuAdapter } from '@/dstu/adapters/translationDstuAdapter';
 import { readTranslationDraftSnapshot } from '@/translation';
-import { workbenchBus } from '@/features/workbench/core/workbenchBus';
-import { APP_EVENTS } from '@/events';
+import * as workbenchHost from '@/shared/workbenchHost';
+import { APP_EVENTS, addAppEventListener, type NavigateToTranslationDetail } from '@/events';
 import {
   ContextualMiniChat,
   type MiniChatContextAnchor,
@@ -310,12 +310,21 @@ describe('Lane 3 三大高价值新视图组件集成测试', () => {
       });
       expect(onSaveToNote.mock.calls[0][1]).toContain('# 傅里叶级数与正交函数系精讲');
 
+      const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
       fireEvent.click(screen.getByRole('button', { name: '打印视图' }));
       expect(onPrintView).toHaveBeenCalledTimes(1);
       const rootView = screen.getByTestId('handout-reader-view');
       expect(rootView).toHaveAttribute('data-print-mode', 'true');
       expect(rootView.className).not.toContain('bg-white');
       expect(rootView.className).not.toContain('text-black');
+      // 打印预览真实隐藏目录侧栏与筛选条，并提供「立即打印」与「退出打印视图」真实动作
+      expect(screen.queryByRole('group', { name: '难度筛选' })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('handout-print-now-button'));
+      expect(printSpy).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByTestId('handout-exit-print-button'));
+      expect(rootView).toHaveAttribute('data-print-mode', 'false');
+      expect(screen.getByRole('group', { name: '难度筛选' })).toBeInTheDocument();
+      printSpy.mockRestore();
     });
 
     it('1.7 [安全红线] 严格消毒 diagram SVG 块，保留合法图形节点并 100% 剥离 script、onload 等危险载荷', () => {
@@ -433,10 +442,11 @@ describe('Lane 3 三大高价值新视图组件集成测试', () => {
             updatedAt: Date.now(),
           },
         });
-      const launchSpy = vi.spyOn(workbenchBus, 'launch').mockReturnValue('win_tr_1');
-      const navEvents: CustomEvent[] = [];
-      const onNavTranslate = (e: Event) => navEvents.push(e as CustomEvent);
-      window.addEventListener(APP_EVENTS.NAVIGATE_TO_TRANSLATION, onNavTranslate);
+      const launchSpy = vi.spyOn(workbenchHost, 'launchWorkbenchApp').mockImplementation(() => {});
+      const navEvents: NavigateToTranslationDetail[] = [];
+      const removeNavListener = addAppEventListener(APP_EVENTS.NAVIGATE_TO_TRANSLATION, (detail) => {
+        navEvents.push(detail);
+      });
 
       try {
         expect(stripDuplicateHandoutChapterPrefix('一、一、特征值与特征向量')).toBe('特征值与特征向量');
@@ -505,18 +515,109 @@ describe('Lane 3 三大高价值新视图组件集成测试', () => {
             instanceKey: 'tr_handout_s3_11',
           }),
         );
-        if (!workbenchBus.isEnabled()) {
+        if (!workbenchHost.isWorkbenchHostEnabled()) {
           expect(navEvents.length).toBeGreaterThanOrEqual(1);
-          expect(navEvents[0].detail).toMatchObject({
+          expect(navEvents[0]).toMatchObject({
             translationId: 'tr_handout_s3_11',
           });
         }
       } finally {
-        window.removeEventListener(APP_EVENTS.NAVIGATE_TO_TRANSLATION, onNavTranslate);
+        removeNavListener();
         copySpy.mockRestore();
         createTransSpy.mockRestore();
         launchSpy.mockRestore();
         void copyTextToClipboard;
+      }
+    });
+
+    it('1.10 翻译落库降级分支在经典壳下派发导航并根据剪贴板结果诚实提示，失败走全局错误通知且导出/转存具备同步防重入锁', async () => {
+      const clipboardMod = await import('@/utils/clipboardUtils');
+      const notifyMod = await import('@/components/UnifiedNotification');
+      const copySpy = vi.spyOn(clipboardMod, 'copyTextToClipboard').mockResolvedValue(false);
+      const notifySpy = vi.spyOn(notifyMod, 'showGlobalNotification').mockImplementation(() => '');
+      const createTransSpy = vi
+        .spyOn(translationDstuAdapter, 'createTranslation')
+        .mockRejectedValue(new Error('translation storage offline'));
+      const hostEnabledSpy = vi
+        .spyOn(workbenchHost, 'isWorkbenchHostEnabled')
+        .mockReturnValue(false);
+      const launchSpy = vi.spyOn(workbenchHost, 'launchWorkbenchApp').mockImplementation(() => {});
+      const navEvents: NavigateToTranslationDetail[] = [];
+      const removeNavListener = addAppEventListener(APP_EVENTS.NAVIGATE_TO_TRANSLATION, (detail) => {
+        navEvents.push(detail);
+      });
+
+      let resolveSave!: () => void;
+      const onSaveToNote = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveSave = resolve;
+          }),
+      );
+      let resolveExport!: () => void;
+      const onExportMarkdown = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveExport = resolve;
+          }),
+      );
+
+      try {
+        render(
+          <HandoutReaderView
+            document={SAMPLE_HANDOUT_DOC}
+            onSaveToNote={onSaveToNote}
+            onExportMarkdown={onExportMarkdown}
+          />,
+        );
+
+        // 1) 翻译创建失败 + 经典壳 (!isWorkbenchHostEnabled) + 剪贴板返回 false -> 派发带非空 draftId 的经典导航并持久化草稿，且绝不谎称“已复制”
+        fireEvent.click(screen.getByTestId('handout-translate-section-sec-orthogonality'));
+        await waitFor(() => {
+          expect(navEvents).toHaveLength(1);
+        });
+        const fallbackId = navEvents[0].translationId;
+        expect(fallbackId).toMatch(/^draft_handout_\d+$/);
+        expect(readTranslationDraftSnapshot(fallbackId)?.sourceText).toContain(
+          '一、三角函数系的正交性',
+        );
+        expect(screen.getByRole('status')).toHaveTextContent(
+          '已打开翻译工作台（已带入待译文本）',
+        );
+
+        // 2) 复制失败走 showGlobalNotification('error', getErrorMessage(error))
+        fireEvent.click(screen.getByTestId('handout-copy-all-button'));
+        await waitFor(() => {
+          expect(notifySpy).toHaveBeenCalledWith('error', '复制失败，请手动选中复制');
+        });
+
+        // 3) 转存至笔记与导出 Markdown 同步防重入锁 + disabled 态
+        const saveBtn = screen.getByRole('button', { name: '转存至笔记' });
+        const exportBtn = screen.getByRole('button', { name: '导出 Markdown' });
+
+        fireEvent.click(saveBtn);
+        fireEvent.click(saveBtn);
+        expect(onSaveToNote).toHaveBeenCalledTimes(1);
+        expect(saveBtn).toBeDisabled();
+
+        fireEvent.click(exportBtn);
+        fireEvent.click(exportBtn);
+        expect(onExportMarkdown).toHaveBeenCalledTimes(1);
+        expect(exportBtn).toBeDisabled();
+
+        resolveSave();
+        resolveExport();
+        await waitFor(() => {
+          expect(saveBtn).not.toBeDisabled();
+          expect(exportBtn).not.toBeDisabled();
+        });
+      } finally {
+        removeNavListener();
+        copySpy.mockRestore();
+        notifySpy.mockRestore();
+        createTransSpy.mockRestore();
+        hostEnabledSpy.mockRestore();
+        launchSpy.mockRestore();
       }
     });
   });

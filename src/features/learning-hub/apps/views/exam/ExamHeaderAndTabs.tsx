@@ -440,9 +440,9 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
           <div className="flex items-center gap-1.5">
             <DsButton
               size="sm"
-              variant="primary"
+              variant="ghost"
               disabled={confirmingDraftJobId !== null}
-              className="h-9 sm:h-7 gap-1.5 px-2.5 text-xs"
+              className="lg:h-7 gap-1.5 border-transparent bg-primary px-2.5 text-xs text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground"
               onClick={() => onConfirmPendingDraft(primaryDraft)}
             >
               {isConfirming ? <CircleNotch size={13} className="animate-spin motion-reduce:animate-none" /> : <CheckCircle size={13} />}

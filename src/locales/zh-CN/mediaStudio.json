@@ -88,6 +88,8 @@
     "playbackFailed": "播放失败：{{message}}",
     "backgroundPlaybackEnabled": "已开启后台听课：切换页面后音频将继续播放",
     "backgroundPlaybackDisabled": "已关闭后台听课：离开页面时将自动暂停",
+    "playbackFailedTitle": "音视频播放失败",
+    "errorNotReady": "媒体资源尚未加载完成或无法播放，请重试",
     "tabsAria": "学习面板",
     "tab": {
       "handout": "讲义",
@@ -247,6 +249,12 @@
     "focusVariant": "紧扣当前时间点考查要点的迁移提示：",
     "excerptSeparator": "；",
     "replyBody": "{{header}} · {{focus}}{{excerpts}}。如需展开完整公式推导、变式演练或多轮深入探讨，可点击右上角「迁入主会话」发起完整深度追问。",
+    "jumpToTime": "跳转到 {{time}}",
+    "requestFailed": "AI 伴读请求失败，请重试。",
+    "configureModel": "前往设置配置 AI 模型",
+    "relatedMoments": "相关片段：",
+    "thinking": "AI 正在结合课程字幕思考…",
+    "stop": "停止",
     "presets": {
       "explain_segment": {
         "label": "解释当前片段",

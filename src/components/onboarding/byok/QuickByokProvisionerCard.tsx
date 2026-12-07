@@ -207,10 +207,10 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
             <span>{t('settings:external_import.entry_short')}</span>
           </DsButton>
           <DsButton
-            variant="primary"
+            variant="ghost"
             size="sm"
             data-testid="byok-expand-button"
-            className="shrink-0 rounded-xl border-primary/35 bg-primary/12 px-3 font-medium text-primary hover:bg-primary/20"
+            className="shrink-0 rounded-control border-primary/35 bg-primary/12 px-3 font-medium text-primary hover:bg-primary/20"
             onClick={() => {
               setUserToggledCollapse(true);
               setIsCollapsed(false);
@@ -357,7 +357,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                     handlePasteApiKey(text);
                   }
                 }}
-                className="pr-12 font-mono text-xs truncate"
+                className="pr-12 font-mono text-lg md:text-xs [@media(pointer:coarse)]:text-lg truncate"
               />
               <DsButton
                 type="button"
@@ -379,7 +379,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
 
             <DsButton
               type="submit"
-              variant="primary"
+              variant="ghost"
               size="sm"
               data-testid="byok-submit-button"
               disabled={isBusy || !detection.sanitizedApiKey}
@@ -521,7 +521,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                 disabled={isBusy}
                 onChange={(event) => setCustomBaseUrl(event.target.value)}
                 placeholder="https://api.example.com/v1"
-                className="font-mono text-xs"
+                className="font-mono text-lg md:text-xs [@media(pointer:coarse)]:text-lg"
               />
             </div>
           )}
@@ -693,7 +693,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
               {onCompleted && (
                 <DsButton
                   type="button"
-                  variant="primary"
+                  variant="ghost"
                   size="sm"
                   data-testid="byok-enter-app-button"
                   onClick={() => onCompleted(summary)}
@@ -744,10 +744,10 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                 )}
                 {onCompleted && (
                   <DsButton
-                    variant="primary"
+                    variant="ghost"
                     size="sm"
                     data-testid="byok-external-enter-app-button"
-                    className="h-9 rounded-control !border-transparent !bg-foreground px-4 text-xs font-medium !text-background hover:!bg-foreground/90 hover:!text-background active:!bg-foreground/85"
+                    className="lg:h-9 rounded-control !border-transparent !bg-foreground px-4 text-xs font-medium !text-background hover:!bg-foreground/90 hover:!text-background active:!bg-foreground/85"
                     onClick={() =>
                       onCompleted({
                         status: 'completed',

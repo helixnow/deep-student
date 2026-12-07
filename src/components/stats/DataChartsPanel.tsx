@@ -27,6 +27,7 @@ import {
   sanitizeNonNegativeTokens,
   sanitizePositiveTokens,
 } from '@/utils/promptCacheMetrics';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
 import { DsButton } from '@/components/ui/DsButton';
 import { SegmentedControl, type SegmentedControlOption } from '@/components/ui/SegmentedControl';
@@ -428,7 +429,7 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
     } catch (err) {
       if (reqSeq !== llmReqSeqRef.current) return;
       console.error('[DataChartsPanel] Load error:', err);
-      setError(err instanceof Error ? err.message : String(err));
+      setError(getErrorMessage(err));
     } finally {
       if (reqSeq === llmReqSeqRef.current) {
         setLoading(false);
@@ -632,7 +633,7 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
           <p className="text-sm text-muted-foreground">{t('llm_usage:no_data_or_load_failed')}</p>
           <p className="max-w-full truncate px-6 font-mono text-xs text-muted-foreground/50">{error}</p>
           <DsButton
-            variant="outline"
+            variant="ghost"
             size="sm"
             onClick={loadLlmData}
             className="mt-1 rounded-xl border-border/70 bg-background/60 px-3.5 text-foreground hover:bg-muted/50"

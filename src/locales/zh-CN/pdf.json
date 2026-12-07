@@ -331,7 +331,8 @@
     "semantic_green": "研究方法",
     "semantic_blue": "背景定义",
     "semantic_red": "存疑局限",
-    "semantic_purple": "公式数据"
+    "semantic_purple": "公式数据",
+    "pin_selection_unavailable": "请先在未旋转的页面重新选中对应文本后再钉入批注"
   },
   "paperGuide": {
     "attach_for_comparison": "加入当前对话对读",

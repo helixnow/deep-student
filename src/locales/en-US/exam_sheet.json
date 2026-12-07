@@ -282,6 +282,9 @@
       "noExamId": "Missing exam ID",
       "csvSuccess": "Successfully exported {{count}} questions",
       "csvFailed": "Export failed: {{error}}",
+      "groupHeading": "Question Group",
+      "sharedMaterial": "Shared Material",
+      "csvGroupedUnsupported": "CSV cannot preserve shared materials or question groups. Choose standard JSON or a portable ZIP archive instead.",
       "fields": {
         "content": "Content",
         "question_type": "Question Type",
@@ -632,7 +635,37 @@
     "add_more_images": "Add more images",
     "replace_file": "Replace file",
     "incomplete_warning": "Some pages or questions failed during recognition, so questions may be missing. Please check.",
-    "import_another": "Import another"
+    "import_another": "Import another",
+    "take_more_photo": "Take another photo",
+    "pendingDraftAttributed": "{{count}} pending questions to confirm (source: {{source}})",
+    "pendingDraftDesc": "Parsed questions are ready for review. Confirm to add them to this question set.",
+    "review_pending_draft": "Review questions",
+    "reviewShort": "Review",
+    "resume_success": "Resumed previous question import",
+    "ranges": {
+      "title": "Original source ranges",
+      "warnings": "Range plan warnings",
+      "whole_source": "Entire original source",
+      "range_number": "Range {{number}}",
+      "start_page": "Start page",
+      "end_page": "End page",
+      "dependency_review": "Shared materials and answer dependencies require review",
+      "selection_count": "Selected: {{pages}} pages, {{sources}} full sources",
+      "invalid_bounds": "Page bounds must be whole numbers within the original source.",
+      "overlap": "Selected ranges must not overlap within the same source.",
+      "coverage": "Source coverage",
+      "partial_source": "Partial source only. The full document has not been processed.",
+      "coverage_count": "Processed source units: {{processed}} / {{total}}",
+      "page_span": "Pages {{start}}–{{end}}",
+      "processed": "Processed",
+      "unprocessed": "Not processed",
+      "uncertain": "Requires review",
+      "partial_committed": "Selected questions were added. Unprocessed source ranges remain incomplete.",
+      "partial_draft_ready": "Partial source draft: {{count}} questions",
+      "review_acknowledgment": "I have reviewed source coverage, shared materials, and answer dependencies. Add only the selected verified questions.",
+      "retry_whole": "Retry entire source",
+      "process_selected": "Process selected ranges"
+    }
   },
   "questionTypes": {
     "single_choice": "Single Choice",
@@ -724,11 +757,21 @@
     "attributionOriginAi": "AI Question Generation",
     "attributionOriginChat": "Chat Import",
     "attributionOriginFile": "Document / Exam Import",
-    "attributionListSeparator": ", "
+    "attributionListSeparator": ", ",
+    "backgroundRunningBanner": "AI is generating questions in the background. You can review and add them once ready.",
+    "backgroundRunningTitle": "AI is generating questions in the background…",
+    "backgroundRunningSource": "Source: {{source}} · Confirm and add to your question set here when finished",
+    "viewProgress": "View progress",
+    "pendingDraftsRegion": "Pending question drafts",
+    "pendingDraftAttributed": "{{count}} AI-generated questions awaiting confirmation (source: {{source}})",
+    "pendingDraftDesc": "AI finished generating draft questions. Add them directly to this question set or review them one by one.",
+    "confirmImportToQbank": "Confirm & Add ({{count}})",
+    "confirmImportNow": "Confirm ({{count}})",
+    "confirmImportShort": "Confirm"
   },
   "editor": {
-    "discardDraftDescription": "Discard Draft Description",
-    "discardDraftTitle": "Discard Draft Title"
+    "discardDraftDescription": "Leaving this view will discard any unsaved or unsubmitted content.",
+    "discardDraftTitle": "Discard unsaved content?"
   },
   "agent": {
     "question_not_visible": "{{label}} (question not found in the visible question bank)",
@@ -751,7 +794,19 @@
     "similarAction": "Similar questions",
     "sourceAction": "Source",
     "mediaSourceAction": "Rewatch {{time}}",
-    "mediaSourceTitle": "Go back to {{time}} in the lecture and rewatch the part this question is based on"
+    "mediaSourceTitle": "Go back to {{time}} in the lecture and rewatch the part this question is based on",
+    "materials": "Shared material: ",
+    "structured": "Structured data: ",
+    "images": "Images: ",
+    "citation": "Question citation: ",
+    "noAnswerFallback": "See original explanation for details",
+    "flashcardCreated": "Added question to flashcard review queue",
+    "flashcardFailed": "Could not convert to flashcard. Please try again.",
+    "errorTagSaved": "Tagged error cause: {{reason}}",
+    "errorTagCleared": "Cleared error cause tag",
+    "toFlashcardAction": "To flashcard",
+    "errorTagGroup": "Error cause",
+    "errorTagLabel": "Error cause: "
   },
   "agentDiff": {
     "title": "AI modified questions, please review changes",

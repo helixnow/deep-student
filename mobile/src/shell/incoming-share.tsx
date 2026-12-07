@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
 import { createRoot } from 'react-dom/client';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { DsButton } from '@/components/ui/DsButton';
 import {
   DsDialog,
@@ -16,6 +17,7 @@ import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
 import type { DstuNode } from '@/dstu/types';
 import { openOrCreateDailyNote } from '@/shared/notes';
 import { VfsErrorCode } from '@/shared/result';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { abortStagedUpload } from '@/utils/stagedUpload';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
@@ -367,8 +369,8 @@ export function ShareDialog({
         return;
       }
       await complete();
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+    } catch (reason: unknown) {
+      setError(getErrorMessage(reason));
     } finally {
       working.current = false;
       setBusy(false);
@@ -405,11 +407,22 @@ export function ShareDialog({
         </DsDialogTitle>
       </DsDialogHeader>
       <DsDialogBody className="space-y-3 pb-5 pt-3">
-        {share.files?.map((file) => (
-          <p key={file.id} className="break-all text-xs text-muted-foreground">
-            {file.name}
-          </p>
-        ))}
+        {hasFiles && (
+          <div
+            data-testid="incoming-share-files-list"
+            className="max-h-36 space-y-1 overflow-y-auto overscroll-contain rounded-control border border-border/40 bg-muted/20 px-2.5 py-2"
+          >
+            {share.files?.map((file) => (
+              <p
+                key={file.id}
+                title={file.name}
+                className="min-w-0 truncate text-xs text-muted-foreground"
+              >
+                {file.name}
+              </p>
+            ))}
+          </div>
+        )}
         {share.text && <p className="line-clamp-3 break-all text-sm">{share.text}</p>}
         {(error || share.error || !hasContent) && (
           <p role="alert" className="text-xs text-destructive">
@@ -434,7 +447,7 @@ export function ShareDialog({
                 onClick={() => void perform('daily-note')}
               >
                 {t('incomingShare.appendDaily', {
-                  defaultValue: `追加到今日学习日记（${todayLabel}）`,
+                  defaultValue: '追加到今日学习笔记（{{date}}）',
                   date: todayLabel,
                 })}
               </DsButton>
@@ -466,6 +479,75 @@ export function ShareDialog({
   );
 }
 
+function IncomingShareErrorFallback({
+  shareId,
+  errorMessage,
+  onDismiss,
+}: {
+  shareId: string;
+  errorMessage: string;
+  onDismiss: () => void;
+}) {
+  const { t } = useTranslation('common');
+  const handleClose = () => {
+    void finishIncomingShare(shareId).catch(() => {});
+    onDismiss();
+  };
+  return (
+    <DsDialog
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) handleClose();
+      }}
+      maxWidth="max-w-sm"
+      aria-labelledby="incoming-share-error-title"
+    >
+      <DsDialogHeader>
+        <DsDialogTitle id="incoming-share-error-title">
+          {t('incomingShare.title')}
+        </DsDialogTitle>
+      </DsDialogHeader>
+      <DsDialogBody className="space-y-3 pb-5 pt-3">
+        <p role="alert" className="break-words text-xs text-destructive">
+          {errorMessage || t('incomingShare.unreadable')}
+        </p>
+        <div className="flex justify-end">
+          <DsButton variant="ghost" onClick={handleClose}>
+            {t('incomingShare.close')}
+          </DsButton>
+        </div>
+      </DsDialogBody>
+    </DsDialog>
+  );
+}
+
+export function IncomingShareSheet({
+  share,
+  onRetry,
+  onDone,
+}: {
+  share: IncomingShare;
+  onRetry: (share: IncomingShare) => void;
+  onDone: () => void;
+}) {
+  const [renderError, setRenderError] = useState<string | null>(null);
+  return (
+    <ErrorBoundary
+      name="IncomingShareSheet"
+      onError={(err) => setRenderError(getErrorMessage(err))}
+      fallback={
+        <IncomingShareErrorFallback
+          shareId={share.id}
+          errorMessage={renderError ?? ''}
+          onDismiss={onDone}
+        />
+      }
+    >
+      <ShareDialog share={share} onRetry={onRetry} onDone={onDone} />
+    </ErrorBoundary>
+  );
+}
+
 function IncomingShares() {
   const [queue, setQueue] = useState<IncomingShare[]>([]);
   useEffect(() => {
@@ -486,7 +568,7 @@ function IncomingShares() {
   }, []);
   const share = queue[0];
   return share ? (
-    <ShareDialog
+    <IncomingShareSheet
       key={share.id}
       share={share}
       onRetry={(updated) => setQueue((items) => items.map((item) => (item.id === updated.id ? updated : item)))}

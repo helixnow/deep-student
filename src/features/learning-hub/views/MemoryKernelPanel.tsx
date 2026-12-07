@@ -22,7 +22,6 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
-import { coarseHitClassFor28, coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { Input } from '@/components/ui/shad/Input';
 import { Checkbox } from '@/components/ui/shad/Checkbox';
 import { AppSelect } from '@/components/ui/app-menu';
@@ -535,10 +534,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
           size="sm"
           aria-expanded={expanded}
           onClick={handleToggleExpand}
-          className={cn(
-            coarseHitClassFor32,
-            'h-8 [@media(pointer:coarse)]:!min-h-0 max-w-full shrink-0 @[520px]/kernel:min-w-0 @[520px]/kernel:flex-1 !justify-start gap-1.5 border-transparent px-1 text-left font-medium text-foreground hover:bg-[var(--interactive-hover)]',
-          )}
+          className="max-w-full shrink-0 @[520px]/kernel:min-w-0 @[520px]/kernel:flex-1 !justify-start gap-1.5 border-transparent px-1 text-left font-medium text-foreground hover:bg-[var(--interactive-hover)]"
         >
           {expanded ? (
             <CaretDown size={13} className="shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -593,10 +589,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                 size="sm"
                 data-testid="memory-kernel-expand-add"
                 onClick={handleExpandToAdd}
-                className={cn(
-                  coarseHitClassFor28,
-                  'h-7 [@media(pointer:coarse)]:!min-h-0 gap-1 border-transparent px-2 text-xs text-primary hover:bg-primary/10',
-                )}
+                className="lg:h-7 gap-1 border-transparent px-2 text-xs text-primary hover:bg-primary/10"
               >
                 <Plus size={12} aria-hidden="true" />
                 <span>{t('learningHub:memory.kernelPanel.addShort')}</span>
@@ -611,10 +604,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                     setExpanded(true);
                     setShowHistory(true);
                   }}
-                  className={cn(
-                    coarseHitClassFor28,
-                    'h-7 [@media(pointer:coarse)]:!min-h-0 gap-1 border-transparent px-2 text-xs text-muted-foreground hover:text-foreground',
-                  )}
+                  className="lg:h-7 gap-1 border-transparent px-2 text-xs text-muted-foreground hover:text-foreground"
                   title={t('learningHub:memory.kernelPanel.historyTooltip')}
                 >
                   <ClockCounterClockwise size={12} aria-hidden="true" />
@@ -633,10 +623,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                 onClick={() => {
                   void handleToggleReflection();
                 }}
-                className={cn(
-                  coarseHitClassFor28,
-                  'h-7 [@media(pointer:coarse)]:!min-h-0 gap-1 border-transparent px-2 text-xs text-muted-foreground hover:text-foreground',
-                )}
+                className="lg:h-7 gap-1 border-transparent px-2 text-xs text-muted-foreground hover:text-foreground"
                 title={t('learningHub:memory.kernelPanel.reflectionTitle')}
               >
                 <ListChecks size={13} aria-hidden="true" />
@@ -653,10 +640,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                 onClick={() => {
                   setShowPreview((prev) => !prev);
                 }}
-                className={cn(
-                  coarseHitClassFor28,
-                  'h-7 [@media(pointer:coarse)]:!min-h-0 gap-1 border-transparent px-2 text-xs text-muted-foreground hover:text-foreground',
-                )}
+                className="lg:h-7 gap-1 border-transparent px-2 text-xs text-muted-foreground hover:text-foreground"
               >
                 <Eye size={13} aria-hidden="true" />
                 <span>
@@ -675,8 +659,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                   setShowHistory((prev) => !prev);
                 }}
                 className={cn(
-                  coarseHitClassFor28,
-                  'h-7 [@media(pointer:coarse)]:!min-h-0 gap-1 border-transparent px-2 text-xs text-muted-foreground hover:text-foreground',
+                  'lg:h-7 gap-1 border-transparent px-2 text-xs text-muted-foreground hover:text-foreground',
                   historyCount === 0 && 'disabled:pointer-events-auto',
                 )}
                 title={
@@ -729,10 +712,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                             String(p.suggestedPayload?.instruction ?? ''),
                             String(p.suggestedPayload?.scope ?? 'global'),
                           )}
-                          className={cn(
-                            coarseHitClassFor28,
-                            'h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 px-2 text-xs text-primary',
-                          )}
+                          className="lg:h-7 shrink-0 px-2 text-xs text-primary"
                         >
                           {t('settings:memory.kernel.promoteRule')}
                         </DsButton>
@@ -769,10 +749,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                               setBusy(false);
                             }
                           }}
-                          className={cn(
-                            coarseHitClassFor28,
-                            'h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 px-2 text-xs text-destructive hover:bg-destructive/10',
-                          )}
+                          className="lg:h-7 shrink-0 px-2 text-xs text-destructive hover:bg-destructive/10"
                         >
                           {t('settings:memory.kernel.removeLatterRule')}
                         </DsButton>
@@ -788,10 +765,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                             String(p.suggestedPayload?.subject ?? ''),
                             String(p.suggestedPayload?.knowledge_point ?? ''),
                           )}
-                          className={cn(
-                            coarseHitClassFor28,
-                            'h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground',
-                          )}
+                          className="lg:h-7 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
                         >
                           {t('settings:memory.kernel.markMastered')}
                         </DsButton>
@@ -869,10 +843,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                       iconOnly
                       disabled={busy}
                       onClick={() => void handleRemoveRule(rule)}
-                      className={cn(
-                        coarseHitClassFor28,
-                        'h-6 w-6 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 border-transparent p-0 text-muted-foreground hover:text-destructive',
-                      )}
+                      className="lg:h-6 lg:w-6 lg:min-h-6 lg:min-w-6 shrink-0 border-transparent p-0 text-muted-foreground hover:text-destructive"
                       aria-label={t('learningHub:memory.kernelPanel.deleteRuleAria', {
                         preview: rule.instruction.slice(0, 24),
                       })}
@@ -902,10 +873,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                   disabled={busy}
                   onClick={() => void handleUndoRemoveRule()}
                   data-testid="memory-kernel-undo-rule"
-                  className={cn(
-                    coarseHitClassFor28,
-                    'h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 gap-1 px-2 text-xs text-primary hover:text-primary',
-                  )}
+                  className="lg:h-7 shrink-0 gap-1 px-2 text-xs text-primary hover:text-primary"
                 >
                   <ArrowUUpLeft size={12} aria-hidden="true" />
                   <span>{t('learningHub:memory.kernelPanel.undo')}</span>
@@ -927,7 +895,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                   }
                 }}
                 placeholder={t('learningHub:memory.kernelPanel.addRulePlaceholder')}
-                className="h-9 w-full min-w-0 text-xs sm:text-sm [@media(pointer:coarse)]:text-base @[680px]/kernel:flex-1"
+                className="lg:h-9 w-full min-w-0 text-lg md:text-sm [@media(pointer:coarse)]:text-lg @[680px]/kernel:flex-1"
                 disabled={busy}
               />
               <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -953,7 +921,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                     }}
                     placeholder={t('learningHub:memory.kernelPanel.customScopePlaceholder')}
                     aria-label={t('learningHub:memory.kernelPanel.customScopePlaceholder')}
-                    className="h-8 w-36 min-w-0 text-xs sm:text-sm [@media(pointer:coarse)]:text-base"
+                    className="lg:h-8 w-36 min-w-0 text-lg md:text-sm [@media(pointer:coarse)]:text-lg"
                     disabled={busy}
                   />
                 )}
@@ -980,10 +948,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                     || (newRuleScope === CUSTOM_SCOPE_VALUE && !customScopeLabel.trim())
                   }
                   onClick={() => void handleAddRule()}
-                  className={cn(
-                    coarseHitClassFor32,
-                    'ml-auto h-8 [@media(pointer:coarse)]:!min-h-0 gap-1 border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-primary hover:bg-primary/15 @[680px]/kernel:ml-0',
-                  )}
+                  className="ml-auto lg:h-8 gap-1 border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-primary hover:bg-primary/15 @[680px]/kernel:ml-0"
                 >
                   <Plus size={12} aria-hidden="true" />
                   <span>{t('learningHub:memory.kernelPanel.addRuleButton')}</span>
@@ -1027,10 +992,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                         iconOnly
                         disabled={busy}
                         onClick={() => void handleRemoveWeakPoint(wp.subject, wp.knowledge_point)}
-                        className={cn(
-                          coarseHitClassFor28,
-                          'h-6 w-6 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 border-transparent p-0 text-muted-foreground hover:text-destructive',
-                        )}
+                        className="lg:h-6 lg:w-6 lg:min-h-6 lg:min-w-6 shrink-0 border-transparent p-0 text-muted-foreground hover:text-destructive"
                         aria-label={t('learningHub:memory.kernelPanel.removeWeakPointTitle')}
                         title={t('learningHub:memory.kernelPanel.removeWeakPointTitle')}
                       >
@@ -1066,10 +1028,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                           iconOnly
                           disabled={busy}
                           onClick={() => void handleRemoveGoal(g.goal)}
-                          className={cn(
-                            coarseHitClassFor28,
-                            'h-6 w-6 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 border-transparent p-0 text-muted-foreground hover:text-destructive',
-                          )}
+                          className="lg:h-6 lg:w-6 lg:min-h-6 lg:min-w-6 shrink-0 border-transparent p-0 text-muted-foreground hover:text-destructive"
                           aria-label={t('learningHub:memory.kernelPanel.removeGoalTitle')}
                           title={t('learningHub:memory.kernelPanel.removeGoalTitle')}
                         >
@@ -1091,7 +1050,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                       }
                     }}
                     placeholder={t('learningHub:memory.kernelPanel.addGoalPlaceholder')}
-                    className="h-8 min-w-0 flex-1 text-xs sm:text-sm [@media(pointer:coarse)]:text-base"
+                    className="lg:h-8 min-w-0 flex-1 text-lg md:text-sm [@media(pointer:coarse)]:text-lg"
                     disabled={busy}
                   />
                   <DsButton
@@ -1100,10 +1059,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                     size="sm"
                     disabled={busy || !newGoalText.trim()}
                     onClick={() => void handleAddGoal()}
-                    className={cn(
-                      coarseHitClassFor32,
-                      'h-8 [@media(pointer:coarse)]:!min-h-0 shrink-0 gap-1 px-2 text-xs',
-                    )}
+                    className="lg:h-8 shrink-0 gap-1 px-2 text-xs"
                   >
                     <Plus size={12} aria-hidden="true" />
                     <span>{t('learningHub:memory.kernelPanel.addGoalButton')}</span>
@@ -1200,10 +1156,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                           size="sm"
                           disabled={busy || snap.version === profile.version}
                           onClick={() => void handleRollback(snap.version)}
-                          className={cn(
-                            coarseHitClassFor28,
-                            'h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 px-2 text-xs',
-                          )}
+                          className="lg:h-7 shrink-0 px-2 text-xs"
                         >
                           {snap.version === profile.version
                             ? t('settings:memory.kernel.currentVersion')

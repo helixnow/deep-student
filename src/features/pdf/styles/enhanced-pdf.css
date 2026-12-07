@@ -1190,6 +1190,8 @@
 
 /* 跨页跳转返回悬浮胶囊（对标 Zotero / Sioyek 阅读返回栈） */
 .ds-pdf__jump-pill {
+  --ds-pdf-sidebar-w: 256px;
+
   position: absolute;
   top: calc(var(--ds-pdf-toolbar-h) + 8px);
   left: 12px;
@@ -1201,7 +1203,6 @@
   border-radius: 9999px;
   background: hsl(var(--popover) / 94%);
   backdrop-filter: blur(10px);
-  --ds-pdf-sidebar-w: 256px;
   max-width: calc(100cqi - 24px);
   border: 1px solid hsl(var(--border) / 35%);
   box-shadow: var(--shadow-content-elevated);
@@ -1214,24 +1215,22 @@
   }
 }
 
-@container (max-width: 899.98px) {
+@container (width <= 899.98px) {
   .ds-pdf__jump-pill {
     --ds-pdf-sidebar-w: 232px;
   }
 }
 
-@container (max-width: 560px) {
+@container (width <= 560px) {
   .ds-pdf__jump-pill {
     --ds-pdf-sidebar-w: 208px;
   }
 }
 
-@media (min-width: 640px) {
-  @container (min-width: 541px) {
-    .ds-pdf-viewer:has(.ds-pdf__sidebar--open) .ds-pdf__jump-pill {
-      left: calc(var(--ds-pdf-sidebar-w, 256px) + 12px);
-      max-width: calc(100cqi - var(--ds-pdf-sidebar-w, 256px) - 24px);
-    }
+@container (width >= 541px) {
+  .ds-pdf-viewer:has(.ds-pdf__sidebar--open) .ds-pdf__jump-pill {
+    left: calc(var(--ds-pdf-sidebar-w, 256px) + 12px);
+    max-width: calc(100cqi - var(--ds-pdf-sidebar-w, 256px) - 24px);
   }
 }
 

@@ -1,6 +1,7 @@
 import { useEffect, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { getErrorMessage } from '@/utils/errorUtils';
 import {
   getPracticeStartIndex,
   type PracticeMode,
@@ -223,7 +224,7 @@ export function useExamQbankControlBridge({
         if (viewMode === 'practice' && gradingMode === 'on_submit' && batchNavigateRef.current) {
           void batchNavigateRef.current(detail.action === 'nextQuestion' ? 1 : -1)
             .then(() => acknowledge(detail, { handled: true }))
-            .catch(error => acknowledge(detail, { handled: false, code: 'SAVE_FAILED', hint: String(error) }));
+            .catch(error => acknowledge(detail, { handled: false, code: 'SAVE_FAILED', hint: getErrorMessage(error) }));
           return;
         }
         if (scope.length === 0) {

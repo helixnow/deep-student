@@ -147,4 +147,48 @@ describe('TodoItemRow detail & completion separation (W8B-09)', () => {
     fireEvent.click(renameBtn);
     expect(screen.getByRole('textbox')).toBeInTheDocument();
   });
+
+  it('guards inline title editing against IME composition and 80ms trailing Enter/Escape on 120Hz keyboards', () => {
+    let now = 1_000;
+    const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const onRename = vi.fn();
+
+    try {
+      render(
+        <TodoItemRow
+          item={makeItem()}
+          onToggle={vi.fn()}
+          onSelect={vi.fn()}
+          onDelete={vi.fn()}
+          onRename={onRename}
+          isSelected={false}
+        />,
+      );
+
+      fireEvent.click(screen.getByTestId('todo-row-rename-ti_test_1'));
+      const input = screen.getByRole('textbox');
+      fireEvent.change(input, { target: { value: '复习傅里叶变换' } });
+
+      // 1) Active IME composition Enter must not commit
+      fireEvent.keyDown(input, { key: 'Enter', isComposing: true, keyCode: 229 });
+      expect(onRename).not.toHaveBeenCalled();
+      expect(screen.getByRole('textbox')).toBeInTheDocument();
+
+      // 2) compositionend followed within 80ms by trailing Enter/Escape must be ignored
+      fireEvent.compositionEnd(input);
+      now = 1_045;
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(onRename).not.toHaveBeenCalled();
+      fireEvent.keyDown(input, { key: 'Escape' });
+      expect(screen.getByRole('textbox')).toBeInTheDocument();
+
+      // 3) Enter after the 80ms guard window commits the edited title cleanly
+      now = 1_120;
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(onRename).toHaveBeenCalledTimes(1);
+      expect(onRename).toHaveBeenCalledWith('ti_test_1', '复习傅里叶变换');
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
 });

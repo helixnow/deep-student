@@ -90,6 +90,8 @@
     "playbackFailed": "Playback failed: {{message}}",
     "backgroundPlaybackEnabled": "Background listening enabled: audio keeps playing when you switch views",
     "backgroundPlaybackDisabled": "Background listening off: playback pauses when you leave this view",
+    "playbackFailedTitle": "Media playback failed",
+    "errorNotReady": "Media is not ready or cannot be played yet. Please try again.",
     "tabsAria": "Study panel",
     "tab": {
       "handout": "Handout",
@@ -156,7 +158,7 @@
     "prompt": {
       "cards": "Make flashcards from the transcript of the lecture “{{name}}”: cover the core concepts, definitions and common mistakes, about 10 cards, each citing its timestamp as the source.",
       "questions": "Create a question set from the transcript of the lecture “{{name}}”: mostly multiple choice, fill-in and short answer, 5-10 questions, each with the answer, an explanation and its timestamp citation.",
-      "checkpoints": "Create in-lecture checkpoints for “{{name}}” as a new question set named “{{name}} · Checkpoints”: about one question every 5 minutes in teaching order, mostly single choice and true/false. Two thirds should make me think (why, what if, how it connects to an earlier idea) and one third should check recall of what was just taught. End each explanation with a new line citing the source as [媒体@{{id}}:mm:ss], using the moment the tested content is taught. Do not make up timestamps."
+      "checkpoints": "Create in-lecture checkpoints for “{{name}}” as a new question set named “{{name}} · Checkpoints”: about one question every 5 minutes in teaching order, mostly single choice and true/false. Two thirds should make me think (why, what if, how it connects to an earlier idea) and one third should check recall of what was just taught. End each explanation with a new line citing the source as [media@{{id}}:mm:ss], using the moment the tested content is taught. Do not make up timestamps."
     },
     "needTranscript": "Transcribe or import subtitles first.",
     "cardsInChat": "Make cards in chat (add your own requirements)",
@@ -247,6 +249,12 @@
     "focusVariant": "Transfer and practice pointers for this moment: ",
     "excerptSeparator": "; ",
     "replyBody": "{{header}} · {{focus}}{{excerpts}}. Click \"Promote to main chat\" in the top-right for full derivations, variant problems, or multi-turn discussion.",
+    "jumpToTime": "Jump to {{time}}",
+    "requestFailed": "Companion reply failed. Please try again.",
+    "configureModel": "Open Settings to configure an AI model",
+    "relatedMoments": "Related moments:",
+    "thinking": "Thinking with course transcript…",
+    "stop": "Stop",
     "presets": {
       "explain_segment": {
         "label": "Explain this segment",

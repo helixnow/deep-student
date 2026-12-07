@@ -9,6 +9,7 @@ import { BookOpen, Copy, Check, TextT } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 
 interface ModelEssayViewProps {
@@ -69,7 +70,7 @@ export const ModelEssayView: React.FC<ModelEssayViewProps> = ({ essay, className
       if (timerRef.current) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => setCopied(false), 2000);
     } catch (error: unknown) {
-      showGlobalNotification('error', error instanceof Error ? error.message : String(error));
+      showGlobalNotification('error', getErrorMessage(error));
     }
   };
 

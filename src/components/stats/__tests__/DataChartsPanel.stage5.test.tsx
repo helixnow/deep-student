@@ -73,6 +73,7 @@ const stableI18n = { language: 'en-US', changeLanguage: () => Promise.resolve() 
 const stableTranslationResult = { t: stableT, i18n: stableI18n };
 
 vi.mock('react-i18next', () => ({
+  initReactI18next: { type: '3rdParty', init: () => {} },
   useTranslation: () => stableTranslationResult,
 }));
 

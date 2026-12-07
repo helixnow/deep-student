@@ -119,7 +119,7 @@ function makeNode(overrides: Partial<DstuNode> = {}): DstuNode {
   };
 }
 
-describe('NoteContentView Wave 2 — barrel diet, IPC waterfall, backlinks & find-in-page, rename sync', () => {
+describe('NoteContentView integration — barrel diet, IPC waterfall, backlinks & find-in-page, rename sync', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetNoteContentViewSettingCacheForTests();

@@ -8,7 +8,10 @@
     "openChat": "Open a chat and try again.",
     "attachError": "Could not attach this item.",
     "unreadable": "This share has no readable image, PDF or text.",
-    "storageError": "Could not store this share on the device."
+    "storageError": "Could not store this share on the device.",
+    "noteTitle": "Quick share note",
+    "newNoteAndOpen": "Create note and open",
+    "appendDaily": "Append to today's study note ({{date}})"
   },
   "app": {
     "name": "Deep Student",
@@ -155,6 +158,8 @@
   "more": "More",
   "selectModel": "Select Model",
   "pagination": {
+    "previous": "Previous page",
+    "next": "Next page",
     "goToPreviousPage": "Go to previous page",
     "goToNextPage": "Go to next page",
     "morePages": "More pages"
@@ -3750,6 +3755,7 @@
     },
     "privacyPolicy": {
       "title": "Privacy Policy",
+      "subtitle": "How we protect your study data and privacy on your device",
       "lastUpdated": "Last updated: February 2026",
       "sections": {
         "overview": {
@@ -4127,6 +4133,7 @@
     "hardRulesHeading": "Persistent rules (mid-session edits apply next turn)",
     "deltaDriftHint": "Learning rules updated mid-session ({{liveCount}} active); changes take effect starting from the next turn.",
     "pendingNextTurnTag": "Applies next turn",
+    "updatedInGlobal": "Updated (new rule applies from the next turn)",
     "removedFromGlobal": "Removed (stops applying next turn)",
     "forgetRule": "Forget this rule",
     "forgetRuleAria": "Forget this rule: {{preview}}",

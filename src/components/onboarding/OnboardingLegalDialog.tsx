@@ -98,10 +98,10 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
       className="fixed inset-0 flex items-center justify-center p-3 sm:p-4"
       style={{
         zIndex: Z_INDEX.modal + 10,
-        paddingTop: 'calc(0.75rem + var(--android-safe-area-top, env(safe-area-inset-top, 0px)))',
-        paddingBottom: 'calc(0.75rem + var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px)))',
-        paddingLeft: 'calc(0.75rem + var(--android-safe-area-left, env(safe-area-inset-left, 0px)))',
-        paddingRight: 'calc(0.75rem + var(--android-safe-area-right, env(safe-area-inset-right, 0px)))',
+        paddingTop: 'calc(0.75rem + var(--mobile-safe-area-top, 0px))',
+        paddingBottom: 'calc(0.75rem + var(--mobile-safe-area-bottom, 0px))',
+        paddingLeft: 'calc(0.75rem + var(--mobile-safe-area-left, 0px))',
+        paddingRight: 'calc(0.75rem + var(--mobile-safe-area-right, 0px))',
       }}
       onClick={(event) => {
         if (event.target === event.currentTarget) {
@@ -109,7 +109,7 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
         }
       }}
     >
-      <div className="pointer-events-none absolute inset-0 bg-black/30" aria-hidden="true" />
+      <div className="pointer-events-none absolute inset-0 bg-[color:var(--overlay)]" aria-hidden="true" />
       <div
         ref={panelRef}
         role="dialog"
@@ -117,12 +117,10 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
         aria-labelledby={isPrivacyInitial ? 'privacy-policy-title' : 'user-agreement-title'}
         tabIndex={-1}
         className={cn(
-          'relative flex w-full max-w-[560px] flex-col overflow-hidden rounded-lg bg-background outline-none',
-          'shadow-[0_0_0_1px_rgba(0,0,0,0.06),0_12px_32px_rgba(0,0,0,0.16)]',
-          'dark:shadow-[0_0_0_1px_rgba(255,255,255,0.08),0_12px_32px_rgba(0,0,0,0.45)]',
+          'relative flex w-full max-w-[560px] flex-col overflow-hidden rounded-dialog border border-[color:var(--dialog-shell-border)] bg-[color:var(--dialog-shell-surface)] shadow-floating outline-none',
         )}
         style={{
-          maxHeight: 'min(82dvh, calc(100dvh - 1.5rem - var(--android-safe-area-top, env(safe-area-inset-top, 0px)) - var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px))))',
+          maxHeight: 'min(82dvh, calc(100dvh - 1.5rem - var(--mobile-safe-area-top, 0px) - var(--mobile-safe-area-bottom, 0px)))',
         }}
       >
         {/* 标题区 */}
@@ -297,7 +295,7 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
           </label>
           <div className="flex items-center gap-2">
             <DsButton
-              variant="default"
+              variant="ghost"
               size="lg"
               data-testid="onboarding-legal-close"
               className="flex-1 justify-center text-ui font-medium"
@@ -306,7 +304,7 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
               {closeLabel}
             </DsButton>
             <DsButton
-              variant="primary"
+              variant="ghost"
               size="lg"
               data-testid="onboarding-legal-agree-continue"
               disabled={!consentChecked}

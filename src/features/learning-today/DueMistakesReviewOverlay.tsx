@@ -1,14 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { CheckCircle, CircleNotch, WarningCircle } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { DsDialog } from '@/components/ui/DsDialog';
 import { ReviewSession } from '@/components/ReviewSession';
 import { UnifiedMobileHeader } from '@/components/layout';
-import { Z_INDEX } from '@/config/zIndex';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
-import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { useReviewPlanStore } from '@/stores/reviewPlanStore';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { DUE_MISTAKES_SESSION_KEY, closeDueMistakesReview, loadDueMistakeItems } from './dueMistakesReview';
@@ -103,20 +101,6 @@ export const DueMistakesReviewOverlay: React.FC = () => {
     void import('@/features/learning-hub/mistakeBook/mistakeBookNavigation').then(({ openMistakeBook }) => openMistakeBook());
   }, [close]);
 
-  // 自绘浮层不在 Radix 的 Escape 兜底里：Android 返回键要显式接住，否则会切走浮层下面的页面。
-  const requestExitRef = useRef(requestExitWithConfirm);
-  requestExitRef.current = requestExitWithConfirm;
-  useEffect(() => registerBackHandler(() => {
-    requestExitRef.current();
-    return true;
-  }, BACK_PRIORITY.overlay), []);
-
-  // 打开即把焦点移进浮层，键盘 / 读屏不留在背后的触发按钮上
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    dialogRef.current?.focus({ preventScroll: true });
-  }, []);
-
   // 复习中由 ReviewSession 自己的「退出」二次确认负责，Esc 只用来关掉加载 / 空 / 失败态
   useEventRegistry(
     phase.kind === 'ready'
@@ -138,19 +122,31 @@ export const DueMistakesReviewOverlay: React.FC = () => {
       ? t('review:dueAll.skipped', { count: phase.missing, defaultValue: '已跳过 {{count}} 道已删除的题' })
       : baseSubtitle;
 
-  return createPortal(
-    <div
-      className="fixed inset-0 flex items-center justify-center bg-black/40 p-0 md:p-6"
-      style={{ zIndex: Z_INDEX.modal }}
-      data-testid="due-mistakes-review"
+  const handleDialogOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      if (nextOpen) return;
+      if (phase.kind === 'ready') {
+        requestExitWithConfirm();
+      } else {
+        close();
+      }
+    },
+    [close, phase.kind, requestExitWithConfirm],
+  );
+
+  return (
+    <DsDialog
+      open
+      onOpenChange={handleDialogOpenChange}
+      closeOnOverlay={phase.kind !== 'ready'}
+      showClose={false}
+      aria-label={title}
+      maxWidth="max-w-[920px]"
+      className="h-full w-full !max-h-none rounded-none border-0 p-0 md:h-[min(860px,calc(100dvh-6rem))] md:w-[min(920px,calc(100vw-3rem))] md:rounded-dialog md:border"
     >
       <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        tabIndex={-1}
-        className="flex h-full w-full flex-col overflow-hidden bg-background outline-none md:h-[min(860px,calc(100dvh-6rem))] md:w-[min(920px,calc(100vw-3rem))] md:rounded-xl md:border md:border-border md:shadow-xl"
+        data-testid="due-mistakes-review"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background"
       >
         {isSmallScreen ? (
           <>
@@ -180,17 +176,17 @@ export const DueMistakesReviewOverlay: React.FC = () => {
                     variant="ghost"
                     size="sm"
                     onClick={disarmExit}
-                    className="min-h-9 px-2.5 text-xs"
+                    className="px-2.5 text-xs"
                   >
                     {t('review:dueAll.continueReview', { defaultValue: '继续复习' })}
                   </DsButton>
                   <DsButton
                     type="button"
-                    variant="outline"
+                    variant="ghost"
                     size="sm"
                     data-testid="due-mistakes-confirm-exit"
                     onClick={close}
-                    className="min-h-9 border-destructive/40 px-2.5 text-xs text-destructive hover:bg-destructive/10"
+                    className="border-destructive/40 px-2.5 text-xs text-destructive hover:bg-destructive/10"
                   >
                     {t('review:dueAll.confirmExit', { defaultValue: '确认退出' })}
                   </DsButton>
@@ -211,7 +207,7 @@ export const DueMistakesReviewOverlay: React.FC = () => {
                 </span>
               )}
               {phase.kind === 'ready' && (
-                <DsButton variant="ghost" size="sm" onClick={openAllMistakes} className="h-7 px-2 text-xs">
+                <DsButton variant="ghost" size="sm" onClick={openAllMistakes} className="lg:h-7 px-2 text-xs">
                   {t('review:dueAll.openMistakeBook', { defaultValue: '查看全部错题' })}
                 </DsButton>
               )}
@@ -259,7 +255,7 @@ export const DueMistakesReviewOverlay: React.FC = () => {
             {phase.kind !== 'loading' && (
               <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
                 {phase.kind === 'empty' && (
-                  <DsButton variant="outline" size="sm" onClick={openAllMistakes}>
+                  <DsButton variant="ghost" size="sm" onClick={openAllMistakes}>
                     {t('review:dueAll.openMistakeBook', { defaultValue: '查看全部错题' })}
                   </DsButton>
                 )}
@@ -271,8 +267,7 @@ export const DueMistakesReviewOverlay: React.FC = () => {
           </div>
         )}
       </div>
-    </div>,
-    document.body,
+    </DsDialog>
   );
 };
 

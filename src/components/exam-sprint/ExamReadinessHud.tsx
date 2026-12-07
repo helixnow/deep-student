@@ -278,11 +278,11 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
           </DsButton>
           <DsButton
             type="button"
-            variant="primary"
+            variant="ghost"
             size="sm"
             disabled={savingConfig}
             onClick={() => void handleSaveConfig()}
-            className="min-h-[44px] rounded-lg bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground disabled:opacity-50"
+            className="min-h-[44px] rounded-lg border-transparent bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground disabled:opacity-50"
           >
             {t('examSprint.hud.saveConfig')}
           </DsButton>

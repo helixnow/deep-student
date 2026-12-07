@@ -317,7 +317,10 @@
     "emptyHint": "做题答错的题会自动加入复习计划，到期后出现在这里。",
     "loadFailed": "加载到期错题失败",
     "skipped": "已跳过 {{count}} 道已删除的题",
-    "openMistakeBook": "查看全部错题"
+    "openMistakeBook": "查看全部错题",
+    "exitConfirmHint": "再按一次返回退出复习（已评题目已保存）",
+    "continueReview": "继续复习",
+    "confirmExit": "确认退出"
   },
   "examSprint": {
     "hud": {
@@ -422,6 +425,15 @@
       },
       "suggestedGood": "答对了，建议选择「良好」",
       "suggestedAgain": "答错了，建议选择「重来」",
+      "askAiPrompt": "我在今日冲刺中遇到这张难卡没完全掌握，请帮我讲透：先说明核心考点与底层逻辑，再指出最容易踩坑的地方和好记的规律，最后出 1 道同类型小题检验我。\n\n{{card}}",
+      "viewingAiReturn": "正在向 AI 提问 · 回到冲刺",
+      "viewingSourceReturn": "正在查看来源 · 回到冲刺",
+      "restoreFullscreen": "恢复全屏",
+      "resumedBadge": "已续接进度",
+      "undoLast": "撤销上一题",
+      "stopReading": "停止朗读",
+      "readAloud": "朗读",
+      "askAiExplain": "问 AI 讲透",
       "rating": {
         "again": "重来",
         "hard": "困难",
@@ -458,7 +470,11 @@
       },
       "deferredCalmNote": "其余 {{count}} 项待复习内容已按考期优先级平滑排入后续日程",
       "finishReturn": "完成并返回",
-      "extraTenMinutes": "再加练 10 分钟"
+      "extraTenMinutes": "再加练 10 分钟",
+      "reinforcePrompt": "帮我针对薄弱知识点「{{concept}}」复习：先用三句话讲清核心概念；再出 3 道由浅入深的练习题，用题库工具写进题目集「薄弱点练习」，每道题的第一个知识点标签写「{{concept}}」，我会在题目集里作答，这样掌握度才会更新；最后告诉我最容易错在哪里。",
+      "conceptsTapHint": "点击知识点进入 AI 讲练巩固",
+      "reinforceTooltip": "针对「{{concept}}」开启 AI 讲练巩固",
+      "reinforceCta": "AI 讲练"
     },
     "toolAction": {
       "startWithMinutes": "开始今日冲刺 · 约 {{minutes}} 分钟",

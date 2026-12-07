@@ -124,23 +124,28 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
       >
         <span className="font-medium text-foreground">{t('today_center.starter_title', { defaultValue: '第一次用？三步走通' })}</span>
         <span>{t('today_center.starter_steps', { defaultValue: '导入资料 → 在资料菜单里选「用这份资料制卡」→ 每天回这里复习' })}</span>
-        <button
+        <DsButton
           type="button"
+          variant="ghost"
+          size="sm"
           onClick={openResourceLibrary}
-          className="native-touch-target inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-foreground transition-colors hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+          className="lg:h-7 gap-1 rounded-pill border-transparent px-2 py-0.5 text-xs font-normal text-foreground hover:bg-[var(--interactive-hover)]"
         >
           <Books size={14} aria-hidden="true" />
           {t('today_center.starter_action', { defaultValue: '打开资源库' })}
-        </button>
-        <button
+        </DsButton>
+        <DsButton
           type="button"
+          variant="ghost"
+          size="sm"
+          iconOnly
           onClick={dismiss}
           aria-label={t('today_center.starter_dismiss', { defaultValue: '不再显示' })}
           title={t('today_center.starter_dismiss', { defaultValue: '不再显示' })}
-          className="native-touch-target inline-flex items-center rounded-full p-1 transition-colors hover:bg-[var(--interactive-hover)] hover:text-foreground [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:min-w-[var(--touch-target-size)] [@media(pointer:coarse)]:justify-center"
+          className="lg:h-6 lg:w-6 lg:min-h-6 lg:min-w-6 rounded-pill border-transparent p-1 text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground"
         >
           <X size={12} aria-hidden="true" />
-        </button>
+        </DsButton>
       </div>
     );
   }
@@ -196,15 +201,17 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
       <div className="flex items-center justify-between gap-2 px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
           {hasSprintTargets ? (
-            <button
+            <DsButton
               type="button"
+              variant="ghost"
+              size="sm"
               data-testid="today-sprint-cta"
               onClick={handleStartSprint}
-              className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-primary/35 bg-primary/[0.12] px-3 py-1.5 font-mono text-xs font-medium tabular-nums text-primary transition-colors hover:bg-primary/[0.18] active:opacity-80"
+              className="lg:min-h-9 gap-1.5 rounded-pill border border-primary/35 bg-primary/[0.12] px-3 py-1.5 font-mono text-xs font-medium tabular-nums text-primary hover:bg-primary/[0.18] hover:text-primary active:opacity-80"
             >
               <Play size={12} weight="fill" aria-hidden="true" />
               <span className="truncate">{t('review:examSprint.hud.startCta', { minutes: estimatedSprintMinutes })}</span>
-            </button>
+            </DsButton>
           ) : onlyNotesDue ? (
             <DsButton
               type="button"
@@ -212,7 +219,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
               size="sm"
               data-testid="today-review-notes-cta"
               onClick={() => openTodayReviewTarget('notes')}
-              className="min-h-9 gap-1.5 rounded-full border border-primary/35 bg-primary/[0.12] px-3 py-1.5 font-mono text-xs font-medium tabular-nums text-primary hover:bg-primary/[0.18] hover:text-primary active:opacity-80"
+              className="lg:min-h-9 gap-1.5 rounded-pill border border-primary/35 bg-primary/[0.12] px-3 py-1.5 font-mono text-xs font-medium tabular-nums text-primary hover:bg-primary/[0.18] hover:text-primary active:opacity-80"
             >
               <Notebook size={13} aria-hidden="true" />
               <span className="truncate">
@@ -232,7 +239,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
             </span>
           )}
         </div>
-        <div className="shrink-0 [&_button]:min-h-9">
+        <div className="shrink-0 lg:[&_button]:min-h-9">
           <WeeklyReportActions compact />
         </div>
       </div>
@@ -241,11 +248,12 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
       {items.length > 0 && (
         <div className={cn('grid divide-x divide-border/40 border-t border-border/40', metricsGridClassName)}>
           {items.map((item) => (
-            <button
+            <DsButton
               key={item.key}
               type="button"
+              variant="ghost"
               onClick={item.onClick}
-              className="group/metric flex min-h-[54px] min-w-0 flex-col items-center justify-center gap-0.5 px-2 py-2 text-center transition-colors hover:bg-[var(--interactive-hover)]"
+              className="group/metric !h-auto flex min-h-[54px] w-full min-w-0 flex-col items-center justify-center gap-0.5 !rounded-none border-0 px-2 py-2 text-center hover:bg-[var(--interactive-hover)]"
             >
               <span className="font-mono text-lg font-semibold leading-tight tabular-nums text-foreground">
                 {item.count}
@@ -254,7 +262,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
                 <span className="shrink-0 opacity-80">{item.icon}</span>
                 <span className="truncate">{item.label}</span>
               </span>
-            </button>
+            </DsButton>
           ))}
         </div>
       )}
