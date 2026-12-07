@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { VendorConfig, ModelProfile, ApiConfig, ModelAssignments } from '@/types';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -8,11 +8,16 @@ import {
   convertProfileToApiConfig,
   convertApiConfigToProfile,
   defaultApiProtocolForProvider,
+  getAllowedApiProtocolsForProviderType,
+  inferProviderTypeFromBaseUrl,
   normalizeApiProtocolForProviderType,
   normalizeBaseUrl,
   providerTypeFromConfig,
 } from './modelConverters';
-import { resolveOfficialNativeProtocol } from '@/utils/providerProtocolRegistry';
+import {
+  providerSupportsOpenAiResponses,
+  resolveOfficialNativeProtocol,
+} from '@/utils/providerProtocolRegistry';
 import { inferCapabilities, getModelDefaultParameters, applyProviderSpecificAdjustments } from '@/utils/modelCapabilities';
 import { inferApiCapabilities } from '@/utils/apiCapabilityEngine';
 import type { VendorModelAddPayload } from './vendorModelService';
@@ -42,6 +47,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   const [isEditingVendor, setIsEditingVendor] = useState(false);
   const [vendorFormData, setVendorFormData] = useState<Partial<VendorConfig>>({});
   const [modelEditor, setModelEditor] = useState<{ vendor: VendorConfig; profile?: ModelProfile; api: ApiConfig } | null>(null);
+  const savingLockRef = useRef(false);
   // 内联编辑状态（用于卡片展开编辑）
   const [inlineEditState, setInlineEditState] = useState<{ profileId: string; api: ApiConfig } | null>(null);
   // 标记当前是否正在内联新增模型
@@ -123,10 +129,12 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     }
   }, [sortedVendors, selectedVendorId, defaultVendor]);
 
-  // 切换供应商时退出编辑模式
+  // 切换供应商时退出编辑模式并清空内联模型草稿
   useEffect(() => {
     setIsEditingVendor(false);
     setVendorFormData({});
+    setInlineEditState(null);
+    setIsAddingNewModel(false);
   }, [selectedVendorId]);
 
   const testApiConnection = async (api: ApiConfig) => {
@@ -343,7 +351,10 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   };
 
   const handleSaveEditVendor = async () => {
+    if (savingLockRef.current) return;
+    savingLockRef.current = true;
     try {
+      if (!selectedVendor) return;
       if (!vendorFormData.name?.trim()) {
         showGlobalNotification('error', t('settings:vendor_modal.validation_name'));
         return;
@@ -354,25 +365,53 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       }
 
       const mergedVendor: VendorConfig = {
-        ...selectedVendor!,
+        ...selectedVendor,
         ...vendorFormData,
-        id: selectedVendor!.id,
+        id: selectedVendor.id,
       } as VendorConfig;
-      const normalizedProtocol = normalizeApiProtocolForProviderType(
-        mergedVendor.apiProtocol,
-        mergedVendor.providerType,
-        {
-          baseUrl: mergedVendor.baseUrl,
-          supportsOpenAIResponses: mergedVendor.supportsOpenAIResponses,
-        },
-      );
+      const officialNativeProtocol = resolveOfficialNativeProtocol(mergedVendor.baseUrl);
+      const inferredProvider = inferProviderTypeFromBaseUrl(mergedVendor.baseUrl);
+      const effectiveProvider = inferredProvider ?? mergedVendor.providerType;
+      const baseUrlChanged =
+        normalizeBaseUrl(selectedVendor.baseUrl ?? '') !== normalizeBaseUrl(mergedVendor.baseUrl ?? '');
+      const hostAllowsResponses =
+        !officialNativeProtocol &&
+        getAllowedApiProtocolsForProviderType(effectiveProvider).includes('openai_responses');
+      const inferredResponsesSupport = officialNativeProtocol
+        ? false
+        : providerSupportsOpenAiResponses({
+            providerType: effectiveProvider,
+            baseUrl: mergedVendor.baseUrl,
+            supportsOpenAIResponses:
+              vendorFormData.supportsOpenAIResponses !== undefined
+                ? vendorFormData.supportsOpenAIResponses
+                : baseUrlChanged
+                  ? undefined
+                  : mergedVendor.supportsOpenAIResponses,
+          });
+      const normalizedProtocol = officialNativeProtocol
+        ?? normalizeApiProtocolForProviderType(
+          baseUrlChanged && vendorFormData.apiProtocol === undefined && (Boolean(inferredProvider) || !inferredResponsesSupport)
+            ? undefined
+            : mergedVendor.apiProtocol,
+          effectiveProvider,
+          {
+            baseUrl: mergedVendor.baseUrl,
+            supportsOpenAIResponses: inferredResponsesSupport,
+          },
+        );
+      const nextSupportsOpenAiResponses =
+        normalizedProtocol === 'openai_responses'
+          ? true
+          : !hostAllowsResponses
+            ? false
+            : vendorFormData.supportsOpenAIResponses !== undefined
+              ? Boolean(vendorFormData.supportsOpenAIResponses)
+              : inferredResponsesSupport;
       const saved = await upsertVendor({
         ...mergedVendor,
         apiProtocol: normalizedProtocol,
-        supportsOpenAIResponses:
-          normalizedProtocol === 'openai_responses'
-            ? true
-            : mergedVendor.supportsOpenAIResponses,
+        supportsOpenAIResponses: nextSupportsOpenAiResponses,
         ...(mergedVendor.enablePromptCacheKey !== undefined
           ? { enablePromptCacheKey: mergedVendor.enablePromptCacheKey }
           : {}),
@@ -388,6 +427,8 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     } catch (error) {
       const errorMessage = getErrorMessage(error);
       showGlobalNotification('error', t('settings:notifications.vendor_save_failed', { error: errorMessage }));
+    } finally {
+      savingLockRef.current = false;
     }
   };
 
@@ -468,19 +509,42 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
         throw new Error(t('settings:mcp.vendor_not_found'));
       }
       const officialNativeProtocol = resolveOfficialNativeProtocol(baseUrl);
+      const inferredProvider = inferProviderTypeFromBaseUrl(baseUrl);
+      const effectiveProvider = inferredProvider ?? vendor.providerType;
+      const baseUrlChanged = normalizeBaseUrl(vendor.baseUrl ?? '') !== normalizeBaseUrl(baseUrl);
+      const hostSupportsResponses = officialNativeProtocol
+        ? false
+        : inferredProvider
+          ? providerSupportsOpenAiResponses({
+              providerType: inferredProvider,
+              baseUrl,
+            })
+          : baseUrlChanged
+            ? providerSupportsOpenAiResponses({
+                providerType: vendor.providerType,
+                baseUrl,
+              })
+            : Boolean(vendor.supportsOpenAIResponses);
+      const nextProtocol = officialNativeProtocol
+        ?? (vendor.apiProtocol || inferredProvider
+          ? normalizeApiProtocolForProviderType(
+              baseUrlChanged && (Boolean(inferredProvider) || !hostSupportsResponses)
+                ? undefined
+                : vendor.apiProtocol,
+              effectiveProvider,
+              {
+                baseUrl,
+                supportsOpenAIResponses: hostSupportsResponses,
+              },
+            )
+          : undefined);
+      const nextSupportsOpenAiResponses =
+        nextProtocol === 'openai_responses' ? true : hostSupportsResponses;
       const updated: VendorConfig = {
         ...vendor,
         baseUrl,
-        ...(officialNativeProtocol
-          ? { apiProtocol: officialNativeProtocol }
-          : vendor.apiProtocol
-            ? {
-                apiProtocol: normalizeApiProtocolForProviderType(vendor.apiProtocol, vendor.providerType, {
-                  baseUrl,
-                  supportsOpenAIResponses: vendor.supportsOpenAIResponses,
-                }),
-              }
-            : {}),
+        ...(nextProtocol ? { apiProtocol: nextProtocol } : {}),
+        supportsOpenAIResponses: nextSupportsOpenAiResponses,
       };
       await upsertVendor(updated);
       return true;
@@ -730,7 +794,8 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   };
 
   const handleSaveModelProfile = async (api: ApiConfig) => {
-    if (!modelEditor) return;
+    if (!modelEditor || savingLockRef.current) return;
+    savingLockRef.current = true;
     const vendor = modelEditor.vendor;
     try {
       const saved = await persistValidatedModelProfile(vendor.id, api, modelEditor.profile?.id);
@@ -743,12 +808,20 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     } catch (error) {
       const errorMessage = getErrorMessage(error);
       showGlobalNotification('error', t('settings:notifications.model_save_failed', { error: errorMessage }));
+    } finally {
+      savingLockRef.current = false;
     }
   };
 
   // 内联编辑保存处理（用于卡片展开编辑）
   const handleSaveInlineEdit = async (api: ApiConfig) => {
-    if (!selectedVendor) return;
+    if (!selectedVendor || savingLockRef.current) return;
+    if (inlineEditState?.api.vendorId && inlineEditState.api.vendorId !== selectedVendor.id) {
+      setInlineEditState(null);
+      setIsAddingNewModel(false);
+      return;
+    }
+    savingLockRef.current = true;
     try {
       const existingProfileId = !isAddingNewModel ? inlineEditState?.profileId : undefined;
       const saved = await persistValidatedModelProfile(selectedVendor.id, api, existingProfileId);
@@ -762,6 +835,8 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     } catch (error) {
       const errorMessage = getErrorMessage(error);
       showGlobalNotification('error', t('settings:notifications.model_save_failed', { error: errorMessage }));
+    } finally {
+      savingLockRef.current = false;
     }
   };
 
@@ -885,6 +960,21 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
         enabled,
         status: enabled ? 'enabled' : 'disabled',
       });
+      if (!enabled) {
+        const referencingKeys = (Object.keys(modelAssignments) as Array<keyof ModelAssignments>).filter(
+          key => modelAssignments[key] === profile.id,
+        );
+        if (referencingKeys.length > 0) {
+          const clearedAssignments: ModelAssignments = { ...modelAssignments };
+          for (const key of referencingKeys) {
+            (clearedAssignments as unknown as Record<string, unknown>)[key] = null;
+          }
+          await persistAssignments(clearedAssignments);
+          void autoAssignEmptySlotsAfterModelAdded();
+        }
+      } else {
+        void autoAssignEmptySlotsAfterModelAdded();
+      }
     } catch (error) {
       const errorMessage = getErrorMessage(error);
       showGlobalNotification('error', t('settings:notifications.model_save_failed', { error: errorMessage }));

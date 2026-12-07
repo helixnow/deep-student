@@ -106,5 +106,10 @@ describe('QuestionSubmitResultCard answer image anti-spoiler', () => {
     const answerImages = screen.getByTestId('qbank-answer-images');
     expect(within(answerImages).getByAltText('crop_ans.png')).toBeInTheDocument();
     expect(answerImages.parentElement?.textContent).toContain('F(s) = 1 / s');
+
+    const rightBtn = screen.getByRole('button', { name: /答对|got it right|iGotItRight/i });
+    expect(rightBtn.className).toContain('h-auto');
+    expect(rightBtn.className).toContain('whitespace-normal');
+    expect(rightBtn.className).not.toContain('!h-8');
   });
 });

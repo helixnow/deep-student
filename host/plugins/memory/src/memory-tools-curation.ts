@@ -162,11 +162,10 @@ function serviceCall<T>(service: MemoryServiceImpl, action: string, noteIds: rea
   catch (error) { throw new Error(serviceError(service, action, noteIds, error)); }
 }
 
-/** memory_executor.rs:432 `emit_memory_changed` (no window ⇒ nothing to emit to). */
+/** Emit `memory://changed` across the host event bus even in headless WebUI / background agent contexts without an attached window. */
 function emitMemoryChanged(env: CurationEnv, ctx: ExecutionContext, action: string, noteIds: readonly string[]): void {
   if (ctx.tryWindow() === null) {
-    env.log.debug('[MemoryToolExecutor] Failed to emit memory://changed: no window');
-    return;
+    env.log.debug('[MemoryToolExecutor] Emitting memory://changed without active window target');
   }
   env.emit(MEMORY_CHANGED_EVENT, { source: 'agent', action, entityIds: [...noteIds], runId: ctx.runId() });
 }
@@ -180,6 +179,33 @@ function auditFiltered(service: MemoryServiceImpl, title: string, content: strin
     event: 'FILTERED', reason, durationMs: 0 });
 }
 
+function checkSmartWritePreconditions(
+  service: MemoryServiceImpl,
+  title: string,
+  content: string,
+  memoryType: MemoryType,
+): string | null {
+  if (containsSensitivePattern(content) || containsSensitivePattern(title)) {
+    auditFiltered(service, title, content, '包含敏感信息（手机号/身份证/银行卡/邮箱/密码）');
+    return '内容包含敏感信息（手机号/身份证/银行卡/邮箱/密码），已拦截。请勿在记忆中存储个人敏感信息。';
+  }
+  if (memoryType === 'fact' && isTransientScheduleText(title, content)) {
+    const reason = '检测到仅限当天的临时日程安排，不写入长期核心记忆。';
+    auditFiltered(service, title, content, reason);
+    return reason;
+  }
+  const maxChars = CONTENT_LIMITS[memoryType];
+  if (charLength(content) > maxChars) {
+    auditFiltered(service, title, content, `内容超过 ${maxChars} 字限制（类型: ${memoryType}）`);
+    return memoryType === 'fact'
+      ? `原子事实记忆内容过长（超过 ${maxChars} 字）。请拆分为多条简短事实，或使用 memory_type='study' / 'note'。`
+      : memoryType === 'study'
+        ? `学习记忆内容过长（超过 ${maxChars} 字）。请精简或拆分为多条。`
+        : `经验笔记内容过长（超过 ${maxChars} 字）。请精简内容。`;
+  }
+  return null;
+}
+
 /** memory_executor.rs:1027 `execute_write_smart`. */
 export async function writeSmart(args: Args, service: MemoryServiceImpl, ctx: ExecutionContext,
   env: CurationEnv): Promise<unknown> {
@@ -190,24 +216,9 @@ export async function writeSmart(args: Args, service: MemoryServiceImpl, ctx: Ex
   const folder = asStr(args.folder);
   const memoryType = parseToolMemoryType(args.memory_type, 'fact');
   const purpose = parseToolPurpose(args.memory_purpose);
-  if (containsSensitivePattern(content) || containsSensitivePattern(title)) {
-    auditFiltered(service, title, content, '包含敏感信息（手机号/身份证/银行卡/邮箱/密码）');
-    return filteredOutput('内容包含敏感信息（手机号/身份证/银行卡/邮箱/密码），已拦截。请勿在记忆中存储个人敏感信息。');
-  }
-  if (memoryType === 'fact' && isTransientScheduleText(title, content)) {
-    const reason = '检测到仅限当天的临时日程安排，不写入长期核心记忆。';
-    auditFiltered(service, title, content, reason);
-    return filteredOutput(reason);
-  }
-  const maxChars = CONTENT_LIMITS[memoryType];
-  if (charLength(content) > maxChars) {
-    auditFiltered(service, title, content, `内容超过 ${maxChars} 字限制（类型: ${memoryType}）`);
-    const hint = memoryType === 'fact'
-      ? `原子事实记忆内容过长（超过 ${maxChars} 字）。请拆分为多条简短事实，或使用 memory_type='study' / 'note'。`
-      : memoryType === 'study'
-        ? `学习记忆内容过长（超过 ${maxChars} 字）。请精简或拆分为多条。`
-        : `经验笔记内容过长（超过 ${maxChars} 字）。请精简内容。`;
-    return filteredOutput(hint);
+  const filteredReason = checkSmartWritePreconditions(service, title, content, memoryType);
+  if (filteredReason !== null) {
+    return filteredOutput(filteredReason);
   }
   const key = resolveIdempotencyKey(service, args, ctx, folder, title, content, memoryType, purpose);
   const result = await env.cancellable(ctx,
@@ -262,12 +273,15 @@ export async function writeBatch(args: Args, service: MemoryServiceImpl, ctx: Ex
     const folder = asStr(entry.folder !== undefined ? entry.folder : entry.folder_path) ?? defaultFolder;
     const memoryType = parseToolMemoryType(entry.memory_type, defaultType);
     const purpose = parseToolPurpose(entry.memory_purpose) ?? defaultPurpose;
-    const key = asStr(entry.idempotency_key)
+    const rawItemKey = Object.hasOwn(entry, 'idempotency_key') ? entry.idempotency_key : entry.idempotencyKey;
+    const explicitItemKey = asStr(rawItemKey);
+    const trimmedItemKey = explicitItemKey !== null && rustTrim(explicitItemKey) !== '' ? rustTrim(explicitItemKey) : null;
+    const key = trimmedItemKey
       ?? `${ctx.message_id}:${index}:${resolveIdempotencyKey(service, args, ctx, folder, title, content, memoryType, purpose)}`;
     return { index, title, content, folder, memoryType, purpose, key };
   });
 
-  type WriteOutput = ReturnType<MemoryServiceImpl['writeExplicit']>;
+  type WriteOutput = Awaited<ReturnType<MemoryServiceImpl['writeSmart']>>;
   const outcomes = new Array<{ title: string; output: WriteOutput } | undefined>(prepared.length);
   const workerCount = Math.min(MEMORY_WRITE_BATCH_CONCURRENCY, prepared.length);
   let cursor = 0;
@@ -283,9 +297,27 @@ export async function writeBatch(args: Args, service: MemoryServiceImpl, ctx: Ex
       cursor += 1;
       if (nextIndex >= prepared.length) return;
       const item = prepared[nextIndex]!;
-      const output = item.memoryType === 'fact'
-        ? await service.writeSmart(item.folder, item.title, item.content, item.memoryType, item.purpose, item.key, 'tool_call', ctx.session_id)
-        : service.writeExplicit(item.folder, item.title, item.content, item.memoryType, item.purpose);
+      const filteredReason = checkSmartWritePreconditions(service, item.title, item.content, item.memoryType);
+      const output: WriteOutput = filteredReason !== null
+        ? {
+            noteId: '',
+            event: 'FILTERED',
+            isNew: false,
+            confidence: 1,
+            reason: filteredReason,
+            resourceId: null,
+            downgraded: false,
+          }
+        : await service.writeSmart(
+            item.folder,
+            item.title,
+            item.content,
+            item.memoryType,
+            item.purpose,
+            item.key,
+            'tool_call',
+            ctx.session_id,
+          );
       outcomes[item.index] = { title: item.title, output };
     }
   };

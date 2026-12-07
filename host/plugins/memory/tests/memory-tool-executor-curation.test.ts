@@ -412,4 +412,59 @@ describe('MemoryToolExecutor curation tools', () => {
     expect(clearedEn.result.success).toBe(true);
     expect((clearedEn.output.rule as { expiresAt?: string | null }).expiresAt).toBeNull();
   });
+
+  it('memory_write_batch enforces sensitive/length/transient filters, deduplicates study/note idempotency keys, and curation emits memory://changed without window', async () => {
+    const { executor, host, db } = await setup();
+
+    const filteredBatch = await call(executor, 'memory_write_batch', {
+      folder: '学习',
+      items: [
+        { title: '联系方式', content: '手机号 13812345678', memory_type: 'study' },
+        { title: '临时安排', content: '今天临时改去三教上自习', memory_type: 'fact' },
+        { title: '超长学习', content: '学'.repeat(4001), memory_type: 'study' },
+        { title: '有效笔记', content: '行列式按行展开法则', memory_type: 'study', idempotency_key: 'idem-study-det-1' },
+      ],
+    });
+    expect(filteredBatch.result.success).toBe(true);
+    expect(filteredBatch.output).toMatchObject({
+      total: 4,
+      succeeded: 1,
+      failed: 3,
+      added: 1,
+      filtered: 3,
+    });
+    const results = filteredBatch.output.results as Array<Record<string, unknown>>;
+    expect(results.map(item => item.event)).toEqual(['FILTERED', 'FILTERED', 'FILTERED', 'ADD']);
+    expect(db.pluck("SELECT COUNT(*) FROM memory_audit_log WHERE source = 'tool_call' AND event = 'FILTERED'")).toBe(3);
+
+    // Retrying study/note items with the same idempotency_key replays the cached receipt without duplicating notes
+    const firstNoteId = results[3]!.note_id as string;
+    const retryBatch = await call(executor, 'memory_write_batch', {
+      folder: '学习',
+      items: [
+        { title: '有效笔记', content: '行列式按行展开法则', memory_type: 'study', idempotency_key: 'idem-study-det-1' },
+      ],
+    });
+    expect(retryBatch.result.success).toBe(true);
+    expect((retryBatch.output.results as Array<Record<string, unknown>>)[0]!.note_id).toBe(firstNoteId);
+    const listed = await call(executor, 'memory_list', { folder: '学习' });
+    expect(listed.output.items).toHaveLength(1);
+
+    // Headless WebUI / background subagent (tryWindow() === null) still broadcasts memory://changed
+    const readNote = await call(executor, 'memory_read', { note_id: firstNoteId });
+    const tagRes = await call(
+      executor,
+      'memory_update_tags',
+      {
+        note_id: firstNoteId,
+        expected_updated_at: readNote.output.updated_at,
+        tags: ['线代'],
+      },
+      { window: false },
+    );
+    expect(tagRes.result.success).toBe(true);
+    expect(host.eventsNamed('memory://changed')).toEqual([
+      { source: 'agent', action: 'update_tags', entityIds: [firstNoteId], runId: 'run_c' },
+    ]);
+  });
 });

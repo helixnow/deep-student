@@ -436,6 +436,100 @@ describe('qbank_export', () => {
     const invalid = await call(executor, 'qbank_export', { session_id: 'exam_1', format: 'csv' });
     expect(errorOf(invalid.result).code).toBe('INVALID_ARGS');
   });
+
+  it('strips answers, explanations, structured answer keys, and answer/source images when include_answers and include_explanations are false', async () => {
+    const { executor, db, docxSpecs } = await fixture();
+    await seedQuestions(executor);
+    const qRow = db.get('SELECT id FROM questions WHERE exam_id = ?1 LIMIT 1', ['exam_1']) as { id: string };
+    db.run(
+      `UPDATE questions
+         SET explanation = ?1,
+             structured_data = ?2,
+             images_json = ?3
+       WHERE id = ?4`,
+      [
+        'SECRET_EXPLANATION_TEXT',
+        JSON.stringify({
+          blanks: [{ id: 'b1', label: '空1', answers: ['SECRET_BLANK_ANS'] }],
+          answer_value: 42,
+          unit: 'kg',
+        }),
+        JSON.stringify([
+          { id: 'img_q', name: 'q.png', mime: 'image/png', hash: 'h_q', role: 'question' },
+          { id: 'img_a', name: 'a.png', mime: 'image/png', hash: 'h_a', role: 'Answer' },
+          { id: 'img_s', name: 's.png', mime: 'image/png', hash: 'h_s', role: 'SOURCE' },
+        ]),
+        qRow.id,
+      ],
+    );
+    db.run(
+      `INSERT INTO qbank_materials (id, exam_id, content, images_json, source_refs_json, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, '[]', ?5, ?5)`,
+      [
+        'mat_spoiler',
+        'exam_1',
+        '材料题干',
+        JSON.stringify([
+          { id: 'm_q', name: 'mq.png', mime: 'image/png', hash: 'hm_q', role: 'question' },
+          { id: 'm_a', name: 'ma.png', mime: 'image/png', hash: 'hm_a', role: 'answer' },
+          { id: 'm_s', name: 'ms.png', mime: 'image/png', hash: 'hm_s', role: 'source' },
+        ]),
+        NOW,
+      ],
+    );
+
+    const mdExport = await call(executor, 'qbank_export', {
+      session_id: 'exam_1',
+      format: 'markdown',
+      include_answers: false,
+      include_explanations: false,
+    });
+    expect(mdExport.result.success).toBe(true);
+    const mdText = fs.readFileSync(mdExport.output.exportPath as string, 'utf8');
+    expect(mdText).not.toContain('**答案**');
+    expect(mdText).not.toContain('**解析**');
+    expect(mdText).not.toContain('SECRET_EXPLANATION_TEXT');
+    expect(JSON.stringify(mdExport.output.questions)).not.toContain('SECRET_EXPLANATION_TEXT');
+    expect(JSON.stringify(mdExport.output.questions)).not.toContain('SECRET_BLANK_ANS');
+
+    const docxExport = await call(executor, 'qbank_export', {
+      session_id: 'exam_1',
+      format: 'docx',
+      include_answers: false,
+      include_explanations: false,
+    });
+    expect(docxExport.result.success).toBe(true);
+    const specText = JSON.stringify(docxSpecs.at(-1));
+    expect(specText).not.toContain('答案：');
+    expect(specText).not.toContain('解析：');
+    expect(specText).not.toContain('SECRET_EXPLANATION_TEXT');
+
+    const jsonExport = await call(executor, 'qbank_export', {
+      session_id: 'exam_1',
+      format: 'json',
+      include_answers: false,
+      include_explanations: false,
+    });
+    expect(jsonExport.result.success).toBe(true);
+    const exportedDoc = JSON.parse(fs.readFileSync(jsonExport.output.exportPath as string, 'utf8')) as {
+      questions: Array<Record<string, unknown>>;
+      materials: Array<{ images: Array<{ id: string }> }>;
+    };
+    for (const q of exportedDoc.questions) {
+      expect(q.answer).toBeNull();
+      expect(q.explanation).toBeNull();
+      expect(q.answer_origin).toBeNull();
+      expect(q.answer_source_refs).toEqual([]);
+    }
+    const targetQ = exportedDoc.questions.find(q => q.local_id === qRow.id)!;
+    expect((targetQ.images as Array<{ id: string }>).map(img => img.id)).toEqual(['img_q']);
+    expect(targetQ.structured_data).toEqual({
+      blanks: [{ id: 'b1', label: '空1' }],
+      unit: 'kg',
+    });
+    const targetMat = exportedDoc.materials.find((m: Record<string, unknown>) => m.local_id === 'mat_spoiler')!;
+    expect(targetMat.images.map(img => img.id)).toEqual(['m_q']);
+  });
 });
 
 describe('qbank_import_document', () => {

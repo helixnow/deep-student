@@ -181,12 +181,33 @@ export type Win32SetWindowPos = (
   flags: number,
 ) => number;
 
+export type Win32GetCursorPos = () => { x: number; y: number } | null;
+export type Win32IsPrimaryMouseDown = () => boolean | null;
+
+const VK_LBUTTON = 0x01;
+const VK_RBUTTON = 0x02;
+const SM_SWAPBUTTON = 23;
+
 let win32SetWindowPosCache: Win32SetWindowPos | null | undefined;
 let win32SetWindowPosOverride: Win32SetWindowPos | null | undefined;
+let win32GetCursorPosCache: Win32GetCursorPos | null | undefined;
+let win32GetCursorPosOverride: Win32GetCursorPos | null | undefined;
+let win32IsPrimaryMouseDownCache: Win32IsPrimaryMouseDown | null | undefined;
+let win32IsPrimaryMouseDownOverride: Win32IsPrimaryMouseDown | null | undefined;
 
 /** 测试注入点：在非 Windows 宿主上验证 Win32 `SWP_NOSIZE` 移动分支。 */
 export function setWin32SetWindowPosForTest(fn: Win32SetWindowPos | null | undefined): void {
   win32SetWindowPosOverride = fn;
+}
+
+/** 测试注入点：在非 Windows 宿主上验证 Win32 物理光标直读分支。 */
+export function setWin32GetCursorPosForTest(fn: Win32GetCursorPos | null | undefined): void {
+  win32GetCursorPosOverride = fn;
+}
+
+/** 测试注入点：在非 Windows 宿主上验证 Win32 鼠标主键释放兜底分支。 */
+export function setWin32IsPrimaryMouseDownForTest(fn: Win32IsPrimaryMouseDown | null | undefined): void {
+  win32IsPrimaryMouseDownOverride = fn;
 }
 
 function getWin32SetWindowPos(): Win32SetWindowPos | null {
@@ -200,6 +221,41 @@ function getWin32SetWindowPos(): Win32SetWindowPos | null {
     win32SetWindowPosCache = null;
   }
   return win32SetWindowPosCache;
+}
+
+function getWin32GetCursorPos(): Win32GetCursorPos | null {
+  if (win32GetCursorPosOverride !== undefined) return win32GetCursorPosOverride;
+  if (win32GetCursorPosCache !== undefined) return win32GetCursorPosCache;
+  try {
+    const pointBuf = Buffer.alloc(8);
+    const rawGetCursorPos = koffi
+      .load('user32.dll')
+      .func('int __stdcall GetCursorPos(void *lpPoint)') as (buf: Buffer) => number;
+    win32GetCursorPosCache = () => {
+      if (rawGetCursorPos(pointBuf) === 0) return null;
+      return { x: pointBuf.readInt32LE(0), y: pointBuf.readInt32LE(4) };
+    };
+  } catch {
+    win32GetCursorPosCache = null;
+  }
+  return win32GetCursorPosCache;
+}
+
+function getWin32IsPrimaryMouseDown(): Win32IsPrimaryMouseDown | null {
+  if (win32IsPrimaryMouseDownOverride !== undefined) return win32IsPrimaryMouseDownOverride;
+  if (win32IsPrimaryMouseDownCache !== undefined) return win32IsPrimaryMouseDownCache;
+  try {
+    const user32 = koffi.load('user32.dll');
+    const rawGetAsyncKeyState = user32.func('int16 __stdcall GetAsyncKeyState(int vKey)') as (vKey: number) => number;
+    const rawGetSystemMetrics = user32.func('int __stdcall GetSystemMetrics(int nIndex)') as (nIndex: number) => number;
+    win32IsPrimaryMouseDownCache = () => {
+      const primaryVk = rawGetSystemMetrics(SM_SWAPBUTTON) !== 0 ? VK_RBUTTON : VK_LBUTTON;
+      return (rawGetAsyncKeyState(primaryVk) & 0x8000) !== 0;
+    };
+  } catch {
+    win32IsPrimaryMouseDownCache = null;
+  }
+  return win32IsPrimaryMouseDownCache;
 }
 
 function readNativeHwnd(win: BrowserWindow): bigint | null {
@@ -285,15 +341,20 @@ function moveWindowPreservingSize(
   win.setPosition(x, y);
 }
 
-/** Tauri `start_dragging` 的等价：main 以光标位移移动窗口，直到页面松开鼠标（preload 回报）。 */
-const activeDrags = new Map<string, { timer: NodeJS.Timeout; win: BrowserWindow; onBlur: () => void }>();
+/** Tauri `start_dragging` 的等价：main 以光标位移移动窗口，直到页面松开鼠标（preload 回报）或原生状态释放。 */
+const activeDrags = new Map<string, { timer: NodeJS.Timeout; win: BrowserWindow; onEnd: () => void }>();
 
 export function stopWindowDrag(label: string): void {
   const drag = activeDrags.get(label);
   if (!drag) return;
   clearInterval(drag.timer);
   activeDrags.delete(label);
-  if (!drag.win.isDestroyed()) drag.win.removeListener('blur', drag.onBlur);
+  if (!drag.win.isDestroyed()) {
+    drag.win.removeListener('blur', drag.onEnd);
+    drag.win.removeListener('maximize', drag.onEnd);
+    drag.win.removeListener('enter-full-screen', drag.onEnd);
+    drag.win.removeListener('closed', drag.onEnd);
+  }
 }
 
 function startDragging(sw: ShellWindow, ctx: CommandContext): void {
@@ -313,30 +374,60 @@ function startDragging(sw: ShellWindow, ctx: CommandContext): void {
     platform === 'win32'
     && getWin32SetWindowPos() !== null
     && readNativeHwnd(win) !== null
-    && typeof screen.dipToScreenPoint === 'function';
-  const originPhys = useWin32PhysicalDrag ? screen.dipToScreenPoint(origin) : null;
+    && (getWin32GetCursorPos() !== null || typeof screen.dipToScreenPoint === 'function');
+  const readNativePhysicalCursor = (): { x: number; y: number } | null => {
+    if (!useWin32PhysicalDrag) return null;
+    const getter = getWin32GetCursorPos();
+    return getter ? getter() : null;
+  };
+  const initialNativeCursor = readNativePhysicalCursor();
+  const originPhys = useWin32PhysicalDrag
+    ? (initialNativeCursor ?? screen.dipToScreenPoint(origin))
+    : null;
   const startPhys = useWin32PhysicalDrag
     ? resolveWin32WindowStartPhysical(win, initialBounds, startX, startY)
     : null;
+  let observedPhysicalButtonDown =
+    useWin32PhysicalDrag && (getWin32IsPrimaryMouseDown()?.() === true);
   let lastCursorX = origin.x;
   let lastCursorY = origin.y;
+  let lastCursorPhysX = originPhys ? originPhys.x : 0;
+  let lastCursorPhysY = originPhys ? originPhys.y : 0;
   let lastX = Math.round(startX);
   let lastY = Math.round(startY);
   let lastPhysX = startPhys ? Math.round(startPhys.x) : 0;
   let lastPhysY = startPhys ? Math.round(startPhys.y) : 0;
   ctx.runtime.sendToWebview(sw.label, { type: 'window-drag-start' });
   const timer = setInterval(() => {
-    if (win.isDestroyed()) {
+    if (win.isDestroyed() || win.isMaximized() || win.isFullScreen()) {
       stopWindowDrag(sw.label);
       return;
     }
-    const p = screen.getCursorScreenPoint();
-    if (p.x === lastCursorX && p.y === lastCursorY) return;
-    lastCursorX = p.x;
-    lastCursorY = p.y;
+    if (useWin32PhysicalDrag) {
+      const mouseDown = getWin32IsPrimaryMouseDown()?.() ?? null;
+      if (mouseDown === true) {
+        observedPhysicalButtonDown = true;
+      } else if (mouseDown === false && observedPhysicalButtonDown) {
+        stopWindowDrag(sw.label);
+        return;
+      }
+    }
     if (useWin32PhysicalDrag && originPhys && startPhys) {
-      // 在连续物理像素平面累加位移，彻底消除异构 DPI 双屏跨界时对窗口左上角调用 dipToScreenPoint 的阶跃跳变
-      const cursorPhys = screen.dipToScreenPoint(p);
+      // 优先通过 Win32 GetCursorPos 直读连续物理像素平面，消除异构 DPI 跨屏缝隙处 DIP 往返量化误差
+      const nativeCursorPhys = readNativePhysicalCursor();
+      let cursorPhys: { x: number; y: number };
+      if (nativeCursorPhys !== null) {
+        if (nativeCursorPhys.x === lastCursorPhysX && nativeCursorPhys.y === lastCursorPhysY) return;
+        lastCursorPhysX = nativeCursorPhys.x;
+        lastCursorPhysY = nativeCursorPhys.y;
+        cursorPhys = nativeCursorPhys;
+      } else {
+        const p = screen.getCursorScreenPoint();
+        if (p.x === lastCursorX && p.y === lastCursorY) return;
+        lastCursorX = p.x;
+        lastCursorY = p.y;
+        cursorPhys = screen.dipToScreenPoint(p);
+      }
       const nextPhysX = Math.round(startPhys.x + cursorPhys.x - originPhys.x);
       const nextPhysY = Math.round(startPhys.y + cursorPhys.y - originPhys.y);
       if (nextPhysX === lastPhysX && nextPhysY === lastPhysY) return;
@@ -349,6 +440,10 @@ function startDragging(sw: ShellWindow, ctx: CommandContext): void {
       moveWindowPreservingSize(win, Math.round(fallbackDip.x), Math.round(fallbackDip.y), lockedSize, platform);
       return;
     }
+    const p = screen.getCursorScreenPoint();
+    if (p.x === lastCursorX && p.y === lastCursorY) return;
+    lastCursorX = p.x;
+    lastCursorY = p.y;
     const nextX = Math.round(startX + p.x - origin.x);
     const nextY = Math.round(startY + p.y - origin.y);
     if (nextX === lastX && nextY === lastY) return;
@@ -356,9 +451,12 @@ function startDragging(sw: ShellWindow, ctx: CommandContext): void {
     lastY = nextY;
     moveWindowPreservingSize(win, nextX, nextY, lockedSize, platform);
   }, 8);
-  const onBlur = () => stopWindowDrag(sw.label);
-  activeDrags.set(sw.label, { timer, win, onBlur });
-  win.once('blur', onBlur);
+  const onEnd = () => stopWindowDrag(sw.label);
+  activeDrags.set(sw.label, { timer, win, onEnd });
+  win.once('blur', onEnd);
+  win.once('maximize', onEnd);
+  win.once('enter-full-screen', onEnd);
+  win.once('closed', onEnd);
 }
 
 function toggleMaximize(w: BrowserWindow): void {

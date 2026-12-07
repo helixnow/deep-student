@@ -468,6 +468,10 @@ class InProcessHostBridge {
     return this.isReady;
   }
 
+  get pendingProtocolCount(): number {
+    return this.pendingProtocols.size;
+  }
+
   createTransport(): HostTransport {
     return {
       send: (message: HostToMain) => this.handleFromHost(message),
@@ -528,7 +532,7 @@ class InProcessHostBridge {
   protocol(
     req: { scheme: string; url: string; method: string; headers: Record<string, string>; body?: Uint8Array },
     sink: ProtocolSink,
-  ): void {
+  ): () => void {
     const id = `web-proto-${this.nextSeq++}`;
     this.pendingProtocols.set(id, sink);
     this.sendMessage({
@@ -540,6 +544,14 @@ class InProcessHostBridge {
       headers: req.headers,
       ...(req.body !== undefined ? { body: req.body } : {}),
     });
+    let cancelled = false;
+    return () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (this.pendingProtocols.delete(id)) {
+        this.sendMessage({ kind: 'abandon', id, reason: 'window-closed' });
+      }
+    };
   }
 
   abandonWebview(label: string, reason: 'window-closed' | 'reloaded'): void {
@@ -630,6 +642,7 @@ export interface WebHostGateway {
   handleStageUpload(fileName: string, req: IncomingMessage, res: ServerResponse): Promise<void>;
   handlePrepareSave(bodyJson: string, res: ServerResponse): Promise<void>;
   handleDownloadExport(exportId: string, res: ServerResponse): Promise<void>;
+  pendingProtocolCount?(): number;
   shutdown(): Promise<void>;
 }
 
@@ -1478,26 +1491,38 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
           let settled = false;
           let headWritten = false;
           // 客户端中途关页/切歌后，Host 仍会继续把整段文件分块推过来；继续 write 只会
-          // 在已销毁的 socket 上堆 ERROR 并占用 CPU，所以立刻停止写入。
+          // 在已销毁的 socket 上堆 ERROR 并占用 CPU，所以立刻停止写入并回收挂起协议槽位。
           let clientClosed = false;
+          let cancelProtocol: (() => void) | null = null;
           const settle = () => {
             if (settled) return;
             settled = true;
+            req.removeListener('aborted', onClientAbort);
+            res.removeListener('close', onResponseClose);
             resolveDone();
           };
-          req.once('aborted', () => {
+          const abortPendingProtocol = () => {
             clientClosed = true;
-          });
-          res.once('close', () => {
-            clientClosed = true;
-            settle();
-          });
-          activeBridge.protocol(
+            if (!settled) {
+              cancelProtocol?.();
+              settle();
+            }
+          };
+          const onClientAbort = () => {
+            abortPendingProtocol();
+          };
+          const onResponseClose = () => {
+            abortPendingProtocol();
+          };
+          req.once('aborted', onClientAbort);
+          res.once('close', onResponseClose);
+          cancelProtocol = activeBridge.protocol(
             { scheme, url: protocolUrl, method, headers },
             {
               head(response) {
                 headWritten = true;
                 if (clientClosed) {
+                  cancelProtocol?.();
                   settle();
                   return;
                 }
@@ -1535,6 +1560,9 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
               },
             },
           );
+          if (req.aborted || res.destroyed) {
+            abortPendingProtocol();
+          }
         });
         return;
       }
@@ -1698,6 +1726,10 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
         'Cache-Control': 'no-store',
       });
       await pipeline(createReadStream(entry.path), res).catch(() => undefined);
+    },
+
+    pendingProtocolCount(): number {
+      return activeBridge.pendingProtocolCount;
     },
 
     async shutdown(): Promise<void> {

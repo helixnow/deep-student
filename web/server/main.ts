@@ -877,6 +877,32 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 
       if (authCheck.viaQueryToken && auth.token !== null) {
         setSessionCookie(res, createSessionToken(auth), isSecureRequest(req, trustProxy));
+        const lowerExt = extname(pathname).toLowerCase();
+        const isViteAssetRequest = Boolean(
+          viteServer && (pathname.startsWith('/@') || pathname.startsWith('/src/') || pathname.startsWith('/node_modules/')),
+        );
+        const isHtmlNavigationExchange =
+          req.method === 'GET'
+          && pathname !== '/api'
+          && !pathname.startsWith('/api/')
+          && !PUBLIC_PWA_PATHS.has(pathname)
+          && !pathname.startsWith('/assets/')
+          && !isViteAssetRequest
+          && (lowerExt === '' || lowerExt === '.html');
+        if (isHtmlNavigationExchange) {
+          const cleanedParams = new URLSearchParams(url.searchParams);
+          cleanedParams.delete('token');
+          const safePath = `/${pathname.replace(/^[\\/]+/, '')}`;
+          const cleanLocation = cleanedParams.size > 0 ? `${safePath}?${cleanedParams.toString()}` : safePath;
+          res.writeHead(303, {
+            Location: cleanLocation,
+            'Cache-Control': 'private, no-store',
+            Vary: 'Cookie',
+            'Content-Length': '0',
+          });
+          res.end();
+          return;
+        }
       }
 
       if (pathname === '/api/health') {
