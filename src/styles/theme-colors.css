@@ -716,6 +716,10 @@
 
 /* Accessibility: respect reduced transparency preference */
 @media (prefers-reduced-transparency: reduce) {
+  :where(:root) {
+    --composer-panel-backdrop-filter: none;
+    --wb-glass-blur: none;
+  }
   :where(:root[data-sidebar-translucent="true"]) {
     --shell-navigation-surface: hsl(var(--nav-background));
     --shell-navigation-panel: hsl(var(--nav-background));

@@ -8,8 +8,8 @@ import {
   ArrowClockwise,
   CircleNotch,
 } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { cn } from '@/utils/cn';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { DsButton } from '@/components/ui/DsButton';
 import { MarkdownRenderer, StreamingMarkdownRenderer } from '@/features/chat/components/renderers';
 import { formatAnswerMathMarkdown } from '@/components/practice/practiceAnswerText';
@@ -112,16 +112,15 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                 </DsButton>
               </div>
               {aiGrading.state.feedback ? (
-                <CustomScrollArea
+                <ScrollArea
                   className="max-h-48"
                   viewportClassName="pl-6 text-sm leading-relaxed text-muted-foreground"
-                  fullHeight={false}
                 >
                   <StreamingMarkdownRenderer
                     content={aiGrading.state.feedback}
                     isStreaming={true}
                   />
-                </CustomScrollArea>
+                </ScrollArea>
               ) : null}
             </div>
           ) : aiGrading.state.error ? (
@@ -152,16 +151,15 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
               <p role="alert" className="break-words text-xs text-destructive">{aiGrading.state.error}</p>
               <GradingDiagnosticsView diagnostics={aiGrading.state.diagnostics} />
               {aiGrading.state.feedback && (
-                <CustomScrollArea
+                <ScrollArea
                   className="max-h-48"
                   viewportClassName="pl-7.5 text-sm leading-relaxed text-muted-foreground"
-                  fullHeight={false}
                 >
                   <StreamingMarkdownRenderer
                     content={aiGrading.state.feedback}
                     isStreaming={false}
                   />
-                </CustomScrollArea>
+                </ScrollArea>
               )}
               {(submitResult.correctAnswer || answerImagesNode) && (
                 <div className="min-w-0 space-y-1 pl-7.5 text-sm text-muted-foreground">
@@ -175,13 +173,13 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                 </div>
               )}
               {canManualGrade && (
-                <div className="flex gap-2 pt-1">
+                <div className="flex flex-wrap gap-2 pt-1">
                   <DsButton
                     variant="ghost"
                     size="sm"
                     onClick={() => onManualGrade(true)}
                     disabled={isManualGrading}
-                    className="flex-1 !h-8 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] bg-success/10 text-success hover:bg-success/[0.15]"
+                    className="flex-1 h-auto min-h-8 py-1.5 whitespace-normal bg-success/10 text-success hover:bg-success/[0.15]"
                   >
                     <Check size={14} />
                     {t('editor.iGotItRight')}
@@ -191,7 +189,7 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                     size="sm"
                     onClick={() => onManualGrade(false)}
                     disabled={isManualGrading}
-                    className="flex-1 !h-8 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] text-destructive bg-destructive/10 hover:bg-destructive/[0.15]"
+                    className="flex-1 h-auto min-h-8 py-1.5 whitespace-normal text-destructive bg-destructive/10 hover:bg-destructive/[0.15]"
                   >
                     <X size={14} />
                     {t('editor.iGotItWrong')}
@@ -223,13 +221,13 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                 </div>
               )}
               {canManualGrade && (
-                <div className="flex gap-2 pt-1">
+                <div className="flex flex-wrap gap-2 pt-1">
                   <DsButton
                     variant="ghost"
                     size="sm"
                     onClick={() => onManualGrade(true)}
                     disabled={isManualGrading}
-                    className="flex-1 !h-8 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] bg-success/10 text-success hover:bg-success/[0.15]"
+                    className="flex-1 h-auto min-h-8 py-1.5 whitespace-normal bg-success/10 text-success hover:bg-success/[0.15]"
                   >
                     <Check size={14} />
                     {t('editor.iGotItRight')}
@@ -239,7 +237,7 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                     size="sm"
                     onClick={() => onManualGrade(false)}
                     disabled={isManualGrading}
-                    className="flex-1 !h-8 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] text-destructive bg-destructive/10 hover:bg-destructive/[0.15]"
+                    className="flex-1 h-auto min-h-8 py-1.5 whitespace-normal text-destructive bg-destructive/10 hover:bg-destructive/[0.15]"
                   >
                     <X size={14} />
                     {t('editor.iGotItWrong')}

@@ -31,7 +31,13 @@ vi.mock('electron', () => ({
   },
 }));
 
-const { setWin32SetWindowPosForTest, stopWindowDrag, windowPlugin } = await import('../shell/plugins/window.ts');
+const {
+  setWin32GetCursorPosForTest,
+  setWin32IsPrimaryMouseDownForTest,
+  setWin32SetWindowPosForTest,
+  stopWindowDrag,
+  windowPlugin,
+} = await import('../shell/plugins/window.ts');
 type CommandContext = import('../shell/runtime.ts').CommandContext;
 
 class FakeBrowserWindow extends EventEmitter {
@@ -75,6 +81,8 @@ const startDragging = (ctx: CommandContext) => windowPlugin().start_dragging!({ 
 afterEach(() => {
   stopWindowDrag('main');
   setWin32SetWindowPosForTest(undefined);
+  setWin32GetCursorPosForTest(undefined);
+  setWin32IsPrimaryMouseDownForTest(undefined);
   cursor.x = 0;
   cursor.y = 0;
   dipToScreenPointMock.mockImplementation((pt: { x: number; y: number }) => ({
@@ -284,5 +292,57 @@ describe('start_dragging', () => {
       context(win, 'win32'),
     );
     expect(win.getBounds()).toEqual({ x: 2120, y: 200, width: 800, height: 600 });
+  });
+
+  it('polls Win32 physical GetCursorPos directly without DIP quantization and stops on outside mouse release or maximize', () => {
+    vi.useFakeTimers();
+    try {
+      const moves: Array<{ x: number; y: number }> = [];
+      setWin32SetWindowPosForTest((_hwnd, _after, x, y) => {
+        moves.push({ x, y });
+        return 1;
+      });
+      const physCursor = { x: 1920, y: 300 };
+      let mouseDown = true;
+      setWin32GetCursorPosForTest(() => ({ ...physCursor }));
+      setWin32IsPrimaryMouseDownForTest(() => mouseDown);
+
+      const win = new FakeBrowserWindow();
+      win.bounds = { x: 100, y: 100, width: 800, height: 600 };
+      dipToScreenPointMock.mockImplementation((pt) => ({ x: pt.x, y: pt.y }));
+      getDisplayMatchingMock.mockImplementation(() => ({ scaleFactor: 1 }));
+
+      startDragging(context(win, 'win32'));
+      expect(win.listenerCount('blur')).toBe(1);
+      expect(win.listenerCount('maximize')).toBe(1);
+      expect(win.listenerCount('enter-full-screen')).toBe(1);
+      expect(win.listenerCount('closed')).toBe(1);
+
+      // Move 1 physical pixel while Electron DIP cursor stays unchanged (simulating 200% DPI sub-DIP step)
+      physCursor.x = 1921;
+      vi.advanceTimersByTime(16);
+      expect(moves).toEqual([{ x: 101, y: 100 }]);
+
+      // Releasing primary mouse button outside webview immediately stops the drag timer and cleans up listeners
+      mouseDown = false;
+      physCursor.x = 1950;
+      vi.advanceTimersByTime(16);
+      expect(moves).toEqual([{ x: 101, y: 100 }]);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(win.listenerCount('blur')).toBe(0);
+      expect(win.listenerCount('maximize')).toBe(0);
+      expect(win.listenerCount('enter-full-screen')).toBe(0);
+      expect(win.listenerCount('closed')).toBe(0);
+
+      // Maximize event also terminates active drag cleanly
+      mouseDown = true;
+      startDragging(context(win, 'win32'));
+      expect(vi.getTimerCount()).toBe(1);
+      win.emit('maximize');
+      expect(vi.getTimerCount()).toBe(0);
+      expect(win.listenerCount('maximize')).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

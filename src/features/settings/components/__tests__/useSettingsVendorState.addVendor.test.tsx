@@ -451,4 +451,159 @@ describe('useSettingsVendorState model validation and deduplication (G22)', () =
       }),
     );
   });
+
+  it('clears inline model draft state when switching selectedVendorId', () => {
+    const secondVendor: VendorConfig = {
+      id: 'vendor-second',
+      name: 'Second',
+      providerType: 'deepseek',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-2',
+    };
+    const deps = createDeps({ vendors: [vendor, secondVendor], modelProfiles: [] });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+
+    act(() => result.current.handleAddModelInline(vendor));
+    expect(result.current.inlineEditState).not.toBeNull();
+    expect(result.current.isAddingNewModel).toBe(true);
+
+    act(() => result.current.setSelectedVendorId(secondVendor.id));
+    expect(result.current.inlineEditState).toBeNull();
+    expect(result.current.isAddingNewModel).toBe(false);
+  });
+
+  it('updates apiProtocol and supportsOpenAIResponses bidirectionally in handleSaveVendorBaseUrl', async () => {
+    const responsesVendor: VendorConfig = {
+      id: 'vendor-openai-switch',
+      name: 'Switchable',
+      providerType: 'custom',
+      baseUrl: 'https://api.openai.com/v1',
+      apiProtocol: 'openai_responses',
+      supportsOpenAIResponses: true,
+      apiKey: 'sk-test',
+    };
+    const upsertVendor = vi.fn(async (v: VendorConfig) => v);
+    const deps = createDeps({ vendors: [responsesVendor], upsertVendor });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+
+    await act(async () => {
+      await result.current.handleSaveVendorBaseUrl(responsesVendor.id, 'https://api.siliconflow.cn/v1');
+    });
+    expect(upsertVendor).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baseUrl: 'https://api.siliconflow.cn/v1',
+        apiProtocol: 'openai_chat_completions',
+        supportsOpenAIResponses: false,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.handleSaveVendorBaseUrl(responsesVendor.id, 'https://api.anthropic.com');
+    });
+    expect(upsertVendor).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baseUrl: 'https://api.anthropic.com',
+        apiProtocol: 'anthropic_messages',
+        supportsOpenAIResponses: false,
+      }),
+    );
+
+    const nonResponsesVendor: VendorConfig = {
+      ...responsesVendor,
+      baseUrl: 'https://api.siliconflow.cn/v1',
+      apiProtocol: 'openai_chat_completions',
+      supportsOpenAIResponses: false,
+    };
+    const depsToOpenAi = createDeps({ vendors: [nonResponsesVendor], upsertVendor });
+    const { result: resultToOpenAi } = renderHook(() => useSettingsVendorState(depsToOpenAi));
+    await act(async () => {
+      await resultToOpenAi.current.handleSaveVendorBaseUrl(nonResponsesVendor.id, 'https://api.openai.com/v1');
+    });
+    expect(upsertVendor).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baseUrl: 'https://api.openai.com/v1',
+        apiProtocol: 'openai_responses',
+        supportsOpenAIResponses: true,
+      }),
+    );
+  });
+
+  it('clears referencing modelAssignments when disabling a model profile and guards concurrent saves', async () => {
+    const activeProfile = convertApiConfigToProfile(
+      {
+        id: 'profile-assigned',
+        name: 'Assigned Model',
+        vendorId: vendor.id,
+        vendorName: vendor.name,
+        providerType: vendor.providerType,
+        apiKey: vendor.apiKey ?? '',
+        baseUrl: vendor.baseUrl,
+        model: 'gpt-4o-mini',
+        modelAdapter: 'general',
+        isMultimodal: false,
+        isReasoning: false,
+        isEmbedding: false,
+        isReranker: false,
+        enabled: true,
+      },
+      vendor.id,
+    );
+    let resolveSave: ((v: unknown) => void) | null = null;
+    const upsertModelProfile = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const persistAssignments = vi.fn().mockResolvedValue(undefined);
+    const deps = createDeps({
+      vendors: [vendor],
+      modelProfiles: [activeProfile],
+      modelAssignments: {
+        ...createDeps().modelAssignments,
+        chat: activeProfile.id,
+        fast: activeProfile.id,
+      },
+      upsertModelProfile: vi.fn().mockResolvedValue({ ...activeProfile, enabled: false, status: 'disabled' }),
+      persistAssignments,
+    });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+
+    await act(async () => {
+      await result.current.handleToggleModelProfile(activeProfile, false);
+    });
+    expect(persistAssignments).toHaveBeenCalledWith(
+      expect.objectContaining({
+        chat: null,
+        fast: null,
+      }),
+    );
+
+    const slowDeps = createDeps({
+      vendors: [vendor],
+      modelProfiles: [],
+      upsertModelProfile: upsertModelProfile as never,
+    });
+    const { result: slowResult } = renderHook(() => useSettingsVendorState(slowDeps));
+    act(() => slowResult.current.handleOpenModelEditor(vendor));
+    const validDraft: ApiConfig = {
+      ...slowResult.current.modelEditor!.api,
+      id: 'profile-concurrent',
+      model: 'gpt-4.1',
+      name: 'GPT-4.1',
+    };
+
+    let p1!: Promise<void>;
+    let p2!: Promise<void>;
+    act(() => {
+      p1 = slowResult.current.handleSaveModelProfile(validDraft);
+      p2 = slowResult.current.handleSaveModelProfile(validDraft);
+    });
+    expect(upsertModelProfile).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveSave?.({ ...activeProfile, id: 'profile-concurrent', model: 'gpt-4.1' });
+      await Promise.all([p1, p2]);
+    });
+    expect(upsertModelProfile).toHaveBeenCalledTimes(1);
+  });
 });

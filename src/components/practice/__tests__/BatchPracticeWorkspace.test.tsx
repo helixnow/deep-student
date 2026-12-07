@@ -960,3 +960,77 @@ it('shows AI grading status banner during pending_count > 0, announces 40 -> 60 
     '已人工改判为 0/100（原 AI 评分：100/100）',
   );
 });
+
+it('normalizes mixed-case image roles and gates shared material answer images until attempt submission', async () => {
+  const requestedIds: string[] = [];
+  const base = draft();
+  const questionWithImages = {
+    ...base.questions[0]!,
+    images: [
+      { id: 'img-q', name: 'stem.png', mime: 'image/png', hash: 'hash-stem', role: 'Question' as never },
+      { id: 'img-a', name: 'solution.png', mime: 'image/png', hash: 'hash-ans', role: 'Answer' as never },
+      { id: 'img-s', name: 'page-scan.png', mime: 'image/png', hash: 'hash-src', role: 'SOURCE' as never },
+    ],
+    materials: [
+      {
+        id: 'mat-1',
+        content: '共享背景材料',
+        images: [
+          { id: 'm-img-q', name: 'mat-stem.png', mime: 'image/png', hash: 'hash-mat-q', role: 'question' },
+          { id: 'm-img-a', name: 'mat-ans.png', mime: 'image/png', hash: 'hash-mat-a', role: 'ANSWER' as never },
+          { id: 'm-img-s', name: 'mat-src.png', mime: 'image/png', hash: 'hash-mat-s', role: 'Source' as never },
+        ],
+      },
+    ],
+  };
+  const draftWithImages: PracticeDraft = {
+    ...base,
+    questions: [questionWithImages],
+  };
+
+  let currentPayload: PracticeDraft | PracticeAttempt = draftWithImages;
+  mocks.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === 'qbank_get_practice') return currentPayload;
+    if (command === 'vfs_get_attachment_content') {
+      const attachmentId = String(args?.attachmentId ?? '');
+      requestedIds.push(attachmentId);
+      return { found: true, content: 'iVBORw0KGgo=' };
+    }
+    return undefined;
+  });
+
+  const { unmount } = render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} />);
+  await screen.findByText('First question');
+  await waitFor(() => {
+    expect(requestedIds).toContain('img-q');
+    expect(requestedIds).toContain('m-img-q');
+  });
+  expect(requestedIds).not.toContain('img-a');
+  expect(requestedIds).not.toContain('img-s');
+  expect(requestedIds).not.toContain('m-img-a');
+  expect(requestedIds).not.toContain('m-img-s');
+  expect(screen.queryByAltText('solution.png')).toBeNull();
+  expect(screen.queryByAltText('page-scan.png')).toBeNull();
+  expect(screen.queryByAltText('mat-ans.png')).toBeNull();
+  expect(screen.queryByAltText('mat-src.png')).toBeNull();
+
+  unmount();
+  requestedIds.length = 0;
+  currentPayload = submittedAttempt('correct', {
+    questions: [questionWithImages],
+    answers: { q1: 'B' },
+    results: [resultFor('correct', 'q1')],
+  });
+
+  render(<BatchPracticeWorkspace practiceId="draft1" submitted onBack={vi.fn()} />);
+  await screen.findByText('First question');
+  await waitFor(() => {
+    expect(requestedIds).toContain('img-a');
+    expect(requestedIds).toContain('m-img-a');
+  });
+  expect(screen.getByTestId('practice-answer-images')).toBeInTheDocument();
+  expect(screen.getByAltText('solution.png')).toBeInTheDocument();
+  expect(requestedIds).not.toContain('img-s');
+  expect(requestedIds).not.toContain('m-img-s');
+});
+

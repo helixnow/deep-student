@@ -1,3 +1,5 @@
+/* stylelint-disable selector-class-pattern */
+
 /**
  * DesktopShortcuts.css — 学习桌面快捷方式图标层
  * ---------------------------------------------------------------------------
@@ -12,11 +14,10 @@
   pointer-events: none;
   display: grid;
   grid-auto-flow: column;
-  grid-template-rows: repeat(auto-fill, 106px);
-  grid-auto-columns: 92px;
+  grid-template-rows: repeat(auto-fill, minmax(6.625rem, max-content));
+  grid-auto-columns: minmax(5.75rem, 6.25rem);
   gap: 6px 4px;
-  justify-content: start;
-  align-content: start;
+  place-content: start;
   padding: 16px 380px calc(var(--wb-desktop-dock-clearance, 74px) + 22px) 16px;
 }
 
@@ -24,7 +25,7 @@
   padding-right: 16px;
 }
 
-@media (max-width: 767.98px) {
+@media (width <= 767.98px) {
   .wb-desk-icons {
     padding-right: 16px;
   }
@@ -43,7 +44,6 @@
   background: transparent;
   cursor: default;
   user-select: none;
-  -webkit-user-select: none;
   outline: none;
 }
 
@@ -115,20 +115,18 @@
   justify-content: center;
 }
 
-/* 壁纸上的图标文字：增加柔和暗色半透衬底胶囊，保障浅色雪雾/石墨壁纸下 >=4.5:1 对比度 */
+/* 壁纸上的图标文字：语义令牌深色半透衬底胶囊，保障浅色/亮粉壁纸及 130% 字号缩放下可读性 */
 .wb-desk-icon__label {
-  max-width: 86px;
+  max-width: 100%;
   padding: 1px 6px;
   border-radius: 6px;
-  background: rgb(15 23 34 / 38%);
-  font-size: 12px;
+  background: hsl(var(--foreground) / 76%);
+  font-size: 0.75rem;
   line-height: 1.3;
   font-weight: 500;
   text-align: center;
-  color: #fff;
-  text-shadow:
-    0 1px 2px rgb(0 0 0 / 72%),
-    0 0 6px rgb(0 0 0 / 36%);
+  color: hsl(var(--background));
+  text-shadow: 0 1px 2px hsl(var(--shadow-base, 0 0% 0%) / 56%);
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -138,7 +136,11 @@
 }
 
 :root.dark .wb-desk-icon__label {
-  background: rgb(0 0 0 / 26%);
+  background: hsl(var(--background) / 68%);
+  color: hsl(var(--foreground));
+  text-shadow:
+    0 1px 2px hsl(var(--shadow-base, 0 0% 0%) / 72%),
+    0 0 6px hsl(var(--shadow-base, 0 0% 0%) / 36%);
 }
 
 .wb-desk-icon:focus .wb-desk-icon__label,
@@ -152,13 +154,14 @@
 }
 
 .wb-desk-icon__input {
-  width: 84px;
+  width: 100%;
+  max-width: 5.5rem;
   padding: 2px 4px;
   border-radius: 5px;
   border: 1px solid hsl(var(--primary) / 70%);
   background: hsl(var(--card) / 95%);
   color: hsl(var(--foreground));
-  font-size: 12px;
+  font-size: 0.75rem;
   text-align: center;
   outline: none;
 }
@@ -166,7 +169,32 @@
 @media (pointer: coarse) {
   .wb-desk-icon__input {
     width: 108px;
+    max-width: none;
     min-height: 44px;
-    font-size: 16px;
+    font-size: 1rem;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .wb-desk-marquee {
+    backdrop-filter: none;
+  }
+
+  .wb-desk-icon__label {
+    background: hsl(var(--foreground) / 92%);
+  }
+
+  :root.dark .wb-desk-icon__label {
+    background: hsl(var(--background) / 90%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wb-desk-icon__art {
+    transition: none;
+  }
+
+  .wb-desk-icon:active .wb-desk-icon__art {
+    transform: none;
   }
 }
