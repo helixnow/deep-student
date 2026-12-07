@@ -301,7 +301,57 @@
   flex: 0 0 auto;
   border-top: 1px solid hsl(var(--border) / 60%);
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: var(--font-size-xs);
+}
+
+.notes-global-graph-error-banner {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid hsl(var(--destructive) / 35%);
+  background: hsl(var(--destructive) / 8%);
+  color: hsl(var(--destructive));
+  font-size: var(--font-size-sm);
+}
+
+.notes-global-graph-skeleton {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 240px;
+  padding: 24px 16px;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--font-size-sm);
+}
+
+.notes-global-graph-skeleton-nodes {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.notes-global-graph-skeleton-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: hsl(var(--muted));
+  animation: notes-graph-pulse 1.1s ease-in-out infinite alternate;
+}
+
+.notes-global-graph-skeleton-dot:nth-child(2) {
+  width: 20px;
+  height: 20px;
+  animation-delay: 120ms;
+}
+
+.notes-global-graph-skeleton-dot:nth-child(3) {
+  animation-delay: 240ms;
 }
 
 /* 懒加载占位（与导图 pane 骨架同款脉冲条） */
@@ -336,7 +386,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .notes-graph-lazy-loading i {
+  .notes-graph-lazy-loading i,
+  .notes-global-graph-skeleton-dot {
     animation: none;
   }
 }

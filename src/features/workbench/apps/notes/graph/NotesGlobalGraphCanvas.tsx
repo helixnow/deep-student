@@ -21,8 +21,10 @@ import {
   MagnifyingGlassPlus,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { AppSelect } from '@/components/ui/app-menu';
+import { Input } from '@/components/ui/shad/Input';
+import { useImeCompositionGuard } from '@/shared/notes/imeGuard';
 import { cn } from '@/utils/cn';
-import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import './NotesGlobalGraphCanvas.css';
 
 export type GlobalGraphColorMode = 'mastery' | 'course';
@@ -407,40 +409,48 @@ interface ResolvedThemePalette {
   coursePalette: readonly string[];
 }
 
-function readHslToken(styles: CSSStyleDeclaration, varName: string, fallbackHsl: string): string {
-  const raw = styles.getPropertyValue(varName).trim();
-  return raw ? `hsl(${raw})` : fallbackHsl;
+function readThemeTokenColor(
+  elStyles: CSSStyleDeclaration | null,
+  rootStyles: CSSStyleDeclaration | null,
+  varName: string,
+  fallbackSystemColor: string,
+): string {
+  const raw =
+    elStyles?.getPropertyValue(varName).trim() ||
+    rootStyles?.getPropertyValue(varName).trim() ||
+    '';
+  if (!raw) return fallbackSystemColor;
+  if (raw.startsWith('hsl(') || raw.startsWith('rgb(') || raw.startsWith('#')) {
+    return raw;
+  }
+  return `hsl(${raw})`;
 }
 
-function resolveCanvasThemePalette(el: HTMLElement | null): ResolvedThemePalette {
-  if (!el || typeof window === 'undefined') {
+export function resolveCanvasThemePalette(el: HTMLElement | null): ResolvedThemePalette {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
     return {
-      foreground: 'hsl(222 47% 11%)',
-      mutedForeground: 'hsl(215 16% 47%)',
-      border: 'hsl(214 32% 86%)',
-      primary: 'hsl(221 83% 53%)',
-      success: 'hsl(142 71% 40%)',
-      warning: 'hsl(38 92% 48%)',
-      info: 'hsl(199 89% 46%)',
-      coursePalette: [
-        'hsl(221 75% 52%)',
-        'hsl(162 63% 41%)',
-        'hsl(32 86% 49%)',
-        'hsl(196 80% 45%)',
-        'hsl(342 68% 52%)',
-      ],
+      foreground: 'CanvasText',
+      mutedForeground: 'GrayText',
+      border: 'GrayText',
+      primary: 'Highlight',
+      success: 'CanvasText',
+      warning: 'CanvasText',
+      info: 'LinkText',
+      coursePalette: ['Highlight', 'LinkText', 'VisitedText', 'ActiveText', 'CanvasText'],
     };
   }
-  const styles = window.getComputedStyle(el);
-  const primary = readHslToken(styles, '--primary', 'hsl(221 83% 53%)');
-  const success = readHslToken(styles, '--success', 'hsl(142 71% 40%)');
-  const warning = readHslToken(styles, '--warning', 'hsl(38 92% 48%)');
-  const info = readHslToken(styles, '--info', 'hsl(199 89% 46%)');
-  const destructive = readHslToken(styles, '--destructive', 'hsl(0 72% 51%)');
+  const elStyles = el ? window.getComputedStyle(el) : null;
+  const rootEl = document.documentElement;
+  const rootStyles = rootEl && rootEl !== el ? window.getComputedStyle(rootEl) : elStyles;
+  const primary = readThemeTokenColor(elStyles, rootStyles, '--primary', 'Highlight');
+  const success = readThemeTokenColor(elStyles, rootStyles, '--success', 'CanvasText');
+  const warning = readThemeTokenColor(elStyles, rootStyles, '--warning', 'CanvasText');
+  const info = readThemeTokenColor(elStyles, rootStyles, '--info', 'LinkText');
+  const destructive = readThemeTokenColor(elStyles, rootStyles, '--destructive', 'ActiveText');
   return {
-    foreground: readHslToken(styles, '--foreground', 'hsl(222 47% 11%)'),
-    mutedForeground: readHslToken(styles, '--muted-foreground', 'hsl(215 16% 47%)'),
-    border: readHslToken(styles, '--border', 'hsl(214 32% 86%)'),
+    foreground: readThemeTokenColor(elStyles, rootStyles, '--foreground', 'CanvasText'),
+    mutedForeground: readThemeTokenColor(elStyles, rootStyles, '--muted-foreground', 'GrayText'),
+    border: readThemeTokenColor(elStyles, rootStyles, '--border', 'GrayText'),
     primary,
     success,
     warning,
@@ -493,7 +503,7 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
   const rootRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const composingRef = useRef(false);
+  const imeGuard = useImeCompositionGuard();
 
   const viewportRef = useRef({ panX: 0, panY: 0, zoom: 0.85, width: 640, height: 420 });
   const simRef = useRef<ForceGraphSimulation | null>(null);
@@ -1105,51 +1115,52 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
           </DsButton>
 
           {courses.length > 0 && (
-            <select
+            <AppSelect
+              size="sm"
+              variant="outline"
               className="notes-global-graph-select"
-              aria-label={t('globalGraph.courseFilterLabel', { defaultValue: '按课程筛选图谱' })}
+              ariaLabel={t('globalGraph.courseFilterLabel', { defaultValue: '按课程筛选图谱' })}
               value={selectedCourse}
-              onChange={(event) => {
-                setSelectedCourse(event.target.value);
+              options={[
+                {
+                  value: 'all',
+                  label: t('globalGraph.allCourses', { defaultValue: '全部课程' }),
+                },
+                ...courses.map((course) => ({
+                  value: course.id,
+                  label: course.name,
+                })),
+              ]}
+              onValueChange={(nextValue) => {
+                setSelectedCourse(nextValue);
                 setHoveredIndex(-1);
               }}
-            >
-              <option value="all">
-                {t('globalGraph.allCourses', { defaultValue: '全部课程' })}
-              </option>
-              {courses.map((course) => (
-                <option key={course.id} value={course.id}>
-                  {course.name}
-                </option>
-              ))}
-            </select>
+            />
           )}
         </div>
 
         <div className="notes-global-graph-search">
           <MagnifyingGlass size={13} className="notes-global-graph-search-icon" aria-hidden="true" />
-          <input
+          <Input
             type="search"
             className="notes-global-graph-search-input"
             value={searchDraft}
             aria-label={t('globalGraph.searchPlaceholder', { defaultValue: '筛选笔记标题或课程…' })}
             placeholder={t('globalGraph.searchPlaceholder', { defaultValue: '筛选笔记标题或课程…' })}
-            onCompositionStart={() => {
-              composingRef.current = true;
-            }}
+            onCompositionStart={imeGuard.onCompositionStart}
             onCompositionEnd={(event) => {
-              composingRef.current = false;
+              imeGuard.onCompositionEnd();
               setCommittedQuery(event.currentTarget.value);
             }}
             onChange={(event) => {
               const next = event.target.value;
               setSearchDraft(next);
-              if (!composingRef.current) {
+              if (!imeGuard.isComposingRef.current) {
                 setCommittedQuery(next);
               }
             }}
             onKeyDown={(event) => {
-              if (isComposingKeyEvent(event)) return;
+              if (imeGuard.shouldIgnoreKeyEvent(event)) return;
               if (event.key === 'Escape' && searchDraft) {
                 event.preventDefault();
                 event.stopPropagation();

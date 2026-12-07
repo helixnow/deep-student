@@ -18,8 +18,10 @@ import {
   registerBackHandler,
 } from '@/app/navigation/androidBackCoordinator';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { ScrollArea } from '@/components/ui/shad/ScrollArea';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
+import { isWithinPostCompositionWindow, nowMs } from '@/shared/notes/imeGuard';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import './NotesTrashDialog.css';
 
 /** Workspace trash supports notes, mind maps, and folders. */
@@ -103,17 +105,24 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
 
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [restoringIds, setRestoringIds] = useState<ReadonlySet<string>>(() => new Set());
+  const restoringIdsRef = useRef<Set<string>>(new Set());
+  const docComposingRef = useRef(false);
+  const lastCompositionEndAtRef = useRef(-Infinity);
   const [items, setItems] = useState<DstuNode[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [focusIndex, setFocusIndex] = useState(0);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set());
 
+  const anyRowRestoring = restoringIds.size > 0;
+  const panelBusy = busy || anyRowRestoring;
+
   const close = useCallback(() => {
-    if (busy) return;
+    if (panelBusy) return;
     setConfirm(null);
     onOpenChange(false);
-  }, [busy, onOpenChange]);
+  }, [onOpenChange, panelBusy]);
 
   const loadTrash = useCallback(async () => {
     setLoading(true);
@@ -161,17 +170,33 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
   const restoreItem = useCallback(async (node: DstuNode) => {
     const type = trashItemType(node.type);
     if (!type) return;
+    if (busy || restoringIdsRef.current.has(node.id)) return;
+    restoringIdsRef.current.add(node.id);
+    setRestoringIds((prev) => {
+      const next = new Set(prev);
+      next.add(node.id);
+      return next;
+    });
     setError(null);
-    setItems((current) => current.filter((item) => item.id !== node.id));
-    const result = await trashApi.restoreItem(node.id, type);
-    if (!result.ok) {
-      setItems((current) => sortByDeletedDesc([...current, node]));
-      showGlobalNotification('error', result.error.toUserMessage());
-      return;
+    try {
+      const result = await trashApi.restoreItem(node.id, type);
+      if (!result.ok) {
+        showGlobalNotification('error', result.error.toUserMessage());
+        return;
+      }
+      setItems((current) => current.filter((item) => item.id !== node.id));
+      showGlobalNotification('success', t('workbench:notesWorkspace.trash.restoredToast', { name: node.name }));
+      await notifyChanged();
+    } finally {
+      restoringIdsRef.current.delete(node.id);
+      setRestoringIds((prev) => {
+        if (!prev.has(node.id)) return prev;
+        const next = new Set(prev);
+        next.delete(node.id);
+        return next;
+      });
     }
-    showGlobalNotification('success', t('workbench:notesWorkspace.trash.restoredToast', { name: node.name }));
-    await notifyChanged();
-  }, [notifyChanged, t]);
+  }, [busy, notifyChanged, t]);
 
   const restoreSelected = useCallback(async () => {
     if (busy || selectedIds.size === 0) return;
@@ -270,21 +295,39 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
     };
   }, [open]);
 
+  const onCompositionStart = useCallback(() => {
+    docComposingRef.current = true;
+  }, []);
+  const onCompositionEnd = useCallback(() => {
+    docComposingRef.current = false;
+    lastCompositionEndAtRef.current = nowMs();
+  }, []);
   const onEscapeKeyDown = useCallback((event: Event) => {
     if (!(event instanceof KeyboardEvent) || event.key !== 'Escape') return;
+    if (
+      docComposingRef.current ||
+      isComposingKeyEvent(event) ||
+      isWithinPostCompositionWindow(lastCompositionEndAtRef.current)
+    ) {
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     if (confirm) {
-      if (!busy) setConfirm(null);
+      if (!panelBusy) setConfirm(null);
       return;
     }
     close();
-  }, [busy, close, confirm]);
+  }, [close, confirm, panelBusy]);
   useEventRegistry(
     open
-      ? [{ target: 'document', type: 'keydown', listener: onEscapeKeyDown, options: true }]
+      ? [
+          { target: 'document', type: 'compositionstart', listener: onCompositionStart, options: true },
+          { target: 'document', type: 'compositionend', listener: onCompositionEnd, options: true },
+          { target: 'document', type: 'keydown', listener: onEscapeKeyDown, options: true },
+        ]
       : [],
-    [onEscapeKeyDown, open],
+    [onCompositionEnd, onCompositionStart, onEscapeKeyDown, open],
   );
 
   useEffect(() => {
@@ -476,7 +519,6 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
               )}
             </div>
             <ScrollArea
-              applyDefaultViewportClassName={false}
               viewportRef={listRef}
               className="ntd-list"
               viewportProps={{ role: 'list', onKeyDown: onListKeyDown }}
@@ -491,6 +533,7 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
                   if (!type) return null;
                   const time = formatDeletedAt(node.updatedAt, locale);
                   const confirmingRow = confirm?.kind === 'purge' && confirm.node.id === node.id;
+                  const rowBusy = busy || restoringIds.has(node.id);
                   return (
                     <div key={`${type}:${node.id}`} role="listitem" className="ntd-item-shell">
                       <div
@@ -506,7 +549,7 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
                             type="checkbox"
                             className="ntd-item-check"
                             checked={selectedIds.has(node.id)}
-                            disabled={busy}
+                            disabled={rowBusy}
                             tabIndex={-1}
                             onChange={() => toggleSelected(node.id)}
                             aria-label={t('workbench:notesWorkspace.trash.selectItem', {
@@ -521,7 +564,7 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
                           className="ntd-item-meta"
                           aria-pressed={selectedIds.has(node.id)}
                           aria-label={node.name}
-                          disabled={busy}
+                          disabled={rowBusy}
                           onClick={() => toggleSelected(node.id)}
                         >
                           <span className="ntd-item-name">{node.name}</span>
@@ -535,7 +578,7 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
                           <button
                             type="button"
                             className="ntd-row-action-btn"
-                            disabled={busy}
+                            disabled={rowBusy}
                             aria-label={t('workbench:notesWorkspace.trash.restore', { name: node.name })}
                             title={t('workbench:notesWorkspace.trash.restore', { name: node.name })}
                             onClick={(e) => {
@@ -548,7 +591,7 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
                           <button
                             type="button"
                             className="ntd-row-action-btn is-danger"
-                            disabled={busy}
+                            disabled={rowBusy}
                             aria-label={t('workbench:notesWorkspace.trash.purge', { name: node.name })}
                             title={t('workbench:notesWorkspace.trash.purge', { name: node.name })}
                             onClick={(e) => {

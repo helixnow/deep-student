@@ -14,13 +14,16 @@ const stripSource = readFileSync(
   'utf8',
 );
 const menuStart = stripSource.indexOf('id="notes-tab-context-menu"');
-const menu = stripSource.slice(menuStart, stripSource.indexOf('</div>\n  );', menuStart));
+const menu = stripSource.slice(menuStart, stripSource.indexOf('</AppMenu>', menuStart));
 const zh = JSON.parse(readFileSync(path.join(process.cwd(), 'src/locales/zh-CN/workbench.json'), 'utf8'));
 
 describe('notes workspace tab context menu', () => {
-  it('deduplicates the tab context menu into WorkspaceTabContextMenu', () => {
+  it('deduplicates the tab context menu into WorkspaceTabContextMenu on AppMenu without eslint-disable', () => {
     expect(appSource).toContain('<WorkspaceTabContextMenu');
     expect(appSource).not.toContain('id="notes-tab-context-menu"');
+    expect(stripSource).not.toContain('eslint-disable');
+    expect(stripSource).not.toMatch(/<button\b/);
+    expect(stripSource).toContain('<AppMenu');
   });
 
   it('labels items with the action only and wraps every label for ellipsis truncation', () => {
@@ -28,10 +31,10 @@ describe('notes workspace tab context menu', () => {
     expect(menu).not.toContain('title: target.title');
     expect(menu).toContain("t('notesWorkspace.tabs.menu.pin'");
     expect(menu).toContain("t('notesWorkspace.tabs.menu.close'");
-    const menuButtons = menu.match(/<button\b/g) ?? [];
+    const menuItems = menu.match(/<AppMenu(?:Checkbox)?Item\b/g) ?? [];
     const labelSpans = menu.match(/className="notes-context-menu-label"/g) ?? [];
-    expect(labelSpans.length).toBe(menuButtons.length);
-    expect(menu).toContain('onKeyDown={handleMenuKeyDown}');
+    expect(menuItems.length).toBe(5);
+    expect(labelSpans.length).toBe(menuItems.length);
     expect(zh.notesWorkspace.tabs.menu).toEqual({
       pin: '固定',
       unpin: '取消固定',

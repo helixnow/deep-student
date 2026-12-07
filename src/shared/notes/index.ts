@@ -31,6 +31,7 @@ export {
   findMatchingDailyNote,
   openOrCreateDailyNoteWithMeta,
   openOrCreateDailyNote,
+  openAndNavigateDailyNote,
   getInFlightDailyNoteCount,
   resetDailyNoteInFlightForTests,
 } from './dailyNote';
@@ -53,3 +54,27 @@ export type {
   DisambiguatedTabLabel,
   DisambiguateTabTitlesOptions,
 } from './tabTitleDisambiguation';
+export {
+  registerNoteEditor,
+  unregisterNoteEditor,
+  getNoteEditor,
+  subscribeNoteEditorReady,
+} from './noteEditorRegistry';
+export {
+  RENAME_SYNC_SOURCE_LIMIT,
+  rewriteWikiLinkTargets,
+  syncWikiLinksAfterNoteRename,
+} from './wikilinkRenameSync';
+export type {
+  BacklinkSourceRow,
+  RewriteWikiLinkTargetsResult,
+  WikiLinkNoteReference,
+  WikilinkRenameSyncRequest,
+  WikilinkRenameSyncSummary,
+} from './wikilinkRenameSync';
+export {
+  POST_COMPOSITION_GUARD_MS,
+  isWithinPostCompositionWindow,
+  useImeCompositionGuard,
+} from './imeGuard';
+export type { ImeGuardState } from './imeGuard';

@@ -1,14 +1,24 @@
 import React from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   GLOBAL_GRAPH_LABEL_LOD_ZOOM,
   NotesGlobalGraphCanvas,
   createForceGraphSimulation,
+  resolveCanvasThemePalette,
   shouldRenderNodeLabel,
   type GlobalGraphEdgeInput,
   type GlobalGraphNodeInput,
 } from '../NotesGlobalGraphCanvas';
+
+function selectCourseFilter(optionLabel: string): void {
+  fireEvent.click(screen.getByLabelText('按课程筛选图谱'));
+  const menu = screen.getByRole('menu');
+  const item =
+    within(menu).queryByRole('menuitemradio', { name: optionLabel }) ??
+    within(menu).getByRole('menuitem', { name: optionLabel });
+  fireEvent.click(item);
+}
 
 describe('NotesGlobalGraphCanvas & 5,000-node spatial force engine', () => {
   let fillTextSpy: ReturnType<typeof vi.fn>;
@@ -224,7 +234,7 @@ describe('NotesGlobalGraphCanvas & 5,000-node spatial force engine', () => {
     drainRafUntilSleep();
 
     // Isolate single node n-a via course filter -> auto-fits n-a deterministically at viewport center (320, 210)
-    fireEvent.change(screen.getByLabelText('按课程筛选图谱'), { target: { value: 'focus' } });
+    selectCourseFilter('高等数学');
 
     const canvas = screen.getByTestId('notes-global-graph-canvas');
     rafSpy.mockClear();
@@ -236,7 +246,7 @@ describe('NotesGlobalGraphCanvas & 5,000-node spatial force engine', () => {
     expect(rafSpy).toHaveBeenCalled();
 
     // Let simulation settle back to true 0-CPU sleep, then verify Reheat button wakes rAF loop
-    fireEvent.change(screen.getByLabelText('按课程筛选图谱'), { target: { value: 'all' } });
+    selectCourseFilter('全部课程');
     drainRafUntilSleep();
     expect(pendingRafCallback).toBeNull();
 
@@ -271,5 +281,43 @@ describe('NotesGlobalGraphCanvas & 5,000-node spatial force engine', () => {
       />,
     );
     expect(screen.getByTestId('notes-global-graph-summary').textContent).toContain('共 3 篇笔记');
+  });
+
+  it('resolves Canvas theme palette dynamically from CSS custom properties and guards 80ms post-IME Escape', () => {
+    const hostEl = document.createElement('div');
+    hostEl.style.setProperty('--primary', '210 90% 50%');
+    hostEl.style.setProperty('--foreground', '220 40% 12%');
+    document.body.appendChild(hostEl);
+    try {
+      const palette = resolveCanvasThemePalette(hostEl);
+      expect(palette.primary).toBe('hsl(210 90% 50%)');
+      expect(palette.foreground).toBe('hsl(220 40% 12%)');
+      // Unset variables fall back to CSS system color keywords, never hardcoded hsl literals
+      expect(palette.border).toBe('GrayText');
+    } finally {
+      hostEl.remove();
+    }
+
+    let now = 2_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    render(
+      <NotesGlobalGraphCanvas
+        nodes={[{ id: 'n-1', title: '图论导论', courseId: 'cs', courseName: '离散数学' }]}
+        edges={[]}
+        onOpenNode={vi.fn()}
+      />,
+    );
+    const searchInput = screen.getByRole('searchbox');
+    fireEvent.compositionStart(searchInput);
+    fireEvent.change(searchInput, { target: { value: '图论' } });
+    fireEvent.compositionEnd(searchInput);
+
+    now = 2_035; // < 80ms post-compositionend window -> Escape does NOT clear query
+    fireEvent.keyDown(searchInput, { key: 'Escape' });
+    expect(searchInput).toHaveValue('图论');
+
+    now = 2_120; // >= 80ms -> Escape clears query
+    fireEvent.keyDown(searchInput, { key: 'Escape' });
+    expect(searchInput).toHaveValue('');
   });
 });

@@ -26,6 +26,7 @@ import {
   AppMenuTrigger,
 } from '@/components/ui/app-menu/AppMenu';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { useImeCompositionGuard } from '@/shared/notes/imeGuard';
 import {
   NOTE_TITLE_MAX_CHARS,
   NOTE_TITLE_COUNT_WARN_THRESHOLD,
@@ -187,7 +188,9 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
   const { t } = useTranslation(['workbench', 'notes', 'common']);
   const explorerRef = useRef<HTMLElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const createFolderComposingRef = useRef(false);
+  const searchImeGuard = useImeCompositionGuard();
+  const createFolderImeGuard = useImeCompositionGuard();
+  const createFolderComposingRef = createFolderImeGuard.isComposingRef;
   const [tagFilterOpen, setTagFilterOpen] = useState(false);
   const [insightCreateNonce, setInsightCreateNonce] = useState(0);
   const [uncontrolledSortMode, setUncontrolledSortMode] = useState<WorkspaceTreeSortMode>(
@@ -481,8 +484,10 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
           type="search"
           value={query}
           onChange={(event) => onQueryChange(event.target.value)}
+          onCompositionStart={searchImeGuard.onCompositionStart}
+          onCompositionEnd={searchImeGuard.onCompositionEnd}
           onKeyDown={(event) => {
-            if (isComposingKeyEvent(event)) return;
+            if (isComposingKeyEvent(event) || searchImeGuard.shouldIgnoreKeyEvent(event)) return;
             if (event.key === 'Escape') {
               event.preventDefault();
               event.stopPropagation();
@@ -651,7 +656,7 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
                 });
               }}
               onKeyDown={(event) => {
-                if (dialogBusy) return;
+                if (dialogBusy || createFolderImeGuard.shouldIgnoreKeyEvent(event)) return;
                 if (event.key === 'Escape') {
                   event.preventDefault();
                   event.stopPropagation();
@@ -659,12 +664,12 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
                   onResourceDialogChange(null);
                   return;
                 }
-                if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                if (event.key !== 'Enter') return;
                 event.preventDefault();
                 onCreateFolderSubmit();
               }}
-              onCompositionStart={() => { createFolderComposingRef.current = true; }}
-              onCompositionEnd={() => { createFolderComposingRef.current = false; }}
+              onCompositionStart={createFolderImeGuard.onCompositionStart}
+              onCompositionEnd={createFolderImeGuard.onCompositionEnd}
               onBlur={(event) => {
                 // 失焦只在「还没输入任何内容」时视为取消。已有输入或 IME 合成中
                 //（点候选词可能触发 blur）、以及焦点仍落在行内面板内部（计数器/
@@ -830,7 +835,7 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
                       </p>
                       <div className="nes-tree-empty__actions">
                         <DsButton
-                          variant="default"
+                          variant="ghost"
                           size="sm"
                           className="nes-action"
                           onClick={() => onCreateResource('note')}
