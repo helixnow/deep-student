@@ -2156,7 +2156,7 @@ export class BrowserToolExecutor {
         executed_count: 0,
         halted: true,
         halt_code: 'BASELINE_SNAPSHOT_FAILED',
-        halt_reason: `基准快照获取失败（Fail-Closed 短路）: ${reason}`,
+        halt_reason: `无法获取页面初始状态快照，已停止后续批量操作: ${reason}`,
         approval_summary: formatBrowserBatchApprovalSummary(args),
         steps: stepsInput.map((step, index) => ({
           index,
@@ -2202,12 +2202,12 @@ export class BrowserToolExecutor {
 
       if (!isFirstStep && baseEntry !== undefined) {
         if (currEntry === undefined) {
-          return { ok: false, reason: `ref ${ref} 已从页面消失` };
+          return { ok: false, reason: `元素 ${ref} 已从页面消失` };
         }
         if (currEntry.role !== baseEntry.role || currEntry.name.toLowerCase() !== baseEntry.name.toLowerCase()) {
           return {
             ok: false,
-            reason: `ref ${ref} 语义已变更: ${baseEntry.role} "${baseEntry.name}" -> ${currEntry.role} "${currEntry.name}"`,
+            reason: `元素 ${ref} 状态已变化: ${baseEntry.role} "${baseEntry.name}" -> ${currEntry.role} "${currEntry.name}"`,
           };
         }
       }
@@ -2216,13 +2216,13 @@ export class BrowserToolExecutor {
         if (expectedRole !== null && checkEntry.role !== expectedRole) {
           return {
             ok: false,
-            reason: `ref ${ref} role 不匹配: 期望 ${expectedRole}，实际 ${checkEntry.role}`,
+            reason: `元素 ${ref} 类型不匹配: 期望 ${expectedRole}，实际 ${checkEntry.role}`,
           };
         }
         if (expectedName !== null && checkEntry.name.toLowerCase() !== expectedName) {
           return {
             ok: false,
-            reason: `ref ${ref} accessibleName 不匹配: 期望 "${expectedName}"，实际 "${checkEntry.name}"`,
+            reason: `元素 ${ref} 名称不匹配: 期望 "${expectedName}"，实际 "${checkEntry.name}"`,
           };
         }
       }
@@ -2267,7 +2267,7 @@ export class BrowserToolExecutor {
               if (modalCheck.hasNew) {
                 halted = true;
                 haltCode = 'MODAL_DIALOG_OPENED';
-                haltReason = '页面出现新增模态对话框（role="dialog"/"alertdialog"），批次已自动短路';
+                haltReason = '页面弹出新对话框，已停止后续批量操作';
                 stepResults.push({ index: i, action, status: 'skipped_due_to_halt', reason: haltCode });
                 continue;
               }
@@ -2275,7 +2275,7 @@ export class BrowserToolExecutor {
           } catch (modalError) {
             halted = true;
             haltCode = 'MODAL_CHECK_FAILED';
-            haltReason = `模态框校验失败（Fail-Closed 短路）: ${mapAnyError(modalError)}`;
+            haltReason = `页面对话框状态检查失败，已停止后续批量操作: ${mapAnyError(modalError)}`;
             stepResults.push({ index: i, action, status: 'skipped_due_to_halt', reason: haltCode });
             continue;
           }
@@ -2303,7 +2303,7 @@ export class BrowserToolExecutor {
                 halted = true;
                 haltCode = 'STALE_SEMANTIC_TARGET';
                 haltReason = pointResult.reason
-                  ?? `ref ${stepRef} 语义校验未通过（actualRole=${pointResult.actualRole ?? 'unknown'}, actualName=${pointResult.actualName ?? ''}）`;
+                  ?? `元素 ${stepRef} 状态校验未通过（当前类型: ${pointResult.actualRole ?? '未知'}，当前名称: ${pointResult.actualName ?? ''}）`;
                 stepResults.push({ index: i, action, ref: stepRef, status: 'skipped_due_to_halt', reason: haltCode });
                 continue;
               }
@@ -2311,13 +2311,13 @@ export class BrowserToolExecutor {
           } catch (pointError) {
             halted = true;
             haltCode = 'STALE_SEMANTIC_TARGET';
-            haltReason = `单点语义校验异常（Fail-Closed 短路）: ${mapAnyError(pointError)}`;
+            haltReason = `目标元素状态检查失败，已停止后续批量操作: ${mapAnyError(pointError)}`;
             stepResults.push({ index: i, action, ref: stepRef, status: 'skipped_due_to_halt', reason: haltCode });
             continue;
           }
         }
 
-        // 3. Fallback only when surface does not expose single-point DOM/CDP probes (Fail-Closed on error)
+        // 3. Fallback only when surface does not expose single-point DOM/CDP probes (fail-closed on error)
         if (!modalCheckedViaDom || (stepRef !== null && !usedPointVerify)) {
           try {
             const liveSnap = await service.snapshot(currentState.id, MAX_SNAPSHOT_MAX_CHARS, true);
@@ -2325,14 +2325,14 @@ export class BrowserToolExecutor {
             if (!modalCheckedViaDom && hasNewModalDialog(baselineSemantics.dialogs, currentSemantics.dialogs)) {
               halted = true;
               haltCode = 'MODAL_DIALOG_OPENED';
-              haltReason = '页面出现新增模态对话框（role="dialog"/"alertdialog"），批次已自动短路';
+              haltReason = '页面弹出新对话框，已停止后续批量操作';
               stepResults.push({ index: i, action, status: 'skipped_due_to_halt', reason: haltCode });
               continue;
             }
           } catch (liveSnapError) {
             halted = true;
             haltCode = 'SEMANTIC_CHECK_FAILED';
-            haltReason = `步间快照校验失败（Fail-Closed 短路）: ${mapAnyError(liveSnapError)}`;
+            haltReason = `步骤间页面状态检查失败，已停止后续批量操作: ${mapAnyError(liveSnapError)}`;
             stepResults.push({ index: i, action, status: 'skipped_due_to_halt', reason: haltCode });
             continue;
           }
@@ -2485,7 +2485,7 @@ export class BrowserToolExecutor {
       if (isObject(stepResult) && (stepResult.dialogOpened === true || stepResult.jsDialog !== undefined)) {
         halted = true;
         haltCode = 'JS_DIALOG_OPENED';
-        haltReason = '页面触发了原生 JS 对话框，批次已自动短路';
+        haltReason = '页面弹出浏览器提示框，已停止后续批量操作';
         continue;
       }
 
@@ -2494,13 +2494,13 @@ export class BrowserToolExecutor {
         if (afterState !== null && normalizeUrlForNavigationCheck(afterState.url) !== baselineUrl) {
           halted = true;
           haltCode = 'UNEXPECTED_NAVIGATION';
-          haltReason = '执行过程中发生顶层页面导航，后续批次步骤已自动短路';
+          haltReason = '执行过程中发生页面跳转，已停止后续批量操作';
           continue;
         }
         if (runtimeTerminal.terminal) {
           halted = true;
           haltCode = 'TERMINAL_SUBMIT_ACTION';
-          haltReason = `步骤 ${i} 命中提交/高风险目标（${runtimeTerminal.reason}），后续步骤已自动短路`;
+          haltReason = `步骤 ${i} 触达提交或高风险操作（${runtimeTerminal.reason}），已停止后续自动步骤`;
           continue;
         }
       }
@@ -2531,7 +2531,7 @@ export class BrowserToolExecutor {
           snapshotArgs(returnObservation === 'diff' ? { diff: true } : {}),
           initialGeneration,
         );
-        // RT-B4: strictly reuse top-level `snapshot` with `kind="browser_snapshot"` for browser-snapshot-folding.ts
+        // Strictly reuse top-level `snapshot` with `kind="browser_snapshot"` for browser-snapshot-folding.ts
         output.snapshot = snapshot.snapshot ?? null;
         output.title = snapshot.title ?? output.title ?? null;
         output.ref_epoch = snapshot.ref_epoch ?? null;

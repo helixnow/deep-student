@@ -95,7 +95,7 @@ afterEach(async () => {
   }
 });
 
-describe('PR-13-2: end-to-end mesh_delegate_agent(readOnly: true) enforcement', () => {
+describe('end-to-end mesh_delegate_agent(readOnly: true) enforcement', () => {
   it('propagates readOnly: true to token scope, ignores remembered write approvals, hard-rejects write approvals & meshClaimFiles', async () => {
     const rootPath = await makeTempDir();
     const issuedScopes: MeshBridgeTokenScope[] = [];
@@ -487,8 +487,9 @@ describe('PR-13-2: end-to-end mesh_delegate_agent(readOnly: true) enforcement', 
       expect(agentIdx).toBeGreaterThanOrEqual(0);
       expect(opencodeSpawn.args[agentIdx + 1]).toBe('plan');
       expect(JSON.parse(opencodeSpawn.env.OPENCODE_CONFIG_CONTENT ?? '{}')).toMatchObject({
-        permission: { edit: 'deny', write: 'deny', bash: 'deny' },
+        permission: { edit: 'deny', bash: 'deny', todowrite: 'deny' },
       });
+      expect(JSON.parse(opencodeSpawn.env.OPENCODE_CONFIG_CONTENT ?? '{}').permission).not.toHaveProperty('write');
 
       // 5) PiAdapter
       const piAdapter = new PiAdapter({ command: 'pi', processSupervisor: supervisor });

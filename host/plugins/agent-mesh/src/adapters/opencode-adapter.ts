@@ -61,6 +61,12 @@ interface ActiveOpenCodeTurn {
 const STANDALONE_FLAG_ERROR_RE =
   /(?:unknown|unrecognized|invalid|unexpected)\s+(?:option|flag|argument)[^\n]*--standalone|unknown\s+flag:\s*--standalone/i;
 
+const OPENCODE_READONLY_SERVER_PERMISSION = [
+  { permission: 'edit', pattern: '*', action: 'deny' },
+  { permission: 'bash', pattern: '*', action: 'deny' },
+  { permission: 'todowrite', pattern: '*', action: 'deny' },
+] as const;
+
 function formatOpenCodeServerModel(
   rawModel: string | undefined,
 ): { providerID: string; modelID: string } | undefined {
@@ -74,7 +80,7 @@ function formatOpenCodeServerModel(
       return { providerID, modelID };
     }
   }
-  return { providerID: '', modelID: trimmed };
+  return undefined;
 }
 
 function buildOpenCodeInlineConfig(
@@ -98,8 +104,8 @@ function buildOpenCodeInlineConfig(
   if (readOnly) {
     inlineConfig.permission = {
       edit: 'deny',
-      write: 'deny',
       bash: 'deny',
+      todowrite: 'deny',
     };
   }
   return {
@@ -451,7 +457,48 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
     input: ExternalTurnStartInput,
   ): Promise<void> {
     const baseUrl = turn.serverBaseUrl!;
+    let detachSignal: (() => void) | undefined;
+    if (input.signal) {
+      if (input.signal.aborted) {
+        turn.interrupted = true;
+        turn.sseAbort?.abort();
+      } else {
+        const onAbort = () => {
+          void this.interrupt(turn.threadId);
+        };
+        input.signal.addEventListener('abort', onAbort, { once: true });
+        detachSignal = () => input.signal?.removeEventListener('abort', onAbort);
+      }
+    }
     try {
+      if (turn.interrupted || input.signal?.aborted) {
+        turn.quiescence.markInterrupted('Turn interrupted');
+        turn.queue.close();
+        return;
+      }
+
+      if (input.mcp) {
+        const mcpRes = await this.fetchImpl(`${baseUrl}/mcp`, {
+          method: 'POST',
+          headers: this.buildServerHeaders(turn, { 'content-type': 'application/json' }),
+          body: JSON.stringify({
+            name: 'dstu_mesh',
+            config: {
+              type: 'remote',
+              url: input.mcp.httpUrl,
+              enabled: true,
+              headers: {
+                Authorization: `Bearer ${input.mcp.bearerToken}`,
+              },
+            },
+          }),
+          signal: turn.sseAbort?.signal,
+        });
+        if (!mcpRes.ok) {
+          throw new Error(`OpenCode server failed to register MCP (${mcpRes.status})`);
+        }
+      }
+
       let sessionId = input.resumeSessionId;
       if (!sessionId) {
         const createRes = await this.fetchImpl(`${baseUrl}/session`, {
@@ -459,26 +506,7 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
           headers: this.buildServerHeaders(turn, { 'content-type': 'application/json' }),
           body: JSON.stringify({
             directory: input.cwd,
-            ...(input.readOnly
-              ? {
-                  permission: {
-                    edit: 'deny',
-                    write: 'deny',
-                    bash: 'deny',
-                  },
-                }
-              : {}),
-            ...(input.mcp
-              ? {
-                  mcp: {
-                    dstu_mesh: {
-                      type: 'remote',
-                      url: input.mcp.httpUrl,
-                      headers: { Authorization: `Bearer ${input.mcp.bearerToken}` },
-                    },
-                  },
-                }
-              : {}),
+            ...(input.readOnly ? { permission: OPENCODE_READONLY_SERVER_PERMISSION } : {}),
           }),
           signal: turn.sseAbort?.signal,
         });
@@ -494,24 +522,41 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
       }
       this.bindSession(turn, sessionId);
 
-      // Start SSE event listener before dispatching prompt so zero deltas are missed.
-      const ssePromise = this.consumeServerSse(turn, baseUrl, sessionId);
+      // Establish SSE /event HTTP connection and start draining before dispatching prompt_async
+      // so fast responses cannot race ahead of the event subscription handshake.
+      const sseRes = await this.fetchImpl(`${baseUrl}/event`, {
+        headers: this.buildServerHeaders(turn, { accept: 'text/event-stream' }),
+        signal: turn.sseAbort?.signal,
+      });
+      if (!sseRes.ok || !sseRes.body) {
+        throw new Error(`OpenCode SSE /event failed (${sseRes.status})`);
+      }
+      const ssePromise = this.drainServerSseBody(turn, sessionId, sseRes.body);
 
       const serverModel = formatOpenCodeServerModel(input.model);
-      const promptRes = await this.fetchImpl(
-        `${baseUrl}/session/${encodeURIComponent(sessionId)}/prompt_async`,
-        {
-          method: 'POST',
-          headers: this.buildServerHeaders(turn, { 'content-type': 'application/json' }),
-          body: JSON.stringify({
-            parts: [{ type: 'text', text: input.prompt }],
-            ...(serverModel ? { model: serverModel } : {}),
-            ...(input.readOnly ? { agent: 'plan' } : {}),
-          }),
-          signal: turn.sseAbort?.signal,
-        },
-      );
+      let promptRes: Response;
+      try {
+        promptRes = await this.fetchImpl(
+          `${baseUrl}/session/${encodeURIComponent(sessionId)}/prompt_async`,
+          {
+            method: 'POST',
+            headers: this.buildServerHeaders(turn, { 'content-type': 'application/json' }),
+            body: JSON.stringify({
+              parts: [{ type: 'text', text: input.prompt }],
+              ...(serverModel ? { model: serverModel } : {}),
+              ...(input.readOnly ? { agent: 'plan' } : {}),
+            }),
+            signal: turn.sseAbort?.signal,
+          },
+        );
+      } catch (promptErr) {
+        turn.sseAbort?.abort();
+        await ssePromise.catch(() => undefined);
+        throw promptErr;
+      }
       if (!promptRes.ok) {
+        turn.sseAbort?.abort();
+        await ssePromise.catch(() => undefined);
         throw new Error(`OpenCode prompt_async failed (${promptRes.status})`);
       }
 
@@ -525,24 +570,17 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
       }
       turn.queue.close();
     } finally {
+      detachSignal?.();
       this.activeTurns.delete(turn.threadId);
       turn.quiescence.dispose();
     }
   }
 
-  private async consumeServerSse(
+  private async drainServerSseBody(
     turn: ActiveOpenCodeTurn,
-    baseUrl: string,
     sessionId: string,
+    body: ReadableStream<Uint8Array>,
   ): Promise<void> {
-    const res = await this.fetchImpl(`${baseUrl}/event`, {
-      headers: this.buildServerHeaders(turn, { accept: 'text/event-stream' }),
-      signal: turn.sseAbort?.signal,
-    });
-    if (!res.ok || !res.body) {
-      throw new Error(`OpenCode SSE /event failed (${res.status})`);
-    }
-
     let dataLines: string[] = [];
     const splitter = new LineStreamSplitter((line) => {
       if (line === '') {
@@ -558,16 +596,20 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
       }
     });
 
-    const reader = res.body.getReader();
+    const reader = body.getReader();
     const decoder = new TextDecoder();
-    while (!turn.interrupted && turn.quiescence.phase !== 'quiescent') {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        splitter.feed(decoder.decode(value, { stream: true }));
+    try {
+      while (!turn.interrupted && turn.quiescence.phase !== 'quiescent') {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          splitter.feed(decoder.decode(value, { stream: true }));
+        }
       }
+      splitter.flush();
+    } finally {
+      reader.releaseLock();
     }
-    splitter.flush();
   }
 
   private handleServerSsePayload(
@@ -628,17 +670,37 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
         const state = asRecord(part.state);
         const status = asString(state?.status);
         const toolName = asString(part.tool) ?? 'tool';
-        if (status === 'running' && !turn.partLengths.has(`tool:${partId}`)) {
+        const inputArgs = asRecord(state?.input);
+        if ((status === 'running' || status === 'pending') && !turn.partLengths.has(`tool:${partId}`)) {
           turn.partLengths.set(`tool:${partId}`, 1);
           turn.queue.push({
             type: 'tool_call_start',
             threadId: turn.threadId,
             toolCallId: partId,
             toolName,
-            args: asRecord(state?.input) ?? undefined,
+            args: inputArgs ?? undefined,
             timestamp: this.now(),
           });
-        } else if (status === 'completed' || status === 'error') {
+          if (toolName === 'task' || toolName === 'subagent') {
+            turn.quiescence.startSubagent({
+              id: partId,
+              parentToolUseId: null,
+              title: asString(inputArgs?.description) ?? 'OpenCode Subagent',
+            });
+          }
+        } else if ((status === 'completed' || status === 'error') && !turn.partLengths.has(`tool_end:${partId}`)) {
+          if (!turn.partLengths.has(`tool:${partId}`)) {
+            turn.partLengths.set(`tool:${partId}`, 1);
+            turn.queue.push({
+              type: 'tool_call_start',
+              threadId: turn.threadId,
+              toolCallId: partId,
+              toolName,
+              args: inputArgs ?? undefined,
+              timestamp: this.now(),
+            });
+          }
+          turn.partLengths.set(`tool_end:${partId}`, 1);
           turn.queue.push({
             type: 'tool_call_end',
             threadId: turn.threadId,
@@ -648,6 +710,12 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
             isError: status === 'error',
             timestamp: this.now(),
           });
+          if (turn.quiescence.activeChildSubagents.has(partId)) {
+            turn.quiescence.completeSubagent({
+              id: partId,
+              status: status === 'error' ? 'failed' : 'completed',
+            });
+          }
         }
       }
       return;

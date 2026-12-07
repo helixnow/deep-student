@@ -92,7 +92,7 @@ describe('sanitizeVisibleMarkdown', () => {
     expect(cleaned).not.toContain('HIDDEN_COMMENT_MARKER');
   });
 
-  it('removes hidden HTML5 void elements without /> without swallowing page body and blocks entity-quote style bypasses (P0-4)', () => {
+  it('removes hidden HTML5 void elements without /> without swallowing page body and blocks entity-quote style bypasses', () => {
     const html = `
       <article>
         <meta name="csrf" content="token" hidden>
@@ -120,7 +120,7 @@ describe('sanitizeVisibleMarkdown', () => {
     expect(cleaned).not.toContain('ENTITY_QUOTE_BYPASS_PAYLOAD');
   });
 
-  it('restores LaTeX formulas inside HTML tables with pipe->\\vert and newline folding while keeping <pre><code> untouched (P0-5)', () => {
+  it('restores LaTeX formulas inside HTML tables with pipe->\\vert and newline folding while keeping <pre><code> untouched', () => {
     const html = `
       <article>
         <table>
@@ -404,7 +404,7 @@ describe('saveActivePageToVfs', () => {
     if (!res.ok) expect(res.code).toBe('URL_BLOCKED');
   });
 
-  it('catches syncResourceUnits exceptions and rolls back newly created VFS file without emitting events (P0-4)', async () => {
+  it('catches syncResourceUnits exceptions and rolls back newly created VFS file without emitting events', async () => {
     const h = createMockVfsHarness();
     (h.unitBuilder.syncResourceUnits as ReturnType<typeof vi.fn>).mockImplementationOnce(() => {
       throw new Error('SQLITE_BUSY: unit table locked');
@@ -425,6 +425,50 @@ describe('saveActivePageToVfs', () => {
     expect(h.resourcesById.size).toBe(0);
     expect(h.pendingCalls).toHaveLength(0);
     expect(h.events).toHaveLength(0);
+  });
+
+  it('deduplicates unchanged webpages across different save timestamps while preserving savedAt in resource metadata', async () => {
+    let clockIso = '2026-12-07T01:00:00.000Z';
+    const h = createMockVfsHarness();
+    const createFileSpy = vi.spyOn(h.repos.files, 'createFileWithDocDataInFolderOutcome');
+    const updateMetaSpy = vi.spyOn(h.repos.resources, 'updateResourceMetadataWithConn');
+
+    const first = await saveActivePageToVfs({
+      ...h.deps,
+      now: () => new Date(clockIso),
+    }, {
+      url: 'https://arxiv.org/abs/2401.99999',
+      title: 'Deterministic Archive',
+      html: '<article><p>Stable theorem statement.</p></article>',
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.disposition).toBe('created');
+    expect(h.filesById.get(first.fileId)?.extractedText).not.toContain('saved_at:');
+    const extra = h.resourcesById.get(first.resourceId)?.metadata?.extra as Record<string, unknown>;
+    expect(extra.savedAt).toBe('2026-12-07T01:00:00.000Z');
+
+    createFileSpy.mockClear();
+    updateMetaSpy.mockClear();
+    (h.unitBuilder.syncResourceUnits as ReturnType<typeof vi.fn>).mockClear();
+    clockIso = '2026-12-07T09:45:12.789Z';
+
+    const second = await saveActivePageToVfs({
+      ...h.deps,
+      now: () => new Date(clockIso),
+    }, {
+      url: 'https://arxiv.org/abs/2401.99999',
+      title: 'Deterministic Archive',
+      html: '<article><p>Stable theorem statement.</p></article>',
+    });
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.disposition).toBe('deduplicated');
+    expect(second.fileId).toBe(first.fileId);
+    expect(second.resourceId).toBe(first.resourceId);
+    expect(createFileSpy).not.toHaveBeenCalled();
+    expect(updateMetaSpy).not.toHaveBeenCalled();
+    expect(h.unitBuilder.syncResourceUnits).not.toHaveBeenCalled();
   });
 });
 

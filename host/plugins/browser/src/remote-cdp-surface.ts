@@ -439,12 +439,16 @@ function isLinkLocalOrMetadataIp(address: IpAddress): boolean {
   if (isUnspecifiedIp(address)) return true;
   if (address.version === 4) {
     const [a, b, c, d] = address.octets;
+    if (a === 0) return true; // 0.0.0.0/8 unspecified network
     if (a === 169 && b === 254) return true;
     if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+    if ((a & 0xf0) === 0xe0) return true; // 224.0.0.0/4 multicast
+    if (a === 255 && b === 255 && c === 255 && d === 255) return true;
     return false;
   }
   const [s0, s1, s2, s3, s4, s5, s6, s7] = address.segments;
   if ((s0 & 0xffc0) === 0xfe80) return true; // IPv6 link-local fe80::/10
+  if ((s0 & 0xff00) === 0xff00) return true; // IPv6 multicast ff00::/8
   if (s0 === 0xfd00 && s1 === 0x0ec2 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0x0254) {
     return true; // AWS IMDSv2 IPv6 fd00:ec2::254
   }
@@ -454,8 +458,11 @@ function isLinkLocalOrMetadataIp(address: IpAddress): boolean {
     const b = s6 & 0xff;
     const c = (s7 >> 8) & 0xff;
     const d = s7 & 0xff;
+    if (a === 0) return true;
     if (a === 169 && b === 254) return true;
     if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+    if ((a & 0xf0) === 0xe0) return true;
+    if (a === 255 && b === 255 && c === 255 && d === 255) return true;
   }
   return false;
 }
@@ -1961,7 +1968,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     };
   }
 
-  // ---------------------------------------------------------------- HTML5 course video primitives (R3-2)
+  // ---------------------------------------------------------------- HTML5 course video primitives
 
   private async evaluateVideoProbe(
     options: BrowserVideoControlOptions,
@@ -3981,10 +3988,21 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
             const respUrl = typeof resp.url === 'string' ? resp.url : '';
             const rebindReason = this.checkRemoteIpRebinding(respUrl, rawIp);
             if (rebindReason !== null) {
+              if (reqId !== '') {
+                this.responseIpByNetworkId.delete(reqId);
+                this.inflightRequests.delete(reqId);
+                const existingEntry = this.networkBuffer.find(entry => entry.requestId === reqId);
+                if (existingEntry) {
+                  existingEntry.failed = true;
+                  existingEntry.errorText = rebindReason;
+                }
+              }
+              this.committedOriginBySessionId.delete(sessionId ?? '__default__');
+              this.subscriber?.navigationBlocked(respUrl || this.currentUrl, rebindReason);
+
               const pausedFetch = reqId !== '' ? this.pausedFetchByNetworkId.get(reqId) : undefined;
               if (pausedFetch !== undefined) {
                 this.pausedFetchByNetworkId.delete(reqId);
-                this.subscriber?.navigationBlocked(respUrl || this.currentUrl, rebindReason);
                 void this.sendCdp(
                   'Fetch.failRequest',
                   { requestId: pausedFetch.requestId, errorReason: 'BlockedByClient' },
@@ -3992,22 +4010,36 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
                 ).catch((err: unknown) => {
                   this.log('debug', `[remote-cdp] Fetch.failRequest on responseReceived failed: ${String(err)}`);
                 });
-                break;
               }
-              // Fallback when response arrived before Response-stage Fetch.requestPaused:
-              // Response-stage Fetch.requestPaused will consume `responseIpByNetworkId` and invoke `Fetch.failRequest`.
-              if (!this.fetchEnabledSessions.has(sessionId ?? '__default__')) {
-                this.subscriber?.navigationBlocked(respUrl || this.currentUrl, rebindReason);
-                void this.sendCdp('Page.stopLoading', {}, sessionId).catch((err: unknown) => {
-                  this.log('debug', `[remote-cdp] Page.stopLoading fallback failed: ${String(err)}`);
+
+              // Unconditionally abort in-flight streams and isolate the session regardless of whether
+              // Fetch.enable is active, because Chromium emits Network.responseReceived AFTER
+              // Response-stage Fetch.requestPaused has already continued.
+              const attachedChild = sessionId !== undefined ? this.attachedChildSessions.get(sessionId) : undefined;
+              if (
+                sessionId !== undefined
+                && attachedChild !== undefined
+                && (attachedChild.type === 'service_worker'
+                  || attachedChild.type === 'shared_worker'
+                  || attachedChild.type === 'worker')
+              ) {
+                void this.terminateWorkerSession(
+                  attachedChild.targetId,
+                  sessionId,
+                  attachedChild.type,
+                  attachedChild.parentSessionId,
+                ).catch((err: unknown) => {
+                  this.log('debug', `[remote-cdp] worker isolation on responseReceived failed: ${String(err)}`);
                 });
-                if (params.type === 'Document') {
-                  void this.sendCdp('Page.navigate', { url: 'about:blank' }, sessionId).catch((err: unknown) => {
-                    this.log('debug', `[remote-cdp] blank fallback failed: ${String(err)}`);
-                  });
-                }
-                break;
+              } else {
+                void this.sendCdp('Page.stopLoading', {}, sessionId).catch((err: unknown) => {
+                  this.log('debug', `[remote-cdp] Page.stopLoading isolation failed: ${String(err)}`);
+                });
+                void this.sendCdp('Page.navigate', { url: 'about:blank' }, sessionId).catch((err: unknown) => {
+                  this.log('debug', `[remote-cdp] about:blank isolation failed: ${String(err)}`);
+                });
               }
+              break;
             }
           }
         }
@@ -4360,11 +4392,14 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       && (knownMainFrameId === undefined || frameId === undefined || frameId === knownMainFrameId);
 
     if (isResponseStage) {
-      this.pausedFetchByNetworkId.delete(networkId);
+      if (this.pausedFetchByNetworkId.size >= 1024) {
+        const oldest = this.pausedFetchByNetworkId.keys().next().value;
+        if (oldest !== undefined) this.pausedFetchByNetworkId.delete(oldest);
+      }
+      this.pausedFetchByNetworkId.set(networkId, { requestId, ...(sessionId !== undefined ? { sessionId } : {}) });
       let responseDenyReason: string | null = null;
       if (this.navigationPolicy.agentPrivateNetworkGuard) {
-        const rawRemoteIp = this.responseIpByNetworkId.get(networkId)
-          ?? (typeof params.remoteIPAddress === 'string' ? params.remoteIPAddress : undefined);
+        const rawRemoteIp = this.responseIpByNetworkId.get(networkId);
         this.responseIpByNetworkId.delete(networkId);
         if (typeof rawRemoteIp === 'string' && rawRemoteIp !== '') {
           responseDenyReason = this.checkRemoteIpRebinding(url, rawRemoteIp);
@@ -4396,6 +4431,11 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           }
         }
       }
+      if (!this.pausedFetchByNetworkId.has(networkId)) {
+        // Already failed concurrently by Network.responseReceived while awaiting redirect policy.
+        return;
+      }
+      this.pausedFetchByNetworkId.delete(networkId);
       if (responseDenyReason !== null) {
         this.subscriber?.navigationBlocked(url, responseDenyReason);
         try {
@@ -4409,12 +4449,18 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         return;
       }
       try {
-        await this.sendCdp('Fetch.continueRequest', { requestId }, sessionId);
+        await this.sendCdp('Fetch.continueResponse', { requestId }, sessionId);
       } catch (error) {
-        this.log('debug', `[remote-cdp] Fetch.continueRequest (Response stage) failed: ${String(error)}`);
+        this.log('debug', `[remote-cdp] Fetch.continueResponse (Response stage) failed: ${String(error)}`);
       }
       return;
     }
+
+    if (this.pausedFetchByNetworkId.size >= 1024) {
+      const oldest = this.pausedFetchByNetworkId.keys().next().value;
+      if (oldest !== undefined) this.pausedFetchByNetworkId.delete(oldest);
+    }
+    this.pausedFetchByNetworkId.set(networkId, { requestId, ...(sessionId !== undefined ? { sessionId } : {}) });
 
     let reason: string | null = null;
     if (this.navigationPolicy.agentPrivateNetworkGuard) {
@@ -4448,8 +4494,11 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         }
       }
     }
+    if (!this.pausedFetchByNetworkId.has(networkId)) {
+      return;
+    }
+    this.pausedFetchByNetworkId.delete(networkId);
     if (reason !== null) {
-      this.pausedFetchByNetworkId.delete(networkId);
       this.subscriber?.navigationBlocked(url, reason);
       try {
         await this.sendCdp('Fetch.failRequest', {
@@ -4461,15 +4510,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       }
       return;
     }
-    if (this.pausedFetchByNetworkId.size >= 1024) {
-      const oldest = this.pausedFetchByNetworkId.keys().next().value;
-      if (oldest !== undefined) this.pausedFetchByNetworkId.delete(oldest);
-    }
-    this.pausedFetchByNetworkId.set(networkId, { requestId, ...(sessionId !== undefined ? { sessionId } : {}) });
     try {
       await this.sendCdp('Fetch.continueRequest', { requestId }, sessionId);
     } catch (error) {
-      this.pausedFetchByNetworkId.delete(networkId);
       this.log('debug', `[remote-cdp] Fetch.continueRequest failed: ${String(error)}`);
     }
   }
@@ -4535,7 +4578,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
       ...(parentSessionId !== undefined ? { parentSessionId } : {}),
     });
 
-    const guardedTypes = new Set(['service_worker', 'shared_worker', 'worker', 'iframe', 'page']);
+    // Dedicated WebWorkers (`targetType === 'worker'`) have no `Fetch` domain in Chromium CDP
+    // and their network requests are intercepted by their owning Page/Frame session's `Fetch.enable`.
+    const fetchRequiredTypes = new Set(['service_worker', 'shared_worker', 'iframe', 'page']);
     const isPopupPage =
       targetType === 'page' &&
       this.creatingPageTargetDepth === 0 &&
@@ -4551,7 +4596,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         }
         if (popupCount >= 4) {
           this.log('warn', `[remote-cdp] blocked popup target ${targetId} exceeding max popup limit (4)`);
-          await this.closeTargetFailClosed(targetId, childSessionId);
+          await this.closeTargetFailClosed(targetId, childSessionId, targetType, parentSessionId);
           return;
         }
         const openerTargetId = openerId ?? this.activeTargetId ?? undefined;
@@ -4579,12 +4624,12 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         const navDenyReason = lnaReason ?? await this.evaluateUrlPolicy(targetUrl, false);
         if (navDenyReason !== null) {
           this.subscriber?.navigationBlocked(targetUrl, navDenyReason);
-          await this.closeTargetFailClosed(targetId, childSessionId);
+          await this.closeTargetFailClosed(targetId, childSessionId, targetType, parentSessionId);
           return;
         }
       }
 
-      if (guardedTypes.has(targetType) && this.navigationPolicy.agentPrivateNetworkGuard) {
+      if (fetchRequiredTypes.has(targetType) && this.navigationPolicy.agentPrivateNetworkGuard) {
         try {
           await this.sendCdp(
             'Fetch.enable',
@@ -4601,8 +4646,16 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           const reason = `Fetch.enable failed on attached ${targetType} target (fail-closed): ${fetchError instanceof Error ? fetchError.message : String(fetchError)}`;
           this.log('warn', `[remote-cdp] ${reason}`);
           this.subscriber?.navigationBlocked(targetUrl || `target://${targetType}/${targetId}`, reason);
-          await this.closeTargetFailClosed(targetId, childSessionId);
+          await this.closeTargetFailClosed(targetId, childSessionId, targetType, parentSessionId);
           return;
+        }
+      }
+
+      if (targetType === 'service_worker' || targetType === 'shared_worker') {
+        try {
+          await this.sendCdp('Network.enable', {}, childSessionId);
+        } catch (netError) {
+          this.log('debug', `[remote-cdp] worker Network.enable skipped (${childSessionId}): ${String(netError)}`);
         }
       }
 
@@ -4660,7 +4713,71 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     }
   }
 
-  private async closeTargetFailClosed(targetId: string, sessionId: string): Promise<void> {
+  private async terminateWorkerSession(
+    targetId: string,
+    sessionId: string,
+    targetType: string,
+    parentSessionId?: string,
+  ): Promise<boolean> {
+    this.attachedChildSessions.delete(sessionId);
+    this.fetchEnabledSessions.delete(sessionId);
+    this.autoAttachSessions.delete(sessionId);
+    if (targetId !== '') {
+      this.targetSessions.delete(targetId);
+    }
+
+    let terminated = false;
+    if (targetId !== '' && targetType !== 'worker') {
+      try {
+        await this.sendCdp('Target.closeTarget', { targetId });
+        return true;
+      } catch (closeErr) {
+        this.log('debug', `[remote-cdp] Target.closeTarget unsupported/failed for ${targetType}: ${String(closeErr)}`);
+      }
+    }
+
+    if (targetType === 'service_worker') {
+      const swSession = parentSessionId ?? this.activeSessionId ?? undefined;
+      try {
+        await this.sendCdp('ServiceWorker.enable', {}, swSession).catch(() => undefined);
+        await this.sendCdp('ServiceWorker.stopAllWorkers', {}, swSession);
+        terminated = true;
+      } catch {
+        try {
+          await this.sendCdp('ServiceWorker.stopAllWorkers', {});
+          terminated = true;
+        } catch (swErr) {
+          this.log('debug', `[remote-cdp] ServiceWorker.stopAllWorkers fallback failed: ${String(swErr)}`);
+        }
+      }
+    }
+
+    try {
+      await this.sendCdp('Runtime.evaluate', { expression: 'self.close()' }, sessionId);
+      terminated = true;
+    } catch (evalErr) {
+      this.log('debug', `[remote-cdp] Runtime.evaluate("self.close()") fallback failed: ${String(evalErr)}`);
+    }
+
+    return terminated;
+  }
+
+  private async closeTargetFailClosed(
+    targetId: string,
+    sessionId: string,
+    targetType?: string,
+    parentSessionId?: string,
+  ): Promise<void> {
+    if (targetType === 'worker') {
+      await this.terminateWorkerSession(targetId, sessionId, targetType, parentSessionId);
+      return;
+    }
+    if (targetType === 'service_worker' || targetType === 'shared_worker') {
+      const terminated = await this.terminateWorkerSession(targetId, sessionId, targetType, parentSessionId);
+      if (terminated) return;
+      this.fetchInterceptionFailed = true;
+      return;
+    }
     this.attachedChildSessions.delete(sessionId);
     this.fetchEnabledSessions.delete(sessionId);
     this.autoAttachSessions.delete(sessionId);

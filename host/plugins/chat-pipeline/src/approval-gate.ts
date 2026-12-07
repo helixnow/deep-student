@@ -51,19 +51,61 @@ export interface ToolHookContext {
 
 const HIGH_CONFIDENTIALITY_TTL_MS = 60 * 60 * 1000;
 const HIGH_CONFIDENTIALITY_MAX_ENTRIES = 256;
-const HIGH_CONFIDENTIALITY_TAINT_SYMBOL = Symbol.for('dstu.chatPipeline.highConfidentialityTurns');
-/** Process-shared session-scoped taint map (`sessionId` -> source) so confidentiality escalation persists across turns & subagents. */
-const highConfidentialityTurns: Map<string, { source: string; at: number }> = (() => {
-  const carrier = globalThis as Record<symbol, unknown>;
-  const existing = carrier[HIGH_CONFIDENTIALITY_TAINT_SYMBOL];
-  if (existing instanceof Map) {
-    return existing as Map<string, { source: string; at: number }>;
+
+/**
+ * Instance-scoped session taint registry (`sessionId` -> private data source).
+ * Owned by `ChatPipelineService` via Cordis DI without global process symbols.
+ */
+export class HighConfidentialityTaintStore {
+  private readonly entries = new Map<string, { source: string; at: number }>();
+
+  markSession(sessionId: string, source: string): void {
+    if (!sessionId) return;
+    this.entries.delete(sessionId);
+    this.entries.set(sessionId, { source, at: Date.now() });
+    while (this.entries.size > HIGH_CONFIDENTIALITY_MAX_ENTRIES) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.entries.delete(oldestKey);
+    }
   }
-  const created = new Map<string, { source: string; at: number }>();
-  carrier[HIGH_CONFIDENTIALITY_TAINT_SYMBOL] = created;
-  return created;
-})();
-const sessionTaintKey = (sessionId: string) => sessionId;
+
+  getActiveSource(sessionId: string): string | null {
+    if (!sessionId) return null;
+    const entry = this.entries.get(sessionId);
+    if (!entry) return null;
+    if (Date.now() - entry.at > HIGH_CONFIDENTIALITY_TTL_MS) {
+      this.entries.delete(sessionId);
+      return null;
+    }
+    this.entries.delete(sessionId);
+    this.entries.set(sessionId, entry);
+    return entry.source;
+  }
+
+  propagateToChild(
+    candidateParentSessionIds: readonly (string | null | undefined)[],
+    childSessionId: string,
+  ): string | null {
+    if (!childSessionId) return null;
+    for (const candidateId of candidateParentSessionIds) {
+      if (typeof candidateId !== 'string' || candidateId === '') continue;
+      const source = this.getActiveSource(candidateId);
+      if (source !== null) {
+        const inheritedSource = source.startsWith('inherited:') ? source : `inherited:${source}`;
+        this.markSession(childSessionId, inheritedSource);
+        return inheritedSource;
+      }
+    }
+    return null;
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
+const fallbackConfidentialityTaint = new HighConfidentialityTaintStore();
 
 const LOCAL_PRIVATE_READ_TOOLS = new Set([
   'resource_read',
@@ -106,34 +148,17 @@ const OUTBOUND_SENSITIVE_TOOLS = new Set([
 
 /** Marks a session as carrying local private study/knowledge data (`HIGH_CONFIDENTIALITY`, cross-turn). */
 export function markHighConfidentialityTurn(sessionId: string, _messageId: string, source: string): void {
-  if (!sessionId) return;
-  const key = sessionTaintKey(sessionId);
-  highConfidentialityTurns.delete(key);
-  highConfidentialityTurns.set(key, { source, at: Date.now() });
-  while (highConfidentialityTurns.size > HIGH_CONFIDENTIALITY_MAX_ENTRIES) {
-    highConfidentialityTurns.delete(highConfidentialityTurns.keys().next().value!);
-  }
+  fallbackConfidentialityTaint.markSession(sessionId, source);
 }
 
 /** Returns the local private data source that tainted this session, or null. */
 export function highConfidentialitySource(sessionId: string, _messageId?: string): string | null {
-  if (!sessionId) return null;
-  const key = sessionTaintKey(sessionId);
-  const entry = highConfidentialityTurns.get(key);
-  if (!entry) return null;
-  if (Date.now() - entry.at > HIGH_CONFIDENTIALITY_TTL_MS) {
-    highConfidentialityTurns.delete(key);
-    return null;
-  }
-  // LRU touch so active sessions stay retained within HIGH_CONFIDENTIALITY_MAX_ENTRIES.
-  highConfidentialityTurns.delete(key);
-  highConfidentialityTurns.set(key, entry);
-  return entry.source;
+  return fallbackConfidentialityTaint.getActiveSource(sessionId);
 }
 
 /** Tests only. */
 export function resetHighConfidentialityTurnsForTest(): void {
-  highConfidentialityTurns.clear();
+  fallbackConfidentialityTaint.clear();
 }
 
 export function isLocalPrivateReadTool(toolName: string): boolean {
@@ -311,6 +336,8 @@ export interface ApprovalGatePorts {
   runtimeApprovalScope(toolName: string, args: JsonValue, sensitivity: string): JsonValue;
   approvalManager: ToolApprovalManagerPort | null;
   planGates: PlanGateManager;
+  highConfidentialitySource?: (sessionId: string, messageId?: string) => string | null;
+  markHighConfidentialitySession?: (sessionId: string, source: string) => void;
 }
 
 type Outcome = { kind: 'approved' } | { kind: 'rejected'; reason: string | null } | { kind: 'timeout' }
@@ -449,7 +476,7 @@ export class ApprovalGateHook {
     const guardAsks = guard?.effect === 'ask';
     const privilege = ports.isPrivilegeEscalation(call.name, call.arguments);
     const planCovers = planBindingSatisfiesToolApproval(authority, planKey, privilege, planJustApproved, new Date());
-    // F17 / PR-02-3: a user plugin's tool ran earlier in this turn; force approval for high-sensitivity tools
+    // When a user plugin's tool ran earlier in this turn, force approval for high-sensitivity tools
     // and medium/non-low write/side-effecting tools (pure read-only low-sensitivity and meta tools stay smooth).
     const highSensitivity = sensitivity === 'high' || effective === 'high';
     const taintedWrite = isWriteTool(call.name, effective) || isWriteTool(call.name, sensitivity);
@@ -457,7 +484,9 @@ export class ApprovalGateHook {
     if (tainted !== null) {
       log.info(`[ChatV2::pipeline] external plugin data in this turn (${tainted}): approval forced for ${highSensitivity ? 'high-sensitivity' : 'write'} tool '${call.name}'`);
     }
-    const confidentialitySource = highConfidentialitySource(ctx.sessionId, ctx.messageId);
+    const confidentialitySource = ports.highConfidentialitySource
+      ? ports.highConfidentialitySource(ctx.sessionId, ctx.messageId)
+      : highConfidentialitySource(ctx.sessionId, ctx.messageId);
     const confidentialityEscalated = confidentialitySource !== null
       && isOutboundSensitiveTool(
         call.name,
@@ -668,10 +697,21 @@ export class ApprovalGateHook {
 }
 
 /** hooks.rs:1014–1104 TaskAuditHook::after_tool */
-export function taskAuditAfterTool(ctx: ToolHookContext, admission: ToolAdmission, result: ToolResultInfo, log: Log): void {
+export function taskAuditAfterTool(
+  ctx: ToolHookContext,
+  admission: ToolAdmission,
+  result: ToolResultInfo,
+  log: Log,
+  gatePorts?: Pick<ApprovalGatePorts, 'markHighConfidentialitySession'>,
+): void {
   const call = ctx.toolCall;
   if (result.success && isLocalPrivateReadTool(call.name)) {
-    markHighConfidentialityTurn(ctx.sessionId, ctx.messageId, canonicalShortName(call.name));
+    const source = canonicalShortName(call.name);
+    if (gatePorts?.markHighConfidentialitySession) {
+      gatePorts.markHighConfidentialitySession(ctx.sessionId, source);
+    } else {
+      markHighConfidentialityTurn(ctx.sessionId, ctx.messageId, source);
+    }
   }
   const authority = admission.authorityAdmission();
   if (authority !== null) {

@@ -14,6 +14,7 @@ import { createTestHost } from '../../../kernel/testing.ts';
 import plugin from '../index.ts';
 import workspace from '../../agent-workspace/index.ts';
 import pipelinePlugin from '../../chat-pipeline/index.ts';
+import { HighConfidentialityTaintStore } from '../../chat-pipeline/api.ts';
 import { databaseFixture, vfsStub } from './database-fixture.ts';
 import { newSession } from '../src/types.ts';
 import { ChatV2Error, ensureGrantLive, lookupGrantForSession } from '../api.ts';
@@ -109,6 +110,7 @@ describe('worker runtime commands (production entry)', () => {
     requests = []; grantDuringRun = null; browserHostFacts = null; browserHostFactsByChatSessionCalls = [];
     behavior = async request => request.assistantMessageId!;
     const real = helpers.ctx.chatPipeline;
+    const taintStore = new HighConfidentialityTaintStore();
     host = await createTestHost({ plugins: [workspace, plugin], provide: {
       storage: f.storage, vfs: vfsStub, settings: {}, secrets: {},
       browser: {
@@ -126,6 +128,10 @@ describe('worker runtime commands (production entry)', () => {
           return behavior(request, signal);
         },
         attachChildToTree: (parent: string, child: string, declared?: null) => real.attachChildToTree(parent, child, declared),
+        markHighConfidentialitySession: (sessionId: string, source: string) => taintStore.markSession(sessionId, source),
+        getHighConfidentialitySource: (sessionId: string) => taintStore.getActiveSource(sessionId),
+        propagateHighConfidentialityToChild: (parents: readonly (string | null | undefined)[], child: string) =>
+          taintStore.propagateToChild(parents, child),
       },
     } });
   });
@@ -385,7 +391,7 @@ describe('worker runtime commands (production entry)', () => {
   it('keeps browser subagent Turn-1 tools constant and passes delegatedShareGrant + shared artifactRoot', async () => {
     const ws = await newWorkspace('BrowserDelegationTeam');
     const canonical = AgentProfileResolver.builtIn(BROWSER_PROFILE_ID)!;
-    // Even if persisted metadata attempted to prune allowedTools, runtime enforces canonical Turn-1 list (RT-B4).
+    // Even if persisted metadata attempted to prune allowedTools, runtime enforces canonical Turn-1 list.
     const mutatedProfile = { ...canonical, allowedTools: ['builtin-browser_open'] };
     const metadata = AgentProfileResolver.persistIntoMetadata(undefined, mutatedProfile);
     const session = newSession('worker_browser_delegated', 'agent');
@@ -433,46 +439,35 @@ describe('worker runtime commands (production entry)', () => {
     expect(envelope.shared_artifact_root).toBe('/shared/artifacts/owner-session');
   });
 
-  it('P0-3: propagates parent HIGH_CONFIDENTIALITY taint to child agentSessionId on both workspace_create_agent and workspace_run_agent', async () => {
-    const taintSymbol = Symbol.for('dstu.chatPipeline.highConfidentialityTurns');
-    type TaintEntry = { source: string; at: number };
-    const taintStore = ((globalThis as Record<symbol, unknown>)[taintSymbol] as Map<string, TaintEntry> | undefined)
-      ?? new Map<string, TaintEntry>();
-    (globalThis as Record<symbol, unknown>)[taintSymbol] = taintStore;
-    taintStore.clear();
+  it('propagates parent HIGH_CONFIDENTIALITY taint to child agentSessionId via chatPipeline service on create and run', async () => {
+    const ws = await newWorkspace('taint-propagation');
+    host.ctx.chatPipeline.markHighConfidentialitySession('owner', 'note_read');
 
-    try {
-      const ws = await newWorkspace('taint-propagation');
-      taintStore.set('owner', { source: 'note_read', at: Date.now() });
+    // 1. Dispatch via workspace_create_agent inherits parent HIGH_CONFIDENTIALITY taint immediately
+    const created = await host.invoke<{ agent_session_id: string }>('workspace_create_agent', {
+      request: {
+        workspace_id: ws,
+        requester_session_id: 'owner',
+        role: 'worker',
+        initial_task: 'summarize confidential notes',
+      },
+    });
+    await waitFor(() => host.ctx.agentWorkspace.getAgent(ws, created.agent_session_id)?.status === 'completed');
+    expect(host.ctx.chatPipeline.getHighConfidentialitySource(created.agent_session_id)).toBe('inherited:note_read');
 
-      // 1. Dispatch via workspace_create_agent inherits parent HIGH_CONFIDENTIALITY taint immediately
-      const created = await host.invoke<{ agent_session_id: string }>('workspace_create_agent', {
-        request: {
-          workspace_id: ws,
-          requester_session_id: 'owner',
-          role: 'worker',
-          initial_task: 'summarize confidential notes',
-        },
-      });
-      await waitFor(() => host.ctx.agentWorkspace.getAgent(ws, created.agent_session_id)?.status === 'completed');
-      expect(taintStore.get(created.agent_session_id)?.source).toBe('inherited:note_read');
+    // 2. Continuation via workspace_run_agent propagates taint even if parent became tainted after child creation
+    const cleanChild = newSession('worker_late_taint', 'agent');
+    cleanChild.metadata = { parent_session_id: 'owner' };
+    host.ctx.chatSession.createSession(cleanChild);
+    host.ctx.agentWorkspace.registerAgent(ws, 'worker_late_taint', 'worker', null, null);
+    expect(host.ctx.chatPipeline.getHighConfidentialitySource('worker_late_taint')).toBeNull();
 
-      // 2. Continuation via workspace_run_agent propagates taint even if parent became tainted after child creation
-      const cleanChild = newSession('worker_late_taint', 'agent');
-      cleanChild.metadata = { parent_session_id: 'owner' };
-      host.ctx.chatSession.createSession(cleanChild);
-      host.ctx.agentWorkspace.registerAgent(ws, 'worker_late_taint', 'worker', null, null);
-      expect(taintStore.has('worker_late_taint')).toBe(false);
-
-      taintStore.set('owner', { source: 'workspace_file_read', at: Date.now() });
-      host.ctx.agentWorkspace.sendMessage(ws, 'owner', 'worker_late_taint', 'task', 'follow-up task');
-      await host.invoke('workspace_run_agent', {
-        request: { workspace_id: ws, agent_session_id: 'worker_late_taint', requester_session_id: 'owner' },
-      });
-      await waitFor(() => host.ctx.agentWorkspace.getAgent(ws, 'worker_late_taint')?.status === 'completed');
-      expect(taintStore.get('worker_late_taint')?.source).toBe('inherited:workspace_file_read');
-    } finally {
-      taintStore.clear();
-    }
+    host.ctx.chatPipeline.markHighConfidentialitySession('owner', 'workspace_file_read');
+    host.ctx.agentWorkspace.sendMessage(ws, 'owner', 'worker_late_taint', 'task', 'follow-up task');
+    await host.invoke('workspace_run_agent', {
+      request: { workspace_id: ws, agent_session_id: 'worker_late_taint', requester_session_id: 'owner' },
+    });
+    await waitFor(() => host.ctx.agentWorkspace.getAgent(ws, 'worker_late_taint')?.status === 'completed');
+    expect(host.ctx.chatPipeline.getHighConfidentialitySource('worker_late_taint')).toBe('inherited:workspace_file_read');
   });
 });

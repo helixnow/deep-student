@@ -1,11 +1,12 @@
 /**
- * F17 / PR-02-3: once a user plugin's tool ran in a turn (whether it succeeded or threw), high-sensitivity calls
+ * Once a user plugin's tool ran in a turn (whether it succeeded or threw), high-sensitivity calls
  * AND medium/non-low write tools in the same turn ask the user even under full access or relaxed/remembered settings;
  * other turns and pure read-only / meta tools keep the preset's behaviour.
  */
 import { describe, expect, it, vi } from 'vitest';
 import {
   ApprovalGateHook,
+  HighConfidentialityTaintStore,
   formatBrowserBatchApprovalDescription,
   markHighConfidentialityTurn,
   resetHighConfidentialityTurnsForTest,
@@ -164,7 +165,7 @@ describe('browser_batch approval summary and confidentiality egress gate', () =>
     expect(register).not.toHaveBeenCalled();
   });
 
-  it('SEC-03 & SEC-04: persists HIGH_CONFIDENTIALITY across turns, covers workspace_file_read/notes_*/browser_tabs, and extracts expected_name/element', async () => {
+  it('persists HIGH_CONFIDENTIALITY across turns, covers workspace_file_read/notes_*/browser_tabs, and extracts expected_name/element', async () => {
     resetHighConfidentialityTurnsForTest();
     const register = vi.fn(async () => ({ approved: true, reason: null }));
 
@@ -197,7 +198,7 @@ describe('browser_batch approval summary and confidentiality egress gate', () =>
     expect(batchDesc).toContain('2. click ref=e9 目标="Confirm Button"');
   });
 
-  it('P0-3: rejects forged args.url on interactive/non-goto browser tools and enforces approval on webpage_save/back/hover/scroll', async () => {
+  it('rejects forged args.url on interactive/non-goto browser tools and enforces approval on webpage_save/back/hover/scroll', async () => {
     resetHighConfidentialityTurnsForTest();
     const register = vi.fn(async () => ({ approved: true, reason: null }));
     markHighConfidentialityTurn('sess', 'msg_p03', 'note_read');
@@ -267,5 +268,19 @@ describe('browser_batch approval summary and confidentiality egress gate', () =>
         .beforeTool(runtimeEvil, new ToolAdmission()),
     ).resolves.toEqual({ kind: 'proceed' });
     expect(register).toHaveBeenCalledTimes(1);
+  });
+
+  it('isolates HighConfidentialityTaintStore instances without global process symbols', async () => {
+    const storeA = new HighConfidentialityTaintStore();
+    const storeB = new HighConfidentialityTaintStore();
+
+    storeA.markSession('sess_parent', 'note_read');
+    expect(storeA.getActiveSource('sess_parent')).toBe('note_read');
+    expect(storeB.getActiveSource('sess_parent')).toBeNull();
+
+    const inherited = storeA.propagateToChild(['sess_parent'], 'sess_child');
+    expect(inherited).toBe('inherited:note_read');
+    expect(storeA.getActiveSource('sess_child')).toBe('inherited:note_read');
+    expect(storeB.getActiveSource('sess_child')).toBeNull();
   });
 });

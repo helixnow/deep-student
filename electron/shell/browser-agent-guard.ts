@@ -116,7 +116,7 @@ function isLinkLocalOrMulticastIp(address: NonNullable<ReturnType<typeof parseAd
   return false;
 }
 
-/** 精确内网（`local`）授权域名的 DNS 判定：允许 RFC1918/ULA 等内网或公网，但硬拒未指定、回环、Link-Local（含云元数据）及组播地址（A2-C3）。 */
+/** 精确内网（`local`）授权域名的 DNS 判定：允许 RFC1918/ULA 等内网或公网，但硬拒未指定、回环、Link-Local（含云元数据）及组播地址。 */
 export function resolvedAddressesVerdictForLocalGrant(addresses: readonly string[]): string | null {
   if (addresses.length === 0) return 'DNS resolution returned no addresses';
   for (const raw of addresses) {
@@ -175,7 +175,7 @@ function normalizeIpKey(raw: string): string {
 }
 
 export class AgentNavigationGuard {
-  /** 冷启动默认锁定态（fail-closed），待 Host/插件显式下发策略或握手就绪后再同步用户态（SEC-05）。 */
+  /** 冷启动默认锁定态（fail-closed），待 Host/插件显式下发策略或握手就绪后再同步用户态。 */
   private state: AgentNavigationPolicyState = { agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false };
   private policyExplicitlySet = false;
   private readonly timeoutMs: number;
@@ -188,11 +188,11 @@ export class AgentNavigationGuard {
   private readonly contents = new WeakSet<WebContents>();
   private readonly dnsCache = new Map<string, DnsCacheEntry>();
   private readonly localGrants = new Map<string, LocalAccessGrant>();
-  /** 按 webContents.id 维护前一次已提交文档的权威 Origin，防 initiator 剥离/'null' 绕过跨地址空间校验（A2-C3）。 */
+  /** 按 webContents.id 维护前一次已提交文档的权威 Origin，防 initiator 剥离/'null' 绕过跨地址空间校验。 */
   private readonly committedOriginByContentsId = new Map<number, string>();
   /** 宿主 `startTabLoad` 主动发起顶层 `loadURL` 的一次性白名单令牌（避免公网标签页切往合法授权 localhost 顶层导航被误拦）。 */
   private readonly hostNavigationTokens = new Map<number, { targetKey: string; expiresAt: number }>();
-  /** 按 hostname 隔离的超时未决计数，避免单慢域名 2s 超时阻塞全局解析（RT-B1）。 */
+  /** 按 hostname 隔离的超时未决计数，避免单慢域名 2s 超时阻塞全局解析。 */
   private readonly stuckByHost = new Map<string, number>();
 
   constructor(options: AgentNavigationGuardOptions = {}) {
@@ -516,7 +516,7 @@ export class AgentNavigationGuard {
 
   /**
    * 按 `hostname` 隔离的 2 s 有界 DNS 解析：
-   * 仅当同一 `hostname` 存在超时未决解析时返回 busy，不阻塞其他域名的并发解析（RT-B1）。
+   * 仅当同一 `hostname` 存在超时未决解析时返回 busy，不阻塞其他域名的并发解析。
    */
   resolveHost(host: string): Promise<AgentHostAnswer> {
     const key = host.trim().toLowerCase();

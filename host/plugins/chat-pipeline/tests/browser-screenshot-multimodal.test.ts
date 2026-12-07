@@ -593,7 +593,7 @@ describe('browser_screenshot multimodal vision injection', () => {
     const [, resizedW, resizedH] = resizeSpy.mock.calls[0]!;
     expect(Math.max(resizedW, resizedH)).toBeLessThanOrEqual(MAX_POINT_AND_PROMPT_IMAGE_EDGE);
 
-    // P1-5: neutralizes closing/opening <untrusted_web_content> tags inside screenshot title/url/label metadata
+    // Neutralizes closing/opening <untrusted_web_content> tags inside screenshot title/url/label metadata
     const evilShot = await buildBrowserScreenshotImageInjection(
       [
         screenshotToolResult('call_evil', {

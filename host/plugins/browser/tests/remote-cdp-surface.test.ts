@@ -762,7 +762,7 @@ describe('RemoteCdpBrowserSurface', () => {
     expect(disconnected).toHaveLength(1);
   });
 
-  it('fails closed on pressKey when activeElement check throws and forwards buttons mask in remoteInput (A2-C4)', async () => {
+  it('fails closed on pressKey when activeElement check throws and forwards buttons mask in remoteInput', async () => {
     const { surface, sockets } = createHarness((method, params) => {
       if (method === 'Runtime.evaluate' && String(params.expression ?? '').includes('activeElement')) {
         throw new Error('Execution context was destroyed');
@@ -854,12 +854,15 @@ describe('RemoteCdpBrowserSurface', () => {
     });
   });
 
-  it('recursively enables Target.setAutoAttach, guards Worker/OOPIF subresources fail-closed, and adopts _blank popups (R3-5 F-2.2)', async () => {
+  it('recursively enables Target.setAutoAttach, skips Fetch.enable on dedicated WebWorkers without tripping main session, terminates failing ServiceWorker/SharedWorker via worker fallbacks, and adopts _blank popups', async () => {
     const blocked: Array<[string, string]> = [];
     const openedTabs: Array<{ tabId: string; url: string; title?: string | null; openerTabId?: string | null }> = [];
-    const { surface, sockets } = createHarness((method, _params, sessionId) => {
-      if (method === 'Fetch.enable' && sessionId === 'bad-worker-sess') {
-        throw new Error('Worker Fetch domain unavailable');
+    const { surface, sockets } = createHarness((method, params, sessionId) => {
+      if (method === 'Fetch.enable' && (sessionId === 'dedicated-worker-sess' || sessionId === 'bad-sw-sess' || sessionId === 'bad-shared-sess')) {
+        throw new Error('Fetch domain unavailable');
+      }
+      if (method === 'Target.closeTarget' && (params?.targetId === 'bad-sw-target' || params?.targetId === 'bad-shared-target')) {
+        throw new Error('Not supported for worker target');
       }
       return undefined as unknown as Record<string, unknown>;
     });
@@ -956,24 +959,57 @@ describe('RemoteCdpBrowserSurface', () => {
     ).toBe(true);
     expect(blocked.some(([url]) => url.includes(privateHost))).toBe(true);
 
-    // Fail-closed: if Fetch.enable fails on an attached worker, Target.closeTarget AND finally runIfWaitingForDebugger run
+    // 1. Dedicated WebWorker (`type: 'worker'`) has no Fetch domain in Chromium CDP and its requests
+    //    are intercepted by the owning Page/Frame session: must NOT call Fetch.enable or Target.closeTarget,
+    //    must resume Runtime.runIfWaitingForDebugger, and must NOT brick the main session!
     sock.pushServerEvent('Target.attachedToTarget', {
-      sessionId: 'bad-worker-sess',
+      sessionId: 'dedicated-worker-sess',
       waitingForDebugger: true,
-      targetInfo: { targetId: 'bad-worker-target', type: 'worker', url: 'https://example.com/worker.js' },
+      targetInfo: { targetId: 'dedicated-worker-target', type: 'worker', url: 'https://example.com/worker.js' },
     }, 'cdp-sess-target-1');
 
     await new Promise<void>((resolve) => { globalThis.setTimeout(resolve, 25); });
     expect(
+      sock.sent.some((m) => m.method === 'Fetch.enable' && m.sessionId === 'dedicated-worker-sess'),
+    ).toBe(false);
+    expect(
+      sock.sent.some((m) => m.method === 'Target.closeTarget' && m.params?.targetId === 'dedicated-worker-target'),
+    ).toBe(false);
+    expect(
       sock.sent.some(
-        (m) => m.method === 'Target.closeTarget' && m.params?.targetId === 'bad-worker-target',
+        (m) => m.method === 'Runtime.runIfWaitingForDebugger' && m.sessionId === 'dedicated-worker-sess',
       ),
+    ).toBe(true);
+
+    // Main session navigation continues working cleanly (fetchInterceptionFailed remained false!)
+    await expect(surface.navigate('https://example.com/after-dedicated-worker')).resolves.toBeUndefined();
+
+    // 2. ServiceWorker & SharedWorker where Fetch.enable fails AND Target.closeTarget is unsupported
+    //    fall back to ServiceWorker.stopAllWorkers / Runtime.evaluate("self.close()") without bricking main session
+    sock.pushServerEvent('Target.attachedToTarget', {
+      sessionId: 'bad-sw-sess',
+      waitingForDebugger: true,
+      targetInfo: { targetId: 'bad-sw-target', type: 'service_worker', url: 'https://example.com/bad-sw.js' },
+    }, 'cdp-sess-target-1');
+    sock.pushServerEvent('Target.attachedToTarget', {
+      sessionId: 'bad-shared-sess',
+      waitingForDebugger: true,
+      targetInfo: { targetId: 'bad-shared-target', type: 'shared_worker', url: 'https://example.com/bad-shared.js' },
+    }, 'cdp-sess-target-1');
+
+    await new Promise<void>((resolve) => { globalThis.setTimeout(resolve, 25); });
+    expect(
+      sock.sent.some((m) => m.method === 'ServiceWorker.stopAllWorkers'),
     ).toBe(true);
     expect(
       sock.sent.some(
-        (m) => m.method === 'Runtime.runIfWaitingForDebugger' && m.sessionId === 'bad-worker-sess',
+        (m) =>
+          m.method === 'Runtime.evaluate'
+          && m.sessionId === 'bad-shared-sess'
+          && m.params?.expression === 'self.close()',
       ),
     ).toBe(true);
+    await expect(surface.navigate('https://example.com/still-healthy')).resolves.toBeUndefined();
 
     // Newly popped-up _blank page target is guarded, resumed, adopted into listTabs(), and emits tabOpened
     sock.pushServerEvent('Target.attachedToTarget', {
@@ -1001,7 +1037,7 @@ describe('RemoteCdpBrowserSurface', () => {
     expect(tabs.some((t) => t.tabId === 'popup-target-9' && t.url === 'https://arxiv.org/abs/2601.00001')).toBe(true);
   });
 
-  it('configures Browser.setDownloadBehavior quarantine, cancels executable downloads, and forwards PDF completions (R3-5 F-2.3)', async () => {
+  it('configures Browser.setDownloadBehavior quarantine, cancels executable downloads, and forwards PDF completions', async () => {
     const started: Array<{ url: string; filename: string; savePath?: string | null }> = [];
     const finished: Array<{ url: string; path: string | null; success: boolean; state?: string; filename?: string }> = [];
     const { surface, sockets } = createHarness(undefined, {
@@ -1088,7 +1124,7 @@ describe('RemoteCdpBrowserSurface', () => {
     ]);
   });
 
-  it('distills hidden nodes via DOMSnapshot, pierces Closed Shadow DOM, clears contenteditable via Selection, and drives ARIA comboboxes (R3-4)', async () => {
+  it('distills hidden nodes via DOMSnapshot, pierces Closed Shadow DOM, clears contenteditable via Selection, and drives ARIA comboboxes', async () => {
     const callFnDecls: string[] = [];
     let scrolledY = 360;
     let closedShadowPwdFocused = false;
@@ -1297,7 +1333,7 @@ describe('RemoteCdpBrowserSurface', () => {
     });
   });
 
-  it('controls HTML5 course videos (including OOPIF & SPA hash preservation) and captures clean danmaku-free video moments (R3-2)', async () => {
+  it('controls HTML5 course videos (including OOPIF & SPA hash preservation) and captures clean danmaku-free video moments', async () => {
     const evaluatedExprs: Array<{ expr: string; sessionId?: string }> = [];
     let currentUrl = 'https://www.bilibili.com/video/BV1xx411c7mD?p=2';
 

@@ -456,6 +456,12 @@ export interface ChatPipelineService extends ChatPipelineExecution {
     | null): void;
   attachChildToTree(parentSessionId: string, childSessionId: string,
     declared?: DelegatedBudgetSpec | null, limits?: BudgetLimits): ChildBudgetAttachment;
+  markHighConfidentialitySession(sessionId: string, source: string): void;
+  getHighConfidentialitySource(sessionId: string): string | null;
+  propagateHighConfidentialityToChild(
+    candidateParentSessionIds: readonly (string | null | undefined)[],
+    childSessionId: string,
+  ): string | null;
   treeKeyForSession(sessionId: string): string | null;
   budgetLedgerForTree(key: string): BudgetLedger | null;
   tryConsumeTreeBudget(key: string, delta: BudgetDelta, limits?: BudgetLimits):
@@ -611,6 +617,7 @@ export interface ChatPipelineService extends ChatPipelineExecution {
  */
 export type { ChatToolRuntime, ToolContextInit, DispatchToolCall, ToolConcurrency } from './src/tool-round.ts';
 export type { ToolRuntimeAuthorityOwner, ToolRuntimeTodoOwner } from './src/tool-runtime.ts';
+export { HighConfidentialityTaintStore } from './src/approval-gate.ts';
 export type {
   ApprovalGatePorts, ToolApprovalManagerPort, PendingPlan, ApprovalWait, GateToolCall,
 } from './src/approval-gate.ts';

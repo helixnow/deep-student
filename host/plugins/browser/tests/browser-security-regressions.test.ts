@@ -164,7 +164,7 @@ function createCdpHarness(custom?: CdpHandler, extra?: Partial<RemoteCdpSurfaceO
 
   const surface = new RemoteCdpBrowserSurface({
     endpoint: 'ws://127.0.0.1:9222/devtools/browser/test',
-    quarantineDir: '/tmp/ds-lane6-quarantine',
+    quarantineDir: '/tmp/ds-browser-quarantine',
     resolveAgentHost: async (host) => {
       if (host === 'localhost') return [parseIp('127.0.0.1')!];
       return [parseIp('93.184.216.34')!];
@@ -188,8 +188,8 @@ function createCdpHarness(custom?: CdpHandler, extra?: Partial<RemoteCdpSurfaceO
   return { surface, getSocket: () => socket, blocked, downloadsFinished, tabs };
 }
 
-describe('Lane 6 browser security regressions', () => {
-  describe('[P0-1] networkProbe per-hop SSRF/DNS rebinding & mobile non-standard port protection', () => {
+describe('browser security regressions', () => {
+  describe('networkProbe per-hop SSRF/DNS rebinding & mobile non-standard port protection', () => {
     it('validates every redirect hop with controlled DNS and blocks internal/rebinding A/AAAA records before fetch', async () => {
       const dnsTable: Record<string, string[]> = {
         'entry.example.com': ['93.184.216.34'],
@@ -278,7 +278,7 @@ describe('Lane 6 browser security regressions', () => {
     });
   });
 
-  describe('[P0-2 & P1-3 & P2] RemoteCdpBrowserSurface LNA, Fetch.failRequest rebinding, discovery, popups & password/OTP guards', () => {
+  describe('RemoteCdpBrowserSurface LNA, Chromium Fetch/Network rebinding contract, discovery, popups & password/OTP guards', () => {
     it('opens about:blank first and enables Request+Response Fetch interception BEFORE navigating on createContentWindow and newTab', async () => {
       const { surface, getSocket } = createCdpHarness();
       await surface.setAgentNavigationPolicy({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false });
@@ -388,15 +388,26 @@ describe('Lane 6 browser security regressions', () => {
         sock.sent.some((m) => m.method === 'Fetch.continueRequest' && m.params?.requestId === 'req-same-origin-lna'),
       ).toBe(true);
 
-      // 3. Response-stage DNS rebinding on public hostname calls `Fetch.failRequest({ errorReason: 'BlockedByClient' })` (never `Network.Interception.cancel`)
+      // 3. Real Chromium event order:
+      //    (a) Request-stage Fetch.requestPaused checks host DNS (or passes initial lookup) -> Fetch.continueRequest
+      //    (b) Response-stage Fetch.requestPaused arrives BEFORE Network.responseReceived (NO remoteIPAddress) -> MUST call Fetch.continueResponse
+      //    (c) Network.responseReceived arrives AFTER Fetch.continueResponse with rebinding remoteIPAddress -> MUST unconditionally block & isolate!
       sock.pushServerEvent(
-        'Network.responseReceived',
+        'Fetch.requestPaused',
         {
-          requestId: 'net-rebind-1',
-          response: { url: 'https://rebind.example/data', remoteIPAddress: '169.254.169.254' },
+          requestId: 'fetch-req-rebind-1',
+          networkId: 'net-rebind-1',
+          frameId: 'main-frame-1',
+          resourceType: 'XHR',
+          request: { url: 'https://rebind.example/data', headers: {} },
         },
         'cdp-target-1',
       );
+      await new Promise((r) => setTimeout(r, 10));
+      expect(
+        sock.sent.some((m) => m.method === 'Fetch.continueRequest' && m.params?.requestId === 'fetch-req-rebind-1'),
+      ).toBe(true);
+
       sock.pushServerEvent(
         'Fetch.requestPaused',
         {
@@ -411,17 +422,84 @@ describe('Lane 6 browser security regressions', () => {
         'cdp-target-1',
       );
       await new Promise((r) => setTimeout(r, 10));
-
       expect(
-        sock.sent.some(
-          (m) =>
-            m.method === 'Fetch.failRequest'
-            && m.params?.requestId === 'fetch-resp-rebind-1'
-            && m.params?.errorReason === 'BlockedByClient',
+        sock.sent.some((m) => m.method === 'Fetch.continueResponse' && m.params?.requestId === 'fetch-resp-rebind-1'),
+      ).toBe(true);
+      expect(
+        sock.sent.some((m) => m.method === 'Fetch.continueRequest' && m.params?.requestId === 'fetch-resp-rebind-1'),
+      ).toBe(false);
+
+      const sentBeforeResponseReceived = sock.sent.length;
+      sock.pushServerEvent(
+        'Network.responseReceived',
+        {
+          requestId: 'net-rebind-1',
+          type: 'XHR',
+          response: { status: 200, url: 'https://rebind.example/data', remoteIPAddress: '169.254.169.254' },
+        },
+        'cdp-target-1',
+      );
+      await new Promise((r) => setTimeout(r, 10));
+
+      const isolationCalls = sock.sent.slice(sentBeforeResponseReceived);
+      expect(
+        isolationCalls.some((m) => m.method === 'Page.stopLoading' && m.sessionId === 'cdp-target-1'),
+      ).toBe(true);
+      expect(
+        isolationCalls.some(
+          (m) => m.method === 'Page.navigate' && m.sessionId === 'cdp-target-1' && m.params?.url === 'about:blank',
         ),
       ).toBe(true);
       expect(sock.sent.some((m) => m.method === 'Network.Interception.cancel')).toBe(false);
       expect(blocked.some(([u]) => u === 'https://rebind.example/data')).toBe(true);
+
+      // 4. Request-stage DNS rebinding via host resolveAgentHost fails BEFORE socket connect with Fetch.failRequest,
+      //    and local access grants reject unspecified (0.0.0.0) & multicast (224.0.0.1) addresses.
+      const rebindDnsHost = 'dns-rebind-req.example';
+      const { surface: surface2, getSocket: getSocket2, blocked: blocked2 } = createCdpHarness(undefined, {
+        resolveAgentHost: async (host) => {
+          if (host === rebindDnsHost) return [parseIp('127.0.0.1')!];
+          if (host === 'intranet-zero.example') return [parseIp('0.0.0.0')!];
+          if (host === 'intranet-mcast.example') return [parseIp('224.0.0.1')!];
+          return [parseIp('93.184.216.34')!];
+        },
+      });
+      await surface2.setAgentNavigationPolicy({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false });
+      await surface2.grantLocalAccess('https://intranet-zero.example', 'local');
+      await surface2.grantLocalAccess('https://intranet-mcast.example', 'local');
+      await surface2.createContentWindow({
+        url: 'https://public.example/start',
+        title: 'Start',
+        width: 1280,
+        height: 720,
+        focused: true,
+        profileDir: '/tmp/profile2',
+        initializationScript: '',
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      const sock2 = getSocket2();
+      sock2.pushServerEvent(
+        'Fetch.requestPaused',
+        {
+          requestId: 'req-dns-rebind-block',
+          frameId: 'main-frame-1',
+          resourceType: 'Fetch',
+          request: { url: `https://${rebindDnsHost}/steal`, headers: {} },
+        },
+        'cdp-target-1',
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      expect(
+        sock2.sent.some(
+          (m) =>
+            m.method === 'Fetch.failRequest'
+            && m.params?.requestId === 'req-dns-rebind-block'
+            && m.params?.errorReason === 'BlockedByClient',
+        ),
+      ).toBe(true);
+      expect(blocked2.some(([u]) => u === `https://${rebindDnsHost}/steal`)).toBe(true);
+      await expect(surface2.navigate('https://intranet-zero.example/')).rejects.toThrow(/navigation_blocked/);
+      await expect(surface2.navigate('https://intranet-mcast.example/')).rejects.toThrow(/navigation_blocked/);
     });
 
     it('enforces redirect:"error" and loopback webSocketDebuggerUrl on HTTP CDP discovery', async () => {
@@ -535,9 +613,9 @@ describe('Lane 6 browser security regressions', () => {
     });
   });
 
-  describe('[P1-4, P1-6 & P2] BrowserRuntimeService lifecycle mutex, context-menu payload, cancelPendingHandoff & extension parity', () => {
+  describe('BrowserRuntimeService lifecycle mutex, context-menu payload, cancelPendingHandoff & extension parity', () => {
     it('serializes concurrent open/close lifecycle transitions, preserves context-menu fields + browserSessionId, and cancels rejected downloads', async () => {
-      const root = await mkdtemp(join(tmpdir(), 'ds-lane6-svc-'));
+      const root = await mkdtemp(join(tmpdir(), 'ds-browser-svc-'));
       const storage = createStorageService({ baseDir: root, dataLocalDir: join(root, 'local') });
       try {
         await storage.migrations.runAll();

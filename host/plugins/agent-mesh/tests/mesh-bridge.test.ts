@@ -445,6 +445,16 @@ describe('Dual-Channel Bidirectional Agent Mesh Bridge (Loopback MCP + CLI Shim)
 
     const opencodeCfg = buildMcpInjectionConfig('opencode', endpoint, token, tempDir);
     expect(opencodeCfg.mcpServers.dstu_mesh?.url).toBe('http://127.0.0.1:43210/mcp');
+    const opencodeFileJson = JSON.parse(fs.readFileSync(opencodeCfg.configFilePath!, 'utf8')) as Record<string, unknown>;
+    expect(opencodeFileJson).not.toHaveProperty('mcpServers');
+    expect(opencodeFileJson.mcp).toEqual({
+      dstu_mesh: {
+        type: 'remote',
+        url: 'http://127.0.0.1:43210/mcp',
+        headers: { Authorization: `Bearer ${token}` },
+        enabled: true,
+      },
+    });
     expect(opencodeCfg.acpMcpServers[0]?.headers[0]).toEqual({
       name: 'Authorization',
       value: `Bearer ${token}`,
@@ -455,13 +465,13 @@ describe('Dual-Channel Bidirectional Agent Mesh Bridge (Loopback MCP + CLI Shim)
     expect(piCfg.envVars.DSTU_MESH_TOKEN).toBe(token);
   });
 
-  it('PR-13-1: never depends on ELECTRON_RUN_AS_NODE when execPath is packaged Electron and handles multi-line UTF-8 args across /api/cli-argv, python3, and curl fallbacks', async () => {
+  it('never depends on ELECTRON_RUN_AS_NODE when execPath is packaged Electron and handles multi-line UTF-8 args across /api/cli-argv, python3, and curl fallbacks', async () => {
     expect(isStandaloneNodeExecPath('/opt/homebrew/bin/node')).toBe(true);
     expect(isStandaloneNodeExecPath('C:\\Program Files\\nodejs\\node.exe')).toBe(true);
     expect(isStandaloneNodeExecPath('/Applications/Deep Student.app/Contents/MacOS/Deep Student')).toBe(false);
     expect(isStandaloneNodeExecPath('C:\\Program Files\\Deep Student\\Deep Student.exe')).toBe(false);
 
-    const workspaceRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'dstu-pr13-ws-'));
+    const workspaceRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'dstu-mesh-ws-'));
     tempDirs.push(workspaceRoot);
 
     const postedTexts: string[] = [];
@@ -496,10 +506,10 @@ describe('Dual-Channel Bidirectional Agent Mesh Bridge (Loopback MCP + CLI Shim)
     servers.push(server);
     const listening = await server.start();
     const token = server.issueAgentToken({
-      chatSessionId: 'chat-pr13',
+      chatSessionId: 'chat-packaged',
       agentId: 'codex',
       rosterName: 'impl-codex',
-      threadId: 'thread-pr13',
+      threadId: 'thread-packaged',
       rootPath: workspaceRoot,
     });
 

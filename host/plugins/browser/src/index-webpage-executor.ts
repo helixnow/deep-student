@@ -9,7 +9,7 @@ import {
   executeAgentToolWithLifecycle,
   type AgentToolCall, type AgentToolResultInfo, type ExecutionContext,
 } from '../../../kernel/agent-api.ts';
-import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { with_localized_message } from '../../../platform/errors/api.ts';
 import { strip_tool_namespace } from '../../../platform/errors/api.ts';
 import type {
@@ -62,6 +62,8 @@ interface PersistedWebpage {
   resourceId: string;
   unitsCreated: number;
   disposition: 'Created' | 'Restored' | 'Existing';
+  zeroWriteDedupe?: boolean;
+  alreadyIndexedOrQueued?: boolean;
 }
 
 interface OcrSnapshot {
@@ -567,12 +569,20 @@ export class IndexWebpageToolExecutor {
       const innerBalancedNonHiddenRe = /<([a-z][a-z0-9-]*)\b(?![^>]*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?\b|font-size\s*:\s*0(?:px|em|rem|%)?\b|aria-hidden\s*=\s*["']?true|\bhidden\b))[^>]*>(?:(?!<\1\b)[\s\S])*?<\/\1\s*>/gi;
       if (new RegExp(`<([a-z][a-z0-9-]*)\\b[^>]*${hiddenAttrPattern}`, 'i').test(current)) {
         // Iteratively remove hidden subtrees using stack-aware tag matching for any remaining nested same-tag blocks.
+        const voidHtmlTags = new Set([
+          'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+          'link', 'meta', 'param', 'source', 'track', 'wbr',
+        ]);
         const openHiddenRe = new RegExp(`<([a-z][a-z0-9-]*)\\b[^>]*${hiddenAttrPattern}[^>]*>`, 'i');
         for (let guard = 0; guard < 64; guard += 1) {
           const match = openHiddenRe.exec(current);
           if (match === null) break;
           const tag = match[1]!.toLowerCase();
           const startIdx = match.index;
+          if (voidHtmlTags.has(tag) || /\/\s*>$/.test(match[0])) {
+            current = current.slice(0, startIdx) + current.slice(startIdx + match[0].length);
+            continue;
+          }
           const tagTokenRe = new RegExp(`<(\\/?)${tag}\\b[^>]*>`, 'gi');
           tagTokenRe.lastIndex = startIdx + match[0].length;
           let depth = 1;
@@ -621,26 +631,32 @@ export class IndexWebpageToolExecutor {
     const indexing = this.ports.indexing();
     let indexQueued = false;
     if (indexing !== null) {
-      try {
-        indexing.markResourcePending(persisted.resourceId);
+      if (persisted.zeroWriteDedupe && persisted.alreadyIndexedOrQueued) {
         indexQueued = true;
-        void indexing.indexResource(persisted.resourceId, folderId).catch(error => {
-          this.log('warn', `[IndexWebpageToolExecutor] async indexResource(${persisted.resourceId}) failed: ${errorText(error)}`);
-        });
-      } catch (error) {
-        this.log('warn', `[IndexWebpageToolExecutor] enqueue vector index failed: ${errorText(error)}`);
+      } else {
+        try {
+          indexing.markResourcePending(persisted.resourceId);
+          indexQueued = true;
+          void indexing.indexResource(persisted.resourceId, folderId).catch(error => {
+            this.log('warn', `[IndexWebpageToolExecutor] async indexResource(${persisted.resourceId}) failed: ${errorText(error)}`);
+          });
+        } catch (error) {
+          this.log('warn', `[IndexWebpageToolExecutor] enqueue vector index failed: ${errorText(error)}`);
+        }
       }
     }
-    const node = fileToDstuNode(persisted.file);
-    const event = {
-      type: persisted.disposition === 'Created' ? 'created'
-        : persisted.disposition === 'Restored' ? 'restored' : 'updated',
-      path: node.path,
-      node,
-    };
-    for (const eventName of [`dstu:change:${node.path}`, 'dstu:change']) {
-      try { ctx.host.emit(eventName, event); }
-      catch (error) { this.log('warn', `[IndexWebpageToolExecutor] emit ${eventName} failed: ${errorText(error)}`); }
+    if (!persisted.zeroWriteDedupe) {
+      const node = fileToDstuNode(persisted.file);
+      const event = {
+        type: persisted.disposition === 'Created' ? 'created'
+          : persisted.disposition === 'Restored' ? 'restored' : 'updated',
+        path: node.path,
+        node,
+      };
+      for (const eventName of [`dstu:change:${node.path}`, 'dstu:change']) {
+        try { ctx.host.emit(eventName, event); }
+        catch (error) { this.log('warn', `[IndexWebpageToolExecutor] emit ${eventName} failed: ${errorText(error)}`); }
+      }
     }
 
     const disposition = persisted.disposition === 'Created' ? 'created'
@@ -695,58 +711,20 @@ export class IndexWebpageToolExecutor {
     const disposition: 'Created' | 'Existing' | 'Restored' = existing === null
       ? 'Created'
       : existing.status === 'active' ? 'Existing' : 'Restored';
-    const needsBlob = existing === null || existing.blobHash === null;
-    let blobHash = existing?.blobHash ?? null;
-    if (needsBlob) {
-      const blob = repos.blobs.storeBlob(
-        conn, blobsDir, new TextEncoder().encode(markdown),
-        'text/markdown; charset=utf-8', 'md',
-      );
-      blobHash = blob.hash;
-    }
 
-    let file: VfsFile;
-    try {
-      const [created] = repos.files.createFileWithDocDataInFolderOutcome(
-        conn, sha256, formatWebpageFileName(title), Buffer.byteLength(markdown, 'utf8'),
-        'document', 'text/markdown', blobHash, null, folderId, null, markdown, null,
-      );
-      file = created;
-    } catch (error) {
-      if (needsBlob && blobHash !== null) {
-        try {
-          repos.blobs.decrementRef(conn, blobHash);
-          repos.blobs.cleanupBlob(conn, blobsDir, blobHash);
-        } catch (cleanupError) {
-          this.log('warn', `[IndexWebpageToolExecutor] blob cleanup failed: ${errorText(cleanupError)}`);
-        }
-      }
-      throw backendError('WEBPAGE_SAVE_FAILED', messageOf(error), true);
-    }
-
-    const resourceId = file.resourceId ?? null;
-    if (resourceId === null) {
-      throw tryToolError('WEBPAGE_SAVE_FAILED', 'The saved file has no VFS resource ID.',
-        'Retry the save operation; no index was queued.', true);
-    }
-    const metadata: VfsResourceMetadata = {
-      name: title,
-      title,
-      mimeType: 'text/markdown',
-      size: Buffer.byteLength(markdown, 'utf8'),
-      source: url,
-      extra: {
-        sourceUrl: url,
-        archivedBy: 'builtin-webpage_save',
-        contentType,
-        trust_origin: 'web_untrusted',
-      },
-    };
-    if (disposition !== 'Existing') {
-      updateResourceMetadata(conn, resourceId, JSON.stringify(metadata), Date.now());
-    } else {
+    if (
+      disposition === 'Existing'
+      && existing !== null
+      && existing.resourceId != null
+      && existing.blobHash != null
+    ) {
+      const folderItem = typeof repos.folders.getFolderItemByItemId === 'function'
+        ? repos.folders.getFolderItemByItemId(conn, 'file', existing.id)
+        : undefined;
+      const inTargetFolder = folderItem === undefined
+        || (folderItem !== null && (folderItem.folderId ?? null) === folderId);
       const currentRes = typeof repos.resources.getResource === 'function'
-        ? repos.resources.getResource(conn, resourceId)
+        ? repos.resources.getResource(conn, existing.resourceId)
         : null;
       const rawMeta = currentRes !== null
         ? ((currentRes as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
@@ -754,40 +732,169 @@ export class IndexWebpageToolExecutor {
         : null;
       let currentObj: Record<string, unknown> | null = null;
       if (typeof rawMeta === 'string') {
-        try { currentObj = JSON.parse(rawMeta) as Record<string, unknown>; }
-        catch (parseErr) { this.log('debug', `[IndexWebpageToolExecutor] existing metadata parse skipped: ${errorText(parseErr)}`); }
+        try {
+          currentObj = JSON.parse(rawMeta) as Record<string, unknown>;
+        } catch (parseErr) {
+          this.log('debug', `[IndexWebpageToolExecutor] existing metadata parse skipped: ${errorText(parseErr)}`);
+        }
       } else if (rawMeta !== null && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
         currentObj = rawMeta as Record<string, unknown>;
       }
       const existingExtra = currentObj?.extra !== null && typeof currentObj?.extra === 'object' && !Array.isArray(currentObj?.extra)
         ? (currentObj.extra as Record<string, unknown>)
         : null;
-      if (existingExtra?.trust_origin !== 'web_untrusted') {
-        const nextExtra = (metadata.extra ?? {}) as Record<string, unknown>;
-        const merged = {
-          ...(currentObj ?? metadata),
-          extra: { ...(existingExtra ?? {}), ...nextExtra },
+      const existingUnits = typeof repos.embeddingUnits?.getByResource === 'function'
+        ? repos.embeddingUnits.getByResource(conn, existing.resourceId)
+        : null;
+      if (
+        inTargetFolder
+        && existingExtra?.trust_origin === 'web_untrusted'
+        && (existingUnits === null || existingUnits.length > 0)
+      ) {
+        const idxState = typeof repos.indexStates?.getIndexState === 'function'
+          ? repos.indexStates.getIndexState(conn, existing.resourceId)
+          : null;
+        return {
+          file: existing,
+          resourceId: existing.resourceId,
+          unitsCreated: existingUnits?.length ?? 0,
+          disposition: 'Existing',
+          zeroWriteDedupe: true,
+          alreadyIndexedOrQueued: idxState !== null
+            && (idxState.state === 'indexed' || idxState.state === 'indexing' || idxState.state === 'pending'),
         };
-        updateResourceMetadata(conn, resourceId, JSON.stringify(merged), Date.now());
       }
     }
-    const units = unitBuilder.syncResourceUnits({
-      resourceId,
-      resourceType: 'file',
-      data: null,
-      ocrText: null,
-      ocrPagesJson: null,
-      blobHash,
-      pageCount: null,
-      extractedText: markdown,
-      previewJson: null,
-    });
-    return {
-      file,
-      resourceId,
-      unitsCreated: units.length,
-      disposition,
+
+    const needsBlob = existing === null || existing.blobHash === null;
+    const blobExistedBefore = typeof repos.blobs.blobExists === 'function'
+      ? repos.blobs.blobExists(conn, sha256)
+      : !needsBlob;
+    const handle = conn as Partial<DatabaseHandle>;
+    const canUseHandleTx = typeof handle.transaction === 'function' && conn.inTransaction !== true;
+    const canUseSavepoint = !canUseHandleTx && typeof conn.exec === 'function';
+    let writtenBlobHash: string | null = null;
+
+    const executeInTx = (txConn: SqlExecutor): PersistedWebpage => {
+      let blobHash = existing?.blobHash ?? null;
+      if (needsBlob) {
+        const blob = repos.blobs.storeBlob(
+          txConn, blobsDir, new TextEncoder().encode(markdown),
+          'text/markdown; charset=utf-8', 'md',
+        );
+        blobHash = blob.hash;
+        writtenBlobHash = blob.hash;
+      }
+
+      const [file] = repos.files.createFileWithDocDataInFolderOutcome(
+        txConn, sha256, formatWebpageFileName(title), Buffer.byteLength(markdown, 'utf8'),
+        'document', 'text/markdown', blobHash, null, folderId, null, markdown, null,
+      );
+      const resourceId = file.resourceId ?? null;
+      if (resourceId === null) {
+        throw tryToolError('WEBPAGE_SAVE_FAILED', 'The saved file has no VFS resource ID.',
+          'Retry the save operation; no index was queued.', true);
+      }
+
+      const metadata: VfsResourceMetadata = {
+        name: title,
+        title,
+        mimeType: 'text/markdown',
+        size: Buffer.byteLength(markdown, 'utf8'),
+        source: url,
+        extra: {
+          sourceUrl: url,
+          archivedBy: 'builtin-webpage_save',
+          contentType,
+          trust_origin: 'web_untrusted',
+        },
+      };
+      if (disposition !== 'Existing') {
+        updateResourceMetadata(txConn, resourceId, JSON.stringify(metadata), Date.now());
+      } else {
+        const currentRes = typeof repos.resources.getResource === 'function'
+          ? repos.resources.getResource(txConn, resourceId)
+          : null;
+        const rawMeta = currentRes !== null
+          ? ((currentRes as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
+            ?? (currentRes as unknown as { metadata?: unknown }).metadata)
+          : null;
+        let currentObj: Record<string, unknown> | null = null;
+        if (typeof rawMeta === 'string') {
+          try { currentObj = JSON.parse(rawMeta) as Record<string, unknown>; }
+          catch (parseErr) { this.log('debug', `[IndexWebpageToolExecutor] existing metadata parse skipped: ${errorText(parseErr)}`); }
+        } else if (rawMeta !== null && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
+          currentObj = rawMeta as Record<string, unknown>;
+        }
+        const existingExtra = currentObj?.extra !== null && typeof currentObj?.extra === 'object' && !Array.isArray(currentObj?.extra)
+          ? (currentObj.extra as Record<string, unknown>)
+          : null;
+        if (existingExtra?.trust_origin !== 'web_untrusted') {
+          const nextExtra = (metadata.extra ?? {}) as Record<string, unknown>;
+          const merged = {
+            ...(currentObj ?? metadata),
+            extra: { ...(existingExtra ?? {}), ...nextExtra },
+          };
+          updateResourceMetadata(txConn, resourceId, JSON.stringify(merged), Date.now());
+        }
+      }
+      const units = unitBuilder.syncResourceUnits({
+        resourceId,
+        resourceType: 'file',
+        data: null,
+        ocrText: null,
+        ocrPagesJson: null,
+        blobHash,
+        pageCount: null,
+        extractedText: markdown,
+        previewJson: null,
+      });
+      return {
+        file,
+        resourceId,
+        unitsCreated: units.length,
+        disposition,
+      };
     };
+
+    try {
+      if (canUseHandleTx) {
+        return handle.transaction!(tx => executeInTx(tx), { behavior: 'immediate' });
+      }
+      if (canUseSavepoint) {
+        conn.exec('SAVEPOINT webpage_save_tx');
+        try {
+          const res = executeInTx(conn);
+          conn.exec('RELEASE SAVEPOINT webpage_save_tx');
+          return res;
+        } catch (err) {
+          try {
+            conn.exec('ROLLBACK TO SAVEPOINT webpage_save_tx');
+          } catch (rbErr) {
+            this.log('debug', `[IndexWebpageToolExecutor] savepoint rollback failed: ${errorText(rbErr)}`);
+          }
+          try {
+            conn.exec('RELEASE SAVEPOINT webpage_save_tx');
+          } catch (relErr) {
+            this.log('debug', `[IndexWebpageToolExecutor] savepoint release failed: ${errorText(relErr)}`);
+          }
+          throw err;
+        }
+      }
+      return executeInTx(conn);
+    } catch (error) {
+      if ((canUseHandleTx || canUseSavepoint) && !blobExistedBefore && writtenBlobHash !== null && typeof repos.blobs.removeUnregisteredBlobFile === 'function') {
+        try {
+          repos.blobs.removeUnregisteredBlobFile(conn, blobsDir, writtenBlobHash);
+        } catch (cleanupError) {
+          this.log('warn', `[IndexWebpageToolExecutor] orphan blob cleanup failed: ${errorText(cleanupError)}`);
+        }
+      }
+      if (error instanceof Error && error.message.includes('WEBPAGE_SAVE_FAILED')) {
+        throw error;
+      }
+      throw backendError('WEBPAGE_SAVE_FAILED', messageOf(error), true);
+    }
   }
 }
 

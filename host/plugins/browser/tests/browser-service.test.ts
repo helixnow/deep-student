@@ -446,7 +446,7 @@ describe('browser runtime service (service.rs state machine)', () => {
     });
   });
 
-  describe('red-team hardening: host facts post-close, value.tree snapshot, about:blank tabs, headless promotion, serialized downloads', () => {
+  describe('runtime hardening: host facts post-close, value.tree snapshot, about:blank tabs, headless promotion, serialized downloads', () => {
     it('preserves getHostFactsForChatSession across closeSession and returns null for unknown chat sessions', async () => {
       const { service, surface } = harness();
       const opened = await service.openSession({

@@ -108,7 +108,7 @@ export interface BrowserImportDownloadResult {
   error?: string | null;
 }
 
-/** W6 `learning-bridge.ts` delegate interface for direct VFS page save and download import. */
+/** `learning-bridge.ts` delegate interface for direct VFS page save and download import. */
 export interface BrowserLearningBridge {
   savePageToVfs(request: BrowserSavePageRequest): Promise<BrowserSavePageResult>;
   importDownloadToVfs(request: BrowserImportDownloadRequest): Promise<BrowserImportDownloadResult>;
@@ -155,7 +155,7 @@ export interface BrowserServiceOptions {
   artifactRoot?: ((chatSessionId: string) => Promise<string>) | null;
   /** Optional native download cancellation callback invoked when `onDownloadRequested` rejects a download. */
   cancelDownload?: ((info: { url: string; filename: string; savePath: string | null }) => Promise<void> | void) | null;
-  /** Optional W6 learning bridge delegate for `browser_save_page` / `browser_import_download`. */
+  /** Optional learning bridge delegate for `browser_save_page` / `browser_import_download`. */
   learningBridge?: BrowserLearningBridge | null;
   now?: () => Date;
 }
@@ -449,12 +449,12 @@ export class BrowserRuntimeService {
     }
   }
 
-  /** Register or replace the W6 `learning-bridge.ts` delegate at runtime. */
+  /** Register or replace the `learning-bridge.ts` delegate at runtime. */
   setLearningBridge(bridge: BrowserLearningBridge | null): void {
     this.learningBridge = bridge;
   }
 
-  /** Expose the verified download runtime for W6 `learning-bridge.ts` wiring. */
+  /** Expose the verified download runtime for `learning-bridge.ts` wiring. */
   downloadRuntime(): DownloadRuntime {
     return this.downloads;
   }
@@ -671,7 +671,7 @@ export class BrowserRuntimeService {
     };
   }
 
-  /** Control or inspect the primary HTML5 `<video>` element on the active page (`R3-2`). */
+  /** Control or inspect the primary HTML5 `<video>` element on the active page. */
   async videoControl(
     sessionId: string | null,
     options: {
@@ -798,7 +798,7 @@ export class BrowserRuntimeService {
     }
   }
 
-  /** Capture a clean video frame with overlay/danmaku hidden + canonical timestamp jump URL (`R3-2`). */
+  /** Capture a clean video frame with overlay/danmaku hidden + canonical timestamp jump URL. */
   async captureVideoMoment(
     sessionId: string | null,
     options?: {

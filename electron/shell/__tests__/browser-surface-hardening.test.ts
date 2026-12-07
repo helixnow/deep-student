@@ -260,7 +260,7 @@ import {
 } from '../browser-protocol.ts';
 import { BrowserContentSurface } from '../browser-surface.ts';
 
-describe('W1::browser-protocol pure helpers', () => {
+describe('browser-protocol pure helpers', () => {
   it('builds unified native Chrome UA across platforms without Safari 26.0 spoofing', () => {
     const macUa = buildNativeChromeUserAgent('darwin', '138.0.7204.50');
     const winUa = buildNativeChromeUserAgent('win32', '138.0.7204.50');
@@ -334,7 +334,7 @@ describe('W1::browser-protocol pure helpers', () => {
   });
 });
 
-describe('W1::OcclusionSyncCoordinator race-free synchronization', () => {
+describe('OcclusionSyncCoordinator race-free synchronization', () => {
   it('applies visual occlusion before committing input occlusions and drops stale revisions', async () => {
     const coordinator = new OcclusionSyncCoordinator();
     const events: string[] = [];
@@ -394,7 +394,7 @@ describe('W1::OcclusionSyncCoordinator race-free synchronization', () => {
   });
 });
 
-describe('W1::BrowserContentSurface Electron integration', () => {
+describe('BrowserContentSurface Electron integration', () => {
   beforeEach(() => {
     electronMocks.menuTemplates.length = 0;
     electronMocks.menuPopupSpy.mockClear();
@@ -612,7 +612,7 @@ describe('W1::BrowserContentSurface Electron integration', () => {
     expect(view.visible).toBe(true);
   });
 
-  it('forwards W2 CDP ops and W3 local access ops end-to-end through handleBrowserShellRequest', async () => {
+  it('forwards CDP interaction ops and local access grant ops end-to-end through handleBrowserShellRequest', async () => {
     const { surface } = createSurface('darwin');
     await surface.createContentWindow({
       url: 'https://example.edu/cross-lane',
@@ -625,7 +625,7 @@ describe('W1::BrowserContentSurface Electron integration', () => {
       ephemeral: true,
     });
 
-    // W3: grantLocalAccess / listLocalAccessGrants / revokeLocalAccess
+    // Local access grants: grantLocalAccess / listLocalAccessGrants / revokeLocalAccess
     const grant = (await handleBrowserShellRequest(surface, 'browser.grantLocalAccess', {
       origin: 'http://localhost:5173',
       scope: 'loopback',
@@ -660,7 +660,7 @@ describe('W1::BrowserContentSurface Electron integration', () => {
       handleBrowserShellRequest(surface, 'browser.grantLocalAccess', { origin: 'http://localhost:5173', scope: 'wildcard' }),
     ).rejects.toThrow('browser shell op argument scope must be loopback, local, session, or once');
 
-    // W2: handleDialog / hideHighlight / hasNewModalDialog / captureRegion / getNodeForLocation / extractContent(mode)
+    // CDP interaction ops: handleDialog / hideHighlight / hasNewModalDialog / captureRegion / getNodeForLocation / extractContent(mode)
     const view = electronMocks.createdViews[0] as unknown as InstanceType<typeof electronMocks.MockWebContentsView>;
     const sendCmd = view.webContents.debugger.sendCommand;
     sendCmd.mockImplementation(async (method: string) => {
@@ -721,7 +721,7 @@ describe('W1::BrowserContentSurface Electron integration', () => {
     ).rejects.toThrow('STALE_REF');
   });
 
-  it('Wave 3: encodes W3C Text Fragments, emits lossless formula context-menu payload, releases focus on win32/linux, and routes video ops', async () => {
+  it('encodes W3C Text Fragments, emits lossless formula context-menu payload, releases focus on win32/linux, and routes video ops', async () => {
     const {
       buildSelectionContextScript,
       buildW3cTextFragmentUrl,

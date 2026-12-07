@@ -290,7 +290,7 @@ describe('ProcessTreeSupervisor & buildInjectedSubprocessEnv', () => {
     expect(() => process.kill(grandchildPid, 0)).toThrow();
   });
 
-  it('PR-13-1: attaches Win32 KILL_ON_JOB_CLOSE Job Object for Windows child PIDs, terminates grandchildren cleanly, and falls back to taskkill when unavailable', async () => {
+  it('attaches Win32 KILL_ON_JOB_CLOSE Job Object for Windows child PIDs, terminates grandchildren cleanly, and falls back to taskkill when unavailable', async () => {
     if (process.platform !== 'win32' || process.arch !== 'x64') {
       expect(attachProcessToKillOnCloseJob(12_345)).toBeNull();
     }
@@ -1250,6 +1250,164 @@ describe('OpenCodeAdapter', () => {
       externalSessionId: 'ses_clean_attempt2',
     });
     await cliAdapter.dispose();
+  });
+
+  it('registers MCP via POST /mcp, passes PermissionRuleset on POST /session, awaits /event SSE before prompt_async, and omits bare non-provider model in Server mode', async () => {
+    const timeline: string[] = [];
+    const requests: Array<{ path: string; method: string; body?: Record<string, unknown> }> = [];
+    const encoder = new TextEncoder();
+
+    const customFetch: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string'
+        ? (JSON.parse(init.body) as Record<string, unknown>)
+        : undefined;
+      requests.push({ path: url.pathname, method, body });
+
+      if (url.pathname === '/mcp' && method === 'POST') {
+        timeline.push('mcp_registered');
+        return new Response(JSON.stringify({ status: 'connected' }), { status: 200 });
+      }
+      if (url.pathname === '/session' && method === 'POST') {
+        timeline.push('session_created');
+        return new Response(JSON.stringify({ id: 'oc_srv_strict_1' }), { status: 200 });
+      }
+      if (url.pathname === '/event') {
+        // Delay /event header resolution intentionally to prove prompt_async waits for SSE handshake
+        await new Promise((r) => setTimeout(r, 25));
+        timeline.push('sse_connected');
+        const sseBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            queueMicrotask(() => {
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    type: 'message.part.updated',
+                    properties: {
+                      sessionID: 'oc_srv_strict_1',
+                      part: {
+                        id: 'task_sub_1',
+                        sessionID: 'oc_srv_strict_1',
+                        type: 'tool',
+                        tool: 'task',
+                        state: { status: 'running', input: { description: 'Audit schema' } },
+                      },
+                    },
+                  })}\n\n`,
+                ),
+              );
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    type: 'message.part.updated',
+                    properties: {
+                      sessionID: 'oc_srv_strict_1',
+                      part: {
+                        id: 'task_sub_1',
+                        sessionID: 'oc_srv_strict_1',
+                        type: 'tool',
+                        tool: 'task',
+                        state: { status: 'completed', output: 'Schema clean' },
+                      },
+                    },
+                  })}\n\n`,
+                ),
+              );
+              // Duplicate completed update for same part ID must not emit second tool_call_end
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    type: 'message.part.updated',
+                    properties: {
+                      sessionID: 'oc_srv_strict_1',
+                      part: {
+                        id: 'task_sub_1',
+                        sessionID: 'oc_srv_strict_1',
+                        type: 'tool',
+                        tool: 'task',
+                        state: { status: 'completed', output: 'Schema clean' },
+                      },
+                    },
+                  })}\n\n`,
+                ),
+              );
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    type: 'session.idle',
+                    properties: { sessionID: 'oc_srv_strict_1' },
+                  })}\n\n`,
+                ),
+              );
+              controller.close();
+            });
+          },
+        });
+        return new Response(sseBody, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (url.pathname.endsWith('/prompt_async') && method === 'POST') {
+        timeline.push('prompt_dispatched');
+        return new Response('{}', { status: 204 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const serverAdapter = new OpenCodeAdapter({
+      serverUrl: 'http://127.0.0.1:4096',
+      fetchImpl: customFetch,
+    });
+
+    const events = await collectEvents(
+      serverAdapter.startOrResumeTurn({
+        threadId: 'th-oc-srv-protocol',
+        cwd: '/workspace/app',
+        prompt: 'Audit read-only schema',
+        model: 'claude-sonnet-4-5', // bare model without providerID/ prefix -> omitted
+        readOnly: true,
+        mcp: {
+          httpUrl: 'http://127.0.0.1:45100/mcp',
+          bearerToken: 'srv-mcp-tok',
+          shimBinDir: '/tmp/oc-shim',
+        },
+      }),
+    );
+
+    expect(timeline).toEqual([
+      'mcp_registered',
+      'session_created',
+      'sse_connected',
+      'prompt_dispatched',
+    ]);
+
+    const mcpReq = requests.find((r) => r.path === '/mcp');
+    expect(mcpReq?.body).toEqual({
+      name: 'dstu_mesh',
+      config: {
+        type: 'remote',
+        url: 'http://127.0.0.1:45100/mcp',
+        enabled: true,
+        headers: { Authorization: 'Bearer srv-mcp-tok' },
+      },
+    });
+
+    const sessionReq = requests.find((r) => r.path === '/session');
+    expect(sessionReq?.body).not.toHaveProperty('mcp');
+    expect(sessionReq?.body?.permission).toEqual([
+      { permission: 'edit', pattern: '*', action: 'deny' },
+      { permission: 'bash', pattern: '*', action: 'deny' },
+      { permission: 'todowrite', pattern: '*', action: 'deny' },
+    ]);
+
+    const promptReq = requests.find((r) => r.path.endsWith('/prompt_async'));
+    expect(promptReq?.body).not.toHaveProperty('model');
+    expect(promptReq?.body?.agent).toBe('plan');
+
+    const toolEnds = events.filter((e) => e.type === 'tool_call_end');
+    expect(toolEnds).toHaveLength(1);
+    expect(events.some((e) => e.type === 'quiescent_completed')).toBe(true);
+
+    await serverAdapter.dispose();
   });
 });
 

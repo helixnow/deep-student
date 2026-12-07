@@ -5,7 +5,7 @@
 //   Dublin Core, Schema.org JSON-LD, COinS, and DOI -> clean BibTeX.
 
 import { sha256HexSync } from '../../../platform/crypto/sync.ts';
-import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import type {
   PdfProcessingService, UnitBuilderService, VfsIndexingApi,
 } from '../../vfs-index/api.ts';
@@ -401,7 +401,7 @@ function deriveCanonicalRepositoryPdf(rawPageUrl: string | null | undefined): {
 }
 
 /**
- * Zero-maintenance two-tier academic PDF URL resolver (R3-1 O1):
+ * Zero-maintenance two-tier academic PDF URL resolver:
  * - Tier 1: Open meta/link/JSON-LD declarations (`citation_pdf_url`, `eprints.document_url`,
  *   `bepress_citation_pdf_url`, `<link rel="alternate" type="application/pdf">`, JSON-LD `encoding`).
  * - Tier 2: Deterministic canonical repository URL rules (arXiv, ACL Anthology, OpenReview,
@@ -1117,7 +1117,6 @@ export function sanitizeVisibleMarkdown(input: {
 function formatLearningWebpageMarkdown(
   title: string,
   url: string,
-  savedAt: string,
   content: string,
 ): string {
   const safeHeading = [...title]
@@ -1128,7 +1127,6 @@ function formatLearningWebpageMarkdown(
     '---',
     `title: ${yamlScalar(title)}`,
     `source: ${yamlScalar(url)}`,
-    `saved_at: ${yamlScalar(savedAt)}`,
     `trust_origin: ${yamlScalar(TRUST_ORIGIN_WEB_UNTRUSTED)}`,
     '---',
     '',
@@ -1139,6 +1137,119 @@ function formatLearningWebpageMarkdown(
     content.trim(),
     '',
   ].join('\n');
+}
+
+function extractExistingResourceMetadata(
+  repos: VfsReposService,
+  conn: SqlExecutor,
+  resourceId: string,
+  log?: BrowserLearningVfsDeps['log'],
+  tag = 'learning_bridge',
+): { currentObj: Record<string, unknown> | null; existingExtra: Record<string, unknown> | null } {
+  const currentRes = typeof repos.resources.getResource === 'function'
+    ? repos.resources.getResource(conn, resourceId)
+    : null;
+  const rawMeta = currentRes !== null
+    ? ((currentRes as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
+      ?? (currentRes as unknown as { metadata?: unknown }).metadata)
+    : null;
+  let currentObj: Record<string, unknown> | null = null;
+  if (typeof rawMeta === 'string') {
+    try {
+      currentObj = JSON.parse(rawMeta) as Record<string, unknown>;
+    } catch (parseErr) {
+      log?.('debug', `[${tag}] existing metadata parse skipped: ${errorMessage(parseErr)}`);
+    }
+  } else if (rawMeta !== null && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
+    currentObj = rawMeta as Record<string, unknown>;
+  }
+  const existingExtra = currentObj?.extra !== null && typeof currentObj?.extra === 'object' && !Array.isArray(currentObj?.extra)
+    ? (currentObj.extra as Record<string, unknown>)
+    : null;
+  return { currentObj, existingExtra };
+}
+
+function tryResolveZeroWriteDedupe(
+  conn: SqlExecutor,
+  repos: VfsReposService,
+  existing: VfsFile | null,
+  folderId: string | null,
+  requireNonEmptyUnits: boolean,
+  log?: BrowserLearningVfsDeps['log'],
+  tag = 'learning_bridge',
+): { resourceId: string; unitsCount: number; alreadyIndexedOrQueued: boolean } | null {
+  if (
+    existing === null
+    || existing.status !== 'active'
+    || existing.resourceId == null
+    || existing.blobHash == null
+  ) {
+    return null;
+  }
+  if (typeof repos.folders.getFolderItemByItemId === 'function') {
+    const folderItem = repos.folders.getFolderItemByItemId(conn, 'file', existing.id);
+    if (folderItem === null || (folderItem.folderId ?? null) !== folderId) {
+      return null;
+    }
+  }
+  const { existingExtra } = extractExistingResourceMetadata(repos, conn, existing.resourceId, log, tag);
+  if (existingExtra?.trust_origin !== TRUST_ORIGIN_WEB_UNTRUSTED) {
+    return null;
+  }
+  let unitsCount = 0;
+  if (typeof repos.embeddingUnits?.getByResource === 'function') {
+    const existingUnits = repos.embeddingUnits.getByResource(conn, existing.resourceId);
+    unitsCount = existingUnits.length;
+    if (requireNonEmptyUnits && unitsCount === 0) {
+      return null;
+    }
+  }
+  let alreadyIndexedOrQueued = false;
+  if (typeof repos.indexStates?.getIndexState === 'function') {
+    const idxState = repos.indexStates.getIndexState(conn, existing.resourceId);
+    alreadyIndexedOrQueued = idxState !== null
+      && (idxState.state === 'indexed' || idxState.state === 'indexing' || idxState.state === 'pending');
+  }
+  return {
+    resourceId: existing.resourceId,
+    unitsCount,
+    alreadyIndexedOrQueued,
+  };
+}
+
+function runAtomicVfsWrite<T>(
+  conn: SqlExecutor,
+  savepointName: string,
+  work: (txConn: SqlExecutor) => T,
+  log?: BrowserLearningVfsDeps['log'],
+  tag = 'learning_bridge',
+): { result: T; usedSqlTransaction: boolean } {
+  const handle = conn as Partial<DatabaseHandle>;
+  if (typeof handle.transaction === 'function' && conn.inTransaction !== true) {
+    const result = handle.transaction(tx => work(tx), { behavior: 'immediate' });
+    return { result, usedSqlTransaction: true };
+  }
+  if (typeof conn.exec === 'function') {
+    conn.exec(`SAVEPOINT ${savepointName}`);
+    try {
+      const result = work(conn);
+      conn.exec(`RELEASE SAVEPOINT ${savepointName}`);
+      return { result, usedSqlTransaction: true };
+    } catch (error) {
+      try {
+        conn.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+      } catch (rbErr) {
+        log?.('debug', `[${tag}] savepoint rollback failed: ${errorMessage(rbErr)}`);
+      }
+      try {
+        conn.exec(`RELEASE SAVEPOINT ${savepointName}`);
+      } catch (relErr) {
+        log?.('debug', `[${tag}] savepoint release failed: ${errorMessage(relErr)}`);
+      }
+      throw error;
+    }
+  }
+  return { result: work(conn), usedSqlTransaction: false };
 }
 
 function enqueueVectorIndex(
@@ -1275,7 +1386,7 @@ export async function saveActivePageToVfs(
     return { ok: false, code: 'FOLDER_NOT_FOUND', error: `Folder '${folderId}' was not found.` };
   }
 
-  const markdown = formatLearningWebpageMarkdown(title, url, savedAt, visibleContent);
+  const markdown = formatLearningWebpageMarkdown(title, url, visibleContent);
   const markdownBytes = new TextEncoder().encode(markdown);
   const byteLength = markdownBytes.byteLength;
   if (byteLength > MAX_SAVE_PAGE_BYTES) {
@@ -1288,68 +1399,40 @@ export async function saveActivePageToVfs(
 
   const sha256 = sha256Hex(markdownBytes);
   const existing = repos.files.getBySha256(conn, sha256);
+  const fastDedupe = tryResolveZeroWriteDedupe(
+    conn,
+    repos,
+    existing,
+    folderId,
+    true,
+    deps.log,
+    'browser_save_page',
+  );
+  if (fastDedupe !== null && existing !== null) {
+    const indexed = fastDedupe.alreadyIndexedOrQueued
+      ? deps.indexing() !== null
+      : enqueueVectorIndex(deps, fastDedupe.resourceId, folderId, 'browser_save_page');
+    const path = fileToDstuNode(existing).path;
+    return {
+      ok: true,
+      resourceId: fastDedupe.resourceId,
+      fileId: existing.id,
+      path,
+      indexed,
+      disposition: 'deduplicated',
+      unitsCreated: fastDedupe.unitsCount,
+      trustOrigin: TRUST_ORIGIN_WEB_UNTRUSTED,
+      academicMetadata,
+    };
+  }
+
   const disposition: 'created' | 'restored' | 'deduplicated' = existing === null
     ? 'created'
     : existing.status === 'active' ? 'deduplicated' : 'restored';
   const needsBlob = existing === null || existing.blobHash === null;
-  let blobHash = existing?.blobHash ?? null;
-  if (needsBlob) {
-    try {
-      const blob = repos.blobs.storeBlob(
-        conn, blobsDir, markdownBytes, 'text/markdown; charset=utf-8', 'md',
-      );
-      blobHash = blob.hash;
-    } catch (error) {
-      return { ok: false, code: 'VFS_WRITE_FAILED', error: errorMessage(error) };
-    }
-  }
-
-  let file: VfsFile;
-  try {
-    const [created] = repos.files.createFileWithDocDataInFolderOutcome(
-      conn, sha256, formatWebpageFileName(title), byteLength,
-      'document', 'text/markdown', blobHash, null, folderId, null, markdown, null,
-    );
-    file = created;
-  } catch (error) {
-    if (needsBlob && blobHash !== null) {
-      try {
-        repos.blobs.decrementRef(conn, blobHash);
-        repos.blobs.cleanupBlob(conn, blobsDir, blobHash);
-      } catch (cleanupError) {
-        deps.log?.('warn', `[browser_save_page] blob cleanup failed: ${errorMessage(cleanupError)}`);
-      }
-    }
-    return { ok: false, code: 'VFS_WRITE_FAILED', error: errorMessage(error) };
-  }
-
-  const rollbackPersistedFile = (): void => {
-    try {
-      if (disposition === 'created') {
-        if (typeof repos.files.purgeFile === 'function') {
-          repos.files.purgeFile(conn, blobsDir, file.id);
-          return;
-        }
-        if (typeof repos.files.deleteFile === 'function') {
-          repos.files.deleteFile(conn, file.id);
-        }
-        if (needsBlob && blobHash !== null) {
-          repos.blobs.decrementRef(conn, blobHash);
-          repos.blobs.cleanupBlob(conn, blobsDir, blobHash);
-        }
-      } else if (disposition === 'restored' && typeof repos.files.deleteFile === 'function') {
-        repos.files.deleteFile(conn, file.id);
-      }
-    } catch (rollbackError) {
-      deps.log?.('warn', `[browser_save_page] rollback failed for ${file.id}: ${errorMessage(rollbackError)}`);
-    }
-  };
-
-  const resourceId = file.resourceId ?? null;
-  if (resourceId === null) {
-    rollbackPersistedFile();
-    return { ok: false, code: 'VFS_WRITE_FAILED', error: 'Saved file has no VFS resource ID.' };
-  }
+  const blobExistedBefore = typeof repos.blobs.blobExists === 'function'
+    ? repos.blobs.blobExists(conn, sha256)
+    : !needsBlob;
 
   const metadata: VfsResourceMetadata = {
     name: title,
@@ -1370,67 +1453,115 @@ export async function saveActivePageToVfs(
     },
   };
 
-  let unitsCreated = 0;
+  let writtenBlobHash: string | null = null;
+  let pendingCreatedFile: VfsFile | null = null;
+  const hasSqlTxCapability = (typeof (conn as Partial<DatabaseHandle>).transaction === 'function' && conn.inTransaction !== true)
+    || typeof conn.exec === 'function';
+
+  let committed: { file: VfsFile; resourceId: string; unitsCreated: number };
   try {
-    if (disposition !== 'deduplicated') {
-      repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(metadata), Date.now());
-    } else {
-      const currentRes = typeof repos.resources.getResource === 'function'
-        ? repos.resources.getResource(conn, resourceId)
-        : null;
-      const rawMeta = currentRes !== null
-        ? ((currentRes as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
-          ?? (currentRes as unknown as { metadata?: unknown }).metadata)
-        : null;
-      let currentObj: Record<string, unknown> | null = null;
-      if (typeof rawMeta === 'string') {
-        try { currentObj = JSON.parse(rawMeta) as Record<string, unknown>; }
-        catch (parseErr) { deps.log?.('debug', `[browser_save_page] existing metadata parse skipped: ${errorMessage(parseErr)}`); }
-      } else if (rawMeta !== null && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
-        currentObj = rawMeta as Record<string, unknown>;
+    const { result } = runAtomicVfsWrite(conn, 'browser_save_page_tx', txConn => {
+      let blobHash = existing?.blobHash ?? null;
+      if (needsBlob) {
+        const blob = repos.blobs.storeBlob(
+          txConn, blobsDir, markdownBytes, 'text/markdown; charset=utf-8', 'md',
+        );
+        blobHash = blob.hash;
+        writtenBlobHash = blob.hash;
       }
-      const existingExtra = currentObj?.extra !== null && typeof currentObj?.extra === 'object' && !Array.isArray(currentObj?.extra)
-        ? (currentObj.extra as Record<string, unknown>)
-        : null;
-      if (existingExtra?.trust_origin !== TRUST_ORIGIN_WEB_UNTRUSTED) {
-        const nextExtra = (metadata.extra ?? {}) as Record<string, unknown>;
-        const merged = {
-          ...(currentObj ?? metadata),
-          extra: { ...(existingExtra ?? {}), ...nextExtra },
-        };
-        repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(merged), Date.now());
+
+      const [created] = repos.files.createFileWithDocDataInFolderOutcome(
+        txConn, sha256, formatWebpageFileName(title), byteLength,
+        'document', 'text/markdown', blobHash, null, folderId, null, markdown, null,
+      );
+      pendingCreatedFile = created;
+
+      const resourceId = created.resourceId ?? null;
+      if (resourceId === null) {
+        throw new Error('Saved file has no VFS resource ID.');
+      }
+
+      if (disposition !== 'deduplicated') {
+        repos.resources.updateResourceMetadataWithConn(txConn, resourceId, JSON.stringify(metadata), Date.now());
+      } else {
+        const { currentObj, existingExtra } = extractExistingResourceMetadata(
+          repos, txConn, resourceId, deps.log, 'browser_save_page',
+        );
+        if (existingExtra?.trust_origin !== TRUST_ORIGIN_WEB_UNTRUSTED) {
+          const nextExtra = (metadata.extra ?? {}) as Record<string, unknown>;
+          const merged = {
+            ...(currentObj ?? metadata),
+            extra: { ...(existingExtra ?? {}), ...nextExtra },
+          };
+          repos.resources.updateResourceMetadataWithConn(txConn, resourceId, JSON.stringify(merged), Date.now());
+        }
+      }
+
+      const units = unitBuilder.syncResourceUnits({
+        resourceId,
+        resourceType: 'file',
+        data: null,
+        ocrText: null,
+        ocrPagesJson: null,
+        blobHash,
+        pageCount: null,
+        extractedText: markdown,
+        previewJson: null,
+      });
+      return { file: created, resourceId, unitsCreated: units.length };
+    }, deps.log, 'browser_save_page');
+    committed = result;
+  } catch (error) {
+    deps.log?.('warn', `[browser_save_page] atomic VFS write failed, rolling back: ${errorMessage(error)}`);
+    if (hasSqlTxCapability) {
+      if (!blobExistedBefore && writtenBlobHash !== null && typeof repos.blobs.removeUnregisteredBlobFile === 'function') {
+        try {
+          repos.blobs.removeUnregisteredBlobFile(conn, blobsDir, writtenBlobHash);
+        } catch (cleanupErr) {
+          deps.log?.('warn', `[browser_save_page] orphan blob cleanup failed: ${errorMessage(cleanupErr)}`);
+        }
+      }
+    } else if (pendingCreatedFile !== null) {
+      const fileToRollback: VfsFile = pendingCreatedFile;
+      try {
+        if (disposition === 'created') {
+          if (typeof repos.files.purgeFile === 'function') {
+            repos.files.purgeFile(conn, blobsDir, fileToRollback.id);
+          } else {
+            repos.files.deleteFile?.(conn, fileToRollback.id);
+            if (needsBlob && writtenBlobHash !== null) {
+              repos.blobs.decrementRef(conn, writtenBlobHash);
+              repos.blobs.cleanupBlob(conn, blobsDir, writtenBlobHash);
+            }
+          }
+        } else if (disposition === 'restored' && typeof repos.files.deleteFile === 'function') {
+          repos.files.deleteFile(conn, fileToRollback.id);
+        }
+      } catch (rollbackError) {
+        deps.log?.('warn', `[browser_save_page] compensating rollback failed for ${fileToRollback.id}: ${errorMessage(rollbackError)}`);
+      }
+    } else if (!hasSqlTxCapability && needsBlob && writtenBlobHash !== null) {
+      try {
+        repos.blobs.decrementRef(conn, writtenBlobHash);
+        repos.blobs.cleanupBlob(conn, blobsDir, writtenBlobHash);
+      } catch (cleanupError) {
+        deps.log?.('warn', `[browser_save_page] blob cleanup failed: ${errorMessage(cleanupError)}`);
       }
     }
-
-    const units = unitBuilder.syncResourceUnits({
-      resourceId,
-      resourceType: 'file',
-      data: null,
-      ocrText: null,
-      ocrPagesJson: null,
-      blobHash,
-      pageCount: null,
-      extractedText: markdown,
-      previewJson: null,
-    });
-    unitsCreated = units.length;
-  } catch (error) {
-    deps.log?.('warn', `[browser_save_page] syncResourceUnits(${resourceId}) failed, rolling back: ${errorMessage(error)}`);
-    rollbackPersistedFile();
     return { ok: false, code: 'VFS_WRITE_FAILED', error: errorMessage(error) };
   }
 
-  const indexed = enqueueVectorIndex(deps, resourceId, folderId, 'browser_save_page');
-  const path = emitDstuChange(deps, file, disposition, 'browser_save_page');
+  const indexed = enqueueVectorIndex(deps, committed.resourceId, folderId, 'browser_save_page');
+  const path = emitDstuChange(deps, committed.file, disposition, 'browser_save_page');
 
   return {
     ok: true,
-    resourceId,
-    fileId: file.id,
+    resourceId: committed.resourceId,
+    fileId: committed.file.id,
     path,
     indexed,
     disposition,
-    unitsCreated,
+    unitsCreated: committed.unitsCreated,
     trustOrigin: TRUST_ORIGIN_WEB_UNTRUSTED,
     academicMetadata,
   };
@@ -1466,18 +1597,6 @@ export async function importDownloadToVfs(
     return { ok: false, code: verified.code, error: verified.error };
   }
 
-  const existing = repos.files.getBySha256(conn, verified.sha256);
-  const importDisposition: 'created' | 'restored' | 'deduplicated' = existing === null
-    ? 'created'
-    : existing.status === 'active' ? 'deduplicated' : 'restored';
-  const needsBlob = existing === null || existing.blobHash === null;
-  let blobHash = existing?.blobHash ?? null;
-  if (needsBlob) {
-    const extNoDot = verified.extension.slice(1);
-    const blob = repos.blobs.storeBlob(conn, blobsDir, verified.bytes, verified.mimeType, extNoDot);
-    blobHash = blob.hash;
-  }
-
   const isUtf8TextDoc = verified.extension === '.md'
     || verified.extension === '.csv'
     || verified.extension === '.ipynb';
@@ -1485,39 +1604,45 @@ export async function importDownloadToVfs(
     ? new TextDecoder('utf-8').decode(verified.bytes)
     : null;
 
-  let file: VfsFile;
-  try {
-    const [created] = repos.files.createFileWithDocDataInFolderOutcome(
-      conn,
-      verified.sha256,
-      verified.filename,
-      verified.sizeBytes,
-      verified.fileType,
-      verified.mimeType,
-      blobHash,
-      null,
-      folderId,
-      null,
-      extractedText,
-      null,
-    );
-    file = created;
-  } catch (error) {
-    if (needsBlob && blobHash !== null) {
-      try {
-        repos.blobs.decrementRef(conn, blobHash);
-        repos.blobs.cleanupBlob(conn, blobsDir, blobHash);
-      } catch (cleanupError) {
-        deps.log?.('warn', `[browser_import_download] blob cleanup failed: ${errorMessage(cleanupError)}`);
-      }
-    }
-    return { ok: false, code: 'VFS_WRITE_FAILED', error: errorMessage(error) };
+  const existing = repos.files.getBySha256(conn, verified.sha256);
+  const fastDedupe = tryResolveZeroWriteDedupe(
+    conn,
+    repos,
+    existing,
+    folderId,
+    extractedText !== null && extractedText.trim() !== '',
+    deps.log,
+    'browser_import_download',
+  );
+  if (fastDedupe !== null && existing !== null) {
+    const indexed = fastDedupe.alreadyIndexedOrQueued
+      ? deps.indexing() !== null
+      : enqueueVectorIndex(deps, fastDedupe.resourceId, folderId, 'browser_import_download');
+    const path = fileToDstuNode(existing).path;
+    return {
+      ok: true,
+      resourceId: fastDedupe.resourceId,
+      fileId: existing.id,
+      path,
+      filename: verified.filename,
+      extension: verified.extension,
+      mimeType: verified.mimeType,
+      sha256: verified.sha256,
+      sizeBytes: verified.sizeBytes,
+      indexed,
+      pipelineTriggered: false,
+      disposition: 'deduplicated',
+      trustOrigin: TRUST_ORIGIN_WEB_UNTRUSTED,
+    };
   }
 
-  const resourceId = file.resourceId ?? null;
-  if (resourceId === null) {
-    return { ok: false, code: 'VFS_WRITE_FAILED', error: 'Imported file has no VFS resource ID.' };
-  }
+  const importDisposition: 'created' | 'restored' | 'deduplicated' = existing === null
+    ? 'created'
+    : existing.status === 'active' ? 'deduplicated' : 'restored';
+  const needsBlob = existing === null || existing.blobHash === null;
+  const blobExistedBefore = typeof repos.blobs.blobExists === 'function'
+    ? repos.blobs.blobExists(conn, verified.sha256)
+    : !needsBlob;
 
   const savedAt = (deps.now?.() ?? new Date()).toISOString();
   const title = (input.title ?? '').trim() || verified.filename;
@@ -1536,52 +1661,117 @@ export async function importDownloadToVfs(
       trust_origin: TRUST_ORIGIN_WEB_UNTRUSTED,
     },
   };
-  if (importDisposition !== 'deduplicated') {
-    repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(metadata), Date.now());
-  } else {
-    const currentRes = typeof repos.resources.getResource === 'function'
-      ? repos.resources.getResource(conn, resourceId)
-      : null;
-    const rawMeta = currentRes !== null
-      ? ((currentRes as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
-        ?? (currentRes as unknown as { metadata?: unknown }).metadata)
-      : null;
-    let currentObj: Record<string, unknown> | null = null;
-    if (typeof rawMeta === 'string') {
-      try { currentObj = JSON.parse(rawMeta) as Record<string, unknown>; }
-      catch (parseErr) { deps.log?.('debug', `[browser_import_download] existing metadata parse skipped: ${errorMessage(parseErr)}`); }
-    } else if (rawMeta !== null && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
-      currentObj = rawMeta as Record<string, unknown>;
-    }
-    const existingExtra = currentObj?.extra !== null && typeof currentObj?.extra === 'object' && !Array.isArray(currentObj?.extra)
-      ? (currentObj.extra as Record<string, unknown>)
-      : null;
-    if (existingExtra?.trust_origin !== TRUST_ORIGIN_WEB_UNTRUSTED) {
-      const nextExtra = (metadata.extra ?? {}) as Record<string, unknown>;
-      const merged = {
-        ...(currentObj ?? metadata),
-        extra: { ...(existingExtra ?? {}), ...nextExtra },
-      };
-      repos.resources.updateResourceMetadataWithConn(conn, resourceId, JSON.stringify(merged), Date.now());
-    }
-  }
 
+  let writtenBlobHash: string | null = null;
+  let pendingCreatedFile: VfsFile | null = null;
+  const hasSqlTxCapability = (typeof (conn as Partial<DatabaseHandle>).transaction === 'function' && conn.inTransaction !== true)
+    || typeof conn.exec === 'function';
+
+  let committed: { file: VfsFile; resourceId: string };
   try {
-    unitBuilder.syncResourceUnits({
-      resourceId,
-      resourceType: 'file',
-      data: null,
-      ocrText: null,
-      ocrPagesJson: null,
-      blobHash,
-      pageCount: null,
-      extractedText,
-      previewJson: null,
-    });
-  } catch (unitErr) {
-    deps.log?.('warn', `[browser_import_download] syncResourceUnits(${resourceId}) failed: ${errorMessage(unitErr)}`);
+    const { result } = runAtomicVfsWrite(conn, 'browser_import_download_tx', txConn => {
+      let blobHash = existing?.blobHash ?? null;
+      if (needsBlob) {
+        const extNoDot = verified.extension.slice(1);
+        const blob = repos.blobs.storeBlob(txConn, blobsDir, verified.bytes, verified.mimeType, extNoDot);
+        blobHash = blob.hash;
+        writtenBlobHash = blob.hash;
+      }
+
+      const [created] = repos.files.createFileWithDocDataInFolderOutcome(
+        txConn,
+        verified.sha256,
+        verified.filename,
+        verified.sizeBytes,
+        verified.fileType,
+        verified.mimeType,
+        blobHash,
+        null,
+        folderId,
+        null,
+        extractedText,
+        null,
+      );
+      pendingCreatedFile = created;
+
+      const resourceId = created.resourceId ?? null;
+      if (resourceId === null) {
+        throw new Error('Imported file has no VFS resource ID.');
+      }
+
+      if (importDisposition !== 'deduplicated') {
+        repos.resources.updateResourceMetadataWithConn(txConn, resourceId, JSON.stringify(metadata), Date.now());
+      } else {
+        const { currentObj, existingExtra } = extractExistingResourceMetadata(
+          repos, txConn, resourceId, deps.log, 'browser_import_download',
+        );
+        if (existingExtra?.trust_origin !== TRUST_ORIGIN_WEB_UNTRUSTED) {
+          const nextExtra = (metadata.extra ?? {}) as Record<string, unknown>;
+          const merged = {
+            ...(currentObj ?? metadata),
+            extra: { ...(existingExtra ?? {}), ...nextExtra },
+          };
+          repos.resources.updateResourceMetadataWithConn(txConn, resourceId, JSON.stringify(merged), Date.now());
+        }
+      }
+
+      unitBuilder.syncResourceUnits({
+        resourceId,
+        resourceType: 'file',
+        data: null,
+        ocrText: null,
+        ocrPagesJson: null,
+        blobHash,
+        pageCount: null,
+        extractedText,
+        previewJson: null,
+      });
+
+      return { file: created, resourceId };
+    }, deps.log, 'browser_import_download');
+    committed = result;
+  } catch (error) {
+    deps.log?.('warn', `[browser_import_download] atomic VFS write failed, rolling back: ${errorMessage(error)}`);
+    if (hasSqlTxCapability) {
+      if (!blobExistedBefore && writtenBlobHash !== null && typeof repos.blobs.removeUnregisteredBlobFile === 'function') {
+        try {
+          repos.blobs.removeUnregisteredBlobFile(conn, blobsDir, writtenBlobHash);
+        } catch (cleanupErr) {
+          deps.log?.('warn', `[browser_import_download] orphan blob cleanup failed: ${errorMessage(cleanupErr)}`);
+        }
+      }
+    } else if (pendingCreatedFile !== null) {
+      const fileToRollback: VfsFile = pendingCreatedFile;
+      try {
+        if (importDisposition === 'created') {
+          if (typeof repos.files.purgeFile === 'function') {
+            repos.files.purgeFile(conn, blobsDir, fileToRollback.id);
+          } else {
+            repos.files.deleteFile?.(conn, fileToRollback.id);
+            if (needsBlob && writtenBlobHash !== null) {
+              repos.blobs.decrementRef(conn, writtenBlobHash);
+              repos.blobs.cleanupBlob(conn, blobsDir, writtenBlobHash);
+            }
+          }
+        } else if (importDisposition === 'restored' && typeof repos.files.deleteFile === 'function') {
+          repos.files.deleteFile(conn, fileToRollback.id);
+        }
+      } catch (rollbackError) {
+        deps.log?.('warn', `[browser_import_download] compensating rollback failed for ${fileToRollback.id}: ${errorMessage(rollbackError)}`);
+      }
+    } else if (!hasSqlTxCapability && needsBlob && writtenBlobHash !== null) {
+      try {
+        repos.blobs.decrementRef(conn, writtenBlobHash);
+        repos.blobs.cleanupBlob(conn, blobsDir, writtenBlobHash);
+      } catch (cleanupError) {
+        deps.log?.('warn', `[browser_import_download] blob cleanup failed: ${errorMessage(cleanupError)}`);
+      }
+    }
+    return { ok: false, code: 'VFS_WRITE_FAILED', error: errorMessage(error) };
   }
 
+  const file = committed.file;
+  const resourceId = committed.resourceId;
   let pipelineTriggered = false;
   if (verified.extension === '.pdf') {
     const pdfProcessing = deps.pdfProcessing?.() ?? null;
@@ -1594,9 +1784,7 @@ export async function importDownloadToVfs(
   }
 
   const indexed = enqueueVectorIndex(deps, resourceId, folderId, 'browser_import_download');
-  const disposition: 'created' | 'restored' | 'deduplicated' = existing === null
-    ? 'created'
-    : existing.status === 'active' ? 'deduplicated' : 'restored';
+  const disposition = importDisposition;
   const path = emitDstuChange(deps, file, disposition, 'browser_import_download');
 
   return {

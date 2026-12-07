@@ -151,6 +151,7 @@ import { VariantPipeline } from './variant-run.ts';
 import { CompactionRunner } from './compaction-run.ts';
 import type { MemoryFlushRecovery } from './memory-flush-recovery.ts';
 import { bindChatToolRuntime } from './tool-runtime.ts';
+import { HighConfidentialityTaintStore } from './approval-gate.ts';
 import { createSuperInboxSendPipeline, SUPER_INBOX_SEND_SERVICE } from './super-inbox-send.ts';
 import type { WindowRef } from '../../../kernel/api.ts';
 import type { ChatPipelineExecution } from '../api.ts';
@@ -174,6 +175,7 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
   private readonly missingCapabilities: MissingCapabilityLog;
   private readonly toolFaceBaselines: SessionToolFaceBaselines;
   private readonly microcompactAnchors = new Map<string, MicrocompactAnchor>();
+  private readonly confidentialityTaint = new HighConfidentialityTaintStore();
   private readonly compactionRunner: CompactionRunner;
   private readonly memoryFlushRecovery: MemoryFlushRecovery;
   constructor(ctx: Context) {
@@ -186,6 +188,7 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
     configureBudgetRepositoryLog(ctx.logger);
     const budgetConnection = () => ctx.chatSession.database.getConnSafe();
     ctx.effect(() => configureBudgetPersistence(budgetConnection));
+    ctx.effect(() => () => this.confidentialityTaint.clear());
     restoreBudgetLedgersFromDatabase(budgetConnection);
     configureFinalizerLogger(ctx.logger);
     configureVariantAdapterLogger(ctx.logger);
@@ -241,7 +244,7 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
     return new PipelineExecution(this.composed().deps, window);
   }
   bindToolRuntime: ChatPipelineService['bindToolRuntime'] = (authority, todo) =>
-    bindChatToolRuntime(this.ctx, authority, todo);
+    bindChatToolRuntime(this.ctx, authority, todo, this.confidentialityTaint);
   /** multi_variant.rs:86 (direct entry; execute() routes here for parallelModelIds ≥ 2 when enabled). */
   executeMultiVariant: SinglePipelineExecution['executeMultiVariant'] = async (window, request, modelIds, cancellation, state) =>
     this.composed().variants().executeMultiVariant(window, structuredClone(request), [...modelIds], cancellation, state);
@@ -458,6 +461,14 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
   effectiveBudgetLimits = effectiveBudgetLimits;
   configureBudgetSettingsReader = configureBudgetSettingsReader;
   attachChildToTree = attachChildToTree;
+  markHighConfidentialitySession: ChatPipelineService['markHighConfidentialitySession'] = (sessionId, source) =>
+    this.confidentialityTaint.markSession(sessionId, source);
+  getHighConfidentialitySource: ChatPipelineService['getHighConfidentialitySource'] = sessionId =>
+    this.confidentialityTaint.getActiveSource(sessionId);
+  propagateHighConfidentialityToChild: ChatPipelineService['propagateHighConfidentialityToChild'] = (
+    candidateParentSessionIds,
+    childSessionId,
+  ) => this.confidentialityTaint.propagateToChild(candidateParentSessionIds, childSessionId);
   treeKeyForSession = treeKeyForSession;
   budgetLedgerForTree = ledgerForTree;
   tryConsumeTreeBudget = tryConsume;

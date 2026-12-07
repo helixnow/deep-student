@@ -164,7 +164,7 @@ function normalizeHttpOrWsOrigin(urlOrOrigin: string): { scheme: 'http' | 'https
 /**
  * 校验并规范化本地回环端口授权（`loopback`）或校园内网精确源授权（`local`）。
  *
- * 硬性安全约束（RT-B1）：
+ * 硬性安全约束：
  * - 严禁泛后缀或通配符（如 `*.edu.cn`、`https://*.edu.cn`、`http://localhost:*`）；
  * - 严禁 `0.0.0.0`（含 `0.0.0.0/8`）、`[::]`、`[::ffff:127.0.0.1]`、`[::ffff:0.0.0.0]`；
  * - 仅接受纯 `origin`（不允许 path/query/hash/userinfo）；
@@ -259,7 +259,7 @@ const ADDRESS_SPACE_RANK: Record<AddressSpace, number> = {
 };
 
 /**
- * 跨地址空间跳转与非同源 `initiator` 借刀校验（RT-B1 / Chrome LNA）：
+ * 跨地址空间跳转与非同源 `initiator` 借刀校验（Chrome LNA）：
  * 1. 阻断低信任地址空间向更高私密空间（`public -> local/loopback`、`local -> loopback`）的重定向跳转；
  * 2. 对命中已授权 `localhost:<port>` 或精确内网 `origin` 的非主帧请求，强制校验 `initiator` 严格同源，
  *    防公网恶意页通过 `<form POST>`、`<img>`、`fetch`、WebSocket 借刀攻击。

@@ -571,7 +571,7 @@ export interface BrowserSurfaceLike {
   cancelDownload?(options: { url?: string | null; filename?: string | null; savePath?: string | null }): boolean;
   /** Windows 模态弹窗专用静帧占位钩子（仅限 `modalOnly: true`，不用于轻量菜单）。 */
   setModalPlaceholder?(options: BrowserModalPlaceholderOptions): Promise<BrowserModalPlaceholderResult>;
-  /** W2 CDP 能力转发：JS 对话框处置、Overlay 目标高亮、语义校验、模态框检测、区域截图与坐标反查。 */
+  /** CDP 能力转发：JS 对话框处置、Overlay 目标高亮、语义校验、模态框检测、区域截图与坐标反查。 */
   handleDialog?(options: { accept: boolean; promptText?: string }): Promise<unknown>;
   highlightRef?(ref: string): Promise<unknown>;
   hideHighlight?(sessionId?: string): Promise<void>;
@@ -579,11 +579,11 @@ export interface BrowserSurfaceLike {
   hasNewModalDialog?(prevDialogCount?: number): Promise<unknown>;
   captureRegion?(rect: LogicalRect, options?: { quality?: number; maxWidth?: number }): Promise<BrowserScreenshotResult>;
   getNodeForLocation?(x: number, y: number): Promise<unknown>;
-  /** W3 私网防护能力转发：端口级 Loopback / 精确内网 origin 授权管理。 */
+  /** 私网防护能力转发：端口级 Loopback / 精确内网 origin 授权管理。 */
   grantLocalAccess?(origin: string, scope: 'loopback' | 'local'): unknown;
   revokeLocalAccess?(origin: string): boolean;
   listLocalAccessGrants?(): unknown[];
-  /** Wave 3 HTML5 `<video>` 零反爬网课控制与去弹幕纯净截帧原语。 */
+  /** HTML5 `<video>` 零反爬网课控制与去弹幕纯净截帧原语。 */
   videoControl?(options: BrowserVideoControlOptions): Promise<BrowserVideoControlResult>;
   captureVideoMoment?(options?: BrowserCaptureVideoMomentOptions): Promise<BrowserCaptureVideoMomentResult>;
   /** browser 插件推送的 Agent 控制开关与 http 策略（形状非法时抛错）。 */
