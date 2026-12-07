@@ -7,10 +7,13 @@ import {
   createTransclusionProsePlugin,
   extractTransclusionExcerpt,
   findTransclusionMatches,
+  getTransclusionCacheSize,
   parseTransclusionTarget,
+  transclusionPluginKey,
   type TransclusionQuery,
   type TransclusionResolvedEmbed,
 } from '../index';
+import { invalidateNoteContentCache } from '../../wikilink/noteContent';
 
 const testSchema = new Schema({
   nodes: {
@@ -196,5 +199,90 @@ describe('transclusion Milkdown/ProseMirror plugin', () => {
     const tr = activeView.state.tr.setSelection(TextSelection.create(activeView.state.doc, 1));
     activeView.dispatch(tr);
     expect(resolveSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps embed DOM widget identity stable without flicker when typing above, renders synchronously on cache hit, and enforces LRU + noteContent invalidation ([P1-5])', async () => {
+    let version = 1;
+    const resolveSpy = vi.fn(async (query: TransclusionQuery): Promise<TransclusionResolvedEmbed | null> => ({
+      noteId: `id-${query.target}`,
+      title: query.target,
+      heading: query.heading,
+      excerpt: `${query.target} 版本 v${version}`,
+    }));
+
+    const doc = testSchema.node('doc', null, [
+      testSchema.node('paragraph', null, [testSchema.text('前置普通段落')]),
+      testSchema.node('paragraph', null, [testSchema.text('![[拉普拉斯变换#收敛域]]')]),
+    ]);
+
+    const plugin = createTransclusionProsePlugin({
+      currentNoteId: 'note-host',
+      resolveNoteEmbed: resolveSpy,
+      maxCacheEntries: 2,
+    });
+
+    activeView = new EditorView(hostEl, {
+      state: EditorState.create({ doc, plugins: [plugin] }),
+    });
+
+    await vi.waitFor(() => {
+      const card = hostEl.querySelector<HTMLElement>('[data-testid="crepe-transclusion-card"]');
+      expect(card?.getAttribute('data-embed-state')).toBe('ready');
+    });
+
+    const initialCard = hostEl.querySelector<HTMLElement>('[data-testid="crepe-transclusion-card"]')!;
+    expect(initialCard.textContent).toContain('拉普拉斯变换 版本 v1');
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+
+    // 1. Typing multiple characters in the paragraph ABOVE the embed maps DecorationSet in O(1)
+    //    without destroying/recreating the DOM card or flashing `loading`
+    activeView.dispatch(activeView.state.tr.insertText('（持续打字不闪烁）', 7));
+    const cardAfterTypingAbove = hostEl.querySelector<HTMLElement>('[data-testid="crepe-transclusion-card"]')!;
+    expect(cardAfterTypingAbove).toBe(initialCard);
+    expect(cardAfterTypingAbove.getAttribute('data-embed-state')).toBe('ready');
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Inserting a second embed referencing the same cached target renders `ready` SYNCHRONOUSLY
+    const endPos = activeView.state.doc.content.size;
+    activeView.dispatch(
+      activeView.state.tr.insert(
+        endPos,
+        testSchema.node('paragraph', null, [testSchema.text('![[拉普拉斯变换#收敛域]]')]),
+      ),
+    );
+    const twoCards = hostEl.querySelectorAll<HTMLElement>('[data-testid="crepe-transclusion-card"]');
+    expect(twoCards).toHaveLength(2);
+    expect(twoCards[0]).toBe(initialCard);
+    expect(twoCards[1]!.getAttribute('data-embed-state')).toBe('ready');
+    expect(twoCards[1]!.textContent).toContain('拉普拉斯变换 版本 v1');
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+
+    // 3. noteContent invalidation (linked to dstu.watch) invalidates matching noteId in embedCache
+    version = 2;
+    invalidateNoteContentCache('id-拉普拉斯变换');
+    activeView.dispatch(
+      activeView.state.tr.setMeta(transclusionPluginKey, { forceRebuild: true }),
+    );
+    await vi.waitFor(() => {
+      const refreshed = hostEl.querySelector<HTMLElement>('[data-testid="crepe-transclusion-card"]');
+      expect(refreshed?.textContent).toContain('拉普拉斯变换 版本 v2');
+    });
+    expect(resolveSpy).toHaveBeenCalledTimes(2);
+
+    // 4. LRU capacity cap (`maxCacheEntries: 2`) evicts oldest entries when resolving more embeds
+    for (const extraTarget of ['笔记A', '笔记B', '笔记C']) {
+      activeView.dispatch(
+        activeView.state.tr.insert(
+          activeView.state.doc.content.size,
+          testSchema.node('paragraph', null, [testSchema.text(`![[${extraTarget}]]`)]),
+        ),
+      );
+    }
+    await vi.waitFor(() => {
+      expect(
+        hostEl.querySelectorAll('[data-testid="crepe-transclusion-card"][data-embed-state="ready"]').length,
+      ).toBeGreaterThanOrEqual(4);
+    });
+    expect(getTransclusionCacheSize()).toBeLessThanOrEqual(2);
   });
 });

@@ -231,7 +231,8 @@ export async function normalizeChatModelSelection(
     ? invoke<ModelAssignments>('get_model_assignments').catch(() => undefined)
     : undefined;
   const validIds = await host.getValidChatModelIdSet();
-  let normalizedOverrideId = model2OverrideId?.trim() || undefined;
+  const trimmedOverride = model2OverrideId?.trim() || undefined;
+  let normalizedOverrideId = trimmedOverride;
   if (normalizedOverrideId && validIds.size > 0 && !validIds.has(normalizedOverrideId)) {
     normalizedOverrideId = undefined;
   }
@@ -254,11 +255,15 @@ export async function normalizeChatModelSelection(
     modelInfo?.model ||
     modelInfo?.name ||
     effectiveModelId;
-  // 用户固定的模型已被删除 / 停用（不在当前可用列表）而被回退替换
+  // 用户固定的模型或失效的 model2OverrideId 被删除 / 停用（不在当前可用列表）而被回退替换
   const trimmedPinned = candidateModelId?.trim();
-  const pinnedModelUnavailable = Boolean(
+  const pinnedIdUnavailable = Boolean(
     trimmedPinned && validIds.size > 0 && !validIds.has(trimmedPinned) && effectiveModelId !== trimmedPinned,
   );
+  const overrideIdUnavailable = Boolean(
+    trimmedOverride && validIds.size > 0 && !validIds.has(trimmedOverride) && effectiveModelId !== trimmedOverride,
+  );
+  const pinnedModelUnavailable = pinnedIdUnavailable || overrideIdUnavailable;
 
   return {
     modelId: normalizedModelId,
@@ -277,14 +282,21 @@ export async function applyRuntimeModelSelection(host: TauriAdapterHost, options
     pinnedByUser
   );
 
-  // issue #44：会话固定的模型被删除 / 停用后，此前悄悄换成默认或第一个可用模型继续对话，
+  // issue #44：会话固定的模型或显式覆盖模型被删除 / 停用后，此前悄悄换成默认或第一个可用模型继续对话，
   // 用户以为还在用原模型。改为每个会话 + 模型提示一次实际改用的模型。
   if (normalizedSelection.pinnedModelUnavailable) {
-    const missingId = options.modelId?.trim() ?? '';
+    const rawOverride = options.model2OverrideId?.trim() ?? '';
+    const overrideWasDropped = Boolean(
+      rawOverride && !normalizedSelection.model2OverrideId && normalizedSelection.effectiveModelId !== rawOverride,
+    );
+    const missingId = overrideWasDropped ? rawOverride : (options.modelId?.trim() ?? '');
     const noticeKey = `${host.sessionId}::${missingId}`;
     if (!host.notifiedUnavailablePinnedModels.has(noticeKey)) {
       host.notifiedUnavailablePinnedModels.add(noticeKey);
-      const previousName = host.store.chatParams?.modelDisplayName?.trim() || missingId;
+      const overrideInfo = overrideWasDropped ? getModelInfoByConfigId(rawOverride) : undefined;
+      const previousName = overrideWasDropped
+        ? (overrideInfo?.name?.trim() || overrideInfo?.model?.trim() || rawOverride)
+        : (host.store.chatParams?.modelDisplayName?.trim() || missingId);
       showGlobalNotification(
         'warning',
         i18n.t('chatV2:modelPicker.pinnedUnavailable', {

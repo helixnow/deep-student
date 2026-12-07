@@ -14,6 +14,7 @@ import {
   type ResourceLocation,
   type VfsFolder,
   type VfsFolderItem,
+  type VfsFolderTreeSnapshot,
 } from '../api.ts';
 import { parseNaiveDateTime, parseRfc3339 } from '../../../platform/time/index.ts';
 import { runWithoutChangeLogEcho } from './change-log-echo.ts';
@@ -1202,5 +1203,97 @@ export class FolderRepo implements FolderRepository {
         item.createdAt, item.cachedPath ?? null,
       ]);
     });
+  }
+
+  readActiveFolderTreeSnapshot(conn: SqlExecutor, itemType: string): VfsFolderTreeSnapshot {
+    let tablesPresent = 0;
+    try {
+      tablesPresent = Number(conn.get<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('folders','folder_items')",
+      )?.count ?? 0);
+    } catch {
+      return { tablesPresent: false, folders: [], items: [] };
+    }
+    if (tablesPresent < 2) {
+      return { tablesPresent: false, folders: [], items: [] };
+    }
+    const canonical = canonicalType(itemType);
+    const folders = conn.all<{ id: string; parent_id: string | null; title: string }>(
+      'SELECT id, parent_id, title FROM folders WHERE deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC',
+    ).map((row) => ({
+      id: row.id,
+      parentId: row.parent_id,
+      title: row.title,
+    }));
+    const items = conn.all<{ item_id: string; folder_id: string | null; sort_order: number }>(
+      'SELECT item_id, folder_id, sort_order FROM folder_items WHERE item_type = ?1 AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC',
+      [canonical],
+    ).map((row) => ({
+      itemId: row.item_id,
+      folderId: row.folder_id,
+      sortOrder: Number(row.sort_order),
+    }));
+    return { tablesPresent: true, folders, items };
+  }
+
+  listActiveItemAncestorTitles(conn: SqlExecutor, itemType: string, itemId: string): string[][] {
+    let tablesPresent = 0;
+    try {
+      tablesPresent = Number(conn.get<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('folders','folder_items')",
+      )?.count ?? 0);
+    } catch {
+      return [];
+    }
+    if (tablesPresent < 2) return [];
+    const canonical = canonicalType(itemType);
+    const chains: string[][] = [];
+    for (const mount of conn.all<{ folder_id: string | null }>(
+      'SELECT folder_id FROM folder_items WHERE item_type = ?1 AND item_id = ?2 AND deleted_at IS NULL',
+      [canonical, itemId],
+    )) {
+      if (mount.folder_id === null) continue;
+      const titles: string[] = [];
+      const visited = new Set<string>();
+      let cur: string | null = mount.folder_id;
+      let broken = false;
+      while (cur !== null) {
+        if (visited.has(cur)) { broken = true; break; }
+        visited.add(cur);
+        const folder: { parent_id: string | null; title: string } | undefined = conn.get(
+          'SELECT parent_id, title FROM folders WHERE id = ?1 AND deleted_at IS NULL',
+          [cur],
+        );
+        if (folder === undefined) { broken = true; break; }
+        titles.push(folder.title);
+        cur = folder.parent_id;
+      }
+      if (!broken && titles.length > 0) {
+        titles.reverse();
+        chains.push(titles);
+      }
+    }
+    return chains;
+  }
+
+  listActiveItemOrderByFolder(
+    conn: SqlExecutor,
+    itemType: string,
+    folderId: string | null,
+  ): Array<{ itemId: string; minSortOrder: number }> {
+    const canonical = canonicalType(itemType);
+    return databaseResult(() =>
+      conn.all<{ item_id: string; min_sort_order: number }>(
+        `SELECT item_id, MIN(sort_order) AS min_sort_order
+           FROM folder_items
+          WHERE item_type = ?1 AND folder_id IS ?2 AND deleted_at IS NULL
+          GROUP BY item_id
+          ORDER BY MIN(sort_order) ASC`,
+        [canonical, folderId],
+      ).map((row) => ({
+        itemId: row.item_id,
+        minSortOrder: Number(row.min_sort_order),
+      })),
+    );
   }
 }

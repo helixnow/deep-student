@@ -13,30 +13,33 @@ import {
 } from '@dnd-kit/core';
 import { CSS } from '@dnd-kit/utilities';
 import {
+  ArrowLeft,
   ArrowsDownUp,
   CalendarCheck,
   CaretDown,
   CaretRight,
   CaretUp,
   Check,
-  ClockCountdown,
   FolderSimple,
   Kanban,
   MagnifyingGlass,
   NoteBlank,
   Plus,
   Table,
+  WarningCircle,
   X,
 } from '@phosphor-icons/react';
 import type { DstuNode } from '@/dstu';
 import { DsButton } from '@/components/ui/DsButton';
-import { ScrollArea } from '@/components/ui/shad/ScrollArea';
+import { AppSelect } from '@/components/ui/app-menu';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { Input } from '@/components/ui/shad/Input';
 import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { localCalendarDate } from '@/features/notes/noteLearningProps';
+import { useImeCompositionGuard } from '@/shared/notes/imeGuard';
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import {
   ACTIVE_REVIEW_BUCKETS,
   COURSE_BASE_REVIEW_INTERVALS,
@@ -78,6 +81,14 @@ export interface NotesCourseBaseViewProps {
   readOnly?: boolean;
   /** 列表加载状态 */
   loading?: boolean;
+  /** 列表读取错误（提供时支持重试错误态） */
+  error?: string | null;
+  /** 错误重试回调 */
+  onRetry?: () => void;
+  /** 可选：合并在单行工具栏首位的「返回编辑器」动作（避免宿主再叠双层顶栏） */
+  onBackToEditor?: () => void;
+  /** 当左侧栏已常驻显示「今日笔记」入口时隐藏视图内重复按钮 */
+  hideDailyNoteAction?: boolean;
   /** 基准时钟（测试注入用，缺省取当前本地时间） */
   now?: Date;
   /** 点击打开目标笔记 */
@@ -97,8 +108,6 @@ interface EditingCellState {
   error?: string;
 }
 
-const DRAG_DATA_MIME = 'application/x-ds-course-base-note-id';
-
 function formatUpdatedDate(timestampMs: number): string {
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return '—';
   return localCalendarDate(new Date(timestampMs));
@@ -109,14 +118,12 @@ interface KanbanCardItemProps {
   isActive: boolean;
   canEdit: boolean;
   isSaving: boolean;
-  isHtmlDragging: boolean;
+  isActiveDrag: boolean;
   masteryLabels: Record<MasteryState, string>;
   uncategorizedLabel: string;
   moveAriaLabel: string;
   onOpen: (node: DstuNode) => void;
   onSelectMastery: (row: CourseBaseRow, nextState: MasteryState) => void;
-  onHtmlDragStart: (noteId: string) => void;
-  onHtmlDragEnd: () => void;
 }
 
 const KanbanCardItem: React.FC<KanbanCardItemProps> = ({
@@ -124,14 +131,12 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = ({
   isActive,
   canEdit,
   isSaving,
-  isHtmlDragging,
+  isActiveDrag,
   masteryLabels,
   uncategorizedLabel,
   moveAriaLabel,
   onOpen,
   onSelectMastery,
-  onHtmlDragStart,
-  onHtmlDragEnd,
 }) => {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({
     id: row.id,
@@ -139,7 +144,7 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = ({
   });
 
   const style = transform ? { transform: CSS.Translate.toString(transform) } : undefined;
-  const dragging = isDragging || isHtmlDragging;
+  const dragging = isDragging || isActiveDrag;
 
   return (
     <div
@@ -149,17 +154,6 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = ({
       data-kanban-card={row.id}
       data-active={isActive ? 'true' : undefined}
       data-dragging={dragging ? 'true' : undefined}
-      draggable={canEdit && !isSaving}
-      onDragStart={(event) => {
-        if (!canEdit || isSaving) return;
-        event.dataTransfer?.setData(DRAG_DATA_MIME, row.id);
-        event.dataTransfer?.setData('text/plain', row.id);
-        if (event.dataTransfer) {
-          event.dataTransfer.effectAllowed = 'move';
-        }
-        onHtmlDragStart(row.id);
-      }}
-      onDragEnd={onHtmlDragEnd}
       {...attributes}
       {...listeners}
     >
@@ -189,24 +183,26 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = ({
       </div>
 
       {canEdit && (
-        <select
-          className="ncb-kanban-move-select"
-          aria-label={moveAriaLabel}
-          value={row.effectiveMastery}
-          disabled={isSaving}
+        <div
           onPointerDown={(event) => event.stopPropagation()}
           onKeyDown={(event) => event.stopPropagation()}
-          onChange={(event) => {
-            const target = event.target.value as MasteryState;
-            onSelectMastery(row, target);
-          }}
         >
-          {MASTERY_STATES.map((state) => (
-            <option key={state} value={state}>
-              {masteryLabels[state]}
-            </option>
-          ))}
-        </select>
+          <AppSelect
+            size="sm"
+            variant="outline"
+            className="ncb-kanban-move-select"
+            ariaLabel={moveAriaLabel}
+            value={row.effectiveMastery}
+            disabled={isSaving}
+            options={MASTERY_STATES.map((state) => ({
+              value: state,
+              label: masteryLabels[state],
+            }))}
+            onValueChange={(target) => {
+              onSelectMastery(row, target as MasteryState);
+            }}
+          />
+        </div>
       )}
     </div>
   );
@@ -220,18 +216,12 @@ interface KanbanColumnSectionProps {
   activeNoteId?: string | null;
   canEdit: boolean;
   savingIds: ReadonlySet<string>;
-  htmlDraggingId: string | null;
-  isHtmlDropTarget: boolean;
+  activeDragId: string | null;
   masteryLabels: Record<MasteryState, string>;
   uncategorizedLabel: string;
   getMoveAriaLabel: (noteName: string) => string;
   onOpen: (node: DstuNode) => void;
   onSelectMastery: (row: CourseBaseRow, nextState: MasteryState) => void;
-  onHtmlDragStart: (noteId: string) => void;
-  onHtmlDragEnd: () => void;
-  onHtmlDragEnterColumn: (state: MasteryState) => void;
-  onHtmlDragLeaveColumn: (state: MasteryState) => void;
-  onHtmlDropOnColumn: (state: MasteryState, noteIdFromTransfer: string) => void;
 }
 
 const KanbanColumnSection: React.FC<KanbanColumnSectionProps> = ({
@@ -242,25 +232,19 @@ const KanbanColumnSection: React.FC<KanbanColumnSectionProps> = ({
   activeNoteId,
   canEdit,
   savingIds,
-  htmlDraggingId,
-  isHtmlDropTarget,
+  activeDragId,
   masteryLabels,
   uncategorizedLabel,
   getMoveAriaLabel,
   onOpen,
   onSelectMastery,
-  onHtmlDragStart,
-  onHtmlDragEnd,
-  onHtmlDragEnterColumn,
-  onHtmlDragLeaveColumn,
-  onHtmlDropOnColumn,
 }) => {
   const { isOver, setNodeRef } = useDroppable({
     id: state,
     disabled: !canEdit,
   });
 
-  const dropActive = (isOver || isHtmlDropTarget) && canEdit;
+  const dropActive = isOver && canEdit;
 
   return (
     <section
@@ -269,26 +253,6 @@ const KanbanColumnSection: React.FC<KanbanColumnSectionProps> = ({
       data-kanban-column={state}
       data-drop-over={dropActive ? 'true' : undefined}
       aria-label={title}
-      onDragOver={(event) => {
-        if (!canEdit) return;
-        event.preventDefault();
-        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-        onHtmlDragEnterColumn(state);
-      }}
-      onDragLeave={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-          onHtmlDragLeaveColumn(state);
-        }
-      }}
-      onDrop={(event) => {
-        if (!canEdit) return;
-        event.preventDefault();
-        const transferred =
-          event.dataTransfer?.getData(DRAG_DATA_MIME) ||
-          event.dataTransfer?.getData('text/plain') ||
-          '';
-        onHtmlDropOnColumn(state, transferred.trim());
-      }}
     >
       <header className="ncb-kanban-col-head">
         <h3 className="ncb-kanban-col-title">{title}</h3>
@@ -305,14 +269,12 @@ const KanbanColumnSection: React.FC<KanbanColumnSectionProps> = ({
               isActive={activeNoteId === row.id}
               canEdit={canEdit}
               isSaving={savingIds.has(row.id)}
-              isHtmlDragging={htmlDraggingId === row.id}
+              isActiveDrag={activeDragId === row.id}
               masteryLabels={masteryLabels}
               uncategorizedLabel={uncategorizedLabel}
               moveAriaLabel={getMoveAriaLabel(row.name)}
               onOpen={onOpen}
               onSelectMastery={onSelectMastery}
-              onHtmlDragStart={onHtmlDragStart}
-              onHtmlDragEnd={onHtmlDragEnd}
             />
           ))
         )}
@@ -327,6 +289,10 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
   storageScopeId = 'default',
   readOnly = false,
   loading = false,
+  error = null,
+  onRetry,
+  onBackToEditor,
+  hideDailyNoteAction = false,
   now,
   onOpenNote,
   onUpdateNoteProps,
@@ -335,6 +301,8 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
 }) => {
   const { t, i18n } = useTranslation('notes');
   const locale = i18n.resolvedLanguage ?? i18n.language;
+  const searchImeGuard = useImeCompositionGuard();
+  const cellImeGuard = useImeCompositionGuard();
 
   const [prefs, setPrefs] = useState<CourseBasePreferences>(() =>
     loadCourseBasePreferences(storageScopeId),
@@ -345,8 +313,7 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
   const [editingCell, setEditingCell] = useState<EditingCellState | null>(null);
   const [savingIds, setSavingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [dailyBusy, setDailyBusy] = useState(false);
-  const [htmlDraggingId, setHtmlDraggingId] = useState<string | null>(null);
-  const [htmlDropColumn, setHtmlDropColumn] = useState<MasteryState | null>(null);
+  const [activeDragId, setActiveDragId] = useState<string | null>(null);
   const skipNextBlurCommitRef = useRef(false);
 
   useEffect(() => {
@@ -383,8 +350,7 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
   // 切换视图或目标行被移除时自动清理局部原位编辑状态
   useEffect(() => {
     setEditingCell(null);
-    setHtmlDraggingId(null);
-    setHtmlDropColumn(null);
+    setActiveDragId(null);
   }, [prefs.viewMode]);
 
   useEffect(() => {
@@ -491,17 +457,17 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
     [canEdit, onUpdateNoteProps, savingIds, t],
   );
 
-  const commitActiveCellEdit = useCallback(async () => {
-    if (!editingCell) return;
+  const commitActiveCellEdit = useCallback(async (): Promise<boolean> => {
+    if (!editingCell) return true;
     const row = rowById.get(editingCell.noteId);
     if (!row) {
       setEditingCell(null);
-      return;
+      return true;
     }
     const nextValue = editingCell.draft.trim();
     if (nextValue === editingCell.initial) {
       setEditingCell(null);
-      return;
+      return true;
     }
     const ok = await commitPropPatch(row, { [editingCell.field]: nextValue });
     if (ok) {
@@ -510,7 +476,9 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
           ? null
           : current,
       );
+      return true;
     }
+    return false;
   }, [commitPropPatch, editingCell, rowById]);
 
   const handleSortHeaderClick = useCallback(
@@ -562,13 +530,12 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
   );
 
   const handleDndStart = useCallback((event: DragStartEvent) => {
-    setHtmlDraggingId(String(event.active.id));
+    setActiveDragId(String(event.active.id));
   }, []);
 
   const handleDndEnd = useCallback(
     (event: DragEndEvent) => {
-      setHtmlDraggingId(null);
-      setHtmlDropColumn(null);
+      setActiveDragId(null);
       const overId = event.over?.id;
       if (!overId) return;
       const targetState = String(overId) as MasteryState;
@@ -578,19 +545,6 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
       handleMoveToMastery(row, targetState);
     },
     [handleMoveToMastery, rowById],
-  );
-
-  const handleHtmlDrop = useCallback(
-    (targetState: MasteryState, transferredNoteId: string) => {
-      const resolvedId = transferredNoteId || htmlDraggingId || '';
-      setHtmlDraggingId(null);
-      setHtmlDropColumn(null);
-      if (!resolvedId) return;
-      const row = rowById.get(resolvedId);
-      if (!row) return;
-      handleMoveToMastery(row, targetState);
-    },
-    [handleMoveToMastery, htmlDraggingId, rowById],
   );
 
   const handleOpenDaily = useCallback(async () => {
@@ -643,7 +597,7 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
     if (isEditing) {
       return (
         <div>
-          <input
+          <Input
             className="ncb-inline-input"
             value={editingCell.draft}
             disabled={isRowSaving}
@@ -654,6 +608,8 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
               field: fieldLabel,
             })}
             autoFocus
+            onCompositionStart={cellImeGuard.onCompositionStart}
+            onCompositionEnd={cellImeGuard.onCompositionEnd}
             onChange={(event) => {
               const val = event.target.value;
               setEditingCell((prev) =>
@@ -663,11 +619,15 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
               );
             }}
             onKeyDown={(event) => {
-              if (event.defaultPrevented || isComposingKeyEvent(event) || isRowSaving) return;
+              if (event.defaultPrevented || cellImeGuard.shouldIgnoreKeyEvent(event) || isRowSaving) return;
               if (event.key === 'Enter') {
                 event.preventDefault();
                 skipNextBlurCommitRef.current = true;
-                void commitActiveCellEdit();
+                void commitActiveCellEdit().then((closed) => {
+                  if (!closed) {
+                    skipNextBlurCommitRef.current = false;
+                  }
+                });
               } else if (event.key === 'Escape') {
                 event.preventDefault();
                 event.stopPropagation();
@@ -754,27 +714,27 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
 
         <td>
           {canEdit ? (
-            <select
+            <AppSelect
+              size="sm"
+              variant="ghost"
               className="ncb-inline-select"
-              data-mastery={row.mastery ?? undefined}
               disabled={isRowSaving}
-              aria-label={t('courseBase.table.selectMasteryAria', {
+              ariaLabel={t('courseBase.table.selectMasteryAria', {
                 defaultValue: '设置《{{title}}》的掌握状态',
                 title: row.name,
               })}
               value={row.mastery ?? ''}
-              onChange={(event) => {
-                const nextVal = event.target.value as MasteryState | '';
-                void commitPropPatch(row, { mastery: nextVal });
+              options={[
+                { value: '', label: unsetLabel },
+                ...MASTERY_STATES.map((state) => ({
+                  value: state,
+                  label: masteryLabels[state],
+                })),
+              ]}
+              onValueChange={(nextVal) => {
+                void commitPropPatch(row, { mastery: nextVal as MasteryState | '' });
               }}
-            >
-              <option value="">{unsetLabel}</option>
-              {MASTERY_STATES.map((state) => (
-                <option key={state} value={state}>
-                  {masteryLabels[state]}
-                </option>
-              ))}
-            </select>
+            />
           ) : (
             <span className={cn(!row.mastery && 'text-muted-foreground')}>
               {row.mastery ? masteryLabels[row.mastery] : unsetLabel}
@@ -784,7 +744,7 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
 
         <td>
           {canEdit ? (
-            <input
+            <Input
               type="date"
               className="ncb-inline-date"
               data-empty={!row.reviewDate ? 'true' : undefined}
@@ -852,6 +812,18 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
       data-course-base-view={prefs.viewMode}
     >
       <header className="ncb-toolbar">
+        {onBackToEditor && (
+          <DsButton
+            variant="ghost"
+            size="sm"
+            data-testid="notes-course-base-back-btn"
+            onClick={onBackToEditor}
+          >
+            <ArrowLeft size={13} aria-hidden="true" />
+            <span>{t('courseBase.backToEditor', { defaultValue: '返回编辑器' })}</span>
+          </DsButton>
+        )}
+
         <div
           className="ncb-view-tabs"
           role="tablist"
@@ -883,7 +855,7 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
 
         <div className="ncb-search-wrap">
           <MagnifyingGlass size={14} className="ncb-search-icon" aria-hidden="true" />
-          <input
+          <Input
             type="search"
             className="ncb-search-input"
             value={filters.keyword}
@@ -893,12 +865,14 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
             aria-label={t('courseBase.filters.searchAria', {
               defaultValue: '搜索课程笔记',
             })}
+            onCompositionStart={searchImeGuard.onCompositionStart}
+            onCompositionEnd={searchImeGuard.onCompositionEnd}
             onChange={(event) => {
               const keyword = event.target.value;
               setFilters((prev) => ({ ...prev, keyword }));
             }}
             onKeyDown={(event) => {
-              if (isComposingKeyEvent(event)) return;
+              if (searchImeGuard.shouldIgnoreKeyEvent(event)) return;
               if (event.key === 'Escape' && filters.keyword) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -920,112 +894,129 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
           )}
         </div>
 
-        <select
+        <AppSelect
+          size="sm"
+          variant="outline"
           className="ncb-filter-select"
-          aria-label={t('courseBase.filters.courseAria', { defaultValue: '按课程筛选' })}
+          ariaLabel={t('courseBase.filters.courseAria', { defaultValue: '按课程筛选' })}
           value={filters.course}
-          onChange={(event) => setFilters((prev) => ({ ...prev, course: event.target.value }))}
-        >
-          <option value="">
-            {t('courseBase.filters.allCourses', { defaultValue: '全部课程' })}
-          </option>
-          {facets.courses.map((courseName) => (
-            <option key={courseName} value={courseName}>
-              {courseName}
-            </option>
-          ))}
-          {facets.hasUncategorizedCourse && (
-            <option value={UNCATEGORIZED_COURSE_VALUE}>{uncategorizedCourseLabel}</option>
-          )}
-        </select>
+          options={[
+            {
+              value: '',
+              label: t('courseBase.filters.allCourses', { defaultValue: '全部课程' }),
+            },
+            ...facets.courses.map((courseName) => ({
+              value: courseName,
+              label: courseName,
+            })),
+            ...(facets.hasUncategorizedCourse
+              ? [{ value: UNCATEGORIZED_COURSE_VALUE, label: uncategorizedCourseLabel }]
+              : []),
+          ]}
+          onValueChange={(value) => setFilters((prev) => ({ ...prev, course: value }))}
+        />
 
         {prefs.viewMode !== 'kanban' && (
-          <select
+          <AppSelect
+            size="sm"
+            variant="outline"
             className="ncb-filter-select"
-            aria-label={t('courseBase.filters.masteryAria', { defaultValue: '按掌握状态筛选' })}
+            ariaLabel={t('courseBase.filters.masteryAria', { defaultValue: '按掌握状态筛选' })}
             value={filters.mastery}
-            onChange={(event) =>
+            options={[
+              {
+                value: 'all',
+                label: t('courseBase.filters.allMastery', { defaultValue: '全部掌握状态' }),
+              },
+              ...MASTERY_STATES.map((state) => ({
+                value: state,
+                label: masteryLabels[state],
+              })),
+              { value: 'unset', label: unsetLabel },
+            ]}
+            onValueChange={(value) =>
               setFilters((prev) => ({
                 ...prev,
-                mastery: event.target.value as CourseBaseFilterState['mastery'],
+                mastery: value as CourseBaseFilterState['mastery'],
               }))
             }
-          >
-            <option value="all">
-              {t('courseBase.filters.allMastery', { defaultValue: '全部掌握状态' })}
-            </option>
-            {MASTERY_STATES.map((state) => (
-              <option key={state} value={state}>
-                {masteryLabels[state]}
-              </option>
-            ))}
-            <option value="unset">{unsetLabel}</option>
-          </select>
+          />
         )}
 
         {prefs.viewMode === 'table' && (
-          <select
+          <AppSelect
+            size="sm"
+            variant="outline"
             className="ncb-filter-select"
-            aria-label={t('courseBase.filters.reviewAria', { defaultValue: '按复习状态筛选' })}
+            ariaLabel={t('courseBase.filters.reviewAria', { defaultValue: '按复习状态筛选' })}
             value={filters.reviewFilter}
-            onChange={(event) =>
+            options={[
+              {
+                value: 'all',
+                label: t('courseBase.filters.allReview', { defaultValue: '全部复习计划' }),
+              },
+              {
+                value: 'due-today-or-overdue',
+                label: t('courseBase.filters.dueTodayOrOverdue', { defaultValue: '今日及已逾期' }),
+              },
+              { value: 'overdue', label: reviewBucketLabels.overdue },
+              { value: 'today', label: reviewBucketLabels.today },
+              { value: 'upcoming-7d', label: reviewBucketLabels.upcoming },
+              { value: 'unscheduled', label: reviewBucketLabels.unscheduled },
+            ]}
+            onValueChange={(value) =>
               setFilters((prev) => ({
                 ...prev,
-                reviewFilter: event.target.value as CourseBaseReviewFilter,
+                reviewFilter: value as CourseBaseReviewFilter,
               }))
             }
-          >
-            <option value="all">
-              {t('courseBase.filters.allReview', { defaultValue: '全部复习计划' })}
-            </option>
-            <option value="due-today-or-overdue">
-              {t('courseBase.filters.dueTodayOrOverdue', { defaultValue: '今日及已逾期' })}
-            </option>
-            <option value="overdue">{reviewBucketLabels.overdue}</option>
-            <option value="today">{reviewBucketLabels.today}</option>
-            <option value="upcoming-7d">{reviewBucketLabels.upcoming}</option>
-            <option value="unscheduled">{reviewBucketLabels.unscheduled}</option>
-          </select>
+          />
         )}
 
         {facets.tags.length > 0 && (
-          <select
+          <AppSelect
+            size="sm"
+            variant="outline"
             className="ncb-filter-select"
-            aria-label={t('courseBase.filters.tagAria', { defaultValue: '按标签筛选' })}
+            ariaLabel={t('courseBase.filters.tagAria', { defaultValue: '按标签筛选' })}
             value={filters.tag}
-            onChange={(event) => setFilters((prev) => ({ ...prev, tag: event.target.value }))}
-          >
-            <option value="">
-              {t('courseBase.filters.allTags', { defaultValue: '全部标签' })}
-            </option>
-            {facets.tags.map((tag) => (
-              <option key={tag} value={tag}>
-                #{tag}
-              </option>
-            ))}
-          </select>
+            options={[
+              {
+                value: '',
+                label: t('courseBase.filters.allTags', { defaultValue: '全部标签' }),
+              },
+              ...facets.tags.map((tag) => ({
+                value: tag,
+                label: `#${tag}`,
+              })),
+            ]}
+            onValueChange={(value) => setFilters((prev) => ({ ...prev, tag: value }))}
+          />
         )}
 
         {prefs.viewMode === 'table' && facets.customPropKeys.length > 0 && (
-          <select
+          <AppSelect
+            size="sm"
+            variant="outline"
             className="ncb-filter-select"
-            aria-label={t('courseBase.filters.customPropColAria', {
+            ariaLabel={t('courseBase.filters.customPropColAria', {
               defaultValue: '附加属性列',
             })}
             value={activeCustomColumn}
-            onChange={(event) =>
-              updatePrefs((prev) => ({ ...prev, activeCustomPropKey: event.target.value }))
+            options={[
+              {
+                value: '',
+                label: t('courseBase.filters.noExtraPropCol', { defaultValue: '无附加属性列' }),
+              },
+              ...facets.customPropKeys.map((propKey) => ({
+                value: propKey,
+                label: propKey,
+              })),
+            ]}
+            onValueChange={(value) =>
+              updatePrefs((prev) => ({ ...prev, activeCustomPropKey: value }))
             }
-          >
-            <option value="">
-              {t('courseBase.filters.noExtraPropCol', { defaultValue: '无附加属性列' })}
-            </option>
-            {facets.customPropKeys.map((propKey) => (
-              <option key={propKey} value={propKey}>
-                {propKey}
-              </option>
-            ))}
-          </select>
+          />
         )}
 
         <div className="ncb-toolbar-actions">
@@ -1055,7 +1046,7 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
             </DsButton>
           )}
 
-          {onOpenDailyNote && (
+          {onOpenDailyNote && !hideDailyNoteAction && (
             <DsButton
               variant="ghost"
               size="sm"
@@ -1071,14 +1062,35 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
 
       <ScrollArea
         className="ncb-viewport"
-        applyDefaultViewportClassName={false}
         viewportClassName="h-full min-h-0 min-w-0"
         orientation="both"
       >
         {loading && allRows.length === 0 ? (
-          <div className="ncb-empty" role="status">
-            <ClockCountdown size={20} aria-hidden="true" />
-            <span>{t('courseBase.states.loading', { defaultValue: '正在读取课程笔记…' })}</span>
+          <div
+            className="ncb-skeleton"
+            role="status"
+            data-testid="notes-course-base-loading"
+            aria-label={t('courseBase.states.loading', { defaultValue: '正在读取课程笔记…' })}
+          >
+            {[0, 1, 2, 3, 4].map((rowIndex) => (
+              <div key={rowIndex} className="ncb-skeleton-row" aria-hidden="true">
+                <i className="ncb-skeleton-bar" style={{ width: `${78 - rowIndex * 7}%` }} />
+                <i className="ncb-skeleton-bar" style={{ width: `${66 - rowIndex * 5}%` }} />
+                <i className="ncb-skeleton-bar" style={{ width: `${58 - rowIndex * 4}%` }} />
+                <i className="ncb-skeleton-bar" style={{ width: '64%' }} />
+                <i className="ncb-skeleton-bar" style={{ width: '72%' }} />
+              </div>
+            ))}
+          </div>
+        ) : error && allRows.length === 0 ? (
+          <div className="ncb-error" role="alert" data-testid="notes-course-base-error">
+            <WarningCircle size={20} aria-hidden="true" />
+            <span>{error}</span>
+            {onRetry && (
+              <DsButton variant="outline" size="sm" onClick={onRetry}>
+                {t('workbench:notesWorkspace.tree.retry', { defaultValue: '重试' })}
+              </DsButton>
+            )}
           </div>
         ) : sortedRows.length === 0 ? (
           <div className="ncb-empty">
@@ -1234,8 +1246,7 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
             onDragStart={handleDndStart}
             onDragEnd={handleDndEnd}
             onDragCancel={() => {
-              setHtmlDraggingId(null);
-              setHtmlDropColumn(null);
+              setActiveDragId(null);
             }}
           >
             <div className="ncb-kanban">
@@ -1251,8 +1262,7 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
                   activeNoteId={activeNoteId}
                   canEdit={canEdit}
                   savingIds={savingIds}
-                  htmlDraggingId={htmlDraggingId}
-                  isHtmlDropTarget={htmlDropColumn === state}
+                  activeDragId={activeDragId}
                   masteryLabels={masteryLabels}
                   uncategorizedLabel={uncategorizedCourseLabel}
                   getMoveAriaLabel={(noteName) =>
@@ -1263,16 +1273,6 @@ export const NotesCourseBaseView: React.FC<NotesCourseBaseViewProps> = ({
                   }
                   onOpen={onOpenNote}
                   onSelectMastery={handleMoveToMastery}
-                  onHtmlDragStart={setHtmlDraggingId}
-                  onHtmlDragEnd={() => {
-                    setHtmlDraggingId(null);
-                    setHtmlDropColumn(null);
-                  }}
-                  onHtmlDragEnterColumn={setHtmlDropColumn}
-                  onHtmlDragLeaveColumn={(col) =>
-                    setHtmlDropColumn((curr) => (curr === col ? null : curr))
-                  }
-                  onHtmlDropOnColumn={handleHtmlDrop}
                 />
               ))}
             </div>

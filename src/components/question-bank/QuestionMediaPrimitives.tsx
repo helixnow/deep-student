@@ -14,7 +14,11 @@ import { DsButton } from '@/components/ui/DsButton';
 import { MarkdownRenderer } from '@/features/chat/components/renderers';
 import { LatexText } from '@/components/LatexText';
 import { QUESTION_IMAGE_LOAD_ERROR } from '@/components/questionImageLoader';
-import { isSourceQuestionImage, type QuestionImage } from '@/api/questionBankApi';
+import {
+  isAnswerQuestionImage,
+  isSourceQuestionImage,
+  type QuestionImage,
+} from '@/api/questionBankApi';
 
 /** 内联放大预览图片：点击在题目区内展开/收起，不使用遮罩层灯箱 */
 export const InlineZoomImage: React.FC<{
@@ -153,7 +157,7 @@ export const QuestionImagesSection: React.FC<{
 }) => {
   if (images.length === 0) return null;
   // 新数据用 role 区分题干/材料/选项图与来源截图；答案图仅在答案区渲染，避免未提交前剧透
-  const confirmedImages = images.filter(img => !isSourceQuestionImage(img) && img.role !== 'answer');
+  const confirmedImages = images.filter(img => !isSourceQuestionImage(img) && !isAnswerQuestionImage(img));
   const sourceImages = images.filter(img => isSourceQuestionImage(img));
   if (confirmedImages.length === 0 && sourceImages.length === 0) return null;
   return (
@@ -197,7 +201,7 @@ export const QuestionAnswerImagesBlock: React.FC<{
   placeholderClassName = 'h-24',
   iconSize = 18,
 }) => {
-  const answerImages = images.filter((img) => img.role === 'answer');
+  const answerImages = images.filter((img) => isAnswerQuestionImage(img));
   if (answerImages.length === 0) return null;
   return (
     <div className="mt-2 grid grid-cols-1 gap-2" data-testid="qbank-answer-images">

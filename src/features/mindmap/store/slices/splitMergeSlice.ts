@@ -11,7 +11,9 @@ import { flattenVisibleNodes } from '../../utils/node/traverse';
 import {
   MAX_MINDMAP_NODES,
   countNodes,
-  buildNodeIndex,
+  getCachedNodeIndex,
+  collectSteinerAncestorIds,
+  resolveDraftNodesById,
   pruneAssociationsForRemovedNodes,
   resolveDraftBlankRanges,
   shiftBlankRanges,
@@ -324,15 +326,21 @@ export const createSplitMergeSlice: MindMapSliceCreator<
 
     toggleCompleted: (nodeIds: string[]) => {
       const { document } = get();
-      const nodeIndex = buildNodeIndex(document.root);
+      const nodeIndex = getCachedNodeIndex(document.root);
       const uniqueIds = Array.from(new Set(nodeIds)).filter((id) => nodeIndex.nodeById.has(id));
       if (uniqueIds.length === 0) return;
       const markCompleted = !uniqueIds.every(
         (id) => nodeIndex.nodeById.get(id)?.completed === true,
       );
 
+      const targetIdSet = new Set(uniqueIds);
+      const steinerAncestors = collectSteinerAncestorIds(nodeIndex, targetIdSet);
       applyMutation((state) => {
-        const liveNodeById = buildNodeIndex(state.document.root).nodeById;
+        const liveNodeById = resolveDraftNodesById(
+          state.document.root,
+          targetIdSet,
+          steinerAncestors,
+        );
         for (const id of uniqueIds) {
           const node = liveNodeById.get(id);
           if (node) {

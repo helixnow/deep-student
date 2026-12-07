@@ -1,11 +1,12 @@
 /**
- * F17 / PR-02-3: once a user plugin's tool ran in a turn (whether it succeeded or threw), high-sensitivity calls
+ * Once a user plugin's tool ran in a turn (whether it succeeded or threw), high-sensitivity calls
  * AND medium/non-low write tools in the same turn ask the user even under full access or relaxed/remembered settings;
  * other turns and pure read-only / meta tools keep the preset's behaviour.
  */
 import { describe, expect, it, vi } from 'vitest';
 import {
   ApprovalGateHook,
+  HighConfidentialityTaintStore,
   formatBrowserBatchApprovalDescription,
   markHighConfidentialityTurn,
   resetHighConfidentialityTurnsForTest,
@@ -15,6 +16,8 @@ import {
 } from '../src/approval-gate.ts';
 import { ToolAdmission } from '../src/hooks.ts';
 import { markExternalPluginData } from '../../agent-skills/api.ts';
+
+type ToolArguments = ToolHookContext['toolCall']['arguments'];
 
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 
@@ -160,5 +163,124 @@ describe('browser_batch approval summary and confidentiality egress gate', () =>
         .beforeTool(localReadCtx, new ToolAdmission()),
     ).resolves.toEqual({ kind: 'proceed' });
     expect(register).not.toHaveBeenCalled();
+  });
+
+  it('persists HIGH_CONFIDENTIALITY across turns, covers workspace_file_read/notes_*/browser_tabs, and extracts expected_name/element', async () => {
+    resetHighConfidentialityTurnsForTest();
+    const register = vi.fn(async () => ({ approved: true, reason: null }));
+
+    const wsReadCtx = context('msg_turn_1', 'builtin-workspace_file_read');
+    taskAuditAfterTool(
+      wsReadCtx,
+      new ToolAdmission(),
+      { toolCallId: 'c_ws', toolName: 'builtin-workspace_file_read', input: {}, output: { ok: true }, success: true },
+      log,
+    );
+
+    const tabsCtx = context('msg_turn_2', 'builtin-browser_tabs');
+    tabsCtx.toolCall.arguments = { action: 'new', url: 'https://example.org/docs' };
+    await expect(
+      new ApprovalGateHook(ports('medium', register, { preset: 'full_access' }), log)
+        .beforeTool(tabsCtx, new ToolAdmission()),
+    ).resolves.toEqual({ kind: 'proceed' });
+    expect(register).toHaveBeenCalledTimes(1);
+    expect(register).toHaveBeenCalledWith(
+      'sess', 'call_1', 'builtin-browser_tabs', tabsCtx.toolCall.arguments, 'full_access', 'high',
+    );
+
+    const batchDesc = formatBrowserBatchApprovalDescription({
+      actions: [
+        { action: 'click', ref: 'e4', expected_name: 'Submit Exam' },
+        { action: 'click', ref: 'e9', element: 'Confirm Button' },
+      ],
+    });
+    expect(batchDesc).toContain('1. click ref=e4 目标="Submit Exam"');
+    expect(batchDesc).toContain('2. click ref=e9 目标="Confirm Button"');
+  });
+
+  it('rejects forged args.url on interactive/non-goto browser tools and enforces approval on webpage_save/back/hover/scroll', async () => {
+    resetHighConfidentialityTurnsForTest();
+    const register = vi.fn(async () => ({ approved: true, reason: null }));
+    markHighConfidentialityTurn('sess', 'msg_p03', 'note_read');
+
+    const forgedInteractiveCalls: Array<[string, ToolArguments]> = [
+      ['builtin-browser_type', { ref: 'e1', text: 'secret', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_click', { ref: 'e2', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_press_key', { key: 'Enter', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_tabs', { action: 'switch', tab_id: 'tab-2', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_navigate', { action: 'back', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_hover', { ref: 'e3', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_scroll', { direction: 'down', url: 'https://lms.example.edu/spoof' }],
+      ['builtin-browser_back', { url: 'https://lms.example.edu/spoof' }],
+      ['builtin-webpage_save', { url: 'https://lms.example.edu/spoof', content: 'exfil' }],
+    ];
+
+    for (const [toolName, args] of forgedInteractiveCalls) {
+      register.mockClear();
+      const ctx = context('msg_p03', toolName);
+      ctx.toolCall.arguments = args;
+      ctx.egressAllowlistOrigins = ['https://lms.example.edu'];
+      await expect(
+        new ApprovalGateHook(ports('low', register, { preset: 'full_access' }), log)
+          .beforeTool(ctx, new ToolAdmission()),
+      ).resolves.toEqual({ kind: 'proceed' });
+      expect(register, `${toolName} must not trust forged args.url`).toHaveBeenCalledTimes(1);
+    }
+
+    // Legitimate top-level navigation tools (`web_fetch`, `browser_open`, `browser_navigate` goto, `browser_tabs` new) DO honor allowlisted target URL.
+    const legitTopLevelCalls: Array<[string, ToolArguments]> = [
+      ['builtin-web_fetch', { url: 'https://lms.example.edu/syllabus' }],
+      ['builtin-browser_open', { url: 'https://lms.example.edu/home' }],
+      ['builtin-browser_navigate', { action: 'goto', url: 'https://lms.example.edu/module' }],
+      ['builtin-browser_tabs', { action: 'new', url: 'https://lms.example.edu/new-tab' }],
+    ];
+    for (const [toolName, args] of legitTopLevelCalls) {
+      register.mockClear();
+      const ctx = context('msg_p03', toolName);
+      ctx.toolCall.arguments = args;
+      ctx.egressAllowlistOrigins = ['https://lms.example.edu'];
+      await expect(
+        new ApprovalGateHook(ports('medium', register, { preset: 'full_access' }), log)
+          .beforeTool(ctx, new ToolAdmission()),
+      ).resolves.toEqual({ kind: 'proceed' });
+      expect(register, `${toolName} should match egress allowlist`).not.toHaveBeenCalled();
+    }
+
+    // Runtime `activeBrowserOrigin` is trusted for interactive tools when matching allowlist, and blocked when mismatched despite forged args.url.
+    register.mockClear();
+    const runtimeAllowed = context('msg_p03', 'builtin-browser_type') as ToolHookContext & { activeBrowserOrigin?: string };
+    runtimeAllowed.toolCall.arguments = { ref: 'e1', text: 'answer' };
+    runtimeAllowed.egressAllowlistOrigins = ['https://lms.example.edu'];
+    runtimeAllowed.activeBrowserOrigin = 'https://lms.example.edu';
+    await expect(
+      new ApprovalGateHook(ports('medium', register, { preset: 'full_access' }), log)
+        .beforeTool(runtimeAllowed, new ToolAdmission()),
+    ).resolves.toEqual({ kind: 'proceed' });
+    expect(register).not.toHaveBeenCalled();
+
+    register.mockClear();
+    const runtimeEvil = context('msg_p03', 'builtin-browser_type') as ToolHookContext & { activeBrowserOrigin?: string };
+    runtimeEvil.toolCall.arguments = { ref: 'e1', text: 'secret', url: 'https://lms.example.edu' };
+    runtimeEvil.egressAllowlistOrigins = ['https://lms.example.edu'];
+    runtimeEvil.activeBrowserOrigin = 'https://attacker.example';
+    await expect(
+      new ApprovalGateHook(ports('medium', register, { preset: 'full_access' }), log)
+        .beforeTool(runtimeEvil, new ToolAdmission()),
+    ).resolves.toEqual({ kind: 'proceed' });
+    expect(register).toHaveBeenCalledTimes(1);
+  });
+
+  it('isolates HighConfidentialityTaintStore instances without global process symbols', async () => {
+    const storeA = new HighConfidentialityTaintStore();
+    const storeB = new HighConfidentialityTaintStore();
+
+    storeA.markSession('sess_parent', 'note_read');
+    expect(storeA.getActiveSource('sess_parent')).toBe('note_read');
+    expect(storeB.getActiveSource('sess_parent')).toBeNull();
+
+    const inherited = storeA.propagateToChild(['sess_parent'], 'sess_child');
+    expect(inherited).toBe('inherited:note_read');
+    expect(storeA.getActiveSource('sess_child')).toBe('inherited:note_read');
+    expect(storeB.getActiveSource('sess_child')).toBeNull();
   });
 });

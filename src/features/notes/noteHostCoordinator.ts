@@ -134,6 +134,7 @@ export class NoteHostCoordinator {
         }
       }
       if (!isStopped() && this.participants.get(participant.id) === participant) {
+        remoteEntry.stopHeartbeat();
         participant.invalidate();
         console.warn('[notes] lease participant recovery failed', lastError);
       }

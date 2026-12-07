@@ -7,19 +7,27 @@
  * `Resource not found: ...`) so the command boundary maps them unchanged.
  */
 import type {
-  FolderRepository, IndexStateRepository, IndexUnitRepository, ResourceRepository, NoteOwnerWrites,
+  FileRepository, FolderRepository, IndexStateRepository, IndexUnitRepository, ResourceRepository, NoteOwnerWrites,
 } from '../../vfs-repos/api.ts';
 import { NoteDatabaseError } from './errors.ts';
 
 export interface NoteResourceRepos {
   readonly noteOwnerWrites?: NoteOwnerWrites;
+  readonly files?: Pick<FileRepository, 'lookupVfsImageAsset'>;
   readonly resources: Pick<
     ResourceRepository, 'createOrReuseWithHash' | 'computeHash' | 'computeHashWithSalt'
   >;
   readonly indexStates: Pick<IndexStateRepository, 'markPending'>;
   readonly embeddingUnits: Pick<IndexUnitRepository, 'purgeIndexArtifactsByResource'>;
   readonly folders: Pick<
-    FolderRepository, 'folderExists' | 'addItemToFolder' | 'getResourceLocation' | 'removeItemByItemId'
+    FolderRepository,
+    | 'folderExists'
+    | 'addItemToFolder'
+    | 'getResourceLocation'
+    | 'removeItemByItemId'
+    | 'readActiveFolderTreeSnapshot'
+    | 'listActiveItemAncestorTitles'
+    | 'listActiveItemOrderByFolder'
   >;
 }
 

@@ -13,13 +13,18 @@ vi.mock('@floating-ui/dom', () => ({
   shift: vi.fn(() => ({ name: 'shift' })),
 }));
 
+import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
 import {
   cancelWikilinkPreview,
+  closeAllPinnedWikilinkPreviews,
+  closePinnedWikilinkPreview,
   hideWikilinkPreviewNow,
+  pinCurrentWikilinkPreview,
+  retainWikilinkPreviewHost,
   scheduleWikilinkPreview,
   WIKILINK_PREVIEW_SHOW_DELAY_MS,
 } from '../hoverPreview';
-import { renderPreviewMarkdown } from '../renderPreviewMarkdown';
+import { renderPreviewMarkdown, renderPreviewMarkdownAsync } from '../renderPreviewMarkdown';
 
 function parseHtml(html: string): HTMLDivElement {
   const container = document.createElement('div');
@@ -104,7 +109,7 @@ describe('renderPreviewMarkdown', () => {
     expect(dom.querySelector('pre mark')).toBeNull();
   });
 
-  it('renders inline and block KaTeX while guarding escaped dollars, currency, and inline code', () => {
+  it('renders inline and block KaTeX while guarding escaped dollars, currency, and inline code', async () => {
     const md = [
       'Einstein: $E = mc^2$ and escaped \\$5 to \\$10, plus currency $5 and $10.',
       'Code stays raw: `$a + b$` and `$$c + d$$`.',
@@ -116,7 +121,7 @@ describe('renderPreviewMarkdown', () => {
       '$$\\sum_{i=1}^n i$$',
     ].join('\n');
 
-    const html = renderPreviewMarkdown(md);
+    const html = await renderPreviewMarkdownAsync(md);
     const dom = parseHtml(html);
 
     // Inline math rendered with KaTeX
@@ -285,6 +290,7 @@ describe('hoverPreview DOM lifecycle', () => {
 
   afterEach(() => {
     hideWikilinkPreviewNow();
+    closeAllPinnedWikilinkPreviews();
     window.dispatchEvent(new Event('blur'));
     anchor.remove();
     vi.useRealTimers();
@@ -309,18 +315,20 @@ describe('hoverPreview DOM lifecycle', () => {
     const earlyCard = document.querySelector<HTMLDivElement>('.crepe-wikilink-preview');
     expect(earlyCard === null || earlyCard.style.display === 'none').toBe(true);
 
-    // After 650ms, card renders rich content
+    // After 650ms, card loads KaTeX on demand and renders rich content
     vi.advanceTimersByTime(50);
-    await flushMicrotasks();
+    await vi.waitFor(() => {
+      const cardEl = document.querySelector<HTMLDivElement>('.crepe-wikilink-preview');
+      expect(cardEl?.style.display).toBe('flex');
+      expect(cardEl?.querySelector('.crepe-wikilink-preview__body')?.classList.contains('crepe-wikilink-preview__body--rich')).toBe(true);
+    });
 
     const card = document.querySelector<HTMLDivElement>('.crepe-wikilink-preview');
     expect(card).not.toBeNull();
-    expect(card?.style.display).toBe('flex');
     expect(card?.querySelector('.crepe-wikilink-preview__title')?.textContent).toBe('Pythagoras');
     expect(card?.querySelector('.crepe-wikilink-preview__meta')?.textContent).toBe('/math');
 
     const body = card?.querySelector('.crepe-wikilink-preview__body');
-    expect(body?.classList.contains('crepe-wikilink-preview__body--rich')).toBe(true);
     expect(body?.querySelector('h2')?.textContent).toBe('Theorem');
     expect(body?.querySelector('mark.crepe-preview-mark')?.textContent).toBe('Crucial');
     expect(body?.querySelector('.katex')).not.toBeNull();
@@ -487,5 +495,97 @@ describe('hoverPreview DOM lifecycle', () => {
     expect(card.style.display).toBe('none');
     expect(escEvent.defaultPrevented).toBe(true);
     expect(bubbleReached).toBe(false);
+  });
+
+  it('manages pinned card drag reorder, blur listener release, modal Escape non-hijack, back coordinator, and host unmount cleanup ([P1-6])', async () => {
+    loadNoteContentMock.mockImplementation(async (id: string) => `# Content of ${id}`);
+
+    const releaseHostA = retainWikilinkPreviewHost();
+
+    // Pin two reference cards: note_a then note_b
+    scheduleWikilinkPreview(anchor, 'note_a', 'Card A', { immediate: true });
+    await flushMicrotasks();
+    const pinnedA = pinCurrentWikilinkPreview()!;
+    expect(pinnedA).not.toBeNull();
+
+    scheduleWikilinkPreview(anchor, 'note_b', 'Card B', { immediate: true });
+    await flushMicrotasks();
+    const pinnedB = pinCurrentWikilinkPreview()!;
+    expect(pinnedB).not.toBeNull();
+
+    // 1. Dragging Card A brings it to the top of pinnedCards stack and releases drag listeners on window blur
+    const headerA = pinnedA.querySelector<HTMLElement>('.crepe-wikilink-preview__header')!;
+    const downEv = new Event('pointerdown', { bubbles: true, cancelable: true }) as PointerEvent;
+    Object.assign(downEv, { button: 0, clientX: 50, clientY: 50, pointerId: 3 });
+    headerA.dispatchEvent(downEv);
+    expect(pinnedA.dataset.dragging).toBe('true');
+
+    const moveEv = new Event('pointermove', { bubbles: true }) as PointerEvent;
+    Object.assign(moveEv, { clientX: 110, clientY: 95, pointerId: 3 });
+    window.dispatchEvent(moveEv);
+    const leftAfterMove = pinnedA.style.left;
+
+    // Window blur releases drag listeners cleanly
+    window.dispatchEvent(new Event('blur'));
+    expect(pinnedA.dataset.dragging).toBeUndefined();
+
+    const moveAfterBlur = new Event('pointermove', { bubbles: true }) as PointerEvent;
+    Object.assign(moveAfterBlur, { clientX: 260, clientY: 220, pointerId: 3 });
+    window.dispatchEvent(moveAfterBlur);
+    expect(pinnedA.style.left).toBe(leftAfterMove);
+
+    // 2. When a higher-layer modal dialog (`[role="dialog"]`) is open, Escape must NOT close pinned cards
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('data-state', 'open');
+    document.body.appendChild(modal);
+
+    const modalEsc = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+    window.dispatchEvent(modalEsc);
+    expect(modalEsc.defaultPrevented).toBe(false);
+    expect(document.querySelectorAll('.crepe-wikilink-preview--pinned')).toHaveLength(2);
+    modal.remove();
+
+    // 3. Without any modal open, Escape closes Card A first (because dragging reordered Card A to frontmost!)
+    const closeTopEsc = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+    window.dispatchEvent(closeTopEsc);
+    expect(closeTopEsc.defaultPrevented).toBe(true);
+    expect(pinnedA.isConnected).toBe(false);
+    expect(pinnedB.isConnected).toBe(true);
+
+    // 4. Android back coordinator (`handleAndroidBack`) closes remaining pinned Card B
+    expect(handleAndroidBack()).toBe(true);
+    expect(pinnedB.isConnected).toBe(false);
+    expect(handleAndroidBack()).toBe(false);
+
+    // 5. Re-pin a card, simulate synchronous single-pane note switch (retain B + release A in same turn),
+    //    then unmount last host B and verify automatic pinned card disposal
+    scheduleWikilinkPreview(anchor, 'note_c', 'Card C', { immediate: true });
+    await flushMicrotasks();
+    const pinnedC = pinCurrentWikilinkPreview()!;
+    expect(pinnedC.isConnected).toBe(true);
+
+    // Also test mid-drag `closePinnedWikilinkPreview` listener cleanup on a temporary card D
+    scheduleWikilinkPreview(anchor, 'note_d', 'Card D', { immediate: true });
+    await flushMicrotasks();
+    const pinnedD = pinCurrentWikilinkPreview()!;
+    const headerD = pinnedD.querySelector<HTMLElement>('.crepe-wikilink-preview__header')!;
+    const downD = new Event('pointerdown', { bubbles: true, cancelable: true }) as PointerEvent;
+    Object.assign(downD, { button: 0, clientX: 20, clientY: 20, pointerId: 9 });
+    headerD.dispatchEvent(downD);
+    closePinnedWikilinkPreview('note_d');
+    expect(pinnedD.isConnected).toBe(false);
+
+    // Synchronous note switch keeps Card C alive
+    releaseHostA();
+    const releaseHostB = retainWikilinkPreviewHost();
+    await flushMicrotasks();
+    expect(pinnedC.isConnected).toBe(true);
+
+    // Unmounting final editor host disposes hanging pinned cards automatically
+    releaseHostB();
+    await flushMicrotasks();
+    expect(pinnedC.isConnected).toBe(false);
+    expect(document.querySelectorAll('.crepe-wikilink-preview--pinned')).toHaveLength(0);
   });
 });

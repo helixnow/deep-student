@@ -12,6 +12,7 @@ const suggestion: SuggestionChange = {
 };
 
 vi.mock('react-i18next', () => ({
+  initReactI18next: { type: '3rdParty', init: () => {} },
   useTranslation: () => ({
     t: (key: string) => ({
       'essay_grading:result_section.title': 'Result',

@@ -15,7 +15,7 @@
    - **15 built-in providers** (**Settings → Model Service**): Click **Open AI Settings** to configure any of the **15 built-in providers** — including **SiliconFlow**, **OpenCode Go**, **DeepSeek**, **Alibaba Qwen**, **Zhipu AI**, **ByteDance Doubao**, **MiniMax**, **Moonshot AI**, **OpenAI**, **Codex** (ChatGPT OAuth), **Anthropic**, **Mistral**, **NVIDIA**, **Xiaomi MiMo**, and **Google Gemini**. Paste your key, click **Save API key** first, and then click **Test Connection**. *(Saved keys stay strictly isolated on your device and ask for confirmation before clearing.)*
    - **Add Provider (19 custom provider types)**: Need **OpenRouter**, **xAI (Grok)**, **Baidu ERNIE**, or a keyless local **Ollama** server (toggle **No API key required**)? Click **Add Provider** in **Settings → Model Service** and choose from **19 provider types** (including **General Adapter** and **Custom**).
    - **Import Tools** (**Settings → Model Service** or the Welcome dialog): Run a one-click local scan on Desktop for **CC Switch**, **Magpie**, **OpenCode**, **Claude Code**, and **Codex**, pick `.db` / `.sql` / `.json` / `.toml` / `.env` config or backup files (**Select Config File**), or paste `ccswitch://` deep links directly into the key box. DeepStudent automatically filters out local proxy takeover placeholders so only real upstream providers are imported, and supports incremental re-sync (**Re-sync All** / **Import Selected**) as your configs evolve.
-   - **Local coding CLIs (Desktop)**: If you already have local coding CLIs installed on Desktop (such as Claude Code, Codex CLI, or OpenCode), you can also invoke them directly inside Chat without duplicating API keys — see [02 · AI Chat, Study Spaces & Memory v2](./02-chat-and-memory-v2.md).
+   - **Local coding CLIs (Desktop)**: If you already have local coding CLIs installed on Desktop (such as Claude Code, Codex CLI, or OpenCode), you can also invoke them directly inside Chat without duplicating API keys — see [02 · AI Chat, Study Spaces & Long-Term Memory](./02-chat-and-memory-v2.md).
 3. **Start chatting immediately — even if you skipped setup**: If you open Chat before adding an API key, you will not hit a cryptic error. An inline yellow banner appears right above the message box: *"No AI model is configured yet. Connect a provider to start chatting."* Clicking **Configure AI Model** takes you straight to API settings, and pressing `Enter` before configuring keeps your typed draft safe instead of wiping it out.
 
 **What you get**: DeepStudent opens straight into your chosen starter app (Library, Chat, or Flashcards) with your AI assistant connected and ready to work on your local files.
@@ -68,7 +68,7 @@ On Desktop (and on desktop-width WebUI browsers), DeepStudent opens in **Study D
 
 **What you get**: A structured note with clickable page citations back to the paper, plus a shareable annotated PDF ready for class or your reference manager.
 
-> Learn more about split-pane citations, lecture Q&A, and Translation rollback in [03 · PDF Reading, Notes, Lectures & Translation](./03-pdf-notes-media-study-loop.md).
+> Learn more about split-pane citations, 10,000-node Mind Maps, the Built-in Study Browser, lecture Q&A, and Translation rollback in [03 · PDF Reading, Notes, Mind Maps, Study Browser, Lectures & Translation](./03-pdf-notes-media-study-loop.md).
 
 ---
 
@@ -88,7 +88,7 @@ On Desktop (and on desktop-width WebUI browsers), DeepStudent opens in **Study D
 
 **What you get**: A working workspace back in under a minute, with every note, highlight, flashcard, and review streak completely intact.
 
-> Read the full guide to zero-code `.dspack` Study Packs, AI Plugin Workshop, and Safe Mode in [05 · Plugins v2, Study Packs & Safe Mode Rescue](./05-plugins-v2-and-safe-mode.md).
+> Read the full guide to zero-code `.dspack` Study Packs, AI Plugin Workshop, and Safe Mode in [05 · Plugins, Study Packs & Safe Mode Rescue](./05-plugins-v2-and-safe-mode.md).
 
 ---
 
@@ -112,8 +112,8 @@ On Desktop (and on desktop-width WebUI browsers), DeepStudent opens in **Study D
 
 ## Where to Go Next
 
-- Set up persistent AI study rules and Memory v2 → [02 · AI Chat, Study Spaces & Memory v2](./02-chat-and-memory-v2.md)
-- Master PDF annotations, Notes backlinks, lectures, and translation → [03 · PDF Reading, Notes, Lectures & Translation](./03-pdf-notes-media-study-loop.md)
+- Set up persistent AI study rules and Long-Term Memory → [02 · AI Chat, Study Spaces & Long-Term Memory](./02-chat-and-memory-v2.md)
+- Master PDF annotations, Notes backlinks, Mind Maps, Study Browser, lectures, and translation → [03 · PDF Reading, Notes, Mind Maps, Study Browser, Lectures & Translation](./03-pdf-notes-media-study-loop.md)
 - Sync across your laptop, phone, and self-hosted WebUI → [06 · Backups, Cloud Sync, Mobile & WebUI / PWA](./06-sync-backup-mobile-webui.md)
 
-<!-- Baseline: DeepStudent v0.20.22 (2026-12-06) -->
+<!-- Baseline: DeepStudent v0.20.23 (2026-12-07) -->

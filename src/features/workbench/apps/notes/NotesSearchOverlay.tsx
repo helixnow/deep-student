@@ -10,9 +10,12 @@ import { CaretRight, CircleNotch, FileText, MagnifyingGlass, TreeStructure, X } 
 import { useTranslation } from 'react-i18next';
 import { dstu, type DstuListOptions, type DstuNode, type DstuNodeType } from '@/dstu';
 import { cn } from '@/utils/cn';
-import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { getErrorMessage as formatSystemError } from '@/utils/errorUtils';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
-import { ScrollArea } from '@/components/ui/shad/ScrollArea';
+import { DsButton } from '@/components/ui/DsButton';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { Input } from '@/components/ui/shad/Input';
+import { useImeCompositionGuard } from '@/shared/notes/imeGuard';
 import {
   BACK_PRIORITY,
   isElementVisibleForBack,
@@ -238,11 +241,12 @@ function getErrorMessage(error: unknown, fallback: string): string {
     const toUserMessage = (error as { toUserMessage?: unknown }).toUserMessage;
     if (typeof toUserMessage === 'function') {
       const message = toUserMessage.call(error);
-      if (typeof message === 'string' && message.trim()) return message;
+      if (typeof message === 'string' && message.trim()) return formatSystemError(message);
     }
   }
-  if (error instanceof Error && error.message.trim()) return error.message;
-  return fallback;
+  if (error === null || error === undefined) return fallback;
+  const formatted = formatSystemError(error);
+  return formatted && formatted.trim() ? formatted : fallback;
 }
 
 const ResourceIcon: React.FC<{ type: DstuNodeType }> = ({ type }) => (
@@ -286,6 +290,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
   const wasOpenRef = useRef(open);
   const searchSequenceRef = useRef(0);
   const overlayId = useId();
+  const imeGuard = useImeCompositionGuard();
 
   const activeMode = mode ?? uncontrolledMode;
   // 「加载更多」逐页抬高可见上限：24 条只是首屏预算而非硬顶
@@ -593,7 +598,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
   }, [displayedResults.length]);
 
   const onInputKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.defaultPrevented || isComposingKeyEvent(event) || !hasResultList) return;
+    if (event.defaultPrevented || imeGuard.shouldIgnoreKeyEvent(event) || !hasResultList) return;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       event.stopPropagation();
@@ -611,11 +616,11 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
       event.stopPropagation();
       void openResult(activeResult);
     }
-  }, [activeResult, hasResultList, moveActiveResult, openResult]);
+  }, [activeResult, hasResultList, imeGuard, moveActiveResult, openResult]);
 
   // 无遮罩悬浮面板：不做 Tab 焦点陷阱，仅保留 Escape 关闭与 Ctrl+Tab 切模式
   const onPanelKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.defaultPrevented || isComposingKeyEvent(event)) return;
+    if (event.defaultPrevented || imeGuard.shouldIgnoreKeyEvent(event)) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -627,7 +632,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
       event.stopPropagation();
       setSearchMode(activeMode === 'quick-open' ? 'full-text' : 'quick-open');
     }
-  }, [activeMode, onClose, setSearchMode]);
+  }, [activeMode, imeGuard, onClose, setSearchMode]);
 
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -719,11 +724,14 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
     >
       <div className="notes-search-overlay-input-wrap">
         <MagnifyingGlass size={17} aria-hidden="true" />
-        <input
+        <Input
           ref={inputRef}
           type="search"
           role="combobox"
+          className="border-0 bg-transparent p-0 shadow-none focus-visible:ring-0"
           value={query}
+          onCompositionStart={imeGuard.onCompositionStart}
+          onCompositionEnd={imeGuard.onCompositionEnd}
           onChange={(event) => {
             setQuery(event.target.value);
             setOpenError(null);
@@ -738,25 +746,18 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
           autoComplete="off"
         />
         {query && (
-          <button
+          <DsButton
+            variant="ghost"
+            size="sm"
+            iconOnly
             className="notes-search-overlay-clear"
-            type="button"
             onClick={() => { setQuery(''); setOpenError(null); inputRef.current?.focus(); }}
             aria-label={t('notesWorkspace.searchOverlay.clear', 'Clear search')}
             title={t('notesWorkspace.searchOverlay.clear', 'Clear search')}
           >
             <X size={14} aria-hidden="true" />
-          </button>
+          </DsButton>
         )}
-        <button
-          className="notes-search-overlay-close"
-          type="button"
-          onClick={onClose}
-          aria-label={t('notesWorkspace.searchOverlay.close', 'Close search')}
-          title={t('notesWorkspace.searchOverlay.close', 'Close search')}
-        >
-          <X size={15} aria-hidden="true" />
-        </button>
       </div>
 
       {activeOperatorChips.length > 0 && (
@@ -773,8 +774,10 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
               <span className="notes-search-overlay-active-tag-name">
                 {chip.key === 'tag' ? chip.value : chip.label}
               </span>
-              <button
-                type="button"
+              <DsButton
+                variant="ghost"
+                size="sm"
+                iconOnly
                 className="notes-search-overlay-active-tag-remove"
                 onClick={() => removeActiveOperator(chip.key, chip.value)}
                 aria-label={t('workbench:notesWorkspace.searchOverlay.removeTag', {
@@ -785,7 +788,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                 })}
               >
                 <X size={12} aria-hidden="true" />
-              </button>
+              </DsButton>
             </span>
           ))}
         </div>
@@ -796,22 +799,24 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
         role="group"
         aria-label={t('notesWorkspace.searchOverlay.modeLabel', 'Search mode')}
       >
-        <button
-          type="button"
+        <DsButton
+          variant="ghost"
+          size="sm"
           data-active={activeMode === 'quick-open' ? 'true' : undefined}
           aria-pressed={activeMode === 'quick-open'}
           onClick={() => setSearchMode('quick-open')}
         >
           {quickOpenLabel}
-        </button>
-        <button
-          type="button"
+        </DsButton>
+        <DsButton
+          variant="ghost"
+          size="sm"
           data-active={activeMode === 'full-text' ? 'true' : undefined}
           aria-pressed={activeMode === 'full-text'}
           onClick={() => setSearchMode('full-text')}
         >
           {fullTextLabel}
-        </button>
+        </DsButton>
         <span className="notes-search-overlay-taghint">
           <code>tag:</code>
           {' '}
@@ -842,15 +847,12 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
         {searchError ? (
           <div className="notes-search-overlay-message" role="alert">
             <span>{searchError}</span>
-            <button type="button" onClick={() => setSearchAttempt((attempt) => attempt + 1)}>
+            <DsButton variant="outline" size="sm" onClick={() => setSearchAttempt((attempt) => attempt + 1)}>
               {t('notesWorkspace.searchOverlay.retry', 'Retry')}
-            </button>
+            </DsButton>
           </div>
         ) : displayedResults.length > 0 ? (
-          <ScrollArea
-            applyDefaultViewportClassName={false}
-            className="notes-search-overlay-results-scroll"
-          >
+          <ScrollArea className="notes-search-overlay-results-scroll">
             <ul id={listId} className="notes-search-overlay-results" role="listbox" aria-label={searchTitle}>
               {displayedResults.map((resource, index) => {
                 const snippet = activeMode === 'full-text'
@@ -871,22 +873,23 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                       </li>
                     )}
                     <li role="presentation">
-                      <button
-                    id={`${overlayId}-notes-search-result-${index}`}
-                    type="button"
-                    role="option"
-                    tabIndex={-1}
-                    className="notes-search-overlay-result"
-                    aria-selected={selected}
-                    data-active={selected ? 'true' : undefined}
-                    data-notes-search-index={index}
-                    disabled={isOpening}
-                    draggable={!isOpening}
-                    onDragStart={(event) => onResultDragStart(event, resource)}
-                    onDragEnd={onResultDragEnd}
-                    onMouseEnter={() => setActiveIndex(index)}
-                    onClick={() => void openResult(resource)}
-                  >
+                      <DsButton
+                        variant="ghost"
+                        size="sm"
+                        id={`${overlayId}-notes-search-result-${index}`}
+                        role="option"
+                        tabIndex={-1}
+                        className="notes-search-overlay-result h-auto items-start justify-start whitespace-normal"
+                        aria-selected={selected}
+                        data-active={selected ? 'true' : undefined}
+                        data-notes-search-index={index}
+                        disabled={isOpening}
+                        draggable={!isOpening}
+                        onDragStart={(event) => onResultDragStart(event, resource)}
+                        onDragEnd={onResultDragEnd}
+                        onMouseEnter={() => setActiveIndex(index)}
+                        onClick={() => void openResult(resource)}
+                      >
                     <span className="notes-search-overlay-result-icon"><ResourceIcon type={resource.type} /></span>
                     <span className="notes-search-overlay-result-main">
                       <span className="notes-search-overlay-result-title">
@@ -921,7 +924,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                         ? t('notesWorkspace.searchOverlay.mindmap', 'Mind map')
                         : t('notesWorkspace.searchOverlay.note', 'Note')}
                     </span>
-                      </button>
+                      </DsButton>
                     </li>
                   </React.Fragment>
                 );
@@ -929,8 +932,9 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
             </ul>
             {hasMoreResults && (
               <div className="notes-search-overlay-more">
-                <button
-                  type="button"
+                <DsButton
+                  variant="ghost"
+                  size="sm"
                   className="notes-search-overlay-load-more"
                   data-notes-search-load-more
                   disabled={isSearching}
@@ -939,7 +943,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                   {isSearching
                     ? t('notesWorkspace.searchOverlay.loadingMore', 'Loading more...')
                     : t('notesWorkspace.searchOverlay.loadMore', 'Load more results')}
-                </button>
+                </DsButton>
               </div>
             )}
           </ScrollArea>

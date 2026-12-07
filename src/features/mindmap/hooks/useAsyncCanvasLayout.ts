@@ -22,6 +22,9 @@ import type {
   SemanticSpacingConfig,
 } from '../constants/layout';
 import type { CompactionLayoutConfig } from '../utils/layout/compactTree';
+import { calculatePlacedNodesBounds, type MacroLayoutConfig } from '../utils/layout/helpers';
+import type { LayoutBoundsWithMeta } from '../registry/types';
+import type { FishboneEdgeData } from '../layouts/fishbone/FishboneLayoutEngine';
 import { MAX_TREE_DEPTH } from '../utils/layout/countDescendants';
 import type {
   MindMapLayoutWorkerRequest,
@@ -81,16 +84,16 @@ function ensureMainThreadLayoutsRegistered(): void {
   }
 }
 
-function pixelAlignLayoutResult(raw: LayoutResult, pixelAlign: boolean): LayoutResult {
+export function pixelAlignLayoutResult(raw: LayoutResult, pixelAlign: boolean): LayoutResult {
   if (!pixelAlign || raw.nodes.length === 0) {
     return raw;
   }
-  let mutated = false;
+  let nodesMutated = false;
   const alignedNodes = raw.nodes.map((n) => {
     if (Number.isInteger(n.position.x) && Number.isInteger(n.position.y)) {
       return n;
     }
-    mutated = true;
+    nodesMutated = true;
     return {
       ...n,
       position: {
@@ -99,7 +102,65 @@ function pixelAlignLayoutResult(raw: LayoutResult, pixelAlign: boolean): LayoutR
       },
     };
   });
-  return mutated ? { ...raw, nodes: alignedNodes } : raw;
+
+  let edgesMutated = false;
+  const alignedEdges = raw.edges.map((edge) => {
+    if (edge.type !== 'fishbone' || !edge.data) {
+      return edge;
+    }
+    const fb = edge.data as FishboneEdgeData;
+    const roundCoord = (v: number | undefined): number | undefined => {
+      if (typeof v !== 'number' || !Number.isFinite(v) || Number.isInteger(v)) {
+        return v;
+      }
+      edgesMutated = true;
+      return Math.round(v);
+    };
+    const spineJunctionX = roundCoord(fb.spineJunctionX);
+    const spineY = roundCoord(fb.spineY);
+    const ribAttachX = roundCoord(fb.ribAttachX);
+    const ribHeaderAnchorX = roundCoord(fb.ribHeaderAnchorX);
+    const ribHeaderAnchorY = roundCoord(fb.ribHeaderAnchorY);
+    if (
+      spineJunctionX === fb.spineJunctionX &&
+      spineY === fb.spineY &&
+      ribAttachX === fb.ribAttachX &&
+      ribHeaderAnchorX === fb.ribHeaderAnchorX &&
+      ribHeaderAnchorY === fb.ribHeaderAnchorY
+    ) {
+      return edge;
+    }
+    return {
+      ...edge,
+      data: {
+        ...fb,
+        ...(spineJunctionX !== undefined ? { spineJunctionX } : {}),
+        ...(spineY !== undefined ? { spineY } : {}),
+        ...(ribAttachX !== undefined ? { ribAttachX } : {}),
+        ...(ribHeaderAnchorX !== undefined ? { ribHeaderAnchorX } : {}),
+        ...(ribHeaderAnchorY !== undefined ? { ribHeaderAnchorY } : {}),
+      },
+    };
+  });
+
+  if (!nodesMutated && !edgesMutated) {
+    return raw;
+  }
+
+  const rawBoundsMeta = raw.bounds as LayoutBoundsWithMeta;
+  const alignedBounds: LayoutBoundsWithMeta = nodesMutated
+    ? {
+        ...calculatePlacedNodesBounds(alignedNodes),
+        ...(rawBoundsMeta.truncated ? { truncated: true } : {}),
+      }
+    : raw.bounds;
+
+  return {
+    ...raw,
+    nodes: nodesMutated ? alignedNodes : raw.nodes,
+    edges: edgesMutated ? alignedEdges : raw.edges,
+    bounds: alignedBounds,
+  };
 }
 
 function computeLayoutSynchronously(
@@ -167,6 +228,7 @@ function serializeStaticConfigSignature(config: LayoutConfig): string {
   const sem = config as SemanticSpacingConfig;
   const depthCfg = (config as DepthGapScalingConfig).depthGapScaling;
   const compactCfg = (config as CompactionLayoutConfig).compactSiblings;
+  const appliedTier = (config as MacroLayoutConfig)._spacingTierApplied ?? '';
   const depthPart =
     depthCfg === false
       ? 'off'
@@ -181,6 +243,8 @@ function serializeStaticConfigSignature(config: LayoutConfig): string {
     config.nodeHeight,
     config.rootNodeHeight,
     config.direction,
+    config.spacingTier ?? 'default',
+    appliedTier,
     config.unnamedNodeLabel ?? '',
     sem.siblingGap ?? '',
     sem.levelGap ?? '',
@@ -190,16 +254,54 @@ function serializeStaticConfigSignature(config: LayoutConfig): string {
 }
 
 // ============================================================================
-// 模块级单例 Worker 多路复用调度器
+// 模块级单例 Worker 多路复用调度器（含单飞合并防 HOL 队头阻塞 + 空闲自动回收）
 // ============================================================================
 
 type PendingWorkerCallback = (response: MindMapLayoutWorkerResponse) => void;
+
+const IDLE_WORKER_TERMINATE_MS = 30_000;
 
 let sharedWorkerInstance: LayoutWorkerLike | null = null;
 let sharedWorkerFactoryRef: (() => LayoutWorkerLike) | null = null;
 let sharedWorkerBroken = false;
 let nextRequestId = 0;
+let inFlightRequestId: number | null = null;
+let mountedLayoutHookCount = 0;
+let idleWorkerTimer: ReturnType<typeof setTimeout> | null = null;
 const pendingWorkerCallbacks = new Map<number, PendingWorkerCallback>();
+const queuedRequestsByOwner = new Map<symbol, MindMapLayoutWorkerRequest>();
+
+function clearIdleWorkerTimer(): void {
+  if (idleWorkerTimer !== null) {
+    clearTimeout(idleWorkerTimer);
+    idleWorkerTimer = null;
+  }
+}
+
+function scheduleIdleWorkerReleaseIfNeeded(): void {
+  clearIdleWorkerTimer();
+  if (
+    mountedLayoutHookCount > 0 ||
+    !sharedWorkerInstance ||
+    inFlightRequestId !== null ||
+    queuedRequestsByOwner.size > 0
+  ) {
+    return;
+  }
+  idleWorkerTimer = setTimeout(() => {
+    idleWorkerTimer = null;
+    if (
+      mountedLayoutHookCount === 0 &&
+      inFlightRequestId === null &&
+      queuedRequestsByOwner.size === 0
+    ) {
+      resetSharedLayoutWorker();
+    }
+  }, IDLE_WORKER_TERMINATE_MS);
+  if (typeof (idleWorkerTimer as unknown as { unref?: () => void })?.unref === 'function') {
+    (idleWorkerTimer as unknown as { unref: () => void }).unref();
+  }
+}
 
 function createDefaultBrowserWorker(): LayoutWorkerLike {
   return new Worker(new URL('../workers/mindmapLayout.worker.ts', import.meta.url), {
@@ -209,6 +311,8 @@ function createDefaultBrowserWorker(): LayoutWorkerLike {
 }
 
 function failAllPendingRequests(reason: string): void {
+  inFlightRequestId = null;
+  queuedRequestsByOwner.clear();
   const entries = Array.from(pendingWorkerCallbacks.entries());
   pendingWorkerCallbacks.clear();
   for (let i = 0; i < entries.length; i++) {
@@ -217,7 +321,59 @@ function failAllPendingRequests(reason: string): void {
   }
 }
 
+function pumpNextQueuedWorkerRequest(): void {
+  if (
+    inFlightRequestId !== null ||
+    !sharedWorkerInstance ||
+    sharedWorkerBroken ||
+    queuedRequestsByOwner.size === 0
+  ) {
+    scheduleIdleWorkerReleaseIfNeeded();
+    return;
+  }
+  const firstEntry = queuedRequestsByOwner.entries().next().value as
+    | [symbol, MindMapLayoutWorkerRequest]
+    | undefined;
+  if (!firstEntry) {
+    return;
+  }
+  const [ownerKey, nextReq] = firstEntry;
+  queuedRequestsByOwner.delete(ownerKey);
+  if (!pendingWorkerCallbacks.has(nextReq.requestId)) {
+    pumpNextQueuedWorkerRequest();
+    return;
+  }
+  inFlightRequestId = nextReq.requestId;
+  try {
+    sharedWorkerInstance.postMessage(nextReq);
+  } catch {
+    inFlightRequestId = null;
+    sharedWorkerBroken = true;
+    failAllPendingRequests('Layout worker postMessage error');
+  }
+}
+
+function enqueueOrDispatchWorkerRequest(
+  ownerKey: symbol,
+  worker: LayoutWorkerLike,
+  request: MindMapLayoutWorkerRequest,
+): void {
+  clearIdleWorkerTimer();
+  const superseded = queuedRequestsByOwner.get(ownerKey);
+  if (superseded) {
+    pendingWorkerCallbacks.delete(superseded.requestId);
+    queuedRequestsByOwner.delete(ownerKey);
+  }
+  if (inFlightRequestId === null) {
+    inFlightRequestId = request.requestId;
+    worker.postMessage(request);
+    return;
+  }
+  queuedRequestsByOwner.set(ownerKey, request);
+}
+
 function getOrCreateSharedWorker(customFactory?: () => LayoutWorkerLike): LayoutWorkerLike | null {
+  clearIdleWorkerTimer();
   const effectiveFactory = customFactory ?? createDefaultBrowserWorker;
   if (sharedWorkerInstance && sharedWorkerFactoryRef === effectiveFactory && !sharedWorkerBroken) {
     return sharedWorkerInstance;
@@ -232,6 +388,8 @@ function getOrCreateSharedWorker(customFactory?: () => LayoutWorkerLike): Layout
     sharedWorkerInstance = null;
   }
 
+  inFlightRequestId = null;
+  queuedRequestsByOwner.clear();
   sharedWorkerBroken = false;
   sharedWorkerFactoryRef = effectiveFactory;
 
@@ -240,10 +398,15 @@ function getOrCreateSharedWorker(customFactory?: () => LayoutWorkerLike): Layout
     worker.onmessage = (event: MessageEvent<MindMapLayoutWorkerResponse>) => {
       const payload = event.data;
       if (!payload || typeof payload.requestId !== 'number') return;
+      if (inFlightRequestId === payload.requestId) {
+        inFlightRequestId = null;
+      }
       const callback = pendingWorkerCallbacks.get(payload.requestId);
-      if (!callback) return;
-      pendingWorkerCallbacks.delete(payload.requestId);
-      callback(payload);
+      if (callback) {
+        pendingWorkerCallbacks.delete(payload.requestId);
+        callback(payload);
+      }
+      pumpNextQueuedWorkerRequest();
     };
     worker.onerror = (event) => {
       if ('preventDefault' in event && typeof event.preventDefault === 'function') {
@@ -271,6 +434,7 @@ function getOrCreateSharedWorker(customFactory?: () => LayoutWorkerLike): Layout
  * 终止并重置全局单例布局 Worker（供生命周期销毁或单元测试清理使用）
  */
 export function resetSharedLayoutWorker(): void {
+  clearIdleWorkerTimer();
   if (sharedWorkerInstance) {
     try {
       sharedWorkerInstance.terminate();
@@ -281,6 +445,9 @@ export function resetSharedLayoutWorker(): void {
   }
   sharedWorkerFactoryRef = null;
   sharedWorkerBroken = false;
+  nextRequestId = 0;
+  inFlightRequestId = null;
+  queuedRequestsByOwner.clear();
   pendingWorkerCallbacks.clear();
 }
 
@@ -343,6 +510,12 @@ export function useAsyncCanvasLayout(params: UseAsyncCanvasLayoutParams): UseAsy
     pixelAlign,
   };
 
+  const ownerKeyRef = useRef<symbol | null>(null);
+  if (ownerKeyRef.current === null) {
+    ownerKeyRef.current = Symbol('mindmap-layout-owner');
+  }
+  const ownerKey = ownerKeyRef.current;
+
   const syncMemoRef = useRef<{ token: LayoutInputToken; result: LayoutResult } | null>(null);
   const stableResultRef = useRef<LayoutResult>(EMPTY_LAYOUT_RESULT);
   const activeRequestIdRef = useRef<number>(0);
@@ -353,12 +526,23 @@ export function useAsyncCanvasLayout(params: UseAsyncCanvasLayoutParams): UseAsy
     usedWorker: false,
   });
 
+  useEffect(() => {
+    mountedLayoutHookCount += 1;
+    clearIdleWorkerTimer();
+    return () => {
+      mountedLayoutHookCount = Math.max(0, mountedLayoutHookCount - 1);
+      queuedRequestsByOwner.delete(ownerKey);
+      scheduleIdleWorkerReleaseIfNeeded();
+    };
+  }, [ownerKey]);
+
   // 同步快轨：展开节点数 < 1500 或无 Worker 支持时，直接在渲染阶段 0 帧延迟计算
   let syncResult: LayoutResult | null = null;
   if (!shouldOffload) {
-    // 若此前有在途异步请求（例如用户刚刚折叠大分支使节点数降回阈值以下），立即递增令牌作废在途请求
+    // 若此前有在途异步请求（例如用户刚刚折叠大分支使节点数降回阈值以下），立即递增令牌作废在途请求与排队任务
     if (activeRequestIdRef.current !== 0) {
       pendingWorkerCallbacks.delete(activeRequestIdRef.current);
+      queuedRequestsByOwner.delete(ownerKey);
       activeRequestIdRef.current = 0;
     }
     if (syncMemoRef.current && tokensEqual(syncMemoRef.current.token, currentToken)) {
@@ -423,7 +607,7 @@ export function useAsyncCanvasLayout(params: UseAsyncCanvasLayoutParams): UseAsy
     });
 
     try {
-      worker.postMessage({
+      enqueueOrDispatchWorkerRequest(ownerKey, worker, {
         requestId,
         root,
         layoutId,
@@ -432,6 +616,10 @@ export function useAsyncCanvasLayout(params: UseAsyncCanvasLayoutParams): UseAsy
       });
     } catch {
       pendingWorkerCallbacks.delete(requestId);
+      queuedRequestsByOwner.delete(ownerKey);
+      if (inFlightRequestId === requestId) {
+        inFlightRequestId = null;
+      }
       activeRequestIdRef.current = 0;
       sharedWorkerBroken = true;
       const fallbackResult = computeLayoutSynchronously(root, layoutId, direction, config, pixelAlign);
@@ -446,6 +634,9 @@ export function useAsyncCanvasLayout(params: UseAsyncCanvasLayoutParams): UseAsy
     return () => {
       cancelled = true;
       pendingWorkerCallbacks.delete(requestId);
+      if (queuedRequestsByOwner.get(ownerKey)?.requestId === requestId) {
+        queuedRequestsByOwner.delete(ownerKey);
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 由细粒度值签名 configSig + heightsRef 精确驱动
   }, [

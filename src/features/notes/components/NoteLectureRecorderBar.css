@@ -25,7 +25,7 @@
   align-items: center;
   gap: 0.45rem;
   min-width: 0;
-  font-size: 0.8125rem;
+  font-size: var(--font-size-ui, 0.8125rem);
   line-height: 1.4;
 }
 
@@ -40,7 +40,7 @@
 
 .note-lecture-recorder-timer {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.8125rem;
+  font-size: var(--font-size-ui, 0.8125rem);
   font-variant-numeric: tabular-nums;
   font-weight: 600;
   color: hsl(var(--foreground));
@@ -49,7 +49,7 @@
 .note-lecture-recorder-meta {
   overflow: hidden;
   color: hsl(var(--muted-foreground));
-  font-size: 0.75rem;
+  font-size: var(--font-size-sm, 0.75rem);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -61,6 +61,11 @@
   gap: 0.25rem;
 }
 
+.note-lecture-recorder[data-compact='true'] .note-lecture-recorder-row {
+  flex-wrap: nowrap;
+  padding-block: 0.2rem;
+}
+
 .note-lecture-recorder-error {
   display: flex;
   align-items: center;
@@ -68,12 +73,12 @@
   margin: 0;
   padding: 0 0.625rem 0.4rem;
   color: hsl(var(--destructive));
-  font-size: 0.75rem;
+  font-size: var(--font-size-sm, 0.75rem);
   line-height: 1.35;
 }
 
 @container note-lecture-recorder (width < 520px) {
-  .note-lecture-recorder-actions {
+  .note-lecture-recorder:not([data-compact='true']) .note-lecture-recorder-actions {
     width: 100%;
     justify-content: flex-start;
   }

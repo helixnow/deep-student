@@ -15,6 +15,7 @@ import {
   ExternalHyperlink,
   Footer,
   ImageRun,
+  LevelFormat,
   LineRuleType,
   Math as DocxMath,
   MathRun,
@@ -30,6 +31,7 @@ import {
   TextRun,
   UnderlineType,
   WidthType,
+  type INumberingOptions,
   type IParagraphOptions,
   type IRunOptions,
   type ITableBordersOptions,
@@ -77,6 +79,43 @@ function arrayField(value: unknown, key: string): unknown[] {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Strip XML 1.0 invalid characters (`0x00-0x1F`, `0x7F`, `\uFFFE`, `\uFFFF`, and lone UTF-16 surrogates)
+ * from text emitted into OOXML runs/attributes so Word/WPS never rejects the `.docx` archive.
+ * Tabs/CR/LF inside single-line text runs are normalized to `' '` (`0x20`).
+ */
+export function sanitizeXml10Text(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += raw.slice(i, i + 2);
+        i += 1;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    if (code === 0xfffe || code === 0xffff || code === 0x7f) continue;
+    if (code <= 0x1f) {
+      if (code === 0x09 || code === 0x0a || code === 0x0d) out += ' ';
+      continue;
+    }
+    out += raw[i]!;
+  }
+  return out;
+}
+
+const DocxTextRun = TextRun;
+
+function safeTextRun(options: IRunOptions): TextRun {
+  if (typeof options.text === 'string') {
+    return new DocxTextRun({ ...options, text: sanitizeXml10Text(options.text) });
+  }
+  return new DocxTextRun(options);
 }
 
 /** handout.rs:151-182: fill `data` for local `src` images; failures only warn. */
@@ -143,8 +182,7 @@ const GREEK_ALIASES = new Map(
 );
 
 function latexToOmMl(latex: string): DocxMath {
-  // eslint-disable-next-line no-control-regex -- XML 1.0 valid character range
-  const xmlSafe = latex.replace(/[^\u0009\u000a\u000d\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, '\uFFFD');
+  const xmlSafe = sanitizeXml10Text(latex);
   try {
     const normalized = xmlSafe.replace(/\\(?:([A-Za-z]+)|[^])/gu, (command, name: string | undefined) => {
       if (name === 'operatorname') return '\\text';
@@ -185,14 +223,14 @@ const NONE_BORDER = { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' } as con
 
 /** Parse inline `$...$` / `$$...$$` and `[label](https://...)` when a block has plain `text` without `runs`. */
 function buildFallbackInlineChildren(value: string, baseRun: IRunOptions): RichChild[] {
-  if (value === '') return [new TextRun({ text: '', ...baseRun })];
+  if (value === '') return [safeTextRun({ text: '', ...baseRun })];
   const children: RichChild[] = [];
   const pattern = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\$\$([\s\S]+?)\$\$|\$([^\n$]+?)\$/gu;
   let cursor = 0;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(value)) !== null) {
     if (match.index > cursor) {
-      children.push(new TextRun({ text: value.slice(cursor, match.index), font: BODY_FONT, ...baseRun }));
+      children.push(safeTextRun({ text: value.slice(cursor, match.index), font: BODY_FONT, ...baseRun }));
     }
     if (match[1] !== undefined && match[2] !== undefined && URL.canParse(match[2])) {
       const href = new URL(match[2]).href;
@@ -200,7 +238,7 @@ function buildFallbackInlineChildren(value: string, baseRun: IRunOptions): RichC
         new ExternalHyperlink({
           link: href,
           children: [
-            new TextRun({
+            safeTextRun({
               text: match[1],
               font: BODY_FONT,
               ...baseRun,
@@ -216,13 +254,13 @@ function buildFallbackInlineChildren(value: string, baseRun: IRunOptions): RichC
       if (latex !== '') {
         children.push(latexToOmMl(latex));
       } else {
-        children.push(new TextRun({ text: match[0], font: BODY_FONT, ...baseRun }));
+        children.push(safeTextRun({ text: match[0], font: BODY_FONT, ...baseRun }));
       }
     }
     cursor = match.index + match[0].length;
   }
   if (cursor < value.length || children.length === 0) {
-    children.push(new TextRun({ text: value.slice(cursor), font: BODY_FONT, ...baseRun }));
+    children.push(safeTextRun({ text: value.slice(cursor), font: BODY_FONT, ...baseRun }));
   }
   return children;
 }
@@ -233,7 +271,7 @@ function buildRunsChildren(runs: unknown[], baseRun: IRunOptions): RichChild[] {
     const run = asObject(rawRun);
     if (run === null) continue;
     if (run.break === true) {
-      out.push(new TextRun({ break: 1 }));
+      out.push(safeTextRun({ break: 1 }));
       continue;
     }
     const text = strField(run, 'text');
@@ -274,7 +312,7 @@ function buildRunsChildren(runs: unknown[], baseRun: IRunOptions): RichChild[] {
         new ExternalHyperlink({
           link: normalizedHref,
           children: [
-            new TextRun({
+            safeTextRun({
               ...runOpts,
               color: '1D4ED8',
               underline: { type: UnderlineType.SINGLE, color: '1D4ED8' },
@@ -284,10 +322,10 @@ function buildRunsChildren(runs: unknown[], baseRun: IRunOptions): RichChild[] {
         }),
       );
     } else {
-      out.push(new TextRun(runOpts));
+      out.push(safeTextRun(runOpts));
     }
   }
-  return out.length > 0 ? out : [new TextRun({ text: '', font: BODY_FONT, ...baseRun })];
+  return out.length > 0 ? out : [safeTextRun({ text: '', font: BODY_FONT, ...baseRun })];
 }
 
 function renderRichParagraph(
@@ -310,6 +348,9 @@ function renderRichParagraph(
 const ZIP_EOCD_SIG = 0x0605_4b50;
 const ZIP_CENTRAL_SIG = 0x0201_4b50;
 const ZIP_LOCAL_SIG = 0x0403_4b50;
+const ZIP_DATA_DESC_SIG = 0x0807_4b50;
+const ZIP_FLAG_ENCRYPTED = 0x0001;
+const ZIP_FLAG_DATA_DESCRIPTOR = 0x0008;
 
 async function inflateDeflateRaw(compressed: Uint8Array): Promise<Uint8Array | null> {
   if (typeof DecompressionStream !== 'function') return null;
@@ -325,12 +366,65 @@ async function inflateDeflateRaw(compressed: Uint8Array): Promise<Uint8Array | n
   }
 }
 
-/** Extract normalized PNG media bytes & pixel dimensions from a minimal single-image DOCX ZIP. */
-async function extractFirstPngFromDocxZip(
+function resolveDataDescriptorPayloadEnd(
+  view: DataView,
+  dataStart: number,
+  boundaryEnd: number,
+): number | null {
+  for (let p = dataStart; p + 16 <= boundaryEnd; p += 1) {
+    if (view.getUint32(p, true) === ZIP_DATA_DESC_SIG) {
+      const declaredCompressed = view.getUint32(p + 8, true);
+      if (declaredCompressed === p - dataStart) {
+        return p;
+      }
+    }
+  }
+  if (boundaryEnd - dataStart >= 12) {
+    const unsignedDescPos = boundaryEnd - 12;
+    const declaredCompressed = view.getUint32(unsignedDescPos + 4, true);
+    if (declaredCompressed === unsignedDescPos - dataStart) {
+      return unsignedDescPos;
+    }
+  }
+  return null;
+}
+
+async function decodePngCandidate(
+  zipBytes: Uint8Array,
+  method: number,
+  dataStart: number,
+  dataEnd: number,
+): Promise<{ png: Uint8Array; width: number; height: number } | null> {
+  if (dataStart < 0 || dataEnd < dataStart || dataEnd > zipBytes.byteLength) return null;
+  const slice = zipBytes.subarray(dataStart, dataEnd);
+  let png: Uint8Array | null = null;
+  if (method === 0) {
+    png = new Uint8Array(slice.byteLength);
+    png.set(slice);
+  } else if (method === 8) {
+    png = await inflateDeflateRaw(slice);
+  }
+  if (!png || png.byteLength < 24) return null;
+  const pngView = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  // PNG magic + IHDR width/height at offsets 16..20, 20..24
+  if (pngView.getUint32(0, false) !== 0x8950_4e47) return null;
+  const width = Math.max(1, pngView.getUint32(16, false));
+  const height = Math.max(1, pngView.getUint32(20, false));
+  return { png, width, height };
+}
+
+/**
+ * Extract normalized PNG media bytes & pixel dimensions from a minimal single-image DOCX ZIP.
+ * Supports General Purpose Bit 3 (`0x0008` streaming Data Descriptor where local header sizes are 0)
+ * via Central Directory resolution and Data Descriptor boundary scanning, while rejecting encrypted entries.
+ */
+export async function extractFirstPngFromDocxZip(
   zipBytes: Uint8Array,
 ): Promise<{ png: Uint8Array; width: number; height: number } | null> {
   if (zipBytes.byteLength < 22) return null;
   const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+  const decoder = new TextDecoder();
+
   let eocdOffset = -1;
   const minPos = Math.max(0, zipBytes.byteLength - 65_557);
   for (let i = zipBytes.byteLength - 22; i >= minPos; i -= 1) {
@@ -339,49 +433,120 @@ async function extractFirstPngFromDocxZip(
       break;
     }
   }
-  if (eocdOffset < 0) return null;
-  const entryCount = view.getUint16(eocdOffset + 10, true);
-  const centralOffset = view.getUint32(eocdOffset + 16, true);
-  if (entryCount === 0xffff || centralOffset >= zipBytes.byteLength) return null;
 
-  const decoder = new TextDecoder();
-  let pos = centralOffset;
-  for (let idx = 0; idx < entryCount; idx += 1) {
-    if (pos + 46 > zipBytes.byteLength || view.getUint32(pos, true) !== ZIP_CENTRAL_SIG) return null;
-    const method = view.getUint16(pos + 10, true);
-    const compressedSize = view.getUint32(pos + 20, true);
-    const nameLen = view.getUint16(pos + 28, true);
-    const extraLen = view.getUint16(pos + 30, true);
-    const commentLen = view.getUint16(pos + 32, true);
-    const localOffset = view.getUint32(pos + 42, true);
-    if (pos + 46 + nameLen > zipBytes.byteLength) return null;
+  if (eocdOffset >= 0) {
+    const entryCount = view.getUint16(eocdOffset + 10, true);
+    const centralOffset = view.getUint32(eocdOffset + 16, true);
+    if (entryCount !== 0xffff && centralOffset < zipBytes.byteLength) {
+      interface CentralEntry {
+        name: string;
+        flags: number;
+        method: number;
+        compressedSize: number;
+        localOffset: number;
+      }
+      const entries: CentralEntry[] = [];
+      let pos = centralOffset;
+      let validCentral = true;
+      for (let idx = 0; idx < entryCount; idx += 1) {
+        if (pos + 46 > zipBytes.byteLength || view.getUint32(pos, true) !== ZIP_CENTRAL_SIG) {
+          validCentral = false;
+          break;
+        }
+        const flags = view.getUint16(pos + 8, true);
+        const method = view.getUint16(pos + 10, true);
+        const compressedSize = view.getUint32(pos + 20, true);
+        const nameLen = view.getUint16(pos + 28, true);
+        const extraLen = view.getUint16(pos + 30, true);
+        const commentLen = view.getUint16(pos + 32, true);
+        const localOffset = view.getUint32(pos + 42, true);
+        if (pos + 46 + nameLen > zipBytes.byteLength) {
+          validCentral = false;
+          break;
+        }
+        const name = decoder.decode(zipBytes.subarray(pos + 46, pos + 46 + nameLen)).replace(/\\/g, '/');
+        entries.push({ name, flags, method, compressedSize, localOffset });
+        pos += 46 + nameLen + extraLen + commentLen;
+      }
 
-    const name = decoder.decode(zipBytes.subarray(pos + 46, pos + 46 + nameLen)).replace(/\\/g, '/');
-    pos += 46 + nameLen + extraLen + commentLen;
+      if (validCentral) {
+        const sortedBoundaries = [
+          ...new Set([...entries.map((entry) => entry.localOffset), centralOffset]),
+        ].sort((a, b) => a - b);
 
-    if (!name.startsWith('word/media/') || !name.endsWith('.png')) continue;
-    if (localOffset + 30 > zipBytes.byteLength || view.getUint32(localOffset, true) !== ZIP_LOCAL_SIG) return null;
-    const localNameLen = view.getUint16(localOffset + 26, true);
-    const localExtraLen = view.getUint16(localOffset + 28, true);
-    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
-    const dataEnd = dataStart + compressedSize;
+        for (const entry of entries) {
+          if (!entry.name.startsWith('word/media/') || !entry.name.endsWith('.png')) continue;
+          if (
+            entry.localOffset + 30 > zipBytes.byteLength
+            || view.getUint32(entry.localOffset, true) !== ZIP_LOCAL_SIG
+          ) {
+            return null;
+          }
+          const localFlags = view.getUint16(entry.localOffset + 6, true);
+          const localMethod = view.getUint16(entry.localOffset + 8, true);
+          const localCompressedSize = view.getUint32(entry.localOffset + 18, true);
+          const localNameLen = view.getUint16(entry.localOffset + 26, true);
+          const localExtraLen = view.getUint16(entry.localOffset + 28, true);
+          const combinedFlags = entry.flags | localFlags;
+          if ((combinedFlags & ZIP_FLAG_ENCRYPTED) !== 0) return null;
+
+          const dataStart = entry.localOffset + 30 + localNameLen + localExtraLen;
+          if (dataStart > zipBytes.byteLength) return null;
+
+          const nextBoundary = sortedBoundaries.find((offset) => offset > entry.localOffset) ?? centralOffset;
+          const hasDataDescriptor = (combinedFlags & ZIP_FLAG_DATA_DESCRIPTOR) !== 0;
+          const method = entry.method || localMethod;
+
+          let dataEnd: number | null = null;
+          if (entry.compressedSize > 0 && entry.compressedSize !== 0xffff_ffff) {
+            dataEnd = dataStart + entry.compressedSize;
+          } else if (!hasDataDescriptor) {
+            dataEnd = dataStart + localCompressedSize;
+          } else {
+            dataEnd = resolveDataDescriptorPayloadEnd(view, dataStart, Math.min(nextBoundary, zipBytes.byteLength));
+          }
+          if (dataEnd === null || dataEnd > nextBoundary || dataEnd > zipBytes.byteLength) return null;
+
+          const decoded = await decodePngCandidate(zipBytes, method, dataStart, dataEnd);
+          if (decoded !== null) return decoded;
+          return null;
+        }
+        return null;
+      }
+    }
+  }
+
+  // Fallback for streaming ZIP buffers without EOCD: scan Local File Headers sequentially.
+  let cursor = 0;
+  while (cursor + 30 <= zipBytes.byteLength && view.getUint32(cursor, true) === ZIP_LOCAL_SIG) {
+    const localFlags = view.getUint16(cursor + 6, true);
+    if ((localFlags & ZIP_FLAG_ENCRYPTED) !== 0) return null;
+    const method = view.getUint16(cursor + 8, true);
+    const localCompressedSize = view.getUint32(cursor + 18, true);
+    const nameLen = view.getUint16(cursor + 26, true);
+    const extraLen = view.getUint16(cursor + 28, true);
+    const headerEnd = cursor + 30 + nameLen + extraLen;
+    if (headerEnd > zipBytes.byteLength) return null;
+    const name = decoder.decode(zipBytes.subarray(cursor + 30, cursor + 30 + nameLen)).replace(/\\/g, '/');
+    const hasDataDescriptor = (localFlags & ZIP_FLAG_DATA_DESCRIPTOR) !== 0;
+
+    let dataEnd: number | null = null;
+    let nextEntryPos: number;
+    if (!hasDataDescriptor) {
+      dataEnd = headerEnd + localCompressedSize;
+      nextEntryPos = dataEnd;
+    } else {
+      dataEnd = resolveDataDescriptorPayloadEnd(view, headerEnd, zipBytes.byteLength);
+      if (dataEnd === null) return null;
+      const hasSig = dataEnd + 16 <= zipBytes.byteLength && view.getUint32(dataEnd, true) === ZIP_DATA_DESC_SIG;
+      nextEntryPos = dataEnd + (hasSig ? 16 : 12);
+    }
     if (dataEnd > zipBytes.byteLength) return null;
 
-    const slice = zipBytes.subarray(dataStart, dataEnd);
-    let png: Uint8Array | null = null;
-    if (method === 0) {
-      png = new Uint8Array(slice.byteLength);
-      png.set(slice);
-    } else if (method === 8) {
-      png = await inflateDeflateRaw(slice);
+    if (name.startsWith('word/media/') && name.endsWith('.png')) {
+      return decodePngCandidate(zipBytes, method, headerEnd, dataEnd);
     }
-    if (!png || png.byteLength < 24) return null;
-    const pngView = new DataView(png.buffer, png.byteOffset, png.byteLength);
-    // PNG magic + IHDR width/height at offsets 16..20, 20..24
-    if (pngView.getUint32(0, false) !== 0x8950_4e47) return null;
-    const width = Math.max(1, pngView.getUint32(16, false));
-    const height = Math.max(1, pngView.getUint32(20, false));
-    return { png, width, height };
+    cursor = nextEntryPos;
   }
   return null;
 }
@@ -392,8 +557,8 @@ async function renderImageBlock(
   writer: Pick<NativeOfficeWriter, 'generateDocx'>,
 ): Promise<Paragraph[]> {
   const data = strField(block, 'data').trim();
-  const alt = strField(block, 'alt').trim();
-  const caption = strField(block, 'caption').trim();
+  const alt = sanitizeXml10Text(strField(block, 'alt')).trim();
+  const caption = sanitizeXml10Text(strField(block, 'caption')).trim();
   const paragraphs: Paragraph[] = [];
 
   let extracted: { png: Uint8Array; width: number; height: number } | null = null;
@@ -410,7 +575,7 @@ async function renderImageBlock(
         alignment: AlignmentType.CENTER,
         spacing: { before: 80, after: caption ? 40 : 120 },
         children: [
-          new TextRun({
+          safeTextRun({
             text: alt === '' ? '[image]' : `[${alt}]`,
             font: BODY_FONT,
             size: 20,
@@ -447,7 +612,7 @@ async function renderImageBlock(
         alignment: AlignmentType.CENTER,
         spacing: { after: 140 },
         children: [
-          new TextRun({
+          safeTextRun({
             text: caption,
             font: BODY_FONT,
             size: 19,
@@ -465,8 +630,8 @@ function renderCalloutTable(block: JsonObject, widthTwips: number, isEnglish: bo
   const kind = strField(block, 'calloutType') || 'note';
   const palette = CALLOUT_PALETTE[kind] ?? DEFAULT_CALLOUT_PALETTE;
   const fallbackTitle = isEnglish ? 'Note' : '提示';
-  const title = strField(block, 'title').trim() || fallbackTitle;
-  const bodyText = strField(block, 'text');
+  const title = sanitizeXml10Text(strField(block, 'title')).trim() || fallbackTitle;
+  const bodyText = sanitizeXml10Text(strField(block, 'text'));
   const hasBody = bodyText.trim() !== '' || Array.isArray(field(block, 'runs'));
 
   const cellChildren: Paragraph[] = [
@@ -474,7 +639,7 @@ function renderCalloutTable(block: JsonObject, widthTwips: number, isEnglish: bo
       keepNext: hasBody,
       spacing: { before: 20, after: hasBody ? 60 : 20, line: 300, lineRule: LineRuleType.AT_LEAST },
       children: [
-        new TextRun({
+        safeTextRun({
           text: title,
           font: BODY_FONT,
           bold: true,
@@ -525,8 +690,8 @@ function renderCalloutTable(block: JsonObject, widthTwips: number, isEnglish: bo
 
 function renderCodeTable(block: JsonObject, widthTwips: number): Table {
   const codeText = strField(block, 'text').replace(/\t/g, '    ');
-  const lang = strField(block, 'lang').trim();
-  const rawLines = codeText.split(/\r?\n/u);
+  const lang = sanitizeXml10Text(strField(block, 'lang')).trim();
+  const rawLines = codeText.split(/\r?\n/u).map((line) => sanitizeXml10Text(line));
   if (rawLines.length > 1 && rawLines[rawLines.length - 1] === '') rawLines.pop();
 
   const paragraphs: Paragraph[] = [];
@@ -536,7 +701,7 @@ function renderCodeTable(block: JsonObject, widthTwips: number): Table {
         keepNext: true,
         spacing: { after: 60 },
         children: [
-          new TextRun({
+          safeTextRun({
             text: lang.toUpperCase(),
             font: CODE_FONT,
             size: 16,
@@ -558,7 +723,7 @@ function renderCodeTable(block: JsonObject, widthTwips: number): Table {
           lineRule: LineRuleType.AT_LEAST,
         },
         children: [
-          new TextRun({
+          safeTextRun({
             text: rawLines[i] === '' ? ' ' : rawLines[i],
             font: CODE_FONT,
             size: 19,
@@ -599,14 +764,14 @@ function renderCodeTable(block: JsonObject, widthTwips: number): Table {
 
 function renderDataTable(block: JsonObject, widthTwips: number): DocElement[] {
   const out: DocElement[] = [];
-  const caption = strField(block, 'caption').trim();
+  const caption = sanitizeXml10Text(strField(block, 'caption')).trim();
   if (caption !== '') {
     out.push(
       new Paragraph({
         alignment: AlignmentType.CENTER,
         keepNext: true,
         spacing: { before: 120, after: 60 },
-        children: [new TextRun({ text: caption, font: BODY_FONT, bold: true, size: 20, color: '18181B' })],
+        children: [safeTextRun({ text: caption, font: BODY_FONT, bold: true, size: 20, color: '18181B' })],
       }),
     );
   }
@@ -690,11 +855,72 @@ function renderDataTable(block: JsonObject, widthTwips: number): DocElement[] {
   return out;
 }
 
-function renderListBlock(block: JsonObject): Paragraph[] {
+const BULLET_LIST_REF = 'ds-bullet-list';
+const ORDERED_LIST_REF = 'ds-ordered-list';
+
+function buildDocumentNumbering(): INumberingOptions {
+  const bulletGlyphs = ['\u2022', '\u25E6', '\u25AA', '\u2022', '\u25E6', '\u25AA'];
+  const orderedFormats = [
+    LevelFormat.DECIMAL,
+    LevelFormat.LOWER_LETTER,
+    LevelFormat.LOWER_ROMAN,
+    LevelFormat.DECIMAL,
+    LevelFormat.LOWER_LETTER,
+    LevelFormat.LOWER_ROMAN,
+  ];
+  return {
+    config: [
+      {
+        reference: BULLET_LIST_REF,
+        levels: bulletGlyphs.map((glyph, level) => ({
+          level,
+          format: LevelFormat.BULLET,
+          text: glyph,
+          alignment: AlignmentType.LEFT,
+          style: {
+            paragraph: {
+              indent: { left: 360 * (level + 1), hanging: 260 },
+            },
+            run: {
+              font: BODY_FONT,
+              size: 22,
+              color: '3F3F46',
+            },
+          },
+        })),
+      },
+      {
+        reference: ORDERED_LIST_REF,
+        levels: orderedFormats.map((format, level) => ({
+          level,
+          format,
+          text: `%${level + 1}.`,
+          alignment: AlignmentType.LEFT,
+          style: {
+            paragraph: {
+              indent: { left: 360 * (level + 1), hanging: 260 },
+            },
+            run: {
+              font: BODY_FONT,
+              size: 22,
+              color: '3F3F46',
+            },
+          },
+        })),
+      },
+    ],
+  };
+}
+
+function renderListBlock(block: JsonObject, allocateOrderedInstance: () => number): Paragraph[] {
   const richItems = field(block, 'richItems');
   const orderedTop = boolField(block, 'ordered');
-  const bullets = ['• ', '◦ ', '▪ '];
   const out: Paragraph[] = [];
+  let orderedInstance: number | null = null;
+  const ensureOrderedInstance = (): number => {
+    if (orderedInstance === null) orderedInstance = allocateOrderedInstance();
+    return orderedInstance;
+  };
 
   if (Array.isArray(richItems) && richItems.length > 0) {
     for (let idx = 0; idx < richItems.length; idx += 1) {
@@ -702,54 +928,54 @@ function renderListBlock(block: JsonObject): Paragraph[] {
       if (item === null) continue;
       const depth = typeof item.depth === 'number' && item.depth >= 0 ? Math.min(5, Math.trunc(item.depth)) : 0;
       const isOrdered = item.ordered === true;
-      const orderNum = typeof item.index === 'number' ? item.index : idx + 1;
       const checked = item.checked;
-      const prefix = checked === true
-        ? '☑ '
-        : checked === false
-          ? '☐ '
-          : isOrdered
-            ? `${orderNum}. `
-            : bullets[depth % bullets.length];
 
       const runs = field(item, 'runs');
       const bodyChildren = Array.isArray(runs) && runs.length > 0
         ? buildRunsChildren(runs, { size: 22, color: '18181B' })
         : buildFallbackInlineChildren(strField(item, 'text'), { size: 22, color: '18181B' });
 
-      out.push(
-        new Paragraph({
-          indent: { left: 360 * (depth + 1), hanging: 260 },
-          spacing: { after: 70, line: 320, lineRule: LineRuleType.AT_LEAST },
-          children: [
-            new TextRun({ text: prefix, font: BODY_FONT, size: 22, color: '3F3F46' }),
-            ...bodyChildren,
-          ],
-        }),
-      );
+      if (checked === true || checked === false) {
+        const checkPrefix = checked ? '☑ ' : '☐ ';
+        out.push(
+          new Paragraph({
+            indent: { left: 360 * (depth + 1), hanging: 260 },
+            spacing: { after: 70, line: 320, lineRule: LineRuleType.AT_LEAST },
+            children: [
+              safeTextRun({ text: checkPrefix, font: BODY_FONT, size: 22, color: '3F3F46' }),
+              ...bodyChildren,
+            ],
+          }),
+        );
+      } else {
+        out.push(
+          new Paragraph({
+            numbering: isOrdered
+              ? { reference: ORDERED_LIST_REF, level: depth, instance: ensureOrderedInstance() }
+              : { reference: BULLET_LIST_REF, level: depth },
+            spacing: { after: 70, line: 320, lineRule: LineRuleType.AT_LEAST },
+            children: bodyChildren,
+          }),
+        );
+      }
     }
     return out;
   }
 
   const items = arrayField(block, 'items');
-  items.forEach((rawItem, index) => {
+  items.forEach((rawItem) => {
     const rawStr = typeof rawItem === 'string' ? rawItem : '';
     const leadingSpaces = rawStr.match(/^ +/)?.[0].length ?? 0;
     const depth = Math.min(5, Math.floor(leadingSpaces / 4));
     const trimmed = rawStr.trim().replace(/^–\s+/, '');
-    const prefix = depth > 0
-      ? bullets[depth % bullets.length]
-      : orderedTop
-        ? `${index + 1}. `
-        : '• ';
+    const isOrdered = depth === 0 && orderedTop;
     out.push(
       new Paragraph({
-        indent: { left: 360 * (depth + 1), hanging: 260 },
+        numbering: isOrdered
+          ? { reference: ORDERED_LIST_REF, level: depth, instance: ensureOrderedInstance() }
+          : { reference: BULLET_LIST_REF, level: depth },
         spacing: { after: 70, line: 320, lineRule: LineRuleType.AT_LEAST },
-        children: [
-          new TextRun({ text: prefix, font: BODY_FONT, size: 22, color: '3F3F46' }),
-          ...buildFallbackInlineChildren(trimmed, { size: 22, color: '18181B' }),
-        ],
+        children: buildFallbackInlineChildren(trimmed, { size: 22, color: '18181B' }),
       }),
     );
   });
@@ -761,6 +987,7 @@ async function renderFlowBlocks(
   widthTwips: number,
   isEnglish: boolean,
   writer: Pick<NativeOfficeWriter, 'generateDocx'>,
+  allocateOrderedInstance: () => number,
 ): Promise<DocElement[]> {
   const children: DocElement[] = [];
   const headingSizes: Record<number, number> = { 1: 34, 2: 29, 3: 25, 4: 23, 5: 22, 6: 21 };
@@ -850,7 +1077,7 @@ async function renderFlowBlocks(
         children.push(new Paragraph({ spacing: { after: 90 }, children: [] }));
         break;
       case 'list':
-        children.push(...renderListBlock(block));
+        children.push(...renderListBlock(block, allocateOrderedInstance));
         break;
       case 'table':
         children.push(...renderDataTable(block, widthTwips));
@@ -936,6 +1163,7 @@ function extractSectionCueTerms(sectionBlocks: JsonObject[]): string[] {
 
 interface CornellSection {
   cueHeading: string;
+  cueHeadingBlock: JsonObject | null;
   blocks: JsonObject[];
 }
 
@@ -963,7 +1191,7 @@ function buildCornellGridTable(
         children: [
           new Paragraph({
             spacing: { after: 0 },
-            children: [new TextRun({ text: headerCues, font: BODY_FONT, bold: true, size: 20, color: '334155' })],
+            children: [safeTextRun({ text: headerCues, font: BODY_FONT, bold: true, size: 20, color: '334155' })],
           }),
         ],
       }),
@@ -974,7 +1202,7 @@ function buildCornellGridTable(
         children: [
           new Paragraph({
             spacing: { after: 0 },
-            children: [new TextRun({ text: headerNotes, font: BODY_FONT, bold: true, size: 20, color: '334155' })],
+            children: [safeTextRun({ text: headerNotes, font: BODY_FONT, bold: true, size: 20, color: '334155' })],
           }),
         ],
       }),
@@ -983,21 +1211,32 @@ function buildCornellGridTable(
 
   const bodyRows: TableRow[] = sections.map((sec, idx) => {
     const cueChildren: Paragraph[] = [];
-    if (sec.cueHeading !== '') {
-      cueChildren.push(
-        new Paragraph({
-          spacing: { after: 80, line: 300, lineRule: LineRuleType.AT_LEAST },
-          children: [
-            new TextRun({
-              text: sec.cueHeading,
-              font: BODY_FONT,
-              bold: true,
-              size: 21,
-              color: '0F172A',
-            }),
-          ],
-        }),
-      );
+    const cueHeadingRuns = sec.cueHeadingBlock !== null ? field(sec.cueHeadingBlock, 'runs') : undefined;
+    if (sec.cueHeading !== '' || (Array.isArray(cueHeadingRuns) && cueHeadingRuns.length > 0)) {
+      if (sec.cueHeadingBlock !== null && Array.isArray(cueHeadingRuns) && cueHeadingRuns.length > 0) {
+        cueChildren.push(
+          renderRichParagraph(
+            sec.cueHeadingBlock,
+            { bold: true, size: 21, color: '0F172A' },
+            { spacing: { after: 80, line: 300, lineRule: LineRuleType.AT_LEAST } },
+          ),
+        );
+      } else {
+        cueChildren.push(
+          new Paragraph({
+            spacing: { after: 80, line: 300, lineRule: LineRuleType.AT_LEAST },
+            children: [
+              safeTextRun({
+                text: sec.cueHeading,
+                font: BODY_FONT,
+                bold: true,
+                size: 21,
+                color: '0F172A',
+              }),
+            ],
+          }),
+        );
+      }
     }
     const cueTerms = extractSectionCueTerms(sec.blocks);
     for (const term of cueTerms) {
@@ -1007,8 +1246,8 @@ function buildCornellGridTable(
           indent: { left: 180, hanging: 140 },
           spacing: { after: 50, line: 270, lineRule: LineRuleType.AT_LEAST },
           children: [
-            new TextRun({ text: '• ', font: BODY_FONT, size: 19, color: '64748B' }),
-            new TextRun({ text: term, font: BODY_FONT, size: 19, color: '334155' }),
+            safeTextRun({ text: '• ', font: BODY_FONT, size: 19, color: '64748B' }),
+            safeTextRun({ text: term, font: BODY_FONT, size: 19, color: '334155' }),
           ],
         }),
       );
@@ -1080,14 +1319,14 @@ function buildCornellSummaryTable(summaryHeader: string, summaryPrompt: string, 
                 keepNext: true,
                 spacing: { after: 50 },
                 children: [
-                  new TextRun({ text: summaryHeader, font: BODY_FONT, bold: true, size: 21, color: '0F172A' }),
+                  safeTextRun({ text: summaryHeader, font: BODY_FONT, bold: true, size: 21, color: '0F172A' }),
                 ],
               }),
               new Paragraph({
                 keepNext: true,
                 spacing: { after: 100 },
                 children: [
-                  new TextRun({ text: summaryPrompt, font: BODY_FONT, italics: true, size: 18, color: '64748B' }),
+                  safeTextRun({ text: summaryPrompt, font: BODY_FONT, italics: true, size: 18, color: '64748B' }),
                 ],
               }),
               new Paragraph({ border: { bottom: ruledLine }, spacing: { before: 180, after: 60 }, children: [] }),
@@ -1110,9 +1349,9 @@ function buildPageFooter(template: string): Footer {
       new Paragraph({
         alignment: AlignmentType.RIGHT,
         children: [
-          ...(prefix ? [new TextRun({ text: prefix, font: BODY_FONT, size: 18, color: '71717A' })] : []),
-          new TextRun({ children: [PageNumber.CURRENT], font: BODY_FONT, size: 18, color: '71717A' }),
-          ...(suffix ? [new TextRun({ text: suffix, font: BODY_FONT, size: 18, color: '71717A' })] : []),
+          ...(prefix ? [safeTextRun({ text: prefix, font: BODY_FONT, size: 18, color: '71717A' })] : []),
+          safeTextRun({ children: [PageNumber.CURRENT], font: BODY_FONT, size: 18, color: '71717A' }),
+          ...(suffix ? [safeTextRun({ text: suffix, font: BODY_FONT, size: 18, color: '71717A' })] : []),
         ],
       }),
     ],
@@ -1137,12 +1376,17 @@ async function generateRichDocxV2(
       : '用自己的话概括本节主线、易错边界与待巩固问题：');
   const footerTemplate = strField(labels, 'pageFooterTemplate') || (isEnglish ? 'Page {{current}}' : '第 {{current}} 页');
 
-  const title = strField(specObj, 'title').trim();
-  const subtitle = strField(specObj, 'subtitle').trim();
-  const date = strField(specObj, 'date').trim();
+  const title = sanitizeXml10Text(strField(specObj, 'title')).trim();
+  const subtitle = sanitizeXml10Text(strField(specObj, 'subtitle')).trim();
+  const date = sanitizeXml10Text(strField(specObj, 'date')).trim();
   const rawBlocks = arrayField(specObj, 'blocks');
 
   const children: DocElement[] = [];
+  let nextOrderedListInstance = 0;
+  const allocateOrderedInstance = (): number => {
+    nextOrderedListInstance += 1;
+    return nextOrderedListInstance;
+  };
 
   if (isCornell) {
     const totalW = 9386; // A4 11906 - 2 * 1260 twips (~165.5mm)
@@ -1159,7 +1403,7 @@ async function generateRichDocxV2(
           border: subtitle || date
             ? undefined
             : { bottom: { style: BorderStyle.SINGLE, size: 12, color: '0F172A', space: 6 } },
-          children: [new TextRun({ text: title, font: BODY_FONT, bold: true, size: 38, color: '0F172A' })],
+          children: [safeTextRun({ text: title, font: BODY_FONT, bold: true, size: 38, color: '0F172A' })],
         }),
       );
     }
@@ -1170,7 +1414,7 @@ async function generateRichDocxV2(
           keepNext: true,
           spacing: { after: 180 },
           border: { bottom: { style: BorderStyle.SINGLE, size: 12, color: '0F172A', space: 6 } },
-          children: [new TextRun({ text: metaLine, font: BODY_FONT, size: 20, color: '475569' })],
+          children: [safeTextRun({ text: metaLine, font: BODY_FONT, size: 20, color: '475569' })],
         }),
       );
     }
@@ -1200,11 +1444,11 @@ async function generateRichDocxV2(
       let currentSec: CornellSection | null = null;
       for (const b of segBlocks) {
         if (b.type === 'heading' && field(b, 'level') === 1) {
-          currentSec = { cueHeading: strField(b, 'text'), blocks: [] };
+          currentSec = { cueHeading: sanitizeXml10Text(strField(b, 'text')).trim(), cueHeadingBlock: b, blocks: [] };
           sections.push(currentSec);
         } else {
           if (currentSec === null) {
-            currentSec = { cueHeading: '', blocks: [] };
+            currentSec = { cueHeading: '', cueHeadingBlock: null, blocks: [] };
             sections.push(currentSec);
           }
           currentSec.blocks.push(b);
@@ -1213,7 +1457,9 @@ async function generateRichDocxV2(
 
       const renderedSectionNotes: DocElement[][] = [];
       for (const sec of sections) {
-        renderedSectionNotes.push(await renderFlowBlocks(sec.blocks, notesInnerW, isEnglish, writer));
+        renderedSectionNotes.push(
+          await renderFlowBlocks(sec.blocks, notesInnerW, isEnglish, writer, allocateOrderedInstance),
+        );
       }
 
       children.push(
@@ -1225,6 +1471,7 @@ async function generateRichDocxV2(
     children.push(buildCornellSummaryTable(summaryHeader, summaryPrompt, totalW));
 
     const doc = new Document({
+      numbering: buildDocumentNumbering(),
       sections: [
         {
           properties: {
@@ -1249,7 +1496,7 @@ async function generateRichDocxV2(
         style: 'Heading1',
         keepNext: true,
         spacing: { before: 80, after: subtitle || date ? 60 : 200 },
-        children: [new TextRun({ text: title, font: BODY_FONT, bold: true, size: 44, color: '09090B' })],
+        children: [safeTextRun({ text: title, font: BODY_FONT, bold: true, size: 44, color: '09090B' })],
       }),
     );
   }
@@ -1258,14 +1505,15 @@ async function generateRichDocxV2(
     children.push(
       new Paragraph({
         spacing: { after: 180 },
-        children: [new TextRun({ text: metaLine, font: BODY_FONT, size: 20, color: '52525B' })],
+        children: [safeTextRun({ text: metaLine, font: BODY_FONT, size: 20, color: '52525B' })],
       }),
     );
   }
 
-  children.push(...(await renderFlowBlocks(rawBlocks, contentW, isEnglish, writer)));
+  children.push(...(await renderFlowBlocks(rawBlocks, contentW, isEnglish, writer, allocateOrderedInstance)));
 
   const doc = new Document({
+    numbering: buildDocumentNumbering(),
     sections: [
       {
         properties: {

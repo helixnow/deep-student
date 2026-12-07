@@ -5,6 +5,7 @@ import type { Plugin } from '@milkdown/prose/state';
 import type { UploadOptions } from '@milkdown/kit/plugin/upload';
 import type { DragDropEvent } from '@tauri-apps/api/webview';
 import i18next from '@/i18n';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { pickWebViewFiles } from '@/utils/pickWebViewFiles';
 
 export interface UploadSource {
@@ -151,7 +152,7 @@ export function createUploadLifecycle(options: {
         failed = true;
         task.status.textContent = i18next.t('notes:upload.failed_retry', {
           defaultValue: '{{name}} 上传失败：{{error}}。可重试或取消。',
-          name: source.name, error: error instanceof Error ? error.message : String(error),
+          name: source.name, error: getErrorMessage(error),
         });
         // Stop at the failed file; retry resumes here, keeping the batch ordered.
         break;
@@ -176,7 +177,7 @@ export function createUploadLifecycle(options: {
       view.dispatch(tr);
       finish(task);
     } catch (error) {
-      task.status.textContent = String(error);
+      task.status.textContent = getErrorMessage(error);
       task.retry.hidden = false;
     }
   };

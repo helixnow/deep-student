@@ -332,7 +332,8 @@ function createHostSupervisor(
       pluginUi.invalidate();
       log(`[host] unavailable: ${reason}`);
     },
-    // Host 异常退出或重启时保持默认锁定态（fail-closed），避免意外放开私网访问；待新 Host 显式推送策略后再变更。
+    // Host 握手就绪后对齐默认用户态策略（若插件未在启动期显式锁定）；Host 退出时立即恢复 fail-closed 锁定态。
+    onReady: () => agentGuard.unlockForHostReady(),
     onProcessExit: () => agentGuard.lockdown(),
     // RUST-FIX(RF-W06-startup-recovery): 启动台账在每次 Host 启动前置 pending。
     onStartAttempt: () => recovery.beginStart(),
@@ -385,23 +386,33 @@ function createAgentGuard(runtime: ShellRuntime): AgentNavigationGuard {
 }
 
 function createBrowserSurface(runtime: ShellRuntime, preloadPath: string, agentGuard: AgentNavigationGuard): BrowserContentSurface {
+  const wiredContents = new WeakSet<Electron.WebContents>();
   const surface = new BrowserContentSurface({
     agentGuard,
     platform,
     preloadPath,
+    getLocale: () => app.getLocale(),
     getMainWindow: () => runtime.windows.get('main')?.browserWindow ?? null,
     registerWebview: (contents, label, windowLabel, initializationScript) => {
       runtime.registerBrowserWebview({ label, windowLabel, webContents: contents, initializationScript });
+      if (wiredContents.has(contents)) return;
+      wiredContents.add(contents);
       // Tauri 的 on_page_load 对 add_child/detached 的 browser-content webview 同样生效；注销后不再通知。
       contents.on('did-navigate', () => {
-        if (runtime.browserWebviewOf(contents) === null) return;
+        const currentEntry = runtime.browserWebviewOf(contents);
+        if (currentEntry === null) return;
         if (!surface.isActiveWebContents(contents)) return;
-        runtime.host.sendMessage({ kind: 'window', ref: { window: windowLabel, webview: label }, state: 'page-load-started' });
+        runtime.host.sendMessage({
+          kind: 'window',
+          ref: { window: currentEntry.windowLabel, webview: currentEntry.label },
+          state: 'page-load-started',
+        });
       });
       forwardBrowserContentEvents(contents, (event, payload) => {
-        if (runtime.browserWebviewOf(contents) === null) return;
+        const currentEntry = runtime.browserWebviewOf(contents);
+        if (currentEntry === null) return;
         if (!surface.isActiveWebContents(contents)) return;
-        sendBrowserContentEvent(runtime, windowLabel, event, payload);
+        sendBrowserContentEvent(runtime, currentEntry.windowLabel, event, payload);
       });
     },
     unregisterWebview: (contents, reason) => {
@@ -549,6 +560,7 @@ export async function start(options: StartOptions = {}): Promise<void> {
   const host = createHostSupervisor(runtime, scopes, pluginUi, browserSurface, agentGuard, safeMode, recovery);
   runtime.host = host.host;
   app.on('web-contents-created', (_event, contents) => {
+    browserSurface.preRegisterPopupContents(contents);
     contents.on('render-process-gone', (_gone, detail) => {
       logElectronError('electron.renderer.gone', detail.reason + ' (exit ' + detail.exitCode + ')');
     });

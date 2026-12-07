@@ -195,7 +195,7 @@ const KeyboardProbe: React.FC = () => {
   );
 };
 
-describe('MindMap SOTA Wave 2 — Track 6 Workbench Interaction & IO Convergence', () => {
+describe('MindMap Toolbar & Panels Workbench Interaction & IO Convergence', () => {
   beforeEach(() => {
     saveTextFileMock.mockClear();
     saveBinaryFileMock.mockClear();

@@ -141,9 +141,17 @@ export function executeGetNextQuestion(env: QbankToolEnv): unknown {
     if (all.length === 0) return notFound(NO_MATCH);
     const next = pickNext(all, mode, tag, currentCardId, question => question.status, question => question.tags, cardIdOf);
     if (next === undefined) return notFound(NO_MORE);
+    const visibleImages = Array.isArray(next.images)
+      ? next.images.filter(img => {
+          const role = typeof (img as { role?: unknown }).role === 'string'
+            ? ((img as { role: string }).role).trim().toLowerCase()
+            : '';
+          return role !== 'answer' && role !== 'source';
+        })
+      : [];
     return {
       card_id: cardIdOf(next), label: next.question_label, content: next.content, question_type: next.question_type,
-      difficulty: next.difficulty, status: next.status, tags: next.tags, images: next.images, source: 'questions_table',
+      difficulty: next.difficulty, status: next.status, tags: next.tags, images: visibleImages, source: 'questions_table',
     };
   }
   const { document } = loadPreview(env, sessionId);

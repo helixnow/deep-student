@@ -1,11 +1,10 @@
-import React, { useCallback } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Article,
   ArrowsInLineVertical,
   ArrowsOutLineVertical,
   BookOpen,
-  CaretLeft,
   Check,
   ClockCounterClockwise,
   EyeSlash,
@@ -24,17 +23,20 @@ import {
   Presentation,
   SelectionPlus,
   ShareNetwork,
+  TextAa,
+  Tray,
   TreeStructure,
   Upload,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { useMindMapStore, useMindMapStoreApi } from '../../store';
 import { StructureSelector } from '../mindmap/StructureSelector';
 import { StyleSettings } from '../toolbar/StylePanel';
 import { ShortcutHelpPanel } from '../toolbar/ShortcutHelpPanel';
+import { VersionHistoryPanel } from '../toolbar/VersionHistoryPanel';
 import { exportMindMapSelectionToHandoutNote } from '../../interop/handoutExport';
 import { findNodeById } from '../../utils/node/find';
 import type { MindMapKeymap } from '../../utils/mindmapPreferences';
@@ -48,12 +50,15 @@ export interface MindMapMobileSubviewsProps {
   overlayPanel: MindMapMobileOverlay;
   onOverlayPanelChange: (panel: MindMapMobileOverlay) => void;
   showMasteryOverlay: boolean;
+  mobileFormatOpen?: boolean;
+  onToggleMobileFormat?: () => void;
   onOpenSearch: () => void;
   onEnterPresentation: () => void;
   onToggleMasteryOverlay: () => void;
   onStartAssociation: () => void;
   onImport: () => void;
   onExport: (format: string) => void;
+  isExporting?: boolean;
 }
 
 const MobileMenuRow: React.FC<{
@@ -67,7 +72,7 @@ const MobileMenuRow: React.FC<{
 }> = ({ icon, label, badge, checked, disabled, testId, onClick }) => (
   <DsButton
     variant="ghost"
-    className="w-full min-h-11 h-11 !justify-start gap-3 px-3 rounded-md text-sm text-[var(--mm-text)] motion-reduce:transition-none"
+    className="w-full py-2.5 !justify-start gap-3 px-3 rounded-md text-sm text-[var(--mm-text)] motion-reduce:transition-none"
     disabled={disabled}
     data-testid={testId}
     onClick={onClick}
@@ -102,6 +107,8 @@ const MobileMorePanel: React.FC<{
   resourceId?: string;
   currentView: 'outline' | 'mindmap';
   showMasteryOverlay: boolean;
+  mobileFormatOpen?: boolean;
+  onToggleMobileFormat?: () => void;
   onClose: () => void;
   onOpenMobileStructure: () => void;
   onOpenMobileStyle: () => void;
@@ -112,10 +119,13 @@ const MobileMorePanel: React.FC<{
   onOpenVersionHistory: () => void;
   onImport: () => void;
   onExport: (format: string) => void;
+  isExporting?: boolean;
 }> = ({
   resourceId,
   currentView,
   showMasteryOverlay,
+  mobileFormatOpen = false,
+  onToggleMobileFormat,
   onClose,
   onOpenMobileStructure,
   onOpenMobileStyle,
@@ -126,6 +136,7 @@ const MobileMorePanel: React.FC<{
   onOpenVersionHistory,
   onImport,
   onExport,
+  isExporting = false,
 }) => {
   const { t } = useTranslation(['mindmap', 'common']);
   const isMindMapView = currentView !== 'outline';
@@ -133,6 +144,9 @@ const MobileMorePanel: React.FC<{
   const isDirty = useMindMapStore((state) => state.isDirty);
   const isSaving = useMindMapStore((state) => state.isSaving);
   const save = useMindMapStore((state) => state.save);
+  const stagingCount = useMindMapStore((state) => state.document.stagingExcerpts?.length ?? 0);
+  const stagingTrayOpen = useMindMapStore((state) => state.stagingTrayOpen);
+  const setStagingTrayOpen = useMindMapStore((state) => state.setStagingTrayOpen);
   const autoExcerptEnabled = useMindMapStore((state) => state.autoExcerptEnabled);
   const setAutoExcerptEnabled = useMindMapStore((state) => state.setAutoExcerptEnabled);
   const reciteMode = useMindMapStore((state) => state.reciteMode);
@@ -151,8 +165,13 @@ const MobileMorePanel: React.FC<{
     [onClose],
   );
 
+  const isStoreExporting = useMindMapStore((state) => state.isExporting);
+  const exportBusy = Boolean(isExporting || isStoreExporting);
+  const exportingHandoutRef = useRef(false);
+  const [exportingHandout, setExportingHandout] = useState(false);
+
   const handleExportHandout = useCallback(() => {
-    if (!resourceId) return;
+    if (!resourceId || exportingHandoutRef.current) return;
     const state = storeApi.getState();
     const selectedIds =
       state.selection.length > 0
@@ -165,6 +184,8 @@ const MobileMorePanel: React.FC<{
       .filter((item): item is NonNullable<typeof item> => Boolean(item));
     if (nodes.length === 0) return;
 
+    exportingHandoutRef.current = true;
+    setExportingHandout(true);
     void exportMindMapSelectionToHandoutNote({
       nodes,
       mindmapId: resourceId,
@@ -188,23 +209,21 @@ const MobileMorePanel: React.FC<{
             error: getErrorMessage(err),
           }),
         );
+      })
+      .finally(() => {
+        exportingHandoutRef.current = false;
+        setExportingHandout(false);
       });
   }, [resourceId, storeApi, t]);
 
   return (
-    <div className="mm-mobile-subview absolute inset-0 z-50 md:hidden flex flex-col bg-[var(--mm-bg)]">
-      <div className="mm-mobile-subview-header">
-        <DsButton
-          variant="ghost"
-          className="mm-mobile-subview-back"
-          onClick={onClose}
-          aria-label={t('common:back')}
-        >
-          <CaretLeft className="w-5 h-5" />
-        </DsButton>
-        <span className="font-medium text-sm">{t('mindmap:toolbar.moreActions')}</span>
-      </div>
-      <CustomScrollArea
+    <div
+      className="mm-mobile-subview absolute inset-0 z-50 md:hidden flex flex-col bg-[var(--mm-bg)]"
+      data-testid="mm-mobile-more-subview"
+      role="region"
+      aria-label={t('mindmap:toolbar.moreActions')}
+    >
+      <ScrollArea
         className="flex-1 min-h-0"
         viewportClassName="mm-mobile-subview-scroll px-1 py-1"
       >
@@ -221,8 +240,25 @@ const MobileMorePanel: React.FC<{
                 label={t('mindmap:toolbar.style')}
                 onClick={onOpenMobileStyle}
               />
+              {onToggleMobileFormat && (
+                <MobileMenuRow
+                  icon={<TextAa size={18} />}
+                  label={t('mindmap:toolbar.nodeFormat')}
+                  checked={mobileFormatOpen}
+                  disabled={reciteMode}
+                  onClick={closeThen(onToggleMobileFormat)}
+                />
+              )}
             </>
           )}
+          <MobileMenuRow
+            icon={<Tray size={18} />}
+            label={t('mindmap:mn5.stagingTrayTitle')}
+            badge={stagingCount}
+            checked={stagingTrayOpen}
+            disabled={reciteMode}
+            onClick={closeThen(() => setStagingTrayOpen(!stagingTrayOpen))}
+          />
           <MobileMenuRow
             icon={<MagnifyingGlass size={18} />}
             label={t('mindmap:toolbar.search')}
@@ -298,8 +334,13 @@ const MobileMorePanel: React.FC<{
           <MobileMenuRow
             icon={<Article size={18} />}
             label={t('mindmap:mn5.exportHandout', { defaultValue: '导出讲义笔记' })}
-            disabled={!resourceId}
-            onClick={closeThen(handleExportHandout)}
+            disabled={!resourceId || exportingHandout}
+            testId="mm-mobile-export-handout"
+            onClick={() => {
+              if (exportingHandoutRef.current) return;
+              handleExportHandout();
+              onClose();
+            }}
           />
         </MobileMenuGroup>
 
@@ -331,60 +372,66 @@ const MobileMorePanel: React.FC<{
           <MobileMenuRow
             icon={<FileMd size={18} />}
             label={t('mindmap:export.exportMarkdown')}
+            disabled={exportBusy}
             onClick={closeThen(() => onExport('markdown'))}
           />
           <MobileMenuRow
             icon={<FileCode size={18} />}
             label={t('mindmap:export.exportMermaid')}
+            disabled={exportBusy}
             onClick={closeThen(() => onExport('mermaid'))}
           />
           <MobileMenuRow
             icon={<TreeStructure size={18} />}
             label={t('mindmap:export.exportOpml')}
+            disabled={exportBusy}
             onClick={closeThen(() => onExport('opml'))}
           />
           <MobileMenuRow
             icon={<TreeStructure size={18} />}
             label={t('mindmap:export.exportFreemind')}
+            disabled={exportBusy}
             onClick={closeThen(() => onExport('freemind'))}
           />
           <MobileMenuRow
             icon={<FileCode size={18} />}
             label={t('mindmap:export.dialogExportJson')}
+            disabled={exportBusy}
             onClick={closeThen(() => onExport('json'))}
           />
           <MobileMenuRow
             icon={<FileZip size={18} />}
             label={t('mindmap:export.exportXmind')}
+            disabled={exportBusy}
             onClick={closeThen(() => onExport('xmind'))}
           />
           <MobileMenuRow
             icon={<FileTxt size={18} />}
             label={t('mindmap:export.exportText')}
+            disabled={exportBusy}
             onClick={closeThen(() => onExport('text'))}
           />
           <MobileMenuRow
             icon={<FilePng size={18} />}
             label={t('mindmap:export.exportPng')}
+            disabled={exportBusy}
             onClick={closeThen(() => onExport('png'))}
           />
           <MobileMenuRow
             icon={<FileSvg size={18} />}
-            label={t('mindmap:export.svgVector')}
-            onClick={closeThen(() => onExport('svg'))}
-          />
-          <MobileMenuRow
-            icon={<FileSvg size={18} />}
             label={t('mindmap:export.exportPureSvg')}
+            disabled={exportBusy}
+            testId="mm-mobile-export-pure-svg"
             onClick={closeThen(() => onExport('pure-svg'))}
           />
           <MobileMenuRow
             icon={<FilePdf size={18} />}
             label={t('mindmap:export.exportPdf')}
+            disabled={exportBusy}
             onClick={closeThen(() => onExport('pdf'))}
           />
         </MobileMenuGroup>
-      </CustomScrollArea>
+      </ScrollArea>
     </div>
   );
 };
@@ -401,12 +448,15 @@ export const MindMapMobileSubviews: React.FC<MindMapMobileSubviewsProps> = React
     overlayPanel,
     onOverlayPanelChange,
     showMasteryOverlay,
+    mobileFormatOpen,
+    onToggleMobileFormat,
     onOpenSearch,
     onEnterPresentation,
     onToggleMasteryOverlay,
     onStartAssociation,
     onImport,
     onExport,
+    isExporting = false,
   }) => {
     const { t } = useTranslation(['mindmap', 'common']);
     const close = useCallback(() => onOverlayPanelChange(null), [onOverlayPanelChange]);
@@ -424,51 +474,48 @@ export const MindMapMobileSubviews: React.FC<MindMapMobileSubviewsProps> = React
           </div>
         )}
 
+        {overlayPanel === 'versions' && resourceId && (
+          <div
+            className="mm-mobile-subview absolute inset-0 z-50 md:hidden flex flex-col bg-[var(--mm-bg)]"
+            data-testid="mm-mobile-versions-subview"
+          >
+            <VersionHistoryPanel
+              mindmapId={resourceId}
+              mobile
+              onClose={close}
+            />
+          </div>
+        )}
+
         {currentView !== 'outline' && overlayPanel === 'structure' && (
-          <div className="mm-mobile-subview absolute inset-0 z-50 md:hidden flex flex-col bg-[var(--mm-bg)]">
-            <div className="mm-mobile-subview-header">
-              <DsButton
-                variant="ghost"
-                className="mm-mobile-subview-back"
-                onClick={close}
-                aria-label={t('common:back')}
-              >
-                <CaretLeft className="w-5 h-5" />
-              </DsButton>
-              <span className="font-medium text-sm">
-                {t('mindmap:selectStructure')}
-              </span>
-            </div>
-            <CustomScrollArea
+          <div
+            className="mm-mobile-subview absolute inset-0 z-50 md:hidden flex flex-col bg-[var(--mm-bg)]"
+            data-testid="mm-mobile-structure-subview"
+            role="region"
+            aria-label={t('mindmap:selectStructure')}
+          >
+            <ScrollArea
               className="flex-1 min-h-0"
               viewportClassName="mm-mobile-subview-scroll p-2"
             >
               <StructureSelector placement="inline" onSelect={close} />
-            </CustomScrollArea>
+            </ScrollArea>
           </div>
         )}
 
         {currentView !== 'outline' && overlayPanel === 'style' && (
-          <div className="mm-mobile-subview absolute inset-0 z-50 md:hidden flex flex-col bg-[var(--mm-bg)]">
-            <div className="mm-mobile-subview-header">
-              <DsButton
-                variant="ghost"
-                className="mm-mobile-subview-back"
-                onClick={close}
-                aria-label={t('common:back')}
-              >
-                <CaretLeft className="w-5 h-5" />
-              </DsButton>
-              <span className="font-medium text-sm">
-                {t('mindmap:toolbar.styleSettings')}
-              </span>
-            </div>
-            <CustomScrollArea
+          <div
+            className="mm-mobile-subview absolute inset-0 z-50 md:hidden flex flex-col bg-[var(--mm-bg)]"
+            data-testid="mm-mobile-style-subview"
+            role="region"
+            aria-label={t('mindmap:toolbar.styleSettings')}
+          >
+            <ScrollArea
               className="flex-1 min-h-0"
               viewportClassName="mm-mobile-subview-scroll p-2"
             >
               <StyleSettings placement="inline" />
-            </CustomScrollArea>
+            </ScrollArea>
           </div>
         )}
 
@@ -477,6 +524,8 @@ export const MindMapMobileSubviews: React.FC<MindMapMobileSubviewsProps> = React
             resourceId={resourceId}
             currentView={currentView}
             showMasteryOverlay={showMasteryOverlay}
+            mobileFormatOpen={mobileFormatOpen}
+            onToggleMobileFormat={onToggleMobileFormat}
             onClose={close}
             onOpenMobileStructure={() => onOverlayPanelChange('structure')}
             onOpenMobileStyle={() => onOverlayPanelChange('style')}
@@ -487,6 +536,7 @@ export const MindMapMobileSubviews: React.FC<MindMapMobileSubviewsProps> = React
             onOpenVersionHistory={() => onOverlayPanelChange('versions')}
             onImport={onImport}
             onExport={onExport}
+            isExporting={isExporting}
           />
         )}
       </>

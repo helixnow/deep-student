@@ -390,7 +390,7 @@ const LoadSkillsSummary: React.FC<{ data: LoadSkillsSummaryData }> = ({ data }) 
   );
 };
 
-interface BrowserScreenshotSummaryData {
+export interface BrowserScreenshotSummaryData {
   available: boolean;
   width?: number;
   height?: number;
@@ -406,7 +406,9 @@ interface BrowserScreenshotSummaryData {
 function resolveBrowserScreenshotImageSrc(data: Record<string, unknown>): string | undefined {
   const candidates = [
     data.image_data_url,
+    data.imageDataUrl,
     data.data_url,
+    data.dataUrl,
     data.image_url,
     data.imageUrl,
     data.preview_url,
@@ -448,12 +450,49 @@ function extractUrlHost(rawUrl: string): string {
   }
 }
 
-function extractBrowserScreenshotSummary(output: unknown): BrowserScreenshotSummaryData | null {
+export function sanitizeScreenshotArtifactDisplayName(raw?: string): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const withoutScheme = trimmed.replace(/^file:\/\/(?:localhost)?/i, '');
+  const withoutQuery = withoutScheme.split(/[?#]/)[0] ?? '';
+  const segments = withoutQuery
+    .split(/[\\/]+/)
+    .filter((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+  if (segments.length === 0) return undefined;
+  const basename = Array.from(segments[segments.length - 1]!)
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code > 0x1f && code !== 0x7f;
+    })
+    .join('')
+    .trim();
+  if (!basename || /^[a-zA-Z]:$/.test(basename)) return undefined;
+  return basename;
+}
+
+export function extractBrowserScreenshotSummary(
+  output: unknown,
+  options?: { forceScreenshotTool?: boolean },
+): BrowserScreenshotSummaryData | null {
   const data = unwrapLoadSkillsPayload(output);
   if (!data) return null;
 
+  if (
+    data.waiting_user === true
+    || data.status === 'waiting_user'
+    || data.handback_resumed === true
+    || data.status === 'resumed_after_user_takeover'
+  ) {
+    return null;
+  }
+
   const action = typeof data.action === 'string' ? data.action : '';
-  if (action !== 'screenshot' && action !== 'screenshot_capability') {
+  if (
+    !options?.forceScreenshotTool
+    && action !== 'screenshot'
+    && action !== 'screenshot_capability'
+  ) {
     return null;
   }
 
@@ -467,10 +506,14 @@ function extractBrowserScreenshotSummary(output: unknown): BrowserScreenshotSumm
   const annotated = data.annotated === true;
   const url = typeof data.url === 'string' && data.url.trim() ? data.url.trim() : undefined;
   const urlHost = url ? extractUrlHost(url) : undefined;
-  const locator = typeof data.locator === 'string' && data.locator.trim() ? data.locator.trim() : undefined;
-  const artifactPath = typeof data.artifact_path === 'string' && data.artifact_path.trim()
+  const rawLocator = typeof data.locator === 'string' && data.locator.trim() ? data.locator.trim() : undefined;
+  const rawArtifactPath = typeof data.artifact_path === 'string' && data.artifact_path.trim()
     ? data.artifact_path.trim()
-    : undefined;
+    : typeof data.artifactPath === 'string' && data.artifactPath.trim()
+      ? data.artifactPath.trim()
+      : undefined;
+  const locator = sanitizeScreenshotArtifactDisplayName(rawLocator);
+  const artifactPath = sanitizeScreenshotArtifactDisplayName(rawArtifactPath);
   const imageSrc = resolveBrowserScreenshotImageSrc(data);
   const reason = typeof data.reason === 'string' && data.reason.trim() ? data.reason.trim() : undefined;
 
@@ -492,10 +535,10 @@ function extractBrowserScreenshotSummary(output: unknown): BrowserScreenshotSumm
   };
 }
 
-const BrowserScreenshotSummary: React.FC<{ data: BrowserScreenshotSummaryData }> = ({ data }) => {
+export const BrowserScreenshotSummary: React.FC<{ data: BrowserScreenshotSummaryData }> = ({ data }) => {
   const { t } = useTranslation('chatV2');
   const [lightboxOpen, setLightboxOpen] = useState(false);
-  const artifactRef = data.locator ?? data.artifactPath;
+  const artifactRef = sanitizeScreenshotArtifactDisplayName(data.locator ?? data.artifactPath);
   const hasResolution = data.width !== undefined && data.height !== undefined;
 
   return (
@@ -536,12 +579,12 @@ const BrowserScreenshotSummary: React.FC<{ data: BrowserScreenshotSummaryData }>
       {data.available && data.imageSrc && (
         <div className="space-y-1">
           <DsButton
-            variant="ghost"
+            variant="nav"
             onClick={() => setLightboxOpen(true)}
             aria-label={t('blocks.mcpTool.browserScreenshot.openLightbox')}
             title={t('blocks.mcpTool.browserScreenshot.zoomHint')}
             data-testid="browser-screenshot-thumbnail-btn"
-            className="!h-auto !p-0 group relative inline-flex max-w-full overflow-hidden rounded-lg border border-border/45 bg-muted/20 hover:border-border"
+            className="group relative inline-flex w-auto max-w-full overflow-hidden rounded-lg border border-border/45 bg-muted/20 p-0 hover:border-border hover:bg-muted/30"
           >
             <img
               src={data.imageSrc}
@@ -592,7 +635,7 @@ const BrowserScreenshotSummary: React.FC<{ data: BrowserScreenshotSummaryData }>
           <span className="shrink-0">{t('blocks.mcpTool.browserScreenshot.artifact')}</span>
           <span
             className="min-w-0 truncate font-mono text-foreground/80"
-            title={data.artifactPath ?? data.locator}
+            title={artifactRef}
           >
             {artifactRef}
           </span>

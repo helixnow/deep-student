@@ -9,20 +9,117 @@
  * 真源仍在 Rust；本层在 open/navigate 前预检并触发父闸迁移，避免语义分叉。
  */
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
-import { getSetting, saveSetting } from '@/utils/settingsApi';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import i18n from '@/i18n';
 import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
-
-import {
-  getCachedWorkbenchModeEnabled,
-  interpretWorkbenchModeEnabled,
-  resolveWorkbenchModeEnabled,
-  WORKBENCH_MODE_SETTING_KEY,
-} from '@/features/settings/components/workbenchMode';
+import { getSetting, saveSetting } from '@/utils/settingsApi';
 
 import { browserMessages } from './browserMessages';
-import { BROWSER_SETTING_KEYS } from './navigationPolicy';
+import { BROWSER_SETTING_KEYS, isLoopbackHost, isValidBrowserCdpUrl } from './navigationPolicy';
 
-export { WORKBENCH_MODE_SETTING_KEY };
+export const WORKBENCH_MODE_SETTING_KEY = 'desktop.workbenchMode';
+export const WORKBENCH_MODE_MIGRATED_KEY = 'desktop.workbenchMode.migrated.v1';
+
+export interface WorkbenchModeResolveResult {
+  enabled: boolean;
+  migratedNow: boolean;
+}
+
+let cachedWorkbenchModeEnabled: boolean | null = null;
+
+export function parseWorkbenchModeRaw(raw: unknown): boolean | null {
+  const trimmed = String(raw ?? '').trim();
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  return null;
+}
+
+export function interpretWorkbenchModeEnabled(raw: unknown): boolean {
+  return parseWorkbenchModeRaw(raw) ?? true;
+}
+
+export function getCachedWorkbenchModeEnabled(): boolean | null {
+  return cachedWorkbenchModeEnabled;
+}
+
+export function setCachedWorkbenchModeEnabled(enabled: boolean): void {
+  cachedWorkbenchModeEnabled = enabled;
+}
+
+export function __resetWorkbenchModeCacheForTest(): void {
+  cachedWorkbenchModeEnabled = null;
+}
+
+export async function resolveWorkbenchModeEnabled(): Promise<WorkbenchModeResolveResult> {
+  try {
+    const raw = await getSetting(WORKBENCH_MODE_SETTING_KEY);
+    const explicit = parseWorkbenchModeRaw(raw);
+    if (explicit !== null) {
+      setCachedWorkbenchModeEnabled(explicit);
+      return { enabled: explicit, migratedNow: false };
+    }
+
+    const migratedRaw = await getSetting(WORKBENCH_MODE_MIGRATED_KEY);
+    const alreadyMigrated = String(migratedRaw ?? '').trim() === 'true';
+
+    if (alreadyMigrated) {
+      try {
+        await saveSetting(WORKBENCH_MODE_SETTING_KEY, 'true');
+      } catch {
+        // Ignore backfill failure; default remains enabled.
+      }
+      setCachedWorkbenchModeEnabled(true);
+      return { enabled: true, migratedNow: false };
+    }
+
+    await saveSetting(WORKBENCH_MODE_SETTING_KEY, 'true');
+    await saveSetting(WORKBENCH_MODE_MIGRATED_KEY, 'true');
+
+    showGlobalNotification(
+      'info',
+      i18n.t('workbench:settings.mode.migratedNotice', {
+        defaultValue: '已启用学习桌面，可在设置切回经典模式',
+      }),
+    );
+
+    setCachedWorkbenchModeEnabled(true);
+    return { enabled: true, migratedNow: true };
+  } catch {
+    setCachedWorkbenchModeEnabled(true);
+    return { enabled: true, migratedNow: false };
+  }
+}
+
+function isValidLoopbackCdpSetting(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || !isValidBrowserCdpUrl(trimmed)) return false;
+  try {
+    return isLoopbackHost(new URL(trimmed).hostname);
+  } catch {
+    return false;
+  }
+}
+
+async function resolveSurfaceHostModeWithFallback(): Promise<string> {
+  try {
+    const rawMode = await tauriInvoke<unknown>('browser_get_surface_host_mode');
+    if (typeof rawMode === 'string' && rawMode.trim() !== '') {
+      return rawMode.trim().toLowerCase();
+    }
+  } catch {
+    // Fall back to shell/setting heuristics when the host command is unavailable.
+  }
+  if (!isWebUiShell()) {
+    return 'embedded';
+  }
+  try {
+    const cdpSetting = await getSetting(BROWSER_SETTING_KEYS.cdpUrl);
+    return isValidLoopbackCdpSetting(cdpSetting) ? 'remote' : 'unsupported';
+  } catch {
+    return 'unsupported';
+  }
+}
 
 export interface BrowserGatesSnapshot {
   /** 父闸：学习桌面总开关（缺失默认 true） */
@@ -239,7 +336,28 @@ export function deriveEffectiveBrowserCapability(input: {
 export async function resolveBrowserLaunchability(): Promise<
   BrowserGatesSnapshot & { featureFlagEnabled: boolean; closeMessage: string | null }
 > {
-  const gates = await resolveBrowserGates();
+  if (isMobilePlatform() && !isWebUiShell()) {
+    return {
+      workbenchModeEnabled: false,
+      browserEnabled: false,
+      open: false,
+      featureFlagEnabled: false,
+      closeMessage: browserMessages.unsupported(),
+    };
+  }
+  const [gates, hostMode] = await Promise.all([
+    resolveBrowserGates(),
+    resolveSurfaceHostModeWithFallback(),
+  ]);
+  if (hostMode === 'unsupported') {
+    return {
+      ...gates,
+      open: false,
+      featureFlagEnabled: false,
+      closeMessage: browserMessages.unsupported(),
+    };
+  }
+
   let featureFlagEnabled = false;
   let featureFlagUnavailable = false;
   try {
@@ -326,15 +444,7 @@ export async function resolveEffectiveBrowserCapability(): Promise<BrowserEffect
     agentFeatureFlagEnabled = false;
   }
 
-  let hostMode = isWebUiShell() ? 'remote' : 'embedded';
-  try {
-    const rawMode = await tauriInvoke<unknown>('browser_get_surface_host_mode');
-    if (typeof rawMode === 'string' && rawMode.trim() !== '') {
-      hostMode = rawMode.trim().toLowerCase();
-    }
-  } catch {
-    // Keep platform fallback when host mode command is unavailable.
-  }
+  const hostMode = await resolveSurfaceHostModeWithFallback();
 
   const agentAutomationSupported =
     hostMode === 'embedded' || hostMode === 'remote' || hostMode === 'headless';

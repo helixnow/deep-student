@@ -95,7 +95,7 @@
   background: transparent;
   color: hsl(var(--foreground));
   font: inherit;
-  font-size: 13px;
+  font-size: var(--font-size-ui);
   line-height: 1.2;
   outline: none;
 }
@@ -106,11 +106,11 @@
 }
 
 /* 触屏：<16px 输入框在 iOS 聚焦时触发页面自动缩放；地址栏已由前文 coarse
-   min-height 升到 44px，字号跟到 16px。必须排在上方 13px 基线之后——
+   min-height 升到 44px，字号保底 16px 并跟随界面字号缩放。必须排在上方基线之后——
    同特异性下靠源顺序取胜（R89 .wb-sys-drawer-close 同款教训） */
 @media (pointer: coarse) {
   .wb-browser-address-input {
-    font-size: 16px;
+    font-size: max(16px, var(--font-size-lg));
   }
 }
 
@@ -199,7 +199,7 @@
   border-radius: var(--wb-radius-sm, 8px);
   border: 1px solid var(--wb-glass-border, hsl(var(--border) / 45%));
   background: hsl(var(--muted) / 35%);
-  font-size: 12px;
+  font-size: var(--font-size-sm);
 }
 
 .wb-browser-control.is-agent {
@@ -231,7 +231,7 @@
   border-radius: var(--wb-radius-sm, 8px);
   background: hsl(var(--destructive) / 12%);
   color: hsl(var(--destructive));
-  font-size: 12px;
+  font-size: var(--font-size-sm);
   line-height: 1.35;
 }
 
@@ -276,7 +276,7 @@
   justify-content: center;
   color: var(--text-muted, hsl(var(--muted-foreground)));
   background: hsl(var(--background));
-  font-size: 13px;
+  font-size: var(--font-size-ui);
 }
 
 /* 空态：图标 + 标题纵向留白排布（此前横向挤成一行） */
@@ -293,13 +293,13 @@
 }
 
 .wb-browser-empty-title {
-  font-size: 13px;
+  font-size: var(--font-size-ui);
   opacity: 0.75;
 }
 
 .wb-browser-empty-sub {
   max-width: 400px;
-  font-size: 12px;
+  font-size: var(--font-size-sm);
   line-height: 1.45;
   opacity: 0.7;
 }
@@ -307,7 +307,7 @@
 .wb-browser-state-text {
   max-width: 420px;
   margin: 0;
-  font-size: 13px;
+  font-size: var(--font-size-ui);
   line-height: 1.5;
   color: var(--text-muted, hsl(var(--muted-foreground)));
 }
@@ -320,7 +320,7 @@
 
 .wb-browser-hint-text {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--font-size-sm);
   line-height: 1.4;
   color: var(--text-muted, hsl(var(--muted-foreground)));
 }
@@ -527,7 +527,7 @@
   width: 100%;
   height: 100%;
   color: var(--text-muted, hsl(var(--muted-foreground)));
-  font-size: 13px;
+  font-size: var(--font-size-ui);
 }
 
 /* ==== 用户接管待交回条 & 会话结束提示（460px–540px 分屏容器查询自适应） ==== */
@@ -543,7 +543,7 @@
 }
 
 .wb-browser-share-pill-text {
-  font-size: 12px;
+  font-size: var(--font-size-sm);
   font-weight: 500;
 }
 
@@ -563,7 +563,7 @@
   border-bottom: 1px solid var(--wb-glass-border, hsl(var(--border) / 45%));
   background: hsl(var(--destructive) / 10%);
   color: hsl(var(--foreground));
-  font-size: 12px;
+  font-size: var(--font-size-sm);
 }
 
 .wb-browser-reconnect-copy {
@@ -611,7 +611,7 @@
   border: 1px solid var(--wb-glass-border, hsl(var(--border) / 60%));
   background: var(--wb-window-bg, hsl(var(--card)));
   color: hsl(var(--foreground));
-  font-size: 12px;
+  font-size: var(--font-size-sm);
   box-shadow: var(--wb-glass-edge, none);
 }
 
@@ -635,6 +635,23 @@
   font-weight: 500;
 }
 
+@container wb-browser (max-width: 540px) {
+  .wb-browser-picker-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    width: calc(100% - 16px);
+    max-width: calc(100% - 16px);
+    padding: 6px 8px;
+  }
+
+  .wb-browser-picker-actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+}
+
 .wb-browser-handback {
   display: flex;
   align-items: center;
@@ -645,7 +662,7 @@
   border-bottom: 1px solid var(--wb-glass-border, hsl(var(--border) / 45%));
   background: hsl(var(--muted) / 35%);
   color: hsl(var(--foreground));
-  font-size: 12px;
+  font-size: var(--font-size-sm);
   line-height: 1.4;
 }
 
@@ -696,4 +713,60 @@
     width: 100%;
   }
 }
+
+.wb-browser-video-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid hsl(var(--border) / 65%);
+  background: hsl(var(--muted) / 35%);
+  font-size: var(--font-size-xs);
+  color: hsl(var(--foreground));
+}
+
+.wb-browser-video-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wb-browser-video-bar-rates {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.wb-browser-video-rate-active {
+  color: hsl(var(--primary));
+  background: hsl(var(--primary) / 10%);
+}
+
+@container wb-browser (max-width: 520px) {
+  .wb-browser-video-bar {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .wb-browser-video-bar-rates {
+    flex-wrap: wrap;
+    margin-inline-start: auto;
+  }
+}
+
+.wb-browser-occlusion-standin {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top left;
+  pointer-events: none;
+  user-select: none;
+  background: hsl(var(--background));
+}
+
 

@@ -24,6 +24,7 @@ import type {
   BrowserExtractedContent,
   BrowserHistoryEntry,
   BrowserLaunchPayload,
+  BrowserPendingAnchorReveal,
   BrowserPendingHandoffInfo,
   BrowserRemoteInputEvent,
   BrowserResumeAgentControlResult,
@@ -32,6 +33,7 @@ import type {
   BrowserSessionState,
   BrowserSurfaceHostMode,
   BrowserTabInfo,
+  BrowserVideoState,
 } from './types';
 
 export const PENDING_HANDOFF_STORAGE_KEY = 'ds.browser.pendingHandoff.v1';
@@ -81,6 +83,11 @@ export interface BrowserSessionStore extends BrowserSessionState {
   hideContent: () => Promise<void>;
   ensureContent: () => Promise<boolean>;
   clearError: () => void;
+  dismissDownloadNotice: () => void;
+  dismissLocalOriginPrompt: () => void;
+  setActiveVideo: (video: BrowserVideoState | null) => void;
+  setPendingAnchorReveal: (reveal: BrowserPendingAnchorReveal | null) => void;
+  setCachedSurfaceSnapshotUrl: (dataUrl: string | null) => void;
   reset: () => void;
 }
 
@@ -121,7 +128,18 @@ export function invalidateBrowserNavigationSnapshot(): void {
   snapshotGeneration += 1;
 }
 
+export function nextBrowserSnapshotGeneration(): number {
+  snapshotGeneration += 1;
+  return snapshotGeneration;
+}
+
+export function getBrowserSnapshotGeneration(): number {
+  return snapshotGeneration;
+}
+
 export function __resetClosedBrowserSessionsForTest(): void {
+  snapshotGeneration = 0;
+  pendingNavigation = null;
   closedSessionIds.clear();
   closedSessionOrder.length = 0;
 }
@@ -176,6 +194,11 @@ export const INITIAL_BROWSER_SESSION_STATE: BrowserSessionState = {
   handbackBusy: false,
   remoteDisconnected: false,
   remoteDisconnectReason: null,
+  pendingDownloadNotice: null,
+  pendingLocalOriginPrompt: null,
+  activeVideo: null,
+  pendingAnchorReveal: null,
+  cachedSurfaceSnapshotUrl: null,
 };
 
 function parseLaunchPayload(payload: unknown): BrowserLaunchPayload | null {
@@ -252,8 +275,8 @@ async function runNav(
     if (generation !== snapshotGeneration) return false;
     const snapshot = await action();
     if (generation !== snapshotGeneration) return false;
+    snapshotGeneration += 1;
     if (isBrowserSessionClosed(snapshot.sessionId)) {
-      snapshotGeneration += 1;
       set({ ...INITIAL_BROWSER_SESSION_STATE });
       return false;
     }
@@ -514,8 +537,8 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
     try {
       const snapshot = await browserApi.takeOver();
       if (generation !== snapshotGeneration) return;
+      snapshotGeneration += 1;
       if (isBrowserSessionClosed(snapshot.sessionId)) {
-        snapshotGeneration += 1;
         set({ ...INITIAL_BROWSER_SESSION_STATE });
         return;
       }
@@ -558,6 +581,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
       tabId: get().activeTabId,
       revoke,
     });
+    snapshotGeneration += 1;
     if (revoke) {
       set(
         applySnapshot(snapshot, {
@@ -585,6 +609,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
         'BROWSER_BUSY',
       );
     }
+    snapshotGeneration += 1;
     set({ handbackBusy: true, lastError: null, error: null });
     try {
       const current = get();
@@ -595,6 +620,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
         tabId: current.activeTabId,
         cancel: false,
       });
+      snapshotGeneration += 1;
       writePersistedPendingHandoff(null);
       set(
         applySnapshot(result.state, {
@@ -647,6 +673,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
         'BROWSER_BUSY',
       );
     }
+    snapshotGeneration += 1;
     set({ handbackBusy: true, lastError: null, error: null });
     try {
       const current = get();
@@ -656,6 +683,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
         chatSessionId: chatSessionId ?? current.pendingHandoff?.chatSessionId ?? null,
         cancel: true,
       });
+      snapshotGeneration += 1;
       writePersistedPendingHandoff(null);
       set(
         applySnapshot(result.state, {
@@ -898,6 +926,16 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
   },
 
   clearError: () => set({ lastError: null, error: null }),
+
+  dismissDownloadNotice: () => set({ pendingDownloadNotice: null }),
+
+  dismissLocalOriginPrompt: () => set({ pendingLocalOriginPrompt: null }),
+
+  setActiveVideo: (video) => set({ activeVideo: video }),
+
+  setPendingAnchorReveal: (reveal) => set({ pendingAnchorReveal: reveal }),
+
+  setCachedSurfaceSnapshotUrl: (dataUrl) => set({ cachedSurfaceSnapshotUrl: dataUrl }),
 
   reset: () => {
     snapshotGeneration += 1;

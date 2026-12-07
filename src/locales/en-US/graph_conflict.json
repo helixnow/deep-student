@@ -26,6 +26,8 @@
     "branchRemoveKind": "Remove subtree",
     "branchMoveKind": "Move branch",
     "revertedToast": "Reverted AI changes to pre-accept version",
-    "revertFailedToast": "Revert failed: {{error}}"
+    "revertFailedToast": "Revert failed: {{error}}",
+    "locateProposal": "Locate Proposal",
+    "locateBranch": "Locate Branch"
   }
 }

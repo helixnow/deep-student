@@ -32,10 +32,11 @@ import {
   fetchBacklinksFromBackend,
   type NoteBacklinkDto,
 } from './backlinksBackend';
-import { isContentDirty } from '../content/contentDirtyRegistry';
+import { isContentDirty } from '@/shared/content/contentDirtyRegistry';
+import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/utils/cn';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
-import { ScrollArea } from '@/components/ui/shad/ScrollArea';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import {
   BACK_PRIORITY,
   isElementVisibleForBack,
@@ -1624,7 +1625,6 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
         </div>
       )}
       <ScrollArea
-        applyDefaultViewportClassName={false}
         className="notes-backlinks-panel-body"
         hidden={resolvedTab !== 'links'}
         viewportProps={{
@@ -1633,9 +1633,7 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
             ? { id: `${titleId}-panel-links`, role: 'tabpanel' as const, 'aria-labelledby': `${titleId}-tab-links`, tabIndex: 0 }
             : {}),
         }}
-        trackOffsetTop={4}
-        trackOffsetBottom={6}
-        trackOffsetRight={3}
+        trackOffset={{ top: 4, bottom: 6, right: 3 }}
       >
         {resolvedTab !== 'links' ? null : !canShowLinks ? (
           <div className="notes-backlinks-panel-message">
@@ -1728,8 +1726,9 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
                 <div className="notes-backlinks-panel-section-body-inner">
                   {incoming.length > 0 ? (
                     <>
-                      <button
-                        type="button"
+                      <DsButton
+                        variant="ghost"
+                        size="sm"
                         className="notes-backlinks-panel-more-context"
                         aria-pressed={moreContext}
                         onClick={toggleMoreContext}
@@ -1737,7 +1736,7 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
                         {moreContext
                           ? t('notesWorkspace.backlinks.lessContext')
                           : t('notesWorkspace.backlinks.moreContext')}
-                      </button>
+                      </DsButton>
                       <ul>
                         {incoming.map((relationship, index) => {
                           const resource = resolveRelationshipNode(relationship.sourceId);
@@ -1780,13 +1779,14 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
                         {t('notesWorkspace.backlinks.incomingLimited', { scanned: loadState.scannedCandidateCount,
                             count: BACKLINK_CANDIDATE_LIMIT },)}
                       </p>
-                      <button
-                        type="button"
+                      <DsButton
+                        variant="ghost"
+                        size="sm"
                         className="notes-backlinks-panel-load-more"
                         onClick={loadMoreCandidates}
                       >
                         {t('notesWorkspace.backlinks.loadMore', { defaultValue: '加载更多来源' })}
-                      </button>
+                      </DsButton>
                     </div>
                   )}
                 </div>
@@ -1820,15 +1820,16 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
                     <p className="notes-backlinks-panel-mentions-error">{mentionsState.message}</p>
                   ) : mentionsState.entries.length > 0 ? (
                     <>
-                      <button
-                        type="button"
+                      <DsButton
+                        variant="ghost"
+                        size="sm"
                         className="notes-backlinks-panel-more-context"
                         data-testid="notes-backlinks-convert-all"
                         disabled={openingResourceId !== null || convertingAll || convertingKeys.size > 0}
                         onClick={() => void convertAllMentionsToLinks()}
                       >
                         {t('notesWorkspace.backlinks.convertAllMentions', { defaultValue: '全部转为双链' })}
-                      </button>
+                      </DsButton>
                       <ul>
                         {mentionsState.entries.map((row, index) => (
                           <UnlinkedMentionRowView

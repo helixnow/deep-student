@@ -11,7 +11,8 @@ import { togglePlugin } from './plugins/toggle';
 import { wikilinkSchema } from './plugins/wikilink/schema';
 import { remarkWikilinkPlugin } from './plugins/wikilink/remark';
 import { blockIdentityPlugin } from './plugins/blockIdentity';
-import { escapeCurrencyDollarsForMath } from './crepeMarkdownSanitizer';
+import { patchImageBlockSchemaForLosslessAlt } from './canonicalDocument';
+import { preprocessMarkdownForCrepe } from './crepeMarkdownSanitizer';
 import { installMilkdownCtxCompat } from './milkdownCtxCompat';
 import { columnsSchema, columnSchema } from './plugins/columns/schema';
 import { remarkColumnsPlugin } from './plugins/columns/remark';
@@ -116,16 +117,19 @@ export async function createOfficialDiffAdapter(options: {
     const onContributionError: EditorContributionError = options.onContributionError ?? ((entry, error) => options.onError(error));
     for (const group of resolveEditorExtensionGroups(diffEntries, context, onContributionError)) crepe.editor.use(group);
   }
-  crepe.editor.config(ctx => ctx.update(diffComponentConfig.key, value => ({ ...value,
-    customBlockTypes: ['table', 'image-block', 'code_block', 'toggle', 'callout', COLUMNS_TYPE], acceptLabel: localized('notes:aiDiff.accept_group', '接受此组'),
-    rejectLabel: localized('notes:aiDiff.reject_group', '拒绝此组'),
-  })));
+  crepe.editor.config(ctx => {
+    patchImageBlockSchemaForLosslessAlt(ctx);
+    ctx.update(diffComponentConfig.key, value => ({ ...value,
+      customBlockTypes: ['table', 'image-block', 'code_block', 'toggle', 'callout', COLUMNS_TYPE], acceptLabel: localized('notes:aiDiff.accept_group', '接受此组'),
+      rejectLabel: localized('notes:aiDiff.reject_group', '拒绝此组'),
+    }));
+  });
   await crepe.create();
   const view = crepe.editor.ctx.get(editorViewCtx);
   const commands = crepe.editor.ctx.get(commandsCtx);
   const serialize = crepe.editor.ctx.get(serializerCtx);
   const parse = (markdown: string) => {
-    const parsed = crepe.editor.ctx.get(parserCtx)(escapeCurrencyDollarsForMath(markdown));
+    const parsed = crepe.editor.ctx.get(parserCtx)(preprocessMarkdownForCrepe(markdown));
     if (!parsed) throw new Error(reviewError('candidate_unparseable', '候选 Markdown 无法解析。'));
     const doc = normalizeOfficialDiffDoc(parsed); doc.check(); return doc;
   };

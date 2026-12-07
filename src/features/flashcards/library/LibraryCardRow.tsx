@@ -29,9 +29,13 @@ import type { AnkiLibraryCard, AnkiLibraryCardPatch } from '@/types';
 import { getVisibleCardTags } from '../cardDisplay';
 import { hasValidCloze, insertClozeDeletion, nextClozeIndex } from '../cloze';
 import { CardMathText, summarizeCardMedia } from '../cardMathPreview';
-import { dispatchOpenMediaRef } from '@/features/learning-hub/apps/views/media/mediaRefEvents';
-import { cardMediaSourceTexts } from './cardMediaSource';
-import { openCardSourceTarget, resolveCardMediaSource, resolveCardSource } from '../cardSource';
+import { cardMediaSourceTexts, openCardMediaSource } from './cardMediaSource';
+import {
+  openCardSourceTarget,
+  resolveCardMediaSource,
+  resolveCardSource,
+  resolveCardUnderlyingAnchors,
+} from '../cardSource';
 import {
   getReviewCardEditValues,
   isClozeReviewCard,
@@ -231,6 +235,10 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
   const sourceTexts = useMemo(() => cardMediaSourceTexts(card), [card]);
   const sourceTarget = useMemo(() => resolveCardSource(card, sourceTexts), [card, sourceTexts]);
   const mediaSource = useMemo(() => resolveCardMediaSource(card, sourceTexts), [card, sourceTexts]);
+  const underlyingAnchors = useMemo(
+    () => resolveCardUnderlyingAnchors(card, sourceTexts),
+    [card, sourceTexts],
+  );
   const sourceOrigin = card.extra_fields?._source_origin ?? card.fields?._source_origin ?? null;
   const sourceKey = sourceRef
     ? (sourceRef.kind === 'note' ? 'library.source.note' : 'library.source.resource')
@@ -722,12 +730,36 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                             className="!h-auto !min-h-0 !min-w-0 !border-0 !bg-transparent !px-1 !py-0 gap-0.5 text-xs font-normal text-primary hover:underline tabular-nums"
                             aria-label={translate('library.playMediaSource', { time: mediaSource.label })}
                             title={translate('library.playMediaSource', { time: mediaSource.label })}
-                            onClick={() => dispatchOpenMediaRef(mediaSource.resourceId, mediaSource.seconds)}
+                            onClick={() => openCardMediaSource(mediaSource.resourceId, mediaSource.seconds)}
                           >
                             <Play size={11} weight="fill" aria-hidden="true" />
                             {mediaSource.label}
                           </DsButton>
                         ) : null}
+                        {underlyingAnchors.map((anchor) => (
+                          <DsButton
+                            key={anchor.anchorUri}
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="!h-auto !min-h-0 !min-w-0 !border-0 !bg-transparent !px-1 !py-0 gap-0.5 text-xs font-normal text-primary hover:underline tabular-nums"
+                            aria-label={`${translate('library.viewSource')} ${anchor.locatorLabel}`}
+                            title={anchor.locatorLabel}
+                            onClick={() =>
+                              void openCardSourceTarget(
+                                {
+                                  kind: 'anchor',
+                                  anchorUri: anchor.anchorUri,
+                                  locatorLabel: anchor.locatorLabel,
+                                },
+                                'flashcards-library',
+                              )
+                            }
+                          >
+                            <ArrowSquareOut size={11} aria-hidden="true" />
+                            {anchor.locatorLabel}
+                          </DsButton>
+                        ))}
                       </dd>
                     </div>
                   ) : null}

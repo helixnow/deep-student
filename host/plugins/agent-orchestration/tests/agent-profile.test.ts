@@ -50,7 +50,7 @@ describe('workspace/agent_profile.rs resolution', () => {
     expect(resolveAgentProfile({ profileId: WORKER_PROFILE_ID }).id).toBe(WORKER_PROFILE_ID);
   });
 
-  it('converges browser profile to agent-workspace SSOT and freezes Turn-1 allowedTools against overrides (RT-B4)', () => {
+  it('converges browser profile to agent-workspace canonical definition and freezes Turn-1 allowedTools against overrides', () => {
     const canonical = AgentProfileResolver.builtIn(BROWSER_PROFILE_ID)!;
     const fromOrchestration = builtInAgentProfile(BROWSER_PROFILE_ID)!;
     expect(fromOrchestration.allowedTools).toEqual(canonical.allowedTools);

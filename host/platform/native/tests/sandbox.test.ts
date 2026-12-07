@@ -121,8 +121,13 @@ describe('native sandbox process boundary', () => {
       const code = `const fs=require('node:fs'),assert=require('node:assert/strict');
         fs.writeFileSync(${JSON.stringify(join(job, 'output'))},'seatbelt data');
         assert.throws(()=>fs.writeFileSync(${JSON.stringify(`${job}-denied`)},'denied'));`;
-      const child = await host.ctx.nativeSandbox.spawn({ backend: 'macos_seatbelt', program: available.program,
-        cwd: job, env: { PATH: '/usr/bin:/bin' }, args: ['-p', profile, process.execPath, '-e', code] });
+      const child = await host.ctx.nativeSandbox.spawn({
+        backend: 'macos_seatbelt',
+        program: available.program,
+        cwd: job,
+        env: { PATH: '/usr/bin:/bin', ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) },
+        args: ['-p', profile, process.execPath, '-e', code],
+      });
       expect(await child.wait()).toBe(0);
       await child.cleanupFinishedProcessGroup();
       expect(await readFile(join(job, 'output'), 'utf8')).toBe('seatbelt data');

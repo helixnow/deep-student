@@ -23,12 +23,12 @@ import {
 } from '@uiw/codemirror-theme-vscode';
 import { editorViewCtx, editorViewOptionsCtx } from '@milkdown/kit/core';
 import { uploadConfig } from '@milkdown/kit/plugin/upload';
+import type { Node as ProseNode } from '@milkdown/prose/model';
 import type { EditorView as ProseEditorView } from '@milkdown/prose/view';
 import i18next from 'i18next';
 
 // Crepe 样式（由 ./CrepeEditor.css 经 @layer crepe-vendor 统一引入并分层覆写）
-
-import 'katex/contrib/mhchem';
+import { ensureCrepeKatexLoaded, getLoadedCrepeKatex, hasMarkdownMathSyntax } from './lazyKatex';
 
 // 本地模块
 import type { CrepeEditorProps, CrepeEditorApi, CrepeBlockActionsHost, CrepeDocumentCapabilities } from './types';
@@ -75,14 +75,16 @@ import { CrepeBlockMenu } from './CrepeBlockMenu';
 import { collapseNodeSelectionIfNeeded, createCrepeEditorApi, serializeCrepeMarkdownCached } from './crepeApiBuilder';
 import {
   IME_PLACEHOLDER_ZWS,
-  normalizeSingleLineDisplayMath,
+  preprocessMarkdownForCrepe,
   sanitizeAssetUrlsForCrepe,
   stripImePlaceholder,
 } from './crepeMarkdownSanitizer';
 import { resolveViewFromCtx } from './crepeViewAccess';
+import { retainWikilinkPreviewHost } from './plugins/wikilink/hoverPreview';
 import { bindVisualViewportCaretReveal, scrollSelectionIntoEditorViewport } from './scrollSelectionIntoEditorViewport';
 import type { AgentScrollFollower } from './agentScrollFollow';
 import { showGlobalNotification } from '../UnifiedNotification';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { isAndroid, isAndroidMobileShell, isWebUiShell } from '@/utils/platform';
 
@@ -106,7 +108,7 @@ const shouldExposeDebugGlobals = (): boolean =>
   Boolean(import.meta.env?.DEV) || debugMasterSwitch.isEnabled();
 
 const CREPE_STASHED_CLEANUP_KEYS = [
-  '__wave2PluginsCleanup',
+  '__studyPluginsCleanup',
   '__slashImeGuardCleanup',
   '__viewChangeCleanup',
   '__mermaidCleanup',
@@ -645,6 +647,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
   // IME 零宽占位可能仍留在文档里（合成未结束 / 合成结束时选区已离开该段落而漏清理）：
   // 此时 getMarkdown 与 scheduleEmitChange 一样剔除零宽空格，避免隐藏时保存把它写进笔记
   const imePlaceholderLiveRef = useRef(false);
+  const suppressChangeDepthRef = useRef(0);
   const [isReady, setIsReady] = useState(false);
 
   // 保持回调与配置最新（初始化 effect 只依赖 noteId，闭包内一律经 ref 读取）
@@ -727,7 +730,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
     (): CrepeEditorApi =>
       createCrepeEditorApi({
         crepeRef, viewRef, containerRef, wrapperRef, uploadsRef, noteIdRef, readonlyRef,
-        imePlaceholderLiveRef, identityOriginalRef, capabilitiesRef, blockActionsHostRef,
+        imePlaceholderLiveRef, suppressChangeDepthRef, identityOriginalRef, capabilitiesRef, blockActionsHostRef,
         reviewLeasesRef, userActivityRef, agentFollowerRef, agentPulseTimerRef,
         closeBlockMenu, openBlockMenuAtSelectionRef, cleanupBlockDragRef,
         runStashedCleanups: runStashedCrepeCleanups,
@@ -746,6 +749,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
     }
 
     let destroyed = false;
+    const releaseWikilinkPreviewHost = retainWikilinkPreviewHost();
     const container = containerRef.current;
     clearExposeTimeouts();
     emitCrepeDebug('lifecycle', 'info', '开始初始化 Crepe 编辑器', {
@@ -768,7 +772,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         if (rawDefaultValue !== sanitizedAssetValue) {
           emitCrepeDebug('init', 'warning', '修复了已有 asset:// URL 中的格式问题', { hadIssue: true });
         }
-        const processedDefaultValue = normalizeSingleLineDisplayMath(sanitizedAssetValue);
+        const processedDefaultValue = preprocessMarkdownForCrepe(sanitizedAssetValue);
 
         const blobUrlRegistry = createTransientBlobUrlRegistry();
         const uploadLifecycle = createUploadLifecycle({
@@ -932,7 +936,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
             };
           });
         });
-        let wave2PluginsCleanup: () => void = () => {};
+        let studyPluginsCleanup: () => void = () => {};
         applyCrepePlugins(
           crepe,
           editorInstance.options,
@@ -944,22 +948,32 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
             resolveHostRoot: () => wrapperRef.current ?? container,
             pluginsOptions: editorInstance.options,
             onCleanupReady: (cleanup) => {
-              wave2PluginsCleanup = cleanup;
+              studyPluginsCleanup = cleanup;
             },
           },
         );
         if (readonly) crepe.setReadonly(true);
 
+        if (hasMarkdownMathSyntax(rawDefaultValue)) {
+          await ensureCrepeKatexLoaded().catch(() => null);
+          if (destroyed) {
+            studyPluginsCleanup();
+            slashImeGuardCleanup();
+            uploadLifecycle.dispose();
+            return;
+          }
+        }
+
         try {
           await crepe.create();
         } catch (createError) {
-          wave2PluginsCleanup();
+          studyPluginsCleanup();
           slashImeGuardCleanup();
           uploadLifecycle.dispose();
           throw createError;
         }
         if (destroyed) {
-          wave2PluginsCleanup();
+          studyPluginsCleanup();
           slashImeGuardCleanup();
           uploadLifecycle.dispose();
           await crepe.destroy();
@@ -967,7 +981,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         }
 
         const crepeStash = crepe as unknown as Record<string, unknown>;
-        crepeStash.__wave2PluginsCleanup = wave2PluginsCleanup;
+        crepeStash.__studyPluginsCleanup = studyPluginsCleanup;
         crepeStash.__slashImeGuardCleanup = slashImeGuardCleanup;
         crepeRef.current = crepe;
         uploadsRef.current = uploadLifecycle;
@@ -987,7 +1001,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
               return canWriteLayout();
             };
           },
-          onError: (error) => showGlobalNotification('error', String(error)),
+          onError: (error) => showGlobalNotification('error', getErrorMessage(error)),
         });
 
         setIsReady(true);
@@ -1005,9 +1019,12 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         // 轻量内容监听：避免 plugin-listener 在 IME 合成态触发大量序列化防抖导致卡顿。
         let viewHooked = false;
         let lastMarkdown = '';
-        let lastSerializedDoc: unknown = null;
+        let lastSerializedDoc: ProseNode | null = null;
+        let lastNotifiedDirtyDoc: ProseNode | null = null;
         let changeTimer: number | null = null;
         let isComposing = false;
+        let cleaningImeZws = false;
+        let justEndedImeComposition = false;
         let zwsInsertedInComposition = false;
 
         const scheduleEmitChange = () => {
@@ -1035,6 +1052,9 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
               emitCrepeDebug('editor', 'debug', 'Markdown 内容更新', { prevLength: prevLen, newLength: markdown.length });
             }
             if (markdown.includes('```mermaid')) attachMermaidObserver();
+            if (!getLoadedCrepeKatex() && hasMarkdownMathSyntax(markdown)) {
+              void ensureCrepeKatexLoaded().catch(() => null);
+            }
           }, 250);
         };
 
@@ -1097,7 +1117,31 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
                   if (oldState.doc !== newState.doc || !oldState.selection.eq(newState.selection) || oldState.storedMarks !== newState.storedMarks) {
                     scheduleFormattingSync();
                   }
-                  if (oldState?.doc === newState?.doc || view.composing) return;
+                  if (oldState?.doc === newState?.doc) return;
+                  if (suppressChangeDepthRef.current > 0) {
+                    if (changeTimer != null) {
+                      window.clearTimeout(changeTimer);
+                      changeTimer = null;
+                    }
+                    lastSerializedDoc = newState.doc;
+                    lastNotifiedDirtyDoc = newState.doc;
+                    try {
+                      lastMarkdown = stripImePlaceholder(
+                        serializeCrepeMarkdownCached(currentCrepe, view) || '',
+                      );
+                    } catch {
+                      // 忽略瞬态序列化异常
+                    }
+                    return;
+                  }
+                  if (isComposing || view.composing || cleaningImeZws) return;
+                  if (
+                    justEndedImeComposition
+                    && lastSerializedDoc
+                    && (newState.doc === lastSerializedDoc || newState.doc.eq(lastSerializedDoc))
+                  ) {
+                    return;
+                  }
                   const oldSize = oldState?.doc?.content?.size ?? -1;
                   const newSize = newState?.doc?.content?.size ?? -2;
                   const docMutated =
@@ -1105,7 +1149,10 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
                     newSize > 4096 ||
                     !oldState?.doc?.eq?.(newState?.doc);
                   if (docMutated) {
-                    latestPropsRef.current.onDocumentChange?.();
+                    if (lastNotifiedDirtyDoc !== newState.doc) {
+                      lastNotifiedDirtyDoc = newState.doc;
+                      latestPropsRef.current.onDocumentChange?.();
+                    }
                     scheduleEmitChange();
                   }
                 };
@@ -1133,36 +1180,82 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
 
               const handleCompositionEnd = () => {
                 isComposing = false;
-                if (zwsInsertedInComposition) {
+                if (zwsInsertedInComposition || imePlaceholderLiveRef.current) {
                   try {
-                    const $from = view.state.selection.$from;
-                    let depth = $from.depth;
-                    while (depth > 0 && !$from.node(depth).isTextblock) depth -= 1;
-                    if (depth > 0) {
-                      const ranges: Array<{ from: number; to: number }> = [];
-                      view.state.doc.nodesBetween($from.start(depth), $from.end(depth), (node, pos) => {
+                    const collectZwsRanges = (fromPos: number, toPos: number) => {
+                      const found: Array<{ from: number; to: number }> = [];
+                      view.state.doc.nodesBetween(fromPos, toPos, (node, pos) => {
                         if (node?.isText && typeof node.text === 'string' && node.text.includes(IME_PLACEHOLDER_ZWS)) {
                           for (let i = 0; i < node.text.length; i += 1) {
-                            if (node.text[i] === IME_PLACEHOLDER_ZWS) ranges.push({ from: pos + i, to: pos + i + 1 });
+                            if (node.text[i] === IME_PLACEHOLDER_ZWS) found.push({ from: pos + i, to: pos + i + 1 });
                           }
                         }
                         return true;
                       });
-                      if (ranges.length > 0) {
-                        let tr = view.state.tr;
-                        ranges.sort((a, b) => b.from - a.from).forEach((r) => { tr = tr.delete(r.from, r.to); });
+                      return found;
+                    };
+
+                    const $from = view.state.selection.$from;
+                    let depth = $from.depth;
+                    while (depth > 0 && !$from.node(depth).isTextblock) depth -= 1;
+                    let ranges = depth > 0 ? collectZwsRanges($from.start(depth), $from.end(depth)) : [];
+                    if (ranges.length === 0 && imePlaceholderLiveRef.current) {
+                      ranges = collectZwsRanges(0, view.state.doc.content.size);
+                    }
+                    if (ranges.length > 0) {
+                      let tr = view.state.tr;
+                      ranges.sort((a, b) => b.from - a.from).forEach((r) => { tr = tr.delete(r.from, r.to); });
+                      cleaningImeZws = true;
+                      try {
                         view.dispatch(tr.setMeta('addToHistory', false));
-                        imePlaceholderLiveRef.current = false;
+                      } finally {
+                        cleaningImeZws = false;
                       }
                     }
+                    imePlaceholderLiveRef.current = false;
                   } catch { /* 非关键 */ }
                   zwsInsertedInComposition = false;
                 }
-                // IME 组词期间 updateState 因 view.composing 被跳过，提交后显式标脏并调度序列化自动保存
-                if (!destroyed && !view.isDestroyed && !readonlyRef.current) {
-                  latestPropsRef.current.onDocumentChange?.();
+                // IME 组词期间 updateState 被挂起：仅在文档相对 lastSerializedDoc 发生实质变化时才标脏并触发保存，
+                // 避免按 Escape 取消中文组词导致无修改文档永久卡在脏态。
+                justEndedImeComposition = true;
+                const hasSubstantiveImeDocChange = (doc: ProseNode | null | undefined): boolean => {
+                  if (!doc) return false;
+                  if (lastSerializedDoc && (doc === lastSerializedDoc || doc.eq(lastSerializedDoc))) {
+                    return false;
+                  }
+                  try {
+                    const currentMd = stripImePlaceholder(
+                      serializeCrepeMarkdownCached(currentCrepe, view) || '',
+                    );
+                    if (currentMd === lastMarkdown) {
+                      lastSerializedDoc = doc;
+                      return false;
+                    }
+                  } catch {
+                    // 序列化异常时回退到结构比较结果
+                  }
+                  return true;
+                };
+                const notifyImeCommitIfChanged = () => {
+                  if (destroyed || view.isDestroyed || readonlyRef.current || isComposing || view.composing) {
+                    return;
+                  }
+                  const liveDoc = view.state?.doc ?? null;
+                  if (!hasSubstantiveImeDocChange(liveDoc)) {
+                    return;
+                  }
+                  if (lastNotifiedDirtyDoc !== liveDoc) {
+                    lastNotifiedDirtyDoc = liveDoc;
+                    latestPropsRef.current.onDocumentChange?.();
+                  }
                   scheduleEmitChange();
-                }
+                };
+                notifyImeCommitIfChanged();
+                queueMicrotask(() => {
+                  notifyImeCommitIfChanged();
+                  justEndedImeComposition = false;
+                });
               };
 
               const handleFocus = () => {
@@ -1291,6 +1384,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
     return () => {
       emitCrepeDebug('lifecycle', 'info', '开始清理编辑器', { noteId });
       destroyed = true;
+      releaseWikilinkPreviewHost();
       closeBlockMenu();
       clearExposeTimeouts();
       agentFollowerRef.current?.dispose();

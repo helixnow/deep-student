@@ -19,7 +19,7 @@ import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import i18n from 'i18next';
 import type { ModelInfo } from '../../utils/parseModelMentions';
 import { isMultiModelSelectEnabled } from '@/config/featureFlags';
-import { usePdfProcessingStore } from '@/features/pdf/stores/pdfProcessingStore';
+import { getLivePdfProcessingStatus } from './libraryAttachmentProcessing';
 import {
   getMissingInjectModesForAttachment,
   getMediaTypeForAttachment,
@@ -27,7 +27,7 @@ import {
   isTerminalProcessingStage,
   resolveExplicitInjectModes,
 } from './injectModeUtils';
-import { keepsTurnsWithoutChatModel, resolveChatReadiness, triggerOpenSettingsModels } from '@/features/chat/readiness/readinessGate';
+import { keepsTurnsWithoutChatModel, resolveChatReadiness, triggerOpenSettingsModels } from '../../readiness/readinessGate';
 import { clearComposerDraft } from './composerDraftStorage';
 import { generateId } from '../../core/store/createChatStore';
 import { resetBridgeState } from '../../core/middleware/eventBridge';
@@ -391,7 +391,7 @@ export function useInputBarV2(
       if (!attachment.sourceId) {
         return attachment.processingStatus;
       }
-      return usePdfProcessingStore.getState().get(attachment.sourceId) || attachment.processingStatus;
+      return getLivePdfProcessingStatus(attachment.sourceId) || attachment.processingStatus;
     };
 
     const getMissingModesLabel = (attachment: AttachmentMeta, missingModes: string[]): string => {

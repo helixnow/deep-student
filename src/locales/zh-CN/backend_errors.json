@@ -138,11 +138,24 @@
     "update_tags_action": "更新标签",
     "stale_editor_write_rejected": "笔记实例已切换，拒绝写入过期编辑器",
     "editor_readonly": "笔记编辑器为只读状态",
-    "full_write_occ_failed": "笔记正文已变化，全文写入 OCC 校验失败",
+    "full_write_occ_failed": "笔记内容在编辑期间已发生变化，请刷新后再试",
     "full_replace_not_confirmed": "编辑器未确认全文替换",
     "flush_capability_missing": "编辑器未提供持久化确认能力",
     "full_replace_persist_failed": "笔记全文替换未通过持久化验证",
     "refresh_after_note_switch": "笔记已切换，无法刷新原编辑器。",
     "refresh_after_commit_failed": "笔记更新已提交，但刷新失败；请重试刷新后继续编辑。"
+  },
+  "note_export": {
+    "image_library_unavailable": "图片资源库尚未就绪，暂时无法读取笔记图片",
+    "image_not_found": "未找到笔记中的图片",
+    "image_format_unsupported": "暂不支持导出该图片格式",
+    "image_file_missing": "图片文件已丢失或尚未同步完成",
+    "image_path_invalid": "图片文件路径无效，无法导出",
+    "image_too_large": "图片体积超过 50 MB 导出上限",
+    "inline_image_too_large": "内联图片体积超过 50 MB 导出上限",
+    "image_empty_or_corrupted": "图片内容为空或已损坏"
+  },
+  "canvas_note": {
+    "regex_replace_unavailable": "当前环境暂不支持正则表达式替换，请改用普通文本查找替换"
   }
 }

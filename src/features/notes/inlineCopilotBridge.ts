@@ -16,6 +16,7 @@ import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { dispatchTypedEvent } from '@/events/registry';
 import { workbenchBus } from '@/features/workbench';
 import { openQuickAssistantWindow } from '@/quick-assistant/window';
+import i18n from '@/i18n';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { NotesAPI } from '@/utils/notesApi';
 import { isMobilePlatform } from '@/utils/platform';
@@ -24,6 +25,7 @@ import type { NoteConflictAction } from './hooks/useNoteConflict';
 import {
   bindPendingLectureMediaRefs,
   buildLectureSynthesisPrompt,
+  stripPendingLectureMediaRefs,
   type LectureRecordingResult,
 } from './lectureAudioSync';
 import { refreshWikilinkNotesCache } from './wikilinkNotesCache';
@@ -246,26 +248,51 @@ export function insertMarkdownSnippetAtCursor(options: {
  * 组装面向伴随 Agent 的精准工具路由提示词
  */
 export function buildCompanionAgentPrompt(payload: NoteInlineCopilotIntentPayload): string {
-  const noteTargetLabel = payload.noteId ? `（目标笔记 ID: ${payload.noteId}）` : '';
+  const header = i18n.t('notes:inlineCopilot.companion.header', {
+    defaultValue: '【协作审阅说明】',
+  });
+  const targetSuffix = payload.noteTitle?.trim()
+    ? i18n.t('notes:inlineCopilot.companion.targetNote', {
+        title: payload.noteTitle.trim(),
+        defaultValue: `（当前笔记：${payload.noteTitle.trim()}）`,
+      })
+    : '';
 
   let executionDirective: string;
   if (payload.actionType === 'socratic') {
     executionDirective = [
-      '【伴随执行协议】',
-      '- 当前为苏格拉底启发式追问模式：请勿调用 note_replace 或 note_append 直接修改笔记正文；',
-      '- 请围绕上述选中片段或上下文，在对话中提出 2 至 3 个由浅入深的启发式问题，定位潜在概念盲区并引导我自主推导。',
+      header,
+      i18n.t('notes:inlineCopilot.companion.socraticNoRewrite', {
+        defaultValue: '- 当前为启发式自检追问模式：请勿直接改动或覆盖当前笔记正文；',
+      }),
+      i18n.t('notes:inlineCopilot.companion.socraticGuide', {
+        defaultValue:
+          '- 请围绕上述选中片段或上下文，在对话中提出 2 至 3 个由浅入深的启发式问题，帮助我定位概念盲区并自主完成推导。',
+      }),
     ].join('\n');
   } else if (payload.suggestedOperation === 'append') {
     executionDirective = [
-      `【伴随执行协议】${noteTargetLabel}`,
-      '- 请优先调用本地伴随笔记工具 `note_append` 或 `note_replace` 将补充内容提交至当前笔记，使变更进入编辑器顶部的 AI Diff 审阅面板（受 OCC 乐观锁保护，供我逐块确认或微调）；',
-      '- 严禁丢失原有的 Wikilink、块引用 ID（`^id`）、PDF 页码引用或 LaTeX 公式定界符。',
+      `${header}${targetSuffix}`,
+      i18n.t('notes:inlineCopilot.companion.appendToReview', {
+        defaultValue:
+          '- 请将补充内容直接提交为当前笔记的新增建议，使其进入编辑器顶部的修改审阅面板供我逐处确认或微调；',
+      }),
+      i18n.t('notes:inlineCopilot.companion.preserveSyntax', {
+        defaultValue:
+          '- 严禁丢失或破坏原有的双链（[[...]]）、块引用标识（^id）、教材页码引用或 LaTeX 公式定界符。',
+      }),
     ].join('\n');
   } else {
     executionDirective = [
-      `【伴随执行协议】${noteTargetLabel}`,
-      '- 请优先调用本地伴随笔记工具 `note_replace` 对目标段落提交原位改写建议，使变更进入编辑器顶部的 AI Diff 逐块审阅面板（OCC 乐观锁保护），切勿仅在聊天框中输出未落地的纯文本；',
-      '- 严禁破坏原有的 Wikilink、块引用 ID（`^id`）、PDF 页码引用或 LaTeX 公式定界符。',
+      `${header}${targetSuffix}`,
+      i18n.t('notes:inlineCopilot.companion.replaceToReview', {
+        defaultValue:
+          '- 请对目标段落直接提交原位改写建议，使其进入编辑器顶部的修改审阅面板供我逐处确认，切勿仅在对话中输出未落地的纯文本；',
+      }),
+      i18n.t('notes:inlineCopilot.companion.preserveSyntax', {
+        defaultValue:
+          '- 严禁丢失或破坏原有的双链（[[...]]）、块引用标识（^id）、教材页码引用或 LaTeX 公式定界符。',
+      }),
     ].join('\n');
   }
 
@@ -350,7 +377,7 @@ export async function dispatchInlineCopilotIntent(
   return ok;
 }
 
-function inferLectureAudioExt(mimeType: string): string {
+export function inferLectureAudioExt(mimeType: string): string {
   const lower = mimeType.toLowerCase();
   if (lower.includes('mp4') || lower.includes('m4a') || lower.includes('aac')) return 'm4a';
   if (lower.includes('ogg') || lower.includes('opus')) return 'ogg';
@@ -377,13 +404,35 @@ async function blobToBase64(blob: Blob): Promise<string> {
       const commaIdx = dataUrl.indexOf('base64,');
       resolve(commaIdx >= 0 ? dataUrl.slice(commaIdx + 7) : dataUrl);
     };
-    reader.onerror = () => reject(reader.error ?? new Error('读取录音数据失败'));
+    reader.onerror = () =>
+      reject(
+        reader.error ??
+          new Error(
+            i18n.t('notes:lectureRecorder.errors.readAudioFailed', {
+              defaultValue: '读取录音数据失败',
+            }),
+          ),
+      );
     reader.readAsDataURL(blob);
   });
 }
 
+export interface LectureRecordingSynthesisReceipt {
+  ok: boolean;
+  savedAsset: boolean;
+  persisted: boolean;
+  assetId: string;
+  assetUrl: string;
+  boundMarkdown: string;
+  prompt: string;
+  error?: string;
+}
+
 /**
- * 归档课堂录音文件至当前笔记资产目录，重写待绑定 mediaref:// 锚点，并派发双流融合伴随指令
+ * 归档课堂录音文件至当前笔记资产目录：
+ * - `NotesAPI.saveAsset` 失败、缺少有效 `noteId` 或未返回有效 `relative_path` 时，严禁吞错返回伪成功，
+ *   必须以 `showGlobalNotification('error', getErrorMessage(err))` 明确报错并返回 `{ ok: false, savedAsset: false }`；
+ * - 严禁在未拿到有效 `assetUrl` 时将 `mediaref://pending-lecture-audio` 临时占位死链写回正式正文。
  */
 export async function finalizeLectureRecordingAndSynthesize(options: {
   noteId?: string;
@@ -392,60 +441,115 @@ export async function finalizeLectureRecordingAndSynthesize(options: {
   transcriptText?: string;
   result: LectureRecordingResult;
   applyBoundMarkdown: (nextMarkdown: string) => void | Promise<void>;
-}): Promise<{
-  assetId: string;
-  persisted: boolean;
-  boundMarkdown: string;
-  prompt: string;
-}> {
+}): Promise<LectureRecordingSynthesisReceipt> {
   const ext = inferLectureAudioExt(options.result.mimeType);
-  const fallbackAssetId = `lecture-${options.result.sessionId}.${ext}`;
-  let resolvedAssetId = fallbackAssetId;
+  let resolvedAssetId = '';
   let persisted = false;
 
   const cleanNoteId = options.noteId?.trim() ?? '';
-  if (cleanNoteId && options.result.audioBlob && options.result.audioBlob.size > 0) {
-    try {
-      const base64Data = await blobToBase64(options.result.audioBlob);
-      if (base64Data) {
-        const saved = await NotesAPI.saveAsset(cleanNoteId, base64Data, ext);
-        if (saved?.relative_path) {
-          resolvedAssetId = saved.relative_path.replace(/\\/g, '/');
-          persisted = true;
-        }
+  const hasAudioBlob = Boolean(options.result.audioBlob && options.result.audioBlob.size > 0);
+
+  if (hasAudioBlob) {
+    if (!cleanNoteId) {
+      const errMsg = i18n.t('notes:lectureRecorder.errors.missingNoteId', {
+        defaultValue: '当前笔记尚未创建完成，无法保存课堂录音文件。',
+      });
+      const sanitizedMarkdown = stripPendingLectureMediaRefs(options.currentMarkdown);
+      if (sanitizedMarkdown !== options.currentMarkdown) {
+        await options.applyBoundMarkdown(sanitizedMarkdown);
       }
+      showGlobalNotification('error', errMsg);
+      return {
+        ok: false,
+        savedAsset: false,
+        persisted: false,
+        assetId: '',
+        assetUrl: '',
+        boundMarkdown: sanitizedMarkdown,
+        prompt: '',
+        error: errMsg,
+      };
+    }
+
+    try {
+      const base64Data = await blobToBase64(options.result.audioBlob!);
+      if (!base64Data) {
+        throw new Error(
+          i18n.t('notes:lectureRecorder.errors.readAudioFailed', {
+            defaultValue: '读取录音数据失败',
+          }),
+        );
+      }
+      const saved = await NotesAPI.saveAsset(cleanNoteId, base64Data, ext);
+      const rawRelativePath = saved?.relative_path?.trim() ?? '';
+      if (!rawRelativePath) {
+        throw new Error(
+          i18n.t('notes:lectureRecorder.errors.saveAssetEmpty', {
+            defaultValue: '课堂录音保存未返回有效文件路径。',
+          }),
+        );
+      }
+      resolvedAssetId = rawRelativePath.replace(/\\/g, '/');
+      persisted = true;
     } catch (error) {
-      showGlobalNotification(
-        'warning',
-        `录音资产本地归档失败（已保留时间轴锚点与融合指令）：${getErrorMessage(error)}`,
-      );
+      const errMsg = getErrorMessage(error);
+      const sanitizedMarkdown = stripPendingLectureMediaRefs(options.currentMarkdown);
+      if (sanitizedMarkdown !== options.currentMarkdown) {
+        await options.applyBoundMarkdown(sanitizedMarkdown);
+      }
+      showGlobalNotification('error', errMsg);
+      return {
+        ok: false,
+        savedAsset: false,
+        persisted: false,
+        assetId: '',
+        assetUrl: '',
+        boundMarkdown: sanitizedMarkdown,
+        prompt: '',
+        error: errMsg,
+      };
     }
   }
 
-  const boundMarkdown = bindPendingLectureMediaRefs(options.currentMarkdown, resolvedAssetId);
+  // 仅在音频资产已确认落盘且拿到有效 assetUrl 时才绑定 mediaref://，否则彻底剥离任何临时 pending-lecture-audio 占位
+  const boundMarkdown =
+    persisted && resolvedAssetId
+      ? bindPendingLectureMediaRefs(
+          options.currentMarkdown,
+          resolvedAssetId,
+          options.result.confusedSpots,
+        )
+      : stripPendingLectureMediaRefs(options.currentMarkdown);
   if (boundMarkdown !== options.currentMarkdown) {
     await options.applyBoundMarkdown(boundMarkdown);
   }
 
   const durationSeconds = Math.max(1, Math.round((options.result.durationMs || 0) / 1000));
-  const transcriptText =
-    options.transcriptText?.trim() ||
-    `（课堂原声已归档至资产 \`${resolvedAssetId}\`，录制时长 ${durationSeconds} 秒；请结合手敲提纲与困惑点时间轴完成双流补全）`;
+  const realTranscript = options.transcriptText?.trim() ?? '';
 
   const baseSynthesisPrompt = buildLectureSynthesisPrompt({
     courseTitle: options.noteTitle,
     roughOutlineMarkdown: boundMarkdown,
-    transcriptText,
-    audioAssetId: resolvedAssetId,
+    transcriptText: realTranscript,
+    audioAssetId: persisted ? resolvedAssetId : undefined,
+    durationSeconds: persisted ? durationSeconds : undefined,
     paragraphAnchors: options.result.paragraphAnchors,
     confusedSpots: options.result.confusedSpots,
+  });
+
+  const companionHeader = i18n.t('notes:inlineCopilot.companion.header', {
+    defaultValue: '【协作审阅说明】',
+  });
+  const companionDirective = i18n.t('notes:lectureRecorder.synthesis.companionDirective', {
+    defaultValue:
+      '请围绕上述提纲与困惑点时间轴生成补充修改建议，并直接提交至当前笔记的修改审阅面板供我逐处确认，保留文中已有的录音回跳链接。',
   });
 
   const prompt = [
     baseSynthesisPrompt,
     '',
-    `【伴随执行协议】${cleanNoteId ? `（目标笔记 ID: ${cleanNoteId}）` : ''}`,
-    '- 请结合录音要点与上述时间轴锚点，优先调用本地笔记工具 `note_replace` 或 `note_append` 在对应困惑点与章节处补全讲义内容，使修改建议进入编辑器顶部的 AI Diff 审阅面板供我逐处确认。',
+    companionHeader,
+    `- ${companionDirective}`,
   ].join('\n');
 
   await dispatchCompanionPromptToChat({
@@ -464,8 +568,11 @@ export async function finalizeLectureRecordingAndSynthesize(options: {
   });
 
   return {
-    assetId: resolvedAssetId,
+    ok: true,
+    savedAsset: persisted,
     persisted,
+    assetId: resolvedAssetId,
+    assetUrl: resolvedAssetId,
     boundMarkdown,
     prompt,
   };
@@ -486,10 +593,20 @@ export async function saveConflictDraftAsCopy(options: {
   now?: Date;
 }): Promise<{ copyNoteId: string; copyTitle: string }> {
   const baseTitle = options.noteTitle?.trim() || options.fallbackTitle;
-  const copyTitle = `${baseTitle} (冲突副本 ${formatConflictCopyTimestamp(options.now)})`;
+  const timestamp = formatConflictCopyTimestamp(options.now);
+  const copyTitle = i18n.t('notes:conflict.copyTitleFormat', {
+    title: baseTitle,
+    timestamp,
+    defaultValue: `${baseTitle} (冲突副本 ${timestamp})`,
+  });
   const created = await notesDstuAdapter.createNote(copyTitle, options.action.mineContent);
   if (!created.ok) {
-    throw new Error(created.error.message || '另存为冲突副本失败');
+    throw new Error(
+      created.error.message ||
+        i18n.t('notes:conflict.saveCopyFailed', {
+          defaultValue: '另存为冲突副本失败',
+        }),
+    );
   }
   await refreshWikilinkNotesCache().catch(() => {});
   return {

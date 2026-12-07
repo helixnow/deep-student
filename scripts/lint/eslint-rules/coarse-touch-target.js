@@ -30,10 +30,10 @@
  * 本轮 warn；第 8 轮清完存量后升 error。
  *
  * @example
- * // ❌ 错误（业务组件散点覆盖）
+ * // 错误（业务组件散点覆盖）
  * <DsButton className="[@media(pointer:coarse)]:!min-h-11" />
  * <span className="relative after:absolute after:-inset-2 after:content-['']" />
- * // ✅ 正确
+ * // 正确
  * <DsButton size="sm" />                                  // 体系组件已内建
  * <div className="min-h-[var(--touch-target-size)]" />    // 尺寸 token
  */
@@ -104,12 +104,12 @@ export default {
     },
     messages: {
       coarseMinOverride:
-        '❌ 散点硬编码 coarse 触控尺寸 "{{value}}"。触控 ≥44px 命中已由体系组件内建'
-        + '（DsButton / shad 原语，见 buttonPrimitiveContract.ts），请直接使用体系组件；'
+        '散点硬编码 coarse 触控尺寸 "{{value}}"。触控 ≥44px 命中已由体系组件内建'
+        + '（DsButton / shad 原语，见 docs/frontend/README.md），请直接使用体系组件；'
         + '确需自定义容器时用 min-h-[var(--touch-target-size)]。'
         + '有意折衷请连同理由登记 eslint-rules/coarse-touch-target.allowlist.json。',
       bareHitInset:
-        '⚠️ 裸伪元素命中区扩张 "{{value}}"。请优先改用体系组件（DsButton iconOnly 等已内建'
+        '裸伪元素命中区扩张 "{{value}}"。请优先改用体系组件（DsButton iconOnly 等已内建'
         + ' coarse 命中），确因硬布局约束撑不出实体盒时用 @/components/ui/coarseHit 的'
         + ' coarseHitClassFor* 共享出口，并连同理由登记'
         + ' eslint-rules/coarse-touch-target.allowlist.json。',

@@ -54,8 +54,7 @@
   border-radius: 8px;
   border: 1px solid hsl(var(--border) / 0.6);
   background: hsl(var(--card) / 0.85);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: var(--composer-panel-backdrop-filter, none);
   color: hsl(var(--muted-foreground));
   cursor: pointer;
   transition: all .2s ease;
@@ -156,8 +155,7 @@
   height: calc(var(--ds-pdf-toolbar-h) + var(--ds-pdf-safe-bottom));
   padding: 0 8px var(--ds-pdf-safe-bottom);
   background: hsl(var(--background) / 0.95);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: var(--composer-panel-backdrop-filter, none);
   border-top: 1px solid hsl(var(--border) / 0.35);
   flex-shrink: 0;
   flex-wrap: nowrap;
@@ -448,7 +446,7 @@
   padding: 2px 6px 2px 10px;
   border-radius: 9999px;
   background: hsl(var(--popover) / 95%);
-  backdrop-filter: blur(12px);
+  backdrop-filter: var(--composer-panel-backdrop-filter, none);
   border: 1px solid hsl(var(--border) / 45%);
   box-shadow: var(--shadow-shell-floating, 0 6px 20px rgb(0 0 0 / 12%));
 }
@@ -860,8 +858,7 @@
   gap: 6px;
   padding: 6px 8px;
   background: hsl(var(--popover) / 0.98);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: var(--composer-panel-backdrop-filter, none);
   border: 1px solid hsl(var(--border) / 0.35);
   border-radius: 8px;
   box-shadow: 0 6px 18px hsl(var(--ring) / 0.14);
@@ -1190,6 +1187,8 @@
 
 /* 跨页跳转返回悬浮胶囊（对标 Zotero / Sioyek 阅读返回栈） */
 .ds-pdf__jump-pill {
+  --ds-pdf-sidebar-w: 256px;
+
   position: absolute;
   top: calc(var(--ds-pdf-toolbar-h) + 8px);
   left: 12px;
@@ -1200,8 +1199,7 @@
   padding: 3px 5px;
   border-radius: 9999px;
   background: hsl(var(--popover) / 94%);
-  backdrop-filter: blur(10px);
-  --ds-pdf-sidebar-w: 256px;
+  backdrop-filter: var(--composer-panel-backdrop-filter, none);
   max-width: calc(100cqi - 24px);
   border: 1px solid hsl(var(--border) / 35%);
   box-shadow: var(--shadow-content-elevated);
@@ -1214,24 +1212,22 @@
   }
 }
 
-@container (max-width: 899.98px) {
+@container (width <= 899.98px) {
   .ds-pdf__jump-pill {
     --ds-pdf-sidebar-w: 232px;
   }
 }
 
-@container (max-width: 560px) {
+@container (width <= 560px) {
   .ds-pdf__jump-pill {
     --ds-pdf-sidebar-w: 208px;
   }
 }
 
-@media (min-width: 640px) {
-  @container (min-width: 541px) {
-    .ds-pdf-viewer:has(.ds-pdf__sidebar--open) .ds-pdf__jump-pill {
-      left: calc(var(--ds-pdf-sidebar-w, 256px) + 12px);
-      max-width: calc(100cqi - var(--ds-pdf-sidebar-w, 256px) - 24px);
-    }
+@container (width >= 541px) {
+  .ds-pdf-viewer:has(.ds-pdf__sidebar--open) .ds-pdf__jump-pill {
+    left: calc(var(--ds-pdf-sidebar-w, 256px) + 12px);
+    max-width: calc(100cqi - var(--ds-pdf-sidebar-w, 256px) - 24px);
   }
 }
 
@@ -2660,7 +2656,7 @@
   border-radius: 999px;
   border: 1px solid hsl(var(--border) / 35%);
   background: hsl(var(--popover) / 96%);
-  backdrop-filter: blur(8px);
+  backdrop-filter: var(--composer-panel-backdrop-filter, none);
   box-shadow: var(--shadow-content-elevated);
   max-width: 100%;
   overflow-x: auto;
@@ -2833,7 +2829,7 @@
   border: 1px solid hsl(var(--border) / 35%);
   background: hsl(var(--popover) / 98%);
   color: hsl(var(--popover-foreground));
-  backdrop-filter: blur(10px);
+  backdrop-filter: var(--composer-panel-backdrop-filter, none);
   box-shadow: var(--shadow-shell-floating);
   padding: 10px 12px;
   display: flex;
@@ -2925,7 +2921,7 @@
   border: 1px solid hsl(var(--border) / 35%);
   background: hsl(var(--popover) / 96%);
   color: hsl(var(--popover-foreground));
-  backdrop-filter: blur(8px);
+  backdrop-filter: var(--composer-panel-backdrop-filter, none);
   box-shadow: var(--shadow-shell-floating);
   overflow: hidden;
   display: flex;
@@ -3195,7 +3191,7 @@
   border-radius: 999px;
   border: 1px solid hsl(var(--border) / 50%);
   background: hsl(var(--popover) / 92%);
-  backdrop-filter: blur(8px);
+  backdrop-filter: var(--composer-panel-backdrop-filter, none);
   color: hsl(var(--popover-foreground));
   font-size: 12px;
   line-height: 1.3;

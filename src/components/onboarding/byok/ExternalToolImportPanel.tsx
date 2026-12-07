@@ -1000,12 +1000,12 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
               </DsButton>
             )}
             <DsButton
-              variant="primary"
+              variant="ghost"
               size="sm"
               disabled={importing || scanning || isPasteUnparsed || selectedCandidateCount === 0}
               onClick={() => void handleConfirmImport()}
               data-testid="external-import-confirm-btn"
-              className="h-9 rounded-control !border-transparent !bg-foreground px-4 text-xs font-medium !text-background hover:!bg-foreground/90 hover:!text-background active:!bg-foreground/85"
+              className="lg:h-9 rounded-control !border-transparent !bg-foreground px-4 text-xs font-medium !text-background hover:!bg-foreground/90 hover:!text-background active:!bg-foreground/85"
             >
               {importing ? (
                 <CircleNotch size={14} className="animate-spin" />

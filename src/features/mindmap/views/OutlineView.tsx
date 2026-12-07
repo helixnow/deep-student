@@ -61,6 +61,7 @@ import {
 import type { MindMapDescriptionPreview, MindMapKeymap } from '../utils/mindmapPreferences';
 import {
   LEVEL_INDENT,
+  NARROW_LEVEL_INDENT,
   OutlineRowEnvContext,
   useSharedOutlineCoarsePointer,
   type DropPosition,
@@ -81,7 +82,9 @@ import { OutlineMultiselectBar } from './outline/OutlineMultiselectBar';
 import { OutlineDragOverlayContent } from './outline/OutlineDragOverlay';
 import {
   canOutdentOutlineNode,
+  computeOutlineProjectedLevel,
   filterOutdentableNodeIds,
+  resolveOutlineDropTarget,
   toggleOutlineSelection,
 } from './outline/outlineStructureActions';
 
@@ -176,6 +179,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
   const selection = useMindMapStore(state => state.selection);
   const setSelection = useMindMapStore(state => state.setSelection);
   const focusedNodeId = useMindMapStore(state => state.focusedNodeId);
+  const editingNoteNodeId = useMindMapStore(state => state.editingNoteNodeId);
   const viewRootId = useMindMapStore(state => state.viewRootId);
   const setViewRootId = useMindMapStore(state => state.setViewRootId);
   const reciteMode = useMindMapStore(state => state.reciteMode);
@@ -817,12 +821,16 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
       const fIdx = flatNodeIndexById.get(focusedNodeId);
       if (fIdx !== undefined) pins.push(fIdx);
     }
+    if (editingNoteNodeId != null) {
+      const nIdx = flatNodeIndexById.get(editingNoteNodeId);
+      if (nIdx !== undefined && !pins.includes(nIdx)) pins.push(nIdx);
+    }
     if (activeId != null) {
       const aIdx = flatNodeIndexById.get(String(activeId));
       if (aIdx !== undefined && !pins.includes(aIdx)) pins.push(aIdx);
     }
     return pins;
-  }, [virtualEnabled, focusedNodeId, activeId, flatNodeIndexById]);
+  }, [virtualEnabled, focusedNodeId, editingNoteNodeId, activeId, flatNodeIndexById]);
 
   const outlineWindow = useMemo(() => {
     if (!virtualEnabled) return null;
@@ -1449,38 +1457,25 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     return 'after';
   }, []);
 
+  const getActiveIndentStep = useCallback((): number => {
+    const w = containerRef.current?.clientWidth ?? 0;
+    return w > 0 && w <= 560 ? NARROW_LEVEL_INDENT : LEVEL_INDENT;
+  }, []);
+
   const computeProjectedLevel = useCallback(
     (
       srcId: UniqueIdentifier | null,
       tgtId: UniqueIdentifier | null,
       pos: DropPosition,
       offsetX: number,
-    ): number | null => {
-      if (srcId == null || tgtId == null) return null;
-      const activeEntry = flatNodeByIdRef.current.get(String(srcId));
-      const overEntry = flatNodeByIdRef.current.get(String(tgtId));
-      if (!activeEntry || !overEntry) return null;
-
-      const dragDepth = Math.round(offsetX / LEVEL_INDENT);
-      const projectedDepth = activeEntry.level + dragDepth;
-
-      let anchorNode: FlatNode | null = null;
-      if (pos === 'after') {
-        anchorNode = overEntry;
-      } else {
-        const overIndex = flatNodeIndexByIdRef.current.get(overEntry.id) ?? -1;
-        if (overIndex > 0) {
-          anchorNode = flatNodesRef.current[overIndex - 1] ?? null;
-        }
-      }
-
-      if (!anchorNode) return 0;
-
-      const maxLevel = anchorNode.level + 1;
-      const minLevel = 0;
-      return Math.max(minLevel, Math.min(maxLevel, projectedDepth));
-    },
-    [],
+    ): number | null =>
+      computeOutlineProjectedLevel(srcId, tgtId, pos, offsetX, {
+        flatNodes: flatNodesRef.current,
+        flatNodeById: flatNodeByIdRef.current,
+        flatNodeIndexById: flatNodeIndexByIdRef.current,
+        indentStep: getActiveIndentStep(),
+      }),
+    [getActiveIndentStep],
   );
 
   const handleDragStart = useCallback((event: DragStartEvent) => {
@@ -1563,77 +1558,24 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     };
   }, [calculateDropPosition, clearDragExpandTimer, computeProjectedLevel, storeApi]);
 
-  const resolveDropTarget = useCallback((
-    sourceId: string,
-    targetId: string,
-  ): { parentId: string; index: number } | null => {
-    const state = storeApi.getState();
-    const docRoot = state.document.root;
-    if (isDescendantOf(docRoot, sourceId, targetId)) return null;
-
-    const byId = flatNodeByIdRef.current;
-    const indexById = flatNodeIndexByIdRef.current;
-    const list = flatNodesRef.current;
-    const pos = dropPositionRef.current;
-
-    const targetFlatNode = byId.get(targetId);
-    const sourceFlatNode = byId.get(sourceId);
-    if (!targetFlatNode || !sourceFlatNode) return null;
-
-    const targetProjectedLevel = computeProjectedLevel(
-      sourceId,
-      targetId,
-      pos,
-      offsetLeftRef.current,
-    );
-    if (targetProjectedLevel === null) return null;
-
-    let anchorNode: FlatNode | null = null;
-    if (pos === 'after') {
-      anchorNode = targetFlatNode;
-    } else {
-      const targetIndex = indexById.get(targetId) ?? -1;
-      if (targetIndex > 0) {
-        anchorNode = list[targetIndex - 1] ?? null;
-      }
-    }
-
-    const scopeRootId = displayRoot.id;
-
-    if (!anchorNode) {
-      return { parentId: scopeRootId, index: 0 };
-    }
-
-    if (targetProjectedLevel === anchorNode.level + 1) {
-      return { parentId: anchorNode.id, index: 0 };
-    }
-    if (targetProjectedLevel === anchorNode.level) {
-      if (anchorNode.parentId) {
-        return { parentId: anchorNode.parentId, index: anchorNode.indexInParent + 1 };
-      }
-      if (anchorNode.id === scopeRootId || anchorNode.level === 0) {
-        return { parentId: scopeRootId, index: 0 };
-      }
-      return null;
-    }
-
-    let current: FlatNode | undefined = anchorNode;
-    while (current && current.level > targetProjectedLevel) {
-      const parent = current?.parentId ? byId.get(current.parentId) : undefined;
-      current = parent;
-    }
-
-    if (current && current.parentId) {
-      return { parentId: current.parentId, index: current.indexInParent + 1 };
-    }
-    if (current && (current.level === 0 || current.id === scopeRootId)) {
-      return {
-        parentId: scopeRootId,
-        index: current.id === scopeRootId ? 0 : current.indexInParent + 1,
-      };
-    }
-    return null;
-  }, [computeProjectedLevel, displayRoot.id, storeApi]);
+  const resolveDropTarget = useCallback(
+    (sourceId: string, targetId: string): { parentId: string; index: number } | null =>
+      resolveOutlineDropTarget({
+        docRoot: storeApi.getState().document.root,
+        scopeRootId: displayRoot.id,
+        sourceId,
+        targetId,
+        pos: dropPositionRef.current,
+        offsetX: offsetLeftRef.current,
+        ctx: {
+          flatNodes: flatNodesRef.current,
+          flatNodeById: flatNodeByIdRef.current,
+          flatNodeIndexById: flatNodeIndexByIdRef.current,
+          indentStep: getActiveIndentStep(),
+        },
+      }),
+    [displayRoot.id, getActiveIndentStep, storeApi],
+  );
 
   const handleDragEnd = useCallback((event: DragEndEvent) => {
     const { active, over } = event;
@@ -1717,6 +1659,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') resetExcerptDrag();
     };
     window.addEventListener('dragend', resetExcerptDrag, true);

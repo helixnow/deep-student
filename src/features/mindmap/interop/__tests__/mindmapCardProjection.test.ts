@@ -515,4 +515,120 @@ describe('mindmapCardProjection — restart-safe FSRS suspend & mastery summary'
       vi.useRealTimers();
     }
   });
+  it('writes _source_anchor and source_ref.anchorUri on upsert and preserves clickable 1-based PDF & [媒体@id:mm:ss] backlinks', async () => {
+    const i18next = (await import('i18next')).default;
+    const { upsertProjectedFlashcard } = await import('../mindmapCardProjection');
+    const { saveReciteMissCards } = await import('../../utils/saveReciteMissCards');
+    const { findCardMediaSource } = await import('@/features/flashcards/library/cardMediaSource');
+
+    const root: MindMapNode = {
+      id: 'root',
+      text: '数学分析',
+      children: [
+        {
+          id: 'n_series',
+          text: '一致收敛',
+          isFlashcard: true,
+          cardNote: 'Weierstrass 判别法',
+          excerpts: [
+            {
+              id: 'slot_pdf',
+              sourceTitle: '高数上册',
+              text: '定义与充要条件',
+              anchor: { kind: 'pdf', resourceId: 'pdf_ma_01', page: 1, quote: '定义与充要条件' },
+            },
+            {
+              id: 'slot_media',
+              sourceTitle: '第12讲',
+              text: '课堂推导',
+              startMs: 75_000,
+              endMs: 92_000,
+              anchor: { kind: 'media', resourceId: 'file_lec_12', startMs: 75_000, endMs: 92_000 },
+            },
+          ],
+          children: [],
+        },
+      ],
+    };
+
+    const prevLang = i18next.language;
+    i18next.language = 'zh-CN';
+    const payload = buildProjectedFlashcardPayload('mm_ma_map', root, 'n_series')!;
+    expect(payload.sourceAnchorUri).toBe('ds-anchor://v1/mindmap/mm_ma_map?node=n_series');
+    expect(payload.back).toContain('[高数上册 P.1](ds-anchor://v1/pdf/pdf_ma_01?page=1');
+    expect(payload.back).toContain('[媒体@file_lec_12:01:15]');
+    expect(findCardMediaSource([payload.back])).toEqual({
+      resourceId: 'file_lec_12',
+      seconds: 75,
+      label: '01:15',
+    });
+
+    i18next.language = 'en-US';
+    const enPayload = buildProjectedFlashcardPayload('mm_ma_map', root, 'n_series')!;
+    expect(enPayload.back).toContain('[media@file_lec_12:01:15]');
+    expect(findCardMediaSource([enPayload.back])).toEqual({
+      resourceId: 'file_lec_12',
+      seconds: 75,
+      label: '01:15',
+    });
+    i18next.language = prevLang;
+
+    saveAnkiCardsMock.mockResolvedValueOnce({
+      savedIds: [payload.id],
+      cardIdMappings: [{ inputIndex: 0, inputId: payload.id, persistedId: payload.id }],
+    });
+    invokeMock.mockResolvedValueOnce({
+      states: [{ id: 'fsrs_st_1', ankiCardId: payload.id }],
+    });
+
+    await upsertProjectedFlashcard(payload, { isInitialInsert: true });
+    expect(saveAnkiCardsMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        documentId: 'mm_ma_map',
+        options: expect.objectContaining({
+          source_ref: {
+            kind: 'mindmap',
+            id: 'mm_ma_map',
+            title: '数学分析',
+            anchorUri: 'ds-anchor://v1/mindmap/mm_ma_map?node=n_series',
+          },
+        }),
+        cards: [
+          expect.objectContaining({
+            fields: expect.objectContaining({
+              _source_anchor: 'ds-anchor://v1/mindmap/mm_ma_map?node=n_series',
+              SourceMindMapId: 'mm_ma_map',
+              SourceNodeId: 'n_series',
+            }),
+          }),
+        ],
+      }),
+    );
+
+    saveAnkiCardsMock.mockResolvedValueOnce({
+      savedIds: ['card_mm_recite_mm_ma_map_n_series'],
+    });
+    invokeMock.mockResolvedValueOnce({ states: [] });
+    await saveReciteMissCards({
+      cards: [{ nodeId: 'n_series', front: 'Q', back: 'A' }],
+      mindmapId: 'mm_ma_map',
+      title: '数学分析',
+      deckPrefix: 'MindMap',
+      tag: 'recite',
+      root,
+    });
+    expect(saveAnkiCardsMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cards: [
+          expect.objectContaining({
+            fields: expect.objectContaining({
+              _source_anchor: 'ds-anchor://v1/mindmap/mm_ma_map?node=n_series',
+              SourceMindMapId: 'mm_ma_map',
+              SourceNodeId: 'n_series',
+            }),
+          }),
+        ],
+      }),
+    );
+  });
 });

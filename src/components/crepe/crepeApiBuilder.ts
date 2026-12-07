@@ -19,9 +19,11 @@ import {
   emitOutlineDebugLog,
   emitOutlineDebugSnapshot,
 } from '../../debug-panel/events/NotesOutlineDebugChannel';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '../UnifiedNotification';
 import { resolveFlashSnippet } from './agentDiffFlash';
 import { AgentScrollFollower } from './agentScrollFollow';
+import { resolveCrepePreprocessOptionsFromCtx } from './canonicalDocument';
 import {
   canEditCrepeView,
   canExecuteCrepeCommand,
@@ -32,8 +34,7 @@ import {
   type CrepeCommandRequest,
 } from './commandRegistry';
 import {
-  normalizeSingleLineDisplayMath,
-  sanitizeAssetUrlsForCrepe,
+  preprocessMarkdownForCrepe,
   stripImePlaceholder,
 } from './crepeMarkdownSanitizer';
 import {
@@ -57,9 +58,12 @@ import type {
   CrepeBlockActionsHost,
   CrepeDocumentCapabilities,
   CrepeEditorApi,
+  CrepeSetMarkdownOptions,
 } from './types';
 import type { UploadLifecycle } from './uploadLifecycle';
 import { createAgentInsertTransaction } from './useCrepeEditor';
+
+export type { CrepeSetMarkdownOptions };
 
 export interface CrepeApiBuilderDeps {
   crepeRef: React.MutableRefObject<Crepe | null>;
@@ -70,6 +74,7 @@ export interface CrepeApiBuilderDeps {
   noteIdRef: React.RefObject<string | undefined>;
   readonlyRef: React.RefObject<boolean>;
   imePlaceholderLiveRef: React.MutableRefObject<boolean>;
+  suppressChangeDepthRef?: React.MutableRefObject<number>;
   identityOriginalRef: React.MutableRefObject<string>;
   capabilitiesRef: React.MutableRefObject<CrepeDocumentCapabilities | null>;
   blockActionsHostRef: React.MutableRefObject<CrepeBlockActionsHost | null>;
@@ -84,17 +89,11 @@ export interface CrepeApiBuilderDeps {
   clearDebugGlobals: (crepe: unknown, view: unknown) => void;
 }
 
-export interface CrepeSetMarkdownOptions {
-  /** Whether programmatic replacement should push onto ProseMirror's undo stack (defaults to `false`). */
-  addToHistory?: boolean;
-}
-
 export type CrepeMarkdownReadResult =
   | { ok: true; markdown: string; error?: undefined }
   | { ok: false; markdown?: undefined; error: unknown };
 
-export type CrepeEditorApiWithSafeRead = Omit<CrepeEditorApi, 'setMarkdown'> & {
-  setMarkdown: (markdown: string, options?: CrepeSetMarkdownOptions) => boolean;
+export type CrepeEditorApiWithSafeRead = CrepeEditorApi & {
   /** 非吞错 Markdown 读取：序列化失败或视图已销毁时返回 `{ ok: false, error }`，绝不静默返回空串。 */
   getMarkdownSafe?: () => CrepeMarkdownReadResult;
 };
@@ -311,6 +310,7 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
     noteIdRef,
     readonlyRef,
     imePlaceholderLiveRef,
+    suppressChangeDepthRef,
     identityOriginalRef,
     capabilitiesRef,
     blockActionsHostRef,
@@ -334,7 +334,7 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
   };
 
   const run = (id: CrepeCommandId, request?: CrepeCommandRequest) => {
-    void execute(id, request).catch((error) => showGlobalNotification('error', String(error)));
+    void execute(id, request).catch((error) => showGlobalNotification('error', getErrorMessage(error)));
   };
 
   const readMarkdownSafe = (): CrepeMarkdownReadResult => {
@@ -458,50 +458,62 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
         closeBlockMenu();
         uploadsRef.current?.cancelAll();
         collapseNodeSelectionIfNeeded(crepe, viewRef);
-        const sanitizedInput = sanitizeAssetUrlsForCrepe(markdown);
-        const normalizedInput = normalizeSingleLineDisplayMath(sanitizedInput);
+        const preprocessOptions = crepe.editor?.ctx
+          ? resolveCrepePreprocessOptionsFromCtx(crepe.editor.ctx)
+          : undefined;
+        const normalizedInput = preprocessMarkdownForCrepe(markdown, preprocessOptions);
         const addToHistory = options?.addToHistory ?? false;
-        // 最小差异替换：只重建真正变化的区间（结果与 replaceAll 同一文档），
-        // 未变化的段落/图片/代码块 NodeView 保留，选区与滚动按映射保持，不再整篇闪烁
-        let applied = false;
-        try {
-          withCrepeEditorView(crepe, viewRef, (view, ctx) => {
-            if (!ctx || view.isDestroyed) return;
-            const next = ctx.get(parserCtx)(normalizedInput);
-            if (!next) return;
-            const tr = minimalReplace(view.state, next);
-            if (tr) {
-              if (!addToHistory) {
-                tr.setMeta('addToHistory', false);
-              }
-              view.dispatch(tr);
-            }
-            applied = true;
-          });
-        } catch (diffError) {
-          debugLog.warn('[CrepeEditor] minimal setMarkdown failed, falling back to replaceAll:', diffError);
+        const emitChange = options?.emitChange ?? true;
+        if (!emitChange && suppressChangeDepthRef) {
+          suppressChangeDepthRef.current += 1;
         }
-        // Milkdown 版本类型差异，运行时兼容
-        if (!applied) {
-          if (viewRef.current?.isDestroyed) return false;
-          if (!addToHistory) {
-            try {
-              withCrepeEditorView(crepe, viewRef, (view, ctx) => {
-                if (!ctx || view.isDestroyed) return;
-                const next = ctx.get(parserCtx)(normalizedInput);
-                if (!next) return;
-                const tr = view.state.tr
-                  .replaceWith(0, view.state.doc.content.size, next.content)
-                  .setMeta('addToHistory', false);
+        try {
+          // 最小差异替换：只重建真正变化的区间（结果与 replaceAll 同一文档），
+          // 未变化的段落/图片/代码块 NodeView 保留，选区与滚动按映射保持，不再整篇闪烁
+          let applied = false;
+          try {
+            withCrepeEditorView(crepe, viewRef, (view, ctx) => {
+              if (!ctx || view.isDestroyed) return;
+              const next = ctx.get(parserCtx)(normalizedInput);
+              if (!next) return;
+              const tr = minimalReplace(view.state, next);
+              if (tr) {
+                if (!addToHistory) {
+                  tr.setMeta('addToHistory', false);
+                }
                 view.dispatch(tr);
-                applied = true;
-              });
-            } catch {
-              // Fall through to replaceAll when parser/view context is unavailable.
+              }
+              applied = true;
+            });
+          } catch (diffError) {
+            debugLog.warn('[CrepeEditor] minimal setMarkdown failed, falling back to replaceAll:', diffError);
+          }
+          // Milkdown 版本类型差异，运行时兼容
+          if (!applied) {
+            if (viewRef.current?.isDestroyed) return false;
+            if (!addToHistory) {
+              try {
+                withCrepeEditorView(crepe, viewRef, (view, ctx) => {
+                  if (!ctx || view.isDestroyed) return;
+                  const next = ctx.get(parserCtx)(normalizedInput);
+                  if (!next) return;
+                  const tr = view.state.tr
+                    .replaceWith(0, view.state.doc.content.size, next.content)
+                    .setMeta('addToHistory', false);
+                  view.dispatch(tr);
+                  applied = true;
+                });
+              } catch {
+                // Fall through to replaceAll when parser/view context is unavailable.
+              }
+            }
+            if (!applied) {
+              (crepe.editor as any).action(replaceAll(normalizedInput));
             }
           }
-          if (!applied) {
-            (crepe.editor as any).action(replaceAll(normalizedInput));
+        } finally {
+          if (!emitChange && suppressChangeDepthRef) {
+            suppressChangeDepthRef.current = Math.max(0, suppressChangeDepthRef.current - 1);
           }
         }
         identityOriginalRef.current = markdown;

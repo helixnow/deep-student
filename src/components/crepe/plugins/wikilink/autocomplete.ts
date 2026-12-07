@@ -28,6 +28,7 @@ import {
 } from '../shared/suggestOverlay';
 import { shouldSkipWikilinkContext } from './codeContext';
 import { fuzzyMatchNotes } from './fuzzy';
+import { retainWikilinkPreviewHost } from './hoverPreview';
 import { loadNoteHeadings } from './noteContent';
 import { WIKILINK_NODE_NAME } from './schema';
 import {
@@ -350,6 +351,7 @@ export function createWikilinkAutocompletePlugin(config: WikilinkPluginConfig = 
     return new Plugin({
       key: wikilinkAutocompleteKey,
       view(editorView) {
+        const releasePreviewHost = retainWikilinkPreviewHost();
         const refresh = () => {
           const editable = editorView.editable;
           if (!editable) {
@@ -419,6 +421,7 @@ export function createWikilinkAutocompletePlugin(config: WikilinkPluginConfig = 
           },
           destroy() {
             closeAll();
+            releasePreviewHost();
           },
         };
       },

@@ -282,4 +282,99 @@ describe('NotesGraphTab', () => {
     fireEvent.click(screen.getByRole('button', { name: '出链笔记' }));
     await waitFor(() => expect(onOpenResource).toHaveBeenCalledWith(outNote));
   });
+
+  it('incrementally refreshes only the modified note outgoing links in global scope instead of re-querying all notes', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let watchHandler: ((ev: { type: string; path: string; node?: DstuNode }) => void) | null = null;
+    watch.mockImplementation((_pattern: string, cb: typeof watchHandler) => {
+      watchHandler = cb;
+      return () => {
+        watchHandler = null;
+      };
+    });
+    fetchOutgoing.mockResolvedValue([]);
+
+    const notesList = [
+      node({ id: 'n_1', path: '/n_1', name: '笔记1' }),
+      node({ id: 'n_2', path: '/n_2', name: '笔记2' }),
+      node({ id: 'n_3', path: '/n_3', name: '笔记3' }),
+    ];
+
+    try {
+      render(
+        <NotesGraphTab
+          open
+          activeResource={null}
+          notes={notesList}
+          requestedScope={{ mode: 'global', requestId: 1 }}
+          onOpenResource={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => expect(fetchOutgoing).toHaveBeenCalledTimes(3));
+      fetchOutgoing.mockClear();
+
+      // Single note save event in global scope -> after debounce, ONLY n_2 is re-queried (1 IPC, not 3)
+      watchHandler?.({
+        type: 'updated',
+        path: '/n_2',
+        node: { ...notesList[1]!, updatedAt: 999 },
+      });
+      await vi.advanceTimersByTimeAsync(1300);
+
+      await waitFor(() => expect(fetchOutgoing).toHaveBeenCalledTimes(1));
+      expect(fetchOutgoing).toHaveBeenCalledWith('n_2');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows initial loading skeleton, surfaces partial backend failures with Retry banner, and shows full error state when both backend and client reads fail', async () => {
+    const notesList = [
+      node({ id: 'n_1', path: '/n_1', name: '笔记1' }),
+      node({ id: 'n_2', path: '/n_2', name: '笔记2' }),
+    ];
+
+    let resolveFirst!: (rows: ReturnType<typeof outgoingRow>[]) => void;
+    fetchOutgoing.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveFirst = resolve; }),
+    );
+    fetchOutgoing.mockRejectedValueOnce(new Error('IPC 链接图查询超时'));
+    getContent.mockResolvedValue({ ok: true, value: '关联 [[笔记2]]' });
+
+    render(
+      <NotesGraphTab
+        open
+        activeResource={null}
+        notes={notesList}
+        requestedScope={{ mode: 'global', requestId: 1 }}
+        onOpenResource={vi.fn()}
+      />,
+    );
+
+    // 1. Initial loading skeleton renders before backend promises settle
+    expect(screen.getByTestId('notes-global-graph-loading')).toBeInTheDocument();
+
+    // 2. Partial backend failure (note #2 fails) is NOT silently swallowed; non-blocking alert banner + Retry appears
+    resolveFirst([]);
+    const banner = await screen.findByTestId('notes-global-graph-error-banner');
+    expect(banner).toHaveTextContent('IPC 链接图查询超时');
+
+    // 3. Retry when BOTH backend and client fallback fail -> renders full error state instead of misleading 0-edge isolated canvas
+    fetchOutgoing.mockRejectedValue(new Error('链接服务彻底离线'));
+    getContent.mockResolvedValue({ ok: false, error: { toUserMessage: () => '读取失败' } });
+    fireEvent.click(screen.getByRole('button', { name: /重试|Retry/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('链接服务彻底离线');
+    });
+    expect(document.querySelector('[data-testid="notes-global-graph-canvas"]')).toBeNull();
+
+    // 4. Retry after backend recovers -> clears error and mounts global graph cleanly
+    fetchOutgoing.mockResolvedValue([outgoingRow('n_2', '笔记2')]);
+    fireEvent.click(screen.getByRole('button', { name: /重试|Retry/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+  });
 });

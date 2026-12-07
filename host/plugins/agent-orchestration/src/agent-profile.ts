@@ -117,7 +117,7 @@ function applyOverrides(profile: AgentProfile, overrides: AgentProfileOverride):
   if (overrides.instructions !== undefined) profile.instructions = overrides.instructions;
   if (overrides.model !== undefined) profile.model = overrides.model;
   if (overrides.reasoningEffort !== undefined) profile.reasoningEffort = overrides.reasoningEffort;
-  // RT-B4: Keep `browser` subagent Turn-1 tool list globally constant to protect Prompt Prefix Cache.
+  // Keep `browser` subagent Turn-1 tool list globally constant to protect Prompt Prefix Cache.
   if (overrides.allowedTools !== undefined && profile.id !== BROWSER_PROFILE_ID) {
     profile.allowedTools = overrides.allowedTools;
   }

@@ -765,7 +765,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     let uploadFile: File;
     try {
       if (file.size > 20 * 1024 * 1024) {
-        throw new Error(t('learningHub:mediaTranscript.importTooLarge', { defaultValue: 'Subtitle files must be 20 MB or smaller.' }));
+        throw new Error(t('learningHub:mediaTranscript.importTooLarge', { defaultValue: '字幕文件大小不能超过 20 MB。' }));
       }
       uploadFile = await normalizeSubtitleFileForImport(file);
     } catch (error: unknown) {

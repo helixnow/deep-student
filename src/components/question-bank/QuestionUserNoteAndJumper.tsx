@@ -89,7 +89,7 @@ export const QuestionUserNoteSection: React.FC<QuestionUserNoteSectionProps> = (
                   className="gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                 >
                   <ArrowSquareOut size={13} />
-                  <span>{t('editor.openLinkedNote', '打开关联笔记')}</span>
+                  <span>{t('notes:editor.openLinkedNote', '打开关联笔记')}</span>
                 </DsButton>
               ) : onSaveAsLinkedNote && noteText.trim().length > 0 ? (
                 <DsButton
@@ -99,14 +99,15 @@ export const QuestionUserNoteSection: React.FC<QuestionUserNoteSectionProps> = (
                   className="gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                 >
                   <LinkSimple size={13} />
-                  <span>{t('editor.promoteToStudyNote', '沉淀为学习笔记')}</span>
+                  <span>{t('notes:editor.promoteToStudyNote', '沉淀为学习笔记')}</span>
                 </DsButton>
               ) : null}
               <DsButton
+                variant="ghost"
                 size="sm"
                 onClick={onSaveNote}
                 disabled={!canUpdateNote || noteSaveState === 'saving'}
-                className="px-2.5 text-xs"
+                className="border border-border/60 bg-primary px-2.5 text-xs text-primary-foreground hover:bg-primary/90"
               >
                 {t('editor.noteDone')}
               </DsButton>
@@ -119,7 +120,7 @@ export const QuestionUserNoteSection: React.FC<QuestionUserNoteSectionProps> = (
             placeholder={t('editor.notePlaceholder')}
             rows={3}
             autoFocus
-            className="resize-none rounded-lg border border-border/50 bg-background p-2.5 text-sm transition-colors focus-visible:border-primary/45 focus-visible:ring-0 [@media(pointer:coarse)]:text-base"
+            className="resize-none rounded-lg border border-border/50 bg-background p-2.5 text-lg md:text-sm transition-colors focus-visible:border-primary/45 focus-visible:ring-0 [@media(pointer:coarse)]:text-lg"
           />
           <p className="text-xs text-muted-foreground/60">
             {t('editor.noteAutoSaveHint')}
@@ -132,7 +133,7 @@ export const QuestionUserNoteSection: React.FC<QuestionUserNoteSectionProps> = (
             size="sm"
             onClick={onStartEdit}
             disabled={!canUpdateNote}
-            className="!h-auto min-h-9 w-full !justify-start !rounded-lg bg-foreground/[0.025] !px-3 !py-2 text-left hover:bg-foreground/[0.045]"
+            className="!h-auto min-h-[var(--touch-target-size)] w-full !justify-start !rounded-lg bg-foreground/[0.025] !px-3 !py-2 text-left hover:bg-foreground/[0.045]"
           >
             <div className="w-full space-y-1">
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -154,7 +155,7 @@ export const QuestionUserNoteSection: React.FC<QuestionUserNoteSectionProps> = (
                   className="gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                 >
                   <ArrowSquareOut size={13} />
-                  <span>{t('editor.openLinkedNote', '打开关联笔记')}</span>
+                  <span>{t('notes:editor.openLinkedNote', '打开关联笔记')}</span>
                 </DsButton>
               ) : onSaveAsLinkedNote ? (
                 <DsButton
@@ -164,7 +165,7 @@ export const QuestionUserNoteSection: React.FC<QuestionUserNoteSectionProps> = (
                   className="gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                 >
                   <LinkSimple size={13} />
-                  <span>{t('editor.promoteToStudyNote', '沉淀为学习笔记')}</span>
+                  <span>{t('notes:editor.promoteToStudyNote', '沉淀为学习笔记')}</span>
                 </DsButton>
               ) : null}
             </div>
@@ -227,7 +228,7 @@ export const QuestionJumperPopover: React.FC<QuestionJumperPopoverProps> = ({
           <CaretDown size={14} className="text-muted-foreground" />
         </DsButton>
       </PopoverTrigger>
-      <PopoverContent className="w-[min(20rem,calc(100vw-2rem))] p-3.5" align="center" side="top" sideOffset={8}>
+      <PopoverContent className="@container/jumper w-[min(20rem,calc(100vw-2rem))] p-3.5" align="center" side="top" sideOffset={8}>
         <div className="relative mb-3">
           <MagnifyingGlass size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <Input
@@ -235,7 +236,7 @@ export const QuestionJumperPopover: React.FC<QuestionJumperPopoverProps> = ({
             value={searchQuery}
             onChange={(e) => onSearchQueryChange(e.target.value)}
             placeholder={t('editor.searchPlaceholder')}
-            className="h-9 pl-8 text-sm sm:h-8 [@media(pointer:coarse)]:text-base"
+            className="pl-8 text-lg md:text-sm [@media(pointer:coarse)]:text-lg"
           />
         </div>
         <div className="mb-2 text-xs text-muted-foreground">
@@ -244,7 +245,7 @@ export const QuestionJumperPopover: React.FC<QuestionJumperPopoverProps> = ({
             : t('editor.jumpToQuestion')}
         </div>
         <div
-          className="grid max-h-48 grid-cols-6 gap-1.5 overflow-y-auto overscroll-contain pr-0.5 sm:grid-cols-8"
+          className="grid max-h-48 grid-cols-6 gap-1.5 overflow-y-auto overscroll-contain pr-0.5 @[18rem]/jumper:grid-cols-8"
           onWheel={(event) => event.stopPropagation()}
         >
           {(filteredQuestionIndices || questions.map((_, idx) => idx)).map((idx) => {
@@ -262,7 +263,7 @@ export const QuestionJumperPopover: React.FC<QuestionJumperPopoverProps> = ({
                   onSearchQueryChange('');
                 }}
                 className={cn(
-                  '!h-9 !w-full !rounded-lg border font-mono text-xs tabular-nums [contain-intrinsic-size:auto_28px] [content-visibility:auto] sm:!h-7 sm:!w-7',
+                  '!w-full !rounded-lg border font-mono text-xs tabular-nums [contain-intrinsic-size:auto_28px] [content-visibility:auto]',
                   idx === currentIndex && 'border-primary bg-primary font-semibold text-primary-foreground',
                   idx !== currentIndex && status === 'mastered' && 'border-success/35 bg-success/[0.08] text-success hover:bg-success/15',
                   idx !== currentIndex && status === 'review' && 'border-warning/35 bg-warning/[0.08] text-warning hover:bg-warning/15',

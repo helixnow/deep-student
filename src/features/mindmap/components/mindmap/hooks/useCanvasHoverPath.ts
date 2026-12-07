@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react';
-import type React from 'react';
-import type { Edge, Node, ReactFlowInstance } from '@xyflow/react';
+import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import { ViewportPortal, useStore, type Edge, type Node, type ReactFlowInstance } from '@xyflow/react';
 import type { LayoutConfig, LayoutDirection, MindMapNode, SpacingTier } from '../../../types';
 import type { ILayoutEngine, IStyleTheme } from '../../../registry/types';
 import {
@@ -10,11 +9,19 @@ import {
   getBranchColor,
 } from '../../../constants';
 import { filterCompletedTree } from '../../../utils/hideCompleted';
+import { applySpacingTierToConfig } from '../../../utils/layout/helpers';
+import {
+  computeExtendedEdgeAABB,
+  queryCrossViewportEdgeVisibility,
+} from '../../../utils/layout/subtreeCulling';
 import { getCachedNodeIndex } from '../../../store/mindmapStoreHelpers';
+import { pixelAlignLayoutResult } from '../../../hooks/useAsyncCanvasLayout';
 import { computeLayoutNodesBounds } from '../../../hooks/useProgressiveLargeGraph';
 import type { FollowViewport } from '../../../hooks/useViewportFollowContainerResize';
 import { DEFAULT_MINDMAP_VIEWPORT, normalizeMindMapViewport } from '../../../utils/viewport';
 import { prefersReducedMotion } from '@/styles/motion-springs';
+import { computeAssociationCubicGeometry, type AssociationEdgeData } from '../edges/AssociationEdge';
+import { buildFishboneEdgePath, type FishboneEdgeData } from '../../../layouts/fishbone';
 
 const HOVER_PATH_CLASS = 'mm-edge-hover-path';
 
@@ -70,14 +77,14 @@ export function buildCanvasLayoutConfig(params: {
     branchBaseHeight ?? calculateBaseNodeHeight(activeTheme?.node?.branch, 15, '6px 12px');
   const resolvedLeafBaseHeight =
     leafBaseHeight ?? calculateBaseNodeHeight(activeTheme?.node?.leaf, 14, '4px 8px');
-  const tierScale = SPACING_TIER_MULTIPLIERS[spacingTier] ?? SPACING_TIER_MULTIPLIERS.default;
   const baseHorizontal = horizontalGap ?? DEFAULT_LAYOUT_CONFIG.horizontalGap;
   const baseVertical = verticalGap ?? DEFAULT_LAYOUT_CONFIG.verticalGap;
 
-  return {
+  // 统一交由 applySpacingTierToConfig 执行单次幂等缩放（附带 _spacingTierApplied 标记，防止主线程与 Worker 二次累乘）
+  return applySpacingTierToConfig({
     ...DEFAULT_LAYOUT_CONFIG,
-    horizontalGap: Math.round(baseHorizontal * tierScale.h * 100) / 100,
-    verticalGap: Math.round(baseVertical * tierScale.v * 100) / 100,
+    horizontalGap: baseHorizontal,
+    verticalGap: baseVertical,
     direction: layoutDirection,
     nodeHeight: Math.max(
       DEFAULT_LAYOUT_CONFIG.nodeHeight,
@@ -91,7 +98,7 @@ export function buildCanvasLayoutConfig(params: {
     measuredNodeHeights,
     unnamedNodeLabel,
     spacingTier,
-  };
+  });
 }
 
 /** 为布局引擎产出的树连线预置 selectable: false 与 kind: 'tree' 标识 */
@@ -158,12 +165,8 @@ export function computeCanvasLayout(params: {
   if (!layoutRoot) return { nodes: [], edges: [] };
 
   const layoutResult = layoutEngine.calculate(layoutRoot, layoutConfig, validDirection);
-  const pixelAlignedNodes = layoutResult.nodes.map((n) =>
-    Number.isInteger(n.position.x) && Number.isInteger(n.position.y)
-      ? n
-      : { ...n, position: { x: Math.round(n.position.x), y: Math.round(n.position.y) } },
-  );
-  return { nodes: pixelAlignedNodes, edges: normalizeTreeEdges(layoutResult.edges) };
+  const aligned = pixelAlignLayoutResult(layoutResult, true);
+  return { nodes: aligned.nodes, edges: normalizeTreeEdges(aligned.edges) };
 }
 
 /** 计算新节点生长动画起点（父节点中心） */
@@ -842,3 +845,189 @@ export function useCanvasViewportLifecycle({
     };
   }, [reciteMode, isCanvasReady, nodesLength, fitVisibleNodes]);
 }
+
+/** 筛选外包络超出标准端点矩形的候选边（弯曲关联线与鱼骨斜肋），普通树图恒返回空数组 */
+export function selectBulgingEdgeCandidates(
+  edges: readonly Edge[],
+  nodeById: ReadonlyMap<string, Node>,
+): Edge[] {
+  const candidates: Edge[] = [];
+  for (let i = 0; i < edges.length; i += 1) {
+    const edge = edges[i];
+    if (edge.type !== 'association' && edge.type !== 'fishbone') continue;
+    const sNode = nodeById.get(edge.source);
+    const tNode = nodeById.get(edge.target);
+    if (!sNode || !tNode) continue;
+    if (computeExtendedEdgeAABB(edge, sNode, tNode).bulgesBeyondEndpoints) {
+      candidates.push(edge);
+    }
+  }
+  return candidates;
+}
+
+export interface BulgingEdgeRescueProps {
+  candidateEdges: Edge[];
+  nodeById: ReadonlyMap<string, Node>;
+  containerRef: React.RefObject<HTMLElement | null>;
+}
+
+/**
+ * 轻量视口外凸边救援层：
+ * 当 onlyRenderVisibleElements 开启时，ReactFlow 内部 isEdgeVisible 仅检查两端节点合并矩形；
+ * 对控制点弧线横穿视口的弯曲关联线或斜肋折点外凸的鱼骨边，仅在其被标准端点盒误裁且真实曲线命中视口时补绘。
+ */
+export const CanvasBulgingEdgesRescue: React.FC<BulgingEdgeRescueProps> = React.memo(
+  ({ candidateEdges, nodeById, containerRef }) => {
+    const rawViewportSlice = useStore((s) => ({
+      tx: s.transform[0],
+      ty: s.transform[1],
+      tz: s.transform[2],
+      w: s.width,
+      h: s.height,
+    }));
+
+    const viewportRect = useMemo(() => {
+      const tx = Array.isArray(rawViewportSlice) ? rawViewportSlice[0] : rawViewportSlice?.tx;
+      const ty = Array.isArray(rawViewportSlice) ? rawViewportSlice[1] : rawViewportSlice?.ty;
+      const tzRaw = Array.isArray(rawViewportSlice) ? rawViewportSlice[2] : rawViewportSlice?.tz;
+      const tz = typeof tzRaw === 'number' && Number.isFinite(tzRaw) && tzRaw > 1e-6 ? tzRaw : 1;
+      const w =
+        (!Array.isArray(rawViewportSlice) && rawViewportSlice?.w) ||
+        containerRef.current?.clientWidth ||
+        1280;
+      const h =
+        (!Array.isArray(rawViewportSlice) && rawViewportSlice?.h) ||
+        containerRef.current?.clientHeight ||
+        800;
+      return {
+        x: -(typeof tx === 'number' && Number.isFinite(tx) ? tx : 0) / tz,
+        y: -(typeof ty === 'number' && Number.isFinite(ty) ? ty : 0) / tz,
+        width: w / tz,
+        height: h / tz,
+      };
+    }, [rawViewportSlice, containerRef]);
+
+    const rescuedEdges = useMemo(
+      () =>
+        queryCrossViewportEdgeVisibility(candidateEdges, nodeById, viewportRect, {
+          onlyCulledByStandardBox: true,
+        }).edges,
+      [candidateEdges, nodeById, viewportRect],
+    );
+
+    if (rescuedEdges.length === 0) return null;
+
+    const pathElements = rescuedEdges.map((edge) => {
+      const sNode = nodeById.get(edge.source);
+      const tNode = nodeById.get(edge.target);
+      if (!sNode || !tNode) return null;
+      const sw = sNode.measured?.width ?? sNode.width ?? 100;
+      const sh = sNode.measured?.height ?? sNode.height ?? 36;
+      const tw = tNode.measured?.width ?? tNode.width ?? 100;
+      const th = tNode.measured?.height ?? tNode.height ?? 36;
+
+      if (
+        edge.type === 'association' ||
+        (edge.data as AssociationEdgeData | undefined)?.kind === 'association'
+      ) {
+        const aData = edge.data as AssociationEdgeData | undefined;
+        const sSide =
+          (edge.sourceHandle as string | undefined) ||
+          (sNode.data as { sourcePosition?: string } | undefined)?.sourcePosition ||
+          (sNode.position.x <= tNode.position.x ? 'right' : 'left');
+        const tSide =
+          (edge.targetHandle as string | undefined) ||
+          (tNode.data as { targetPosition?: string } | undefined)?.targetPosition ||
+          (sNode.position.x <= tNode.position.x ? 'left' : 'right');
+        const sx =
+          sSide === 'left'
+            ? sNode.position.x
+            : sSide === 'top' || sSide === 'bottom'
+              ? sNode.position.x + sw / 2
+              : sNode.position.x + sw;
+        const sy =
+          sSide === 'top'
+            ? sNode.position.y
+            : sSide === 'bottom'
+              ? sNode.position.y + sh
+              : sNode.position.y + sh / 2;
+        const tx =
+          tSide === 'left'
+            ? tNode.position.x
+            : tSide === 'top' || tSide === 'bottom'
+              ? tNode.position.x + tw / 2
+              : tNode.position.x + tw;
+        const ty =
+          tSide === 'top'
+            ? tNode.position.y
+            : tSide === 'bottom'
+              ? tNode.position.y + th
+              : tNode.position.y + th / 2;
+        const geom = computeAssociationCubicGeometry({
+          sourceX: sx,
+          sourceY: sy,
+          targetX: tx,
+          targetY: ty,
+          sourcePosition: sSide,
+          targetPosition: tSide,
+          controlOffset1: aData?.controlOffset1,
+          controlOffset2: aData?.controlOffset2,
+        });
+        return React.createElement('path', {
+          key: edge.id,
+          d: geom.path,
+          fill: 'none',
+          stroke: 'var(--mm-assoc-color, var(--mm-edge, #64748b))',
+          strokeWidth: 1.75,
+          strokeDasharray: '6 4',
+        });
+      }
+
+      if (edge.type === 'fishbone') {
+        const fbData = edge.data as FishboneEdgeData | undefined;
+        const isLeft = fbData?.direction === 'left';
+        const sx = isLeft ? sNode.position.x : sNode.position.x + sw;
+        const sy = sNode.position.y + sh / 2;
+        const tx = isLeft ? tNode.position.x + tw : tNode.position.x;
+        const ty = tNode.position.y + th / 2;
+        const d = buildFishboneEdgePath(sx, sy, tx, ty, fbData);
+        return React.createElement('path', {
+          key: edge.id,
+          d,
+          fill: 'none',
+          stroke: (edge.style?.stroke as string | undefined) ?? 'var(--mm-edge, #94a3b8)',
+          strokeWidth:
+            (edge.style?.strokeWidth as number | undefined) ??
+            (fbData?.boneRole === 'main-rib' ? 2.2 : 1.5),
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+        });
+      }
+      return null;
+    });
+
+    return React.createElement(
+      ViewportPortal,
+      null,
+      React.createElement(
+        'svg',
+        {
+          'data-testid': 'mm-bulging-edge-rescue',
+          'aria-hidden': 'true',
+          style: {
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            width: 1,
+            height: 1,
+            overflow: 'visible',
+            pointerEvents: 'none',
+            zIndex: 0,
+          },
+        },
+        ...pathElements,
+      ),
+    );
+  },
+);
+CanvasBulgingEdgesRescue.displayName = 'CanvasBulgingEdgesRescue';

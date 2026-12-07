@@ -27,9 +27,9 @@
   backdrop-filter: var(--composer-panel-backdrop-filter, blur(18px) saturate(140%));
   /* stylelint-disable-next-line property-no-vendor-prefix */
   -webkit-backdrop-filter: var(--composer-panel-backdrop-filter, blur(18px) saturate(140%));
-  padding-bottom: var(--mobile-safe-area-bottom, var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0)));
-  padding-left: var(--mobile-safe-area-left, var(--android-safe-area-left, env(safe-area-inset-left, 0)));
-  padding-right: var(--mobile-safe-area-right, var(--android-safe-area-right, env(safe-area-inset-right, 0)));
+  padding-bottom: var(--mobile-safe-area-bottom, 0);
+  padding-left: var(--mobile-safe-area-left, 0);
+  padding-right: var(--mobile-safe-area-right, 0);
 
   /* 键盘贴合：用 transform 同步抬升，禁止给键盘跟踪加缓动以免滞后于 visualViewport */
   --mobile-toolbar-keyboard-offset: 0px;
@@ -45,7 +45,7 @@
 
 /* 滚动收起：下滑阅读时滑出屏幕；visibility 延迟到位移结束，期间不可聚焦/点按 */
 .mobile-editor-toolbar[data-collapsed='true'] {
-  transform: translateY(calc(100% + var(--mobile-safe-area-bottom, var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px)))));
+  transform: translateY(calc(100% + var(--mobile-safe-area-bottom, 0px)));
   visibility: hidden;
   pointer-events: none;
   transition:
@@ -199,7 +199,7 @@
   padding: 0 4px;
   flex-direction: column;
   gap: 3px;
-  font-size: 11px;
+  font-size: var(--m-text-caption, var(--font-size-sm, 0.75rem));
   line-height: 14px;
 }
 
@@ -244,7 +244,7 @@
   width: auto;
   padding: 0 10px;
   gap: 5px;
-  font-size: 12px;
+  font-size: var(--m-text-caption, var(--font-size-sm, 0.75rem));
   font-weight: 500;
   background: hsl(var(--primary) / 8%);
   color: hsl(var(--foreground));

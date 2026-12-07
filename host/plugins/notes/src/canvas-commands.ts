@@ -9,6 +9,9 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { VfsNote } from '../api.ts';
 import { noteUpdateStorage, noteManagerStorage } from '../repository/errors.ts';
 import { noteRepository } from '../repository/notes.ts';
+import {
+  getNoteScopePlacement, isHiddenSystemTitle, loadExcludedSystemAndMemoryFolderIds,
+} from '../repository/scope-guard.ts';
 import { appendToSection, extractSectionContent, getHeadingLevel, trim, trimEnd, trimStart } from './markdown.ts';
 import { rustTrim, rustTrimEnd } from '../../../platform/util/index.ts';
 
@@ -18,8 +21,20 @@ function errorMessage(error: unknown): string {
 
 function readNote(conn: SqlExecutor, noteId: string): [VfsNote, string] {
   return noteManagerStorage(() => {
+    const placement = getNoteScopePlacement(conn, noteId);
+    if (!placement.exists || isHiddenSystemTitle(placement.title)) {
+      throw new CommandError(AppError.not_found('笔记不存在或已被删除'));
+    }
+    if (placement.folderId !== null) {
+      const excludedFolderIds = loadExcludedSystemAndMemoryFolderIds(conn);
+      if (excludedFolderIds.has(placement.folderId)) {
+        throw new CommandError(AppError.not_found('笔记不存在或已被删除'));
+      }
+    }
     const found = noteRepository.getNoteWithContent(noteId, conn);
-    if (found === null) throw new CommandError(AppError.not_found('笔记不存在或已被删除'));
+    if (found === null || isHiddenSystemTitle(found[0].title)) {
+      throw new CommandError(AppError.not_found('笔记不存在或已被删除'));
+    }
     return found;
   }, 'VFS 读取笔记失败');
 }
@@ -195,7 +210,7 @@ export async function replaceContent(
       return { replacedSlice: targetSlice.split(search).join(replace), count };
     }
     if (nativeRegex === undefined) {
-      throw new CommandError(AppError.internal('正则引擎不可用（Context.nativeRegex）'));
+      throw new CommandError(AppError.internal('当前环境暂不支持正则表达式替换，请改用普通文本查找替换'));
     }
     let pattern: NativeRegexPattern;
     try {

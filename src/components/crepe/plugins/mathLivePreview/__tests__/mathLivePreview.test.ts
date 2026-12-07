@@ -17,6 +17,7 @@ import {
   createMathLivePreviewPlugin,
   createMathLivePreviewProsePlugin,
   renderMathPreviewHtml,
+  renderMathPreviewHtmlAsync,
 } from '../index';
 
 const mathTestSchema = new Schema({
@@ -128,8 +129,8 @@ function createMockCrepeMathPopup(
 }
 
 describe('mathLivePreview plugin', () => {
-  it('renders KaTeX HTML without throwing on partial or Chinese-annotated formulas', () => {
-    const fraction = renderMathPreviewHtml('\\frac{a}{b} + \\text{速度}');
+  it('renders KaTeX HTML on demand without throwing on partial or Chinese-annotated formulas', async () => {
+    const fraction = await renderMathPreviewHtmlAsync('\\frac{a}{b} + \\text{速度}');
     expect(fraction.isEmpty).toBe(false);
     expect(fraction.hasError).toBe(false);
     expect(fraction.html).toContain('katex');
@@ -139,10 +140,16 @@ describe('mathLivePreview plugin', () => {
     expect(empty.isEmpty).toBe(true);
     expect(empty.html).toBe('');
 
-    const unclosed = renderMathPreviewHtml('\\frac{1}{');
+    const unclosed = await renderMathPreviewHtmlAsync('\\frac{1}{');
     expect(unclosed.isEmpty).toBe(false);
     expect(unclosed.hasError).toBe(true);
     expect(unclosed.html).toContain('katex-error');
+
+    // Enforces `trust: false` even if caller passes `trust: true` in katexOptions
+    const untrustedHref = await renderMathPreviewHtmlAsync('\\href{javascript:alert(1)}{click}', {
+      trust: true,
+    });
+    expect(untrustedHref.html.toLowerCase()).not.toContain('href="javascript:');
   });
 
   it('mounts live KaTeX preview inside .milkdown-latex-inline-edit and updates in real time', async () => {
@@ -175,13 +182,15 @@ describe('mathLivePreview plugin', () => {
       commitSpy,
     );
 
-    await Promise.resolve();
+    await vi.waitFor(() => {
+      const el = popupEl.querySelector<HTMLElement>('.crepe-math-live-preview');
+      expect(el?.dataset.active).toBe('true');
+      expect(el?.innerHTML).toContain('katex');
+    });
 
     const previewEl = popupEl.querySelector<HTMLElement>('.crepe-math-live-preview');
     expect(previewEl).not.toBeNull();
-    expect(previewEl?.dataset.active).toBe('true');
     expect(previewEl?.dataset.placement).toBe('bottom');
-    expect(previewEl?.innerHTML).toContain('katex');
 
     setLatexText('\\text{加速度} = \\frac{\\Delta v}{\\Delta t}');
     expect(previewEl?.innerHTML).toContain('加速度');
@@ -281,6 +290,22 @@ describe('mathLivePreview plugin', () => {
 
     // Milkdown $prose wrapper factory produces a valid Milkdown plugin function
     expect(typeof createMathLivePreviewPlugin()).toBe('function');
+
+    // 6. Tab, Backspace, Delete, Arrow keys, and Space during IME composition are shielded from ProseMirror keymaps
+    bubbleKeydownSpy.mockClear();
+    innerView.dom.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    for (const key of ['Tab', 'Backspace', 'Delete', 'ArrowLeft', 'ArrowDown', ' ']) {
+      innerView.dom.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key,
+          bubbles: true,
+          cancelable: true,
+          isComposing: true,
+        }),
+      );
+    }
+    innerView.dom.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    expect(bubbleKeydownSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -339,8 +364,12 @@ describe('notesCommands SOTA extensions (W2-C)', () => {
       if (spec.shortcut) {
         expect(cmd!.shortcut).toBe(spec.shortcut);
       }
-      expect(cmd!.isEnabled?.(makeDeps('workbench', 'notes'))).toBe(true);
-      expect(cmd!.isEnabled?.(makeDeps('workbench', 'chat'))).toBe(false);
+      if (spec.id === 'notes.open-daily') {
+        expect(cmd!.isEnabled).toBeUndefined();
+      } else {
+        expect(cmd!.isEnabled?.(makeDeps('workbench', 'notes'))).toBe(true);
+        expect(cmd!.isEnabled?.(makeDeps('workbench', 'chat'))).toBe(false);
+      }
       cmd!.execute(makeDeps('workbench', 'notes'));
     }
 
@@ -353,7 +382,7 @@ describe('notesCommands SOTA extensions (W2-C)', () => {
     const dailyCmd = notesCommands.find((c) => c.id === 'notes.open-daily')!;
     expect(copilotCmd.isEnabled?.(makeDeps('workbench', 'notes'))).toBe(false);
     expect(recallCmd.isEnabled?.(makeDeps('workbench', 'notes'))).toBe(false);
-    expect(dailyCmd.isEnabled?.(makeDeps('workbench', 'notes'))).toBe(true);
+    expect(dailyCmd.isEnabled?.(makeDeps('workbench', 'notes')) ?? true).toBe(true);
 
     // Bilingual fallback check
     if (!i18next.isInitialized) {

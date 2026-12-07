@@ -176,7 +176,6 @@ function builtInProfile(id: string): AgentProfile | null {
           'builtin-browser_file_upload',
           'builtin-browser_downloads',
           'builtin-browser_scroll',
-          'builtin-browser_back',
           'builtin-browser_close',
           'builtin-browser_tabs',
           'builtin-browser_observe',

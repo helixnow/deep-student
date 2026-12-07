@@ -3,9 +3,25 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DstuNode } from '@/dstu';
 
-const { notifyMock } = vi.hoisted(() => ({
+const { notifyMock, dndHandlers } = vi.hoisted(() => ({
   notifyMock: vi.fn(),
+  dndHandlers: {
+    onDragStart: undefined as ((event: any) => void) | undefined,
+    onDragEnd: undefined as ((event: any) => void) | undefined,
+  },
 }));
+
+vi.mock('@dnd-kit/core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@dnd-kit/core')>();
+  return {
+    ...actual,
+    DndContext: (props: React.ComponentProps<typeof actual.DndContext>) => {
+      dndHandlers.onDragStart = props.onDragStart as ((event: any) => void) | undefined;
+      dndHandlers.onDragEnd = props.onDragEnd as ((event: any) => void) | undefined;
+      return <actual.DndContext {...props} />;
+    },
+  };
+});
 
 vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: notifyMock,
@@ -125,6 +141,15 @@ describe('courseBaseModel pure logic', () => {
   });
 });
 
+function selectAppOption(ariaLabel: string, optionLabel: string): void {
+  fireEvent.click(screen.getByLabelText(ariaLabel));
+  const menu = screen.getByRole('menu');
+  const item =
+    within(menu).queryByRole('menuitemradio', { name: optionLabel }) ??
+    within(menu).getByRole('menuitem', { name: optionLabel });
+  fireEvent.click(item);
+}
+
 describe('NotesCourseBaseView interactions', () => {
   beforeEach(() => {
     localStorage.clear();
@@ -162,8 +187,8 @@ describe('NotesCourseBaseView interactions', () => {
     const ascRows = container.querySelectorAll('tr[data-note-row]');
     expect(ascRows).toHaveLength(4);
 
-    // Filter by course "高等数学"
-    fireEvent.change(screen.getByLabelText('按课程筛选'), { target: { value: '高等数学' } });
+    // Filter by course "高等数学" via AppSelect
+    selectAppOption('按课程筛选', '高等数学');
     expect(container.querySelectorAll('tr[data-note-row]')).toHaveLength(2);
     expect(footer).toHaveTextContent('2');
 
@@ -198,10 +223,8 @@ describe('NotesCourseBaseView interactions', () => {
       ),
     );
 
-    // Inline mastery select & reviewDate input update via onUpdateNoteProps
-    fireEvent.change(screen.getByLabelText('设置《数列极限与夹逼准则》的掌握状态'), {
-      target: { value: 'mastered' },
-    });
+    // Inline mastery AppSelect & reviewDate Input update via onUpdateNoteProps
+    selectAppOption('设置《数列极限与夹逼准则》的掌握状态', '已掌握');
     await waitFor(() =>
       expect(onUpdateNoteProps).toHaveBeenCalledWith(
         expect.objectContaining({ id: 'n_calc_limit' }),
@@ -224,8 +247,11 @@ describe('NotesCourseBaseView interactions', () => {
     expect(onOpenNote).toHaveBeenCalledWith(expect.objectContaining({ id: 'n_calc_deriv' }));
   });
 
-  it('retains draft and reports error when onUpdateNoteProps rejects', async () => {
-    const onUpdateNoteProps = vi.fn().mockRejectedValueOnce(new Error('写入冲突'));
+  it('retains draft on Enter failure and resets skipNextBlurCommitRef so subsequent blur still commits', async () => {
+    const onUpdateNoteProps = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('写入冲突'))
+      .mockResolvedValueOnce(true);
 
     render(
       <NotesCourseBaseView
@@ -247,9 +273,19 @@ describe('NotesCourseBaseView interactions', () => {
       '数学分析',
     );
     expect(notifyMock).toHaveBeenCalledWith('error', '写入冲突');
+
+    // Subsequent edit + click-away blur must NOT be swallowed by a stale skipNextBlurCommitRef flag
+    fireEvent.change(input, { target: { value: '数学分析（上）' } });
+    fireEvent.blur(input);
+
+    await waitFor(() => expect(onUpdateNoteProps).toHaveBeenCalledTimes(2));
+    expect(onUpdateNoteProps).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: 'n_calc_deriv' }),
+      { course: '数学分析（上）' },
+    );
   });
 
-  it('switches to Mastery Kanban, persists view preference, and moves cards via drag-drop and keyboard select', async () => {
+  it('switches to Mastery Kanban without conflicting HTML5 draggable, persists view preference, and moves cards via @dnd-kit pointer sensor and keyboard select', async () => {
     const onUpdateNoteProps = vi.fn().mockResolvedValue(true);
 
     const { unmount } = render(
@@ -271,18 +307,15 @@ describe('NotesCourseBaseView interactions', () => {
     const masteredCol = screen.getByRole('region', { name: '已掌握' });
     expect(within(unstartedCol).getByText('进程调度与死锁预防')).toBeInTheDocument();
 
-    // Drag card from unstarted to mastered column
-    const card = unstartedCol.querySelector('[data-kanban-card="n_os_proc"]')!;
-    const dataStore = new Map<string, string>();
-    const dataTransfer = {
-      setData: (k: string, v: string) => dataStore.set(k, v),
-      getData: (k: string) => dataStore.get(k) ?? '',
-      effectAllowed: 'move',
-      dropEffect: 'move',
-    };
-    fireEvent.dragStart(card, { dataTransfer });
-    fireEvent.dragOver(masteredCol, { dataTransfer });
-    fireEvent.drop(masteredCol, { dataTransfer });
+    // Card uses @dnd-kit pointer sensor exclusively (no conflicting HTML5 draggable attribute)
+    const card = unstartedCol.querySelector('[data-kanban-card="n_os_proc"]') as HTMLElement;
+    expect(card).not.toHaveAttribute('draggable');
+    expect(dndHandlers.onDragStart).toBeTypeOf('function');
+    expect(dndHandlers.onDragEnd).toBeTypeOf('function');
+
+    dndHandlers.onDragStart?.({ active: { id: 'n_os_proc' } });
+    await waitFor(() => expect(card).toHaveAttribute('data-dragging', 'true'));
+    dndHandlers.onDragEnd?.({ active: { id: 'n_os_proc' }, over: { id: 'mastered' } });
 
     await waitFor(() =>
       expect(onUpdateNoteProps).toHaveBeenCalledWith(
@@ -291,10 +324,8 @@ describe('NotesCourseBaseView interactions', () => {
       ),
     );
 
-    // Accessible select fallback inside Kanban card
-    fireEvent.change(screen.getByLabelText('切换《隐函数求导法则》的掌握状态'), {
-      target: { value: 'needs-review' },
-    });
+    // Accessible AppSelect fallback inside Kanban card
+    selectAppOption('切换《隐函数求导法则》的掌握状态', '待巩固');
     await waitFor(() =>
       expect(onUpdateNoteProps).toHaveBeenCalledWith(
         expect.objectContaining({ id: 'n_calc_deriv' }),
@@ -395,6 +426,81 @@ describe('NotesCourseBaseView interactions', () => {
       expect(onUpdateNoteProps).toHaveBeenCalledWith(
         expect.objectContaining({ id: 'n_os_proc' }),
         { reviewDate: '2026-12-08', mastery: 'learning' },
+      ),
+    );
+  });
+
+  it('renders proportional loading skeleton, retryable error state, single-toolbar back action, and 80ms post-compositionend IME guard', async () => {
+    const onRetry = vi.fn();
+    const onBackToEditor = vi.fn();
+    const onOpenDailyNote = vi.fn();
+    const onUpdateNoteProps = vi.fn().mockResolvedValue(true);
+
+    const { rerender, container } = render(
+      <NotesCourseBaseView
+        notes={[]}
+        loading
+        onBackToEditor={onBackToEditor}
+        onOpenDailyNote={onOpenDailyNote}
+        hideDailyNoteAction
+        onOpenNote={vi.fn()}
+      />,
+    );
+
+    // Loading state renders proportional shimmer rows instead of plain text
+    const loadingBox = screen.getByTestId('notes-course-base-loading');
+    expect(loadingBox.querySelectorAll('.ncb-skeleton-row')).toHaveLength(5);
+
+    // Back-to-editor lives inside .ncb-toolbar and duplicate todayNote action is hidden when sidebar shows it
+    const backBtn = screen.getByTestId('notes-course-base-back-btn');
+    expect(backBtn.closest('.ncb-toolbar')).not.toBeNull();
+    expect(screen.queryByRole('button', { name: '今日笔记' })).toBeNull();
+    fireEvent.click(backBtn);
+    expect(onBackToEditor).toHaveBeenCalledTimes(1);
+
+    // Error state renders alert + Retry button
+    rerender(
+      <NotesCourseBaseView
+        notes={[]}
+        loading={false}
+        error="读取课程库失败"
+        onRetry={onRetry}
+        onOpenNote={vi.fn()}
+      />,
+    );
+    const errorBox = screen.getByTestId('notes-course-base-error');
+    expect(errorBox).toHaveTextContent('读取课程库失败');
+    fireEvent.click(within(errorBox).getByRole('button', { name: /重试|Retry/i }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    // 80ms trailing Enter after compositionend does NOT prematurely commit cell edit
+    let fakeNow = 1_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+    rerender(
+      <NotesCourseBaseView
+        notes={SAMPLE_NOTES}
+        now={FIXED_NOW}
+        onOpenNote={vi.fn()}
+        onUpdateNoteProps={onUpdateNoteProps}
+      />,
+    );
+    expect(container.querySelectorAll('select')).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: '编辑《进程调度与死锁预防》的章节' }));
+    const chapterInput = screen.getByRole('textbox', { name: '编辑《进程调度与死锁预防》的章节' });
+    fireEvent.compositionStart(chapterInput);
+    fireEvent.change(chapterInput, { target: { value: '第四章' } });
+    fireEvent.compositionEnd(chapterInput);
+
+    fakeNow = 1_030; // within 80ms guard window
+    fireEvent.keyDown(chapterInput, { key: 'Enter' });
+    expect(onUpdateNoteProps).not.toHaveBeenCalled();
+
+    fakeNow = 1_120; // past 80ms guard window -> commits
+    fireEvent.keyDown(chapterInput, { key: 'Enter' });
+    await waitFor(() =>
+      expect(onUpdateNoteProps).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'n_os_proc' }),
+        { chapter: '第四章' },
       ),
     );
   });

@@ -77,6 +77,7 @@ export interface MindMapToolbarProps {
   onOpenVersionHistory: () => void;
   onImport: () => void;
   onExport: (format: string) => void;
+  isExporting?: boolean;
   onOpenShortcutHelp: () => void;
   onOpenMobileMore: () => void;
   hideMobileMore?: boolean;
@@ -610,6 +611,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
     onOpenVersionHistory,
     onImport,
     onExport,
+    isExporting = false,
     onOpenShortcutHelp,
     onOpenMobileMore,
     hideMobileMore = false,
@@ -626,6 +628,8 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
     const setStagingTrayOpen = useMindMapStore((state) => state.setStagingTrayOpen);
     const reciteMode = useMindMapStore((state) => state.reciteMode);
     const setReciteMode = useMindMapStore((state) => state.setReciteMode);
+    const isStoreExporting = useMindMapStore((state) => state.isExporting);
+    const exportBusy = Boolean(isExporting || isStoreExporting);
 
     const toolbarRef = useRef<HTMLDivElement>(null);
     const [isCompactToolbar, setIsCompactToolbar] = useState(false);
@@ -902,12 +906,14 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                   <AppMenuSeparator />
                   <AppMenuItem
                     icon={<FileMd size={16} />}
+                    disabled={exportBusy}
                     onClick={() => onExport('markdown')}
                   >
                     {t('mindmap:export.exportMarkdown')}
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<FileCode size={16} />}
+                    disabled={exportBusy}
                     onClick={() => onExport('mermaid')}
                     data-testid="mm-export-mermaid"
                   >
@@ -915,12 +921,14 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<TreeStructure size={16} />}
+                    disabled={exportBusy}
                     onClick={() => onExport('opml')}
                   >
                     {t('mindmap:export.exportOpml')}
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<GitBranch size={16} />}
+                    disabled={exportBusy}
                     onClick={() => onExport('freemind')}
                     data-testid="mm-export-freemind"
                   >
@@ -928,18 +936,21 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<FileCode size={16} />}
+                    disabled={exportBusy}
                     onClick={() => onExport('json')}
                   >
                     {t('mindmap:export.dialogExportJson')}
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<FileZip size={16} />}
+                    disabled={exportBusy}
                     onClick={() => onExport('xmind')}
                   >
                     {t('mindmap:export.exportXmind')}
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<FileTxt size={16} />}
+                    disabled={exportBusy}
                     onClick={() => onExport('text')}
                   >
                     {t('mindmap:export.exportText')}
@@ -947,18 +958,14 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                   <AppMenuSeparator />
                   <AppMenuItem
                     icon={<FilePng size={16} />}
+                    disabled={exportBusy}
                     onClick={() => onExport('png')}
                   >
-                    {t('mindmap:export.pngImage')}
+                    {t('mindmap:export.exportPng')}
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<FileSvg size={16} />}
-                    onClick={() => onExport('svg')}
-                  >
-                    {t('mindmap:export.svgVector')}
-                  </AppMenuItem>
-                  <AppMenuItem
-                    icon={<FileSvg size={16} />}
+                    disabled={exportBusy}
                     onClick={() => onExport('pure-svg')}
                     data-testid="mm-export-pure-svg"
                   >
@@ -966,6 +973,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<FilePdf size={16} />}
+                    disabled={exportBusy}
                     onClick={() => onExport('pdf')}
                   >
                     {t('mindmap:export.exportPdf')}

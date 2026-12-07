@@ -21,7 +21,7 @@ import {
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { FileText, FolderSimple, TreeStructure } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
-import { ScrollArea } from '@/components/ui/shad/ScrollArea';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { useTouchFriendlyDndSensors, SHELL_SAFE_AUTO_SCROLL } from '@/hooks/useTouchFriendlyDndSensors';
 import { cn } from '@/utils/cn';
 import { calculateDropPosition, isInvalidFolderDrop } from './dropPosition';
@@ -916,7 +916,6 @@ export function NotesWorkspaceTree({
     >
       <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
         <ScrollArea
-          applyDefaultViewportClassName={false}
           className={cn('nwt-scroll', className)}
           viewportRef={treeRef}
           viewportClassName="nwt-tree"
@@ -932,9 +931,7 @@ export function NotesWorkspaceTree({
               }
             },
           }}
-          trackOffsetTop={2}
-          trackOffsetBottom={8}
-          trackOffsetRight={1}
+          trackOffset={{ top: 2, bottom: 8, right: 1 }}
         >
           <div ref={dropIndicatorRef} className="nwt-drop-indicator" style={{ display: 'none' }} />
 

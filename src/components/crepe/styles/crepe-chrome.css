@@ -963,3 +963,15 @@
   display: none;
 }
 /* stylelint-enable selector-class-pattern */
+
+@media (prefers-reduced-motion: reduce) {
+  .crepe-editor-wrapper [data-milkdown-menu],
+  .crepe-editor-wrapper [data-milkdown-toolbar],
+  .crepe-editor-wrapper .toolbar,
+  .crepe-editor-wrapper .milkdown-toolbar,
+  .crepe-editor-wrapper .milkdown-slash-menu,
+  .crepe-block-menu,
+  .notes-save-status-dot[data-status='saving'] {
+    animation: none;
+  }
+}

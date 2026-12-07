@@ -89,7 +89,12 @@ describe('SEC-E11 [W01] kernel commands are limited to the main window', () => {
 
   it('SEC-E11 [W01] the capability labels other than main are exactly the auxiliary windows and browser-content', () => {
     expect(KERNEL_COMMAND_WINDOWS).toEqual(['main']);
-    expect(capabilityLabels().filter(label => !KERNEL_COMMAND_WINDOWS.includes(label))).toEqual(['browser-content', 'pomodoro-mini', 'quick-assistant']);
+    expect(capabilityLabels().filter(label => !KERNEL_COMMAND_WINDOWS.includes(label))).toEqual([
+      'browser-content',
+      'browser-content-popup-*',
+      'pomodoro-mini',
+      'quick-assistant',
+    ]);
   });
 
   it('SEC-E11 [W01] the main window reaches all three kernel commands and the meta.remote method', async () => {

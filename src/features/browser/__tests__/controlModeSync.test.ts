@@ -3,12 +3,12 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const hubListenMock = vi.hoisted(() => vi.fn());
+const listenMock = vi.hoisted(() => vi.fn(async () => () => {}));
 const getBrowserStateMock = vi.hoisted(() => vi.fn());
 const navigateMock = vi.hoisted(() => vi.fn());
 
-vi.mock('@/features/workbench/core/eventHub', () => ({
-  hubListen: hubListenMock,
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: listenMock,
 }));
 
 vi.mock('../browserApi', async (importOriginal) => {
@@ -22,20 +22,28 @@ vi.mock('../browserApi', async (importOriginal) => {
 
 import {
   __applyControlModePayloadForTest,
+  __applyDownloadFinishedPayloadForTest,
+  __applyLocalAccessRequiredPayloadForTest,
   __applyNavigatedPayloadForTest,
   __applyNavigationBlockedPayloadForTest,
   __applyScreencastFramePayloadForTest,
   __applyTitlePayloadForTest,
   __applyClosedPayloadForTest,
+  __applyVideoStateChangedPayloadForTest,
   __resetControlModeSyncForTest,
   BROWSER_CLOSED_EVENT,
+  BROWSER_DOWNLOAD_FINISHED_EVENT,
   BROWSER_HANDOFF_UPDATED_EVENT,
+  BROWSER_LOCAL_ACCESS_REQUIRED_EVENT,
+  BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT,
+  BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT,
   BROWSER_NAVIGATED_EVENT,
   BROWSER_NAVIGATION_BLOCKED_EVENT,
   BROWSER_SCREENCAST_FRAME_EVENT,
   BROWSER_SURFACE_DISCONNECTED_EVENT,
   BROWSER_TAB_SHARE_CHANGED_EVENT,
   BROWSER_TITLE_CHANGED_EVENT,
+  BROWSER_VIDEO_STATE_CHANGED_EVENT,
   ensureBrowserControlModeSync,
 } from '../controlModeSync';
 import {
@@ -46,8 +54,8 @@ import {
 describe('browser controlModeSync R2-10', () => {
   beforeEach(() => {
     __resetControlModeSyncForTest();
-    hubListenMock.mockReset();
-    hubListenMock.mockReturnValue(() => {});
+    listenMock.mockReset();
+    listenMock.mockResolvedValue(() => {});
     getBrowserStateMock.mockReset();
     navigateMock.mockReset();
     getBrowserStateMock.mockResolvedValue({
@@ -73,9 +81,9 @@ describe('browser controlModeSync R2-10', () => {
     });
   });
 
-  it('经 eventHub 单入口订阅 control/navigation/title/closed/screencast 权威事件', () => {
+  it('单入口引用计数订阅 control/navigation/title/closed/screencast 权威事件', () => {
     const dispose = ensureBrowserControlModeSync();
-    expect(hubListenMock.mock.calls.map(([event]) => event)).toEqual([
+    expect(listenMock.mock.calls.map(([event]) => event)).toEqual([
       'browser:control-mode-changed',
       BROWSER_NAVIGATED_EVENT,
       BROWSER_NAVIGATION_BLOCKED_EVENT,
@@ -85,8 +93,86 @@ describe('browser controlModeSync R2-10', () => {
       BROWSER_SURFACE_DISCONNECTED_EVENT,
       BROWSER_HANDOFF_UPDATED_EVENT,
       BROWSER_TAB_SHARE_CHANGED_EVENT,
+      BROWSER_DOWNLOAD_FINISHED_EVENT,
+      BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT,
+      BROWSER_LOCAL_ACCESS_REQUIRED_EVENT,
+      BROWSER_VIDEO_STATE_CHANGED_EVENT,
+      BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT,
     ]);
     dispose();
+  });
+
+  it('video-state-changed 同步更新 activeVideo，无视频时归零', () => {
+    __applyVideoStateChangedPayloadForTest({
+      sessionId: 'sess-br-1',
+      hasVideo: true,
+      currentTime: 252.4,
+      duration: 1800,
+      paused: false,
+      playbackRate: 1.5,
+      activeCaptionText: '我们来看分部积分法的核心定理',
+    });
+    expect(useBrowserSessionStore.getState().activeVideo).toMatchObject({
+      hasVideo: true,
+      currentTime: 252.4,
+      playbackRate: 1.5,
+      activeCaptionText: '我们来看分部积分法的核心定理',
+    });
+
+    __applyVideoStateChangedPayloadForTest({
+      sessionId: 'sess-br-1',
+      hasVideo: false,
+    });
+    expect(useBrowserSessionStore.getState().activeVideo).toBeNull();
+  });
+
+  it('download-finished 仅对安全学习文档触发一键入库通知，忽略可执行文件', () => {
+    __applyDownloadFinishedPayloadForTest({
+      downloadId: 'dl_exe',
+      sessionId: 'sess-br-1',
+      filename: 'installer.exe',
+      state: 'completed',
+    });
+    expect(useBrowserSessionStore.getState().pendingDownloadNotice).toBeNull();
+
+    __applyDownloadFinishedPayloadForTest({
+      downloadId: 'dl_pdf_1',
+      sessionId: 'sess-br-1',
+      filename: 'attention-is-all-you-need.pdf',
+      state: 'completed',
+      sizeBytes: 204800,
+    });
+    expect(useBrowserSessionStore.getState().pendingDownloadNotice).toMatchObject({
+      downloadId: 'dl_pdf_1',
+      filename: 'attention-is-all-you-need.pdf',
+      extension: '.pdf',
+    });
+  });
+
+  it('本地/内网导航被拦截时自动生成精确 origin 按需授权请求', () => {
+    __applyNavigationBlockedPayloadForTest({
+      sessionId: 'sess-br-1',
+      url: 'http://localhost:8888/lab/tree/calculus.ipynb',
+      reason: 'local_network_blocked',
+    });
+    expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toMatchObject({
+      origin: 'http://localhost:8888',
+      url: 'http://localhost:8888/lab/tree/calculus.ipynb',
+    });
+
+    useBrowserSessionStore.getState().dismissLocalOriginPrompt();
+    expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toBeNull();
+
+    __applyLocalAccessRequiredPayloadForTest({
+      sessionId: 'sess-br-1',
+      origin: 'http://192.168.1.20:8080',
+      url: 'http://192.168.1.20:8080/courses',
+      reason: 'campus_intranet',
+    });
+    expect(useBrowserSessionStore.getState().pendingLocalOriginPrompt).toMatchObject({
+      origin: 'http://192.168.1.20:8080',
+      reason: 'campus_intranet',
+    });
   });
 
   it('screencast-frame 事件更新最新远程画面帧', () => {
@@ -115,14 +201,80 @@ describe('browser controlModeSync R2-10', () => {
     expect(useBrowserSessionStore.getState().controlMode).toBe('user');
   });
 
-  it('权威事件 agent_claim → 镜像 controlMode=agent', () => {
-    useBrowserSessionStore.setState({ controlMode: 'user' });
+  it('权威事件 agent_claim → 镜像 controlMode=agent 并复位 userTakeover=false', () => {
+    useBrowserSessionStore.setState({
+      controlMode: 'user',
+      userTakeover: true,
+      takeoverReason: 'user_takeover',
+      pendingHandoff: {
+        handoffId: 'h1',
+        browserSessionId: 'sess-br-1',
+        chatSessionId: 'chat-1',
+        messageId: 'm1',
+        variantId: null,
+        blockId: null,
+        toolCallId: null,
+        tabId: 't1',
+        origin: 'https://example.com',
+        reason: 'user_takeover',
+        createdAt: '2026-12-06T00:00:00.000Z',
+      },
+    });
     __applyControlModePayloadForTest({
       session_id: 'sess-br-1',
       control_mode: 'Agent',
       reason: 'agent_claim',
     });
-    expect(useBrowserSessionStore.getState().controlMode).toBe('agent');
+    expect(useBrowserSessionStore.getState()).toMatchObject({
+      controlMode: 'agent',
+      userTakeover: false,
+      takeoverReason: null,
+      pendingHandoff: null,
+    });
+  });
+
+  it('在途旧 refreshRuntimeSnapshot 被 sessionStore 新世代作废，不回滚新状态', async () => {
+    let resolveSlowRefresh!: (val: unknown) => void;
+    getBrowserStateMock.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSlowRefresh = resolve; }),
+    );
+
+    __applyNavigatedPayloadForTest({
+      sessionId: 'sess-br-1',
+      url: 'https://example.com/step1',
+      loading: false,
+    });
+
+    useBrowserSessionStore.setState({ loading: true });
+    useBrowserSessionStore.getState().stopLoading();
+    useBrowserSessionStore.setState({
+      controlMode: 'user',
+      userTakeover: true,
+      currentUrl: 'https://example.com/manual',
+    });
+
+    resolveSlowRefresh({
+      sessionId: 'sess-br-1',
+      currentUrl: 'https://example.com/stale-old',
+      title: 'Stale',
+      canGoBack: false,
+      canGoForward: false,
+      controlMode: 'agent',
+      userTakeover: false,
+      loading: false,
+      history: [],
+      historyIndex: 0,
+      agentAutomationSupported: true,
+      error: null,
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useBrowserSessionStore.getState()).toMatchObject({
+      controlMode: 'user',
+      userTakeover: true,
+      currentUrl: 'https://example.com/manual',
+    });
   });
 
   it('异 sessionId 的事件不污染当前镜像', () => {

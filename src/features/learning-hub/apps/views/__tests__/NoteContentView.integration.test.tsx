@@ -60,9 +60,13 @@ vi.mock('@/stores/systemStatusStore', () => ({
   ),
 }));
 
-vi.mock('@/features/workbench/apps/notes/wikilinkRenameSync', () => ({
-  syncWikiLinksAfterNoteRename: (req: unknown) => mocks.renameSync(req),
-}));
+vi.mock('@/shared/notes', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/shared/notes')>();
+  return {
+    ...actual,
+    syncWikiLinksAfterNoteRename: (req: unknown) => mocks.renameSync(req),
+  };
+});
 
 vi.mock('@/hooks/useBreakpoint', () => ({
   useIsMobile: () => mocks.isMobile,
@@ -119,7 +123,7 @@ function makeNode(overrides: Partial<DstuNode> = {}): DstuNode {
   };
 }
 
-describe('NoteContentView Wave 2 — barrel diet, IPC waterfall, backlinks & find-in-page, rename sync', () => {
+describe('NoteContentView integration — barrel diet, IPC waterfall, backlinks & find-in-page, rename sync', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetNoteContentViewSettingCacheForTests();

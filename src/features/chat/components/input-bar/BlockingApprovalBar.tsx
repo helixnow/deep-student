@@ -8,7 +8,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
-import { ShieldCheck, Clock, CaretDown, CaretUp, ChatCircleText, Check, X, Warning, Pause, Play } from '@phosphor-icons/react';
+import { ShieldCheck, ShieldWarning, Clock, CaretDown, CaretUp, ChatCircleText, Check, X, Warning, Pause, Play } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Badge } from '@/components/ui/shad/Badge';
@@ -30,7 +30,52 @@ import type { PlaygroundToolApprovalInteraction } from '../../dev/playground/blo
 // 类型定义
 // ============================================================================
 
-type ToolApprovalInteraction = Extract<BlockingInteraction, { kind: 'tool_approval' }> | PlaygroundToolApprovalInteraction;
+type ToolApprovalInteraction = (
+  | Extract<BlockingInteraction, { kind: 'tool_approval' }>
+  | PlaygroundToolApprovalInteraction
+) & {
+  confidentialityTaint?: string;
+  batchSteps?: string[];
+};
+
+function deriveFallbackBatchSteps(
+  normalizedToolShort: string,
+  args: Record<string, unknown>,
+): string[] {
+  if (normalizedToolShort !== 'browser_batch') return [];
+  const rawSteps = Array.isArray(args.actions)
+    ? args.actions
+    : Array.isArray(args.steps)
+      ? args.steps
+      : null;
+  if (!rawSteps || rawSteps.length === 0) return [];
+  return rawSteps.map((raw, index) => {
+    const stepNo = index + 1;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return `${stepNo}. ${String(raw)}`;
+    }
+    const record = raw as Record<string, unknown>;
+    const action = typeof record.action === 'string'
+      ? record.action
+      : typeof record.type === 'string'
+        ? record.type
+        : 'step';
+    const parts: string[] = [action];
+    const ref = typeof record.ref === 'string' ? record.ref.trim() : '';
+    if (ref) parts.push(`ref=${ref}`);
+    const targetName = [
+      record.expected_name,
+      record.element,
+      record.target_name,
+      record.name,
+      record.label,
+    ].find((value): value is string => typeof value === 'string' && value.trim().length > 0);
+    if (targetName) parts.push(`"${targetName.trim().slice(0, 40)}"`);
+    if (typeof record.key === 'string' && record.key.trim()) parts.push(`key=${record.key.trim()}`);
+    if (record.submit === true) parts.push('submit=true');
+    return `${stepNo}. ${parts.join(' ')}`;
+  });
+}
 
 interface BlockingApprovalBarProps {
   interaction: ToolApprovalInteraction;
@@ -184,6 +229,18 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
     ),
     [interaction.toolName, interaction.arguments, interaction.description, t],
   );
+  const confidentialityTaint = useMemo(() => {
+    const raw = interaction.confidentialityTaint;
+    return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
+  }, [interaction.confidentialityTaint]);
+  const batchSteps = useMemo(() => {
+    if (Array.isArray(interaction.batchSteps) && interaction.batchSteps.length > 0) {
+      return interaction.batchSteps
+        .filter((step): step is string => typeof step === 'string' && step.trim().length > 0)
+        .map((step) => step.trim());
+    }
+    return deriveFallbackBatchSteps(normalizedToolShort, interaction.arguments);
+  }, [interaction.batchSteps, interaction.arguments, normalizedToolShort]);
 
   // 参数 JSON 预览
   const argsText = useMemo(
@@ -496,9 +553,42 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
         )}
       </div>
 
-      <p className="text-xs leading-relaxed text-foreground/90">
+      <p className="text-xs leading-relaxed text-foreground/90 whitespace-pre-line">
         {localizedDescription}
       </p>
+
+      {/* SEC-03：高密出站警示（本轮或本会话已读取本地私密资料） */}
+      {confidentialityTaint && (
+        <div
+          data-testid="approval-confidentiality-taint"
+          role="alert"
+          className="flex min-w-0 items-center gap-1.5 rounded-md border border-destructive/35 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
+        >
+          <ShieldWarning size={14} className="shrink-0" aria-hidden="true" />
+          <span className="min-w-0 flex-1 break-words">
+            {t('approval.confidentialityWarning', { source: confidentialityTaint })}
+          </span>
+        </div>
+      )}
+
+      {/* SEC-04：浏览器批处理逐行步骤透出 */}
+      {batchSteps.length > 0 && (
+        <div
+          data-testid="approval-batch-steps"
+          className="space-y-1 rounded-md border border-border/50 bg-muted/25 px-2.5 py-2 text-xs"
+        >
+          <div className="text-2xs font-medium text-muted-foreground">
+            {t('approval.batchStepsHeader', { count: batchSteps.length })}
+          </div>
+          <ol className="m-0 list-none space-y-1 p-0 font-mono text-xs text-foreground/90">
+            {batchSteps.map((step, index) => (
+              <li key={`${index}:${step}`} className="min-w-0 break-words leading-snug">
+                {step}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
 
       {/* Row 2: Runtime scope——默认只显示决策信息（沙箱状态+命令+风险标记），
           路径/env/绑定等审计细节收进「详情」折叠 */}

@@ -84,6 +84,20 @@ function hasControlChar(value: string): boolean {
   return /[\u0000-\u001f\u007f-\u009f]/.test(value);
 }
 
+const SAFE_FRONTMATTER_NOTE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+export function isValidFrontmatterNoteId(value: string): boolean {
+  return !hasControlChar(value) && SAFE_FRONTMATTER_NOTE_ID_RE.test(value);
+}
+
+function isSafeFrontmatterFolderPath(value: string): boolean {
+  if (value.length === 0 || charCount(value) > 1000 || hasControlChar(value)) return false;
+  const normalized = value.replaceAll('\\', '/');
+  if (normalized.startsWith('//') || /^[A-Za-z]:/.test(normalized)) return false;
+  const segments = normalized.split('/');
+  return !segments.includes('..');
+}
+
 function unquoteYamlScalar(raw: string): { text: string; quoted: boolean } {
   const trimmed = rustTrim(raw);
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
@@ -334,7 +348,7 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontma
 
     const unquoted = unquoteYamlScalar(rawValue).text;
     if (lowerKey === 'id') {
-      if (unquoted.length > 0) id = unquoted;
+      if (isValidFrontmatterNoteId(unquoted)) id = unquoted;
       continue;
     }
     if (lowerKey === 'title') {
@@ -342,11 +356,11 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontma
       continue;
     }
     if (lowerKey === 'created' || lowerKey === 'created_at') {
-      if (unquoted.length > 0) createdAt = unquoted;
+      if (unquoted.length > 0 && !hasControlChar(unquoted)) createdAt = unquoted;
       continue;
     }
     if (lowerKey === 'updated' || lowerKey === 'updated_at') {
-      if (unquoted.length > 0) updatedAt = unquoted;
+      if (unquoted.length > 0 && !hasControlChar(unquoted)) updatedAt = unquoted;
       continue;
     }
     if (lowerKey === 'favorite' || lowerKey === 'is_favorite' || lowerKey === 'isfavorite') {
@@ -355,7 +369,7 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontma
       continue;
     }
     if (lowerKey === 'folder' || lowerKey === 'folder_path') {
-      if (unquoted.length > 0) folderPath = unquoted;
+      if (isSafeFrontmatterFolderPath(unquoted)) folderPath = unquoted;
       continue;
     }
     if (FRONTMATTER_SYSTEM_KEYS.has(lowerKey)) continue;

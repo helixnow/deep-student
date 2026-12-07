@@ -133,6 +133,7 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
   const isRoot = nodeId === document.root.id;
   const hasChildren = !!node && node.children.length > 0;
   const isCollapsed = node?.collapsed ?? false;
+  const exportingHandoutRef = useRef(false);
   const [exportingHandout, setExportingHandout] = useState(false);
 
   const handleQuoteNodeToChat = useCallback(() => {
@@ -152,7 +153,8 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
   }, [mindmapId, node, nodeId, document.root.text]);
 
   const handleExportHandout = useCallback(() => {
-    if (!mindmapId || !node || exportingHandout) return;
+    if (!mindmapId || !node || exportingHandoutRef.current || exportingHandout) return;
+    exportingHandoutRef.current = true;
     setExportingHandout(true);
     void exportMindMapSelectionToHandoutNote({
       nodes: [node],
@@ -173,6 +175,7 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
         );
       })
       .finally(() => {
+        exportingHandoutRef.current = false;
         setExportingHandout(false);
       });
   }, [mindmapId, node, exportingHandout, document.root.text, t]);

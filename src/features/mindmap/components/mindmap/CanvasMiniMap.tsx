@@ -41,13 +41,6 @@ const MIN_RETICLE_VISIBLE_EDGE = 8;
 const FALLBACK_CONTAINER_WIDTH = 1280;
 const FALLBACK_CONTAINER_HEIGHT = 800;
 
-const LIGHT_FALLBACK_PRIMARY = 'hsl(163, 45%, 30%)';
-const DARK_FALLBACK_PRIMARY = 'hsl(163, 30%, 51%)';
-const LIGHT_FALLBACK_MUTED = 'hsla(220, 8%, 46%, 0.62)';
-const DARK_FALLBACK_MUTED = 'hsla(220, 10%, 68%, 0.58)';
-const LIGHT_FALLBACK_BRANCH = 'hsla(220, 12%, 34%, 0.78)';
-const DARK_FALLBACK_BRANCH = 'hsla(220, 14%, 78%, 0.76)';
-
 const ELEVATED_SURFACE_BG = 'color-mix(in srgb, var(--mm-bg-elevated) 90%, transparent)';
 
 export type CanvasMiniMapMode = 'expanded' | 'collapsed';
@@ -392,26 +385,46 @@ export function areReticleRectsEqual(a: MiniMapReticleRect, b: MiniMapReticleRec
 
 const CSS_VAR_PATTERN = /var\(\s*(--[\w-]+)\s*(?:,\s*([^)]+))?\)/g;
 
-function createCanvasColorResolver(hostEl: HTMLElement | null, isDark: boolean) {
-  const computed =
-    hostEl && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
-      ? window.getComputedStyle(hostEl)
+function createCanvasColorResolver(hostEl: HTMLElement | null, _isDark: boolean) {
+  const hasComputedStyle =
+    typeof window !== 'undefined' && typeof window.getComputedStyle === 'function';
+  const computed = hostEl && hasComputedStyle ? window.getComputedStyle(hostEl) : null;
+  const rootComputed =
+    hasComputedStyle && typeof document !== 'undefined' && document.documentElement
+      ? window.getComputedStyle(document.documentElement)
       : null;
   const cache = new Map<string, string>();
+
+  const readCssVar = (varName: string): string => {
+    const direct = computed?.getPropertyValue(varName).trim() ?? '';
+    if (direct) return direct;
+    return rootComputed?.getPropertyValue(varName).trim() ?? '';
+  };
 
   const resolveVarTokens = (input: string, depth = 0): string => {
     if (!input.includes('var(') || depth > 3) return input.trim();
     const replaced = input.replace(CSS_VAR_PATTERN, (_match, varName: string, fallback?: string) => {
-      const val = computed?.getPropertyValue(varName).trim() ?? '';
+      const val = readCssVar(varName);
       if (val) return val;
       return fallback ? fallback.trim() : '';
     });
     return resolveVarTokens(replaced, depth + 1);
   };
 
-  const fallbackPrimary = isDark ? DARK_FALLBACK_PRIMARY : LIGHT_FALLBACK_PRIMARY;
-  const fallbackMuted = isDark ? DARK_FALLBACK_MUTED : LIGHT_FALLBACK_MUTED;
-  const fallbackBranch = isDark ? DARK_FALLBACK_BRANCH : LIGHT_FALLBACK_BRANCH;
+  const readHslChannelToken = (varName: string, alpha?: number): string | null => {
+    const raw = readCssVar(varName);
+    if (!raw || raw.includes('var(')) return null;
+    if (raw.includes('(')) return raw;
+    return alpha !== undefined ? `hsl(${raw} / ${alpha})` : `hsl(${raw})`;
+  };
+
+  const inheritedText = computed?.color?.trim() || rootComputed?.color?.trim() || '';
+  const fallbackPrimary =
+    readHslChannelToken('--primary') ?? (inheritedText || 'CanvasText');
+  const fallbackBranch =
+    readHslChannelToken('--foreground', 0.78) ?? (inheritedText || 'CanvasText');
+  const fallbackMuted =
+    readHslChannelToken('--muted-foreground', 0.6) ?? 'GrayText';
 
   const resolve = (rawColor: string | undefined, role: 'primary' | 'branch' | 'muted'): string => {
     const roleDefault =
@@ -435,8 +448,7 @@ function createCanvasColorResolver(hostEl: HTMLElement | null, isDark: boolean) 
     const valid =
       resolved.length > 0 &&
       !resolved.includes('var(') &&
-      resolved !== 'hsl()' &&
-      resolved !== 'rgb()';
+      !resolved.endsWith('()');
     const finalColor = valid ? resolved : roleDefault;
     cache.set(cacheKey, finalColor);
     return finalColor;
@@ -1040,7 +1052,7 @@ export const CanvasMiniMap: React.FC<CanvasMiniMapProps> = React.memo(
                 aria-label={expandLabel}
                 onClick={handleExpand}
                 style={{ backgroundColor: ELEVATED_SURFACE_BG }}
-                className="h-8 w-8 rounded-[10px] border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/90 text-[var(--mm-text-secondary)] shadow-[var(--mm-shadow-dock)] hover:bg-[var(--mm-bg-hover)] hover:text-[var(--mm-text)] active:scale-95 transition-all duration-150 motion-reduce:transition-none motion-reduce:transform-none"
+                className="w-8 rounded-[10px] border border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]/90 text-[var(--mm-text-secondary)] shadow-[var(--mm-shadow-dock)] hover:bg-[var(--mm-bg-hover)] hover:text-[var(--mm-text)] active:scale-95 transition-all duration-150 motion-reduce:transition-none motion-reduce:transform-none"
               >
                 <MapTrifold size={15} />
               </DsButton>
@@ -1114,7 +1126,7 @@ export const CanvasMiniMap: React.FC<CanvasMiniMapProps> = React.memo(
                   aria-label={collapseLabel}
                   onClick={handleCollapse}
                   style={{ backgroundColor: ELEVATED_SURFACE_BG }}
-                  className="!h-6 !w-6 !min-w-0 rounded-[7px] border border-transparent bg-[var(--mm-bg-elevated)]/90 text-[var(--mm-text-muted)] opacity-80 hover:border-[var(--mm-border)] hover:bg-[var(--mm-bg-hover)] hover:text-[var(--mm-text)] hover:opacity-100 focus-visible:opacity-100 active:scale-95 transition-all duration-120 motion-reduce:transition-none motion-reduce:transform-none"
+                  className="!w-6 !min-w-0 !p-1 rounded-[7px] border border-transparent bg-[var(--mm-bg-elevated)]/90 text-[var(--mm-text-muted)] opacity-80 hover:border-[var(--mm-border)] hover:bg-[var(--mm-bg-hover)] hover:text-[var(--mm-text)] hover:opacity-100 focus-visible:opacity-100 active:scale-95 transition-all duration-120 motion-reduce:transition-none motion-reduce:transform-none"
                 >
                   <CaretDown size={13} />
                 </DsButton>

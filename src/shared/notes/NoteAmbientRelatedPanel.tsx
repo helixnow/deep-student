@@ -15,7 +15,7 @@ import {
   type AmbientCandidateNote,
   type AmbientRelatedMatch,
   type ExtractedAmbientSignals,
-} from '../ambientRelatedService';
+} from './ambientRelatedService';
 import './NoteAmbientRelatedPanel.css';
 
 const DEFAULT_DEBOUNCE_MS = 320;

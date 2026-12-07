@@ -15,7 +15,9 @@ import type { MindMapKeymap } from '../../utils/mindmapPreferences';
 import type { OutlineCaretController } from '../../utils/outlineCaret';
 
 export const LEVEL_INDENT = 28; // Increased indent for better hierarchy
+export const NARROW_LEVEL_INDENT = 16;
 export const BASE_PADDING = 12;
+export const MAX_VISUAL_OUTLINE_LEVEL = 8;
 
 export type DropPosition = 'before' | 'after' | 'inside';
 

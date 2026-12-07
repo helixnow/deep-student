@@ -25,7 +25,7 @@ import {
 import type { TodoList } from '../../agent-orchestration/api.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import type { AuthorityState } from '../api.ts';
-import type { PendingPlan } from './approval-gate.ts';
+import type { HighConfidentialityTaintStore, PendingPlan } from './approval-gate.ts';
 import { globalPlanGateManager } from './authority-mode.ts';
 import { bindToolExecutorRegistry } from './tool-executor-binding.ts';
 import { ToolPackExecutor, type ToolPackLogger, type ToolPackRegistry } from './tool-pack-executor.ts';
@@ -187,7 +187,7 @@ const NO_EXTERNAL_MCP: ToolRegistry = {
 };
 
 export function bindChatToolRuntime(ctx: Context, authority: ToolRuntimeAuthorityOwner,
-  todo: ToolRuntimeTodoOwner): ChatToolRuntime {
+  todo: ToolRuntimeTodoOwner, confidentialityTaint?: HighConfidentialityTaintStore): ChatToolRuntime {
   const tools = ctx.get('agentTools'), mcp = ctx.get('mcp');
   if (!tools) throw new Error('central tool runtime requires agentTools');
   let registryRef: ToolExecutorRegistry | null = null;
@@ -235,6 +235,13 @@ export function bindChatToolRuntime(ctx: Context, authority: ToolRuntimeAuthorit
       isPrivilegeEscalation: isPrivilegeEscalationToolForArgs, neverRememberApproval: neverRememberApprovalForArgs,
       redactForDisplay: redactToolArgumentsForDisplay, runtimeApprovalScope,
       approvalManager: ctx.get('agentApproval') ?? null, planGates: globalPlanGateManager(),
+      highConfidentialitySource: sessionId => confidentialityTaint
+        ? confidentialityTaint.getActiveSource(sessionId)
+        : (ctx.get('chatPipeline')?.getHighConfidentialitySource(sessionId) ?? null),
+      markHighConfidentialitySession: (sessionId, source) => {
+        if (confidentialityTaint) confidentialityTaint.markSession(sessionId, source);
+        else ctx.get('chatPipeline')?.markHighConfidentialitySession(sessionId, source);
+      },
     },
     vfsFileExists: id => vfsFileExists(id, ctx.get('vfs') ?? null, ctx.vfsRepo),
     persistTodoList: (sessionId, messageId) => {

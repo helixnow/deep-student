@@ -2,8 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   IME_PLACEHOLDER_ZWS,
   escapeCurrencyDollarsForMath,
+  escapeUnescapedPipesInTableMath,
   normalizeSingleLineDisplayMath,
+  preprocessMarkdownForCrepe,
   sanitizeAssetUrlsForCrepe,
+  sanitizeGfmTableMathPipes,
+  sanitizeTableMarkdownLine,
   stripImePlaceholder,
 } from '../crepeMarkdownSanitizer';
 
@@ -69,6 +73,27 @@ describe('crepeMarkdownSanitizer', () => {
 
     it('handles empty input gracefully', () => {
       expect(sanitizeAssetUrlsForCrepe('')).toBe('');
+    });
+
+    it('skips asset:// and tauri:// URLs inside fenced code blocks, indented code blocks, and inline code', () => {
+      const md = [
+        '真实图片：![图](asset://localhost//Users%2Falice%2Fnotes_assets%2Freal.png)',
+        '',
+        '行内代码：`asset://localhost//Users%2Falice%2Fnotes_assets%2Finline.png` 与 ``tauri://localhost//notes_assets/code.webp``',
+        '',
+        '```md',
+        '![代码块示例](asset://localhost//Users%2Falice%2Fnotes_assets%2Ffenced.png)',
+        '```',
+        '',
+        '    asset://localhost//Users%2Falice%2Fnotes_assets%2Findented.png',
+      ].join('\n');
+
+      const result = sanitizeAssetUrlsForCrepe(md);
+      expect(result).toContain('真实图片：![图](notes_assets/real.png)');
+      expect(result).toContain('`asset://localhost//Users%2Falice%2Fnotes_assets%2Finline.png`');
+      expect(result).toContain('``tauri://localhost//notes_assets/code.webp``');
+      expect(result).toContain('![代码块示例](asset://localhost//Users%2Falice%2Fnotes_assets%2Ffenced.png)');
+      expect(result).toContain('    asset://localhost//Users%2Falice%2Fnotes_assets%2Findented.png');
     });
   });
 
@@ -233,6 +258,100 @@ describe('crepeMarkdownSanitizer', () => {
       const longParagraph = `${'a\n'.repeat(140_000)}cost $5`;
       const sanitized = escapeCurrencyDollarsForMath(longParagraph);
       expect(sanitized.endsWith('cost \\$5')).toBe(true);
+    });
+
+    it('sanitizes currency dollars at tableCell granularity while preserving inline and pipe math cells', () => {
+      const multiColCurrency = [
+        '| Tier | Min | Max | Formula | Conditional |',
+        '| --- | --- | --- | --- | --- |',
+        '| Pro | $5 | $10 | $E = mc^2$ | $P(A | B)$ |',
+      ].join('\n');
+      expect(escapeCurrencyDollarsForMath(multiColCurrency)).toBe(
+        [
+          '| Tier | Min | Max | Formula | Conditional |',
+          '| --- | --- | --- | --- | --- |',
+          '| Pro | \\$5 | \\$10 | $E = mc^2$ | $P(A | B)$ |',
+        ].join('\n'),
+      );
+    });
+  });
+
+  describe('GFM table math pipe & multi-column currency boundaries ([P0-1], [P1-3])', () => {
+    it('never turns column separator pipes into \\vert across multi-column currency cells', () => {
+      const currencyRow = '| 教材 | $25 | $50 |';
+      expect(sanitizeTableMarkdownLine(currencyRow)).toBe(currencyRow);
+
+      const compactCurrencyRow = '|$25|$50|';
+      expect(sanitizeTableMarkdownLine(compactCurrencyRow)).toBe(compactCurrencyRow);
+
+      const currencyTable = [
+        '| 品名 | 单价 | 总价 |',
+        '| --- | --- | --- |',
+        '| 教材 | $25 | $50 |',
+        '| 实验册 | $12.50 | $37.50 |',
+      ].join('\n');
+
+      expect(sanitizeGfmTableMathPipes(currencyTable)).toBe(currencyTable);
+      expect(escapeUnescapedPipesInTableMath(currencyTable)).toBe(currencyTable);
+
+      const preprocessed = preprocessMarkdownForCrepe(currencyTable);
+      expect(preprocessed).not.toContain('\\vert');
+      expect(preprocessed).toContain('| 教材 | \\$25 | \\$50 |');
+      expect(preprocessed).toContain('| 实验册 | \\$12.50 | \\$37.50 |');
+    });
+
+    it('protects mixed currency cells and conditional probability math in the same GFM table row', () => {
+      const mixedTable = [
+        '| 资料 | 定价 | 核心公式 | 预算区间 |',
+        '| :--- | :--- | :--- | :--- |',
+        '| 概率讲义 | $25 | $P(A | B) = \\frac{P(AB)}{P(B)}$ | $20-$30 |',
+      ].join('\n');
+
+      const preprocessed = preprocessMarkdownForCrepe(mixedTable);
+      expect(preprocessed).toContain(
+        '| 概率讲义 | \\$25 | $P(A \\vert B) = \\frac{P(AB)}{P(B)}$ | \\$20-\\$30 |',
+      );
+      // Idempotent on second pass
+      expect(preprocessMarkdownForCrepe(preprocessed)).toBe(preprocessed);
+    });
+
+    it('supports Callout/blockquote tables, 1-column tables, inline triple-backticks, and strict CommonMark fences', () => {
+      const md = [
+        '```a | b``` 行内多反引号不应误开启围栏代码块',
+        '',
+        '前文段落含绝对值 $|x|$ | 不应被当作表头转义',
+        '| 单列表格公式 |',
+        '| :---: |',
+        '| $P(A | B)$ |',
+        '',
+        '> [!note] 重点公式 | 速查卡片',
+        '> | 定理 | 表达式 | 代码片段 |',
+        '> | --- | --- | --- |',
+        '> | 贝叶斯 | $P(A | B)$ | `` `$a | b$` `` |',
+        '',
+        '    | 缩进代码块伪表 |',
+        '    | --- |',
+        '    | $X | Y$ |',
+        '',
+        '```markdown',
+        '| 围栏代码块内表格 |',
+        '| --- |',
+        '| $M | N$ |',
+        '``` 非法闭合行后缀不应提前关闭代码块',
+        '| 仍在未闭合代码块内 |',
+        '| --- |',
+        '| $U | V$ |',
+        '```',
+      ].join('\n');
+
+      const sanitized = sanitizeGfmTableMathPipes(md);
+      expect(sanitized).toContain('前文段落含绝对值 $|x|$ | 不应被当作表头转义');
+      expect(sanitized).toContain('| $P(A \\vert B)$ |');
+      expect(sanitized).toContain('> [!note] 重点公式 | 速查卡片');
+      expect(sanitized).toContain('> | 贝叶斯 | $P(A \\vert B)$ | `` `$a | b$` `` |');
+      expect(sanitized).toContain('    | $X | Y$ |');
+      expect(sanitized).toContain('| $M | N$ |');
+      expect(sanitized).toContain('| $U | V$ |');
     });
   });
 });

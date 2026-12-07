@@ -7,10 +7,12 @@
 import { computePosition, flip, offset, shift } from '@floating-ui/dom';
 import i18next from 'i18next';
 
+import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 
 import { loadNoteContent } from './noteContent';
-import { renderPreviewMarkdown } from './renderPreviewMarkdown';
+import { renderPreviewMarkdownAsync } from './renderPreviewMarkdown';
 import { dispatchOpenNote } from './types';
 
 const CLASS = 'crepe-wikilink-preview';
@@ -19,6 +21,19 @@ const PINNED_CLASS = 'crepe-wikilink-preview--pinned';
 export const WIKILINK_PREVIEW_SHOW_DELAY_MS = 650;
 const HIDE_DELAY_MS = 220;
 const MAX_PINNED_PREVIEW_CARDS = 4;
+
+const HIGHER_LAYER_MODAL_OR_POPUP_SELECTOR = [
+  '[role="dialog"]:not([aria-hidden="true"])',
+  '[role="alertdialog"]:not([aria-hidden="true"])',
+  'dialog[open]',
+  '[aria-modal="true"]:not([aria-hidden="true"])',
+  '[data-radix-popper-content-wrapper]',
+  '.crepe-wikilink-suggest',
+  '.crepe-wikilink-candidates',
+  '.crepe-wikilink-create-confirm',
+  '.crepe-mention-suggest',
+  '.crepe-block-menu',
+].join(', ');
 
 type PreviewBodyState =
   | { kind: 'loading' }
@@ -42,13 +57,109 @@ let pendingOpen: (() => void) | null = null;
 let requestToken = 0;
 let currentAnchor: HTMLElement | null = null;
 let detachScrollClose: (() => void) | null = null;
+let unregisterBackHandler: (() => void) | null = null;
 let modifierPressed = false;
 let modifierTrackingAttached = false;
+let activePreviewHostCount = 0;
+let hostCleanupGeneration = 0;
 
 const pinnedCards = new Map<string, HTMLDivElement>();
+const pinnedCardDragCleanups = new Map<string, () => void>();
 
-function isComposingKeyEvent(event: KeyboardEvent): boolean {
-  return event.isComposing || event.keyCode === 229;
+function isTransientCardOpen(): boolean {
+  return Boolean(card && card.style.display !== 'none');
+}
+
+function isElementVisibleInDocument(el: Element): boolean {
+  if (!el.isConnected || el.hasAttribute('hidden')) return false;
+  if (el instanceof HTMLElement) {
+    if (el.style.display === 'none' || el.style.visibility === 'hidden') return false;
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const computed = window.getComputedStyle(el);
+      if (computed.display === 'none' || computed.visibility === 'hidden') return false;
+    }
+  }
+  return true;
+}
+
+function hasHigherLayerModalOrPopupOpen(): boolean {
+  if (typeof document === 'undefined') return false;
+  const candidates = document.querySelectorAll(HIGHER_LAYER_MODAL_OR_POPUP_SELECTOR);
+  for (const candidate of candidates) {
+    if (candidate.classList.contains(PINNED_CLASS)) continue;
+    if (isElementVisibleInDocument(candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function syncPreviewBackHandler(): void {
+  const needsBackHandler = isTransientCardOpen() || pinnedCards.size > 0;
+  if (!needsBackHandler) {
+    if (unregisterBackHandler) {
+      const release = unregisterBackHandler;
+      unregisterBackHandler = null;
+      release();
+    }
+    return;
+  }
+  if (unregisterBackHandler) return;
+  unregisterBackHandler = registerBackHandler(() => {
+    if (isTransientCardOpen()) {
+      hideWikilinkPreviewNow();
+      return true;
+    }
+    if (pinnedCards.size > 0 && !hasHigherLayerModalOrPopupOpen()) {
+      const lastKey = Array.from(pinnedCards.keys()).pop();
+      if (lastKey) {
+        closePinnedWikilinkPreview(lastKey);
+        return true;
+      }
+    }
+    return false;
+  }, BACK_PRIORITY.overlay);
+}
+
+function bringPinnedCardToFront(
+  noteId: string,
+  cardEl: HTMLDivElement,
+  reappendDom = true,
+): void {
+  if (pinnedCards.get(noteId) === cardEl) {
+    pinnedCards.delete(noteId);
+    pinnedCards.set(noteId, cardEl);
+  }
+  if (reappendDom && cardEl.parentElement === document.body && document.body.lastElementChild !== cardEl) {
+    document.body.appendChild(cardEl);
+  }
+}
+
+/**
+ * 绑定编辑器宿主实例生命周期：
+ * - 单窗笔记切换（React 同一提交周期内旧实例释放、新实例挂载）保持固定卡片存活；
+ * - 所有编辑器实例全部卸载后自动回收悬空的瞬态/固定预览卡片与全局监听器。
+ */
+export function retainWikilinkPreviewHost(): () => void {
+  activePreviewHostCount += 1;
+  hostCleanupGeneration += 1;
+  let released = false;
+
+  return () => {
+    if (released) return;
+    released = true;
+    activePreviewHostCount = Math.max(0, activePreviewHostCount - 1);
+    if (activePreviewHostCount === 0) {
+      const generation = ++hostCleanupGeneration;
+      hideWikilinkPreviewNow();
+      queueMicrotask(() => {
+        if (activePreviewHostCount === 0 && hostCleanupGeneration === generation) {
+          hideWikilinkPreviewNow();
+          closeAllPinnedWikilinkPreviews();
+        }
+      });
+    }
+  };
 }
 
 function createActionIconSvg(kind: 'pin' | 'open' | 'close'): SVGSVGElement {
@@ -98,15 +209,15 @@ function ensureModifierTracking(): void {
         trigger();
       }
 
-      // 按 Escape 优先关闭瞬态预览卡片；若无瞬态预览则关闭最顶层固定卡片（IME 组合态忽略）
-      if (!isComposingKeyEvent(event) && event.key === 'Escape') {
-        if (card && card.style.display !== 'none') {
+      // 按 Escape 优先关闭瞬态预览卡片；若无瞬态预览且无高层模态框/浮层打开，则关闭最顶层固定卡片（IME 组合态忽略）
+      if (!isComposingKeyEvent(event) && !event.defaultPrevented && event.key === 'Escape') {
+        if (isTransientCardOpen()) {
           event.preventDefault();
           event.stopPropagation();
           hideWikilinkPreviewNow();
           return;
         }
-        if (pinnedCards.size > 0) {
+        if (pinnedCards.size > 0 && !hasHigherLayerModalOrPopupOpen()) {
           const lastKey = Array.from(pinnedCards.keys()).pop();
           if (lastKey) {
             event.preventDefault();
@@ -225,12 +336,29 @@ async function positionCard(
   return true;
 }
 
-function attachDragBehavior(headerEl: HTMLElement, cardEl: HTMLElement): void {
-  let dragState: { startX: number; startY: number; origLeft: number; origTop: number } | null = null;
+function attachDragBehavior(
+  headerEl: HTMLElement,
+  cardEl: HTMLDivElement,
+  noteId: string,
+): () => void {
+  let dragState: {
+    startX: number;
+    startY: number;
+    origLeft: number;
+    origTop: number;
+    pointerId?: number;
+  } | null = null;
   let disposeDragListeners: (() => void) | null = null;
 
   const onPointerMove = (event: PointerEvent) => {
     if (!dragState) return;
+    if (
+      typeof dragState.pointerId === 'number'
+      && typeof event.pointerId === 'number'
+      && event.pointerId !== dragState.pointerId
+    ) {
+      return;
+    }
     const maxLeft = Math.max(8, window.innerWidth - cardEl.offsetWidth - 8);
     const maxTop = Math.max(8, window.innerHeight - 48);
     const nextLeft = Math.min(maxLeft, Math.max(8, dragState.origLeft + event.clientX - dragState.startX));
@@ -240,33 +368,70 @@ function attachDragBehavior(headerEl: HTMLElement, cardEl: HTMLElement): void {
   };
 
   const stopDrag = () => {
-    if (!dragState) return;
+    if (!dragState && !disposeDragListeners) return;
+    const capturedPointerId = dragState?.pointerId;
     dragState = null;
+    delete cardEl.dataset.dragging;
     disposeDragListeners?.();
     disposeDragListeners = null;
+    if (typeof capturedPointerId === 'number' && typeof headerEl.releasePointerCapture === 'function') {
+      try {
+        if (headerEl.hasPointerCapture?.(capturedPointerId) ?? true) {
+          headerEl.releasePointerCapture(capturedPointerId);
+        }
+      } catch {
+        // Ignore synthetic pointer events without active capture.
+      }
+    }
   };
+
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'hidden') {
+      stopDrag();
+    }
+  };
+
+  cardEl.addEventListener('pointerdown', (event: PointerEvent) => {
+    const target = event.target as HTMLElement | null;
+    const onActionBtn = Boolean(target?.closest('button'));
+    bringPinnedCardToFront(noteId, cardEl, !onActionBtn);
+  });
 
   headerEl.addEventListener('pointerdown', (event: PointerEvent) => {
     if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest('button')) return;
     event.preventDefault();
+    stopDrag();
     const rect = cardEl.getBoundingClientRect();
+    const pointerId = typeof event.pointerId === 'number' ? event.pointerId : undefined;
     dragState = {
       startX: event.clientX,
       startY: event.clientY,
       origLeft: rect.left,
       origTop: rect.top,
+      pointerId,
     };
-    // 置顶当前拖动的对照卡片
-    document.body.appendChild(cardEl);
-    disposeDragListeners?.();
+    cardEl.dataset.dragging = 'true';
+    // 置顶当前拖动的对照卡片并同步更新 pinnedCards 栈顺序
+    bringPinnedCardToFront(noteId, cardEl, true);
+    if (typeof pointerId === 'number' && typeof headerEl.setPointerCapture === 'function') {
+      try {
+        headerEl.setPointerCapture(pointerId);
+      } catch {
+        // Ignore synthetic PointerEvent in headless tests.
+      }
+    }
     disposeDragListeners = registerEventEntries([
       { target: 'window', type: 'pointermove', listener: onPointerMove as EventListener },
       { target: 'window', type: 'pointerup', listener: stopDrag },
       { target: 'window', type: 'pointercancel', listener: stopDrag },
+      { target: 'window', type: 'blur', listener: stopDrag },
+      { target: 'document', type: 'visibilitychange', listener: onVisibilityChange },
     ]);
   });
+
+  return stopDrag;
 }
 
 function buildBodyElement(body: PreviewBodyState): HTMLDivElement {
@@ -391,36 +556,51 @@ function populateCardDom(
   el.appendChild(buildBodyElement(ctx.body));
 
   if (mode === 'pinned') {
-    attachDragBehavior(header, el);
+    pinnedCardDragCleanups.get(ctx.noteId)?.();
+    const disposeDrag = attachDragBehavior(header, el, ctx.noteId);
+    pinnedCardDragCleanups.set(ctx.noteId, disposeDrag);
   }
 }
 
 export function closePinnedWikilinkPreview(noteId: string): void {
+  const stopDrag = pinnedCardDragCleanups.get(noteId);
+  if (stopDrag) {
+    pinnedCardDragCleanups.delete(noteId);
+    stopDrag();
+  }
   const existing = pinnedCards.get(noteId);
   if (existing) {
     existing.remove();
     pinnedCards.delete(noteId);
   }
+  syncPreviewBackHandler();
 }
 
 export function closeAllPinnedWikilinkPreviews(): void {
+  for (const stopDrag of pinnedCardDragCleanups.values()) {
+    stopDrag();
+  }
+  pinnedCardDragCleanups.clear();
   for (const el of pinnedCards.values()) {
     el.remove();
   }
   pinnedCards.clear();
+  syncPreviewBackHandler();
 }
 
 /** 将当前悬停预览提升为常驻可拖拽对照小窗（最多保留 4 张，超出自动淘汰最早固定的一张） */
 export function pinCurrentWikilinkPreview(): HTMLDivElement | null {
   if (!card || card.style.display === 'none' || !activeContext) return null;
+  ensureModifierTracking();
   const snapshot: ActivePreviewContext = { ...activeContext };
   const rect = card.getBoundingClientRect();
   const scrollTop = card.querySelector<HTMLElement>(`.${CLASS}__body`)?.scrollTop ?? 0;
 
   if (pinnedCards.has(snapshot.noteId)) {
     const existing = pinnedCards.get(snapshot.noteId)!;
-    document.body.appendChild(existing);
+    bringPinnedCardToFront(snapshot.noteId, existing, true);
     hideWikilinkPreviewNow();
+    syncPreviewBackHandler();
     return existing;
   }
 
@@ -441,13 +621,14 @@ export function pinCurrentWikilinkPreview(): HTMLDivElement | null {
   pinnedEl.style.display = 'flex';
   pinnedEl.style.visibility = 'visible';
 
+  pinnedCards.set(snapshot.noteId, pinnedEl);
   populateCardDom(pinnedEl, snapshot, 'pinned');
   document.body.appendChild(pinnedEl);
   const pinnedBody = pinnedEl.querySelector<HTMLElement>(`.${CLASS}__body`);
   if (pinnedBody) pinnedBody.scrollTop = scrollTop;
 
-  pinnedCards.set(snapshot.noteId, pinnedEl);
   hideWikilinkPreviewNow();
+  syncPreviewBackHandler();
   return pinnedEl;
 }
 
@@ -502,8 +683,12 @@ export function scheduleWikilinkPreview(
       populateCardDom(el, activeContext, 'hover');
       el.style.visibility = 'hidden';
       el.style.display = 'flex';
+      syncPreviewBackHandler();
       const positioned = await positionCard(anchor, el, token);
-      if (!positioned) return;
+      if (!positioned) {
+        syncPreviewBackHandler();
+        return;
+      }
       attachScrollClose();
 
       let content: string | null;
@@ -518,7 +703,8 @@ export function scheduleWikilinkPreview(
       if (content === null) {
         bodyState = { kind: 'error' };
       } else {
-        const rendered = renderPreviewMarkdown(content);
+        const rendered = await renderPreviewMarkdownAsync(content);
+        if (token !== requestToken || !anchor.isConnected) return;
         bodyState = rendered ? { kind: 'html', html: rendered } : { kind: 'empty' };
       }
       activeContext = {
@@ -569,4 +755,5 @@ export function hideWikilinkPreviewNow(): void {
     card.style.visibility = 'hidden';
     card.replaceChildren();
   }
+  syncPreviewBackHandler();
 }

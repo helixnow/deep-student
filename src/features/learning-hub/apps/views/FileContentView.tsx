@@ -212,6 +212,36 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
 
   // 从 node 的 metadata 获取文件信息
   const metadata = node.metadata as Record<string, unknown> | undefined;
+  const { webpageSourceUrl, webpageBibtex } = useMemo(() => {
+    const rawExtra = metadata?.extra;
+    let extraRecord: Record<string, unknown> | null = null;
+    if (rawExtra && typeof rawExtra === 'object' && !Array.isArray(rawExtra)) {
+      extraRecord = rawExtra as Record<string, unknown>;
+    } else if (typeof rawExtra === 'string' && rawExtra.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawExtra) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          extraRecord = parsed as Record<string, unknown>;
+        }
+      } catch {
+        extraRecord = null;
+      }
+    }
+    const sourceUrlCandidate = extraRecord?.sourceUrl ?? extraRecord?.source_url;
+    const academicMeta =
+      extraRecord?.academicMetadata && typeof extraRecord.academicMetadata === 'object' && !Array.isArray(extraRecord.academicMetadata)
+        ? (extraRecord.academicMetadata as Record<string, unknown>)
+        : null;
+    const bibtexCandidate = extraRecord?.bibtex ?? academicMeta?.bibtex;
+    return {
+      webpageSourceUrl: typeof sourceUrlCandidate === 'string' && sourceUrlCandidate.trim()
+        ? sourceUrlCandidate.trim()
+        : undefined,
+      webpageBibtex: typeof bibtexCandidate === 'string' && bibtexCandidate.trim()
+        ? bibtexCandidate.trim()
+        : undefined,
+    };
+  }, [metadata]);
   const mimeType = (metadata?.mimeType as string) || 'application/octet-stream';
   const contentHash = (metadata?.contentHash as string) || '';
 
@@ -1119,6 +1149,8 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
             <TextFilePreview
               content={textContent}
               fileName={node.name}
+              sourceUrl={webpageSourceUrl}
+              bibtex={webpageBibtex}
               onConvertToNote={
                 /\.(md|markdown)$/i.test(node.name)
                   ? () =>

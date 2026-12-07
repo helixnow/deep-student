@@ -3,7 +3,7 @@ import type { SemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { getMindMapStoreForResource } from '../store/mindmapStore';
 import type { MindMapNode } from '../types';
 import { findNodeById } from './node/find';
-import { dedupeSemanticAnchors } from './nodeAnchors';
+import { dedupeSemanticAnchors, safeSerializeAnchor } from './nodeAnchors';
 import type { ReciteMissCard } from './reciteCards';
 
 export interface ReciteMissCardInput extends ReciteMissCard {
@@ -106,6 +106,13 @@ export async function saveReciteMissCards(input: SaveReciteMissCardsInput): Prom
       const deterministicId = mindmapId
         ? buildReciteMissFlashcardId(mindmapId, card.nodeId)
         : undefined;
+      const nodeAnchorUri = mindmapId
+        ? safeSerializeAnchor({
+            kind: 'mindmap',
+            resourceId: mindmapId,
+            nodeId: card.nodeId,
+          })
+        : null;
       return {
         ...(deterministicId ? { id: deterministicId } : {}),
         front: card.front,
@@ -117,6 +124,7 @@ export async function saveReciteMissCards(input: SaveReciteMissCardsInput): Prom
         fields: {
           Front: card.front,
           Back: card.back,
+          ...(nodeAnchorUri ? { _source_anchor: nodeAnchorUri } : {}),
           SourceNodeId: card.nodeId,
           ...(mindmapId ? { SourceMindMapId: mindmapId } : {}),
           ...(anchors.length > 0 ? { AnchorsJson: JSON.stringify(anchors) } : {}),

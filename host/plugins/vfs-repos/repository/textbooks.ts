@@ -389,8 +389,10 @@ export class TextbookRepo implements TextbookRepository {
 
   setFavorite(conn: SqlExecutor, textbookId: string, favorite: boolean): void {
     databaseResult(() => {
-      conn.run('UPDATE files SET is_favorite = ?1, updated_at = ?2 WHERE id = ?3',
-        [favorite ? 1 : 0, utcTimestamp(), textbookId]);
+      conn.run(
+        'UPDATE files SET is_favorite = ?1, updated_at = ?2 WHERE id = ?3 AND COALESCE(is_favorite, 0) != ?1',
+        [favorite ? 1 : 0, utcTimestamp(), textbookId],
+      );
     });
   }
 

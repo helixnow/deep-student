@@ -1,7 +1,7 @@
 // browser/service.rs:1945-1964 hash_download_file_bounded. Normally called in the
 // dedicated worker; also used by the explicit worker-unavailable fallback (:1508).
 import { createHash } from 'node:crypto';
-import { openSync, readSync, closeSync } from 'node:fs';
+import { closeSync, constants, lstatSync, openSync, readSync } from 'node:fs';
 
 export type DownloadHashResult =
   | { ok: true; sha256: string; size: number }
@@ -13,7 +13,14 @@ function errorText(error: unknown): string {
 
 export function hashDownloadFileBoundedCore(path: string, maxBytes: number): DownloadHashResult {
   let file: number;
-  try { file = openSync(path, 'r'); }
+  try {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return { ok: false, error: 'open downloaded file: target is not a regular file' };
+    }
+    const flags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0);
+    file = openSync(path, flags);
+  }
   catch (error) { return { ok: false, error: `open downloaded file: ${errorText(error)}` }; }
   const hasher = createHash('sha256');
   const buffer = Buffer.alloc(64 * 1024);

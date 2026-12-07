@@ -259,6 +259,7 @@
     display: none;
   }
 
+  .mindmap-container[data-mobile-shell-header='true'] > .mm-document-column > .mm-toolbar,
   .mindmap-container.has-mobile-subview > .mm-document-column > .mm-toolbar {
     display: none;
   }

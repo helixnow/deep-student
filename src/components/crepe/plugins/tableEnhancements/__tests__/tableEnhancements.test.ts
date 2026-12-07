@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import katex from 'katex';
 import remarkMath from 'remark-math';
 import { Editor, defaultValueCtx, editorViewCtx, rootCtx } from '@milkdown/core';
@@ -314,5 +314,73 @@ describe('tableEnhancements plugin', () => {
     });
     expect(deletedTable).toBe(true);
     expect(view.state.doc.firstChild?.type.name).toBe('paragraph');
+  });
+
+  it('uses single-channel PointerEvent with setPointerCapture, cleans up on window blur, and skips touch pointers ([P2-7])', () => {
+    const host = document.createElement('div');
+    host.innerHTML = `
+      <div class="milkdown-table-block">
+        <div class="table-wrapper">
+          <table class="children">
+            <tbody class="content-dom" data-content-dom="true">
+              <tr data-is-header="true"><th>列A</th><th>列B</th></tr>
+              <tr><td>1</td><td>2</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(host);
+    cleanups.push(() => host.remove());
+
+    const committed: Array<Array<number | null>> = [];
+    const controller = attachTableEnhancementsHost(host, {
+      storageKey: TEST_STORAGE_KEY,
+      scopeId: 'pointer-note',
+      defaultColWidthPx: 140,
+      onCommitColWidths: (_idx, widths) => committed.push(widths),
+    });
+    cleanups.push(() => controller.destroy());
+
+    const contentTable = host.querySelector<HTMLTableElement>('table.children')!;
+    const grip0 = host.querySelector<HTMLElement>('.ds-table-col-resizer[data-col-index="0"]')!;
+    const setCaptureSpy = vi.fn();
+    const releaseCaptureSpy = vi.fn();
+    grip0.setPointerCapture = setCaptureSpy;
+    grip0.releasePointerCapture = releaseCaptureSpy;
+    grip0.hasPointerCapture = () => true;
+
+    // 1. Touch pointer does NOT hijack horizontal table scrolling
+    const touchDown = new Event('pointerdown', { bubbles: true, cancelable: true }) as PointerEvent;
+    Object.assign(touchDown, { button: 0, clientX: 140, pointerId: 7, pointerType: 'touch' });
+    grip0.dispatchEvent(touchDown);
+    expect(touchDown.defaultPrevented).toBe(false);
+    expect(setCaptureSpy).not.toHaveBeenCalled();
+
+    // 2. Mouse/pen PointerEvent activates single-channel drag, captures pointer, and suppresses compat mousedown
+    const pointerDown = new Event('pointerdown', { bubbles: true, cancelable: true }) as PointerEvent;
+    Object.assign(pointerDown, { button: 0, clientX: 140, pointerId: 11, pointerType: 'mouse' });
+    grip0.dispatchEvent(pointerDown);
+    expect(setCaptureSpy).toHaveBeenCalledWith(11);
+
+    // Compatibility mousedown fired by browser right after pointerdown must be ignored
+    grip0.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 140, bubbles: true }));
+
+    const pointerMove = new Event('pointermove', { bubbles: true }) as PointerEvent;
+    Object.assign(pointerMove, { clientX: 210, pointerId: 11 });
+    window.dispatchEvent(pointerMove);
+    expect(contentTable.style.getPropertyValue('--ds-table-col-0-width')).toBe('210px');
+
+    // Window blur mid-drag immediately releases global listeners and pointer capture
+    window.dispatchEvent(new Event('blur'));
+    expect(releaseCaptureSpy).toHaveBeenCalledWith(11);
+    expect(committed).toHaveLength(1);
+    expect(committed[0]).toEqual([210, null]);
+
+    // Subsequent pointermove after blur must NOT mutate width
+    const strayMove = new Event('pointermove', { bubbles: true }) as PointerEvent;
+    Object.assign(strayMove, { clientX: 360, pointerId: 11 });
+    window.dispatchEvent(strayMove);
+    expect(contentTable.style.getPropertyValue('--ds-table-col-0-width')).toBe('210px');
   });
 });

@@ -13,6 +13,7 @@ import { cn } from '@/utils/cn';
 import type { StreamingMarker } from '@/essay-grading/streamingMarkerParser';
 import { buildSuggestionChange, type SuggestionChange } from '@/essay-grading/suggestionAnchors';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { isSuggestionErr } from './StreamingAnnotatedText';
 import {
   Warning,
@@ -128,7 +129,7 @@ const InlineCopyButton: React.FC<{ text: string; label: string; copiedLabel: str
       if (timerRef.current) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => setCopied(false), 2000);
     } catch (error: unknown) {
-      showGlobalNotification('error', error instanceof Error ? error.message : String(error));
+      showGlobalNotification('error', getErrorMessage(error));
     }
   };
 

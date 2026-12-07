@@ -1,20 +1,8 @@
 /**
  * Obsidian Smart Connections / Reor-style zero-input ambient related notes engine.
- *
- * Responsibilities:
- * - Extracts weighted academic query terms from the active note title, focused H2/H3
- *   section heading, and high-frequency domain terms without user-typed search input.
- * - Automatically excludes the active note itself and all already-linked `[[wikilink]]`
- *   or `note://` targets so suggestions always surface genuinely unlinked connections.
- * - Ranks workspace notes with BM25-style term saturation, multi-term coverage bonus,
- *   safe highlight span segmentation, bounded LRU caching, and debounced cancellation.
  */
 
-import { formatWikiLink } from '@/components/crepe/plugins/wikilink/format';
-import { stripMarkdownLight } from '@/components/crepe/plugins/wikilink/noteContent';
 import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
-import { pLimit } from '@/utils/concurrency';
-import { parseWikiLinks } from './wikilinks';
 
 const MAX_QUERY_TERMS = 10;
 const DEFAULT_MAX_RESULTS = 6;
@@ -80,6 +68,80 @@ export interface AmbientRelatedMatch {
   updatedAt?: number;
 }
 
+function formatWikiLink(target: string, label?: string | null): string {
+  const t = target.trim();
+  const l = (label ?? '').trim();
+  if (!t) return '';
+  return l ? `[[${t}|${l}]]` : `[[${t}]]`;
+}
+
+function stripMarkdownLight(line: string): string {
+  return line
+    .replace(/^ {0,3}#{1,6}\s+/, '')
+    .replace(/^ {0,3}>\s?/, '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[\[([^\]\r\n]+?)\]\]/g, (_m, inner: string) => {
+      const pipe = inner.indexOf('|');
+      return (pipe === -1 ? inner : inner.slice(pipe + 1)).trim();
+    })
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/(\*\*|__)(.+?)\1/g, '$2')
+    .replace(/(\*|_)(.+?)\1/g, '$2')
+    .replace(/~~(.+?)~~/g, '$1')
+    .replace(/`([^`]+)`/g, '$1');
+}
+
+function extractOutboundTargetsOutsideCode(markdown: string): string[] {
+  const strippedCode = markdown
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/~~~[\s\S]*?~~~/g, ' ')
+    .replace(/`[^`\r\n]+`/g, ' ');
+  const targets: string[] = [];
+  const wikiRe = /\[\[([^\][\r\n]+?)\]\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = wikiRe.exec(strippedCode)) !== null) {
+    const inner = match[1]!;
+    const pipe = inner.indexOf('|');
+    const rawTarget = (pipe === -1 ? inner : inner.slice(0, pipe)).trim();
+    const baseTarget = rawTarget.split('#')[0]!.trim();
+    if (baseTarget) targets.push(baseTarget);
+  }
+  const noteMentionRe = /\[([^\]\r\n]+)\]\(note:\/\/([^\s)?#]+)(?:\?[^\s)#]*)?(?:#([^\s)]*))?\)/g;
+  while ((match = noteMentionRe.exec(strippedCode)) !== null) {
+    const targetId = match[2]?.trim();
+    if (targetId) targets.push(targetId);
+  }
+  return targets;
+}
+
+function createBoundedRunner(concurrency: number) {
+  let active = 0;
+  const queue: Array<() => void> = [];
+  const next = () => {
+    active -= 1;
+    const fn = queue.shift();
+    if (fn) fn();
+  };
+  return <T>(task: () => Promise<T>): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const run = () => {
+        active += 1;
+        task().then(
+          (val) => {
+            next();
+            resolve(val);
+          },
+          (err) => {
+            next();
+            reject(err);
+          },
+        );
+      };
+      if (active < concurrency) run();
+      else queue.push(run);
+    });
+}
+
 function stripNoiseForTokenization(markdown: string): string {
   return markdown
     .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, ' ')
@@ -117,7 +179,6 @@ function tokenizeAcademicPhrases(rawText: string): string[] {
   const tokens: string[] = [];
   if (!rawText.trim()) return tokens;
 
-  // 1. Extract Latin / alphanumeric technical terms
   const latinMatches = rawText.match(/[A-Za-z][A-Za-z0-9_-]{2,}/g) ?? [];
   for (const word of latinMatches) {
     const lower = word.toLocaleLowerCase();
@@ -126,7 +187,6 @@ function tokenizeAcademicPhrases(rawText: string): string[] {
     }
   }
 
-  // 2. Extract CJK academic phrases segmented by functional particles & punctuation
   const cjkRuns = rawText.match(/[\u4e00-\u9fa5]{2,}/g) ?? [];
   for (const run of cjkRuns) {
     const segments = run.split(CJK_PARTICLE_SPLIT_RE);
@@ -140,7 +200,6 @@ function tokenizeAcademicPhrases(rawText: string): string[] {
         tokens.push(clean.slice(0, 3));
         tokens.push(clean.slice(-3));
       } else {
-        // Long compound noun phrase: emit head & tail 3-char academic roots
         tokens.push(clean.slice(0, 3));
         tokens.push(clean.slice(-3));
       }
@@ -150,9 +209,6 @@ function tokenizeAcademicPhrases(rawText: string): string[] {
   return tokens;
 }
 
-/**
- * Extracts weighted query terms and outbound-link exclusion sets from the active note.
- */
 export function extractAmbientContextSignals(
   input: AmbientContextInput,
 ): ExtractedAmbientSignals {
@@ -169,11 +225,7 @@ export function extractAmbientContextSignals(
     if (extraId.trim()) excludedIds.add(extraId.trim());
   }
 
-  // Exclude already-linked wikilinks and note:// mentions
-  const existingLinks = parseWikiLinks(input.markdown || '');
-  for (const link of existingLinks) {
-    const baseTarget = link.target.split('#')[0]!.trim();
-    if (!baseTarget) continue;
+  for (const baseTarget of extractOutboundTargetsOutsideCode(input.markdown || '')) {
     excludedIds.add(baseTarget);
     excludedTitlesLower.add(baseTarget.toLocaleLowerCase());
   }
@@ -203,7 +255,6 @@ export function extractAmbientContextSignals(
     }
   }
 
-  // Frequency-weighted body domain terms
   const bodyClean = stripNoiseForTokenization(input.markdown || '');
   const bodyFreq = new Map<string, number>();
   for (const tok of tokenizeAcademicPhrases(bodyClean)) {
@@ -320,9 +371,6 @@ function countOccurrencesBounded(haystackLower: string, needleLower: string, cap
   return count;
 }
 
-/**
- * Ranks candidate workspace notes against extracted context signals in strictly O(N * K) time.
- */
 export function rankAmbientRelatedNotes(
   signals: ExtractedAmbientSignals,
   candidates: readonly AmbientCandidateNote[],
@@ -368,7 +416,6 @@ export function rankAmbientRelatedNotes(
       if (contentLower) {
         const tf = countOccurrencesBounded(contentLower, term, 5);
         if (tf > 0) {
-          // BM25-like saturation prevents long repetitive notes from dominating
           const saturatedTf = (tf * 2.2) / (tf + 1.2);
           termScore += weight * saturatedTf;
         }
@@ -382,7 +429,6 @@ export function rankAmbientRelatedNotes(
 
     if (matchedTerms.length === 0) continue;
 
-    // Multi-concept co-occurrence boost
     if (matchedTerms.length >= 2) {
       totalScore *= 1 + Math.min(0.45, (matchedTerms.length - 1) * 0.15);
     }
@@ -428,7 +474,6 @@ class BoundedLruCache {
       this.map.delete(key);
       return null;
     }
-    // Refresh recency
     this.map.delete(key);
     this.map.set(key, entry);
     return entry;
@@ -494,7 +539,7 @@ async function loadDefaultDstuCandidates(
     )
     .slice(0, DEFAULT_DSTU_CANDIDATE_CAP);
 
-  const limit = pLimit(6);
+  const limit = createBoundedRunner(6);
   const loaded = await Promise.all(
     eligible.map((node) =>
       limit(async (): Promise<AmbientCandidateNote> => {
@@ -531,9 +576,6 @@ export interface AmbientRelatedQueryResult {
   fromCache: boolean;
 }
 
-/**
- * Executes an LRU-cached ambient related-notes query for the current writing context.
- */
 export async function queryAmbientRelatedNotes(
   options: QueryAmbientRelatedOptions,
 ): Promise<AmbientRelatedQueryResult> {

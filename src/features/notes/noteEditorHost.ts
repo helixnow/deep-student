@@ -7,6 +7,7 @@ import type { CrepeEditorApi, CrepeDocumentCapabilities } from '@/components/cre
 import { createBlockTransferCodec, createBlockTransferService } from '@/components/crepe/blockTransfer/service';
 import { installBlockLinkBridge, resolveBlockLinkOwner } from '@/components/crepe/plugins/blockIdentity/links';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { NotesAPI } from '@/utils/notesApi';
 import { registerNoteEditor, unregisterNoteEditor } from '@/features/workbench/agent/drivers/noteDriver';
 import { getWikilinkNotesCache, refreshWikilinkNotesCache } from './wikilinkNotesCache';
@@ -113,7 +114,7 @@ function retainBlockBridge() {
       return { focusBlock: (id: string) => participant.api.focusBlock?.(id) ?? false };
     },
     onMissing: () => showGlobalNotification('warning', i18next.t('notes:blockIdentity.missing', '引用的笔记块已删除或无法定位。')),
-    onError: error => showGlobalNotification('error', error instanceof Error ? error.message : String(error)),
+    onError: error => showGlobalNotification('error', getErrorMessage(error)),
   });
   return () => { if (--bridgeUsers === 0) { stopBridge?.(); stopBridge = undefined; } };
 }

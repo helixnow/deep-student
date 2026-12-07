@@ -5,8 +5,14 @@ import {
   type RemoteCdpSurfaceOptions,
   type RemoteCdpWebSocketLike,
 } from '../../../host/plugins/browser/api.ts';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
+  BROWSER_DOWNLOAD_FINISHED_EVENT,
+  BROWSER_DOWNLOAD_STARTED_EVENT,
   BROWSER_PAGE_FINISHED_EVENT,
+  BROWSER_TAB_OPENED_EVENT,
   WebBrowserBridge,
   type WebScreencastPayload,
 } from '../browser-bridge.ts';
@@ -350,13 +356,31 @@ describe('WebBrowserBridge', () => {
   });
 
   describe('hostMode, downloadPolicy, surface lifecycle recovery & BridgeError formatting', () => {
-    it('handles browser.hostMode and browser.setDownloadPolicy shell ops', async () => {
-      const bridge = new WebBrowserBridge({ cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test' });
-
-      await expect(bridge.handleShellRequest('browser.hostMode', {})).resolves.toBe('remote');
+    it('handles browser.hostMode honestly for configured vs unconfigured WebUI and browser.setDownloadPolicy shell ops', async () => {
+      const configuredBridge = new WebBrowserBridge({ cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test' });
+      await expect(configuredBridge.handleShellRequest('browser.hostMode', {})).resolves.toBe('remote');
       await expect(
-        bridge.handleShellRequest('browser.setDownloadPolicy', { allow: true }),
+        configuredBridge.handleShellRequest('browser.setDownloadPolicy', { allow: true }),
       ).resolves.toBeNull();
+
+      let dynamicCdpUrl = '';
+      const unconfiguredBridge = new WebBrowserBridge({
+        cdpUrl: '',
+        autoLaunch: false,
+        resolveConfiguredCdpUrl: async () => dynamicCdpUrl,
+      });
+      expect(unconfiguredBridge.hostMode()).toBe('unsupported');
+      await expect(unconfiguredBridge.handleShellRequest('browser.hostMode', {})).resolves.toBe('unsupported');
+
+      dynamicCdpUrl = 'http://10.0.0.5:9222';
+      await expect(unconfiguredBridge.handleShellRequest('browser.hostMode', {})).resolves.toBe('unsupported');
+
+      dynamicCdpUrl = 'http://127.0.0.1:9222';
+      await expect(unconfiguredBridge.handleShellRequest('browser.hostMode', {})).resolves.toBe('remote');
+
+      const autoLaunchBridge = new WebBrowserBridge({ cdpUrl: '', autoLaunch: true });
+      expect(autoLaunchBridge.hostMode()).toBe('remote');
+      await expect(autoLaunchBridge.handleShellRequest('browser.hostMode', {})).resolves.toBe('remote');
     });
 
     it('does not wedge subsequent retries after a failed createContentWindow', async () => {
@@ -661,6 +685,507 @@ describe('WebBrowserBridge', () => {
         endpoint: 'ws://127.0.0.1:9999/devtools/browser/refused',
         autoLaunchEnv: 'DS_BROWSER_AUTO_LAUNCH=1',
       });
+    });
+
+    it('rejects non-loopback desktop.workbenchBrowserCdpUrl endpoints (A2-M1)', async () => {
+      const nonLoopbackUrl = `http://${['192', '168', '1', '50'].join('.')}:9222`;
+      const bridge = new WebBrowserBridge({
+        cdpUrl: '',
+        autoLaunch: false,
+        resolveConfiguredCdpUrl: async () => nonLoopbackUrl,
+      });
+      await expect(
+        bridge.handleShellRequest('browser.createContentWindow', {
+          url: 'https://example.com',
+          profileDir: '/tmp/profile',
+        }),
+      ).rejects.toThrow(/local loopback host/i);
+    });
+
+    it('aborts in-flight reconnect when destroyContentWindow advances surfaceGeneration (A1-High-1)', async () => {
+      const sockets: TestCdpSocket[] = [];
+      let resolveSecondCreate!: () => void;
+      const reconnectedEvents: Array<Record<string, unknown>> = [];
+      let createCount = 0;
+
+      const bridge = new WebBrowserBridge({
+        cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test',
+        reconnect: { enabled: true, maxAttempts: 2, baseDelayMs: 10, maxDelayMs: 20 },
+        surfaceFactory: (opts) => {
+          const sock = new TestCdpSocket();
+          sockets.push(sock);
+          const surface = new RemoteCdpBrowserSurface({ ...opts, webSocketFactory: () => sock });
+          createCount += 1;
+          if (createCount === 2) {
+            const origCreate = surface.createContentWindow.bind(surface);
+            vi.spyOn(surface, 'createContentWindow').mockImplementation(async (createOpts) => {
+              await new Promise<void>((resolve) => { resolveSecondCreate = resolve; });
+              return origCreate(createOpts);
+            });
+          }
+          return surface;
+        },
+        onSurfaceReconnected: (payload) => reconnectedEvents.push({ ...payload }),
+      });
+
+      await bridge.handleShellRequest('browser.createContentWindow', {
+        url: 'https://example.com',
+        profileDir: '/tmp/profile',
+        browserSessionId: 'bsess-gen',
+      });
+
+      const closeListeners = (sockets[0] as unknown as { listeners: Map<string, Set<(e: unknown) => void>> }).listeners.get('close');
+      for (const fn of closeListeners ?? []) fn({});
+
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(typeof resolveSecondCreate).toBe('function');
+
+      await bridge.handleShellRequest('browser.destroyContentWindow', {});
+      resolveSecondCreate();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      expect(reconnectedEvents).toHaveLength(0);
+      expect(bridge.hasActiveSurface()).toBe(false);
+      await bridge.dispose();
+    });
+
+    it('routes all P3 WebUI shell ops, screencastAck timestamp fallback, and remoteInput buttons mask', async () => {
+      class ExtendedTestCdpSocket extends TestCdpSocket {
+        override send(data: string): void {
+          const parsed = JSON.parse(data) as { id: number; method: string; params?: Record<string, unknown> };
+          if (parsed.method === 'DOM.getNodeForLocation') {
+            this.sent.push(parsed);
+            queueMicrotask(() => this.emitMessage({ id: parsed.id, result: { backendNodeId: 42, nodeId: 7 } }));
+            return;
+          }
+          if (parsed.method === 'DOM.describeNode') {
+            this.sent.push(parsed);
+            queueMicrotask(() =>
+              this.emitMessage({ id: parsed.id, result: { node: { nodeName: 'BUTTON', attributes: ['aria-label', 'Save'] } } }),
+            );
+            return;
+          }
+          if (parsed.method === 'Accessibility.getPartialAXTree') {
+            this.sent.push(parsed);
+            queueMicrotask(() =>
+              this.emitMessage({
+                id: parsed.id,
+                result: { nodes: [{ nodeId: 'ax1', backendDOMNodeId: 101, role: { value: 'button' }, name: { value: 'Go' } }] },
+              }),
+            );
+            return;
+          }
+          if (parsed.method === 'Runtime.evaluate') {
+            const expr = String(parsed.params?.expression ?? '');
+            if (expr === 'document.readyState') {
+              this.sent.push(parsed);
+              queueMicrotask(() => this.emitMessage({ id: parsed.id, result: { result: { value: 'complete' } } }));
+              return;
+            }
+            if (expr.includes('role="dialog"')) {
+              this.sent.push(parsed);
+              queueMicrotask(() =>
+                this.emitMessage({ id: parsed.id, result: { result: { value: [{ role: 'dialog', label: 'Confirm' }] } } }),
+              );
+              return;
+            }
+          }
+          super.send(data);
+        }
+      }
+      const sock = new ExtendedTestCdpSocket();
+
+      const bridge = new WebBrowserBridge({
+        cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test',
+        surfaceFactory: (opts) => new RemoteCdpBrowserSurface({ ...opts, webSocketFactory: () => sock }),
+      });
+
+      await bridge.handleShellRequest('browser.createContentWindow', {
+        url: 'https://example.com',
+        profileDir: '/tmp/profile',
+        browserSessionId: 'bsess-ops',
+      });
+
+      expect(await bridge.handleShellRequest('browser.setModalPlaceholder', { active: true })).toEqual({
+        applied: false,
+        reason: 'webui_unsupported',
+      });
+
+      const grant = await bridge.handleShellRequest('browser.grantLocalAccess', {
+        origin: 'http://localhost:5173',
+        scope: 'session',
+      });
+      expect(grant).toMatchObject({ ok: true, origin: 'http://localhost:5173', scope: 'loopback' });
+      expect(await bridge.handleShellRequest('browser.listLocalAccessGrants', {})).toEqual([
+        expect.objectContaining({ origin: 'http://localhost:5173', scope: 'loopback' }),
+      ]);
+      expect(await bridge.handleShellRequest('browser.revokeLocalAccess', { origin: 'http://localhost:5173' })).toBe(true);
+
+      const hl = await bridge.handleShellRequest('browser.highlightRef', { backendNodeId: 101, durationMs: 0 });
+      expect(hl).toMatchObject({ ok: true, backendNodeId: 101 });
+      const region = await bridge.handleShellRequest('browser.captureRegion', {
+        rect: { x: 10, y: 20, width: 100, height: 80 },
+        maxWidth: 100,
+      });
+      expect(region).toMatchObject({ available: true, width: 100, height: 80 });
+      const node = await bridge.handleShellRequest('browser.getNodeForLocation', { x: 10, y: 20 });
+      expect(node).toMatchObject({ found: true, backendDOMNodeId: 42, tagName: 'button' });
+      const modal = await bridge.handleShellRequest('browser.hasNewModalDialog', { prevDialogCount: 0 });
+      expect(modal).toMatchObject({ hasNewModal: true, currentCount: 1 });
+      const stable = await bridge.handleShellRequest('browser.waitForStability', { timeoutMs: 200, quietMs: 50 });
+      expect(stable).toMatchObject({ ok: true, stable: true });
+
+      expect(await bridge.handleShellRequest('browser.screencastAck', { timestamp: Date.now() })).toBeNull();
+
+      await bridge.handleShellRequest('browser.remoteInput', {
+        type: 'mouseMoved',
+        x: 50,
+        y: 60,
+        buttons: 1,
+      });
+      expect(
+        sock.sent.some(
+          (m) => m.method === 'Input.dispatchMouseEvent' && m.params?.type === 'mouseMoved' && m.params?.buttons === 1,
+        ),
+      ).toBe(true);
+
+      await bridge.dispose();
+    });
+
+    it('integrates setDownloadPolicy quarantine, download-started/finished events, popup tab-opened, and videoControl/captureVideoMoment', async () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), 'ds-bridge-quarantine-'));
+      try {
+        class VideoTestCdpSocket extends TestCdpSocket {
+          override send(data: string): void {
+            const parsed = JSON.parse(data) as {
+              id: number;
+              method: string;
+              params?: Record<string, unknown>;
+              sessionId?: string;
+            };
+            if (parsed.method === 'Runtime.evaluate') {
+              const expr = String(parsed.params?.expression ?? '');
+              if (expr.includes('querySelectorAll(\'video\')')) {
+                this.sent.push(parsed);
+                queueMicrotask(() =>
+                  this.emitMessage({
+                    id: parsed.id,
+                    result: {
+                      result: {
+                        value: {
+                          hasVideo: true,
+                          score: 1100000,
+                          currentTime: 42,
+                          duration: 300,
+                          paused: true,
+                          playbackRate: 1,
+                          muted: false,
+                          videoWidth: 1280,
+                          videoHeight: 720,
+                          rect: { x: 0, y: 0, width: 640, height: 360 },
+                          contentRect: { x: 0, y: 0, width: 640, height: 360 },
+                          activeCaptionText: 'Eigenvalues and eigenvectors',
+                          pageUrl: 'https://www.youtube.com/watch?v=abc123',
+                          pageTitle: 'MIT 18.06 Lecture',
+                        },
+                      },
+                    },
+                  }),
+                );
+                return;
+              }
+            }
+            super.send(data);
+          }
+        }
+
+        const sock = new VideoTestCdpSocket();
+        const nativeEvents: Array<{ event: string; payload: unknown }> = [];
+        const artifactBase = join(tempRoot, 'artifacts', 'browser-downloads');
+
+        const bridge = new WebBrowserBridge({
+          cdpUrl: 'ws://127.0.0.1:9222/devtools/browser/test',
+          quarantineRootDir: join(tempRoot, 'default-quarantine'),
+          surfaceFactory: (opts) => new RemoteCdpBrowserSurface({ ...opts, webSocketFactory: () => sock }),
+          onNativeEvent: (event, payload) => nativeEvents.push({ event, payload }),
+        });
+
+        await expect(
+          bridge.handleShellRequest('browser.setDownloadPolicy', { agentOwned: 'bad' }),
+        ).rejects.toThrow(/agentOwned must be a boolean/);
+        await expect(
+          bridge.handleShellRequest('browser.setDownloadPolicy', { agentOwned: true, artifactDir: 123 }),
+        ).rejects.toThrow(/artifactDir must be a string or null/);
+
+        await expect(
+          bridge.handleShellRequest('browser.setDownloadPolicy', {
+            agentOwned: true,
+            artifactDir: artifactBase,
+          }),
+        ).resolves.toBeNull();
+
+        await bridge.handleShellRequest('browser.createContentWindow', {
+          url: 'https://www.youtube.com/watch?v=abc123',
+          profileDir: join(tempRoot, 'profile'),
+          browserSessionId: 'bsess-quarantine',
+        });
+
+        const downloadCmd = sock.sent.filter((m) => m.method === 'Browser.setDownloadBehavior').at(-1);
+        expect(downloadCmd?.params).toEqual({
+          behavior: 'allowAndName',
+          downloadPath: `${artifactBase}-quarantine`,
+          eventsEnabled: true,
+        });
+
+        // Emit executable download -> canceled & blocked_executable native event
+        sock.emitMessage({
+          method: 'Browser.downloadWillBegin',
+          params: {
+            guid: 'dl-exe-99',
+            url: 'https://bad.example/installer.dmg',
+            suggestedFilename: 'installer.dmg',
+          },
+        });
+        // Emit PDF download -> download-started & download-finished native events
+        sock.emitMessage({
+          method: 'Browser.downloadWillBegin',
+          params: {
+            guid: 'dl-pdf-100',
+            url: 'https://ocw.mit.edu/notes.pdf',
+            suggestedFilename: 'notes.pdf',
+          },
+        });
+        sock.emitMessage({
+          method: 'Browser.downloadProgress',
+          params: {
+            guid: 'dl-pdf-100',
+            state: 'completed',
+            receivedBytes: 102400,
+            totalBytes: 102400,
+          },
+        });
+
+        // Emit popup _blank target -> tab-opened native event
+        sock.emitMessage({
+          method: 'Target.attachedToTarget',
+          params: {
+            sessionId: 'popup-sess-2',
+            waitingForDebugger: true,
+            targetInfo: {
+              targetId: 'popup-tab-2',
+              type: 'page',
+              url: 'https://ocw.mit.edu/syllabus',
+              title: 'Syllabus',
+              openerId: 'target-1',
+            },
+          },
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 25));
+
+        expect(nativeEvents).toContainEqual({
+          event: BROWSER_DOWNLOAD_FINISHED_EVENT,
+          payload: expect.objectContaining({
+            url: 'https://bad.example/installer.dmg',
+            filename: 'installer.dmg',
+            path: null,
+            state: 'blocked_executable',
+            success: false,
+            browserSessionId: 'bsess-quarantine',
+          }),
+        });
+        expect(nativeEvents).toContainEqual({
+          event: BROWSER_DOWNLOAD_STARTED_EVENT,
+          payload: {
+            url: 'https://ocw.mit.edu/notes.pdf',
+            filename: 'notes.pdf',
+            savePath: `${artifactBase}-quarantine/dl-pdf-100`,
+            browserSessionId: 'bsess-quarantine',
+          },
+        });
+        expect(nativeEvents).toContainEqual({
+          event: BROWSER_DOWNLOAD_FINISHED_EVENT,
+          payload: expect.objectContaining({
+            url: 'https://ocw.mit.edu/notes.pdf',
+            filename: 'notes.pdf',
+            path: `${artifactBase}-quarantine/dl-pdf-100`,
+            savePath: `${artifactBase}-quarantine/dl-pdf-100`,
+            state: 'completed',
+            success: true,
+            receivedBytes: 102400,
+            browserSessionId: 'bsess-quarantine',
+          }),
+        });
+        expect(nativeEvents).toContainEqual({
+          event: BROWSER_TAB_OPENED_EVENT,
+          payload: {
+            tabId: 'popup-tab-2',
+            url: 'https://ocw.mit.edu/syllabus',
+            title: 'Syllabus',
+            openerTabId: 'target-1',
+            browserSessionId: 'bsess-quarantine',
+          },
+        });
+
+        // Video primitives validation + end-to-end forwarding
+        await expect(
+          bridge.handleShellRequest('browser.videoControl', { action: 'seek' }),
+        ).rejects.toThrow(/timeSec must be a finite number/);
+        await expect(
+          bridge.handleShellRequest('browser.videoControl', { action: 'set_rate' }),
+        ).rejects.toThrow(/playbackRate must be a finite number/);
+
+        const videoInfo = await bridge.handleShellRequest('browser.videoControl', {
+          action: 'seek',
+          timeSec: 42,
+        });
+        expect(videoInfo).toMatchObject({
+          ok: true,
+          found: true,
+          hasVideo: true,
+          currentTime: 42,
+          canonicalTimestampUrl: 'https://www.youtube.com/watch?v=abc123&t=42s',
+        });
+
+        const videoMoment = await bridge.handleShellRequest('browser.captureVideoMoment', {
+          quality: 80,
+          maxWidth: 320,
+        });
+        expect(videoMoment).toMatchObject({
+          ok: true,
+          hasVideo: true,
+          width: 320,
+          height: 180,
+          activeCaptionText: 'Eigenvalues and eigenvectors',
+        });
+
+        await bridge.dispose();
+      } finally {
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('P0-2, P1-3 & P1-4: enforces DS_BROWSER_CDP_URL loopback, passes WebRTC lockdown flags on auto-launch, and unlinks cancelled/oversized quarantine downloads', async () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), 'ds-loopback-bridge-'));
+      const previousEnv = process.env.DS_BROWSER_CDP_URL;
+      try {
+        // 1. Rejects non-loopback DS_BROWSER_CDP_URL and explicit cdpUrl
+        process.env.DS_BROWSER_CDP_URL = 'ws://10.0.0.8:9222/devtools/browser/remote';
+        const envBridge = new WebBrowserBridge({ autoLaunch: false });
+        await expect(
+          envBridge.handleShellRequest('browser.createContentWindow', {
+            url: 'https://example.com',
+            profileDir: join(tempRoot, 'p1'),
+          }),
+        ).rejects.toThrow(/must target a local loopback host/);
+        delete process.env.DS_BROWSER_CDP_URL;
+
+        const remoteBridge = new WebBrowserBridge({
+          cdpUrl: 'http://evil.example.com:9222',
+          autoLaunch: false,
+        });
+        await expect(
+          remoteBridge.handleShellRequest('browser.createContentWindow', {
+            url: 'https://example.com',
+            profileDir: join(tempRoot, 'p2'),
+          }),
+        ).rejects.toThrow(/must target a local loopback host/);
+
+        // 2. Auto-launched headless Chromium passes WebRTC non-proxied UDP lockdown flags
+        const argsOutPath = join(tempRoot, 'spawned-args.txt');
+        const fakeChromium = join(tempRoot, 'fake-chromium.sh');
+        writeFileSync(
+          fakeChromium,
+          `#!/bin/sh\nprintf '%s\\n' "$@" > "${argsOutPath}"\necho "DevTools listening on ws://127.0.0.1:9555/devtools/browser/webrtc" >&2\nsleep 5\n`,
+          'utf8',
+        );
+        chmodSync(fakeChromium, 0o755);
+
+        const quarantineDir = join(tempRoot, 'quarantine');
+        const socket = new TestCdpSocket();
+        const nativeEvents: Array<{ event: string; payload: unknown }> = [];
+        const bridge = new WebBrowserBridge({
+          cdpUrl: '',
+          autoLaunch: true,
+          chromiumBinaryPath: fakeChromium,
+          profileRootDir: join(tempRoot, 'profiles'),
+          quarantineRootDir: quarantineDir,
+          surfaceFactory: (opts) =>
+            new RemoteCdpBrowserSurface({
+              ...opts,
+              webSocketFactory: () => socket,
+            }),
+          onNativeEvent: (event, payload) => nativeEvents.push({ event, payload }),
+        });
+
+        await bridge.handleShellRequest('browser.createContentWindow', {
+          url: 'https://example.com',
+          profileDir: join(tempRoot, 'p3'),
+        });
+
+        const launchedArgs = readFileSync(argsOutPath, 'utf8').split('\n');
+        expect(launchedArgs).toContain('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
+        expect(launchedArgs).toContain('--enforce-webrtc-ip-permission-check');
+
+        // 3. Oversized in-progress download triggers byte fuse (> 64 MiB) and unlinks quarantined partial file
+        const oversizedFile = join(quarantineDir, 'guid-oversized');
+        writeFileSync(oversizedFile, 'partial-bytes', 'utf8');
+        expect(existsSync(oversizedFile)).toBe(true);
+
+        socket.emitMessage({
+          method: 'Browser.downloadWillBegin',
+          params: {
+            guid: 'guid-oversized',
+            url: 'https://cdn.example.com/huge.pdf',
+            suggestedFilename: 'huge.pdf',
+          },
+        });
+        socket.emitMessage({
+          method: 'Browser.downloadProgress',
+          params: {
+            guid: 'guid-oversized',
+            state: 'inProgress',
+            receivedBytes: 65 * 1024 * 1024,
+            totalBytes: 128 * 1024 * 1024,
+            filePath: oversizedFile,
+          },
+        });
+        await new Promise((r) => setTimeout(r, 20));
+
+        expect(socket.sent.some((m) => m.method === 'Browser.cancelDownload')).toBe(true);
+        expect(existsSync(oversizedFile)).toBe(false);
+        const finishedEvt = nativeEvents.find((e) => e.event === BROWSER_DOWNLOAD_FINISHED_EVENT);
+        expect(finishedEvt?.payload).toMatchObject({
+          url: 'https://cdn.example.com/huge.pdf',
+          success: false,
+          state: 'size_exceeded',
+        });
+
+        // 4. Explicit browser.cancelDownload unlinks quarantined file and cancels active CDP guid
+        const rejectedFile = join(quarantineDir, 'guid-rejected');
+        writeFileSync(rejectedFile, 'blocked-data', 'utf8');
+        socket.emitMessage({
+          method: 'Browser.downloadWillBegin',
+          params: {
+            guid: 'guid-rejected',
+            url: 'https://cdn.example.com/blocked.pdf',
+            suggestedFilename: 'blocked.pdf',
+          },
+        });
+        const cancelRes = await bridge.handleShellRequest('browser.cancelDownload', {
+          url: 'https://cdn.example.com/blocked.pdf',
+          filename: 'blocked.pdf',
+          savePath: rejectedFile,
+        });
+        expect(cancelRes).toEqual({ cancelled: true });
+        expect(existsSync(rejectedFile)).toBe(false);
+
+        await bridge.dispose();
+      } finally {
+        if (previousEnv === undefined) delete process.env.DS_BROWSER_CDP_URL;
+        else process.env.DS_BROWSER_CDP_URL = previousEnv;
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
     });
   });
 });

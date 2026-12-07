@@ -171,7 +171,7 @@ export function useNoteSaveEngine({
     (targetNoteId: string, markdown: string, error: unknown, previousMarkdown?: string) => {
       const entry = newDurableDraft(
         markdown,
-        error instanceof Error ? error.message : String(error),
+        getErrorMessage(error),
         previousMarkdown,
         acrWindowId ?? hostInstanceId,
         recoveryDraftsRef.current.get(targetNoteId),
@@ -179,7 +179,7 @@ export function useNoteSaveEngine({
       recoveryDraftsRef.current.set(targetNoteId, entry);
       void persistNoteDraft(targetNoteId, entry).catch((failure) => {
         if (!isUnmountedRef.current && currentRenderedNoteRef.current === targetNoteId) {
-          setDraftPersistenceError(String(failure));
+          setDraftPersistenceError(getErrorMessage(failure));
         }
       });
       if (!isUnmountedRef.current && currentRenderedNoteRef.current === targetNoteId) {
@@ -208,7 +208,7 @@ export function useNoteSaveEngine({
     if (noteId) {
       void loadNoteDrafts(noteId)
         .then((drafts) => { if (!cancelled) setRecoveredDrafts(drafts); })
-        .catch((error) => { if (!cancelled) setDraftPersistenceError(String(error)); });
+        .catch((error) => { if (!cancelled) setDraftPersistenceError(getErrorMessage(error)); });
     }
     return () => { cancelled = true; };
   }, [noteId]);
@@ -251,7 +251,7 @@ export function useNoteSaveEngine({
       if (retained?.markdown === (fullContent ?? content)) {
         if (retained.persistenceId) {
           void deleteNoteDraft(targetNoteId, retained).catch((error) => {
-            if (!isUnmountedRef.current) setDraftPersistenceError(String(error));
+            if (!isUnmountedRef.current) setDraftPersistenceError(getErrorMessage(error));
           });
           if (!isUnmountedRef.current) {
             setRecoveredDrafts((drafts) => drafts.filter((item) => item.persistenceId !== retained.persistenceId));
@@ -764,6 +764,8 @@ export function useNoteSaveEngine({
         contentRef.current = newContent;
         draftByNoteRef.current.set(currentNoteId, newContent);
         lastSavedMapRef.current.set(currentNoteId, newContent);
+        unsavedDocChangeRef.current = false;
+        setIsDirty(false);
         onCharCountChange(countNoteChars(newContent));
         onExternalContentSyncRef.current?.(newContent);
       },
@@ -974,7 +976,7 @@ export function useNoteSaveEngine({
       }
       await cleanupResolvedRecoveryDraft(baseline.noteId, recoveryDraft);
     } catch (error) {
-      showGlobalNotification('error', error instanceof Error ? error.message : String(error));
+      showGlobalNotification('error', getErrorMessage(error));
     }
   }, [recoveryDraft, editorApi, effectiveReadOnly, cleanupResolvedRecoveryDraft]);
 
@@ -986,7 +988,7 @@ export function useNoteSaveEngine({
       recoveryDraftsRef.current.delete(recoveryDraft.noteId);
       setRecoveredDrafts((drafts) => drafts.filter((draft) => draft.persistenceId !== durable.persistenceId));
       setRecoveryDraft(null);
-    } catch (error) { setDraftPersistenceError(String(error)); }
+    } catch (error) { setDraftPersistenceError(getErrorMessage(error)); }
   }, [recoveryDraft]);
 
   const saveRecoveryAs = useCallback(async () => {
@@ -1004,15 +1006,15 @@ export function useNoteSaveEngine({
       await cleanupResolvedRecoveryDraft(draft.noteId, draft);
       await refreshWikilinkNotesCache();
       showGlobalNotification('success', t('notes:host.draft_saved_as_note', '草稿已另存为笔记。'));
-    } catch (error) { showGlobalNotification('error', String(error)); }
+    } catch (error) { showGlobalNotification('error', getErrorMessage(error)); }
   }, [recoveryDraft, hostInstanceId, initialTitle, t, cleanupResolvedRecoveryDraft]);
 
   const retryDraftPersistence = useCallback(() => {
     const draft = noteId ? (recoveryDraftsRef.current.get(noteId) as DurableNoteDraft | undefined) : undefined;
     if (noteId && draft?.persistenceId) {
-      void persistNoteDraft(noteId, draft).then(() => setDraftPersistenceError(null)).catch((error) => setDraftPersistenceError(String(error)));
+      void persistNoteDraft(noteId, draft).then(() => setDraftPersistenceError(null)).catch((error) => setDraftPersistenceError(getErrorMessage(error)));
     } else if (noteId) {
-      void loadNoteDrafts(noteId).then((drafts) => { setRecoveredDrafts(drafts); setDraftPersistenceError(null); }).catch((error) => setDraftPersistenceError(String(error)));
+      void loadNoteDrafts(noteId).then((drafts) => { setRecoveredDrafts(drafts); setDraftPersistenceError(null); }).catch((error) => setDraftPersistenceError(getErrorMessage(error)));
     }
   }, [noteId]);
 

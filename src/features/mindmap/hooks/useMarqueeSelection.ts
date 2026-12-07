@@ -36,6 +36,8 @@ export type UseMarqueeSelectionOptions = {
   layoutRoot?: MindMapNode | null;
   /** 定位后的布局节点列表（配合 layoutRoot 命中 WeakMap 缓存） */
   layoutNodes?: readonly CullableLayoutNode[];
+  /** 可选由外层共享传入的已构建 SubtreeSpatialIndex（避免画布多处重复构建） */
+  spatialIndex?: SubtreeSpatialIndex | null;
   /** 画布容器引用（与 getViewport 同时提供时启用 O(log N + K) BVH 框选交互层） */
   containerRef?: React.RefObject<HTMLElement | null>;
   /** 读取当前视口变换 { x, y, zoom } */
@@ -172,6 +174,7 @@ export function useMarqueeSelection(
     variant = 'aggressive',
     layoutRoot,
     layoutNodes,
+    spatialIndex: externalSpatialIndex,
     containerRef,
     getViewport,
     disabled = false,
@@ -181,12 +184,15 @@ export function useMarqueeSelection(
   } = options;
 
   const preset = useMemo(() => getMarqueeSelectionPreset(variant), [variant]);
-  const bvhPointerEnabled = Boolean(containerRef && getViewport && layoutRoot && layoutNodes);
+  const bvhPointerEnabled = Boolean(
+    containerRef && getViewport && (externalSpatialIndex || (layoutRoot && layoutNodes)),
+  );
 
   const spatialIndex = useMemo<SubtreeSpatialIndex | null>(() => {
+    if (externalSpatialIndex !== undefined) return externalSpatialIndex;
     if (!layoutRoot || !layoutNodes || layoutNodes.length === 0) return null;
     return buildSubtreeSpatialIndex(layoutRoot, layoutNodes);
-  }, [layoutRoot, layoutNodes]);
+  }, [externalSpatialIndex, layoutRoot, layoutNodes]);
 
   const selectionBoxRef = useRef<HTMLDivElement | null>(null);
   const sessionRef = useRef<MarqueePointerSession | null>(null);

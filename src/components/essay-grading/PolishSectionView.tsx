@@ -10,6 +10,7 @@ import { ArrowRight, PencilSimple, Copy, Check, Eye, EyeSlash } from '@phosphor-
 import { DsButton } from '@/components/ui/DsButton';
 import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 
 interface PolishSectionViewProps {
@@ -141,7 +142,7 @@ export const PolishSectionView: React.FC<PolishSectionViewProps> = ({ items, cla
       if (timerRef.current) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => setCopiedIndex(null), 2000);
     } catch (error: unknown) {
-      showGlobalNotification('error', error instanceof Error ? error.message : String(error));
+      showGlobalNotification('error', getErrorMessage(error));
     }
   };
 

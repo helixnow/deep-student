@@ -101,16 +101,41 @@ function detectFoldableMatch(message: LegacyChatMessage): FoldableMatch | null {
   return null;
 }
 
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function sanitizeInlineSummaryField(value: string, maxLen = 512): string {
+  const collapsed = value.replace(/[\r\n\t]+/g, ' ').trim();
+  const escaped = collapsed
+    .replace(/<\s*untrusted_web_content\b/gi, '&lt;untrusted_web_content')
+    .replace(/<\/\s*untrusted_web_content\b/gi, '&lt;/untrusted_web_content')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  return escaped.length > maxLen ? `${escaped.slice(0, maxLen)}…` : escaped;
+}
+
 function formatFoldedSummary(record: Record<string, unknown>, originalLength: number, field: FoldableField): string {
-  const url = typeof record.url === 'string' && record.url.trim() !== '' ? record.url : 'unknown';
-  const title = typeof record.title === 'string' && record.title.trim() !== '' ? record.title : 'untitled';
-  const epoch = record.ref_epoch !== undefined && record.ref_epoch !== null
+  const rawUrl = typeof record.url === 'string' && record.url.trim() !== '' ? record.url.trim() : 'unknown';
+  const rawTitle = typeof record.title === 'string' && record.title.trim() !== '' ? record.title.trim() : 'untitled';
+  const rawEpoch = record.ref_epoch !== undefined && record.ref_epoch !== null
     ? String(record.ref_epoch)
     : 'none';
+  const safeUrl = sanitizeInlineSummaryField(rawUrl, 512);
+  const safeTitle = sanitizeInlineSummaryField(rawTitle, 256);
+  const safeEpoch = sanitizeInlineSummaryField(rawEpoch, 64);
   if (field === 'observations') {
-    return `[earlier browser observations folded: url=${url}, title=${title}, epoch=${epoch}, chars=${originalLength}; inspect latest observation for current diagnostics]`;
+    return `<untrusted_web_content source="${escapeXmlAttr(rawUrl)}" kind="browser_observe_folded">`
+      + `[earlier browser observations folded: url=${safeUrl}, title=${safeTitle}, epoch=${safeEpoch}, chars=${originalLength}; inspect latest observation for current diagnostics]`
+      + '</untrusted_web_content>';
   }
-  return `[earlier browser snapshot folded: url=${url}, title=${title}, epoch=${epoch}, chars=${originalLength}; inspect latest snapshot for current page state]`;
+  return `<untrusted_web_content source="${escapeXmlAttr(rawUrl)}" kind="browser_snapshot_folded">`
+    + `[earlier browser snapshot folded: url=${safeUrl}, title=${safeTitle}, epoch=${safeEpoch}, chars=${originalLength}; inspect latest snapshot for current page state]`
+    + '</untrusted_web_content>';
 }
 
 /**

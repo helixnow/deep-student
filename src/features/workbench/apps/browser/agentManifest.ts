@@ -1,4 +1,4 @@
-import { getBrowserSessionState } from '@/features/browser/sessionStore';
+import { getBrowserSessionState } from '@/features/browser';
 import type {
   ActivationContext,
   ActivationHandlerResult,

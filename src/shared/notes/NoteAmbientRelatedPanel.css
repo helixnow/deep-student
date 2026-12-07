@@ -1,0 +1,168 @@
+/*
+ * Open hairline side panel for zero-input ambient related past notes.
+ * Follows anti-slop open-list layout (1px hairline dividers, zero nested card boxes).
+ */
+
+.note-ambient-panel {
+  container: note-ambient-panel / inline-size;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background-color: hsl(var(--background));
+  color: hsl(var(--foreground));
+}
+
+.note-ambient-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid hsl(var(--border) / 60%);
+}
+
+.note-ambient-header-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.note-ambient-cues {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.375rem 0.75rem;
+  border-bottom: 1px solid hsl(var(--border) / 45%);
+  color: hsl(var(--muted-foreground));
+  font-size: 0.75rem;
+}
+
+.note-ambient-cue-pill {
+  padding: 0.0625rem 0.375rem;
+  border-radius: var(--notes-radius-control, 4px);
+  background-color: hsl(var(--muted) / 60%);
+  color: hsl(var(--foreground) / 88%);
+  font-size: 0.6875rem;
+  line-height: 1.35;
+}
+
+.note-ambient-list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.note-ambient-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.65rem 0.75rem;
+  border-bottom: 1px solid hsl(var(--border) / 55%);
+}
+
+.note-ambient-item-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-width: 0;
+}
+
+.note-ambient-item-title {
+  margin: 0;
+  overflow: hidden;
+  color: hsl(var(--foreground));
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-ambient-item-path {
+  overflow: hidden;
+  color: hsl(var(--muted-foreground));
+  font-size: 0.6875rem;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-ambient-snippet {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  color: hsl(var(--muted-foreground));
+  font-size: 0.75rem;
+  line-height: 1.5;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow-wrap: break-word;
+}
+
+.note-ambient-mark {
+  padding: 0 0.15rem;
+  border-radius: 3px;
+  background-color: hsl(var(--warning) / 24%);
+  color: hsl(var(--foreground));
+  font-weight: 500;
+}
+
+.note-ambient-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+  padding-top: 0.125rem;
+}
+
+.note-ambient-state {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 1.75rem 1rem;
+  color: hsl(var(--muted-foreground));
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  text-align: center;
+}
+
+.note-ambient-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 0.75rem;
+}
+
+.note-ambient-skeleton-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding-bottom: 0.65rem;
+  border-bottom: 1px solid hsl(var(--border) / 45%);
+}
+
+.note-ambient-skeleton-bar {
+  height: 0.625rem;
+  width: 68%;
+  border-radius: 4px;
+  background-color: hsl(var(--muted));
+}
+
+.note-ambient-skeleton-bar-wide {
+  width: 92%;
+}

@@ -119,14 +119,15 @@ describe('template gallery dialog', () => {
     fireEvent.change(screen.getByLabelText('设为课程默认（留空取消）'), { target: { value: '数学' } });
     fireEvent.change(screen.getByLabelText('预设课程'), { target: { value: '数学' } });
     fireEvent.change(screen.getByLabelText('预设章节'), { target: { value: '模板章节' } });
-    fireEvent.change(screen.getByLabelText('预设掌握状态'), { target: { value: 'learning' } });
+    fireEvent.click(screen.getByLabelText('预设掌握状态'));
+    fireEvent.click(await screen.findByText('学习中'));
     fireEvent.change(screen.getByLabelText('预设复习日期'), { target: { value: '2026-09-25' } });
     fireEvent.click(screen.getByRole('button', { name: '保存个人模板' }));
     expect(await screen.findByText('数学 默认')).toBeInTheDocument();
     view.unmount();
 
     const onSave = vi.fn().mockResolvedValue(true);
-    render(<NoteLearningPropsFields noteId="preset-note" value={{ study_course: '数学', study_mastery: '旧值', status: 'legacy' }} onSave={onSave} />);
+    render(<NoteLearningPropsFields noteId="preset-note" value={{ study_course: '数学', status: 'legacy' }} onSave={onSave} />);
     fireEvent.change(screen.getByLabelText('章节'), { target: { value: '我的章节草稿' } });
     const details = screen.getByText('从个人模板填入属性预设').closest('details')!;
     details.open = true;
@@ -138,7 +139,7 @@ describe('template gallery dialog', () => {
     expect(onSave).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '保存学习属性' }));
     await waitFor(() => expect(onSave).toHaveBeenCalledWith({
-      study_course: '数学', study_mastery: '旧值', status: 'legacy', study_chapter: '我的章节草稿', study_review_date: '2026-09-25',
+      study_course: '数学', study_mastery: 'learning', status: 'legacy', study_chapter: '我的章节草稿', study_review_date: '2026-09-25',
     }));
   });
 });

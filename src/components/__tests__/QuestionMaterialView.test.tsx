@@ -2,9 +2,18 @@ import React from 'react';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
+const { invokeMock, loadQuestionImageUrlsMock } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+  loadQuestionImageUrlsMock: vi.fn(async (imgs: Array<{ id: string }>) =>
+    Object.fromEntries(imgs.map((img) => [img.id, `blob:${img.id}`])),
+  ),
+}));
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
+}));
+vi.mock('@/components/questionImageLoader', () => ({
+  QUESTION_IMAGE_LOAD_ERROR: '__error__',
+  loadQuestionImageUrls: (imgs: Array<{ id: string }>) => loadQuestionImageUrlsMock(imgs),
 }));
 
 import {
@@ -17,6 +26,7 @@ import type { Question, QuestionMaterial } from '@/api/questionBankApi';
 afterEach(() => {
   cleanup();
   invokeMock.mockReset();
+  loadQuestionImageUrlsMock.mockClear();
 });
 
 const material: QuestionMaterial = {
@@ -134,6 +144,28 @@ describe('QuestionMaterialView', () => {
     );
 
     expect(screen.getByLabelText('编辑共享材料')).toHaveValue('其他设备的新内容');
+  });
+
+  it('hides answer/source material images before reveal and displays answer images when canRevealAnswer=true (case-insensitive)', async () => {
+    const materialWithRoles: QuestionMaterial = {
+      ...material,
+      id: 'qmat_roles',
+      images: [
+        { id: 'img_mat', name: 'stem-diagram.png', mime: 'image/png', hash: 'h1', role: 'material' },
+        { id: 'img_ans', name: 'answer-plot.png', mime: 'image/png', hash: 'h2', role: 'Answer' as never },
+        { id: 'img_src', name: 'raw-page.png', mime: 'image/png', hash: 'h3', role: 'Source' as never },
+      ],
+    };
+
+    const { rerender } = render(<QuestionMaterialView materials={[materialWithRoles]} />);
+    await waitFor(() => expect(screen.getByAltText('stem-diagram.png')).toBeInTheDocument());
+    expect(screen.queryByAltText('answer-plot.png')).toBeNull();
+    expect(screen.queryByAltText('raw-page.png')).toBeNull();
+
+    rerender(<QuestionMaterialView materials={[materialWithRoles]} canRevealAnswer />);
+    await waitFor(() => expect(screen.getByAltText('answer-plot.png')).toBeInTheDocument());
+    expect(screen.getByAltText('stem-diagram.png')).toBeInTheDocument();
+    expect(screen.queryByAltText('raw-page.png')).toBeNull();
   });
 });
 

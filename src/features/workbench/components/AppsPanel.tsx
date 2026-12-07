@@ -47,8 +47,9 @@ import { closeAppsPanel, useAppsPanelOpen } from './appsPanelStore';
 import { useLiquidGlassLens, WallpaperReplica } from '../core/liquidGlassLens';
 import { hasWorkbenchAppIcon, WorkbenchAppIcon } from './WorkbenchAppIcon';
 import './AppsPanel.css';
-import { resolveBrowserLaunchability } from '@/features/browser/gates';
+import { resolveBrowserLaunchability } from '@/features/browser';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
 
 /** 避免静态依赖 apps/browser/register（该模块仅在 Workbench 装配期懒加载）。 */
 const BROWSER_APP_TYPE_ID = 'browser';
@@ -198,7 +199,9 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
   const searching = query.trim().length > 0;
   const contentSearchReady = query.trim().length >= 1;
 
-  const [browserDiscoverable, setBrowserDiscoverable] = useState(true);
+  const [browserDiscoverable, setBrowserDiscoverable] = useState(
+    () => !isMobilePlatform() && !isWebUiShell(),
+  );
   useEffect(() => {
     if (!open && !rendered) return;
     let cancelled = false;

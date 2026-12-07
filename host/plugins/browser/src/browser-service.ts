@@ -4,9 +4,11 @@
 
 import { randomUUID, webcrypto } from 'node:crypto';
 import { mkdirSync, unlinkSync } from 'node:fs';
+import { lstat, readFile } from 'node:fs/promises';
 import type {
-  BrowserDownloadObservation, BrowserPendingHandoffState,
-  BrowserResumeAgentControlResult, BrowserSessionState,
+  BrowserAcademicMetadata, BrowserCaptureVideoMomentResult, BrowserDownloadObservation,
+  BrowserPendingHandoffState, BrowserResumeAgentControlResult, BrowserSessionState,
+  BrowserSharedTabState, BrowserVideoControlResult,
 } from '../../../../contracts/ipc/generated/L19-mcp-browser.ts';
 import type {
   BrowserRemoteInputEvent, BrowserScreenshotOptions, BrowserScreenshotResult,
@@ -72,20 +74,27 @@ export interface BrowserSavePageResult {
   ok: boolean;
   vfsPath?: string | null;
   documentId?: string | null;
+  fileId?: string | null;
   url: string;
   title: string;
   trustOrigin: 'web_untrusted';
   indexed: boolean;
+  disposition?: 'created' | 'restored' | 'deduplicated';
+  pdfUrl?: string | null;
+  bibtex?: string | null;
+  doi?: string | null;
+  academicMetadata?: BrowserAcademicMetadata | null;
   chars?: number;
   error?: string | null;
 }
 
 export interface BrowserImportDownloadRequest {
   sessionId: string;
-  chatSessionId: string;
+  chatSessionId?: string | null;
   downloadId?: string | null;
   folderId?: string | null;
   title?: string | null;
+  trustedUiImport?: boolean;
 }
 
 export interface BrowserImportDownloadResult {
@@ -99,7 +108,7 @@ export interface BrowserImportDownloadResult {
   error?: string | null;
 }
 
-/** W6 `learning-bridge.ts` delegate interface for direct VFS page save and download import. */
+/** `learning-bridge.ts` delegate interface for direct VFS page save and download import. */
 export interface BrowserLearningBridge {
   savePageToVfs(request: BrowserSavePageRequest): Promise<BrowserSavePageResult>;
   importDownloadToVfs(request: BrowserImportDownloadRequest): Promise<BrowserImportDownloadResult>;
@@ -144,7 +153,9 @@ export interface BrowserServiceOptions {
   resolver?: AgentHostResolver | null;
   /** Artifact root resolver (chat runtime). Downloads stay user-owned while null. */
   artifactRoot?: ((chatSessionId: string) => Promise<string>) | null;
-  /** Optional W6 learning bridge delegate for `browser_save_page` / `browser_import_download`. */
+  /** Optional native download cancellation callback invoked when `onDownloadRequested` rejects a download. */
+  cancelDownload?: ((info: { url: string; filename: string; savePath: string | null }) => Promise<void> | void) | null;
+  /** Optional learning bridge delegate for `browser_save_page` / `browser_import_download`. */
   learningBridge?: BrowserLearningBridge | null;
   now?: () => Date;
 }
@@ -223,6 +234,52 @@ function isRemoteHumanInteraction(event: BrowserRemoteInputEvent): boolean {
   return type === 'mousePressed' || type === 'mouseWheel' || type === 'keyDown' || type === 'insertText';
 }
 
+export function buildCanonicalVideoTimestampUrl(rawUrl: string, currentTimeSec: number): string {
+  if (typeof rawUrl !== 'string' || rawUrl.trim() === '') return '';
+  const sec = Math.max(0, Math.floor(Number.isFinite(currentTimeSec) ? currentTimeSec : 0));
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return rawUrl;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return rawUrl;
+  const host = parsed.hostname.toLowerCase();
+
+  if (
+    host === 'youtube.com'
+    || host === 'www.youtube.com'
+    || host === 'm.youtube.com'
+    || host === 'youtu.be'
+  ) {
+    parsed.searchParams.set('t', `${sec}s`);
+    return parsed.toString();
+  }
+
+  if (
+    host === 'bilibili.com'
+    || host === 'www.bilibili.com'
+    || host === 'm.bilibili.com'
+  ) {
+    parsed.searchParams.set('t', String(sec));
+    return parsed.toString();
+  }
+
+  // Preserve SPA hash-router paths (e.g. icourse163 `#/learn/content?...`) by appending `t` inside hash query.
+  if (parsed.hash.startsWith('#/')) {
+    const hashBody = parsed.hash.slice(1);
+    const qIndex = hashBody.indexOf('?');
+    const routePath = qIndex >= 0 ? hashBody.slice(0, qIndex) : hashBody;
+    const params = new URLSearchParams(qIndex >= 0 ? hashBody.slice(qIndex + 1) : '');
+    params.set('t', String(sec));
+    parsed.hash = `#${routePath}?${params.toString()}`;
+    return parsed.toString();
+  }
+
+  parsed.hash = `t=${sec}`;
+  return parsed.toString();
+}
+
 export class BrowserRuntimeService {
   private readonly db: BrowserDatabase;
   private readonly settings: SettingsStore;
@@ -248,12 +305,21 @@ export class BrowserRuntimeService {
   private readonly factsTracker: BrowserHostFactsTracker;
   private readonly factsByChatSession = new Map<string, BrowserHostFacts>();
   private readonly pendingDownloadsByUrl = new Map<string, Promise<void>>();
-  private readonly localAccessGrants = new Map<string, { origin: string; scope: 'session' | 'once'; grantedAt: string }>();
+  private readonly localAccessGrants = new Map<string, {
+    origin: string;
+    scope: 'session' | 'once';
+    netScope: 'loopback' | 'local';
+    grantedAt: string;
+  }>();
+  private readonly pendingOnceRevokeOrigins = new Set<string>();
   private readonly consumedHandoffIds = new Set<string>();
+  private readonly sharedTabsBySession = new Map<string, Map<string, BrowserSharedTabState>>();
+  private lifecycleChain: Promise<void> = Promise.resolve();
   private resumeChain: Promise<void> = Promise.resolve();
   private takeoverGeneration = 0;
   private sessionMode: BrowserFactsMode = 'interactive';
   private unsubscribe: (() => void) | null = null;
+  private readonly cancelDownloadCallback: ((info: { url: string; filename: string; savePath: string | null }) => Promise<void> | void) | null;
 
   constructor(options: BrowserServiceOptions) {
     this.db = options.db;
@@ -265,6 +331,7 @@ export class BrowserRuntimeService {
     this.logLine = options.log ?? (() => undefined);
     this.now = options.now ?? (() => new Date());
     this.artifactRootResolver = options.artifactRoot ?? null;
+    this.cancelDownloadCallback = options.cancelDownload ?? null;
     this.learningBridge = options.learningBridge ?? null;
     this.factsTracker = new BrowserHostFactsTracker(this.now);
     this.downloads = new DownloadRuntime({
@@ -273,6 +340,11 @@ export class BrowserRuntimeService {
       logWarn: message => { this.logWarn(message); },
       createDirAll: path => { mkdirSync(path, { recursive: true }); },
       removeFile: path => { unlinkSync(path); },
+      statFile: async targetPath => {
+        const s = await lstat(targetPath);
+        return { size: s.size, isFile: s.isFile(), isSymbolicLink: s.isSymbolicLink() };
+      },
+      readFile: async targetPath => new Uint8Array(await readFile(targetPath)),
     });
     const surface = options.surface;
     const shellResolver = surface?.resolveAgentHost === undefined
@@ -292,11 +364,11 @@ export class BrowserRuntimeService {
   /** Subscribe native callbacks when the surface appears after construction. */
   attachSurface(surface: BrowserSurfaceHost): void {
     this.unsubscribe?.();
-    this.unsubscribe = surface.subscribe({
-      pageFinished: url => { void this.onPageFinished(url); },
-      titleChanged: (title, url) => { void this.onTitleChanged(title, url); },
-      navigationBlocked: (url, reason) => { void this.onNavigationBlocked(url, reason); },
-      downloadStarted: (url, filename, savePath) => {
+    const callbacks = {
+      pageFinished: (url: string) => { void this.onPageFinished(url); },
+      titleChanged: (title: string, url: string | null) => { void this.onTitleChanged(title, url); },
+      navigationBlocked: (url: string, reason: string) => { void this.onNavigationBlocked(url, reason); },
+      downloadStarted: (url: string, filename: string, savePath?: string | null) => {
         const activeId = this.session?.id;
         if (activeId === undefined) return;
         const previous = this.pendingDownloadsByUrl.get(url) ?? Promise.resolve();
@@ -309,7 +381,7 @@ export class BrowserRuntimeService {
           });
         this.pendingDownloadsByUrl.set(url, next);
       },
-      downloadFinished: (url, path, success) => {
+      downloadFinished: (url: string, path: string | null, success: boolean) => {
         const previous = this.pendingDownloadsByUrl.get(url);
         if (previous !== undefined) {
           void previous.finally(() => {
@@ -324,7 +396,48 @@ export class BrowserRuntimeService {
           this.recordChatSessionFacts();
         }
       },
-    });
+      contextMenuLearningAction: (payload: {
+        action: string;
+        selectionText: string;
+        selectionMarkdown?: string | null;
+        highlightUrl?: string | null;
+        pageUrl?: string | null;
+        pageTitle?: string | null;
+        url?: string | null;
+        title?: string | null;
+      }) => {
+        const resolvedPageUrl = payload.pageUrl ?? payload.url ?? this.session?.url ?? null;
+        const resolvedPageTitle = payload.pageTitle ?? payload.title ?? this.session?.title ?? null;
+        this.emitEvent('browser:context-menu-learning-action', {
+          browserSessionId: this.session?.id ?? null,
+          action: payload.action,
+          selectionText: payload.selectionText,
+          ...(typeof payload.selectionMarkdown === 'string' ? { selectionMarkdown: payload.selectionMarkdown } : {}),
+          ...(typeof payload.highlightUrl === 'string' ? { highlightUrl: payload.highlightUrl } : {}),
+          pageUrl: resolvedPageUrl,
+          pageTitle: resolvedPageTitle,
+          url: resolvedPageUrl,
+          title: resolvedPageTitle,
+          at: eventAt(this.now),
+        });
+      },
+      tabOpened: (payload: {
+        tabId: string;
+        url: string;
+        title?: string | null;
+        openerTabId?: string | null;
+      }) => {
+        this.emitEvent('browser:tab-opened', {
+          sessionId: this.session?.id ?? null,
+          tabId: payload.tabId,
+          url: payload.url,
+          title: payload.title ?? null,
+          openerTabId: payload.openerTabId ?? null,
+          at: eventAt(this.now),
+        });
+      },
+    };
+    this.unsubscribe = surface.subscribe(callbacks);
   }
 
   dispose(): void {
@@ -336,31 +449,31 @@ export class BrowserRuntimeService {
     }
   }
 
-  /** Register or replace the W6 `learning-bridge.ts` delegate at runtime. */
+  /** Register or replace the `learning-bridge.ts` delegate at runtime. */
   setLearningBridge(bridge: BrowserLearningBridge | null): void {
     this.learningBridge = bridge;
   }
 
-  /** Expose the verified download runtime for W6 `learning-bridge.ts` wiring. */
+  /** Expose the verified download runtime for `learning-bridge.ts` wiring. */
   downloadRuntime(): DownloadRuntime {
     return this.downloads;
   }
 
   /**
    * Grant exact-origin local/loopback access (`scope: 'session' | 'once'`), rejecting wildcards
-   * and unspecified addresses via `validateLocalAccessGrant`.
+   * and unspecified addresses via `validateLocalAccessGrant`, and forwarding to the native surface.
    */
-  grantLocalAccess(
+  async grantLocalAccess(
     origin: string,
     scope: 'session' | 'once',
-  ): { ok: boolean; grantedOrigin?: string; error?: string } {
+  ): Promise<{ ok: boolean; grantedOrigin?: string; error?: string }> {
     let parsed: URL;
     try {
       parsed = new URL(origin.trim());
     } catch {
       return { ok: false, error: 'invalid_origin: must be an exact http/https origin' };
     }
-    const netScope = isLoopbackHost(parsed.hostname) ? 'loopback' : 'local';
+    const netScope: 'loopback' | 'local' = isLoopbackHost(parsed.hostname) ? 'loopback' : 'local';
     const check = validateLocalAccessGrant(origin, netScope);
     if (!check.ok) {
       return { ok: false, error: `${check.reason}: ${origin}` };
@@ -369,8 +482,19 @@ export class BrowserRuntimeService {
     this.localAccessGrants.set(grantedOrigin, {
       origin: grantedOrigin,
       scope,
+      netScope,
       grantedAt: eventAt(this.now),
     });
+    const surfaceWithGrant = this.surface as (BrowserSurfaceHost & {
+      grantLocalAccess?: (origin: string, scope: 'loopback' | 'local') => Promise<unknown>;
+    }) | null;
+    if (surfaceWithGrant !== null && typeof surfaceWithGrant.grantLocalAccess === 'function') {
+      try {
+        await surfaceWithGrant.grantLocalAccess(grantedOrigin, netScope);
+      } catch (error) {
+        this.logWarn(`[browser] surface.grantLocalAccess failed for ${grantedOrigin}: ${String(error)}`);
+      }
+    }
     this.emitEvent('browser:local-access-granted', {
       origin: grantedOrigin,
       scope,
@@ -379,12 +503,55 @@ export class BrowserRuntimeService {
     return { ok: true, grantedOrigin };
   }
 
-  /** Capture a cropped viewport region as a data URL for Point & Prompt. */
+  async revokeLocalAccess(origin: string): Promise<void> {
+    this.localAccessGrants.delete(origin);
+    const surfaceWithGrant = this.surface as (BrowserSurfaceHost & {
+      revokeLocalAccess?: (origin: string) => Promise<unknown>;
+    }) | null;
+    if (surfaceWithGrant !== null && typeof surfaceWithGrant.revokeLocalAccess === 'function') {
+      try {
+        await surfaceWithGrant.revokeLocalAccess(origin);
+      } catch (error) {
+        this.logWarn(`[browser] surface.revokeLocalAccess failed for ${origin}: ${String(error)}`);
+      }
+    }
+  }
+
+  /** Capture a cropped viewport region (or full viewport when rect is omitted) for Point & Prompt. */
   async captureRegion(
     sessionId: string | null,
-    rect: { x: number; y: number; width: number; height: number },
-  ): Promise<{ ok: boolean; imageDataUrl?: string; nodeSummary?: string; error?: string }> {
+    rect?: { x: number; y: number; width: number; height: number } | null,
+  ): Promise<{
+    ok: boolean;
+    imageDataUrl?: string;
+    width?: number;
+    height?: number;
+    nodeSummary?: string;
+    semanticMarkdown?: string;
+    rawTexList?: string[];
+    codeBlocks?: string[];
+    snappedRect?: { x: number; y: number; width: number; height: number };
+    error?: string;
+  }> {
     await this.assertGatesOpen();
+    const active = sessionId !== null && sessionId !== ''
+      ? this.requireSession(sessionId)
+      : this.requireActiveSession();
+
+    if (rect === undefined || rect === null) {
+      const fullShot = await this.screenshot(active.id, { fullPage: false, annotate: false });
+      if (!fullShot.available || !fullShot.dataBase64) {
+        return {
+          ok: false,
+          error: 'reason' in fullShot ? fullShot.reason : 'screenshot unavailable',
+        };
+      }
+      return {
+        ok: true,
+        imageDataUrl: `data:${fullShot.mimeType};base64,${fullShot.dataBase64}`,
+      };
+    }
+
     if (
       !Number.isFinite(rect.x) || !Number.isFinite(rect.y)
       || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)
@@ -392,28 +559,495 @@ export class BrowserRuntimeService {
     ) {
       return { ok: false, error: 'invalid_region: rect must have positive finite width and height' };
     }
+
+    const extendedSurface = this.surface as (BrowserSurfaceHost & {
+      captureRegion?: (
+        r: { x: number; y: number; width: number; height: number },
+        opts?: { quality?: number; maxWidth?: number },
+      ) => Promise<JsonValue>;
+      getNodeForLocation?: (x: number, y: number) => Promise<JsonValue>;
+    }) | null;
+
+    let imageDataUrl: string | undefined;
+    let capturedWidth: number | undefined;
+    let capturedHeight: number | undefined;
+    let semanticMarkdown: string | undefined;
+    let rawTexList: string[] | undefined;
+    let codeBlocks: string[] | undefined;
+    let snappedRect: { x: number; y: number; width: number; height: number } | undefined;
+    if (extendedSurface !== null && typeof extendedSurface.captureRegion === 'function') {
+      try {
+        const raw = await extendedSurface.captureRegion(rect, { maxWidth: 1024 });
+        if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+          const obj = raw as Record<string, JsonValue>;
+          if (typeof obj.imageDataUrl === 'string' && obj.imageDataUrl !== '') {
+            imageDataUrl = obj.imageDataUrl;
+          } else if (typeof obj.dataBase64 === 'string' && obj.dataBase64 !== '') {
+            const mime = typeof obj.mimeType === 'string' ? obj.mimeType : 'image/png';
+            imageDataUrl = `data:${mime};base64,${obj.dataBase64}`;
+          }
+          if (typeof obj.width === 'number' && Number.isFinite(obj.width) && obj.width > 0) {
+            capturedWidth = Math.round(obj.width);
+          }
+          if (typeof obj.height === 'number' && Number.isFinite(obj.height) && obj.height > 0) {
+            capturedHeight = Math.round(obj.height);
+          }
+          if (typeof obj.semanticMarkdown === 'string' && obj.semanticMarkdown.trim() !== '') {
+            semanticMarkdown = obj.semanticMarkdown.trim();
+          }
+          if (Array.isArray(obj.rawTexList)) {
+            rawTexList = obj.rawTexList.filter((item): item is string => typeof item === 'string' && item.trim() !== '');
+          }
+          if (Array.isArray(obj.codeBlocks)) {
+            codeBlocks = obj.codeBlocks.filter((item): item is string => typeof item === 'string' && item.trim() !== '');
+          }
+          if (obj.snappedRect !== null && typeof obj.snappedRect === 'object' && !Array.isArray(obj.snappedRect)) {
+            const sr = obj.snappedRect as Record<string, JsonValue>;
+            if (typeof sr.x === 'number' && typeof sr.y === 'number' && typeof sr.width === 'number' && typeof sr.height === 'number') {
+              snappedRect = { x: sr.x, y: sr.y, width: sr.width, height: sr.height };
+            }
+          }
+        }
+      } catch (error) {
+        this.logWarn(`[browser] surface.captureRegion failed, falling back to screenshot: ${String(error)}`);
+      }
+    }
+
+    if (imageDataUrl === undefined) {
+      const region: [number, number, number, number] = [
+        rect.x,
+        rect.y,
+        rect.x + rect.width,
+        rect.y + rect.height,
+      ];
+      const shot = await this.screenshot(active.id, {
+        region,
+      } as BrowserScreenshotOptions);
+      if (!shot.available || !shot.dataBase64) {
+        return {
+          ok: false,
+          error: 'reason' in shot ? shot.reason : 'screenshot unavailable',
+        };
+      }
+      imageDataUrl = `data:${shot.mimeType};base64,${shot.dataBase64}`;
+    }
+
+    let nodeSummary: string | undefined;
+    if (extendedSurface !== null && typeof extendedSurface.getNodeForLocation === 'function') {
+      try {
+        const cx = Math.round(rect.x + rect.width / 2);
+        const cy = Math.round(rect.y + rect.height / 2);
+        const nodeInfo = await extendedSurface.getNodeForLocation(cx, cy);
+        if (typeof nodeInfo === 'string' && nodeInfo.trim() !== '') {
+          nodeSummary = nodeInfo.replace(/\s*\[(?:ref=)?e\d+\]/gi, '').trim();
+        } else if (nodeInfo !== null && typeof nodeInfo === 'object' && !Array.isArray(nodeInfo)) {
+          const rec = nodeInfo as Record<string, JsonValue>;
+          const parts = [
+            typeof rec.role === 'string' ? rec.role : (typeof rec.tagName === 'string' ? rec.tagName.toLowerCase() : ''),
+            typeof rec.name === 'string' && rec.name.trim() !== ''
+              ? `"${rec.name.trim()}"`
+              : (typeof rec.text === 'string' && rec.text.trim() !== '' ? `"${rec.text.trim().slice(0, 120)}"` : ''),
+          ].filter(Boolean);
+          if (parts.length > 0) nodeSummary = parts.join(' ');
+          if (semanticMarkdown === undefined && typeof rec.text === 'string' && rec.text.trim() !== '') {
+            semanticMarkdown = rec.text.trim();
+          }
+        }
+      } catch (error) {
+        this.logWarn(`[browser] getNodeForLocation failed: ${String(error)}`);
+      }
+    }
+
+    return {
+      ok: true,
+      imageDataUrl,
+      width: capturedWidth ?? Math.round(rect.width),
+      height: capturedHeight ?? Math.round(rect.height),
+      ...(nodeSummary !== undefined && nodeSummary !== '' ? { nodeSummary } : {}),
+      ...(semanticMarkdown !== undefined ? { semanticMarkdown } : {}),
+      ...(rawTexList !== undefined && rawTexList.length > 0 ? { rawTexList } : {}),
+      ...(codeBlocks !== undefined && codeBlocks.length > 0 ? { codeBlocks } : {}),
+      ...(snappedRect !== undefined ? { snappedRect } : {}),
+    };
+  }
+
+  /** Control or inspect the primary HTML5 `<video>` element on the active page. */
+  async videoControl(
+    sessionId: string | null,
+    options: {
+      action: 'inspect' | 'seek' | 'set_rate' | 'toggle_play' | 'play' | 'pause';
+      timeSec?: number | null;
+      playbackRate?: number | null;
+    },
+  ): Promise<BrowserVideoControlResult> {
+    await this.assertGatesOpen();
     const active = sessionId !== null && sessionId !== ''
       ? this.requireSession(sessionId)
       : this.requireActiveSession();
-    const region: [number, number, number, number] = [
-      rect.x,
-      rect.y,
-      rect.x + rect.width,
-      rect.y + rect.height,
-    ];
-    const shot = await this.screenshot(active.id, {
-      region,
-    } as BrowserScreenshotOptions);
-    if (!shot.available || !shot.dataBase64) {
+    const surface = this.surface as (BrowserSurfaceHost & {
+      videoControl?: (opts: {
+        action: 'inspect' | 'seek' | 'set_rate' | 'toggle_play';
+        timeSec?: number;
+        playbackRate?: number;
+      }) => Promise<JsonValue>;
+    }) | null;
+    if (surface === null || typeof surface.videoControl !== 'function') {
       return {
         ok: false,
-        error: 'reason' in shot ? shot.reason : 'screenshot unavailable',
+        found: false,
+        hasVideo: false,
+        error: 'BRIDGE_UNSUPPORTED: videoControl is unavailable on this browser surface',
       };
     }
+
+    const normalizeVideoResult = (raw: JsonValue): BrowserVideoControlResult => {
+      const rec = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+        ? raw as Record<string, JsonValue>
+        : {};
+      const ok = rec.ok === true;
+      const found = typeof rec.found === 'boolean'
+        ? rec.found
+        : (typeof rec.hasVideo === 'boolean' ? rec.hasVideo : ok);
+      const currentTime = typeof rec.currentTime === 'number' && Number.isFinite(rec.currentTime)
+        ? rec.currentTime
+        : undefined;
+      const duration = typeof rec.duration === 'number' && Number.isFinite(rec.duration)
+        ? rec.duration
+        : undefined;
+      const paused = typeof rec.paused === 'boolean' ? rec.paused : undefined;
+      const playbackRate = typeof rec.playbackRate === 'number' && Number.isFinite(rec.playbackRate)
+        ? rec.playbackRate
+        : undefined;
+      const videoWidth = typeof rec.videoWidth === 'number' && Number.isFinite(rec.videoWidth)
+        ? rec.videoWidth
+        : undefined;
+      const videoHeight = typeof rec.videoHeight === 'number' && Number.isFinite(rec.videoHeight)
+        ? rec.videoHeight
+        : undefined;
+      const rawRect = rec.rect !== null && typeof rec.rect === 'object' && !Array.isArray(rec.rect)
+        ? rec.rect as Record<string, JsonValue>
+        : null;
+      const rect = rawRect !== null
+        && typeof rawRect.x === 'number'
+        && typeof rawRect.y === 'number'
+        && typeof rawRect.width === 'number'
+        && typeof rawRect.height === 'number'
+        ? { x: rawRect.x, y: rawRect.y, width: rawRect.width, height: rawRect.height }
+        : undefined;
+      const activeCaptionText = typeof rec.activeCaptionText === 'string'
+        ? rec.activeCaptionText
+        : (rec.activeCaptionText === null ? null : undefined);
+      const reason = typeof rec.reason === 'string' ? rec.reason : undefined;
+      const error = typeof rec.error === 'string'
+        ? rec.error
+        : (!ok && reason !== undefined ? reason : undefined);
+      return {
+        ok,
+        found,
+        hasVideo: found,
+        action: typeof rec.action === 'string' ? rec.action : options.action,
+        ...(currentTime !== undefined ? { currentTime } : {}),
+        ...(duration !== undefined ? { duration } : {}),
+        ...(paused !== undefined ? { paused } : {}),
+        ...(playbackRate !== undefined ? { playbackRate } : {}),
+        ...(videoWidth !== undefined ? { videoWidth } : {}),
+        ...(videoHeight !== undefined ? { videoHeight } : {}),
+        ...(rect !== undefined ? { rect } : {}),
+        ...(activeCaptionText !== undefined ? { activeCaptionText } : {}),
+        pageUrl: typeof rec.pageUrl === 'string' && rec.pageUrl !== '' ? rec.pageUrl : active.url,
+        pageTitle: typeof rec.pageTitle === 'string' && rec.pageTitle !== '' ? rec.pageTitle : active.title,
+        ...(reason !== undefined ? { reason } : {}),
+        ...(error !== undefined ? { error } : {}),
+      };
+    };
+
+    try {
+      if (options.action === 'play' || options.action === 'pause') {
+        const inspected = normalizeVideoResult(await surface.videoControl({ action: 'inspect' }));
+        if (!inspected.ok || inspected.hasVideo === false) {
+          return inspected;
+        }
+        const shouldToggle = (options.action === 'play' && inspected.paused === true)
+          || (options.action === 'pause' && inspected.paused === false);
+        if (!shouldToggle) {
+          return { ...inspected, action: options.action };
+        }
+        const toggled = normalizeVideoResult(await surface.videoControl({ action: 'toggle_play' }));
+        return { ...toggled, action: options.action };
+      }
+
+      const raw = await surface.videoControl({
+        action: options.action,
+        ...(typeof options.timeSec === 'number' && Number.isFinite(options.timeSec)
+          ? { timeSec: options.timeSec }
+          : {}),
+        ...(typeof options.playbackRate === 'number' && Number.isFinite(options.playbackRate)
+          ? { playbackRate: options.playbackRate }
+          : {}),
+      });
+      return normalizeVideoResult(raw);
+    } catch (error) {
+      return {
+        ok: false,
+        found: false,
+        hasVideo: false,
+        pageUrl: active.url,
+        pageTitle: active.title,
+        error: surfaceErrorText(error),
+      };
+    }
+  }
+
+  /** Capture a clean video frame with overlay/danmaku hidden + canonical timestamp jump URL. */
+  async captureVideoMoment(
+    sessionId: string | null,
+    options?: {
+      quality?: number | null;
+      maxWidth?: number | null;
+      hideOverlayChrome?: boolean | null;
+    },
+  ): Promise<BrowserCaptureVideoMomentResult> {
+    await this.assertGatesOpen();
+    const active = sessionId !== null && sessionId !== ''
+      ? this.requireSession(sessionId)
+      : this.requireActiveSession();
+    const surface = this.surface as (BrowserSurfaceHost & {
+      captureVideoMoment?: (opts?: {
+        quality?: number;
+        maxWidth?: number;
+        hideOverlayChrome?: boolean;
+      }) => Promise<JsonValue>;
+    }) | null;
+
+    if (surface !== null && typeof surface.captureVideoMoment === 'function') {
+      try {
+        const raw = await surface.captureVideoMoment({
+          ...(typeof options?.quality === 'number' && Number.isFinite(options.quality)
+            ? { quality: options.quality }
+            : {}),
+          ...(typeof options?.maxWidth === 'number' && Number.isFinite(options.maxWidth)
+            ? { maxWidth: options.maxWidth }
+            : {}),
+          ...(typeof options?.hideOverlayChrome === 'boolean'
+            ? { hideOverlayChrome: options.hideOverlayChrome }
+            : {}),
+        });
+        if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+          const rec = raw as Record<string, JsonValue>;
+          const ok = rec.ok === true;
+          const currentTime = typeof rec.currentTime === 'number' && Number.isFinite(rec.currentTime)
+            ? rec.currentTime
+            : 0;
+          const duration = typeof rec.duration === 'number' && Number.isFinite(rec.duration)
+            ? rec.duration
+            : undefined;
+          const pageUrl = typeof rec.pageUrl === 'string' && rec.pageUrl !== '' ? rec.pageUrl : active.url;
+          const pageTitle = typeof rec.pageTitle === 'string' && rec.pageTitle !== '' ? rec.pageTitle : active.title;
+          const imageDataUrl = typeof rec.imageDataUrl === 'string' && rec.imageDataUrl !== ''
+            ? rec.imageDataUrl
+            : undefined;
+          const reason = typeof rec.reason === 'string' ? rec.reason : undefined;
+          const drmProtected = rec.drmProtected === true || (reason !== undefined && /drm|eme|protected/i.test(reason));
+          const canonicalTimestampUrl = typeof rec.canonicalTimestampUrl === 'string' && rec.canonicalTimestampUrl !== ''
+            ? rec.canonicalTimestampUrl
+            : buildCanonicalVideoTimestampUrl(pageUrl, currentTime);
+          return {
+            ok: ok && imageDataUrl !== undefined,
+            ...(imageDataUrl !== undefined ? { imageDataUrl } : {}),
+            currentTime,
+            ...(duration !== undefined ? { duration } : {}),
+            ...(typeof rec.paused === 'boolean' ? { paused: rec.paused } : {}),
+            ...(typeof rec.playbackRate === 'number' && Number.isFinite(rec.playbackRate)
+              ? { playbackRate: rec.playbackRate }
+              : {}),
+            pageUrl,
+            pageTitle,
+            canonicalTimestampUrl,
+            ...(typeof rec.activeCaptionText === 'string' || rec.activeCaptionText === null
+              ? { activeCaptionText: rec.activeCaptionText as string | null }
+              : {}),
+            ...(typeof rec.width === 'number' && Number.isFinite(rec.width) ? { width: rec.width } : {}),
+            ...(typeof rec.height === 'number' && Number.isFinite(rec.height) ? { height: rec.height } : {}),
+            ...(drmProtected ? { drmProtected: true } : {}),
+            ...(reason !== undefined ? { reason } : {}),
+            ...(typeof rec.error === 'string'
+              ? { error: rec.error }
+              : (!ok && reason !== undefined ? { error: reason } : {})),
+          };
+        }
+      } catch (error) {
+        this.logWarn(`[browser] surface.captureVideoMoment failed, falling back to captureRegion: ${String(error)}`);
+      }
+    }
+
+    // Fallback when running against a minimal surface without native captureVideoMoment
+    const inspected = await this.videoControl(active.id, { action: 'inspect' });
+    const captured = await this.captureRegion(active.id, inspected.rect ?? null);
+    if (!captured.ok || !captured.imageDataUrl) {
+      return {
+        ok: false,
+        pageUrl: active.url,
+        pageTitle: active.title,
+        error: captured.error ?? inspected.error ?? 'video moment capture failed',
+      };
+    }
+    const currentTime = inspected.currentTime ?? 0;
+    const pageUrl = inspected.pageUrl ?? active.url;
     return {
       ok: true,
-      imageDataUrl: `data:${shot.mimeType};base64,${shot.dataBase64}`,
+      imageDataUrl: captured.imageDataUrl,
+      currentTime,
+      ...(inspected.duration !== undefined ? { duration: inspected.duration } : {}),
+      ...(inspected.paused !== undefined ? { paused: inspected.paused } : {}),
+      ...(inspected.playbackRate !== undefined ? { playbackRate: inspected.playbackRate } : {}),
+      pageUrl,
+      pageTitle: inspected.pageTitle ?? active.title,
+      canonicalTimestampUrl: buildCanonicalVideoTimestampUrl(pageUrl, currentTime),
+      ...(inspected.activeCaptionText !== undefined ? { activeCaptionText: inspected.activeCaptionText } : {}),
     };
+  }
+
+  async highlightRef(sessionId: string, ref: string): Promise<void> {
+    const surface = this.surface as (BrowserSurfaceHost & {
+      highlightRef?: (r: string) => Promise<unknown>;
+      highlightNode?: (r: string) => Promise<unknown>;
+    }) | null;
+    if (surface === null) return;
+    if (this.session === null || this.session.id !== sessionId) return;
+    try {
+      if (typeof surface.highlightRef === 'function') {
+        await surface.highlightRef(ref);
+      } else if (typeof surface.highlightNode === 'function') {
+        await surface.highlightNode(ref);
+      }
+    } catch (error) {
+      this.logWarn(`[browser] highlightRef(${ref}) failed: ${String(error)}`);
+    }
+  }
+
+  async hideHighlight(sessionId: string): Promise<void> {
+    const surface = this.surface as (BrowserSurfaceHost & {
+      hideHighlight?: (sid?: string) => Promise<unknown>;
+    }) | null;
+    if (surface === null || typeof surface.hideHighlight !== 'function') return;
+    try {
+      await surface.hideHighlight(sessionId);
+    } catch (error) {
+      this.logWarn(`[browser] hideHighlight failed: ${String(error)}`);
+    }
+  }
+
+  async verifyRefSemantics(
+    sessionId: string,
+    params: { ref: string; expectedRole: string; expectedName: string },
+  ): Promise<{ ok: boolean; actualRole?: string; actualName?: string; reason?: string } | null> {
+    await this.bridgeState(sessionId);
+    const surface = this.surface as (BrowserSurfaceHost & {
+      verifyRefSemantics?: (p: { ref: string; expectedRole: string; expectedName: string }) => Promise<JsonValue>;
+    }) | null;
+    if (surface === null || typeof surface.verifyRefSemantics !== 'function') return null;
+    const raw = await surface.verifyRefSemantics(params);
+    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+      const rec = raw as Record<string, JsonValue>;
+      return {
+        ok: rec.ok === true || rec.matched === true,
+        ...(typeof rec.actualRole === 'string' ? { actualRole: rec.actualRole } : {}),
+        ...(typeof rec.actualName === 'string' ? { actualName: rec.actualName } : {}),
+        ...(typeof rec.reason === 'string' ? { reason: rec.reason } : {}),
+      };
+    }
+    return { ok: Boolean(raw) };
+  }
+
+  async hasNewModalDialog(
+    sessionId: string,
+    prevDialogCount = 0,
+  ): Promise<{ hasNew: boolean; currentCount: number; dialogs?: string[] } | null> {
+    await this.bridgeState(sessionId);
+    const surface = this.surface as (BrowserSurfaceHost & {
+      hasNewModalDialog?: (prev: number) => Promise<JsonValue>;
+    }) | null;
+    if (surface === null || typeof surface.hasNewModalDialog !== 'function') return null;
+    const raw = await surface.hasNewModalDialog(prevDialogCount);
+    if (typeof raw === 'boolean') {
+      return { hasNew: raw, currentCount: raw ? prevDialogCount + 1 : prevDialogCount };
+    }
+    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+      const rec = raw as Record<string, JsonValue>;
+      const hasNew = rec.hasNew === true || rec.hasNewDialog === true || rec.opened === true;
+      const currentCount = typeof rec.currentCount === 'number'
+        ? rec.currentCount
+        : (typeof rec.count === 'number' ? rec.count : (hasNew ? prevDialogCount + 1 : prevDialogCount));
+      const dialogs = Array.isArray(rec.dialogs)
+        ? rec.dialogs.filter((d): d is string => typeof d === 'string')
+        : undefined;
+      return { hasNew, currentCount, ...(dialogs !== undefined ? { dialogs } : {}) };
+    }
+    return { hasNew: false, currentCount: prevDialogCount };
+  }
+
+  async screencastAck(payload?: {
+    sessionId?: string | null;
+    frameSeq?: number | null;
+    timestamp?: number | null;
+    frameSessionId?: number | null;
+  }): Promise<JsonValue> {
+    const surface = this.surface as (BrowserSurfaceHost & {
+      screencastAck?: (p?: {
+        sessionId?: string | null;
+        frameSeq?: number | null;
+        timestamp?: number | null;
+        frameSessionId?: number | null;
+      }) => Promise<JsonValue>;
+    }) | null;
+    if (surface === null || typeof surface.screencastAck !== 'function') {
+      return { ok: true, forwarded: false };
+    }
+    return surface.screencastAck(payload);
+  }
+
+  private withLifecycleLock<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.lifecycleChain.then(operation, operation);
+    this.lifecycleChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async reconnectRemote(sessionId?: string | null): Promise<BrowserSessionState> {
+    return this.withLifecycleLock(async () => {
+      await this.assertGatesOpen();
+      await this.syncSurfaceHostMode();
+      const active = sessionId != null && sessionId !== ''
+        ? this.requireSession(sessionId)
+        : this.requireActiveSession();
+      const targetUrl = active.url || 'about:blank';
+      if (this.surface !== null && !this.surface.hasContentWindow()) {
+        return this.openSessionUnlocked({
+          url: targetUrl,
+          chatSessionId: active.chatSessionId,
+          reuseExisting: false,
+          fromAgent: active.controlMode === 'agent',
+        });
+      }
+      return this.snapshotOf(active);
+    });
+  }
+
+  async setModalPlaceholder(
+    sessionId: string,
+    options: { active: boolean; modalOnly?: boolean },
+  ): Promise<JsonValue> {
+    await this.assertGatesOpen();
+    this.requireLiveSurfaceSession(sessionId);
+    const surface = this.surface as (BrowserSurfaceHost & {
+      setModalPlaceholder?: (o: { active: boolean; modalOnly?: boolean }) => Promise<JsonValue>;
+    }) | null;
+    if (surface === null || typeof surface.setModalPlaceholder !== 'function') {
+      return { ok: false, unsupported: true };
+    }
+    return surface.setModalPlaceholder(options);
   }
 
   /** Bounded 1 interactive + at most 1 background headless session pool state. */
@@ -624,6 +1258,16 @@ export class BrowserRuntimeService {
     headless?: boolean | null;
     ephemeral?: boolean | null;
   }): Promise<BrowserSessionState> {
+    return this.withLifecycleLock(() => this.openSessionUnlocked(options));
+  }
+
+  private async openSessionUnlocked(options: {
+    url: string; displayName?: string | null; chatSessionId?: string | null;
+    width?: number | null; height?: number | null; focused?: boolean | null;
+    reuseExisting?: boolean | null; fromAgent?: boolean | null;
+    headless?: boolean | null;
+    ephemeral?: boolean | null;
+  }): Promise<BrowserSessionState> {
     await this.assertGatesOpen();
     await this.syncSurfaceHostMode();
     const allowHttp = this.allowInsecureHttp();
@@ -638,20 +1282,23 @@ export class BrowserRuntimeService {
       && this.surface.hasContentWindow()) {
       const id = this.session.id;
       if (fromAgent
-        && this.session.sharedTab !== null
-        && this.session.sharedTab.kind === 'user_tab'
         && options.chatSessionId !== null
         && options.chatSessionId !== undefined
-        && this.session.sharedTab.chatSessionId !== options.chatSessionId) {
-        throw validation('handoff_unauthorized: active browser tab is shared with another chat session');
+        && (
+          (this.session.sharedTab !== null && this.session.sharedTab.chatSessionId !== options.chatSessionId)
+          || (this.session.chatSessionId !== null && this.session.chatSessionId !== options.chatSessionId)
+        )) {
+        throw validation('handoff_unauthorized: active browser tab is owned or shared with another chat session');
       }
       if (options.headless !== true && this.sessionMode === 'headless') {
-        await this.promoteToInteractive(id);
+        await this.promoteToInteractiveUnlocked(id);
       }
       const previousOwner = this.session.chatSessionId;
       updateReusedDownloadOwner(this.session, fromAgent, options.chatSessionId ?? null);
       if (previousOwner !== this.session.chatSessionId) {
         this.session.revokeShareGrant(this.now());
+        this.sharedTabsBySession.delete(this.session.id);
+        this.factsTracker.reset();
       }
       if (fromAgent) this.setAgentControl();
       else {
@@ -781,7 +1428,7 @@ export class BrowserRuntimeService {
   }
 
   async closeSession(): Promise<void> {
-    await this.closeSessionInner('service');
+    return this.withLifecycleLock(() => this.closeSessionInner('service'));
   }
 
   private async closeSessionInner(reason: string): Promise<void> {
@@ -802,6 +1449,7 @@ export class BrowserRuntimeService {
       return;
     }
     session.markClosed(this.now());
+    this.sharedTabsBySession.delete(session.id);
     if (this.db.isOpen()) {
       try { closeSessionRow(this.db, session.id); }
       catch (error) { this.logWarn(`[browser] close_session db: ${String(error)}`); }
@@ -1103,6 +1751,7 @@ export class BrowserRuntimeService {
     sessionId?: string | null;
     chatSessionId: string;
     tabId?: string | null;
+    tabIds?: string[] | null;
     revoke?: boolean | null;
   }): Promise<BrowserSessionState> {
     await this.assertGatesOpen();
@@ -1115,11 +1764,44 @@ export class BrowserRuntimeService {
       : this.requireActiveSession();
     if (options.revoke === true) {
       this.settlePendingNavigation(session.id);
+      const requestedRevokeIds = [
+        ...(Array.isArray(options.tabIds) ? options.tabIds : []),
+        ...(typeof options.tabId === 'string' && options.tabId.trim() !== '' ? [options.tabId] : []),
+      ]
+        .map(id => id.trim())
+        .filter(Boolean);
+      const existingMap = this.sharedTabsBySession.get(session.id);
+      if (requestedRevokeIds.length > 0 && existingMap !== undefined) {
+        for (const id of requestedRevokeIds) {
+          existingMap.delete(id);
+        }
+        if (existingMap.size > 0) {
+          const fallbackGrant = (session.activeTabId ? existingMap.get(session.activeTabId) : undefined)
+            ?? existingMap.values().next().value!;
+          const synced = session.setShareGrant({
+            kind: 'user_tab',
+            chatSessionId: fallbackGrant.chatSessionId,
+            tabId: fallbackGrant.tabId,
+            origin: fallbackGrant.origin,
+            title: fallbackGrant.title,
+          }, this.now());
+          const state = this.snapshotOf(session);
+          this.emitEvent('browser:tab-share-changed', {
+            sessionId: session.id,
+            sharedTab: synced,
+            sharedTabs: [...existingMap.values()],
+            at: eventAt(this.now),
+          });
+          return state;
+        }
+      }
+      this.sharedTabsBySession.set(session.id, new Map());
       session.revokeShareGrant(this.now());
       const state = this.snapshotOf(session);
       this.emitEvent('browser:tab-share-changed', {
         sessionId: session.id,
         sharedTab: null,
+        sharedTabs: [],
         at: eventAt(this.now),
       });
       return state;
@@ -1132,33 +1814,91 @@ export class BrowserRuntimeService {
       throw validation('browser disabled: agent browser control is off');
     }
     const liveTab = await this.resolveLiveActiveTab(session);
-    if (options.tabId != null && options.tabId !== '' && liveTab.tabId !== options.tabId) {
-      throw validation('handoff_tab_changed: requested tab is not the active browser tab');
+    const explicitBatchIds = Array.isArray(options.tabIds)
+      ? [...new Set(options.tabIds.map(id => id.trim()).filter(Boolean))]
+      : [];
+
+    let targetTabs: BrowserTabInfo[];
+    const replaceSet = explicitBatchIds.length > 0;
+    if (replaceSet) {
+      targetTabs = explicitBatchIds.map((id) => {
+        const matched = liveTab.tabs.find(tab => tab.tabId === id);
+        if (matched === undefined) {
+          throw validation(`handoff_tab_changed: requested tab ${id} is not open in browser`);
+        }
+        return matched;
+      });
+    } else if (options.tabId != null && options.tabId.trim() !== '') {
+      const requestedId = options.tabId.trim();
+      const matched = liveTab.tabs.find(tab => tab.tabId === requestedId);
+      if (matched === undefined) {
+        throw validation('handoff_tab_changed: requested tab is not the active browser tab');
+      }
+      targetTabs = [matched];
+    } else {
+      targetTabs = [{
+        tabId: liveTab.tabId,
+        url: liveTab.url,
+        title: liveTab.title,
+        active: true,
+      }];
     }
-    if (liveTab.url !== 'about:blank') {
-      await this.checkNavigationUrl(liveTab.url, this.allowInsecureHttp(), true);
+
+    const now = this.now();
+    const allowHttp = this.allowInsecureHttp();
+    const validatedGrants: BrowserSharedTabState[] = [];
+    for (const candidate of targetTabs) {
+      if (candidate.url !== 'about:blank') {
+        await this.checkNavigationUrl(candidate.url, allowHttp, true);
+      }
+      const sanitizedOrigin = sanitizeSharedOrigin(candidate.url);
+      if (sanitizedOrigin === null) {
+        throw validation('navigation_blocked: unsupported origin for tab sharing');
+      }
+      validatedGrants.push({
+        kind: 'user_tab',
+        chatSessionId,
+        browserSessionId: session.id,
+        tabId: candidate.tabId,
+        origin: sanitizedOrigin,
+        title: boundSharedTitle(candidate.title),
+        grantedAt: formatTimestamp(now),
+        refEpoch: session.refEpoch,
+      });
     }
-    const sanitizedOrigin = sanitizeSharedOrigin(liveTab.url);
-    if (sanitizedOrigin === null) {
-      throw validation('navigation_blocked: unsupported origin for tab sharing');
+
+    let tabMap = this.sharedTabsBySession.get(session.id);
+    const existingOwner = tabMap?.values().next().value?.chatSessionId
+      ?? (session.sharedTab?.kind === 'user_tab' ? session.sharedTab.chatSessionId : null);
+    if (tabMap === undefined || replaceSet || (existingOwner !== null && existingOwner !== chatSessionId)) {
+      tabMap = new Map<string, BrowserSharedTabState>();
+      this.sharedTabsBySession.set(session.id, tabMap);
     }
+    for (const grant of validatedGrants) {
+      tabMap.set(grant.tabId, grant);
+    }
+
     this.settlePendingNavigation(session.id);
     session.url = liveTab.url;
     session.title = liveTab.title;
-    session.clearManualTakeoverIfNoPendingHandoff(this.now());
+    session.clearManualTakeoverIfNoPendingHandoff(now);
+    const primaryGrant = tabMap.get(liveTab.tabId) ?? validatedGrants[0]!;
     const shared = session.setShareGrant({
       kind: 'user_tab',
       chatSessionId,
-      tabId: liveTab.tabId,
-      origin: sanitizedOrigin,
-      title: liveTab.title,
-    }, this.now());
-    this.factsTracker.recordNavigation(liveTab.url);
+      tabId: primaryGrant.tabId,
+      origin: primaryGrant.origin,
+      title: primaryGrant.title,
+    }, now);
+    for (const candidate of targetTabs) {
+      this.factsTracker.recordNavigation(candidate.url);
+    }
     this.recordChatSessionFacts();
     const state = this.snapshotOf(session);
     this.emitEvent('browser:tab-share-changed', {
       sessionId: session.id,
       sharedTab: shared,
+      sharedTabs: [...tabMap.values()],
       at: eventAt(this.now),
     });
     return state;
@@ -1204,6 +1944,7 @@ export class BrowserRuntimeService {
       const effectiveChatId = boundChatId ?? requestedChatId;
 
       if (options.cancel === true) {
+        this.takeoverGeneration += 1;
         this.settlePendingNavigation(session.id);
         const cancelled = session.cancelPendingHandoff(this.now());
         if (cancelled?.handoffId) {
@@ -1258,7 +1999,15 @@ export class BrowserRuntimeService {
 
       // Revalidate live destination against private-network/DNS/scheme policy before releasing takeover.
       if (liveTab.url !== 'about:blank') {
-        await this.checkNavigationUrl(liveTab.url, this.allowInsecureHttp(), true);
+        try {
+          await this.checkNavigationUrl(liveTab.url, this.allowInsecureHttp(), true);
+        } catch (navError) {
+          const msg = navError instanceof Error ? navError.message : String(navError);
+          if (msg.includes('navigation_blocked')) {
+            void this.onNavigationBlocked(liveTab.url, msg);
+          }
+          throw navError;
+        }
       }
       const finalOrigin = sanitizeSharedOrigin(liveTab.url);
       if (finalOrigin === null) {
@@ -1865,7 +2614,26 @@ export class BrowserRuntimeService {
     const tab = await this.trackAction(() => surface.switchTab!(tabId));
     session.url = tab.url;
     session.title = tab.title;
-    session.invalidateUserShareOnTabOrOriginChange(tab.tabId, tab.url, this.now());
+    const sharedMap = this.sharedTabsBySession.get(session.id);
+    const authorizedGrant = sharedMap?.get(tab.tabId);
+    if (authorizedGrant !== undefined) {
+      const liveOrigin = sanitizeSharedOrigin(tab.url);
+      if (liveOrigin !== null && liveOrigin === authorizedGrant.origin) {
+        const updatedGrant = session.setShareGrant({
+          kind: 'user_tab',
+          chatSessionId: authorizedGrant.chatSessionId,
+          tabId: tab.tabId,
+          origin: authorizedGrant.origin,
+          title: tab.title,
+        }, this.now());
+        sharedMap!.set(tab.tabId, updatedGrant);
+      } else {
+        sharedMap!.delete(tab.tabId);
+        session.invalidateUserShareOnTabOrOriginChange(tab.tabId, tab.url, this.now());
+      }
+    } else {
+      session.invalidateUserShareOnTabOrOriginChange(tab.tabId, tab.url, this.now());
+    }
     if (session.sharedTab !== null && session.sharedTab.kind === 'agent_session') {
       const origin = sanitizeSharedOrigin(tab.url);
       if (origin !== null) {
@@ -1890,8 +2658,23 @@ export class BrowserRuntimeService {
     if (this.surface === null || typeof this.surface.closeTab !== 'function') {
       throw validation('multi-tab management is unsupported on this browser surface');
     }
+    const sharedMapOnClose = this.sharedTabsBySession.get(session.id);
+    sharedMapOnClose?.delete(tabId);
     if (session.sharedTab !== null && session.sharedTab.tabId === tabId && session.sharedTab.kind === 'user_tab') {
-      session.revokeShareGrant(this.now());
+      const remaining = sharedMapOnClose && sharedMapOnClose.size > 0
+        ? sharedMapOnClose.values().next().value!
+        : null;
+      if (remaining !== null) {
+        session.setShareGrant({
+          kind: 'user_tab',
+          chatSessionId: remaining.chatSessionId,
+          tabId: remaining.tabId,
+          origin: remaining.origin,
+          title: remaining.title,
+        }, this.now());
+      } else {
+        session.revokeShareGrant(this.now());
+      }
     }
     const surface = this.surface;
     const raw = await this.trackAction(() => surface.closeTab!(tabId));
@@ -1949,6 +2732,10 @@ export class BrowserRuntimeService {
   }
 
   async promoteToInteractive(sessionId: string): Promise<void> {
+    return this.withLifecycleLock(() => this.promoteToInteractiveUnlocked(sessionId));
+  }
+
+  private async promoteToInteractiveUnlocked(sessionId: string): Promise<void> {
     await this.assertGatesOpen();
     this.requireLiveSurfaceSession(sessionId);
     if (this.surface !== null && typeof this.surface.promoteToInteractive === 'function') {
@@ -2067,9 +2854,33 @@ export class BrowserRuntimeService {
   async onDownloadRequested(
     browserSessionId: string, url: string, originalName: string, savePath?: string | null,
   ): Promise<{ allow: boolean; path: string | null }> {
-    const result = await this.downloads.requested(this.session, browserSessionId, url, originalName, savePath);
+    const normalizedSavePath = savePath ?? null;
+    const result = await this.downloads.requested(this.session, browserSessionId, url, originalName, normalizedSavePath);
+    if (!result.allow) {
+      await this.cancelRejectedDownload(url, originalName, normalizedSavePath);
+    }
     this.recordChatSessionFacts();
     return result;
+  }
+
+  private async cancelRejectedDownload(url: string, filename: string, savePath: string | null): Promise<void> {
+    const surfaceWithCancel = this.surface as (BrowserSurfaceHost & {
+      cancelDownload?: (info: { url?: string; filename?: string; savePath?: string | null }) => Promise<unknown> | unknown;
+    }) | null;
+    if (surfaceWithCancel !== null && typeof surfaceWithCancel.cancelDownload === 'function') {
+      try {
+        await surfaceWithCancel.cancelDownload({ url, filename, savePath });
+      } catch (error) {
+        this.logWarn(`[browser] surface.cancelDownload failed for ${url}: ${String(error)}`);
+      }
+    }
+    if (this.cancelDownloadCallback !== null) {
+      try {
+        await this.cancelDownloadCallback({ url, filename, savePath });
+      } catch (error) {
+        this.logWarn(`[browser] cancelDownloadCallback failed for ${url}: ${String(error)}`);
+      }
+    }
   }
 
   onDownloadFinished(url: string, path: string | null, success: boolean): void {
@@ -2088,12 +2899,25 @@ export class BrowserRuntimeService {
       return;
     }
     if (pending !== null) this.clearNavigation(pending.id);
+    const previousSharedTab = session.sharedTab;
     const pageInitiated = !session.loading && session.url !== url;
     if (pageInitiated) {
       session.pushUrl(url, null, this.now());
       session.markLoaded(null, this.now());
     } else {
       session.markLoaded(url, this.now());
+    }
+    this.reconcileSharedTabsAfterUrlUpdate(session, previousSharedTab);
+    if (this.pendingOnceRevokeOrigins.size > 0) {
+      try {
+        const finishedOrigin = new URL(url).origin;
+        if (this.pendingOnceRevokeOrigins.delete(finishedOrigin)) {
+          this.localAccessGrants.delete(finishedOrigin);
+          void this.revokeLocalAccess(finishedOrigin);
+        }
+      } catch (urlErr) {
+        void urlErr;
+      }
     }
     const state = this.snapshotOf(session);
     this.factsTracker.recordNavigation(state.url);
@@ -2127,10 +2951,12 @@ export class BrowserRuntimeService {
   private async onTitleChanged(title: string, webviewUrl: string | null): Promise<void> {
     const session = this.session;
     if (session === null) return;
+    const previousSharedTab = session.sharedTab;
     const pageUrl = webviewUrl !== null && !session.loading && webviewUrl !== session.url
       ? webviewUrl : null;
     if (pageUrl !== null) session.pushUrl(pageUrl, null, this.now());
     session.setTitle(title, this.now());
+    this.reconcileSharedTabsAfterUrlUpdate(session, previousSharedTab);
     const state = this.snapshotOf(session);
     const navigationPending = this.pending !== null && this.pending.sessionId === state.id;
     if (this.db.isOpen() && !navigationPending) {
@@ -2183,8 +3009,45 @@ export class BrowserRuntimeService {
 
   // ---------------------------------------------------------------- helpers
 
+  private reconcileSharedTabsAfterUrlUpdate(
+    session: BrowserSession,
+    previousSharedTab: BrowserSharedTabState | null,
+  ): void {
+    const tabMap = this.sharedTabsBySession.get(session.id);
+    if (tabMap === undefined) return;
+    if (previousSharedTab !== null && previousSharedTab.kind === 'user_tab' && session.sharedTab === null) {
+      tabMap.delete(previousSharedTab.tabId);
+      if (tabMap.size > 0) {
+        const nextGrant = tabMap.values().next().value!;
+        session.setShareGrant({
+          kind: 'user_tab',
+          chatSessionId: nextGrant.chatSessionId,
+          tabId: nextGrant.tabId,
+          origin: nextGrant.origin,
+          title: nextGrant.title,
+        }, this.now());
+        if (this.surface !== null && typeof this.surface.switchTab === 'function') {
+          void this.surface.switchTab(nextGrant.tabId).catch((err: unknown) => {
+            this.logWarn(`[browser] failed to switch away from revoked shared tab: ${String(err)}`);
+          });
+        }
+      }
+    } else if (session.sharedTab !== null && session.sharedTab.kind === 'user_tab') {
+      const existing = tabMap.get(session.sharedTab.tabId);
+      if (existing !== undefined && existing.title !== session.sharedTab.title) {
+        tabMap.set(session.sharedTab.tabId, { ...session.sharedTab });
+      }
+    }
+  }
+
   private snapshotOf(session: BrowserSession): BrowserSessionState {
-    return session.snapshot();
+    const base = session.snapshot();
+    const tabMap = this.sharedTabsBySession.get(session.id);
+    if (tabMap === undefined) return base;
+    return {
+      ...base,
+      sharedTabs: [...tabMap.values()].map(item => ({ ...item })),
+    };
   }
 
   private requireSession(sessionId: string): BrowserSession {
@@ -2256,13 +3119,30 @@ export class BrowserRuntimeService {
   }
 
   private async checkNavigationUrl(url: string, allowInsecureHttp: boolean, fromAgent: boolean): Promise<void> {
-    const effectiveAllow = !fromAgent || allowInsecureHttp;
+    let matchedGrant: { origin: string; scope: 'session' | 'once'; netScope: 'loopback' | 'local' } | null = null;
+    try {
+      const origin = new URL(url).origin;
+      const grant = this.localAccessGrants.get(origin);
+      if (grant !== undefined) {
+        matchedGrant = grant;
+      }
+    } catch {
+      matchedGrant = null;
+    }
+    const effectiveAllow = !fromAgent || allowInsecureHttp || matchedGrant !== null;
     const denial = allowNavigationWithOptions(url, effectiveAllow);
     if (denial !== null) {
       const reason = navigationDenyMessage(denial);
       this.factsTracker.recordBlocked(url, reason, eventAt(this.now));
       this.recordChatSessionFacts();
       throw validation(`navigation_blocked: ${reason}`);
+    }
+    if (matchedGrant !== null) {
+      if (matchedGrant.scope === 'once') {
+        this.localAccessGrants.delete(matchedGrant.origin);
+        this.pendingOnceRevokeOrigins.add(matchedGrant.origin);
+      }
+      return;
     }
     if (fromAgent) {
       const reason = await this.policy.validateAgentTargetForAgent(url);

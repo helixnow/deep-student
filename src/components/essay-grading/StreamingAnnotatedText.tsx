@@ -23,6 +23,7 @@ import {
   type SuggestionChange,
 } from '@/essay-grading/suggestionAnchors';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { ScoreCard } from './ScoreCard';
 import {
   ArrowClockwise,
@@ -505,7 +506,7 @@ const MarkerDetailCard: React.FC<{
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = setTimeout(() => setCopied(false), 1500);
     } catch (error: unknown) {
-      showGlobalNotification('error', error instanceof Error ? error.message : String(error));
+      showGlobalNotification('error', getErrorMessage(error));
     }
   };
 

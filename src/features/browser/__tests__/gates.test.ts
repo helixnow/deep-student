@@ -23,13 +23,9 @@ vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: (...args: unknown[]) => notifyMock(...args),
 }));
 
-import {
-  WORKBENCH_MODE_MIGRATED_KEY,
-  WORKBENCH_MODE_SETTING_KEY,
-  __resetWorkbenchModeCacheForTest,
-} from '@/features/settings/components/workbenchMode';
 import { BROWSER_SETTING_KEYS } from '../navigationPolicy';
 import {
+  __resetWorkbenchModeCacheForTest,
   activateBrowserCoVision,
   assertBrowserGatesOpen,
   assertBrowserLaunchable,
@@ -38,6 +34,8 @@ import {
   resolveBrowserLaunchability,
   resolveEffectiveBrowserCapability,
   WORKBENCH_BROWSER_FEATURE_FLAG,
+  WORKBENCH_MODE_MIGRATED_KEY,
+  WORKBENCH_MODE_SETTING_KEY,
   BrowserGateClosedError,
   evaluateBrowserSettingsGates,
   interpretBrowserChildGateEnabled,
@@ -323,5 +321,28 @@ describe('deriveEffectiveBrowserCapability & activateBrowserCoVision', () => {
     expect(result.capability.status).toBe('disabled_by_policy');
     expect(store.get(BROWSER_SETTING_KEYS.agentControl)).toBe('false');
     expect(store.has(BROWSER_SETTING_KEYS.networkMode)).toBe(false);
+  });
+
+  it('reports open=false and featureFlagEnabled=false in resolveBrowserLaunchability when hostMode is unsupported (e.g. unconfigured WebUI)', async () => {
+    const store = new Map<string, string>([
+      [WORKBENCH_MODE_SETTING_KEY, 'true'],
+      [BROWSER_SETTING_KEYS.enabled, 'true'],
+    ]);
+    let hostMode = 'unsupported';
+    invokeMock.mockImplementation(async (cmd: string, payload?: Record<string, unknown>) => {
+      if (cmd === 'get_setting') return store.get(String(payload?.key)) ?? null;
+      if (cmd === 'is_feature_enabled') return true;
+      if (cmd === 'browser_get_surface_host_mode') return hostMode;
+      return null;
+    });
+
+    const unconfigured = await resolveBrowserLaunchability();
+    expect(unconfigured.open).toBe(false);
+    expect(unconfigured.featureFlagEnabled).toBe(false);
+
+    hostMode = 'remote';
+    const configured = await resolveBrowserLaunchability();
+    expect(configured.open).toBe(true);
+    expect(configured.featureFlagEnabled).toBe(true);
   });
 });

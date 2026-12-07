@@ -98,7 +98,7 @@ export interface UpdateAssociationCurveOptions {
 // ============================================================================
 
 /**
- * A6-24: 保存冲突时暂存的本地未保存编辑快照，供用户"恢复我的修改"。
+ * 保存冲突时暂存的本地未保存编辑快照，供用户恢复覆盖或另存为冲突副本。
  * 冲突分支会先重载服务端版本，再把冲突前的本地文档存入此快照。
  */
 export interface MindMapConflictSnapshot {
@@ -211,7 +211,7 @@ export interface MindMapStoreState {
   lastSavedAt: number | null;
   /** 文档版本计数器（每次变更递增），用于 save 完成后的快速脏检查 */
   _documentVersion: number;
-  /** 加载请求序列号，防止快速切换时旧请求覆盖新数据 (M-066) */
+  /** 加载请求序列号，防止快速切换时旧请求覆盖新数据 */
   _loadSeq: number;
 
   // 背诵模式
@@ -582,13 +582,15 @@ export interface MindMapStoreState {
   /** source 标记保存来源：防抖自动保存传 'auto'，显式保存缺省 'manual'（后端按来源分别做版本合并窗口） */
   save: (options?: { source?: 'auto' | 'manual' }) => Promise<boolean>;
   markDirty: () => void;
-  /** M-069: 同步写入 localStorage 草稿，用于组件卸载/关闭时防止异步 save 未完成导致丢失 */
+  /** 同步写入 localStorage 草稿，用于组件卸载/关闭时防止异步 save 未完成导致丢失 */
   saveDraftSync: () => void;
 
-  // A6-24: 保存冲突时暂存的本地编辑快照 + 恢复/忽略入口
+  // 保存冲突时暂存的本地编辑快照 + 另存副本 / 恢复 / 忽略入口
   conflictSnapshot: MindMapConflictSnapshot | null;
   /** 把暂存的本地快照重新应用为当前文档（标脏，下次保存以最新基线覆盖服务端） */
   restoreConflictSnapshot: () => void;
+  /** 将冲突暂存快照另存为一份全新的思维导图副本，成功后清除冲突槽并返回新导图 ID */
+  saveConflictAsCopy: (customTitle?: string) => Promise<string | null>;
   /** 放弃暂存的本地快照（采用已重载的服务端版本） */
   dismissConflictSnapshot: () => void;
 

@@ -210,7 +210,7 @@ export function computeStaticNodeHandles(
   const targetPos = (nodeData?.targetPosition as string | undefined) || 'left';
   const sourcePos = (nodeData?.sourcePosition as string | undefined) || 'right';
   const level = typeof nodeData?.level === 'number' ? nodeData.level : 1;
-  const isUnderline = level >= 2;
+  const isUnderline = level >= 2 && nodeData?.forceBoxChrome !== true;
 
   if (isUnderline) {
     return [
@@ -250,7 +250,8 @@ function canReuseStaticHandles(
     prevData?.sourcePosition === nextData.sourcePosition &&
     prevData?.targetPosition === nextData.targetPosition &&
     prevData?.level === nextData.level &&
-    prevData?.direction === nextData.direction
+    prevData?.direction === nextData.direction &&
+    prevData?.forceBoxChrome === nextData.forceBoxChrome
   );
 }
 

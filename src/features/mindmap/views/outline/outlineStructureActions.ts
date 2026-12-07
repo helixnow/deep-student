@@ -8,7 +8,8 @@
 
 import type { MindMapNode } from '../../types';
 import type { MindMapStoreState } from '../../store/mindmapStore';
-import { findNodeById, findParentNode } from '../../utils/node/find';
+import { findNodeById, findParentNode, isDescendantOf } from '../../utils/node/find';
+import { LEVEL_INDENT, type DropPosition, type FlatNode } from './outlineShared';
 
 export type OutlineStructureAction = 'indent' | 'outdent' | 'moveUp' | 'moveDown';
 
@@ -137,4 +138,119 @@ export function toggleOutlineSelection(
   return selection.includes(nodeId)
     ? selection.filter((id) => id !== nodeId)
     : [...selection.filter((id) => id !== rootId), nodeId];
+}
+
+export interface OutlineDropContext {
+  flatNodes: readonly FlatNode[];
+  flatNodeById: ReadonlyMap<string, FlatNode>;
+  flatNodeIndexById: ReadonlyMap<string, number>;
+  indentStep?: number;
+}
+
+/**
+ * 计算大纲拖拽释放的投影深度：
+ * 下界锁定为 `minLevel = 1`（任何非根节点都不得投影到根行所在的 `level = 0`，
+ * 根治拖到末行后向左反缩进误算 `level = 0` 导致回跳至第 1 行 `index: 0` 的问题）。
+ */
+export function computeOutlineProjectedLevel(
+  sourceId: string | number | null,
+  targetId: string | number | null,
+  pos: DropPosition,
+  offsetX: number,
+  ctx: OutlineDropContext,
+): number | null {
+  if (sourceId == null || targetId == null) return null;
+  const activeEntry = ctx.flatNodeById.get(String(sourceId));
+  const overEntry = ctx.flatNodeById.get(String(targetId));
+  if (!activeEntry || !overEntry) return null;
+
+  const step = ctx.indentStep && ctx.indentStep > 0 ? ctx.indentStep : LEVEL_INDENT;
+  const dragDepth = Math.round(offsetX / step);
+  const projectedDepth = activeEntry.level + dragDepth;
+
+  let anchorNode: FlatNode | null = null;
+  if (pos === 'after') {
+    anchorNode = overEntry;
+  } else {
+    const overIndex = ctx.flatNodeIndexById.get(overEntry.id) ?? -1;
+    if (overIndex > 0) {
+      anchorNode = ctx.flatNodes[overIndex - 1] ?? null;
+    }
+  }
+
+  if (!anchorNode) return 1;
+
+  const maxLevel = anchorNode.level + 1;
+  const minLevel = 1;
+  return Math.max(minLevel, Math.min(maxLevel, projectedDepth));
+}
+
+export function resolveOutlineDropTarget(params: {
+  docRoot: MindMapNode;
+  scopeRootId: string;
+  sourceId: string;
+  targetId: string;
+  pos: DropPosition;
+  offsetX: number;
+  ctx: OutlineDropContext;
+}): { parentId: string; index: number } | null {
+  const { docRoot, scopeRootId, sourceId, targetId, pos, offsetX, ctx } = params;
+  if (isDescendantOf(docRoot, sourceId, targetId)) return null;
+
+  const targetFlatNode = ctx.flatNodeById.get(targetId);
+  const sourceFlatNode = ctx.flatNodeById.get(sourceId);
+  if (!targetFlatNode || !sourceFlatNode) return null;
+
+  const targetProjectedLevel = computeOutlineProjectedLevel(
+    sourceId,
+    targetId,
+    pos,
+    offsetX,
+    ctx,
+  );
+  if (targetProjectedLevel === null) return null;
+
+  let anchorNode: FlatNode | null = null;
+  if (pos === 'after') {
+    anchorNode = targetFlatNode;
+  } else {
+    const targetIndex = ctx.flatNodeIndexById.get(targetId) ?? -1;
+    if (targetIndex > 0) {
+      anchorNode = ctx.flatNodes[targetIndex - 1] ?? null;
+    }
+  }
+
+  if (!anchorNode) {
+    return { parentId: scopeRootId, index: 0 };
+  }
+
+  if (targetProjectedLevel === anchorNode.level + 1) {
+    return { parentId: anchorNode.id, index: 0 };
+  }
+  if (targetProjectedLevel === anchorNode.level) {
+    if (anchorNode.parentId) {
+      return { parentId: anchorNode.parentId, index: anchorNode.indexInParent + 1 };
+    }
+    if (anchorNode.id === scopeRootId || anchorNode.level === 0) {
+      return { parentId: scopeRootId, index: 0 };
+    }
+    return null;
+  }
+
+  let current: FlatNode | undefined = anchorNode;
+  while (current && current.level > targetProjectedLevel) {
+    const parent = current?.parentId ? ctx.flatNodeById.get(current.parentId) : undefined;
+    current = parent;
+  }
+
+  if (current && current.parentId) {
+    return { parentId: current.parentId, index: current.indexInParent + 1 };
+  }
+  if (current && (current.level === 0 || current.id === scopeRootId)) {
+    return {
+      parentId: scopeRootId,
+      index: current.id === scopeRootId ? 0 : current.indexInParent + 1,
+    };
+  }
+  return null;
 }

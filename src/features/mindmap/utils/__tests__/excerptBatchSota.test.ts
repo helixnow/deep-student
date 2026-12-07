@@ -96,7 +96,7 @@ function collectAllNodeObjectRefs(root: MindMapNode): Map<string, MindMapNode> {
   return map;
 }
 
-describe('Wave 2 Track 7: MarginNote 5 Batch Excerpt Ingest & Progressive Disclosure', () => {
+describe('MindMap Batch Excerpt Ingest & Progressive Disclosure', () => {
   beforeEach(() => {
     __resetMindMapAnchorEdgeSyncForTests();
   });
@@ -120,7 +120,7 @@ describe('Wave 2 Track 7: MarginNote 5 Batch Excerpt Ingest & Progressive Disclo
 
     const store = createMindMapStore();
     store.setState({
-      mindmapId: 'mm_wave2_batch',
+      mindmapId: 'mm_excerpt_batch',
       document: largeDoc,
       isDirty: false,
     });

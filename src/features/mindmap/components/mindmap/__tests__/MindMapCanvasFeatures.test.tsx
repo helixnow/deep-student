@@ -898,7 +898,7 @@ describe('MindMapCanvas M6 modular features & P0 fixes', () => {
     });
   });
 
-  describe('6. Track 2 virtualization, static handles, spatial grid & embed hardening', () => {
+  describe('6. Canvas virtualization, static handles, spatial grid & embed hardening', () => {
     it('keeps onlyRenderVisibleElements={!isExporting} active during editing and rescues offscreen edited nodes synchronously', () => {
       const canvasSource = readFileSync(
         resolve(process.cwd(), 'src/features/mindmap/components/mindmap/MindMapCanvas.tsx'),

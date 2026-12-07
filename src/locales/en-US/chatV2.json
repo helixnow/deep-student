@@ -261,7 +261,10 @@
       "noteDefaultTitle": "Chat Note {{date}}",
       "branch": "Branch from here",
       "branchSuccess": "Branch session created",
-      "branchFailed": "Branch failed"
+      "branchFailed": "Branch failed",
+      "createTodoSuccess": "Added to To-Do",
+      "openTodo": "Open To-Do",
+      "createTodoFailed": "Failed to create to-do"
     },
     "branchedFromHere": "Branched from here",
     "touchBar": {
@@ -492,7 +495,12 @@
       "pluginWorkshop": "Plugin Workshop",
       "pluginWorkshopHint": "Enable Plugin Workshop mode to create or modify plugins with AI in this chat",
       "pluginWorkshopActive": "Plugin Workshop",
-      "pluginWorkshopExitHint": "Plugin Workshop mode active (click to exit)"
+      "pluginWorkshopExitHint": "Plugin Workshop mode active (click to exit)",
+      "browserTabs": "Browser tabs",
+      "browserTabsAttachAll": "Attach all open tabs ({{count}})",
+      "browserTabAttached": "Added tab \"{{title}}\" to chat context",
+      "browserTabsAllAttached": "Added {{count}} browser tabs to chat context",
+      "browserTabAttachFailed": "Failed to attach browser tab: {{error}}"
     },
     "retryStarted": "Processing restarted",
     "retryFailed": "Retry failed: {{error}}",
@@ -816,7 +824,9 @@
         "resuming": "Resuming…",
         "resumed": "Handed back to assistant",
         "resumeFailed": "Failed to resume assistant: {{error}}",
-        "switchFailed": "Failed to switch to browser window: {{error}}"
+        "switchFailed": "Failed to switch to browser window: {{error}}",
+        "unsupportedShellPrompt": "Built-in browser takeover is unavailable in this view. Continue this task on the desktop Study Desktop, or open the page in your system browser.",
+        "openInSystemBrowser": "Open in system browser"
       }
     },
     "workbenchOps": {
@@ -1505,7 +1515,9 @@
     "multiSelectHint": "Select 2 or more models to enable parallel comparison mode",
     "selectedModels": "Selected Models",
     "retry": "Retry",
-    "retryParallel": "Parallel Retry ({{count}})"
+    "retryParallel": "Parallel Retry ({{count}})",
+    "browserTabsSection": "Browser Tabs",
+    "activeTabBadge": "Active"
   },
   "tokenUsage": {
     "title": "Token Usage",
@@ -1724,6 +1736,7 @@
       "preparing": "Preparing...",
       "pending": "Pending",
       "running": "Running...",
+      "waitingUser": "Waiting for you",
       "groupSummary": "Used {{count}} tools",
       "success": "Completed",
       "completed": "Completed",
@@ -2098,6 +2111,8 @@
     "skillTrustApprove": "Approve & Trust",
     "skillTrustReject": "Reject",
     "awaitingApproval": "Awaiting approval",
+    "confidentialityWarning": "High-confidentiality egress warning: this chat has read local private material ({{source}}). Verify the external destination carefully.",
+    "batchStepsHeader": "The following {{count}} sequential step(s) will run:",
     "allowSession": "Allow for Session",
     "allowScope": "Allow Scope",
     "reject": "Reject Once",

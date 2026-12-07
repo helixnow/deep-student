@@ -7,11 +7,11 @@ import { MAX_TREE_DEPTH } from '../../base/LayoutEngine';
 import {
   buildFishboneEdgePath,
   FISHBONE_RIB_SLOPE,
-  FishboneEdge,
   FishboneLayoutEngine,
   type FishboneEdgeData,
   type FishboneNodeData,
 } from '../index';
+import { FishboneEdge } from '../../../components/mindmap/edges/FishboneEdge';
 import { fishbonePresets } from '../../../presets/fishbone-presets';
 
 let seq = 0;
@@ -73,7 +73,8 @@ describe('FishboneLayoutEngine & fishbonePresets', () => {
     expect(engine.category).toBe('logic');
     expect(engine.directions).toEqual(['right', 'left']);
     expect(engine.defaultDirection).toBe('right');
-    expect(engine.customEdgeTypes?.fishbone).toBe(FishboneEdge);
+    expect(engine.customEdgeTypes).toBeUndefined();
+    expect(FishboneEdge).toBeDefined();
 
     expect(fishbonePresets).toHaveLength(2);
     expect(fishbonePresets.map((p) => [p.id, p.layoutId, p.layoutDirection])).toEqual([
@@ -334,5 +335,50 @@ describe('FishboneLayoutEngine & fishbonePresets', () => {
     expect(result.nodes.length).toBeGreaterThanOrEqual(5000);
     expect(result.edges.length).toBe(result.nodes.length - 1);
     expect(bestElapsedMs).toBeLessThan(60);
+  });
+
+  it('[P0-3] keeps 24+ level-3 micro-bones strictly outside the diagonal main-rib envelope in both right and left directions', () => {
+    const deepLeavesTop = Array.from({ length: 24 }, (_, idx) => makeNode(`三级微骨-上-${idx}`));
+    const deepLeavesBottom = Array.from({ length: 24 }, (_, idx) => makeNode(`三级微骨-下-${idx}`));
+    const topRib = makeNode('上翼主大骨', [
+      makeNode('多叶二级子骨A', deepLeavesTop),
+      makeNode('相邻二级子骨B', [makeNode('B-1')]),
+    ]);
+    const bottomRib = makeNode('下翼主大骨', [
+      makeNode('多叶二级子骨C', deepLeavesBottom),
+    ]);
+    const root = makeNode('深层微骨防穿模测试', [topRib, bottomRib]);
+
+    for (const dir of ['right', 'left'] as const) {
+      const res = engine.calculate(root, freshConfig({ direction: dir }), dir);
+      assertNoOverlaps(res.nodes);
+
+      const rootPlaced = byId(res.nodes, root.id);
+      const spineY = rootPlaced.position.y + (rootPlaced.height ?? 0) / 2;
+
+      const checkRibClearance = (ribModel: MindMapNode, leaves: MindMapNode[]) => {
+        const ribEdge = res.edges.find((e) => e.target === ribModel.id)!;
+        const junctionX = (ribEdge.data as FishboneEdgeData).spineJunctionX!;
+        for (const leaf of leaves) {
+          const placed = byId(res.nodes, leaf.id);
+          const w = placed.width ?? 100;
+          const h = placed.height ?? 36;
+          const maxDist = Math.max(
+            Math.abs(placed.position.y - spineY),
+            Math.abs(placed.position.y + h - spineY),
+          );
+          if (dir === 'right') {
+            const ribXAtLeaf = junctionX + maxDist * FISHBONE_RIB_SLOPE;
+            expect(placed.position.x).toBeGreaterThanOrEqual(ribXAtLeaf + 14 - 1e-4);
+          } else {
+            const ribXAtLeaf = junctionX - maxDist * FISHBONE_RIB_SLOPE;
+            expect(placed.position.x + w).toBeLessThanOrEqual(ribXAtLeaf - 14 + 1e-4);
+          }
+        }
+      };
+
+      checkRibClearance(topRib, deepLeavesTop);
+      checkRibClearance(bottomRib, deepLeavesBottom);
+    }
   });
 });

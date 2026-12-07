@@ -154,6 +154,7 @@ export function useCanvasExcerptDrop({
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') clearExcerptDropTarget();
     };
     const cleanups = [

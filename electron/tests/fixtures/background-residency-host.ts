@@ -5,7 +5,7 @@
  * - `residency_step`：页面回报的步骤（带 `visible`）。
  * 每收到一条就把完整记录写入 RESIDENCY_REPORT；收到 `shutdown` 时记一条再退出。
  */
-import { writeFileSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 
 interface PortLike {
   on(event: 'message', listener: (e: { data: Record<string, unknown> }) => void): void;
@@ -20,9 +20,12 @@ const parentPort = (process as unknown as {
 const reportPath = process.env.RESIDENCY_REPORT as string;
 const state = JSON.parse(process.env.RESIDENCY_STATE as string) as unknown;
 const log: Array<Record<string, unknown>> = [];
+let writeSeq = 0;
 const record = (entry: Record<string, unknown>) => {
   log.push({ ...entry, at: Date.now() });
-  writeFileSync(reportPath, JSON.stringify({ log }));
+  const tmpPath = `${reportPath}.${process.pid}.${++writeSeq}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify({ log }));
+  renameSync(tmpPath, reportPath);
 };
 
 parentPort.on('message', (event) => {

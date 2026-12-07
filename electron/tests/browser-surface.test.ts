@@ -12,6 +12,7 @@ import {
   buildTypeScript,
   durationDebug,
   handleBrowserShellRequest,
+  isBlockedExecutableFilename,
   parseBridgeEnvelope,
   sanitizeDownloadFilename,
   translateAxLiteScrollOptions,
@@ -561,5 +562,32 @@ describe('browser-protocol::ax-lite scroll translation & download sanitization',
     expect(sanitizeDownloadFilename('CON.txt')).toBe('_CON.txt');
     expect(sanitizeDownloadFilename('a:b*c?"d<e>f|g\x00.png')).toBe('a_b_c__d_e_f_g_.png');
     expect(sanitizeDownloadFilename('   ...  ')).toBe('download');
+  });
+
+  it('P1-4: blocks unified high-risk executable/script/HTML extensions and dispatches browser.cancelDownload', async () => {
+    for (const bad of ['payload.exe', 'installer.dmg', 'trap.html', 'xss.svg', 'dropper.hta', 'shortcut.lnk', 'disk.iso', 'mod.wasm', 'script.ps1.']) {
+      expect(isBlockedExecutableFilename(bad), bad).toBe(true);
+    }
+    for (const ok of ['lecture.pdf', 'weights.bin', 'slides.pptx', 'dataset.csv']) {
+      expect(isBlockedExecutableFilename(ok), ok).toBe(false);
+    }
+
+    const cancelledArgs: unknown[] = [];
+    const s = {
+      ...surface(),
+      cancelDownload: (opts: { url?: string | null; filename?: string | null; savePath?: string | null }) => {
+        cancelledArgs.push(opts);
+        return true;
+      },
+    } as unknown as BrowserSurfaceLike;
+    const res = await handleBrowserShellRequest(s, 'browser.cancelDownload', {
+      url: 'https://cdn.example.com/big.zip',
+      filename: 'big.zip',
+      savePath: '/tmp/quarantine/big.zip',
+    });
+    expect(res).toEqual({ cancelled: true });
+    expect(cancelledArgs).toEqual([
+      { url: 'https://cdn.example.com/big.zip', filename: 'big.zip', savePath: '/tmp/quarantine/big.zip' },
+    ]);
   });
 });

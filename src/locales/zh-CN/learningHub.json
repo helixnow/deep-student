@@ -399,7 +399,13 @@
       "sm": "小",
       "base": "中",
       "lg": "大"
-    }
+    },
+    "importTooLarge": "字幕文件大小不能超过 20 MB。",
+    "translatePrompt": "请帮我查词翻译并解释以下来自《{{name}}》{{ref}} 的字幕内容（给出准确释义、重点词汇与简要例句）：\n\n{{text}}",
+    "timestampNoteTag": "音视频笔记",
+    "textSelectionToolbar": "选中字幕操作",
+    "translateSelection": "查词翻译",
+    "timestampNote": "时间戳笔记"
   },
   "mediaCards": {
     "deckName": "音视频",
@@ -501,6 +507,11 @@
   "filePreview": {
     "convertToNote": "转为笔记",
     "convertToNoteHint": "用笔记应用编辑：新建同名笔记，原文件移到回收站（可撤销）",
+    "openOriginalWebpage": "在内置浏览器中打开原网页",
+    "copyBibtex": "复制 BibTeX",
+    "copyBibtexHint": "复制该文献的 BibTeX 引文",
+    "bibtexCopied": "已复制 BibTeX 引文",
+    "bibtexCopiedShort": "已复制",
     "textTruncated": "文件过大，仅显示开头部分内容，可下载文件查看完整内容",
     "textTruncatedDetail": "文件过大，已显示 {{shown}} / 共 {{total}} 字符，可将文件另存到本地查看完整内容",
     "emptyFile": "文件内容为空",
@@ -1225,6 +1236,12 @@
     "tree_load_error": "加载记忆树失败",
     "tree_title": "记忆树",
     "type": "类型",
+    "subfolder_created": "已新建分组「{{title}}」",
+    "subfolder_create_error": "新建分组失败",
+    "move_success": "已移动到「{{folder}}」",
+    "move_error": "移动记忆失败",
+    "batch_move_result": "已将 {{succeeded}} 条记忆移动到「{{folder}}」（失败 {{failed}} 条）",
+    "move_to_folder": "移动到分组",
     "aria": {
       "clear_search": "清除搜索",
       "refresh": "刷新",
@@ -1993,6 +2010,18 @@
     "wrong": "回答错误",
     "correctOptionBadge": "正确答案",
     "explanationPrefix": "答案解析：",
+    "copiedHandout": "已复制讲义",
+    "copyFailed": "复制失败，请手动选中复制",
+    "copiedSection": "已复制本章",
+    "sentToTranslate": "已发送至翻译工作台",
+    "sentToTranslateCopiedFallback": "已打开翻译工作台（文本已复制备用）",
+    "sentToTranslateDraftFallback": "已打开翻译工作台（已带入待译文本）",
+    "copied": "已复制",
+    "copyHandout": "复制讲义",
+    "sendToTranslate": "发送到翻译",
+    "copySection": "复制本章",
+    "printNow": "立即打印",
+    "exitPrintView": "退出打印视图",
     "difficulty": {
       "foundation": "基础巩固",
       "intermediate": "进阶提升",

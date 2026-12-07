@@ -336,6 +336,10 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
           execute: executable.execute.bind(executable),
           attachChildToTree: (parent: string, child: string, declared?: Parameters<WorkerPipelinePort['attachChildToTree']>[2]) =>
             executable.attachChildToTree(parent, child, declared),
+          propagateHighConfidentialityToChild: (parents: readonly (string | null | undefined)[], child: string) =>
+            typeof executable.propagateHighConfidentialityToChild === 'function'
+              ? executable.propagateHighConfidentialityToChild(parents, child)
+              : null,
         },
       };
       registerWorkspaceWorkerCommands(linked, workerDeps);

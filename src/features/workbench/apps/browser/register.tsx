@@ -7,9 +7,11 @@
  */
 import React from 'react';
 import { AppIconImage } from '../../icons/appIcons';
-import { BrowserApiError } from '@/features/browser/browserApi';
-import { browserMessages } from '@/features/browser';
-import { getBrowserSessionState } from '@/features/browser/sessionStore';
+import {
+  BrowserApiError,
+  browserMessages,
+  getBrowserSessionState,
+} from '@/features/browser';
 import { contributeWorkbenchApp } from '../../core/appContributions';
 import type { ActivationContext, ActivationResult } from '../../core/types';
 import {
@@ -17,6 +19,7 @@ import {
   type BrowserFocusAddressEventDetail,
 } from './browserChromeEvents';
 import { createBrowserAgentManifest } from './agentManifest';
+import { ensureBrowserFallbackAnchorHandler } from './browserStudyActions';
 
 export const BROWSER_APP_TYPE_ID = 'browser';
 export { BROWSER_FOCUS_ADDRESS_EVENT };
@@ -208,6 +211,8 @@ let registered = false;
 export function registerBrowserApp(): void {
   if (registered) return;
   registered = true;
+
+  ensureBrowserFallbackAnchorHandler();
 
   contributeWorkbenchApp({
     typeId: BROWSER_APP_TYPE_ID,

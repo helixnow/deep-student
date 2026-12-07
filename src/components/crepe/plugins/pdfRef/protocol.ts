@@ -1,5 +1,5 @@
 /**
- * pdfref:// 内部协议 —— 笔记内「PDF 来源行」回链（0824 Wave2-B r5，S4）。
+ * pdfref:// 内部协议 —— 笔记内「PDF 来源行」回链。
  *
  * 与 mention 插件的 note:// 协议同构：markdown 链接的 href 携带
  * `pdfref://<sourceId>?page=<N>`，点击侧解析后派发既有的 `pdf-ref:open`

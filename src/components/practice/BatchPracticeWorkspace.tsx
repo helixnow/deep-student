@@ -29,7 +29,12 @@ import {
   type PracticeResult,
 } from '@/api/practiceApi';
 import { convertToApiQuestion } from '@/hooks/useQuestionBankSession';
-import { isSubjectiveQuestionType, parseImageAnswerEnvelope } from '@/api/questionBankApi';
+import {
+  isAnswerQuestionImage,
+  isSubjectiveQuestionType,
+  normalizeQuestionImageRole,
+  parseImageAnswerEnvelope,
+} from '@/api/questionBankApi';
 import { PracticeAnswerInput } from './PracticeAnswerInput';
 import { DsButton } from '@/components/ui/DsButton';
 import { AppSelect } from '@/components/ui/app-menu';
@@ -505,9 +510,10 @@ export default function BatchPracticeWorkspace({
       setImages({});
     }
     if (!current) return;
-    const targetImages = (current.images ?? []).filter(
-      (image) => image.role !== 'source' && (hasSubmittedAttempt || image.role !== 'answer'),
-    );
+    const targetImages = (current.images ?? []).filter((image) => {
+      const role = normalizeQuestionImageRole(image.role);
+      return role !== 'source' && (hasSubmittedAttempt || role !== 'answer');
+    });
     if (targetImages.length === 0) return;
     void loadQuestionImageUrls(targetImages).then((next) => {
       if (!cancelled) setImages(next);
@@ -1392,13 +1398,16 @@ export default function BatchPracticeWorkspace({
               )}
             </div>
             {!!question.materials?.length && (
-              <QuestionMaterialView materials={question.materials} />
+              <QuestionMaterialView materials={question.materials} canRevealAnswer={hasSubmittedAttempt} />
             )}
             <div className="w-full min-w-0 max-w-[50rem] text-base sm:text-lg leading-[1.72] text-foreground [&_.katex]:leading-normal">
               <MarkdownRenderer content={question.content} />
             </div>
             {(current.images ?? [])
-              .filter((image) => image.role !== 'source' && image.role !== 'answer')
+              .filter((image) => {
+                const role = normalizeQuestionImageRole(image.role);
+                return role !== 'source' && role !== 'answer';
+              })
               .map((image) =>
                 images[image.id] && images[image.id] !== 'error' ? (
                   <img
@@ -1586,10 +1595,10 @@ export default function BatchPracticeWorkspace({
                         content={formatAnswerMathMarkdown(paperAnswer(current)) || t('batch.noReference')}
                       />
                     </div>
-                    {(current.images ?? []).some((image) => image.role === 'answer') && (
+                    {(current.images ?? []).some((image) => isAnswerQuestionImage(image)) && (
                       <div className="mt-2.5 space-y-2" data-testid="practice-answer-images">
                         {(current.images ?? [])
-                          .filter((image) => image.role === 'answer')
+                          .filter((image) => isAnswerQuestionImage(image))
                           .map((image) =>
                             images[image.id] && images[image.id] !== 'error' ? (
                               <img

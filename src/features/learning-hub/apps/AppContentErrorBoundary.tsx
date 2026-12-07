@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { useIsMobile } from '@/hooks/useBreakpoint';
+import { getErrorMessage } from '@/utils/errorUtils';
 import type { ResourceType } from '../types';
 import { PreviewStatus } from './views/PreviewStatus';
 
@@ -30,7 +31,7 @@ const toErrorMessage = (error: unknown): string => {
       : error.message;
   }
   if (error == null) return '';
-  return String(error);
+  return getErrorMessage(error);
 };
 
 export const AppContentErrorBoundary: React.FC<AppContentErrorBoundaryProps> = ({

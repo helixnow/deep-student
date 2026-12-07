@@ -28,6 +28,10 @@ import {
 /** 异构子树合成阶段使用的内部扩展布局配置（允许为虚拟宏节点指定精确外包围盒宽度） */
 export interface MacroLayoutConfig extends LayoutConfig {
   macroNodeWidths?: Readonly<Record<string, number>>;
+  /** 异构子结构合成时将子引擎根节点按分支字号/内边距（而非全图主根 18px/64px）度量 */
+  subRootAsBranch?: boolean;
+  /** 标记已应用过间距密度缩放的档位（跨 Worker 结构化克隆保持单次幂等缩放） */
+  _spacingTierApplied?: SpacingTier;
 }
 
 const tierAppliedConfigs = new WeakSet<object>();
@@ -50,30 +54,48 @@ export function resolveSpacingTierMultipliers(tier?: SpacingTier): { h: number; 
 
 /**
  * 将 `config.spacingTier` 按比例缩放应用至水平/垂直（及语义化 levelGap/siblingGap）间距。
- * 通过 WeakSet 标记保证幂等性：嵌套调用或子引擎复用同一已缩放 config 时绝不二次累乘。
+ * 同时通过 WeakSet 与可序列化标记 `_spacingTierApplied` 保证幂等性：
+ * 无论主线程嵌套调用、buildCanvasLayoutConfig 预构造，还是经 postMessage 结构化克隆传入 Web Worker，
+ * 同一档位均严格只缩放一次，彻底杜绝 h² / v² 双重累乘。
  */
 export function applySpacingTierToConfig<T extends LayoutConfig>(config: T): T {
-  if (!config || !config.spacingTier || config.spacingTier === 'default') {
+  if (!config) {
     return config;
   }
-  if (tierAppliedConfigs.has(config)) {
+  const targetTier: SpacingTier = config.spacingTier ?? 'default';
+  const appliedTier = (config as MacroLayoutConfig)._spacingTierApplied;
+
+  if (appliedTier === targetTier) {
     return config;
   }
-  const { h, v } = resolveSpacingTierMultipliers(config.spacingTier);
-  if (h === 1 && v === 1) {
+  if (!appliedTier && targetTier === 'default') {
     return config;
   }
+  if (!appliedTier && tierAppliedConfigs.has(config)) {
+    return config;
+  }
+
+  const prevScale = appliedTier ? resolveSpacingTierMultipliers(appliedTier) : { h: 1, v: 1 };
+  const nextScale = resolveSpacingTierMultipliers(targetTier);
+  const ratioH = nextScale.h / prevScale.h;
+  const ratioV = nextScale.v / prevScale.v;
+
+  if (ratioH === 1 && ratioV === 1) {
+    return config;
+  }
+
   const sem = config as unknown as SemanticSpacingConfig;
   const scaled: T = {
     ...config,
-    horizontalGap: config.horizontalGap * h,
-    verticalGap: config.verticalGap * v,
+    horizontalGap: Math.round(config.horizontalGap * ratioH * 1000) / 1000,
+    verticalGap: Math.round(config.verticalGap * ratioV * 1000) / 1000,
     ...(typeof sem.levelGap === 'number' && Number.isFinite(sem.levelGap)
-      ? { levelGap: sem.levelGap * h }
+      ? { levelGap: Math.round(sem.levelGap * ratioH * 1000) / 1000 }
       : {}),
     ...(typeof sem.siblingGap === 'number' && Number.isFinite(sem.siblingGap)
-      ? { siblingGap: sem.siblingGap * v }
+      ? { siblingGap: Math.round(sem.siblingGap * ratioV * 1000) / 1000 }
       : {}),
+    _spacingTierApplied: targetTier,
   };
   tierAppliedConfigs.add(scaled);
   return scaled;
@@ -412,7 +434,8 @@ export function calculateNodeWidth(
   if (typeof macroWidth === 'number' && Number.isFinite(macroWidth) && macroWidth > 0) {
     return macroWidth;
   }
-  return getIntrinsicNodeSize(node, config, isRoot).width;
+  const effectiveIsRoot = isRoot && !(config as MacroLayoutConfig).subRootAsBranch;
+  return getIntrinsicNodeSize(node, config, effectiveIsRoot).width;
 }
 
 /** 计算节点高度 */
@@ -425,7 +448,8 @@ export function calculateNodeHeight(
   if (typeof measuredHeight === 'number' && Number.isFinite(measuredHeight) && measuredHeight > 0) {
     return measuredHeight;
   }
-  return getIntrinsicNodeSize(node, config, isRoot).height;
+  const effectiveIsRoot = isRoot && !(config as MacroLayoutConfig).subRootAsBranch;
+  return getIntrinsicNodeSize(node, config, effectiveIsRoot).height;
 }
 
 /**
@@ -1042,9 +1066,112 @@ export function resolveSubtreeOverlaps(
   return bounds;
 }
 
+function rebalanceProtrudingSubtreesY(
+  rootNode: MindMapNode,
+  nodesById: Map<string, LayoutNodeLike>,
+  config: LayoutConfig,
+  isRoot: boolean,
+  siblingGap: number,
+): void {
+  const deltaYByNodeId = new Map<string, number>();
+
+  const walk = (
+    current: MindMapNode,
+    currentIsRoot: boolean,
+    currentDepth: number,
+  ): SubtreeBounds => {
+    const layoutNode = nodesById.get(current.id);
+    let nodeBounds = getNodeBounds(current, layoutNode, config, currentIsRoot);
+    if (
+      currentDepth >= MAX_HELPER_DEPTH ||
+      current.collapsed ||
+      !current.children ||
+      current.children.length === 0
+    ) {
+      return nodeBounds;
+    }
+
+    const parentCenterX = (nodeBounds.minX + nodeBounds.maxX) / 2;
+    const leftChildren: Array<{ node: MindMapNode; bounds: SubtreeBounds }> = [];
+    const rightChildren: Array<{ node: MindMapNode; bounds: SubtreeBounds }> = [];
+    const overlapChildren: Array<{ node: MindMapNode; bounds: SubtreeBounds }> = [];
+    const allPlacedChildren: Array<{ node: MindMapNode; bounds: SubtreeBounds }> = [];
+
+    for (let i = 0; i < current.children.length; i++) {
+      const child = current.children[i];
+      if (!nodesById.has(child.id)) continue;
+      const item = {
+        node: child,
+        bounds: walk(child, false, currentDepth + 1),
+      };
+      allPlacedChildren.push(item);
+      if (item.bounds.maxX <= parentCenterX) {
+        leftChildren.push(item);
+      } else if (item.bounds.minX >= parentCenterX) {
+        rightChildren.push(item);
+      } else {
+        overlapChildren.push(item);
+      }
+    }
+
+    if (allPlacedChildren.length === 0) {
+      return nodeBounds;
+    }
+
+    const gapAtDepth = siblingGap * depthGapScale(config, currentDepth);
+    const applySeparation = (items: Array<{ node: MindMapNode; bounds: SubtreeBounds }>) => {
+      let prev: SubtreeBounds | null = null;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (prev && item.bounds.minY < prev.maxY + gapAtDepth - 0.5) {
+          const delta = prev.maxY + gapAtDepth - item.bounds.minY;
+          deltaYByNodeId.set(item.node.id, (deltaYByNodeId.get(item.node.id) ?? 0) + delta);
+          item.bounds = shiftBounds(item.bounds, 0, delta);
+        }
+        prev = item.bounds;
+      }
+    };
+
+    applySeparation(leftChildren);
+    applySeparation(rightChildren);
+    applySeparation(overlapChildren);
+
+    if (layoutNode) {
+      const firstItem = allPlacedChildren[0];
+      const lastItem = allPlacedChildren[allPlacedChildren.length - 1];
+      const firstLayout = nodesById.get(firstItem.node.id)!;
+      const lastLayout = nodesById.get(lastItem.node.id)!;
+      const firstShift = deltaYByNodeId.get(firstItem.node.id) ?? 0;
+      const lastShift = deltaYByNodeId.get(lastItem.node.id) ?? 0;
+      const parentHeight = calculateNodeHeight(current, currentIsRoot, config);
+      const lastChildHeight = calculateNodeHeight(lastItem.node, false, config);
+      const firstChildY = firstLayout.position.y + firstShift;
+      const lastChildBottom = lastLayout.position.y + lastShift + lastChildHeight;
+      const newY = (firstChildY + lastChildBottom) / 2 - parentHeight / 2;
+      layoutNode.position.y = newY;
+      nodeBounds = {
+        ...nodeBounds,
+        minY: newY,
+        maxY: newY + parentHeight,
+      };
+    }
+
+    let combined = nodeBounds;
+    for (let i = 0; i < allPlacedChildren.length; i++) {
+      combined = mergeBounds(combined, allPlacedChildren[i].bounds);
+    }
+    return combined;
+  };
+
+  walk(rootNode, isRoot, 0);
+  if (deltaYByNodeId.size > 0) {
+    applyDeferredSubtreeShifts(rootNode, nodesById, null, deltaYByNodeId, 0, 0, 0);
+  }
+}
+
 /**
  * 重叠消除后，将每个父节点重新居中于其子节点的实际垂直范围
- * ★ 2026-02 新增：确保分支点视觉居中
+ * ★ 2026-02 新增：确保分支点视觉居中；若存在超高父节点超越其子节点跨度而侵入相邻兄弟净距，自动执行 O(N) 刚性推开校正
  */
 export function recenterParents(
   node: MindMapNode,
@@ -1053,39 +1180,54 @@ export function recenterParents(
   isRoot: boolean = false,
   depth: number = 0
 ): void {
-  if (depth > MAX_HELPER_DEPTH) return;
-  if (node.collapsed || !node.children || node.children.length === 0) return;
+  let hasProtrudingParent = false;
 
-  // 先递归处理子树（自底向上）
-  for (let i = 0; i < node.children.length; i++) {
-    recenterParents(node.children[i], nodesById, config, false, depth + 1);
+  const recenterInner = (
+    current: MindMapNode,
+    currentIsRoot: boolean,
+    currentDepth: number,
+  ): void => {
+    if (currentDepth > MAX_HELPER_DEPTH) return;
+    if (current.collapsed || !current.children || current.children.length === 0) return;
+
+    for (let i = 0; i < current.children.length; i++) {
+      recenterInner(current.children[i], false, currentDepth + 1);
+    }
+
+    const parentNode = nodesById.get(current.id);
+    if (!parentNode) return;
+
+    let firstLayout: LayoutNodeLike | undefined;
+    let lastLayout: LayoutNodeLike | undefined;
+    let lastChildModel: MindMapNode | undefined;
+    for (let i = 0; i < current.children.length; i++) {
+      const childModel = current.children[i];
+      const childLayout = nodesById.get(childModel.id);
+      if (!childLayout) continue;
+      if (!firstLayout) firstLayout = childLayout;
+      lastLayout = childLayout;
+      lastChildModel = childModel;
+    }
+    if (!firstLayout || !lastLayout || !lastChildModel) return;
+
+    const parentHeight = calculateNodeHeight(current, currentIsRoot, config);
+    const firstChildY = firstLayout.position.y;
+    const lastChildHeight = calculateNodeHeight(lastChildModel, false, config);
+    const lastChildBottom = lastLayout.position.y + lastChildHeight;
+
+    const childrenMidY = (firstChildY + lastChildBottom) / 2;
+    const newY = childrenMidY - parentHeight / 2;
+    if (!currentIsRoot && (newY < firstChildY - 0.5 || newY + parentHeight > lastChildBottom + 0.5)) {
+      hasProtrudingParent = true;
+    }
+    parentNode.position.y = newY;
+  };
+
+  recenterInner(node, isRoot, depth);
+
+  if (depth === 0 && hasProtrudingParent) {
+    rebalanceProtrudingSubtreesY(node, nodesById, config, isRoot, getSiblingGap(config));
   }
-
-  const parentNode = nodesById.get(node.id);
-  if (!parentNode) return;
-
-  // 零中间数组分配查找首末已布局子节点
-  let firstLayout: LayoutNodeLike | undefined;
-  let lastLayout: LayoutNodeLike | undefined;
-  let lastChildModel: MindMapNode | undefined;
-  for (let i = 0; i < node.children.length; i++) {
-    const childModel = node.children[i];
-    const childLayout = nodesById.get(childModel.id);
-    if (!childLayout) continue;
-    if (!firstLayout) firstLayout = childLayout;
-    lastLayout = childLayout;
-    lastChildModel = childModel;
-  }
-  if (!firstLayout || !lastLayout || !lastChildModel) return;
-
-  const parentHeight = calculateNodeHeight(node, isRoot, config);
-  const firstChildY = firstLayout.position.y;
-  const lastChildHeight = calculateNodeHeight(lastChildModel, false, config);
-  const lastChildBottom = lastLayout.position.y + lastChildHeight;
-
-  // 将父节点居中于子节点范围
-  const childrenMidY = (firstChildY + lastChildBottom) / 2;
-  parentNode.position.y = childrenMidY - parentHeight / 2;
 }
 
 /**
@@ -1168,6 +1310,90 @@ export function resolveSubtreeOverlapsX(
   return bounds;
 }
 
+function rebalanceProtrudingSubtreesX(
+  rootNode: MindMapNode,
+  nodesById: Map<string, LayoutNodeLike>,
+  config: LayoutConfig,
+  isRoot: boolean,
+  siblingGap: number,
+): void {
+  const deltaXByNodeId = new Map<string, number>();
+
+  const walk = (
+    current: MindMapNode,
+    currentIsRoot: boolean,
+    currentDepth: number,
+  ): SubtreeBounds => {
+    const layoutNode = nodesById.get(current.id);
+    let nodeBounds = getNodeBounds(current, layoutNode, config, currentIsRoot);
+    if (
+      currentDepth >= MAX_HELPER_DEPTH ||
+      current.collapsed ||
+      !current.children ||
+      current.children.length === 0
+    ) {
+      return nodeBounds;
+    }
+
+    const childrenWithBounds: Array<{ node: MindMapNode; bounds: SubtreeBounds }> = [];
+    for (let i = 0; i < current.children.length; i++) {
+      const child = current.children[i];
+      if (!nodesById.has(child.id)) continue;
+      childrenWithBounds.push({
+        node: child,
+        bounds: walk(child, false, currentDepth + 1),
+      });
+    }
+
+    if (childrenWithBounds.length === 0) {
+      return nodeBounds;
+    }
+
+    const gapAtDepth = siblingGap * depthGapScale(config, currentDepth);
+    let prev: SubtreeBounds | null = null;
+    for (let i = 0; i < childrenWithBounds.length; i++) {
+      const item = childrenWithBounds[i];
+      if (prev && item.bounds.minX < prev.maxX + gapAtDepth - 0.5) {
+        const delta = prev.maxX + gapAtDepth - item.bounds.minX;
+        deltaXByNodeId.set(item.node.id, (deltaXByNodeId.get(item.node.id) ?? 0) + delta);
+        item.bounds = shiftBounds(item.bounds, delta, 0);
+      }
+      prev = item.bounds;
+    }
+
+    if (layoutNode) {
+      const firstItem = childrenWithBounds[0];
+      const lastItem = childrenWithBounds[childrenWithBounds.length - 1];
+      const firstLayout = nodesById.get(firstItem.node.id)!;
+      const lastLayout = nodesById.get(lastItem.node.id)!;
+      const firstShift = deltaXByNodeId.get(firstItem.node.id) ?? 0;
+      const lastShift = deltaXByNodeId.get(lastItem.node.id) ?? 0;
+      const parentWidth = calculateNodeWidth(current, config, currentIsRoot);
+      const lastChildWidth = calculateNodeWidth(lastItem.node, config, false);
+      const firstChildX = firstLayout.position.x + firstShift;
+      const lastChildRight = lastLayout.position.x + lastShift + lastChildWidth;
+      const newX = (firstChildX + lastChildRight) / 2 - parentWidth / 2;
+      layoutNode.position.x = newX;
+      nodeBounds = {
+        ...nodeBounds,
+        minX: newX,
+        maxX: newX + parentWidth,
+      };
+    }
+
+    let combined = nodeBounds;
+    for (let i = 0; i < childrenWithBounds.length; i++) {
+      combined = mergeBounds(combined, childrenWithBounds[i].bounds);
+    }
+    return combined;
+  };
+
+  walk(rootNode, isRoot, 0);
+  if (deltaXByNodeId.size > 0) {
+    applyDeferredSubtreeShifts(rootNode, nodesById, deltaXByNodeId, null, 0, 0, 0);
+  }
+}
+
 /**
  * 将每个父节点重新水平居中于其子节点的实际 X 范围（垂直组织图使用）
  * 与 recenterParents 的 Y 轴逻辑对称。
@@ -1179,36 +1405,52 @@ export function recenterParentsX(
   isRoot: boolean = false,
   depth: number = 0
 ): void {
-  if (depth > MAX_HELPER_DEPTH) return;
-  if (node.collapsed || !node.children || node.children.length === 0) return;
+  let hasProtrudingParent = false;
 
-  // 先递归处理子树（自底向上）
-  for (let i = 0; i < node.children.length; i++) {
-    recenterParentsX(node.children[i], nodesById, config, false, depth + 1);
+  const recenterInner = (
+    current: MindMapNode,
+    currentIsRoot: boolean,
+    currentDepth: number,
+  ): void => {
+    if (currentDepth > MAX_HELPER_DEPTH) return;
+    if (current.collapsed || !current.children || current.children.length === 0) return;
+
+    for (let i = 0; i < current.children.length; i++) {
+      recenterInner(current.children[i], false, currentDepth + 1);
+    }
+
+    const parentNode = nodesById.get(current.id);
+    if (!parentNode) return;
+
+    let firstLayout: LayoutNodeLike | undefined;
+    let lastLayout: LayoutNodeLike | undefined;
+    let lastChildModel: MindMapNode | undefined;
+    for (let i = 0; i < current.children.length; i++) {
+      const childModel = current.children[i];
+      const childLayout = nodesById.get(childModel.id);
+      if (!childLayout) continue;
+      if (!firstLayout) firstLayout = childLayout;
+      lastLayout = childLayout;
+      lastChildModel = childModel;
+    }
+    if (!firstLayout || !lastLayout || !lastChildModel) return;
+
+    const parentWidth = calculateNodeWidth(current, config, currentIsRoot);
+    const firstChildX = firstLayout.position.x;
+    const lastChildWidth = calculateNodeWidth(lastChildModel, config, false);
+    const lastChildRight = lastLayout.position.x + lastChildWidth;
+
+    const childrenMidX = (firstChildX + lastChildRight) / 2;
+    const newX = childrenMidX - parentWidth / 2;
+    if (!currentIsRoot && (newX < firstChildX - 0.5 || newX + parentWidth > lastChildRight + 0.5)) {
+      hasProtrudingParent = true;
+    }
+    parentNode.position.x = newX;
+  };
+
+  recenterInner(node, isRoot, depth);
+
+  if (depth === 0 && hasProtrudingParent) {
+    rebalanceProtrudingSubtreesX(node, nodesById, config, isRoot, getSiblingGap(config));
   }
-
-  const parentNode = nodesById.get(node.id);
-  if (!parentNode) return;
-
-  let firstLayout: LayoutNodeLike | undefined;
-  let lastLayout: LayoutNodeLike | undefined;
-  let lastChildModel: MindMapNode | undefined;
-  for (let i = 0; i < node.children.length; i++) {
-    const childModel = node.children[i];
-    const childLayout = nodesById.get(childModel.id);
-    if (!childLayout) continue;
-    if (!firstLayout) firstLayout = childLayout;
-    lastLayout = childLayout;
-    lastChildModel = childModel;
-  }
-  if (!firstLayout || !lastLayout || !lastChildModel) return;
-
-  const parentWidth = calculateNodeWidth(node, config, isRoot);
-  const firstChildX = firstLayout.position.x;
-  const lastChildWidth = calculateNodeWidth(lastChildModel, config, false);
-  const lastChildRight = lastLayout.position.x + lastChildWidth;
-
-  // 将父节点水平居中于子节点范围
-  const childrenMidX = (firstChildX + lastChildRight) / 2;
-  parentNode.position.x = childrenMidX - parentWidth / 2;
 }

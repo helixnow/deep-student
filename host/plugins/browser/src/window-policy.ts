@@ -37,6 +37,7 @@ export type NavigationPolicyListener = (policy: { agentPrivateNetworkGuard: bool
 export interface NavigationPolicyState {
   agentPrivateNetworkGuard: boolean;
   agentAllowInsecureHttp: boolean;
+  syncedToListeners: boolean;
   resolver: AgentHostResolver | null;
   /** Native navigation hooks that mirror the shared state (Rust reads the `Arc` directly). */
   listeners: NavigationPolicyListener[];
@@ -49,12 +50,13 @@ export class NavigationPolicyHandle {
     this.state = {
       agentPrivateNetworkGuard: false,
       agentAllowInsecureHttp: false,
+      syncedToListeners: false,
       resolver,
       listeners: [],
     };
   }
 
-  /** Called after every change (the initial state is off, which is also the native default); returns the disposer. */
+  /** Called after every change (and on initial native sync when Electron starts fail-closed); returns the disposer. */
   observe(listener: NavigationPolicyListener): () => void {
     this.state.listeners.push(listener);
     return () => {
@@ -68,8 +70,9 @@ export class NavigationPolicyHandle {
   }
 
   private update(key: 'agentPrivateNetworkGuard' | 'agentAllowInsecureHttp', enabled: boolean): void {
-    if (this.state[key] === enabled) return;
+    if (this.state.syncedToListeners && this.state[key] === enabled) return;
     this.state[key] = enabled;
+    this.state.syncedToListeners = true;
     const snapshot = this.snapshot();
     for (const listener of [...this.state.listeners]) listener(snapshot);
   }

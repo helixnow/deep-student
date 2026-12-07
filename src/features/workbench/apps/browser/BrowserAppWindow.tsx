@@ -20,8 +20,10 @@ import {
   ArrowRight,
   ArrowSquareOut,
   BookmarkSimple,
+  Camera,
   Crosshair,
   DotsThree,
+  DownloadSimple,
   EyeSlash,
   FileText,
   Globe,
@@ -40,27 +42,43 @@ import {
 import { DsButton } from '@/components/ui/DsButton';
 import { AppMenu, AppMenuContent, AppMenuItem, AppMenuTrigger } from '@/components/ui/app-menu';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import {
+  createBrowserChatHandoffId,
+  enqueueBrowserChatHandoff,
+  markBrowserChatHandoffConsumed,
+  tryDeliverBrowserChatHandoffNow,
+} from '@/shared/browserChatHandoff';
+import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
+import { useViewStore } from '@/stores/viewStore';
 import { cn } from '@/utils/cn';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
-import { useBrowserSession } from '@/features/browser/hooks/useBrowserSession';
-import { browserApi, localizeBrowserGateMessage } from '@/features/browser/browserApi';
-import { BROWSER_CONTENT_USER_INPUT_EVENT } from '@/features/browser/controlModeSync';
 import {
+  activateBrowserCoVision,
+  BROWSER_CONTENT_USER_INPUT_EVENT,
+  BROWSER_CONTEXT_MENU_LEARNING_ACTION_EVENT,
+  BROWSER_NATIVE_CONTEXT_MENU_LEARNING_ACTION_EVENT,
+  browserApi,
   browserSurfaceBoundsFromRect,
   browserSurfaceOcclusionsFromRects,
+  localizeBrowserGateMessage,
+  resolveBrowserLaunchability,
+  resolveEffectiveBrowserCapability,
   shouldShowBrowserSurface,
   shouldSuspendBrowserSurfaceForShellMotion,
-} from '@/features/browser/nativeSurface';
-import type {
-  BrowserControlMode,
-  BrowserRemoteInputEvent,
-  BrowserScreencastFrame,
-  BrowserSurfaceHostMode,
-  BrowserSurfaceOcclusion,
-  BrowserTabInfo,
-} from '@/features/browser/types';
+  useBrowserSession,
+  useBrowserSessionStore,
+  type BrowserContextMenuLearningAction,
+  type BrowserContextMenuLearningPayload,
+  type BrowserControlMode,
+  type BrowserLocalAccessScope,
+  type BrowserRemoteInputEvent,
+  type BrowserScreencastFrame,
+  type BrowserSurfaceHostMode,
+  type BrowserSurfaceOcclusion,
+  type BrowserTabInfo,
+} from '@/features/browser';
 import type { AppWindowProps } from '../../core/types';
 import { hubListenKeyed } from '../../core/eventHub';
 import { useWorkbenchOverlay } from '../../core/shortcuts';
@@ -76,15 +94,130 @@ import {
   type BrowserFocusAddressEventDetail,
 } from './browserChromeEvents';
 import {
+  BROWSER_POINT_PROMPT_SELECTED_EVENT,
   BrowserRegionPickerOverlay,
   type BrowserPointPromptPayload,
+  type BrowserPointPromptRect,
 } from './BrowserRegionPickerOverlay';
-import './BrowserAppWindow.css';
+import { LocalhostOriginGrantDialog } from './LocalhostOriginGrantDialog';
 import {
-  activateBrowserCoVision,
-  resolveBrowserLaunchability,
-  resolveEffectiveBrowserCapability,
-} from '@/features/browser/gates';
+  BROWSER_ANCHOR_NAMESPACE,
+  captureCourseVideoNoteMoment,
+  createBrowserFlashcardAndEnqueue,
+  deriveVideoLessonKey,
+  ensureBrowserFallbackAnchorHandler,
+  executeBrowserAnchorReveal,
+  formatVideoTimestamp,
+  isSameVideoLessonUrl,
+  saveBrowserExcerptAsNote,
+} from './browserStudyActions';
+import './BrowserAppWindow.css';
+import { getAppKernel } from '@/ui-kernel/bootstrap';
+
+ensureBrowserFallbackAnchorHandler();
+
+export const BROWSER_LEARNING_ASK_AI_EVENT = 'browser:context-menu-ask-ai';
+const VIDEO_PLAYBACK_RATES = [1, 1.25, 1.5, 2] as const;
+const IME_TRAILING_ENTER_GUARD_MS = 80;
+const VIDEO_SEEK_RETRY_INTERVAL_MS = 250;
+const VIDEO_SEEK_RETRY_BUDGET_MS = 5_000;
+const MAX_VIDEO_SEEK_ATTEMPTS = 20;
+
+function ensureChatSurfaceOpenForHandoff(): void {
+  const workbenchEnabled =
+    typeof isWorkbenchHostEnabled === 'function' ? isWorkbenchHostEnabled() : true;
+  if (workbenchEnabled) {
+    launchWorkbenchApp({ typeId: 'chat', reason: 'api' });
+    return;
+  }
+  try {
+    useViewStore.getState().setCurrentView('chat-v2');
+  } catch {
+    // noop
+  }
+}
+
+function parseContextMenuLearningPayload(raw: unknown): BrowserContextMenuLearningPayload | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const actionRaw = obj.action;
+  if (
+    actionRaw !== 'explain' &&
+    actionRaw !== 'translate' &&
+    actionRaw !== 'ask_ai' &&
+    actionRaw !== 'save_to_note' &&
+    actionRaw !== 'create_flashcard'
+  ) {
+    return null;
+  }
+  const selectionText =
+    typeof obj.selectionText === 'string'
+      ? obj.selectionText.trim()
+      : typeof obj.selection_text === 'string'
+        ? obj.selection_text.trim()
+        : typeof obj.text === 'string'
+          ? obj.text.trim()
+          : '';
+  const semanticMarkdown =
+    typeof obj.semanticMarkdown === 'string' && obj.semanticMarkdown.trim() !== ''
+      ? obj.semanticMarkdown.trim()
+      : typeof obj.semantic_markdown === 'string' && obj.semantic_markdown.trim() !== ''
+        ? obj.semantic_markdown.trim()
+        : typeof obj.selectionMarkdown === 'string' && obj.selectionMarkdown.trim() !== ''
+          ? obj.selectionMarkdown.trim()
+          : typeof obj.selection_markdown === 'string' && obj.selection_markdown.trim() !== ''
+            ? obj.selection_markdown.trim()
+            : undefined;
+  const rawTexList = Array.isArray(obj.rawTexList ?? obj.raw_tex_list)
+    ? ((obj.rawTexList ?? obj.raw_tex_list) as unknown[]).filter(
+        (item): item is string => typeof item === 'string',
+      )
+    : undefined;
+  const codeBlocks = Array.isArray(obj.codeBlocks ?? obj.code_blocks)
+    ? ((obj.codeBlocks ?? obj.code_blocks) as unknown[]).filter(
+        (item): item is string => typeof item === 'string',
+      )
+    : undefined;
+  const nodeSummary =
+    typeof (obj.nodeSummary ?? obj.node_summary) === 'string'
+      ? ((obj.nodeSummary ?? obj.node_summary) as string)
+      : (obj.nodeSummary ?? obj.node_summary) === null
+        ? null
+        : undefined;
+  const pageUrl =
+    typeof obj.pageUrl === 'string' && obj.pageUrl.trim() !== ''
+      ? obj.pageUrl.trim()
+      : typeof obj.page_url === 'string' && obj.page_url.trim() !== ''
+        ? obj.page_url.trim()
+        : typeof obj.url === 'string'
+          ? obj.url.trim()
+          : '';
+  const pageTitle =
+    typeof obj.pageTitle === 'string' && obj.pageTitle.trim() !== ''
+      ? obj.pageTitle.trim()
+      : typeof obj.page_title === 'string' && obj.page_title.trim() !== ''
+        ? obj.page_title.trim()
+        : typeof obj.title === 'string'
+          ? obj.title.trim()
+          : '';
+  const sessionId =
+    typeof obj.sessionId === 'string'
+      ? obj.sessionId
+      : typeof obj.session_id === 'string'
+        ? obj.session_id
+        : null;
+  return {
+    action: actionRaw as BrowserContextMenuLearningAction,
+    selectionText,
+    ...(semanticMarkdown ? { semanticMarkdown } : {}),
+    ...(rawTexList ? { rawTexList } : {}),
+    ...(codeBlocks ? { codeBlocks } : {}),
+    ...(nodeSummary !== undefined ? { nodeSummary } : {}),
+    pageUrl,
+    pageTitle,
+    sessionId,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Subcomponents
@@ -172,6 +305,8 @@ const AddressBar: React.FC<{
   onSubmit: (value: string) => void;
 }> = ({ draft, loading, disabled = false, security, inputRef, onDraftChange, onSubmit }) => {
   const { t } = useTranslation('workbench');
+  const isComposingRef = useRef(false);
+  const compositionEndAtRef = useRef(0);
   const securityLabel =
     security === 'secure'
       ? t('browser.secureConnection')
@@ -179,13 +314,18 @@ const AddressBar: React.FC<{
         ? t('browser.insecureConnection')
         : t('browser.connectionUnknown');
 
+  const isWithinImeGuardWindow = () =>
+    isComposingRef.current ||
+    (compositionEndAtRef.current > 0 &&
+      Date.now() - compositionEndAtRef.current < IME_TRAILING_ENTER_GUARD_MS);
+
   return (
     <form
       className="wb-browser-address"
       data-loading={loading ? 'true' : 'false'}
       onSubmit={(e) => {
         e.preventDefault();
-        if (disabled) return;
+        if (disabled || isWithinImeGuardWindow()) return;
         const next = draft.trim();
         if (next) onSubmit(next);
       }}
@@ -211,6 +351,24 @@ const AddressBar: React.FC<{
         value={draft}
         disabled={disabled}
         onChange={(e) => onDraftChange(e.target.value)}
+        onCompositionStart={() => {
+          isComposingRef.current = true;
+        }}
+        onCompositionEnd={() => {
+          isComposingRef.current = false;
+          compositionEndAtRef.current = Date.now();
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== 'Enter') return;
+          if (
+            isWithinImeGuardWindow() ||
+            event.nativeEvent.isComposing ||
+            event.keyCode === 229
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
         placeholder={t('browser.addressPlaceholder')}
         aria-label={t('browser.addressPlaceholder')}
         /* 长 URL 被省略号截断时，悬停仍可读到完整地址 */
@@ -699,8 +857,8 @@ const RemoteScreencastViewport: React.FC<{
       const input = imeInputRef.current;
       const text = event.data || input?.value || '';
       if (input) input.value = '';
-      if (!text) return;
       lastCompositionRef.current = { text, at: Date.now() };
+      if (!text) return;
       onRemoteInput({ type: 'insertText', text });
     },
     [onRemoteInput],
@@ -714,8 +872,7 @@ const RemoteScreencastViewport: React.FC<{
       event.currentTarget.value = '';
       if (!text) return;
       const recent = lastCompositionRef.current;
-      if (recent && recent.text === text && Date.now() - recent.at < 50) {
-        lastCompositionRef.current = null;
+      if (recent && recent.text === text && Date.now() - recent.at < IME_TRAILING_ENTER_GUARD_MS) {
         return;
       }
       onRemoteInput({ type: 'insertText', text });
@@ -733,6 +890,12 @@ const RemoteScreencastViewport: React.FC<{
     [onRemoteInput],
   );
 
+  const isTrailingCompositionEnter = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Enter') return false;
+    const recent = lastCompositionRef.current;
+    return recent !== null && Date.now() - recent.at < IME_TRAILING_ENTER_GUARD_MS;
+  }, []);
+
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
       if (
@@ -742,6 +905,10 @@ const RemoteScreencastViewport: React.FC<{
         event.keyCode === 229 ||
         event.key === 'Unidentified'
       ) {
+        return;
+      }
+      if (isTrailingCompositionEnter(event)) {
+        event.preventDefault();
         return;
       }
       // 允许本机 Cmd/Ctrl+V 触发浏览器原生 paste 事件，由 handlePaste 转发剪贴板文本
@@ -758,7 +925,7 @@ const RemoteScreencastViewport: React.FC<{
       }
       onRemoteInput({ type: 'keyDown', key: event.key, modifiers });
     },
-    [onRemoteInput],
+    [isTrailingCompositionEnter, onRemoteInput],
   );
 
   const handleKeyUp = useCallback(
@@ -772,6 +939,10 @@ const RemoteScreencastViewport: React.FC<{
       ) {
         return;
       }
+      if (isTrailingCompositionEnter(event)) {
+        event.preventDefault();
+        return;
+      }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'v') {
         return;
       }
@@ -781,7 +952,7 @@ const RemoteScreencastViewport: React.FC<{
       event.preventDefault();
       onRemoteInput({ type: 'keyUp', key: event.key, modifiers: eventModifiers(event) });
     },
-    [onRemoteInput],
+    [isTrailingCompositionEnter, onRemoteInput],
   );
 
   return (
@@ -1022,6 +1193,7 @@ interface NativeBrowserSurfaceOptions {
 
 interface NativeBrowserSurfaceHandle {
   hostMode: BrowserSurfaceHostMode | null;
+  domOccluded: boolean;
   recordHostMode: (mode: BrowserSurfaceHostMode) => void;
   refreshHostMode: () => Promise<BrowserSurfaceHostMode | null>;
 }
@@ -1034,6 +1206,7 @@ function useNativeBrowserSurface({
   overlayOpen,
 }: NativeBrowserSurfaceOptions): NativeBrowserSurfaceHandle {
   const [suspended, setSuspended] = useState(false);
+  const [domOccluded, setDomOccluded] = useState(false);
   const [shellMotion, setShellMotion] = useState(() => ({
     suspended: isWorkbenchShellMotionActive(slotRef.current),
     ownWindowDragging: isOwnWorkbenchWindowDragging(slotRef.current),
@@ -1043,6 +1216,7 @@ function useNativeBrowserSurface({
   hostModeRef.current = hostMode;
   const mountedRef = useRef(true);
   const frameRef = useRef<number | null>(null);
+  const hideDeferRafRef = useRef<number | null>(null);
   const scheduleMeasureRef = useRef<() => void>(() => {});
   const lastBoundsKeyRef = useRef('');
   const latestBoundsKeyRef = useRef('');
@@ -1146,6 +1320,8 @@ function useNativeBrowserSurface({
       return;
     }
     const { blocksBrowserInput, ...surfaceLayers } = browserSurfaceOcclusions(slot, slotRect);
+    const hasVisualOcclusion = blocksBrowserInput || surfaceLayers.occlusions.length > 0;
+    setDomOccluded((prev) => (prev === hasVisualOcclusion ? prev : hasVisualOcclusion));
     if (blocksBrowserInput !== inputShieldActiveRef.current) {
       inputShieldActiveRef.current = blocksBrowserInput;
       if (blocksBrowserInput) {
@@ -1380,6 +1556,10 @@ function useNativeBrowserSurface({
 
   useLayoutEffect(() => {
     if (!isTauriRuntime()) return;
+    if (hideDeferRafRef.current != null) {
+      cancelAnimationFrame(hideDeferRafRef.current);
+      hideDeferRafRef.current = null;
+    }
     const previousSession = previousSessionRef.current;
     if (previousSession && previousSession !== sessionId) {
       requestVisibility(previousSession, false);
@@ -1396,7 +1576,19 @@ function useNativeBrowserSurface({
       frameRef.current = null;
       latestBoundsKeyRef.current = '';
       boundsPendingRef.current = false;
-      requestVisibility(sessionId, false);
+      // 跨平台零闪烁遮挡：先让 pageSlotRef 渲染缓存静帧替身完成 1 帧提交，再隐藏原生视图并释放焦点。
+      if (typeof requestAnimationFrame === 'function') {
+        const targetSession = sessionId;
+        hideDeferRafRef.current = requestAnimationFrame(() => {
+          hideDeferRafRef.current = null;
+          if (!mountedRef.current || stateRef.current.desiredVisible) return;
+          requestVisibility(targetSession, false);
+          void browserApi.releaseSurfaceFocus(targetSession).catch(() => {});
+        });
+      } else {
+        requestVisibility(sessionId, false);
+        void browserApi.releaseSurfaceFocus(sessionId).catch(() => {});
+      }
       return;
     }
     scheduleMeasureRef.current();
@@ -1495,6 +1687,10 @@ function useNativeBrowserSurface({
       mountedRef.current = false;
       const currentSessionId = stateRef.current.sessionId;
       stateRef.current = { ...stateRef.current, desiredVisible: false };
+      if (hideDeferRafRef.current != null) {
+        cancelAnimationFrame(hideDeferRafRef.current);
+        hideDeferRafRef.current = null;
+      }
       if (currentSessionId && isTauriRuntime()) {
         requestVisibility(currentSessionId, false);
       }
@@ -1512,7 +1708,7 @@ function useNativeBrowserSurface({
     }
   }, [recordMode]);
 
-  return { hostMode, recordHostMode: recordMode, refreshHostMode };
+  return { hostMode, domOccluded, recordHostMode: recordMode, refreshHostMode };
 }
 
 // ---------------------------------------------------------------------------
@@ -1530,6 +1726,16 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   // 窗口内容区尺寸分级（data-wb-sys-size），供 CSS 收紧窄窗 chrome 留白
   const { ref: sizeRef } = useWbSysSize();
   const session = useBrowserSession({ launchPayload, hydrateOnMount: true });
+  const pendingDownloadNotice = useBrowserSessionStore((s) => s.pendingDownloadNotice);
+  const dismissDownloadNotice = useBrowserSessionStore((s) => s.dismissDownloadNotice);
+  const pendingLocalOriginPrompt = useBrowserSessionStore((s) => s.pendingLocalOriginPrompt);
+  const dismissLocalOriginPrompt = useBrowserSessionStore((s) => s.dismissLocalOriginPrompt);
+  const activeVideo = useBrowserSessionStore((s) => s.activeVideo);
+  const setActiveVideo = useBrowserSessionStore((s) => s.setActiveVideo);
+  const pendingAnchorReveal = useBrowserSessionStore((s) => s.pendingAnchorReveal);
+  const setPendingAnchorReveal = useBrowserSessionStore((s) => s.setPendingAnchorReveal);
+  const cachedSurfaceSnapshotUrl = useBrowserSessionStore((s) => s.cachedSurfaceSnapshotUrl);
+  const setCachedSurfaceSnapshotUrl = useBrowserSessionStore((s) => s.setCachedSurfaceSnapshotUrl);
   const closeSession = session.closeSession;
   const hydrateFromRust = session.hydrateFromRust;
   const [gatesDisabled, setGatesDisabled] = useState(false);
@@ -1642,16 +1848,19 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     return () => observer.disconnect();
   }, [rootEl]);
 
-  const { hostMode, recordHostMode, refreshHostMode } = useNativeBrowserSurface({
+  const browserOverlayOpen =
+    workbenchOverlayOpen ||
+    appsPanelOpen ||
+    transientPhase != null ||
+    regionPickerState.open ||
+    pendingLocalOriginPrompt !== null;
+
+  const { hostMode, domOccluded, recordHostMode, refreshHostMode } = useNativeBrowserSurface({
     windowId,
     slotRef: pageSlotRef,
     sessionId: session.sessionId,
     isVisible: isVisible && session.contentVisible,
-    overlayOpen:
-      workbenchOverlayOpen ||
-      appsPanelOpen ||
-      transientPhase != null ||
-      regionPickerState.open,
+    overlayOpen: browserOverlayOpen,
   });
 
   useEffect(() => {
@@ -1683,15 +1892,18 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   }, [windowId]);
 
   useEffect(() => {
-    if (!launchPayload || typeof launchPayload !== 'object') return;
-    if ((launchPayload as { focusAddress?: unknown }).focusAddress === true) {
-      const emit = () => {
-        addressRef.current?.focus();
-        addressRef.current?.select();
-      };
-      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(emit);
-      window.setTimeout(emit, 120);
+    if (!launchPayload || typeof launchPayload !== 'object') return undefined;
+    if ((launchPayload as { focusAddress?: unknown }).focusAddress !== true) return undefined;
+    const emit = () => {
+      addressRef.current?.focus();
+      addressRef.current?.select();
+    };
+    emit();
+    if (typeof requestAnimationFrame === 'function') {
+      const rafId = requestAnimationFrame(emit);
+      return () => cancelAnimationFrame(rafId);
     }
+    return undefined;
   }, [launchPayload]);
 
   const pendingNavigateUrlRef = useRef<string | null>(null);
@@ -1874,6 +2086,15 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       });
   }, [extracting, gatesDisabled, session.sessionId, t]);
 
+  const [importingDownload, setImportingDownload] = useState(false);
+  const [grantingLocalAccess, setGrantingLocalAccess] = useState(false);
+  const lastContextActionSigRef = useRef<{ sig: string; at: number } | null>(null);
+
+  const [capturingVideoMoment, setCapturingVideoMoment] = useState(false);
+  const capturingVideoLockRef = useRef(false);
+  const courseNoteByLessonRef = useRef<Map<string, string>>(new Map());
+  const autoImportPdfPendingRef = useRef(false);
+
   const handleSavePage = useCallback(() => {
     if (gatesDisabled || !session.sessionId || savingPage) return;
     setSavingPage(true);
@@ -1881,12 +2102,80 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       .savePageToVfs(session.sessionId)
       .then((result) => {
         if (!result.ok) {
-          throw new Error(t('browser.savePageFailedGeneric', { defaultValue: '未能保存当前网页' }));
+          throw new Error(
+            result.error ||
+              t('browser.savePageFailedGeneric', { defaultValue: '未能保存当前网页' }),
+          );
         }
-        showGlobalNotification(
-          'success',
-          t('browser.savePageSuccess', { defaultValue: '已存入学习空间' }),
-        );
+        const message = result.path
+          ? t('browser.savePageSuccessWithPath', {
+              path: result.path,
+              defaultValue: '已存入学习空间：{{path}}',
+            })
+          : t('browser.savePageSuccess', { defaultValue: '已存入学习空间' });
+        const pdfUrl = result.pdfUrl?.trim();
+        const bibtex = result.bibtex?.trim();
+        if (pdfUrl && /^https?:\/\//i.test(pdfUrl)) {
+          const downloadTriggerUrl = pdfUrl.includes('#')
+            ? `${pdfUrl}&__ds_download=1`
+            : `${pdfUrl}#__ds_download=1`;
+          showGlobalNotification('success', message, undefined, {
+            action: {
+              label: t('browser.fetchPaperPdf', { defaultValue: '拉取论文 PDF' }),
+              onClick: () => {
+                autoImportPdfPendingRef.current = true;
+                showGlobalNotification(
+                  'info',
+                  t('browser.fetchingPaperPdf', { defaultValue: '正在拉取论文 PDF…' }),
+                );
+                void session.navigate(downloadTriggerUrl, { forceUserControl: true }).catch((err: unknown) => {
+                  autoImportPdfPendingRef.current = false;
+                  showGlobalNotification('error', getErrorMessage(err));
+                });
+              },
+            },
+          });
+          if (bibtex) {
+            showGlobalNotification(
+              'info',
+              t('browser.bibtexReadyHint', { defaultValue: '已同时提取论文引用信息' }),
+              undefined,
+              {
+                action: {
+                  label: t('browser.copyBibtex', { defaultValue: '复制 BibTeX' }),
+                  onClick: () => {
+                    void copyTextToClipboard(bibtex).then((copied) => {
+                      showGlobalNotification(
+                        copied ? 'success' : 'error',
+                        copied
+                          ? t('browser.copyBibtexSuccess', { defaultValue: '已复制 BibTeX 引用' })
+                          : t('browser.copyBibtexFailed', { defaultValue: '复制 BibTeX 失败' }),
+                      );
+                    });
+                  },
+                },
+              },
+            );
+          }
+        } else if (bibtex) {
+          showGlobalNotification('success', message, undefined, {
+            action: {
+              label: t('browser.copyBibtex', { defaultValue: '复制 BibTeX' }),
+              onClick: () => {
+                void copyTextToClipboard(bibtex).then((copied) => {
+                  showGlobalNotification(
+                    copied ? 'success' : 'error',
+                    copied
+                      ? t('browser.copyBibtexSuccess', { defaultValue: '已复制 BibTeX 引用' })
+                      : t('browser.copyBibtexFailed', { defaultValue: '复制 BibTeX 失败' }),
+                  );
+                });
+              },
+            },
+          });
+        } else {
+          showGlobalNotification('success', message);
+        }
       })
       .catch((err: unknown) => {
         showGlobalNotification(
@@ -1900,7 +2189,99 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       .finally(() => {
         setSavingPage(false);
       });
-  }, [gatesDisabled, savingPage, session.sessionId, t]);
+  }, [gatesDisabled, savingPage, session, t]);
+
+  const handleImportDownload = useCallback(() => {
+    const notice = pendingDownloadNotice;
+    if (gatesDisabled || !notice || importingDownload) return;
+    setImportingDownload(true);
+    void browserApi
+      .importDownloadToVfs(notice.downloadId)
+      .then((result) => {
+        if (!result.ok) {
+          throw new Error(
+            result.error ||
+              t('browser.importDownloadFailedGeneric', { defaultValue: '未能导入已下载文档' }),
+          );
+        }
+        dismissDownloadNotice();
+        showGlobalNotification(
+          'success',
+          result.path
+            ? t('browser.importDownloadSuccessWithPath', {
+                filename: notice.filename,
+                path: result.path,
+                defaultValue: '已导入学习空间：{{path}}',
+              })
+            : t('browser.importDownloadSuccess', {
+                filename: notice.filename,
+                defaultValue: '已将 {{filename}} 存入学习空间',
+              }),
+        );
+      })
+      .catch((err: unknown) => {
+        showGlobalNotification(
+          'error',
+          t('browser.importDownloadFailed', {
+            error: getErrorMessage(err),
+            defaultValue: '导入学习空间失败：{{error}}',
+          }),
+        );
+      })
+      .finally(() => {
+        setImportingDownload(false);
+      });
+  }, [dismissDownloadNotice, gatesDisabled, importingDownload, pendingDownloadNotice, t]);
+
+  const handleGrantLocalOrigin = useCallback(
+    (scope: BrowserLocalAccessScope) => {
+      const prompt = pendingLocalOriginPrompt;
+      if (!prompt || grantingLocalAccess) return;
+      setGrantingLocalAccess(true);
+      void browserApi
+        .grantLocalAccess(prompt.origin, scope)
+        .then(async (result) => {
+          if (!result.ok) {
+            throw new Error(
+              result.error ||
+                t('browser.localAccess.grantFailedGeneric', { defaultValue: '本地访问授权失败' }),
+            );
+          }
+          dismissLocalOriginPrompt();
+          session.clearError();
+          showGlobalNotification(
+            'success',
+            scope === 'session'
+              ? t('browser.localAccess.grantedSession', {
+                  origin: prompt.origin,
+                  defaultValue: '已在本次会话允许访问 {{origin}}',
+                })
+              : t('browser.localAccess.grantedOnce', {
+                  origin: prompt.origin,
+                  defaultValue: '已允许本次访问 {{origin}}',
+                }),
+          );
+          if (prompt.url) {
+            await session.navigate(prompt.url, { forceUserControl: true }).catch(() => {});
+          } else {
+            await session.reload().catch(() => {});
+          }
+        })
+        .catch((err: unknown) => {
+          showGlobalNotification(
+            'error',
+            t('browser.localAccess.grantFailed', {
+              error: getErrorMessage(err),
+              defaultValue: '授权失败：{{error}}',
+            }),
+          );
+        })
+        .finally(() => {
+          setGrantingLocalAccess(false);
+        });
+    },
+    [dismissLocalOriginPrompt, grantingLocalAccess, pendingLocalOriginPrompt, session, t],
+  );
 
   const handleActivateBrowser = useCallback(() => {
     if (activatingBrowser) return;
@@ -1961,6 +2342,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
             }),
           );
         }
+        setCachedSurfaceSnapshotUrl(shot.dataUrl);
         setRegionPickerState({
           open: true,
           imageDataUrl: shot.dataUrl,
@@ -1981,22 +2363,511 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     regionPickerState.open,
     session.screencastFrame,
     session.sessionId,
+    setCachedSurfaceSnapshotUrl,
     t,
   ]);
+
+  const handleResolveRegionCapture = useCallback(
+    async (rect: BrowserPointPromptRect) => {
+      if (!session.sessionId) return null;
+      return browserApi.captureRegion(session.sessionId, rect);
+    },
+    [session.sessionId],
+  );
+
+  const handleRegionSaveToNote = useCallback(
+    async (payload: BrowserPointPromptPayload): Promise<boolean> => {
+      const res = await saveBrowserExcerptAsNote({
+        semanticMarkdown: payload.semanticMarkdown,
+        rawTexList: payload.rawTexList,
+        imageDataUrl: payload.imageDataUrl,
+        pageUrl: payload.pageUrl || session.currentUrl,
+        pageTitle: payload.pageTitle || session.title,
+      });
+      return res.ok;
+    },
+    [session.currentUrl, session.title],
+  );
+
+  const handleRegionCreateFlashcard = useCallback(
+    async (payload: BrowserPointPromptPayload): Promise<boolean> => {
+      const res = await createBrowserFlashcardAndEnqueue({
+        semanticMarkdown: payload.semanticMarkdown,
+        rawTexList: payload.rawTexList,
+        imageDataUrl: payload.imageDataUrl,
+        pageUrl: payload.pageUrl || session.currentUrl,
+        pageTitle: payload.pageTitle || session.title,
+      });
+      return res.ok;
+    },
+    [session.currentUrl, session.title],
+  );
 
   const handleCancelRegionPicker = useCallback(() => {
     setRegionPickerState((prev) => ({ ...prev, open: false }));
   }, []);
 
   const handleConfirmRegionPicker = useCallback(
-    (_payload: BrowserPointPromptPayload) => {
+    (payload: BrowserPointPromptPayload, alreadyAcknowledged: boolean) => {
       setRegionPickerState((prev) => ({ ...prev, open: false }));
-      showGlobalNotification(
-        'success',
-        t('browser.regionPicker.sentSuccess', { defaultValue: '已将选区发送到对话' }),
-      );
+      if (alreadyAcknowledged) {
+        showGlobalNotification(
+          'success',
+          t('browser.regionPicker.sentSuccess', { defaultValue: '已将选区发送到对话' }),
+        );
+        return;
+      }
+
+      // 对话输入栏尚未挂载（冷启动/懒加载）时写入持久化待消费队列并唤起对话界面，
+      // 由 useBrowserInputBridge 挂载后幂等排空并回执通知，彻底清零盲猜挂载延时重试。
+      enqueueBrowserChatHandoff({
+        handoffId: payload.handoffId,
+        kind: 'point_prompt',
+        browserSessionId: session.sessionId,
+        selectionKind: payload.kind,
+        pageUrl: payload.pageUrl,
+        pageTitle: payload.pageTitle,
+        rect: payload.rect,
+        imageDataUrl: payload.imageDataUrl,
+        viewportWidth: payload.viewportWidth,
+        viewportHeight: payload.viewportHeight,
+        capturedAt: payload.capturedAt,
+        ...(payload.semanticMarkdown ? { semanticMarkdown: payload.semanticMarkdown } : {}),
+        ...(payload.rawTexList ? { rawTexList: payload.rawTexList } : {}),
+        ...(payload.codeBlocks ? { codeBlocks: payload.codeBlocks } : {}),
+        ...(payload.nodeSummary !== undefined ? { nodeSummary: payload.nodeSummary } : {}),
+        onConsumed: () => {
+          showGlobalNotification(
+            'success',
+            t('browser.regionPicker.sentSuccess', { defaultValue: '已将选区发送到对话' }),
+          );
+        },
+      });
+      ensureChatSurfaceOpenForHandoff();
     },
-    [t],
+    [session.sessionId, t],
+  );
+
+  const dispatchContextMenuLearningAction = useCallback(
+    (rawPayload: unknown) => {
+      const parsed = parseContextMenuLearningPayload(rawPayload);
+      if (!parsed) return;
+      if (parsed.sessionId && session.sessionId && parsed.sessionId !== session.sessionId) {
+        return;
+      }
+      const sig = `${parsed.action}|${parsed.pageUrl}|${parsed.selectionText.slice(0, 64)}`;
+      const now = Date.now();
+      if (
+        lastContextActionSigRef.current &&
+        lastContextActionSigRef.current.sig === sig &&
+        now - lastContextActionSigRef.current.at < 80
+      ) {
+        return;
+      }
+      lastContextActionSigRef.current = { sig, at: now };
+
+      const pageUrl = parsed.pageUrl || session.currentUrl;
+      const pageTitle = parsed.pageTitle || session.title;
+
+      if (parsed.action === 'save_to_note') {
+        void saveBrowserExcerptAsNote({
+          selectionText: parsed.selectionText,
+          semanticMarkdown: parsed.semanticMarkdown,
+          rawTexList: parsed.rawTexList,
+          pageUrl,
+          pageTitle,
+        });
+        return;
+      }
+
+      if (parsed.action === 'create_flashcard') {
+        void createBrowserFlashcardAndEnqueue({
+          selectionText: parsed.selectionText,
+          semanticMarkdown: parsed.semanticMarkdown,
+          rawTexList: parsed.rawTexList,
+          pageUrl,
+          pageTitle,
+        });
+        return;
+      }
+
+      const { sessionId: rawBrowserSessionId, ...restParsed } = parsed;
+      const resolvedBrowserSessionId = rawBrowserSessionId ?? session.sessionId ?? null;
+      const handoffId = createBrowserChatHandoffId();
+      const handoffInput = {
+        handoffId,
+        kind: 'context_menu' as const,
+        action: parsed.action,
+        browserSessionId: resolvedBrowserSessionId,
+        selectionText: parsed.selectionText,
+        ...(parsed.semanticMarkdown
+          ? {
+              selectionMarkdown: parsed.semanticMarkdown,
+              semanticMarkdown: parsed.semanticMarkdown,
+            }
+          : {}),
+        ...(parsed.rawTexList ? { rawTexList: parsed.rawTexList } : {}),
+        ...(parsed.codeBlocks ? { codeBlocks: parsed.codeBlocks } : {}),
+        ...(parsed.nodeSummary !== undefined ? { nodeSummary: parsed.nodeSummary } : {}),
+        pageUrl,
+        pageTitle,
+      };
+
+      const immediate = tryDeliverBrowserChatHandoffNow(handoffInput);
+      if (immediate.consumed) {
+        return;
+      }
+
+      let acknowledged = false;
+      const acknowledge = (accepted: boolean) => {
+        if (accepted) {
+          acknowledged = true;
+          markBrowserChatHandoffConsumed(handoffId);
+        }
+      };
+      const detail = {
+        ...restParsed,
+        handoffId,
+        ...(resolvedBrowserSessionId ? { browserSessionId: resolvedBrowserSessionId } : {}),
+        ...(parsed.semanticMarkdown ? { selectionMarkdown: parsed.semanticMarkdown } : {}),
+        pageUrl,
+        pageTitle,
+        url: pageUrl,
+        title: pageTitle,
+        acknowledge,
+      };
+      try {
+        window.dispatchEvent(new CustomEvent(BROWSER_LEARNING_ASK_AI_EVENT, { detail }));
+      } catch {
+        // noop
+      }
+      if (!acknowledged) {
+        enqueueBrowserChatHandoff(handoffInput);
+        ensureChatSurfaceOpenForHandoff();
+      }
+    },
+    [session.currentUrl, session.sessionId, session.title],
+  );
+
+  // 当「拉取论文 PDF」触发 PDF 下载完成时，自动导入学习空间
+  useEffect(() => {
+    if (!autoImportPdfPendingRef.current || !pendingDownloadNotice || importingDownload) return;
+    if (pendingDownloadNotice.extension === '.pdf') {
+      autoImportPdfPendingRef.current = false;
+      handleImportDownload();
+    }
+  }, [handleImportDownload, importingDownload, pendingDownloadNotice]);
+
+  // 页面稳定后在浏览器空闲期缓存视口静帧，供模态框/浮层遮挡时零闪烁替身显示
+  useEffect(() => {
+    if (
+      gatesDisabled ||
+      !session.sessionId ||
+      session.loading ||
+      hostMode !== 'embedded' ||
+      browserOverlayOpen ||
+      domOccluded ||
+      typeof window === 'undefined' ||
+      typeof window.requestIdleCallback !== 'function'
+    ) {
+      return undefined;
+    }
+    const targetSessionId = session.sessionId;
+    const idleId = window.requestIdleCallback(
+      () => {
+        void browserApi
+          .captureViewportSnapshot(targetSessionId)
+          .then((shot) => {
+            if (shot.ok && shot.dataUrl) {
+              setCachedSurfaceSnapshotUrl(shot.dataUrl);
+            }
+          })
+          .catch(() => {});
+      },
+      { timeout: 800 },
+    );
+    return () => {
+      if (typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleId);
+      }
+    };
+  }, [
+    browserOverlayOpen,
+    domOccluded,
+    gatesDisabled,
+    hostMode,
+    session.currentUrl,
+    session.loading,
+    session.sessionId,
+    setCachedSurfaceSnapshotUrl,
+  ]);
+
+  // 探测当前页 HTML5 <video> 状态（无视频页最多探测 2 次即静默，有视频页轻量同步当前秒数）
+  useEffect(() => {
+    if (gatesDisabled || !session.sessionId || !isVisible) return;
+    let cancelled = false;
+    let missCount = 0;
+    const targetSessionId = session.sessionId;
+
+    const inspectOnce = async () => {
+      if (cancelled || typeof browserApi.videoControl !== 'function') return;
+      try {
+        const state = await browserApi.videoControl(targetSessionId, { action: 'inspect' });
+        if (cancelled) return;
+        if (state.hasVideo) {
+          missCount = 0;
+          setActiveVideo(state);
+        } else {
+          missCount += 1;
+          setActiveVideo(null);
+        }
+      } catch {
+        missCount += 2;
+      }
+    };
+
+    void inspectOnce();
+    const interval = window.setInterval(() => {
+      if (missCount >= 8) return;
+      void inspectOnce();
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [gatesDisabled, isVisible, session.currentUrl, session.loading, session.sessionId, setActiveVideo]);
+
+  const handleCaptureVideoMoment = useCallback(() => {
+    if (gatesDisabled || !session.sessionId || capturingVideoMoment || capturingVideoLockRef.current) {
+      return;
+    }
+    capturingVideoLockRef.current = true;
+    setCapturingVideoMoment(true);
+    const lessonKey = deriveVideoLessonKey(session.currentUrl) || session.currentUrl;
+    const existingNoteId = lessonKey ? (courseNoteByLessonRef.current.get(lessonKey) ?? null) : null;
+    void captureCourseVideoNoteMoment({
+      sessionId: session.sessionId,
+      fallbackUrl: session.currentUrl,
+      fallbackTitle: session.title,
+      existingNoteId,
+    })
+      .then((res) => {
+        if (res.ok && res.noteId && lessonKey) {
+          courseNoteByLessonRef.current.set(lessonKey, res.noteId);
+        }
+        if (res.ok && res.drmProtected && res.timestampLabel) {
+          showGlobalNotification(
+            'info',
+            t('browser.videoCompanion.drmFallbackHint', {
+              time: res.timestampLabel,
+              defaultValue: '受保护视频流仅记录 {{time}} 时间戳与字幕',
+            }),
+          );
+        }
+      })
+      .finally(() => {
+        capturingVideoLockRef.current = false;
+        setCapturingVideoMoment(false);
+      });
+  }, [capturingVideoMoment, gatesDisabled, session.currentUrl, session.sessionId, session.title, t]);
+
+  const handleSetVideoPlaybackRate = useCallback(
+    (rate: number) => {
+      if (!session.sessionId || typeof browserApi.videoControl !== 'function') return;
+      void browserApi
+        .videoControl(session.sessionId, { action: 'set_rate', playbackRate: rate })
+        .then((nextState) => {
+          if (nextState.hasVideo) setActiveVideo(nextState);
+        })
+        .catch((err: unknown) => {
+          showGlobalNotification('error', getErrorMessage(err));
+        });
+    },
+    [session.sessionId, setActiveVideo],
+  );
+
+  // 注册 `'browser'` 语义锚点处理器，实现笔记 / FSRS 闪卡双向秒级回跳
+  useEffect(() => {
+    try {
+      const kernel = getAppKernel();
+      if (!kernel?.anchors) return;
+      return kernel.anchors.registerAnchorRevealHandler('custom', {
+        canHandle: (anchor) => {
+          if (anchor.namespace !== BROWSER_ANCHOR_NAMESPACE) return false;
+          return isActive ? 'exact-focused' : 'exact-mounted';
+        },
+        reveal: (anchor) =>
+          executeBrowserAnchorReveal(anchor, {
+            sessionId: session.sessionId,
+            currentUrl: session.currentUrl,
+            tabs: session.tabs,
+            activeTabId: session.activeTabId,
+            switchTab: session.switchTab,
+            navigate: session.navigate,
+          }),
+      });
+    } catch {
+      return undefined;
+    }
+  }, [
+    isActive,
+    session.activeTabId,
+    session.currentUrl,
+    session.navigate,
+    session.sessionId,
+    session.switchTab,
+    session.tabs,
+  ]);
+
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  // 冷启动或新开课页完成加载后，受控探测重试网课秒级 seek（成功后才清锚点，超时无视频如实提示）
+  useEffect(() => {
+    if (
+      !pendingAnchorReveal ||
+      !session.sessionId ||
+      session.loading ||
+      typeof browserApi.videoControl !== 'function'
+    ) {
+      return undefined;
+    }
+    if (Date.now() - pendingAnchorReveal.createdAt > 20_000) {
+      setPendingAnchorReveal(null);
+      if (pendingAnchorReveal.mode === 'video') {
+        showGlobalNotification(
+          'warning',
+          tRef.current('browser.videoCompanion.seekVideoNotFound', {
+            defaultValue: '当前页面未检测到可定位的视频播放器，已打开原网页',
+          }),
+        );
+      }
+      return undefined;
+    }
+    if (pendingAnchorReveal.mode !== 'video' || pendingAnchorReveal.timeSec === undefined) {
+      setPendingAnchorReveal(null);
+      return undefined;
+    }
+    if (!isSameVideoLessonUrl(session.currentUrl, pendingAnchorReveal.url)) {
+      return undefined;
+    }
+
+    const targetTime = pendingAnchorReveal.timeSec;
+    const targetSessionId = session.sessionId;
+    const startedAt = Date.now();
+    let cancelled = false;
+    let inFlight = false;
+    let attempts = 0;
+    let intervalId: number | null = null;
+
+    const stopLoop = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const failWithNotice = () => {
+      if (cancelled) return;
+      cancelled = true;
+      stopLoop();
+      setPendingAnchorReveal(null);
+      showGlobalNotification(
+        'warning',
+        tRef.current('browser.videoCompanion.seekVideoNotFound', {
+          defaultValue: '当前页面未检测到可定位的视频播放器，已打开原网页',
+        }),
+      );
+    };
+
+    const attemptSeek = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      attempts += 1;
+      try {
+        const nextState = await browserApi.videoControl(targetSessionId, {
+          action: 'seek',
+          timeSec: targetTime,
+        });
+        if (cancelled) return;
+        if (nextState.hasVideo) {
+          cancelled = true;
+          stopLoop();
+          setActiveVideo(nextState);
+          setPendingAnchorReveal(null);
+          return;
+        }
+      } catch {
+        // SPA 播放器异步初始化期允许继续在超时预算内重试
+      } finally {
+        inFlight = false;
+      }
+      if (
+        !cancelled &&
+        (attempts >= MAX_VIDEO_SEEK_ATTEMPTS ||
+          Date.now() - startedAt >= VIDEO_SEEK_RETRY_BUDGET_MS)
+      ) {
+        failWithNotice();
+      }
+    };
+
+    void attemptSeek();
+    intervalId = window.setInterval(() => {
+      void attemptSeek();
+    }, VIDEO_SEEK_RETRY_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      stopLoop();
+    };
+  }, [
+    pendingAnchorReveal,
+    session.currentUrl,
+    session.loading,
+    session.sessionId,
+    setActiveVideo,
+    setPendingAnchorReveal,
+  ]);
+
+  useEffect(() => {
+    if (gatesDisabled) return;
+    const disposeNative = hubListenKeyed(
+      BROWSER_NATIVE_CONTEXT_MENU_LEARNING_ACTION_EVENT,
+      `wb-browser-ctx-native-${windowId}`,
+      dispatchContextMenuLearningAction,
+    );
+    const disposeForwarded = hubListenKeyed(
+      BROWSER_CONTEXT_MENU_LEARNING_ACTION_EVENT,
+      `wb-browser-ctx-fwd-${windowId}`,
+      dispatchContextMenuLearningAction,
+    );
+    return () => {
+      disposeNative();
+      disposeForwarded();
+    };
+  }, [dispatchContextMenuLearningAction, gatesDisabled, windowId]);
+
+  useEventRegistry(
+    !gatesDisabled
+      ? [
+          {
+            target: 'window',
+            type: BROWSER_NATIVE_CONTEXT_MENU_LEARNING_ACTION_EVENT,
+            listener: (event) => {
+              dispatchContextMenuLearningAction((event as CustomEvent<unknown>).detail);
+            },
+          },
+          {
+            target: 'window',
+            type: BROWSER_CONTEXT_MENU_LEARNING_ACTION_EVENT,
+            listener: (event) => {
+              dispatchContextMenuLearningAction((event as CustomEvent<unknown>).detail);
+            },
+          },
+        ]
+      : [],
+    [dispatchContextMenuLearningAction, gatesDisabled],
   );
 
   useEventRegistry(
@@ -2082,7 +2953,12 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   const handleRemoteFrameAck = useCallback(
     (frame: BrowserScreencastFrame) => {
       if (!session.sessionId) return;
-      void browserApi.ackScreencastFrame(session.sessionId, frame.timestamp, frame.sessionId);
+      void browserApi.ackScreencastFrame(
+        session.sessionId,
+        frame.timestamp,
+        frame.sessionId,
+        frame.frameSeq,
+      );
     },
     [session.sessionId],
   );
@@ -2252,7 +3128,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
                 </DsButton>
               ) : null}
               <AppMenu open={moreMenuOpen} onOpenChange={setMoreMenuOpen}>
-                <AppMenuTrigger>
+                <AppMenuTrigger asChild>
                   <DsButton
                     variant="ghost"
                     size="sm"
@@ -2318,10 +3194,77 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
           <ToolbarControlStatus controlMode={session.controlMode} onTakeOver={handleTakeOver} />
         </div>
       </div>
-      {!gatesDisabled &&
-      hostMode === 'remote' &&
-      session.sessionId &&
-      session.remoteDisconnected ? (
+      {!gatesDisabled && session.sessionId && activeVideo?.hasVideo ? (
+        <div
+          className="wb-browser-video-bar"
+          role="toolbar"
+          aria-label={t('browser.videoCompanion.ariaLabel', { defaultValue: '网课时间轴伴读栏' })}
+          data-testid="wb-browser-video-bar"
+        >
+          <div className="wb-browser-video-bar-left">
+            <DsButton
+              variant="ghost"
+              size="sm"
+              disabled={capturingVideoMoment}
+              onClick={handleCaptureVideoMoment}
+              className="wb-browser-handback-resume"
+              data-testid="wb-browser-video-capture-btn"
+            >
+              <Camera size={14} weight="bold" aria-hidden />
+              {capturingVideoMoment
+                ? t('browser.videoCompanion.capturingMoment', { defaultValue: '正在截帧…' })
+                : t('browser.videoCompanion.captureMoment', {
+                    time: formatVideoTimestamp(activeVideo.currentTime),
+                    defaultValue: '截帧记笔记 {{time}}',
+                  })}
+            </DsButton>
+          </div>
+          <div className="wb-browser-video-bar-rates">
+            {VIDEO_PLAYBACK_RATES.map((rate) => {
+              const isRateActive = Math.abs(activeVideo.playbackRate - rate) < 0.05;
+              return (
+                <DsButton
+                  key={rate}
+                  variant="ghost"
+                  size="sm"
+                  aria-pressed={isRateActive}
+                  className={cn(isRateActive && 'wb-browser-video-rate-active')}
+                  onClick={() => handleSetVideoPlaybackRate(rate)}
+                  aria-label={t('browser.videoCompanion.rateLabel', {
+                    rate: String(rate),
+                    defaultValue: '倍速 {{rate}}x',
+                  })}
+                  data-testid={`wb-browser-video-rate-${rate}`}
+                >
+                  {`${rate}x`}
+                </DsButton>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+      {!gatesDisabled && session.lastError ? (
+        <div className="wb-browser-error" role="alert" data-testid="wb-browser-error">
+          <WarningCircle size={14} weight="fill" aria-hidden />
+          <span className="wb-browser-error-text">
+            {localizeBrowserGateMessage(session.lastError ?? '')}
+          </span>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            iconOnly
+            className="wb-browser-error-dismiss"
+            onClick={session.clearError}
+            aria-label={t('browser.dismissError', { defaultValue: '关闭错误提示' })}
+            title={t('browser.dismissError', { defaultValue: '关闭错误提示' })}
+          >
+            <X size={12} weight="bold" aria-hidden />
+          </DsButton>
+        </div>
+      ) : !gatesDisabled &&
+        hostMode === 'remote' &&
+        session.sessionId &&
+        session.remoteDisconnected ? (
         <div
           className="wb-browser-reconnect"
           role="status"
@@ -2346,10 +3289,9 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
             {t('browser.remoteReconnectAction', { defaultValue: '重新连接' })}
           </DsButton>
         </div>
-      ) : null}
-      {!gatesDisabled &&
-      session.sessionId &&
-      (session.userTakeover || session.pendingHandoff !== null) ? (
+      ) : !gatesDisabled &&
+        session.sessionId &&
+        session.pendingHandoff !== null ? (
         <div
           className="wb-browser-handback"
           role="region"
@@ -2382,8 +3324,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
             </DsButton>
           </div>
         </div>
-      ) : null}
-      {!gatesDisabled && !session.sessionId && session.endedHandoffNotice ? (
+      ) : !gatesDisabled && !session.sessionId && session.endedHandoffNotice ? (
         <div
           className="wb-browser-handback"
           role="status"
@@ -2402,24 +3343,47 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
             </DsButton>
           </div>
         </div>
-      ) : null}
-      {!gatesDisabled && session.lastError ? (
-        <div className="wb-browser-error" role="alert" data-testid="wb-browser-error">
-          <WarningCircle size={14} weight="fill" aria-hidden />
-          <span className="wb-browser-error-text">
-            {localizeBrowserGateMessage(session.lastError ?? '')}
+      ) : !gatesDisabled && pendingDownloadNotice ? (
+        <div
+          className="wb-browser-reconnect"
+          role="status"
+          data-testid="wb-browser-download-notice"
+        >
+          <span className="wb-browser-reconnect-copy">
+            <DownloadSimple size={14} weight="bold" aria-hidden />
+            <span className="min-w-0 truncate">
+              {t('browser.downloadCompletedNotice', {
+                filename: pendingDownloadNotice.filename,
+                defaultValue: '已下载 {{filename}}',
+              })}
+            </span>
           </span>
-          <DsButton
-            variant="ghost"
-            size="sm"
-            iconOnly
-            className="wb-browser-error-dismiss"
-            onClick={session.clearError}
-            aria-label={t('browser.dismissError', { defaultValue: '关闭错误提示' })}
-            title={t('browser.dismissError', { defaultValue: '关闭错误提示' })}
-          >
-            <X size={12} weight="bold" aria-hidden />
-          </DsButton>
+          <div className="flex shrink-0 items-center gap-1">
+            <DsButton
+              variant="ghost"
+              size="sm"
+              disabled={importingDownload}
+              onClick={handleImportDownload}
+              className="wb-browser-handback-resume"
+              data-testid="wb-browser-import-download-btn"
+            >
+              {importingDownload
+                ? t('browser.importingDownload', { defaultValue: '正在存入…' })
+                : t('browser.saveToLearningSpace', { defaultValue: '存入学习空间' })}
+            </DsButton>
+            <DsButton
+              variant="ghost"
+              size="sm"
+              iconOnly
+              disabled={importingDownload}
+              onClick={dismissDownloadNotice}
+              aria-label={t('browser.dismissDownloadNotice', { defaultValue: '关闭下载提示' })}
+              title={t('browser.dismissDownloadNotice', { defaultValue: '关闭下载提示' })}
+              data-testid="wb-browser-dismiss-download-btn"
+            >
+              <X size={12} weight="bold" aria-hidden />
+            </DsButton>
+          </div>
         </div>
       ) : null}
       <div
@@ -2429,6 +3393,19 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         aria-busy={session.loading || undefined}
       >
         <div ref={pageSlotRef} className="wb-browser-page-slot" data-wb-browser-page-slot>
+          {session.sessionId &&
+          hostMode === 'embedded' &&
+          (browserOverlayOpen || domOccluded) &&
+          !regionPickerState.open &&
+          cachedSurfaceSnapshotUrl ? (
+            <img
+              src={cachedSurfaceSnapshotUrl}
+              alt=""
+              aria-hidden="true"
+              className="wb-browser-occlusion-standin"
+              data-testid="wb-browser-occlusion-standin"
+            />
+          ) : null}
           {session.sessionId && hostMode === 'remote' ? (
             <RemoteScreencastViewport
               frame={session.screencastFrame}
@@ -2449,6 +3426,9 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
           pageTitle={session.title}
           onCancel={handleCancelRegionPicker}
           onConfirm={handleConfirmRegionPicker}
+          onSaveToNote={handleRegionSaveToNote}
+          onCreateFlashcard={handleRegionCreateFlashcard}
+          onResolveRegionCapture={handleResolveRegionCapture}
         />
         {!session.sessionId ? (
           <div className="wb-browser-empty" data-wb-browser-empty data-wb-browser-disabled={gatesDisabled ? 'true' : undefined}>
@@ -2490,6 +3470,15 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         ) : null}
       </div>
     </div>
+    <LocalhostOriginGrantDialog
+      open={!gatesDisabled && pendingLocalOriginPrompt !== null}
+      origin={pendingLocalOriginPrompt?.origin ?? ''}
+      url={pendingLocalOriginPrompt?.url ?? ''}
+      reason={pendingLocalOriginPrompt?.reason ?? null}
+      submitting={grantingLocalAccess}
+      onGrant={handleGrantLocalOrigin}
+      onCancel={dismissLocalOriginPrompt}
+    />
     </>
   );
 };

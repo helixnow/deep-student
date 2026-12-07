@@ -162,11 +162,10 @@ function serviceCall<T>(service: MemoryServiceImpl, action: string, noteIds: rea
   catch (error) { throw new Error(serviceError(service, action, noteIds, error)); }
 }
 
-/** memory_executor.rs:432 `emit_memory_changed` (no window ⇒ nothing to emit to). */
+/** Emit `memory://changed` across the host event bus even in headless WebUI / background agent contexts without an attached window. */
 function emitMemoryChanged(env: CurationEnv, ctx: ExecutionContext, action: string, noteIds: readonly string[]): void {
   if (ctx.tryWindow() === null) {
-    env.log.debug('[MemoryToolExecutor] Failed to emit memory://changed: no window');
-    return;
+    env.log.debug('[MemoryToolExecutor] Emitting memory://changed without active window target');
   }
   env.emit(MEMORY_CHANGED_EVENT, { source: 'agent', action, entityIds: [...noteIds], runId: ctx.runId() });
 }
@@ -180,6 +179,33 @@ function auditFiltered(service: MemoryServiceImpl, title: string, content: strin
     event: 'FILTERED', reason, durationMs: 0 });
 }
 
+function checkSmartWritePreconditions(
+  service: MemoryServiceImpl,
+  title: string,
+  content: string,
+  memoryType: MemoryType,
+): string | null {
+  if (containsSensitivePattern(content) || containsSensitivePattern(title)) {
+    auditFiltered(service, title, content, '包含敏感信息（手机号/身份证/银行卡/邮箱/密码）');
+    return '内容包含敏感信息（手机号/身份证/银行卡/邮箱/密码），已拦截。请勿在记忆中存储个人敏感信息。';
+  }
+  if (memoryType === 'fact' && isTransientScheduleText(title, content)) {
+    const reason = '检测到仅限当天的临时日程安排，不写入长期核心记忆。';
+    auditFiltered(service, title, content, reason);
+    return reason;
+  }
+  const maxChars = CONTENT_LIMITS[memoryType];
+  if (charLength(content) > maxChars) {
+    auditFiltered(service, title, content, `内容超过 ${maxChars} 字限制（类型: ${memoryType}）`);
+    return memoryType === 'fact'
+      ? `原子事实记忆内容过长（超过 ${maxChars} 字）。请拆分为多条简短事实，或使用 memory_type='study' / 'note'。`
+      : memoryType === 'study'
+        ? `学习记忆内容过长（超过 ${maxChars} 字）。请精简或拆分为多条。`
+        : `经验笔记内容过长（超过 ${maxChars} 字）。请精简内容。`;
+  }
+  return null;
+}
+
 /** memory_executor.rs:1027 `execute_write_smart`. */
 export async function writeSmart(args: Args, service: MemoryServiceImpl, ctx: ExecutionContext,
   env: CurationEnv): Promise<unknown> {
@@ -190,24 +216,9 @@ export async function writeSmart(args: Args, service: MemoryServiceImpl, ctx: Ex
   const folder = asStr(args.folder);
   const memoryType = parseToolMemoryType(args.memory_type, 'fact');
   const purpose = parseToolPurpose(args.memory_purpose);
-  if (containsSensitivePattern(content) || containsSensitivePattern(title)) {
-    auditFiltered(service, title, content, '包含敏感信息（手机号/身份证/银行卡/邮箱/密码）');
-    return filteredOutput('内容包含敏感信息（手机号/身份证/银行卡/邮箱/密码），已拦截。请勿在记忆中存储个人敏感信息。');
-  }
-  if (memoryType === 'fact' && isTransientScheduleText(title, content)) {
-    const reason = '检测到仅限当天的临时日程安排，不写入长期核心记忆。';
-    auditFiltered(service, title, content, reason);
-    return filteredOutput(reason);
-  }
-  const maxChars = CONTENT_LIMITS[memoryType];
-  if (charLength(content) > maxChars) {
-    auditFiltered(service, title, content, `内容超过 ${maxChars} 字限制（类型: ${memoryType}）`);
-    const hint = memoryType === 'fact'
-      ? `原子事实记忆内容过长（超过 ${maxChars} 字）。请拆分为多条简短事实，或使用 memory_type='study' / 'note'。`
-      : memoryType === 'study'
-        ? `学习记忆内容过长（超过 ${maxChars} 字）。请精简或拆分为多条。`
-        : `经验笔记内容过长（超过 ${maxChars} 字）。请精简内容。`;
-    return filteredOutput(hint);
+  const filteredReason = checkSmartWritePreconditions(service, title, content, memoryType);
+  if (filteredReason !== null) {
+    return filteredOutput(filteredReason);
   }
   const key = resolveIdempotencyKey(service, args, ctx, folder, title, content, memoryType, purpose);
   const result = await env.cancellable(ctx,
@@ -262,12 +273,15 @@ export async function writeBatch(args: Args, service: MemoryServiceImpl, ctx: Ex
     const folder = asStr(entry.folder !== undefined ? entry.folder : entry.folder_path) ?? defaultFolder;
     const memoryType = parseToolMemoryType(entry.memory_type, defaultType);
     const purpose = parseToolPurpose(entry.memory_purpose) ?? defaultPurpose;
-    const key = asStr(entry.idempotency_key)
+    const rawItemKey = Object.hasOwn(entry, 'idempotency_key') ? entry.idempotency_key : entry.idempotencyKey;
+    const explicitItemKey = asStr(rawItemKey);
+    const trimmedItemKey = explicitItemKey !== null && rustTrim(explicitItemKey) !== '' ? rustTrim(explicitItemKey) : null;
+    const key = trimmedItemKey
       ?? `${ctx.message_id}:${index}:${resolveIdempotencyKey(service, args, ctx, folder, title, content, memoryType, purpose)}`;
     return { index, title, content, folder, memoryType, purpose, key };
   });
 
-  type WriteOutput = ReturnType<MemoryServiceImpl['writeExplicit']>;
+  type WriteOutput = Awaited<ReturnType<MemoryServiceImpl['writeSmart']>>;
   const outcomes = new Array<{ title: string; output: WriteOutput } | undefined>(prepared.length);
   const workerCount = Math.min(MEMORY_WRITE_BATCH_CONCURRENCY, prepared.length);
   let cursor = 0;
@@ -283,9 +297,27 @@ export async function writeBatch(args: Args, service: MemoryServiceImpl, ctx: Ex
       cursor += 1;
       if (nextIndex >= prepared.length) return;
       const item = prepared[nextIndex]!;
-      const output = item.memoryType === 'fact'
-        ? await service.writeSmart(item.folder, item.title, item.content, item.memoryType, item.purpose, item.key, 'tool_call', ctx.session_id)
-        : service.writeExplicit(item.folder, item.title, item.content, item.memoryType, item.purpose);
+      const filteredReason = checkSmartWritePreconditions(service, item.title, item.content, item.memoryType);
+      const output: WriteOutput = filteredReason !== null
+        ? {
+            noteId: '',
+            event: 'FILTERED',
+            isNew: false,
+            confidence: 1,
+            reason: filteredReason,
+            resourceId: null,
+            downgraded: false,
+          }
+        : await service.writeSmart(
+            item.folder,
+            item.title,
+            item.content,
+            item.memoryType,
+            item.purpose,
+            item.key,
+            'tool_call',
+            ctx.session_id,
+          );
       outcomes[item.index] = { title: item.title, output };
     }
   };
@@ -562,42 +594,67 @@ function extractReconciledProfile(outcome: object): HardRuleProfileReconciliatio
 }
 
 const STRONG_CUTOFF_ISO_RE =
-  /(?:截至|截止(?:到|至)?|有效期至|有效至|until|through|expires?\s*(?:on|at)?)\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})/i;
+  /(?:截至|截止(?:到|至)?|有效期至|有效至|until|through|expires?\s*(?:on|at)?)\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})/gi;
 const CONDITIONAL_CUTOFF_ISO_RE =
-  /(?:至|到|before|by)\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})/i;
+  /(?:至|到|before|by)\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})/gi;
 const SUFFIX_CUTOFF_ISO_RE =
-  /([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})\s*(?:日|号)?\s*(?:前|之前|以前)?[^\n]{0,20}?(?:失效|结束|过期|截止|考完|之后失效|后失效|有效)/i;
+  /([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})\s*(?:日|号)?(?:\s*的)?\s*(?:前|之前|以前)?[^\n，,。；;！!]{0,20}?(?:失效|结束|过期|截止|到期|考完|之后失效|后失效|有效)/gi;
 const ONLY_DAY_ISO_RE =
-  /(?:仅|只限?)\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})\s*(?:日|号)?(?=\s*(?:前|之前|当天|当日|有效|内)|$|[，,。；;：:\)])/i;
+  /(?:仅|只限?)\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})\s*(?:日|号)?(?=\s*(?:前|之前|当天|当日|有效|内)|$|[，,。；;：:)])/gi;
 const ZH_MONTH_DAY_CUTOFF_RE =
-  /(?:(?:截至|截止(?:到|至)?|有效期至|有效至)\s*([0-9]{1,2})\s*月\s*([0-9]{1,2})\s*(?:日|号)?|([0-9]{1,2})\s*月\s*([0-9]{1,2})\s*(?:日|号)\s*(?:前|之前|以前)?[^\n]{0,14}?(?:失效|结束|过期|截止|考完|之后失效|后失效|有效))/;
+  /(?:(?:截至|截止(?:到|至)?|有效期至|有效至)\s*([0-9]{1,2})\s*月\s*([0-9]{1,2})\s*(?:日|号)?|([0-9]{1,2})\s*月\s*([0-9]{1,2})\s*(?:日|号)(?:\s*的)?\s*(?:前|之前|以前)?[^\n，,。；;！!]{0,14}?(?:失效|结束|过期|截止|到期|考完|之后失效|后失效|有效))/g;
 const EN_MONTH_MAP: Readonly<Record<string, number>> = {
   jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
   may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
   sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
 };
 const EN_MONTH_CUTOFF_RE =
-  /(?:until|through|expires?\s*(?:on|at)?)\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+([0-9]{1,2})(?:st|nd|rd|th)?(?:,?\s*([0-9]{4}))?\b/i;
+  /(?:(?:until|through|expires?\s*(?:on|at)?|deadline(?:\s+of|\s+on)?|expiration(?:\s+on)?)\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+([0-9]{1,2})(?:st|nd|rd|th)?(?:,?\s*([0-9]{4}))?\b|\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+([0-9]{1,2})(?:st|nd|rd|th)?(?:,?\s*([0-9]{4}))?\s+(?:deadline|expir(?:y|ation)|cutoff)\b)/gi;
 const TEMPORARY_RULE_CUE_RE =
-  /(?:暂时|临时|近期|(?:仅限?|只限?)(?:在?(?:这|本|今|近|考前|本次|今天|本周|这周|本月|期间|阶段|冲刺|期末|期中)|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}|[0-9]{1,2}\s*月\s*[0-9]{1,2}\s*[日号]?)|期间|考前|考试结束|冲刺|有效期|有效至|有效到|失效|过期|截止|考完|这两天|最近两天|for\s+now|temporar(?:y|ily)|only\s+(?:until|for|before)|valid\s+until|pre-exam|before\s+(?:the\s+)?exam|until\s+(?:the\s+)?exam)/i;
+  /(?:暂时|临时|近期|(?:仅限?|只限?)(?:在?(?:这|本|今|近|考前|本次|今天|本周|这周|本月|期间|阶段|冲刺|期末|期中)|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}|[0-9]{1,2}\s*月\s*[0-9]{1,2}\s*[日号]?)|期间|考前|考试结束|冲刺|有效期|有效至|有效到|失效|过期|截止|到期|考完|这两天|最近两天|for\s+now|temporar(?:y|ily)|only\s+(?:until|for|before)|valid\s+until|pre-exam|before\s+(?:the\s+)?exam|until\s+(?:the\s+)?exam)/i;
 const NO_EXPIRY_NEGATION_RE =
-  /(?:不(?:再|用再)?设(?:置)?|不要再?设(?:置)?|别再?设(?:置)?|无|没有|取消|移除|去除)\s*(?:任何|原(?:定|来)?的?)?(?:(?:[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}|[0-9]{1,2}\s*月\s*[0-9]{1,2}\s*(?:日|号)?)\s*(?:日|号)?\s*)?(?:过期|失效|截止)(?:时间|日期|期限)?|(?:不再|不要再|别再|不用再|无需|取消)\s*(?:仅限?|只限?|临时|暂时|限时)(?:本|这|今|明|下|当)?(?:周|星期|天|日|月|次|轮|考前|冲刺期?|考试结束|阶段|期)?|(?:永久|长期|一直|始终|永远)有效|\b(?:no|without)\s+(?:expir(?:y|ation)|deadline|end\s+date)\b|\bno\s+longer\s+(?:temporary|pre-exam|only\s+(?:until|for|before|this\s+\w+))\b|\bnever\s+expires?\b/gi;
+  /(?:不(?:再|用再)?设(?:置|定)?|不要再?设(?:置|定)?|别再?设(?:置|定)?|不(?:再)?(?:在|于|到)?|不要(?:在|于)?|别(?:在|于)?|无|没有|取消|移除|去除|删除|删掉|去掉|废除|解除|撤销|不受|不限(?:于)?)\s*(?:任何|一切|所有|原(?:定|来|先|有)?的?|之前(?:设(?:置|定)?的?)?|以前(?:的)?|旧的?|现有(?:的)?|当前(?:的)?)?\s*(?:(?:截至|截止(?:到|至)?|有效期?(?:至|到)?|至|到)?\s*(?:[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}|[0-9]{1,2}\s*月\s*[0-9]{1,2}\s*(?:日|号)?)\s*(?:日|号)?(?:\s*的)?\s*)?(?:过期|失效|截止|到期|有效期)(?:时间|日期|期限|限制)?|(?:不再|不要再|别再|不用再|无需|取消|移除|去除|删除|解除)\s*(?:仅限?|只限?|临时|暂时|限时)(?:本|这|今|明|下|当)?(?:周|星期|天|日|月|次|轮|考前|冲刺期?|考试结束|阶段|期)?|(?:永久|长期|一直|始终|永远)有效|\b(?:no|without|cancel|remove|clear|drop|delete|lift|unset|revoke)\s+(?:any\s+|the\s+)?(?:previous(?:ly\s+(?:set|configured))?\s+|existing\s+|prior\s+|old\s+|current\s+)?(?:(?:[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+[0-9]{1,2}(?:st|nd|rd|th)?(?:,?\s*[0-9]{4})?)\s+)?(?:expir(?:y|ation)(?:\s+date)?|deadline|cutoff|end\s+date)\b|\b(?:do\s+not|don't|doesn't|never|no\s+longer)\s+expire(?:s)?(?:\s+(?:on|at|after|by)\s+(?:[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+[0-9]{1,2}(?:st|nd|rd|th)?(?:,?\s*[0-9]{4})?))?\b|\bno\s+longer\s+(?:temporary|pre-exam|only\s+(?:until|for|before|this\s+\w+))\b|\bnever\s+expires?\b/gi;
 const PERMANENT_RULE_CUE_RE =
-  /(?:长期|永久|永远|一直|始终|常态|以后都|往后都|(?:不(?:再|用再)?|不要再?|别再?)设(?:置)?(?:过期|失效|截止)|(?:取消|移除|去除)\s*(?:任何)?(?:过期|失效|截止)(?:时间|日期|期限)?|无过期时间|\balways\b|\bpermanent(?:ly)?\b|\bstanding\s+rule\b|\bfrom\s+now\s+on\b|\bnever\s+expires?\b|\b(?:no|without)\s+expir(?:y|ation)\b)/i;
+  /(?:长期|永久|永远|一直|始终|常态|以后都|往后都|(?:不(?:再|用再)?|不要再?|别再?)设(?:置|定)?(?:过期|失效|截止|到期)|(?:取消|移除|去除|删除|删掉|去掉|废除|解除|撤销)\s*(?:任何|一切|所有|原(?:定|来|先|有)?的?|之前(?:设(?:置|定)?的?)?|以前(?:的)?|旧的?|现有(?:的)?)?\s*(?:(?:截至|截止(?:到|至)?|有效期?(?:至|到)?)?\s*(?:[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}|[0-9]{1,2}\s*月\s*[0-9]{1,2}\s*(?:日|号)?)\s*(?:日|号)?(?:\s*的)?\s*)?(?:过期|失效|截止|到期|有效期)(?:时间|日期|期限|限制)?|(?:不要|别|不再)(?:在|于)?\s*(?:[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}|[0-9]{1,2}\s*月\s*[0-9]{1,2}\s*(?:日|号)?)\s*(?:过期|失效|截止|到期)|无过期时间|\balways\b|\bpermanent(?:ly)?\b|\bstanding\s+rule\b|\bfrom\s+now\s+on\b|\bnever\s+expires?\b|\b(?:no|without|cancel|remove|clear|drop|delete|lift|unset|revoke)\s+(?:any\s+|the\s+)?(?:previous(?:ly\s+(?:set|configured))?\s+|existing\s+|prior\s+|old\s+|current\s+)?(?:(?:[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+[0-9]{1,2}(?:st|nd|rd|th)?(?:,?\s*[0-9]{4})?)\s+)?(?:expir(?:y|ation)(?:\s+date)?|deadline|cutoff|end\s+date)\b|\b(?:do\s+not|don't|doesn't|no\s+longer)\s+expire(?:s)?\b)/i;
 const PRE_EXAM_TEMP_RE =
   /(?:考前|考试结束|冲刺期|考完|这两天|最近两天|before\s+(?:the\s+)?exam|until\s+(?:the\s+)?exam|pre-exam)/i;
 const DATE_CUTOFF_NEGATION_PREFIX_RE =
-  /(?:取消|移除|去除|不再|不要再|别再|不用再|无需|no\s+longer|remove|clear|drop)\s*(?:原(?:定|来)?的?|the\s+)?(?:截止|过期|失效|有效期|deadline|expir(?:y|ation))?\s*$/i;
+  /(?:取消|移除|去除|删除|删掉|去掉|废除|解除|撤销|不再|不要再?|别再?|不用再?|无需|不设(?:置|定)?|不受(?:限于)?|不限(?:于)?|no\s+longer|do\s+not|don't|doesn't|never|without|not\s+(?:only\s+|valid\s+)?|cancel|remove|clear|drop|delete|lift|unset|revoke)\s*(?:任何|一切|所有|原(?:定|来|先|有)?的?|之前(?:设(?:置|定)?的?)?|以前(?:的)?|旧的?|现有(?:的)?|当前(?:的)?|在|于|the\s+|any\s+|existing\s+|previous(?:ly\s+(?:set|configured))?\s+|prior\s+|old\s+|current\s+)?\s*(?:截止(?:到|至)?|截至|过期|失效|到期|有效期?(?:至|到)?|期限|限制|时间|日期|deadline(?:\s+of|\s+on)?|cutoff(?:\s+of|\s+on)?|expir(?:e|es|y|ation)(?:\s+date)?(?:\s+of|\s+on|\s+at)?|end\s+date(?:\s+of|\s+on)?|only\s+)?\s*$/i;
+const CLAUSE_SPLIT_RE = /[。；;！!\n]/;
+const POSITIVE_PIVOT_SPLIT_RE = /[，,]\s*(?:改为|改成|改设|延长(?:至|到)?|调整(?:为|至|到)?|而是|但(?:是)?|现在|重新|\b(?:instead|change\s+to|extend\s+(?:to|until)|set\s+to|but|now)\b)/gi;
 const EXPLICIT_UNTIL_ISO_RE =
-  /(?:至|到)\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})\s*(?:日|号)?\s*(?:前|之前|以前|为止|止)|\b(?:before|by)\s+([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})\b/i;
+  /(?:至|到)\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})\s*(?:日|号)?\s*(?:前|之前|以前|为止|止)|\b(?:before|by)\s+([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})\b/gi;
 
 function scrubNoExpiryNegations(instruction: string): string {
   return instruction.replace(NO_EXPIRY_NEGATION_RE, ' ');
 }
 
 function isNegatedCutoffMatch(instruction: string, matchIndex: number): boolean {
-  const prefix = instruction.slice(Math.max(0, matchIndex - 18), matchIndex);
-  return DATE_CUTOFF_NEGATION_PREFIX_RE.test(prefix);
+  let rawPrefix = instruction.slice(Math.max(0, matchIndex - 56), matchIndex);
+  const clauseParts = rawPrefix.split(CLAUSE_SPLIT_RE);
+  rawPrefix = clauseParts[clauseParts.length - 1] ?? rawPrefix;
+  let lastPivotEnd = -1;
+  POSITIVE_PIVOT_SPLIT_RE.lastIndex = 0;
+  let pivotMatch: RegExpExecArray | null;
+  while ((pivotMatch = POSITIVE_PIVOT_SPLIT_RE.exec(rawPrefix)) !== null) {
+    lastPivotEnd = pivotMatch.index + pivotMatch[0].length;
+  }
+  if (lastPivotEnd >= 0) {
+    rawPrefix = rawPrefix.slice(lastPivotEnd);
+  }
+  return DATE_CUTOFF_NEGATION_PREFIX_RE.test(rawPrefix);
+}
+
+function findFirstUnnegatedMatch(re: RegExp, instruction: string): RegExpExecArray | null {
+  re.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(instruction)) !== null) {
+    if (!isNegatedCutoffMatch(instruction, match.index)) {
+      return match;
+    }
+    if (match[0].length === 0) re.lastIndex += 1;
+  }
+  return null;
 }
 
 function hasTemporaryRuleCue(instruction: string): boolean {
@@ -605,40 +662,42 @@ function hasTemporaryRuleCue(instruction: string): boolean {
   return TEMPORARY_RULE_CUE_RE.test(scrubbed);
 }
 
-function endOfUtcCalendarDayIso(year: number, month: number, day: number): string | undefined {
+function endOfLocalCalendarDayIso(year: number, month: number, day: number): string | undefined {
   if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return undefined;
   if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return undefined;
-  const utcMs = Date.UTC(year, month - 1, day, 23, 59, 59, 999);
-  const check = new Date(utcMs);
+  const localEnd = new Date(year, month - 1, day, 23, 59, 59, 999);
+  localEnd.setFullYear(year);
   if (
-    check.getUTCFullYear() !== year
-    || check.getUTCMonth() !== month - 1
-    || check.getUTCDate() !== day
+    localEnd.getFullYear() !== year
+    || localEnd.getMonth() !== month - 1
+    || localEnd.getDate() !== day
   ) {
     return undefined;
   }
-  return check.toISOString();
+  return localEnd.toISOString();
 }
 
 function resolveYearlessMonthDayIso(month: number, day: number): string | undefined {
   const nowMs = Date.now();
-  const currentYear = new Date(nowMs).getUTCFullYear();
-  const thisYearIso = endOfUtcCalendarDayIso(currentYear, month, day);
+  const currentYear = new Date(nowMs).getFullYear();
+  const thisYearIso = endOfLocalCalendarDayIso(currentYear, month, day);
   if (thisYearIso !== undefined && Date.parse(thisYearIso) >= nowMs) {
     return thisYearIso;
   }
-  return endOfUtcCalendarDayIso(currentYear + 1, month, day);
+  return endOfLocalCalendarDayIso(currentYear + 1, month, day);
 }
 
 function parseExamDateToExpiryIso(rawExamDate: string): string | undefined {
   const trimmed = rawExamDate.trim();
   const ymdMatch = /^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:$|T|\s)/.exec(trimmed);
   if (ymdMatch) {
-    const endOfDay = endOfUtcCalendarDayIso(Number(ymdMatch[1]), Number(ymdMatch[2]), Number(ymdMatch[3]));
+    const endOfDay = endOfLocalCalendarDayIso(Number(ymdMatch[1]), Number(ymdMatch[2]), Number(ymdMatch[3]));
     if (endOfDay !== undefined) {
-      const parsedFull = Date.parse(trimmed);
-      if (Number.isFinite(parsedFull) && parsedFull > Date.parse(endOfDay)) {
-        return new Date(parsedFull).toISOString();
+      if (trimmed.length > 10) {
+        const parsedFull = Date.parse(trimmed);
+        if (Number.isFinite(parsedFull) && parsedFull > Date.parse(endOfDay)) {
+          return new Date(parsedFull).toISOString();
+        }
       }
       return endOfDay;
     }
@@ -652,45 +711,49 @@ export function inferTemporaryRuleExpiresAt(
   service: MemoryServiceImpl,
 ): string | undefined {
   const scrubbed = scrubNoExpiryNegations(instruction);
-  const strongIso = STRONG_CUTOFF_ISO_RE.exec(instruction);
-  if (strongIso && !isNegatedCutoffMatch(instruction, strongIso.index)) {
-    const iso = endOfUtcCalendarDayIso(Number(strongIso[1]), Number(strongIso[2]), Number(strongIso[3]));
+  const strongIso = findFirstUnnegatedMatch(STRONG_CUTOFF_ISO_RE, instruction);
+  if (strongIso) {
+    const iso = endOfLocalCalendarDayIso(Number(strongIso[1]), Number(strongIso[2]), Number(strongIso[3]));
     if (iso !== undefined) return iso;
   }
-  const explicitUntilIso = EXPLICIT_UNTIL_ISO_RE.exec(instruction);
-  if (explicitUntilIso && !isNegatedCutoffMatch(instruction, explicitUntilIso.index)) {
+  const explicitUntilIso = findFirstUnnegatedMatch(EXPLICIT_UNTIL_ISO_RE, instruction);
+  if (explicitUntilIso) {
     const y = Number(explicitUntilIso[1] ?? explicitUntilIso[4]);
     const m = Number(explicitUntilIso[2] ?? explicitUntilIso[5]);
     const d = Number(explicitUntilIso[3] ?? explicitUntilIso[6]);
-    const iso = endOfUtcCalendarDayIso(y, m, d);
+    const iso = endOfLocalCalendarDayIso(y, m, d);
     if (iso !== undefined) return iso;
   }
   if (hasTemporaryRuleCue(instruction)) {
-    const condIso = CONDITIONAL_CUTOFF_ISO_RE.exec(instruction);
-    if (condIso && !isNegatedCutoffMatch(instruction, condIso.index)) {
-      const iso = endOfUtcCalendarDayIso(Number(condIso[1]), Number(condIso[2]), Number(condIso[3]));
+    const condIso = findFirstUnnegatedMatch(CONDITIONAL_CUTOFF_ISO_RE, instruction);
+    if (condIso) {
+      const iso = endOfLocalCalendarDayIso(Number(condIso[1]), Number(condIso[2]), Number(condIso[3]));
       if (iso !== undefined) return iso;
     }
   }
-  const suffixIso = SUFFIX_CUTOFF_ISO_RE.exec(instruction) ?? ONLY_DAY_ISO_RE.exec(instruction);
-  if (suffixIso && !isNegatedCutoffMatch(instruction, suffixIso.index)) {
-    const iso = endOfUtcCalendarDayIso(Number(suffixIso[1]), Number(suffixIso[2]), Number(suffixIso[3]));
+  const suffixIso =
+    findFirstUnnegatedMatch(SUFFIX_CUTOFF_ISO_RE, instruction)
+    ?? findFirstUnnegatedMatch(ONLY_DAY_ISO_RE, instruction);
+  if (suffixIso) {
+    const iso = endOfLocalCalendarDayIso(Number(suffixIso[1]), Number(suffixIso[2]), Number(suffixIso[3]));
     if (iso !== undefined) return iso;
   }
-  const zhMd = ZH_MONTH_DAY_CUTOFF_RE.exec(instruction);
-  if (zhMd && !isNegatedCutoffMatch(instruction, zhMd.index)) {
+  const zhMd = findFirstUnnegatedMatch(ZH_MONTH_DAY_CUTOFF_RE, instruction);
+  if (zhMd) {
     const month = Number(zhMd[1] ?? zhMd[3]);
     const day = Number(zhMd[2] ?? zhMd[4]);
     const iso = resolveYearlessMonthDayIso(month, day);
     if (iso !== undefined) return iso;
   }
-  const enMd = EN_MONTH_CUTOFF_RE.exec(instruction);
-  if (enMd && !isNegatedCutoffMatch(instruction, enMd.index)) {
-    const month = EN_MONTH_MAP[enMd[1]!.toLowerCase()];
-    const day = Number(enMd[2]);
+  const enMd = findFirstUnnegatedMatch(EN_MONTH_CUTOFF_RE, instruction);
+  if (enMd) {
+    const monthToken = (enMd[1] ?? enMd[4] ?? '').toLowerCase();
+    const day = Number(enMd[2] ?? enMd[5]);
+    const explicitYear = enMd[3] ?? enMd[6];
+    const month = EN_MONTH_MAP[monthToken];
     if (month !== undefined) {
-      const iso = enMd[3]
-        ? endOfUtcCalendarDayIso(Number(enMd[3]), month, day)
+      const iso = explicitYear
+        ? endOfLocalCalendarDayIso(Number(explicitYear), month, day)
         : resolveYearlessMonthDayIso(month, day);
       if (iso !== undefined) return iso;
     }

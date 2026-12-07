@@ -352,7 +352,18 @@ describe('MemoryToolExecutor curation tools', () => {
     });
     expect(tempRule.result.success).toBe(true);
     const createdRule = tempRule.output.rule as { id: string; expiresAt?: string | null };
-    expect(createdRule.expiresAt).toBe('2026-06-15T23:59:59.999Z');
+    const expectedExamEnd = new Date(2026, 5, 15, 23, 59, 59, 999);
+    expect(createdRule.expiresAt).toBe(expectedExamEnd.toISOString());
+    const parsedExamEnd = new Date(createdRule.expiresAt!);
+    expect([
+      parsedExamEnd.getFullYear(),
+      parsedExamEnd.getMonth(),
+      parsedExamEnd.getDate(),
+      parsedExamEnd.getHours(),
+      parsedExamEnd.getMinutes(),
+      parsedExamEnd.getSeconds(),
+      parsedExamEnd.getMilliseconds(),
+    ]).toEqual([2026, 5, 15, 23, 59, 59, 999]);
 
     // Promoting to permanent with "不再仅限考前" must NOT re-trigger PRE_EXAM_TEMP_RE
     const promoted = await call(executor, 'memory_rule_upsert', {
@@ -363,22 +374,97 @@ describe('MemoryToolExecutor curation tools', () => {
     expect(promoted.result.success).toBe(true);
     expect((promoted.output.rule as { expiresAt?: string | null }).expiresAt).toBeNull();
 
-    // Explicit cutoff date with negated temporary phrase keeps its date cutoff
+    // Explicit cutoff date with negated temporary phrase keeps its local calendar day-end cutoff
     const explicitCutoff = await call(executor, 'memory_rule_upsert', {
       instruction: '到 2026-06-01 之前，不再临时跳过步骤，一直展示推导',
       scope: 'space:math',
     });
     expect(explicitCutoff.result.success).toBe(true);
-    expect((explicitCutoff.output.rule as { expiresAt?: string | null }).expiresAt).toBe('2026-06-01T23:59:59.999Z');
+    expect((explicitCutoff.output.rule as { expiresAt?: string | null }).expiresAt).toBe(
+      new Date(2026, 5, 1, 23, 59, 59, 999).toISOString(),
+    );
 
-    // Cancelling an explicit deadline clears expiry cleanly
+    // Broadened date-cancellation negation phrasings clear expiry cleanly or pivot to a new date
     const explicitId = (explicitCutoff.output.rule as { id: string }).id;
     const cleared = await call(executor, 'memory_rule_upsert', {
       id: explicitId,
-      instruction: '取消 2026-06-01 截止日期，改为永久规则',
+      instruction: '取消之前设置的 2026-06-01 的截止日期',
       scope: 'space:math',
     });
     expect(cleared.result.success).toBe(true);
     expect((cleared.output.rule as { expiresAt?: string | null }).expiresAt).toBeNull();
+
+    const reDated = await call(executor, 'memory_rule_upsert', {
+      id: explicitId,
+      instruction: '删除原有的 2026-06-01 到期限制，改为有效期至 2026-09-15',
+      scope: 'space:math',
+    });
+    expect(reDated.result.success).toBe(true);
+    expect((reDated.output.rule as { expiresAt?: string | null }).expiresAt).toBe(
+      new Date(2026, 8, 15, 23, 59, 59, 999).toISOString(),
+    );
+
+    const clearedEn = await call(executor, 'memory_rule_upsert', {
+      id: explicitId,
+      instruction: 'Remove the previously configured 2026-09-15 deadline and do not expire on September 15, 2026',
+      scope: 'space:math',
+    });
+    expect(clearedEn.result.success).toBe(true);
+    expect((clearedEn.output.rule as { expiresAt?: string | null }).expiresAt).toBeNull();
+  });
+
+  it('memory_write_batch enforces sensitive/length/transient filters, deduplicates study/note idempotency keys, and curation emits memory://changed without window', async () => {
+    const { executor, host, db } = await setup();
+
+    const filteredBatch = await call(executor, 'memory_write_batch', {
+      folder: '学习',
+      items: [
+        { title: '联系方式', content: '手机号 13812345678', memory_type: 'study' },
+        { title: '临时安排', content: '今天临时改去三教上自习', memory_type: 'fact' },
+        { title: '超长学习', content: '学'.repeat(4001), memory_type: 'study' },
+        { title: '有效笔记', content: '行列式按行展开法则', memory_type: 'study', idempotency_key: 'idem-study-det-1' },
+      ],
+    });
+    expect(filteredBatch.result.success).toBe(true);
+    expect(filteredBatch.output).toMatchObject({
+      total: 4,
+      succeeded: 1,
+      failed: 3,
+      added: 1,
+      filtered: 3,
+    });
+    const results = filteredBatch.output.results as Array<Record<string, unknown>>;
+    expect(results.map(item => item.event)).toEqual(['FILTERED', 'FILTERED', 'FILTERED', 'ADD']);
+    expect(db.pluck("SELECT COUNT(*) FROM memory_audit_log WHERE source = 'tool_call' AND event = 'FILTERED'")).toBe(3);
+
+    // Retrying study/note items with the same idempotency_key replays the cached receipt without duplicating notes
+    const firstNoteId = results[3]!.note_id as string;
+    const retryBatch = await call(executor, 'memory_write_batch', {
+      folder: '学习',
+      items: [
+        { title: '有效笔记', content: '行列式按行展开法则', memory_type: 'study', idempotency_key: 'idem-study-det-1' },
+      ],
+    });
+    expect(retryBatch.result.success).toBe(true);
+    expect((retryBatch.output.results as Array<Record<string, unknown>>)[0]!.note_id).toBe(firstNoteId);
+    const listed = await call(executor, 'memory_list', { folder: '学习' });
+    expect(listed.output.items).toHaveLength(1);
+
+    // Headless WebUI / background subagent (tryWindow() === null) still broadcasts memory://changed
+    const readNote = await call(executor, 'memory_read', { note_id: firstNoteId });
+    const tagRes = await call(
+      executor,
+      'memory_update_tags',
+      {
+        note_id: firstNoteId,
+        expected_updated_at: readNote.output.updated_at,
+        tags: ['线代'],
+      },
+      { window: false },
+    );
+    expect(tagRes.result.success).toBe(true);
+    expect(host.eventsNamed('memory://changed')).toEqual([
+      { source: 'agent', action: 'update_tags', entityIds: [firstNoteId], runId: 'run_c' },
+    ]);
   });
 });

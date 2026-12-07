@@ -21,8 +21,10 @@ import {
   MagnifyingGlassPlus,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { AppSelect } from '@/components/ui/app-menu';
+import { Input } from '@/components/ui/shad/Input';
+import { useImeCompositionGuard } from '@/shared/notes/imeGuard';
 import { cn } from '@/utils/cn';
-import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import './NotesGlobalGraphCanvas.css';
 
 export type GlobalGraphColorMode = 'mastery' | 'course';
@@ -407,40 +409,48 @@ interface ResolvedThemePalette {
   coursePalette: readonly string[];
 }
 
-function readHslToken(styles: CSSStyleDeclaration, varName: string, fallbackHsl: string): string {
-  const raw = styles.getPropertyValue(varName).trim();
-  return raw ? `hsl(${raw})` : fallbackHsl;
+function readThemeTokenColor(
+  elStyles: CSSStyleDeclaration | null,
+  rootStyles: CSSStyleDeclaration | null,
+  varName: string,
+  fallbackSystemColor: string,
+): string {
+  const raw =
+    elStyles?.getPropertyValue(varName).trim() ||
+    rootStyles?.getPropertyValue(varName).trim() ||
+    '';
+  if (!raw) return fallbackSystemColor;
+  if (raw.startsWith('hsl(') || raw.startsWith('rgb(') || raw.startsWith('#')) {
+    return raw;
+  }
+  return `hsl(${raw})`;
 }
 
-function resolveCanvasThemePalette(el: HTMLElement | null): ResolvedThemePalette {
-  if (!el || typeof window === 'undefined') {
+export function resolveCanvasThemePalette(el: HTMLElement | null): ResolvedThemePalette {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
     return {
-      foreground: 'hsl(222 47% 11%)',
-      mutedForeground: 'hsl(215 16% 47%)',
-      border: 'hsl(214 32% 86%)',
-      primary: 'hsl(221 83% 53%)',
-      success: 'hsl(142 71% 40%)',
-      warning: 'hsl(38 92% 48%)',
-      info: 'hsl(199 89% 46%)',
-      coursePalette: [
-        'hsl(221 75% 52%)',
-        'hsl(162 63% 41%)',
-        'hsl(32 86% 49%)',
-        'hsl(196 80% 45%)',
-        'hsl(342 68% 52%)',
-      ],
+      foreground: 'CanvasText',
+      mutedForeground: 'GrayText',
+      border: 'GrayText',
+      primary: 'Highlight',
+      success: 'CanvasText',
+      warning: 'CanvasText',
+      info: 'LinkText',
+      coursePalette: ['Highlight', 'LinkText', 'VisitedText', 'ActiveText', 'CanvasText'],
     };
   }
-  const styles = window.getComputedStyle(el);
-  const primary = readHslToken(styles, '--primary', 'hsl(221 83% 53%)');
-  const success = readHslToken(styles, '--success', 'hsl(142 71% 40%)');
-  const warning = readHslToken(styles, '--warning', 'hsl(38 92% 48%)');
-  const info = readHslToken(styles, '--info', 'hsl(199 89% 46%)');
-  const destructive = readHslToken(styles, '--destructive', 'hsl(0 72% 51%)');
+  const elStyles = el ? window.getComputedStyle(el) : null;
+  const rootEl = document.documentElement;
+  const rootStyles = rootEl && rootEl !== el ? window.getComputedStyle(rootEl) : elStyles;
+  const primary = readThemeTokenColor(elStyles, rootStyles, '--primary', 'Highlight');
+  const success = readThemeTokenColor(elStyles, rootStyles, '--success', 'CanvasText');
+  const warning = readThemeTokenColor(elStyles, rootStyles, '--warning', 'CanvasText');
+  const info = readThemeTokenColor(elStyles, rootStyles, '--info', 'LinkText');
+  const destructive = readThemeTokenColor(elStyles, rootStyles, '--destructive', 'ActiveText');
   return {
-    foreground: readHslToken(styles, '--foreground', 'hsl(222 47% 11%)'),
-    mutedForeground: readHslToken(styles, '--muted-foreground', 'hsl(215 16% 47%)'),
-    border: readHslToken(styles, '--border', 'hsl(214 32% 86%)'),
+    foreground: readThemeTokenColor(elStyles, rootStyles, '--foreground', 'CanvasText'),
+    mutedForeground: readThemeTokenColor(elStyles, rootStyles, '--muted-foreground', 'GrayText'),
+    border: readThemeTokenColor(elStyles, rootStyles, '--border', 'GrayText'),
     primary,
     success,
     warning,
@@ -493,16 +503,56 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
   const rootRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const composingRef = useRef(false);
+  const imeGuard = useImeCompositionGuard();
 
   const viewportRef = useRef({ panX: 0, panY: 0, zoom: 0.85, width: 640, height: 420 });
   const simRef = useRef<ForceGraphSimulation | null>(null);
+  const prevNodeIdsRef = useRef<string[]>([]);
+  const prevLayoutByIdRef = useRef<
+    Map<string, { x: number; y: number; vx: number; vy: number; pinned: number }>
+  >(new Map());
+  const rafIdRef = useRef<number | null>(null);
+  const visibleCountRef = useRef<number>(nodes.length);
   const drawFrameRef = useRef<(() => void) | null>(null);
 
   const { simulation, neighborSetByIndex, edgePairs, courses, orphanCount } = useMemo(() => {
+    const prevSim = simRef.current;
+    const prevIds = prevNodeIdsRef.current;
+    if (prevSim && prevIds.length === prevSim.nodeCount) {
+      for (let i = 0; i < prevIds.length; i += 1) {
+        prevLayoutByIdRef.current.set(prevIds[i]!, {
+          x: prevSim.x[i]!,
+          y: prevSim.y[i]!,
+          vx: prevSim.vx[i]!,
+          vy: prevSim.vy[i]!,
+          pinned: prevSim.pinned[i]!,
+        });
+      }
+    }
+
     const sim = createForceGraphSimulation(nodes, edges);
+    let restoredCount = 0;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const saved = prevLayoutByIdRef.current.get(nodes[i]!.id);
+      if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+        sim.x[i] = saved.x;
+        sim.y[i] = saved.y;
+        sim.vx[i] = saved.vx;
+        sim.vy[i] = saved.vy;
+        sim.pinned[i] = saved.pinned;
+        restoredCount += 1;
+      }
+    }
+    prevNodeIdsRef.current = nodes.map((node) => node.id);
+
     if (warmupTicks > 0) {
-      sim.runTicks(warmupTicks);
+      if (restoredCount > 0 && restoredCount === nodes.length) {
+        // Metadata/edge refresh on existing nodes: gentle settle preserving pinned positions
+        sim.reheat(0.12);
+        sim.runTicks(Math.min(8, warmupTicks));
+      } else {
+        sim.runTicks(warmupTicks);
+      }
     }
 
     const indexById = new Map<string, number>();
@@ -818,28 +868,47 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
     return () => ro.disconnect();
   }, [fitGraphToViewport, requestPaint]);
 
-  const startSimulationLoop = useCallback(() => {
-    let rafId: number | null = null;
+  const stopSimulationLoop = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+  }, []);
+
+  const ensureSimulationLoop = useCallback(() => {
+    if (rafIdRef.current !== null) return;
+    if (visibleCountRef.current <= 0 || simulation.isSleeping()) {
+      requestPaint();
+      return;
+    }
     const loop = () => {
+      if (visibleCountRef.current <= 0) {
+        rafIdRef.current = null;
+        return;
+      }
       const active = simulation.step();
       requestPaint();
-      if (active && !simulation.isSleeping()) {
-        rafId = window.requestAnimationFrame(loop);
+      if (active && !simulation.isSleeping() && visibleCountRef.current > 0) {
+        rafIdRef.current = window.requestAnimationFrame(loop);
       } else {
-        rafId = null;
+        rafIdRef.current = null;
       }
     };
-    if (!simulation.isSleeping()) {
-      rafId = window.requestAnimationFrame(loop);
-    } else {
-      requestPaint();
-    }
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-    };
+    rafIdRef.current = window.requestAnimationFrame(loop);
   }, [requestPaint, simulation]);
 
-  useEffect(() => startSimulationLoop(), [startSimulationLoop]);
+  visibleCountRef.current = nodes.length === 0 ? 0 : visibleStats.visible;
+
+  useEffect(() => {
+    if (nodes.length === 0 || visibleStats.visible === 0) {
+      stopSimulationLoop();
+      return undefined;
+    }
+    ensureSimulationLoop();
+    return () => {
+      stopSimulationLoop();
+    };
+  }, [ensureSimulationLoop, nodes.length, stopSimulationLoop, visibleStats.visible]);
 
   const screenToWorld = useCallback((clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
@@ -910,6 +979,7 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
           simulation.reheat(0.18);
           simulation.step();
           requestPaint();
+          ensureSimulationLoop();
         } else {
           viewportRef.current.panX = session.startPanX + dx;
           viewportRef.current.panY = session.startPanY + dy;
@@ -923,7 +993,7 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
       const hitIdx = simulation.findNearestNode(wx, wy, hitRadius, isNodeVisible);
       setHoveredIndex((prev) => (prev === hitIdx ? prev : hitIdx));
     },
-    [isNodeVisible, requestPaint, screenToWorld, simulation],
+    [ensureSimulationLoop, isNodeVisible, requestPaint, screenToWorld, simulation],
   );
 
   const handlePointerUp = useCallback(
@@ -964,24 +1034,33 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
     [requestPaint],
   );
 
-  const handleWheel = useCallback(
-    (event: React.WheelEvent<HTMLCanvasElement>) => {
+  const hasVisibleCanvas = nodes.length > 0 && visibleStats.visible > 0;
+
+  useEffect(() => {
+    if (!hasVisibleCanvas) return undefined;
+    const canvas = canvasRef.current;
+    if (!canvas) return undefined;
+    const onNativeWheel = (event: WheelEvent) => {
       event.preventDefault();
       const { sx, sy } = screenToWorld(event.clientX, event.clientY);
       const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
       applyZoomDelta(factor, sx, sy);
-    },
-    [applyZoomDelta, screenToWorld],
-  );
+    };
+    canvas.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener('wheel', onNativeWheel);
+    };
+  }, [applyZoomDelta, hasVisibleCanvas, screenToWorld]);
 
   const handleReheat = useCallback(() => {
     for (let i = 0; i < simulation.nodeCount; i += 1) {
       simulation.unpinNode(i);
     }
     simulation.reheat(0.55);
-    simulation.runTicks(24);
+    simulation.step();
     requestPaint();
-  }, [requestPaint, simulation]);
+    ensureSimulationLoop();
+  }, [ensureSimulationLoop, requestPaint, simulation]);
 
   const hoveredNode = hoveredIndex >= 0 ? nodes[hoveredIndex] ?? null : null;
   const hoveredDegree = hoveredIndex >= 0 ? simulation.degree[hoveredIndex] ?? 0 : 0;
@@ -1036,51 +1115,52 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
           </DsButton>
 
           {courses.length > 0 && (
-            <select
+            <AppSelect
+              size="sm"
+              variant="outline"
               className="notes-global-graph-select"
-              aria-label={t('globalGraph.courseFilterLabel', { defaultValue: '按课程筛选图谱' })}
+              ariaLabel={t('globalGraph.courseFilterLabel', { defaultValue: '按课程筛选图谱' })}
               value={selectedCourse}
-              onChange={(event) => {
-                setSelectedCourse(event.target.value);
+              options={[
+                {
+                  value: 'all',
+                  label: t('globalGraph.allCourses', { defaultValue: '全部课程' }),
+                },
+                ...courses.map((course) => ({
+                  value: course.id,
+                  label: course.name,
+                })),
+              ]}
+              onValueChange={(nextValue) => {
+                setSelectedCourse(nextValue);
                 setHoveredIndex(-1);
               }}
-            >
-              <option value="all">
-                {t('globalGraph.allCourses', { defaultValue: '全部课程' })}
-              </option>
-              {courses.map((course) => (
-                <option key={course.id} value={course.id}>
-                  {course.name}
-                </option>
-              ))}
-            </select>
+            />
           )}
         </div>
 
         <div className="notes-global-graph-search">
           <MagnifyingGlass size={13} className="notes-global-graph-search-icon" aria-hidden="true" />
-          <input
+          <Input
             type="search"
             className="notes-global-graph-search-input"
             value={searchDraft}
             aria-label={t('globalGraph.searchPlaceholder', { defaultValue: '筛选笔记标题或课程…' })}
             placeholder={t('globalGraph.searchPlaceholder', { defaultValue: '筛选笔记标题或课程…' })}
-            onCompositionStart={() => {
-              composingRef.current = true;
-            }}
+            onCompositionStart={imeGuard.onCompositionStart}
             onCompositionEnd={(event) => {
-              composingRef.current = false;
+              imeGuard.onCompositionEnd();
               setCommittedQuery(event.currentTarget.value);
             }}
             onChange={(event) => {
               const next = event.target.value;
               setSearchDraft(next);
-              if (!composingRef.current) {
+              if (!imeGuard.isComposingRef.current) {
                 setCommittedQuery(next);
               }
             }}
             onKeyDown={(event) => {
-              if (isComposingKeyEvent(event)) return;
+              if (imeGuard.shouldIgnoreKeyEvent(event)) return;
               if (event.key === 'Escape' && searchDraft) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -1122,7 +1202,6 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
             onPointerLeave={() => {
               if (!dragSessionRef.current) setHoveredIndex(-1);
             }}
-            onWheel={handleWheel}
           />
 
           <div className="notes-global-graph-hud" role="status" aria-live="polite">

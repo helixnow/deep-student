@@ -26,11 +26,16 @@ export const LEARNING_DOCUMENT_EXTENSIONS = [
 export type LearningDocumentExtension = (typeof LEARNING_DOCUMENT_EXTENSIONS)[number];
 
 export const BLOCKED_EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
-  '.exe', '.dmg', '.pkg', '.msi', '.bat', '.cmd', '.ps1', '.sh', '.bash', '.zsh',
-  '.dll', '.so', '.dylib', '.app', '.com', '.scr', '.vbs', '.vbe', '.js', '.jse',
-  '.mjs', '.cjs', '.wsf', '.wsh', '.jar', '.crx', '.xpi', '.wasm', '.apk', '.deb',
-  '.rpm', '.appimage', '.run', '.command', '.html', '.htm', '.svg', '.hta', '.lnk',
-  '.reg', '.inf', '.pif',
+  '.exe', '.dmg', '.pkg', '.msi', '.msp', '.msix', '.appx',
+  '.bat', '.cmd', '.ps1', '.psm1', '.psd1', '.sh', '.bash', '.zsh', '.csh', '.ksh', '.fish',
+  '.dll', '.sys', '.drv', '.ocx', '.cpl', '.so', '.dylib', '.app', '.com', '.scr',
+  '.vbs', '.vbe', '.js', '.jse', '.mjs', '.cjs', '.wsf', '.wsh', '.jar', '.jnlp',
+  '.py', '.pyc', '.pyo', '.pyw', '.rb', '.pl', '.php',
+  '.crx', '.xpi', '.wasm', '.apk', '.ipa', '.deb', '.rpm', '.appimage', '.run',
+  '.command', '.workflow', '.action', '.applescript', '.scpt',
+  '.html', '.htm', '.xhtml', '.shtml', '.mhtml', '.svg', '.hta', '.chm', '.hlp',
+  '.lnk', '.url', '.desktop', '.webloc', '.reg', '.inf', '.pif', '.scf', '.gadget',
+  '.iso', '.img', '.vhd', '.vhdx',
 ]);
 
 const LEARNING_EXTENSION_META: Readonly<Record<LearningDocumentExtension, {
@@ -121,7 +126,8 @@ export type VerifiedLearningDownloadReadResult =
   };
 
 function normalizedExtension(filename: string): string {
-  return extname(filename.trim()).toLowerCase();
+  const cleaned = filename.trim().replace(/[. ]+$/g, '');
+  return extname(cleaned).toLowerCase();
 }
 
 export function isBlockedExecutableFilename(filename: string): boolean {
@@ -536,22 +542,23 @@ export class DownloadRuntime {
   ): Promise<{ allow: boolean; path: string | null }> {
     const owner = downloadOwnerForSession(session, browserSessionId);
     if (!owner.ok) return { allow: false, path: null };
-    if (owner.owner === null) return { allow: true, path: null };
     const { artifactRoot, now, logWarn, createDirAll } = this.options;
     if (isBlockedExecutableFilename(originalName)
       || (typeof savePath === 'string' && isBlockedExecutableFilename(savePath))) {
       logWarn(`[browser] rejecting blocked executable or script download: ${originalName}`);
       return { allow: false, path: null };
     }
+    if (owner.owner === null && artifactRoot === null) return { allow: true, path: null };
     if (artifactRoot === null) {
       logWarn('[browser] failed to resolve download artifact root: artifacts root unavailable');
       return { allow: false, path: null };
     }
+    const effectiveOwner = owner.owner ?? '__browser_user__';
     let root: string;
-    try { root = await artifactRoot(owner.owner); }
+    try { root = await artifactRoot(effectiveOwner); }
     catch (error) {
       logWarn(`[browser] failed to resolve download artifact root: ${String(error)}`);
-      return { allow: false, path: null };
+      return owner.owner === null ? { allow: true, path: null } : { allow: false, path: null };
     }
     const normalizedRoot = root.replace(/\/+$/, '');
     const downloadsDir = `${normalizedRoot}/${DOWNLOAD_ARTIFACT_DIR}`;
@@ -588,17 +595,17 @@ export class DownloadRuntime {
       logWarn(`[browser] failed to build download object handle: ${String(error)}`);
       return { allow: false, path: null };
     }
-    const completed = this.completedBytes.get(owner.owner) ?? 0;
-    const reserved = this.reservedBytes.get(owner.owner) ?? 0;
+    const completed = this.completedBytes.get(effectiveOwner) ?? 0;
+    const reserved = this.reservedBytes.get(effectiveOwner) ?? 0;
     if (!taskDownloadBudgetAvailable(completed, reserved)) {
       logWarn('[browser] rejecting download because task budget is exhausted');
       return { allow: false, path: null };
     }
-    this.reservedBytes.set(owner.owner, reserved + MAX_BROWSER_DOWNLOAD_BYTES);
+    this.reservedBytes.set(effectiveOwner, reserved + MAX_BROWSER_DOWNLOAD_BYTES);
     const observation: BrowserDownloadObservation = {
       id,
       browserSessionId,
-      chatSessionId: owner.owner,
+      chatSessionId: effectiveOwner,
       url,
       filename,
       state: 'started',

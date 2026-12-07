@@ -4,7 +4,7 @@ import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { useTranslation } from "react-i18next";
 import { TextAlignLeft, Calendar, CaretRight, Tag, Clock, X, Plus, PencilSimple, Check, Books, ArrowsInLineVertical, ArrowsOutLineVertical } from "@phosphor-icons/react";
-import { ScrollArea } from "@/components/ui/shad/ScrollArea";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/shad/Separator";
 import { cn } from "@/utils/cn";
 import { Input } from "@/components/ui/shad/Input";
@@ -48,7 +48,7 @@ import { addTypedEventListener } from '@/events/registry';
 import {
     NOTES_ACTIVE_HEADING_EVENT,
     type NotesActiveHeadingDetail,
-} from './components/outlineActiveHeadingBridge';
+} from '@/shared/notes/outlineActiveHeadingBridge';
 import './NotesContextPanel.css';
 import '@/styles/notes-typography.css';
 
@@ -1142,7 +1142,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
             >
                 <div className="notes-context-outline flex flex-1 flex-col min-h-0">
                     {outlineHeader}
-                    <ScrollArea className="flex-1 min-h-0" applyDefaultViewportClassName={false} viewportClassName="min-h-0 min-w-0">
+                    <ScrollArea className="flex-1 min-h-0" viewportClassName="min-h-0 min-w-0">
                         {outlineBody}
                     </ScrollArea>
                 </div>

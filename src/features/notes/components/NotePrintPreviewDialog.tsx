@@ -438,7 +438,7 @@ export const NotePrintPreviewDialog: React.FC<NotePrintPreviewDialogProps> = ({
                       aria-pressed={active}
                       onClick={() => setMarginPreset(preset)}
                       className={cn(
-                        'lg:h-7 border-transparent px-1.5 text-xs',
+                        'border-transparent px-1.5 text-xs',
                         active && 'bg-background font-medium text-foreground shadow-sm hover:bg-background',
                       )}
                     >
@@ -462,7 +462,7 @@ export const NotePrintPreviewDialog: React.FC<NotePrintPreviewDialogProps> = ({
                       aria-pressed={active}
                       onClick={() => setFontSizePreset(preset)}
                       className={cn(
-                        'lg:h-7 border-transparent px-1.5 text-xs',
+                        'border-transparent px-1.5 text-xs',
                         active && 'bg-background font-medium text-foreground shadow-sm hover:bg-background',
                       )}
                     >

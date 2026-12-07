@@ -12,11 +12,12 @@
  */
 
 import i18next from 'i18next';
-import katex, { type KatexOptions } from 'katex';
+import type { KatexOptions } from 'katex';
 import { NodeSelection, Plugin, PluginKey } from '@milkdown/prose/state';
 import type { EditorView } from '@milkdown/prose/view';
 import { $prose } from '@milkdown/kit/utils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { ensureCrepeKatexLoaded, getLoadedCrepeKatex } from '../../lazyKatex';
 import './mathLivePreview.css';
 
 export const MATH_LIVE_PREVIEW_PLUGIN_KEY = new PluginKey('DS_MATH_LIVE_PREVIEW');
@@ -86,8 +87,19 @@ export function normalizeInlineLatexInput(raw: string): string {
   return raw.replace(ZERO_WIDTH_SPACE_RE, '').trim();
 }
 
+function escapeMathFallbackHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 /**
  * Pure KaTeX live preview renderer (`throwOnError: false` enforced).
+ * Uses the cached KaTeX runtime when already loaded, or triggers an on-demand load
+ * and returns a safe escaped fallback until the chunk resolves.
  */
 export function renderMathPreviewHtml(
   rawLatex: string,
@@ -103,10 +115,22 @@ export function renderMathPreviewHtml(
     };
   }
 
-  const html = katex.renderToString(normalized, {
+  const loadedKatex = getLoadedCrepeKatex();
+  if (!loadedKatex) {
+    void ensureCrepeKatexLoaded().catch(() => null);
+    return {
+      normalized,
+      html: `<code>${escapeMathFallbackHtml(normalized)}</code>`,
+      isEmpty: false,
+      hasError: false,
+    };
+  }
+
+  const html = loadedKatex.renderToString(normalized, {
     ...katexOptions,
     displayMode: katexOptions?.displayMode ?? false,
     strict: katexOptions?.strict ?? 'ignore',
+    trust: false,
     throwOnError: false,
   });
 
@@ -117,6 +141,27 @@ export function renderMathPreviewHtml(
     isEmpty: false,
     hasError,
   };
+}
+
+/**
+ * Async KaTeX live preview renderer that ensures the `katex` chunk is loaded on demand
+ * only when non-empty formula input is provided.
+ */
+export async function renderMathPreviewHtmlAsync(
+  rawLatex: string,
+  katexOptions?: KatexOptions,
+): Promise<MathPreviewRenderResult> {
+  const normalized = normalizeInlineLatexInput(rawLatex);
+  if (!normalized) {
+    return {
+      normalized: '',
+      html: '',
+      isEmpty: true,
+      hasError: false,
+    };
+  }
+  await ensureCrepeKatexLoaded();
+  return renderMathPreviewHtml(rawLatex, katexOptions);
 }
 
 function readInlinePopupLatex(
@@ -213,6 +258,7 @@ export function attachMathLivePreviewHost(
   let composingPopup: HTMLElement | null = null;
   let justEndedComposition = false;
   let isSyncing = false;
+  let disposed = false;
   let observer: MutationObserver | null = null;
   const mountedPopups = new Set<HTMLElement>();
 
@@ -239,6 +285,31 @@ export function attachMathLivePreviewHost(
 
     root.dataset.active = 'true';
     const rawLatex = readInlinePopupLatex(popupEl, options.getFallbackLatex);
+    const normalized = normalizeInlineLatexInput(rawLatex);
+    const katexReady = Boolean(getLoadedCrepeKatex());
+
+    if (normalized && !katexReady) {
+      const nextBadgeText = getPreviewBadgeLabel(false);
+      if (badge.textContent !== nextBadgeText) {
+        badge.textContent = nextBadgeText;
+      }
+      const pendingKey = `pending:${normalized}`;
+      if (root.dataset.renderKey !== pendingKey) {
+        root.dataset.renderKey = pendingKey;
+        root.dataset.empty = 'false';
+        root.dataset.hasError = 'false';
+        output.innerHTML = `<code>${escapeMathFallbackHtml(normalized)}</code>`;
+      }
+      void ensureCrepeKatexLoaded()
+        .then(() => {
+          if (!disposed && hostRoot.contains(popupEl)) {
+            syncPopup(popupEl);
+          }
+        })
+        .catch(() => null);
+      return;
+    }
+
     const rendered = renderMathPreviewHtml(rawLatex, options.katexOptions);
     const cacheKey = `${rendered.isEmpty ? '0' : '1'}:${rendered.hasError ? '1' : '0'}:${rendered.normalized}`;
 
@@ -315,13 +386,29 @@ export function attachMathLivePreviewHost(
     const composing =
       isComposingKeyEvent(event) ||
       composingPopup === popup ||
-      (justEndedComposition && (event.key === 'Enter' || event.key === 'NumpadEnter'));
+      (justEndedComposition &&
+        (event.key === 'Enter' ||
+          event.key === 'NumpadEnter' ||
+          event.key === 'Escape' ||
+          event.key === 'Tab'));
 
     if (composing) {
       if (
         event.key === 'Enter' ||
         event.key === 'NumpadEnter' ||
         event.key === 'Escape' ||
+        event.key === 'Tab' ||
+        event.key === 'Backspace' ||
+        event.key === 'Delete' ||
+        event.key === 'ArrowLeft' ||
+        event.key === 'ArrowRight' ||
+        event.key === 'ArrowUp' ||
+        event.key === 'ArrowDown' ||
+        event.key === 'Home' ||
+        event.key === 'End' ||
+        event.key === 'PageUp' ||
+        event.key === 'PageDown' ||
+        event.key === ' ' ||
         event.keyCode === 229
       ) {
         event.stopPropagation();
@@ -389,6 +476,7 @@ export function attachMathLivePreviewHost(
   return {
     syncNow,
     destroy: () => {
+      disposed = true;
       observer?.disconnect();
       hostRoot.removeEventListener('compositionstart', onCompositionStartCapture, true);
       hostRoot.removeEventListener('compositionupdate', onCompositionUpdateCapture, true);

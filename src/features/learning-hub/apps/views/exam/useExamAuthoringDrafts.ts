@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { TauriAPI, type ExamSheetSessionDetail } from '@/utils/tauriApi';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
+import { getErrorMessage } from '@/utils/errorUtils';
 import {
   selectActiveTaskForExam,
   selectTasksForExam,
@@ -217,7 +218,7 @@ export function useExamAuthoringDrafts({
       });
       switchViewMode('upload');
     } catch (error) {
-      showGlobalNotification('error', error instanceof Error ? error.message : String(error));
+      showGlobalNotification('error', getErrorMessage(error));
     }
   }, [latestSessionIdRef, sessionId, sessionDetail, switchViewMode]);
 
@@ -310,7 +311,7 @@ export function useExamAuthoringDrafts({
       showGlobalNotification('success', t('exam_sheet:uploader.resume_success'));
     } catch (err: unknown) {
       if (latestSessionIdRef.current !== sessionId) return;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = getErrorMessage(err);
       setResumeError(msg);
       debugLog.error('[ExamContentView] resume import failed:', err);
     } finally {

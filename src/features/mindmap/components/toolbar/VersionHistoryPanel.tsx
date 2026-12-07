@@ -23,9 +23,9 @@ import {
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { motionSafe, tweenFast } from '@/styles/motion-springs';
 import { useMindMapStoreApi } from '../../store';
@@ -40,6 +40,7 @@ import type { MindMapDocument, MindMapNode } from '../../types';
 export interface VersionHistoryPanelProps {
   mindmapId: string;
   onClose: () => void;
+  mobile?: boolean;
   className?: string;
 }
 
@@ -160,6 +161,7 @@ function buildPreview(
 export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
   mindmapId,
   onClose,
+  mobile = false,
   className,
 }) => {
   const { t } = useTranslation(['mindmap', 'common']);
@@ -267,30 +269,35 @@ export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
     <div
       className={cn(
         'flex flex-col border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)]',
+        mobile && 'h-full min-h-0 border-b-0 bg-[var(--mm-bg)]',
         className,
       )}
       role="region"
       aria-label={t('mindmap:versions.title')}
     >
-      <div className="mm-version-history-header flex items-center gap-2 px-4 py-2 border-b border-[var(--mm-border)]">
-        <ClockCounterClockwise size={15} className="shrink-0 text-[var(--mm-text-muted)]" />
-        <h3 className="text-sm font-medium flex-1 text-[var(--mm-text)]">
-          {t('mindmap:versions.title')}
-        </h3>
-        <DsButton
-          variant="ghost"
-          className="mm-version-history-close p-1 hover:bg-[var(--mm-bg-hover)] rounded [@media(pointer:coarse)]:!min-w-11 [@media(pointer:coarse)]:!min-h-11"
-          onClick={onClose}
-          aria-label={t('mindmap:versions.close')}
-        >
-          <X className="w-4 h-4" />
-        </DsButton>
-      </div>
+      {!mobile && (
+        <div className="mm-version-history-header flex items-center gap-2 px-4 py-2 border-b border-[var(--mm-border)]">
+          <ClockCounterClockwise size={15} className="shrink-0 text-[var(--mm-text-muted)]" />
+          <h3 className="text-sm font-medium flex-1 text-[var(--mm-text)]">
+            {t('mindmap:versions.title')}
+          </h3>
+          <DsButton
+            variant="ghost"
+            className="mm-version-history-close p-1 hover:bg-[var(--mm-bg-hover)] rounded"
+            onClick={onClose}
+            aria-label={t('mindmap:versions.close')}
+          >
+            <X className="w-4 h-4" />
+          </DsButton>
+        </div>
+      )}
 
-      <CustomScrollArea
-        className="mm-version-history-list max-h-64"
-        viewportClassName="mm-version-history-list-viewport overscroll-contain"
-        fullHeight={false}
+      <ScrollArea
+        className={cn('mm-version-history-list', mobile ? 'flex-1 min-h-0' : 'max-h-64')}
+        viewportClassName={cn(
+          'mm-version-history-list-viewport overscroll-contain',
+          mobile && 'mm-mobile-subview-scroll',
+        )}
       >
         {loading ? (
           <div className="flex items-center gap-2 px-4 py-3 text-sm text-[var(--mm-text-muted)]">
@@ -345,7 +352,7 @@ export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
                     </div>
                     <DsButton
                       variant="ghost"
-                      className="ds-btn mm-version-history-action shrink-0 text-xs text-[var(--mm-text-secondary)] [@media(pointer:coarse)]:!min-h-11"
+                      className="ds-btn mm-version-history-action shrink-0 text-xs text-[var(--mm-text-secondary)]"
                       onClick={() => void handlePreview(version.versionId)}
                       disabled={previewingId === version.versionId}
                       aria-expanded={hasPreview}
@@ -359,7 +366,7 @@ export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
                     </DsButton>
                     <DsButton
                       variant="ghost"
-                      className="ds-btn mm-version-history-action shrink-0 text-xs text-[var(--mm-text-secondary)] [@media(pointer:coarse)]:!min-h-11"
+                      className="ds-btn mm-version-history-action shrink-0 text-xs text-[var(--mm-text-secondary)]"
                       onClick={() => setConfirmingId(version.versionId)}
                       disabled={isRestoring || restoringId !== null}
                     >
@@ -434,7 +441,7 @@ export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
                           </span>
                           <DsButton
                             variant="ghost"
-                            className="ds-btn shrink-0 text-[var(--mm-warning)] hover:bg-[var(--mm-warning-soft)] [@media(pointer:coarse)]:!min-h-11"
+                            className="ds-btn shrink-0 text-[var(--mm-warning)] hover:bg-[var(--mm-warning-soft)]"
                             onClick={() => void handleConfirmRestore(version.versionId)}
                             disabled={isRestoring}
                           >
@@ -451,7 +458,7 @@ export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
                           </DsButton>
                           <DsButton
                             variant="ghost"
-                            className="ds-btn shrink-0 text-[var(--mm-text-muted)] [@media(pointer:coarse)]:!min-h-11"
+                            className="ds-btn shrink-0 text-[var(--mm-text-muted)]"
                             onClick={() => setConfirmingId(null)}
                             disabled={isRestoring}
                           >
@@ -466,7 +473,7 @@ export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
             })}
           </ul>
         )}
-      </CustomScrollArea>
+      </ScrollArea>
     </div>
   );
 };

@@ -37,7 +37,7 @@ export interface DisambiguateTabTitlesOptions {
   readonly prefixHintUnits?: number;
 }
 
-const SEPARATOR_CHARS = new Set([' ', '\t', '-', '_', '/', '\\', ':', '：', '—', '–', '·', '|', '.', '(', '（', '[', '【', '·', '・', '、', '，', ',']);
+const SEPARATOR_CHARS = new Set([' ', '\t', '-', '_', '/', '\\', ':', '：', '—', '–', '·', '|', '.', '(', '（', '[', '【', '・', '、', '，', ',']);
 
 /** Splits text into user-perceived grapheme clusters so CJK/emoji are never torn apart. */
 function toGraphemes(text: string): string[] {
@@ -84,24 +84,17 @@ function longestCommonPrefixOfGroup(groups: readonly (readonly string[])[]): str
   return prefix;
 }
 
-/**
- * Snaps a raw common prefix back to a natural separator/boundary when one exists
- * near the end, so words or numbers (e.g. `01` vs `02`, `Chapter 10` vs `Chapter 11`)
- * are not sliced in half.
- */
 function snapPrefixToBoundary(rawPrefix: readonly string[]): number {
   if (rawPrefix.length === 0) return 0;
   const last = rawPrefix[rawPrefix.length - 1]!;
   if (SEPARATOR_CHARS.has(last)) return rawPrefix.length;
 
-  // Walk back at most 6 graphemes looking for a separator so we keep the whole differentiating token.
   const lookbackLimit = Math.max(0, rawPrefix.length - 6);
   for (let i = rawPrefix.length - 1; i >= lookbackLimit; i -= 1) {
     if (SEPARATOR_CHARS.has(rawPrefix[i]!)) {
       return i + 1;
     }
   }
-  // If ending inside digits (e.g. "Note 10" vs "Note 11" -> raw prefix "Note 1"), back up before digits.
   if (/^\d+$/.test(last)) {
     let i = rawPrefix.length - 1;
     while (i > 0 && /^\d+$/.test(rawPrefix[i - 1]!)) i -= 1;
@@ -120,7 +113,6 @@ function takeVisualPrefix(graphemes: readonly string[], maxUnits: number): strin
     units += w;
     if (units >= maxUnits) break;
   }
-  // Trim trailing separator noise before inserting "…"
   while (out.length > 1 && SEPARATOR_CHARS.has(out[out.length - 1]!)) {
     out.pop();
   }
@@ -149,8 +141,6 @@ interface InternalEntry {
 
 /**
  * Computes disambiguated labels for a list of open tabs, keyed by `tab.key`.
- * Never hardcodes any specific prefix; works for arbitrary Latin, CJK, numeric,
- * mixed-cluster, and hierarchically prefixed note titles.
  */
 export function disambiguateTabTitles(
   items: readonly TabTitleInput[],
@@ -179,10 +169,8 @@ export function disambiguateTabTitles(
     width: visualWidth(item.title),
   }));
 
-  // Sort lexicographically: any subset sharing a prefix is guaranteed to be contiguous.
   const sorted = [...entries].sort((a, b) => (a.title < b.title ? -1 : a.title > b.title ? 1 : 0));
 
-  // Partition into contiguous clusters where adjacent titles share a significant prefix.
   const clusters: InternalEntry[][] = [];
   let currentCluster: InternalEntry[] = [sorted[0]!];
   for (let i = 1; i < sorted.length; i += 1) {
@@ -199,12 +187,10 @@ export function disambiguateTabTitles(
   }
   clusters.push(currentCluster);
 
-  // Track the deepest safe elided prefix length (in graphemes) per tab key.
   const elidePrefixLen = new Map<string, number>();
 
   const refineCluster = (cluster: readonly InternalEntry[], depth: number): void => {
     if (cluster.length < 2 || depth > 4) return;
-    // Deduplicate by title for prefix calculation (identical titles don't differentiate each other).
     const uniqueTitles = new Map<string, InternalEntry>();
     for (const entry of cluster) {
       if (!uniqueTitles.has(entry.title)) uniqueTitles.set(entry.title, entry);
@@ -221,8 +207,6 @@ export function disambiguateTabTitles(
     const prefixText = rawLcp.slice(0, effectiveLen).join('');
     const prefixWidth = visualWidth(prefixText);
 
-    // Only elide when the shared prefix meaningfully eats into the compact tab width
-    // (either full titles exceed the compact budget, or truncated prefixes collide).
     const truncatedBuckets = new Set(uniqueEntries.map((e) => leadingUnitsKey(e.title, compactBudget)));
     const hasCollisionAtBudget = truncatedBuckets.size < uniqueEntries.length;
     const anyExceedsBudget = uniqueEntries.some((e) => e.width > compactBudget);
@@ -231,7 +215,6 @@ export function disambiguateTabTitles(
     if (prefixWidth >= minClusterPrefixUnits && (hasCollisionAtBudget || (anyExceedsBudget && prefixDominates))) {
       for (const entry of cluster) {
         const remainder = entry.graphemes.slice(effectiveLen).join('').trim();
-        // Only elide if a meaningful distinguishing suffix remains (preserves a tab whose title IS the prefix).
         if (remainder.length > 0) {
           const prevLen = elidePrefixLen.get(entry.key) ?? 0;
           if (effectiveLen > prevLen) {
@@ -241,7 +224,6 @@ export function disambiguateTabTitles(
       }
     }
 
-    // Check if sub-groups within this cluster STILL collide on their remaining tails (hierarchical prefixes).
     const byNextBucket = new Map<string, InternalEntry[]>();
     const suffixCollisionWindow = Math.max(4, compactBudget - prefixHintUnits - 1);
     for (const entry of cluster) {
@@ -268,7 +250,6 @@ export function disambiguateTabTitles(
     const cut = elidePrefixLen.get(entry.key);
     if (!cut || cut <= 0) continue;
 
-    // Strip leading separator characters from the distinguishing suffix (e.g. "-Alpha" -> "Alpha").
     let suffixStart = cut;
     while (suffixStart < entry.graphemes.length && SEPARATOR_CHARS.has(entry.graphemes[suffixStart]!)) {
       suffixStart += 1;
@@ -279,7 +260,6 @@ export function disambiguateTabTitles(
     const lead = takeVisualPrefix(entry.graphemes.slice(0, cut), prefixHintUnits);
     const prefixHint = lead ? `${lead}…` : '…';
     const display = `${prefixHint}${distinguishing}`;
-    // Only use disambiguated form if it actually saves space over the original title.
     if (visualWidth(display) >= entry.width) continue;
 
     result.set(entry.key, {

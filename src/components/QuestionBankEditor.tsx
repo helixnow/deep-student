@@ -34,6 +34,7 @@ import {
   getNextQuestionIndex,
   parseNumericInput,
   encodeImageAnswerUserAnswer,
+  isAnswerQuestionImage,
   isSubjectiveQuestionType,
   parseImageAnswerEnvelope,
   IMAGE_ANSWER_MAX_IMAGES,
@@ -514,12 +515,13 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     };
   }, [sessionId, practiceSessionKey, currentIndex, currentQuestion?.id, qType, fillBlankCount, orderingItemsSignature, resetAiGrading]);
 
-  // 答案配图仅在浏览模式或提交/揭示答案后按需加载，防止答题前预取或渲染剧透
-  const canRevealAnswerImages = browseMode || Boolean(submitResult) || (hideAnswerMode && answerRevealed);
+  // 答案配图仅在浏览模式或交卷且非流式判分中按需加载，防止客观题暗记揭示选项时或答题前提前预取剧透
+  const canRevealAnswerImages =
+    browseMode || Boolean(submitResult && !(submitResult.needsManualGrading && aiGrading.state.isGrading));
   useEffect(() => {
     let cancelled = false;
     const allImages = currentQuestion?.images ?? [];
-    const eligibleImages = allImages.filter((img) => canRevealAnswerImages || img.role !== 'answer');
+    const eligibleImages = allImages.filter((img) => canRevealAnswerImages || !isAnswerQuestionImage(img));
     if (eligibleImages.length === 0) return;
 
     const loadImages = async () => {

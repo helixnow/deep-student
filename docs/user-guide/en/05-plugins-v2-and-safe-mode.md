@@ -1,4 +1,4 @@
-# 05 · Plugins v2, Study Packs & Safe Mode Rescue
+# 05 · Plugins, Study Packs & Safe Mode Rescue
 
 > Extend DeepStudent without writing a line of code — install shareable `.dspack` Study Packs, ask **AI Plugin Workshop** to build and refine custom study tools for you, review every permission in plain English, and rely on **Safe Mode** for instant 1-minute self-rescue if a third-party plugin ever misbehaves.
 
@@ -6,9 +6,9 @@
 
 ---
 
-## 1. Plugin v2: Three Tiers — Starting with Zero-Code Study Packs
+## 1. Three Extension Tiers — Starting with Zero-Code Study Packs
 
-You do not need to be a programmer to customize DeepStudent. **Plugin v2** organizes extensions into three clear tiers so you only take on the complexity (and permissions) you actually need:
+You do not need to be a programmer to customize DeepStudent. Extensions are organized into three clear tiers so you only take on the complexity (and permissions) you actually need:
 
 | Tier | File Format | Coding Needed? | Best For |
 |---|---|---|---|
@@ -18,7 +18,7 @@ You do not need to be a programmer to customize DeepStudent. **Plugin v2** organ
 
 > **From Skills to Study Packs**: DeepStudent already ships with **59 built-in study skills** (including the built-in Study Coach & workflow guide skill). If you write pure-Markdown study skills (`SKILL.md`), grading rubrics, or card templates, you can bundle them directly into a zero-code **`.dspack` Study Pack** to share with classmates — no JavaScript or build tools required.
 >
-> **Built-in Integrations & Sync**: Under **Settings → Plugins → Integrations and sync**, Desktop builds also include the built-in **External Coding CLI (`dstu.agent-mesh`)** plugin alongside Encrypted Sync and Third-Party Integrations — powering inline local coding CLI collaboration (`@claude`, `@codex`, `/swarm`, `/handoff`) in Chat. See [02 · AI Chat, Study Spaces & Memory v2](./02-chat-and-memory-v2.md).
+> **Built-in Integrations & Sync**: Under **Settings → Plugins → Integrations and sync**, Desktop builds also include the built-in **External Coding CLI** integration alongside Encrypted Sync and Third-Party Integrations — powering inline local coding CLI collaboration (`@claude`, `@codex`, `/swarm`, `/handoff`) in Chat. See [02 · AI Chat, Study Spaces & Long-Term Memory](./02-chat-and-memory-v2.md).
 
 ---
 
@@ -90,9 +90,9 @@ Even with verification, a third-party plugin or broken layout can occasionally f
 **What you get**: A guided, zero-panic recovery flow that gets you back to studying in under a minute.
 
 <details>
-<summary>Optional developer note: Plugin v2 architecture summary</summary>
+<summary>Optional developer note: Extension architecture & developer reference</summary>
 
-Plugin v2 separates declarative zero-code Study Packs (`kind: "study-pack"`, `.dspack`) from UI-first Workshop bundles (Tier 2, calling brokered `studyData` / `pluginModel` / `pluginNotify` services) and full host-side extensions (Tier 3). Fine-grained network permissions use `net:<host>`, `net:write:<host>`, and `net:local:<port>`, and corrupted `user.profile.json` recovery runs via an atomic backup-and-reset command without altering user databases. See `docs/plugins/PLUGIN-V2.md` in the repository for manifest schemas and API details.
+DeepStudent separates declarative zero-code Study Packs (`.dspack`) from UI-first Workshop bundles (Tier 2, calling permission-gated study data, model, and notification capabilities) and full extensions (Tier 3). Fine-grained network permissions scope read-only domains, write domains, and localhost ports explicitly, and corrupted `user.profile.json` recovery backs up the damaged file before restoring clean defaults without altering user databases. For full manifest schemas and API details, see `docs/plugins/PLUGIN-V2.md` in the repository.
 
 </details>
 
@@ -103,4 +103,4 @@ Plugin v2 separates declarative zero-code Study Packs (`kind: "study-pack"`, `.d
 - Back up your workspace, sync across devices, or use DeepStudent on your phone and browser → [06 · Backups, Cloud Sync, Mobile & WebUI / PWA](./06-sync-backup-mobile-webui.md)
 - Jump back to the 1-minute rescue checklist anytime → [01 · Quickstart & Three-Minute Workflows](./01-quickstart.md#quick-scenario-3-1-minute-safe-mode-self-rescue)
 
-<!-- Baseline: DeepStudent v0.20.22 (2026-12-06) -->
+<!-- Baseline: DeepStudent v0.20.23 (2026-12-07) -->

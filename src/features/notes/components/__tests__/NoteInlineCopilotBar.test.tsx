@@ -153,4 +153,45 @@ describe('NoteInlineCopilotBar', () => {
     });
     expect(socraticPayload.suggestedOperation).toBe('append');
   });
+
+  it('guards Enter and Escape within 80ms after IME compositionend (macOS 120Hz) and supports hideCloseButton', async () => {
+    let now = 10_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const onSubmitIntent = vi.fn();
+    const onClose = vi.fn();
+
+    try {
+      render(
+        <NoteInlineCopilotBar
+          open
+          hideCloseButton
+          onClose={onClose}
+          onSubmitIntent={onSubmitIntent}
+        />,
+      );
+
+      expect(screen.queryByRole('button', { name: '关闭指令栏' })).toBeNull();
+
+      const input = screen.getByRole('textbox');
+      fireEvent.change(input, { target: { value: '补充拉格朗日乘子几何解释' } });
+
+      // Simulate Pinyin candidate commit followed 16ms later by trailing Enter/Escape on 120Hz display
+      fireEvent.compositionEnd(input);
+      now += 16;
+      fireEvent.keyDown(input, { key: 'Enter' });
+      fireEvent.keyDown(input, { key: 'Escape' });
+      expect(onSubmitIntent).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+
+      // After 80ms guard window expires, Enter submits and Escape closes cleanly
+      now += 100;
+      fireEvent.keyDown(input, { key: 'Enter' });
+      await waitFor(() => expect(onSubmitIntent).toHaveBeenCalledTimes(1));
+
+      fireEvent.keyDown(input, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

@@ -8,8 +8,8 @@ import {
   ArrowClockwise,
   CircleNotch,
 } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { cn } from '@/utils/cn';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { DsButton } from '@/components/ui/DsButton';
 import { MarkdownRenderer, StreamingMarkdownRenderer } from '@/features/chat/components/renderers';
 import { formatAnswerMathMarkdown } from '@/components/practice/practiceAnswerText';
@@ -19,7 +19,12 @@ import { QuestionAnswerImagesBlock } from './QuestionMediaPrimitives';
 import { ImageAnswerDisplay } from '@/components/question-types';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import type { useQbankAiGrading } from '@/hooks/useQbankAiGrading';
-import type { ImageAnswerPayload, Question, SubmitResult } from '@/api/questionBankApi';
+import {
+  isAnswerQuestionImage,
+  type ImageAnswerPayload,
+  type Question,
+  type SubmitResult,
+} from '@/api/questionBankApi';
 
 export interface QuestionSubmitResultCardProps {
   submitResult: SubmitResult;
@@ -59,6 +64,14 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
   extraClassName,
 }) => {
   const { t } = useTranslation('practice');
+  const hasAnswerImages = Boolean(currentQuestion.images?.some(isAnswerQuestionImage));
+  const answerImagesNode =
+    hasAnswerImages && currentQuestion.images && questionImageUrls ? (
+      <QuestionAnswerImagesBlock
+        images={currentQuestion.images}
+        imageUrls={questionImageUrls}
+      />
+    ) : null;
 
   return (
     <div
@@ -99,16 +112,15 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                 </DsButton>
               </div>
               {aiGrading.state.feedback ? (
-                <CustomScrollArea
+                <ScrollArea
                   className="max-h-48"
                   viewportClassName="pl-6 text-sm leading-relaxed text-muted-foreground"
-                  fullHeight={false}
                 >
                   <StreamingMarkdownRenderer
                     content={aiGrading.state.feedback}
                     isStreaming={true}
                   />
-                </CustomScrollArea>
+                </ScrollArea>
               ) : null}
             </div>
           ) : aiGrading.state.error ? (
@@ -139,33 +151,35 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
               <p role="alert" className="break-words text-xs text-destructive">{aiGrading.state.error}</p>
               <GradingDiagnosticsView diagnostics={aiGrading.state.diagnostics} />
               {aiGrading.state.feedback && (
-                <CustomScrollArea
+                <ScrollArea
                   className="max-h-48"
                   viewportClassName="pl-7.5 text-sm leading-relaxed text-muted-foreground"
-                  fullHeight={false}
                 >
                   <StreamingMarkdownRenderer
                     content={aiGrading.state.feedback}
                     isStreaming={false}
                   />
-                </CustomScrollArea>
+                </ScrollArea>
               )}
-              {submitResult.correctAnswer && (
+              {(submitResult.correctAnswer || answerImagesNode) && (
                 <div className="min-w-0 space-y-1 pl-7.5 text-sm text-muted-foreground">
                   <div className="text-xs font-medium text-muted-foreground">{t('editor.referenceAnswerLabel')}</div>
-                  <div className="min-w-0 font-medium text-foreground">
-                    <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
-                  </div>
+                  {submitResult.correctAnswer && (
+                    <div className="min-w-0 font-medium text-foreground">
+                      <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
+                    </div>
+                  )}
+                  {answerImagesNode}
                 </div>
               )}
               {canManualGrade && (
-                <div className="flex gap-2 pt-1">
+                <div className="flex flex-wrap gap-2 pt-1">
                   <DsButton
                     variant="ghost"
                     size="sm"
                     onClick={() => onManualGrade(true)}
                     disabled={isManualGrading}
-                    className="flex-1 !h-8 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] bg-success/10 text-success hover:bg-success/[0.15]"
+                    className="flex-1 h-auto min-h-8 py-1.5 whitespace-normal bg-success/10 text-success hover:bg-success/[0.15]"
                   >
                     <Check size={14} />
                     {t('editor.iGotItRight')}
@@ -175,7 +189,7 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                     size="sm"
                     onClick={() => onManualGrade(false)}
                     disabled={isManualGrading}
-                    className="flex-1 !h-8 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] text-destructive bg-destructive/10 hover:bg-destructive/[0.15]"
+                    className="flex-1 h-auto min-h-8 py-1.5 whitespace-normal text-destructive bg-destructive/10 hover:bg-destructive/[0.15]"
                   >
                     <X size={14} />
                     {t('editor.iGotItWrong')}
@@ -195,22 +209,25 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                   <span className="text-xs text-muted-foreground ml-2">{t('editor.judgeSelf')}</span>
                 </div>
               </div>
-              {submitResult.correctAnswer && (
+              {(submitResult.correctAnswer || answerImagesNode) && (
                 <div className="min-w-0 space-y-1 pl-7.5 text-sm text-muted-foreground">
                   <div className="text-xs font-medium text-muted-foreground">{t('editor.referenceAnswerLabel')}</div>
-                  <div className="min-w-0 font-medium text-foreground">
-                    <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
-                  </div>
+                  {submitResult.correctAnswer && (
+                    <div className="min-w-0 font-medium text-foreground">
+                      <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
+                    </div>
+                  )}
+                  {answerImagesNode}
                 </div>
               )}
               {canManualGrade && (
-                <div className="flex gap-2 pt-1">
+                <div className="flex flex-wrap gap-2 pt-1">
                   <DsButton
                     variant="ghost"
                     size="sm"
                     onClick={() => onManualGrade(true)}
                     disabled={isManualGrading}
-                    className="flex-1 !h-8 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] bg-success/10 text-success hover:bg-success/[0.15]"
+                    className="flex-1 h-auto min-h-8 py-1.5 whitespace-normal bg-success/10 text-success hover:bg-success/[0.15]"
                   >
                     <Check size={14} />
                     {t('editor.iGotItRight')}
@@ -220,7 +237,7 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                     size="sm"
                     onClick={() => onManualGrade(false)}
                     disabled={isManualGrading}
-                    className="flex-1 !h-8 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] text-destructive bg-destructive/10 hover:bg-destructive/[0.15]"
+                    className="flex-1 h-auto min-h-8 py-1.5 whitespace-normal text-destructive bg-destructive/10 hover:bg-destructive/[0.15]"
                   >
                     <X size={14} />
                     {t('editor.iGotItWrong')}
@@ -302,12 +319,21 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                 </span>
               )}
               {/* 结构化题型的标准答案由作答组件内联揭示，这里不再重复展示原始 JSON */}
-              {submitResult.correctAnswer && !submitResult.isCorrect && !structuredRevealsAnswer && (
+              {(submitResult.correctAnswer || answerImagesNode) && !submitResult.isCorrect && !structuredRevealsAnswer && (
                 <div className="min-w-0 w-full pt-1 text-sm text-muted-foreground">
                   <span className="text-xs font-medium text-muted-foreground">{t('editor.correctAnswerLabel')}</span>
-                  <div className="mt-1 min-w-0 font-medium text-foreground">
-                    <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
-                  </div>
+                  {submitResult.correctAnswer && (
+                    <div className="mt-1 min-w-0 font-medium text-foreground">
+                      <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
+                    </div>
+                  )}
+                  {answerImagesNode}
+                </div>
+              )}
+              {answerImagesNode && (submitResult.isCorrect || structuredRevealsAnswer) && !aiGrading.state.isGrading && (
+                <div className="min-w-0 w-full pt-1 text-sm text-muted-foreground">
+                  <span className="text-xs font-medium text-muted-foreground">{t('editor.referenceAnswerLabel')}</span>
+                  {answerImagesNode}
                 </div>
               )}
             </div>
@@ -345,12 +371,6 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
             isCorrect={submitResult?.isCorrect}
           />
         </>
-      )}
-      {currentQuestion.images && currentQuestion.images.length > 0 && questionImageUrls && (
-        <QuestionAnswerImagesBlock
-          images={currentQuestion.images}
-          imageUrls={questionImageUrls}
-        />
       )}
       {aiGrading.state.diagnostics?.status === 'completed' && (
         <GradingDiagnosticsView diagnostics={aiGrading.state.diagnostics} />

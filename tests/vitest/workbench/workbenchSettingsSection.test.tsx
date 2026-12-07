@@ -66,6 +66,7 @@ describe('WorkbenchSettingsSection', () => {
   afterEach(() => {
     cleanup();
     workbenchBus.setEnabled(false);
+    delete (globalThis as { __DS_PLATFORM__?: unknown }).__DS_PLATFORM__;
   });
 
   it('persists the workbenchMode master switch off, disables the bus and dispatches workbench:mode-changed', async () => {
@@ -401,6 +402,7 @@ describe('WorkbenchSettingsSection', () => {
   });
 
   it('persists browser settings and settings-changed when workbenchMode is on', async () => {
+    globalThis.__DS_PLATFORM__ = { kind: 'desktop', os: 'win32' };
     settingsStore.set('desktop.workbenchMode', 'true');
     const changedEvents: Array<{ key: string; value: unknown }> = [];
     const onChanged = (event: Event) => {
@@ -463,6 +465,7 @@ describe('WorkbenchSettingsSection', () => {
   });
 
   it('restores browser settings and uses a modal confirmation before switching network mode to full', async () => {
+    globalThis.__DS_PLATFORM__ = { kind: 'desktop', os: 'win32' };
     settingsStore.set('desktop.workbenchMode', 'true');
     settingsStore.set('desktop.workbenchBrowserEnabled', 'true');
     settingsStore.set('desktop.workbenchBrowserNetworkMode', 'local_whitelist');
@@ -498,5 +501,17 @@ describe('WorkbenchSettingsSection', () => {
     await waitFor(() => {
       expect(settingsStore.get('desktop.workbenchBrowserNetworkMode')).toBe('full');
     });
+  });
+
+  it('hides the Windows-only browser CDP toggle on non-Windows desktop platforms', async () => {
+    globalThis.__DS_PLATFORM__ = { kind: 'desktop', os: 'linux' };
+    settingsStore.set('desktop.workbenchMode', 'true');
+    settingsStore.set('desktop.workbenchBrowserEnabled', 'true');
+
+    render(<WorkbenchSettingsSection />);
+
+    await screen.findByRole('switch', { name: '内置浏览器' });
+    fireEvent.click(screen.getByRole('button', { name: '高级（浏览器）' }));
+    expect(screen.queryByRole('switch', { name: '浏览器自动化增强（高级）' })).not.toBeInTheDocument();
   });
 });

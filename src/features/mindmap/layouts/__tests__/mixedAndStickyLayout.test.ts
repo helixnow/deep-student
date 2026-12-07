@@ -18,7 +18,6 @@ import { LayoutRegistry, PresetRegistry } from '../../registry';
 import {
   balancedLayout,
   buildFishboneEdgePath,
-  FishboneEdge,
   FishboneLayoutEngine,
   fishboneLayout,
   logicBalancedLayout,
@@ -27,6 +26,7 @@ import {
   treeLayout,
   type FishboneEdgeData,
 } from '../index';
+import { FishboneEdge } from '../../components/mindmap/edges/FishboneEdge';
 import {
   allPresets,
   builtinPresets,
@@ -40,7 +40,10 @@ import {
   resolveSpacingTierMultipliers,
 } from '../../utils/layout/helpers';
 import { hasMixedSubtreeStructures } from '../mixedSubtreeComposer';
+import { timelineLayout } from '../index';
 import { executeMindMapLayoutWorkerTask } from '../../workers/mindmapLayout.worker';
+import { buildCanvasLayoutConfig } from '../../components/mindmap/hooks/useCanvasHoverPath';
+import { computeStaticNodeHandles } from '../../components/mindmap/hooks/useCanvasNodeDrag';
 
 let seq = 0;
 function makeNode(
@@ -89,7 +92,7 @@ function findNode(nodes: readonly Node[], id: string): Node {
   return found!;
 }
 
-describe('Wave 2 SOTA Layout Convergence Suite', () => {
+describe('Mixed Subtree & Sticky Side Layout Convergence Suite', () => {
   beforeEach(() => {
     LayoutRegistry.clear();
     PresetRegistry.clear();
@@ -97,18 +100,17 @@ describe('Wave 2 SOTA Layout Convergence Suite', () => {
     registerBuiltinPresets();
   });
 
-  it('registers FishboneLayoutEngine as the 8th builtin engine and wires fishbonePresets into builtinPresets', () => {
+  it('registers FishboneLayoutEngine as the 8th builtin engine cleanly decoupled from React UI components', () => {
     expect(LayoutRegistry.size).toBe(8);
     const engine = LayoutRegistry.get('fishbone');
     expect(engine).toBe(fishboneLayout);
     expect(engine).toBeInstanceOf(FishboneLayoutEngine);
-    expect(engine?.customEdgeTypes?.fishbone).toBe(FishboneEdge);
-
-    // 宿主引擎同样暴露 FishboneEdge，支持同画布异构混排直接渲染鱼骨斜肋连线
-    expect(treeLayout.customEdgeTypes?.fishbone).toBe(FishboneEdge);
-    expect(balancedLayout.customEdgeTypes?.fishbone).toBe(FishboneEdge);
-    expect(logicTreeLayout.customEdgeTypes?.fishbone).toBe(FishboneEdge);
-    expect(logicBalancedLayout.customEdgeTypes?.fishbone).toBe(FishboneEdge);
+    expect(engine?.customEdgeTypes).toBeUndefined();
+    expect(treeLayout.customEdgeTypes).toBeUndefined();
+    expect(balancedLayout.customEdgeTypes).toBeUndefined();
+    expect(logicTreeLayout.customEdgeTypes).toBeUndefined();
+    expect(logicBalancedLayout.customEdgeTypes).toBeUndefined();
+    expect(FishboneEdge).toBeDefined();
 
     expect(builtinPresets).toBe(allPresets);
     expect(fishbonePresets.length).toBeGreaterThanOrEqual(2);
@@ -393,6 +395,114 @@ describe('Wave 2 SOTA Layout Convergence Suite', () => {
         );
         expect(workerResp.result.bounds).toEqual(mainRes.bounds);
       }
+    }
+  });
+
+  it('[P0-2 & P1-1] fixes mixed Fishbone center handles, subRoot branch width, left-wing Timeline mirroring, and single-pass spacingTier scaling', () => {
+    const fbSubRoot = makeNode(
+      '质量异常分析',
+      [
+        makeNode('人员', [makeNode('培训不足'), makeNode('疲劳作业')]),
+        makeNode('设备', [makeNode('治具磨损')]),
+      ],
+      { structureClass: 'fishbone', preferredSide: 'right' },
+    );
+    const leftTimelineSubRoot = makeNode(
+      '演进里程碑',
+      [
+        makeNode('阶段一', [makeNode('立项评审'), makeNode('架构冻结')]),
+        makeNode('阶段二', [makeNode('灰度发布')]),
+      ],
+      { structureClass: 'timeline', preferredSide: 'left' },
+    );
+    const root = makeNode('混合排布中心', [fbSubRoot, leftTimelineSubRoot]);
+
+    expect(timelineLayout.directions).toEqual(['right', 'left']);
+
+    const mixedRes = balancedLayout.calculate(root, { ...DEFAULT_LAYOUT_CONFIG }, 'both');
+    assertNoOverlaps(mixedRes.nodes);
+
+    const placedFbRoot = findNode(mixedRes.nodes, fbSubRoot.id);
+    expect(placedFbRoot.width).toBe(calculateNodeWidth(fbSubRoot, DEFAULT_LAYOUT_CONFIG, false));
+    expect((placedFbRoot.data as { forceBoxChrome?: boolean }).forceBoxChrome).toBe(true);
+
+    for (const ribChild of fbSubRoot.children) {
+      const placedRib = findNode(mixedRes.nodes, ribChild.id);
+      const ribW = placedRib.width ?? 100;
+      const ribH = placedRib.height ?? 36;
+      expect((placedRib.data as { level: number }).level).toBeGreaterThanOrEqual(2);
+      expect((placedRib.data as { forceBoxChrome?: boolean }).forceBoxChrome).toBe(true);
+      const handles = computeStaticNodeHandles(
+        placedRib.type,
+        placedRib.data as Record<string, unknown>,
+        ribW,
+        ribH,
+      );
+      const targetHandle = handles.find((h) => h.type === 'target')!;
+      const sourceHandle = handles.find((h) => h.type === 'source')!;
+      // Target handle ('left'/'right') sits at box vertical center (height / 2 - 3), NOT underline (height - 2)
+      expect(targetHandle.y).toBeCloseTo(ribH / 2 - 3, 4);
+      // Source handle ('top'/'bottom') sits horizontally centered on box edge
+      expect(sourceHandle.x).toBeCloseTo(ribW / 2 - 3, 4);
+      for (const subLeaf of ribChild.children) {
+        const placedSub = findNode(mixedRes.nodes, subLeaf.id);
+        const subH = placedSub.height ?? 36;
+        const subHandles = computeStaticNodeHandles(
+          placedSub.type,
+          placedSub.data as Record<string, unknown>,
+          placedSub.width ?? 100,
+          subH,
+        );
+        for (const sh of subHandles) {
+          expect(sh.y).toBeCloseTo(subH / 2 - 3, 4);
+        }
+      }
+    }
+
+    const placedTlRoot = findNode(mixedRes.nodes, leftTimelineSubRoot.id);
+    expect((placedTlRoot.data as { sourcePosition?: string }).sourcePosition).toBe('left');
+    expect((placedTlRoot.data as { targetPosition?: string }).targetPosition).toBe('right');
+    for (const phase of leftTimelineSubRoot.children) {
+      const placedPhase = findNode(mixedRes.nodes, phase.id);
+      expect(placedPhase.position.x + (placedPhase.width ?? 0)).toBeLessThanOrEqual(placedTlRoot.position.x);
+      for (const subItem of phase.children) {
+        const placedSub = findNode(mixedRes.nodes, subItem.id);
+        expect(placedSub.position.x + (placedSub.width ?? 0)).toBeLessThanOrEqual(
+          placedPhase.position.x + (placedPhase.width ?? 0),
+        );
+      }
+    }
+
+    const simpleRoot = makeNode('Root', [makeNode('Child')]);
+    const spaciousCanvasCfg = buildCanvasLayoutConfig({
+      layoutDirection: 'right',
+      measuredNodeHeights: {},
+      unnamedNodeLabel: 'Untitled',
+      spacingTier: 'spacious',
+      horizontalGap: 80,
+      verticalGap: 24,
+    });
+    expect(spaciousCanvasCfg.horizontalGap).toBeCloseTo(105.6, 3);
+    expect(spaciousCanvasCfg.verticalGap).toBeCloseTo(32.4, 3);
+
+    const syncSpacious = treeLayout.calculate(simpleRoot, spaciousCanvasCfg, 'right');
+    const rNode = findNode(syncSpacious.nodes, simpleRoot.id);
+    const cNode = findNode(syncSpacious.nodes, simpleRoot.children[0].id);
+    const actualGapX = cNode.position.x - (rNode.position.x + (rNode.width ?? 0));
+    expect(actualGapX).toBeCloseTo(105.6, 3);
+
+    const workerSpacious = executeMindMapLayoutWorkerTask({
+      requestId: 99,
+      root: simpleRoot,
+      layoutId: 'tree',
+      direction: 'right',
+      config: JSON.parse(JSON.stringify(spaciousCanvasCfg)) as LayoutConfig,
+    });
+    expect('result' in workerSpacious).toBe(true);
+    if ('result' in workerSpacious) {
+      const wRoot = findNode(workerSpacious.result.nodes, simpleRoot.id);
+      const wChild = findNode(workerSpacious.result.nodes, simpleRoot.children[0].id);
+      expect(wChild.position.x - (wRoot.position.x + (wRoot.width ?? 0))).toBeCloseTo(105.6, 3);
     }
   });
 });

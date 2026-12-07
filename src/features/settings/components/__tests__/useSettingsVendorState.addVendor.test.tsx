@@ -264,7 +264,7 @@ describe('useSettingsVendorState model validation and deduplication (G22)', () =
     const existingProfile = {
       id: 'existing-profile-1',
       vendorId: vendor.id,
-      label: 'Existing GPT',
+      label: 'gpt-4o',
       model: 'gpt-4o',
       modelAdapter: 'general',
       isMultimodal: false,
@@ -366,5 +366,244 @@ describe('useSettingsVendorState model validation and deduplication (G22)', () =
         apiProtocol: 'google_generate_content',
       }),
     );
+  });
+
+  it('does not overwrite an existing custom-labeled profile when adding the same model with default empty custom name', async () => {
+    const vendor: VendorConfig = {
+      id: 'vendor-openai',
+      name: 'OpenAI',
+      providerType: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test',
+    };
+    const customLabeledProfile = convertApiConfigToProfile(
+      {
+        id: 'profile-custom-label',
+        name: 'GPT-4o 学术精读',
+        vendorId: vendor.id,
+        vendorName: vendor.name,
+        providerType: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: vendor.baseUrl,
+        model: 'gpt-4o',
+        isMultimodal: true,
+        isReasoning: false,
+        enabled: true,
+        modelAdapter: 'openai',
+        maxOutputTokens: 8192,
+        temperature: 0.2,
+        supportsTools: true,
+        isFavorite: true,
+      },
+      vendor.id,
+    );
+    const upsertModelProfile = vi.fn().mockResolvedValue({});
+    const deps = createDeps({
+      vendors: [vendor],
+      modelProfiles: [customLabeledProfile],
+      upsertModelProfile,
+    });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+
+    act(() => result.current.handleOpenModelEditor(vendor));
+    const draftWithoutCustomName: ApiConfig = {
+      ...result.current.modelEditor!.api,
+      id: 'profile-new-default',
+      model: 'gpt-4o',
+      name: '',
+      temperature: 0.7,
+    };
+
+    await act(async () => {
+      await result.current.handleSaveModelProfile(draftWithoutCustomName);
+    });
+
+    expect(upsertModelProfile).toHaveBeenCalledTimes(1);
+    const savedNew = upsertModelProfile.mock.calls[0][0];
+    expect(savedNew.id).toBe('profile-new-default');
+    expect(savedNew.id).not.toBe('profile-custom-label');
+    expect(savedNew.label).toBe('gpt-4o');
+    expect(savedNew.temperature).toBe(0.7);
+
+    // Exact normalized name match ('GPT-4o' vs existing default 'gpt-4o') still deduplicates cleanly
+    const defaultProfile = { ...savedNew, id: 'profile-existing-default', label: 'gpt-4o', isFavorite: true };
+    const upsertDupe = vi.fn().mockResolvedValue({});
+    const dupeDeps = createDeps({
+      vendors: [vendor],
+      modelProfiles: [customLabeledProfile, defaultProfile],
+      upsertModelProfile: upsertDupe,
+    });
+    const { result: dupeResult } = renderHook(() => useSettingsVendorState(dupeDeps));
+    act(() => dupeResult.current.handleOpenModelEditor(vendor));
+    await act(async () => {
+      await dupeResult.current.handleSaveModelProfile({
+        ...dupeResult.current.modelEditor!.api,
+        id: 'profile-another-default',
+        model: 'GPT-4o',
+        name: '  ',
+      });
+    });
+    expect(upsertDupe).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'profile-existing-default',
+        label: 'GPT-4o',
+        isFavorite: true,
+      }),
+    );
+  });
+
+  it('clears inline model draft state when switching selectedVendorId', () => {
+    const secondVendor: VendorConfig = {
+      id: 'vendor-second',
+      name: 'Second',
+      providerType: 'deepseek',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-2',
+    };
+    const deps = createDeps({ vendors: [vendor, secondVendor], modelProfiles: [] });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+
+    act(() => result.current.handleAddModelInline(vendor));
+    expect(result.current.inlineEditState).not.toBeNull();
+    expect(result.current.isAddingNewModel).toBe(true);
+
+    act(() => result.current.setSelectedVendorId(secondVendor.id));
+    expect(result.current.inlineEditState).toBeNull();
+    expect(result.current.isAddingNewModel).toBe(false);
+  });
+
+  it('updates apiProtocol and supportsOpenAIResponses bidirectionally in handleSaveVendorBaseUrl', async () => {
+    const responsesVendor: VendorConfig = {
+      id: 'vendor-openai-switch',
+      name: 'Switchable',
+      providerType: 'custom',
+      baseUrl: 'https://api.openai.com/v1',
+      apiProtocol: 'openai_responses',
+      supportsOpenAIResponses: true,
+      apiKey: 'sk-test',
+    };
+    const upsertVendor = vi.fn(async (v: VendorConfig) => v);
+    const deps = createDeps({ vendors: [responsesVendor], upsertVendor });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+
+    await act(async () => {
+      await result.current.handleSaveVendorBaseUrl(responsesVendor.id, 'https://api.siliconflow.cn/v1');
+    });
+    expect(upsertVendor).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baseUrl: 'https://api.siliconflow.cn/v1',
+        apiProtocol: 'openai_chat_completions',
+        supportsOpenAIResponses: false,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.handleSaveVendorBaseUrl(responsesVendor.id, 'https://api.anthropic.com');
+    });
+    expect(upsertVendor).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baseUrl: 'https://api.anthropic.com',
+        apiProtocol: 'anthropic_messages',
+        supportsOpenAIResponses: false,
+      }),
+    );
+
+    const nonResponsesVendor: VendorConfig = {
+      ...responsesVendor,
+      baseUrl: 'https://api.siliconflow.cn/v1',
+      apiProtocol: 'openai_chat_completions',
+      supportsOpenAIResponses: false,
+    };
+    const depsToOpenAi = createDeps({ vendors: [nonResponsesVendor], upsertVendor });
+    const { result: resultToOpenAi } = renderHook(() => useSettingsVendorState(depsToOpenAi));
+    await act(async () => {
+      await resultToOpenAi.current.handleSaveVendorBaseUrl(nonResponsesVendor.id, 'https://api.openai.com/v1');
+    });
+    expect(upsertVendor).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baseUrl: 'https://api.openai.com/v1',
+        apiProtocol: 'openai_responses',
+        supportsOpenAIResponses: true,
+      }),
+    );
+  });
+
+  it('clears referencing modelAssignments when disabling a model profile and guards concurrent saves', async () => {
+    const activeProfile = convertApiConfigToProfile(
+      {
+        id: 'profile-assigned',
+        name: 'Assigned Model',
+        vendorId: vendor.id,
+        vendorName: vendor.name,
+        providerType: vendor.providerType,
+        apiKey: vendor.apiKey ?? '',
+        baseUrl: vendor.baseUrl,
+        model: 'gpt-4o-mini',
+        modelAdapter: 'general',
+        isMultimodal: false,
+        isReasoning: false,
+        isEmbedding: false,
+        isReranker: false,
+        enabled: true,
+      },
+      vendor.id,
+    );
+    let resolveSave: ((v: unknown) => void) | null = null;
+    const upsertModelProfile = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const persistAssignments = vi.fn().mockResolvedValue(undefined);
+    const deps = createDeps({
+      vendors: [vendor],
+      modelProfiles: [activeProfile],
+      modelAssignments: {
+        ...createDeps().modelAssignments,
+        chat: activeProfile.id,
+        fast: activeProfile.id,
+      },
+      upsertModelProfile: vi.fn().mockResolvedValue({ ...activeProfile, enabled: false, status: 'disabled' }),
+      persistAssignments,
+    });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+
+    await act(async () => {
+      await result.current.handleToggleModelProfile(activeProfile, false);
+    });
+    expect(persistAssignments).toHaveBeenCalledWith(
+      expect.objectContaining({
+        chat: null,
+        fast: null,
+      }),
+    );
+
+    const slowDeps = createDeps({
+      vendors: [vendor],
+      modelProfiles: [],
+      upsertModelProfile: upsertModelProfile as never,
+    });
+    const { result: slowResult } = renderHook(() => useSettingsVendorState(slowDeps));
+    act(() => slowResult.current.handleOpenModelEditor(vendor));
+    const validDraft: ApiConfig = {
+      ...slowResult.current.modelEditor!.api,
+      id: 'profile-concurrent',
+      model: 'gpt-4.1',
+      name: 'GPT-4.1',
+    };
+
+    let p1!: Promise<void>;
+    let p2!: Promise<void>;
+    act(() => {
+      p1 = slowResult.current.handleSaveModelProfile(validDraft);
+      p2 = slowResult.current.handleSaveModelProfile(validDraft);
+    });
+    expect(upsertModelProfile).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveSave?.({ ...activeProfile, id: 'profile-concurrent', model: 'gpt-4.1' });
+      await Promise.all([p1, p2]);
+    });
+    expect(upsertModelProfile).toHaveBeenCalledTimes(1);
   });
 });

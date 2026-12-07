@@ -1,22 +1,38 @@
-import type { MilkdownPlugin } from '@milkdown/kit/ctx';
+import type { Ctx, MilkdownPlugin } from '@milkdown/kit/ctx';
 import { createTimer } from '@milkdown/kit/ctx';
-import { ParserReady, parserCtx, editorStateTimerCtx } from '@milkdown/kit/core';
+import { ParserReady, parserCtx, editorStateTimerCtx, schemaCtx } from '@milkdown/kit/core';
 import { imageBlockSchema } from '@milkdown/kit/component/image-block';
-import { escapeCurrencyDollarsForMath } from './crepeMarkdownSanitizer';
+import { preprocessMarkdownForCrepe, type CrepeMarkdownPreprocessOptions } from './crepeMarkdownSanitizer';
 import { normalizeOfficialDiffDoc } from './officialDiffAdapter';
 
 const PURE_RATIO_ALT_RE = /^\d+\.\d{2}$/;
 const ALT_WITH_RATIO_SUFFIX_RE = /^([\s\S]+)\|(\d+\.\d{2})$/;
+const MIN_IMAGE_BLOCK_RATIO = 0.05;
+const MAX_IMAGE_BLOCK_RATIO = 1;
 
 export interface ParsedImageBlockAlt {
   alt: string;
   ratio: number;
 }
 
+function isValidImageBlockRatio(numeric: number): boolean {
+  return Number.isFinite(numeric) && numeric >= MIN_IMAGE_BLOCK_RATIO && numeric <= MAX_IMAGE_BLOCK_RATIO;
+}
+
+function isAmbiguousSemanticImageAlt(alt: string): boolean {
+  if (!alt) return false;
+  if (PURE_RATIO_ALT_RE.test(alt) && isValidImageBlockRatio(Number(alt))) {
+    return true;
+  }
+  const suffixed = ALT_WITH_RATIO_SUFFIX_RE.exec(alt);
+  return Boolean(suffixed && isValidImageBlockRatio(Number(suffixed[2])));
+}
+
 /**
  * Parse Markdown image `alt` for `image-block` without discarding semantic alt text:
- * - Pure legacy Crepe ratio (`"1.00"`, `"0.75"`): `{ alt: '', ratio: Number(raw) }`
- * - Semantic alt + resized suffix (`"架构图|0.75"`): `{ alt: '架构图', ratio: 0.75 }`
+ * - Pure legacy Crepe ratio within `[0.05, 1]` (`"1.00"`, `"0.75"`): `{ alt: '', ratio: Number(raw) }`
+ * - Semantic alt + resized suffix within `[0.05, 1]` (`"架构图|0.75"`): `{ alt: '架构图', ratio: 0.75 }`
+ * - Out-of-range numeric text (`"2026.05"`, `"0.00"`): preserved as semantic alt `{ alt: text, ratio: 1 }`
  * - Semantic alt (`"架构图"`): `{ alt: '架构图', ratio: 1 }`
  */
 export function parseImageBlockAlt(rawAlt: unknown): ParsedImageBlockAlt {
@@ -25,7 +41,7 @@ export function parseImageBlockAlt(rawAlt: unknown): ParsedImageBlockAlt {
 
   if (PURE_RATIO_ALT_RE.test(text)) {
     const numeric = Number(text);
-    if (Number.isFinite(numeric) && numeric > 0) {
+    if (isValidImageBlockRatio(numeric)) {
       return { alt: '', ratio: numeric };
     }
   }
@@ -33,7 +49,7 @@ export function parseImageBlockAlt(rawAlt: unknown): ParsedImageBlockAlt {
   const suffixed = ALT_WITH_RATIO_SUFFIX_RE.exec(text);
   if (suffixed) {
     const numeric = Number(suffixed[2]);
-    if (Number.isFinite(numeric) && numeric > 0) {
+    if (isValidImageBlockRatio(numeric)) {
       return { alt: suffixed[1], ratio: numeric };
     }
   }
@@ -43,19 +59,38 @@ export function parseImageBlockAlt(rawAlt: unknown): ParsedImageBlockAlt {
 
 /**
  * Serialize `image-block` `alt` + `ratio` losslessly:
- * - Non-empty semantic `alt` with default `ratio === 1`: `"架构图"`
+ * - Non-empty semantic `alt` with default `ratio === 1`: `"架构图"` (or `"0.75|1.00"` / `"P(A|0.50)|1.00"` when `alt` itself looks like a ratio)
  * - Non-empty semantic `alt` with custom `ratio !== 1`: `"架构图|0.75"`
  * - Empty `alt`: `"1.00"` / `"0.75"` (preserves Crepe's legacy numeric slot)
  */
 export function formatImageBlockAlt(alt: unknown, ratio: unknown): string {
   const cleanAlt = typeof alt === 'string' ? alt : '';
-  const numericRatio = typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
-  const ratioText = Number.parseFloat(String(numericRatio)).toFixed(2);
+  const rawRatio = typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+  const clampedRatio = Math.min(MAX_IMAGE_BLOCK_RATIO, Math.max(MIN_IMAGE_BLOCK_RATIO, rawRatio));
+  const ratioText = Number.parseFloat(String(clampedRatio)).toFixed(2);
   if (!cleanAlt) return ratioText;
-  return ratioText === '1.00' ? cleanAlt : `${cleanAlt}|${ratioText}`;
+  if (ratioText !== '1.00' || isAmbiguousSemanticImageAlt(cleanAlt)) {
+    return `${cleanAlt}|${ratioText}`;
+  }
+  return cleanAlt;
 }
 
-function patchImageBlockSchemaForLosslessAlt(ctx: Parameters<MilkdownPlugin>[0]): void {
+export function resolveCrepePreprocessOptionsFromCtx(ctx: Ctx): CrepeMarkdownPreprocessOptions {
+  let enableMathTransforms = true;
+  if (typeof ctx.isInjected === 'function' && ctx.isInjected(schemaCtx)) {
+    try {
+      const schema = ctx.get(schemaCtx);
+      enableMathTransforms = Boolean(schema?.nodes?.math_inline);
+    } catch {
+      enableMathTransforms = true;
+    }
+  }
+  const flaggedCtx = ctx as Ctx & { __dsProtectTableMathPipes?: boolean };
+  const protectTableMathPipes = flaggedCtx.__dsProtectTableMathPipes ?? true;
+  return { enableMathTransforms, protectTableMathPipes };
+}
+
+export function patchImageBlockSchemaForLosslessAlt(ctx: Parameters<MilkdownPlugin>[0]): void {
   if (typeof ctx.isInjected === 'function' && !ctx.isInjected(imageBlockSchema.key)) return;
   try {
     ctx.update(imageBlockSchema.key, (prev) => (innerCtx) => {
@@ -120,10 +155,13 @@ export const canonicalDocumentPlugin: MilkdownPlugin = ctx => {
   return async () => {
     await ctx.wait(ParserReady);
     const raw = ctx.get(parserCtx);
-    ctx.set(parserCtx, markdown => {
-      const doc = raw(escapeCurrencyDollarsForMath(markdown));
+    const wrappedParser = ((markdown: string) => {
+      const preprocessOptions = resolveCrepePreprocessOptionsFromCtx(ctx);
+      const doc = raw(preprocessMarkdownForCrepe(markdown, preprocessOptions));
       return doc ? normalizeOfficialDiffDoc(doc) : doc;
-    });
+    }) as typeof raw & { __dsCanonicalPreprocessed?: boolean };
+    wrappedParser.__dsCanonicalPreprocessed = true;
+    ctx.set(parserCtx, wrappedParser);
     ctx.done(ready);
     return () => { ctx.clearTimer(ready); };
   };

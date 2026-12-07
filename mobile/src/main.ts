@@ -32,7 +32,7 @@ import { decodeMobileAudio } from './shell/media-audio.ts';
 import { fetchWithTimeout } from './shell/http-fetch.ts';
 import { androidHttpRequest } from './shell/android-http.ts';
 import { createMobileDialogHandler } from './shell/dialog.ts';
-import { inferMimeType, opfsEnsureDir, opfsReadFile as readSandboxFile, opfsWriteFile as writeSandboxFile, saveOpfsFileToSystem } from './shell/opfs.ts';
+import { inferMimeType, opfsEnsureDir, opfsReadFile as readSandboxFile, opfsRemove, opfsWriteFile as writeSandboxFile, saveOpfsFileToSystem } from './shell/opfs.ts';
 import mobilePackage from '../package.json';
 
 /**
@@ -315,7 +315,25 @@ async function onShellRequest(request: ShellRequest): Promise<unknown> {
   }
 }
 
+/** 启动时异步清扫上一次会话可能残留的 OPFS 临时导入目录，避免大体积 .apkg 永久占用配额。 */
+async function sweepResidualStartupTempDirs(): Promise<void> {
+  const residualDirs = [
+    `${MOBILE_APP_DATA_DIR}/tmp/dialog-picks`,
+    `${MOBILE_APP_DATA_DIR}/tmp_apkg_import`,
+  ];
+  await Promise.all(
+    residualDirs.map(async (dirPath) => {
+      try {
+        await opfsRemove(dirPath, { recursive: true });
+      } catch {
+        // 目录不存在或当前环境无 OPFS 时静默跳过
+      }
+    }),
+  );
+}
+
 async function bootMobileShell(): Promise<MobileApp> {
+  void sweepResidualStartupTempDirs();
   if (isNativeAndroid()) {
     const nativeHttp = createMobileHttp({
       shell: { request: async <R>(op: string, args?: unknown) => androidHttpRequest({ kind: 'shell-request', id: '', op, args }) as Promise<R> },

@@ -9,18 +9,12 @@
  * - 复用 WeakMap 节点尺寸与子树高度缓存，单趟 O(N) 解算精确包围盒，天然保证任意深度与长文本零重叠。
  */
 
-import React from 'react';
-import { BaseEdge, type Edge, type EdgeProps, type Node } from '@xyflow/react';
+import type { Edge, Node } from '@xyflow/react';
 import type { LayoutConfig, LayoutResult, MindMapNode, NodeStyle } from '../../types';
 import type { LayoutBoundsWithMeta, LayoutCategory, LayoutDirection } from '../../registry/types';
 import { BaseLayoutEngine, MAX_TREE_DEPTH } from '../base/LayoutEngine';
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
 import { depthGapScale, getLevelGap, getSiblingGap } from '../../constants/layout';
-import {
-  emphasizedEdgeStyle,
-  getEdgeEmphasis,
-  withEmphasisClass,
-} from '../../components/mindmap/edges/edgeEmphasis';
 import {
   calculateNodeHeight,
   calculateNodeWidth,
@@ -73,6 +67,8 @@ export interface FishboneNodeData extends Record<string, unknown> {
   branchIndex?: number;
   sourcePosition?: 'left' | 'right' | 'top' | 'bottom' | 'both';
   targetPosition?: 'left' | 'right' | 'top' | 'bottom';
+  /** 强制使用盒中心 Handle（防止鱼骨斜肋挂载点因 level >= 2 下划线偏移失准） */
+  forceBoxChrome?: boolean;
 }
 
 /**
@@ -135,52 +131,8 @@ export function buildFishboneEdgePath(
   return `M ${sourceX} ${sourceY} L ${midX} ${sourceY} L ${midX} ${targetY + dy} Q ${midX} ${targetY} ${midX + dx} ${targetY} L ${targetX} ${targetY}`;
 }
 
-const FishboneEdgeComponent: React.FC<EdgeProps> = ({
-  id,
-  sourceX,
-  sourceY,
-  targetX,
-  targetY,
-  data,
-  markerStart,
-  markerEnd,
-  style,
-}) => {
-  const edgeData = data as FishboneEdgeData | undefined;
-  const emphasized = getEdgeEmphasis(data);
-  const isMainRib = edgeData?.boneRole === 'main-rib';
-  const path = buildFishboneEdgePath(
-    sourceX,
-    sourceY,
-    targetX,
-    targetY,
-    edgeData ? { ...edgeData, emphasized } : undefined,
-  );
-
-  return React.createElement(BaseEdge, {
-    id,
-    path,
-    markerStart,
-    markerEnd,
-    interactionWidth: 0,
-    className: withEmphasisClass('fishbone-edge mm-tree-edge', emphasized),
-    style: {
-      strokeWidth: isMainRib ? 2 : 1.5,
-      stroke: 'var(--mm-edge)',
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      fill: 'none',
-      ...style,
-      ...emphasizedEdgeStyle(emphasized),
-    },
-  });
-};
-
-export const FishboneEdge = React.memo(FishboneEdgeComponent);
-FishboneEdge.displayName = 'FishboneEdge';
-
 /**
- * 因果鱼骨图布局引擎
+ * 因果鱼骨图布局引擎（纯几何解算，零 React UI 组件依赖，支持 Web Worker 与无头矢量导出 Tree-Shaking）
  */
 export class FishboneLayoutEngine extends BaseLayoutEngine {
   readonly id = 'fishbone';
@@ -190,10 +142,6 @@ export class FishboneLayoutEngine extends BaseLayoutEngine {
   readonly category: LayoutCategory = 'logic';
   readonly directions: LayoutDirection[] = ['right', 'left'];
   readonly defaultDirection: LayoutDirection = 'right';
-
-  readonly customEdgeTypes: Record<string, React.ComponentType<any>> = {
-    fishbone: FishboneEdge,
-  };
 
   calculate(
     root: MindMapNode,
@@ -252,6 +200,7 @@ export class FishboneLayoutEngine extends BaseLayoutEngine {
           branchIndex,
           sourcePosition,
           targetPosition: isRootNode ? undefined : targetPosition,
+          forceBoxChrome: true,
         },
       });
       return idx;
@@ -405,9 +354,14 @@ export class FishboneLayoutEngine extends BaseLayoutEngine {
       }
 
       if (hasChildren && !isCollapsed && childHeights) {
+        const maxOuterDist = Math.max(
+          Math.abs(topY - spineY),
+          Math.abs(topY + subtreeHeight - spineY),
+        );
+        const ribEnvelopeOffset = maxOuterDist * FISHBONE_RIB_SLOPE + SUB_RIB_STEM;
         const nextAnchorRelX = isLeft
-          ? nodeRelX - localLevelGap
-          : nodeRelX + nodeWidth + localLevelGap;
+          ? Math.min(nodeRelX - localLevelGap, -ribEnvelopeOffset)
+          : Math.max(nodeRelX + nodeWidth + localLevelGap, ribEnvelopeOffset);
         let curChildY = topY + (subtreeHeight - childrenTotalHeight) / 2;
         for (let i = 0; i < node.children.length; i++) {
           layoutSubBone(

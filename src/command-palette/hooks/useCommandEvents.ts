@@ -4,8 +4,11 @@
  */
 
 import { useEffect, useRef } from 'react';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { openAndNavigateDailyNote } from '@/shared/notes/dailyNote';
+import { getErrorMessage } from '@/utils/errorUtils';
 
-type CommandEventHandler = () => void | Promise<void>;
+type CommandEventHandler = (event?: Event) => void | Promise<void>;
 
 interface CommandEventHandlers {
   [eventName: string]: CommandEventHandler;
@@ -29,20 +32,41 @@ export function useCommandEvents(
   
   // 记录已注册的事件名，仅当事件集合变化时重新绑定
   const eventNamesRef = useRef<string[]>([]);
-  const eventNames = Object.keys(handlers).sort().join(',');
+  const hasNotesHost = Boolean(handlers.NOTES_CREATE_NEW) && !handlers.NOTES_OPEN_DAILY;
+  const effectiveEventKeys = hasNotesHost
+    ? [...Object.keys(handlers), 'NOTES_OPEN_DAILY']
+    : Object.keys(handlers);
+  const eventNames = effectiveEventKeys.sort().join(',');
   
   useEffect(() => {
     if (!enabled) return;
     
     const eventListeners: Array<{ event: string; handler: EventListener }> = [];
+    const registeredKeys = new Set(Object.keys(handlersRef.current));
+    if (handlersRef.current.NOTES_CREATE_NEW && !handlersRef.current.NOTES_OPEN_DAILY) {
+      registeredKeys.add('NOTES_OPEN_DAILY');
+    }
     
-    for (const eventName of Object.keys(handlersRef.current)) {
+    for (const eventName of registeredKeys) {
       const eventHandler = (e: Event) => {
-        const handler = handlersRef.current[eventName];
+        if (e.defaultPrevented) return;
+        const explicitHandler = handlersRef.current[eventName];
+        const handler: CommandEventHandler | undefined =
+          explicitHandler ??
+          (eventName === 'NOTES_OPEN_DAILY'
+            ? async (ev?: Event) => {
+                ev?.preventDefault();
+                try {
+                  await openAndNavigateDailyNote();
+                } catch (err) {
+                  showGlobalNotification('error', getErrorMessage(err));
+                }
+              }
+            : undefined);
         if (!handler) return;
         
         try {
-          const result = handler();
+          const result = handler(e);
           if (result instanceof Promise) {
             result.catch(console.error);
           }
@@ -55,7 +79,7 @@ export function useCommandEvents(
       eventListeners.push({ event: eventName, handler: eventHandler });
     }
     
-    eventNamesRef.current = Object.keys(handlersRef.current);
+    eventNamesRef.current = [...registeredKeys];
     
     return () => {
       for (const { event, handler } of eventListeners) {

@@ -85,7 +85,7 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
   readonly nameEn = 'layouts.timeline';
   readonly description = 'layouts.timelineDesc';
   readonly category: LayoutCategory = 'logic';
-  readonly directions: LayoutDirection[] = ['right'];
+  readonly directions: LayoutDirection[] = ['right', 'left'];
   readonly defaultDirection: LayoutDirection = 'right';
 
   /**
@@ -131,15 +131,17 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
    * 计算时间轴布局
    * @param root 根节点
    * @param config 布局配置
-   * @param _direction 布局方向（当前仅支持 'right'）
+   * @param direction 布局方向（支持 'right' 向右主轴与 'left' 向左镜像主轴）
    */
   calculate(
     root: MindMapNode,
     config: LayoutConfig = DEFAULT_LAYOUT_CONFIG,
-    _direction: LayoutDirection = this.defaultDirection
+    direction: LayoutDirection = this.defaultDirection
   ): LayoutResult {
     // 入口防御：children 缺失时补空数组
     root = normalizeLayoutRoot(root);
+    const validDirection = this.getValidDirection(direction) as 'right' | 'left';
+    const isLeft = validDirection === 'left';
     const nodes: Node<TimelineNodeData>[] = [];
     const edges: Edge[] = [];
     const siblingGap = getSiblingGap(config);
@@ -179,6 +181,7 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
           nodeId: node.id,
           style: node.style,
           blankedRanges: node.blankedRanges,
+          ...(isRootNode ? {} : { side: validDirection }),
           sourcePosition,
           targetPosition: isRootNode ? undefined : targetPosition,
         },
@@ -188,10 +191,12 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
     /**
      * 单趟递归布局悬挂子树（level >= 2 的缩进列表），同步返回子树垂直高度与水平悬挂宽度，
      * 并将子树悬挂宽度写入 WeakMap 缓存，彻底消除二次 calculateHangingWidth 遍历。
+     * - 向右模式：anchorX 为当前节点左边缘，子级按 `anchorX + TIMELINE_CHILD_INDENT` 右缩进；
+     * - 向左镜像模式：anchorX 为当前节点右边缘，节点坐标 `anchorX - nodeWidth`，子级按 `anchorX - TIMELINE_CHILD_INDENT` 左向镜像缩进。
      */
     const layoutHanging = (
       node: MindMapNode,
-      x: number,
+      anchorX: number,
       y: number,
       level: number,
       parentId: string
@@ -207,7 +212,8 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
 
       const nodeWidth = calculateNodeWidth(node, config);
       const nodeHeight = calculateNodeHeight(node, false, config);
-      pushNode(node, x, y, nodeWidth, nodeHeight, level, 'bottom', 'top');
+      const nodeX = isLeft ? anchorX - nodeWidth : anchorX;
+      pushNode(node, nodeX, y, nodeWidth, nodeHeight, level, 'bottom', 'top');
       edges.push({
         id: `e-${parentId}-${node.id}`,
         source: parentId,
@@ -233,10 +239,13 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
 
       let currentY = y + nodeHeight + siblingGap;
       let maxChildWidth = 0;
+      const nextChildAnchorX = isLeft
+        ? anchorX - TIMELINE_CHILD_INDENT
+        : anchorX + TIMELINE_CHILD_INDENT;
       for (let i = 0; i < childrenLen; i++) {
         const childRes = layoutHanging(
           children[i],
-          x + TIMELINE_CHILD_INDENT,
+          nextChildAnchorX,
           currentY,
           level + 1,
           node.id
@@ -259,7 +268,7 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
     // 根节点
     const rootWidth = calculateNodeWidth(root, config, true);
     const rootHeight = calculateNodeHeight(root, true, config);
-    pushNode(root, 0, 0, rootWidth, rootHeight, 0, 'right', undefined);
+    pushNode(root, 0, 0, rootWidth, rootHeight, 0, isLeft ? 'left' : 'right', undefined);
 
     if (root.collapsed || root.children.length === 0) {
       return {
@@ -277,22 +286,32 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
       };
     }
 
-    // 一级节点：沿主轴水平排列，节点中心对齐根节点中心
-    let currentX = rootWidth + levelGap;
+    // 一级节点：沿主轴水平排列（向右递增或向左镜像递减），节点中心对齐根节点中心
+    let currentX = isLeft ? -levelGap : rootWidth + levelGap;
     for (let i = 0; i < root.children.length; i++) {
       const entry = root.children[i];
       const entryWidth = calculateNodeWidth(entry, config);
       const entryHeight = calculateNodeHeight(entry, false, config);
       const entryY = rootHeight / 2 - entryHeight / 2;
+      const entryX = isLeft ? currentX - entryWidth : currentX;
 
-      pushNode(entry, currentX, entryY, entryWidth, entryHeight, 1, 'bottom', 'left');
+      pushNode(
+        entry,
+        entryX,
+        entryY,
+        entryWidth,
+        entryHeight,
+        1,
+        'bottom',
+        isLeft ? 'right' : 'left'
+      );
       edges.push({
         id: `e-${root.id}-${entry.id}`,
         source: root.id,
         target: entry.id,
         type: 'orgchart',
         data: {
-          direction: 'right',
+          direction: validDirection,
           railOffset: levelGap / 2,
         },
       });
@@ -302,10 +321,13 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
       if (entry.children && entry.children.length > 0 && !entry.collapsed) {
         let currentY = entryY + entryHeight + siblingGap;
         let maxChildWidth = 0;
+        const childAnchorX = isLeft
+          ? currentX - TIMELINE_CHILD_INDENT
+          : currentX + TIMELINE_CHILD_INDENT;
         for (let j = 0; j < entry.children.length; j++) {
           const childRes = layoutHanging(
             entry.children[j],
-            currentX + TIMELINE_CHILD_INDENT,
+            childAnchorX,
             currentY,
             2,
             entry.id
@@ -323,7 +345,11 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
         collapsed: !!entry.collapsed,
       });
 
-      currentX += slotWidth + siblingGap;
+      if (isLeft) {
+        currentX -= slotWidth + siblingGap;
+      } else {
+        currentX += slotWidth + siblingGap;
+      }
     }
 
     // 直接从已布局节点的最终坐标与自身尺寸单趟计算边界

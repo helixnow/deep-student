@@ -68,6 +68,10 @@ export interface DelegatedBrowserShareGrant {
 export interface WorkerPipelinePort {
   execute(window: WindowRef, request: BackendSendRequest, cancellation: AbortSignal, state: ChatV2State | null): Promise<string>;
   attachChildToTree(parentSessionId: string, childSessionId: string, declared?: DelegatedBudgetSpec | null): ChildBudgetAttachment;
+  propagateHighConfidentialityToChild?(
+    candidateParentSessionIds: readonly (string | null | undefined)[],
+    childSessionId: string,
+  ): string | null;
 }
 export interface WorkerRuntimeSurfaces {
   /** L06 `headlessToolSchemas` (headless.rs:664). */
@@ -417,6 +421,21 @@ function isCancelled(error: unknown): boolean {
 /** Rust `{:?}` of AgentStatus/SubagentTaskStatus lowercased by `to_lowercase()` in responses. */
 function titleCase(value: string): string { return value.charAt(0).toUpperCase() + value.slice(1); }
 
+function propagateHighConfidentialityTaint(
+  pipeline: WorkerPipelinePort,
+  candidateParentSessionIds: readonly (string | null | undefined)[],
+  agentSessionId: string,
+  log?: ChatLogger,
+): void {
+  if (!agentSessionId || typeof pipeline.propagateHighConfidentialityToChild !== 'function') return;
+  const inheritedSource = pipeline.propagateHighConfidentialityToChild(candidateParentSessionIds, agentSessionId);
+  if (inheritedSource !== null) {
+    log?.info(
+      `[Workspace::handlers] Propagated HIGH_CONFIDENTIALITY taint (${inheritedSource}) to subagent ${agentSessionId}`,
+    );
+  }
+}
+
 /** Pipeline with the wall-clock cap and a cancel grace window (headless-aligned). */
 async function executeWithTimeout(deps: WorkerRuntimeDeps, window: WindowRef, request: BackendSendRequest,
   token: AbortController, agentSessionId: string): Promise<string> {
@@ -569,7 +588,7 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     const workerSchemas = workspaceCollaborationSchemas();
     let workerAllowedTools: string[];
     if (resolvedProfileId === BROWSER_PROFILE_ID) {
-      // RT-B4: Enforce globally constant Turn-1 tool list for `browser` subagent to protect Prompt Prefix Cache.
+      // Enforce globally constant Turn-1 tool list for `browser` subagent to protect Prompt Prefix Cache.
       // Converge canonical profile tools + static browser worker schemas in deterministic order (never task-conditional).
       const canonicalBrowserTools = AgentProfileResolver.builtIn(BROWSER_PROFILE_ID)?.allowedTools
         ?? runtimeConfig?.allowedTools
@@ -601,6 +620,12 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     const isBrowserWorker = resolvedProfileId === BROWSER_PROFILE_ID
       || workerAllowedTools.some(tool => tool.startsWith('builtin-browser_') || tool.startsWith('browser_'));
     const parentTaskId = parentSessionId ?? request.requester_session_id;
+    propagateHighConfidentialityTaint(
+      deps.pipeline,
+      [parentTaskId, parentSessionId, request.requester_session_id, ...messages.map(m => m.senderSessionId)],
+      agentSessionId,
+      log,
+    );
     const delegatedShareGrant: DelegatedBrowserShareGrant | null = isBrowserWorker
       ? (parseDelegatedBrowserShareGrant(
         metadataField(metadata, 'delegated_share_grant') ?? metadataField(metadata, 'delegatedShareGrant'),
@@ -614,10 +639,12 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     const sharedArtifactRoot: string | null = isBrowserWorker
       ? (rawSharedArtifactRoot !== '' ? rawSharedArtifactRoot : (deps.resolveSharedArtifactRoot?.(parentTaskId, agentSessionId) ?? null))
       : null;
-    if (delegatedShareGrant !== null && systemPrompt !== null) {
-      const tabPart = delegatedShareGrant.tabId ? `, tab_id=${delegatedShareGrant.tabId}` : '';
-      systemPrompt = `${systemPrompt}\n- 共享标签页只读委托: grant_id=${delegatedShareGrant.grantId}, browser_session_id=${delegatedShareGrant.browserSessionId}${tabPart}, mode=read_only`;
-    }
+    // Keep `systemPrompt` byte-identical across browser subagent invocations to preserve Turn-1 Prefix Cache;
+    // inject dynamic per-run `delegatedShareGrant` into the first runtime context message instead.
+    const delegatedContextPrefix = delegatedShareGrant !== null
+      ? `[Runtime Context] 共享标签页只读委托: grant_id=${delegatedShareGrant.grantId}, browser_session_id=${delegatedShareGrant.browserSessionId}${delegatedShareGrant.tabId ? `, tab_id=${delegatedShareGrant.tabId}` : ''}, mode=read_only\n\n`
+      : '';
+    const effectiveContent = delegatedContextPrefix !== '' ? `${delegatedContextPrefix}${content}` : content;
     const budgetAttachment = deps.pipeline.attachChildToTree(parentTaskId, agentSessionId, null);
     const grantRegistration: GrantRegistrationGuard = issueWorkerGrant(agentSessionId, parentTaskId, childTaskId,
       workerAllowedTools, profileHash, { ...budgetAttachment.effectiveBudget }, log);
@@ -643,7 +670,7 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     };
     const sendRequest: BackendSendRequest = {
       sessionId: agentSessionId,
-      content,
+      content: effectiveContent,
       userContextRefs: null,
       pathMap: null,
       workspaceId,
@@ -900,6 +927,7 @@ export async function workspaceCreateAgentAction(deps: WorkerRuntimeDeps, reques
   }
 
   const agent = coordinator.registerAgent(request.workspace_id, agentSessionId, role, skillId, null);
+  propagateHighConfidentialityTaint(deps.pipeline, [request.requester_session_id], agentSessionId, log);
   const initialTask = request.initial_task ?? null;
   if (initialTask !== null) {
     coordinator.sendMessage(request.workspace_id, request.requester_session_id, agentSessionId, 'task', initialTask);

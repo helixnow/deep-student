@@ -404,12 +404,12 @@ export const createNodeEditSlice: MindMapSliceCreator<
       }
     },
 
-    // 添加节点（M-070: 前端深度/节点数限制）
+    // 添加节点（前端深度与节点数限制）
     addNode: (parentId: string, index?: number) => {
       const state = get();
       const treeIndex = getCachedNodeIndex(state.document.root);
 
-      // M-070: 深度限制（O(1) 命中缓存索引）
+      // 深度限制（O(1) 命中缓存索引）
       const parentDepth = treeIndex.depthById.get(parentId) ?? -1;
       if (parentDepth < 0 || parentDepth >= MAX_MINDMAP_DEPTH - 1) {
         if (parentDepth >= 0) {
@@ -418,7 +418,7 @@ export const createNodeEditSlice: MindMapSliceCreator<
         return '';
       }
 
-      // M-070: 节点数限制
+      // 节点数限制
       if (treeIndex.totalCount >= MAX_MINDMAP_NODES) {
         showGlobalNotification('warning', i18next.t('store.nodeCountExceeded', { ns: 'mindmap' }));
         return '';
@@ -437,7 +437,10 @@ export const createNodeEditSlice: MindMapSliceCreator<
         const parent = getNodeAtIndexPath(s.document.root, parentPath);
         if (parent && parent.id === parentId) {
           // 折叠父下新建时自动展开，避免节点存在但不可见
-          if (parent.collapsed) parent.collapsed = false;
+          if (parent.collapsed) {
+            parent.collapsed = false;
+            rt.autoFoldedNodeIds.delete(parent.id);
+          }
           const insertIndex = index ?? parent.children.length;
           parent.children.splice(insertIndex, 0, newNode);
           s.focusedNodeId = newId;
@@ -637,7 +640,10 @@ export const createNodeEditSlice: MindMapSliceCreator<
           Math.min(adjustedIndex, liveNextParent.children.length),
         );
         liveNextParent.children.splice(boundedIndex, 0, ...movingNodes);
-        if (liveNextParent.collapsed === true) liveNextParent.collapsed = false;
+        if (liveNextParent.collapsed === true) {
+          liveNextParent.collapsed = false;
+          rt.autoFoldedNodeIds.delete(liveNextParent.id);
+        }
         reconcileSummariesWithTree(state.document);
         moved = true;
       });
@@ -693,6 +699,7 @@ export const createNodeEditSlice: MindMapSliceCreator<
       const indexPath = resolveNodeIndexPath(beforeIndex, nodeId);
       if (!indexPath) return;
 
+      rt.autoFoldedNodeIds.delete(nodeId);
       applyMutation((state) => {
         const node = getNodeAtIndexPath(state.document.root, indexPath);
         if (node && node.id === nodeId) {
@@ -716,6 +723,7 @@ export const createNodeEditSlice: MindMapSliceCreator<
         }
       });
 
+      rt.autoFoldedNodeIds.clear();
       if (toCollapseIds.size === 0 && toExpandIds.size === 0) return;
 
       const changedIds = new Set<string>([...toCollapseIds, ...toExpandIds]);
@@ -746,6 +754,7 @@ export const createNodeEditSlice: MindMapSliceCreator<
         }
       });
 
+      rt.autoFoldedNodeIds.clear();
       if (toExpandIds.size === 0) return;
 
       const steinerAncestors = collectSteinerAncestorIds(treeIndex, toExpandIds);
@@ -769,8 +778,11 @@ export const createNodeEditSlice: MindMapSliceCreator<
       const toCollapseIds = new Set<string>();
       traverseDFS(targetReadOnly, (node) => {
         if (isDocRoot && node.id === nodeId) return;
-        if (node.children.length > 0 && node.collapsed !== true) {
-          toCollapseIds.add(node.id);
+        if (node.children.length > 0) {
+          rt.autoFoldedNodeIds.delete(node.id);
+          if (node.collapsed !== true) {
+            toCollapseIds.add(node.id);
+          }
         }
       });
       if (toCollapseIds.size === 0) return;
@@ -794,6 +806,7 @@ export const createNodeEditSlice: MindMapSliceCreator<
 
       const toExpandIds = new Set<string>();
       traverseDFS(targetReadOnly, (node) => {
+        rt.autoFoldedNodeIds.delete(node.id);
         if (node.collapsed === true) {
           toExpandIds.add(node.id);
         }
@@ -826,6 +839,7 @@ export const createNodeEditSlice: MindMapSliceCreator<
         }
       });
 
+      rt.autoFoldedNodeIds.clear();
       if (toCollapseIds.size === 0 && toExpandIds.size === 0) return;
 
       const changedIds = new Set<string>([...toCollapseIds, ...toExpandIds]);
@@ -910,7 +924,10 @@ export const createNodeEditSlice: MindMapSliceCreator<
           if (movingNodes.length === 0) continue;
           parent.children = parent.children.filter((child) => !movingIds.has(child.id));
           target.children.push(...movingNodes);
-          if (target.collapsed === true) target.collapsed = false;
+          if (target.collapsed === true) {
+            target.collapsed = false;
+            rt.autoFoldedNodeIds.delete(target.id);
+          }
         }
         reconcileSummariesWithTree(state.document);
       });

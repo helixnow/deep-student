@@ -10,6 +10,7 @@
  *   原地更新 `front` / `back` / `fields`，绝不重置已有 FSRS 记忆参数（stability / difficulty / reps / lapses）。
  */
 
+import i18next from 'i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { dispatchTypedEvent } from '@/events';
 import type { AnkiLibraryCard, AnkiLibraryListResponse } from '@/types';
@@ -37,6 +38,8 @@ export interface MindMapProjectedFlashcardPayload {
   ancestorPath: string[];
   front: string;
   back: string;
+  /** 当前导图节点的标准语义锚点 URI（`ds-anchor://v1/mindmap/<mapId>?node=<nodeId>`） */
+  sourceAnchorUri: string | null;
   anchors: SemanticAnchor[];
   images: string[];
   tags: string[];
@@ -142,25 +145,90 @@ export function buildMindMapFlashcardId(mapId: string, nodeId: string): string {
   return `card_mm_${mapId}_${nodeId}`;
 }
 
-function formatExcerptSlotLine(slot: MindMapExcerptSlot): string | null {
-  let locator: string;
-  if (slot.anchor.kind === 'media') {
-    locator = formatMediaRangeLabel(
-      slot.startMs ?? slot.anchor.startMs,
-      slot.endMs ?? slot.anchor.endMs,
-    );
-  } else {
-    locator = formatMindMapSourcePill(slot.anchor);
+function formatMediaTimestampClock(ms: number): string {
+  const totalSeconds = Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 1000)) : 0;
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function formatMediaBacklinkMarker(resourceId: string, startMs: number): string {
+  const lang = (i18next.language ?? '').toLowerCase();
+  const prefix = lang.startsWith('en') ? 'media' : '媒体';
+  return `[${prefix}@${resourceId}:${formatMediaTimestampClock(startMs)}]`;
+}
+
+function escapeMarkdownLinkLabel(label: string): string {
+  return label.replace(/\[/g, '\\[').replace(/\]/g, '\\]');
+}
+
+function encodeMarkdownLinkUri(uri: string): string {
+  return uri.replace(/\(/g, '%28').replace(/\)/g, '%29');
+}
+
+function formatAnchorBacklinkPrefix(
+  anchor: SemanticAnchor,
+  options?: { sourceTitle?: string; startMs?: number; endMs?: number },
+): string {
+  if (anchor.kind === 'media') {
+    const startMs = options?.startMs ?? anchor.startMs;
+    const endMs = options?.endMs ?? anchor.endMs;
+    const marker = formatMediaBacklinkMarker(anchor.resourceId, startMs);
+    const extraParts: string[] = [];
+    if (options?.sourceTitle) extraParts.push(options.sourceTitle);
+    if (typeof endMs === 'number' && endMs > startMs) {
+      extraParts.push(formatMediaRangeLabel(startMs, endMs));
+    }
+    return extraParts.length > 0 ? `${marker} (${extraParts.join(' · ')})` : marker;
   }
-  const sourcePrefix = slot.sourceTitle ? `${slot.sourceTitle} ${locator}` : locator;
-  const body = (slot.text ?? ('quote' in slot.anchor ? slot.anchor.quote : '') ?? '').trim();
-  if (body) {
-    return `[${sourcePrefix}] ${body}`;
-  }
-  if (slot.imageDataUrl || slot.imageAssetId) {
-    return `[${sourcePrefix}] (Image Excerpt)`;
+
+  const normalizedAnchor: SemanticAnchor =
+    anchor.kind === 'pdf'
+      ? {
+          ...anchor,
+          page: Math.max(1, Math.floor(anchor.page)),
+        }
+      : anchor;
+
+  const locator = formatMindMapSourcePill(normalizedAnchor);
+  const sourcePrefix = options?.sourceTitle ? `${options.sourceTitle} ${locator}` : locator;
+  const serializedUri =
+    normalizedAnchor.kind === 'pdf'
+      ? safeSerializeAnchor({
+          kind: 'pdf',
+          resourceId: normalizedAnchor.resourceId,
+          page: normalizedAnchor.page,
+          ...(normalizedAnchor.rect ? { rect: normalizedAnchor.rect } : {}),
+          ...(normalizedAnchor.quote ? { quote: normalizedAnchor.quote } : {}),
+          ...(normalizedAnchor.aliasResourceId
+            ? { aliasResourceId: normalizedAnchor.aliasResourceId }
+            : {}),
+        })
+      : safeSerializeAnchor(normalizedAnchor);
+
+  if (serializedUri) {
+    return `[${escapeMarkdownLinkLabel(sourcePrefix)}](${encodeMarkdownLinkUri(serializedUri)})`;
   }
   return `[${sourcePrefix}]`;
+}
+
+function formatExcerptSlotLine(slot: MindMapExcerptSlot): string | null {
+  const prefix = formatAnchorBacklinkPrefix(slot.anchor, {
+    sourceTitle: slot.sourceTitle,
+    startMs: slot.startMs,
+    endMs: slot.endMs,
+  });
+  const body = (slot.text ?? ('quote' in slot.anchor ? slot.anchor.quote : '') ?? '').trim();
+  if (body) {
+    return `${prefix} ${body}`;
+  }
+  if (slot.imageDataUrl || slot.imageAssetId) {
+    return `${prefix} (Image Excerpt)`;
+  }
+  return prefix;
 }
 
 function collectNodeProvenanceAnchors(
@@ -229,11 +297,21 @@ function buildPayloadFromResolvedNode(
     }
   } else if (node.excerptQuote?.trim()) {
     const firstAnchor = node.anchors?.[0];
-    const prefix = firstAnchor ? `[${formatMindMapSourcePill(firstAnchor)}] ` : '';
+    const prefix = firstAnchor ? `${formatAnchorBacklinkPrefix(firstAnchor)} ` : '';
     sections.push(`${prefix}${node.excerptQuote.trim()}`);
   }
 
-  // 3. 子节点要点摘要
+  // 3. 节点直接挂载的底层 PDF / 音视频锚点（当尚未通过 excerpts / excerptQuote 输出时，补齐可点击反链）
+  if ((!node.excerpts || node.excerpts.length === 0) && !node.excerptQuote?.trim() && node.anchors?.length) {
+    const directBacklinks = node.anchors
+      .filter((anchor) => anchor.kind === 'pdf' || anchor.kind === 'media')
+      .map((anchor) => formatAnchorBacklinkPrefix(anchor));
+    if (directBacklinks.length > 0) {
+      sections.push(directBacklinks.join('\n'));
+    }
+  }
+
+  // 4. 子节点要点摘要
   const childBullets = (node.children ?? [])
     .map((child) => (child.text ?? '').trim())
     .filter(Boolean)
@@ -245,6 +323,11 @@ function buildPayloadFromResolvedNode(
   // 兜底：独立叶子节点尚未填写批注/子节点时保证 Basic 卡背面非空
   const back = sections.length > 0 ? sections.join('\n\n') : nodeLabel;
   const anchors = collectNodeProvenanceAnchors(mapId, node);
+  const sourceAnchorUri = safeSerializeAnchor({
+    kind: 'mindmap',
+    resourceId: mapId,
+    nodeId: node.id,
+  });
   const images = collectNodeCardImages(node);
   const cleanTitle = mapTitle.trim();
   const tags = ['mindmap-card', ...(cleanTitle ? [cleanTitle] : [])];
@@ -257,6 +340,7 @@ function buildPayloadFromResolvedNode(
     ancestorPath: cleanAncestors,
     front,
     back,
+    sourceAnchorUri,
     anchors,
     images,
     tags,
@@ -479,6 +563,13 @@ async function defaultPersistUpsert(
 ): Promise<void> {
   const { ankiApiAdapter } = await import('@/services/ankiApiAdapter');
   const deckName = payload.mapTitle ? `MindMap::${payload.mapTitle}` : 'MindMap';
+  const nodeAnchorUri =
+    payload.sourceAnchorUri ??
+    safeSerializeAnchor({
+      kind: 'mindmap',
+      resourceId: payload.mapId,
+      nodeId: payload.nodeId,
+    });
   const options = {
     deck_name: deckName,
     note_type: 'Basic',
@@ -489,6 +580,7 @@ async function defaultPersistUpsert(
       kind: 'mindmap',
       id: payload.mapId,
       title: payload.mapTitle,
+      ...(nodeAnchorUri ? { anchorUri: nodeAnchorUri } : {}),
     },
   };
   const response = await ankiApiAdapter.saveAnkiCards({
@@ -503,6 +595,7 @@ async function defaultPersistUpsert(
         fields: {
           Front: payload.front,
           Back: payload.back,
+          ...(nodeAnchorUri ? { _source_anchor: nodeAnchorUri } : {}),
           SourceMindMapId: payload.mapId,
           SourceNodeId: payload.nodeId,
           AnchorsJson: JSON.stringify(payload.anchors),

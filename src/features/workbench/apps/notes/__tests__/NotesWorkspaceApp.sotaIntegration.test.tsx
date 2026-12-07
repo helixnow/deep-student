@@ -268,11 +268,16 @@ vi.mock('@/features/mindmap/MindMapContentView', () => ({
   ),
 }));
 
-import { __resetContentDirtyRegistry } from '../../content/contentDirtyRegistry';
+import {
+  MobileHeaderActiveViewSync,
+  MobileHeaderProvider,
+  UnifiedMobileHeader,
+} from '@/components/layout';
+import { __resetContentDirtyRegistry } from '@/shared/content/contentDirtyRegistry';
 import { resetWorkspaceRegistryForTests } from '../workspaceRegistry';
 import { NotesWorkspaceApp } from '../NotesWorkspaceApp';
 import { clearPendingNotesFindQueriesForTests } from '@/features/notes/findQueryBridge';
-import { clearAmbientRelatedCache } from '@/features/notes/ambientRelatedService';
+import { clearAmbientRelatedCache } from '@/shared/notes/ambientRelatedService';
 import { notesCommands } from '@/command-palette/modules/notes.commands';
 import type { DependencyResolver } from '@/command-palette/types';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
@@ -423,8 +428,14 @@ describe('NotesWorkspaceApp Wave-2 SOTA Integration', () => {
     expect(panesEl?.style.display).toBe('none');
     expect(panelMountCounts.note_1).toBe(1);
 
-    // Return to editor via header button
-    fireEvent.click(screen.getByTestId('notes-course-base-back-btn'));
+    // Single-toolbar contract: no stacked workspaceHeader bar above .ncb-toolbar, and duplicate todayNote action is hidden while sidebar is visible
+    expect(within(host).queryByText('课程知识库视图')).toBeNull();
+    const backBtn = screen.getByTestId('notes-course-base-back-btn');
+    expect(backBtn.closest('.ncb-toolbar')).not.toBeNull();
+    expect(within(host).queryByRole('button', { name: '今日笔记' })).toBeNull();
+
+    // Return to editor via merged toolbar button
+    fireEvent.click(backBtn);
     await waitFor(() => {
       expect(screen.queryByTestId('notes-course-base-host')).toBeNull();
     });
@@ -770,6 +781,108 @@ describe('NotesWorkspaceApp Wave-2 SOTA Integration', () => {
       expect(dstuMock.update).not.toHaveBeenCalled();
     } finally {
       unlistenClaim();
+    }
+  });
+
+  it('hands off compact Files subscreen header to UnifiedMobileHeader on < 768px viewports without double top bars', async () => {
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes('max-width: 767') || query.includes('767.98'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    try {
+      render(
+        <MobileHeaderProvider>
+          <MobileHeaderActiveViewSync activeView="learning-hub" />
+          <UnifiedMobileHeader />
+          <NotesWorkspaceApp {...makeWindowProps()} />
+        </MobileHeaderProvider>,
+      );
+
+      await screen.findByText('特征值与特征向量精讲');
+      triggerResize(390);
+
+      const drawerHandle = screen.queryByRole('button', { name: /显示导航|Show navigation/i });
+      if (drawerHandle) {
+        fireEvent.click(drawerHandle);
+      }
+
+      const subscreen = await waitFor(() => {
+        const el = document.querySelector('[data-notes-files-subscreen]');
+        expect(el).not.toBeNull();
+        return el as HTMLElement;
+      });
+
+      // Local subscreen header is suppressed because UnifiedMobileHeader hosts the single top bar
+      expect(subscreen.querySelector('.notes-files-subscreen-header')).toBeNull();
+      const mobileHeader = document.querySelector('[data-mobile-shell="header"]') as HTMLElement;
+      expect(mobileHeader).not.toBeNull();
+      await waitFor(() => {
+        expect(mobileHeader.textContent).toMatch(/文件|Files/);
+      });
+
+      // Clicking UnifiedMobileHeader's back button closes the Files subscreen cleanly
+      const headerBackBtn = within(mobileHeader).getByRole('button');
+      fireEvent.click(headerBackBtn);
+      await waitFor(() => {
+        expect(document.querySelector('[data-notes-files-subscreen]')).toBeNull();
+      });
+    } finally {
+      window.matchMedia = originalMatchMedia;
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+    }
+  });
+
+  it('isolates subview crashes inside local ErrorBoundary without unmounting or crashing the active note editor', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const poisonPropsMeta: Record<string, unknown> = {
+      tags: ['线性代数'],
+    };
+    Object.defineProperty(poisonPropsMeta, 'props', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        throw new Error('模拟子视图渲染崩溃');
+      },
+    });
+    store.nodes = [
+      {
+        ...store.nodes[0]!,
+        metadata: poisonPropsMeta,
+      },
+    ];
+
+    try {
+      render(
+        <NotesWorkspaceApp
+          {...makeWindowProps({ launchPayload: { resourceType: 'note', resourceId: 'note_1' } })}
+        />,
+      );
+      triggerResize(1360);
+      await screen.findByTestId('note-editor-note_1');
+
+      act(() => {
+        window.dispatchEvent(new CustomEvent('notes:open-course-base'));
+      });
+
+      const host = await screen.findByTestId('notes-course-base-host');
+      await waitFor(() => {
+        expect(host.textContent).toMatch(/出错|error|重试|Retry/i);
+      });
+
+      // Main editor pane remains alive and mounted (panelMountCounts.note_1 === 1, never crashed!)
+      expect(document.getElementById('notes-workspace-panes')).not.toBeNull();
+      expect(panelMountCounts.note_1).toBe(1);
+    } finally {
+      errSpy.mockRestore();
     }
   });
 });

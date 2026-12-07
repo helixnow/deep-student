@@ -732,7 +732,7 @@ export function buildMcpInjectionConfig(
     const configFilePath = path.join(tempDir, `dstu-opencode-mcp-${shortId}.json`);
     const opencodePayload = JSON.stringify(
       {
-        mcpServers,
+        $schema: 'https://opencode.ai/config.json',
         mcp: {
           [serverKey]: {
             type: 'remote',

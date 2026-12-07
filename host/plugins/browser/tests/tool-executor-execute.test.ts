@@ -290,8 +290,11 @@ describe('BrowserToolExecutor map_bridge_err_maybe_takeover (browser_executor.rs
     const before = controlModeEvents(events).length;
 
     const result = await executor.execute(call('browser_click', { ref: 'e3' }), ctx);
-    expect(result.success).toBe(false);
-    expect(result.error).toBe(PASSWORD_BLOCKED_ERROR);
+    expect(result.success).toBe(true);
+    expect(result.error).toBeUndefined();
+    expect((result.output as Record<string, unknown>).waiting_user).toBe(true);
+    expect((result.output as Record<string, unknown>).status).toBe('waiting_user');
+    expect((result.output as Record<string, unknown>).error).toBe(PASSWORD_BLOCKED_ERROR);
     expect(service.getActiveState()?.controlMode).toBe('user');
     const changed = controlModeEvents(events).slice(before);
     expect(changed).toHaveLength(1);
@@ -306,7 +309,9 @@ describe('BrowserToolExecutor map_bridge_err_maybe_takeover (browser_executor.rs
     surface.bridgeFailure = { kind: 'Bridge', code: 'blocked', message: 'Password input refused', details: null };
 
     const result = await executor.execute(call('browser_type', { ref: 'e4', text: 'secret' }), ctx);
-    expect(result.error).toBe(PASSWORD_BLOCKED_ERROR);
+    expect(result.success).toBe(true);
+    expect((result.output as Record<string, unknown>).waiting_user).toBe(true);
+    expect((result.output as Record<string, unknown>).error).toBe(PASSWORD_BLOCKED_ERROR);
     expect(service.getActiveState()?.controlMode).toBe('user');
     expect(controlModeEvents(events).at(-1)).toMatchObject({ controlMode: 'user', reason: 'password_blocked' });
     expect(logs.filter(([level]) => level === 'info')).toHaveLength(1);
@@ -360,7 +365,9 @@ describe('browser_file_upload against the published L05 runtimeRoots service', (
       const result = await executor.execute(call('browser_file_upload', {
         ref: 'e7', files: [{ root_id: 'artifacts', relative_path: 'hello.txt' }],
       }), ctx);
-      expect(result.error).toBe(PASSWORD_BLOCKED_ERROR);
+      expect(result.success).toBe(true);
+      expect((result.output as Record<string, unknown>).waiting_user).toBe(true);
+      expect((result.output as Record<string, unknown>).error).toBe(PASSWORD_BLOCKED_ERROR);
       expect(service.getActiveState()?.controlMode).toBe('user');
       expect(controlModeEvents(events).at(-1)).toMatchObject({ controlMode: 'user', reason: 'password_blocked' });
       expect(logs).toContainEqual(['info', '[BrowserToolExecutor] password BLOCKED → forced user take_over']);
@@ -819,11 +826,16 @@ describe('BrowserToolExecutor extended 18-tool surface', () => {
       expect(shotOut.annotated).toBe(true);
       expect(shotOut.dataBase64).toBeUndefined();
       expect(typeof shotOut.artifact_path).toBe('string');
-      expect(fs.existsSync(String(shotOut.artifact_path))).toBe(true);
-      expect(fs.readFileSync(String(shotOut.artifact_path)).toString()).toBe('fake-png-bytes');
+      expect(String(shotOut.artifact_path)).not.toContain('/');
+      expect(String(shotOut.artifact_path)).not.toContain('\\');
+      expect(String(shotOut.artifact_path)).toMatch(/\.png$/);
+      const recordedPath = service.getHostFacts().latestScreenshot?.path;
+      expect(typeof recordedPath).toBe('string');
+      expect(fs.existsSync(String(recordedPath))).toBe(true);
+      expect(fs.readFileSync(String(recordedPath)).toString()).toBe('fake-png-bytes');
+      expect(String(recordedPath).endsWith(String(shotOut.artifact_path))).toBe(true);
       expect(String(shotOut.locator)).toMatch(/^runtime:\/\/artifacts\/browser-screenshots\/.+\.png$/);
       expect((shotOut.object_handle as Record<string, unknown>).kind).toBe('file');
-      expect(service.getHostFacts().latestScreenshot?.path).toBe(shotOut.artifact_path);
 
       // 6. Hover
       const hovered = await executor.execute(call('builtin-browser_hover', { ref: 'e1' }), ctx);
@@ -1063,14 +1075,33 @@ describe('Tab-scoped co-vision and persistent USER_TAKEOVER gating', () => {
         message: 'password blocked',
         details: { reason: 'password_field' },
       };
-      const pwdBlocked = await executor.execute(call('browser_click', { ref: 'e3' }), ctx);
+      let toolCallEndEmitted = 0;
+      let toolCallErrorEmitted = 0;
+      const handoffCtx = {
+        ...ctx,
+        emitToolCallEnd: () => { toolCallEndEmitted += 1; },
+        emitToolCallError: () => { toolCallErrorEmitted += 1; },
+      } as unknown as ExecutionContext;
+      const pwdBlocked = await executor.execute(call('browser_click', { ref: 'e3' }), handoffCtx);
       surface.bridgeFailure = null;
 
-      expect(pwdBlocked.success).toBe(false);
-      expect(pwdBlocked.error).toBe(PASSWORD_BLOCKED_ERROR);
+      expect(pwdBlocked.success).toBe(true);
+      expect(pwdBlocked.error).toBeUndefined();
+      expect(toolCallEndEmitted).toBe(1);
+      expect(toolCallErrorEmitted).toBe(0);
       expect(promotedCount).toBe(1);
-      const waitingOut = pwdBlocked.output as { handoff_id?: string; waiting_user_reason?: { kind: string } };
+      const waitingOut = pwdBlocked.output as {
+        status?: string;
+        waiting_user?: boolean;
+        error?: string;
+        handoff_id?: string;
+        waiting_user_reason?: { kind: string; message?: string };
+      };
+      expect(waitingOut.status).toBe('waiting_user');
+      expect(waitingOut.waiting_user).toBe(true);
+      expect(waitingOut.error).toBe(PASSWORD_BLOCKED_ERROR);
       expect(waitingOut.waiting_user_reason?.kind).toBe('browser_takeover');
+      expect(waitingOut.waiting_user_reason?.message).toBe(PASSWORD_BLOCKED_ERROR);
       const handoffId = waitingOut.handoff_id;
       expect(handoffId).toMatch(/:handoff:\d+$/);
 
@@ -1088,9 +1119,12 @@ describe('Tab-scoped co-vision and persistent USER_TAKEOVER gating', () => {
           ['browser_type', { ref: 'e1', text: '123456' }],
         ] as const) {
           const gated = await executor.execute(call(toolName, toolArgs), ctx);
-          expect(gated.success).toBe(false);
-          expect(String(gated.error)).toContain('USER_TAKEOVER');
-          expect((gated.output as { waiting_user_reason?: { kind: string } })?.waiting_user_reason?.kind).toBe('browser_takeover');
+          expect(gated.success).toBe(true);
+          expect(gated.error).toBeUndefined();
+          const gatedOut = gated.output as { error?: string; waiting_user?: boolean; waiting_user_reason?: { kind: string } };
+          expect(gatedOut.waiting_user).toBe(true);
+          expect(String(gatedOut.error)).toContain('USER_TAKEOVER');
+          expect(gatedOut.waiting_user_reason?.kind).toBe('browser_takeover');
         }
       }
 
@@ -1126,8 +1160,8 @@ describe('Tab-scoped co-vision and persistent USER_TAKEOVER gating', () => {
       releaseShot();
       const inFlightShot = await inFlightShotPromise;
 
-      expect(inFlightShot.success).toBe(false);
-      expect(String(inFlightShot.error)).toContain('USER_TAKEOVER');
+      expect(inFlightShot.success).toBe(true);
+      expect(String((inFlightShot.output as { error?: string })?.error)).toContain('USER_TAKEOVER');
       const artifactsRoot = roots.rootById('artifacts', { session_id: 'session-1' });
       const shotsDir = join(artifactsRoot.path, 'browser-screenshots');
       expect(fs.existsSync(shotsDir) ? fs.readdirSync(shotsDir) : []).toHaveLength(0);
@@ -1255,5 +1289,204 @@ describe('Tab-scoped co-vision and persistent USER_TAKEOVER gating', () => {
     const imported = await executor.execute(call('builtin-browser_import_download', { download_id: 'dl-1' }), ctx);
     expect(imported.success, String(imported.error)).toBe(true);
     expect((imported.output as Record<string, unknown>).vfs_path).toBe('/downloads/paper.pdf');
+  });
+
+  it('uses single-point verifyRefSemantics + hasNewModalDialog, fails closed on baseline error, highlights refs, and enforces delegatedShareGrant read-only', async () => {
+    const { executor, surface, service, events } = harness();
+    const ctx = context(events);
+    const opened = await executor.execute(call('browser_open', { url: 'https://1.1.1.1/app' }), ctx);
+    const browserSessionId = (opened.output as Record<string, unknown>).session_id as string;
+
+    // 1) Highlight before/after click
+    const highlighted: string[] = [];
+    let hiddenCount = 0;
+    Object.assign(surface, {
+      highlightRef: async (ref: string) => { highlighted.push(ref); return { ok: true }; },
+      hideHighlight: async () => { hiddenCount += 1; },
+      verifyRefSemantics: async () => ({ ok: true }),
+      hasNewModalDialog: async (prev: number) => ({ hasNew: false, currentCount: prev }),
+    });
+    await executor.execute(call('browser_click', { ref: 'e3', element: 'Tab', include_snapshot: false }), ctx);
+    expect(highlighted).toEqual(['e3']);
+    expect(hiddenCount).toBe(1);
+
+    // 2) Batch with point verify + DOM modal probe avoids mid-batch full snapshots (only 1 baseline + 0 mid-batch)
+    let snapCount = 0;
+    surface.snapshot = async () => {
+      snapCount += 1;
+      return { tree: '- textbox "Search" [ref=e1]\n- button "Filter" [ref=e2]', epoch: 10 };
+    };
+    const fastBatch = await executor.execute(call('builtin-browser_batch', {
+      actions: [
+        { action: 'type', ref: 'e1', text: 'calculus' },
+        { action: 'click', ref: 'e2', element: 'Filter' },
+      ],
+      return_observation: 'none',
+    }), ctx);
+    expect(fastBatch.success, String(fastBatch.error)).toBe(true);
+    expect(snapCount).toBe(1);
+
+    // 3) Fail-Closed when baseline snapshot throws
+    surface.snapshot = async () => { throw new Error('cdp_disconnected'); };
+    const failedBase = await executor.execute(call('builtin-browser_batch', {
+      actions: [{ action: 'click', ref: 'e2', element: 'Filter' }],
+      return_observation: 'none',
+    }), ctx);
+    expect(failedBase.success).toBe(true);
+    expect((failedBase.output as Record<string, unknown>).halted).toBe(true);
+    expect((failedBase.output as Record<string, unknown>).halt_code).toBe('BASELINE_SNAPSHOT_FAILED');
+
+    // 4) delegatedShareGrant: child session can read, cannot mutate
+    surface.snapshot = async () => ({ tree: '- heading "Course"', epoch: 11 });
+    const childCtx = {
+      ...ctx,
+      ids: { ...ctx.ids, sessionId: 'child-worker-1' },
+      delegatedShareGrant: {
+        grantId: 'grant-1',
+        parentSessionId: 'session-1',
+        browserSessionId,
+        mode: 'read_only',
+      },
+    } as unknown as ExecutionContext;
+    const childRead = await executor.execute(call('browser_snapshot'), childCtx);
+    expect(childRead.success, String(childRead.error)).toBe(true);
+    const childWrite = await executor.execute(call('browser_click', { ref: 'e2', element: 'Filter' }), childCtx);
+    expect(childWrite.success).toBe(false);
+    expect(String(childWrite.error)).toContain('BROWSER_UNAUTHORIZED');
+    expect(service.getActiveState()?.id).toBe(browserSessionId);
+  });
+
+  it('defaults same-page click/type/select_option/scroll post-action snapshot to diff=true and falls back to full snapshot on navigation or diff_snapshot=false', async () => {
+    const settings = settingsForAgent(true);
+    const surface = new ExtendedTestSurface();
+    let callbacks: SurfaceEventCallbacks | null = null;
+    surface.subscribe = (cb: SurfaceEventCallbacks) => {
+      callbacks = cb;
+      return () => { callbacks = null; };
+    };
+    Object.assign(surface, {
+      resolveAgentHost: async () => [{ version: 4 as const, octets: [93, 184, 216, 34] as [number, number, number, number] }],
+    });
+    const events: Array<[string, unknown]> = [];
+    const featureFlagEnabled = (name: string): boolean => loadF3Flags(settings).isFeatureEnabled(name);
+    const service = new BrowserRuntimeService({
+      db: fakeDatabase(),
+      settings: settings as unknown as SettingsStore,
+      surface,
+      platform: 'darwin',
+      featureFlags: { isEnabled: featureFlagEnabled },
+      emit: (event, payload) => { events.push([event, payload]); },
+    });
+    service.attachSurface(surface);
+    const executor = new BrowserToolExecutor({
+      service: () => service,
+      settings: settings as unknown as SettingsStore,
+      featureFlagEnabled,
+    });
+    const ctx = context(events);
+
+    await executor.execute(call('browser_open', { url: 'https://course.example.edu/quiz' }), ctx);
+    await (callbacks as SurfaceEventCallbacks | null)?.pageFinished('https://course.example.edu/quiz');
+    expect(surface.snapshotCalls.at(-1)?.diff).toBeUndefined();
+
+    await executor.execute(call('browser_click', { ref: 'e1' }), ctx);
+    expect(surface.snapshotCalls.at(-1)?.diff).toBe(true);
+
+    await executor.execute(call('browser_type', { ref: 'e1', text: 'ans' }), ctx);
+    expect(surface.snapshotCalls.at(-1)?.diff).toBe(true);
+
+    await executor.execute(call('browser_select_option', { ref: 'e1', values: ['A'] }), ctx);
+    expect(surface.snapshotCalls.at(-1)?.diff).toBe(true);
+
+    await executor.execute(call('browser_scroll', { direction: 'down', amount: 240 }), ctx);
+    expect(surface.snapshotCalls.at(-1)?.diff).toBe(true);
+
+    await executor.execute(call('browser_click', { ref: 'e1', diff_snapshot: false }), ctx);
+    expect(surface.snapshotCalls.at(-1)?.diff).toBeUndefined();
+
+    surface.click = async () => {
+      await (callbacks as SurfaceEventCallbacks | null)?.pageFinished('https://course.example.edu/results');
+      return { clicked: true };
+    };
+    await executor.execute(call('browser_click', { ref: 'e1' }), ctx);
+    expect(surface.snapshotCalls.at(-1)?.diff).toBeUndefined();
+  });
+
+  it('supports multi-tab co-reading across an authorized sharedTabs set while isolating unshared private tabs', async () => {
+    const settings = settingsForAgent(true);
+    const surface = new ExtendedTestSurface();
+    surface.tabs = [
+      {
+        tabId: 'tab-course',
+        url: 'https://course.example.edu/lecture1?token=abc',
+        title: 'Lecture 1 Slides',
+        active: true,
+      },
+      {
+        tabId: 'tab-paper',
+        url: 'https://arxiv.org/abs/1706.03762#sec2',
+        title: 'Attention Is All You Need',
+        active: false,
+      },
+      {
+        tabId: 'tab-private',
+        url: 'https://mail.example.com/inbox',
+        title: 'Private Mail',
+        active: false,
+      },
+    ];
+    Object.assign(surface, {
+      resolveAgentHost: async () => [{ version: 4 as const, octets: [93, 184, 216, 34] as [number, number, number, number] }],
+      switchTab: async (tabId: string) => {
+        const found = surface.tabs.find(item => item.tabId === tabId);
+        if (!found) throw new Error(`missing tab ${tabId}`);
+        for (const t of surface.tabs) t.active = t.tabId === tabId;
+        return { ...found, active: true };
+      },
+    });
+    const events: Array<[string, unknown]> = [];
+    const featureFlagEnabled = (name: string): boolean => loadF3Flags(settings).isFeatureEnabled(name);
+    const service = new BrowserRuntimeService({
+      db: fakeDatabase(),
+      settings: settings as unknown as SettingsStore,
+      surface,
+      platform: 'darwin',
+      featureFlags: { isEnabled: featureFlagEnabled },
+      emit: (event, payload) => { events.push([event, payload]); },
+    });
+    const executor = new BrowserToolExecutor({
+      service: () => service,
+      settings: settings as unknown as SettingsStore,
+      featureFlagEnabled,
+    });
+    const ctx = context(events);
+
+    const opened = await service.openSession({ url: 'https://course.example.edu/lecture1?token=abc' });
+    const sharedState = await service.shareTab({
+      sessionId: opened.id,
+      chatSessionId: 'session-1',
+      tabIds: ['tab-course', 'tab-paper'],
+    });
+    expect(sharedState.sharedTabs?.map(item => item.tabId)).toEqual(['tab-course', 'tab-paper']);
+
+    const listRes = await executor.execute(call('browser_tabs', { action: 'list' }), ctx);
+    expect(listRes.success, String(listRes.error)).toBe(true);
+    const listedTabs = (listRes.output as { tabs: Array<{ tabId: string; url: string; origin: string }> }).tabs;
+    expect(listedTabs.map(t => t.tabId)).toEqual(['tab-course', 'tab-paper']);
+    expect(listedTabs[0]?.url).toBe('https://course.example.edu');
+    expect(listedTabs[1]?.url).toBe('https://arxiv.org');
+
+    const switchPaper = await executor.execute(call('browser_tabs', { action: 'switch', tab_id: 'tab-paper' }), ctx);
+    expect(switchPaper.success, String(switchPaper.error)).toBe(true);
+    expect(((switchPaper.output as { tab: { url: string } }).tab).url).toBe('https://arxiv.org');
+
+    const paperSnap = await executor.execute(call('browser_snapshot'), ctx);
+    expect(paperSnap.success, String(paperSnap.error)).toBe(true);
+    expect((paperSnap.output as { origin: string; tab_id: string }).origin).toBe('https://arxiv.org');
+    expect((paperSnap.output as { tab_id: string }).tab_id).toBe('tab-paper');
+
+    const switchPrivate = await executor.execute(call('browser_tabs', { action: 'switch', tab_id: 'tab-private' }), ctx);
+    expect(switchPrivate.success).toBe(false);
+    expect(String(switchPrivate.error)).toContain('BROWSER_UNAUTHORIZED');
   });
 });

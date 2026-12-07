@@ -44,12 +44,22 @@
 .notes-search-overlay-input-wrap input {
   min-width: 0;
   width: 100%;
+  min-height: 0;
+  height: auto;
+  padding: 0;
   border: 0;
+  box-shadow: none;
   outline: 0;
   color: hsl(var(--foreground));
   background: transparent;
   font: inherit;
-  font-size: 14px;
+  font-size: var(--font-size-base);
+}
+
+@media (width <= 767.98px), (pointer: coarse) {
+  .notes-search-overlay-input-wrap input {
+    font-size: 1rem;
+  }
 }
 
 .notes-search-overlay-input-wrap input::placeholder {
@@ -57,8 +67,7 @@
   opacity: 0.8;
 }
 
-.notes-search-overlay-clear,
-.notes-search-overlay-close {
+.notes-search-overlay-clear {
   width: 28px;
   height: 28px;
   padding: 0;
@@ -75,14 +84,12 @@
     color var(--notes-hover-transition, 120ms ease);
 }
 
-.notes-search-overlay-clear:hover,
-.notes-search-overlay-close:hover {
+.notes-search-overlay-clear:hover {
   color: hsl(var(--foreground));
   background: hsl(var(--accent));
 }
 
 .notes-search-overlay-clear:focus-visible,
-.notes-search-overlay-close:focus-visible,
 .notes-search-overlay-modes button:focus-visible,
 .notes-search-overlay-result:focus-visible,
 .notes-search-overlay-message button:focus-visible {
@@ -110,7 +117,7 @@
   color: hsl(var(--muted-foreground));
   background: transparent;
   font: inherit;
-  font-size: 12px;
+  font-size: var(--font-size-xs);
   cursor: pointer;
   transition:
     background-color var(--notes-hover-transition, 120ms ease),
@@ -126,7 +133,7 @@
 .notes-search-overlay-taghint {
   margin-left: auto;
   color: hsl(var(--muted-foreground) / 75%);
-  font-size: 11px;
+  font-size: var(--font-size-xs);
 }
 
 .notes-search-overlay-taghint code {
@@ -150,7 +157,7 @@
   align-items: center;
   flex: 0 0 auto;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--font-size-xs);
 }
 
 .notes-search-overlay-status:empty {
@@ -234,7 +241,7 @@
 }
 
 .notes-search-overlay-result-title {
-  font-size: 13px;
+  font-size: var(--font-size-ui);
   font-weight: 500;
 }
 
@@ -242,7 +249,7 @@
 .notes-search-overlay-result-snippet,
 .notes-search-overlay-result-type {
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: var(--font-size-xs);
 }
 
 .notes-search-overlay-result-path {
@@ -284,7 +291,7 @@
 .notes-search-overlay-group {
   padding: 8px 8px 3px;
   color: hsl(var(--muted-foreground) / 80%);
-  font-size: 10.5px;
+  font-size: var(--font-size-2xs);
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -351,13 +358,13 @@
   place-content: center;
   gap: 10px;
   color: hsl(var(--muted-foreground));
-  font-size: 13px;
+  font-size: var(--font-size-ui);
   text-align: center;
 }
 
 .notes-search-overlay-empty-hint {
   color: hsl(var(--muted-foreground) / 70%);
-  font-size: 11px;
+  font-size: var(--font-size-xs);
 }
 
 .notes-search-overlay-message {
@@ -370,7 +377,7 @@
   overflow-y: auto;
   padding: 8px 16px;
   color: hsl(var(--destructive));
-  font-size: 12px;
+  font-size: var(--font-size-xs);
   overflow-wrap: anywhere;
 }
 
@@ -407,7 +414,7 @@
   color: hsl(var(--muted-foreground));
   background: transparent;
   font: inherit;
-  font-size: 12px;
+  font-size: var(--font-size-xs);
   cursor: pointer;
   transition:
     background-color var(--notes-hover-transition, 120ms ease),
@@ -441,14 +448,14 @@
   flex: 0 0 auto;
   border-top: 1px solid hsl(var(--border));
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: var(--font-size-xs);
 }
 
 /* 触屏：结果行 / 模式切换 / 图标按钮放大到 ≥44px 触控目标 */
 @media (pointer: coarse) {
   /* <16px 输入框在 iOS 聚焦时触发页面自动缩放（输入行本身已 46px 高） */
   .notes-search-overlay-input-wrap input {
-    font-size: 16px;
+    font-size: 1rem;
   }
 
   .notes-search-overlay-result {
@@ -456,19 +463,18 @@
   }
 
   /* 44×44 命中区，负 margin 抵消占位（同 tab 关闭钮范式），视觉图标保持小 */
-  .notes-search-overlay-clear,
-  .notes-search-overlay-close {
-    width: 44px;
-    height: 44px;
+  .notes-search-overlay-clear {
+    width: var(--touch-target-size, 44px);
+    height: var(--touch-target-size, 44px);
     margin: -8px;
   }
 
   .notes-search-overlay-modes button {
-    height: 44px;
+    height: var(--touch-target-size, 44px);
   }
 
   .notes-search-overlay-message button {
-    min-height: 44px;
+    min-height: var(--touch-target-size, 44px);
     height: auto;
   }
 
@@ -508,7 +514,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .notes-search-overlay-clear,
-  .notes-search-overlay-close,
   .notes-search-overlay-input-wrap,
   .notes-search-overlay-modes button,
   .notes-search-overlay-result,

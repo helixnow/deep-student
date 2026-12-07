@@ -77,6 +77,7 @@ import {
 } from './tableEnhancements';
 import { canonicalDocumentPlugin } from '../canonicalDocument';
 import { crepeExecuteCommand, crepeCommandBindingsPlugin } from '../commandRegistry';
+import { preprocessMarkdownForCrepe, sanitizeGfmTableMathPipes } from '../crepeMarkdownSanitizer';
 import { installMilkdownCtxCompat } from '../milkdownCtxCompat';
 import type { CrepePluginsOptions } from './options';
 import './transclusion/transclusion.css';
@@ -97,6 +98,7 @@ export {
   escapeTableMathLatex,
   escapeUnescapedPipesInTableMath,
   MATH_LIVE_PREVIEW_PLUGIN_KEY,
+  sanitizeGfmTableMathPipes,
   TABLE_ENHANCEMENTS_PLUGIN_KEY,
   transclusionPluginKey,
 };
@@ -313,7 +315,7 @@ export const applyCrepePlugins = (
   entries: readonly SlotEntry<EditorExtensionContribution>[] = officialEditorExtensionEntries,
   onError: EditorContributionError = ignoreErrors,
   purpose: EditorPurpose = 'editor',
-  wave2Host?: Wave2CrepeEnhancementsOptions & { onCleanupReady?: (cleanup: () => void) => void },
+  studyHost?: CrepeStudyEnhancementsOptions & { onCleanupReady?: (cleanup: () => void) => void },
 ): void => {
   // RUST-FIX(RF-W18-diff-extension-purpose): omitted purposes means ['editor'].
   const groups = resolveEditorExtensionGroups(
@@ -355,101 +357,17 @@ export const applyCrepePlugins = (
       }
     });
   }
-  if (wave2Host) {
-    const cleanup = applyWave2CrepeEnhancements(crepe, {
-      ...wave2Host,
-      pluginsOptions: wave2Host.pluginsOptions ?? options,
+  if (studyHost) {
+    const cleanup = applyCrepeStudyEnhancements(crepe, {
+      ...studyHost,
+      pluginsOptions: studyHost.pluginsOptions ?? options,
       purpose,
     });
-    wave2Host.onCleanupReady?.(cleanup);
+    studyHost.onCleanupReady?.(cleanup);
   }
 };
 
-/**
- * 仅对真正的 GFM 表格块（含对齐分隔行 `| --- |`）执行表格行内公式竖线转义，
- * 严禁改动普通正文段落中的绝对值 `$|x|$` 或围栏代码块中的内容。
- */
-const GFM_TABLE_DELIMITER_LINE_RE = /^\s*\|?(?:\s*:?-{1,}:?\s*\|)+\s*:?-{1,}:?\s*\|?\s*$/;
-
-export function sanitizeGfmTableMathPipes(markdown: string): string {
-  if (!markdown || !markdown.includes('|') || !markdown.includes('$')) {
-    return markdown;
-  }
-
-  const lineEnding = markdown.includes('\r\n') ? '\r\n' : '\n';
-  const lines = markdown.split(/\r?\n/);
-  const inCodeFence = new Array<boolean>(lines.length).fill(false);
-  let activeFence: string | null = null;
-  let hasTableDelimiter = false;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]!;
-      if (!activeFence) {
-        activeFence = marker[0]!.repeat(marker.length);
-      } else if (line.trimStart().startsWith(activeFence)) {
-        activeFence = null;
-      }
-      inCodeFence[i] = true;
-      continue;
-    }
-    if (activeFence) {
-      inCodeFence[i] = true;
-      continue;
-    }
-    if (GFM_TABLE_DELIMITER_LINE_RE.test(line)) {
-      hasTableDelimiter = true;
-    }
-  }
-
-  if (!hasTableDelimiter) {
-    return markdown;
-  }
-
-  const isTableCandidateLine = (idx: number): boolean => {
-    if (idx < 0 || idx >= lines.length || inCodeFence[idx]) return false;
-    const trimmed = lines[idx]!.trim();
-    return trimmed.length > 0 && trimmed.includes('|');
-  };
-
-  let changed = false;
-  let cursor = 0;
-  const outputLines = [...lines];
-
-  while (cursor < lines.length) {
-    if (!isTableCandidateLine(cursor)) {
-      cursor += 1;
-      continue;
-    }
-    let end = cursor;
-    let blockHasDelimiter = false;
-    while (end < lines.length && isTableCandidateLine(end)) {
-      if (GFM_TABLE_DELIMITER_LINE_RE.test(lines[end]!)) {
-        blockHasDelimiter = true;
-      }
-      end += 1;
-    }
-    // GFM 表格至少包含表头行 + 分隔行（分隔行不能是块的第 0 行）
-    if (blockHasDelimiter && end - cursor >= 2 && !GFM_TABLE_DELIMITER_LINE_RE.test(lines[cursor]!)) {
-      const blockText = lines.slice(cursor, end).join(lineEnding);
-      const sanitizedBlock = escapeUnescapedPipesInTableMath(blockText);
-      if (sanitizedBlock !== blockText) {
-        changed = true;
-        const replaced = sanitizedBlock.split(/\r?\n/);
-        for (let k = 0; k < replaced.length && cursor + k < end; k += 1) {
-          outputLines[cursor + k] = replaced[k]!;
-        }
-      }
-    }
-    cursor = end;
-  }
-
-  return changed ? outputLines.join(lineEnding) : markdown;
-}
-
-export interface Wave2CrepeEnhancementsOptions {
+export interface CrepeStudyEnhancementsOptions {
   /** 当前笔记 ID（或惰性读取函数），用于透视嵌入自循环守卫与表格列宽缓存命名空间 */
   noteId?: string | (() => string | null | undefined);
   /** 当前笔记标题（或惰性读取函数），用于标题级自循环守卫 */
@@ -537,7 +455,7 @@ function matchCandidateForTransclusion(
 }
 
 function buildLayerSafeTransclusionOptions(
-  config: Wave2CrepeEnhancementsOptions,
+  config: CrepeStudyEnhancementsOptions,
 ): TransclusionPluginOptions | null {
   const runtimeExtras = config.pluginsOptions as
     | (CrepePluginsOptions & { transclusion?: boolean | TransclusionPluginOptions })
@@ -623,7 +541,6 @@ function buildLayerSafeTransclusionOptions(
       !query.heading &&
       !query.blockId
     ) {
-      console.error('[DIAG-SELF-CYCLE]', { query, resolvedId, resolvedTitle });
       return {
         noteId: resolvedId,
         title: resolvedTitle,
@@ -705,7 +622,7 @@ function wrapPluginWithManagedCleanup(
 }
 
 /**
- * 将第二波三大核心增强插件（`transclusion` 原位透视嵌入、`mathLivePreview` 行内公式实时预览与 IME 守卫、
+ * 将三大核心学习增强插件（`transclusion` 原位透视嵌入、`mathLivePreview` 行内公式实时预览与 IME 守卫、
  * `tableEnhancements` GFM 表格列宽拖拽 / 竖线转义保护 / 空表防崩）挂载到 Crepe 实例，并返回同步幂等清理句柄。
  *
  * 设计要点：
@@ -715,9 +632,9 @@ function wrapPluginWithManagedCleanup(
  *   的 GFM 表格时均在 Remark 切分单元格前无损转义为 `\vert`；
  * - 所有 `MutationObserver` 与捕获期监听器在组件卸载或 `crepe.destroy()` 时同步幂等释放，零残留泄漏。
  */
-export function applyWave2CrepeEnhancements(
+export function applyCrepeStudyEnhancements(
   crepe: Crepe,
-  config: Wave2CrepeEnhancementsOptions = {},
+  config: CrepeStudyEnhancementsOptions = {},
 ): () => void {
   const purpose = config.purpose ?? 'editor';
   if (purpose !== 'editor' || typeof crepe.editor?.config !== 'function') {
@@ -746,11 +663,14 @@ export function applyWave2CrepeEnhancements(
   };
 
   crepe.editor.config((ctx) => {
+    (ctx as typeof ctx & { __dsProtectTableMathPipes?: boolean }).__dsProtectTableMathPipes = protectTableMathPipes;
     if (typeof ctx.isInjected !== 'function') return;
 
-    if (protectTableMathPipes && ctx.isInjected(defaultValueCtx)) {
+    if (ctx.isInjected(defaultValueCtx)) {
       ctx.update(defaultValueCtx, (prevDefault) =>
-        typeof prevDefault === 'string' ? sanitizeGfmTableMathPipes(prevDefault) : prevDefault,
+        typeof prevDefault === 'string'
+          ? preprocessMarkdownForCrepe(prevDefault, { protectTableMathPipes })
+          : prevDefault,
       );
     }
 
@@ -759,12 +679,19 @@ export function applyWave2CrepeEnhancements(
     ctx.update(editorStateOptionsCtx, (prevStateOpts) => (stateOptions) => {
       const resolved = prevStateOpts(stateOptions);
 
-      if (protectTableMathPipes && ctx.isInjected(parserCtx)) {
+      if (ctx.isInjected(parserCtx)) {
         ctx.update(parserCtx, (baseParser) => {
-          const flagged = baseParser as ((md: string) => ProseNode) & { __dsTablePipeProtected?: boolean };
-          if (flagged.__dsTablePipeProtected) return baseParser;
+          const flagged = baseParser as ((md: string) => ProseNode) & {
+            __dsTablePipeProtected?: boolean;
+            __dsCanonicalPreprocessed?: boolean;
+          };
+          if (flagged.__dsCanonicalPreprocessed || flagged.__dsTablePipeProtected) return baseParser;
           const wrappedParser = ((markdown: string) =>
-            baseParser(typeof markdown === 'string' ? sanitizeGfmTableMathPipes(markdown) : markdown)) as typeof flagged;
+            baseParser(
+              typeof markdown === 'string'
+                ? preprocessMarkdownForCrepe(markdown, { protectTableMathPipes })
+                : markdown,
+            )) as typeof flagged;
           wrappedParser.__dsTablePipeProtected = true;
           return wrappedParser;
         });
@@ -774,7 +701,7 @@ export function applyWave2CrepeEnhancements(
       const existingKeys = new Set(
         existingPlugins.map((p) => (p as unknown as { key?: string }).key).filter(Boolean),
       );
-      const wave2Plugins: Plugin[] = [];
+      const studyPlugins: Plugin[] = [];
 
       if (transclusionOpts) {
         const transclusionProse = wrapPluginWithManagedCleanup(
@@ -794,7 +721,7 @@ export function applyWave2CrepeEnhancements(
         );
         const keyName = (transclusionProse as unknown as { key?: string }).key;
         if (!keyName || !existingKeys.has(keyName)) {
-          wave2Plugins.push(transclusionProse);
+          studyPlugins.push(transclusionProse);
         }
       }
 
@@ -816,7 +743,7 @@ export function applyWave2CrepeEnhancements(
         );
         const keyName = (mathProse as unknown as { key?: string }).key;
         if (!keyName || !existingKeys.has(keyName)) {
-          wave2Plugins.push(mathProse);
+          studyPlugins.push(mathProse);
         }
       }
 
@@ -832,11 +759,11 @@ export function applyWave2CrepeEnhancements(
         );
         const keyName = (tableProse as unknown as { key?: string }).key;
         if (!keyName || !existingKeys.has(keyName)) {
-          wave2Plugins.push(tableProse);
+          studyPlugins.push(tableProse);
         }
       }
 
-      if (wave2Plugins.length === 0) {
+      if (studyPlugins.length === 0) {
         return resolved;
       }
 
@@ -847,10 +774,10 @@ export function applyWave2CrepeEnhancements(
         trackerIdx >= 0
           ? [
               ...existingPlugins.slice(0, trackerIdx),
-              ...wave2Plugins,
+              ...studyPlugins,
               ...existingPlugins.slice(trackerIdx),
             ]
-          : [...existingPlugins, ...wave2Plugins];
+          : [...existingPlugins, ...studyPlugins];
 
       if (ctx.isInjected(prosePluginsCtx)) {
         ctx.set(prosePluginsCtx, nextPlugins);

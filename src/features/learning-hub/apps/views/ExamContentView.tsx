@@ -20,6 +20,7 @@ import { AppMenu, AppMenuContent, AppMenuItem, AppMenuSeparator, AppMenuTrigger 
 import { DsDialog, DsDialogHeader, DsDialogTitle, DsDialogBody } from '@/components/ui/DsDialog';
 import { useMobileSubviewChrome } from '@/components/layout';
 import { dispatchTypedEvent } from '@/events';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { useVfsContextInject } from '../../hooks';
 import type { ContentViewProps } from '../UnifiedAppPanel';
 import {
@@ -383,7 +384,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
       emitExamSheetDebug('error', 'frontend:hook-state', `[ExamContentView] loadSessionDetail 失败: ${err}`, { sessionId });
       console.error('[ExamContentView] Failed to load session detail:', err);
       setSessionDetail(null);
-      setSessionDetailError(err instanceof Error ? err.message : String(err));
+      setSessionDetailError(getErrorMessage(err));
     }
   }, [sessionId]);
 
@@ -881,7 +882,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
         await mutation();
       } catch (err: unknown) {
         const normalized =
-          err instanceof Error ? err : new Error(typeof err === 'string' ? err : String(err));
+          err instanceof Error ? err : new Error(getErrorMessage(err));
         (normalized as Error & { __notified?: boolean }).__notified = true;
         showGlobalNotification('error', err, errorMessage);
         throw normalized;

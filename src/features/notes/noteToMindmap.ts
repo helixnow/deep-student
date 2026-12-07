@@ -12,6 +12,7 @@ import { createMindMap } from '@/features/mindmap/api/mindmapApi';
 import type { MindMapDocument, MindMapNode } from '@/features/mindmap/types';
 import { markdownListToNodes } from '@/features/mindmap/utils/pasteMarkdown';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { getErrorMessage } from '@/utils/errorUtils';
 
 type Translate = (key: string, defaultValue: string, options?: Record<string, unknown>) => string;
 
@@ -72,7 +73,7 @@ export async function generateMindmapFromNote(input: {
     doc = buildMindmapFromNoteMarkdown(input.markdown, title);
   } catch (error) {
     // 超深 / 超大大纲（解析器守卫抛错）
-    showGlobalNotification('error', tr('notes:generateMindmap.failedWithError', '生成思维导图失败：{{error}}', { error: String(error) }));
+    showGlobalNotification('error', tr('notes:generateMindmap.failedWithError', '生成思维导图失败：{{error}}', { error: getErrorMessage(error) }));
     return;
   }
   if (!doc) {
@@ -102,7 +103,7 @@ export async function generateMindmapFromNote(input: {
     dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'learning-hub', openResource: `/${mindmap.id}` });
   } catch (error) {
     showGlobalNotification('error', tr('notes:generateMindmap.failedWithError', '生成思维导图失败：{{error}}', {
-      error: error instanceof Error ? error.message : String(error),
+      error: getErrorMessage(error),
     }));
   }
 }

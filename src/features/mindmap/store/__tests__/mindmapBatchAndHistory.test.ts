@@ -38,7 +38,13 @@ vi.mock('@/components/UnifiedNotification', () => ({
 }));
 
 import { createMindMapStore, getCachedNodeIndex } from '../mindmapStore';
-import { removeDraftFromStorage, writeDraft } from '../mindmapDraftStorage';
+import {
+  readConflictSnapshot,
+  readDraft,
+  removeConflictSnapshot,
+  removeDraftFromStorage,
+  writeDraft,
+} from '../mindmapDraftStorage';
 import { traverseDFS } from '../../utils/node/traverse';
 
 function makeVfsMeta(id: string, updatedAt = '2026-12-06T12:00:00.000Z'): VfsMindMap {
@@ -119,7 +125,7 @@ function getNestedValue(obj: Record<string, unknown>, dottedKey: string): unknow
   }, obj);
 }
 
-describe('MindMap SOTA Wave 1 Contracts & Store Base', () => {
+describe('MindMap Batch Updates, History & Contracts Suite', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
@@ -443,7 +449,7 @@ describe('MindMap SOTA Wave 1 Contracts & Store Base', () => {
     expect(restoredIds).toEqual(['n_0_0', 'n_0_1', 'n_0_2', 'n_0_3', 'n_0_4']);
   });
 
-  it('defines all 45 SOTA Wave 1 i18n keys symmetrically in zh-CN and en-US with zero emojis', () => {
+  it('defines all 45 mindmap layout & style i18n keys symmetrically in zh-CN and en-US with zero emojis', () => {
     const requiredKeys = [
       'layouts.fishbone',
       'layouts.fishboneDesc',
@@ -511,5 +517,115 @@ describe('MindMap SOTA Wave 1 Contracts & Store Base', () => {
     expect(
       getNestedValue(enMindMap as unknown as Record<string, unknown>, 'toolbar.autoFoldBanner'),
     ).toContain('{{count}}');
+  });
+
+  it('[P0-1] preserves local draft & conflict slot across failed conflict reloads and supports saveConflictAsCopy (Keep Both)', async () => {
+    const mapId = 'mm_conflict_safe';
+    removeDraftFromStorage(mapId);
+    removeConflictSnapshot(mapId);
+
+    const store = createMindMapStore();
+    const initialDoc = buildDeepTreeDocument(2, 2, 1, 0);
+    getMindMapMock.mockResolvedValueOnce(makeVfsMeta(mapId, '2026-12-07T01:00:00.000Z'));
+    getMindMapContentMock.mockResolvedValueOnce(JSON.stringify(initialDoc));
+    await store.getState().loadMindMap(mapId);
+
+    // Local edits + persisted draft before conflict
+    store.getState().updateNode('root', { text: 'My Local Precious Draft' });
+    store.getState().setSpacingTier('spacious');
+    store.getState().saveDraftSync();
+    expect(readDraft(mapId)?.document.root.text).toBe('My Local Precious Draft');
+
+    // Scenario A: save() hits MINDMAP_UPDATE_CONFLICT AND loadMindMap fails (e.g. IPC error / crash mid-reload)
+    updateMindMapMock.mockRejectedValueOnce(
+      new Error('MINDMAP_UPDATE_CONFLICT: expected_updated_at=2026-12-07T01:00:00.000Z'),
+    );
+    getMindMapMock.mockRejectedValueOnce(new Error('IPC pipe disconnected during reload'));
+
+    const conflictSaveOk = await store.getState().save();
+    expect(conflictSaveOk).toBe(false);
+    // CRITICAL: Neither local draft nor persistent conflict slot may be deleted when loadMindMap failed!
+    expect(readDraft(mapId)?.document.root.text).toBe('My Local Precious Draft');
+    expect(readConflictSnapshot(mapId)?.document.root.text).toBe('My Local Precious Draft');
+    expect(store.getState().conflictSnapshot?.document.root.text).toBe('My Local Precious Draft');
+
+    // Simulate full browser restart -> fresh store instance loads server version and recovers conflictSnapshot from persistent conflict slot
+    const restartedStore = createMindMapStore();
+    const serverDoc = buildDeepTreeDocument(2, 2, 1, 0);
+    serverDoc.root.text = 'Remote Collaborator Version';
+    getMindMapMock.mockResolvedValueOnce(makeVfsMeta(mapId, '2026-12-07T02:00:00.000Z'));
+    getMindMapContentMock.mockResolvedValueOnce(JSON.stringify(serverDoc));
+
+    await restartedStore.getState().loadMindMap(mapId);
+    expect(restartedStore.getState().document.root.text).toBe('Remote Collaborator Version');
+    expect(restartedStore.getState().conflictSnapshot?.document.root.text).toBe('My Local Precious Draft');
+    expect(restartedStore.getState().conflictSnapshot?.spacingTier).toBe('spacious');
+
+    // Scenario B: Keep Both (saveConflictAsCopy) fails first -> conflict slot MUST stay intact
+    createMindMapMock.mockRejectedValueOnce(new Error('Disk temporarily busy'));
+    await expect(restartedStore.getState().saveConflictAsCopy()).rejects.toThrow('Disk temporarily busy');
+    expect(readConflictSnapshot(mapId)).not.toBeNull();
+    expect(restartedStore.getState().conflictSnapshot).not.toBeNull();
+
+    // Scenario C: Keep Both succeeds -> forks a new mindmap via createMindMap and THEN clears conflict slot
+    createMindMapMock.mockResolvedValueOnce(makeVfsMeta('mm_forked_copy', '2026-12-07T02:05:00.000Z'));
+    const forkedId = await restartedStore.getState().saveConflictAsCopy();
+    expect(forkedId).toBe('mm_forked_copy');
+    expect(createMindMapMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        title: expect.stringContaining('My Local Precious Draft'),
+        defaultView: 'mindmap',
+      }),
+    );
+    const savedCopyDoc = JSON.parse(
+      createMindMapMock.mock.calls[createMindMapMock.mock.calls.length - 1][0].content as string,
+    ) as MindMapDocument;
+    expect(savedCopyDoc.root.text).toBe('My Local Precious Draft');
+    expect(savedCopyDoc.meta?.renderConfig?.spacingTier).toBe('spacious');
+    expect(readConflictSnapshot(mapId)).toBeNull();
+    expect(restartedStore.getState().conflictSnapshot).toBeNull();
+
+    removeDraftFromStorage(mapId);
+    removeConflictSnapshot(mapId);
+  });
+
+  it('[P1-4] strips untouched transient initial auto-folds when saving unrelated edits while preserving explicit user collapse toggles', async () => {
+    const mapId = 'mm_transient_autofold';
+    removeDraftFromStorage(mapId);
+    const store = createMindMapStore();
+    const hugeDoc = buildDeepTreeDocument(10, 5, 5, 6); // 1,811 nodes, 0 manual folds
+
+    getMindMapMock.mockResolvedValueOnce(makeVfsMeta(mapId, '2026-12-07T03:00:00.000Z'));
+    getMindMapContentMock.mockResolvedValueOnce(JSON.stringify(hugeDoc));
+    await store.getState().loadMindMap(mapId);
+
+    // Live memory view auto-folded all 250 depth-3 branches
+    expect(store.getState().autoFoldedInitialCount).toBe(1811);
+    expect(getCachedNodeIndex(store.getState().document.root).nodeById.get('n_0_0_0')?.collapsed).toBe(true);
+
+    // User edits ONLY root title and explicitly toggles n_0_0_0 (expand) + n_0_0_1 (expand then re-collapse intentionally)
+    store.getState().updateNode('root', { text: 'Edited Huge Root' });
+    store.getState().toggleCollapse('n_0_0_0'); // now explicitly expanded (false)
+    store.getState().toggleCollapse('n_0_0_1'); // expand
+    store.getState().toggleCollapse('n_0_0_1'); // explicitly re-collapse (true)
+
+    updateMindMapMock.mockResolvedValueOnce(makeVfsMeta(mapId, '2026-12-07T03:01:00.000Z'));
+    const ok = await store.getState().save();
+    expect(ok).toBe(true);
+
+    const persistedJson = JSON.parse(
+      updateMindMapMock.mock.calls[updateMindMapMock.mock.calls.length - 1][1].content as string,
+    ) as MindMapDocument;
+
+    let persistedCollapsedCount = 0;
+    traverseDFS(persistedJson.root, (node) => {
+      if (node.collapsed === true) persistedCollapsedCount += 1;
+    });
+    // ONLY the 1 branch explicitly collapsed by the user (n_0_0_1) is persisted as collapsed:true;
+    // the remaining 248 untouched auto-folded branches stay unfolded!
+    expect(persistedCollapsedCount).toBe(1);
+    expect(getCachedNodeIndex(persistedJson.root).nodeById.get('n_0_0_1')?.collapsed).toBe(true);
+    expect(getCachedNodeIndex(persistedJson.root).nodeById.get('n_2_0_0')?.collapsed).toBeUndefined();
+    removeDraftFromStorage(mapId);
   });
 });

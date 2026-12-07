@@ -41,8 +41,65 @@ export type BrowserLearningAction = 'ask_ai' | 'save_to_note' | 'create_flashcar
 export interface BrowserLearningActionPayload {
   action: BrowserLearningAction;
   selectionText: string;
+  selectionMarkdown?: string;
+  highlightUrl?: string;
   pageUrl: string;
   pageTitle: string;
+}
+
+export type BrowserVideoControlAction = 'inspect' | 'seek' | 'set_rate' | 'toggle_play' | 'play' | 'pause';
+
+export interface BrowserVideoControlOptions {
+  action?: BrowserVideoControlAction;
+  timeSec?: number;
+  playbackRate?: number;
+}
+
+export interface BrowserVideoControlResult {
+  ok: boolean;
+  found: boolean;
+  hasVideo: boolean;
+  action: BrowserVideoControlAction;
+  currentTime: number;
+  duration: number | null;
+  paused: boolean;
+  playbackRate: number;
+  muted?: boolean;
+  videoWidth: number;
+  videoHeight: number;
+  rect?: { x: number; y: number; width: number; height: number } | null;
+  contentRect?: { x: number; y: number; width: number; height: number } | null;
+  activeCaptionText: string;
+  pageUrl?: string;
+  pageTitle?: string;
+  canonicalTimestampUrl?: string;
+  reason?: string;
+}
+
+export interface BrowserCaptureVideoMomentOptions {
+  quality?: number;
+  maxWidth?: number;
+  hideOverlayChrome?: boolean;
+}
+
+export interface BrowserCaptureVideoMomentResult {
+  ok: boolean;
+  hasVideo?: boolean;
+  imageDataUrl: string;
+  dataBase64?: string;
+  mimeType?: 'image/png' | 'image/jpeg';
+  currentTime: number;
+  duration: number | null;
+  paused?: boolean;
+  playbackRate?: number;
+  pageUrl: string;
+  pageTitle: string;
+  canonicalTimestampUrl?: string;
+  activeCaptionText: string;
+  width?: number;
+  height?: number;
+  reason?: string;
+  error?: string;
 }
 
 export type WindowOpenMode = 'managed_tab' | 'preserve_opener';
@@ -170,17 +227,122 @@ export function isBrowserPermissionAllowed(permission: string, agentControlled: 
   return BROWSER_ALLOWED_PERMISSIONS.has(permission);
 }
 
-/** 构造原生右键学习菜单事件载荷（剥离首尾空白并限制过长选区）。 */
+/**
+ * 严格按 W3C Text Fragments 规范编码片段文本：
+ * 在 `encodeURIComponent` 基础上，强制将字面 `-` 转 `%2D`、`,` 转 `%2C`、`&` 转 `%26`。
+ */
+export function encodeTextFragmentComponent(text: string): string {
+  return encodeURIComponent(text)
+    .replace(/-/g, '%2D')
+    .replace(/,/g, '%2C')
+    .replace(/&/g, '%26');
+}
+
+function alignFragmentPrefix(raw: string, maxChars = 32): string {
+  const collapsed = raw.replace(/\s+/g, ' ');
+  if (collapsed.trim() === '') return '';
+  const trailingSpace = /\s$/.test(collapsed);
+  let slice = collapsed.length > maxChars ? collapsed.slice(collapsed.length - maxChars) : collapsed;
+  if (collapsed.length > maxChars) {
+    const prevChar = collapsed[collapsed.length - maxChars - 1] ?? '';
+    if (prevChar !== '' && !/\s/.test(prevChar) && !/^\s/.test(slice)) {
+      const spaceIdx = slice.indexOf(' ');
+      if (spaceIdx >= 0 && spaceIdx < slice.length - 1) {
+        slice = slice.slice(spaceIdx + 1);
+      }
+    }
+  }
+  const trimmed = slice.trim();
+  if (trimmed === '') return '';
+  return trailingSpace ? `${trimmed} ` : trimmed;
+}
+
+function alignFragmentSuffix(raw: string, maxChars = 32): string {
+  const collapsed = raw.replace(/\s+/g, ' ');
+  if (collapsed.trim() === '') return '';
+  const leadingSpace = /^\s/.test(collapsed);
+  let slice = collapsed.length > maxChars ? collapsed.slice(0, maxChars) : collapsed;
+  if (collapsed.length > maxChars) {
+    const nextChar = collapsed[maxChars] ?? '';
+    if (nextChar !== '' && !/\s/.test(nextChar) && !/\s$/.test(slice)) {
+      const lastSpace = slice.lastIndexOf(' ');
+      if (lastSpace > 0) {
+        slice = slice.slice(0, lastSpace);
+      }
+    }
+  }
+  const trimmed = slice.trim();
+  if (trimmed === '') return '';
+  return leadingSpace ? ` ${trimmed}` : trimmed;
+}
+
+/**
+ * 生成 W3C Scroll-To-Text-Fragment (`#:~:text=[prefix-,]textStart[,textEnd][,-suffix]`) 精确深链。
+ */
+export function buildW3cTextFragmentUrl(
+  pageUrl: string,
+  selectionText: string,
+  prefix = '',
+  suffix = '',
+): string {
+  const base = pageUrl.trim();
+  const cleanSelection = selectionText.replace(/\s+/g, ' ').trim();
+  if (base === '' || cleanSelection === '') return base;
+  if (!/^https?:\/\//i.test(base)) return base;
+
+  const hashIdx = base.indexOf('#');
+  const withoutFragmentDirective =
+    hashIdx >= 0 ? base.replace(/:~:text=[^&]*/g, '').replace(/#$/, '') : base;
+
+  const alignedPrefix = alignFragmentPrefix(prefix, 32).trim();
+  const alignedSuffix = alignFragmentSuffix(suffix, 32).trim();
+
+  let targetSpec = '';
+  if (cleanSelection.length <= 140) {
+    targetSpec = encodeTextFragmentComponent(cleanSelection);
+  } else {
+    let startPart = cleanSelection.slice(0, 64);
+    const startSpace = startPart.lastIndexOf(' ');
+    if (startSpace >= 24) startPart = startPart.slice(0, startSpace);
+    let endPart = cleanSelection.slice(cleanSelection.length - 64);
+    const endSpace = endPart.indexOf(' ');
+    if (endSpace >= 0 && endSpace <= 40) endPart = endPart.slice(endSpace + 1);
+    targetSpec = `${encodeTextFragmentComponent(startPart.trim())},${encodeTextFragmentComponent(endPart.trim())}`;
+  }
+
+  const parts: string[] = [];
+  if (alignedPrefix !== '') parts.push(`${encodeTextFragmentComponent(alignedPrefix)}-`);
+  parts.push(targetSpec);
+  if (alignedSuffix !== '') parts.push(`-${encodeTextFragmentComponent(alignedSuffix)}`);
+
+  const directive = `:~:text=${parts.join(',')}`;
+  if (withoutFragmentDirective.includes('#')) {
+    return `${withoutFragmentDirective}${directive}`;
+  }
+  return `${withoutFragmentDirective}#${directive}`;
+}
+
+/** 构造原生右键学习菜单事件载荷（剥离首尾空白并限制过长选区，可选附带无损公式 Markdown 与 W3C 深链）。 */
 export function buildLearningContextMenuPayload(
   action: BrowserLearningAction,
   selectionText: string,
   pageUrl: string,
   pageTitle: string,
+  extras?: {
+    selectionMarkdown?: string;
+    highlightUrl?: string;
+  },
 ): BrowserLearningActionPayload {
+  const trimmedSelection = selectionText.trim().slice(0, 8_000);
+  const trimmedUrl = pageUrl.trim();
+  const trimmedMarkdown = typeof extras?.selectionMarkdown === 'string' ? extras.selectionMarkdown.trim().slice(0, 12_000) : '';
+  const trimmedHighlight = typeof extras?.highlightUrl === 'string' ? extras.highlightUrl.trim() : '';
   return {
     action,
-    selectionText: selectionText.trim().slice(0, 8_000),
-    pageUrl: pageUrl.trim(),
+    selectionText: trimmedSelection,
+    ...(trimmedMarkdown !== '' ? { selectionMarkdown: trimmedMarkdown } : {}),
+    ...(trimmedHighlight !== '' ? { highlightUrl: trimmedHighlight } : {}),
+    pageUrl: trimmedUrl,
     pageTitle: pageTitle.trim().slice(0, 300),
   };
 }
@@ -239,11 +401,35 @@ export interface BrowserNetworkEntry {
   timestamp: number;
 }
 
+export type BrowserScreenshotRegion =
+  | [number, number, number, number]
+  | { x: number; y: number; width: number; height: number };
+
 export interface BrowserScreenshotOptions {
   fullPage?: boolean;
   annotate?: boolean;
   maxWidth?: number;
   quality?: number;
+  region?: BrowserScreenshotRegion;
+}
+
+export interface BrowserPageStabilityOptions {
+  timeoutMs?: number;
+  domSettleMs?: number;
+  networkQuietMs?: number;
+  layoutSettleMs?: number;
+  pollIntervalMs?: number;
+}
+
+export interface BrowserPageStabilityResult {
+  stable: boolean;
+  timedOut: boolean;
+  elapsedMs: number;
+  signals: {
+    domSettled: boolean;
+    inflightNetworkSettled: boolean;
+    layoutSettled: boolean;
+  };
 }
 
 export interface BrowserWaitOptions {
@@ -371,6 +557,7 @@ export interface BrowserSurfaceLike {
   pressKey?(options: BrowserPressKeyOptions): Promise<unknown>;
   selectOption?(options: BrowserSelectOptionOptions): Promise<unknown>;
   waitFor?(options: BrowserWaitOptions): Promise<unknown>;
+  waitForStability?(options?: BrowserPageStabilityOptions): Promise<BrowserPageStabilityResult>;
   extractContent?(options: BrowserExtractOptions): Promise<unknown>;
   listTabs?(): Promise<BrowserTabInfo[]>;
   newTab?(options: { url?: string; active?: boolean }): Promise<BrowserTabInfo>;
@@ -381,9 +568,10 @@ export interface BrowserSurfaceLike {
   promoteToInteractive?(): Promise<{ promoted: boolean; headless: boolean }>;
   remoteInput?(options: BrowserRemoteInputOptions): Promise<unknown>;
   setDownloadPolicy?(policy: BrowserDownloadPolicy): void;
+  cancelDownload?(options: { url?: string | null; filename?: string | null; savePath?: string | null }): boolean;
   /** Windows 模态弹窗专用静帧占位钩子（仅限 `modalOnly: true`，不用于轻量菜单）。 */
   setModalPlaceholder?(options: BrowserModalPlaceholderOptions): Promise<BrowserModalPlaceholderResult>;
-  /** W2 CDP 能力转发：JS 对话框处置、Overlay 目标高亮、语义校验、模态框检测、区域截图与坐标反查。 */
+  /** CDP 能力转发：JS 对话框处置、Overlay 目标高亮、语义校验、模态框检测、区域截图与坐标反查。 */
   handleDialog?(options: { accept: boolean; promptText?: string }): Promise<unknown>;
   highlightRef?(ref: string): Promise<unknown>;
   hideHighlight?(sessionId?: string): Promise<void>;
@@ -391,10 +579,13 @@ export interface BrowserSurfaceLike {
   hasNewModalDialog?(prevDialogCount?: number): Promise<unknown>;
   captureRegion?(rect: LogicalRect, options?: { quality?: number; maxWidth?: number }): Promise<BrowserScreenshotResult>;
   getNodeForLocation?(x: number, y: number): Promise<unknown>;
-  /** W3 私网防护能力转发：端口级 Loopback / 精确内网 origin 授权管理。 */
+  /** 私网防护能力转发：端口级 Loopback / 精确内网 origin 授权管理。 */
   grantLocalAccess?(origin: string, scope: 'loopback' | 'local'): unknown;
   revokeLocalAccess?(origin: string): boolean;
   listLocalAccessGrants?(): unknown[];
+  /** HTML5 `<video>` 零反爬网课控制与去弹幕纯净截帧原语。 */
+  videoControl?(options: BrowserVideoControlOptions): Promise<BrowserVideoControlResult>;
+  captureVideoMoment?(options?: BrowserCaptureVideoMomentOptions): Promise<BrowserCaptureVideoMomentResult>;
   /** browser 插件推送的 Agent 控制开关与 http 策略（形状非法时抛错）。 */
   setAgentNavigationPolicy(policy: unknown): void;
   /** 插件侧 preflight 的 DNS：与外壳导航拦截共用同一解析器、超时与 busy 语义。 */
@@ -422,6 +613,100 @@ export function translateAxLiteScrollOptions(options: {
 }
 
 const WINDOWS_RESERVED_FILENAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+export const BLOCKED_EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.exe',
+  '.dmg',
+  '.pkg',
+  '.msi',
+  '.msp',
+  '.msix',
+  '.appx',
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.psm1',
+  '.psd1',
+  '.sh',
+  '.bash',
+  '.zsh',
+  '.csh',
+  '.ksh',
+  '.fish',
+  '.dll',
+  '.sys',
+  '.drv',
+  '.ocx',
+  '.cpl',
+  '.so',
+  '.dylib',
+  '.app',
+  '.com',
+  '.scr',
+  '.vbs',
+  '.vbe',
+  '.js',
+  '.jse',
+  '.mjs',
+  '.cjs',
+  '.wsf',
+  '.wsh',
+  '.jar',
+  '.jnlp',
+  '.py',
+  '.pyc',
+  '.pyo',
+  '.pyw',
+  '.rb',
+  '.pl',
+  '.php',
+  '.crx',
+  '.xpi',
+  '.wasm',
+  '.apk',
+  '.ipa',
+  '.deb',
+  '.rpm',
+  '.appimage',
+  '.run',
+  '.command',
+  '.workflow',
+  '.action',
+  '.applescript',
+  '.scpt',
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.shtml',
+  '.mhtml',
+  '.svg',
+  '.hta',
+  '.chm',
+  '.hlp',
+  '.lnk',
+  '.url',
+  '.desktop',
+  '.webloc',
+  '.reg',
+  '.inf',
+  '.pif',
+  '.scf',
+  '.gadget',
+  '.iso',
+  '.img',
+  '.vhd',
+  '.vhdx',
+]);
+
+/** 判断下载文件名是否为高危可执行/脚本扩展名（用于 will-download 落盘前硬拦截）。 */
+export function isBlockedExecutableFilename(rawFilename: string): boolean {
+  const base = rawFilename.split(/[/\\]/).pop() ?? '';
+  const cleaned = base.replace(/[\s.]+$/, '').toLowerCase();
+  const dotIdx = cleaned.lastIndexOf('.');
+  if (dotIdx <= 0) return false;
+  const ext = cleaned.slice(dotIdx);
+  return BLOCKED_EXECUTABLE_EXTENSIONS.has(ext);
+}
 
 /** 清洗下载文件名：去掉路径分隔符、控制字符、前导点与非法字符，避免路径穿越或平台非法名。 */
 export function sanitizeDownloadFilename(rawFilename: string): string {
@@ -771,7 +1056,32 @@ function parseScreenshotOptions(args: Record<string, unknown>): BrowserScreensho
     options.quality = args.quality;
     hasOption = true;
   }
+  if (Array.isArray(args.region) && args.region.length === 4 && args.region.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    options.region = [args.region[0]!, args.region[1]!, args.region[2]!, args.region[3]!];
+    hasOption = true;
+  } else if (typeof args.region === 'object' && args.region !== null && !Array.isArray(args.region)) {
+    const r = args.region as Record<string, unknown>;
+    if (
+      typeof r.x === 'number' && Number.isFinite(r.x) &&
+      typeof r.y === 'number' && Number.isFinite(r.y) &&
+      typeof r.width === 'number' && Number.isFinite(r.width) &&
+      typeof r.height === 'number' && Number.isFinite(r.height)
+    ) {
+      options.region = { x: r.x, y: r.y, width: r.width, height: r.height };
+      hasOption = true;
+    }
+  }
   return hasOption ? options : undefined;
+}
+
+function isLoopbackOriginHost(origin: string): boolean {
+  try {
+    const parsed = new URL(origin.includes('://') ? origin : `http://${origin}`);
+    const host = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    return host === 'localhost' || host === '::1' || host === '127.0.0.1' || host.startsWith('127.');
+  } catch {
+    return false;
+  }
 }
 
 function requireCapability<T>(fn: T | undefined, op: string): T {
@@ -1030,6 +1340,13 @@ export async function handleBrowserShellRequest(
       surface.setDownloadPolicy?.({ agentOwned: args.agentOwned, artifactDir });
       return null;
     }
+    case 'browser.cancelDownload': {
+      const url = typeof args.url === 'string' && args.url.trim() !== '' ? args.url.trim() : null;
+      const filename = typeof args.filename === 'string' && args.filename.trim() !== '' ? args.filename.trim() : null;
+      const savePath = typeof args.savePath === 'string' && args.savePath.trim() !== '' ? args.savePath.trim() : null;
+      const cancelled = surface.cancelDownload?.({ url, filename, savePath }) ?? false;
+      return { cancelled };
+    }
     case 'browser.setModalPlaceholder': {
       const setModalPlaceholder = requireCapability(surface.setModalPlaceholder, op).bind(surface);
       if (typeof args.active !== 'boolean') {
@@ -1091,14 +1408,30 @@ export async function handleBrowserShellRequest(
       const getNodeForLocation = requireCapability(surface.getNodeForLocation, op).bind(surface);
       return getNodeForLocation(requireFiniteNumber(args.x, 'x'), requireFiniteNumber(args.y, 'y'));
     }
+    case 'browser.waitForStability': {
+      const waitForStability = requireCapability(surface.waitForStability, op).bind(surface);
+      const stabilityOptions: BrowserPageStabilityOptions = {
+        ...(typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) ? { timeoutMs: args.timeoutMs } : {}),
+        ...(typeof args.domSettleMs === 'number' && Number.isFinite(args.domSettleMs) ? { domSettleMs: args.domSettleMs } : {}),
+        ...(typeof args.networkQuietMs === 'number' && Number.isFinite(args.networkQuietMs) ? { networkQuietMs: args.networkQuietMs } : {}),
+        ...(typeof args.layoutSettleMs === 'number' && Number.isFinite(args.layoutSettleMs) ? { layoutSettleMs: args.layoutSettleMs } : {}),
+        ...(typeof args.pollIntervalMs === 'number' && Number.isFinite(args.pollIntervalMs) ? { pollIntervalMs: args.pollIntervalMs } : {}),
+      };
+      return waitForStability(stabilityOptions);
+    }
     case 'browser.grantLocalAccess': {
       const grantLocalAccess = requireCapability(surface.grantLocalAccess, op).bind(surface);
       const origin = requireString(args, 'origin');
-      const scope = requireString(args, 'scope');
-      if (scope !== 'loopback' && scope !== 'local') {
-        throw new Error('browser shell op argument scope must be loopback or local');
+      const rawScope = requireString(args, 'scope');
+      let resolvedScope: 'loopback' | 'local';
+      if (rawScope === 'loopback' || rawScope === 'local') {
+        resolvedScope = rawScope;
+      } else if (rawScope === 'session' || rawScope === 'once') {
+        resolvedScope = isLoopbackOriginHost(origin) ? 'loopback' : 'local';
+      } else {
+        throw new Error('browser shell op argument scope must be loopback, local, session, or once');
       }
-      return grantLocalAccess(origin, scope);
+      return grantLocalAccess(origin, resolvedScope);
     }
     case 'browser.revokeLocalAccess': {
       const revokeLocalAccess = requireCapability(surface.revokeLocalAccess, op).bind(surface);
@@ -1107,6 +1440,49 @@ export async function handleBrowserShellRequest(
     case 'browser.listLocalAccessGrants': {
       const listLocalAccessGrants = requireCapability(surface.listLocalAccessGrants, op).bind(surface);
       return listLocalAccessGrants();
+    }
+    case 'browser.videoControl': {
+      const videoControl = requireCapability(surface.videoControl, op).bind(surface);
+      const rawAction = args.action === undefined ? 'inspect' : requireString(args, 'action');
+      const allowedActions: readonly BrowserVideoControlAction[] = [
+        'inspect',
+        'seek',
+        'set_rate',
+        'toggle_play',
+        'play',
+        'pause',
+      ];
+      if (!(allowedActions as readonly string[]).includes(rawAction)) {
+        throw new Error('browser shell op argument action must be inspect, seek, set_rate, toggle_play, play, or pause');
+      }
+      const controlOpts: BrowserVideoControlOptions = {
+        action: rawAction as BrowserVideoControlAction,
+      };
+      if (args.timeSec !== undefined) {
+        controlOpts.timeSec = requireFiniteNumber(args.timeSec, 'timeSec');
+      } else if (rawAction === 'seek') {
+        throw new Error('browser shell op argument timeSec must be a finite number for seek');
+      }
+      if (args.playbackRate !== undefined) {
+        controlOpts.playbackRate = requireFiniteNumber(args.playbackRate, 'playbackRate');
+      } else if (rawAction === 'set_rate') {
+        throw new Error('browser shell op argument playbackRate must be a finite number for set_rate');
+      }
+      return videoControl(controlOpts);
+    }
+    case 'browser.captureVideoMoment': {
+      const captureVideoMoment = requireCapability(surface.captureVideoMoment, op).bind(surface);
+      const momentOpts: BrowserCaptureVideoMomentOptions = {};
+      if (typeof args.quality === 'number' && Number.isFinite(args.quality)) {
+        momentOpts.quality = args.quality;
+      }
+      if (typeof args.maxWidth === 'number' && Number.isFinite(args.maxWidth)) {
+        momentOpts.maxWidth = args.maxWidth;
+      }
+      if (typeof args.hideOverlayChrome === 'boolean') {
+        momentOpts.hideOverlayChrome = args.hideOverlayChrome;
+      }
+      return captureVideoMoment(momentOpts);
     }
     case 'browser.setAgentNavigationPolicy':
       surface.setAgentNavigationPolicy(args);

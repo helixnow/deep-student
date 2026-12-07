@@ -10,10 +10,12 @@ import UnifiedSourcePanel, {
   canAutoJumpCitationItem,
   isLocalMarkdownSource,
   resolveMediaJumpTarget,
+  resolvePdfJumpSourceId,
 } from '../../../../components/panels/UnifiedSourcePanel';
 import { citationEvents } from '../../../../utils/citationEvents';
 import { MEDIA_REF_OPEN_EVENT } from '@/features/learning-hub/apps/views/media/mediaRefEvents';
 import type { UnifiedSourceBundle, UnifiedSourceItem } from '../../../../components/panels/sourceTypes';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { ContentBlock } from '../../content';
 import { CitationSourceContext, type CitationSourceResolver } from '../../../../utils/citationSourceContext';
 import type { Block } from '../../../../core/types/block';
@@ -338,6 +340,85 @@ describe('Gap S1: Precision Citation Hover & 1-Click Jump', () => {
     } finally {
       document.removeEventListener(MEDIA_REF_OPEN_EVENT, onMedia);
       window.removeEventListener('CHAT_OPEN_ATTACHMENT_PREVIEW', onPreview);
+    }
+  });
+
+  it('dispatches 1-based pdf-ref:open (pageIndex + 1) for res_, doc_, UUID, and resourceType=pdf sources instead of losing page number', () => {
+    const resPdfItem = makeItem({
+      id: 'item-res-pdf',
+      title: 'Linear-Algebra-Notes.pdf',
+      sourceId: 'res_pdf_42',
+      resourceType: 'pdf',
+      pageIndex: 0, // 0-based page 0 -> 1-based pageNumber 1
+      snippet: 'Theorem 1.1: Symmetric matrices have real eigenvalues.',
+      typeIndex: 1,
+    });
+    const uuidPdfItem = makeItem({
+      id: 'item-uuid-pdf',
+      title: 'DeepLearningBook',
+      sourceId: '550e8400-e29b-41d4-a716-446655440000',
+      resourceType: 'pdf',
+      pageIndex: 11, // 0-based page 11 -> 1-based pageNumber 12
+      snippet: 'Chapter 2 covers linear dependence and span.',
+      typeIndex: 2,
+    });
+
+    expect(resolvePdfJumpSourceId(resPdfItem, { sourceId: 'res_pdf_42', resourceType: 'pdf' })).toBe(
+      'res_pdf_42',
+    );
+    expect(
+      resolvePdfJumpSourceId(uuidPdfItem, {
+        sourceId: '550e8400-e29b-41d4-a716-446655440000',
+        resourceType: 'pdf',
+      }),
+    ).toBe('550e8400-e29b-41d4-a716-446655440000');
+    expect(
+      canAutoJumpCitationItem(uuidPdfItem, {
+        sourceId: '550e8400-e29b-41d4-a716-446655440000',
+        resourceType: 'pdf',
+      }),
+    ).toBe(true);
+
+    const bundle: UnifiedSourceBundle = {
+      total: 2,
+      groups: [
+        {
+          group: 'rag',
+          providerId: 'local_rag',
+          providerLabel: 'Local RAG',
+          count: 2,
+          items: [resPdfItem, uuidPdfItem],
+        },
+      ],
+    };
+
+    const pdfEvents: CustomEvent[] = [];
+    const disposePdfOpen = registerEventEntries([
+      {
+        target: 'document',
+        type: 'pdf-ref:open',
+        listener: (e: Event) => pdfEvents.push(e as CustomEvent),
+      },
+    ]);
+
+    try {
+      render(<UnifiedSourcePanel data={bundle} messageId="msg-pdf-1based" />);
+
+      citationEvents.emit({ type: 'rag', index: 1, messageId: 'msg-pdf-1based' });
+      expect(pdfEvents).toHaveLength(1);
+      expect(pdfEvents[0].detail).toMatchObject({
+        sourceId: 'res_pdf_42',
+        pageNumber: 1,
+      });
+
+      citationEvents.emit({ type: 'rag', index: 2, messageId: 'msg-pdf-1based' });
+      expect(pdfEvents).toHaveLength(2);
+      expect(pdfEvents[1].detail).toMatchObject({
+        sourceId: '550e8400-e29b-41d4-a716-446655440000',
+        pageNumber: 12,
+      });
+    } finally {
+      disposePdfOpen();
     }
   });
 });

@@ -4,6 +4,7 @@ import { CheckCircle } from '@phosphor-icons/react';
 import { dstu } from '@/dstu';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DsButton } from '@/components/ui/DsButton';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { learningPropsFromMetadata, localCalendarDate, readNoteLearningProps } from '../noteLearningProps';
 import { NOTE_REVIEW_INTERVALS, rescheduleNoteReview } from '../noteReviewSchedule';
 
@@ -116,7 +117,7 @@ export const NotesReviewCheckinBanner: React.FC<NotesReviewCheckinBannerProps> =
             'error',
             t('notes:learning.review_done.failed', {
               defaultValue: '更新复习计划失败：{{error}}',
-              error: error instanceof Error ? error.message : String(error),
+              error: getErrorMessage(error),
             }),
           );
         })

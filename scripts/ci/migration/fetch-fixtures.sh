@@ -13,9 +13,9 @@
 # Sources, in priority order:
 #   1. Checked-in fixtures at tests/fixtures/migration-upgrade/ (small,
 #      public cases; currently optional).
-#   2. Private archive downloaded from $MIGRATION_FIXTURE_URL, authenticated
-#      with optional $MIGRATION_FIXTURE_TOKEN (Bearer), integrity-pinned by
-#      required $MIGRATION_FIXTURE_SHA256.
+#   2. External fixture archive downloaded from $MIGRATION_FIXTURE_URL,
+#      authenticated with optional $MIGRATION_FIXTURE_TOKEN (Bearer),
+#      integrity-pinned by required $MIGRATION_FIXTURE_SHA256.
 #
 # Modes:
 #   --mode skip     missing secrets => exit 0 with fixtures_available=false
@@ -80,7 +80,7 @@ if [[ -d "${LOCAL_FIXTURES}/${TIER}" ]] && [[ -n "$(ls -A "${LOCAL_FIXTURES}/${T
   exit 0
 fi
 
-# ── Source 2: private archive ───────────────────────────────────────────────
+# ── Source 2: remote fixture archive ────────────────────────────────────────
 if [[ -z "${MIGRATION_FIXTURE_URL:-}" ]]; then
   if [[ "$MODE" == "require" ]]; then
     echo "::error::MIGRATION_FIXTURE_URL is not configured and no checked-in fixtures exist." \

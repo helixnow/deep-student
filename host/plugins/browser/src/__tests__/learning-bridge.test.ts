@@ -91,6 +91,65 @@ describe('sanitizeVisibleMarkdown', () => {
     expect(cleaned).not.toContain('HIDDEN_FONT_ZERO_MARKER');
     expect(cleaned).not.toContain('HIDDEN_COMMENT_MARKER');
   });
+
+  it('removes hidden HTML5 void elements without /> without swallowing page body and blocks entity-quote style bypasses', () => {
+    const html = `
+      <article>
+        <meta name="csrf" content="token" hidden>
+        <link rel="preload" href="/font.woff2" aria-hidden="true">
+        <base href="https://example.edu/" hidden>
+        <img src="/spacer.gif" aria-hidden="true">
+        <input type="text" value="trap" style="display:none">
+        <br aria-hidden="true">
+        <hr style="opacity:0">
+        <wbr hidden>
+        <source src="/a.mp4" hidden>
+        <track src="/a.vtt" hidden>
+        <embed src="/x" style="visibility:hidden">
+        <param name="autoplay" value="false" hidden>
+        <area shape="rect" href="/x" hidden>
+        <col span="1" style="display:none">
+        <div style="font-family: &quot;Inter&quot;; display:none">ENTITY_QUOTE_BYPASS_PAYLOAD</div>
+        <div title="visible hidden word"><h2>Preserved Heading</h2><p>Full visible lecture content survives intact.</p></div>
+      </article>
+    `;
+
+    const cleaned = sanitizeVisibleMarkdown({ html });
+    expect(cleaned).toContain('## Preserved Heading');
+    expect(cleaned).toContain('Full visible lecture content survives intact.');
+    expect(cleaned).not.toContain('ENTITY_QUOTE_BYPASS_PAYLOAD');
+  });
+
+  it('restores LaTeX formulas inside HTML tables with pipe->\\vert and newline folding while keeping <pre><code> untouched', () => {
+    const html = `
+      <article>
+        <table>
+          <tr><th>Metric</th><th>Definition</th></tr>
+          <tr>
+            <td>Bayes | Posterior</td>
+            <td>
+              <math><annotation encoding="application/x-tex">P(A | B) = \\frac{|A \\cap B|}{|B|}</annotation></math>
+            </td>
+          </tr>
+          <tr>
+            <td>L2 Norm</td>
+            <td>
+              <span class="katex-display"><math><annotation encoding="application/x-tex">\\|x\\|_2 =\n\\sqrt{\\sum_{i=1}^n |x_i|^2}</annotation></math></span>
+            </td>
+          </tr>
+        </table>
+        <pre><code class="language-ts">const literal = "@@DS_MATH_0@@";</code></pre>
+      </article>
+    `;
+
+    const cleaned = sanitizeVisibleMarkdown({ html });
+    expect(cleaned).not.toMatch(/@@DS_(?:TABLE|CODE)_\d+@@/);
+    expect(cleaned).toContain('| Metric | Definition |');
+    expect(cleaned).toContain('Bayes \\| Posterior');
+    expect(cleaned).toContain('$P(A \\vert B) = \\frac{\\vert A \\cap B\\vert}{\\vert B\\vert}$');
+    expect(cleaned).toContain('$\\Vert x\\Vert_2 = \\sqrt{\\sum_{i=1}^n \\vert x_i\\vert^2}$');
+    expect(cleaned).toContain('```ts\nconst literal = "@@DS_MATH_0@@";\n```');
+  });
 });
 
 import { createHash } from 'node:crypto';
@@ -110,6 +169,7 @@ import {
 import {
   TRUST_ORIGIN_WEB_UNTRUSTED,
   importDownloadToVfs,
+  resolveAssociatedAcademicPdfUrl,
   saveActivePageToVfs,
 } from '../learning-bridge.ts';
 
@@ -128,12 +188,24 @@ function createMockVfsHarness() {
       storeBlob: (_c: SqlExecutor, _dir: string, data: Uint8Array) => ({
         hash: createHash('sha256').update(data).digest('hex'),
       }),
-      decrementRef: () => undefined,
-      cleanupBlob: () => undefined,
+      decrementRef: vi.fn(() => undefined),
+      cleanupBlob: vi.fn(() => undefined),
     },
     files: {
       getBySha256: (_c: SqlExecutor, sha256: string) => filesBySha.get(sha256) ?? null,
       getFile: (_c: SqlExecutor, id: string) => filesById.get(id) ?? null,
+      purgeFile: vi.fn((_c: SqlExecutor, _blobsDir: string, fileId: string) => {
+        const existing = filesById.get(fileId);
+        if (existing) {
+          filesById.delete(fileId);
+          filesBySha.delete(existing.sha256);
+          if (existing.resourceId) resourcesById.delete(existing.resourceId);
+        }
+      }),
+      deleteFile: vi.fn((_c: SqlExecutor, fileId: string) => {
+        const existing = filesById.get(fileId);
+        if (existing) existing.status = 'deleted';
+      }),
       createFileWithDocDataInFolderOutcome: (
         _c: SqlExecutor,
         sha256: string,
@@ -276,7 +348,47 @@ describe('saveActivePageToVfs', () => {
     const extra = resource.metadata?.extra as Record<string, unknown>;
     expect(extra.trust_origin).toBe('web_untrusted');
     expect(extra.doi).toBe('10.48550/arXiv.1706.03762');
+    expect(extra.pdfUrl).toBe('https://arxiv.org/pdf/1706.03762.pdf');
+    expect(res.academicMetadata?.pdfUrl).toBe('https://arxiv.org/pdf/1706.03762.pdf');
     expect(h.events.some(([ev]) => ev === 'dstu:change')).toBe(true);
+  });
+
+  it('derives Tier-1 and Tier-2 academic PDF URLs across arXiv, ACL Anthology, OpenReview, bioRxiv/medRxiv, and PMC while blocking loopback PDFs', () => {
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://arxiv.org/abs/2401.12345v2',
+    })).toEqual({
+      pdfUrl: 'https://arxiv.org/pdf/2401.12345v2.pdf',
+      source: 'tier2',
+      inferredDoi: '10.48550/arXiv.2401.12345',
+    });
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://arxiv.org/html/2401.12345v1',
+    }).pdfUrl).toBe('https://arxiv.org/pdf/2401.12345v1.pdf');
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://aclanthology.org/2024.acl-long.1/',
+    }).pdfUrl).toBe('https://aclanthology.org/2024.acl-long.1.pdf');
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://openreview.net/forum?id=VtmBAGCN7o',
+    }).pdfUrl).toBe('https://openreview.net/pdf?id=VtmBAGCN7o');
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://www.biorxiv.org/content/10.1101/2024.05.01.592001v2.abstract',
+    }).pdfUrl).toBe('https://www.biorxiv.org/content/10.1101/2024.05.01.592001v2.full.pdf');
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/',
+    }).pdfUrl).toBe('https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/pdf/');
+
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://dl.example.org/paper/42',
+      html: '<html><head><link rel="alternate" type="application/pdf" href="/paper/42.pdf"></head></html>',
+    })).toEqual({
+      pdfUrl: 'https://dl.example.org/paper/42.pdf',
+      source: 'tier1',
+      inferredDoi: null,
+    });
+    expect(resolveAssociatedAcademicPdfUrl({
+      pageUrl: 'https://dl.example.org/paper/42',
+      metaTags: [{ name: 'citation_pdf_url', content: 'http://127.0.0.1:8080/secret.pdf' }],
+    }).pdfUrl).toBeNull();
   });
 
   it('blocks loopback targets aligned with net-policy', async () => {
@@ -290,6 +402,73 @@ describe('saveActivePageToVfs', () => {
     });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.code).toBe('URL_BLOCKED');
+  });
+
+  it('catches syncResourceUnits exceptions and rolls back newly created VFS file without emitting events', async () => {
+    const h = createMockVfsHarness();
+    (h.unitBuilder.syncResourceUnits as ReturnType<typeof vi.fn>).mockImplementationOnce(() => {
+      throw new Error('SQLITE_BUSY: unit table locked');
+    });
+
+    const res = await saveActivePageToVfs(h.deps, {
+      url: 'https://arxiv.org/abs/2401.12345',
+      title: 'Rollback Paper',
+      html: '<article><p>Theorem body</p></article>',
+    });
+
+    expect(res).toEqual({
+      ok: false,
+      code: 'VFS_WRITE_FAILED',
+      error: 'SQLITE_BUSY: unit table locked',
+    });
+    expect(h.filesById.size).toBe(0);
+    expect(h.resourcesById.size).toBe(0);
+    expect(h.pendingCalls).toHaveLength(0);
+    expect(h.events).toHaveLength(0);
+  });
+
+  it('deduplicates unchanged webpages across different save timestamps while preserving savedAt in resource metadata', async () => {
+    let clockIso = '2026-12-07T01:00:00.000Z';
+    const h = createMockVfsHarness();
+    const createFileSpy = vi.spyOn(h.repos.files, 'createFileWithDocDataInFolderOutcome');
+    const updateMetaSpy = vi.spyOn(h.repos.resources, 'updateResourceMetadataWithConn');
+
+    const first = await saveActivePageToVfs({
+      ...h.deps,
+      now: () => new Date(clockIso),
+    }, {
+      url: 'https://arxiv.org/abs/2401.99999',
+      title: 'Deterministic Archive',
+      html: '<article><p>Stable theorem statement.</p></article>',
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.disposition).toBe('created');
+    expect(h.filesById.get(first.fileId)?.extractedText).not.toContain('saved_at:');
+    const extra = h.resourcesById.get(first.resourceId)?.metadata?.extra as Record<string, unknown>;
+    expect(extra.savedAt).toBe('2026-12-07T01:00:00.000Z');
+
+    createFileSpy.mockClear();
+    updateMetaSpy.mockClear();
+    (h.unitBuilder.syncResourceUnits as ReturnType<typeof vi.fn>).mockClear();
+    clockIso = '2026-12-07T09:45:12.789Z';
+
+    const second = await saveActivePageToVfs({
+      ...h.deps,
+      now: () => new Date(clockIso),
+    }, {
+      url: 'https://arxiv.org/abs/2401.99999',
+      title: 'Deterministic Archive',
+      html: '<article><p>Stable theorem statement.</p></article>',
+    });
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.disposition).toBe('deduplicated');
+    expect(second.fileId).toBe(first.fileId);
+    expect(second.resourceId).toBe(first.resourceId);
+    expect(createFileSpy).not.toHaveBeenCalled();
+    expect(updateMetaSpy).not.toHaveBeenCalled();
+    expect(h.unitBuilder.syncResourceUnits).not.toHaveBeenCalled();
   });
 });
 

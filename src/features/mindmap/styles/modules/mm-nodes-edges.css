@@ -510,4 +510,20 @@
   }
 }
 
+/* 遵循系统减少动态效果偏好 */
+@media (prefers-reduced-motion: reduce) {
+  .mm-root-node,
+  .mm-branch-node {
+    transition: none;
+  }
+
+  .mindmap-container .react-flow__node.agent-entering > *,
+  .mindmap-container .react-flow__node.agent-exiting > *,
+  .outline-node-row.agent-exiting,
+  .mindmap-container .react-flow__node.agent-updated::before,
+  .outline-node-row.agent-updated::before {
+    animation: none;
+  }
+}
+
 /* stylelint-enable selector-class-pattern */

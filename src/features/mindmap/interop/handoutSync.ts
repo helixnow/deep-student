@@ -8,6 +8,7 @@
  * - 未命中（笔记里新增的小节）：作为新节点挂到对应父节点下；
  * - 讲义未提及、但导图里仍存在的子节点：原样挂在末尾，绝不因为笔记删改而丢数据。
  */
+import i18n from 'i18next';
 import type { SemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { fnv1a64Hex, serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import type { CompoundMindMapNodeDraft } from '@/ui-kernel/services/mindmapHandoutBridge';
@@ -18,6 +19,12 @@ import type {
   MindMapImage,
   MindMapNode,
 } from '../types';
+import {
+  createImageSanitizeBudget,
+  isSafeImageSrc,
+  sanitizeNodeImages,
+  type ImageSanitizeBudget,
+} from '../utils/imageSanitize';
 import { generateNodeId } from '../utils/node/create';
 
 export interface MergeHandoutDraftOptions {
@@ -191,7 +198,9 @@ function buildExcerptSlots(
     const anchorUri = anchorKey(slot.anchor);
     const text = (slot.text ?? '').trim();
     const latex = (slot.latex ?? '').trim();
-    const imageDataUrl = slot.imageDataUrl?.trim();
+    const rawImageDataUrl = slot.imageDataUrl?.trim();
+    const imageDataUrl =
+      rawImageDataUrl && isSafeImageSrc(rawImageDataUrl) ? rawImageDataUrl : undefined;
     if (!text && !latex && !imageDataUrl) return;
     slots.push({
       id: `slot_${fnv1a64Hex(`${mindmapId}:${draftNode.id}:${index}:${anchorUri}`).slice(0, 12)}`,
@@ -207,15 +216,12 @@ function buildExcerptSlots(
   return slots;
 }
 
-function toImages(images: ReadonlyArray<{ src: string; name?: string }> | undefined): MindMapImage[] {
+function toImages(
+  images: ReadonlyArray<{ src: string; name?: string }> | undefined,
+  budget: ImageSanitizeBudget,
+): MindMapImage[] {
   if (!images?.length) return [];
-  const out: MindMapImage[] = [];
-  for (const image of images) {
-    const src = image.src?.trim();
-    if (!src) continue;
-    out.push(image.name?.trim() ? { src, name: image.name.trim() } : { src });
-  }
-  return out;
+  return sanitizeNodeImages(images, budget) ?? [];
 }
 
 function findProvenanceNodeId(
@@ -271,6 +277,10 @@ export function mergeHandoutDraftIntoMindMap(
   indexTree(document.root);
 
   const claimedIds = new Set<string>();
+  const imageBudget = createImageSanitizeBudget();
+  const fallbackNodeTitle =
+    i18n?.t?.('mindmap:handout.unnamedNode', { defaultValue: 'Untitled Node' }) ||
+    'Untitled Node';
   let updated = 0;
   let added = 0;
 
@@ -282,7 +292,7 @@ export function mergeHandoutDraftIntoMindMap(
 
   const createNode = (draftNode: CompoundMindMapNodeDraft, children: MindMapNode[]): MindMapNode => {
     added += 1;
-    const text = normalizeInlineText(draftNode.text) || '未命名节点';
+    const text = normalizeInlineText(draftNode.text) || fallbackNodeTitle;
     const node: MindMapNode = { id: generateNodeId(), text, children };
     const note = normalizeBlockText(draftNode.note);
     if (note) node.note = note;
@@ -296,7 +306,7 @@ export function mergeHandoutDraftIntoMindMap(
     const quote = normalizeBlockText(draftNode.excerptQuote);
     if (quote) node.excerptQuote = quote;
     if (draftNode.imageAssetId?.trim()) node.imageAssetId = draftNode.imageAssetId.trim();
-    const images = toImages(draftNode.images);
+    const images = toImages(draftNode.images, imageBudget);
     if (images.length > 0) node.images = images;
     return node;
   };

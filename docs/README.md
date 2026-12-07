@@ -33,6 +33,6 @@
 | :--- | :--- |
 | [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md) | 第三方开源软件许可证清单 |
 
-## 公开仓库文档规范
+## 文档目录规范
 
-本仓库仅收录**产品源码本体**与面向最终用户、外部贡献者的**必要公开文档**（由 `npm run check:public-surface` 自动校验）。内部研发方案、过程记录、运维配置与评测集请勿提交至本仓库。
+`docs/` 仅收录面向最终用户与开源贡献者的产品及开发文档，目录结构与相对链接完整性由 `npm run check:public-surface` 自动校验。

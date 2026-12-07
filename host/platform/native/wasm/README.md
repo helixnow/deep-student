@@ -40,8 +40,8 @@ Office build notes (2026-11-04 rebuild):
 
 `f7-native-wasm.wasm` is checked in as a binary and is **not rebuilt in this
 repository**: its Rust sources, `Cargo.toml` / `Cargo.lock` and build script were
-removed together with the rest of the Rust tree and remain only in git history
-(last present at commit `f2754050c`) and in the Rust edition repository.  The
+removed together with the rest of the Rust tree and remain in git history
+(last present at commit `f2754050c`).  The
 `Rust source` column and the build notes above are provenance for that binary.
 It was produced by rustc 1.98.1 (`toolchain.txt`); the sha256 is in
 `f7-native-wasm.wasm.sha256`.  The third-party crates compiled into it, with
@@ -80,7 +80,7 @@ so PCM and large results never travel through stdout.
 
 The synchronous `_start` cannot be interrupted mid-flight; `AbortSignal` and
 deadlines are observed at replay boundaries (Starlark) or before/after decode
-(audio).  See `migration/spec/F7-native.md` for the exact limitation.
+(audio).
 
 ## Loaders
 

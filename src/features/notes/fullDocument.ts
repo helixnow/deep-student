@@ -119,7 +119,13 @@ export function createFullDocumentApi(
         if (host.isWindowed()) throw new Error(i18n.t('notes:fullDocument.errors.write_unavailable'));
         if (!api.flushPendingSave) throw new Error(i18n.t('notes:fullDocument.errors.save_unavailable'));
         try {
-          if (!api.setMarkdown(canonical) || api.getMarkdown() !== canonical) throw new Error(i18n.t('notes:fullDocument.errors.not_applied'));
+          const setMarkdownWithHistory = api.setMarkdown as (
+            md: string,
+            opts?: { addToHistory?: boolean },
+          ) => boolean;
+          if (!setMarkdownWithHistory(canonical, { addToHistory: true }) || api.getMarkdown() !== canonical) {
+            throw new Error(i18n.t('notes:fullDocument.errors.not_applied'));
+          }
         } catch (error) {
           assertCurrent();
           api.setMarkdown(baseline.markdown);

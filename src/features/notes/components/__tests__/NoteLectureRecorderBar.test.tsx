@@ -6,6 +6,7 @@ import {
   buildLectureSynthesisPrompt,
   computeLectureSeekSeconds,
   createLectureTimelineTracker,
+  stripPendingLectureMediaRefs,
 } from '../../lectureAudioSync';
 import { NoteLectureRecorderBar } from '../NoteLectureRecorderBar';
 
@@ -108,10 +109,15 @@ describe('lectureAudioSync & NoteLectureRecorderBar', () => {
     expect(prompt).toContain('[01:04] 此处待复盘（上下文：柯西辅助函数构造）');
 
     const rebound = bindPendingLectureMediaRefs(
-      '重点见 [01:04 · 此处待复盘](mediaref://pending-lecture-audio?t=64)',
+      '重点见 [01:04 · 此处待复盘](mediaref://pending-lecture-audio?t=64) 与 [00:11 · 边界条件]',
       'file_lec_09',
     );
-    expect(rebound).toBe('重点见 [01:04 · 此处待复盘](mediaref://file_lec_09?t=64)');
+    expect(rebound).toBe(
+      '重点见 [01:04 · 此处待复盘](mediaref://file_lec_09?t=64) 与 [00:11 · 边界条件](mediaref://file_lec_09?t=11)',
+    );
+    expect(
+      stripPendingLectureMediaRefs('残留 [01:04 · 此处待复盘](mediaref://pending-lecture-audio?t=64)'),
+    ).toBe('残留 [01:04 · 此处待复盘]');
   });
 
   it('degrades safely when MediaRecorder is unavailable and disables recording without silent no-ops', async () => {
@@ -156,7 +162,7 @@ describe('lectureAudioSync & NoteLectureRecorderBar', () => {
     });
 
     const onInsertConfusedSpot = vi.fn();
-    const onFinishRecording = vi.fn();
+    const onFinishRecording = vi.fn(async () => ({ ok: true, savedAsset: true }));
 
     const { rerender } = render(
       <NoteLectureRecorderBar
@@ -194,8 +200,9 @@ describe('lectureAudioSync & NoteLectureRecorderBar', () => {
     fireEvent.click(screen.getByRole('button', { name: '标记困惑点' }));
     expect(onInsertConfusedSpot).toHaveBeenCalledTimes(1);
     expect(onInsertConfusedSpot.mock.calls[0]![0].spot.seekSeconds).toBe(8);
-    expect(onInsertConfusedSpot.mock.calls[0]![0].markdownLink).toContain(
-      '[00:08 · 此处待复盘](mediaref://pending-lecture-audio?t=8)',
+    expect(onInsertConfusedSpot.mock.calls[0]![0].markdownLink).toBe('[00:08 · 此处待复盘]');
+    expect(onInsertConfusedSpot.mock.calls[0]![0].markdownLink).not.toContain(
+      'pending-lecture-audio',
     );
 
     fireEvent.click(screen.getByRole('button', { name: '结束并整理' }));
@@ -207,5 +214,213 @@ describe('lectureAudioSync & NoteLectureRecorderBar', () => {
     expect(result.paragraphAnchors).toHaveLength(1);
     expect(result.paragraphAnchors[0].formattedTime).toBe('00:08');
     expect(stopTrackSpy).toHaveBeenCalled();
+  });
+
+  it('releases microphone tracks and discards buffered chunks immediately when bar closes, noteId switches, or getUserMedia resolves after close', async () => {
+    const stopTrackA = vi.fn();
+    const stopTrackLate = vi.fn();
+    let resolvePendingMedia: ((stream: unknown) => void) | null = null;
+    let callIndex = 0;
+
+    Object.defineProperty(globalThis, 'MediaRecorder', {
+      configurable: true,
+      writable: true,
+      value: MockMediaRecorder,
+    });
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      writable: true,
+      value: {
+        getUserMedia: vi.fn(() => {
+          callIndex += 1;
+          if (callIndex === 1) {
+            return Promise.resolve({ getTracks: () => [{ stop: stopTrackA }] });
+          }
+          if (callIndex === 2) {
+            return new Promise((resolve) => {
+              resolvePendingMedia = resolve;
+            });
+          }
+          return Promise.resolve({ getTracks: () => [{ stop: vi.fn() }] });
+        }),
+      },
+    });
+
+    const onFinishRecording = vi.fn();
+    const { rerender } = render(
+      <NoteLectureRecorderBar
+        open
+        noteId="note-a"
+        onClose={vi.fn()}
+        onFinishRecording={onFinishRecording}
+      />,
+    );
+
+    const startBtn = await screen.findByRole('button', { name: '开始课堂录音' });
+    await waitFor(() => expect(startBtn).not.toBeDisabled());
+    fireEvent.click(startBtn);
+    await screen.findByRole('button', { name: '标记困惑点' });
+
+    // Switching noteId while recording must immediately stop Note A's microphone track
+    rerender(
+      <NoteLectureRecorderBar
+        open={false}
+        noteId="note-b"
+        onClose={vi.fn()}
+        onFinishRecording={onFinishRecording}
+      />,
+    );
+    expect(stopTrackA).toHaveBeenCalledTimes(1);
+
+    // Reopen on Note B, start recording, then close bar BEFORE getUserMedia resolves
+    rerender(
+      <NoteLectureRecorderBar
+        open
+        noteId="note-b"
+        onClose={vi.fn()}
+        onFinishRecording={onFinishRecording}
+      />,
+    );
+    const startBtnB = await screen.findByRole('button', { name: '开始课堂录音' });
+    await waitFor(() => expect(startBtnB).not.toBeDisabled());
+    fireEvent.click(startBtnB);
+
+    rerender(
+      <NoteLectureRecorderBar
+        open={false}
+        noteId="note-b"
+        onClose={vi.fn()}
+        onFinishRecording={onFinishRecording}
+      />,
+    );
+
+    await act(async () => {
+      resolvePendingMedia?.({ getTracks: () => [{ stop: stopTrackLate }] });
+    });
+    expect(stopTrackLate).toHaveBeenCalledTimes(1);
+    expect(onFinishRecording).not.toHaveBeenCalled();
+  });
+
+  it('degrades honestly when no ASR transcript exists and uses parseable mediaref:// links for relative asset paths', async () => {
+    const { parseMediaRefHref } = await import('@/components/crepe/plugins/mediaRef/protocol');
+
+    const honestPrompt = buildLectureSynthesisPrompt({
+      roughOutlineMarkdown: '## 格林公式\n- 正向边界曲线规定',
+      transcriptText: '',
+      courseTitle: '高等数学（下）',
+      audioAssetId: 'notes_assets/note_1/lec_01.webm',
+      durationSeconds: 95,
+    });
+
+    expect(honestPrompt).toContain('未提供逐字语音转写文本');
+    expect(honestPrompt).toContain('严禁凭空编造');
+    expect(honestPrompt).not.toContain('【课堂录音转写稿】');
+    expect(honestPrompt).toContain('mediaref://notes_assets%2Fnote_1%2Flec_01.webm?t=');
+    expect(honestPrompt).not.toContain('[媒体@notes_assets/');
+
+    expect(parseMediaRefHref('mediaref://notes_assets%2Fnote_1%2Flec_01.webm?t=84')).toEqual({
+      resourceId: 'notes_assets/note_1/lec_01.webm',
+      seconds: 84,
+    });
+  });
+
+  it('retains encapsulated audio in pendingBlobRef when saveAsset fails, supports local backup download without URL leak, and clears only after retry succeeds', async () => {
+    Object.defineProperty(globalThis, 'MediaRecorder', {
+      configurable: true,
+      writable: true,
+      value: MockMediaRecorder,
+    });
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      writable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({
+          getTracks: () => [{ stop: vi.fn() }],
+        })),
+      },
+    });
+
+    const originalCreateObjectUrl = URL.createObjectURL;
+    const originalRevokeObjectUrl = URL.revokeObjectURL;
+    const createObjectUrlSpy = vi.fn(() => 'blob:ds-lecture-backup');
+    const revokeObjectUrlSpy = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: createObjectUrlSpy,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: revokeObjectUrlSpy,
+    });
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => undefined);
+
+    let attempt = 0;
+    const onFinishRecording = vi.fn(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return { ok: false, savedAsset: false, error: 'ENOSPC: disk full' };
+      }
+      return { ok: true, savedAsset: true, assetId: 'notes_assets/lec_recovered.webm' };
+    });
+
+    render(
+      <NoteLectureRecorderBar
+        open
+        noteId="note-recover"
+        liveMarkdown="# 概率论"
+        onClose={vi.fn()}
+        onFinishRecording={onFinishRecording}
+      />,
+    );
+
+    const startBtn = await screen.findByRole('button', { name: '开始课堂录音' });
+    await waitFor(() => expect(startBtn).not.toBeDisabled());
+    fireEvent.click(startBtn);
+
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: '结束并整理' }));
+    await waitFor(() => expect(onFinishRecording).toHaveBeenCalledTimes(1));
+
+    // Persistence failed -> pending audio is retained, retry & local backup buttons appear
+    const retryBtn = await screen.findByTestId('lecture-recorder-retry-btn');
+    const backupBtn = await screen.findByTestId('lecture-recorder-export-backup-btn');
+    expect(retryBtn).toBeInTheDocument();
+    expect(backupBtn).toBeInTheDocument();
+
+    // Local backup downloads blob and revokes object URL
+    fireEvent.click(backupBtn);
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+    act(() => {
+      vi.advanceTimersByTime(1_100);
+    });
+    expect(revokeObjectUrlSpy).toHaveBeenCalledWith('blob:ds-lecture-backup');
+
+    // Retry re-sends retained audioBlob and clears pending state once savedAsset: true
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect(onFinishRecording).toHaveBeenCalledTimes(2));
+    expect(onFinishRecording.mock.calls[1]![0].audioBlob).toBeInstanceOf(Blob);
+    await waitFor(() => {
+      expect(screen.queryByTestId('lecture-recorder-retry-btn')).toBeNull();
+      expect(screen.queryByTestId('lecture-recorder-export-backup-btn')).toBeNull();
+    });
+
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: originalCreateObjectUrl,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: originalRevokeObjectUrl,
+    });
   });
 });

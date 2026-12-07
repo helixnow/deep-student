@@ -17,9 +17,15 @@ vi.mock('../gates', async () => {
 
 import {
   BrowserApiError,
+  captureRegion,
+  captureVideoMoment,
+  captureViewportSnapshot,
   closeTab,
   extractContent,
   getHostFacts,
+  grantLocalAccess,
+  handleDialog,
+  importDownloadToVfs,
   listTabs,
   localizeBrowserGateMessage,
   newTab,
@@ -32,10 +38,12 @@ import {
   promoteToInteractive,
   releaseSurfaceFocus,
   remoteInput,
+  savePageToVfs,
   setSurfaceBounds,
   setSurfaceVisibility,
   switchTab,
   toBrowserApiError,
+  videoControl,
 } from '../browserApi';
 
 describe('browserApi contracts', () => {
@@ -337,5 +345,169 @@ describe('browserApi contracts', () => {
     const detailed =
       'Remote CDP browser is not configured for WebUI mode. Set DS_BROWSER_CDP_URL (http://127.0.0.1:9222) or enable DS_BROWSER_AUTO_LAUNCH=1.';
     expect(localizeBrowserGateMessage(detailed)).toBe(detailed);
+  });
+
+  it('captureViewportSnapshot calls browser_screenshot directly and captureRegion sends rect', async () => {
+    invokeMock
+      .mockResolvedValueOnce({
+        dataBase64: 'iVBORw0KGgo=',
+        mimeType: 'image/png',
+        width: 1280,
+        height: 720,
+      })
+      .mockResolvedValueOnce({
+        dataUrl: 'data:image/png;base64,AABB',
+        mimeType: 'image/png',
+        width: 240,
+        height: 160,
+      });
+
+    const viewport = await captureViewportSnapshot('bs_1');
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'browser_screenshot', {
+      sessionId: 'bs_1',
+      fullPage: false,
+      annotate: false,
+    });
+    expect(viewport).toMatchObject({
+      ok: true,
+      dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      width: 1280,
+      height: 720,
+    });
+
+    const region = await captureRegion('bs_1', { x: 10, y: 20, width: 240, height: 160 });
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'browser_capture_region', {
+      sessionId: 'bs_1',
+      rect: { x: 10, y: 20, width: 240, height: 160 },
+    });
+    expect(region).toMatchObject({
+      ok: true,
+      dataUrl: 'data:image/png;base64,AABB',
+      width: 240,
+      height: 160,
+    });
+  });
+
+  it('supports savePageToVfs path+bibtex, importDownloadToVfs, grantLocalAccess, and handleDialog', async () => {
+    invokeMock
+      .mockResolvedValueOnce({
+        ok: true,
+        resourceId: 'res_paper',
+        path: '/Papers/attention.md',
+        academicMetadata: { bibtex: '@article{vaswani2017attention}', doi: '10.48550/arXiv.1706.03762' },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        resourceId: 'res_pdf',
+        path: '/Downloads/lecture01.pdf',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        origin: 'http://localhost:8888',
+        scope: 'session',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        handled: true,
+      });
+
+    const saved = await savePageToVfs('bs_1');
+    expect(saved).toMatchObject({
+      ok: true,
+      resourceId: 'res_paper',
+      path: '/Papers/attention.md',
+      bibtex: '@article{vaswani2017attention}',
+      doi: '10.48550/arXiv.1706.03762',
+    });
+
+    const imported = await importDownloadToVfs('dl_1', 'folder_math');
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'browser_import_download_to_vfs', {
+      downloadId: 'dl_1',
+      folderId: 'folder_math',
+    });
+    expect(imported).toMatchObject({ ok: true, resourceId: 'res_pdf', path: '/Downloads/lecture01.pdf' });
+
+    const granted = await grantLocalAccess('http://localhost:8888', 'session');
+    expect(invokeMock).toHaveBeenNthCalledWith(3, 'browser_grant_local_access', {
+      origin: 'http://localhost:8888',
+      scope: 'session',
+    });
+    expect(granted).toMatchObject({ ok: true, origin: 'http://localhost:8888', scope: 'session' });
+
+    const dialog = await handleDialog('bs_1', true, 'ok');
+    expect(invokeMock).toHaveBeenNthCalledWith(4, 'browser_handle_dialog', {
+      sessionId: 'bs_1',
+      accept: true,
+      promptText: 'ok',
+    });
+    expect(dialog).toMatchObject({ ok: true, handled: true });
+  });
+
+  it('normalizes imageDataUrl + semanticMarkdown in captureRegion, pdfUrl in savePageToVfs, and videoControl/captureVideoMoment', async () => {
+    invokeMock
+      .mockResolvedValueOnce({
+        ok: true,
+        imageDataUrl: 'data:image/png;base64,FORMULA',
+        semanticMarkdown: '$$\\int u\\,dv = uv - \\int v\\,du$$',
+        rawTexList: ['\\int u\\,dv = uv - \\int v\\,du'],
+        nodeSummary: '<span class="katex-display">',
+        snappedRect: { x: 12, y: 24, width: 320, height: 64 },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        resourceId: 'res_arxiv',
+        path: '/Papers/arxiv.md',
+        academicMetadata: {
+          pdfUrl: 'https://arxiv.org/pdf/1706.03762.pdf',
+          bibtex: '@article{vaswani2017}',
+        },
+      })
+      .mockResolvedValueOnce({
+        has_video: true,
+        current_time: 125.5,
+        duration: 900,
+        paused: false,
+        playback_rate: 1.25,
+        active_caption_text: 'Attention weights sum to 1',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        imageDataUrl: 'data:image/jpeg;base64,FRAME',
+        currentTime: 128,
+        duration: 900,
+        pageUrl: 'https://www.bilibili.com/video/BV1xx411c7mD?p=2',
+        pageTitle: '线性代数第2讲',
+        activeCaptionText: '矩阵乘法不满足交换律',
+      });
+
+    const region = await captureRegion('bs_1', { x: 10, y: 20, width: 300, height: 60 });
+    expect(region).toMatchObject({
+      ok: true,
+      dataUrl: 'data:image/png;base64,FORMULA',
+      semanticMarkdown: '$$\\int u\\,dv = uv - \\int v\\,du$$',
+      rawTexList: ['\\int u\\,dv = uv - \\int v\\,du'],
+      nodeSummary: '<span class="katex-display">',
+      snappedRect: { x: 12, y: 24, width: 320, height: 64 },
+    });
+
+    const saved = await savePageToVfs('bs_1');
+    expect(saved.pdfUrl).toBe('https://arxiv.org/pdf/1706.03762.pdf');
+
+    const vState = await videoControl('bs_1', { action: 'inspect' });
+    expect(vState).toMatchObject({
+      hasVideo: true,
+      currentTime: 125.5,
+      playbackRate: 1.25,
+      activeCaptionText: 'Attention weights sum to 1',
+    });
+
+    const moment = await captureVideoMoment('bs_1', { hideOverlayChrome: true });
+    expect(moment).toMatchObject({
+      ok: true,
+      imageDataUrl: 'data:image/jpeg;base64,FRAME',
+      currentTime: 128,
+      pageUrl: 'https://www.bilibili.com/video/BV1xx411c7mD?p=2',
+      activeCaptionText: '矩阵乘法不满足交换律',
+    });
   });
 });

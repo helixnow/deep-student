@@ -82,11 +82,19 @@ describe('background residency wiring (real Electron + stub Host)', () => {
     let output = '';
     child.stdout.on('data', (chunk) => (output += String(chunk)));
     child.stderr.on('data', (chunk) => (output += String(chunk)));
-    const read = (): Entry[] => (existsSync(reportPath) ? (JSON.parse(readFileSync(reportPath, 'utf8')) as { log: Entry[] }).log : []);
+    const read = (tolerateTransient = false): Entry[] => {
+      if (!existsSync(reportPath)) return [];
+      try {
+        return (JSON.parse(readFileSync(reportPath, 'utf8')) as { log: Entry[] }).log;
+      } catch (error) {
+        if (tolerateTransient && error instanceof SyntaxError) return [];
+        throw error;
+      }
+    };
     const waitFor = async (what: string, predicate: (log: Entry[]) => boolean, ms = 30_000) => {
       const deadline = Date.now() + ms;
       for (;;) {
-        const log = read();
+        const log = read(true);
         if (predicate(log)) return log;
         if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}; log ${JSON.stringify(log)}; electron output:\n${output}`);
         await new Promise((resolve) => setTimeout(resolve, 100));

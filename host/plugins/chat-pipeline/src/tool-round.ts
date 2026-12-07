@@ -620,7 +620,7 @@ export class ToolRounds implements ToolRoundRunner {
         input: this.ports.gate.redactForDisplay(call.name, call.arguments), output: null, success: false, error: message };
     }
     if (init.cancellation?.aborted) throw new ChatV2Error('Cancelled');
-    taskAuditAfterTool(hook, admission, result, log);
+    taskAuditAfterTool(hook, admission, result, log, this.ports.gate);
     return result;
   }
 

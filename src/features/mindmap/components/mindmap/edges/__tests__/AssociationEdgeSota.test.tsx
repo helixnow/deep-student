@@ -81,7 +81,7 @@ function setupStoreWithAssociation() {
   return { store, assocId, nodeA, nodeB };
 }
 
-describe('AssociationEdge SOTA Wave 2 (Cubic Bezier Handles & Multi-Directional Arrows)', () => {
+describe('AssociationEdge (Cubic Bezier Handles & Multi-Directional Arrows)', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();

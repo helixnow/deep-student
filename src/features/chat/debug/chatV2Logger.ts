@@ -386,6 +386,7 @@ export const logError = (
 // =============================================================================
 
 function injectChatV2Debug() {
+  if (typeof window === 'undefined') return;
   (window as any).__chatV2Debug = {
     // 日志函数
     log: logChatV2,

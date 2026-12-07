@@ -6,6 +6,7 @@
  */
 
 import { invoke } from '@tauri-apps/api/core';
+import i18n from 'i18next';
 import type { DstuNode } from '@/dstu';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import type { AnchorEdgeUpsertInput, ExcerptContentKind } from '@/ui-kernel/contracts/interop';
@@ -92,22 +93,35 @@ export async function exportMindMapSelectionToHandoutNote(
   for (const node of selected.values()) visit(node);
   const validNodes = [...selected.values()].filter((node) => !descendantIds.has(node.id));
   if (validNodes.length === 0) {
-    throw new Error('未选择要导出为讲义的思维导图节点');
+    throw new Error(
+      i18n.t('mindmap:handout.noNodesSelected', {
+        defaultValue: 'No mind map nodes selected for handout export',
+      }),
+    );
   }
 
-  const suffix = (params.defaultNoteSuffix ?? '精读讲义').trim() || '精读讲义';
+  const defaultSuffix = i18n.t('mindmap:handout.defaultSuffix', {
+    defaultValue: 'Lecture Handout',
+  });
+  const defaultMapTitle = i18n.t('mindmap:handout.defaultMapTitle', {
+    defaultValue: 'Mind Map',
+  });
+  const shortMapTitle = i18n.t('mindmap:handout.shortMapTitle', {
+    defaultValue: 'Map',
+  });
+  const suffix = (params.defaultNoteSuffix ?? defaultSuffix).trim() || defaultSuffix;
   const rawRootInput: HandoutMindMapNodeInput =
     validNodes.length === 1
       ? toHandoutMindMapNodeInput(validNodes[0]!)
       : {
           id: 'handout_selection_root',
-          text: `${(params.mindmapTitle ?? '').trim() || '思维导图'} · ${suffix}`,
+          text: `${(params.mindmapTitle ?? '').trim() || defaultMapTitle} · ${suffix}`,
           children: validNodes.map(toHandoutMindMapNodeInput),
         };
 
   const baseTitleSource =
     validNodes.length === 1
-      ? `${validNodes[0]!.text || params.mindmapTitle || '导图'} · ${suffix}`
+      ? `${validNodes[0]!.text || params.mindmapTitle || shortMapTitle} · ${suffix}`
       : rawRootInput.text;
   const noteTitle = sanitizeHandoutNoteName(baseTitleSource, suffix);
 
@@ -153,7 +167,9 @@ export async function exportMindMapSelectionToHandoutNote(
       const errMessage =
         createResponse.error?.toUserMessage?.() ??
         createResponse.error?.message ??
-        '生成精读讲义失败';
+        i18n.t('mindmap:handout.createFailed', {
+          defaultValue: 'Failed to create lecture handout',
+        });
       throw new Error(errMessage);
     }
     createdNode = createResponse.value;
@@ -163,7 +179,11 @@ export async function exportMindMapSelectionToHandoutNote(
 
   const noteId = createdNode?.id;
   if (!noteId) {
-    throw new Error('生成精读讲义未返回有效笔记标识');
+    throw new Error(
+      i18n.t('mindmap:handout.invalidNoteId', {
+        defaultValue: 'Lecture handout creation did not return a valid note ID',
+      }),
+    );
   }
 
   const kernel = getAppKernel();

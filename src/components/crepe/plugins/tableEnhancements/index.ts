@@ -26,7 +26,13 @@ import { CellSelection } from '@milkdown/prose/tables';
 import type { EditorView } from '@milkdown/prose/view';
 import { $prose } from '@milkdown/kit/utils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import {
+  escapeTableMathLatex,
+  escapeUnescapedPipesInTableMath,
+} from '../../crepeMarkdownSanitizer';
 import './tableEnhancements.css';
+
+export { escapeTableMathLatex, escapeUnescapedPipesInTableMath };
 
 export const TABLE_ENHANCEMENTS_PLUGIN_KEY = new PluginKey('DS_TABLE_ENHANCEMENTS');
 
@@ -171,155 +177,6 @@ export function computeTableSignature(
   const nonEmptyHeaders = headerFingerprint.replace(/\|/g, '').length > 0;
   const keyBody = nonEmptyHeaders ? `${colCount}:${headerFingerprint}` : `${colCount}:idx-${tableIndex}`;
   return `${scopeId}::${keyBody}`;
-}
-
-/**
- * Escapes raw `|` and `\|` inside a LaTeX math expression so GFM table serialization
- * never splits table cells or unescapes norm bars (`\|` -> `\Vert`, `|` -> `\vert`).
- */
-export function escapeTableMathLatex(latex: string): string {
-  if (!latex || !latex.includes('|')) return latex;
-
-  let out = '';
-  for (let i = 0; i < latex.length; i += 1) {
-    const ch = latex[i]!;
-    if (ch === '\\') {
-      const next = latex[i + 1];
-      if (next === '\\') {
-        out += '\\\\';
-        i += 1;
-        continue;
-      }
-      if (next === '|') {
-        const after = latex[i + 2] ?? '';
-        out += /[A-Za-z]/.test(after) ? '\\Vert ' : '\\Vert';
-        i += 1;
-        continue;
-      }
-      if (next && /[A-Za-z]/.test(next)) {
-        let end = i + 1;
-        while (end < latex.length && /[A-Za-z]/.test(latex[end]!)) {
-          end += 1;
-        }
-        out += latex.slice(i, end);
-        i = end - 1;
-        continue;
-      }
-      if (next !== undefined) {
-        out += ch + next;
-        i += 1;
-        continue;
-      }
-      out += ch;
-      continue;
-    }
-
-    if (ch === '|') {
-      const after = latex[i + 1] ?? '';
-      out += /[A-Za-z]/.test(after) ? '\\vert ' : '\\vert';
-      continue;
-    }
-
-    out += ch;
-  }
-
-  return out;
-}
-
-function sanitizeTableMarkdownLine(line: string): string {
-  if (!line.includes('$') || !line.includes('|')) return line;
-  const trimmed = line.trim();
-  if (!trimmed.startsWith('|') && (trimmed.match(/\|/g)?.length ?? 0) < 2) {
-    return line;
-  }
-
-  let out = '';
-  let i = 0;
-  while (i < line.length) {
-    const ch = line[i]!;
-    if (ch === '`') {
-      let tickCount = 1;
-      while (line[i + tickCount] === '`') tickCount += 1;
-      const fence = '`'.repeat(tickCount);
-      const closeIdx = line.indexOf(fence, i + tickCount);
-      if (closeIdx < 0) {
-        out += line.slice(i);
-        break;
-      }
-      out += line.slice(i, closeIdx + tickCount);
-      i = closeIdx + tickCount;
-      continue;
-    }
-
-    if (ch === '\\' && i + 1 < line.length) {
-      out += line.slice(i, i + 2);
-      i += 2;
-      continue;
-    }
-
-    if (ch === '$') {
-      const isDouble = line[i + 1] === '$';
-      const delim = isDouble ? '$$' : '$';
-      const startContent = i + delim.length;
-      let searchFrom = startContent;
-      let closeIdx = -1;
-      while (searchFrom < line.length) {
-        const candidate = line.indexOf(delim, searchFrom);
-        if (candidate < 0) break;
-        if (line[candidate - 1] !== '\\') {
-          closeIdx = candidate;
-          break;
-        }
-        searchFrom = candidate + 1;
-      }
-      if (closeIdx > startContent) {
-        const inner = line.slice(startContent, closeIdx);
-        out += `${delim}${escapeTableMathLatex(inner)}${delim}`;
-        i = closeIdx + delim.length;
-        continue;
-      }
-    }
-
-    out += ch;
-    i += 1;
-  }
-
-  return out;
-}
-
-/**
- * Pure Markdown sanitizer that protects inline math expressions inside GFM table rows
- * from being split by unescaped `|` delimiters.
- */
-export function escapeUnescapedPipesInTableMath(markdown: string): string {
-  if (!markdown || !markdown.includes('|') || !markdown.includes('$')) {
-    return markdown;
-  }
-
-  const lineEnding = markdown.includes('\r\n') ? '\r\n' : '\n';
-  const lines = markdown.split(/\r?\n/);
-  let activeFence: string | null = null;
-  let changed = false;
-
-  const nextLines = lines.map((line) => {
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]!;
-      if (!activeFence) {
-        activeFence = marker[0]!.repeat(marker.length);
-      } else if (line.trimStart().startsWith(activeFence)) {
-        activeFence = null;
-      }
-      return line;
-    }
-    if (activeFence) return line;
-
-    const updated = sanitizeTableMarkdownLine(line);
-    if (updated !== line) changed = true;
-    return updated;
-  });
-
-  return changed ? nextLines.join(lineEnding) : markdown;
 }
 
 /**
@@ -694,6 +551,8 @@ export function attachTableEnhancementsHost(
   let isSyncing = false;
   let observer: MutationObserver | null = null;
   let activeDragCleanup: (() => void) | null = null;
+  let activePointerDrag = false;
+  let suppressCompatMouseUntil = 0;
   const trackedTables = new Set<HTMLTableElement>();
 
   const withObserverMuted = (fn: () => void): void => {
@@ -780,6 +639,7 @@ export function attachTableEnhancementsHost(
 
   const startResizeDrag = (
     event: PointerEvent | MouseEvent,
+    channel: 'pointer' | 'mouse',
     tableEl: HTMLTableElement,
     tableIndex: number,
     colIndex: number,
@@ -790,6 +650,8 @@ export function attachTableEnhancementsHost(
 
     event.preventDefault();
     event.stopPropagation();
+
+    activeDragCleanup?.();
 
     const existing = lookupCachedWidths(tableEl, tableIndex, cells);
     const measured = measureCurrentColumnWidths(cells, existing, fallbackPx);
@@ -802,8 +664,29 @@ export function attachTableEnhancementsHost(
 
     const doc = hostRoot.ownerDocument;
     const win = doc.defaultView ?? window;
+    const captureTarget =
+      gripEl ?? (event.target instanceof HTMLElement ? event.target : null);
+    const capturedPointerId =
+      channel === 'pointer' && 'pointerId' in event && typeof event.pointerId === 'number'
+        ? event.pointerId
+        : undefined;
+
+    if (channel === 'pointer') {
+      activePointerDrag = true;
+      suppressCompatMouseUntil = Date.now() + 500;
+      if (capturedPointerId !== undefined && captureTarget && typeof captureTarget.setPointerCapture === 'function') {
+        try {
+          captureTarget.setPointerCapture(capturedPointerId);
+        } catch {
+          // Ignore synthetic PointerEvent in headless DOM environments without active pointer table.
+        }
+      }
+    }
+
     hostRoot.classList.add(RESIZING_ACTIVE_CLASS);
     if (gripEl) gripEl.dataset.dragging = 'true';
+
+    let finished = false;
 
     const applyLive = (clientX: number): void => {
       const delta = clientX - startX;
@@ -816,15 +699,56 @@ export function attachTableEnhancementsHost(
     };
 
     const onMove = (moveEv: PointerEvent | MouseEvent): void => {
+      if (
+        capturedPointerId !== undefined
+        && 'pointerId' in moveEv
+        && typeof moveEv.pointerId === 'number'
+        && moveEv.pointerId !== capturedPointerId
+      ) {
+        return;
+      }
       applyLive(moveEv.clientX);
     };
 
     const finish = (endEv?: PointerEvent | MouseEvent): void => {
-      win.removeEventListener('pointermove', onMove as EventListener);
-      win.removeEventListener('mousemove', onMove as EventListener);
-      win.removeEventListener('pointerup', finish as EventListener);
-      win.removeEventListener('mouseup', finish as EventListener);
-      win.removeEventListener('pointercancel', finish as EventListener);
+      if (finished) return;
+      if (
+        endEv
+        && capturedPointerId !== undefined
+        && 'pointerId' in endEv
+        && typeof endEv.pointerId === 'number'
+        && endEv.pointerId !== capturedPointerId
+      ) {
+        return;
+      }
+      finished = true;
+
+      if (channel === 'pointer') {
+        win.removeEventListener('pointermove', onMove as EventListener);
+        win.removeEventListener('pointerup', finish as EventListener);
+        win.removeEventListener('pointercancel', finish as EventListener);
+        activePointerDrag = false;
+        suppressCompatMouseUntil = Date.now() + 250;
+        if (
+          capturedPointerId !== undefined
+          && captureTarget
+          && typeof captureTarget.releasePointerCapture === 'function'
+        ) {
+          try {
+            if (captureTarget.hasPointerCapture?.(capturedPointerId) ?? true) {
+              captureTarget.releasePointerCapture(capturedPointerId);
+            }
+          } catch {
+            // Ignore synthetic pointer release errors.
+          }
+        }
+      } else {
+        win.removeEventListener('mousemove', onMove as EventListener);
+        win.removeEventListener('mouseup', finish as EventListener);
+      }
+
+      win.removeEventListener('blur', onWindowAbort);
+      doc.removeEventListener('visibilitychange', onVisibilityChange);
       hostRoot.classList.remove(RESIZING_ACTIVE_CLASS);
       if (gripEl) delete gripEl.dataset.dragging;
       activeDragCleanup = null;
@@ -836,14 +760,45 @@ export function attachTableEnhancementsHost(
       commitColumnWidths(tableEl, tableIndex, cells, workingWidths);
     };
 
-    activeDragCleanup?.();
+    const onWindowAbort = (): void => {
+      finish();
+    };
+
+    const onVisibilityChange = (): void => {
+      if (doc.visibilityState === 'hidden') {
+        finish();
+      }
+    };
+
     activeDragCleanup = () => finish();
 
-    win.addEventListener('pointermove', onMove as EventListener);
-    win.addEventListener('mousemove', onMove as EventListener);
-    win.addEventListener('pointerup', finish as EventListener);
-    win.addEventListener('mouseup', finish as EventListener);
-    win.addEventListener('pointercancel', finish as EventListener);
+    if (channel === 'pointer') {
+      win.addEventListener('pointermove', onMove as EventListener);
+      win.addEventListener('pointerup', finish as EventListener);
+      win.addEventListener('pointercancel', finish as EventListener);
+    } else {
+      win.addEventListener('mousemove', onMove as EventListener);
+      win.addEventListener('mouseup', finish as EventListener);
+    }
+    win.addEventListener('blur', onWindowAbort);
+    doc.addEventListener('visibilitychange', onVisibilityChange);
+  };
+
+  const isTouchOrNarrowTableViewport = (event: MouseEvent | PointerEvent): boolean => {
+    if ('pointerType' in event && event.pointerType === 'touch') {
+      return true;
+    }
+    const win = hostRoot.ownerDocument.defaultView ?? (typeof window !== 'undefined' ? window : null);
+    if (win && typeof win.matchMedia === 'function') {
+      try {
+        if (win.matchMedia('(pointer: coarse)').matches || win.matchMedia('(max-width: 767.98px)').matches) {
+          return true;
+        }
+      } catch {
+        // Ignore matchMedia shim limitations.
+      }
+    }
+    return false;
   };
 
   const resolveResizeTargetFromEvent = (
@@ -854,6 +809,7 @@ export function attachTableEnhancementsHost(
     colIndex: number;
     gripEl: HTMLElement | null;
   } | null => {
+    if (isTouchOrNarrowTableViewport(event)) return null;
     if (!(event.target instanceof Element)) return null;
     if (event.target.closest('button, .cell-handle, .add-button')) return null;
 
@@ -900,31 +856,42 @@ export function attachTableEnhancementsHost(
     return { tableEl, tableIndex, colIndex: resolvedCol, gripEl };
   };
 
-  const onPointerOrMouseDownCapture = (event: PointerEvent | MouseEvent): void => {
+  const tryHandleSoleBodyRowDeleteButton = (event: PointerEvent | MouseEvent): boolean => {
+    if (!(event.target instanceof Element) || !options.onSafeDeleteSoleBodyRow) return false;
+    const rowDeleteBtn = event.target.closest(
+      '.milkdown-table-block .cell-handle[data-role="row-drag-handle"] .button-group button',
+    );
+    if (!rowDeleteBtn) return false;
+    const block = rowDeleteBtn.closest('.milkdown-table-block');
+    const tableEl = block?.querySelector<HTMLTableElement>('table.children, table');
+    const rowCount = tableEl ? tableEl.querySelectorAll('tr').length : 0;
+    if (tableEl && rowCount <= 2 && options.onSafeDeleteSoleBodyRow(tableEl)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return true;
+    }
+    return false;
+  };
+
+  const onPointerDownCapture = (event: PointerEvent): void => {
     if (!isEditable()) return;
     if ('button' in event && event.button !== 0) return;
-
-    if (event.target instanceof Element && options.onSafeDeleteSoleBodyRow) {
-      const rowDeleteBtn = event.target.closest(
-        '.milkdown-table-block .cell-handle[data-role="row-drag-handle"] .button-group button',
-      );
-      if (rowDeleteBtn) {
-        const block = rowDeleteBtn.closest('.milkdown-table-block');
-        const tableEl = block?.querySelector<HTMLTableElement>('table.children, table');
-        const rowCount = tableEl ? tableEl.querySelectorAll('tr').length : 0;
-        if (tableEl && rowCount <= 2) {
-          if (options.onSafeDeleteSoleBodyRow(tableEl)) {
-            event.preventDefault();
-            event.stopPropagation();
-            return;
-          }
-        }
-      }
-    }
+    if (tryHandleSoleBodyRowDeleteButton(event)) return;
 
     const hit = resolveResizeTargetFromEvent(event);
     if (!hit) return;
-    startResizeDrag(event, hit.tableEl, hit.tableIndex, hit.colIndex, hit.gripEl);
+    startResizeDrag(event, 'pointer', hit.tableEl, hit.tableIndex, hit.colIndex, hit.gripEl);
+  };
+
+  const onMouseDownCapture = (event: MouseEvent): void => {
+    if (!isEditable()) return;
+    if (activePointerDrag || Date.now() < suppressCompatMouseUntil) return;
+    if ('button' in event && event.button !== 0) return;
+    if (tryHandleSoleBodyRowDeleteButton(event)) return;
+
+    const hit = resolveResizeTargetFromEvent(event);
+    if (!hit) return;
+    startResizeDrag(event, 'mouse', hit.tableEl, hit.tableIndex, hit.colIndex, hit.gripEl);
   };
 
   const onDblClickCapture = (event: MouseEvent): void => {
@@ -993,8 +960,8 @@ export function attachTableEnhancementsHost(
     subtree: true,
   });
 
-  hostRoot.addEventListener('pointerdown', onPointerOrMouseDownCapture, true);
-  hostRoot.addEventListener('mousedown', onPointerOrMouseDownCapture, true);
+  hostRoot.addEventListener('pointerdown', onPointerDownCapture, true);
+  hostRoot.addEventListener('mousedown', onMouseDownCapture, true);
   hostRoot.addEventListener('dblclick', onDblClickCapture, true);
   hostRoot.addEventListener('keydown', onKeyDownCapture, true);
 
@@ -1009,8 +976,8 @@ export function attachTableEnhancementsHost(
     destroy: (cleanupDom = true) => {
       activeDragCleanup?.();
       observer?.disconnect();
-      hostRoot.removeEventListener('pointerdown', onPointerOrMouseDownCapture, true);
-      hostRoot.removeEventListener('mousedown', onPointerOrMouseDownCapture, true);
+      hostRoot.removeEventListener('pointerdown', onPointerDownCapture, true);
+      hostRoot.removeEventListener('mousedown', onMouseDownCapture, true);
       hostRoot.removeEventListener('dblclick', onDblClickCapture, true);
       hostRoot.removeEventListener('keydown', onKeyDownCapture, true);
       if (cleanupDom) {

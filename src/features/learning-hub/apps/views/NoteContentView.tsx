@@ -56,6 +56,7 @@ import { addTypedEventListener } from '@/events';
 import { useIsMobile } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import i18n from '@/i18n';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { reportError, toVfsError, VfsError, VfsErrorCode, type Result } from '@/shared/result';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import { cn } from '@/utils/cn';
@@ -82,15 +83,15 @@ import { noteNeedsColumnsWriter } from '@/features/notes/noteEditorHost';
 import { useNotesChromeSlot } from '@/features/notes/notesChromeSlot';
 import type { DstuOpenNoteDetail } from '@/features/notes/openNoteEvent';
 import {
-  registerNoteEditor,
-  unregisterNoteEditor,
-} from '@/features/workbench/agent/drivers/noteDriver';
-import {
   isContentDirty,
+  normalizeResourceInstanceKey,
   registerContentSaveHandler,
-} from '@/features/workbench/apps/content/contentDirtyRegistry';
-import { normalizeResourceInstanceKey } from '@/features/workbench/apps/content/resourceIdentity';
-import { syncWikiLinksAfterNoteRename } from '@/features/workbench/apps/notes/wikilinkRenameSync';
+} from '@/shared/content';
+import {
+  registerNoteEditor,
+  syncWikiLinksAfterNoteRename,
+  unregisterNoteEditor,
+} from '@/shared/notes';
 import { requestLearningHubIntent } from '../../navigation/pendingLearningHubIntent';
 import type { ContentViewProps } from '../UnifiedAppPanel';
 // 顶部 SWR 刷新条依赖 progress-indeterminate 关键帧（设计系统 Progress 样式），
@@ -506,7 +507,7 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
         setIncoming(nextIncoming);
       } catch (err) {
         if (!cancelled) {
-          setErrorMessage(err instanceof Error ? err.message : String(err));
+          setErrorMessage(getErrorMessage(err));
         }
       } finally {
         if (!cancelled) {
@@ -1570,7 +1571,13 @@ const NoteContentView: React.FC<ContentViewProps> = ({
           })();
         };
         window.dispatchEvent(new CustomEvent('notes:content-conflict', {
-          detail: { noteId: conflictNoteId, restoreMine, serverContent: latestStr ?? undefined },
+          detail: {
+            noteId: conflictNoteId,
+            restoreMine,
+            mineContent: userVersionFull,
+            baseContent: persistedSnapshot,
+            serverContent: latestStr ?? undefined,
+          },
         }));
         showGlobalNotification(
           'warning',
@@ -1886,7 +1893,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         if (previousFull !== options.expectedMarkdown) {
           throw new Error(
             i18n.t('backend_errors:note_content.full_write_occ_failed', {
-              defaultValue: '笔记正文已变化，全文写入 OCC 校验失败',
+              defaultValue: '笔记内容在编辑期间已发生变化，请刷新后再试',
             }),
           );
         }
@@ -1916,7 +1923,11 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         setMarkdownWindow(fullWindow);
 
         try {
-          if (!api.setMarkdown(markdown) || api.getMarkdown() !== markdown) {
+          const setMarkdownWithHistory = api.setMarkdown as (
+            md: string,
+            opts?: { addToHistory?: boolean },
+          ) => boolean;
+          if (!setMarkdownWithHistory(markdown, { addToHistory: true }) || api.getMarkdown() !== markdown) {
             throw new Error(
               i18n.t('backend_errors:note_content.full_replace_not_confirmed', {
                 defaultValue: '编辑器未确认全文替换',
@@ -2074,7 +2085,11 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         <WarningCircle size={32} className="text-destructive mb-2" aria-hidden="true" />
         <span className="text-destructive text-center break-words max-w-md">{message}</span>
         <div className="flex flex-wrap justify-center gap-2 mt-3">
-          <DsButton variant="primary" onClick={() => void loadNoteContent({ forceNodeRefresh: true })}>
+          <DsButton
+            variant="ghost"
+            className="border border-border/70 bg-primary text-primary-foreground hover:bg-primary/90"
+            onClick={() => void loadNoteContent({ forceNodeRefresh: true })}
+          >
             {t('common:retry')}
           </DsButton>
           {onClose && (
@@ -2215,26 +2230,9 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   }
 
   const contextBeforeOutline = (
-    <div className="space-y-2">
-      <div className="px-3 pt-2">
-        <DsButton
-          variant="ghost"
-          size="sm"
-          className="w-full justify-between px-2.5 text-xs text-muted-foreground hover:text-foreground"
-          onClick={() => setBacklinksOpen(true)}
-          data-testid="note-context-open-backlinks"
-        >
-          <span className="inline-flex items-center gap-1.5">
-            <LinkSimple size={14} aria-hidden="true" />
-            <span>{backlinksLabel}</span>
-          </span>
-          <ArrowUpRight size={13} aria-hidden="true" />
-        </DsButton>
-      </div>
-      <Suspense fallback={null}>
-        <LazyNoteLearningPropertiesSection key={`${noteId}:${node.path}`} node={node} readOnly={readOnly} />
-      </Suspense>
-    </div>
+    <Suspense fallback={null}>
+      <LazyNoteLearningPropertiesSection key={`${noteId}:${node.path}`} node={node} readOnly={readOnly} />
+    </Suspense>
   );
 
   return (

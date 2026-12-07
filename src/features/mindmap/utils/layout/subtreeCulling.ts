@@ -88,6 +88,25 @@ export interface MarqueeQueryOptions {
   stats?: SubtreeCullStats;
 }
 
+export interface CullableEdgeLike {
+  readonly id: string;
+  readonly source: string;
+  readonly target: string;
+  readonly type?: string;
+  readonly sourceHandle?: string | null;
+  readonly targetHandle?: string | null;
+  readonly data?: Record<string, unknown>;
+}
+
+export interface ExtendedEdgeBounds {
+  /** 仅按两端节点包围盒合并得到的标准矩形（与 ReactFlow isEdgeVisible 一致） */
+  readonly standardBox: AABB;
+  /** 计入三次贝塞尔控制点外包络与鱼骨斜肋挂载点后的真实几何包围盒 */
+  readonly extendedBox: AABB;
+  /** 真实曲线/斜骨包络是否超出两端节点合并矩形之外 */
+  readonly bulgesBeyondEndpoints: boolean;
+}
+
 const DEFAULT_FALLBACK_WIDTH = 100;
 const DEFAULT_FALLBACK_HEIGHT = 36;
 
@@ -472,3 +491,205 @@ export function queryMarqueeIntersectingNodeIds(
 
   return matched;
 }
+
+// ============================================================================
+// 跨视口弯曲关联线 & 鱼骨斜肋外扩包络几何计算（防断头线误裁）
+// ============================================================================
+
+const ASSOC_MIN_TANGENT_ARM = 24;
+const ASSOC_DEFAULT_CURVATURE = 0.25;
+
+function computeNodeBoxFromCullable(node: CullableLayoutNode): AABB {
+  const x = Number.isFinite(node.position.x) ? node.position.x : 0;
+  const y = Number.isFinite(node.position.y) ? node.position.y : 0;
+  const rawW = node.measured?.width ?? node.width;
+  const rawH = node.measured?.height ?? node.height;
+  const w = typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0 ? rawW : DEFAULT_FALLBACK_WIDTH;
+  const h = typeof rawH === 'number' && Number.isFinite(rawH) && rawH > 0 ? rawH : DEFAULT_FALLBACK_HEIGHT;
+  return { minX: x, minY: y, maxX: x + w, maxY: y + h };
+}
+
+function resolveHandleAnchor(
+  box: AABB,
+  pos: string | null | undefined,
+  fallbackSide: 'left' | 'right',
+): [number, number, string] {
+  const effective = pos || fallbackSide;
+  const midX = (box.minX + box.maxX) / 2;
+  const midY = (box.minY + box.maxY) / 2;
+  switch (effective) {
+    case 'left':
+      return [box.minX, midY, 'left'];
+    case 'right':
+      return [box.maxX, midY, 'right'];
+    case 'top':
+      return [midX, box.minY, 'top'];
+    case 'bottom':
+      return [midX, box.maxY, 'bottom'];
+    default:
+      return fallbackSide === 'left' ? [box.minX, midY, 'left'] : [box.maxX, midY, 'right'];
+  }
+}
+
+function computeAssocAutoControlArm(distance: number, curvature = ASSOC_DEFAULT_CURVATURE): number {
+  const raw = distance >= 0 ? 0.5 * distance : curvature * 25 * Math.sqrt(-distance);
+  return Math.max(ASSOC_MIN_TANGENT_ARM, raw);
+}
+
+function computeAssocControlPoint(
+  x: number,
+  y: number,
+  otherX: number,
+  otherY: number,
+  side: string,
+): [number, number] {
+  switch (side) {
+    case 'left':
+      return [x - computeAssocAutoControlArm(x - otherX), y];
+    case 'right':
+      return [x + computeAssocAutoControlArm(otherX - x), y];
+    case 'top':
+      return [x, y - computeAssocAutoControlArm(y - otherY)];
+    case 'bottom':
+      return [x, y + computeAssocAutoControlArm(otherY - y)];
+    default:
+      return [x + (otherX - x) * 0.35, y + (otherY - y) * 0.35];
+  }
+}
+
+/**
+ * 计算连线的标准端点盒与包含三次贝塞尔控制点/鱼骨斜肋折点的真实几何外包络 AABB
+ */
+export function computeExtendedEdgeAABB(
+  edge: CullableEdgeLike,
+  sourceNode: CullableLayoutNode,
+  targetNode: CullableLayoutNode,
+): ExtendedEdgeBounds {
+  const sBox = computeNodeBoxFromCullable(sourceNode);
+  const tBox = computeNodeBoxFromCullable(targetNode);
+  const standardBox: AABB = {
+    minX: Math.min(sBox.minX, tBox.minX),
+    minY: Math.min(sBox.minY, tBox.minY),
+    maxX: Math.max(sBox.maxX, tBox.maxX),
+    maxY: Math.max(sBox.maxY, tBox.maxY),
+  };
+
+  let minX = standardBox.minX;
+  let minY = standardBox.minY;
+  let maxX = standardBox.maxX;
+  let maxY = standardBox.maxY;
+
+  const expandPoint = (px: number | undefined, py: number | undefined) => {
+    if (typeof px === 'number' && Number.isFinite(px)) {
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+    }
+    if (typeof py === 'number' && Number.isFinite(py)) {
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+  };
+
+  const data = edge.data;
+  const isAssociation = edge.type === 'association' || data?.kind === 'association';
+  if (isAssociation) {
+    const sNodeData = (sourceNode as { data?: Record<string, unknown> }).data;
+    const tNodeData = (targetNode as { data?: Record<string, unknown> }).data;
+    const defaultSourceSide =
+      (edge.sourceHandle as string | undefined) ||
+      (sNodeData?.sourcePosition as string | undefined) ||
+      (sBox.minX <= tBox.minX ? 'right' : 'left');
+    const defaultTargetSide =
+      (edge.targetHandle as string | undefined) ||
+      (tNodeData?.targetPosition as string | undefined) ||
+      (sBox.minX <= tBox.minX ? 'left' : 'right');
+
+    const [sx, sy, sSide] = resolveHandleAnchor(sBox, defaultSourceSide, 'right');
+    const [tx, ty, tSide] = resolveHandleAnchor(tBox, defaultTargetSide, 'left');
+    const [autoC1x, autoC1y] = computeAssocControlPoint(sx, sy, tx, ty, sSide);
+    const [autoC2x, autoC2y] = computeAssocControlPoint(tx, ty, sx, sy, tSide);
+    const off1 = data?.controlOffset1 as { dx?: number; dy?: number } | undefined;
+    const off2 = data?.controlOffset2 as { dx?: number; dy?: number } | undefined;
+    const c1x = autoC1x + (typeof off1?.dx === 'number' && Number.isFinite(off1.dx) ? off1.dx : 0);
+    const c1y = autoC1y + (typeof off1?.dy === 'number' && Number.isFinite(off1.dy) ? off1.dy : 0);
+    const c2x = autoC2x + (typeof off2?.dx === 'number' && Number.isFinite(off2.dx) ? off2.dx : 0);
+    const c2y = autoC2y + (typeof off2?.dy === 'number' && Number.isFinite(off2.dy) ? off2.dy : 0);
+    expandPoint(c1x, c1y);
+    expandPoint(c2x, c2y);
+  } else if (edge.type === 'fishbone' && data) {
+    expandPoint(data.spineJunctionX as number | undefined, data.spineY as number | undefined);
+    expandPoint(data.ribAttachX as number | undefined, undefined);
+    expandPoint(
+      data.ribHeaderAnchorX as number | undefined,
+      data.ribHeaderAnchorY as number | undefined,
+    );
+  }
+
+  const extendedBox: AABB = { minX, minY, maxX, maxY };
+  const bulgesBeyondEndpoints =
+    minX < standardBox.minX - 0.5 ||
+    maxX > standardBox.maxX + 0.5 ||
+    minY < standardBox.minY - 0.5 ||
+    maxY > standardBox.maxY + 0.5;
+
+  return {
+    standardBox,
+    extendedBox,
+    bulgesBeyondEndpoints,
+  };
+}
+
+export function isAABBIntersecting(a: AABB, b: AABB): boolean {
+  return a.maxX >= b.minX && a.minX <= b.maxX && a.maxY >= b.minY && a.minY <= b.maxY;
+}
+
+/**
+ * 查询几何外包络穿过当前视口但被标准端点矩形测试漏裁的外凸边（弯曲关联线与鱼骨斜肋），
+ * 或返回所有与视口相交的特殊外扩边端点集合。
+ */
+export function queryCrossViewportEdgeVisibility<E extends CullableEdgeLike>(
+  edges: readonly E[],
+  nodeById: ReadonlyMap<string, CullableLayoutNode>,
+  viewportRect: RectInput,
+  options?: { overscanPx?: number; onlyCulledByStandardBox?: boolean },
+): { edges: E[]; endpointIds: Set<string> } {
+  const viewBox = normalizeRectToAABB(viewportRect, options?.overscanPx ?? 0);
+  const onlyCulled = options?.onlyCulledByStandardBox === true;
+  const matchedEdges: E[] = [];
+  const endpointIds = new Set<string>();
+
+  for (let i = 0; i < edges.length; i++) {
+    const edge = edges[i];
+    const isSpecial =
+      edge.type === 'association' ||
+      edge.type === 'fishbone' ||
+      edge.data?.kind === 'association';
+    if (!isSpecial && onlyCulled) {
+      continue;
+    }
+    const sourceNode = nodeById.get(edge.source);
+    const targetNode = nodeById.get(edge.target);
+    if (!sourceNode || !targetNode) continue;
+
+    const { standardBox, extendedBox, bulgesBeyondEndpoints } = computeExtendedEdgeAABB(
+      edge,
+      sourceNode,
+      targetNode,
+    );
+    if (onlyCulled && !bulgesBeyondEndpoints) {
+      continue;
+    }
+    if (!isAABBIntersecting(extendedBox, viewBox)) {
+      continue;
+    }
+    if (onlyCulled && isAABBIntersecting(standardBox, viewBox)) {
+      continue;
+    }
+    matchedEdges.push(edge);
+    endpointIds.add(edge.source);
+    endpointIds.add(edge.target);
+  }
+
+  return { edges: matchedEdges, endpointIds };
+}
+

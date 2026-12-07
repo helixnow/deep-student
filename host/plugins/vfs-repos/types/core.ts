@@ -160,6 +160,21 @@ export interface FolderResourcesResult {
 export interface ResourceLocation {
   id: string; resourceType: string; folderId?: string; folderPath: string; fullPath: string; hash?: string;
 }
+export interface VfsFolderNodeSummary {
+  readonly id: string;
+  readonly parentId: string | null;
+  readonly title: string;
+}
+export interface VfsActiveItemPlacement {
+  readonly itemId: string;
+  readonly folderId: string | null;
+  readonly sortOrder: number;
+}
+export interface VfsFolderTreeSnapshot {
+  readonly tablesPresent: boolean;
+  readonly folders: readonly VfsFolderNodeSummary[];
+  readonly items: readonly VfsActiveItemPlacement[];
+}
 /** VfsBlob mirrors blob_repo.rs serde output. */
 export interface VfsBlob {
   hash: string; relativePath: string; size: number; mimeType?: string; refCount: number; createdAt: number;
@@ -184,6 +199,7 @@ export interface BlobRepository {
   recoverPreparedBlobDeletions(conn: SqlExecutor, blobsDir: string): number;
   removeUnregisteredBlobFile(conn: SqlExecutor, blobsDir: string, hash: string): boolean;
   cleanupUnreferenced(conn: SqlExecutor, blobsDir: string): number;
+  getBlobRelativePath?(conn: SqlExecutor, hash: string): string | null;
 }
 /** Entity operations the folder cascade delegates to sibling repositories. */
 export interface FolderEntityAdapter {
@@ -245,4 +261,7 @@ export interface FolderRepository {
   reorderItems(conn: SqlExecutor, folderId: string | null, itemIds: readonly string[]): void;
   countItemsInFolder(conn: SqlExecutor, folderId: string | null): number;
   getAllResources(conn: SqlExecutor, folderId: string, includeSubfolders: boolean, includeContent: boolean): FolderResourcesResult;
+  readActiveFolderTreeSnapshot?(conn: SqlExecutor, itemType: string): VfsFolderTreeSnapshot;
+  listActiveItemAncestorTitles?(conn: SqlExecutor, itemType: string, itemId: string): string[][];
+  listActiveItemOrderByFolder?(conn: SqlExecutor, itemType: string, folderId: string | null): Array<{ itemId: string; minSortOrder: number }>;
 }

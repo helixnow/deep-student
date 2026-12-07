@@ -28,6 +28,7 @@ import {
   X,
 } from '@phosphor-icons/react';
 import {
+  normalizeQuestionImageRole,
   updateQuestionMaterial,
   type Question,
   type QuestionMaterial,
@@ -54,6 +55,8 @@ export interface QuestionMaterialViewProps {
   materials: QuestionMaterial[];
   /** edit：显示材料编辑入口（题目集可写时） */
   mode?: 'view' | 'edit';
+  /** 是否允许展示共享材料中的 answer 配图（浏览模式或交卷/揭示答案后开启） */
+  canRevealAnswer?: boolean;
   /** 材料更新成功（version 已递增）；宿主据此刷新受影响题目 */
   onUpdated?: (material: QuestionMaterial) => void | Promise<void>;
   /** 列表内嵌时使用更紧凑的间距 */
@@ -295,9 +298,10 @@ const MaterialEditor: React.FC<MaterialEditorProps> = ({ material, onCancel, onS
 const MaterialBlock: React.FC<{
   material: QuestionMaterial;
   mode: 'view' | 'edit';
+  canRevealAnswer?: boolean;
   compact?: boolean;
   onUpdated?: (material: QuestionMaterial) => void | Promise<void>;
-}> = ({ material, mode, compact, onUpdated }) => {
+}> = ({ material, mode, canRevealAnswer = false, compact, onUpdated }) => {
   const { t } = useTranslation('exam_sheet');
   const [expanded, setExpanded] = useState(true);
   const [editing, setEditing] = useState(false);
@@ -328,10 +332,12 @@ const MaterialBlock: React.FC<{
   const visibleMaterialImages = useMemo(
     () =>
       localMaterial.images.filter((image) => {
-        const role = (image as { role?: string }).role;
-        return role !== 'answer' && role !== 'source';
+        const role = normalizeQuestionImageRole((image as { role?: string | null }).role);
+        if (role === 'source') return false;
+        if (role === 'answer') return Boolean(canRevealAnswer);
+        return true;
       }),
-    [localMaterial.images],
+    [canRevealAnswer, localMaterial.images],
   );
 
   useEffect(() => {
@@ -456,6 +462,7 @@ const MaterialBlock: React.FC<{
 export const QuestionMaterialView: React.FC<QuestionMaterialViewProps> = ({
   materials,
   mode = 'view',
+  canRevealAnswer = false,
   onUpdated,
   compact = false,
   className,
@@ -472,6 +479,7 @@ export const QuestionMaterialView: React.FC<QuestionMaterialViewProps> = ({
           key={material.id}
           material={material}
           mode={mode}
+          canRevealAnswer={canRevealAnswer}
           compact={compact}
           onUpdated={onUpdated}
         />

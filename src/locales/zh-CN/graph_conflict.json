@@ -26,6 +26,8 @@
     "branchRemoveKind": "移除节点",
     "branchMoveKind": "移动分支",
     "revertedToast": "已撤回 AI 修改并恢复至修改前版本",
-    "revertFailedToast": "撤回失败：{{error}}"
+    "revertFailedToast": "撤回失败：{{error}}",
+    "locateProposal": "定位预览",
+    "locateBranch": "定位分支"
   }
 }

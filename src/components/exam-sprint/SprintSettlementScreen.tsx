@@ -1,6 +1,6 @@
 import React, { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowRight, Play, Sparkle } from '@phosphor-icons/react';
+import { ArrowRight, ArrowsClockwise, Play } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -359,7 +359,7 @@ export const SprintSettlementScreen: React.FC<SprintSettlementScreenProps> = ({
                     <div className="flex shrink-0 items-center gap-2">
                       {needsReinforce ? (
                         <span className="inline-flex items-center gap-1 rounded-full border border-warning/35 bg-warning/10 px-2 py-0.5 text-2xs font-medium text-warning">
-                          <Sparkle size={11} weight="bold" aria-hidden="true" />
+                          <ArrowsClockwise size={11} weight="bold" aria-hidden="true" />
                           <span>
                             {t('examSprint.settlement.reinforceCta', { defaultValue: 'AI 讲练' })}
                           </span>
@@ -411,7 +411,7 @@ export const SprintSettlementScreen: React.FC<SprintSettlementScreenProps> = ({
         {effectiveDeferredCount > 0 && onExtraSprint ? (
           <DsButton
             type="button"
-            variant="default"
+            variant="ghost"
             data-testid="settlement-extra-sprint"
             onClick={() => onExtraSprint(10)}
             className="!h-auto min-h-[44px] max-sm:min-h-[48px] gap-1.5 rounded-lg px-4 py-2.5 font-mono text-sm font-medium tabular-nums active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
@@ -422,7 +422,7 @@ export const SprintSettlementScreen: React.FC<SprintSettlementScreenProps> = ({
         ) : null}
         <DsButton
           type="button"
-          variant="primary"
+          variant="ghost"
           data-testid="settlement-finish-button"
           aria-keyshortcuts="Enter Space"
           onClick={onFinish}

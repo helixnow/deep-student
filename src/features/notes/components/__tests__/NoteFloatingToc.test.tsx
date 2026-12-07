@@ -7,7 +7,7 @@ import { dispatchTypedEvent } from '@/events/registry';
 import {
   NOTES_ACTIVE_HEADING_EVENT,
   type NotesActiveHeadingDetail,
-} from '../outlineActiveHeadingBridge';
+} from '@/shared/notes/outlineActiveHeadingBridge';
 import {
   NoteFloatingToc,
   extractFloatingTocHeadings,

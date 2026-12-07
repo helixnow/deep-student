@@ -28,6 +28,104 @@ function isObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function isHiddenPaperImageRole(image: unknown): boolean {
+  if (!isObject(image) || typeof image.role !== 'string') return false;
+  const normalized = image.role.trim().toLowerCase();
+  return normalized === 'answer' || normalized === 'source';
+}
+
+function stripStructuredDataAnswers(structuredData: unknown): unknown {
+  if (!isObject(structuredData)) return structuredData;
+  const clone: JsonObject = structuredClone(structuredData);
+  if (Array.isArray(clone.blanks)) {
+    clone.blanks = clone.blanks.map(blank => {
+      if (!isObject(blank)) return blank;
+      const sanitizedBlank: JsonObject = { ...blank };
+      delete sanitizedBlank.answers;
+      return sanitizedBlank;
+    });
+  }
+  delete clone.pairs;
+  delete clone.correct_order;
+  delete clone.answer_value;
+  delete clone.tolerance;
+  delete clone.tolerance_mode;
+  delete clone.answer;
+  delete clone.answers;
+  delete clone.correct_answer;
+  return Object.keys(clone).length > 0 ? clone : null;
+}
+
+function redactExcludedPaperAnswers(value: Record<string, unknown>): void {
+  value.answer = null;
+  if ('answer_origin' in value) {
+    value.answer_origin = null;
+  }
+  if (Array.isArray(value.answer_source_refs)) {
+    value.answer_source_refs = [];
+  }
+  if (Array.isArray(value.images)) {
+    value.images = value.images.filter(image => !isHiddenPaperImageRole(image));
+  }
+  if (Array.isArray(value.materials)) {
+    value.materials = value.materials.map(material => {
+      if (!isObject(material) || !Array.isArray(material.images)) return material;
+      return {
+        ...material,
+        images: material.images.filter(image => !isHiddenPaperImageRole(image)),
+      };
+    });
+  }
+  if (value.structured_data !== null && value.structured_data !== undefined) {
+    value.structured_data = stripStructuredDataAnswers(value.structured_data);
+  }
+}
+
+function redactExportQuestionRow(
+  row: JsonObject,
+  includeAnswers: boolean,
+  includeExplanations: boolean,
+): JsonObject {
+  if (includeAnswers && includeExplanations) return row;
+  const clone: JsonObject = structuredClone(row);
+  if (!includeAnswers) {
+    redactExcludedPaperAnswers(clone);
+  }
+  if (!includeExplanations) {
+    clone.explanation = null;
+  }
+  return clone;
+}
+
+function redactExportDocument(
+  document: unknown,
+  includeAnswers: boolean,
+  includeExplanations: boolean,
+): unknown {
+  if ((includeAnswers && includeExplanations) || !isObject(document)) return document;
+  const clone: JsonObject = structuredClone(document);
+  if (Array.isArray(clone.questions)) {
+    clone.questions = clone.questions.map(question =>
+      isObject(question) ? redactExportQuestionRow(question, includeAnswers, includeExplanations) : question,
+    );
+  }
+  if (!includeAnswers) {
+    if (Array.isArray(clone.materials)) {
+      clone.materials = clone.materials.map(material => {
+        if (!isObject(material) || !Array.isArray(material.images)) return material;
+        return {
+          ...material,
+          images: material.images.filter(image => !isHiddenPaperImageRole(image)),
+        };
+      });
+    }
+    if (Array.isArray(clone.unmatched_answers)) {
+      clone.unmatched_answers = [];
+    }
+  }
+  return clone;
+}
+
 /** serde unit-variant enum: `"pdf"` or `{"pdf": null}`. */
 function parseExportFormat(value: unknown): PaperExportFormat {
   if (typeof value === 'string' && (EXPORT_FORMATS as readonly string[]).includes(value)) {
@@ -92,7 +190,7 @@ export async function executeGeneratePaper(env: QbankToolEnv): Promise<unknown> 
   const previewCount = Math.min(paper.questions.length, 20);
   const questionPreviews = paper.questions.slice(0, previewCount).map(question => {
     const value = questionToBoundedValue(question);
-    if (!paper.config.include_answers) value.answer = null;
+    if (!paper.config.include_answers) redactExcludedPaperAnswers(value);
     if (!paper.config.include_explanations) value.explanation = null;
     return value;
   });
@@ -247,6 +345,8 @@ export async function executeExport(env: QbankToolEnv): Promise<unknown> {
   if (sessionId === null) throw new Error("Missing 'session_id' parameter");
   const format = asStr(args.format) ?? 'json';
   const includeStats = asBool(args.include_stats) ?? true;
+  const includeAnswers = asBool(args.include_answers) ?? true;
+  const includeExplanations = asBool(args.include_explanations) ?? true;
   const filterStatus = asStr(args.filter_status);
   if (format !== 'json' && format !== 'markdown' && format !== 'docx') {
     throw qbankFailure('INVALID_ARGS', 'format 仅支持 json、markdown 或 docx', '修正导出格式后重试');
@@ -291,6 +391,10 @@ export async function executeExport(env: QbankToolEnv): Promise<unknown> {
     degraded = true;
   }
 
+  if (!includeAnswers || !includeExplanations) {
+    rows = rows.map(row => redactExportQuestionRow(row, includeAnswers, includeExplanations));
+  }
+
   let extension: string;
   let bytes: Uint8Array;
   if (format === 'markdown') {
@@ -309,6 +413,7 @@ export async function executeExport(env: QbankToolEnv): Promise<unknown> {
     catch (error) {
       throw qbankFailure('QBANK_EXPORT_FAILED', `题目文档导出失败: ${errorText(error)}`, '重新读取题目集后导出');
     }
+    document = redactExportDocument(document, includeAnswers, includeExplanations);
     extension = 'json';
     bytes = encodeUtf8(JSON.stringify(document, null, 2));
   }
