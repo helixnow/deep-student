@@ -10,8 +10,13 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Cards, ChatCircleText, Crosshair, NotePencil, X } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import type { BrowserCaptureRegionRect, BrowserRegionCaptureResult } from '@/features/browser/types';
+import type { BrowserCaptureRegionRect, BrowserRegionCaptureResult } from '@/features/browser';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import {
+  createBrowserChatHandoffId,
+  markBrowserChatHandoffConsumed,
+  tryDeliverBrowserChatHandoffNow,
+} from '@/shared/browserChatHandoff';
 
 export const BROWSER_POINT_PROMPT_SELECTED_EVENT = 'browser:point-prompt-selected';
 
@@ -22,6 +27,7 @@ export type BrowserRegionPickerAction = 'ask_ai' | 'save_to_note' | 'create_flas
 export type BrowserRegionPersistenceOutcome = boolean | { ok: boolean } | void;
 
 export interface BrowserPointPromptPayload {
+  handoffId?: string;
   kind: 'region' | 'point';
   pageUrl: string;
   pageTitle: string;
@@ -101,6 +107,49 @@ function didPersistenceSucceed(outcome: BrowserRegionPersistenceOutcome): boolea
   if (outcome === false) return false;
   if (typeof outcome === 'object' && outcome !== null && outcome.ok === false) return false;
   return true;
+}
+
+function parseCssHslTriplet(raw: string): { h: string; s: string; l: string; lightness: number } | null {
+  const cleaned = raw.trim().replace(/\s+/g, ' ');
+  if (!cleaned) return null;
+  const parts = cleaned.split(/[\s,/]+/).filter(Boolean);
+  if (parts.length < 3) return null;
+  const lightness = Number.parseFloat(parts[2]);
+  if (!Number.isFinite(lightness)) return null;
+  return { h: parts[0], s: parts[1], l: parts[2], lightness };
+}
+
+function resolveCanvasSemanticColors(canvas: HTMLCanvasElement): {
+  strokeColor: string;
+  scrimColor: string;
+} {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return { strokeColor: 'Highlight', scrimColor: 'CanvasText' };
+  }
+  const hostStyle = window.getComputedStyle(canvas.parentElement ?? canvas);
+  const rootStyle = window.getComputedStyle(document.documentElement);
+  const readVar = (name: string): string =>
+    hostStyle.getPropertyValue(name).trim() || rootStyle.getPropertyValue(name).trim();
+
+  const accentRaw = readVar('--primary') || readVar('--ring');
+  const accentTriplet = parseCssHslTriplet(accentRaw);
+  const strokeColor = accentTriplet
+    ? `hsl(${accentTriplet.h}, ${accentTriplet.s}, ${accentTriplet.l})`
+    : accentRaw || hostStyle.color || 'Highlight';
+
+  const bgTriplet = parseCssHslTriplet(readVar('--background'));
+  const fgTriplet = parseCssHslTriplet(readVar('--foreground'));
+  const darkerTriplet =
+    bgTriplet && fgTriplet
+      ? bgTriplet.lightness <= fgTriplet.lightness
+        ? bgTriplet
+        : fgTriplet
+      : bgTriplet ?? fgTriplet;
+  const scrimColor = darkerTriplet
+    ? `hsla(${darkerTriplet.h}, ${darkerTriplet.s}, ${darkerTriplet.l}, 0.28)`
+    : 'CanvasText';
+
+  return { strokeColor, scrimColor };
 }
 
 function cropFrozenImage(
@@ -255,7 +304,9 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
       ctx.drawImage(img, 0, 0, safeW, safeH);
     }
 
-    ctx.fillStyle = 'hsla(0, 0%, 0%, 0.28)';
+    const { strokeColor, scrimColor } = resolveCanvasSemanticColors(canvas);
+
+    ctx.fillStyle = scrimColor;
     ctx.fillRect(0, 0, safeW, safeH);
 
     if (selection) {
@@ -270,7 +321,7 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
         } else {
           ctx.clearRect(selection.x, selection.y, selection.width, selection.height);
         }
-        ctx.strokeStyle = 'hsl(212, 92%, 56%)';
+        ctx.strokeStyle = strokeColor;
         ctx.lineWidth = 2;
         ctx.strokeRect(
           selection.x + 1,
@@ -279,7 +330,7 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
           Math.max(0, selection.height - 2),
         );
       } else {
-        ctx.strokeStyle = 'hsl(212, 92%, 56%)';
+        ctx.strokeStyle = strokeColor;
         ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.arc(selection.x, selection.y, 8, 0, Math.PI * 2);
@@ -418,31 +469,57 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
         const finalImage = enriched?.ok && enriched.dataUrl ? enriched.dataUrl : localCropped;
 
         if (action === 'ask_ai') {
-          let acknowledged = false;
-          const acknowledge = (accepted: boolean) => {
-            if (accepted) acknowledged = true;
-          };
-          const payload: BrowserPointPromptPayload = {
-            kind: selectionKind,
+          const handoffId = createBrowserChatHandoffId();
+          const resolvedRect = enriched?.snappedRect ?? cropRect;
+          const capturedAt = new Date().toISOString();
+          const immediate = tryDeliverBrowserChatHandoffNow({
+            handoffId,
+            kind: 'point_prompt',
+            selectionKind,
             pageUrl,
             pageTitle,
-            rect: enriched?.snappedRect ?? cropRect,
+            rect: resolvedRect,
             imageDataUrl: finalImage,
             viewportWidth: safeW,
             viewportHeight: safeH,
-            capturedAt: new Date().toISOString(),
+            capturedAt,
+            ...(enriched?.semanticMarkdown ? { semanticMarkdown: enriched.semanticMarkdown } : {}),
+            ...(enriched?.rawTexList ? { rawTexList: enriched.rawTexList } : {}),
+            ...(enriched?.codeBlocks ? { codeBlocks: enriched.codeBlocks } : {}),
+            ...(enriched?.nodeSummary !== undefined ? { nodeSummary: enriched.nodeSummary } : {}),
+          });
+
+          let acknowledged = immediate.consumed;
+          const acknowledge = (accepted: boolean) => {
+            if (accepted) {
+              acknowledged = true;
+              markBrowserChatHandoffConsumed(handoffId);
+            }
+          };
+          const payload: BrowserPointPromptPayload = {
+            handoffId,
+            kind: selectionKind,
+            pageUrl,
+            pageTitle,
+            rect: resolvedRect,
+            imageDataUrl: finalImage,
+            viewportWidth: safeW,
+            viewportHeight: safeH,
+            capturedAt,
             ...(enriched?.semanticMarkdown ? { semanticMarkdown: enriched.semanticMarkdown } : {}),
             ...(enriched?.rawTexList ? { rawTexList: enriched.rawTexList } : {}),
             ...(enriched?.codeBlocks ? { codeBlocks: enriched.codeBlocks } : {}),
             ...(enriched?.nodeSummary !== undefined ? { nodeSummary: enriched.nodeSummary } : {}),
             acknowledge,
           };
-          try {
-            window.dispatchEvent(
-              new CustomEvent(BROWSER_POINT_PROMPT_SELECTED_EVENT, { detail: payload }),
-            );
-          } catch {
-            // Ignore event dispatch failure in isolated test sandboxes.
+          if (!acknowledged) {
+            try {
+              window.dispatchEvent(
+                new CustomEvent(BROWSER_POINT_PROMPT_SELECTED_EVENT, { detail: payload }),
+              );
+            } catch {
+              // Ignore event dispatch failure in isolated test sandboxes.
+            }
           }
           onConfirm(payload, acknowledged);
           return;

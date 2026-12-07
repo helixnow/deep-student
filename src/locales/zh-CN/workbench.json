@@ -883,7 +883,8 @@
       "title": "内置浏览器",
       "desc": "在学习桌面中打开独立浏览器窗口（网页在安全隔离环境中运行）。需先启用学习桌面。",
       "needWorkbench": "请先启用学习桌面，才能打开内置浏览器相关选项。",
-      "webUiUnavailable": "内置浏览器仅在桌面客户端中可用，当前网页版不支持内嵌浏览器窗口。"
+      "webUiUnavailable": "内置浏览器仅在桌面客户端中可用，当前网页版不支持内嵌浏览器窗口。",
+      "webUiNeedCdp": "当前网页版尚未配置受管浏览器服务。请在下方「高级（浏览器）」中填写本地远程调试地址并保存后再开启。"
     },
     "unsavedTabGuard": {
       "title": "有未保存的更改，确定要切换吗？",
@@ -1049,7 +1050,8 @@
       "frameImageAlt": "{{time}} 课堂截帧",
       "noteTitleSuffix": "{{title}} · 网课笔记",
       "drmFallbackHint": "受保护视频流仅记录 {{time}} 时间戳与字幕",
-      "captureFailed": "网课截帧失败：{{error}}"
+      "captureFailed": "网课截帧失败：{{error}}",
+      "seekVideoNotFound": "当前页面未检测到可定位的视频播放器，已打开原网页"
     }
   },
   "devPanel": {

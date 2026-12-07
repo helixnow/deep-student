@@ -22,9 +22,21 @@ import {
   showBrowserContentWindow,
   useBrowserSessionStore,
 } from '@/features/browser';
-import { launchWorkbenchApp } from '@/shared/workbenchHost';
+import * as workbenchHost from '@/shared/workbenchHost';
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
+import { isMobilePlatform } from '@/utils/platform';
+import { openUrl } from '@/utils/urlOpener';
+
+function safeIsWorkbenchHostEnabled(): boolean {
+  try {
+    return typeof workbenchHost.isWorkbenchHostEnabled === 'function'
+      ? workbenchHost.isWorkbenchHostEnabled()
+      : true;
+  } catch {
+    return true;
+  }
+}
 
 export type BrowserHandoffReasonKind = 'password' | 'captcha' | 'login' | 'default';
 
@@ -316,7 +328,26 @@ export const BrowserHandoffCard: React.FC<BrowserHandoffCardProps> = ({
     });
   }, [data.chatSessionId, data.handoffId]);
 
+  const workbenchHostEnabled = safeIsWorkbenchHostEnabled();
+  const hasDesktopBrowserSurface = !isMobilePlatform() && workbenchHostEnabled;
+  const canSwitchInShell = Boolean(onSwitchToBrowser) || hasDesktopBrowserSurface;
+  const canResumeInShell = Boolean(onResume) || hasDesktopBrowserSurface;
+
+  const externalHttpUrl = useMemo(() => {
+    const candidate = (data.url ?? '').trim();
+    if (!candidate || !/^https?:\/\//i.test(candidate)) return null;
+    try {
+      const parsed = new URL(candidate);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.toString() : null;
+    } catch {
+      return null;
+    }
+  }, [data.url]);
+
   const promptText = (() => {
+    if (!canSwitchInShell && !canResumeInShell) {
+      return t('blocks.mcpTool.browserHandoff.unsupportedShellPrompt');
+    }
     const customMsg = (data.message ?? '').trim();
     const looksLikeRawErrorCode =
       customMsg === ''
@@ -341,9 +372,11 @@ export const BrowserHandoffCard: React.FC<BrowserHandoffCardProps> = ({
     try {
       if (onSwitchToBrowser) {
         await onSwitchToBrowser();
-      } else {
-        launchWorkbenchApp({ typeId: BROWSER_APP_TYPE_ID, reason: 'api' });
+      } else if (hasDesktopBrowserSurface) {
+        workbenchHost.launchWorkbenchApp({ typeId: BROWSER_APP_TYPE_ID, reason: 'api' });
         await Promise.allSettled([showBrowserContentWindow(), focusBrowserContentApi()]);
+      } else if (externalHttpUrl) {
+        await openUrl(externalHttpUrl);
       }
     } catch (error: unknown) {
       showGlobalNotification(
@@ -353,7 +386,7 @@ export const BrowserHandoffCard: React.FC<BrowserHandoffCardProps> = ({
     } finally {
       setSwitching(false);
     }
-  }, [onSwitchToBrowser, switching, t]);
+  }, [externalHttpUrl, hasDesktopBrowserSurface, onSwitchToBrowser, switching, t]);
 
   const handleResume = useCallback(async () => {
     if (resumeLockRef.current || resumed) return;
@@ -363,6 +396,9 @@ export const BrowserHandoffCard: React.FC<BrowserHandoffCardProps> = ({
       if (onResume) {
         await onResume();
       } else {
+        if (!hasDesktopBrowserSurface) {
+          return;
+        }
         const storeState =
           typeof useBrowserSessionStore?.getState === 'function'
             ? useBrowserSessionStore.getState()
@@ -465,7 +501,7 @@ export const BrowserHandoffCard: React.FC<BrowserHandoffCardProps> = ({
       resumeLockRef.current = false;
       setResuming(false);
     }
-  }, [data, handbackEventName, onResume, resumed, t]);
+  }, [data, handbackEventName, hasDesktopBrowserSurface, onResume, resumed, t]);
 
   return (
     <div
@@ -507,41 +543,58 @@ export const BrowserHandoffCard: React.FC<BrowserHandoffCardProps> = ({
         </div>
       </div>
 
-      {!resumed && (
+      {!resumed && (canSwitchInShell || canResumeInShell || externalHttpUrl) && (
         <div className="mt-2 flex flex-wrap items-center gap-2 pl-6">
-          <DsButton
-            variant="ghost"
-            size="sm"
-            disabled={switching}
-            onClick={() => void handleSwitchToBrowser()}
-            className="gap-1.5 bg-background/70 text-foreground hover:bg-[var(--interactive-hover)]"
-            data-testid="browser-handoff-switch-btn"
-          >
-            <ArrowSquareOut size={13} className="shrink-0" />
-            <span className="min-w-0 truncate">
-              {t('blocks.mcpTool.browserHandoff.switchToBrowser')}
-            </span>
-          </DsButton>
+          {canSwitchInShell ? (
+            <DsButton
+              variant="ghost"
+              size="sm"
+              disabled={switching}
+              onClick={() => void handleSwitchToBrowser()}
+              className="gap-1.5 bg-background/70 text-foreground hover:bg-[var(--interactive-hover)]"
+              data-testid="browser-handoff-switch-btn"
+            >
+              <ArrowSquareOut size={13} className="shrink-0" />
+              <span className="min-w-0 truncate">
+                {t('blocks.mcpTool.browserHandoff.switchToBrowser')}
+              </span>
+            </DsButton>
+          ) : externalHttpUrl ? (
+            <DsButton
+              variant="ghost"
+              size="sm"
+              onClick={() => void openUrl(externalHttpUrl)}
+              className="gap-1.5 bg-background/70 text-foreground hover:bg-[var(--interactive-hover)]"
+              data-testid="browser-handoff-open-external-btn"
+            >
+              <ArrowSquareOut size={13} className="shrink-0" />
+              <span className="min-w-0 truncate">
+                {t('blocks.mcpTool.browserHandoff.openInSystemBrowser')}
+              </span>
+            </DsButton>
+          ) : null}
 
-          <DsButton
-            variant="ghost"
-            size="sm"
-            disabled={resuming}
-            onClick={() => void handleResume()}
-            className="gap-1.5 border border-border/60 bg-background text-foreground hover:bg-[var(--interactive-hover)]"
-            data-testid="browser-handoff-resume-btn"
-          >
-            {resuming ? (
-              <CircleNotch size={13} className="shrink-0 animate-spin" />
-            ) : (
-              <CheckCircle size={13} className="shrink-0" />
-            )}
-            <span className="min-w-0 truncate">
-              {resuming
-                ? t('blocks.mcpTool.browserHandoff.resuming')
-                : t('blocks.mcpTool.browserHandoff.resumeContinue')}
-            </span>
-          </DsButton>
+          {canResumeInShell && (
+            <DsButton
+              variant="ghost"
+              size="sm"
+              disabled={resuming}
+              onClick={() => void handleResume()}
+              className="gap-1.5 border border-border/60 bg-background text-foreground hover:bg-[var(--interactive-hover)]"
+              data-testid="browser-handoff-resume-btn"
+            >
+              {resuming ? (
+                <CircleNotch size={13} className="shrink-0 animate-spin" />
+              ) : (
+                <CheckCircle size={13} className="shrink-0" />
+              )}
+              <span className="min-w-0 truncate">
+                {resuming
+                  ? t('blocks.mcpTool.browserHandoff.resuming')
+                  : t('blocks.mcpTool.browserHandoff.resumeContinue')}
+              </span>
+            </DsButton>
+          )}
         </div>
       )}
     </div>

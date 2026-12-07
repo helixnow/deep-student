@@ -261,7 +261,10 @@
       "noteDefaultTitle": "Chat Note {{date}}",
       "branch": "Branch from here",
       "branchSuccess": "Branch session created",
-      "branchFailed": "Branch failed"
+      "branchFailed": "Branch failed",
+      "createTodoSuccess": "Added to To-Do",
+      "openTodo": "Open To-Do",
+      "createTodoFailed": "Failed to create to-do"
     },
     "branchedFromHere": "Branched from here",
     "touchBar": {
@@ -821,7 +824,9 @@
         "resuming": "Resuming…",
         "resumed": "Handed back to assistant",
         "resumeFailed": "Failed to resume assistant: {{error}}",
-        "switchFailed": "Failed to switch to browser window: {{error}}"
+        "switchFailed": "Failed to switch to browser window: {{error}}",
+        "unsupportedShellPrompt": "Built-in browser takeover is unavailable in this view. Continue this task on the desktop Study Desktop, or open the page in your system browser.",
+        "openInSystemBrowser": "Open in system browser"
       }
     },
     "workbenchOps": {

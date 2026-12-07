@@ -42,36 +42,43 @@ import {
 import { DsButton } from '@/components/ui/DsButton';
 import { AppMenu, AppMenuContent, AppMenuItem, AppMenuTrigger } from '@/components/ui/app-menu';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { launchWorkbenchApp } from '@/shared/workbenchHost';
+import {
+  createBrowserChatHandoffId,
+  enqueueBrowserChatHandoff,
+  markBrowserChatHandoffConsumed,
+  tryDeliverBrowserChatHandoffNow,
+} from '@/shared/browserChatHandoff';
+import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
+import { useViewStore } from '@/stores/viewStore';
 import { cn } from '@/utils/cn';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
-import { useBrowserSession } from '@/features/browser/hooks/useBrowserSession';
-import { useBrowserSessionStore } from '@/features/browser/sessionStore';
-import { browserApi, localizeBrowserGateMessage } from '@/features/browser/browserApi';
 import {
+  activateBrowserCoVision,
   BROWSER_CONTENT_USER_INPUT_EVENT,
   BROWSER_CONTEXT_MENU_LEARNING_ACTION_EVENT,
   BROWSER_NATIVE_CONTEXT_MENU_LEARNING_ACTION_EVENT,
-} from '@/features/browser/controlModeSync';
-import {
+  browserApi,
   browserSurfaceBoundsFromRect,
   browserSurfaceOcclusionsFromRects,
+  localizeBrowserGateMessage,
+  resolveBrowserLaunchability,
+  resolveEffectiveBrowserCapability,
   shouldShowBrowserSurface,
   shouldSuspendBrowserSurfaceForShellMotion,
-} from '@/features/browser/nativeSurface';
-import type {
-  BrowserContextMenuLearningAction,
-  BrowserContextMenuLearningPayload,
-  BrowserControlMode,
-  BrowserLocalAccessScope,
-  BrowserRemoteInputEvent,
-  BrowserScreencastFrame,
-  BrowserSurfaceHostMode,
-  BrowserSurfaceOcclusion,
-  BrowserTabInfo,
-} from '@/features/browser/types';
+  useBrowserSession,
+  useBrowserSessionStore,
+  type BrowserContextMenuLearningAction,
+  type BrowserContextMenuLearningPayload,
+  type BrowserControlMode,
+  type BrowserLocalAccessScope,
+  type BrowserRemoteInputEvent,
+  type BrowserScreencastFrame,
+  type BrowserSurfaceHostMode,
+  type BrowserSurfaceOcclusion,
+  type BrowserTabInfo,
+} from '@/features/browser';
 import type { AppWindowProps } from '../../core/types';
 import { hubListenKeyed } from '../../core/eventHub';
 import { useWorkbenchOverlay } from '../../core/shortcuts';
@@ -105,23 +112,38 @@ import {
   saveBrowserExcerptAsNote,
 } from './browserStudyActions';
 import './BrowserAppWindow.css';
-import {
-  activateBrowserCoVision,
-  resolveBrowserLaunchability,
-  resolveEffectiveBrowserCapability,
-} from '@/features/browser/gates';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 
 ensureBrowserFallbackAnchorHandler();
 
 export const BROWSER_LEARNING_ASK_AI_EVENT = 'browser:context-menu-ask-ai';
 const VIDEO_PLAYBACK_RATES = [1, 1.25, 1.5, 2] as const;
+const IME_TRAILING_ENTER_GUARD_MS = 80;
+const VIDEO_SEEK_RETRY_INTERVAL_MS = 250;
+const VIDEO_SEEK_RETRY_BUDGET_MS = 5_000;
+const MAX_VIDEO_SEEK_ATTEMPTS = 20;
+
+function ensureChatSurfaceOpenForHandoff(): void {
+  const workbenchEnabled =
+    typeof isWorkbenchHostEnabled === 'function' ? isWorkbenchHostEnabled() : true;
+  if (workbenchEnabled) {
+    launchWorkbenchApp({ typeId: 'chat', reason: 'api' });
+    return;
+  }
+  try {
+    useViewStore.getState().setCurrentView('chat-v2');
+  } catch {
+    // noop
+  }
+}
 
 function parseContextMenuLearningPayload(raw: unknown): BrowserContextMenuLearningPayload | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   const actionRaw = obj.action;
   if (
+    actionRaw !== 'explain' &&
+    actionRaw !== 'translate' &&
     actionRaw !== 'ask_ai' &&
     actionRaw !== 'save_to_note' &&
     actionRaw !== 'create_flashcard'
@@ -151,6 +173,17 @@ function parseContextMenuLearningPayload(raw: unknown): BrowserContextMenuLearni
         (item): item is string => typeof item === 'string',
       )
     : undefined;
+  const codeBlocks = Array.isArray(obj.codeBlocks ?? obj.code_blocks)
+    ? ((obj.codeBlocks ?? obj.code_blocks) as unknown[]).filter(
+        (item): item is string => typeof item === 'string',
+      )
+    : undefined;
+  const nodeSummary =
+    typeof (obj.nodeSummary ?? obj.node_summary) === 'string'
+      ? ((obj.nodeSummary ?? obj.node_summary) as string)
+      : (obj.nodeSummary ?? obj.node_summary) === null
+        ? null
+        : undefined;
   const pageUrl =
     typeof obj.pageUrl === 'string' && obj.pageUrl.trim() !== ''
       ? obj.pageUrl.trim()
@@ -178,6 +211,8 @@ function parseContextMenuLearningPayload(raw: unknown): BrowserContextMenuLearni
     selectionText,
     ...(semanticMarkdown ? { semanticMarkdown } : {}),
     ...(rawTexList ? { rawTexList } : {}),
+    ...(codeBlocks ? { codeBlocks } : {}),
+    ...(nodeSummary !== undefined ? { nodeSummary } : {}),
     pageUrl,
     pageTitle,
     sessionId,
@@ -270,6 +305,8 @@ const AddressBar: React.FC<{
   onSubmit: (value: string) => void;
 }> = ({ draft, loading, disabled = false, security, inputRef, onDraftChange, onSubmit }) => {
   const { t } = useTranslation('workbench');
+  const isComposingRef = useRef(false);
+  const compositionEndAtRef = useRef(0);
   const securityLabel =
     security === 'secure'
       ? t('browser.secureConnection')
@@ -277,13 +314,18 @@ const AddressBar: React.FC<{
         ? t('browser.insecureConnection')
         : t('browser.connectionUnknown');
 
+  const isWithinImeGuardWindow = () =>
+    isComposingRef.current ||
+    (compositionEndAtRef.current > 0 &&
+      Date.now() - compositionEndAtRef.current < IME_TRAILING_ENTER_GUARD_MS);
+
   return (
     <form
       className="wb-browser-address"
       data-loading={loading ? 'true' : 'false'}
       onSubmit={(e) => {
         e.preventDefault();
-        if (disabled) return;
+        if (disabled || isWithinImeGuardWindow()) return;
         const next = draft.trim();
         if (next) onSubmit(next);
       }}
@@ -309,6 +351,24 @@ const AddressBar: React.FC<{
         value={draft}
         disabled={disabled}
         onChange={(e) => onDraftChange(e.target.value)}
+        onCompositionStart={() => {
+          isComposingRef.current = true;
+        }}
+        onCompositionEnd={() => {
+          isComposingRef.current = false;
+          compositionEndAtRef.current = Date.now();
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== 'Enter') return;
+          if (
+            isWithinImeGuardWindow() ||
+            event.nativeEvent.isComposing ||
+            event.keyCode === 229
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
         placeholder={t('browser.addressPlaceholder')}
         aria-label={t('browser.addressPlaceholder')}
         /* 长 URL 被省略号截断时，悬停仍可读到完整地址 */
@@ -797,8 +857,8 @@ const RemoteScreencastViewport: React.FC<{
       const input = imeInputRef.current;
       const text = event.data || input?.value || '';
       if (input) input.value = '';
-      if (!text) return;
       lastCompositionRef.current = { text, at: Date.now() };
+      if (!text) return;
       onRemoteInput({ type: 'insertText', text });
     },
     [onRemoteInput],
@@ -812,8 +872,7 @@ const RemoteScreencastViewport: React.FC<{
       event.currentTarget.value = '';
       if (!text) return;
       const recent = lastCompositionRef.current;
-      if (recent && recent.text === text && Date.now() - recent.at < 50) {
-        lastCompositionRef.current = null;
+      if (recent && recent.text === text && Date.now() - recent.at < IME_TRAILING_ENTER_GUARD_MS) {
         return;
       }
       onRemoteInput({ type: 'insertText', text });
@@ -831,6 +890,12 @@ const RemoteScreencastViewport: React.FC<{
     [onRemoteInput],
   );
 
+  const isTrailingCompositionEnter = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Enter') return false;
+    const recent = lastCompositionRef.current;
+    return recent !== null && Date.now() - recent.at < IME_TRAILING_ENTER_GUARD_MS;
+  }, []);
+
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
       if (
@@ -840,6 +905,10 @@ const RemoteScreencastViewport: React.FC<{
         event.keyCode === 229 ||
         event.key === 'Unidentified'
       ) {
+        return;
+      }
+      if (isTrailingCompositionEnter(event)) {
+        event.preventDefault();
         return;
       }
       // 允许本机 Cmd/Ctrl+V 触发浏览器原生 paste 事件，由 handlePaste 转发剪贴板文本
@@ -856,7 +925,7 @@ const RemoteScreencastViewport: React.FC<{
       }
       onRemoteInput({ type: 'keyDown', key: event.key, modifiers });
     },
-    [onRemoteInput],
+    [isTrailingCompositionEnter, onRemoteInput],
   );
 
   const handleKeyUp = useCallback(
@@ -870,6 +939,10 @@ const RemoteScreencastViewport: React.FC<{
       ) {
         return;
       }
+      if (isTrailingCompositionEnter(event)) {
+        event.preventDefault();
+        return;
+      }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'v') {
         return;
       }
@@ -879,7 +952,7 @@ const RemoteScreencastViewport: React.FC<{
       event.preventDefault();
       onRemoteInput({ type: 'keyUp', key: event.key, modifiers: eventModifiers(event) });
     },
-    [onRemoteInput],
+    [isTrailingCompositionEnter, onRemoteInput],
   );
 
   return (
@@ -1819,15 +1892,18 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   }, [windowId]);
 
   useEffect(() => {
-    if (!launchPayload || typeof launchPayload !== 'object') return;
-    if ((launchPayload as { focusAddress?: unknown }).focusAddress === true) {
-      const emit = () => {
-        addressRef.current?.focus();
-        addressRef.current?.select();
-      };
-      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(emit);
-      window.setTimeout(emit, 120);
+    if (!launchPayload || typeof launchPayload !== 'object') return undefined;
+    if ((launchPayload as { focusAddress?: unknown }).focusAddress !== true) return undefined;
+    const emit = () => {
+      addressRef.current?.focus();
+      addressRef.current?.select();
+    };
+    emit();
+    if (typeof requestAnimationFrame === 'function') {
+      const rafId = requestAnimationFrame(emit);
+      return () => cancelAnimationFrame(rafId);
     }
+    return undefined;
   }, [launchPayload]);
 
   const pendingNavigateUrlRef = useRef<string | null>(null);
@@ -2012,18 +2088,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
 
   const [importingDownload, setImportingDownload] = useState(false);
   const [grantingLocalAccess, setGrantingLocalAccess] = useState(false);
-  const deliveryTimersRef = useRef<number[]>([]);
   const lastContextActionSigRef = useRef<{ sig: string; at: number } | null>(null);
-
-  useEffect(() => {
-    const timers = deliveryTimersRef.current;
-    return () => {
-      for (const timer of timers) {
-        window.clearTimeout(timer);
-      }
-      timers.length = 0;
-    };
-  }, []);
 
   const [capturingVideoMoment, setCapturingVideoMoment] = useState(false);
   const capturingVideoLockRef = useRef(false);
@@ -2353,44 +2418,34 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         return;
       }
 
-      // 对话窗口尚未挂载监听器时，自动唤起对话窗口并带 ack 回调做有界重试，杜绝假成功。
-      launchWorkbenchApp({ typeId: 'chat', reason: 'api' });
-      let acknowledged = false;
-      const acknowledge = (accepted: boolean) => {
-        if (!accepted || acknowledged) return;
-        acknowledged = true;
-        showGlobalNotification(
-          'success',
-          t('browser.regionPicker.sentSuccess', { defaultValue: '已将选区发送到对话' }),
-        );
-      };
-
-      const retryDelaysMs = [120, 360, 750];
-      retryDelaysMs.forEach((delay, index) => {
-        const timerId = window.setTimeout(() => {
-          if (acknowledged) return;
-          try {
-            window.dispatchEvent(
-              new CustomEvent(BROWSER_POINT_PROMPT_SELECTED_EVENT, {
-                detail: { ...payload, acknowledge },
-              }),
-            );
-          } catch {
-            // noop
-          }
-          if (!acknowledged && index === retryDelaysMs.length - 1) {
-            showGlobalNotification(
-              'warning',
-              t('browser.regionPicker.deliveryUnavailable', {
-                defaultValue: '对话窗口暂未就绪，未能附加选区截图，请打开对话后重试',
-              }),
-            );
-          }
-        }, delay);
-        deliveryTimersRef.current.push(timerId);
+      // 对话输入栏尚未挂载（冷启动/懒加载）时写入持久化待消费队列并唤起对话界面，
+      // 由 useBrowserInputBridge 挂载后幂等排空并回执通知，彻底清零盲猜挂载延时重试。
+      enqueueBrowserChatHandoff({
+        handoffId: payload.handoffId,
+        kind: 'point_prompt',
+        browserSessionId: session.sessionId,
+        selectionKind: payload.kind,
+        pageUrl: payload.pageUrl,
+        pageTitle: payload.pageTitle,
+        rect: payload.rect,
+        imageDataUrl: payload.imageDataUrl,
+        viewportWidth: payload.viewportWidth,
+        viewportHeight: payload.viewportHeight,
+        capturedAt: payload.capturedAt,
+        ...(payload.semanticMarkdown ? { semanticMarkdown: payload.semanticMarkdown } : {}),
+        ...(payload.rawTexList ? { rawTexList: payload.rawTexList } : {}),
+        ...(payload.codeBlocks ? { codeBlocks: payload.codeBlocks } : {}),
+        ...(payload.nodeSummary !== undefined ? { nodeSummary: payload.nodeSummary } : {}),
+        onConsumed: () => {
+          showGlobalNotification(
+            'success',
+            t('browser.regionPicker.sentSuccess', { defaultValue: '已将选区发送到对话' }),
+          );
+        },
       });
+      ensureChatSurfaceOpenForHandoff();
     },
-    [t],
+    [session.sessionId, t],
   );
 
   const dispatchContextMenuLearningAction = useCallback(
@@ -2436,14 +2491,43 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         return;
       }
 
-      let acknowledged = false;
-      const acknowledge = (accepted: boolean) => {
-        if (accepted) acknowledged = true;
-      };
       const { sessionId: rawBrowserSessionId, ...restParsed } = parsed;
       const resolvedBrowserSessionId = rawBrowserSessionId ?? session.sessionId ?? null;
+      const handoffId = createBrowserChatHandoffId();
+      const handoffInput = {
+        handoffId,
+        kind: 'context_menu' as const,
+        action: parsed.action,
+        browserSessionId: resolvedBrowserSessionId,
+        selectionText: parsed.selectionText,
+        ...(parsed.semanticMarkdown
+          ? {
+              selectionMarkdown: parsed.semanticMarkdown,
+              semanticMarkdown: parsed.semanticMarkdown,
+            }
+          : {}),
+        ...(parsed.rawTexList ? { rawTexList: parsed.rawTexList } : {}),
+        ...(parsed.codeBlocks ? { codeBlocks: parsed.codeBlocks } : {}),
+        ...(parsed.nodeSummary !== undefined ? { nodeSummary: parsed.nodeSummary } : {}),
+        pageUrl,
+        pageTitle,
+      };
+
+      const immediate = tryDeliverBrowserChatHandoffNow(handoffInput);
+      if (immediate.consumed) {
+        return;
+      }
+
+      let acknowledged = false;
+      const acknowledge = (accepted: boolean) => {
+        if (accepted) {
+          acknowledged = true;
+          markBrowserChatHandoffConsumed(handoffId);
+        }
+      };
       const detail = {
         ...restParsed,
+        handoffId,
         ...(resolvedBrowserSessionId ? { browserSessionId: resolvedBrowserSessionId } : {}),
         ...(parsed.semanticMarkdown ? { selectionMarkdown: parsed.semanticMarkdown } : {}),
         pageUrl,
@@ -2458,23 +2542,8 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         // noop
       }
       if (!acknowledged) {
-        launchWorkbenchApp({ typeId: 'chat', reason: 'api' });
-        const retryDelaysMs = [120, 360, 750];
-        retryDelaysMs.forEach((delay) => {
-          const timerId = window.setTimeout(() => {
-            if (acknowledged) return;
-            try {
-              window.dispatchEvent(
-                new CustomEvent(BROWSER_LEARNING_ASK_AI_EVENT, {
-                  detail: { ...detail, acknowledged: false, acknowledge },
-                }),
-              );
-            } catch {
-              // noop
-            }
-          }, delay);
-          deliveryTimersRef.current.push(timerId);
-        });
+        enqueueBrowserChatHandoff(handoffInput);
+        ensureChatSurfaceOpenForHandoff();
       }
     },
     [session.currentUrl, session.sessionId, session.title],
@@ -2489,7 +2558,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     }
   }, [handleImportDownload, importingDownload, pendingDownloadNotice]);
 
-  // 页面稳定后后台缓存视口静帧，供模态框/浮层遮挡时零闪烁替身显示
+  // 页面稳定后在浏览器空闲期缓存视口静帧，供模态框/浮层遮挡时零闪烁替身显示
   useEffect(() => {
     if (
       gatesDisabled ||
@@ -2497,22 +2566,31 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       session.loading ||
       hostMode !== 'embedded' ||
       browserOverlayOpen ||
-      domOccluded
+      domOccluded ||
+      typeof window === 'undefined' ||
+      typeof window.requestIdleCallback !== 'function'
     ) {
-      return;
+      return undefined;
     }
     const targetSessionId = session.sessionId;
-    const timer = window.setTimeout(() => {
-      void browserApi
-        .captureViewportSnapshot(targetSessionId)
-        .then((shot) => {
-          if (shot.ok && shot.dataUrl) {
-            setCachedSurfaceSnapshotUrl(shot.dataUrl);
-          }
-        })
-        .catch(() => {});
-    }, 520);
-    return () => window.clearTimeout(timer);
+    const idleId = window.requestIdleCallback(
+      () => {
+        void browserApi
+          .captureViewportSnapshot(targetSessionId)
+          .then((shot) => {
+            if (shot.ok && shot.dataUrl) {
+              setCachedSurfaceSnapshotUrl(shot.dataUrl);
+            }
+          })
+          .catch(() => {});
+      },
+      { timeout: 800 },
+    );
+    return () => {
+      if (typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleId);
+      }
+    };
   }, [
     browserOverlayOpen,
     domOccluded,
@@ -2642,7 +2720,10 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     session.tabs,
   ]);
 
-  // 冷启动或新开课页完成加载后，补偿执行待处理的网课秒级 seek（兼容 Coursera / 中国大学 MOOC / Canvas）
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  // 冷启动或新开课页完成加载后，受控探测重试网课秒级 seek（成功后才清锚点，超时无视频如实提示）
   useEffect(() => {
     if (
       !pendingAnchorReveal ||
@@ -2650,31 +2731,96 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       session.loading ||
       typeof browserApi.videoControl !== 'function'
     ) {
-      return;
+      return undefined;
     }
     if (Date.now() - pendingAnchorReveal.createdAt > 20_000) {
       setPendingAnchorReveal(null);
-      return;
-    }
-    if (pendingAnchorReveal.mode === 'video' && pendingAnchorReveal.timeSec !== undefined) {
-      if (!isSameVideoLessonUrl(session.currentUrl, pendingAnchorReveal.url)) {
-        return undefined;
+      if (pendingAnchorReveal.mode === 'video') {
+        showGlobalNotification(
+          'warning',
+          tRef.current('browser.videoCompanion.seekVideoNotFound', {
+            defaultValue: '当前页面未检测到可定位的视频播放器，已打开原网页',
+          }),
+        );
       }
-      const targetTime = pendingAnchorReveal.timeSec;
-      const targetSessionId = session.sessionId;
-      setPendingAnchorReveal(null);
-      const timer = window.setTimeout(() => {
-        void browserApi
-          .videoControl(targetSessionId, { action: 'seek', timeSec: targetTime })
-          .then((nextState) => {
-            if (nextState.hasVideo) setActiveVideo(nextState);
-          })
-          .catch(() => {});
-      }, 160);
-      return () => window.clearTimeout(timer);
+      return undefined;
     }
-    setPendingAnchorReveal(null);
-    return undefined;
+    if (pendingAnchorReveal.mode !== 'video' || pendingAnchorReveal.timeSec === undefined) {
+      setPendingAnchorReveal(null);
+      return undefined;
+    }
+    if (!isSameVideoLessonUrl(session.currentUrl, pendingAnchorReveal.url)) {
+      return undefined;
+    }
+
+    const targetTime = pendingAnchorReveal.timeSec;
+    const targetSessionId = session.sessionId;
+    const startedAt = Date.now();
+    let cancelled = false;
+    let inFlight = false;
+    let attempts = 0;
+    let intervalId: number | null = null;
+
+    const stopLoop = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const failWithNotice = () => {
+      if (cancelled) return;
+      cancelled = true;
+      stopLoop();
+      setPendingAnchorReveal(null);
+      showGlobalNotification(
+        'warning',
+        tRef.current('browser.videoCompanion.seekVideoNotFound', {
+          defaultValue: '当前页面未检测到可定位的视频播放器，已打开原网页',
+        }),
+      );
+    };
+
+    const attemptSeek = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      attempts += 1;
+      try {
+        const nextState = await browserApi.videoControl(targetSessionId, {
+          action: 'seek',
+          timeSec: targetTime,
+        });
+        if (cancelled) return;
+        if (nextState.hasVideo) {
+          cancelled = true;
+          stopLoop();
+          setActiveVideo(nextState);
+          setPendingAnchorReveal(null);
+          return;
+        }
+      } catch {
+        // SPA 播放器异步初始化期允许继续在超时预算内重试
+      } finally {
+        inFlight = false;
+      }
+      if (
+        !cancelled &&
+        (attempts >= MAX_VIDEO_SEEK_ATTEMPTS ||
+          Date.now() - startedAt >= VIDEO_SEEK_RETRY_BUDGET_MS)
+      ) {
+        failWithNotice();
+      }
+    };
+
+    void attemptSeek();
+    intervalId = window.setInterval(() => {
+      void attemptSeek();
+    }, VIDEO_SEEK_RETRY_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      stopLoop();
+    };
   }, [
     pendingAnchorReveal,
     session.currentUrl,
@@ -3097,10 +3243,28 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
           </div>
         </div>
       ) : null}
-      {!gatesDisabled &&
-      hostMode === 'remote' &&
-      session.sessionId &&
-      session.remoteDisconnected ? (
+      {!gatesDisabled && session.lastError ? (
+        <div className="wb-browser-error" role="alert" data-testid="wb-browser-error">
+          <WarningCircle size={14} weight="fill" aria-hidden />
+          <span className="wb-browser-error-text">
+            {localizeBrowserGateMessage(session.lastError ?? '')}
+          </span>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            iconOnly
+            className="wb-browser-error-dismiss"
+            onClick={session.clearError}
+            aria-label={t('browser.dismissError', { defaultValue: '关闭错误提示' })}
+            title={t('browser.dismissError', { defaultValue: '关闭错误提示' })}
+          >
+            <X size={12} weight="bold" aria-hidden />
+          </DsButton>
+        </div>
+      ) : !gatesDisabled &&
+        hostMode === 'remote' &&
+        session.sessionId &&
+        session.remoteDisconnected ? (
         <div
           className="wb-browser-reconnect"
           role="status"
@@ -3125,10 +3289,9 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
             {t('browser.remoteReconnectAction', { defaultValue: '重新连接' })}
           </DsButton>
         </div>
-      ) : null}
-      {!gatesDisabled &&
-      session.sessionId &&
-      session.pendingHandoff !== null ? (
+      ) : !gatesDisabled &&
+        session.sessionId &&
+        session.pendingHandoff !== null ? (
         <div
           className="wb-browser-handback"
           role="region"
@@ -3161,8 +3324,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
             </DsButton>
           </div>
         </div>
-      ) : null}
-      {!gatesDisabled && !session.sessionId && session.endedHandoffNotice ? (
+      ) : !gatesDisabled && !session.sessionId && session.endedHandoffNotice ? (
         <div
           className="wb-browser-handback"
           role="status"
@@ -3181,8 +3343,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
             </DsButton>
           </div>
         </div>
-      ) : null}
-      {!gatesDisabled && pendingDownloadNotice ? (
+      ) : !gatesDisabled && pendingDownloadNotice ? (
         <div
           className="wb-browser-reconnect"
           role="status"
@@ -3223,25 +3384,6 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
               <X size={12} weight="bold" aria-hidden />
             </DsButton>
           </div>
-        </div>
-      ) : null}
-      {!gatesDisabled && session.lastError ? (
-        <div className="wb-browser-error" role="alert" data-testid="wb-browser-error">
-          <WarningCircle size={14} weight="fill" aria-hidden />
-          <span className="wb-browser-error-text">
-            {localizeBrowserGateMessage(session.lastError ?? '')}
-          </span>
-          <DsButton
-            variant="ghost"
-            size="sm"
-            iconOnly
-            className="wb-browser-error-dismiss"
-            onClick={session.clearError}
-            aria-label={t('browser.dismissError', { defaultValue: '关闭错误提示' })}
-            title={t('browser.dismissError', { defaultValue: '关闭错误提示' })}
-          >
-            <X size={12} weight="bold" aria-hidden />
-          </DsButton>
         </div>
       ) : null}
       <div

@@ -28,23 +28,83 @@ import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
 import { TextShimmer } from '../ui/TextShimmer';
+import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { setPendingMemoryLocate } from '@/utils/pendingMemoryLocate';
 import { publishMindmapNodeTarget } from '@/features/mindmap/nodeTargetBridge';
 import { publishNotesQuoteTarget } from '@/features/notes/quoteTarget';
 import { dispatchOpenMediaRef } from '@/features/learning-hub/apps/views/media/mediaRefEvents';
-import {
-  findFirstMediaRef,
-  formatMediaRefTimestamp,
-} from '@/features/learning-hub/apps/views/media/mediaRefTime';
-import { getReadableToolName } from '@/features/chat/utils/toolDisplayName';
+import { getReadableToolName } from '../../utils/toolDisplayName';
 import { MultimodalSourceCard, resolveMultimodalImageSrc } from './MultimodalSourceCard';
-import {
-  buildResourceLocator,
-  canLocateResource,
-  DSTU_NAVIGATE_TO_KNOWLEDGE_BASE_EVENT,
-  type ResourceLocator,
-} from '@/features/learning-hub/learningHubContracts';
 import './UnifiedSourcePanel.css';
+
+export interface ResourceLocator {
+  resourceId?: string;
+  sourceId?: string;
+  resourceType?: string;
+  title?: string;
+  path?: string;
+}
+
+function normalizeLocatorField(value?: string): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function buildResourceLocator(input: ResourceLocator): ResourceLocator {
+  return {
+    resourceId: normalizeLocatorField(input.resourceId),
+    sourceId: normalizeLocatorField(input.sourceId),
+    resourceType: normalizeLocatorField(input.resourceType),
+    title: normalizeLocatorField(input.title),
+    path: normalizeLocatorField(input.path),
+  };
+}
+
+function canLocateResource(locator: ResourceLocator): boolean {
+  return Boolean(locator.sourceId || locator.resourceId || locator.path);
+}
+
+const MEDIA_REF_CITATION_REGEX = /\[媒体\s*@\s*([^\s:\]]+):(\d{1,3}(?::\d{1,3}){1,2})\]/g;
+
+function parseMediaRefTimestamp(raw: string): number | null {
+  const parts = raw.trim().split(':');
+  if (parts.length !== 2 && parts.length !== 3) return null;
+  const nums = parts.map((part) => (/^\d+$/.test(part) ? Number(part) : Number.NaN));
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+  if (parts.length === 2) {
+    const [minutes, seconds] = nums;
+    if (seconds >= 60) return null;
+    return minutes * 60 + seconds;
+  }
+  const [hours, minutes, seconds] = nums;
+  if (minutes >= 60 || seconds >= 60) return null;
+  return hours * 3600 + minutes * 60 + seconds;
+}
+
+function formatMediaRefTimestamp(seconds: number): string {
+  const safe = Number.isFinite(seconds) && seconds >= 0 ? Math.floor(seconds) : 0;
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  return hours > 0 ? `${pad2(hours)}:${pad2(minutes)}:${pad2(secs)}` : `${pad2(minutes)}:${pad2(secs)}`;
+}
+
+function findFirstMediaRef(texts: readonly (string | undefined | null)[]): MediaJumpTarget | null {
+  for (const text of texts) {
+    if (!text) continue;
+    MEDIA_REF_CITATION_REGEX.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = MEDIA_REF_CITATION_REGEX.exec(text)) !== null) {
+      const resourceId = match[1]?.trim();
+      const seconds = parseMediaRefTimestamp(match[2] ?? '');
+      if (resourceId && seconds !== null) {
+        return { resourceId, seconds };
+      }
+    }
+  }
+  return null;
+}
 
 interface UnifiedSourcePanelProps {
   data: UnifiedSourceBundle;
@@ -178,18 +238,76 @@ export function isLocalMarkdownSource(
   return /\.(md|markdown)$/i.test(title) || /\.(md|markdown)$/i.test(path);
 }
 
+const UUID_RESOURCE_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * 解析带 0-based `pageIndex` 的 PDF / 教材文档引用目标 ID。
+ * 兼容 `tb_|file_|att_|res_|doc_` 前缀、UUID 资源 ID、`resourceType: 'pdf'` 以及 `.pdf` 文件名/路径，
+ * 以便统一派发 `1-based`（`pageIndex + 1`）的 `pdf-ref:open` 原位跳页事件。
+ */
+export function resolvePdfJumpSourceId(
+  item: UnifiedSourceItem,
+  locator?: ResourceLocator,
+): string | null {
+  if (typeof item.pageIndex !== 'number' || !Number.isFinite(item.pageIndex) || item.pageIndex < 0) {
+    return null;
+  }
+  const candidateId = (
+    locator?.sourceId ||
+    item.sourceId ||
+    item.raw?.source_id ||
+    locator?.resourceId ||
+    item.resourceId ||
+    ''
+  ).trim();
+  if (!candidateId || isHttpUrl(candidateId) || /^(note_|mm_)/.test(candidateId)) {
+    return null;
+  }
+  if (isLocalMarkdownSource(item, locator)) {
+    return null;
+  }
+  const resType = (
+    locator?.resourceType ||
+    item.resourceType ||
+    item.raw?.source_type ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  if (
+    resType === 'note' ||
+    resType === 'mindmap' ||
+    resType === 'media' ||
+    resType === 'audio' ||
+    resType === 'video' ||
+    resType === 'epub'
+  ) {
+    return null;
+  }
+  const title = locator?.title || item.raw?.file_name || item.title || '';
+  const path = locator?.path || item.path || '';
+  if (
+    /^(tb_|file_|att_|res_|doc_)/.test(candidateId) ||
+    resType === 'pdf' ||
+    resType === 'textbook' ||
+    /\.pdf$/i.test(title) ||
+    /\.pdf$/i.test(path) ||
+    UUID_RESOURCE_ID_RE.test(candidateId)
+  ) {
+    return candidateId;
+  }
+  return null;
+}
+
 /** 点击正文 `[N]` 引用徽章时，是否自动一步到位打开右侧原文/媒体/导图/笔记/本地 MD */
 export function canAutoJumpCitationItem(
   item: UnifiedSourceItem,
   locator: ResourceLocator,
 ): boolean {
   if (resolveMediaJumpTarget(item)) return true;
+  if (resolvePdfJumpSourceId(item, locator)) return true;
   const sourceId = locator.sourceId ?? item.sourceId ?? item.raw?.source_id ?? '';
-  const isPagedDoc =
-    /^(tb_|file_|att_)/.test(sourceId) &&
-    typeof item.pageIndex === 'number' &&
-    item.pageIndex >= 0;
-  if (isPagedDoc) return true;
   if (/^(mm_|note_)/.test(sourceId) || locator.resourceType === 'note') return true;
   return isLocalMarkdownSource(item, locator);
 }
@@ -722,9 +840,7 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
     if (!memoryId) return;
     try {
       setPendingMemoryLocate(memoryId);
-      window.dispatchEvent(new CustomEvent(DSTU_NAVIGATE_TO_KNOWLEDGE_BASE_EVENT as any, {
-        detail: { preferTab: 'memory', locator }
-      }));
+      dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_KNOWLEDGE_BASE, { preferTab: 'memory', locator });
     } catch (error: unknown) {
       console.error('[UnifiedSourcePanel] Failed to dispatch memory navigate event:', error);
     }
@@ -741,15 +857,14 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
     }
     const locator = getItemResourceLocator(item);
     if (!canLocateResource(locator)) return;
-    // 有页码的 PDF / 教材来源：留在聊天页，右侧面板打开原文跳到该页并高亮命中片段
-    //（旧行为是跳去学习中心并停在第 1 页——定位信息里没有页码）
-    const pdfLikeId = locator.sourceId && /^(tb_|file_|att_)/.test(locator.sourceId) ? locator.sourceId : null;
+    // 有页码的 PDF / 教材来源：留在聊天页，右侧面板打开原文跳到 1-based 页码并高亮命中片段
+    const pdfLikeId = resolvePdfJumpSourceId(item, locator);
     if (pdfLikeId && typeof item.pageIndex === 'number' && item.pageIndex >= 0) {
       document.dispatchEvent(new CustomEvent('pdf-ref:open', {
         detail: {
           sourceId: pdfLikeId,
           pageNumber: item.pageIndex + 1,
-          quote: item.snippet || undefined,
+          quote: item.raw?.chunk_text || item.snippet || undefined,
           ...(sourceWindowId ? { sourceWindowId } : {}),
         },
       }));
@@ -795,9 +910,7 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
       return;
     }
     try {
-      window.dispatchEvent(new CustomEvent(DSTU_NAVIGATE_TO_KNOWLEDGE_BASE_EVENT as any, {
-        detail: { locator, preferTab: 'manage' }
-      }));
+      dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_KNOWLEDGE_BASE, { locator, preferTab: 'manage' });
     } catch (error: unknown) {
       console.error('[UnifiedSourcePanel] Failed to dispatch knowledge base locate event:', error);
     }
@@ -808,10 +921,7 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
    * 来源项操作按钮（卡片底部 / 移动端列表 / 内联详情共用）
    */
   const renderItemAction = useCallback((item: UnifiedSourceItem, compact: boolean) => {
-    // compact 视觉高度 24px；触屏（pointer:coarse）下两种形态都用 min-h 撑回 44px 触控热区
-    const btnClass = compact
-      ? 'text-primary !h-6 [@media(pointer:coarse)]:!min-h-11 text-xs'
-      : 'text-primary [@media(pointer:coarse)]:!min-h-11';
+    const btnClass = 'text-primary';
     const iconSize = compact ? 12 : 14;
     const mediaTarget = resolveMediaJumpTarget(item);
     if (mediaTarget) {

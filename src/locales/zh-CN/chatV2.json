@@ -261,7 +261,10 @@
       "noteDefaultTitle": "聊天笔记 {{date}}",
       "branch": "从此处分支",
       "branchSuccess": "已创建分支会话",
-      "branchFailed": "分支失败"
+      "branchFailed": "分支失败",
+      "createTodoSuccess": "已添加到待办",
+      "openTodo": "查看待办",
+      "createTodoFailed": "创建待办失败"
     },
     "branchedFromHere": "已从此处分支",
     "touchBar": {
@@ -821,7 +824,9 @@
         "resuming": "正在恢复…",
         "resumed": "已交回助手继续执行",
         "resumeFailed": "恢复助手执行失败：{{error}}",
-        "switchFailed": "切换到浏览器窗口失败：{{error}}"
+        "switchFailed": "切换到浏览器窗口失败：{{error}}",
+        "unsupportedShellPrompt": "当前界面不支持内置浏览器窗口接管。请在桌面端学习桌面中继续此任务，或先在系统浏览器中查看目标页面。",
+        "openInSystemBrowser": "在系统浏览器中打开"
       }
     },
     "workbenchOps": {

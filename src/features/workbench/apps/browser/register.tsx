@@ -7,9 +7,11 @@
  */
 import React from 'react';
 import { AppIconImage } from '../../icons/appIcons';
-import { BrowserApiError } from '@/features/browser/browserApi';
-import { browserMessages } from '@/features/browser';
-import { getBrowserSessionState } from '@/features/browser/sessionStore';
+import {
+  BrowserApiError,
+  browserMessages,
+  getBrowserSessionState,
+} from '@/features/browser';
 import { contributeWorkbenchApp } from '../../core/appContributions';
 import type { ActivationContext, ActivationResult } from '../../core/types';
 import {

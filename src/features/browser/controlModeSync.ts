@@ -5,7 +5,7 @@
  * 本模块经 workbench eventHub 单订阅，把 controlMode / URL / title / history / close
  * 写回 sessionStore，避免 chrome 与 content Webview / Rust 权威漂移。
  */
-import { hubListen } from '@/features/workbench/core/eventHub';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   getState as getBrowserState,
   parseBrowserVideoState,
@@ -524,24 +524,58 @@ function applyVideoStateChangedPayload(payload: unknown): void {
 /**
  * 订阅 ControlMode 权威事件。可重入：挂载计数，末次 dispose 才拆监听。
  */
+function subscribeHostEvent(
+  eventName: string,
+  handler: (payload: unknown) => void,
+): () => void {
+  let cancelled = false;
+  let unlisten: UnlistenFn | null = null;
+  void Promise.resolve(
+    listen(eventName, (event) => {
+      if (!cancelled) {
+        handler(event.payload);
+      }
+    }),
+  )
+    .then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    })
+    .catch(() => {
+      // Ignore missing native event bridge in isolated test environments.
+    });
+
+  return () => {
+    if (cancelled) return;
+    cancelled = true;
+    if (unlisten) {
+      unlisten();
+      unlisten = null;
+    }
+  };
+}
+
 export function ensureBrowserControlModeSync(): () => void {
   refCount += 1;
   if (unlisteners.length === 0) {
     unlisteners = [
-      hubListen(BROWSER_CONTROL_MODE_CHANGED_EVENT, applyControlModePayload),
-      hubListen(BROWSER_NAVIGATED_EVENT, applyNavigatedPayload),
-      hubListen(BROWSER_NAVIGATION_BLOCKED_EVENT, applyNavigationBlockedPayload),
-      hubListen(BROWSER_TITLE_CHANGED_EVENT, applyTitlePayload),
-      hubListen(BROWSER_CLOSED_EVENT, applyClosedPayload),
-      hubListen(BROWSER_SCREENCAST_FRAME_EVENT, applyScreencastFramePayload),
-      hubListen(BROWSER_SURFACE_DISCONNECTED_EVENT, applySurfaceDisconnectedPayload),
-      hubListen(BROWSER_HANDOFF_UPDATED_EVENT, applyHandoffUpdatedPayload),
-      hubListen(BROWSER_TAB_SHARE_CHANGED_EVENT, applyTabShareChangedPayload),
-      hubListen(BROWSER_DOWNLOAD_FINISHED_EVENT, applyDownloadFinishedPayload),
-      hubListen(BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT, applyDownloadFinishedPayload),
-      hubListen(BROWSER_LOCAL_ACCESS_REQUIRED_EVENT, applyLocalAccessRequiredPayload),
-      hubListen(BROWSER_VIDEO_STATE_CHANGED_EVENT, applyVideoStateChangedPayload),
-      hubListen(BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT, applyVideoStateChangedPayload),
+      subscribeHostEvent(BROWSER_CONTROL_MODE_CHANGED_EVENT, applyControlModePayload),
+      subscribeHostEvent(BROWSER_NAVIGATED_EVENT, applyNavigatedPayload),
+      subscribeHostEvent(BROWSER_NAVIGATION_BLOCKED_EVENT, applyNavigationBlockedPayload),
+      subscribeHostEvent(BROWSER_TITLE_CHANGED_EVENT, applyTitlePayload),
+      subscribeHostEvent(BROWSER_CLOSED_EVENT, applyClosedPayload),
+      subscribeHostEvent(BROWSER_SCREENCAST_FRAME_EVENT, applyScreencastFramePayload),
+      subscribeHostEvent(BROWSER_SURFACE_DISCONNECTED_EVENT, applySurfaceDisconnectedPayload),
+      subscribeHostEvent(BROWSER_HANDOFF_UPDATED_EVENT, applyHandoffUpdatedPayload),
+      subscribeHostEvent(BROWSER_TAB_SHARE_CHANGED_EVENT, applyTabShareChangedPayload),
+      subscribeHostEvent(BROWSER_DOWNLOAD_FINISHED_EVENT, applyDownloadFinishedPayload),
+      subscribeHostEvent(BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT, applyDownloadFinishedPayload),
+      subscribeHostEvent(BROWSER_LOCAL_ACCESS_REQUIRED_EVENT, applyLocalAccessRequiredPayload),
+      subscribeHostEvent(BROWSER_VIDEO_STATE_CHANGED_EVENT, applyVideoStateChangedPayload),
+      subscribeHostEvent(BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT, applyVideoStateChangedPayload),
     ];
   }
   let disposed = false;

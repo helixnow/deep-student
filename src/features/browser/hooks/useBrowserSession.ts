@@ -6,8 +6,12 @@
  */
 import { useCallback, useEffect } from 'react';
 
-import { interpretWorkbenchModeEnabled, WORKBENCH_MODE_SETTING_KEY } from '@/features/settings/components/workbenchMode';
-import { interpretBrowserChildGateEnabled, resolveBrowserLaunchability } from '../gates';
+import {
+  interpretBrowserChildGateEnabled,
+  interpretWorkbenchModeEnabled,
+  resolveBrowserLaunchability,
+  WORKBENCH_MODE_SETTING_KEY,
+} from '../gates';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { ensureBrowserControlModeSync } from '../controlModeSync';
 import { BROWSER_SETTING_KEYS } from '../navigationPolicy';

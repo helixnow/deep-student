@@ -3,12 +3,12 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const hubListenMock = vi.hoisted(() => vi.fn());
+const listenMock = vi.hoisted(() => vi.fn(async () => () => {}));
 const getBrowserStateMock = vi.hoisted(() => vi.fn());
 const navigateMock = vi.hoisted(() => vi.fn());
 
-vi.mock('@/features/workbench/core/eventHub', () => ({
-  hubListen: hubListenMock,
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: listenMock,
 }));
 
 vi.mock('../browserApi', async (importOriginal) => {
@@ -54,8 +54,8 @@ import {
 describe('browser controlModeSync R2-10', () => {
   beforeEach(() => {
     __resetControlModeSyncForTest();
-    hubListenMock.mockReset();
-    hubListenMock.mockReturnValue(() => {});
+    listenMock.mockReset();
+    listenMock.mockResolvedValue(() => {});
     getBrowserStateMock.mockReset();
     navigateMock.mockReset();
     getBrowserStateMock.mockResolvedValue({
@@ -81,9 +81,9 @@ describe('browser controlModeSync R2-10', () => {
     });
   });
 
-  it('经 eventHub 单入口订阅 control/navigation/title/closed/screencast 权威事件', () => {
+  it('单入口引用计数订阅 control/navigation/title/closed/screencast 权威事件', () => {
     const dispose = ensureBrowserControlModeSync();
-    expect(hubListenMock.mock.calls.map(([event]) => event)).toEqual([
+    expect(listenMock.mock.calls.map(([event]) => event)).toEqual([
       'browser:control-mode-changed',
       BROWSER_NAVIGATED_EVENT,
       BROWSER_NAVIGATION_BLOCKED_EVENT,

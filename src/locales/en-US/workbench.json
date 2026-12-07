@@ -883,7 +883,8 @@
       "title": "Built-in Browser",
       "desc": "Open a dedicated browser window on the Study Desktop (pages run in an isolated environment). Study Desktop must be enabled first.",
       "needWorkbench": "Enable Study Desktop first to change built-in browser options.",
-      "webUiUnavailable": "Built-in browser is only available in the desktop app and is not supported in the web version."
+      "webUiUnavailable": "Built-in browser is only available in the desktop app and is not supported in the web version.",
+      "webUiNeedCdp": "No managed browser endpoint is configured yet. Enter and save a local Remote CDP endpoint under Advanced (Browser) below first."
     },
     "unsavedTabGuard": {
       "title": "Unsaved changes",
@@ -1049,7 +1050,8 @@
       "frameImageAlt": "{{time}} Lecture Frame",
       "noteTitleSuffix": "{{title}} · Course Notes",
       "drmFallbackHint": "DRM-protected stream: saved {{time}} timestamp and caption",
-      "captureFailed": "Failed to capture video moment: {{error}}"
+      "captureFailed": "Failed to capture video moment: {{error}}",
+      "seekVideoNotFound": "No seekable video player was found on this page; opened the page instead"
     }
   },
   "devPanel": {
