@@ -79,6 +79,8 @@ export interface BranchNodeData extends Record<string, unknown> {
   /** 可选语义缩放层级标识（compact / overview 等极简态下隐藏微徽章） */
   lod?: string;
   lodTier?: string;
+  /** 强制使用盒式外框与盒边缘中心锚点（如异构子树根、鱼骨斜肋卡片等 level >= 2 场景） */
+  forceBoxChrome?: boolean;
   onOpenMenu?: (nodeId: string, position: { x: number; y: number }) => void;
 }
 
@@ -487,6 +489,7 @@ const STRUCTURE_CLASS_I18N_KEY: Record<SubtreeStructureClass, string> = {
 const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
   data,
   selected,
+  height,
 }) => {
   const t = useMindMapTranslate();
   const storeApi = useMindMapStoreApi();
@@ -665,13 +668,14 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
     isEditing,
   );
   const lockedFarHeight = effectiveFarLod
-    ? storeApi.getState().measuredNodeHeights[nodeId]
+    ? (storeApi.getState().measuredNodeHeights[nodeId] ??
+      (typeof height === 'number' && Number.isFinite(height) && height > 0 ? height : undefined))
     : undefined;
 
   const nodeTheme = data.level === 1 ? theme?.node?.branch : theme?.node?.leaf;
   const branchMetrics = getThemeFontMetrics(theme, false);
 
-  const isUnderlineNode = data.level >= 2;
+  const isUnderlineNode = data.level >= 2 && data.forceBoxChrome !== true;
   const effectiveBranchIndex =
     typeof data.branchIndex === 'number' ? data.branchIndex : docMeta.branchIndex;
   const branchColor =

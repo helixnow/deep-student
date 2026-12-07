@@ -228,6 +228,11 @@ export const createSearchSlice: MindMapSliceCreator<
 
       if (collapsedAncestorIds.size === 0) return;
 
+      if (!options?.silent) {
+        for (const id of collapsedAncestorIds) {
+          rt.autoFoldedNodeIds.delete(id);
+        }
+      }
       const steinerAncestors = collectSteinerAncestorIds(treeIndex, collapsedAncestorIds);
       applyMutation((state) => {
         const liveNodes = resolveDraftNodesById(

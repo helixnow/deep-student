@@ -22,6 +22,7 @@ import { useAnimatedNodes } from '../../hooks/useAnimatedNodes';
 import { useAsyncCanvasLayout } from '../../hooks/useAsyncCanvasLayout';
 import { computePriorityViewportBounds, useProgressiveLargeGraph } from '../../hooks/useProgressiveLargeGraph';
 import { useMarqueeSelection } from '../../hooks/useMarqueeSelection';
+import { buildSubtreeSpatialIndex } from '../../utils/layout/subtreeCulling';
 import { useCanvasDragMode } from '../../hooks/useCanvasDragMode';
 import { useMomentumPan } from '../../hooks/useMomentumPan';
 import { useViewportFollowContainerResize, type FollowViewport } from '../../hooks/useViewportFollowContainerResize';
@@ -44,7 +45,7 @@ import {
   useCanvasHoverPath, resolveCanvasLayoutRoot, buildCanvasLayoutConfig, normalizeTreeEdges,
   computeNodeSpawnOrigin, buildMinimapBranchColorMap, computeAncestorPathEdgeKeys,
   computeBranchIndexMap, computeSpotlightActiveIds, tryHandleSpotlightAltClick, buildStyledCanvasEdges,
-  useCanvasViewportLifecycle,
+  useCanvasViewportLifecycle, selectBulgingEdgeCandidates, CanvasBulgingEdgesRescue,
 } from './hooks/useCanvasHoverPath';
 import { prefersReducedMotion } from '@/styles/motion-springs';
 import { cn } from '@/utils/cn';
@@ -433,24 +434,6 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       [setSelectedAssociationId],
     );
 
-    const marqueeProps = useMarqueeSelection(storeApi, {
-      variant: isCoarsePointer || dragMode === 'pan' ? 'conservative' : 'aggressive',
-      layoutRoot,
-      layoutNodes,
-      containerRef: canvasContainerRef,
-      getViewport: reactFlowInstance.getViewport,
-      disabled: presentationMode || reciteMode || Boolean(assoc.associatingFromId),
-      onNodesSelected: clearSelectedAssociation,
-    });
-
-    const { onSelectionStart, onSelectionEnd, onMarqueeSelectionChange } = useCanvasMarqueeBadge({
-      canvasContainerRef,
-      selectionLength: selection.length,
-      associatingFromId: assoc.associatingFromId,
-      onClearSelectedAssociation: clearSelectedAssociation,
-      onMarqueeSelectionChangeRaw: marqueeProps.onSelectionChange,
-    });
-
     const nodeTypes = useMemo(
       () =>
         layoutEngine?.customNodeTypes
@@ -539,6 +522,31 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       () => applyDragPositionOverrides(enrichedNodes, drag.dragPositionOverride),
       [enrichedNodes, drag.dragPositionOverride],
     );
+
+    const nodesById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+    const canvasSpatialIndex = useMemo(
+      () => (layoutRoot && nodes.length > 0 ? buildSubtreeSpatialIndex(layoutRoot, nodes) : null),
+      [layoutRoot, nodes],
+    );
+
+    const marqueeProps = useMarqueeSelection(storeApi, {
+      variant: isCoarsePointer || dragMode === 'pan' ? 'conservative' : 'aggressive',
+      layoutRoot,
+      layoutNodes: nodes,
+      spatialIndex: canvasSpatialIndex,
+      containerRef: canvasContainerRef,
+      getViewport: reactFlowInstance.getViewport,
+      disabled: presentationMode || reciteMode || Boolean(assoc.associatingFromId),
+      onNodesSelected: clearSelectedAssociation,
+    });
+
+    const { onSelectionStart, onSelectionEnd, onMarqueeSelectionChange } = useCanvasMarqueeBadge({
+      canvasContainerRef,
+      selectionLength: selection.length,
+      associatingFromId: assoc.associatingFromId,
+      onClearSelectedAssociation: clearSelectedAssociation,
+      onMarqueeSelectionChangeRaw: marqueeProps.onSelectionChange,
+    });
 
     const summaryLayoutNodeById = useMemo(
       () =>
@@ -644,8 +652,14 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       resetKey: effectiveRootId,
       priorityBounds: priorityViewportBounds,
       pinnedNodeIds,
+      spatialIndex: canvasSpatialIndex,
     });
     progressiveStagingRef.current = isLargeGraph && !progressiveGraph.isComplete;
+
+    const bulgingEdgeCandidates = useMemo(
+      () => selectBulgingEdgeCandidates(progressiveGraph.edges, nodesById),
+      [progressiveGraph.edges, nodesById],
+    );
 
     useEffect(() => {
       if (progressiveGraph.isComplete && stableMeasuredHeightsRef.current !== measuredNodeHeights) {
@@ -1010,6 +1024,9 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
             associationSourceCenter={assoc.associationSourceCenter}
             associationPointer={assoc.associationPointer}
           />
+          {!isExporting && bulgingEdgeCandidates.length > 0 && (
+            <CanvasBulgingEdgesRescue candidateEdges={bulgingEdgeCandidates} nodeById={nodesById} containerRef={canvasContainerRef} />
+          )}
         </ReactFlow>
         </MindMapThemeContext.Provider>
 

@@ -462,8 +462,8 @@ function compactSubtreeContour(
       if (placedBottom.length > 0) {
         const clearance = minVerticalClearance(placedBottom, item.topContour, item.yOffset);
         const delta = clearance - gapAtDepth;
-        // 仅上提（正 delta）；净距不足的异常情形维持 resolve 结果不动
-        if (Number.isFinite(delta) && delta > 0) {
+        // 正 delta 上提收紧空白；负 delta（< -0.5，如超高父节点在 recenterParents 后向上越界侵入上兄弟）则向下推开恢复最小净距 gapAtDepth
+        if (Number.isFinite(delta) && (delta > 0 || delta < -0.5)) {
           item.yOffset -= delta;
           pendingShifts.set(item.node, (pendingShifts.get(item.node) ?? 0) - delta);
         }

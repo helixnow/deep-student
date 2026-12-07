@@ -14,10 +14,13 @@ import { BalancedLayoutEngine } from '../../../layouts/mindmap/BalancedLayoutEng
 import { TreeLayoutEngine } from '../../../layouts/mindmap/TreeLayoutEngine';
 import {
   buildSubtreeSpatialIndex,
+  computeExtendedEdgeAABB,
   normalizeRectToAABB,
+  queryCrossViewportEdgeVisibility,
   queryMarqueeIntersectingNodeIds,
   queryVisibleSubtreeNodeIds,
   viewportTransformToWorldAABB,
+  type CullableEdgeLike,
   type CullableLayoutNode,
   type RectInput,
   type SubtreeCullStats,
@@ -244,5 +247,54 @@ describe('subtreeCulling BVH engine', () => {
     );
     expect(new Set(hitContain)).toEqual(bruteContain);
     expect(hitContain.length).toBeLessThanOrEqual(hitIntersect.length);
+  });
+
+  it('[P1-3] rescues cross-viewport curved AssociationEdges and protruding FishboneEdges whose endpoint boxes lie outside the viewport', () => {
+    const nodes: CullableLayoutNode[] = [
+      { id: 'src_below', position: { x: 100, y: 900 }, width: 120, height: 40 },
+      { id: 'tgt_below', position: { x: 600, y: 900 }, width: 120, height: 40 },
+      { id: 'fb_header', position: { x: 700, y: -320 }, width: 120, height: 36 },
+      { id: 'fb_sub', position: { x: 640, y: 120 }, width: 110, height: 32 },
+    ];
+    const nodeById = new Map(nodes.map((n) => [n.id, n]));
+
+    const edges: CullableEdgeLike[] = [
+      {
+        id: 'assoc_arc',
+        source: 'src_below',
+        target: 'tgt_below',
+        type: 'association',
+        data: {
+          kind: 'association',
+          controlOffset1: { dx: 0, dy: -720 },
+          controlOffset2: { dx: 0, dy: -720 },
+        },
+      },
+      {
+        id: 'fb_sub_rib',
+        source: 'fb_header',
+        target: 'fb_sub',
+        type: 'fishbone',
+        data: {
+          boneRole: 'sub-rib',
+          direction: 'right',
+          ribAttachX: 520,
+          ribHeaderAnchorX: 700,
+          ribHeaderAnchorY: -302,
+        },
+      },
+    ];
+
+    const viewport: RectInput = { x: 0, y: 0, width: 580, height: 500 };
+
+    expect(computeExtendedEdgeAABB(edges[0], nodes[0], nodes[1]).bulgesBeyondEndpoints).toBe(true);
+    expect(computeExtendedEdgeAABB(edges[1], nodes[2], nodes[3]).bulgesBeyondEndpoints).toBe(true);
+
+    const rescued = queryCrossViewportEdgeVisibility(edges, nodeById, viewport, {
+      onlyCulledByStandardBox: true,
+    });
+    expect(rescued.edges.map((e) => e.id)).toEqual(['assoc_arc', 'fb_sub_rib']);
+    expect(rescued.endpointIds.has('src_below')).toBe(true);
+    expect(rescued.endpointIds.has('fb_sub')).toBe(true);
   });
 });

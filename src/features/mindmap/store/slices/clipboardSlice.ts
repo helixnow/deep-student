@@ -15,7 +15,7 @@ import {
   getNodeDepth,
   countNodes,
   getSubtreeHeight,
-  buildNodeIndex,
+  getCachedNodeIndex,
   collectNodeAndDescendantIds,
   removeNodesById,
   afterRemoveNodes,
@@ -37,7 +37,7 @@ export const createClipboardSlice: MindMapSliceCreator<
     copyNodes: (nodeIds: string[]) => {
       const { document } = get();
       const normalizedIds = collectTopLevelNodeIds(document.root, nodeIds);
-      const nodeById = buildNodeIndex(document.root).nodeById;
+      const nodeById = getCachedNodeIndex(document.root).nodeById;
       const copiedNodes: MindMapNode[] = [];
 
       for (const nodeId of normalizedIds) {
@@ -62,7 +62,7 @@ export const createClipboardSlice: MindMapSliceCreator<
       const { document } = get();
       const normalizedIds = collectTopLevelNodeIds(document.root, nodeIds, { excludeRoot: true });
       if (normalizedIds.length === 0) return;
-      const treeIndex = buildNodeIndex(document.root);
+      const treeIndex = getCachedNodeIndex(document.root);
       const removedIds = collectNodeAndDescendantIds(document.root, normalizedIds);
 
       const copiedNodes: MindMapNode[] = [];
@@ -123,7 +123,7 @@ export const createClipboardSlice: MindMapSliceCreator<
         return;
       }
 
-      const usedIds = new Set(buildNodeIndex(document.root).nodeById.keys());
+      const usedIds = new Set(getCachedNodeIndex(document.root).nodeById.keys());
       const nextNodeId = () => {
         let id = `node_${nanoid(10)}`;
         while (usedIds.has(id)) id = `node_${nanoid(10)}`;
@@ -150,7 +150,10 @@ export const createClipboardSlice: MindMapSliceCreator<
           parentNode.children.splice(insertAt, 0, ...forest);
         } else {
           // 与 addNode 一致：折叠父下粘贴时自动展开，避免节点存在但不可见
-          if (parentNode.collapsed === true) parentNode.collapsed = false;
+          if (parentNode.collapsed === true) {
+            parentNode.collapsed = false;
+            rt.autoFoldedNodeIds.delete(parentNode.id);
+          }
           parentNode.children.push(...forest);
         }
         state.focusedNodeId = forest[0].id;
@@ -177,7 +180,7 @@ export const createClipboardSlice: MindMapSliceCreator<
         return;
       }
 
-      const usedIds = new Set(buildNodeIndex(document.root).nodeById.keys());
+      const usedIds = new Set(getCachedNodeIndex(document.root).nodeById.keys());
       const nodes = texts.map((text) => {
         let id = `node_${nanoid(10)}`;
         while (usedIds.has(id)) id = `node_${nanoid(10)}`;
@@ -189,7 +192,10 @@ export const createClipboardSlice: MindMapSliceCreator<
         const parentNode = findNodeById(state.document.root, targetId);
         if (!parentNode) return;
         // 与 addNode 一致：折叠父下粘贴时自动展开
-        if (parentNode.collapsed === true) parentNode.collapsed = false;
+        if (parentNode.collapsed === true) {
+          parentNode.collapsed = false;
+          rt.autoFoldedNodeIds.delete(parentNode.id);
+        }
         parentNode.children.push(...nodes);
         state.focusedNodeId = nodes[0].id;
       });
@@ -273,7 +279,10 @@ export const createClipboardSlice: MindMapSliceCreator<
           liveParent.children.splice(insertAt, 0, ...forest);
         } else {
           // 与 addNode 一致：折叠父下粘贴时自动展开
-          if (targetNode.collapsed === true) targetNode.collapsed = false;
+          if (targetNode.collapsed === true) {
+            targetNode.collapsed = false;
+            rt.autoFoldedNodeIds.delete(targetNode.id);
+          }
           targetNode.children.push(...forest);
         }
         if (forest[0]) {

@@ -303,4 +303,35 @@ describe('mindmap_repo.rs', { timeout: 120_000 }, () => {
     db.run('UPDATE mindmaps SET settings = ?1 WHERE id = ?2', ['not-json', created.id]);
     expect(mindmaps().getMindmap(db, created.id)?.settings).toBeUndefined();
   });
+
+  it('skips redundant UPDATE mindmaps and __change_log echoes when neither content hash nor metadata changed', () => {
+    const created = mindmaps().createMindmap(db, {
+      title: 'Sync Hygiene',
+      content: doc({ text: 'stable' }),
+      defaultView: 'mindmap',
+    });
+    const currentContent = mindmaps().getMindmapContent(db, created.id)!;
+    const changeLogBefore = Number(
+      db.pluck<number>(
+        `SELECT COUNT(*) FROM __change_log WHERE table_name = 'mindmaps' AND record_id = ?1`,
+        [created.id],
+      ) ?? 0,
+    );
+
+    const noopUpdated = mindmaps().updateMindmap(db, created.id, {
+      content: currentContent,
+      defaultView: 'mindmap',
+      expectedUpdatedAt: created.updatedAt,
+    });
+    expect(noopUpdated.updatedAt).toBe(created.updatedAt);
+    expect(noopUpdated.contentUpdatedAt).toBe(created.contentUpdatedAt);
+
+    const changeLogAfterNoop = Number(
+      db.pluck<number>(
+        `SELECT COUNT(*) FROM __change_log WHERE table_name = 'mindmaps' AND record_id = ?1`,
+        [created.id],
+      ) ?? 0,
+    );
+    expect(changeLogAfterNoop).toBe(changeLogBefore);
+  });
 });
