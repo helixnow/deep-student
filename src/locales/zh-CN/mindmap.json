@@ -348,7 +348,8 @@
     "nodeCountExceeded": "导图节点过多，超过最大限制，无法保存",
     "invalidContent": "导图内容异常，无法保存，请稍后重试",
     "draftSaveFailed": "本地存储空间不足，草稿保存失败，请及时保存并确保网络畅通",
-    "externalUpdatedDirty": "导图已在别处被更新；当前存在未保存修改，保存时将提示处理冲突"
+    "externalUpdatedDirty": "导图已在别处被更新；当前存在未保存修改，保存时将提示处理冲突",
+    "conflictCopyTitle": "{{title}}（冲突副本 {{time}}）"
   },
   "style": {
     "bold": "加粗",
@@ -817,5 +818,6 @@
   },
   "common": {
     "save": "保存"
-  }
+  },
+  "defaultRootText": "中心主题"
 }
