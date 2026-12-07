@@ -545,3 +545,26 @@
 .outline-content-enter {
   animation: content-fade-in var(--mm-dur-enter, 150ms) var(--mm-ease-enter, ease-out) both;
 }
+
+.outline-deep-level-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  margin-right: 4px;
+  padding: 0 4px;
+  border-radius: var(--mm-radius-control, 5px);
+  background: var(--mm-bg-hover);
+  color: var(--mm-text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+/* 窄分屏（<= 560px，如 460px 双栏分屏与 360px 移动屏）自动收紧大纲层级缩进，防止深层子树挤压成一字竖排 */
+@container mm-root (max-width: 560px) {
+  .outline-node-row {
+    --mm-outline-base-pad: 8px;
+    --mm-indent-width: 16px;
+  }
+}

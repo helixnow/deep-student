@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render } from '@testing-library/react';
 
 import { createMindMapStore, type MindMapStoreApi } from '../../../store/mindmapStore';
 import { MindMapStoreContext } from '../../../store';
@@ -12,6 +12,12 @@ import {
   prepareOutlineResume,
 } from '../../../utils/viewContinuity';
 import { resolveOutlineCaretOffsetFromPoint } from '../../../utils/outlineCaret';
+import { flattenOutlineTree } from '../../../utils/searchFilter';
+import {
+  computeOutlineProjectedLevel,
+  resolveOutlineDropTarget,
+} from '../outlineStructureActions';
+import { MAX_VISUAL_OUTLINE_LEVEL } from '../outlineShared';
 import { OutlineView, type OutlineViewHandle } from '../../OutlineView';
 
 const stores: MindMapStoreApi[] = [];
@@ -444,5 +450,116 @@ describe('Wave 2 SOTA Track 5: Dual-Mode Switching Continuity Zero-Race Hardenin
     const resolved = ensureOutlineFocusTargetVisible(store, 'b_70');
     expect(resolved).toBe('b_70');
     expect(store.getState().viewRootId).toBeNull();
+  });
+
+  it('pins non-focused note editing rows across virtualized scrolling, flushes dirty drafts on filter unmount, guards post-IME Enter, and prevents bottom-left drop teleport to index 0', () => {
+    // 1. 底部左移反缩进拖拽绝不越界到 level=0 / index=0
+    const hierarchyDoc = makeRichHierarchyDoc();
+    const flatNodes = flattenOutlineTree(hierarchyDoc.root);
+    const flatNodeById = new Map(flatNodes.map((f) => [f.id, f]));
+    const flatNodeIndexById = new Map(flatNodes.map((f, idx) => [f.id, idx]));
+    const dropCtx = { flatNodes, flatNodeById, flatNodeIndexById };
+
+    // sec_3_1 位于整张大纲最末行（level=2），将 sec_1_1 拖到其 after 并大幅左移 -90px 反缩进
+    const projected = computeOutlineProjectedLevel('sec_1_1', 'sec_3_1', 'after', -90, dropCtx);
+    expect(projected).toBe(1);
+    const dropRes = resolveOutlineDropTarget({
+      docRoot: hierarchyDoc.root,
+      scopeRootId: 'root',
+      sourceId: 'sec_1_1',
+      targetId: 'sec_3_1',
+      pos: 'after',
+      offsetX: -90,
+      ctx: dropCtx,
+    });
+    // 必须落到 root 末尾（ch_3 之后，index = 3），绝不能瞬移到顶部 index = 0
+    expect(dropRes).toEqual({ parentId: 'root', index: 3 });
+
+    // 2. 虚拟化大纲中点击非聚焦行的备注：自动晋升焦点 + 钉住 editingNoteNodeId + 过滤卸载自动保存草稿
+    const largeDoc = makeVirtualizedCollapsedDoc(220);
+    largeDoc.root.children[4]!.note = 'Initial Note On Branch 5';
+    const store = mountStore(largeDoc, { focusedNodeId: 'b_1' });
+
+    let nowMs = 5000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+
+    const { container } = render(
+      <MindMapStoreContext.Provider value={store}>
+        <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
+          <div style={{ height: 500, width: 460 }}>
+            <OutlineView keymap="deep-student" descriptionPreview="full" />
+          </div>
+        </MindMapActiveContext.Provider>
+      </MindMapStoreContext.Provider>,
+    );
+
+    const noteDisplay = container.querySelector<HTMLElement>('[data-node-id="b_5"] .node-note')!;
+    expect(noteDisplay).toBeTruthy();
+    fireEvent.click(noteDisplay);
+    expect(store.getState().focusedNodeId).toBe('b_5');
+    expect(store.getState().editingNoteNodeId).toBe('b_5');
+
+    const noteTextarea = container.querySelector<HTMLTextAreaElement>(
+      '[data-node-id="b_5"] textarea.node-note-input',
+    )!;
+    expect(noteTextarea).toBeTruthy();
+    fireEvent.change(noteTextarea, { target: { value: 'Unsaved Draft Before Filter Unmount' } });
+
+    // 开启仅匹配项搜索过滤使 b_5 直接从 DOM 卸载（无 blur 触发），unmount cleanup 必须幂等落盘备注草稿
+    act(() => {
+      store.setState({
+        searchQuery: 'Branch 200',
+        searchResults: ['b_200'],
+        searchFilterMode: true,
+      });
+    });
+    expect(container.querySelector('[data-node-id="b_5"]')).toBeNull();
+    expect(store.getState().document.root.children[4]!.note).toBe(
+      'Unsaved Draft Before Filter Unmount',
+    );
+    expect(store.getState().editingNoteNodeId).toBeNull();
+
+    // 3. 120Hz WebKit compositionend 后 40ms 内的尾随 Enter 不得误拆分节点
+    act(() => {
+      store.setState({
+        searchQuery: '',
+        searchResults: [],
+        searchFilterMode: false,
+        focusedNodeId: 'b_2',
+      });
+    });
+    const b2Input = container.querySelector<HTMLTextAreaElement>(
+      '[data-node-id="b_2"] textarea[data-mm-outline-input="true"]',
+    )!;
+    expect(b2Input).toBeTruthy();
+    const childCountBeforeIme = store.getState().document.root.children.length;
+    fireEvent.compositionStart(b2Input);
+    fireEvent.compositionEnd(b2Input);
+    nowMs = 5040;
+    fireEvent.keyDown(b2Input, { key: 'Enter' });
+    expect(store.getState().document.root.children.length).toBe(childCountBeforeIme);
+
+    // 4. 超过 8 层深度时缩进封顶并展示紧凑层级徽章，避免窄分屏挤压成一字竖排
+    let deepCursor: MindMapNode = { id: 'deep_11', text: 'Depth 11 Content', children: [] };
+    for (let lvl = 10; lvl >= 1; lvl -= 1) {
+      deepCursor = { id: `deep_${lvl}`, text: `Depth ${lvl}`, children: [deepCursor] };
+    }
+    act(() => {
+      store.getState().setDocument({
+        version: '1.0',
+        root: { id: 'root', text: 'Deep Root', children: [deepCursor] },
+        meta: { createdAt: '2026-12-07T00:00:00.000Z' },
+      });
+    });
+    const deepControls = container.querySelector<HTMLElement>(
+      '[data-node-id="deep_11"] .node-left-controls',
+    )!;
+    expect(deepControls).toBeTruthy();
+    expect(deepControls.style.paddingLeft).toContain(`* var(--mm-indent-width`);
+    expect(deepControls.style.paddingLeft).toContain(`${MAX_VISUAL_OUTLINE_LEVEL} *`);
+    const deepBadge = container.querySelector('[data-node-id="deep_11"] [data-testid="outline-deep-level-badge"]');
+    expect(deepBadge?.textContent).toBe('L11');
+
+    nowSpy.mockRestore();
   });
 });

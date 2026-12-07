@@ -743,9 +743,9 @@ export const MindMapStatusBanners: React.FC<MindMapStatusBannersProps> = React.m
         {/* P2 人机双写：AI 建议确认条（组件内部空态返回 null，不套 InlineCollapse） */}
         {resourceId && <MindmapAgentSuggestionBar mindmapId={resourceId} />}
 
-        {/* 版本历史内联面板 */}
+        {/* 版本历史内联面板（仅桌面端内联，移动端由 MindMapMobileSubviews 全屏子屏接管） */}
         <AnimatePresence initial={false}>
-          {showVersionHistory && resourceId && (
+          {showVersionHistory && !isMobile && resourceId && (
             <InlineCollapse>
               <VersionHistoryPanel
                 mindmapId={resourceId}

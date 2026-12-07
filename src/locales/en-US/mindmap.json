@@ -65,7 +65,7 @@
     "undoDisabled": "Nothing to undo",
     "redoDisabled": "Nothing to redo",
     "masteryOverlay": "Mastery",
-    "masteryOverlayHint": "Show FSRS & recall mastery heatmap",
+    "masteryOverlayHint": "Show spaced-memory & recall mastery heatmap",
     "nodeFormat": "Node format",
     "quoteToChat": "Quote to AI Chat",
     "spotlightMode": "Spotlight",
@@ -120,8 +120,8 @@
     "exportFreemind": "Export FreeMind (.mm)",
     "dialogExportFreemind": "Export FreeMind (.mm)",
     "filterFreemind": "FreeMind Map",
-    "exportPureSvg": "Export Pure Vector SVG",
-    "dialogPureSvg": "Export Pure Vector SVG"
+    "exportPureSvg": "Export SVG Vector",
+    "dialogPureSvg": "Export SVG Vector"
   },
   "import": {
     "title": "Import",
@@ -427,6 +427,7 @@
     "confirmDelete": "Delete",
     "cancel": "Cancel",
     "collapseToggleHint": "⌥ subtree · ⌘ collapse to this level",
+    "collapseToggleHintWin": "Alt subtree · Ctrl collapse to this level",
     "breadcrumbHome": "Back to full outline"
   },
   "contextMenu": {
@@ -532,9 +533,9 @@
     "previewImage": "Preview image: {{name}}"
   },
   "sheets": {
-    "switcherLabel": "Switch sheet",
-    "switcherHint": "Multi-sheet import: focus the branch of a sheet",
-    "all": "All sheets"
+    "switcherLabel": "Switch canvas",
+    "switcherHint": "Multi-canvas import: focus the branch of a canvas",
+    "all": "All canvases"
   },
   "errorDetails": "Error details",
   "canvas": {
@@ -575,7 +576,10 @@
     "cancel": "Cancel",
     "tapAgainToDelete": "Tap to confirm",
     "deleteSelectedNodesQuestion": "Delete the {{count}} selected nodes?",
-    "zoomResetTooltipDetail": "Current zoom; click to reset to 100% ({{fitShortcut}} to fit view)"
+    "zoomResetTooltipDetail": "Current zoom; click to reset to 100% ({{fitShortcut}} to fit view)",
+    "collapseMinimap": "Collapse mini map",
+    "expandMinimap": "Expand mini map",
+    "minimapSurfaceAriaLabel": "Mini map navigation surface, click or drag to pan viewport"
   },
   "recite": {
     "title": "Recite Mode",
@@ -666,7 +670,7 @@
     }
   },
   "agent": {
-    "suggestion_pending": "The target mind map has unsaved or in-progress edits, so destructive operations were stashed as a suggestion (suggestionPending=true): a confirmation bar is now shown on the canvas, and accepting it applies the stashed operations automatically. Do NOT resubmit the same batch (that would double-apply) and do not retry via the backend data path; wait for user feedback before further action.",
+    "suggestion_pending": "The target mind map has unsaved or active edits, so destructive changes were stashed as a pending suggestion: a confirmation bar is now shown on the canvas, and accepting it applies them automatically. Do NOT resubmit the same batch (that would double-apply) and do not retry via the backend data path; wait for user feedback before further action.",
     "validation_children_not_array": "data.children must be an array",
     "validation_item_not_node": "Every item in children must be a node object",
     "validation_cycle": "children contains a circular reference",
@@ -689,8 +693,8 @@
     "cannot_move_to_self": "Cannot move a node into itself",
     "cannot_move_to_descendant": "Cannot move a node into its own descendant",
     "move_depth_limit": "The move would make node depth reach or exceed {{max}}",
-    "unknown_op_kind": "Unknown operation kind={{kind}}",
-    "resource_not_held": "Mind map {{resourceId}} is no longer held by the original store",
+    "unknown_op_kind": "Unsupported mind map operation: {{kind}}",
+    "resource_not_held": "Mind map {{resourceId}} is no longer open in the active view",
     "nested_children_validation_failed": "Nested children validation failed",
     "add_node_failed": "Failed to add node (depth/count limit)",
     "undo_add_conflict": "Undo add conflict: node {{id}} has been edited since",
@@ -709,8 +713,8 @@
     "undo_move_conflict": "Undo move conflict: node {{id}} has been moved again",
     "undo_move_restore_failed": "Undo move failed: node {{id}} could not return to its original position",
     "undo_move_save_failed": "Undo move failed: changes could not be saved",
-    "store_not_loaded": "The mind map store has not loaded the target resource (mindmapId≠resourceId or not open), so frontend staging is unavailable; fall back to the backend path",
-    "aborted": "Aborted (abort)",
+    "store_not_loaded": "The target mind map is not open in the current view; fall back to the backend path",
+    "aborted": "Aborted",
     "aborted_by_user": "Aborted (stopped or cancelled by the user)",
     "op_undone_target_switched": "{{label}} (target resource switched)",
     "target_switched": "The target mind map was switched during execution; remaining operations were not applied",
@@ -720,9 +724,9 @@
     "suggestion_save_failed": "Preceding operations were written to the current mind map but saving failed; the suggestion still awaits user confirmation — retry saving or undo first",
     "save_failed": "Operations were written to the current mind map but saving failed; retry saving or undo",
     "all_ops_failed": "None of the operations could be applied (missing anchors or limits)",
-    "partially_applied": "Some operations were applied (auto-saved); see undone for the rest",
+    "partially_applied": "Some changes were applied and auto-saved; remaining items were skipped",
     "applied": "Applied (auto-saved)",
-    "no_active_run": "No active run",
+    "no_active_run": "No active modification task",
     "suggestion_bar": {
       "title": "AI suggests changes",
       "accept": "Accept",
@@ -779,13 +783,22 @@
     "removeSummaryBrace": "Remove summary brace",
     "projectAsFlashcard": "Project as Flashcard",
     "unprojectFlashcard": "Remove Flashcard Projection",
-    "flashcardBadgeLabel": "CARD",
-    "flashcardBadgeHint": "Projected to FSRS flashcard deck (edits sync without resetting scheduling parameters)",
+    "flashcardBadgeLabel": "Card",
+    "flashcardBadgeHint": "Synced to spaced-repetition flashcard deck (edits sync without resetting review progress)",
     "exportHandout": "Handout",
     "exportHandoutHint": "Compile selected subtree into a structured lecture handout note with provenance links",
     "exportHandoutSuffix": "Lecture Handout",
     "exportHandoutSuccess": "Created handout note \"{{title}}\"",
     "exportHandoutFailed": "Failed to export handout: {{error}}"
+  },
+  "handout": {
+    "noNodesSelected": "No mind map nodes selected for handout export",
+    "defaultSuffix": "Lecture Handout",
+    "defaultMapTitle": "Mind Map",
+    "shortMapTitle": "Map",
+    "createFailed": "Failed to create lecture handout",
+    "invalidNoteId": "Lecture handout creation did not return a valid note ID",
+    "unnamedNode": "Untitled Node"
   },
   "ai": {
     "label": "AI",

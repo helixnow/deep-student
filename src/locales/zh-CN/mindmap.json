@@ -65,7 +65,7 @@
     "undoDisabled": "没有可撤销的操作",
     "redoDisabled": "没有可重做的操作",
     "masteryOverlay": "掌握度",
-    "masteryOverlayHint": "显示 FSRS 记忆与背诵掌握度热力",
+    "masteryOverlayHint": "显示间隔记忆与背诵掌握度热力",
     "nodeFormat": "节点格式",
     "quoteToChat": "引用到 AI 对话",
     "spotlightMode": "聚光灯",
@@ -120,8 +120,8 @@
     "exportFreemind": "导出 FreeMind (.mm)",
     "dialogExportFreemind": "导出 FreeMind (.mm)",
     "filterFreemind": "FreeMind 导图文件",
-    "exportPureSvg": "导出纯矢量 SVG",
-    "dialogPureSvg": "导出纯矢量 SVG"
+    "exportPureSvg": "导出 SVG 矢量图",
+    "dialogPureSvg": "导出 SVG 矢量图"
   },
   "import": {
     "title": "导入",
@@ -424,6 +424,7 @@
     "confirmDelete": "删除",
     "cancel": "取消",
     "collapseToggleHint": "⌥ 子树 · ⌘ 折叠到此层级",
+    "collapseToggleHintWin": "Alt 子树 · Ctrl 折叠到此层级",
     "breadcrumbHome": "返回完整大纲"
   },
   "contextMenu": {
@@ -529,9 +530,9 @@
     "previewImage": "放大预览图片：{{name}}"
   },
   "sheets": {
-    "switcherLabel": "切换 Sheet",
-    "switcherHint": "多 Sheet 导入：切换聚焦到对应画布分支",
-    "all": "全部 Sheet"
+    "switcherLabel": "切换画布",
+    "switcherHint": "多画布导入：切换聚焦到对应画布分支",
+    "all": "全部画布"
   },
   "errorDetails": "查看错误详情",
   "canvas": {
@@ -572,7 +573,10 @@
     "cancel": "取消",
     "tapAgainToDelete": "再点确认",
     "deleteSelectedNodesQuestion": "确定删除选中的 {{count}} 个节点？",
-    "zoomResetTooltipDetail": "当前缩放；点击恢复 100%（{{fitShortcut}} 适应画布）"
+    "zoomResetTooltipDetail": "当前缩放；点击恢复 100%（{{fitShortcut}} 适应画布）",
+    "collapseMinimap": "收起缩略导航图",
+    "expandMinimap": "展开缩略导航图",
+    "minimapSurfaceAriaLabel": "缩略图导览面板，点击或拖拽以移动视口"
   },
   "recite": {
     "title": "背诵模式",
@@ -666,7 +670,7 @@
     }
   },
   "agent": {
-    "suggestion_pending": "目标导图存在未保存编辑或正在编辑，破坏性操作已暂存为建议（suggestionPending=true）：画布上已弹出确认条，用户会接受或拒绝，接受时暂存操作会自动应用。请勿重复提交同一批操作（会导致双重应用），也不要改走后端数据路径重提；如需调整，等用户反馈后再行动。",
+    "suggestion_pending": "目标导图存在未保存编辑或正在编辑，破坏性修改已转为待确认建议：画布顶部已弹出确认条，用户接受后会自动应用。请勿重复提交同一批修改（避免重复应用），也不要改走后端数据路径重提；如需调整，请等待用户反馈后再行动。",
     "validation_children_not_array": "data.children 必须是数组",
     "validation_item_not_node": "children 中每一项都必须是节点对象",
     "validation_cycle": "children 中存在循环引用",
@@ -689,8 +693,8 @@
     "cannot_move_to_self": "不能把节点移动到自身",
     "cannot_move_to_descendant": "不能把节点移动到自己的后代",
     "move_depth_limit": "移动后节点深度会达到或超过 {{max}}",
-    "unknown_op_kind": "未知操作 kind={{kind}}",
-    "resource_not_held": "导图 {{resourceId}} 已不再由原 store 持有",
+    "unknown_op_kind": "不支持的导图操作类型：{{kind}}",
+    "resource_not_held": "导图 {{resourceId}} 当前未在活动视图中打开",
     "nested_children_validation_failed": "嵌套 children 校验失败",
     "add_node_failed": "添加节点失败（深度/数量限制）",
     "undo_add_conflict": "撤销添加冲突：节点 {{id}} 已被继续编辑",
@@ -709,8 +713,8 @@
     "undo_move_conflict": "撤销移动冲突：节点 {{id}} 已被再次移动",
     "undo_move_restore_failed": "撤销移动失败：节点 {{id}} 无法返回原位置",
     "undo_move_save_failed": "撤销移动失败：更改未能保存",
-    "store_not_loaded": "导图 store 未加载目标资源（mindmapId≠resourceId 或未打开），无法前端演出；请回落后端路径",
-    "aborted": "已中止（abort）",
+    "store_not_loaded": "目标导图尚未在当前视图打开，无法直接演示修改；请回落后端路径处理",
+    "aborted": "已中止",
     "aborted_by_user": "已中止（用户停止或取消）",
     "op_undone_target_switched": "{{label}}（目标资源已切换）",
     "target_switched": "目标导图在执行期间已切换，剩余操作未应用",
@@ -720,9 +724,9 @@
     "suggestion_save_failed": "前序操作已写入当前导图，但保存失败；建议仍等待用户确认，请先重试保存或撤销",
     "save_failed": "操作已写入当前导图，但保存失败；请重试保存或撤销",
     "all_ops_failed": "全部操作未能应用（锚点缺失或限制）",
-    "partially_applied": "部分操作已应用（自动保存）；未执行项见 undone",
+    "partially_applied": "部分修改已应用并自动保存，其余项目未执行",
     "applied": "已应用（自动保存）",
-    "no_active_run": "无活跃 run",
+    "no_active_run": "当前没有正在执行的修改任务",
     "suggestion_bar": {
       "title": "AI 建议修改",
       "accept": "接受",
@@ -779,13 +783,22 @@
     "removeSummaryBrace": "移除归纳总结",
     "projectAsFlashcard": "投影为闪卡",
     "unprojectFlashcard": "取消闪卡投影",
-    "flashcardBadgeLabel": "CARD",
-    "flashcardBadgeHint": "已投影至 FSRS 闪卡牌组（修改内容自动同步且保留记忆参数）",
+    "flashcardBadgeLabel": "闪卡",
+    "flashcardBadgeHint": "已同步至间隔记忆闪卡牌组（修改内容自动同步且保留复习进度）",
     "exportHandout": "生成讲义",
     "exportHandoutHint": "将选中节点及子树编译为保留出处胶囊的结构化精读讲义笔记",
     "exportHandoutSuffix": "精读讲义",
     "exportHandoutSuccess": "已生成精读讲义《{{title}}》",
     "exportHandoutFailed": "生成精读讲义失败：{{error}}"
+  },
+  "handout": {
+    "noNodesSelected": "未选择要导出为讲义的思维导图节点",
+    "defaultSuffix": "精读讲义",
+    "defaultMapTitle": "思维导图",
+    "shortMapTitle": "导图",
+    "createFailed": "生成精读讲义失败",
+    "invalidNoteId": "生成精读讲义未返回有效笔记标识",
+    "unnamedNode": "未命名节点"
   },
   "ai": {
     "label": "AI",

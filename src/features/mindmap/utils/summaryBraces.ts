@@ -288,21 +288,78 @@ export function reconcileSummariesWithTree(document: MindMapDocument): void {
   }
 }
 
-interface BoundsRect {
+export interface SummaryBoundsRect {
   minX: number;
   minY: number;
   maxX: number;
   maxY: number;
 }
 
+const MAX_SUMMARY_DEPTH = 500;
+
+/**
+ * 单趟显式栈后序预计算整棵可见树的子树几何包络（O(N) 时间，零递归爆栈风险）。
+ * 供纯矢量 SVG 导出等多大括号批量计算直接 O(1) 查表，避免 O(S·N) 重复遍历。
+ */
+export function precomputeVisibleSubtreeBounds(
+  root: MindMapNode,
+  layoutById: ReadonlyMap<string, NodeBoxGeometry>,
+): Map<string, SummaryBoundsRect> {
+  const result = new Map<string, SummaryBoundsRect>();
+  interface Frame {
+    node: MindMapNode;
+    depth: number;
+    visitedChildren: boolean;
+  }
+  const stack: Frame[] = [{ node: root, depth: 0, visitedChildren: false }];
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    const { node, depth } = frame;
+    const selfBox = layoutById.get(node.id);
+    if (!selfBox) continue;
+
+    if (
+      !frame.visitedChildren &&
+      depth < MAX_SUMMARY_DEPTH &&
+      !node.collapsed &&
+      node.children?.length
+    ) {
+      stack.push({ node, depth, visitedChildren: true });
+      for (let i = node.children.length - 1; i >= 0; i -= 1) {
+        stack.push({ node: node.children[i]!, depth: depth + 1, visitedChildren: false });
+      }
+      continue;
+    }
+
+    const bounds: SummaryBoundsRect = {
+      minX: selfBox.x,
+      minY: selfBox.y,
+      maxX: selfBox.x + selfBox.width,
+      maxY: selfBox.y + selfBox.height,
+    };
+    if (depth < MAX_SUMMARY_DEPTH && !node.collapsed && node.children?.length) {
+      for (let i = 0; i < node.children.length; i += 1) {
+        const childBounds = result.get(node.children[i]!.id);
+        if (!childBounds) continue;
+        if (childBounds.minX < bounds.minX) bounds.minX = childBounds.minX;
+        if (childBounds.minY < bounds.minY) bounds.minY = childBounds.minY;
+        if (childBounds.maxX > bounds.maxX) bounds.maxX = childBounds.maxX;
+        if (childBounds.maxY > bounds.maxY) bounds.maxY = childBounds.maxY;
+      }
+    }
+    result.set(node.id, bounds);
+  }
+  return result;
+}
+
 function collectVisibleSubtreeBounds(
   node: MindMapNode,
   layoutById: ReadonlyMap<string, NodeBoxGeometry>,
-): BoundsRect | null {
+): SummaryBoundsRect | null {
   const selfBox = layoutById.get(node.id);
   if (!selfBox) return null;
 
-  const bounds: BoundsRect = {
+  const bounds: SummaryBoundsRect = {
     minX: selfBox.x,
     minY: selfBox.y,
     maxX: selfBox.x + selfBox.width,
@@ -310,13 +367,23 @@ function collectVisibleSubtreeBounds(
   };
 
   if (!node.collapsed && node.children?.length) {
-    for (const child of node.children) {
-      const childBounds = collectVisibleSubtreeBounds(child, layoutById);
-      if (!childBounds) continue;
-      if (childBounds.minX < bounds.minX) bounds.minX = childBounds.minX;
-      if (childBounds.minY < bounds.minY) bounds.minY = childBounds.minY;
-      if (childBounds.maxX > bounds.maxX) bounds.maxX = childBounds.maxX;
-      if (childBounds.maxY > bounds.maxY) bounds.maxY = childBounds.maxY;
+    const stack: Array<{ cur: MindMapNode; depth: number }> = [];
+    for (let i = node.children.length - 1; i >= 0; i -= 1) {
+      stack.push({ cur: node.children[i]!, depth: 1 });
+    }
+    while (stack.length > 0) {
+      const { cur, depth } = stack.pop()!;
+      const box = layoutById.get(cur.id);
+      if (!box) continue;
+      if (box.x < bounds.minX) bounds.minX = box.x;
+      if (box.y < bounds.minY) bounds.minY = box.y;
+      if (box.x + box.width > bounds.maxX) bounds.maxX = box.x + box.width;
+      if (box.y + box.height > bounds.maxY) bounds.maxY = box.y + box.height;
+      if (depth < MAX_SUMMARY_DEPTH && !cur.collapsed && cur.children?.length) {
+        for (let i = cur.children.length - 1; i >= 0; i -= 1) {
+          stack.push({ cur: cur.children[i]!, depth: depth + 1 });
+        }
+      }
     }
   }
   return bounds;
@@ -377,6 +444,7 @@ export function computeSummaryBraceGeometry(
   root: MindMapNode,
   layoutById: ReadonlyMap<string, NodeBoxGeometry>,
   direction: LayoutDirection,
+  precomputedSubtreeBounds?: ReadonlyMap<string, SummaryBoundsRect>,
 ): SummaryBraceGeometry | null {
   const parent = lookupNodeByIdFast(root, summary.parentId);
   if (!parent || parent.collapsed || !parent.children?.length) return null;
@@ -387,11 +455,13 @@ export function computeSummaryBraceGeometry(
 
   const startIdx = Math.min(idxA, idxB);
   const endIdx = Math.max(idxA, idxB);
-  const slice = parent.children.slice(startIdx, endIdx + 1);
 
-  let union: BoundsRect | null = null;
-  for (const child of slice) {
-    const childBounds = collectVisibleSubtreeBounds(child, layoutById);
+  let union: SummaryBoundsRect | null = null;
+  for (let i = startIdx; i <= endIdx; i += 1) {
+    const child = parent.children[i]!;
+    const childBounds = precomputedSubtreeBounds
+      ? precomputedSubtreeBounds.get(child.id) ?? null
+      : collectVisibleSubtreeBounds(child, layoutById);
     if (!childBounds) continue;
     if (!union) {
       union = { ...childBounds };

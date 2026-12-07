@@ -26,6 +26,7 @@ import { motion } from 'framer-motion';
 import TextareaAutosize from 'react-textarea-autosize';
 import { DotsSixVertical, MagnifyingGlassPlus, Plus } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
+import { isMacOS } from '@/utils/platform';
 import { DsButton } from '@/components/ui/DsButton';
 import { motionSafe } from '@/styles/motion-springs';
 import { useMindMapStore, useMindMapStoreApi } from '../../store';
@@ -43,6 +44,7 @@ import { getAncestors } from '../../utils/node/traverse';
 import { shouldHideCompletedNode } from '../../utils/hideCompleted';
 import { openNodeRef } from '../../utils/openNodeRef';
 import { ensureOutlineFocusTargetVisible } from '../../utils/viewContinuity';
+import { useImeCompositionGuard } from '../../hooks/useImeCompositionGuard';
 import { useTextSelectionBubble } from '../../hooks/useTextSelectionBubble';
 import {
   createOutlineCaretController,
@@ -62,6 +64,7 @@ import {
 import {
   BASE_PADDING,
   LEVEL_INDENT,
+  MAX_VISUAL_OUTLINE_LEVEL,
   OutlineRowEnvContext,
   SearchHighlightedText,
   useOutlineCoarsePointer,
@@ -390,22 +393,21 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   const [isEditingNote, setIsEditingNote] = useState(false);
   /** Esc 后的「行聚焦但不编辑」态（两段式 Esc） */
   const [isEscaped, setIsEscaped] = useState(false);
+  const nodeIdRef = useRef(node.id);
+  nodeIdRef.current = node.id;
   const localTextRef = useRef(localText);
   localTextRef.current = localText;
+  const localNoteRef = useRef(localNote);
+  localNoteRef.current = localNote;
+  const isEditingRef = useRef(isEditing);
+  isEditingRef.current = isEditing;
+  const isEditingNoteRef = useRef(isEditingNote);
+  isEditingNoteRef.current = isEditingNote;
   const skipNextBlurCommitRef = useRef(false);
   /** 兄弟调序 DOM 移动期间锁住编辑态，防止浏览器在重排 DOM 时触发瞬态 blur 卸载编辑器 */
   const preserveEditingAcrossMoveRef = useRef(false);
-  /** IME 护栏：compositionend 后延一帧复位，挡住 Safari 尾随的确认 keydown */
-  const composingRef = useRef(false);
-
-  const handleCompositionStart = useCallback(() => {
-    composingRef.current = true;
-  }, []);
-  const handleCompositionEnd = useCallback(() => {
-    requestAnimationFrame(() => {
-      composingRef.current = false;
-    });
-  }, []);
+  /** 统一 100ms 尾随 Enter + rAF IME 组合输入守卫（防 120Hz WebKit 选词回车误拆行） */
+  const imeGuard = useImeCompositionGuard();
 
   const handleCommitLiveText = useCallback(
     (text: string) => {
@@ -425,9 +427,14 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     (rangeIndex: number) => removeBlankRange(node.id, rangeIndex),
     [node.id, removeBlankRange],
   );
-  const handleOpenEditNote = useCallback(() => {
+  const enterNoteEditing = useCallback(() => {
+    setIsEscaped(false);
+    setFocusedNodeId(node.id);
+    storeApi.getState().setEditingNoteNodeId(node.id);
+    isEditingNoteRef.current = true;
     setIsEditingNote(true);
-  }, []);
+  }, [node.id, setFocusedNodeId, storeApi]);
+  const handleOpenEditNote = enterNoteEditing;
 
   const hasChildren = Boolean(node.children && node.children.length > 0);
   const isCollapsed = node.collapsed;
@@ -497,11 +504,48 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   }, [node.id, node.text, updateNode]);
 
   const commitNote = useCallback((nextNote?: string) => {
-    const val = nextNote ?? localNote;
+    const val = nextNote ?? localNoteRef.current ?? '';
     if (val !== (node.note || '')) {
       updateNode(node.id, { note: val });
     }
-  }, [localNote, node.id, node.note, updateNode]);
+  }, [node.id, node.note, updateNode]);
+
+  const closeNoteEditing = useCallback((shouldCommit: boolean) => {
+    if (shouldCommit) {
+      commitNote(localNoteRef.current);
+    }
+    isEditingNoteRef.current = false;
+    setIsEditingNote(false);
+    if (storeApi.getState().editingNoteNodeId === node.id) {
+      storeApi.getState().setEditingNoteNodeId(null);
+    }
+  }, [commitNote, node.id, storeApi]);
+
+  // 组件卸载兜底（筛选隐藏 / 父级折叠 / 跨视图切换跳过 DOM blur 时幂等落盘脏草稿，绝不丢字）
+  useEffect(() => {
+    return () => {
+      const targetNodeId = nodeIdRef.current;
+      const state = storeApi.getState();
+      if (isEditingRef.current && !skipNextBlurCommitRef.current) {
+        const raw = localTextRef.current ?? '';
+        const committed = raw.trim() === '' ? '' : raw;
+        const liveNode = findNodeById(state.document.root, targetNodeId);
+        if (liveNode && committed !== (liveNode.text || '')) {
+          state.updateNode(targetNodeId, { text: committed });
+        }
+      }
+      if (isEditingNoteRef.current) {
+        const val = localNoteRef.current ?? '';
+        const liveNode = findNodeById(storeApi.getState().document.root, targetNodeId);
+        if (liveNode && val !== (liveNode.note || '')) {
+          storeApi.getState().updateNode(targetNodeId, { note: val });
+        }
+        if (storeApi.getState().editingNoteNodeId === targetNodeId) {
+          storeApi.getState().setEditingNoteNodeId(null);
+        }
+      }
+    };
+  }, [storeApi]);
 
   // 严格维持 Single-Active-Editor 不变量：焦点离开本行时立即卸载本行活跃编辑器回到 Flyweight
   useEffect(() => {
@@ -512,6 +556,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
           commitText();
         }
         skipNextBlurCommitRef.current = false;
+        isEditingRef.current = false;
         setIsEditing(false);
       }
     }
@@ -577,13 +622,13 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   useEffect(() => {
     if (multiSelectBlocksEdit && isEditing) {
       commitText();
+      isEditingRef.current = false;
       setIsEditing(false);
     }
     if (multiSelectBlocksEdit && isEditingNote) {
-      commitNote();
-      setIsEditingNote(false);
+      closeNoteEditing(true);
     }
-  }, [multiSelectBlocksEdit, isEditing, isEditingNote, commitText, commitNote]);
+  }, [multiSelectBlocksEdit, isEditing, isEditingNote, commitText, closeNoteEditing]);
 
   const handleRowMouseDown = useCallback((e: React.MouseEvent) => {
     if (e.shiftKey || e.metaKey || e.ctrlKey) {
@@ -652,8 +697,8 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.defaultPrevented) return;
-    // 中文 IME 组字期间严密放行（覆盖 isComposing 与 keyCode === 229）
-    if (composingRef.current || isOutlineCompositionActive(e.nativeEvent)) return;
+    // 中文 IME 组字期间及 compositionend 后 100ms 尾随 Enter 保护窗内严密放行
+    if (imeGuard.isComposingKeyEvent(e) || isOutlineCompositionActive(e.nativeEvent)) return;
 
     const isMod = e.metaKey || e.ctrlKey;
     // Cmd/Ctrl+K 留给全局命令面板
@@ -781,7 +826,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         const newId = addNode(node.id, 0);
         if (newId) setTimeout(() => setFocusedNodeId(newId), 0);
       } else {
-        setIsEditingNote(true);
+        enterNoteEditing();
       }
       return;
     }
@@ -791,7 +836,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       clearOutlineGoalColumn();
       if (keymap === 'classic') {
         e.preventDefault();
-        setIsEditingNote(true);
+        enterNoteEditing();
       }
       return;
     }
@@ -1183,6 +1228,8 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     getOutlineGoalColumn,
     setOutlineGoalColumn,
     setOutlineGoalVisual,
+    enterNoteEditing,
+    imeGuard,
   ]);
 
   /**
@@ -1239,18 +1286,22 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   }, [localText, node.id, pasteMarkdownChildren, splitNode, clearOutlineGoalColumn]);
 
   const handleNoteKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (composingRef.current || isOutlineCompositionActive(e.nativeEvent)) return;
+    if (imeGuard.isComposingKeyEvent(e) || isOutlineCompositionActive(e.nativeEvent)) return;
 
     if (e.key === 'Escape') {
       e.preventDefault();
-      setIsEditingNote(false);
+      closeNoteEditing(true);
       inputRef.current?.focus();
       return;
     }
 
     if (e.key === 'Backspace' && localNote === '') {
       e.preventDefault();
+      isEditingNoteRef.current = false;
       setIsEditingNote(false);
+      if (storeApi.getState().editingNoteNodeId === node.id) {
+        storeApi.getState().setEditingNoteNodeId(null);
+      }
       updateNode(node.id, { note: undefined });
       inputRef.current?.focus();
       return;
@@ -1268,6 +1319,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   }, []);
 
   const handleEditorFocus = useCallback(() => {
+    isEditingRef.current = true;
     setIsEditing(true);
   }, []);
 
@@ -1275,6 +1327,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     if (preserveEditingAcrossMoveRef.current) {
       return;
     }
+    isEditingRef.current = false;
     setIsEditing(false);
     if (skipNextBlurCommitRef.current) {
       skipNextBlurCommitRef.current = false;
@@ -1284,7 +1337,12 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   }, [commitText]);
 
   const indentLevel = isRoot ? 0 : level;
-  const paddingLeft = BASE_PADDING + indentLevel * LEVEL_INDENT;
+  const visualIndentLevel = Math.min(indentLevel, MAX_VISUAL_OUTLINE_LEVEL);
+  const calcIndentOffset = (lvl: number, extraPx = 0): string => {
+    const capped = Math.min(Math.max(0, lvl), MAX_VISUAL_OUTLINE_LEVEL);
+    return `calc(var(--mm-outline-base-pad, ${BASE_PADDING}px) + ${capped} * var(--mm-indent-width, ${LEVEL_INDENT}px)${extraPx > 0 ? ` + ${extraPx}px` : ''})`;
+  };
+  const paddingLeftCss = calcIndentOffset(indentLevel);
   const isTaskNode = Boolean(node.style?.showCheckbox) || node.completed !== undefined;
   const collapsedDescendantCount =
     !isRoot && hasChildren && isCollapsed ? countDescendants(node) : 0;
@@ -1354,12 +1412,12 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       onClick={handleRowClick}
     >
       {/* 缩进参考线 */}
-      {!isRoot && indentLevel > 0 && Array.from({ length: indentLevel }).map((_, i) => {
+      {!isRoot && visualIndentLevel > 0 && Array.from({ length: visualIndentLevel }).map((_, i) => {
         return (
           <div
             key={i}
             className={cn('indent-guide', focusGuideIndex === i && 'focus-path')}
-            style={{ left: `${BASE_PADDING + i * LEVEL_INDENT + 9}px` }}
+            style={{ left: calcIndentOffset(i, 9) }}
           />
         );
       })}
@@ -1370,7 +1428,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
           <div
             className="drop-indicator"
             style={{
-              left: `${BASE_PADDING + (projectedLevel ?? level) * LEVEL_INDENT + 9}px`
+              left: calcIndentOffset(projectedLevel ?? level, 9)
             }}
           >
             {projectedLevel !== null && (
@@ -1386,7 +1444,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
             <div
               className="drop-indicator-vertical"
               style={{
-                left: `${BASE_PADDING + (projectedLevel) * LEVEL_INDENT + 9}px`,
+                left: calcIndentOffset(projectedLevel, 9),
                 bottom: '0',
                 height: '100%',
               }}
@@ -1398,8 +1456,20 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       {/* 左侧控制区容器 - 六点拖拽手柄 + 展开三角 + Bullet */}
       <div
         className="node-left-controls"
-        style={{ paddingLeft: `${paddingLeft}px` }}
+        style={{ paddingLeft: paddingLeftCss }}
       >
+        {!isRoot && indentLevel > MAX_VISUAL_OUTLINE_LEVEL && (
+          <span
+            className="outline-deep-level-badge"
+            data-testid="outline-deep-level-badge"
+            aria-hidden="true"
+          >
+            {t('outline.dropLevelBadge', {
+              level: indentLevel,
+              defaultValue: 'L{{level}}',
+            })}
+          </span>
+        )}
         {!isRoot && !reciteMode && (
           <div className="w-[18px] h-[18px] -ml-[36px] flex items-center justify-center">
             <button
@@ -1456,7 +1526,11 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
                   animateOutlineCollapse(rowEl, node, () => toggleCollapse(node.id));
                 }
               }}
-              title={`${isCollapsed ? t('actions.expand') : t('actions.collapse')} · ${t('outlineV2.collapseToggleHint', { defaultValue: '⌥ 子树 · ⌘ 折叠到此层级' })}`}
+              title={`${isCollapsed ? t('actions.expand') : t('actions.collapse')} · ${
+                isMacOS()
+                  ? t('outlineV2.collapseToggleHint', { defaultValue: '⌥ 子树 · ⌘ 折叠到此层级' })
+                  : t('outlineV2.collapseToggleHintWin', { defaultValue: 'Alt 子树 · Ctrl 折叠到此层级' })
+              }`}
             >
               <svg viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" strokeWidth="2" fill="none" strokeLinecap="round" strokeLinejoin="round" className="transition-transform">
                 <polyline points="9 18 15 12 9 6"></polyline>
@@ -1617,8 +1691,8 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
             clearOutlineGoalColumn={clearOutlineGoalColumn}
             onChangeText={handleEditorChangeText}
             onKeyDown={handleKeyDown}
-            onCompositionStart={handleCompositionStart}
-            onCompositionEnd={handleCompositionEnd}
+            onCompositionStart={imeGuard.onCompositionStart}
+            onCompositionEnd={imeGuard.onCompositionEnd}
             onPaste={handlePaste}
             onFocus={handleEditorFocus}
             onBlur={handleEditorBlur}
@@ -1700,7 +1774,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
             )}
             onClick={(e) => {
               e.stopPropagation();
-              if (!reciteMode && !isSelectMode) setIsEditingNote(true);
+              if (!reciteMode && !isSelectMode) enterNoteEditing();
             }}
             title={descriptionPreview === 'first-line' ? node.note : undefined}
           >
@@ -1716,13 +1790,15 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
             ref={noteRef}
             className="node-note-input"
             value={localNote}
-            onChange={(e) => setLocalNote(e.target.value)}
+            onChange={(e) => {
+              localNoteRef.current = e.target.value;
+              setLocalNote(e.target.value);
+            }}
             onKeyDown={handleNoteKeyDown}
-            onCompositionStart={handleCompositionStart}
-            onCompositionEnd={handleCompositionEnd}
+            onCompositionStart={imeGuard.onCompositionStart}
+            onCompositionEnd={imeGuard.onCompositionEnd}
             onBlur={() => {
-              commitNote();
-              setIsEditingNote(false);
+              closeNoteEditing(true);
             }}
             placeholder={t('placeholder.note')}
             minRows={1}
@@ -1823,7 +1899,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
             style={{
               bottom: 0,
               top: 'auto',
-              left: `${BASE_PADDING + (projectedLevel ?? level) * LEVEL_INDENT + 9}px`
+              left: calcIndentOffset(projectedLevel ?? level, 9)
             }}
           >
             {projectedLevel !== null && (
@@ -1839,7 +1915,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
             <div
               className="drop-indicator-vertical"
               style={{
-                left: `${BASE_PADDING + (projectedLevel) * LEVEL_INDENT + 9}px`,
+                left: calcIndentOffset(projectedLevel, 9),
                 bottom: '0',
                 height: '100%',
               }}

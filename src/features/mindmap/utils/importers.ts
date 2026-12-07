@@ -14,7 +14,13 @@ import { nanoid } from 'nanoid';
 import i18n from 'i18next';
 import JSZip from 'jszip';
 import type {
-  MindMapAssociation, MindMapDocument, MindMapImage, MindMapNode, MindMapSheetMeta, MindMapSummaryBrace,
+  MindMapAssociation,
+  MindMapDocument,
+  MindMapImage,
+  MindMapNode,
+  MindMapSheetMeta,
+  MindMapSummaryBrace,
+  NodeStyle,
 } from '../types';
 import { markdownListToNodes } from './pasteMarkdown';
 import { createImageSanitizeBudget, sanitizeNodeImages } from './imageSanitize';
@@ -24,6 +30,7 @@ import {
 } from './nodeAnchors';
 import { sanitizeDocumentSummaries } from './summaryBraces';
 import {
+  assertSafeXmlSource,
   importFromFreemindXml,
   importFromMermaidMindmap,
   unwrapMermaidNodeToken,
@@ -77,6 +84,7 @@ const XMIND_CONTENT_XML = 'content.xml';
 
 export const MAX_XMIND_ARCHIVE_BYTES = 16 * 1024 * 1024;
 export const MAX_XMIND_CONTENT_BYTES = 32 * 1024 * 1024;
+export const MAX_TEXT_IMPORT_BYTES = 32 * 1024 * 1024;
 
 interface XmindSummaryJson {
   id?: string;
@@ -167,6 +175,70 @@ function sanitizeAssociationStyle(raw: unknown): MindMapAssociation['style'] | u
       style.strokeDasharray = dash;
     }
   }
+  return Object.keys(style).length > 0 ? style : undefined;
+}
+
+/**
+ * 节点样式白名单清洗：阻断 JSON 导入中携带非法字符串数值（如 fontSize 注入 SVG 属性/脚本）或危险 CSS 值。
+ */
+export function sanitizeNodeStyle(raw: unknown): NodeStyle | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const candidate = raw as Record<string, unknown>;
+  const style: NodeStyle = {};
+
+  if (candidate.bgColor === 'transparent') {
+    style.bgColor = 'transparent';
+  } else {
+    const bg = sanitizeCssColor(candidate.bgColor);
+    if (bg) style.bgColor = bg;
+  }
+
+  if (candidate.textColor === 'inherit') {
+    style.textColor = 'inherit';
+  } else {
+    const fg = sanitizeCssColor(candidate.textColor);
+    if (fg) style.textColor = fg;
+  }
+
+  if (
+    typeof candidate.fontSize === 'number' &&
+    Number.isFinite(candidate.fontSize) &&
+    candidate.fontSize >= 8 &&
+    candidate.fontSize <= 96
+  ) {
+    style.fontSize = candidate.fontSize;
+  }
+
+  if (candidate.fontWeight === 'normal' || candidate.fontWeight === 'bold') {
+    style.fontWeight = candidate.fontWeight;
+  }
+  if (candidate.fontStyle === 'normal' || candidate.fontStyle === 'italic') {
+    style.fontStyle = candidate.fontStyle;
+  }
+  if (
+    candidate.textDecoration === 'none' ||
+    candidate.textDecoration === 'underline' ||
+    candidate.textDecoration === 'line-through'
+  ) {
+    style.textDecoration = candidate.textDecoration;
+  }
+  if (
+    candidate.headingLevel === 'h1' ||
+    candidate.headingLevel === 'h2' ||
+    candidate.headingLevel === 'h3'
+  ) {
+    style.headingLevel = candidate.headingLevel;
+  }
+  if (typeof candidate.icon === 'string') {
+    const trimmedIcon = candidate.icon.trim();
+    if (trimmedIcon && trimmedIcon.length <= 16 && !/[<>"'\\]/.test(trimmedIcon)) {
+      style.icon = trimmedIcon;
+    }
+  }
+  if (typeof candidate.showCheckbox === 'boolean') {
+    style.showCheckbox = candidate.showCheckbox;
+  }
+
   return Object.keys(style).length > 0 ? style : undefined;
 }
 
@@ -1018,7 +1090,9 @@ export async function importFromXmindZip(
 
   const xmlEntry = zip.file(XMIND_CONTENT_XML);
   if (xmlEntry) {
-    const xml = new DOMParser().parseFromString(await readXmindContent(xmlEntry), 'text/xml');
+    const rawXml = await readXmindContent(xmlEntry);
+    assertSafeXmlSource(rawXml, '.xmind XML', MAX_XMIND_CONTENT_BYTES);
+    const xml = new DOMParser().parseFromString(rawXml, 'text/xml');
     const parserError = xml.querySelector('parsererror');
     if (parserError) throw new Error(`Invalid .xmind XML: ${parserError.textContent}`);
     const sheetElements = Array.from(xml.getElementsByTagName('*'))
@@ -1116,7 +1190,9 @@ export async function importFromMmapZip(data: Uint8Array | ArrayBuffer): Promise
   if (!entry) {
     throw new Error('Invalid .mmap archive: Document.xml not found');
   }
-  const xml = new DOMParser().parseFromString(await readXmindContent(entry), 'text/xml');
+  const rawMmapXml = await readXmindContent(entry);
+  assertSafeXmlSource(rawMmapXml, '.mmap Document.xml', MAX_XMIND_CONTENT_BYTES);
+  const xml = new DOMParser().parseFromString(rawMmapXml, 'text/xml');
   const parserError = xml.querySelector('parsererror');
   if (parserError) throw new Error(`Invalid .mmap Document.xml: ${parserError.textContent}`);
 
@@ -1221,6 +1297,7 @@ function opmlOutlineToNode(outline: OpmlOutline, depth: number = 0): MindMapNode
  * 从 OPML 格式导入
  */
 export function importFromOpml(opmlContent: string): MindMapDocument {
+  assertSafeXmlSource(opmlContent, 'OPML', MAX_TEXT_IMPORT_BYTES);
   const parser = new DOMParser();
   const doc = parser.parseFromString(opmlContent, 'text/xml');
 
@@ -1398,14 +1475,26 @@ export function importFromJson(jsonContent: string): MindMapDocument {
       depth > MAX_IMPORT_DEPTH
         ? {
             ...node,
-            id: node.id || nanoid(10),
+            id: typeof node.id === 'string' && node.id ? node.id : nanoid(10),
+            text: typeof node.text === 'string' ? node.text : '',
             children: [],
           }
         : {
             ...node,
-            id: node.id || nanoid(10),
+            id: typeof node.id === 'string' && node.id ? node.id : nanoid(10),
+            text: typeof node.text === 'string' ? node.text : '',
             children: (node.children || []).map(child => ensureIds(child, depth + 1)),
           };
+    if ('style' in result) {
+      const sanitizedStyle = sanitizeNodeStyle((node as { style?: unknown }).style);
+      if (sanitizedStyle) result.style = sanitizedStyle;
+      else delete result.style;
+    }
+    if ('preferredSide' in result) {
+      const side = (node as { preferredSide?: unknown }).preferredSide;
+      if (side === 'left' || side === 'right') result.preferredSide = side;
+      else delete result.preferredSide;
+    }
     if ('images' in result) {
       const images = sanitizeNodeImages((node as { images?: unknown }).images, imageBudget);
       if (images) result.images = images;
@@ -1463,16 +1552,21 @@ function looksLikeZip(bytes: Uint8Array): boolean {
   return ZIP_MAGIC.every((byte, index) => bytes[index] === byte);
 }
 
+const MERMAID_INLINE_SHAPE_HEAD_RE = /^(?:[A-Za-z0-9_.-]+)?(?:\(\(|\)\)|\{\{|\[|\(|\))/;
+const MARKDOWN_BLOCK_LINE_RE = /^(?:[-*+•‣◦]\s|\d+[.)]\s|#{1,6}\s|>\s)/;
+
 /**
  * 嗅探文本是否为 Mermaid `mindmap` 语法（兼容可选 ```mermaid 代码围栏、YAML 头及 %%{init:...}%% 指令）。
- * 要求首条有效指令行匹配 `mindmap` 且至少包含一个后续或内联节点，避免把单行普通单词误判为 Mermaid。
+ * 严守小写 `mindmap` 关键字及非 Markdown 列表正文校验，防止将 `Mindmap of Biology\n- Cell` 普通笔记误判劫持。
  */
 export function looksLikeMermaidMindmap(content: string): boolean {
   let body = content.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
   if (!body) return false;
-  const fenceMatch = /^```(?:mermaid)?\s*\n([\s\S]*?)\n```\s*$/i.exec(body);
+  let hasExplicitMermaidFence = false;
+  const fenceMatch = /^```(mermaid)?\s*\n([\s\S]*?)\n```\s*$/i.exec(body);
   if (fenceMatch) {
-    body = fenceMatch[1].trim();
+    hasExplicitMermaidFence = Boolean(fenceMatch[1]);
+    body = fenceMatch[2].trim();
   }
   if (body.startsWith('---\n')) {
     const endIdx = body.indexOf('\n---\n', 4);
@@ -1487,13 +1581,19 @@ export function looksLikeMermaidMindmap(content: string): boolean {
     const trimmed = lines[i].trim();
     if (!trimmed || trimmed.startsWith('%%')) continue;
     if (!headerFound) {
-      if (!/^mindmap(?:\s|$)/i.test(trimmed)) return false;
+      const headerRe = hasExplicitMermaidFence ? /^mindmap(?:\s|$)/i : /^mindmap(?:\s|$)/;
+      if (!headerRe.test(trimmed)) return false;
       headerFound = true;
       const inlineRest = trimmed.slice('mindmap'.length).trim();
-      if (inlineRest) return true;
+      if (inlineRest) {
+        return hasExplicitMermaidFence || MERMAID_INLINE_SHAPE_HEAD_RE.test(inlineRest);
+      }
       continue;
     }
     if (trimmed.startsWith('::icon(') || trimmed.startsWith(':::')) continue;
+    if (!hasExplicitMermaidFence && MARKDOWN_BLOCK_LINE_RE.test(trimmed)) {
+      return false;
+    }
     return true;
   }
   return false;
@@ -1546,6 +1646,9 @@ export function importMindMap(
   content: string,
   format: ImportFormat = 'auto'
 ): MindMapDocument {
+  if (content.length > MAX_TEXT_IMPORT_BYTES) {
+    throw new Error(`Import content exceeds maximum size (${MAX_TEXT_IMPORT_BYTES} chars)`);
+  }
   const actualFormat = format === 'auto' ? detectFormat(content) : format;
 
   switch (actualFormat) {
@@ -1693,7 +1796,14 @@ export async function importFromFile(file: File): Promise<MindMapDocument> {
     );
   }
 
+  if (typeof file.size === 'number' && file.size > MAX_TEXT_IMPORT_BYTES) {
+    throw new Error(`Import file exceeds maximum size (${MAX_TEXT_IMPORT_BYTES} bytes)`);
+  }
+
   const content = await readBlobAsText(file);
+  if (content.length > MAX_TEXT_IMPORT_BYTES) {
+    throw new Error(`Import file exceeds maximum size (${MAX_TEXT_IMPORT_BYTES} chars)`);
+  }
   if (content.startsWith('%PDF-') || content.slice(0, 512).includes('\u0000')) {
     throw new Error(
       i18n.t('mindmap:import.binaryFileRejected', {

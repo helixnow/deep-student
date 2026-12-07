@@ -26,6 +26,7 @@ import {
   exportToFreemindXml,
   exportToMermaidMindmap,
   exportToPureVectorSvg,
+  stripIllegalXml10Chars,
   type PureVectorSvgExportOptions,
 } from './sotaIoFormats';
 
@@ -35,6 +36,8 @@ export {
   exportToPureVectorSvg,
   type PureVectorSvgExportOptions,
 };
+
+const MAX_LEGACY_EXPORT_DEPTH = 500;
 
 /** 超过该节点规模的 SVG 导出自动切换至零 DOM 纯矢量几何快路径，彻底消除万节点卡死 */
 export const PURE_VECTOR_SVG_NODE_THRESHOLD = 600;
@@ -69,7 +72,7 @@ export function exportToSvg(
 // ============================================================================
 
 function escapeXml(str: string): string {
-  return str
+  return stripIllegalXml10Chars(str)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -89,35 +92,58 @@ function escapeXmlAttr(str: string): string {
     .replace(/\t/g, '&#9;');
 }
 
-function nodeToOpmlOutline(node: MindMapNode, indent: number): string {
-  const indentStr = '  '.repeat(indent);
-  const attrs = [`text="${escapeXmlAttr(node.text)}"`];
+function nodeToOpmlOutline(rootNode: MindMapNode, baseIndent: number): string {
+  interface OpmlFrame {
+    node: MindMapNode;
+    indent: number;
+    depth: number;
+    closingTag?: string;
+  }
+  const out: string[] = [];
+  const stack: OpmlFrame[] = [{ node: rootNode, indent: baseIndent, depth: 0 }];
 
-  if (node.note) {
-    attrs.push(`_note="${escapeXmlAttr(node.note)}"`);
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.closingTag !== undefined) {
+      out.push(frame.closingTag);
+      continue;
+    }
+    const { node, indent, depth } = frame;
+    if (depth > MAX_LEGACY_EXPORT_DEPTH) continue;
+
+    const indentStr = '  '.repeat(indent);
+    const attrs = [`text="${escapeXmlAttr(node.text)}"`];
+    if (node.note) {
+      attrs.push(`_note="${escapeXmlAttr(node.note)}"`);
+    }
+    if (node.completed !== undefined) {
+      attrs.push(`_complete="${node.completed ? 'true' : 'false'}"`);
+    }
+    if (node.refs && node.refs.length > 0) {
+      const refsStr = node.refs.map((r) => `${r.name}(${r.sourceId})`).join('; ');
+      attrs.push(`_refs="${escapeXmlAttr(refsStr)}"`);
+    }
+
+    const children =
+      depth < MAX_LEGACY_EXPORT_DEPTH && Array.isArray(node.children) ? node.children : [];
+    if (children.length === 0) {
+      out.push(`${indentStr}<outline ${attrs.join(' ')} />\n`);
+      continue;
+    }
+
+    out.push(`${indentStr}<outline ${attrs.join(' ')}>\n`);
+    stack.push({
+      node,
+      indent,
+      depth,
+      closingTag: `${indentStr}</outline>\n`,
+    });
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      stack.push({ node: children[i]!, indent: indent + 1, depth: depth + 1 });
+    }
   }
 
-  // 任务节点：_complete 使用通用完成态属性
-  if (node.completed !== undefined) {
-    attrs.push(`_complete="${node.completed ? 'true' : 'false'}"`);
-  }
-
-  if (node.refs && node.refs.length > 0) {
-    const refsStr = node.refs.map(r => `${r.name}(${r.sourceId})`).join('; ');
-    attrs.push(`_refs="${escapeXmlAttr(refsStr)}"`);
-  }
-
-  const children = node.children || [];
-  if (children.length === 0) {
-    return `${indentStr}<outline ${attrs.join(' ')} />\n`;
-  }
-
-  let result = `${indentStr}<outline ${attrs.join(' ')}>\n`;
-  for (const child of children) {
-    result += nodeToOpmlOutline(child, indent + 1);
-  }
-  result += `${indentStr}</outline>\n`;
-  return result;
+  return out.join('');
 }
 
 /**
@@ -131,7 +157,7 @@ export function exportToOpml(doc: MindMapDocument, title?: string): string {
   opml += `<opml version="2.0">\n`;
   opml += `  <head>\n`;
   opml += `    <title>${escapeXml(docTitle)}</title>\n`;
-  opml += `    <dateCreated>${createdAt}</dateCreated>\n`;
+  opml += `    <dateCreated>${escapeXml(createdAt)}</dateCreated>\n`;
   opml += `  </head>\n`;
   opml += `  <body>\n`;
   opml += nodeToOpmlOutline(doc.root, 2);
@@ -154,48 +180,51 @@ function escapeMarkdownNoteLine(line: string): string {
   return line.replace(/^([-*+•‣◦]\s|\d+[.)]\s|>)/, '\\$1');
 }
 
-function nodeToMarkdown(node: MindMapNode, level: number): string {
-  let result = '';
-  // 任务节点输出 GFM checkbox（与剪贴板 Markdown 契约一致）
-  const taskMark =
-    node.completed === undefined ? '' : node.completed ? '[x] ' : '[ ] ';
+function nodeToMarkdown(rootNode: MindMapNode, baseLevel: number): string {
+  const out: string[] = [];
+  const stack: Array<{ node: MindMapNode; level: number; depth: number }> = [
+    { node: rootNode, level: baseLevel, depth: 0 },
+  ];
 
-  if (level === 0) {
-    // 根节点作为标题
-    result += `# ${node.text}\n`;
-  } else {
-    // 使用缩进列表
-    const indent = '  '.repeat(level - 1);
-    result += `${indent}- ${taskMark}${node.text}\n`;
-  }
+  while (stack.length > 0) {
+    const { node, level, depth } = stack.pop()!;
+    if (depth > MAX_LEGACY_EXPORT_DEPTH) continue;
 
-  // 添加注释（如果有）：输出为比所属条目深一级缩进的续行，
-  // 导入侧会把缩进续行并回上一节点的 note（round-trip 对称）
-  if (node.note) {
-    const indent = '  '.repeat(level === 0 ? 1 : level);
-    const noteLines = node.note.split('\n');
-    for (const line of noteLines) {
-      result += `${indent}${escapeMarkdownNoteLine(line)}\n`;
+    const taskMark =
+      node.completed === undefined ? '' : node.completed ? '[x] ' : '[ ] ';
+
+    if (level === 0) {
+      out.push(`# ${node.text}\n`);
+    } else {
+      const indent = '  '.repeat(level - 1);
+      out.push(`${indent}- ${taskMark}${node.text}\n`);
+    }
+
+    if (node.note) {
+      const indent = '  '.repeat(level === 0 ? 1 : level);
+      const noteLines = node.note.split('\n');
+      for (const line of noteLines) {
+        out.push(`${indent}${escapeMarkdownNoteLine(line)}\n`);
+      }
+    }
+    if (level === 0) out.push('\n');
+
+    if (node.refs && node.refs.length > 0) {
+      const indent = level === 0 ? '' : '  '.repeat(level);
+      for (const ref of node.refs) {
+        out.push(`${indent}> [${ref.name}](${ref.sourceId})\n`);
+      }
+      if (level === 0) out.push('\n');
+    }
+
+    const children =
+      depth < MAX_LEGACY_EXPORT_DEPTH && Array.isArray(node.children) ? node.children : [];
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      stack.push({ node: children[i]!, level: level + 1, depth: depth + 1 });
     }
   }
-  if (level === 0) result += '\n';
 
-  // 添加关联资源引用
-  if (node.refs && node.refs.length > 0) {
-    const indent = level === 0 ? '' : '  '.repeat(level);
-    for (const ref of node.refs) {
-      result += `${indent}> [${ref.name}](${ref.sourceId})\n`;
-    }
-    if (level === 0) result += '\n';
-  }
-
-  // 处理子节点
-  const children = node.children || [];
-  for (const child of children) {
-    result += nodeToMarkdown(child, level + 1);
-  }
-
-  return result;
+  return out.join('');
 }
 
 /**
@@ -282,10 +311,7 @@ interface XmindTopicJson {
   };
 }
 
-function nodeToXmindTopic(
-  node: MindMapNode,
-  summariesByParent?: ReadonlyMap<string, MindMapSummaryBrace[]>,
-): XmindTopicJson {
+function buildSingleXmindTopicShell(node: MindMapNode): XmindTopicJson {
   const topic: XmindTopicJson = {
     id: node.id,
     title: node.text,
@@ -294,11 +320,9 @@ function nodeToXmindTopic(
     topic.notes = { plain: { content: node.note } };
   }
   const markers: Array<{ markerId: string }> = [];
-  // completed → .xmind 任务 marker（与导入侧转换对称）
   if (node.completed !== undefined) {
     markers.push({ markerId: node.completed ? 'task-done' : 'task-start' });
   }
-  // priority 1..6 → .xmind priority-1..6 marker（与导入侧转换对称）
   if (
     typeof node.priority === 'number' &&
     Number.isInteger(node.priority) &&
@@ -310,16 +334,19 @@ function nodeToXmindTopic(
   if (markers.length > 0) {
     topic.markers = markers;
   }
-  // 最小样式映射：bgColor → 导图包主题填充色（svg:fill），
-  // 让分支配色在导入目标中保留；其余样式（字体/字号等）仍不导出。
   if (node.style?.bgColor) {
     topic.style = { properties: { 'svg:fill': node.style.bgColor } };
   }
-  const children = node.children || [];
-  const attached = children.length > 0
-    ? children.map((child) => nodeToXmindTopic(child, summariesByParent))
-    : undefined;
+  return topic;
+}
 
+function attachXmindTopicSummaries(
+  topic: XmindTopicJson,
+  node: MindMapNode,
+  attached: XmindTopicJson[] | undefined,
+  summariesByParent?: ReadonlyMap<string, MindMapSummaryBrace[]>,
+): void {
+  const children = node.children || [];
   const rawSummaries = summariesByParent?.get(node.id);
   let xmindSummaries: XmindSummaryJson[] | undefined;
   let summaryTopics: XmindSummaryTopicJson[] | undefined;
@@ -374,7 +401,62 @@ function nodeToXmindTopic(
       ...(summaryTopics ? { summary: summaryTopics } : {}),
     };
   }
-  return topic;
+}
+
+function nodeToXmindTopic(
+  rootNode: MindMapNode,
+  summariesByParent?: ReadonlyMap<string, MindMapSummaryBrace[]>,
+): XmindTopicJson {
+  interface XmindFrame {
+    node: MindMapNode;
+    depth: number;
+    topic: XmindTopicJson;
+    parentAttached?: XmindTopicJson[];
+    visitedChildren: boolean;
+  }
+  const rootTopic = buildSingleXmindTopicShell(rootNode);
+  const stack: XmindFrame[] = [
+    { node: rootNode, depth: 0, topic: rootTopic, visitedChildren: false },
+  ];
+  const attachedByTopic = new WeakMap<XmindTopicJson, XmindTopicJson[]>();
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    const { node, depth, topic } = frame;
+    const children =
+      depth < MAX_LEGACY_EXPORT_DEPTH && Array.isArray(node.children) ? node.children : [];
+
+    if (!frame.visitedChildren && children.length > 0) {
+      const attachedBucket: XmindTopicJson[] = [];
+      attachedByTopic.set(topic, attachedBucket);
+      stack.push({ ...frame, visitedChildren: true });
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        const child = children[i]!;
+        const childTopic = buildSingleXmindTopicShell(child);
+        stack.push({
+          node: child,
+          depth: depth + 1,
+          topic: childTopic,
+          parentAttached: attachedBucket,
+          visitedChildren: false,
+        });
+      }
+      continue;
+    }
+
+    const attached = attachedByTopic.get(topic);
+    attachXmindTopicSummaries(
+      topic,
+      node,
+      attached && attached.length > 0 ? attached : undefined,
+      summariesByParent,
+    );
+    if (frame.parentAttached) {
+      frame.parentAttached.push(topic);
+    }
+  }
+
+  return rootTopic;
 }
 
 /**
@@ -450,16 +532,26 @@ export async function exportToXmindFile(
 // 纯文本导出
 // ============================================================================
 
-function nodeToPlainText(node: MindMapNode, level: number): string {
-  const indent = '  '.repeat(level);
-  let result = `${indent}${node.text}\n`;
+function nodeToPlainText(rootNode: MindMapNode, baseLevel: number): string {
+  const out: string[] = [];
+  const stack: Array<{ node: MindMapNode; level: number; depth: number }> = [
+    { node: rootNode, level: baseLevel, depth: 0 },
+  ];
 
-  const children = node.children || [];
-  for (const child of children) {
-    result += nodeToPlainText(child, level + 1);
+  while (stack.length > 0) {
+    const { node, level, depth } = stack.pop()!;
+    if (depth > MAX_LEGACY_EXPORT_DEPTH) continue;
+    const indent = '  '.repeat(level);
+    out.push(`${indent}${node.text}\n`);
+
+    const children =
+      depth < MAX_LEGACY_EXPORT_DEPTH && Array.isArray(node.children) ? node.children : [];
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      stack.push({ node: children[i]!, level: level + 1, depth: depth + 1 });
+    }
   }
 
-  return result;
+  return out.join('');
 }
 
 /**
