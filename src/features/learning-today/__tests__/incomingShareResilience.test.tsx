@@ -6,11 +6,24 @@ const {
   stageIncomingFileMock,
   retryIncomingShareMock,
   finishIncomingShareMock,
+  dstuDeleteMock,
 } = vi.hoisted(() => ({
   stageIncomingFileMock: vi.fn(),
   retryIncomingShareMock: vi.fn(),
   finishIncomingShareMock: vi.fn(async () => {}),
+  dstuDeleteMock: vi.fn(async () => ({ ok: true, value: undefined })),
 }));
+
+vi.mock('@/dstu', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/dstu')>();
+  return {
+    ...actual,
+    dstu: {
+      ...actual.dstu,
+      delete: (...args: unknown[]) => dstuDeleteMock(...args),
+    },
+  };
+});
 
 vi.mock('../../../../mobile/src/shell/android-native', () => ({
   stageIncomingFile: stageIncomingFileMock,
@@ -125,6 +138,55 @@ describe('IncomingShareSheet mobile resilience & error boundary', () => {
       expect(onDone).toHaveBeenCalledTimes(1);
     } finally {
       consoleErrSpy.mockRestore();
+    }
+  });
+
+  it('cleans up orphaned staged VFS attachment nodes on cancel without blocking dismissal if delete fails', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const onDone = vi.fn();
+    try {
+      localStorage.setItem(
+        'dstu-incoming-share:share-cancel-orphans',
+        JSON.stringify({
+          nodes: {
+            'f-1': { id: 'file_orphan_1', name: 'slide1.pdf', type: 'file' },
+            'f-2': { id: 'file_orphan_2', name: 'slide2.pdf', type: 'file' },
+            'f-attached': { id: 'file_consumed', name: 'already.pdf', type: 'file' },
+          },
+          attached: ['file_consumed'],
+        }),
+      );
+      dstuDeleteMock
+        .mockResolvedValueOnce({ ok: true, value: undefined })
+        .mockRejectedValueOnce(new Error('network blip'));
+
+      render(
+        <IncomingShareSheet
+          share={{
+            id: 'share-cancel-orphans',
+            receivedAt: 1_700_000_000_000,
+            files: [
+              { id: 'f-1', name: 'slide1.pdf', mime: 'application/pdf', uri: 'content://share/1' },
+              { id: 'f-2', name: 'slide2.pdf', mime: 'application/pdf', uri: 'content://share/2' },
+            ],
+          }}
+          onRetry={vi.fn()}
+          onDone={onDone}
+        />,
+      );
+
+      const closeButtons = screen.getAllByRole('button', { name: '关闭' });
+      fireEvent.click(closeButtons[closeButtons.length - 1]);
+
+      await waitFor(() => {
+        expect(onDone).toHaveBeenCalledTimes(1);
+      });
+      expect(dstuDeleteMock).toHaveBeenCalledWith('/file_orphan_1');
+      expect(dstuDeleteMock).toHaveBeenCalledWith('/file_orphan_2');
+      expect(dstuDeleteMock).not.toHaveBeenCalledWith('/file_consumed');
+      expect(finishIncomingShareMock).toHaveBeenCalledWith('share-cancel-orphans');
+    } finally {
+      warnSpy.mockRestore();
     }
   });
 });

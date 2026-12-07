@@ -60,9 +60,13 @@ vi.mock('@/stores/systemStatusStore', () => ({
   ),
 }));
 
-vi.mock('@/features/workbench/apps/notes/wikilinkRenameSync', () => ({
-  syncWikiLinksAfterNoteRename: (req: unknown) => mocks.renameSync(req),
-}));
+vi.mock('@/shared/notes', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/shared/notes')>();
+  return {
+    ...actual,
+    syncWikiLinksAfterNoteRename: (req: unknown) => mocks.renameSync(req),
+  };
+});
 
 vi.mock('@/hooks/useBreakpoint', () => ({
   useIsMobile: () => mocks.isMobile,

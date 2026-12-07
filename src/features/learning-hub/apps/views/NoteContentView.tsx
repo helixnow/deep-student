@@ -83,15 +83,15 @@ import { noteNeedsColumnsWriter } from '@/features/notes/noteEditorHost';
 import { useNotesChromeSlot } from '@/features/notes/notesChromeSlot';
 import type { DstuOpenNoteDetail } from '@/features/notes/openNoteEvent';
 import {
-  registerNoteEditor,
-  unregisterNoteEditor,
-} from '@/features/workbench/agent/drivers/noteDriver';
-import {
   isContentDirty,
+  normalizeResourceInstanceKey,
   registerContentSaveHandler,
-} from '@/features/workbench/apps/content/contentDirtyRegistry';
-import { normalizeResourceInstanceKey } from '@/features/workbench/apps/content/resourceIdentity';
-import { syncWikiLinksAfterNoteRename } from '@/features/workbench/apps/notes/wikilinkRenameSync';
+} from '@/shared/content';
+import {
+  registerNoteEditor,
+  syncWikiLinksAfterNoteRename,
+  unregisterNoteEditor,
+} from '@/shared/notes';
 import { requestLearningHubIntent } from '../../navigation/pendingLearningHubIntent';
 import type { ContentViewProps } from '../UnifiedAppPanel';
 // 顶部 SWR 刷新条依赖 progress-indeterminate 关键帧（设计系统 Progress 样式），

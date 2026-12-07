@@ -160,7 +160,7 @@ type ShareAction = 'retry' | 'cancel' | 'new-note' | 'daily-note' | 'library' | 
 const MAX_SHARE_OCC_RETRIES = 2;
 
 async function flushOpenDirtyNoteOrThrow(noteId: string): Promise<void> {
-  const registry = await import('@/features/workbench/apps/content/contentDirtyRegistry');
+  const registry = await import('@/shared/content');
   if (!registry.isContentDirty('note', noteId)) return;
   const saved = await registry.saveContentNow('note', noteId);
   if (!saved || registry.isContentDirty('note', noteId)) {
@@ -321,6 +321,38 @@ export function ShareDialog({
     return { id: updatedNode.id, name: updatedNode.name || journalNode.name, type: 'note' };
   }
 
+  async function cleanupOrphanedStagedNodes(): Promise<void> {
+    if (progress.inlinedForNoteId || progress.dailyAppendedId) return;
+    const attachedIds = new Set(progress.attached);
+    const orphanNodes = Object.entries(progress.nodes).filter(
+      ([key, node]) => key !== 'daily' && Boolean(node?.id) && !attachedIds.has(node.id),
+    );
+    if (orphanNodes.length === 0) return;
+
+    await Promise.allSettled(
+      orphanNodes.map(async ([key, node]) => {
+        try {
+          const result = await dstu.delete(`/${node.id}`);
+          if (!result.ok) {
+            console.warn(
+              '[incomingShare] Failed to clean up orphaned staged node on cancel:',
+              node.id,
+              result.error.toUserMessage(),
+            );
+          } else {
+            delete progress.nodes[key];
+          }
+        } catch (cleanupError) {
+          console.warn(
+            '[incomingShare] Exception while cleaning up orphaned staged node on cancel:',
+            node.id,
+            cleanupError,
+          );
+        }
+      }),
+    );
+  }
+
   async function perform(action: ShareAction) {
     if (working.current) return;
     working.current = true;
@@ -368,6 +400,7 @@ export function ShareDialog({
         }
         return;
       }
+      await cleanupOrphanedStagedNodes();
       await complete();
     } catch (reason: unknown) {
       setError(getErrorMessage(reason));

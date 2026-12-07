@@ -42,6 +42,8 @@ import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import {
   exportQuestionDocument,
   exportPortableQuestionBank,
+  isAnswerQuestionImage,
+  normalizeQuestionImageRole,
   type Question,
   type QuestionDocumentV2,
   type QuestionMaterial,
@@ -89,8 +91,14 @@ interface ExportOutcome {
  */
 function isAnswerOrSpoilerImage(img: unknown): boolean {
   if (!img || typeof img !== 'object') return false;
-  const role = String((img as { role?: unknown }).role ?? '').trim().toLowerCase();
-  return role === 'answer' || role === 'source';
+  const candidate = img as { role?: string | null };
+  if (isAnswerQuestionImage(candidate)) return true;
+  return normalizeQuestionImageRole(candidate.role) === 'source';
+}
+
+function filterImagesWithoutAnswer<T>(images: T[] | null | undefined): T[] {
+  if (!Array.isArray(images)) return [];
+  return images.filter((img) => !isAnswerOrSpoilerImage(img));
 }
 
 export function sanitizeStructuredDataWithoutAnswer(raw: unknown): unknown {
@@ -98,8 +106,17 @@ export function sanitizeStructuredDataWithoutAnswer(raw: unknown): unknown {
     return raw;
   }
   const next: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
-  if ('answer_value' in next) {
-    delete next.answer_value;
+  for (const secretKey of [
+    'answer_value',
+    'tolerance',
+    'tolerance_mode',
+    'answer',
+    'answers',
+    'correct_answer',
+  ] as const) {
+    if (secretKey in next) {
+      delete next[secretKey];
+    }
   }
   if (Array.isArray(next.blanks)) {
     next.blanks = next.blanks.map((blank) =>
@@ -124,6 +141,12 @@ export async function buildCanonicalExportDocument(
 ): Promise<QuestionDocumentV2> {
   const document = await exportQuestionDocument(examId);
   const progressById = new Map(progressQuestions.map((question) => [String(question.id), question]));
+  const materials = options.includeAnswer
+    ? document.materials
+    : (document.materials ?? []).map((material) => ({
+      ...material,
+      images: filterImagesWithoutAnswer(material.images),
+    }));
   const questions = document.questions.map((item) => {
     const id = String(item.local_id ?? item.id ?? '');
     const progress = progressById.get(id);
@@ -138,7 +161,17 @@ export async function buildCanonicalExportDocument(
         next.structured_data = sanitizeStructuredDataWithoutAnswer(next.structured_data);
       }
       if (Array.isArray(next.images)) {
-        next.images = next.images.filter((img) => !isAnswerOrSpoilerImage(img));
+        next.images = filterImagesWithoutAnswer(next.images);
+      }
+      if (Array.isArray(next.materials)) {
+        next.materials = next.materials.map((mat) =>
+          mat && typeof mat === 'object' && !Array.isArray(mat)
+            ? {
+              ...(mat as Record<string, unknown>),
+              images: filterImagesWithoutAnswer((mat as { images?: unknown[] }).images),
+            }
+            : mat,
+        );
       }
     }
     if (!options.includeExplanation) delete next.explanation;
@@ -152,6 +185,7 @@ export async function buildCanonicalExportDocument(
   });
   return {
     ...document,
+    materials,
     questions,
     ...(options.includeAnswer ? {} : { unmatched_answers: [] }),
   };
@@ -437,7 +471,7 @@ export const QuestionBankExportDialog: React.FC<QuestionBankExportDialogProps> =
       materials: Array.from(materialById.values()).map((material) => ({
         local_id: material.id,
         content: material.content,
-        images: material.images,
+        images: options.includeAnswer ? material.images : filterImagesWithoutAnswer(material.images),
         source_refs: material.source_refs ?? [],
       })),
       groups: Array.from(groupById.values()),
@@ -501,7 +535,10 @@ export const QuestionBankExportDialog: React.FC<QuestionBankExportDialogProps> =
           lines.push(`**${t('exam_sheet:questionBank.export.sharedMaterial', { defaultValue: '共享材料' })}**`);
           for (const material of group.materials) {
             lines.push(material.content);
-            for (const image of material.images ?? []) lines.push(`- ${image.name || image.id}`);
+            const materialImages = options.includeAnswer
+              ? (material.images ?? [])
+              : filterImagesWithoutAnswer(material.images);
+            for (const image of materialImages) lines.push(`- ${image.name || image.id}`);
           }
           lines.push('');
         }
