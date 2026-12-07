@@ -17,7 +17,7 @@
    - **Large Assets (Media Files)** — full archive including PDFs, images, audio, and video files.
    - **Portable vs. full-slot restore**: Running local **Export Backup** **without a backup password** strips local secrets and produces a **portable archive** that **cannot full-slot-restore** onto a new device. To migrate an entire device, set a **backup password** at export time — it seals sensitive credentials (API keys, tokens, and secrets) so entering the same password on import enables full-slot restore. *(Note: this backup password seals sensitive credentials rather than encrypting general archive content such as notes or chats, so do not share local backup ZIPs through untrusted channels.)*
 2. **Restore with an automatic safety net**: Select any snapshot in your backup list (or import a ZIP archive) and confirm restore.
-3. **Undo a restore if needed**: Before overwriting your active data, DeepStudent **automatically creates a `[Pre-restore safety snapshot]`** (suffixed with `_pre_restore`), validates complete domains, swaps `audit.db` atomically after cutover, and **keeps the safety snapshot visible in your backup list** after the restore finishes and the app reloads. If you realize you restored the wrong date, just select that `[Pre-restore safety snapshot]` and roll right back.
+3. **Undo a restore if needed**: Before overwriting your active data, DeepStudent **automatically creates a `[Pre-restore safety snapshot]`** (suffixed with `_pre_restore`), validates complete domains, updates your sync audit history cleanly after cutover, and **keeps the safety snapshot visible in your backup list** after the restore finishes and the app reloads. If you realize you restored the wrong date, just select that `[Pre-restore safety snapshot]` and roll right back.
 4. **Export a redacted diagnostic bundle for troubleshooting**: Under **Settings → General → Diagnostics and feedback** (or press `⌘/Ctrl+K` and run **Export diagnostic bundle**), DeepStudent collects current and legacy logs plus a frontend diagnostics snapshot into a redacted ZIP — automatically stripping credentials and local paths and never including databases or user documents. *(Desktop saves the ZIP locally; self-hosted WebUI triggers a direct browser ZIP download; the **Android native app** supports exporting and invoking the system share sheet (**Share ZIP**); only **iOS** does not yet support share export.)*
 
 **What you get**: Truly reversible restores and privacy-safe diagnostic exports — you can recover from mistakes or report issues without ever risking your study data or secrets.
@@ -43,7 +43,7 @@
 
 1. Open **Settings → Data & Sync → Sync → Cloud Storage** and enter your **WebDAV** details (**App-specific password** recommended) or **S3** details (**Endpoint URL**, **Bucket**, **Access Key ID**, **Secret Access Key**, and **Use Path Style** for self-hosted services like MinIO).
    - **Credential masking & leave-blank-to-keep**: Once saved, passwords and secret keys are **never echoed back in plain text**. If you later edit your endpoint URL or bucket name, simply leave the password field blank to keep your saved password unchanged.
-   - **HTTPS/FTPS by default (explicit plaintext opt-in)**: Use `https://` or `ftps://` whenever possible. Non-loopback plaintext **HTTP** WebDAV / S3 (such as a LAN S3 server) and plaintext **FTP** are blocked by default unless you explicitly confirm and persist the plaintext opt-in (**Use Plaintext Anyway** / `allowInsecure`).
+   - **HTTPS/FTPS by default (explicit plaintext opt-in)**: Use `https://` or `ftps://` whenever possible. Non-loopback plaintext **HTTP** WebDAV / S3 (such as a LAN S3 server) and plaintext **FTP** are blocked by default unless you explicitly confirm and persist the plaintext opt-in (**Use Plaintext Anyway**).
    - **Unsaved-draft sync guard**: If you edit the cloud storage form (for example, changing the server URL or encryption password) without saving, DeepStudent displays an **Unsaved cloud storage changes** warning and prompts you to click **Save Configuration** before syncing so a sync never runs with outdated settings.
 2. **Enable End-to-End Encryption (E2EE)**: Set one encryption password and use that exact same password on every device linked to the same cloud folder. Your study data is encrypted on your device before upload — the cloud provider never sees readable notes or cards.
    - **Whole-package cloud archive rules**: Cloud whole-package backups (**Backup to Cloud Now**) upload a **complete ZIP archive** with **no incremental delta transfer** (WebDAV and desktop/WebUI S3 support resumable transfers; Android supports WebDAV only).
@@ -57,7 +57,7 @@
 ### Protected Against Weak Wi-Fi & Mid-Sync Drops
 
 - While syncing, DeepStudent holds a temporary cloud sync lock and refreshes its heartbeat automatically.
-- **No blind writes on dropped connections**: If your Wi-Fi or cellular signal drops mid-sync and the heartbeat stops (or the distributed sync lease is lost), DeepStudent halts remote transfers and writes promptly with conditional CAS / WebDAV `If-Match` protection instead of corrupting cloud data.
+- **No blind writes on dropped connections**: If your Wi-Fi or cellular signal drops mid-sync and the heartbeat stops (or the active sync lock expires), DeepStudent halts remote transfers immediately and verifies cloud file versions before writing so stale connections never overwrite newer cloud data.
 - **Keep-Local isolation & automatic lock recovery**: Keep-Local conflict resolution isolates linked-note writes so sibling content is never overwritten. On your next sync, your device cleanly reclaims its own leftover lock (or if a lock is still active from another device or a recent abrupt close, DeepStudent explains the exact auto-clear time rather than letting two devices overwrite each other).
 
 ### Unlocking an `.encryption-marker` Password Mismatch
@@ -72,7 +72,7 @@ When E2EE is enabled, DeepStudent writes an `.encryption-marker` file at the clo
 <details>
 <summary>Optional security note: End-to-end encryption details</summary>
 
-When E2EE is enabled, DeepStudent derives encryption keys locally on your device from your passphrase (AES-256-GCM with Argon2id key derivation) and refuses to silently mix unencrypted legacy cloud files with encrypted sync sessions (preventing accidental downgrade). Keep your encryption passphrase in a password manager — it cannot be recovered from the cloud server if forgotten.
+When E2EE is enabled, DeepStudent derives encryption keys locally on your device from your passphrase using modern authenticated encryption and memory-hard key derivation, and refuses to silently mix unencrypted legacy cloud files with encrypted sync sessions (preventing accidental downgrade). Keep your encryption passphrase in a password manager — it cannot be recovered from the cloud server if forgotten.
 
 </details>
 
@@ -87,7 +87,7 @@ When E2EE is enabled, DeepStudent derives encryption keys locally on your device
 1. Open **Settings → Data & Sync → Sync → QR Sync & Cross-Device One-Tap Pairing** and stay on **Generate QR on this device**.
 2. Check what you want to transfer: **Cloud sync config & secrets**, **AI vendor configs & API keys**, and **Skill / plugin sync preferences**. *(If cloud storage hasn't been saved yet, DeepStudent warns you clearly so you don't generate an incomplete pairing code.)*
 3. Enter a 6-digit PIN — or click **Quick Random PIN & QR** — then click **Generate Sync QR Code** (or **Generate & Push Latest Snapshot** to upload fresh data at the same time). Your secrets stay encrypted with that 6-digit PIN.
-   - **15-minute pairing TTL**: Every `DSPAIR1` pairing code is valid for **15 minutes** (the exact expiration time is shown beside the code). Once expired, the new device rejects it and you simply generate a fresh code on the source device.
+   - **15-minute pairing TTL**: Every pairing code is valid for **15 minutes** (the exact expiration time is shown beside the code). Once expired, the new device rejects it and you simply generate a fresh code on the source device.
    - **Non-blocking endpoint notices**: If your saved cloud endpoint points to a **loopback** address (`localhost` / `127.0.0.1`), a **private LAN** IP (requiring both devices on the same Wi-Fi/LAN), or **plaintext HTTP under an HTTPS WebUI** (where browsers may block mixed content), DeepStudent displays a non-blocking warning so you can spot reachability issues before scanning.
 
 ### On Your New Device (Camera, Full Screenshot, or 3-Way Fallback)
@@ -96,14 +96,12 @@ When E2EE is enabled, DeepStudent derives encryption keys locally on your device
    - Click **Scan with camera** to scan directly off your other screen.
    - Click **Import from QR image** — DeepStudent can decode the pairing QR code straight from a **full uncropped screenshot** as well as a downloaded QR image.
    - **3-Way Fallback if an image cannot be decoded**: DeepStudent presents clear one-click recovery options right in place:
-     1. Click **Paste pairing code instead** to paste the encrypted `DSPAIR1:...` text code directly.
+     1. Click **Paste pairing code instead** to paste the encrypted pairing text code directly.
      2. Crop tightly around the QR code (keeping its white border) and click **Choose another image**.
      3. Enter the **6-digit PIN** shown on the source device to decrypt and apply.
 2. Click **Apply Configuration** (or **Apply & Pull Cloud Data** to sync your study library down immediately, followed by **Run Bidirectional Sync Now** whenever you like).
 
 **What you get**: A newly paired phone or laptop configured with your cloud sync, E2EE password, and AI providers in seconds.
-
-*(Note: The current pairing interface uses `DSPAIR1` 6-digit PIN encrypted codes with a 15-minute TTL across all clients; the next-generation `DSPAIR2` pairing protocol is already prepared in the backend for future rollout.)*
 
 ---
 
@@ -114,7 +112,7 @@ Whether you use the **Android native app** or open **Mobile WebUI** in your phon
 ![Mobile one-handed chat and study layout](../images/en/mobile-mobile-light.webp)
 
 - **Smart Dock Reveal Handle & Typing Clearance**: Whenever you tap into the chat composer to type, the bottom **Dock** automatically tucks out of the way so it never covers the Send button or overlaps your phone keyboard. Whenever you want to switch apps, tap or swipe up the compact bottom **`Dock`** handle pill — and tap **Collapse Dock** to tuck it back away.
-- **In-Flow Sidebar Bar, 360px Zoom Polish & Stability**: Inside narrow windows, the sidebar bar sits cleanly in-flow rather than floating on top of page titles or action buttons; at 360px width and 130% zoom, composer pills, Files grid titles, batch toolbars, and drawer labels stay unclipped, and mobile state-loop hangs (React #185) are eliminated.
+- **In-Flow Sidebar Bar, 360px Zoom Polish & Stability**: Inside narrow windows, the sidebar bar sits cleanly in-flow rather than floating on top of page titles or action buttons; at 360px width and 130% zoom, composer pills, Files grid titles, batch toolbars, and drawer labels stay unclipped, and mobile state-loop hangs are eliminated.
 - **On-the-go workflows**: Review daily FSRS flashcards, read notes with math formulas, ask Companion Q&A during lectures, and share links or files directly into DeepStudent from Android's system share sheet.
 
 ---
@@ -129,7 +127,7 @@ Whether you use the **Android native app** or open **Mobile WebUI** in your phon
    - **Desktop-width browser**: Runs the **full windowed Study Desktop** by default — the same Dock, multi-window tiling, and 4 stage presets as the Desktop app (you can still switch to classic single-pane layout in Settings if you prefer).
    - **Phone / narrow browser**: Automatically switches to the touch-friendly mobile shell with the compact **Dock** handle and in-flow sidebar.
 2. **Sign in & install as a PWA**: Sign in with your server token (persisted via a 30-day session cookie), then use your browser's **Install App** / **Add to Home Screen** option for a clean, distraction-free full-screen study window.
-3. **Full study loop, fast-fail boot preflight & browser diagnostics download**: Self-hosted WebUI runs the full Node.js Cordis Host with bridge-first entry loading and fail-fast browser-only startup preflight, so Chat with Memory v2, PDF reading and highlights, Markdown notes, Flashcards with **full `.apkg` embedded media parity**, Question Sets, **WebDAV + S3** cloud sync, **Export diagnostic bundle** (direct browser ZIP download), **Plugin Manager**, **AI Plugin Workshop**, `.dspack` / `.dstuplugin` packages, **Safe Mode**, and **WeChat iLink** all work right in WebUI. *(Only Desktop OS integrations — such as local **AnkiConnect**, the built-in native browser, global hotkeys, and the desktop auto-updater — remain Desktop-only.)*
+3. **Full study loop, fast-fail startup checks & browser diagnostics download**: Self-hosted WebUI runs the full DeepStudent study backend with fast-fail startup checks, so Chat with Long-Term Memory, PDF reading and highlights, Markdown notes, Mind Maps, Flashcards with **full `.apkg` embedded media parity**, Question Sets, **WebDAV + S3** cloud sync, **Export diagnostic bundle** (direct browser ZIP download), **Plugin Manager**, **AI Plugin Workshop**, `.dspack` / `.dstuplugin` packages, **Safe Mode**, and **WeChat iLink** all work right in WebUI. Connecting a configured remote browser session also unlocks the interactive **Built-in Study Browser** right inside WebUI. *(Only local OS integrations — such as the local embedded desktop browser, local **AnkiConnect**, global OS hotkeys, and the desktop auto-updater — remain Desktop-only.)*
 
 ---
 
@@ -139,4 +137,4 @@ Whether you use the **Android native app** or open **Mobile WebUI** in your phon
 - Revisit the 3-Minute Quickstarts → [01 · Quickstart & Three-Minute Workflows](./01-quickstart.md)
 - Need the full 21-chapter Chinese documentation? → [Chinese User Guide](../README.md)
 
-<!-- Baseline: DeepStudent v0.20.22 (2026-12-06) -->
+<!-- Baseline: DeepStudent v0.20.23 (2026-12-07) -->

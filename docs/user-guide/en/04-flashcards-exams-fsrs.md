@@ -75,7 +75,7 @@
 
 ### Import & Export `.apkg` (Full WebUI Media Parity)
 
-1. In **Flashcards** → **Library**, click **Import .apkg** to import an existing `.apkg` deck (supporting both classic `.apkg` and modern Anki `anki21b` zstd-compressed decks with streaming decompression, media deduplication, and full FSRS scheduling/progress fidelity), or select cards and click **Export .apkg** (or **Export .csv** for spreadsheets).
+1. In **Flashcards** → **Library**, click **Import .apkg** to import an existing `.apkg` deck (supporting both classic `.apkg` and modern compressed Anki `.apkg` decks with streaming import, media deduplication, and full FSRS scheduling/progress fidelity), or select cards and click **Export .apkg** (or **Export .csv** for spreadsheets).
 2. Right after an `.apkg` import completes, a **post-import quick-study banner** (**Deck imported**) summarizes imported cards, media, and preserved Anki review history with one-click **Start Studying Now** and **Filter Deck in Library** actions.
 3. Card templates (editable in the streamlined 5-tab template editor with live split preview), styling, bundled math fonts (KaTeX), and embedded images or audio travel inside the `.apkg` archive.
 4. Review imported `.apkg` cards anywhere — embedded images and audio render with full parity across both the **Desktop App** and **self-hosted WebUI**.
@@ -106,17 +106,17 @@
    - Use **Groups and Materials** to reorganize shared-material question groups, **Import History and Reparse Review** to audit saved drafts, and **Original Source** to jump back to the exact exam page.
 3. **Practice in 9 modes & track mistakes automatically**:
    - Switch between **Review First** (mistakes first), **Wrong Answers Only**, **Mock Exam** (custom duration, question count, type/difficulty mix), timed drills, or read-only answer review.
-   - Every missed question automatically enters your cross-set mistake log and feeds into **Unified Daily Sprint** and your Memory v2 **Active Weak Points**.
+   - Every missed question automatically enters your cross-set mistake log and feeds into **Unified Daily Sprint** and your Long-Term Memory **Active Weak Points**.
 
 **What you get**: Trustworthy, cleanly structured exam banks where shared passages never detach from their sub-questions and AI drafts always wait for your approval.
 
-> Need full details on 20+ page exam splitting, shared-material version checks, or lossless Question Set ZIP/JSON export? Read the dedicated reference: [Question Import and Shared Materials (v2)](../question-authoring-v2-en.md).
+> Need full details on 20+ page exam splitting, shared-material version checks, or lossless Question Set ZIP/JSON export? Read the dedicated reference: [Question Import and Shared Materials](../question-authoring-v2-en.md).
 
 ---
 
 ## Next Steps
 
-- Add custom exam grading rubrics, study workflows, or AI-built study widgets → [05 · Plugins v2, Study Packs & Safe Mode Rescue](./05-plugins-v2-and-safe-mode.md)
+- Add custom exam grading rubrics, study workflows, or AI-built study widgets → [05 · Plugins, Study Packs & Safe Mode Rescue](./05-plugins-v2-and-safe-mode.md)
 - Keep your flashcard streak synced across laptop, phone, and WebUI → [06 · Backups, Cloud Sync, Mobile & WebUI / PWA](./06-sync-backup-mobile-webui.md)
 
-<!-- Baseline: DeepStudent v0.20.22 (2026-12-06) -->
+<!-- Baseline: DeepStudent v0.20.23 (2026-12-07) -->
