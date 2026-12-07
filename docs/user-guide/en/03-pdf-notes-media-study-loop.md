@@ -45,31 +45,31 @@
 
 ---
 
-## 2. Notes, 460px Split-Pane Citations & Tab Disambiguation
+## 2. Notes, Course Hub, 5,000-Node Graph & Active Recall
 
-**What you want to do**: Turn PDF highlights into permanent Markdown notes, jump straight back to the source page while working in a narrow split screen, and juggle similarly named notes across courses without mixing them up.
+**What you want to do**: Write structured Markdown or two-column Cornell notes, summon inline AI derivation help at your cursor, mask key points and formulas for active recall, and manage semester-wide notes across courses, backlinks, and lecture recordings.
 
 ![Markdown notes with formulas, outline, and linked citations](../images/en/notes-desktop-light.webp)
 
 ### Export Highlights to Notes & Jump Back in Split View
 
 1. In the PDF **Highlights** panel, click **Export as note (N)**. DeepStudent generates a structured summary note grouped by page, with every excerpt linked back to its PDF page (`pdfref://`).
-2. Arrange your PDF and Note side by side (including compact **460px split-pane** windows or the **Note & AI** stage preset).
-3. Look at the **Source** bar at the top of your note — showing **`From file · Page N`** (or **`From chat`** for notes created from conversations) — or open **Backlinks**. Click any source chip or page citation.
+2. Arrange your PDF and Note side by side (including compact **460px split-pane** windows, a **right split pane** inside the Notes workspace, or the **Read & Note** stage preset).
+3. Look at the **Source** bar at the top of your note — showing **`From material · p. N`** (or **`From chat`** for notes created from conversations) — or open **Backlinks**. Click any source chip or page citation.
 
 **What you get**: The paired PDF window scrolls straight to the exact cited page without covering your note or losing your cursor position.
 
-### Smart Tab Title Disambiguation (Shared Prefixes)
+### Inline AI Assist (`⌘/Ctrl+J`), Active Recall (`⌘/Ctrl+Shift+M`) & Lecture Audio Sync
 
-When you keep multiple similarly titled notes open at once — for example, `Calculus - Chapter 1 - Limits` and `Calculus - Chapter 2 - Derivatives` — compact tabs would normally all cut off to the same truncated prefix. Instead, the Notes tab strip automatically collapses the shared prefix into a short leading hint plus `…` followed by each tab's differentiating part (such as `Calc…Chapter 1 - Limits` and `Calc…Chapter 2 - Derivatives`), snapping cleanly to word and number boundaries. Hover over any tab at any time to see the full title.
+- **Inline AI Assist (`⌘/Ctrl+J`)**: Press `⌘/Ctrl+J` on any paragraph or selection to open the inline instruction bar with **6 academic presets** — **Complete derivation**, **Format LaTeX math**, **Refine prose**, **Self-check questions** (poses Socratic questions in chat without altering your note), **Summarize as table**, and **Academic translation**. Proposed edits land in a non-destructive hunk review bar (`[` / `]` to jump between changes, `Alt+Enter` to accept and advance) with multi-step checkpoint rollback.
+- **Active Recall Mask (`⌘/Ctrl+Shift+M`)**: Turn any note into an instant self-test without modifying its content — highlights, clozes, and optionally **Mask formulas** are covered in place. Click a mask or press `Space` to reveal and verify each item while tracking recall progress (`Recalled M / N`).
+- **Lecture Audio Sync**: Open **Lecture audio sync** in the editor toolbar during live classes to record audio alongside a synced typing timeline. Click **Mark unclear spot** whenever a derivation moves too fast to insert a `[mm:ss · Review this spot]` link, then click **Finish & organize** — replaying any marker automatically rewinds 4 seconds for context.
 
-### Daily Note-Taking Essentials
+### Course Hub, 5,000-Node Full Graph & `![[Note#Heading]]` Transclusion
 
-- Type `[[` anywhere to link to another note (and explore connections in the local link graph).
-- Press `Backspace` / `⌘+Backspace` / `Delete` on a focused note in the Notes list to move it safely to Trash.
-- Press `⌘/Ctrl+K` while editing a note: when the caret is not on a link or word, it forwards straight to the global **Command Palette** so you never lose quick navigation.
-- Ask AI to polish, expand, or organize a note: AI presents edits as clear block-by-block non-destructive review suggestions you can inspect and undo cleanly instead of silently overwriting your writing.
-- Currency symbols and LaTeX math expressions are preserved with AST-accurate escaping during edits, and you can open **Export PDF / Print Preview** directly from the note menu or turn any finished note straight into a **Mind Map** or a batch of **Flashcards**.
+- **Course Hub (`Table` / `Mastery Board` / `Review Schedule`) & Today's Journal**: Switch to **Course Hub** to manage study notes in an inline-editable **Table**, a four-column **Mastery Board**, or **Review Schedule** buckets (*Overdue*, *Due Today*, *Next 7 Days*, *Unscheduled*) with one-click `+1d / +3d / +7d / +30d` check-ins. Jump into **Today's Journal** (*Daily Note*) or start from **9 built-in templates** (including **Cornell** and **Daily Study Log**).
+- **5,000-Node Knowledge Graph, Related Notes & Transclusion**: Toggle the **Graph** tab between a 1-hop/2-hop **Local Graph** and a **5,000-node Full Graph** (color by course or mastery, filter by course, or isolate **Orphans only**); surface unlinked **Related Notes** automatically as you write; embed live sections inline via `![[Note#Heading]]`; and click **Pin as reference card** on any `[[wikilink]]` preview.
+- **Smart Tab Disambiguation, Cornell Export & Mobile Study Bar**: Shared long title prefixes collapse automatically (`Calc…Chapter 1 - Limits` vs. `Calc…Chapter 2 - Derivatives`); currency amounts stay distinct from LaTeX math and images up to **50 MB** are supported; concurrent edits across windows or devices offer **three-way lossless auto-merge** or **Keep Both** conflict copies; export supports Markdown, Word (`.docx`), **Word (Cornell Handout Layout)**, and **Export PDF / A4 Print Preview**; and mobile adds a 5-action selection study bar (*Highlight*, *Make cloze card*, *Ask AI*, *Excerpt to mind map*, *Quote to chat*), dedicated Backlinks & Find sheets, and incoming system share to Notes.
 
 ---
 
@@ -115,4 +115,4 @@ When you keep multiple similarly titled notes open at once — for example, `Cal
 - Schedule your new highlights, lecture takeaways, and notes for long-term retention → [04 · Flashcards, FSRS-6, Exam Sprint & Question Sets](./04-flashcards-exams-fsrs.md)
 - Pair your phone to read notes and review on the go → [06 · Backups, Cloud Sync, Mobile & WebUI / PWA](./06-sync-backup-mobile-webui.md)
 
-<!-- Baseline: DeepStudent v0.20.22 (2026-12-06) -->
+<!-- Baseline: DeepStudent v0.20.23 (2026-12-07) -->

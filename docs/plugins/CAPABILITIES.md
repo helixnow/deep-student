@@ -4,7 +4,7 @@
 > 与 DeepSeek Harness 的 `docs/capability-seams.md` 对齐：服务是插件之间唯一的跨 lane 编程接口，
 > 命令与事件是面向 UI/main 的线缆。插件编写指南见 `docs/plugins/SDK.md`。
 
-统计：共 45 个桌面模块（30 个业务插件、13 个平台插件、1 个内核插件、1 个外壳插件）、159 个服务 seam、1086 / 1089 条契约命令（已注册 / 总计）、128 个契约事件。
+统计：共 45 个桌面模块（30 个业务插件、13 个平台插件、1 个内核插件、1 个外壳插件）、160 个服务 seam、1095 / 1098 条契约命令（已注册 / 总计）、128 个契约事件。
 
 ## 1. 服务 seam
 
@@ -33,9 +33,9 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `backendEvents` | kernel | kernel（根 context） | — | — | host/kernel/core.ts | 0 | 0 |
 | `backgroundTasks` | 插件 | dstu.platform.diagnostics | — | dstu.agent-orchestration<br>dstu.backup<br>dstu.chat-pipeline<br>dstu.qbank<br>dstu.review<br>dstu.vfs-index | host/platform/diagnostics/api.ts | 9 | 1 |
 | `backup` | 插件 | dstu.backup | dstu.sync<br>dstu.sync-providers | — | host/plugins/backup/api.ts | 33 | 2 |
-| `browser` | 插件 | dstu.browser | — | dstu.agent-orchestration<br>dstu.chat | host/plugins/browser/api.ts | 39 | 13 |
+| `browser` | 插件 | dstu.browser | — | dstu.agent-orchestration<br>dstu.chat | host/plugins/browser/api.ts | 48 | 13 |
 | `browserSurface` | 插件 | **缺失** | — | dstu.browser | host/plugins/browser/api.ts | 0 | 0 |
-| `browserToolPolicy` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 39 | 13 |
+| `browserToolPolicy` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 48 | 13 |
 | `chat.send@1` | 插件 | dstu.chat-pipeline | — | — | host/plugins/chat-pipeline/api.ts | 0 | 0 |
 | `chatankiTools` | 插件 | dstu.chatanki | — | — | host/plugins/chatanki/api.ts | 0 | 1 |
 | `chatAttachmentErrors` | 插件 | dstu.chat | — | — | host/plugins/chat/api.ts | 107 | 6 |
@@ -100,7 +100,7 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `llmStreamEvents` | 插件 | dstu.llm | — | dstu.chat-pipeline | host/plugins/llm/api.ts | 26 | 24 |
 | `llmStreaming` | 插件 | dstu.llm | — | dstu.anki<br>dstu.qbank | host/plugins/llm/api.ts | 26 | 24 |
 | `llmUsage` | 插件 | dstu.platform.storage | — | dstu.chat-pipeline | host/platform/storage/api.ts | 33 | 0 |
-| `llmWebSearchFallback` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 39 | 13 |
+| `llmWebSearchFallback` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 48 | 13 |
 | `log` | 插件 | dstu.platform.log | dstu.platform.secrets<br>dstu.platform.storage<br>dstu.browser<br>dstu.mcp<br>dstu.memory | — | host/platform/log/api.ts | 14 | 1 |
 | `mastery` | 插件 | dstu.review | dstu.sync | dstu.memory<br>dstu.qbank<br>dstu.review | host/plugins/review/api.ts | 71 | 1 |
 | `masteryProfileSink` | 插件 | dstu.memory | — | dstu.review | host/plugins/memory/api.ts<br>host/plugins/review/api.ts | 34 | 3 |
@@ -176,13 +176,14 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `vfsIndex` | 插件 | dstu.vfs-index | dstu.vfs<br>dstu.vfs-handlers | dstu.browser<br>dstu.media<br>dstu.qbank | host/plugins/vfs-index/api.ts | 3 | 7 |
 | `vfsIndexMaintenance` | 插件 | dstu.vfs-index | dstu.vfs-handlers | — | host/plugins/vfs-index/api.ts | 3 | 7 |
 | `vfsMaintenance` | 插件 | dstu.vfs-repos | dstu.vfs-handlers | dstu.backup | — | 0 | 0 |
+| `vfsPdfProcessing` | 插件 | **缺失** | — | dstu.browser | — | 0 | 0 |
 | `vfsRefText` | 插件 | dstu.vfs-handlers | — | dstu.qbank | host/plugins/vfs-handlers/api.ts | 157 | 6 |
 | `vfsRepo` | 插件 | dstu.vfs-repos | dstu.chat-pipeline<br>dstu.llm<br>dstu.memory<br>dstu.notes<br>dstu.sync<br>dstu.sync-support<br>dstu.vfs<br>dstu.vfs-handlers | dstu.agent-orchestration<br>dstu.agent-workspace<br>dstu.anki<br>dstu.browser<br>dstu.chat<br>dstu.media<br>dstu.qbank<br>dstu.review<br>dstu.translation | host/plugins/vfs-repos/types/services.ts<br>host/plugins/vfs/portable.ts | 0 | 0 |
 | `vfsUnitBuilder` | 插件 | dstu.vfs-index | dstu.vfs-handlers | dstu.browser<br>dstu.vfs | — | 3 | 7 |
 | `vfsWorker` | 插件 | dstu.vfs-repos | — | — | host/plugins/vfs-repos/types/services.ts | 0 | 0 |
 | `virtualFilePolicy` | 插件 | dstu.platform.storage | — | dstu.vfs | host/platform/storage/api.ts | 33 | 0 |
-| `webpageToolPolicy` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 39 | 13 |
-| `webSearch` | 插件 | dstu.browser | dstu.mcp | — | host/plugins/mcp/api.ts | 39 | 13 |
+| `webpageToolPolicy` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 48 | 13 |
+| `webSearch` | 插件 | dstu.browser | dstu.mcp | — | host/plugins/mcp/api.ts | 48 | 13 |
 
 说明：平台插件（`host/platform/*`）与 kernel 服务也列入表中；kernel 服务挂在根 context，插件无需 inject。
 服务版本见提供方 `api.ts` 导出的描述对象（如 `export const ankiService = { name: 'anki', version: '1.0.0' }`）。
@@ -835,6 +836,8 @@ graph LR
   p_dstu_vfs_repos -->|provides| s_vfsMaintenance
   s_vfsMaintenance -->|inject| p_dstu_vfs_handlers
   s_vfsMaintenance -.->|get| p_dstu_backup
+  s_vfsPdfProcessing(["vfsPdfProcessing"]):::missing
+  s_vfsPdfProcessing -.->|get| p_dstu_browser
   s_vfsRefText(["vfsRefText"]):::service
   p_dstu_vfs_handlers -->|provides| s_vfsRefText
   s_vfsRefText -.->|get| p_dstu_qbank
@@ -900,7 +903,7 @@ graph LR
 | `dstu.agent-workspace` | L05-agent-workspace | 业务 | `agentApproval`<br>`agentWorkspace`<br>`agentWorkspaceTools`<br>`agentVfsResolver`<br>`agentCompletionOutbox`<br>`runtimeRoots`<br>`agentTransformSandbox`<br>`agentCardReadScope` | `settings`<br>`storage` | 12 | host/plugins/agent-workspace/index.ts |
 | `dstu.anki` | L16-anki | 业务 | `anki`<br>`pendingMemoryCandidates` | `paths`<br>`storage` | 61 | host/plugins/anki/index.ts |
 | `dstu.backup` | L21-backup-governance | 业务 | `backup`<br>`governance`<br>`cloudConfig` | `storage`<br>`settings`<br>`secrets` | 33 | host/plugins/backup/index.ts |
-| `dstu.browser` | L19-mcp-browser | 业务 | `webSearch`<br>`llmWebSearchFallback`<br>`browser`<br>`browserToolPolicy`<br>`webpageToolPolicy` | `settings`<br>`storage`<br>`log`<br>`featureFlags` | 39 | host/plugins/browser/index.ts |
+| `dstu.browser` | L19-mcp-browser | 业务 | `webSearch`<br>`llmWebSearchFallback`<br>`browser`<br>`browserToolPolicy`<br>`webpageToolPolicy` | `settings`<br>`storage`<br>`log`<br>`featureFlags` | 48 | host/plugins/browser/index.ts |
 | `dstu.chat` | L04-chat-session | 业务 | `chatState`<br>`chatSession`<br>`chatAttachmentErrors`<br>`chatRetrievalScope`<br>`chatWorkerRuntime` | `storage`<br>`vfs` | 107 | host/plugins/chat/index.ts |
 | `dstu.chat-pipeline` | L03-chat-pipeline | 业务 | `chatPipeline`<br>`chatPipelineHooks`<br>`chat.send@1` | `nativeTokenizer`<br>`chatSession`<br>`settings`<br>`storage`<br>`vfsRepo`<br>`agentVfsResolver` | 0 | host/plugins/chat-pipeline/index.ts |
 | `dstu.chatanki` | L24-chatanki | 业务 | `chatankiTools` | `settings`<br>`review`<br>`llm`<br>`anki` | 0 | host/plugins/chatanki/index.ts |
@@ -1265,7 +1268,7 @@ graph LR
 
 </details>
 
-<details><summary><code>dstu.browser</code>（39）</summary>
+<details><summary><code>dstu.browser</code>（48）</summary>
 
 - `get_cn_whitelist_config`
 - `get_provider_strategies_config`
@@ -1306,6 +1309,15 @@ graph LR
 - `browser_extract_content`
 - `browser_remote_input`
 - `browser_get_host_facts`
+- `browser_save_page_to_vfs`
+- `browser_import_download_to_vfs`
+- `browser_handle_dialog`
+- `browser_grant_local_access`
+- `browser_capture_region`
+- `browser_video_control`
+- `browser_capture_video_moment`
+- `browser_screencast_ack`
+- `browser_reconnect_remote`
 
 </details>
 
@@ -2325,9 +2337,11 @@ graph LR
 
 无。
 
-### 5.4 消费了但既未声明也未提供（0）
+### 5.4 消费了但既未声明也未提供（1）
 
-无。
+| 服务名 | 消费方 |
+| --- | --- |
+| `vfsPdfProcessing` | ctx.get：dstu.browser |
 
 ### 5.5 meta.provides 与运行时 provide 不一致（11）
 
@@ -2357,7 +2371,7 @@ graph LR
 | --- | --- |
 | `dstu.vfs` | `vfs_import_directory` |
 
-契约中已定义但桌面 profile 未注册（已注册 1086 / 总计 1089）：
+契约中已定义但桌面 profile 未注册（已注册 1095 / 总计 1098）：
 
 | 命令 | lane |
 | --- | --- |

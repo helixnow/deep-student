@@ -9,7 +9,7 @@
 ### Just focus on learning. Leave the rest to me.
 
 An open-source, local-first AI learning workbench.<br />
-Integrates 12 native study apps operated directly by an autonomous study agent.
+Integrates 13 native study apps operated directly by an autonomous study agent.
 
 [![Release](https://img.shields.io/github/v/release/helixnow/deep-student?color=blue&label=release)](https://github.com/helixnow/deep-student/releases/latest)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](./LICENSE)
@@ -50,7 +50,7 @@ Conventional AI study workflows split context across browser chat tabs, PDF read
 
 ### 1. Cross-App Execution & Task Orchestration
 
-- **Direct in-app actions**: Notes, Mind Map, Exam Set, Flashcards, Todo, Essay Review, and Translation expose native agent tools so outputs land directly in the target app. The agent also generates Word, PowerPoint, and Excel files, and renders interactive visual cards, live SVG diagrams, and HTML sandboxes inline in chat.
+- **Direct in-app actions**: Notes, Mind Map, Browser, Exam Set, Flashcards, Todo, Essay Review, and Translation expose native agent tools so outputs land directly in the target app. The agent also generates Word, PowerPoint, and Excel files, and renders interactive visual cards, live SVG diagrams, and HTML sandboxes inline in chat.
 - **Long-horizon & parallel runs**: Goal mode continues multi-step work across turns, sub-agents execute research in parallel, scheduled automations run on time, and the built-in WeChat channel enables remote task dispatch and updates.
 - **Risk-tiered approval & reversible edits**: Actions follow Ask / Plan / Craft permission modes. High-risk operations require explicit approval, and agent edits to notes and workspace state are highlighted with per-turn diff review and one-click undo.
 
@@ -61,7 +61,7 @@ Conventional AI study workflows split context across browser chat tabs, PDF read
 ### 2. Document Reading, Literature & Media Study
 
 - **Deep document reading**: Read PDF, Word, and EPUB files with AI Paper Guide, 5-color semantic highlights, region-selection Q&A, cross-page pinned figure references, and annotated PDF export (including rotated and encrypted PDFs).
-- **Academic search & translation**: Search arXiv and OpenAlex with batch ingestion and formatted citations; translate full documents paragraph by paragraph across 7 domain presets with version rollback.
+- **Academic search, study browser & translation**: Search arXiv and OpenAlex with batch ingestion, or browse papers and course sites in the built-in study browser with multi-tab context sharing, freeze-frame region Q&A, clean lecture video frame capture, webpage-to-note/flashcard excerpts, one-click PDF archiving, and login/CAPTCHA human handoff cards; translate full documents paragraph by paragraph across 7 domain presets with version rollback.
 - **Lecture & audio/video study**: Transcribe local recordings or import Bilibili course links (including multi-part collections) with synced timestamps, ask playback-anchored questions (`mm:ss`), run in-lecture checkpoints that jump back on missed answers, and generate illustrated chapter handouts.
 - **End-to-end source backlinks**: Chat answers, note excerpts, and flashcards retain clickable citations that jump straight back to the exact PDF page, mind map node, or media timestamp.
 
@@ -71,7 +71,7 @@ Conventional AI study workflows split context across browser chat tabs, PDF read
 
 ### 3. Notes, Question Sets, Flashcards & Grading
 
-- **Linked notes & mind maps**: Write Markdown notes with backlinks, tags, math formulas, and templates, or convert notes into mind maps in one step. Mind Map offers outline and canvas views plus a recall mode that masks key nodes and turns missed items into flashcards.
+- **Academic notes & 10k-node mind maps**: Write Markdown and two-column Cornell notes with `⌘/Ctrl+J` inline AI derivation assist, `⌘/Ctrl+Shift+M` active recall masking, Course Hub views (Table / Mastery Board / Review Schedule), a 5,000-node knowledge graph, `![[note#heading]]` block transclusion, lecture audio timeline sync, and three-way lossless conflict merge. Mind Map scales to 10,000 nodes across mind map, logic, org-chart, timeline, fishbone, and per-branch mixed layouts with `Shift+F` spotlight focus, mastery heatmaps, masked recall testing, and `.xmind` / FreeMind (`.mm`) / Mermaid / pure vector SVG import & export.
 - **Full-format practice & mock exams**: Import exam papers or photographed questions into structured sets across 13 question types and 9 practice modes, with handwritten image answers, multimodal AI grading, and a cross-set mistake book.
 - **Spaced repetition & exam sprints**: Built-in FSRS-6 scheduling and Exam Cram Sprint combine due flashcards, overdue mistakes, and weak mind map nodes into a daily queue based on your exam date, with bidirectional `.apkg` import/export (preserving review progress) and AnkiConnect sync — no external Anki installation required.
 - **Rubric-based grading & study tracking**: Essay Review scores against 10 built-in exam rubrics (such as IELTS and graduate entrance exams) or custom rubrics with inline annotations and sentence polishing; Todo, Pomodoro, study heatmaps, and weekly reports track progress alongside `⌘K` / `Ctrl+K` deep search across flashcards, notes, and chats.
@@ -108,10 +108,11 @@ All study apps reside in the Study Desktop Dock, supporting multi-window tiling,
 |---|---|
 | **Chat** | Document-first split-pane Q&A, interactive visual cards, multi-model comparison, memory attribution chips, and source jumps. |
 | **Files** | Unified library for textbooks, papers, notes, question sets, and media with automatic full-text and vector indexing. |
+| **Browser** | Isolated study browser (Desktop & remote-connected WebUI) with 460px split view, freeze-frame region Q&A, webpage-to-card excerpts, clean lecture frame capture, and login/CAPTCHA handoff. |
 | **Media** | Lecture transcription and Bilibili import with synced transcripts, `mm:ss`-anchored Q&A, checkpoints, and illustrated handouts. |
 | **Textbook** | PDF, Word, and EPUB reader with AI Paper Guide, 5-color highlights, region Q&A, pinned figures, and annotated PDF export. |
-| **Notes** | Markdown editor with backlinks, math, tags, source jump-back, and reversible highlighted AI edits. |
-| **Mind Map** | Outline and canvas concept mapping with masked recall testing and one-click flashcard generation for missed blanks. |
+| **Notes** | Academic Markdown & Cornell editor with `⌘/Ctrl+J` inline AI assist, `⌘/Ctrl+Shift+M` active recall mask, Course Hub views, 5,000-node graph, `![[note#heading]]` transclusion, lecture audio sync, and lossless conflict merge. |
+| **Mind Map** | 10,000-node canvas and virtualized outline with fishbone & mixed layouts, `Shift+F` spotlight focus, masked recall testing, and `.xmind` / FreeMind (`.mm`) / Mermaid / vector SVG I/O. |
 | **Exam Set** | Document and image question extraction across 13 question types, 9 practice modes, handwritten answer grading, and mistake book. |
 | **Flashcards** | Card creation, templates, and FSRS-6 scheduling with Exam Cram Sprint, `.apkg` import/export, and AnkiConnect sync. |
 | **Essay Review** | Rubric-based scoring across 10 built-in modes or custom rubrics, with inline marks, polishing, and weak-spot tracking. |
@@ -181,7 +182,7 @@ DeepStudent
 ├── Surfaces       Electron 45 (macOS · Windows · Linux) · WebUI & PWA (web/) · Capacitor 8.6 (Android · iOS)
 ├── Host Kernel    Cordis 4 plugin tree (host/kernel · host/platform · host/plugins · desktop.json 45 / mobile.json 37)
 ├── UI Kernel      20 official UI plugin directories (src/ui-plugins/official/) · slots & registries · UiErrorBudget
-├── IPC Contracts  contracts/ipc/ schema governance (1,089 commands · 128 events · 1,015 types)
+├── IPC Contracts  contracts/ipc/ schema governance (1,098 commands · 128 events · 1,024 types)
 ├── Data & Engines SQLite (better-sqlite3 / sqlite-wasm) · LanceDB · koffi FFI · f7-native-wasm (WASI-WASM)
 └── Ecosystem      59 built-in skills · MCP · local CLI mesh · 3-tier plugins (.dspack / .dstuplugin / Cordis) · 15 LLM vendors · 9 search · 6 OCR
 ```
@@ -283,7 +284,7 @@ DeepStudent
 │   ├── ui-sdk/                  #   defineUiPlugin & typed frontend services
 │   ├── features/                #   domain UI modules (chat, generative-ui, notes, mindmap, practice, flashcards, media, pdf, …)
 │   └── locales/                 #   i18n catalogs (zh-CN / en-US)
-├── contracts/ipc/               # 1,089 commands · 128 events · 1,015 types
+├── contracts/ipc/               # 1,098 commands · 128 events · 1,024 types
 ├── resources/                   # App config, SQL migrations, workshop templates & legal/ third-party notices
 └── .github/workflows/           # CI gates & multi-platform release pipelines
 ```
@@ -297,7 +298,7 @@ Starting in **v0.20.x**, DeepStudent retired the legacy Tauri 2 / Rust backend (
 
 | Dimension | `0.11.x` (Tauri 2 / Rust) | `0.20.x` (Node / Electron / Cordis) |
 |---|---|---|
-| **Runtime & Kernel** | Tauri 2 + 25-crate Rust Cargo workspace + system WebView; compile-time command wiring | Electron 45 + `UtilityProcess` Host (`MessagePortMain`) + Cordis 4 microkernel (`desktop.json`: 45 modules; `mobile.json`: 37 modules); `contracts/ipc/` governing 1,089 commands, 128 events, and 1,015 types; compatibility bridge preserving the `src/` React UI |
+| **Runtime & Kernel** | Tauri 2 + 25-crate Rust Cargo workspace + system WebView; compile-time command wiring | Electron 45 + `UtilityProcess` Host (`MessagePortMain`) + Cordis 4 microkernel (`desktop.json`: 45 modules; `mobile.json`: 37 modules); `contracts/ipc/` governing 1,098 commands, 128 events, and 1,024 types; compatibility bridge preserving the `src/` React UI |
 | **Plugin Ecosystem & Isolation** | Static built-in plugins only; no runtime package format or AI build loop | 3-tier extension model: zero-code `.dspack` Study Packs, AI Plugin Workshop (14 agent tools, `esbuild` compilation with up to 3 auto-repair passes, hot reload, and version rollback), and full Cordis plugins; Manifest v2 network permissions and Safe Mode recovery |
 | **Native + WASI-WASM Engines** | 30+ native Rust crates compiled into every binary; Rust toolchain required | Native bindings isolated to `host/platform/` and `electron/` (`better-sqlite3`, `@lancedb/lancedb`, `@embedpdf/pdfium`, `@napi-rs/keyring`, `@node-rs/argon2`, `koffi` FFI), paired with prebuilt `f7-native-wasm.wasm` (`wasm32-wasip1`) for document parsing, audio decoding, Starlark, and FSRS — zero Rust toolchain required |
 | **Multi-Surface Parity** | Tauri desktop + Tauri mobile | Shared `src/` UI and `host/` kernel across Desktop (Electron 45), WebUI & PWA (HTTP/WebSocket binary framing + HTTP 206 streaming), and Mobile (Capacitor 8.6 + Web Worker Host + SQLite WASM / OPFS with zero Node runtime dependencies) |
