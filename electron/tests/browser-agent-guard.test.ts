@@ -232,4 +232,66 @@ describe('Rust deviations of the agent private-network guard', () => {
     g.setPolicy({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: true });
     expect(await call(hooks.headersReceived, { url: 'http://public.test/', resourceType: 'mainFrame', ip: '127.0.0.1' })).toEqual({});
   });
+
+  it('P1-2: blocks opaque initiator="null" on granted localhost, enforces one-time host navigation token, and inherits popup committed origin', async () => {
+    const g = new AgentNavigationGuard({ lookup: publicLookup });
+    const { session, hooks, call } = fakeSession();
+    g.installSession(session);
+    g.setPolicy({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false });
+    g.grantLocalAccess('http://localhost:3000', 'loopback');
+
+    // 1. Opaque `'null'` initiator without committed origin is blocked on both mainFrame and subresource.
+    expect(await g.check('http://localhost:3000/secret', { initiator: 'null' })).toContain("opaque 'null' initiator");
+    expect(await g.checkSubresource('http://localhost:3000/api', { initiator: 'null' })).toContain('opaque');
+    expect(
+      await call(hooks.beforeRequest, {
+        url: 'http://localhost:3000/secret',
+        resourceType: 'mainFrame',
+        initiator: 'null',
+        webContentsId: 11,
+      }),
+    ).toEqual({ cancel: true });
+
+    // 2. Host-initiated top-level load (`startTabLoad` -> `allowHostInitiatedNavigation`) succeeds once even from a public page,
+    //    then consumes the token so subsequent page-initiated cross-space transitions are blocked.
+    g.inheritCommittedOrigin(21, null, 'https://public.test/page');
+    expect(
+      await call(hooks.beforeRequest, {
+        url: 'http://localhost:3000/app',
+        resourceType: 'mainFrame',
+        initiator: 'https://public.test',
+        webContentsId: 21,
+      }),
+    ).toEqual({ cancel: true });
+
+    g.allowHostInitiatedNavigation(21, 'http://localhost:3000/app');
+    expect(
+      await call(hooks.beforeRequest, {
+        url: 'http://localhost:3000/app',
+        resourceType: 'mainFrame',
+        initiator: 'https://public.test',
+        webContentsId: 21,
+      }),
+    ).toEqual({});
+    // Token is single-use: second request without a fresh host token is blocked.
+    expect(
+      await call(hooks.beforeRequest, {
+        url: 'http://localhost:3000/app',
+        resourceType: 'mainFrame',
+        initiator: 'https://public.test',
+        webContentsId: 21,
+      }),
+    ).toEqual({ cancel: true });
+
+    // 3. Popup inherits parent committed origin so `about:blank` popup with missing/`'null'` initiator cannot pivot to localhost.
+    g.inheritCommittedOrigin(22, 21);
+    expect(
+      await call(hooks.beforeRequest, {
+        url: 'http://localhost:3000/api',
+        resourceType: 'xhr',
+        initiator: 'null',
+        webContentsId: 22,
+      }),
+    ).toEqual({ cancel: true });
+  });
 });

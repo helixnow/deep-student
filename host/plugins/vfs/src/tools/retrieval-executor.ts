@@ -265,7 +265,8 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
       let result: { untrusted: boolean; sourceUrl: string | null } = { untrusted: false, sourceUrl: null };
       if (conn !== null && repos !== null) {
         try {
-          const row = repos.resources.getResource(conn, resourceId);
+          const row = repos.resources.getResource(conn, resourceId)
+            ?? repos.resources.getBySourceId(conn, resourceId);
           const rawMeta = row !== null
             ? ((row as unknown as { metadataJson?: unknown; metadata?: unknown }).metadataJson
               ?? (row as unknown as { metadata?: unknown }).metadata)
@@ -319,8 +320,15 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
       if (!fromMeta.untrusted && !fromFrontmatter) return source;
       const fmUrl = fmMatch ? fmUrlRe.exec(fmMatch[1]!)?.[1]?.trim() ?? null : null;
       const sourceAttr = fromMeta.sourceUrl ?? fmUrl ?? source.url ?? resId ?? 'saved_webpage';
-      const safeSnippet = source.snippet.replace(/<\/\s*untrusted_web_content\b/gi, '&lt;/untrusted_web_content');
-      const wrapped = `<untrusted_web_content nonce="${randomNonce()}" source="${escapeAttr(sourceAttr)}" kind="saved_webpage">\n${safeSnippet}\n</untrusted_web_content>`;
+      const nonce = randomNonce();
+      const safeSnippet = source.snippet
+        .replace(/<\s*untrusted_web_content\b/gi, '&lt;untrusted_web_content')
+        .replace(/<\/\s*untrusted_web_content\b/gi, '&lt;/untrusted_web_content');
+      const wrapped = `<untrusted_web_content nonce="${nonce}" source="${escapeAttr(sourceAttr)}" kind="saved_webpage">\n`
+        + `---UNTRUSTED_BOUNDARY_${nonce}---\n`
+        + `${safeSnippet}\n`
+        + `---/UNTRUSTED_BOUNDARY_${nonce}---\n`
+        + '</untrusted_web_content>';
       return {
         ...source,
         snippet: wrapped,

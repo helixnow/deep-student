@@ -26,11 +26,16 @@ export const LEARNING_DOCUMENT_EXTENSIONS = [
 export type LearningDocumentExtension = (typeof LEARNING_DOCUMENT_EXTENSIONS)[number];
 
 export const BLOCKED_EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
-  '.exe', '.dmg', '.pkg', '.msi', '.bat', '.cmd', '.ps1', '.sh', '.bash', '.zsh',
-  '.dll', '.so', '.dylib', '.app', '.com', '.scr', '.vbs', '.vbe', '.js', '.jse',
-  '.mjs', '.cjs', '.wsf', '.wsh', '.jar', '.crx', '.xpi', '.wasm', '.apk', '.deb',
-  '.rpm', '.appimage', '.run', '.command', '.html', '.htm', '.svg', '.hta', '.lnk',
-  '.reg', '.inf', '.pif',
+  '.exe', '.dmg', '.pkg', '.msi', '.msp', '.msix', '.appx',
+  '.bat', '.cmd', '.ps1', '.psm1', '.psd1', '.sh', '.bash', '.zsh', '.csh', '.ksh', '.fish',
+  '.dll', '.sys', '.drv', '.ocx', '.cpl', '.so', '.dylib', '.app', '.com', '.scr',
+  '.vbs', '.vbe', '.js', '.jse', '.mjs', '.cjs', '.wsf', '.wsh', '.jar', '.jnlp',
+  '.py', '.pyc', '.pyo', '.pyw', '.rb', '.pl', '.php',
+  '.crx', '.xpi', '.wasm', '.apk', '.ipa', '.deb', '.rpm', '.appimage', '.run',
+  '.command', '.workflow', '.action', '.applescript', '.scpt',
+  '.html', '.htm', '.xhtml', '.shtml', '.mhtml', '.svg', '.hta', '.chm', '.hlp',
+  '.lnk', '.url', '.desktop', '.webloc', '.reg', '.inf', '.pif', '.scf', '.gadget',
+  '.iso', '.img', '.vhd', '.vhdx',
 ]);
 
 const LEARNING_EXTENSION_META: Readonly<Record<LearningDocumentExtension, {

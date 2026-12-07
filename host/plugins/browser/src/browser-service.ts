@@ -153,6 +153,8 @@ export interface BrowserServiceOptions {
   resolver?: AgentHostResolver | null;
   /** Artifact root resolver (chat runtime). Downloads stay user-owned while null. */
   artifactRoot?: ((chatSessionId: string) => Promise<string>) | null;
+  /** Optional native download cancellation callback invoked when `onDownloadRequested` rejects a download. */
+  cancelDownload?: ((info: { url: string; filename: string; savePath: string | null }) => Promise<void> | void) | null;
   /** Optional W6 learning bridge delegate for `browser_save_page` / `browser_import_download`. */
   learningBridge?: BrowserLearningBridge | null;
   now?: () => Date;
@@ -312,10 +314,12 @@ export class BrowserRuntimeService {
   private readonly pendingOnceRevokeOrigins = new Set<string>();
   private readonly consumedHandoffIds = new Set<string>();
   private readonly sharedTabsBySession = new Map<string, Map<string, BrowserSharedTabState>>();
+  private lifecycleChain: Promise<void> = Promise.resolve();
   private resumeChain: Promise<void> = Promise.resolve();
   private takeoverGeneration = 0;
   private sessionMode: BrowserFactsMode = 'interactive';
   private unsubscribe: (() => void) | null = null;
+  private readonly cancelDownloadCallback: ((info: { url: string; filename: string; savePath: string | null }) => Promise<void> | void) | null;
 
   constructor(options: BrowserServiceOptions) {
     this.db = options.db;
@@ -327,6 +331,7 @@ export class BrowserRuntimeService {
     this.logLine = options.log ?? (() => undefined);
     this.now = options.now ?? (() => new Date());
     this.artifactRootResolver = options.artifactRoot ?? null;
+    this.cancelDownloadCallback = options.cancelDownload ?? null;
     this.learningBridge = options.learningBridge ?? null;
     this.factsTracker = new BrowserHostFactsTracker(this.now);
     this.downloads = new DownloadRuntime({
@@ -394,15 +399,25 @@ export class BrowserRuntimeService {
       contextMenuLearningAction: (payload: {
         action: string;
         selectionText: string;
+        selectionMarkdown?: string | null;
+        highlightUrl?: string | null;
+        pageUrl?: string | null;
+        pageTitle?: string | null;
         url?: string | null;
         title?: string | null;
       }) => {
+        const resolvedPageUrl = payload.pageUrl ?? payload.url ?? this.session?.url ?? null;
+        const resolvedPageTitle = payload.pageTitle ?? payload.title ?? this.session?.title ?? null;
         this.emitEvent('browser:context-menu-learning-action', {
-          sessionId: this.session?.id ?? null,
+          browserSessionId: this.session?.id ?? null,
           action: payload.action,
           selectionText: payload.selectionText,
-          url: payload.url ?? this.session?.url ?? null,
-          title: payload.title ?? this.session?.title ?? null,
+          ...(typeof payload.selectionMarkdown === 'string' ? { selectionMarkdown: payload.selectionMarkdown } : {}),
+          ...(typeof payload.highlightUrl === 'string' ? { highlightUrl: payload.highlightUrl } : {}),
+          pageUrl: resolvedPageUrl,
+          pageTitle: resolvedPageTitle,
+          url: resolvedPageUrl,
+          title: resolvedPageTitle,
           at: eventAt(this.now),
         });
       },
@@ -991,22 +1006,33 @@ export class BrowserRuntimeService {
     return surface.screencastAck(payload);
   }
 
+  private withLifecycleLock<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.lifecycleChain.then(operation, operation);
+    this.lifecycleChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   async reconnectRemote(sessionId?: string | null): Promise<BrowserSessionState> {
-    await this.assertGatesOpen();
-    await this.syncSurfaceHostMode();
-    const active = sessionId != null && sessionId !== ''
-      ? this.requireSession(sessionId)
-      : this.requireActiveSession();
-    const targetUrl = active.url || 'about:blank';
-    if (this.surface !== null && !this.surface.hasContentWindow()) {
-      return this.openSession({
-        url: targetUrl,
-        chatSessionId: active.chatSessionId,
-        reuseExisting: false,
-        fromAgent: active.controlMode === 'agent',
-      });
-    }
-    return this.snapshotOf(active);
+    return this.withLifecycleLock(async () => {
+      await this.assertGatesOpen();
+      await this.syncSurfaceHostMode();
+      const active = sessionId != null && sessionId !== ''
+        ? this.requireSession(sessionId)
+        : this.requireActiveSession();
+      const targetUrl = active.url || 'about:blank';
+      if (this.surface !== null && !this.surface.hasContentWindow()) {
+        return this.openSessionUnlocked({
+          url: targetUrl,
+          chatSessionId: active.chatSessionId,
+          reuseExisting: false,
+          fromAgent: active.controlMode === 'agent',
+        });
+      }
+      return this.snapshotOf(active);
+    });
   }
 
   async setModalPlaceholder(
@@ -1232,6 +1258,16 @@ export class BrowserRuntimeService {
     headless?: boolean | null;
     ephemeral?: boolean | null;
   }): Promise<BrowserSessionState> {
+    return this.withLifecycleLock(() => this.openSessionUnlocked(options));
+  }
+
+  private async openSessionUnlocked(options: {
+    url: string; displayName?: string | null; chatSessionId?: string | null;
+    width?: number | null; height?: number | null; focused?: boolean | null;
+    reuseExisting?: boolean | null; fromAgent?: boolean | null;
+    headless?: boolean | null;
+    ephemeral?: boolean | null;
+  }): Promise<BrowserSessionState> {
     await this.assertGatesOpen();
     await this.syncSurfaceHostMode();
     const allowHttp = this.allowInsecureHttp();
@@ -1255,7 +1291,7 @@ export class BrowserRuntimeService {
         throw validation('handoff_unauthorized: active browser tab is owned or shared with another chat session');
       }
       if (options.headless !== true && this.sessionMode === 'headless') {
-        await this.promoteToInteractive(id);
+        await this.promoteToInteractiveUnlocked(id);
       }
       const previousOwner = this.session.chatSessionId;
       updateReusedDownloadOwner(this.session, fromAgent, options.chatSessionId ?? null);
@@ -1392,7 +1428,7 @@ export class BrowserRuntimeService {
   }
 
   async closeSession(): Promise<void> {
-    await this.closeSessionInner('service');
+    return this.withLifecycleLock(() => this.closeSessionInner('service'));
   }
 
   private async closeSessionInner(reason: string): Promise<void> {
@@ -1908,6 +1944,7 @@ export class BrowserRuntimeService {
       const effectiveChatId = boundChatId ?? requestedChatId;
 
       if (options.cancel === true) {
+        this.takeoverGeneration += 1;
         this.settlePendingNavigation(session.id);
         const cancelled = session.cancelPendingHandoff(this.now());
         if (cancelled?.handoffId) {
@@ -2695,6 +2732,10 @@ export class BrowserRuntimeService {
   }
 
   async promoteToInteractive(sessionId: string): Promise<void> {
+    return this.withLifecycleLock(() => this.promoteToInteractiveUnlocked(sessionId));
+  }
+
+  private async promoteToInteractiveUnlocked(sessionId: string): Promise<void> {
     await this.assertGatesOpen();
     this.requireLiveSurfaceSession(sessionId);
     if (this.surface !== null && typeof this.surface.promoteToInteractive === 'function') {
@@ -2813,9 +2854,33 @@ export class BrowserRuntimeService {
   async onDownloadRequested(
     browserSessionId: string, url: string, originalName: string, savePath?: string | null,
   ): Promise<{ allow: boolean; path: string | null }> {
-    const result = await this.downloads.requested(this.session, browserSessionId, url, originalName, savePath);
+    const normalizedSavePath = savePath ?? null;
+    const result = await this.downloads.requested(this.session, browserSessionId, url, originalName, normalizedSavePath);
+    if (!result.allow) {
+      await this.cancelRejectedDownload(url, originalName, normalizedSavePath);
+    }
     this.recordChatSessionFacts();
     return result;
+  }
+
+  private async cancelRejectedDownload(url: string, filename: string, savePath: string | null): Promise<void> {
+    const surfaceWithCancel = this.surface as (BrowserSurfaceHost & {
+      cancelDownload?: (info: { url?: string; filename?: string; savePath?: string | null }) => Promise<unknown> | unknown;
+    }) | null;
+    if (surfaceWithCancel !== null && typeof surfaceWithCancel.cancelDownload === 'function') {
+      try {
+        await surfaceWithCancel.cancelDownload({ url, filename, savePath });
+      } catch (error) {
+        this.logWarn(`[browser] surface.cancelDownload failed for ${url}: ${String(error)}`);
+      }
+    }
+    if (this.cancelDownloadCallback !== null) {
+      try {
+        await this.cancelDownloadCallback({ url, filename, savePath });
+      } catch (error) {
+        this.logWarn(`[browser] cancelDownloadCallback failed for ${url}: ${String(error)}`);
+      }
+    }
   }
 
   onDownloadFinished(url: string, path: string | null, success: boolean): void {

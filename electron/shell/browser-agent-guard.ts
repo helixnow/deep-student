@@ -190,6 +190,8 @@ export class AgentNavigationGuard {
   private readonly localGrants = new Map<string, LocalAccessGrant>();
   /** 按 webContents.id 维护前一次已提交文档的权威 Origin，防 initiator 剥离/'null' 绕过跨地址空间校验（A2-C3）。 */
   private readonly committedOriginByContentsId = new Map<number, string>();
+  /** 宿主 `startTabLoad` 主动发起顶层 `loadURL` 的一次性白名单令牌（避免公网标签页切往合法授权 localhost 顶层导航被误拦）。 */
+  private readonly hostNavigationTokens = new Map<number, { targetKey: string; expiresAt: number }>();
   /** 按 hostname 隔离的超时未决计数，避免单慢域名 2s 超时阻塞全局解析（RT-B1）。 */
   private readonly stuckByHost = new Map<string, number>();
 
@@ -294,6 +296,74 @@ export class AgentNavigationGuard {
     this.policyExplicitlySet = true;
     this.dnsCache.clear();
     this.localGrants.clear();
+    this.hostNavigationTokens.clear();
+  }
+
+  private normalizeHostNavigationKey(rawUrl: string): string | null {
+    const trimmed = rawUrl.trim();
+    if (trimmed === '') return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin.toLowerCase();
+      }
+      return parsed.href;
+    } catch {
+      return trimmed;
+    }
+  }
+
+  /** 为宿主 `startTabLoad` 主动 `loadURL` 注册短有效期一次性白名单令牌。 */
+  allowHostInitiatedNavigation(contentsId: number, url: string, ttlMs = 15_000): void {
+    if (!Number.isInteger(contentsId)) return;
+    const targetKey = this.normalizeHostNavigationKey(url);
+    if (targetKey === null) return;
+    this.hostNavigationTokens.set(contentsId, {
+      targetKey,
+      expiresAt: this.now() + Math.max(500, ttlMs),
+    });
+  }
+
+  private consumeHostInitiatedNavigation(contentsId: number | undefined, url: string): boolean {
+    if (typeof contentsId !== 'number') return false;
+    const entry = this.hostNavigationTokens.get(contentsId);
+    if (entry === undefined) return false;
+    if (this.now() > entry.expiresAt) {
+      this.hostNavigationTokens.delete(contentsId);
+      return false;
+    }
+    const reqKey = this.normalizeHostNavigationKey(url);
+    if (reqKey !== null && reqKey === entry.targetKey) {
+      this.hostNavigationTokens.delete(contentsId);
+      return true;
+    }
+    return false;
+  }
+
+  /** 弹窗子窗口继承 opener 标签页当前已提交 Origin，防 `about:blank` 弹窗剥离来源跨站打 localhost。 */
+  inheritCommittedOrigin(
+    childContentsId: number,
+    openerContentsId?: number | null,
+    fallbackOpenerUrl?: string | null,
+  ): void {
+    if (!Number.isInteger(childContentsId)) return;
+    if (typeof openerContentsId === 'number') {
+      const inherited = this.committedOriginByContentsId.get(openerContentsId);
+      if (inherited !== undefined) {
+        this.committedOriginByContentsId.set(childContentsId, inherited);
+        return;
+      }
+    }
+    if (typeof fallbackOpenerUrl === 'string' && fallbackOpenerUrl.trim() !== '') {
+      try {
+        const parsed = new URL(fallbackOpenerUrl);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          this.committedOriginByContentsId.set(childContentsId, parsed.origin);
+        }
+      } catch (err) {
+        void err;
+      }
+    }
   }
 
   private getCachedAddresses(host: string): string[] | null {
@@ -381,6 +451,9 @@ export class AgentNavigationGuard {
   async check(url: string, options: AgentRequestCheckOptions = {}): Promise<string | null> {
     if (!this.state.agentPrivateNetworkGuard) return null;
     const matchedGrant = this.findGrant(url);
+    if (matchedGrant !== null && options.initiator === 'null') {
+      return `opaque 'null' initiator is not allowed to access granted ${matchedGrant.scope} origin '${matchedGrant.origin}'`;
+    }
     if ((options.isRedirect || matchedGrant !== null) && options.initiator) {
       const crossSpace = checkCrossAddressSpaceAccess({
         targetUrl: url,
@@ -503,16 +576,26 @@ export class AgentNavigationGuard {
         const bypassCache = !isDirect || isNonIdempotentMethod(details.method);
         const rawInitiator = (details as typeof details & { initiator?: string }).initiator ?? null;
         const contentsId = (details as typeof details & { webContentsId?: number }).webContentsId ?? details.webContents?.id;
-        const initiator = (rawInitiator === null || rawInitiator === '' || rawInitiator === 'null')
-          && typeof contentsId === 'number'
-          ? (this.committedOriginByContentsId.get(contentsId) ?? rawInitiator)
-          : rawInitiator;
+        const isMainFrame = details.resourceType === 'mainFrame';
+        const isHostInitiatedLoad = isMainFrame && this.consumeHostInitiatedNavigation(contentsId, details.url);
+        let initiator: string | null;
+        if (isHostInitiatedLoad) {
+          initiator = null;
+        } else if (rawInitiator === 'null') {
+          // Preserve explicit opaque `'null'` initiator when no committed origin exists so `matchedGrant !== null` blocks it,
+          // or attribute to the owning tab's committed origin when present.
+          initiator = (typeof contentsId === 'number' ? this.committedOriginByContentsId.get(contentsId) : undefined) ?? 'null';
+        } else if ((rawInitiator === null || rawInitiator === '') && typeof contentsId === 'number') {
+          initiator = this.committedOriginByContentsId.get(contentsId) ?? rawInitiator;
+        } else {
+          initiator = rawInitiator;
+        }
         const checkOptions: AgentRequestCheckOptions = {
           method: details.method,
           bypassCache,
           initiator,
         };
-        return details.resourceType === 'mainFrame'
+        return isMainFrame
           ? this.check(details.url, checkOptions)
           : this.checkSubresource(details.url, checkOptions);
       }).then((reason) => {

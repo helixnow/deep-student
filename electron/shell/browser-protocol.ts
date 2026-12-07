@@ -568,6 +568,7 @@ export interface BrowserSurfaceLike {
   promoteToInteractive?(): Promise<{ promoted: boolean; headless: boolean }>;
   remoteInput?(options: BrowserRemoteInputOptions): Promise<unknown>;
   setDownloadPolicy?(policy: BrowserDownloadPolicy): void;
+  cancelDownload?(options: { url?: string | null; filename?: string | null; savePath?: string | null }): boolean;
   /** Windows 模态弹窗专用静帧占位钩子（仅限 `modalOnly: true`，不用于轻量菜单）。 */
   setModalPlaceholder?(options: BrowserModalPlaceholderOptions): Promise<BrowserModalPlaceholderResult>;
   /** W2 CDP 能力转发：JS 对话框处置、Overlay 目标高亮、语义校验、模态框检测、区域截图与坐标反查。 */
@@ -615,18 +616,32 @@ const WINDOWS_RESERVED_FILENAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)
 
 export const BLOCKED_EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
   '.exe',
+  '.dmg',
+  '.pkg',
+  '.msi',
+  '.msp',
+  '.msix',
+  '.appx',
   '.bat',
   '.cmd',
+  '.ps1',
+  '.psm1',
+  '.psd1',
   '.sh',
   '.bash',
   '.zsh',
   '.csh',
-  '.command',
-  '.msi',
-  '.msp',
-  '.dmg',
-  '.pkg',
+  '.ksh',
+  '.fish',
+  '.dll',
+  '.sys',
+  '.drv',
+  '.ocx',
+  '.cpl',
+  '.so',
+  '.dylib',
   '.app',
+  '.com',
   '.scr',
   '.vbs',
   '.vbe',
@@ -634,21 +649,53 @@ export const BLOCKED_EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
   '.jse',
   '.mjs',
   '.cjs',
-  '.ps1',
-  '.psm1',
-  '.com',
-  '.pif',
-  '.lnk',
-  '.jar',
-  '.hta',
   '.wsf',
   '.wsh',
-  '.reg',
-  '.dll',
-  '.sys',
+  '.jar',
+  '.jnlp',
+  '.py',
+  '.pyc',
+  '.pyo',
+  '.pyw',
+  '.rb',
+  '.pl',
+  '.php',
+  '.crx',
+  '.xpi',
+  '.wasm',
   '.apk',
+  '.ipa',
   '.deb',
   '.rpm',
+  '.appimage',
+  '.run',
+  '.command',
+  '.workflow',
+  '.action',
+  '.applescript',
+  '.scpt',
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.shtml',
+  '.mhtml',
+  '.svg',
+  '.hta',
+  '.chm',
+  '.hlp',
+  '.lnk',
+  '.url',
+  '.desktop',
+  '.webloc',
+  '.reg',
+  '.inf',
+  '.pif',
+  '.scf',
+  '.gadget',
+  '.iso',
+  '.img',
+  '.vhd',
+  '.vhdx',
 ]);
 
 /** 判断下载文件名是否为高危可执行/脚本扩展名（用于 will-download 落盘前硬拦截）。 */
@@ -1292,6 +1339,13 @@ export async function handleBrowserShellRequest(
       }
       surface.setDownloadPolicy?.({ agentOwned: args.agentOwned, artifactDir });
       return null;
+    }
+    case 'browser.cancelDownload': {
+      const url = typeof args.url === 'string' && args.url.trim() !== '' ? args.url.trim() : null;
+      const filename = typeof args.filename === 'string' && args.filename.trim() !== '' ? args.filename.trim() : null;
+      const savePath = typeof args.savePath === 'string' && args.savePath.trim() !== '' ? args.savePath.trim() : null;
+      const cancelled = surface.cancelDownload?.({ url, filename, savePath }) ?? false;
+      return { cancelled };
     }
     case 'browser.setModalPlaceholder': {
       const setModalPlaceholder = requireCapability(surface.setModalPlaceholder, op).bind(surface);

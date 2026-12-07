@@ -20,4 +20,4 @@ export {
   isUnspecifiedIp,
   parseIp,
 } from './ip.ts';
-export type { CachedBinary } from './node.ts';
+export type { CachedBinary, SafeRemoteUrlOptions } from './node.ts';
