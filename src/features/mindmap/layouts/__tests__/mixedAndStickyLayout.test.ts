@@ -18,7 +18,6 @@ import { LayoutRegistry, PresetRegistry } from '../../registry';
 import {
   balancedLayout,
   buildFishboneEdgePath,
-  FishboneEdge,
   FishboneLayoutEngine,
   fishboneLayout,
   logicBalancedLayout,
@@ -27,6 +26,7 @@ import {
   treeLayout,
   type FishboneEdgeData,
 } from '../index';
+import { FishboneEdge } from '../../components/mindmap/edges/FishboneEdge';
 import {
   allPresets,
   builtinPresets,
@@ -92,7 +92,7 @@ function findNode(nodes: readonly Node[], id: string): Node {
   return found!;
 }
 
-describe('Wave 2 SOTA Layout Convergence Suite', () => {
+describe('Mixed Subtree & Sticky Side Layout Convergence Suite', () => {
   beforeEach(() => {
     LayoutRegistry.clear();
     PresetRegistry.clear();
@@ -100,18 +100,17 @@ describe('Wave 2 SOTA Layout Convergence Suite', () => {
     registerBuiltinPresets();
   });
 
-  it('registers FishboneLayoutEngine as the 8th builtin engine and wires fishbonePresets into builtinPresets', () => {
+  it('registers FishboneLayoutEngine as the 8th builtin engine cleanly decoupled from React UI components', () => {
     expect(LayoutRegistry.size).toBe(8);
     const engine = LayoutRegistry.get('fishbone');
     expect(engine).toBe(fishboneLayout);
     expect(engine).toBeInstanceOf(FishboneLayoutEngine);
-    expect(engine?.customEdgeTypes?.fishbone).toBe(FishboneEdge);
-
-    // 宿主引擎同样暴露 FishboneEdge，支持同画布异构混排直接渲染鱼骨斜肋连线
-    expect(treeLayout.customEdgeTypes?.fishbone).toBe(FishboneEdge);
-    expect(balancedLayout.customEdgeTypes?.fishbone).toBe(FishboneEdge);
-    expect(logicTreeLayout.customEdgeTypes?.fishbone).toBe(FishboneEdge);
-    expect(logicBalancedLayout.customEdgeTypes?.fishbone).toBe(FishboneEdge);
+    expect(engine?.customEdgeTypes).toBeUndefined();
+    expect(treeLayout.customEdgeTypes).toBeUndefined();
+    expect(balancedLayout.customEdgeTypes).toBeUndefined();
+    expect(logicTreeLayout.customEdgeTypes).toBeUndefined();
+    expect(logicBalancedLayout.customEdgeTypes).toBeUndefined();
+    expect(FishboneEdge).toBeDefined();
 
     expect(builtinPresets).toBe(allPresets);
     expect(fishbonePresets.length).toBeGreaterThanOrEqual(2);

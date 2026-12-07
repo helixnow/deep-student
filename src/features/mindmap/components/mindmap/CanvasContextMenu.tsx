@@ -347,7 +347,6 @@ const MenuItem: React.FC<MenuItemProps> = ({ icon, label, shortcut, destructive,
     {...{ [MENU_ITEM_ATTR]: '' }}
     className={cn(
       'flex items-center gap-2 w-full px-2.5 py-1.5 rounded-[var(--menu-shell-row-radius)] text-[13px] text-left transition-colors',
-      '[@media(pointer:coarse)]:!min-h-[44px]',
       'focus-visible:outline-none focus-visible:bg-[var(--menu-shell-row-hover)]',
       destructive
         ? 'text-destructive hover:bg-destructive/10 focus-visible:bg-destructive/10'
@@ -401,8 +400,8 @@ export const ColorPalette: React.FC<{
             variant="ghost" size="icon" iconOnly
             {...{ [MENU_ITEM_ATTR]: '' }}
             className={cn(
-              '!w-[18px] !h-[18px] !min-w-0 !p-0 !rounded-full border-2 transition-colors motion-reduce:transition-none flex-shrink-0',
-              '[@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11',
+              '!w-[18px] !min-w-0 !p-0 aspect-square !rounded-full border-2 transition-colors motion-reduce:transition-none flex-shrink-0',
+              '[@media(pointer:coarse)]:!w-11',
               selected
                 ? 'border-primary ring-2 ring-primary/60 ring-offset-1 ring-offset-[var(--menu-shell-surface)]'
                 : 'border-transparent hover:border-[var(--mm-text-secondary)] hover:ring-2 hover:ring-[var(--mm-border-strong)]',
@@ -415,7 +414,7 @@ export const ColorPalette: React.FC<{
           />
         );
       })}
-      <DsButton variant="ghost" size="icon" iconOnly {...{ [MENU_ITEM_ATTR]: '' }} className="!w-[18px] !h-[18px] !min-w-0 !p-0 !rounded-full [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11 border border-[var(--menu-shell-border)] text-muted-foreground hover:bg-[var(--menu-shell-row-hover)] flex-shrink-0" onClick={(e) => { e.stopPropagation(); onSelect(undefined); }} aria-label={t('contextMenu.clearColor', { defaultValue: '清除颜色' })}>
+      <DsButton variant="ghost" size="icon" iconOnly {...{ [MENU_ITEM_ATTR]: '' }} className="!w-[18px] !min-w-0 !p-0 aspect-square !rounded-full [@media(pointer:coarse)]:!w-11 border border-[var(--menu-shell-border)] text-muted-foreground hover:bg-[var(--menu-shell-row-hover)] flex-shrink-0" onClick={(e) => { e.stopPropagation(); onSelect(undefined); }} aria-label={t('contextMenu.clearColor', { defaultValue: '清除颜色' })}>
         <X className="w-2.5 h-2.5" />
       </DsButton>
     </div>
@@ -478,6 +477,7 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
   /** 「添加/编辑超链接」内联输入框 */
   const [showHrefPanel, setShowHrefPanel] = useState(false);
   const [hrefDraft, setHrefDraft] = useState('');
+  const exportingHandoutRef = useRef(false);
   const [exportingHandout, setExportingHandout] = useState(false);
   /** 删除带子树节点或批量删除的内联二次确认（危险项不弹 Dialog，原位展开确认条） */
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -622,7 +622,8 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
   }, [mindmapId, nodeId, targetNodes, document.root.text]);
 
   const handleExportHandout = useCallback(() => {
-    if (!mindmapId || targetNodes.length === 0 || exportingHandout) return;
+    if (!mindmapId || targetNodes.length === 0 || exportingHandoutRef.current || exportingHandout) return;
+    exportingHandoutRef.current = true;
     setExportingHandout(true);
     void exportMindMapSelectionToHandoutNote({
       nodes: targetNodes,
@@ -649,6 +650,7 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
         );
       })
       .finally(() => {
+        exportingHandoutRef.current = false;
         setExportingHandout(false);
       });
   }, [mindmapId, targetNodes, exportingHandout, document.root.text, t]);
@@ -943,7 +945,7 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
 
   /** 格式类快捷按钮（加粗/标题等）：保持菜单打开，可连续操作 */
   const formatBtnClass = (activeState: boolean) => cn(
-    'w-7 h-7 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11 flex items-center justify-center rounded-[var(--menu-shell-row-radius)]',
+    'w-7 aspect-square [@media(pointer:coarse)]:!w-11 flex items-center justify-center rounded-[var(--menu-shell-row-radius)]',
     'hover:bg-[var(--menu-shell-row-hover)] focus-visible:outline-none focus-visible:bg-[var(--menu-shell-row-hover)]',
     activeState && 'bg-[var(--menu-shell-row-active)] text-primary',
   );
@@ -1059,7 +1061,7 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
                   size="sm"
                   {...{ [MENU_ITEM_ATTR]: '' }}
                   className={cn(
-                    '!h-6 !px-1.5 text-2xs rounded-[var(--menu-shell-row-radius)]',
+                    '!px-1.5 py-0.5 text-2xs rounded-[var(--menu-shell-row-radius)]',
                     active
                       ? 'bg-[var(--menu-shell-row-active)] text-primary font-medium'
                       : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
@@ -1101,7 +1103,7 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
                       size="sm"
                       {...{ [MENU_ITEM_ATTR]: '' }}
                       className={cn(
-                        '!h-6 !px-1.5 text-2xs rounded-[var(--menu-shell-row-radius)]',
+                        '!px-1.5 py-0.5 text-2xs rounded-[var(--menu-shell-row-radius)]',
                         active
                           ? 'bg-[var(--menu-shell-row-active)] text-primary font-medium'
                           : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
@@ -1237,7 +1239,7 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
               <DsButton
                 variant="ghost"
                 size="sm"
-                className="h-6 px-2 text-xs [@media(pointer:coarse)]:!min-h-[44px]"
+                className="px-2 py-0.5 text-xs"
                 onClick={() => exec(() => {
                   applyBatchUpdate(() => ({ href: undefined }));
                   setHrefDraft('');
@@ -1250,7 +1252,7 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
             <DsButton
               variant="primary"
               size="sm"
-              className="h-6 px-2.5 text-xs [@media(pointer:coarse)]:!min-h-[44px]"
+              className="px-2.5 py-0.5 text-xs"
               onClick={handleSaveHref}
             >
               {t('common.save', { defaultValue: '保存' })}
@@ -1278,8 +1280,8 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
               size="sm"
               {...{ [MENU_ITEM_ATTR]: '' }}
               className={cn(
-                '!h-6 !min-w-[26px] !px-1 text-[11px] font-semibold rounded-[var(--menu-shell-row-radius)]',
-                '[@media(pointer:coarse)]:!min-w-11 [@media(pointer:coarse)]:!min-h-11',
+                '!min-w-[26px] !px-1 py-0.5 text-[11px] font-semibold rounded-[var(--menu-shell-row-radius)]',
+                '[@media(pointer:coarse)]:!min-w-11',
                 active
                   ? 'bg-[var(--menu-shell-row-active)] text-primary'
                   : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
@@ -1300,7 +1302,7 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
           size="icon"
           iconOnly
           {...{ [MENU_ITEM_ATTR]: '' }}
-          className="!w-6 !h-6 !min-w-0 !p-0 rounded-[var(--menu-shell-row-radius)] [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11 border border-[var(--menu-shell-border)] text-muted-foreground hover:bg-[var(--menu-shell-row-hover)]"
+          className="!w-6 !min-w-0 !p-0 aspect-square rounded-[var(--menu-shell-row-radius)] [@media(pointer:coarse)]:!w-11 border border-[var(--menu-shell-border)] text-muted-foreground hover:bg-[var(--menu-shell-row-hover)]"
           aria-label={t('contextMenu.clearPriority', { defaultValue: '清除优先级' })}
           onClick={() => exec(() => applyBatchUpdate(() => ({ priority: undefined })), { keepOpen: true })}
         >
@@ -1327,8 +1329,8 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
               size="sm"
               {...{ [MENU_ITEM_ATTR]: '' }}
               className={cn(
-                '!h-6 !min-w-[32px] !px-1 text-[11px] tabular-nums rounded-[var(--menu-shell-row-radius)]',
-                '[@media(pointer:coarse)]:!min-w-11 [@media(pointer:coarse)]:!min-h-11',
+                '!min-w-[32px] !px-1 py-0.5 text-[11px] tabular-nums rounded-[var(--menu-shell-row-radius)]',
+                '[@media(pointer:coarse)]:!min-w-11',
                 active
                   ? 'bg-[var(--menu-shell-row-active)] text-primary font-medium'
                   : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
@@ -1349,7 +1351,7 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
           size="icon"
           iconOnly
           {...{ [MENU_ITEM_ATTR]: '' }}
-          className="!w-6 !h-6 !min-w-0 !p-0 rounded-[var(--menu-shell-row-radius)] [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11 border border-[var(--menu-shell-border)] text-muted-foreground hover:bg-[var(--menu-shell-row-hover)]"
+          className="!w-6 !min-w-0 !p-0 aspect-square rounded-[var(--menu-shell-row-radius)] [@media(pointer:coarse)]:!w-11 border border-[var(--menu-shell-border)] text-muted-foreground hover:bg-[var(--menu-shell-row-hover)]"
           aria-label={t('contextMenu.clearProgress', { defaultValue: '清除进度' })}
           onClick={() => exec(() => applyBatchUpdate(() => ({ progress: undefined })), { keepOpen: true })}
         >
@@ -1567,7 +1569,6 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
                 <DsButton
                   variant="danger"
                   size="sm"
-                  className="[@media(pointer:coarse)]:!min-h-11"
                   {...{ [MENU_ITEM_ATTR]: '' }}
                   onClick={() => exec(() => {
                     if (deletableIds.length > 1) {
@@ -1582,7 +1583,6 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
                 <DsButton
                   variant="utility"
                   size="sm"
-                  className="[@media(pointer:coarse)]:!min-h-11"
                   autoFocus
                   {...{ [MENU_ITEM_ATTR]: '' }}
                   onClick={() => setConfirmingDelete(false)}

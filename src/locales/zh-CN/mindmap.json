@@ -148,7 +148,8 @@
     "saveAndImport": "保存并导入",
     "reportTitle": "导入完成（含兼容提示）",
     "filterMermaid": "Mermaid 导图文件",
-    "filterFreemind": "FreeMind 导图文件"
+    "filterFreemind": "FreeMind 导图文件",
+    "unsupportedFileType": "不支持将 {{ext}} 文件导入为思维导图（仅支持 .xmind、.mmap、.opml、.md、.mmd、.json、.mm、.txt；PDF/Office/EPUB 请在资源库导入）"
   },
   "presentation": {
     "enter": "演示模式",
@@ -647,6 +648,15 @@
       "latestBadge": "最新"
     },
     "conflict": {
+      "keepBoth": "另存为冲突副本",
+      "savingCopy": "正在另存副本…",
+      "savedCopySuccess": "已另存冲突副本「{{title}}」",
+      "saveCopyFailed": "另存冲突副本失败：{{error}}",
+      "diffCounts": "本地较当前：新增 {{added}}、修改 {{modified}}、删除 {{removed}} 个节点",
+      "diffNoStructuralChanges": "本地与当前版本节点标题一致（仅包含样式或视图变更）",
+      "diffAddedSample": "新增：{{samples}}",
+      "diffModifiedSample": "变更：{{samples}}",
+      "diffRemovedSample": "删除：{{samples}}",
       "keepServer": "保留服务器版"
     },
     "import": {
@@ -738,7 +748,8 @@
       "moved": "移 {{count}}",
       "accepted": "已应用 {{count}} 项修改",
       "accept_partial": "已应用 {{applied}} 项，{{failed}} 项失败",
-      "save_failed": "内容已应用但保存失败，请手动保存"
+      "save_failed": "内容已应用但保存失败，请手动保存",
+      "branch_rejected": "已放弃该分支建议"
     }
   },
   "latex": {

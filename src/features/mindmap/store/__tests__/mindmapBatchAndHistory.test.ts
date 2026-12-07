@@ -125,7 +125,7 @@ function getNestedValue(obj: Record<string, unknown>, dottedKey: string): unknow
   }, obj);
 }
 
-describe('MindMap SOTA Wave 1 Contracts & Store Base', () => {
+describe('MindMap Batch Updates, History & Contracts Suite', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
@@ -449,7 +449,7 @@ describe('MindMap SOTA Wave 1 Contracts & Store Base', () => {
     expect(restoredIds).toEqual(['n_0_0', 'n_0_1', 'n_0_2', 'n_0_3', 'n_0_4']);
   });
 
-  it('defines all 45 SOTA Wave 1 i18n keys symmetrically in zh-CN and en-US with zero emojis', () => {
+  it('defines all 45 mindmap layout & style i18n keys symmetrically in zh-CN and en-US with zero emojis', () => {
     const requiredKeys = [
       'layouts.fishbone',
       'layouts.fishboneDesc',

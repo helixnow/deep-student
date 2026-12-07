@@ -1,12 +1,11 @@
 /**
- * FSRS 记忆参数面板（只读，Wave2-E R5-07）
+ * FSRS 记忆参数面板（只读）
  *
  * 展示到期队列的 Stability / Difficulty 聚合：
  * - 数据源：`fsrs_get_due`（已返回 flatten 的 FsrsCardState，含 stability/difficulty），
  *   不新增后端命令、不写任何数据、不上传（纯本地 invoke 读取）。
  * - 未复习过的新卡两参数为 null：按「暂无参数」诚实计数，不编造默认值。
  * - 后端 fsrs_get_due 上限 500：打满时明确标注「仅统计前 500 张」。
- * - 文案全部走 defaultValue，不改 flashcards.json（本轮 locale 文件非独占）。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';

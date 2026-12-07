@@ -796,7 +796,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     event: React.KeyboardEvent<HTMLLIElement>,
     cardId: string,
   ) => {
-    if (event.target !== event.currentTarget) return;
+    if (event.target !== event.currentTarget || isComposingKeyEvent(event)) return;
     const order = visibleItemsRef.current.map((card) => card.id);
     const index = order.indexOf(cardId);
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -971,7 +971,12 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         setDraftMode('basic');
         setComposerSessionKey((seq) => seq + 1);
         setComposerOpen(false);
-        showGlobalNotification('success', translate('library.create.success'));
+        const partialError = useFlashcardsLibraryStore.getState().actionError;
+        if (partialError) {
+          showGlobalNotification('warning', partialError);
+        } else {
+          showGlobalNotification('success', translate('library.create.success'));
+        }
       })
       .finally(() => {
         submittingDraftRef.current = false;

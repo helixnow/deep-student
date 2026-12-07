@@ -1,6 +1,7 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { addTypedEventListener } from '@/events/registry';
 import type { AnkiLibraryCard } from '@/types';
 import type { MediaPlayerHandle, MediaPlayerStatus } from '@/features/learning-hub/apps/views/media/mediaPlayerHandle';
 import type { TranscriptSegment } from '@/features/learning-hub/apps/views/media/mediaTranscriptApi';
@@ -274,7 +275,6 @@ describe('G27 cardSource & openReviewCardSource mm:ss preservation', () => {
     });
 
     await openCardSourceTarget(target!, 'flashcards-review');
-    expect(rememberPendingMock).toHaveBeenCalledWith('file_lec_1', 13);
     expect(revealMock).toHaveBeenCalledWith(
       'ds-anchor://v1/media/file_lec_1?t=13000&end=24000',
       { splitIfClosed: true, pulse: true },
@@ -293,15 +293,24 @@ describe('G27 cardSource & openReviewCardSource mm:ss preservation', () => {
       ],
     });
 
-    const opened = await openReviewCardSource({
-      id: 'state_m1',
-      ankiCardId: 'anki_m1',
-      front: '核心定理是什么？',
-      back: '证明要点\n[媒体@file_lec_1:00:13]',
-    });
+    const onMediaOpen = vi.fn();
+    const offMedia = addTypedEventListener('media-ref:open', (detail) => onMediaOpen(detail), undefined, 'document');
+    try {
+      const opened = await openReviewCardSource({
+        id: 'state_m1',
+        ankiCardId: 'anki_m1',
+        front: '核心定理是什么？',
+        back: '证明要点\n[媒体@file_lec_1:00:13]',
+      });
 
-    expect(opened).toBe(true);
-    expect(openMediaMock).toHaveBeenCalledWith('file_lec_1', 13);
+      expect(opened).toBe(true);
+      expect(onMediaOpen).toHaveBeenCalledWith({
+        resourceId: 'file_lec_1',
+        seconds: 13,
+      });
+    } finally {
+      offMedia();
+    }
   });
 
   it('also preserves bracketed [00:13] on media sourceRef when LLM dropped the 媒体@id prefix', () => {
@@ -381,22 +390,30 @@ describe('G27 LibraryCardRow ▶ mm:ss badge & timestamp-preserving 查看出处
       },
     } as unknown as AnkiLibraryCard;
 
-    renderExpandedRow(card);
+    const onMediaOpen = vi.fn();
+    const offMedia = addTypedEventListener('media-ref:open', (detail) => onMediaOpen(detail), undefined, 'document');
+    try {
+      renderExpandedRow(card);
 
-    const playBadge = screen.getByRole('button', { name: '跳转到 00:13' });
-    expect(playBadge).toHaveTextContent('00:13');
-    fireEvent.click(playBadge);
-    expect(openMediaMock).toHaveBeenCalledWith('file_lec_1', 13);
+      const playBadge = screen.getByRole('button', { name: '跳转到 00:13' });
+      expect(playBadge).toHaveTextContent('00:13');
+      fireEvent.click(playBadge);
+      expect(onMediaOpen).toHaveBeenCalledWith({
+        resourceId: 'file_lec_1',
+        seconds: 13,
+      });
 
-    fireEvent.click(screen.getByRole('button', { name: '查看出处' }));
-    expect(rememberPendingMock).toHaveBeenCalledWith('file_lec_1', 13);
-    expect(revealMock).toHaveBeenCalledWith(
-      'ds-anchor://v1/media/file_lec_1?t=13000',
-      { splitIfClosed: true, pulse: true },
-    );
+      fireEvent.click(screen.getByRole('button', { name: '查看出处' }));
+      expect(revealMock).toHaveBeenCalledWith(
+        'ds-anchor://v1/media/file_lec_1?t=13000',
+        { splitIfClosed: true, pulse: true },
+      );
+    } finally {
+      offMedia();
+    }
   });
 
-  it('routes 查看出处 through dispatchOpenMediaRef(id, 13) when bare resource sourceRef + [媒体@id:00:13] coexist', () => {
+  it('routes 查看出处 through media-ref:open(id, 13) when bare resource sourceRef + [媒体@id:00:13] coexist', () => {
     const card = {
       id: 'card_media_inline',
       task_id: 'task_1',
@@ -419,11 +436,20 @@ describe('G27 LibraryCardRow ▶ mm:ss badge & timestamp-preserving 查看出处
       },
     } as unknown as AnkiLibraryCard;
 
-    renderExpandedRow(card);
+    const onMediaOpen = vi.fn();
+    const offMedia = addTypedEventListener('media-ref:open', (detail) => onMediaOpen(detail), undefined, 'document');
+    try {
+      renderExpandedRow(card);
 
-    expect(screen.getByRole('button', { name: '跳转到 00:13' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '查看出处' }));
-    expect(openMediaMock).toHaveBeenCalledWith('file_lec_1', 13);
+      expect(screen.getByRole('button', { name: '跳转到 00:13' })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '查看出处' }));
+      expect(onMediaOpen).toHaveBeenCalledWith({
+        resourceId: 'file_lec_1',
+        seconds: 13,
+      });
+    } finally {
+      offMedia();
+    }
   });
 });
 

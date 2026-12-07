@@ -9,18 +9,12 @@
  * - 复用 WeakMap 节点尺寸与子树高度缓存，单趟 O(N) 解算精确包围盒，天然保证任意深度与长文本零重叠。
  */
 
-import React from 'react';
-import { BaseEdge, type Edge, type EdgeProps, type Node } from '@xyflow/react';
+import type { Edge, Node } from '@xyflow/react';
 import type { LayoutConfig, LayoutResult, MindMapNode, NodeStyle } from '../../types';
 import type { LayoutBoundsWithMeta, LayoutCategory, LayoutDirection } from '../../registry/types';
 import { BaseLayoutEngine, MAX_TREE_DEPTH } from '../base/LayoutEngine';
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
 import { depthGapScale, getLevelGap, getSiblingGap } from '../../constants/layout';
-import {
-  emphasizedEdgeStyle,
-  getEdgeEmphasis,
-  withEmphasisClass,
-} from '../../components/mindmap/edges/edgeEmphasis';
 import {
   calculateNodeHeight,
   calculateNodeWidth,
@@ -137,52 +131,8 @@ export function buildFishboneEdgePath(
   return `M ${sourceX} ${sourceY} L ${midX} ${sourceY} L ${midX} ${targetY + dy} Q ${midX} ${targetY} ${midX + dx} ${targetY} L ${targetX} ${targetY}`;
 }
 
-const FishboneEdgeComponent: React.FC<EdgeProps> = ({
-  id,
-  sourceX,
-  sourceY,
-  targetX,
-  targetY,
-  data,
-  markerStart,
-  markerEnd,
-  style,
-}) => {
-  const edgeData = data as FishboneEdgeData | undefined;
-  const emphasized = getEdgeEmphasis(data);
-  const isMainRib = edgeData?.boneRole === 'main-rib';
-  const path = buildFishboneEdgePath(
-    sourceX,
-    sourceY,
-    targetX,
-    targetY,
-    edgeData ? { ...edgeData, emphasized } : undefined,
-  );
-
-  return React.createElement(BaseEdge, {
-    id,
-    path,
-    markerStart,
-    markerEnd,
-    interactionWidth: 0,
-    className: withEmphasisClass('fishbone-edge mm-tree-edge', emphasized),
-    style: {
-      strokeWidth: isMainRib ? 2 : 1.5,
-      stroke: 'var(--mm-edge)',
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      fill: 'none',
-      ...style,
-      ...emphasizedEdgeStyle(emphasized),
-    },
-  });
-};
-
-export const FishboneEdge = React.memo(FishboneEdgeComponent);
-FishboneEdge.displayName = 'FishboneEdge';
-
 /**
- * 因果鱼骨图布局引擎
+ * 因果鱼骨图布局引擎（纯几何解算，零 React UI 组件依赖，支持 Web Worker 与无头矢量导出 Tree-Shaking）
  */
 export class FishboneLayoutEngine extends BaseLayoutEngine {
   readonly id = 'fishbone';
@@ -192,10 +142,6 @@ export class FishboneLayoutEngine extends BaseLayoutEngine {
   readonly category: LayoutCategory = 'logic';
   readonly directions: LayoutDirection[] = ['right', 'left'];
   readonly defaultDirection: LayoutDirection = 'right';
-
-  readonly customEdgeTypes: Record<string, React.ComponentType<any>> = {
-    fishbone: FishboneEdge,
-  };
 
   calculate(
     root: MindMapNode,

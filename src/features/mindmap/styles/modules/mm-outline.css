@@ -555,7 +555,7 @@
   border-radius: var(--mm-radius-control, 5px);
   background: var(--mm-bg-hover);
   color: var(--mm-text-muted);
-  font-size: 10px;
+  font-size: var(--font-size-2xs);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;

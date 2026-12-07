@@ -1,22 +1,25 @@
 /**
- * 卡片列表（卡片库行、今日「接下来」）的公式预览。
+ * 卡片列表（卡片库行、今日「接下来」）的公式与语义反链预览。
  *
  * 列表摘要原先直接输出 front/back 纯文本，`$f'(\xi)$`、`\frac{\pi}{2}` 以 TeX 源码
  * 显示；复习视图则走 KaTeX。这里复用应用统一的 `renderLatexToHtml`（Pandoc 规则
- * 区分公式与货币，KaTeX trust:false，非公式文本已 HTML 转义），并补上 Anki 常见的
- * `\( \)` / `\[ \]` 定界符。
+ * 区分公式与货币，KaTeX trust:false，非公式文本已 HTML 转义），补上 Anki 常见的
+ * `\( \)` / `\[ \]` 定界符，并支持受控 `[label](ds-anchor://v1/...)` 语义反链点击回跳。
  *
- * - `inline`（列表单行摘要）：空白折叠为单空格、display 公式降为行内，配合
- *   `white-space: nowrap; text-overflow: ellipsis` 保持单行截断；
- * - 默认（展开详情）：保留换行与 display 公式。
+ * - `inline`（列表单行摘要）：空白折叠为单空格、display 公式降为行内，语义反链脱去裸 URI 保留可读 `[label]`；
+ * - 默认（展开详情）：保留换行与 display 公式，并将合法 `ds-anchor://v1/...` 渲染为可点击反链。
  * 结果按 (模式, 文本) 缓存：分页列表反复重渲染时不重复跑 KaTeX。
  */
-import React, { useEffect, useMemo } from 'react';
-import { renderLatexToHtml } from '@/features/mindmap/utils/renderLatex';
+import React, { useCallback, useEffect, useMemo } from 'react';
+import { renderLatexToHtml } from '@/features/mindmap';
+import { getAppKernel } from '@/ui-kernel/bootstrap';
+import { parseSemanticAnchor, serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { ensureKatexStyles } from '@/utils/lazyStyles';
+import { normalizeSemanticAnchorUri } from './library/cardMediaSource';
 
 const CACHE_LIMIT = 400;
 const htmlCache = new Map<string, string | null>();
+const SEMANTIC_MARKDOWN_LINK_RE = /\[((?:\\.|[^\]])+)\]\((ds-anchor:\/\/v1\/[^\s)]+)\)/g;
 
 function normalizeDelimiters(text: string, inline: boolean): string {
   const open = inline ? '$' : '$$';
@@ -29,18 +32,80 @@ function collapseDisplayMath(text: string): string {
   return text.replace(/\$\$([\s\S]+?)\$\$/g, (_match, body: string) => `$${body.trim()}$`);
 }
 
+function escapePlainHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function extractSemanticAnchorTokens(
+  input: string,
+  inline: boolean,
+  pushToken: (html: string) => string,
+): { prepared: string; replacedAny: boolean } {
+  if (!input.includes('ds-anchor://v1/')) {
+    return { prepared: input, replacedAny: false };
+  }
+  let replacedAny = false;
+  const prepared = input.replace(
+    SEMANTIC_MARKDOWN_LINK_RE,
+    (fullMatch, rawLabel: string, rawUri: string) => {
+      const parsed = parseSemanticAnchor(normalizeSemanticAnchorUri(rawUri));
+      if (!parsed) return fullMatch;
+      let canonicalUri: string;
+      try {
+        canonicalUri = serializeSemanticAnchor(parsed);
+      } catch {
+        return fullMatch;
+      }
+      replacedAny = true;
+      const cleanLabel = rawLabel.replace(/\\([[\]])/g, '$1');
+      if (inline) {
+        return `[${cleanLabel}]`;
+      }
+      const safeHref = escapePlainHtml(canonicalUri);
+      const safeLabel = escapePlainHtml(`[${cleanLabel}]`);
+      return pushToken(
+        `<a href="${safeHref}" data-ds-anchor="${safeHref}" class="text-primary underline underline-offset-2 hover:opacity-80">${safeLabel}</a>`,
+      );
+    },
+  );
+  return { prepared, replacedAny };
+}
+
 /**
- * 把卡面文本渲染为含 KaTeX 的 HTML；不含公式时返回 null（调用方直接渲染纯文本）。
+ * 把卡面文本渲染为含 KaTeX 与合法语义反链的 HTML；既不含公式也不含语义反链时返回 null（调用方直接渲染纯文本）。
  */
 export function renderCardPreviewMathHtml(text: string, options: { inline?: boolean } = {}): string | null {
-  if (!text || (!text.includes('$') && !text.includes('\\(') && !text.includes('\\['))) return null;
+  const hasMath = Boolean(text && (text.includes('$') || text.includes('\\(') || text.includes('\\[')));
+  const hasSemanticLink = Boolean(text && text.includes('ds-anchor://v1/'));
+  if (!text || (!hasMath && !hasSemanticLink)) return null;
   const inline = options.inline === true;
   const key = `${inline ? 'i' : 'b'}:${text}`;
   if (htmlCache.has(key)) return htmlCache.get(key) ?? null;
 
-  let source = normalizeDelimiters(text, inline);
+  const linkTokens: string[] = [];
+  const pushLinkToken = (htmlTag: string) => {
+    const idx = linkTokens.length;
+    linkTokens.push(htmlTag);
+    return `\uE000DSLINK_${idx}\uE001`;
+  };
+
+  const { prepared, replacedAny } = extractSemanticAnchorTokens(text, inline, pushLinkToken);
+  let source = normalizeDelimiters(prepared, inline);
   if (inline) source = collapseDisplayMath(source.replace(/\s+/g, ' ').trim());
-  const html = renderLatexToHtml(source);
+  const renderedLatex = renderLatexToHtml(source);
+  if (renderedLatex === null && !replacedAny) {
+    htmlCache.set(key, null);
+    return null;
+  }
+  const baseHtml = renderedLatex ?? escapePlainHtml(source);
+  const html =
+    linkTokens.length > 0
+      ? baseHtml.replace(/\uE000DSLINK_(\d+)\uE001/g, (_m, rawIdx: string) => linkTokens[Number(rawIdx)] ?? '')
+      : baseHtml;
 
   if (htmlCache.size >= CACHE_LIMIT) {
     const oldest = htmlCache.keys().next().value;
@@ -111,14 +176,6 @@ function formatImgPlaceholder(attrs: string): string {
     return `[图片: ${altText}]`;
   }
   return '[图片]';
-}
-
-function escapePlainHtml(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 export interface CardMediaSummary {
@@ -199,13 +256,14 @@ export function summarizeCardMedia(card: {
  * 清理 Anki 导入卡里的安全排版标签与媒体标记（`<img>` / `[sound:...]` / `<audio>`），
  * 避免在卡片库预览里露出裸 HTML 源码或裸文件名。
  * - `inline`（列表单行摘要）：正文中剔除媒体标记（由行内媒体徽标呈现）；若整段纯媒体则回退 `[图片]` / `[音频]`；
- * - 默认（块级预览）：仅还原白名单无属性排版标签（b/strong/i/em/u/s/del/sub/sup/br），媒体用干净占位 `[图片]` / `[音频]`，其余不安全标签仍按纯文本转义。
+ * - 默认（块级预览）：仅还原白名单无属性排版标签（b/strong/i/em/u/s/del/sub/sup/br）与受控语义反链，媒体用干净占位 `[图片]` / `[音频]`，其余不安全标签仍按纯文本转义。
  */
 export function renderAnkiCardPreviewHtml(text: string | null | undefined, options: { inline?: boolean } = {}): string | null {
   if (!text) return null;
   const hasMath = text.includes('$') || text.includes('\\(') || text.includes('\\[');
   const hasSafeHtml = SAFE_ANKI_HTML_RE.test(text);
-  if (!hasMath && !hasSafeHtml) return null;
+  const hasSemanticLink = text.includes('ds-anchor://v1/');
+  if (!hasMath && !hasSafeHtml && !hasSemanticLink) return null;
 
   const inline = options.inline === true;
   const key = `rich:${inline ? 'i' : 'b'}:${text}`;
@@ -220,10 +278,14 @@ export function renderAnkiCardPreviewHtml(text: string | null | undefined, optio
 
   let sawImg = false;
   let sawAudio = false;
-  const body = text.replace(DISCARD_HTML_RE, '');
+  const { prepared: withSemanticTokens } = extractSemanticAnchorTokens(
+    text.replace(DISCARD_HTML_RE, ''),
+    inline,
+    placeholder,
+  );
   let prepared: string;
   if (inline) {
-    prepared = body
+    prepared = withSemanticTokens
       .replace(IMG_TAG_RE, (fullMatch, attrs: string) => {
         if (!isValidCardImageSrc(extractImgSrc(attrs))) return fullMatch;
         sawImg = true;
@@ -248,7 +310,7 @@ export function renderAnkiCardPreviewHtml(text: string | null | undefined, optio
       else if (sawAudio) prepared = '[音频]';
     }
   } else {
-    prepared = body
+    prepared = withSemanticTokens
       .replace(IMG_TAG_RE, (fullMatch, attrs: string) => {
         if (!isValidCardImageSrc(extractImgSrc(attrs))) return fullMatch;
         return formatImgPlaceholder(attrs);
@@ -288,7 +350,7 @@ interface CardMathTextProps {
   className?: string;
 }
 
-/** 卡面文本（含 `$…$` / `\(…\)` 公式）→ KaTeX；无公式时为零成本纯文本 */
+/** 卡面文本（含 `$…$` / `\(…\)` 公式与合法语义反链）→ KaTeX；无公式且无语义反链时为零成本纯文本 */
 export const CardMathText: React.FC<CardMathTextProps> = ({
   text,
   inline = false,
@@ -304,12 +366,23 @@ export const CardMathText: React.FC<CardMathTextProps> = ({
     if (html) ensureKatexStyles();
   }, [html]);
 
+  const handleClick = useCallback((event: React.MouseEvent<HTMLSpanElement>) => {
+    const target = event.target instanceof Element ? event.target.closest('a[data-ds-anchor]') : null;
+    if (!target) return;
+    const anchorUri = target.getAttribute('data-ds-anchor');
+    if (!anchorUri) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void getAppKernel().anchors.reveal(anchorUri, { splitIfClosed: true, pulse: true });
+  }, []);
+
   if (html === null) return className ? <span className={className}>{text}</span> : <>{text}</>;
   return (
     <span
       className={className}
       data-card-math=""
-      // 安全：非公式文本已 HTML 转义，仅白名单无属性排版标签与 KaTeX（trust:false）输出
+      onClick={inline ? undefined : handleClick}
+      // 安全：非公式文本已 HTML 转义，仅白名单无属性排版标签、受控 ds-anchor 链接与 KaTeX（trust:false）输出
       dangerouslySetInnerHTML={{ __html: html }}
     />
   );

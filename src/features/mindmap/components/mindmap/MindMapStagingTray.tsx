@@ -117,6 +117,7 @@ export const MindMapStagingTray: React.FC<MindMapStagingTrayProps> = ({ classNam
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') handleDragEnd();
     };
     const onVisibility = () => {

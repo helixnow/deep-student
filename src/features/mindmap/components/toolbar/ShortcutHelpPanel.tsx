@@ -13,7 +13,7 @@
 import React, { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
-import { ArrowLeft, Keyboard, X } from '@phosphor-icons/react';
+import { Keyboard, X } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -158,7 +158,7 @@ export const ShortcutHelpPanel: React.FC<ShortcutHelpPanelProps> = ({
       groups.flatMap((group) => group.items.map((item) => item.label)),
     );
 
-    const wave2Shortcuts: NormalizedShortcutItem[] = [
+    const hierarchyShortcuts: NormalizedShortcutItem[] = [
       {
         keys: isMac ? ['⌥1–5', '⌥0'] : ['Alt+1–5', 'Alt+0'],
         label: t('mindmap:shortcuts.collapseLevel1To5'),
@@ -177,12 +177,12 @@ export const ShortcutHelpPanel: React.FC<ShortcutHelpPanelProps> = ({
         : []),
     ].filter((item) => !existingLabels.has(item.label));
 
-    // 画布手势与高阶快捷键提示（依赖运行时拖拽模式及 SOTA 快捷键组）
+    // 画布手势与高阶快捷键提示（依赖运行时拖拽模式及结构快捷键组）
     const gestureGroup: NormalizedShortcutGroup = {
       id: 'canvas-gestures',
       title: t('mindmap:shortcuts.groupCanvas'),
       items: [
-        ...wave2Shortcuts,
+        ...hierarchyShortcuts,
         {
           keys: [
             canvasDragMode === 'pan'
@@ -207,11 +207,11 @@ export const ShortcutHelpPanel: React.FC<ShortcutHelpPanelProps> = ({
     };
 
     const outlineExtraGroup: NormalizedShortcutGroup | null =
-      view === 'outline' && wave2Shortcuts.length > 0
+      view === 'outline' && hierarchyShortcuts.length > 0
         ? {
-            id: 'outline-sota-shortcuts',
+            id: 'outline-hierarchy-shortcuts',
             title: t('mindmap:shortcuts.groupCanvas'),
-            items: wave2Shortcuts,
+            items: hierarchyShortcuts,
           }
         : null;
 
@@ -274,31 +274,17 @@ export const ShortcutHelpPanel: React.FC<ShortcutHelpPanelProps> = ({
       role="region"
       aria-label={t('mindmap:shortcuts.title')}
     >
-      <div className={cn(
-        'flex items-center gap-2 px-4 py-2 border-b border-[var(--mm-border)]',
-        mobile && 'mm-mobile-subview-header',
-      )}>
-        {mobile ? (
-          <DsButton
-            variant="ghost"
-            className="mm-mobile-subview-back"
-            onClick={onClose}
-            aria-label={t('mindmap:toolbar.closeShortcuts')}
-          >
-            <ArrowLeft size={20} />
-          </DsButton>
-        ) : (
+      {!mobile && (
+        <div className="flex items-center gap-2 px-4 py-2 border-b border-[var(--mm-border)]">
           <Keyboard size={15} className="shrink-0 text-[var(--mm-text-muted)]" />
-        )}
-        <h3 className="text-sm font-medium flex-1 text-[var(--mm-text)]">
-          {t('mindmap:shortcuts.title')}
-        </h3>
-        <span className="text-xs text-[var(--mm-text-muted)] hidden md:inline">
-          {keymap === 'classic'
-            ? t('mindmap:preferences.classicKeymapActive')
-            : t('mindmap:preferences.deepStudentKeymapActive')}
-        </span>
-        {!mobile && (
+          <h3 className="text-sm font-medium flex-1 text-[var(--mm-text)]">
+            {t('mindmap:shortcuts.title')}
+          </h3>
+          <span className="text-xs text-[var(--mm-text-muted)] hidden md:inline">
+            {keymap === 'classic'
+              ? t('mindmap:preferences.classicKeymapActive')
+              : t('mindmap:preferences.deepStudentKeymapActive')}
+          </span>
           <DsButton
             variant="ghost"
             size="icon"
@@ -308,8 +294,8 @@ export const ShortcutHelpPanel: React.FC<ShortcutHelpPanelProps> = ({
           >
             <X size={16} />
           </DsButton>
-        )}
-      </div>
+        </div>
+      )}
 
       <ScrollArea
         className={cn(

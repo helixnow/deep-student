@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AnimatePresence } from 'framer-motion';
 import {
@@ -7,6 +7,7 @@ import {
   CaretDown,
   CaretUp,
   CircleNotch,
+  Copy,
   Download,
   FloppyDisk,
   Info,
@@ -16,6 +17,8 @@ import {
   X,
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { DsButton } from '@/components/ui/DsButton';
 import {
   DsDialog,
@@ -36,6 +39,7 @@ import { VersionHistoryPanel } from '../toolbar/VersionHistoryPanel';
 import { ShortcutHelpPanel } from '../toolbar/ShortcutHelpPanel';
 import { InlineCollapse } from '../toolbar/InlineCollapse';
 import { ReciteStatusBar } from '../shared/ReciteStatusBar';
+import type { MindMapNode } from '../../types';
 import type { MindMapKeymap } from '../../utils/mindmapPreferences';
 
 export interface MindMapImportReportBannerData {
@@ -94,50 +98,294 @@ export const MindMapFormatDock: React.FC<MindMapFormatDockProps> = React.memo(
 );
 MindMapFormatDock.displayName = 'MindMapFormatDock';
 
+export interface ConflictNodeDiffSummary {
+  addedCount: number;
+  modifiedCount: number;
+  removedCount: number;
+  addedSamples: string[];
+  modifiedSamples: Array<{ before: string; after: string }>;
+  removedSamples: string[];
+}
+
+function clipDiffNodeTitle(raw: string | undefined, unnamedFallback: string): string {
+  const clean = (raw ?? '').replace(/\s+/g, ' ').trim() || unnamedFallback;
+  return clean.length > 24 ? `${clean.slice(0, 23)}…` : clean;
+}
+
+function collectNodesById(root: MindMapNode): Map<string, MindMapNode> {
+  const map = new Map<string, MindMapNode>();
+  const stack: MindMapNode[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    map.set(node.id, node);
+    const children = node.children ?? [];
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      stack.push(children[i]!);
+    }
+  }
+  return map;
+}
+
+function hasMeaningfulNodeModification(localNode: MindMapNode, serverNode: MindMapNode): boolean {
+  if ((localNode.text ?? '').trim() !== (serverNode.text ?? '').trim()) return true;
+  if ((localNode.note ?? '').trim() !== (serverNode.note ?? '').trim()) return true;
+  if ((localNode.cardNote ?? '').trim() !== (serverNode.cardNote ?? '').trim()) return true;
+  const serverChildIds = new Set((serverNode.children ?? []).map((child) => child.id));
+  const localChildIds = new Set((localNode.children ?? []).map((child) => child.id));
+  const localCommonOrder = (localNode.children ?? [])
+    .map((child) => child.id)
+    .filter((id) => serverChildIds.has(id));
+  const serverCommonOrder = (serverNode.children ?? [])
+    .map((child) => child.id)
+    .filter((id) => localChildIds.has(id));
+  return localCommonOrder.join(',') !== serverCommonOrder.join(',');
+}
+
+export function computeConflictNodeDiffSummary(
+  localRoot: MindMapNode,
+  serverRoot: MindMapNode,
+  unnamedFallback = 'Untitled',
+): ConflictNodeDiffSummary {
+  const localById = collectNodesById(localRoot);
+  const serverById = collectNodesById(serverRoot);
+
+  let addedCount = 0;
+  let modifiedCount = 0;
+  let removedCount = 0;
+  const addedSamples: string[] = [];
+  const modifiedSamples: Array<{ before: string; after: string }> = [];
+  const removedSamples: string[] = [];
+
+  for (const [id, localNode] of localById) {
+    const serverNode = serverById.get(id);
+    if (!serverNode) {
+      addedCount += 1;
+      if (addedSamples.length < 2) {
+        addedSamples.push(clipDiffNodeTitle(localNode.text, unnamedFallback));
+      }
+      continue;
+    }
+    if (hasMeaningfulNodeModification(localNode, serverNode)) {
+      modifiedCount += 1;
+      if (modifiedSamples.length < 2) {
+        modifiedSamples.push({
+          before: clipDiffNodeTitle(serverNode.text, unnamedFallback),
+          after: clipDiffNodeTitle(localNode.text, unnamedFallback),
+        });
+      }
+    }
+  }
+
+  for (const [id, serverNode] of serverById) {
+    if (!localById.has(id)) {
+      removedCount += 1;
+      if (removedSamples.length < 2) {
+        removedSamples.push(clipDiffNodeTitle(serverNode.text, unnamedFallback));
+      }
+    }
+  }
+
+  return {
+    addedCount,
+    modifiedCount,
+    removedCount,
+    addedSamples,
+    modifiedSamples,
+    removedSamples,
+  };
+}
+
 /** 隔离保存冲突横幅订阅 */
 const ConflictSnapshotBanner: React.FC<{ resourceId?: string }> = React.memo(
   ({ resourceId }) => {
-    const { t } = useTranslation(['mindmap']);
+    const { t, i18n } = useTranslation(['mindmap']);
     const conflictSnapshot = useMindMapStore((state) => state.conflictSnapshot);
+    const serverRoot = useMindMapStore((state) => state.document.root);
+    const saveConflictAsCopy = useMindMapStore((state) => state.saveConflictAsCopy);
     const restoreConflictSnapshot = useMindMapStore(
       (state) => state.restoreConflictSnapshot,
     );
     const dismissConflictSnapshot = useMindMapStore(
       (state) => state.dismissConflictSnapshot,
     );
+    const savingCopyLockRef = useRef(false);
+    const [savingCopy, setSavingCopy] = useState(false);
 
     const visible = Boolean(
       conflictSnapshot && conflictSnapshot.mindmapId === resourceId,
     );
 
+    const unnamedLabel = t('mindmap:outline.untitled', { defaultValue: '未命名主题' });
+    const diffSummary = useMemo(() => {
+      if (!visible || !conflictSnapshot) return null;
+      return computeConflictNodeDiffSummary(
+        conflictSnapshot.document.root,
+        serverRoot,
+        unnamedLabel,
+      );
+    }, [conflictSnapshot, serverRoot, unnamedLabel, visible]);
+
+    const handleSaveAsCopy = useCallback(() => {
+      if (!conflictSnapshot || savingCopyLockRef.current) return;
+      savingCopyLockRef.current = true;
+      setSavingCopy(true);
+      const baseTitle =
+        conflictSnapshot.document.root.text?.trim() ||
+        t('mindmap:defaultRootText', { defaultValue: '中心主题' });
+      void saveConflictAsCopy()
+        .then((newId) => {
+          if (newId) {
+            showGlobalNotification(
+              'success',
+              t('mindmap:shellV2.conflict.savedCopySuccess', {
+                title: baseTitle,
+                defaultValue: `已另存冲突副本「${baseTitle}」`,
+              }),
+            );
+          } else {
+            showGlobalNotification(
+              'error',
+              t('mindmap:shellV2.conflict.saveCopyFailed', {
+                error: t('mindmap:store.saveFailed'),
+              }),
+            );
+          }
+        })
+        .catch((err: unknown) => {
+          showGlobalNotification(
+            'error',
+            t('mindmap:shellV2.conflict.saveCopyFailed', {
+              error: getErrorMessage(err),
+            }),
+          );
+        })
+        .finally(() => {
+          savingCopyLockRef.current = false;
+          setSavingCopy(false);
+        });
+    }, [conflictSnapshot, saveConflictAsCopy, t]);
+
+    const diffSampleLine = useMemo(() => {
+      if (!diffSummary) return null;
+      const isEn = (i18n.language ?? '').toLowerCase().startsWith('en');
+      const parts: string[] = [];
+      if (diffSummary.modifiedSamples.length > 0) {
+        const formatted = diffSummary.modifiedSamples
+          .map(({ before, after }) =>
+            before === after
+              ? isEn
+                ? `"${after}"`
+                : `「${after}」`
+              : isEn
+                ? `"${before}" → "${after}"`
+                : `「${before}」→「${after}」`,
+          )
+          .join(isEn ? ', ' : '、');
+        parts.push(
+          t('mindmap:shellV2.conflict.diffModifiedSample', {
+            samples: formatted,
+          }),
+        );
+      }
+      if (diffSummary.addedSamples.length > 0) {
+        const formatted = diffSummary.addedSamples
+          .map((title) => (isEn ? `"${title}"` : `「${title}」`))
+          .join(isEn ? ', ' : '、');
+        parts.push(
+          t('mindmap:shellV2.conflict.diffAddedSample', {
+            samples: formatted,
+          }),
+        );
+      }
+      if (diffSummary.removedSamples.length > 0) {
+        const formatted = diffSummary.removedSamples
+          .map((title) => (isEn ? `"${title}"` : `「${title}」`))
+          .join(isEn ? ', ' : '、');
+        parts.push(
+          t('mindmap:shellV2.conflict.diffRemovedSample', {
+            samples: formatted,
+          }),
+        );
+      }
+      return parts.length > 0 ? parts.join(' · ') : null;
+    }, [diffSummary, i18n.language, t]);
+
     return (
       <AnimatePresence initial={false}>
         {visible && (
           <InlineCollapse role="alert">
-            <div className="mm-inline-banner flex flex-wrap items-center gap-x-2 gap-y-1 px-4 py-2 border-b border-[var(--mm-warning)] bg-[var(--mm-warning-soft)] text-[var(--mm-warning)]">
-              <WarningCircle size={16} className="shrink-0" />
-              <span className="text-sm flex-1 min-w-[160px]">
-                {t('mindmap:store.conflictBannerTitle')}
-              </span>
-              <DsButton
-                variant="ghost"
-                className="ds-btn shrink-0 text-[var(--mm-warning)] hover:bg-[var(--mm-warning-soft)]"
-                onClick={() => restoreConflictSnapshot()}
-              >
-                <ArrowCounterClockwise size={14} />
-                <span className="text-xs">
-                  {t('mindmap:store.conflictRestoreMine')}
-                </span>
-              </DsButton>
-              <DsButton
-                variant="ghost"
-                className="ds-btn shrink-0 text-[var(--mm-text-muted)]"
-                onClick={() => dismissConflictSnapshot()}
-              >
-                <span className="text-xs">
-                  {t('mindmap:shellV2.conflict.keepServer')}
-                </span>
-              </DsButton>
+            <div className="mm-inline-banner flex min-w-0 flex-col gap-1.5 px-4 py-2 border-b border-[var(--mm-warning)] bg-[var(--mm-warning-soft)] text-[var(--mm-warning)]">
+              <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5">
+                <div className="flex min-w-[160px] flex-1 items-center gap-2">
+                  <WarningCircle size={16} className="shrink-0" />
+                  <span className="text-sm font-medium break-words">
+                    {t('mindmap:store.conflictBannerTitle')}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <DsButton
+                    variant="primary"
+                    size="sm"
+                    disabled={savingCopy}
+                    data-testid="mm-conflict-keep-both"
+                    onClick={handleSaveAsCopy}
+                    className="shrink-0 text-xs"
+                  >
+                    <Copy size={14} />
+                    <span>
+                      {savingCopy
+                        ? t('mindmap:shellV2.conflict.savingCopy')
+                        : t('mindmap:shellV2.conflict.keepBoth')}
+                    </span>
+                  </DsButton>
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    disabled={savingCopy}
+                    data-testid="mm-conflict-restore-mine"
+                    className="ds-btn shrink-0 text-[var(--mm-warning)] hover:bg-[var(--mm-warning-soft)]"
+                    onClick={() => restoreConflictSnapshot()}
+                  >
+                    <ArrowCounterClockwise size={14} />
+                    <span className="text-xs">
+                      {t('mindmap:store.conflictRestoreMine')}
+                    </span>
+                  </DsButton>
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    disabled={savingCopy}
+                    data-testid="mm-conflict-keep-server"
+                    className="ds-btn shrink-0 text-[var(--mm-text-muted)]"
+                    onClick={() => dismissConflictSnapshot()}
+                  >
+                    <span className="text-xs">
+                      {t('mindmap:shellV2.conflict.keepServer')}
+                    </span>
+                  </DsButton>
+                </div>
+              </div>
+              {diffSummary && (
+                <div
+                  data-testid="mm-conflict-diff-summary"
+                  className="min-w-0 pl-6 text-xs text-[var(--mm-text-secondary)] break-words"
+                >
+                  <span>
+                    {diffSummary.addedCount === 0 &&
+                    diffSummary.modifiedCount === 0 &&
+                    diffSummary.removedCount === 0
+                      ? t('mindmap:shellV2.conflict.diffNoStructuralChanges')
+                      : t('mindmap:shellV2.conflict.diffCounts', {
+                          added: diffSummary.addedCount,
+                          modified: diffSummary.modifiedCount,
+                          removed: diffSummary.removedCount,
+                        })}
+                  </span>
+                  {diffSampleLine ? (
+                    <span className="ml-1.5 opacity-90">({diffSampleLine})</span>
+                  ) : null}
+                </div>
+              )}
             </div>
           </InlineCollapse>
         )}

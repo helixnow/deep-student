@@ -38,11 +38,21 @@ import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { useAnkiTemplateLoader } from '@/hooks/useAnkiTemplateLoader';
 import { replayCardAudio } from '@/components/anki/utils/cardMedia';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
-import { dispatchOpenMediaRef } from '@/features/learning-hub/apps/views/media/mediaRefEvents';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { cn } from '@/utils/cn';
 import { speak as speakTts, stop as stopTts } from '@/utils/tts';
 import { hasValidCloze, insertClozeDeletion, nextClozeIndex } from '../cloze';
-import { findReviewCardMediaSource, type CardMediaSource } from '../library/cardMediaSource';
+import {
+  cardMediaSourceTexts,
+  openCardSourceTarget,
+  resolveCardUnderlyingAnchors,
+  type CardUnderlyingAnchor,
+} from '../cardSource';
+import {
+  findReviewCardMediaSource,
+  openCardMediaSource,
+  type CardMediaSource,
+} from '../library/cardMediaSource';
 import { parseTagsInput } from '../library/libraryView';
 import { consumeLibraryReturnOrigin } from '../library/libraryViewState';
 import { useSwipeRating } from '../hooks/useSwipeRating';
@@ -477,6 +487,16 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
 
   // 音视频转写制成的卡：翻面后可回看讲到该知识点的片段；评「重来」后提示条里也给回看入口
   const currentMediaSource = React.useMemo(() => findReviewCardMediaSource(current), [current]);
+  const currentUnderlyingAnchors = React.useMemo(() => {
+    if (!current) return [];
+    const texts = cardMediaSourceTexts({
+      back: current.back,
+      front: current.front,
+      text: current.text,
+      extra_fields: current.extraFields,
+    });
+    return resolveCardUnderlyingAnchors({ extraFields: current.extraFields }, texts);
+  }, [current]);
   const lastReviewMediaSource = React.useMemo(() => {
     if (!lastReview || lastReview.rating !== 1) return null;
     return findReviewCardMediaSource(lastReview.queueSnapshot?.find((card) => card.id === lastReview.cardStateId));
@@ -493,10 +513,37 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
       }}
-      onClick={() => dispatchOpenMediaRef(source.resourceId, source.seconds)}
+      onClick={() => openCardMediaSource(source.resourceId, source.seconds)}
     >
       <Play size={11} weight="fill" aria-hidden="true" />
       <span className="truncate">{t('review.rewatchSource', { time: source.label })}</span>
+    </DsButton>
+  );
+  const renderUnderlyingAnchorChip = (anchor: CardUnderlyingAnchor) => (
+    <DsButton
+      key={anchor.anchorUri}
+      type="button"
+      variant="ghost"
+      size="sm"
+      className="wb-fc-media-chip max-w-full gap-1 rounded-full text-xs tabular-nums"
+      aria-label={`${t('session.viewSource')} ${anchor.locatorLabel}`}
+      title={anchor.locatorLabel}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+      }}
+      onClick={() =>
+        void openCardSourceTarget(
+          {
+            kind: 'anchor',
+            anchorUri: anchor.anchorUri,
+            locatorLabel: anchor.locatorLabel,
+          },
+          'flashcards-review',
+        )
+      }
+    >
+      <ArrowSquareOut size={11} aria-hidden="true" />
+      <span className="truncate">{anchor.locatorLabel}</span>
     </DsButton>
   );
 
@@ -807,6 +854,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   );
 
   const onEditKeyDown = React.useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isComposingKeyEvent(event)) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -1477,7 +1525,14 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
               <span>{replayAudioLabel}</span>
             </DsButton>
           ) : null}
-          backAccessory={currentMediaSource ? renderMediaChip(currentMediaSource) : null}
+          backAccessory={
+            currentMediaSource || currentUnderlyingAnchors.length > 0 ? (
+              <div className="flex max-w-full flex-wrap items-center gap-1">
+                {currentMediaSource ? renderMediaChip(currentMediaSource) : null}
+                {currentUnderlyingAnchors.map(renderUnderlyingAnchorChip)}
+              </div>
+            ) : null
+          }
         />
       )}
 

@@ -184,7 +184,7 @@ describe('FreeMind / Freeplane (.mm) XML import & export', () => {
     expect(xml).toContain('POSITION="left"');
     expect(xml).toContain('FOLDED="true"');
     expect(xml).toContain('<richcontent TYPE="NOTE">');
-    expect(xml).toContain('<arrowlink DESTINATION="c_mem" MIDDLE_LABEL="指令预取协同"/>');
+    expect(xml).toContain('<arrowlink DESTINATION="c_mem" MIDDLE_LABEL="&#x6307;&#x4ee4;&#x9884;&#x53d6;&#x534f;&#x540c;"/>');
     expect(xml).toContain('<icon BUILTIN="button_ok"/>');
     expect(xml).toContain('<icon BUILTIN="full-1"/>');
 
@@ -425,8 +425,12 @@ describe('exportToPureVectorSvg pure geometric vector exporter', () => {
 
     const svg = exportToPureVectorSvg(unvalidatedDoc);
     expect(svg).not.toContain('<script>');
-    expect(svg).toContain('stroke="context-stroke"');
-    expect(svg).toContain('marker-start="url(#mm-assoc-arrow)" marker-end="url(#mm-assoc-arrow)"');
+    expect(svg).not.toContain('context-stroke');
+    expect(svg).not.toContain('auto-start-reverse');
+    expect(svg).toContain('stroke="#e11d48"');
+    expect(svg).toContain(
+      'marker-start="url(#mm-assoc-arrow-start-0)" marker-end="url(#mm-assoc-arrow-end-0)"',
+    );
 
     const parsedSvg = new DOMParser().parseFromString(svg, 'image/svg+xml');
     expect(parsedSvg.querySelector('parsererror')).toBeNull();
@@ -525,8 +529,17 @@ describe('exportToPureVectorSvg pure geometric vector exporter', () => {
     imported.root.children[0]!.preferredSide = 'left';
     imported.root.children[1]!.preferredSide = 'left';
     const reExportedMm = exportToFreemindXml(imported);
-    expect(reExportedMm).toContain('ID="ID_left" TEXT="左翼固定分支" POSITION="left"');
-    expect(reExportedMm).toContain('ID="ID_right" TEXT="右翼固定分支" POSITION="left"');
+    expect(reExportedMm).toContain(
+      'ID="ID_left" TEXT="&#x5de6;&#x7ffc;&#x56fa;&#x5b9a;&#x5206;&#x652f;" POSITION="left"',
+    );
+    expect(reExportedMm).toContain(
+      'ID="ID_right" TEXT="&#x53f3;&#x7ffc;&#x56fa;&#x5b9a;&#x5206;&#x652f;" POSITION="left"',
+    );
+    const roundTripped = importFromFreemindXml(reExportedMm);
+    expect(roundTripped.root.children[0]!.text).toBe('左翼固定分支');
+    expect(roundTripped.root.children[1]!.text).toBe('右翼固定分支');
+    expect(roundTripped.root.children[0]!.preferredSide).toBe('left');
+    expect(roundTripped.root.children[1]!.preferredSide).toBe('left');
   });
 
   it('preserves balanced parentheses, single quotes, literal <br/>/#/& and multiline nodes in Mermaid while avoiding Markdown hijacking', () => {

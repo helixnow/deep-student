@@ -4,7 +4,6 @@
  * 与普通树形布局类似，但使用直角折线连接
  */
 
-import type React from 'react';
 import type { Node, Edge } from '@xyflow/react';
 import type { MindMapNode, LayoutConfig, LayoutResult, NodeStyle } from '../../types';
 import type { LayoutCategory, LayoutDirection } from '../../registry/types';
@@ -23,7 +22,6 @@ import {
 } from '../../utils/layout/helpers';
 import { isTreeDepthExceeded } from '../../utils/layout/countDescendants';
 import { BaseLayoutEngine, MAX_TREE_DEPTH } from '../base/LayoutEngine';
-import { FishboneEdge } from '../fishbone/FishboneLayoutEngine';
 import {
   composeMixedSubtreeLayout,
   registerStructureEngineFallback,
@@ -59,9 +57,6 @@ export class LogicTreeLayoutEngine extends BaseLayoutEngine {
   readonly category: LayoutCategory = 'logic';
   readonly directions: LayoutDirection[] = ['right', 'left'];
   readonly defaultDirection: LayoutDirection = 'right';
-  readonly customEdgeTypes: Record<string, React.ComponentType<any>> = {
-    fishbone: FishboneEdge,
-  };
 
   /**
    * 计算逻辑图树形布局

@@ -4,7 +4,6 @@
  * 支持向左和向右两种方向的单向树形布局
  */
 
-import type React from 'react';
 import type { Node, Edge } from '@xyflow/react';
 import type { MindMapNode, LayoutConfig, LayoutResult, NodeStyle } from '../../types';
 import type { LayoutCategory, LayoutDirection } from '../../registry/types';
@@ -24,7 +23,6 @@ import {
 import { isTreeDepthExceeded } from '../../utils/layout/countDescendants';
 import { compactSiblingSubtrees, isCompactionEnabled } from '../../utils/layout/compactTree';
 import { BaseLayoutEngine, MAX_TREE_DEPTH } from '../base/LayoutEngine';
-import { FishboneEdge } from '../fishbone/FishboneLayoutEngine';
 import {
   composeMixedSubtreeLayout,
   registerStructureEngineFallback,
@@ -59,9 +57,6 @@ export class TreeLayoutEngine extends BaseLayoutEngine {
   readonly category: LayoutCategory = 'mindmap';
   readonly directions: LayoutDirection[] = ['right', 'left'];
   readonly defaultDirection: LayoutDirection = 'right';
-  readonly customEdgeTypes: Record<string, React.ComponentType<any>> = {
-    fishbone: FishboneEdge,
-  };
 
   /**
    * 计算树形布局

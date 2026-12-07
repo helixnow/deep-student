@@ -172,7 +172,13 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
     }
   }, [blankBranchNodes, node.id, t]);
 
+  const exportingHandoutRef = useRef(false);
+  const [exportingHandout, setExportingHandout] = useState(false);
+
   const handleExportHandout = useCallback(() => {
+    if (exportingHandoutRef.current) return;
+    exportingHandoutRef.current = true;
+    setExportingHandout(true);
     void exportMindMapSelectionToHandoutNote({
       nodes: [node],
       mindmapId,
@@ -190,6 +196,10 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
           'error',
           t('mn5.exportHandoutFailed', { error: getErrorMessage(err) }),
         );
+      })
+      .finally(() => {
+        exportingHandoutRef.current = false;
+        setExportingHandout(false);
       });
   }, [mindmapId, node, rootTitle, t]);
 
@@ -385,6 +395,7 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
         </AppMenuItem>
         <AppMenuItem
           icon={<Article size={16} />}
+          disabled={exportingHandout}
           onClick={handleExportHandout}
           data-testid="outline-menu-export-handout"
         >
