@@ -107,7 +107,7 @@ describe('notes_manager.rs::canvas_tests', () => {
     await expect(replaceContent('a', 'ignored', 'b', true, port)).resolves.toEqual({ next: 'b', count: 1 });
     expect(calls).toEqual(['compile:ignored']);
     await expect(replaceContent('a', 'ignored', 'b', true)).rejects.toMatchObject({
-      value: { error_type: 'Unknown', message: '正则引擎不可用（Context.nativeRegex）' },
+      value: { error_type: 'Unknown', message: '当前环境暂不支持正则表达式替换，请改用普通文本查找替换' },
     });
   });
   it('test_string_replace', async () => {

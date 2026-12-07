@@ -36,7 +36,7 @@ let settings: Settings;
 
 beforeAll(async () => {
   host = await createTestHost();
-  const root = mkdtempSync(join(host.app.dataDir, 'notes-lane3-hardening-'));
+  const root = mkdtempSync(join(host.app.dataDir, 'notes-archive-occ-hardening-'));
   storage = createStorageService({ baseDir: root, dataLocalDir: root });
   await storage.migrations.runAll();
   settings = createSettingsStore({
@@ -88,10 +88,10 @@ function db(): SqlExecutor {
 function makeExecCtx(overrides: Record<string, unknown> = {}): ExecutionContext {
   return {
     ids: {
-      sessionId: 'sess-lane3',
-      messageId: 'msg-lane3',
-      blockId: 'blk-lane3',
-      toolCallId: 'call-lane3-1',
+      sessionId: 'sess-hardening',
+      messageId: 'msg-hardening',
+      blockId: 'blk-hardening',
+      toolCallId: 'call-hardening-1',
       round: 0,
     },
     request: {},
@@ -103,7 +103,7 @@ function makeExecCtx(overrides: Record<string, unknown> = {}): ExecutionContext 
   } as unknown as ExecutionContext;
 }
 
-describe('Lane 3 Notes Host Security, Consistency & Archive Regression Suite', () => {
+describe('Notes Host Security, Consistency & Archive Regression Suite', () => {
   it('[P0-2] notes_import_markdown_batch materializes dstu-staged handles once and disposes all staged files', async () => {
     const stagingDir = join(storage.locations.activeDir, 'staged_uploads_batch');
     const md1 = new TextEncoder().encode('# 第一篇暂存笔记\n\n内容 A\n');
@@ -703,5 +703,83 @@ describe('Lane 3 Notes Host Security, Consistency & Archive Regression Suite', (
       await expect(host.invoke('canvas_note_set', { noteId: protectedId, content: 'overwrite' }))
         .rejects.toMatchObject({ error_type: 'NotFound', message: '笔记不存在或已被删除' });
     }
+  });
+
+  it('[§5 P1] no-op updateNote, updateNoteMetadata, and setFavorite preserve updatedAt and emit zero __change_log or revision writes', () => {
+    const conn = db();
+    const created = noteRepository.createNote(
+      {
+        title: 'Sync Causality Guard',
+        content: '# Theorem\n\nInitial proof body.',
+        tags: ['math', 'analysis'],
+        props: { status: 'review', priority: 2 },
+      },
+      conn,
+    );
+
+    const countNoteChangeLogs = () => Number(
+      conn.pluck<number>(
+        "SELECT COUNT(*) FROM __change_log WHERE table_name = 'notes' AND record_id = ?1",
+        [created.id],
+      ) ?? 0,
+    );
+    const countRevisions = () => Number(
+      conn.pluck<number>(
+        'SELECT COUNT(*) FROM note_document_revisions WHERE note_id = ?1',
+        [created.id],
+      ) ?? 0,
+    );
+
+    const baseLogs = countNoteChangeLogs();
+    const baseRevs = countRevisions();
+
+    // 1. No-op updateNote (same content, title, tags)
+    const afterNoopContent = noteRepository.updateNote(
+      created.id,
+      {
+        title: 'Sync Causality Guard',
+        content: '# Theorem\n\nInitial proof body.',
+        tags: ['math', 'analysis'],
+        expectedUpdatedAt: created.updatedAt,
+      },
+      conn,
+    );
+    expect(afterNoopContent.updatedAt).toBe(created.updatedAt);
+    expect(countNoteChangeLogs()).toBe(baseLogs);
+    expect(countRevisions()).toBe(baseRevs);
+
+    // 2. No-op updateNoteMetadata (same title, tags, isFavorite, and reordered-key props)
+    const afterNoopMeta = noteRepository.updateNoteMetadata(
+      created.id,
+      {
+        title: 'Sync Causality Guard',
+        tags: ['math', 'analysis'],
+        isFavorite: false,
+        props: { priority: 2, status: 'review' },
+        expectedUpdatedAt: created.updatedAt,
+      },
+      conn,
+    );
+    expect(afterNoopMeta.updatedAt).toBe(created.updatedAt);
+    expect(countNoteChangeLogs()).toBe(baseLogs);
+    expect(countRevisions()).toBe(baseRevs);
+
+    // OCC mismatch must still reject even if payload fields match
+    expect(() =>
+      noteRepository.updateNote(
+        created.id,
+        { content: '# Theorem\n\nInitial proof body.', expectedUpdatedAt: '1999-01-01T00:00:00.000Z' },
+        conn,
+      ),
+    ).toThrow();
+
+    // 3. No-op setFavorite(false) -> 0 writes; real toggle -> +1 write; repeated setFavorite(true) -> 0 writes
+    noteRepository.setFavorite(created.id, false, conn);
+    expect(countNoteChangeLogs()).toBe(baseLogs);
+    noteRepository.setFavorite(created.id, true, conn);
+    const logsAfterFav = countNoteChangeLogs();
+    expect(logsAfterFav).toBe(baseLogs + 1);
+    noteRepository.setFavorite(created.id, true, conn);
+    expect(countNoteChangeLogs()).toBe(logsAfterFav);
   });
 });

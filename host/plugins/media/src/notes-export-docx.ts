@@ -15,6 +15,7 @@ import {
   ExternalHyperlink,
   Footer,
   ImageRun,
+  LevelFormat,
   LineRuleType,
   Math as DocxMath,
   MathRun,
@@ -30,6 +31,7 @@ import {
   TextRun,
   UnderlineType,
   WidthType,
+  type INumberingOptions,
   type IParagraphOptions,
   type IRunOptions,
   type ITableBordersOptions,
@@ -346,6 +348,9 @@ function renderRichParagraph(
 const ZIP_EOCD_SIG = 0x0605_4b50;
 const ZIP_CENTRAL_SIG = 0x0201_4b50;
 const ZIP_LOCAL_SIG = 0x0403_4b50;
+const ZIP_DATA_DESC_SIG = 0x0807_4b50;
+const ZIP_FLAG_ENCRYPTED = 0x0001;
+const ZIP_FLAG_DATA_DESCRIPTOR = 0x0008;
 
 async function inflateDeflateRaw(compressed: Uint8Array): Promise<Uint8Array | null> {
   if (typeof DecompressionStream !== 'function') return null;
@@ -361,12 +366,65 @@ async function inflateDeflateRaw(compressed: Uint8Array): Promise<Uint8Array | n
   }
 }
 
-/** Extract normalized PNG media bytes & pixel dimensions from a minimal single-image DOCX ZIP. */
-async function extractFirstPngFromDocxZip(
+function resolveDataDescriptorPayloadEnd(
+  view: DataView,
+  dataStart: number,
+  boundaryEnd: number,
+): number | null {
+  for (let p = dataStart; p + 16 <= boundaryEnd; p += 1) {
+    if (view.getUint32(p, true) === ZIP_DATA_DESC_SIG) {
+      const declaredCompressed = view.getUint32(p + 8, true);
+      if (declaredCompressed === p - dataStart) {
+        return p;
+      }
+    }
+  }
+  if (boundaryEnd - dataStart >= 12) {
+    const unsignedDescPos = boundaryEnd - 12;
+    const declaredCompressed = view.getUint32(unsignedDescPos + 4, true);
+    if (declaredCompressed === unsignedDescPos - dataStart) {
+      return unsignedDescPos;
+    }
+  }
+  return null;
+}
+
+async function decodePngCandidate(
+  zipBytes: Uint8Array,
+  method: number,
+  dataStart: number,
+  dataEnd: number,
+): Promise<{ png: Uint8Array; width: number; height: number } | null> {
+  if (dataStart < 0 || dataEnd < dataStart || dataEnd > zipBytes.byteLength) return null;
+  const slice = zipBytes.subarray(dataStart, dataEnd);
+  let png: Uint8Array | null = null;
+  if (method === 0) {
+    png = new Uint8Array(slice.byteLength);
+    png.set(slice);
+  } else if (method === 8) {
+    png = await inflateDeflateRaw(slice);
+  }
+  if (!png || png.byteLength < 24) return null;
+  const pngView = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  // PNG magic + IHDR width/height at offsets 16..20, 20..24
+  if (pngView.getUint32(0, false) !== 0x8950_4e47) return null;
+  const width = Math.max(1, pngView.getUint32(16, false));
+  const height = Math.max(1, pngView.getUint32(20, false));
+  return { png, width, height };
+}
+
+/**
+ * Extract normalized PNG media bytes & pixel dimensions from a minimal single-image DOCX ZIP.
+ * Supports General Purpose Bit 3 (`0x0008` streaming Data Descriptor where local header sizes are 0)
+ * via Central Directory resolution and Data Descriptor boundary scanning, while rejecting encrypted entries.
+ */
+export async function extractFirstPngFromDocxZip(
   zipBytes: Uint8Array,
 ): Promise<{ png: Uint8Array; width: number; height: number } | null> {
   if (zipBytes.byteLength < 22) return null;
   const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+  const decoder = new TextDecoder();
+
   let eocdOffset = -1;
   const minPos = Math.max(0, zipBytes.byteLength - 65_557);
   for (let i = zipBytes.byteLength - 22; i >= minPos; i -= 1) {
@@ -375,49 +433,120 @@ async function extractFirstPngFromDocxZip(
       break;
     }
   }
-  if (eocdOffset < 0) return null;
-  const entryCount = view.getUint16(eocdOffset + 10, true);
-  const centralOffset = view.getUint32(eocdOffset + 16, true);
-  if (entryCount === 0xffff || centralOffset >= zipBytes.byteLength) return null;
 
-  const decoder = new TextDecoder();
-  let pos = centralOffset;
-  for (let idx = 0; idx < entryCount; idx += 1) {
-    if (pos + 46 > zipBytes.byteLength || view.getUint32(pos, true) !== ZIP_CENTRAL_SIG) return null;
-    const method = view.getUint16(pos + 10, true);
-    const compressedSize = view.getUint32(pos + 20, true);
-    const nameLen = view.getUint16(pos + 28, true);
-    const extraLen = view.getUint16(pos + 30, true);
-    const commentLen = view.getUint16(pos + 32, true);
-    const localOffset = view.getUint32(pos + 42, true);
-    if (pos + 46 + nameLen > zipBytes.byteLength) return null;
+  if (eocdOffset >= 0) {
+    const entryCount = view.getUint16(eocdOffset + 10, true);
+    const centralOffset = view.getUint32(eocdOffset + 16, true);
+    if (entryCount !== 0xffff && centralOffset < zipBytes.byteLength) {
+      interface CentralEntry {
+        name: string;
+        flags: number;
+        method: number;
+        compressedSize: number;
+        localOffset: number;
+      }
+      const entries: CentralEntry[] = [];
+      let pos = centralOffset;
+      let validCentral = true;
+      for (let idx = 0; idx < entryCount; idx += 1) {
+        if (pos + 46 > zipBytes.byteLength || view.getUint32(pos, true) !== ZIP_CENTRAL_SIG) {
+          validCentral = false;
+          break;
+        }
+        const flags = view.getUint16(pos + 8, true);
+        const method = view.getUint16(pos + 10, true);
+        const compressedSize = view.getUint32(pos + 20, true);
+        const nameLen = view.getUint16(pos + 28, true);
+        const extraLen = view.getUint16(pos + 30, true);
+        const commentLen = view.getUint16(pos + 32, true);
+        const localOffset = view.getUint32(pos + 42, true);
+        if (pos + 46 + nameLen > zipBytes.byteLength) {
+          validCentral = false;
+          break;
+        }
+        const name = decoder.decode(zipBytes.subarray(pos + 46, pos + 46 + nameLen)).replace(/\\/g, '/');
+        entries.push({ name, flags, method, compressedSize, localOffset });
+        pos += 46 + nameLen + extraLen + commentLen;
+      }
 
-    const name = decoder.decode(zipBytes.subarray(pos + 46, pos + 46 + nameLen)).replace(/\\/g, '/');
-    pos += 46 + nameLen + extraLen + commentLen;
+      if (validCentral) {
+        const sortedBoundaries = [
+          ...new Set([...entries.map((entry) => entry.localOffset), centralOffset]),
+        ].sort((a, b) => a - b);
 
-    if (!name.startsWith('word/media/') || !name.endsWith('.png')) continue;
-    if (localOffset + 30 > zipBytes.byteLength || view.getUint32(localOffset, true) !== ZIP_LOCAL_SIG) return null;
-    const localNameLen = view.getUint16(localOffset + 26, true);
-    const localExtraLen = view.getUint16(localOffset + 28, true);
-    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
-    const dataEnd = dataStart + compressedSize;
+        for (const entry of entries) {
+          if (!entry.name.startsWith('word/media/') || !entry.name.endsWith('.png')) continue;
+          if (
+            entry.localOffset + 30 > zipBytes.byteLength
+            || view.getUint32(entry.localOffset, true) !== ZIP_LOCAL_SIG
+          ) {
+            return null;
+          }
+          const localFlags = view.getUint16(entry.localOffset + 6, true);
+          const localMethod = view.getUint16(entry.localOffset + 8, true);
+          const localCompressedSize = view.getUint32(entry.localOffset + 18, true);
+          const localNameLen = view.getUint16(entry.localOffset + 26, true);
+          const localExtraLen = view.getUint16(entry.localOffset + 28, true);
+          const combinedFlags = entry.flags | localFlags;
+          if ((combinedFlags & ZIP_FLAG_ENCRYPTED) !== 0) return null;
+
+          const dataStart = entry.localOffset + 30 + localNameLen + localExtraLen;
+          if (dataStart > zipBytes.byteLength) return null;
+
+          const nextBoundary = sortedBoundaries.find((offset) => offset > entry.localOffset) ?? centralOffset;
+          const hasDataDescriptor = (combinedFlags & ZIP_FLAG_DATA_DESCRIPTOR) !== 0;
+          const method = entry.method || localMethod;
+
+          let dataEnd: number | null = null;
+          if (entry.compressedSize > 0 && entry.compressedSize !== 0xffff_ffff) {
+            dataEnd = dataStart + entry.compressedSize;
+          } else if (!hasDataDescriptor) {
+            dataEnd = dataStart + localCompressedSize;
+          } else {
+            dataEnd = resolveDataDescriptorPayloadEnd(view, dataStart, Math.min(nextBoundary, zipBytes.byteLength));
+          }
+          if (dataEnd === null || dataEnd > nextBoundary || dataEnd > zipBytes.byteLength) return null;
+
+          const decoded = await decodePngCandidate(zipBytes, method, dataStart, dataEnd);
+          if (decoded !== null) return decoded;
+          return null;
+        }
+        return null;
+      }
+    }
+  }
+
+  // Fallback for streaming ZIP buffers without EOCD: scan Local File Headers sequentially.
+  let cursor = 0;
+  while (cursor + 30 <= zipBytes.byteLength && view.getUint32(cursor, true) === ZIP_LOCAL_SIG) {
+    const localFlags = view.getUint16(cursor + 6, true);
+    if ((localFlags & ZIP_FLAG_ENCRYPTED) !== 0) return null;
+    const method = view.getUint16(cursor + 8, true);
+    const localCompressedSize = view.getUint32(cursor + 18, true);
+    const nameLen = view.getUint16(cursor + 26, true);
+    const extraLen = view.getUint16(cursor + 28, true);
+    const headerEnd = cursor + 30 + nameLen + extraLen;
+    if (headerEnd > zipBytes.byteLength) return null;
+    const name = decoder.decode(zipBytes.subarray(cursor + 30, cursor + 30 + nameLen)).replace(/\\/g, '/');
+    const hasDataDescriptor = (localFlags & ZIP_FLAG_DATA_DESCRIPTOR) !== 0;
+
+    let dataEnd: number | null = null;
+    let nextEntryPos: number;
+    if (!hasDataDescriptor) {
+      dataEnd = headerEnd + localCompressedSize;
+      nextEntryPos = dataEnd;
+    } else {
+      dataEnd = resolveDataDescriptorPayloadEnd(view, headerEnd, zipBytes.byteLength);
+      if (dataEnd === null) return null;
+      const hasSig = dataEnd + 16 <= zipBytes.byteLength && view.getUint32(dataEnd, true) === ZIP_DATA_DESC_SIG;
+      nextEntryPos = dataEnd + (hasSig ? 16 : 12);
+    }
     if (dataEnd > zipBytes.byteLength) return null;
 
-    const slice = zipBytes.subarray(dataStart, dataEnd);
-    let png: Uint8Array | null = null;
-    if (method === 0) {
-      png = new Uint8Array(slice.byteLength);
-      png.set(slice);
-    } else if (method === 8) {
-      png = await inflateDeflateRaw(slice);
+    if (name.startsWith('word/media/') && name.endsWith('.png')) {
+      return decodePngCandidate(zipBytes, method, headerEnd, dataEnd);
     }
-    if (!png || png.byteLength < 24) return null;
-    const pngView = new DataView(png.buffer, png.byteOffset, png.byteLength);
-    // PNG magic + IHDR width/height at offsets 16..20, 20..24
-    if (pngView.getUint32(0, false) !== 0x8950_4e47) return null;
-    const width = Math.max(1, pngView.getUint32(16, false));
-    const height = Math.max(1, pngView.getUint32(20, false));
-    return { png, width, height };
+    cursor = nextEntryPos;
   }
   return null;
 }
@@ -726,11 +855,72 @@ function renderDataTable(block: JsonObject, widthTwips: number): DocElement[] {
   return out;
 }
 
-function renderListBlock(block: JsonObject): Paragraph[] {
+const BULLET_LIST_REF = 'ds-bullet-list';
+const ORDERED_LIST_REF = 'ds-ordered-list';
+
+function buildDocumentNumbering(): INumberingOptions {
+  const bulletGlyphs = ['\u2022', '\u25E6', '\u25AA', '\u2022', '\u25E6', '\u25AA'];
+  const orderedFormats = [
+    LevelFormat.DECIMAL,
+    LevelFormat.LOWER_LETTER,
+    LevelFormat.LOWER_ROMAN,
+    LevelFormat.DECIMAL,
+    LevelFormat.LOWER_LETTER,
+    LevelFormat.LOWER_ROMAN,
+  ];
+  return {
+    config: [
+      {
+        reference: BULLET_LIST_REF,
+        levels: bulletGlyphs.map((glyph, level) => ({
+          level,
+          format: LevelFormat.BULLET,
+          text: glyph,
+          alignment: AlignmentType.LEFT,
+          style: {
+            paragraph: {
+              indent: { left: 360 * (level + 1), hanging: 260 },
+            },
+            run: {
+              font: BODY_FONT,
+              size: 22,
+              color: '3F3F46',
+            },
+          },
+        })),
+      },
+      {
+        reference: ORDERED_LIST_REF,
+        levels: orderedFormats.map((format, level) => ({
+          level,
+          format,
+          text: `%${level + 1}.`,
+          alignment: AlignmentType.LEFT,
+          style: {
+            paragraph: {
+              indent: { left: 360 * (level + 1), hanging: 260 },
+            },
+            run: {
+              font: BODY_FONT,
+              size: 22,
+              color: '3F3F46',
+            },
+          },
+        })),
+      },
+    ],
+  };
+}
+
+function renderListBlock(block: JsonObject, allocateOrderedInstance: () => number): Paragraph[] {
   const richItems = field(block, 'richItems');
   const orderedTop = boolField(block, 'ordered');
-  const bullets = ['• ', '◦ ', '▪ '];
   const out: Paragraph[] = [];
+  let orderedInstance: number | null = null;
+  const ensureOrderedInstance = (): number => {
+    if (orderedInstance === null) orderedInstance = allocateOrderedInstance();
+    return orderedInstance;
+  };
 
   if (Array.isArray(richItems) && richItems.length > 0) {
     for (let idx = 0; idx < richItems.length; idx += 1) {
@@ -738,54 +928,54 @@ function renderListBlock(block: JsonObject): Paragraph[] {
       if (item === null) continue;
       const depth = typeof item.depth === 'number' && item.depth >= 0 ? Math.min(5, Math.trunc(item.depth)) : 0;
       const isOrdered = item.ordered === true;
-      const orderNum = typeof item.index === 'number' ? item.index : idx + 1;
       const checked = item.checked;
-      const prefix = checked === true
-        ? '☑ '
-        : checked === false
-          ? '☐ '
-          : isOrdered
-            ? `${orderNum}. `
-            : bullets[depth % bullets.length];
 
       const runs = field(item, 'runs');
       const bodyChildren = Array.isArray(runs) && runs.length > 0
         ? buildRunsChildren(runs, { size: 22, color: '18181B' })
         : buildFallbackInlineChildren(strField(item, 'text'), { size: 22, color: '18181B' });
 
-      out.push(
-        new Paragraph({
-          indent: { left: 360 * (depth + 1), hanging: 260 },
-          spacing: { after: 70, line: 320, lineRule: LineRuleType.AT_LEAST },
-          children: [
-            safeTextRun({ text: prefix, font: BODY_FONT, size: 22, color: '3F3F46' }),
-            ...bodyChildren,
-          ],
-        }),
-      );
+      if (checked === true || checked === false) {
+        const checkPrefix = checked ? '☑ ' : '☐ ';
+        out.push(
+          new Paragraph({
+            indent: { left: 360 * (depth + 1), hanging: 260 },
+            spacing: { after: 70, line: 320, lineRule: LineRuleType.AT_LEAST },
+            children: [
+              safeTextRun({ text: checkPrefix, font: BODY_FONT, size: 22, color: '3F3F46' }),
+              ...bodyChildren,
+            ],
+          }),
+        );
+      } else {
+        out.push(
+          new Paragraph({
+            numbering: isOrdered
+              ? { reference: ORDERED_LIST_REF, level: depth, instance: ensureOrderedInstance() }
+              : { reference: BULLET_LIST_REF, level: depth },
+            spacing: { after: 70, line: 320, lineRule: LineRuleType.AT_LEAST },
+            children: bodyChildren,
+          }),
+        );
+      }
     }
     return out;
   }
 
   const items = arrayField(block, 'items');
-  items.forEach((rawItem, index) => {
+  items.forEach((rawItem) => {
     const rawStr = typeof rawItem === 'string' ? rawItem : '';
     const leadingSpaces = rawStr.match(/^ +/)?.[0].length ?? 0;
     const depth = Math.min(5, Math.floor(leadingSpaces / 4));
     const trimmed = rawStr.trim().replace(/^–\s+/, '');
-    const prefix = depth > 0
-      ? bullets[depth % bullets.length]
-      : orderedTop
-        ? `${index + 1}. `
-        : '• ';
+    const isOrdered = depth === 0 && orderedTop;
     out.push(
       new Paragraph({
-        indent: { left: 360 * (depth + 1), hanging: 260 },
+        numbering: isOrdered
+          ? { reference: ORDERED_LIST_REF, level: depth, instance: ensureOrderedInstance() }
+          : { reference: BULLET_LIST_REF, level: depth },
         spacing: { after: 70, line: 320, lineRule: LineRuleType.AT_LEAST },
-        children: [
-          safeTextRun({ text: prefix, font: BODY_FONT, size: 22, color: '3F3F46' }),
-          ...buildFallbackInlineChildren(trimmed, { size: 22, color: '18181B' }),
-        ],
+        children: buildFallbackInlineChildren(trimmed, { size: 22, color: '18181B' }),
       }),
     );
   });
@@ -797,6 +987,7 @@ async function renderFlowBlocks(
   widthTwips: number,
   isEnglish: boolean,
   writer: Pick<NativeOfficeWriter, 'generateDocx'>,
+  allocateOrderedInstance: () => number,
 ): Promise<DocElement[]> {
   const children: DocElement[] = [];
   const headingSizes: Record<number, number> = { 1: 34, 2: 29, 3: 25, 4: 23, 5: 22, 6: 21 };
@@ -886,7 +1077,7 @@ async function renderFlowBlocks(
         children.push(new Paragraph({ spacing: { after: 90 }, children: [] }));
         break;
       case 'list':
-        children.push(...renderListBlock(block));
+        children.push(...renderListBlock(block, allocateOrderedInstance));
         break;
       case 'table':
         children.push(...renderDataTable(block, widthTwips));
@@ -1191,6 +1382,11 @@ async function generateRichDocxV2(
   const rawBlocks = arrayField(specObj, 'blocks');
 
   const children: DocElement[] = [];
+  let nextOrderedListInstance = 0;
+  const allocateOrderedInstance = (): number => {
+    nextOrderedListInstance += 1;
+    return nextOrderedListInstance;
+  };
 
   if (isCornell) {
     const totalW = 9386; // A4 11906 - 2 * 1260 twips (~165.5mm)
@@ -1261,7 +1457,9 @@ async function generateRichDocxV2(
 
       const renderedSectionNotes: DocElement[][] = [];
       for (const sec of sections) {
-        renderedSectionNotes.push(await renderFlowBlocks(sec.blocks, notesInnerW, isEnglish, writer));
+        renderedSectionNotes.push(
+          await renderFlowBlocks(sec.blocks, notesInnerW, isEnglish, writer, allocateOrderedInstance),
+        );
       }
 
       children.push(
@@ -1273,6 +1471,7 @@ async function generateRichDocxV2(
     children.push(buildCornellSummaryTable(summaryHeader, summaryPrompt, totalW));
 
     const doc = new Document({
+      numbering: buildDocumentNumbering(),
       sections: [
         {
           properties: {
@@ -1311,9 +1510,10 @@ async function generateRichDocxV2(
     );
   }
 
-  children.push(...(await renderFlowBlocks(rawBlocks, contentW, isEnglish, writer)));
+  children.push(...(await renderFlowBlocks(rawBlocks, contentW, isEnglish, writer, allocateOrderedInstance)));
 
   const doc = new Document({
+    numbering: buildDocumentNumbering(),
     sections: [
       {
         properties: {

@@ -12,7 +12,9 @@ import { sniffImageDimensions } from '../../../platform/native/office/docx.ts';
 import { createOfficeWriter } from '../../../platform/native/office/writer.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import media from '../index.ts';
-import { notesExportDocx, sanitizeXml10Text } from '../src/notes-export-docx.ts';
+import {
+  extractFirstPngFromDocxZip, notesExportDocx, sanitizeXml10Text,
+} from '../src/notes-export-docx.ts';
 import { unusedStorage } from './helpers/storage-double.ts';
 import { EMU_PER_TWIP, HANDOUT_CONTENT_W } from '../src/docx-handout.ts';
 import { readZipEntries } from '../src/zip.ts';
@@ -477,4 +479,151 @@ it('[P0-1] sanitizeXml10Text strips 0x00-0x1F, 0x7F, U+FFFE/U+FFFF, and lone sur
   const [loneXml] = unzip(loneSurrogateB64);
   expect(loneXml).toContain('孤立代理标题完成');
   expect(loneXml).toContain('正文片段正常');
+});
+
+it('[§0.3 P3] v2 lists emit standard OOXML word/numbering.xml and <w:numPr> with per-list ordered restart', async () => {
+  const spec = {
+    formatVersion: 2,
+    layout: 'standard',
+    locale: 'zh-CN',
+    title: 'OOXML 列表协议测试',
+    blocks: [
+      {
+        type: 'list',
+        ordered: false,
+        richItems: [
+          { text: '一级要点', depth: 0, ordered: false },
+          { text: '二级补充', depth: 1, ordered: false },
+        ],
+      },
+      {
+        type: 'list',
+        ordered: true,
+        richItems: [
+          { text: '第一步推导', depth: 0, ordered: true, index: 1 },
+          { text: '第二步验证', depth: 0, ordered: true, index: 2 },
+        ],
+      },
+      {
+        type: 'paragraph',
+        text: '分隔段落',
+      },
+      {
+        type: 'list',
+        ordered: true,
+        richItems: [
+          { text: '新列表重排第一步', depth: 0, ordered: true, index: 1 },
+          { text: '待办复选框保持显式标记', depth: 0, ordered: false, checked: true },
+        ],
+      },
+    ],
+  };
+
+  const b64 = await host.invoke('notes_export_docx', { spec }) as string;
+  const entries = readZipEntries(Buffer.from(b64, 'base64'))!;
+  const numberingEntry = entries.find((e) => e.name === 'word/numbering.xml');
+  expect(numberingEntry).toBeDefined();
+  const numberingXml = numberingEntry!.bytes.toString('utf8');
+  expect(numberingXml).toContain('<w:abstractNum');
+  expect(numberingXml).toContain('<w:num ');
+
+  const docXml = entries.find((e) => e.name === 'word/document.xml')!.bytes.toString('utf8');
+  expect(docXml).toContain('<w:numPr>');
+  expect(docXml).toContain('<w:ilvl w:val="0"/>');
+  expect(docXml).toContain('<w:ilvl w:val="1"/>');
+  // Literal fake bullet text runs are no longer emitted for standard bullets
+  expect(docXml).not.toContain('>• <');
+  // Two distinct ordered list instances produce separate w:numId values so numbering restarts
+  const numIds = [...docXml.matchAll(/<w:numId w:val="(\d+)"\/>/g)].map((m) => m[1]);
+  expect(new Set(numIds).size).toBeGreaterThanOrEqual(3);
+  // Checklist items still preserve visible check state
+  expect(docXml).toContain('☑ ');
+});
+
+it('[§0.2 P2] extractFirstPngFromDocxZip handles GP Bit 3 (0x0008) streaming Data Descriptor archives and rejects encrypted Bit 0', async () => {
+  const png = encodePngRgba(8, 5, rgba(8, 5));
+  const nameBuf = Buffer.from('word/media/image1.png', 'utf8');
+
+  const buildStreamingDataDescriptorZip = (options: { includeCentralDir: boolean; encrypted?: boolean }): Uint8Array => {
+    const flags = (options.encrypted ? 0x0001 : 0) | 0x0008;
+    const localHeader = Buffer.alloc(30 + nameBuf.length);
+    localHeader.writeUInt32LE(0x0403_4b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(flags, 6);
+    localHeader.writeUInt16LE(0, 8); // method 0 (store)
+    localHeader.writeUInt32LE(0, 14); // crc32 = 0 in local header under bit 3
+    localHeader.writeUInt32LE(0, 18); // compressedSize = 0 in local header under bit 3
+    localHeader.writeUInt32LE(0, 22); // uncompressedSize = 0 in local header under bit 3
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+    nameBuf.copy(localHeader, 30);
+
+    const dataDescriptor = Buffer.alloc(16);
+    dataDescriptor.writeUInt32LE(0x0807_4b50, 0);
+    dataDescriptor.writeUInt32LE(0x1234_5678, 4);
+    dataDescriptor.writeUInt32LE(png.byteLength, 8);
+    dataDescriptor.writeUInt32LE(png.byteLength, 12);
+
+    if (!options.includeCentralDir) {
+      return new Uint8Array(Buffer.concat([localHeader, Buffer.from(png), dataDescriptor]));
+    }
+
+    const centralOffset = localHeader.length + png.byteLength + dataDescriptor.length;
+    const centralHeader = Buffer.alloc(46 + nameBuf.length);
+    centralHeader.writeUInt32LE(0x0201_4b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(flags, 8);
+    centralHeader.writeUInt16LE(0, 10);
+    // Intentionally leave central compressedSize = 0 as well to exercise Data Descriptor resolution
+    centralHeader.writeUInt32LE(0, 20);
+    centralHeader.writeUInt32LE(png.byteLength, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt32LE(0, 42);
+    nameBuf.copy(centralHeader, 46);
+
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x0605_4b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(centralHeader.length, 12);
+    eocd.writeUInt32LE(centralOffset, 16);
+
+    return new Uint8Array(Buffer.concat([localHeader, Buffer.from(png), dataDescriptor, centralHeader, eocd]));
+  };
+
+  const withCd = await extractFirstPngFromDocxZip(buildStreamingDataDescriptorZip({ includeCentralDir: true }));
+  expect(withCd).not.toBeNull();
+  expect(withCd!.width).toBe(8);
+  expect(withCd!.height).toBe(5);
+
+  const localOnly = await extractFirstPngFromDocxZip(buildStreamingDataDescriptorZip({ includeCentralDir: false }));
+  expect(localOnly).not.toBeNull();
+  expect(localOnly!.width).toBe(8);
+  expect(localOnly!.height).toBe(5);
+
+  const encrypted = await extractFirstPngFromDocxZip(
+    buildStreamingDataDescriptorZip({ includeCentralDir: true, encrypted: true }),
+  );
+  expect(encrypted).toBeNull();
+
+  // End-to-end through notesExportDocx when writer emits a GP Bit 3 DOCX ZIP
+  const streamingDocxB64 = await notesExportDocx(
+    {
+      formatVersion: 2,
+      layout: 'standard',
+      title: 'Data Descriptor Image',
+      blocks: [{ type: 'image', data: `data:image/png;base64,${Buffer.from(png).toString('base64')}`, caption: 'Streamed PNG' }],
+    },
+    {
+      imageAsBase64: async () => '',
+      writer: () => ({
+        generateDocx: async () => buildStreamingDataDescriptorZip({ includeCentralDir: true }),
+      }),
+      warn: () => undefined,
+    },
+  );
+  const [streamedXml, streamedNames] = unzip(streamingDocxB64);
+  expect(hasPngMedia(streamedNames)).toBe(true);
+  expect(streamedXml).toContain('Streamed PNG');
 });

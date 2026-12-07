@@ -15,6 +15,8 @@ import { notesLog } from './log.ts';
 import { notesLocalRuntime } from '../src/local-runtime.ts';
 import { noteFormatRepository } from './format.ts';
 import { noteRevisionRepository, extractAssetRefs } from './revisions.ts';
+import { noteResourceRepos } from './resource-deps.ts';
+import { lookupVfsImageAsset } from '../../vfs-repos/api.ts';
 import { decodeJson } from './json.ts';
 import { vfsErrorDisplay } from './errors.ts';
 import { blocks, marker, roots } from '../src/structure.ts';
@@ -63,22 +65,18 @@ function collectVfsFolderSnapshot(conn: SqlExecutor): VfsFolderSnapshot {
     allFolderPaths: [],
     mountedNoteIds: new Set(),
   };
-  let tablesPresent = 0;
+  let snapshot: ReturnType<NonNullable<ReturnType<typeof noteResourceRepos>['folders']['readActiveFolderTreeSnapshot']>> | undefined;
   try {
-    tablesPresent = Number(conn.get<{ count: number }>(
-      "SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('folders','folder_items')",
-    )?.count ?? 0);
+    snapshot = noteResourceRepos().folders.readActiveFolderTreeSnapshot?.(conn, 'note');
   } catch (error) {
     notesLog.debugError('[notes] skipping VFS folder query on minimal schema', error);
     return empty;
   }
-  if (tablesPresent < 2) return empty;
+  if (snapshot === undefined || !snapshot.tablesPresent) return empty;
 
   const activeFolders = new Map<string, { parentId: string | null; title: string }>();
-  for (const row of conn.all<{ id: string; parent_id: string | null; title: string }>(
-    'SELECT id, parent_id, title FROM folders WHERE deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC',
-  )) {
-    activeFolders.set(row.id, { parentId: row.parent_id, title: row.title });
+  for (const row of snapshot.folders) {
+    activeFolders.set(row.id, { parentId: row.parentId, title: row.title });
   }
 
   const resolvedPathByFolderId = new Map<string, string | null>();
@@ -117,13 +115,11 @@ function collectVfsFolderSnapshot(conn: SqlExecutor): VfsFolderSnapshot {
 
   const noteFolderPaths = new Map<string, string>();
   const mountedNoteIds = new Set<string>();
-  for (const row of conn.all<{ item_id: string; folder_id: string | null }>(
-    "SELECT item_id, folder_id FROM folder_items WHERE item_type='note' AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC",
-  )) {
-    mountedNoteIds.add(row.item_id);
-    if (row.folder_id !== null && !noteFolderPaths.has(row.item_id)) {
-      const path = resolveFolderPath(row.folder_id);
-      if (path !== null) noteFolderPaths.set(row.item_id, path);
+  for (const row of snapshot.items) {
+    mountedNoteIds.add(row.itemId);
+    if (row.folderId !== null && !noteFolderPaths.has(row.itemId)) {
+      const path = resolveFolderPath(row.folderId);
+      if (path !== null) noteFolderPaths.set(row.itemId, path);
     }
   }
 
@@ -434,15 +430,17 @@ function resolveExportableVfsImages(
 ): { remap: Map<string, string>; attachments: AttachmentInternal[] } {
   const remap = new Map<string, string>();
   const attachments: AttachmentInternal[] = [];
-  let tablesPresent = 0;
+  if (uris.size === 0) return { remap, attachments };
+
+  let lookupAsset = lookupVfsImageAsset;
   try {
-    tablesPresent = Number(conn.get<{ count: number }>(
-      "SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('files','blobs')",
-    )?.count ?? 0);
+    const repoLookup = noteResourceRepos().files?.lookupVfsImageAsset;
+    if (typeof repoLookup === 'function') {
+      lookupAsset = repoLookup.bind(noteResourceRepos().files);
+    }
   } catch {
-    return { remap, attachments };
+    lookupAsset = lookupVfsImageAsset;
   }
-  if (tablesPresent < 2) return { remap, attachments };
 
   const blobsRoot = join(baseDir, 'vfs_blobs');
   let blobsCanonical: string | null = null;
@@ -458,41 +456,17 @@ function resolveExportableVfsImages(
   for (const uri of [...uris].sort()) {
     const fileId = uri.replace(/^vfs:\/\//i, '');
     if (!/^[A-Za-z0-9._-]{1,128}$/.test(fileId)) continue;
-    const row = conn.get<{
-      id: string;
-      resource_id: string | null;
-      blob_hash: string | null;
-      compressed_blob_hash: string | null;
-      file_name: string;
-      mime_type: string | null;
-    }>(
-      `SELECT id, resource_id, blob_hash, compressed_blob_hash, file_name, mime_type
-         FROM files
-        WHERE (id = ?1 OR resource_id = ?1) AND deleted_at IS NULL
-        ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END
-        LIMIT 1`,
-      [fileId],
-    );
-    if (row === undefined) continue;
-
-    const hashes = [row.blob_hash, row.compressed_blob_hash].filter(
-      (h): h is string => typeof h === 'string' && h.length > 0,
-    );
-    let blobRel: string | null = null;
-    let blobMime: string | null = null;
-    for (const hash of hashes) {
-      const b = conn.get<{ relative_path: string; mime_type: string | null }>(
-        'SELECT relative_path, mime_type FROM blobs WHERE hash = ?1',
-        [hash],
-      );
-      if (b !== undefined && typeof b.relative_path === 'string' && b.relative_path.length > 0) {
-        blobRel = b.relative_path;
-        blobMime = b.mime_type;
-        break;
-      }
+    let resolved: ReturnType<typeof lookupVfsImageAsset>;
+    try {
+      resolved = lookupAsset(conn, fileId, { probeTables: true });
+    } catch {
+      continue;
     }
+    if (resolved === null) continue;
 
-    const ext = inferWhitelistedVfsImageExt(blobRel ?? row.file_name, row.mime_type ?? blobMime);
+    const blobRel = resolved.blobRelativePath;
+    const blobMime = resolved.blobMimeType;
+    const ext = inferWhitelistedVfsImageExt(blobRel ?? resolved.fileName, resolved.mimeType ?? blobMime);
     if (ext === null) continue;
     const safeId = fileId.replace(/[^A-Za-z0-9_-]/g, '_');
     const archiveRel = `_global/vfs_export/${safeId}.${ext}`;
@@ -516,18 +490,14 @@ function resolveExportableVfsImages(
             }
             continue;
           }
-          } catch (error) {
-            notesLog.debugError('[notes] skipping inaccessible VFS blob during archive export', error);
-          }
+        } catch (error) {
+          notesLog.debugError('[notes] skipping inaccessible VFS blob during archive export', error);
+        }
       }
     }
 
-    if (typeof row.resource_id === 'string' && row.resource_id.length > 0) {
-      const resRow = conn.get<{ data: string | null }>(
-        'SELECT data FROM resources WHERE id = ?1',
-        [row.resource_id],
-      );
-      const rawData = typeof resRow?.data === 'string' ? rustTrim(resRow.data) : '';
+    if (typeof resolved.inlineData === 'string' && resolved.inlineData.length > 0) {
+      const rawData = rustTrim(resolved.inlineData);
       if (rawData.length > 0 && rawData.length <= Math.ceil(MAX_VFS_EXPORT_IMAGE_BYTES / 3) * 4 + 64) {
         const b64Idx = rawData.indexOf('base64,');
         const payload = rawData.startsWith('data:') && b64Idx >= 0 ? rawData.slice(b64Idx + 7) : rawData;

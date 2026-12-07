@@ -13,7 +13,7 @@ import { noteRevisionRepository } from './revisions.ts';
 import { noteResourceRepos, vfsRepoCall } from './resource-deps.ts';
 import { runWithoutChangeLogEcho } from '../../vfs-repos/api.ts';
 import { notesLog } from './log.ts';
-import { decodeJson } from './json.ts';
+import { decodeJson, decodeJsonExact } from './json.ts';
 import { charCount, rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
 import { nowEpochNanos, parseRfc3339, toRfc3339Opts } from '../../../platform/time/index.ts';
 
@@ -169,6 +169,41 @@ interface HitRow extends NoteRow { body: string }
 
 function hit(row: HitRow, keyword: string): [VfsNote, string | null] {
   return [rowToNote(row), makeSearchSnippet(row.body, keyword, 160)];
+}
+
+function sliceLimitOffset<T>(items: readonly T[], limit: number, offset = 0): T[] {
+  const start = Math.max(0, offset);
+  if (limit < 0) return items.slice(start);
+  if (limit === 0) return [];
+  return items.slice(start, start + limit);
+}
+
+function canonicalPropsEqual(existingRaw: string | null | undefined, normalizedRaw: string | null): boolean {
+  const leftRaw = existingRaw ?? null;
+  if (leftRaw === normalizedRaw) return true;
+  if (leftRaw === null || normalizedRaw === null) return false;
+  try {
+    const leftParsed = decodeJsonExact(leftRaw);
+    const rightParsed = decodeJsonExact(normalizedRaw);
+    if (
+      leftParsed === null
+      || rightParsed === null
+      || typeof leftParsed !== 'object'
+      || typeof rightParsed !== 'object'
+      || Array.isArray(leftParsed)
+      || Array.isArray(rightParsed)
+    ) {
+      return false;
+    }
+    const leftEntries = Object.entries(leftParsed as Record<string, unknown>);
+    const rightEntries = Object.entries(rightParsed as Record<string, unknown>);
+    if (leftEntries.length === 0 || leftEntries.length !== rightEntries.length) return false;
+    const cmp = ([a]: [string, unknown], [b]: [string, unknown]) => (a < b ? -1 : a > b ? 1 : 0);
+    return JSON.stringify(Object.fromEntries([...leftEntries].sort(cmp)))
+      === JSON.stringify(Object.fromEntries([...rightEntries].sort(cmp)));
+  } catch {
+    return false;
+  }
 }
 
 function sha256(content: string): string {
@@ -383,25 +418,19 @@ interface CatalogNoteEntry {
   folderLowers: string[];
 }
 
-function hasVfsFolderTables(conn: SqlExecutor): boolean {
-  try {
-    return Number(conn.get<{ count: number }>(
-      "SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('folders','folder_items')",
-    )?.count ?? 0) === 2;
-  } catch (error) {
-    notesLog.debugError('[VFS::NoteRepo] folder table probe failed', error);
-    return false;
-  }
-}
-
 function buildNoteFolderPathsMap(conn: SqlExecutor): Map<string, string[]> {
   const byNoteId = new Map<string, string[]>();
-  if (!hasVfsFolderTables(conn)) return byNoteId;
+  let snapshot: ReturnType<NonNullable<ReturnType<typeof noteResourceRepos>['folders']['readActiveFolderTreeSnapshot']>> | undefined;
+  try {
+    snapshot = noteResourceRepos().folders.readActiveFolderTreeSnapshot?.(conn, 'note');
+  } catch (error) {
+    notesLog.debugError('[VFS::NoteRepo] folder table probe failed', error);
+    return byNoteId;
+  }
+  if (snapshot === undefined || !snapshot.tablesPresent) return byNoteId;
   const activeFolders = new Map<string, { parentId: string | null; title: string }>();
-  for (const row of conn.all<{ id: string; parent_id: string | null; title: string }>(
-    'SELECT id, parent_id, title FROM folders WHERE deleted_at IS NULL',
-  )) {
-    activeFolders.set(row.id, { parentId: row.parent_id, title: rustTrim(row.title) });
+  for (const row of snapshot.folders) {
+    activeFolders.set(row.id, { parentId: row.parentId, title: rustTrim(row.title) });
   }
   const cache = new Map<string, string | null>();
   const resolveLower = (folderId: string): string | null => {
@@ -421,13 +450,11 @@ function buildNoteFolderPathsMap(conn: SqlExecutor): Map<string, string[]> {
     cache.set(folderId, joined);
     return joined;
   };
-  for (const row of conn.all<{ item_id: string; folder_id: string | null }>(
-    "SELECT item_id, folder_id FROM folder_items WHERE item_type='note' AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC",
-  )) {
-    const folderLower = row.folder_id === null ? '' : resolveLower(row.folder_id);
+  for (const row of snapshot.items) {
+    const folderLower = row.folderId === null ? '' : resolveLower(row.folderId);
     if (folderLower === null) continue;
-    const list = byNoteId.get(row.item_id);
-    if (list === undefined) byNoteId.set(row.item_id, [folderLower]);
+    const list = byNoteId.get(row.itemId);
+    if (list === undefined) byNoteId.set(row.itemId, [folderLower]);
     else if (!list.includes(folderLower)) list.push(folderLower);
   }
   return byNoteId;
@@ -525,28 +552,16 @@ function collectNoteUnresolvedMatchNorms(conn: SqlExecutor, note: VfsNote): stri
     const lower = rustTrim(alias).toLowerCase();
     if (lower.length > 0) norms.add(lower);
   }
-  if (titleLower.length > 0 && hasVfsFolderTables(conn)) {
-    for (const mount of conn.all<{ folder_id: string | null }>(
-      "SELECT folder_id FROM folder_items WHERE item_type='note' AND item_id=?1 AND deleted_at IS NULL",
-      [note.id],
-    )) {
-      if (mount.folder_id === null) continue;
-      const segments: string[] = [];
-      const visited = new Set<string>();
-      let cur: string | null = mount.folder_id;
-      let broken = false;
-      while (cur !== null) {
-        if (visited.has(cur)) { broken = true; break; }
-        visited.add(cur);
-        const folder: { parent_id: string | null; title: string } | undefined = conn.get(
-          'SELECT parent_id, title FROM folders WHERE id=?1 AND deleted_at IS NULL', [cur]);
-        if (folder === undefined) { broken = true; break; }
-        const seg = rustTrim(folder.title);
-        if (seg.length > 0) segments.push(seg.toLowerCase());
-        cur = folder.parent_id;
-      }
-      if (broken || segments.length === 0) continue;
-      segments.reverse();
+  if (titleLower.length > 0) {
+    let chains: string[][] = [];
+    try {
+      chains = noteResourceRepos().folders.listActiveItemAncestorTitles?.(conn, 'note', note.id) ?? [];
+    } catch (error) {
+      notesLog.debugError('[VFS::NoteRepo] folder ancestor lookup failed', error);
+      chains = [];
+    }
+    for (const chain of chains) {
+      const segments = chain.map((title) => rustTrim(title).toLowerCase()).filter((seg) => seg.length > 0);
       for (let i = 0; i < segments.length; i += 1) {
         norms.add(`${segments.slice(i).join('/')}/${titleLower}`);
       }
@@ -655,27 +670,25 @@ export const noteRepository = {
 
   getNoteContent(id: string, conn?: SqlExecutor): string | null {
     const executor = connection(conn);
-    const content = executor.get<{ data: string }>(
-      `SELECT r.data FROM notes n JOIN resources r ON n.resource_id=r.id
-       WHERE n.id=?1 AND n.deleted_at IS NULL`, [id]);
-    if (content !== undefined) return content.data;
     const note = executor.get<{ resource_id: string }>(
-      'SELECT id, resource_id FROM notes WHERE id=?1 AND deleted_at IS NULL', [id]);
-    if (note !== undefined) {
-      // note_repo.rs:1014-1020: a failed existence query counts as missing.
-      let exists = false;
-      try {
-        exists = executor.get<{ present: number }>(
-          'SELECT 1 AS present FROM resources WHERE id=?1', [note.resource_id]) !== undefined;
-      } catch (error) {
-        notesLog.debugError('[VFS::NoteRepo] resource existence check failed', error);
-      }
-      if (!exists) {
-        notesLog.warn(`[VFS::NoteRepo] Missing resource for note ${id} (resource_id: ${note.resource_id})`);
-        databaseFailure(`Missing resource for note ${id}`);
-      }
+      'SELECT resource_id FROM notes WHERE id=?1 AND deleted_at IS NULL',
+      [id],
+    );
+    if (note === undefined) return null;
+    // note_repo.rs:1014-1020: a failed resource lookup counts as missing.
+    let resource: { hash: string; data: string } | null = null;
+    try {
+      resource = vfsRepoCall(
+        () => noteResourceRepos().noteOwnerWrites.readResourceDataByIdWithConn(executor, note.resource_id),
+      );
+    } catch (error) {
+      notesLog.debugError('[VFS::NoteRepo] resource existence check failed', error);
     }
-    return null;
+    if (resource === null) {
+      notesLog.warn(`[VFS::NoteRepo] Missing resource for note ${id} (resource_id: ${note.resource_id})`);
+      databaseFailure(`Missing resource for note ${id}`);
+    }
+    return resource.data;
   },
 
   rewriteTagsWithoutTouchingUpdatedAtWithConn(conn: SqlExecutor, noteId: string, tagsJson: string): void {
@@ -790,53 +803,65 @@ export const noteRepository = {
       if (params.content !== undefined && params.content !== null && formatUpgrade === null) {
         noteFormatRepository.validateWriteCapabilities(conn, id, params.content, capabilities);
       }
-      noteRevisionRepository.snapshot(conn, id, 'baseline');
-      if (formatUpgrade !== null) noteFormatRepository.insert(conn, formatUpgrade);
-      const now = nextUpdatedAt(current.updatedAt);
-      let newResourceId: string | null = null;
+      let contentHashChanged = false;
+      let contentBodyChanged = false;
+      let newHash = '';
       if (params.content !== undefined && params.content !== null) {
-        const newHash = computeHashWithSalt(params.content, id);
-        const currentResource = conn.get<{ id: string; hash: string }>(
-          'SELECT id, hash FROM resources WHERE id=?1', [current.resourceId]);
-        if (currentResource === undefined) notFound('Resource', current.resourceId);
-        if (newHash !== currentResource.hash && sha256(params.content) !== currentResource.hash) {
-          newResourceId = createOrReuse(conn, 'note', params.content, newHash, id, 'notes').resourceId;
-        }
+        newHash = computeHashWithSalt(params.content, id);
+        const currentResource = vfsRepoCall(
+          () => noteResourceRepos().noteOwnerWrites.readResourceDataByIdWithConn(conn, current.resourceId),
+        );
+        if (currentResource === null) notFound('Resource', current.resourceId);
+        contentHashChanged = newHash !== currentResource.hash && sha256(params.content) !== currentResource.hash;
+        contentBodyChanged = contentHashChanged || params.content !== currentResource.data;
       }
       const newTitle = params.title ?? current.title;
       const newTags = params.tags ?? current.tags;
       const tagsJson = JSON.stringify(newTags);
-      const finalResourceId = newResourceId ?? current.resourceId;
-      const expected = params.expectedUpdatedAt == null ? null : rustTrim(params.expectedUpdatedAt) || null;
-      const changed = expected !== null
-        ? conn.run('UPDATE notes SET resource_id=?1, title=?2, tags=?3, updated_at=?4 WHERE id=?5 AND deleted_at IS NULL AND updated_at=?6',
-          [finalResourceId, newTitle, tagsJson, now, id, expected]).changes
-        : conn.run('UPDATE notes SET resource_id=?1, title=?2, tags=?3, updated_at=?4 WHERE id=?5 AND deleted_at IS NULL',
-          [finalResourceId, newTitle, tagsJson, now, id]).changes;
-      if (changed === 0) {
-        if (expected !== null) throw new NoteDocumentError('conflict', 'The note has been updated elsewhere, please refresh.', 'notes.conflict');
-        notFound('Note', id);
-      }
-      if (newResourceId !== null && current.resourceId !== finalResourceId) {
-        conn.run('UPDATE note_learning_relations SET resource_id=?1, revision=revision+1, updated_at=?2 WHERE resource_id=?3 AND invalidated_at IS NULL AND NOT EXISTS (SELECT 1 FROM notes WHERE resource_id=?3)',
-          [finalResourceId, now, current.resourceId]);
-        const refs = conn.get<{ count: number }>('SELECT COUNT(*) AS count FROM notes WHERE resource_id=?1', [current.resourceId]);
-        if (Number(refs?.count ?? 0) === 0) {
-          purgeIndexArtifacts(conn, current.resourceId);
-          vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.purgeNoteResourceRowWithConn(conn, current.resourceId));
-          notesLog.debug(`[VFS::NoteRepo] Deleted superseded resource ${current.resourceId} for note ${id}`);
+      const titleChanged = newTitle !== current.title;
+      const tagsChanged = tagsJson !== JSON.stringify(current.tags);
+      if (formatUpgrade === null && !contentBodyChanged && !titleChanged && !tagsChanged) {
+        updated = current;
+      } else {
+        noteRevisionRepository.snapshot(conn, id, 'baseline');
+        if (formatUpgrade !== null) noteFormatRepository.insert(conn, formatUpgrade);
+        const now = nextUpdatedAt(current.updatedAt);
+        let newResourceId: string | null = null;
+        if (contentHashChanged && params.content !== undefined && params.content !== null) {
+          newResourceId = createOrReuse(conn, 'note', params.content, newHash, id, 'notes').resourceId;
         }
+        const finalResourceId = newResourceId ?? current.resourceId;
+        const expected = params.expectedUpdatedAt == null ? null : rustTrim(params.expectedUpdatedAt) || null;
+        const changed = expected !== null
+          ? conn.run('UPDATE notes SET resource_id=?1, title=?2, tags=?3, updated_at=?4 WHERE id=?5 AND deleted_at IS NULL AND updated_at=?6',
+            [finalResourceId, newTitle, tagsJson, now, id, expected]).changes
+          : conn.run('UPDATE notes SET resource_id=?1, title=?2, tags=?3, updated_at=?4 WHERE id=?5 AND deleted_at IS NULL',
+            [finalResourceId, newTitle, tagsJson, now, id]).changes;
+        if (changed === 0) {
+          if (expected !== null) throw new NoteDocumentError('conflict', 'The note has been updated elsewhere, please refresh.', 'notes.conflict');
+          notFound('Note', id);
+        }
+        if (newResourceId !== null && current.resourceId !== finalResourceId) {
+          conn.run('UPDATE note_learning_relations SET resource_id=?1, revision=revision+1, updated_at=?2 WHERE resource_id=?3 AND invalidated_at IS NULL AND NOT EXISTS (SELECT 1 FROM notes WHERE resource_id=?3)',
+            [finalResourceId, now, current.resourceId]);
+          const refs = conn.get<{ count: number }>('SELECT COUNT(*) AS count FROM notes WHERE resource_id=?1', [current.resourceId]);
+          if (Number(refs?.count ?? 0) === 0) {
+            purgeIndexArtifacts(conn, current.resourceId);
+            vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.purgeNoteResourceRowWithConn(conn, current.resourceId));
+            notesLog.debug(`[VFS::NoteRepo] Deleted superseded resource ${current.resourceId} for note ${id}`);
+          }
+        }
+        if (newResourceId !== null && params.content !== undefined && params.content !== null) {
+          this.replaceNoteLinks(conn, id, extractNoteLinks(params.content));
+        }
+        noteRevisionRepository.snapshot(conn, id, formatUpgrade !== null ? 'format_migration' : 'edit');
+        noteRelationRepository.invalidateMissingBlocks(conn, id);
+        updated = {
+          id, resourceId: finalResourceId, title: newTitle, tags: newTags,
+          isFavorite: current.isFavorite, createdAt: current.createdAt, updatedAt: now,
+          deletedAt: null, props: current.props,
+        };
       }
-      if (newResourceId !== null && params.content !== undefined && params.content !== null) {
-        this.replaceNoteLinks(conn, id, extractNoteLinks(params.content));
-      }
-      noteRevisionRepository.snapshot(conn, id, formatUpgrade !== null ? 'format_migration' : 'edit');
-      noteRelationRepository.invalidateMissingBlocks(conn, id);
-      updated = {
-        id, resourceId: finalResourceId, title: newTitle, tags: newTags,
-        isFavorite: current.isFavorite, createdAt: current.createdAt, updatedAt: now,
-        deletedAt: null, props: current.props,
-      };
     } catch (error) {
       try {
         conn.exec('ROLLBACK TO update_note; RELEASE update_note');
@@ -862,7 +887,28 @@ export const noteRepository = {
 
   updateNoteMetadataWithConn(conn: SqlExecutor, id: string, update: NoteMetadataUpdate): VfsNote {
     return noteRevisionRepository.transaction(conn, () => {
-      const documentUpdate = update.title != null || update.tags != null || update.props !== undefined;
+      if (update.title !== undefined && update.title !== null) validateTitle(update.title);
+      if (update.tags !== undefined && update.tags !== null) validateTags(update.tags);
+      const normalized = update.props === undefined ? undefined : normalizeNoteProps(update.props);
+      const row = conn.get<NoteRow>(
+        `SELECT id, resource_id, title, tags, is_favorite, created_at, updated_at, deleted_at, props
+         FROM notes WHERE id=?1 AND deleted_at IS NULL`,
+        [id],
+      );
+      if (row === undefined) notFound('Note', id);
+      const current = rowToNote(row);
+      const expected = update.expectedUpdatedAt == null ? null : rustTrim(update.expectedUpdatedAt) || null;
+      if (expected !== null && expected !== current.updatedAt) {
+        throw new NoteDocumentError('conflict', 'The note has been updated elsewhere, please refresh.', 'notes.conflict');
+      }
+      const titleChanged = update.title != null && update.title !== current.title;
+      const tagsChanged = update.tags != null && JSON.stringify(update.tags) !== JSON.stringify(current.tags);
+      const favoriteChanged = update.isFavorite != null && update.isFavorite !== current.isFavorite;
+      const propsChanged = normalized !== undefined && !canonicalPropsEqual(row.props, normalized.raw);
+      if (!titleChanged && !tagsChanged && !favoriteChanged && !propsChanged) {
+        return current;
+      }
+      const documentUpdate = titleChanged || tagsChanged || propsChanged;
       if (documentUpdate) noteRevisionRepository.snapshot(conn, id, 'baseline');
       const note = this.updateNoteMetadataUncommitted(conn, id, update);
       if (documentUpdate) noteRevisionRepository.snapshot(conn, id, 'metadata');
@@ -874,13 +920,22 @@ export const noteRepository = {
     if (update.title !== undefined && update.title !== null) validateTitle(update.title);
     if (update.tags !== undefined && update.tags !== null) validateTags(update.tags);
     const normalized = update.props === undefined ? undefined : normalizeNoteProps(update.props);
-    const current = this.getNote(id, conn);
-    if (current === null) notFound('Note', id);
+    const row = conn.get<NoteRow>(
+      `SELECT id, resource_id, title, tags, is_favorite, created_at, updated_at, deleted_at, props
+       FROM notes WHERE id=?1 AND deleted_at IS NULL`,
+      [id],
+    );
+    if (row === undefined) notFound('Note', id);
+    const current = rowToNote(row);
     const expected = update.expectedUpdatedAt == null ? null : rustTrim(update.expectedUpdatedAt) || null;
     if (expected !== null && expected !== current.updatedAt) {
       throw new NoteDocumentError('conflict', 'The note has been updated elsewhere, please refresh.', 'notes.conflict');
     }
-    if (update.title == null && update.tags == null && update.isFavorite == null && normalized === undefined) return current;
+    const titleChanged = update.title != null && update.title !== current.title;
+    const tagsChanged = update.tags != null && JSON.stringify(update.tags) !== JSON.stringify(current.tags);
+    const favoriteChanged = update.isFavorite != null && update.isFavorite !== current.isFavorite;
+    const propsChanged = normalized !== undefined && !canonicalPropsEqual(row.props, normalized.raw);
+    if (!titleChanged && !tagsChanged && !favoriteChanged && !propsChanged) return current;
     const now = nextUpdatedAt(current.updatedAt);
     const assignments: string[] = [];
     const values: SqlParam[] = [];
@@ -888,10 +943,10 @@ export const noteRepository = {
       values.push(value);
       assignments.push(`${column} = ?${values.length}`);
     };
-    if (update.title != null) push('title', update.title);
-    if (update.tags != null) push('tags', JSON.stringify(update.tags));
-    if (update.isFavorite != null) push('is_favorite', update.isFavorite ? 1 : 0);
-    if (normalized !== undefined) push('props', normalized.raw);
+    if (titleChanged && update.title != null) push('title', update.title);
+    if (tagsChanged && update.tags != null) push('tags', JSON.stringify(update.tags));
+    if (favoriteChanged && update.isFavorite != null) push('is_favorite', update.isFavorite ? 1 : 0);
+    if (propsChanged && normalized !== undefined) push('props', normalized.raw);
     push('updated_at', now);
     values.push(id);
     let sql = `UPDATE notes SET ${assignments.join(', ')} WHERE id = ?${values.length} AND deleted_at IS NULL`;
@@ -921,11 +976,27 @@ export const noteRepository = {
     }
     if (search !== null) {
       const pattern = `%${escapeLikePattern(search)}%`;
-      return executor.all<NoteRow>(
-        `SELECT n.id, n.resource_id, n.title, n.tags, n.is_favorite, n.created_at, n.updated_at, n.deleted_at, n.props
-         FROM notes n WHERE n.deleted_at IS NULL
-           AND (n.title LIKE ?1 ESCAPE '\\' OR EXISTS (SELECT 1 FROM resources r WHERE r.id=n.resource_id AND r.data LIKE ?1 ESCAPE '\\'))
-         ORDER BY CASE WHEN n.title LIKE ?1 ESCAPE '\\' THEN 0 ELSE 1 END, n.updated_at DESC LIMIT ?2 OFFSET ?3`, [pattern, limit, offset]).map(rowToNote);
+      const titleMatchIds = new Set(
+        executor.all<{ id: string }>(
+          "SELECT id FROM notes WHERE deleted_at IS NULL AND title LIKE ?1 ESCAPE '\\'",
+          [pattern],
+        ).map((row) => row.id),
+      );
+      const bodyResourceIds = vfsRepoCall(
+        () => noteResourceRepos().noteOwnerWrites.findResourceIdsByDataLikeWithConn(executor, pattern),
+      );
+      if (titleMatchIds.size === 0 && bodyResourceIds.size === 0) return [];
+      const activeRows = executor.all<NoteRow>(
+        `SELECT id, resource_id, title, tags, is_favorite, created_at, updated_at, deleted_at, props
+         FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC`,
+      );
+      const titleHits: NoteRow[] = [];
+      const bodyHits: NoteRow[] = [];
+      for (const row of activeRows) {
+        if (titleMatchIds.has(row.id)) titleHits.push(row);
+        else if (bodyResourceIds.has(row.resource_id)) bodyHits.push(row);
+      }
+      return sliceLimitOffset([...titleHits, ...bodyHits], limit, offset).map(rowToNote);
     }
     return executor.all<NoteRow>(
       `SELECT id, resource_id, title, tags, is_favorite, created_at, updated_at, deleted_at, props
@@ -955,25 +1026,53 @@ export const noteRepository = {
     const match = buildFtsMatchQuery(trimmed);
     if (match !== null) {
       try {
-        const rows = executor.all<HitRow>(
-          `SELECT n.id, n.resource_id, n.title, n.tags, n.is_favorite, n.created_at, n.updated_at, n.deleted_at,
-             COALESCE(r.data, '') AS body, n.props
+        const rows = executor.all<NoteRow>(
+          `SELECT n.id, n.resource_id, n.title, n.tags, n.is_favorite, n.created_at, n.updated_at, n.deleted_at, n.props
            FROM notes_fts JOIN notes n ON n.rowid = notes_fts.rowid
-           LEFT JOIN resources r ON r.id = n.resource_id
            WHERE notes_fts MATCH ?1 AND n.deleted_at IS NULL
            ORDER BY bm25(notes_fts, 5.0, 1.0), n.updated_at DESC, n.id ASC LIMIT ?2`, [match, limit]);
-        if (rows.length > 0) return rows.map((row) => hit(row, trimmed));
+        if (rows.length > 0) {
+          const dataMap = vfsRepoCall(
+            () => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(
+              executor,
+              rows.map((row) => row.resource_id),
+            ),
+          );
+          return rows.map((row) => hit({ ...row, body: dataMap.get(row.resource_id) ?? '' }, trimmed));
+        }
       } catch (error) {
         notesLog.warn(`[VFS::NoteRepo] FTS search failed (${String(error)}), falling back to LIKE`);
       }
     }
     const pattern = `%${escapeLikePattern(trimmed)}%`;
-    return executor.all<HitRow>(
-      `SELECT n.id, n.resource_id, n.title, n.tags, n.is_favorite, n.created_at, n.updated_at, n.deleted_at,
-         COALESCE(r.data, '') AS body, n.props
-       FROM notes n LEFT JOIN resources r ON r.id=n.resource_id
-       WHERE n.deleted_at IS NULL AND (n.title LIKE ?1 ESCAPE '\\' OR COALESCE(r.data, '') LIKE ?1 ESCAPE '\\')
-       ORDER BY CASE WHEN n.title LIKE ?1 ESCAPE '\\' THEN 0 ELSE 1 END, n.updated_at DESC LIMIT ?2`, [pattern, limit]).map((row) => hit(row, trimmed));
+    const titleMatchIds = new Set(
+      executor.all<{ id: string }>(
+        "SELECT id FROM notes WHERE deleted_at IS NULL AND title LIKE ?1 ESCAPE '\\'",
+        [pattern],
+      ).map((row) => row.id),
+    );
+    const bodyResourceIds = vfsRepoCall(
+      () => noteResourceRepos().noteOwnerWrites.findResourceIdsByDataLikeWithConn(executor, pattern),
+    );
+    if (titleMatchIds.size === 0 && bodyResourceIds.size === 0) return [];
+    const activeRows = executor.all<NoteRow>(
+      `SELECT id, resource_id, title, tags, is_favorite, created_at, updated_at, deleted_at, props
+       FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC`,
+    );
+    const titleHits: NoteRow[] = [];
+    const bodyHits: NoteRow[] = [];
+    for (const row of activeRows) {
+      if (titleMatchIds.has(row.id)) titleHits.push(row);
+      else if (bodyResourceIds.has(row.resource_id)) bodyHits.push(row);
+    }
+    const limited = sliceLimitOffset([...titleHits, ...bodyHits], limit);
+    const dataMap = vfsRepoCall(
+      () => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(
+        executor,
+        limited.map((row) => row.resource_id),
+      ),
+    );
+    return limited.map((row) => hit({ ...row, body: dataMap.get(row.resource_id) ?? '' }, trimmed));
   },
 
   searchNotesByTags(keyword: string | null, tags: readonly string[], limit: number, conn?: SqlExecutor): Array<[VfsNote, string | null]> {
@@ -984,32 +1083,63 @@ export const noteRepository = {
     }
     const trimmedKeyword = keyword === null ? null : rustTrim(keyword) || null;
     const placeholders = lowered.map(() => '?').join(',');
-    let sql = `SELECT n.id, n.resource_id, n.title, n.tags, n.is_favorite, n.created_at, n.updated_at, n.deleted_at,
-        COALESCE(r.data, '') AS body, n.props
-      FROM notes n JOIN note_tags nt ON nt.note_id=n.id LEFT JOIN resources r ON r.id=n.resource_id
-      WHERE n.deleted_at IS NULL AND LOWER(nt.tag) IN (${placeholders})`;
-    const values: SqlParam[] = [...lowered];
-    let titleFallbackPattern: string | null = null;
-    if (trimmedKeyword !== null) {
-      const match = buildFtsMatchQuery(trimmedKeyword);
+    const snippetKeyword = trimmedKeyword ?? '';
+    const match = trimmedKeyword === null ? null : buildFtsMatchQuery(trimmedKeyword);
+    if (trimmedKeyword === null || match !== null) {
+      let sql = `SELECT n.id, n.resource_id, n.title, n.tags, n.is_favorite, n.created_at, n.updated_at, n.deleted_at, n.props
+        FROM notes n JOIN note_tags nt ON nt.note_id=n.id
+        WHERE n.deleted_at IS NULL AND LOWER(nt.tag) IN (${placeholders})`;
+      const values: SqlParam[] = [...lowered];
       if (match !== null) {
         sql += ' AND n.rowid IN (SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?)';
         values.push(match);
-      } else {
-        const pattern = `%${escapeLikePattern(trimmedKeyword)}%`;
-        sql += " AND (n.title LIKE ? ESCAPE '\\' OR COALESCE(r.data, '') LIKE ? ESCAPE '\\')";
-        values.push(pattern, pattern);
-        titleFallbackPattern = pattern;
       }
+      sql += ' GROUP BY n.id HAVING COUNT(DISTINCT LOWER(nt.tag)) = ? ORDER BY n.updated_at DESC, n.id ASC LIMIT ?';
+      values.push(lowered.length, limit);
+      const rows = executor.all<NoteRow>(sql, values);
+      if (rows.length === 0) return [];
+      const dataMap = vfsRepoCall(
+        () => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(
+          executor,
+          rows.map((row) => row.resource_id),
+        ),
+      );
+      return rows.map((row) => hit({ ...row, body: dataMap.get(row.resource_id) ?? '' }, snippetKeyword));
     }
-    sql += titleFallbackPattern === null
-      ? ' GROUP BY n.id HAVING COUNT(DISTINCT LOWER(nt.tag)) = ? ORDER BY n.updated_at DESC, n.id ASC LIMIT ?'
-      : " GROUP BY n.id HAVING COUNT(DISTINCT LOWER(nt.tag)) = ? ORDER BY CASE WHEN n.title LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END, n.updated_at DESC, n.id ASC LIMIT ?";
-    values.push(lowered.length);
-    if (titleFallbackPattern !== null) values.push(titleFallbackPattern);
-    values.push(limit);
-    const snippetKeyword = trimmedKeyword ?? '';
-    return executor.all<HitRow>(sql, values).map((row) => hit(row, snippetKeyword));
+
+    const pattern = `%${escapeLikePattern(trimmedKeyword)}%`;
+    const titleMatchIds = new Set(
+      executor.all<{ id: string }>(
+        "SELECT id FROM notes WHERE deleted_at IS NULL AND title LIKE ?1 ESCAPE '\\'",
+        [pattern],
+      ).map((row) => row.id),
+    );
+    const bodyResourceIds = vfsRepoCall(
+      () => noteResourceRepos().noteOwnerWrites.findResourceIdsByDataLikeWithConn(executor, pattern),
+    );
+    if (titleMatchIds.size === 0 && bodyResourceIds.size === 0) return [];
+    const candidateRows = executor.all<NoteRow>(
+      `SELECT n.id, n.resource_id, n.title, n.tags, n.is_favorite, n.created_at, n.updated_at, n.deleted_at, n.props
+         FROM notes n JOIN note_tags nt ON nt.note_id=n.id
+        WHERE n.deleted_at IS NULL AND LOWER(nt.tag) IN (${placeholders})
+        GROUP BY n.id HAVING COUNT(DISTINCT LOWER(nt.tag)) = ?
+        ORDER BY n.updated_at DESC, n.id ASC`,
+      [...lowered, lowered.length],
+    );
+    const titleHits: NoteRow[] = [];
+    const bodyHits: NoteRow[] = [];
+    for (const row of candidateRows) {
+      if (titleMatchIds.has(row.id)) titleHits.push(row);
+      else if (bodyResourceIds.has(row.resource_id)) bodyHits.push(row);
+    }
+    const limited = sliceLimitOffset([...titleHits, ...bodyHits], limit);
+    const dataMap = vfsRepoCall(
+      () => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(
+        executor,
+        limited.map((row) => row.resource_id),
+      ),
+    );
+    return limited.map((row) => hit({ ...row, body: dataMap.get(row.resource_id) ?? '' }, snippetKeyword));
   },
 
   noteIdsWithAllTags(tags: readonly string[], conn?: SqlExecutor): string[] {
@@ -1242,8 +1372,8 @@ export const noteRepository = {
       if (deleted === 0) databaseFailure(`Note record disappeared during deletion: ${id}. This may indicate a race condition.`);
       noteRevisionRepository.discardUnpublishedHistoryLogs(conn);
       const resourceIds = new Set<string>([note.resourceId]);
-      for (const row of conn.all<{ id: string }>("SELECT id FROM resources WHERE source_id=?1 AND source_table='notes'", [id])) {
-        resourceIds.add(row.id);
+      for (const resId of vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.listNoteResourceIdsByNoteIdWithConn(conn, id))) {
+        resourceIds.add(resId);
       }
       for (const resourceId of resourceIds) {
         const refs = conn.get<{ count: number }>('SELECT COUNT(*) AS count FROM notes WHERE resource_id=?1', [resourceId]);
@@ -1296,11 +1426,16 @@ export const noteRepository = {
 
   setFavorite(id: string, favorite: boolean, conn?: SqlExecutor): void {
     const executor = connection(conn);
-    const current = executor.get<{ updated_at: string }>('SELECT updated_at FROM notes WHERE id=?1', [id]);
+    const current = executor.get<{ is_favorite: number; updated_at: string }>(
+      'SELECT is_favorite, updated_at FROM notes WHERE id=?1',
+      [id],
+    );
     if (current === undefined) return;
+    const nextFavorite = favorite ? 1 : 0;
+    if (Number(current.is_favorite) === nextFavorite) return;
     const nextTs = nextUpdatedAt(current.updated_at);
     executor.run('UPDATE notes SET is_favorite=?1, updated_at=?2 WHERE id=?3',
-      [favorite ? 1 : 0, nextTs, id]);
+      [nextFavorite, nextTs, id]);
   },
 
   listDeletedNotes(limit: number, offset: number, conn?: SqlExecutor): VfsNote[] {
@@ -1353,12 +1488,39 @@ export const noteRepository = {
   },
 
   listNotesByFolder(folderId: string | null, limit: number, offset: number, conn?: SqlExecutor): VfsNote[] {
-    return connection(conn).all<NoteRow>(
-      `SELECT n.id, n.resource_id, n.title, n.tags, n.is_favorite, n.created_at, n.updated_at, n.deleted_at, n.props
-       FROM notes n JOIN folder_items fi ON fi.item_type='note' AND fi.item_id=n.id
-       WHERE fi.folder_id IS ?1 AND n.deleted_at IS NULL AND fi.deleted_at IS NULL
-       GROUP BY n.id ORDER BY MIN(fi.sort_order) ASC, n.updated_at DESC LIMIT ?2 OFFSET ?3`,
-      [folderId, limit, offset]).map(rowToNote);
+    const executor = connection(conn);
+    const placements = vfsRepoCall(
+      () => noteResourceRepos().folders.listActiveItemOrderByFolder?.(executor, 'note', folderId),
+    ) ?? [];
+    if (placements.length === 0) return [];
+    const orderById = new Map<string, number>();
+    for (const item of placements) orderById.set(item.itemId, item.minSortOrder);
+    const rowsById = new Map<string, NoteRow>();
+    const ids = placements.map((item) => item.itemId);
+    const CHUNK = 200;
+    for (let start = 0; start < ids.length; start += CHUNK) {
+      const chunk = ids.slice(start, start + CHUNK);
+      const placeholders = chunk.map(() => '?').join(', ');
+      for (const row of executor.all<NoteRow>(
+        `SELECT id, resource_id, title, tags, is_favorite, created_at, updated_at, deleted_at, props
+           FROM notes
+          WHERE id IN (${placeholders}) AND deleted_at IS NULL`,
+        chunk,
+      )) {
+        rowsById.set(row.id, row);
+      }
+    }
+    const orderedRows = placements
+      .flatMap((item) => {
+        const row = rowsById.get(item.itemId);
+        return row === undefined ? [] : [row];
+      })
+      .sort((a, b) => {
+        const orderDiff = (orderById.get(a.id) ?? 0) - (orderById.get(b.id) ?? 0);
+        if (orderDiff !== 0) return orderDiff;
+        return a.updated_at > b.updated_at ? -1 : a.updated_at < b.updated_at ? 1 : 0;
+      });
+    return sliceLimitOffset(orderedRows, limit, offset).map(rowToNote);
   },
 
   getNoteLocation(id: string, conn?: SqlExecutor): ResourceLocation | null {
@@ -1533,16 +1695,25 @@ export const noteRepository = {
     let noteCount = 0;
     let linkCount = 0;
     for (;;) {
-      const batch = executor.all<{ id: string; content: string }>(
-        `SELECT n.id, COALESCE(r.data, '') AS content FROM notes n LEFT JOIN resources r ON r.id=n.resource_id
-         WHERE n.deleted_at IS NULL AND n.id > ?1 ORDER BY n.id ASC LIMIT ?2`, [lastId, size]);
-      if (batch.length === 0) break;
+      const noteRows = executor.all<{ id: string; resource_id: string }>(
+        'SELECT id, resource_id FROM notes WHERE deleted_at IS NULL AND id > ?1 ORDER BY id ASC LIMIT ?2',
+        [lastId, size],
+      );
+      if (noteRows.length === 0) break;
+      const dataMap = vfsRepoCall(
+        () => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(
+          executor,
+          noteRows.map((row) => row.resource_id),
+        ),
+      );
       // Rust uses BEGIN IMMEDIATE per batch (not a savepoint): the rebuild owns
       // its connection and must take the write lock before parsing the batch.
       executor.exec('BEGIN IMMEDIATE');
       try {
         let written = 0;
-        for (const item of batch) written += this.replaceNoteLinks(executor, item.id, extractNoteLinks(item.content));
+        for (const item of noteRows) {
+          written += this.replaceNoteLinks(executor, item.id, extractNoteLinks(dataMap.get(item.resource_id) ?? ''));
+        }
         executor.exec('COMMIT');
         linkCount += written;
       } catch (error) {
@@ -1553,16 +1724,17 @@ export const noteRepository = {
         }
         throw error;
       }
-      noteCount += batch.length;
-      lastId = batch[batch.length - 1]!.id;
+      noteCount += noteRows.length;
+      lastId = noteRows[noteRows.length - 1]!.id;
     }
     return { noteCount, linkCount };
   },
 
   backfillNoteLinksOnce(batchSize: number): boolean {
     const executor = connection();
-    const done = executor.get<{ value: string }>("SELECT value FROM vfs_indexing_config WHERE key='maintenance.note_links_backfill_done'");
-    if (done?.value === 'true') return false;
+    if (vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.isNoteLinksBackfillDoneWithConn(executor))) {
+      return false;
+    }
     const { noteCount, linkCount } = this.rebuildNoteLinks(batchSize);
     vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.markNoteLinksBackfillDoneWithConn(executor, Date.now()));
     notesLog.info(`[VFS::NoteRepo] One-time note links backfill done: ${noteCount} notes, ${linkCount} links`);

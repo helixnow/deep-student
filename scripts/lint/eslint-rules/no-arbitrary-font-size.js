@@ -13,9 +13,9 @@
  *   - 显式走 token 的任意值：text-[length:var(--font-size-ui)]
  *
  * @example
- * // ❌ 错误
+ * // 错误
  * <span className="text-[13px]" />
- * // ✅ 正确
+ * // 正确
  * <span className="text-ui" />
  */
 
@@ -33,8 +33,8 @@ export default {
     },
     messages: {
       noArbitraryFontSize:
-        '❌ 禁止硬编码字号 "{{value}}"。它不参与设置里的界面字号缩放（--font-size-scale）。'
-        + '请改用字号 token 类（text-2xs/xs/sm/base/md/lg/ui/caption，见 tailwind.config.js fontSize），'
+        '禁止硬编码字号 "{{value}}"。它不参与设置里的界面字号缩放（--font-size-scale）。'
+        + '请改用字号 token 类（text-2xs/xs/sm/base/md/lg/ui/caption，见 docs/frontend/README.md），'
         + '确需任意值时写 text-[length:var(--font-size-*)]。',
     },
     schema: [],

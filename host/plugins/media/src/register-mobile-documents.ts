@@ -167,32 +167,32 @@ export function registerMobileDocuments(ctx: Context) {
     const vfsMatch = /^vfs:\/\/([A-Za-z0-9._-]{1,128})$/i.exec(trimmed);
     if (vfsMatch !== null) {
       const database = ctx.get('vfsDatabase') as VfsDatabase | undefined;
-      if (!database) throw new Error('VFS database not configured');
+      if (!database) throw new Error('图片资源库尚未就绪，暂时无法读取笔记图片');
       const record = resolveVfsImageLookup(database.getConnSafe(), vfsMatch[1]!);
-      if (!record) throw new Error(`VFS image not found: ${vfsMatch[1]}`);
+      if (!record) throw new Error(`未找到笔记中的图片: ${vfsMatch[1]}`);
       const allowedMimes = new Set(Object.values(IMAGE_MIME));
       const explicitMime = (record.mimeType ?? record.blobMimeType ?? '').trim().toLowerCase();
       const mime = allowedMimes.has(explicitMime)
         ? explicitMime
         : IMAGE_MIME[posix.extname(record.blobRelativePath ?? record.fileName).toLowerCase()];
-      if (!mime) throw new Error('Unsupported VFS note image format');
+      if (!mime) throw new Error('暂不支持导出该图片格式');
       if (record.blobRelativePath !== null) {
         const rel = record.blobRelativePath.replaceAll('\\', '/');
         if (rel === '' || rel.startsWith('/') || rel.split('/').includes('..')) {
-          throw new Error('Unsafe VFS blob relative path');
+          throw new Error('图片相对路径不安全，已拒绝读取');
         }
         const bytes = await files().scope(database.blobsDir()).readBytes(rel, { maxBytes: MAX_DOCUMENT_BYTES });
         return `data:${mime};base64,${toBase64(bytes)}`;
       }
       if (record.inlineData !== null) {
         if (record.inlineData.length > Math.ceil(MAX_DOCUMENT_BYTES / 3) * 4 + 64) {
-          throw new Error('VFS inline image exceeds 50 MB limit');
+          throw new Error('内联图片体积超过 50 MB 导出上限');
         }
         return record.inlineData.startsWith('data:')
           ? record.inlineData
           : `data:${mime};base64,${record.inlineData}`;
       }
-      throw new Error(`Empty VFS image content: ${vfsMatch[1]}`);
+      throw new Error(`图片内容为空或已损坏: ${vfsMatch[1]}`);
     }
 
     // Only note assets or app images inside activeDir, never an arbitrary file encoded into the exported document.

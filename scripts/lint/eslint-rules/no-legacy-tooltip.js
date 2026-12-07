@@ -19,9 +19,9 @@
  * 本规则需要按文件豁免迁移存量，故自带 allowlist。
  *
  * @example
- * // ❌ 错误（新代码）
+ * // 错误（新代码）
  * import { CommonTooltip } from '@/components/shared/CommonTooltip';
- * // ✅ 正确
+ * // 正确
  * import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
  */
 
@@ -89,12 +89,12 @@ export default {
     },
     messages: {
       commonTooltip:
-        '❌ Tooltip 唯一实现是 @/components/ui/shad/Tooltip。请改写为'
+        'Tooltip 唯一实现是 @/components/ui/shad/Tooltip（见 docs/frontend/README.md）。请改写为'
         + '<Tooltip><TooltipTrigger asChild>…</TooltipTrigger><TooltipContent …>…</TooltipContent></Tooltip>；'
         + 'CommonTooltip 只是待退役的迁移适配层，不要在新代码里新增引用。'
         + '存量文件改完请从 eslint-rules/common-tooltip.allowlist.json 删除对应条目。',
       reactTooltip:
-        '❌ 禁止使用 react-tooltip 第三方库。请使用 @/components/ui/shad/Tooltip。',
+        '禁止使用 react-tooltip 第三方库。请使用 @/components/ui/shad/Tooltip（见 docs/frontend/README.md）。',
     },
     schema: [],
   },

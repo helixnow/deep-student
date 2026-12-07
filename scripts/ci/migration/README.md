@@ -7,7 +7,7 @@ Database migration checks for the Node Host. PRs run the SQL lock/checksum gate 
 | `ci.yml` → `migration-gate` | Static migration gate, Host migration and backup tests, representative fixtures |
 | `migration-nightly.yml` | Full fixture upgrades and fault tests, plus a scale run when its fixtures are available |
 
-`fetch-fixtures.sh` selects the requested tier from checked-in fixtures or a private archive. When optional fixtures are absent, CI reports the skip. `generate-report.mjs` writes the nightly compatibility report.
+`fetch-fixtures.sh` selects the requested tier from checked-in fixtures or a configured archive URL. When optional fixtures are absent, CI reports the skip. `generate-report.mjs` writes the nightly compatibility report.
 
 ## Fixture archive layout
 
@@ -31,5 +31,5 @@ databases).
 ## Self-tests
 
 ```
-node --test scripts/migration-ci/__tests__/*.test.mjs
+node --test scripts/__tests__/check-migrations.test.mjs
 ```

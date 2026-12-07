@@ -83,11 +83,6 @@
     },
     {
       "rule": "empty-catch",
-      "file": "host/plugins/chat-pipeline/src/execution-runtime.ts",
-      "count": 1
-    },
-    {
-      "rule": "empty-catch",
       "file": "host/plugins/llm/src/essay_grading/pipeline.ts",
       "count": 1
     },
@@ -103,13 +98,8 @@
     },
     {
       "rule": "empty-catch",
-      "file": "host/plugins/notes/src/command-utils.ts",
-      "count": 2
-    },
-    {
-      "rule": "empty-catch",
       "file": "host/plugins/plugin-workshop/src/generation.ts",
-      "count": 3
+      "count": 1
     },
     {
       "rule": "empty-catch",
@@ -129,7 +119,7 @@
     {
       "rule": "empty-catch",
       "file": "host/plugins/sync/repository/apply-guard.ts",
-      "count": 2
+      "count": 1
     },
     {
       "rule": "empty-catch",
@@ -139,7 +129,7 @@
     {
       "rule": "empty-catch",
       "file": "host/plugins/sync/src/collect-sync-changes.ts",
-      "count": 5
+      "count": 2
     },
     {
       "rule": "empty-catch",
@@ -169,12 +159,12 @@
     {
       "rule": "sql-outside-repository",
       "file": "host/plugins/review/src/review.ts",
-      "count": 4
+      "count": 3
     },
     {
       "rule": "sql-outside-repository",
       "file": "host/plugins/sync/src/collect-sync-changes.ts",
-      "count": 4
+      "count": 1
     },
     {
       "rule": "sql-outside-repository",

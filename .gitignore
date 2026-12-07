@@ -100,7 +100,7 @@ node-compile-cache/
 /test-results/
 output/
 
-# Editor, local AI tools & companion private repo mount
+# Editor & local workspace state
 .vscode/*
 !.vscode/extensions.json
 .idea
@@ -121,9 +121,6 @@ output/
 .worktrees/
 .recovery/
 .local-work/
-/.internal/
-AGENTS.md
-CLAUDE.md
 
 # Source code exemptions against uppercase DB glob rules on case-insensitive filesystems
 !host/**/*.ts

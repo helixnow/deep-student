@@ -5,6 +5,7 @@ import { NoteDocumentError, invalid } from './errors.ts';
 import { blocks as parseBlocks, marker, roots, type StableBlock } from '../src/structure.ts';
 import { noteRepository } from './notes.ts';
 import { noteRevisionRepository } from './revisions.ts';
+import { noteResourceRepos, vfsRepoCall } from './resource-deps.ts';
 import { rustTrimStart } from '../../../platform/util/index.ts';
 
 export const COLUMNS_CAPABILITY = 'ds-columns-v1';
@@ -28,10 +29,13 @@ export const noteFormatRepository = {
     }>('SELECT content_format, format_version, serializer_version, baseline_version_id FROM note_document_formats WHERE note_id=?1', [noteId]);
     if (stored !== undefined) return format(stored, noteId);
     // History and restore copies also read trashed legacy pages lacking a format row.
-    const content = conn.get<{ data: string }>(
-      'SELECT r.data FROM notes n JOIN resources r ON r.id=n.resource_id WHERE n.id=?1', [noteId])?.data;
-    if (content === undefined) invalid('Note not found');
-    return this.detect(noteId, content);
+    const noteRow = conn.get<{ resource_id: string }>('SELECT resource_id FROM notes WHERE id=?1', [noteId]);
+    if (noteRow === undefined) invalid('Note not found');
+    const resource = vfsRepoCall(
+      () => noteResourceRepos().noteOwnerWrites.readResourceDataByIdWithConn(conn, noteRow.resource_id),
+    );
+    if (resource === null) invalid('Note not found');
+    return this.detect(noteId, resource.data);
   },
 
   blocks(content: string): StableBlock[] {

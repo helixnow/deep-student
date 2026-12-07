@@ -29,4 +29,9 @@ export interface NoteOwnerWrites {
    * Call only after every rebuild batch succeeds. This does not broaden setConfig's whitelist.
    */
   markNoteLinksBackfillDoneWithConn(conn: SqlExecutor, updatedAtMs: number | bigint): void;
+  readResourceDataByIdWithConn(conn: SqlExecutor, resourceId: string): { hash: string; data: string } | null;
+  readResourceDataMapWithConn(conn: SqlExecutor, resourceIds: readonly string[]): Map<string, string>;
+  findResourceIdsByDataLikeWithConn(conn: SqlExecutor, likePattern: string): Set<string>;
+  listNoteResourceIdsByNoteIdWithConn(conn: SqlExecutor, noteId: string): string[];
+  isNoteLinksBackfillDoneWithConn(conn: SqlExecutor): boolean;
 }

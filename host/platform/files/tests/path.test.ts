@@ -34,7 +34,7 @@ describe('parseAbsolute (posix)', () => {
 
 describe('parseAbsolute (win32)', () => {
   it('accepts drive and UNC roots with either separator and normalizes the drive letter', () => {
-    expect(abs('c:/Users\\heli', 'win32')).toEqual({ root: 'C:\\', parts: ['Users', 'heli'] });
+    expect(abs('c:/Users\\alice', 'win32')).toEqual({ root: 'C:\\', parts: ['Users', 'alice'] });
     expect(abs('C:\\', 'win32')).toEqual({ root: 'C:\\', parts: [] });
     expect(abs('\\\\srv\\share\\a\\b', 'win32')).toEqual({ root: '\\\\srv\\share\\', parts: ['a', 'b'] });
     expect(abs('//srv/share', 'win32')).toEqual({ root: '\\\\srv\\share\\', parts: [] });
@@ -70,9 +70,9 @@ describe('isWithin', () => {
   });
 
   it('win32 compares case-insensitively across separators and keeps drives and shares apart', () => {
-    expect(within('c:/users/HELI/AppData/x', 'C:\\Users\\heli\\AppData', 'win32')).toBe(true);
-    expect(within('C:\\Users\\heli\\AppDataX', 'C:\\Users\\heli\\AppData', 'win32')).toBe(false);
-    expect(within('D:\\Users\\heli\\AppData\\x', 'C:\\Users\\heli\\AppData', 'win32')).toBe(false);
+    expect(within('c:/users/ALICE/AppData/x', 'C:\\Users\\alice\\AppData', 'win32')).toBe(true);
+    expect(within('C:\\Users\\alice\\AppDataX', 'C:\\Users\\alice\\AppData', 'win32')).toBe(false);
+    expect(within('D:\\Users\\alice\\AppData\\x', 'C:\\Users\\alice\\AppData', 'win32')).toBe(false);
     expect(within('\\\\SRV\\Share\\a', '\\\\srv\\share', 'win32')).toBe(true);
     expect(within('\\\\srv\\other\\a', '\\\\srv\\share', 'win32')).toBe(false);
     expect(within('C:\\data\\..\\Windows', 'C:\\data', 'win32')).toBe(false);

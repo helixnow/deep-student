@@ -334,4 +334,57 @@ describe('mindmap_repo.rs', { timeout: 120_000 }, () => {
     );
     expect(changeLogAfterNoop).toBe(changeLogBefore);
   });
+
+  it('skips snapshotAfter version creation and redundant setFavorite writes when content did not change', () => {
+    const created = mindmaps().createMindmap(db, {
+      title: 'Snapshot Guard',
+      content: doc({ text: 'unchanged node' }),
+    });
+    const currentContent = mindmaps().getMindmapContent(db, created.id)!;
+    const versionsBefore = mindmaps().getVersionsPaged(db, created.id, 50).length;
+    const countMindmapLogs = () => Number(
+      db.pluck<number>(
+        `SELECT COUNT(*) FROM __change_log WHERE table_name = 'mindmaps' AND record_id = ?1`,
+        [created.id],
+      ) ?? 0,
+    );
+    const logsBefore = countMindmapLogs();
+
+    // Pure no-op with snapshotAfter=true must create 0 new mindmap_versions and 0 __change_log rows
+    const [noopWithSnap, noopAfterVersion] = mindmaps().updateMindmapReturningVersion(
+      db,
+      created.id,
+      {
+        content: currentContent,
+        expectedUpdatedAt: created.updatedAt,
+        versionSource: 'manual',
+      },
+      true,
+    );
+    expect(noopAfterVersion).toBeNull();
+    expect(noopWithSnap.updatedAt).toBe(created.updatedAt);
+    expect(mindmaps().getVersionsPaged(db, created.id, 50)).toHaveLength(versionsBefore);
+    expect(countMindmapLogs()).toBe(logsBefore);
+
+    // Metadata-only title update with snapshotAfter=true updates title without creating a duplicate content version
+    const [renamed, renameAfterVersion] = mindmaps().updateMindmapReturningVersion(
+      db,
+      created.id,
+      {
+        title: 'Snapshot Guard Renamed',
+        content: currentContent,
+        expectedUpdatedAt: created.updatedAt,
+        versionSource: 'manual',
+      },
+      true,
+    );
+    expect(renameAfterVersion).toBeNull();
+    expect(renamed.title).toBe('Snapshot Guard Renamed');
+    expect(mindmaps().getVersionsPaged(db, created.id, 50)).toHaveLength(versionsBefore);
+
+    // Redundant setFavorite(false) emits 0 __change_log writes
+    const logsAfterRename = countMindmapLogs();
+    mindmaps().setFavorite(db, created.id, false);
+    expect(countMindmapLogs()).toBe(logsAfterRename);
+  });
 });
