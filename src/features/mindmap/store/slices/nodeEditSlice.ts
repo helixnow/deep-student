@@ -404,12 +404,12 @@ export const createNodeEditSlice: MindMapSliceCreator<
       }
     },
 
-    // 添加节点（M-070: 前端深度/节点数限制）
+    // 添加节点（前端深度与节点数限制）
     addNode: (parentId: string, index?: number) => {
       const state = get();
       const treeIndex = getCachedNodeIndex(state.document.root);
 
-      // M-070: 深度限制（O(1) 命中缓存索引）
+      // 深度限制（O(1) 命中缓存索引）
       const parentDepth = treeIndex.depthById.get(parentId) ?? -1;
       if (parentDepth < 0 || parentDepth >= MAX_MINDMAP_DEPTH - 1) {
         if (parentDepth >= 0) {
@@ -418,7 +418,7 @@ export const createNodeEditSlice: MindMapSliceCreator<
         return '';
       }
 
-      // M-070: 节点数限制
+      // 节点数限制
       if (treeIndex.totalCount >= MAX_MINDMAP_NODES) {
         showGlobalNotification('warning', i18next.t('store.nodeCountExceeded', { ns: 'mindmap' }));
         return '';

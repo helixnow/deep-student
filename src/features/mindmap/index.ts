@@ -99,3 +99,8 @@ export {
   reconcileSummariesWithTree,
   sanitizeDocumentSummaries,
 } from './utils/summaryBraces';
+export {
+  containsLatex,
+  renderLatexToHtml,
+  type RenderLatexOptions,
+} from './utils/renderLatex';

@@ -1659,6 +1659,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') resetExcerptDrag();
     };
     window.addEventListener('dragend', resetExcerptDrag, true);

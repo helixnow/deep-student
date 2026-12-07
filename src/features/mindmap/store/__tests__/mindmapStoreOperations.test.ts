@@ -89,7 +89,7 @@ function collectNodeRefMap(root: MindMapNode): Map<string, MindMapNode> {
   return map;
 }
 
-describe('MindMap Store Track 5 — structural sharing, batch updates & index cache', () => {
+describe('MindMap Store Operations — structural sharing, batch updates & index cache', () => {
   beforeEach(() => {
     __resetMindMapStoreRegistry();
     __resetMindMapCardProjectionForTests();

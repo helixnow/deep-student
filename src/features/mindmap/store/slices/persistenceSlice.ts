@@ -121,7 +121,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
         set((state) => {
           state.isSaving = false;
           state.lastSavedAt = Date.now();
-          state.conflictSnapshot = null; // A6-24: 保存成功后清除暂存的冲突快照
+          state.conflictSnapshot = null; // 保存成功后清除暂存的冲突快照
           if (state.mindmapId === savingMindmapId) {
             state.metadata = updated;
           }
@@ -174,8 +174,8 @@ export const createPersistenceSlice: MindMapSliceCreator<
               ? error.message
               : '';
 
-        // M-074 / A6-24: 冲突时先将本地编辑写入独立持久化冲突槽（严禁在 loadMindMap 成功前清本地草稿），
-        // 再重载服务端版本并提供「恢复覆盖 / 另存为副本(Keep Both) / 放弃」完整闭环
+        // 冲突时先将本地编辑写入独立持久化冲突槽（严禁在 loadMindMap 成功前清本地草稿），
+        // 再重载服务端版本并提供「另存为冲突副本 / 恢复覆盖 / 放弃」完整闭环
         if (errorMessage.includes('MINDMAP_UPDATE_CONFLICT')) {
           rt.saveRetryCount = 0;
           const localSnapshot: MindMapConflictSnapshot | null = savingMindmapId
@@ -273,7 +273,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
       }
     },
 
-    // A6-24: 把暂存的本地冲突快照重新应用为当前文档
+    // 把暂存的本地冲突快照重新应用为当前文档
     restoreConflictSnapshot: () => {
       const currentId = get().mindmapId;
       const snap = get().conflictSnapshot ?? (currentId ? readConflictSnapshot(currentId) : null);
@@ -312,26 +312,35 @@ export const createPersistenceSlice: MindMapSliceCreator<
       debounceSave();
     },
 
-    // AGENTS.md §5 Keep Both：将冲突快照另存为一份全新的导图副本，落盘成功后再清除冲突持久化槽
+    // 将冲突快照另存为一份全新的导图副本，落盘成功后再清除冲突持久化槽
     saveConflictAsCopy: async (customTitle?: string) => {
       const currentId = get().mindmapId;
       const snap = get().conflictSnapshot ?? (currentId ? readConflictSnapshot(currentId) : null);
       if (!snap) return null;
 
       const explicitTitle = customTitle?.trim();
+      const isEnLocale = (i18next.language ?? '').toLowerCase().startsWith('en');
+      const fallbackRootText = isEnLocale ? 'Central Topic' : '中心主题';
       const rawDefaultRootText = i18next.isInitialized
-        ? i18next.t('defaultRootText', { ns: 'mindmap', defaultValue: '中心主题' })
-        : '中心主题';
+        ? i18next.t('defaultRootText', { ns: 'mindmap', defaultValue: fallbackRootText })
+        : fallbackRootText;
       const baseTitle =
         snap.document.root.text?.trim() ||
         (get().mindmapId === snap.mindmapId ? get().metadata?.title?.trim() : undefined) ||
         rawDefaultRootText ||
-        '中心主题';
+        fallbackRootText;
+      const now = new Date();
+      const pad2 = (n: number) => String(n).padStart(2, '0');
+      const formattedTime = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+      const fallbackCopyTitle = isEnLocale
+        ? `${baseTitle} (Conflict Copy ${formattedTime})`
+        : `${baseTitle}（冲突副本 ${formattedTime}）`;
       const translatedCopyTitle = i18next.isInitialized
         ? i18next.t('store.conflictCopyTitle', {
             ns: 'mindmap',
             title: baseTitle,
-            defaultValue: `${baseTitle} (副本)`,
+            time: formattedTime,
+            defaultValue: fallbackCopyTitle,
           })
         : '';
       const copyTitle =
@@ -339,7 +348,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
           ? explicitTitle
           : translatedCopyTitle && translatedCopyTitle !== 'store.conflictCopyTitle'
             ? translatedCopyTitle
-            : `${baseTitle} (副本)`;
+            : fallbackCopyTitle;
 
       const resolvedStyleId = normalizeStyleId(snap.styleId || 'default');
       const resolvedSpacingTier = snap.spacingTier ?? 'default';
@@ -385,7 +394,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
       return created.id;
     },
 
-    // A6-24: 放弃暂存快照，采用已重载的服务端版本
+    // 放弃暂存快照，采用已重载的服务端版本
     dismissConflictSnapshot: () => {
       const targetId = get().conflictSnapshot?.mindmapId ?? get().mindmapId;
       set((state) => {
@@ -405,7 +414,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
       debounceSave();
     },
 
-    // M-069: 同步写入 localStorage 草稿（组件卸载 / beforeunload / pagehide 时调用）
+    // 同步写入 localStorage 草稿（组件卸载 / beforeunload / pagehide 时调用）
     saveDraftSync: () => {
       persistDraftNow();
     },

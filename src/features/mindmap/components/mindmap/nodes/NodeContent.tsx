@@ -1,7 +1,8 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { DsButton } from '@/components/ui/DsButton';
+import { cn } from '@/utils/cn';
 import { BlankedText } from '../../shared/BlankedText';
 import { InlineLatex } from '../../shared/InlineLatex';
 import { containsLatex } from '../../../utils/renderLatex';
@@ -432,18 +433,21 @@ const NodeImageLightbox: React.FC<{ image: MindMapImage; onClose: () => void }> 
       onMouseDown={(e) => e.stopPropagation()}
       onClick={onClose}
     >
-      <button
+      <DsButton
         type="button"
+        variant="ghost"
+        size="icon"
+        iconOnly
         data-testid="mm-image-lightbox-close"
         aria-label={t('actions.close', { defaultValue: '关闭' })}
-        className="fixed top-4 right-4 inline-flex items-center justify-center w-9 h-9 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:min-h-11 rounded-full bg-[var(--mm-bg-elevated)] text-[var(--mm-text)] border border-[var(--mm-border)] shadow-[0_4px_16px_hsl(var(--shadow-base)/0.28)] hover:bg-[var(--mm-bg-hover)] transition-colors motion-reduce:transition-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[hsl(var(--ring))]"
+        className="fixed top-4 right-4 rounded-full bg-[var(--mm-bg-elevated)] text-[var(--mm-text)] border border-[var(--mm-border)] shadow-[0_4px_16px_hsl(var(--shadow-base)/0.28)] hover:bg-[var(--mm-bg-hover)] transition-colors motion-reduce:transition-none"
         onClick={(e) => {
           e.stopPropagation();
           onClose();
         }}
       >
         <X size={18} weight="bold" aria-hidden="true" />
-      </button>
+      </DsButton>
       <div
         className="relative flex flex-col items-center max-w-[92vw] max-h-[88vh]"
         onClick={(e) => e.stopPropagation()}
@@ -841,10 +845,11 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
             const fallbackAlt =
               image.name || t('node.imageAlt', { defaultValue: '节点图片' });
             return (
-              <button
+              <DsButton
                 key={image.src ? `${image.src}-${index}` : index}
                 type="button"
-                className="nodrag nopan inline-flex rounded overflow-hidden cursor-zoom-in border border-[var(--mm-border)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[hsl(var(--ring))]"
+                variant="ghost"
+                className="nodrag nopan !p-0 inline-flex rounded overflow-hidden cursor-zoom-in border border-[var(--mm-border)]"
                 aria-label={t('node.previewImage', {
                   name: fallbackAlt,
                   defaultValue: '预览图片',
@@ -872,7 +877,7 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
                       : {}),
                   }}
                 />
-              </button>
+              </DsButton>
             );
           })}
         </div>

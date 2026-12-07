@@ -171,6 +171,39 @@ function escapeXmlAttr(str: string): string {
     .replace(/\t/g, '&#9;');
 }
 
+function hasNonAsciiCodeUnit(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) > 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * 将已做基础 XML 转义的字符串中的非 ASCII 字符（codePoint > 0x7f）编码为
+ * FreeMind v1.0.1 标准十六进制字符实体 `&#x...;`，兼容旧版 FreeMind NanoXML 解析器并正确处理代理对。
+ */
+function encodeFreemindNonAsciiEntities(escapedXml: string): string {
+  if (!hasNonAsciiCodeUnit(escapedXml)) return escapedXml;
+  let out = '';
+  for (const ch of escapedXml) {
+    const cp = ch.codePointAt(0)!;
+    if (cp > 0x7f) {
+      out += `&#x${cp.toString(16)};`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function escapeFreemindText(str: string): string {
+  return encodeFreemindNonAsciiEntities(escapeXml(str));
+}
+
+function escapeFreemindAttr(str: string): string {
+  return encodeFreemindNonAsciiEntities(escapeXmlAttr(str));
+}
+
 function fallbackUnnamedTopic(): string {
   const translated = i18n?.t?.('mindmap:import.unnamedTopic');
   if (translated && translated !== 'mindmap:import.unnamedTopic') {
@@ -494,16 +527,37 @@ export function importFromMermaidMindmap(source: string): MindMapDocument {
     throw new Error('Invalid Mermaid mindmap: empty input');
   }
 
-  // 移除多行 %%{init: ...}%% 指令块
-  const withoutDirectives = cleaned.replace(/%%\{[\s\S]*?\}%%/g, '');
-  const rawLines = coalesceMultilineMermaidLines(withoutDirectives.split('\n'));
+  // 先合并跨物理行的 Mermaid Markdown 字符串节点（`id["\`...\`"]`），再剥离独立的 %%{...}%% 指令块与 %% 注释行，
+  // 防止将多行节点文本内部的 `%%...` 或 `%%{...}%%` 误当注释/指令裁掉。
+  const rawLines = coalesceMultilineMermaidLines(cleaned.split('\n'));
 
   let headerFound = false;
+  let inStandaloneDirectiveBlock = false;
   const contentLines: Array<{ indent: number; raw: string }> = [];
 
   for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i];
-    const trimmed = line.trim();
+    let trimmed = line.trim();
+    if (!trimmed) continue;
+
+    if (inStandaloneDirectiveBlock) {
+      const closeIdx = trimmed.indexOf('}%%');
+      if (closeIdx === -1) continue;
+      inStandaloneDirectiveBlock = false;
+      trimmed = trimmed.slice(closeIdx + 3).trim();
+      if (!trimmed) continue;
+    }
+
+    // 剥离行首单行或多行起始的独立 %%{...}%% 指令块（多行节点内部因前导为 id["` 而不会误命中）
+    while (trimmed.startsWith('%%{')) {
+      const closeIdx = trimmed.indexOf('}%%', 3);
+      if (closeIdx === -1) {
+        inStandaloneDirectiveBlock = true;
+        trimmed = '';
+        break;
+      }
+      trimmed = trimmed.slice(closeIdx + 3).trim();
+    }
     if (!trimmed || trimmed.startsWith('%%')) continue;
 
     if (!headerFound) {
@@ -675,7 +729,7 @@ export function exportToFreemindXml(doc: MindMapDocument): string {
     const xmlId = xmlIdByNodeId.get(node.id) ?? sanitizeFreemindXmlId(node.id, usedXmlIds);
     const attrs: string[] = [
       `ID="${escapeXmlAttr(xmlId)}"`,
-      `TEXT="${escapeXmlAttr(node.text ?? '')}"`,
+      `TEXT="${escapeFreemindAttr(node.text ?? '')}"`,
     ];
 
     if (depth === 1) {
@@ -721,7 +775,7 @@ export function exportToFreemindXml(doc: MindMapDocument): string {
         const destXmlId = xmlIdByNodeId.get(assoc.target);
         if (!destXmlId) continue;
         const labelAttr = assoc.label
-          ? ` MIDDLE_LABEL="${escapeXmlAttr(assoc.label)}"`
+          ? ` MIDDLE_LABEL="${escapeFreemindAttr(assoc.label)}"`
           : '';
         innerElements.push(
           `${innerIndent}<arrowlink DESTINATION="${escapeXmlAttr(destXmlId)}"${labelAttr}/>\n`,
@@ -733,7 +787,7 @@ export function exportToFreemindXml(doc: MindMapDocument): string {
       const paragraphs = node.note
         .replace(/\r\n?/g, '\n')
         .split('\n')
-        .map((line) => `${innerIndent}      <p>${escapeXml(line)}</p>\n`)
+        .map((line) => `${innerIndent}      <p>${escapeFreemindText(line)}</p>\n`)
         .join('');
       innerElements.push(
         `${innerIndent}<richcontent TYPE="NOTE">\n` +
@@ -1587,9 +1641,31 @@ export function exportToPureVectorSvg(
     }
   }
 
-  // 3. 计算跨分支自由关联线（Associations）几何
+  // 3. 计算跨分支自由关联线（Associations）几何（按显式颜色生成纯 SVG 1.1 兼容箭头 marker，避免 SVG 2 context-stroke 失效）
   const associationFragments: string[] = [];
-  let hasAssociationArrowMarkers = false;
+  const associationMarkerDefs: string[] = [];
+  const assocEndMarkerByStroke = new Map<string, string>();
+  const assocStartMarkerByStroke = new Map<string, string>();
+  const ensureAssocEndMarker = (strokeColor: string): string => {
+    const cached = assocEndMarkerByStroke.get(strokeColor);
+    if (cached) return cached;
+    const id = `mm-assoc-arrow-end-${assocEndMarkerByStroke.size}`;
+    assocEndMarkerByStroke.set(strokeColor, id);
+    associationMarkerDefs.push(
+      `<marker id="${id}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="${escapeXmlAttr(strokeColor)}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>`,
+    );
+    return id;
+  };
+  const ensureAssocStartMarker = (strokeColor: string): string => {
+    const cached = assocStartMarkerByStroke.get(strokeColor);
+    if (cached) return cached;
+    const id = `mm-assoc-arrow-start-${assocStartMarkerByStroke.size}`;
+    assocStartMarkerByStroke.set(strokeColor, id);
+    associationMarkerDefs.push(
+      `<marker id="${id}" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5" fill="none" stroke="${escapeXmlAttr(strokeColor)}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>`,
+    );
+    return id;
+  };
   if (Array.isArray(doc.associations) && doc.associations.length > 0) {
     for (let i = 0; i < doc.associations.length; i++) {
       const assoc = doc.associations[i];
@@ -1638,13 +1714,12 @@ export function exportToPureVectorSvg(
         assoc.arrowMode === 'both' || assoc.arrowMode === 'none' || assoc.arrowMode === 'end'
           ? assoc.arrowMode
           : 'end';
-      if (arrowMode !== 'none') hasAssociationArrowMarkers = true;
       const markerAttrs =
         arrowMode === 'none'
           ? ''
           : arrowMode === 'both'
-            ? ' marker-start="url(#mm-assoc-arrow)" marker-end="url(#mm-assoc-arrow)"'
-            : ' marker-end="url(#mm-assoc-arrow)"';
+            ? ` marker-start="url(#${ensureAssocStartMarker(stroke)})" marker-end="url(#${ensureAssocEndMarker(stroke)})"`
+            : ` marker-end="url(#${ensureAssocEndMarker(stroke)})"`;
 
       associationFragments.push(
         `<path d="M${sx} ${sy}Q${ctrlX} ${ctrlY} ${tx} ${ty}" fill="none" stroke="${escapeXmlAttr(stroke)}" stroke-width="${strokeW}" stroke-dasharray="${escapeXmlAttr(dash)}"${markerAttrs}/>`,
@@ -1866,10 +1941,8 @@ export function exportToPureVectorSvg(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${vbW}" height="${vbH}" viewBox="${vbX} ${vbY} ${vbW} ${vbH}" style="font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;">`,
   ];
 
-  if (hasAssociationArrowMarkers) {
-    out.push(
-      `<defs><marker id="mm-assoc-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>`,
-    );
+  if (associationMarkerDefs.length > 0) {
+    out.push(`<defs>${associationMarkerDefs.join('')}</defs>`);
   }
 
   if (backgroundColor && backgroundColor !== 'transparent') {

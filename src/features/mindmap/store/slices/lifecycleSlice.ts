@@ -118,7 +118,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
       cancelPendingMindMapInteropSync(mindmapId);
       rt.pendingSaveRequested = false;
 
-      // M-066: 递增加载序列号，防止快速切换时旧请求覆盖新数据
+      // 递增加载序列号，防止快速切换时旧请求覆盖新数据
       let seq: number;
       set((state) => {
         seq = ++state._loadSeq;
@@ -130,7 +130,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
           api.getMindMapContent(mindmapId),
         ]);
 
-        // M-066: 请求返回后检查序列号，若已有更新的请求发出则丢弃旧结果
+        // 请求返回后检查序列号，若已有更新的请求发出则丢弃旧结果
         if (get()._loadSeq !== seq!) return;
         if (opts?.preserveLocalChanges && hasLocalChanges()) return;
 
@@ -440,7 +440,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
         state.isSaving = false;
         state.lastSavedAt = null; // 修复: 重置最后保存时间
         state._documentVersion = 0;
-        state.conflictSnapshot = null; // A6-24: 切换/重置导图时清除暂存冲突快照
+        state.conflictSnapshot = null; // 切换/重置导图时清除暂存冲突快照
         state.measuredNodeHeights = {};
         // 修复: 重置搜索状态
         state.searchQuery = '';

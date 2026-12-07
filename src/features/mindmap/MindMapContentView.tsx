@@ -40,7 +40,7 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { TauriAPI } from '@/utils/tauriApi';
 import { cn } from '@/utils/cn';
 import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
-import { useMobileSubviewChrome } from '@/components/layout';
+import { useMobileHeader, useMobileSubviewChrome } from '@/components/layout';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DsButton } from '@/components/ui/DsButton';
 import { OutlineView, type OutlineViewHandle } from './views/OutlineView';
@@ -700,112 +700,123 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
     }
   }, [docRootTitle, onTitleChange, isActive]);
 
-  // 命令式导出：按需通过 storeApi.getState().document 读取
+  // 命令式导出：按需通过 storeApi.getState().document 读取，使用同步互斥锁防止连击重入弹多个保存框
+  const exportingFileLockRef = useRef(false);
+  const [isExportingFile, setIsExportingFile] = useState(false);
+
   const handleExport = useCallback(
     async (format: string) => {
+      if (exportingFileLockRef.current) return;
       const currentState = storeApi.getState();
       const doc = currentState.document;
       if (!doc) return;
+      exportingFileLockRef.current = true;
+      setIsExportingFile(true);
       const loadRequest = documentLoadRequestRef.current;
       const filename = doc.root.text || 'mindmap';
 
-      if (format === 'png' || format === 'svg' || format === 'pdf') {
-        if (currentState.currentView !== 'mindmap') {
-          switchView('mindmap');
-          const rendered = await waitForCanvasNodes(
-            containerRef,
-            () => loadRequest === documentLoadRequestRef.current,
-          );
-          if (loadRequest !== documentLoadRequestRef.current) return;
-          if (!rendered) {
-            showGlobalNotification('warning', t('mindmap:export.switchToMindMapView'));
-            return;
-          }
-        }
-        try {
-          const themeBg = StyleRegistry.get(currentState.styleId)?.canvas?.background;
-          const backgroundColor = themeBg?.startsWith('var(')
-            ? getComputedStyle(containerRef.current ?? document.documentElement)
-                .getPropertyValue('--mm-bg')
-                .trim() || getComputedStyle(document.documentElement).backgroundColor
-            : themeBg || getComputedStyle(document.documentElement).backgroundColor;
-          if (format === 'pdf') showGlobalNotification('info', t('mindmap:export.pdfPrintDegradeHint'));
-          const result = await exportToImage({
-            format: format as 'png' | 'svg' | 'pdf',
-            filename,
-            backgroundColor,
-            container: containerRef.current,
-            store: storeApi,
-          });
-          if (result.saved && format !== 'pdf') showGlobalNotification('success', t('mindmap:export.success'));
-        } catch (error: unknown) {
-          console.error('Image export failed:', error);
-          showGlobalNotification('error', t('mindmap:export.failed'));
-        }
-        return;
-      }
-
-      if (format === 'xmind') {
-        try {
-          const result = await exportToXmindFile(doc, filename);
-          if (result.saved) showGlobalNotification('success', t('mindmap:shellV2.export.xmindDone'));
-        } catch (error: unknown) {
-          console.error('.xmind export failed:', error);
-          showGlobalNotification('error', t('mindmap:export.failed'));
-        }
-        return;
-      }
-
-      if (format === 'mermaid') {
-        try {
-          const result = await exportToMermaidFile(doc, filename);
-          if (result.saved) showGlobalNotification('success', t('mindmap:export.success'));
-        } catch (error: unknown) {
-          console.error('Mermaid export failed:', error);
-          showGlobalNotification('error', t('mindmap:export.failed'));
-        }
-        return;
-      }
-
-      if (format === 'freemind' || format === 'mm') {
-        try {
-          const result = await exportToFreemindFile(doc, filename);
-          if (result.saved) showGlobalNotification('success', t('mindmap:export.success'));
-        } catch (error: unknown) {
-          console.error('FreeMind export failed:', error);
-          showGlobalNotification('error', t('mindmap:export.failed'));
-        }
-        return;
-      }
-
-      if (format === 'pure-svg') {
-        try {
-          const result = await exportToPureVectorSvgFile(doc, filename, {
-            layoutId: currentState.layoutId,
-            direction: currentState.layoutDirection,
-            styleId: currentState.styleId,
-          });
-          if (result.saved) showGlobalNotification('success', t('mindmap:export.success'));
-        } catch (error: unknown) {
-          console.error('Pure vector SVG export failed:', error);
-          showGlobalNotification('error', t('mindmap:export.failed'));
-        }
-        return;
-      }
-
-      const spec = TEXT_EXPORT_SPECS[format];
-      if (!spec) return;
       try {
-        const result = await fileManager.saveTextFile({
-          title: t(spec.dialogKey),
-          defaultFileName: filename + spec.ext,
-          content: spec.serialize(doc),
-          filters: [{ name: t(spec.filterKey), extensions: [spec.filterExt] }],
-        });
-        if (!result.canceled) showGlobalNotification('success', t('mindmap:export.success'));
-      } catch (error: unknown) {
-        console.error('Export failed:', error);
-        showGlobalNotification('error', t('mindmap:export.failed'));
+        if (format === 'png' || format === 'svg' || format === 'pdf') {
+          if (currentState.currentView !== 'mindmap') {
+            switchView('mindmap');
+            const rendered = await waitForCanvasNodes(
+              containerRef,
+              () => loadRequest === documentLoadRequestRef.current,
+            );
+            if (loadRequest !== documentLoadRequestRef.current) return;
+            if (!rendered) {
+              showGlobalNotification('warning', t('mindmap:export.switchToMindMapView'));
+              return;
+            }
+          }
+          try {
+            const themeBg = StyleRegistry.get(currentState.styleId)?.canvas?.background;
+            const backgroundColor = themeBg?.startsWith('var(')
+              ? getComputedStyle(containerRef.current ?? document.documentElement)
+                  .getPropertyValue('--mm-bg')
+                  .trim() || getComputedStyle(document.documentElement).backgroundColor
+              : themeBg || getComputedStyle(document.documentElement).backgroundColor;
+            if (format === 'pdf') showGlobalNotification('info', t('mindmap:export.pdfPrintDegradeHint'));
+            const result = await exportToImage({
+              format: format as 'png' | 'svg' | 'pdf',
+              filename,
+              backgroundColor,
+              container: containerRef.current,
+              store: storeApi,
+            });
+            if (result.saved && format !== 'pdf') showGlobalNotification('success', t('mindmap:export.success'));
+          } catch (error: unknown) {
+            console.error('Image export failed:', error);
+            showGlobalNotification('error', t('mindmap:export.failed'));
+          }
+          return;
+        }
+
+        if (format === 'xmind') {
+          try {
+            const result = await exportToXmindFile(doc, filename);
+            if (result.saved) showGlobalNotification('success', t('mindmap:shellV2.export.xmindDone'));
+          } catch (error: unknown) {
+            console.error('.xmind export failed:', error);
+            showGlobalNotification('error', t('mindmap:export.failed'));
+          }
+          return;
+        }
+
+        if (format === 'mermaid') {
+          try {
+            const result = await exportToMermaidFile(doc, filename);
+            if (result.saved) showGlobalNotification('success', t('mindmap:export.success'));
+          } catch (error: unknown) {
+            console.error('Mermaid export failed:', error);
+            showGlobalNotification('error', t('mindmap:export.failed'));
+          }
+          return;
+        }
+
+        if (format === 'freemind' || format === 'mm') {
+          try {
+            const result = await exportToFreemindFile(doc, filename);
+            if (result.saved) showGlobalNotification('success', t('mindmap:export.success'));
+          } catch (error: unknown) {
+            console.error('FreeMind export failed:', error);
+            showGlobalNotification('error', t('mindmap:export.failed'));
+          }
+          return;
+        }
+
+        if (format === 'pure-svg') {
+          try {
+            const result = await exportToPureVectorSvgFile(doc, filename, {
+              layoutId: currentState.layoutId,
+              direction: currentState.layoutDirection,
+              styleId: currentState.styleId,
+            });
+            if (result.saved) showGlobalNotification('success', t('mindmap:export.success'));
+          } catch (error: unknown) {
+            console.error('Pure vector SVG export failed:', error);
+            showGlobalNotification('error', t('mindmap:export.failed'));
+          }
+          return;
+        }
+
+        const spec = TEXT_EXPORT_SPECS[format];
+        if (!spec) return;
+        try {
+          const result = await fileManager.saveTextFile({
+            title: t(spec.dialogKey),
+            defaultFileName: filename + spec.ext,
+            content: spec.serialize(doc),
+            filters: [{ name: t(spec.filterKey), extensions: [spec.filterExt] }],
+          });
+          if (!result.canceled) showGlobalNotification('success', t('mindmap:export.success'));
+        } catch (error: unknown) {
+          console.error('Export failed:', error);
+          showGlobalNotification('error', t('mindmap:export.failed'));
+        }
+      } finally {
+        exportingFileLockRef.current = false;
+        setIsExportingFile(false);
       }
     },
     [switchView, t, storeApi],
@@ -886,6 +897,18 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
         }
       }
       if (!isCurrent()) return;
+      if (!persisted) {
+        setImportReport(null);
+        const currentAfterFail = storeApi.getState();
+        if (!currentAfterFail.conflictSnapshot && !currentAfterFail.isDirty) {
+          storeApi.setState({ isDirty: true });
+        }
+        showGlobalNotification(
+          'error',
+          persistErrorMessage || t('mindmap:store.saveFailed'),
+        );
+        return;
+      }
       const nodeCount = countTreeNodes(imported.root);
       const hasDropped = report.droppedImages > 0 || report.droppedSummaries > 0;
       if (hasDropped) {
@@ -894,13 +917,6 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
           droppedImages: report.droppedImages,
           droppedSummaries: report.droppedSummaries,
         });
-      }
-      if (!persisted) {
-        showGlobalNotification(
-          'error',
-          persistErrorMessage || t('mindmap:store.saveFailed'),
-        );
-        return;
       }
       showGlobalNotification(
         'success',
@@ -1269,7 +1285,6 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
           type="button"
           variant="ghost"
           size="icon"
-          className="!min-h-11 !min-w-11"
           aria-label={nextViewLabel}
           title={nextViewLabel}
           data-testid="mm-mobile-header-view-toggle"
@@ -1281,7 +1296,6 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
           type="button"
           variant="ghost"
           size="icon"
-          className="!min-h-11 !min-w-11"
           aria-label={t('mindmap:toolbar.moreActions')}
           title={t('mindmap:toolbar.moreActions')}
           data-testid="mm-mobile-header-more"
@@ -1301,6 +1315,18 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
       rightActions: mobileHeaderRightActions,
     },
     mobileChromeEnabled,
+  );
+  useMobileHeader(
+    'mindmap',
+    {
+      title: mobileHeaderTitle,
+      showMenu: true,
+      showBackArrow: true,
+      onMenuClick: handleMobileHeaderBack,
+      rightActions: mobileHeaderRightActions,
+    },
+    [mobileHeaderTitle, handleMobileHeaderBack, mobileHeaderRightActions],
+    mobileChromeEnabled && !hasMobileSubviewHost,
   );
   const useShellMobileHeader = Boolean(mobileChromeEnabled && hasMobileSubviewHost);
 
@@ -1346,6 +1372,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
             onOpenVersionHistory={() => setOverlayPanel('versions')}
             onImport={handleImport}
             onExport={(format) => void handleExport(format)}
+            isExporting={isExportingFile}
             onOpenShortcutHelp={() => setOverlayPanel('shortcuts')}
             onOpenMobileMore={() => setOverlayPanel('more')}
             hideMobileMore={useShellMobileHeader}
@@ -1407,7 +1434,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
                     <p className="text-xs text-[var(--mm-text-muted)] break-words">{loadError}</p>
                     <DsButton
                       variant="ghost"
-                      className="ds-btn mt-4 mx-auto [@media(pointer:coarse)]:!min-h-11"
+                      className="ds-btn mt-4 mx-auto"
                       onClick={() => void tryLoadMindMap()}
                     >
                       <ArrowClockwise size={16} />
@@ -1462,6 +1489,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
             onStartAssociation={handleStartAssociation}
             onImport={handleImport}
             onExport={(format) => void handleExport(format)}
+            isExporting={isExportingFile}
           />
         </div>
 

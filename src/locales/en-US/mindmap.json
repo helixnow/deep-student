@@ -148,7 +148,8 @@
     "saveAndImport": "Save & Import",
     "reportTitle": "Import completed (with compatibility notes)",
     "filterMermaid": "Mermaid Diagram",
-    "filterFreemind": "FreeMind Map"
+    "filterFreemind": "FreeMind Map",
+    "unsupportedFileType": "Cannot import {{ext}} as a mind map (supported: .xmind, .mmap, .opml, .md, .mmd, .json, .mm, .txt; import PDF/Office/EPUB in Library instead)"
   },
   "presentation": {
     "enter": "Presentation mode",
@@ -647,6 +648,15 @@
       "latestBadge": "Latest"
     },
     "conflict": {
+      "keepBoth": "Save as conflict copy",
+      "savingCopy": "Saving copy…",
+      "savedCopySuccess": "Saved conflict copy \"{{title}}\"",
+      "saveCopyFailed": "Failed to save conflict copy: {{error}}",
+      "diffCounts": "Local vs server: +{{added}} added, {{modified}} modified, −{{removed}} removed",
+      "diffNoStructuralChanges": "Node titles match server version (layout or style changes only)",
+      "diffAddedSample": "Added: {{samples}}",
+      "diffModifiedSample": "Modified: {{samples}}",
+      "diffRemovedSample": "Removed: {{samples}}",
       "keepServer": "Keep server version"
     },
     "import": {
@@ -738,7 +748,8 @@
       "moved": "{{count}} moved",
       "accepted": "Applied {{count}} changes",
       "accept_partial": "Applied {{applied}}, {{failed}} failed",
-      "save_failed": "Changes applied but save failed; please save manually"
+      "save_failed": "Changes applied but save failed; please save manually",
+      "branch_rejected": "Branch suggestion dismissed"
     }
   },
   "latex": {

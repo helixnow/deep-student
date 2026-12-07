@@ -8,7 +8,7 @@ import { ReactFlowProvider, type Edge, type Node } from '@xyflow/react';
 import { createMindMapStore } from '../../../store/mindmapStore';
 import { ensureInitialized } from '../../../init';
 import { LayoutRegistry } from '../../../registry';
-import { FishboneEdge } from '../../../layouts/fishbone';
+import { FishboneEdge } from '../edges/FishboneEdge';
 import type { MindMapNode } from '../../../types';
 import type { SubtreeCullStats } from '../../../utils/layout/subtreeCulling';
 import { CanvasMiniMap } from '../CanvasMiniMap';
@@ -124,7 +124,7 @@ function buildLargeClusteredTree(branchCount: number, leavesPerBranch: number) {
   return { root, layoutNodes };
 }
 
-describe('MindMap Canvas SOTA Wave 2 (Track 2 Convergence)', () => {
+describe('MindMap Canvas Interactions & MiniMap Suite', () => {
   describe('1. 120FPS <CanvasMiniMap /> full enablement without 300-node truncation', () => {
     it('replaces legacy <MiniMap /> and removes the 300-node cap in MindMapCanvas.tsx while rendering 600+ and 3,500+ node graphs smoothly', () => {
       const canvasSource = readFileSync(

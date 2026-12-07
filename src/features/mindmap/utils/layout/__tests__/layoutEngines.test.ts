@@ -685,10 +685,10 @@ describe('subtree size cache', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Track 1 性能优化回归：零正则字宽、跨帧字面量 config 子树缓存、组织图深链与延迟偏移
+// 布局性能优化回归：零正则字宽、跨帧字面量 config 子树缓存、组织图深链与延迟偏移
 // ---------------------------------------------------------------------------
 
-describe('Track 1 layout perf & caching regressions', () => {
+describe('Layout perf & caching regressions', () => {
   it('estimates CJK, full-width punctuation, Kana/Hangul, and surrogate-pair emoji widths without regex', () => {
     const size = 20;
     expect(estimateTextWidth('', size)).toBe(0);

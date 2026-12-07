@@ -10,7 +10,7 @@ export interface TextSegment {
 export function mergeRanges(ranges: BlankRange[]): BlankRange[] {
   if (ranges.length <= 1) return ranges;
   const sorted = [...ranges].sort((a, b) => a.start - b.start);
-  // ★ A6-26：复制区间对象再合并。旧实现直接改 last.end，会原地修改调用方传入的
+  // 复制区间对象再合并。旧实现直接改 last.end，会原地修改调用方传入的
   // 区间对象——store 的 document 是 immer frozen 树，若有调用方直接传 node.blankedRanges
   // （未先经 validateRanges 复制）将抛 TypeError。
   const merged: BlankRange[] = [{ ...sorted[0] }];

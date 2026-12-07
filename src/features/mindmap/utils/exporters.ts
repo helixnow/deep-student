@@ -894,7 +894,7 @@ export async function exportToImage(
     throw new Error('No nodes to export');
   }
 
-  // M-078: 导出前先禁用虚拟化，确保所有节点都被渲染
+  // 导出前先禁用虚拟化，确保所有节点都被渲染
   // 清除选中和焦点状态，确保导出的是纯净的导图，没有高亮框和操作按钮
   const store = storeApi.getState();
   const originalSelection = store.selection;

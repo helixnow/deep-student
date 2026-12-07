@@ -218,11 +218,17 @@ function createApkgStagePrefix(): string {
   return `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function resolveMobileDialogPickTarget(
+export function resolveMobileDialogPickTarget(
   rawPath: string | null | undefined,
 ): { dirPath?: string; filePath: string } | null {
   if (typeof rawPath !== 'string') return null;
-  const normalized = rawPath.replace(/\\/g, '/').trim();
+  const stripped = rawPath
+    .trim()
+    .replace(/^file:\/\/localhost(?=\/)/i, '')
+    .replace(/^file:\/\//i, '')
+    .replace(/\\/g, '/');
+  if (!stripped) return null;
+  const normalized = stripped.startsWith('/') ? stripped : `/${stripped}`;
   if (!normalized.startsWith(MOBILE_DIALOG_PICKS_PREFIX)) return null;
   if (normalized.split('/').includes('..')) return null;
   const rest = normalized.slice(MOBILE_DIALOG_PICKS_PREFIX.length);
@@ -612,14 +618,23 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
           const failure = response.failed?.[0]?.error;
           throw new Error(failure || i18n.t('flashcards:library.create.failed'));
         }
+        let partialEnqueueError: string | null = null;
         if (enqueue) {
-          // 入队失败不吞：卡已落库，但用户需要知道它还没进复习队列
-          for (const savedId of savedIds) {
-            await enqueueAnkiLibraryCard(savedId);
+          // 入队失败不吞：卡已落库，但用户需要知道它还没进复习队列，同时刷新列表并关闭弹窗避免重复提交产生克隆卡
+          try {
+            for (const savedId of savedIds) {
+              await enqueueAnkiLibraryCard(savedId);
+            }
+          } catch (enqueueErr) {
+            partialEnqueueError =
+              getErrorMessage(enqueueErr) || i18n.t('flashcards:library.create.failed');
           }
         }
         requestFlashcardsDueRefresh();
         await get().refresh();
+        if (partialEnqueueError) {
+          set({ actionError: partialEnqueueError });
+        }
         return true;
       } catch (error) {
         set({
@@ -802,6 +817,8 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
     importCsv: async (options) => {
       set({ importing: true, actionError: null });
       let pickedDialogPath: string | null = null;
+      const savedIds: string[] = [];
+      let refreshedAfterSave = false;
       try {
         const [{ fileManager }, { invoke }, { ankiApiAdapter }, { parseFlashcardsFromCsv }] =
           await Promise.all([
@@ -858,7 +875,6 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
           }
         }
 
-        const savedIds: string[] = [];
         for (const group of groups.values()) {
           const cardsPayload = group.cards.map((card) =>
             card.noteType === 'Cloze'
@@ -927,6 +943,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
 
         requestFlashcardsDueRefresh();
         await get().refresh();
+        refreshedAfterSave = true;
         return {
           status: 'imported' as const,
           importedCards: savedIds.length,
@@ -938,6 +955,10 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
         set({ actionError: message });
         return { status: 'failed' as const, error: message };
       } finally {
+        if (savedIds.length > 0 && !refreshedAfterSave) {
+          requestFlashcardsDueRefresh();
+          await get().refresh().catch(() => {});
+        }
         await cleanupMobileDialogPick(pickedDialogPath);
         set({ importing: false });
       }

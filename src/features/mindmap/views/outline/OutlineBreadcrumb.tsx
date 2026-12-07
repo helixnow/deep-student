@@ -9,8 +9,8 @@ import { useTranslation } from 'react-i18next';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { House, CaretRight } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
-import { cn } from '@/lib/utils';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
+import { cn } from '@/utils/cn';
 import { tweenFast, transitionInstant } from '@/styles/motion-springs';
 import type { MindMapNode } from '../../types';
 
@@ -30,19 +30,21 @@ const OutlineBreadcrumbImpl: React.FC<OutlineBreadcrumbProps> = ({ path, onNavig
     <div
       className="outline-breadcrumb scrollbar-none flex items-center gap-0.5 px-4 py-2 text-sm text-[var(--mm-text-secondary)] select-none sticky top-0 bg-[var(--mm-bg)] z-10 overflow-x-auto overscroll-x-contain"
     >
-      <CommonTooltip
-        content={t('outlineV2.breadcrumbHome', { defaultValue: '返回完整大纲' })}
-        shortcut="Esc"
-        position="bottom"
-      >
-        <DsButton variant="ghost"
-          onClick={() => onNavigate(null)}
-          className="flex items-center gap-1 px-1 py-0.5 rounded hover:bg-[var(--mm-bg-hover)] transition-colors [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
-          aria-label={t('outline.exitFocusMode')}
-        >
-          <House size={14} />
-        </DsButton>
-      </CommonTooltip>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DsButton
+            variant="ghost"
+            onClick={() => onNavigate(null)}
+            className="flex items-center gap-1 px-1 py-0.5 rounded hover:bg-[var(--mm-bg-hover)] transition-colors"
+            aria-label={t('outline.exitFocusMode')}
+          >
+            <House size={14} />
+          </DsButton>
+        </TooltipTrigger>
+        <TooltipContent side="bottom" shortcut="Esc">
+          {t('outlineV2.breadcrumbHome', { defaultValue: '返回完整大纲' })}
+        </TooltipContent>
+      </Tooltip>
       <AnimatePresence initial={false}>
         {path.map((node, index) => {
           const isCurrent = index === path.length - 1;
@@ -61,16 +63,15 @@ const OutlineBreadcrumbImpl: React.FC<OutlineBreadcrumbProps> = ({ path, onNavig
                 className="text-[var(--mm-text-muted)] flex-shrink-0 opacity-70"
                 aria-hidden="true"
               />
-              <DsButton variant="ghost"
+              <DsButton
+                variant="ghost"
                 onClick={() => {
                   if (!isCurrent) onNavigate(node.id);
                 }}
                 aria-current={isCurrent ? 'page' : undefined}
                 className={cn(
-                  "px-1 py-0.5 rounded hover:bg-[var(--mm-bg-hover)] transition-colors truncate max-w-[120px] [@media(pointer:coarse)]:!min-h-11",
-                  isCurrent
-                    ? "text-[var(--mm-text)] font-medium"
-                    : ""
+                  'px-1 py-0.5 rounded hover:bg-[var(--mm-bg-hover)] transition-colors truncate max-w-[120px]',
+                  isCurrent ? 'text-[var(--mm-text)] font-medium' : '',
                 )}
                 title={node.text || t('outline.untitled')}
               >

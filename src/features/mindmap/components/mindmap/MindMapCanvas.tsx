@@ -14,7 +14,7 @@ import { REACTFLOW_CONFIG, calculateBaseNodeHeight } from '../../constants';
 import { WHEEL_MODE_ZOOM_PROPS } from '../../constants/layout';
 import { nodeTypes as defaultNodeTypes } from './nodes';
 import { edgeTypes as defaultEdgeTypes } from './edges';
-import { FishboneEdge } from '../../layouts/fishbone';
+import { FishboneEdge } from './edges/FishboneEdge';
 import './edges/associationEdge.css';
 import { useMindMapKeyboard } from '../../hooks/useMindMapKeyboard';
 import { MindMapThemeContext, useMindMapDarkMode, useMindMapTheme, useStableCanvasThemeContext } from '../../hooks/useMindMapTheme';

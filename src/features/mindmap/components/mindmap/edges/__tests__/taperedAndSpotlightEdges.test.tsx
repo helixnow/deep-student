@@ -150,7 +150,7 @@ const TREE_EDGE_COMPONENTS = [
   ['OrgChartHorizontalEdge', OrgChartHorizontalEdge],
 ] as const;
 
-describe('Wave 2 Track 3: tapered edges, spotlight dimming & heterogeneous structure micro-badge', () => {
+describe('Tapered edges, spotlight dimming & heterogeneous structure micro-badge', () => {
   beforeEach(() => {
     StyleRegistry.clear();
     builtinThemes.forEach((theme) => StyleRegistry.register(theme));

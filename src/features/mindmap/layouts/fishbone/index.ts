@@ -4,7 +4,6 @@
 
 export {
   FishboneLayoutEngine,
-  FishboneEdge,
   FISHBONE_RIB_SLOPE,
   buildFishboneEdgePath,
   type FishboneWing,

@@ -7,11 +7,11 @@ import { MAX_TREE_DEPTH } from '../../base/LayoutEngine';
 import {
   buildFishboneEdgePath,
   FISHBONE_RIB_SLOPE,
-  FishboneEdge,
   FishboneLayoutEngine,
   type FishboneEdgeData,
   type FishboneNodeData,
 } from '../index';
+import { FishboneEdge } from '../../../components/mindmap/edges/FishboneEdge';
 import { fishbonePresets } from '../../../presets/fishbone-presets';
 
 let seq = 0;
@@ -73,7 +73,8 @@ describe('FishboneLayoutEngine & fishbonePresets', () => {
     expect(engine.category).toBe('logic');
     expect(engine.directions).toEqual(['right', 'left']);
     expect(engine.defaultDirection).toBe('right');
-    expect(engine.customEdgeTypes?.fishbone).toBe(FishboneEdge);
+    expect(engine.customEdgeTypes).toBeUndefined();
+    expect(FishboneEdge).toBeDefined();
 
     expect(fishbonePresets).toHaveLength(2);
     expect(fishbonePresets.map((p) => [p.id, p.layoutId, p.layoutDirection])).toEqual([

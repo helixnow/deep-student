@@ -117,7 +117,7 @@ function makeVirtualizedCollapsedDoc(branchCount: number): MindMapDocument {
   };
 }
 
-describe('Wave 2 SOTA Track 5: Flyweight Single-Active-Editor & Click-to-Char Caret', () => {
+describe('Outline View: Flyweight Single-Active-Editor & Click-to-Char Caret', () => {
   it('mounts 0 textareas when unfocused and maintains strictly 1 active textarea across row switches with identical layout styles', () => {
     const store = mountStore(makeRichHierarchyDoc(), { focusedNodeId: null });
 
@@ -230,7 +230,7 @@ describe('Wave 2 SOTA Track 5: Flyweight Single-Active-Editor & Click-to-Char Ca
   });
 });
 
-describe('Wave 2 SOTA Track 5: Alt+Shift+ArrowUp/Down Sibling Reorder, Alt+0..5 Level Fold & IME Guard', () => {
+describe('Outline View: Alt+Shift+ArrowUp/Down Sibling Reorder, Alt+0..5 Level Fold & IME Guard', () => {
   it('reorders entire sibling subtree via Alt+Shift+ArrowDown/ArrowUp while preserving focus and selectionStart/selectionEnd, and blocks during IME composition', () => {
     const store = mountStore(makeRichHierarchyDoc(), { focusedNodeId: 'ch_2' });
 
@@ -362,7 +362,7 @@ describe('Wave 2 SOTA Track 5: Alt+Shift+ArrowUp/Down Sibling Reorder, Alt+0..5 
   });
 });
 
-describe('Wave 2 SOTA Track 5: Dual-Mode Switching Continuity Zero-Race Hardening', () => {
+describe('Outline View: Dual-Mode Switching Continuity Zero-Race Hardening', () => {
   it('auto-expands collapsed ancestor chain without polluting undo history, centers virtual window, and focuses target row with saved caret', () => {
     const store = mountStore(makeVirtualizedCollapsedDoc(220), {
       focusedNodeId: 'b_150_target',

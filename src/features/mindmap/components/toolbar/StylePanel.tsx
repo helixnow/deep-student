@@ -356,8 +356,9 @@ const StyleSettingsPanelBody: React.FC<{
                 <DsButton
                   key={value}
                   variant="ghost"
+                  size="sm"
                   className={cn(
-                    '!h-7 px-2 rounded-[var(--mm-radius-control,5px)] text-xs border transition-colors motion-reduce:transition-none justify-center',
+                    'px-2 py-1 rounded-[var(--mm-radius-control,5px)] text-xs border transition-colors motion-reduce:transition-none justify-center',
                     active
                       ? 'border-[var(--mm-primary)] bg-[var(--mm-primary-soft)] text-[var(--mm-primary)] font-medium'
                       : 'border-[var(--mm-border)] text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
@@ -375,10 +376,11 @@ const StyleSettingsPanelBody: React.FC<{
 
         <DsButton
           variant="ghost"
+          size="sm"
           role="switch"
           aria-checked={Boolean(effectiveTaperedEdges)}
           className={cn(
-            'flex w-full items-center justify-between gap-2 rounded-[var(--mm-radius-control,5px)] border px-2 py-1.5 !h-auto text-xs transition-colors motion-reduce:transition-none',
+            'flex w-full items-center justify-between gap-2 rounded-[var(--mm-radius-control,5px)] border px-2 py-1.5 text-xs transition-colors motion-reduce:transition-none',
             effectiveTaperedEdges
               ? 'border-[var(--mm-primary)] bg-[var(--mm-primary-soft)] text-[var(--mm-primary)] font-medium'
               : 'border-[var(--mm-border)] text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
@@ -648,7 +650,8 @@ const StyleSettingsPanelBody: React.FC<{
                 />
                 <DsButton
                   variant="ghost"
-                  className="ds-btn !h-7 px-2 text-xs [@media(pointer:coarse)]:!min-h-11"
+                  size="sm"
+                  className="ds-btn px-2 text-xs"
                   onClick={handleApplyHref}
                   data-testid="mm-style-href-apply"
                 >
@@ -714,8 +717,9 @@ const StyleSettingsPanelBody: React.FC<{
                         <DsButton
                           key={slug}
                           variant="ghost"
+                          size="sm"
                           className={cn(
-                            '!h-6 px-2 rounded-[var(--mm-radius-control,5px)] text-2xs border transition-colors motion-reduce:transition-none',
+                            'px-2 py-0.5 rounded-[var(--mm-radius-control,5px)] text-2xs border transition-colors motion-reduce:transition-none',
                             active
                               ? 'border-[var(--mm-primary)] bg-[var(--mm-primary-soft)] text-[var(--mm-primary)] font-medium'
                               : 'border-[var(--mm-border)] text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
@@ -748,8 +752,9 @@ const StyleSettingsPanelBody: React.FC<{
                           <DsButton
                             key={slug}
                             variant="ghost"
+                            size="sm"
                             className={cn(
-                              '!h-6 px-1.5 rounded-[var(--mm-radius-control,5px)] text-2xs border transition-colors motion-reduce:transition-none justify-center',
+                              'px-1.5 py-0.5 rounded-[var(--mm-radius-control,5px)] text-2xs border transition-colors motion-reduce:transition-none justify-center',
                               active
                                 ? 'border-[var(--mm-primary)] bg-[var(--mm-primary-soft)] text-[var(--mm-primary)] font-medium'
                                 : 'border-[var(--mm-border)] text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
@@ -927,10 +932,10 @@ export const StyleSettings: React.FC<{
       ) : (
         <DsButton
           variant="ghost"
+          size="sm"
           onClick={() => setIsOpen(!isOpen)}
           className={cn(
-            'flex items-center gap-2 px-2 h-7 rounded',
-            "relative [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2.5 [@media(pointer:coarse)]:after:content-['']",
+            'flex items-center gap-2 px-2 py-1 rounded',
             'bg-transparent hover:bg-[var(--mm-bg-hover)]',
             'border border-transparent',
             'transition-colors duration-100 motion-reduce:transition-none',

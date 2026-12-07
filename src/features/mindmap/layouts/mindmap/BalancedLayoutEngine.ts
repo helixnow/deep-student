@@ -4,7 +4,6 @@
  * 根节点居中，子节点左右分布的平衡布局
  */
 
-import type React from 'react';
 import type { Node, Edge } from '@xyflow/react';
 import type { MindMapNode, LayoutConfig, LayoutResult, NodeStyle } from '../../types';
 import type { LayoutCategory, LayoutDirection } from '../../registry/types';
@@ -24,7 +23,6 @@ import {
 import { isTreeDepthExceeded } from '../../utils/layout/countDescendants';
 import { compactSiblingSubtrees, isCompactionEnabled } from '../../utils/layout/compactTree';
 import { BaseLayoutEngine, MAX_TREE_DEPTH } from '../base/LayoutEngine';
-import { FishboneEdge } from '../fishbone/FishboneLayoutEngine';
 import { composeMixedSubtreeLayout } from '../mixedSubtreeComposer';
 import './TreeLayoutEngine';
 import '../logic/LogicTreeLayoutEngine';
@@ -60,9 +58,6 @@ export class BalancedLayoutEngine extends BaseLayoutEngine {
   readonly category: LayoutCategory = 'mindmap';
   readonly directions: LayoutDirection[] = ['both'];
   readonly defaultDirection: LayoutDirection = 'both';
-  readonly customEdgeTypes: Record<string, React.ComponentType<any>> = {
-    fishbone: FishboneEdge,
-  };
 
   /**
    * 按子树视觉高度与粘性侧锚定（preferredSide）分配左右

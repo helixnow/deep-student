@@ -10,7 +10,7 @@
  * - 批量样式 / 闪卡 / 属性修改聚合为单步 Undo（首节点记历史，其余 skipHistory: true）。
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useTranslation } from 'react-i18next';
 import {
@@ -334,7 +334,11 @@ export const MindMapFormatBar: React.FC = () => {
     }
   }, [storeApi]);
 
+  const exportingHandoutRef = useRef(false);
+  const [exportingHandout, setExportingHandout] = useState(false);
+
   const handleExportHandout = useCallback(() => {
+    if (exportingHandoutRef.current) return;
     const storeState = storeApi.getState();
     const targetIds = resolveFormatTargetIds(storeState);
     const { nodeById } = getCachedNodeIndex(storeState.document.root);
@@ -345,6 +349,8 @@ export const MindMapFormatBar: React.FC = () => {
     }
     if (selectedNodes.length === 0) return;
 
+    exportingHandoutRef.current = true;
+    setExportingHandout(true);
     void exportMindMapSelectionToHandoutNote({
       nodes: selectedNodes,
       mindmapId: storeState.mindmapId,
@@ -362,6 +368,10 @@ export const MindMapFormatBar: React.FC = () => {
           'error',
           t('mn5.exportHandoutFailed', { error: getErrorMessage(err) }),
         );
+      })
+      .finally(() => {
+        exportingHandoutRef.current = false;
+        setExportingHandout(false);
       });
   }, [storeApi, t]);
 
@@ -800,6 +810,7 @@ export const MindMapFormatBar: React.FC = () => {
         <TooltipTrigger asChild>
           <DsButton
             variant="ghost"
+            disabled={exportingHandout}
             className={formatPillBtnClass(false)}
             onClick={handleExportHandout}
             aria-label={t('mn5.exportHandout')}
