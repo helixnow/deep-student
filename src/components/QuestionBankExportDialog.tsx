@@ -32,6 +32,7 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { fileManager } from '@/utils/fileManager';
 import { canOpenFilesExternally, canRevealInFolder, revealFileOrOpen } from '@/utils/systemFileOpener';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
@@ -688,7 +689,7 @@ export const QuestionBankExportDialog: React.FC<QuestionBankExportDialogProps> =
         if (questions.some(question => question.groupId || question.materials?.length)) {
           showGlobalNotification(
             'warning',
-            t('exam_sheet:questionBank.export.csvGroupedUnsupported', { defaultValue: 'CSV 无法保留共享材料和题组关系，请选择 v2 JSON 或 ZIP 便携包。' }),
+            t('exam_sheet:questionBank.export.csvGroupedUnsupported', { defaultValue: 'CSV 无法保留共享材料和题组关系，请选择标准 JSON 或 ZIP 便携包。' }),
           );
           return;
         }
@@ -700,7 +701,7 @@ export const QuestionBankExportDialog: React.FC<QuestionBankExportDialogProps> =
         } catch (error: unknown) {
           console.error('[QuestionBankExportDialog] CSV export failed:', error);
           showGlobalNotification('error', t('exam_sheet:questionBank.export.csvFailed', {
-            error: String(error),
+            error: getErrorMessage(error),
           }));
         }
         return;
@@ -952,7 +953,7 @@ export const QuestionBankExportDialog: React.FC<QuestionBankExportDialogProps> =
       {canOpenFilesExternally() && (
         <div className="flex justify-center">
           <DsButton
-            variant="outline"
+            variant="ghost"
             size="sm"
             onClick={() => void handleRevealInFolder()}
           >

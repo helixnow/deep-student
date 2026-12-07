@@ -331,7 +331,8 @@
     "semantic_green": "Methodology",
     "semantic_blue": "Definition",
     "semantic_red": "Critique",
-    "semantic_purple": "Formula / Data"
+    "semantic_purple": "Formula / Data",
+    "pin_selection_unavailable": "Reselect the corresponding text on an unrotated page before pinning to an annotation"
   },
   "paperGuide": {
     "attach_for_comparison": "Add to current chat for comparison",

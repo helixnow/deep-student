@@ -18,8 +18,9 @@ import { DsButton } from '@/components/ui/DsButton';
 import { Progress } from '@/components/ui/shad/Progress';
 import { Badge } from '@/components/ui/shad/Badge';
 import { Card } from '@/components/ui/shad/Card';
+import { Textarea } from '@/components/ui/shad/Textarea';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { CustomScrollArea } from './custom-scroll-area';
 import {
   X,
   Eye,
@@ -189,18 +190,18 @@ const ReviewOptionList: React.FC<{
       const isWrongPick = revealed && isSelected && !correctKeys.has(key);
       return (
         <li key={option.key}>
-          <button
+          <DsButton
             type="button"
+            variant="ghost"
             disabled={revealed}
             aria-pressed={isSelected}
             onClick={() => onToggle(key)}
             data-correct={isCorrect || undefined}
             data-wrong={isWrongPick || undefined}
             className={cn(
-              'flex w-full items-start gap-2 rounded-md border px-3 py-2 text-left text-sm transition-colors',
-              '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
+              '!h-auto flex w-full items-start !justify-start gap-2 !whitespace-normal rounded-md border px-3 py-2 text-left text-sm font-normal transition-colors',
               !revealed && 'cursor-pointer hover:bg-[var(--interactive-hover)]',
-              revealed && 'cursor-default',
+              revealed && 'cursor-default disabled:opacity-100',
               isCorrect
                 ? 'border-success/40 bg-success/5'
                 : isWrongPick
@@ -215,7 +216,7 @@ const ReviewOptionList: React.FC<{
               <MarkdownRenderer content={option.content} />
             </div>
             {isCorrect && <CheckCircle size={16} weight="fill" className="mt-0.5 shrink-0 text-success" aria-label={correctLabel} />}
-          </button>
+          </DsButton>
         </li>
       );
     })}
@@ -290,7 +291,7 @@ const renderStructuredAnswer = (
       <ol className="space-y-1.5">
         {data.correct_order.map((key, index) => (
           <li key={key} className="flex items-center gap-2 text-sm">
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-success/15 text-[11px] font-semibold tabular-nums text-success">
+            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-success/15 text-xs font-semibold tabular-nums text-success">
               {index + 1}
             </span>
             <span>{itemMap.get(key) || key}</span>
@@ -898,10 +899,10 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
           {t('review:session.noItemsHint')}
         </p>
         <DsButton
-          variant="outline"
+          variant="ghost"
           size="sm"
           onClick={handleClose}
-          className="native-touch-target mt-2 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+          className="mt-2"
         >
           {t('common:close')}
         </DsButton>
@@ -930,11 +931,11 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
       )}>
         {hideExitButton ? null : exitArmed ? (
           <DsButton
-            variant="warning"
+            variant="ghost"
             size="sm"
             onClick={handleClose}
             title={t('review:session.exitDescription')}
-            className="min-h-11 shrink-0 gap-1.5 text-xs"
+            className="min-h-11 shrink-0 gap-1.5 border-warning/40 bg-warning/10 text-xs text-warning hover:bg-warning/15 hover:text-warning"
           >
             <WarningCircle size={14} />
             {t('review:session.exitConfirm')}
@@ -946,7 +947,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
             size="sm"
             onClick={handleClose}
             aria-label={t('review:session.exitTitle')}
-            className="h-11 w-11 shrink-0 sm:h-auto sm:w-auto [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+            className="shrink-0"
           >
             <X size={20} />
           </DsButton>
@@ -977,7 +978,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
       </div>
 
       {/* 卡片内容区：短题居中偏上留白自然，长题可平滑滚动 */}
-      <CustomScrollArea className="min-h-0 flex-1" viewportClassName="h-full">
+      <ScrollArea className="min-h-0 flex-1" viewportClassName="h-full">
         <div className="flex min-h-full flex-col justify-center px-4 py-5 pb-10">
         <Card
           key={`${session.startTime ?? 0}-${session.currentIndex}`}
@@ -1080,13 +1081,13 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
                 correctLabel={t('review:card.correctOption', { defaultValue: '正确选项' })}
               />
             ) : !showAnswer ? (
-              <textarea
+              <Textarea
                 value={draftAnswer}
                 onChange={(event) => setDraftAnswer(event.target.value)}
                 rows={4}
                 aria-label={t('review:answerFirst.yourAnswer', { defaultValue: '你的答案' })}
                 placeholder={t('review:answerFirst.placeholder', { defaultValue: '先写下你的答案再看（可选，会记进复习记录）' })}
-                className="mt-4 min-h-[112px] w-full resize-none rounded-xl border border-border/60 bg-background/60 px-3.5 py-3 text-base leading-relaxed text-foreground placeholder:text-muted-foreground/70 outline-none transition-colors focus:border-primary/50 focus:bg-background"
+                className="mt-4 min-h-[112px] w-full resize-none rounded-xl border border-border/60 bg-background/60 px-3.5 py-3 text-lg md:text-base [@media(pointer:coarse)]:text-lg leading-relaxed text-foreground placeholder:text-muted-foreground/70"
               />
             ) : draftAnswer.trim() ? (
               <div className="mt-4 rounded-xl border border-border/60 bg-background/50 px-3.5 py-3 text-sm" data-testid="review-your-answer">
@@ -1170,7 +1171,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
           </div>
         </Card>
         </div>
-      </CustomScrollArea>
+      </ScrollArea>
 
       {/* 底部操作区（清晰主次层级 + 移动端手势导航安全区） */}
       <div className="flex-shrink-0 border-t border-border/45 bg-[color:var(--surface-elevated)]/65 px-4 py-3 pb-[calc(0.875rem+var(--mobile-safe-area-bottom,0px))]">
@@ -1178,7 +1179,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
           /* 显示答案主操作 + 跳过次操作 */
           <div className="mx-auto flex max-w-2xl items-center gap-3">
             <DsButton
-              variant="outline"
+              variant="ghost"
               onClick={handleSkip}
               className="min-h-12 shrink-0 gap-2 rounded-xl border-border/70 bg-background/50 px-4 text-muted-foreground hover:bg-muted/60 hover:text-foreground"
             >
@@ -1186,7 +1187,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
               {t('review:action.skip')}
             </DsButton>
             <DsButton
-              variant="primary"
+              variant="ghost"
               onClick={revealAnswer}
               className="min-h-12 flex-1 gap-2 rounded-xl border-primary/40 bg-primary/15 px-5 font-medium text-primary hover:bg-primary/25 hover:text-primary"
             >
@@ -1194,7 +1195,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
               {userAnswer
                 ? t('review:action.checkAnswer', { defaultValue: '核对答案' })
                 : t('review:action.showAnswer')}
-              <kbd className="hidden sm:inline-flex items-center justify-center h-4 px-1.5 rounded border border-current/30 text-[10px] font-mono leading-none opacity-60">
+              <kbd className="hidden sm:inline-flex items-center justify-center h-4 px-1.5 rounded border border-current/30 text-2xs font-mono leading-none opacity-60">
                 {t('review:keyboard.space')}
               </kbd>
             </DsButton>
@@ -1234,7 +1235,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
             </p>
             {/* 评分指南：首题翻面后展示一次完整说明，之后收进上方 title */}
             {session.completedCount === 0 && (
-              <p className="text-[11px] text-center text-muted-foreground/70 mb-3 max-w-md mx-auto">
+              <p className="text-xs text-center text-muted-foreground/70 mb-3 max-w-md mx-auto">
                 {t('review:tips.ratingDesc')}
               </p>
             )}

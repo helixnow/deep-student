@@ -316,7 +316,8 @@
     "ask_ai_intro": "请帮我深入讲解我作文里的这处批注：",
     "ask_ai_outro": "为什么这里需要这样修改/关注？请给出 2 个同类示范例句帮我巩固。",
     "type_label": "批注类型",
-    "detail_label": "批注说明"
+    "detail_label": "批注说明",
+    "ask_ai_prompt": "请帮我深入讲解这处作文批注，并给出 2 个地道替换例句：\n{{context}}"
   },
   "result_ui": {
     "annotation_prev": "上一条批注",

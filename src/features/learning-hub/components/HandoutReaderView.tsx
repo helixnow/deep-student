@@ -11,6 +11,7 @@ import {
   Play,
   Printer,
   Translate,
+  X,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/utils/cn';
@@ -20,7 +21,7 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { translationDstuAdapter } from '@/dstu/adapters/translationDstuAdapter';
 import { saveTranslationDraftSnapshot } from '@/translation';
-import { workbenchBus } from '@/features/workbench/core/workbenchBus';
+import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import {
   CALLOUT_KIND_LABELS,
@@ -272,6 +273,8 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
   const [selectedAnswers, setSelectedAnswers] = useState<Record<string, number>>({});
   const [isPrintPreview, setIsPrintPreview] = useState(false);
   const [savedToNote, setSavedToNote] = useState(false);
+  const [savingToNote, setSavingToNote] = useState(false);
+  const [exportingMarkdown, setExportingMarkdown] = useState(false);
   const [translating, setTranslating] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
@@ -282,6 +285,8 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
   const feedbackTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const translatingRef = useRef(false);
+  const savingToNoteRef = useRef(false);
+  const exportingMarkdownRef = useRef(false);
   const prevDocRef = useRef(doc);
   const initialCompletedRef = useRef(initialCompletedSectionIds);
   initialCompletedRef.current = initialCompletedSectionIds;
@@ -506,6 +511,9 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
   }, []);
 
   const handleExportMarkdown = useCallback(async () => {
+    if (exportingMarkdownRef.current) return;
+    exportingMarkdownRef.current = true;
+    setExportingMarkdown(true);
     const md = handoutIrToMarkdown(normalizedDoc);
     try {
       if (onExportMarkdown) {
@@ -528,8 +536,12 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
           t('learningHub:handoutReader.exportedMarkdown', { defaultValue: '已导出 Markdown' }),
         );
       }
-    } catch (error) {
-      showActionFeedback(getErrorMessage(error));
+    } catch (error: unknown) {
+      showActionFeedback(null);
+      showGlobalNotification('error', getErrorMessage(error));
+    } finally {
+      exportingMarkdownRef.current = false;
+      setExportingMarkdown(false);
     }
   }, [doc, normalizedDoc, onExportMarkdown, showActionFeedback, t]);
 
@@ -539,16 +551,20 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
       if (onCopyHandout) {
         await onCopyHandout(md, doc);
       } else {
-        await copyTextToClipboard(md);
+        const copied = await copyTextToClipboard(md);
+        if (!copied) {
+          throw new Error(
+            t('learningHub:handoutReader.copyFailed', { defaultValue: '复制失败，请手动选中复制' }),
+          );
+        }
       }
       markCopiedKey('handout');
       showActionFeedback(
         t('learningHub:handoutReader.copiedHandout', { defaultValue: '已复制讲义' }),
       );
-    } catch {
-      showActionFeedback(
-        t('learningHub:handoutReader.copyFailed', { defaultValue: '复制失败，请手动选中复制' }),
-      );
+    } catch (error: unknown) {
+      showActionFeedback(null);
+      showGlobalNotification('error', getErrorMessage(error));
     }
   }, [doc, markCopiedKey, normalizedDoc, onCopyHandout, showActionFeedback, t]);
 
@@ -559,16 +575,22 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
         if (onCopySection) {
           await onCopySection(text, section, doc);
         } else {
-          await copyTextToClipboard(text);
+          const copied = await copyTextToClipboard(text);
+          if (!copied) {
+            throw new Error(
+              t('learningHub:handoutReader.copyFailed', {
+                defaultValue: '复制失败，请手动选中复制',
+              }),
+            );
+          }
         }
         markCopiedKey(`section:${sectionId}`);
         showActionFeedback(
           t('learningHub:handoutReader.copiedSection', { defaultValue: '已复制本章' }),
         );
-      } catch {
-        showActionFeedback(
-          t('learningHub:handoutReader.copyFailed', { defaultValue: '复制失败，请手动选中复制' }),
-        );
+      } catch (error: unknown) {
+        showActionFeedback(null);
+        showGlobalNotification('error', getErrorMessage(error));
       }
     },
     [doc, markCopiedKey, onCopySection, showActionFeedback, t],
@@ -620,13 +642,13 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
 
         if (createdId) {
           const payload = { resourceId: createdId, sourceText: trimmed, title };
-          workbenchBus.launch({
+          launchWorkbenchApp({
             typeId: 'translation',
             instanceKey: createdId,
             reason: 'api',
             payload,
           });
-          if (!workbenchBus.isEnabled()) {
+          if (!isWorkbenchHostEnabled()) {
             dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_TRANSLATION, {
               translationId: createdId,
               title,
@@ -638,26 +660,39 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
           return;
         }
 
+        const fallbackDraftId = `draft_handout_${now}`;
         saveTranslationDraftSnapshot({
-          id: null,
+          id: fallbackDraftId,
           srcLang: 'auto',
           tgtLang,
           sourceText: trimmed,
           translatedText: '',
           updatedAt: now,
         });
-        await copyTextToClipboard(trimmed).catch(() => false);
-        workbenchBus.launch({
+        const copied = await copyTextToClipboard(trimmed).catch(() => false);
+        launchWorkbenchApp({
           typeId: 'translation',
+          instanceKey: fallbackDraftId,
           reason: 'api',
-          payload: { sourceText: trimmed, title },
+          payload: { resourceId: fallbackDraftId, sourceText: trimmed, title },
         });
+        if (!isWorkbenchHostEnabled()) {
+          dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_TRANSLATION, {
+            translationId: fallbackDraftId,
+            title,
+          });
+        }
         showActionFeedback(
-          t('learningHub:handoutReader.sentToTranslateCopiedFallback', {
-            defaultValue: '已打开翻译工作台（文本已复制备用）',
-          }),
+          copied
+            ? t('learningHub:handoutReader.sentToTranslateCopiedFallback', {
+                defaultValue: '已打开翻译工作台（文本已复制备用）',
+              })
+            : t('learningHub:handoutReader.sentToTranslateDraftFallback', {
+                defaultValue: '已打开翻译工作台（已带入待译文本）',
+              }),
         );
       } catch (error: unknown) {
+        showActionFeedback(null);
         showGlobalNotification('error', getErrorMessage(error));
       } finally {
         translatingRef.current = false;
@@ -668,7 +703,9 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
   );
 
   const handleSaveToNote = useCallback(async () => {
-    if (!onSaveToNote) return;
+    if (!onSaveToNote || savingToNoteRef.current) return;
+    savingToNoteRef.current = true;
+    setSavingToNote(true);
     const md = handoutIrToMarkdown(normalizedDoc);
     try {
       const saveResult = await onSaveToNote(doc, md);
@@ -685,16 +722,30 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
       setSavedToNote(false);
       showActionFeedback(null);
       showGlobalNotification('error', getErrorMessage(error));
+    } finally {
+      savingToNoteRef.current = false;
+      setSavingToNote(false);
     }
   }, [doc, normalizedDoc, onSaveToNote, showActionFeedback, t]);
 
-  const handlePrintView = useCallback(() => {
-    setIsPrintPreview((prev) => !prev);
+  const handleEnterPrintView = useCallback(() => {
+    setIsPrintPreview(true);
     onPrintView?.(doc);
     showActionFeedback(
-      t('learningHub:handoutReader.toggledPrintView', { defaultValue: '已切换打印视图' }),
+      t('learningHub:handoutReader.toggledPrintView', { defaultValue: '已进入讲义打印预览' }),
     );
   }, [doc, onPrintView, showActionFeedback, t]);
+
+  const handleExitPrintView = useCallback(() => {
+    setIsPrintPreview(false);
+    showActionFeedback(null);
+  }, [showActionFeedback]);
+
+  const handleTriggerSystemPrint = useCallback(() => {
+    if (typeof window !== 'undefined' && typeof window.print === 'function') {
+      window.print();
+    }
+  }, []);
 
   const docDifficulty = doc.difficulty ?? 'intermediate';
 
@@ -704,12 +755,12 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
       data-print-mode={isPrintPreview ? 'true' : 'false'}
       className={cn(
         '@container/handout flex flex-col w-full bg-background text-foreground border border-border/35 rounded-xl overflow-hidden',
-        isPrintPreview && 'bg-background text-foreground shadow-sm print:border-0',
+        isPrintPreview && 'border-border/60 print:border-0 print:rounded-none',
         className,
       )}
     >
-      {/* 顶栏操作与全局状态区 */}
-      <header className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-3 @[520px]/handout:gap-3 @[520px]/handout:px-5 @[520px]/handout:py-3.5 border-b border-border/35 bg-muted/20">
+      {/* 顶栏操作与全局状态区（打印落纸时隐藏工具条 chrome） */}
+      <header className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-3 @[520px]/handout:gap-3 @[520px]/handout:px-5 @[520px]/handout:py-3.5 border-b border-border/35 bg-muted/20 print:hidden">
         <div className="flex items-center gap-3 min-w-0">
           <BookOpen className="w-4 h-4 text-primary shrink-0" />
           <div className="min-w-0">
@@ -733,149 +784,177 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-4">
-          {/* 阅读进度与自测得分率统计 */}
-          <div className="flex items-center gap-3 text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5">
-              <span>
-                {t('learningHub:handoutReader.estimatedRead', { defaultValue: '预计阅读' })}
-              </span>
-              <strong className="font-mono tabular-nums text-foreground">
-                {totalEstimatedMinutes}
-              </strong>
-              <span>
-                {t('learningHub:handoutReader.minutesUnit', { defaultValue: '分钟' })}
-              </span>
-            </span>
-            <span className="h-3 w-px bg-border/35" />
-            <span className="inline-flex items-center gap-1.5" data-testid="handout-reading-progress">
-              <span>
-                {t('learningHub:handoutReader.readingProgress', { defaultValue: '阅读进度' })}
-              </span>
-              <strong className="font-mono tabular-nums text-foreground">
-                {readingProgress.completed}/{readingProgress.total}
-              </strong>
-              <span className="font-mono tabular-nums text-muted-foreground">
-                ({readingProgress.percent}%)
-              </span>
-            </span>
-            {checkpointStats.total > 0 && (
-              <>
-                <span className="h-3 w-px bg-border/35" />
-                <span
-                  className="inline-flex items-center gap-1.5"
-                  data-testid="handout-checkpoint-score"
-                >
-                  <span>
-                    {t('learningHub:handoutReader.checkpointScore', {
-                      defaultValue: '自测得分率',
-                    })}
-                  </span>
-                  <strong className="font-mono tabular-nums text-foreground">
-                    {checkpointStats.accuracyRate}%
-                  </strong>
-                  <span className="font-mono tabular-nums text-muted-foreground">
-                    ({checkpointStats.correct}/{checkpointStats.total})
-                  </span>
+          {!isPrintPreview && (
+            /* 阅读进度与自测得分率统计 */
+            <div className="flex items-center gap-3 text-xs text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <span>
+                  {t('learningHub:handoutReader.estimatedRead', { defaultValue: '预计阅读' })}
                 </span>
-              </>
-            )}
-          </div>
-
-          {/* 顶栏操作按钮 */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <DsButton
-              variant="ghost"
-              size="sm"
-              onClick={() => void handleCopyHandout()}
-              data-testid="handout-copy-all-button"
-              className="!h-auto gap-1.5 !px-2.5 !py-1.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60 active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none"
-            >
-              {copiedKey === 'handout' ? (
-                <Check className="w-3.5 h-3.5 text-success" aria-hidden="true" />
-              ) : (
-                <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                <strong className="font-mono tabular-nums text-foreground">
+                  {totalEstimatedMinutes}
+                </strong>
+                <span>
+                  {t('learningHub:handoutReader.minutesUnit', { defaultValue: '分钟' })}
+                </span>
+              </span>
+              <span className="h-3 w-px bg-border/35" />
+              <span className="inline-flex items-center gap-1.5" data-testid="handout-reading-progress">
+                <span>
+                  {t('learningHub:handoutReader.readingProgress', { defaultValue: '阅读进度' })}
+                </span>
+                <strong className="font-mono tabular-nums text-foreground">
+                  {readingProgress.completed}/{readingProgress.total}
+                </strong>
+                <span className="font-mono tabular-nums text-muted-foreground">
+                  ({readingProgress.percent}%)
+                </span>
+              </span>
+              {checkpointStats.total > 0 && (
+                <>
+                  <span className="h-3 w-px bg-border/35" />
+                  <span
+                    className="inline-flex items-center gap-1.5"
+                    data-testid="handout-checkpoint-score"
+                  >
+                    <span>
+                      {t('learningHub:handoutReader.checkpointScore', {
+                        defaultValue: '自测得分率',
+                      })}
+                    </span>
+                    <strong className="font-mono tabular-nums text-foreground">
+                      {checkpointStats.accuracyRate}%
+                    </strong>
+                    <span className="font-mono tabular-nums text-muted-foreground">
+                      ({checkpointStats.correct}/{checkpointStats.total})
+                    </span>
+                  </span>
+                </>
               )}
-              <span>
-                {copiedKey === 'handout'
-                  ? t('learningHub:handoutReader.copied', { defaultValue: '已复制' })
-                  : t('learningHub:handoutReader.copyHandout', { defaultValue: '复制讲义' })}
-              </span>
-            </DsButton>
-            <DsButton
-              variant="ghost"
-              size="sm"
-              disabled={translating}
-              onClick={() =>
-                void handleSendToTranslate(handoutIrToMarkdown(normalizedDoc), doc.title)
-              }
-              data-testid="handout-translate-all-button"
-              className="!h-auto gap-1.5 !px-2.5 !py-1.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60 active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none"
-            >
-              <Translate className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>
-                {t('learningHub:handoutReader.sendToTranslate', { defaultValue: '发送到翻译' })}
-              </span>
-            </DsButton>
-            <DsButton
-              variant="ghost"
-              size="sm"
-              onClick={handleExportMarkdown}
-              className="!h-auto gap-1.5 !px-2.5 !py-1.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60 active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none"
-            >
-              <FileArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>
-                {t('learningHub:handoutReader.exportMarkdown', {
-                  defaultValue: '导出 Markdown',
-                })}
-              </span>
-            </DsButton>
-            {onSaveToNote && (
+            </div>
+          )}
+
+          {/* 顶栏操作按钮：打印预览态仅展示「立即打印」与「退出打印视图」真实动作 */}
+          {isPrintPreview ? (
+            <div className="flex flex-wrap items-center gap-1.5" data-testid="handout-print-toolbar">
               <DsButton
                 variant="ghost"
                 size="sm"
-                onClick={() => void handleSaveToNote()}
-                data-saved={savedToNote ? 'true' : 'false'}
-                className={cn(
-                  '!h-auto gap-1.5 !px-2.5 !py-1.5 text-xs font-medium rounded-md border border-border/35 active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none',
-                  savedToNote
-                    ? 'bg-success/15 text-success hover:bg-success/20'
-                    : 'bg-background text-foreground hover:bg-muted/60',
-                )}
+                onClick={handleTriggerSystemPrint}
+                data-testid="handout-print-now-button"
+                className="lg:h-8 gap-1.5 rounded-md border border-primary bg-primary px-3 text-xs font-medium text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground"
               >
-                {savedToNote ? (
-                  <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                ) : (
-                  <FilePlus className="w-3.5 h-3.5" aria-hidden="true" />
-                )}
+                <Printer className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>
-                  {savedToNote
-                    ? t('learningHub:handoutReader.savedToNote', {
-                        defaultValue: '已转存至笔记',
-                      })
-                    : t('learningHub:handoutReader.saveToNote', {
-                        defaultValue: '转存至笔记',
-                      })}
+                  {t('learningHub:handoutReader.printNow', { defaultValue: '立即打印' })}
                 </span>
               </DsButton>
-            )}
-            <DsButton
-              variant="ghost"
-              size="sm"
-              onClick={handlePrintView}
-              aria-pressed={isPrintPreview}
-              className={cn(
-                '!h-auto gap-1.5 !px-2.5 !py-1.5 text-xs font-medium rounded-md border border-border/35 active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none',
-                isPrintPreview
-                  ? 'bg-primary text-primary-foreground border-primary hover:bg-primary/90 hover:text-primary-foreground'
-                  : 'bg-background text-foreground hover:bg-muted/60',
+              <DsButton
+                variant="ghost"
+                size="sm"
+                onClick={handleExitPrintView}
+                data-testid="handout-exit-print-button"
+                className="lg:h-8 gap-1.5 rounded-md border border-border/35 bg-background px-2.5 text-xs font-medium text-foreground hover:bg-muted/60"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>
+                  {t('learningHub:handoutReader.exitPrintView', { defaultValue: '退出打印视图' })}
+                </span>
+              </DsButton>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <DsButton
+                variant="ghost"
+                size="sm"
+                onClick={() => void handleCopyHandout()}
+                data-testid="handout-copy-all-button"
+                className="lg:h-8 gap-1.5 px-2.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60"
+              >
+                {copiedKey === 'handout' ? (
+                  <Check className="w-3.5 h-3.5 text-success" aria-hidden="true" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  {copiedKey === 'handout'
+                    ? t('learningHub:handoutReader.copied', { defaultValue: '已复制' })
+                    : t('learningHub:handoutReader.copyHandout', { defaultValue: '复制讲义' })}
+                </span>
+              </DsButton>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                disabled={translating}
+                onClick={() =>
+                  void handleSendToTranslate(handoutIrToMarkdown(normalizedDoc), doc.title)
+                }
+                data-testid="handout-translate-all-button"
+                className="lg:h-8 gap-1.5 px-2.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60"
+              >
+                <Translate className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>
+                  {t('learningHub:handoutReader.sendToTranslate', { defaultValue: '发送到翻译' })}
+                </span>
+              </DsButton>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                disabled={exportingMarkdown}
+                onClick={() => void handleExportMarkdown()}
+                className="lg:h-8 gap-1.5 px-2.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60"
+              >
+                <FileArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>
+                  {t('learningHub:handoutReader.exportMarkdown', {
+                    defaultValue: '导出 Markdown',
+                  })}
+                </span>
+              </DsButton>
+              {onSaveToNote && (
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  disabled={savingToNote}
+                  onClick={() => void handleSaveToNote()}
+                  data-saved={savedToNote ? 'true' : 'false'}
+                  className={cn(
+                    'lg:h-8 gap-1.5 px-2.5 text-xs font-medium rounded-md border border-border/35',
+                    savedToNote
+                      ? 'bg-success/15 text-success hover:bg-success/20'
+                      : 'bg-background text-foreground hover:bg-muted/60',
+                  )}
+                >
+                  {savedToNote ? (
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <FilePlus className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    {savedToNote
+                      ? t('learningHub:handoutReader.savedToNote', {
+                          defaultValue: '已转存至笔记',
+                        })
+                      : t('learningHub:handoutReader.saveToNote', {
+                          defaultValue: '转存至笔记',
+                        })}
+                  </span>
+                </DsButton>
               )}
-            >
-              <Printer className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>
-                {t('learningHub:handoutReader.printView', { defaultValue: '打印视图' })}
-              </span>
-            </DsButton>
-          </div>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                onClick={handleEnterPrintView}
+                aria-pressed={isPrintPreview}
+                className="lg:h-8 gap-1.5 px-2.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60"
+              >
+                <Printer className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>
+                  {t('learningHub:handoutReader.printView', { defaultValue: '打印视图' })}
+                </span>
+              </DsButton>
+            </div>
+          )}
         </div>
       </header>
 
@@ -883,23 +962,29 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
         <div
           role="status"
           aria-live="polite"
-          className="px-5 py-1.5 text-xs bg-primary/10 text-primary border-b border-border/35 flex items-center justify-between ui-fade-in motion-reduce:animate-none"
+          className="px-5 py-1.5 text-xs bg-primary/10 text-primary border-b border-border/35 flex items-center justify-between ui-fade-in motion-reduce:animate-none print:hidden"
         >
           <span>{actionFeedback}</span>
           <DsButton
             variant="ghost"
             size="sm"
             onClick={() => showActionFeedback(null)}
-            className="!h-auto !px-1.5 !py-0.5 text-2xs text-primary underline hover:bg-primary/10 motion-reduce:transition-none"
+            className="lg:h-6 px-1.5 text-2xs text-primary underline hover:bg-primary/10 motion-reduce:transition-none"
           >
             {t('learningHub:handoutReader.dismissFeedback', { defaultValue: '关闭提示' })}
           </DsButton>
         </div>
       )}
 
-      {/* 主体：左侧 TOC 目录导航 + 右侧印刷级正文排版（按容器宽自适应，避免 380px 伴读栏误切双栏） */}
-      <div className="grid grid-cols-1 @[720px]/handout:grid-cols-12 min-h-[320px] @[720px]/handout:min-h-[520px]">
-        {/* 左侧目录导航与难度筛选 */}
+      {/* 主体：正常态为左侧 TOC 目录导航 + 右侧正文；打印预览态隐藏目录与筛选栏，切换单栏纸墨排版 */}
+      <div
+        className={cn(
+          'grid grid-cols-1 min-h-[320px]',
+          !isPrintPreview && '@[720px]/handout:grid-cols-12 @[720px]/handout:min-h-[520px]',
+        )}
+      >
+        {/* 左侧目录导航与难度筛选（打印视图下彻底隐藏） */}
+        {!isPrintPreview && (
         <aside
           aria-label={t('learningHub:handoutReader.tocAria', { defaultValue: '章节目录导航' })}
           className="@[720px]/handout:col-span-3 border-b @[720px]/handout:border-b-0 @[720px]/handout:border-r border-border/35 bg-muted/10 p-3 @[520px]/handout:p-4 flex flex-col gap-3 @[520px]/handout:gap-4"
@@ -1020,9 +1105,17 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
             )}
           </nav>
         </aside>
+        )}
 
-        {/* 右侧印刷级讲义正文 */}
-        <main className="@[720px]/handout:col-span-9 p-3.5 @[520px]/handout:p-6 @[720px]/handout:p-8 flex flex-col gap-6 @[520px]/handout:gap-8">
+        {/* 右侧印刷级讲义正文（打印预览态切换单栏纸墨排版） */}
+        <main
+          className={cn(
+            'flex flex-col gap-6 @[520px]/handout:gap-8',
+            isPrintPreview
+              ? 'col-span-full mx-auto w-full max-w-3xl p-6 @[520px]/handout:p-8 print:max-w-none print:p-0'
+              : '@[720px]/handout:col-span-9 p-3.5 @[520px]/handout:p-6 @[720px]/handout:p-8',
+          )}
+        >
           {/* 讲义标题与导读摘要 */}
           <div className="pb-6 border-b border-border/35">
             <h1 className="text-2xl font-bold tracking-tight text-foreground mb-3">
@@ -1036,7 +1129,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
           </div>
 
           {/* 章节列表 */}
-          {filteredSectionEntries.map(({ section, index, id, difficulty }) => {
+          {(isPrintPreview ? allSectionEntries : filteredSectionEntries).map(({ section, index, id, difficulty }) => {
             const isCompleted = completedSections.has(id);
             const isActive = activeSectionId === id;
             const sectionAnchorKey = `section:${id}`;
@@ -1058,7 +1151,8 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                 data-active={isActive ? 'true' : 'false'}
                 className={cn(
                   'scroll-mt-4 flex flex-col gap-4 pb-8 border-b border-border/35 last:border-b-0 transition-[background-color,box-shadow] duration-200 motion-reduce:transition-none',
-                  isActive && 'ring-1 ring-primary/20 rounded-lg p-3 -mx-2 @[520px]/handout:p-4 @[520px]/handout:-mx-4 bg-muted/5',
+                  !isPrintPreview && isActive && 'ring-1 ring-primary/20 rounded-lg p-3 -mx-2 @[520px]/handout:p-4 @[520px]/handout:-mx-4 bg-muted/5',
+                  isPrintPreview && 'break-inside-avoid-page',
                 )}
               >
                 {/* 章节标题行 */}
@@ -1083,7 +1177,8 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                         })}
                       </span>
                     )}
-                    {onSeekTimestamp &&
+                    {!isPrintPreview &&
+                      onSeekTimestamp &&
                       section.anchorSeconds !== undefined &&
                       formattedAnchorTime && (
                         <DsButton
@@ -1096,7 +1191,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                             defaultValue: '跳转至 {{time}}',
                           })}
                           className={cn(
-                            '!h-auto gap-1 !px-2 !py-0.5 text-2xs font-mono tabular-nums rounded-full border active:scale-95 motion-reduce:transition-none motion-reduce:transform-none',
+                            'lg:h-6 gap-1 px-2 text-2xs font-mono tabular-nums rounded-full border',
                             isSectionJustSeeked
                               ? 'border-success/40 bg-success/15 text-success hover:bg-success/20'
                               : 'border-border/35 bg-background/80 text-primary hover:bg-primary/10',
@@ -1119,89 +1214,91 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                       )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <DsButton
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => void handleCopySection(section, index, id)}
-                      data-testid={`handout-copy-section-${id}`}
-                      className="!h-auto gap-1 !px-2 !py-1 text-xs rounded border border-border/35 text-muted-foreground hover:text-foreground hover:bg-muted/50 active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none"
-                    >
-                      {copiedKey === `section:${id}` ? (
-                        <Check className="w-3 h-3 text-success" aria-hidden="true" />
-                      ) : (
-                        <Copy className="w-3 h-3" aria-hidden="true" />
-                      )}
-                      <span>
-                        {copiedKey === `section:${id}`
-                          ? t('learningHub:handoutReader.copied', { defaultValue: '已复制' })
-                          : t('learningHub:handoutReader.copySection', { defaultValue: '复制本章' })}
-                      </span>
-                    </DsButton>
-                    <DsButton
-                      variant="ghost"
-                      size="sm"
-                      disabled={translating}
-                      onClick={() =>
-                        void handleSendToTranslate(
-                          handoutSectionToText(section, index),
-                          formatHandoutSectionHeading(index, section.heading),
-                          id,
-                        )
-                      }
-                      data-testid={`handout-translate-section-${id}`}
-                      className="!h-auto gap-1 !px-2 !py-1 text-xs rounded border border-border/35 text-muted-foreground hover:text-foreground hover:bg-muted/50 active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none"
-                    >
-                      <Translate className="w-3 h-3" aria-hidden="true" />
-                      <span>
-                        {t('learningHub:handoutReader.sendToTranslate', { defaultValue: '发送到翻译' })}
-                      </span>
-                    </DsButton>
-                    {onBindMiniChatAnchor && (
+                  {!isPrintPreview && (
+                    <div className="flex flex-wrap items-center gap-2">
                       <DsButton
                         variant="ghost"
                         size="sm"
-                        onClick={() =>
-                          onBindMiniChatAnchor({
-                            kind: 'handout_section',
-                            label: formatHandoutSectionHeading(index, section.heading),
-                            referenceId: id,
-                          })
-                        }
-                        className="!h-auto gap-1 !px-2 !py-1 text-xs rounded border border-border/35 text-muted-foreground hover:text-foreground hover:bg-muted/50 active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none"
+                        onClick={() => void handleCopySection(section, index, id)}
+                        data-testid={`handout-copy-section-${id}`}
+                        className="lg:h-7 gap-1 px-2 text-xs rounded border border-border/35 text-muted-foreground hover:text-foreground hover:bg-muted/50"
                       >
-                        <ChatCircleDots className="w-3 h-3" aria-hidden="true" />
+                        {copiedKey === `section:${id}` ? (
+                          <Check className="w-3 h-3 text-success" aria-hidden="true" />
+                        ) : (
+                          <Copy className="w-3 h-3" aria-hidden="true" />
+                        )}
                         <span>
-                          {t('learningHub:handoutReader.askCompanion', {
-                            defaultValue: '伴读提问',
-                          })}
+                          {copiedKey === `section:${id}`
+                            ? t('learningHub:handoutReader.copied', { defaultValue: '已复制' })
+                            : t('learningHub:handoutReader.copySection', { defaultValue: '复制本章' })}
                         </span>
                       </DsButton>
-                    )}
-                    <DsButton
-                      variant="ghost"
-                      size="sm"
-                      aria-pressed={isCompleted}
-                      onClick={() => handleToggleSectionRead(id)}
-                      className={cn(
-                        '!h-auto gap-1 !px-2.5 !py-1 text-xs rounded border active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none',
-                        isCompleted
-                          ? 'bg-success/15 text-success border-border/35 hover:bg-success/20'
-                          : 'border-border/35 text-muted-foreground hover:text-foreground hover:bg-muted/50',
-                      )}
-                    >
-                      <Check className="w-3 h-3" aria-hidden="true" />
-                      <span>
-                        {isCompleted
-                          ? t('learningHub:handoutReader.completedRead', {
-                              defaultValue: '已完成阅读',
+                      <DsButton
+                        variant="ghost"
+                        size="sm"
+                        disabled={translating}
+                        onClick={() =>
+                          void handleSendToTranslate(
+                            handoutSectionToText(section, index),
+                            formatHandoutSectionHeading(index, section.heading),
+                            id,
+                          )
+                        }
+                        data-testid={`handout-translate-section-${id}`}
+                        className="lg:h-7 gap-1 px-2 text-xs rounded border border-border/35 text-muted-foreground hover:text-foreground hover:bg-muted/50"
+                      >
+                        <Translate className="w-3 h-3" aria-hidden="true" />
+                        <span>
+                          {t('learningHub:handoutReader.sendToTranslate', { defaultValue: '发送到翻译' })}
+                        </span>
+                      </DsButton>
+                      {onBindMiniChatAnchor && (
+                        <DsButton
+                          variant="ghost"
+                          size="sm"
+                          onClick={() =>
+                            onBindMiniChatAnchor({
+                              kind: 'handout_section',
+                              label: formatHandoutSectionHeading(index, section.heading),
+                              referenceId: id,
                             })
-                          : t('learningHub:handoutReader.markRead', {
-                              defaultValue: '标记已读',
+                          }
+                          className="lg:h-7 gap-1 px-2 text-xs rounded border border-border/35 text-muted-foreground hover:text-foreground hover:bg-muted/50"
+                        >
+                          <ChatCircleDots className="w-3 h-3" aria-hidden="true" />
+                          <span>
+                            {t('learningHub:handoutReader.askCompanion', {
+                              defaultValue: '伴读提问',
                             })}
-                      </span>
-                    </DsButton>
-                  </div>
+                          </span>
+                        </DsButton>
+                      )}
+                      <DsButton
+                        variant="ghost"
+                        size="sm"
+                        aria-pressed={isCompleted}
+                        onClick={() => handleToggleSectionRead(id)}
+                        className={cn(
+                          'lg:h-7 gap-1 px-2.5 text-xs rounded border',
+                          isCompleted
+                            ? 'bg-success/15 text-success border-border/35 hover:bg-success/20'
+                            : 'border-border/35 text-muted-foreground hover:text-foreground hover:bg-muted/50',
+                        )}
+                      >
+                        <Check className="w-3 h-3" aria-hidden="true" />
+                        <span>
+                          {isCompleted
+                            ? t('learningHub:handoutReader.completedRead', {
+                                defaultValue: '已完成阅读',
+                              })
+                            : t('learningHub:handoutReader.markRead', {
+                                defaultValue: '标记已读',
+                              })}
+                        </span>
+                      </DsButton>
+                    </div>
+                  )}
                 </div>
 
                 {/* 章节内容块渲染 */}
@@ -1413,7 +1510,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                                 {t('learningHub:handoutReader.figurePrefix', {
                                   defaultValue: '配图（时间锚点',
                                 })}{' '}
-                                {onSeekTimestamp ? (
+                                {onSeekTimestamp && !isPrintPreview ? (
                                   <DsButton
                                     variant="ghost"
                                     size="sm"
@@ -1424,7 +1521,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                                       defaultValue: '跳转至 {{time}}',
                                     })}
                                     className={cn(
-                                      'inline-flex !h-auto gap-1 !px-1.5 !py-0.5 text-2xs font-mono tabular-nums rounded border active:scale-95 motion-reduce:transition-none motion-reduce:transform-none',
+                                      'inline-flex lg:h-6 gap-1 px-1.5 text-2xs font-mono tabular-nums rounded border',
                                       isFigureJustSeeked
                                         ? 'border-success/40 bg-success/15 text-success'
                                         : 'border-border/35 bg-background text-primary hover:bg-primary/10',
@@ -1438,7 +1535,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                                     <span>{figureTimeLabel}</span>
                                   </DsButton>
                                 ) : (
-                                  <span className="font-mono tabular-nums">{block.ts}s</span>
+                                  <span className="font-mono tabular-nums">{figureTimeLabel}</span>
                                 )}
                                 {t('learningHub:handoutReader.figureSuffix', {
                                   defaultValue: '）：',
@@ -1462,7 +1559,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                           <div
                             key={blockKey}
                             data-testid={`handout-checkpoint-${block.id}`}
-                            className="rounded-lg border border-border/35 bg-card p-4 flex flex-col gap-3"
+                            className="rounded-lg border border-border/35 bg-card p-4 flex flex-col gap-3 break-inside-avoid-page"
                           >
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-xs font-semibold text-foreground">
@@ -1470,7 +1567,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                                   defaultValue: '随堂自测与概念检验',
                                 })}
                               </span>
-                              {isAnswered && (
+                              {!isPrintPreview && isAnswered && (
                                 <span
                                   className={cn(
                                     'text-xs font-medium px-2 py-0.5 rounded ui-fade-in motion-reduce:animate-none',
@@ -1494,55 +1591,68 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                               {renderHandoutInlineMarkdown(block.question)}
                             </p>
 
-                            <div className="grid grid-cols-1 gap-2">
-                              {block.options.map((option, optIdx) => {
-                                const optionLetter = String.fromCharCode(65 + optIdx);
-                                const isSelected = userChoice === optIdx;
-                                const isRightOption = optIdx === block.answerIndex;
-
-                                return (
-                                  <DsButton
-                                    key={optIdx}
-                                    variant="ghost"
-                                    size="sm"
-                                    aria-pressed={isSelected}
-                                    onClick={() =>
-                                      handleSelectCheckpointOption(block.id, optIdx, id)
-                                    }
-                                    className={cn(
-                                      '!h-auto !w-full !justify-between !whitespace-normal !px-3 !py-2 rounded-md border text-left text-xs font-normal active:scale-[0.99] motion-reduce:transition-none motion-reduce:transform-none',
-                                      !isAnswered &&
-                                        'border-border/35 bg-background text-foreground hover:bg-muted/50',
-                                      isAnswered &&
-                                        isRightOption &&
-                                        'border-border/35 bg-success/15 text-foreground font-medium hover:bg-success/20',
-                                      isAnswered &&
-                                        isSelected &&
-                                        !isRightOption &&
-                                        'border-destructive/50 bg-destructive/10 text-destructive hover:bg-destructive/15 hover:text-destructive',
-                                      isAnswered &&
-                                        !isSelected &&
-                                        !isRightOption &&
-                                        'border-border/35 bg-background/50 text-muted-foreground hover:bg-muted/30',
-                                    )}
-                                  >
-                                    <span className="flex items-center gap-2">
-                                      <span className="font-mono tabular-nums font-semibold">
-                                        {optionLetter}.
-                                      </span>
-                                      <span>{renderHandoutInlineMarkdown(option)}</span>
+                            {isPrintPreview ? (
+                              <ol className="space-y-1.5 pl-1 text-xs text-foreground/90">
+                                {block.options.map((option, optIdx) => (
+                                  <li key={optIdx} className="flex items-baseline gap-2 leading-relaxed">
+                                    <span className="font-mono tabular-nums font-semibold">
+                                      {String.fromCharCode(65 + optIdx)}.
                                     </span>
-                                    {isAnswered && isRightOption && (
-                                      <span className="text-2xs text-success shrink-0">
-                                        {t('learningHub:handoutReader.correctOptionBadge', {
-                                          defaultValue: '正确答案',
-                                        })}
+                                    <span>{renderHandoutInlineMarkdown(option)}</span>
+                                  </li>
+                                ))}
+                              </ol>
+                            ) : (
+                              <div className="grid grid-cols-1 gap-2">
+                                {block.options.map((option, optIdx) => {
+                                  const optionLetter = String.fromCharCode(65 + optIdx);
+                                  const isSelected = userChoice === optIdx;
+                                  const isRightOption = optIdx === block.answerIndex;
+
+                                  return (
+                                    <DsButton
+                                      key={optIdx}
+                                      variant="ghost"
+                                      size="sm"
+                                      aria-pressed={isSelected}
+                                      onClick={() =>
+                                        handleSelectCheckpointOption(block.id, optIdx, id)
+                                      }
+                                      className={cn(
+                                        '!h-auto !w-full !justify-between !whitespace-normal !px-3 !py-2 rounded-md border text-left text-xs font-normal',
+                                        !isAnswered &&
+                                          'border-border/35 bg-background text-foreground hover:bg-muted/50',
+                                        isAnswered &&
+                                          isRightOption &&
+                                          'border-border/35 bg-success/15 text-foreground font-medium hover:bg-success/20',
+                                        isAnswered &&
+                                          isSelected &&
+                                          !isRightOption &&
+                                          'border-destructive/50 bg-destructive/10 text-destructive hover:bg-destructive/15 hover:text-destructive',
+                                        isAnswered &&
+                                          !isSelected &&
+                                          !isRightOption &&
+                                          'border-border/35 bg-background/50 text-muted-foreground hover:bg-muted/30',
+                                      )}
+                                    >
+                                      <span className="flex items-center gap-2">
+                                        <span className="font-mono tabular-nums font-semibold">
+                                          {optionLetter}.
+                                        </span>
+                                        <span>{renderHandoutInlineMarkdown(option)}</span>
                                       </span>
-                                    )}
-                                  </DsButton>
-                                );
-                              })}
-                            </div>
+                                      {isAnswered && isRightOption && (
+                                        <span className="text-2xs text-success shrink-0">
+                                          {t('learningHub:handoutReader.correctOptionBadge', {
+                                            defaultValue: '正确答案',
+                                          })}
+                                        </span>
+                                      )}
+                                    </DsButton>
+                                  );
+                                })}
+                              </div>
+                            )}
 
                             {isAnswered && (
                               <div

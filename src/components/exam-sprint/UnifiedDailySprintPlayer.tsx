@@ -5,9 +5,9 @@ import {
   ArrowClockwise,
   ArrowUUpLeft,
   ArrowsOutSimple,
+  ChatCircleText,
   CheckCircle,
   CircleNotch,
-  Sparkle,
   SpeakerHigh,
   StopCircle,
   WarningCircle,
@@ -1469,7 +1469,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
             <div className="mt-1 flex items-center gap-2">
               <DsButton
                 type="button"
-                variant="primary"
+                variant="ghost"
                 onClick={() => {
                   if (phase.settlementRetry) {
                     void runSettlement(phase.settlementRetry.plan, phase.settlementRetry.records);
@@ -1484,7 +1484,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
               </DsButton>
               <DsButton
                 type="button"
-                variant="default"
+                variant="ghost"
                 onClick={onClose}
                 className="!h-auto min-h-[44px] rounded-lg px-4 py-2 text-xs font-medium active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
               >
@@ -1517,7 +1517,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
               ) : null}
               <DsButton
                 type="button"
-                variant="default"
+                variant="ghost"
                 onClick={onClose}
                 className="min-h-[44px] rounded-lg px-4 py-2 text-xs font-medium active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
               >
@@ -1641,9 +1641,9 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
                   size="sm"
                   data-testid="sprint-ask-ai"
                   onClick={handleAskAi}
-                  className="!h-auto min-h-[36px] gap-1.5 rounded-lg border border-primary/30 bg-primary/[0.06] px-2.5 py-1 text-xs font-medium text-primary hover:bg-primary/[0.12]"
+                  className="lg:h-9 gap-1.5 rounded-lg border border-primary/30 bg-primary/[0.06] px-2.5 text-xs font-medium text-primary hover:bg-primary/[0.12]"
                 >
-                  <Sparkle size={13} weight="bold" aria-hidden="true" />
+                  <ChatCircleText size={13} weight="bold" aria-hidden="true" />
                   <span>{t('examSprint.player.askAiExplain', { defaultValue: '问 AI 讲透' })}</span>
                 </DsButton>
               </div>
@@ -1652,7 +1652,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
             {!revealed ? (
               <DsButton
                 type="button"
-                variant="primary"
+                variant="ghost"
                 data-testid="sprint-reveal-button"
                 aria-keyshortcuts="Space"
                 onClick={handleReveal}

@@ -317,7 +317,10 @@
     "emptyHint": "Questions you get wrong join the review plan automatically and show up here when due.",
     "loadFailed": "Couldn't load due mistakes",
     "skipped": "Deleted questions skipped: {{count}}",
-    "openMistakeBook": "See all mistakes"
+    "openMistakeBook": "See all mistakes",
+    "exitConfirmHint": "Press back again to leave review (rated items are saved)",
+    "continueReview": "Keep reviewing",
+    "confirmExit": "Leave review"
   },
   "examSprint": {
     "hud": {
@@ -422,6 +425,15 @@
       },
       "suggestedGood": "Correct — suggested: Good",
       "suggestedAgain": "Incorrect — suggested: Again",
+      "askAiPrompt": "I ran into a tough item during my Daily Sprint that I haven't fully mastered yet. Please break it down clearly: explain the core concept and underlying logic, highlight common pitfalls and a memorable rule of thumb, then give me 1 quick practice question of the same type.\n\n{{card}}",
+      "viewingAiReturn": "Asking AI · Return to Sprint",
+      "viewingSourceReturn": "Viewing source · Return to Sprint",
+      "restoreFullscreen": "Restore full screen",
+      "resumedBadge": "Resumed",
+      "undoLast": "Undo previous item",
+      "stopReading": "Stop reading aloud",
+      "readAloud": "Read aloud",
+      "askAiExplain": "Ask AI",
       "rating": {
         "again": "Again",
         "hard": "Hard",
@@ -458,7 +470,11 @@
       },
       "deferredCalmNote": "Remaining {{count}} due items are smoothly scheduled across upcoming days by exam priority",
       "finishReturn": "Done",
-      "extraTenMinutes": "Extra 10m Sprint"
+      "extraTenMinutes": "Extra 10m Sprint",
+      "reinforcePrompt": "Help me reinforce my weak concept \"{{concept}}\": first explain the core idea in three concise sentences; next create 3 progressive practice questions and save them into a question set named \"Weak Point Practice\" with \"{{concept}}\" as the first topic tag on each question so my mastery updates when I answer them; finally point out the most common pitfalls.",
+      "conceptsTapHint": "Click a concept to launch guided practice with AI",
+      "reinforceTooltip": "Launch guided practice with AI for \"{{concept}}\"",
+      "reinforceCta": "Practice with AI"
     },
     "toolAction": {
       "startWithMinutes": "Start Daily Sprint · ~{{minutes}}m",

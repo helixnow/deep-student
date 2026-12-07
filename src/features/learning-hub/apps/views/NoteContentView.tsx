@@ -56,6 +56,7 @@ import { addTypedEventListener } from '@/events';
 import { useIsMobile } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import i18n from '@/i18n';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { reportError, toVfsError, VfsError, VfsErrorCode, type Result } from '@/shared/result';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import { cn } from '@/utils/cn';
@@ -506,7 +507,7 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
         setIncoming(nextIncoming);
       } catch (err) {
         if (!cancelled) {
-          setErrorMessage(err instanceof Error ? err.message : String(err));
+          setErrorMessage(getErrorMessage(err));
         }
       } finally {
         if (!cancelled) {
@@ -2229,26 +2230,9 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   }
 
   const contextBeforeOutline = (
-    <div className="space-y-2">
-      <div className="px-3 pt-2">
-        <DsButton
-          variant="ghost"
-          size="sm"
-          className="w-full justify-between px-2.5 text-xs text-muted-foreground hover:text-foreground"
-          onClick={() => setBacklinksOpen(true)}
-          data-testid="note-context-open-backlinks"
-        >
-          <span className="inline-flex items-center gap-1.5">
-            <LinkSimple size={14} aria-hidden="true" />
-            <span>{backlinksLabel}</span>
-          </span>
-          <ArrowUpRight size={13} aria-hidden="true" />
-        </DsButton>
-      </div>
-      <Suspense fallback={null}>
-        <LazyNoteLearningPropertiesSection key={`${noteId}:${node.path}`} node={node} readOnly={readOnly} />
-      </Suspense>
-    </div>
+    <Suspense fallback={null}>
+      <LazyNoteLearningPropertiesSection key={`${noteId}:${node.path}`} node={node} readOnly={readOnly} />
+    </Suspense>
   );
 
   return (

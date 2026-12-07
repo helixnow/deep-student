@@ -34,9 +34,7 @@ export function classifyEssayMistakeItems(rawGrading: string): {
   suggestions: ClassifiedEssayMistakeItem[];
   all: ClassifiedEssayMistakeItem[];
 } {
-  const t = (key: string, options?: Record<string, unknown>) =>
-    i18next.t(`essay_grading:mistakes.${key}`, options ?? {}) as string;
-  const subject = t('tag', { defaultValue: '作文' });
+  const subject = i18next.t('essay_grading:mistakes.tag', { defaultValue: '作文' }) as string;
   const seen = new Set<string>();
   const errors: ClassifiedEssayMistakeItem[] = [];
   const suggestions: ClassifiedEssayMistakeItem[] = [];
@@ -50,13 +48,13 @@ export function classifyEssayMistakeItems(rawGrading: string): {
         category: 'suggestion',
         title: summarizeTitle(oldText),
         draft: {
-          content: t('replace_prompt', {
+          content: i18next.t('essay_grading:mistakes.replace_prompt', {
             defaultValue: '改正下列句子中的问题：\n{{text}}',
             text: oldText,
-          }),
+          }) as string,
           answer: oneLine(marker.newText) || undefined,
           explanation: oneLine(marker.reason) || undefined,
-          tags: [subject, t('replace_tag', { defaultValue: '改写' })],
+          tags: [subject, i18next.t('essay_grading:mistakes.replace_tag', { defaultValue: '改写' }) as string],
         },
       };
     } else if (marker.type === 'err' && oneLine(marker.content)) {
@@ -64,14 +62,14 @@ export function classifyEssayMistakeItems(rawGrading: string): {
         ? (i18next.t(`essay_grading:markers.error.${marker.errorType}`, {
             defaultValue: marker.errorType,
           }) as string)
-        : t('error_tag', { defaultValue: '错误' });
+        : (i18next.t('essay_grading:mistakes.error_tag', { defaultValue: '错误' }) as string);
       const rawExplanation = oneLine(marker.explanation);
       const answer = rawExplanation
-        ? t('error_answer', {
+        ? (i18next.t('essay_grading:mistakes.error_answer', {
             defaultValue: '{{type}}：{{explanation}}',
             type: typeLabel,
             explanation: rawExplanation,
-          })
+          }) as string)
         : typeLabel;
       const isSuggestion = Boolean(marker.errorType && ERR_SUGGESTION_TYPES.has(marker.errorType));
       const text = oneLine(marker.content);
@@ -79,10 +77,10 @@ export function classifyEssayMistakeItems(rawGrading: string): {
         category: isSuggestion ? 'suggestion' : 'error',
         title: summarizeTitle(text),
         draft: {
-          content: t('error_prompt', {
+          content: i18next.t('essay_grading:mistakes.error_prompt', {
             defaultValue: '指出并改正下列内容中的错误：\n{{text}}',
             text,
-          }),
+          }) as string,
           answer,
           explanation: rawExplanation || typeLabel,
           // 错误类型放首位：掌握度按首个标签归类知识点
@@ -92,17 +90,18 @@ export function classifyEssayMistakeItems(rawGrading: string): {
     } else if (marker.type === 'del' && oneLine(marker.content)) {
       const text = oneLine(marker.content);
       const reason = oneLine(marker.reason);
+      const errTag = i18next.t('essay_grading:mistakes.error_tag', { defaultValue: '错误' }) as string;
       item = {
         category: 'error',
         title: summarizeTitle(text),
         draft: {
-          content: t('error_prompt', {
+          content: i18next.t('essay_grading:mistakes.error_prompt', {
             defaultValue: '指出并改正下列内容中的错误：\n{{text}}',
             text,
-          }),
-          answer: reason || t('error_tag', { defaultValue: '错误' }),
+          }) as string,
+          answer: reason || errTag,
           explanation: reason || undefined,
-          tags: [t('error_tag', { defaultValue: '错误' }), subject],
+          tags: [errTag, subject],
         },
       };
     }

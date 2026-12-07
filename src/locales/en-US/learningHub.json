@@ -399,7 +399,13 @@
       "sm": "small",
       "base": "medium",
       "lg": "large"
-    }
+    },
+    "importTooLarge": "Subtitle files must be 20 MB or smaller.",
+    "translatePrompt": "Please translate and explain the following transcript excerpt from \"{{name}}\"{{ref}} (with clear meaning, key vocabulary, and brief example sentences):\n\n{{text}}",
+    "timestampNoteTag": "Media notes",
+    "textSelectionToolbar": "Selected subtitle actions",
+    "translateSelection": "Translate & explain",
+    "timestampNote": "Timestamp note"
   },
   "mediaCards": {
     "deckName": "Media",
@@ -1230,6 +1236,12 @@
     "tree_load_error": "Tree load error",
     "tree_title": "Tree title",
     "type": "Type",
+    "subfolder_created": "Created group \"{{title}}\"",
+    "subfolder_create_error": "Failed to create group",
+    "move_success": "Moved to \"{{folder}}\"",
+    "move_error": "Failed to move memory",
+    "batch_move_result": "Moved {{succeeded}} memories to \"{{folder}}\" ({{failed}} failed)",
+    "move_to_folder": "Move to group",
     "aria": {
       "clear_search": "Clear search",
       "refresh": "Refresh",
@@ -1998,6 +2010,18 @@
     "wrong": "Incorrect",
     "correctOptionBadge": "Correct answer",
     "explanationPrefix": "Explanation: ",
+    "copiedHandout": "Handout copied",
+    "copyFailed": "Copy failed. Please select and copy manually.",
+    "copiedSection": "Section copied",
+    "sentToTranslate": "Sent to Translation",
+    "sentToTranslateCopiedFallback": "Opened Translation (text copied to clipboard)",
+    "sentToTranslateDraftFallback": "Opened Translation with draft text",
+    "copied": "Copied",
+    "copyHandout": "Copy Handout",
+    "sendToTranslate": "Send to Translate",
+    "copySection": "Copy section",
+    "printNow": "Print Now",
+    "exitPrintView": "Exit Print View",
     "difficulty": {
       "foundation": "Foundation",
       "intermediate": "Intermediate",

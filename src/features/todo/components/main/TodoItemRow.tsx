@@ -44,6 +44,7 @@ import { Input } from '@/components/ui/shad/Input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { haptics } from '@/hooks/mobile';
 import { usePomodoroStore } from '@/features/pomodoro';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
@@ -239,7 +240,7 @@ const InlineRescheduleBar: React.FC<{
           onClick={() => handlePick(opt.date)}
           className={cn(
             '!h-auto inline-flex items-center gap-1 rounded-[var(--radius-shell-control)] border !px-2.5 !py-1 text-xs font-normal transition-colors duration-150',
-            '[@media(pointer:coarse)]:!min-h-[2.75rem] [@media(pointer:coarse)]:!px-3',
+            '[@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:!px-3',
             'border-[color:var(--border-default)]/60 hover:bg-[color:var(--interactive-hover)]',
             opt.key === 'clear' ? 'text-muted-foreground' : 'text-foreground',
           )}
@@ -250,7 +251,7 @@ const InlineRescheduleBar: React.FC<{
           )}
         </DsButton>
       ))}
-      <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--radius-shell-control)] border border-[color:var(--border-default)]/60 px-2 py-1 [@media(pointer:coarse)]:min-h-[2.75rem]">
+      <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--radius-shell-control)] border border-[color:var(--border-default)]/60 px-2 py-1 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]">
         <Calendar size={13} className="text-muted-foreground" />
         <Input
           type="date"
@@ -259,7 +260,7 @@ const InlineRescheduleBar: React.FC<{
             if (e.target.value) handlePick(e.target.value);
           }}
           aria-label={t('todo:fields.dueDate')}
-          className="h-auto min-h-0 w-auto cursor-pointer border-0 bg-transparent p-0 text-xs focus-visible:ring-0 [@media(pointer:coarse)]:!min-h-11"
+          className="h-auto min-h-0 w-auto cursor-pointer border-0 bg-transparent p-0 text-lg md:text-xs focus-visible:ring-0 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:text-lg"
         />
       </label>
     </div>
@@ -278,6 +279,7 @@ const RowTitleEditor: React.FC<{
   const inputRef = useRef<HTMLInputElement>(null);
   const [editValue, setEditValue] = useState(value);
   const isComposingRef = useRef(false);
+  const lastCompositionEndAtRef = useRef(0);
   const hasHandledRef = useRef(false);
 
   useEffect(() => {
@@ -313,9 +315,18 @@ const RowTitleEditor: React.FC<{
       }}
       onCompositionEnd={() => {
         isComposingRef.current = false;
+        lastCompositionEndAtRef.current = Date.now();
       }}
       onKeyDown={(e) => {
-        if (isComposingRef.current) return;
+        if (isComposingRef.current || isComposingKeyEvent(e)) return;
+        if (
+          (e.key === 'Enter' || e.key === 'Escape')
+          && Date.now() - lastCompositionEndAtRef.current < 80
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
         if (e.key === 'Enter') {
           e.preventDefault();
           e.stopPropagation();
@@ -331,7 +342,7 @@ const RowTitleEditor: React.FC<{
       }}
       onClick={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
-      className="h-6 min-h-0 w-full rounded border border-[color:hsl(var(--primary))]/50 bg-background px-1 py-0 text-sm font-medium focus-visible:ring-1 focus-visible:ring-[color:hsl(var(--primary))]/50 selection:bg-[color:hsl(var(--primary))]/30 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:text-base"
+      className="h-6 min-h-0 w-full rounded border border-[color:hsl(var(--primary))]/50 bg-background px-1 py-0 text-lg md:text-sm font-medium focus-visible:ring-1 focus-visible:ring-[color:hsl(var(--primary))]/50 selection:bg-[color:hsl(var(--primary))]/30 [@media(pointer:coarse)]:h-[var(--touch-target-size)] [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:text-lg"
     />
   );
 };

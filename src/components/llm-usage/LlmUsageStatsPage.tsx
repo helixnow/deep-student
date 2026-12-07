@@ -223,7 +223,7 @@ export const LlmUsageStatsPage: React.FC<LlmUsageStatsPageProps> = ({ onBack, em
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-4">
           {onBack && (
-            <DsButton variant="ghost" size="sm" onClick={onBack} className="[@media(pointer:coarse)]:!min-h-11">
+            <DsButton variant="ghost" size="sm" onClick={onBack}>
               ←
             </DsButton>
           )}
@@ -237,10 +237,12 @@ export const LlmUsageStatsPage: React.FC<LlmUsageStatsPageProps> = ({ onBack, em
             {(['7', '30', '90'] as TimeRange[]).map((range) => (
               <DsButton
                 key={range}
-                variant={timeRange === range ? 'default' : 'ghost'}
+                variant="ghost"
                 size="sm"
                 onClick={() => setTimeRange(range)}
-                className="rounded-none first:rounded-l-md last:rounded-r-md [@media(pointer:coarse)]:!min-h-11"
+                className={`rounded-none first:rounded-l-md last:rounded-r-md [@media(pointer:coarse)]:!min-h-11 ${
+                  timeRange === range ? 'bg-[var(--interactive-selected)] font-medium text-foreground' : ''
+                }`}
               >
                 {range}d
               </DsButton>

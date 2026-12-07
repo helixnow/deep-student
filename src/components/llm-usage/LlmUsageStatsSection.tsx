@@ -124,11 +124,11 @@ const PropRow: React.FC<{
       <span className="text-muted-foreground/40 group-hover:text-muted-foreground/60 transition-colors flex-shrink-0">
         {icon}
       </span>
-      <span className="text-[13px] text-muted-foreground truncate">
+      <span className="text-ui text-muted-foreground truncate">
         {label}
       </span>
     </div>
-    <div className="flex items-center gap-1 text-[13px] text-foreground min-w-0 flex-wrap">
+    <div className="flex items-center gap-1 text-ui text-foreground min-w-0 flex-wrap">
       {children}
     </div>
   </div>
@@ -379,7 +379,7 @@ const DonutChart: React.FC<DonutChartProps> = ({ icon, title, data, centerLabel 
             <span className="text-2xl font-semibold tracking-tight text-foreground tabular-nums leading-none">
               {formatCompactNumber(active ? active.value : total)}
             </span>
-            <span className="text-[11px] text-muted-foreground mt-1.5 max-w-full truncate">
+            <span className="text-xs text-muted-foreground mt-1.5 max-w-full truncate">
               {active ? `${active.name} · ${active.percent ?? '-'}%` : centerLabel}
             </span>
           </div>
@@ -623,13 +623,13 @@ export const LlmUsageStatsSection: React.FC<LlmUsageStatsSectionProps> = ({
         <div className={statsOnly ? 'space-y-0' : 'space-y-0 mb-8'}>
           <PropRow icon={<Pulse size={14} />} label={t('summary.totalCalls')}>
             <span className="font-semibold tabular-nums">{formatNumber(Number(summary?.totalRequests || 0))}</span>
-            <span className="text-muted-foreground/50 ml-1 text-[12px]">
+            <span className="text-muted-foreground/50 ml-1 text-sm">
               {t('summary.cumulativeRequests')}
             </span>
           </PropRow>
           <PropRow icon={<Lightning size={14} />} label={t('summary.totalTokens')}>
             <span className="font-semibold tabular-nums">{formatNumber(Number(summary?.totalTokens || 0))}</span>
-            <span className="text-muted-foreground/50 ml-1 text-[12px]">
+            <span className="text-muted-foreground/50 ml-1 text-sm">
               {t('summary.tokenBreakdown', {
                 prompt: formatNumber(Number(summary?.totalPromptTokens || 0)),
                 completion: formatNumber(Number(summary?.totalCompletionTokens || 0)),
@@ -638,13 +638,13 @@ export const LlmUsageStatsSection: React.FC<LlmUsageStatsSectionProps> = ({
           </PropRow>
           <PropRow icon={<CheckCircle size={14} />} label={t('summary.successRate')}>
             <span className="font-semibold tabular-nums">{successRate ? `${successRate}%` : '-'}</span>
-            <span className="text-muted-foreground/50 ml-1 text-[12px]">
+            <span className="text-muted-foreground/50 ml-1 text-sm">
               {summary?.successRequests || 0} / {summary?.totalRequests || 0}
             </span>
           </PropRow>
           <PropRow icon={<Clock size={14} />} label={t('summary.avgDuration')}>
             <span className="tabular-nums">{formatDuration(summary?.avgDurationMs)}</span>
-            <span className="text-muted-foreground/50 ml-1 text-[12px]">
+            <span className="text-muted-foreground/50 ml-1 text-sm">
               {t('summary.perRequestAvg')}
             </span>
           </PropRow>

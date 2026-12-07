@@ -8,7 +8,10 @@
     "openChat": "请先打开一个对话，再点添加到对话。",
     "attachError": "添加引用失败。",
     "unreadable": "此分享没有可读取的图片、PDF 或文本。",
-    "storageError": "无法在设备上保存此次分享。"
+    "storageError": "无法在设备上保存此次分享。",
+    "noteTitle": "分享速记",
+    "newNoteAndOpen": "新建笔记并打开",
+    "appendDaily": "追加到今日学习笔记（{{date}}）"
   },
   "app": {
     "name": "Deep Student",
@@ -159,6 +162,8 @@
   "more": "更多",
   "selectModel": "选择模型",
   "pagination": {
+    "previous": "上一页",
+    "next": "下一页",
     "goToPreviousPage": "前往上一页",
     "goToNextPage": "前往下一页",
     "morePages": "更多页"
@@ -3693,6 +3698,7 @@
     },
     "privacyPolicy": {
       "title": "隐私政策",
+      "subtitle": "了解我们如何在本地保护你的学习数据与隐私",
       "lastUpdated": "最后更新：2026年2月",
       "sections": {
         "overview": {
@@ -4120,6 +4126,7 @@
     "hardRulesHeading": "长期规则（对话中修改从下一轮起生效）",
     "deltaDriftHint": "学习规则已在对话中更新（当前共 {{liveCount}} 条），变更将从下一轮起生效。",
     "pendingNextTurnTag": "下一轮起生效",
+    "updatedInGlobal": "已更新（新规则自后续轮次生效）",
     "removedFromGlobal": "已移除（下一轮起不再生效）",
     "forgetRule": "忘掉这条规则",
     "forgetRuleAria": "忘掉这条规则：{{preview}}",

@@ -20,6 +20,7 @@ import { Books, ChatCircleText, Cards, CaretDown, Check, CheckCircle } from '@ph
 
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { Z_INDEX } from '@/config/zIndex';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
@@ -473,17 +474,15 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
       )}
       style={{
         zIndex: activeLegalDoc !== null ? Z_INDEX.modal - 10 : Z_INDEX.modal,
-        // Portal 到 body：--mobile-safe-area-*（app-shell 作用域）不可见，
-        // 必须走 :root 级 --android-safe-area-* 链（对齐 command-palette.css 注释）
-        paddingTop: 'calc(0.5rem + var(--android-safe-area-top, env(safe-area-inset-top, 0px)))',
-        paddingBottom: 'calc(0.5rem + var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px)))',
-        paddingLeft: 'calc(0.75rem + var(--android-safe-area-left, env(safe-area-inset-left, 0px)))',
-        paddingRight: 'calc(0.75rem + var(--android-safe-area-right, env(safe-area-inset-right, 0px)))',
+        paddingTop: 'calc(0.5rem + var(--mobile-safe-area-top, 0px))',
+        paddingBottom: 'calc(0.5rem + var(--mobile-safe-area-bottom, 0px))',
+        paddingLeft: 'calc(0.75rem + var(--mobile-safe-area-left, 0px))',
+        paddingRight: 'calc(0.75rem + var(--mobile-safe-area-right, 0px))',
       }}
     >
       {/* 遮罩层：阻止 mousedown 默认失焦行为，保持键盘焦点留在弹窗内 */}
       <div
-        className="absolute inset-0 bg-black/25"
+        className="absolute inset-0 bg-[color:var(--overlay)]"
         onMouseDown={(event) => event.preventDefault()}
       />
 
@@ -499,11 +498,9 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
           'outline-none',
           'relative flex flex-col overflow-hidden',
           'w-full max-w-[520px]',
-          'max-h-[calc(100dvh_-_1rem_-_var(--android-safe-area-top,env(safe-area-inset-top,0px))_-_var(--android-safe-area-bottom,env(safe-area-inset-bottom,0px)))]',
-          'sm:max-h-[min(85dvh,calc(100dvh_-_1.5rem_-_var(--android-safe-area-top,env(safe-area-inset-top,0px))_-_var(--android-safe-area-bottom,env(safe-area-inset-bottom,0px))))]',
-          'bg-background rounded-xl',
-          'shadow-[0_0_0_1px_rgba(0,0,0,0.04),0_8px_24px_rgba(0,0,0,0.12),0_2px_8px_rgba(0,0,0,0.08)]',
-          'dark:shadow-[0_0_0_1px_rgba(255,255,255,0.06),0_8px_24px_rgba(0,0,0,0.4),0_2px_8px_rgba(0,0,0,0.3)]',
+          'max-h-[calc(100dvh_-_1rem_-_var(--mobile-safe-area-top,0px)_-_var(--mobile-safe-area-bottom,0px))]',
+          'sm:max-h-[min(85dvh,calc(100dvh_-_1.5rem_-_var(--mobile-safe-area-top,0px)_-_var(--mobile-safe-area-bottom,0px)))]',
+          'rounded-dialog border border-[color:var(--dialog-shell-border)] bg-[color:var(--dialog-shell-surface)] shadow-floating',
           'transition-all duration-200 ease-out',
           mounted
             ? 'opacity-100 scale-100 translate-y-0'
@@ -678,9 +675,13 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                 : (isZh ? '前往完整模型设置' : 'Open AI Settings')}
             </DsButton>
             <DsButton
-              variant={effectiveAiReady || userPickedStarter ? 'primary' : 'secondary'}
+              variant="ghost"
               size="md"
-              className="lg:h-9 text-ui"
+              className={cn(
+                'lg:h-9 text-ui',
+                (effectiveAiReady || userPickedStarter)
+                  && 'border-[color:var(--button-primary-border)] bg-[color:var(--button-primary-surface)] font-medium text-[color:var(--button-primary-foreground)] hover:bg-[color:var(--button-primary-hover)]',
+              )}
               onClick={handleCompleteOnboarding}
             >
               {effectiveAiReady || userPickedStarter
@@ -713,7 +714,10 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                   size="sm"
                   data-testid="onboarding-terms-link"
                   onClick={() => setActiveLegalDoc('terms')}
-                  className="mx-0.5 inline h-auto min-h-0 min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
+                  className={cn(
+                    coarseHitClassFor24,
+                    'mx-0.5 inline h-auto min-h-0 min-w-0 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground',
+                  )}
                 >
                   {`《${t('legal.userAgreement.agreementTitle', { defaultValue: '用户协议' })}》`}
                 </DsButton>
@@ -724,7 +728,10 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                   size="sm"
                   data-testid="onboarding-privacy-link"
                   onClick={() => setActiveLegalDoc('privacy')}
-                  className="mx-0.5 inline h-auto min-h-0 min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
+                  className={cn(
+                    coarseHitClassFor24,
+                    'mx-0.5 inline h-auto min-h-0 min-w-0 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground',
+                  )}
                 >
                   {`《${t('legal.privacyPolicy.title', { defaultValue: '隐私政策' })}》`}
                 </DsButton>
@@ -737,7 +744,10 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                       size="sm"
                       data-testid="onboarding-safety-link"
                       onClick={() => setActiveLegalDoc('safety')}
-                      className="mx-0.5 inline h-auto min-h-0 min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
+                      className={cn(
+                        coarseHitClassFor24,
+                        'mx-0.5 inline h-auto min-h-0 min-w-0 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground',
+                      )}
                     >
                       {`《${t('legal.userAgreement.contentSafetyTitle', { defaultValue: '内容使用规范' })}》`}
                     </DsButton>
@@ -753,7 +763,10 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                   size="sm"
                   data-testid="onboarding-terms-link"
                   onClick={() => setActiveLegalDoc('terms')}
-                  className="inline h-auto min-h-0 min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
+                  className={cn(
+                    coarseHitClassFor24,
+                    'inline h-auto min-h-0 min-w-0 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground',
+                  )}
                 >
                   {t('legal.userAgreement.agreementTitle', { defaultValue: 'User Agreement' })}
                 </DsButton>
@@ -764,7 +777,10 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                   size="sm"
                   data-testid="onboarding-privacy-link"
                   onClick={() => setActiveLegalDoc('privacy')}
-                  className="inline h-auto min-h-0 min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
+                  className={cn(
+                    coarseHitClassFor24,
+                    'inline h-auto min-h-0 min-w-0 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground',
+                  )}
                 >
                   {t('legal.privacyPolicy.title', { defaultValue: 'Privacy Policy' })}
                 </DsButton>
@@ -777,7 +793,10 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                       size="sm"
                       data-testid="onboarding-safety-link"
                       onClick={() => setActiveLegalDoc('safety')}
-                      className="inline h-auto min-h-0 min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
+                      className={cn(
+                        coarseHitClassFor24,
+                        'inline h-auto min-h-0 min-w-0 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground',
+                      )}
                     >
                       {t('legal.userAgreement.contentSafetyTitle', {
                         defaultValue: 'Content Usage Guidelines',
