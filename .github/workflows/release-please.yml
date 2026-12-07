@@ -37,18 +37,40 @@ jobs:
           skip-github-release: true
 
       - name: Enable auto-merge on release PR
+        if: secrets.RELEASE_PLEASE_TOKEN != ''
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          release_pr=$(gh pr list --repo "$GH_REPO" --state open --base main --limit 20 \
-            --json number,headRefName,autoMergeRequest \
-            --jq '.[] | select(.headRefName == "release-please--branches--main" or (.headRefName | startswith("release-please--branches--main--"))) | select(.autoMergeRequest == null) | .number' \
-            | head -n 1 || true)
-          if [[ -n "$release_pr" ]]; then
-            gh pr merge "$release_pr" --repo "$GH_REPO" --auto --squash --delete-branch || true
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "RELEASE_PLEASE_TOKEN is not configured; leaving release PR for manual merge."
+            exit 0
           fi
+          pr_info=$(gh pr list --repo "$GH_REPO" --state open --base main --limit 20 \
+            --json number,headRefName,isCrossRepository,autoMergeRequest,labels \
+            --jq '[.[]
+              | select(.isCrossRepository == false)
+              | select(.headRefName == "release-please--branches--main" or (.headRefName | startswith("release-please--branches--main--")))
+            ][0] | if . == null then "" else [
+              (.number | tostring),
+              (if any(.labels[]; .name == "autorelease: hold") then "hold" else "ready" end),
+              (if .autoMergeRequest != null then "enabled" else "disabled" end)
+            ] | @tsv end')
+          if [[ -z "$pr_info" ]]; then
+            echo "No open release PR found."
+            exit 0
+          fi
+          IFS=$'\t' read -r pr_number hold_state auto_merge_state <<< "$pr_info"
+          if [[ "$hold_state" == "hold" ]]; then
+            echo "Release PR #$pr_number has 'autorelease: hold' label; skipping auto-merge."
+            exit 0
+          fi
+          if [[ "$auto_merge_state" == "enabled" ]]; then
+            echo "Auto-merge is already enabled on Release PR #$pr_number."
+            exit 0
+          fi
+          gh pr merge "$pr_number" --repo "$GH_REPO" --auto --squash --delete-branch
 
       - name: Dispatch required checks for repository-token release PRs
         if: env.BOT_TOKEN_CONFIGURED != 'true'

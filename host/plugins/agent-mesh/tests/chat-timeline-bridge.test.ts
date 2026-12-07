@@ -333,8 +333,9 @@ describe('Native Chat V2 Timeline Bridge & Safe Scratch Workspace', () => {
 
       expect(asstBlocks[3]?.status).toBe('success');
       expect(asstBlocks[3]?.content).toBe(
-        'Fixed the parser bug in `src/parser.ts`.\n\n---\n*修改 2 个文件（+19 / -4）：`src/parser.ts`、`tests/parser.test.ts`*',
+        'Fixed the parser bug in `src/parser.ts`.\n\n*修改 2 个文件（+19 / -4）：`src/parser.ts`、`tests/parser.test.ts`*',
       );
+      expect(asstBlocks[3]?.content).not.toContain('---');
 
       // 2. Verify live backend events order (all chunks flushed BEFORE stream_complete)!
       const sessionChannel = `chat_v2_session_${sessionId}`;

@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { convertToApiQuestion, type StoreQuestion } from '@/hooks/useQuestionBankSession';
-import { isSourceQuestionImage, type QuestionMaterial } from '@/api/questionBankApi';
+import {
+  isAnswerQuestionImage,
+  isSourceQuestionImage,
+  normalizeQuestionImageRole,
+  type QuestionMaterial,
+} from '@/api/questionBankApi';
 
 const material: QuestionMaterial = {
   id: 'qmat_1',
@@ -62,10 +67,19 @@ describe('questionBankApi group/material mapping', () => {
 });
 
 describe('question image roles', () => {
-  it('prefers explicit role and only falls back to crop_ naming for legacy data', () => {
+  it('prefers explicit role case-insensitively and only falls back to crop_ naming for legacy data', () => {
     expect(isSourceQuestionImage({ name: 'figure_1.png', role: 'question' })).toBe(false);
+    expect(isSourceQuestionImage({ name: 'figure_1.png', role: 'Question' as never })).toBe(false);
     expect(isSourceQuestionImage({ name: 'figure_1.png', role: 'option' })).toBe(false);
     expect(isSourceQuestionImage({ name: 'crop_1.png', role: 'source' })).toBe(true);
+    expect(isSourceQuestionImage({ name: 'crop_1.png', role: ' Source ' as never })).toBe(true);
+    expect(isSourceQuestionImage({ name: 'figure_1.png', role: 'Answer' as never })).toBe(false);
+    expect(isAnswerQuestionImage({ role: 'answer' })).toBe(true);
+    expect(isAnswerQuestionImage({ role: ' Answer ' })).toBe(true);
+    expect(isAnswerQuestionImage({ role: 'question' })).toBe(false);
+    expect(normalizeQuestionImageRole('SOURCE')).toBe('source');
+    expect(normalizeQuestionImageRole('Answer')).toBe('answer');
+    expect(normalizeQuestionImageRole('unknown')).toBeUndefined();
     expect(isSourceQuestionImage({ name: 'crop_1.png' })).toBe(false);
     expect(isSourceQuestionImage({ name: 'figure_1.png' })).toBe(true);
   });

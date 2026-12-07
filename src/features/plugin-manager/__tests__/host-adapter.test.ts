@@ -275,4 +275,63 @@ describe('HostPluginManagerAdapter', () => {
     expect(await adapter.setEnabled('dstu.chatanki', true)).toEqual({ ok: true });
     expect(setEnabledRevisions).toEqual(['R0', 'R1']);
   });
+
+  it('returns the latest cached inventory instead of stale local payload when an out-of-order list() resolves late', async () => {
+    let resolveSlowList!: (value: unknown) => void;
+    let callSeq = 0;
+
+    const invoke = vi.fn(async (command: string) => {
+      if (command !== MANAGER_COMMANDS.list) throw new Error(`Unexpected command: ${command}`);
+      callSeq += 1;
+      if (callSeq === 1) {
+        return new Promise((resolve) => {
+          resolveSlowList = resolve;
+        });
+      }
+      return {
+        revision: 'R-fresh',
+        safeMode: false,
+        plugins: [
+          {
+            id: 'example.web-search',
+            origin: 'community',
+            version: '2.0.0',
+            platforms: ['desktop'],
+            enabled: true,
+            state: 'running',
+            hasConfig: false,
+            permissions: [],
+            services: [],
+          },
+        ],
+      };
+    });
+
+    const adapter = new HostPluginManagerAdapter({ platform: 'desktop', invoke: invoke as never, choosePackage: vi.fn() });
+    const stalePromise = adapter.list();
+    const freshResult = await adapter.list();
+    expect(freshResult.plugins[0]).toMatchObject({ id: 'example.web-search', enabled: true, runtime: 'running', version: '2.0.0' });
+
+    resolveSlowList({
+      revision: 'R-stale',
+      safeMode: true,
+      plugins: [
+        {
+          id: 'example.web-search',
+          origin: 'community',
+          version: '1.0.0',
+          platforms: ['desktop'],
+          enabled: false,
+          state: 'disabled',
+          hasConfig: false,
+          permissions: [],
+          services: [],
+        },
+      ],
+    });
+
+    const lateResult = await stalePromise;
+    expect(lateResult.safeMode).toBe(false);
+    expect(lateResult.plugins[0]).toMatchObject({ id: 'example.web-search', enabled: true, runtime: 'running', version: '2.0.0' });
+  });
 });

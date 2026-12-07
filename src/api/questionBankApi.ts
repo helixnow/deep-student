@@ -140,14 +140,39 @@ export interface QuestionImage {
 
 export type QuestionImageRole = 'question' | 'material' | 'option' | 'source' | 'answer';
 
+/** 大小写不敏感归一化图片语义角色（兼容后端/导入载荷中的 'Answer' / 'Source' 等写法）。 */
+export function normalizeQuestionImageRole(
+  role: string | null | undefined,
+): QuestionImageRole | undefined {
+  if (typeof role !== 'string') return undefined;
+  const normalized = role.trim().toLowerCase();
+  if (
+    normalized === 'question'
+    || normalized === 'material'
+    || normalized === 'option'
+    || normalized === 'source'
+    || normalized === 'answer'
+  ) {
+    return normalized;
+  }
+  return undefined;
+}
+
+/** 判断图片是否为「答案/解析配图」（大小写不敏感）。 */
+export function isAnswerQuestionImage(image: { role?: string | null }): boolean {
+  return normalizeQuestionImageRole(image.role) === 'answer';
+}
+
 /**
  * 判断图片是否为「原始来源截图」。
  *
  * 新数据优先使用 `role`；旧数据没有 role 时仅作为兼容回退：
  * `crop_` 前缀代表用户确认的裁剪图，其余按来源图折叠。
  */
-export function isSourceQuestionImage(image: Pick<QuestionImage, 'name' | 'role'>): boolean {
-  if (image.role) return image.role === 'source';
+export function isSourceQuestionImage(image: { name: string; role?: string | null }): boolean {
+  const normalizedRole = normalizeQuestionImageRole(image.role);
+  if (normalizedRole) return normalizedRole === 'source';
+  if (typeof image.role === 'string' && image.role.trim() !== '') return false;
   return !image.name.startsWith('crop_');
 }
 
@@ -205,6 +230,7 @@ export interface QuestionMaterialImage {
   name: string;
   mime: string;
   hash: string;
+  role?: QuestionImageRole | null;
 }
 
 /** 共享材料（文章正文、共用条件、共用图表） */

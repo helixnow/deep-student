@@ -209,6 +209,53 @@ async function stagedFileLooksLikeZip(
   }
 }
 
+const MOBILE_DIALOG_PICKS_PREFIX = '/deep-student/tmp/dialog-picks/';
+
+function createApkgStagePrefix(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function resolveMobileDialogPickTarget(
+  rawPath: string | null | undefined,
+): { dirPath?: string; filePath: string } | null {
+  if (typeof rawPath !== 'string') return null;
+  const normalized = rawPath.replace(/\\/g, '/').trim();
+  if (!normalized.startsWith(MOBILE_DIALOG_PICKS_PREFIX)) return null;
+  if (normalized.split('/').includes('..')) return null;
+  const rest = normalized.slice(MOBILE_DIALOG_PICKS_PREFIX.length);
+  const parts = rest.split('/').filter(Boolean);
+  if (parts.length === 0) return null;
+  if (parts.length >= 2) {
+    return {
+      dirPath: `${MOBILE_DIALOG_PICKS_PREFIX}${parts[0]}`,
+      filePath: `${MOBILE_DIALOG_PICKS_PREFIX}${parts.join('/')}`,
+    };
+  }
+  return { filePath: `${MOBILE_DIALOG_PICKS_PREFIX}${parts[0]}` };
+}
+
+async function cleanupMobileDialogPick(rawPath: string | null | undefined): Promise<void> {
+  const target = resolveMobileDialogPickTarget(rawPath);
+  if (!target) return;
+  try {
+    const { remove } = await import('@tauri-apps/plugin-fs');
+    if (target.dirPath) {
+      try {
+        await remove(target.dirPath, { recursive: true });
+        return;
+      } catch {
+        // Fall back to direct file removal if recursive directory removal fails
+      }
+    }
+    await remove(target.filePath);
+  } catch {
+    // Best-effort OPFS dialog-pick cleanup
+  }
+}
+
 export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, get) => {
   let requestId = 0;
 
@@ -586,6 +633,9 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
 
     importApkg: async (options) => {
       set({ importing: true, actionError: null });
+      let pickedDialogPath: string | null = null;
+      let stagedPath: string | null = null;
+      let removeStaged: ((targetPath: string) => Promise<void>) | null = null;
       try {
         const [{ fileManager, isVirtualUri, extractFileName, usesAndroidSaf }, { invoke }, { isWebUiShell }] = await Promise.all([
           import('@/utils/fileManager'),
@@ -596,8 +646,6 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
         const androidSaf = typeof usesAndroidSaf === 'function' && usesAndroidSaf();
         let path: string | null = null;
         let importPath: string | null = null;
-        let stagedPath: string | null = null;
-        let removeStaged: ((targetPath: string) => Promise<void>) | null = null;
         if (options?.file) {
           const pickedFile = options.file;
           // Control bytes are intentionally rejected in a filesystem name.
@@ -649,9 +697,10 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
             ]);
             const stagedDir = await join(await appDataDir(), 'tmp_apkg_import');
             await mkdir(stagedDir, { recursive: true });
+            const stagePrefix = createApkgStagePrefix();
             stagedPath = await join(
               stagedDir,
-              hasApkgName ? sanitizedName : `import_${Date.now()}.apkg`,
+              hasApkgName ? `${stagePrefix}_${sanitizedName}` : `${stagePrefix}_import.apkg`,
             );
             await writeFile(stagedPath, bytes);
             removeStaged = remove;
@@ -669,6 +718,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
               },
             ],
           });
+          pickedDialogPath = path;
         }
         if (!path) return { status: 'canceled' as const };
 
@@ -702,9 +752,10 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
             ]);
           const stagedDir = await join(await appDataDir(), 'tmp_apkg_import');
           await mkdir(stagedDir, { recursive: true });
+          const stagePrefix = createApkgStagePrefix();
           stagedPath = await join(
             stagedDir,
-            hasApkgName ? fileName : `import_${Date.now()}.apkg`,
+            hasApkgName ? `${stagePrefix}_${fileName}` : `${stagePrefix}_import.apkg`,
           );
           await copyViaBackend(path, stagedPath);
           removeStaged = remove;
@@ -720,38 +771,37 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
           }
         }
 
-        try {
-          const result = await invoke<{
-            importedCards?: number;
-            reviewEnqueue?: { enqueued?: number; withHistory?: number; suspended?: number };
-          }>('import_apkg_to_library', { path: importPath });
-          requestFlashcardsDueRefresh();
-          await get().refresh();
-          return {
-            status: 'imported' as const,
-            importedCards: result?.importedCards ?? 0,
-            reviewEnqueued: result?.reviewEnqueue?.enqueued ?? 0,
-            reviewWithHistory: result?.reviewEnqueue?.withHistory ?? 0,
-          };
-        } finally {
-          if (stagedPath && removeStaged) {
-            // 临时落盘清理（best-effort；失败仅残留 tmp 文件，不影响导入结果）
-            try {
-              await removeStaged(stagedPath);
-            } catch { /* ignore */ }
-          }
-        }
+        const result = await invoke<{
+          importedCards?: number;
+          reviewEnqueue?: { enqueued?: number; withHistory?: number; suspended?: number };
+        }>('import_apkg_to_library', { path: importPath });
+        requestFlashcardsDueRefresh();
+        await get().refresh();
+        return {
+          status: 'imported' as const,
+          importedCards: result?.importedCards ?? 0,
+          reviewEnqueued: result?.reviewEnqueue?.enqueued ?? 0,
+          reviewWithHistory: result?.reviewEnqueue?.withHistory ?? 0,
+        };
       } catch (error) {
         const message = getErrorMessage(error) || i18n.t('flashcards:library.import.failed');
         set({ actionError: message });
         return { status: 'failed' as const, error: message };
       } finally {
+        if (stagedPath && removeStaged) {
+          // 临时落盘清理（best-effort；失败仅残留 tmp 文件，不影响导入结果）
+          try {
+            await removeStaged(stagedPath);
+          } catch { /* ignore */ }
+        }
+        await cleanupMobileDialogPick(pickedDialogPath);
         set({ importing: false });
       }
     },
 
     importCsv: async (options) => {
       set({ importing: true, actionError: null });
+      let pickedDialogPath: string | null = null;
       try {
         const [{ fileManager }, { invoke }, { ankiApiAdapter }, { parseFlashcardsFromCsv }] =
           await Promise.all([
@@ -780,6 +830,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
             title: i18n.t('flashcards:library.import.csvPickTitle'),
             filters: [{ name: 'CSV / TSV', extensions: ['csv', 'tsv', 'txt'] }],
           });
+          pickedDialogPath = path;
           if (!path) return { status: 'canceled' as const };
           rawText = await fileManager.readTextFile(path);
         }
@@ -887,6 +938,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
         set({ actionError: message });
         return { status: 'failed' as const, error: message };
       } finally {
+        await cleanupMobileDialogPick(pickedDialogPath);
         set({ importing: false });
       }
     },

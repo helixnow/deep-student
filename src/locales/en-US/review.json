@@ -92,7 +92,8 @@
     "question": "Question",
     "answer": "Answer",
     "explanation": "Explanation",
-    "correctOption": "Correct option"
+    "correctOption": "Correct option",
+    "imageMissing": "Failed to load image"
   },
 
   "action": {
@@ -391,6 +392,7 @@
       "scratchpadLabel": "Scratchpad (optional)",
       "scratchpadPlaceholder": "Jot down your derivation or answer before checking...",
       "canonicalAnswer": "Correct Answer",
+      "imageLoadFailed": "Failed to load question image",
       "explanation": "Explanation",
       "noteExcerpt": "Linked note excerpt",
       "personalNote": "Notes",

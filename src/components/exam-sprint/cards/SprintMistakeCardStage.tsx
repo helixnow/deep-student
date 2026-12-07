@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CaretDown, CaretUp, Check, Sparkle, X } from '@phosphor-icons/react';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
+import { normalizeQuestionImageRole } from '@/api/questionBankApi';
 import { DsButton } from '@/components/ui/DsButton';
 import {
   loadQuestionImageUrls,
@@ -98,13 +99,27 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
   const { t } = useTranslation('review');
   const [originalExpanded, setOriginalExpanded] = useState(false);
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
+  const legacyItemId = (item as { id?: string }).id;
+
+  useEffect(() => {
+    setOriginalExpanded(false);
+  }, [item.sprintItemId, item.questionId, legacyItemId]);
 
   const visibleImages = useMemo(
-    () => (Array.isArray(item.images) ? item.images.filter((img) => img.role !== 'source' && img.role !== 'answer') : []),
+    () =>
+      Array.isArray(item.images)
+        ? item.images.filter((img) => {
+            const role = normalizeQuestionImageRole(img.role);
+            return role !== 'source' && role !== 'answer';
+          })
+        : [],
     [item.images],
   );
   const answerImages = useMemo(
-    () => (Array.isArray(item.images) ? item.images.filter((img) => img.role === 'answer') : []),
+    () =>
+      Array.isArray(item.images)
+        ? item.images.filter((img) => normalizeQuestionImageRole(img.role) === 'answer')
+        : [],
     [item.images],
   );
 
@@ -210,7 +225,7 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
 
         {visibleMaterials.length > 0 ? (
           <div className="mb-4" data-testid="sprint-mistake-materials">
-            <QuestionMaterialView materials={visibleMaterials} mode="view" compact />
+            <QuestionMaterialView materials={visibleMaterials} mode="view" compact canRevealAnswer={revealed} />
           </div>
         ) : null}
 

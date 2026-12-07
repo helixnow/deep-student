@@ -264,7 +264,7 @@ describe('useSettingsVendorState model validation and deduplication (G22)', () =
     const existingProfile = {
       id: 'existing-profile-1',
       vendorId: vendor.id,
-      label: 'Existing GPT',
+      label: 'gpt-4o',
       model: 'gpt-4o',
       modelAdapter: 'general',
       isMultimodal: false,
@@ -364,6 +364,90 @@ describe('useSettingsVendorState model validation and deduplication (G22)', () =
         id: vendor.id,
         baseUrl: 'https://generativelanguage.googleapis.com',
         apiProtocol: 'google_generate_content',
+      }),
+    );
+  });
+
+  it('does not overwrite an existing custom-labeled profile when adding the same model with default empty custom name', async () => {
+    const vendor: VendorConfig = {
+      id: 'vendor-openai',
+      name: 'OpenAI',
+      providerType: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test',
+    };
+    const customLabeledProfile = convertApiConfigToProfile(
+      {
+        id: 'profile-custom-label',
+        name: 'GPT-4o 学术精读',
+        vendorId: vendor.id,
+        vendorName: vendor.name,
+        providerType: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: vendor.baseUrl,
+        model: 'gpt-4o',
+        isMultimodal: true,
+        isReasoning: false,
+        enabled: true,
+        modelAdapter: 'openai',
+        maxOutputTokens: 8192,
+        temperature: 0.2,
+        supportsTools: true,
+        isFavorite: true,
+      },
+      vendor.id,
+    );
+    const upsertModelProfile = vi.fn().mockResolvedValue({});
+    const deps = createDeps({
+      vendors: [vendor],
+      modelProfiles: [customLabeledProfile],
+      upsertModelProfile,
+    });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+
+    act(() => result.current.handleOpenModelEditor(vendor));
+    const draftWithoutCustomName: ApiConfig = {
+      ...result.current.modelEditor!.api,
+      id: 'profile-new-default',
+      model: 'gpt-4o',
+      name: '',
+      temperature: 0.7,
+    };
+
+    await act(async () => {
+      await result.current.handleSaveModelProfile(draftWithoutCustomName);
+    });
+
+    expect(upsertModelProfile).toHaveBeenCalledTimes(1);
+    const savedNew = upsertModelProfile.mock.calls[0][0];
+    expect(savedNew.id).toBe('profile-new-default');
+    expect(savedNew.id).not.toBe('profile-custom-label');
+    expect(savedNew.label).toBe('gpt-4o');
+    expect(savedNew.temperature).toBe(0.7);
+
+    // Exact normalized name match ('GPT-4o' vs existing default 'gpt-4o') still deduplicates cleanly
+    const defaultProfile = { ...savedNew, id: 'profile-existing-default', label: 'gpt-4o', isFavorite: true };
+    const upsertDupe = vi.fn().mockResolvedValue({});
+    const dupeDeps = createDeps({
+      vendors: [vendor],
+      modelProfiles: [customLabeledProfile, defaultProfile],
+      upsertModelProfile: upsertDupe,
+    });
+    const { result: dupeResult } = renderHook(() => useSettingsVendorState(dupeDeps));
+    act(() => dupeResult.current.handleOpenModelEditor(vendor));
+    await act(async () => {
+      await dupeResult.current.handleSaveModelProfile({
+        ...dupeResult.current.modelEditor!.api,
+        id: 'profile-another-default',
+        model: 'GPT-4o',
+        name: '  ',
+      });
+    });
+    expect(upsertDupe).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'profile-existing-default',
+        label: 'GPT-4o',
+        isFavorite: true,
       }),
     );
   });

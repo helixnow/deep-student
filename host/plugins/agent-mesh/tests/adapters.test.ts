@@ -1144,6 +1144,113 @@ describe('OpenCodeAdapter', () => {
 
     await adapter.dispose();
   });
+
+  it('converts provider/model string to { providerID, modelID } in HTTP Server mode and resets turn state before CLI --standalone retry', async () => {
+    const serverBodies: Array<Record<string, unknown>> = [];
+    const encoder = new TextEncoder();
+    const customFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/session') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ id: 'oc_srv_model_1' }), { status: 200 });
+      }
+      if (url.endsWith('/event')) {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            queueMicrotask(() => {
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    type: 'session.idle',
+                    properties: { sessionID: 'oc_srv_model_1' },
+                  })}\n\n`,
+                ),
+              );
+              controller.close();
+            });
+          },
+        });
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (url.endsWith('/prompt_async')) {
+        serverBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const serverAdapter = new OpenCodeAdapter({
+      serverUrl: 'http://127.0.0.1:4096',
+      fetchImpl: customFetch,
+    });
+    await collectEvents(
+      serverAdapter.startOrResumeTurn({
+        threadId: 'th-oc-srv-model',
+        cwd: '/workspace/app',
+        prompt: 'Check model payload',
+        model: 'anthropic/claude-sonnet-4-5',
+      }),
+    );
+    expect(serverBodies[0]?.model).toEqual({
+      providerID: 'anthropic',
+      modelID: 'claude-sonnet-4-5',
+    });
+    await serverAdapter.dispose();
+
+    // CLI retry without --standalone resets stale subagent/session state from failed first attempt
+    const cliSpawnCalls: string[][] = [];
+    const spawnPort: ProcessSpawnPort = (_cmd, args) => {
+      cliSpawnCalls.push([...args]);
+      const proc = new SimulatedChildProcess();
+      queueMicrotask(() => {
+        if (args.includes('--standalone')) {
+          proc.emitStdoutJson({
+            type: 'tool_use',
+            sessionID: 'ses_bogus_attempt1',
+            part: {
+              callID: 'leaked_subagent_1',
+              tool: 'subagent',
+              type: 'tool',
+              state: { status: 'running', input: { description: 'stale child' } },
+            },
+          });
+          proc.emitStdoutJson({
+            type: 'error',
+            message: 'unknown flag: --standalone',
+          });
+          proc.finishProcess(1);
+          return;
+        }
+        proc.emitStdoutJson({
+          type: 'text',
+          sessionID: 'ses_clean_attempt2',
+          part: { id: 'p_ok', type: 'text', text: 'Recovered without standalone.' },
+        });
+        proc.finishProcess(0);
+      });
+      return proc;
+    };
+
+    const supervisor = new ProcessTreeSupervisor({ spawnPort, registerExitHook: false });
+    const cliAdapter = new OpenCodeAdapter({ processSupervisor: supervisor });
+    const retryEvents = await collectEvents(
+      cliAdapter.startOrResumeTurn({
+        threadId: 'th-oc-cli-retry',
+        cwd: '/workspace/app',
+        prompt: 'Retry cleanly',
+      }),
+    );
+
+    expect(cliSpawnCalls).toHaveLength(2);
+    expect(cliSpawnCalls[0]).toContain('--standalone');
+    expect(cliSpawnCalls[1]).not.toContain('--standalone');
+    expect(retryEvents.some((e) => e.type === 'turn_error')).toBe(false);
+    const settled = retryEvents.find((e) => e.type === 'quiescent_completed');
+    expect(settled).toMatchObject({
+      type: 'quiescent_completed',
+      externalSessionId: 'ses_clean_attempt2',
+    });
+    await cliAdapter.dispose();
+  });
 });
 
 describe('PiAdapter', () => {

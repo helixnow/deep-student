@@ -67,7 +67,7 @@ interface SprintMistakeQuestionImagePayload {
   name: string;
   mime: string;
   hash: string;
-  role?: 'question' | 'material' | 'option' | 'source' | null;
+  role?: 'question' | 'material' | 'option' | 'source' | 'answer' | null;
 }
 
 interface SprintMistakeMaterialPayload {
@@ -82,7 +82,7 @@ type EnrichedSprintMistakeItem = SprintMistakeItem & {
   materials?: SprintMistakeMaterialPayload[];
 };
 
-const VALID_MISTAKE_IMAGE_ROLES = new Set(['question', 'material', 'option', 'source']);
+const VALID_MISTAKE_IMAGE_ROLES = new Set(['question', 'material', 'option', 'source', 'answer']);
 
 function sanitizeSprintMistakeImages(rawImages: unknown): SprintMistakeQuestionImagePayload[] {
   if (!Array.isArray(rawImages)) return [];

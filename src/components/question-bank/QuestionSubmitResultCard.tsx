@@ -19,7 +19,12 @@ import { QuestionAnswerImagesBlock } from './QuestionMediaPrimitives';
 import { ImageAnswerDisplay } from '@/components/question-types';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import type { useQbankAiGrading } from '@/hooks/useQbankAiGrading';
-import type { ImageAnswerPayload, Question, SubmitResult } from '@/api/questionBankApi';
+import {
+  isAnswerQuestionImage,
+  type ImageAnswerPayload,
+  type Question,
+  type SubmitResult,
+} from '@/api/questionBankApi';
 
 export interface QuestionSubmitResultCardProps {
   submitResult: SubmitResult;
@@ -59,6 +64,14 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
   extraClassName,
 }) => {
   const { t } = useTranslation('practice');
+  const hasAnswerImages = Boolean(currentQuestion.images?.some(isAnswerQuestionImage));
+  const answerImagesNode =
+    hasAnswerImages && currentQuestion.images && questionImageUrls ? (
+      <QuestionAnswerImagesBlock
+        images={currentQuestion.images}
+        imageUrls={questionImageUrls}
+      />
+    ) : null;
 
   return (
     <div
@@ -150,12 +163,15 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                   />
                 </CustomScrollArea>
               )}
-              {submitResult.correctAnswer && (
+              {(submitResult.correctAnswer || answerImagesNode) && (
                 <div className="min-w-0 space-y-1 pl-7.5 text-sm text-muted-foreground">
                   <div className="text-xs font-medium text-muted-foreground">{t('editor.referenceAnswerLabel')}</div>
-                  <div className="min-w-0 font-medium text-foreground">
-                    <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
-                  </div>
+                  {submitResult.correctAnswer && (
+                    <div className="min-w-0 font-medium text-foreground">
+                      <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
+                    </div>
+                  )}
+                  {answerImagesNode}
                 </div>
               )}
               {canManualGrade && (
@@ -195,12 +211,15 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                   <span className="text-xs text-muted-foreground ml-2">{t('editor.judgeSelf')}</span>
                 </div>
               </div>
-              {submitResult.correctAnswer && (
+              {(submitResult.correctAnswer || answerImagesNode) && (
                 <div className="min-w-0 space-y-1 pl-7.5 text-sm text-muted-foreground">
                   <div className="text-xs font-medium text-muted-foreground">{t('editor.referenceAnswerLabel')}</div>
-                  <div className="min-w-0 font-medium text-foreground">
-                    <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
-                  </div>
+                  {submitResult.correctAnswer && (
+                    <div className="min-w-0 font-medium text-foreground">
+                      <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
+                    </div>
+                  )}
+                  {answerImagesNode}
                 </div>
               )}
               {canManualGrade && (
@@ -302,12 +321,21 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                 </span>
               )}
               {/* 结构化题型的标准答案由作答组件内联揭示，这里不再重复展示原始 JSON */}
-              {submitResult.correctAnswer && !submitResult.isCorrect && !structuredRevealsAnswer && (
+              {(submitResult.correctAnswer || answerImagesNode) && !submitResult.isCorrect && !structuredRevealsAnswer && (
                 <div className="min-w-0 w-full pt-1 text-sm text-muted-foreground">
                   <span className="text-xs font-medium text-muted-foreground">{t('editor.correctAnswerLabel')}</span>
-                  <div className="mt-1 min-w-0 font-medium text-foreground">
-                    <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
-                  </div>
+                  {submitResult.correctAnswer && (
+                    <div className="mt-1 min-w-0 font-medium text-foreground">
+                      <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
+                    </div>
+                  )}
+                  {answerImagesNode}
+                </div>
+              )}
+              {answerImagesNode && (submitResult.isCorrect || structuredRevealsAnswer) && !aiGrading.state.isGrading && (
+                <div className="min-w-0 w-full pt-1 text-sm text-muted-foreground">
+                  <span className="text-xs font-medium text-muted-foreground">{t('editor.referenceAnswerLabel')}</span>
+                  {answerImagesNode}
                 </div>
               )}
             </div>
@@ -345,12 +373,6 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
             isCorrect={submitResult?.isCorrect}
           />
         </>
-      )}
-      {currentQuestion.images && currentQuestion.images.length > 0 && questionImageUrls && (
-        <QuestionAnswerImagesBlock
-          images={currentQuestion.images}
-          imageUrls={questionImageUrls}
-        />
       )}
       {aiGrading.state.diagnostics?.status === 'completed' && (
         <GradingDiagnosticsView diagnostics={aiGrading.state.diagnostics} />

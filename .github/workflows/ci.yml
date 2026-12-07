@@ -179,8 +179,10 @@ jobs:
         id: release-classify
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           node <<'NODE'
             const { execFileSync } = require('node:child_process');
@@ -198,22 +200,55 @@ jobs:
               'android/app/build.gradle',
             ]);
 
+            const SEMVER_CORE = '\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?';
+            const SEMVER_JSON_VERSION_RE = new RegExp(`^[+-]\\s*"version":\\s*"${SEMVER_CORE}",?$`);
+            const MANIFEST_VERSION_RE = new RegExp(`^[+-]\\s*"\\.":\\s*"${SEMVER_CORE}",?$`);
+            const VERSION_TS_LINE_RE = new RegExp(
+              `^[+-]\\s*(?:` +
+                `export\\s+const\\s+(?:APP_)?VERSION\\s*=\\s*['"]${SEMVER_CORE}['"];?|` +
+                `APP_VERSION:\\s*'${SEMVER_CORE}',?|` +
+                `BUILD_NUMBER:\\s*'\\d+',?|` +
+                `GIT_HASH:\\s*'(?:[0-9a-f]{7,64}|unknown)',?|` +
+                `FULL_VERSION:\\s*'${SEMVER_CORE} \\(\\d+\\)',?|` +
+                `SENTRY_RELEASE:\\s*'${SEMVER_CORE}\\+\\d+\\.(?:[0-9a-f]{40}|[0-9a-f]{64}|unknown)',?` +
+                `)(?:\\s*\\/\\/.*)?$`,
+            );
+            const GRADLE_VERSION_LINE_RE = new RegExp(
+              `^[+-]\\s*(?:versionCode(?:\\s*=)?\\s*\\d+|versionName(?:\\s*=)?\\s*["']${SEMVER_CORE}["'])(?:\\s*\\/\\/.*)?$`,
+            );
+
+            const getChangedDiffLines = (diffRange, filePath) => {
+              const fileDiff = execFileSync('git', ['diff', '-U0', diffRange, '--', filePath], { encoding: 'utf8' });
+              return fileDiff
+                .split('\n')
+                .filter((l) => (l.startsWith('+') || l.startsWith('-')) && !l.startsWith('+++') && !l.startsWith('---'));
+            };
+
             try {
-              const event = process.env.EVENT_NAME;
+              const event = process.env.EVENT_NAME || '';
+              const repo = process.env.GITHUB_REPOSITORY || '';
+              const prHeadRepo = process.env.PR_HEAD_REPO || '';
+              const prHeadRef = process.env.PR_HEAD_REF || '';
+
               const isReleasePr =
                 event === 'pull_request' &&
-                (/^release-please--branches--main/.test(process.env.PR_HEAD_REF || '') ||
-                  /^chore\(main\): release \d+\.\d+\.\d+/.test(process.env.PR_TITLE || ''));
+                repo.length > 0 &&
+                prHeadRepo === repo &&
+                /^release-please--branches--main/.test(prHeadRef);
+
               const commitSubject = execFileSync('git', ['log', '-1', '--pretty=%s'], { encoding: 'utf8' }).trim();
               const isReleasePush =
-                event === 'push' && /^chore\(main\): release \d+\.\d+\.\d+/.test(commitSubject);
+                event === 'push' &&
+                process.env.GITHUB_REF === 'refs/heads/main' &&
+                /^chore\(main\): release \d+\.\d+\.\d+/.test(commitSubject);
 
               if (!isReleasePr && !isReleasePush) {
                 emit('false');
                 process.exit(0);
               }
 
-              const diffRange = event === 'pull_request' ? 'HEAD^1..HEAD' : 'HEAD~1..HEAD';
+              const baseRev = event === 'pull_request' ? 'HEAD^1' : 'HEAD~1';
+              const diffRange = `${baseRev}..HEAD`;
               const files = execFileSync('git', ['diff', '--name-only', diffRange], { encoding: 'utf8' })
                 .split('\n')
                 .map((s) => s.trim())
@@ -224,14 +259,41 @@ jobs:
                 process.exit(0);
               }
 
-              for (const versionOnlyFile of ['package.json', 'resources/app/tauri.conf.json']) {
-                if (!files.includes(versionOnlyFile)) continue;
-                const fileDiff = execFileSync('git', ['diff', '-U0', diffRange, '--', versionOnlyFile], { encoding: 'utf8' });
-                const changedLines = fileDiff
-                  .split('\n')
-                  .filter((l) => (l.startsWith('+') || l.startsWith('-')) && !l.startsWith('+++') && !l.startsWith('---'));
-                const onlyVersion = changedLines.length > 0 && changedLines.every((l) => /^[+-]\s*"version":\s*"[^"]+",?$/.test(l));
-                if (!onlyVersion) {
+              const lineValidators = [
+                ['package.json', SEMVER_JSON_VERSION_RE],
+                ['resources/app/tauri.conf.json', SEMVER_JSON_VERSION_RE],
+                ['.release-please-manifest.json', MANIFEST_VERSION_RE],
+                ['package-lock.json', SEMVER_JSON_VERSION_RE],
+                ['src/version.ts', VERSION_TS_LINE_RE],
+                ['android/app/build.gradle', GRADLE_VERSION_LINE_RE],
+              ];
+
+              for (const [targetFile, pattern] of lineValidators) {
+                if (!files.includes(targetFile)) continue;
+                const changedLines = getChangedDiffLines(diffRange, targetFile);
+                if (changedLines.length === 0 || !changedLines.every((l) => pattern.test(l))) {
+                  emit('false');
+                  process.exit(0);
+                }
+              }
+
+              if (files.includes('package-lock.json')) {
+                const stripRootVersion = (rawJson) => {
+                  const parsed = JSON.parse(rawJson);
+                  if (parsed && typeof parsed === 'object') {
+                    delete parsed.version;
+                    if (parsed.packages && parsed.packages[''] && typeof parsed.packages[''] === 'object') {
+                      delete parsed.packages[''].version;
+                    }
+                  }
+                  return JSON.stringify(parsed);
+                };
+                const baseLockRaw = execFileSync('git', ['show', `${baseRev}:package-lock.json`], {
+                  encoding: 'utf8',
+                  maxBuffer: 64 * 1024 * 1024,
+                });
+                const headLockRaw = fs.readFileSync('package-lock.json', 'utf8');
+                if (stripRootVersion(baseLockRaw) !== stripRootVersion(headLockRaw)) {
                   emit('false');
                   process.exit(0);
                 }

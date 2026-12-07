@@ -53,6 +53,7 @@ import {
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
+import { normalizeQuestionImageRole } from '@/api/questionBankApi';
 import { loadQuestionImageUrls, QUESTION_IMAGE_LOAD_ERROR } from '@/components/questionImageLoader';
 import {
   parseMatchingData,
@@ -598,11 +599,18 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
     if (currentItemKey) setRevealedItemKey(currentItemKey);
   }, [currentItemKey]);
   const visibleQuestionImages = useMemo(
-    () => (currentQuestion?.images ?? []).filter((image) => image.role !== 'source' && image.role !== 'answer'),
+    () =>
+      (currentQuestion?.images ?? []).filter((image) => {
+        const role = normalizeQuestionImageRole(image.role);
+        return role !== 'source' && role !== 'answer';
+      }),
     [currentQuestion?.images],
   );
   const visibleAnswerImages = useMemo(
-    () => (currentQuestion?.images ?? []).filter((image) => image.role === 'answer'),
+    () =>
+      (currentQuestion?.images ?? []).filter(
+        (image) => normalizeQuestionImageRole(image.role) === 'answer',
+      ),
     [currentQuestion?.images],
   );
   useEffect(() => {
@@ -1028,6 +1036,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
               <QuestionMaterialView
                 materials={question.materials}
                 mode="view"
+                canRevealAnswer={showAnswer}
                 className="mb-3"
               />
             )}

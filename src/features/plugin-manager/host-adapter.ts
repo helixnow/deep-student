@@ -102,12 +102,16 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
       this.inventory = inventory;
       this.revision = inventory.revision;
     }
+    const activeInventory: RawPluginManagerInventory =
+      (this.inventory as RawPluginManagerInventory | undefined) ?? inventory;
     return {
       platform: this.transport.platform,
-      safeMode: inventory.safeMode,
-      ...(inventory.profileCorrupted === true ? { profileCorrupted: true } : {}),
-      ...(typeof inventory.profileError === 'string' && inventory.profileError.trim() ? { profileError: inventory.profileError } : {}),
-      plugins: inventory.plugins.map((entry) => {
+      safeMode: activeInventory.safeMode,
+      ...(activeInventory.profileCorrupted === true ? { profileCorrupted: true } : {}),
+      ...(typeof activeInventory.profileError === 'string' && activeInventory.profileError.trim()
+        ? { profileError: activeInventory.profileError }
+        : {}),
+      plugins: activeInventory.plugins.map((entry) => {
       return ({
       id: entry.id, origin: entry.origin, version: entry.version ?? '—', platforms: entry.platforms,
       displayName: entry.displayName, displayNameKey: entry.displayNameKey, descriptionKey: entry.descriptionKey,
