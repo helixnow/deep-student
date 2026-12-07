@@ -59,4 +59,22 @@ describe('windowed markdown source contracts', () => {
     expect(settings).toContain('Reset initial line window');
     expect(settings).toContain('Larger notes start with a smaller window and extend as you scroll.');
   });
+
+  it('keeps KaTeX out of static top-level Crepe entrypoints and removes phantom --android-safe-area-* tokens', () => {
+    const crepeEditor = read('src/components/crepe/CrepeEditor.tsx');
+    const mathPreview = read('src/components/crepe/plugins/mathLivePreview/index.ts');
+    const previewMd = read('src/components/crepe/plugins/wikilink/renderPreviewMarkdown.ts');
+
+    expect(crepeEditor).not.toMatch(/^\s*import\s+['"]katex/m);
+    expect(mathPreview).not.toMatch(/^\s*import\s+(?!type\b).*['"]katex['"]/m);
+    expect(previewMd).not.toMatch(/^\s*import\s+(?!type\b).*['"]katex['"]/m);
+
+    const notesEditor = read('src/features/notes/NotesCrepeEditor.tsx');
+    const mobileToolbarCss = read('src/features/notes/components/MobileEditorToolbar.css');
+    const notesTypographyCss = read('src/styles/notes-typography.css');
+
+    expect(notesEditor).not.toContain('--android-safe-area-');
+    expect(mobileToolbarCss).not.toContain('--android-safe-area-');
+    expect(notesTypographyCss).not.toContain('--android-safe-area-');
+  });
 });

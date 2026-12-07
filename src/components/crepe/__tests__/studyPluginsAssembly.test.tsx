@@ -159,7 +159,7 @@ async function mountRealCrepeEditor(props: {
   };
 }
 
-describe('Wave 2 Editor Plugins End-to-End Assembly (<CrepeEditor>)', () => {
+describe('Study Editor Plugins End-to-End Assembly (<CrepeEditor>)', () => {
   it('mounts transclusion, mathLivePreview, and tableEnhancements plugins onto live CrepeEditor instances', async () => {
     const { view, unmount } = await mountRealCrepeEditor({
       noteId: 'note-probe',
@@ -175,7 +175,7 @@ describe('Wave 2 Editor Plugins End-to-End Assembly (<CrepeEditor>)', () => {
     expect(pluginKeys).toContain(mathRawKey);
     expect(pluginKeys).toContain(tableRawKey);
 
-    // Ensure Wave 2 plugins are positioned ahead of Milkdown's trailing baseKeymap
+    // Ensure study enhancement plugins are positioned ahead of Milkdown's trailing baseKeymap
     const tableIdx = pluginKeys.indexOf(tableRawKey);
     const trackerIdx = pluginKeys.findIndex((k) => k.startsWith('MILKDOWN_STATE_TRACKER'));
     expect(tableIdx).toBeGreaterThanOrEqual(0);

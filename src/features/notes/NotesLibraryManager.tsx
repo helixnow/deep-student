@@ -1,13 +1,15 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/shad/Tabs';
 import { Progress } from '@/components/ui/shad/Progress';
 import { CircleNotch, FileArchive, Info, Package, Warning, X } from '@phosphor-icons/react';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { NotesAPI } from '@/utils/notesApi';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 
 export type ImportConflictStrategy = 'skip' | 'overwrite' | 'merge_keep_newer';
@@ -46,6 +48,7 @@ export interface NotesLibraryPanelProps {
   importConflictStrategy: ImportConflictStrategy;
   onImportConflictStrategyChange: (strategy: ImportConflictStrategy) => void;
   importProgress: ImportProgress | null;
+  hideCloseButton?: boolean;
 }
 
 interface NotesLibraryManagerProps extends Omit<NotesLibraryPanelProps, 'onClose'> {
@@ -89,6 +92,7 @@ export function NotesLibraryPanel({
   importConflictStrategy,
   onImportConflictStrategyChange,
   importProgress,
+  hideCloseButton = false,
 }: NotesLibraryPanelProps) {
   const { t, i18n } = useTranslation(['notes', 'common']);
   const conflictGroupId = useId();
@@ -118,24 +122,25 @@ export function NotesLibraryPanel({
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex items-start justify-between gap-2 border-b border-border px-5 pt-4 pb-3">
         <div className="min-w-0 space-y-1">
-          <h2 className="text-[15px] font-semibold text-foreground">
+          <h2 className="text-md font-semibold text-foreground">
             {t('notes:library_manager.title')}
           </h2>
           <p className="text-xs leading-relaxed text-muted-foreground">
             {t('notes:library_manager.description')}
           </p>
         </div>
-        <DsButton
-          variant="ghost"
-          size="icon"
-          className="[@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
-          onClick={onClose}
-          disabled={exporting || importing}
-          aria-label={t('common:actions.close', '关闭')}
-          title={t('common:actions.close', '关闭')}
-        >
-          <X className="h-4 w-4" />
-        </DsButton>
+        {!hideCloseButton && (
+          <DsButton
+            variant="ghost"
+            size="icon"
+            onClick={onClose}
+            disabled={exporting || importing}
+            aria-label={t('common:actions.close', '关闭')}
+            title={t('common:actions.close', '关闭')}
+          >
+            <X className="h-4 w-4" />
+          </DsButton>
+        )}
       </div>
 
       <Tabs
@@ -155,7 +160,7 @@ export function NotesLibraryPanel({
         </TabsList>
 
         <TabsContent value="export" className="flex-1 mt-4 min-h-0">
-          <CustomScrollArea className="h-full" viewportClassName="px-5 pb-5 space-y-5">
+          <ScrollArea className="h-full" viewportClassName="px-5 pb-5 space-y-5">
             {/* 导出说明 */}
             <div className="space-y-3 border-b border-border/35 pb-4">
               <div className="flex items-start gap-2.5 text-sm text-foreground">
@@ -192,7 +197,6 @@ export function NotesLibraryPanel({
                 <DsButton
                   variant="outline"
                   size="sm"
-                  className="[@media(pointer:coarse)]:!min-h-11"
                   onClick={onPickExportPath}
                   disabled={exportPathLoading || exporting}
                 >
@@ -209,7 +213,6 @@ export function NotesLibraryPanel({
                   <DsButton
                     variant="ghost"
                     size="sm"
-                    className="[@media(pointer:coarse)]:!min-h-11"
                     onClick={() => onExportTargetPathChange('')}
                     disabled={exporting || exportPathLoading}
                   >
@@ -226,11 +229,11 @@ export function NotesLibraryPanel({
                 </p>
               )}
             </div>
-          </CustomScrollArea>
+          </ScrollArea>
         </TabsContent>
 
         <TabsContent value="import" className="flex-1 mt-4 min-h-0">
-          <CustomScrollArea className="h-full" viewportClassName="px-5 pb-5 space-y-5">
+          <ScrollArea className="h-full" viewportClassName="px-5 pb-5 space-y-5">
             <div className="flex items-start gap-2.5 border-b border-border/35 pb-3 text-sm text-foreground">
               <Warning className="mt-0.5 h-4 w-4 flex-shrink-0 text-warning" aria-hidden />
               <span className="leading-relaxed">{t('notes:import.restore_warning')}</span>
@@ -250,7 +253,6 @@ export function NotesLibraryPanel({
                 <DsButton
                   variant="outline"
                   size="sm"
-                  className="[@media(pointer:coarse)]:!min-h-11"
                   onClick={onPickImportFile}
                   disabled={importing}
                 >
@@ -260,7 +262,6 @@ export function NotesLibraryPanel({
                   <DsButton
                     variant="ghost"
                     size="sm"
-                    className="[@media(pointer:coarse)]:!min-h-11"
                     onClick={() => onImportFilePathChange('')}
                     disabled={importing}
                   >
@@ -361,14 +362,13 @@ export function NotesLibraryPanel({
                 <li>{t('notes:import.instructions.step3')}</li>
               </ul>
             </div>
-          </CustomScrollArea>
+          </ScrollArea>
         </TabsContent>
       </Tabs>
 
       <div className="flex items-center justify-end gap-2 border-t border-border/60 px-5 py-3">
         <DsButton
           variant="ghost"
-          className="[@media(pointer:coarse)]:!min-h-11"
           onClick={onClose}
           disabled={exporting || importing}
         >
@@ -376,7 +376,6 @@ export function NotesLibraryPanel({
         </DsButton>
         {activeTab === 'export' ? (
           <DsButton
-            className="[@media(pointer:coarse)]:!min-h-11"
             onClick={onConfirmExport}
             disabled={exporting || !exportTargetPath}
           >
@@ -391,7 +390,6 @@ export function NotesLibraryPanel({
           </DsButton>
         ) : (
           <DsButton
-            className="[@media(pointer:coarse)]:!min-h-11"
             onClick={onConfirmImport}
             disabled={importing || !importFilePath}
           >
@@ -431,16 +429,27 @@ export function NotesLibraryManager({
     enter: 'animation',
   });
 
+  const lastCompositionEndAtRef = useRef(0);
+
   useEffect(() => {
     if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
+    const onCompositionEnd = () => {
+      lastCompositionEndAtRef.current = Date.now();
+    };
+    const onKeyDown = (rawEvent: Event) => {
+      const event = rawEvent as KeyboardEvent;
       if (event.key !== 'Escape') return;
+      if (isComposingKeyEvent(event) || Date.now() - lastCompositionEndAtRef.current < 80) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       if (!busy) onOpenChange(false);
     };
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => document.removeEventListener('keydown', onKeyDown, true);
+    return registerEventEntries([
+      { target: 'document', type: 'compositionend', listener: onCompositionEnd, options: true },
+      { target: 'document', type: 'keydown', listener: onKeyDown, options: true },
+    ]);
   }, [busy, onOpenChange, open]);
 
   if (!presence.mounted) return null;
@@ -453,7 +462,7 @@ export function NotesLibraryManager({
       aria-hidden={presence.exiting || undefined}
       className={cn(
         presence.exiting ? 'ui-rise-out' : 'ui-rise-in',
-        'absolute right-3 top-3 bottom-3 z-[60] flex w-[min(460px,calc(100%-24px))] flex-col overflow-hidden rounded-[var(--notes-radius-popup,12px)] border border-border bg-popover text-popover-foreground shadow-[var(--shadow-shell-floating,var(--notes-popup-shadow))]',
+        'absolute right-3 top-3 bottom-3 z-[var(--notes-z-subscreen,var(--z-popover))] flex w-[min(460px,calc(100%-24px))] flex-col overflow-hidden rounded-[var(--notes-radius-popup,12px)] border border-border bg-popover text-popover-foreground shadow-[var(--shadow-shell-floating,var(--notes-popup-shadow))]',
       )}
     >
       {/* Visually-hidden anchor for aria-labelledby; the visible title lives inside the panel. */}

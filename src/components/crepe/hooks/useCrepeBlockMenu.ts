@@ -15,6 +15,7 @@ import type { EditorView as ProseEditorView } from '@milkdown/prose/view';
 import i18next from 'i18next';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { getErrorMessage } from '@/utils/errorUtils';
 import type { useOptionalUiKernel } from '@/ui-kernel/react';
 import type { EditorBlockMenuContribution, SlotEntry } from '@/ui-sdk';
 import {
@@ -310,13 +311,13 @@ export function useCrepeBlockMenu({
             await copyTextToClipboard(buildBlockLink({ noteId: menu.noteId, blockId: ids[0] }));
             showGlobalNotification('success', i18next.t('notes:blockIdentity.linkCopied', '块链接已复制'));
           } catch (error) {
-            showGlobalNotification('error', error instanceof Error ? error.message : String(error));
+            showGlobalNotification('error', getErrorMessage(error));
           }
         })();
         return;
       }
       void executeCrepeCommand(view, action, { target: menu.target }).catch((error) =>
-        showGlobalNotification('error', String(error)),
+        showGlobalNotification('error', getErrorMessage(error)),
       );
     },
     [blockActionsHostRef, blockMenu, crepeRef, identityOriginalRef, noteIdRef, readonlyRef, setBlockMenu, viewRef],

@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DsDialog } from '../../ui/DsDialog';
 import { DsButton } from '../../ui/DsButton';
+import { Input } from '../../ui/shad/Input';
+import { getErrorMessage } from '@/utils/errorUtils';
 import type { BlockTransferNote, BlockTransferReceipt, BlockTransferService } from './service';
 
 export interface BlockTransferDialogProps {
@@ -27,7 +29,7 @@ export function BlockTransferDialog({ sourceNoteId, blockIds, service, onClose }
   useEffect(() => {
     let active = true;
     service.listTargets(sourceNoteId).then(result => { if (active) setNotes(result); })
-      .catch(reason => { if (active) setError(String(reason)); })
+      .catch(reason => { if (active) setError(getErrorMessage(reason)); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [sourceNoteId, service]);
@@ -44,7 +46,7 @@ export function BlockTransferDialog({ sourceNoteId, blockIds, service, onClose }
         const result = await service.move(sourceNoteId, targetId, blockIds, operation.current.id);
         setReceipt(result); setUndone(result.result.undone);
       }
-    } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+    } catch (reason) { setError(getErrorMessage(reason)); }
     finally { inFlight.current = false; setBusy(false); }
   };
   const filtered = notes.filter(note => `${note.title} ${note.path}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
@@ -58,10 +60,10 @@ export function BlockTransferDialog({ sourceNoteId, blockIds, service, onClose }
         {receipt.refreshError != null && <p role="alert">{t('blockTransfer.refreshFailed', { defaultValue: '保存已完成，但页面刷新失败。请重新打开两篇笔记。' })}</p>}
       </> : <>
         <p className="text-sm text-muted-foreground">{t('blockTransfer.description', { defaultValue: '将所选块追加到目标笔记末尾。移动前会保存两篇笔记的开放草稿。' })}</p>
-        <input autoFocus value={query} onChange={event => setQuery(event.target.value)} disabled={busy}
+        <Input autoFocus value={query} onChange={event => setQuery(event.target.value)} disabled={busy}
           aria-label={t('blockTransfer.search', { defaultValue: '搜索笔记或路径' })}
           placeholder={t('blockTransfer.search', { defaultValue: '搜索笔记或路径' })}
-          className="w-full rounded border bg-background p-2" />
+          className="w-full" />
         <div role="radiogroup" aria-label={t('blockTransfer.target', { defaultValue: '目标笔记' })} className="max-h-64 space-y-1 overflow-auto">
           {filtered.map(note => <label key={note.id} className="flex cursor-pointer items-start gap-2 rounded border p-2">
             <input type="radio" name="block-transfer-target" value={note.id} checked={targetId === note.id}

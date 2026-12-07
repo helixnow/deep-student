@@ -808,6 +808,106 @@ export function escapeCurrencyDollarsForMath(markdown: string): string {
     }
   }
 
+  /**
+   * 检测单个 `tableCell` 是否因公式内部含有尚未转义的裸 `|`（如 `$P(A | B)$`）而被 `remark-gfm`
+   * 截断为左半段：仅当未闭合单 `$` 后紧跟非空白且非数字字符（排除 `$25` 等货币金额）时返回 true。
+   */
+  const hasUnclosedNonCurrencyMathOpener = (cellSlice: string): boolean => {
+    if (!cellSlice.includes('$')) return false;
+    let unclosedNonCurrency = false;
+    let openAt = -1;
+    let idx = 0;
+    while (idx < cellSlice.length) {
+      const ch = cellSlice[idx]!;
+      if (ch === '\\') {
+        idx += 2;
+        continue;
+      }
+      if (ch === '`') {
+        let ticks = 1;
+        while (cellSlice[idx + ticks] === '`') ticks += 1;
+        const fence = cellSlice.slice(idx, idx + ticks);
+        let searchFrom = idx + ticks;
+        let closePos = -1;
+        while (searchFrom < cellSlice.length) {
+          const candidate = cellSlice.indexOf(fence, searchFrom);
+          if (candidate < 0) break;
+          const beforeOk = candidate === 0 || cellSlice[candidate - 1] !== '`';
+          const afterOk = cellSlice[candidate + ticks] !== '`';
+          if (beforeOk && afterOk) {
+            closePos = candidate;
+            break;
+          }
+          searchFrom = candidate + 1;
+        }
+        idx = closePos >= 0 ? closePos + ticks : idx + ticks;
+        continue;
+      }
+      if (ch === '$' && cellSlice[idx + 1] === '$') {
+        const closeDouble = cellSlice.indexOf('$$', idx + 2);
+        idx = closeDouble >= 0 ? closeDouble + 2 : idx + 2;
+        continue;
+      }
+      if (ch === '$') {
+        if (!unclosedNonCurrency) {
+          const nextCh = cellSlice[idx + 1];
+          if (nextCh && !/[\s\d]/.test(nextCh)) {
+            unclosedNonCurrency = true;
+            openAt = idx;
+          }
+        } else if (idx > openAt + 1 && !/\s/.test(cellSlice[idx - 1] ?? '')) {
+          unclosedNonCurrency = false;
+          openAt = -1;
+        }
+      }
+      idx += 1;
+    }
+    return unclosedNonCurrency;
+  };
+
+  const escapeAstBlockRange = (
+    startOffset: number | undefined,
+    endOffset: number | undefined,
+    children: readonly Nodes[],
+    blockquoteDepth: number,
+  ): void => {
+    if (startOffset == null || endOffset == null || endOffset <= startOffset) return;
+    if (!markdown.slice(startOffset, endOffset).includes('$')) return;
+
+    const rawProtectedInline: ByteRange[] = [];
+    const refOccurrences: ReferenceOccurrence[] = [];
+    for (const r of mergedMathBlocks) {
+      if (r.end > startOffset && r.start < endOffset) {
+        rawProtectedInline.push({
+          start: Math.max(startOffset, r.start),
+          end: Math.min(endOffset, r.end),
+        });
+      }
+    }
+    for (const child of children) {
+      collectInlineRanges(markdown, child, rawProtectedInline, refOccurrences);
+    }
+    const protectedInline = mergeSortedRanges(rawProtectedInline);
+
+    escapeRange(startOffset, endOffset, blockquoteDepth, protectedInline);
+    for (const ref of refOccurrences) {
+      const disambiguated = disambiguatedDefLabels.get(ref.identifier);
+      if (disambiguated !== undefined) {
+        if (ref.referenceType === 'full') {
+          edits.push({ start: ref.labelRange.start, end: ref.labelRange.end, replacement: disambiguated });
+        } else if (ref.referenceType === 'collapsed') {
+          escapeRange(ref.labelRange.start, ref.labelRange.end, blockquoteDepth, []);
+          edits.push({ start: ref.labelRange.end + 1, end: ref.nodeEnd, replacement: `[${disambiguated}]` });
+        } else {
+          escapeRange(ref.labelRange.start, ref.labelRange.end, blockquoteDepth, []);
+          edits.push({ start: ref.nodeEnd, end: ref.nodeEnd, replacement: `[${disambiguated}]` });
+        }
+      } else {
+        escapeRange(ref.labelRange.start, ref.labelRange.end, blockquoteDepth, []);
+      }
+    }
+  };
+
   const visit = (node: Nodes, blockquoteDepth: number): void => {
     if (node.type === 'code' || node.type === 'math' || node.type === 'html' || node.type === 'definition') {
       return;
@@ -818,43 +918,53 @@ export function escapeCurrencyDollarsForMath(markdown: string): string {
       }
       return;
     }
-    if (node.type === 'paragraph' || node.type === 'heading' || node.type === 'tableRow') {
-      const startOffset = node.position?.start.offset;
-      const endOffset = node.position?.end.offset;
-      if (startOffset == null || endOffset == null || endOffset <= startOffset) return;
-      if (!markdown.slice(startOffset, endOffset).includes('$')) return;
-
-      const rawProtectedInline: ByteRange[] = [];
-      const refOccurrences: ReferenceOccurrence[] = [];
-      for (const r of mergedMathBlocks) {
-        if (r.end > startOffset && r.start < endOffset) {
-          rawProtectedInline.push({
-            start: Math.max(startOffset, r.start),
-            end: Math.min(endOffset, r.end),
-          });
-        }
-      }
-      for (const child of node.children) {
-        collectInlineRanges(markdown, child, rawProtectedInline, refOccurrences);
-      }
-      const protectedInline = mergeSortedRanges(rawProtectedInline);
-
-      escapeRange(startOffset, endOffset, blockquoteDepth, protectedInline);
-      for (const ref of refOccurrences) {
-        const disambiguated = disambiguatedDefLabels.get(ref.identifier);
-        if (disambiguated !== undefined) {
-          if (ref.referenceType === 'full') {
-            edits.push({ start: ref.labelRange.start, end: ref.labelRange.end, replacement: disambiguated });
-          } else if (ref.referenceType === 'collapsed') {
-            escapeRange(ref.labelRange.start, ref.labelRange.end, blockquoteDepth, []);
-            edits.push({ start: ref.labelRange.end + 1, end: ref.nodeEnd, replacement: `[${disambiguated}]` });
-          } else {
-            escapeRange(ref.labelRange.start, ref.labelRange.end, blockquoteDepth, []);
-            edits.push({ start: ref.nodeEnd, end: ref.nodeEnd, replacement: `[${disambiguated}]` });
+    if (node.type === 'paragraph' || node.type === 'heading' || node.type === 'tableCell') {
+      escapeAstBlockRange(
+        node.position?.start.offset,
+        node.position?.end.offset,
+        node.children as Nodes[],
+        blockquoteDepth,
+      );
+      return;
+    }
+    if (node.type === 'tableRow') {
+      const cells = node.children;
+      let cellIdx = 0;
+      while (cellIdx < cells.length) {
+        const cell = cells[cellIdx]!;
+        const cStart = cell.position?.start.offset;
+        const cEnd = cell.position?.end.offset;
+        if (
+          cStart != null &&
+          cEnd != null &&
+          cEnd > cStart &&
+          cellIdx + 1 < cells.length &&
+          hasUnclosedNonCurrencyMathOpener(markdown.slice(cStart, cEnd))
+        ) {
+          let mergedEnd = cEnd;
+          const mergedChildren: Nodes[] = [...(cell.children as Nodes[])];
+          let probeIdx = cellIdx + 1;
+          let closedSplitMath = false;
+          while (probeIdx < cells.length) {
+            const nextCell = cells[probeIdx]!;
+            const nEnd = nextCell.position?.end.offset;
+            if (nEnd == null || nEnd <= mergedEnd) break;
+            mergedEnd = nEnd;
+            mergedChildren.push(...(nextCell.children as Nodes[]));
+            probeIdx += 1;
+            if (!hasUnclosedNonCurrencyMathOpener(markdown.slice(cStart, mergedEnd))) {
+              closedSplitMath = true;
+              break;
+            }
           }
-        } else {
-          escapeRange(ref.labelRange.start, ref.labelRange.end, blockquoteDepth, []);
+          if (closedSplitMath) {
+            escapeAstBlockRange(cStart, mergedEnd, mergedChildren, blockquoteDepth);
+            cellIdx = probeIdx;
+            continue;
+          }
         }
+        visit(cell, blockquoteDepth);
+        cellIdx += 1;
       }
       return;
     }

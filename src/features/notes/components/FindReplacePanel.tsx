@@ -5,6 +5,7 @@ import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBack
 import { Input } from '@/components/ui/shad/Input';
 import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/utils/cn';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import type { CrepeEditorApi } from '@/components/crepe/types';
@@ -37,6 +38,7 @@ export interface FindReplacePanelProps {
    * 宿主在面板已打开时再次收到 Cmd/Ctrl+F 可用此 prop 恢复 VS Code 式聚焦行为。
    */
   focusSignal?: number;
+  hideCloseButton?: boolean;
 }
 
 /** 退场过渡时长，与 --dropdown-close-dur（150ms）对齐；含少量缓冲防止过早卸载 */
@@ -54,6 +56,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
   readOnly = false,
   initialQuery = '',
   focusSignal,
+  hideCloseButton = false,
 }) => {
   const { t } = useTranslation(['notes', 'common']);
   const [findText, setFindText] = useState(initialQuery);
@@ -305,7 +308,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
     void run().catch((error) => {
       if (controller.signal.aborted) return;
       setBusy(false);
-      setSearchError(error instanceof Error ? error.message : String(error));
+      setSearchError(getErrorMessage(error));
     });
     return () => controller.abort();
   }, [findText, caseSensitive, wholeWord, useRegex, getView, syncHighlight, scrollToMatch, documentTick, editorApi, regexInvalid]);
@@ -437,7 +440,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       await api.applyFullDocumentTransaction(replaceAllSearchMatches(view.state.tr, matches, replaceText), result.baseline);
       showReplaceFeedback(matches.length);
     } catch (error) {
-      setSearchError(error instanceof Error ? error.message : String(error));
+      setSearchError(getErrorMessage(error));
     } finally {
       replacingRef.current = false;
       setBusy(false);
@@ -511,7 +514,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             variant="ghost"
             size="sm"
             iconOnly
-            className="notes-find-replace__toggle lg:h-6 lg:w-6"
+            className="notes-find-replace__toggle"
             onClick={() => setIsReplaceMode(!isReplaceMode)}
             title={isReplaceMode
               ? t('notes:findReplace.hideReplace')
@@ -600,7 +603,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             variant="ghost"
             size="sm"
             iconOnly
-            className={cn('lg:h-6 lg:w-6 text-xs font-semibold', caseSensitive && 'bg-[var(--interactive-selected)] text-foreground')}
+            className={cn('text-xs font-semibold', caseSensitive && 'bg-[var(--interactive-selected)] text-foreground')}
             onClick={() => setCaseSensitive((v) => !v)}
             title={t('notes:editor.case_sensitive')}
             aria-label={t('notes:editor.case_sensitive')}
@@ -612,7 +615,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             variant="ghost"
             size="sm"
             iconOnly
-            className={cn('lg:h-6 lg:w-6 text-xs font-semibold', wholeWord && 'bg-[var(--interactive-selected)] text-foreground')}
+            className={cn('text-xs font-semibold', wholeWord && 'bg-[var(--interactive-selected)] text-foreground')}
             onClick={() => setWholeWord((v) => !v)}
             title={t('notes:editor.whole_word')}
             aria-label={t('notes:editor.whole_word')}
@@ -625,7 +628,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             size="sm"
             iconOnly
             className={cn(
-              'lg:h-6 lg:w-6 font-mono text-xs font-semibold tracking-tight',
+              'font-mono text-xs font-semibold tracking-tight',
               useRegex && 'bg-[var(--interactive-selected)] text-foreground',
             )}
             onClick={() => setUseRegex((v) => !v)}
@@ -640,7 +643,6 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             variant="ghost"
             size="sm"
             iconOnly
-            className="lg:h-6 lg:w-6"
             onClick={() => navigate(-1)}
             disabled={busy || regexInvalid || matchCount === 0}
             title={t('notes:findReplace.prev')}
@@ -652,7 +654,6 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             variant="ghost"
             size="sm"
             iconOnly
-            className="lg:h-6 lg:w-6"
             onClick={() => navigate(1)}
             disabled={busy || regexInvalid || matchCount === 0}
             title={t('notes:findReplace.next')}
@@ -661,16 +662,18 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             <CaretDown className="h-4 w-4" />
           </DsButton>
         </div>
-        <DsButton
-          variant="ghost"
-          size="sm"
-          iconOnly
-          className="notes-find-replace__close lg:h-6 lg:w-6 text-muted-foreground hover:text-foreground"
-          onClick={requestClose}
-          aria-label={t('common:close')}
-        >
-          <X className="h-4 w-4" />
-        </DsButton>
+        {!hideCloseButton && (
+          <DsButton
+            variant="ghost"
+            size="sm"
+            iconOnly
+            className="notes-find-replace__close text-muted-foreground hover:text-foreground"
+            onClick={requestClose}
+            aria-label={t('common:close')}
+          >
+            <X className="h-4 w-4" />
+          </DsButton>
+        )}
       </div>
 
       {isReplaceMode && !readOnly && (

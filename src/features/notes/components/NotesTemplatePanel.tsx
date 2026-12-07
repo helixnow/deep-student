@@ -15,6 +15,9 @@ import { useTranslation } from 'react-i18next';
 import { NoteBlank, Plus, PencilSimple, Trash, FloppyDisk } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { DsDialog, DsDialogTitle } from '@/components/ui/DsDialog';
+import { AppSelect } from '@/components/ui/app-menu';
+import { Input } from '@/components/ui/shad/Input';
+import { Z_INDEX } from '@/config/zIndex';
 import { CrepeEditor, type CrepeEditorApi } from '@/components/crepe';
 import { addTypedEventListener } from '@/events';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -388,7 +391,7 @@ export const NotesTemplatePanel: React.FC<NotesTemplatePanelProps> = ({
           {draft ? (
             <>
               <div className="notes-tpl-main-head">
-                <input
+                <Input
                   className="notes-tpl-title-input"
                   value={draft.title}
                   maxLength={120}
@@ -425,7 +428,7 @@ export const NotesTemplatePanel: React.FC<NotesTemplatePanelProps> = ({
                 <div className="notes-disclosure-body">
                   <label className="notes-field">
                     <span>{t('notes:personalTemplates.learning_defaults.course')}</span>
-                    <input
+                    <Input
                       className="notes-input"
                       maxLength={512}
                       value={draft.defaultForCourse}
@@ -441,31 +444,38 @@ export const NotesTemplatePanel: React.FC<NotesTemplatePanelProps> = ({
                         else delete next[field];
                         return { ...current, learningPreset: next };
                       });
+                    const fieldLabel = t(`notes:personalTemplates.learning_defaults.fields.${field}`);
+                    if (field === 'mastery') {
+                      return (
+                        <div key={field} className="notes-field">
+                          <span>{fieldLabel}</span>
+                          <AppSelect
+                            ariaLabel={fieldLabel}
+                            className="notes-select w-full justify-between"
+                            value={draft.learningPreset[field] ?? ''}
+                            onValueChange={change}
+                            options={[
+                              { value: '', label: t('notes:personalTemplates.learning_defaults.unset') },
+                              ...MASTERY_STATES.map((state) => ({
+                                value: state,
+                                label: t(`notes:learning.mastery.${state}`),
+                              })),
+                            ]}
+                            popoverStyle={{ zIndex: Z_INDEX.sheet + 10 }}
+                          />
+                        </div>
+                      );
+                    }
                     return (
                       <label key={field} className="notes-field">
-                        <span>{t(`notes:personalTemplates.learning_defaults.fields.${field}`)}</span>
-                        {field === 'mastery' ? (
-                          <select
-                            className="notes-select"
-                            value={draft.learningPreset[field] ?? ''}
-                            onChange={(event) => change(event.target.value)}
-                          >
-                            <option value="">{t('notes:personalTemplates.learning_defaults.unset')}</option>
-                            {MASTERY_STATES.map((state) => (
-                              <option key={state} value={state}>
-                                {t(`notes:learning.mastery.${state}`)}
-                              </option>
-                            ))}
-                          </select>
-                        ) : (
-                          <input
-                            className="notes-input"
-                            maxLength={512}
-                            type={field === 'reviewDate' ? 'date' : 'text'}
-                            value={draft.learningPreset[field] ?? ''}
-                            onChange={(event) => change(event.target.value)}
-                          />
-                        )}
+                        <span>{fieldLabel}</span>
+                        <Input
+                          className="notes-input"
+                          maxLength={512}
+                          type={field === 'reviewDate' ? 'date' : 'text'}
+                          value={draft.learningPreset[field] ?? ''}
+                          onChange={(event) => change(event.target.value)}
+                        />
                       </label>
                     );
                   })}

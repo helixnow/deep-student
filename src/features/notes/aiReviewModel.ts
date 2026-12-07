@@ -56,8 +56,12 @@ export interface AIReviewSession {
   /** Optional callback to reread the latest document when `conflict` (outdated baseline) is active. */
   onReread?: () => void | Promise<void>;
 }
-export function aiReviewError(key: string, fallback: string): string {
-  return String(i18n.t(`notes:aiReview.errors.${key}`, { defaultValue: fallback }));
+export function aiReviewError(
+  key: string,
+  fallback: string,
+  params?: Record<string, unknown>,
+): string {
+  return String(i18n.t(`notes:aiReview.errors.${key}`, { defaultValue: fallback, ...params }));
 }
 export function projectStructuredFindingsCandidate(
   sourceMarkdown: string,

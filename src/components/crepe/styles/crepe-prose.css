@@ -120,7 +120,7 @@
   right: calc(100% + 10px);
   top: 0.44em;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: var(--font-size-2xs, 0.625rem);
   font-weight: 500;
   line-height: 1;
   letter-spacing: 0.03em;

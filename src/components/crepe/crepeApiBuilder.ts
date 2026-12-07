@@ -19,6 +19,7 @@ import {
   emitOutlineDebugLog,
   emitOutlineDebugSnapshot,
 } from '../../debug-panel/events/NotesOutlineDebugChannel';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '../UnifiedNotification';
 import { resolveFlashSnippet } from './agentDiffFlash';
 import { AgentScrollFollower } from './agentScrollFollow';
@@ -333,7 +334,7 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
   };
 
   const run = (id: CrepeCommandId, request?: CrepeCommandRequest) => {
-    void execute(id, request).catch((error) => showGlobalNotification('error', String(error)));
+    void execute(id, request).catch((error) => showGlobalNotification('error', getErrorMessage(error)));
   };
 
   const readMarkdownSafe = (): CrepeMarkdownReadResult => {

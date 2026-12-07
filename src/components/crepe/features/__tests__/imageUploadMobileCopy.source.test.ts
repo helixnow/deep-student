@@ -46,7 +46,7 @@ describe('notes editor mobile copy & touch-target source guards', () => {
   it('notes pane chrome-row actions get >=44px touch targets on touch/narrow surfaces', () => {
     const css = readSource(crepeCssPath);
     const touchRule = css.match(
-      /@media \(max-width: 767\.98px\), \(pointer: coarse\) \{[^{}]*\.notes-crepe-shell \.notes-editor-chrome-row button \{([^}]*)\}/,
+      /@media \((?:max-width: 767\.98px|width <= 767\.98px)\), \(pointer: coarse\) \{[^{}]*\.notes-crepe-shell \.notes-editor-chrome-row button \{([^}]*)\}/,
     );
     expect(touchRule, 'chrome-row touch-target rule should exist').toBeTruthy();
     expect(touchRule?.[1]).toContain('min-width: 44px');
@@ -58,7 +58,7 @@ describe('notes editor mobile copy & touch-target source guards', () => {
 
     // 上传块：窄屏收紧内边距、自适应高度
     expect(css).toMatch(
-      /@media \(max-width: 767\.98px\) \{\s*\.crepe-editor-wrapper \.milkdown \.milkdown-image-block \.image-edit \{[^}]*height: auto;/,
+      /@media \((?:max-width: 767\.98px|width <= 767\.98px)\) \{\s*\.crepe-editor-wrapper \.milkdown \.milkdown-image-block \.image-edit \{[^}]*height: auto;/,
     );
 
     // 正文占位符：窄屏单行省略号，避免溢出裁切

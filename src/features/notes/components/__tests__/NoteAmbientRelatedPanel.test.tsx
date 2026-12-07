@@ -5,8 +5,8 @@ import {
   clearAmbientRelatedCache,
   queryAmbientRelatedNotes,
   type AmbientCandidateNote,
-} from '../../ambientRelatedService';
-import { NoteAmbientRelatedPanel } from '../NoteAmbientRelatedPanel';
+} from '@/shared/notes/ambientRelatedService';
+import { NoteAmbientRelatedPanel } from '@/shared/notes/NoteAmbientRelatedPanel';
 
 const SAMPLE_CANDIDATES: AmbientCandidateNote[] = [
   {

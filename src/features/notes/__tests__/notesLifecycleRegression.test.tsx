@@ -155,7 +155,7 @@ function makeLongLines(prefix: string, count: number): string[] {
   return Array.from({ length: count }, (_, idx) => `${prefix} line ${idx + 1}`);
 }
 
-describe('Lane 2 P0/P1 End-to-End Regression Suite', () => {
+describe('Notes Lifecycle End-to-End Regression Suite', () => {
   let getClientRectsSpy: ReturnType<typeof vi.spyOn> | null = null;
 
   beforeEach(() => {

@@ -24,7 +24,7 @@ import {
   scheduleWikilinkPreview,
   WIKILINK_PREVIEW_SHOW_DELAY_MS,
 } from '../hoverPreview';
-import { renderPreviewMarkdown } from '../renderPreviewMarkdown';
+import { renderPreviewMarkdown, renderPreviewMarkdownAsync } from '../renderPreviewMarkdown';
 
 function parseHtml(html: string): HTMLDivElement {
   const container = document.createElement('div');
@@ -109,7 +109,7 @@ describe('renderPreviewMarkdown', () => {
     expect(dom.querySelector('pre mark')).toBeNull();
   });
 
-  it('renders inline and block KaTeX while guarding escaped dollars, currency, and inline code', () => {
+  it('renders inline and block KaTeX while guarding escaped dollars, currency, and inline code', async () => {
     const md = [
       'Einstein: $E = mc^2$ and escaped \\$5 to \\$10, plus currency $5 and $10.',
       'Code stays raw: `$a + b$` and `$$c + d$$`.',
@@ -121,7 +121,7 @@ describe('renderPreviewMarkdown', () => {
       '$$\\sum_{i=1}^n i$$',
     ].join('\n');
 
-    const html = renderPreviewMarkdown(md);
+    const html = await renderPreviewMarkdownAsync(md);
     const dom = parseHtml(html);
 
     // Inline math rendered with KaTeX
@@ -315,18 +315,20 @@ describe('hoverPreview DOM lifecycle', () => {
     const earlyCard = document.querySelector<HTMLDivElement>('.crepe-wikilink-preview');
     expect(earlyCard === null || earlyCard.style.display === 'none').toBe(true);
 
-    // After 650ms, card renders rich content
+    // After 650ms, card loads KaTeX on demand and renders rich content
     vi.advanceTimersByTime(50);
-    await flushMicrotasks();
+    await vi.waitFor(() => {
+      const cardEl = document.querySelector<HTMLDivElement>('.crepe-wikilink-preview');
+      expect(cardEl?.style.display).toBe('flex');
+      expect(cardEl?.querySelector('.crepe-wikilink-preview__body')?.classList.contains('crepe-wikilink-preview__body--rich')).toBe(true);
+    });
 
     const card = document.querySelector<HTMLDivElement>('.crepe-wikilink-preview');
     expect(card).not.toBeNull();
-    expect(card?.style.display).toBe('flex');
     expect(card?.querySelector('.crepe-wikilink-preview__title')?.textContent).toBe('Pythagoras');
     expect(card?.querySelector('.crepe-wikilink-preview__meta')?.textContent).toBe('/math');
 
     const body = card?.querySelector('.crepe-wikilink-preview__body');
-    expect(body?.classList.contains('crepe-wikilink-preview__body--rich')).toBe(true);
     expect(body?.querySelector('h2')?.textContent).toBe('Theorem');
     expect(body?.querySelector('mark.crepe-preview-mark')?.textContent).toBe('Crucial');
     expect(body?.querySelector('.katex')).not.toBeNull();

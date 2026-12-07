@@ -259,6 +259,21 @@ describe('crepeMarkdownSanitizer', () => {
       const sanitized = escapeCurrencyDollarsForMath(longParagraph);
       expect(sanitized.endsWith('cost \\$5')).toBe(true);
     });
+
+    it('sanitizes currency dollars at tableCell granularity while preserving inline and pipe math cells', () => {
+      const multiColCurrency = [
+        '| Tier | Min | Max | Formula | Conditional |',
+        '| --- | --- | --- | --- | --- |',
+        '| Pro | $5 | $10 | $E = mc^2$ | $P(A | B)$ |',
+      ].join('\n');
+      expect(escapeCurrencyDollarsForMath(multiColCurrency)).toBe(
+        [
+          '| Tier | Min | Max | Formula | Conditional |',
+          '| --- | --- | --- | --- | --- |',
+          '| Pro | \\$5 | \\$10 | $E = mc^2$ | $P(A | B)$ |',
+        ].join('\n'),
+      );
+    });
   });
 
   describe('GFM table math pipe & multi-column currency boundaries ([P0-1], [P1-3])', () => {

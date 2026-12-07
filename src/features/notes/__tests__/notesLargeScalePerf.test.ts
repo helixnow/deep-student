@@ -17,7 +17,7 @@ import {
   extractAmbientContextSignals,
   rankAmbientRelatedNotes,
   type AmbientCandidateNote,
-} from '../ambientRelatedService';
+} from '@/shared/notes/ambientRelatedService';
 import { NoteActiveRecallBar } from '../components/NoteActiveRecallBar';
 import { parseWikiLinks } from '../wikilinks';
 

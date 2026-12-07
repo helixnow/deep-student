@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { CrepeEditorApi } from '@/components/crepe';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { registerNoteAIEditControl } from './aiEditControlRegistry';
 import { assertFullDocumentBaseline, assertNoteContentSize, FullDocumentSaveError, type FullDocumentApi } from './fullDocument';
@@ -105,7 +106,7 @@ function tryClaimCanvasAIEditRequest(
   return true;
 }
 const emptyState: AIEditState = { isActive: false, request: null, originalContent: '', proposedContent: '', diffLines: [] };
-const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+const message = (error: unknown) => getErrorMessage(error);
 const report = async (result: CanvasAIEditResult) => {
   try { await invoke('chat_v2_canvas_edit_result', { result }); }
   catch (error) { console.debug('[aiReview] result notification unavailable', error); }
@@ -123,7 +124,8 @@ export function projectAIReviewCandidate(request: CanvasAIEditRequest, original:
     if (new TextEncoder().encode(value).byteLength > MAX_AI_EDIT_PROJECTED_OUTPUT_BYTES) {
       throw new Error(aiReviewError(
         'output_too_large',
-        `建议后的笔记超过 ${MAX_AI_EDIT_PROJECTED_OUTPUT_BYTES} 字节上限`,
+        `建议后的笔记超过 ${MAX_AI_EDIT_PROJECTED_OUTPUT_BYTES} 字节上限。`,
+        { maxBytes: MAX_AI_EDIT_PROJECTED_OUTPUT_BYTES },
       ));
     }
   };
@@ -142,7 +144,10 @@ export function projectAIReviewCandidate(request: CanvasAIEditRequest, original:
     if (!contentToAppend) return { content: original, error: aiReviewError('append_empty', '追加内容为空。') };
     const slice = resolveMarkdownSectionSlice(original, request.section);
     if (!slice) {
-      return { content: original, error: aiReviewError('section_not_found', `未找到章节: ${request.section}`) };
+      return {
+        content: original,
+        error: aiReviewError('section_not_found', `未找到章节：${request.section}`, { section: request.section }),
+      };
     }
     const prefix = original.slice(0, slice.bodyStart).replace(/[\r\n]+$/, '');
     const suffix = original.slice(slice.bodyStart);

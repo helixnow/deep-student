@@ -86,9 +86,36 @@ export function formatLectureTimestamp(totalSeconds: number): string {
   return `${mm}:${ss}`;
 }
 
+function parseLectureTimestampSeconds(formatted: string): number {
+  const parts = formatted.trim().split(':').map((part) => Number.parseInt(part, 10));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+  if (parts.length === 3) {
+    return parts[0]! * 3600 + parts[1]! * 60 + parts[2]!;
+  }
+  if (parts.length === 2) {
+    return parts[0]! * 60 + parts[1]!;
+  }
+  return 0;
+}
+
 /**
- * Builds a clickable Markdown media anchor compatible with `mediaRef/protocol.ts`.
- * Uses `pending` placeholder resource ID before the recording file is persisted.
+ * Strips any temporary `mediaref://pending-lecture-audio` dead links so unpersisted
+ * placeholders can never leak into formal note Markdown.
+ */
+export function stripPendingLectureMediaRefs(markdown: string): string {
+  if (!markdown || !markdown.includes('pending-lecture-audio')) {
+    return markdown;
+  }
+  return markdown
+    .replace(/\[([^\]\r\n]+)\]\(mediaref:\/\/pending-lecture-audio(?:\?t=\d+)?\)/g, '[$1]')
+    .replace(/mediaref:\/\/pending-lecture-audio(?:\?t=\d+)?/g, '');
+}
+
+/**
+ * Builds a timestamp marker or clickable `mediaref://` link for a lecture moment.
+ * When `audioAssetId` is not yet persisted, emits a clean plain-text `[mm:ss · label]`
+ * marker rather than a `mediaref://pending-lecture-audio` dead link; once the audio
+ * asset is saved, `bindPendingLectureMediaRefs` upgrades it to a live `mediaref://` href.
  */
 export function buildLectureTimestampMarkdownLink(options: {
   seconds: number;
@@ -97,24 +124,59 @@ export function buildLectureTimestampMarkdownLink(options: {
 }): string {
   const safeSec = Math.max(0, Math.floor(options.seconds));
   const timeText = formatLectureTimestamp(safeSec);
-  const linkLabel = options.label?.trim() ? `${timeText} · ${options.label.trim()}` : timeText;
-  const resourceId = options.audioAssetId?.trim() || 'pending-lecture-audio';
-  return `[${linkLabel}](${buildMediaRefHref(resourceId, safeSec)})`;
+  const rawLabel = options.label?.trim() ?? '';
+  const linkLabel = rawLabel
+    ? (rawLabel.startsWith(timeText) ? rawLabel : `${timeText} · ${rawLabel}`)
+    : timeText;
+  const cleanAssetId = options.audioAssetId?.trim() ?? '';
+  if (!cleanAssetId) {
+    return `[${linkLabel}]`;
+  }
+  return `[${linkLabel}](${buildMediaRefHref(cleanAssetId, safeSec)})`;
 }
 
 /**
- * Replaces temporary `mediaref://pending-lecture-audio?t=...` links inserted during live
- * lecture capture with the persisted `audioAssetId` once recording finishes saving.
+ * Upgrades live plain-text `[mm:ss · label]` confused-spot markers (and any legacy
+ * `mediaref://pending-lecture-audio?t=...` placeholders) to the persisted `audioAssetId`
+ * once `NotesAPI.saveAsset` confirms persistence.
  */
-export function bindPendingLectureMediaRefs(markdown: string, audioAssetId: string): string {
+export function bindPendingLectureMediaRefs(
+  markdown: string,
+  audioAssetId: string,
+  confusedSpots?: readonly LectureConfusedSpot[],
+): string {
   const cleanId = audioAssetId.trim();
-  if (!cleanId || !markdown.includes('mediaref://pending-lecture-audio')) {
-    return markdown;
+  if (!cleanId) {
+    return stripPendingLectureMediaRefs(markdown);
   }
-  return markdown.replace(
-    /mediaref:\/\/pending-lecture-audio(\?t=\d+)/g,
-    `mediaref://${encodeURIComponent(cleanId)}$1`,
+
+  let next = markdown;
+  if (next.includes('mediaref://pending-lecture-audio')) {
+    next = next.replace(
+      /mediaref:\/\/pending-lecture-audio(\?t=\d+)/g,
+      `mediaref://${encodeURIComponent(cleanId)}$1`,
+    );
+  }
+
+  const seekByFormattedTime = new Map<string, number>();
+  if (confusedSpots) {
+    for (const spot of confusedSpots) {
+      if (!seekByFormattedTime.has(spot.formattedTime)) {
+        seekByFormattedTime.set(spot.formattedTime, Math.max(0, Math.floor(spot.seekSeconds)));
+      }
+    }
+  }
+
+  next = next.replace(
+    /\[(\d{2}:\d{2}(?::\d{2})?)\s*·\s*([^\]\r\n]+)\](?!\()/g,
+    (_full, timeText: string, restLabel: string) => {
+      const seekSec =
+        seekByFormattedTime.get(timeText) ?? parseLectureTimestampSeconds(timeText);
+      return `[${timeText} · ${restLabel.trim()}](${buildMediaRefHref(cleanId, seekSec)})`;
+    },
   );
+
+  return next;
 }
 
 export interface LectureTimelineTracker {
@@ -182,7 +244,7 @@ export function createLectureTimelineTracker(options?: {
   }) => {
     if (status !== 'recording' && status !== 'paused') return null;
     const cleanKey = blockKey.trim();
-    const cleanPreview = linePreview.trim();
+    const cleanPreview = stripPendingLectureMediaRefs(linePreview).trim();
     if (!cleanKey || !cleanPreview) return null;
 
     const existing = anchorsByKey.get(cleanKey);

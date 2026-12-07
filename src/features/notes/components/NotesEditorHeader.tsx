@@ -4,8 +4,9 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { type NoteContentStats } from '../notesUtils';
 import { CaretRight, CircleNotch, Folder, FileText, WarningCircle, Tag as TagIcon, X, Plus, Smiley } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { Input } from '@/components/ui/shad/Input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
-import { ScrollArea } from '@/components/ui/shad/ScrollArea';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { NoteGlyph } from './NoteGlyph';
 import { ALL_NOTE_ICONS, NOTE_APPEARANCE_ICONS, NOTE_ICON_GROUPS, renderNoteIcon, useNoteAppearance } from '../noteAppearance';
 import { coarseHitClassForBadge16, coarseHitClassFor32 } from '@/components/ui/coarseHit';
@@ -733,15 +734,16 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             );
         }
         return (
-            <button
-                type="button"
+            <DsButton
+                variant="ghost"
+                size="sm"
                 className="notes-breadcrumb-item"
                 onClick={() => handleBreadcrumbClick(item)}
                 title={item.title}
             >
                 {icon}
                 {label}
-            </button>
+            </DsButton>
         );
     };
 
@@ -771,8 +773,9 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                 {canNavigateBreadcrumbs ? (
                                     <Popover open={collapsedBreadcrumbsOpen} onOpenChange={setCollapsedBreadcrumbsOpen}>
                                         <PopoverTrigger asChild>
-                                            <button
-                                                type="button"
+                                            <DsButton
+                                                variant="ghost"
+                                                size="sm"
                                                 className={cn('relative notes-breadcrumb-item notes-breadcrumb-ellipsis', coarseHitClassForBadge16)}
                                                 aria-label={t('notes:header.collapsed_breadcrumbs', {
                                                     defaultValue: isZh ? '展开中间路径' : 'Show intermediate path',
@@ -781,7 +784,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                                 title={collapsedPathLabel}
                                             >
                                                 <span aria-hidden="true">…</span>
-                                            </button>
+                                            </DsButton>
                                         </PopoverTrigger>
                                         <PopoverContent
                                             align="start"
@@ -796,11 +799,12 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                                 className="flex flex-col gap-0.5"
                                             >
                                                 {collapsedBreadcrumbs.map((ancestor) => (
-                                                    <button
+                                                    <DsButton
                                                         key={`${ancestor.type}:${ancestor.id}`}
-                                                        type="button"
+                                                        variant="ghost"
+                                                        size="sm"
                                                         role="menuitem"
-                                                        className="notes-breadcrumb-popover-item"
+                                                        className="notes-breadcrumb-popover-item justify-start"
                                                         title={ancestor.title}
                                                         onClick={() => {
                                                             setCollapsedBreadcrumbsOpen(false);
@@ -817,7 +821,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                                             />
                                                         )}
                                                         <span className="min-w-0 truncate">{ancestor.title}</span>
-                                                    </button>
+                                                    </DsButton>
                                                 ))}
                                             </div>
                                         </PopoverContent>
@@ -873,8 +877,10 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                         </span>
                     </span>
                 ) : (
-                    <button
-                        type="button"
+                    <DsButton
+                        variant="ghost"
+                        size="sm"
+                        iconOnly
                         className="notes-document-icon text-foreground/85"
                         data-note-icon={appearance.value.icon}
                         aria-label={t('notes:appearance.change_icon', { defaultValue: isZh ? '更换图标' : 'Change icon' })}
@@ -884,7 +890,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                         <span aria-hidden="true" className="inline-flex items-center justify-center">
                             {renderNoteIcon ? renderNoteIcon(appearance.value.icon, '0.82em') : <FileText size={32} aria-hidden="true" />}
                         </span>
-                    </button>
+                    </DsButton>
                 )
             )}
             {/* Notion 式页面操作行：仅在可编辑模式下挂载，只读阅读态隐藏「添加/更换图标」交互 */}
@@ -892,9 +898,10 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                 <div className="notes-document-affordances" data-has-icon={hasIcon || undefined}>
                     <Popover open={appearanceOpen} onOpenChange={setAppearanceOpen}>
                         <PopoverTrigger asChild>
-                            <button
+                            <DsButton
                                 ref={appearanceTriggerRef}
-                                type="button"
+                                variant="ghost"
+                                size="sm"
                                 className="notes-document-affordance"
                                 aria-label={appearanceLabel}
                                 aria-haspopup="dialog"
@@ -906,7 +913,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                         ? t('notes:appearance.change_icon', { defaultValue: isZh ? '更换图标' : 'Change icon' })
                                         : t('notes:appearance.add_icon', { defaultValue: isZh ? '添加图标' : 'Add icon' })}
                                 </span>
-                            </button>
+                            </DsButton>
                         </PopoverTrigger>
                         <PopoverContent
                             ref={appearancePanelRef}
@@ -971,9 +978,11 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                     {NOTE_ICON_GROUPS.map((group) => (
                                         <div key={group.key} role="group" aria-label={t(`notes:appearance.icon_group_${group.key}`, { defaultValue: group.key })} className="grid grid-cols-8 gap-0.5 py-1">
                                             {group.icons.map((icon) => (
-                                                <button
+                                                <DsButton
                                                     key={icon}
-                                                    type="button"
+                                                    variant="ghost"
+                                                    size="sm"
+                                                    iconOnly
                                                     className={cn('notes-icon-option text-foreground/80', coarseHitClassFor32)}
                                                     aria-label={icon.replace(/-/g, ' ')}
                                                     aria-pressed={appearance.value.icon === icon}
@@ -983,7 +992,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                                     }}
                                                 >
                                                     {renderNoteIcon ? renderNoteIcon(icon, 16) : <FileText size={16} aria-hidden="true" />}
-                                                </button>
+                                                </DsButton>
                                             ))}
                                         </div>
                                     ))}
@@ -999,16 +1008,17 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                         </PopoverContent>
                     </Popover>
                     {showAddTagInline && (
-                        <button
+                        <DsButton
                             ref={tagTriggerRef}
-                            type="button"
+                            variant="ghost"
+                            size="sm"
                             className="notes-document-affordance"
                             onClick={() => setTagInputOpen(true)}
                             aria-label={t('notes:header.add_tags')}
                         >
                             <TagIcon size={14} aria-hidden="true" />
                             <span>{t('notes:header.add_tags')}</span>
-                        </button>
+                        </DsButton>
                     )}
                 </div>
             )}
@@ -1065,10 +1075,12 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                             >
                                 <span className="max-w-[140px] min-w-0 truncate" title={tag}>{tag}</span>
                                 {canEditTags ? (
-                                    <button
-                                        type="button"
+                                    <DsButton
+                                        variant="ghost"
+                                        size="sm"
+                                        iconOnly
                                         className={cn(
-                                            'relative inline-flex h-4 w-4 items-center justify-center rounded-[4px] text-muted-foreground/70 transition-colors duration-150 hover:bg-[var(--notes-surface-hover,hsl(var(--foreground)/0.06))] hover:text-foreground',
+                                            'relative rounded-[4px] border-0 p-0 text-muted-foreground/70 hover:bg-[var(--notes-surface-hover,hsl(var(--foreground)/0.06))] hover:text-foreground',
                                             coarseHitClassForBadge16,
                                         )}
                                         onClick={() => handleRemoveTag(tag)}
@@ -1077,7 +1089,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                         title={t('notes:header.remove_tag')}
                                     >
                                         <X className="h-2.5 w-2.5" aria-hidden="true" />
-                                    </button>
+                                    </DsButton>
                                 ) : (
                                     <span className="w-1" aria-hidden="true" />
                                 )}
@@ -1086,7 +1098,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                     </AnimatePresence>
                     {canEditTags && (tagInputOpen ? (
                         <span ref={tagEditorWrapRef} className="relative inline-flex">
-                            <input
+                            <Input
                                 ref={tagInputRef}
                                 value={tagInput}
                                 onChange={(e) => {
@@ -1135,13 +1147,12 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                 aria-autocomplete="list"
                                 aria-invalid={tagError ? true : undefined}
                                 aria-describedby={tagError ? tagErrorId : undefined}
-                                className="h-6 w-32 rounded-[5px] border border-[var(--notes-hairline,hsl(var(--border)/0.6))] bg-[var(--notes-surface-subtle,transparent)] px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/50 focus:border-[hsl(var(--ring))] [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-40 [@media(pointer:coarse)]:text-base"
+                                className="h-6 w-32 rounded-[5px] border border-[var(--notes-hairline,hsl(var(--border)/0.6))] bg-[var(--notes-surface-subtle,transparent)] px-2 py-0 text-xs text-foreground shadow-none outline-none placeholder:text-muted-foreground/50 focus:border-[hsl(var(--ring))] [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-40 [@media(pointer:coarse)]:text-base"
                             />
                             {(isLoadingTagSuggestions || tagSuggestions.length > 0) && (
                                 <div className="ui-rise-in absolute left-0 top-full z-30 mt-1 w-56 overflow-hidden rounded-[var(--notes-radius-popup,12px)] border border-border bg-popover text-popover-foreground shadow-[var(--notes-popover-shadow,0_8px_24px_hsl(var(--shadow-base)/0.14))]">
                                     <ScrollArea
                                         className="max-h-[220px]"
-                                        applyDefaultViewportClassName={false}
                                         viewportClassName="min-h-0 min-w-0 p-1"
                                     >
                                         {isLoadingTagSuggestions ? (
@@ -1192,7 +1203,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                             ref={tagTriggerRef}
                             variant="ghost"
                             size="sm"
-                            className="lg:h-6 gap-0.5 rounded-[5px] border-0 px-2 text-xs text-muted-foreground/70 hover:text-foreground"
+                            className="gap-0.5 rounded-[5px] border-0 px-2 text-xs text-muted-foreground/70 hover:text-foreground"
                             onClick={() => setTagInputOpen(true)}
                             aria-label={t('notes:header.add_tags')}
                         >

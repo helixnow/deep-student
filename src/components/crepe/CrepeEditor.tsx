@@ -28,8 +28,7 @@ import type { EditorView as ProseEditorView } from '@milkdown/prose/view';
 import i18next from 'i18next';
 
 // Crepe 样式（由 ./CrepeEditor.css 经 @layer crepe-vendor 统一引入并分层覆写）
-
-import 'katex/contrib/mhchem';
+import { ensureCrepeKatexLoaded, getLoadedCrepeKatex, hasMarkdownMathSyntax } from './lazyKatex';
 
 // 本地模块
 import type { CrepeEditorProps, CrepeEditorApi, CrepeBlockActionsHost, CrepeDocumentCapabilities } from './types';
@@ -85,6 +84,7 @@ import { retainWikilinkPreviewHost } from './plugins/wikilink/hoverPreview';
 import { bindVisualViewportCaretReveal, scrollSelectionIntoEditorViewport } from './scrollSelectionIntoEditorViewport';
 import type { AgentScrollFollower } from './agentScrollFollow';
 import { showGlobalNotification } from '../UnifiedNotification';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { isAndroid, isAndroidMobileShell, isWebUiShell } from '@/utils/platform';
 
@@ -108,7 +108,7 @@ const shouldExposeDebugGlobals = (): boolean =>
   Boolean(import.meta.env?.DEV) || debugMasterSwitch.isEnabled();
 
 const CREPE_STASHED_CLEANUP_KEYS = [
-  '__wave2PluginsCleanup',
+  '__studyPluginsCleanup',
   '__slashImeGuardCleanup',
   '__viewChangeCleanup',
   '__mermaidCleanup',
@@ -936,7 +936,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
             };
           });
         });
-        let wave2PluginsCleanup: () => void = () => {};
+        let studyPluginsCleanup: () => void = () => {};
         applyCrepePlugins(
           crepe,
           editorInstance.options,
@@ -948,22 +948,32 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
             resolveHostRoot: () => wrapperRef.current ?? container,
             pluginsOptions: editorInstance.options,
             onCleanupReady: (cleanup) => {
-              wave2PluginsCleanup = cleanup;
+              studyPluginsCleanup = cleanup;
             },
           },
         );
         if (readonly) crepe.setReadonly(true);
 
+        if (hasMarkdownMathSyntax(rawDefaultValue)) {
+          await ensureCrepeKatexLoaded().catch(() => null);
+          if (destroyed) {
+            studyPluginsCleanup();
+            slashImeGuardCleanup();
+            uploadLifecycle.dispose();
+            return;
+          }
+        }
+
         try {
           await crepe.create();
         } catch (createError) {
-          wave2PluginsCleanup();
+          studyPluginsCleanup();
           slashImeGuardCleanup();
           uploadLifecycle.dispose();
           throw createError;
         }
         if (destroyed) {
-          wave2PluginsCleanup();
+          studyPluginsCleanup();
           slashImeGuardCleanup();
           uploadLifecycle.dispose();
           await crepe.destroy();
@@ -971,7 +981,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         }
 
         const crepeStash = crepe as unknown as Record<string, unknown>;
-        crepeStash.__wave2PluginsCleanup = wave2PluginsCleanup;
+        crepeStash.__studyPluginsCleanup = studyPluginsCleanup;
         crepeStash.__slashImeGuardCleanup = slashImeGuardCleanup;
         crepeRef.current = crepe;
         uploadsRef.current = uploadLifecycle;
@@ -991,7 +1001,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
               return canWriteLayout();
             };
           },
-          onError: (error) => showGlobalNotification('error', String(error)),
+          onError: (error) => showGlobalNotification('error', getErrorMessage(error)),
         });
 
         setIsReady(true);
@@ -1042,6 +1052,9 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
               emitCrepeDebug('editor', 'debug', 'Markdown 内容更新', { prevLength: prevLen, newLength: markdown.length });
             }
             if (markdown.includes('```mermaid')) attachMermaidObserver();
+            if (!getLoadedCrepeKatex() && hasMarkdownMathSyntax(markdown)) {
+              void ensureCrepeKatexLoaded().catch(() => null);
+            }
           }, 250);
         };
 

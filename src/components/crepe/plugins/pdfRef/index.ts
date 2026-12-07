@@ -1,5 +1,5 @@
 /**
- * Crepe 编辑器 pdfref:// 来源行回链插件（0824 Wave2-B r5，S4）
+ * Crepe 编辑器 pdfref:// 来源行回链插件
  *
  * 笔记里的 PDF 摘录/批注来源行写成 markdown 链接
  * `[…第 N 页](pdfref://tb_xxx?page=N)`，点击即回到原 PDF 对应页

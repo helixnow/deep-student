@@ -475,7 +475,9 @@
       "scope_unavailable": "范围选择接口尚未就绪。",
       "candidate_unparseable": "候选 Markdown 无法解析。",
       "groups_changed": "审阅分组已变化，请重新打开审阅。",
-      "review_suspended": "审阅已挂起。"
+      "output_too_large": "建议后的笔记超过 {{maxBytes}} 字节上限。",
+      "review_suspended": "审阅已挂起。",
+      "section_not_found": "未找到章节：{{section}}"
     }
   },
   "fullDocument": {
@@ -2595,6 +2597,7 @@
     "zoomOut": "缩小视图"
   },
   "inlineCopilot": {
+    "additionalRequirement": "\n补充要求：{{text}}",
     "closeAction": "关闭指令栏",
     "cursorContext": "当前段落",
     "inputAriaLabel": "输入针对当前内容的修改或提问指令",
@@ -2656,15 +2659,18 @@
     "closeAction": "关闭录音栏",
     "confusedSpotLabel": "此处待复盘",
     "errors": {
-      "archiveFailed": "课堂录音本地保存失败（已保留手敲提纲与打点记录）：{{message}}",
+      "archiveFailed": "课堂录音本地保存失败：{{message}}",
       "finishFailed": "保存并整理课堂录音失败，请重试。",
       "insecureContext": "当前连接非安全上下文，浏览器已禁用麦克风录音。",
       "micBusy": "麦克风正被其他应用占用，请关闭后重试。",
+      "missingNoteId": "当前笔记尚未创建完成，无法保存课堂录音文件。",
       "noMicrophone": "未检测到可用麦克风设备。",
       "permissionDenied": "麦克风权限未开启，请在系统或浏览器设置中允许访问麦克风。",
       "readAudioFailed": "读取录音数据失败",
+      "saveAssetEmpty": "课堂录音保存未返回有效文件路径。",
       "unsupported": "当前运行环境暂不支持课堂音频录制。"
     },
+    "exportBackupAction": "导出本地音频备份",
     "finishAction": "结束并整理",
     "hide": "收起课堂录音",
     "markConfusedAction": "标记困惑点",
@@ -2672,12 +2678,14 @@
     "pauseAction": "暂停",
     "regionLabel": "课堂伴随录音栏",
     "resumeAction": "继续",
+    "retryFinishAction": "重试保存并整理",
     "startAction": "开始课堂录音",
     "statusPaused": "录音已暂停",
     "statusReady": "边听课边敲提纲，课后可回听原话并补全推导",
     "statusRecording_zero": "正在同步记录敲字时间轴（回跳自动前移 4 秒）",
     "statusRecording_one": "正在同步记录敲字时间轴 · 已标 {{count}} 处困惑点",
     "statusRecording_other": "正在同步记录敲字时间轴 · 已标 {{count}} 处困惑点",
+    "statusSaveFailed": "录音尚未保存，可重试整理或先导出本地音频备份",
     "synthesis": {
       "courseHeader": "所属课程/主题：{{title}}",
       "defaultCourseTitle": "课堂听讲笔记",

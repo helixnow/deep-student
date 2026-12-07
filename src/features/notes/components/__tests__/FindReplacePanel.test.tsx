@@ -9,6 +9,7 @@ import { BACK_PRIORITY, handleAndroidBack, registerBackHandler } from '@/app/nav
 import { FindReplacePanel } from '../FindReplacePanel';
 
 vi.mock('react-i18next', () => ({
+  initReactI18next: { type: '3rdParty', init: () => undefined },
   useTranslation: () => ({
     t: (key: string, defaultValue?: string | { defaultValue?: string }) => {
       const table: Record<string, string> = {

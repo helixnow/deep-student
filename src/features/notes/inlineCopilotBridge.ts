@@ -25,6 +25,7 @@ import type { NoteConflictAction } from './hooks/useNoteConflict';
 import {
   bindPendingLectureMediaRefs,
   buildLectureSynthesisPrompt,
+  stripPendingLectureMediaRefs,
   type LectureRecordingResult,
 } from './lectureAudioSync';
 import { refreshWikilinkNotesCache } from './wikilinkNotesCache';
@@ -376,7 +377,7 @@ export async function dispatchInlineCopilotIntent(
   return ok;
 }
 
-function inferLectureAudioExt(mimeType: string): string {
+export function inferLectureAudioExt(mimeType: string): string {
   const lower = mimeType.toLowerCase();
   if (lower.includes('mp4') || lower.includes('m4a') || lower.includes('aac')) return 'm4a';
   if (lower.includes('ogg') || lower.includes('opus')) return 'ogg';
@@ -416,8 +417,22 @@ async function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+export interface LectureRecordingSynthesisReceipt {
+  ok: boolean;
+  savedAsset: boolean;
+  persisted: boolean;
+  assetId: string;
+  assetUrl: string;
+  boundMarkdown: string;
+  prompt: string;
+  error?: string;
+}
+
 /**
- * 归档课堂录音文件至当前笔记资产目录，仅在持久化确认后重写待绑定 mediaref:// 锚点，并派发课后整理指令
+ * 归档课堂录音文件至当前笔记资产目录：
+ * - `NotesAPI.saveAsset` 失败、缺少有效 `noteId` 或未返回有效 `relative_path` 时，严禁吞错返回伪成功，
+ *   必须以 `showGlobalNotification('error', getErrorMessage(err))` 明确报错并返回 `{ ok: false, savedAsset: false }`；
+ * - 严禁在未拿到有效 `assetUrl` 时将 `mediaref://pending-lecture-audio` 临时占位死链写回正式正文。
  */
 export async function finalizeLectureRecordingAndSynthesize(options: {
   noteId?: string;
@@ -426,45 +441,86 @@ export async function finalizeLectureRecordingAndSynthesize(options: {
   transcriptText?: string;
   result: LectureRecordingResult;
   applyBoundMarkdown: (nextMarkdown: string) => void | Promise<void>;
-}): Promise<{
-  assetId: string;
-  persisted: boolean;
-  boundMarkdown: string;
-  prompt: string;
-}> {
+}): Promise<LectureRecordingSynthesisReceipt> {
   const ext = inferLectureAudioExt(options.result.mimeType);
   let resolvedAssetId = '';
   let persisted = false;
 
   const cleanNoteId = options.noteId?.trim() ?? '';
-  if (cleanNoteId && options.result.audioBlob && options.result.audioBlob.size > 0) {
-    try {
-      const base64Data = await blobToBase64(options.result.audioBlob);
-      if (base64Data) {
-        const saved = await NotesAPI.saveAsset(cleanNoteId, base64Data, ext);
-        if (saved?.relative_path) {
-          resolvedAssetId = saved.relative_path.replace(/\\/g, '/');
-          persisted = true;
-        }
+  const hasAudioBlob = Boolean(options.result.audioBlob && options.result.audioBlob.size > 0);
+
+  if (hasAudioBlob) {
+    if (!cleanNoteId) {
+      const errMsg = i18n.t('notes:lectureRecorder.errors.missingNoteId', {
+        defaultValue: '当前笔记尚未创建完成，无法保存课堂录音文件。',
+      });
+      const sanitizedMarkdown = stripPendingLectureMediaRefs(options.currentMarkdown);
+      if (sanitizedMarkdown !== options.currentMarkdown) {
+        await options.applyBoundMarkdown(sanitizedMarkdown);
       }
+      showGlobalNotification('error', errMsg);
+      return {
+        ok: false,
+        savedAsset: false,
+        persisted: false,
+        assetId: '',
+        assetUrl: '',
+        boundMarkdown: sanitizedMarkdown,
+        prompt: '',
+        error: errMsg,
+      };
+    }
+
+    try {
+      const base64Data = await blobToBase64(options.result.audioBlob!);
+      if (!base64Data) {
+        throw new Error(
+          i18n.t('notes:lectureRecorder.errors.readAudioFailed', {
+            defaultValue: '读取录音数据失败',
+          }),
+        );
+      }
+      const saved = await NotesAPI.saveAsset(cleanNoteId, base64Data, ext);
+      const rawRelativePath = saved?.relative_path?.trim() ?? '';
+      if (!rawRelativePath) {
+        throw new Error(
+          i18n.t('notes:lectureRecorder.errors.saveAssetEmpty', {
+            defaultValue: '课堂录音保存未返回有效文件路径。',
+          }),
+        );
+      }
+      resolvedAssetId = rawRelativePath.replace(/\\/g, '/');
+      persisted = true;
     } catch (error) {
       const errMsg = getErrorMessage(error);
-      showGlobalNotification(
-        'warning',
-        i18n.t('notes:lectureRecorder.errors.archiveFailed', {
-          message: errMsg,
-          defaultValue: `课堂录音本地保存失败（已保留手敲提纲与打点记录）：${errMsg}`,
-        }),
-      );
+      const sanitizedMarkdown = stripPendingLectureMediaRefs(options.currentMarkdown);
+      if (sanitizedMarkdown !== options.currentMarkdown) {
+        await options.applyBoundMarkdown(sanitizedMarkdown);
+      }
+      showGlobalNotification('error', errMsg);
+      return {
+        ok: false,
+        savedAsset: false,
+        persisted: false,
+        assetId: '',
+        assetUrl: '',
+        boundMarkdown: sanitizedMarkdown,
+        prompt: '',
+        error: errMsg,
+      };
     }
   }
 
-  // 仅在音频资产已确认落盘时才将 pending-lecture-audio 替换为真实资产引用，严禁写入悬空死链
+  // 仅在音频资产已确认落盘且拿到有效 assetUrl 时才绑定 mediaref://，否则彻底剥离任何临时 pending-lecture-audio 占位
   const boundMarkdown =
     persisted && resolvedAssetId
-      ? bindPendingLectureMediaRefs(options.currentMarkdown, resolvedAssetId)
-      : options.currentMarkdown;
-  if (persisted && boundMarkdown !== options.currentMarkdown) {
+      ? bindPendingLectureMediaRefs(
+          options.currentMarkdown,
+          resolvedAssetId,
+          options.result.confusedSpots,
+        )
+      : stripPendingLectureMediaRefs(options.currentMarkdown);
+  if (boundMarkdown !== options.currentMarkdown) {
     await options.applyBoundMarkdown(boundMarkdown);
   }
 
@@ -512,8 +568,11 @@ export async function finalizeLectureRecordingAndSynthesize(options: {
   });
 
   return {
-    assetId: resolvedAssetId,
+    ok: true,
+    savedAsset: persisted,
     persisted,
+    assetId: resolvedAssetId,
+    assetUrl: resolvedAssetId,
     boundMarkdown,
     prompt,
   };

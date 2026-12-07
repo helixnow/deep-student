@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { disambiguateTabTitles } from '../tabTitleDisambiguation';
+import { disambiguateTabTitles } from '@/shared/notes/tabTitleDisambiguation';
 
 describe('disambiguateTabTitles (S1-06 multi-tab same-prefix disambiguation)', () => {
   it('disambiguates 4+ Latin notes sharing an arbitrary hyphenated prefix into distinct labels', () => {

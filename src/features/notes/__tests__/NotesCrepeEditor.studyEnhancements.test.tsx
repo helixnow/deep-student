@@ -15,6 +15,7 @@ import {
   OPEN_INLINE_COPILOT_EVENT,
   TOGGLE_ACTIVE_RECALL_EVENT,
   TOGGLE_LECTURE_RECORDER_EVENT,
+  type LectureRecordingSynthesisReceipt,
 } from '../inlineCopilotBridge';
 
 const mocks = vi.hoisted(() => ({
@@ -46,7 +47,8 @@ const mocks = vi.hoisted(() => ({
   } | null,
   lectureBarCallbacks: null as {
     onInsertConfusedSpot?: (payload: { spot: LectureConfusedSpot; markdownLink: string }) => void;
-    onFinishRecording: (result: LectureRecordingResult) => void | Promise<void>;
+    onFinishRecording: (result: LectureRecordingResult) => Promise<LectureRecordingSynthesisReceipt | void> | void;
+    onSessionActiveChange?: (active: boolean) => void;
   } | null,
 }));
 
@@ -264,22 +266,31 @@ vi.mock('@/features/notes/components/MobileEditorToolbar', () => ({
 vi.mock('@/features/notes/components/NoteLectureRecorderBar', () => ({
   NoteLectureRecorderBar: (props: {
     open: boolean;
+    compact?: boolean;
+    hideCloseButton?: boolean;
     onClose: () => void;
+    onSessionActiveChange?: (active: boolean) => void;
     onInsertConfusedSpot?: (payload: { spot: LectureConfusedSpot; markdownLink: string }) => void;
-    onFinishRecording: (result: LectureRecordingResult) => void | Promise<void>;
+    onFinishRecording: (result: LectureRecordingResult) => Promise<LectureRecordingSynthesisReceipt | void> | void;
   }) => {
     mocks.lectureBarCallbacks = props.open
       ? {
           onInsertConfusedSpot: props.onInsertConfusedSpot,
           onFinishRecording: props.onFinishRecording,
+          onSessionActiveChange: props.onSessionActiveChange,
         }
       : null;
     if (!props.open) return null;
     return (
-      <div data-testid="note-lecture-recorder-bar">
-        <button type="button" data-testid="lecture-close-btn" onClick={props.onClose}>
-          关闭
-        </button>
+      <div
+        data-testid="note-lecture-recorder-bar"
+        data-compact={props.compact ? 'true' : 'false'}
+      >
+        {!props.hideCloseButton && (
+          <button type="button" data-testid="lecture-close-btn" onClick={props.onClose}>
+            关闭
+          </button>
+        )}
       </div>
     );
   },
@@ -364,7 +375,7 @@ vi.mock('@/components/crepe', () => ({
 
 import { NotesCrepeEditor } from '../NotesCrepeEditor';
 
-describe('NotesCrepeEditor Wave 2 Host Integration', () => {
+describe('NotesCrepeEditor Study Enhancements Host Integration', () => {
   let getClientRectsSpy: ReturnType<typeof vi.spyOn> | null = null;
 
   beforeEach(() => {
@@ -563,7 +574,7 @@ describe('NotesCrepeEditor Wave 2 Host Integration', () => {
       expect(await screen.findByTestId('note-lecture-recorder-bar')).toBeInTheDocument();
       expect(mocks.lectureBarCallbacks).not.toBeNull();
 
-      // Insert confused spot at cursor
+      // Insert confused spot at cursor without unpersisted dead link
       const spot: LectureConfusedSpot = {
         id: 'spot-1',
         markedAtMs: 84_000,
@@ -575,16 +586,42 @@ describe('NotesCrepeEditor Wave 2 Host Integration', () => {
       act(() => {
         mocks.lectureBarCallbacks!.onInsertConfusedSpot?.({
           spot,
-          markdownLink: '[01:24 · 此处待复盘](mediaref://pending-lecture-audio?t=79)',
+          markdownLink: '[01:24 · 此处待复盘]',
         });
       });
 
-      expect(mocks.crepeMarkdown).toContain('mediaref://pending-lecture-audio?t=79');
+      expect(mocks.crepeMarkdown).toContain('[01:24 · 此处待复盘]');
+      expect(mocks.crepeMarkdown).not.toContain('pending-lecture-audio');
 
-      // Finish recording -> saves asset, rewrites mediaref:// to notes_assets/lec_01.webm, dispatches synthesis prompt
+      // 4a. Simulate saveAsset failure -> returns savedAsset: false, notifies error, never writes dead mediaref
       const audioBlob = new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'audio/webm' });
+      mocks.saveAssetMock.mockReset();
+      mocks.saveAssetMock
+        .mockRejectedValueOnce(new Error('ENOSPC: 磁盘空间不足'))
+        .mockResolvedValueOnce({
+          absolute_path: '/abs/notes_assets/lec_01.webm',
+          relative_path: 'notes_assets\\lec_01.webm',
+        });
+      let failedReceipt: LectureRecordingSynthesisReceipt | void;
       await act(async () => {
-        await mocks.lectureBarCallbacks!.onFinishRecording({
+        failedReceipt = await mocks.lectureBarCallbacks!.onFinishRecording({
+          sessionId: 'sess-42',
+          audioBlob,
+          mimeType: 'audio/webm',
+          durationMs: 120_000,
+          paragraphAnchors: [],
+          confusedSpots: [spot],
+        });
+      });
+      expect(failedReceipt).toMatchObject({ ok: false, savedAsset: false });
+      expect(mocks.showNotificationMock).toHaveBeenCalledWith('error', expect.stringContaining('磁盘空间不足'));
+      expect(mocks.crepeMarkdown).not.toContain('pending-lecture-audio');
+      expect(prefillEvents.length).toBe(0);
+
+      // 4b. Retry saveAsset succeeds -> returns savedAsset: true, upgrades plain marker to mediaref://notes_assets%2Flec_01.webm
+      let okReceipt: LectureRecordingSynthesisReceipt | void;
+      await act(async () => {
+        okReceipt = await mocks.lectureBarCallbacks!.onFinishRecording({
           sessionId: 'sess-42',
           audioBlob,
           mimeType: 'audio/webm',
@@ -594,6 +631,7 @@ describe('NotesCrepeEditor Wave 2 Host Integration', () => {
         });
       });
 
+      expect(okReceipt).toMatchObject({ ok: true, savedAsset: true });
       expect(mocks.saveAssetMock).toHaveBeenCalledWith('note-lecture', expect.any(String), 'webm');
       expect(mocks.crepeMarkdown).toContain('mediaref://notes_assets%2Flec_01.webm?t=79');
       expect(mocks.crepeMarkdown).not.toContain('pending-lecture-audio');
@@ -848,9 +886,62 @@ describe('NotesCrepeEditor Wave 2 Host Integration', () => {
 
     act(() => {
       window.dispatchEvent(new CustomEvent(LEGACY_TOGGLE_ACTIVE_RECALL_EVENT));
-      window.dispatchEvent(new CustomEvent(LEGACY_OPEN_INLINE_COPILOT_EVENT));
     });
     expect(await screen.findByTestId('note-active-recall-bar')).toBeInTheDocument();
+
+    // Opening Inline Copilot mutually-exclusively dismisses Active Recall bar so toolbars never stack
+    act(() => {
+      window.dispatchEvent(new CustomEvent(LEGACY_OPEN_INLINE_COPILOT_EVENT));
+    });
     expect(await screen.findByTestId('note-inline-copilot-bar')).toBeInTheDocument();
+    expect(screen.queryByTestId('note-active-recall-bar')).toBeNull();
+  });
+
+  it('10. enforces auxiliary bar mutual exclusion, collapses active lecture recorder into compact capsule, and hides redundant close X when outer toggles are visible', async () => {
+    render(
+      <NotesCrepeEditor
+        noteId="note-aux-arb"
+        initialTitle="量子力学"
+        initialContent="# 薛定谔方程"
+        visibleAuxiliaryToggles={{
+          findReplace: true,
+          activeRecall: true,
+          lectureRecorder: true,
+          inlineCopilot: true,
+        }}
+      />,
+    );
+    await screen.findByTestId('mock-prosemirror');
+
+    // Open Lecture Recorder -> outer toggle is visible, so redundant close X is hidden
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(TOGGLE_LECTURE_RECORDER_EVENT, { detail: { noteId: 'note-aux-arb', open: true } }),
+      );
+    });
+    const lectureBar = await screen.findByTestId('note-lecture-recorder-bar');
+    expect(lectureBar).toHaveAttribute('data-compact', 'false');
+    expect(screen.queryByTestId('lecture-close-btn')).toBeNull();
+
+    // Mark lecture session as actively recording, then open Inline Copilot -> Lecture Recorder shrinks to compact capsule instead of closing/stacking full bars
+    act(() => {
+      mocks.lectureBarCallbacks?.onSessionActiveChange?.(true);
+    });
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(OPEN_INLINE_COPILOT_EVENT, { detail: { noteId: 'note-aux-arb' } }),
+      );
+    });
+    expect(await screen.findByTestId('note-inline-copilot-bar')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '关闭指令栏' })).toBeNull();
+    expect(screen.getByTestId('note-lecture-recorder-bar')).toHaveAttribute('data-compact', 'true');
+
+    // Opening FindReplace dismisses Inline Copilot while keeping active recording in compact mode
+    act(() => {
+      publishNotesFindQuery({ noteId: 'note-aux-arb', query: '薛定谔' });
+    });
+    expect(await screen.findByTestId('mock-find-replace')).toHaveAttribute('data-query', '薛定谔');
+    expect(screen.queryByTestId('note-inline-copilot-bar')).toBeNull();
+    expect(screen.getByTestId('note-lecture-recorder-bar')).toHaveAttribute('data-compact', 'true');
   });
 });

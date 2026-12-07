@@ -5,6 +5,7 @@ import type { SlotEntry } from '@/ui-kernel/slots';
 import { editorContributions, type EditorSelectionToolbarContribution, type EditorSlashMenuContribution } from '@/ui-plugins/official/editor/editorSlots';
 import { executeCrepeCommand, isLayoutCommand, LAYOUT_COMMANDS, type CrepeCommandId } from './commandRegistry';
 import { appendCalloutToggleSlashItems, CALLOUT_SLASH_ICON } from './plugins/slashMenuExtras';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '../UnifiedNotification';
 
 export const layoutCommandLabel = (id: string) => i18next.t(`notes:layout.${id}`, {
@@ -76,7 +77,7 @@ export function wireCrepeCommandMenu(
           showGlobalNotification('info', i18next.t('notes:layout.unavailable_here', { defaultValue: '当前位置不可用：{{label}}', label: layoutCommandLabel(id) }));
         }
       })
-      .catch(error => showGlobalNotification('error', String(error)));
+      .catch(error => showGlobalNotification('error', getErrorMessage(error)));
   };
   for (const group of builder.build()) for (const item of group.items) {
     const id = (kind === 'slash' ? slashCommands : bubbleCommands)[item.key];

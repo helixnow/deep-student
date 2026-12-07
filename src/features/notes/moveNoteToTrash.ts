@@ -1,5 +1,6 @@
 import i18n from '@/i18n';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { getErrorMessage } from '@/utils/errorUtils';
 
 const MAX_TOAST_TITLE_LENGTH = 36;
 
@@ -102,7 +103,7 @@ export async function moveNoteToTrash({
                 displayTitle ? `${baseRestoredMessage} · ${displayTitle}` : baseRestoredMessage,
               );
             } catch (err) {
-              showGlobalNotification('error', err instanceof Error ? err.message : String(err));
+              showGlobalNotification('error', getErrorMessage(err));
             } finally {
               undoInFlight = false;
             }
@@ -114,7 +115,7 @@ export async function moveNoteToTrash({
     return true;
   } catch (error) {
     await onDeleteFailed?.();
-    showGlobalNotification('error', error instanceof Error ? error.message : String(error));
+    showGlobalNotification('error', getErrorMessage(error));
     return false;
   }
 }

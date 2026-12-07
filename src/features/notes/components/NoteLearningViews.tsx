@@ -8,6 +8,7 @@ import {
   learningPropsFromMetadata, localCalendarDate, MASTERY_STATES, readNoteLearningProps,
   selectLearningViewNotes, type LearningViewNote, type NoteLearningView,
 } from '../noteLearningProps';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { moveNoteToTrash } from '../moveNoteToTrash';
 import { NOTE_REVIEW_INTERVALS, rescheduleNoteReview } from '../noteReviewSchedule';
@@ -26,7 +27,7 @@ function ReviewDoneMenu({ noteId }: { noteId: string }) {
         ? t('learning.review_done.scheduled', { date: nextDate })
         : t('learning.review_done.cleared')))
       .catch((error: unknown) => showGlobalNotification('error', t('learning.review_done.failed', {
-        error: error instanceof Error ? error.message : String(error),
+        error: getErrorMessage(error),
       })))
       .finally(() => setBusy(false));
   };
