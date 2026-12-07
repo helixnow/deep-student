@@ -4,6 +4,9 @@
  */
 
 import { buildMediaRefHref } from '@/components/crepe/plugins/mediaRef/protocol';
+import i18n from '@/i18n';
+
+const DIRECT_MEDIA_MARKER_ID_RE = /^[a-zA-Z0-9_-]+$/;
 
 /** Default cognitive encoding lag pre-roll in milliseconds (4 seconds). */
 export const DEFAULT_LECTURE_PREROLL_MS = 4000;
@@ -43,9 +46,10 @@ export interface LectureRecordingResult {
 
 export interface BuildLectureSynthesisPromptInput {
   roughOutlineMarkdown: string;
-  transcriptText: string;
+  transcriptText?: string;
   courseTitle?: string;
   audioAssetId?: string;
+  durationSeconds?: number;
   confusedSpots?: readonly LectureConfusedSpot[];
   paragraphAnchors?: readonly LectureParagraphAnchor[];
 }
@@ -235,12 +239,15 @@ export function createLectureTimelineTracker(options?: {
     const elapsedMs = getElapsedMs(spotOptions?.nowMs);
     const seekSeconds = computeLectureSeekSeconds(elapsedMs, preRollMs);
     spotSeq += 1;
+    const defaultSpotLabel = i18n.t('notes:lectureRecorder.confusedSpotLabel', {
+      defaultValue: '此处待复盘',
+    });
     const spot: LectureConfusedSpot = {
       id: `${sessionId}_spot_${spotSeq}`,
       createdElapsedMs: elapsedMs,
       seekSeconds,
       formattedTime: formatLectureTimestamp(seekSeconds),
-      label: spotOptions?.label?.trim() || '此处待复盘',
+      label: spotOptions?.label?.trim() || defaultSpotLabel,
       ...(spotOptions?.contextSnippet?.trim()
         ? { contextSnippet: spotOptions.contextSnippet.trim().slice(0, 180) }
         : {}),
@@ -291,19 +298,52 @@ export function createLectureTimelineTracker(options?: {
  */
 export function buildLectureSynthesisPrompt(input: BuildLectureSynthesisPromptInput): string {
   const outline = input.roughOutlineMarkdown.trim();
-  const transcript = input.transcriptText.trim();
-  const courseHeader = input.courseTitle?.trim()
-    ? `所属课程/主题：${input.courseTitle.trim()}`
-    : '所属课程/主题：课堂听讲笔记';
+  const transcript = (input.transcriptText ?? '').trim();
+  const hasTranscript = transcript.length > 0;
+  const resolvedCourseTitle =
+    input.courseTitle?.trim() ||
+    i18n.t('notes:lectureRecorder.synthesis.defaultCourseTitle', {
+      defaultValue: '课堂听讲笔记',
+    });
+  const courseHeader = i18n.t('notes:lectureRecorder.synthesis.courseHeader', {
+    title: resolvedCourseTitle,
+    defaultValue: `所属课程/主题：${resolvedCourseTitle}`,
+  });
 
-  const anchorRule = input.audioAssetId?.trim()
-    ? `凡从课堂原声转写中补全的关键定理、推导步骤或例题结论，必须在句末附上精确可回跳的原声锚点，严格使用格式 \`[媒体@${input.audioAssetId.trim()}:mm:ss]\`（例如 \`[媒体@${input.audioAssetId.trim()}:12:34]\`）。`
-    : '凡从课堂原声转写中补全的关键定理、推导步骤或例题结论，必须在句末附上对应时间点标记 `[mm:ss]`。';
+  const cleanAssetId = input.audioAssetId?.trim() ?? '';
+  const archivedLine =
+    cleanAssetId && (input.durationSeconds ?? 0) > 0
+      ? i18n.t('notes:lectureRecorder.synthesis.archivedAudioNote', {
+          assetId: cleanAssetId,
+          seconds: Math.max(1, Math.round(input.durationSeconds!)),
+          defaultValue: `已归档课堂录音文件：${cleanAssetId}（录制时长约 ${Math.max(1, Math.round(input.durationSeconds!))} 秒）`,
+        })
+      : '';
+
+  let anchorRule: string;
+  if (cleanAssetId && DIRECT_MEDIA_MARKER_ID_RE.test(cleanAssetId)) {
+    anchorRule = i18n.t('notes:lectureRecorder.synthesis.anchorRuleMarker', {
+      assetId: cleanAssetId,
+      defaultValue: `凡从课堂原声转写中补全的关键定理、推导步骤或例题结论，必须在句末附上精确可回跳的原声锚点，严格使用格式 \`[媒体@${cleanAssetId}:mm:ss]\`（例如 \`[媒体@${cleanAssetId}:12:34]\`）。`,
+    });
+  } else if (cleanAssetId) {
+    const hrefPrefix = buildMediaRefHref(cleanAssetId, 0).replace(/\?t=0$/, '');
+    anchorRule = i18n.t('notes:lectureRecorder.synthesis.anchorRuleHref', {
+      hrefPrefix,
+      defaultValue: `凡结合课堂录音时间点整理的关键定理、推导步骤或困惑点解析，请在句末附上可点击回跳的原声链接，严格使用格式 \`[mm:ss](${hrefPrefix}?t=秒数)\`（例如 \`[01:24](${hrefPrefix}?t=84)\`）。`,
+    });
+  } else {
+    anchorRule = i18n.t('notes:lectureRecorder.synthesis.anchorRulePlain', {
+      defaultValue: '凡对应特定课堂时间点的关键结论或困惑点解析，请在句末保留对应时间点标记 `[mm:ss]`。',
+    });
+  }
 
   const anchorTableLines =
     input.paragraphAnchors && input.paragraphAnchors.length > 0
       ? [
-          '【学生敲字时间轴对齐索引（已扣除 4 秒听课编码滞后）】',
+          i18n.t('notes:lectureRecorder.synthesis.anchorTableHeader', {
+            defaultValue: '【学生敲字时间轴对齐索引（已扣除 4 秒听课编码滞后）】',
+          }),
           ...input.paragraphAnchors.map(
             (a) => `- [${a.formattedTime}] ${a.linePreview}`,
           ),
@@ -313,29 +353,71 @@ export function buildLectureSynthesisPrompt(input: BuildLectureSynthesisPromptIn
   const confusedLines =
     input.confusedSpots && input.confusedSpots.length > 0
       ? [
-          '【学生课堂实时标记的困惑点（请重点结合原声上下文拆解推导）】',
+          i18n.t('notes:lectureRecorder.synthesis.confusedHeader', {
+            defaultValue: '【学生课堂实时标记的困惑点】',
+          }),
           ...input.confusedSpots.map((spot) =>
             spot.contextSnippet
-              ? `- [${spot.formattedTime}] ${spot.label}（上下文：${spot.contextSnippet}）`
+              ? i18n.t('notes:lectureRecorder.synthesis.confusedWithContext', {
+                  time: spot.formattedTime,
+                  label: spot.label,
+                  context: spot.contextSnippet,
+                  defaultValue: `- [${spot.formattedTime}] ${spot.label}（上下文：${spot.contextSnippet}）`,
+                })
               : `- [${spot.formattedTime}] ${spot.label}`,
           ),
         ].join('\n')
       : '';
 
+  const introLine = hasTranscript
+    ? i18n.t('notes:lectureRecorder.synthesis.dualStreamIntro', {
+        defaultValue: '你正在协助大学生将「课堂手敲提纲」与「课堂录音转写稿」融合整理为结构严密的复习笔记。',
+      })
+    : i18n.t('notes:lectureRecorder.synthesis.outlineOnlyIntro', {
+        defaultValue:
+          '你正在协助大学生基于「课堂手敲提纲」与「课堂实时困惑打点」整理结构严密的课后复习笔记（当前未提供逐字语音转写文本）。',
+      });
+
+  const expandRule = hasTranscript
+    ? i18n.t('notes:lectureRecorder.synthesis.ruleTranscriptExpand', {
+        defaultValue:
+          '2. 利用「课堂录音转写稿」补全学生因听课来不及敲完的公式推导跳步、前提假设、边界反例与老师反复强调的考点。',
+      })
+    : i18n.t('notes:lectureRecorder.synthesis.ruleOutlineHonestExpand', {
+        defaultValue:
+          '2. 当前没有语音逐字转写稿：严禁凭空编造老师未讲过的原话引述或虚假课堂案例；仅围绕手敲提纲中的学科概念、公式上下文与标记的困惑点补充标准定理前提与推导说明，不确定处请明确标注待回听核对。',
+      });
+
+  const outlineHeader = i18n.t('notes:lectureRecorder.synthesis.outlineHeader', {
+    defaultValue: '【学生课堂手敲提纲】',
+  });
+  const emptyOutline = i18n.t('notes:lectureRecorder.synthesis.emptyOutline', {
+    defaultValue: '（本节课未手敲提纲，请围绕课程主题与困惑点梳理复习提纲框架）',
+  });
+  const transcriptHeader = i18n.t('notes:lectureRecorder.synthesis.transcriptHeader', {
+    defaultValue: '【课堂录音转写稿】',
+  });
+
   return [
-    '你正在协助大学生将「课堂手敲提纲」与「课堂录音转写稿」融合整理为结构严密的复习笔记。',
+    introLine,
     courseHeader,
+    archivedLine,
     [
-      '【融合准则】',
-      '1. 以学生的「课堂手敲提纲」为最高优先级的章节骨架与个人思考主线，保留学生原有的标题层级、重点排序与个人批注，严禁推翻重写成空泛摘要。',
-      '2. 利用「课堂录音转写稿」补全学生因听课来不及敲完的公式推导跳步、前提假设、边界反例与老师反复强调的考点。',
+      i18n.t('notes:lectureRecorder.synthesis.rulesHeader', { defaultValue: '【整理准则】' }),
+      i18n.t('notes:lectureRecorder.synthesis.ruleSkeleton', {
+        defaultValue:
+          '1. 以学生的「课堂手敲提纲」为最高优先级的章节骨架与个人思考主线，保留学生原有的标题层级、重点排序与个人批注，严禁推翻重写成空泛摘要。',
+      }),
+      expandRule,
       `3. ${anchorRule}`,
-      '4. 过滤口头禅与寒暄闲聊；数学与物理表达式统一规范为标准 LaTeX。',
+      i18n.t('notes:lectureRecorder.synthesis.ruleFormatting', {
+        defaultValue: '4. 过滤口头禅与寒暄闲聊；数学与物理表达式统一规范为标准 LaTeX。',
+      }),
     ].join('\n'),
     anchorTableLines,
     confusedLines,
-    `【学生课堂手敲提纲】\n${outline || '（本节课未手敲提纲，请按课堂逻辑脉络提炼结构）'}`,
-    `【课堂录音转写稿】\n${transcript || '（暂无转写文本）'}`,
+    `${outlineHeader}\n${outline || emptyOutline}`,
+    ...(hasTranscript ? [`${transcriptHeader}\n${transcript}`] : []),
   ]
     .filter((block) => block.length > 0)
     .join('\n\n');

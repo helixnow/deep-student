@@ -183,4 +183,93 @@ describe('NotesGlobalGraphCanvas & 5,000-node spatial force engine', () => {
     fireEvent.pointerUp(canvas, { button: 0, pointerId: 1, clientX: 320, clientY: 210 });
     expect(onOpenNode).toHaveBeenCalledWith(expect.objectContaining({ id: 'n-orphan' }));
   });
+
+  it('restarts rAF loop on Reheat after sleep, cancels rAF when filtered to 0 visible nodes, and handles non-passive wheel zoom + pinned preservation', () => {
+    let pendingRafCallback: FrameRequestCallback | null = null;
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      pendingRafCallback = cb;
+      return 42;
+    });
+    const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {
+      pendingRafCallback = null;
+    });
+    const drainRafUntilSleep = () => {
+      let guard = 0;
+      while (pendingRafCallback && guard < 400) {
+        const cb = pendingRafCallback;
+        pendingRafCallback = null;
+        cb(guard * 16);
+        guard += 1;
+      }
+    };
+
+    const initialNodes: GlobalGraphNodeInput[] = [
+      { id: 'n-a', title: '微积分基础', courseId: 'focus', courseName: '高等数学', masteryBand: 'learning' },
+      { id: 'n-b', title: '泰勒展开', courseId: 'other', courseName: '数学分析', masteryBand: 'reviewing' },
+      { id: 'n-c', title: '拉格朗日余项', courseId: 'other', courseName: '数学分析', masteryBand: 'unlearned' },
+    ];
+    const edges: GlobalGraphEdgeInput[] = [
+      { source: 'n-a', target: 'n-b' },
+      { source: 'n-b', target: 'n-c' },
+    ];
+
+    const { rerender } = render(
+      <NotesGlobalGraphCanvas
+        nodes={initialNodes}
+        edges={edges}
+        warmupTicks={200}
+        onOpenNode={vi.fn()}
+      />,
+    );
+    drainRafUntilSleep();
+
+    // Isolate single node n-a via course filter -> auto-fits n-a deterministically at viewport center (320, 210)
+    fireEvent.change(screen.getByLabelText('按课程筛选图谱'), { target: { value: 'focus' } });
+
+    const canvas = screen.getByTestId('notes-global-graph-canvas');
+    rafSpy.mockClear();
+
+    // Drag n-a from (320, 210) to (560, 360) -> pins n-a under spring tension and wakes rAF loop from sleep
+    fireEvent.pointerDown(canvas, { button: 0, pointerId: 1, clientX: 320, clientY: 210 });
+    fireEvent.pointerMove(canvas, { pointerId: 1, clientX: 560, clientY: 360 });
+    fireEvent.pointerUp(canvas, { button: 0, pointerId: 1, clientX: 560, clientY: 360 });
+    expect(rafSpy).toHaveBeenCalled();
+
+    // Let simulation settle back to true 0-CPU sleep, then verify Reheat button wakes rAF loop
+    fireEvent.change(screen.getByLabelText('按课程筛选图谱'), { target: { value: 'all' } });
+    drainRafUntilSleep();
+    expect(pendingRafCallback).toBeNull();
+
+    rafSpy.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '重新排布节点' }));
+    expect(rafSpy).toHaveBeenCalledTimes(1);
+
+    // Filtering to Orphans-only when all nodes have degree >= 1 -> 0 visible nodes -> cancels active rAF
+    cancelRafSpy.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '仅看孤立笔记 (0)' }));
+    expect(cancelRafSpy).toHaveBeenCalledWith(42);
+    fireEvent.click(screen.getByRole('button', { name: '仅看孤立笔记 (0)' }));
+
+    // Native non-passive wheel event calls preventDefault cleanly
+    const remountedCanvas = screen.getByTestId('notes-global-graph-canvas');
+    const wheelEv = new WheelEvent('wheel', { deltaY: -100, clientX: 320, clientY: 210, cancelable: true });
+    remountedCanvas.dispatchEvent(wheelEv);
+    expect(wheelEv.defaultPrevented).toBe(true);
+
+    // Metadata rerender preserves node count & layout smoothly
+    const updatedNodes: GlobalGraphNodeInput[] = [
+      { id: 'n-a', title: '微积分基础', masteryBand: 'mastered' },
+      { id: 'n-b', title: '泰勒展开', masteryBand: 'reviewing' },
+      { id: 'n-c', title: '拉格朗日余项', masteryBand: 'learning' },
+    ];
+    rerender(
+      <NotesGlobalGraphCanvas
+        nodes={updatedNodes}
+        edges={edges}
+        warmupTicks={200}
+        onOpenNode={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('notes-global-graph-summary').textContent).toContain('共 3 篇笔记');
+  });
 });

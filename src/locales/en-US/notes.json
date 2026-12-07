@@ -2634,17 +2634,35 @@
     "sendAction": "Send instruction",
     "submitFailed": "Could not process the request. Please try again.",
     "submitRejected": "Could not start an edit suggestion right now. Please try again shortly.",
-    "trigger": "AI assist"
+    "trigger": "AI assist",
+    "context": {
+      "noteTitle": "Note title: {{title}}",
+      "activeHeading": "Current section: {{heading}}",
+      "selectedText": "Selected passage:\n{{text}}",
+      "surroundingExcerpt": "Surrounding context:\n{{excerpt}}",
+      "instruction": "Instruction: {{instruction}}"
+    },
+    "companion": {
+      "header": "[Review Guidelines]",
+      "targetNote": " (Current note: {{title}})",
+      "socraticNoRewrite": "- Socratic self-check mode is active: do not directly edit or overwrite the note content;",
+      "socraticGuide": "- Ask 2 to 3 progressive guiding questions in chat around the selected passage or context so I can spot conceptual blind spots and derive the answer myself.",
+      "appendToReview": "- Submit the supplementary content as a proposed addition to the current note so I can review and fine-tune each block in the editor review panel;",
+      "replaceToReview": "- Submit in-place rewrite suggestions to the current note so I can review each block in the editor review panel rather than only replying with plain text in chat;",
+      "preserveSyntax": "- Preserve all existing wikilinks ([[...]]), block IDs (^id), PDF page citations, and LaTeX math delimiters."
+    }
   },
   "lectureRecorder": {
     "closeAction": "Close lecture recorder",
     "confusedSpotLabel": "Review this spot",
     "errors": {
+      "archiveFailed": "Could not save lecture audio locally (kept your outline and timestamp pins): {{message}}",
       "finishFailed": "Could not save and synthesize the lecture recording. Please try again.",
       "insecureContext": "Microphone recording requires a secure connection (HTTPS or localhost).",
       "micBusy": "Microphone is currently in use by another app. Close it and try again.",
       "noMicrophone": "No microphone device detected.",
       "permissionDenied": "Microphone access is blocked. Allow microphone permission in system or browser settings.",
+      "readAudioFailed": "Failed to read recorded audio data",
       "unsupported": "Audio recording is not supported in this environment."
     },
     "finishAction": "Finish & organize",
@@ -2659,7 +2677,33 @@
     "statusReady": "Type your outline during class, then replay key moments and fill in derivations",
     "statusRecording_zero": "Syncing keystroke timeline (rewinds 4s on replay)",
     "statusRecording_one": "Syncing keystroke timeline · {{count}} unclear spot marked",
-    "statusRecording_other": "Syncing keystroke timeline · {{count}} unclear spots marked"
+    "statusRecording_other": "Syncing keystroke timeline · {{count}} unclear spots marked",
+    "synthesis": {
+      "courseHeader": "Course / Topic: {{title}}",
+      "defaultCourseTitle": "Lecture Study Notes",
+      "archivedAudioNote": "Archived lecture audio: {{assetId}} (duration ~{{seconds}}s)",
+      "anchorRuleMarker": "Attach a clickable audio timestamp anchor at the end of every key theorem, derivation step, or example supplemented from the lecture transcript using the exact format `[media@{{assetId}}:mm:ss]` (e.g. `[media@{{assetId}}:12:34]`).",
+      "anchorRuleHref": "Attach a clickable audio timestamp link at the end of every key theorem, derivation step, or clarified spot using the exact format `[mm:ss]({{hrefPrefix}}?t=SECONDS)` (e.g. `[01:24]({{hrefPrefix}}?t=84)`).",
+      "anchorRulePlain": "Keep the corresponding `[mm:ss]` timestamp marker at the end of every time-linked point.",
+      "anchorTableHeader": "[Student Keystroke Timeline Index (adjusted for 4s encoding lag)]",
+      "confusedHeader": "[Unclear Spots Marked Live During Class]",
+      "confusedWithContext": "- [{{time}}] {{label}} (Context: {{context}})",
+      "dualStreamIntro": "Help organize the student's typed lecture outline and lecture audio transcript into a clear, rigorous review note.",
+      "outlineOnlyIntro": "Help organize the student's typed lecture outline and live timestamped unclear spots into a clear review note (no verbatim speech transcript is available).",
+      "rulesHeader": "[Organization Rules]",
+      "ruleSkeleton": "1. Treat the student's typed lecture outline as the highest-priority structural skeleton; preserve existing heading hierarchy, emphasis order, and personal notes without flattening into a generic summary.",
+      "ruleTranscriptExpand": "2. Use the lecture transcript to fill in skipped formula derivation steps, assumptions, counterexamples, and key exam points.",
+      "ruleOutlineHonestExpand": "2. Because no verbatim speech transcript is provided, never invent quotes or fabricated classroom examples; clarify standard theorem conditions and derivation steps strictly around the typed outline and marked unclear spots, and flag uncertain details for audio replay verification.",
+      "ruleFormatting": "4. Remove filler chatter and format all mathematical and physical expressions in standard LaTeX.",
+      "outlineHeader": "[Student Typed Lecture Outline]",
+      "emptyOutline": "(No outline was typed during class; structure a review outline around the topic and marked unclear spots)",
+      "transcriptHeader": "[Lecture Audio Transcript]",
+      "companionDirective": "Submit your proposed additions and clarifications to the current note's review panel so I can confirm each change in place while preserving existing audio timestamp links."
+    }
+  },
+  "conflict": {
+    "copyTitleFormat": "{{title}} (Conflict Copy {{timestamp}})",
+    "saveCopyFailed": "Failed to save conflict copy"
   },
   "mathLivePreview": {
     "badge": "Preview",

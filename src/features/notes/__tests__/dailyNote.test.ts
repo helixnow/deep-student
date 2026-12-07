@@ -132,7 +132,15 @@ describe('dailyNote service', () => {
       expect.objectContaining({
         type: 'note',
         name: '2026-12-07',
-        metadata: { folderId: 'fld_journal' },
+        metadata: {
+          folderId: 'fld_journal',
+          props: {
+            [DAILY_NOTE_DATE_PROP_KEY]: '2026-12-07',
+            study_course: '概率论',
+            study_mastery: 'learning',
+            study_review_date: '2026-12-08',
+          },
+        },
       }),
     );
     const createdMarkdown = create.mock.calls[0][1].content as string;
@@ -218,5 +226,81 @@ describe('dailyNote service', () => {
     expect(findMatchingDailyNote([titleOnly, propExact], '2026-12-07')?.id).toBe('n_prop');
 
     await expect(openOrCreateDailyNote({ date: '2026-02-30' })).rejects.toThrow();
+  });
+
+  it('skips extra setMetadata round-trips when dstu.create atomically persists metadata.props and backfills orphan YYYY-MM-DD notes', async () => {
+    list.mockResolvedValueOnce({ ok: true, value: [] });
+    const atomicCreated = makeNode({
+      id: 'note_atomic_daily',
+      name: '2026-12-07',
+      updatedAt: 1_765_065_600_000,
+      metadata: {
+        folderId: 'fld_journal',
+        props: {
+          [DAILY_NOTE_DATE_PROP_KEY]: '2026-12-07',
+          study_mastery: 'learning',
+          study_review_date: '2026-12-08',
+        },
+      },
+    });
+    create.mockResolvedValueOnce({ ok: true, value: atomicCreated });
+
+    const createdNode = await openOrCreateDailyNote({
+      folderId: 'fld_journal',
+      now: new Date(2026, 11, 7, 8, 0),
+    });
+    expect(createdNode.id).toBe('note_atomic_daily');
+    expect(setMetadata).not.toHaveBeenCalled();
+
+    // Orphan YYYY-MM-DD note missing _daily_date gets idempotently backfilled while keeping study_course
+    const orphanNode = makeNode({
+      id: 'note_orphan_daily',
+      name: '2026-12-09',
+      path: '/note_orphan_daily',
+      updatedAt: 1_765_238_400_000,
+      metadata: { props: { study_course: '实变函数' } },
+    });
+    list.mockResolvedValueOnce({ ok: true, value: [orphanNode] });
+    get
+      .mockResolvedValueOnce({ ok: true, value: orphanNode })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ...orphanNode,
+          updatedAt: orphanNode.updatedAt! + 1000,
+          metadata: {
+            props: {
+              study_course: '实变函数',
+              [DAILY_NOTE_DATE_PROP_KEY]: '2026-12-09',
+              study_mastery: 'learning',
+              study_review_date: '2026-12-10',
+            },
+          },
+        },
+      });
+    setMetadata.mockResolvedValueOnce({ ok: true, value: undefined });
+
+    const repaired = await openOrCreateDailyNote({
+      date: '2026-12-09',
+      now: new Date(2026, 11, 9, 9, 0),
+    });
+    expect(setMetadata).toHaveBeenCalledWith(
+      '/note_orphan_daily',
+      {
+        props: {
+          study_course: '实变函数',
+          [DAILY_NOTE_DATE_PROP_KEY]: '2026-12-09',
+          study_mastery: 'learning',
+          study_review_date: '2026-12-10',
+        },
+      },
+      new Date(1_765_238_400_000).toISOString(),
+    );
+    expect(repaired.metadata?.props).toMatchObject({
+      [DAILY_NOTE_DATE_PROP_KEY]: '2026-12-09',
+      study_course: '实变函数',
+      study_mastery: 'learning',
+      study_review_date: '2026-12-10',
+    });
   });
 });

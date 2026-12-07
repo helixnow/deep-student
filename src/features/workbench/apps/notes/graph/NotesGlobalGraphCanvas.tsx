@@ -497,12 +497,52 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
 
   const viewportRef = useRef({ panX: 0, panY: 0, zoom: 0.85, width: 640, height: 420 });
   const simRef = useRef<ForceGraphSimulation | null>(null);
+  const prevNodeIdsRef = useRef<string[]>([]);
+  const prevLayoutByIdRef = useRef<
+    Map<string, { x: number; y: number; vx: number; vy: number; pinned: number }>
+  >(new Map());
+  const rafIdRef = useRef<number | null>(null);
+  const visibleCountRef = useRef<number>(nodes.length);
   const drawFrameRef = useRef<(() => void) | null>(null);
 
   const { simulation, neighborSetByIndex, edgePairs, courses, orphanCount } = useMemo(() => {
+    const prevSim = simRef.current;
+    const prevIds = prevNodeIdsRef.current;
+    if (prevSim && prevIds.length === prevSim.nodeCount) {
+      for (let i = 0; i < prevIds.length; i += 1) {
+        prevLayoutByIdRef.current.set(prevIds[i]!, {
+          x: prevSim.x[i]!,
+          y: prevSim.y[i]!,
+          vx: prevSim.vx[i]!,
+          vy: prevSim.vy[i]!,
+          pinned: prevSim.pinned[i]!,
+        });
+      }
+    }
+
     const sim = createForceGraphSimulation(nodes, edges);
+    let restoredCount = 0;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const saved = prevLayoutByIdRef.current.get(nodes[i]!.id);
+      if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+        sim.x[i] = saved.x;
+        sim.y[i] = saved.y;
+        sim.vx[i] = saved.vx;
+        sim.vy[i] = saved.vy;
+        sim.pinned[i] = saved.pinned;
+        restoredCount += 1;
+      }
+    }
+    prevNodeIdsRef.current = nodes.map((node) => node.id);
+
     if (warmupTicks > 0) {
-      sim.runTicks(warmupTicks);
+      if (restoredCount > 0 && restoredCount === nodes.length) {
+        // Metadata/edge refresh on existing nodes: gentle settle preserving pinned positions
+        sim.reheat(0.12);
+        sim.runTicks(Math.min(8, warmupTicks));
+      } else {
+        sim.runTicks(warmupTicks);
+      }
     }
 
     const indexById = new Map<string, number>();
@@ -818,28 +858,47 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
     return () => ro.disconnect();
   }, [fitGraphToViewport, requestPaint]);
 
-  const startSimulationLoop = useCallback(() => {
-    let rafId: number | null = null;
+  const stopSimulationLoop = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+  }, []);
+
+  const ensureSimulationLoop = useCallback(() => {
+    if (rafIdRef.current !== null) return;
+    if (visibleCountRef.current <= 0 || simulation.isSleeping()) {
+      requestPaint();
+      return;
+    }
     const loop = () => {
+      if (visibleCountRef.current <= 0) {
+        rafIdRef.current = null;
+        return;
+      }
       const active = simulation.step();
       requestPaint();
-      if (active && !simulation.isSleeping()) {
-        rafId = window.requestAnimationFrame(loop);
+      if (active && !simulation.isSleeping() && visibleCountRef.current > 0) {
+        rafIdRef.current = window.requestAnimationFrame(loop);
       } else {
-        rafId = null;
+        rafIdRef.current = null;
       }
     };
-    if (!simulation.isSleeping()) {
-      rafId = window.requestAnimationFrame(loop);
-    } else {
-      requestPaint();
-    }
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-    };
+    rafIdRef.current = window.requestAnimationFrame(loop);
   }, [requestPaint, simulation]);
 
-  useEffect(() => startSimulationLoop(), [startSimulationLoop]);
+  visibleCountRef.current = nodes.length === 0 ? 0 : visibleStats.visible;
+
+  useEffect(() => {
+    if (nodes.length === 0 || visibleStats.visible === 0) {
+      stopSimulationLoop();
+      return undefined;
+    }
+    ensureSimulationLoop();
+    return () => {
+      stopSimulationLoop();
+    };
+  }, [ensureSimulationLoop, nodes.length, stopSimulationLoop, visibleStats.visible]);
 
   const screenToWorld = useCallback((clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
@@ -910,6 +969,7 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
           simulation.reheat(0.18);
           simulation.step();
           requestPaint();
+          ensureSimulationLoop();
         } else {
           viewportRef.current.panX = session.startPanX + dx;
           viewportRef.current.panY = session.startPanY + dy;
@@ -923,7 +983,7 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
       const hitIdx = simulation.findNearestNode(wx, wy, hitRadius, isNodeVisible);
       setHoveredIndex((prev) => (prev === hitIdx ? prev : hitIdx));
     },
-    [isNodeVisible, requestPaint, screenToWorld, simulation],
+    [ensureSimulationLoop, isNodeVisible, requestPaint, screenToWorld, simulation],
   );
 
   const handlePointerUp = useCallback(
@@ -964,24 +1024,33 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
     [requestPaint],
   );
 
-  const handleWheel = useCallback(
-    (event: React.WheelEvent<HTMLCanvasElement>) => {
+  const hasVisibleCanvas = nodes.length > 0 && visibleStats.visible > 0;
+
+  useEffect(() => {
+    if (!hasVisibleCanvas) return undefined;
+    const canvas = canvasRef.current;
+    if (!canvas) return undefined;
+    const onNativeWheel = (event: WheelEvent) => {
       event.preventDefault();
       const { sx, sy } = screenToWorld(event.clientX, event.clientY);
       const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
       applyZoomDelta(factor, sx, sy);
-    },
-    [applyZoomDelta, screenToWorld],
-  );
+    };
+    canvas.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener('wheel', onNativeWheel);
+    };
+  }, [applyZoomDelta, hasVisibleCanvas, screenToWorld]);
 
   const handleReheat = useCallback(() => {
     for (let i = 0; i < simulation.nodeCount; i += 1) {
       simulation.unpinNode(i);
     }
     simulation.reheat(0.55);
-    simulation.runTicks(24);
+    simulation.step();
     requestPaint();
-  }, [requestPaint, simulation]);
+    ensureSimulationLoop();
+  }, [ensureSimulationLoop, requestPaint, simulation]);
 
   const hoveredNode = hoveredIndex >= 0 ? nodes[hoveredIndex] ?? null : null;
   const hoveredDegree = hoveredIndex >= 0 ? simulation.degree[hoveredIndex] ?? 0 : 0;
@@ -1122,7 +1191,6 @@ export const NotesGlobalGraphCanvas: React.FC<NotesGlobalGraphCanvasProps> = ({
             onPointerLeave={() => {
               if (!dragSessionRef.current) setHoveredIndex(-1);
             }}
-            onWheel={handleWheel}
           />
 
           <div className="notes-global-graph-hud" role="status" aria-live="polite">

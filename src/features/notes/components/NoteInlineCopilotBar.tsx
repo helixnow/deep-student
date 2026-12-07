@@ -7,6 +7,7 @@ import type { CanvasEditOperation } from '@/features/notes/hooks/useAIEditState'
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import i18n from '@/i18n';
 import './NoteInlineCopilotBar.css';
 
 export type NoteCopilotPresetId =
@@ -157,17 +158,43 @@ export function buildInlineCopilotPayload(
 
   const contextSegments: string[] = [];
   if (input.noteTitle?.trim()) {
-    contextSegments.push(`笔记标题：${input.noteTitle.trim()}`);
+    const cleanTitle = input.noteTitle.trim();
+    contextSegments.push(
+      i18n.t('notes:inlineCopilot.context.noteTitle', {
+        title: cleanTitle,
+        defaultValue: `笔记标题：${cleanTitle}`,
+      }),
+    );
   }
   if (activeHeading) {
-    contextSegments.push(`所在章节：${activeHeading}`);
+    contextSegments.push(
+      i18n.t('notes:inlineCopilot.context.activeHeading', {
+        heading: activeHeading,
+        defaultValue: `所在章节：${activeHeading}`,
+      }),
+    );
   }
   if (selectedText) {
-    contextSegments.push(`选中内容：\n${selectedText}`);
+    contextSegments.push(
+      i18n.t('notes:inlineCopilot.context.selectedText', {
+        text: selectedText,
+        defaultValue: `选中内容：\n${selectedText}`,
+      }),
+    );
   } else if (surroundingExcerpt) {
-    contextSegments.push(`光标附近上下文：\n${surroundingExcerpt}`);
+    contextSegments.push(
+      i18n.t('notes:inlineCopilot.context.surroundingExcerpt', {
+        excerpt: surroundingExcerpt,
+        defaultValue: `光标附近上下文：\n${surroundingExcerpt}`,
+      }),
+    );
   }
-  contextSegments.push(`处理要求：${instruction}`);
+  contextSegments.push(
+    i18n.t('notes:inlineCopilot.context.instruction', {
+      instruction,
+      defaultValue: `处理要求：${instruction}`,
+    }),
+  );
 
   return {
     ...(input.noteId ? { noteId: input.noteId } : {}),

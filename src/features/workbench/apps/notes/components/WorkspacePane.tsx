@@ -135,7 +135,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
             </p>
             <div className="nes-empty-pane__actions">
               <DsButton
-                variant="default"
+                variant="ghost"
                 size="sm"
                 className="nes-action"
                 onClick={() => onCreateNote?.()}

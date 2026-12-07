@@ -89,7 +89,7 @@ export const QuestionUserNoteSection: React.FC<QuestionUserNoteSectionProps> = (
                   className="gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                 >
                   <ArrowSquareOut size={13} />
-                  <span>{t('editor.openLinkedNote', '打开关联笔记')}</span>
+                  <span>{t('notes:editor.openLinkedNote', '打开关联笔记')}</span>
                 </DsButton>
               ) : onSaveAsLinkedNote && noteText.trim().length > 0 ? (
                 <DsButton
@@ -99,14 +99,15 @@ export const QuestionUserNoteSection: React.FC<QuestionUserNoteSectionProps> = (
                   className="gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                 >
                   <LinkSimple size={13} />
-                  <span>{t('editor.promoteToStudyNote', '沉淀为学习笔记')}</span>
+                  <span>{t('notes:editor.promoteToStudyNote', '沉淀为学习笔记')}</span>
                 </DsButton>
               ) : null}
               <DsButton
+                variant="ghost"
                 size="sm"
                 onClick={onSaveNote}
                 disabled={!canUpdateNote || noteSaveState === 'saving'}
-                className="px-2.5 text-xs"
+                className="border border-border/60 bg-primary px-2.5 text-xs text-primary-foreground hover:bg-primary/90"
               >
                 {t('editor.noteDone')}
               </DsButton>
@@ -154,7 +155,7 @@ export const QuestionUserNoteSection: React.FC<QuestionUserNoteSectionProps> = (
                   className="gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                 >
                   <ArrowSquareOut size={13} />
-                  <span>{t('editor.openLinkedNote', '打开关联笔记')}</span>
+                  <span>{t('notes:editor.openLinkedNote', '打开关联笔记')}</span>
                 </DsButton>
               ) : onSaveAsLinkedNote ? (
                 <DsButton
@@ -164,7 +165,7 @@ export const QuestionUserNoteSection: React.FC<QuestionUserNoteSectionProps> = (
                   className="gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                 >
                   <LinkSimple size={13} />
-                  <span>{t('editor.promoteToStudyNote', '沉淀为学习笔记')}</span>
+                  <span>{t('notes:editor.promoteToStudyNote', '沉淀为学习笔记')}</span>
                 </DsButton>
               ) : null}
             </div>

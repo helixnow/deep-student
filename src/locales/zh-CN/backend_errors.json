@@ -138,7 +138,7 @@
     "update_tags_action": "更新标签",
     "stale_editor_write_rejected": "笔记实例已切换，拒绝写入过期编辑器",
     "editor_readonly": "笔记编辑器为只读状态",
-    "full_write_occ_failed": "笔记正文已变化，全文写入 OCC 校验失败",
+    "full_write_occ_failed": "笔记内容在编辑期间已发生变化，请刷新后再试",
     "full_replace_not_confirmed": "编辑器未确认全文替换",
     "flush_capability_missing": "编辑器未提供持久化确认能力",
     "full_replace_persist_failed": "笔记全文替换未通过持久化验证",

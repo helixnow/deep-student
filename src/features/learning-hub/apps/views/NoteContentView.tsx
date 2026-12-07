@@ -1570,7 +1570,13 @@ const NoteContentView: React.FC<ContentViewProps> = ({
           })();
         };
         window.dispatchEvent(new CustomEvent('notes:content-conflict', {
-          detail: { noteId: conflictNoteId, restoreMine, serverContent: latestStr ?? undefined },
+          detail: {
+            noteId: conflictNoteId,
+            restoreMine,
+            mineContent: userVersionFull,
+            baseContent: persistedSnapshot,
+            serverContent: latestStr ?? undefined,
+          },
         }));
         showGlobalNotification(
           'warning',
@@ -1886,7 +1892,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         if (previousFull !== options.expectedMarkdown) {
           throw new Error(
             i18n.t('backend_errors:note_content.full_write_occ_failed', {
-              defaultValue: '笔记正文已变化，全文写入 OCC 校验失败',
+              defaultValue: '笔记内容在编辑期间已发生变化，请刷新后再试',
             }),
           );
         }
@@ -1916,7 +1922,11 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         setMarkdownWindow(fullWindow);
 
         try {
-          if (!api.setMarkdown(markdown) || api.getMarkdown() !== markdown) {
+          const setMarkdownWithHistory = api.setMarkdown as (
+            md: string,
+            opts?: { addToHistory?: boolean },
+          ) => boolean;
+          if (!setMarkdownWithHistory(markdown, { addToHistory: true }) || api.getMarkdown() !== markdown) {
             throw new Error(
               i18n.t('backend_errors:note_content.full_replace_not_confirmed', {
                 defaultValue: '编辑器未确认全文替换',
@@ -2074,7 +2084,11 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         <WarningCircle size={32} className="text-destructive mb-2" aria-hidden="true" />
         <span className="text-destructive text-center break-words max-w-md">{message}</span>
         <div className="flex flex-wrap justify-center gap-2 mt-3">
-          <DsButton variant="primary" onClick={() => void loadNoteContent({ forceNodeRefresh: true })}>
+          <DsButton
+            variant="ghost"
+            className="border border-border/70 bg-primary text-primary-foreground hover:bg-primary/90"
+            onClick={() => void loadNoteContent({ forceNodeRefresh: true })}
+          >
             {t('common:retry')}
           </DsButton>
           {onClose && (
