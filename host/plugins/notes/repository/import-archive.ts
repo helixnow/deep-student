@@ -2,7 +2,7 @@
 // and the zip-slip safe import helpers.
 const randomUUID = () => globalThis.crypto.randomUUID();
 import { decodeUtf8Lossy } from '../../../platform/util/utf8.ts';
-import { dirname } from '../../../platform/util/path.ts';
+import { dirname, join } from '../../../platform/util/path.ts';
 import JSZip from 'jszip';
 import type { NoteFormat, NoteRevision } from '../../../../contracts/ipc/generated/L10-notes.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
@@ -18,13 +18,14 @@ import { noteRelationRepository } from './relations.ts';
 import { decodeJson } from './json.ts';
 import { blocks } from '../src/structure.ts';
 import {
-  deriveMarkdownNoteTitle, parseMarkdownFrontmatter, splitLeadingHeading,
+  deriveMarkdownNoteTitle, isValidFrontmatterNoteId, parseMarkdownFrontmatter, splitLeadingHeading,
   type FrontmatterPropValue,
 } from '../src/import-markdown.ts';
-import { toRfc3339 } from '../../../platform/time/index.ts';
+import { parseRfc3339, toRfc3339 } from '../../../platform/time/index.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import {
-  MAX_IMPORT_TEXT_BYTES, SCHEMA_VERSION, NotesExporterError,
+  MAX_ARCHIVE_ENTRIES, MAX_IMPORT_ARCHIVE_FILE_BYTES, MAX_IMPORT_TEXT_BYTES,
+  MAX_TOTAL_ARCHIVE_TEXT_BYTES, SCHEMA_VERSION, NotesExporterError,
   collectPropsAssets, database, extractNoteAssetPaths, filesystem, isUnsafeArchiveRelative, message,
   remapAssetText, remapProps, resolveImportAttachmentDiskPath, sanitizeFilename,
   validateDocumentFormat, validation,
@@ -51,6 +52,12 @@ export interface ImportOptions {
   onProgress?: (progress: ImportProgress) => void;
   /** Defaults to {@link DEFAULT_ATTACHMENT_LIMITS}. */
   attachmentLimits?: AttachmentLimits;
+  /** Physical archive byte cap before loading into memory (defaults to 512 MiB). */
+  maxArchiveFileBytes?: number;
+  /** Maximum ZIP central directory entry count (defaults to 20,000). */
+  maxArchiveEntries?: number;
+  /** Cumulative inflated byte cap across `.md` and `.json` entries (defaults to 256 MiB). */
+  maxTotalTextBytes?: number;
 }
 
 export interface ImportSummary {
@@ -173,9 +180,8 @@ function crc32Of(bytes: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function readArchiveJson(entry: ArchiveEntry): Promise<unknown> {
-  if (entry.size > MAX_IMPORT_TEXT_BYTES) validation('Archive JSON exceeds size limit');
-  return entry.bytes(MAX_IMPORT_TEXT_BYTES, 'Archive JSON exceeds size limit').then((bytes) => {
+function readArchiveJson(entry: ArchiveEntry, textBudget: TextInflationBudget): Promise<unknown> {
+  return textBudget.read(entry, MAX_IMPORT_TEXT_BYTES, 'Archive JSON exceeds size limit').then((bytes) => {
     try {
       return decodeJson(decodeUtf8Lossy(bytes));
     } catch (error) {
@@ -184,8 +190,48 @@ function readArchiveJson(entry: ArchiveEntry): Promise<unknown> {
   });
 }
 
-function entriesOf(zip: JSZip): ArchiveEntry[] {
-  return Object.values(zip.files)
+class TextInflationBudget {
+  private used = 0;
+  private readonly maxTotalBytes: number;
+
+  constructor(maxTotalBytes: number = MAX_TOTAL_ARCHIVE_TEXT_BYTES) {
+    this.maxTotalBytes = maxTotalBytes;
+  }
+
+  async read(entry: ArchiveEntry, perEntryMaxBytes: number, perEntryOverflow: string): Promise<Uint8Array> {
+    if (entry.size > perEntryMaxBytes) validation(perEntryOverflow);
+    const ratioLimit = Math.max(entry.compressedSize * MAX_ATTACHMENT_COMPRESSION_RATIO, ATTACHMENT_RATIO_FLOOR_BYTES);
+    const boundedPerEntry = Math.min(perEntryMaxBytes, Math.max(ratioLimit, 16 * 1024 * 1024));
+    const remaining = this.maxTotalBytes - this.used;
+    if (remaining <= 0) validation('Archive text entries exceed total size limit');
+    const bytes = remaining < boundedPerEntry
+      ? await entry.bytes(remaining, 'Archive text entries exceed total size limit')
+      : await entry.bytes(boundedPerEntry, perEntryOverflow);
+    this.used += bytes.length;
+    return bytes;
+  }
+}
+
+const UNIX_S_IFMT = 0o170000;
+const UNIX_S_IFLNK = 0o120000;
+
+function isZipSymlinkEntry(file: JSZip.JSZipObject): boolean {
+  const perms = file.unixPermissions;
+  if (typeof perms !== 'number' || !Number.isFinite(perms)) return false;
+  return (perms & UNIX_S_IFMT) === UNIX_S_IFLNK;
+}
+
+function entriesOf(zip: JSZip, maxEntries: number = MAX_ARCHIVE_ENTRIES): ArchiveEntry[] {
+  const allEntries = Object.values(zip.files);
+  if (allEntries.length > maxEntries) {
+    validation(`Archive exceeds maximum entry count limit (${maxEntries})`);
+  }
+  for (const file of allEntries) {
+    if (isZipSymlinkEntry(file)) {
+      validation(`Archive contains symbolic link entry: ${file.name}`);
+    }
+  }
+  return allEntries
     .filter((file) => !file.dir)
     .map((file) => {
       const data = (file as unknown as {
@@ -214,6 +260,7 @@ function entriesOf(zip: JSZip): ArchiveEntry[] {
 
 interface ParsedMarkdown {
   id: string;
+  explicit_id?: string | null;
   title: string;
   tags: string[];
   props?: Record<string, FrontmatterPropValue>;
@@ -228,13 +275,15 @@ interface ParsedMarkdown {
 export function parseMarkdownExport(content: string): ParsedMarkdown {
   const fm = parseMarkdownFrontmatter(content);
   if (fm.hasFrontmatter) {
-    const id = fm.id !== null && fm.id.length > 0 ? fm.id : randomUUID();
+    const explicitId = fm.id !== null && isValidFrontmatterNoteId(fm.id) ? fm.id : null;
+    const id = explicitId ?? randomUUID();
     const createdAt = fm.createdAt !== null && fm.createdAt.length > 0 ? fm.createdAt : toRfc3339();
     const updatedAt = fm.updatedAt !== null && fm.updatedAt.length > 0 ? fm.updatedAt : createdAt;
     const hasExplicitTitle = fm.title !== null && rustTrim(fm.title).length > 0;
     const title = hasExplicitTitle ? (fm.title as string) : '未命名笔记';
     return {
       id,
+      explicit_id: explicitId,
       title,
       tags: fm.tags,
       ...(Object.keys(fm.props).length > 0 ? { props: fm.props } : {}),
@@ -248,7 +297,7 @@ export function parseMarkdownExport(content: string): ParsedMarkdown {
   }
 
   const raw = content.startsWith('\ufeff') ? content.slice(1) : content;
-  let id = '';
+  let rawId = '';
   let createdAt = '';
   let updatedAt = '';
   let isFavorite = false;
@@ -262,7 +311,7 @@ export function parseMarkdownExport(content: string): ParsedMarkdown {
     const trimmed = rustTrim((lines[index] as string));
     const strip = (prefix: string) => trimmed.startsWith(prefix)
       ? rustTrim(trimmed.slice(prefix.length).replace(/-->$/, '')) : '';
-    if (trimmed.startsWith('<!-- Note ID:')) id = strip('<!-- Note ID:');
+    if (trimmed.startsWith('<!-- Note ID:')) rawId = strip('<!-- Note ID:');
     else if (trimmed.startsWith('<!-- Created:')) createdAt = strip('<!-- Created:');
     else if (trimmed.startsWith('<!-- Updated:')) updatedAt = strip('<!-- Updated:');
     else if (trimmed.startsWith('<!-- Favorite:')) isFavorite = strip('<!-- Favorite:') === 'true';
@@ -278,12 +327,14 @@ export function parseMarkdownExport(content: string): ParsedMarkdown {
       break;
     }
   }
-  if (id.length === 0) id = randomUUID();
+  const explicitId = rawId.length > 0 && isValidFrontmatterNoteId(rawId) ? rawId : null;
+  const id = explicitId ?? randomUUID();
   if (createdAt.length === 0) createdAt = toRfc3339();
   if (updatedAt.length === 0) updatedAt = createdAt;
   const body = rustTrim(lines.slice(contentStart).join('\n'));
   return {
     id,
+    explicit_id: explicitId,
     title,
     tags,
     has_explicit_title: hasExplicitTitle,
@@ -293,6 +344,28 @@ export function parseMarkdownExport(content: string): ParsedMarkdown {
     folder_path: folderPath,
     body,
   };
+}
+
+function parseUtcEpochNanos(raw: string): bigint | null {
+  const trimmed = rustTrim(raw);
+  if (trimmed.length === 0) return null;
+  const rfc = parseRfc3339(trimmed);
+  if (rfc !== null) return rfc.epochNanos;
+  const ms = Date.parse(trimmed);
+  if (Number.isFinite(ms)) return BigInt(Math.trunc(ms)) * 1_000_000n;
+  return null;
+}
+
+function isIncomingNotNewer(incomingUpdatedAt: string, existingUpdatedAt: string): boolean {
+  const incomingNanos = parseUtcEpochNanos(incomingUpdatedAt);
+  const existingNanos = parseUtcEpochNanos(existingUpdatedAt);
+  if (incomingNanos !== null && existingNanos !== null) {
+    return incomingNanos <= existingNanos;
+  }
+  if (incomingNanos === null && existingNanos !== null) {
+    return true;
+  }
+  return incomingUpdatedAt <= existingUpdatedAt;
 }
 
 function safeDecodeUri(raw: string): string {
@@ -733,16 +806,21 @@ function extractLegacyPreferenceFolderHints(
   return result;
 }
 
-function validateLegacyDocuments(entries: ArchiveEntry[], hasManifest: boolean): Promise<void> {
-  return (async () => {
-    for (const entry of entries) {
-      if (!isImportableMarkdownEntry(entry.name, hasManifest)) continue;
-      if (entry.size > MAX_IMPORT_TEXT_BYTES) validation('Markdown entry exceeds size limit');
-      const content = decodeUtf8Lossy(await entry.bytes(MAX_IMPORT_TEXT_BYTES, 'Markdown entry exceeds size limit'));
-      const parsed = parseMarkdownExport(content);
-      validateDocumentFormat(parsed.id, parsed.body, null);
-    }
-  })();
+async function validateLegacyDocuments(
+  entries: ArchiveEntry[],
+  hasManifest: boolean,
+  textBudget: TextInflationBudget,
+): Promise<Map<ArchiveEntry, ParsedMarkdown>> {
+  const parsedByEntry = new Map<ArchiveEntry, ParsedMarkdown>();
+  for (const entry of entries) {
+    if (!isImportableMarkdownEntry(entry.name, hasManifest)) continue;
+    const bytes = await textBudget.read(entry, MAX_IMPORT_TEXT_BYTES, 'Markdown entry exceeds size limit');
+    const content = decodeUtf8Lossy(bytes);
+    const parsed = parseMarkdownExport(content);
+    validateDocumentFormat(parsed.id, parsed.body, null);
+    parsedByEntry.set(entry, parsed);
+  }
+  return parsedByEntry;
 }
 
 function shouldReportProgress(processed: number, total: number): boolean {
@@ -772,6 +850,17 @@ function writeEntryToDisk(entry: ArchiveEntry, diskPath: string, bytes: Uint8Arr
 
 export async function importNotes(options: ImportOptions): Promise<ImportSummary> {
   if (!notesLocalRuntime().exists(options.filePath)) validation('导入文件不存在');
+  let archiveStat;
+  try {
+    archiveStat = notesLocalRuntime().stat(options.filePath);
+  } catch (error) {
+    filesystem(`读取导入文件状态失败: ${message(error)}`);
+  }
+  if (archiveStat.kind !== 'file') validation('导入路径不是普通文件');
+  const maxArchiveFileBytes = options.maxArchiveFileBytes ?? MAX_IMPORT_ARCHIVE_FILE_BYTES;
+  if (archiveStat.size > maxArchiveFileBytes) {
+    validation('导入归档文件超过最大体积上限');
+  }
   report(options, {
     stage: 'parsing', progress: 0, current_item: '正在解析归档文件...', processed: 0, total: 0,
   });
@@ -787,22 +876,23 @@ export async function importNotes(options: ImportOptions): Promise<ImportSummary
   } catch (error) {
     filesystem(`读取归档文件失败: ${message(error)}`);
   }
-  const entries = entriesOf(zip);
+  const entries = entriesOf(zip, options.maxArchiveEntries ?? MAX_ARCHIVE_ENTRIES);
+  const textBudget = new TextInflationBudget(options.maxTotalTextBytes ?? MAX_TOTAL_ARCHIVE_TEXT_BYTES);
   const manifestEntry = entries.find((entry) => entry.name === 'manifest.json');
   let manifest: Manifest | null = null;
   if (manifestEntry !== undefined) {
-    const parsed = await readArchiveJson(manifestEntry);
+    const parsed = await readArchiveJson(manifestEntry, textBudget);
     if (parsed === null || typeof parsed !== 'object') validation('Invalid manifest: missing object');
     manifest = parsed as Manifest;
   }
   if (manifest !== null && manifest.schema_version === SCHEMA_VERSION) {
-    return importDocumentArchive(options, entries, manifest);
+    return importDocumentArchive(options, entries, manifest, textBudget);
   }
   if (manifest !== null && manifest.schema_version !== 2) {
     validation(`不支持的备份格式版本: ${manifest.schema_version}，请使用新版本导出后重新导入`);
   }
   const hasManifest = manifest !== null;
-  await validateLegacyDocuments(entries, hasManifest);
+  const preParsedMarkdown = await validateLegacyDocuments(entries, hasManifest, textBudget);
   const legacyManifest: Manifest = manifest ?? {
     schema_version: 2,
     exported_at: '',
@@ -813,7 +903,7 @@ export async function importNotes(options: ImportOptions): Promise<ImportSummary
     preferences: [],
     subjects: [],
   };
-  return importUnifiedZip(options, entries, legacyManifest, hasManifest);
+  return importUnifiedZip(options, entries, legacyManifest, hasManifest, preParsedMarkdown, textBudget);
 }
 
 function deriveArchiveEntryFolderPath(entryName: string, stripLeadingNotesDir: boolean): string | null {
@@ -831,28 +921,56 @@ async function importUnifiedZip(
   entries: ArchiveEntry[],
   manifest: Manifest,
   hasManifest: boolean,
+  preParsedMarkdown: ReadonlyMap<ArchiveEntry, ParsedMarkdown>,
+  textBudget: TextInflationBudget,
 ): Promise<ImportSummary> {
   const assetNamespace = `_global/import_${randomUUID().replaceAll('-', '')}`;
   const assetPaths = new Map<string, string>();
   const destByEntryName = new Map<string, string>();
+  const plannedAssets = new Map<ArchiveEntry, { destination: string; label: string }>();
+  const claimedDestinations = new Set<string>();
+
   for (const entry of entries) {
     const norm = entry.name.replaceAll('\\', '/');
     if (!norm.startsWith('assets/')) continue;
     const after = norm.slice('assets/'.length);
     if (isUnsafeArchiveRelative(after)) continue;
-    const rawParts = after.split('/');
-    if (rawParts.length === 1) {
-      const destination = `notes_assets/${assetNamespace}/_root/${sanitizeAssetPathSegment(rawParts[0]!)}`;
-      assetPaths.set(`assets/${after}`, destination);
-      destByEntryName.set(norm, destination);
-      continue;
+    const stripped = after.startsWith('notes_assets/')
+      ? after.slice('notes_assets/'.length)
+      : after;
+    if (isUnsafeArchiveRelative(stripped)) continue;
+    const safeParts = stripped.split('/').map(sanitizeAssetPathSegment);
+    const baseDestination = safeParts.length === 1
+      ? `notes_assets/${assetNamespace}/_root/${safeParts[0]!}`
+      : `notes_assets/${assetNamespace}/${safeParts.join('/')}`;
+    let destination = baseDestination;
+    let disambiguator = 1;
+    while (claimedDestinations.has(destination)) {
+      const dot = baseDestination.lastIndexOf('.');
+      const slash = baseDestination.lastIndexOf('/');
+      destination = dot > slash
+        ? `${baseDestination.slice(0, dot)}_${disambiguator}${baseDestination.slice(dot)}`
+        : `${baseDestination}_${disambiguator}`;
+      disambiguator += 1;
     }
-    const normalized = after.startsWith('notes_assets/') ? after.slice('notes_assets/'.length) : after;
-    const destination = `notes_assets/${assetNamespace}/${normalized}`;
-    assetPaths.set(`notes_assets/${normalized}`, destination);
-    assetPaths.set(`assets/${normalized}`, destination);
+    claimedDestinations.add(destination);
+    const label = safeParts.length === 1 ? safeParts[0]! : safeParts.slice(1).join('/');
+    plannedAssets.set(entry, { destination, label });
+    assetPaths.set(`notes_assets/${stripped}`, destination);
+    assetPaths.set(`assets/${stripped}`, destination);
     assetPaths.set(`assets/${after}`, destination);
     destByEntryName.set(norm, destination);
+  }
+
+  const preferences = new Map<string, unknown>();
+  for (const preference of manifest.preferences) {
+    const entry = entries.find((item) => item.name === preference.file);
+    if (entry === undefined || entry.size > MAX_IMPORT_TEXT_BYTES) continue;
+    try {
+      preferences.set(preference.key, await readArchiveJson(entry, textBudget));
+    } catch (error) {
+      notesLog.debugError('[notes] skipping malformed import preference', error);
+    }
   }
 
   const externalAssetIndex = buildExternalAssetIndex(entries);
@@ -864,246 +982,280 @@ async function importUnifiedZip(
     current_item: `准备导入 ${total} 条笔记（VFS 模式）...`, processed: 0, total,
   });
 
-  const folderEnsurer = createVfsFolderEnsurer(options.conn);
-  const manifestFolders = (manifest as Manifest & { folders?: unknown }).folders;
-  if (Array.isArray(manifestFolders)) {
-    for (const folderPath of manifestFolders) {
-      if (typeof folderPath === 'string' && folderPath.length > 0) {
-        folderEnsurer.ensurePath(folderPath);
-      }
-    }
-  }
-
   let noteCount = 0;
   let skipped = 0;
   let overwritten = 0;
   let processed = 0;
+  let attachmentCount = 0;
   const folderPaths = new Map<string, string | null>();
-  for (const entry of markdown) {
-    if (entry.size > MAX_IMPORT_TEXT_BYTES) {
-      notesLog.warn(`[notes] 跳过异常大笔记条目 ${entry.name}（声明 ${entry.size} 字节）`);
-      skipped += 1;
-      continue;
-    }
-    let text: string;
-    try {
-      text = decodeUtf8Lossy(await entry.bytes(MAX_IMPORT_TEXT_BYTES, 'Markdown entry exceeds size limit'));
-    } catch (error) {
-      // Rust: read_to_string failure -> warn + continue.
-      notesLog.warn(`[notes] 读取文件 ${entry.name} 失败: ${message(error)}`);
-      continue;
-    }
-    let parsed: ParsedMarkdown;
-    try {
-      parsed = parseMarkdownExport(text);
-    } catch (error) {
-      validation(message(error));
+  const writtenDiskPaths: string[] = [];
+
+  options.conn.exec('SAVEPOINT import_unified_zip');
+  try {
+    const folderEnsurer = createVfsFolderEnsurer(options.conn);
+    const manifestFolders = (manifest as Manifest & { folders?: unknown }).folders;
+    if (Array.isArray(manifestFolders)) {
+      for (const folderPath of manifestFolders) {
+        if (typeof folderPath === 'string' && folderPath.length > 0 && !/[\u0000-\u001f\u007f-\u009f]/.test(folderPath)) {
+          folderEnsurer.ensurePath(folderPath);
+        }
+      }
     }
 
-    let bodyToMap = parsed.body;
-    let effectiveTitle = parsed.title;
-    if (!hasManifest) {
-      if (parsed.has_explicit_title) {
-        const leading = splitLeadingHeading(bodyToMap);
-        if (leading !== null && leading[0] === effectiveTitle) {
-          bodyToMap = leading[1];
+    for (const entry of markdown) {
+      let parsed = preParsedMarkdown.get(entry);
+      if (parsed === undefined) {
+        if (entry.size > MAX_IMPORT_TEXT_BYTES) {
+          notesLog.warn(`[notes] 跳过异常大笔记条目 ${entry.name}（声明 ${entry.size} 字节）`);
+          skipped += 1;
+          continue;
         }
-      } else {
+        let text: string;
+        try {
+          text = decodeUtf8Lossy(await textBudget.read(entry, MAX_IMPORT_TEXT_BYTES, 'Markdown entry exceeds size limit'));
+        } catch (error) {
+          if (error instanceof NotesExporterError && error.kind === 'validation') throw error;
+          notesLog.warn(`[notes] 读取文件 ${entry.name} 失败: ${message(error)}`);
+          continue;
+        }
+        try {
+          parsed = parseMarkdownExport(text);
+        } catch (error) {
+          validation(message(error));
+        }
+      }
+
+      let bodyToMap = parsed.body;
+      let effectiveTitle = parsed.title;
+      if (!hasManifest) {
+        if (parsed.has_explicit_title) {
+          const leading = splitLeadingHeading(bodyToMap);
+          if (leading !== null && leading[0] === effectiveTitle) {
+            bodyToMap = leading[1];
+          }
+        } else {
+          effectiveTitle = deriveMarkdownNoteTitle(entry.name);
+        }
+      } else if (!parsed.has_explicit_title) {
         effectiveTitle = deriveMarkdownNoteTitle(entry.name);
       }
-    } else if (!parsed.has_explicit_title) {
-      effectiveTitle = deriveMarkdownNoteTitle(entry.name);
-    }
 
-    const rewrittenExternal = rewriteExternalMarkdownAssets(
-      bodyToMap,
-      entry.name,
-      assetNamespace,
-      assetPaths,
-      externalAssetIndex,
-      mappedExternalEntries,
-      destByEntryName,
-    );
-    const content = remapAssetText(rewrittenExternal, assetPaths);
-    const effectiveFolderPath = parsed.folder_path
-      ?? deriveArchiveEntryFolderPath(entry.name, hasManifest);
+      const rewrittenExternal = rewriteExternalMarkdownAssets(
+        bodyToMap,
+        entry.name,
+        assetNamespace,
+        assetPaths,
+        externalAssetIndex,
+        mappedExternalEntries,
+        destByEntryName,
+      );
+      const content = remapAssetText(rewrittenExternal, assetPaths);
+      const effectiveFolderPath = parsed.folder_path
+        ?? deriveArchiveEntryFolderPath(entry.name, hasManifest);
 
-    processed += 1;
-    if (shouldReportProgress(processed, total)) {
-      report(options, {
-        stage: 'importing_notes', progress: Math.floor((processed / Math.max(total, 1)) * 50),
-        current_item: effectiveTitle, processed, total,
-      });
-    }
-    const existing = noteRepository.getNote(parsed.id, options.conn);
-    const parsedProps = parsed.props !== undefined && Object.keys(parsed.props).length > 0
-      ? parsed.props
-      : undefined;
-    let finalId: string;
-    let favoriteSync: boolean | null = null;
-    if (existing !== null) {
-      if (options.conflictStrategy === 'skip'
-        || (options.conflictStrategy === 'merge_keep_newer' && parsed.updated_at <= existing.updatedAt)) {
-        skipped += 1;
-        continue;
-      }
-      let updated;
-      try {
-        updated = noteRepository.updateNote(parsed.id, {
-          title: effectiveTitle, content, tags: parsed.tags, expectedUpdatedAt: null,
-        }, options.conn);
-        if (parsedProps !== undefined) {
-          noteRepository.updateNoteMetadata(updated.id, { props: parsedProps }, options.conn);
-        }
-      } catch (error) {
-        // Rust: per-note update failure -> warn + continue.
-        notesLog.warn(`[notes] VFS Import 更新笔记 ${parsed.id} 失败: ${message(error)}`);
-        skipped += 1;
-        continue;
-      }
-      overwritten += 1;
-      noteCount += 1;
-      finalId = updated.id;
-      if (existing.isFavorite !== parsed.is_favorite) favoriteSync = parsed.is_favorite;
-    } else {
-      let created;
-      try {
-        created = noteRepository.createNoteWithConn(options.conn, {
-          title: effectiveTitle,
-          content,
-          tags: parsed.tags,
-          ...(parsedProps !== undefined ? { props: parsedProps } : {}),
-          ...(parsed.is_favorite ? { isFavorite: true } : {}),
+      processed += 1;
+      if (shouldReportProgress(processed, total)) {
+        report(options, {
+          stage: 'importing_notes', progress: Math.floor((processed / Math.max(total, 1)) * 50),
+          current_item: effectiveTitle, processed, total,
         });
-      } catch (error) {
-        // Rust: per-note create failure -> warn + continue.
-        notesLog.warn(`[notes] VFS Import 创建笔记 ${parsed.id} 失败: ${message(error)}`);
-        skipped += 1;
-        continue;
       }
-      noteCount += 1;
-      finalId = created.id;
-    }
-    if (favoriteSync !== null) {
+      const existing = noteRepository.getNote(parsed.id, options.conn);
+      const parsedProps = parsed.props !== undefined && Object.keys(parsed.props).length > 0
+        ? parsed.props
+        : undefined;
+      let finalId: string;
+      let favoriteSync: boolean | null = null;
+      if (existing !== null) {
+        if (options.conflictStrategy === 'skip'
+          || (options.conflictStrategy === 'merge_keep_newer' && isIncomingNotNewer(parsed.updated_at, existing.updatedAt))) {
+          skipped += 1;
+          continue;
+        }
+        let updated;
+        try {
+          updated = noteRepository.updateNote(parsed.id, {
+            title: effectiveTitle, content, tags: parsed.tags, expectedUpdatedAt: null,
+          }, options.conn);
+          if (parsedProps !== undefined) {
+            noteRepository.updateNoteMetadata(updated.id, { props: parsedProps }, options.conn);
+          }
+        } catch (error) {
+          notesLog.warn(`[notes] VFS Import 更新笔记 ${parsed.id} 失败: ${message(error)}`);
+          skipped += 1;
+          continue;
+        }
+        overwritten += 1;
+        noteCount += 1;
+        finalId = updated.id;
+        if (existing.isFavorite !== parsed.is_favorite) favoriteSync = parsed.is_favorite;
+      } else {
+        const requestedId = parsed.explicit_id !== null
+          && parsed.explicit_id !== undefined
+          && noteRepository.getNoteIncludingDeleted(parsed.explicit_id, options.conn) === null
+          ? parsed.explicit_id
+          : undefined;
+        let created;
+        try {
+          created = noteRepository.createNoteWithConn(
+            options.conn,
+            {
+              title: effectiveTitle,
+              content,
+              tags: parsed.tags,
+              ...(parsedProps !== undefined ? { props: parsedProps } : {}),
+              ...(parsed.is_favorite ? { isFavorite: true } : {}),
+            },
+            requestedId,
+          );
+        } catch (error) {
+          notesLog.warn(`[notes] VFS Import 创建笔记 ${parsed.id} 失败: ${message(error)}`);
+          skipped += 1;
+          continue;
+        }
+        noteCount += 1;
+        finalId = created.id;
+      }
+      if (favoriteSync !== null) {
+        try {
+          noteRepository.setFavorite(finalId, favoriteSync, options.conn);
+        } catch (error) {
+          notesLog.warn(`[VFS Import] 同步收藏状态失败 ${finalId}: ${message(error)}`);
+        }
+      }
       try {
-        noteRepository.setFavorite(finalId, favoriteSync, options.conn);
+        folderEnsurer.mountNote(finalId, effectiveFolderPath);
       } catch (error) {
-        notesLog.warn(`[VFS Import] 同步收藏状态失败 ${finalId}: ${message(error)}`);
+        notesLog.warn(`[VFS Import] 同步目录挂载失败 ${finalId}: ${message(error)}`);
       }
+      folderPaths.set(finalId, effectiveFolderPath);
     }
-    try {
-      folderEnsurer.mountNote(finalId, effectiveFolderPath);
-    } catch (error) {
-      notesLog.warn(`[VFS Import] 同步目录挂载失败 ${finalId}: ${message(error)}`);
-    }
-    folderPaths.set(finalId, effectiveFolderPath);
-  }
 
-  const assetEntries = entries.filter((entry) => entry.name.replaceAll('\\', '/').startsWith('assets/'));
-  const writtenEntries = new Set<ArchiveEntry>();
-  const extraAssetPairs: Array<[string, ArchiveEntry]> = [];
-  for (const [destRel, entry] of mappedExternalEntries) {
-    if (!entry.name.replaceAll('\\', '/').startsWith('assets/')) {
-      extraAssetPairs.push([destRel, entry]);
-    }
-  }
-  const totalAssetOps = assetEntries.length + extraAssetPairs.length;
-  report(options, {
-    stage: 'importing_attachments', progress: 50,
-    current_item: `准备导入 ${totalAssetOps} 个附件...`, processed: 0, total: totalAssetOps,
-  });
-  let attachmentCount = 0;
-  let processedAttachments = 0;
-  const attachmentBudget = new AttachmentBudget(options.attachmentLimits);
-  const preferences = new Map<string, unknown>();
-  for (const preference of manifest.preferences) {
-    const entry = entries.find((item) => item.name === preference.file);
-    if (entry === undefined || entry.size > MAX_IMPORT_TEXT_BYTES) continue;
-    try {
-      preferences.set(preference.key, await readArchiveJson(entry));
-    } catch (error) {
-      notesLog.debugError('[notes] skipping malformed import preference', error);
-    }
-  }
-  for (const entry of assetEntries) {
-    const normEntry = entry.name.replaceAll('\\', '/');
-    const afterAssets = normEntry.slice('assets/'.length);
-    if (isUnsafeArchiveRelative(afterAssets)) continue;
-    let parts = afterAssets.split('/');
-    if (parts[0] === 'notes_assets' && parts.length >= 3) parts = parts.slice(1);
-    let relativePath: string;
-    let label: string;
-    if (parts.length === 1) {
-      label = sanitizeAssetPathSegment(parts[0]!);
-      relativePath = `notes_assets/${assetNamespace}/_root/${label}`;
-    } else {
-      const subject = parts[0] as string;
-      label = parts.slice(1).join('/');
-      relativePath = `notes_assets/${assetNamespace}/${subject}/${label}`;
-    }
-    const diskPath = resolveImportAttachmentDiskPath(options.baseDir, relativePath);
-    if (diskPath === null) continue;
-    try {
-      writeEntryToDisk(entry, diskPath, await attachmentBudget.read(entry));
-      writtenEntries.add(entry);
-      attachmentCount += 1;
-    } catch (error) {
-      if (error instanceof NotesExporterError && error.kind === 'filesystem') {
-        notesLog.warn(`[notes] failed to write import attachment: ${message(error)}`);
-        skipped += 1;
-      } else {
-        throw error;
+    if (noteCount > 0) {
+      const writtenEntries = new Set<ArchiveEntry>();
+      const extraAssetPairs: Array<[string, ArchiveEntry]> = [];
+      for (const [destRel, entry] of mappedExternalEntries) {
+        if (!plannedAssets.has(entry)) {
+          extraAssetPairs.push([destRel, entry]);
+        }
       }
-    }
-    processedAttachments += 1;
-    if (shouldReportProgress(processedAttachments, totalAssetOps)) {
+      const totalAssetOps = plannedAssets.size + extraAssetPairs.length;
       report(options, {
-        stage: 'importing_attachments',
-        progress: 50 + Math.floor((processedAttachments / Math.max(totalAssetOps, 1)) * 40),
-        current_item: label, processed: processedAttachments, total: totalAssetOps,
+        stage: 'importing_attachments', progress: 50,
+        current_item: `准备导入 ${totalAssetOps} 个附件...`, processed: 0, total: totalAssetOps,
       });
-    }
-  }
+      let processedAttachments = 0;
+      const attachmentBudget = new AttachmentBudget(options.attachmentLimits);
 
-  for (const [relativePath, entry] of extraAssetPairs) {
-    if (writtenEntries.has(entry)) continue;
-    const diskPath = resolveImportAttachmentDiskPath(options.baseDir, relativePath);
-    if (diskPath === null) continue;
-    try {
-      writeEntryToDisk(entry, diskPath, await attachmentBudget.read(entry));
-      writtenEntries.add(entry);
-      attachmentCount += 1;
-    } catch (error) {
-      if (error instanceof NotesExporterError && error.kind === 'filesystem') {
-        notesLog.warn(`[notes] failed to write external vault attachment: ${message(error)}`);
-        skipped += 1;
-      } else {
-        throw error;
+      for (const [entry, planned] of plannedAssets) {
+        const diskPath = resolveImportAttachmentDiskPath(options.baseDir, planned.destination);
+        if (diskPath === null) continue;
+        try {
+          writeEntryToDisk(entry, diskPath, await attachmentBudget.read(entry));
+          writtenDiskPaths.push(diskPath);
+          writtenEntries.add(entry);
+          attachmentCount += 1;
+        } catch (error) {
+          if (error instanceof NotesExporterError && error.kind === 'filesystem') {
+            notesLog.warn(`[notes] failed to write import attachment: ${message(error)}`);
+            skipped += 1;
+          } else {
+            throw error;
+          }
+        }
+        processedAttachments += 1;
+        if (shouldReportProgress(processedAttachments, totalAssetOps)) {
+          report(options, {
+            stage: 'importing_attachments',
+            progress: 50 + Math.floor((processedAttachments / Math.max(totalAssetOps, 1)) * 40),
+            current_item: planned.label, processed: processedAttachments, total: totalAssetOps,
+          });
+        }
+      }
+
+      for (const [relativePath, entry] of extraAssetPairs) {
+        if (writtenEntries.has(entry)) continue;
+        const diskPath = resolveImportAttachmentDiskPath(options.baseDir, relativePath);
+        if (diskPath === null) continue;
+        try {
+          writeEntryToDisk(entry, diskPath, await attachmentBudget.read(entry));
+          writtenDiskPaths.push(diskPath);
+          writtenEntries.add(entry);
+          attachmentCount += 1;
+        } catch (error) {
+          if (error instanceof NotesExporterError && error.kind === 'filesystem') {
+            notesLog.warn(`[notes] failed to write external vault attachment: ${message(error)}`);
+            skipped += 1;
+          } else {
+            throw error;
+          }
+        }
+        processedAttachments += 1;
+        if (shouldReportProgress(processedAttachments, totalAssetOps)) {
+          report(options, {
+            stage: 'importing_attachments',
+            progress: 50 + Math.floor((processedAttachments / Math.max(totalAssetOps, 1)) * 40),
+            current_item: entry.name, processed: processedAttachments, total: totalAssetOps,
+          });
+        }
       }
     }
-    processedAttachments += 1;
-    if (shouldReportProgress(processedAttachments, totalAssetOps)) {
-      report(options, {
-        stage: 'importing_attachments',
-        progress: 50 + Math.floor((processedAttachments / Math.max(totalAssetOps, 1)) * 40),
-        current_item: entry.name, processed: processedAttachments, total: totalAssetOps,
-      });
+
+    options.conn.exec('RELEASE import_unified_zip');
+  } catch (error) {
+    try {
+      options.conn.exec('ROLLBACK TO import_unified_zip; RELEASE import_unified_zip');
+    } catch (rollbackError) {
+      notesLog.warnError('[notes] import_unified_zip rollback failed', rollbackError);
     }
+    const namespaceRoot = join(options.baseDir, 'notes_assets', ...assetNamespace.split('/'));
+    const pruneDirs = new Set<string>([namespaceRoot]);
+    for (const diskPath of writtenDiskPaths) {
+      try {
+        notesLocalRuntime().unlink(diskPath);
+      } catch (cleanupError) {
+        notesLog.debugError('[notes] failed to remove rolled-back unified import attachment', cleanupError);
+      }
+      let cursor = dirname(diskPath);
+      while (cursor.startsWith(namespaceRoot) && cursor.length >= namespaceRoot.length) {
+        pruneDirs.add(cursor);
+        const parent = dirname(cursor);
+        if (parent === cursor) break;
+        cursor = parent;
+      }
+    }
+    for (const dir of [...pruneDirs].sort((a, b) => b.length - a.length)) {
+      try {
+        if (notesLocalRuntime().exists(dir) && notesLocalRuntime().readDirNames(dir).length === 0) {
+          notesLocalRuntime().rmdir(dir);
+        }
+      } catch (cleanupError) {
+        notesLog.debugError('[notes] failed to prune rolled-back import directory', cleanupError);
+      }
+    }
+    throw error;
   }
 
-  for (const [key, value] of preferences) {
-    const fullKey = key.startsWith('notes.pref.') ? key : `notes.pref.${key}`;
-    try {
-      options.settings.save(fullKey, JSON.stringify(value));
-    } catch (error) {
-      notesLog.warn(`[notes] VFS import could not restore preference: ${message(error)}`);
+  if (noteCount > 0) {
+    for (const [key, value] of preferences) {
+      const fullKey = key.startsWith('notes.pref.') ? key : `notes.pref.${key}`;
+      if (fullKey === 'notes.pref.notes_folders') continue;
+      try {
+        options.settings.save(fullKey, JSON.stringify(value));
+      } catch (error) {
+        notesLog.warn(`[notes] VFS import could not restore preference: ${message(error)}`);
+      }
     }
-  }
-  if (folderPaths.size > 0) {
-    try {
-      options.settings.save('notes.pref.notes_folders', JSON.stringify(buildFolderPref(folderPaths)));
-    } catch (error) {
-      notesLog.warn(`[notes] VFS import could not rebuild folder preferences: ${message(error)}`);
+    if (folderPaths.size > 0) {
+      try {
+        const existingRaw = options.settings.get('notes.pref.notes_folders');
+        options.settings.save(
+          'notes.pref.notes_folders',
+          JSON.stringify(mergeFolderPref(existingRaw, folderPaths)),
+        );
+      } catch (error) {
+        notesLog.warn(`[notes] VFS import could not rebuild folder preferences: ${message(error)}`);
+      }
     }
   }
   report(options, {
@@ -1118,9 +1270,44 @@ async function importUnifiedZip(
   };
 }
 
-function buildFolderPref(noteFolderMap: ReadonlyMap<string, string | null>): unknown {
+function mergeFolderPref(
+  existingRaw: string | null | undefined,
+  noteFolderMap: ReadonlyMap<string, string | null>,
+): unknown {
   const folders = new Map<string, string>();
   const children = new Map<string, string[]>();
+  const movingNoteIds = new Set<string>(noteFolderMap.keys());
+
+  if (typeof existingRaw === 'string' && rustTrim(existingRaw).length > 0) {
+    try {
+      const parsed = decodeJson(existingRaw);
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        const rawFolders = obj.folders;
+        if (rawFolders !== null && typeof rawFolders === 'object' && !Array.isArray(rawFolders)) {
+          for (const [folderId, rawEntry] of Object.entries(rawFolders as Record<string, unknown>)) {
+            if (rawEntry === null || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue;
+            const entryObj = rawEntry as Record<string, unknown>;
+            const title = typeof entryObj.title === 'string' ? entryObj.title : '未命名文件夹';
+            const entryChildren = Array.isArray(entryObj.children)
+              ? entryObj.children.filter((item): item is string => typeof item === 'string' && !movingNoteIds.has(item))
+              : [];
+            folders.set(folderId, title);
+            children.set(folderId, entryChildren);
+          }
+        }
+        if (Array.isArray(obj.rootChildren)) {
+          children.set(
+            'root',
+            obj.rootChildren.filter((item): item is string => typeof item === 'string' && !movingNoteIds.has(item)),
+          );
+        }
+      }
+    } catch (error) {
+      notesLog.debugError('[notes] ignoring malformed existing notes_folders preference during merge', error);
+    }
+  }
+
   for (const [noteId, folderPath] of noteFolderMap) {
     let parent = 'root';
     if (folderPath !== null) {
@@ -1128,11 +1315,22 @@ function buildFolderPref(noteFolderMap: ReadonlyMap<string, string | null>): unk
       const accum: string[] = [];
       for (const segment of segments) {
         accum.push(segment);
-        const folderKey = `folder_${accum.join('_').replaceAll(' ', '_')}`;
+        const parentChildren = children.get(parent) ?? [];
+        const existingChildFolder = parentChildren.find((childId) => folders.get(childId) === segment);
+        if (existingChildFolder !== undefined) {
+          parent = existingChildFolder;
+          continue;
+        }
+        const baseKey = `folder_${accum.join('_').replaceAll(' ', '_')}`;
+        let folderKey = baseKey;
+        let suffix = 1;
+        while (folders.has(folderKey) && folders.get(folderKey) !== segment) {
+          folderKey = `${baseKey}_${suffix}`;
+          suffix += 1;
+        }
         if (!folders.has(folderKey)) folders.set(folderKey, segment);
-        const siblings = children.get(parent) ?? [];
-        if (!siblings.includes(folderKey)) siblings.push(folderKey);
-        children.set(parent, siblings);
+        if (!parentChildren.includes(folderKey)) parentChildren.push(folderKey);
+        children.set(parent, parentChildren);
         parent = folderKey;
       }
     }
@@ -1140,6 +1338,7 @@ function buildFolderPref(noteFolderMap: ReadonlyMap<string, string | null>): unk
     if (!siblings.includes(noteId)) siblings.push(noteId);
     children.set(parent, siblings);
   }
+
   const foldersValue: Record<string, unknown> = {};
   for (const [id, title] of folders) {
     foldersValue[id] = { title, children: children.get(id) ?? [] };
@@ -1163,10 +1362,11 @@ async function importDocumentArchive(
   options: ImportOptions,
   entries: ArchiveEntry[],
   manifest: Manifest,
+  textBudget: TextInflationBudget,
 ): Promise<ImportSummary> {
   const documentsEntry = entries.find((entry) => entry.name === '_versions/documents.json');
   if (documentsEntry === undefined) validation('Missing document archive: file not found');
-  const documents = await readArchiveJson(documentsEntry) as DocumentArchive;
+  const documents = await readArchiveJson(documentsEntry, textBudget) as DocumentArchive;
   documents.notes = documents.notes ?? [];
   documents.revisions = documents.revisions ?? [];
   documents.note_files = documents.note_files ?? [];
@@ -1174,12 +1374,12 @@ async function importDocumentArchive(
   for (const path of documents.note_files) {
     const entry = entries.find((item) => item.name === path);
     if (entry === undefined) validation(`Missing document archive: ${path}`);
-    documents.notes.push(await readArchiveJson(entry) as ExportNote);
+    documents.notes.push(await readArchiveJson(entry, textBudget) as ExportNote);
   }
   for (const path of documents.revision_files) {
     const entry = entries.find((item) => item.name === path);
     if (entry === undefined) validation(`Missing document archive: ${path}`);
-    documents.revisions.push(await readArchiveJson(entry) as NoteRevision);
+    documents.revisions.push(await readArchiveJson(entry, textBudget) as NoteRevision);
   }
   if (documents.notes.length !== manifest.note_count
     || documents.revisions.length !== manifest.version_count) {
@@ -1189,7 +1389,7 @@ async function importDocumentArchive(
   for (const preference of manifest.preferences ?? []) {
     const entry = entries.find((item) => item.name === preference.file);
     if (entry === undefined) validation(`Missing document archive: ${preference.file}`);
-    preferences.push([preference.key, await readArchiveJson(entry)]);
+    preferences.push([preference.key, await readArchiveJson(entry, textBudget)]);
   }
 
   const noteIds = new Set<string>();
@@ -1300,7 +1500,7 @@ async function importDocumentArchive(
       const existing = noteRepository.getNote(note.id, options.conn);
       if (existing !== null) {
         if (options.conflictStrategy === 'skip'
-          || (options.conflictStrategy === 'merge_keep_newer' && note.updated_at <= existing.updatedAt)) {
+          || (options.conflictStrategy === 'merge_keep_newer' && isIncomingNotNewer(note.updated_at, existing.updatedAt))) {
           skipped += 1;
           continue;
         }
@@ -1332,6 +1532,7 @@ async function importDocumentArchive(
           title: note.title, content: note.content_md, tags: note.tags,
         });
         options.conn.run('DELETE FROM note_document_revisions WHERE note_id=?1', [created.id]);
+        noteRevisionRepository.discardUnpublishedHistoryLogs(options.conn);
         id = created.id;
       }
       options.conn.run('UPDATE notes SET props=?2, is_favorite=?3, created_at=?4 WHERE id=?1',

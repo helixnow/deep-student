@@ -79,6 +79,43 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Strip XML 1.0 invalid characters (`0x00-0x1F`, `0x7F`, `\uFFFE`, `\uFFFF`, and lone UTF-16 surrogates)
+ * from text emitted into OOXML runs/attributes so Word/WPS never rejects the `.docx` archive.
+ * Tabs/CR/LF inside single-line text runs are normalized to `' '` (`0x20`).
+ */
+export function sanitizeXml10Text(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += raw.slice(i, i + 2);
+        i += 1;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    if (code === 0xfffe || code === 0xffff || code === 0x7f) continue;
+    if (code <= 0x1f) {
+      if (code === 0x09 || code === 0x0a || code === 0x0d) out += ' ';
+      continue;
+    }
+    out += raw[i]!;
+  }
+  return out;
+}
+
+const DocxTextRun = TextRun;
+
+function safeTextRun(options: IRunOptions): TextRun {
+  if (typeof options.text === 'string') {
+    return new DocxTextRun({ ...options, text: sanitizeXml10Text(options.text) });
+  }
+  return new DocxTextRun(options);
+}
+
 /** handout.rs:151-182: fill `data` for local `src` images; failures only warn. */
 export async function resolveNoteImages(
   spec: unknown,
@@ -143,8 +180,7 @@ const GREEK_ALIASES = new Map(
 );
 
 function latexToOmMl(latex: string): DocxMath {
-  // eslint-disable-next-line no-control-regex -- XML 1.0 valid character range
-  const xmlSafe = latex.replace(/[^\u0009\u000a\u000d\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, '\uFFFD');
+  const xmlSafe = sanitizeXml10Text(latex);
   try {
     const normalized = xmlSafe.replace(/\\(?:([A-Za-z]+)|[^])/gu, (command, name: string | undefined) => {
       if (name === 'operatorname') return '\\text';
@@ -185,14 +221,14 @@ const NONE_BORDER = { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' } as con
 
 /** Parse inline `$...$` / `$$...$$` and `[label](https://...)` when a block has plain `text` without `runs`. */
 function buildFallbackInlineChildren(value: string, baseRun: IRunOptions): RichChild[] {
-  if (value === '') return [new TextRun({ text: '', ...baseRun })];
+  if (value === '') return [safeTextRun({ text: '', ...baseRun })];
   const children: RichChild[] = [];
   const pattern = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\$\$([\s\S]+?)\$\$|\$([^\n$]+?)\$/gu;
   let cursor = 0;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(value)) !== null) {
     if (match.index > cursor) {
-      children.push(new TextRun({ text: value.slice(cursor, match.index), font: BODY_FONT, ...baseRun }));
+      children.push(safeTextRun({ text: value.slice(cursor, match.index), font: BODY_FONT, ...baseRun }));
     }
     if (match[1] !== undefined && match[2] !== undefined && URL.canParse(match[2])) {
       const href = new URL(match[2]).href;
@@ -200,7 +236,7 @@ function buildFallbackInlineChildren(value: string, baseRun: IRunOptions): RichC
         new ExternalHyperlink({
           link: href,
           children: [
-            new TextRun({
+            safeTextRun({
               text: match[1],
               font: BODY_FONT,
               ...baseRun,
@@ -216,13 +252,13 @@ function buildFallbackInlineChildren(value: string, baseRun: IRunOptions): RichC
       if (latex !== '') {
         children.push(latexToOmMl(latex));
       } else {
-        children.push(new TextRun({ text: match[0], font: BODY_FONT, ...baseRun }));
+        children.push(safeTextRun({ text: match[0], font: BODY_FONT, ...baseRun }));
       }
     }
     cursor = match.index + match[0].length;
   }
   if (cursor < value.length || children.length === 0) {
-    children.push(new TextRun({ text: value.slice(cursor), font: BODY_FONT, ...baseRun }));
+    children.push(safeTextRun({ text: value.slice(cursor), font: BODY_FONT, ...baseRun }));
   }
   return children;
 }
@@ -233,7 +269,7 @@ function buildRunsChildren(runs: unknown[], baseRun: IRunOptions): RichChild[] {
     const run = asObject(rawRun);
     if (run === null) continue;
     if (run.break === true) {
-      out.push(new TextRun({ break: 1 }));
+      out.push(safeTextRun({ break: 1 }));
       continue;
     }
     const text = strField(run, 'text');
@@ -274,7 +310,7 @@ function buildRunsChildren(runs: unknown[], baseRun: IRunOptions): RichChild[] {
         new ExternalHyperlink({
           link: normalizedHref,
           children: [
-            new TextRun({
+            safeTextRun({
               ...runOpts,
               color: '1D4ED8',
               underline: { type: UnderlineType.SINGLE, color: '1D4ED8' },
@@ -284,10 +320,10 @@ function buildRunsChildren(runs: unknown[], baseRun: IRunOptions): RichChild[] {
         }),
       );
     } else {
-      out.push(new TextRun(runOpts));
+      out.push(safeTextRun(runOpts));
     }
   }
-  return out.length > 0 ? out : [new TextRun({ text: '', font: BODY_FONT, ...baseRun })];
+  return out.length > 0 ? out : [safeTextRun({ text: '', font: BODY_FONT, ...baseRun })];
 }
 
 function renderRichParagraph(
@@ -392,8 +428,8 @@ async function renderImageBlock(
   writer: Pick<NativeOfficeWriter, 'generateDocx'>,
 ): Promise<Paragraph[]> {
   const data = strField(block, 'data').trim();
-  const alt = strField(block, 'alt').trim();
-  const caption = strField(block, 'caption').trim();
+  const alt = sanitizeXml10Text(strField(block, 'alt')).trim();
+  const caption = sanitizeXml10Text(strField(block, 'caption')).trim();
   const paragraphs: Paragraph[] = [];
 
   let extracted: { png: Uint8Array; width: number; height: number } | null = null;
@@ -410,7 +446,7 @@ async function renderImageBlock(
         alignment: AlignmentType.CENTER,
         spacing: { before: 80, after: caption ? 40 : 120 },
         children: [
-          new TextRun({
+          safeTextRun({
             text: alt === '' ? '[image]' : `[${alt}]`,
             font: BODY_FONT,
             size: 20,
@@ -447,7 +483,7 @@ async function renderImageBlock(
         alignment: AlignmentType.CENTER,
         spacing: { after: 140 },
         children: [
-          new TextRun({
+          safeTextRun({
             text: caption,
             font: BODY_FONT,
             size: 19,
@@ -465,8 +501,8 @@ function renderCalloutTable(block: JsonObject, widthTwips: number, isEnglish: bo
   const kind = strField(block, 'calloutType') || 'note';
   const palette = CALLOUT_PALETTE[kind] ?? DEFAULT_CALLOUT_PALETTE;
   const fallbackTitle = isEnglish ? 'Note' : '提示';
-  const title = strField(block, 'title').trim() || fallbackTitle;
-  const bodyText = strField(block, 'text');
+  const title = sanitizeXml10Text(strField(block, 'title')).trim() || fallbackTitle;
+  const bodyText = sanitizeXml10Text(strField(block, 'text'));
   const hasBody = bodyText.trim() !== '' || Array.isArray(field(block, 'runs'));
 
   const cellChildren: Paragraph[] = [
@@ -474,7 +510,7 @@ function renderCalloutTable(block: JsonObject, widthTwips: number, isEnglish: bo
       keepNext: hasBody,
       spacing: { before: 20, after: hasBody ? 60 : 20, line: 300, lineRule: LineRuleType.AT_LEAST },
       children: [
-        new TextRun({
+        safeTextRun({
           text: title,
           font: BODY_FONT,
           bold: true,
@@ -525,8 +561,8 @@ function renderCalloutTable(block: JsonObject, widthTwips: number, isEnglish: bo
 
 function renderCodeTable(block: JsonObject, widthTwips: number): Table {
   const codeText = strField(block, 'text').replace(/\t/g, '    ');
-  const lang = strField(block, 'lang').trim();
-  const rawLines = codeText.split(/\r?\n/u);
+  const lang = sanitizeXml10Text(strField(block, 'lang')).trim();
+  const rawLines = codeText.split(/\r?\n/u).map((line) => sanitizeXml10Text(line));
   if (rawLines.length > 1 && rawLines[rawLines.length - 1] === '') rawLines.pop();
 
   const paragraphs: Paragraph[] = [];
@@ -536,7 +572,7 @@ function renderCodeTable(block: JsonObject, widthTwips: number): Table {
         keepNext: true,
         spacing: { after: 60 },
         children: [
-          new TextRun({
+          safeTextRun({
             text: lang.toUpperCase(),
             font: CODE_FONT,
             size: 16,
@@ -558,7 +594,7 @@ function renderCodeTable(block: JsonObject, widthTwips: number): Table {
           lineRule: LineRuleType.AT_LEAST,
         },
         children: [
-          new TextRun({
+          safeTextRun({
             text: rawLines[i] === '' ? ' ' : rawLines[i],
             font: CODE_FONT,
             size: 19,
@@ -599,14 +635,14 @@ function renderCodeTable(block: JsonObject, widthTwips: number): Table {
 
 function renderDataTable(block: JsonObject, widthTwips: number): DocElement[] {
   const out: DocElement[] = [];
-  const caption = strField(block, 'caption').trim();
+  const caption = sanitizeXml10Text(strField(block, 'caption')).trim();
   if (caption !== '') {
     out.push(
       new Paragraph({
         alignment: AlignmentType.CENTER,
         keepNext: true,
         spacing: { before: 120, after: 60 },
-        children: [new TextRun({ text: caption, font: BODY_FONT, bold: true, size: 20, color: '18181B' })],
+        children: [safeTextRun({ text: caption, font: BODY_FONT, bold: true, size: 20, color: '18181B' })],
       }),
     );
   }
@@ -722,7 +758,7 @@ function renderListBlock(block: JsonObject): Paragraph[] {
           indent: { left: 360 * (depth + 1), hanging: 260 },
           spacing: { after: 70, line: 320, lineRule: LineRuleType.AT_LEAST },
           children: [
-            new TextRun({ text: prefix, font: BODY_FONT, size: 22, color: '3F3F46' }),
+            safeTextRun({ text: prefix, font: BODY_FONT, size: 22, color: '3F3F46' }),
             ...bodyChildren,
           ],
         }),
@@ -747,7 +783,7 @@ function renderListBlock(block: JsonObject): Paragraph[] {
         indent: { left: 360 * (depth + 1), hanging: 260 },
         spacing: { after: 70, line: 320, lineRule: LineRuleType.AT_LEAST },
         children: [
-          new TextRun({ text: prefix, font: BODY_FONT, size: 22, color: '3F3F46' }),
+          safeTextRun({ text: prefix, font: BODY_FONT, size: 22, color: '3F3F46' }),
           ...buildFallbackInlineChildren(trimmed, { size: 22, color: '18181B' }),
         ],
       }),
@@ -936,6 +972,7 @@ function extractSectionCueTerms(sectionBlocks: JsonObject[]): string[] {
 
 interface CornellSection {
   cueHeading: string;
+  cueHeadingBlock: JsonObject | null;
   blocks: JsonObject[];
 }
 
@@ -963,7 +1000,7 @@ function buildCornellGridTable(
         children: [
           new Paragraph({
             spacing: { after: 0 },
-            children: [new TextRun({ text: headerCues, font: BODY_FONT, bold: true, size: 20, color: '334155' })],
+            children: [safeTextRun({ text: headerCues, font: BODY_FONT, bold: true, size: 20, color: '334155' })],
           }),
         ],
       }),
@@ -974,7 +1011,7 @@ function buildCornellGridTable(
         children: [
           new Paragraph({
             spacing: { after: 0 },
-            children: [new TextRun({ text: headerNotes, font: BODY_FONT, bold: true, size: 20, color: '334155' })],
+            children: [safeTextRun({ text: headerNotes, font: BODY_FONT, bold: true, size: 20, color: '334155' })],
           }),
         ],
       }),
@@ -983,21 +1020,32 @@ function buildCornellGridTable(
 
   const bodyRows: TableRow[] = sections.map((sec, idx) => {
     const cueChildren: Paragraph[] = [];
-    if (sec.cueHeading !== '') {
-      cueChildren.push(
-        new Paragraph({
-          spacing: { after: 80, line: 300, lineRule: LineRuleType.AT_LEAST },
-          children: [
-            new TextRun({
-              text: sec.cueHeading,
-              font: BODY_FONT,
-              bold: true,
-              size: 21,
-              color: '0F172A',
-            }),
-          ],
-        }),
-      );
+    const cueHeadingRuns = sec.cueHeadingBlock !== null ? field(sec.cueHeadingBlock, 'runs') : undefined;
+    if (sec.cueHeading !== '' || (Array.isArray(cueHeadingRuns) && cueHeadingRuns.length > 0)) {
+      if (sec.cueHeadingBlock !== null && Array.isArray(cueHeadingRuns) && cueHeadingRuns.length > 0) {
+        cueChildren.push(
+          renderRichParagraph(
+            sec.cueHeadingBlock,
+            { bold: true, size: 21, color: '0F172A' },
+            { spacing: { after: 80, line: 300, lineRule: LineRuleType.AT_LEAST } },
+          ),
+        );
+      } else {
+        cueChildren.push(
+          new Paragraph({
+            spacing: { after: 80, line: 300, lineRule: LineRuleType.AT_LEAST },
+            children: [
+              safeTextRun({
+                text: sec.cueHeading,
+                font: BODY_FONT,
+                bold: true,
+                size: 21,
+                color: '0F172A',
+              }),
+            ],
+          }),
+        );
+      }
     }
     const cueTerms = extractSectionCueTerms(sec.blocks);
     for (const term of cueTerms) {
@@ -1007,8 +1055,8 @@ function buildCornellGridTable(
           indent: { left: 180, hanging: 140 },
           spacing: { after: 50, line: 270, lineRule: LineRuleType.AT_LEAST },
           children: [
-            new TextRun({ text: '• ', font: BODY_FONT, size: 19, color: '64748B' }),
-            new TextRun({ text: term, font: BODY_FONT, size: 19, color: '334155' }),
+            safeTextRun({ text: '• ', font: BODY_FONT, size: 19, color: '64748B' }),
+            safeTextRun({ text: term, font: BODY_FONT, size: 19, color: '334155' }),
           ],
         }),
       );
@@ -1080,14 +1128,14 @@ function buildCornellSummaryTable(summaryHeader: string, summaryPrompt: string, 
                 keepNext: true,
                 spacing: { after: 50 },
                 children: [
-                  new TextRun({ text: summaryHeader, font: BODY_FONT, bold: true, size: 21, color: '0F172A' }),
+                  safeTextRun({ text: summaryHeader, font: BODY_FONT, bold: true, size: 21, color: '0F172A' }),
                 ],
               }),
               new Paragraph({
                 keepNext: true,
                 spacing: { after: 100 },
                 children: [
-                  new TextRun({ text: summaryPrompt, font: BODY_FONT, italics: true, size: 18, color: '64748B' }),
+                  safeTextRun({ text: summaryPrompt, font: BODY_FONT, italics: true, size: 18, color: '64748B' }),
                 ],
               }),
               new Paragraph({ border: { bottom: ruledLine }, spacing: { before: 180, after: 60 }, children: [] }),
@@ -1110,9 +1158,9 @@ function buildPageFooter(template: string): Footer {
       new Paragraph({
         alignment: AlignmentType.RIGHT,
         children: [
-          ...(prefix ? [new TextRun({ text: prefix, font: BODY_FONT, size: 18, color: '71717A' })] : []),
-          new TextRun({ children: [PageNumber.CURRENT], font: BODY_FONT, size: 18, color: '71717A' }),
-          ...(suffix ? [new TextRun({ text: suffix, font: BODY_FONT, size: 18, color: '71717A' })] : []),
+          ...(prefix ? [safeTextRun({ text: prefix, font: BODY_FONT, size: 18, color: '71717A' })] : []),
+          safeTextRun({ children: [PageNumber.CURRENT], font: BODY_FONT, size: 18, color: '71717A' }),
+          ...(suffix ? [safeTextRun({ text: suffix, font: BODY_FONT, size: 18, color: '71717A' })] : []),
         ],
       }),
     ],
@@ -1137,9 +1185,9 @@ async function generateRichDocxV2(
       : '用自己的话概括本节主线、易错边界与待巩固问题：');
   const footerTemplate = strField(labels, 'pageFooterTemplate') || (isEnglish ? 'Page {{current}}' : '第 {{current}} 页');
 
-  const title = strField(specObj, 'title').trim();
-  const subtitle = strField(specObj, 'subtitle').trim();
-  const date = strField(specObj, 'date').trim();
+  const title = sanitizeXml10Text(strField(specObj, 'title')).trim();
+  const subtitle = sanitizeXml10Text(strField(specObj, 'subtitle')).trim();
+  const date = sanitizeXml10Text(strField(specObj, 'date')).trim();
   const rawBlocks = arrayField(specObj, 'blocks');
 
   const children: DocElement[] = [];
@@ -1159,7 +1207,7 @@ async function generateRichDocxV2(
           border: subtitle || date
             ? undefined
             : { bottom: { style: BorderStyle.SINGLE, size: 12, color: '0F172A', space: 6 } },
-          children: [new TextRun({ text: title, font: BODY_FONT, bold: true, size: 38, color: '0F172A' })],
+          children: [safeTextRun({ text: title, font: BODY_FONT, bold: true, size: 38, color: '0F172A' })],
         }),
       );
     }
@@ -1170,7 +1218,7 @@ async function generateRichDocxV2(
           keepNext: true,
           spacing: { after: 180 },
           border: { bottom: { style: BorderStyle.SINGLE, size: 12, color: '0F172A', space: 6 } },
-          children: [new TextRun({ text: metaLine, font: BODY_FONT, size: 20, color: '475569' })],
+          children: [safeTextRun({ text: metaLine, font: BODY_FONT, size: 20, color: '475569' })],
         }),
       );
     }
@@ -1200,11 +1248,11 @@ async function generateRichDocxV2(
       let currentSec: CornellSection | null = null;
       for (const b of segBlocks) {
         if (b.type === 'heading' && field(b, 'level') === 1) {
-          currentSec = { cueHeading: strField(b, 'text'), blocks: [] };
+          currentSec = { cueHeading: sanitizeXml10Text(strField(b, 'text')).trim(), cueHeadingBlock: b, blocks: [] };
           sections.push(currentSec);
         } else {
           if (currentSec === null) {
-            currentSec = { cueHeading: '', blocks: [] };
+            currentSec = { cueHeading: '', cueHeadingBlock: null, blocks: [] };
             sections.push(currentSec);
           }
           currentSec.blocks.push(b);
@@ -1249,7 +1297,7 @@ async function generateRichDocxV2(
         style: 'Heading1',
         keepNext: true,
         spacing: { before: 80, after: subtitle || date ? 60 : 200 },
-        children: [new TextRun({ text: title, font: BODY_FONT, bold: true, size: 44, color: '09090B' })],
+        children: [safeTextRun({ text: title, font: BODY_FONT, bold: true, size: 44, color: '09090B' })],
       }),
     );
   }
@@ -1258,7 +1306,7 @@ async function generateRichDocxV2(
     children.push(
       new Paragraph({
         spacing: { after: 180 },
-        children: [new TextRun({ text: metaLine, font: BODY_FONT, size: 20, color: '52525B' })],
+        children: [safeTextRun({ text: metaLine, font: BODY_FONT, size: 20, color: '52525B' })],
       }),
     );
   }

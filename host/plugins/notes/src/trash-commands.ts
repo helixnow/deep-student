@@ -14,10 +14,11 @@ import { CommandError } from '../../../kernel/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import type { PreparedDeletionIntent, SqlExecutor } from '../../../platform/storage/api.ts';
 import {
-  AssetError, collectNoteAssetDeletionDirForNote, collectNoteAssetDeletionDirsForNotes,
+  AssetError, collectImportedAssetDeletionCandidatesForNotes,
+  collectNoteAssetDeletionDirForNote, collectNoteAssetDeletionDirsForNotes,
   normalizeSubject, removeEmptyAssetDirectory,
 } from '../repository/assets.ts';
-import type { NoteAssetDeletionDir } from '../repository/assets.ts';
+import type { NoteAssetDeletionDir, NoteAssetDeletionFile } from '../repository/assets.ts';
 import { noteRepository } from '../repository/notes.ts';
 import { filterNotesRetainedAssets } from '../repository/asset-retention.ts';
 import { notesLog } from '../repository/log.ts';
@@ -110,6 +111,17 @@ export function hardDelete(
   }
   if (note === null) return false;
 
+  let importedCandidates: { files: NoteAssetDeletionFile[]; dirs: string[] };
+  try {
+    importedCandidates = collectImportedAssetDeletionCandidatesForNotes(baseDir, conn, [id]);
+  } catch (error) {
+    assetCollectFailure(error);
+  }
+  const mergedFilesMap = new Map<string, NoteAssetDeletionFile>();
+  for (const file of assetDir.files) mergedFilesMap.set(file.localPath, file);
+  for (const file of importedCandidates.files) mergedFilesMap.set(file.localPath, file);
+  const allCandidateFiles = [...mergedFilesMap.values()];
+
   // cmd/notes.rs:1515-1551: metadata purge and every prepared intent commit together.
   const intents = withSavepoint(conn, 'notes_hard_delete_with_assets',
     '开启笔记硬删除事务失败', '提交笔记硬删除事务失败', () => {
@@ -118,9 +130,9 @@ export function hardDelete(
       } catch (error) {
         purgeFailure('硬删除笔记失败', error);
       }
-      const retained = retainedAssetsForCandidates(conn, assetDir.files.map((file) => file.localPath));
+      const retained = retainedAssetsForCandidates(conn, allCandidateFiles.map((file) => file.localPath));
       const prepared: PreparedDeletionIntent[] = [];
-      for (const file of assetDir.files) {
+      for (const file of allCandidateFiles) {
         if (retained.has(file.localPath)) continue;
         try {
           prepared.push(notesLocalRuntime().prepareAssetDeletion(conn, baseDir, file.key, file.localPath));
@@ -139,6 +151,7 @@ export function hardDelete(
     }
   }
   removeEmptyAssetDirectory(assetDir.dir);
+  for (const dir of importedCandidates.dirs) removeEmptyAssetDirectory(dir);
   return true;
 }
 
@@ -151,11 +164,19 @@ export function emptyTrash(baseDir: string, conn: SqlExecutor): number {
     throw new CommandError(AppError.database(`准备回收站查询失败: ${vfsErrorDisplay(error)}`));
   }
   let assetDirs: NoteAssetDeletionDir[];
+  let importedCandidates: { files: NoteAssetDeletionFile[]; dirs: string[] };
   try {
     assetDirs = collectNoteAssetDeletionDirsForNotes(baseDir, ids);
+    importedCandidates = collectImportedAssetDeletionCandidatesForNotes(baseDir, conn, ids);
   } catch (error) {
     assetCollectFailure(error);
   }
+  const mergedFilesMap = new Map<string, NoteAssetDeletionFile>();
+  for (const { files } of assetDirs) {
+    for (const file of files) mergedFilesMap.set(file.localPath, file);
+  }
+  for (const file of importedCandidates.files) mergedFilesMap.set(file.localPath, file);
+  const allCandidateFiles = [...mergedFilesMap.values()];
 
   // cmd/notes.rs:1697-1741.
   const { deleted, intents } = withSavepoint(conn, 'notes_empty_trash_with_assets',
@@ -166,18 +187,15 @@ export function emptyTrash(baseDir: string, conn: SqlExecutor): number {
       } catch (error) {
         purgeFailure('VFS 清空回收站失败', error);
       }
-      const allCandidatePaths = assetDirs.flatMap(({ files }) => files.map((file) => file.localPath));
-      const retained = retainedAssetsForCandidates(conn, allCandidatePaths);
+      const retained = retainedAssetsForCandidates(conn, allCandidateFiles.map((file) => file.localPath));
       const prepared: PreparedDeletionIntent[] = [];
-      for (const { files } of assetDirs) {
-        for (const file of files) {
-          if (retained.has(file.localPath)) continue;
-          try {
-            prepared.push(notesLocalRuntime().prepareAssetDeletion(conn, baseDir, file.key, file.localPath));
-          } catch (error) {
-            throw new CommandError(AppError.file_system(
-              `准备清空回收站资产删除意图失败: ${errorMessage(error)}`));
-          }
+      for (const file of allCandidateFiles) {
+        if (retained.has(file.localPath)) continue;
+        try {
+          prepared.push(notesLocalRuntime().prepareAssetDeletion(conn, baseDir, file.key, file.localPath));
+        } catch (error) {
+          throw new CommandError(AppError.file_system(
+            `准备清空回收站资产删除意图失败: ${errorMessage(error)}`));
         }
       }
       return { deleted: count, intents: prepared };
@@ -191,5 +209,6 @@ export function emptyTrash(baseDir: string, conn: SqlExecutor): number {
     }
   }
   for (const { dir } of assetDirs) removeEmptyAssetDirectory(dir);
+  for (const dir of importedCandidates.dirs) removeEmptyAssetDirectory(dir);
   return deleted;
 }

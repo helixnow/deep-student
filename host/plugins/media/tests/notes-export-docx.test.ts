@@ -8,8 +8,11 @@ import path from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import { image as nativeImage } from '../../../platform/native/image/index.ts';
+import { sniffImageDimensions } from '../../../platform/native/office/docx.ts';
 import { createOfficeWriter } from '../../../platform/native/office/writer.ts';
+import { createStorageService } from '../../../platform/storage/service.ts';
 import media from '../index.ts';
+import { notesExportDocx, sanitizeXml10Text } from '../src/notes-export-docx.ts';
 import { unusedStorage } from './helpers/storage-double.ts';
 import { EMU_PER_TWIP, HANDOUT_CONTENT_W } from '../src/docx-handout.ts';
 import { readZipEntries } from '../src/zip.ts';
@@ -273,3 +276,205 @@ it('v2_cornell_handout_renders_two_column_cue_notes_grid_and_summary_box', async
   expect(xml).not.toContain('w:eastAsia="仿宋"');
   expect(xml).not.toContain('w:lineRule="exact"');
 }, 60_000);
+
+it('[P0-1] resolves active slot notes_assets and vfs://<fileId> images while confining subtree and extensions', async () => {
+  const spaceRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'media-docx-active-slot-')));
+  const storage = createStorageService({ baseDir: spaceRoot, dataLocalDir: spaceRoot });
+  let slotHost: TestHost | undefined;
+  try {
+    await storage.migrations.runAll();
+    const activeDir = storage.locations.activeDir;
+    expect(activeDir).not.toBe(spaceRoot);
+
+    const png = encodePngRgba(4, 2, rgba(4, 2));
+    fs.mkdirSync(path.join(activeDir, 'notes_assets', '_global', 'note_1'), { recursive: true });
+    fs.writeFileSync(path.join(activeDir, 'notes_assets', '_global', 'note_1', 'slot.png'), png);
+
+    // Non-image / root-level files inside activeDir must NOT be readable via notes_export_docx
+    fs.writeFileSync(path.join(activeDir, 'vfs-secret.png'), png);
+    fs.writeFileSync(path.join(activeDir, 'notes_assets', 'evil.svg'), '<svg/>');
+
+    // External file + symlink inside notes_assets must be rejected by realpathSync confinement
+    const outsidePng = path.join(os.tmpdir(), `outside-${path.basename(spaceRoot)}.png`);
+    fs.writeFileSync(outsidePng, png);
+    const symlinkPath = path.join(activeDir, 'notes_assets', 'escape-link.png');
+    fs.symlinkSync(outsidePng, symlinkPath);
+
+    // VFS browser screenshot image (`vfs://file_browser_01`) + non-image (`vfs://file_pdf_01`)
+    const vfsPng = encodePngRgba(6, 3, rgba(6, 3));
+    const blobsDir = path.join(activeDir, 'vfs_blobs');
+    const hash = 'cd0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd';
+    fs.mkdirSync(path.join(blobsDir, 'cd'), { recursive: true });
+    fs.writeFileSync(path.join(blobsDir, 'cd', `${hash}.png`), vfsPng);
+
+    const vfsConn = storage.database('vfs');
+    vfsConn.run(
+      `INSERT INTO blobs (hash, relative_path, size, mime_type, ref_count, created_at)
+       VALUES (?1, ?2, ?3, 'image/png', 1, ?4)`,
+      [hash, `cd/${hash}.png`, vfsPng.byteLength, Date.now()],
+    );
+    vfsConn.run(
+      `INSERT INTO files (id, sha256, blob_hash, file_name, original_path, size, "type", mime_type, tags_json, is_favorite, status, created_at, updated_at)
+       VALUES ('file_browser_01', ?1, ?1, 'shot.png', '', ?2, 'image', 'image/png', '[]', 0, 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')`,
+      [hash, vfsPng.byteLength],
+    );
+    vfsConn.run(
+      `INSERT INTO files (id, sha256, blob_hash, file_name, original_path, size, "type", mime_type, tags_json, is_favorite, status, created_at, updated_at)
+       VALUES ('file_pdf_01', 'deadbeef11111111111111111111111111111111111111111111111111111111', NULL, 'doc.pdf', '', 32, 'pdf', 'application/pdf', '[]', 0, 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')`,
+      [],
+    );
+
+    slotHost = await createTestHost({
+      plugins: [media],
+      provide: {
+        storage,
+        settings: settings(),
+        // Intentionally point paths.appDataDir to spaceRoot so activeDir != appDataDir!
+        paths: { appDataDir: spaceRoot },
+        vfsDatabase: {
+          getConnSafe: () => vfsConn,
+          blobsDir: () => blobsDir,
+        },
+        nativeOfficeWriter: createOfficeWriter(() => {}),
+      },
+    });
+
+    const spec = {
+      formatVersion: 2,
+      layout: 'standard',
+      title: '活动槽与 VFS 截图回归测试',
+      blocks: [
+        { type: 'image', src: 'notes_assets/_global/note_1/slot.png', caption: 'Slot Asset OK' },
+        { type: 'image', src: 'vfs://file_browser_01', caption: 'VFS Shot OK' },
+        { type: 'image', src: 'vfs://file_pdf_01', alt: 'blocked-pdf' },
+        { type: 'image', src: 'vfs-secret.png', alt: 'blocked-root' },
+        { type: 'image', src: 'notes_assets/evil.svg', alt: 'blocked-svg' },
+        { type: 'image', src: 'notes_assets/escape-link.png', alt: 'blocked-symlink' },
+      ],
+    };
+
+    try {
+      const [xml, names] = unzip(await slotHost.invoke('notes_export_docx', { spec }) as string);
+      const mediaEntries = names.filter((n) => n.startsWith('word/media/') && n.endsWith('.png'));
+      expect(mediaEntries.length).toBe(2);
+      expect(xml).toContain('Slot Asset OK');
+      expect(xml).toContain('VFS Shot OK');
+      expect(xml).toContain('[blocked-pdf]');
+      expect(xml).toContain('[blocked-root]');
+      expect(xml).toContain('[blocked-svg]');
+      expect(xml).toContain('[blocked-symlink]');
+    } finally {
+      fs.rmSync(outsidePng, { force: true });
+    }
+  } finally {
+    await slotHost?.dispose();
+    storage.dispose();
+    fs.rmSync(spaceRoot, { recursive: true, force: true });
+  }
+}, 60_000);
+
+it('[P0-1] rejects 25000x25000 pixel-bomb image headers before RGBA allocation', async () => {
+  // Construct a minimal PNG header (IHDR width=25000, height=25000 -> 625 MP / 2.5 GB RGBA if decoded!)
+  const header = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(header, 0);
+  header.writeUInt32BE(13, 8);
+  header.write('IHDR', 12, 'ascii');
+  header.writeUInt32BE(25_000, 16);
+  header.writeUInt32BE(25_000, 20);
+  header[24] = 8; // bit depth
+  header[25] = 6; // RGBA
+
+  expect(sniffImageDimensions(header)).toEqual({ width: 25_000, height: 25_000 });
+
+  const dataUrl = `data:image/png;base64,${header.toString('base64')}`;
+  const v2Spec = {
+    formatVersion: 2,
+    layout: 'standard',
+    title: 'Pixel Bomb Guard',
+    blocks: [{ type: 'image', data: dataUrl, alt: 'pixel-bomb' }],
+  };
+  const [xml, names] = unzip(await host.invoke('notes_export_docx', { spec: v2Spec }) as string);
+  expect(hasPngMedia(names)).toBe(false);
+  expect(xml).toContain('[pixel-bomb]');
+});
+
+it('[P0-1] sanitizeXml10Text strips 0x00-0x1F, 0x7F, U+FFFE/U+FFFF, and lone surrogates across all DOCX text nodes', async () => {
+  const dirty = 'A\u0000B\u0007C\u000bD\u001fE\u007fF\ufffeG\uffffH\ud800I\udfffJ\uD83E\uDDEAK';
+  expect(sanitizeXml10Text(dirty)).toBe('ABCDEFGHIJ\uD83E\uDDEAK');
+
+  const spec = {
+    formatVersion: 2,
+    layout: 'cornell',
+    locale: 'zh-CN',
+    title: `标题\u0000\u0008\uffff安全`,
+    subtitle: `副标题\u000b\u001f净化`,
+    labels: {
+      pageFooterTemplate: `第 {{current}} 页\u0000\ufffe`,
+    },
+    blocks: [
+      {
+        type: 'heading',
+        level: 1,
+        text: '一、含公式线索标题\u0000',
+        runs: [
+          { text: '一、线索\u0000 ' },
+          { text: 'E = mc^2\u0000', math: true },
+        ],
+      },
+      {
+        type: 'paragraph',
+        text: '正文\u0001\uffff',
+        runs: [{ text: `段落\u0000\u001b\ufffe文本`, bold: true }],
+      },
+      {
+        type: 'callout',
+        calloutType: 'tip',
+        title: `提示\u0000标题`,
+        text: `提示\u0007内容\u007f`,
+      },
+      {
+        type: 'code',
+        lang: `ts\u0000`,
+        text: `const x = 1;\u0000\u0007\nconst y = 2;\uffff`,
+      },
+      {
+        type: 'table',
+        header: true,
+        caption: `表\u00001`,
+        rows: [[`列A\u0000`, `列B\ufffe`], [`值1\u001f`, `值2\u007f`]],
+      },
+    ],
+  };
+
+  const b64 = await host.invoke('notes_export_docx', { spec }) as string;
+  const entries = readZipEntries(Buffer.from(b64, 'base64'))!;
+  for (const entry of entries) {
+    if (!entry.name.endsWith('.xml')) continue;
+    const xmlText = entry.bytes.toString('utf8');
+    // Zero XML 1.0 illegal control characters or U+FFFE/FFFF in any emitted XML entry
+    // eslint-disable-next-line no-control-regex
+    expect(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\ufffe\uffff]/.test(xmlText)).toBe(false);
+  }
+  const docXml = entries.find((e) => e.name === 'word/document.xml')!.bytes.toString('utf8');
+  expect(docXml).toContain('标题安全');
+  expect(docXml).toContain('段落文本');
+  expect(docXml).toContain('<m:oMath');
+
+  // Direct in-memory call also strips lone UTF-16 surrogates (`\ud800`, `\udfff`) before Packer runs
+  const loneSurrogateB64 = await notesExportDocx(
+    {
+      formatVersion: 2,
+      layout: 'standard',
+      title: `孤立代理\ud800标题\udfff完成`,
+      blocks: [{ type: 'paragraph', text: `正文\ud800片段\udfff正常` }],
+    },
+    {
+      imageAsBase64: async () => '',
+      writer: () => createOfficeWriter(() => {}),
+      warn: () => undefined,
+    },
+  );
+  const [loneXml] = unzip(loneSurrogateB64);
+  expect(loneXml).toContain('孤立代理标题完成');
+  expect(loneXml).toContain('正文片段正常');
+});

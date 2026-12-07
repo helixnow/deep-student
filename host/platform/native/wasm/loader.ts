@@ -66,6 +66,7 @@ async function execute(preopens: Record<string, string>, stderrPath: string, sig
   if (signal?.aborted) throw new WasmCancelledError();
   const gate = hold === null ? null : new Int32Array(new SharedArrayBuffer(4));
   const worker = new Worker(workerUrl, {
+    execArgv: ['--disable-warning=ExperimentalWarning'],
     workerData: { module: compiled, preopens, stderrPath, ...(hold === null ? {} : { hold: { call: hold.call, nth: hold.nth, gate } }) },
   });
   let failure: Error | undefined;
@@ -175,6 +176,7 @@ function startSyncRunner(): SyncRunner {
   const { port1, port2 } = new MessageChannel();
   const flag = new Int32Array(new SharedArrayBuffer(8));
   const worker = new Worker(workerUrl, {
+    execArgv: ['--disable-warning=ExperimentalWarning'],
     workerData: { sync: { port: port2, flag, wasmPath: fileURLToPath(wasmPath) } },
     transferList: [port2],
     resourceLimits: { stackSizeMb: SYNC_STACK_MB },

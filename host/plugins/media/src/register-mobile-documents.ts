@@ -29,12 +29,13 @@ import type { VfsDatabase } from '../../vfs/api.ts';
 import type { DocsService } from '../api.ts';
 import { recentDocumentTasks } from './document-tasks.ts';
 import { compressImage } from './compress-image.ts';
+import { resolveVfsImageLookup } from '../repository/textbook-files.ts';
 
 const MAX_DOCUMENT_BYTES = 50 * 1024 * 1024;
 const MAX_DOCUMENT_XML_BYTES = 16 * 1024 * 1024;
 const IMAGE_MIME: Record<string, string> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
-  '.webp': 'image/webp', '.bmp': 'image/bmp',
+  '.webp': 'image/webp', '.bmp': 'image/bmp', '.heic': 'image/heic', '.heif': 'image/heif',
 };
 
 function checkSize(bytes: Uint8Array) {
@@ -162,13 +163,50 @@ export function registerMobileDocuments(ctx: Context) {
   } satisfies Partial<DocsService>;
   ctx.reflect.provide('docs', docs);
   const readNoteImage = async (src: string) => {
-    // Only note assets, never an arbitrary file encoded into the exported document.
-    if (!src.startsWith('notes_assets/')) throw new Error('Expected a note asset path');
-    const relative = src.slice('notes_assets/'.length);
-    const mime = IMAGE_MIME[posix.extname(relative).toLowerCase()];
-    if (!mime) throw new Error('Unsupported note image format');
-    const scope = files().scope(posix.join(ctx.storage.locations.activeDir, 'notes_assets'));
-    return `data:${mime};base64,${toBase64(await scope.readBytes(relative, { maxBytes: 16 * 1024 * 1024 }))}`;
+    const trimmed = src.trim();
+    const vfsMatch = /^vfs:\/\/([A-Za-z0-9._-]{1,128})$/i.exec(trimmed);
+    if (vfsMatch !== null) {
+      const database = ctx.get('vfsDatabase') as VfsDatabase | undefined;
+      if (!database) throw new Error('VFS database not configured');
+      const record = resolveVfsImageLookup(database.getConnSafe(), vfsMatch[1]!);
+      if (!record) throw new Error(`VFS image not found: ${vfsMatch[1]}`);
+      const allowedMimes = new Set(Object.values(IMAGE_MIME));
+      const explicitMime = (record.mimeType ?? record.blobMimeType ?? '').trim().toLowerCase();
+      const mime = allowedMimes.has(explicitMime)
+        ? explicitMime
+        : IMAGE_MIME[posix.extname(record.blobRelativePath ?? record.fileName).toLowerCase()];
+      if (!mime) throw new Error('Unsupported VFS note image format');
+      if (record.blobRelativePath !== null) {
+        const rel = record.blobRelativePath.replaceAll('\\', '/');
+        if (rel === '' || rel.startsWith('/') || rel.split('/').includes('..')) {
+          throw new Error('Unsafe VFS blob relative path');
+        }
+        const bytes = await files().scope(database.blobsDir()).readBytes(rel, { maxBytes: MAX_DOCUMENT_BYTES });
+        return `data:${mime};base64,${toBase64(bytes)}`;
+      }
+      if (record.inlineData !== null) {
+        if (record.inlineData.length > Math.ceil(MAX_DOCUMENT_BYTES / 3) * 4 + 64) {
+          throw new Error('VFS inline image exceeds 50 MB limit');
+        }
+        return record.inlineData.startsWith('data:')
+          ? record.inlineData
+          : `data:${mime};base64,${record.inlineData}`;
+      }
+      throw new Error(`Empty VFS image content: ${vfsMatch[1]}`);
+    }
+
+    // Only note assets or app images inside activeDir, never an arbitrary file encoded into the exported document.
+    const raw = decodeURIComponent(trimmed.replace(/^(?:asset|tauri|file):\/\/(?:localhost)?/, ''));
+    const active = ctx.storage.locations.activeDir;
+    const resolved = posix.isAbsolute(raw) ? posix.normalize(raw) : posix.join(active, raw);
+    const local = posix.relative(active, resolved);
+    const [root, ...parts] = local.split('/');
+    const mime = IMAGE_MIME[posix.extname(resolved).toLowerCase()];
+    if (!root || !['notes_assets', 'images'].includes(root) || parts.length === 0 || parts.includes('..') || !mime) {
+      throw new Error('Expected a note asset or app image path');
+    }
+    const scope = files().scope(posix.join(active, root));
+    return `data:${mime};base64,${toBase64(await scope.readBytes(parts.join('/'), { maxBytes: MAX_DOCUMENT_BYTES }))}`;
   };
   ctx.commands.register<Commands['get_image_as_base64']['args'], string>('get_image_as_base64',
     async ({ relativePath }) => {

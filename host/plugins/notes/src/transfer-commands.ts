@@ -13,7 +13,7 @@ import { exportNotes, exportSingle, importNotes } from '../repository/exporter.t
 import type { ExportSummary, ImportProgress } from '../repository/exporter.ts';
 import { notesLog } from '../repository/log.ts';
 import {
-  exportFailure, importConflictStrategy, errorMessage, materializeLocalImportPath,
+  exportFailure, importConflictStrategy, errorMessage, materializeImportSource,
 } from './command-utils.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 
@@ -162,22 +162,26 @@ export async function importAll(
 ): Promise<Commands['notes_import']['result']> {
   try {
     // cmd/notes.rs: `unified_file_manager::ensure_local_path`.
-    const filePath = materializeLocalImportPath(request.file_path);
-    const summary = await importNotes({
-      conn: ctx.conn,
-      settings: ctx.settings,
-      baseDir: ctx.baseDir,
-      filePath,
-      conflictStrategy: importConflictStrategy(request.conflict_strategy),
-      ...(ctx.onProgress === undefined ? {} : { onProgress: ctx.onProgress }),
-    });
-    return {
-      subject_count: summary.subject_count,
-      note_count: summary.note_count,
-      attachment_count: summary.attachment_count,
-      skipped_count: summary.skipped_count,
-      overwritten_count: summary.overwritten_count,
-    };
+    const source = materializeImportSource(request.file_path);
+    try {
+      const summary = await importNotes({
+        conn: ctx.conn,
+        settings: ctx.settings,
+        baseDir: ctx.baseDir,
+        filePath: source.path,
+        conflictStrategy: importConflictStrategy(request.conflict_strategy),
+        ...(ctx.onProgress === undefined ? {} : { onProgress: ctx.onProgress }),
+      });
+      return {
+        subject_count: summary.subject_count,
+        note_count: summary.note_count,
+        attachment_count: summary.attachment_count,
+        skipped_count: summary.skipped_count,
+        overwritten_count: summary.overwritten_count,
+      };
+    } finally {
+      source.dispose();
+    }
   } catch (error) {
     return exportFailure(error);
   }

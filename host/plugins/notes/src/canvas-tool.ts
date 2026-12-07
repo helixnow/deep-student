@@ -29,7 +29,7 @@ import type {
   AcrBridgeLogger, BridgeEventBus, WorkbenchGateEnvironment,
 } from '../../agent-skills/api.ts';
 import { notesAgentBridge } from './agent-bridge.ts';
-import { replaceContent } from './canvas-commands.ts';
+import { replaceContent, resolveMarkdownSectionOffsets } from './canvas-commands.ts';
 import type { CanvasNativeRegex } from './canvas-commands.ts';
 
 export const canvasToolNames = {
@@ -635,17 +635,59 @@ export class CanvasToolExecutor {
       let appliedSuggestionCount = 0;
 
       const resolvedFindings = parsedFindings.map((finding) => {
-        const sectionMatched = finding.section === null || readMarkdownSection(body, finding.section) !== null;
-        const quoteOffset = finding.quotedText !== null ? body.indexOf(finding.quotedText) : -1;
+        const sectionOffsets = finding.section !== null
+          ? resolveMarkdownSectionOffsets(body, finding.section)
+          : null;
+        const sectionMatched = finding.section === null || sectionOffsets !== null;
+        let quoteOffset = -1;
+        if (finding.quotedText !== null) {
+          if (finding.section === null) {
+            quoteOffset = body.indexOf(finding.quotedText);
+          } else if (sectionOffsets !== null) {
+            const bodySlice = body.slice(sectionOffsets.bodyStart, sectionOffsets.end);
+            const bodyLocalIdx = bodySlice.indexOf(finding.quotedText);
+            if (bodyLocalIdx >= 0) {
+              quoteOffset = sectionOffsets.bodyStart + bodyLocalIdx;
+            } else if (rustTrim(finding.quotedText).startsWith('#')) {
+              const fullSlice = body.slice(sectionOffsets.headingStart, sectionOffsets.end);
+              const fullLocalIdx = fullSlice.indexOf(finding.quotedText);
+              if (fullLocalIdx >= 0) {
+                quoteOffset = sectionOffsets.headingStart + fullLocalIdx;
+              }
+            }
+          }
+        }
         const anchorMatched = finding.quotedText !== null ? quoteOffset >= 0 : sectionMatched;
         if (
           !baselineOutdated
+          && anchorMatched
           && finding.quotedText !== null
           && finding.suggestedReplacement !== null
-          && candidateMarkdown.includes(finding.quotedText)
         ) {
-          candidateMarkdown = candidateMarkdown.replace(finding.quotedText, finding.suggestedReplacement);
-          appliedSuggestionCount += 1;
+          const replacement = finding.suggestedReplacement;
+          if (finding.section !== null) {
+            const candOffsets = resolveMarkdownSectionOffsets(candidateMarkdown, finding.section);
+            if (candOffsets !== null) {
+              const candBodySlice = candidateMarkdown.slice(candOffsets.bodyStart, candOffsets.end);
+              if (candBodySlice.includes(finding.quotedText)) {
+                candidateMarkdown = candidateMarkdown.slice(0, candOffsets.bodyStart)
+                  + candBodySlice.replace(finding.quotedText, () => replacement)
+                  + candidateMarkdown.slice(candOffsets.end);
+                appliedSuggestionCount += 1;
+              } else if (rustTrim(finding.quotedText).startsWith('#')) {
+                const candFullSlice = candidateMarkdown.slice(candOffsets.headingStart, candOffsets.end);
+                if (candFullSlice.includes(finding.quotedText)) {
+                  candidateMarkdown = candidateMarkdown.slice(0, candOffsets.headingStart)
+                    + candFullSlice.replace(finding.quotedText, () => replacement)
+                    + candidateMarkdown.slice(candOffsets.end);
+                  appliedSuggestionCount += 1;
+                }
+              }
+            }
+          } else if (candidateMarkdown.includes(finding.quotedText)) {
+            candidateMarkdown = candidateMarkdown.replace(finding.quotedText, () => replacement);
+            appliedSuggestionCount += 1;
+          }
         }
         return {
           id: finding.id,

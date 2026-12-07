@@ -121,6 +121,14 @@ function validateTitle(title: string): void {
   }
 }
 
+export const MAX_NOTE_CONTENT_BYTES = 64 * 1024 * 1024;
+
+function validateContent(content: string): void {
+  if (utf8ByteLength(content) > MAX_NOTE_CONTENT_BYTES) {
+    invalidParam('content', '笔记正文超出最大体积限制（最多 64 MB）');
+  }
+}
+
 function validateTags(tags: readonly string[]): void {
   if (tags.length > 100) invalidParam('tags', '标签数量超出上限（最多 100 个）');
   for (const tag of tags) {
@@ -692,6 +700,7 @@ export const noteRepository = {
     noteId = `note_${nanoid(10)}`,
   ): VfsNote {
     validateTitle(params.title);
+    validateContent(params.content);
     const tags = params.tags ?? [];
     validateTags(tags);
     const normalizedProps = params.props !== undefined && params.props !== null
@@ -758,6 +767,7 @@ export const noteRepository = {
 
   updateNoteWithFormat(conn: SqlExecutor, id: string, params: UpdateNoteParams, formatUpgrade: import('../api.ts').NoteFormat | null, capabilities: readonly string[] = []): VfsNote {
     if (params.title !== undefined && params.title !== null) validateTitle(params.title);
+    if (params.content !== undefined && params.content !== null) validateContent(params.content);
     if (params.tags !== undefined && params.tags !== null) validateTags(params.tags);
     try {
       conn.exec('SAVEPOINT update_note');
@@ -1060,16 +1070,21 @@ export const noteRepository = {
     // 与保存路径共用同一写屏障：活动编辑租约（或冻结中的写屏障）下拒绝软删除，
     // 否则正在编辑的草稿会被静默删除。
     checkLeaseWrite(executor, id);
-    const now = toRfc3339Opts(nowEpochNanos(), 'Millis', true);
     let foundOrDeleted = false;
     executor.exec('SAVEPOINT delete_note');
     try {
-      const changed = executor.run('UPDATE notes SET deleted_at=?1, updated_at=?1 WHERE id=?2 AND deleted_at IS NULL', [now, id]).changes;
-      if (changed > 0) {
-        disableNoteUnits(executor, id);
+      const current = executor.get<{ updated_at: string; deleted_at: string | null }>(
+        'SELECT updated_at, deleted_at FROM notes WHERE id=?1', [id]);
+      if (current !== undefined) {
         foundOrDeleted = true;
-      } else {
-        foundOrDeleted = executor.get<{ present: number }>('SELECT 1 AS present FROM notes WHERE id=?1', [id]) !== undefined;
+        if (current.deleted_at === null) {
+          const nextTs = nextUpdatedAt(current.updated_at);
+          const changed = executor.run(
+            'UPDATE notes SET deleted_at=?1, updated_at=?1 WHERE id=?2 AND deleted_at IS NULL',
+            [nextTs, id],
+          ).changes;
+          if (changed > 0) disableNoteUnits(executor, id);
+        }
       }
       executor.exec('RELEASE delete_note');
     } catch (error) {
@@ -1128,13 +1143,16 @@ export const noteRepository = {
     executor.exec('SAVEPOINT delete_note_with_folder_item');
     try {
       checkLeaseWrite(executor, id);
-      const now = toRfc3339Opts(nowEpochNanos(), 'Millis', true);
-      const changed = executor.run('UPDATE notes SET deleted_at=?1, updated_at=?1 WHERE id=?2 AND deleted_at IS NULL', [now, id]).changes;
-      if (changed === 0 && executor.get<{ present: number }>('SELECT 1 AS present FROM notes WHERE id=?1', [id]) === undefined) {
+      const current = executor.get<{ updated_at: string; deleted_at: string | null }>(
+        'SELECT updated_at, deleted_at FROM notes WHERE id=?1', [id]);
+      if (current === undefined) {
         notFound('Note', id);
       }
-      const nowStr = toRfc3339Opts(nowEpochNanos(), 'Millis', true);
-      vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.softDeleteNoteMembershipsWithConn(executor, id, nowStr, Date.now()));
+      const nextTs = nextUpdatedAt(current.updated_at);
+      if (current.deleted_at === null) {
+        executor.run('UPDATE notes SET deleted_at=?1, updated_at=?1 WHERE id=?2 AND deleted_at IS NULL', [nextTs, id]);
+      }
+      vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.softDeleteNoteMembershipsWithConn(executor, id, nextTs, Date.now()));
       disableNoteUnits(executor, id);
       notesLog.debug(`[VFS::NoteRepo] Soft deleted note ${id} and its folder_items`);
       executor.exec('RELEASE delete_note_with_folder_item');
@@ -1162,10 +1180,10 @@ export const noteRepository = {
   },
 
   restoreNoteWithConn(conn: SqlExecutor, id: string): void {
-    const now = toRfc3339Opts(nowEpochNanos(), 'Millis', true);
     const nowMs = Date.now();
     const note = this.getNoteIncludingDeleted(id, conn);
     if (note === null) notFound('Note', id);
+    const now = nextUpdatedAt(note.updatedAt);
     noteRevisionRepository.snapshot(conn, id, 'baseline');
     let restoredTitle: string | null = null;
     for (let index = 0; index < 1000; index += 1) {
@@ -1277,8 +1295,12 @@ export const noteRepository = {
   },
 
   setFavorite(id: string, favorite: boolean, conn?: SqlExecutor): void {
-    connection(conn).run('UPDATE notes SET is_favorite=?1, updated_at=?2 WHERE id=?3',
-      [favorite ? 1 : 0, toRfc3339Opts(nowEpochNanos(), 'Millis', true), id]);
+    const executor = connection(conn);
+    const current = executor.get<{ updated_at: string }>('SELECT updated_at FROM notes WHERE id=?1', [id]);
+    if (current === undefined) return;
+    const nextTs = nextUpdatedAt(current.updated_at);
+    executor.run('UPDATE notes SET is_favorite=?1, updated_at=?2 WHERE id=?3',
+      [favorite ? 1 : 0, nextTs, id]);
   },
 
   listDeletedNotes(limit: number, offset: number, conn?: SqlExecutor): VfsNote[] {

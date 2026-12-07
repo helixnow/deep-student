@@ -25,6 +25,9 @@ import {
 } from '../../../platform/time/index.ts';
 import { isRustWhitespace, rustTrim, truncateUtf8 } from '../../../platform/util/index.ts';
 export const MAX_IMPORT_TEXT_BYTES = 64 * 1024 * 1024;
+export const MAX_TOTAL_ARCHIVE_TEXT_BYTES = 256 * 1024 * 1024;
+export const MAX_IMPORT_ARCHIVE_FILE_BYTES = 512 * 1024 * 1024;
+export const MAX_ARCHIVE_ENTRIES = 20_000;
 
 export class NotesExporterError extends Error {
   readonly kind: 'validation' | 'filesystem' | 'database' | 'internal';
@@ -103,6 +106,7 @@ export interface DocumentArchive {
 export interface AttachmentInternal {
   relative_path: string;
   absolute_path: string;
+  inline_bytes?: Uint8Array;
 }
 
 export interface SubjectBundle {
@@ -184,6 +188,7 @@ export function isPathTraversal(path: string): boolean {
 }
 
 export function isUnsafeArchiveRelative(path: string): boolean {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(path)) return true;
   const normalized = path.replaceAll('\\', '/');
   if (normalized.length === 0) return true;
   if (normalized.startsWith('/') || normalized.startsWith('//')) return true;
@@ -191,7 +196,7 @@ export function isUnsafeArchiveRelative(path: string): boolean {
   if (first.length >= 2 && first[1] === ':') return true;
   if (isPathTraversal(normalized)) return true;
   for (const segment of normalized.split('/')) {
-    if (segment.length === 0 || segment === '..') return true;
+    if (segment.length === 0 || segment === '.' || segment === '..') return true;
   }
   return false;
 }
@@ -237,6 +242,27 @@ export function collectPropsAssets(props: unknown, paths: Set<string>): void {
     for (const value of props) collectPropsAssets(value, paths);
   } else if (props !== null && typeof props === 'object') {
     for (const value of Object.values(props as Record<string, unknown>)) collectPropsAssets(value, paths);
+  }
+}
+
+export function extractVfsImageUris(content: string): Set<string> {
+  const result = new Set<string>();
+  for (const matched of content.matchAll(/vfs:\/\/[A-Za-z0-9._-]{1,128}/gi)) {
+    const uri = matched[0];
+    const nextChar = content[matched.index! + uri.length] ?? '';
+    if (nextChar === '/' || nextChar === '\\') continue;
+    result.add(uri);
+  }
+  return result;
+}
+
+export function collectPropsVfsImageUris(props: unknown, uris: Set<string>): void {
+  if (typeof props === 'string') {
+    for (const uri of extractVfsImageUris(props)) uris.add(uri);
+  } else if (Array.isArray(props)) {
+    for (const value of props) collectPropsVfsImageUris(value, uris);
+  } else if (props !== null && typeof props === 'object') {
+    for (const value of Object.values(props as Record<string, unknown>)) collectPropsVfsImageUris(value, uris);
   }
 }
 
