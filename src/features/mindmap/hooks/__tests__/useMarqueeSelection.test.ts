@@ -116,4 +116,34 @@ describe('useMarqueeSelection', () => {
     result.current.onSelectionChange({ nodes: [], edges: [] });
     expect(api.getState().setSelection).toHaveBeenCalledWith([]);
   });
+
+  it('[P1-3] selectByWorldRect honors measured.width (rfMeasuredRef) over stale estimated width', () => {
+    const api = mockStoreApi([]);
+    const layoutRoot = {
+      id: 'root',
+      text: 'Root',
+      children: [{ id: 'wide_latex', text: 'LaTeX Wide Node', children: [] }],
+    };
+    const enrichedNodes = [
+      { id: 'root', position: { x: 0, y: 0 }, width: 80, height: 40 },
+      {
+        id: 'wide_latex',
+        position: { x: 100, y: 0 },
+        width: 100,
+        height: 36,
+        measured: { width: 280, height: 44 },
+      },
+    ];
+
+    const { result } = renderHook(() =>
+      useMarqueeSelection(api, {
+        layoutRoot,
+        layoutNodes: enrichedNodes,
+      }),
+    );
+
+    const hitIds = result.current.selectByWorldRect({ x: 240, y: 5, width: 80, height: 25 });
+    expect(hitIds).toEqual(['wide_latex']);
+    expect(api.getState().selection).toEqual(['wide_latex']);
+  });
 });

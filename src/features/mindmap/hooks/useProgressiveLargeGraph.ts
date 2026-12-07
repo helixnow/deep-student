@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Edge, Node } from '@xyflow/react';
+import {
+  queryCrossViewportEdgeVisibility,
+  queryVisibleSubtreeNodeIds,
+  type SubtreeSpatialIndex,
+} from '../utils/layout/subtreeCulling';
 
 export const LARGE_GRAPH_PROGRESSIVE_THRESHOLD = 120;
 export const LARGE_GRAPH_INITIAL_BATCH = 40;
@@ -21,6 +26,8 @@ export interface UseProgressiveLargeGraphOptions {
   priorityBounds?: LayoutNodesBounds | null;
   /** 必须首帧立即可见的锚定节点 ID（如编辑节点、焦点节点、引用定位目标） */
   pinnedNodeIds?: readonly (string | null | undefined)[];
+  /** 可选 BVH 子树空间索引（提供时首帧视口筛选从 O(N) 线性扫描升级为 O(log_k N + K) 层次剪枝） */
+  spatialIndex?: SubtreeSpatialIndex | null;
 }
 
 export interface ProgressiveLargeGraphResult {
@@ -148,12 +155,28 @@ function buildProgressiveSchedule(
   edges: Edge[],
   priorityBounds: LayoutNodesBounds | null | undefined,
   pinnedSet: ReadonlySet<string>,
+  spatialIndex?: SubtreeSpatialIndex | null,
 ): PreparedProgressiveSchedule {
   const count = nodes.length;
-  const tier0: Node[] = [];
-  const tier1: Node[] = [];
-  const tier2: Node[] = [];
+  const nodeById = new Map<string, Node>();
+  for (let i = 0; i < count; i += 1) {
+    nodeById.set(nodes[i]!.id, nodes[i]!);
+  }
+
+  // 优先走 BVH O(log_k N + K) 视锥剪枝获取视口可见节点；无空间索引时回退单趟 AABB 检测
+  const bvhVisibleIds: Set<string> | null =
+    priorityBounds && spatialIndex
+      ? queryVisibleSubtreeNodeIds(spatialIndex, priorityBounds, { pinnedIds: pinnedSet })
+      : null;
+
+  // 跨视口弯曲关联线 & 鱼骨斜肋保护：若控制点弧线或斜肋横穿视口，两端节点同步并入首帧批次
+  const crossViewportEdgeEndpoints: ReadonlySet<string> | null = priorityBounds
+    ? queryCrossViewportEdgeVisibility(edges, nodeById, priorityBounds).endpointIds
+    : null;
+
+  const tier0Ids = new Set<string>();
   let hasExplicitTier = false;
+  const levels = new Int16Array(count);
 
   for (let i = 0; i < count; i += 1) {
     const node = nodes[i]!;
@@ -163,15 +186,42 @@ function buildProgressiveSchedule(
         ? 0
         : typeof rawLevel === 'number'
           ? rawLevel
-          : undefined;
-    if (level !== undefined) hasExplicitTier = true;
+          : -1;
+    levels[i] = level;
+    if (level >= 0) hasExplicitTier = true;
 
     const isPinned = pinnedSet.has(node.id);
-    const inPriorityBounds = priorityBounds ? isNodeIntersectingBounds(node, priorityBounds) : false;
+    const inPriorityBounds = priorityBounds
+      ? bvhVisibleIds
+        ? bvhVisibleIds.has(node.id)
+        : isNodeIntersectingBounds(node, priorityBounds)
+      : false;
+    const inCrossEdge = crossViewportEdgeEndpoints ? crossViewportEdgeEndpoints.has(node.id) : false;
 
-    if (isPinned || inPriorityBounds || (level !== undefined && level <= 2)) {
+    if (isPinned || inPriorityBounds || inCrossEdge || (level >= 0 && level <= 2)) {
+      tier0Ids.add(node.id);
+    }
+  }
+
+  // 防断头线：若视口内子节点已进入 tier0，将其直接父节点一并提升进 tier0，确保首帧入边完整闭合
+  if (tier0Ids.size > 0 && tier0Ids.size < count) {
+    for (let i = 0; i < edges.length; i += 1) {
+      const edge = edges[i]!;
+      if (tier0Ids.has(edge.target) && !tier0Ids.has(edge.source) && nodeById.has(edge.source)) {
+        tier0Ids.add(edge.source);
+      }
+    }
+  }
+
+  const tier0: Node[] = [];
+  const tier1: Node[] = [];
+  const tier2: Node[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const node = nodes[i]!;
+    const level = levels[i]!;
+    if (tier0Ids.has(node.id)) {
       tier0.push(node);
-    } else if (level !== undefined && level <= 4) {
+    } else if (level >= 0 && level <= 4) {
       tier1.push(node);
     } else {
       tier2.push(node);
@@ -231,7 +281,7 @@ export function useProgressiveLargeGraph(
   edges: Edge[],
   options: UseProgressiveLargeGraphOptions,
 ): ProgressiveLargeGraphResult {
-  const { enabled = true, resetKey, priorityBounds = null, pinnedNodeIds } = options;
+  const { enabled = true, resetKey, priorityBounds = null, pinnedNodeIds, spatialIndex = null } = options;
   const shouldStage = enabled && nodes.length > LARGE_GRAPH_PROGRESSIVE_THRESHOLD;
 
   const pinnedKey = useMemo(() => {
@@ -281,8 +331,9 @@ export function useProgressiveLargeGraph(
       edges,
       lockedPriorityBoundsRef.current,
       pinnedSet,
+      spatialIndex,
     );
-  }, [isComplete, nodes, edges, pinnedSet]);
+  }, [isComplete, nodes, edges, pinnedSet, spatialIndex]);
 
   const effectiveLimit = schedule
     ? Math.min(nodes.length, Math.max(visibleLimit, schedule.initialBatchCount))

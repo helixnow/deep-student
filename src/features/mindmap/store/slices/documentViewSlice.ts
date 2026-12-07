@@ -7,7 +7,7 @@ import { findNodeById } from '../../utils/node/find';
 import { flattenOutlineTree, resolveSearchPathIds } from '../../utils/searchFilter';
 import { mergeMindMapViewport } from '../../utils/viewport';
 import type { MindMapViewportView, MindMapStoreState } from '../mindmapStoreTypes';
-import { buildNodeIndex } from '../mindmapStoreHelpers';
+import { getCachedNodeIndex } from '../mindmapStoreHelpers';
 import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
 
 export const createDocumentViewSlice: MindMapSliceCreator<
@@ -29,8 +29,31 @@ export const createDocumentViewSlice: MindMapSliceCreator<
       const current = get();
       pushHistory(current.document, captureUiSnapshot(current));
       rt.lastCoalesce = null;
+      rt.autoFoldedNodeIds.clear();
+      const nextNodeById = getCachedNodeIndex(doc.root).nodeById;
       set((state) => {
         state.document = doc;
+        state.selection = state.selection.filter((id) => nextNodeById.has(id));
+        if (state.selectionAnchorId && !nextNodeById.has(state.selectionAnchorId)) {
+          state.selectionAnchorId = null;
+        }
+        if (state.editingNodeId && !nextNodeById.has(state.editingNodeId)) {
+          state.editingNodeId = null;
+        }
+        if (state.editingNoteNodeId && !nextNodeById.has(state.editingNoteNodeId)) {
+          state.editingNoteNodeId = null;
+        }
+        if (state.viewRootId && (!nextNodeById.has(state.viewRootId) || state.viewRootId === doc.root.id)) {
+          state.viewRootId = null;
+        }
+        if (!state.focusedNodeId || !nextNodeById.has(state.focusedNodeId)) {
+          state.focusedNodeId = doc.root.id;
+        }
+        for (const id of Object.keys(state.measuredNodeHeights)) {
+          if (!nextNodeById.has(id)) {
+            delete state.measuredNodeHeights[id];
+          }
+        }
         state.isDirty = true;
         state._documentVersion += 1;
       });
@@ -64,8 +87,8 @@ export const createDocumentViewSlice: MindMapSliceCreator<
 
     // 分支专注根（大纲/画布共享）
     setViewRootId: (nodeId: string | null) => {
+      const nodeIndex = getCachedNodeIndex(get().document.root);
       set((state) => {
-        const nodeIndex = buildNodeIndex(state.document.root);
         if (!nodeId) {
           state.viewRootId = null;
         } else if (nodeId === state.document.root.id) {

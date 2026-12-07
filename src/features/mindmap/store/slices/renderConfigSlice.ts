@@ -46,7 +46,7 @@ export const createRenderConfigSlice: MindMapSliceCreator<
   | 'getRenderConfig'
   | 'setReactFlowGetter'
 > = (set, get, rt) => {
-  const { measuredHeightsQueue, flushMeasuredNodeHeights, applyRenderConfigChange } = rt;
+  const { queueMeasuredNodeHeight, applyRenderConfigChange } = rt;
 
   return {
     // 设置布局
@@ -130,29 +130,9 @@ export const createRenderConfigSlice: MindMapSliceCreator<
       });
     },
 
-    // 记录节点实测高度
-    setMeasuredNodeHeight: (nodeId: string, height: number) => {
-      if (!nodeId || !Number.isFinite(height) || height <= 0) {
-        return;
-      }
-      measuredHeightsQueue.set(nodeId, height);
-      const now = Date.now();
-      if (rt.measuredFirstQueuedAt === null) {
-        rt.measuredFirstQueuedAt = now;
-      }
-      const burst =
-        measuredHeightsQueue.size > 30 || Object.keys(get().measuredNodeHeights).length > 80;
-      if (rt.measuredFlushTimer) {
-        if (!burst || now - rt.measuredFirstQueuedAt >= 250) {
-          return;
-        }
-        clearTimeout(rt.measuredFlushTimer);
-      }
-      const delayMs = burst ? 100 : 16;
-      rt.measuredFlushTimer = setTimeout(() => {
-        rt.measuredFlushTimer = null;
-        flushMeasuredNodeHeights();
-      }, delayMs);
+    // 记录节点实测高度（统一委托 runtime 守卫入队，兼顾 Math.round 与 expectedHeight ±1px 去抖）
+    setMeasuredNodeHeight: (nodeId: string, height: number, expectedHeight?: number) => {
+      queueMeasuredNodeHeight(nodeId, height, expectedHeight);
     },
 
     // 应用预设（D1：同 setLayoutId，需持久化渲染配置）

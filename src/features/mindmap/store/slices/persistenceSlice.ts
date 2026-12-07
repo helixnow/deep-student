@@ -8,7 +8,12 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
 import type { MindMapConflictSnapshot } from '../mindmapStoreTypes';
 import { normalizeStyleId } from '../mindmapStoreHelpers';
-import { removeDraftFromStorage } from '../mindmapDraftStorage';
+import {
+  readConflictSnapshot,
+  removeConflictSnapshot,
+  removeDraftFromStorage,
+  writeConflictSnapshot,
+} from '../mindmapDraftStorage';
 import { syncMindMapAnchorEdges } from '../../utils/excerptIngest';
 import {
   cancelPendingMindMapInteropSync,
@@ -19,6 +24,7 @@ import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
 export const createPersistenceSlice: MindMapSliceCreator<
   | 'save'
   | 'restoreConflictSnapshot'
+  | 'saveConflictAsCopy'
   | 'dismissConflictSnapshot'
   | 'markDirty'
   | 'saveDraftSync'
@@ -27,6 +33,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
     MAX_SAVE_AUTO_RETRIES,
     SAVE_RETRY_BASE_DELAY_MS,
     lastDraftVersionByMindmap,
+    stripTransientAutoFolds,
     persistDraftNow,
     scheduleDraftPersist,
     captureUiSnapshot,
@@ -79,10 +86,11 @@ export const createPersistenceSlice: MindMapSliceCreator<
           spacingTier: savingSpacingTier,
           taperedEdges: savingTaperedEdges,
         } = get();
+        const cleanDocument = stripTransientAutoFolds(document);
         const docWithViewState = {
-          ...document,
+          ...cleanDocument,
           meta: {
-            ...document.meta,
+            ...cleanDocument.meta,
             lastFocusId: focusedNodeId || undefined,
             updatedAt: new Date().toISOString(),
             renderConfig: {
@@ -109,6 +117,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
         });
         if (rt.documentGeneration !== savingGeneration || get().mindmapId !== savingMindmapId) return true;
 
+        removeConflictSnapshot(savingMindmapId);
         set((state) => {
           state.isSaving = false;
           state.lastSavedAt = Date.now();
@@ -125,8 +134,8 @@ export const createPersistenceSlice: MindMapSliceCreator<
 
         // 出处反向链接与闪卡投影：取消防抖挂起并按已保存文档立即对账（无内核 / IPC 时静默跳过，永不影响保存结果）
         cancelPendingMindMapInteropSync(savingMindmapId);
-        syncMindMapAnchorEdges(savingMindmapId, document.root, { styleId: savingStyleId });
-        reconcileMindMapProjectedFlashcards(savingMindmapId, document.root);
+        syncMindMapAnchorEdges(savingMindmapId, cleanDocument.root, { styleId: savingStyleId });
+        reconcileMindMapProjectedFlashcards(savingMindmapId, cleanDocument.root);
 
         // 保存成功：重置自动重试计数
         rt.saveRetryCount = 0;
@@ -165,14 +174,14 @@ export const createPersistenceSlice: MindMapSliceCreator<
               ? error.message
               : '';
 
-        // M-074 / A6-24: 冲突时自动重载服务端版本，并暂存本地未保存编辑供"恢复我的修改"
+        // M-074 / A6-24: 冲突时先将本地编辑写入独立持久化冲突槽（严禁在 loadMindMap 成功前清本地草稿），
+        // 再重载服务端版本并提供「恢复覆盖 / 另存为副本(Keep Both) / 放弃」完整闭环
         if (errorMessage.includes('MINDMAP_UPDATE_CONFLICT')) {
           rt.saveRetryCount = 0;
-          // A6-24: 先捕获冲突前的本地文档快照（含视图/渲染配置），避免被服务端重载静默覆盖
           const localSnapshot: MindMapConflictSnapshot | null = savingMindmapId
             ? {
                 mindmapId: savingMindmapId,
-                document: get().document,
+                document: stripTransientAutoFolds(get().document),
                 currentView: get().currentView,
                 focusedNodeId: get().focusedNodeId,
                 layoutId: get().layoutId,
@@ -183,17 +192,17 @@ export const createPersistenceSlice: MindMapSliceCreator<
                 taperedEdges: get().taperedEdges,
               }
             : null;
-          // 清除过期本地草稿，避免 loadMindMap 恢复出冲突的旧版本
-          if (savingMindmapId) {
-            removeDraftFromStorage(savingMindmapId);
+          if (localSnapshot) {
+            writeConflictSnapshot(localSnapshot);
           }
-          // 自动重新加载服务端最新版本
+          // 自动重新加载服务端最新版本（仅在 loadMindMap 成功后才清理旧草稿槽）
           if (get().mindmapId === savingMindmapId) {
             const reloadSeq = get()._loadSeq + 1;
             try {
               await get().loadMindMap(savingMindmapId);
               if (get()._loadSeq !== reloadSeq || get().mindmapId !== savingMindmapId) return false;
-              // ★ A6-24: 重载完成后再写入快照（避免被 loadMindMap 的状态重置覆盖）
+              removeDraftFromStorage(savingMindmapId);
+              lastDraftVersionByMindmap.delete(savingMindmapId);
               if (localSnapshot && get().mindmapId === savingMindmapId) {
                 set((state) => {
                   state.conflictSnapshot = localSnapshot;
@@ -204,6 +213,11 @@ export const createPersistenceSlice: MindMapSliceCreator<
               }
             } catch (reloadError) {
               if (get()._loadSeq !== reloadSeq) return false;
+              if (localSnapshot && get().mindmapId === savingMindmapId) {
+                set((state) => {
+                  state.conflictSnapshot = localSnapshot;
+                });
+              }
               console.error('[MindMapStore] conflict auto-reload failed:', reloadError);
               showGlobalNotification('error', i18next.t('store.conflictReloadFailed', { ns: 'mindmap' }));
             }
@@ -261,7 +275,8 @@ export const createPersistenceSlice: MindMapSliceCreator<
 
     // A6-24: 把暂存的本地冲突快照重新应用为当前文档
     restoreConflictSnapshot: () => {
-      const snap = get().conflictSnapshot;
+      const currentId = get().mindmapId;
+      const snap = get().conflictSnapshot ?? (currentId ? readConflictSnapshot(currentId) : null);
       if (!snap) return;
       // 仅当仍停留在同一导图时才恢复，避免把快照写到别的导图
       if (get().mindmapId !== snap.mindmapId) {
@@ -272,6 +287,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
       }
       pushHistory(get().document, captureUiSnapshot(get()));
       rt.lastCoalesce = null;
+      rt.autoFoldedNodeIds.clear();
       set((state) => {
         state.document = snap.document;
         state.currentView = snap.currentView;
@@ -288,17 +304,96 @@ export const createPersistenceSlice: MindMapSliceCreator<
       });
       const nextState = get();
       if (nextState.mindmapId) {
-        scheduleDraftPersist();
+        // 先同步落盘草稿再清冲突槽，保证任意时刻至少有一份持久化拷贝存活
+        persistDraftNow(true);
+        removeConflictSnapshot(snap.mindmapId);
       }
       // 以重载后的最新基线保存，使"我的修改"覆盖服务端
       debounceSave();
     },
 
+    // AGENTS.md §5 Keep Both：将冲突快照另存为一份全新的导图副本，落盘成功后再清除冲突持久化槽
+    saveConflictAsCopy: async (customTitle?: string) => {
+      const currentId = get().mindmapId;
+      const snap = get().conflictSnapshot ?? (currentId ? readConflictSnapshot(currentId) : null);
+      if (!snap) return null;
+
+      const explicitTitle = customTitle?.trim();
+      const rawDefaultRootText = i18next.isInitialized
+        ? i18next.t('defaultRootText', { ns: 'mindmap', defaultValue: '中心主题' })
+        : '中心主题';
+      const baseTitle =
+        snap.document.root.text?.trim() ||
+        (get().mindmapId === snap.mindmapId ? get().metadata?.title?.trim() : undefined) ||
+        rawDefaultRootText ||
+        '中心主题';
+      const translatedCopyTitle = i18next.isInitialized
+        ? i18next.t('store.conflictCopyTitle', {
+            ns: 'mindmap',
+            title: baseTitle,
+            defaultValue: `${baseTitle} (副本)`,
+          })
+        : '';
+      const copyTitle =
+        explicitTitle && explicitTitle.length > 0
+          ? explicitTitle
+          : translatedCopyTitle && translatedCopyTitle !== 'store.conflictCopyTitle'
+            ? translatedCopyTitle
+            : `${baseTitle} (副本)`;
+
+      const resolvedStyleId = normalizeStyleId(snap.styleId || 'default');
+      const resolvedSpacingTier = snap.spacingTier ?? 'default';
+      const resolvedTaperedEdges = typeof snap.taperedEdges === 'boolean' ? snap.taperedEdges : true;
+      const docForCopy = {
+        ...snap.document,
+        meta: {
+          ...snap.document.meta,
+          lastFocusId: snap.focusedNodeId || undefined,
+          updatedAt: new Date().toISOString(),
+          renderConfig: {
+            layoutId: snap.layoutId || 'tree',
+            direction: snap.layoutDirection || 'right',
+            styleId: resolvedStyleId,
+            edgeType: snap.edgeType || 'bezier',
+            spacingTier: resolvedSpacingTier,
+            taperedEdges: resolvedTaperedEdges,
+            layoutConfig: {
+              ...DEFAULT_LAYOUT_CONFIG,
+              direction: snap.layoutDirection || 'right',
+              spacingTier: resolvedSpacingTier,
+            },
+          },
+        },
+      };
+
+      const created = await api.createMindMap({
+        title: copyTitle,
+        content: JSON.stringify(docForCopy),
+        defaultView: snap.currentView || 'mindmap',
+      });
+
+      removeConflictSnapshot(snap.mindmapId);
+      if (get().mindmapId === snap.mindmapId && !get().isDirty) {
+        removeDraftFromStorage(snap.mindmapId);
+        lastDraftVersionByMindmap.delete(snap.mindmapId);
+      }
+      if (get().conflictSnapshot?.mindmapId === snap.mindmapId) {
+        set((state) => {
+          state.conflictSnapshot = null;
+        });
+      }
+      return created.id;
+    },
+
     // A6-24: 放弃暂存快照，采用已重载的服务端版本
     dismissConflictSnapshot: () => {
+      const targetId = get().conflictSnapshot?.mindmapId ?? get().mindmapId;
       set((state) => {
         state.conflictSnapshot = null;
       });
+      if (targetId) {
+        removeConflictSnapshot(targetId);
+      }
     },
 
     markDirty: () => {

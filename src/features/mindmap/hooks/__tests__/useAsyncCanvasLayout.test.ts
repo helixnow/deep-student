@@ -21,10 +21,12 @@ import {
 } from '../../workers/mindmapLayout.worker';
 import {
   countExpandedNodesUpTo,
+  pixelAlignLayoutResult,
   resetSharedLayoutWorker,
   useAsyncCanvasLayout,
   type LayoutWorkerLike,
 } from '../useAsyncCanvasLayout';
+import { FishboneLayoutEngine, type FishboneEdgeData } from '../../layouts/fishbone/FishboneLayoutEngine';
 
 function buildBushyTree(totalNodes: number, fanout = 6, prefix = 'n'): MindMapNode {
   let seq = 0;
@@ -194,7 +196,7 @@ describe('useAsyncCanvasLayout dual-track pipeline', () => {
     expect(result.current.nodes[0].id).toBe('largeB_0');
   });
 
-  it('discards stale intermediate Worker responses via monotonic requestId', () => {
+  it('coalesces rapid burst updates to single-flight + latest queued request and discards stale Worker responses', () => {
     const tree1 = buildBushyTree(1520, 6, 'v1');
     const tree2 = buildBushyTree(1540, 6, 'v2');
     const tree3 = buildBushyTree(1560, 6, 'v3');
@@ -217,21 +219,42 @@ describe('useAsyncCanvasLayout dual-track pipeline', () => {
     rerender({ root: tree2 });
     rerender({ root: tree3 });
 
-    expect(worker.inbox).toHaveLength(3);
-    expect(worker.inbox[0].requestId).toBeLessThan(worker.inbox[1].requestId);
-    expect(worker.inbox[1].requestId).toBeLessThan(worker.inbox[2].requestId);
+    // 单飞合并：v1 在途期间，中间态 v2 直接在主线程 O(1) 覆盖丢弃（避免冗余万级结构化克隆），仅首条 v1 已投递
+    expect(worker.inbox).toHaveLength(1);
+    expect(worker.inbox[0].root).toBe(tree1);
 
-    // 旧请求 v1、v2 先返回：必须被静默丢弃，不得覆盖状态或提前结束 computing
+    // 旧请求 v1 返回：被单调递增 requestId 静默丢弃，同时自动泵送合并后的最新请求 v3（跳过 v2）
     act(() => {
       worker.flushAt(0);
-      worker.flushAt(1);
     });
     expect(result.current.isLayoutComputing).toBe(true);
     expect(result.current.nodes).toHaveLength(0);
+    expect(worker.inbox).toHaveLength(2);
+    expect(worker.inbox[1].root).toBe(tree3);
+    expect(worker.inbox[0].requestId).toBeLessThan(worker.inbox[1].requestId);
+
+    // 即使乱序伪造一条已过期的中间 requestId 消息，也必须被静默忽略
+    act(() => {
+      worker.onmessage?.({
+        data: {
+          requestId: worker.inbox[0].requestId + 1,
+          result: (
+            executeMindMapLayoutWorkerTask({
+              requestId: worker.inbox[0].requestId + 1,
+              root: tree2,
+              layoutId: 'balanced',
+              direction: 'both',
+              config: { ...DEFAULT_LAYOUT_CONFIG },
+            }) as Extract<MindMapLayoutWorkerResponse, { result: unknown }>
+          ).result,
+        },
+      } as MessageEvent<MindMapLayoutWorkerResponse>);
+    });
+    expect(result.current.isLayoutComputing).toBe(true);
 
     // 最新请求 v3 返回：立即生效
     act(() => {
-      worker.flushAt(2);
+      worker.flushAt(1);
     });
     expect(result.current.isLayoutComputing).toBe(false);
     expect(result.current.usedWorker).toBe(true);
@@ -274,5 +297,50 @@ describe('useAsyncCanvasLayout dual-track pipeline', () => {
     );
     expect(defaultTestEnvResult.current.isLayoutComputing).toBe(false);
     expect(defaultTestEnvResult.current.nodes).toHaveLength(1550);
+  });
+
+  it('recomputes when config.spacingTier changes and pixel-aligns FishboneEdgeData absolute coordinates', () => {
+    const tree = buildBushyTree(40, 4, 'tier');
+    const { result, rerender } = renderHook(
+      ({ spacingTier }: { spacingTier: 'compact' | 'spacious' }) =>
+        useAsyncCanvasLayout({
+          root: tree,
+          layoutId: 'tree',
+          direction: 'right',
+          config: { ...DEFAULT_LAYOUT_CONFIG, spacingTier },
+        }),
+      { initialProps: { spacingTier: 'compact' as 'compact' | 'spacious' } },
+    );
+
+    const compactWidth = result.current.bounds.width;
+    rerender({ spacingTier: 'spacious' });
+    expect(result.current.bounds.width).toBeGreaterThan(compactWidth);
+
+    const fbEngine = new FishboneLayoutEngine();
+    const rawFb = fbEngine.calculate(
+      {
+        id: 'fb_r',
+        text: 'Root',
+        children: [
+          {
+            id: 'fb_c0',
+            text: 'Main Rib',
+            children: [{ id: 'fb_s0', text: 'Sub Rib', children: [] }],
+          },
+        ],
+      },
+      { ...DEFAULT_LAYOUT_CONFIG },
+      'right',
+    );
+    const alignedFb = pixelAlignLayoutResult(rawFb, true);
+    for (const edge of alignedFb.edges) {
+      const fb = edge.data as FishboneEdgeData | undefined;
+      if (!fb) continue;
+      if (typeof fb.spineJunctionX === 'number') expect(Number.isInteger(fb.spineJunctionX)).toBe(true);
+      if (typeof fb.spineY === 'number') expect(Number.isInteger(fb.spineY)).toBe(true);
+      if (typeof fb.ribAttachX === 'number') expect(Number.isInteger(fb.ribAttachX)).toBe(true);
+      if (typeof fb.ribHeaderAnchorX === 'number') expect(Number.isInteger(fb.ribHeaderAnchorX)).toBe(true);
+      if (typeof fb.ribHeaderAnchorY === 'number') expect(Number.isInteger(fb.ribHeaderAnchorY)).toBe(true);
+    }
   });
 });

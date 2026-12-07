@@ -153,9 +153,6 @@ function resolveSubEngineDirection(
   if (engine.id === 'orgchart-vertical') {
     return 'down';
   }
-  if (engine.id === 'timeline') {
-    return 'right';
-  }
   if (engine.directions.includes(preferredSide)) {
     return preferredSide;
   }
@@ -173,9 +170,10 @@ function executeSubEngineBottomUp(
   hostFallbacks?: Partial<Record<SubtreeStructureClass, () => ILayoutEngine>>,
 ): LayoutResult {
   const subDir = resolveSubEngineDirection(engine, side);
-  const branchSizedConfig: LayoutConfig = {
+  const branchSizedConfig: MacroLayoutConfig = {
     ...config,
     rootNodeHeight: config.nodeHeight,
+    subRootAsBranch: true,
   };
 
   // tree 与 logic-tree 自身 calculate 内部已接入 composeMixedSubtreeLayout，直接调用即可递归生效
@@ -417,6 +415,7 @@ export function composeMixedSubtreeLayout(
             ? {
                 collapsed: false,
                 targetPosition: resolvedSubRootTarget,
+                forceBoxChrome: true,
               }
             : {}),
         },

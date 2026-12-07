@@ -505,14 +505,29 @@ export class MindmapRepo implements MindmapRepository {
       ? params.settings
       : current.settings;
     const settingsJson = finalSettings === undefined ? null : JSON.stringify(finalSettings);
+    const currentSettingsJson =
+      current.settings === undefined ? null : JSON.stringify(current.settings);
+
+    const metaChanged =
+      finalResourceId !== current.resourceId ||
+      finalTitle !== current.title ||
+      (finalDescription ?? null) !== (current.description ?? null) ||
+      finalDefaultView !== current.defaultView ||
+      (finalTheme ?? null) !== (current.theme ?? null) ||
+      settingsJson !== currentSettingsJson;
+
+    const hasAnyPersistedChange = contentChanged || metaChanged;
+    const finalUpdatedAt = hasAnyPersistedChange ? now : current.updatedAt;
     const finalContentUpdatedAt = contentChanged ? now : current.contentUpdatedAt;
 
-    conn.run(`UPDATE mindmaps
-        SET resource_id = ?1, title = ?2, description = ?3, default_view = ?4,
-            theme = ?5, settings = ?6, updated_at = ?7, content_updated_at = ?8
-        WHERE id = ?9`,
-    [finalResourceId, finalTitle, finalDescription ?? null, finalDefaultView,
-      finalTheme ?? null, settingsJson, now, finalContentUpdatedAt, mindmapId]);
+    if (hasAnyPersistedChange) {
+      conn.run(`UPDATE mindmaps
+          SET resource_id = ?1, title = ?2, description = ?3, default_view = ?4,
+              theme = ?5, settings = ?6, updated_at = ?7, content_updated_at = ?8
+          WHERE id = ?9`,
+      [finalResourceId, finalTitle, finalDescription ?? null, finalDefaultView,
+        finalTheme ?? null, settingsJson, finalUpdatedAt, finalContentUpdatedAt, mindmapId]);
+    }
 
     let afterVersion: VfsMindMapVersion | null = null;
     if (snapshotAfter) {
@@ -542,7 +557,7 @@ export class MindmapRepo implements MindmapRepository {
       ...(finalTheme === undefined ? {} : { theme: finalTheme }),
       ...(finalSettings === undefined ? {} : { settings: finalSettings }),
       createdAt: current.createdAt,
-      updatedAt: now,
+      updatedAt: finalUpdatedAt,
       contentUpdatedAt: finalContentUpdatedAt,
       ...(current.deletedAt === undefined ? {} : { deletedAt: current.deletedAt }),
     }, afterVersion];

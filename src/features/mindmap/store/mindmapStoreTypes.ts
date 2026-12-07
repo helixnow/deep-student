@@ -585,10 +585,12 @@ export interface MindMapStoreState {
   /** M-069: 同步写入 localStorage 草稿，用于组件卸载/关闭时防止异步 save 未完成导致丢失 */
   saveDraftSync: () => void;
 
-  // A6-24: 保存冲突时暂存的本地编辑快照 + 恢复/忽略入口
+  // A6-24: 保存冲突时暂存的本地编辑快照 + 恢复/另存副本(Keep Both)/忽略入口
   conflictSnapshot: MindMapConflictSnapshot | null;
   /** 把暂存的本地快照重新应用为当前文档（标脏，下次保存以最新基线覆盖服务端） */
   restoreConflictSnapshot: () => void;
+  /** 将冲突暂存快照另存为一份全新的思维导图副本（满足 AGENTS.md §5 Keep Both 双份保留要求），成功后清除冲突槽并返回新导图 ID */
+  saveConflictAsCopy: (customTitle?: string) => Promise<string | null>;
   /** 放弃暂存的本地快照（采用已重载的服务端版本） */
   dismissConflictSnapshot: () => void;
 

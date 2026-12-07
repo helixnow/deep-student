@@ -12,7 +12,13 @@ import {
   getCachedNodeIndex,
   areMindMapDocumentsEquivalent,
 } from '../mindmapStoreHelpers';
-import { readDraft, removeDraftFromStorage } from '../mindmapDraftStorage';
+import {
+  readConflictSnapshot,
+  readDraft,
+  removeConflictSnapshot,
+  removeDraftFromStorage,
+  writeConflictSnapshot,
+} from '../mindmapDraftStorage';
 import { normalizeSpacingTier } from './renderConfigSlice';
 import {
   normalizeDocumentStagingExcerpts,
@@ -35,7 +41,10 @@ const AUTO_FOLD_MIN_DEPTH = 3;
  * 在内存中将 `depth >= 3` 且带子节点的分支标记为 `collapsed = true`。
  * 返回触发自动折叠时的全树总节点数（未触发则返回 null）。
  */
-function applySmartInitialAutoFoldIfNeeded(root: MindMapNode): number | null {
+function applySmartInitialAutoFoldIfNeeded(
+  root: MindMapNode,
+  outFoldedIds: Set<string>,
+): number | null {
   let totalCount = 0;
   let visibleCount = 0;
   let hasAnyCollapsed = false;
@@ -73,6 +82,7 @@ function applySmartInitialAutoFoldIfNeeded(root: MindMapNode): number | null {
 
   for (let i = 0; i < deepBranches.length; i += 1) {
     deepBranches[i].collapsed = true;
+    outFoldedIds.add(deepBranches[i].id);
   }
   return totalCount;
 }
@@ -158,38 +168,53 @@ export const createLifecycleSlice: MindMapSliceCreator<
         reconcileSummariesWithTree(document);
 
         rt.documentGeneration += 1;
+        rt.autoFoldedNodeIds.clear();
+        const persistedConflict = !recoveredDraft ? readConflictSnapshot(mindmapId) : null;
+        const hasValidPersistedConflict = Boolean(
+          persistedConflict &&
+            !areMindMapDocumentsEquivalent(persistedConflict.document, document),
+        );
         const hasConflictDraft = Boolean(
           localDraft &&
             !recoveredDraft &&
             !areMindMapDocumentsEquivalent(localDraft.document, document),
         );
+        const resolvedConflictSnapshot = hasValidPersistedConflict
+          ? persistedConflict
+          : hasConflictDraft && localDraft
+            ? {
+                mindmapId,
+                document: localDraft.document,
+                currentView: localDraft.currentView,
+                focusedNodeId: localDraft.focusedNodeId,
+                layoutId: localDraft.layoutId || 'tree',
+                layoutDirection: localDraft.layoutDirection || 'right',
+                styleId: normalizeStyleId(localDraft.styleId || 'default'),
+                edgeType: localDraft.edgeType || 'bezier',
+                spacingTier: normalizeSpacingTier(
+                  localDraft.spacingTier ??
+                    localDraft.document.meta?.renderConfig?.spacingTier,
+                ),
+                taperedEdges:
+                  typeof localDraft.taperedEdges === 'boolean'
+                    ? localDraft.taperedEdges
+                    : typeof localDraft.document.meta?.renderConfig?.taperedEdges === 'boolean'
+                      ? localDraft.document.meta.renderConfig.taperedEdges
+                      : true,
+              }
+            : null;
+        if (resolvedConflictSnapshot && !hasValidPersistedConflict) {
+          writeConflictSnapshot(resolvedConflictSnapshot);
+        }
         const autoFoldedInitialCount = recoveredDraft
           ? null
-          : applySmartInitialAutoFoldIfNeeded(document.root);
+          : applySmartInitialAutoFoldIfNeeded(document.root, rt.autoFoldedNodeIds);
         const loadedNodeIndex = getCachedNodeIndex(document.root);
         set((state) => {
           state.mindmapId = mindmapId;
           state.metadata = metadata;
           state.document = document;
-          state.conflictSnapshot = hasConflictDraft && localDraft
-            ? {
-              mindmapId,
-              document: localDraft.document,
-              currentView: localDraft.currentView,
-              focusedNodeId: localDraft.focusedNodeId,
-              layoutId: localDraft.layoutId || 'tree',
-              layoutDirection: localDraft.layoutDirection || 'right',
-              styleId: normalizeStyleId(localDraft.styleId || 'default'),
-              edgeType: localDraft.edgeType || 'bezier',
-              spacingTier: normalizeSpacingTier(
-                localDraft.document.meta?.renderConfig?.spacingTier,
-              ),
-              taperedEdges:
-                typeof localDraft.document.meta?.renderConfig?.taperedEdges === 'boolean'
-                  ? localDraft.document.meta.renderConfig.taperedEdges
-                  : true,
-            }
-            : null;
+          state.conflictSnapshot = resolvedConflictSnapshot;
           if (!opts?.preserveViewports) {
             state.currentView =
               (recoveredDraft ? localDraft?.currentView : undefined) ||
@@ -287,6 +312,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
 
       if (get()._loadSeq !== seq) return result.id;
       rt.documentGeneration += 1;
+      rt.autoFoldedNodeIds.clear();
 
       // 与 loadMindMap 一致：切文档前清 pending 定时器，防止旧文档的 debounce 保存串扰
       clearPendingTimers();
@@ -353,6 +379,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
       const currentId = get().mindmapId;
       if (currentId) cancelPendingMindMapInteropSync(currentId);
       rt.documentGeneration += 1;
+      rt.autoFoldedNodeIds.clear();
       set({ _loadSeq: get()._loadSeq + 1 });
       rt.pendingSaveRequested = false;
       clearPendingTimers();
@@ -369,6 +396,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
     // 重置状态（修复: 补全所有遗漏字段）
     reset: () => {
       rt.documentGeneration += 1;
+      rt.autoFoldedNodeIds.clear();
       set({ _loadSeq: get()._loadSeq + 1 });
       // 清除 pending timer
       clearPendingTimers();
@@ -377,6 +405,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
       if (currentId) {
         cancelPendingMindMapInteropSync(currentId);
         removeDraftFromStorage(currentId);
+        removeConflictSnapshot(currentId);
         lastDraftVersionByMindmap.delete(currentId);
       }
       set((state) => {

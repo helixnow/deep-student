@@ -14,7 +14,11 @@ import type {
   MindMapStoreState,
 } from './mindmapStoreTypes';
 import { getCachedNodeIndex } from './mindmapStoreHelpers';
-import { writeDraft, type MindMapDraftPayload } from './mindmapDraftStorage';
+import {
+  stripTransientAutoFoldsFromDocument,
+  writeDraft,
+  type MindMapDraftPayload,
+} from './mindmapDraftStorage';
 
 const MAX_HISTORY = 50;
 /** U5：同一 coalesceKey 在该时间窗内的连续变更合并为一个 undo 步 */
@@ -50,6 +54,8 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
   let measuredFirstQueuedAt: number | null = null;
   const measuredHeightsQueue = new Map<string, number>();
   const lastDraftVersionByMindmap = new Map<string, number>();
+  /** 大导图首开智能自动折叠记录的瞬态节点 ID（用户未显式改动前在持久化落盘时自动剥离） */
+  const autoFoldedNodeIds = new Set<string>();
   /**
    * U5：最近一次进入 history 的合并键与时间。同键且在时间窗内的下一次变更
    * 不再 pushHistory（沿用上一个快照），使连续打字/调样式只占一个 undo 步。
@@ -216,14 +222,18 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     });
   };
 
+  const stripTransientAutoFolds = (doc: MindMapDocument): MindMapDocument =>
+    stripTransientAutoFoldsFromDocument(doc, autoFoldedNodeIds);
+
   /** 构建草稿 payload（含布局字段），避免 7 处 writeDraft 重复 */
   const buildDraftPayload = (overrides?: Partial<MindMapDraftPayload>): MindMapDraftPayload | null => {
     const s = get();
     if (!s.mindmapId) return null;
+    const rawDoc = overrides?.document ?? s.document;
     return {
       mindmapId: s.mindmapId,
-      // frozen 树可直接被 JSON.stringify 序列化写入草稿，无需先深克隆
-      document: overrides?.document ?? s.document,
+      // frozen 树剥离未触碰的首开瞬态自动折叠后直接由 JSON.stringify 写入草稿
+      document: stripTransientAutoFolds(rawDoc),
       currentView: overrides?.currentView ?? s.currentView,
       focusedNodeId: overrides?.focusedNodeId ?? s.focusedNodeId,
       savedAt: new Date().toISOString(),
@@ -232,6 +242,8 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
       layoutDirection: s.layoutDirection,
       styleId: s.styleId,
       edgeType: s.edgeType,
+      spacingTier: s.spacingTier,
+      taperedEdges: s.taperedEdges,
     };
   };
 
@@ -486,6 +498,8 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     SAVE_RETRY_BASE_DELAY_MS,
     measuredHeightsQueue,
     lastDraftVersionByMindmap,
+    autoFoldedNodeIds,
+    stripTransientAutoFolds,
     flushMeasuredNodeHeights,
     queueMeasuredNodeHeight,
     persistDraftNow,

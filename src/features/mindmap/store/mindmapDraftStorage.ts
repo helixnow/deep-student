@@ -3,13 +3,16 @@
  */
 
 import i18next from 'i18next';
-import type { MindMapDocument, MindMapNode, LayoutDirection, EdgeType, MindMapViewType } from '../types';
+import type { MindMapDocument, MindMapNode, LayoutDirection, EdgeType, MindMapViewType, SpacingTier } from '../types';
+import type { MindMapConflictSnapshot } from './mindmapStoreTypes';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 
 const DRAFT_KEY_PREFIX = 'mindmap:draft:';
+const CONFLICT_KEY_PREFIX = 'mindmap:conflict:';
 const INLINE_IMAGE_STRIP_THRESHOLD_CHARS = 4_096;
 const DRAFT_ERROR_TOAST_COOLDOWN_MS = 30_000;
 const lastDraftErrorToastByMap = new Map<string, number>();
+const memoryConflictByMap = new Map<string, MindMapPersistedConflictPayload>();
 
 export interface MindMapDraftPayload {
   mindmapId: string;
@@ -22,6 +25,12 @@ export interface MindMapDraftPayload {
   layoutDirection?: LayoutDirection;
   styleId?: string;
   edgeType?: EdgeType;
+  spacingTier?: SpacingTier;
+  taperedEdges?: boolean;
+}
+
+export interface MindMapPersistedConflictPayload extends MindMapConflictSnapshot {
+  savedAt: string;
 }
 
 /** 访问 storage 本身也可能抛 SecurityError（隐私模式等），统一吞掉 */
@@ -48,6 +57,66 @@ const getDraftSessionStorage = (): Storage | null => {
 };
 
 const getDraftKey = (mindmapId: string): string => `${DRAFT_KEY_PREFIX}${mindmapId}`;
+const getConflictKey = (mindmapId: string): string => `${CONFLICT_KEY_PREFIX}${mindmapId}`;
+
+/**
+ * 剥离大图首开自动折叠产生的纯瞬态 `collapsed: true` 标记（结构共享写时复制）：
+ * - 未被自动折叠触碰的子树保持 100% 原始引用；
+ * - 避免用户仅改标题/主题/其它节点后保存时，将未触碰分支的瞬态折叠误写入 SQLite 持久层。
+ */
+export function stripTransientAutoFoldsFromDocument(
+  doc: MindMapDocument,
+  transientIds: ReadonlySet<string>,
+): MindMapDocument {
+  if (transientIds.size === 0) {
+    return doc;
+  }
+
+  const walk = (node: MindMapNode): MindMapNode => {
+    let anyChildChanged = false;
+    let nextChildren = node.children;
+    if (node.children.length > 0) {
+      const mapped = new Array<MindMapNode>(node.children.length);
+      for (let i = 0; i < node.children.length; i += 1) {
+        const child = node.children[i];
+        const nextChild = walk(child);
+        if (nextChild !== child) {
+          anyChildChanged = true;
+        }
+        mapped[i] = nextChild;
+      }
+      if (anyChildChanged) {
+        nextChildren = mapped;
+      }
+    }
+
+    const shouldStripCollapsed = transientIds.has(node.id) && node.collapsed === true;
+    if (!shouldStripCollapsed && !anyChildChanged) {
+      return node;
+    }
+
+    const { collapsed: _dropped, ...rest } = node;
+    if (shouldStripCollapsed) {
+      return {
+        ...rest,
+        children: nextChildren,
+      };
+    }
+    return {
+      ...node,
+      children: nextChildren,
+    };
+  };
+
+  const cleanedRoot = walk(doc.root);
+  if (cleanedRoot === doc.root) {
+    return doc;
+  }
+  return {
+    ...doc,
+    root: cleanedRoot,
+  };
+}
 
 const isInlineDataImageOversized = (src: string | undefined): boolean =>
   Boolean(src && src.startsWith('data:image/') && src.length > INLINE_IMAGE_STRIP_THRESHOLD_CHARS);
@@ -244,3 +313,161 @@ export const removeDraftFromStorage = (mindmapId: string): void => {
     // ignore
   }
 };
+
+// ============================================================================
+// 独立冲突持久化槽（mindmap:conflict:<id>）：防重载崩溃丢稿 + 支持超配额降级与 Keep Both
+// ============================================================================
+
+function buildCompactConflictPayload(
+  payload: MindMapPersistedConflictPayload,
+): MindMapPersistedConflictPayload | null {
+  const rootRes = stripOversizedInlineImagesFromNode(payload.document.root);
+  let stagingStripped = false;
+  let nextStaging = payload.document.stagingExcerpts;
+  if (payload.document.stagingExcerpts?.some((item) => isInlineDataImageOversized(item.imageDataUrl))) {
+    stagingStripped = true;
+    nextStaging = payload.document.stagingExcerpts.map((item) => {
+      if (!isInlineDataImageOversized(item.imageDataUrl)) return item;
+      const { imageDataUrl: _dropped, ...rest } = item;
+      return rest;
+    });
+  }
+  if (!rootRes.stripped && !stagingStripped) return null;
+  return {
+    ...payload,
+    document: {
+      ...payload.document,
+      root: rootRes.node,
+      ...(stagingStripped ? { stagingExcerpts: nextStaging } : {}),
+    },
+  };
+}
+
+function readConflictFromWebStorage(
+  storage: Storage | null,
+  mindmapId: string,
+): MindMapPersistedConflictPayload | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(getConflictKey(mindmapId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as MindMapPersistedConflictPayload;
+    if (!parsed?.document?.root?.id || !Array.isArray(parsed.document.root.children)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export const writeConflictSnapshot = (snapshot: MindMapConflictSnapshot): boolean => {
+  const payload: MindMapPersistedConflictPayload = {
+    ...snapshot,
+    savedAt: new Date().toISOString(),
+  };
+  memoryConflictByMap.set(snapshot.mindmapId, payload);
+
+  const storage = getDraftStorage();
+  const session = getDraftSessionStorage();
+  const key = getConflictKey(snapshot.mindmapId);
+
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(payload);
+  } catch {
+    return true;
+  }
+
+  if (storage) {
+    try {
+      storage.setItem(key, serialized);
+      try {
+        session?.removeItem(key);
+      } catch {
+        // ignore
+      }
+      return true;
+    } catch {
+      // fall through to sessionStorage / compact fallback
+    }
+  }
+
+  if (session) {
+    try {
+      session.setItem(key, serialized);
+      return true;
+    } catch {
+      // fall through to compact fallback
+    }
+  }
+
+  const compact = buildCompactConflictPayload(payload);
+  if (compact) {
+    try {
+      const compactSerialized = JSON.stringify(compact);
+      if (storage) {
+        try {
+          storage.setItem(key, compactSerialized);
+          try {
+            session?.removeItem(key);
+          } catch {
+            // ignore
+          }
+          return true;
+        } catch {
+          // continue
+        }
+      }
+      if (session) {
+        session.setItem(key, compactSerialized);
+        return true;
+      }
+    } catch {
+      // memoryConflictByMap still retains full snapshot for current session
+    }
+  }
+
+  return true;
+};
+
+export const readConflictSnapshot = (mindmapId: string): MindMapConflictSnapshot | null => {
+  const mem = memoryConflictByMap.get(mindmapId) ?? null;
+  const local = readConflictFromWebStorage(getDraftStorage(), mindmapId);
+  const session = readConflictFromWebStorage(getDraftSessionStorage(), mindmapId);
+
+  const candidates = [mem, local, session].filter(
+    (c): c is MindMapPersistedConflictPayload => c !== null,
+  );
+  if (candidates.length === 0) return null;
+
+  let best = candidates[0];
+  let bestAt = Date.parse(best.savedAt || '');
+  for (let i = 1; i < candidates.length; i += 1) {
+    const cur = candidates[i];
+    const curAt = Date.parse(cur.savedAt || '');
+    if (!Number.isNaN(curAt) && (Number.isNaN(bestAt) || curAt >= bestAt)) {
+      best = cur;
+      bestAt = curAt;
+    }
+  }
+
+  const { savedAt: _savedAt, ...snapshot } = best;
+  return snapshot;
+};
+
+export const removeConflictSnapshot = (mindmapId: string): void => {
+  memoryConflictByMap.delete(mindmapId);
+  const key = getConflictKey(mindmapId);
+  try {
+    getDraftStorage()?.removeItem(key);
+  } catch {
+    // ignore
+  }
+  try {
+    getDraftSessionStorage()?.removeItem(key);
+  } catch {
+    // ignore
+  }
+};
+

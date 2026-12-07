@@ -73,6 +73,8 @@ export interface FishboneNodeData extends Record<string, unknown> {
   branchIndex?: number;
   sourcePosition?: 'left' | 'right' | 'top' | 'bottom' | 'both';
   targetPosition?: 'left' | 'right' | 'top' | 'bottom';
+  /** 强制使用盒中心 Handle（防止鱼骨斜肋挂载点因 level >= 2 下划线偏移失准） */
+  forceBoxChrome?: boolean;
 }
 
 /**
@@ -252,6 +254,7 @@ export class FishboneLayoutEngine extends BaseLayoutEngine {
           branchIndex,
           sourcePosition,
           targetPosition: isRootNode ? undefined : targetPosition,
+          forceBoxChrome: true,
         },
       });
       return idx;
@@ -405,9 +408,14 @@ export class FishboneLayoutEngine extends BaseLayoutEngine {
       }
 
       if (hasChildren && !isCollapsed && childHeights) {
+        const maxOuterDist = Math.max(
+          Math.abs(topY - spineY),
+          Math.abs(topY + subtreeHeight - spineY),
+        );
+        const ribEnvelopeOffset = maxOuterDist * FISHBONE_RIB_SLOPE + SUB_RIB_STEM;
         const nextAnchorRelX = isLeft
-          ? nodeRelX - localLevelGap
-          : nodeRelX + nodeWidth + localLevelGap;
+          ? Math.min(nodeRelX - localLevelGap, -ribEnvelopeOffset)
+          : Math.max(nodeRelX + nodeWidth + localLevelGap, ribEnvelopeOffset);
         let curChildY = topY + (subtreeHeight - childrenTotalHeight) / 2;
         for (let i = 0; i < node.children.length; i++) {
           layoutSubBone(
