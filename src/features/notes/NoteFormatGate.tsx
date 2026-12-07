@@ -4,6 +4,7 @@ import { readNoteFormat, supportsNoteFormat } from './noteEditorHost';
 import { NotesAPI } from '@/utils/notesApi';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { fileManager } from '@/utils/fileManager';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { DsButton } from '@/components/ui/DsButton';
 
 /** No editor or save lifecycle is mounted until storage confirms its format. */
@@ -25,7 +26,7 @@ export function NoteFormatGate({ noteId, children }: { noteId?: string; children
         const stored = await NotesAPI.historyCurrent(noteId);
         if (active) setState({ noteId, supported: false, raw: stored.content_md, title: stored.title });
       } catch (error) {
-        if (active) setState({ noteId, supported: false, error: error instanceof Error ? error.message : String(error) });
+        if (active) setState({ noteId, supported: false, error: getErrorMessage(error) });
       }
     })();
     return () => { active = false; };
@@ -34,7 +35,7 @@ export function NoteFormatGate({ noteId, children }: { noteId?: string; children
   if (state?.noteId !== noteId) return <p role="status">{t('formatGate.checking')}</p>;
   if (state.supported) return <>{children}</>;
   const run = async (task: () => Promise<unknown>) => {
-    try { setActionError(''); await task(); } catch (error) { setActionError(String(error)); }
+    try { setActionError(''); await task(); } catch (error) { setActionError(getErrorMessage(error)); }
   };
   return <section className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-5" aria-label={t('formatGate.readonly_label')}>
     <p role="alert">{state.error ?? t('formatGate.unsupported')}</p>

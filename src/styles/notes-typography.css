@@ -261,7 +261,7 @@
   border-bottom: 1px solid hsl(var(--warning, 38 70% 45%) / 35%);
   background: hsl(var(--warning, 38 70% 45%) / 10%);
   color: hsl(var(--foreground));
-  font-size: 12px;
+  font-size: var(--font-size-sm, 0.75rem);
 }
 
 .notes-conflict-banner > span {
@@ -305,7 +305,7 @@
   border-radius: 999px;
   background: color-mix(in hsl, hsl(var(--popover, var(--background))) 92%, transparent);
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: var(--font-size-xs, 0.6875rem);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   line-height: 1.4;
@@ -350,7 +350,7 @@
   background: var(--notes-surface-subtle, hsl(var(--muted) / 45%));
   color: hsl(var(--muted-foreground));
   font: inherit;
-  font-size: 11px;
+  font-size: var(--font-size-xs, 0.6875rem);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   line-height: 1;
@@ -379,17 +379,18 @@
 }
 
 .notes-selection-counter[data-above-mobile-toolbar='true'] {
-  bottom: calc(12px + var(--mobile-toolbar-height, 52px) + var(--mobile-toolbar-keyboard-offset, 0px) + var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px)));
+  bottom: calc(12px + var(--mobile-toolbar-height, 52px) + var(--mobile-toolbar-keyboard-offset, 0px) + var(--mobile-safe-area-bottom, 0px));
 }
 
 @media (width <= 767.98px), (pointer: coarse) {
   .notes-selection-counter {
     left: 12px;
-    bottom: calc(12px + var(--mobile-toolbar-height, 0px) + var(--mobile-toolbar-keyboard-offset, 0px) + var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px)));
+    bottom: calc(12px + var(--mobile-toolbar-height, 0px) + var(--mobile-toolbar-keyboard-offset, 0px) + var(--mobile-safe-area-bottom, 0px));
+    font-size: var(--m-text-caption, var(--font-size-sm, 0.75rem));
   }
 
   .notes-selection-counter[data-above-mobile-toolbar='true'] {
-    bottom: calc(12px + var(--mobile-toolbar-height, 52px) + var(--mobile-toolbar-keyboard-offset, 0px) + var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px)));
+    bottom: calc(12px + var(--mobile-toolbar-height, 52px) + var(--mobile-toolbar-keyboard-offset, 0px) + var(--mobile-safe-area-bottom, 0px));
   }
 }
 
@@ -397,7 +398,7 @@
   .notes-banner-queue-toggle {
     min-height: 44px;
     padding: 0 12px;
-    font-size: 12px;
+    font-size: var(--m-text-caption, var(--font-size-sm, 0.75rem));
   }
 }
 

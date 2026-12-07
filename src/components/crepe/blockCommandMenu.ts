@@ -8,6 +8,7 @@ import { canEditCrepeView, canExecuteCrepeCommand, executeCrepeCommand, LAYOUT_C
 import { layoutCommandLabel } from './commandMenus';
 import { officialBlockMenuEntries, blockMenuContributions, contractBlockMenuTarget } from './blockMenuContributions';
 import { collectEditorBlockMenuRows, mergeEditorEntries } from '@/ui-plugins/official/editor/editorSlots';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { showGlobalNotification } from '../UnifiedNotification';
 
@@ -49,7 +50,7 @@ function appendContributedRows(
   const segmentOf = (id: string) => isLayoutCommand(id) ? 'layout' : id === 'duplicate' || id === 'delete' ? 'actions'
     : id in crepeBlockCommands ? 'turn-into' : 'insert';
   const entries = mergeEditorEntries(officialBlockMenuEntries(segment => officialRows.filter(row => segmentOf(row.id) === segment)), host?.entries);
-  const onError = host?.onError ?? ((_entry, error) => showGlobalNotification('error', String(error)));
+  const onError = host?.onError ?? ((_entry, error) => showGlobalNotification('error', getErrorMessage(error)));
   const rows = collectEditorBlockMenuRows(entries, contractBlockMenuTarget(view, target, surface), host?.editor ?? { options: {} }, onError);
   for (const { entry, row } of rows) {
     const button = document.createElement('button');
@@ -151,7 +152,7 @@ export function openCrepeBlockCommandMenu(view: EditorView, actions = false): bo
     officialRows.push({ id, label: i18next.t(insertLabels[id][0], { defaultValue: insertLabels[id][1] }),
       disabled: !canExecuteCrepeCommand(view, id), run: () => {
       close();
-      void executeCrepeCommand(view, id).catch(error => showGlobalNotification('error', String(error)));
+      void executeCrepeCommand(view, id).catch(error => showGlobalNotification('error', getErrorMessage(error)));
       if (!view.isDestroyed) view.focus();
     } });
   }
@@ -162,7 +163,7 @@ export function openCrepeBlockCommandMenu(view: EditorView, actions = false): bo
       disabled: !canExecuteCrepeCommand(view, id, { target }), run: () => {
       close();
       // The captured target stays bound to its instance/document even after focus changes.
-      void executeCrepeCommand(view, id, { target }).catch(error => showGlobalNotification('error', String(error)));
+      void executeCrepeCommand(view, id, { target }).catch(error => showGlobalNotification('error', getErrorMessage(error)));
       if (!view.isDestroyed) view.focus();
     } });
   }

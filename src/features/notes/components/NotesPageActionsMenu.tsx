@@ -17,6 +17,7 @@ import {
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { openQuickAssistantWindow } from '@/quick-assistant/window';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { isMacOS, isMobilePlatform } from '@/utils/platform';
 import { moveNoteToTrash } from '../moveNoteToTrash';
 import { estimateReadingMinutes } from '../notesUtils';
@@ -192,7 +193,7 @@ export const NotesPageActionsMenu: React.FC<NotesPageActionsMenuProps> = ({
                 'error',
                 t('notes:toolbar.ask_agent_failed', {
                   defaultValue: '无法打开助手窗口：{{error}}',
-                  error: String(error),
+                  error: getErrorMessage(error),
                 }),
               ),
             );
@@ -295,7 +296,7 @@ export const NotesPageActionsMenu: React.FC<NotesPageActionsMenuProps> = ({
                   ),
                 )
                 .catch((error) => {
-                  showGlobalNotification('error', error instanceof Error ? error.message : String(error));
+                  showGlobalNotification('error', getErrorMessage(error));
                 });
             }
           }}
@@ -318,7 +319,7 @@ export const NotesPageActionsMenu: React.FC<NotesPageActionsMenuProps> = ({
                   exportNoteAsDocx(noteId, template, acrWindowId),
                 )
                 .catch((error) => {
-                  showGlobalNotification('error', error instanceof Error ? error.message : String(error));
+                  showGlobalNotification('error', getErrorMessage(error));
                 });
             }
           }}

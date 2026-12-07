@@ -315,7 +315,7 @@ export const applyCrepePlugins = (
   entries: readonly SlotEntry<EditorExtensionContribution>[] = officialEditorExtensionEntries,
   onError: EditorContributionError = ignoreErrors,
   purpose: EditorPurpose = 'editor',
-  wave2Host?: Wave2CrepeEnhancementsOptions & { onCleanupReady?: (cleanup: () => void) => void },
+  studyHost?: CrepeStudyEnhancementsOptions & { onCleanupReady?: (cleanup: () => void) => void },
 ): void => {
   // RUST-FIX(RF-W18-diff-extension-purpose): omitted purposes means ['editor'].
   const groups = resolveEditorExtensionGroups(
@@ -357,17 +357,17 @@ export const applyCrepePlugins = (
       }
     });
   }
-  if (wave2Host) {
-    const cleanup = applyWave2CrepeEnhancements(crepe, {
-      ...wave2Host,
-      pluginsOptions: wave2Host.pluginsOptions ?? options,
+  if (studyHost) {
+    const cleanup = applyCrepeStudyEnhancements(crepe, {
+      ...studyHost,
+      pluginsOptions: studyHost.pluginsOptions ?? options,
       purpose,
     });
-    wave2Host.onCleanupReady?.(cleanup);
+    studyHost.onCleanupReady?.(cleanup);
   }
 };
 
-export interface Wave2CrepeEnhancementsOptions {
+export interface CrepeStudyEnhancementsOptions {
   /** 当前笔记 ID（或惰性读取函数），用于透视嵌入自循环守卫与表格列宽缓存命名空间 */
   noteId?: string | (() => string | null | undefined);
   /** 当前笔记标题（或惰性读取函数），用于标题级自循环守卫 */
@@ -455,7 +455,7 @@ function matchCandidateForTransclusion(
 }
 
 function buildLayerSafeTransclusionOptions(
-  config: Wave2CrepeEnhancementsOptions,
+  config: CrepeStudyEnhancementsOptions,
 ): TransclusionPluginOptions | null {
   const runtimeExtras = config.pluginsOptions as
     | (CrepePluginsOptions & { transclusion?: boolean | TransclusionPluginOptions })
@@ -622,7 +622,7 @@ function wrapPluginWithManagedCleanup(
 }
 
 /**
- * 将第二波三大核心增强插件（`transclusion` 原位透视嵌入、`mathLivePreview` 行内公式实时预览与 IME 守卫、
+ * 将三大核心学习增强插件（`transclusion` 原位透视嵌入、`mathLivePreview` 行内公式实时预览与 IME 守卫、
  * `tableEnhancements` GFM 表格列宽拖拽 / 竖线转义保护 / 空表防崩）挂载到 Crepe 实例，并返回同步幂等清理句柄。
  *
  * 设计要点：
@@ -632,9 +632,9 @@ function wrapPluginWithManagedCleanup(
  *   的 GFM 表格时均在 Remark 切分单元格前无损转义为 `\vert`；
  * - 所有 `MutationObserver` 与捕获期监听器在组件卸载或 `crepe.destroy()` 时同步幂等释放，零残留泄漏。
  */
-export function applyWave2CrepeEnhancements(
+export function applyCrepeStudyEnhancements(
   crepe: Crepe,
-  config: Wave2CrepeEnhancementsOptions = {},
+  config: CrepeStudyEnhancementsOptions = {},
 ): () => void {
   const purpose = config.purpose ?? 'editor';
   if (purpose !== 'editor' || typeof crepe.editor?.config !== 'function') {
@@ -701,7 +701,7 @@ export function applyWave2CrepeEnhancements(
       const existingKeys = new Set(
         existingPlugins.map((p) => (p as unknown as { key?: string }).key).filter(Boolean),
       );
-      const wave2Plugins: Plugin[] = [];
+      const studyPlugins: Plugin[] = [];
 
       if (transclusionOpts) {
         const transclusionProse = wrapPluginWithManagedCleanup(
@@ -721,7 +721,7 @@ export function applyWave2CrepeEnhancements(
         );
         const keyName = (transclusionProse as unknown as { key?: string }).key;
         if (!keyName || !existingKeys.has(keyName)) {
-          wave2Plugins.push(transclusionProse);
+          studyPlugins.push(transclusionProse);
         }
       }
 
@@ -743,7 +743,7 @@ export function applyWave2CrepeEnhancements(
         );
         const keyName = (mathProse as unknown as { key?: string }).key;
         if (!keyName || !existingKeys.has(keyName)) {
-          wave2Plugins.push(mathProse);
+          studyPlugins.push(mathProse);
         }
       }
 
@@ -759,11 +759,11 @@ export function applyWave2CrepeEnhancements(
         );
         const keyName = (tableProse as unknown as { key?: string }).key;
         if (!keyName || !existingKeys.has(keyName)) {
-          wave2Plugins.push(tableProse);
+          studyPlugins.push(tableProse);
         }
       }
 
-      if (wave2Plugins.length === 0) {
+      if (studyPlugins.length === 0) {
         return resolved;
       }
 
@@ -774,10 +774,10 @@ export function applyWave2CrepeEnhancements(
         trackerIdx >= 0
           ? [
               ...existingPlugins.slice(0, trackerIdx),
-              ...wave2Plugins,
+              ...studyPlugins,
               ...existingPlugins.slice(trackerIdx),
             ]
-          : [...existingPlugins, ...wave2Plugins];
+          : [...existingPlugins, ...studyPlugins];
 
       if (ctx.isInjected(prosePluginsCtx)) {
         ctx.set(prosePluginsCtx, nextPlugins);

@@ -39,6 +39,7 @@ import {
   toggleHighlightSelection,
 } from '@/components/crepe/plugins/highlight';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { generateCardsFromNote } from './generateCardsFromNote';
 import type {
   MobileEditorToolbarCommands,
@@ -77,13 +78,13 @@ export function runEditorCommand(
 ): void {
   if (editor?.executeCommand) {
     void editor.executeCommand(id, request).catch((error) =>
-      showGlobalNotification('error', String(error)),
+      showGlobalNotification('error', getErrorMessage(error)),
     );
     return;
   }
   withEditorView(editor, (view) => {
     void executeCrepeCommand(view, id, request).catch((error) =>
-      showGlobalNotification('error', String(error)),
+      showGlobalNotification('error', getErrorMessage(error)),
     );
   });
 }
@@ -300,7 +301,7 @@ export async function insertCameraImageFromDevice(
     showGlobalNotification(
       'error',
       i18next.t('notes:editor.image_upload.save_failed', {
-        error: error instanceof Error ? error.message : String(error),
+        error: getErrorMessage(error),
         defaultValue: '图片保存失败',
       }),
     );
@@ -333,7 +334,7 @@ export async function insertImageFromDevice(
     showGlobalNotification(
       'error',
       i18next.t('notes:editor.image_upload.save_failed', {
-        error: error instanceof Error ? error.message : String(error),
+        error: getErrorMessage(error),
         defaultValue: '图片保存失败',
       }),
     );

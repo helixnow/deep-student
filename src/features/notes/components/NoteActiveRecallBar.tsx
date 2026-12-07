@@ -39,6 +39,7 @@ export interface NoteActiveRecallBarProps {
   onExit: () => void;
   noteId?: string;
   defaultMaskMath?: boolean;
+  hideCloseButton?: boolean;
   className?: string;
 }
 
@@ -80,6 +81,7 @@ export const NoteActiveRecallBar: React.FC<NoteActiveRecallBarProps> = ({
   onExit,
   noteId,
   defaultMaskMath = false,
+  hideCloseButton = false,
   className,
 }) => {
   const { t } = useTranslation('notes');
@@ -421,14 +423,16 @@ export const NoteActiveRecallBar: React.FC<NoteActiveRecallBarProps> = ({
             {t('activeRecall.resetAll', { defaultValue: '全部重置' })}
           </DsButton>
 
-          <DsButton
-            variant="ghost"
-            size="sm"
-            onClick={() => onExit()}
-          >
-            <X size={14} aria-hidden="true" />
-            {t('activeRecall.exit', { defaultValue: '退出背诵' })}
-          </DsButton>
+          {!hideCloseButton && (
+            <DsButton
+              variant="ghost"
+              size="sm"
+              onClick={() => onExit()}
+            >
+              <X size={14} aria-hidden="true" />
+              {t('activeRecall.exit', { defaultValue: '退出背诵' })}
+            </DsButton>
+          )}
         </div>
       </div>
     </div>

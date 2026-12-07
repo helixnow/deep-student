@@ -1,9 +1,8 @@
-/* stylelint-disable selector-class-pattern */
-
 /* 模板库对话框（Notion 模板选择器同构）：左栏列表 / 右栏真实排版预览 / 底部动作 */
 
 .notes-tpl-dialog.notes-tpl-dialog {
   position: fixed;
+  container: notes-tpl / inline-size;
   width: min(880px, calc(100vw - 32px));
   max-width: none;
   height: min(600px, calc(100dvh - 64px));
@@ -50,7 +49,7 @@
   margin: 10px 0 2px;
   padding: 0 8px;
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: var(--font-size-xs, 0.6875rem);
   font-weight: 500;
 }
 
@@ -103,7 +102,7 @@
   border-radius: 999px;
   background: hsl(var(--primary) / 10%);
   color: hsl(var(--primary));
-  font-size: 10px;
+  font-size: var(--font-size-2xs, 0.625rem);
 }
 
 .notes-tpl-nav-actions {
@@ -210,6 +209,8 @@
    高度为 0 会一直等到 3s 超时——这正是模板库打开/切换「加载很久」的原因 */
 .notes-tpl-preview .crepe-editor-wrapper,
 .notes-tpl-preview .crepe-editor-container { min-height: 160px; }
+
+/* stylelint-disable-next-line selector-class-pattern */
 .notes-tpl-preview .milkdown .ProseMirror { padding: 8px 32px 8px 40px; }
 .notes-tpl-editor { border-color: hsl(var(--border)); }
 .notes-tpl-editor:focus-within { border-color: hsl(var(--ring)); }
@@ -218,7 +219,7 @@
   margin: 0;
   padding: 0 8px;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--font-size-sm, 0.75rem);
 }
 
 .notes-tpl-vars,
@@ -235,7 +236,7 @@
   border-radius: 4px;
   background: hsl(var(--muted));
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--font-size-xs, 0.6875rem);
 }
 
 .notes-tpl-chip {
@@ -243,7 +244,7 @@
   border-radius: 999px;
   background: hsl(var(--muted));
   color: hsl(var(--foreground));
-  font-size: 11px;
+  font-size: var(--font-size-xs, 0.6875rem);
 }
 
 .notes-tpl-defaults { margin: 8px 24px 0; }
@@ -272,7 +273,9 @@
 
 @media (width <= 767.98px) {
   .notes-tpl-dialog.notes-tpl-dialog { height: calc(100dvh - 32px); }
+}
 
+@container notes-tpl (width <= 620px) {
   .notes-tpl-layout {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
@@ -284,6 +287,8 @@
     border-right: 0;
     border-bottom: 1px solid hsl(var(--border) / 60%);
   }
+
+  /* stylelint-disable-next-line selector-class-pattern */
   .notes-tpl-preview .milkdown .ProseMirror { padding: 8px 12px; }
 }
 

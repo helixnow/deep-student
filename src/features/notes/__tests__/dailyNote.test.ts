@@ -25,7 +25,7 @@ import {
   openOrCreateDailyNote,
   openOrCreateDailyNoteWithMeta,
   resetDailyNoteInFlightForTests,
-} from '../dailyNote';
+} from '@/shared/notes/dailyNote';
 
 function makeNode(overrides: Partial<DstuNode> & { id: string; name: string }): DstuNode {
   return {

@@ -10,8 +10,8 @@
  */
 
 import DOMPurify from 'dompurify';
-import katex from 'katex';
 
+import { ensureCrepeKatexLoaded, getLoadedCrepeKatex, hasMarkdownMathSyntax } from '../../lazyKatex';
 import { parseWikiLinkInner } from './format';
 
 export const DEFAULT_PREVIEW_MAX_CHARS = 2500;
@@ -63,8 +63,13 @@ function escapeAttr(text: string): string {
 function renderKatex(tex: string, displayMode: boolean): string {
   const trimmed = tex.trim();
   if (!trimmed) return '';
+  const loadedKatex = getLoadedCrepeKatex();
+  if (!loadedKatex) {
+    void ensureCrepeKatexLoaded().catch(() => null);
+    return `<code>${escapeHtml(trimmed)}</code>`;
+  }
   try {
-    return katex.renderToString(trimmed, {
+    return loadedKatex.renderToString(trimmed, {
       displayMode,
       throwOnError: false,
       strict: false,
@@ -780,4 +785,24 @@ export function renderPreviewMarkdown(
     return '';
   }
   return sanitized;
+}
+
+/**
+ * 异步预览渲染：仅当截断后的 Markdown 实际包含 `$...$` / `$$...$$` 公式语法时才按需加载 KaTeX，
+ * 普通纯文本双链悬停零公式包开销。
+ */
+export async function renderPreviewMarkdownAsync(
+  markdown: string,
+  options: RenderPreviewMarkdownOptions = {},
+): Promise<string> {
+  if (!markdown) return '';
+  const maxChars = options.maxChars ?? DEFAULT_PREVIEW_MAX_CHARS;
+  const withoutFrontmatter = stripFrontmatter(markdown).trim();
+  if (!withoutFrontmatter) return '';
+
+  const { source } = truncatePreviewSource(withoutFrontmatter, maxChars);
+  if (hasMarkdownMathSyntax(source) && !getLoadedCrepeKatex()) {
+    await ensureCrepeKatexLoaded().catch(() => null);
+  }
+  return renderPreviewMarkdown(markdown, options);
 }

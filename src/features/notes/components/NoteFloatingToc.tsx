@@ -7,7 +7,7 @@ import {
   NOTES_ACTIVE_HEADING_EVENT,
   normalizeActiveHeadingText,
   type NotesActiveHeadingDetail,
-} from './outlineActiveHeadingBridge';
+} from '@/shared/notes/outlineActiveHeadingBridge';
 import '@/styles/notes-typography.css';
 import './NoteFloatingToc.css';
 

@@ -4,8 +4,10 @@ import { GearSix, LinkSimple } from '@phosphor-icons/react';
 import { DsDialog } from '@/components/ui/DsDialog';
 import { DsButton } from '@/components/ui/DsButton';
 import { Checkbox } from '@/components/ui/shad/Checkbox';
+import { Input } from '@/components/ui/shad/Input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { cn } from '@/utils/cn';
+import { getErrorMessage } from '@/utils/errorUtils';
 import type { DstuNode } from '@/dstu/types';
 import { NotesAPI, type NoteHistoryRevision, type NoteHistorySummary } from '@/utils/notesApi';
 import type { NoteHistoryCurrent, NoteHistoryRetention, NoteHistorySelection } from '@/utils/notesApi';
@@ -36,9 +38,7 @@ const sources: Record<string, string> = {
 };
 
 function message(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (error && typeof error === 'object' && 'message' in error) return String(error.message);
-  return String(error);
+  return getErrorMessage(error);
 }
 
 /** Independent modal: timeline -> immutable preview & diff -> restore as copy or overwrite. */
@@ -249,7 +249,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                 variant="ghost"
                 size="sm"
                 disabled={busy}
-                className="lg:h-7 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+                className="gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
                 onClick={() => {
                   if (!policy) void retentionPolicy(false);
                 }}
@@ -267,7 +267,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                 <div className="space-y-2.5 border-t border-border/50 pt-2.5">
                   <label className="notes-field">
                     <span>{t('history.bucket_seconds', '合并间隔（秒，0 为不合并）')}</span>
-                    <input
+                    <Input
                       aria-label={t('history.bucket_seconds', '合并间隔（秒，0 为不合并）')}
                       type="number"
                       min={0}
@@ -281,7 +281,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                   </label>
                   <label className="notes-field">
                     <span>{t('history.max_versions', '普通编辑版本上限（0 为不限）')}</span>
-                    <input
+                    <Input
                       aria-label={t('history.max_versions', '普通编辑版本上限（0 为不限）')}
                       type="number"
                       min={0}
@@ -299,7 +299,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                   <div className="flex justify-end">
                     <DsButton
                       size="sm"
-                      className="lg:h-7 text-xs"
+                      className="text-xs"
                       disabled={busy || !Number.isInteger(policy.edit_bucket_seconds) || policy.edit_bucket_seconds < 0 || policy.edit_bucket_seconds > 86400 || (policy.max_edit_versions !== null && (!Number.isInteger(policy.max_edit_versions) || policy.max_edit_versions < 1 || policy.max_edit_versions > 100000))}
                       onClick={() => void retentionPolicy(true)}
                     >
@@ -395,7 +395,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                       aria-pressed={!showDiff}
                       onClick={() => setShowDiff(false)}
                       className={cn(
-                        'lg:h-6 px-2.5 text-xs',
+                        'px-2.5 text-xs',
                         !showDiff && 'bg-background font-medium text-foreground shadow-sm hover:bg-background',
                       )}
                     >
@@ -408,7 +408,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                       disabled={busy}
                       onClick={() => void compareCurrent()}
                       className={cn(
-                        'lg:h-6 px-2.5 text-xs',
+                        'px-2.5 text-xs',
                         showDiff && 'bg-background font-medium text-foreground shadow-sm hover:bg-background',
                       )}
                     >
@@ -419,7 +419,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                   {selected.asset_refs.length > 0 && (
                     <Popover open={refsOpen} onOpenChange={setRefsOpen}>
                       <PopoverTrigger asChild>
-                        <DsButton variant="ghost" size="sm" className="lg:h-7 gap-1 px-2 text-xs text-muted-foreground">
+                        <DsButton variant="ghost" size="sm" className="gap-1 px-2 text-xs text-muted-foreground">
                           <LinkSimple size={13} aria-hidden="true" />
                           <span>{t('history.references', { count: selected.asset_refs.length })}</span>
                         </DsButton>
@@ -511,7 +511,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                       <div className="grid grid-cols-2 gap-3 sm:max-w-xs">
                         <label className="notes-field">
                           <span>{t('history.start_line', '起始行')}</span>
-                          <input
+                          <Input
                             aria-label={t('history.start_line', '起始行')}
                             type="number"
                             min={1}
@@ -531,7 +531,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                         </label>
                         <label className="notes-field">
                           <span>{t('history.end_line', '结束行')}</span>
-                          <input
+                          <Input
                             aria-label={t('history.end_line', '结束行')}
                             type="number"
                             min={selection.start_line}

@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { CircleNotch, Copy, GitDiff, WarningCircle } from '@phosphor-icons/react';
 import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { DsButton } from '@/components/ui/DsButton';
-import { ScrollArea } from '@/components/ui/shad/ScrollArea';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { cn } from '@/utils/cn';
 import { DiffHunksView } from '../AIDiffPanel';
 import type { DiffLine } from '../hooks/useAIEditState';
@@ -198,7 +198,6 @@ export const NotesConflictBanner: React.FC<NotesConflictBannerProps> = ({
                 conflictDiffStats && (conflictDiffStats.added > 0 || conflictDiffStats.removed > 0) ? (
                   <ScrollArea
                     className="min-h-0 flex-1"
-                    applyDefaultViewportClassName={false}
                     viewportClassName="min-h-0 min-w-0 py-1"
                   >
                     <DiffHunksView lines={conflictDiffLines} />

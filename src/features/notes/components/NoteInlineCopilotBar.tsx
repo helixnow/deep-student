@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { CircleNotch, MagicWand, PaperPlaneRight, X } from '@phosphor-icons/react';
 import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { DsButton } from '@/components/ui/DsButton';
+import { Input } from '@/components/ui/shad/Input';
 import type { CanvasEditOperation } from '@/features/notes/hooks/useAIEditState';
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -224,8 +225,11 @@ export interface NoteInlineCopilotBarProps {
   focusSignal?: number;
   floating?: boolean;
   disabled?: boolean;
+  hideCloseButton?: boolean;
   className?: string;
 }
+
+const IME_COMMIT_GUARD_MS = 80;
 
 export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
   open,
@@ -239,6 +243,7 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
   focusSignal,
   floating = false,
   disabled = false,
+  hideCloseButton = false,
   className,
 }) => {
   const { t } = useTranslation('notes');
@@ -247,6 +252,7 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const submittingRef = useRef(false);
+  const lastCompositionEndAtRef = useRef(0);
   const errorId = useId();
 
   useEffect(() => {
@@ -363,17 +369,26 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
     (preset: NoteCopilotPresetSpec) => {
       const label = t(preset.labelKey, { defaultValue: preset.defaultLabel });
       const promptText = t(preset.promptKey, { defaultValue: preset.defaultInstruction });
-      const mergedInstruction = instruction.trim()
-        ? `${promptText}\n补充要求：${instruction.trim()}`
+      const trimmedExtra = instruction.trim();
+      const mergedInstruction = trimmedExtra
+        ? `${promptText}${t('inlineCopilot.additionalRequirement', {
+            text: trimmedExtra,
+            defaultValue: '\n补充要求：{{text}}',
+          })}`
         : promptText;
       void dispatchSubmission(preset.id, mergedInstruction, label);
     },
     [dispatchSubmission, instruction, t],
   );
 
+  const isWithinPostCompositionWindow = () =>
+    Date.now() - lastCompositionEndAtRef.current < IME_COMMIT_GUARD_MS;
+
   const handleContainerKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
-      if (event.defaultPrevented || isComposingKeyEvent(event)) return;
+      if (event.defaultPrevented || isComposingKeyEvent(event) || isWithinPostCompositionWindow()) {
+        return;
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -387,7 +402,9 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
 
   const handleInputKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLInputElement>) => {
-      if (event.defaultPrevented || isComposingKeyEvent(event)) return;
+      if (event.defaultPrevented || isComposingKeyEvent(event) || isWithinPostCompositionWindow()) {
+        return;
+      }
       if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();
         event.stopPropagation();
@@ -432,7 +449,7 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
           </span>
 
           <div className="note-inline-copilot-input-wrap">
-            <input
+            <Input
               ref={inputRef}
               type="text"
               className="note-inline-copilot-input"
@@ -450,6 +467,9 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
                 setInstruction(event.target.value);
                 if (submitError) setSubmitError(null);
               }}
+              onCompositionEnd={() => {
+                lastCompositionEndAtRef.current = Date.now();
+              }}
               onKeyDown={handleInputKeyDown}
             />
           </div>
@@ -465,16 +485,18 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
             >
               <PaperPlaneRight size={15} />
             </DsButton>
-            <DsButton
-              variant="ghost"
-              size="icon"
-              disabled={isBusy}
-              aria-label={t('inlineCopilot.closeAction', { defaultValue: '关闭指令栏' })}
-              title={t('inlineCopilot.closeAction', { defaultValue: '关闭指令栏' })}
-              onClick={() => onClose()}
-            >
-              <X size={15} />
-            </DsButton>
+            {!hideCloseButton && (
+              <DsButton
+                variant="ghost"
+                size="icon"
+                disabled={isBusy}
+                aria-label={t('inlineCopilot.closeAction', { defaultValue: '关闭指令栏' })}
+                title={t('inlineCopilot.closeAction', { defaultValue: '关闭指令栏' })}
+                onClick={() => onClose()}
+              >
+                <X size={15} />
+              </DsButton>
+            )}
           </div>
         </div>
 

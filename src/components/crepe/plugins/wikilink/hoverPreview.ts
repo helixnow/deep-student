@@ -12,7 +12,7 @@ import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 
 import { loadNoteContent } from './noteContent';
-import { renderPreviewMarkdown } from './renderPreviewMarkdown';
+import { renderPreviewMarkdownAsync } from './renderPreviewMarkdown';
 import { dispatchOpenNote } from './types';
 
 const CLASS = 'crepe-wikilink-preview';
@@ -703,7 +703,8 @@ export function scheduleWikilinkPreview(
       if (content === null) {
         bodyState = { kind: 'error' };
       } else {
-        const rendered = renderPreviewMarkdown(content);
+        const rendered = await renderPreviewMarkdownAsync(content);
+        if (token !== requestToken || !anchor.isConnected) return;
         bodyState = rendered ? { kind: 'html', html: rendered } : { kind: 'empty' };
       }
       activeContext = {

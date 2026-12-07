@@ -68,7 +68,7 @@ async function createHeadlessCrepe(
   });
   applyCrepePlugins(crepe, {
     automd: false,
-    inlineCards: options?.inlineCards ? { noteId: 'wave1-note' } : false,
+    inlineCards: options?.inlineCards ? { noteId: 'core-note' } : false,
   });
   await crepe.create();
   const view = crepe.editor.ctx.get(editorViewCtx);
@@ -78,7 +78,7 @@ async function createHeadlessCrepe(
     containerRef: { current: root },
     wrapperRef: { current: root },
     uploadsRef: { current: null },
-    noteIdRef: { current: 'wave1-note' },
+    noteIdRef: { current: 'core-note' },
     readonlyRef: { current: false },
     imePlaceholderLiveRef: { current: false },
     identityOriginalRef: { current: markdown },
@@ -107,7 +107,7 @@ async function createHeadlessCrepe(
   };
 }
 
-describe('Wave 1 Editor Kernel Fixes (W1-1)', () => {
+describe('Crepe Editor Core Fixes', () => {
   describe('Task 1: Lossless image-block semantic alt round-trip & setMarkdown asset:// sanitization', () => {
     it('parses and formats semantic alt, resized semantic alt, and legacy numeric ratios losslessly', () => {
       expect(parseImageBlockAlt('架构图')).toEqual({ alt: '架构图', ratio: 1 });
@@ -624,7 +624,7 @@ describe('Wave 1 Editor Kernel Fixes (W1-1)', () => {
         env.view.dispatch(env.view.state.tr.insertText(' 关键结论 {{特征向量}}', targetPos));
 
         const incrementalSet = inlineCardsPluginKey.getState(env.view.state)!;
-        const fullSet = buildInlineCardDecorations(env.view.state.doc, 'wave1-note');
+        const fullSet = buildInlineCardDecorations(env.view.state.doc, 'core-note');
         const incrementalPositions = incrementalSet.find().map((d) => d.from).sort((a, b) => a - b);
         const fullPositions = fullSet.find().map((d) => d.from).sort((a, b) => a - b);
 

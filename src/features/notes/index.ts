@@ -185,12 +185,12 @@ export {
 } from './aiEditControlRegistry';
 
 // 多标签页标题消歧（workbench 笔记标签栏消费）
-export { disambiguateTabTitles, visualWidth } from './tabTitleDisambiguation';
+export { disambiguateTabTitles, visualWidth } from '@/shared/notes/tabTitleDisambiguation';
 export type {
   TabTitleInput,
   DisambiguatedTabLabel,
   DisambiguateTabTitlesOptions,
-} from './tabTitleDisambiguation';
+} from '@/shared/notes/tabTitleDisambiguation';
 
 // 笔记标签过滤与内部系统标签无损保留（notes / learning-hub / workbench 共用）
 export {
