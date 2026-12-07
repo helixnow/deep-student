@@ -143,6 +143,12 @@ describe('mathLivePreview plugin', () => {
     expect(unclosed.isEmpty).toBe(false);
     expect(unclosed.hasError).toBe(true);
     expect(unclosed.html).toContain('katex-error');
+
+    // Enforces `trust: false` even if caller passes `trust: true` in katexOptions
+    const untrustedHref = renderMathPreviewHtml('\\href{javascript:alert(1)}{click}', {
+      trust: true,
+    });
+    expect(untrustedHref.html.toLowerCase()).not.toContain('href="javascript:');
   });
 
   it('mounts live KaTeX preview inside .milkdown-latex-inline-edit and updates in real time', async () => {
@@ -281,6 +287,22 @@ describe('mathLivePreview plugin', () => {
 
     // Milkdown $prose wrapper factory produces a valid Milkdown plugin function
     expect(typeof createMathLivePreviewPlugin()).toBe('function');
+
+    // 6. Tab, Backspace, Delete, Arrow keys, and Space during IME composition are shielded from ProseMirror keymaps
+    bubbleKeydownSpy.mockClear();
+    innerView.dom.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    for (const key of ['Tab', 'Backspace', 'Delete', 'ArrowLeft', 'ArrowDown', ' ']) {
+      innerView.dom.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key,
+          bubbles: true,
+          cancelable: true,
+          isComposing: true,
+        }),
+      );
+    }
+    innerView.dom.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    expect(bubbleKeydownSpy).not.toHaveBeenCalled();
   });
 });
 

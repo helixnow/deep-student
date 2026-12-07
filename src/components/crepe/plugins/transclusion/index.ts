@@ -14,14 +14,19 @@
 
 import i18next from 'i18next';
 import type { Node as ProseNode } from '@milkdown/prose/model';
-import { Plugin, PluginKey } from '@milkdown/prose/state';
+import { Plugin, PluginKey, type EditorState, type Transaction } from '@milkdown/prose/state';
 import { Decoration, DecorationSet, type EditorView } from '@milkdown/prose/view';
 import { $prose } from '@milkdown/kit/utils';
 import { BLOCK_LINK_OPEN_EVENT, type BlockLinkTarget } from '../blockIdentity/links';
 import { BLOCK_ID_PATTERN, readBlockMarker } from '../blockIdentity/markdown';
 import { defaultWikilinkGetNotes } from '../wikilink/defaultGetNotes';
 import { AUTOMD_PLACEHOLDER_PATTERN, parseWikiLinkInner } from '../wikilink/format';
-import { loadNoteContent, stripMarkdownLight } from '../wikilink/noteContent';
+import {
+  ensureNoteContentWatcher,
+  loadNoteContent,
+  onNoteContentInvalidated,
+  stripMarkdownLight,
+} from '../wikilink/noteContent';
 import { WIKILINK_NODE_NAME } from '../wikilink/schema';
 import {
   dispatchOpenNote,
@@ -33,6 +38,7 @@ import './transclusion.css';
 
 export const MAX_TRANSCLUSION_DEPTH = 1;
 const DEFAULT_CACHE_TTL_MS = 15_000;
+const DEFAULT_MAX_CACHE_ENTRIES = 128;
 const DEFAULT_MAX_PREVIEW_CHARS = 520;
 const LITERAL_EMBED_LINE_RE = /^\s*!\[\[([^[\]\r\n]+?)\]\]\s*$/;
 const NESTED_EMBED_TOKEN_RE = /!\[\[([^[\]\r\n]+?)\]\]/g;
@@ -87,6 +93,8 @@ export interface TransclusionPluginOptions {
   onOpenSource?: (resolved: TransclusionResolvedEmbed) => void;
   /** Cache TTL in milliseconds (default 15,000ms) */
   cacheTtlMs?: number;
+  /** Maximum LRU cache entries retained in memory (default 128) */
+  maxCacheEntries?: number;
   /** Maximum characters rendered in the preview body (default 520) */
   maxPreviewChars?: number;
 }
@@ -104,16 +112,79 @@ export const transclusionPluginKey = new PluginKey<DecorationSet>('crepeTransclu
 
 const embedCache = new Map<string, CacheEntry>();
 const inflightRequests = new Map<string, Promise<TransclusionResolvedEmbed | null>>();
+let cacheInvalidationEpoch = 0;
 
-/** Clears the in-memory transclusion cache (useful in tests or bulk workspace updates). */
-export function clearTransclusionCache(targetPrefix?: string): void {
-  if (!targetPrefix) {
+function setEmbedCacheEntry(
+  cacheKey: string,
+  entry: CacheEntry,
+  maxEntries = DEFAULT_MAX_CACHE_ENTRIES,
+): void {
+  const cap = Math.max(1, maxEntries);
+  embedCache.delete(cacheKey);
+  embedCache.set(cacheKey, entry);
+  while (embedCache.size > cap) {
+    const oldestKey = embedCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    embedCache.delete(oldestKey);
+  }
+}
+
+/** Returns current in-memory LRU cache entry count (for diagnostics and unit tests). */
+export function getTransclusionCacheSize(): number {
+  return embedCache.size;
+}
+
+/** Invalidates cached transclusion entries matching a changed `noteId` (or all entries if omitted). */
+export function invalidateTransclusionCacheForNote(noteId?: string): void {
+  if (!noteId) {
+    if (embedCache.size > 0 || inflightRequests.size > 0) {
+      cacheInvalidationEpoch += 1;
+    }
     embedCache.clear();
     inflightRequests.clear();
     return;
   }
-  for (const key of embedCache.keys()) {
-    if (key.includes(targetPrefix)) embedCache.delete(key);
+  const normId = noteId.trim().toLocaleLowerCase();
+  let removed = false;
+  for (const [key, entry] of embedCache.entries()) {
+    if (
+      entry.value === null
+      || entry.value.noteId === noteId
+      || entry.value.noteId.toLocaleLowerCase() === normId
+      || key.toLocaleLowerCase().includes(`::${normId}::`)
+    ) {
+      embedCache.delete(key);
+      removed = true;
+    }
+  }
+  if (removed) {
+    cacheInvalidationEpoch += 1;
+  }
+}
+
+onNoteContentInvalidated((noteId) => {
+  invalidateTransclusionCacheForNote(noteId);
+});
+
+/** Clears the in-memory transclusion cache (useful in tests or bulk workspace updates). */
+export function clearTransclusionCache(targetPrefix?: string): void {
+  if (!targetPrefix) {
+    if (embedCache.size > 0 || inflightRequests.size > 0) {
+      cacheInvalidationEpoch += 1;
+    }
+    embedCache.clear();
+    inflightRequests.clear();
+    return;
+  }
+  let removed = false;
+  for (const [key, entry] of embedCache.entries()) {
+    if (key.includes(targetPrefix) || entry.value?.noteId === targetPrefix) {
+      embedCache.delete(key);
+      removed = true;
+    }
+  }
+  if (removed) {
+    cacheInvalidationEpoch += 1;
   }
 }
 
@@ -242,6 +313,7 @@ export function matchParagraphTransclusion(paragraph: ProseNode): TransclusionTa
  */
 export function findTransclusionMatches(doc: ProseNode): TransclusionDocMatch[] {
   const matches: TransclusionDocMatch[] = [];
+  const occurrenceByTarget = new Map<string, number>();
 
   doc.descendants((node, pos) => {
     if (node.type.spec.code || node.type.name === 'code_block' || node.type.name === 'fence') {
@@ -253,11 +325,14 @@ export function findTransclusionMatches(doc: ProseNode): TransclusionDocMatch[] 
     const spec = matchParagraphTransclusion(node);
     if (spec) {
       const widgetPos = pos + node.nodeSize;
+      const baseIdentity = `${spec.rawTarget}::${spec.label ?? ''}`;
+      const occurrence = occurrenceByTarget.get(baseIdentity) ?? 0;
+      occurrenceByTarget.set(baseIdentity, occurrence + 1);
       matches.push({
         ...spec,
         blockPos: pos,
         widgetPos,
-        key: `transclude:${pos}:${spec.rawTarget}:${spec.label ?? ''}`,
+        key: `transclude:${baseIdentity}#${occurrence}`,
       });
     }
     return false;
@@ -503,6 +578,32 @@ async function defaultResolveEmbed(
   };
 }
 
+function buildEmbedCacheKey(
+  query: TransclusionQuery,
+  options: TransclusionPluginOptions,
+): string {
+  const resolverKey = options.resolveNoteEmbed ? 'custom' : 'default';
+  return `${resolverKey}::${query.sourceNoteId ?? ''}::${query.target}::${query.heading ?? ''}::${query.blockId ?? ''}`;
+}
+
+function peekCachedEmbed(
+  query: TransclusionQuery,
+  options: TransclusionPluginOptions,
+): { hit: true; value: TransclusionResolvedEmbed | null } | { hit: false } {
+  if (query.depth >= MAX_TRANSCLUSION_DEPTH) {
+    return { hit: true, value: null };
+  }
+  const cacheKey = buildEmbedCacheKey(query, options);
+  const cached = embedCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    // LRU promotion on cache hit
+    embedCache.delete(cacheKey);
+    embedCache.set(cacheKey, cached);
+    return { hit: true, value: cached.value };
+  }
+  return { hit: false };
+}
+
 function resolveWithCache(
   query: TransclusionQuery,
   options: TransclusionPluginOptions,
@@ -511,15 +612,15 @@ function resolveWithCache(
     return Promise.resolve(null);
   }
 
-  const resolverKey = options.resolveNoteEmbed ? 'custom' : 'default';
-  const cacheKey = `${resolverKey}::${query.sourceNoteId ?? ''}::${query.target}::${query.heading ?? ''}::${query.blockId ?? ''}`;
-  const ttlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
-  const now = Date.now();
-
-  const cached = embedCache.get(cacheKey);
-  if (cached && cached.expiresAt > now) {
-    return Promise.resolve(cached.value);
+  ensureNoteContentWatcher();
+  const syncHit = peekCachedEmbed(query, options);
+  if (syncHit.hit) {
+    return Promise.resolve(syncHit.value);
   }
+
+  const cacheKey = buildEmbedCacheKey(query, options);
+  const ttlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+  const maxEntries = options.maxCacheEntries ?? DEFAULT_MAX_CACHE_ENTRIES;
 
   const existingInflight = inflightRequests.get(cacheKey);
   if (existingInflight) return existingInflight;
@@ -531,7 +632,11 @@ function resolveWithCache(
   const promise = Promise.resolve(runner)
     .then((result) => {
       if (!result) {
-        embedCache.set(cacheKey, { expiresAt: Date.now() + Math.min(ttlMs, 3_000), value: null });
+        setEmbedCacheEntry(
+          cacheKey,
+          { expiresAt: Date.now() + Math.min(ttlMs, 3_000), value: null },
+          maxEntries,
+        );
         return null;
       }
       // Enforce depth = 1 sanitization even on custom resolver excerpts
@@ -540,7 +645,11 @@ function resolveWithCache(
         ...result,
         excerpt: sanitizedExcerpt,
       };
-      embedCache.set(cacheKey, { expiresAt: Date.now() + ttlMs, value: normalized });
+      setEmbedCacheEntry(
+        cacheKey,
+        { expiresAt: Date.now() + ttlMs, value: normalized },
+        maxEntries,
+      );
       return normalized;
     })
     .catch(() => null)
@@ -591,6 +700,74 @@ function createEmbedIconSvg(): SVGSVGElement {
   return svg;
 }
 
+function applyResolvedStateToCard(
+  card: HTMLElement,
+  header: HTMLElement,
+  pillText: HTMLElement,
+  body: HTMLElement,
+  match: TransclusionDocMatch,
+  resolved: TransclusionResolvedEmbed | null,
+  currentNoteId: string | undefined,
+  options: TransclusionPluginOptions,
+): void {
+  if (!resolved) {
+    card.setAttribute('data-embed-state', 'missing');
+    body.className = 'crepe-transclusion-body crepe-transclusion-body-muted';
+    body.textContent = i18next.t('notes:transclusion.unresolved', {
+      target: buildSourcePillLabel(match),
+      defaultValue: '未找到可嵌入的源内容：{{target}}',
+    });
+    return;
+  }
+
+  if (currentNoteId && resolved.noteId === currentNoteId && !match.heading && !match.blockId) {
+    card.setAttribute('data-embed-state', 'cycle');
+    body.className = 'crepe-transclusion-body crepe-transclusion-body-muted';
+    body.textContent = i18next.t('notes:transclusion.selfCycleGuard', {
+      defaultValue: '已阻止当前笔记自嵌套引用，避免循环展开。',
+    });
+    return;
+  }
+
+  card.setAttribute('data-embed-state', 'ready');
+  pillText.textContent = buildSourcePillLabel(match, resolved.title);
+
+  header.querySelector('[data-testid="crepe-transclusion-jump"]')?.remove();
+  const jumpBtn = document.createElement('button');
+  jumpBtn.type = 'button';
+  jumpBtn.className = 'crepe-transclusion-jump-btn';
+  jumpBtn.setAttribute('data-testid', 'crepe-transclusion-jump');
+  const jumpLabel = i18next.t('notes:transclusion.openSource', {
+    defaultValue: '跳转源位置',
+  });
+  jumpBtn.textContent = jumpLabel;
+  jumpBtn.setAttribute('aria-label', `${jumpLabel}: ${resolved.title}`);
+  jumpBtn.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  jumpBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (options.onOpenSource) {
+      options.onOpenSource(resolved);
+    } else {
+      defaultOpenSource(resolved);
+    }
+  });
+  header.appendChild(jumpBtn);
+
+  if (resolved.excerpt.trim()) {
+    body.className = 'crepe-transclusion-body';
+    body.textContent = resolved.excerpt;
+  } else {
+    body.className = 'crepe-transclusion-body crepe-transclusion-body-muted';
+    body.textContent = i18next.t('notes:transclusion.emptySection', {
+      defaultValue: '源位置暂无正文内容。',
+    });
+  }
+}
+
 function createTransclusionWidgetDOM(
   match: TransclusionDocMatch,
   options: TransclusionPluginOptions,
@@ -633,82 +810,35 @@ function createTransclusionWidgetDOM(
     return card;
   }
 
+  card.appendChild(body);
+
+  const query: TransclusionQuery = {
+    target: match.target,
+    heading: match.heading,
+    blockId: match.blockId,
+    label: match.label,
+    sourceNoteId: currentNoteId,
+    depth: 0,
+  };
+
+  // Synchronous cache hit: render ready/missing/cycle state immediately with zero loading flicker.
+  const syncHit = peekCachedEmbed(query, options);
+  if (syncHit.hit) {
+    ensureNoteContentWatcher();
+    applyResolvedStateToCard(card, header, pillText, body, match, syncHit.value, currentNoteId, options);
+    return card;
+  }
+
   card.setAttribute('data-embed-state', 'loading');
   body.textContent = i18next.t('notes:transclusion.loading', {
     defaultValue: '正在加载嵌入内容…',
   });
-  card.appendChild(body);
 
   let disposed = false;
 
-  void resolveWithCache(
-    {
-      target: match.target,
-      heading: match.heading,
-      blockId: match.blockId,
-      label: match.label,
-      sourceNoteId: currentNoteId,
-      depth: 0,
-    },
-    options,
-  ).then((resolved) => {
+  void resolveWithCache(query, options).then((resolved) => {
     if (disposed) return;
-
-    if (!resolved) {
-      card.setAttribute('data-embed-state', 'missing');
-      body.className = 'crepe-transclusion-body crepe-transclusion-body-muted';
-      body.textContent = i18next.t('notes:transclusion.unresolved', {
-        target: buildSourcePillLabel(match),
-        defaultValue: '未找到可嵌入的源内容：{{target}}',
-      });
-      return;
-    }
-
-    if (currentNoteId && resolved.noteId === currentNoteId && !match.heading && !match.blockId) {
-      card.setAttribute('data-embed-state', 'cycle');
-      body.className = 'crepe-transclusion-body crepe-transclusion-body-muted';
-      body.textContent = i18next.t('notes:transclusion.selfCycleGuard', {
-        defaultValue: '已阻止当前笔记自嵌套引用，避免循环展开。',
-      });
-      return;
-    }
-
-    card.setAttribute('data-embed-state', 'ready');
-    pillText.textContent = buildSourcePillLabel(match, resolved.title);
-
-    const jumpBtn = document.createElement('button');
-    jumpBtn.type = 'button';
-    jumpBtn.className = 'crepe-transclusion-jump-btn';
-    jumpBtn.setAttribute('data-testid', 'crepe-transclusion-jump');
-    const jumpLabel = i18next.t('notes:transclusion.openSource', {
-      defaultValue: '跳转源位置',
-    });
-    jumpBtn.textContent = jumpLabel;
-    jumpBtn.setAttribute('aria-label', `${jumpLabel}: ${resolved.title}`);
-    jumpBtn.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-    });
-    jumpBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (options.onOpenSource) {
-        options.onOpenSource(resolved);
-      } else {
-        defaultOpenSource(resolved);
-      }
-    });
-    header.appendChild(jumpBtn);
-
-    if (resolved.excerpt.trim()) {
-      body.className = 'crepe-transclusion-body';
-      body.textContent = resolved.excerpt;
-    } else {
-      body.className = 'crepe-transclusion-body crepe-transclusion-body-muted';
-      body.textContent = i18next.t('notes:transclusion.emptySection', {
-        defaultValue: '源位置暂无正文内容。',
-      });
-    }
+    applyResolvedStateToCard(card, header, pillText, body, match, resolved, currentNoteId, options);
   });
 
   // Expose cleanup hook if ProseMirror destroys widget
@@ -719,9 +849,84 @@ function createTransclusionWidgetDOM(
   return card;
 }
 
+function rangeContainsTransclusionParagraph(
+  doc: ProseNode,
+  from: number,
+  to: number,
+): boolean {
+  const maxPos = doc.content.size;
+  const clampedFrom = Math.max(0, Math.min(from, maxPos));
+  const clampedTo = Math.max(clampedFrom, Math.min(to, maxPos));
+
+  if (clampedFrom === clampedTo) {
+    const $pos = doc.resolve(clampedFrom);
+    for (let d = $pos.depth; d >= 1; d -= 1) {
+      const ancestor = $pos.node(d);
+      if (ancestor.type.name === 'paragraph') {
+        return matchParagraphTransclusion(ancestor) !== null;
+      }
+    }
+    return false;
+  }
+
+  let found = false;
+  doc.nodesBetween(clampedFrom, clampedTo, (node) => {
+    if (found) return false;
+    if (node.type.spec.code || node.type.name === 'code_block' || node.type.name === 'fence') {
+      return false;
+    }
+    if (node.type.name === 'paragraph') {
+      if (matchParagraphTransclusion(node) !== null) {
+        found = true;
+      }
+      return false;
+    }
+    return true;
+  });
+  return found;
+}
+
+function transactionTouchesTransclusion(
+  tr: Transaction,
+  oldSet: DecorationSet,
+  oldState: EditorState,
+  newState: EditorState,
+): boolean {
+  if (tr.steps.length === 0) return false;
+
+  let touched = false;
+  for (let i = 0; i < tr.mapping.maps.length && !touched; i += 1) {
+    const stepMap = tr.mapping.maps[i]!;
+    const invBefore = tr.mapping.slice(0, i).invert();
+    const toFinal = tr.mapping.slice(i + 1);
+
+    stepMap.forEach((oldStart, oldEnd, newStart, newEnd) => {
+      if (touched) return;
+      const origFrom = Math.max(0, Math.min(invBefore.map(oldStart, -1), oldState.doc.content.size));
+      const origTo = Math.max(origFrom, Math.min(invBefore.map(oldEnd, 1), oldState.doc.content.size));
+      const finalFrom = Math.max(0, Math.min(toFinal.map(newStart, -1), newState.doc.content.size));
+      const finalTo = Math.max(finalFrom, Math.min(toFinal.map(newEnd, 1), newState.doc.content.size));
+
+      if (origFrom < origTo && oldSet.find(origFrom, origTo).length > 0) {
+        touched = true;
+        return;
+      }
+      if (
+        rangeContainsTransclusionParagraph(oldState.doc, origFrom, origTo)
+        || rangeContainsTransclusionParagraph(newState.doc, finalFrom, finalTo)
+      ) {
+        touched = true;
+      }
+    });
+  }
+
+  return touched;
+}
+
 export function buildTransclusionDecorations(
   doc: ProseNode,
   options: TransclusionPluginOptions = {},
+  rebuildGen = 0,
 ): DecorationSet {
   const matches = findTransclusionMatches(doc);
   if (matches.length === 0) return DecorationSet.empty;
@@ -731,8 +936,8 @@ export function buildTransclusionDecorations(
       match.widgetPos,
       () => createTransclusionWidgetDOM(match, options),
       {
-        side: 1,
-        key: match.key,
+        side: -1,
+        key: `${match.key}@${cacheInvalidationEpoch}:${rebuildGen}`,
         ignoreSelection: true,
         stopEvent: (event) =>
           event.target instanceof Element &&
@@ -753,6 +958,7 @@ export function createTransclusionProsePlugin(
 ): Plugin<DecorationSet> {
   let boundView: EditorView | null = null;
   let domComposing = false;
+  let rebuildGen = 0;
 
   const isComposing = (): boolean => Boolean(domComposing || boundView?.composing);
 
@@ -770,14 +976,15 @@ export function createTransclusionProsePlugin(
       };
     },
     state: {
-      init: (_config, state) => buildTransclusionDecorations(state.doc, options),
-      apply: (tr, oldSet, _oldState, newState) => {
+      init: (_config, state) => buildTransclusionDecorations(state.doc, options, rebuildGen),
+      apply: (tr, oldSet, oldState, newState) => {
         const meta = tr.getMeta(transclusionPluginKey) as TransclusionPluginMeta | undefined;
         if (meta?.forceRebuild) {
           if (isComposing()) {
-            return oldSet.map(tr.mapping, tr.doc);
+            return oldSet.map(tr.mapping, newState.doc);
           }
-          return buildTransclusionDecorations(newState.doc, options);
+          rebuildGen += 1;
+          return buildTransclusionDecorations(newState.doc, options, rebuildGen);
         }
 
         if (!tr.docChanged) {
@@ -785,10 +992,14 @@ export function createTransclusionProsePlugin(
         }
 
         if (isComposing() || Boolean(tr.getMeta('composition'))) {
-          return oldSet.map(tr.mapping, tr.doc);
+          return oldSet.map(tr.mapping, newState.doc);
         }
 
-        return buildTransclusionDecorations(newState.doc, options);
+        if (!transactionTouchesTransclusion(tr, oldSet, oldState, newState)) {
+          return oldSet.map(tr.mapping, newState.doc);
+        }
+
+        return buildTransclusionDecorations(newState.doc, options, rebuildGen);
       },
     },
     props: {

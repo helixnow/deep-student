@@ -77,6 +77,7 @@ import {
 } from './tableEnhancements';
 import { canonicalDocumentPlugin } from '../canonicalDocument';
 import { crepeExecuteCommand, crepeCommandBindingsPlugin } from '../commandRegistry';
+import { preprocessMarkdownForCrepe, sanitizeGfmTableMathPipes } from '../crepeMarkdownSanitizer';
 import { installMilkdownCtxCompat } from '../milkdownCtxCompat';
 import type { CrepePluginsOptions } from './options';
 import './transclusion/transclusion.css';
@@ -97,6 +98,7 @@ export {
   escapeTableMathLatex,
   escapeUnescapedPipesInTableMath,
   MATH_LIVE_PREVIEW_PLUGIN_KEY,
+  sanitizeGfmTableMathPipes,
   TABLE_ENHANCEMENTS_PLUGIN_KEY,
   transclusionPluginKey,
 };
@@ -365,90 +367,6 @@ export const applyCrepePlugins = (
   }
 };
 
-/**
- * 仅对真正的 GFM 表格块（含对齐分隔行 `| --- |`）执行表格行内公式竖线转义，
- * 严禁改动普通正文段落中的绝对值 `$|x|$` 或围栏代码块中的内容。
- */
-const GFM_TABLE_DELIMITER_LINE_RE = /^\s*\|?(?:\s*:?-{1,}:?\s*\|)+\s*:?-{1,}:?\s*\|?\s*$/;
-
-export function sanitizeGfmTableMathPipes(markdown: string): string {
-  if (!markdown || !markdown.includes('|') || !markdown.includes('$')) {
-    return markdown;
-  }
-
-  const lineEnding = markdown.includes('\r\n') ? '\r\n' : '\n';
-  const lines = markdown.split(/\r?\n/);
-  const inCodeFence = new Array<boolean>(lines.length).fill(false);
-  let activeFence: string | null = null;
-  let hasTableDelimiter = false;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]!;
-      if (!activeFence) {
-        activeFence = marker[0]!.repeat(marker.length);
-      } else if (line.trimStart().startsWith(activeFence)) {
-        activeFence = null;
-      }
-      inCodeFence[i] = true;
-      continue;
-    }
-    if (activeFence) {
-      inCodeFence[i] = true;
-      continue;
-    }
-    if (GFM_TABLE_DELIMITER_LINE_RE.test(line)) {
-      hasTableDelimiter = true;
-    }
-  }
-
-  if (!hasTableDelimiter) {
-    return markdown;
-  }
-
-  const isTableCandidateLine = (idx: number): boolean => {
-    if (idx < 0 || idx >= lines.length || inCodeFence[idx]) return false;
-    const trimmed = lines[idx]!.trim();
-    return trimmed.length > 0 && trimmed.includes('|');
-  };
-
-  let changed = false;
-  let cursor = 0;
-  const outputLines = [...lines];
-
-  while (cursor < lines.length) {
-    if (!isTableCandidateLine(cursor)) {
-      cursor += 1;
-      continue;
-    }
-    let end = cursor;
-    let blockHasDelimiter = false;
-    while (end < lines.length && isTableCandidateLine(end)) {
-      if (GFM_TABLE_DELIMITER_LINE_RE.test(lines[end]!)) {
-        blockHasDelimiter = true;
-      }
-      end += 1;
-    }
-    // GFM 表格至少包含表头行 + 分隔行（分隔行不能是块的第 0 行）
-    if (blockHasDelimiter && end - cursor >= 2 && !GFM_TABLE_DELIMITER_LINE_RE.test(lines[cursor]!)) {
-      const blockText = lines.slice(cursor, end).join(lineEnding);
-      const sanitizedBlock = escapeUnescapedPipesInTableMath(blockText);
-      if (sanitizedBlock !== blockText) {
-        changed = true;
-        const replaced = sanitizedBlock.split(/\r?\n/);
-        for (let k = 0; k < replaced.length && cursor + k < end; k += 1) {
-          outputLines[cursor + k] = replaced[k]!;
-        }
-      }
-    }
-    cursor = end;
-  }
-
-  return changed ? outputLines.join(lineEnding) : markdown;
-}
-
 export interface Wave2CrepeEnhancementsOptions {
   /** 当前笔记 ID（或惰性读取函数），用于透视嵌入自循环守卫与表格列宽缓存命名空间 */
   noteId?: string | (() => string | null | undefined);
@@ -623,7 +541,6 @@ function buildLayerSafeTransclusionOptions(
       !query.heading &&
       !query.blockId
     ) {
-      console.error('[DIAG-SELF-CYCLE]', { query, resolvedId, resolvedTitle });
       return {
         noteId: resolvedId,
         title: resolvedTitle,
@@ -746,11 +663,14 @@ export function applyWave2CrepeEnhancements(
   };
 
   crepe.editor.config((ctx) => {
+    (ctx as typeof ctx & { __dsProtectTableMathPipes?: boolean }).__dsProtectTableMathPipes = protectTableMathPipes;
     if (typeof ctx.isInjected !== 'function') return;
 
-    if (protectTableMathPipes && ctx.isInjected(defaultValueCtx)) {
+    if (ctx.isInjected(defaultValueCtx)) {
       ctx.update(defaultValueCtx, (prevDefault) =>
-        typeof prevDefault === 'string' ? sanitizeGfmTableMathPipes(prevDefault) : prevDefault,
+        typeof prevDefault === 'string'
+          ? preprocessMarkdownForCrepe(prevDefault, { protectTableMathPipes })
+          : prevDefault,
       );
     }
 
@@ -759,12 +679,19 @@ export function applyWave2CrepeEnhancements(
     ctx.update(editorStateOptionsCtx, (prevStateOpts) => (stateOptions) => {
       const resolved = prevStateOpts(stateOptions);
 
-      if (protectTableMathPipes && ctx.isInjected(parserCtx)) {
+      if (ctx.isInjected(parserCtx)) {
         ctx.update(parserCtx, (baseParser) => {
-          const flagged = baseParser as ((md: string) => ProseNode) & { __dsTablePipeProtected?: boolean };
-          if (flagged.__dsTablePipeProtected) return baseParser;
+          const flagged = baseParser as ((md: string) => ProseNode) & {
+            __dsTablePipeProtected?: boolean;
+            __dsCanonicalPreprocessed?: boolean;
+          };
+          if (flagged.__dsCanonicalPreprocessed || flagged.__dsTablePipeProtected) return baseParser;
           const wrappedParser = ((markdown: string) =>
-            baseParser(typeof markdown === 'string' ? sanitizeGfmTableMathPipes(markdown) : markdown)) as typeof flagged;
+            baseParser(
+              typeof markdown === 'string'
+                ? preprocessMarkdownForCrepe(markdown, { protectTableMathPipes })
+                : markdown,
+            )) as typeof flagged;
           wrappedParser.__dsTablePipeProtected = true;
           return wrappedParser;
         });

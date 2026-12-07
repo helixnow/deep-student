@@ -4,7 +4,8 @@ import { ParserState, SerializerState } from '@milkdown/transformer';
 import { EditorState } from '@milkdown/prose/state';
 import type { Node } from '@milkdown/prose/model';
 import { trailingConfig } from '@milkdown/kit/plugin/trailing';
-import { escapeCurrencyDollarsForMath } from './crepeMarkdownSanitizer';
+import { resolveCrepePreprocessOptionsFromCtx } from './canonicalDocument';
+import { preprocessMarkdownForCrepe } from './crepeMarkdownSanitizer';
 import { normalizeOfficialDiffDoc, withoutTrailingPlaceholderParagraph } from './officialDiffAdapter';
 
 // Source positions and list looseness describe spelling/layout, not document content.
@@ -57,14 +58,15 @@ export function normalizeMarkdown(ctx: Ctx, markdown: string): string {
     try { return SerializerState.create(schema, remark)(doc); }
     finally { ctx.set(editorViewCtx, view); }
   };
-  const safeMarkdown = escapeCurrencyDollarsForMath(markdown);
+  const preprocessOptions = resolveCrepePreprocessOptionsFromCtx(ctx);
+  const safeMarkdown = preprocessMarkdownForCrepe(markdown, preprocessOptions);
   const raw = parse(safeMarkdown);
   if (!raw) throw new Error('Markdown parsing failed.');
   const parsed = normalizeOfficialDiffDoc(raw);
   parsed.check();
   const canonical = serialize(parsed);
   const tree = (source: string) => {
-    const safeSource = escapeCurrencyDollarsForMath(source);
+    const safeSource = preprocessMarkdownForCrepe(source, preprocessOptions);
     return remark.runSync(remark.parse(safeSource), safeSource);
   };
   // Comparing PM documents alone would miss nodes already dropped by the schema parser.
@@ -74,7 +76,7 @@ export function normalizeMarkdown(ctx: Ctx, markdown: string): string {
   )) {
     throw new Error('Markdown normalization would change or lose content unsupported by the editor schema.');
   }
-  const reparsedRaw = parse(escapeCurrencyDollarsForMath(canonical));
+  const reparsedRaw = parse(preprocessMarkdownForCrepe(canonical, preprocessOptions));
   const reparsed = reparsedRaw && normalizeOfficialDiffDoc(reparsedRaw);
   if (!reparsed
     || !withoutTrailingPlaceholderParagraph(parsed).eq(withoutTrailingPlaceholderParagraph(reparsed))) {

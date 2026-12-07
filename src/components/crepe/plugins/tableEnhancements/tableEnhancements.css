@@ -24,7 +24,7 @@ table[data-ds-has-col-widths='true'] :is(th, td) {
 .ds-table-resize-rail {
   position: absolute;
   inset: 0;
-  z-index: 24;
+  z-index: var(--notes-z-table-resizer, 5);
   pointer-events: none;
 }
 
@@ -70,9 +70,11 @@ table[data-ds-has-col-widths='true'] :is(th, td) {
   user-select: none;
 }
 
-@media (pointer: coarse) {
+@media (width <= 767.98px), (pointer: coarse) {
+  .ds-table-resize-rail,
   .ds-table-col-resizer {
-    width: 16px;
+    display: none;
+    pointer-events: none;
   }
 }
 

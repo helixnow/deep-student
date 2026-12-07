@@ -1,5 +1,5 @@
 import { Schema } from '@milkdown/prose/model';
-import { EditorState, TextSelection } from '@milkdown/prose/state';
+import { EditorState, NodeSelection, TextSelection } from '@milkdown/prose/state';
 import { EditorView } from '@milkdown/prose/view';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -19,11 +19,20 @@ vi.mock('../history', () => ({
 
 const schema = new Schema({
   nodes: {
-    doc: { content: 'paragraph+' },
+    doc: { content: 'block+' },
     paragraph: {
+      group: 'block',
       content: 'text*',
       toDOM: () => ['p', 0],
       parseDOM: [{ tag: 'p' }],
+    },
+    image_block: {
+      group: 'block',
+      atom: true,
+      selectable: true,
+      attrs: { src: { default: '' } },
+      toDOM: (node) => ['figure', { 'data-src': node.attrs.src }],
+      parseDOM: [{ tag: 'figure[data-src]' }],
     },
     text: {},
   },
@@ -170,5 +179,37 @@ describe('voice input ProseMirror and contenteditable target integration', () =>
     expect(insertTranscriptIntoEditable(div, 'DeepStudent')).toBe(true);
     expect(div.textContent).toBe('Hello DeepStudent');
     expect(onInput).toHaveBeenCalledTimes(1);
+  });
+
+  it('guards active IME composition and safely inserts sibling paragraph on block-level NodeSelection without RangeError ([P2-9])', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const state = EditorState.create({
+      schema,
+      doc: schema.node('doc', null, [
+        schema.node('image_block', { src: 'notes_assets/diagram.png' }),
+      ]),
+    });
+    const view = new EditorView(host, { state });
+    cleanups.push(() => {
+      view.destroy();
+      host.remove();
+    });
+
+    // Select the top-level `image_block` node (`$from.parent` is `doc`, `inlineContent === false`)
+    view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, 0)));
+
+    // 1. Refuse insertion while ProseMirror view is in active IME composition
+    Object.defineProperty(view, 'composing', { value: true, configurable: true });
+    expect(insertTranscriptIntoEditable(view, '组词期间禁止打断')).toBe(false);
+    expect(view.state.doc.childCount).toBe(1);
+    Reflect.deleteProperty(view, 'composing');
+
+    // 2. Block-level NodeSelection inserts a new sibling paragraph below the image without throwing RangeError
+    expect(insertTranscriptIntoEditable(view, '图片下方的语音批注')).toBe(true);
+    expect(view.state.doc.childCount).toBe(2);
+    expect(view.state.doc.child(0).type.name).toBe('image_block');
+    expect(view.state.doc.child(1).type.name).toBe('paragraph');
+    expect(view.state.doc.child(1).textContent).toBe('图片下方的语音批注');
   });
 });

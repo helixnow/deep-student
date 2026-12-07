@@ -295,6 +295,7 @@
 }
 
 .crepe-wikilink-preview--pinned {
+  z-index: var(--notes-z-pinned-preview, 1200);
   border-color: hsl(var(--primary) / 38%);
   resize: both;
   min-width: 16rem;

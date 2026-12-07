@@ -18,9 +18,11 @@
   --notes-ink: hsl(var(--foreground));
 
   /* 局部层叠令牌（处于 isolated 容器内部，避免硬编码魔数） */
+  --notes-z-table-resizer: 5;
   --notes-z-floating: 15;
   --notes-z-chrome: 20;
   --notes-z-subscreen: 60;
+  --notes-z-pinned-preview: 1200;
 
   /* Body */
   --notes-body-size: calc(16px * var(--font-size-scale, 1));

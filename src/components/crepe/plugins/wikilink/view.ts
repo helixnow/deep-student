@@ -10,6 +10,7 @@ import i18next from 'i18next';
 import type { Node as ProseNode } from '@milkdown/prose/model';
 import type { EditorView, NodeView } from '@milkdown/prose/view';
 import { $view } from '@milkdown/kit/utils';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 
 import { wikilinkSchema, WIKILINK_NODE_NAME } from './schema';
 import { splitWikiLinkTarget } from './format';
@@ -268,6 +269,7 @@ function createWikilinkView(
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isComposingKeyEvent(event)) return;
       if (event.key !== 'Enter' && event.key !== ' ') return;
       onClick(event);
     };

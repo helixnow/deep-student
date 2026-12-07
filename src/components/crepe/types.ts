@@ -64,6 +64,13 @@ export interface FullDocumentApi extends CrepeEditorApi {
 
 export type { AgentHighlightMeta };
 
+export interface CrepeSetMarkdownOptions {
+  /** Whether programmatic replacement should push onto ProseMirror's undo stack (defaults to `false`). */
+  addToHistory?: boolean;
+  /** Whether programmatic replacement should emit `onDocumentChange` / `onChange` callbacks (defaults to `true`). */
+  emitChange?: boolean;
+}
+
 /**
  * Crepe 编辑器对外暴露的 API
  */
@@ -91,8 +98,8 @@ export interface CrepeEditorApi {
   /** 获取当前 Markdown 内容 */
   getMarkdown: () => string;
   
-  /** 设置 Markdown 内容（会替换当前内容） */
-  setMarkdown: (markdown: string) => boolean;
+  /** 设置 Markdown 内容（会替换当前内容，默认不推入用户 Undo 历史栈） */
+  setMarkdown: (markdown: string, options?: CrepeSetMarkdownOptions) => boolean;
 
   /** Parse/serialize without mutation; rejects schema content loss before returning canonical Markdown. */
   normalizeMarkdown?: (markdown: string) => string;
@@ -277,7 +284,7 @@ export interface CrepeEditorApi {
   insertTable: () => void;
 
   /**
-   * 📱 在当前选区所属顶层块打开块操作菜单（Turn into / 复制 / 删除等）。
+   * 在当前选区所属顶层块打开块操作菜单（Turn into / 复制 / 删除等）。
    * 触屏无 hover 块句柄，由移动端工具条的「块操作」入口调用；可选以兼容旧实现。
    */
   openBlockMenuAtSelection?: () => void;

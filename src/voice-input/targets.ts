@@ -1,3 +1,4 @@
+import { TextSelection } from '@milkdown/prose/state';
 import * as eventRegistryModule from '@/hooks/useEventRegistry';
 import type { VoiceInputInsertMode, VoiceInputTarget } from './types';
 
@@ -22,18 +23,40 @@ export interface ProseMirrorTransactionLike {
 
 export interface ProseMirrorViewLike {
   state: {
+    doc?: {
+      content: { size: number };
+      resolve: (pos: number) => unknown;
+    };
+    schema?: {
+      nodes?: Record<string, { create: (attrs?: unknown, content?: unknown) => unknown } | undefined>;
+      text?: (text: string) => unknown;
+    };
     selection: {
       from: number;
       to: number;
+      $from?: {
+        depth: number;
+        parent?: {
+          inlineContent?: boolean;
+          canReplaceWith?: (from: number, to: number, type: unknown) => boolean;
+        };
+        node?: (depth: number) => {
+          canReplaceWith?: (from: number, to: number, type: unknown) => boolean;
+        };
+        indexAfter?: (depth?: number) => number;
+        after?: (depth?: number) => number;
+      };
     };
     tr: {
       insertText: (text: string, from?: number, to?: number) => ProseMirrorTransactionLike;
+      insert?: (pos: number, content: unknown) => ProseMirrorTransactionLike;
       scrollIntoView?: () => ProseMirrorTransactionLike;
     };
   };
   dispatch: (tr: ProseMirrorTransactionLike) => void;
   dom?: HTMLElement;
   editable?: boolean;
+  composing?: boolean;
   isDestroyed?: boolean;
   focus?: () => void;
 }
@@ -71,6 +94,7 @@ const PM_VIEW_PROP_KEYS = [
 const TEXT_INPUT_TYPES = new Set(['', 'text', 'search', 'url', 'tel', 'email']);
 
 const savedRanges = new WeakMap<HTMLElement, Range>();
+const composingEditableHosts = new WeakSet<HTMLElement>();
 
 function focusElement(element: HTMLElement): void {
   try {
@@ -254,23 +278,108 @@ function dispatchProseMirrorPlainTextPaste(element: HTMLElement, text: string): 
 
   // Headless DOM shims (such as jsdom) omit Range.prototype.getClientRects, which
   // ProseMirror's paste -> scrollToSelection calls synchronously inside its event listener.
-  const patchClientRects =
+  const patchedClientRects =
     typeof Range !== 'undefined' && typeof Range.prototype.getClientRects !== 'function';
-  if (patchClientRects) {
+  const patchedBoundingRect =
+    typeof Range !== 'undefined' && typeof Range.prototype.getBoundingClientRect !== 'function';
+  if (patchedClientRects) {
     Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
-    if (typeof Range.prototype.getBoundingClientRect !== 'function') {
-      Range.prototype.getBoundingClientRect = () =>
-        ({ x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0, toJSON: () => ({}) }) as DOMRect;
-    }
+  }
+  if (patchedBoundingRect) {
+    Range.prototype.getBoundingClientRect = () =>
+      ({ x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0, toJSON: () => ({}) }) as DOMRect;
   }
   try {
     element.dispatchEvent(pasteEvent);
   } finally {
-    if (patchClientRects) {
+    if (patchedClientRects) {
       Reflect.deleteProperty(Range.prototype, 'getClientRects');
+    }
+    if (patchedBoundingRect) {
+      Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect');
     }
   }
   return pasteEvent.defaultPrevented || element.textContent !== beforeText;
+}
+
+function insertTranscriptIntoProseMirrorView(
+  directView: ProseMirrorViewLike,
+  transcript: string,
+): boolean {
+  const { state } = directView;
+  const { selection } = state;
+  const { from, to } = selection;
+  const $from = selection.$from;
+
+  // Block-level NodeSelection (e.g. image-block, table, hr, columns): `$from.parent.inlineContent` is false,
+  // so `tr.insertText(transcript, from, to)` would throw `RangeError: Invalid content for node ...`
+  // or destructively overwrite the selected block. Insert a sibling paragraph right after the selected block.
+  if ($from?.parent && $from.parent.inlineContent === false) {
+    const paragraphType = state.schema?.nodes?.paragraph;
+    if (
+      paragraphType
+      && typeof state.tr.insert === 'function'
+      && typeof state.schema?.text === 'function'
+      && state.doc
+    ) {
+      try {
+        const textNode = state.schema.text(transcript);
+        const paragraphNode = paragraphType.create(null, textNode);
+        let insertPos = to;
+        if (
+          typeof $from.indexAfter === 'function'
+          && typeof $from.node === 'function'
+          && typeof $from.after === 'function'
+        ) {
+          let depth = $from.depth;
+          while (
+            depth > 0
+            && $from.node(depth).canReplaceWith
+            && !$from.node(depth).canReplaceWith!($from.indexAfter(depth), $from.indexAfter(depth), paragraphType)
+          ) {
+            depth -= 1;
+          }
+          if (depth < $from.depth) {
+            insertPos = $from.after(depth + 1);
+          }
+        }
+
+        let nextTr = state.tr.insert(insertPos, paragraphNode) as ProseMirrorTransactionLike & {
+          doc?: { content: { size: number }; resolve: (pos: number) => any };
+          setSelection?: (sel: unknown) => ProseMirrorTransactionLike;
+        };
+        if (nextTr?.doc && typeof nextTr.setSelection === 'function') {
+          const caretPos = Math.min(insertPos + 1 + transcript.length, nextTr.doc.content.size);
+          nextTr = nextTr.setSelection(
+            TextSelection.near(nextTr.doc.resolve(caretPos), -1),
+          ) as typeof nextTr;
+        }
+        directView.dispatch(nextTr);
+        return true;
+      } catch {
+        // Fall through to nearest inline textblock fallback below.
+      }
+    }
+
+    if (state.doc) {
+      try {
+        const safePos = Math.max(0, Math.min(to, state.doc.content.size));
+        const nearSel = TextSelection.near(state.doc.resolve(safePos) as any, 1);
+        if (nearSel.$from.parent.inlineContent) {
+          const tr = state.tr.insertText(transcript, nearSel.from, nearSel.to);
+          directView.dispatch(tr);
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  const tr = state.tr.insertText(transcript, from, to);
+  directView.dispatch(tr);
+  return true;
 }
 
 /**
@@ -292,7 +401,12 @@ export function insertTranscriptIntoEditable(
     (isProseMirrorViewLike(target) ? target : resolveProseMirrorView(target));
 
   if (directView) {
-    if (directView.isDestroyed || directView.editable === false) {
+    if (
+      directView.isDestroyed
+      || directView.editable === false
+      || Boolean(directView.composing)
+      || Boolean(directView.dom && composingEditableHosts.has(directView.dom))
+    ) {
       return false;
     }
     if (directView.dom && !isEditableHostElement(directView.dom)) {
@@ -302,9 +416,9 @@ export function insertTranscriptIntoEditable(
       focusElement(directView.dom);
     }
     directView.focus?.();
-    const { from, to } = directView.state.selection;
-    const tr = directView.state.tr.insertText(transcript, from, to);
-    directView.dispatch(tr);
+    if (!insertTranscriptIntoProseMirrorView(directView, transcript)) {
+      return false;
+    }
     try {
       const scrollTr = directView.state.tr.scrollIntoView?.();
       if (scrollTr) {
@@ -322,7 +436,7 @@ export function insertTranscriptIntoEditable(
   }
 
   const element = findEditableHost(target) ?? (isEditableHostElement(target) ? target : null);
-  if (!element) {
+  if (!element || composingEditableHosts.has(element)) {
     return false;
   }
 
@@ -491,6 +605,22 @@ class VoiceInputTargetRegistry {
       }
     };
 
+    const handleCompositionStart = (event: Event) => {
+      const node = event.target instanceof Node ? event.target : null;
+      const editableHost = findEditableHost(node);
+      if (editableHost) {
+        composingEditableHosts.add(editableHost);
+      }
+    };
+
+    const handleCompositionEnd = (event: Event) => {
+      const node = event.target instanceof Node ? event.target : null;
+      const editableHost = findEditableHost(node);
+      if (editableHost) {
+        composingEditableHosts.delete(editableHost);
+      }
+    };
+
     if (
       Reflect.ownKeys(eventRegistryModule).includes('registerEventEntries') &&
       typeof eventRegistryModule.registerEventEntries === 'function'
@@ -499,6 +629,8 @@ class VoiceInputTargetRegistry {
         { target: 'document', type: 'focusin', listener: handleFocusOrPointer, options: true },
         { target: 'document', type: 'pointerdown', listener: handleFocusOrPointer, options: true },
         { target: 'document', type: 'selectionchange', listener: handleSelectionChange, options: true },
+        { target: 'document', type: 'compositionstart', listener: handleCompositionStart, options: true },
+        { target: 'document', type: 'compositionend', listener: handleCompositionEnd, options: true },
       ]);
     }
   }

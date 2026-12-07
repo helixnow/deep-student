@@ -5,13 +5,30 @@
  */
 
 const CONTENT_TTL_MS = 15000;
+const MAX_CONTENT_CACHE_ENTRIES = 128;
 const contentCache = new Map<string, { at: number; content: string }>();
+const invalidationListeners = new Set<(noteId?: string) => void>();
 let watcherStarted = false;
+
+/** 订阅笔记内容缓存失效通知（随 dstu.watch 或手动失效同步触发，供 transclusion 等二级缓存联动清理）。 */
+export function onNoteContentInvalidated(listener: (noteId?: string) => void): () => void {
+  invalidationListeners.add(listener);
+  return () => {
+    invalidationListeners.delete(listener);
+  };
+}
 
 /** 主动失效缓存；缺省清空全部（供测试与批量事件兜底）。 */
 export function invalidateNoteContentCache(noteId?: string): void {
   if (noteId) contentCache.delete(noteId);
   else contentCache.clear();
+  for (const listener of invalidationListeners) {
+    try {
+      listener(noteId);
+    } catch {
+      // Ignore secondary cache listener errors.
+    }
+  }
 }
 
 /** 从 DSTU 事件路径提取资源 ID（末段，如 '/folder/note_1' → 'note_1'）。 */
@@ -25,7 +42,7 @@ function noteIdFromEventPath(path: string | undefined): string | null {
  * 惰性启动全局 watch（幂等，跟随应用生命周期不解绑，模式同 wikilinkNotesCache）。
  * 能定位 noteId 的事件精确失效；文件夹 / 批量事件清空整表兜底。
  */
-function ensureContentWatcher(): void {
+export function ensureNoteContentWatcher(): void {
   if (watcherStarted || typeof window === 'undefined') return;
   watcherStarted = true;
   void (async () => {
@@ -51,9 +68,11 @@ function ensureContentWatcher(): void {
 
 export async function loadNoteContent(noteId: string): Promise<string | null> {
   if (!noteId) return null;
-  ensureContentWatcher();
+  ensureNoteContentWatcher();
   const cached = contentCache.get(noteId);
   if (cached && Date.now() - cached.at < CONTENT_TTL_MS) {
+    contentCache.delete(noteId);
+    contentCache.set(noteId, cached);
     return cached.content;
   }
   try {
@@ -61,7 +80,13 @@ export async function loadNoteContent(noteId: string): Promise<string | null> {
     const result = await notesDstuAdapter.getNoteContent(noteId);
     if (!result.ok) return null;
     const content = result.value;
+    contentCache.delete(noteId);
     contentCache.set(noteId, { at: Date.now(), content });
+    while (contentCache.size > MAX_CONTENT_CACHE_ENTRIES) {
+      const oldest = contentCache.keys().next().value;
+      if (oldest === undefined) break;
+      contentCache.delete(oldest);
+    }
     return content;
   } catch {
     return null;

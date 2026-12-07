@@ -94,7 +94,7 @@ import {
 } from '../plugins';
 import { clearTableEnhancementsWidthCache } from '../plugins/tableEnhancements';
 import { invalidateNoteContentCache } from '../plugins/wikilink/noteContent';
-import type { CrepeEditorApi } from '../types';
+import type { CrepeEditorApi, CrepeSetMarkdownOptions } from '../types';
 
 beforeAll(() => {
   Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -524,6 +524,179 @@ describe('Wave 2 Editor Plugins End-to-End Assembly (<CrepeEditor>)', () => {
     } finally {
       await adapter.destroy();
       diffRoot.remove();
+    }
+  }, 30_000);
+
+  it('preserves multi-column currency GFM tables without swallowing | and aligns normalizeMarkdown + createOfficialDiffAdapter ([P0-1], [P0-2], [P1-3])', async () => {
+    const complexMd = [
+      '# 预算与条件概率讲义',
+      '',
+      '![拓扑图](asset://localhost//Users%2Falice%2Fnotes_assets%2Ftopo.png)',
+      '',
+      '$$\\int_0^1 x^2\\,dx = \\frac{1}{3}$$',
+      '',
+      '| 品名 | 单价 | 总价 |',
+      '| --- | --- | --- |',
+      '| 教材 | $25 | $50 |',
+      '',
+      '> [!note] 条件概率速查',
+      '> | 定理 | 公式 |',
+      '> | --- | --- |',
+      '> | 贝叶斯 | $P(A | B) = \\frac{P(AB)}{P(B)}$ |',
+      '',
+      '收尾锚点段落。',
+      '',
+    ].join('\n');
+
+    const errorSpy = vi.spyOn(console, 'error');
+    const { container, api, view, unmount } = await mountRealCrepeEditor({
+      noteId: 'note-currency-and-diff',
+      defaultValue: complexMd,
+    });
+
+    try {
+      // 1. Verify 3-column currency table was NOT collapsed into 2 columns or polluted with `\vert`
+      const tables = Array.from(
+        container.querySelectorAll<HTMLTableElement>(
+          '.milkdown-table-block table.children, .ProseMirror table:not(.drag-preview table)',
+        ),
+      );
+      expect(tables.length).toBeGreaterThanOrEqual(2);
+      const currencyRows = Array.from(tables[0]!.querySelectorAll('tr'));
+      expect(currencyRows[0]?.children).toHaveLength(3);
+      expect(currencyRows[1]?.children).toHaveLength(3);
+      expect(currencyRows[1]?.children[1]?.textContent?.trim()).toBe('$25');
+      expect(currencyRows[1]?.children[2]?.textContent?.trim()).toBe('$50');
+
+      // 2. Verify Callout nested table preserved 2 columns and normalized `$P(A | B)$` -> `P(A \vert B)`
+      const mathValues: string[] = [];
+      view.state.doc.descendants((node) => {
+        if (node.type.name === 'math_inline') {
+          mathValues.push(String(node.attrs.value ?? ''));
+        }
+        return true;
+      });
+      expect(mathValues).toEqual(['P(A \\vert B) = \\frac{P(AB)}{P(B)}']);
+
+      const editorExport = api.getMarkdown();
+      expect(editorExport).not.toContain('25 \\vert');
+      expect(editorExport).toContain('notes_assets/topo.png');
+
+      // 3. `api.normalizeMarkdown` shares the exact same preprocessing pipeline without throwing
+      const normalized = api.normalizeMarkdown!(complexMd);
+      expect(normalized).toContain('notes_assets/topo.png');
+      expect(normalized).toContain('$P(A \\vert B) = \\frac{P(AB)}{P(B)}$');
+      expect(normalized).not.toContain('25 \\vert');
+
+      // 4. `createOfficialDiffAdapter` parses the exact same canonical AST (0 pending diffs against normalized output)
+      const diffRoot = document.createElement('div');
+      document.body.appendChild(diffRoot);
+      const diffErrors: unknown[] = [];
+      const adapter = await createOfficialDiffAdapter({
+        root: diffRoot,
+        baseline: editorExport,
+        target: complexMd,
+        extensions: officialEditorExtensionEntries,
+        onDecision: async () => undefined,
+        onError: (err) => diffErrors.push(err),
+      });
+      try {
+        expect(diffErrors).toHaveLength(0);
+        expect(adapter.pending()).toHaveLength(0);
+      } finally {
+        await adapter.destroy();
+        diffRoot.remove();
+      }
+
+      // 5. Ensure zero diagnostic self-cycle console.error pollution
+      const diagErrors = errorSpy.mock.calls.filter((args) =>
+        args.some((arg) => String(arg).includes('DIAG-SELF-CYCLE')),
+      );
+      expect(diagErrors).toHaveLength(0);
+    } finally {
+      errorSpy.mockRestore();
+      unmount();
+    }
+  }, 30_000);
+
+  it('exposes CrepeSetMarkdownOptions (addToHistory / emitChange) and avoids false dirty state on IME Escape cancel ([P1-4])', async () => {
+    const onDocumentChange = vi.fn();
+    const onChange = vi.fn();
+    const apiRef = createRef<CrepeEditorApi>();
+    let readyApi: CrepeEditorApi | null = null;
+
+    const { unmount } = render(
+      <CrepeEditor
+        ref={apiRef}
+        noteId="note-ime-dirty-guard"
+        defaultValue=""
+        onDocumentChange={onDocumentChange}
+        onChange={onChange}
+        onReady={(api) => {
+          readyApi = api;
+        }}
+      />,
+    );
+
+    try {
+      await waitFor(() => expect(readyApi).not.toBeNull(), { timeout: 15_000 });
+      const api = readyApi!;
+      const view = api.getCrepe()!.editor.ctx.get(editorViewCtx) as ProseEditorView;
+      const pmDom = view.dom as HTMLElement;
+
+      onDocumentChange.mockClear();
+      onChange.mockClear();
+
+      // 1. Empty paragraph CJK IME composition started (inserts ZWS placeholder) then canceled with Escape:
+      //    must NOT mark the untouched note dirty!
+      act(() => {
+        pmDom.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+        pmDom.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, isComposing: true }),
+        );
+        pmDom.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '' }));
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(350);
+      });
+
+      expect(onDocumentChange).toHaveBeenCalledTimes(0);
+      expect(onChange).toHaveBeenCalledTimes(0);
+      expect(api.getMarkdown()).toBe('');
+
+      // 2. Programmatic silent `setMarkdown` with `{ addToHistory: false, emitChange: false }`
+      const silentOpts: CrepeSetMarkdownOptions = { addToHistory: false, emitChange: false };
+      act(() => {
+        expect(api.setMarkdown('# 外部同步基线\n\n初始正文。\n', silentOpts)).toBe(true);
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(350);
+      });
+
+      expect(api.getMarkdown()).toContain('# 外部同步基线');
+      expect(onDocumentChange).toHaveBeenCalledTimes(0);
+      expect(onChange).toHaveBeenCalledTimes(0);
+
+      // 3. Real IME committed text ("新增中文") immediately triggers `onDocumentChange` and debounced `onChange`
+      act(() => {
+        pmDom.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+        view.dispatch(view.state.tr.insertText('新增中文'));
+        pmDom.dispatchEvent(
+          new CompositionEvent('compositionend', { bubbles: true, data: '新增中文' }),
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(350);
+      });
+
+      expect(onDocumentChange).toHaveBeenCalledTimes(1);
+      expect(onChange).toHaveBeenCalledTimes(1);
+      expect(onChange.mock.calls[0]?.[0]).toContain('新增中文');
+    } finally {
+      unmount();
     }
   }, 30_000);
 });

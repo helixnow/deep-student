@@ -120,6 +120,24 @@ describe('Wave 1 Editor Kernel Fixes (W1-1)', () => {
       expect(formatImageBlockAlt('架构图', 0.65)).toBe('架构图|0.65');
       expect(formatImageBlockAlt('', 1)).toBe('1.00');
       expect(formatImageBlockAlt('', 0.75)).toBe('0.75');
+
+      // [P2-8] Ratio bounds [0.05, 1] & ambiguous semantic alt lossless round-trip
+      expect(parseImageBlockAlt('2026.05')).toEqual({ alt: '2026.05', ratio: 1 });
+      expect(parseImageBlockAlt('0.00')).toEqual({ alt: '0.00', ratio: 1 });
+      expect(parseImageBlockAlt('实验图|2.50')).toEqual({ alt: '实验图|2.50', ratio: 1 });
+      expect(formatImageBlockAlt('2026.05', 1)).toBe('2026.05');
+
+      // Ambiguous semantic alt strings that look like valid ratios append `|1.00` so re-parse stays lossless
+      const encodedNumericAlt = formatImageBlockAlt('0.75', 1);
+      expect(encodedNumericAlt).toBe('0.75|1.00');
+      expect(parseImageBlockAlt(encodedNumericAlt)).toEqual({ alt: '0.75', ratio: 1 });
+
+      const encodedPipedAlt = formatImageBlockAlt('图A|0.50', 1);
+      expect(encodedPipedAlt).toBe('图A|0.50|1.00');
+      expect(parseImageBlockAlt(encodedPipedAlt)).toEqual({ alt: '图A|0.50', ratio: 1 });
+      // Non-ambiguous piped alt ending in `)` needs no extra suffix
+      expect(formatImageBlockAlt('P(A|0.50)', 1)).toBe('P(A|0.50)');
+      expect(parseImageBlockAlt('P(A|0.50)')).toEqual({ alt: 'P(A|0.50)', ratio: 1 });
     });
 
     it('preserves standalone image semantic alt and caption across parse, resize, serialize, and normalizeMarkdown', async () => {

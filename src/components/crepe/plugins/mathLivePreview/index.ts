@@ -107,6 +107,7 @@ export function renderMathPreviewHtml(
     ...katexOptions,
     displayMode: katexOptions?.displayMode ?? false,
     strict: katexOptions?.strict ?? 'ignore',
+    trust: false,
     throwOnError: false,
   });
 
@@ -315,13 +316,29 @@ export function attachMathLivePreviewHost(
     const composing =
       isComposingKeyEvent(event) ||
       composingPopup === popup ||
-      (justEndedComposition && (event.key === 'Enter' || event.key === 'NumpadEnter'));
+      (justEndedComposition &&
+        (event.key === 'Enter' ||
+          event.key === 'NumpadEnter' ||
+          event.key === 'Escape' ||
+          event.key === 'Tab'));
 
     if (composing) {
       if (
         event.key === 'Enter' ||
         event.key === 'NumpadEnter' ||
         event.key === 'Escape' ||
+        event.key === 'Tab' ||
+        event.key === 'Backspace' ||
+        event.key === 'Delete' ||
+        event.key === 'ArrowLeft' ||
+        event.key === 'ArrowRight' ||
+        event.key === 'ArrowUp' ||
+        event.key === 'ArrowDown' ||
+        event.key === 'Home' ||
+        event.key === 'End' ||
+        event.key === 'PageUp' ||
+        event.key === 'PageDown' ||
+        event.key === ' ' ||
         event.keyCode === 229
       ) {
         event.stopPropagation();
