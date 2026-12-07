@@ -110,7 +110,7 @@ describe('P2-2: resumable cloud ZIP download stays honest', () => {
     expect(syncMod).not.toContain('dsbk-dl-');
     expect(resume).toContain('export function contentKeyedPartPath');
     expect(resume).toContain('.ds-dl.part');
-    expect(guide).toContain('工作区 / blob / 资产');
+    expect(guide).toContain('工作区 / 数据块 / 资产');
     expect(guide).toContain('按内容哈希区分');
   });
 });

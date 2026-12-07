@@ -1,6 +1,6 @@
-# 02 · AI Chat, Study Spaces & Memory v2
+# 02 · AI Chat, Study Spaces & Long-Term Memory
 
-> DeepStudent's chat is built around your actual study materials — and with **Memory v2**, your AI remembers how you like to be taught, tracks your real weak spots across courses, shows you exactly which memories shaped every answer, and lets you roll back changes anytime.
+> DeepStudent's chat is built around your actual study materials — and with **Long-Term Memory**, your AI remembers how you like to be taught, tracks your real weak spots across courses, shows you exactly which memories shaped every answer, and lets you roll back changes anytime.
 
 ![AI Chat with grounded citations and study artifacts](../images/en/chat-desktop-light.webp)
 
@@ -24,7 +24,7 @@
 4. **Continue cut-off, stopped, or interrupted answers in place**:
    - If a long answer stops because it hit the output length limit (*"This response may have been cut off before finishing"*), because you clicked **Stop** (*"Generation stopped — you can continue from here"*), or because a mid-stream network/provider error interrupted partial output, an inline banner appears directly under the reply.
    - Click **`Continue generating`** to resume seamlessly right inside the same assistant message — appending directly onto the existing reply without inserting a phantom user turn or losing your typed draft.
-   - Large pasted images are accounted for cleanly in token estimation (without double-counting raw Base64 bytes), and Turn-1 hot-core tool definitions stay frozen to keep cross-vendor prompt caching warm while external MCP tools load via a deferred catalog.
+   - Large pasted images are accounted for cleanly by actual image dimensions rather than encoded text length, and core study tools stay fixed from the first message so prompt caching stays fast while external MCP tools load on demand.
 5. **Turn answers into study artifacts**:
    - AI can reply with clean interactive study cards, tables, diagrams, or runnable previews alongside normal Markdown — and you can turn any explanation directly into a note, mind map, flashcard batch, or draft question set.
 
@@ -68,14 +68,14 @@
 
 ---
 
-## 4. Memory v2: Rules, Learner Profile & Dual-Zone Workbench
+## 4. Long-Term Memory: Rules, Learner Profile & Dual-Zone Workbench
 
 DeepStudent provides a transparent **Dual-Zone Memory Workbench** under **Settings → Memory** (and accessible via **AI Memory** in Files):
 
-- **Top zone — Long-Term Memory Kernel**: Compact, structured memory that is **automatically applied on Turn 1 of every new session** and stays consistent throughout the conversation. It holds your **Interaction Hard Rules**, **Active Weak Points**, and **Learning Goals**.
+- **Top zone — Long-Term Memory Kernel**: Compact, structured memory that is **automatically applied from the first message of every new session** and stays consistent throughout the conversation. It holds your **Interaction Hard Rules**, **Active Weak Points**, and **Learning Goals**.
 - **Bottom zone — Searchable Memory Archive** *(optional)*: Longer background notes stored as regular Markdown notes in your chosen folder (**My Memories** by default). You can create subfolders right on the page and move archive memories between folders anytime.
 
-### Add Interaction Hard Rules (100% Enforced from Turn 1)
+### Add Interaction Hard Rules (100% Enforced from the First Message)
 
 **What you want to do**: Stop repeating the same instructions in every chat (for example, *"Always give a hint before revealing the solution"* or *"End each explanation with 1 self-check question"*).
 
@@ -83,7 +83,7 @@ DeepStudent provides a transparent **Dual-Zone Memory Workbench** under **Settin
 2. Type your instruction in the input box, pick a scope (**Global**, **Math**, **English**, or **Essay grading**), and optionally toggle **Pinned** so high-priority rules stay protected if your rule budget fills up.
 3. Click **Add rule**.
 
-**What you get**: Your rule takes effect on Turn 1 of every matching new session — no more reminding AI how to teach you. A live **Rules** budget meter (up to 1,500 characters) keeps your rule set crisp so AI never loses track of your preferences. Accidentally deleted a rule? Click **Undo** on the 5-second toast to bring it right back.
+**What you get**: Your rule takes effect from the very first message of every matching new session — no more reminding AI how to teach you. A live **Rules** budget meter (up to 1,500 characters) keeps your rule set crisp so AI never loses track of your preferences. Accidentally deleted a rule? Click **Undo** on the 5-second toast to bring it right back.
 
 ### Understand the 3 Layers of Scope (Without Confusion)
 
@@ -99,7 +99,7 @@ DeepStudent keeps scope control clean by separating three different questions:
 
 As you review flashcards, practice Question Sets, or grade essays, DeepStudent automatically logs recurring weak spots (when accuracy drops below 65%) under **Active Weak Points** alongside occurrence counts — and lets you add explicit **Learning Goals** (such as *"Reach IELTS Writing 7.0 by December"*).
 
-- Click **Preview prompt** at any time to inspect the exact long-term memory block AI will see on Turn 1 of your next session.
+- Click **Preview prompt** at any time to inspect the exact long-term memory summary AI will see at the start of your next session.
 - Remember that memory stays **stable within an active session**: if you edit a rule mid-conversation, existing turns keep their original snapshot and your update smoothly applies starting on the **next turn**.
 
 ---
@@ -136,16 +136,16 @@ As you review flashcards, practice Question Sets, or grade essays, DeepStudent a
 1. Click **Suggestions** in the **Long-Term Memory Kernel** header.
 2. DeepStudent analyzes your recurring weak points, overlapping instructions, and rule budget to generate actionable **Curation suggestions**.
 3. Act on each card with one click:
-   - **Promote to rule** — turn a recurring study habit or struggle into a Turn-1 Hard Rule.
+   - **Promote to rule** — turn a recurring study habit or struggle into an always-on Hard Rule.
    - **Remove second rule** — resolve two rules that contradict each other.
    - **Mark mastered** — clear an old weak point that no longer needs extra attention.
 
 **What you get**: A self-maintaining memory kernel that stays lean, conflict-free, and focused on what actually improves your grades right now.
 
 <details>
-<summary>Optional technical note: How Memory v2 keeps sessions fast and predictable</summary>
+<summary>Optional technical note: How Long-Term Memory keeps sessions fast and predictable</summary>
 
-On Turn 1 of a new session, DeepStudent compiles your active L1 Hard Rules and L2 Learner Profile into a compact session-frozen `<memory_kernel>` block so prompt caching stays hot and answers stay consistent. If you add, forget, or roll back a rule mid-session, DeepStudent appends a lightweight `<memory_delta>` starting on the next turn without rewriting earlier history.
+At the start of a new session, DeepStudent compiles your active Interaction Hard Rules and Learner Profile into a stable system summary so prompt caching stays warm and answers stay consistent. If you add, forget, or roll back a rule mid-session, only a compact update is appended starting on the next turn without rewriting earlier history.
 
 </details>
 
@@ -153,7 +153,7 @@ On Turn 1 of a new session, DeepStudent compiles your active L1 Hard Rules and L
 
 ## Next Steps
 
-- Connect PDF highlights, split-pane notes, lectures, and translation → [03 · PDF Reading, Notes, Lectures & Translation](./03-pdf-notes-media-study-loop.md)
+- Connect PDF highlights, split-pane notes, Mind Maps, Study Browser, lectures, and translation → [03 · PDF Reading, Notes, Mind Maps, Study Browser, Lectures & Translation](./03-pdf-notes-media-study-loop.md)
 - Turn weak points and chat explanations into FSRS-6 flashcards and daily exam sprints → [04 · Flashcards, FSRS-6, Exam Sprint & Question Sets](./04-flashcards-exams-fsrs.md)
 
-<!-- Baseline: DeepStudent v0.20.22 (2026-12-06) -->
+<!-- Baseline: DeepStudent v0.20.23 (2026-12-07) -->

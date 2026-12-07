@@ -41,9 +41,9 @@ when available; unknown historical coordinates are not fabricated.
 
 Pending conversation drafts appear in the question bank and can be confirmed
 without parsing again. Conversation tools can also list/read/review/commit those
-saved drafts; only a `committed=true` receipt means the import is finished.
+saved drafts; only a confirmed import receipt means the import is finished.
 
-Version 2 JSON preserves question types, structured data, material/group
+Structured JSON export preserves question types, structured data, material/group
 relationships and source references. Use the portable ZIP format to include
 actual image/source assets across databases. TXT/Markdown and CSV are display
 formats, not lossless shared-material backups.

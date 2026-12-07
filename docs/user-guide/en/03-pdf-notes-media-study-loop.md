@@ -1,6 +1,6 @@
-# 03 · PDF Reading, Notes, Lectures & Translation
+# 03 · PDF Reading, Notes, Mind Maps, Study Browser, Lectures & Translation
 
-> Reading papers, writing structured notes, watching recorded lectures, and translating dense passages all live in one connected loop — every highlight, note excerpt, and lecture Q&A stays linked straight back to its exact page or `mm:ss` timestamp.
+> Reading papers, writing structured notes, mapping 10,000-node knowledge trees, co-reading web pages in the Study Browser, watching recorded lectures, and translating dense passages all live in one connected loop — every highlight, note excerpt, and lecture Q&A stays linked straight back to its exact page, webpage highlight, or `mm:ss` timestamp.
 
 ![Side-by-side paper reading and bilingual translation](../images/en/reading-translation-desktop-light.webp)
 
@@ -26,7 +26,7 @@
    - `3` — **Blue · Definition & Context (3)**
    - `4` — **Red · Limitation & Question (4)**
    - `5` — **Purple · Formula & Metric (5)**
-   - Click **Add note** on any highlight to jot down a question or takeaway, and filter your **Highlights** sidebar by keyword or color anytime. *(Desktop PDF and EPUB sidebars slide as GPU-composited overlay drawers so toggling them never reflows the page, and desktop page navigation sits cleanly in the topbar center.)*
+   - Click **Add note** on any highlight to jot down a question or takeaway, and filter your **Highlights** sidebar by keyword or color anytime. *(Desktop PDF and EPUB sidebars slide as smooth overlay drawers so toggling them never reflows the page, and desktop page navigation sits cleanly in the topbar center.)*
 
 *(Note: Text highlighting is paused while a page is manually rotated in the viewer — restore the original orientation to add new text highlights.)*
 
@@ -53,7 +53,7 @@
 
 ### Export Highlights to Notes & Jump Back in Split View
 
-1. In the PDF **Highlights** panel, click **Export as note (N)**. DeepStudent generates a structured summary note grouped by page, with every excerpt linked back to its PDF page (`pdfref://`).
+1. In the PDF **Highlights** panel, click **Export as note (N)**. DeepStudent generates a structured summary note grouped by page, with every excerpt linked back to its exact PDF page.
 2. Arrange your PDF and Note side by side (including compact **460px split-pane** windows, a **right split pane** inside the Notes workspace, or the **Read & Note** stage preset).
 3. Look at the **Source** bar at the top of your note — showing **`From material · p. N`** (or **`From chat`** for notes created from conversations) — or open **Backlinks**. Click any source chip or page citation.
 
@@ -73,7 +73,50 @@
 
 ---
 
-## 3. Media Studio: Lectures, Subtitles & Grounded Companion Q&A
+## 3. Mind Maps: 10,000-Node Canvas, Fishbone / Hybrid Layouts & Active Recall
+
+**What you want to do**: Map an entire textbook or semester syllabus on one responsive canvas, mix cause-and-effect fishbone diagrams with hierarchical branches, and drill weak topics straight into flashcards and your daily exam sprint.
+
+![Mind Map canvas with hybrid structures and recite mode](../images/en/mindmap-desktop-light.webp)
+
+1. **Generate or edit up to 10,000 nodes smoothly**:
+   - Ask AI in Chat to generate a course mind map, convert any structured note via **More note actions → Generate mind map**, or switch freely between the synced **Outline** view (virtualized list editing) and **Mind Map** canvas.
+   - Maps up to **10,000 nodes** auto-fold deep branches on first open for instant responsiveness (with a one-click **Expand all** banner) and switch to a clean bird's-eye overview when zoomed out below `0.45`.
+2. **Combine Fishbone & per-branch hybrid layouts**:
+   - Open **Structure** to choose **Mind Map (Left / Right / Balanced)**, **Logic Diagram**, **Org Chart**, **Timeline**, or cause-and-effect **Fishbone (Right / Left)**.
+   - Right-click any branch and open **Subtree Structure** (or **Balanced Side → Pin to Left / Pin to Right**) to mix layouts on the same map — such as a logic tree trunk with a local fishbone or org-chart subtree — and tune **Spacing density** (**Compact** / **Default** / **Spacious**) under **Style**.
+3. **Focus fast with Spotlight, level folding & Mastery overlay**:
+   - Press **`Shift+F`** (`⇧F` on macOS) or click **Spotlight** to highlight your active branch while softly dimming surrounding branches.
+   - Press **`Alt+1–5`** (`⌥1–5` on macOS) to **Collapse to level 1–5**, **`Alt+0`** (`⌥0`) to **Expand all**, and **`Alt+Shift+↑/↓`** (`⌥⇧↑/↓`) to reorder sibling nodes without touching the mouse.
+   - Toggle **Mastery** in the toolbar to overlay spaced-memory and recall mastery heatmaps directly on canvas nodes.
+4. **Multi-format import/export & Recite Mode**:
+   - **Import & Export**: Import `.xmind` (with multi-sheet **Switch canvas**), `.mmap`, **FreeMind (`.mm`)**, **Mermaid (`.mmd`)**, OPML, Markdown, or JSON; export crisp **SVG Vector**, **Export Mermaid**, **Export FreeMind (.mm)**, PNG, PDF, Markdown, OPML, or `.xmind`.
+   - **Recite Mode**: Click **Learn → Enter Recite Mode** and choose **Hide key points** (or right-click a branch for **Blank entire branch**). Drill weak spots with **Hardest first**, click **Make cards from N misses** to turn missed blanks into source-linked flashcards, and let weak recall nodes feed automatically into **Unified Daily Sprint**.
+
+**What you get**: A full-course visual map that scales effortlessly to thousands of nodes and turns passive outlines into active memory drills.
+
+---
+
+## 4. Built-in Study Browser: Split-Pane Co-Reading, Frozen-Frame Q&A & Login Takeover
+
+**What you want to do**: Read online documentation, arXiv pages, or web courses side by side with Notes and Chat — capture formulas or diagrams to ask AI, archive pages with citations, and keep logins and CAPTCHAs strictly in your own hands.
+
+1. **Open side by side & share tabs with Chat**:
+   - Launch **Browser** from **All Apps** on Study Desktop (click **Enable Study Browser** on first open) and resize it down to **460px** beside Notes or Chat.
+   - Click **Share this tab** in the browser toolbar (or attach multiple open tabs from Chat's `+` menu under **Browser tabs**) so AI answers with live page context.
+   - **Remote browser support in WebUI**: Self-hosted WebUI also supports the interactive **Built-in Study Browser** when connected to a configured remote browser session (click, scroll, type, or **Reconnect** right inside the window).
+2. **Capture frozen-frame regions, archive webpages & grab clean lecture frames**:
+   - Click **Select region** to freeze the current viewport and drag over any equation, chart, or paragraph — then pick **Ask AI**, **Save to Note** (preserving math, code blocks, and tables with a clickable **Original Highlight** link back to the webpage), or **Make Flashcard** (added straight to today's review queue).
+   - Archive research and readings in one click with **Save to Study Space**, **Copy BibTeX**, or **Fetch Paper PDF**; while watching online course videos, click **Capture note mm:ss** on the companion bar to save a clean board frame (without floating comments) linked to **Original Video Time**.
+3. **Stay in control on logins, CAPTCHAs & local addresses**:
+   - DeepStudent's assistant **never** reads password fields, one-time codes, or verification screens. Whenever sign-in or human verification is needed, automation pauses and shows **Action needed in the browser** — click **Switch to browser** (or click **Take over** anytime), complete sign-in manually, and click **Done, continue** to hand the page back to the assistant.
+   - If the assistant requests a localhost port or campus intranet URL, DeepStudent prompts **Allow access to local or intranet address** (**Allow once** / **Allow for this session**) scoped to that exact origin.
+
+**What you get**: Seamless web research, paper collection, and online lecture note-taking inside your workspace without exposing credentials.
+
+---
+
+## 5. Media Studio: Lectures, Subtitles & Grounded Companion Q&A
 
 **What you want to do**: Study recorded lectures, course videos, or audio recordings — ask about the exact concept the professor just explained, jump straight to `mm:ss` citations, and turn lectures into handouts or flashcards.
 
@@ -93,7 +136,7 @@
 
 ---
 
-## 4. Translation Workbench: Domains, Tone Persistence & Version Rollback
+## 6. Translation Workbench: Domains, Tone Persistence & Version Rollback
 
 **What you want to do**: Translate research abstracts, legal clauses, or foreign textbooks with consistent terminology — and compare or roll back earlier translation takes without losing edits.
 
@@ -112,7 +155,7 @@
 
 ## Next Steps
 
-- Schedule your new highlights, lecture takeaways, and notes for long-term retention → [04 · Flashcards, FSRS-6, Exam Sprint & Question Sets](./04-flashcards-exams-fsrs.md)
+- Schedule your new highlights, mind map misses, lecture takeaways, and notes for long-term retention → [04 · Flashcards, FSRS-6, Exam Sprint & Question Sets](./04-flashcards-exams-fsrs.md)
 - Pair your phone to read notes and review on the go → [06 · Backups, Cloud Sync, Mobile & WebUI / PWA](./06-sync-backup-mobile-webui.md)
 
 <!-- Baseline: DeepStudent v0.20.23 (2026-12-07) -->
