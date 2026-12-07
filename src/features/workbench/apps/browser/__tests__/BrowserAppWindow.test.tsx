@@ -634,6 +634,33 @@ describe('BrowserAppWindow chrome & host modes', () => {
     });
   });
 
+  it('hides handback banner during normal userTakeover without pendingHandoff and collapses after cancelHandback', () => {
+    mockSession.userTakeover = true;
+    mockSession.pendingHandoff = null;
+    const { rerender } = render(<BrowserAppWindow {...baseProps} />);
+    expect(screen.queryByTestId('wb-browser-handback')).toBeNull();
+
+    mockSession.pendingHandoff = {
+      handoffId: 'bs_1:handoff:2',
+      chatSessionId: 'chat_1',
+      messageId: 'msg_1',
+      variantId: null,
+      blockId: 'blk_1',
+      toolCallId: 'call_1',
+      tabId: 't1',
+      origin: 'https://example.com',
+      reason: 'user_takeover',
+      createdAt: '2026-11-30T00:00:00.000Z',
+    };
+    rerender(<BrowserAppWindow {...baseProps} />);
+    expect(screen.getByTestId('wb-browser-handback')).toBeTruthy();
+
+    // After cancelHandback clears pendingHandoff while keeping userTakeover=true, banner collapses
+    mockSession.pendingHandoff = null;
+    rerender(<BrowserAppWindow {...baseProps} />);
+    expect(screen.queryByTestId('wb-browser-handback')).toBeNull();
+  });
+
   it('shares and stops sharing the live tab with the active chat session, activating co-vision honestly when needed', async () => {
     mockWindowStoreState.windows = {
       w1: { minimized: false, typeId: 'browser' },
@@ -821,7 +848,7 @@ describe('BrowserAppWindow chrome & host modes', () => {
     });
   });
 
-  it('routes native context-menu learning action events to chat/note/flashcard channels', async () => {
+  it('routes native context-menu learning action events to chat/note/flashcard channels without leaking browser sessionId as chat sessionId (P0-6)', async () => {
     const received: Array<{ event: string; detail: unknown }> = [];
     const onAsk = (e: Event) => {
       const detail = (e as CustomEvent<{ acknowledge?: (ok: boolean) => void }>).detail;
@@ -837,9 +864,11 @@ describe('BrowserAppWindow chrome & host modes', () => {
           new CustomEvent('dstu-browser://context-menu-learning-action', {
             detail: {
               action: 'ask_ai',
+              sessionId: 'bs_1',
               selectionText: 'Attention(Q, K, V)',
-              pageUrl: 'https://arxiv.org/abs/1706.03762',
-              pageTitle: 'Attention Is All You Need',
+              selectionMarkdown: '$$\\text{Attention}(Q, K, V)$$',
+              url: 'https://arxiv.org/abs/1706.03762',
+              title: 'Attention Is All You Need',
             },
           }),
         );
@@ -848,11 +877,99 @@ describe('BrowserAppWindow chrome & host modes', () => {
         expect(received).toHaveLength(1);
         expect(received[0].detail).toMatchObject({
           action: 'ask_ai',
+          browserSessionId: 'bs_1',
           selectionText: 'Attention(Q, K, V)',
+          semanticMarkdown: '$$\\text{Attention}(Q, K, V)$$',
+          selectionMarkdown: '$$\\text{Attention}(Q, K, V)$$',
+          pageUrl: 'https://arxiv.org/abs/1706.03762',
+          pageTitle: 'Attention Is All You Need',
         });
+        expect((received[0].detail as { sessionId?: unknown }).sessionId).toBeUndefined();
       });
     } finally {
       eventTarget.removeEventListener('browser:context-menu-ask-ai', onAsk);
+    }
+  });
+
+  it('maps object-fit:contain letterbox coords, preserves narrow single-line formula regions, and keeps picker open on save failure (P1-4/P1-6)', async () => {
+    mockBrowserApi.captureViewportSnapshot.mockResolvedValueOnce({
+      ok: true,
+      dataUrl: 'data:image/png;base64,AA==',
+      mimeType: 'image/png',
+      width: 1280,
+      height: 720,
+    });
+
+    const dispatchedPayloads: unknown[] = [];
+    const onPrompt = (e: Event) => {
+      const detail = (e as CustomEvent<{ acknowledge?: (ok: boolean) => void }>).detail;
+      detail.acknowledge?.(true);
+      dispatchedPayloads.push(detail);
+    };
+    window.addEventListener('browser:point-prompt-selected', onPrompt);
+
+    try {
+      render(<BrowserAppWindow {...baseProps} />);
+      fireEvent.click(screen.getByRole('button', { name: 'browser.regionPicker.trigger' }));
+
+      const canvas = (await screen.findByTestId(
+        'wb-browser-region-picker-canvas',
+      )) as HTMLCanvasElement;
+
+      // Viewport is 1280x720 (16:9), container is 640x460 -> rendered box is 640x360 with 50px top/bottom letterbox
+      vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+        left: 0,
+        top: 0,
+        width: 640,
+        height: 460,
+        right: 640,
+        bottom: 460,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+
+      // Drag a narrow single-line formula: width=100 CSS px (200 viewport px >= 8), height=2 CSS px (4 viewport px < 8)
+      act(() => {
+        canvas.dispatchEvent(
+          new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 64, clientY: 150 }),
+        );
+        canvas.dispatchEvent(
+          new MouseEvent('pointermove', { bubbles: true, cancelable: true, button: 0, clientX: 164, clientY: 152 }),
+        );
+        canvas.dispatchEvent(
+          new MouseEvent('pointerup', { bubbles: true, cancelable: true, button: 0, clientX: 164, clientY: 152 }),
+        );
+      });
+
+      await waitFor(() => {
+        expect((screen.getByTestId('wb-browser-picker-save-note') as HTMLButtonElement).disabled).toBe(false);
+      });
+
+      // Saving note without Notes backend fails -> MUST NOT close picker or drop selection
+      fireEvent.click(screen.getByTestId('wb-browser-picker-save-note'));
+      await waitFor(() => {
+        expect(showGlobalNotificationMock).toHaveBeenCalled();
+        expect(screen.getByTestId('wb-browser-region-picker')).toBeTruthy();
+        expect((screen.getByTestId('wb-browser-picker-ask-ai') as HTMLButtonElement).disabled).toBe(false);
+      });
+
+      // Confirm Ask AI -> verifies narrow formula stayed kind='region' and mapped letterbox Y (150 - 50) * 2 = 200
+      fireEvent.click(screen.getByTestId('wb-browser-picker-ask-ai'));
+      await waitFor(() => {
+        expect(dispatchedPayloads).toHaveLength(1);
+        expect(dispatchedPayloads[0]).toMatchObject({
+          kind: 'region',
+          rect: {
+            x: 128,
+            y: 200,
+            width: 200,
+            height: 4,
+          },
+        });
+      });
+    } finally {
+      window.removeEventListener('browser:point-prompt-selected', onPrompt);
     }
   });
 

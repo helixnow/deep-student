@@ -133,30 +133,40 @@ function parseContextMenuLearningPayload(raw: unknown): BrowserContextMenuLearni
       ? obj.selectionText.trim()
       : typeof obj.selection_text === 'string'
         ? obj.selection_text.trim()
-        : '';
+        : typeof obj.text === 'string'
+          ? obj.text.trim()
+          : '';
   const semanticMarkdown =
-    typeof obj.semanticMarkdown === 'string'
+    typeof obj.semanticMarkdown === 'string' && obj.semanticMarkdown.trim() !== ''
       ? obj.semanticMarkdown.trim()
-      : typeof obj.semantic_markdown === 'string'
+      : typeof obj.semantic_markdown === 'string' && obj.semantic_markdown.trim() !== ''
         ? obj.semantic_markdown.trim()
-        : undefined;
+        : typeof obj.selectionMarkdown === 'string' && obj.selectionMarkdown.trim() !== ''
+          ? obj.selectionMarkdown.trim()
+          : typeof obj.selection_markdown === 'string' && obj.selection_markdown.trim() !== ''
+            ? obj.selection_markdown.trim()
+            : undefined;
   const rawTexList = Array.isArray(obj.rawTexList ?? obj.raw_tex_list)
     ? ((obj.rawTexList ?? obj.raw_tex_list) as unknown[]).filter(
         (item): item is string => typeof item === 'string',
       )
     : undefined;
   const pageUrl =
-    typeof obj.pageUrl === 'string'
-      ? obj.pageUrl
-      : typeof obj.page_url === 'string'
-        ? obj.page_url
-        : '';
+    typeof obj.pageUrl === 'string' && obj.pageUrl.trim() !== ''
+      ? obj.pageUrl.trim()
+      : typeof obj.page_url === 'string' && obj.page_url.trim() !== ''
+        ? obj.page_url.trim()
+        : typeof obj.url === 'string'
+          ? obj.url.trim()
+          : '';
   const pageTitle =
-    typeof obj.pageTitle === 'string'
-      ? obj.pageTitle
-      : typeof obj.page_title === 'string'
-        ? obj.page_title
-        : '';
+    typeof obj.pageTitle === 'string' && obj.pageTitle.trim() !== ''
+      ? obj.pageTitle.trim()
+      : typeof obj.page_title === 'string' && obj.page_title.trim() !== ''
+        ? obj.page_title.trim()
+        : typeof obj.title === 'string'
+          ? obj.title.trim()
+          : '';
   const sessionId =
     typeof obj.sessionId === 'string'
       ? obj.sessionId
@@ -2301,27 +2311,29 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   );
 
   const handleRegionSaveToNote = useCallback(
-    async (payload: BrowserPointPromptPayload) => {
-      await saveBrowserExcerptAsNote({
+    async (payload: BrowserPointPromptPayload): Promise<boolean> => {
+      const res = await saveBrowserExcerptAsNote({
         semanticMarkdown: payload.semanticMarkdown,
         rawTexList: payload.rawTexList,
         imageDataUrl: payload.imageDataUrl,
         pageUrl: payload.pageUrl || session.currentUrl,
         pageTitle: payload.pageTitle || session.title,
       });
+      return res.ok;
     },
     [session.currentUrl, session.title],
   );
 
   const handleRegionCreateFlashcard = useCallback(
-    async (payload: BrowserPointPromptPayload) => {
-      await createBrowserFlashcardAndEnqueue({
+    async (payload: BrowserPointPromptPayload): Promise<boolean> => {
+      const res = await createBrowserFlashcardAndEnqueue({
         semanticMarkdown: payload.semanticMarkdown,
         rawTexList: payload.rawTexList,
         imageDataUrl: payload.imageDataUrl,
         pageUrl: payload.pageUrl || session.currentUrl,
         pageTitle: payload.pageTitle || session.title,
       });
+      return res.ok;
     },
     [session.currentUrl, session.title],
   );
@@ -2428,10 +2440,16 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       const acknowledge = (accepted: boolean) => {
         if (accepted) acknowledged = true;
       };
+      const { sessionId: rawBrowserSessionId, ...restParsed } = parsed;
+      const resolvedBrowserSessionId = rawBrowserSessionId ?? session.sessionId ?? null;
       const detail = {
-        ...parsed,
+        ...restParsed,
+        ...(resolvedBrowserSessionId ? { browserSessionId: resolvedBrowserSessionId } : {}),
+        ...(parsed.semanticMarkdown ? { selectionMarkdown: parsed.semanticMarkdown } : {}),
         pageUrl,
         pageTitle,
+        url: pageUrl,
+        title: pageTitle,
         acknowledge,
       };
       try {
@@ -2441,15 +2459,22 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       }
       if (!acknowledged) {
         launchWorkbenchApp({ typeId: 'chat', reason: 'api' });
-        const timerId = window.setTimeout(() => {
-          if (acknowledged) return;
-          try {
-            window.dispatchEvent(new CustomEvent(BROWSER_LEARNING_ASK_AI_EVENT, { detail }));
-          } catch {
-            // noop
-          }
-        }, 180);
-        deliveryTimersRef.current.push(timerId);
+        const retryDelaysMs = [120, 360, 750];
+        retryDelaysMs.forEach((delay) => {
+          const timerId = window.setTimeout(() => {
+            if (acknowledged) return;
+            try {
+              window.dispatchEvent(
+                new CustomEvent(BROWSER_LEARNING_ASK_AI_EVENT, {
+                  detail: { ...detail, acknowledged: false, acknowledge },
+                }),
+              );
+            } catch {
+              // noop
+            }
+          }, delay);
+          deliveryTimersRef.current.push(timerId);
+        });
       }
     },
     [session.currentUrl, session.sessionId, session.title],
@@ -3103,7 +3128,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       ) : null}
       {!gatesDisabled &&
       session.sessionId &&
-      (session.userTakeover || session.pendingHandoff !== null) ? (
+      session.pendingHandoff !== null ? (
         <div
           className="wb-browser-handback"
           role="region"

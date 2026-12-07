@@ -1,9 +1,8 @@
 /**
- * BrowserRegionPickerOverlay — 冻结静帧画布 Point & Prompt 选区组件
+ * BrowserRegionPickerOverlay — 冻结静帧画布选区组件
  *
- * 严守 RT-B3 / AGENTS.md §2–§3：
  * - 不向目标网页 DOM 注入任何悬浮条或光标，仅在隐藏原生视图后于纯 React <canvas>
- *   静帧上以 60fps 零闪烁完成矩形框选或单点拾取；
+ *   高清静帧上零闪烁完成矩形框选或单点拾取；
  * - 按 Esc 立即退出并恢复原生浏览器视图；
  * - 裁切图自动压缩至 <=1024px，通过 `browser:point-prompt-selected` 事件回传给对话区。
  */
@@ -19,6 +18,8 @@ export const BROWSER_POINT_PROMPT_SELECTED_EVENT = 'browser:point-prompt-selecte
 export type BrowserPointPromptRect = BrowserCaptureRegionRect;
 
 export type BrowserRegionPickerAction = 'ask_ai' | 'save_to_note' | 'create_flashcard';
+
+export type BrowserRegionPersistenceOutcome = boolean | { ok: boolean } | void;
 
 export interface BrowserPointPromptPayload {
   kind: 'region' | 'point';
@@ -46,8 +47,12 @@ export interface BrowserRegionPickerOverlayProps {
   pageTitle: string;
   onCancel: () => void;
   onConfirm: (payload: BrowserPointPromptPayload, acknowledged: boolean) => void;
-  onSaveToNote?: (payload: BrowserPointPromptPayload) => void | Promise<void>;
-  onCreateFlashcard?: (payload: BrowserPointPromptPayload) => void | Promise<void>;
+  onSaveToNote?: (
+    payload: BrowserPointPromptPayload,
+  ) => BrowserRegionPersistenceOutcome | Promise<BrowserRegionPersistenceOutcome>;
+  onCreateFlashcard?: (
+    payload: BrowserPointPromptPayload,
+  ) => BrowserRegionPersistenceOutcome | Promise<BrowserRegionPersistenceOutcome>;
   onResolveRegionCapture?: (
     rect: BrowserPointPromptRect,
   ) => Promise<BrowserRegionCaptureResult | null>;
@@ -74,6 +79,28 @@ function clampRect(
     width: Math.round(x1 - x0),
     height: Math.round(y1 - y0),
   };
+}
+
+function isRegionSelection(rect: BrowserPointPromptRect): boolean {
+  return rect.width >= MIN_REGION_DRAG_PX || rect.height >= MIN_REGION_DRAG_PX;
+}
+
+function normalizeRegionRect(
+  rect: BrowserPointPromptRect,
+  maxW: number,
+  maxH: number,
+): BrowserPointPromptRect {
+  const width = Math.max(1, Math.min(maxW, rect.width));
+  const height = Math.max(1, Math.min(maxH, rect.height));
+  const x = Math.max(0, Math.min(maxW - width, rect.x));
+  const y = Math.max(0, Math.min(maxH - height, rect.y));
+  return { x, y, width, height };
+}
+
+function didPersistenceSucceed(outcome: BrowserRegionPersistenceOutcome): boolean {
+  if (outcome === false) return false;
+  if (typeof outcome === 'object' && outcome !== null && outcome.ok === false) return false;
+  return true;
 }
 
 function cropFrozenImage(
@@ -200,13 +227,32 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    if (canvas.width !== safeW || canvas.height !== safeH) {
-      canvas.width = safeW;
-      canvas.height = safeH;
+    const dpr =
+      typeof window !== 'undefined' &&
+      Number.isFinite(window.devicePixelRatio) &&
+      window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+    const img = imageRef.current;
+    const naturalScale =
+      img && imageReady && img.naturalWidth > 0 && img.naturalHeight > 0
+        ? Math.max(img.naturalWidth / safeW, img.naturalHeight / safeH)
+        : 1;
+    const backingScale = Math.min(4, Math.max(1, dpr, naturalScale));
+    const pixelW = Math.max(1, Math.round(safeW * backingScale));
+    const pixelH = Math.max(1, Math.round(safeH * backingScale));
+
+    if (canvas.width !== pixelW || canvas.height !== pixelH) {
+      canvas.width = pixelW;
+      canvas.height = pixelH;
     }
+    if (typeof ctx.setTransform === 'function') {
+      ctx.setTransform(backingScale, 0, 0, backingScale, 0, 0);
+    }
+
     ctx.clearRect(0, 0, safeW, safeH);
-    if (imageRef.current && imageReady) {
-      ctx.drawImage(imageRef.current, 0, 0, safeW, safeH);
+    if (img && imageReady) {
+      ctx.drawImage(img, 0, 0, safeW, safeH);
     }
 
     ctx.fillStyle = 'hsla(0, 0%, 0%, 0.28)';
@@ -214,19 +260,24 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
 
     if (selection) {
       if (selectionKind === 'region' && selection.width > 0 && selection.height > 0) {
-        if (imageRef.current && imageReady) {
+        if (img && imageReady) {
           ctx.save();
           ctx.beginPath();
           ctx.rect(selection.x, selection.y, selection.width, selection.height);
           ctx.clip();
-          ctx.drawImage(imageRef.current, 0, 0, safeW, safeH);
+          ctx.drawImage(img, 0, 0, safeW, safeH);
           ctx.restore();
         } else {
           ctx.clearRect(selection.x, selection.y, selection.width, selection.height);
         }
         ctx.strokeStyle = 'hsl(212, 92%, 56%)';
         ctx.lineWidth = 2;
-        ctx.strokeRect(selection.x + 1, selection.y + 1, Math.max(0, selection.width - 2), Math.max(0, selection.height - 2));
+        ctx.strokeRect(
+          selection.x + 1,
+          selection.y + 1,
+          Math.max(0, selection.width - 2),
+          Math.max(0, selection.height - 2),
+        );
       } else {
         ctx.strokeStyle = 'hsl(212, 92%, 56%)';
         ctx.lineWidth = 2;
@@ -247,13 +298,37 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
   }, [drawFrame, open]);
 
   const toCanvasCoords = useCallback(
-    (clientX: number, clientY: number): { x: number; y: number } | null => {
+    (
+      clientX: number,
+      clientY: number,
+      options?: { clampOutside?: boolean },
+    ): { x: number; y: number } | null => {
       const canvas = canvasRef.current;
       if (!canvas) return null;
+      if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return null;
-      const x = ((clientX - rect.left) / rect.width) * safeW;
-      const y = ((clientY - rect.top) / rect.height) * safeH;
+
+      // 对齐 RemoteScreencastViewport.mapPointerCoords 的 object-fit: contain 黑边留白缩放偏移换算
+      const scale = Math.min(rect.width / safeW, rect.height / safeH);
+      if (!Number.isFinite(scale) || scale <= 0) return null;
+      const renderedW = safeW * scale;
+      const renderedH = safeH * scale;
+      const offsetX = rect.left + (rect.width - renderedW) / 2;
+      const offsetY = rect.top + (rect.height - renderedH) / 2;
+
+      if (
+        !options?.clampOutside &&
+        (clientX < offsetX ||
+          clientX > offsetX + renderedW ||
+          clientY < offsetY ||
+          clientY > offsetY + renderedH)
+      ) {
+        return null;
+      }
+
+      const x = ((clientX - offsetX) / renderedW) * safeW;
+      const y = ((clientY - offsetY) / renderedH) * safeH;
       return {
         x: Math.max(0, Math.min(safeW, x)),
         y: Math.max(0, Math.min(safeH, y)),
@@ -267,7 +342,7 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
       if (event.button !== 0) return;
       event.preventDefault();
       event.stopPropagation();
-      const coords = toCanvasCoords(event.clientX, event.clientY);
+      const coords = toCanvasCoords(event.clientX, event.clientY, { clampOutside: false });
       if (!coords) return;
       dragOriginRef.current = coords;
       setSelectionKind('point');
@@ -280,12 +355,12 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
     (event: React.PointerEvent<HTMLCanvasElement>) => {
       const origin = dragOriginRef.current;
       if (!origin) return;
-      const coords = toCanvasCoords(event.clientX, event.clientY);
+      const coords = toCanvasCoords(event.clientX, event.clientY, { clampOutside: true });
       if (!coords) return;
       const next = clampRect(origin.x, origin.y, coords.x, coords.y, safeW, safeH);
-      if (next.width >= MIN_REGION_DRAG_PX || next.height >= MIN_REGION_DRAG_PX) {
+      if (isRegionSelection(next)) {
         setSelectionKind('region');
-        setSelection(next);
+        setSelection(normalizeRegionRect(next, safeW, safeH));
       }
     },
     [safeH, safeW, toCanvasCoords],
@@ -296,11 +371,11 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
       const origin = dragOriginRef.current;
       if (!origin) return;
       dragOriginRef.current = null;
-      const coords = toCanvasCoords(event.clientX, event.clientY) ?? origin;
+      const coords = toCanvasCoords(event.clientX, event.clientY, { clampOutside: true }) ?? origin;
       const next = clampRect(origin.x, origin.y, coords.x, coords.y, safeW, safeH);
-      if (next.width >= MIN_REGION_DRAG_PX && next.height >= MIN_REGION_DRAG_PX) {
+      if (isRegionSelection(next)) {
         setSelectionKind('region');
-        setSelection(next);
+        setSelection(normalizeRegionRect(next, safeW, safeH));
       } else {
         setSelectionKind('point');
         setSelection({ x: Math.round(coords.x), y: Math.round(coords.y), width: 0, height: 0 });
@@ -315,10 +390,8 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
       setSubmittingAction(action);
       try {
         const cropRect: BrowserPointPromptRect =
-          selectionKind === 'region' &&
-          selection.width >= MIN_REGION_DRAG_PX &&
-          selection.height >= MIN_REGION_DRAG_PX
-            ? selection
+          selectionKind === 'region' && isRegionSelection(selection)
+            ? normalizeRegionRect(selection, safeW, safeH)
             : clampRect(
                 selection.x - 160,
                 selection.y - 120,
@@ -389,12 +462,16 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
           ...(enriched?.codeBlocks ? { codeBlocks: enriched.codeBlocks } : {}),
           ...(enriched?.nodeSummary !== undefined ? { nodeSummary: enriched.nodeSummary } : {}),
         };
-        if (action === 'save_to_note') {
-          await onSaveToNote?.(studyPayload);
-          onCancel();
-        } else {
-          await onCreateFlashcard?.(studyPayload);
-          onCancel();
+        try {
+          const outcome =
+            action === 'save_to_note'
+              ? await onSaveToNote?.(studyPayload)
+              : await onCreateFlashcard?.(studyPayload);
+          if (didPersistenceSucceed(outcome)) {
+            onCancel();
+          }
+        } catch {
+          // 保存失败时严禁强关选区浮层，完整保留用户选区供重试
         }
       } finally {
         setSubmittingAction(null);

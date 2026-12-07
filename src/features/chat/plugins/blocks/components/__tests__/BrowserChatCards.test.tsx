@@ -1,10 +1,11 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { addTypedEventListener } from '@/events';
 import { BrowserStepMicroCard } from '../BrowserStepMicroCard';
 import { BrowserHandoffCard, extractBrowserHandoffData } from '../BrowserHandoffCard';
 import { ToolOutputView } from '../ToolOutputView';
+import { stripArchivedWebpageFrontmatter } from '@/features/learning-hub/apps/views/TextFilePreview';
 import { browserToolsSkill } from '@/features/chat/skills/builtin-tools/browser-tools';
 import type { BrowserToolDigestEntry } from '@/features/chat/components/agent-task/blocksDigest';
 import zhChatV2 from '@/locales/zh-CN/chatV2.json';
@@ -22,14 +23,18 @@ const mockNotify = vi.fn();
 
 const mockBrowserStoreState: {
   sessionId: string | null;
+  controlMode: 'user' | 'agent';
   pendingHandoff: { handoffId?: string | null; chatSessionId?: string | null } | null;
   userTakeover: boolean;
+  endedHandoffNotice: boolean;
   errorMessage: string | null;
   resumeAgentControl: (...args: unknown[]) => Promise<unknown>;
 } = {
   sessionId: null,
+  controlMode: 'user',
   pendingHandoff: null,
   userTakeover: false,
+  endedHandoffNotice: false,
   errorMessage: null,
   resumeAgentControl: (...args: unknown[]) => mockStoreResumeAgentControl(...args),
 };
@@ -76,8 +81,10 @@ vi.mock('react-i18next', async (importOriginal) => ({
 beforeEach(() => {
   vi.clearAllMocks();
   mockBrowserStoreState.sessionId = null;
+  mockBrowserStoreState.controlMode = 'user';
   mockBrowserStoreState.pendingHandoff = null;
   mockBrowserStoreState.userTakeover = false;
+  mockBrowserStoreState.endedHandoffNotice = false;
   mockBrowserStoreState.errorMessage = null;
 });
 
@@ -138,9 +145,12 @@ describe('BrowserStepMicroCard', () => {
       },
     ];
 
-    render(<BrowserStepMicroCard entries={entries} />);
+    render(<BrowserStepMicroCard entries={entries} onToggleExpand={vi.fn()} />);
     expect(screen.queryByTestId('browser-micro-card-takeover-btn')).toBeNull();
     expect(screen.getByTestId('browser-step-micro-card').textContent).toContain('450ms');
+    const expandTrigger = screen.getByTestId('browser-micro-card-expand-trigger');
+    expect(expandTrigger.className).toContain('[@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]');
+    expect(expandTrigger.className).toContain('[@media(pointer:coarse)]:after:-inset-2.5');
   });
 });
 
@@ -276,6 +286,56 @@ describe('BrowserHandoffCard', () => {
       unsubscribe();
     }
   });
+
+  it('does not falsely transition to resumed when browser window closes to empty initial state', () => {
+    mockBrowserStoreState.sessionId = 'bs-close-1';
+    mockBrowserStoreState.controlMode = 'user';
+    mockBrowserStoreState.userTakeover = true;
+    mockBrowserStoreState.pendingHandoff = {
+      handoffId: 'ho-close-1',
+      chatSessionId: 'chat-close-1',
+    };
+
+    render(
+      <BrowserHandoffCard
+        data={{
+          reasonKind: 'login',
+          sessionId: 'bs-close-1',
+          handoffId: 'ho-close-1',
+          chatSessionId: 'chat-close-1',
+        }}
+      />
+    );
+
+    // Browser closed -> sessionStore resets to INITIAL_BROWSER_SESSION_STATE (sessionId: null, userTakeover: false, pendingHandoff: null)
+    act(() => {
+      mockBrowserStoreState.sessionId = null;
+      mockBrowserStoreState.controlMode = 'user';
+      mockBrowserStoreState.userTakeover = false;
+      mockBrowserStoreState.pendingHandoff = null;
+      mockBrowserStoreState.endedHandoffNotice = true;
+      for (const listener of storeSubscribers) listener(mockBrowserStoreState);
+    });
+
+    expect(screen.getByTestId('browser-handoff-resume-btn')).toBeTruthy();
+
+    // Real handback -> active session in 'agent' controlMode without takeover/pendingHandoff
+    act(() => {
+      mockBrowserStoreState.sessionId = 'bs-close-1';
+      mockBrowserStoreState.pendingHandoff = { handoffId: 'ho-close-1', chatSessionId: 'chat-close-1' };
+      mockBrowserStoreState.endedHandoffNotice = false;
+      for (const listener of storeSubscribers) listener(mockBrowserStoreState);
+    });
+
+    act(() => {
+      mockBrowserStoreState.controlMode = 'agent';
+      mockBrowserStoreState.userTakeover = false;
+      mockBrowserStoreState.pendingHandoff = null;
+      for (const listener of storeSubscribers) listener(mockBrowserStoreState);
+    });
+
+    expect(screen.queryByTestId('browser-handoff-resume-btn')).toBeNull();
+  });
 });
 
 describe('browser-tools schema & bilingual i18n guardrails', () => {
@@ -291,9 +351,9 @@ describe('browser-tools schema & bilingual i18n guardrails', () => {
     expect(importDownload).toBeTruthy();
   });
 
-  it('contains zero emoji and zero internal engineering jargon in new browser i18n strings', () => {
+  it('contains zero emoji and zero internal engineering jargon in browser i18n strings (P1-5)', () => {
     const emojiPattern = /\p{Extended_Pictographic}/u;
-    const jargonPattern = /远程\s*CDP|\b(?:VFS|SSOT|RAG)\b/i;
+    const jargonPattern = /远程\s*CDP|\b(?:VFS|SSOT|RAG|FSRS)\b/i;
 
     const payloads = [
       zhChatV2.blocks.mcpTool.browserScreenshot,
@@ -322,21 +382,29 @@ describe('browser-tools schema & bilingual i18n guardrails', () => {
         activeTabBadge: enChatV2.modelMention.activeTabBadge,
         waitingUser: enChatV2.timeline.tool.waitingUser,
       },
-      zhWorkbench.browser.contextMenu,
-      enWorkbench.browser.contextMenu,
-      zhWorkbench.browser.localAccessGrant,
-      enWorkbench.browser.localAccessGrant,
+      zhWorkbench.browser.localAccess,
+      enWorkbench.browser.localAccess,
+      zhWorkbench.browser.regionPicker,
+      enWorkbench.browser.regionPicker,
+      zhWorkbench.browser.videoCompanion,
+      enWorkbench.browser.videoCompanion,
       {
-        saveToStudySpace: zhWorkbench.browser.saveToStudySpace,
-        connectionLostBanner: zhWorkbench.browser.connectionLostBanner,
-        externalBrowserHint: zhWorkbench.browser.externalBrowserHint,
-        pointAndPrompt: zhWorkbench.browser.pointAndPrompt,
+        saveToLearningSpace: zhWorkbench.browser.saveToLearningSpace,
+        remoteDisconnected: zhWorkbench.browser.remoteDisconnected,
+        remoteViewportHint: zhWorkbench.browser.remoteViewportHint,
+        flashcardSavedAndEnqueued: zhWorkbench.browser.flashcardSavedAndEnqueued,
+        downloadCompletedNotice: zhWorkbench.browser.downloadCompletedNotice,
+        importDownloadSuccessWithPath: zhWorkbench.browser.importDownloadSuccessWithPath,
+        importDownloadFailedGeneric: zhWorkbench.browser.importDownloadFailedGeneric,
       },
       {
-        saveToStudySpace: enWorkbench.browser.saveToStudySpace,
-        connectionLostBanner: enWorkbench.browser.connectionLostBanner,
-        externalBrowserHint: enWorkbench.browser.externalBrowserHint,
-        pointAndPrompt: enWorkbench.browser.pointAndPrompt,
+        saveToLearningSpace: enWorkbench.browser.saveToLearningSpace,
+        remoteDisconnected: enWorkbench.browser.remoteDisconnected,
+        remoteViewportHint: enWorkbench.browser.remoteViewportHint,
+        flashcardSavedAndEnqueued: enWorkbench.browser.flashcardSavedAndEnqueued,
+        downloadCompletedNotice: enWorkbench.browser.downloadCompletedNotice,
+        importDownloadSuccessWithPath: enWorkbench.browser.importDownloadSuccessWithPath,
+        importDownloadFailedGeneric: enWorkbench.browser.importDownloadFailedGeneric,
       },
     ];
 
@@ -349,8 +417,8 @@ describe('browser-tools schema & bilingual i18n guardrails', () => {
   });
 });
 
-describe('ToolOutputView browser screenshot lightbox and handoff integration', () => {
-  it('renders clickable screenshot thumbnail and opens DsDialog lightbox without raw JSON', () => {
+describe('ToolOutputView browser screenshot lightbox, path redaction, and frontmatter stripping', () => {
+  it('renders clickable screenshot thumbnail, opens DsDialog lightbox, and hides host absolute paths', () => {
     const { container } = render(
       <ToolOutputView
         output={{
@@ -362,11 +430,15 @@ describe('ToolOutputView browser screenshot lightbox and handoff integration', (
           height: 720,
           mime_type: 'image/png',
           image_url: 'blob:mock-screenshot-preview',
+          artifact_path: '/Users/alice/Library/Application Support/sessions/s1/browser-screenshots/shot-01.png',
         }}
       />
     );
 
     expect(container.querySelector('pre')).toBeNull();
+    expect(container.innerHTML).not.toContain('/Users/alice');
+    expect(container.textContent).toContain('shot-01.png');
+
     const thumbBtn = screen.getByTestId('browser-screenshot-thumbnail-btn');
     expect(thumbBtn.querySelector('img')?.getAttribute('src')).toBe('blob:mock-screenshot-preview');
 
@@ -374,6 +446,28 @@ describe('ToolOutputView browser screenshot lightbox and handoff integration', (
     const lightbox = screen.getByTestId('browser-screenshot-lightbox');
     expect(lightbox).toBeTruthy();
     expect(lightbox.querySelector('img')?.getAttribute('src')).toBe('blob:mock-screenshot-preview');
+  });
+
+  it('strips archived webpage YAML trust_origin: web_untrusted frontmatter before preview rendering', () => {
+    const archived = [
+      '---',
+      "title: 'Attention Is All You Need'",
+      "source: 'https://arxiv.org/abs/1706.03762'",
+      "saved_at: '2026-12-06T08:00:00.000Z'",
+      "trust_origin: 'web_untrusted'",
+      '---',
+      '',
+      '# Attention Is All You Need',
+      '',
+      'Scaled dot-product attention.',
+    ].join('\n');
+
+    const stripped = stripArchivedWebpageFrontmatter(archived);
+    expect(stripped).not.toContain('trust_origin');
+    expect(stripped.startsWith('# Attention Is All You Need')).toBe(true);
+
+    const normalMd = '---\n\n# Regular Note\n\nBody text.';
+    expect(stripArchivedWebpageFrontmatter(normalMd)).toBe(normalMd);
   });
 
   it('renders BrowserHandoffCard instead of raw JSON when output returns waiting_user', () => {

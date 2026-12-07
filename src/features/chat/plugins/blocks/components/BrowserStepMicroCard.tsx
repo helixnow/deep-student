@@ -17,6 +17,7 @@ import {
   WarningCircle,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import {
   BROWSER_APP_TYPE_ID,
@@ -225,7 +226,10 @@ export const BrowserStepMicroCard: React.FC<BrowserStepMicroCardProps> = ({
           aria-expanded={isExpanded}
           aria-controls={contentId}
           data-testid="browser-micro-card-expand-trigger"
-          className="!h-auto !min-h-0 min-w-0 flex-1 !justify-start !gap-2 !p-0 text-xs font-normal hover:!bg-transparent"
+          className={cn(
+            '!h-auto !min-h-0 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] min-w-0 flex-1 !justify-start !gap-2 !p-0 text-xs font-normal hover:!bg-transparent',
+            coarseHitClassFor24,
+          )}
         >
           <Globe size={14} className="shrink-0 text-muted-foreground" />
           {derived.showSeparateDomain && derived.resolvedHost && (
@@ -302,7 +306,7 @@ export const BrowserStepMicroCard: React.FC<BrowserStepMicroCardProps> = ({
           size="sm"
           disabled={takingOver}
           onClick={() => void handleTakeOver()}
-          className="shrink-0 gap-1 border border-border/55 bg-background/80 px-2 text-xs text-foreground hover:bg-[var(--interactive-hover)]"
+          className="relative z-[1] shrink-0 gap-1 border border-border/55 bg-background/80 px-2 text-xs text-foreground hover:bg-[var(--interactive-hover)]"
           data-testid="browser-micro-card-takeover-btn"
         >
           {takingOver ? (

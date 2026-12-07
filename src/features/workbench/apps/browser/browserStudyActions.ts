@@ -2,16 +2,19 @@
  * browserStudyActions — 内置浏览器学习闭环真实权威动作桥
  *
  * 严格遵守单向分层（foundation < platform < ui < feature）与公共出口门禁：
- * 1. 图片持久化：`vfsFileApi.upload` -> `vfs://<sourceId>`（零百 KB 级内联 Base64 落库）；
- * 2. 学习笔记落库：`saveTextAsNoteAndNotify` / `appendTextToNoteAndNotify`（CAS 乐观锁防覆盖）；
- * 3. FSRS 闪卡直达复习：`ankiApiAdapter.saveAnkiCards` -> `invoke('fsrs_enqueue_cards')` 两步连调
+ * 1. 笔记图片持久化：`NotesAPI.saveAsset` -> `notes_assets/...`（兼容 `.dsnote` 归档与 DOCX 讲义导出）；
+ *    闪卡图片持久化：`vfsFileApi.upload` -> `vfs://<sourceId>`；
+ * 2. 学习笔记落库：`saveTextAsNote` / `appendTextToNoteAndNotify`（CAS 乐观锁防覆盖）；
+ * 3. 闪卡直达复习：`ankiApiAdapter.saveAnkiCards` -> `invoke('fsrs_enqueue_cards')` 两步连调
  *    + `requestFlashcardsDueRefresh()` & `emitFlashcardsChanged('browser-capture')`；
  * 4. 双向秒级回跳：注册 `namespace: 'browser'` 的 `CustomSemanticAnchor` 处理器，
- *    同视频免刷新 `videoControl({ action: 'seek', timeSec })` 瞬跳，论文/网页跳 `#:~:text=` 原位高亮。
+ *    同视频免刷新 `videoControl({ action: 'seek', timeSec })` 瞬跳，论文/网页跳 `#:~:text=` 原位高亮，
+ *    非 Workbench 壳层回退外部打开 URL。
  */
 import { invoke } from '@tauri-apps/api/core';
 import { vfsFileApi } from '@/api/vfsFileApi';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
 import {
   BROWSER_APP_TYPE_ID,
   browserApi,
@@ -24,9 +27,11 @@ import { ankiApiAdapter } from '@/services/ankiApiAdapter';
 import {
   appendTextToNoteAndNotify,
   deriveNoteTitle,
+  notifySaveTextAsNoteResult,
+  saveTextAsNote,
   saveTextAsNoteAndNotify,
 } from '@/shared/notes';
-import { launchWorkbenchApp } from '@/shared/workbenchHost';
+import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import {
   fnv1a64Hex,
@@ -34,6 +39,8 @@ import {
   type CustomSemanticAnchor,
 } from '@/ui-kernel/contracts/interop';
 import { getErrorMessage } from '@/utils/errorUtils';
+import { NotesAPI } from '@/utils/notesApi';
+import { openUrl } from '@/utils/urlOpener';
 
 export const BROWSER_ANCHOR_NAMESPACE = 'browser' as const;
 
@@ -56,6 +63,58 @@ export interface BrowserCourseMomentResult {
   drmProtected?: boolean;
   appended?: boolean;
   error?: string;
+}
+
+type ParsedCaptureImage =
+  | { kind: 'empty' }
+  | { kind: 'existing'; ref: string }
+  | {
+      kind: 'data_url';
+      mimeType: string;
+      base64Content: string;
+      normalizedDataUrl: string;
+      ext: string;
+    }
+  | { kind: 'invalid' };
+
+/** 转义 Markdown 反链与图片标签中的 `[`、`]` 与换行，防止破坏链接语法 */
+export function escapeMarkdownLinkLabel(raw: string): string {
+  return raw
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/(?<!\\)\[/g, '\\[')
+    .replace(/(?<!\\)\]/g, '\\]');
+}
+
+function parseCaptureImageInput(imageDataUrl?: string | null): ParsedCaptureImage {
+  const trimmed = imageDataUrl?.trim() ?? '';
+  if (!trimmed) return { kind: 'empty' };
+  if (trimmed.startsWith('notes_assets/') || trimmed.startsWith('vfs://')) {
+    return { kind: 'existing', ref: trimmed };
+  }
+  const match = /^data:(image\/[A-Za-z0-9.+-]+);base64,([\s\S]+)$/.exec(trimmed);
+  if (!match) return { kind: 'invalid' };
+  const mimeType = match[1].toLowerCase();
+  const base64Content = match[2].replace(/\s+/g, '');
+  if (!base64Content) return { kind: 'invalid' };
+  const ext =
+    mimeType.includes('jpeg') || mimeType.includes('jpg')
+      ? 'jpg'
+      : mimeType.includes('webp')
+        ? 'webp'
+        : mimeType.includes('gif')
+          ? 'gif'
+          : mimeType.includes('bmp')
+            ? 'bmp'
+            : 'png';
+  return {
+    kind: 'data_url',
+    mimeType,
+    base64Content,
+    normalizedDataUrl: `data:${mimeType};base64,${base64Content}`,
+    ext,
+  };
 }
 
 /** 格式化秒数为 `mm:ss` 或 `hh:mm:ss` */
@@ -162,12 +221,13 @@ export function buildBrowserWebpageAnchor(params: {
   const safeUrl = params.pageUrl.trim() || 'https://example.com/';
   const highlightUrl = buildTextFragmentHighlightUrl(safeUrl, params.quoteText);
   const resourceId = `web_${fnv1a64Hex(safeUrl.split('#')[0] || safeUrl)}`;
+  const cleanTitle = params.pageTitle?.replace(/[\r\n]+/g, ' ').trim();
   const anchor: CustomSemanticAnchor = {
     kind: 'custom',
     namespace: BROWSER_ANCHOR_NAMESPACE,
     resourceId,
     locator: highlightUrl.slice(0, 1800),
-    ...(params.pageTitle?.trim() ? { label: params.pageTitle.trim().slice(0, 80) } : {}),
+    ...(cleanTitle ? { label: cleanTitle.slice(0, 80) } : {}),
     params: {
       mode: 'webpage',
       baseUrl: safeUrl.slice(0, 240),
@@ -221,28 +281,20 @@ export function buildBrowserVideoAnchor(params: {
   };
 }
 
-/** 将截图 DataURL 上传至 VFS 资料库，返回持久化 `vfs://<sourceId>` 引用（上传失败返回 null，严禁百 KB Base64 落库） */
+/** 将截图 DataURL 上传至 VFS 资料库，返回持久化 `vfs://<sourceId>` 引用（供闪卡资产使用） */
 export async function uploadCaptureImageToVfs(
   imageDataUrl?: string | null,
   prefix = 'browser_capture',
 ): Promise<string | null> {
-  const trimmed = imageDataUrl?.trim() ?? '';
-  if (!trimmed) return null;
-  if (trimmed.startsWith('vfs://')) return trimmed;
-  const match = /^data:(image\/[A-Za-z0-9.+-]+);base64,([\s\S]+)$/.exec(trimmed);
-  if (!match) return null;
-  const mimeType = match[1].toLowerCase();
-  const base64Content = match[2];
-  const ext = mimeType.includes('jpeg') || mimeType.includes('jpg')
-    ? 'jpg'
-    : mimeType.includes('webp')
-      ? 'webp'
-      : 'png';
+  const parsed = parseCaptureImageInput(imageDataUrl);
+  if (parsed.kind === 'empty') return null;
+  if (parsed.kind === 'existing') return parsed.ref;
+  if (parsed.kind === 'invalid') return null;
   try {
     const uploaded = await vfsFileApi.upload({
-      name: `${prefix}_${Date.now()}.${ext}`,
-      mimeType,
-      base64Content,
+      name: `${prefix}_${Date.now()}.${parsed.ext}`,
+      mimeType: parsed.mimeType,
+      base64Content: parsed.base64Content,
       fileType: 'image',
     });
     if (uploaded?.sourceId) {
@@ -252,6 +304,53 @@ export async function uploadCaptureImageToVfs(
     void err;
   }
   return null;
+}
+
+async function uploadFlashcardImageStrict(
+  parsed: Extract<ParsedCaptureImage, { kind: 'data_url' }>,
+  prefix: string,
+): Promise<string> {
+  const uploaded = await vfsFileApi.upload({
+    name: `${prefix}_${Date.now()}.${parsed.ext}`,
+    mimeType: parsed.mimeType,
+    base64Content: parsed.base64Content,
+    fileType: 'image',
+  });
+  if (!uploaded?.sourceId) {
+    throw new Error('Failed to upload flashcard image to study storage');
+  }
+  return `vfs://${uploaded.sourceId}`;
+}
+
+async function saveNoteCaptureAssetStrict(
+  noteId: string,
+  parsed: Extract<ParsedCaptureImage, { kind: 'data_url' }>,
+): Promise<string> {
+  const saved = await NotesAPI.saveAsset(noteId, parsed.normalizedDataUrl, parsed.ext);
+  const relativePath =
+    typeof saved?.relative_path === 'string' ? saved.relative_path.replace(/\\/g, '/').trim() : '';
+  if (!relativePath) {
+    throw new Error('Failed to save note image asset');
+  }
+  return relativePath;
+}
+
+async function cleanupSavedNoteAsset(assetPath: string | null): Promise<void> {
+  if (!assetPath || !assetPath.startsWith('notes_assets/')) return;
+  try {
+    await NotesAPI.deleteAsset(assetPath);
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+async function rollbackCreatedNote(noteId: string): Promise<void> {
+  if (!noteId) return;
+  try {
+    await notesDstuAdapter.deleteNote(noteId);
+  } catch {
+    // Best-effort cleanup
+  }
 }
 
 function cleanupUploadedVfsImage(ref: string | null): void {
@@ -273,21 +372,29 @@ function formatBlockquote(text: string): string {
 }
 
 /**
- * 1. 右键划选 / 框选浮层 -> 真实落库学习笔记（支持持久化 VFS 图片 + 双轨溯源锚点）
+ * 1. 右键划选 / 框选浮层 -> 真实落库学习笔记（通过 `NotesAPI.saveAsset` 存入 `notes_assets/...` + 双轨溯源锚点）
  */
 export async function saveBrowserExcerptAsNote(
   input: BrowserExcerptInput,
 ): Promise<{ ok: boolean; noteId?: string; error?: string }> {
-  const bodyText = (input.semanticMarkdown?.trim() || input.selectionText?.trim() || '');
-  const newlyUploaded = Boolean(input.imageDataUrl && !input.imageDataUrl.trim().startsWith('vfs://'));
-  const persistentImageRef = await uploadCaptureImageToVfs(input.imageDataUrl, 'browser_note');
+  const bodyText = input.semanticMarkdown?.trim() || input.selectionText?.trim() || '';
+  const parsedImage = parseCaptureImageInput(input.imageDataUrl);
 
-  if (!bodyText && !persistentImageRef) {
+  if (!bodyText && parsedImage.kind === 'empty') {
     const msg = i18n.t('workbench:browser.saveNoteEmpty', {
       defaultValue: '未选中可记入笔记的内容',
     });
     showGlobalNotification('warning', msg);
     return { ok: false, error: msg };
+  }
+
+  if (parsedImage.kind === 'invalid') {
+    const errMsg = i18n.t('workbench:browser.saveNoteImageFailed', {
+      error: 'Invalid image data',
+      defaultValue: '保存笔记图片失败：{{error}}',
+    });
+    showGlobalNotification('error', errMsg);
+    return { ok: false, error: errMsg };
   }
 
   const { anchor, anchorUri, highlightUrl } = buildBrowserWebpageAnchor({
@@ -304,30 +411,86 @@ export async function saveBrowserExcerptAsNote(
   const originalHighlightLabel = i18n.t('workbench:browser.openOriginalHighlight', {
     defaultValue: '原网页定位',
   });
-  const displayTitle = input.pageTitle?.trim() || input.pageUrl || fallbackTitle;
-  const sections: string[] = [];
-  if (bodyText) {
-    sections.push(bodyText.includes('```') || bodyText.includes('$$') ? bodyText : formatBlockquote(bodyText));
-  }
-  if (persistentImageRef) {
-    sections.push(`![${displayTitle}](${persistentImageRef})`);
-  }
-  sections.push(
-    `${sourceLabel}：[${displayTitle}](${anchorUri}) · [${originalHighlightLabel}](${highlightUrl})`,
+  const rawDisplayTitle = input.pageTitle?.trim() || input.pageUrl || fallbackTitle;
+  const safeDisplayTitle = escapeMarkdownLinkLabel(rawDisplayTitle);
+  const safeHighlightLabel = escapeMarkdownLinkLabel(originalHighlightLabel);
+
+  const buildNoteMarkdown = (imageRef: string | null): string => {
+    const sections: string[] = [];
+    if (bodyText) {
+      sections.push(
+        bodyText.includes('```') || bodyText.includes('$$')
+          ? bodyText
+          : formatBlockquote(bodyText),
+      );
+    }
+    if (imageRef) {
+      sections.push(`![${safeDisplayTitle}](${imageRef})`);
+    }
+    sections.push(
+      `${sourceLabel}：[${safeDisplayTitle}](${anchorUri}) · [${safeHighlightLabel}](${highlightUrl})`,
+    );
+    return sections.join('\n\n');
+  };
+
+  const noteTitle = deriveNoteTitle(
+    bodyText || rawDisplayTitle.replace(/[\r\n]+/g, ' ').trim(),
+    rawDisplayTitle.replace(/[\r\n]+/g, ' ').trim(),
   );
 
-  const markdown = sections.join('\n\n');
-  const noteTitle = deriveNoteTitle(bodyText || displayTitle, displayTitle);
-  const saved = await saveTextAsNoteAndNotify({
-    content: markdown,
-    title: noteTitle,
-    folderId: input.folderId ?? null,
-    tags: ['browser-excerpt'],
-  });
+  let savedNoteId: string;
+  let savedNoteTitle: string;
 
-  if (!saved.ok) {
-    if (newlyUploaded) cleanupUploadedVfsImage(persistentImageRef);
-    return { ok: false, error: 'error' in saved ? saved.error : undefined };
+  if (parsedImage.kind === 'data_url') {
+    const created = await saveTextAsNote({
+      content: buildNoteMarkdown(null),
+      title: noteTitle,
+      folderId: input.folderId ?? null,
+      tags: ['browser-excerpt'],
+    });
+    if (!created.ok) {
+      notifySaveTextAsNoteResult(created);
+      return { ok: false, error: 'error' in created ? created.error : undefined };
+    }
+
+    let savedAssetPath: string | null = null;
+    try {
+      savedAssetPath = await saveNoteCaptureAssetStrict(created.noteId, parsedImage);
+      const updated = await notesDstuAdapter.updateNoteContent(
+        created.noteId,
+        buildNoteMarkdown(savedAssetPath),
+      );
+      if (!updated.ok) {
+        throw new Error(updated.error.toUserMessage());
+      }
+    } catch (err: unknown) {
+      await cleanupSavedNoteAsset(savedAssetPath);
+      await rollbackCreatedNote(created.noteId);
+      const errText = getErrorMessage(err);
+      const msg = i18n.t('workbench:browser.saveNoteImageFailed', {
+        error: errText,
+        defaultValue: '保存笔记图片失败：{{error}}',
+      });
+      showGlobalNotification('error', msg);
+      return { ok: false, error: errText };
+    }
+
+    notifySaveTextAsNoteResult(created);
+    savedNoteId = created.noteId;
+    savedNoteTitle = created.title;
+  } else {
+    const existingRef = parsedImage.kind === 'existing' ? parsedImage.ref : null;
+    const saved = await saveTextAsNoteAndNotify({
+      content: buildNoteMarkdown(existingRef),
+      title: noteTitle,
+      folderId: input.folderId ?? null,
+      tags: ['browser-excerpt'],
+    });
+    if (!saved.ok) {
+      return { ok: false, error: 'error' in saved ? saved.error : undefined };
+    }
+    savedNoteId = saved.noteId;
+    savedNoteTitle = saved.title;
   }
 
   try {
@@ -335,9 +498,9 @@ export async function saveBrowserExcerptAsNote(
     await kernel?.anchors?.upsertAnchorEdges([
       {
         sourceKind: 'note',
-        sourceResourceId: saved.noteId,
-        sourceAnchor: { kind: 'note', resourceId: saved.noteId, label: saved.title },
-        sourceLabel: saved.title,
+        sourceResourceId: savedNoteId,
+        sourceAnchor: { kind: 'note', resourceId: savedNoteId, label: savedNoteTitle },
+        sourceLabel: savedNoteTitle,
         targetAnchor: anchor,
       },
     ]);
@@ -345,20 +508,19 @@ export async function saveBrowserExcerptAsNote(
     void err;
   }
 
-  return { ok: true, noteId: saved.noteId };
+  return { ok: true, noteId: savedNoteId };
 }
 
 /**
- * 2. 右键划选 / 框选浮层 -> 真实两步连调 `save_anki_cards` -> `fsrs_enqueue_cards` 制作 FSRS 闪卡
+ * 2. 右键划选 / 框选浮层 -> 真实两步连调 `save_anki_cards` -> `fsrs_enqueue_cards` 制作闪卡
  */
 export async function createBrowserFlashcardAndEnqueue(
   input: BrowserExcerptInput,
 ): Promise<{ ok: boolean; cardIds?: string[]; error?: string }> {
-  const bodyText = (input.semanticMarkdown?.trim() || input.selectionText?.trim() || '');
-  const newlyUploaded = Boolean(input.imageDataUrl && !input.imageDataUrl.trim().startsWith('vfs://'));
-  const persistentImageRef = await uploadCaptureImageToVfs(input.imageDataUrl, 'browser_card');
+  const bodyText = input.semanticMarkdown?.trim() || input.selectionText?.trim() || '';
+  const parsedImage = parseCaptureImageInput(input.imageDataUrl);
 
-  if (!bodyText && !persistentImageRef) {
+  if (!bodyText && parsedImage.kind === 'empty') {
     const msg = i18n.t('workbench:browser.saveFlashcardEmpty', {
       defaultValue: '未选中可制作闪卡的内容',
     });
@@ -366,54 +528,76 @@ export async function createBrowserFlashcardAndEnqueue(
     return { ok: false, error: msg };
   }
 
-  const { anchor, anchorUri, highlightUrl } = buildBrowserWebpageAnchor({
-    pageUrl: input.pageUrl,
-    pageTitle: input.pageTitle,
-    quoteText: bodyText,
-  });
-
-  const pageTitle =
-    input.pageTitle?.trim() ||
-    i18n.t('workbench:browser.excerptFallbackTitle', { defaultValue: '网页摘录' });
-  const lines = bodyText
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean);
-
-  let front = '';
-  let back = '';
-  if (lines.length >= 2) {
-    front = lines[0];
-    back = lines.slice(1).join('\n\n');
-  } else if (bodyText && persistentImageRef) {
-    front = pageTitle;
-    back = bodyText;
-  } else if (bodyText) {
-    const snippet = bodyText.length > 72 ? `${bodyText.slice(0, 72)}…` : bodyText;
-    const explainPrompt = i18n.t('workbench:browser.flashcardExplainPrompt', {
-      title: pageTitle,
-      defaultValue: '{{title}}：请解释或推导以下内容',
-    });
-    front = `${explainPrompt}\n\n${snippet}`;
-    back = bodyText;
-  } else {
-    front = pageTitle;
-    back = input.pageUrl || pageTitle;
+  if (parsedImage.kind === 'invalid') {
+    const errText = 'Invalid image data';
+    showGlobalNotification(
+      'error',
+      i18n.t('workbench:browser.flashcardSaveFailed', {
+        error: errText,
+        defaultValue: '制作闪卡失败：{{error}}',
+      }),
+    );
+    return { ok: false, error: errText };
   }
 
-  const normalizedDocKey = (() => {
-    try {
-      const u = new URL(input.pageUrl);
-      return `${u.origin}${u.pathname}`;
-    } catch {
-      return input.pageUrl.split('#')[0] || input.pageUrl || 'browser_capture';
-    }
-  })();
-  const documentId = `brdoc_${fnv1a64Hex(normalizedDocKey)}`;
-  const cardSeed = `${input.pageUrl}|${bodyText.slice(0, 240)}|${persistentImageRef ?? ''}`;
-  const deterministicId = `brcard_${fnv1a64Hex(cardSeed)}`;
+  let persistentImageRef: string | null = null;
+  const newlyUploaded = parsedImage.kind === 'data_url';
+  let cardPersisted = false;
 
   try {
+    if (parsedImage.kind === 'data_url') {
+      persistentImageRef = await uploadFlashcardImageStrict(parsedImage, 'browser_card');
+    } else if (parsedImage.kind === 'existing') {
+      persistentImageRef = parsedImage.ref;
+    }
+
+    const { anchor, anchorUri, highlightUrl } = buildBrowserWebpageAnchor({
+      pageUrl: input.pageUrl,
+      pageTitle: input.pageTitle,
+      quoteText: bodyText,
+    });
+
+    const pageTitle =
+      input.pageTitle?.replace(/[\r\n]+/g, ' ').trim() ||
+      i18n.t('workbench:browser.excerptFallbackTitle', { defaultValue: '网页摘录' });
+    const lines = bodyText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    let front = '';
+    let back = '';
+    if (lines.length >= 2) {
+      front = lines[0];
+      back = lines.slice(1).join('\n\n');
+    } else if (bodyText && persistentImageRef) {
+      front = pageTitle;
+      back = bodyText;
+    } else if (bodyText) {
+      const snippet = bodyText.length > 72 ? `${bodyText.slice(0, 72)}…` : bodyText;
+      const explainPrompt = i18n.t('workbench:browser.flashcardExplainPrompt', {
+        title: pageTitle,
+        defaultValue: '{{title}}：请解释或推导以下内容',
+      });
+      front = `${explainPrompt}\n\n${snippet}`;
+      back = bodyText;
+    } else {
+      front = pageTitle;
+      back = input.pageUrl || pageTitle;
+    }
+
+    const normalizedDocKey = (() => {
+      try {
+        const u = new URL(input.pageUrl);
+        return `${u.origin}${u.pathname}`;
+      } catch {
+        return input.pageUrl.split('#')[0] || input.pageUrl || 'browser_capture';
+      }
+    })();
+    const documentId = `brdoc_${fnv1a64Hex(normalizedDocKey)}`;
+    const cardSeed = `${input.pageUrl}|${bodyText.slice(0, 240)}|${persistentImageRef ?? ''}`;
+    const deterministicId = `brcard_${fnv1a64Hex(cardSeed)}`;
+
     const response = await ankiApiAdapter.saveAnkiCards({
       documentId,
       cards: [
@@ -453,7 +637,10 @@ export async function createBrowserFlashcardAndEnqueue(
       throw new Error(response.failed?.[0]?.error || 'save_anki_cards returned empty card IDs');
     }
 
-    // 关键第 2 步：显式入队 FSRS 复习队列，确保今日待复习计数立即生效！
+    // 卡片已成功落库：若后续入队异常，严禁误删已引用该图片的落库闪卡资产！
+    cardPersisted = true;
+
+    // 关键第 2 步：显式入队复习队列，确保今日待复习计数立即生效！
     await invoke('fsrs_enqueue_cards', { ankiCardIds: persistedIds });
     requestFlashcardsDueRefresh();
     emitFlashcardsChanged('browser-capture');
@@ -482,7 +669,7 @@ export async function createBrowserFlashcardAndEnqueue(
     showGlobalNotification(
       'success',
       i18n.t('workbench:browser.flashcardSavedAndEnqueued', {
-        defaultValue: '已生成闪卡并加入今日 FSRS 待复习队列',
+        defaultValue: '已生成闪卡并加入今日待复习队列',
       }),
       undefined,
       {
@@ -496,7 +683,9 @@ export async function createBrowserFlashcardAndEnqueue(
     );
     return { ok: true, cardIds: persistedIds };
   } catch (err: unknown) {
-    if (newlyUploaded) cleanupUploadedVfsImage(persistentImageRef);
+    if (newlyUploaded && !cardPersisted) {
+      cleanupUploadedVfsImage(persistentImageRef);
+    }
     const errText = getErrorMessage(err);
     showGlobalNotification(
       'error',
@@ -518,7 +707,7 @@ interface QueuedLessonBatchState {
 const activeLessonCaptureQueues = new Map<string, QueuedLessonBatchState>();
 
 /**
- * 3. 网课时间轴一键截帧记笔记（同课并发串行化；首次新建伴读笔记并记忆 noteId，后续零弹窗 CAS 追加）
+ * 3. 网课时间轴一键截帧记笔记（同课并发串行化；图片经 `NotesAPI.saveAsset` 落入 `notes_assets/...`）
  */
 export async function captureCourseVideoNoteMoment(params: {
   sessionId: string;
@@ -545,7 +734,6 @@ export async function captureCourseVideoNoteMoment(params: {
   const nextTask = currentBatch.tail
     .catch(() => ({ ok: false } as BrowserCourseMomentResult))
     .then(async (): Promise<BrowserCourseMomentResult> => {
-      let persistentImageRef: string | null = null;
       try {
         const moment = await browserApi.captureVideoMoment(params.sessionId, {
           hideOverlayChrome: true,
@@ -555,20 +743,25 @@ export async function captureCourseVideoNoteMoment(params: {
         }
 
         const pageUrl = moment.pageUrl || params.fallbackUrl;
-        const pageTitle =
+        const rawPageTitle =
           moment.pageTitle ||
           params.fallbackTitle ||
           i18n.t('workbench:browser.videoCompanion.defaultCourseTitle', {
             defaultValue: '网课视频伴读',
           });
-        persistentImageRef =
+        const cleanPageTitle = rawPageTitle.replace(/[\r\n]+/g, ' ').trim();
+
+        const parsedFrameImage: ParsedCaptureImage =
           !moment.drmProtected && moment.imageDataUrl
-            ? await uploadCaptureImageToVfs(moment.imageDataUrl, 'course_frame')
-            : null;
+            ? parseCaptureImageInput(moment.imageDataUrl)
+            : { kind: 'empty' };
+        if (parsedFrameImage.kind === 'invalid') {
+          throw new Error('Invalid video frame image data');
+        }
 
         const { anchor, anchorUri, canonicalTimestampUrl, timestampLabel } = buildBrowserVideoAnchor({
           pageUrl,
-          pageTitle,
+          pageTitle: cleanPageTitle,
           timeSec: moment.currentTime,
           canonicalTimestampUrl: moment.canonicalTimestampUrl,
           captionText: moment.activeCaptionText,
@@ -581,23 +774,38 @@ export async function captureCourseVideoNoteMoment(params: {
           time: timestampLabel,
           defaultValue: '{{time}} 课堂截帧',
         });
+        const safeTimeLabel = escapeMarkdownLinkLabel(timestampLabel);
+        const safeOrigTimeLabel = escapeMarkdownLinkLabel(originalTimeLabel);
+        const safeFrameAlt = escapeMarkdownLinkLabel(frameAltLabel);
 
-        const lines: string[] = [
-          `### [${timestampLabel}](${anchorUri}) · [${originalTimeLabel}](${canonicalTimestampUrl})`,
-        ];
-        if (persistentImageRef) {
-          lines.push(`![${frameAltLabel}](${persistentImageRef})`);
-        }
-        if (moment.activeCaptionText?.trim()) {
-          lines.push(`> ${moment.activeCaptionText.trim()}`);
-        }
-        const blockMarkdown = lines.join('\n\n');
+        const buildBlockMarkdown = (imageRef: string | null): string => {
+          const lines: string[] = [
+            `### [${safeTimeLabel}](${anchorUri}) · [${safeOrigTimeLabel}](${canonicalTimestampUrl})`,
+          ];
+          if (imageRef) {
+            lines.push(`![${safeFrameAlt}](${imageRef})`);
+          }
+          if (moment.activeCaptionText?.trim()) {
+            lines.push(formatBlockquote(moment.activeCaptionText));
+          }
+          return lines.join('\n\n');
+        };
 
         const effectiveExistingNoteId = params.existingNoteId ?? currentBatch.resolvedNoteId;
         if (effectiveExistingNoteId) {
+          let appendAssetRef: string | null = null;
+          if (parsedFrameImage.kind === 'data_url') {
+            appendAssetRef = await saveNoteCaptureAssetStrict(
+              effectiveExistingNoteId,
+              parsedFrameImage,
+            );
+          } else if (parsedFrameImage.kind === 'existing') {
+            appendAssetRef = parsedFrameImage.ref;
+          }
+
           const appended = await appendTextToNoteAndNotify({
             noteId: effectiveExistingNoteId,
-            content: blockMarkdown,
+            content: buildBlockMarkdown(appendAssetRef),
           });
           if (appended.ok) {
             currentBatch.resolvedNoteId = appended.noteId;
@@ -610,9 +818,9 @@ export async function captureCourseVideoNoteMoment(params: {
                   sourceAnchor: {
                     kind: 'note',
                     resourceId: appended.noteId,
-                    label: appended.title || pageTitle,
+                    label: appended.title || cleanPageTitle,
                   },
-                  sourceLabel: `${appended.title || pageTitle} (${timestampLabel})`,
+                  sourceLabel: `${appended.title || cleanPageTitle} (${timestampLabel})`,
                   targetAnchor: anchor,
                 },
               ]);
@@ -628,40 +836,83 @@ export async function captureCourseVideoNoteMoment(params: {
               appended: true,
             };
           }
+
+          if (parsedFrameImage.kind === 'data_url') {
+            await cleanupSavedNoteAsset(appendAssetRef);
+          }
           const appendErr = 'error' in appended ? appended.error : '';
           const isNoteMissing = /not\s*found|不存在|已删除|deleted|missing/i.test(appendErr);
           if (!isNoteMissing) {
-            cleanupUploadedVfsImage(persistentImageRef);
             return { ok: false, error: appendErr || 'Failed to append to course note' };
           }
           currentBatch.resolvedNoteId = null;
         }
 
         const noteSuffix = i18n.t('workbench:browser.videoCompanion.noteTitleSuffix', {
-          title: pageTitle,
+          title: cleanPageTitle,
           defaultValue: '{{title}} · 网课笔记',
         });
         const noteTitle = deriveNoteTitle(noteSuffix, noteSuffix);
-        const created = await saveTextAsNoteAndNotify({
-          content: `# ${pageTitle}\n\n${blockMarkdown}`,
-          title: noteTitle,
-          folderId: params.folderId ?? null,
-          tags: ['video-notes'],
-        });
-        if (!created.ok) {
-          cleanupUploadedVfsImage(persistentImageRef);
-          return { ok: false, error: 'error' in created ? created.error : undefined };
+
+        let createdNoteId: string;
+        let createdNoteTitle: string;
+
+        if (parsedFrameImage.kind === 'data_url') {
+          const created = await saveTextAsNote({
+            content: `# ${cleanPageTitle}\n\n${buildBlockMarkdown(null)}`,
+            title: noteTitle,
+            folderId: params.folderId ?? null,
+            tags: ['video-notes'],
+          });
+          if (!created.ok) {
+            notifySaveTextAsNoteResult(created);
+            return { ok: false, error: 'error' in created ? created.error : undefined };
+          }
+
+          let createdAssetRef: string | null = null;
+          try {
+            createdAssetRef = await saveNoteCaptureAssetStrict(created.noteId, parsedFrameImage);
+            const updated = await notesDstuAdapter.updateNoteContent(
+              created.noteId,
+              `# ${cleanPageTitle}\n\n${buildBlockMarkdown(createdAssetRef)}`,
+            );
+            if (!updated.ok) {
+              throw new Error(updated.error.toUserMessage());
+            }
+          } catch (assetErr: unknown) {
+            await cleanupSavedNoteAsset(createdAssetRef);
+            await rollbackCreatedNote(created.noteId);
+            throw assetErr;
+          }
+
+          notifySaveTextAsNoteResult(created);
+          createdNoteId = created.noteId;
+          createdNoteTitle = created.title;
+        } else {
+          const existingRef =
+            parsedFrameImage.kind === 'existing' ? parsedFrameImage.ref : null;
+          const created = await saveTextAsNoteAndNotify({
+            content: `# ${cleanPageTitle}\n\n${buildBlockMarkdown(existingRef)}`,
+            title: noteTitle,
+            folderId: params.folderId ?? null,
+            tags: ['video-notes'],
+          });
+          if (!created.ok) {
+            return { ok: false, error: 'error' in created ? created.error : undefined };
+          }
+          createdNoteId = created.noteId;
+          createdNoteTitle = created.title;
         }
 
-        currentBatch.resolvedNoteId = created.noteId;
+        currentBatch.resolvedNoteId = createdNoteId;
         try {
           const kernel = getAppKernel();
           await kernel?.anchors?.upsertAnchorEdges([
             {
               sourceKind: 'note',
-              sourceResourceId: created.noteId,
-              sourceAnchor: { kind: 'note', resourceId: created.noteId, label: created.title },
-              sourceLabel: `${created.title} (${timestampLabel})`,
+              sourceResourceId: createdNoteId,
+              sourceAnchor: { kind: 'note', resourceId: createdNoteId, label: createdNoteTitle },
+              sourceLabel: `${createdNoteTitle} (${timestampLabel})`,
               targetAnchor: anchor,
             },
           ]);
@@ -671,14 +922,13 @@ export async function captureCourseVideoNoteMoment(params: {
 
         return {
           ok: true,
-          noteId: created.noteId,
+          noteId: createdNoteId,
           timeSec: moment.currentTime,
           timestampLabel,
           drmProtected: moment.drmProtected,
           appended: false,
         };
       } catch (err: unknown) {
-        cleanupUploadedVfsImage(persistentImageRef);
         const errMsg = getErrorMessage(err);
         showGlobalNotification(
           'error',
@@ -702,6 +952,7 @@ export async function captureCourseVideoNoteMoment(params: {
 
 /**
  * 4. 执行 `'browser'` 语义锚点揭示：
+ *    - 非 Workbench 壳层：安全回退外部打开目标 HTTP(S) URL；
  *    - 网课锚点：同课视频已打开（当前页或其他 Tab）-> 激活 Tab 并免刷新直接 `seek`；未打开 -> 导航并在就绪后 `seek`；
  *    - 网页/论文锚点：跳转至 `locator`（含 `#:~:text=` 原位高亮片段）。
  */
@@ -722,6 +973,16 @@ export async function executeBrowserAnchorReveal(
   const baseUrl = anchor.params?.baseUrl?.trim() || targetUrl;
   const rawTime = anchor.params?.timeSec != null ? Number(anchor.params.timeSec) : Number.NaN;
   const timeSec = Number.isFinite(rawTime) && rawTime >= 0 ? rawTime : undefined;
+
+  const workbenchEnabled =
+    typeof isWorkbenchHostEnabled === 'function' ? isWorkbenchHostEnabled() : true;
+  if (!workbenchEnabled) {
+    if (/^https?:\/\//i.test(targetUrl)) {
+      await openUrl(targetUrl);
+      return true;
+    }
+    return false;
+  }
 
   launchWorkbenchApp({
     typeId: BROWSER_APP_TYPE_ID,

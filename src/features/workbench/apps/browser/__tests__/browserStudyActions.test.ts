@@ -3,12 +3,21 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   vfsUpload: vi.fn(),
+  vfsDelete: vi.fn(async () => undefined),
+  notesSaveAsset: vi.fn(),
+  notesDeleteAsset: vi.fn(async () => true),
+  updateNoteContent: vi.fn(),
+  deleteNote: vi.fn(async () => ({ ok: true, value: undefined })),
+  saveTextAsNote: vi.fn(),
+  notifySaveTextAsNoteResult: vi.fn(),
   saveTextAsNoteAndNotify: vi.fn(),
   appendTextToNoteAndNotify: vi.fn(),
   saveAnkiCards: vi.fn(),
   emitFlashcardsChanged: vi.fn(),
   requestFlashcardsDueRefresh: vi.fn(),
+  isWorkbenchHostEnabled: vi.fn(() => true),
   launchWorkbenchApp: vi.fn(),
+  openUrl: vi.fn(async () => undefined),
   notify: vi.fn(),
   upsertAnchorEdges: vi.fn(async () => undefined),
   videoControl: vi.fn(),
@@ -22,11 +31,28 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('@/api/vfsFileApi', () => ({
   vfsFileApi: {
     upload: (...args: unknown[]) => mocks.vfsUpload(...args),
+    delete: (...args: unknown[]) => mocks.vfsDelete(...args),
+  },
+}));
+
+vi.mock('@/utils/notesApi', () => ({
+  NotesAPI: {
+    saveAsset: (...args: unknown[]) => mocks.notesSaveAsset(...args),
+    deleteAsset: (...args: unknown[]) => mocks.notesDeleteAsset(...args),
+  },
+}));
+
+vi.mock('@/dstu/adapters/notesDstuAdapter', () => ({
+  notesDstuAdapter: {
+    updateNoteContent: (...args: unknown[]) => mocks.updateNoteContent(...args),
+    deleteNote: (...args: unknown[]) => mocks.deleteNote(...args),
   },
 }));
 
 vi.mock('@/shared/notes', () => ({
   deriveNoteTitle: (text: string, fallback?: string) => text.slice(0, 30) || fallback || '笔记',
+  saveTextAsNote: (...args: unknown[]) => mocks.saveTextAsNote(...args),
+  notifySaveTextAsNoteResult: (...args: unknown[]) => mocks.notifySaveTextAsNoteResult(...args),
   saveTextAsNoteAndNotify: (...args: unknown[]) => mocks.saveTextAsNoteAndNotify(...args),
   appendTextToNoteAndNotify: (...args: unknown[]) => mocks.appendTextToNoteAndNotify(...args),
 }));
@@ -43,7 +69,12 @@ vi.mock('@/features/flashcards', () => ({
 }));
 
 vi.mock('@/shared/workbenchHost', () => ({
+  isWorkbenchHostEnabled: () => mocks.isWorkbenchHostEnabled(),
   launchWorkbenchApp: (...args: unknown[]) => mocks.launchWorkbenchApp(...args),
+}));
+
+vi.mock('@/utils/urlOpener', () => ({
+  openUrl: (...args: unknown[]) => mocks.openUrl(...args),
 }));
 
 vi.mock('@/components/UnifiedNotification', () => ({
@@ -77,6 +108,7 @@ import {
   buildCanonicalVideoTimestampUrl,
   captureCourseVideoNoteMoment,
   createBrowserFlashcardAndEnqueue,
+  escapeMarkdownLinkLabel,
   executeBrowserAnchorReveal,
   saveBrowserExcerptAsNote,
 } from '../browserStudyActions';
@@ -84,7 +116,22 @@ import {
 describe('browserStudyActions Wave 3 real study closures', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.isWorkbenchHostEnabled.mockReturnValue(true);
     mocks.vfsUpload.mockResolvedValue({ sourceId: 'img_asset_101' });
+    mocks.notesSaveAsset.mockImplementation(async (noteId: string, _b64: string, ext = 'png') => ({
+      absolute_path: `/abs/notes_assets/_global/${noteId}/asset_1.${ext}`,
+      relative_path: `notes_assets\\_global\\${noteId}\\asset_1.${ext}`,
+    }));
+    mocks.updateNoteContent.mockResolvedValue({
+      ok: true,
+      value: { id: 'note_created_1', name: 'Attention' },
+    });
+    mocks.saveTextAsNote.mockResolvedValue({
+      ok: true,
+      noteId: 'note_created_1',
+      title: 'Attention',
+      landed: 'root',
+    });
     mocks.saveTextAsNoteAndNotify.mockResolvedValue({
       ok: true,
       noteId: 'note_created_1',
@@ -94,6 +141,7 @@ describe('browserStudyActions Wave 3 real study closures', () => {
     mocks.appendTextToNoteAndNotify.mockResolvedValue({
       ok: true,
       noteId: 'note_course_1',
+      title: '线性代数 MIT 18.06',
     });
     mocks.saveAnkiCards.mockResolvedValue({
       savedIds: ['anki_card_88'],
@@ -103,34 +151,57 @@ describe('browserStudyActions Wave 3 real study closures', () => {
     useBrowserSessionStore.getState().reset();
   });
 
-  it('uploads screenshot to VFS and persists real note with #:~:text= + ds-anchor provenance', async () => {
+  it('persists note screenshots via NotesAPI.saveAsset into notes_assets/... and escapes bracketed titles (P1-4)', async () => {
+    expect(escapeMarkdownLinkLabel('[2401.12345] Attention\nIs All You Need')).toBe(
+      '\\[2401.12345\\] Attention Is All You Need',
+    );
+
     const res = await saveBrowserExcerptAsNote({
       semanticMarkdown: 'Scaled Dot-Product Attention:\n\n$$\\text{Attention}(Q,K,V)$$',
-      imageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      imageDataUrl: 'data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=',
       pageUrl: 'https://arxiv.org/abs/1706.03762',
-      pageTitle: 'Attention Is All You Need',
+      pageTitle: '[1706.03762] Attention Is All You Need\n(NeurIPS)',
     });
 
     expect(res).toEqual({ ok: true, noteId: 'note_created_1' });
-    expect(mocks.vfsUpload).toHaveBeenCalledWith(
-      expect.objectContaining({
-        mimeType: 'image/png',
-        base64Content: 'iVBORw0KGgo=',
-        fileType: 'image',
-      }),
+    expect(mocks.vfsUpload).not.toHaveBeenCalled();
+    expect(mocks.notesSaveAsset).toHaveBeenCalledWith(
+      'note_created_1',
+      'data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=',
+      'webp',
     );
-    expect(mocks.saveTextAsNoteAndNotify).toHaveBeenCalledTimes(1);
-    const noteArg = mocks.saveTextAsNoteAndNotify.mock.calls[0][0];
-    expect(noteArg.content).toContain('vfs://img_asset_101');
-    expect(noteArg.content).toContain('ds-anchor://v1/custom/browser');
-    expect(noteArg.content).toContain('#:~:text=');
+    expect(mocks.updateNoteContent).toHaveBeenCalledTimes(1);
+    const [, updatedMd] = mocks.updateNoteContent.mock.calls[0];
+    expect(updatedMd).toContain('notes_assets/_global/note_created_1/asset_1.webp');
+    expect(updatedMd).toContain('\\[1706.03762\\] Attention Is All You Need (NeurIPS)');
+    expect(updatedMd).toContain('ds-anchor://v1/custom/browser');
+    expect(updatedMd).toContain('#:~:text=');
+    expect(mocks.notifySaveTextAsNoteResult).toHaveBeenCalledWith(
+      expect.objectContaining({ ok: true, noteId: 'note_created_1' }),
+    );
     expect(mocks.upsertAnchorEdges).toHaveBeenCalledTimes(1);
   });
 
-  it('executes two-step save_anki_cards -> fsrs_enqueue_cards and refreshes due counter', async () => {
+  it('never swallows NotesAPI.saveAsset failure as fake success and rolls back incomplete note (P1-4)', async () => {
+    mocks.notesSaveAsset.mockRejectedValueOnce(new Error('Storage write failed'));
+
+    const res = await saveBrowserExcerptAsNote({
+      semanticMarkdown: 'Important lemma',
+      imageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      pageUrl: 'https://example.edu/lemma',
+      pageTitle: 'Lemma 1',
+    });
+
+    expect(res).toEqual({ ok: false, error: 'Storage write failed' });
+    expect(mocks.deleteNote).toHaveBeenCalledWith('note_created_1');
+    expect(mocks.notifySaveTextAsNoteResult).not.toHaveBeenCalled();
+    expect(mocks.notify).toHaveBeenCalledWith('error', expect.any(String));
+  });
+
+  it('executes two-step save_anki_cards -> fsrs_enqueue_cards and preserves persisted card image if step 2 fails (P1-4)', async () => {
     const res = await createBrowserFlashcardAndEnqueue({
       semanticMarkdown: '微积分基本定理\n$$\\int_a^b f(x)\\,dx = F(b) - F(a)$$',
-      imageDataUrl: 'data:image/png;base64,AABB',
+      imageDataUrl: 'data:image/png;base64,QUFCQg==',
       pageUrl: 'https://example.edu/calculus/ftc',
       pageTitle: '微积分讲义',
     });
@@ -147,9 +218,32 @@ describe('browserStudyActions Wave 3 real study closures', () => {
     });
     expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(1);
     expect(mocks.emitFlashcardsChanged).toHaveBeenCalledWith('browser-capture');
+
+    // Step 2 enqueue fails AFTER card is already persisted -> MUST NOT delete vfs://img_asset_101
+    mocks.vfsDelete.mockClear();
+    mocks.invoke.mockRejectedValueOnce(new Error('enqueue queue busy'));
+    const failedStep2 = await createBrowserFlashcardAndEnqueue({
+      semanticMarkdown: '微积分基本定理\n$$\\int_a^b f(x)\\,dx = F(b) - F(a)$$',
+      imageDataUrl: 'data:image/png;base64,QUFCQg==',
+      pageUrl: 'https://example.edu/calculus/ftc',
+      pageTitle: '微积分讲义',
+    });
+    expect(failedStep2.ok).toBe(false);
+    expect(mocks.vfsDelete).not.toHaveBeenCalled();
+
+    // Step 1 saveAnkiCards fails BEFORE card is persisted -> MUST clean up orphan VFS image
+    mocks.saveAnkiCards.mockRejectedValueOnce(new Error('db write failed'));
+    const failedStep1 = await createBrowserFlashcardAndEnqueue({
+      semanticMarkdown: '微积分基本定理',
+      imageDataUrl: 'data:image/png;base64,QUFCQg==',
+      pageUrl: 'https://example.edu/calculus/ftc',
+      pageTitle: '微积分讲义',
+    });
+    expect(failedStep1.ok).toBe(false);
+    expect(mocks.vfsDelete).toHaveBeenCalledWith('img_asset_101');
   });
 
-  it('captures course video moment: creates note on 1st click and CAS-appends on 2nd click while preserving Bilibili p= & MOOC hash', async () => {
+  it('captures course video moment via NotesAPI.saveAsset: creates note on 1st click and CAS-appends on 2nd click', async () => {
     expect(
       buildCanonicalVideoTimestampUrl('https://www.bilibili.com/video/BV1xx411c7mD?p=2', 252),
     ).toBe('https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=252');
@@ -162,7 +256,7 @@ describe('browserStudyActions Wave 3 real study closures', () => {
 
     mocks.captureVideoMoment.mockResolvedValue({
       ok: true,
-      imageDataUrl: 'data:image/jpeg;base64,FRAME1',
+      imageDataUrl: 'data:image/jpeg;base64,RlJBTUUx',
       currentTime: 252,
       duration: 1200,
       pageUrl: 'https://www.bilibili.com/video/BV1xx411c7mD?p=2',
@@ -180,7 +274,13 @@ describe('browserStudyActions Wave 3 real study closures', () => {
       timestampLabel: '04:12',
       appended: false,
     });
-    expect(mocks.saveTextAsNoteAndNotify).toHaveBeenCalledTimes(1);
+    expect(mocks.saveTextAsNote).toHaveBeenCalledTimes(1);
+    expect(mocks.notesSaveAsset).toHaveBeenCalledWith(
+      'note_created_1',
+      'data:image/jpeg;base64,RlJBTUUx',
+      'jpg',
+    );
+    expect(mocks.vfsUpload).not.toHaveBeenCalled();
 
     const second = await captureCourseVideoNoteMoment({
       sessionId: 'bs_1',
@@ -194,10 +294,12 @@ describe('browserStudyActions Wave 3 real study closures', () => {
     });
     expect(mocks.appendTextToNoteAndNotify).toHaveBeenCalledTimes(1);
     expect(mocks.appendTextToNoteAndNotify.mock.calls[0][0].content).toContain('04:12');
-    expect(mocks.appendTextToNoteAndNotify.mock.calls[0][0].content).toContain('vfs://img_asset_101');
+    expect(mocks.appendTextToNoteAndNotify.mock.calls[0][0].content).toContain(
+      'notes_assets/_global/note_created_1/asset_1.jpg',
+    );
   });
 
-  it('reveals browser video anchor with 0ms seek when same video is already open, or navigates when closed', async () => {
+  it('reveals browser video anchor with 0ms seek in Workbench, or falls back to openUrl outside Workbench', async () => {
     mocks.videoControl.mockResolvedValue({
       hasVideo: true,
       currentTime: 252,
@@ -213,7 +315,6 @@ describe('browserStudyActions Wave 3 real study closures', () => {
     expect(parsed?.kind).toBe('custom');
     if (!parsed || parsed.kind !== 'custom') throw new Error('expected custom anchor');
 
-    // Same BV & same p=2 (even with old t=10) -> seek directly without reloading page!
     await executeBrowserAnchorReveal(parsed, {
       sessionId: 'bs_1',
       currentUrl: 'https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=10',
@@ -223,7 +324,6 @@ describe('browserStudyActions Wave 3 real study closures', () => {
     expect(mocks.videoControl).toHaveBeenCalledWith('bs_1', { action: 'seek', timeSec: 252 });
     expect(navigateSpy).not.toHaveBeenCalled();
 
-    // Different page open -> stores pendingAnchorReveal & navigates
     mocks.videoControl.mockClear();
     await executeBrowserAnchorReveal(parsed, {
       sessionId: 'bs_1',
@@ -239,5 +339,12 @@ describe('browserStudyActions Wave 3 real study closures', () => {
       mode: 'video',
       timeSec: 252,
     });
+
+    mocks.launchWorkbenchApp.mockClear();
+    mocks.isWorkbenchHostEnabled.mockReturnValue(false);
+    const revealedOutside = await executeBrowserAnchorReveal(parsed);
+    expect(revealedOutside).toBe(true);
+    expect(mocks.openUrl).toHaveBeenCalledWith('https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=252');
+    expect(mocks.launchWorkbenchApp).not.toHaveBeenCalled();
   });
 });

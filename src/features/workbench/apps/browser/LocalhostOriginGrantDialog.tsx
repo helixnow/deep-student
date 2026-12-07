@@ -1,7 +1,6 @@
 /**
  * LocalhostOriginGrantDialog — 本地/内网精确 Origin 按需授权弹窗
  *
- * 严守 AGENTS.md §2–§3：
  * - 统一复用 DsDialog + DsButton + @phosphor-icons/react + 语义设计令牌，零 Emoji；
  * - 显式展示被拦截的精确 origin（含端口）与原因，由学习者主动选择「仅本次」或「本次会话」。
  */

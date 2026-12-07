@@ -128,7 +128,18 @@ export function invalidateBrowserNavigationSnapshot(): void {
   snapshotGeneration += 1;
 }
 
+export function nextBrowserSnapshotGeneration(): number {
+  snapshotGeneration += 1;
+  return snapshotGeneration;
+}
+
+export function getBrowserSnapshotGeneration(): number {
+  return snapshotGeneration;
+}
+
 export function __resetClosedBrowserSessionsForTest(): void {
+  snapshotGeneration = 0;
+  pendingNavigation = null;
   closedSessionIds.clear();
   closedSessionOrder.length = 0;
 }
@@ -264,8 +275,8 @@ async function runNav(
     if (generation !== snapshotGeneration) return false;
     const snapshot = await action();
     if (generation !== snapshotGeneration) return false;
+    snapshotGeneration += 1;
     if (isBrowserSessionClosed(snapshot.sessionId)) {
-      snapshotGeneration += 1;
       set({ ...INITIAL_BROWSER_SESSION_STATE });
       return false;
     }
@@ -526,8 +537,8 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
     try {
       const snapshot = await browserApi.takeOver();
       if (generation !== snapshotGeneration) return;
+      snapshotGeneration += 1;
       if (isBrowserSessionClosed(snapshot.sessionId)) {
-        snapshotGeneration += 1;
         set({ ...INITIAL_BROWSER_SESSION_STATE });
         return;
       }
@@ -570,6 +581,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
       tabId: get().activeTabId,
       revoke,
     });
+    snapshotGeneration += 1;
     if (revoke) {
       set(
         applySnapshot(snapshot, {
@@ -597,6 +609,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
         'BROWSER_BUSY',
       );
     }
+    snapshotGeneration += 1;
     set({ handbackBusy: true, lastError: null, error: null });
     try {
       const current = get();
@@ -607,6 +620,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
         tabId: current.activeTabId,
         cancel: false,
       });
+      snapshotGeneration += 1;
       writePersistedPendingHandoff(null);
       set(
         applySnapshot(result.state, {
@@ -659,6 +673,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
         'BROWSER_BUSY',
       );
     }
+    snapshotGeneration += 1;
     set({ handbackBusy: true, lastError: null, error: null });
     try {
       const current = get();
@@ -668,6 +683,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
         chatSessionId: chatSessionId ?? current.pendingHandoff?.chatSessionId ?? null,
         cancel: true,
       });
+      snapshotGeneration += 1;
       writePersistedPendingHandoff(null);
       set(
         applySnapshot(result.state, {

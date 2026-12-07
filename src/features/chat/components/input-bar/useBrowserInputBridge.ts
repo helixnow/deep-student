@@ -1,10 +1,11 @@
 /**
- * useBrowserInputBridge — 聊天输入框消费内置浏览器 Point & Prompt 与右键「问 AI」事件
+ * useBrowserInputBridge — 聊天输入框消费内置浏览器 Point & Prompt 与右键「问助手」事件
  *
  * 通过 `useEventRegistry` 统一注册与清理（禁裸 `window.addEventListener`）：
- * 1. `browser:point-prompt-selected`：将裁切图 `imageDataUrl` 转为聊天图片附件并附带来源摘要，
+ * 1. `browser:point-prompt-selected`：将裁切图 `imageDataUrl` 转为聊天图片附件，并完整消费
+ *    选区 `semanticMarkdown`、`rawTexList`、`codeBlocks`、`nodeSummary` 与来源链接，
  *    聚焦输入框，并调用 `detail.acknowledge?.(true)` 返回真实消费回执。
- * 2. `browser:context-menu-ask-ai`：将网页选中引文与来源 URL 填入草稿并聚焦输入框。
+ * 2. `browser:context-menu-ask-ai`：将网页选中引文（优先富文本 Markdown）与来源 URL 填入草稿并聚焦输入框。
  */
 
 import { useMemo } from 'react';
@@ -19,21 +20,41 @@ export const BROWSER_CONTEXT_MENU_ASK_AI_EVENT = 'browser:context-menu-ask-ai';
 export interface BrowserPointPromptEventDetail {
   kind?: 'region' | 'point';
   pageUrl?: string;
+  url?: string;
   pageTitle?: string;
+  title?: string;
   imageDataUrl?: string;
-  sessionId?: string;
+  semanticMarkdown?: string;
+  selectionMarkdown?: string;
+  rawTexList?: string[];
+  codeBlocks?: string[];
+  nodeSummary?: string | null;
+  /** 浏览器会话 ID（与聊天 `chatSessionId` 属不同命名空间，勿作相等过滤） */
+  sessionId?: string | null;
+  browserSessionId?: string | null;
+  /** 可选目标聊天会话 ID；仅显式指定时过滤目标对话窗口 */
+  chatSessionId?: string | null;
   acknowledged?: boolean;
   acknowledge?: (accepted: boolean) => void;
 }
 
 export interface BrowserContextMenuAskAiDetail {
   selectionText?: string;
+  selectionMarkdown?: string;
+  semanticMarkdown?: string;
+  rawTexList?: string[];
+  codeBlocks?: string[];
+  nodeSummary?: string | null;
   text?: string;
   pageUrl?: string;
   url?: string;
   pageTitle?: string;
   title?: string;
-  sessionId?: string;
+  /** 浏览器会话 ID（与聊天 `chatSessionId` 属不同命名空间，勿作相等过滤） */
+  sessionId?: string | null;
+  browserSessionId?: string | null;
+  /** 可选目标聊天会话 ID；仅显式指定时过滤目标对话窗口 */
+  chatSessionId?: string | null;
   acknowledged?: boolean;
   acknowledge?: (accepted: boolean) => void;
 }
@@ -46,12 +67,12 @@ export interface UseBrowserInputBridgeOptions {
 }
 
 function parseDataUrlMeta(dataUrl: string): { mimeType: string; size: number } {
-  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(dataUrl);
+  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/.exec(dataUrl);
   if (!match) {
     return { mimeType: 'image/png', size: 0 };
   }
   const mimeType = match[1].toLowerCase();
-  const base64Body = match[2];
+  const base64Body = match[2].replace(/\s+/g, '');
   const padding = base64Body.endsWith('==') ? 2 : base64Body.endsWith('=') ? 1 : 0;
   const size = Math.max(0, Math.floor((base64Body.length * 3) / 4) - padding);
   return { mimeType, size };
@@ -91,6 +112,92 @@ function appendDraftSnippet(
   setInputValue(next);
 }
 
+function formatBlockquoteLines(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  return trimmed
+    .split(/\r?\n/)
+    .map((line) => (line.trim() ? `> ${line}` : '>'))
+    .join('\n');
+}
+
+function escapeLinkTitle(title: string): string {
+  return title
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/(?<!\\)\[/g, '\\[')
+    .replace(/(?<!\\)\]/g, '\\]');
+}
+
+function formatSourceLine(pageTitle: string, pageUrl: string): string {
+  if (pageTitle && pageUrl) {
+    return `[${escapeLinkTitle(pageTitle)}](${pageUrl})`;
+  }
+  return pageUrl || pageTitle;
+}
+
+function collectRichRegionSections(detail: {
+  semanticMarkdown?: string;
+  selectionMarkdown?: string;
+  rawTexList?: string[];
+  codeBlocks?: string[];
+  nodeSummary?: string | null;
+  fallbackSelection?: string;
+}): string[] {
+  const sections: string[] = [];
+  const primaryMarkdown = (
+    detail.semanticMarkdown?.trim()
+    || detail.selectionMarkdown?.trim()
+    || detail.fallbackSelection?.trim()
+    || ''
+  );
+
+  if (primaryMarkdown) {
+    sections.push(
+      primaryMarkdown.includes('```') || primaryMarkdown.includes('$$')
+        ? primaryMarkdown
+        : formatBlockquoteLines(primaryMarkdown),
+    );
+  }
+
+  const nodeSummary = typeof detail.nodeSummary === 'string' ? detail.nodeSummary.trim() : '';
+  if (nodeSummary && !primaryMarkdown.includes(nodeSummary)) {
+    sections.push(formatBlockquoteLines(nodeSummary));
+  }
+
+  if (Array.isArray(detail.rawTexList)) {
+    const texSnippets = detail.rawTexList
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter((tex) => tex.length > 0 && !primaryMarkdown.includes(tex))
+      .map((tex) => (tex.includes('\n') ? `$$\n${tex}\n$$` : `$$${tex}$$`));
+    if (texSnippets.length > 0) {
+      sections.push(texSnippets.join('\n\n'));
+    }
+  }
+
+  if (Array.isArray(detail.codeBlocks)) {
+    const codeSnippets = detail.codeBlocks
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter((code) => code.length > 0 && !primaryMarkdown.includes(code))
+      .map((code) => (code.startsWith('```') ? code : `\`\`\`\n${code}\n\`\`\``));
+    if (codeSnippets.length > 0) {
+      sections.push(codeSnippets.join('\n\n'));
+    }
+  }
+
+  return sections;
+}
+
+function isTargetedToDifferentChatSession(
+  targetChatSessionId: string | null | undefined,
+  currentChatSessionId: string | null | undefined,
+): boolean {
+  const target = typeof targetChatSessionId === 'string' ? targetChatSessionId.trim() : '';
+  const current = typeof currentChatSessionId === 'string' ? currentChatSessionId.trim() : '';
+  return Boolean(target && current && target !== current);
+}
+
 export function useBrowserInputBridge({
   sessionId,
   store,
@@ -104,7 +211,7 @@ export function useBrowserInputBridge({
       listener: (event: Event) => {
         const detail = (event as CustomEvent<BrowserPointPromptEventDetail>).detail;
         if (!detail || detail.acknowledged) return;
-        if (detail.sessionId && sessionId && detail.sessionId !== sessionId) return;
+        if (isTargetedToDifferentChatSession(detail.chatSessionId, sessionId)) return;
 
         const imageDataUrl = typeof detail.imageDataUrl === 'string' ? detail.imageDataUrl.trim() : '';
         if (!imageDataUrl) {
@@ -113,8 +220,8 @@ export function useBrowserInputBridge({
         }
 
         const { mimeType, size } = parseDataUrlMeta(imageDataUrl);
-        const pageTitle = typeof detail.pageTitle === 'string' ? detail.pageTitle.trim() : '';
-        const pageUrl = typeof detail.pageUrl === 'string' ? detail.pageUrl.trim() : '';
+        const pageTitle = (detail.pageTitle ?? detail.title ?? '').trim();
+        const pageUrl = (detail.pageUrl ?? detail.url ?? '').trim();
 
         const attachment: AttachmentMeta = {
           id: `browser-region-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -130,11 +237,11 @@ export function useBrowserInputBridge({
 
         addAttachment(attachment);
 
-        if (pageTitle || pageUrl) {
-          const sourceLine = pageTitle && pageUrl
-            ? `[${pageTitle}](${pageUrl})`
-            : pageUrl || pageTitle;
-          appendDraftSnippet(store, setInputValue, sourceLine);
+        const richSections = collectRichRegionSections(detail);
+        const sourceLine = formatSourceLine(pageTitle, pageUrl);
+        const combined = [...richSections, sourceLine].filter(Boolean).join('\n\n');
+        if (combined) {
+          appendDraftSnippet(store, setInputValue, combined);
         }
 
         detail.acknowledged = true;
@@ -148,23 +255,26 @@ export function useBrowserInputBridge({
       listener: (event: Event) => {
         const detail = (event as CustomEvent<BrowserContextMenuAskAiDetail>).detail;
         if (!detail || detail.acknowledged) return;
-        if (detail.sessionId && sessionId && detail.sessionId !== sessionId) return;
+        if (isTargetedToDifferentChatSession(detail.chatSessionId, sessionId)) return;
 
-        const selection = (detail.selectionText ?? detail.text ?? '').trim();
+        const fallbackSelection = (detail.selectionText ?? detail.text ?? '').trim();
+        const richSections = collectRichRegionSections({
+          semanticMarkdown: detail.semanticMarkdown,
+          selectionMarkdown: detail.selectionMarkdown,
+          rawTexList: detail.rawTexList,
+          codeBlocks: detail.codeBlocks,
+          nodeSummary: detail.nodeSummary,
+          fallbackSelection,
+        });
         const pageUrl = (detail.pageUrl ?? detail.url ?? '').trim();
         const pageTitle = (detail.pageTitle ?? detail.title ?? '').trim();
-        if (!selection && !pageUrl) {
+        if (richSections.length === 0 && !pageUrl) {
           detail.acknowledge?.(false);
           return;
         }
 
-        const quoteLines = selection
-          ? selection.split(/\r?\n/).map((line) => `> ${line}`).join('\n')
-          : '';
-        const sourceLine = pageTitle && pageUrl
-          ? `[${pageTitle}](${pageUrl})`
-          : pageUrl || pageTitle;
-        const combined = [quoteLines, sourceLine].filter(Boolean).join('\n\n');
+        const sourceLine = formatSourceLine(pageTitle, pageUrl);
+        const combined = [...richSections, sourceLine].filter(Boolean).join('\n\n');
 
         appendDraftSnippet(store, setInputValue, combined);
         detail.acknowledged = true;

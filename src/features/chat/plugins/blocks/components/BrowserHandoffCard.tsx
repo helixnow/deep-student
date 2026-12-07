@@ -302,7 +302,15 @@ export const BrowserHandoffCard: React.FC<BrowserHandoffCardProps> = ({
     return useBrowserSessionStore.subscribe((nextState) => {
       if (matchesPending(nextState.pendingHandoff)) {
         sawMatchingPending = true;
-      } else if (sawMatchingPending && !nextState.userTakeover && !nextState.pendingHandoff) {
+      } else if (
+        sawMatchingPending &&
+        Boolean(nextState.sessionId) &&
+        (!data.sessionId || nextState.sessionId === data.sessionId) &&
+        nextState.controlMode === 'agent' &&
+        !nextState.userTakeover &&
+        !nextState.pendingHandoff &&
+        !nextState.endedHandoffNotice
+      ) {
         setResumed(true);
       }
     });
