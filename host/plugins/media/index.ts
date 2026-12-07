@@ -1,4 +1,4 @@
-import { getImageAsBase64 } from './src/image-base64.ts';
+import { getNoteExportImageAsBase64, resolveActiveAppDataDir } from './src/image-base64.ts';
 import { join } from '../../platform/util/path.ts';
 import { definePlugin } from '../../kernel/api.ts';
 import type {} from '../../platform/settings/api.ts';
@@ -111,7 +111,10 @@ export default definePlugin({
     registerMediaCommands(ctx, plugin);
     registerTextbookCommands(ctx, { docs, plugin });
     registerBilibiliCommands(ctx, plugin);
-    registerHandoutCommands(ctx, src => getImageAsBase64(ctx.paths.appDataDir, src));
+    registerHandoutCommands(ctx, src => getNoteExportImageAsBase64({
+      activeDir: resolveActiveAppDataDir(ctx),
+      vfsDatabase: ctx.get('vfsDatabase') as VfsDatabase | undefined,
+    }, src));
     registerMediaToolExecutors(ctx, {
       parser: createDocumentParser(ctx), recordVoiceUsage: plugin.recordVoiceUsage, asrFetch: plugin.asrFetch,
     });

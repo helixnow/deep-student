@@ -17,8 +17,160 @@ const fonts = (cn: string): IRunOptions['font'] => ({ ascii: 'Times New Roman', 
 const exact = { line: 560, lineRule: LineRuleType.EXACT };
 const headingLevel = (value: unknown): number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 1;
 
+const MAX_DOCX_IMAGE_BYTES = 50 * 1024 * 1024;
+const MAX_DOCX_IMAGE_BASE64_CHARS = Math.ceil(MAX_DOCX_IMAGE_BYTES / 3) * 4 + 16;
+const MAX_DOCX_IMAGE_PIXELS = 36_000_000;
+const MAX_DOCX_IMAGE_SIDE = 16_384;
+
+function sanitizeDocxXmlText(raw: string, preserveLineBreaks = false): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += raw.slice(i, i + 2);
+        i += 1;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    if (code === 0xfffe || code === 0xffff || code === 0x7f) continue;
+    if (code <= 0x1f) {
+      if (preserveLineBreaks && (code === 0x09 || code === 0x0a || code === 0x0d)) {
+        out += raw[i]!;
+      } else if (code === 0x09 || code === 0x0a || code === 0x0d) {
+        out += ' ';
+      }
+      continue;
+    }
+    out += raw[i]!;
+  }
+  return out;
+}
+
+/**
+ * Inspect raster image headers BEFORE `decodeRgba` so crafted multi-gigapixel
+ * headers (e.g. 25000x25000 -> 2.5 GB RGBA) are rejected in O(1) without allocating RGBA buffers.
+ */
+export function sniffImageDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  const len = bytes.byteLength;
+  if (len < 10) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR at 12..16 + width(16..20) + height(20..24)
+  if (
+    len >= 24
+    && view.getUint32(0, false) === 0x8950_4e47
+    && view.getUint32(4, false) === 0x0d0a_1a0a
+    && view.getUint32(12, false) === 0x4948_4452
+  ) {
+    return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
+  }
+
+  // GIF87a / GIF89a
+  if (
+    bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38
+    && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61
+  ) {
+    return { width: view.getUint16(6, true), height: view.getUint16(8, true) };
+  }
+
+  // BMP: 'BM'
+  if (len >= 26 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    const dibSize = view.getUint32(14, true);
+    if (dibSize === 12) {
+      return { width: view.getUint16(18, true), height: view.getUint16(20, true) };
+    }
+    if (dibSize >= 40) {
+      const width = view.getInt32(18, true);
+      const rawHeight = view.getInt32(22, true);
+      return { width, height: Math.abs(rawHeight) };
+    }
+  }
+
+  // WebP: 'RIFF' .... 'WEBP'
+  if (
+    len >= 30
+    && view.getUint32(0, false) === 0x5249_4646
+    && view.getUint32(8, false) === 0x5745_4250
+  ) {
+    const chunk = view.getUint32(12, false);
+    // 'VP8 '
+    if (chunk === 0x5650_3820 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      return {
+        width: view.getUint16(26, true) & 0x3fff,
+        height: view.getUint16(28, true) & 0x3fff,
+      };
+    }
+    // 'VP8L'
+    if (chunk === 0x5650_384c && bytes[20] === 0x2f) {
+      const bits = view.getUint32(21, true);
+      return {
+        width: (bits & 0x3fff) + 1,
+        height: ((bits >>> 14) & 0x3fff) + 1,
+      };
+    }
+    // 'VP8X'
+    if (chunk === 0x5650_3858) {
+      const widthMinusOne = bytes[24]! | (bytes[25]! << 8) | (bytes[26]! << 16);
+      const heightMinusOne = bytes[27]! | (bytes[28]! << 8) | (bytes[29]! << 16);
+      return { width: widthMinusOne + 1, height: heightMinusOne + 1 };
+    }
+  }
+
+  // JPEG: FF D8 ... SOF markers
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 4 <= len) {
+      if (bytes[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      while (offset < len && bytes[offset] === 0xff) offset += 1;
+      if (offset >= len) break;
+      const marker = bytes[offset]!;
+      offset += 1;
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (offset + 2 > len) break;
+      const segLen = view.getUint16(offset, false);
+      if (segLen < 2 || offset + segLen > len) break;
+      const isSof = (
+        (marker >= 0xc0 && marker <= 0xc3)
+        || (marker >= 0xc5 && marker <= 0xc7)
+        || (marker >= 0xc9 && marker <= 0xcb)
+        || (marker >= 0xcd && marker <= 0xcf)
+      );
+      if (isSof && segLen >= 7) {
+        return {
+          height: view.getUint16(offset + 3, false),
+          width: view.getUint16(offset + 5, false),
+        };
+      }
+      offset += segLen;
+    }
+  }
+
+  return null;
+}
+
+function assertWithinPixelBudget(width: number, height: number): void {
+  if (
+    !Number.isFinite(width)
+    || !Number.isFinite(height)
+    || width <= 0
+    || height <= 0
+    || width > MAX_DOCX_IMAGE_SIDE
+    || height > MAX_DOCX_IMAGE_SIDE
+    || width * height > MAX_DOCX_IMAGE_PIXELS
+  ) {
+    throw new Error(`Image dimensions (${width}x${height}) exceed pixel budget`);
+  }
+}
+
 function paragraph(value: string, run: IRunOptions = {}, options: IParagraphOptions = {}): Paragraph {
-  const children = buildRichParagraphChildren(value, run);
+  const children = buildRichParagraphChildren(sanitizeDocxXmlText(value, true), run);
   const spacing = options.spacing;
   // Let tall inline equations expand the fixed-height lines of handouts.
   const inlineMath = spacing?.lineRule === LineRuleType.EXACT && children.some(child =>
@@ -37,7 +189,7 @@ function centered(value: string, cn: string, size: number, keepNext = false): Pa
 }
 
 async function picture(block: JsonObject, handout: boolean, image: DocxImage): Promise<Paragraph[]> {
-  const caption = rustTrim(str(block.caption));
+  const caption = rustTrim(sanitizeDocxXmlText(str(block.caption)));
   // Rust decode_image_data(..).and_then(prepare_png): invalid base64 and
   // image::load_from_memory failures are `.ok()?` — no warning, caption kept.
   let decoded: RgbaImage | null = null;
@@ -46,9 +198,16 @@ async function picture(block: JsonObject, handout: boolean, image: DocxImage): P
     const index = raw.indexOf('base64,');
     if (raw.startsWith('data:') && index !== -1) raw = raw.slice(index + 7);
     raw = raw.replace(/\p{White_Space}/gu, '');
+    if (raw.length > MAX_DOCX_IMAGE_BASE64_CHARS) throw new Error('Image base64 exceeds size limit');
     const data = fromBase64(raw);
+    if (data.byteLength > MAX_DOCX_IMAGE_BYTES) throw new Error('Image bytes exceed size limit');
     if (toBase64(data) !== raw) throw new Error('Invalid image base64');
+    const headerDims = sniffImageDimensions(data);
+    if (headerDims !== null) {
+      assertWithinPixelBudget(headerDims.width, headerDims.height);
+    }
     decoded = await image.decodeRgba(data);
+    assertWithinPixelBudget(decoded.width, decoded.height);
   } catch {
     decoded = null;
   }
@@ -140,7 +299,7 @@ export async function generateDocx(value: unknown, image: DocxImage): Promise<Ui
       case 'code': {
         const lines = handout ? content.split(/\r?\n/u) : [content];
         if (handout && lines.at(-1) === '') lines.pop();
-        for (const line of lines) children.push(new Paragraph({ children: [new TextRun({ text: line,
+        for (const line of lines) children.push(new Paragraph({ children: [new TextRun({ text: sanitizeDocxXmlText(line),
           size: 20, font: handout ? { ascii: 'Courier New', hAnsi: 'Courier New' } : { ascii: 'Courier New' },
         })] }));
         break;

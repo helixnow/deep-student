@@ -83,16 +83,18 @@ export function importConflictStrategy(value: string | null | undefined): Import
 
 const STAGED_UPLOAD_PREFIX = 'dstu-staged:';
 
+export interface MaterializedImportSource {
+  readonly path: string;
+  dispose(): void;
+}
+
 /**
- * cmd/notes.rs `unified_file_manager::ensure_local_path`: canonical local path.
- * Also materializes `dstu-staged:<uploadId>` handles uploaded via WebUI / mobile
- * chunked staged uploads, disposing the temp file on the next microtask once
- * synchronous callers (`importNotes` -> `exists`/`readBytes`, `importMarkdownNote`)
- * have consumed the bytes.
- * SAF/content URIs have no Electron desktop equivalent; the Host unified-file-
- * manager fails closed instead of silently reading a local path.
+ * Materializes a local import path or a `dstu-staged:<uploadId>` handle **once**,
+ * returning `{ path, dispose }` so callers (`importMarkdown`, `importMarkdownBatch`,
+ * `importAll`) clean up temp staged files deterministically in `try ... finally`
+ * without premature `queueMicrotask` unlinking or double `takeStagedUpload` consumption.
  */
-export function materializeLocalImportPath(rawPath: string): string {
+export function materializeImportSource(rawPath: string): MaterializedImportSource {
   const trimmed = rawPath.trim();
   if (trimmed.startsWith(STAGED_UPLOAD_PREFIX)) {
     const uploadId = trimmed.slice(STAGED_UPLOAD_PREFIX.length).trim();
@@ -110,27 +112,28 @@ export function materializeLocalImportPath(rawPath: string): string {
     } catch (error) {
       throw new CommandError(AppError.file_system(`读取暂存上传文件失败: ${errorMessage(error)}`));
     }
+    let disposed = false;
+    const dispose = (): void => {
+      if (disposed) return;
+      disposed = true;
+      try {
+        staged.dispose();
+      } catch {
+        // Best-effort cleanup of temp staged upload file.
+      }
+    };
     const stagedPath = staged.path();
     if (!runtime.exists(stagedPath)) {
-      try {
-        staged.dispose();
-      } catch {
-        // Best-effort cleanup of temp staged upload file.
-      }
+      dispose();
       throw new CommandError(AppError.file_system(`文件不存在: ${stagedPath}`));
     }
-    queueMicrotask(() => {
-      try {
-        staged.dispose();
-      } catch {
-        // Best-effort cleanup of temp staged upload file.
-      }
-    });
+    let resolvedPath = stagedPath;
     try {
-      return runtime.realpath(stagedPath);
+      resolvedPath = runtime.realpath(stagedPath);
     } catch {
-      return stagedPath;
+      resolvedPath = stagedPath;
     }
+    return { path: resolvedPath, dispose };
   }
 
   const classified = notesLocalRuntime().classifyPath(rawPath);
@@ -141,9 +144,21 @@ export function materializeLocalImportPath(rawPath: string): string {
   if (!notesLocalRuntime().exists(classified.path)) {
     throw new CommandError(AppError.file_system(`文件不存在: ${classified.path}`));
   }
+  let resolvedPath = classified.path;
   try {
-    return notesLocalRuntime().realpath(classified.path);
+    resolvedPath = notesLocalRuntime().realpath(classified.path);
   } catch {
-    return classified.path;
+    resolvedPath = classified.path;
   }
+  return { path: resolvedPath, dispose: () => undefined };
+}
+
+/**
+ * Legacy helper kept for backward compatibility; production command handlers
+ * use {@link materializeImportSource} with deterministic `try ... finally` cleanup.
+ */
+export function materializeLocalImportPath(rawPath: string): string {
+  const source = materializeImportSource(rawPath);
+  queueMicrotask(() => source.dispose());
+  return source.path;
 }

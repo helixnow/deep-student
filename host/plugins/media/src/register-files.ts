@@ -12,7 +12,7 @@ import type { DocsService } from '../api.ts';
 import { CompressImageError, compressImage } from './compress-image.ts';
 import { parseDocumentFromBase64, parseDocumentFromPath } from './document-commands.ts';
 import { recentDocumentTasks } from './document-tasks.ts';
-import { ImageBase64Error, getImageAsBase64 } from './image-base64.ts';
+import { ImageBase64Error, getImageAsBase64, resolveActiveAppDataDir } from './image-base64.ts';
 import { testPdfiumStatus } from './pdfium-status.ts';
 import type { MediaPluginDeps } from './plugin-deps.ts';
 import { VfsBlobPathError, getFileBlobPath } from './vfs-blob-path.ts';
@@ -33,7 +33,7 @@ export function registerFileCommands(ctx: Context, { docs, plugin }: FileCommand
     });
   ctx.commands.register<Commands['get_image_as_base64']['args'], string>('get_image_as_base64',
     async ({ relativePath }) => {
-      try { return await getImageAsBase64(ctx.paths.appDataDir, relativePath); }
+      try { return await getImageAsBase64(resolveActiveAppDataDir(ctx), relativePath); }
       catch (error) {
         if (error instanceof ImageBase64Error) throw new CommandError(error.appError);
         throw error;

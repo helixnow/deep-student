@@ -1,6 +1,7 @@
 // notes_exporter.rs: export path (schema 3 ZIP: Markdown + lossless documents).
 const randomUUID = () => globalThis.crypto.randomUUID();
 import { utf8Encode } from '../../../platform/crypto/encoding.ts';
+import { decodeBase64Standard } from '../../../platform/util/base64-core.ts';
 import { compareUtf8 } from '../../../platform/util/portable.ts';
 import { dirname, join, resolve, sep } from '../../../platform/util/path.ts';
 import JSZip from 'jszip';
@@ -23,7 +24,8 @@ import {
 import { isRustWhitespace, rustTrim, truncateUtf8 } from '../../../platform/util/index.ts';
 import {
   MAX_IMPORT_TEXT_BYTES, SCHEMA_VERSION, NotesExporterError,
-  collectPropsAssets, database, extractNoteAssetPaths, filesystem, isPathTraversal,
+  collectPropsAssets, collectPropsVfsImageUris, database, extractNoteAssetPaths,
+  extractVfsImageUris, filesystem, isPathTraversal,
   isUnsafeArchiveRelative, message, plainMarkdown, remapAssetText, remapProps,
   resolveSafePathUnder, sanitizeFilename, sanitizePrefKey, slugifySubject,
   stripNotesAssetsPrefix, stripYamlQuotes, validateDocumentFormat, validation, yamlQuote,
@@ -352,18 +354,40 @@ function collectBundleSnapshot(
   }
 
   const referenced = new Set<string>();
+  const referencedVfsUris = new Set<string>();
   for (const note of notes) {
     for (const path of extractNoteAssetPaths(note.content_md)) referenced.add(path);
     collectPropsAssets(note.props, referenced);
+    for (const uri of extractVfsImageUris(note.content_md)) referencedVfsUris.add(uri);
+    collectPropsVfsImageUris(note.props, referencedVfsUris);
   }
   for (const revision of revisions) {
     for (const path of extractNoteAssetPaths(revision.content_md)) referenced.add(path);
     collectPropsAssets(revision.props, referenced);
+    for (const uri of extractVfsImageUris(revision.content_md)) referencedVfsUris.add(uri);
+    collectPropsVfsImageUris(revision.props, referencedVfsUris);
     for (const ref of revision.asset_refs) {
       if (ref.kind === 'notes_asset') referenced.add(ref.value.replaceAll('\\', '/'));
     }
   }
+
   const attachments: AttachmentInternal[] = [];
+  if (referencedVfsUris.size > 0) {
+    const vfsResolved = resolveExportableVfsImages(options.conn, options.baseDir, referencedVfsUris);
+    if (vfsResolved.remap.size > 0) {
+      for (const note of notes) {
+        note.content_md = remapAssetText(note.content_md, vfsResolved.remap);
+        note.props = remapProps(note.props, vfsResolved.remap);
+      }
+      for (const revision of revisions) {
+        revision.content_md = remapAssetText(revision.content_md, vfsResolved.remap);
+        revision.props = remapProps(revision.props, vfsResolved.remap);
+        revision.asset_refs = extractAssetRefs(revision.content_md);
+      }
+      attachments.push(...vfsResolved.attachments);
+    }
+  }
+
   for (const storedPath of [...referenced].sort()) {
     if (isPathTraversal(storedPath)) validation('Unsafe note attachment reference');
     const normalized = stripNotesAssetsPrefix(storedPath);
@@ -376,6 +400,153 @@ function collectBundleSnapshot(
   }
   attachments.sort((a, b) => (a.relative_path < b.relative_path ? -1 : a.relative_path > b.relative_path ? 1 : 0));
   return { notes, attachments, preferences: collectAllPreferences(options.settings), revisions, vfsFolders };
+}
+
+const EXPORTABLE_VFS_IMAGE_EXT_BY_MIME: Readonly<Record<string, string>> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/bmp': 'bmp',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
+};
+const EXPORTABLE_VFS_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'heic', 'heif']);
+const MAX_VFS_EXPORT_IMAGE_BYTES = 50 * 1024 * 1024;
+
+function inferWhitelistedVfsImageExt(fileNameOrRel: string, mimeType: string | null): string | null {
+  const normalizedMime = typeof mimeType === 'string' ? rustTrim(mimeType).toLowerCase() : '';
+  if (EXPORTABLE_VFS_IMAGE_EXT_BY_MIME[normalizedMime] !== undefined) {
+    return EXPORTABLE_VFS_IMAGE_EXT_BY_MIME[normalizedMime]!;
+  }
+  const clean = fileNameOrRel.replaceAll('\\', '/');
+  const dot = clean.lastIndexOf('.');
+  if (dot <= 0 || dot === clean.length - 1) return null;
+  const ext = clean.slice(dot + 1).toLowerCase();
+  return EXPORTABLE_VFS_IMAGE_EXTS.has(ext) ? ext : null;
+}
+
+function resolveExportableVfsImages(
+  conn: SqlExecutor,
+  baseDir: string,
+  uris: ReadonlySet<string>,
+): { remap: Map<string, string>; attachments: AttachmentInternal[] } {
+  const remap = new Map<string, string>();
+  const attachments: AttachmentInternal[] = [];
+  let tablesPresent = 0;
+  try {
+    tablesPresent = Number(conn.get<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('files','blobs')",
+    )?.count ?? 0);
+  } catch {
+    return { remap, attachments };
+  }
+  if (tablesPresent < 2) return { remap, attachments };
+
+  const blobsRoot = join(baseDir, 'vfs_blobs');
+  let blobsCanonical: string | null = null;
+  try {
+    if (notesLocalRuntime().exists(blobsRoot)) {
+      blobsCanonical = notesLocalRuntime().realpath(blobsRoot);
+    }
+  } catch {
+    blobsCanonical = null;
+  }
+
+  const seenRelativePaths = new Set<string>();
+  for (const uri of [...uris].sort()) {
+    const fileId = uri.replace(/^vfs:\/\//i, '');
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(fileId)) continue;
+    const row = conn.get<{
+      id: string;
+      resource_id: string | null;
+      blob_hash: string | null;
+      compressed_blob_hash: string | null;
+      file_name: string;
+      mime_type: string | null;
+    }>(
+      `SELECT id, resource_id, blob_hash, compressed_blob_hash, file_name, mime_type
+         FROM files
+        WHERE (id = ?1 OR resource_id = ?1) AND deleted_at IS NULL
+        ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END
+        LIMIT 1`,
+      [fileId],
+    );
+    if (row === undefined) continue;
+
+    const hashes = [row.blob_hash, row.compressed_blob_hash].filter(
+      (h): h is string => typeof h === 'string' && h.length > 0,
+    );
+    let blobRel: string | null = null;
+    let blobMime: string | null = null;
+    for (const hash of hashes) {
+      const b = conn.get<{ relative_path: string; mime_type: string | null }>(
+        'SELECT relative_path, mime_type FROM blobs WHERE hash = ?1',
+        [hash],
+      );
+      if (b !== undefined && typeof b.relative_path === 'string' && b.relative_path.length > 0) {
+        blobRel = b.relative_path;
+        blobMime = b.mime_type;
+        break;
+      }
+    }
+
+    const ext = inferWhitelistedVfsImageExt(blobRel ?? row.file_name, row.mime_type ?? blobMime);
+    if (ext === null) continue;
+    const safeId = fileId.replace(/[^A-Za-z0-9_-]/g, '_');
+    const archiveRel = `_global/vfs_export/${safeId}.${ext}`;
+    const noteAssetRef = `notes_assets/${archiveRel}`;
+
+    if (blobRel !== null && blobsCanonical !== null) {
+      const candidatePath = resolveSafePathUnder(blobsRoot, blobRel);
+      if (candidatePath !== null && notesLocalRuntime().exists(candidatePath)) {
+        try {
+          const realCandidate = notesLocalRuntime().realpath(candidatePath);
+          const stat = notesLocalRuntime().stat(realCandidate);
+          if (
+            realCandidate.startsWith(`${blobsCanonical}${sep}`)
+            && stat.kind === 'file'
+            && stat.size <= MAX_VFS_EXPORT_IMAGE_BYTES
+          ) {
+            remap.set(uri, noteAssetRef);
+            if (!seenRelativePaths.has(archiveRel)) {
+              seenRelativePaths.add(archiveRel);
+              attachments.push({ relative_path: archiveRel, absolute_path: realCandidate });
+            }
+            continue;
+          }
+          } catch (error) {
+            notesLog.debugError('[notes] skipping inaccessible VFS blob during archive export', error);
+          }
+      }
+    }
+
+    if (typeof row.resource_id === 'string' && row.resource_id.length > 0) {
+      const resRow = conn.get<{ data: string | null }>(
+        'SELECT data FROM resources WHERE id = ?1',
+        [row.resource_id],
+      );
+      const rawData = typeof resRow?.data === 'string' ? rustTrim(resRow.data) : '';
+      if (rawData.length > 0 && rawData.length <= Math.ceil(MAX_VFS_EXPORT_IMAGE_BYTES / 3) * 4 + 64) {
+        const b64Idx = rawData.indexOf('base64,');
+        const payload = rawData.startsWith('data:') && b64Idx >= 0 ? rawData.slice(b64Idx + 7) : rawData;
+        const decoded = decodeBase64Standard(payload.replace(/\s+/g, ''));
+        if (decoded.error === undefined && decoded.bytes.byteLength > 0 && decoded.bytes.byteLength <= MAX_VFS_EXPORT_IMAGE_BYTES) {
+          remap.set(uri, noteAssetRef);
+          if (!seenRelativePaths.has(archiveRel)) {
+            seenRelativePaths.add(archiveRel);
+            attachments.push({
+              relative_path: archiveRel,
+              absolute_path: '',
+              inline_bytes: decoded.bytes,
+            });
+          }
+        }
+      }
+    }
+  }
+  return { remap, attachments };
 }
 
 function defaultExportName(): string {
@@ -526,7 +697,8 @@ async function writeArchive(
   for (const attachment of bundle.attachments) {
     if (attachment.relative_path.length === 0) continue;
     try {
-      zip.file(`assets/${attachment.relative_path.replaceAll(sep, '/')}`, notesLocalRuntime().readBytes(attachment.absolute_path));
+      const payload = attachment.inline_bytes ?? notesLocalRuntime().readBytes(attachment.absolute_path);
+      zip.file(`assets/${attachment.relative_path.replaceAll(sep, '/')}`, payload);
     } catch (error) {
       filesystem(`读取附件失败: ${message(error)}`);
     }
