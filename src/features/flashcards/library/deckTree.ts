@@ -82,3 +82,33 @@ export function flattenDeckTree(nodes: readonly DeckTreeNode[]): DeckTreeNode[] 
   walk(nodes);
   return out;
 }
+
+/** 按当前已展开的父牌组集合收集可见节点（默认 expanded 为空集，即所有父牌组折叠）。 */
+export function collectVisibleDeckNodes(
+  nodes: readonly DeckTreeNode[],
+  expandedPaths: ReadonlySet<string>,
+): DeckTreeNode[] {
+  const out: DeckTreeNode[] = [];
+  const walk = (list: readonly DeckTreeNode[]) => {
+    for (const node of list) {
+      out.push(node);
+      if (node.children.length > 0 && expandedPaths.has(node.path)) {
+        walk(node.children);
+      }
+    }
+  };
+  walk(nodes);
+  return out;
+}
+
+/** 返回某个子牌组路径的所有祖先路径（如 `A::B::C` → `['A', 'A::B']`），顶层或未选中返回空数组。 */
+export function getDeckAncestorPaths(path: string | null | undefined): string[] {
+  if (!path) return [];
+  const segments = path.split(DECK_SEPARATOR);
+  if (segments.length <= 1) return [];
+  const ancestors: string[] = [];
+  for (let depth = 0; depth < segments.length - 1; depth += 1) {
+    ancestors.push(segments.slice(0, depth + 1).join(DECK_SEPARATOR));
+  }
+  return ancestors;
+}

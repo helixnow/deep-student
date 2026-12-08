@@ -157,7 +157,9 @@
     "deck": {
       "label": "Deck",
       "all": "All decks",
-      "ungrouped": "No deck"
+      "ungrouped": "No deck",
+      "expand": "Expand subdecks of {{name}}",
+      "collapse": "Collapse subdecks of {{name}}"
     },
     "filteredCount": "{{shown}} of {{total}} on this page",
     "noMatches": "No cards match the current search or filter",

@@ -32,6 +32,9 @@ interface DeepStudentNativePlugin {
   writeDocumentChunk(options: { id: string; data: string }): Promise<void>;
   readDocumentChunk(options: { id: string }): Promise<DocumentChunk>;
   closeDocument(options: { id: string }): Promise<void>;
+  ttsCheckAvailable(): Promise<{ available: boolean }>;
+  ttsSpeak(options: { text: string; lang?: string; rate?: number; volume?: number }): Promise<void>;
+  ttsStop(): Promise<void>;
 }
 
 const native = registerPlugin<DeepStudentNativePlugin>('DeepStudentNative');
@@ -139,6 +142,20 @@ export function createAndroidInvokeHandler(
         if (typeof fileName !== 'string' || typeof mimeType !== 'string') throw new Error('A file name and MIME type are required');
         return saveStagedSubtitle(path.slice(path.lastIndexOf('/') + 1), fileName, mimeType);
       }
+      case 'tts_check_available':
+        return native.ttsCheckAvailable().then(({ available }) => Boolean(available));
+      case 'tts_speak': {
+        const { text, lang, rate, volume } = jsonArgs(message);
+        if (typeof text !== 'string') throw new Error('text must be a string');
+        return native.ttsSpeak({
+          text,
+          ...(typeof lang === 'string' && lang.trim() !== '' ? { lang: lang.trim() } : {}),
+          ...(typeof rate === 'number' && Number.isFinite(rate) ? { rate } : {}),
+          ...(typeof volume === 'number' && Number.isFinite(volume) ? { volume } : {}),
+        }).then(() => null);
+      }
+      case 'tts_stop':
+        return native.ttsStop().then(() => null);
       default:
         return undefined;
     }

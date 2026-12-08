@@ -18,9 +18,15 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.ImageDecoder;
+import android.media.AudioAttributes;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.OpenableColumns;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.util.Base64;
 import androidx.activity.result.ActivityResult;
 import androidx.core.app.NotificationCompat;
@@ -72,6 +78,28 @@ public class DeepStudentNativePlugin extends Plugin {
     }
 
     private final AtomicBoolean pickerInProgress = new AtomicBoolean();
+    private static final long TTS_INIT_TIMEOUT_MS = 5_000L;
+    private final Object ttsLock = new Object();
+    private TextToSpeech ttsEngine;
+    private boolean ttsReady;
+    private boolean ttsInitializing;
+    private int ttsInitGeneration;
+    private final ArrayList<Runnable> ttsInitWaiters = new ArrayList<>();
+    private final Map<String, TtsPlayback> activeTtsPlaybacks = new ConcurrentHashMap<>();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private static final class TtsPlayback {
+        final PluginCall call;
+        final String finalChunkId;
+        final ArrayList<String> chunkIds;
+        final AtomicBoolean settled = new AtomicBoolean();
+
+        TtsPlayback(PluginCall call, String finalChunkId, ArrayList<String> chunkIds) {
+            this.call = call;
+            this.finalChunkId = finalChunkId;
+            this.chunkIds = chunkIds;
+        }
+    }
 
     @PluginMethod
     public void setImmersiveMode(PluginCall call) {
@@ -668,8 +696,280 @@ public class DeepStudentNativePlugin extends Plugin {
         }
     }
 
+    private void ensureTtsInitialized(Runnable onComplete) {
+        synchronized (ttsLock) {
+            if (ttsReady && ttsEngine != null) {
+                // Run outside the lock below.
+            } else if (ttsInitializing) {
+                ttsInitWaiters.add(onComplete);
+                return;
+            } else {
+                ttsInitializing = true;
+                final int generation = ++ttsInitGeneration;
+                ttsInitWaiters.add(onComplete);
+                try {
+                    final TextToSpeech[] holder = new TextToSpeech[1];
+                    TextToSpeech engine = new TextToSpeech(getContext().getApplicationContext(), status -> mainHandler.post(() -> {
+                        ArrayList<Runnable> waiters;
+                        synchronized (ttsLock) {
+                            if (generation != ttsInitGeneration) {
+                                if (holder[0] != null) {
+                                    try { holder[0].shutdown(); } catch (RuntimeException ignored) { }
+                                }
+                                return;
+                            }
+                            ttsInitializing = false;
+                            if (status == TextToSpeech.SUCCESS && ttsEngine != null) {
+                                ttsReady = true;
+                                configureTtsEngineLocked(ttsEngine);
+                            } else {
+                                ttsReady = false;
+                                if (ttsEngine != null) {
+                                    try { ttsEngine.shutdown(); } catch (RuntimeException ignored) { }
+                                    ttsEngine = null;
+                                }
+                            }
+                            waiters = new ArrayList<>(ttsInitWaiters);
+                            ttsInitWaiters.clear();
+                        }
+                        for (Runnable waiter : waiters) waiter.run();
+                    }));
+                    holder[0] = engine;
+                    ttsEngine = engine;
+                    mainHandler.postDelayed(() -> {
+                        ArrayList<Runnable> waiters = null;
+                        synchronized (ttsLock) {
+                            if (generation == ttsInitGeneration && ttsInitializing) {
+                                ttsInitializing = false;
+                                ttsReady = false;
+                                ttsInitGeneration++;
+                                if (ttsEngine != null) {
+                                    try { ttsEngine.shutdown(); } catch (RuntimeException ignored) { }
+                                    ttsEngine = null;
+                                }
+                                waiters = new ArrayList<>(ttsInitWaiters);
+                                ttsInitWaiters.clear();
+                            }
+                        }
+                        if (waiters != null) {
+                            for (Runnable waiter : waiters) waiter.run();
+                        }
+                    }, TTS_INIT_TIMEOUT_MS);
+                    return;
+                } catch (RuntimeException error) {
+                    android.util.Log.w("DeepStudent", "Unable to initialize Android TTS", error);
+                    ttsInitializing = false;
+                    ttsReady = false;
+                    ttsEngine = null;
+                    ArrayList<Runnable> waiters = new ArrayList<>(ttsInitWaiters);
+                    ttsInitWaiters.clear();
+                    for (Runnable waiter : waiters) waiter.run();
+                    return;
+                }
+            }
+        }
+        onComplete.run();
+    }
+
+    private void configureTtsEngineLocked(TextToSpeech engine) {
+        try {
+            engine.setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build());
+        } catch (RuntimeException error) {
+            android.util.Log.w("DeepStudent", "Unable to set TTS audio attributes", error);
+        }
+        engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            @Override
+            public void onStart(String utteranceId) { }
+
+            @Override
+            public void onDone(String utteranceId) {
+                if (utteranceId == null) return;
+                TtsPlayback playback = activeTtsPlaybacks.get(utteranceId);
+                if (playback == null) return;
+                if (utteranceId.equals(playback.finalChunkId)) {
+                    settleTtsPlayback(playback, null);
+                } else {
+                    activeTtsPlaybacks.remove(utteranceId, playback);
+                }
+            }
+
+            @Override
+            public void onStop(String utteranceId, boolean interrupted) {
+                if (utteranceId == null) return;
+                TtsPlayback playback = activeTtsPlaybacks.get(utteranceId);
+                if (playback != null) settleTtsPlayback(playback, null);
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public void onError(String utteranceId) {
+                onError(utteranceId, TextToSpeech.ERROR);
+            }
+
+            @Override
+            public void onError(String utteranceId, int errorCode) {
+                if (utteranceId == null) return;
+                TtsPlayback playback = activeTtsPlaybacks.get(utteranceId);
+                if (playback != null) {
+                    settleTtsPlayback(playback, "Android text-to-speech synthesis failed (code " + errorCode + ")");
+                }
+            }
+        });
+    }
+
+    private void settleTtsPlayback(TtsPlayback playback, String errorMessage) {
+        for (String chunkId : playback.chunkIds) {
+            activeTtsPlaybacks.remove(chunkId, playback);
+        }
+        if (!playback.settled.compareAndSet(false, true)) return;
+        if (errorMessage != null) playback.call.reject(errorMessage);
+        else playback.call.resolve();
+    }
+
+    private void resolveAllActiveTtsPlaybacks() {
+        ArrayList<TtsPlayback> snapshot = new ArrayList<>(activeTtsPlaybacks.values());
+        activeTtsPlaybacks.clear();
+        for (TtsPlayback playback : snapshot) {
+            if (playback.settled.compareAndSet(false, true)) {
+                playback.call.resolve();
+            }
+        }
+    }
+
+    private static ArrayList<String> splitTtsChunks(String text, int maxLength) {
+        ArrayList<String> chunks = new ArrayList<>();
+        int limit = Math.max(256, maxLength);
+        int start = 0;
+        int len = text.length();
+        while (start < len) {
+            int end = Math.min(len, start + limit);
+            if (end < len) {
+                int split = -1;
+                for (int i = end - 1; i > start + limit / 2; i--) {
+                    char c = text.charAt(i);
+                    if (c == '\n' || c == '.' || c == '!' || c == '?' || c == '。' || c == '！' || c == '？' || c == '；' || c == ';' || c == ' ') {
+                        split = i + 1;
+                        break;
+                    }
+                }
+                if (split > start) end = split;
+            }
+            String piece = text.substring(start, end).trim();
+            if (!piece.isEmpty()) chunks.add(piece);
+            start = end;
+        }
+        return chunks;
+    }
+
+    private static void applyTtsLanguage(TextToSpeech engine, String rawLang) {
+        if (rawLang == null || rawLang.trim().isEmpty()) return;
+        String tag = rawLang.trim().replace('_', '-');
+        Locale requested = Locale.forLanguageTag(tag);
+        if (requested == null || requested.getLanguage() == null || requested.getLanguage().isEmpty()) return;
+        int result = engine.setLanguage(requested);
+        if (result != TextToSpeech.LANG_MISSING_DATA && result != TextToSpeech.LANG_NOT_SUPPORTED) return;
+        Locale base = new Locale(requested.getLanguage());
+        if (!base.equals(requested)) {
+            int baseResult = engine.setLanguage(base);
+            if (baseResult != TextToSpeech.LANG_MISSING_DATA && baseResult != TextToSpeech.LANG_NOT_SUPPORTED) return;
+        }
+        android.util.Log.w("DeepStudent", "Requested TTS language unavailable: " + tag);
+    }
+
+    @PluginMethod
+    public void ttsCheckAvailable(PluginCall call) {
+        ensureTtsInitialized(() -> {
+            boolean available;
+            synchronized (ttsLock) {
+                available = ttsReady && ttsEngine != null;
+            }
+            call.resolve(new JSObject().put("available", available));
+        });
+    }
+
+    @PluginMethod
+    public void ttsSpeak(PluginCall call) {
+        String rawText = call.getString("text");
+        if (rawText == null || rawText.trim().isEmpty()) {
+            call.resolve();
+            return;
+        }
+        final String text = rawText.trim();
+        final String lang = call.getString("lang");
+        final double rawRate = call.getDouble("rate", 1.0);
+        final double rawVolume = call.getDouble("volume", 1.0);
+        final float rate = (float) Math.max(0.25, Math.min(4.0, Double.isFinite(rawRate) ? rawRate : 1.0));
+        final float volume = (float) Math.max(0.0, Math.min(1.0, Double.isFinite(rawVolume) ? rawVolume : 1.0));
+
+        ensureTtsInitialized(() -> {
+            synchronized (ttsLock) {
+                if (!ttsReady || ttsEngine == null) {
+                    call.reject("Android text-to-speech engine is unavailable");
+                    return;
+                }
+                resolveAllActiveTtsPlaybacks();
+                applyTtsLanguage(ttsEngine, lang);
+                ttsEngine.setSpeechRate(rate);
+
+                int maxLen = TextToSpeech.getMaxSpeechInputLength();
+                ArrayList<String> chunks = splitTtsChunks(text, maxLen > 0 ? Math.min(maxLen, 3600) : 3600);
+                if (chunks.isEmpty()) {
+                    call.resolve();
+                    return;
+                }
+                String baseId = UUID.randomUUID().toString();
+                ArrayList<String> chunkIds = new ArrayList<>(chunks.size());
+                for (int i = 0; i < chunks.size(); i++) {
+                    chunkIds.add(baseId + ":" + i);
+                }
+                TtsPlayback playback = new TtsPlayback(call, chunkIds.get(chunkIds.size() - 1), chunkIds);
+                for (String chunkId : chunkIds) {
+                    activeTtsPlaybacks.put(chunkId, playback);
+                }
+                Bundle params = new Bundle();
+                params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume);
+                for (int i = 0; i < chunks.size(); i++) {
+                    int mode = i == 0 ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD;
+                    int status = ttsEngine.speak(chunks.get(i), mode, params, chunkIds.get(i));
+                    if (status != TextToSpeech.SUCCESS) {
+                        settleTtsPlayback(playback, "Android text-to-speech failed to start");
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void ttsStop(PluginCall call) {
+        synchronized (ttsLock) {
+            resolveAllActiveTtsPlaybacks();
+            if (ttsEngine != null) {
+                try { ttsEngine.stop(); } catch (RuntimeException ignored) { }
+            }
+        }
+        call.resolve();
+    }
+
     @Override
     protected void handleOnDestroy() {
+        synchronized (ttsLock) {
+            ttsInitGeneration++;
+            ttsInitializing = false;
+            ttsReady = false;
+            ttsInitWaiters.clear();
+            resolveAllActiveTtsPlaybacks();
+            if (ttsEngine != null) {
+                try {
+                    ttsEngine.stop();
+                    ttsEngine.shutdown();
+                } catch (RuntimeException ignored) { }
+                ttsEngine = null;
+            }
+        }
         for (Closeable stream : documents.values()) {
             try { stream.close(); } catch (IOException ignored) { }
         }

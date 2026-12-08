@@ -33,6 +33,24 @@ describe('renderCardPreviewMathHtml', () => {
     const node = document.createElement('div');
     node.innerHTML = html;
     expect(node.textContent).toBe("It's 'quoted' é 𝄞");
+
+    // Plain text without any HTML tags (e.g. APKG card "earn one&#x27;s living") must also decode cleanly
+    const plainHex = renderAnkiCardPreviewHtml('earn one&#x27;s living', { inline: true })!;
+    expect(plainHex).not.toBeNull();
+    const hexNode = document.createElement('div');
+    hexNode.innerHTML = plainHex;
+    expect(hexNode.textContent).toBe("earn one's living");
+
+    const plainApos = renderAnkiCardPreviewHtml('don&apos;t stop &#8212; keep going', { inline: true })!;
+    const aposNode = document.createElement('div');
+    aposNode.innerHTML = plainApos;
+    expect(aposNode.textContent).toBe("don't stop — keep going");
+
+    // Must not double-decode &amp;#x27;
+    const doubleEncoded = renderAnkiCardPreviewHtml('literal &amp;#x27; entity', { inline: true })!;
+    const doubleNode = document.createElement('div');
+    doubleNode.innerHTML = doubleEncoded;
+    expect(doubleNode.textContent).toBe('literal &#x27; entity');
   });
 
   it('returns null for plain text (zero-cost path)', () => {

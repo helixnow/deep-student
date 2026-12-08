@@ -228,25 +228,32 @@ describe('LibraryScreen', () => {
     expect(await screen.findByText('front any-deck')).toBeInTheDocument();
     const select = screen.getByTestId('fc-lib-deck-select');
     fireEvent.click(select);
+    // 父牌组默认折叠，仅展示根级牌组；展开后才显示子牌组
     expect(screen.getAllByRole('menuitem').map((option) => option.textContent)).toEqual([
-      '全部牌组',
-      '数学 (5)',
-      '\u3000导数 (2)',
-      '\u3000极限 (3)',
-      '未分组 (1)',
+      '全部牌组6',
+      '数学5',
+      '未分组1',
+    ]);
+    fireEvent.click(screen.getByTestId('fc-lib-deck-toggle-数学'));
+    expect(screen.getAllByRole('menuitem').map((option) => option.textContent)).toEqual([
+      '全部牌组6',
+      '数学5',
+      '导数2',
+      '极限3',
+      '未分组1',
     ]);
 
-    fireEvent.click(screen.getByRole('menuitem', { name: '数学 (5)' }));
+    fireEvent.click(screen.getByTestId('fc-lib-deck-option-数学'));
     expect(await screen.findByText('front deck-数学')).toBeInTheDocument();
     expect(mocks.listCards).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, deck: '数学' }));
 
     fireEvent.click(screen.getByTestId('fc-lib-deck-select'));
-    fireEvent.click(screen.getByRole('menuitem', { name: '未分组 (1)' }));
+    fireEvent.click(screen.getByTestId('fc-lib-deck-option-ungrouped'));
     expect(await screen.findByText('front deck-none')).toBeInTheDocument();
     expect(mocks.listCards).toHaveBeenLastCalledWith(expect.objectContaining({ deck: '' }));
 
     fireEvent.click(screen.getByTestId('fc-lib-deck-select'));
-    fireEvent.click(screen.getByRole('menuitem', { name: '全部牌组' }));
+    fireEvent.click(screen.getByTestId('fc-lib-deck-option-all'));
     expect(await screen.findByText('front any-deck')).toBeInTheDocument();
     expect(useFlashcardsLibraryStore.getState().deckFilter).toBeNull();
   });

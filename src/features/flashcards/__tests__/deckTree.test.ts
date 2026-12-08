@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { buildDeckTree, flattenDeckTree } from '../library/deckTree';
+import {
+  buildDeckTree,
+  collectVisibleDeckNodes,
+  flattenDeckTree,
+  getDeckAncestorPaths,
+} from '../library/deckTree';
 
 const deck = (name: string, all: number, due = 0, fresh = 0, notEnqueued = 0) => ({
   name, all, due, new: fresh, notEnqueued,
@@ -34,6 +39,27 @@ describe('buildDeckTree', () => {
   it('flattens depth-first in display order', () => {
     const rows = flattenDeckTree(buildDeckTree([deck('B::y', 1), deck('A', 1), deck('B::x', 1)]));
     expect(rows.map((node) => node.path)).toEqual(['A', 'B', 'B::x', 'B::y']);
+  });
+
+  it('collects only expanded subdecks (default collapsed) and resolves ancestor paths', () => {
+    const tree = buildDeckTree([
+      deck('考研词汇::01 动词类', 595),
+      deck('考研词汇::02 名词类::高频', 120),
+      deck('数学::微积分', 40),
+    ]);
+    expect(collectVisibleDeckNodes(tree, new Set()).map((n) => n.path)).toEqual(['考研词汇', '数学']);
+    expect(collectVisibleDeckNodes(tree, new Set(['考研词汇'])).map((n) => n.path)).toEqual([
+      '考研词汇',
+      '考研词汇::01 动词类',
+      '考研词汇::02 名词类',
+      '数学',
+    ]);
+    expect(getDeckAncestorPaths(null)).toEqual([]);
+    expect(getDeckAncestorPaths('考研词汇')).toEqual([]);
+    expect(getDeckAncestorPaths('考研词汇::02 名词类::高频')).toEqual([
+      '考研词汇',
+      '考研词汇::02 名词类',
+    ]);
   });
 
   it('sorts numbered decks naturally', () => {

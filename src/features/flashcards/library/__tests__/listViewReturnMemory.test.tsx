@@ -359,9 +359,10 @@ describe('U06 Flashcards Library (5,000 cards) & QBank filter/page/scroll return
       expect(screen.getByText('第 1 / 100 页')).toBeInTheDocument();
     });
 
-    // Select deck Biology::Genetics (filter bar is always visible on desktop)
+    // Select deck Biology::Genetics (parent decks start collapsed by default)
     const deckSelect = screen.getByLabelText('牌组');
     fireEvent.click(deckSelect);
+    fireEvent.click(screen.getByTestId('fc-lib-deck-toggle-Biology'));
     fireEvent.click(screen.getByRole('menuitem', { name: /Genetics/ }));
     await waitFor(() => {
       expect(useFlashcardsLibraryStore.getState().deckFilter).toBe('Biology::Genetics');
