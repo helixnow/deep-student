@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.24](https://github.com/helixnow/deep-student/compare/v0.20.23...v0.20.24) (2026-12-10)
+
+
+### Bug Fixes
+
+* **flashcards:** add Android native TTS, collapsible deck filter, mobile chip wrapping, and HTML entity decoding ([#625](https://github.com/helixnow/deep-student/issues/625)) ([7d18bab](https://github.com/helixnow/deep-student/commit/7d18babcc5dd0aefa50f43da1b9d39a12092f7c4))
+* **vfs,llm:** implement multimodal embedding transport, Lance ANN replace, eager preview expansion, and index progress fixes ([#627](https://github.com/helixnow/deep-student/issues/627)) ([3fe5720](https://github.com/helixnow/deep-student/commit/3fe5720c897518a56636336adca0ca5106945532))
+
 ## [0.20.23](https://github.com/helixnow/deep-student/compare/v0.20.22...v0.20.23) (2026-12-07)
 
 
