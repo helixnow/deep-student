@@ -3,8 +3,13 @@ import { AppError, CommandError } from '../../../platform/errors/api.ts';
 import type { LlmUsageService } from '../../../platform/storage/api.ts';
 import { objectLastWins, parseJsonDocument, type JsonNode } from '../../../platform/util/portable.ts';
 import { decodeUtf8Strict, rustTrim } from '../../../platform/util/portable.ts';
-import { EmbeddingChunker, EmbeddingTokenLimits, batchChunkTexts, type PluginLogger } from '../../llm-providers/api.ts';
-import type { ApiConfig, LLMManager, LlmEmbeddingModels, TextEmbeddingService } from '../api.ts';
+import {
+  EmbeddingChunker, EmbeddingTokenLimits, batchChunkTexts,
+  type PluginLogger, type VLEmbeddingInputItem,
+} from '../../llm-providers/api.ts';
+import type {
+  ApiConfig, LLMManager, LlmEmbeddingModels, MultimodalEmbeddingInput, TextEmbeddingService,
+} from '../api.ts';
 import { keyCooldowns, keyFingerprint } from './routing.ts';
 import { defaultFailoverPolicyExact, type FailoverPolicyExact } from './policy.ts';
 import { parseRetryAfterSecs, tagEmbeddingFailure } from './rag_extension.ts';
@@ -43,15 +48,66 @@ export async function errorResponseText(response: Response): Promise<string> {
   return decoder.decode(await response.arrayBuffer());
 }
 
+interface EmbeddingRequestFlavor {
+  readonly logTag: 'Embedding' | 'MultimodalEmbedding';
+  readonly label: '嵌入' | '多模态嵌入';
+  readonly callerType: 'embedding';
+  readonly adapter: 'openai_embeddings' | 'openai_multimodal_embeddings';
+  readonly browserHeaders: boolean;
+}
+
+const TEXT_FLAVOR: EmbeddingRequestFlavor = {
+  logTag: 'Embedding',
+  label: '嵌入',
+  callerType: 'embedding',
+  adapter: 'openai_embeddings',
+  browserHeaders: true,
+};
+
+const MULTIMODAL_FLAVOR: EmbeddingRequestFlavor = {
+  logTag: 'MultimodalEmbedding',
+  label: '多模态嵌入',
+  callerType: 'embedding',
+  adapter: 'openai_multimodal_embeddings',
+  browserHeaders: false,
+};
+
+/** Normalize either L01 (`media_type`) or L12 (`kind/mediaType`) multimodal inputs to `/v1/embeddings` wire format. */
+export function normalizeMultimodalEmbeddingInput(input: MultimodalEmbeddingInput): VLEmbeddingInputItem {
+  const item: VLEmbeddingInputItem = {};
+  if (typeof input.text === 'string') {
+    item.text = input.text;
+  }
+  if (input.image !== null && input.image !== undefined) {
+    if ('url' in input.image) {
+      item.image = input.image.url;
+    } else {
+      const mediaType = 'mediaType' in input.image ? input.image.mediaType : input.image.media_type;
+      item.image = input.image.data.startsWith('data:')
+        ? input.image.data
+        : `data:${mediaType};base64,${input.image.data}`;
+    }
+  }
+  if (typeof input.instruction === 'string') {
+    item.instruction = input.instruction;
+  }
+  return item;
+}
+
 export function createTextEmbeddingService(manager: LLMManager, models: LlmEmbeddingModels,
   fetcher: typeof fetch, usage: () => Pick<LlmUsageService, 'recordLlmUsageExt'>,
   failoverPolicy: () => Promise<FailoverPolicyExact>): TextEmbeddingService {
-  async function raw(texts: string[], config: ApiConfig): Promise<number[][]> {
+  async function sendEmbeddingRequest(
+    inputPayload: readonly string[] | readonly VLEmbeddingInputItem[],
+    expectedCount: number,
+    config: ApiConfig,
+    flavor: EmbeddingRequestFlavor,
+  ): Promise<number[][]> {
     const apiKey = await appValue(() => manager.decryptApiKey(config.apiKey));
     const vendor = config.vendorId !== null && rustTrim(config.vendorId) !== '' ? config.vendorId : config.baseUrl;
     const cooldownKey = keyFingerprint(vendor, apiKey);
     if (keyCooldowns().isCooling(cooldownKey)) {
-      logWarn(`[Embedding] Key for model ${config.model} is cooling down; failing fast`);
+      logWarn(`[${flavor.logTag}] Key for model ${config.model} is cooling down; failing fast`);
       throw tagEmbeddingFailure(AppError.llm('嵌入 API 密钥处于限速/鉴权冷却期，请稍后重试'), 429, null);
     }
     if (config.modelAdapter === 'anthropic' || config.modelAdapter === 'claude') {
@@ -59,25 +115,28 @@ export function createTextEmbeddingService(manager: LLMManager, models: LlmEmbed
     }
     // Resolve the owner before HTTP: a custom Host must not silently omit usage.
     const recorder = usage();
-    const body = { model: config.model, input: texts, encoding_format: 'float' };
+    const body = { model: config.model, input: inputPayload, encoding_format: 'float' };
     const url = `${config.baseUrl.replace(/\/+$/, '')}/embeddings`;
     const headers: Record<string, string> = {
       Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'application/json',
-      'Accept-Encoding': 'identity', 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+      'Accept-Encoding': 'identity',
     };
+    if (flavor.browserHeaders) {
+      headers['Accept-Language'] = 'zh-CN,zh;q=0.9,en;q=0.8';
+      headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
+    }
     let base: URL | null;
     try { base = new URL(config.baseUrl); }
     catch { base = null; } // boundary-allow empty-catch: Rust `if let Ok(parsed_url)` omits origin/referer on URL failure.
     if (base && ['http:', 'https:'].includes(base.protocol) && base.hostname !== '') {
       headers.Origin = `${base.protocol}//${base.hostname}`;
-      headers.Referer = `${base.protocol}//${base.hostname}/`;
+      if (flavor.browserHeaders) headers.Referer = `${base.protocol}//${base.hostname}/`;
     }
     let response: Response;
     try { response = await fetcher(url, { method: 'POST', headers, body: JSON.stringify(body) }); }
     catch (error) {
       const source = error instanceof Error && error.cause instanceof Error ? error.cause : error;
-      throw tagEmbeddingFailure(AppError.network(`嵌入API请求失败: error sending request for url (${url}): ${source instanceof Error ? source.message : String(source)}`), null, null);
+      throw tagEmbeddingFailure(AppError.network(`${flavor.label}API请求失败: error sending request for url (${url}): ${source instanceof Error ? source.message : String(source)}`), null, null);
     }
     if (!response.ok) {
       const status = response.status;
@@ -85,7 +144,7 @@ export function createTextEmbeddingService(manager: LLMManager, models: LlmEmbed
       let errorText: string;
       try { errorText = await errorResponseText(response); }
       catch { errorText = ''; } // boundary-allow empty-catch: Rust response.text().await.unwrap_or_default().
-      logError(`[Embedding] API error ${status}: ${errorText}`);
+      logError(`[${flavor.logTag}] API error ${status}: ${errorText}`);
       const message = status === 401 ? 'API 密钥无效或已过期，请检查设置'
         : status === 403 ? 'API 访问被拒绝，请检查账户权限'
           : status === 429 ? '请求过于频繁，请稍后重试'
@@ -97,7 +156,7 @@ export function createTextEmbeddingService(manager: LLMManager, models: LlmEmbed
         const seconds = retryAfter ?? policy.keyCooldownSecs;
         const duration = seconds < 1 ? 1 : seconds > 3600 ? 3600 : Number(seconds);
         keyCooldowns().setFor(cooldownKey, duration * 1000);
-        logWarn(`[Embedding] HTTP ${status} for model ${config.model}; key cooled down for ${duration}s (retry_after=${retryAfter === null ? 'None' : `Some(${retryAfter})`})`);
+        logWarn(`[${flavor.logTag}] HTTP ${status} for model ${config.model}; key cooled down for ${duration}s (retry_after=${retryAfter === null ? 'None' : `Some(${retryAfter})`})`);
       }
       throw tagEmbeddingFailure(AppError.llm(message), status, retryAfter);
     }
@@ -105,16 +164,16 @@ export function createTextEmbeddingService(manager: LLMManager, models: LlmEmbed
     try { bytes = new Uint8Array(await response.arrayBuffer()); }
     catch (error) {
       const source = error instanceof Error && error.cause instanceof Error ? error.cause : error;
-      throw AppError.llm(`解析嵌入API响应失败: request or response body error: ${source instanceof Error ? source.message : String(source)}`);
+      throw AppError.llm(`解析${flavor.label}API响应失败: request or response body error: ${source instanceof Error ? source.message : String(source)}`);
     }
     let json: JsonNode;
     try { json = parseJsonDocument(decodeUtf8Strict(bytes)); }
-    catch (error) { throw AppError.llm(`解析嵌入API响应失败: error decoding response body: ${error instanceof Error ? error.message : String(error)}`); }
+    catch (error) { throw AppError.llm(`解析${flavor.label}API响应失败: error decoding response body: ${error instanceof Error ? error.message : String(error)}`); }
     const data = field(json, 'data');
-    if (data?.kind !== 'array') throw AppError.llm('嵌入API响应格式无效：缺少data字段');
+    if (data?.kind !== 'array') throw AppError.llm(`${flavor.label}API响应格式无效：缺少data字段`);
     const embeddings = data.items.map(item => {
       const vector = field(item, 'embedding');
-      if (vector?.kind !== 'array') throw AppError.llm('嵌入API响应格式无效：缺少embedding字段');
+      if (vector?.kind !== 'array') throw AppError.llm(`${flavor.label}API响应格式无效：缺少embedding字段`);
       return vector.items.map(value => {
         if (value.kind !== 'number') throw AppError.llm('嵌入向量包含无效数值');
         const number = Number(value.value.raw === '-0' ? '0' : value.value.raw);
@@ -122,15 +181,25 @@ export function createTextEmbeddingService(manager: LLMManager, models: LlmEmbed
         return Math.fround(number);
       });
     });
-    if (embeddings.length !== texts.length) throw AppError.llm('嵌入向量数量与输入文本数量不匹配');
+    if (embeddings.length !== expectedCount) {
+      throw AppError.llm(
+        flavor.adapter === 'openai_embeddings'
+          ? '嵌入向量数量与输入文本数量不匹配'
+          : `多模态嵌入向量数量(${embeddings.length})与输入数量(${expectedCount})不匹配`,
+      );
+    }
     const usageNode = field(json, 'usage');
     const measured = asU64(field(usageNode, 'prompt_tokens') ?? field(usageNode, 'total_tokens'));
-    recorder.recordLlmUsageExt({ callerType: 'embedding', model: config.model,
+    recorder.recordLlmUsageExt({ callerType: flavor.callerType, model: config.model,
       promptTokens: Number(BigInt.asUintN(32, measured ?? 0n)), completionTokens: 0,
       reasoningTokens: null, cachedTokens: null, sessionId: null, durationMs: null, success: true,
-      errorMessage: null, adapter: 'openai_embeddings', tokenSource: measured === null ? 'heuristic' : 'api' });
-    logInfo(`嵌入API调用成功，返回 ${embeddings.length} 个向量`);
+      errorMessage: null, adapter: flavor.adapter, tokenSource: measured === null ? 'heuristic' : 'api' });
+    logInfo(`${flavor.label}API调用成功，返回 ${embeddings.length} 个向量`);
     return embeddings;
+  }
+
+  async function raw(texts: string[], config: ApiConfig): Promise<number[][]> {
+    return sendEmbeddingRequest(texts, texts.length, config, TEXT_FLAVOR);
   }
 
   async function callEmbeddingApi(texts: string[], modelConfigId: string): Promise<number[][]> {
@@ -165,11 +234,33 @@ export function createTextEmbeddingService(manager: LLMManager, models: LlmEmbed
     logInfo(`嵌入分块：聚合完成，返回 ${result.length} 个向量`);
     return result;
   }
-  return { callEmbeddingApi, async generateEmbedding(text) {
-    const config = await appValue(() => models.getEmbeddingModelConfig());
-    const embeddings = await callEmbeddingApi([text], config.id);
-    const first = embeddings[0];
-    if (first === undefined) throw AppError.llm('No embedding returned');
-    return first;
-  } };
+
+  async function callMultimodalEmbeddingApi(
+    inputs: readonly MultimodalEmbeddingInput[],
+    modelConfigId: string,
+  ): Promise<number[][]> {
+    if (inputs.length === 0) return [];
+    const configs = await appValue(() => manager.getApiConfigs());
+    const config = configs.find(c => c.id === modelConfigId);
+    if (!config) throw AppError.configuration('找不到多模态嵌入模型配置');
+    if (!config.enabled) throw AppError.configuration('多模态嵌入模型配置已禁用');
+    if (!config.isEmbedding || !config.isMultimodal || config.isReranker) {
+      throw AppError.configuration('指定模型不支持多模态嵌入协议');
+    }
+    logDebug(`调用多模态嵌入API，输入数量: ${inputs.length}`);
+    const apiInputs = inputs.map(normalizeMultimodalEmbeddingInput);
+    return sendEmbeddingRequest(apiInputs, inputs.length, config, MULTIMODAL_FLAVOR);
+  }
+
+  return {
+    callEmbeddingApi,
+    callMultimodalEmbeddingApi,
+    async generateEmbedding(text) {
+      const config = await appValue(() => models.getEmbeddingModelConfig());
+      const embeddings = await callEmbeddingApi([text], config.id);
+      const first = embeddings[0];
+      if (first === undefined) throw AppError.llm('No embedding returned');
+      return first;
+    },
+  };
 }

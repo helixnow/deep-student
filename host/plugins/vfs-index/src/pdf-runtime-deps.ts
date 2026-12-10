@@ -72,6 +72,8 @@ export interface PdfNativeRuntimeDeps {
   transcriber?(): MediaTranscriberService | undefined;
   ocrConfig(): PdfOcrConfig;
   chatModelIsMultimodal(): Promise<boolean>;
+  /** Called after background preview expansion/backfill so page units pick up newly rendered pages. */
+  onPreviewExpanded?(resourceId: string): void;
   readonly slots?: ProcessingSlots;
   nowIso?(): string;
 }

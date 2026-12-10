@@ -158,7 +158,10 @@ export function createRetrievalRuntime(ctx: Context): RetrievalRuntime {
     },
     async callMultimodalEmbeddingApi(inputs: MultimodalInputValue[], modelId: string): Promise<number[][]> {
       const service = embedding();
-      if (service?.callMultimodalEmbeddingApi === undefined) {
+      if (service === undefined) {
+        throw new Error('embedding@1 service is not available');
+      }
+      if (service.callMultimodalEmbeddingApi === undefined) {
         throw new Error('embedding@1 service does not expose multimodal embedding');
       }
       return service.callMultimodalEmbeddingApi(inputs, modelId);
@@ -315,6 +318,7 @@ export function createPdfRuntime(
   ctx: Context,
   storage: StorageService,
   getIndexer: () => PdfIndexRunner | undefined,
+  onPreviewExpanded?: (resourceId: string) => void,
 ): NativePdfStageRuntime {
   const db = storage.database('vfs');
   return new NativePdfStageRuntime({
@@ -331,6 +335,7 @@ export function createPdfRuntime(
     indexing: getIndexer,
     transcriber: () => optionalService<MediaTranscriberService>(ctx, 'mediaTranscriber'),
     ocrConfig: () => pdfOcrConfig(ctx),
+    ...(onPreviewExpanded === undefined ? {} : { onPreviewExpanded }),
     async chatModelIsMultimodal(): Promise<boolean> {
       const manager = optionalService<LLMManager>(ctx, 'llm');
       if (manager === undefined) return false;
@@ -400,7 +405,8 @@ function createMultimodalEmbeddingCapability(ctx: Context): MultimodalEmbeddingC
   return {
     async isConfigured(): Promise<boolean> {
       const models = optionalService<LlmEmbeddingModels>(ctx, 'llmEmbeddingModels');
-      if (models === undefined) return false;
+      const embedding = optionalService<EmbeddingCapability>(ctx, 'embedding@1');
+      if (models === undefined || embedding?.callMultimodalEmbeddingApi === undefined) return false;
       try {
         await models.getVlEmbeddingModelConfig();
         return true;
@@ -426,8 +432,11 @@ function createMultimodalEmbeddingCapability(ctx: Context): MultimodalEmbeddingC
     },
     async embed(inputs, modelId): Promise<number[][]> {
       const embedding = optionalService<EmbeddingCapability>(ctx, 'embedding@1');
-      if (embedding?.callMultimodalEmbeddingApi === undefined) {
+      if (embedding === undefined) {
         throw new Error('embedding@1 service is not available');
+      }
+      if (embedding.callMultimodalEmbeddingApi === undefined) {
+        throw new Error('embedding@1 service does not expose multimodal embedding');
       }
       return embedding.callMultimodalEmbeddingApi([...inputs], modelId);
     },
@@ -493,6 +502,7 @@ export function createIndexingServices(
   retriever: VfsUnifiedRetriever,
   unitSync?: IndexingUnitSync,
   vectorIndexAvailable?: () => boolean,
+  expandTruncatedPreview?: (fileId: string) => Promise<boolean>,
 ): VfsIndexRuntimeServices {
   const db = storage.database('vfs');
   const logger = ctx.logger('vfs-index');
@@ -546,6 +556,19 @@ export function createIndexingServices(
     repositories: () => optionalService<VfsReposService>(ctx, 'vfsRepo'),
     logger,
     events: ctx.backendEvents,
+    ...(expandTruncatedPreview === undefined ? {} : { expandTruncatedPreview }),
+    ...(unitSync === undefined
+      ? {}
+      : {
+        syncUnitsForResource: (resourceId: string) => {
+          const ownerRepos = optionalService<VfsReposService>(ctx, 'vfsRepo');
+          const prevTextState = ownerRepos?.indexStates.getIndexState(db, resourceId);
+          unitSync.syncResourceUnitsForResource(resourceId);
+          if (prevTextState?.state === 'indexed') {
+            ownerRepos?.indexStates.setIndexState(db, resourceId, 'indexed', prevTextState.hash, prevTextState.error);
+          }
+        },
+      }),
   });
   const fullSearch = new VfsFullSearchService({
     db,

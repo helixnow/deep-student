@@ -21,7 +21,7 @@ import { VfsIndexWorker, type IndexWorkerSleep } from './src/index-worker.ts';
 import { getIndexingConfig } from './src/indexing-content.ts';
 import type { BackgroundTasks } from '../../platform/diagnostics/api.ts';
 import { bindVfsTableOwners, unbindVfsTableOwners } from './repository/owners.ts';
-import { reviveConfigBlocked } from './repository/index-state.ts';
+import { reviveConfigBlocked, reviveMmConfigBlocked } from './repository/index-state.ts';
 import type { VfsReposService } from '../vfs-repos/api.ts';
 import type { CancellableRetrievalService, VfsIndexService } from './api.ts';
 import type { LlmEmbeddingModels } from '../llm/api.ts';
@@ -156,7 +156,16 @@ export default definePlugin<VfsIndexPluginConfig>({
     });
     ctx.provide('vfsUnitBuilder', unitIndex);
     ctx.provide('vfsIndexMaintenance', unitIndex);
-    const indexing = createIndexingServices(ctx, storage, indexLance, retrieval, unitIndex, lanceEnabled);
+    let pdfRuntime: ReturnType<typeof createPdfRuntime> | undefined;
+    const indexing = createIndexingServices(
+      ctx,
+      storage,
+      indexLance,
+      retrieval,
+      unitIndex,
+      lanceEnabled,
+      async (fileId) => pdfRuntime?.expandTruncatedPreview(fileId, undefined, { notify: false }) ?? false,
+    );
     // The PDF/image stage runtime is L12's own pipeline over F7 `nativePdfium`
     // and L02 OCR; `pdf@1` is not a `PdfStageRuntime` provider.
     const pdf = new PdfProcessingService({
@@ -167,7 +176,24 @@ export default definePlugin<VfsIndexPluginConfig>({
     });
     beforeUnbind.push(() => pdf.dispose());
     ctx.effect(() => () => pdf.dispose());
-    pdf.setRuntime(createPdfRuntime(ctx, storage, () => indexing.indexing));
+    pdfRuntime = createPdfRuntime(ctx, storage, () => indexing.indexing, (resourceId) => {
+      try {
+        const repos = optionalService<VfsReposService>(ctx, 'vfsRepo');
+        const prevTextState = repos?.indexStates.getIndexState(vfsDb, resourceId);
+        unitIndex.syncResourceUnitsForResource(resourceId);
+        // Expanding page images must not force an already-indexed text track back to pending.
+        if (prevTextState?.state === 'indexed') {
+          repos?.indexStates.setIndexState(vfsDb, resourceId, 'indexed', prevTextState.hash, prevTextState.error);
+        }
+        const mmState = repos?.indexStates.getMmIndexState(vfsDb, resourceId);
+        if (mmState !== null && mmState !== undefined && mmState.state !== 'disabled' && mmState.state !== 'indexing') {
+          repos?.indexStates.setMmIndexState(vfsDb, resourceId, 'pending', null);
+        }
+      } catch (error) {
+        logger.warn(`[VfsIndex] Failed to re-sync units after preview expansion for ${resourceId}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
+    pdf.setRuntime(pdfRuntime);
     ctx.provide('retrieval', retrieval);
     ctx.provide('retrievalCancellable', {
       search: (request, signal) => untilAborted(() => retrieval.search(request), signal),
@@ -209,6 +235,7 @@ export default definePlugin<VfsIndexPluginConfig>({
       prepareUnitsWithoutEmbedding: (limit) => indexing.indexing.prepareUnitsWithoutEmbedding(limit),
       drainLanceOrphanQueue: (limit) => indexing.indexing.drainLanceOrphanQueue(limit),
       multimodalConfigured: () => indexing.multimodal.isConfigured(),
+      reviveMmConfigBlocked: () => reviveMmConfigBlocked(vfsDb),
       processMultimodalBatch: (batchSize) => indexing.multimodal.processPendingBatch(batchSize),
       maybeOptimizeAll: () => indexLance.maybeOptimizeAll(),
       initialDelayMs: config?.indexWorker?.initialDelayMs

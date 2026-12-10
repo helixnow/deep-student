@@ -53,7 +53,7 @@ export function allIndexStatus(db: SqlExecutor, args: IndexStatusArgs, log: Cont
     MAX(CASE WHEN s.modality='multimodal' THEN 1 ELSE 0 END) AS has_mm_seg
     FROM vfs_index_segments s JOIN vfs_index_units u ON s.unit_id=u.id GROUP BY u.resource_id),` : '';
   const query = `WITH file_by_res AS (
-    SELECT resource_id,file_name,name,ocr_pages_json,extracted_text,mm_index_state,mm_indexed_pages_json,mm_index_error
+    SELECT resource_id,file_name,name,mime_type,preview_json,ocr_pages_json,extracted_text,mm_index_state,mm_indexed_pages_json,mm_index_error
     FROM files WHERE resource_id IS NOT NULL AND status='active' GROUP BY resource_id),
     exam_by_res AS (SELECT resource_id,exam_name,preview_json,mm_index_state,mm_indexed_pages_json,mm_index_error
     FROM exam_sheets WHERE resource_id IS NOT NULL GROUP BY resource_id), ${unitCtes}
@@ -81,8 +81,28 @@ export function allIndexStatus(db: SqlExecutor, args: IndexStatusArgs, log: Cont
     ${hasUnits ? 'COALESCE(ua.ocr_chunks,0)' : '0'} AS ocrTextChunkCount,${dim} AS textEmbeddingDim,
     CASE WHEN COALESCE(r.index_state,'pending')='indexed' AND ${count}>0 THEN 'lance'
       WHEN COALESCE(r.index_state,'pending')='indexed' THEN 'sqlite' ELSE NULL END AS textIndexSource,
-    CASE WHEN r.type IN ('textbook','file','image') THEN COALESCE(fr.mm_index_state,fs.mm_index_state,'pending')
-      WHEN r.type='exam' THEN COALESCE(ei.mm_index_state,'pending') ELSE 'disabled' END AS mmIndexState,
+    CASE
+      WHEN r.type='image' THEN COALESCE(NULLIF(fr.mm_index_state,'pending'),NULLIF(fs.mm_index_state,'pending'),r.mm_index_state,'pending')
+      WHEN r.type IN ('textbook','file') THEN
+        CASE
+          WHEN COALESCE(NULLIF(fr.mm_index_state,'pending'),NULLIF(fs.mm_index_state,'pending'),r.mm_index_state) IN ('indexed','indexing','failed','disabled')
+            THEN COALESCE(NULLIF(fr.mm_index_state,'pending'),NULLIF(fs.mm_index_state,'pending'),r.mm_index_state)
+          WHEN COALESCE(fr.preview_json,fs.preview_json) IS NOT NULL
+            OR LOWER(COALESCE(fr.mime_type,fs.mime_type,''))='application/pdf'
+            OR LOWER(COALESCE(fr.mime_type,fs.mime_type,'')) LIKE 'image/%'
+            THEN 'pending'
+          ELSE 'disabled'
+        END
+      WHEN r.type='exam' THEN
+        CASE
+          WHEN COALESCE(NULLIF(ei.mm_index_state,'pending'),NULLIF(es_src.mm_index_state,'pending'),r.mm_index_state) IN ('indexed','indexing','failed','disabled')
+            THEN COALESCE(NULLIF(ei.mm_index_state,'pending'),NULLIF(es_src.mm_index_state,'pending'),r.mm_index_state)
+          WHEN COALESCE(ei.preview_json,es_src.preview_json) IS NOT NULL
+            THEN 'pending'
+          ELSE 'disabled'
+        END
+      ELSE 'disabled'
+    END AS mmIndexState,
     CASE WHEN r.type IN ('textbook','file','image') THEN COALESCE(json_array_length(COALESCE(fr.mm_indexed_pages_json,fs.mm_indexed_pages_json)),0)
       WHEN r.type='exam' THEN COALESCE(json_array_length(ei.mm_indexed_pages_json),0)
       ELSE CASE WHEN r.mm_embedding_dim IS NOT NULL THEN 1 ELSE 0 END END AS mmIndexedPages,
@@ -90,8 +110,8 @@ export function allIndexStatus(db: SqlExecutor, args: IndexStatusArgs, log: Cont
       WHEN r.type='exam' THEN json_extract(ei.mm_indexed_pages_json,'$[0].embedding_dim') ELSE r.mm_embedding_dim END AS mmEmbeddingDim,
     CASE WHEN r.type IN ('textbook','file','image') THEN json_extract(COALESCE(fr.mm_indexed_pages_json,fs.mm_indexed_pages_json),'$[0].indexing_mode')
       WHEN r.type='exam' THEN json_extract(ei.mm_indexed_pages_json,'$[0].indexing_mode') ELSE r.mm_indexing_mode END AS mmIndexingMode,
-    CASE WHEN r.type IN ('textbook','file','image') THEN COALESCE(fr.mm_index_error,fs.mm_index_error)
-      WHEN r.type='exam' THEN ei.mm_index_error ELSE r.mm_index_error END AS mmIndexError,
+    CASE WHEN r.type IN ('textbook','file','image') THEN COALESCE(fr.mm_index_error,fs.mm_index_error,r.mm_index_error)
+      WHEN r.type='exam' THEN COALESCE(ei.mm_index_error,es_src.mm_index_error,r.mm_index_error) ELSE r.mm_index_error END AS mmIndexError,
     ${mode} AS modality,${dim} AS embeddingDim,r.updated_at AS updatedAt,CASE WHEN ${stale} THEN 1 ELSE 0 END AS isStale
     FROM resources r LEFT JOIN note_names nn ON nn.resource_id=r.id
     LEFT JOIN file_by_res fr ON fr.resource_id=r.id LEFT JOIN files fs ON fs.id=r.source_id AND fs.status='active'
@@ -110,15 +130,25 @@ export function allIndexStatus(db: SqlExecutor, args: IndexStatusArgs, log: Cont
     throw error;
   }
   log.info('[VFS::handlers] vfs_get_all_index_status: 资源列表查询完成, 返回 %d 条记录', result.resources.length);
-  const mmState = `COALESCE(CASE WHEN r.type IN ('textbook','file','image') THEN COALESCE(fm.mm_index_state,fs_mm.mm_index_state) END,
-    CASE WHEN r.type='exam' THEN COALESCE(em.mm_index_state,es_mm.mm_index_state) END,COALESCE(r.mm_index_state,'pending'))`;
+  const rawMmState = `COALESCE(CASE WHEN r.type IN ('textbook','file','image') THEN COALESCE(NULLIF(fm.mm_index_state,'pending'),NULLIF(fs_mm.mm_index_state,'pending')) END,
+    CASE WHEN r.type='exam' THEN COALESCE(NULLIF(em.mm_index_state,'pending'),NULLIF(es_mm.mm_index_state,'pending')) END,r.mm_index_state)`;
+  const mmHasVisualSource = `(r.type='image'
+    OR (r.type IN ('textbook','file') AND (COALESCE(fm.preview_json,fs_mm.preview_json) IS NOT NULL
+      OR LOWER(COALESCE(fm.mime_type,fs_mm.mime_type,''))='application/pdf'
+      OR LOWER(COALESCE(fm.mime_type,fs_mm.mime_type,'')) LIKE 'image/%'))
+    OR (r.type='exam' AND COALESCE(em.preview_json,es_mm.preview_json) IS NOT NULL))`;
+  const mmState = `(CASE
+    WHEN ${rawMmState} IN ('indexed','indexing','failed','disabled') THEN ${rawMmState}
+    WHEN ${mmHasVisualSource} THEN 'pending'
+    ELSE 'disabled'
+  END)`;
   const aggregates = states.map(state => `COALESCE(SUM(CASE WHEN COALESCE(r.index_state,'pending')='${state}' THEN 1 ELSE 0 END),0) AS ${state}Count`);
   const mmAggregates = states.map(state => `COALESCE(SUM(CASE WHEN ${multimedia} AND ${mmState}='${state}' THEN 1 ELSE 0 END),0) AS mm${state[0]!.toUpperCase() + state.slice(1)}Count`);
-  const stats = db.one<Omit<Summary, 'resources'>>(`WITH file_mm AS (SELECT resource_id,mm_index_state FROM files
+  const stats = db.one<Omit<Summary, 'resources'>>(`WITH file_mm AS (SELECT resource_id,mm_index_state,mime_type,preview_json FROM files
     WHERE resource_id IS NOT NULL AND status='active' GROUP BY resource_id),
-    exam_mm AS (SELECT resource_id,mm_index_state FROM exam_sheets WHERE resource_id IS NOT NULL GROUP BY resource_id)
+    exam_mm AS (SELECT resource_id,mm_index_state,preview_json FROM exam_sheets WHERE resource_id IS NOT NULL GROUP BY resource_id)
     SELECT COUNT(*) AS totalResources,${aggregates.join(',')},COALESCE(SUM(CASE WHEN ${stale} THEN 1 ELSE 0 END),0) AS staleCount,
-    COALESCE(SUM(CASE WHEN ${multimedia} THEN 1 ELSE 0 END),0) AS mmTotalResources,${mmAggregates.join(',')}
+    COALESCE(SUM(CASE WHEN ${multimedia} AND ${mmState}!='disabled' THEN 1 ELSE 0 END),0) AS mmTotalResources,${mmAggregates.join(',')}
     FROM resources r LEFT JOIN file_mm fm ON fm.resource_id=r.id LEFT JOIN files fs_mm ON fs_mm.id=r.source_id
     LEFT JOIN exam_mm em ON em.resource_id=r.id LEFT JOIN exam_sheets es_mm ON es_mm.id=r.source_id ${folderJoin}
     WHERE ${statsWhere.join(' AND ')} AND (fm.resource_id IS NOT NULL OR fs_mm.id IS NOT NULL OR em.resource_id IS NOT NULL OR es_mm.id IS NOT NULL

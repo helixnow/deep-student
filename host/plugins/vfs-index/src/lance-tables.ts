@@ -224,7 +224,7 @@ export class LanceTables {
       const mustReplace = state !== undefined
         && (state.ann_metric !== 'cosine' || state.ann_index_version !== ANN_INDEX_VERSION);
       try {
-        await table.createIndex(['embedding'], 'cosine-ivf-pq');
+        await table.createIndex(['embedding'], 'cosine-ivf-pq', mustReplace ? { replace: true } : undefined);
         setAnnStatus(this.db, dim, modality, 'cosine', ANN_INDEX_VERSION);
       } catch (error) {
         const text = messageOf(error);
@@ -296,7 +296,7 @@ export class LanceTables {
       const mustReplace = profile.ann_metric !== 'cosine'
         || profile.ann_index_version !== ANN_INDEX_VERSION;
       try {
-        await table.createIndex(['embedding'], 'cosine-ivf-pq');
+        await table.createIndex(['embedding'], 'cosine-ivf-pq', mustReplace ? { replace: true } : undefined);
         setProfileAnnStatus(this.db, profile.id, 'cosine', ANN_INDEX_VERSION);
       } catch (error) {
         const text = messageOf(error);

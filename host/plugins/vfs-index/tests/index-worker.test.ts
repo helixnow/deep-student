@@ -153,4 +153,22 @@ describe('VfsIndexWorker', () => {
     ]);
     await h.worker.stop();
   });
+
+  it('revives config-blocked multimodal resources once when multimodal becomes configured', async () => {
+    vi.useFakeTimers();
+    let mmConfigured = false;
+    const h = harness({
+      multimodalConfigured: async () => mmConfigured,
+      reviveMmConfigBlocked: () => { h.calls.push('revive-mm'); return 2; },
+    });
+    h.worker.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.calls).not.toContain('revive-mm');
+    mmConfigured = true;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.calls.filter(call => call === 'revive-mm')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.calls.filter(call => call === 'revive-mm')).toHaveLength(1);
+    await h.worker.stop();
+  });
 });

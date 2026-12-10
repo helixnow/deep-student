@@ -326,6 +326,75 @@ describe('Rust pdf_processing_service.rs native stages', () => {
     await tracked[0];
     expect(db.pluck<unknown>("SELECT preview_json FROM files WHERE id = 'file_pdf'")).toBeNull();
   });
+
+  it('expands eager-truncated (2-page) PDF previews up to PREVIEW_MAX_PAGES without re-rendering cached pages', async () => {
+    const { db } = freshDb();
+    const blobHash = storeBlob(new Uint8Array(Buffer.from('%PDF-1.4')));
+    insertFile(db, blobHash);
+    const cached0 = storeBlob(new Uint8Array([10, 11]));
+    const cached1 = storeBlob(new Uint8Array([12, 13]));
+    const eagerPreview = {
+      pages: [
+        { pageIndex: 0, blobHash: cached0, width: 2, height: 2, mimeType: 'image/jpeg' },
+        { pageIndex: 1, blobHash: cached1, width: 2, height: 2, mimeType: 'image/jpeg' },
+      ],
+      renderDpi: 150,
+      totalPages: 6,
+      renderedAt: '2026-01-01T00:00:00Z',
+      isTruncated: true,
+      maxRenderedPages: 2,
+    };
+    db.run(
+      "UPDATE files SET page_count = 6, preview_json = ?1, extracted_text = 'full text layer for all 6 pages' WHERE id = 'file_pdf'",
+      [JSON.stringify(eagerPreview)],
+    );
+    const renderedPages: number[] = [];
+    const expandedResources: string[] = [];
+    const multiPagePdfium: NativePdfium = {
+      async open() {
+        return {
+          pageCount: 6,
+          async page(index: number) {
+            renderedPages.push(index);
+            return {
+              index,
+              width: 200,
+              height: 300,
+              async text() { return ''; },
+              async render() {
+                return { width: 2, height: 2, rgba: new Uint8Array(16).fill(index + 1) };
+              },
+            };
+          },
+          async close() {},
+        };
+      },
+      async extractText() { return 'full text layer for all 6 pages'; },
+    };
+    const context = deps(db, { pdfium: multiPagePdfium });
+    const runtime = new NativePdfStageRuntime({
+      ...context.deps,
+      onPreviewExpanded: (resourceId) => expandedResources.push(resourceId),
+    });
+
+    expect(await runtime.expandTruncatedPreview('file_pdf')).toBe(true);
+    expect(renderedPages).toEqual([2, 3, 4, 5]);
+    expect(expandedResources).toEqual(['res_pdf']);
+    const updated = JSON.parse(String(db.pluck("SELECT preview_json FROM files WHERE id = 'file_pdf'"))) as {
+      pages: Array<{ pageIndex: number; blobHash: string; compressedBlobHash?: string; mimeType: string }>;
+      isTruncated: boolean;
+      maxRenderedPages: number;
+      totalPages: number;
+    };
+    expect(updated).toMatchObject({ totalPages: 6, isTruncated: false, maxRenderedPages: 50 });
+    expect(updated.pages.map((p) => p.pageIndex)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(updated.pages[0]!.blobHash).toBe(cached0);
+    expect(updated.pages[1]!.blobHash).toBe(cached1);
+    expect(updated.pages[2]!.mimeType).toBe('image/jpeg');
+    expect(updated.pages[2]!.compressedBlobHash).toBe(updated.pages[2]!.blobHash);
+    // Already expanded -> idempotent no-op.
+    expect(await runtime.expandTruncatedPreview('file_pdf')).toBe(false);
+  });
 });
 
 describe('Rust pdf_processing_service.rs media transcription hook', () => {

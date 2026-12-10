@@ -59,15 +59,34 @@ describe('LanceDB 0.22.1 real native provider', () => {
       expect(result.map(r => r.id)).toEqual(['cjk']);
       expect(typeof result[0]?._score).toBe('number');
       // PR-19-2: createIndex forwards options.replace=true instead of hardcoding replace=false.
-      const createIndexWithOptions = table.createIndex as unknown as (
-        columns: readonly string[],
-        kind: string,
-        options?: { replace?: boolean },
-      ) => Promise<void>;
-      await expect(createIndexWithOptions(['id'], 'btree', { replace: false })).rejects.toThrow(/already exists/i);
-      await expect(createIndexWithOptions(['id'], 'btree', { replace: true })).resolves.toBeUndefined();
+      await expect(table.createIndex!(['id'], 'btree', { replace: false })).rejects.toThrow(/already exists/i);
+      await expect(table.createIndex!(['id'], 'btree', { replace: true })).resolves.toBeUndefined();
       await table.optimizeAll!({ olderThanDays: 7, deleteUnverified: false });
       expect(await table.countRows()).toBe(2);
+    } finally { await host.dispose(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it('replaces existing cosine-ivf-pq embedding_idx cleanly after delete-all + rebuild', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'f7-lance-ann-replace-'));
+    const host = await createTestHost({ plugins: [vector] });
+    try {
+      const table = await (await host.ctx.vector.connect(root)).createTableWithSchema!('vectors_ann', [
+        { name: 'id', type: 'utf8', nullable: false },
+        { name: 'embedding', type: 'vector', dimension: 16, nullable: false },
+      ]);
+      const makeRows = (prefix: string) => Array.from({ length: 260 }, (_, idx) => ({
+        id: `${prefix}_${idx}`,
+        embedding: Array.from({ length: 16 }, (__, dim) => ((idx + dim + 1) % 17) / 17),
+      }));
+      await table.add(makeRows('v1'));
+      await table.createIndex!(['embedding'], 'cosine-ivf-pq');
+      await table.delete('true');
+      expect(await table.countRows()).toBe(0);
+      await table.add(makeRows('v2'));
+      await expect(table.createIndex!(['embedding'], 'cosine-ivf-pq', { replace: false }))
+        .rejects.toThrow(/already exists/i);
+      await expect(table.createIndex!(['embedding'], 'cosine-ivf-pq', { replace: true }))
+        .resolves.toBeUndefined();
     } finally { await host.dispose(); await rm(root, { recursive: true, force: true }); }
   });
 

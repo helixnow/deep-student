@@ -70,6 +70,7 @@ export function updateBusinessMmState(
   embeddingDim: number,
   indexedCount: number,
   repositories: VfsReposService,
+  options?: { updateResourceState?: boolean },
 ): void {
   if (!['exam', 'textbook', 'attachment', 'image', 'file'].includes(sourceType)) return;
 
@@ -83,6 +84,8 @@ export function updateBusinessMmState(
     )(db, sourceId, state, jsonOrError);
   }
 
+  if (options?.updateResourceState === false) return;
+
   const resourceId = db.pluck<unknown>(
     `SELECT resource_id FROM ${sourceType === 'exam' ? 'exam_sheets' : 'files'} WHERE id = ?1`,
     [sourceId],
@@ -93,5 +96,44 @@ export function updateBusinessMmState(
     repositories.indexStates.markMmFailed(db, id, jsonOrError ?? 'multimodal indexing failed');
   } else {
     repositories.indexStates.setMmIndexState(db, id, state, null);
+  }
+}
+
+/**
+ * Keep `files` / `exam_sheets` multimodal columns synchronized when background
+ * `processPendingBatch` indexes a resource directly via `resourceId`.
+ */
+export function syncBusinessMmStateByResource(
+  db: SqlExecutor,
+  resourceId: string,
+  resourceType: string,
+  state: string,
+  jsonOrError: string | null,
+  embeddingDim: number,
+  repositories: VfsReposService,
+): void {
+  if (resourceType === 'exam') {
+    const examOwner = pdfExamOwnerFromRepositories(repositories);
+    if (examOwner?.applyMultimodalIndexState === undefined) return;
+    const rows = db.all<Record<string, unknown>>(
+      'SELECT id FROM exam_sheets WHERE resource_id = ?1',
+      [resourceId],
+    );
+    for (const row of rows) {
+      const id = nullable(row['id']);
+      if (id !== null) examOwner.applyMultimodalIndexState(db, id, state, jsonOrError, embeddingDim);
+    }
+    return;
+  }
+  if (!['textbook', 'attachment', 'image', 'file'].includes(resourceType)) return;
+  const fileOwner = pdfFileOwnerFromRepositories(repositories);
+  if (fileOwner?.applyMultimodalIndexState === undefined) return;
+  const rows = db.all<Record<string, unknown>>(
+    "SELECT id FROM files WHERE resource_id = ?1 AND status = 'active'",
+    [resourceId],
+  );
+  for (const row of rows) {
+    const id = nullable(row['id']);
+    if (id !== null) fileOwner.applyMultimodalIndexState(db, id, state, jsonOrError);
   }
 }

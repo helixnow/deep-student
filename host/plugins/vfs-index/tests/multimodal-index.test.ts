@@ -378,4 +378,61 @@ describe('Rust multimodal_service.rs page indexing', () => {
       "SELECT mm_index_state FROM resources WHERE id = 'res_tb_source'",
     )).toBe('indexed');
   });
+
+  it('indexResourceBySource increments mm_index_retry_count only once on failure and processPendingBatch skips over-retry resources', async () => {
+    const { db, base, repositories } = await harness();
+    insertResource(db, 'res_mm_fail', 'textbook');
+    const blobsDir = path.join(base, 'vfs_blobs');
+    const first = repositories.blobs.storeBlob(
+      db, blobsDir, new Uint8Array(Buffer.from('fail page')), 'image/png',
+    );
+    const previewJson = JSON.stringify({
+      pages: [{ pageIndex: 0, blobHash: first.hash, width: 10, height: 10, mimeType: 'image/png' }],
+      renderDpi: 150,
+      totalPages: 1,
+      renderedAt: '2026-01-01T00:00:00.000Z',
+    });
+    db.run(
+      `INSERT INTO files (id, resource_id, blob_hash, sha256, file_name, size, "type", mime_type,
+         status, created_at, updated_at, preview_json, mm_index_state)
+       VALUES ('file_mm_fail', 'res_mm_fail', ?1, 'sha', 'fail.pdf', 20, 'textbook',
+         'application/pdf', 'active', 1, 1, ?2, 'pending')`,
+      [first.hash, previewJson],
+    );
+    const infoLogs: string[] = [];
+    const fake = fakeStore(db, repositories);
+    const service = new VfsMultimodalService({
+      readBytes,
+      db,
+      blobsDir,
+      backend: { searchMultimodal: async () => { throw new Error('not used'); } },
+      lanceStore: fake.store,
+      embedding: {
+        ...embeddingCapability([]),
+        embed: async () => { throw new Error('upstream 500'); },
+      },
+      repositories: () => repositories,
+      logger: { debug() {}, info: (m) => infoLogs.push(m), warn() {}, error() {} },
+    });
+
+    await expect(service.indexResourceBySource('textbook', 'file_mm_fail', null, true))
+      .rejects.toThrow('upstream 500');
+    expect(db.pluck<number>(
+      "SELECT mm_index_retry_count FROM resources WHERE id = 'res_mm_fail'",
+    )).toBe(1);
+
+    // Put resource over max_retries (default 3) with a pending unit and confirm no info spam.
+    db.run("UPDATE resources SET mm_index_state = 'failed', mm_index_retry_count = 3, mm_index_next_retry_at = 0 WHERE id = 'res_mm_fail'");
+    db.run("UPDATE vfs_index_units SET mm_state = 'pending' WHERE resource_id = 'res_mm_fail'");
+    infoLogs.length = 0;
+    expect(await service.processPendingBatch(10)).toEqual([0, 0]);
+    expect(infoLogs.filter((line) => line.includes('claimed 0/'))).toHaveLength(0);
+
+    // Brand-new pending PDF with no units yet must NOT be claimed or prematurely disabled.
+    insertResource(db, 'res_brand_new_pdf', 'textbook');
+    expect(await service.processPendingBatch(10)).toEqual([0, 0]);
+    expect(db.pluck<string>(
+      "SELECT mm_index_state FROM resources WHERE id = 'res_brand_new_pdf'",
+    )).toBe('pending');
+  });
 });

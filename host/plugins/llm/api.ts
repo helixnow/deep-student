@@ -93,13 +93,28 @@ export interface LlmEmbeddingModels {
 }
 export const llmEmbeddingModelsService = { name: 'llmEmbeddingModels', version: '1.0.0' } as const;
 
-/** rag_extension.rs:1009/1025. AppError-shaped rejections, no CommandError wrapper.
+/** Multimodal embedding input wire shape (supports both L01 `media_type` and L12 `kind/mediaType` forms). */
+export type MultimodalEmbeddingImageInput =
+  | { readonly kind: 'base64'; readonly data: string; readonly mediaType: string }
+  | { readonly kind: 'url'; readonly url: string }
+  | { readonly data: string; readonly media_type: string }
+  | { readonly url: string };
+
+export interface MultimodalEmbeddingInput {
+  readonly text?: string | null;
+  readonly image?: MultimodalEmbeddingImageInput | null;
+  readonly instruction?: string | null;
+  readonly video?: unknown;
+}
+
+/** rag_extension.rs:548/1009/1025. AppError-shaped rejections, no CommandError wrapper.
  * Preserves response array order (ignores index), f32 vectors, L01 chunking/MeanPooling.
  * No internal retry. Retry-After above MAX_SAFE_INTEGER stays bigint inside Host (D3).
  */
 export interface TextEmbeddingService {
   generateEmbedding(text: string): Promise<number[]>;
   callEmbeddingApi(texts: string[], modelConfigId: string): Promise<number[][]>;
+  callMultimodalEmbeddingApi(inputs: readonly MultimodalEmbeddingInput[], modelConfigId: string): Promise<number[][]>;
 }
 export const embeddingService = { name: 'embedding@1', version: '1.0.0' } as const;
 /** models.rs RetrievedChunk (snake_case serde shape); `score` is f32. */

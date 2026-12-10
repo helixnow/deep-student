@@ -64,9 +64,11 @@ class MemoryTable implements LanceTable {
     }
   }
 
-  async createIndex(columns: readonly string[], kind: string): Promise<void> {
+  async createIndex(columns: readonly string[], kind: string, options?: { replace?: boolean }): Promise<void> {
     const key = `${columns.join(',')}:${kind}`;
-    if (this.indices.has(key)) throw new Error('index already exists');
+    if (this.indices.has(key) && options?.replace !== true) {
+      throw new Error("Index name 'embedding_idx' already exists, please specify a different name or use replace=True");
+    }
     this.indices.add(key);
   }
 
@@ -873,6 +875,41 @@ describe('Rust vfs/lance_store.rs tests', () => {
 
     expect(await store.clearAll('text')).toBe(1);
     expect(await table.countRows()).toBe(0);
+  });
+
+  it('rebuilds profile ANN index with replace=true after clearAll + reset leaves existing embedding_idx', async () => {
+    const { db, connection, store } = await migratedDb();
+    const profile = store.ensureModelProfile('text', 64, 'cfg-rebuild', 'model-rebuild');
+    insertResourceUnit(db, {
+      resourceId: 'resource-rebuild',
+      unitId: 'unit-rebuild',
+      profileId: profile.id,
+      generation: 1,
+      indexState: 'pending',
+      textState: 'indexing',
+    });
+    const makeBatch = (prefix: string) => Array.from({ length: 260 }, (_, idx) => ({
+      ...makeRow(profile.id, 'resource-rebuild', 'unit-rebuild', `${prefix}-${idx}`, 1),
+      chunk_index: idx,
+    }));
+
+    await store.writeChunks('text', makeBatch('initial'));
+    store.forgetEnsuredTable(profile.lance_table_name);
+    await store.ensureProfileReady(profile.id);
+    const table = connection.tables.get(profile.lance_table_name)!;
+    expect(table.indices.has('embedding:cosine-ivf-pq')).toBe(true);
+    expect(getProfileById(db, profile.id)!.ann_metric).toBe('cosine');
+
+    // Simulate vfs_reset_all_index_state: clearAll deletes rows but keeps Lance's existing embedding_idx.
+    expect(await store.clearAll('text')).toBe(1);
+    db.run("UPDATE vfs_index_profiles SET ann_metric = 'exact', ann_index_version = 0 WHERE id = ?1", [profile.id]);
+
+    // Write >= 256 rows again and ensure table: must pass replace=true instead of throwing already exists.
+    await store.writeChunks('text', makeBatch('rebuilt'));
+    store.forgetEnsuredTable(profile.lance_table_name);
+    await store.ensureProfileReady(profile.id);
+    expect(getProfileById(db, profile.id)!.ann_metric).toBe('cosine');
+    expect(getProfileById(db, profile.id)!.ann_index_version).toBe(1);
   });
 
   it('unit_generation_keeps_large_i64_exact_and_filters_adjacent_values', async () => {

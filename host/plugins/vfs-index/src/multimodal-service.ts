@@ -31,8 +31,9 @@ import {
   setResourceMmState, setUnitMmStateRow, setUnitIndexProfile,
 } from '../repository/index-units.ts';
 import {
-  getImageFileInfo, getSourcePreview, updateBusinessMmState,
+  getImageFileInfo, getSourcePreview, syncBusinessMmStateByResource, updateBusinessMmState,
 } from '../repository/multimodal-source.ts';
+import { getFileIdByResourceRow } from '../repository/pdf.ts';
 import { getResourceType, resolveResourceFolderId } from '../repository/index-content.ts';
 import { refreshCountsFromSegments } from '../repository/index-state.ts';
 import { inTransaction } from './indexing-content.ts';
@@ -70,6 +71,10 @@ export interface VfsMultimodalDeps {
   readonly logger?: LaneLogger;
   /** Backend events (`ctx.backendEvents`): carries `mm_index_progress`. */
   readonly events?: { emit(channel: string, payload: unknown): void };
+  /** Expands eager-truncated (2-3 page) PDF previews up to background coverage before indexing. */
+  readonly expandTruncatedPreview?: (fileId: string) => Promise<boolean>;
+  /** Re-syncs page units after an eager preview expansion adds new page blobs. */
+  readonly syncUnitsForResource?: (resourceId: string) => void;
 }
 
 export { MM_INDEX_PROGRESS_EVENT, type IndexProgressEvent };
@@ -117,6 +122,8 @@ export class VfsMultimodalService {
   private readonly readBytes: ((path: string) => Promise<Uint8Array>) | undefined;
   private readonly logger: LaneLogger | undefined;
   private readonly events: VfsMultimodalDeps['events'];
+  private readonly expandTruncatedPreview: ((fileId: string) => Promise<boolean>) | undefined;
+  private readonly syncUnitsForResource: ((resourceId: string) => void) | undefined;
 
   constructor(deps: VfsMultimodalDeps) {
     this.db = deps.db;
@@ -128,6 +135,8 @@ export class VfsMultimodalService {
     this.readBytes = deps.readBytes;
     this.logger = deps.logger;
     this.events = deps.events;
+    this.expandTruncatedPreview = deps.expandTruncatedPreview;
+    this.syncUnitsForResource = deps.syncUnitsForResource;
   }
 
   /**
@@ -210,18 +219,36 @@ export class VfsMultimodalService {
     const repos = this.requireRepositories();
     const db = this.db;
     const batchLimit = Math.min(100, Math.max(1, limit));
+    const maxRetries = repos.indexingConfig.getI32(db, 'indexing.max_retries', 3);
     const pending = repos.embeddingUnits.listPendingMm(db, batchLimit);
     const candidateIds: string[] = [];
     const seen = new Set<string>();
-    for (const unit of pending) {
-      if (seen.has(unit.resourceId)) continue;
-      seen.add(unit.resourceId);
-      candidateIds.push(unit.resourceId);
+    const addCandidate = (resourceId: string): void => {
+      if (seen.has(resourceId) || candidateIds.length >= batchLimit) return;
+      seen.add(resourceId);
+      const state = repos.indexStates.getMmIndexState(db, resourceId);
+      if (state !== null) {
+        if (state.state === 'disabled') return;
+        if (state.state === 'failed' && state.retryCount >= maxRetries) return;
+      }
+      candidateIds.push(resourceId);
+    };
+    for (const unit of pending) addCandidate(unit.resourceId);
+    if (candidateIds.length < batchLimit) {
+      for (const id of repos.indexStates.getMmPendingResources(db, batchLimit, maxRetries)) {
+        // Only claim resources that already have multimodal units waiting/retrying;
+        // brand-new PDFs before unit-sync and non-visual files must not be prematurely marked disabled.
+        const hasActionableUnit = repos.embeddingUnits.getByResource(db, id)
+          .some((unit) => unit.mmRequired && unit.imageBlobHash !== null
+            && (unit.mmState === 'pending' || unit.mmState === 'failed'));
+        if (hasActionableUnit) addCandidate(id);
+      }
     }
-    const maxRetries = repos.indexingConfig.getI32(db, 'indexing.max_retries', 3);
     const resourceIds = repos.indexStates.claimMmIndexingResources(db, candidateIds, maxRetries);
     if (resourceIds.length < candidateIds.length) {
-      this.logger?.info(
+      const log = resourceIds.length === 0 ? this.logger?.debug : this.logger?.info;
+      log?.call(
+        this.logger,
         `[VfsMultimodalService] process_pending_batch: claimed ${resourceIds.length}/${candidateIds.length} resources (rest busy, backing off, or over retry limit)`,
       );
     }
@@ -230,6 +257,19 @@ export class VfsMultimodalService {
     for (const resourceId of resourceIds) {
       const resourceType = getResourceType(db, resourceId);
       const folderId = resolveResourceFolderId(db, resourceId);
+      if (this.expandTruncatedPreview !== undefined && (resourceType === 'textbook' || resourceType === 'file')) {
+        const fileId = getFileIdByResourceRow(db, resourceId);
+        if (fileId !== null) {
+          try {
+            const expanded = await this.expandTruncatedPreview(fileId);
+            if (expanded) this.syncUnitsForResource?.(resourceId);
+          } catch (error) {
+            this.logger?.warn(
+              `[VfsMultimodalService] Eager preview expansion skipped for ${resourceId}: ${messageOf(error)}`,
+            );
+          }
+        }
+      }
       const pages: VfsMultimodalPage[] = repos.embeddingUnits.getByResource(db, resourceId)
         .filter((unit) => unit.mmRequired && unit.imageBlobHash !== null)
         .map((unit) => ({
@@ -243,22 +283,42 @@ export class VfsMultimodalService {
       try {
         // Incremental rebuild: only pages whose image changed become pending;
         // batch-level count refresh happens after the loop.
-        await this.indexResourcePagesWithOptions(
+        const result = await this.indexResourcePagesWithOptions(
           resourceId, resourceType, folderId, pages,
           { forceRebuild: false, refreshCounts: false },
+        );
+        const indexedPagesJson = result.indexed_pages > 0
+          ? JSON.stringify(pages
+            .filter((page) => !result.failed_pages.includes(page.page_index))
+            .map((page) => ({
+              page_index: page.page_index,
+              blob_hash: page.blob_hash,
+              embedding_dim: result.dimension,
+              indexing_mode: 'vl_embedding',
+              indexed_at: new Date().toISOString(),
+            })))
+          : null;
+        syncBusinessMmStateByResource(
+          db, resourceId, resourceType,
+          result.indexed_pages > 0 ? 'indexed' : 'disabled',
+          indexedPagesJson, result.dimension, repos,
         );
         success += 1;
       } catch (error) {
         failed += 1;
+        const errMessage = messageOf(error);
         this.logger?.warn(
-          `[VfsMultimodalService] Pending resource ${resourceId} failed: ${messageOf(error)}`,
+          `[VfsMultimodalService] Pending resource ${resourceId} failed: ${errMessage}`,
         );
         // Most failure paths already wrote failed/pending; recover resources
         // still stuck in `indexing` from the claim.
         const state = repos.indexStates.getMmIndexState(db, resourceId);
         if (state?.state === 'indexing') {
-          repos.indexStates.markMmFailed(db, resourceId, messageOf(error));
+          repos.indexStates.markMmFailed(db, resourceId, errMessage);
         }
+        syncBusinessMmStateByResource(
+          db, resourceId, resourceType, 'failed', errMessage, 0, repos,
+        );
       }
     }
     if (success > 0 || failed > 0) {
@@ -578,11 +638,26 @@ export class VfsMultimodalService {
     this.logger?.info(
       `[VfsMultimodalService] index_resource_by_source: type=${sourceType}, id=${sourceId}`,
     );
-    const source = getSourcePreview(this.db, sourceType, sourceId);
+    let source = getSourcePreview(this.db, sourceType, sourceId);
     if (source.resourceId === null) {
       throw new Error(`Resource not found: ${sourceType}:${sourceId}`);
     }
     const resourceId = source.resourceId;
+    if (this.expandTruncatedPreview !== undefined
+      && sourceType !== 'exam'
+      && sourceType !== 'image'
+      && source.previewJson !== null) {
+      try {
+        const expanded = await this.expandTruncatedPreview(sourceId);
+        if (expanded) {
+          source = getSourcePreview(this.db, sourceType, sourceId);
+        }
+      } catch (error) {
+        this.logger?.warn(
+          `[VfsMultimodalService] Eager preview expansion failed for ${sourceId}: ${messageOf(error)}`,
+        );
+      }
+    }
 
     let pages: VfsMultimodalPage[] = [];
     if (source.previewJson !== null) {
@@ -673,13 +748,19 @@ export class VfsMultimodalService {
     } catch (error) {
       const retryable = error instanceof MultimodalAssignmentChangedError;
       const message = messageOf(error);
+      const repos = this.requireRepositories();
+      // Avoid double-incrementing `mm_index_retry_count` when `indexResourcePagesWithOptions`
+      // already transitioned the resource row to `failed`.
+      const alreadyMarkedFailed = !retryable
+        && repos.indexStates.getMmIndexState(this.db, resourceId)?.state === 'failed';
       updateBusinessMmState(
         this.db, sourceType, sourceId,
         retryable ? 'pending' : 'failed',
         retryable ? null : message,
         0,
         0,
-        this.requireRepositories(),
+        repos,
+        { updateResourceState: !alreadyMarkedFailed },
       );
       progress?.(progressEvent(sourceType, sourceId, pages.length, retryable ? 'pending' : 'failed', message, 0, 0, 0));
       throw error;

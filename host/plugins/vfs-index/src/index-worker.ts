@@ -28,6 +28,7 @@ export interface VfsIndexWorkerDeps {
   prepareUnitsWithoutEmbedding(limit: number): number;
   drainLanceOrphanQueue(limit: number): Promise<number>;
   multimodalConfigured(): Promise<boolean>;
+  reviveMmConfigBlocked?: () => number;
   processMultimodalBatch(batchSize: number): Promise<[number, number]>;
   maybeOptimizeAll(): Promise<number>;
   /** Optional grace delay before the first tick so background indexing never contends with initial UI hydration. */
@@ -60,6 +61,7 @@ export class VfsIndexWorker {
   private lastRun: number | null = null;
   private lastUnconfiguredLog: number | null = null;
   private embeddingWasConfigured: boolean | null = null;
+  private multimodalWasConfigured: boolean | null = null;
 
   constructor(deps: VfsIndexWorkerDeps) {
     this.deps = deps;
@@ -206,6 +208,17 @@ export class VfsIndexWorker {
     let multimodal = false;
     try { multimodal = await deps.multimodalConfigured(); }
     catch { multimodal = false; }
+    if (multimodal && this.multimodalWasConfigured !== true && deps.reviveMmConfigBlocked !== undefined) {
+      try {
+        const revived = deps.reviveMmConfigBlocked();
+        if (revived > 0) {
+          deps.logger?.info(`[VfsIndexWorker] Multimodal embedding available; revived ${revived} config-blocked resources`);
+        }
+      } catch (error) {
+        deps.logger?.warn(`[VfsIndexWorker] Failed to revive config-blocked multimodal resources: ${messageOf(error)}`);
+      }
+    }
+    this.multimodalWasConfigured = multimodal;
     if (multimodal) {
       try {
         const [success, failed] = await deps.processMultimodalBatch(config.batchSize);
