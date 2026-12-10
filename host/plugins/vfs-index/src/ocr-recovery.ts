@@ -22,6 +22,10 @@ import {
   getProcessingProgressJson, setProcessingProgressJson, updateOcrPagesJsonRow,
 } from '../repository/pdf.ts';
 import { joinOcrPagesText, parseOcrPagesJson } from './indexing-content.ts';
+import {
+  findMissingOcrPages, ocrPageKey, ocrPageText,
+  parseStoredOcrState, sortStoredOcrPages, type StoredOcrPage,
+} from './pdf-ocr-merge.ts';
 import { processingProgressSnapshot, serializeProcessingProgress, tryParseProcessingProgress } from './pdf-processing.ts';
 import { decodePreviewJson, type PreviewJson } from './pdf-preview.ts';
 import type { PdfOcrProvider } from './pdf-runtime.ts';
@@ -148,26 +152,27 @@ export class VfsOcrRecovery implements OcrRecovery {
       return null;
     }
 
-    // Concurrency guard: the upload pipeline may have finished first.
+    // Concurrency guard: the upload pipeline may have finished first, or a previous
+    // truncated preview may have OCR'd only a subset of the now-expanded pages.
     const existing = file.ocrPagesJson ?? getFileOcrPagesById(this.db, file.id);
-    if (existing !== null) {
-      const pages = parseOcrPagesJson(existing);
-      if (hasValidOcrPages(pages)) {
-        const joined = joinOcrPagesText(pages, '第', '页');
-        if (joined !== null && joined !== '') {
-          this.cacheResourceOcrText(resource.id, joined, 'ifEmpty');
-          return joined;
-        }
-      }
-      this.logger?.info(
-        `[try_auto_ocr_pdf_pages] Existing ocr_pages_json for file ${file.id} could not be parsed into text, will re-OCR`,
-      );
-    }
+    const existingPages = existing !== null ? parseOcrPagesJson(existing) : [];
+    const existingHasValidText = existing !== null && hasValidOcrPages(existingPages);
+    const existingJoined = existingHasValidText ? joinOcrPagesText(existingPages, '第', '页') : null;
+    const existingOcrState = parseStoredOcrState(existing);
+    const existingOcrMap = existingOcrState.pages;
 
     if (file.mimeType !== null && file.mimeType.startsWith('image/')) {
+      if (existingJoined !== null && existingJoined !== '') {
+        this.cacheResourceOcrText(resource.id, existingJoined, 'ifEmpty');
+        return existingJoined;
+      }
       return this.recoverSingleImage(resource, file);
     }
     if (file.mimeType !== null && file.mimeType !== 'application/pdf') {
+      if (existingJoined !== null && existingJoined !== '') {
+        this.cacheResourceOcrText(resource.id, existingJoined, 'ifEmpty');
+        return existingJoined;
+      }
       this.logger?.info(
         `[try_auto_ocr_pdf_pages] File ${resource.id} has unsupported MIME type (${file.mimeType}), skipping OCR`,
       );
@@ -175,6 +180,10 @@ export class VfsOcrRecovery implements OcrRecovery {
     }
 
     if (file.previewJson === null || rustTrim(file.previewJson) === '') {
+      if (existingJoined !== null && existingJoined !== '') {
+        this.cacheResourceOcrText(resource.id, existingJoined, 'ifEmpty');
+        return existingJoined;
+      }
       this.logger?.info(
         `[try_auto_ocr_pdf_pages] No preview_json for file ${file.id} (resource ${resource.id}), cannot OCR without rendered pages`,
       );
@@ -185,38 +194,71 @@ export class VfsOcrRecovery implements OcrRecovery {
       preview = decodePreviewJson(file.previewJson);
     } catch (error) {
       if (!(error instanceof JsonSyntaxError)) throw error;
+      if (existingJoined !== null && existingJoined !== '') {
+        this.cacheResourceOcrText(resource.id, existingJoined, 'ifEmpty');
+        return existingJoined;
+      }
       throw new Error(`Failed to parse preview_json for file ${file.id}: ${error.message}`);
     }
     if (preview.pages.length === 0) {
+      if (existingJoined !== null && existingJoined !== '') {
+        this.cacheResourceOcrText(resource.id, existingJoined, 'ifEmpty');
+        return existingJoined;
+      }
       this.logger?.info(`[try_auto_ocr_pdf_pages] preview_json has 0 pages for file ${file.id}, skipping`);
       return null;
     }
+
+    const missingPages = findMissingOcrPages(preview.pages, existingOcrMap, existingOcrState.coveredPages);
+    if (existingHasValidText && missingPages.length === 0) {
+      if (existingJoined !== null && existingJoined !== '') {
+        this.cacheResourceOcrText(resource.id, existingJoined, 'ifEmpty');
+        return existingJoined;
+      }
+    }
+    if (existing !== null && !existingHasValidText && existingOcrMap.size === 0) {
+      this.logger?.info(
+        `[try_auto_ocr_pdf_pages] Existing ocr_pages_json for file ${file.id} could not be parsed into text, will re-OCR`,
+      );
+    }
+
     if (!(await this.provider.available())) {
       this.logger?.warn(
         `[try_auto_ocr_pdf_pages] OCR 模型未配置或不可用，跳过资源 ${resource.id} 的自动 OCR`,
       );
+      if (existingJoined !== null && existingJoined !== '') {
+        this.cacheResourceOcrText(resource.id, existingJoined, 'ifEmpty');
+        return existingJoined;
+      }
       return null;
     }
 
     const totalPages = preview.pages.length;
+    const pagesToOcr = existingOcrMap.size > 0 ? missingPages : preview.pages;
+    if (pagesToOcr.length === 0) {
+      return existingJoined;
+    }
     this.logger?.info(
-      `[try_auto_ocr_pdf_pages] Starting auto-OCR for resource ${resource.id} (file=${file.id}, ${totalPages} pages)`,
+      existingOcrMap.size > 0
+        ? `[try_auto_ocr_pdf_pages] Starting incremental auto-OCR for resource ${resource.id} (file=${file.id}, ${pagesToOcr.length} new pages out of ${totalPages})`
+        : `[try_auto_ocr_pdf_pages] Starting auto-OCR for resource ${resource.id} (file=${file.id}, ${totalPages} pages)`,
     );
     emit({
       type: 'auto_ocr_started',
       resourceId: resource.id,
       fileId: file.id,
-      totalPages,
-      message: `开始自动 OCR (${totalPages} 页)...`,
+      totalPages: pagesToOcr.length,
+      message: `开始自动 OCR (${pagesToOcr.length} 页)...`,
     });
 
-    const pageInputs = preview.pages.map((page) => ({
+    const pageInputs = pagesToOcr.map((page) => ({
       pageIndex: page.pageIndex,
       blobHash: page.blobHash,
       mimeType: page.mimeType,
     }));
-    const results: OcrPageResult[] = [];
+    const mergedMap = new Map<string, StoredOcrPage>(existingOcrMap);
     const failures: string[] = [];
+    let newSucceededCount = 0;
     let completed = 0;
     let cursor = 0;
 
@@ -225,7 +267,6 @@ export class VfsOcrRecovery implements OcrRecovery {
         const current = pageInputs[cursor];
         cursor += 1;
         if (current === undefined) return;
-        let blocks: OcrPageResult['blocks'] | null = null;
         try {
           const blobPath = this.blobPath(current.blobHash);
           if (blobPath === null) {
@@ -233,38 +274,45 @@ export class VfsOcrRecovery implements OcrRecovery {
           }
           const bytes = await this.readBytes(blobPath);
           const pageText = rustTrim(await this.recognize(current.mimeType, bytes));
-          if (pageText !== '') {
-            blocks = [{
-              text: pageText,
-              bbox: { x: 0, y: 0, width: 1, height: 1 },
-            }];
-          }
+          mergedMap.set(ocrPageKey(current.pageIndex), {
+            pageIndex: current.pageIndex,
+            blocks: pageText === ''
+              ? []
+              : [{
+                text: pageText,
+                bbox: { x: 0, y: 0, width: 1, height: 1 },
+              }],
+          });
+          newSucceededCount += 1;
         } catch (error) {
           failures.push(messageOf(error));
           this.logger?.warn(
             `[try_auto_ocr_pdf_pages] OCR failed for page ${current.pageIndex} of resource ${resource.id}: ${messageOf(error)}`,
           );
         }
-        if (blocks !== null) results.push({ page_index: current.pageIndex, blocks });
         completed += 1;
         emit({
           type: 'auto_ocr_page',
           resourceId: resource.id,
           fileId: file.id,
           currentPage: completed,
-          totalPages,
-          successCount: completed,
-          percent: totalPages > 0 ? Math.floor((completed / totalPages) * 100) : 0,
-          message: `自动 OCR 进度: ${completed}/${totalPages} 页`,
+          totalPages: pageInputs.length,
+          successCount: newSucceededCount,
+          percent: pageInputs.length > 0 ? Math.floor((completed / pageInputs.length) * 100) : 0,
+          message: `自动 OCR 进度: ${completed}/${pageInputs.length} 页`,
         });
       }
     };
     await Promise.all(Array.from(
-      { length: Math.min(AUTO_OCR_CONCURRENCY, totalPages) }, () => worker(),
+      { length: Math.min(AUTO_OCR_CONCURRENCY, pageInputs.length) }, () => worker(),
     ));
 
-    results.sort((left, right) => left.page_index < right.page_index ? -1 : left.page_index > right.page_index ? 1 : 0);
-    const successCount = results.length;
+    const mergedPages = sortStoredOcrPages(mergedMap.values());
+    const results: OcrPageResult[] = mergedPages.map((page) => ({
+      page_index: page.pageIndex,
+      blocks: page.blocks,
+    }));
+    const successCount = newSucceededCount;
     const failedCount = failures.length;
 
     if (successCount === 0) {
@@ -275,22 +323,29 @@ export class VfsOcrRecovery implements OcrRecovery {
         success: false,
         successCount: 0,
         failCount: failedCount,
-        totalPages,
-        message: `自动 OCR 失败: 所有 ${totalPages} 页均识别失败`,
+        totalPages: pageInputs.length,
+        message: `自动 OCR 失败: 所有 ${pageInputs.length} 页均识别失败`,
       });
-      return null;
+      if (existingJoined !== null && existingJoined !== '') {
+        this.cacheResourceOcrText(resource.id, existingJoined, 'ifEmpty');
+      }
+      return existingJoined;
     }
 
+    const totalPagesStored = totalPages;
     const json = JSON as typeof JSON & { rawJSON(value: string): unknown };
     const ocrJson = JSON.stringify({
-      total_pages: totalPages,
+      total_pages: totalPagesStored,
+      covered_pages: totalPages,
       pages: results,
       completed_at: new Date().toISOString(),
     }, (_key, value: unknown) => typeof value === 'bigint' ? json.rawJSON(value.toString()) : value);
-    updateOcrPagesJsonRow(this.db, file.id, ocrJson);
+    if (successCount > 0) {
+      updateOcrPagesJsonRow(this.db, file.id, ocrJson);
+    }
 
-    const combinedText = results
-      .map((page) => page.blocks.map((block) => block.text).join('\n'))
+    const combinedText = mergedPages
+      .map((page) => ocrPageText(page))
       .filter((value) => rustTrim(value) !== '')
       .join('\n\n');
     if (combinedText !== '') {
@@ -300,7 +355,7 @@ export class VfsOcrRecovery implements OcrRecovery {
     this.markOcrReady(file.id);
 
     this.logger?.info(
-      `[try_auto_ocr_pdf_pages] OCR completed for resource ${resource.id}: ${successCount} success, ${failedCount} failed out of ${totalPages} pages`,
+      `[try_auto_ocr_pdf_pages] OCR completed for resource ${resource.id}: ${successCount} success, ${failedCount} failed out of ${pageInputs.length} pages (total cached=${mergedPages.length}/${totalPages})`,
     );
     emit({
       type: 'auto_ocr_completed',
@@ -309,9 +364,9 @@ export class VfsOcrRecovery implements OcrRecovery {
       success: true,
       successCount,
       failCount: failedCount,
-      totalPages,
+      totalPages: pageInputs.length,
       textLength: utf8ByteLength(combinedText),
-      message: `自动 OCR 完成: ${successCount}/${totalPages} 页成功`,
+      message: `自动 OCR 完成: ${successCount}/${pageInputs.length} 页成功`,
     });
     return combinedText === '' ? null : combinedText;
   }

@@ -461,7 +461,7 @@ export class PdfProcessingService {
     if (this.runtime === undefined) {
       throw new PdfServiceError('PDF preview backfill requires F7 pdfium');
     }
-    return this.runtime.backfillMissingPreviews(5, {
+    return this.runtime.backfillMissingPreviews(50, {
       signal: this.lifetime.signal,
       track: (task) => {
         this.tasks.add(task);

@@ -269,10 +269,20 @@ export function contentHashChanged(db: SqlExecutor, resourceId: string): boolean
 export function hasLegacyUnpagedPdf(db: SqlExecutor, resourceId: string): boolean {
   return Number(db.pluck<unknown>(
     `SELECT COUNT(*) > 0 FROM files
-     WHERE resource_id = ?1 AND COALESCE(page_count, 0) > 1
+     WHERE (resource_id = ?1 OR id = (SELECT source_id FROM resources WHERE id = ?1))
+       AND COALESCE(page_count, 0) > 1
        AND extracted_text IS NOT NULL AND instr(extracted_text, char(12)) = 0`,
     [resourceId],
   ) ?? 0) !== 0;
+}
+
+export function countTextSegmentsForResource(db: SqlExecutor, resourceId: string): number {
+  return Number(db.pluck<unknown>(
+    `SELECT COUNT(*) FROM vfs_index_segments s
+     JOIN vfs_index_units u ON s.unit_id = u.id
+     WHERE u.resource_id = ?1 AND s.modality = 'text'`,
+    [resourceId],
+  ) ?? 0);
 }
 
 export function hasMediaTranscript(db: SqlExecutor, resourceId: string): boolean {

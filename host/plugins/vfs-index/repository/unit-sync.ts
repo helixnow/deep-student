@@ -37,7 +37,7 @@ function nullableInteger(value: unknown): number | null {
  * `indexing.rs:2093-2103`.
  */
 export function needsLegacyPdfReextract(input: UnitBuildInput): boolean {
-  return (input.resourceType === 'file' || input.resourceType === 'image')
+  return (input.resourceType === 'file' || input.resourceType === 'image' || input.resourceType === 'textbook')
     && input.extractedText !== null
     && input.extractedText !== undefined
     && input.blobHash !== null
@@ -48,13 +48,21 @@ export function needsLegacyPdfReextract(input: UnitBuildInput): boolean {
     && !input.extractedText.includes(PDF_PAGE_SEPARATOR);
 }
 
-/** `media_index.rs::file_id_for_resource`: `files.id` for a `res_*` resource. */
+/** `media_index.rs::file_id_for_resource`: `files.id` for a `res_*` resource (falls back to `resources.source_id`). */
 export function getFileIdForResource(db: SqlExecutor, resourceId: string): string | null {
   const value = db.pluck<unknown>(
     'SELECT id FROM files WHERE resource_id = ?1 LIMIT 1',
     [resourceId],
   );
-  return value === null || value === undefined ? null : text(value);
+  if (value !== null && value !== undefined) return text(value);
+  const bySource = db.pluck<unknown>(
+    `SELECT f.id FROM files f
+     JOIN resources r ON r.source_id = f.id
+     WHERE r.id = ?1
+     LIMIT 1`,
+    [resourceId],
+  );
+  return bySource === null || bySource === undefined ? null : text(bySource);
 }
 
 /**
@@ -124,12 +132,19 @@ export function getIndexingUnitSource(
   const resource = getFullResource(db, resourceId);
   if (resource === undefined) return undefined;
 
-  if (resource.resourceType === 'file' || resource.resourceType === 'image') {
-    const row = db.get<Row>(
+  if (resource.resourceType === 'file' || resource.resourceType === 'image' || resource.resourceType === 'textbook') {
+    let row = db.get<Row>(
       `SELECT blob_hash, page_count, extracted_text, preview_json, ocr_pages_json
        FROM files WHERE resource_id = ?1`,
       [resourceId],
     );
+    if (row === undefined && resource.sourceId !== null) {
+      row = db.get<Row>(
+        `SELECT blob_hash, page_count, extracted_text, preview_json, ocr_pages_json
+         FROM files WHERE id = ?1`,
+        [resource.sourceId],
+      );
+    }
     return {
       resourceId,
       resourceType: resource.resourceType,

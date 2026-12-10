@@ -40,6 +40,7 @@ export interface EmbeddingDeps {
   readonly indexing: VfsIndexingApi;
   readonly search: VfsSearchApi;
   readonly lance: VfsLanceStore;
+  readonly pdf?: Pick<VfsIndexService['pdf'], 'backfillMissingPreviews'>;
   readonly settings: SettingsStore;
   readonly llm?: EmbeddingLlm;
   readonly embeddingModels?: LlmEmbeddingModels;
@@ -572,6 +573,13 @@ export function setIndexingConfig(deps: EmbeddingDeps, key: string, value: strin
   deps.log.info('[VFS::handlers] vfs_set_indexing_config: %s=%s', key, value);
   try {
     deps.repos.indexingConfig.setConfig(deps.conn(), key, value);
+    if (key === 'indexing.pdf_preview_max_pages') {
+      try {
+        deps.pdf?.backfillMissingPreviews();
+      } catch (backfillError) {
+        deps.log.warn('[VFS::handlers] PDF preview backfill after config change failed: %s', messageOf(backfillError));
+      }
+    }
     return null;
   } catch (error) {
     return fail(error);

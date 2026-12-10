@@ -41,14 +41,18 @@ export function allIndexStatus(db: SqlExecutor, args: IndexStatusArgs, log: Cont
     statsWhere.push('fi.folder_id=?'); listWhere.push('fi.folder_id=?');
     statsParams.push(args.folderId); listParams.push(args.folderId);
   }
-  const count = hasUnits ? 'COALESCE(sa.segment_count,0)' : '0';
+  const count = hasUnits ? 'COALESCE(sa.text_segment_count,0)' : '0';
+  const textDim = hasUnits ? 'sa.first_text_embedding_dim' : 'NULL';
   const dim = hasUnits ? 'sa.first_embedding_dim' : 'NULL';
   const mode = hasUnits ? `CASE WHEN COALESCE(sa.has_text_seg,0)=1 AND COALESCE(sa.has_mm_seg,0)=1 THEN 'both'
     WHEN COALESCE(sa.has_text_seg,0)=1 THEN 'text' WHEN COALESCE(sa.has_mm_seg,0)=1 THEN 'multimodal' ELSE NULL END` : 'NULL';
   const unitCtes = hasUnits ? `unit_agg AS (
     SELECT resource_id, COALESCE(SUM(CASE WHEN text_source='native' THEN text_chunk_count ELSE 0 END),0) AS native_chunks,
     COALESCE(SUM(CASE WHEN text_source='ocr' THEN text_chunk_count ELSE 0 END),0) AS ocr_chunks FROM vfs_index_units GROUP BY resource_id),
-    seg_agg AS (SELECT u.resource_id,COUNT(*) AS segment_count, MIN(s.embedding_dim) AS first_embedding_dim,
+    seg_agg AS (SELECT u.resource_id,
+    SUM(CASE WHEN s.modality='text' THEN 1 ELSE 0 END) AS text_segment_count,
+    MIN(CASE WHEN s.modality='text' THEN s.embedding_dim END) AS first_text_embedding_dim,
+    MIN(s.embedding_dim) AS first_embedding_dim,
     MAX(CASE WHEN s.modality='text' THEN 1 ELSE 0 END) AS has_text_seg,
     MAX(CASE WHEN s.modality='multimodal' THEN 1 ELSE 0 END) AS has_mm_seg
     FROM vfs_index_segments s JOIN vfs_index_units u ON s.unit_id=u.id GROUP BY u.resource_id),` : '';
@@ -78,7 +82,7 @@ export function allIndexStatus(db: SqlExecutor, args: IndexStatusArgs, log: Cont
       WHEN r.type='exam' THEN COALESCE(LENGTH(ei.preview_json),0) ELSE 0 END AS ocrCount,
     COALESCE(r.index_state,'pending') AS textIndexState,r.indexed_at AS textIndexedAt,r.index_error AS textIndexError,
     ${count} AS textChunkCount,${hasUnits ? 'COALESCE(ua.native_chunks,0)' : '0'} AS nativeTextChunkCount,
-    ${hasUnits ? 'COALESCE(ua.ocr_chunks,0)' : '0'} AS ocrTextChunkCount,${dim} AS textEmbeddingDim,
+    ${hasUnits ? 'COALESCE(ua.ocr_chunks,0)' : '0'} AS ocrTextChunkCount,${textDim} AS textEmbeddingDim,
     CASE WHEN COALESCE(r.index_state,'pending')='indexed' AND ${count}>0 THEN 'lance'
       WHEN COALESCE(r.index_state,'pending')='indexed' THEN 'sqlite' ELSE NULL END AS textIndexSource,
     CASE

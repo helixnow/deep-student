@@ -645,11 +645,11 @@ export class VfsMultimodalService {
     const resourceId = source.resourceId;
     if (this.expandTruncatedPreview !== undefined
       && sourceType !== 'exam'
-      && sourceType !== 'image'
-      && source.previewJson !== null) {
+      && sourceType !== 'image') {
       try {
         const expanded = await this.expandTruncatedPreview(sourceId);
         if (expanded) {
+          this.syncUnitsForResource?.(resourceId);
           source = getSourcePreview(this.db, sourceType, sourceId);
         }
       } catch (error) {

@@ -9,7 +9,8 @@ import { createLifecycleLanceStore, VfsLanceDisabled } from './src/lance-disable
 import { LegacyKbStore } from './src/legacy-kb-store.ts';
 import { LifecycleLanceEngine } from './src/lance-engine.ts';
 import {
-  createIndexingServices, createPdfRuntime, createRetrievalService, optionalService, resolveVfsLanceBase,
+  createIndexingServices, createPdfRuntime, createRetrievalService, optionalService,
+  pdfOcrConfig, resolveVfsLanceBase, syncUnitsAfterPreviewExpansion,
 } from './src/runtime-adapter.ts';
 import { PdfProcessingService } from './src/pdf-service.ts';
 import { VfsUnitIndexService } from './src/unit-sync-service.ts';
@@ -179,12 +180,8 @@ export default definePlugin<VfsIndexPluginConfig>({
     pdfRuntime = createPdfRuntime(ctx, storage, () => indexing.indexing, (resourceId) => {
       try {
         const repos = optionalService<VfsReposService>(ctx, 'vfsRepo');
-        const prevTextState = repos?.indexStates.getIndexState(vfsDb, resourceId);
-        unitIndex.syncResourceUnitsForResource(resourceId);
-        // Expanding page images must not force an already-indexed text track back to pending.
-        if (prevTextState?.state === 'indexed') {
-          repos?.indexStates.setIndexState(vfsDb, resourceId, 'indexed', prevTextState.hash, prevTextState.error);
-        }
+        const threshold = pdfOcrConfig(ctx).pdfTextThreshold;
+        syncUnitsAfterPreviewExpansion(vfsDb, unitIndex, repos, resourceId, threshold);
         const mmState = repos?.indexStates.getMmIndexState(vfsDb, resourceId);
         if (mmState !== null && mmState !== undefined && mmState.state !== 'disabled' && mmState.state !== 'indexing') {
           repos?.indexStates.setMmIndexState(vfsDb, resourceId, 'pending', null);

@@ -1,5 +1,12 @@
 /** PdfPreviewJson/PdfPagePreview serde projection (vfs/types.rs:2849-2897). */
-import { JsonReader, JsonSyntaxError } from '../../../platform/util/portable.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { JsonReader, JsonSyntaxError, rustTrim } from '../../../platform/util/portable.ts';
+import { getConfig } from '../repository/index-state.ts';
+
+export const PDF_PREVIEW_MAX_PAGES_CONFIG_KEY = 'indexing.pdf_preview_max_pages';
+/** `0` means unlimited (cover the PDF's full page count, up to `PDF_PREVIEW_HARD_CEILING`). */
+export const DEFAULT_PDF_PREVIEW_MAX_PAGES = 0;
+export const PDF_PREVIEW_HARD_CEILING = 65_535;
 
 export interface PreviewPage {
   pageIndex: number | bigint;
@@ -131,4 +138,36 @@ export function serializePreviewJson(preview: PreviewJson): string {
   return JSON.stringify({ ...preview,
     isTruncated: preview.isTruncated ?? false, maxRenderedPages: preview.maxRenderedPages ?? 0,
   }, (_key, value: unknown) => typeof value === 'bigint' ? json.rawJSON(value.toString()) : value);
+}
+
+export function readPdfPreviewMaxPages(db: SqlExecutor): number {
+  const raw = getConfig(db, PDF_PREVIEW_MAX_PAGES_CONFIG_KEY);
+  if (raw === null) return DEFAULT_PDF_PREVIEW_MAX_PAGES;
+  const trimmed = rustTrim(raw);
+  if (trimmed === '' || trimmed.toLowerCase() === 'all') return 0;
+  if (/^\d+$/.test(trimmed)) {
+    const parsed = Number(trimmed);
+    if (parsed === 0) return 0;
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      return Math.min(parsed, PDF_PREVIEW_HARD_CEILING);
+    }
+  }
+  return DEFAULT_PDF_PREVIEW_MAX_PAGES;
+}
+
+export function effectivePreviewPageTarget(totalPages: number | bigint, configuredMax: number): number {
+  const total = typeof totalPages === 'bigint' ? Number(totalPages) : Math.floor(totalPages);
+  if (!Number.isFinite(total) || total <= 0) return 0;
+  return configuredMax > 0
+    ? Math.min(total, configuredMax, PDF_PREVIEW_HARD_CEILING)
+    : Math.min(total, PDF_PREVIEW_HARD_CEILING);
+}
+
+export function needsPreviewExpansion(
+  preview: PreviewJson,
+  totalPages: number | bigint,
+  configuredMax: number,
+): boolean {
+  const target = effectivePreviewPageTarget(totalPages, configuredMax);
+  return target > 0 && preview.pages.length < target;
 }

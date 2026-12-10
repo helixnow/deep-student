@@ -498,7 +498,24 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
     const reusedImage = existing.mimeType?.startsWith('image/') ?? false;
     let needsProcessing = false;
     if (reusedPdf) {
-      if (existing.previewJson !== undefined) needsProcessing = pdfPreviewNeedsCompression(existing.previewJson);
+      if (existing.previewJson === undefined || existing.previewJson === null) {
+        needsProcessing = true;
+      } else {
+        needsProcessing = pdfPreviewNeedsCompression(existing.previewJson);
+        if (!needsProcessing) {
+          try {
+            const parsed = JSON.parse(existing.previewJson) as { isTruncated?: unknown; pages?: unknown };
+            if (parsed.isTruncated === true
+              || (typeof existing.pageCount === 'number'
+                && Array.isArray(parsed.pages)
+                && parsed.pages.length < existing.pageCount)) {
+              needsProcessing = true;
+            }
+          } catch (parseError) {
+            log.debug('[VFS::handlers] Reused PDF preview_json parse skipped for %s: %s', existing.id, message(parseError));
+          }
+        }
+      }
     } else if (reusedImage) {
       needsProcessing = imageNeedsCompression(repos, conn, blobsDir, existing.id);
     }

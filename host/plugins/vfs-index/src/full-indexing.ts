@@ -27,6 +27,7 @@ import {
   hasLegacyUnpagedPdf, hasMediaTranscript, listOrphanQueueEntries,
   listPrepareCandidateStamps, recoverStuckIndexingRows, updateOrphanRetry,
 } from '../repository/index-content.ts';
+import { getFileIdByResourceRow } from '../repository/pdf.ts';
 import {
   MODALITY_MULTIMODAL, MODALITY_TEXT,
   ensurePrimaryUnit, getFullResource, getNoteFolderId, getNoteRecord, getUnitsByResource,
@@ -90,6 +91,7 @@ export class VfsFullIndexingService {
   private readonly events: IndexEventSink | undefined;
   private readonly unitSync: IndexUnitSync | undefined;
   private readonly ocrRecovery: OcrRecovery | undefined;
+  private readonly expandTruncatedPreview: ((fileId: string) => Promise<boolean>) | undefined;
   private readonly questionRepo: QuestionRepository | undefined;
   private readonly mediaIndex: VfsFullIndexingDeps['mediaIndex'];
   private readonly logger: LaneLogger | undefined;
@@ -104,6 +106,7 @@ export class VfsFullIndexingService {
     this.events = deps.events;
     this.unitSync = deps.unitSync;
     this.ocrRecovery = deps.ocrRecovery;
+    this.expandTruncatedPreview = deps.expandTruncatedPreview;
     this.questionRepo = deps.questionRepo;
     this.mediaIndex = deps.mediaIndex;
     this.logger = deps.logger;
@@ -170,6 +173,22 @@ export class VfsFullIndexingService {
     recoverOcr = true,
   ): Promise<[number, number]> {
     const db = this.db;
+    let previewExpanded = false;
+    const initialResource = getFullResource(db, resourceId);
+    if (this.expandTruncatedPreview !== undefined
+      && initialResource !== undefined
+      && (initialResource.resourceType === 'textbook' || initialResource.resourceType === 'file')) {
+      const fileId = getFileIdByResourceRow(db, resourceId);
+      if (fileId !== null) {
+        try {
+          previewExpanded = await this.expandTruncatedPreview(fileId);
+        } catch (error) {
+          this.logger?.warn(
+            `[VfsFullIndexingService] Preview expansion skipped for ${resourceId}: ${messageOf(error)}`,
+          );
+        }
+      }
+    }
     const existingUnits = getUnitsByResource(db, resourceId);
     const hasValidUnits = existingUnits.some(
       (unit) => unit.textContent !== null || unit.imageBlobHash !== null,
@@ -194,8 +213,8 @@ export class VfsFullIndexingService {
     // Rust exam units never carry text or images, so `has_valid_units` is always false and
     // indexing.rs:2299 re-syncs exams every time. Exam units carry text here
     // (RUST-FIX(RF-W04-exam-unit-canonical-text)), so keep that re-sync explicitly.
-    const examResource = getFullResource(db, resourceId)?.resourceType === 'exam';
-    if (!(hasValidUnits && !contentChanged && !hasPendingTextUnit
+    const examResource = initialResource?.resourceType === 'exam';
+    if (!(hasValidUnits && !contentChanged && !hasPendingTextUnit && !previewExpanded
       && !legacyUnpagedPdf && !mediaTranscript && !examResource)) {
       try {
         await this.syncResourceToUnitsAsync(resourceId);
@@ -273,21 +292,37 @@ export class VfsFullIndexingService {
       }
     }
 
-    if (!vectorAvailable) {
-      if (ocrRecovered) {
-        try { await this.syncResourceToUnitsAsync(resourceId); }
-        catch (error) {
-          if (!(error instanceof UnsupportedIndexResourceTypeError)) {
-            this.logger?.warn(`[VfsFullIndexingService] Lexical ledger re-sync after OCR failed for ${resourceId}: ${messageOf(error)}`);
-          }
+    if (ocrRecovered) {
+      try { await this.syncResourceToUnitsAsync(resourceId); }
+      catch (error) {
+        if (!(error instanceof UnsupportedIndexResourceTypeError)) {
+          this.logger?.warn(`[VfsFullIndexingService] Unit re-sync after OCR failed for ${resourceId}: ${messageOf(error)}`);
         }
       }
+    }
+
+    if (!vectorAvailable) {
       this.logger?.debug(`[VfsFullIndexingService] Vector index not compiled in; text ledger refreshed for ${resourceId}`);
       return [0, 0];
     }
 
+    // Repair any corrupted `text_state = 'indexed'` units that have 0 text segments
+    // (e.g. after historical unit truncation or crash), so incremental indexing rebuilds them.
+    if (vfsTableOwners(db) !== undefined) {
+      for (const unit of getUnitsByResource(db, resourceId)) {
+        if (unit.textRequired && unit.textState === 'indexed' && this.unitTextSegmentRowIds(unit.id).length === 0) {
+          this.setAdditionalUnitStateBestEffort(unit.id, 'pending', null);
+        }
+      }
+    }
+
+    const unitsAfterSync = getUnitsByResource(db, resourceId);
+    const otherUnitsRequireText = unitsAfterSync.some((unit) => unit.unitIndex > 0 && unit.textRequired);
+
     if (!hasValidText(content, 1)) {
-      await this.clearEmptyTextIndex(resourceId);
+      if (!otherUnitsRequireText) {
+        await this.clearEmptyTextIndex(resourceId);
+      }
       const reason = emptyContentReason(resource.resourceType);
       setIndexState(db, resourceId, INDEX_STATE_INDEXED, resource.hash, reason);
       // RUST-FIX(RF-W04-empty-text-additional-units-folder): indexing.rs:2535 passes `None` here (its
@@ -295,7 +330,9 @@ export class VfsFullIndexingService {
       const additionalIndexed = await this.indexAdditionalPendingTextUnits(
         resourceId, resource.resourceType, resolvedFolderId,
       );
-      if (additionalIndexed > 0) {
+      const hasAnyTextSegments = additionalIndexed > 0
+        || (vfsTableOwners(db) !== undefined && this.activeTextSegmentRowIds(resourceId).length > 0);
+      if (hasAnyTextSegments) {
         markIndexed(db, resourceId, resource.hash);
         if (refreshCounts) {
           try { refreshCountsFromSegments(db); }
@@ -308,19 +345,46 @@ export class VfsFullIndexingService {
     }
 
     let primaryContent = content!;
-    const perPageUnits = (() => {
-      const units = getUnitsByResource(db, resourceId);
-      const textUnits = units.filter(
+    const hasPerPageUnits = (() => {
+      const textUnits = unitsAfterSync.filter(
         (unit) => unit.textContent !== null && rustTrim(unit.textContent) !== '',
       ).length;
-      if ((units.length > 1 || transcriptFirstUnit !== null) && textUnits > 0) {
-        return units.find((unit) => unit.unitIndex === 0)?.textContent ?? '';
-      }
-      return null;
+      return (unitsAfterSync.length > 1 || transcriptFirstUnit !== null) && textUnits > 0;
     })();
-    if (perPageUnits !== null) primaryContent = perPageUnits;
+    const unitZero = unitsAfterSync.find((unit) => unit.unitIndex === 0);
+    if (hasPerPageUnits) {
+      // Incremental multi-unit fast path: if unit 0 is already indexed with valid text
+      // segments and resource content hash did not change, reuse unit 0 without re-embedding
+      // and only index pending additional units (e.g. newly OCR'd PDF pages 32..57).
+      if (unitZero !== undefined
+        && unitZero.textState === 'indexed'
+        && (this.unitSync !== undefined || !contentChanged)
+        && (vfsTableOwners(db) === undefined || this.unitTextSegmentRowIds(unitZero.id).length > 0)) {
+        try {
+          const additionalIndexed = await this.indexAdditionalPendingTextUnits(
+            resourceId, resource.resourceType, resolvedFolderId,
+          );
+          markIndexed(db, resourceId, resource.hash);
+          if (refreshCounts && additionalIndexed > 0) {
+            try { refreshCountsFromSegments(db); }
+            catch (error) {
+              this.logger?.warn(`[VfsFullIndexingService] Failed to refresh embedding_dim counts after indexing ${resourceId}: ${messageOf(error)}`);
+            }
+          }
+          return [
+            additionalIndexed > 0 ? additionalIndexed : unitZero.textChunkCount,
+            unitZero.textEmbeddingDim ?? 0,
+          ];
+        } catch (error) {
+          if (isRetryableIndexingInvalidState(error)) markPending(db, resourceId);
+          else markFailed(db, resourceId, messageOf(error));
+          throw error;
+        }
+      }
+      primaryContent = unitZero?.textContent ?? '';
+    }
 
-    const pages = perPageUnits !== null
+    const pages = hasPerPageUnits
       ? null
       : resolveIndexablePages(db, resource);
     let chunks = pages !== null
@@ -335,7 +399,18 @@ export class VfsFullIndexingService {
     }
     const chunksForDb = chunks.map((chunk) => ({ ...chunk }));
     if (chunks.length === 0) {
-      await this.clearEmptyTextIndex(resourceId);
+      if (hasPerPageUnits && otherUnitsRequireText) {
+        // Page 0 (e.g. cover page) is blank/short while other pages have text:
+        // never wipe the whole resource's text segments — only clear unit 0 if needed.
+        if (unitZero !== undefined) {
+          inTransaction(db, (tx) => {
+            replaceSegmentsByUnitAndModality(tx, resourceId, unitZero.id, MODALITY_TEXT, []);
+          });
+          await this.lanceStore.deleteByUnitExceptIds?.(MODALITY_TEXT, resourceId, unitZero.id, []);
+        }
+      } else {
+        await this.clearEmptyTextIndex(resourceId);
+      }
       setIndexState(
         db, resourceId, INDEX_STATE_INDEXED, resource.hash,
         '文本内容过短，无法生成有效的索引块',
@@ -343,7 +418,9 @@ export class VfsFullIndexingService {
       const additionalIndexed = await this.indexAdditionalPendingTextUnits(
         resourceId, resource.resourceType, resolvedFolderId,
       );
-      if (additionalIndexed > 0) {
+      const hasAnyTextSegments = additionalIndexed > 0
+        || (vfsTableOwners(db) !== undefined && this.activeTextSegmentRowIds(resourceId).length > 0);
+      if (hasAnyTextSegments) {
         markIndexed(db, resourceId, resource.hash);
         if (refreshCounts) {
           try { refreshCountsFromSegments(db); }
