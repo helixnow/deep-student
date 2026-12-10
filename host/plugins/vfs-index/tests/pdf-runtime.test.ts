@@ -258,7 +258,7 @@ describe('Rust pdf_processing_service.rs native stages', () => {
       pages: Array<{ pageIndex: number; blobHash: string; width: number; height: number }>;
     };
     expect(preview.pages).toHaveLength(2);
-    expect(preview).toMatchObject({ isTruncated: false, maxRenderedPages: 50 });
+    expect(preview).toMatchObject({ isTruncated: false, maxRenderedPages: 2 });
     expect(preview.pages[0]).toMatchObject({ pageIndex: 0, width: 2, height: 2 });
     expect(preview.pages[0]!.blobHash).not.toBe(blobHash);
     const ocr = JSON.parse(String(file['ocr_pages_json'])) as { totalPages: number; pages: unknown[] };
@@ -386,7 +386,7 @@ describe('Rust pdf_processing_service.rs native stages', () => {
       maxRenderedPages: number;
       totalPages: number;
     };
-    expect(updated).toMatchObject({ totalPages: 6, isTruncated: false, maxRenderedPages: 50 });
+    expect(updated).toMatchObject({ totalPages: 6, isTruncated: false, maxRenderedPages: 6 });
     expect(updated.pages.map((p) => p.pageIndex)).toEqual([0, 1, 2, 3, 4, 5]);
     expect(updated.pages[0]!.blobHash).toBe(cached0);
     expect(updated.pages[1]!.blobHash).toBe(cached1);
@@ -394,6 +394,160 @@ describe('Rust pdf_processing_service.rs native stages', () => {
     expect(updated.pages[2]!.compressedBlobHash).toBe(updated.pages[2]!.blobHash);
     // Already expanded -> idempotent no-op.
     expect(await runtime.expandTruncatedPreview('file_pdf')).toBe(false);
+  });
+
+  it('expands >50-page PDFs in full by default (0), honors explicit indexing.pdf_preview_max_pages caps, and deduplicates concurrent calls', async () => {
+    const { db } = freshDb();
+    const blobHash = storeBlob(new Uint8Array(Buffer.from('%PDF-1.4')));
+    insertFile(db, blobHash);
+    const cached0 = storeBlob(new Uint8Array([1, 2]));
+    const cached1 = storeBlob(new Uint8Array([3, 4]));
+    const eagerPreview = {
+      pages: [
+        { pageIndex: 0, blobHash: cached0, width: 2, height: 2, mimeType: 'image/jpeg' },
+        { pageIndex: 1, blobHash: cached1, width: 2, height: 2, mimeType: 'image/jpeg' },
+      ],
+      renderDpi: 150,
+      totalPages: 64,
+      renderedAt: '2026-01-01T00:00:00Z',
+      isTruncated: true,
+      maxRenderedPages: 2,
+    };
+    db.run(
+      "UPDATE files SET page_count = 64, preview_json = ?1, extracted_text = 'text layer' WHERE id = 'file_pdf'",
+      [JSON.stringify(eagerPreview)],
+    );
+    const renderedPages: number[] = [];
+    const pdfium64: NativePdfium = {
+      async open() {
+        return {
+          pageCount: 64,
+          async page(index: number) {
+            renderedPages.push(index);
+            return {
+              index,
+              width: 200,
+              height: 300,
+              async text() { return ''; },
+              async render() {
+                return { width: 2, height: 2, rgba: new Uint8Array(16).fill((index % 250) + 1) };
+              },
+            };
+          },
+          async close() {},
+        };
+      },
+      async extractText() { return 'text layer'; },
+    };
+
+    const context = deps(db, { pdfium: pdfium64 });
+    const runtime = new NativePdfStageRuntime(context.deps);
+
+    // 1. Explicit cap of 10 pages stops cleanly at 10.
+    db.run(
+      "INSERT OR REPLACE INTO vfs_indexing_config (key, value, updated_at) VALUES ('indexing.pdf_preview_max_pages', '10', 1)",
+    );
+    expect(await runtime.expandTruncatedPreview('file_pdf')).toBe(true);
+    let updated = JSON.parse(String(db.pluck("SELECT preview_json FROM files WHERE id = 'file_pdf'"))) as {
+      pages: Array<{ pageIndex: number }>;
+      isTruncated: boolean;
+      maxRenderedPages: number;
+    };
+    expect(updated.pages).toHaveLength(10);
+    expect(updated).toMatchObject({ isTruncated: true, maxRenderedPages: 10 });
+    expect(renderedPages).toEqual([2, 3, 4, 5, 6, 7, 8, 9]);
+
+    // 2. Raising config to 0 (unlimited) expands the remaining 54 pages beyond 50;
+    //    concurrent calls share one render pass without duplicating any page.
+    renderedPages.length = 0;
+    db.run(
+      "INSERT OR REPLACE INTO vfs_indexing_config (key, value, updated_at) VALUES ('indexing.pdf_preview_max_pages', '0', 2)",
+    );
+    const [first, second] = await Promise.all([
+      runtime.expandTruncatedPreview('file_pdf'),
+      runtime.expandTruncatedPreview('file_pdf'),
+    ]);
+    expect(first).toBe(true);
+    expect(second).toBe(true);
+    updated = JSON.parse(String(db.pluck("SELECT preview_json FROM files WHERE id = 'file_pdf'"))) as {
+      pages: Array<{ pageIndex: number }>;
+      isTruncated: boolean;
+      maxRenderedPages: number;
+    };
+    expect(updated.pages).toHaveLength(64);
+    expect(updated).toMatchObject({ isTruncated: false, maxRenderedPages: 64 });
+    expect(renderedPages).toHaveLength(54);
+    expect(renderedPages[0]).toBe(10);
+    expect(renderedPages.at(-1)).toBe(63);
+  });
+
+  it('runs incremental OCR only on newly expanded PDF pages, updates resources.ocr_text, and caches blank pages', async () => {
+    const { db } = freshDb();
+    const blobHash = storeBlob(new Uint8Array(Buffer.from('%PDF-1.4')));
+    insertFile(db, blobHash);
+    const pageBlobs = Array.from({ length: 4 }, (_, i) => storeBlob(new Uint8Array([20 + i])));
+    const preview = {
+      pages: pageBlobs.map((hash, pageIndex) => ({
+        pageIndex,
+        blobHash: hash,
+        compressedBlobHash: hash,
+        width: 2,
+        height: 2,
+        mimeType: 'image/jpeg',
+      })),
+      renderDpi: 150,
+      totalPages: 4,
+      renderedAt: '2026-01-01T00:00:00Z',
+      isTruncated: false,
+      maxRenderedPages: 4,
+    };
+    const partialOcr = {
+      total_pages: 2,
+      pages: [
+        { page_index: 0, blocks: [{ text: '已有第1页文本', bbox: { x: 0, y: 0, width: 1, height: 1 } }] },
+        { page_index: 1, blocks: [{ text: '已有第2页文本', bbox: { x: 0, y: 0, width: 1, height: 1 } }] },
+      ],
+    };
+    db.run(
+      "UPDATE files SET page_count = 4, preview_json = ?1, ocr_pages_json = ?2 WHERE id = 'file_pdf'",
+      [JSON.stringify(preview), JSON.stringify(partialOcr)],
+    );
+    db.run("UPDATE resources SET ocr_text = '旧的部分文本' WHERE id = 'res_pdf'");
+
+    const ocrCalledBytes: number[] = [];
+    const context = deps(db);
+    const runtime = new NativePdfStageRuntime({
+      ...context.deps,
+      ocr: () => ({
+        available: async () => true,
+        recognize: async (_url, bytes) => {
+          ocrCalledBytes.push(bytes[0]!);
+          // Page 2 has text, page 3 is genuinely blank.
+          return bytes[0] === 22 ? '新增第3页文本' : '   ';
+        },
+      }),
+    });
+
+    await runtime.run('file_pdf', 'ocr_processing', new AbortController().signal, { progress() {}, status() {} });
+    // Only pages 2 & 3 were OCR'd; pages 0 & 1 were reused from cache.
+    expect(ocrCalledBytes.sort((a, b) => a - b)).toEqual([22, 23]);
+    const storedOcr = JSON.parse(String(db.pluck("SELECT ocr_pages_json FROM files WHERE id = 'file_pdf'"))) as {
+      totalPages: number;
+      pages: Array<{ pageIndex: number; blocks: Array<{ text: string }> }>;
+    };
+    expect(storedOcr.totalPages).toBe(4);
+    expect(storedOcr.pages.map((p) => p.pageIndex)).toEqual([0, 1, 2, 3]);
+    expect(storedOcr.pages[2]!.blocks[0]!.text).toBe('新增第3页文本');
+    expect(storedOcr.pages[3]!.blocks).toEqual([]);
+    const resourceOcr = String(db.pluck("SELECT ocr_text FROM resources WHERE id = 'res_pdf'"));
+    expect(resourceOcr).toContain('已有第1页文本');
+    expect(resourceOcr).toContain('已有第2页文本');
+    expect(resourceOcr).toContain('新增第3页文本');
+
+    // Re-running does NOT re-OCR the cached blank page 3!
+    ocrCalledBytes.length = 0;
+    await runtime.run('file_pdf', 'ocr_processing', new AbortController().signal, { progress() {}, status() {} });
+    expect(ocrCalledBytes).toEqual([]);
   });
 });
 

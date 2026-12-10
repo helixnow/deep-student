@@ -54,6 +54,8 @@ export interface VfsFullIndexingDeps {
   readonly events?: IndexEventSink;
   readonly unitSync?: IndexUnitSync;
   readonly ocrRecovery?: OcrRecovery;
+  /** Optional background PDF preview expansion before unit sync / OCR recovery. */
+  readonly expandTruncatedPreview?: (fileId: string) => Promise<boolean>;
   /** L11 `vfsRepo`.questions; required only for `indexQuestion`. */
   readonly questionRepo?: QuestionRepository;
   readonly mediaIndex?: () => Pick<VfsService['mediaIndex'], 'unitTimeRanges' | 'rangeForUnit' | 'segmentMetadataJson'>;

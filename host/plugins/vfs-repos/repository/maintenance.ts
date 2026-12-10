@@ -391,17 +391,53 @@ export class MaintenanceRepo implements MaintenanceRepository {
 
   /** handlers.rs:5885-5917 */
   resetIndexedWithoutEmbeddings(conn: SqlExecutor): number {
-    const updated = databaseResult(() => runWithoutChangeLogEcho(conn, 'resources', () => conn.run(
-      `UPDATE resources
-         SET index_state = 'pending', index_error = NULL,
-             index_retry_count = 0, index_next_retry_at = 0
-       WHERE index_state = 'indexed'
-         AND NOT EXISTS (
-           SELECT 1 FROM vfs_index_units u
-           JOIN vfs_index_segments s ON s.unit_id = u.id
-           WHERE u.resource_id = resources.id
-         )`,
-    ).changes));
+    const updated = databaseResult(() => {
+      conn.exec('BEGIN');
+      try {
+        const resourceIds = conn.all<{ id: string }>(
+          `SELECT id FROM resources
+           WHERE index_state = 'indexed'
+             AND NOT EXISTS (
+               SELECT 1 FROM vfs_index_units u
+               JOIN vfs_index_segments s ON s.unit_id = u.id
+               WHERE u.resource_id = resources.id
+                 AND s.modality = 'text'
+             )`,
+        ).map((row) => row.id);
+        if (resourceIds.length === 0) {
+          conn.exec('COMMIT');
+          return 0;
+        }
+        let changes = 0;
+        runWithoutChangeLogEcho(conn, 'resources', () => {
+          for (let start = 0; start < resourceIds.length; start += 500) {
+            const chunk = resourceIds.slice(start, start + 500);
+            const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(',');
+            conn.run(
+              `UPDATE vfs_index_units
+                 SET text_state = 'pending', text_error = NULL
+               WHERE resource_id IN (${placeholders})
+                 AND text_required = 1
+                 AND text_state = 'indexed'`,
+              chunk,
+            );
+            changes += conn.run(
+              `UPDATE resources
+                 SET index_state = 'pending', index_error = NULL,
+                     index_retry_count = 0, index_next_retry_at = 0
+               WHERE id IN (${placeholders})`,
+              chunk,
+            ).changes;
+          }
+        });
+        conn.exec('COMMIT');
+        return changes;
+      } catch (error) {
+        try { conn.exec('ROLLBACK'); }
+        catch (rollbackError) { logWarn('[VFS::handlers] resetIndexedWithoutEmbeddings rollback failed:', rollbackError); }
+        throw error;
+      }
+    });
     logInfo(`[VFS::handlers] Reset ${updated} indexed-without-segments resources to pending`);
     return updated;
   }

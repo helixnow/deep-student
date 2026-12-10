@@ -1376,7 +1376,12 @@
       "enabled_desc": "Automatically perform multi-page OCR when extracted text is below threshold (multimodal chat models can read pages directly without OCR)",
       "threshold": "PDF Text Threshold",
       "threshold_desc": "Text below this character count marks the PDF as scanned and triggers OCR",
-      "threshold_suffix": " chars"
+      "threshold_suffix": " chars",
+      "preview_max_pages": "PDF Background Preview & Index Page Limit",
+      "preview_max_pages_desc": "Maximum number of PDF pages rendered in the background for OCR and visual indexing; initial import still renders only the first few pages for fast startup",
+      "preview_max_pages_unlimited": "Unlimited (all pages)",
+      "preview_max_pages_limit": "First {{count}} pages",
+      "preview_max_pages_large_hint": "Note: Very large PDFs (hundreds of pages) take longer and consume more OCR or visual indexing API calls when processed in full. You can cancel processing or lower this limit anytime."
     },
     "reset_success": "Settings reset to defaults",
     "tip": "OCR uses the configured OCR model for text recognition. For multi-page PDFs, pages are processed sequentially with resume support.",

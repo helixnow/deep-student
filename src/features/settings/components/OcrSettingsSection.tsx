@@ -7,11 +7,11 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowCounterClockwise, CircleNotch } from '@phosphor-icons/react';
 import { SettingRow, SwitchRow, SettingsSlider, GroupTitle } from './settingsTabPrimitives';
-import { Switch } from '@/components/ui/shad/Switch';
+import { AppSelect } from '@/components/ui/app-menu';
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { saveSetting } from '@/utils/settingsApi';
-import { cn } from '@/lib/utils';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -37,9 +37,12 @@ const GroupCard = ({ children }: { children: React.ReactNode }) => (
 interface OcrStrategyConfig {
   enabled: boolean;
   pdfTextThreshold: number;
+  pdfPreviewMaxPages: number;
   ocrImages: boolean;
   ocrScannedPdf: boolean;
 }
+
+const PDF_PREVIEW_MAX_PAGES_PRESETS = [0, 50, 100, 200, 500] as const;
 
 /**
  * 默认配置
@@ -50,9 +53,19 @@ interface OcrStrategyConfig {
 const DEFAULT_CONFIG: OcrStrategyConfig = {
   enabled: true,
   pdfTextThreshold: 100,
+  pdfPreviewMaxPages: 0,
   ocrImages: true,
   ocrScannedPdf: true,
 };
+
+function parsePdfPreviewMaxPages(raw: string | null): number {
+  if (raw === null) return DEFAULT_CONFIG.pdfPreviewMaxPages;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === '' || trimmed === 'all' || trimmed === '0') return 0;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (Number.isFinite(parsed) && parsed > 0) return Math.min(parsed, 65535);
+  return DEFAULT_CONFIG.pdfPreviewMaxPages;
+}
 
 export const OcrSettingsSection: React.FC = () => {
   const { t } = useTranslation(['settings', 'common']);
@@ -65,12 +78,15 @@ export const OcrSettingsSection: React.FC = () => {
     try {
       setLoading(true);
       const getSetting = (key: string) => invoke<string | null>('get_setting', { key }).catch(() => null);
+      const getIndexingConfig = (key: string) =>
+        invoke<string | null>('vfs_get_indexing_config', { key }).catch(() => null);
 
-      const [enabled, threshold, ocrImages, ocrScannedPdf] = await Promise.all([
+      const [enabled, threshold, ocrImages, ocrScannedPdf, previewMaxPages] = await Promise.all([
         getSetting('ocr.enabled'),
         getSetting('ocr.pdf_text_threshold'),
         getSetting('ocr.images'),
         getSetting('ocr.scanned_pdf'),
+        getIndexingConfig('indexing.pdf_preview_max_pages'),
       ]);
 
       const parseBool = (v: string | null, fallback: boolean) =>
@@ -81,6 +97,7 @@ export const OcrSettingsSection: React.FC = () => {
       setConfig({
         enabled: parseBool(enabled, DEFAULT_CONFIG.enabled),
         pdfTextThreshold: !isNaN(parsedThreshold) && parsedThreshold > 0 ? parsedThreshold : DEFAULT_CONFIG.pdfTextThreshold,
+        pdfPreviewMaxPages: parsePdfPreviewMaxPages(previewMaxPages),
         ocrImages: parseBool(ocrImages, DEFAULT_CONFIG.ocrImages),
         ocrScannedPdf: parseBool(ocrScannedPdf, DEFAULT_CONFIG.ocrScannedPdf),
       });
@@ -141,6 +158,28 @@ export const OcrSettingsSection: React.FC = () => {
     }
   }, [persistSetting, config.enabled, config.pdfTextThreshold, t]);
 
+  // 处理 PDF 预览与索引页数上限变更（乐观更新 + 失败回滚）
+  const handlePreviewMaxPagesChange = useCallback(async (rawValue: string) => {
+    const nextValue = parsePdfPreviewMaxPages(rawValue);
+    const oldValue = config.pdfPreviewMaxPages;
+    if (nextValue === oldValue) return;
+    setConfig(prev => ({ ...prev, pdfPreviewMaxPages: nextValue }));
+    try {
+      setSaving(true);
+      await invoke('vfs_set_indexing_config', {
+        key: 'indexing.pdf_preview_max_pages',
+        value: String(nextValue),
+      });
+      showGlobalNotification('success', t('common:config_saved'));
+    } catch (err: unknown) {
+      setConfig(prev => ({ ...prev, pdfPreviewMaxPages: oldValue }));
+      debugLog.error('[OcrSettings] Failed to save PDF preview max pages:', err);
+      showGlobalNotification('error', getErrorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  }, [config.pdfPreviewMaxPages, t]);
+
   // 重置为默认值（并行写入所有 key）
   const handleReset = useCallback(async () => {
     try {
@@ -151,12 +190,16 @@ export const OcrSettingsSection: React.FC = () => {
         save('ocr.pdf_text_threshold', '100'),
         save('ocr.images', 'true'),
         save('ocr.scanned_pdf', 'true'),
+        invoke('vfs_set_indexing_config', {
+          key: 'indexing.pdf_preview_max_pages',
+          value: String(DEFAULT_CONFIG.pdfPreviewMaxPages),
+        }),
       ]);
       setConfig(DEFAULT_CONFIG);
       showGlobalNotification('success', t('settings:ocr.reset_success'));
     } catch (error: unknown) {
       console.error('重置设置失败:', error);
-      showGlobalNotification('error', t('common:messages.error.update_failed', { error: String(error) }));
+      showGlobalNotification('error', t('common:messages.error.update_failed', { error: getErrorMessage(error) }));
     } finally {
       setSaving(false);
     }
@@ -244,6 +287,39 @@ export const OcrSettingsSection: React.FC = () => {
             suffix={` ${t('common:unit.chars', 'chars')}`}
           />
         </SettingRow>
+
+        <SettingRow controlClassName="md:w-[200px]"
+          title={t('settings:ocr.pdf.preview_max_pages')}
+          description={t('settings:ocr.pdf.preview_max_pages_desc')}
+        >
+          <AppSelect
+            value={String(config.pdfPreviewMaxPages)}
+            onValueChange={handlePreviewMaxPagesChange}
+            disabled={saving}
+            variant="outline"
+            width={160}
+            options={[
+              ...PDF_PREVIEW_MAX_PAGES_PRESETS.map((pages) => ({
+                value: String(pages),
+                label: pages === 0
+                  ? t('settings:ocr.pdf.preview_max_pages_unlimited')
+                  : t('settings:ocr.pdf.preview_max_pages_limit', { count: pages }),
+              })),
+              ...(PDF_PREVIEW_MAX_PAGES_PRESETS.includes(config.pdfPreviewMaxPages as typeof PDF_PREVIEW_MAX_PAGES_PRESETS[number])
+                ? []
+                : [{
+                  value: String(config.pdfPreviewMaxPages),
+                  label: t('settings:ocr.pdf.preview_max_pages_limit', { count: config.pdfPreviewMaxPages }),
+                }]),
+            ]}
+          />
+        </SettingRow>
+
+        {(config.pdfPreviewMaxPages === 0 || config.pdfPreviewMaxPages >= 200) && (
+          <p className="px-2 pb-2 text-xs leading-relaxed text-muted-foreground">
+            {t('settings:ocr.pdf.preview_max_pages_large_hint')}
+          </p>
+        )}
       </GroupCard>
 
       {/* 说明提示 */}

@@ -77,4 +77,30 @@ describe('resource index summaries and diagnostics', { timeout: 120_000 }, () =>
       mmDisabledCount: 2,
     });
   });
+
+  it('counts only text modality segments in textChunkCount so multimodal vectors never mask 0 text segments', async () => {
+    const pdfFile = vfs.host.ctx.vfsRepo.files.createFile(
+      db(), 'sha_pdf_mm_only', 'scan.pdf', 100, 'textbook', 'application/pdf', null, null,
+    );
+    const resId = pdfFile.resourceId!;
+    db().run("UPDATE resources SET type='textbook', index_state='indexed', mm_index_state='indexed' WHERE id=?1", [resId]);
+    const unit = vfs.host.ctx.vfsRepo.embeddingUnits.create(db(), {
+      resourceId: resId, unitIndex: 0, imageBlobHash: 'img_0', imageMimeType: 'image/jpeg',
+      textContent: null, textSource: null,
+    });
+    vfs.host.ctx.vfsRepo.embeddingSegments.create(db(), {
+      unitId: unit.id, segmentIndex: 0, modality: 'multimodal', embeddingDim: 1024,
+      lanceRowId: 'mm_only_row_0', contentText: null, contentHash: 'h_mm_0',
+      startPos: 0, endPos: 0, metadataJson: null,
+    });
+
+    const summary = await invoke<Summary>('vfs_get_all_index_status', {});
+    const row = summary.resources.find((r) => r.resourceId === resId);
+    expect(row).toMatchObject({
+      textChunkCount: 0,
+      textEmbeddingDim: null,
+      modality: 'multimodal',
+      embeddingDim: 1024,
+    });
+  });
 });

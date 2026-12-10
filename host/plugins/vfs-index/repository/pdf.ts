@@ -209,22 +209,30 @@ export function updateCompressedBlobHashRow(
   )(db, fileId, blobHash);
 }
 
-export function listPdfIdsMissingPreview(db: SqlExecutor, limit: number): string[] {
+export function listPdfIdsMissingPreview(
+  db: SqlExecutor,
+  limit: number,
+  maxPages = 0,
+): string[] {
+  const effectiveCap = Number.isFinite(maxPages) && maxPages > 0
+    ? Math.min(Math.floor(maxPages), 65_535)
+    : 0;
   return db.all<Row>(
     `SELECT id FROM files
      WHERE mime_type = 'application/pdf'
+       AND COALESCE(status, 'active') = 'active'
+       AND deleted_at IS NULL
        AND page_count > 0
        AND (
          preview_json IS NULL
          OR (
            json_valid(preview_json)
-           AND COALESCE(json_extract(preview_json, '$.isTruncated'), 0) = 1
-           AND COALESCE(json_extract(preview_json, '$.maxRenderedPages'), 0) BETWEEN 1 AND 3
-           AND COALESCE(json_array_length(preview_json, '$.pages'), 0) < MIN(page_count, 50)
+           AND COALESCE(json_array_length(preview_json, '$.pages'), 0)
+             < CASE WHEN ?2 > 0 THEN MIN(page_count, ?2) ELSE MIN(page_count, 65535) END
          )
        )
      LIMIT ?1`,
-    [limit],
+    [limit, effectiveCap],
   ).map((row) => text(row['id']));
 }
 
@@ -261,7 +269,15 @@ export function fileExistsRow(db: SqlExecutor, fileId: string): boolean {
 
 export function getFileIdByResourceRow(db: SqlExecutor, resourceId: string): string | null {
   const row = db.get('SELECT id FROM files WHERE resource_id = ?1', [resourceId]);
-  return row === undefined ? null : text(row['id']);
+  if (row !== undefined) return text(row['id']);
+  const bySource = db.get(
+    `SELECT f.id FROM files f
+     JOIN resources r ON r.source_id = f.id
+     WHERE r.id = ?1
+     LIMIT 1`,
+    [resourceId],
+  );
+  return bySource === undefined ? null : text(bySource['id']);
 }
 
 export function getFileBlobHashRow(db: SqlExecutor, fileId: string): string | null {

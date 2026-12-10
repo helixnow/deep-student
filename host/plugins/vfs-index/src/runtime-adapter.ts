@@ -24,6 +24,11 @@ import {
 import type { VfsReposService } from '../../vfs-repos/api.ts';
 import type { VfsService } from '../../vfs/api.ts';
 import type { VfsLanceStore } from '../api.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { countTextSegmentsForResource } from '../repository/index-content.ts';
+import { getFileIdByResourceRow, getPdfRuntimeFileRow } from '../repository/pdf.ts';
+import { hasUncoveredScannedOcrPages } from './pdf-ocr-merge.ts';
+import { PDF_TEXT_THRESHOLD } from './indexing-content.ts';
 import {
   VfsUnifiedRetriever, type RetrievalRuntime,
 } from './retrieval-service.ts';
@@ -495,6 +500,41 @@ export interface IndexingUnitSync {
   syncResourceUnitsForResourceAsync(resourceId: string): Promise<unknown[]>;
 }
 
+/**
+ * Syncs index units after PDF preview expansion and honestly preserves `index_state = 'indexed'`
+ * ONLY when no text unit became pending/unindexed, no text segments are missing, and no newly
+ * expanded pages on a scanned PDF still need incremental OCR.
+ */
+export function syncUnitsAfterPreviewExpansion(
+  db: SqlExecutor,
+  unitSync: IndexingUnitSync,
+  repos: VfsReposService | undefined,
+  resourceId: string,
+  pdfTextThreshold: number | bigint = PDF_TEXT_THRESHOLD,
+): void {
+  const prevTextState = repos?.indexStates.getIndexState(db, resourceId);
+  unitSync.syncResourceUnitsForResource(resourceId);
+  if (prevTextState?.state !== 'indexed' || repos === undefined) return;
+
+  const units = repos.embeddingUnits.getByResource(db, resourceId);
+  const hasUnindexedTextUnit = units.some((unit) => unit.textRequired && unit.textState !== 'indexed');
+  const requiresText = units.some((unit) => unit.textRequired);
+  const hasTextSegments = !requiresText || countTextSegmentsForResource(db, resourceId) > 0;
+  const fileId = getFileIdByResourceRow(db, resourceId);
+  const fileRow = fileId === null ? null : getPdfRuntimeFileRow(db, fileId);
+  const needsScannedOcr = fileRow !== null
+    && hasUncoveredScannedOcrPages(
+      fileRow.previewJson,
+      fileRow.ocrPagesJson,
+      fileRow.extractedText,
+      pdfTextThreshold,
+    );
+
+  if (!hasUnindexedTextUnit && hasTextSegments && !needsScannedOcr) {
+    repos.indexStates.setIndexState(db, resourceId, 'indexed', prevTextState.hash, prevTextState.error);
+  }
+}
+
 export function createIndexingServices(
   ctx: Context,
   storage: StorageService,
@@ -527,6 +567,7 @@ export function createIndexingServices(
     vectorIndexAvailable,
     events: ctx.backendEvents,
     ocrRecovery,
+    ...(expandTruncatedPreview === undefined ? {} : { expandTruncatedPreview }),
     questionRepo: repos?.questions,
     mediaIndex: () => {
       const vfs = optionalService<VfsService>(ctx, 'vfs');
@@ -562,11 +603,8 @@ export function createIndexingServices(
       : {
         syncUnitsForResource: (resourceId: string) => {
           const ownerRepos = optionalService<VfsReposService>(ctx, 'vfsRepo');
-          const prevTextState = ownerRepos?.indexStates.getIndexState(db, resourceId);
-          unitSync.syncResourceUnitsForResource(resourceId);
-          if (prevTextState?.state === 'indexed') {
-            ownerRepos?.indexStates.setIndexState(db, resourceId, 'indexed', prevTextState.hash, prevTextState.error);
-          }
+          const threshold = pdfOcrConfig(ctx).pdfTextThreshold;
+          syncUnitsAfterPreviewExpansion(db, unitSync, ownerRepos, resourceId, threshold);
         },
       }),
   });

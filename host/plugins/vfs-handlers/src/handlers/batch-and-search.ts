@@ -167,6 +167,7 @@ export function registerBatchAndSearchHandlers(
     indexing: indexService.indexing,
     search: indexService.search,
     lance: indexService.lance,
+    pdf: indexService.pdf,
     settings: ctx.settings,
     get llm() { return resolveOptionalLlm() as embedding.EmbeddingLlm | undefined; },
     get embeddingModels() { return resolveEmbeddingModels(); },

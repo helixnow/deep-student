@@ -1376,7 +1376,12 @@
       "enabled_desc": "当 PDF 提取的文本少于阈值时，自动进行多页 OCR（当前对话模型支持看图时可直读页面，无需 OCR）",
       "threshold": "PDF 文本阈值",
       "threshold_desc": "提取的文本字符数少于此值时，判定为扫描件并触发 OCR",
-      "threshold_suffix": " 字符"
+      "threshold_suffix": " 字符",
+      "preview_max_pages": "PDF 后台预览与索引页数上限",
+      "preview_max_pages_desc": "控制后台展开 PDF 页面图、执行扫描页 OCR 与视觉索引的最大页数，导入时仍只优先生成前几页以保证速度",
+      "preview_max_pages_unlimited": "不限（全量页数）",
+      "preview_max_pages_limit": "前 {{count}} 页",
+      "preview_max_pages_large_hint": "提示：数百页以上的超大 PDF 全量展开与 OCR / 视觉索引耗时更长且会产生较多模型调用，处理期间可随时取消或调低此上限。"
     },
     "reset_success": "设置已重置为默认值",
     "tip": "OCR 会使用配置的 OCR 模型进行文字识别。对于多页 PDF，会逐页进行识别并支持断点续传。",

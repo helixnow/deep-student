@@ -151,6 +151,14 @@ function validateConfig(conn: SqlExecutor, key: string, value: string): void {
       if (parsed < 0 || parsed > 20) throw invalid('Must be between 0 and 20');
       break;
     }
+    case 'indexing.pdf_preview_max_pages': {
+      if (value.trim().toLowerCase() === 'all') break;
+      const parsed = parseInt32(key, value);
+      if (parsed < 0 || parsed > 65_535) {
+        throw invalid('Must be 0 (unlimited) or between 1 and 65535');
+      }
+      break;
+    }
     case 'chunking.strategy':
       if (value !== 'fixed_size' && value !== 'semantic') throw invalid('Must be fixed_size or semantic');
       break;
@@ -393,6 +401,20 @@ export class IndexStateRepo implements IndexStateRepository {
              AND COALESCE(r.index_next_retry_at, 0) <= ?1
              AND COALESCE(r.index_retry_count, 0) < ?2)
          OR (r.index_state = 'indexed' AND NOT EXISTS (SELECT 1 FROM vfs_index_units WHERE resource_id = r.id))
+         OR (r.index_state = 'indexed' AND EXISTS (
+             SELECT 1 FROM vfs_index_units u
+             WHERE u.resource_id = r.id AND u.text_required = 1 AND u.text_state = 'pending'
+         ))
+         OR (r.index_state = 'indexed'
+             AND EXISTS (
+               SELECT 1 FROM vfs_index_units u
+               WHERE u.resource_id = r.id AND u.text_required = 1 AND u.text_state = 'indexed'
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM vfs_index_segments s
+               JOIN vfs_index_units u ON s.unit_id = u.id
+               WHERE u.resource_id = r.id AND s.modality = 'text'
+             ))
       ORDER BY r.updated_at DESC LIMIT ?3`, [nowMs(), maxRetries, limit])));
   }
 
@@ -609,8 +631,11 @@ export class IndexingConfigRepo implements IndexingConfigRepository {
   setConfig(conn: SqlExecutor, key: string, value: string): void {
     databaseResult(() => {
       validateConfig(conn, key, value);
+      const normalized = key === 'indexing.pdf_preview_max_pages' && value.trim().toLowerCase() === 'all'
+        ? '0'
+        : value;
       conn.run(`INSERT OR REPLACE INTO vfs_indexing_config (key, value, updated_at)
-        VALUES (?1, ?2, ?3)`, [key, value, nowMs()]);
+        VALUES (?1, ?2, ?3)`, [key, normalized, nowMs()]);
     });
   }
 
