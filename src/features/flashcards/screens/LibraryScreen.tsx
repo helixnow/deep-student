@@ -78,6 +78,7 @@ import {
   type FlashcardsLibraryViewSnapshot,
 } from '../library/libraryViewState';
 import { buildDeckTree, flattenDeckTree } from '../library/deckTree';
+import { LibraryDeckFilter } from '../library/LibraryDeckFilter';
 import '../library/library.css';
 import { exportLibraryApkg, exportLibraryCsv } from '../library/exportLibrary';
 import { parseFlashcardsFromCsv } from '../library/csvFlashcards';
@@ -614,7 +615,6 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   // 存在具名牌组、≥2 个分组或已选中牌组时展示牌组筛选，确保新建首个牌组后立即可按牌组筛选
   const showDeckFilter =
     (decks?.length ?? 0) >= 2 || namedDeckPaths.length > 0 || deckFilter !== null;
-  const deckFilterMissing = deckFilter !== null && !deckOptions.some((node) => node.path === deckFilter);
 
   const csvTargetDeckSelectOptions = useMemo<AppSelectOption[]>(() => {
     const opts: AppSelectOption[] = [
@@ -644,23 +644,6 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     ],
     [customTemplates, translate],
   );
-
-  const deckFilterSelectOptions = useMemo<AppSelectOption[]>(() => {
-    const opts: AppSelectOption[] = [
-      { value: DECK_FILTER_ALL, label: translate('library.deck.all') },
-      ...deckOptions.map((node) => ({
-        value: node.path,
-        label: `${'\u3000'.repeat(node.depth)}${node.path ? node.label : translate('library.deck.ungrouped')} (${node.all})`,
-      })),
-    ];
-    if (deckFilterMissing) {
-      opts.push({
-        value: deckFilter ?? '',
-        label: deckFilter || translate('library.deck.ungrouped'),
-      });
-    }
-    return opts;
-  }, [deckFilter, deckFilterMissing, deckOptions, translate]);
 
   const pageSizeSelectOptions = useMemo<AppSelectOption[]>(
     () =>
@@ -2403,6 +2386,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 type="button"
                 variant="ghost"
                 size="sm"
+                data-testid={`fc-lib-filter-${option}`}
                 className="fc-lib-chip !h-auto !min-h-0 active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
                 data-active={statusFilter === option ? 'true' : undefined}
                 aria-pressed={statusFilter === option}
@@ -2417,31 +2401,16 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           })}
         </div>
         {showDeckFilter ? (
-          <div className="fc-lib-filters-group">
+          <div className="fc-lib-filters-group fc-lib-filters-group-deck">
             <label className="fc-lib-filters-label" htmlFor={`${filtersId}-deck`}>
               {translate('library.deck.label')}
             </label>
-            <AppSelect
+            <LibraryDeckFilter
               id={`${filtersId}-deck`}
               data-testid="fc-lib-deck-select"
-              data-active={deckFilter !== null ? 'true' : undefined}
-              ariaLabel={translate('library.deck.label')}
-              value={deckFilter ?? DECK_FILTER_ALL}
-              onValueChange={(nextValue) => handleSetDeckFilter(
-                nextValue === DECK_FILTER_ALL ? null : nextValue,
-              )}
-              options={deckFilterSelectOptions}
-              size="sm"
-              variant="outline"
-              width={220}
-              align="start"
-              rootClassName="fc-lib-deck-select-wrap"
-              className={cn(
-                'fc-lib-deck-select w-auto max-w-[240px] !gap-1.5 !rounded-md',
-                deckFilter !== null
-                  ? 'border-foreground/45 bg-foreground/[0.09] font-medium text-foreground'
-                  : 'border-border/60 bg-transparent font-normal text-muted-foreground hover:text-foreground',
-              )}
+              value={deckFilter}
+              decks={decks}
+              onChange={handleSetDeckFilter}
             />
           </div>
         ) : null}

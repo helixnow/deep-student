@@ -115,7 +115,7 @@ export function renderCardPreviewMathHtml(text: string, options: { inline?: bool
   return html;
 }
 
-const SAFE_ANKI_HTML_RE = /<\/?(?:b|strong|i|em|u|s|del|sub|sup|br|p|div|span|font|center|ul|ol|li|hr|h[1-6]|blockquote|img|audio|video|html|body|head|script|style|link|meta|code|pre|a|table|thead|tbody|tfoot|tr|td|th)\b[^>]*>|<!--|<!doctype\b|\[sound:[^\]]+\]|&(?:nbsp|amp|lt|gt|quot|#39);/i;
+const SAFE_ANKI_HTML_RE = /<\/?(?:b|strong|i|em|u|s|del|sub|sup|br|p|div|span|font|center|ul|ol|li|hr|h[1-6]|blockquote|img|audio|video|html|body|head|script|style|link|meta|code|pre|a|table|thead|tbody|tfoot|tr|td|th)\b[^>]*>|<!--|<!doctype\b|\[sound:[^\]]+\]|&(?:nbsp|amp|lt|gt|quot|apos|#(?:x[0-9a-f]+|\d+));/i;
 const DISCARD_HTML_RE = /<(head|style|script)\b[^>]*>[\s\S]*?<\/\1\s*>|<!--[\s\S]*?-->|<!doctype\b[^>]*>|<(?:link|meta)\b[^>]*>/gi;
 const IMG_TAG_RE = /<img\b([^>]*?)\/?>/gi;
 const AUDIO_TAG_RE = /<audio\b[^>]*>[\s\S]*?<\/audio>|<audio\b[^>]*\/?>/gi;
@@ -156,16 +156,17 @@ function isLikelyMediaFilename(value: string): boolean {
 function decodeBasicHtmlEntities(value: string): string {
   return value
     .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
     .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (entity, hex: string | undefined, decimal: string | undefined) => {
       const code = hex !== undefined ? Number.parseInt(hex, 16) : Number(decimal);
       return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
         ? String.fromCodePoint(code)
         : entity;
-    });
+    })
+    .replace(/&amp;/gi, '&');
 }
 
 function formatImgPlaceholder(attrs: string): string {

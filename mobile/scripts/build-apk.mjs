@@ -299,6 +299,19 @@ function patchAndroidManifest(android) {
   if (!text.includes('android.hardware.camera')) {
     text = replaceRequired(text, /<application\b/, '<uses-feature android:name="android.hardware.camera" android:required="false" />\n    <application', 'optional camera');
   }
+  if (!text.includes('android.intent.action.TTS_SERVICE')) {
+    const ttsIntent = '        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE" />\n        </intent>\n';
+    if (/<\/queries>/.test(text)) {
+      text = replaceRequired(text, /<\/queries>/, `${ttsIntent}    </queries>`, 'Android TTS service query');
+    } else {
+      text = replaceRequired(
+        text,
+        /<application\b/,
+        `<queries>\n${ttsIntent}    </queries>\n    <application`,
+        'Android TTS service query',
+      );
+    }
+  }
   const declared = new Set([...text.matchAll(/<uses-permission[^>]*android:name=(["'])([^"']+)\1/g)].map(match => match[2]));
   const missing = ANDROID_PERMISSIONS.filter(permission => !declared.has(permission));
   if (missing.length > 0) {

@@ -57,7 +57,7 @@ const SWIPE_BANDS: Record<SwipeDirection, {
 /** 拖动跟手 / 飞出 / 回弹的内联变换（回弹与飞出的过渡由 .wb-fc-swipe-card 提供） */
 function stripHtmlTagsForAccessibleSummary(raw: string): string {
   const cleaned = raw.replace(/\[sound:[^\]]*\]/gi, '');
-  if (typeof DOMParser !== 'undefined' && /<[^>]+>/.test(cleaned)) {
+  if (typeof DOMParser !== 'undefined' && /<[^>]+>|&(?:#(?:x[0-9a-f]+|\d+)|[a-z]+);/i.test(cleaned)) {
     try {
       const doc = new DOMParser().parseFromString(cleaned, 'text/html');
       doc.querySelectorAll('style, script, noscript, template').forEach((n) => n.remove());

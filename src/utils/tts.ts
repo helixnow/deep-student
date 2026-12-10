@@ -6,6 +6,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { t } from './i18n';
 import i18n from '../i18n';
+import { isAndroidMobileShell } from './platform';
 import { getSetting } from './settingsApi';
 
 export interface TTSOptions {
@@ -17,6 +18,7 @@ export interface TTSOptions {
 
 let currentUtterance: SpeechSynthesisUtterance | null = null;
 let usingTauriTTS = false;
+let nativeSpeaking = false;
 let activeAudio: HTMLAudioElement | null = null;
 let stopAudio: (() => void) | null = null;
 let playbackId = 0;
@@ -25,7 +27,36 @@ let playbackId = 0;
  * 检查浏览器是否支持 TTS
  */
 export function isTTSSupported(): boolean {
-  return 'speechSynthesis' in window;
+  return (
+    typeof window !== 'undefined' &&
+    'speechSynthesis' in window &&
+    typeof window.speechSynthesis?.speak === 'function' &&
+    typeof SpeechSynthesisUtterance !== 'undefined'
+  );
+}
+
+/**
+ * 根据待朗读文本自动推断语言代码（未显式指定 lang 时避免中文界面误用 zh-CN 朗读英文词卡）。
+ */
+export function detectSpeechLanguage(text: string, fallbackLang?: string): string {
+  const sample = text.trim();
+  const fallback = getFullLanguageCode(fallbackLang || i18n.language || 'en-US');
+  if (!sample) return fallback;
+
+  if (/[\u3040-\u30ff]/.test(sample)) return 'ja-JP';
+  if (/[\uac00-\ud7af\u1100-\u11ff]/.test(sample)) return 'ko-KR';
+  if (/[\u0400-\u04ff]/.test(sample)) return 'ru-RU';
+  if (/[\u0600-\u06ff]/.test(sample)) return 'ar-SA';
+
+  const cjkCount = (sample.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const latinCount = (sample.match(/[A-Za-z]/g) ?? []).length;
+
+  if (latinCount > 0 && cjkCount === 0) return 'en-US';
+  if (cjkCount > 0 && latinCount === 0) return 'zh-CN';
+  if (cjkCount > 0 && latinCount > 0) {
+    return cjkCount >= 2 || cjkCount * 4 >= latinCount ? 'zh-CN' : 'en-US';
+  }
+  return fallback;
 }
 
 /**
@@ -76,24 +107,46 @@ export async function speak(text: string, options: TTSOptions = {}): Promise<voi
       void audio.play().catch(finish);
     });
   }
+  const resolvedLang = options.lang
+    ? getFullLanguageCode(options.lang)
+    : detectSpeechLanguage(text);
+  const resolvedOptions: TTSOptions = { ...options, lang: resolvedLang };
+
+  // 原生 Android 壳优先使用系统 TextToSpeech（Android WebView 通常缺失或未实现 Web Speech API）
+  if (isAndroidMobileShell() && (await isTauriTTSAvailable())) {
+    if (id !== playbackId) return;
+    try {
+      await speakWithTauri(text, resolvedOptions, id);
+      return;
+    } catch (error: unknown) {
+      if (id !== playbackId) return;
+      console.warn('Android 原生 TTS 失败，尝试回退到 Web Speech API:', error);
+      if (!isTTSSupported()) {
+        throw new Error(t('utils.errors.tts_unavailable'));
+      }
+    }
+  }
+
   // 策略1：尝试使用 Web Speech API
   if (isTTSSupported()) {
     try {
-      await speakWithWebAPI(text, options);
       usingTauriTTS = false;
+      await speakWithWebAPI(text, resolvedOptions);
       return;
     } catch (error: unknown) {
+      if (id !== playbackId) return;
       console.warn('Web Speech API 失败，尝试使用 Tauri TTS:', error);
     }
   }
 
-  // 策略2：回退到 Tauri TTS（如果可用）
-  if (await isTauriTTSAvailable()) {
+  // 策略2：回退到系统原生 TTS（桌面 Host / 移动壳）
+  if (!isAndroidMobileShell() && (await isTauriTTSAvailable())) {
+    if (id !== playbackId) return;
     try {
-      await speakWithTauri(text, options);
-      usingTauriTTS = true;
+      await speakWithTauri(text, resolvedOptions, id);
       return;
     } catch (error: unknown) {
+      if (id !== playbackId) return;
       console.error('Tauri TTS 失败:', error);
       throw new Error(t('utils.errors.tts_unavailable'));
     }
@@ -144,15 +197,23 @@ function speakWithWebAPI(text: string, options: TTSOptions): Promise<void> {
 }
 
 /**
- * 使用 Tauri 系统 TTS 朗读
+ * 使用系统原生 TTS 朗读（桌面 Host / Android TextToSpeech）
  */
-async function speakWithTauri(text: string, options: TTSOptions): Promise<void> {
-  await invoke('tts_speak', {
-    text,
-    lang: options.lang || i18n.language || 'en-US',
-    rate: options.rate ?? 1.0,
-    volume: options.volume ?? 1.0,
-  });
+async function speakWithTauri(text: string, options: TTSOptions, activeId: number): Promise<void> {
+  usingTauriTTS = true;
+  nativeSpeaking = true;
+  try {
+    await invoke('tts_speak', {
+      text,
+      lang: options.lang || detectSpeechLanguage(text),
+      rate: options.rate ?? 1.0,
+      volume: options.volume ?? 1.0,
+    });
+  } finally {
+    if (playbackId === activeId) {
+      nativeSpeaking = false;
+    }
+  }
 }
 
 /**
@@ -164,13 +225,16 @@ export async function stop(): Promise<void> {
     stopAudio();
     return;
   }
-  if (usingTauriTTS) {
+  if (usingTauriTTS || nativeSpeaking) {
+    nativeSpeaking = false;
+    usingTauriTTS = false;
     try {
       await invoke('tts_stop');
     } catch (error: unknown) {
       console.warn('停止 Tauri TTS 失败:', error);
     }
-  } else if (isTTSSupported()) {
+  }
+  if (isTTSSupported()) {
     window.speechSynthesis.cancel();
     currentUtterance = null;
   }
@@ -204,6 +268,7 @@ export function resume(): void {
  */
 export function isSpeaking(): boolean {
   if (activeAudio) return !activeAudio.paused;
+  if (nativeSpeaking) return true;
   return isTTSSupported() && window.speechSynthesis.speaking;
 }
 

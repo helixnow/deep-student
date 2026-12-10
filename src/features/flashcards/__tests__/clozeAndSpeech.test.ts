@@ -54,4 +54,14 @@ describe('cardSpeechText helpers', () => {
     };
     expect(hasReviewCardAudio(card)).toBe(true);
   });
+
+  it('decodes hex/decimal/apos HTML entities before speaking card text', () => {
+    const card: ReviewCard = {
+      id: 's4',
+      front: 'earn one&#x27;s living',
+      back: 'don&apos;t give up &#8212; keep going',
+    };
+    expect(getReviewCardSpeechText(card, false)).toBe("earn one's living");
+    expect(getReviewCardSpeechText(card, true)).toBe("don't give up — keep going");
+  });
 });

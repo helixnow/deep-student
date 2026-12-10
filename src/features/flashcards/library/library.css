@@ -162,6 +162,87 @@
   font-weight: 500;
 }
 
+/* ---------- 可折叠牌组筛选下拉（复用 AppMenu 外壳令牌） ---------- */
+
+.fc-lib-deck-menu.app-menu-content {
+  width: min(calc(100vw - 24px), 320px);
+  max-width: min(calc(100vw - 24px), 360px);
+}
+
+.fc-lib-deck-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.fc-lib-deck-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding-left: calc(var(--deck-depth, 0) * 16px);
+}
+
+.fc-lib-deck-toggle {
+  flex-shrink: 0;
+  width: 26px;
+  min-width: 26px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  color: var(--menu-shell-muted-foreground, hsl(var(--muted-foreground)));
+}
+
+.fc-lib-deck-toggle-spacer {
+  flex-shrink: 0;
+  width: 26px;
+}
+
+.fc-lib-deck-item {
+  display: flex;
+  flex: 1 1 0%;
+  min-width: 0;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  height: auto;
+  min-height: 30px;
+  padding: var(--menu-shell-row-padding-y, 6px) var(--menu-shell-row-padding-x, 8px) var(--menu-shell-row-padding-y, 6px) 4px;
+  border-radius: var(--menu-shell-row-radius, 6px);
+  font-size: var(--menu-shell-font-size, 13px);
+  font-weight: 400;
+  color: var(--menu-shell-foreground, hsl(var(--foreground)));
+}
+
+.fc-lib-deck-row-all .fc-lib-deck-item {
+  padding-left: var(--menu-shell-row-padding-x, 8px);
+}
+
+.fc-lib-deck-item:hover,
+.fc-lib-deck-item:focus-visible {
+  background-color: var(--menu-shell-row-hover, hsl(var(--muted) / 55%));
+}
+
+.fc-lib-deck-item-selected {
+  background-color: var(--menu-shell-row-active, hsl(var(--foreground) / 8%));
+  font-weight: 500;
+}
+
+.fc-lib-deck-count {
+  flex-shrink: 0;
+  font-size: var(--font-size-xs, 12px);
+  color: var(--menu-shell-muted-foreground, hsl(var(--muted-foreground)));
+}
+
+.fc-lib-deck-check {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: currentcolor;
+}
+
 .fc-lib-result-count {
   margin-left: auto;
   font-size: 11px;
@@ -628,6 +709,26 @@
     min-height: 44px;
     min-width: 44px;
   }
+
+  .fc-lib-deck-select {
+    min-height: var(--touch-target-size, 44px);
+  }
+
+  .fc-lib-deck-toggle {
+    width: var(--touch-target-size, 44px);
+    min-width: var(--touch-target-size, 44px);
+    min-height: var(--touch-target-size, 44px);
+    margin-right: -6px;
+  }
+
+  .fc-lib-deck-toggle-spacer {
+    width: calc(var(--touch-target-size, 44px) - 6px);
+  }
+
+  .fc-lib-deck-item {
+    min-height: var(--touch-target-size, 44px);
+    padding-block: 9px;
+  }
 }
 
 /* 键盘操作提示（shift 连选等）对触屏无意义，隐藏释放行宽 */
@@ -702,15 +803,13 @@
   }
 
   .fc-lib-filters-group {
-    flex-wrap: nowrap;
-    overflow-x: auto;
+    flex-wrap: wrap;
+    overflow-x: visible;
     padding: 1px 1px 3px;
-    overscroll-behavior-x: contain;
-    scrollbar-width: none;
   }
 
-  .fc-lib-filters-group::-webkit-scrollbar {
-    display: none;
+  .fc-lib-filters-group-deck {
+    flex-wrap: nowrap;
   }
 
   .fc-lib-chip {

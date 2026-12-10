@@ -157,7 +157,9 @@
     "deck": {
       "label": "牌组",
       "all": "全部牌组",
-      "ungrouped": "未分组"
+      "ungrouped": "未分组",
+      "expand": "展开 {{name}} 的子牌组",
+      "collapse": "折叠 {{name}} 的子牌组"
     },
     "filteredCount": "本页命中 {{shown}} / {{total}} 张",
     "noMatches": "没有符合当前搜索或筛选的卡片",
