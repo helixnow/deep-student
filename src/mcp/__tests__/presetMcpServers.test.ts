@@ -18,16 +18,17 @@ const REQUIRED_IDS = [
   'tavily',
   'huggingface',
   'github',
+  'floo',
 ] as const;
 
 describe('preset MCP shelf contract', () => {
-  it('exposes exactly 8 verified remote presets including required ids', () => {
-    expect(PRESET_MCP_SERVERS).toHaveLength(8);
+  it('exposes exactly 9 verified remote presets including required ids', () => {
+    expect(PRESET_MCP_SERVERS).toHaveLength(9);
     const ids = PRESET_MCP_SERVERS.map((p) => p.id);
     for (const id of REQUIRED_IDS) {
       expect(ids).toContain(id);
     }
-    expect(new Set(ids).size).toBe(8);
+    expect(new Set(ids).size).toBe(9);
   });
 
   it('requires permissions + risk + verifiedSource on every preset', () => {
@@ -47,7 +48,7 @@ describe('preset MCP shelf contract', () => {
     }
   });
 
-  it('presetToMcpConfig maps transport/url/namespace/risk for each of 8 presets', () => {
+  it('presetToMcpConfig maps transport/url/namespace/risk for each of 9 presets', () => {
     for (const preset of PRESET_MCP_SERVERS) {
       const cfg = presetToMcpConfig(preset, preset.requiresApiKey ? { apiKey: 'k' } : undefined);
       expect(cfg.transportType).toBe(preset.transportType);
@@ -65,6 +66,16 @@ describe('preset MCP shelf contract', () => {
     expect(github.requiresApiKey).toBe(true);
     expect(isOAuthCapablePreset(github)).toBe(true);
     expect(github.risk).toBe('high');
+  });
+
+  it('marks Floo as requiring API Key and OAuth-capable', () => {
+    const floo = PRESET_MCP_SERVERS.find((p) => p.id === 'floo')!;
+    expect(floo.url).toBe('https://api.getfloo.com/mcp');
+    expect(floo.transportType).toBe('streamable_http');
+    expect(floo.requiresApiKey).toBe(true);
+    expect(isOAuthCapablePreset(floo)).toBe(true);
+    expect(floo.risk).toBe('high');
+    expect(floo.category).toBe('devops');
   });
 
   it('does not force API Key for Context7 / Exa / Wikipedia free tier', () => {
