@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.25](https://github.com/helixnow/deep-student/compare/v0.20.24...v0.20.25) (2026-12-10)
+
+
+### Bug Fixes
+
+* **vfs,settings:** support full PDF preview expansion, incremental OCR, and text-modality index consistency ([#630](https://github.com/helixnow/deep-student/issues/630)) ([916ba08](https://github.com/helixnow/deep-student/commit/916ba0822829c0affcc8aab12d017a49f83e9daf)), closes [#629](https://github.com/helixnow/deep-student/issues/629)
+
 ## [0.20.24](https://github.com/helixnow/deep-student/compare/v0.20.23...v0.20.24) (2026-12-10)
 
 
