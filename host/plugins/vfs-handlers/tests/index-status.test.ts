@@ -43,4 +43,38 @@ describe('resource index summaries and diagnostics', { timeout: 120_000 }, () =>
     expect(result.segmentsStats.avgSegmentsPerUnit).toBe(0);
     expect(result.architectureVersion).toBe('unified_index_v1');
   });
+
+  it('excludes inapplicable and disabled resources from mmTotalResources so overall progress can reach 100%', async () => {
+    const n = await note('plain note');
+    db().run("UPDATE resources SET index_state='indexed' WHERE id=?1", [n.resourceId]);
+
+    const pdfFile = vfs.host.ctx.vfsRepo.files.createFile(
+      db(), 'sha_pdf_mm', 'book.pdf', 100, 'textbook', 'application/pdf', null, null,
+    );
+    db().run("UPDATE resources SET index_state='indexed', mm_index_state='indexed' WHERE id=?1", [pdfFile.resourceId!]);
+    // Keep files.mm_index_state='pending' (legacy divergent row) to verify fallback to resources.mm_index_state.
+    db().run("UPDATE files SET mm_index_state='pending', preview_json='{\"pages\":[]}' WHERE id=?1", [pdfFile.id]);
+
+    const disabledDocx = vfs.host.ctx.vfsRepo.files.createFile(
+      db(), 'sha_docx_disabled', 'notes.docx', 50, 'document',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document', null, null,
+    );
+    db().run("UPDATE resources SET index_state='indexed', mm_index_state='disabled' WHERE id=?1", [disabledDocx.resourceId!]);
+    db().run("UPDATE files SET mm_index_state='disabled' WHERE id=?1", [disabledDocx.id]);
+
+    const freshSubtitle = vfs.host.ctx.vfsRepo.files.createFile(
+      db(), 'sha_srt_fresh', 'lecture.srt', 20, 'document', 'text/plain', null, null,
+    );
+    db().run("UPDATE resources SET index_state='indexed', mm_index_state=NULL WHERE id=?1", [freshSubtitle.resourceId!]);
+
+    const summary = await invoke<Summary>('vfs_get_all_index_status', {});
+    expect(summary).toMatchObject({
+      totalResources: 4,
+      indexedCount: 4,
+      mmTotalResources: 1,
+      mmIndexedCount: 1,
+      mmPendingCount: 0,
+      mmDisabledCount: 2,
+    });
+  });
 });

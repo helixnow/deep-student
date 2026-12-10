@@ -332,3 +332,48 @@ it('shares cooldown across same vendor/key but not another key; expiry re-enable
   keyCooldowns().setUntil(fingerprint, performance.now() - 1);
   expect(await embedding.callEmbeddingApi(['a'], 'text')).toHaveLength(1);
 });
+
+it('callMultimodalEmbeddingApi encodes L12/L01 image+text inputs, records usage, validates capability and honors cooldowns', async () => {
+  await host.ctx.llm.saveApiConfigurations([
+    config({ id: 'text', isMultimodal: false }),
+    config({ id: 'vl', name: 'vl', model: 'Qwen/Qwen3-VL-Embedding-8B', isEmbedding: true, isMultimodal: true, isReranker: false }),
+  ]);
+  reply('{"data":[{"embedding":[0.25,-0.5]},{"embedding":[0.75,0.5]},{"embedding":[1,0]}],"usage":{"prompt_tokens":42}}');
+  const vectors = await embedding.callMultimodalEmbeddingApi([
+    { text: null, image: { kind: 'base64', data: 'QUJD', mediaType: 'image/png' }, instruction: null, video: null },
+    { text: 'query text', image: { kind: 'url', url: 'https://example.com/p.png' }, instruction: 'retrieve' },
+    { text: 'l01 shape', image: { data: 'data:image/jpeg;base64,WFla', media_type: 'image/jpeg' } },
+  ], 'vl');
+  expect(vectors).toEqual([[0.25, -0.5], [0.75, 0.5], [1, 0]]);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({
+    url: '/v1/embeddings',
+    body: {
+      model: 'Qwen/Qwen3-VL-Embedding-8B',
+      encoding_format: 'float',
+      input: [
+        { image: 'data:image/png;base64,QUJD' },
+        { text: 'query text', image: 'https://example.com/p.png', instruction: 'retrieve' },
+        { text: 'l01 shape', image: 'data:image/jpeg;base64,WFla' },
+      ],
+    },
+  });
+  expect(usage).toEqual([{
+    callerType: 'embedding', model: 'Qwen/Qwen3-VL-Embedding-8B', promptTokens: 42, completionTokens: 0,
+    reasoningTokens: null, cachedTokens: null, sessionId: null, durationMs: null, success: true, errorMessage: null,
+    adapter: 'openai_multimodal_embeddings', tokenSource: 'api',
+  }]);
+
+  expect(await embedding.callMultimodalEmbeddingApi([], 'missing')).toEqual([]);
+  await expect(embedding.callMultimodalEmbeddingApi([{ text: 'a' }], 'missing'))
+    .rejects.toEqual({ error_type: 'Configuration', message: '找不到多模态嵌入模型配置', details: null });
+  await expect(embedding.callMultimodalEmbeddingApi([{ text: 'a' }], 'text'))
+    .rejects.toEqual({ error_type: 'Configuration', message: '指定模型不支持多模态嵌入协议', details: null });
+
+  reply('rate limited', 429, '10');
+  await expect(embedding.callMultimodalEmbeddingApi([{ text: 'a' }], 'vl'))
+    .rejects.toMatchObject({ message: '请求过于频繁，请稍后重试', details: { embedding_error: { kind: 'rate_limited', http_status: 429, retry_after_secs: 10 } } });
+  await expect(embedding.callMultimodalEmbeddingApi([{ text: 'b' }], 'vl'))
+    .rejects.toMatchObject({ message: '嵌入 API 密钥处于限速/鉴权冷却期，请稍后重试' });
+  expect(requests).toHaveLength(2);
+});

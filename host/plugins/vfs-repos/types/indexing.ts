@@ -51,6 +51,7 @@ export interface IndexStateRepository {
   markMmIndexing(conn: SqlExecutor, resourceId: string): void;
   markMmIndexed(conn: SqlExecutor, resourceId: string): void;
   markMmFailed(conn: SqlExecutor, resourceId: string, error: string): void;
+  reviveMmConfigBlocked?(conn: SqlExecutor): number;
   markMmDisabled(conn: SqlExecutor, resourceId: string): void;
   getMmPendingResources(conn: SqlExecutor, limit: number, maxRetries: number): string[];
   claimMmIndexingResources(conn: SqlExecutor, resourceIds: readonly string[], maxRetries: number): string[];

@@ -144,6 +144,8 @@ describe('table-owner maintenance handoff (L13b)', { timeout: 120_000 }, () => {
     expect(db.pluck('SELECT COUNT(*) FROM vfs_index_segments')).toBe(0);
     expect(db.pluck('SELECT COUNT(*) FROM vfs_index_units')).toBe(0);
     expect(db.pluck('SELECT COUNT(*) FROM vfs_embedding_dims WHERE record_count != 0')).toBe(0);
+    expect(db.pluck("SELECT COUNT(*) FROM vfs_embedding_dims WHERE ann_metric != 'exact' OR ann_index_version != 0")).toBe(0);
+    expect(db.pluck("SELECT COUNT(*) FROM vfs_index_profiles WHERE ann_metric != 'exact' OR ann_index_version != 0")).toBe(0);
     const resourceRow = db.get<{ index_state: string; index_hash: string | null; mm_index_state: string }>(
       'SELECT index_state, index_hash, mm_index_state FROM resources WHERE id = ?1', [resource.resourceId]);
     expect(resourceRow).toEqual({ index_state: 'pending', index_hash: null, mm_index_state: 'pending' });
@@ -153,6 +155,47 @@ describe('table-owner maintenance handoff (L13b)', { timeout: 120_000 }, () => {
     const examRow = db.get<{ mm_index_state: string }>(
       'SELECT mm_index_state FROM exam_sheets WHERE id = ?1', [exam.id]);
     expect(examRow).toEqual({ mm_index_state: 'pending' });
+  });
+
+  it('reviveMmConfigBlocked resets transport/config-blocked multimodal failures without touching other failures', () => {
+    const blocked = files().createFile(db, 'sha_mm_blocked', 'blocked.pdf', 10, 'textbook', 'application/pdf', null, null);
+    const unrelated = files().createFile(db, 'sha_mm_other', 'other.pdf', 10, 'textbook', 'application/pdf', null, null);
+    units().create(db, {
+      resourceId: blocked.resourceId!, unitIndex: 0, imageBlobHash: 'blob_b', imageMimeType: 'image/png',
+      textContent: null, textSource: null,
+    });
+    units().create(db, {
+      resourceId: unrelated.resourceId!, unitIndex: 0, imageBlobHash: 'blob_u', imageMimeType: 'image/png',
+      textContent: null, textSource: null,
+    });
+    db.run(
+      `UPDATE resources SET mm_index_state = 'failed', mm_index_error = '多模态嵌入生成失败: embedding@1 service is not available',
+         mm_index_retry_count = 9, mm_index_next_retry_at = 999999 WHERE id = ?1`,
+      [blocked.resourceId!],
+    );
+    db.run("UPDATE files SET mm_index_state = 'failed', mm_index_error = 'embedding@1 service is not available' WHERE id = ?1", [blocked.id]);
+    db.run("UPDATE vfs_index_units SET mm_state = 'failed', mm_error = 'embedding@1 service is not available' WHERE resource_id = ?1", [blocked.resourceId!]);
+
+    db.run(
+      `UPDATE resources SET mm_index_state = 'failed', mm_index_error = 'corrupt image bytes',
+         mm_index_retry_count = 3, mm_index_next_retry_at = 999999 WHERE id = ?1`,
+      [unrelated.resourceId!],
+    );
+    db.run("UPDATE vfs_index_units SET mm_state = 'failed', mm_error = 'corrupt image bytes' WHERE resource_id = ?1", [unrelated.resourceId!]);
+
+    expect(host.ctx.vfsRepo.indexStates.reviveMmConfigBlocked!(db)).toBe(1);
+
+    expect(db.get(
+      'SELECT mm_index_state, mm_index_error, mm_index_retry_count, mm_index_next_retry_at FROM resources WHERE id = ?1',
+      [blocked.resourceId!],
+    )).toEqual({ mm_index_state: 'pending', mm_index_error: null, mm_index_retry_count: 0, mm_index_next_retry_at: 0 });
+    expect(db.pluck('SELECT mm_index_state FROM files WHERE id = ?1', [blocked.id])).toBe('pending');
+    expect(db.pluck('SELECT mm_state FROM vfs_index_units WHERE resource_id = ?1', [blocked.resourceId!])).toBe('pending');
+
+    expect(db.get(
+      'SELECT mm_index_state, mm_index_retry_count FROM resources WHERE id = ?1',
+      [unrelated.resourceId!],
+    )).toEqual({ mm_index_state: 'failed', mm_index_retry_count: 3 });
   });
 
   it('clear resource OCR clears resources.ocr_text and the file page JSON', () => {

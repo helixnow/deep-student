@@ -830,6 +830,7 @@ export class VfsLanceStore {
         if (remaining !== 0) {
           throw other(`Lance 表 ${tableName} 清空后仍残留 ${remaining} 行`);
         }
+        this.tables.forgetEnsuredTable(tableName);
       }
       return tableNames.length;
     });

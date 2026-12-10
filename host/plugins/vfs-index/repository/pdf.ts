@@ -213,8 +213,16 @@ export function listPdfIdsMissingPreview(db: SqlExecutor, limit: number): string
   return db.all<Row>(
     `SELECT id FROM files
      WHERE mime_type = 'application/pdf'
-       AND preview_json IS NULL
        AND page_count > 0
+       AND (
+         preview_json IS NULL
+         OR (
+           json_valid(preview_json)
+           AND COALESCE(json_extract(preview_json, '$.isTruncated'), 0) = 1
+           AND COALESCE(json_extract(preview_json, '$.maxRenderedPages'), 0) BETWEEN 1 AND 3
+           AND COALESCE(json_array_length(preview_json, '$.pages'), 0) < MIN(page_count, 50)
+         )
+       )
      LIMIT ?1`,
     [limit],
   ).map((row) => text(row['id']));

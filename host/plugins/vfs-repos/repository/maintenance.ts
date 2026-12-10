@@ -100,6 +100,22 @@ function previewPages(raw: string): PreviewPage[] {
   return result;
 }
 
+function resetEmbeddingDimAndProfileAnnState(conn: SqlExecutor): void {
+  const dimColumns = tableColumns(conn, 'vfs_embedding_dims');
+  const dimResets: string[] = ['record_count = 0'];
+  if (dimColumns.has('ann_metric')) dimResets.push("ann_metric = 'exact'");
+  if (dimColumns.has('ann_index_version')) dimResets.push('ann_index_version = 0');
+  conn.run(`UPDATE vfs_embedding_dims SET ${dimResets.join(', ')}`);
+
+  const profileColumns = tableColumns(conn, 'vfs_index_profiles');
+  const profileResets: string[] = [];
+  if (profileColumns.has('ann_metric')) profileResets.push("ann_metric = 'exact'");
+  if (profileColumns.has('ann_index_version')) profileResets.push('ann_index_version = 0');
+  if (profileResets.length > 0) {
+    conn.run(`UPDATE vfs_index_profiles SET ${profileResets.join(', ')}`);
+  }
+}
+
 export class MaintenanceRepo implements MaintenanceRepository {
   private readonly deps: MaintenanceDependencies;
 
@@ -398,7 +414,7 @@ export class MaintenanceRepo implements MaintenanceRepository {
     const deletedUnits = databaseResult(() => conn.run('DELETE FROM vfs_index_units').changes);
     logInfo(`[VFS::handlers] 删除 ${deletedUnits} 个 units`);
 
-    databaseResult(() => conn.run('UPDATE vfs_embedding_dims SET record_count = 0'));
+    databaseResult(() => resetEmbeddingDimAndProfileAnnState(conn));
 
     const updatedResources = databaseResult(() => runWithoutChangeLogEcho(conn, 'resources', () => conn.run(
       `UPDATE resources
@@ -679,7 +695,7 @@ export class MaintenanceRepo implements MaintenanceRepository {
       }
       databaseResult(() => conn.run('DELETE FROM vfs_index_segments'));
       databaseResult(() => conn.run('DELETE FROM vfs_index_units'));
-      databaseResult(() => conn.run('UPDATE vfs_embedding_dims SET record_count = 0'));
+      databaseResult(() => resetEmbeddingDimAndProfileAnnState(conn));
       // Rust `handlers.rs:7193-7200` uses `unwrap_or(0)` for the count and then lets the
       // UPDATE fail; the vfs schema does not actually contain `vector_indexed_at`, so the
       // original command is known to fail after segments/units/dims were already cleared.

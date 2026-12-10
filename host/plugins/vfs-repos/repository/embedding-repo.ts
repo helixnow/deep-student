@@ -25,6 +25,15 @@ export const VFS_EMB_TABLE_PREFIX = 'vfs_emb_';
 const DIMENSION_COLUMNS = `dimension, modality, record_count, lance_table_name, created_at,
   last_used_at, model_config_id, model_name`;
 const CONFIG_BLOCKED_ERROR_SQL = "index_error LIKE '%嵌入模型配置%' OR index_error LIKE '%嵌入配置%' OR index_error LIKE '%未配置默认嵌入维度%'";
+const MM_CONFIG_BLOCKED_ERROR_SQL = [
+  "mm_index_error LIKE '%embedding@1 service is not available%'",
+  "mm_index_error LIKE '%does not expose multimodal embedding%'",
+  "mm_index_error LIKE '%L02 multimodal embedding service is not available%'",
+  "mm_index_error LIKE '%还没有启用多模态索引%'",
+  "mm_index_error LIKE '%未配置多模态嵌入%'",
+  "mm_index_error LIKE '%找不到多模态嵌入模型配置%'",
+  "mm_index_error LIKE '%多模态嵌入模型配置已禁用%'",
+].join(' OR ');
 
 function nowMs(): number { return Date.now(); }
 function invalidArgument(param: string, reason: string): VfsRepositoryError {
@@ -486,6 +495,59 @@ export class IndexStateRepo implements IndexStateRepository {
 
   markMmDisabled(conn: SqlExecutor, resourceId: string): void {
     this.setMmIndexState(conn, resourceId, INDEX_STATE_DISABLED, null);
+  }
+
+  reviveMmConfigBlocked(conn: SqlExecutor): number {
+    return databaseResult(() => {
+      conn.exec('BEGIN');
+      try {
+        const ids = mapIds(conn.all<Row>(
+          `SELECT id FROM resources WHERE mm_index_state = ?1 AND (${MM_CONFIG_BLOCKED_ERROR_SQL})`,
+          [INDEX_STATE_FAILED],
+        ));
+        if (ids.length === 0) {
+          conn.exec('COMMIT');
+          return 0;
+        }
+        let revived = 0;
+        for (let start = 0; start < ids.length; start += 500) {
+          const chunk = ids.slice(start, start + 500);
+          const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(',');
+          conn.run(
+            `UPDATE vfs_index_units SET mm_state = 'pending', mm_error = NULL
+             WHERE mm_required = 1 AND mm_state = 'failed' AND resource_id IN (${placeholders})`,
+            chunk,
+          );
+          runWithoutChangeLogEcho(conn, 'files', () => {
+            conn.run(
+              `UPDATE files SET mm_index_state = 'pending', mm_index_error = NULL
+               WHERE mm_index_state = 'failed' AND resource_id IN (${placeholders})`,
+              chunk,
+            );
+          });
+          runWithoutChangeLogEcho(conn, 'exam_sheets', () => {
+            conn.run(
+              `UPDATE exam_sheets SET mm_index_state = 'pending', mm_index_error = NULL
+               WHERE mm_index_state = 'failed' AND resource_id IN (${placeholders})`,
+              chunk,
+            );
+          });
+          revived += runWithoutChangeLogEcho(conn, 'resources', () => conn.run(
+            `UPDATE resources
+             SET mm_index_state = 'pending', mm_index_error = NULL,
+                 mm_index_retry_count = 0, mm_index_next_retry_at = 0
+             WHERE id IN (${placeholders})`,
+            chunk,
+          ).changes);
+        }
+        conn.exec('COMMIT');
+        return revived;
+      } catch (error) {
+        try { conn.exec('ROLLBACK'); }
+        catch (rollbackError) { logWarn('[VfsIndexStateRepo] Revive MM rollback failed:', rollbackError); }
+        throw error;
+      }
+    });
   }
 
   getMmPendingResources(conn: SqlExecutor, limit: number, maxRetries: number): string[] {

@@ -128,7 +128,7 @@ export interface LanceTable {
   countRows(): Promise<number>;
   schema(): Promise<LanceTableSchema>;
   addColumns(expressions: readonly (readonly [string, string])[]): Promise<void>;
-  createIndex(columns: readonly string[], kind: string): Promise<void>;
+  createIndex(columns: readonly string[], kind: string, options?: { replace?: boolean }): Promise<void>;
   add(rows: readonly LanceWritableRow[]): Promise<void>;
   delete(filter: string): Promise<void>;
   optimize(

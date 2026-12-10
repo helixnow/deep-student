@@ -213,6 +213,10 @@ export function reviveConfigBlocked(db: SqlExecutor): number {
   return requireVfsTableOwners(db).indexStates.reviveConfigBlocked(db);
 }
 
+export function reviveMmConfigBlocked(db: SqlExecutor): number {
+  return requireVfsTableOwners(db).indexStates.reviveMmConfigBlocked?.(db) ?? 0;
+}
+
 /** One-shot migration: requeue multi-page PDF resources for paged units. */
 export function requeuePagedPdfsOnce(db: SqlExecutor): number {
   return requireVfsTableOwners(db).indexStates.requeuePagedPdfsOnce(db);

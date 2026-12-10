@@ -194,11 +194,15 @@ class VectorLanceTable implements LanceTable {
     );
   }
 
-  async createIndex(columns: readonly string[], kind: string): Promise<void> {
+  async createIndex(
+    columns: readonly string[],
+    kind: string,
+    options?: { replace?: boolean },
+  ): Promise<void> {
     if (this.extras.createIndex === undefined) {
       throw other(`F7 vector 服务缺少 createIndex 能力: ${kind}(${columns.join(', ')})`);
     }
-    await this.extras.createIndex(columns, kind);
+    await this.extras.createIndex(columns, kind, options);
   }
 
   async add(rows: readonly LanceWritableRow[]): Promise<void> {

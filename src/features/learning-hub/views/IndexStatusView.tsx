@@ -255,12 +255,11 @@ const MM_FETCH_MAX_PAGES = 25;
 
 /**
  * 判断资源是否为「待多模态索引」候选。
- * 与后端 mm 统计口径一致：支持 MM 的类型 + 有预览 + 未 indexed/disabled。
+ * 与后端 mm 统计口径一致：支持 MM 的类型且未被标为 indexed/disabled（无视觉源的文件后端已标为 disabled）。
  */
 const isMmIndexCandidate = (r: ResourceIndexStatus): boolean => {
   const isMmType = r.resourceType === 'textbook' || r.resourceType === 'exam' || r.resourceType === 'image' || r.resourceType === 'file';
-  const hasPreview = r.resourceType !== 'file' || r.hasOcr;
-  return isMmType && hasPreview && r.mmIndexState !== 'indexed' && r.mmIndexState !== 'disabled';
+  return isMmType && r.mmIndexState !== 'indexed' && r.mmIndexState !== 'disabled';
 };
 
 // ============================================================================
@@ -2109,9 +2108,9 @@ export const IndexStatusView: React.FC = () => {
                 <span className="font-mono font-semibold">{dimensions.length > 0 ? dimensions[0].dimension : '-'}</span>
               </div>
               <div className="flex items-center gap-1.5 text-xs">
-                <WarningCircle className={cn('h-3 w-3 shrink-0', summary.failedCount > 0 ? 'text-danger' : 'text-muted-foreground')} />
+                <WarningCircle className={cn('h-3 w-3 shrink-0', summary.failedCount + summary.mmFailedCount > 0 ? 'text-danger' : 'text-muted-foreground')} />
                 <span className="text-muted-foreground shrink-0">{t('indexStatus.stats.errors')}</span>
-                <span className={cn('font-semibold tabular-nums', summary.failedCount > 0 && 'text-danger')}>{summary.failedCount + summary.mmFailedCount}</span>
+                <span className={cn('font-semibold tabular-nums', summary.failedCount + summary.mmFailedCount > 0 && 'text-danger')}>{summary.failedCount + summary.mmFailedCount}</span>
               </div>
               <div className="flex items-center gap-1.5 text-xs">
                 <Clock className={cn('h-3 w-3 shrink-0', summary.staleCount > 0 ? 'text-warning' : 'text-muted-foreground')} />

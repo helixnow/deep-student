@@ -18,7 +18,7 @@ export interface VectorTable {
   }): Promise<VectorRow[]>;
   schema?(): Promise<{ fields: readonly { name: string; type?: string; nullable?: boolean }[] }>;
   addColumns?(expressions: readonly (readonly [string, string])[]): Promise<void>;
-  createIndex?(columns: readonly string[], kind: string): Promise<void>;
+  createIndex?(columns: readonly string[], kind: string, options?: { replace?: boolean }): Promise<void>;
   fullTextSearch?(text: string, options: { columns?: string[]; filter?: string; limit: number }): Promise<VectorRow[]>;
   /** The installed Node binding exposes all-actions optimize only, not separate compact/prune/index. */
   optimizeAll?(options?: { olderThanDays?: number; deleteUnverified?: boolean }): Promise<void>;
