@@ -257,6 +257,17 @@ export function newCardSeed(nowMs: number): FsrsImportedSchedule {
   return { state: 0, stability: null, difficulty: null, elapsedDays: 0, scheduledDays: 0, reps: 0, lapses: 0, dueMs: nowMs, lastReviewMs: null, suspended: false };
 }
 
+const IMPORTED_REVIEW_LOG_BATCH_SIZE = 50;
+const IMPORTED_REVIEW_LOG_INSERT_HEAD = `INSERT INTO fsrs_review_logs (
+  id, card_state_id, anki_card_id, rating, state_before, state_after,
+  stability_before, stability_after, difficulty_before, difficulty_after,
+  scheduled_days, elapsed_days, due_before_ms, due_after_ms,
+  review_ms, duration_ms, fsrs_params_version, created_at, updated_at,
+  state_before_json, mastery_synced_at
+) VALUES `;
+/** 15 bound parameters per row (6 NULL columns are literals); 50 rows = 750 < SQLite's legacy 999-variable limit. */
+const IMPORTED_REVIEW_LOG_ROW_PLACEHOLDERS = '(?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?)';
+
 /** 导入卡片时把历史 Anki `revlog` 批量写入 `fsrs_review_logs`（`state_before_json = NULL`，不回溯撤销）。 */
 export function insertImportedReviewLogsInTx(
   db: SqlExecutor,
@@ -265,39 +276,41 @@ export function insertImportedReviewLogsInTx(
   logs: readonly FsrsImportedReviewLog[],
   nowRfc: string,
 ): number {
-  if (logs.length === 0) return 0;
-  let inserted = 0;
+  const validLogs: FsrsImportedReviewLog[] = [];
   for (const log of logs) {
     if (!Number.isInteger(log.rating) || log.rating < 1 || log.rating > 4) continue;
     if (!Number.isFinite(log.reviewMs) || log.reviewMs <= 0) continue;
-    const logId = globalThis.crypto.randomUUID();
+    validLogs.push(log);
+  }
+  if (validLogs.length === 0) return 0;
+
+  let inserted = 0;
+  for (let offset = 0; offset < validLogs.length; offset += IMPORTED_REVIEW_LOG_BATCH_SIZE) {
+    const batch = validLogs.slice(offset, offset + IMPORTED_REVIEW_LOG_BATCH_SIZE);
+    const placeholders = batch.map(() => IMPORTED_REVIEW_LOG_ROW_PLACEHOLDERS).join(', ');
+    const params = batch.flatMap((log) => [
+      globalThis.crypto.randomUUID(),
+      stateId,
+      ankiCardId,
+      log.rating,
+      log.stateBefore,
+      log.stateAfter,
+      log.scheduledDays,
+      log.elapsedDays,
+      log.dueAfterMs,
+      Math.trunc(log.reviewMs),
+      log.durationMs,
+      FSRS_PARAMS_VERSION,
+      nowRfc,
+      nowRfc,
+      nowRfc,
+    ]);
     try {
-      db.run(`INSERT INTO fsrs_review_logs (
-        id, card_state_id, anki_card_id, rating, state_before, state_after,
-        stability_before, stability_after, difficulty_before, difficulty_after,
-        scheduled_days, elapsed_days, due_before_ms, due_after_ms,
-        review_ms, duration_ms, fsrs_params_version, created_at, updated_at,
-        state_before_json, mastery_synced_at
-      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?13, NULL, ?13)`,
-      [
-        logId,
-        stateId,
-        ankiCardId,
-        log.rating,
-        log.stateBefore,
-        log.stateAfter,
-        log.scheduledDays,
-        log.elapsedDays,
-        log.dueAfterMs,
-        Math.trunc(log.reviewMs),
-        log.durationMs,
-        FSRS_PARAMS_VERSION,
-        nowRfc,
-      ]);
-      inserted += 1;
+      db.run(`${IMPORTED_REVIEW_LOG_INSERT_HEAD}${placeholders}`, params);
     } catch (e) {
       throw appError('Database', `写入导入复习日志失败: ${errorText(e)}`);
     }
+    inserted += batch.length;
   }
   return inserted;
 }
