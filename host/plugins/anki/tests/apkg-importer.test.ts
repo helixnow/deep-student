@@ -416,6 +416,50 @@ function makeApkg(entries: ReadonlyArray<readonly [string, Buffer]>): Buffer {
   return Buffer.from(buildZip(entries.map(([name, data]) => ({ name, data }))));
 }
 
+function makeRevlogApkg(logCount: number, t0 = 1_700_000_000_000): Buffer {
+  const file = tempPath('revlog-collection');
+  const handle = env.storage.openFile(file);
+  try {
+    handle.exec(`
+      PRAGMA journal_mode = DELETE;
+      CREATE TABLE col (models TEXT NOT NULL, decks TEXT NOT NULL, crt INTEGER NOT NULL);
+      CREATE TABLE notes (
+        id INTEGER PRIMARY KEY, mid INTEGER NOT NULL, tags TEXT NOT NULL, flds TEXT NOT NULL
+      );
+      CREATE TABLE cards (
+        id INTEGER PRIMARY KEY, nid INTEGER NOT NULL, did INTEGER NOT NULL, ord INTEGER NOT NULL,
+        type INTEGER NOT NULL, queue INTEGER NOT NULL, due INTEGER NOT NULL, ivl INTEGER NOT NULL,
+        factor INTEGER NOT NULL, reps INTEGER NOT NULL, lapses INTEGER NOT NULL
+      );
+      CREATE TABLE revlog (
+        id INTEGER PRIMARY KEY, cid INTEGER NOT NULL, usn INTEGER NOT NULL,
+        ease INTEGER NOT NULL, ivl INTEGER NOT NULL, lastIvl INTEGER NOT NULL,
+        factor INTEGER NOT NULL, time INTEGER NOT NULL, type INTEGER NOT NULL
+      );
+    `);
+    handle.run('INSERT INTO col (models, decks, crt) VALUES (?1, ?2, ?3)', [
+      JSON.stringify({ 100: modelJson(0, [['Front', 0], ['Back', 1]]) }),
+      JSON.stringify({ 1: { name: 'Imported' } }),
+      1_700_000_000,
+    ]);
+    handle.run("INSERT INTO notes (id, mid, tags, flds) VALUES (1, 100, '', 'Q1\u001fA1')");
+    handle.run(
+      'INSERT INTO cards (id, nid, did, ord, type, queue, due, ivl, factor, reps, lapses) VALUES (10, 1, 1, 0, 2, 2, 10, 5, 2500, 3, 1)',
+    );
+    for (let i = 0; i < logCount; i += 1) {
+      handle.run(
+        'INSERT INTO revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) VALUES (?1, 10, -1, 3, ?2, 0, 2500, 3000, ?3)',
+        [t0 + i * 1_000, (i % 3) * 5 + 1, i === 0 ? 0 : 1],
+      );
+    }
+  } finally {
+    env.storage.close(handle);
+  }
+  const bytes = fs.readFileSync(file);
+  fs.rmSync(file, { force: true });
+  return makeApkg([['collection.anki2', bytes]]);
+}
+
 /** 手工编码 protobuf MediaEntries（每条 entry 含 name=field1 + size=field2）。 */
 function encodeMediaEntries(names: readonly string[]): Buffer {
   const chunks: Buffer[] = [];
@@ -2235,6 +2279,60 @@ describe('crates/dstu-anki/src/apkg_importer_service.rs::tests', () => {
         state_before_json: null,
       },
     ]);
+  });
+
+  it('imports revlog batches at 49/50/51 boundaries with one change_log INSERT per log', () => {
+    db.run('DELETE FROM __change_log');
+    const t0 = 1_700_000_000_000;
+    for (const logCount of [49, 50, 51]) {
+      const beforeLogs = Number(db.pluck('SELECT COUNT(*) FROM fsrs_review_logs'));
+      const beforeLogChanges = Number(db.pluck(
+        "SELECT COUNT(*) FROM __change_log WHERE table_name = 'fsrs_review_logs' AND upper(operation) = 'INSERT'",
+      ));
+      const result = service().withReviewEnqueue().importBytes(
+        makeRevlogApkg(logCount, t0), `revlog-${logCount}.apkg`, null,
+      );
+      expect(result.importedCards).toBe(1);
+      expect(result.reviewEnqueue?.enqueued).toBe(1);
+      const rows = db.all<{ review_ms: number; rating: number }>(
+        'SELECT review_ms, rating FROM fsrs_review_logs WHERE anki_card_id = ?1 ORDER BY rowid',
+        [result.cardIds[0]!],
+      );
+      expect(rows).toHaveLength(logCount);
+      expect(rows.map(row => row.review_ms)).toEqual(
+        Array.from({ length: logCount }, (_, index) => t0 + index * 1_000),
+      );
+      expect(rows.every(row => row.rating === 3)).toBe(true);
+      expect(Number(db.pluck('SELECT COUNT(*) FROM fsrs_review_logs')) - beforeLogs).toBe(logCount);
+      expect(Number(db.pluck(
+        "SELECT COUNT(*) FROM __change_log WHERE table_name = 'fsrs_review_logs' AND upper(operation) = 'INSERT'",
+      )) - beforeLogChanges).toBe(logCount);
+    }
+  });
+
+  it('duplicate APKG re-import with revlogs adds no FSRS logs or change_log INSERT rows', () => {
+    db.run('DELETE FROM __change_log');
+    const apkg = makeRevlogApkg(55);
+    const first = service().withReviewEnqueue().withDeduplicateExisting().importBytes(apkg, 'revlog-dedup.apkg', null);
+    expect(first.importedCards).toBe(1);
+    const logIds = db.all<{ id: string }>('SELECT id FROM fsrs_review_logs ORDER BY rowid').map(row => row.id);
+    expect(logIds).toHaveLength(55);
+    const changesBefore = db.all<{ id: number; record_id: string; operation: string }>(
+      "SELECT id, record_id, operation FROM __change_log WHERE table_name = 'fsrs_review_logs' ORDER BY id",
+    );
+    expect(changesBefore).toHaveLength(55);
+    expect(changesBefore.map(row => row.record_id)).toEqual(logIds);
+    expect(changesBefore.every(row => row.operation === 'INSERT')).toBe(true);
+
+    const second = service().withReviewEnqueue().withDeduplicateExisting().importBytes(apkg, 'revlog-dedup.apkg', null);
+    expect(second.importedCards).toBe(0);
+    expect(second.cardIds).toEqual([]);
+    expect(second.reviewEnqueue).toEqual({ enqueued: 0, withHistory: 0, suspended: 0 });
+    expect(Number(db.pluck('SELECT COUNT(*) FROM fsrs_card_states'))).toBe(1);
+    expect(Number(db.pluck('SELECT COUNT(*) FROM fsrs_review_logs'))).toBe(55);
+    expect(db.all(
+      "SELECT id, record_id, operation FROM __change_log WHERE table_name = 'fsrs_review_logs' ORDER BY id",
+    )).toEqual(changesBefore);
   });
 
   it('withDeduplicateExisting skips live duplicate apkg_import cards, reuses document_id when all skipped, and omits empty document_tasks', () => {
