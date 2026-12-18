@@ -608,7 +608,7 @@ export class ToolRounds implements ToolRoundRunner {
       cancellation: init.cancellation, memoryEnabled: init.memoryEnabled, ragEnabled: init.ragEnabled,
       webSearchEnabled: init.webSearchEnabled };
     const admission = ToolAdmission.create(call.arguments);
-    if (init.cancellation?.aborted) return preflightBlockedResult(hook, this.ports.gate, '操作已中止，请先确认当前状态');
+    if (init.cancellation?.aborted) return preflightBlockedResult(hook, this.ports.gate, '流已取消，工具执行中止');
     const gated = await this.gate.beforeTool(hook, admission);
     if (gated.kind === 'block') return gated.result;
     const authority = admission.authorityAdmission();

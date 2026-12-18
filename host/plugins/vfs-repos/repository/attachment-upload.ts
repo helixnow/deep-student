@@ -66,7 +66,7 @@ export interface AttachmentUploadHost {
   decodeBase64Bounded(input: string, maxBytes: number): Uint8Array;
   computeHash(data: Uint8Array): string;
   inferTypeFromMime(mimeType: string): string;
-  getByHash(conn: SqlExecutor, contentHash: string): VfsAttachment | null;
+  getByHash(conn: SqlExecutor, contentHash: string, includeFileHash?: boolean): VfsAttachment | null;
   getById(conn: SqlExecutor, id: string): VfsAttachment | null;
   getProcessingStatus(conn: SqlExecutor, attachmentId: string): [string | null, number | null, string[] | null];
   restoreAndRenameWithConn(conn: SqlExecutor, id: string, newName: string): void;
@@ -100,7 +100,8 @@ export class AttachmentUploadPipeline {
 
     // Rust 3.5: an existing active/deleted hash returns before PDF/text
     // rendering; only the stale-PDF repair branch renders here.
-    const existing = this.host.getByHash(conn, contentHash);
+    // SHA-only library rows must reach the atomic upsert to acquire their attachment metadata.
+    const existing = this.host.getByHash(conn, contentHash, false);
     const persistedPath = existing?.blobHash || (existing === null && data.byteLength >= INLINE_SIZE_THRESHOLD)
       ? await this.host.blobs.persistBlob(conn, blobsDir, data, inferExtension(params.mimeType, params.name), existing?.blobHash ?? undefined)
       : undefined;
@@ -417,7 +418,7 @@ export class AttachmentUploadPipeline {
     const { data, contentHash, attachmentType, isPdf, previewJson, extractedText, pageCount } = prepared;
     const size = data.length;
 
-    const existing = this.host.getByHash(conn, contentHash);
+    const existing = this.host.getByHash(conn, contentHash, false);
     if (existing !== null) {
       if (existing.deletedAt === undefined) {
         const [status, percent, modes] = this.host.getProcessingStatus(conn, existing.id);
@@ -484,7 +485,7 @@ export class AttachmentUploadPipeline {
           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
           ON CONFLICT(sha256) DO UPDATE SET
             updated_at = excluded.updated_at,
-            content_hash = COALESCE(files.content_hash, excluded.content_hash),
+            content_hash = COALESCE(NULLIF(files.content_hash, ''), excluded.content_hash),
             name = COALESCE(files.name, excluded.name)
           RETURNING id, content_hash, deleted_at`,
         [attachmentId, resourceId, blobHash, attachmentType, params.name, params.mimeType, size,

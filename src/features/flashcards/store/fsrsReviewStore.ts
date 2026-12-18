@@ -1585,6 +1585,9 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       }
       queueIndex = nextReviewableIndex(queue, queueIndex);
       const sessionDone = queue.length > 0 && queueIndex >= queue.length;
+      // If the batch is already complete, a late peer update must not subtract
+      // the same reviews again before the pending stats response arrives.
+      const estimatedDue = state.remainingDueAfterSession ?? Math.max(0, state.dueTotal - state.sessionRatedCount);
       return {
         queue,
         queueIndex,
@@ -1594,9 +1597,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         lastReview: reviewHistory[reviewHistory.length - 1] ?? null,
         reviewHistory,
         ratingPreviews,
-        remainingDueAfterSession: sessionDone
-          ? Math.max(0, state.dueTotal - state.sessionRatedCount)
-          : state.remainingDueAfterSession,
+        ...(sessionDone ? { remainingDueAfterSession: estimatedDue, dueTotal: estimatedDue } : {}),
       };
     });
 
@@ -1897,6 +1898,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
           sessionStreak,
           sessionBestStreak,
           remainingDueAfterSession,
+          ...(sessionDone && remainingDueAfterSession !== null ? { dueTotal: remainingDueAfterSession } : {}),
           recentLocalLogIds: pushRecentLocalLogId(state.recentLocalLogIds, logId),
           pendingRateOp: null,
         };

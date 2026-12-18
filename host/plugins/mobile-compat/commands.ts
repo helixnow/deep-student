@@ -75,6 +75,7 @@ export const COMPAT_COMMANDS = [
   "debug_get_database_stats",
   "debug_vfs_migration_status",
   "debug_vfs_textbook_pages",
+  "desktop_control",
   "export_mcp_config",
   "export_startup_recovery_incident",
   "export_startup_recovery_report",

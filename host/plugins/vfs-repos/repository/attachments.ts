@@ -84,7 +84,7 @@ export class AttachmentRepo implements AttachmentRepository {
       decodeBase64Bounded: (input, maxBytes) => this.decodeBase64Bounded(input, maxBytes),
       computeHash: (data) => this.computeHash(data),
       inferTypeFromMime: (mimeType) => this.inferTypeFromMime(mimeType),
-      getByHash: (conn, contentHash) => this.getByHash(conn, contentHash),
+      getByHash: (conn, contentHash, includeFileHash) => this.getByHash(conn, contentHash, includeFileHash),
       getById: (conn, id) => this.getById(conn, id),
       getProcessingStatus: (conn, attachmentId) => this.getProcessingStatus(conn, attachmentId),
       restoreAndRenameWithConn: (conn, id, newName) => this.restoreAndRenameWithConn(conn, id, newName),
@@ -409,11 +409,11 @@ export class AttachmentRepo implements AttachmentRepository {
     });
   }
 
-  getByHash(conn: SqlExecutor, contentHash: string): VfsAttachment | null {
+  getByHash(conn: SqlExecutor, contentHash: string, includeFileHash = true): VfsAttachment | null {
     return databaseResult(() => {
       const row = conn.get<Row>(`SELECT ${ATTACHMENT_COLUMNS} FROM files
-        WHERE content_hash = ?1 OR (NULLIF(content_hash, '') IS NULL AND sha256 = ?1)
-        ORDER BY deleted_at IS NULL DESC LIMIT 1`, [contentHash]);
+        WHERE content_hash = ?1 ${includeFileHash ? "OR (NULLIF(content_hash, '') IS NULL AND sha256 = ?1)" : ''}
+        ORDER BY deleted_at IS NULL DESC, content_hash = ?1 DESC LIMIT 1`, [contentHash]);
       return row === undefined ? null : rowToAttachment(row);
     });
   }
@@ -445,21 +445,14 @@ export class AttachmentRepo implements AttachmentRepository {
 
   getContentBounded(conn: SqlExecutor, blobsDir: string, id: string, maxBytes: number): string | null {
     return databaseResult(() => {
-      const source = this.getContentSource(conn, blobsDir, id);
+      const source = this.getContentSource(conn, blobsDir, id, maxBytes);
       if (source === null) return null;
-      if (source.kind === 'base64') {
-        const decodedUpperBound = base64ByteLength(source.data);
-        if (decodedUpperBound > maxBytes) {
-          throw invalidArgument('max_bytes',
-            `attachment content exceeds preview limit: ${decodedUpperBound} > ${maxBytes} bytes`);
-        }
-        return source.data;
-      }
+      if (source.kind === 'base64') return source.data;
       return toBase64(this.readFileBounded(source.path, maxBytes));
     });
   }
 
-  getContentSource(conn: SqlExecutor, blobsDir: string, id: string): VfsAttachmentContentSource | null {
+  getContentSource(conn: SqlExecutor, blobsDir: string, id: string, maxInlineBytes?: number): VfsAttachmentContentSource | null {
     return databaseResult(() => {
       const attachment = this.getById(conn, id, { resolveAlias: true });
       if (attachment === null) return null;
@@ -482,7 +475,18 @@ export class AttachmentRepo implements AttachmentRepository {
         if (data && resourceRow?.storage_mode === 'inline' && !resourceExternalHash && !isExtract && !isPlain
           && data !== resourceRow.original_path) {
           const base64 = normalizeAttachmentBase64(data, attachment.size);
-          if (base64 !== null) return { kind: 'base64', data: base64 };
+          if (base64 !== null) {
+            if (maxInlineBytes !== undefined) {
+              // Preserve the legacy text preview budget. Binary payloads (notably
+              // grading images) are bounded by decoded bytes, excluding padding.
+              const bytes = isText ? base64.length / 4 * 3 : base64ByteLength(base64);
+              if (bytes > maxInlineBytes) {
+                throw invalidArgument('max_bytes',
+                  `attachment content exceeds preview limit: ${bytes} > ${maxInlineBytes} bytes`);
+              }
+            }
+            return { kind: 'base64', data: base64 };
+          }
         }
 
         const originalPath = optionalText(resourceRow?.original_path);

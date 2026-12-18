@@ -255,7 +255,12 @@ export async function sendMessage(host: TauriAdapterHost, content: string, attac
       throw error;
     }
     console.error(LOG_PREFIX, 'Send message failed:', errorMsg);
-    if (committedAssistantId && host.getCurrentState().currentStreamingMessageId === committedAssistantId) {
+    // Preserve the direct adapter's cleanup on an idle preflight failure.
+    // Never abort a different turn that started while preparation was pending.
+    const state = host.getCurrentState();
+    if (committedAssistantId
+      ? state.currentStreamingMessageId === committedAssistantId
+      : state.sessionStatus === 'idle' && state.currentStreamingMessageId === null) {
       try { await host.store.abortStream(); } catch { /* Keep the original send error. */ }
     }
     // 显示错误提示（使用 i18n）

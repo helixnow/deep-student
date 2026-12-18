@@ -129,6 +129,18 @@
     }
    },
    {
+    "id": "dstu.ui.chat/tool-result/desktop/desktop_prepare_cards",
+    "key": "desktop_prepare_cards",
+    "order": 0,
+    "owner": "dstu.ui.chat",
+    "origin": "builtin",
+    "value": {
+     "component": "function",
+     "placement": "block",
+     "when": "function"
+    }
+   },
+   {
     "id": "dstu.ui.chat/tool-result/doc-read/docx_extract_tables",
     "key": "docx_extract_tables",
     "order": 0,
