@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.26](https://github.com/helixnow/deep-student/compare/v0.20.25...v0.20.26) (2026-12-18)
+
+
+### Features
+
+* improve notes, desktop controls, attachments, question images and flashcard review ([#638](https://github.com/helixnow/deep-student/issues/638)) ([e022b86](https://github.com/helixnow/deep-student/commit/e022b86dc56e588caca9ec63a8be2fd3e04a7712))
+
 ## [0.20.25](https://github.com/helixnow/deep-student/compare/v0.20.24...v0.20.25) (2026-12-10)
 
 
