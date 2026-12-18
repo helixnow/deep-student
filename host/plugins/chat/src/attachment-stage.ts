@@ -381,11 +381,6 @@ function removeIgnoringError(target: string): boolean {
   try { chatLocalFs().removeForce(target); return true; } catch { return false; }
 }
 
-/** `let _ = std::fs::remove_dir_all(...)`: drops a half-extracted directory. */
-async function removeDirIgnoringError(target: string): Promise<void> {
-  try { await chatLocalFs().removeDirForce(target); } catch { /* Preserve the extraction error. */ }
-}
-
 /** The stage index is only a cache: a failed write is deliberately discarded. */
 function writeIgnoringError(file: string, raw: string): boolean {
   return chatLocalFs().writeTextIgnoring(file, raw);
@@ -614,7 +609,12 @@ export async function extractZipIntoTempRoot(tempRootPath: string, zipRelativePa
       hint: '解压完成。请在当前可用的文件工具中使用 root_id=temp 和 files 中的完整相对路径，无需再次拼接 extract_dir。',
     };
   } catch (error) {
-    await removeDirIgnoringError(extractDirCanon);
+    try {
+      await chatLocalFs().removeDirForce(extractDirCanon);
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError],
+        `${errorText(error)}. Failed to clean up partial extraction: ${ioMessage(cleanupError)}`);
+    }
     throw error;
   }
 }

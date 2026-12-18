@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CrepeEditorApi, CrepeSelectionAction } from '@/components/crepe';
 import { NotesChromeSlotContext, NotesChromeSlotVisibleContext } from '../notesChromeSlot';
-import { publishNotesFindQuery } from '@/shared/notes/findQueryBridge';
+import { publishNotesFindQuery } from '@/events/notesFindQuery';
 
 const mocks = vi.hoisted(() => ({
   crepeMarkdown: '# Initial\n\nBody',

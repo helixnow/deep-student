@@ -2,6 +2,7 @@
  * R1-15 — appendToQueue 铁律 + qbank 刷新守卫
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { addTypedEventListener } from '@/events/registry';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async () => []),
@@ -457,8 +458,8 @@ describe('appendToQueue 铁律（R1-15）', () => {
     const onStats = vi.fn();
     useFsrsReviewStore.setState({ screen: 'library' });
     vi.mocked(agentFlashMany).mockClear();
-    window.addEventListener(FSRS_LIBRARY_REFRESH_EVENT, onLibrary);
-    window.addEventListener(FSRS_STATS_REFRESH_EVENT, onStats);
+    const stopLibrary = addTypedEventListener(FSRS_LIBRARY_REFRESH_EVENT, (_, event) => onLibrary(event));
+    const stopStats = addTypedEventListener(FSRS_STATS_REFRESH_EVENT, onStats);
     try {
       handleFsrsDomainChange({
         source: 'user', action: 'import',
@@ -469,8 +470,8 @@ describe('appendToQueue 铁律（R1-15）', () => {
       expect(onStats).toHaveBeenCalledTimes(1);
       expect(agentFlashMany).not.toHaveBeenCalled();
     } finally {
-      window.removeEventListener(FSRS_LIBRARY_REFRESH_EVENT, onLibrary);
-      window.removeEventListener(FSRS_STATS_REFRESH_EVENT, onStats);
+      stopLibrary();
+      stopStats();
     }
   });
 

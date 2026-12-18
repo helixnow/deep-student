@@ -6,7 +6,7 @@ import {
   consumeNotesFindRequest,
   NOTES_FIND_QUERY_EVENT,
   publishNotesFindQuery,
-} from '@/shared/notes/findQueryBridge';
+} from '@/events/notesFindQuery';
 
 afterEach(clearPendingNotesFindQueriesForTests);
 

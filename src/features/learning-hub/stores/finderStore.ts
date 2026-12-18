@@ -885,7 +885,7 @@ export function createFinderStore(bucketId: string) {
           result = { ok: true as const, value: [] as DstuNode[] };
         } else if (currentPath.viewKind === 'recent') {
           // hydrate-then-filter：先 dstu.get 再用活名 filter（避免改名后搜新名漏命中）
-          const { useRecentStore } = await import('@/shared/recentStore');
+          const { useRecentStore } = await import('@/stores/recentStore');
           let recentItems = useRecentStore.getState().getRecentItems();
           if (currentPath.typeFilter) {
             recentItems = recentItems.filter((item) => item.type === currentPath.typeFilter);
@@ -1035,7 +1035,7 @@ export function createFinderStore(bucketId: string) {
         }
 
         if (path.viewKind === 'recent') {
-          const { useRecentStore } = await import('@/shared/recentStore');
+          const { useRecentStore } = await import('@/stores/recentStore');
           let recentItems = useRecentStore.getState().getRecentItems();
           if (path.typeFilter) {
             recentItems = recentItems.filter((item) => item.type === path.typeFilter);

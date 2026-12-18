@@ -126,9 +126,9 @@ module.exports = {
       const arch = context.arch === require('builder-util').Arch.arm64 ? 'arm64' : 'x86_64';
       require('./scripts/build-system-ocr.cjs')(
         path.join(resourcesDir, '..', 'MacOS', 'dstu-system-ocr'), arch);
-      require('./scripts/build-desktop.cjs')(path.join(resourcesDir, '..', 'MacOS', 'dstu-desktop'), arch);
+      require('./native/build-desktop.cjs')(path.join(resourcesDir, '..', 'MacOS', 'dstu-desktop'), arch);
     } else if (context.electronPlatformName === 'win32') {
-      require('./scripts/build-desktop.cjs')(path.join(resourcesDir, 'dstu-desktop.exe'), 'x64');
+      require('./native/build-desktop.cjs')(path.join(resourcesDir, 'dstu-desktop.exe'), 'x64');
     }
   },
   extraResources: [

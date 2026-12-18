@@ -1,3 +1,5 @@
+import { dispatchTypedEvent } from './registry';
+
 export interface NotesFindQuery {
   noteId: string;
   query: string;
@@ -19,9 +21,7 @@ export function publishNotesFindQuery(request: NotesFindQuery): void {
   if (!request.noteId || !query) return;
   const detail = { ...request, query };
   pendingByNoteId.set(request.noteId, detail);
-  window.dispatchEvent(new CustomEvent<NotesFindQuery>(NOTES_FIND_QUERY_EVENT, {
-    detail,
-  }));
+  dispatchTypedEvent(NOTES_FIND_QUERY_EVENT, detail);
 }
 
 export function consumeNotesFindQuery(noteId: string | null | undefined): string | null {

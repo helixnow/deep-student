@@ -500,7 +500,9 @@ export class AttachmentRepo implements AttachmentRepository {
             continue;
           }
           try { if (vfsReposLocalRuntime().stat(blobPath).kind === 'file') return { kind: 'file', path: blobPath }; }
-          catch { /* Try the next stored blob reference. */ }
+          catch (error) {
+            logWarn(`[VFS::AttachmentRepo] Cannot inspect blob ${hash} for attachment ${fileId}:`, error);
+          }
         }
         logWarn(`[VFS::AttachmentRepo] Fallback exhausted for ${fileId} (resource_id=${attachment.resourceId}), returning None`);
         return null;

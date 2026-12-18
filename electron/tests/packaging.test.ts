@@ -42,7 +42,7 @@ const root = resolve(import.meta.dirname, '..', '..');
 const macMain = require('../scripts/mac-main-stub.cjs');
 const buildSystemOcrId = require.resolve('../scripts/build-system-ocr.cjs');
 require(buildSystemOcrId);
-const buildDesktopId = require.resolve('../scripts/build-desktop.cjs');
+const buildDesktopId = require.resolve('../native/build-desktop.cjs');
 require(buildDesktopId);
 const dirs: string[] = [];
 afterEach(() => {
@@ -270,6 +270,7 @@ it('the files patterns keep every asset the Host reads at runtime and drop tests
     'electron/signing/entitlements.mac.adhoc.plist',
     'electron/.build/dstu-desktop',
     'electron/.build/dstu-desktop.exe',
+    'electron/native/build-desktop.cjs',
     'electron/native/Desktop.cs',
     'electron/native/desktop.swift',
     'electron/tests/desktop/acceptance.mjs',

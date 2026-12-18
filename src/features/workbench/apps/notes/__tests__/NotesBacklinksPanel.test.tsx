@@ -22,8 +22,8 @@ vi.mock('@/dstu', () => ({
 }));
 
 // 定位桥：断言点击行后发布 find/heading 目标（真实实现是发布并保留的全局 map）
-vi.mock('@/shared/notes/findQueryBridge', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/shared/notes/findQueryBridge')>();
+vi.mock('@/events/notesFindQuery', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/events/notesFindQuery')>();
   return { ...actual, publishNotesFindQuery };
 });
 vi.mock('@/features/notes/headingTargetBridge', async (importOriginal) => {

@@ -3,7 +3,8 @@ import { NotePencil, ClockCounterClockwise } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { useRecentStore } from '@/shared/recentStore';
+import { dispatchTypedEvent } from '@/events/registry';
+import { useRecentStore } from '@/stores/recentStore';
 import { VfsErrorCode } from '@/shared/result';
 import { getErrorMessage } from '@/utils/errorUtils';
 
@@ -31,7 +32,7 @@ export function MobileNoteActions() {
       useRecentStore.getState().addRecent({ id, name, type, path: notePath });
       if (!actionsRef.current) return;
       // No Chat source: the classic shell opens the full Library editor.
-      window.dispatchEvent(new CustomEvent('DSTU_OPEN_NOTE', { detail: { noteId: id } }));
+      dispatchTypedEvent('DSTU_OPEN_NOTE', { noteId: id });
     } catch (error) {
       showGlobalNotification('error', getErrorMessage(error));
     } finally {

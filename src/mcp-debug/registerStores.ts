@@ -77,7 +77,7 @@ export async function registerAllStores(): Promise<void> {
     },
     {
       name: 'recent',
-      module: () => import('@/shared/recentStore'),
+      module: () => import('@/stores/recentStore'),
       exportName: 'useRecentStore',
     },
     // 研究相关

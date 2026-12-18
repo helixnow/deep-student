@@ -1,7 +1,7 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { useRecentStore } from '@/shared/recentStore';
+import { useRecentStore } from '@/stores/recentStore';
 import { VfsErrorCode } from '@/shared/result';
 import { MobileNoteActions } from '../MobileNoteActions';
 

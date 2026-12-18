@@ -1,5 +1,6 @@
 import { BREAKPOINTS } from '@/config/breakpoints';
 import { MOBILE_LAYOUT } from '@/config/mobileLayout';
+import { addTypedEventListener } from '@/events/registry';
 
 const MOBILE_SAFE_AREA_TOP = 'var(--android-safe-area-top, env(safe-area-inset-top, 0px))';
 const MOBILE_SAFE_AREA_BOTTOM = 'var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px))';
@@ -26,9 +27,7 @@ export function getStorageWarningHeight(): number {
 }
 
 export function subscribeStorageWarningHeight(listener: () => void) {
-  const event = 'deepstudent:storage-warning-resize';
-  window.addEventListener(event, listener);
-  return () => window.removeEventListener(event, listener);
+  return addTypedEventListener('deepstudent:storage-warning-resize', listener);
 }
 
 export function getMobileSafeAreaTopValue() {

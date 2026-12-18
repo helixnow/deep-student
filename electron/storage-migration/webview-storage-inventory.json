@@ -3403,7 +3403,7 @@
    "test": false
   },
   {
-   "file": "src/features/learning-hub/stores/recentStore.ts",
+   "file": "src/stores/recentStore.ts",
    "line": 74,
    "key": "learning-hub-recent",
    "storage": "default(localStorage)",

@@ -8,7 +8,7 @@ Install the project dependencies and start Vite with `npm run dev`. In another t
 
 ```sh
 node electron/scripts/build-preload.mjs
-node -e "require('./electron/scripts/build-desktop.cjs')('electron/.build/dstu-desktop' + (process.platform === 'win32' ? '.exe' : ''), process.arch === 'arm64' ? 'arm64' : 'x86_64')"
+node -e "require('./electron/native/build-desktop.cjs')('electron/.build/dstu-desktop' + (process.platform === 'win32' ? '.exe' : ''), process.arch === 'arm64' ? 'arm64' : 'x86_64')"
 node electron/tests/desktop/acceptance.mjs edit responses
 node electron/tests/desktop/acceptance.mjs edit chat
 node electron/tests/desktop/acceptance.mjs edit responses astra

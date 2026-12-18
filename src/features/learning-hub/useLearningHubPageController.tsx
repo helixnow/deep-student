@@ -41,7 +41,7 @@ import { consumeIntentionalRemoval } from './dragDropRouting';
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { type ImperativePanelHandle } from 'react-resizable-panels';
-import { publishNotesFindQuery } from '@/shared/notes/findQueryBridge';
+import { publishNotesFindQuery } from '@/events/notesFindQuery';
 import { registerOpenResourceHandler, type OpenResourceHandler } from '@/dstu/openResource';
 import type { DstuNode } from '@/dstu/types';
 import { createEmpty, dstu, type CreatableResourceType } from '@/dstu';

@@ -69,7 +69,7 @@ import { NotesSaveIndicator } from './components/NotesSaveIndicator';
 import { NotesTemplatePanel } from './components/NotesTemplatePanel';
 import { NOTES_ACTIVE_HEADING_EVENT, normalizeActiveHeadingText, type NotesActiveHeadingDetail } from '@/shared/notes/outlineActiveHeadingBridge';
 import { CREATE_FROM_WIKILINK_EVENT, createNoteFromWikilinkTitle, parseCreateFromWikilinkEvent, refreshWikilinksAfterCreate } from './createFromWikilink';
-import { consumeNotesFindRequest, NOTES_FIND_QUERY_EVENT, type NotesFindQuery } from '@/shared/notes/findQueryBridge';
+import { consumeNotesFindRequest, NOTES_FIND_QUERY_EVENT, type NotesFindQuery } from '@/events/notesFindQuery';
 import { createFullDocumentApi, type FullDocumentApi, type FullDocumentSearchApi, type FullDocumentViewHost } from './fullDocument';
 import { generateCardsFromNote, readNoteMarkdown } from './generateCardsFromNote';
 import { consumeNotesHeadingTarget, NOTES_HEADING_TARGET_EVENT, notesHeadingTargetMatches, type NotesHeadingTarget } from './headingTargetBridge';
