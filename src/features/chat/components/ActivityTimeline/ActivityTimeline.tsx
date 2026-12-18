@@ -1186,6 +1186,20 @@ interface ToolNodeContentProps {
 /** 运行中自动展开的延迟：亚秒级完成的工具不闪烁展开/收起 */
 const RUNNING_AUTO_EXPAND_DELAY_MS = 400;
 
+function desktopDecisionLabel(toolName: string | undefined, output: unknown) {
+  const result = unwrapTimelineOutputRecord(output);
+  if (!result || !toolName?.startsWith('builtin-desktop_')) return null;
+  const decision = result.desktopDecision;
+  if (toolName === 'builtin-desktop_request_window' && decision === 'window_declined' && result.granted === false) {
+    return 'desktop.declined';
+  }
+  if (result.dispatched === false &&
+    (decision === 'desktop_takeover' || decision === 'desktop_stopped' || decision === 'desktop_revoked')) {
+    return 'desktop.notDispatched';
+  }
+  return null;
+}
+
 const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
   node,
   isFirst,
@@ -1230,7 +1244,8 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
   // 🔧 P7修复：isRunning 需要同时满足 toolStatus='running' 和 isStreaming=true
   // 避免数据恢复后（activeBlockIds 为空）工具块错误显示加载状态
   const isRunning = node.toolStatus === 'running' && isStreaming;
-  const isError = node.toolStatus === 'error' && !isWaitingUser;
+  const desktopDecision = desktopDecisionLabel(node.toolName, node.toolOutput);
+  const isError = node.toolStatus === 'error' && !isWaitingUser && !desktopDecision;
   // 本会话内确实运行过（区别于历史数据恢复），用于「失败后保持展开」判定
   const wasRunningRef = useRef(false);
 
@@ -1259,7 +1274,7 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
     }
     return undefined;
   }, [isPreparing, isRunning, isError, isWaitingUser]);
-  const isSuccess = node.toolStatus === 'success';
+  const isSuccess = node.toolStatus === 'success' && !desktopDecision;
   const pendingApproval =
     pendingBlockingInteraction?.kind === 'tool_approval' &&
     !pendingBlockingInteraction.resolvedStatus &&
@@ -1304,6 +1319,7 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
 
   // 获取状态文本
   const statusText = useMemo(() => {
+    if (desktopDecision) return t(desktopDecision, { ns: 'chatV2' });
     if (pendingApproval) {
       return t('approval.awaitingApproval', { ns: 'chatV2' });
     }
@@ -1324,7 +1340,7 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
       return t('timeline.tool.success', { ns: 'chatV2' });
     }
     return t('timeline.tool.pending', { ns: 'chatV2' });
-  }, [pendingApproval, isWaitingUser, isPreparing, isRunning, isError, isSuccess, t]);
+  }, [desktopDecision, pendingApproval, isWaitingUser, isPreparing, isRunning, isError, isSuccess, t]);
 
   const durationText = useMemo(() => {
     if (!isSuccess || durationMs === undefined) return '';
@@ -1655,7 +1671,7 @@ const ToolGroupNodeContent: React.FC<ToolGroupNodeContentProps> = ({ node, isFir
   const isActive = toolNodes.some((toolNode) =>
     (toolNode.isPreparing || toolNode.toolStatus === 'running') && isStreaming,
   );
-  const hasError = toolNodes.some((toolNode) => toolNode.toolStatus === 'error');
+  const hasError = toolNodes.some((toolNode) => toolNode.toolStatus === 'error' && !desktopDecisionLabel(toolNode.toolName, toolNode.toolOutput));
   const [isExpanded, setIsExpanded] = useState(() => (isBrowserGroup ? hasError : (isActive || hasError)));
   const [expandedShellId, setExpandedShellId] = useState<string | null>(null);
   const isManuallyControlled = useRef(false);
@@ -1794,7 +1810,8 @@ const ToolGroupNodeContent: React.FC<ToolGroupNodeContentProps> = ({ node, isFir
                   isPreparing: toolNode.isPreparing,
                   isRunning: isToolActive,
                 });
-                const toolStatus = isToolActive
+                const decision = desktopDecisionLabel(toolNode.toolName, toolNode.toolOutput);
+                const toolStatus = decision ? t(decision) : isToolActive
                   ? t('timeline.tool.running')
                   : toolNode.toolStatus === 'error'
                     ? t('timeline.tool.failed')
@@ -1895,7 +1912,7 @@ const ToolGroupNodeContent: React.FC<ToolGroupNodeContentProps> = ({ node, isFir
                         <BrowserScreenshotSummary data={stepScreenshot} />
                       </div>
                     )}
-                    {toolNode.toolStatus === 'error' && toolNode.toolError && (
+                    {!decision && toolNode.toolStatus === 'error' && toolNode.toolError && (
                       <div
                         data-testid="timeline-grouped-tool-error"
                         className="pl-[22px] text-caption leading-snug text-destructive"
@@ -2074,7 +2091,7 @@ export const ActivityTimeline: React.FC<ActivityTimelineProps> = ({
   const prevTurnAnchorIdRef = useRef<string | undefined>(turnAnchorId);
 
   const hasTimelineError = useMemo(
-    () => blocks.some((block) => block.status === 'error' || Boolean(block.error)),
+    () => blocks.some((block) => !desktopDecisionLabel(block.toolName, block.toolOutput) && (block.status === 'error' || Boolean(block.error))),
     [blocks]
   );
 

@@ -25,7 +25,7 @@ describe('Plugin v2 P4 — Remote HTTPS / GitHub .dspack Fetcher', () => {
     ]);
 
     const mockFetch: typeof fetch = async () =>
-      new Response(zipBytes, {
+      new Response(new Uint8Array(zipBytes), {
         status: 200,
         headers: { 'content-length': String(zipBytes.byteLength) },
       });

@@ -11,10 +11,9 @@ import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { CaretLeft, CaretRight, ChartLineDown } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { cardDisplayFront } from '../cardDisplay';
 import { CardMathText } from '../cardMathPreview';
-import { FSRS_STATS_REFRESH_EVENT, subscribeFlashcardsDueRefresh } from '../events';
+import { subscribeFlashcardsStatsRefresh } from '../events';
 import {
   MS_PER_DAY,
   daysUntilRetention,
@@ -735,23 +734,14 @@ export const MemoryCurvePanel: React.FC = () => {
   useEffect(() => {
     mountedRef.current = true;
     void load();
-    const onRefresh = () => void load();
-    const unsubscribeDue = subscribeFlashcardsDueRefresh(onRefresh);
+    const unsubscribe = subscribeFlashcardsStatsRefresh(() => void load());
     return () => {
       mountedRef.current = false;
       requestIdRef.current += 1;
       historyRequestRef.current += 1;
-      unsubscribeDue();
+      unsubscribe();
     };
   }, [load]);
-
-  const onStatsRefresh = useCallback(() => {
-    void load();
-  }, [load]);
-  useEventRegistry(
-    [{ target: 'window', type: FSRS_STATS_REFRESH_EVENT, listener: onStatsRefresh }],
-    [onStatsRefresh],
-  );
 
   const open = useCallback((cardStateId: string) => {
     setSelected(cardStateId);

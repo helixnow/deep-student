@@ -274,7 +274,7 @@ export const QuestionAnswerInputSection: React.FC<QuestionAnswerInputSectionProp
   );
 };
 
-import { QuestionAnswerImagesBlock } from './QuestionMediaPrimitives';
+import { QuestionAnswerImagesBlock } from './QuestionImages';
 
 export interface QuestionBrowseAnswerViewProps {
   currentQuestion: Question;

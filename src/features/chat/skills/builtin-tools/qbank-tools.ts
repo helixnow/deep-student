@@ -8,6 +8,26 @@
 
 import type { JsonSchemaProperty, SkillDefinition } from '../types';
 
+const questionImagesSchema: JsonSchemaProperty = {
+  type: 'array',
+  items: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      id: { type: 'string', minLength: 1, description: '已上传的图片附件或资源 ID。可仅传 id 和 role，由题库补齐文件信息。' },
+      name: { type: 'string' },
+      mime: { type: 'string' },
+      hash: { type: 'string', description: '内容 SHA-256' },
+      role: {
+        type: 'string',
+        enum: ['question', 'material', 'option', 'source', 'answer'],
+        description: '随题展示用 question（新增默认）、material 或 option。原卷、手写原稿用 source，练习时点开查看。答案或解析用 answer，交卷后展示。',
+      },
+    },
+    required: ['id'],
+  },
+};
+
 const sourceRefSchema: JsonSchemaProperty = {
   type: 'object',
   properties: {
@@ -276,21 +296,7 @@ user_answer统一字符串：判断题"true"/"false"；数值"3.14"；多空填�
             items: { type: 'string', minLength: 1, maxLength: 100 },
             description: '更新完整标签列表',
           },
-          images: {
-            type: 'array',
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: {
-                id: { type: 'string', minLength: 1, description: 'VFS 附件 ID' },
-                name: { type: 'string' },
-                mime: { type: 'string' },
-                hash: { type: 'string', description: '内容 SHA-256' },
-              },
-              required: ['id'],
-            },
-            description: '更新关联图片；空数组表示清空',
-          },
+          images: { ...questionImagesSchema, description: '完整替换关联图片，保留旧图时带上原 id 和 role，空数组清空。' },
           user_note: { type: 'string', maxLength: 50000 },
           status: { type: 'string', enum: ['new', 'in_progress', 'mastered', 'review'] },
           expected_updated_at: {
@@ -631,21 +637,7 @@ user_answer统一字符串：判断题"true"/"false"；数值"3.14"；多空填�
             items: { type: 'string', minLength: 1, maxLength: 100 },
 
           },
-          images: {
-            type: 'array',
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: {
-                id: { type: 'string', minLength: 1, description: 'VFS 附件 ID' },
-                name: { type: 'string' },
-                mime: { type: 'string' },
-                hash: { type: 'string', description: '内容 SHA-256' },
-              },
-              required: ['id'],
-            },
-
-          },
+          images: questionImagesSchema,
           parent_id: { type: 'string', maxLength: 200, description: '父题的 questions 表 ID；与 parent_card_id 二选一' },
           parent_card_id: { type: 'string', maxLength: 200, description: '同一题目集内父题 card_id；与 parent_id 二选一' },
           source_ref: { type: 'string', maxLength: 1000 },

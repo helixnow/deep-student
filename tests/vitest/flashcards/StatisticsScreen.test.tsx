@@ -41,7 +41,7 @@ vi.mock('@/utils/chatApi', () => ({
   getFsrsStats: mocks.getStats,
 }));
 
-import { FSRS_STATS_REFRESH_EVENT } from '@/features/flashcards/events';
+import { emitFlashcardsChanged, FSRS_STATS_REFRESH_EVENT } from '@/features/flashcards/events';
 import { StatisticsScreen } from '@/features/flashcards/screens/StatisticsScreen';
 
 const firstStats = {
@@ -97,6 +97,20 @@ describe('StatisticsScreen', () => {
 
     fireEvent.click(screen.getByTestId('fsrs-advanced-analytics-toggle'));
     expect(screen.getByTestId('fsrs-advanced-analytics')).toBeInTheDocument();
+  });
+
+  it('coalesces the two refresh signals from one library change and releases subscriptions', async () => {
+    mocks.getStats.mockResolvedValueOnce(firstStats)
+      .mockResolvedValueOnce({ ...firstStats, reviewsToday: 17 });
+    const view = render(<StatisticsScreen />);
+    await screen.findByText('11');
+    emitFlashcardsChanged('test-library-change');
+    expect(await screen.findByText('17')).toBeInTheDocument();
+    expect(mocks.getStats).toHaveBeenCalledTimes(2);
+    emitFlashcardsChanged('about-to-unmount');
+    view.unmount();
+    await Promise.resolve();
+    expect(mocks.getStats).toHaveBeenCalledTimes(2);
   });
 
   it('shows backend errors and retries successfully', async () => {

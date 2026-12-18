@@ -23,7 +23,7 @@ export {
 } from './repository/pdf-preview.ts';
 // dstu-core media_types.rs, shared so command lanes do not copy the routing.
 export {
-  AUDIO_EXTENSIONS, BILIBILI_LINK_EXTENSION, BILIBILI_LINK_MIME, VIDEO_EXTENSIONS, isLinkItem, mediaKind,
+  AUDIO_EXTENSIONS, BILIBILI_LINK_EXTENSION, BILIBILI_LINK_MIME, VIDEO_EXTENSIONS, isLinkItem, isTextAttachmentMime, mediaKind,
   type VfsMediaKind,
 } from './src/media-kind.ts';
 

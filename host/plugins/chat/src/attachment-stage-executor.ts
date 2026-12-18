@@ -14,13 +14,14 @@ import type { ChatV2Database, ExecutionContext, ToolCall, ToolConcurrency, ToolE
 import { getMessage } from '../repository/messages.ts';
 import { localizedAttachmentFailure, requiredAttachmentId } from './attachment-errors.ts';
 import {
-  decodeBase64Payload, extractZipIntoTempRoot, resolveVfsAttachment, scanStagedArchiveOrCleanup,
-  stagePayloadIntoTempRoot, type ResolvedAttachment, type StageAttachmentRepository,
+  decodeBase64Payload, extractZipIntoTempRoot, resolveVfsAttachment, stageAndInspectAttachment,
+  type ResolvedAttachment, type StageAttachmentRepository,
 } from './attachment-stage.ts';
 import { errorText } from './logger.ts';
+import { chatLocalFs } from './local-fs.ts';
 
 const TOOLS = ['attachment_stage', 'attachment_extract'];
-const STAGE_HINT = '物化完成：可用 workspace_file_read（root_id=temp, path=relative_path）或 local_shell_execute（root_id=temp, cwd 指向 attachments 目录）处理该文件；产物请写入 artifacts。';
+const STAGE_HINT = '附件已暂存。读取原附件时可用 attachment_read 和返回的 message_id、attachment_id。需要文件路径时，在当前可用的文件工具中使用 root_id=temp 和 relative_path。';
 
 /** `VfsAttachmentRepo` reads incl. `resolve_file_id_with_conn`. */
 export type AttachmentStageRepository = StageAttachmentRepository & Pick<AttachmentRepository, 'resolveFileId'>;
@@ -61,8 +62,12 @@ export class AttachmentStageExecutor implements ToolExecutor {
     ctx.emitToolCallStart(call.name, call.arguments, call.id);
     let output: Record<string, unknown> | undefined, failure: string | undefined;
     try {
+      const files = chatLocalFs();
+      if (files.readyForAttachments) await files.readyForAttachments();
+      ctx.cancellation_token?.throwIfAborted();
       output = stripToolNamespace(call.name) === 'attachment_extract'
-        ? this.executeExtract(call, ctx, started) : this.executeStage(call, ctx, started);
+        ? await this.executeExtract(call, ctx, started) : await this.executeStage(call, ctx, started);
+      ctx.cancellation_token?.throwIfAborted();
     } catch (error) { failure = localizedAttachmentFailure(errorText(error)); }
     const durationMs = Math.floor(performance.now() - started);
     const base = { toolCallId: call.id, blockId: ctx.block_id, toolName: call.name, input: call.arguments };
@@ -79,7 +84,7 @@ export class AttachmentStageExecutor implements ToolExecutor {
     return result;
   }
 
-  private executeStage(call: ToolCall, ctx: ExecutionContext, started: number): Record<string, unknown> {
+  private async executeStage(call: ToolCall, ctx: ExecutionContext, started: number): Promise<Record<string, unknown>> {
     const args = argsOf(call.arguments);
     const messageId = requiredAttachmentId(call.arguments, 'message_id');
     const attachmentId = requiredAttachmentId(call.arguments, 'attachment_id');
@@ -90,8 +95,7 @@ export class AttachmentStageExecutor implements ToolExecutor {
     const resolved = this.resolveAttachment(chatDb, vfsDbOf(ctx), ctx.session_id, messageId, attachmentId);
     const requestedName = filenameOverride ?? resolved.name;
     const temp = chatWorkspaceRuntime().sessionRoot(this.deps.dataDir(), ctx.session_id, 'temp', true);
-    const staged = stagePayloadIntoTempRoot(temp.path, requestedName, resolved.payload);
-    const archiveManifest = scanStagedArchiveOrCleanup(temp.path, staged, requestedName, resolved.mimeType);
+    const { staged, archiveManifest } = await stageAndInspectAttachment(temp.path, requestedName, resolved);
     const durationMs = Math.floor(performance.now() - started);
     const objectHandle = new TaskObjectHandleBuilder(`attachment:${attachmentId}:${staged.sha256}`, 'file',
       resolved.name, 'chat_attachment')
@@ -113,7 +117,7 @@ export class AttachmentStageExecutor implements ToolExecutor {
     };
   }
 
-  private executeExtract(call: ToolCall, ctx: ExecutionContext, started: number): Record<string, unknown> {
+  private async executeExtract(call: ToolCall, ctx: ExecutionContext, started: number): Promise<Record<string, unknown>> {
     const args = argsOf(call.arguments);
     const rootId = trimmedString(args, 'root_id') ?? 'temp';
     if (rootId.toLowerCase() !== 'temp') {
@@ -124,7 +128,7 @@ export class AttachmentStageExecutor implements ToolExecutor {
     const targetDir = trimmedString(args, 'target_dir');
     ctx.windowRef();
     const temp = chatWorkspaceRuntime().sessionRoot(this.deps.dataDir(), ctx.session_id, 'temp', true);
-    const output = extractZipIntoTempRoot(temp.path, relativePath, targetDir);
+    const output = await extractZipIntoTempRoot(temp.path, relativePath, targetDir, ctx.cancellation_token);
     output.durationMs = Math.floor(performance.now() - started);
     return output;
   }

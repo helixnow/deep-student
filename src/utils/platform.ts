@@ -31,6 +31,11 @@ export const getPlatform = (): string => {
   return 'windows';
 };
 
+export const supportsDesktopControl = (): boolean => {
+  const shell = readShellPlatform();
+  return shell?.kind === 'desktop' && (shell.os === 'macos' || shell.os === 'windows') && !isWebUiShell();
+};
+
 export const isMacOS = (): boolean => getPlatform() === 'macos';
 export const isWindows = (): boolean => getPlatform() === 'windows';
 export const isLinux = (): boolean => getPlatform() === 'linux';

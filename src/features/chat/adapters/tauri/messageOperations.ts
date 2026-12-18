@@ -394,9 +394,6 @@ export async function executeEditAndResend(
   console.log(LOG_PREFIX, 'Executing editAndResend for message:', messageId, 'newContextRefs:', newContextRefs?.length ?? 0);
 
   try {
-    // 🔧 修复：重置事件桥接状态（确保序列号从 0 开始，与 executeSendMessage 保持一致）
-    resetBridgeState(host.sessionId);
-
     const currentParams = host.getCurrentState().chatParams;
     const activeModelId = currentParams.model2OverrideId || currentParams.modelId;
     await host.ensureModelMetadataReady(activeModelId);
@@ -467,7 +464,8 @@ export async function executeEditAndResend(
       }
     }
 
-    // 🆕 P1 状态同步修复: 后端返回增强的结果，包含状态变更信息
+    // Leave the current event bridge intact when preparing an edited attachment fails.
+    resetBridgeState(host.sessionId);
     const result = await invoke<{
       new_message_id?: string;
       deleted_message_ids?: string[];

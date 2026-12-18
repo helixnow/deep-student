@@ -79,6 +79,36 @@ describe('attachment_repo.rs', { timeout: 120_000 }, () => {
     expect(attachments().isProbablyBase64('data:application/octet-stream;base64,YStiL2M')).toBe(true);
   });
 
+  it('reads slash-prefixed JPEG bytes and counts only the decoded bytes against the preview limit', () => {
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0xff, 0xd9]);
+    const file = host.ctx.vfsRepo.files.createFile(db, 'inline-jpeg', 'photo.jpg', jpeg.length, 'image', 'image/jpeg');
+    const encoded = jpeg.toString('base64');
+    expect(encoded.startsWith('/9j/')).toBe(true);
+    for (const value of [encoded, jpeg.toString('base64url'), ` data:image/jpeg;base64,${encoded}\n`]) {
+      db.run('UPDATE resources SET data = ?1 WHERE id = ?2', [value, file.resourceId!]);
+      expect(attachments().getContentBounded(db, blobsDir, file.id, jpeg.length)).toBe(encoded);
+      expect(host.ctx.vfsRepo.files.getContent(db, blobsDir, file.id)).toBe(encoded);
+      expect(() => attachments().getContentBounded(db, blobsDir, file.id, jpeg.length - 1)).toThrow(/preview limit/);
+    }
+  });
+
+  it('does not decode plain text, external metadata or extracted document text as attachment bytes', () => {
+    const files = host.ctx.vfsRepo.files;
+    const text = files.createFile(db, 'inline-text', 'note.txt', 4, 'document', 'text/plain');
+    db.run("UPDATE resources SET data = 'test' WHERE id = ?1", [text.resourceId!]);
+    expect(attachments().getContentSource(db, blobsDir, text.id)).toBeNull();
+    expect(attachments().getInlineDataWithConn(db, text.id, { originalTextOnly: true })).toBe('test');
+    db.run("UPDATE resources SET data = '/Users/user/note.txt' WHERE id = ?1", [text.resourceId!]);
+    expect(attachments().getInlineDataWithConn(db, text.id, { originalTextOnly: true })).toBeNull();
+    db.run("UPDATE resources SET storage_mode = 'external', data = 'QUJD' WHERE id = ?1", [text.resourceId!]);
+    expect(attachments().getContentSource(db, blobsDir, text.id)).toBeNull();
+    expect(attachments().getInlineDataWithConn(db, text.id, { originalTextOnly: true })).toBeNull();
+    const pdf = files.createFile(db, 'missing-pdf', 'notes.pdf', 3, 'document', 'application/pdf');
+    db.run("UPDATE resources SET data = 'QUJD' WHERE id = ?1", [pdf.resourceId!]);
+    db.run("UPDATE files SET extracted_text = 'QUJD' WHERE id = ?1", [pdf.id]);
+    expect(attachments().getContentSource(db, blobsDir, pdf.id)).toBeNull();
+  });
+
   it('test_compute_hash', () => {
     expect(attachments().computeHash(Buffer.from('test'))).toHaveLength(64);
   });
@@ -206,6 +236,12 @@ describe('attachment_repo.rs', { timeout: 120_000 }, () => {
     expect(attachments().resolveFileId(db, 'res_upload')).toBe('att_fig');
     expect(attachments().resolveFileId(db, 'res_ref')).toBe('att_fig');
     expect(attachments().resolveFileId(db, 'res_ref_indirect')).toBe('att_fig');
+    expect(attachments().getById(db, 'res_ref_indirect')).toBeNull();
+    expect(attachments().getById(db, 'res_ref_indirect', { resolveAlias: true })).toMatchObject({
+      id: 'att_fig', name: 'fig.png', contentHash: 'sha-fig',
+    });
+    expect(attachments().getByHash(db, 'sha-fig')?.id).toBe('att_fig');
+    expect(attachments().getContent(db, blobsDir, 'res_ref_indirect')).toBe(png.toString('base64'));
     expect(attachments().resolveFileId(db, 'res_note')).toBeNull();
     expect(attachments().resolveFileId(db, 'res_missing')).toBeNull();
 

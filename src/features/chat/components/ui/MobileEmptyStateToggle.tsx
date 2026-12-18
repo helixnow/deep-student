@@ -361,6 +361,7 @@ export const MobileEmptyStateToggle: React.FC<MobileEmptyStateToggleProps> = ({
             ) : (
               <motion.div
                 key="welcome"
+                data-slot="thread-empty-welcome"
                 layout="position"
                 initial={prefersReducedMotion ? false : { opacity: 0, y: -8, scale: 0.96 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}

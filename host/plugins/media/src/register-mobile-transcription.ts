@@ -36,8 +36,11 @@ export function registerMobileTranscription(ctx: Context, deps: Pick<PortableMed
     if (isLinkItem(info)) throw linkOnlyError();
     if (info.size > MAX_MEDIA_BYTES) throw new MediaError('Unsupported', '移动端一次最多解码 32 MB 的媒体，请缩小文件或导入字幕');
     try {
+      const attachments = vfsRepo().attachments;
+      await attachments.readyForRead?.();
+      signal?.throwIfAborted();
       const db = vfsDatabase(), conn = db.getConnSafe();
-      const source = vfsRepo().attachments.getContentSource(conn, db.blobsDir(), info.fileId);
+      const source = attachments.getContentSource(conn, db.blobsDir(), info.fileId);
       if (!source) throw new MediaError('NotFound', '找不到媒体文件内容');
       let bytes: Uint8Array;
       if (source.kind === 'file') bytes = await mobileLocalRuntime(ctx).vfs.readFileBounded(source.path, MAX_MEDIA_BYTES);

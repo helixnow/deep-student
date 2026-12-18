@@ -105,6 +105,9 @@ describe('SprintMistakeCardStage anti-spoiler & card switch state reset', () => 
     await waitFor(() => expect(screen.getByAltText('mat_ans.png')).toBeInTheDocument());
     expect(screen.queryByAltText('full_sheet.png')).toBeNull();
 
+    fireEvent.click(screen.getByRole('button', { name: /原始试卷图片/ }));
+    expect(await screen.findByAltText('full_sheet.png')).toBeInTheDocument();
+
     const compareBtn = screen.getByTestId('sprint-compare-original');
     expect(compareBtn).toHaveAttribute('aria-expanded', 'false');
     fireEvent.click(compareBtn);

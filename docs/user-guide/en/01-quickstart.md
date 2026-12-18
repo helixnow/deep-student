@@ -24,6 +24,25 @@
 
 ---
 
+### Using computer controls with DeepSeek V4.1 Flash 1214
+
+Select the official DeepSeek **V4.1 Flash (1214)** chat profile. The [1214 update](https://api-docs.deepseek.com/updates) keeps the model ID `deepseek-flash`. Check the upstream version and support for images in tool results if you use another provider. See [DeepSeek's computer use guide](https://api-docs.deepseek.com/guides/computer_use/).
+
+- Use the study desktop tools for workspace windows and the corresponding learning tools for changes to notes or cards. The built-in browser has its own agent control and tab sharing settings.
+- On macOS 14 or later or Windows, choose a single image-capable chat model with tool calling over Responses or Chat Completions. Try “Make three review cards from the current page in my lecture window. Include excerpts.” When asked, check the model and provider, then choose a window or decline. The assistant cannot see your list of open windows. You can also share through **+ → Computer use** before sending a message. On macOS, allow Screen Recording and, for control labels and editing, Accessibility. Restore the target window and refresh the list.
+- Share a window for viewing or turn on **Allow changes in this window**. Each action needs your approval. To use the mouse, keyboard or window activation, also enable **Allow system input**. Check the target and proposed action before approving. You may decline requests for additional windows.
+- Select **Take over** to pause capture, preview and input and cancel pending actions. When ready, add an optional instruction and select **Return control**. The assistant needs a fresh observation before acting. Declining another window stops further requests for this task. You can still add a window manually.
+- Revoke one window or choose **Stop sharing**. When registered, the stop shortcut is **⌘ ⇧ F12** on macOS or **Ctrl Shift F12** on Windows. Closing the management panel keeps sharing active. Sharing ends when the task finishes, a card draft is ready, or you switch chats or models.
+- In a card draft, check each excerpt against the source. The match indicator checks accessible text only. Confirm the page, question and answer yourself. Choose Basic or Cloze, edit the cards, clear any unwanted ones and select a deck. Saving writes only to your local library. It does not schedule reviews or sync to an external service.
+
+Hide private information first. Observing a window sends its image and accessible controls to your model provider, even if local preview is off. Raw screenshots and control trees stay out of chat history. Titles, action arguments, entered text, draft excerpts and model replies may remain in the conversation. Stopping cannot recall data already sent or undo completed actions. Handle credentials, payments and irreversible steps yourself.
+
+### Using GPT-6.3 Astra
+
+In **Settings → Model Service**, save an **OpenAI** API key or sign in to **Codex** with ChatGPT. Choose **GPT-6.3 Astra** (`gpt-6.3-astra`) under the provider you connected, subject to your account’s model access. The [OpenAI API](https://developers.openai.com/api/docs/models/gpt-6.3-astra) has a 1,050,000-token window with up to 922,000 input and 128,000 output tokens. [Codex](https://learn.chatgpt.com/docs/models) defaults to a 272,000-token window.
+
+Both options support images, function calls and streaming. Reasoning stays on. Choose `low`, `medium` (the app preset), `high`, `xhigh` or `max`. The app uses fixed reasoning levels and does not expose native audio input, the video understanding tool or persistent reasoning for this model.
+
 ## Know Your Workspace in 30 Seconds
 
 On Desktop (and on desktop-width WebUI browsers), DeepStudent opens in **Study Desktop** — a multi-window workspace with adaptive Liquid Glass surfaces and a unified top navigation bar built for keeping a textbook, your notes, and AI side by side:

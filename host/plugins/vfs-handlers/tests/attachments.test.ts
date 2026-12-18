@@ -100,6 +100,24 @@ describe('attachment config and command layer', { timeout: 120_000 }, () => {
     await expect(invoke('vfs_get_attachment_content', { attachmentId: 'img_1', maxBytes: 4 })).rejects.toBe('attachment content exceeds preview limit: 5 > 4 bytes');
     expect(await invoke('vfs_get_attachment_content', { attachmentId: 'img_missing' })).toEqual({ content: null, found: false });
   });
+  it('resolves exact img_ refs in shared materials even after multiple prefix collisions (#635)', async () => {
+    const db = vfs.storage.database('vfs');
+    const repos = vfs.host.ctx.vfsRepo;
+    const blob = repos.blobs.storeBlob(db, vfs.host.ctx.vfsDatabase.blobsDir(), Buffer.from('diagram'), 'image/png', 'png');
+    const exam = repos.exams.createExamSheet(db, { tempId: 'img-material', metadataJson: {}, previewJson: {} });
+    for (let i = 0; i < 6; i++) {
+      db.run(`INSERT INTO questions (id,exam_id,content,question_type,images_json,created_at,updated_at)
+        VALUES (?1,?2,'text','other',?3,'now','now')`,
+      ['q_image_' + i, exam.id, JSON.stringify([{ id: 'img_page_' + i, hash: blob.hash }])]);
+    }
+    db.run(`INSERT INTO qbank_materials(id,exam_id,content,images_json,source_refs_json,created_at,updated_at)
+      VALUES ('mat_page',?1,'图示',?2,'[]','now','now')`, [exam.id, JSON.stringify(['bad', { id: 'img_page', hash: blob.hash }])]);
+    expect(await invoke('vfs_get_attachment_content', { attachmentId: 'img_page' })).toEqual({
+      content: Buffer.from('diagram').toString('base64'), found: true,
+    });
+    db.run("UPDATE qbank_materials SET deleted_at = 'later' WHERE id = 'mat_page'");
+    expect(await invoke('vfs_get_attachment_content', { attachmentId: 'img_page' })).toEqual({ content: null, found: false });
+  });
   it('RF-W04-blob-relative-path-escape: img_ reads never leave the blob directory', async () => {
     const db = vfs.storage.database('vfs'); const repos = vfs.host.ctx.vfsRepo;
     const blobsDir = vfs.host.ctx.vfsDatabase.blobsDir();

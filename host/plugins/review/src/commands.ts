@@ -412,7 +412,8 @@ export function registerFsrsCommands(ctx: Context, trialV7 = false): void {
     return result;
   });
 
-  ctx.commands.register('fsrs_get_stats', () => reviewService().getStats());
+  ctx.commands.register<{ includeStreak?: boolean }>('fsrs_get_stats', (args) =>
+    reviewService().getStats(args?.includeStreak === true));
 
   ctx.commands.register<DaysArgs>('fsrs_get_review_statistics', ({ days }) => {
     return reviewService().getReviewStatistics(days ?? null);

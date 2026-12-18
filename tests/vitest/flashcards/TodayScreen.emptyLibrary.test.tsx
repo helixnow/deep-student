@@ -4,7 +4,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
-  loadDue: vi.fn(async () => undefined),
+  loadDue: vi.fn<() => Promise<boolean>>(),
   hydrateLastUndoableReview: vi.fn(),
   reloadActivity: vi.fn(),
   setScreen: vi.fn(),
@@ -68,25 +68,23 @@ vi.mock('@/features/flashcards/events', () => ({
   subscribeFlashcardsDueRefresh: () => () => undefined,
 }));
 
-vi.mock('@/features/flashcards/store/fsrsReviewStore', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/features/flashcards/store/fsrsReviewStore')>()),
-  useFsrsReviewStore: (selector: (state: Record<string, unknown>) => unknown) => selector({
-    dueCards: [],
-    dueTotal: 0,
-    loading: false,
-    error: null,
-    loadDue: mocks.loadDue,
-    hydrateLastUndoableReview: mocks.hydrateLastUndoableReview,
-    startDueSession: mocks.startDueSession,
-    setScreen: mocks.setScreen,
-  }),
-}));
-
+import { useFsrsReviewStore } from '@/features/flashcards/store/fsrsReviewStore';
+import { getFsrsStats } from '@/utils/chatApi';
 import { TodayScreen } from '@/features/flashcards/screens/TodayScreen';
 
 describe('TodayScreen empty card library', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // Keep the real Zustand subscription so publishing dueStats rerenders the page.
+    mocks.loadDue.mockImplementation(async () => {
+      useFsrsReviewStore.setState({ dueStats: await getFsrsStats() });
+      return true;
+    });
+    useFsrsReviewStore.setState({
+      screen: 'today', dueCards: [], dueTotal: 0, dueStats: null, loading: false, error: null,
+      loadDue: mocks.loadDue, hydrateLastUndoableReview: mocks.hydrateLastUndoableReview,
+      startDueSession: mocks.startDueSession, setScreen: mocks.setScreen,
+    });
     mocks.invoke.mockResolvedValue({
       total: 0,
       due: 0,

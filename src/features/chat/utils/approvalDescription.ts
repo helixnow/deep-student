@@ -69,6 +69,7 @@ export function getLocalizedApprovalDescription(
   args: ApprovalArguments,
   fallback: string,
   t: TFunction,
+  desktopLabels?: { window: string; control: string },
 ): string {
   const tool = shortToolName(toolName);
   const value = (key: string, params: Record<string, unknown> = {}) =>
@@ -82,6 +83,16 @@ export function getLocalizedApprovalDescription(
   }
 
   switch (tool) {
+    case 'desktop_act': {
+      const kind = stringArg(args, 'kind');
+      if (!kind || !['activate', 'press', 'setValue', 'click', 'doubleClick', 'rightClick', 'drag', 'scroll', 'type', 'key'].includes(kind)) return fallback;
+      return value('desktop.' + kind, {
+        target: desktopLabels?.window || stringArg(args, 'target'),
+        control: desktopLabels?.control || numberArg(args, 'control'), text: args.text,
+        keys: stringArrayArg(args, 'keys').join(' + '), delta: numberArg(args, 'delta'),
+        x: numberArg(args, 'x'), y: numberArg(args, 'y'), toX: numberArg(args, 'toX'), toY: numberArg(args, 'toY'),
+      });
+    }
     case 'model_profile_add': {
       const baseUrl = stringArg(args, 'base_url', 'baseUrl');
       const params = {

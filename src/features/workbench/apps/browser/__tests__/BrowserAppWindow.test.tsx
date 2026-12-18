@@ -448,6 +448,65 @@ describe('BrowserAppWindow chrome & host modes', () => {
     });
   });
 
+  it('does not reveal an embedded surface during a pending probe or overwrite a newer remote session', async () => {
+    let finish!: (mode: string) => void;
+    const firstMode = new Promise<string>(resolve => { finish = resolve; });
+    mockBrowserApi.getSurfaceHostMode.mockImplementationOnce(() => firstMode).mockResolvedValueOnce('remote');
+    const { container, rerender } = render(<BrowserAppWindow {...baseProps} />);
+    const nextFrame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    await act(nextFrame);
+    expect(mockBrowserApi.setSurfaceBounds).not.toHaveBeenCalled();
+    expect(mockBrowserApi.setSurfaceVisibility).not.toHaveBeenCalled();
+    mockSession.sessionId = 'bs_2';
+    rerender(<BrowserAppWindow {...baseProps} />);
+    await waitFor(() => expect(container.querySelector('[data-wb-browser-remote-viewport]')).toBeTruthy());
+    await act(async () => {
+      finish('embedded');
+      window.dispatchEvent(new Event('resize'));
+      await nextFrame();
+    });
+    expect(container.querySelector('[data-wb-browser-remote-viewport]')).toBeTruthy();
+    expect(mockBrowserApi.setSurfaceBounds).not.toHaveBeenCalled();
+    expect(mockBrowserApi.setSurfaceVisibility).not.toHaveBeenCalled();
+  });
+
+  it('hides the old embedded session and never borrows its mode while a new headless session is pending', async () => {
+    let finish!: (mode: string) => void;
+    const pending = new Promise<string>(resolve => { finish = resolve; });
+    mockBrowserApi.getSurfaceHostMode.mockResolvedValueOnce('embedded').mockImplementationOnce(() => pending);
+    const { container, rerender } = render(<BrowserAppWindow {...baseProps} />);
+    const slot = container.querySelector('[data-wb-browser-page-slot]') as HTMLElement;
+    vi.spyOn(slot, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 50, 600, 400));
+    await waitFor(() => expect(mockBrowserApi.setSurfaceVisibility).toHaveBeenCalledWith('bs_1', true, false));
+    mockBrowserApi.setSurfaceVisibility.mockClear();
+    mockBrowserApi.setSurfaceBounds.mockClear();
+
+    mockSession.sessionId = 'bs_2';
+    rerender(<BrowserAppWindow {...baseProps} />);
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    });
+    expect(mockBrowserApi.setSurfaceVisibility.mock.calls).toEqual([['bs_1', false, false]]);
+    expect(mockBrowserApi.setSurfaceBounds).not.toHaveBeenCalled();
+    await act(async () => { finish('headless'); });
+    await waitFor(() => expect(container.querySelector('[data-wb-browser-headless]')).toBeTruthy());
+    expect(mockBrowserApi.setSurfaceVisibility).not.toHaveBeenCalledWith('bs_2', true, false);
+  });
+
+  it('hides a session that is already occluded when its native mode becomes known', async () => {
+    let finish!: (mode: string) => void;
+    const pending = new Promise<string>(resolve => { finish = resolve; });
+    mockBrowserApi.getSurfaceHostMode.mockImplementationOnce(() => pending);
+    render(<BrowserAppWindow {...baseProps} isVisible={false} />);
+    await act(async () => {
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      finish('embedded');
+    });
+    await waitFor(() => expect(mockBrowserApi.setSurfaceVisibility).toHaveBeenCalledWith('bs_1', false, false));
+    expect(mockBrowserApi.setSurfaceBounds).not.toHaveBeenCalled();
+  });
+
   it('forwards throttled pointerMove and CJK IME compositionEnd in RemoteScreencastViewport', async () => {
     mockBrowserApi.getSurfaceHostMode.mockResolvedValueOnce('remote');
     mockSession.screencastFrame = {

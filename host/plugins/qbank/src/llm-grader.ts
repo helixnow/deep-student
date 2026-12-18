@@ -89,6 +89,8 @@ export function llmPracticeGrader(deps: PracticeGraderDeps): PracticeGrader {
       let answerImages: string[] = [];
       if (imagesHost !== undefined) {
         try {
+          const ready = needsImages && imagesHost.vfsRepo.attachments.readyForRead?.();
+          if (ready) await ready;
           contextImages = fetchContextImages(
             imagesHost, request.context.materials, request.context.question_images);
           request.context.images = contextImages;

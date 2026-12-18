@@ -142,7 +142,7 @@ export interface ChatCommandDeps {
   /** Bound only while the L03 execute entry is available (same binding as send/wake). */
   goals: () => Pick<SendGoalRuntime, 'spawnContinuation'> | undefined;
   vfsRefs: VfsReferenceAccess;
-  cleanupRuntimeRoots(sessionId: string): void;
+  cleanupRuntimeRoots(sessionId: string): void | Promise<void>;
   initializeRuntimeRoots(sessionId: string): void;
   emergencyHooks: EmergencyCancelHooks;
   staleAnkiReaper: StaleAnkiBlockReaperSlot;
@@ -345,7 +345,7 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
       importSession(db(), a.snapshotJson, log)));
     ctx.commands.register<Args<'chat_v2_export_session'>>('chat_v2_export_session', a => commandResult(() =>
       exportSessionResponse(db(), a.sessionId, a.format ?? null, a.includeThinking ?? null, log)));
-    ctx.commands.register<Args<'chat_v2_export_session_jsonl'>>('chat_v2_export_session_jsonl', a => commandResult(() => {
+    ctx.commands.register<Args<'chat_v2_export_session_jsonl'>>('chat_v2_export_session_jsonl', a => asyncCommandResult(async () => {
       if (rustTrim(a.sessionId) === '') {
         throw new ChatV2Error('Validation', 'Invalid session ID: empty or whitespace-only');
       }
@@ -355,7 +355,7 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
       }
       const exported = exportSessionJsonl(db(), a.sessionId, a.options ?? null, deps.appVersion, log);
       try {
-        chatLocalFs().writeText(a.targetPath, exported.text);
+        await chatLocalFs().writeText(a.targetPath, exported.text);
       } catch (error) {
         throw new ChatV2Error('IoError',
           `${a.targetPath}: ${error instanceof Error ? error.message : String(error)}`);
@@ -536,13 +536,13 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
       deleteMessageAction(db(), state, a.sessionId, a.messageId, log, deps.vfsRefs);
       return null;
     }));
-    ctx.commands.register<Args<'chat_v2_delete_session'>>('chat_v2_delete_session', a => commandResult(() => {
-      deleteSessionAction(db(), state, a.sessionId, superSession(), log, deps.vfsRefs, deps.cleanupRuntimeRoots,
+    ctx.commands.register<Args<'chat_v2_delete_session'>>('chat_v2_delete_session', a => asyncCommandResult(async () => {
+      await deleteSessionAction(db(), state, a.sessionId, superSession(), log, deps.vfsRefs, deps.cleanupRuntimeRoots,
         deps.staleAnkiReaper);
       return null;
     }));
-    ctx.commands.register('chat_v2_empty_deleted_sessions', () => commandResult(() => {
-      const purged = emptyDeletedSessionsAction(db(), superSession(), log, deps.vfsRefs, deps.cleanupRuntimeRoots);
+    ctx.commands.register('chat_v2_empty_deleted_sessions', () => asyncCommandResult(async () => {
+      const purged = await emptyDeletedSessionsAction(db(), superSession(), log, deps.vfsRefs, deps.cleanupRuntimeRoots);
       return purged.length;
     }));
     ctx.commands.register<Args<'chat_v2_get_anki_cards_from_block_by_document_id'>>('chat_v2_get_anki_cards_from_block_by_document_id',

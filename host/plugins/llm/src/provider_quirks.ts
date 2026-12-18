@@ -1,6 +1,7 @@
 /** Centralized provider/model dialect decisions (provider_quirks.rs). */
 import type { ApiConfig } from '../api.ts';
 import { isMistralChatDialectConfig } from './adapters/mistral.ts';
+import { findReasoningLevelProfile } from './reasoning_level_map.ts';
 import { getPassbackPolicy, type ReasoningPassbackPolicy } from './reasoning_policy.ts';
 
 export type MaxTokensField = 'max_tokens' | 'max_completion_tokens';
@@ -25,7 +26,7 @@ export interface EndpointQuirks {
   use_mimo_test_payload: boolean;
 }
 
-const FORCED_REASONING_MODEL_PATTERNS = ['codex', 'gpt-oss', '-pro', 'gpt-6-astra'];
+const FORCED_REASONING_MODEL_PATTERNS = ['codex', 'gpt-oss', '-pro'];
 const OPENAI_O_FAMILIES = ['o1', 'o3', 'o4'];
 const MODERN_GPT5_NONE_PATTERN = /gpt-5\.[1-9]\d*(?:$|[^0-9])/;
 const INITIAL_GPT5_VARIANTS = ['gpt-5-mini', 'gpt-5-nano'];
@@ -67,18 +68,19 @@ function runtimeReasoningOverride(config: ApiConfig): RuntimeReasoningOverride {
 
   const isOpenaiProtocol = hasExplicitOpenaiProtocol
     || (protocol === '' && (isCodex || isOpenaiReasoningModel));
+  const forcedGpt6 = isGpt6 && findReasoningLevelProfile(config)?.canDisable === false;
   const modernGptSupportsNone = (MODERN_GPT5_NONE_PATTERN.test(model) || isGpt6)
     && !model.includes('-pro')
     && !model.includes('codex')
     && !model.includes('-chat')
-    && !model.includes('gpt-6-astra');
+    && !forcedGpt6;
   const initialGpt5 = (model === 'gpt-5'
     || model.endsWith('/gpt-5')
     || INITIAL_GPT5_VARIANTS.some((variant) => model.includes(variant)))
     && !model.includes('gpt-5.');
   const forcedByPattern = FORCED_REASONING_MODEL_PATTERNS.some((pattern) => model.includes(pattern));
   const forcedOpenaiReasoning = (isCodex || isOpenaiReasoningModel)
-    && (isCodex || forcedByPattern || initialGpt5 || isOpenaiOFamilies(model));
+    && (isCodex || forcedGpt6 || forcedByPattern || initialGpt5 || isOpenaiOFamilies(model));
 
   return {
     force_enabled: isOpenaiProtocol && forcedOpenaiReasoning,

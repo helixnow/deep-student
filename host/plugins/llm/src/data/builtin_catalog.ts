@@ -6,7 +6,7 @@ export interface BuiltinVendorDef {
 export interface BuiltinModelDef {
   id: string; vendorId: string; label: string; model: string;
   isMultimodal: boolean; isReasoning: boolean; isEmbedding?: boolean; supportsTools: boolean;
-  maxOutputTokens: number; temperature: number; contextWindow?: number;
+  maxOutputTokens: number; temperature: number; contextWindow?: number; maxTokensLimit?: number;
 }
 export const BUILTIN_VENDORS: readonly BuiltinVendorDef[] = [
   {
@@ -85,7 +85,7 @@ export const BUILTIN_VENDORS: readonly BuiltinVendorDef[] = [
     "providerType": "openai",
     "authMode": null,
     "baseUrl": "https://api.openai.com/v1",
-    "notes": "Official OpenAI API. Current mainlines include gpt-5.6, gpt-5.5/pro, gpt-5.4/pro/mini/nano; full catalog also lists gpt-5.2/pro, gpt-5.1, gpt-5/pro/mini/nano, and o3-pro/o3/o4-mini. The o-series is being retired: o1/o3-mini/o4-mini on 2026-10-23, and o3/o3-pro on 2026-12-11. Responses is recommended as the default protocol.",
+    "notes": "Official OpenAI API. GPT-6.3 Astra supports image input, tool calling and five reasoning levels. Use the Responses API for tool workflows.",
     "maxTokensLimit": null,
     "websiteUrl": "https://platform.openai.com"
   },
@@ -216,7 +216,7 @@ export const BUILTIN_MODELS: readonly BuiltinModelDef[] = [
   {
     "id": "builtin-deepseek-flash",
     "vendorId": "builtin-deepseek",
-    "label": "DeepSeek V4.1 Flash",
+    "label": "DeepSeek V4.1 Flash (1214)",
     "model": "deepseek-flash",
     "isMultimodal": true,
     "isReasoning": true,
@@ -694,13 +694,26 @@ export const BUILTIN_MODELS: readonly BuiltinModelDef[] = [
   {
     "id": "builtin-gpt-5.6",
     "vendorId": "builtin-openai",
-    "label": "GPT-5.6 (Current Flagship)",
+    "label": "GPT-5.6",
     "model": "gpt-5.6",
     "isMultimodal": true,
     "isReasoning": true,
     "supportsTools": true,
     "maxOutputTokens": 128000,
     "temperature": 1
+  },
+  {
+    "id": "builtin-gpt-6.3-astra",
+    "vendorId": "builtin-openai",
+    "label": "GPT-6.3 Astra",
+    "model": "gpt-6.3-astra",
+    "isMultimodal": true,
+    "isReasoning": true,
+    "supportsTools": true,
+    "maxOutputTokens": 128000,
+    "maxTokensLimit": 128000,
+    "temperature": 1,
+    "contextWindow": 1050000
   },
   {
     "id": "builtin-gpt-5.5",
@@ -899,6 +912,19 @@ export const BUILTIN_MODELS: readonly BuiltinModelDef[] = [
     "supportsTools": true,
     "maxOutputTokens": 128000,
     "temperature": 1
+  },
+  {
+    "id": "builtin-codex-gpt-6.3-astra",
+    "vendorId": "builtin-openai-codex",
+    "label": "GPT-6.3 Astra",
+    "model": "gpt-6.3-astra",
+    "isMultimodal": true,
+    "isReasoning": true,
+    "supportsTools": true,
+    "maxOutputTokens": 128000,
+    "maxTokensLimit": 128000,
+    "temperature": 1,
+    "contextWindow": 272000
   },
   {
     "id": "builtin-codex-gpt-5.6-terra",

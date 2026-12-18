@@ -9,7 +9,7 @@ import {
   asciiLower, authorizedRootId, assessAuthorizedRootRisk, assessAuthorizedRootRiskCanonical,
   effectiveRuntimeRootId, explicitRuntimeRootIdFromArgs, isWithin, legacySessionDir,
   normalizeRuntimeRelativePath, parseRuntimeDirectoryCursor, redactPathForDisplayIn, safeSessionDir,
-  sha256Hex, stripWindowsVerbatimPrefix, type AuthorizedRootRisk,
+  sessionRootDescriptor, sessionRootDirectory, sha256Hex, stripWindowsVerbatimPrefix, type AuthorizedRootRisk,
 } from './runtime-path-values.ts';
 
 export { ioMessage };
@@ -111,12 +111,7 @@ export function canonicalizeExistingDir(raw: string, label: string): string {
   return canonical;
 }
 export function sessionRoot(base: string, sessionId: string, kind: 'artifact' | 'temp', create: boolean): RuntimeRoot {
-  const artifact = kind === 'artifact';
-  return { id: artifact ? 'artifacts' : 'temp', kind,
-    path: resolveSessionRuntimeRoot(base, artifact ? 'chat_v2_artifacts' : 'chat_v2_temp', sessionId, create),
-    access: 'read_write', label: artifact ? 'Artifacts' : 'Temp',
-    description: artifact ? 'Per-session artifact root. Agent writes are limited to relative paths here.' : 'Per-session temporary root for runtime intermediates.',
-    session_scoped: true, configured: false };
+  return sessionRootDescriptor(kind, resolveSessionRuntimeRoot(base, sessionRootDirectory(sessionId, kind), sessionId, create));
 }
 export function redactPathForDisplay(value: string): string {
   return redactPathForDisplayIn(value, os.homedir());

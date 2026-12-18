@@ -11,6 +11,8 @@
  * 工具栏行内仍保留活跃高权限降级胶囊与插件工坊活跃胶囊，保证常驻可见与一键退出。
  */
 
+import { supportsDesktopControl } from '@/utils/platform';
+import { openDesktopPanel } from './DesktopPanel';
 import { requestKbScopePicker, useKbScope } from '../../kbScope/kbScope';
 import React, { useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -18,6 +20,7 @@ import {
   Books,
   Camera,
   Check,
+  Desktop,
   FolderOpen,
   FolderSimple,
   Globe,
@@ -310,6 +313,12 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = React.memo(({
           style={{ zIndex: Z_INDEX.composerPanel }}
           data-testid="composer-plus-menu"
         >
+          {sessionId && supportsDesktopControl() && (
+            <AppMenuItem icon={<Desktop size={16} />} data-testid="plus-menu-desktop"
+              onClick={() => { onOpenChange(false); openDesktopPanel(sessionId); }}>
+              {t('chatV2:desktop.title')}
+            </AppMenuItem>
+          )}
           {useFlatMobileMenu ? (
             <>
               <AppMenuGroup>

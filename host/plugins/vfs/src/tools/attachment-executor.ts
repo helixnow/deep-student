@@ -4,6 +4,7 @@ import type { ContextRef, ExecutionContext, ToolCall, ToolExecutor, ToolResultIn
 import type {} from '../../../media/api.ts';
 import type {} from '../../api.ts';
 import { stripToolNamespace } from '../../../agent-skills/portable.ts';
+import { isTextAttachmentMime } from '../../../vfs-repos/api.ts';
 import { decodeBase64Standard, decodeUtf8Strict, rustTrim, utf8ByteLength } from '../../../../platform/util/portable.ts';
 import { toolVfsRepos } from './tool-services.ts';
 
@@ -27,6 +28,13 @@ const fail = (error: string): never => { throw new Error(error); };
 const elapsed = (start: number): number => Math.floor(performance.now() - start);
 const attachmentType = (type: string): string => type === 'image' ? 'image' : 'document';
 const attachmentMime = (type: string): string => type === 'image' ? 'image/*' : type === 'folder' ? 'inode/directory' : 'application/octet-stream';
+
+function decodeTextContent(base64: string): string {
+  const decoded = decodeBase64Standard(base64);
+  if (decoded.error !== undefined) return fail(`Failed to decode base64: ${decoded.error}`);
+  try { return decodeUtf8Strict(decoded.bytes); }
+  catch (error) { return fail(`Invalid UTF-8: ${detail(error)}`); }
+}
 
 export class AttachmentToolExecutor implements ToolExecutor {
   readonly errors: AttachmentErrorPort;
@@ -96,16 +104,19 @@ export class AttachmentToolExecutor implements ToolExecutor {
     }
   }
 
-  async readContextRef(ctx: AttachmentToolContext, ref: ContextRef, parse: boolean): Promise<[string, string, string]> {
+  async readContextRef(ctx: AttachmentToolContext, ref: Pick<ContextRef, 'resourceId' | 'typeId' | 'displayName'>,
+    parse: boolean): Promise<[string, string, string]> {
     const database = ctx.services.get('vfsDatabase');
     if (!database) return fail('VFS database not available for context ref read');
-    const conn = database.getConnSafe();
     if (ref.resourceId.startsWith('fld_')) return fail('Folder context reference is not readable via attachment_read');
     const repo = toolVfsRepos(ctx.services).attachments;
+    const ready = repo.readyForRead?.();
+    if (ready) await ready;
+    const conn = database.getConnSafe();
     const notFound = () => fail(`Resource not found in VFS: ${ref.resourceId}（可尝试用 resource_list 确认资源，或重新上传附件）`);
     const id = repo.resolveFileId(conn, ref.resourceId);
     if (id === null) return notFound();
-    const record = repo.getById(conn, id);
+    const record = repo.getById(conn, id, { resolveAlias: true });
     if (record === null || record.deletedAt != null) return notFound();
     const name = rustTrim(record.name) === '' ? ref.displayName ?? record.id : record.name;
     const mime = record.mimeType;
@@ -114,9 +125,14 @@ export class AttachmentToolExecutor implements ToolExecutor {
       const text = rustTrim(record.extractedText);
       if (text !== '') return [name, mime, text];
     }
-    const base64 = repo.getContent(conn, database.blobsDir(), id);
+    const base64 = repo.getContent(conn, database.blobsDir(), record.id);
+    if (base64 === null && parse && !isImage && isTextAttachmentMime(mime)) {
+      const text = repo.getInlineDataWithConn(conn, record.id, { originalTextOnly: true });
+      if (text) return [name, mime, text];
+    }
     if (base64 === null) return fail(`Attachment source not found in VFS: ${ref.resourceId}（文件 ${id} 的原始内容缺失）`);
     if (isImage || !parse) return [name, mime, base64];
+    if (isTextAttachmentMime(mime)) return [name, mime, decodeTextContent(base64)];
     return [name, mime, await this.parseDocument(ctx.services, name, base64, true)];
   }
 
@@ -136,20 +152,21 @@ export class AttachmentToolExecutor implements ToolExecutor {
     const attachment = message.attachments?.find(att => att.id === attachmentId);
     if (attachment) {
       const url = attachment.previewUrl;
-      if (url == null) return fail('Attachment has no preview_url');
-      if (!url.startsWith('data:')) return fail('Attachment content not available (no data URL)');
+      if (!url?.startsWith('data:')) {
+        // A persisted message can outlive its preview URL. Use its own VFS ID, as attachment_stage does.
+        const [name, mime, content] = await this.readContextRef(ctx, {
+          resourceId: attachment.id, typeId: attachment.type, displayName: attachment.name,
+        }, parse);
+        return { success: true, attachment_id: attachmentId, message_id: messageId, name, type: attachment.type,
+          mime_type: mime, content, contentLength: utf8ByteLength(content), durationMs: elapsed(start) };
+      }
       const comma = url.indexOf(',');
       if (comma < 0) return fail('Invalid data URL format');
       const base64 = url.slice(comma + 1);
       const mime = attachment.mimeType;
-      const isText = mime.startsWith('text/') || ['application/json', 'application/xml', 'application/javascript'].includes(mime);
       let content: string;
-      if (isText) {
-        const decoded = decodeBase64Standard(base64);
-        if (decoded.error !== undefined) return fail(`Failed to decode base64: ${decoded.error}`);
-        try { content = decodeUtf8Strict(decoded.bytes); }
-        catch (error) { return fail(`Invalid UTF-8: ${detail(error)}`); }
-      } else if (attachment.type === 'image' || !parse) content = base64;
+      if (isTextAttachmentMime(mime)) content = decodeTextContent(base64);
+      else if (attachment.type === 'image' || !parse) content = base64;
       else content = await this.parseDocument(ctx.services, attachment.name, base64, false);
       const durationMs = elapsed(start), contentLength = utf8ByteLength(content);
       ctx.services.logger.debug('[AttachmentToolExecutor] attachment_read completed: id=%s, content_len=%d, %dms', attachmentId, contentLength, durationMs);

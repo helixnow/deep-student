@@ -2,8 +2,32 @@ import { describe, expect, it } from 'vitest';
 import {
   getModelDefaultParameters,
   inferCapabilities,
+  inferInputContextBudget,
   inferModelContextWindow,
 } from '../modelCapabilities';
+import { inferApiCapabilities } from '../apiCapabilityEngine';
+import { resolveReasoningControl } from '../reasoning/registry';
+
+describe('GPT-6.3 Astra', () => {
+  it('keeps the provider-specific windows, API input cap and reasoning controls on import', () => {
+    for (const [providerScope, contextWindow] of [['openai', 1_050_000], ['openai_codex', 272_000]] as const) {
+      const id = 'gpt-6.3-astra';
+      expect(inferApiCapabilities({ id, providerScope })).toMatchObject({
+        contextWindow, contextWindowSource: 'registry', maxOutputTokens: 128_000,
+        vision: true, functionCalling: true, webSearch: true, reasoning: true, supportsReasoningEffort: true,
+      });
+      expect(getModelDefaultParameters(id, { providerScope })).toMatchObject({
+        reasoningEffort: 'medium', maxOutputTokens: 128_000, enableThinking: true,
+      });
+      const control = resolveReasoningControl({ model: id, adapterId: 'general' });
+      expect(control.canDisable).toBe(false);
+      expect(control.options.map(item => item.value)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    }
+    const modelLike = 'openai/gpt-6.3-astra';
+    expect(inferInputContextBudget({ modelLike, maxOutputTokens: 8192 })).toBe(922_000);
+    expect(inferInputContextBudget({ modelLike, userContextLimit: 64_000 })).toBe(64_000);
+  });
+});
 
 describe('modelCapabilities DeepSeek version defaults', () => {
   it('uses DeepSeek Flash as the shared multimodal DeepSeek adapter family', () => {

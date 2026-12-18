@@ -75,14 +75,15 @@ let state: SprintLauncherSnapshot = {
 };
 
 const listeners = new Set<() => void>();
+// The app shell always mounts the player, including when no readiness UI is visible.
+const playerListeners = new Set<() => void>();
 let requestCounter = 0;
 let runtimeCleanup: (() => void) | null = null;
 let initialFetchTriggered = false;
 
 function emitChange(): void {
-  for (const listener of listeners) {
-    listener();
-  }
+  for (const listener of listeners) listener();
+  for (const listener of playerListeners) listener();
 }
 
 function setState(patch: Partial<SprintLauncherSnapshot>): void {
@@ -198,7 +199,7 @@ export function closeDailySprint(options?: { skipRefresh?: boolean }): void {
     isOpen: false,
     launchOptions: null,
   });
-  if (!options?.skipRefresh) {
+  if (!options?.skipRefresh && listeners.size > 0) {
     void refreshSprintReadiness();
   }
 }
@@ -219,19 +220,23 @@ function attachRuntimeSubscriptions(): () => void {
       detail && typeof detail.defaultDeckId === 'string' && detail.defaultDeckId.trim().length > 0
         ? detail.defaultDeckId.trim()
         : null;
-    void refreshSprintReadiness({
-      spaceId: nextSpaceId,
-      rootFolderId: nextRootFolderId,
-      defaultDeckId: nextDeckId,
-    });
+    const scope = { spaceId: nextSpaceId, rootFolderId: nextRootFolderId, defaultDeckId: nextDeckId };
+    if (listeners.size > 0) {
+      void refreshSprintReadiness(scope);
+    } else {
+      requestCounter += 1;
+      setState({ ...scope, readiness: null, config: null, loadingReadiness: false });
+    }
   };
 
   let debounceTimer: number | null = null;
   const scheduleRevalidate = () => {
     if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+    // The open player renders its own settlement. Revalidate the HUD once on close.
+    if (state.isOpen || listeners.size === 0) return;
     debounceTimer = window.setTimeout(() => {
       debounceTimer = null;
-      void refreshSprintReadiness();
+      if (!state.isOpen && listeners.size > 0) void refreshSprintReadiness();
     }, 180);
   };
 
@@ -289,30 +294,40 @@ export function getSprintLauncherSnapshot(): SprintLauncherSnapshot {
   return state;
 }
 
-export function subscribeSprintLauncher(listener: () => void): () => void {
-  listeners.add(listener);
+function subscribe(listener: () => void, group: Set<() => void>): () => void {
+  group.add(listener);
   if (runtimeCleanup === null) {
     runtimeCleanup = attachRuntimeSubscriptions();
   }
-  if (!initialFetchTriggered && state.readiness === null && !state.loadingReadiness) {
+  if (group === listeners && !initialFetchTriggered && state.readiness === null && !state.loadingReadiness) {
     initialFetchTriggered = true;
-    void refreshSprintReadiness({ spaceId: readStoredActiveStudySpaceId() });
+    void refreshSprintReadiness();
   }
   return () => {
-    listeners.delete(listener);
-    if (listeners.size === 0 && runtimeCleanup !== null) {
-      runtimeCleanup();
-      runtimeCleanup = null;
+    group.delete(listener);
+    if (group === listeners && listeners.size === 0) {
       requestCounter += 1;
       initialFetchTriggered = false;
-      state = { ...state, loadingReadiness: false };
+      setState({ loadingReadiness: false, readiness: null });
+    }
+    if (listeners.size === 0 && playerListeners.size === 0 && runtimeCleanup !== null) {
+      runtimeCleanup();
+      runtimeCleanup = null;
     }
   };
 }
 
-export function useSprintLauncherSnapshot(): SprintLauncherSnapshot {
+export function subscribeSprintLauncher(listener: () => void): () => void {
+  return subscribe(listener, listeners);
+}
+
+function subscribeSprintPlayer(listener: () => void): () => void {
+  return subscribe(listener, playerListeners);
+}
+
+export function useSprintLauncherSnapshot(options?: { readiness?: boolean }): SprintLauncherSnapshot {
   return useSyncExternalStore(
-    subscribeSprintLauncher,
+    options?.readiness === false ? subscribeSprintPlayer : subscribeSprintLauncher,
     getSprintLauncherSnapshot,
     getSprintLauncherSnapshot,
   );

@@ -123,6 +123,8 @@ describe('ReviewSession — answer before revealing', () => {
       expect(img).toHaveAttribute('src', 'data:image/png;base64,aGVsbG8=');
     });
     expect(screen.queryByRole('img', { name: '原卷截图.png' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /原始试卷图片/ }));
+    expect(await screen.findByAltText('原卷截图.png')).toBeInTheDocument();
   });
 
   it('requeues Again (quality=0) items later in the current session with a loop cap', async () => {

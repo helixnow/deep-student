@@ -6,6 +6,7 @@ import {
   type FsrsDueCard, type FsrsMemoryCard, type FsrsUndoableReview,
 } from '../src/fsrs-types.ts';
 import { parseJsonArray, parseJsonObject } from './fsrs-json.ts';
+import { logicalDayBoundsMs } from '../src/fsrs-scheduler.ts';
 
 const TRUNCATE_U32 = 4_294_967_295;
 
@@ -17,11 +18,13 @@ export function findLastUndoableReview(
   db: SqlExecutor, fromMs: number, throughMs: number, trialV7: boolean,
 ): FsrsUndoableReview | null {
   try {
+    // Start with the short undo window. Otherwise SQLite can scan all live logs
+    // or start with every card state via the last_review_ms equality below.
     const rows = db.iterate<FsrsUndoableReview & { snapshotJson: string }>(`SELECT
       l.id AS reviewLogId, s.id AS cardStateId, s.anki_card_id AS ankiCardId,
       l.rating, l.review_ms AS reviewedAtMs, l.state_before_json AS snapshotJson
-      FROM fsrs_review_logs l
-      INNER JOIN fsrs_card_states s ON s.id = l.card_state_id AND s.anki_card_id = l.anki_card_id
+      FROM fsrs_review_logs l INDEXED BY idx_fsrs_logs_review_ms
+      CROSS JOIN fsrs_card_states s ON s.id = l.card_state_id AND s.anki_card_id = l.anki_card_id
       INNER JOIN anki_cards a ON a.id = s.anki_card_id
       INNER JOIN document_tasks dt ON dt.id = a.task_id
       WHERE l.deleted_at IS NULL AND l.review_ms BETWEEN ?1 AND ?2
@@ -104,7 +107,7 @@ export function dueLearningAhead(
       COALESCE(a.front, '') AS front, COALESCE(a.back, '') AS back, COALESCE(a.tags_json, '[]') AS tagsJson,
       a.text AS text, a.template_id AS templateId, COALESCE(a.extra_fields_json, '{}') AS extraFieldsJson,
       COALESCE(a.images_json, '[]') AS imagesJson, COALESCE(a.is_error_card, 0) AS isErrorCard, a.error_content AS errorContent
-      FROM fsrs_card_states s
+      FROM fsrs_card_states s INDEXED BY idx_fsrs_due
       INNER JOIN anki_cards a ON a.id = s.anki_card_id
       INNER JOIN document_tasks dt ON dt.id = a.task_id
       WHERE s.deleted_at IS NULL AND a.deleted_at IS NULL AND dt.deleted_at IS NULL
@@ -150,7 +153,7 @@ export function dueLearningAhead(
 
 export function reviewsTodayCount(db: SqlExecutor, dayStart: number, nextDayStart: number): number {
   try {
-    return Number(db.pluck<number>(`SELECT COUNT(*) FROM fsrs_review_logs l
+    return Number(db.pluck<number>(`SELECT COUNT(*) FROM fsrs_review_logs l INDEXED BY idx_fsrs_logs_review_ms
       INNER JOIN fsrs_card_states s ON s.id = l.card_state_id
       INNER JOIN anki_cards a ON a.id = l.anki_card_id
       INNER JOIN document_tasks dt ON dt.id = a.task_id
@@ -159,30 +162,65 @@ export function reviewsTodayCount(db: SqlExecutor, dayStart: number, nextDayStar
   } catch (e) { throw appError('Database', errorText(e)); }
 }
 
+/**
+ * 今日页只显示连续学习天数。按日期索引找每个学习日的第一条有效记录，
+ * 遇到空日即停止。今天尚未学习时从昨天起算，与年度活动图的 366 天窗口一致。
+ */
+export function currentReviewStreak(
+  db: SqlExecutor, dayStart: number, rolloverHour: number, activeToday: boolean,
+): number {
+  let days = activeToday ? 1 : 0;
+  let end = dayStart;
+  try {
+    for (let offset = 1; offset < 366; offset += 1) {
+      // Local days can be 23 or 25 hours long.
+      const [start] = logicalDayBoundsMs(end - 1, rolloverHour);
+      const hit = db.pluck<number>(`SELECT 1 FROM fsrs_review_logs l INDEXED BY idx_fsrs_logs_review_ms
+        INNER JOIN fsrs_card_states s ON s.id = l.card_state_id
+        INNER JOIN anki_cards a ON a.id = l.anki_card_id
+        INNER JOIN document_tasks dt ON dt.id = a.task_id
+        WHERE l.deleted_at IS NULL AND s.deleted_at IS NULL AND a.deleted_at IS NULL AND dt.deleted_at IS NULL
+          AND COALESCE(a.is_error_card, 0) = 0 AND l.review_ms >= ?1 AND l.review_ms < ?2
+          AND l.rating BETWEEN 1 AND 4 LIMIT 1`, [start, end]);
+      if (!hit) break;
+      days += 1;
+      end = start;
+    }
+    return days;
+  } catch (e) { throw appError('Database', `查询连续学习天数失败: ${errorText(e)}`); }
+}
+
 export interface ReviewLogStatRow {
   reviewMs: number; rating: number; stateBefore: number | null; stabilityBefore: number | null;
   cardStateId: string; durationMs: number | null; scheduledDaysBefore: number | null;
 }
-export function reviewLogsForStats(db: SqlExecutor, windowStart: number, trialV7 = false): ReviewLogStatRow[] {
+export function* reviewLogsForStats(db: SqlExecutor, windowStart: number, trialV7 = false): IterableIterator<ReviewLogStatRow> {
   try {
-    return db.all<ReviewLogStatRow>(`SELECT l.review_ms AS reviewMs, l.rating AS rating,
+    // APKG logs are inserted together by card. Use the date index for the range,
+    // then read the matching rows in storage order before sorting for retention.
+    // A date-ordered table lookup per log repeatedly evicts the same OPFS pages.
+    const rows = db.iterate<ReviewLogStatRow>(`SELECT l.review_ms AS reviewMs, l.rating AS rating,
       l.state_before AS stateBefore, l.stability_before AS stabilityBefore,
       l.card_state_id AS cardStateId, l.duration_ms AS durationMs,
       ${trialV7 ? "json_extract(l.state_before_json, '$.scheduledDays')" : 'NULL'} AS scheduledDaysBefore
-      FROM fsrs_review_logs l
+      FROM fsrs_review_logs l NOT INDEXED
       INNER JOIN fsrs_card_states s ON s.id = l.card_state_id
       INNER JOIN anki_cards a ON a.id = l.anki_card_id
       INNER JOIN document_tasks dt ON dt.id = a.task_id
-      WHERE l.deleted_at IS NULL AND s.deleted_at IS NULL AND a.deleted_at IS NULL AND dt.deleted_at IS NULL
-        AND COALESCE(a.is_error_card, 0) = 0 AND l.review_ms >= ?1
-      ORDER BY l.review_ms ASC`, [windowStart]).map(row => ({
+      WHERE l.rowid IN (
+        SELECT rowid FROM fsrs_review_logs INDEXED BY idx_fsrs_logs_review_ms
+        WHERE deleted_at IS NULL AND review_ms >= ?1
+      ) AND s.deleted_at IS NULL AND a.deleted_at IS NULL AND dt.deleted_at IS NULL
+        AND COALESCE(a.is_error_card, 0) = 0
+      ORDER BY l.review_ms ASC, l.rowid ASC`, [windowStart]);
+    for (const row of rows) yield {
       reviewMs: Number(row.reviewMs), rating: Number(row.rating),
       stateBefore: row.stateBefore === null ? null : Number(row.stateBefore),
       stabilityBefore: row.stabilityBefore === null ? null : Number(row.stabilityBefore),
       cardStateId: String(row.cardStateId),
       durationMs: row.durationMs === null ? null : Number(row.durationMs),
       scheduledDaysBefore: row.scheduledDaysBefore,
-    }));
+    };
   } catch (e) { throw appError('Database', `查询复习日志统计失败: ${errorText(e)}`); }
 }
 
@@ -205,14 +243,14 @@ export function stateBreakdown(db: SqlExecutor, nowMs: number): { total: number;
   } catch (e) { throw appError('Database', `查询状态构成失败: ${errorText(e)}`); }
 }
 
-export function forecastDueRows(db: SqlExecutor, horizonMs: number): number[] {
+export function* forecastDueRows(db: SqlExecutor, horizonMs: number): IterableIterator<number> {
   try {
-    return db.all<{ dueMs: number }>(`SELECT s.due_ms AS dueMs FROM fsrs_card_states s
+    const rows = db.iterate<{ dueMs: number }>(`SELECT s.due_ms AS dueMs FROM fsrs_card_states s
       INNER JOIN anki_cards a ON a.id = s.anki_card_id
       INNER JOIN document_tasks dt ON dt.id = a.task_id
       WHERE s.deleted_at IS NULL AND a.deleted_at IS NULL AND dt.deleted_at IS NULL
-        AND COALESCE(a.is_error_card, 0) = 0 AND s.suspended = 0 AND s.state IN (1, 2, 3) AND s.due_ms < ?1`, [horizonMs])
-      .map(row => Number(row.dueMs));
+        AND COALESCE(a.is_error_card, 0) = 0 AND s.suspended = 0 AND s.state IN (1, 2, 3) AND s.due_ms < ?1`, [horizonMs]);
+    for (const row of rows) yield Number(row.dueMs);
   } catch (e) { throw appError('Database', `查询到期预测失败: ${errorText(e)}`); }
 }
 
@@ -225,17 +263,25 @@ export function currentFastStability(db: SqlExecutor, id: string): number | null
   return db.pluck<number | null>(`SELECT ${FAST_MEMORY} FROM fsrs_card_states s WHERE s.id = ?1`, [id]) ?? null;
 }
 
-export function memorizedRows(db: SqlExecutor, trialV7 = false): { deckId: string | null; stability: number; difficulty: number | null; lastReviewMs: number; stabilityFast: number | null }[] {
+interface MemorizedRow {
+  deckId: string | null; stability: number; difficulty: number | null; lastReviewMs: number; stabilityFast: number | null;
+}
+
+export function* memorizedRows(db: SqlExecutor, trialV7 = false): IterableIterator<MemorizedRow> {
   try {
-    return db.all<{ deckId: string | null; stability: number; difficulty: number | null; lastReviewMs: number; stabilityFast: number | null }>(
+    const rows = db.iterate<MemorizedRow>(
       `SELECT s.deck_id AS deckId, s.stability AS stability, s.difficulty AS difficulty, s.last_review_ms AS lastReviewMs,
        ${trialV7 ? FAST_MEMORY : 'NULL'} AS stabilityFast
        FROM fsrs_card_states s
        INNER JOIN anki_cards a ON a.id = s.anki_card_id
        INNER JOIN document_tasks dt ON dt.id = a.task_id
        WHERE s.deleted_at IS NULL AND a.deleted_at IS NULL AND dt.deleted_at IS NULL
-         AND COALESCE(a.is_error_card, 0) = 0 AND ${MEMORIZED_CONDITION}`)
-      .map(row => ({ deckId: row.deckId, stability: Number(row.stability), difficulty: row.difficulty === null ? null : Number(row.difficulty), lastReviewMs: Number(row.lastReviewMs), stabilityFast: row.stabilityFast }));
+         AND COALESCE(a.is_error_card, 0) = 0 AND ${MEMORIZED_CONDITION}`);
+    for (const row of rows) yield {
+      deckId: row.deckId, stability: Number(row.stability),
+      difficulty: row.difficulty === null ? null : Number(row.difficulty),
+      lastReviewMs: Number(row.lastReviewMs), stabilityFast: row.stabilityFast,
+    };
   } catch (e) { throw appError('Database', `查询记忆分布失败: ${errorText(e)}`); }
 }
 

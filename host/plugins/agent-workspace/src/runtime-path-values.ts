@@ -6,6 +6,7 @@
  * `node:*`。`process.platform` 一律经 `globalThis.process` 读取（移动端 Worker 没有 Node 全局）。
  */
 import { isAbsolute, sep } from '../../../platform/util/path.ts';
+import type { RuntimeRoot } from '../api.ts';
 import { sha256HexSync } from '../../../platform/crypto/sync.ts';
 import { rustTrim, takeChars, utf8ByteLength } from '../../../platform/util/index.ts';
 
@@ -44,6 +45,14 @@ export function normalizeRuntimeRelativePath(raw?: string | null): string {
 }
 export function sessionRootDirectory(sessionId: string, kind: 'artifact' | 'temp'): string {
   return kind === 'artifact' ? 'chat_v2_artifacts' : 'chat_v2_temp';
+}
+/** Both platforms use the same locator IDs, permissions and display labels. */
+export function sessionRootDescriptor(kind: 'artifact' | 'temp', path: string): RuntimeRoot {
+  const artifact = kind === 'artifact';
+  return { id: artifact ? 'artifacts' : 'temp', kind, path,
+    access: 'read_write', label: artifact ? 'Artifacts' : 'Temp',
+    description: artifact ? 'Per-session artifact root. Agent writes are limited to relative paths here.' : 'Per-session temporary root for runtime intermediates.',
+    session_scoped: true, configured: false };
 }
 export function stripWindowsVerbatimPrefix(value: string): string {
   if (value.startsWith('\\\\?\\UNC\\')) return `\\\\${value.slice(8)}`;

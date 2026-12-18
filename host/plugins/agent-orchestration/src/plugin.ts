@@ -1,4 +1,5 @@
 import { join } from '../../../platform/util/path.ts';
+import type { Context } from '@deepseek-ai/cordis';
 import { CommandError, definePlugin, type WindowRef } from '../../../kernel/api.ts';
 import type { HostPlugin, PluginPlatform } from '../../../kernel/core.ts';
 import { localNodeRuntime, setLocalNodeRuntime, type LocalNodeRuntime } from './local-node-runtime.ts';
@@ -159,7 +160,7 @@ export interface AgentOrchestrationPluginOptions {
   /** `() => runtime` 在 apply 时求值并安装；缺省用无本地文件系统的端口。 */
   localNodeRuntime?: () => LocalNodeRuntime;
   /** runtime root / skill package 根端口；缺省按“无本地文件系统”降级。 */
-  workspaceRuntime?: () => AgentOrchestrationWorkspaceRuntime;
+  workspaceRuntime?: (ctx: Context) => AgentOrchestrationWorkspaceRuntime;
   /**
    * 自动化调度器（启动恢复 + 15s tick）。缺省开启；移动端没有 `dstu.shell` 的启动门，入口传 `'off'`，
    * 只保留退出/卸载标记与命令面。
@@ -189,7 +190,7 @@ export function createAgentOrchestrationPlugin(options: AgentOrchestrationPlugin
   apply(ctx) {
     setLocalNodeRuntime(options.localNodeRuntime?.() ?? null);
     ctx.effect(() => () => setLocalNodeRuntime(null));
-    setAgentOrchestrationWorkspaceRuntime(options.workspaceRuntime?.() ?? null);
+    setAgentOrchestrationWorkspaceRuntime(options.workspaceRuntime?.(ctx) ?? null);
     ctx.effect(() => () => setAgentOrchestrationWorkspaceRuntime(null));
     const automationSchedulerEnabled = options.automationScheduler !== 'off';
     setHeadlessPolicyLogger(ctx.logger);

@@ -44,8 +44,17 @@ export const nodeNotesLocalRuntime: NotesLocalRuntime = {
   },
   readBytes: (path) => fs.readFileSync(path),
   writeBytes(path, bytes, options) {
-    if (options?.exclusive === true) fs.writeFileSync(path, bytes, { flag: 'wx' });
-    else fs.writeFileSync(path, bytes);
+    if (!options?.exclusive) return fs.writeFileSync(path, bytes);
+    const fd = fs.openSync(path, 'wx');
+    try {
+      try { fs.writeFileSync(fd, bytes); }
+      finally { fs.closeSync(fd); }
+    } catch (error) {
+      // Only a successful exclusive open establishes ownership of the incomplete file.
+      try { this.unlink(path); }
+      catch (cleanupError) { throw new AggregateError([error, cleanupError], String(error)); }
+      throw error;
+    }
   },
   mkdirp(path) { fs.mkdirSync(path, { recursive: true }); },
   rmdir(path) { fs.rmdirSync(path); },

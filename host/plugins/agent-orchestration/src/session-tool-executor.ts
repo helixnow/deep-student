@@ -1258,6 +1258,11 @@ export class SessionToolExecutor {
     let partialFailureOutput: Record<string, unknown> | null = null;
     let error: string | null = null;
     try {
+      if (toolName === 'session_import' && !trimmedNonEmpty(objectOf(call.arguments), 'json_content')) {
+        const runtime = agentOrchestrationWorkspaceRuntime();
+        if (runtime.readyForAttachments) await runtime.readyForAttachments();
+        ctx.cancellation_token?.throwIfAborted();
+      }
       output = dispatch(toolName, call, ctx);
     } catch (cause) {
       if (cause instanceof PartialStudySpaceSyncError) {

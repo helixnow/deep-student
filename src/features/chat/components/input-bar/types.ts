@@ -396,6 +396,7 @@ export interface InputBarUIProps {
 
   /** 当前会话生效的对话模型 ID（model2OverrideId || modelId），用于推断多模态能力 */
   effectiveChatModelId?: string | null;
+  desktopModelId?: string | null;
 
   // ========== 首次使用缺失 AI 模型 / API 密钥引导（U01） ==========
 

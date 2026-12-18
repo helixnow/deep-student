@@ -17,7 +17,6 @@ import {
 
 const PAGE_SIZE = 200;
 const MAX_PAGES = 5;
-const CACHE_TTL_MS = 30_000;
 const STATS_WINDOW_DAYS = 366;
 
 export type ReviewActivityStatus = 'loading' | 'ready' | 'unavailable';
@@ -25,6 +24,8 @@ export type ReviewActivityStatus = 'loading' | 'ready' | 'unavailable';
 export type ReviewActivitySource = 'stats' | 'approx';
 
 export interface ReviewActivityData {
+  /** 年度统计原始响应，供保留率和记忆分布面板按需解析。 */
+  statistics?: Record<string, unknown>;
   /** 本地日期 key（YYYY-MM-DD）→ 当天复习数（stats=真实日志计数；approx=近似） */
   dayCounts: Map<string, number>;
   /** 各评分档计数（stats=窗口内全部评分；approx=每卡最近一次评分） */
@@ -168,6 +169,7 @@ function parseRealStatistics(raw: unknown): ReviewActivityData | null {
 
   const data = emptyData();
   data.source = 'stats';
+  data.statistics = root;
   data.truncated = false;
   for (const item of dailyReviews) {
     if (!item || typeof item !== 'object') continue;
@@ -249,44 +251,23 @@ async function fetchActivity(dayRolloverHour: number): Promise<ReviewActivityDat
   return data;
 }
 
-interface ActivityCache {
-  data: ReviewActivityData | null;
-  fetchedAt: number;
-  dayRolloverHour: number;
-}
-
-let cache: ActivityCache | null = null;
+// 同一学习日设置下共享进行中的查询。返回统计页时重新读取，避免沿用导入、评分或撤销前的数据。
 let inFlight: { promise: Promise<ReviewActivityData | null>; dayRolloverHour: number } | null = null;
 
-async function loadActivity(force: boolean, dayRolloverHour: number): Promise<ReviewActivityData | null> {
-  if (
-    !force
-    && cache
-    && cache.dayRolloverHour === dayRolloverHour
-    && Date.now() - cache.fetchedAt < CACHE_TTL_MS
-  ) {
-    return cache.data;
-  }
-  if (!inFlight || inFlight.dayRolloverHour !== dayRolloverHour) {
-    const promise = fetchActivity(dayRolloverHour)
-      .then((data) => {
-        cache = { data, fetchedAt: Date.now(), dayRolloverHour };
-        return data;
-      })
-      .finally(() => {
-        if (inFlight?.promise === promise) {
-          inFlight = null;
-        }
-      });
-    inFlight = { promise, dayRolloverHour };
-  }
-  return inFlight.promise;
+function loadActivity(force: boolean, dayRolloverHour: number): Promise<ReviewActivityData | null> {
+  if (!force && inFlight?.dayRolloverHour === dayRolloverHour) return inFlight.promise;
+  const promise = fetchActivity(dayRolloverHour).finally(() => {
+    if (inFlight?.promise === promise) inFlight = null;
+  });
+  inFlight = { promise, dayRolloverHour };
+  return promise;
 }
 
-/** 聚合复习活动；Today / Statistics 屏共享（模块级缓存 + 请求去重）。 */
+/** 统计页和不返回连续学习天数的旧版今日页共享活动聚合。 */
 export function useReviewActivity(
-  dayRolloverHourOrOptions?: number | { dayRolloverHour?: number },
+  dayRolloverHourOrOptions?: number | { dayRolloverHour?: number; enabled?: boolean },
 ): ReviewActivityState {
+  const enabled = typeof dayRolloverHourOrOptions === 'number' || dayRolloverHourOrOptions?.enabled !== false;
   const dayRolloverHour = normalizeRolloverHour(
     typeof dayRolloverHourOrOptions === 'number'
       ? dayRolloverHourOrOptions
@@ -298,6 +279,7 @@ export function useReviewActivity(
   const mountedRef = useRef(true);
 
   const reload = useCallback((force = false) => {
+    if (!enabled) return;
     const requestId = ++requestIdRef.current;
     setStatus((previous) => (previous === 'ready' ? 'ready' : 'loading'));
     void loadActivity(force, dayRolloverHour)
@@ -316,7 +298,7 @@ export function useReviewActivity(
         setStatus('unavailable');
         setData(emptyData());
       });
-  }, [dayRolloverHour]);
+  }, [dayRolloverHour, enabled]);
 
   useEffect(() => {
     mountedRef.current = true;

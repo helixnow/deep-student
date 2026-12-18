@@ -74,8 +74,9 @@ export function createModel2StreamingService(runtime: Model2StreamingRuntime): L
         usage?.cacheDebugEnabled() ?? false);
       const persist = readModel2Setting(runtime.settings, 'debug.persist_logs') === 'true'
         ? { log_dir: runtime.log?.debugLogs.ensureDir() ?? join(runtime.dataDir, 'logs', 'debug-logs') } : null;
+      // Observations include accessibility text as well as images. Neither belongs in debug logs or events.
       logAndEmitLlmRequest('CHAT_STREAM', input.sink, input.streamEvent, input.messageId ?? null,
-        config.model, prepared.request.url, prepared.request.body, persist);
+        config.model, prepared.request.url, input.desktopScope ? { model: config.model, desktop: true } : prepared.request.body, persist);
       emitModel2(input, `${input.streamEvent}_start`, { id: requestId, model: config.model, request_bytes: requestBytes }, '发送开始事件失败');
       const established = await establishModel2(prepared, config, input, requestId, retries, manager, cancel, runtime.fetch, runtime.codex);
       close = established.close;
@@ -128,7 +129,13 @@ export function createModel2StreamingService(runtime: Model2StreamingRuntime): L
       const cancel = await manager.subscribeCancelStream(input.streamEvent);
       try {
         const [primary] = await manager.selectModelFor(task, input.modelOverrideId, input.paramOverrides);
-        return await runWithFailover({ getFailoverPolicy: () => manager.getFailoverPolicy(), getApiConfigs: () => manager.getApiConfigs(),
+        if (input.desktopScope && (primary.id !== input.modelOverrideId || computeReasoningStateScope(primary) !== input.desktopScope)) {
+          throw AppError.configuration('电脑操作所用模型或服务已更改，请重新选择共享窗口。');
+        }
+        return await runWithFailover({ getFailoverPolicy: async () => {
+          const policy = await manager.getFailoverPolicy();
+          return input.desktopScope ? { ...policy, autoDegradeChat: false } : policy;
+        }, getApiConfigs: () => manager.getApiConfigs(),
           candidateApiKeysFor: runtime.candidateApiKeysFor, emit: (name, payload) => input.sink.emit(name, payload),
           sleep: async (ms: number) => {
             const deadline = performance.now() + ms;

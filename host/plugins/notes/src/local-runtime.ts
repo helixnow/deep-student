@@ -1,11 +1,7 @@
 /**
- * notes 插件的桌面本地运行时端口（同步 `node:fs`、F3 本地文件辅助、删除队列与数据库 worker 线程池）。
- *
- * 笔记资源（`notes_assets/`）、导出/导入归档落盘、附件删除队列与 `spawn_blocking` 等价任务都是同步形状，
- * 移动端没有同步文件 API、没有 worker 线程，也没有 `node:fs`，因此这一层用端口隔离：桌面入口
- * `host/plugins/notes/index.ts` 注入实现（`local-runtime.node.ts`），移动端入口（`mobile.ts`）不注入——
- * 缺省端口没有本地文件系统：资源落盘/扫描、导入导出写盘、附件删除按“不可用”降级（明确报错），
- * 笔记 CRUD、历史、租约、关系、画布等基于 SQLite 的能力不受影响。`notes_list_tags` / `notes_db_vacuum`
+ * 笔记的本地文件端口。桌面入口注入 node:fs，移动端入口注入 OPFS 的同步视图。
+ * 移动端在导入时按需打开已导出的归档，在返回归档或资产路径前等待落盘。
+ * 未注入时文件操作明确报错，基于 SQLite 的笔记能力仍可用。`notes_list_tags` / `notes_db_vacuum`
  * 在没有 worker 线程时在调用线程上直接执行（同一份任务实现）。
  *
  * 端口方法语义与 Node 同名函数一致（不包装错误），调用方保留原有的 `NotesExporterError` /
@@ -69,6 +65,10 @@ export interface NotesLocalRuntime {
   readBytes(path: string): Uint8Array;
   /** `writeFileSync`；`exclusive` 对应 `{ flag: 'wx' }`。 */
   writeBytes(path: string, bytes: Uint8Array, options?: { readonly exclusive?: boolean }): void;
+  /** Mobile opens just the requested ZIP from the exports directory after a restart. */
+  prepareArchive?(path: string): Promise<void>;
+  /** Mobile publishes a ZIP only after the underlying file has been written. */
+  writeDurableFile?(path: string, bytes: Uint8Array): Promise<void>;
   /** Mobile queues writes to OPFS. Wait for this asset to be durable before returning its path. */
   ensureAssetPersisted?(path: string): Promise<void>;
   /** `mkdir -p`。 */
@@ -114,7 +114,7 @@ const unavailable = (operation: string): never => {
   throw new LocalRuntimeUnavailableError(operation);
 };
 
-/** 缺省端口：没有本地文件系统与 worker 线程（移动端 / 未注入）。 */
+/** 缺省端口：尚未注入文件系统或 worker 线程。 */
 const UNAVAILABLE: NotesLocalRuntime = {
   exists: () => false,
   stat: (path) => unavailable(`stat ${path}`),

@@ -327,6 +327,48 @@
   }
 }
 
+/* 手机横屏切到双栏后，欢迎区与输入框共用有限的高度。展开复习卡片或
+   软键盘时让整组内容滚动，避免输入区被外层裁掉。 */
+@media (orientation: landscape) and (height <= 500px) {
+  .chat-v2 .chat-empty-composer-layout {
+    display: flex;
+    overflow-y: auto;
+    pointer-events: auto;
+    padding-block: 0 max(8px, var(--mobile-safe-area-bottom, 0px));
+  }
+
+  .chat-v2 .chat-empty-composer-layout__stack {
+    margin-block: auto;
+    pointer-events: auto;
+  }
+
+  .chat-v2 .chat-empty-composer-layout__message-list [data-slot="scroll-area"] {
+    padding-top: 0;
+  }
+
+  .chat-v2 .chat-empty-composer-layout__message-list [data-slot="thread-empty-state"] {
+    flex-direction: row;
+    gap: 0.5rem;
+    padding-bottom: 2px;
+  }
+
+  .chat-v2 .chat-empty-composer-layout__message-list [data-slot="thread-empty-primary-action"] {
+    min-width: 0;
+    font-size: 0.9375rem;
+    line-height: 1.25;
+  }
+
+  .chat-v2 .chat-empty-composer-layout__message-list [data-slot="thread-empty-welcome"] {
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .chat-v2 .chat-empty-composer-layout__input [data-slot="model-setup-notice"] {
+    margin-bottom: 0;
+    padding-block: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .chat-v2 .chat-composer-motion-frame--empty,
   .chat-v2 .chat-composer-motion-frame--docked {

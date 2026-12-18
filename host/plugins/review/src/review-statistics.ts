@@ -40,17 +40,11 @@ export type FsrsReviewStatisticsWithLearning = FsrsReviewStatistics & {
   learningReviewsToday: number;
 };
 
-export function getReviewStatistics(
-  rt: ReviewRuntime, daysInput: number | null, trialV7 = false,
-): FsrsReviewStatisticsWithLearning {
-  const days = Math.min(730, Math.max(7, Math.trunc(daysInput ?? 365)));
-  const nowMs = utcNow().ms;
-  const config = repo.loadSchedulerConfig(rt.db, DEFAULT_DECK_ID, rt.warn);
-  const [dayStartMs, nextDayStartMs] = logicalDayBoundsMs(nowMs, config.dayRolloverHour);
-  const todayKey = logicalDayKey(nowMs, config.dayRolloverHour);
-  const windowStartMs = localRolloverStartMs(addLocalDays(todayKey, -(days - 1)), config.dayRolloverHour);
-  const counters = repo.dailyCounters(rt.db, dayStartMs, nextDayStartMs);
-
+/** 日志聚合与卡片分布分开。记忆概览不需要再扫描状态构成、到期预测和全库分布。 */
+function aggregateReviewLogs(
+  rt: ReviewRuntime, nowMs: number, todayKey: string, rolloverHour: number, days: number, trialV7: boolean,
+) {
+  const windowStartMs = localRolloverStartMs(addLocalDays(todayKey, -(days - 1)), rolloverHour);
   const daily = new Map<string, FsrsDailyReviewStat>();
   const ratingDistribution: FsrsRatingDistribution = { again: 0, hard: 0, good: 0, easy: 0, total: 0 };
   const retention: FsrsRetentionStats = {
@@ -60,11 +54,21 @@ export function getReviewStatistics(
   const trueRetention: FsrsTrueRetentionRow[] = TRUE_RETENTION_PERIODS.map(([period]) => ({
     period, youngReviews: 0, youngPassed: 0, matureReviews: 0, maturePassed: 0,
   }));
+  // The repository returns chronological logs. Only the first review of a card on
+  // the current logical day contributes to retention, regardless of repeat ratings.
   const retentionSeen = new Set<string>();
+  let date = '';
+  let nextDayStart = -Infinity;
+  let daysAgo = 0;
   let learningReviewsToday = 0;
   for (const row of repo.reviewLogsForStats(rt.db, windowStartMs, trialV7)) {
     if (row.rating < 1 || row.rating > 4) continue;
-    const date = logicalDayKey(row.reviewMs, config.dayRolloverHour);
+    if (row.reviewMs >= nextDayStart) {
+      date = logicalDayKey(row.reviewMs, rolloverHour);
+      nextDayStart = logicalDayBoundsMs(row.reviewMs, rolloverHour)[1];
+      retentionSeen.clear();
+      daysAgo = logicalDaysBetween(row.reviewMs, nowMs, rolloverHour);
+    }
     if (date === todayKey && row.stateBefore !== 2) {
       learningReviewsToday += 1;
     }
@@ -81,13 +85,13 @@ export function getReviewStatistics(
     else if (row.rating === 3) { entry.good += 1; ratingDistribution.good += 1; }
     else { entry.easy += 1; ratingDistribution.easy += 1; }
     if (row.stateBefore === 0) entry.newIntroduced += 1;
-    if (row.stateBefore === 2 && !retentionSeen.has(`${row.cardStateId}\u0000${date}`)) {
-      retentionSeen.add(`${row.cardStateId}\u0000${date}`);
+    if (row.stateBefore === 2) {
+      if (retentionSeen.has(row.cardStateId)) continue;
+      retentionSeen.add(row.cardStateId);
       const passed = row.rating >= 2;
       // In V7 slow stability is a model parameter, not the previous scheduled interval.
       const maturityDays = trialV7 ? row.scheduledDaysBefore : row.stabilityBefore;
       const mature = maturityDays !== null && maturityDays >= 21;
-      const daysAgo = logicalDaysBetween(row.reviewMs, nowMs, config.dayRolloverHour);
       trueRetention.forEach((bucket, index) => {
         const [, from, to] = TRUE_RETENTION_PERIODS[index]!;
         if (daysAgo < from || daysAgo > to) return;
@@ -115,6 +119,23 @@ export function getReviewStatistics(
     retention.youngPassed + retention.maturePassed,
     retention.youngReviews + retention.matureReviews,
   );
+
+  return {
+    dailyReviews: [...daily.values()],
+    ratingDistribution, retention, trueRetention, learningReviewsToday,
+  };
+}
+
+export function getReviewStatistics(
+  rt: ReviewRuntime, daysInput: number | null, trialV7 = false,
+): FsrsReviewStatisticsWithLearning {
+  const days = Math.min(730, Math.max(7, Math.trunc(daysInput ?? 365)));
+  const nowMs = utcNow().ms;
+  const config = repo.loadSchedulerConfig(rt.db, DEFAULT_DECK_ID, rt.warn);
+  const [dayStartMs, nextDayStartMs] = logicalDayBoundsMs(nowMs, config.dayRolloverHour);
+  const todayKey = logicalDayKey(nowMs, config.dayRolloverHour);
+  const activity = aggregateReviewLogs(rt, nowMs, todayKey, config.dayRolloverHour, days, trialV7);
+  const counters = repo.dailyCounters(rt.db, dayStartMs, nextDayStartMs);
 
   const breakdown = repo.stateBreakdown(rt.db, nowMs);
   const dailyLimits = {
@@ -170,24 +191,22 @@ export function getReviewStatistics(
     generatedAtMs: nowMs,
     dayStartMs,
     days,
-    dailyReviews: [...daily.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, value]) => value),
-    ratingDistribution,
+    ...activity,
     stateBreakdown: breakdown,
-    retention,
     dailyLimits,
     dueForecast,
     scheduledForecast,
-    trueRetention,
     memoryDistributions,
-    learningReviewsToday,
   };
 }
 
 export function getMemoryOverview(rt: ReviewRuntime, recentLimitInput: number | null, trialV7 = false): FsrsMemoryOverview {
   const limit = Math.min(20, Math.max(1, Math.trunc(recentLimitInput ?? 5)));
-  const retention = getReviewStatistics(rt, MEMORY_TRUE_RETENTION_DAYS, trialV7).retention;
   const nowMs = utcNow().ms;
   const config = repo.loadSchedulerConfig(rt.db, DEFAULT_DECK_ID, rt.warn);
+  const { retention } = aggregateReviewLogs(
+    rt, nowMs, logicalDayKey(nowMs, config.dayRolloverHour), config.dayRolloverHour, MEMORY_TRUE_RETENTION_DAYS, trialV7,
+  );
   const memoryConfig = (deckConfig: typeof config) => {
     const [decay, factor] = forgettingCurveConstants(deckConfig.fsrsParams);
     return { curve: { decay, factor }, desiredRetention: deckConfig.desiredRetention };

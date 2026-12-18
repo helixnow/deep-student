@@ -3,7 +3,7 @@
  */
 import { decodeUtf8Lossy } from '../../../platform/util/utf8.ts';
 import { hostPath as path } from '../../../platform/util/path.ts';
-import { ZipArchiveReader, ZipError } from './apkg-zip.ts';
+import { ZipArchiveReader, ZipError, type ZipSource } from './apkg-zip.ts';
 import type { ApkgMediaReport } from './apkg-types.ts';
 import { ioErrorText } from './files.ts';
 import { equalBytes } from './bytes.ts';
@@ -674,6 +674,7 @@ async function extractDeclaredMediaAsync(
     return { mediaPaths, createdPaths, importedKeys };
   }
 
+  const persist = ankiLocalRuntime().persistFile;
   const writtenBySha1 = new Map<string, CachedSha1Blob>();
   try {
     for (const [key, entryMeta] of sortManifestEntries(manifestEntries)) {
@@ -687,6 +688,7 @@ async function extractDeclaredMediaAsync(
           if (tryReuseSha1Blob(
             cached, rawName, prepared, limits, budget, mediaPaths, createdPaths, warnings, skipTracker,
           )) {
+            if (persist && !prepared.existingMetadata) await persist(prepared.target);
             importedKeys += 1;
           }
           continue;
@@ -738,6 +740,8 @@ async function extractDeclaredMediaAsync(
         warnings,
         skipTracker,
       )) {
+        // 提交后再取下一项，避免 OPFS 写队列保留整个媒体目录的解压数据。
+        if (persist && !prepared.existingMetadata) await persist(prepared.target);
         importedKeys += 1;
       }
     }
@@ -761,7 +765,7 @@ interface ScannedArchive {
   readonly modernPackage: boolean;
 }
 
-function scanArchiveHeaders(archiveBytes: Uint8Array, limits: ImportLimits): ScannedArchive {
+function scanArchiveHeaders(archiveBytes: ZipSource, limits: ImportLimits): ScannedArchive {
   let archive: ZipArchiveReader;
   try {
     archive = ZipArchiveReader.open(archiveBytes);
@@ -914,9 +918,10 @@ function finalizeParsedPackage(
     mediaDir: mediaDir !== null && declaredMedia.size > 0 ? mediaDir : null,
   };
 
-  const collectionPath = writeTemporaryCollection(runtime.tempDir, collectionBytes);
+  let collectionPath: string | undefined;
   let packageResult: ParsedPackage;
   try {
+    collectionPath = writeTemporaryCollection(runtime.tempDir, collectionBytes);
     packageResult = parseCollectionDatabase(
       runtime,
       collectionPath,
@@ -931,13 +936,15 @@ function finalizeParsedPackage(
   } finally {
     try {
       const local = ankiLocalRuntime();
-      if (local.collections) local.collections.remove(collectionPath);
-      else local.remove(collectionPath);
+      if (collectionPath !== undefined) {
+        if (local.collections) local.collections.remove(collectionPath);
+        else local.remove(collectionPath);
+      }
     } catch (error) {
       runtime.logger.warn(`[apkg_import] 清理临时集合文件失败: ${ioErrorText(error)}`);
     }
   }
-  for (const filePath of mediaPaths.values()) mediaToPersist?.add(filePath);
+  if (mediaToPersist) for (const filePath of createdMediaPaths) mediaToPersist.add(filePath);
 
   packageResult.mediaSkipped = mediaSkipped;
   packageResult.mediaImported = mediaImported;
@@ -951,7 +958,7 @@ function finalizeParsedPackage(
  * 正常异步导入路径已切换为按需单条目流式解压，不再把全部媒体预载进内存。
  */
 export async function predecodeArchiveZstdEntries(
-  archiveBytes: Uint8Array,
+  archiveBytes: ZipSource,
   limits: ImportLimits,
   compression: NativeCompression,
   logger?: Pick<AnkiLogger, 'debug'>,
@@ -1018,18 +1025,24 @@ export async function predecodeArchiveZstdEntries(
 
 /** 异步路径入口：先校验条目数/头信息，再按需逐条目使用 F7 `nativeCompression` 流式解压并累计预算。 */
 export async function parseArchiveWithNativeCompression(
-  archiveBytes: Uint8Array,
+  archiveBytes: ZipSource,
   limits: ImportLimits,
   runtime: ApkgImportRuntime,
   mediaDir: string | null,
 ): Promise<ParsedPackage> {
   const compression = runtime.compression;
-  const files = new Set<string>();
+  const local = ankiLocalRuntime();
+  if (mediaDir) await local.readyForMedia?.();
   if (compression === null || compression === undefined) {
+    const files = new Set<string>();
     const parsed = parseArchive(archiveBytes, limits, runtime, mediaDir, undefined, files);
-    const local = ankiLocalRuntime();
-    if (local.persistFile) for (const filePath of files) await local.persistFile(filePath);
-    return parsed;
+    try {
+      if (local.persistFile) for (const filePath of files) await local.persistFile(filePath);
+      return parsed;
+    } catch (error) {
+      rollbackCreatedMedia(files);
+      throw error;
+    }
   }
 
   const { archive, slots, numericMedia, collectionIndex, modernPackage } = scanArchiveHeaders(
@@ -1133,7 +1146,7 @@ export async function parseArchiveWithNativeCompression(
     for (const name of names) skipTracker.record(MEDIA_SKIP_REASON_IMPORT_DISABLED, name);
   }
 
-  const parsed = finalizeParsedPackage(
+  return finalizeParsedPackage(
     runtime,
     limits,
     modernPackage,
@@ -1145,16 +1158,12 @@ export async function parseArchiveWithNativeCompression(
     mediaImported,
     skipTracker,
     mediaWarnings,
-    files,
   );
-  const local = ankiLocalRuntime();
-  if (local.persistFile) for (const filePath of files) await local.persistFile(filePath);
-  return parsed;
 }
 
 /** `parse_archive`：扫描归档 → 集合库 → 按需媒体落盘（受真实累计解压字节预算约束）。 */
 export function parseArchive(
-  archiveBytes: Uint8Array,
+  archiveBytes: ZipSource,
   limits: ImportLimits,
   runtime: ApkgImportRuntime,
   mediaDir: string | null,

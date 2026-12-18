@@ -35,6 +35,17 @@ export function isLinkItem(mimeType: string, fileName: string): boolean {
     || extensionOf(fileName) === BILIBILI_LINK_EXTENSION;
 }
 
+/** Text attachments can be decoded directly without a document parser. */
+export function isTextAttachmentMime(mimeType: string): boolean {
+  const mime = mimeType.split(';', 1)[0]!.trim().toLowerCase();
+  return mime.startsWith('text/') || [
+    'application/json', 'application/jsonc', 'application/jsonl', 'application/xml',
+    'application/javascript', 'application/x-javascript', 'application/typescript',
+    'application/yaml', 'application/x-yaml', 'application/toml', 'application/sql',
+    'application/x-sh', 'application/x-shellscript',
+  ].includes(mime);
+}
+
 /** MIME first, then file extension (e.g. `application/octet-stream`). */
 export function mediaKind(mimeType: string, fileName: string): VfsMediaKind | null {
   if (isLinkItem(mimeType, fileName)) return 'Video';

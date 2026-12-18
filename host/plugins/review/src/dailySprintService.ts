@@ -18,7 +18,8 @@ import {
   interleaveSprintQueue,
   logicalLocalDateKey,
   parseExamDateYmd,
-  runExamHorizonTriage,
+  buildSprintQueueItem,
+  selectExamHorizonCandidates,
   sanitizeBaseTargetRetention,
   sanitizeRolloverHour,
   sanitizeSprintBudgetMinutes,
@@ -29,7 +30,7 @@ import {
   type ExamHorizonConfig,
   type ExamHorizonConfigPatch,
   type ExamReadinessSnapshot,
-  type FsrsTriageCandidate,
+  type FsrsTriageSignal,
   type GenerateMistakeVariantRequest,
   type GenerateMistakeVariantResult,
   type GetExamReadinessRequest,
@@ -42,7 +43,6 @@ import {
   type SprintQueueItem,
   type SprintSessionSettlement,
   type SprintSourceAnchor,
-  type TriageCandidateInput,
 } from './examHorizonScheduler.ts';
 import { buildFsrsChangedPayloadAfterWrite } from './fsrs-events.ts';
 import { logicalDayBoundsMs } from './fsrs-scheduler.ts';
@@ -1015,7 +1015,7 @@ export class DailySprintService {
     nextDayStartMs: number;
     folderScope: examSprintRepo.FolderScopeResourceIds | null;
     masteryCache: Map<string, number | null>;
-  }): FsrsTriageCandidate[] {
+  }): FsrsTriageSignal[] {
     const log = this.logger();
     const fsrsSvc = this.fsrsService();
     try {
@@ -1025,11 +1025,10 @@ export class DailySprintService {
     }
 
     const mistakesDb = this.mistakesDb();
-    const vfsDb = this.tryVfsDb();
     const schedulerConfig = loadSchedulerConfig(mistakesDb, DEFAULT_DECK_ID, (msg) => log.warn(msg));
     const learnAheadHorizonMs =
       params.nowMs + Math.max(0, schedulerConfig.learnAheadMinutes) * 60_000;
-    const rows = examSprintRepo.listActiveFsrsSprintRows(mistakesDb);
+    const rows = examSprintRepo.iterateActiveFsrsSprintRows(mistakesDb);
     const durations = examSprintRepo.readFsrsHistoricalDurations(
       mistakesDb,
       (msg) => log.debug(msg),
@@ -1042,7 +1041,7 @@ export class DailySprintService {
         ? params.config.defaultDeckId
         : null;
 
-    const out: FsrsTriageCandidate[] = [];
+    const out: FsrsTriageSignal[] = [];
     for (const row of rows) {
       const { state, card } = row;
       const deckMatches =
@@ -1093,15 +1092,9 @@ export class DailySprintService {
       const conceptTags =
         rawTags.length > 0 ? rawTags : fallbackDocTag !== null ? [fallbackDocTag] : [];
 
-      const fields: Record<string, string> = { ...card.extraFields };
-      if (fields.Front === undefined) fields.Front = card.front;
-      if (fields.Back === undefined) fields.Back = card.back;
-      if (card.text !== null && fields.Text === undefined) fields.Text = card.text;
-
-      const cardFormat = detectCardFormat(card.front, card.text, fields, card.templateId);
+      const cardFormat = detectCardFormat(card.front, card.text, card.extraFields, card.templateId);
       const hist = durations.get(state.id);
       const conceptMasteryScore = this.lookupConceptMasteryScore(conceptTags, params.masteryCache);
-      const sourceAnchor = resolveFsrsCardSourceAnchor(vfsDb, card, (msg) => log.debug(msg));
 
       out.push({
         kind: 'fsrs_card',
@@ -1109,10 +1102,6 @@ export class DailySprintService {
         ankiCardId: card.ankiCardId,
         deckName: card.deckName,
         cardFormat,
-        front: card.front,
-        back: card.back,
-        fields,
-        templateId: card.templateId,
         state: state.state,
         lapses: state.lapses,
         reps: state.reps,
@@ -1128,7 +1117,6 @@ export class DailySprintService {
         inActiveSpaceScope: deckMatches || inFolderScope,
         hasExamPriorityTag: card.tags.some((t) => EXAM_TAG_RE.test(t)),
         conceptTags,
-        sourceAnchor,
       });
     }
 
@@ -1571,14 +1559,7 @@ export class DailySprintService {
   private evaluateTriageState(params: {
     config: ExamHorizonConfig;
     clientMindmapSignals?: readonly ClientMindmapReciteSignal[] | null;
-  }): {
-    snapshot: ExamReadinessSnapshot;
-    selectedItems: SprintQueueItem[];
-    deferredBacklogCount: number;
-    plansById: Map<string, ReviewPlan>;
-    questionsById: Map<string, Question>;
-    fsrsParams: number[];
-  } {
+  }) {
     const nowMs = utcNow().ms;
     const mistakesDb = this.mistakesDb();
     const vfsDb = this.tryVfsDb();
@@ -1631,13 +1612,13 @@ export class DailySprintService {
       masteryCache,
     });
 
-    const candidates: TriageCandidateInput[] = [
+    const candidates = [
       ...fsrsCandidates,
       ...mistakeHarvest.candidates,
       ...mindmapCandidates,
     ];
 
-    const triage = runExamHorizonTriage({
+    const triage = selectExamHorizonCandidates({
       config: params.config,
       nowMs,
       candidates,
@@ -1648,11 +1629,9 @@ export class DailySprintService {
 
     return {
       snapshot: triage.snapshot,
-      selectedItems: triage.selectedItems,
-      deferredBacklogCount: triage.deferredBacklogCount,
+      selected: triage.selected,
       plansById: mistakeHarvest.plansById,
       questionsById: mistakeHarvest.questionsById,
-      fsrsParams,
     };
   }
 
@@ -1696,7 +1675,36 @@ export class DailySprintService {
 
     let liveGenerated = 0;
     let generatedVariantsCount = 0;
-    let items: SprintQueueItem[] = [...evaluated.selectedItems];
+    // Bodies and source anchors affect playback and sibling ordering only. Never
+    // resolve them for the whole library on a background readiness refresh.
+    const cards = examSprintRepo.readAnkiCardsForSprint(
+      this.mistakesDb(),
+      evaluated.selected.flatMap(({ input }) => input.kind === 'fsrs_card' ? [input.ankiCardId] : []),
+    );
+    const vfsDb = this.tryVfsDb();
+    const debugLog = (msg: string) => this.logger().debug(msg);
+    const queue: SprintQueueItem[] = [];
+    for (const entry of evaluated.selected) {
+      const signal = entry.input;
+      if (signal.kind !== 'fsrs_card') {
+        queue.push(buildSprintQueueItem({ ...entry, input: signal }));
+        continue;
+      }
+      const card = cards.get(signal.ankiCardId);
+      if (!card) continue; // The card or its parent may have been deleted since selection.
+      const fields = card.extraFields;
+      fields.Front ??= card.front;
+      fields.Back ??= card.back;
+      if (card.text !== null) fields.Text ??= card.text;
+      queue.push(buildSprintQueueItem({
+        ...entry,
+        input: {
+          ...signal, front: card.front, back: card.back, templateId: card.templateId, fields,
+          sourceAnchor: resolveFsrsCardSourceAnchor(vfsDb, card, debugLog),
+        },
+      }));
+    }
+    let items = interleaveSprintQueue(queue);
 
     if (enableAiVariants) {
       for (let i = 0; i < items.length; i += 1) {
@@ -1798,7 +1806,6 @@ export class DailySprintService {
     items = interleaveSprintQueue(items);
 
     const vfsDbForMaterials = this.tryVfsDb();
-    const debugLog = (msg: string) => this.logger().debug(msg);
     const groupMaterialsCache = new Map<string, SprintMistakeMaterialPayload[]>();
     items = items.map((item) => {
       if (item.kind !== 'mistake_question') return item;

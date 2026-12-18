@@ -87,6 +87,26 @@ describe('external plugin data forces approval of high-sensitivity and medium wr
   });
 });
 
+describe('desktop action approval', () => {
+  it('always asks about a valid action, even under trusted automation and full access', async () => {
+    const register = vi.fn(async () => ({ approved: false, reason: null }));
+    const runtime = ports('high', register, { remembered: true, trustedAutomation: true });
+    const ctx = context('desktop-action', 'builtin-desktop_act');
+    runtime.desktop = { review: () => new AbortController().signal };
+    expect((await new ApprovalGateHook(runtime, log).beforeTool(ctx, new ToolAdmission())).kind).toBe('block');
+    expect(register).toHaveBeenCalledTimes(1);
+  });
+
+  it('never asks the user to approve an ungranted action', async () => {
+    const register = vi.fn();
+    const runtime = ports('high', register);
+    runtime.desktop = { review: () => { throw new Error('view_only'); } };
+    const ctx = context('desktop-read-only', 'builtin-desktop_act');
+    expect((await new ApprovalGateHook(runtime, log).beforeTool(ctx, new ToolAdmission())).kind).toBe('block');
+    expect(register).not.toHaveBeenCalled();
+  });
+});
+
 describe('browser_batch approval summary and confidentiality egress gate', () => {
   it('renders step-by-step summary lines for builtin-browser_batch approval cards', async () => {
     const register = vi.fn(async () => ({ approved: true, reason: null }));

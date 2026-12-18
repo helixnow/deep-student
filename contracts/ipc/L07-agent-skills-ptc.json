@@ -3,6 +3,103 @@
   "generator": "deep-student/contracts-extract@1.6.0",
   "commands": [
     {
+      "name": "desktop_control",
+      "lane": "L07-agent-skills-ptc",
+      "source": "host/plugins/agent-skills/src/desktop/controller.ts",
+      "async": true,
+      "args": [
+        {
+          "key": "sessionId",
+          "optional": false,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "key": "request",
+          "optional": false,
+          "schema": {
+            "type": "object",
+            "properties": {
+              "op": {
+                "type": "string",
+                "enum": [
+                  "connect",
+                  "disconnect",
+                  "state",
+                  "permissions",
+                  "request",
+                  "windows",
+                  "start",
+                  "stop",
+                  "pause",
+                  "resume",
+                  "share",
+                  "decline",
+                  "revoke",
+                  "configure",
+                  "focus",
+                  "describe",
+                  "preview"
+                ]
+              },
+              "modelId": {
+                "type": "string"
+              },
+              "instruction": {
+                "type": "string",
+                "maxLength": 1000
+              },
+              "id": {
+                "type": "string"
+              },
+              "ref": {
+                "type": "string"
+              },
+              "observation": {
+                "type": "string",
+                "minLength": 1
+              },
+              "control": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "edit": {
+                "type": "boolean"
+              },
+              "permission": {
+                "type": "string",
+                "enum": [
+                  "screenRecording",
+                  "accessibility"
+                ]
+              },
+              "animate": {
+                "type": "boolean"
+              },
+              "input": {
+                "type": "boolean"
+              },
+              "preview": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "additionalProperties": false
+          }
+        }
+      ],
+      "injected": [],
+      "result": {},
+      "error": {
+        "type": "string"
+      },
+      "frontend": "app"
+    },
+    {
       "name": "chat_v2_list_skill_candidates",
       "lane": "L07-agent-skills-ptc",
       "rust": {

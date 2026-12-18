@@ -35,6 +35,11 @@ export default createAnkiPlugin({
         remove: path => sqlite.unlink(path),
       },
       async readPickedArchive(path, maxBytes) {
+        if (ctx.files.openLocalSnapshot) {
+          const file = await ctx.files.openLocalSnapshot(path);
+          if (file.size > maxBytes) throw new Error('Invalid APKG file or archive size');
+          return file;
+        }
         const meta = await ctx.files.stat(path);
         if (meta.kind !== 'file' || meta.size > maxBytes) throw new Error('Invalid APKG file or archive size');
         return ctx.files.readBytes(path, { maxBytes });

@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { invokeMock } = vi.hoisted(() => ({
-  invokeMock: vi.fn(async () => [] as unknown),
+  invokeMock: vi.fn<(cmd: string, args?: unknown) => Promise<unknown>>(),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
@@ -14,21 +14,13 @@ vi.mock('../useFlashcardsMobileChrome', () => ({
   useFlashcardsMobileChrome: () => true,
 }));
 vi.mock('@/components/exam-sprint', () => ({
-  ExamReadinessHud: () => null,
-}));
-vi.mock('../hooks/useReviewActivity', () => ({
-  useReviewActivity: () => ({
-    status: 'ready',
-    dayCounts: new Map(),
-    totalCards: 2,
-    reload: vi.fn(),
-  }),
-  computeCurrentStreak: () => 0,
+  ExamReadinessHud: () => <div data-testid="sprint-summary" />,
 }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, opts?: { defaultValue?: string }) => ({
       'today.startReview': '开始复习',
+      'today.goLibrary': '打开卡片库',
       'today.upNext': '即将复习',
       'today.statDue': '待复习',
       'today.statNew': '新卡',
@@ -53,6 +45,9 @@ describe('TodayScreen mobile one-handed review entry', () => {
     invokeMock.mockReset();
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'fsrs_get_due') return CARDS;
+      if (cmd === 'fsrs_get_review_statistics') {
+        return { dailyReviews: [], ratingDistribution: { total: 0, again: 0, hard: 0, good: 0, easy: 0 } };
+      }
       if (cmd === 'fsrs_get_stats') {
         return {
           total: 2,
@@ -92,6 +87,53 @@ describe('TodayScreen mobile one-handed review entry', () => {
     expect(startDueSpy).toHaveBeenCalledWith();
     expect(useFsrsReviewStore.getState().screen).toBe('session');
     expect(useFsrsReviewStore.getState().queue.map((c) => c.id)).toEqual(['state-a', 'state-b']);
+  });
+
+  it('opens the card library from the summary while reviews are due', async () => {
+    render(<TodayScreen />);
+
+    const entry = await screen.findByRole('button', { name: '打开卡片库' });
+    await waitFor(() => expect(screen.getByTestId('fc-today-start-review')).toBeEnabled());
+    expect(useFsrsReviewStore.getState().dueStats?.review).toBe(1);
+    for (const command of ['fsrs_get_stats', 'fsrs_get_scheduler_config', 'list_anki_library_cards']) {
+      expect(invokeMock.mock.calls.filter((args: unknown[]) => args[0] === command)).toHaveLength(1);
+    }
+    fireEvent.click(entry);
+
+    expect(useFsrsReviewStore.getState().screen).toBe('library');
+    expect(useFsrsReviewStore.getState().queue).toEqual([]);
+  });
+
+  it.each([0, 7])('loads the review queue before sprint analysis and skips annual stats for a %i day streak', async (days) => {
+    let release!: (rows: ReviewCard[]) => void;
+    const pending = new Promise<ReviewCard[]>((resolve) => { release = resolve; });
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'fsrs_get_due') return pending;
+      if (cmd === 'fsrs_get_stats') {
+        return {
+          total: 2, due: 2, newCount: 1, learning: 0, review: 1, relearning: 0,
+          suspended: 0, reviewsToday: 0, currentStreak: days,
+        };
+      }
+      if (cmd === 'list_anki_library_cards') return { total: 2, decks: [] };
+      return null;
+    });
+    render(<TodayScreen />);
+    expect(screen.queryByTestId('sprint-summary')).toBeNull();
+    expect(invokeMock).toHaveBeenCalledWith('fsrs_get_stats', { includeStreak: true });
+    release(CARDS);
+    await screen.findByTestId('sprint-summary');
+    expect(screen.getByTestId('fc-today-start-review')).toBeEnabled();
+    expect(useFsrsReviewStore.getState().dueStats?.currentStreak).toBe(days);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'fsrs_get_review_statistics')).toBe(false);
+    expect(Boolean(screen.queryByText('today.streak'))).toBe(days > 0);
+  });
+
+  it('falls back to review activity only after an older host omits the streak', async () => {
+    render(<TodayScreen />);
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('fsrs_get_review_statistics', { days: 366 }));
+    const calls = invokeMock.mock.calls.map(([cmd]) => cmd);
+    expect(calls.indexOf('fsrs_get_due')).toBeLessThan(calls.indexOf('fsrs_get_review_statistics'));
   });
 
   it('starts reviewing from the clicked Up Next card directly', async () => {

@@ -21,7 +21,6 @@ import {
   buildAnkiLibraryListResponse,
   LibraryQueryError,
   type AgentReviewStateSnapshot,
-  type AnkiLibraryDeckCount,
 } from './library.ts';
 import * as ankiConnect from './anki-connect.ts';
 import {
@@ -41,7 +40,6 @@ import {
   listTasksForDocument,
   countDocumentTasks,
   listAnkiLibraryCardsFiltered,
-  listAnkiLibraryDeckCounts,
   writeAnkiExportContentHashes,
   writeAnkiExportReceipts,
   updateCardRows,
@@ -283,6 +281,7 @@ export function createCardHandlers(rt: AnkiPluginRuntime): Record<string, Comman
           sort: request.sort ?? null,
           sortDesc: request.sortDesc ?? null,
           deck: request.deck ?? null,
+          importDocumentId: request.importDocumentId,
         };
         let listing: ReturnType<typeof listAnkiLibraryCardsFiltered>;
         try {
@@ -294,6 +293,7 @@ export function createCardHandlers(rt: AnkiPluginRuntime): Record<string, Comman
             page,
             pageSize,
             Date.now(),
+            request.includeDecks ?? false,
           );
         } catch (error) {
           throwApp('Database', `获取卡片库失败: ${messages(error)}`);
@@ -322,15 +322,6 @@ export function createCardHandlers(rt: AnkiPluginRuntime): Record<string, Comman
           throwApp('Database', `查询 Library 复习状态失败: ${messages(error)}`);
         }
 
-        let deckCounts: AnkiLibraryDeckCount[] | null = null;
-        if (request.includeDecks ?? false) {
-          try {
-            deckCounts = listAnkiLibraryDeckCounts(db(), Date.now());
-          } catch (error) {
-            throwApp('Database', `获取牌组计数失败: ${messages(error)}`);
-          }
-        }
-
         const response = buildAnkiLibraryListResponse(
           listing.items,
           page,
@@ -339,7 +330,7 @@ export function createCardHandlers(rt: AnkiPluginRuntime): Record<string, Comman
           reviewStates,
         ) as Record<string, unknown>;
         response.statusCounts = listing.statusCounts;
-        if (deckCounts !== null) response.decks = deckCounts;
+        if (listing.decks) response.decks = listing.decks;
         return response;
       },
 

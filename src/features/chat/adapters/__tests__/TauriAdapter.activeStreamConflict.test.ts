@@ -79,4 +79,23 @@ describe('ChatV2TauriAdapter active stream conflict', () => {
     expect(store.abortStream).not.toHaveBeenCalled();
     expect(showGlobalNotification).toHaveBeenCalledTimes(1);
   });
+
+  it('leaves a different stream intact when the new turn fails during preparation', async () => {
+    const { store, storeApi } = createStore();
+    const adapter = new ChatV2TauriAdapter('sess_hmr', store as any, storeApi as any);
+    const begin = vi.spyOn(adapter as any, 'beginStreamExpectation');
+    const clear = vi.spyOn(adapter as any, 'clearStreamExpectation');
+    vi.spyOn(adapter as any, 'ensureModelMetadataReady').mockImplementation(async () => {
+      Object.assign(storeApi.getState(), { currentStreamingMessageId: 'msg_other', sessionStatus: 'streaming' });
+      throw new Error('Preparation failed');
+    });
+    invokeMock.mockResolvedValueOnce(false);
+    await expect((adapter as any).executeSendMessage('new', undefined, 'msg_user', 'msg_new'))
+      .rejects.toThrow('Preparation failed');
+    expect(store.sendMessageWithIds).not.toHaveBeenCalled();
+    expect(store.abortStream).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(clear).not.toHaveBeenCalled();
+    expect(showGlobalNotification).toHaveBeenCalledTimes(1);
+  });
 });

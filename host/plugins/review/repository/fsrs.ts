@@ -1,5 +1,5 @@
 /** FSRS 持久层：自有 `fsrs_*` SQL 与牌组读取；`anki_decks` 写入经 L16 公开同 conn 接缝。 */
-import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
+import type { Row, SqlExecutor, SqlParam } from '../../../platform/storage/api.ts';
 import { ensureDefaultFsrsDeckWithConn, writeFsrsDeckConfigWithConn } from '../../anki/api.ts';
 import { appError, errorText } from '../src/errors.ts';
 import {
@@ -7,7 +7,7 @@ import {
   MS_PER_DAY, decodeStateBeforeSnapshot, defaultSchedulerConfig, validateSnapshotFor,
   type FsrsAgentLatestReviewSnapshot, type FsrsAgentReviewStateSnapshot, type FsrsCardState,
   type FsrsDueCard, type FsrsEnqueuedCard, type FsrsFeedbackRow,
-  type FsrsImportedReviewLog, type FsrsImportedSchedule, type FsrsPendingMasteryReview,
+  type FsrsImportedCard, type FsrsImportedSchedule, type FsrsPendingMasteryReview,
   type FsrsSchedulerConfig, type FsrsStateBeforeSnapshot,
 } from '../src/fsrs-types.ts';
 import { checkParametersUsable, sanitizeSteps } from '../src/fsrs-scheduler.ts';
@@ -218,59 +218,73 @@ export function insertStateInTx(
   db: SqlExecutor, cardId: string, seed: FsrsImportedSchedule | null,
   desiredRetention: number, nowMs: number, nowRfc: string,
 ): { kind: 'inserted'; id: string } | { kind: 'already_live' } {
-  let exists = false;
-  try {
-    exists = db.get(`SELECT 1 AS present FROM anki_cards ac
-      INNER JOIN document_tasks dt ON dt.id = ac.task_id
-      WHERE ac.id = ?1 AND ac.deleted_at IS NULL AND dt.deleted_at IS NULL LIMIT 1`, [cardId]) !== undefined;
-  } catch (e) { throw appError('Database', `查询 anki_cards 失败: ${errorText(e)}`); }
-  if (!exists) throw appError('NotFound', `anki card not found: ${cardId}`);
+  const [inserted] = insertCardStatesInTx(db, [{ cardId, seed }], desiredRetention, nowMs, nowRfc);
+  return inserted ? { kind: 'inserted', id: inserted.stateId } : { kind: 'already_live' };
+}
 
-  let existing: { id: string; deletedAt: string | null } | undefined;
+// 每张卡 17 个参数，每条日志 15 个。两种语句都低于 SQLite 旧版 999 参数上限。
+export const IMPORT_BATCH_SIZE = 50;
+type InsertedCard = { stateId: string; card: FsrsImportedCard };
+
+/** 在调用方事务中处理一批卡，同时确认任务、卡片和已有的调度状态。 */
+export function insertCardStatesInTx(
+  db: SqlExecutor, cards: readonly FsrsImportedCard[], desiredRetention: number, nowMs: number, nowRfc: string,
+): InsertedCard[] {
+  if (!cards.length) return [];
+  const pending = new Map<string, FsrsImportedCard>();
+  for (const card of cards) if (!pending.has(card.cardId)) pending.set(card.cardId, card);
+  type Existing = { cardId: string; stateId: string | null; deletedAt: string | null };
+  let existing: Map<string, Existing>;
   try {
-    existing = db.get<{ id: string; deletedAt: string | null }>(
-      'SELECT id AS id, deleted_at AS deletedAt FROM fsrs_card_states WHERE anki_card_id = ?1', [cardId]);
-  } catch (e) { throw appError('Database', `查询 fsrs_card_states 失败: ${errorText(e)}`); }
-  if (existing) {
-    if (existing.deletedAt === null) return { kind: 'already_live' };
-    try {
-      db.run('DELETE FROM fsrs_review_logs WHERE card_state_id = ?1', [existing.id]);
-      db.run('DELETE FROM fsrs_card_states WHERE id = ?1', [existing.id]);
-    } catch (e) { throw appError('Database', `清理已删除复习日志失败: ${errorText(e)}`); }
+    // 以本批 ID 为外层循环。SQLite 在没有统计信息时可能对 IN (...) 逐批扫描全部未删除卡片。
+    const rows = db.all<Existing>(`SELECT ac.id AS cardId, s.id AS stateId, s.deleted_at AS deletedAt
+      FROM json_each(?1) batch CROSS JOIN anki_cards ac ON ac.id = batch.value
+      INNER JOIN document_tasks dt ON dt.id = ac.task_id
+      LEFT JOIN fsrs_card_states s ON s.anki_card_id = ac.id
+      WHERE ac.deleted_at IS NULL AND dt.deleted_at IS NULL`, [JSON.stringify([...pending.keys()])]);
+    existing = new Map(rows.map(row => [row.cardId, row]));
+  } catch (e) { throw appError('Database', `查询 anki_cards 失败: ${errorText(e)}`); }
+  const inserted: InsertedCard[] = [];
+  const params: SqlParam[] = [];
+  for (const [cardId, card] of pending) {
+    const row = existing.get(cardId);
+    if (!row) throw appError('NotFound', `anki card not found: ${cardId}`);
+    if (row.stateId !== null) {
+      if (row.deletedAt === null) continue;
+      try {
+        db.run('DELETE FROM fsrs_review_logs WHERE card_state_id = ?1', [row.stateId]);
+        db.run('DELETE FROM fsrs_card_states WHERE id = ?1', [row.stateId]);
+      } catch (e) { throw appError('Database', `清理已删除复习日志失败: ${errorText(e)}`); }
+    }
+    const actual = card.seed ?? newCardSeed(nowMs);
+    const stateId = globalThis.crypto.randomUUID();
+    inserted.push({ stateId, card });
+    params.push(stateId, cardId, DEFAULT_DECK_ID, actual.state, actual.stability, actual.difficulty,
+      actual.elapsedDays, actual.scheduledDays, actual.reps, actual.lapses, actual.dueMs, actual.lastReviewMs,
+      actual.suspended ? 1 : 0, FSRS_PARAMS_VERSION, actual.desiredRetention ?? desiredRetention, nowRfc, nowRfc);
   }
-  const actual = seed ?? newCardSeed(nowMs);
-  const id = globalThis.crypto.randomUUID();
+  if (!inserted.length) return inserted;
   try {
     db.run(`INSERT INTO fsrs_card_states (
       id, anki_card_id, deck_id, state, stability, difficulty,
       elapsed_days, scheduled_days, reps, lapses, due_ms, last_review_ms,
       suspended, fsrs_params_version, desired_retention, created_at, updated_at
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)`,
-    [id, cardId, DEFAULT_DECK_ID, actual.state, actual.stability, actual.difficulty,
-      actual.elapsedDays, actual.scheduledDays, actual.reps, actual.lapses, actual.dueMs,
-      actual.lastReviewMs, actual.suspended ? 1 : 0, FSRS_PARAMS_VERSION, actual.desiredRetention ?? desiredRetention, nowRfc]);
+    ) VALUES ${inserted.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ')}`, params);
   } catch (e) { throw appError('Database', `插入 fsrs_card_states 失败: ${errorText(e)}`); }
-  return { kind: 'inserted', id };
+  return inserted;
 }
 
 export function newCardSeed(nowMs: number): FsrsImportedSchedule {
   return { state: 0, stability: null, difficulty: null, elapsedDays: 0, scheduledDays: 0, reps: 0, lapses: 0, dueMs: nowMs, lastReviewMs: null, suspended: false };
 }
 
-/** 导入卡片时把历史 Anki `revlog` 批量写入 `fsrs_review_logs`（`state_before_json = NULL`，不回溯撤销）。 */
-export function insertImportedReviewLogsInTx(
-  db: SqlExecutor,
-  stateId: string,
-  ankiCardId: string,
-  logs: readonly FsrsImportedReviewLog[],
-  nowRfc: string,
-): number {
-  if (logs.length === 0) return 0;
-  let inserted = 0;
-  for (const log of logs) {
-    if (!Number.isInteger(log.rating) || log.rating < 1 || log.rating > 4) continue;
-    if (!Number.isFinite(log.reviewMs) || log.reviewMs <= 0) continue;
-    const logId = globalThis.crypto.randomUUID();
+/** 按卡片和复习时间的原顺序跨卡合批，仅写入本次新建状态的有效日志。 */
+export function insertImportedReviewLogsInTx(db: SqlExecutor, inserted: readonly InsertedCard[], nowRfc: string): void {
+  const values = '(?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?)';
+  let params: SqlParam[] = [];
+  let count = 0;
+  const flush = () => {
+    if (count === 0) return;
     try {
       db.run(`INSERT INTO fsrs_review_logs (
         id, card_state_id, anki_card_id, rating, state_before, state_after,
@@ -278,28 +292,23 @@ export function insertImportedReviewLogsInTx(
         scheduled_days, elapsed_days, due_before_ms, due_after_ms,
         review_ms, duration_ms, fsrs_params_version, created_at, updated_at,
         state_before_json, mastery_synced_at
-      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?13, NULL, ?13)`,
-      [
-        logId,
-        stateId,
-        ankiCardId,
-        log.rating,
-        log.stateBefore,
-        log.stateAfter,
-        log.scheduledDays,
-        log.elapsedDays,
-        log.dueAfterMs,
-        Math.trunc(log.reviewMs),
-        log.durationMs,
-        FSRS_PARAMS_VERSION,
-        nowRfc,
-      ]);
-      inserted += 1;
-    } catch (e) {
-      throw appError('Database', `写入导入复习日志失败: ${errorText(e)}`);
+      ) VALUES ${Array(count).fill(values).join(', ')}`, params);
+    } catch (e) { throw appError('Database', `写入导入复习日志失败: ${errorText(e)}`); }
+    params = [];
+    count = 0;
+  };
+  for (const { stateId, card } of inserted) {
+    if (!card.reviewLogs) continue;
+    for (const log of card.reviewLogs) {
+      if (!Number.isInteger(log.rating) || log.rating < 1 || log.rating > 4) continue;
+      if (!Number.isFinite(log.reviewMs) || log.reviewMs <= 0) continue;
+      params.push(globalThis.crypto.randomUUID(), stateId, card.cardId, log.rating, log.stateBefore, log.stateAfter,
+        log.scheduledDays, log.elapsedDays, log.dueAfterMs, Math.trunc(log.reviewMs), log.durationMs,
+        FSRS_PARAMS_VERSION, nowRfc, nowRfc, nowRfc);
+      if (++count === IMPORT_BATCH_SIZE) flush();
     }
   }
-  return inserted;
+  flush();
 }
 
 export function loadReviewCardsForStates(db: SqlExecutor, states: readonly FsrsCardState[]): FsrsEnqueuedCard[] {
@@ -360,11 +369,13 @@ function parseObjectStrict(raw: string): Record<string, string> {
 
 // ---- 到期队列 ----
 
+// 移动 SQLite 在冷启动时没有统计信息，会优先按 deleted_at 扫描整库再排序。
+// 下面三种查询分别沿用到期时间、复习时间和未同步记录的现有索引。
 const DUE_SELECT = `SELECT ${STATE_COLUMNS},
   COALESCE(a.front, '') AS front, COALESCE(a.back, '') AS back, COALESCE(a.tags_json, '[]') AS tagsJson,
   a.text AS text, a.template_id AS templateId, COALESCE(a.extra_fields_json, '{}') AS extraFieldsJson,
   COALESCE(a.images_json, '[]') AS imagesJson, COALESCE(a.is_error_card, 0) AS isErrorCard, a.error_content AS errorContent
-  FROM fsrs_card_states s
+  FROM fsrs_card_states s INDEXED BY idx_fsrs_due
   INNER JOIN anki_cards a ON a.id = s.anki_card_id
   INNER JOIN document_tasks dt ON dt.id = a.task_id`;
 
@@ -412,7 +423,8 @@ export function dailyCounters(db: SqlExecutor, dayStart: number, nextDayStart: n
     const row = db.one<{ newIntroduced: number; reviewsDone: number }>(`SELECT
       COALESCE(SUM(CASE WHEN state_before = 0 THEN 1 ELSE 0 END), 0) AS newIntroduced,
       COALESCE(SUM(CASE WHEN state_before = 2 THEN 1 ELSE 0 END), 0) AS reviewsDone
-      FROM fsrs_review_logs WHERE deleted_at IS NULL AND review_ms >= ?1 AND review_ms < ?2`, [dayStart, nextDayStart]);
+      FROM fsrs_review_logs INDEXED BY idx_fsrs_logs_review_ms
+      WHERE deleted_at IS NULL AND review_ms >= ?1 AND review_ms < ?2`, [dayStart, nextDayStart]);
     return { newIntroduced: Number(row.newIntroduced), reviewsDone: Number(row.reviewsDone) };
   } catch (e) { throw appError('Database', `读取每日复习计数失败: ${errorText(e)}`); }
 }
@@ -659,7 +671,7 @@ export function pendingMasteryReviews(db: SqlExecutor, limit: number): FsrsPendi
   try {
     return db.all<{ logId: string; ankiCardId: string; rating: number; revert: number }>(
       `SELECT id AS logId, anki_card_id AS ankiCardId, rating AS rating, mastery_revert_pending AS revert
-       FROM fsrs_review_logs
+       FROM fsrs_review_logs INDEXED BY idx_fsrs_review_logs_mastery_pending
        WHERE (mastery_synced_at IS NULL AND deleted_at IS NULL) OR mastery_revert_pending = 1
        ORDER BY created_at ASC, id ASC LIMIT ?1`, [limit]).map(row => ({
       logId: String(row.logId), ankiCardId: String(row.ankiCardId),
@@ -704,9 +716,9 @@ export interface ReviewHistoryRow {
   stabilityBefore: number | null; difficultyBefore: number | null;
   elapsedDays: number | null; snapshotJson: string | null;
 }
-export function reviewHistoryRows(db: SqlExecutor): ReviewHistoryRow[] {
+export function* reviewHistoryRows(db: SqlExecutor): IterableIterator<ReviewHistoryRow> {
   try {
-    return db.all<ReviewHistoryRow>(`SELECT l.card_state_id AS cardStateId, l.rating AS rating,
+    const rows = db.iterate<ReviewHistoryRow>(`SELECT l.card_state_id AS cardStateId, l.rating AS rating,
       l.review_ms AS reviewMs, l.state_before AS stateBefore, l.stability_before AS stabilityBefore,
       l.difficulty_before AS difficultyBefore, l.elapsed_days AS elapsedDays, l.state_before_json AS snapshotJson
       FROM fsrs_review_logs l
@@ -715,14 +727,15 @@ export function reviewHistoryRows(db: SqlExecutor): ReviewHistoryRow[] {
       INNER JOIN document_tasks dt ON dt.id = a.task_id
       WHERE l.deleted_at IS NULL AND s.deleted_at IS NULL AND a.deleted_at IS NULL AND dt.deleted_at IS NULL
         AND COALESCE(a.is_error_card, 0) = 0
-      ORDER BY l.card_state_id, l.review_ms ASC, l.created_at ASC, l.id ASC`).map(row => ({
+      ORDER BY l.card_state_id, l.review_ms ASC, l.created_at ASC, l.id ASC`);
+    for (const row of rows) yield {
       cardStateId: String(row.cardStateId), rating: Number(row.rating), reviewMs: Number(row.reviewMs),
       stateBefore: Number(row.stateBefore),
       stabilityBefore: row.stabilityBefore === null ? null : Number(row.stabilityBefore),
       difficultyBefore: row.difficultyBefore === null ? null : Number(row.difficultyBefore),
       elapsedDays: row.elapsedDays === null ? null : Number(row.elapsedDays),
       snapshotJson: row.snapshotJson === null ? null : String(row.snapshotJson),
-    }));
+    };
   } catch (e) { throw appError('Database', `查询复习历史失败: ${errorText(e)}`); }
 }
 

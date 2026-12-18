@@ -120,24 +120,17 @@ export interface AnkiRevlogRow {
 }
 
 /** 按 `(cid, id)` 升序读取集合库 `revlog` 行，上限 `maxRows`（默认 500,000）。 */
-export function listCollectionRevlogs(db: SqlExecutor, maxRows = 500_000): AnkiRevlogRow[] {
+export function* iterateCollectionRevlogs(db: SqlExecutor, maxRows = 500_000): IterableIterator<AnkiRevlogRow> {
   const limit = Math.max(0, Math.trunc(maxRows));
-  if (limit === 0) return [];
-  return db.all<AnkiRevlogRow>(
-    `SELECT id, cid, ease, ivl, lastIvl, time, type
-     FROM revlog
-     ORDER BY cid ASC, id ASC
-     LIMIT ?1`,
-    [limit],
-  ).map((row) => ({
-    id: Number(row.id),
-    cid: Number(row.cid),
-    ease: Number(row.ease),
-    ivl: Number(row.ivl),
-    lastIvl: Number(row.lastIvl),
-    time: Number(row.time),
-    type: Number(row.type),
-  }));
+  if (limit === 0) return;
+  for (const row of db.iterate<AnkiRevlogRow>(
+    `SELECT id, cid, ease, ivl, lastIvl, time, type FROM revlog ORDER BY cid, id LIMIT ?1`, [limit],
+  )) {
+    yield {
+      id: Number(row.id), cid: Number(row.cid), ease: Number(row.ease), ivl: Number(row.ivl),
+      lastIvl: Number(row.lastIvl), time: Number(row.time), type: Number(row.type),
+    };
+  }
 }
 
 /** `SELECT crt FROM col LIMIT 1`（失败/≤0 由调用方降级）。 */
@@ -335,37 +328,22 @@ export interface ExistingApkgCardFingerprint {
   text: string | null;
 }
 
-/**
- * 查询库内所有未删除的 `apkg_import` 存活卡片指纹，供可选去重重导使用。
- * 要求 `anki_cards.deleted_at IS NULL` 且 `document_tasks.deleted_at IS NULL`。
- */
-export function listExistingApkgCardFingerprints(db: SqlExecutor): ExistingApkgCardFingerprint[] {
-  return db.all<ExistingApkgCardFingerprint>(`
+/** 只将待导入笔记的候选卡正文送入 JS。逐行匹配，避免在内存中复制整个旧库。 */
+export function iterateExistingApkgCards(
+  db: SqlExecutor, noteIds: Iterable<string>,
+): IterableIterator<ExistingApkgCardFingerprint> {
+  return db.iterate<ExistingApkgCardFingerprint>(`
     SELECT dt.document_id AS documentId,
-           CASE WHEN json_valid(ac.extra_fields_json)
-             THEN CAST(json_extract(ac.extra_fields_json, '$.AnkiModelId') AS TEXT)
-             ELSE NULL END AS modelId,
-           CASE WHEN json_valid(ac.extra_fields_json)
-             THEN CAST(json_extract(ac.extra_fields_json, '$.AnkiNoteId') AS TEXT)
-             ELSE NULL END AS noteId,
-           CASE WHEN json_valid(ac.extra_fields_json)
-             THEN CAST(json_extract(ac.extra_fields_json, '$.AnkiCardOrd') AS TEXT)
-             ELSE NULL END AS cardOrd,
-           ac.front AS front,
-           ac.back AS back,
-           ac.text AS text
+           CAST(json_extract(ac.extra_fields_json, '$.AnkiModelId') AS TEXT) AS modelId,
+           CAST(json_extract(ac.extra_fields_json, '$.AnkiNoteId') AS TEXT) AS noteId,
+           CAST(json_extract(ac.extra_fields_json, '$.AnkiCardOrd') AS TEXT) AS cardOrd,
+           ac.front, ac.back, ac.text
     FROM anki_cards ac
     INNER JOIN document_tasks dt ON dt.id = ac.task_id
     WHERE ac.source_type = 'apkg_import'
-      AND ac.deleted_at IS NULL
-      AND dt.deleted_at IS NULL
-  `).map((row) => ({
-    documentId: String(row.documentId),
-    modelId: row.modelId === null || row.modelId === undefined ? '' : String(row.modelId),
-    noteId: row.noteId === null || row.noteId === undefined ? '' : String(row.noteId),
-    cardOrd: row.cardOrd === null || row.cardOrd === undefined ? '' : String(row.cardOrd),
-    front: row.front === null || row.front === undefined ? '' : String(row.front),
-    back: row.back === null || row.back === undefined ? '' : String(row.back),
-    text: row.text === null || row.text === undefined ? null : String(row.text),
-  }));
+      AND ac.deleted_at IS NULL AND dt.deleted_at IS NULL
+      AND CASE WHEN json_valid(ac.extra_fields_json)
+        THEN CAST(json_extract(ac.extra_fields_json, '$.AnkiNoteId') AS TEXT)
+      END IN (SELECT value FROM json_each(?1))
+  `, [JSON.stringify([...noteIds])]);
 }

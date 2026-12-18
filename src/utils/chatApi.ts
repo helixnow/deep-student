@@ -106,6 +106,7 @@ export async function listAnkiLibraryCards(
     sort: params?.sort,
     sortDesc: params?.sort_desc,
     deck: params?.deck,
+    importDocumentId: params?.import_document_id,
     includeDecks: params?.include_decks,
   };
   return invoke<AnkiLibraryListResponse>('list_anki_library_cards', { request });

@@ -130,7 +130,8 @@ export interface QuestionImage {
   hash: string;
   /**
    * 图片语义角色（后端新字段；旧数据缺省）。
-   * - question：题干/答案确认图
+   * - question：题干配图
+   * - answer：答案/解析配图，交卷或揭示答案后显示
    * - material：共享材料图
    * - option：选项图
    * - source：自动关联的原始整页/整题截图（折叠展示）

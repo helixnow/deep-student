@@ -71,6 +71,7 @@ export async function sendMessage(host: TauriAdapterHost, content: string, attac
   );
   console.log(LOG_PREFIX, 'Sending message:', { content: content.substring(0, 50), attachments });
 
+  let committedAssistantId: string | undefined;
   try {
     const backendStreamActive = await invoke<boolean>('chat_v2_has_active_stream', {
       sessionId: host.sessionId,
@@ -78,13 +79,9 @@ export async function sendMessage(host: TauriAdapterHost, content: string, attac
     if (backendStreamActive) {
       throw new Error('Session has an active stream. Please wait for completion or cancel first.');
     }
-    // 🔧 修复：重置事件桥接状态（确保序列号从 0 开始，与 executeSendMessage 保持一致）
-    resetBridgeState(host.sessionId);
-
     // 1. 前端生成消息 ID（消息 ID 统一方案 B）
     const userMessageId = host.generateMessageId();
     const assistantMessageId = host.generateMessageId();
-    host.beginStreamExpectation(assistantMessageId);
     const sendStateSnapshot = host.getCurrentState();
 
     // ⚠️ 统一上下文注入：先获取 pendingContextRefs（sendMessageWithIds 会清空）
@@ -111,16 +108,17 @@ export async function sendMessage(host: TauriAdapterHost, content: string, attac
       pendingContextRefs,
     });
     const hasModel = await selectModelForSend(host, options);
-    let localTurnCommitted = false;
     const commitLocalTurn = async () => {
-      if (localTurnCommitted) return;
+      if (committedAssistantId) return;
       await host.store.sendMessageWithIds(
         content,
         attachments,
         userMessageId,
         assistantMessageId,
       );
-      localTurnCommitted = true;
+      committedAssistantId = assistantMessageId;
+      resetBridgeState(host.sessionId);
+      host.beginStreamExpectation(assistantMessageId);
     };
 
     // 🆕 统一上下文注入：构建 SendContextRef[]（附件已通过 pendingContextRefs 处理）
@@ -245,7 +243,7 @@ export async function sendMessage(host: TauriAdapterHost, content: string, attac
       host.store.setCurrentStreamingMessage(returnedAssistantMessageId);
     }
   } catch (error) {
-    host.clearStreamExpectation();
+    if (committedAssistantId) host.clearStreamExpectation(committedAssistantId);
     const errorMsg = getErrorMessage(error);
     if (isActiveStreamConflict(errorMsg)) {
       console.warn(LOG_PREFIX, 'Send rejected because the backend stream is still active');
@@ -257,11 +255,8 @@ export async function sendMessage(host: TauriAdapterHost, content: string, attac
       throw error;
     }
     console.error(LOG_PREFIX, 'Send message failed:', errorMsg);
-    // 尝试恢复状态
-    try {
-      await host.store.abortStream();
-    } catch {
-      // 忽略恢复失败
+    if (committedAssistantId && host.getCurrentState().currentStreamingMessageId === committedAssistantId) {
+      try { await host.store.abortStream(); } catch { /* Keep the original send error. */ }
     }
     // 显示错误提示（使用 i18n）
     showGlobalNotification('error', formatUserFacingErrorWithThinkingBudgetHint(
@@ -404,6 +399,7 @@ export async function executeSendMessage(
 ): Promise<void> {
   console.log(LOG_PREFIX, 'Executing sendMessage:', { content: content.substring(0, 50), userMessageId, assistantMessageId });
 
+  let localTurnCommitted = false;
   try {
     const backendStreamActive = await invoke<boolean>('chat_v2_has_active_stream', {
       sessionId: host.sessionId,
@@ -411,11 +407,7 @@ export async function executeSendMessage(
     if (backendStreamActive) {
       throw new Error('Session has an active stream. Please wait for completion or cancel first.');
     }
-    host.beginStreamExpectation(assistantMessageId);
     const sendStateSnapshot = host.getCurrentState();
-
-    // 🔧 重置事件桥接状态（确保序列号从 0 开始）
-    resetBridgeState(host.sessionId);
 
     // ========== 🆕 统一上下文注入（必须在 sendMessageWithIds 之前获取） ==========
     // 0. 先获取 pendingContextRefs（sendMessageWithIds 会清空它们）
@@ -446,7 +438,6 @@ export async function executeSendMessage(
       pendingContextRefs,
     });
     const hasModel = await selectModelForSend(host, options);
-    let localTurnCommitted = false;
     const commitLocalTurn = async () => {
       if (localTurnCommitted) return;
       await host.store.sendMessageWithIds(
@@ -456,6 +447,9 @@ export async function executeSendMessage(
         assistantMessageId,
       );
       localTurnCommitted = true;
+      // Attachment preparation may outlive another send. Only a committed turn owns the stream.
+      resetBridgeState(host.sessionId);
+      host.beginStreamExpectation(assistantMessageId);
     };
 
     // 🔧 调试打点：发送消息时的状态
@@ -633,7 +627,7 @@ export async function executeSendMessage(
       host.store.setCurrentStreamingMessage(returnedAssistantMessageId);
     }
   } catch (error) {
-    host.clearStreamExpectation();
+    if (localTurnCommitted) host.clearStreamExpectation(assistantMessageId);
     const errorMsg = getErrorMessage(error);
     if (isActiveStreamConflict(errorMsg)) {
       console.warn(LOG_PREFIX, 'Send rejected because the backend stream is still active');
@@ -645,11 +639,11 @@ export async function executeSendMessage(
       throw error;
     }
     console.error(LOG_PREFIX, 'Execute sendMessage failed:', errorMsg);
-    host.store.updateMessageMeta(assistantMessageId, { terminalError: errorMsg });
-    try {
-      await host.store.abortStream();
-    } catch {
-      // 忽略恢复失败
+    if (localTurnCommitted) {
+      host.store.updateMessageMeta(assistantMessageId, { terminalError: errorMsg });
+      if (host.getCurrentState().currentStreamingMessageId === assistantMessageId) {
+        try { await host.store.abortStream(); } catch { /* Keep the original send error. */ }
+      }
     }
     showGlobalNotification('error', formatUserFacingErrorWithThinkingBudgetHint(
       error,

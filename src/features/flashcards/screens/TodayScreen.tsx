@@ -1,6 +1,6 @@
 /**
  * 今日屏 — 复习驾驶舱：进度环 + 队列计数 + streak + 到期预览。
- * 数据源：fsrs_get_due / fsrs_get_stats（真实后端聚合）+ 复习活动前端近似。
+ * 数据源：fsrs_get_due / fsrs_get_stats（含连续学习天数）。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -10,6 +10,7 @@ import {
   ArrowCounterClockwise,
   Books,
   CaretDown,
+  CaretRight,
   ChartBar,
   CheckCircle,
   Fire,
@@ -39,7 +40,7 @@ import { CardMathText, summarizeCardMedia } from '../cardMathPreview';
 import { toReviewContent } from '../library/libraryView';
 import { setLibraryReturnOrigin } from '../library/libraryViewState';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
-import type { AnkiLibraryDeckCount, AnkiLibraryListResponse, FsrsStats } from '@/types';
+import type { AnkiLibraryDeckCount, AnkiLibraryListResponse } from '@/types';
 import { PERSISTED_UNDO_WINDOW_MS, useFsrsReviewStore } from '../store/fsrsReviewStore';
 import { DeckReviewPanel } from '../components/DeckReviewPanel';
 import { requestFlashcardsDueRefresh, subscribeFlashcardsDueRefresh } from '../events';
@@ -49,55 +50,6 @@ import { useCountUp } from '../hooks/useCountUp';
 import { ProgressRing } from '../components/ProgressRing';
 import { openImageOcclusionBuilder } from '../occlusion/ImageOcclusionBuilderModal';
 import { useFlashcardsMobileChrome } from '../useFlashcardsMobileChrome';
-
-function readCount(row: Record<string, unknown>, camelKey: string, snakeKey: string): number | null {
-  const raw = row[camelKey] !== undefined ? row[camelKey] : row[snakeKey];
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
-  return null;
-}
-
-function parseFsrsStats(raw: unknown): FsrsStats | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const row = raw as Record<string, unknown>;
-  const total = readCount(row, 'total', 'total');
-  const due = readCount(row, 'due', 'due');
-  const dueReview = readCount(row, 'dueReview', 'due_review');
-  const dueLearning = readCount(row, 'dueLearning', 'due_learning');
-  const dueNew = readCount(row, 'dueNew', 'due_new');
-  const newCount = readCount(row, 'newCount', 'new_count');
-  const learning = readCount(row, 'learning', 'learning');
-  const review = readCount(row, 'review', 'review');
-  const relearning = readCount(row, 'relearning', 'relearning');
-  const suspended = readCount(row, 'suspended', 'suspended');
-  const reviewsToday = readCount(row, 'reviewsToday', 'reviews_today');
-  const backlog = readCount(row, 'backlog', 'backlog');
-  const backlogReview = readCount(row, 'backlogReview', 'backlog_review');
-  const backlogNew = readCount(row, 'backlogNew', 'backlog_new');
-  const learningWaiting = readCount(row, 'learningWaiting', 'learning_waiting');
-  if (
-    total == null || due == null || newCount == null || learning == null
-    || review == null || relearning == null || suspended == null || reviewsToday == null
-  ) {
-    return null;
-  }
-  return {
-    total,
-    due,
-    ...(dueReview != null ? { dueReview } : {}),
-    ...(dueLearning != null ? { dueLearning } : {}),
-    ...(dueNew != null ? { dueNew } : {}),
-    newCount,
-    learning,
-    review,
-    relearning,
-    suspended,
-    reviewsToday,
-    ...(backlog != null ? { backlog } : {}),
-    ...(backlogReview != null ? { backlogReview } : {}),
-    ...(backlogNew != null ? { backlogNew } : {}),
-    ...(learningWaiting != null ? { learningWaiting } : {}),
-  };
-}
 
 /** 「今天多学几张」一次额外引入的新卡数（不改每日上限，只是这一批） */
 const EXTRA_NEW_BATCH = 10;
@@ -137,14 +89,16 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   const hydrateLastUndoableReview = useFsrsReviewStore((s) => s.hydrateLastUndoableReview);
   const undoLastReview = useFsrsReviewStore((s) => s.undoLastReview);
 
-  const [stats, setStats] = useState<FsrsStats | null>(null);
+  const stats = useFsrsReviewStore((s) => s.dueStats);
   const [extraBusy, setExtraBusy] = useState(false);
-  const [dailyNewLimit, setDailyNewLimit] = useState<number | null>(null);
+  const dailyNewLimit = useFsrsReviewStore((s) => s.dailyNewLimit);
   const [limitUpdating, setLimitUpdating] = useState(false);
   const [dismissedUndoLogId, setDismissedUndoLogId] = useState<string | null>(null);
-  const statsRequestRef = useRef(0);
-  const limitRequestRef = useRef(0);
-  const activity = useReviewActivity({ dayRolloverHour });
+  // 移动端所有数据库请求共用一个 Worker。先取可复习卡片，再挂载冲刺分析；
+  // 只有旧版接口未返回连续学习天数时才需要读取整年活动。
+  const [dueLoaded, setDueLoaded] = useState(false);
+  const needsActivity = dueLoaded && stats?.currentStreak == null;
+  const activity = useReviewActivity({ dayRolloverHour, enabled: needsActivity });
 
   const displayDueCount = stats?.due ?? (dueTotal > 0 ? dueTotal : dueCards.length);
   const batchCapped = dueTotal > dueCards.length && dueCards.length > 0;
@@ -184,29 +138,6 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
     }
   }, [extraBusy, extraNewCount, startBatchSession, t]);
 
-  const loadStats = useCallback(async () => {
-    const requestId = ++statsRequestRef.current;
-    try {
-      const raw = await invoke<unknown>('fsrs_get_stats');
-      if (requestId !== statsRequestRef.current) return;
-      setStats(parseFsrsStats(raw));
-    } catch {
-      if (requestId !== statsRequestRef.current) return;
-      setStats(null);
-    }
-  }, []);
-
-  const loadDailyNewLimit = useCallback(async () => {
-    const requestId = ++limitRequestRef.current;
-    try {
-      const parsed = parseSchedulerConfig(await invoke<unknown>('fsrs_get_scheduler_config'));
-      if (requestId !== limitRequestRef.current) return;
-      setDailyNewLimit(parsed ? parsed.newPerDay : null);
-    } catch {
-      if (requestId !== limitRequestRef.current) return;
-    }
-  }, []);
-
   const handleOpenScheduler = useCallback(() => {
     if (onOpenSchedulerSettings) {
       onOpenSchedulerSettings('newPerDay');
@@ -232,7 +163,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
           }),
         );
       }
-      setDailyNewLimit(parsed.newPerDay);
+      useFsrsReviewStore.setState({ dailyNewLimit: parsed.newPerDay });
       requestFlashcardsDueRefresh();
       showGlobalNotification(
         'success',
@@ -275,17 +206,17 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   }, []);
 
   useEffect(() => {
-    void loadDue();
-    void loadStats();
+    let active = true;
+    void loadDue().then(() => {
+      if (active) setDueLoaded(true);
+    });
     void loadLibrarySnapshot();
-    void loadDailyNewLimit();
     void hydrateLastUndoableReview(PERSISTED_UNDO_WINDOW_MS);
     return () => {
-      statsRequestRef.current += 1;
+      active = false;
       libraryRequestRef.current += 1;
-      limitRequestRef.current += 1;
     };
-  }, [loadDue, loadStats, loadLibrarySnapshot, loadDailyNewLimit, hydrateLastUndoableReview]);
+  }, [loadDue, loadLibrarySnapshot, hydrateLastUndoableReview]);
 
   const handleTodayUndo = useCallback(async () => {
     const { showGlobalNotification } = await import('@/components/UnifiedNotification');
@@ -293,16 +224,13 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
     if (undone !== false) {
       showGlobalNotification('info', t('session.undone', { defaultValue: 'Undid last rating' }));
       requestFlashcardsDueRefresh();
-      void loadDue();
-      void loadStats();
-      void loadLibrarySnapshot();
     } else {
       const live = useFsrsReviewStore.getState();
       if (live.errorKind === 'undo' && live.error) {
         showGlobalNotification('error', live.error);
       }
     }
-  }, [undoLastReview, t, loadDue, loadStats, loadLibrarySnapshot]);
+  }, [undoLastReview, t]);
 
   const persistedUndoText = useMemo(() => {
     if (!lastReview?.persisted || dismissedUndoLogId === lastReview.logId) return null;
@@ -336,9 +264,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
       timer = window.setTimeout(() => {
         timer = null;
         void loadDue();
-        void loadStats();
         void loadLibrarySnapshot();
-        void loadDailyNewLimit();
         reloadActivity(true);
       }, 200);
     });
@@ -346,18 +272,14 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
       unsubscribe();
       if (timer != null) window.clearTimeout(timer);
     };
-  }, [loadDue, loadStats, loadLibrarySnapshot, loadDailyNewLimit, reloadActivity]);
+  }, [loadDue, loadLibrarySnapshot, reloadActivity]);
 
 
-  const activeDays = useMemo(
-    () => new Set(activity.dayCounts.keys()),
-    [activity.dayCounts],
-  );
   const streak = useMemo(
-    () => (activity.status === 'ready'
-      ? computeCurrentStreak(activeDays, (stats?.reviewsToday ?? 0) > 0, { dayRolloverHour })
+    () => stats?.currentStreak ?? (needsActivity && activity.status === 'ready'
+      ? computeCurrentStreak(new Set(activity.dayCounts.keys()), (stats?.reviewsToday ?? 0) > 0, { dayRolloverHour })
       : 0),
-    [activity.status, activeDays, stats?.reviewsToday, dayRolloverHour],
+    [stats?.currentStreak, needsActivity, activity.status, activity.dayCounts, stats?.reviewsToday, dayRolloverHour],
   );
 
   const doneToday = stats?.reviewsToday ?? 0;
@@ -373,12 +295,6 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
     : stats == null
       ? displayDueCount
       : (stats.dueReview ?? Math.max(0, displayDueCount - (dueNewCount ?? 0) - (dueLearningCount ?? 0)));
-  // 每次评分 / 统计变更后重取卡片库与牌组计数，保持顶部汇总与空态判断一致
-  useEffect(() => {
-    if (stats == null) return;
-    void loadLibrarySnapshot();
-  }, [stats, loadLibrarySnapshot]);
-
   const decksTotalCards = useMemo(
     () => (decks ? decks.reduce((sum, deck) => sum + (deck.all ?? 0), 0) : null),
     [decks],
@@ -389,7 +305,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
     stats?.total ?? 0,
     effectiveLibraryTotal ?? 0,
     decksTotalCards ?? 0,
-    activity.totalCards ?? 0,
+    needsActivity ? activity.totalCards ?? 0 : 0,
     dueTotal,
     dueCards.length,
   );
@@ -556,9 +472,24 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                     {t('today.streak', { count: streak })}
                   </span>
                 ) : null}
-                {knownTotalCards > 0 ? (
-                  <span className="wb-fcx-chip" data-tone="muted">
-                    <Books size={13} weight="duotone" />
+                {knownTotalCards > 0 && (dueCards.length > 0 || (unscheduledOnlyCount > 0 && !showDoneState)) ? (
+                  <DsButton
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setScreen('library')}
+                    data-testid="fc-today-open-library"
+                    aria-label={t('today.goLibrary')}
+                    title={t('today.goLibrary')}
+                    className="!h-11 lg:!h-7 gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground"
+                  >
+                    <Books size={13} weight="duotone" aria-hidden="true" />
+                    {t('today.libSummary', { count: knownTotalCards })}
+                    <CaretRight size={11} className="opacity-60" aria-hidden="true" />
+                  </DsButton>
+                ) : knownTotalCards > 0 ? (
+                  <span className="wb-fcx-chip">
+                    <Books size={13} aria-hidden="true" />
                     {t('today.libSummary', { count: knownTotalCards })}
                   </span>
                 ) : null}
@@ -647,7 +578,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
             </div>
           </section>
 
-          <ExamReadinessHud variant="mobile-banner" />
+          {dueLoaded && <ExamReadinessHud variant="mobile-banner" />}
 
           {persistedUndoText && lastReview ? (
             <div

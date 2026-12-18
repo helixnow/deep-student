@@ -3,8 +3,7 @@
  *
  * 执行器读写的 session artifact/temp 根、skill package 根、授权根与不可逆删除都是同步文件系统形状，
  * 移动端没有同步文件 API，因此这一层用端口隔离：桌面入口 `index.ts` 注入 `agent-workspace/api.ts`
- * 的实现，移动端入口 `mobile.ts` 不注入——缺省端口没有本地文件系统，相关工具按“不可用”报错，
- * 会话/待办/自动化等 SQLite 能力不受影响。
+ * 的实现。移动端只接入应用内的会话目录和暂存文件，系统工作区、授权目录和不可逆操作保持不可用。
  *
  * 语义与 `agent-workspace/api.ts` 的同名导出一致（同一实现对象，不是复制）。
  */
@@ -16,6 +15,7 @@ import type {
 import type { GroupPreferredRuntimeRoot, SkillPathOptions } from '../../agent-workspace/api.ts';
 
 export interface AgentOrchestrationWorkspaceRuntime {
+  readyForAttachments?(): Promise<void>;
   /** `sessionRoot(base, sessionId, kind, create)`：artifact / temp 根目录。 */
   sessionRoot(base: string, sessionId: string, kind: 'artifact' | 'temp', create: boolean): RuntimeRoot;
   /** `runtime_roots::skill_package_runtime_root`。 */
@@ -44,7 +44,7 @@ export class WorkspaceRuntimeUnavailableError extends Error {
 }
 
 /** 缺省端口：没有本地文件系统（移动端 / 未注入）。 */
-const unavailable: AgentOrchestrationWorkspaceRuntime = {
+export const unavailable: AgentOrchestrationWorkspaceRuntime = {
   sessionRoot: (base) => { throw new WorkspaceRuntimeUnavailableError(`session root ${base}`); },
   skillPackageRuntimeRoot: (_skillId, rawPath) => { throw new WorkspaceRuntimeUnavailableError(`skill root ${rawPath}`); },
   runtimeRootById: (_deps, _sessionId, _skills, rootId) => { throw new WorkspaceRuntimeUnavailableError(`runtime root ${rootId ?? 'workspace'}`); },

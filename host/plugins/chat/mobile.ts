@@ -8,8 +8,18 @@
  * 中高风险工具审批在移动端同样注册并可执行。
  */
 import { mobileLocalRuntime } from '../../platform/files/mobile-local-runtime.ts';
+import { createMobileSessionRoots } from '../agent-workspace/portable.ts';
+import { chatLocalFs } from './src/local-fs.ts';
 import { createChatPlugin } from './src/plugin.ts';
 
 export type { ChatPluginOptions } from './src/plugin.ts';
 
-export default createChatPlugin({ platforms: ['mobile'], localFs: ctx => mobileLocalRuntime(ctx).chat });
+export default createChatPlugin({
+  platforms: ['mobile'],
+  localFs: ctx => mobileLocalRuntime(ctx).chat,
+  workspaceRuntime: () => ({
+    ...createMobileSessionRoots(chatLocalFs()),
+    listCustomAgentFiles: () => [],
+    browserWorkerToolSchemas: () => [],
+  }),
+});

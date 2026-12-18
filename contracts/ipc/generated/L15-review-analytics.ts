@@ -357,6 +357,7 @@ export type FsrsStateBreakdown = {
 };
 /** dstu_anki::fsrs_review_service::FsrsStats */
 export type FsrsStats = {
+  currentStreak?: number;
   dueReview?: number;
   dueLearning?: number;
   dueNew?: number;
@@ -997,7 +998,9 @@ export interface Commands {
   };
   /** src/cmd/fsrs_review.rs:515 `fsrs_get_stats` */
   fsrs_get_stats: {
-    args: Record<string, never>;
+    args: {
+      includeStreak?: boolean;
+    };
     result: FsrsStats;
     error: Shared.AppError;
   };

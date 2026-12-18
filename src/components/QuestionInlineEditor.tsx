@@ -35,6 +35,8 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { LatexText } from '@/components/LatexText';
+import { loadQuestionImageUrls } from '@/components/questionImageLoader';
+import { normalizeQuestionImageRole } from '@/api/questionBankApi';
 import type { Question, QuestionType, Difficulty, QuestionImage, QuestionStructuredData } from '@/api/questionBankApi';
 import {
   type ExtendedQuestionType,
@@ -265,6 +267,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
 
   // 初始化编辑数据
   useEffect(() => {
+    setIsUploadingImage(false);
     if (mode === 'create') {
       const initialData: EditableQuestion = {
         content: '',
@@ -311,7 +314,11 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
       };
       initialDataRef.current = initialData;
       setEditData(initialData);
-      loadImagePreviews(question.images || []);
+      setImagePreviewUrls({});
+      let cancelled = false;
+      void loadQuestionImageUrls(initialData.images).then(urls => {
+        if (!cancelled) setImagePreviewUrls(prev => ({ ...urls, ...prev }));
+      });
       setShowDiscardConfirm(false);
       setContentTouched(false);
       contentUserInteractedRef.current = false;
@@ -320,8 +327,9 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
       setMarkAsMistake(false);
       // 编辑模式：已有解析/笔记内容时自动展开选填区
       setShowOptional(Boolean(initialData.explanation || initialData.userNote));
+      return () => { cancelled = true; };
     }
-  }, [question, mode]);
+  }, [question, mode, examId]);
 
   const isDirty = (initialDataRef.current !== null
     && JSON.stringify(editData) !== JSON.stringify(initialDataRef.current))
@@ -351,31 +359,10 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
     return () => clearTimeout(timer);
   }, []);
 
-  // 加载图片预览（token 竞态保护：题目快速切换时丢弃过期批次，避免旧题图片覆盖新题）
-  const previewLoadTokenRef = useRef(0);
-  const loadImagePreviews = useCallback(async (images: QuestionImage[]) => {
-    const token = ++previewLoadTokenRef.current;
-    const urls: Record<string, string> = {};
-    for (const img of images) {
-      try {
-        const result = await invoke<{ content: string | null; found: boolean }>('vfs_get_attachment_content', {
-          attachmentId: img.id,
-        });
-        if (result.found && result.content) {
-          urls[img.id] = `data:${img.mime};base64,${result.content}`;
-        } else {
-          urls[img.id] = 'error';
-        }
-      } catch {
-        urls[img.id] = 'error';
-      }
-    }
-    if (token !== previewLoadTokenRef.current) return;
-    setImagePreviewUrls(urls);
-  }, []);
-
   // 处理图片上传
   const handleImageUpload = useCallback(async (files: FileList | File[]) => {
+    if (isUploadingImage) return;
+    const draft = initialDataRef.current;
     const fileArray = Array.from(files);
     if (editData.images.length + fileArray.length > MAX_IMAGES) {
       showGlobalNotification('warning', t('exam_sheet:image.max_count', { count: MAX_IMAGES }));
@@ -405,7 +392,8 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
           reader.readAsDataURL(file);
         });
 
-        const result = await invoke<{ sourceId: string; resourceHash: string }>('vfs_upload_attachment', {
+        if (draft !== initialDataRef.current) return;
+        const result = await invoke<{ sourceId: string; resourceHash: string; attachment?: { blobHash?: string } }>('vfs_upload_attachment', {
           params: {
             name: file.name,
             mimeType: file.type,
@@ -413,16 +401,21 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
           },
         });
 
+        // 用户可能在文件读取或写入期间切换了题目。
+        if (draft !== initialDataRef.current) return;
         const newImage: QuestionImage = {
           id: result.sourceId,
           name: file.name,
           mime: file.type,
-          hash: result.resourceHash,
+          hash: result.attachment?.blobHash || result.resourceHash,
+          role: 'question',
         };
 
         setEditData(prev => ({
           ...prev,
-          images: [...prev.images, newImage],
+          images: prev.images.some(image => image.id === newImage.id)
+            ? prev.images
+            : [...prev.images, newImage],
         }));
 
         setImagePreviewUrls(prev => ({
@@ -431,12 +424,13 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
         }));
       }
     } catch (err: unknown) {
+      if (draft !== initialDataRef.current) return;
       console.error('[QuestionInlineEditor] Image upload failed:', err);
       showGlobalNotification('error', t('exam_sheet:image.upload_failed'));
     } finally {
-      setIsUploadingImage(false);
+      if (draft === initialDataRef.current) setIsUploadingImage(false);
     }
-  }, [editData.images.length, t]);
+  }, [editData.images.length, isUploadingImage, t]);
 
   const handleRemoveImage = useCallback((imageId: string) => {
     setEditData(prev => ({
@@ -1265,7 +1259,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
                 e.target.value = '';
               }
             }}
-/>
+          />
           {editData.images.length === 0 ? (
             <DsButton
               variant="ghost"
@@ -1284,34 +1278,46 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
               </span>
             </DsButton>
           ) : (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {editData.images.map((img) => (
-                <div
-                  key={img.id}
-                  className="group relative h-14 w-14 rounded-md overflow-hidden border border-border/40 bg-muted/20"
-                >
-                  {imagePreviewUrls[img.id] && imagePreviewUrls[img.id] !== 'error' ? (
-                    <img src={imagePreviewUrls[img.id]} alt={img.name} className="w-full h-full object-cover" />
-                  ) : imagePreviewUrls[img.id] === 'error' ? (
-                    <div className="w-full h-full flex items-center justify-center">
-                      <WarningCircle size={16} className="text-muted-foreground" />
-                    </div>
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center">
+            <div className="space-y-1.5">
+              {editData.images.map((img, index) => (
+                <div key={img.id} className="flex min-w-0 items-center gap-2 rounded-md border border-border/40 p-1.5">
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded bg-muted/30">
+                    {imagePreviewUrls[img.id] && imagePreviewUrls[img.id] !== 'error' ? (
+                      <img src={imagePreviewUrls[img.id]} alt={img.name} className="h-full w-full object-contain" />
+                    ) : imagePreviewUrls[img.id] === 'error' ? (
+                      <WarningCircle size={16} aria-label={t('exam_sheet:image.load_failed')} />
+                    ) : (
                       <CircleNotch size={16} className="animate-spin text-muted-foreground" />
-                    </div>
-                  )}
-                  <div className="absolute inset-0 bg-black/0 group-hover:bg-black/30 transition-colors flex items-center justify-center">
-                    <DsButton
-                      variant="ghost"
-                      size="sm"
-                      iconOnly
-                      onClick={() => handleRemoveImage(img.id)}
- className="w-6 h-6 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11 opacity-0 group-hover:opacity-100 [@media(pointer:coarse)]:opacity-100 transition-opacity text-white hover:text-white hover:bg-[var(--overlay-control-hover)]"
-                    >
-                      <Trash size={12} />
-                    </DsButton>
+                    )}
                   </div>
+                  <span className="min-w-0 flex-1 truncate text-xs" title={img.name}>{img.name}</span>
+                  <AppSelect
+                    ariaLabel={t('exam_sheet:image.roleLabel', { name: img.name })}
+                    value={normalizeQuestionImageRole(img.role) ?? 'question'}
+                    onValueChange={value => {
+                      const role = normalizeQuestionImageRole(value);
+                      if (role) setEditData(prev => ({
+                        ...prev,
+                        images: prev.images.map((image, i) => i === index ? { ...image, role } : image),
+                      }));
+                    }}
+                    options={['question', 'source', 'answer', 'material', 'option'].map(role => ({
+                      value: role, label: t(`exam_sheet:image.role.${role}`),
+                    }))}
+                    variant="outline"
+                    size="sm"
+                    rootClassName="shrink-0"
+                  />
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    iconOnly
+                    aria-label={t('exam_sheet:image.removeNamed', { name: img.name })}
+                    onClick={() => handleRemoveImage(img.id)}
+                    className="shrink-0 text-muted-foreground hover:text-destructive"
+                  >
+                    <Trash size={14} />
+                  </DsButton>
                 </div>
               ))}
               {editData.images.length < MAX_IMAGES && (
@@ -1322,7 +1328,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
                   onClick={() => fileInputRef.current?.click()}
                   disabled={isUploadingImage}
                   aria-label={t('exam_sheet:questionBank.edit.addImage')}
-                  className="!h-14 !w-14 !rounded-md border border-dashed border-border/50 hover:border-border bg-muted/10 hover:bg-[var(--interactive-hover)] text-muted-foreground"
+                  className="!h-9 !w-full [@media(pointer:coarse)]:!h-11 !rounded-md border border-dashed border-border/50 hover:border-border bg-muted/10 hover:bg-[var(--interactive-hover)] text-muted-foreground"
                 >
                   {isUploadingImage ? (
                     <CircleNotch size={14} className="animate-spin" />
@@ -1521,7 +1527,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
           <DsButton
             size="sm"
             onClick={handleSave}
-            disabled={isSaving}
+            disabled={isSaving || isUploadingImage}
             className="ui-press"
           >
             {isSaving ? (

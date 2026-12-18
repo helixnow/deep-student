@@ -156,6 +156,17 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
   const isTimedOutLocally = !isResolved && interaction.timeoutSeconds > 0 && remainingSeconds <= 0;
   const shellScope = interaction.runtimeScope?.kind === 'shell' ? interaction.runtimeScope : null;
   const normalizedToolShort = interaction.toolName.replace(/^builtin[-:]/, '');
+  const desktopAction = normalizedToolShort === 'desktop_act';
+  const [desktopLabels, setDesktopLabels] = useState<{ observation: unknown; window: string; control: string }>();
+  const { target, observation, control } = interaction.arguments;
+  useEffect(() => {
+    if (!desktopAction || !sessionId || !observation || isResolved) return;
+    let live = true;
+    void invoke<{ window: string; control: string }>('desktop_control', {
+      sessionId, request: { op: 'describe', ref: target, observation, control },
+    }).then(labels => { if (live) setDesktopLabels({ ...labels, observation }); }).catch(() => undefined);
+    return () => { live = false; };
+  }, [desktopAction, sessionId, observation, target, control, isResolved]);
   const isSkillTrustRequest =
     normalizedToolShort === 'skill_trust_request' ||
     (interaction.runtimeScope?.kind === 'skill_lifecycle' &&
@@ -226,8 +237,9 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
       interaction.arguments,
       interaction.description,
       t,
+      desktopAction && !isResolved && desktopLabels?.observation === observation ? desktopLabels : undefined,
     ),
-    [interaction.toolName, interaction.arguments, interaction.description, t],
+    [interaction.toolName, interaction.arguments, interaction.description, t, desktopAction, isResolved, desktopLabels, observation],
   );
   const confidentialityTaint = useMemo(() => {
     const raw = interaction.confidentialityTaint;
@@ -553,7 +565,8 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
         )}
       </div>
 
-      <p className="text-xs leading-relaxed text-foreground/90 whitespace-pre-line">
+      <p className={cn('text-xs leading-relaxed text-foreground/90 whitespace-pre-line',
+        desktopAction && 'max-h-36 overflow-auto whitespace-pre-wrap break-words text-ui')}>
         {localizedDescription}
       </p>
 
@@ -788,7 +801,7 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
       {/* Row 2: 参数预览（可折叠） */}
       {argsText !== '{}' && (
         <div>
-          <CustomScrollArea
+          {(!desktopAction || isArgsExpanded) && <CustomScrollArea
             orientation="both"
             fullHeight={false}
             className={cn('rounded bg-muted', isArgsExpanded ? 'max-h-40' : 'max-h-16')}
@@ -799,8 +812,8 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
                 ? argsText
                 : argsText.slice(0, ARGS_TRUNCATE_THRESHOLD) + ' …'}
             </pre>
-          </CustomScrollArea>
-          {needsTruncation && (
+          </CustomScrollArea>}
+          {(desktopAction || needsTruncation) && (
             <DsButton
               variant="ghost"
               size="sm"

@@ -88,10 +88,9 @@ export function resourceIdFromDstuPath(path: unknown): string | null {
 export function collectDomainEntityIds(payload: unknown): string[] {
   if (!payload || typeof payload !== 'object') return [];
   const obj = payload as Record<string, unknown>;
-  const out: string[] = [];
+  const out = new Set<string>();
   const push = (id: unknown) => {
-    if (typeof id === 'string' && id.length > 0 && !out.includes(id))
-      out.push(id);
+    if (typeof id === 'string' && id.length > 0) out.add(id);
   };
 
   for (const key of ['entityIds', 'entity_ids'] as const) {
@@ -100,7 +99,7 @@ export function collectDomainEntityIds(payload: unknown): string[] {
       for (const id of arr) push(id);
     }
   }
-  if (out.length > 0) return out;
+  if (out.size > 0) return [...out];
 
   for (const key of [
     'resourceId',
@@ -112,7 +111,7 @@ export function collectDomainEntityIds(payload: unknown): string[] {
   ] as const) {
     push(obj[key]);
   }
-  if (out.length > 0) return out;
+  if (out.size > 0) return [...out];
 
   const node = obj.node;
   if (node && typeof node === 'object') {
@@ -120,10 +119,10 @@ export function collectDomainEntityIds(payload: unknown): string[] {
     push(n.id);
     push(n.resourceId);
   }
-  if (out.length > 0) return out;
+  if (out.size > 0) return [...out];
 
   push(resourceIdFromDstuPath(obj.path));
-  return out;
+  return [...out];
 }
 
 /**

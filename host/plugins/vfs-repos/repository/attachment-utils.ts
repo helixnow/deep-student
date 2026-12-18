@@ -1,6 +1,6 @@
 /** Standalone helpers for attachment_repo.rs (archive inspection, paths, row mapping). */
 import { logWarn } from './logger.ts';
-import { fromBase64, utf8Encode } from '../../../platform/crypto/encoding.ts';
+import { utf8Encode } from '../../../platform/crypto/encoding.ts';
 import { hostPath as nodePath, type PathModule as PlatformPath } from '../../../platform/util/path.ts';
 import { vfsReposLocalRuntime } from '../src/local-runtime.ts';
 import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
@@ -16,8 +16,9 @@ export const MAX_MEDIA_IMPORT_BYTES = 4 * 1024 * 1024 * 1024;
 export const ZIP_MANIFEST_MAX_ENTRIES = 200;
 export const ARCHIVE_MANIFEST_MARKER = '[#archive-manifest]';
 
-export const ATTACHMENT_COLUMNS = `id, resource_id, blob_hash, type, name, mime_type, size,
-  content_hash, is_favorite, created_at, updated_at,
+export const ATTACHMENT_COLUMNS = `id, resource_id, blob_hash, type,
+  COALESCE(NULLIF(name, ''), file_name) AS name, mime_type, size,
+  COALESCE(NULLIF(content_hash, ''), sha256) AS content_hash, is_favorite, created_at, updated_at,
   preview_json, extracted_text, page_count, deleted_at`;
 
 export const SUPPORTED_EXTENSIONS: readonly string[] = [
@@ -426,36 +427,37 @@ export interface PreparedUpload {
 }
 
 export function isProbablyBase64(input: string): boolean {
-  const trimmed = input.trim();
-  if (trimmed === '') return false;
-  if (looksLikePath(trimmed)) return false;
-  let raw: string;
-  if (trimmed.startsWith('data:')) {
-    const parts = trimmed.split(',');
-    if (parts.length < 2) return false;
-    raw = parts[1]!;
-  } else {
-    raw = trimmed;
-  }
-  let cleaned = '';
-  for (const character of raw) {
-    if (/\p{White_Space}/u.test(character)) continue;
-    cleaned += character === '-' ? '+' : character === '_' ? '/' : character;
-  }
-  if (cleaned === '') return false;
-  if (!/^[A-Za-z0-9+/=]*$/.test(cleaned)) return false;
-  const remainder = cleaned.length % 4;
-  if (remainder === 1) return false;
-  if (remainder > 0) cleaned += '='.repeat(4 - remainder);
-  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) return false;
-  try {
-    fromBase64(cleaned);
-    return true;
-  } catch {
-    return false;
-  }
+  return normalizeAttachmentBase64(input) !== null;
 }
 
+/** Convert legacy data URLs and URL-safe payloads to the standard alphabet used by chat and previews. */
+export function normalizeAttachmentBase64(input: string, inlineSize?: number): string | null {
+  const trimmed = input.trim();
+  if (trimmed === '') return null;
+  let raw = trimmed;
+  if (trimmed.startsWith('data:')) {
+    const comma = trimmed.indexOf(',');
+    if (comma < 0 || !trimmed.slice(0, comma).toLowerCase().endsWith(';base64')) return null;
+    raw = trimmed.slice(comma + 1);
+  }
+  let cleaned = raw.replace(/\p{White_Space}/gu, '').replaceAll('-', '+').replaceAll('_', '/');
+  if (cleaned === '') return null;
+  const remainder = cleaned.length % 4;
+  if (remainder === 1) return null;
+  if (remainder > 0) cleaned += '='.repeat(4 - remainder);
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) return null;
+  // A JPEG starts with ff d8 ff, so its Base64 begins with a slash. For other ambiguous
+  // slash-prefixed data, require a matching byte length from an inline file record.
+  if (looksLikePath(trimmed) && !cleaned.startsWith('/9j/') && base64ByteLength(cleaned) !== inlineSize) {
+    return null;
+  }
+  return cleaned;
+}
+
+/** Input has already been normalized and padded. */
+export function base64ByteLength(data: string): number {
+  return (data.length / 4) * 3 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
+}
 
 export function inferExtension(mimeType: string, name: string): string | null {
   const index = name.lastIndexOf('.');

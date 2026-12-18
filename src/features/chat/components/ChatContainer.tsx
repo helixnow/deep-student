@@ -35,6 +35,8 @@ import { SuperInboxPausedBanner } from '../superSession/SuperInboxPausedBanner';
 import { ChatErrorBoundary, ErrorFallback } from './ChatErrorBoundary';
 import { ThreadContentShell } from './ui/ThreadContentShell';
 import { useMobileLayoutSafe } from '@/components/layout/MobileLayoutContext';
+import { invoke } from '@tauri-apps/api/core';
+import { supportsDesktopControl } from '@/utils/platform';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 // 🔧 严重修复：使用 useConnectedSession 确保后端连接
 import { useConnectedSession } from '../hooks/useConnectedSession';
@@ -170,6 +172,14 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
     isReady: adapterReady,
     error: adapterError,
   } = useConnectedSession(sessionId, { preload: true });
+
+  // Sharing follows the conversation across the empty → docked composer transition.
+  React.useEffect(() => {
+    if (!showInputBar || !supportsDesktopControl() || forceEmptyPreview) return;
+    return () => {
+      void invoke('desktop_control', { sessionId, request: { op: 'disconnect' } }).catch(() => undefined);
+    };
+  }, [sessionId, showInputBar, forceEmptyPreview]);
 
   const targetDataLoaded = useStore(targetStore, (s) => s.isDataLoaded);
   const targetCanRender = targetDataLoaded || adapterReady;

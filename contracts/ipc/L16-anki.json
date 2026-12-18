@@ -4440,6 +4440,17 @@
           ],
           "x-option": "null"
         },
+        "importDocumentId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
         "includeDecks": {
           "anyOf": [
             {

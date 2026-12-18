@@ -229,6 +229,10 @@ export const UnifiedMobileHeader: React.FC<UnifiedMobileHeaderProps> = ({
   const headerHeight = isPhoneLandscape
     ? `${MOBILE_LAYOUT.LANDSCAPE_HEADER_HEIGHT}px`
     : `var(--mobile-header-total-height, ${MOBILE_LAYOUT.mobileHeader.height}px)`;
+  // 横屏顶栏 40px，扣除 1px 底边后，居中的触控区会向上溢出半个高度差。
+  const headerMarginTop = isPhoneLandscape
+    ? `calc(var(--mobile-storage-warning-height, 0px) + max(0px, (var(--touch-target-size, 44px) + 1px - ${headerHeight}) / 2))`
+    : undefined;
 
   if (config.floatingMenuButton && showMenuButton) {
     return (
@@ -243,6 +247,7 @@ export const UnifiedMobileHeader: React.FC<UnifiedMobileHeaderProps> = ({
         )}
         style={{
           paddingTop: isPhoneLandscape ? '0px' : 'var(--mobile-safe-area-top, 0px)',
+          marginTop: headerMarginTop,
           paddingLeft,
           paddingRight,
           height: headerHeight,
@@ -288,6 +293,7 @@ export const UnifiedMobileHeader: React.FC<UnifiedMobileHeaderProps> = ({
       )}
       style={{
         paddingTop: isPhoneLandscape ? '0px' : 'var(--mobile-safe-area-top, 0px)',
+        marginTop: headerMarginTop,
         paddingLeft,
         paddingRight,
         height: headerHeight,

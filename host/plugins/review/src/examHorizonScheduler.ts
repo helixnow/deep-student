@@ -367,10 +367,14 @@ export type TriageCandidateInput =
   | MistakeTriageCandidate
   | MindmapTriageCandidate;
 
-export interface ExamHorizonTriageInput {
+// Ranking needs format and scheduling data, but never the card body or its VFS links.
+export type FsrsTriageSignal = Omit<FsrsTriageCandidate, 'front' | 'back' | 'fields' | 'templateId' | 'sourceAnchor'>;
+type TriageSignal = FsrsTriageSignal | MistakeTriageCandidate | MindmapTriageCandidate;
+
+export interface ExamHorizonTriageInput<C extends TriageSignal = TriageCandidateInput> {
   config: ExamHorizonConfig;
   nowMs: number;
-  candidates: readonly TriageCandidateInput[];
+  candidates: readonly C[];
   fsrsParams?: readonly number[];
   deckNewPerDay?: number;
   newIntroducedToday?: number;
@@ -791,7 +795,7 @@ export function compressIntervalForExamHorizon(params: {
 
 const CHOICE_QUESTION_TYPES = new Set(['single_choice', 'multiple_choice', 'true_false']);
 
-export function estimateCandidateDurationSeconds(candidate: TriageCandidateInput): number {
+export function estimateCandidateDurationSeconds(candidate: TriageSignal): number {
   const histCount = candidate.historicalReviewCount ?? 0;
   const histSeconds = candidate.historicalMeanSeconds;
   if (
@@ -822,7 +826,7 @@ function hasExamTag(tags: readonly string[]): boolean {
 }
 
 export function computeCandidateImportance(
-  candidate: TriageCandidateInput,
+  candidate: TriageSignal,
   smoothedErrorRate = 0,
 ): number {
   const masteryScore = candidate.conceptMasteryScore;
@@ -861,9 +865,10 @@ export function computeCandidateImportance(
   return round4(clamp(1.0 + deltaMastery + deltaLeech + deltaExamTag, 0.5, 2.0));
 }
 
-interface EvaluatedCandidate {
-  input: TriageCandidateInput;
-  item: SprintQueueItem;
+interface EvaluatedCandidate<C extends TriageSignal = TriageSignal> {
+  input: C;
+  sprintItemId: string;
+  mmErrorRate: number;
   isDueCandidate: boolean;
   isUnseenCard: boolean;
   isEmergencyUnseen: boolean;
@@ -879,9 +884,9 @@ function compareEvaluatedCandidates(a: EvaluatedCandidate, b: EvaluatedCandidate
   if (a.examRetrievabilityBefore !== b.examRetrievabilityBefore) {
     return a.examRetrievabilityBefore - b.examRetrievabilityBefore;
   }
-  return a.item.sprintItemId < b.item.sprintItemId
+  return a.sprintItemId < b.sprintItemId
     ? -1
-    : a.item.sprintItemId > b.item.sprintItemId
+    : a.sprintItemId > b.sprintItemId
       ? 1
       : 0;
 }
@@ -1001,7 +1006,110 @@ export function interleaveSprintQueue(items: readonly SprintQueueItem[]): Sprint
   return out;
 }
 
+export function buildSprintQueueItem(entry: EvaluatedCandidate<TriageCandidateInput>): SprintQueueItem {
+  const {
+    input: candidate, sprintItemId, mmErrorRate, utilityScore, currentRetrievability: rNow,
+    examRetrievabilityBefore: rExam, importance, estimatedSeconds,
+  } = entry;
+  const triageMeta: SprintItemTriageMeta = {
+    utilityScore,
+    currentRetrievability: rNow,
+    examRetrievabilityBefore: rExam,
+    importance,
+    estimatedSeconds,
+    conceptTags: [...candidate.conceptTags],
+  };
+
+  if (candidate.kind === 'fsrs_card') {
+    return {
+      kind: 'fsrs_card',
+      sprintItemId,
+      cardStateId: candidate.cardStateId,
+      ankiCardId: candidate.ankiCardId,
+      deckName: candidate.deckName ?? null,
+      cardFormat: candidate.cardFormat,
+      front: candidate.front,
+      back: candidate.back,
+      fields: { ...candidate.fields },
+      templateId: candidate.templateId ?? null,
+      state: candidate.state,
+      lapses: candidate.lapses,
+      reps: candidate.reps,
+      stability:
+        candidate.stability !== null &&
+        candidate.stability !== undefined &&
+        Number.isFinite(candidate.stability)
+          ? Math.max(0, candidate.stability)
+          : null,
+      difficulty:
+        candidate.difficulty !== null &&
+        candidate.difficulty !== undefined &&
+        Number.isFinite(candidate.difficulty)
+          ? clamp(candidate.difficulty, 1, 10)
+          : null,
+      sourceAnchor: candidate.sourceAnchor ?? null,
+      triage: triageMeta,
+    };
+  } else if (candidate.kind === 'mistake_question') {
+    return {
+      kind: 'mistake_question',
+      sprintItemId,
+      planId: candidate.planId,
+      examId: candidate.examId,
+      examName: candidate.examName ?? null,
+      questionId: candidate.questionId,
+      originalQuestionId: candidate.originalQuestionId,
+      isVariant: candidate.isVariant,
+      variantBadgeReason: candidate.variantBadgeReason ?? null,
+      questionType: candidate.questionType,
+      content: candidate.content,
+      options: candidate.options ? candidate.options.map((opt) => ({ ...opt })) : null,
+      answer: candidate.answer ?? null,
+      explanation: candidate.explanation ?? null,
+      structuredData: candidate.structuredData === undefined ? null : candidate.structuredData,
+      originalPromptPreview: candidate.originalPromptPreview ?? null,
+      originalAnswerPreview: candidate.originalAnswerPreview ?? null,
+      lapsesCount: candidate.lapsesCount,
+      repetitions: candidate.repetitions,
+      intervalDays: candidate.intervalDays,
+      sourceAnchor: candidate.sourceAnchor ?? null,
+      triage: triageMeta,
+    };
+  } else {
+    return {
+      kind: 'mindmap_cloze',
+      sprintItemId,
+      mindmapId: candidate.mindmapId,
+      mindmapTitle: candidate.mindmapTitle,
+      nodeId: candidate.nodeId,
+      ancestorPath: [...candidate.ancestorPath],
+      siblingHints: [...candidate.siblingHints],
+      fullText: candidate.fullText,
+      maskedText: candidate.maskedText,
+      blankedRanges: candidate.blankedRanges.map((r) => ({ start: r.start, end: r.end })),
+      noteExcerpt: candidate.noteExcerpt ?? null,
+      smoothedErrorRate: mmErrorRate,
+      attempts: Number.isFinite(candidate.attempts) ? Math.max(0, Math.floor(candidate.attempts)) : 0,
+      misses: Number.isFinite(candidate.misses) && Number.isFinite(candidate.attempts)
+        ? Math.max(0, Math.min(Math.floor(candidate.attempts), Math.floor(candidate.misses))) : 0,
+      sourceAnchor: candidate.sourceAnchor,
+      triage: triageMeta,
+    };
+  }
+}
+
 export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizonTriageResult {
+  const { snapshot, selected } = selectExamHorizonCandidates(input);
+  return {
+    snapshot,
+    selectedItems: interleaveSprintQueue(selected.map(buildSprintQueueItem)),
+    deferredBacklogCount: snapshot.deferredBacklogCount,
+  };
+}
+
+/** Select before loading playback data. Interleaving changes order only, never the snapshot. */
+export function selectExamHorizonCandidates<C extends TriageSignal>(input: ExamHorizonTriageInput<C>) {
+  type Ranked = EvaluatedCandidate<C>;
   const safeNowMs = Number.isFinite(input.nowMs) ? input.nowMs : 0;
   const budgetMinutes = sanitizeSprintBudgetMinutes(input.config.sprintBudgetMinutes);
   const budgetSeconds = budgetMinutes * 60;
@@ -1047,10 +1155,11 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
   let weightedExamRSum = 0;
   let weightedNowRSum = 0;
   let importanceSum = 0;
+  let totalActiveItems = 0;
 
-  const eligibleDuePool: EvaluatedCandidate[] = [];
-  const eligibleStandardNewPool: EvaluatedCandidate[] = [];
-  const eligibleEmergencyNewPool: EvaluatedCandidate[] = [];
+  const eligibleDuePool: Ranked[] = [];
+  const eligibleStandardNewPool: Ranked[] = [];
+  const eligibleEmergencyNewPool: Ranked[] = [];
 
   for (const candidate of input.candidates) {
     if (candidate.kind === 'mistake_question' && candidate.status === 'suspended') {
@@ -1103,6 +1212,7 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
     weightedExamRSum += importance * rExam;
     weightedNowRSum += importance * rNow;
     importanceSum += importance;
+    totalActiveItems += 1;
     // Temporarily buried cards still count towards readiness, but cannot enter today's queue.
     if (candidate.kind === 'fsrs_card' && candidate.isBuried) continue;
 
@@ -1157,96 +1267,14 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
       (wExam * Math.max(0.04, 1 - rNow) * importance) / Math.max(8, estimatedSeconds);
     const utilityScore = round6(rawUtility);
 
-    const triageMeta: SprintItemTriageMeta = {
-      utilityScore,
-      currentRetrievability: rNow,
-      examRetrievabilityBefore: rExam,
-      importance,
-      estimatedSeconds,
-      conceptTags: [...candidate.conceptTags],
-    };
-
-    let queueItem: SprintQueueItem;
-    if (candidate.kind === 'fsrs_card') {
-      queueItem = {
-        kind: 'fsrs_card',
-        sprintItemId: `fsrs:${candidate.cardStateId}`,
-        cardStateId: candidate.cardStateId,
-        ankiCardId: candidate.ankiCardId,
-        deckName: candidate.deckName ?? null,
-        cardFormat: candidate.cardFormat,
-        front: candidate.front,
-        back: candidate.back,
-        fields: { ...candidate.fields },
-        templateId: candidate.templateId ?? null,
-        state: candidate.state,
-        lapses: candidate.lapses,
-        reps: candidate.reps,
-        stability:
-          candidate.stability !== null &&
-          candidate.stability !== undefined &&
-          Number.isFinite(candidate.stability)
-            ? Math.max(0, candidate.stability)
-            : null,
-        difficulty:
-          candidate.difficulty !== null &&
-          candidate.difficulty !== undefined &&
-          Number.isFinite(candidate.difficulty)
-            ? clamp(candidate.difficulty, 1, 10)
-            : null,
-        sourceAnchor: candidate.sourceAnchor ?? null,
-        triage: triageMeta,
-      };
-    } else if (candidate.kind === 'mistake_question') {
-      queueItem = {
-        kind: 'mistake_question',
-        sprintItemId: `mistake:${candidate.planId}`,
-        planId: candidate.planId,
-        examId: candidate.examId,
-        examName: candidate.examName ?? null,
-        questionId: candidate.questionId,
-        originalQuestionId: candidate.originalQuestionId,
-        isVariant: candidate.isVariant,
-        variantBadgeReason: candidate.variantBadgeReason ?? null,
-        questionType: candidate.questionType,
-        content: candidate.content,
-        options: candidate.options ? candidate.options.map((opt) => ({ ...opt })) : null,
-        answer: candidate.answer ?? null,
-        explanation: candidate.explanation ?? null,
-        structuredData: candidate.structuredData === undefined ? null : candidate.structuredData,
-        originalPromptPreview: candidate.originalPromptPreview ?? null,
-        originalAnswerPreview: candidate.originalAnswerPreview ?? null,
-        lapsesCount: candidate.lapsesCount,
-        repetitions: candidate.repetitions,
-        intervalDays: candidate.intervalDays,
-        sourceAnchor: candidate.sourceAnchor ?? null,
-        triage: triageMeta,
-      };
-    } else {
-      queueItem = {
-        kind: 'mindmap_cloze',
-        sprintItemId: `mindmap:${candidate.mindmapId}:${candidate.nodeId}`,
-        mindmapId: candidate.mindmapId,
-        mindmapTitle: candidate.mindmapTitle,
-        nodeId: candidate.nodeId,
-        ancestorPath: [...candidate.ancestorPath],
-        siblingHints: [...candidate.siblingHints],
-        fullText: candidate.fullText,
-        maskedText: candidate.maskedText,
-        blankedRanges: candidate.blankedRanges.map((r) => ({ start: r.start, end: r.end })),
-        noteExcerpt: candidate.noteExcerpt ?? null,
-        smoothedErrorRate: mmErrorRate,
-        attempts: Number.isFinite(candidate.attempts) ? Math.max(0, Math.floor(candidate.attempts)) : 0,
-        misses: Number.isFinite(candidate.misses) && Number.isFinite(candidate.attempts)
-          ? Math.max(0, Math.min(Math.floor(candidate.attempts), Math.floor(candidate.misses))) : 0,
-        sourceAnchor: candidate.sourceAnchor,
-        triage: triageMeta,
-      };
-    }
-
-    const evaluated: EvaluatedCandidate = {
+    const evaluated: Ranked = {
       input: candidate,
-      item: queueItem,
+      sprintItemId: candidate.kind === 'fsrs_card'
+        ? `fsrs:${candidate.cardStateId}`
+        : candidate.kind === 'mistake_question'
+          ? `mistake:${candidate.planId}`
+          : `mindmap:${candidate.mindmapId}:${candidate.nodeId}`,
+      mmErrorRate,
       isDueCandidate,
       isUnseenCard,
       isEmergencyUnseen: isUnseenCard && importance >= 1.25,
@@ -1273,13 +1301,13 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
   eligibleEmergencyNewPool.sort(compareEvaluatedCandidates);
 
   const selectedIds = new Set<string>();
-  const selectedEvaluated: EvaluatedCandidate[] = [];
+  const selectedEvaluated: Ranked[] = [];
   let usedSeconds = 0;
   let usedNewCards = 0;
 
-  const dueFsrs = eligibleDuePool.filter((c) => c.item.kind === 'fsrs_card');
-  const dueMistakes = eligibleDuePool.filter((c) => c.item.kind === 'mistake_question');
-  const dueMindmaps = eligibleDuePool.filter((c) => c.item.kind === 'mindmap_cloze');
+  const dueFsrs = eligibleDuePool.filter((c) => c.input.kind === 'fsrs_card');
+  const dueMistakes = eligibleDuePool.filter((c) => c.input.kind === 'mistake_question');
+  const dueMindmaps = eligibleDuePool.filter((c) => c.input.kind === 'mindmap_cloze');
   const activeDueModalities =
     (dueFsrs.length > 0 ? 1 : 0) +
     (dueMistakes.length > 0 ? 1 : 0) +
@@ -1287,16 +1315,16 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
 
   // Pass 1: Cross-Modal Floor Reservation when due items span >= 2 modalities
   if (activeDueModalities >= 2) {
-    const reserveFromModality = (pool: readonly EvaluatedCandidate[], floorRatio: number): void => {
+    const reserveFromModality = (pool: readonly Ranked[], floorRatio: number): void => {
       const modalityCap = Math.floor(budgetSeconds * floorRatio);
       let modalitySeconds = 0;
       for (const cand of pool) {
-        if (selectedIds.has(cand.item.sprintItemId)) continue;
+        if (selectedIds.has(cand.sprintItemId)) continue;
         if (
           modalitySeconds + cand.estimatedSeconds <= modalityCap &&
           usedSeconds + cand.estimatedSeconds <= budgetSeconds
         ) {
-          selectedIds.add(cand.item.sprintItemId);
+          selectedIds.add(cand.sprintItemId);
           selectedEvaluated.push(cand);
           modalitySeconds += cand.estimatedSeconds;
           usedSeconds += cand.estimatedSeconds;
@@ -1317,12 +1345,12 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
       compareEvaluatedCandidates,
     );
     for (const cand of combinedPool) {
-      if (selectedIds.has(cand.item.sprintItemId)) continue;
+      if (selectedIds.has(cand.sprintItemId)) continue;
       if (cand.isUnseenCard && usedNewCards >= quotaInfo.remainingNewCardQuota) {
         continue;
       }
       if (usedSeconds + cand.estimatedSeconds <= budgetSeconds) {
-        selectedIds.add(cand.item.sprintItemId);
+        selectedIds.add(cand.sprintItemId);
         selectedEvaluated.push(cand);
         usedSeconds += cand.estimatedSeconds;
         if (cand.isUnseenCard) usedNewCards += 1;
@@ -1334,9 +1362,9 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
     // Frozen pre-exam buffer: pack all fitting due items first
     let dueExhaustedAllFit = true;
     for (const cand of eligibleDuePool) {
-      if (selectedIds.has(cand.item.sprintItemId)) continue;
+      if (selectedIds.has(cand.sprintItemId)) continue;
       if (usedSeconds + cand.estimatedSeconds <= budgetSeconds) {
-        selectedIds.add(cand.item.sprintItemId);
+        selectedIds.add(cand.sprintItemId);
         selectedEvaluated.push(cand);
         usedSeconds += cand.estimatedSeconds;
       } else {
@@ -1350,7 +1378,7 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
       for (const cand of eligibleEmergencyNewPool) {
         if (emergencyUsed >= 3) break;
         if (usedSeconds + cand.estimatedSeconds <= budgetSeconds) {
-          selectedIds.add(cand.item.sprintItemId);
+          selectedIds.add(cand.sprintItemId);
           selectedEvaluated.push(cand);
           usedSeconds += cand.estimatedSeconds;
           emergencyUsed += 1;
@@ -1365,20 +1393,15 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
       eligibleDuePool[0] ??
       (!quotaInfo.newIntakeFrozen ? eligibleStandardNewPool[0] : eligibleEmergencyNewPool[0]);
     if (fallbackFirst !== undefined) {
-      selectedIds.add(fallbackFirst.item.sprintItemId);
+      selectedIds.add(fallbackFirst.sprintItemId);
       selectedEvaluated.push(fallbackFirst);
       usedSeconds += fallbackFirst.estimatedSeconds;
     }
   }
 
-  const interleavedItems = interleaveSprintQueue(selectedEvaluated.map((entry) => entry.item));
   const selectedDueCount = selectedEvaluated.filter((entry) => entry.isDueCandidate).length;
   const totalDueCandidates = eligibleDuePool.length;
   const deferredBacklogCount = Math.max(0, totalDueCandidates - selectedDueCount);
-
-  const totalActiveItems = importanceSum > 0 ? input.candidates.filter(
-    (c) => !(c.kind === 'mistake_question' && c.status === 'suspended'),
-  ).length : 0;
 
   const predictedExamRetrievability =
     totalActiveItems > 0 && importanceSum > 0
@@ -1391,7 +1414,7 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
 
   const estimatedSprintSeconds = usedSeconds;
   const estimatedSprintMinutes =
-    interleavedItems.length === 0 ? 0 : Math.max(1, Math.round(estimatedSprintSeconds / 60));
+    selectedEvaluated.length === 0 ? 0 : Math.max(1, Math.round(estimatedSprintSeconds / 60));
 
   const snapshot: ExamReadinessSnapshot = {
     spaceId: input.config.spaceId ?? null,
@@ -1404,7 +1427,7 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
     predictedExamRetrievability,
     currentRetrievability,
     totalActiveItems,
-    selectedSprintCount: interleavedItems.length,
+    selectedSprintCount: selectedEvaluated.length,
     estimatedSprintMinutes,
     estimatedSprintSeconds,
     deferredBacklogCount,
@@ -1417,9 +1440,5 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
     computedAtMs: safeNowMs,
   };
 
-  return {
-    snapshot,
-    selectedItems: interleavedItems,
-    deferredBacklogCount,
-  };
+  return { snapshot, selected: selectedEvaluated };
 }

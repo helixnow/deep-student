@@ -3,7 +3,7 @@
 const randomUUID = () => globalThis.crypto.randomUUID();
 import { decodeUtf8Lossy } from '../../../platform/util/utf8.ts';
 import { dirname, join } from '../../../platform/util/path.ts';
-import JSZip from 'jszip';
+import type JSZip from 'jszip';
 import type { NoteFormat, NoteRevision } from '../../../../contracts/ipc/generated/L10-notes.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
@@ -833,17 +833,14 @@ function report(options: ImportOptions, progress: ImportProgress): void {
   options.onProgress?.(progress);
 }
 
-function writeEntryToDisk(entry: ArchiveEntry, diskPath: string, bytes: Uint8Array): number {
+async function writeEntryToDisk(diskPath: string, bytes: Uint8Array): Promise<void> {
+  const runtime = notesLocalRuntime();
   try {
-    notesLocalRuntime().mkdirp(dirname(diskPath));
-    notesLocalRuntime().writeBytes(diskPath, bytes, { exclusive: true });
-    return bytes.length;
+    runtime.mkdirp(dirname(diskPath));
+    runtime.writeBytes(diskPath, bytes, { exclusive: true });
+    await runtime.ensureAssetPersisted?.(diskPath);
   } catch (error) {
-    try {
-      notesLocalRuntime().unlink(diskPath);
-    } catch (cleanupError) {
-      notesLog.debugError('[notes] failed to clean up partial attachment', cleanupError);
-    }
+    // The exclusive writer owns partial-file cleanup. A failed create may refer to an older file.
     filesystem(message(error));
   }
 }
@@ -872,7 +869,8 @@ export async function importNotes(options: ImportOptions): Promise<ImportSummary
   }
   let zip: JSZip;
   try {
-    zip = await JSZip.loadAsync(bytes);
+    const { default: Zip } = await import('jszip');
+    zip = await Zip.loadAsync(bytes);
   } catch (error) {
     filesystem(`读取归档文件失败: ${message(error)}`);
   }
@@ -1151,7 +1149,7 @@ async function importUnifiedZip(
         const diskPath = resolveImportAttachmentDiskPath(options.baseDir, planned.destination);
         if (diskPath === null) continue;
         try {
-          writeEntryToDisk(entry, diskPath, await attachmentBudget.read(entry));
+          await writeEntryToDisk(diskPath, await attachmentBudget.read(entry));
           writtenDiskPaths.push(diskPath);
           writtenEntries.add(entry);
           attachmentCount += 1;
@@ -1178,7 +1176,7 @@ async function importUnifiedZip(
         const diskPath = resolveImportAttachmentDiskPath(options.baseDir, relativePath);
         if (diskPath === null) continue;
         try {
-          writeEntryToDisk(entry, diskPath, await attachmentBudget.read(entry));
+          await writeEntryToDisk(diskPath, await attachmentBudget.read(entry));
           writtenDiskPaths.push(diskPath);
           writtenEntries.add(entry);
           attachmentCount += 1;
@@ -1579,7 +1577,7 @@ async function importDocumentArchive(
         if (diskPath === null) validation('Unsafe attachment destination');
         if (notesLocalRuntime().exists(diskPath)) filesystem(`File exists: ${diskPath}`);
         const bytes = await attachmentBudget.read(value.entry);
-        writeEntryToDisk(value.entry, diskPath, bytes);
+        await writeEntryToDisk(diskPath, bytes);
         written.push(diskPath);
       }
     }

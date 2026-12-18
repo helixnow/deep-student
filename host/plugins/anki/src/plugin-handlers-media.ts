@@ -37,6 +37,7 @@ export function createMediaHandlers(rt: AnkiPluginRuntime): Record<string, Comma
         const { path: target } = args as { path: string };
         const mediaRoot = ankiMediaDirectory(ctx);
         try {
+          await ankiLocalRuntime().readyForMedia?.();
           return await readAnkiMediaIn(mediaRoot, target);
         } catch (error) {
           if (isAppErrorValue(error)) throw new CommandError(error);
@@ -92,15 +93,17 @@ export function createMediaHandlers(rt: AnkiPluginRuntime): Record<string, Comma
           );
         }
 
-        try {
-          ctx.backendEvents.emit('fsrs://changed', {
-            source: 'user',
-            action: 'import',
-            documentId: result.documentId,
-            entityIds: result.cardIds,
-          });
-        } catch (error) {
-          ctx.logger.warn(`[apkg_import] Failed to emit fsrs://changed after import: ${messages(error)}`);
+        if (result.importedCards > 0) {
+          try {
+            ctx.backendEvents.emit('fsrs://changed', {
+              source: 'user',
+              action: 'import',
+              documentId: result.documentId,
+              entityIds: result.cardIds,
+            });
+          } catch (error) {
+            ctx.logger.warn(`[apkg_import] Failed to emit fsrs://changed after import: ${messages(error)}`);
+          }
         }
         return serializeApkgImportResult(result);
       },

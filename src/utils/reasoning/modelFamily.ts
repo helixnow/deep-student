@@ -258,6 +258,7 @@ export function isForcedThinkingModelId(modelId: unknown): boolean {
   if (id.includes('gemini-2.5') && id.includes('pro')) return true;
   if (isClaudeAlwaysOnModelId(id)) return true;
   if (id.includes('codex') || id.includes('gpt-oss')) return true;
+  if (/(?:^|[/_-])gpt-6\.3-astra(?:[.\-_/]|$)/.test(id)) return true;
   if (/(?:^|[/_-])o[134](?:[.\-_/]|$)/.test(id)) return true;
   if (/gpt-5(?:\.[0-9]+)?-pro(?:[.\-_/]|$)/.test(id)) return true;
   if (isKimiK3OrLaterModelId(id)) return true;

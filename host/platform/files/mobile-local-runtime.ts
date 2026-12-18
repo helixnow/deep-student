@@ -1,6 +1,7 @@
 import type { LocalFs as ProviderFiles } from '../../plugins/sync-providers/src/local-fs.ts';
 import { handleZipSink } from '../../plugins/sync-providers/src/local-fs.ts';
 import { ZipWriter } from '../zip/core/index.ts';
+import { enclosedZipPath, zipUnixMode } from '../zip/core/format.ts';
 /**
  * Mobile implementation of the synchronous local-runtime ports used by `vfs`, `vfs-repos`, `notes`,
  * `qbank`, `anki`, `sync` and `chat`.
@@ -10,11 +11,11 @@ import { ZipWriter } from '../zip/core/index.ts';
  * virtual tree:
  *
  * - the tree indexes disk-backed File snapshots in the background on plugin startup (`slots/`, `notes_assets/`,
- *   `chat_v2_temp/`, `chat_v2_artifacts/`, `textbooks/`, `recovery/`, `tmp/`, `attachments/`);
+ *   `chat_v2_temp/`, `chat_v2_artifacts/`, `textbooks/`, `attachments/`);
  * - every synchronous probe (`exists`, `isFile`, `isDir`, `fileLen`, `readFileSync`/`readBytes`,
  *   `readText`, `readDir`, `stat`, ...) is answered from that tree without touching the network;
- * - every mutation updates the tree first and then flushes to OPFS asynchronously, so command
- *   results do not wait for storage while the bytes still survive a reload.
+ * - synchronous mutations are queued in order. Chat waits for the specific files it publishes
+ *   before returning their locators. Unrelated background writes remain best-effort.
  *
  * Portability: this file must stay free of `node:*` imports — `scripts/portability/scan.mjs
  * --profile host/profiles/mobile.json` includes it through each plugin's `mobile.ts` entry.
@@ -24,7 +25,7 @@ import { ZipWriter } from '../zip/core/index.ts';
  * previous default ports, so those commands keep their explicit degradation.
  */
 import type { Context } from '@deepseek-ai/cordis';
-import type { DirEntry, FilesService, FileKind, LocalFileSnapshot } from './api.ts';
+import { FileError, type DirEntry, type FilesService, type FileKind, type LocalFileRef, type LocalFileSnapshot, type WalkEntry } from './api.ts';
 import { isVirtualUri } from '../storage/file-names.ts';
 import type { LocalRuntime as VfsLocalRuntime, LocalStats as VfsLocalStats, LocalBigStats as VfsLocalBigStats,
   LocalDirent as VfsLocalDirent, LocalAsyncHandle as VfsLocalAsyncHandle, LocalPath as VfsLocalPath } from '../../plugins/vfs/src/local-runtime.ts';
@@ -234,6 +235,8 @@ export class MobileLocalRuntime {
   private readonly log?: MobileLocalRuntimeOptions['log'];
   private readonly readBundledText?: (name: string) => string;
   private readonly nodes = new Map<string, Node>();
+  /** Indexed by node so a replacement at the same path cannot inherit an old write. */
+  private readonly pendingWrites = new WeakMap<Node, Promise<void>>();
   /** Paths mutated while hydration was running: the OPFS scan must not overwrite them. */
   private readonly locallyWritten = new Set<string>();
   private readonly handles = new Map<number, OpenHandle>();
@@ -279,7 +282,9 @@ export class MobileLocalRuntime {
     for (const part of path.split('/')) {
       if (part === '') continue;
       current = current === '/' ? `/${part}` : `${current}/${part}`;
-      if (!this.nodes.has(current)) this.nodes.set(current, { kind: 'directory', mtimeMs: Date.now() });
+      const existing = this.nodes.get(current);
+      if (existing?.kind === 'file') throw ENOTDIR(current);
+      if (!existing) this.nodes.set(current, { kind: 'directory', mtimeMs: Date.now() });
     }
   }
 
@@ -294,19 +299,29 @@ export class MobileLocalRuntime {
   private setFile(path: string, data: Content, localMutation = true): FileNode {
     this.ensureDirs(dirname(path));
     const existing = this.nodes.get(path);
+    if (existing?.kind === 'directory') throw EISDIR(path);
     this.preserveReaders(existing);
     const mtimeMs = existing?.mtimeMs ?? Date.now();
     const node: FileNode = { kind: 'file', readers: 0, data, mtimeMs: data instanceof Uint8Array ? mtimeMs : data.modifiedMs };
     this.nodes.set(path, node);
-    if (localMutation) this.locallyWritten.add(path);
+    if (localMutation) this.markChanged(path);
     return node;
   }
 
-  private async releasePersistedBytes(path: string, node: FileNode): Promise<void> {
+  private async releasePersistedBytes(path: string, node: FileNode, ref?: LocalFileRef): Promise<void> {
     const files = this.service;
-    if (!files?.openLocalSnapshot || this.nodes.get(path) !== node) return;
-    const snapshot = await files.openLocalSnapshot(path);
-    if (this.nodes.get(path) === node) node.data = snapshot;
+    if (this.nodes.get(path) !== node) return;
+    try {
+      const snapshot = ref ? await ref.openSnapshot() : await files?.openLocalSnapshot?.(path);
+      if (!snapshot) return;
+      if (this.nodes.get(path) === node) {
+        node.data = snapshot;
+        node.mtimeMs = snapshot.modifiedMs;
+      }
+    } catch (error) {
+      // Persistence already succeeded. Retain the in-memory bytes if the optional snapshot fails.
+      this.log?.warn(`mobile local runtime could not open snapshot for ${path}: ${String(error)}`);
+    }
   }
 
   private node(path: string): Node {
@@ -339,12 +354,15 @@ export class MobileLocalRuntime {
     return names.sort();
   }
 
-  /** Synchronous OPFS flush; writes are ordered and failures never undo the in-memory change. */
-  private enqueue(operation: () => Promise<void>): void {
-    if (this.service === undefined) return;
-    this.flushChain = this.flushChain.then(operation).catch((error: unknown) => {
+  /** Keep the queue usable after a failure, while exposing the original result to its owner. */
+  private enqueue(operation: (files: FilesService) => Promise<void>): Promise<void> | undefined {
+    const files = this.service;
+    if (!files) return;
+    const result = this.flushChain.then(() => operation(files));
+    this.flushChain = result.catch((error: unknown) => {
       this.log?.warn(`mobile local runtime flush failed: ${error instanceof Error ? error.message : String(error)}`);
     });
+    return result;
   }
 
   // ------------------------------------------------------------------ background hydration
@@ -364,6 +382,17 @@ export class MobileLocalRuntime {
 
   get isHydrated(): boolean { return this.hydrated; }
 
+  private markChanged(path: string): void {
+    if (!this.hydrated) this.locallyWritten.add(path);
+  }
+
+  private changedDuringHydration(path: string): boolean {
+    for (let current = path; ; current = dirname(current)) {
+      if (this.locallyWritten.has(current)) return true;
+      if (current === '/') return false;
+    }
+  }
+
   private async hydrate(): Promise<void> {
     const files = this.service;
     if (files === undefined) return;
@@ -380,18 +409,19 @@ export class MobileLocalRuntime {
     for (const root of roots) {
       try {
         if (!(await files.exists(root).catch(() => false))) continue;
+        if (this.changedDuringHydration(this.resolvePath(root))) continue;
         this.ensureDirs(this.resolvePath(root));
         for await (const entry of walkEntries(files, root)) {
           const path = this.resolvePath(entry.path);
+          if (this.changedDuringHydration(path)) continue;
           if (entry.kind === 'directory') {
             this.ensureDirs(path);
             continue;
           }
           if (entry.kind !== 'file') continue;
-          if (this.locallyWritten.has(path)) continue;
           try {
-            const content = files.openLocalSnapshot ? await files.openLocalSnapshot(entry.path) : await files.readBytes(entry.path);
-            if (!this.locallyWritten.has(path)) this.setFile(path, content, false);
+            const content = await (entry.openSnapshot?.() ?? files.openLocalSnapshot?.(entry.path) ?? files.readBytes(entry.path));
+            if (!this.changedDuringHydration(path)) this.setFile(path, content, false);
           } catch (error) {
             this.log?.warn(`mobile local runtime could not hydrate ${entry.path}: ${
               error instanceof Error ? error.message : String(error)}`);
@@ -403,6 +433,7 @@ export class MobileLocalRuntime {
       }
     }
     this.hydrated = true;
+    this.locallyWritten.clear();
   }
 
   // ------------------------------------------------------------------ synchronous file primitives
@@ -452,20 +483,23 @@ export class MobileLocalRuntime {
   }
 
   mkdirp(path: string): void {
-    this.ensureDirs(this.resolvePath(path));
     const target = this.resolvePath(path);
-    this.enqueue(async () => { await this.service?.mkdir(target, { recursive: true }); });
+    this.ensureDirs(target);
+    const result = this.enqueue(files => files.mkdir(target, { recursive: true }));
+    if (result) this.pendingWrites.set(this.dirNode(target), result);
   }
 
   writeBytes(path: string, bytes: Uint8Array, options?: { readonly exclusive?: boolean }): void {
     const target = this.resolvePath(path);
     if (options?.exclusive === true && this.nodes.has(target)) throw EEXIST(target);
-    const node = this.setFile(target, bytes.slice());
-    this.enqueue(async () => {
-      if (options?.exclusive) await this.service?.writeBytes(target, bytes, { createParents: true, exclusive: true });
-      else await this.service?.writeAtomic(target, bytes, { createParents: true });
+    const data = bytes.slice();
+    const node = this.setFile(target, data);
+    if (options?.exclusive && this.service) return this.publishExclusive(target, node, data);
+    const write = this.enqueue(async files => {
+      await files.writeAtomic(target, data, { createParents: true });
       await this.releasePersistedBytes(target, node);
     });
+    if (write) this.pendingWrites.set(node, write);
   }
 
   private writeDurableFile(path: string, bytes: Uint8Array, sha256?: string): Promise<void> {
@@ -492,7 +526,14 @@ export class MobileLocalRuntime {
         // The old node is visible to synchronous open() until durable publication completes.
         const old = this.nodes.get(target);
         if (old?.kind === 'file' && !(old.data instanceof Uint8Array)) old.data = readContent(old.data);
-        await service.writeAtomic(target, bytes, { createParents: true });
+        try {
+          await service.writeAtomic(target, bytes, { createParents: true });
+        } catch (error) {
+          // Older WebViews can create a new file but cannot move a temporary file into
+          // place. Never downgrade replacement, quota, permission or other I/O failures.
+          if (existing || !(error instanceof FileError) || error.kind !== 'UnsupportedOnPlatform') throw error;
+          await service.writeBytes(target, bytes, { createParents: true, exclusive: true });
+        }
       }
       const persisted = await service.stat(target);
       if (persisted.kind !== 'file' || persisted.size !== bytes.byteLength) throw new Error(`Mobile asset was not completely persisted: ${target}`);
@@ -528,7 +569,7 @@ export class MobileLocalRuntime {
     if (node.kind === 'directory') throw EISDIR(target);
     this.preserveReaders(this.nodes.get(target));
     this.nodes.delete(target);
-    this.locallyWritten.add(target);
+    this.markChanged(target);
     this.enqueue(async () => { await this.service?.rm(target, { force: true }); });
   }
 
@@ -538,28 +579,47 @@ export class MobileLocalRuntime {
     if (this.childNames(target).length > 0) throw ENOTEMPTY(target);
     this.preserveReaders(this.nodes.get(target));
     this.nodes.delete(target);
-    this.locallyWritten.add(target);
+    this.markChanged(target);
     this.enqueue(async () => { await this.service?.rm(target, { recursive: false, force: true }); });
+  }
+
+  private directoryEntries(target: string): [string, Node][] {
+    const prefix = target === '/' ? '/' : `${target}/`;
+    return [...this.nodes].filter(([key]) => key === target || key.startsWith(prefix));
   }
 
   removeDirAll(path: string): void {
     const target = this.resolvePath(path);
-    const prefix = target === '/' ? '/' : `${target}/`;
-    for (const key of [...this.nodes.keys()]) {
-      if (key === target || key.startsWith(prefix)) {
-        this.preserveReaders(this.nodes.get(key));
-        this.nodes.delete(key);
-        this.locallyWritten.add(key);
-      }
+    // The subtree may still be on disk only, or a snapshot read may already be in flight.
+    this.markChanged(target);
+    for (const [key, node] of this.directoryEntries(target)) {
+      this.preserveReaders(node);
+      this.nodes.delete(key);
     }
-    this.enqueue(async () => { await this.service?.rm(target, { recursive: true, force: true }); });
+    this.enqueue(files => files.rm(target, { recursive: true, force: true }));
+  }
+
+  /** A failed hard delete must leave the session's existing files usable for a retry. */
+  private removeChatDirectory(path: string): Promise<void> {
+    const target = this.resolvePath(path);
+    this.markChanged(target);
+    const result = this.enqueue(async files => {
+      const entries = this.directoryEntries(target);
+      for (const [, node] of entries) this.preserveReaders(node);
+      await files.rm(target, { recursive: true, force: true });
+      for (const [key, node] of entries) {
+        if (this.nodes.get(key) === node) this.nodes.delete(key);
+      }
+    });
+    if (!result) throw new Error('Mobile storage is unavailable');
+    return result;
   }
 
   removeForce(path: string): void {
     const target = this.resolvePath(path);
     this.preserveReaders(this.nodes.get(target));
     this.nodes.delete(target);
-    this.locallyWritten.add(target);
+    this.markChanged(target);
     this.enqueue(async () => { await this.service?.rm(target, { force: true }); });
   }
 
@@ -574,7 +634,7 @@ export class MobileLocalRuntime {
     if (node.kind === 'file') {
       this.preserveReaders(node);
       this.nodes.delete(target);
-      this.locallyWritten.add(target);
+      this.markChanged(target);
       this.enqueue(async () => { await this.service?.rm(target, { force: true }); });
       return;
     }
@@ -582,7 +642,7 @@ export class MobileLocalRuntime {
     if (this.childNames(target).length > 0) throw ENOTEMPTY(target);
     this.preserveReaders(this.nodes.get(target));
     this.nodes.delete(target);
-    this.locallyWritten.add(target);
+    this.markChanged(target);
     this.enqueue(async () => {
       await this.service?.rm(target, { recursive: false, force: options.force === true });
     });
@@ -594,8 +654,8 @@ export class MobileLocalRuntime {
     const node = this.nodes.get(source);
     if (node === undefined) throw ENOENT(source);
     this.ensureDirs(dirname(target));
-    this.locallyWritten.add(source);
-    this.locallyWritten.add(target);
+    this.markChanged(source);
+    this.markChanged(target);
     if (node.kind === 'directory') {
       const prefix = `${source}/`;
       const moves = [...this.nodes.entries()].filter(([key]) => key === source || key.startsWith(prefix));
@@ -603,7 +663,7 @@ export class MobileLocalRuntime {
       for (const [key, value] of moves) {
         this.preserveReaders(this.nodes.get(target + key.slice(source.length)));
         this.nodes.set(`${target}${key.slice(source.length)}`, value);
-        this.locallyWritten.add(`${target}${key.slice(source.length)}`);
+        this.markChanged(`${target}${key.slice(source.length)}`);
       }
     } else {
       this.preserveReaders(this.nodes.get(target));
@@ -709,6 +769,27 @@ export class MobileLocalRuntime {
     });
   }
 
+  private publishExclusive(target: string, node: FileNode, bytes: Uint8Array): void {
+    const result = this.enqueue(async files => {
+      try {
+        if (this.nodes.get(target) !== node) return;
+        const ref = await files.createLocalFileExclusive?.(target, bytes);
+        if (!ref) await files.writeBytes(target, bytes, { createParents: true, exclusive: true });
+        await this.releasePersistedBytes(target, node, ref);
+      } catch (error) {
+        if (this.nodes.get(target) === node) this.nodes.delete(target);
+        throw error;
+      } finally {
+        this.pendingWrites.delete(node);
+      }
+    });
+    if (!result) {
+      if (this.nodes.get(target) === node) this.nodes.delete(target);
+      throw new Error('Mobile storage is unavailable');
+    }
+    this.pendingWrites.set(node, result);
+  }
+
   statFd(fd: number) {
     const handle = this.handles.get(fd);
     if (handle === undefined) throw ioError('EBADF', 'EBADF: bad file descriptor, fstat');
@@ -808,6 +889,21 @@ export class MobileLocalRuntime {
       takeStagedUpload: uploadId => takeMobileStagedUpload(uploadId, tree),
     };
 
+    const waitForWrite = async (path: string): Promise<void> => {
+      const target = tree.resolvePath(path);
+      const node = tree.node(target);
+      if (!tree.service) throw new Error('Mobile storage is unavailable');
+      await tree.pendingWrites.get(node);
+      if (tree.nodes.get(target) !== node) throw ENOENT(target);
+    };
+
+    const loadPersistedFile = async (path: string): Promise<void> => {
+      const service = tree.service;
+      if (!service) throw new Error('Mobile storage is unavailable');
+      const target = tree.resolvePath(path);
+      tree.setFile(target, service.openLocalSnapshot ? await service.openLocalSnapshot(target) : await service.readBytes(target));
+    };
+
     const notes: NotesLocalRuntime = {
       exists: path => tree.exists(path),
       stat: path => stat(path) as NotesLocalStat,
@@ -818,16 +914,14 @@ export class MobileLocalRuntime {
       readDir: (path): NotesLocalDirEntry[] => tree.readDirKind(path),
       readBytes: path => tree.readBytes(path),
       writeBytes: (path, bytes, options) => tree.writeBytes(path, bytes, options),
-      async ensureAssetPersisted(path) {
-        const target = tree.resolvePath(path);
-        await tree.flushChain;
-        const service = tree.service;
-        if (!service) throw new Error('Mobile asset storage is unavailable');
-        const entry = await service.stat(target);
-        if (entry.kind !== 'file' || entry.size !== tree.fileLen(target)) {
-          throw new Error('Mobile asset was not completely persisted');
-        }
+      async prepareArchive(path) {
+        // exports/ can contain very large archives. Never scan it or hydrate the rest on boot.
+        const target = tree.resolvePath(path.trim());
+        if (!target.startsWith(tree.resolvePath('exports') + '/') || tree.exists(target)) return;
+        if (await tree.service?.exists(target)) await loadPersistedFile(target);
       },
+      writeDurableFile: (path, bytes) => tree.writeDurableFile(path, bytes),
+      ensureAssetPersisted: waitForWrite,
       mkdirp: path => tree.mkdirp(path),
       rmdir: path => tree.rmdir(path),
       unlink: path => tree.unlink(path),
@@ -848,7 +942,7 @@ export class MobileLocalRuntime {
       createWorkerPool: () => null,
       copyFileVerified: async (source, target) => {
         if (isVirtualUri(source)) unavailable(`copy ${source}`);
-        tree.copyFile(source, target);
+        await tree.writeDurableFile(target, tree.readBytes(source));
       },
       takeStagedUpload: uploadId => takeMobileStagedUpload(uploadId, tree),
     };
@@ -863,7 +957,7 @@ export class MobileLocalRuntime {
       openRead: (path): QbankLocalReadHandle => {
         const fd = tree.openFd(path, 'r');
         return {
-          size: () => tree.fileLen(path),
+          size: () => tree.statFd(fd).size,
           read: buffer => tree.readFd(fd, buffer, 0, buffer.byteLength, null),
           close: () => tree.closeFd(fd),
         };
@@ -886,6 +980,7 @@ export class MobileLocalRuntime {
     };
 
     const anki: AnkiLocalRuntime = {
+      readyForMedia: () => tree.startHydration(),
       exists: path => tree.exists(path),
       stat: path => stat(path) as AnkiLocalStat,
       lstat: path => stat(path) as AnkiLocalStat,
@@ -895,7 +990,17 @@ export class MobileLocalRuntime {
       writeText: (path, text) => tree.writeText(path, text),
       mkdirp: path => tree.mkdirp(path),
       rename: (from, to) => tree.rename(from, to),
-      remove: path => tree.removeForce(path),
+      remove(path) {
+        const target = tree.resolvePath(path);
+        const node = tree.nodes.get(target);
+        // 排他创建失败时节点已撤销，磁盘上的同名文件不归本次导入所有。
+        if (node?.kind !== 'file') return;
+        const pending = tree.pendingWrites.get(node);
+        if (!pending) tree.removeForce(target);
+        else void pending.then(() => {
+          if (tree.nodes.get(target) === node) tree.removeForce(target);
+        }, () => {});
+      },
       removeDir: path => tree.removeDirAll(path),
       readBundledText: name => {
         if (tree.readBundledText !== undefined) return tree.readBundledText(name);
@@ -903,6 +1008,10 @@ export class MobileLocalRuntime {
       },
       writeFile: (path, text) => tree.writeDurableFile(path, encodeUtf8(text)),
       async persistFile(path) {
+        const node = tree.fileNode(path);
+        const pending = tree.pendingWrites.get(node);
+        if (pending) return pending;
+        if (!(node.data instanceof Uint8Array)) return;
         const bytes = tree.readBytes(path);
         await tree.writeDurableFile(path, bytes, createHasherSync('SHA-256').update(bytes).digestHex());
       },
@@ -947,6 +1056,7 @@ export class MobileLocalRuntime {
     };
 
     const vfsRepos: VfsReposLocalRuntime = {
+      readyForAttachments: () => tree.startHydration(),
       platform: 'linux',
       exists: path => tree.exists(path),
       stat: path => stat(path) as VfsReposLocalStat,
@@ -971,7 +1081,7 @@ export class MobileLocalRuntime {
       openRead: (path): VfsReposLocalReadHandle => {
         const fd = tree.openFd(path, 'r');
         return {
-          size: () => tree.fileLen(path),
+          size: () => tree.statFd(fd).size,
           read: buffer => tree.readFd(fd, buffer, 0, buffer.byteLength, null),
           close: () => tree.closeFd(fd),
         };
@@ -988,6 +1098,31 @@ export class MobileLocalRuntime {
     };
 
     const chat: ChatLocalFs = {
+      readyForAttachments: () => tree.startHydration(),
+      waitForWrite,
+      zip(bytes) {
+        const archive = ZipArchiveReader.open(bytes);
+        return {
+          entryCount: archive.length,
+          inspectByIndex(index) {
+            const { entry } = archive.inspectEntry(index);
+            if (entry.flags & 1) throw new Error('Password required to decrypt file');
+            // Match resolvePath: OPFS treats both slash styles as path separators.
+            const name = entry.name.replaceAll('\\', '/');
+            return {
+              name, size: entry.declaredSize, compressedSize: entry.compressedSize,
+              isDirectory: name.endsWith('/'), enclosedName: enclosedZipPath(name, true),
+              unixMode: zipUnixMode(entry.versionMadeBy, entry.externalAttributes),
+            };
+          },
+          readByIndex(index, maxBytes) {
+            const expected = archive.entry(index).declaredSize;
+            const data = archive.readEntry(index, Math.min(expected, maxBytes), inflateRaw);
+            if (data.length !== expected) throw new Error('ZIP entry size mismatch');
+            return data;
+          },
+        };
+      },
       platform: 'linux',
       homeDir: () => tree.dataDir,
       exists: path => tree.exists(path),
@@ -1002,33 +1137,73 @@ export class MobileLocalRuntime {
       openRead: (path): ChatLocalReadHandle => {
         const fd = tree.openFd(path, 'r');
         return {
-          size: () => tree.fileLen(path),
+          size: () => tree.statFd(fd).size,
           read: buffer => tree.readFd(fd, buffer, 0, buffer.byteLength, null),
           close: () => tree.closeFd(fd),
         };
       },
-      openExclusive: (path): ChatLocalWriteHandle => {
-        const fd = tree.openFd(path, 'wx');
+      openExclusive: (path, expectedSize): ChatLocalWriteHandle => {
+        // A staged disk file arrives in chunks. Its length has already been bounded and hashed.
+        // Reserve once so every append does not copy the entire previous file.
+        const target = tree.resolvePath(path);
+        if (tree.exists(target)) throw EEXIST(target);
+        const bytes = new Uint8Array(expectedSize);
+        let written = 0;
+        let closed = false;
+        const node = tree.setFile(target, bytes.subarray(0, 0));
         return {
-          write: bytes => { tree.writeFd(fd, bytes, 0, bytes.byteLength); },
-          close: () => tree.closeFd(fd),
+          write(chunk) {
+            if (closed) throw ioError('EBADF', 'Cannot write to a closed attachment');
+            if (written + chunk.length > bytes.length) throw new Error('Attachment source changed while it was being staged');
+            bytes.set(chunk, written);
+            written += chunk.length;
+            node.data = bytes.subarray(0, written);
+          },
+          close() {
+            if (closed) return;
+            closed = true;
+            if (tree.nodes.get(target) !== node) return;
+            if (written !== expectedSize) {
+              tree.nodes.delete(target);
+              return;
+            }
+            tree.publishExclusive(target, node, bytes);
+          },
         };
       },
       mkdirp: path => tree.mkdirp(path),
       mkdirExclusive: path => {
         const target = tree.resolvePath(path);
         if (tree.exists(target)) return false;
-        tree.mkdirp(target);
+        if (!tree.service) throw new Error('Mobile storage is unavailable');
+        tree.ensureDirs(target);
+        const node = tree.dirNode(target);
+        const result = tree.enqueue(async files => {
+          try { await files.mkdir(target, { recursive: false }); }
+          catch (error) {
+            if (tree.nodes.get(target) === node) tree.nodes.delete(target);
+            throw error;
+          }
+        });
+        if (result) tree.pendingWrites.set(node, result);
         return true;
       },
       writeTextIgnoring: (path, text) => {
         try { tree.writeText(path, text); return true; }
         catch { return false; }
       },
-      writeText: (path, text) => tree.writeText(path, text),
+      writeText: (path, text) => tree.writeDurableFile(path, encodeUtf8(text)),
       unlink: path => tree.unlink(path),
-      removeForce: path => tree.removeForce(path),
-      removeDirForce: path => tree.removeDirAll(path),
+      removeForce(path) {
+        const target = tree.resolvePath(path);
+        const node = tree.nodes.get(target);
+        if (!node) return;
+        // A scan can reject the new file before its queued exclusive create has started.
+        // Discard that reservation without touching an unindexed file on disk.
+        if (node.kind === 'file' && tree.pendingWrites.has(node)) tree.nodes.delete(target);
+        else tree.removeForce(target);
+      },
+      removeDirForce: path => tree.removeChatDirectory(path),
     };
 
     const providerFiles: ProviderFiles = {
@@ -1105,11 +1280,7 @@ export class MobileLocalRuntime {
     return {
       vfs, notes, qbank, anki, sync, providerFiles, vfsRepos, chat,
       flushPending: () => tree.flushChain,
-      async loadPersistedFile(path) {
-        if (!tree.service) throw new Error('Mobile storage is unavailable');
-        const target = tree.resolvePath(path);
-        tree.setFile(target, tree.service.openLocalSnapshot ? await tree.service.openLocalSnapshot(target) : await tree.service.readBytes(target));
-      },
+      loadPersistedFile,
     };
   }
 
@@ -1123,9 +1294,8 @@ export class MobileLocalRuntime {
   }
 }
 
-/** Wraps `walk` because `FilesService.walk` is an async iterable, not a promise. */
-async function* walkEntries(files: FilesService, root: string) {
-  yield* files.walk(root, { includeDirectories: true });
+function walkEntries(files: FilesService, root: string): AsyncIterable<WalkEntry & Partial<LocalFileRef>> {
+  return files.walkLocal?.(root) ?? files.walk(root, { includeDirectories: true });
 }
 
 /** `unified_file_manager::classify_path` without the node-only canonicalisation. */

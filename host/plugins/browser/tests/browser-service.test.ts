@@ -312,6 +312,15 @@ describe('browser runtime service (service.rs state machine)', () => {
       .toEqual({ ok: true, direction: 'down', amount: 3, ref: null });
   });
 
+  it('uses the observed document title before a title event, without mixing different pages', async () => {
+    const { service, surface } = harness();
+    const opened = await service.openSession({ url: OPEN_URL });
+    surface.snapshot = async () => ({ tree: 'link', url: OPEN_URL, title: 'Example Domain' });
+    expect((await service.snapshot(opened.id, null)).title).toBe('Example Domain');
+    surface.snapshot = async () => ({ tree: 'link', url: 'https://elsewhere.test/', title: 'Different page' });
+    expect((await service.snapshot(opened.id, null)).title).toBe('');
+  });
+
   it('rolls back a blocked page-initiated navigation and emits blocked', async () => {
     const { service, surface, events } = harness();
     const opened = await service.openSession({ url: OPEN_URL });

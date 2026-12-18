@@ -35,6 +35,8 @@ import { createMcpConnectionTester, McpManageToolExecutor, McpProposeToolExecuto
   from './src/tools/mcp-tool-executors.ts';
 import { SkillMarketInstallToolExecutor, SkillMarketReadToolExecutor, type SkillMarketToolDeps }
   from './src/tools/skill-market-tool-executors.ts';
+import { DesktopController } from './src/desktop/controller.ts';
+import { desktopBinding } from './src/desktop/contract.ts';
 import { WorkbenchChatToolExecutor, workbenchGateEnvironment } from './src/tools/workbench-chat-executor.ts';
 import { ConnectorChatToolExecutor } from './src/tools/connector-chat-executor.ts';
 import { FetchChatToolExecutor } from './src/tools/fetch-chat-executor.ts';
@@ -169,6 +171,7 @@ function commandErrorText(error: unknown): string {
 class ToolingService extends Service implements AgentToolsService {
   _ctx: Context;
   _executors: AgentToolExecutorRegistry;
+  desktop?: DesktopController;
 
   constructor(ctx: Context) {
     super(ctx, 'agentTools');
@@ -212,7 +215,7 @@ export default definePlugin({
   meta: {
     id: 'dstu.agent-skills', lane: 'L07-agent-skills-ptc',
     commands: [
-      'skill_probe_requires', 'skill_list_directories', 'skill_list_package_files', 'skill_read_file',
+      'desktop_control', 'skill_probe_requires', 'skill_list_directories', 'skill_list_package_files', 'skill_read_file',
       'skill_create', 'skill_update', 'skill_delete', 'skill_import_zip',
       'skill_tap_catalog', 'skill_tap_install', 'skill_export_tap',
       'skill_market_search', 'skill_market_skill_detail', 'skill_market_verify', 'skill_market_download_and_scan',
@@ -243,6 +246,26 @@ export default definePlugin({
       ctx, packages, taps, market, updates, usageDb, desktopVirtualZipReader, saveSetting,
     );
     const tooling = new ToolingService(ctx);
+    const native = desktopBinding();
+    if (native) {
+      const desktop = new DesktopController(native, state => {
+        ctx.backendEvents.emitTo({ kind: 'Window', label: 'main' }, 'desktop-access-changed', state);
+      });
+      tooling.desktop = desktop;
+      tooling.registerToolExecutors([desktop]);
+      ctx.effect(() => () => desktop.stop());
+      ctx.inject(['chatSession'], scope => {
+        const hook = scope.chatSession.registerEmergencyCancelHook({
+          cancelForEmergencyStop() { desktop.stop(); return 0; },
+        });
+        scope.effect(() => () => hook.dispose());
+      });
+    }
+    ctx.commands.register<Commands['desktop_control']['args']>('desktop_control', async ({ sessionId, request }, call) => {
+      if (!tooling.desktop) throw new CommandError('unsupported');
+      try { return await tooling.desktop.control(call.source, sessionId, request, call.signal); }
+      catch (error) { throw new CommandError(commandErrorText(error)); }
+    });
     const mcpTester = createMcpConnectionTester({ testStdio, testSse, testHttp, testWebSocket, testStreamableHttpRmcp },
       (level, message) => ctx.log.logger('dstu_mcp::mcp::test_helpers')[level](message));
     const mcpToolDeps: McpToolExecutorDeps = {

@@ -335,11 +335,15 @@ async function loadGradingInputs(host: GradingHost, request: QbankGradingRequest
     : host.questions.getSubmissions(host.db, request.question_id, 5);
   const imageAnswer = currentSubmission === null ? null
     : parseImageAnswerEnvelope(currentSubmission.user_answer);
-  const answerImages = imageAnswer === null ? [] : fetchImageAnswerContents(
-    { db: host.db, blobsDir: host.blobsDir, vfsRepo: host.images }, imageAnswer);
   const context = GradingContext.fromQuestion(question);
   context.materials = question.materials ?? [];
   context.applySnapshots(questionSnapshot, materialSnapshot);
+  if (imageAnswer || context.question_images.length || context.materials.some(material => material.images.length)) {
+    const ready = host.images.attachments.readyForRead?.();
+    if (ready) await ready;
+  }
+  const answerImages = imageAnswer === null ? [] : fetchImageAnswerContents(
+    { db: host.db, blobsDir: host.blobsDir, vfsRepo: host.images }, imageAnswer);
   context.images = fetchContextImages(
     { db: host.db, blobsDir: host.blobsDir, vfsRepo: host.images },
     context.materials, context.question_images);

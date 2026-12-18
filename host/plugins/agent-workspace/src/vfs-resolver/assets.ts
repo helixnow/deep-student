@@ -3,12 +3,12 @@ import type { SqlExecutor } from '../../../../platform/storage/api.ts';
 import type { VfsReposService } from '../../../vfs-repos/api.ts';
 import type { DocsService } from '../../../media/api.ts';
 import { rustTrim } from '../../../../platform/util/index.ts';
-import { fileExtractedTextRow, imageOcrTextRow, pdfFileRow } from '../../repository/vfs-resolver-repository.ts';
+import { fileExtractedTextRow, pdfFileRow } from '../../repository/vfs-resolver-repository.ts';
 import { buildPdfMetaBlock, formatPdfPagesText, formatPdfTextWithPageMarkers,
   formatPdfPageText, parsePreviewJson, resolveMultimodalPages,
   MULTIMODAL_BUDGET_MAX_PAGES } from './pdf.ts';
-import { debugLog, escapeXmlAttr, escapeXmlContent, imageBlock, inferMediaTypeFromName,
-  parseOcrPagesJson, resolveImageInjectModes, resolvePdfInjectModes, textBlock,
+import { debugLog, escapeXmlAttr, escapeXmlContent,
+  parseOcrPagesJson, resolvePdfInjectModes, textBlock,
   type ContentBlock, type VfsResolverLogger, type VfsResourceRef } from './model.ts';
 
 export interface VfsResolverServices {
@@ -20,50 +20,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Rust ignores metadata lookup errors when choosing image MIME, but logs content errors. */
-function hasCompressedImage(db: SqlExecutor, blobsDir: string, sourceId: string,
-  services: VfsResolverServices): boolean {
-  try {
-    const file = services.vfsRepo.files.getFile(db, sourceId);
-    if (file?.compressedBlobHash == null || file.compressedBlobHash === file.blobHash) return false;
-    return services.vfsRepo.blobs.getBlobPath(db, blobsDir, file.compressedBlobHash) !== null;
-  } catch {
-    return false;
-  }
-}
-
-export function resolveImage(db: SqlExecutor, blobsDir: string, ref: VfsResourceRef,
-  isMultimodal: boolean, logger: VfsResolverLogger, services: VfsResolverServices): ContentBlock[] {
-  const [includeImage, includeOcr, downgraded] = resolveImageInjectModes(ref.injectModes?.image, isMultimodal);
-  const blocks: ContentBlock[] = [];
-  if (downgraded) {
-    blocks.push(textBlock('<system_note>模型不支持图片输入，已自动降级为 OCR 文本注入。</system_note>'));
-  }
-  if (includeImage) {
-    const compressed = hasCompressedImage(db, blobsDir, ref.sourceId, services);
-    try {
-      const content = services.vfsRepo.files.getContent(db, blobsDir, ref.sourceId);
-      if (content !== null) {
-        blocks.push(imageBlock(compressed ? 'image/jpeg' : inferMediaTypeFromName(ref.name), content));
-      } else {
-        logger.warn(`[VfsResolver] Image content not found: ${ref.sourceId}`);
-      }
-    } catch (error) {
-      logger.warn(`[VfsResolver] Failed to get image ${ref.sourceId}: ${errorMessage(error)}`);
-    }
-  }
-  if (includeOcr) {
-    const ocr = imageOcrTextRow(db, ref.sourceId);
-    if (ocr !== null && rustTrim(ocr) !== '') {
-      blocks.push(textBlock(`<image_ocr name="${escapeXmlAttr(ref.name)}">${escapeXmlContent(ocr)}</image_ocr>`));
-    }
-  }
-  if (blocks.length === 0) {
-    logger.warn(`[VfsResolver] Image ${ref.sourceId} produced no content blocks (image=${includeImage}, ocr=${includeOcr})`);
-    return [textBlock(`[图片加载失败: ${ref.name}]`)];
-  }
-  return blocks;
-}
+export { resolveImage } from './image.ts';
 
 /** `resolve_file` / `resolve_pdf_fallback`: separate repository failures from parser failures. */
 async function parseFileFallback(db: SqlExecutor, blobsDir: string, ref: VfsResourceRef,

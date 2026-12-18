@@ -71,7 +71,7 @@ function chatLogger(ctx: Context): ChatLogger {
   };
 }
 
-/** 平台差异部分：桌面入口注入 `node:fs` / `node:os` 同步端口，移动端入口不注入（AGENTS.md 发现与附件暂存降级）。 */
+/** 平台差异部分：桌面入口注入 `node:fs` / `node:os` 同步端口，移动端入口注入 OPFS 文件视图和会话目录。 */
 export interface ChatPluginOptions {
   platforms?: readonly PluginPlatform[];
   /** `() => port` 在 apply 时求值并安装；缺省用无本地文件系统的端口。 */

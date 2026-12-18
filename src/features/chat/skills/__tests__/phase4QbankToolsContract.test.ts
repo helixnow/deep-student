@@ -30,6 +30,12 @@ function instructionsFor(name: string): string {
 }
 
 describe('phase 4 qbank tool contracts', () => {
+  it.each(['builtin-qbank_create_question', 'builtin-qbank_update_question'])('%s exposes image roles for practice and solutions', name => {
+    expect(getTool(name).inputSchema.properties.images).toMatchObject({
+      items: { required: ['id'], properties: { role: { enum: ['question', 'material', 'option', 'source', 'answer'] } } },
+    });
+  });
+
   it('keeps every allowed tool backed by one embedded schema', () => {
     const embeddedNames = qbankToolsSkill.embeddedTools?.map((tool) => tool.name) ?? [];
 

@@ -19,7 +19,7 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, powerMonitor, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, powerMonitor, session, shell } from 'electron';
 import { diagnosticRecord } from '../host/platform/log/incidents.ts';
 import type { BackendEvent } from '../host/kernel/protocol.ts';
 import { createAppLifecycle, type AppLifecycle } from './app-lifecycle.ts';
@@ -262,6 +262,27 @@ function eventPayloadJson(event: BackendEvent, log: (message: string) => void): 
   }
 }
 
+const desktopStopKey = 'CommandOrControl+Shift+F12';
+let desktopOwner: string | null = null;
+let ownsStopKey = false;
+
+function updateDesktopOwner(runtime: ShellRuntime, owner: string | null): void {
+  if (desktopOwner === owner) return;
+  desktopOwner = owner;
+  if (ownsStopKey) globalShortcut.unregister(desktopStopKey);
+  ownsStopKey = false;
+  if (owner) {
+    try { ownsStopKey = globalShortcut.register(desktopStopKey, () => stopDesktop(runtime)); }
+    catch { log('[desktop] emergency shortcut unavailable'); }
+  }
+}
+function stopDesktop(runtime: ShellRuntime): void {
+  if (!desktopOwner) return;
+  const sessionId = desktopOwner;
+  void invokeHostCommand(runtime, 'desktop_control', { sessionId, request: { op: 'stop' } })
+    .catch(() => log('[desktop] Host unavailable during stop'));
+}
+
 function createHostSupervisor(
   runtime: ShellRuntime,
   scopes: ShellScopes,
@@ -285,11 +306,16 @@ function createHostSupervisor(
   const ocrHelper = app.isPackaged
     ? join(process.resourcesPath, '..', 'MacOS', 'dstu-system-ocr')
     : join(repoRoot, 'electron', '.build', 'dstu-system-ocr');
+  const desktopFile = process.platform === 'win32' ? 'dstu-desktop.exe' : 'dstu-desktop';
+  const desktopHelper = app.isPackaged
+    ? join(process.resourcesPath, ...(process.platform === 'darwin' ? ['..', 'MacOS'] : []), desktopFile)
+    : join(repoRoot, 'electron', '.build', desktopFile);
   const host = new HostSupervisor({
     entry,
     // Host 的 CapabilityAcl 从这里加载 capabilities/ 与 permissions/；打包后位于 app/resources/app。
     // RUST-FIX(RF-W06-safe-mode): 把 --safe-mode 交给 Host，供 W01 拒绝社区安装/启用/重载。
     args: [`--tauri-dir=${tauriDir}`, ...(safeMode ? [SAFE_MODE_ARG] : []),
+      ...(!safeMode && existsSync(desktopHelper) ? [`--desktop-helper=${desktopHelper}`] : []),
       ...(process.platform === 'darwin' && existsSync(ocrHelper) ? [`--system-ocr-helper=${ocrHelper}`] : [])],
     handshake: {
       appDataDir,
@@ -300,6 +326,14 @@ function createHostSupervisor(
     } as ConstructorParameters<typeof HostSupervisor>[0]['handshake'],
     onEvent: (event) => {
       const payloadJson = eventPayloadJson(event, log);
+      if (event.event === 'desktop-access-changed') {
+        const state = event.payload as { sessionId?: string } | null;
+        updateDesktopOwner(runtime, state?.sessionId ?? null);
+        if (state) {
+          runtime.emitTo(event.target, event.event, JSON.stringify({ ...state, stopShortcut: ownsStopKey }));
+          return;
+        }
+      }
       if (event.event === 'host://plugin-profile-failed') {
         const payload = (event.payload ?? {}) as { profile?: unknown; error?: unknown };
         const profile = typeof payload.profile === 'string' ? payload.profile : '(unknown profile)';
@@ -334,7 +368,11 @@ function createHostSupervisor(
     },
     // Host 握手就绪后对齐默认用户态策略（若插件未在启动期显式锁定）；Host 退出时立即恢复 fail-closed 锁定态。
     onReady: () => agentGuard.unlockForHostReady(),
-    onProcessExit: () => agentGuard.lockdown(),
+    onProcessExit: () => {
+      if (desktopOwner) runtime.emitTo({ kind: 'Window', label: 'main' }, 'desktop-access-changed', 'null');
+      updateDesktopOwner(runtime, null);
+      agentGuard.lockdown();
+    },
     // RUST-FIX(RF-W06-startup-recovery): 启动台账在每次 Host 启动前置 pending。
     onStartAttempt: () => recovery.beginStart(),
     onUnexpectedExit: () => recovery.unexpectedExit(),
@@ -470,6 +508,19 @@ function installSessionHandlers(
 function openMainWindow(runtime: ShellRuntime, url?: string): ShellWindow {
   const mainConfig = config.windows[0] ?? {};
   const main = runtime.windows.create({ ...mainConfig, label: mainConfig.label ?? 'main', ...(url === undefined ? {} : { url }) });
+
+  const stopSharing = () => stopDesktop(runtime);
+  main.webContents.on('did-start-navigation', details => {
+    if (details.isMainFrame && !details.isSameDocument) stopSharing();
+  });
+  main.webContents.on('render-process-gone', stopSharing);
+  powerMonitor.on('lock-screen', stopSharing);
+  powerMonitor.on('suspend', stopSharing);
+  main.webContents.once('destroyed', () => {
+    powerMonitor.off('lock-screen', stopSharing);
+    powerMonitor.off('suspend', stopSharing);
+    stopSharing();
+  });
 
   // 开发版把页面的 warning/error 输出到终端，便于排查（Tauri dev 中这些只在 Web Inspector 可见）。
   if (debug) {

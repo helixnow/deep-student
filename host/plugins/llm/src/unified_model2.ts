@@ -6,6 +6,7 @@ import { LATEX_OUTPUT_BRIEF, type LlmAdapterService, type LlmCodexAuthService } 
 import type { ApiConfig, LLMManager, LlmUnifiedModel2, Model2HistoryMessage, StandardModel2Output } from '../api.ts';
 import { requestAdapterForConfig } from './adapters/registry.ts';
 import { applyReasoningConfig } from './question_authoring.ts';
+import { toolMessageContent } from './model2_messages.ts';
 import { applyGenerationParams } from './generation.ts';
 import { resolveQuirks } from './provider_quirks.ts';
 import { ensureOfficialDeepseekV4ReasoningPassback } from './passback.ts';
@@ -74,7 +75,7 @@ function historyMessage(config: ApiConfig, message: Model2HistoryMessage): JsonO
   }
   if (message.role === 'tool') {
     return message.tool_result == null ? { role: 'assistant', content: message.content }
-      : { role: 'tool', tool_call_id: message.tool_result.call_id, content: message.content };
+      : { role: 'tool', tool_call_id: message.tool_result.call_id, content: toolMessageContent(config, message) };
   }
   return { role: message.role, content: message.content };
 }

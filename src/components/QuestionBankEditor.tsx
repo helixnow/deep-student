@@ -35,6 +35,7 @@ import {
   parseNumericInput,
   encodeImageAnswerUserAnswer,
   isAnswerQuestionImage,
+  normalizeQuestionImageRole,
   isSubjectiveQuestionType,
   parseImageAnswerEnvelope,
   IMAGE_ANSWER_MAX_IMAGES,
@@ -521,7 +522,8 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   useEffect(() => {
     let cancelled = false;
     const allImages = currentQuestion?.images ?? [];
-    const eligibleImages = allImages.filter((img) => canRevealAnswerImages || !isAnswerQuestionImage(img));
+    const eligibleImages = allImages.filter((img) =>
+      normalizeQuestionImageRole(img.role) !== 'source' && (canRevealAnswerImages || !isAnswerQuestionImage(img)));
     if (eligibleImages.length === 0) return;
 
     const loadImages = async () => {
@@ -1374,6 +1376,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
                 canSubmit={canSubmit}
                 isSubmitting={isSubmitting}
                 questionImageUrls={questionImageUrls}
+                canRevealAnswerImages={canRevealAnswerImages}
                 questionTransitionStyle={questionTransitionStyle}
                 structuredAnswerSummaryNode={structuredAnswerSummaryNode}
                 browsePracticeButton={browsePracticeButton}
@@ -1499,6 +1502,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
             canSubmit={canSubmit}
             isSubmitting={isSubmitting}
             questionImageUrls={questionImageUrls}
+            canRevealAnswerImages={canRevealAnswerImages}
             questionTransitionStyle={questionTransitionStyle}
             structuredAnswerSummaryNode={structuredAnswerSummaryNode}
             browsePracticeButton={browsePracticeButton}

@@ -11,6 +11,7 @@ export {
   blocksToContent, escapeXmlAttr, escapeXmlContent, imageBlock, inferMediaTypeFromName, textBlock,
   type ContentBlock,
 } from './src/vfs-resolver/model.ts';
+export { resolveImage } from './src/vfs-resolver/image.ts';
 export {
   resolveEssay, resolveInsightCard, resolveMindmap, resolveNote, resolveTranslation,
 } from './src/vfs-resolver/resources.ts';
@@ -34,6 +35,7 @@ export { WorkspaceInjector, InjectionThrottle, MAX_INJECTED_MESSAGE_CHARS } from
 export {
   effectiveRuntimeRootId, explicitRuntimeRootIdFromArgs, normalizeRuntimeRelativePath, safeSessionDir, sha256Hex,
 } from './src/runtime-path-values.ts';
+export { createMobileSessionRoots } from './src/runtime-paths.mobile.ts';
 export type { AuthorizedRootRisk } from './src/runtime-path-values.ts';
 
 /** Approval-scope values: pure classification / scope keys / shell guard (no filesystem access). */

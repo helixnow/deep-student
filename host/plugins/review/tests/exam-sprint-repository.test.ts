@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
 import review from '../index.ts';
@@ -11,6 +11,7 @@ import { mistakesFixture } from './storage.ts';
 const fixtures: ReturnType<typeof mistakesFixture>[] = [];
 const hosts: Awaited<ReturnType<typeof createTestHost>>[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const host of hosts.splice(0)) await host.dispose();
   for (const fixture of fixtures.splice(0)) fixture.dispose();
 });
@@ -120,6 +121,49 @@ describe('Sprint SQL against migration schemas', () => {
     expect(svc.getCardState(stateId)).toEqual(before);
   });
 
+  it('ranks occlusions without reading playback data and resolves sources only for the final sprint', async () => {
+    const { db, vfs, storage } = setup();
+    seedCard(db, 'template', 'note');
+    db.exec(`UPDATE fsrs_card_states SET suspended = 1;
+      WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 40)
+      INSERT INTO anki_cards (id, task_id, front, back, text, extra_fields_json, source_type, source_id)
+      SELECT printf('oc_%02d', x), 'task_template', 'Question ' || x, 'Answer ' || x, 'Hint',
+        '{"Masks":"[1]","Image":"diagram.png","Back":"Custom"}', 'note', 'note_' || x FROM n;
+      INSERT INTO fsrs_card_states (id, anki_card_id, state, due_ms, reps, stability, difficulty, created_at, updated_at)
+      SELECT 'state_' || id, id, 2, 0, 1, 5, 4, '2026-01-01', '2026-01-01'
+      FROM anki_cards WHERE id != 'template';`);
+    vfs.exec(`INSERT INTO vfs_anchor_edges (
+      edge_id, source_kind, source_resource_id, source_sub_id, source_anchor_uri,
+      target_kind, target_resource_id, target_page, target_anchor_uri, created_at, updated_at
+    ) VALUES
+      ('main', 'flashcard', 'oc_01', '', 'ds-anchor://v1/flashcard/oc_01',
+        'pdf', 'book', 17, 'ds-anchor://v1/pdf/book?page=17', 0, 0),
+      ('sub', 'flashcard', 'oc_01', 'part', 'ds-anchor://v1/flashcard/oc_01?block=part',
+        'note', 'other', NULL, 'ds-anchor://v1/note/other', 0, 5);`);
+    const host = await createTestHost({ plugins: [review], provide: { storage } });
+    hosts.push(host);
+    const service = new DailySprintService(host.ctx);
+    const anchors = vi.spyOn(repo, 'readOutboundAnchorForSource');
+    const hydrate = vi.spyOn(repo, 'readAnkiCardsForSprint');
+    const request = { spaceId: null, sprintBudgetMinutesOverride: 5, enableAiVariants: false };
+    const readiness = service.getExamReadiness(request);
+    expect(readiness).toMatchObject({
+      totalActiveItems: 40, selectedSprintCount: 16, estimatedSprintSeconds: 288, deferredBacklogCount: 24,
+    });
+    expect(hydrate).not.toHaveBeenCalled();
+    expect(anchors).not.toHaveBeenCalled();
+    const plan = await service.buildDailySprintPlan(request);
+    expect(plan.readinessBefore).toEqual({ ...readiness, computedAtMs: expect.any(Number) });
+    expect(hydrate).toHaveBeenCalledTimes(1);
+    expect(hydrate.mock.calls[0]?.[1]).toHaveLength(16);
+    expect(anchors).toHaveBeenCalledTimes(16);
+    expect(plan.items[0]).toMatchObject({
+      ankiCardId: 'oc_01', cardFormat: 'image_occlusion', front: 'Question 1', back: 'Answer 1',
+      fields: { Front: 'Question 1', Back: 'Custom', Text: 'Hint', Image: 'diagram.png' },
+      sourceAnchor: { kind: 'pdf', resourceId: 'book', page: 17 },
+    });
+  });
+
   it('does not truncate the active population before applying Study Space filters', () => {
     const { db } = setup();
     seedCard(db, 'base', 'note');
@@ -128,6 +172,6 @@ describe('Sprint SQL against migration schemas', () => {
       SELECT 'extra_' || x, 'task_base', 'Question ' || x, 'Answer', 'note', 'note' FROM n;
       INSERT INTO fsrs_card_states (id, anki_card_id, due_ms, created_at, updated_at)
       SELECT 'state_' || id, id, 0, '2026-01-01', '2026-01-01' FROM anki_cards WHERE id != 'base';`);
-    expect(repo.listActiveFsrsSprintRows(db)).toHaveLength(2502);
+    expect([...repo.iterateActiveFsrsSprintRows(db)]).toHaveLength(2502);
   });
 });

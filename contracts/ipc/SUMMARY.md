@@ -4,7 +4,7 @@
 
 源文件：`contracts/ipc/*.json`。生成与校验不读取实现源码，不依赖 Rust 工具链。
 
-命令 1098；事件 128（按所属契约计）；类型定义 1024。
+命令 1099；事件 128（按所属契约计）；类型定义 1024。
 
 | 契约 | 命令 | 事件 | 类型 |
 |---|---:|---:|---:|
@@ -17,7 +17,7 @@
 | L04-chat-session | 107 | 6 | 101 |
 | L05-agent-workspace | 12 | 9 | 18 |
 | L06-agent-orchestration | 18 | 8 | 18 |
-| L07-agent-skills-ptc | 22 | 4 | 27 |
+| L07-agent-skills-ptc | 23 | 4 | 27 |
 | L10-notes | 81 | 9 | 63 |
 | L12-vfs-index | 3 | 7 | 5 |
 | L13-vfs-api | 215 | 6 | 153 |

@@ -77,13 +77,7 @@ export function softDeleteSessionCommand(
 ): void {
   log.info(`[ChatV2::handlers] chat_v2_soft_delete_session: session_id=${sessionId}`);
   validateSessionId(sessionId);
-  if (state.hasActiveStream(sessionId)) {
-    throw new ChatV2Error('Other', 'Cannot delete session while streaming. Please wait for completion or cancel first.');
-  }
-  if (sessionHasLiveAnkiBlocks(db, sessionId, reapers, log)) {
-    throw new ChatV2Error('Other',
-      'Cannot delete session while ChatAnki generation is still running. Please wait for completion or cancel first. Stale generations left over from a crash are cleared automatically; if nothing is actually running, retry in about two minutes.');
-  }
+  ensureSessionCanBeDeleted(db, state, sessionId, reapers, log);
   const hook = superHook(sessionHasSuperMarker(db, sessionId), hooks);
   softDeleteSessionAction(db, sessionId);
   clearSessionSequenceCounter(sessionId);
@@ -91,30 +85,41 @@ export function softDeleteSessionCommand(
   hook?.onSessionRemoved(sessionId, false);
 }
 
-function cleanupRoots(cleanup: (sessionId: string) => void, sessionId: string): void {
-  try { cleanup(sessionId); }
-  catch (error) { throw new ChatV2Error('IoError', errorText(error)); }
-}
-
-/** `chat_v2_delete_session` (manage_session.rs:893-978). */
-export function deleteSessionAction(
-  db: DatabaseHandle, state: ChatV2State, sessionId: string,
-  hooks: SuperSessionHook | undefined, log: ChatLogger, refs: VfsReferenceAccess,
-  cleanup: (sessionId: string) => void, reapers: StaleAnkiBlockReaperSlot,
-): void {
-  log?.info(`[ChatV2::handlers] chat_v2_delete_session: session_id=${sessionId}`);
+function ensureSessionCanBeDeleted(db: DatabaseHandle, state: ChatV2State, sessionId: string,
+  reapers: StaleAnkiBlockReaperSlot, log: ChatLogger): void {
   if (state.hasActiveStream(sessionId)) {
-    throw new ChatV2Error('Other',
-      'Cannot delete session while streaming. Please wait for completion or cancel first.');
+    throw new ChatV2Error('Other', 'Cannot delete session while streaming. Please wait for completion or cancel first.');
   }
   if (sessionHasLiveAnkiBlocks(db, sessionId, reapers, log)) {
     throw new ChatV2Error('Other',
       'Cannot delete session while ChatAnki generation is still running. Please wait for completion or cancel first. Stale generations left over from a crash are cleared automatically; if nothing is actually running, retry in about two minutes.');
   }
+}
+
+type CleanupRoots = (sessionId: string) => void | Promise<void>;
+
+function cleanupRoots(cleanup: CleanupRoots, sessionId: string): void | Promise<void> {
+  const failed = (error: unknown): never => { throw new ChatV2Error('IoError', errorText(error)); };
+  try { return cleanup(sessionId)?.catch(failed); }
+  catch (error) { failed(error); }
+}
+
+/** `chat_v2_delete_session` (manage_session.rs:893-978). */
+export async function deleteSessionAction(
+  db: DatabaseHandle, state: ChatV2State, sessionId: string,
+  hooks: SuperSessionHook | undefined, log: ChatLogger, refs: VfsReferenceAccess,
+  cleanup: CleanupRoots, reapers: StaleAnkiBlockReaperSlot,
+): Promise<void> {
+  log?.info(`[ChatV2::handlers] chat_v2_delete_session: session_id=${sessionId}`);
+  ensureSessionCanBeDeleted(db, state, sessionId, reapers, log);
   validateSessionId(sessionId);
-  cleanupRoots(cleanup, sessionId);
-  decrementSessionRefs(db, refs, sessionId, log);
   const hook = superHook(sessionHasSuperMarker(db, sessionId), hooks);
+  const pending = cleanupRoots(cleanup, sessionId);
+  if (pending) {
+    await pending;
+    ensureSessionCanBeDeleted(db, state, sessionId, reapers, log);
+  }
+  decrementSessionRefs(db, refs, sessionId, log);
   databaseOperation(() => db.transaction(tx => deleteSessionHard(tx, sessionId, log), { behavior: 'immediate' }));
   clearSessionSequenceCounter(sessionId);
   log?.info(`[ChatV2::handlers] Deleted session with cascade: id=${sessionId}`);
@@ -122,12 +127,22 @@ export function deleteSessionAction(
 }
 
 /** `chat_v2_empty_deleted_sessions` (manage_session.rs:980-1078). */
-export function emptyDeletedSessionsAction(db: DatabaseHandle, hooks: SuperSessionHook | undefined, log: ChatLogger,
-  refs: VfsReferenceAccess, cleanup: (sessionId: string) => void): string[] {
+export async function emptyDeletedSessionsAction(db: DatabaseHandle, hooks: SuperSessionHook | undefined, log: ChatLogger,
+  refs: VfsReferenceAccess, cleanup: CleanupRoots): Promise<string[]> {
   log?.info('[ChatV2::handlers] chat_v2_empty_deleted_sessions');
-  const ids = listDeletedSessionIds(db);
+  let ids = listDeletedSessionIds(db);
   if (!hooks) superHook(ids.some(id => sessionHasSuperMarker(db, id)), hooks);
-  for (const id of ids) cleanupRoots(cleanup, id);
+  let waited = false;
+  for (const id of ids) {
+    if (waited && getSession(db, id)?.persistStatus !== 'deleted') continue;
+    const pending = cleanupRoots(cleanup, id);
+    if (pending) { await pending; waited = true; }
+  }
+  if (waited) {
+    // A session restored while OPFS was busy must keep its references.
+    const remaining = new Set(listDeletedSessionIds(db));
+    ids = ids.filter(id => remaining.has(id));
+  }
   if (ids.length > 0) adjustVfsRefsWithRetry(refs, trashResourceIds(db, ids, log), 'decrement', `empty_deleted_sessions(${ids.length} sessions)`, log);
   const purged: string[] = [];
   const purgedSuperIds: string[] = [];

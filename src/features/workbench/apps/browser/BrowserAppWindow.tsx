@@ -1212,8 +1212,11 @@ function useNativeBrowserSurface({
     ownWindowDragging: isOwnWorkbenchWindowDragging(slotRef.current),
   }));
   const [hostMode, setHostMode] = useState<BrowserSurfaceHostMode | null>(null);
+  // 后台与投屏会话由用户操作显式切换。普通布局回调不能提前显示原生窗口。
   const hostModeRef = useRef<BrowserSurfaceHostMode | null>(null);
-  hostModeRef.current = hostMode;
+  const canLayoutNativeSurface = useCallback(() => (
+    hostModeRef.current === 'embedded' || hostModeRef.current === 'detached'
+  ), []);
   const mountedRef = useRef(true);
   const frameRef = useRef<number | null>(null);
   const hideDeferRafRef = useRef<number | null>(null);
@@ -1239,8 +1242,16 @@ function useNativeBrowserSurface({
   stateRef.current = { sessionId, desiredVisible };
 
   const recordMode = useCallback((mode: BrowserSurfaceHostMode) => {
+    const changed = hostModeRef.current !== mode;
     hostModeRef.current = mode;
-    if (mountedRef.current) setHostMode(mode);
+    if (mountedRef.current) {
+      setHostMode(mode);
+      if (changed) {
+        lastBoundsKeyRef.current = '';
+        lastVisibilityRef.current = null;
+        scheduleMeasureRef.current();
+      }
+    }
     reportedErrorRef.current = false;
   }, []);
 
@@ -1250,15 +1261,16 @@ function useNativeBrowserSurface({
     void browserApi
       .getSurfaceHostMode()
       .then((mode) => {
-        if (!cancelled) recordMode(mode);
+        if (!cancelled && stateRef.current.sessionId === sessionId) recordMode(mode);
       })
       .catch(() => {
-        // Older backends without get_surface_host_mode fall back to bounds/visibility reply.
+        // 旧后端没有模式查询时，仍由首次原生布局回执确定模式。
+        if (!cancelled && stateRef.current.sessionId === sessionId && hostModeRef.current === null) recordMode('embedded');
       });
     return () => {
       cancelled = true;
     };
-  }, [recordMode]);
+  }, [recordMode, sessionId]);
 
   const reportSurfaceError = useCallback((operation: string, error: unknown) => {
     if (reportedErrorRef.current) return;
@@ -1268,7 +1280,7 @@ function useNativeBrowserSurface({
 
   const requestVisibility = useCallback(
     (targetSessionId: string, visible: boolean, focus = false) => {
-      if (hostModeRef.current === 'remote') return;
+      if (!canLayoutNativeSurface()) return;
       const last = lastVisibilityRef.current;
       if (!focus && last?.sessionId === targetSessionId && last.visible === visible) return;
       lastVisibilityRef.current = { sessionId: targetSessionId, visible };
@@ -1276,14 +1288,20 @@ function useNativeBrowserSurface({
       visibilityQueueRef.current = visibilityQueueRef.current
         .catch(() => undefined)
         .then(async () => {
+          // A pending show must still belong to the visible native session.
+          // A hide already queued for the previous session must still reach it.
+          const latest = stateRef.current;
+          if (visible && (targetSessionId !== latest.sessionId || !latest.desiredVisible || !mountedRef.current)) return;
+          if (targetSessionId === latest.sessionId && !canLayoutNativeSurface()) return;
           try {
             const mode = await browserApi.setSurfaceVisibility(
               targetSessionId,
               visible,
               focus,
             );
-            recordMode(mode);
+            if (stateRef.current.sessionId === targetSessionId && canLayoutNativeSurface()) recordMode(mode);
           } catch (error) {
+            if (stateRef.current.sessionId !== targetSessionId) return;
             const current = lastVisibilityRef.current;
             if (
               current?.sessionId === targetSessionId &&
@@ -1295,11 +1313,11 @@ function useNativeBrowserSurface({
           }
         });
     },
-    [recordMode, reportSurfaceError],
+    [canLayoutNativeSurface, recordMode, reportSurfaceError],
   );
 
   const measureAndReveal = useCallback(() => {
-    if (hostModeRef.current === 'remote') return;
+    if (!canLayoutNativeSurface()) return;
     const current = stateRef.current;
     if (!current.sessionId || !current.desiredVisible) return;
     const slot = slotRef.current;
@@ -1359,16 +1377,14 @@ function useNativeBrowserSurface({
       bounds,
       nextSurfaceSequence(),
     ).then((mode) => {
-      recordMode(mode);
       const latest = stateRef.current;
-      if (
-        latest.sessionId === current.sessionId &&
-        latest.desiredVisible &&
-        latestBoundsKeyRef.current === boundsKey
-      ) {
+      if (latest.sessionId !== current.sessionId || !canLayoutNativeSurface()) return;
+      recordMode(mode);
+      if (latest.desiredVisible && latestBoundsKeyRef.current === boundsKey) {
         requestVisibility(current.sessionId, true);
       }
     }).catch((error: unknown) => {
+      if (stateRef.current.sessionId !== current.sessionId || !canLayoutNativeSurface()) return;
       if (lastBoundsKeyRef.current === boundsKey) {
         lastBoundsKeyRef.current = '';
       }
@@ -1378,12 +1394,13 @@ function useNativeBrowserSurface({
       requestVisibility(current.sessionId, false);
       reportSurfaceError('bounds update', error);
     }).finally(() => {
+      if (stateRef.current.sessionId !== current.sessionId) return;
       boundsInFlightRef.current = false;
       if (!boundsPendingRef.current) return;
       boundsPendingRef.current = false;
       scheduleMeasureRef.current();
     });
-  }, [recordMode, reportSurfaceError, requestVisibility, slotRef]);
+  }, [canLayoutNativeSurface, recordMode, reportSurfaceError, requestVisibility, slotRef]);
 
   useLayoutEffect(() => {
     if (!isTauriRuntime()) return;
@@ -1561,8 +1578,13 @@ function useNativeBrowserSurface({
       hideDeferRafRef.current = null;
     }
     const previousSession = previousSessionRef.current;
-    if (previousSession && previousSession !== sessionId) {
-      requestVisibility(previousSession, false);
+    if (previousSession !== sessionId) {
+      if (previousSession) requestVisibility(previousSession, false);
+      hostModeRef.current = null;
+      setHostMode(null);
+      setDomOccluded(false);
+      lastVisibilityRef.current = null;
+      boundsInFlightRef.current = false;
       lastBoundsKeyRef.current = '';
       latestBoundsKeyRef.current = '';
       boundsPendingRef.current = false;
@@ -1570,7 +1592,7 @@ function useNativeBrowserSurface({
     }
     previousSessionRef.current = sessionId;
 
-    if (!sessionId) return;
+    if (!sessionId || !canLayoutNativeSurface()) return;
     if (!desiredVisible) {
       if (frameRef.current != null) cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
@@ -1592,7 +1614,7 @@ function useNativeBrowserSurface({
       return;
     }
     scheduleMeasureRef.current();
-  }, [desiredVisible, requestVisibility, sessionId]);
+  }, [canLayoutNativeSurface, desiredVisible, hostMode, requestVisibility, sessionId]);
 
   useEffect(() => {
     if (!isTauriRuntime() || typeof MutationObserver !== 'function') return;
@@ -1697,18 +1719,27 @@ function useNativeBrowserSurface({
     };
   }, [requestVisibility]);
 
+  const recordHostMode = useCallback((mode: BrowserSurfaceHostMode) => {
+    if (stateRef.current.sessionId === sessionId) recordMode(mode);
+  }, [recordMode, sessionId]);
+
   const refreshHostMode = useCallback(async (): Promise<BrowserSurfaceHostMode | null> => {
-    if (!isTauriRuntime()) return null;
+    if (!isTauriRuntime() || stateRef.current.sessionId !== sessionId) return null;
     try {
       const mode = await browserApi.getSurfaceHostMode();
-      recordMode(mode);
+      recordHostMode(mode);
       return mode;
     } catch {
       return hostModeRef.current;
     }
-  }, [recordMode]);
+  }, [recordHostMode, sessionId]);
 
-  return { hostMode, domOccluded, recordHostMode: recordMode, refreshHostMode };
+  return {
+    hostMode: previousSessionRef.current === sessionId ? hostMode : null,
+    domOccluded,
+    recordHostMode,
+    refreshHostMode,
+  };
 }
 
 // ---------------------------------------------------------------------------

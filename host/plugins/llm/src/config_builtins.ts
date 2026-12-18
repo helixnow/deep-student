@@ -56,7 +56,8 @@ function builtinModelToProfile(model: BuiltinModelDef): ModelProfile {
     enableThinking: null, minP: null, topK: null, geminiApiVersion: geminiVersion,
     isBuiltin: false, repetitionPenalty: null, reasoningSplit: null,
     effort: null, verbosity: builtinModelVerbosity(model), isFavorite: false,
-    maxTokensLimit: vendor?.maxTokensLimit ?? null, contextWindow: model.contextWindow ?? deepseekContextWindow(model.model),
+    maxTokensLimit: model.maxTokensLimit ?? vendor?.maxTokensLimit ?? null,
+    contextWindow: model.contextWindow ?? deepseekContextWindow(model.model),
     extraBody: null,
   };
 }

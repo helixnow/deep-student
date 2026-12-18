@@ -50,6 +50,7 @@ import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { MarkdownRenderer } from '@/features/chat/components/renderers';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
 import { ImageAnswerDisplay } from '@/components/question-types/AnswerImageStrip';
+import { QuestionImagesSection } from '@/components/question-bank/QuestionImages';
 import { loadQuestionImageUrls } from '@/components/questionImageLoader';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -1403,25 +1404,14 @@ export default function BatchPracticeWorkspace({
             <div className="w-full min-w-0 max-w-[50rem] text-base sm:text-lg leading-[1.72] text-foreground [&_.katex]:leading-normal">
               <MarkdownRenderer content={question.content} />
             </div>
-            {(current.images ?? [])
-              .filter((image) => {
-                const role = normalizeQuestionImageRole(image.role);
-                return role !== 'source' && role !== 'answer';
-              })
-              .map((image) =>
-                images[image.id] && images[image.id] !== 'error' ? (
-                  <img
-                    key={image.id}
-                    src={images[image.id]}
-                    alt={image.name}
-                    className="max-h-[600px] max-w-full rounded-lg border border-border/40 object-contain"
-                  />
-                ) : (
-                  <p key={image.id} className="text-sm text-destructive">
-                    {t('batch.imageMissing')}
-                  </p>
-                ),
-              )}
+            <QuestionImagesSection
+              key={current.id}
+              images={current.images ?? []}
+              imageUrls={images}
+              collapsedClassName="max-h-[420px]"
+              placeholderClassName="h-24"
+              iconSize={18}
+            />
           {attempt &&
             (question.questionType === 'single_choice' ||
               question.questionType === 'multiple_choice' ||

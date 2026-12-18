@@ -4156,12 +4156,17 @@
     "region_label": "Anki deck import summary",
     "default_deck": "Imported deck",
     "cards_count": "{{count}} cards",
+    "suspended_count": "{{count}} suspended",
     "queued_count": "{{count}} ready to study",
+    "no_new_cards": "No new cards to import",
+    "media_skipped": "{{count}} media files skipped",
     "media_count": "{{count}} media files",
     "history_count": "{{count}} with existing review history",
+    "study_first_batch": "Study the first {{count}} cards",
+    "all_suspended": "All cards suspended",
     "start_studying": "Start Studying Now",
     "starting_study": "Starting review…",
-    "filter_deck": "Filter Deck in Library",
+    "filter_deck": "View deck",
     "study_empty": "No cards available to study in this deck yet",
     "study_failed": "Could not start studying this deck. Please try again."
   }

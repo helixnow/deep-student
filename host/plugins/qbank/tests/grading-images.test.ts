@@ -16,7 +16,7 @@ import type { VfsReposService } from '../../vfs-repos/api.ts';
 import {
   fetchImageAnswerContents, guessImageMime,
 } from '../src/grading-images.ts';
-import { parseImageAnswerEnvelope } from '../src/image-answer.ts';
+import { estimatedDecodedLen, parseImageAnswerEnvelope } from '../src/image-answer.ts';
 
 function base64Bytes(bytes: number[]): string {
   return Buffer.from(bytes).toString('base64');
@@ -47,6 +47,12 @@ async function fixture() {
 }
 
 describe('qbank_grading/image_answer.rs', () => {
+  it('does not count Base64 padding towards image limits', () => {
+    expect(estimatedDecodedLen('data:image/jpeg;base64,/9j/4A==')).toBe(4);
+    expect(estimatedDecodedLen(' AQI= ')).toBe(2);
+    expect(estimatedDecodedLen('AQI')).toBe(2);
+  });
+
   it('guess_image_mime_detects_png_and_jpeg_magics', () => {
     const pngHead = base64Bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
     expect(guessImageMime(pngHead)).toBe('image/png');

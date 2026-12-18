@@ -17,6 +17,7 @@ interface RegistryCapabilities {
   function_calling?: boolean;
   reasoning?: boolean;
   max_context_tokens?: number | null;
+  max_input_tokens?: number | null;
 }
 
 interface RegistryModelRecord {
@@ -102,10 +103,10 @@ function registryRecordScore(
   return score;
 }
 
-function inferCapabilityOverridesFromRegistry(
+export function findRegistryCapabilities(
   modelId: string,
   providerScope: string | null | undefined,
-): CapabilityOverrides | null {
+): RegistryCapabilities | null {
   let bestRecord: RegistryModelRecord | null = null;
   let bestScore = -1;
   for (const record of MODEL_CAPABILITY_REGISTRY) {
@@ -115,13 +116,7 @@ function inferCapabilityOverridesFromRegistry(
       bestRecord = record;
     }
   }
-  if (bestRecord === null) return null;
-  return {
-    isMultimodal: bestRecord.capabilities.vision === true,
-    supportsTools: bestRecord.capabilities.function_calling === true,
-    supportsReasoning: bestRecord.capabilities.reasoning === true,
-    contextWindow: bestRecord.capabilities.max_context_tokens ?? null,
-  };
+  return bestRecord?.capabilities ?? null;
 }
 
 const VENDOR_SCOPE_BY_ID = new Map(BUILTIN_VENDORS.map((vendor) => [vendor.id, vendor.providerType]));
@@ -152,13 +147,13 @@ export function resolveCapabilityOverrides(
   modelId: string,
   providerScope: string | null | undefined,
 ): CapabilityOverrides {
-  const registry = inferCapabilityOverridesFromRegistry(modelId, providerScope) ?? EMPTY_CAPABILITIES;
+  const registry = findRegistryCapabilities(modelId, providerScope);
   const builtin = inferCapabilityOverridesFromBuiltinCatalog(modelId, providerScope) ?? EMPTY_CAPABILITIES;
   return {
-    isMultimodal: registry.isMultimodal || builtin.isMultimodal,
-    supportsTools: registry.supportsTools || builtin.supportsTools,
-    supportsReasoning: registry.supportsReasoning || builtin.supportsReasoning,
-    contextWindow: registry.contextWindow ?? builtin.contextWindow,
+    isMultimodal: registry?.vision === true || builtin.isMultimodal,
+    supportsTools: registry?.function_calling === true || builtin.supportsTools,
+    supportsReasoning: registry?.reasoning === true || builtin.supportsReasoning,
+    contextWindow: registry?.max_context_tokens ?? builtin.contextWindow,
   };
 }
 

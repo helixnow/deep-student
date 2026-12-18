@@ -11,6 +11,7 @@
  * 直接抛出，`details.errorCode` 与服务端错误码一致。
  */
 import type { ApkgImportResult, ApkgReviewEnqueueReport } from './apkg-types.ts';
+import type { ZipSource } from './apkg-zip.ts';
 import { ioErrorText } from './files.ts';
 import { ankiLocalRuntime } from './local-runtime.ts';
 import {
@@ -145,7 +146,7 @@ export class ApkgImporterService {
 
   /** `import_bytes` 的异步路径：zstd 经 F7 `nativeCompression` 解压。 */
   async importBytesAsync(
-    bytes: Uint8Array,
+    bytes: ZipSource,
     sourceName: string | null,
     sessionId: string | null = null,
   ): Promise<ApkgImportResult> {
@@ -158,11 +159,12 @@ export class ApkgImporterService {
     );
   }
 
-  private validateBytes(bytes: Uint8Array, sourceName: string | null): void {
-    if (bytes.length === 0) {
+  private validateBytes(bytes: ZipSource, sourceName: string | null): void {
+    const size = bytes instanceof Uint8Array ? bytes.length : bytes.size;
+    if (size === 0) {
       throw validationError(APKG_ERROR_INVALID_INPUT, 'APKG data must not be empty');
     }
-    if (bytes.length > MAX_APKG_ARCHIVE_BYTES) {
+    if (size > MAX_APKG_ARCHIVE_BYTES) {
       throw limitError(`APKG data is larger than the ${MAX_APKG_ARCHIVE_BYTES} byte limit`);
     }
     if (sourceName !== null && isColpkgSourceName(sourceName)) throw colpkgUnsupportedError();
@@ -189,7 +191,7 @@ export class ApkgImporterService {
 
   /** `import_reader` 的异步路径：先由 F7 服务预解压，再复用同步入库。 */
   async importReaderAsync(
-    bytes: Uint8Array,
+    bytes: ZipSource,
     sourceName: string,
     sessionId: string | null,
     limits: Partial<ImportLimits> = {},

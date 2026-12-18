@@ -7,6 +7,9 @@ import type { VfsReposService } from '../vfs-repos/api.ts';
 import type { VfsDatabase } from '../vfs/api.ts';
 import type { LLMManager } from '../llm/api.ts';
 import type { LlmHttp } from '../llm/api.ts';
+import { webImage } from '../../platform/native/image/web.ts';
+import { posix } from '../../platform/util/path.ts';
+import { ExamSheetSessionCordisService } from './src/exam-sheet-session-core.ts';
 import { MediaError } from './src/errors.ts';
 import { registerOcrSettingsCommands } from './src/register-ocr-settings.ts';
 import { registerPortableMediaCommands } from './src/register-media-portable.ts';
@@ -83,7 +86,7 @@ const UNSUPPORTED = COMMANDS.filter(name => !portableSet.has(name));
 export default definePlugin({
   meta: {
     id: 'dstu.media', lane: 'L18-media-docs', platforms: ['mobile'],
-    provides: ['docs', 'mediaTranscriber'],
+    provides: ['docs', 'mediaTranscriber', 'examSheetSession'],
     commands: [...COMMANDS],
   },
   // 与桌面一致：设置、路径与 storage（`llm_usage` / `mistakes`）是硬依赖。
@@ -102,6 +105,22 @@ export default definePlugin({
       if (repo === undefined) throw new CommandError(AppError.configuration('VFS repository service not configured'));
       return repo;
     };
+    // 与桌面共享题目投影、改名和裁剪，文件操作限制在应用的 images 目录内。
+    const imagesDir = () => posix.join(ctx.paths.appDataDir, 'images');
+    new ExamSheetSessionCordisService(ctx, {
+      db: () => vfsDatabase().getConnSafe(),
+      exams: () => vfsRepo().exams,
+      questions: () => vfsRepo().questions,
+      nativeImage: () => webImage,
+      encodePng: input => webImage.encode(input, { format: 'png' }),
+      files: () => ctx.files.scope(imagesDir()),
+      resolveImagePath(relative) {
+        const value = relative.replaceAll('\\', '/');
+        if (value.startsWith(imagesDir() + '/')) return value.slice(imagesDir().length + 1);
+        return value.startsWith('images/') ? value.slice('images/'.length) : value;
+      },
+      log: ctx.logger('media.exam_sheet'),
+    });
     registerPortableMediaCommands(ctx, {
       vfsDatabase,
       vfsRepo,

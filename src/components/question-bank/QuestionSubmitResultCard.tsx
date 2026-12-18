@@ -15,7 +15,7 @@ import { MarkdownRenderer, StreamingMarkdownRenderer } from '@/features/chat/com
 import { formatAnswerMathMarkdown } from '@/components/practice/practiceAnswerText';
 import { GradingDiagnosticsView } from '@/components/practice/GradingDiagnosticsView';
 import { QuestionFollowUpBar } from '@/components/practice/QuestionFollowUpBar';
-import { QuestionAnswerImagesBlock } from './QuestionMediaPrimitives';
+import { QuestionAnswerImagesBlock } from './QuestionImages';
 import { ImageAnswerDisplay } from '@/components/question-types';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import type { useQbankAiGrading } from '@/hooks/useQbankAiGrading';

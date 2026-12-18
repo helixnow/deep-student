@@ -233,9 +233,15 @@ function trimmedOrNull(value: string | null | undefined): string | null {
   return trimmed === '' ? null : trimmed;
 }
 
-function nonNegative(value: number): number {
-  return value > 0 ? value : 0;
-}
+const ACTIVE_STATE = 'fs.id IS NOT NULL AND COALESCE(fs.suspended, 0) = 0';
+const STATUS_COUNTS = `
+      COUNT(*) AS "all",
+      COUNT(*) FILTER (WHERE ${ACTIVE_STATE} AND fs.state != 0 AND fs.due_ms <= ?) AS due,
+      COUNT(*) FILTER (WHERE ${ACTIVE_STATE} AND fs.state = 0) AS "new",
+      COUNT(*) FILTER (WHERE ${ACTIVE_STATE} AND fs.state IN (1, 3)) AS learning,
+      COUNT(*) FILTER (WHERE ${ACTIVE_STATE} AND fs.state = 2) AS review,
+      COUNT(*) FILTER (WHERE fs.id IS NOT NULL AND fs.suspended = 1) AS suspended,
+      COUNT(*) FILTER (WHERE fs.id IS NULL) AS notEnqueued`;
 
 /**
  * `list_anki_library_cards_filtered`（`database/mod.rs:7753-7990`）：
@@ -249,7 +255,8 @@ export function listAnkiLibraryCardsFiltered(
   page: number,
   pageSize: number,
   nowMs: number,
-): { items: AnkiLibraryCard[]; total: number; statusCounts: AnkiLibraryStatusCounts } {
+  includeDecks = false,
+): { items: AnkiLibraryCard[]; total: number; statusCounts: AnkiLibraryStatusCounts; decks?: AnkiLibraryDeckCount[] } {
   const clauses: string[] = ['ac.deleted_at IS NULL', 'dt.deleted_at IS NULL'];
   const params: SqlParam[] = [];
 
@@ -264,79 +271,45 @@ export function listAnkiLibraryCardsFiltered(
     addLibrarySearch(clauses, params, searchValue);
   }
 
-  const deckValue = filter.deck === null || filter.deck === undefined ? null : filter.deck.trim();
-  if (deckValue !== null) {
+  if (filter.importDocumentId != null) {
+    clauses.push("ac.source_type = 'apkg_import' AND ac.source_id = ?");
+    params.push(filter.importDocumentId);
+  }
+
+  // The outer query already joins each card to its own task. A correlated IN subquery
+  // here would evaluate every task's deck for every card in the library.
+  const deckValue = filter.deck?.trim();
+  if (deckValue !== undefined) {
     if (deckValue === '') {
-      clauses.push(`ac.task_id IN (SELECT dt.id FROM document_tasks dt WHERE ${LIBRARY_DECK_EXPR} = '')`);
+      clauses.push(`${LIBRARY_DECK_EXPR} = ''`);
     } else {
       const prefix = `${deckValue}::`;
-      clauses.push(
-        `ac.task_id IN (SELECT dt.id FROM document_tasks dt
-         WHERE ${LIBRARY_DECK_EXPR} = ? OR substr(${LIBRARY_DECK_EXPR}, 1, ?) = ?)`,
-      );
+      clauses.push(`(${LIBRARY_DECK_EXPR} = ? OR substr(${LIBRARY_DECK_EXPR}, 1, ?) = ?)`);
       params.push(deckValue, [...prefix].length, prefix);
     }
   }
 
-  const baseWhere = `WHERE ${clauses.join(' AND ')}`;
-  const countsSql = `SELECT
-      COUNT(*) AS c_all,
-      COALESCE(SUM(CASE WHEN fs.id IS NOT NULL AND COALESCE(fs.suspended, 0) = 0 AND fs.state != 0 AND fs.due_ms <= ? THEN 1 ELSE 0 END), 0) AS c_due,
-      COALESCE(SUM(CASE WHEN fs.id IS NOT NULL AND COALESCE(fs.suspended, 0) = 0 AND fs.state = 0 THEN 1 ELSE 0 END), 0) AS c_new,
-      COALESCE(SUM(CASE WHEN fs.id IS NOT NULL AND COALESCE(fs.suspended, 0) = 0 AND fs.state IN (1, 3) THEN 1 ELSE 0 END), 0) AS c_learning,
-      COALESCE(SUM(CASE WHEN fs.id IS NOT NULL AND COALESCE(fs.suspended, 0) = 0 AND fs.state = 2 THEN 1 ELSE 0 END), 0) AS c_review,
-      COALESCE(SUM(CASE WHEN fs.id IS NOT NULL AND COALESCE(fs.suspended, 0) = 1 THEN 1 ELSE 0 END), 0) AS c_suspended,
-      COALESCE(SUM(CASE WHEN fs.id IS NULL THEN 1 ELSE 0 END), 0) AS c_not_enqueued
-    FROM anki_cards ac
-    INNER JOIN document_tasks dt ON dt.id = ac.task_id
-    LEFT JOIN fsrs_card_states fs
-      ON fs.anki_card_id = ac.id AND fs.deleted_at IS NULL
-    ${baseWhere}`;
-  const countsRow = db.one<{
-    c_all: number;
-    c_due: number;
-    c_new: number;
-    c_learning: number;
-    c_review: number;
-    c_suspended: number;
-    c_not_enqueued: number;
-  }>(countsSql, [nowMs, ...params]);
-  const statusCounts: AnkiLibraryStatusCounts = {
-    all: nonNegative(countsRow.c_all),
-    due: nonNegative(countsRow.c_due),
-    new: nonNegative(countsRow.c_new),
-    learning: nonNegative(countsRow.c_learning),
-    review: nonNegative(countsRow.c_review),
-    suspended: nonNegative(countsRow.c_suspended),
-    notEnqueued: nonNegative(countsRow.c_not_enqueued),
-  };
-
-  const active = 'fs.id IS NOT NULL AND COALESCE(fs.suspended, 0) = 0';
+  const filters = clauses.join(' AND ');
+  const countParams = [nowMs, ...params];
   const status = trimmedOrNull(filter.status);
   if (status === 'due') {
-    clauses.push(`${active} AND fs.state != 0 AND fs.due_ms <= ?`);
+    clauses.push(`${ACTIVE_STATE} AND fs.state != 0 AND fs.due_ms <= ?`);
     params.push(nowMs);
   } else if (status === 'new') {
-    clauses.push(`${active} AND fs.state = 0`);
+    clauses.push(`${ACTIVE_STATE} AND fs.state = 0`);
   } else if (status === 'learning') {
-    clauses.push(`${active} AND fs.state IN (1, 3)`);
+    clauses.push(`${ACTIVE_STATE} AND fs.state IN (1, 3)`);
   } else if (status === 'review') {
-    clauses.push(`${active} AND fs.state = 2`);
+    clauses.push(`${ACTIVE_STATE} AND fs.state = 2`);
   } else if (status === 'suspended') {
     clauses.push('fs.id IS NOT NULL AND COALESCE(fs.suspended, 0) = 1');
   } else if (status === 'notEnqueued') {
     clauses.push('fs.id IS NULL');
+  } else if (status === 'studyable') {
+    clauses.push('COALESCE(fs.suspended, 0) = 0');
   }
 
   const whereClause = `WHERE ${clauses.join(' AND ')}`;
-  const countSql = `SELECT COUNT(*) AS total
-    FROM anki_cards ac
-    INNER JOIN document_tasks dt ON dt.id = ac.task_id
-    LEFT JOIN fsrs_card_states fs
-      ON fs.anki_card_id = ac.id AND fs.deleted_at IS NULL
-    ${whereClause}`;
-  const totalRow = db.one<{ total: number }>(countSql, params);
-
   const descending = filter.sortDesc ?? false;
   const dir = descending ? 'DESC' : 'ASC';
   const sort = trimmedOrNull(filter.sort);
@@ -355,6 +328,15 @@ export function listAnkiLibraryCardsFiltered(
   const safePageSize = Math.min(200, Math.max(1, pageSize));
   const offset = (safePage - 1) * safePageSize;
 
+  // A single import can give thousands of cards the same timestamp. When scheduling
+  // cannot affect the page, resolve ties on narrow rows and fetch only that page's states.
+  const pageClause = `${whereClause} ORDER BY ${orderBy} LIMIT ? OFFSET ?`;
+  const selection = status === null && sort !== 'due'
+    ? `WHERE ac.rowid IN (
+        SELECT ac.rowid FROM anki_cards ac INNER JOIN document_tasks dt ON dt.id = ac.task_id
+        ${pageClause}
+      ) ORDER BY ${orderBy}`
+    : pageClause;
   const dataSql = `SELECT
       ac.id AS id, ac.task_id AS task_id, ac.front AS front, ac.back AS back, ac.text AS text,
       COALESCE(ac.tags_json, '[]') AS tags_json, COALESCE(ac.images_json, '[]') AS images_json,
@@ -377,16 +359,37 @@ export function listAnkiLibraryCardsFiltered(
     INNER JOIN document_tasks dt ON dt.id = ac.task_id
     LEFT JOIN fsrs_card_states fs
       ON fs.anki_card_id = ac.id AND fs.deleted_at IS NULL
-    ${whereClause}
-    ORDER BY ${orderBy}
-    LIMIT ? OFFSET ?`;
+    ${selection}`;
   const rows = db.all<AnkiLibraryListRow>(dataSql, [nowMs, ...params, safePageSize, offset]);
-  const total = nonNegative(totalRow.total);
-  return { items: rows.map(decodeAnkiLibraryListRow), total, statusCounts };
+  // Status tabs count all matching cards before the selected status is applied. Deck
+  // groups already contain that information unless a filter selects individual cards.
+  const canGroup = includeDecks && templateValue === null && searchValue === null && filter.importDocumentId == null;
+  const grouped = canGroup ? summarizeLibraryDecks(db, nowMs, deckValue) : undefined;
+  const statusCounts = grouped?.statusCounts ?? db.one<AnkiLibraryStatusCounts>(`
+    SELECT ${STATUS_COUNTS}
+    FROM anki_cards ac
+    INNER JOIN document_tasks dt ON dt.id = ac.task_id
+    LEFT JOIN fsrs_card_states fs
+      ON fs.anki_card_id = ac.id AND fs.deleted_at IS NULL
+    WHERE ${filters}`, countParams);
+
+  const total = status === 'studyable'
+    ? statusCounts.all - statusCounts.suspended
+    : status !== null && Object.hasOwn(statusCounts, status)
+      ? statusCounts[status as keyof AnkiLibraryStatusCounts]
+      : statusCounts.all;
+  return {
+    items: rows.map(decodeAnkiLibraryListRow), total, statusCounts,
+    ...(includeDecks ? { decks: grouped?.decks ?? listAnkiLibraryDeckCounts(db, nowMs) } : {}),
+  };
 }
 
 /** `list_anki_library_deck_counts`（`database/mod.rs:7998-8036`）。 */
 export function listAnkiLibraryDeckCounts(db: SqlExecutor, nowMs: number): AnkiLibraryDeckCount[] {
+  return summarizeLibraryDecks(db, nowMs).decks;
+}
+
+function summarizeLibraryDecks(db: SqlExecutor, nowMs: number, deck?: string) {
   const sql = `WITH task_decks AS MATERIALIZED (
       SELECT dt.id AS task_id, ${TASK_DECK_EXPR} AS task_deck
       FROM document_tasks dt
@@ -394,10 +397,7 @@ export function listAnkiLibraryDeckCounts(db: SqlExecutor, nowMs: number): AnkiL
     )
     SELECT
       COALESCE(NULLIF(TRIM(CASE WHEN json_valid(ac.extra_fields_json) THEN json_extract(ac.extra_fields_json, '$._deck') END), ''), td.task_deck) AS deck,
-      COUNT(*) AS d_all,
-      COALESCE(SUM(CASE WHEN fs.id IS NOT NULL AND COALESCE(fs.suspended, 0) = 0 AND fs.state != 0 AND fs.due_ms <= ?1 THEN 1 ELSE 0 END), 0) AS d_due,
-      COALESCE(SUM(CASE WHEN fs.id IS NOT NULL AND COALESCE(fs.suspended, 0) = 0 AND fs.state = 0 THEN 1 ELSE 0 END), 0) AS d_new,
-      COALESCE(SUM(CASE WHEN fs.id IS NULL THEN 1 ELSE 0 END), 0) AS d_not_enqueued
+      ${STATUS_COUNTS}
     FROM anki_cards ac
     INNER JOIN task_decks td ON td.task_id = ac.task_id
     LEFT JOIN fsrs_card_states fs
@@ -405,18 +405,22 @@ export function listAnkiLibraryDeckCounts(db: SqlExecutor, nowMs: number): AnkiL
     WHERE ac.deleted_at IS NULL
     GROUP BY deck
     ORDER BY deck`;
-  const rows = db.all<{
-    deck: string | null;
-    d_all: number;
-    d_due: number;
-    d_new: number;
-    d_not_enqueued: number;
-  }>(sql, [nowMs]);
-  return rows.map((row) => ({
-    name: row.deck ?? '',
-    all: nonNegative(row.d_all),
-    due: nonNegative(row.d_due),
-    new: nonNegative(row.d_new),
-    notEnqueued: nonNegative(row.d_not_enqueued),
-  }));
+  const rows = db.all<AnkiLibraryStatusCounts & { deck: string }>(sql, [nowMs]);
+  const statusCounts: AnkiLibraryStatusCounts = {
+    all: 0, due: 0, new: 0, learning: 0, review: 0, suspended: 0, notEnqueued: 0,
+  };
+  const decks = rows.map(row => {
+    // Keep the sidebar global even when a parent deck (including its children) is selected.
+    if (deck === undefined || row.deck === deck || (deck !== '' && row.deck.startsWith(deck + '::'))) {
+      statusCounts.all += row.all;
+      statusCounts.due += row.due;
+      statusCounts.new += row.new;
+      statusCounts.learning += row.learning;
+      statusCounts.review += row.review;
+      statusCounts.suspended += row.suspended;
+      statusCounts.notEnqueued += row.notEnqueued;
+    }
+    return { name: row.deck, all: row.all, due: row.due, new: row.new, notEnqueued: row.notEnqueued };
+  });
+  return { decks, statusCounts };
 }

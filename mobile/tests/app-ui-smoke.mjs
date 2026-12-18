@@ -113,11 +113,13 @@ async function createContext(locale, { nativeAndroid = true } = {}) {
 }
 
 async function dismissOnboarding(page) {
-  await page.locator('button:has-text("×")').first().click().catch(() => {});
-  await page.locator('button:has-text("我已阅读并同意"), button:has-text("I have read and agree")').first().click().catch(() => {});
-  await page.waitForTimeout(700);
-  await page.locator('button:has-text("先随便看看"), button:has-text("Just look around"), button:has-text("Explore first"), button:has-text("Skip")').first().click().catch(() => {});
-  await page.waitForTimeout(700);
+  // The storage warning may already be mounted behind this dialog.
+  await page.locator('#user-agreement-title').click({ trial: true, timeout: 25_000 });
+  await page.getByTestId('user-agreement-consent-checkbox').check({ timeout: 25_000 });
+  await page.getByTestId('user-agreement-agree-continue').click();
+  await page.getByRole('button', { name: /先随便看看|Just look around first/ }).click();
+  await page.getByTestId('welcome-onboarding-scroll-body').waitFor({ state: 'hidden' });
+  await page.getByTestId('input-bar-v2-textarea').first().waitFor({ state: 'visible' });
 }
 
 try {
@@ -129,8 +131,7 @@ try {
   p1.on('console', (m) => { if (m.type() === 'error') errs1.push(`console.error: ${m.text()}`); });
 
   await p1.goto(baseUrl, { waitUntil: 'domcontentloaded' });
-  await p1.waitForFunction(() => document.body.dataset.ready === 'true', { timeout: 25000 });
-  await p1.waitForTimeout(700);
+  await p1.waitForFunction(() => document.body.dataset.ready === 'true', undefined, { timeout: 25000 });
   await dismissOnboarding(p1);
 
   const chatZh = await p1.evaluate(() => ({
@@ -168,13 +169,69 @@ try {
   // 3) Android en-US + dock label truncation check
   delayZhCnMs = 0;
   const ctx2 = await createContext('en-US');
+  // Exercise the denied path even on browsers that grant persistent storage automatically.
+  await ctx2.addInitScript(() => {
+    navigator.storage.persisted = async () => false;
+    navigator.storage.persist = async () => false;
+  });
   const p2 = await ctx2.newPage();
   await p2.goto(baseUrl, { waitUntil: 'domcontentloaded' });
-  await p2.waitForFunction(() => document.body.dataset.ready === 'true', { timeout: 25000 });
-  await p2.waitForTimeout(700);
+  await p2.waitForFunction(() => document.body.dataset.ready === 'true', undefined, { timeout: 25000 });
+  const warning = p2.getByTestId('persistent-storage-warning-banner');
+  await warning.waitFor({ state: 'visible' });
   await dismissOnboarding(p2);
 
-  await p2.locator('button[aria-label="Open sidebar"]').first().click();
+  const sidebar = p2.getByRole('button', { name: 'Open sidebar', exact: true }).first();
+  const checkSidebar = async (landscape) => {
+    const orientation = landscape ? '[data-phone-landscape="true"]' : ':not([data-phone-landscape])';
+    await p2.locator(`:is([data-mobile-shell="header"], [data-mobile-shell="floating-sidebar-trigger"])${orientation}`)
+      .filter({ has: sidebar }).waitFor({ state: 'visible' });
+    await sidebar.click({ trial: true });
+    const [button, banner] = await Promise.all([sidebar.boundingBox(), warning.boundingBox()]);
+    if (!button || !banner || button.y < banner.y + banner.height) {
+      throw new Error(`Storage warning obscures the sidebar button: ${JSON.stringify({ button, banner })}`);
+    }
+  };
+  const setNativeTop = async (top) => {
+    // The native inset can arrive after WebView has already reflowed the text.
+    await p2.evaluate(value => window.__DEEP_STUDENT_SET_SAFE_AREA__(value, 24, 0, 0), top);
+    await p2.waitForFunction(() => {
+      const banner = document.querySelector('[data-testid="persistent-storage-warning-banner"]');
+      const reserved = document.documentElement.style.getPropertyValue('--mobile-storage-warning-height');
+      return banner && parseFloat(reserved) === Math.ceil(banner.getBoundingClientRect().height);
+    }, undefined, { timeout: 5_000 });
+  };
+  await checkSidebar(false);
+  await setNativeTop(49);
+  await checkSidebar(false);
+  await p2.setViewportSize({ width: 740, height: 390 });
+  await setNativeTop(24);
+  await checkSidebar(true);
+  // Wider phones and tablets use a fixed titlebar instead of the compact header.
+  await p2.setViewportSize({ width: 866, height: 364 });
+  const titlebar = p2.locator('[data-shell-layer="window-chrome"]');
+  await titlebar.waitFor({ state: 'visible' });
+  await setNativeTop(32);
+  const wide = await titlebar.evaluate(el => ({
+    inset: parseFloat(getComputedStyle(el).paddingTop),
+    bottom: el.getBoundingClientRect().bottom,
+    content: document.getElementById('main-content').getBoundingClientRect().top,
+    warning: document.querySelector('[data-testid="persistent-storage-warning-banner"]').getBoundingClientRect().bottom,
+  }));
+  if (wide.inset < wide.warning || wide.content < wide.bottom) {
+    throw new Error(`Wide shell overlaps the storage warning or titlebar: ${JSON.stringify(wide)}`);
+  }
+  const composer = p2.getByTestId('input-bar-v2-textarea').first();
+  const send = p2.getByTestId('btn-send').first();
+  await send.waitFor({ state: 'visible' });
+  const [inputRect, sendRect] = await Promise.all([composer.boundingBox(), send.boundingBox()]);
+  if (!inputRect || !sendRect || inputRect.y < wide.bottom || sendRect.y + sendRect.height > p2.viewportSize().height) {
+    throw new Error(`Landscape composer is clipped: ${JSON.stringify({ inputRect, sendRect, wide })}`);
+  }
+  await p2.setViewportSize({ width: 390, height: 844 });
+  await setNativeTop(44);
+  await checkSidebar(false);
+  await sidebar.click();
   await p2.waitForTimeout(500);
   const enCheck = await p2.evaluate(() => {
     const truncated = [];
@@ -190,15 +247,18 @@ try {
   if (enCheck.truncated.length > 0) {
     throw new Error(`English mobile dock labels truncated: ${JSON.stringify(enCheck.truncated)}`);
   }
-  console.log('[app-ui-smoke] PASS 3/4: Android en-US drawer (0 raw keys, 0 dock label truncation)');
+  await warning.getByRole('button').click();
+  await warning.waitFor({ state: 'detached' });
+  const reserved = await p2.evaluate(() => document.documentElement.style.getPropertyValue('--mobile-storage-warning-height'));
+  if (reserved) throw new Error('Storage warning retained its inset after dismissal');
+  console.log('[app-ui-smoke] PASS 3/4: Android en-US drawer (0 raw keys, 0 dock label truncation, storage warning and rotation)');
   await ctx2.close();
 
   // 4) Non-native mobile shell (os: linux) never renders desktop workbench
   const ctx3 = await createContext('zh-CN', { nativeAndroid: false });
   const p3 = await ctx3.newPage();
   await p3.goto(baseUrl, { waitUntil: 'domcontentloaded' });
-  await p3.waitForFunction(() => document.body.dataset.ready === 'true', { timeout: 25000 });
-  await p3.waitForTimeout(700);
+  await p3.waitForFunction(() => document.body.dataset.ready === 'true', undefined, { timeout: 25000 });
   await dismissOnboarding(p3);
   const linuxCheck = await p3.evaluate(() => ({
     hasWorkbench: Boolean(document.querySelector('.content-body--workbench')),

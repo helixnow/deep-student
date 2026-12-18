@@ -551,6 +551,33 @@ it('stats_expose_quota_hidden_backlog', () => {
   expect(stats.newCount).toBe(1);
 });
 
+it('counts consecutive active learning days without scanning annual statistics', () => {
+  const { db, service } = setup();
+  insertTaskAndCard(db, 'streak-doc', 'streak-task', 'streak-card');
+  service.updateSchedulerConfig({ dayRolloverHour: 6 });
+  const id = service.enqueueCards(['streak-card']).states[0]!.id;
+  const [today] = logicalDayBoundsMs(Date.now(), 6);
+  const [yesterday] = logicalDayBoundsMs(today - 1, 6);
+  const [previous] = logicalDayBoundsMs(yesterday - 1, 6);
+  expect(service.getStats()).not.toHaveProperty('currentStreak');
+  expect(service.getStats(true).currentStreak).toBe(0);
+  insertReviewLog(db, id, 'streak-card', 3, 2, previous - 1);
+  insertReviewLog(db, id, 'streak-card', 1, 0, yesterday);
+  insertReviewLog(db, id, 'streak-card', 2, 1, today - 1);
+  expect(service.getStats(true)).toMatchObject({ reviewsToday: 0, currentStreak: 1 });
+  insertReviewLog(db, id, 'streak-card', 4, 2, today);
+  expect(service.getStats(true)).toMatchObject({ reviewsToday: 1, currentStreak: 2 });
+  insertReviewLog(db, id, 'streak-card', 2, 2, previous);
+  expect(service.getStats(true).currentStreak).toBe(4);
+  db.run("UPDATE fsrs_review_logs SET deleted_at = 'gone' WHERE review_ms = ?1", [previous]);
+  expect(service.getStats(true).currentStreak).toBe(2);
+  db.run("UPDATE anki_cards SET is_error_card = 1 WHERE id = 'streak-card'", []);
+  expect(service.getStats(true).currentStreak).toBe(0);
+  db.run("UPDATE anki_cards SET is_error_card = 0 WHERE id = 'streak-card'", []);
+  db.run("UPDATE document_tasks SET deleted_at = 'gone' WHERE id = 'streak-task'", []);
+  expect(service.getStats(true).currentStreak).toBe(0);
+});
+
 it('review_statistics_aggregate_logs_limits_and_forecast', () => {
   const { db, service } = setup();
   insertTaskAndCard(db, 'doc-stats', 'task-stats', 'card-stats');
@@ -574,6 +601,35 @@ it('review_statistics_aggregate_logs_limits_and_forecast', () => {
   expect(stats.dueForecast.reduce((sum, day) => sum + day.count, 0)).toBe(1);
   expect(stats.scheduledForecast).toHaveLength(7);
   expect(stats.scheduledForecast.every((day) => day.date > logicalDayKey(stats.dayStartMs, 4))).toBe(true);
+});
+
+it('streams only live reviews in the requested window and preserves first-rating order per day', () => {
+  const { db, service } = setup();
+  insertTaskAndCard(db, 'doc-stats', 'task-stats', 'card-stats');
+  insertTaskAndCard(db, 'other-doc', 'other-task', 'other-card');
+  const states = service.enqueueCards(['card-stats', 'other-card']).states;
+  const [today] = logicalDayBoundsMs(Date.now(), 4);
+  const add = (cardId: string, id: string, ms: number, rating: number) => {
+    db.run(`INSERT INTO fsrs_review_logs (
+      id, card_state_id, anki_card_id, rating, state_before, state_after, stability_before,
+      review_ms, duration_ms, fsrs_params_version, created_at, updated_at
+    ) VALUES (?1, ?2, ?3, ?4, 2, 2, 8, ?5, 1500, ?6, 't', 't')`,
+    [id, stateOf(states, cardId), cardId, rating, ms, FSRS_PARAMS_VERSION]);
+  };
+  add('card-stats', 'first', today + 1, 1);
+  add('card-stats', 'same-ms', today + 1, 3);
+  add('card-stats', 'yesterday', today - 1, 4);
+  add('card-stats', 'expired', today - 9 * MS_PER_DAY, 4);
+  add('card-stats', 'removed', today, 4);
+  add('other-card', 'hidden', today, 4);
+  db.run("UPDATE fsrs_review_logs SET deleted_at = 'deleted' WHERE id = 'removed'");
+  db.run("UPDATE document_tasks SET deleted_at = 'deleted' WHERE id = 'other-task'");
+  const stats = service.getReviewStatistics(7);
+  expect(stats.dailyReviews.map(day => [day.total, day.studyMs])).toEqual([[1, 1500], [2, 3000]]);
+  expect(stats.ratingDistribution).toEqual({ total: 3, again: 1, hard: 0, good: 1, easy: 1 });
+  expect(stats.retention).toMatchObject({ youngReviews: 2, youngPassed: 1 });
+  expect(service.getReviewStatistics(30).retention).toMatchObject({ youngReviews: 3, youngPassed: 2 });
+  expect(service.getMemoryOverview(5).trueRetention).toEqual({ windowDays: 30, reviews: 3, passed: 2 });
 });
 
 it('retention_counts_only_first_review_per_card_per_day', () => {

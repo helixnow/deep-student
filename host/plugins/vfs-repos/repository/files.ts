@@ -13,6 +13,7 @@ import {
   type VfsImageAssetLookup,
 } from '../api.ts';
 import { BlobRepo } from './blobs.ts';
+import { normalizeAttachmentBase64 } from './attachment-utils.ts';
 import { runWithoutChangeLogEcho } from './change-log-echo.ts';
 import { databaseResult } from './errors.ts';
 import { FolderRepo, newFolderItem } from './folders.ts';
@@ -647,7 +648,11 @@ export class FileRepo implements FileRepository {
       if (file.resourceId !== undefined) {
         const row = conn.get<{ data: string | null }>('SELECT data FROM resources WHERE id = ?1', [file.resourceId]);
         const data = row === undefined ? null : row.data;
-        if (data !== null && data !== '') return data;
+        if (data !== null && data !== '') {
+          if (file.fileType !== 'image') return data;
+          const image = normalizeAttachmentBase64(data, file.size);
+          if (image !== null) return image;
+        }
       }
 
       if (file.blobHash !== undefined) {

@@ -1094,7 +1094,14 @@
         "fn": "fsrs_get_stats"
       },
       "async": true,
-      "args": [],
+      "args": [
+        {
+          "key": "includeStreak",
+          "rustName": "include_streak",
+          "schema": { "type": "boolean" },
+          "optional": true
+        }
+      ],
       "injected": [
         {
           "kind": "state",
@@ -5218,6 +5225,7 @@
     "FsrsStats": {
       "type": "object",
       "properties": {
+        "currentStreak": { "type": "integer", "x-int": "i64" },
         "dueReview": { "type": "integer", "x-int": "i64" },
         "dueLearning": { "type": "integer", "x-int": "i64" },
         "dueNew": { "type": "integer", "x-int": "i64" },

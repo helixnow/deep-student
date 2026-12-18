@@ -466,7 +466,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
     );
 
     // 全局默认对话模型 config ID（未固定会话的生效模型）
-    const [globalDefaultModelId, setGlobalDefaultModelId] = useState<string | null>(null);
+    const [globalDefaultModelId, setGlobalDefaultModelId] = useState<string | null>();
     useEffect(() => {
       let cancelled = false;
       const fetchDefault = async () => {
@@ -689,6 +689,9 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       [availableModels, model2OverrideId]
     );
     const activeRuntimeModelInfo = model2OverrideId ? runtimeOverrideModelInfo : currentModelInfo;
+    // An unpinned composer remounts on the first send. Its default is unresolved
+    // until get_model_assignments finishes. Only a resolved change revokes sharing.
+    const desktopModelLoading = !modelIdPinnedByUser && !model2OverrideId && globalDefaultModelId === undefined;
 
     const contextUsageLimitTokens = useMemo(() => {
       const inferredModelMaxOutput =
@@ -2398,6 +2401,11 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         onTextbookToggle={onTextbookToggle}
         // ★ P1（2026-09-07）：当前会话生效模型 ID（附件默认注入模式按其多模态能力取默认）
         effectiveChatModelId={model2OverrideId || effectiveUnpinnedModelId}
+        desktopModelId={desktopModelLoading ? undefined : !selectedSessionCliAgent && !runtimeModelMultiSelect?.active &&
+          activeRuntimeModelInfo?.isMultimodal !== false && activeRuntimeModelInfo?.supportsTools !== false &&
+          (!activeRuntimeModelInfo?.apiProtocol || activeRuntimeModelInfo.apiProtocol === 'openai_responses' ||
+            activeRuntimeModelInfo.apiProtocol === 'openai_chat_completions')
+            ? activeRuntimeModelInfo?.id ?? null : null}
         // 模型 @mention 自动完成
         modelMentionState={modelMentionState}
         modelMentionActions={modelMentionActions}

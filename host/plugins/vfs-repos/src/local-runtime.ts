@@ -59,6 +59,8 @@ export interface LocalWorkerOptions {
 }
 
 export interface VfsReposLocalRuntime {
+  /** Wait for existing mobile blob paths to be indexed before a synchronous content read. */
+  readyForAttachments?(): Promise<void>;
   /** 运行平台名（`process.platform` 的同值）；决定 Windows 专有的 rename 重试。 */
   readonly platform: string;
   exists(path: string): boolean;

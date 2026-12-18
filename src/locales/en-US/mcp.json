@@ -1,5 +1,10 @@
 {
   "tools": {
+    "desktop_windows": "List shared windows",
+    "desktop_observe": "Observe shared window",
+    "desktop_act": "Control shared window",
+    "desktop_request_window": "Request a window",
+    "desktop_prepare_cards": "Prepare review cards",
     "load_skills": "Load Skills",
     "qbank_list": "List Question Banks",
     "qbank_list_questions": "List Questions",

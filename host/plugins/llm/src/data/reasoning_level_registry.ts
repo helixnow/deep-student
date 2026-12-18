@@ -27,6 +27,14 @@ export const REASONING_LEVEL_PROFILES: ReasoningLevelProfile[] = [
     protocolCaps: { "openai_chat_completions": { maxLevel: "xhigh" } },
   },
   {
+    id: "openai-gpt63-astra", family: "openai",
+    modelContains: ["gpt-6.3-astra"],
+    levels: ["low", "medium", "high", "xhigh", "max"],
+    levelAliases: { "none": "low", "minimal": "low" },
+    defaultLevel: "medium", canDisable: false,
+    protocolCaps: {  },
+  },
+  {
     id: "openai-gpt61-sol", family: "openai",
     modelContains: ["gpt-6.1-sol"],
     levels: ["low", "medium", "high", "xhigh", "max"],

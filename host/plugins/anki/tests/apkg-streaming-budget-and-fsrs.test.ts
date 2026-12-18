@@ -156,6 +156,28 @@ function makeModernCollection(cardFront: string): Buffer {
 }
 
 describe('APKG streaming zstd budget, media deduplication, ZIP STORE & Protobuf parsing', () => {
+  it('reads only the directory, local headers and requested payloads from an OPFS snapshot', () => {
+    const first = new TextEncoder().encode('first');
+    const last = new TextEncoder().encode('last');
+    const bytes = buildZip([
+      { name: 'before', data: first },
+      { name: 'unused', data: new Uint8Array(1024 * 1024), store: true },
+      { name: 'after', data: last, store: true },
+    ]);
+    const reads: [number, number][] = [];
+    const reader = ZipArchiveReader.open({
+      size: bytes.length, modifiedMs: 1,
+      read(start = 0, end = bytes.length) {
+        reads.push([start, end]);
+        return bytes.slice(start, end);
+      },
+    });
+    expect(reader.length).toBe(3);
+    expect(reader.readEntry(2)).toEqual(last);
+    expect([...reader.readEntry(0)]).toEqual([...first]);
+    expect(reads.every(([start, end]) => end <= 256 || start >= bytes.length - 65_557)).toBe(true);
+  });
+
   it('rejects multi-entry zstd bomb exceeding maxTotalUncompressedBytes even when ZIP declaredSize is tiny (async & sync)', async () => {
     const collection = makeModernCollection('front <img src="m0.bin"> <img src="m1.bin"> <img src="m2.bin"> <img src="m3.bin">');
     const compressedCollection = zstd.zstdCompressSync(collection);

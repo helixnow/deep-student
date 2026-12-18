@@ -430,11 +430,17 @@ export const fsrsDriver: CollabDriver & {
  */
 export function handleFsrsDomainChange(payload: DomainChangePayload): void {
   const { screen } = useFsrsReviewStore.getState();
+  const importing = payload.source === 'user' && payload.action === 'import';
   requestFlashcardsDueRefresh();
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(FSRS_LIBRARY_REFRESH_EVENT));
+    window.dispatchEvent(new CustomEvent(FSRS_LIBRARY_REFRESH_EVENT, {
+      detail: importing ? { reason: 'import' } : undefined,
+    }));
     window.dispatchEvent(new CustomEvent(FSRS_STATS_REFRESH_EVENT));
   }
+
+  // TodayScreen 已订阅上面的刷新事件，导入时无需重复加载队列或逐张高亮。
+  if (importing) return;
 
   if (screen === 'today') {
     void useFsrsReviewStore.getState().loadDue();

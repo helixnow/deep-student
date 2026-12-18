@@ -196,8 +196,10 @@ export async function buildModel2Request(config: ApiConfig, input: UnifiedModel2
     });
   }).length;
   if (transient || realLoadCalls) logInfo(`[LLM_AUDIT] 请求体包含 ${transient} 条瞬态技能消息，${realLoadCalls} 次真实 load_skills 调用（总消息数: ${messages.length}）`);
-  logDebug('[LLM_REVIEW_DEBUG] ==> 脱敏请求体开始 <==');
-  logDebug(JSON.stringify(sanitizeRequestBodyForAudit(body), null, 2));
-  logDebug('[LLM_REVIEW_DEBUG] ==> 脱敏请求体结束 <==');
+  if (!input.desktopScope) {
+    logDebug('[LLM_REVIEW_DEBUG] ==> 脱敏请求体开始 <==');
+    logDebug(JSON.stringify(sanitizeRequestBodyForAudit(body), null, 2));
+    logDebug('[LLM_REVIEW_DEBUG] ==> 脱敏请求体结束 <==');
+  }
   return body;
 }

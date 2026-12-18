@@ -256,6 +256,8 @@
       "apkgPanelTitle": "Import Anki deck (.apkg)",
       "apkgDropHint": "Drop an .apkg file here, or choose a local file to import",
       "pickTitle": "Choose an Anki deck (.apkg)",
+      "reading": "Importing cards, review history and media…",
+      "refreshing": "Updating the card library…",
       "running": "Importing…",
       "hint": "Pick a local .apkg file to import into the library",
       "chooseFile": "Choose file & import",
