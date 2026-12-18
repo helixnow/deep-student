@@ -12,6 +12,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/utils/cn';
+import { QuestionSourceImages } from '@/components/question-bank/QuestionImages';
 import { LatexText } from '@/components/LatexText';
 import { DsButton } from '@/components/ui/DsButton';
 import { Textarea } from '@/components/ui/shad/Textarea';
@@ -155,13 +156,17 @@ const MaterialImageGrid: React.FC<MaterialImageGridProps> = ({ images, urls }) =
     <div className="mt-2 grid gap-2 sm:grid-cols-2">
       {images.map((image) => {
         const url = urls[image.id];
-        const failed = !url || url === QUESTION_IMAGE_LOAD_ERROR;
+        const failed = url === QUESTION_IMAGE_LOAD_ERROR;
         return (
           <div
             key={image.id}
             className="overflow-hidden rounded-md border border-border/35 bg-muted/20"
           >
-            {failed ? (
+            {!url ? (
+              <div className="flex h-24 items-center justify-center text-muted-foreground">
+                <CircleNotch size={16} className="animate-spin" />
+              </div>
+            ) : failed ? (
               <div className="flex h-24 items-center justify-center gap-1.5 px-2 text-xs text-muted-foreground">
                 <ImageIcon size={14} />
                 <span className="truncate">
@@ -439,6 +444,7 @@ const MaterialBlock: React.FC<{
                 />
               )}
               <MaterialImageGrid images={visibleMaterialImages} urls={imageUrls} />
+              <QuestionSourceImages key={localMaterial.id} images={localMaterial.images} />
               {localMaterial.source_refs && localMaterial.source_refs.length > 0 && (
                 <div className="mt-1 text-xs text-muted-foreground">
                   {t('materials.source', { defaultValue: '来源：' })}

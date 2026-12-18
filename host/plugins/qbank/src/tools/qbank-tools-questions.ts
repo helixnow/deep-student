@@ -26,10 +26,7 @@ function imageResolver(env: QbankToolEnv): ImageFileResolver | null {
   const repos = env.deps.repos();
   if (repos === null) return null;
   const db = env.deps.db();
-  return {
-    resolveFileId: rawId => repos.attachments.resolveFileId(db, rawId),
-    getById: fileId => repos.attachments.getById(db, fileId),
-  };
+  return id => repos.attachments.getById(db, id, { resolveAlias: true });
 }
 
 function statsPayload(stats: { total_count: number; mastered_count: number; review_count: number;
@@ -724,7 +721,7 @@ export function executeUpdateQuestion(env: QbankToolEnv): Promise<unknown> {
     }
     if (Object.hasOwn(args, 'images')) {
       const images = parseQuestionImages(args.images);
-      normalizeQuestionImageIds(imageResolver(env), images);
+      normalizeQuestionImageIds(imageResolver(env), images, question.images);
       params.images = images;
       changedFields.push('images');
     }

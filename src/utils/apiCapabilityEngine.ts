@@ -236,6 +236,7 @@ const WEB_SEARCH_WHITELIST_REGEXES: RegExp[] = [
   /\bgpt-4\.1(?!-nano)\b/i,
   /\bgpt-4o(?!-image)\b/i,
   /\bgpt-5(?!-chat)\b/i,
+  /\bgpt-6\.3-astra\b/i,
   /\bsonar-deep-research\b/i,
   /\bsonar-reasoning-pro\b/i,
   /\bsonar-reasoning\b/i,

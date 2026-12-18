@@ -34,6 +34,7 @@ vi.mock('react-i18next', () => {
   };
 });
 
+import { getFsrsStats } from '@/utils/chatApi';
 import { TodayScreen } from '@/features/flashcards/screens/TodayScreen';
 import { useFsrsReviewStore } from '@/features/flashcards/store/fsrsReviewStore';
 
@@ -59,7 +60,11 @@ function stats(overrides: StatsOverrides = {}) {
 }
 
 const setScreen = vi.fn();
-const loadDue = vi.fn(async () => true);
+// The queue now owns dueStats. Keep this fixture on the legacy, no-streak response.
+const loadDue = vi.fn(async () => {
+  useFsrsReviewStore.setState({ dueStats: await getFsrsStats() });
+  return true;
+});
 
 /** 把 fsrs_get_stats 换成给定聚合，其余命令返回复习活动的空但合法响应。 */
 function mockBackend(statsPayload: ReturnType<typeof stats>) {
@@ -85,6 +90,7 @@ describe('TodayScreen progress and empty states', () => {
     useFsrsReviewStore.setState({
       screen: 'today',
       dueCards: [],
+      dueStats: null,
       dueTotal: 0,
       loading: false,
       error: null,

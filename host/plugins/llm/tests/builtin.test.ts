@@ -54,7 +54,7 @@ describe('builtin_vendors.rs', () => {
     expect(vendor.apiProtocol).toBe('openai_responses');
     expect(vendor.supportsOpenaiResponses).toBe(true);
 
-    const expectedModels = ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini'];
+    const expectedModels = ['gpt-6.3-astra', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini'];
     const models = BUILTIN_MODELS.filter((model) => model.vendorId === 'builtin-openai-codex');
     expect(models.length).toBe(expectedModels.length);
     for (const modelId of expectedModels) {

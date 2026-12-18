@@ -206,7 +206,8 @@ async function invoke(page, cmd, args = {}, timeoutMs = 20_000) {
 }
 
 async function passFirstRun(page) {
-  await page.getByRole('button', { name: /我已阅读并同意|I have read and agree/ }).click({ timeout: 60_000 });
+  await page.getByTestId('user-agreement-consent-checkbox').check({ timeout: 60_000 });
+  await page.getByTestId('user-agreement-agree-continue').click();
   await page.getByTestId('wb-dock').waitFor({ state: 'visible', timeout: 30_000 });
   const browse = page.getByRole('button', { name: /先随便看看|Just look around first/ });
   const skip = page.getByTestId('wb-empty-tour-skip');

@@ -41,6 +41,7 @@ import { consumeIntentionalRemoval } from './dragDropRouting';
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { type ImperativePanelHandle } from 'react-resizable-panels';
+import { publishNotesFindQuery } from '@/events/notesFindQuery';
 import { registerOpenResourceHandler, type OpenResourceHandler } from '@/dstu/openResource';
 import type { DstuNode } from '@/dstu/types';
 import { createEmpty, dstu, type CreatableResourceType } from '@/dstu';
@@ -1475,6 +1476,9 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       title: item.title,
       dstuPath: item.path || `/${item.id}`,
     });
+    if (item.type === 'note' && item.snippetQuery) {
+      publishNotesFindQuery({ noteId: item.id, query: item.snippetQuery, readFirst: isSmallScreen });
+    }
     if (isSmallScreen) {
       setScreenPosition('right');
     }

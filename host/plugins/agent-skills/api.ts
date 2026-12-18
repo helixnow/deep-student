@@ -328,7 +328,10 @@ export interface AgentSkillsService {
 }
 
 /** Secure settings operations consumed by L19 and L06 (mcp_settings_store.rs). */
+export { setDesktopBinding } from './src/desktop/contract.ts';
+export type { DesktopSession, DesktopOffer } from './src/desktop/contract.ts';
 export interface AgentToolsService {
+  readonly desktop?: import('./src/desktop/contract.ts').DesktopSession;
   /**
    * Register executors owned by another plugin (L10/L21/L24, …) in registration
    * order. The chat tool runtime orders `toolExecutors()` by the Rust roster

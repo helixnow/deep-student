@@ -15,6 +15,7 @@ import { CompletionCard, extractCompletionData } from '../../components/Completi
 import { ShellOutputView } from './components';
 import { TodoListBlock } from './todoList';
 import { PaperSaveBlock } from './paperSave';
+import { DesktopCardDraft } from './components/DesktopCardDraft';
 
 // ============================================================================
 // Views
@@ -340,6 +341,8 @@ const entries = (group: string, tools: readonly string[], value: ChatToolResultC
   tools.map((tool): SlotContribution<ChatToolResultContribution> => ({ id: `dstu.ui.chat/tool-result/${group}/${tool}`, key: tool, value }));
 
 export const officialToolResultEntries: readonly SlotContribution<ChatToolResultContribution>[] = Object.freeze([
+  ...entries('desktop', ['desktop_prepare_cards'], { placement: 'block', component: DesktopCardDraft,
+    when: ({ block, toolName }) => block.status === 'success' && toolName === 'builtin-desktop_prepare_cards' }),
   ...entries('todo', TODO_TOOLS, { placement: 'block', component: TodoToolResult }),
   ...entries('paper-save', ['paper_save'], { placement: 'block', component: PaperSaveToolResult, match: 'qualified' }),
   ...entries('completion', ['attempt_completion'], {

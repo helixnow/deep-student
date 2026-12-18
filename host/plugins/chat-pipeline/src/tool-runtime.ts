@@ -203,8 +203,12 @@ export function bindChatToolRuntime(ctx: Context, authority: ToolRuntimeAuthorit
   const settings = ctx.settings;
   return {
     ...binding,
-    advertisement: toolAdvertisement(registry, (ids, llmContext) => tools.injectToolSchemas(ids, llmContext, schemas)),
+    advertisement: {
+      ...toolAdvertisement(registry, (ids, llmContext) => tools.injectToolSchemas(ids, llmContext, schemas)),
+      desktop: tools.desktop,
+    },
     gate: {
+      desktop: tools.desktop,
       killSwitchError: () => {
         const state = ctx.get('chatState');
         if (!state) return null; // Rust pipeline.kill_switch == None.

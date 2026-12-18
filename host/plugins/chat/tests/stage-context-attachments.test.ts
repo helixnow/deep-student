@@ -205,6 +205,19 @@ describe('chat_v2_stage_context_attachments via host.invoke', () => {
     expect(again.attachments[0]).toMatchObject({ relativePath: 'attachments/renamed.bin', reused: true });
   });
 
+  it('does not stage extracted text or paths as the original bytes of a missing document', async () => {
+    files.set('file_pdf', { name: 'missing.pdf', mimeType: 'application/pdf', inline: '第一章' });
+    files.set('file_image', { name: 'missing.jpg', mimeType: 'image/jpeg', inline: '/old/phone/photo.jpg' });
+    const result = await invoke('sess_missing', ['file_pdf', 'file_image'].map(sourceId => ({
+      resourceId: 'res_' + sourceId, sourceId, displayName: '',
+    })));
+    expect(result.attachments).toEqual([]);
+    expect(result.failures.map((f: { error: string }) => f.error)).toEqual([
+      'Attachment file_pdf has no raw content available in VFS',
+      'Attachment file_image has no raw content available in VFS',
+    ]);
+  });
+
   it('rejects unsafe archives as item failures and removes the new staged file', async () => {
     files.set('file_zip', { name: 'bad.zip', mimeType: 'application/zip',
       source: { kind: 'base64', data: writeZip([{ name: '../outside.txt', data: bytes('escape') }]).toString('base64') } });

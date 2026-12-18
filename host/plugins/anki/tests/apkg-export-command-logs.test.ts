@@ -1,6 +1,7 @@
 /** X6-LP-0060：真实 Host APKG 导出命令中的 Rust warn 与清理错误语义。 */
 import fs from 'node:fs';
 import path from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import type { AnkiCard } from '../../../../contracts/ipc/generated/_shared.ts';
 import { MAX_EXPORT_MEDIA_FILE_BYTES } from '../src/apkg-exporter.ts';
@@ -12,7 +13,7 @@ import { nodeAnkiLocalRuntime } from '../src/local-runtime.node.ts';
 let env: AnkiTestEnv;
 let home: string;
 beforeAll(async () => {
-  home = fs.mkdtempSync('/tmp/opencode/anki-export-logs-');
+  home = fs.mkdtempSync(path.join(tmpdir(), 'anki-export-logs-'));
   env = await createAnkiTestEnv({
     withReview: false,
     provide: { paths: { appDataDir: home, os: { home, temp: home } } },
@@ -20,9 +21,9 @@ beforeAll(async () => {
 });
 afterEach(() => { vi.restoreAllMocks(); });
 afterAll(async () => {
-  await env.dispose();
+  await env?.dispose();
   setAnkiLocalRuntime(null);
-  fs.rmSync(home, { recursive: true, force: true });
+  if (home) fs.rmSync(home, { recursive: true, force: true });
 });
 
 beforeEach(() => { setAnkiLocalRuntime(nodeAnkiLocalRuntime); });

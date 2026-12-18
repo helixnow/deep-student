@@ -132,6 +132,7 @@ export interface AnkiLibraryListFilter {
   sort?: string | null;
   sortDesc?: boolean | null;
   deck?: string | null;
+  importDocumentId?: string | null;
 }
 
 /** `AnkiLibraryStatusCounts`（`database/mod.rs:8071-8084`）。 */

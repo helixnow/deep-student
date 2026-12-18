@@ -96,6 +96,7 @@ type Translate = (key: string, options?: Record<string, unknown>) => string;
 
 const SEARCH_DEBOUNCE_MS = 180;
 const BULK_DELETE_DISARM_MS = 4000;
+const IMPORT_STUDY_LIMIT = 200;
 
 interface PendingCsvImport {
   file?: File;
@@ -112,8 +113,22 @@ interface ApkgImportSummary {
   importedCards: number;
   reviewEnqueued: number;
   reviewWithHistory: number;
+  reviewSuspended: number;
   mediaCount: number;
-  sampledCards: AnkiLibraryCard[];
+  mediaSkipped: number;
+  documentId?: string;
+  legacyCards?: AnkiLibraryCard[];
+}
+
+function importStudyLabel(t: Translate, count: number, starting: boolean): string {
+  if (starting) return t('common:flashcards_import_banner.starting_study', { defaultValue: 'Starting study…' });
+  if (!count) return t('common:flashcards_import_banner.all_suspended', { defaultValue: 'All cards suspended' });
+  if (count > IMPORT_STUDY_LIMIT) {
+    return t('common:flashcards_import_banner.study_first_batch', {
+      count: IMPORT_STUDY_LIMIT, defaultValue: 'Study the first {{count}} cards',
+    });
+  }
+  return t('common:flashcards_import_banner.start_studying', { defaultValue: 'Start Studying Now' });
 }
 
 export interface LibraryScreenProps {
@@ -305,7 +320,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const bulkSetSuspended = useFlashcardsLibraryStore((state) => state.bulkSetSuspended);
   const bulkDelete = useFlashcardsLibraryStore((state) => state.bulkDelete);
   const creating = useFlashcardsLibraryStore((state) => state.creating);
-  const importing = useFlashcardsLibraryStore((state) => state.importing);
+  const importPhase = useFlashcardsLibraryStore((state) => state.importPhase);
+  const importing = importPhase != null;
   const createCard = useFlashcardsLibraryStore((state) => state.createCard);
   const importApkg = useFlashcardsLibraryStore((state) => state.importApkg);
   const importCsv = useFlashcardsLibraryStore((state) => state.importCsv);
@@ -324,6 +340,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const [pendingCsvImport, setPendingCsvImport] = useState<PendingCsvImport | null>(null);
   const [apkgImportSummary, setApkgImportSummary] = useState<ApkgImportSummary | null>(null);
   const [studyingImportedDeck, setStudyingImportedDeck] = useState(false);
+  const studyableImportCount = apkgImportSummary
+    ? Math.max(0, apkgImportSummary.importedCards - apkgImportSummary.reviewSuspended)
+    : 0;
   const [importDragActive, setImportDragActive] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState<boolean>(
     () => initialHydratedView?.filtersOpen ?? false,
@@ -352,6 +371,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const submittingDraftRef = useRef(false);
   const apkgFileInputRef = useRef<HTMLInputElement | null>(null);
   const csvFileInputRef = useRef<HTMLInputElement | null>(null);
+  const libraryScreenRef = useRef<HTMLDivElement | null>(null);
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef<number>(
     peekPendingLibraryCardFocus() ? 0 : (initialHydratedView?.scrollTop ?? 0),
@@ -493,8 +513,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     };
   }, [composerOpen]);
 
-  const onRefreshEvent = useCallback(() => {
-    void useFlashcardsLibraryStore.getState().refresh();
+  const onRefreshEvent = useCallback((event: Event) => {
+    const library = useFlashcardsLibraryStore.getState();
+    // 当前窗口导入成功后由 store 刷新，其他窗口仍处理导入事件。
+    if (library.importPhase != null && (event as CustomEvent).detail?.reason === 'import') return;
+    void library.refresh();
   }, []);
   useEventRegistry(
     [{ target: 'window', type: FSRS_LIBRARY_REFRESH_EVENT, listener: onRefreshEvent }],
@@ -979,14 +1002,30 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
     void importApkg(file ? { file } : undefined).then(async (outcome) => {
       if (outcome.status === 'imported') {
-        const { importedCards: count, reviewEnqueued: queued, reviewWithHistory: history } = outcome;
-        const message =
-          queued <= 0
-            ? translate('library.import.success', { count })
-            : history > 0
-              ? translate('library.import.successQueuedWithHistory', { count, queued, history })
-              : translate('library.import.successQueued', { count, queued });
-        showGlobalNotification('success', message);
+        const { importedCards: count, reviewWithHistory: history, reviewSuspended: suspended = 0 } = outcome;
+        const queued = Math.max(0, outcome.reviewEnqueued - suspended);
+        if (count === 0) {
+          showGlobalNotification('info', translate('common:flashcards_import_banner.no_new_cards', {
+            defaultValue: 'No new cards to import',
+          }));
+          setApkgImportSummary(null);
+          setImportPanelMode(null);
+          return;
+        }
+        // Mobile can show an actionable summary for this import. Legacy responses
+        // without a document ID and background imports still need the global notice.
+        const screen = libraryScreenRef.current;
+        if (outcome.documentId && screen?.dataset.singleScroll === 'true' && getComputedStyle(screen).visibility !== 'hidden') {
+          resetScrollPosition();
+        } else {
+          const message =
+            queued <= 0
+              ? translate('library.import.success', { count })
+              : history > 0 && suspended === 0
+                ? translate('library.import.successQueuedWithHistory', { count, queued, history })
+                : translate('library.import.successQueued', { count, queued });
+          showGlobalNotification('success', message);
+        }
         setImportPanelMode(null);
 
         const postStore = useFlashcardsLibraryStore.getState();
@@ -1000,7 +1039,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             return b.delta - a.delta;
           });
 
-        const newItems = postStore.items.filter((item) => !prevCardIds.has(item.id));
+        const newItems = postStore.items.filter((item) => outcome.documentId
+          ? item.sourceId === outcome.documentId
+          : !prevCardIds.has(item.id));
         const inferredItemDeck = newItems.map(extractCardDeckPath).find((name) => name.length > 0) ?? '';
         const topDeck = deckDeltas[0];
         const deckFilterPath: string | null = topDeck
@@ -1017,17 +1058,18 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             : fallbackDeckName;
 
         let sampledCards = newItems;
-        if (deckFilterPath !== null && sampledCards.length < count) {
+        if (outcome.mediaImported === undefined && deckFilterPath !== null && sampledCards.length < count) {
           try {
             const fetched = await listAnkiLibraryCards({
               deck: deckFilterPath,
+              import_document_id: outcome.documentId,
               page: 1,
               page_size: Math.min(Math.max(count, 20), 200),
               sort: 'created',
               sort_desc: true,
             });
             if (Array.isArray(fetched?.items) && fetched.items.length > 0) {
-              sampledCards = fetched.items;
+              sampledCards = fetched.items.filter((item) => !outcome.documentId || item.sourceId === outcome.documentId);
             }
           } catch {
             // Best-effort media & batch sample fetch; keep summary responsive even if lookup fails.
@@ -1040,34 +1082,33 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           importedCards: count,
           reviewEnqueued: queued,
           reviewWithHistory: history,
-          mediaCount: countBatchMedia(sampledCards),
-          sampledCards,
+          reviewSuspended: suspended,
+          mediaCount: outcome.mediaImported ?? countBatchMedia(sampledCards),
+          mediaSkipped: outcome.mediaSkipped ?? 0,
+          documentId: outcome.documentId,
+          legacyCards: !outcome.documentId && deckFilterPath === null ? newItems : undefined,
         });
       }
       // canceled 静默；failed 已写入 actionError 由页内错误条呈现
     });
-  }, [importing, importApkg, translate]);
+  }, [importing, importApkg, resetScrollPosition, translate]);
 
   const handleStudyImportedDeck = useCallback(async () => {
     if (!apkgImportSummary || studyingImportedDeck) return;
     setStudyingImportedDeck(true);
     try {
-      let playable: AnkiLibraryCard[] = [];
-      try {
-        const fetched = await listAnkiLibraryCards({
-          ...(apkgImportSummary.deckFilterPath !== null ? { deck: apkgImportSummary.deckFilterPath } : {}),
-          page: 1,
-          page_size: Math.min(Math.max(apkgImportSummary.importedCards, 50), 200),
-          sort: 'created',
-          sort_desc: true,
-        });
-        playable = (fetched?.items ?? []).filter((card) => !card.suspended);
-      } catch {
-        // Fallback to sampled cards below.
-      }
-      if (playable.length === 0) {
-        playable = apkgImportSummary.sampledCards.filter((card) => !card.suspended);
-      }
+      const { documentId, deckFilterPath, importedCards, legacyCards } = apkgImportSummary;
+      // Older imports may lack both identifiers. Never query an unrelated global page
+      // or fall back to stale samples after a card has been suspended or removed.
+      const cards = legacyCards ?? (await listAnkiLibraryCards({
+        ...(documentId ? { import_document_id: documentId } : { deck: deckFilterPath ?? undefined }),
+        status: 'studyable',
+        page: 1,
+        page_size: Math.min(Math.max(importedCards, 50), IMPORT_STUDY_LIMIT),
+        sort: 'created',
+        sort_desc: true,
+      })).items;
+      const playable = cards.filter(card => !card.suspended && (!documentId || card.sourceId === documentId));
       if (playable.length === 0) {
         showGlobalNotification(
           'info',
@@ -1213,8 +1254,10 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     setComposerOpen(false);
     setImportDragActive(false);
     setPendingCsvImport(null);
+    setApkgImportSummary(null);
+    if (useMobileSingleScroll) resetScrollPosition();
     setImportPanelMode((prev) => (prev === 'apkg' ? null : 'apkg'));
-  }, [importing]);
+  }, [importing, resetScrollPosition, useMobileSingleScroll]);
 
   const handleImportCsv = useCallback(() => {
     if (importing) return;
@@ -1805,7 +1848,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   );
 
   const content = (
-    <div className="wb-fc-screen fc-lib-screen" data-single-scroll={useMobileSingleScroll ? 'true' : undefined}>
+    <div ref={libraryScreenRef} className="wb-fc-screen fc-lib-screen" data-single-scroll={useMobileSingleScroll ? 'true' : undefined}>
       <div className="wb-fc-toolbar">
         <LibrarySearchBar
           storeQuery={query}
@@ -1839,28 +1882,29 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             defaultValue: 'Anki deck import summary',
           })}
           data-testid="fc-lib-apkg-import-summary"
-          className="flex flex-col gap-3 rounded-xl border border-success/35 bg-success/10 p-3.5 text-sm shadow-sm sm:flex-row sm:items-center sm:justify-between"
+          className="relative flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-xl border border-success/35 bg-success/5 p-3 text-sm"
         >
-          <div className="flex min-w-0 items-start gap-2.5">
+          <div className="flex min-w-0 flex-1 basis-64 items-start gap-2 pe-9 lg:pe-0">
             <CheckCircle
               size={20}
               weight="duotone"
               aria-hidden="true"
               className="mt-0.5 shrink-0 text-success"
             />
-            <div className="min-w-0 space-y-1">
+            <div className="min-w-0 space-y-1.5">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                 <span className="font-semibold text-foreground">
                   {translate('common:flashcards_import_banner.title', { defaultValue: 'Deck imported' })}
                 </span>
                 <span
                   data-testid="fc-lib-apkg-summary-deck"
-                  className="max-w-full truncate rounded-md border border-border/60 bg-background/80 px-2 py-0.5 text-xs font-medium text-foreground"
+                  title={apkgImportSummary.deckName}
+                  className="max-w-full truncate text-sm text-muted-foreground"
                 >
                   {apkgImportSummary.deckName}
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs tabular-nums text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
                 <span data-testid="fc-lib-apkg-summary-cards">
                   {translate('common:flashcards_import_banner.cards_count', {
                     count: apkgImportSummary.importedCards,
@@ -1868,10 +1912,18 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                   })}
                 </span>
                 {apkgImportSummary.reviewEnqueued > 0 ? (
-                  <span>
+                  <span data-testid="fc-lib-apkg-summary-queued">
                     {translate('common:flashcards_import_banner.queued_count', {
                       count: apkgImportSummary.reviewEnqueued,
                       defaultValue: '{{count}} added to review',
+                    })}
+                  </span>
+                ) : null}
+                {apkgImportSummary.reviewSuspended > 0 ? (
+                  <span data-testid="fc-lib-apkg-summary-suspended">
+                    {translate('common:flashcards_import_banner.suspended_count', {
+                      count: apkgImportSummary.reviewSuspended,
+                      defaultValue: '{{count}} suspended',
                     })}
                   </span>
                 ) : null}
@@ -1880,6 +1932,14 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                     {translate('common:flashcards_import_banner.media_count', {
                       count: apkgImportSummary.mediaCount,
                       defaultValue: '{{count}} media files',
+                    })}
+                  </span>
+                ) : null}
+                {apkgImportSummary.mediaSkipped > 0 ? (
+                  <span data-testid="fc-lib-apkg-summary-skipped" className="text-amber-700 dark:text-amber-400">
+                    {translate('common:flashcards_import_banner.media_skipped', {
+                      count: apkgImportSummary.mediaSkipped,
+                      defaultValue: '{{count}} media files skipped',
                     })}
                   </span>
                 ) : null}
@@ -1894,20 +1954,18 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               </div>
             </div>
           </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2 max-lg:w-full">
             <DsButton
               type="button"
               variant="primary"
               size="sm"
-              disabled={studyingImportedDeck}
+              disabled={studyingImportedDeck || studyableImportCount === 0}
               data-testid="fc-lib-apkg-summary-study"
               onClick={() => void handleStudyImportedDeck()}
-              className="gap-1.5 text-xs"
+              className="wb-fcx-cta-primary gap-1.5 text-sm max-lg:grow"
             >
               <Play size={14} weight="fill" aria-hidden="true" />
-              {studyingImportedDeck
-                ? translate('common:flashcards_import_banner.starting_study', { defaultValue: 'Starting study…' })
-                : translate('common:flashcards_import_banner.start_studying', { defaultValue: 'Start Studying Now' })}
+              {importStudyLabel(translate, studyableImportCount, studyingImportedDeck)}
             </DsButton>
             {apkgImportSummary.deckFilterPath !== null ? (
               <DsButton
@@ -1916,11 +1974,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 size="sm"
                 data-testid="fc-lib-apkg-summary-filter"
                 onClick={handleFilterImportedDeck}
-                className="gap-1.5 text-xs"
+                className="gap-1.5 text-sm max-lg:grow"
               >
                 <Funnel size={14} aria-hidden="true" />
                 {translate('common:flashcards_import_banner.filter_deck', {
-                  defaultValue: 'Filter Deck in Library',
+                  defaultValue: 'View deck',
                 })}
               </DsButton>
             ) : null}
@@ -1928,6 +1986,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               type="button"
               variant="ghost"
               size="icon"
+              className="max-lg:absolute max-lg:end-0 max-lg:top-0"
               data-testid="fc-lib-apkg-summary-dismiss"
               aria-label={translate('common:close', { defaultValue: 'Close' })}
               title={translate('common:close', { defaultValue: 'Close' })}
@@ -2051,6 +2110,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             onDragLeave={() => setImportDragActive(false)}
             onDrop={handleImportDrop}
             data-testid="fc-lib-import-dropzone"
+            aria-busy={importing}
             className={cn(
               'flex flex-col items-start justify-between gap-3 rounded-xl border border-dashed p-4 transition-colors sm:flex-row sm:items-center',
               importDragActive
@@ -2059,16 +2119,27 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             )}
           >
             <div className="space-y-1 text-xs text-muted-foreground">
-              <p className="text-sm font-medium text-foreground">
-                {importPanelMode === 'apkg'
-                  ? translate('library.import.apkgDropHint', { defaultValue: 'Drop an .apkg file here, or choose a local file to import' })
-                  : translate('library.import.csvDropHint', { defaultValue: 'Drop a .csv / .tsv file here, or choose a local file to import' })}
-              </p>
-              <p>
-                {importPanelMode === 'apkg'
-                  ? translate('library.import.hint')
-                  : translate('library.import.csvHint')}
-              </p>
+              {importing && importPanelMode === 'apkg' ? (
+                <div role="status" className="flex items-center gap-2 text-sm text-foreground">
+                  <Stack size={18} aria-hidden="true" className="shrink-0 text-primary" />
+                  {importPhase === 'refreshing'
+                    ? translate('library.import.refreshing', { defaultValue: 'Updating the card library…' })
+                    : translate('library.import.reading', { defaultValue: 'Importing cards, review history and media…' })}
+                </div>
+              ) : (
+                <>
+                  <p className="text-sm font-medium text-foreground">
+                    {importPanelMode === 'apkg'
+                      ? translate('library.import.apkgDropHint', { defaultValue: 'Drop an .apkg file here, or choose a local file to import' })
+                      : translate('library.import.csvDropHint', { defaultValue: 'Drop a .csv / .tsv file here, or choose a local file to import' })}
+                  </p>
+                  <p>
+                    {importPanelMode === 'apkg'
+                      ? translate('library.import.hint')
+                      : translate('library.import.csvHint')}
+                  </p>
+                </>
+              )}
               {importPanelMode === 'apkg' ? (
                 <input
                   ref={apkgFileInputRef}
@@ -2097,11 +2168,12 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 />
               )}
             </div>
-            <div className="flex shrink-0 items-center gap-2">
+            <div className={cn('shrink-0 items-center gap-2 max-sm:w-full', importing && importPanelMode === 'apkg' ? 'hidden' : 'flex')}>
               <DsButton
                 type="button"
                 variant="primary"
                 size="sm"
+                className="wb-fcx-cta-primary max-sm:w-full"
                 disabled={importing}
                 data-testid={importPanelMode === 'apkg' ? 'fc-lib-apkg-choose-btn' : 'fc-lib-csv-choose-btn'}
                 onClick={() => {

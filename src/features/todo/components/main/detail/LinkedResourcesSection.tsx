@@ -10,7 +10,7 @@ import { Input } from '@/components/ui/shad/Input';
 import * as dstuApi from '@/dstu/api';
 import type { DstuNode, DstuNodeType } from '@/dstu/types';
 import { getResourceIcon, type ResourceIconType } from '@/features/learning-hub/icons';
-import { useRecentStore } from '@/features/learning-hub/stores/recentStore';
+import { useRecentStore } from '@/stores/recentStore';
 import { useTodoStore } from '../../../stores/useTodoStore';
 import { parseAttachments, type TodoItem } from '../../../types';
 import { InlineReveal } from './InlineReveal';

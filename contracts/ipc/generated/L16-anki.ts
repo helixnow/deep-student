@@ -274,6 +274,7 @@ export type ListAnkiCardsRequest = {
   sort?: string | null;
   sortDesc?: boolean | null;
   deck?: string | null;
+  importDocumentId?: string | null;
   includeDecks?: boolean | null;
 };
 /** dstu_core::models::MemoryCandidate */

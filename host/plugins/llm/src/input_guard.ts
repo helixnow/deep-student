@@ -9,6 +9,7 @@ import { AppError } from '../../../platform/errors/api.ts';
 import type { JsonValue } from '../../../platform/errors/api.ts';
 import type { ApiConfig } from '../api.ts';
 import { estimateTokens } from './tokens.ts';
+import { findRegistryCapabilities } from './capabilities.ts';
 import {
   LLM_ERROR_CODE_COMPACTION_REQUIRED, LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED,
   attachLlmErrorCode,
@@ -46,9 +47,10 @@ function asArray(value: JsonValue): JsonValue[] | null {
   return Array.isArray(value) ? value : null;
 }
 
-/** 有效输入上限：供应商窗口减输出预留，输出预留最多占窗口一半。 */
+/** 供应商窗口减输出预留，同时遵守模型独立的输入上限。 */
 export function effectiveRequestInputLimit(
-  config: Pick<ApiConfig, 'contextWindow' | 'maxOutputTokens' | 'maxTokensLimit'>,
+  config: Pick<ApiConfig, 'contextWindow' | 'maxOutputTokens' | 'maxTokensLimit'>
+    & Partial<Pick<ApiConfig, 'model' | 'providerScope'>>,
   overrideLimit?: number | null,
 ): number | null {
   const configuredWindow = config.contextWindow ?? null;
@@ -58,9 +60,9 @@ export function effectiveRequestInputLimit(
   const maxOutput = configuredLimit !== null && configuredLimit > 0
     ? Math.min(requested, configuredLimit) : requested;
   const outputReserve = Math.min(maxOutput, Math.floor(window / 2));
-  const providerLimit = window - outputReserve;
-  const override = overrideLimit ?? null;
-  return override !== null ? Math.min(override, providerLimit) : providerLimit;
+  const inputLimit = config.model
+    ? findRegistryCapabilities(config.model, config.providerScope)?.max_input_tokens : null;
+  return Math.min(window - outputReserve, inputLimit ?? Infinity, overrideLimit ?? Infinity);
 }
 
 const IMAGE_PAYLOAD_PLACEHOLDER = '[image payload]';

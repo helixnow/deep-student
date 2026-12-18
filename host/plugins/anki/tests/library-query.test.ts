@@ -491,6 +491,70 @@ describe('src/cmd/enhanced_anki.rs::list_anki_library_cards', () => {
     expect(await ids({ search: 'literal%tag' })).toEqual(['card-due']);
   });
 
+  it('keeps deck totals global and status counts scoped before applying the selected status', async () => {
+    const list = (filter: Record<string, unknown>) => env.host.invoke<LibraryListResponse>('list_anki_library_cards', {
+      request: { pageSize: 1, includeDecks: true, ...filter },
+    });
+    const all = await list({ status: 'studyable' });
+    expect(all.total).toBe(4);
+    expect(all.statusCounts).toEqual(listAnkiLibraryCardsFiltered(db, null, null, {}, 1, 1, NOW).statusCounts);
+    for (const filter of [{ deck: '语文::古诗' }, { search: 'literal%tag' }, { deck: '' },
+      { importDocumentId: 'missing' }, { templateId: 'missing' }]) {
+      const grouped = await list({ ...filter, status: 'suspended' });
+      const plain = await list({ ...filter, includeDecks: false, status: 'suspended' });
+      expect(grouped.decks).toEqual(all.decks);
+      expect(grouped.statusCounts).toEqual(plain.statusCounts);
+      expect(grouped.total).toBe(plain.total);
+      expect(plain.decks).toBeUndefined();
+    }
+  });
+
+  it('paginates tied timestamps before reading state and counts only exact deck families', () => {
+    db.run("UPDATE anki_cards SET created_at = '2026-01-10'");
+    db.run("UPDATE anki_cards SET extra_fields_json = ?1 WHERE id = 'card-new'", [JSON.stringify({ _deck: '语文课' })]);
+    const page = (n: number) => listAnkiLibraryCardsFiltered(db, null, null, { deck: '语文' }, n, 2, NOW, true);
+    const first = page(1);
+    const next = page(2);
+    expect(first.total).toBe(4);
+    expect(first.statusCounts).toMatchObject({ all: 4, new: 0, suspended: 1 });
+    expect(first.decks?.find(d => d.name === '语文课')?.new).toBe(1);
+    expect([...first.items, ...next.items].map(card => card.id)).toEqual(
+      ['card-unenqueued', 'card-suspended', 'card-learning', 'card-due']);
+    expect(page(3).items).toEqual([]);
+  });
+
+  it('returns an empty deck list and zero counts when no live tasks remain', () => {
+    db.run("UPDATE document_tasks SET deleted_at = '2026-01-01T00:00:00Z'");
+    expect(listAnkiLibraryCardsFiltered(db, null, null, {}, 1, 1, NOW, true)).toEqual({
+      items: [], total: 0, decks: [],
+      statusCounts: { all: 0, due: 0, new: 0, learning: 0, review: 0, suspended: 0, notEnqueued: 0 },
+    });
+  });
+
+  it('filters the imported document and suspended cards before paging through a shared deck', async () => {
+    db.run("UPDATE anki_cards SET source_type = 'apkg_import', source_id = 'recent' WHERE id IN ('card-new', 'card-suspended')");
+    db.run("UPDATE anki_cards SET source_type = 'apkg_import', source_id = 'older' WHERE id = 'card-due'");
+    db.run("UPDATE anki_cards SET created_at = '2026-01-10' WHERE id = 'card-suspended'");
+    const result = await env.host.invoke<LibraryListResponse>('list_anki_library_cards', {
+      request: { pageSize: 1, importDocumentId: 'recent', status: 'studyable', deck: '语文' },
+    });
+    expect(result).toMatchObject({
+      total: 1, items: [{ id: 'card-new', sourceId: 'recent' }], statusCounts: { all: 2, suspended: 1 },
+    });
+    const missing = listAnkiLibraryCardsFiltered(db, null, null, { importDocumentId: 'unknown' }, 1, 1, NOW);
+    expect(missing.total).toBe(0);
+  });
+
+  it('uses each card’s own deck override or the joined task default, even for mixed-deck APKG files', () => {
+    db.run('UPDATE anki_cards SET extra_fields_json = ?1 WHERE id = ?2', [
+      JSON.stringify({ _deck: '📖::Physics' }), 'card-new',
+    ]);
+    const byDeck = (deck: string) => listAnkiLibraryCardsFiltered(db, null, null, { deck }, 1, 20, NOW);
+    expect(byDeck('📖').items.map(row => row.id)).toEqual(['card-new']);
+    expect(byDeck('语文').total).toBe(4);
+    expect(byDeck('📖::Physics').total).toBe(1);
+  });
+
   it('enriches_review_versions_and_undoable_latest_review', async () => {
     const response = await env.host.invoke<LibraryListResponse>('list_anki_library_cards', {
       request: { search: 'alpha' },

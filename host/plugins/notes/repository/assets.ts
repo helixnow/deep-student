@@ -86,7 +86,7 @@ export function saveNoteAsset(
   const file = `${randomUUID()}.${mimeExtension(mime, defaultExt)}`;
   const absolute = join(dir, file);
   try {
-    notesLocalRuntime().writeBytes(absolute, bytes);
+    notesLocalRuntime().writeBytes(absolute, bytes, { exclusive: true });
   } catch (error) {
     throw new AssetError('filesystem', `写入资源失败: ${message(error)}`);
   }

@@ -183,9 +183,15 @@ function toolResultItem(message: JsonValue): JsonValue | undefined {
   const callId = string(field(message, 'tool_call_id'));
   if (callId === undefined) return undefined;
   const content = field(message, 'content');
-  let output = '';
+  let output: JsonValue = '';
   if (typeof content === 'string') output = content;
-  else if (Array.isArray(content)) output = content.map(part => string(field(part, 'text'))).filter((text): text is string => text !== undefined).join('\n');
+  else if (Array.isArray(content)) {
+    const parts: JsonValue[] = [];
+    pushMessageParts(parts, 'tool', content);
+    output = parts.some(part => field(part, 'type') === 'input_image')
+      ? parts
+      : content.map(part => string(field(part, 'text'))).filter((text): text is string => text !== undefined).join('\n');
+  }
   return { type: 'function_call_output', call_id: callId, output };
 }
 
@@ -893,6 +899,8 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
           payload.prompt_cache_options = structuredClone(rawPromptCacheOptions);
         } else if (cacheRetention === 'none') {
           payload.prompt_cache_options = { mode: 'explicit' };
+        } else if (modelSegment(model) === 'gpt-6.3-astra') {
+          payload.prompt_cache_options = { mode: 'implicit', ttl: cacheRetention === 'long' ? '12h' : '30m' };
         } else if (cacheRetention === 'short') {
           payload.prompt_cache_options = { mode: 'automatic', retention: '30m' };
         } else if (cacheRetention === 'long') {

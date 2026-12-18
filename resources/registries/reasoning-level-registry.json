@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "updated_at": "2026-10-03",
+  "updated_at": "2026-12-17",
   "purpose": "思考强度档位能力表：官方渠道按此表就近吸附映射（含协议上限），自定义/中转渠道五档直通不做裁剪（中转站自行完成上游映射）。",
   "usage": "后端在 LLMManager::apply_reasoning_config 中于适配器执行前统一映射；前端统一展示五档 + 关闭开关，不再按模型裁剪档位。",
   "notes": [
@@ -45,6 +45,19 @@
       "verified_at": "2026-10-03",
       "verification": "official",
       "notes": "Astra 不接受 none/minimal：官方后端错误文本列出 low,medium,high,xhigh,max。"
+    },
+    {
+      "id": "openai-gpt63-astra",
+      "family": "openai",
+      "model_contains": ["gpt-6.3-astra"],
+      "levels": ["low", "medium", "high", "xhigh", "max"],
+      "level_aliases": { "none": "low", "minimal": "low" },
+      "default": "medium",
+      "can_disable": false,
+      "source_url": "https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort",
+      "verified_at": "2026-12-17",
+      "verification": "official",
+      "notes": "Responses 和 Chat Completions 均支持五档固定强度。medium 沿用 DeepStudent 的 OpenAI 预设。"
     },
     {
       "id": "openai-gpt61-sol",

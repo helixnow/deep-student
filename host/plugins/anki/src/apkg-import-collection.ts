@@ -12,7 +12,7 @@ import {
   hasRevlogTable,
   iterateLegacyCollectionCards,
   listCardsTableColumnNames,
-  listCollectionRevlogs,
+  iterateCollectionRevlogs,
   listModernDecks,
   listModernFields,
   listModernNotetypes,
@@ -21,10 +21,9 @@ import {
   prepareReadOnlyCollection,
   readCollectionCrt,
   readLegacyCollectionMetadata,
-  type AnkiRevlogRow,
   type LegacyCollectionCardRow,
 } from '../repository/apkg-import.ts';
-import { convertAnkiRevlogRows } from './apkg-import-fsrs.ts';
+import { convertAnkiRevlog } from './apkg-import-fsrs.ts';
 
 declare module './apkg-import-types.ts' {
   interface ParsedCard {
@@ -386,7 +385,6 @@ export function parseCollectionDatabase(
       if (hasSchedColumns) hasCardData = cardsTableHasColumn(db, 'data');
       const hasNoteData = notesTableHasDataColumn(db);
 
-      const revlogsByCardId = loadCollectionRevlogs(db);
       const cards: ParsedCard[] = [];
       let materializedBytes = 0;
       let joinedCardRows = 0;
@@ -424,7 +422,7 @@ export function parseCollectionDatabase(
             if (currentGroup !== null) {
               const group = currentGroup;
               currentGroup = null;
-              flushNoteGroup(models, deckNameById, group, mediaPaths, revlogsByCardId, cards, warnings, (count) => {
+              flushNoteGroup(models, deckNameById, group, mediaPaths, cards, warnings, (count) => {
                 schedMetadataCards += count;
               }, runtime.logger);
             }
@@ -491,7 +489,7 @@ export function parseCollectionDatabase(
       if (currentGroup !== null) {
         const group = currentGroup;
         currentGroup = null;
-        flushNoteGroup(models, deckNameById, group, mediaPaths, revlogsByCardId, cards, warnings, (count) => {
+        flushNoteGroup(models, deckNameById, group, mediaPaths, cards, warnings, (count) => {
           schedMetadataCards += count;
         }, runtime.logger);
       }
@@ -501,6 +499,7 @@ export function parseCollectionDatabase(
           `APKG has ${cardCount} card rows but only ${joinedCardRows} rows reference valid notes`,
         );
       }
+      attachCollectionRevlogs(db, cards);
       // col.crt 在 legacy 与现代 schema 中均存在；读取失败（极简合成包）时退化为立即到期。
       let collectionCrtSecs: number | null = null;
       try {
@@ -540,25 +539,21 @@ export function parseCollectionDatabase(
 
 const REQUIRED_REVLOG_COLUMNS = ['id', 'cid', 'ease', 'ivl', 'lastIvl', 'time', 'type'] as const;
 
-function loadCollectionRevlogs(db: DatabaseHandle): Map<number, FsrsImportedReviewLog[]> {
-  const result = new Map<number, FsrsImportedReviewLog[]>();
-  if (!hasRevlogTable(db)) return result;
-  const cols = new Set(listTableColumns(db, 'revlog').map((col) => col.name));
-  if (!REQUIRED_REVLOG_COLUMNS.every((name) => cols.has(name))) return result;
+function attachCollectionRevlogs(db: DatabaseHandle, cards: readonly ParsedCard[]): void {
+  if (!hasRevlogTable(db)) return;
+  const cols = new Set(listTableColumns(db, 'revlog').map(col => col.name));
+  if (!REQUIRED_REVLOG_COLUMNS.every(name => cols.has(name))) return;
 
-  const grouped = new Map<number, AnkiRevlogRow[]>();
-  for (const row of listCollectionRevlogs(db)) {
-    if (!Number.isInteger(row.ease) || row.ease < 1 || row.ease > 4) continue;
-    if (!Number.isFinite(row.id) || row.id <= 0) continue;
-    const list = grouped.get(row.cid);
-    if (list) list.push(row);
-    else grouped.set(row.cid, [row]);
+  const byId = new Map<number, ParsedCard>();
+  for (const card of cards) byId.set(Number(card.extraFields.AnkiCardId), card);
+  for (const row of iterateCollectionRevlogs(db)) {
+    const card = byId.get(row.cid);
+    if (!card) continue; // 已折叠的同笔记卡片和孤立日志不需要常驻内存。
+    const log = convertAnkiRevlog(row, card.ankiRevlog?.at(-1));
+    if (log === null) continue;
+    (card.ankiRevlog ??= []).push(log);
+    if (card.ankiSched) card.ankiSched.latestRevlogMs = log.reviewMs;
   }
-  for (const [cid, rows] of grouped) {
-    const converted = convertAnkiRevlogRows(rows);
-    if (converted.length > 0) result.set(cid, converted);
-  }
-  return result;
 }
 
 function parseNoteCardScope(noteData: string): string | undefined {
@@ -584,7 +579,6 @@ function flushNoteGroup(
   deckNameById: ReadonlyMap<number, string>,
   group: PendingNoteGroup,
   mediaPaths: ReadonlyMap<string, string>,
-  revlogsByCardId: ReadonlyMap<number, FsrsImportedReviewLog[]>,
   cards: ParsedCard[],
   warnings: string[],
   onSchedMetadata: (count: number) => void,
@@ -622,13 +616,6 @@ function flushNoteGroup(
       const front = card.front;
       card.front = card.back;
       card.back = front;
-    }
-    const revlogs = revlogsByCardId.get(row.cardId);
-    if (revlogs && revlogs.length > 0) {
-      card.ankiRevlog = revlogs;
-      if (row.sched !== null) {
-        row.sched.latestRevlogMs = revlogs[revlogs.length - 1]!.reviewMs;
-      }
     }
     card.ankiSched = row.sched;
     if (row.sched !== null && hasReviewProgress(row.sched)) {

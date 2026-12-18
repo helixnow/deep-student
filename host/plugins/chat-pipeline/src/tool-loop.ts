@@ -1,8 +1,9 @@
 /** tool_loop.rs:468–2510 — execute_with_tools: one frozen request per round, same future for all rounds. */
+import type { WindowRef } from '../../../kernel/api.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { ChatV2Error, type ChatV2Emitter, type TokenUsage, type WaitingUserToolReason } from '../../chat/api.ts';
 import {
-  effectiveApiProtocolForConfig,
+  computeReasoningStateScope, effectiveApiProtocolForConfig,
   LLM_ERROR_CODE_COMPACTION_REQUIRED, LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED, llmErrorCode,
   type ApiConfig, type LLMManager, type LlmModel2Streaming, type LlmStreamEvents, type LlmStreamHooks,
   type StandardModel2Output, type StreamEventSink as LlmStreamEventSink,
@@ -103,6 +104,7 @@ export interface RoundUsageRecord {
 
 export interface ToolRoundInput {
   ctx: PipelineContext; emitter: ChatV2Emitter; adapter: ChatV2StreamingAdapter;
+  desktopSignal?: AbortSignal | null;
   toolCalls: StreamingToolCall[]; recursionDepth: number; frozenToolSchemas: Map<string, unknown>;
   mcpToolNameMapping: Map<string, { rawToolName: string; preferredServerId: string | null }>;
   state: ToolRoundState;
@@ -227,6 +229,15 @@ export class ToolLoop {
 
   async executeWithTools(ctx: PipelineContext, emitter: ChatV2Emitter, systemPrompt: string,
     initialDepth: number): Promise<void> {
+    try {
+      await this.runToolLoop(ctx, emitter, systemPrompt, initialDepth);
+    } finally {
+      this.deps.toolRounds?.advertisement?.desktop?.endTurn(ctx.sessionId, ctx.assistantMessageId);
+    }
+  }
+
+  private async runToolLoop(ctx: PipelineContext, emitter: ChatV2Emitter, systemPrompt: string,
+    initialDepth: number): Promise<void> {
     const { log } = this.deps;
     const signal = ctx.cancellationToken();
     // pipeline.rs:1143: once the outer cancellation wins, this future has no continuation.
@@ -249,7 +260,13 @@ export class ToolLoop {
       previousEmptyRequiredTools: new Set(),
     };
     let compactionCheckedDepth: number | null = null;
+    const desktopSession = this.deps.toolRounds?.advertisement?.desktop;
+    const handoffs: { after: string | undefined; content: string }[] = [];
+    let sharedWith: { id: string; scope: string } | undefined;
     for (;;) {
+      ensureActive();
+      const waiting = desktopSession?.waitForReturn(ctx.sessionId, ctx.assistantMessageId, signal);
+      if (waiting && !await waiting) throw new ChatV2Error('Cancelled');
       ensureActive();
       // hooks.rs default chain: ApprovalGateHook.before_turn is the trait default; TaskAuditHook logs.
       log.debug(`[ChatV2::audit] turn_start session=${ctx.sessionId} depth=${recursionDepth} accumulated_tool_results=${ctx.toolResults.length}`);
@@ -289,6 +306,12 @@ export class ToolLoop {
       log.info(`[ChatV2::pipeline] enable_thinking=${enableThinking} (from options: ${ctx.options.enableThinking == null ? 'None' : `Some(${ctx.options.enableThinking})`})`);
       const wrapConfig = await this.resolveActiveApiConfig(ctx);
       ensureActive();
+      // The user may have taken over while resolving the model or compacting.
+      const paused = desktopSession?.waitForReturn(ctx.sessionId, ctx.assistantMessageId, signal);
+      if (paused) {
+        if (!await paused) throw new ChatV2Error('Cancelled');
+        continue;
+      }
       const roundId = `tool-round-${recursionDepth}`;
       const adapter = new ChatV2StreamingAdapter(bindStreamingSink(emitter), ctx.assistantMessageId, {
         enableThinking, skillStateVersion: ctx.options.skillStateVersion, roundId, modelConfig: wrapConfig,
@@ -395,6 +418,42 @@ export class ToolLoop {
         log.debug('[ChatV2::pipeline] No tool runtime schema registry, schema_tool_ids are not advertised');
       }
       const injected = advertisement === null ? 0 : advertisement.injectSchemaTools(effectiveIds, llmContext);
+      // A local desktop grant belongs to this window and this active, single-model turn.
+      const desktopScope = !toolsDisabled && wrapConfig?.isMultimodal && wrapConfig.supportsTools &&
+        ['openai_responses', 'openai_chat_completions'].includes(protocolOf(wrapConfig) ?? '') &&
+        ctx.options.executionAllowedTools == null && !ctx.options.continueVariantId &&
+        !(ctx.options as { targetVariantId?: string | null }).targetVariantId
+        ? computeReasoningStateScope(wrapConfig) : null;
+      if (sharedWith && (wrapConfig?.id !== sharedWith.id || sharedWith.scope !== desktopScope)) {
+        throw new ChatV2Error('Cancelled');
+      }
+      const desktop = desktopScope && wrapConfig
+        ? desktopSession?.offer(ctx.sessionId, ctx.assistantMessageId, wrapConfig.id,
+          emitter.tryWindow() as WindowRef | null, desktopScope)
+        : null;
+      if (desktop?.signal && desktopScope && wrapConfig) sharedWith = { id: wrapConfig.id, scope: desktopScope };
+      if (desktop?.handoff) {
+        const { target, instruction } = desktop.handoff;
+        handoffs.push({ after: ctx.toolResults.at(-1)?.toolCallId ?? undefined,
+          content: `I took control and have now returned it. The window may have changed. Observe ${target} again before continuing. Check what has already happened and do not repeat an earlier input automatically.${instruction ? '\n' + instruction : ''}` });
+      }
+      // Anchor each correction after the last completed tool batch, never inside a pair of calls and results.
+      for (let index = handoffs.length - 1; index >= 0; index--) {
+        const handoff = handoffs[index]!;
+        const anchor = handoff.after ? messages.findLastIndex(m => m.tool_result?.call_id === handoff.after) : -1;
+        messages.splice(Math.max(afterCurrentUserIndex, anchor + 1), 0, { role: 'user', content: handoff.content });
+      }
+      if (desktop) {
+        for (const observation of desktop.observations) {
+          const message = messages.slice(afterCurrentUserIndex).findLast(m =>
+            m.role === 'tool' && m.tool_result?.call_id === observation.callId);
+          if (!message) continue;
+          message.multimodal_content = [
+            { type: 'text', text: observation.content },
+            { type: 'image_url', mediaType: 'image/jpeg', base64: observation.jpeg },
+          ];
+        }
+      }
       if (injected > 0) log.info(`[ChatV2::pipeline] Injected ${injected} tool schemas via schema_tool_ids`);
       if (ctx.workspaceId !== null) {
         log.debug('[ChatV2::pipeline] Workspace session detected, tools should come from builtin MCP server');
@@ -470,6 +529,10 @@ export class ToolLoop {
           this.deps.toolFace.storeSchemas?.(ctx.sessionId, customTools, digest);
         }
       }
+      // A persisted prompt prefix must never restore previous desktop authority.
+      if (desktop) {
+        llmContext.set('custom_tools', [...(Array.isArray(customTools) ? customTools : []), ...desktop.schemas]);
+      }
       if (toolsDisabled) {
         llmContext.set('allow_tool_calls', false);
       }
@@ -489,7 +552,11 @@ export class ToolLoop {
       });
       const guard = new StreamHooksGuard(this.deps.streamEvents, this.deps.llm, streamEvent, hooks);
       this.deps.streamEvents.registerStreamHooks(streamEvent, hooks);
-      const modelOverride = ctx.options.model2OverrideId ?? ctx.options.modelId ?? null;
+      // Advertising just the picker must not change ordinary model selection, failover or logging.
+      const modelOverride = sharedWith?.id ?? ctx.options.model2OverrideId ?? ctx.options.modelId ?? null;
+      const requestSignal = desktop?.signal
+        ? signal ? AbortSignal.any([signal, desktop.signal]) : desktop.signal
+        : signal;
       const maxInput = ctx.options.contextLimit ?? null;
       const outlet = this.deps.streamSinkFor(emitter);
       log.info(`[ChatV2::pipeline] Calling LLMManager, stream_event=${streamEvent}, model_override=${modelOverride === null ? 'None' : `Some(${JSON.stringify(modelOverride)})`}, top_p=${ctx.options.topP ?? 'None'}, max_tokens=${ctx.options.maxTokens ?? 'None'}, max_input_tokens=${maxInput ?? 'None'}`);
@@ -504,8 +571,9 @@ export class ToolLoop {
       const call = async (): Promise<StandardModel2Output> => {
         ensureActive();
         const outcome = await runStreamWithWatchdog({
-          cancellation: signal,
+          cancellation: requestSignal,
           start: abandoned => this.deps.model2.callUnifiedModel2Stream({ context, chatHistory: history, subject: '',
+            ...(sharedWith ? { desktopScope: sharedWith.scope } : {}),
             enableChainOfThought: true, enableThinking, taskContext: 'chat_v2', sink: sinkUntilAbandoned(outlet, abandoned),
             streamEvent, messageId: ctx.assistantMessageId, traceId: null, window: this.deps.window, disableTools: true,
             maxInputTokensOverride: maxInput, modelOverrideId: modelOverride, systemPromptOverride: systemPrompt,
@@ -547,13 +615,13 @@ export class ToolLoop {
         const localCompaction = result.ok === false && codeOf(result.error) === LLM_ERROR_CODE_COMPACTION_REQUIRED;
         if (result.ok === false && !hasOutput() && !localCompaction) {
           for (let retry = 1; retry <= LLM_MAX_RETRIES; retry++) {
-            if (signal?.aborted) break;
+            if (requestSignal?.aborted) break;
             const text = errorMessage(result.error);
             if (!isRetryableLlmError(result.error)) break;
             const delay = LLM_RETRY_DELAY_MS * (1 << (retry - 1));
             log.warn(`[ChatV2::pipeline] Transient LLM error, retry ${retry}/${LLM_MAX_RETRIES} after ${delay}ms: ${text}`);
             emitter.emitStreamReconnect(ctx.assistantMessageId, retry, LLM_MAX_RETRIES);
-            if (await sleepCancellable(delay, signal)) throw new ChatV2Error('Cancelled');
+            if (await sleepCancellable(delay, requestSignal)) break;
             this.deps.streamEvents.unregisterStreamHooksIfOwner(streamEvent, hooks);
             adapter.resetStreamState();
             this.deps.streamEvents.registerStreamHooks(streamEvent, hooks);
@@ -574,6 +642,15 @@ export class ToolLoop {
       }
       const timing = ctx.roundTimings.at(-1)!;
       ensureActive();
+      const interrupted = () => {
+        if (desktop?.signal?.reason !== 'desktop_takeover') return false;
+        adapter.discardPreparingBlocks();
+        adapter.finalizeAll();
+        ctx.collectStreamedTextSegments(adapter.getTextSegments(), ctx.assistantMessageId);
+        ctx.pendingReasoningForApi = null;
+        return true;
+      };
+      if (interrupted()) continue;
 
       if (result.ok === false && codeOf(result.error) === LLM_ERROR_CODE_COMPACTION_REQUIRED) {
         compactionCheckedDepth = recursionDepth;
@@ -623,7 +700,7 @@ export class ToolLoop {
         const text = errorMessage(result.error);
         const protocol = protocolOf(await this.resolveActiveApiConfig(ctx));
         ensureActive();
-        const externallyCancelled = signal?.aborted ?? false;
+        const externallyCancelled = requestSignal?.aborted ?? false;
         const model = ctx.modelDisplayName ?? ctx.options.modelId ?? 'unknown';
         this.deps.recordUsage({ ...timing, model, promptTokens: failed?.promptTokens ?? 0, completionTokens: failed?.completionTokens ?? 0,
           reasoningTokens: failed?.reasoningTokens ?? null, cachedTokens: failed?.cachedTokens ?? null,
@@ -668,6 +745,7 @@ export class ToolLoop {
       log.info(`[ChatV2::pipeline] Token usage for round ${recursionDepth}: prompt=${usage.promptTokens}, completion=${usage.completionTokens}, total=${usage.totalTokens}, source=${usage.source}; Accumulated: prompt=${ctx.tokenUsage.promptTokens}, completion=${ctx.tokenUsage.completionTokens}, total=${ctx.tokenUsage.totalTokens}, source=${ctx.tokenUsage.source}`);
       const active = await this.resolveActiveApiConfig(ctx);
       ensureActive();
+      if (interrupted()) continue;
       if (!ctx.needsCompaction && shouldCompact({ tokenUsage: ctx.tokenUsage, options: ctx.options }, active)) {
         ctx.needsCompaction = true;
       }
@@ -710,7 +788,7 @@ export class ToolLoop {
           throw new ChatV2Error('Tool', missingServiceMsg);
         }
         adapter.markPreparingPromoted();
-        const next = await this.deps.toolRounds.run({ ctx, emitter, adapter, toolCalls, recursionDepth,
+        const next = await this.deps.toolRounds.run({ ctx, emitter, adapter, toolCalls, recursionDepth, desktopSignal: desktop?.signal,
           frozenToolSchemas, mcpToolNameMapping: mapping, state,
           injectWorkspaceMessages: () => {
             ensureActive();

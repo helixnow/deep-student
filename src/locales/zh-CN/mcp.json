@@ -1,5 +1,10 @@
 {
   "tools": {
+    "desktop_windows": "列出共享窗口",
+    "desktop_observe": "查看共享窗口",
+    "desktop_act": "操作共享窗口",
+    "desktop_request_window": "请求共享窗口",
+    "desktop_prepare_cards": "准备复习卡草稿",
     "load_skills": "加载技能组",
     "qbank_list": "列出题目集",
     "qbank_list_questions": "列出题目",

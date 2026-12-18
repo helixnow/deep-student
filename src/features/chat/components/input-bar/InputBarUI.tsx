@@ -15,6 +15,8 @@ import {
 import { cn } from '@/utils/cn';
 import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { DsButton } from '@/components/ui/DsButton';
+import { supportsDesktopControl } from '@/utils/platform';
+import { DesktopPanel } from './DesktopPanel';
 import type { InputBarUIProps } from './types';
 import { useChatInputInbox } from '../../context/chatInputInbox';
 import { sessionManager } from '../../core/session/sessionManager';
@@ -197,6 +199,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   onRemovePdfPageRef,
   onClearPdfPageRefs,
   effectiveChatModelId,
+  desktopModelId,
   missingApiKey = false,
   onOpenApiSettings,
   slashRuntimeStatus,
@@ -974,7 +977,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
                   'border-[color:var(--composer-panel-border)] bg-[color:var(--surface-root)] shadow-[0_10px_24px_hsl(var(--shadow-base)/0.05)] focus-within:shadow-[0_14px_28px_hsl(var(--shadow-base)/0.07)]',
                   isMobileKeyboardActive ? 'rounded-[18px] px-2.5 py-1.5' : 'rounded-[22px] px-3 py-2.5'
                 )
-              : 'rounded-[var(--radius-shell-toolbar)] border-[color:var(--input-shell-border)] bg-[color:var(--unified-input-shell-surface,var(--shell-inspector-panel))] px-3.5 py-3 shadow-[var(--shadow-shell-soft)] focus-within:shadow-[var(--shadow-shell-panel)]'
+              : 'rounded-[var(--radius-shell-toolbar)] border-[color:var(--input-shell-border)] bg-[color:var(--unified-input-shell-surface,var(--shell-inspector-panel))] px-3.5 py-3 [@media(max-height:500px)]:py-1.5 shadow-[var(--shadow-shell-soft)] focus-within:shadow-[var(--shadow-shell-panel)]'
           )}
         >
         {isReady && attPipeline.isDragging && (
@@ -986,6 +989,11 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
               </span>
             </div>
           </div>
+        )}
+        {sessionId && desktopModelId !== undefined && supportsDesktopControl() && (
+          <DesktopPanel key={sessionId + '/' + (desktopModelId ?? '')} sessionId={sessionId}
+            modelId={desktopModelId ?? null}
+            modelLabel={[runtimeModelProviderLabel, runtimeModelLabel || desktopModelId].filter(Boolean).join(' · ')} />
         )}
         {inlineComposerPanelNode}
 
@@ -1057,6 +1065,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
           {missingApiKey ? (
             <div
               data-testid="chat-missing-api-key-banner"
+              data-slot="model-setup-notice"
               data-attention={missingApiKeyAttention ? 'true' : 'false'}
               role="status"
               aria-live="polite"
@@ -1076,8 +1085,8 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
                 />
                 <span className="min-w-0 leading-snug">
                   {isZh
-                    ? '尚未配置 AI 模型，连接一个模型服务后即可开始对话与学习'
-                    : 'No AI model is configured yet. Connect a provider to start chatting.'}
+                    ? '连接 AI 模型后即可开始对话'
+                    : 'Connect an AI provider to start chatting.'}
                 </span>
               </div>
               <DsButton

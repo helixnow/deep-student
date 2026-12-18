@@ -1,5 +1,6 @@
 import { BREAKPOINTS } from '@/config/breakpoints';
 import { MOBILE_LAYOUT } from '@/config/mobileLayout';
+import { addTypedEventListener } from '@/events/registry';
 
 const MOBILE_SAFE_AREA_TOP = 'var(--android-safe-area-top, env(safe-area-inset-top, 0px))';
 const MOBILE_SAFE_AREA_BOTTOM = 'var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px))';
@@ -17,6 +18,17 @@ export const MOBILE_SHELL = {
   headerHeightVar: '--mobile-header-height',
   headerTotalHeightVar: '--mobile-header-total-height',
 } as const;
+
+// The mobile entry mounts its fixed warning outside React. Its measured height
+// already includes the native top inset, even when rotation switches to the wide shell.
+export function getStorageWarningHeight(): number {
+  if (typeof document === 'undefined') return 0;
+  return parseFloat(document.documentElement.style.getPropertyValue('--mobile-storage-warning-height')) || 0;
+}
+
+export function subscribeStorageWarningHeight(listener: () => void) {
+  return addTypedEventListener('deepstudent:storage-warning-resize', listener);
+}
 
 export function getMobileSafeAreaTopValue() {
   return MOBILE_SAFE_AREA_TOP;

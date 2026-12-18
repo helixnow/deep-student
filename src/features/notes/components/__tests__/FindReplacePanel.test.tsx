@@ -70,6 +70,32 @@ afterEach(() => {
 });
 
 describe('FindReplacePanel accessibility', () => {
+  it('opens a library hit without stealing focus or losing the match on close', async () => {
+    const { api, view } = createEditor();
+    const parent = document.createElement('div');
+    Object.defineProperty(parent, 'scrollHeight', { value: 1200 });
+    const dom = parent.appendChild(document.createElement('div'));
+    Object.assign(view, { dom });
+    const { unmount } = render(<FindReplacePanel editorApi={api} initialQuery="cat" readFirst onClose={vi.fn()} />);
+    await act(async () => { await vi.runAllTimersAsync(); });
+    expect(screen.getByRole('textbox', { name: '查找' })).not.toHaveFocus();
+    expect(screen.getByText('1/2')).toBeVisible();
+    parent.scrollTop = 750;
+    unmount();
+    expect(parent.scrollTop).toBe(750);
+  });
+
+  it('collapses replace along with the narrow search options, preserving the query', () => {
+    render(<FindReplacePanel editorApi={null} initialQuery="cat" onClose={vi.fn()} />);
+    const options = screen.getByRole('button', { name: '查找选项' });
+    fireEvent.click(options);
+    fireEvent.click(screen.getByRole('button', { name: '展开替换' }));
+    fireEvent.click(options);
+    expect(options).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('textbox', { name: '替换为' })).not.toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: '查找' })).toHaveValue('cat');
+  });
+
   it('provides names for the search region, inputs, and icon-only controls', () => {
     const onClose = vi.fn();
     render(<FindReplacePanel editorApi={null} onClose={onClose} />);

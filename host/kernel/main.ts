@@ -63,6 +63,15 @@ async function main(): Promise<void> {
   const contractsDir = argValue('contracts');
   const profile = argValue('profile');
   const shellTimeout = argValue('shell-timeout');
+  const desktopHelper = argValue('desktop-helper');
+  if (desktopHelper && !hasFlag('safe-mode') && process.env.DS_SAFE_MODE !== '1' &&
+      (process.platform === 'darwin' || process.platform === 'win32') && process.parentPort) {
+    const [{ setDesktopBinding }, { nativeDesktop }] = await Promise.all([
+      import('../plugins/agent-skills/api.ts'),
+      import('../platform/native/desktop.ts'),
+    ]);
+    setDesktopBinding(nativeDesktop(desktopHelper));
+  }
   const ocrHelper = argValue('system-ocr-helper');
   if (process.platform === 'darwin' && ocrHelper) {
     const [{ setSystemOcrBinding }, { recognizeWithVision }] = await Promise.all([

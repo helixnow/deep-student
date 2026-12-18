@@ -46,6 +46,10 @@ if (process.platform === 'darwin') {
   require('./build-system-ocr.cjs')(join(electronDir, '.build', 'dstu-system-ocr'),
     process.arch === 'arm64' ? 'arm64' : 'x86_64');
 }
+if (process.platform === 'darwin' || process.platform === 'win32') {
+  const file = process.platform === 'win32' ? 'dstu-desktop.exe' : 'dstu-desktop';
+  require('../native/build-desktop.cjs')(join(electronDir, '.build', file), process.arch === 'arm64' ? 'arm64' : 'x86_64');
+}
 const child = spawn(electronBinary, [join(electronDir, 'main.ts'), ...process.argv.slice(2)], {
   cwd: repoRoot,
   stdio: 'inherit',

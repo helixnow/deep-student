@@ -1,3 +1,11 @@
+/** One window-scoped desktop operation. The executable is selected by Electron at launch. */
+export type NativeRequest =
+  | { op: 'windows' | 'status' }
+  | { op: 'request'; permission: 'accessibility' | 'screenRecording' }
+  | { op: 'observe' | 'preview'; target: string }
+  | { op: 'act'; target: string; animate: boolean; action: Record<string, unknown> };
+export type NativeClient = <T>(request: NativeRequest, signal?: AbortSignal) => Promise<T>;
+
 export type { NativeTokenizer, TokenEncoding } from './tokenizer/api.ts';
 export type { NativeCompression } from './compression/api.ts';
 export type { NativeProtobuf, SubtitleTrack } from './protobuf/api.ts';

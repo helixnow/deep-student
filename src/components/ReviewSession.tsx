@@ -54,6 +54,7 @@ import {
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
+import { QuestionImagesSection } from '@/components/question-bank/QuestionImages';
 import { normalizeQuestionImageRole } from '@/api/questionBankApi';
 import { loadQuestionImageUrls, QUESTION_IMAGE_LOAD_ERROR } from '@/components/questionImageLoader';
 import {
@@ -1046,29 +1047,16 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
                 content={question?.content || t('review:unknownQuestion')}
               />
             </div>
-            {visibleQuestionImages.length > 0 && (
+            {question?.images?.some(image => normalizeQuestionImageRole(image.role) !== 'answer') && (
               <div className="mt-3 space-y-2" data-testid="review-question-images">
-                {visibleQuestionImages.map((image) => {
-                  const url = questionImageUrls[image.id];
-                  if (url && url !== QUESTION_IMAGE_LOAD_ERROR) {
-                    return (
-                      <img
-                        key={image.id}
-                        src={url}
-                        alt={image.name}
-                        className="max-h-[420px] max-w-full rounded-lg border border-border/40 object-contain"
-                      />
-                    );
-                  }
-                  if (url === QUESTION_IMAGE_LOAD_ERROR) {
-                    return (
-                      <p key={image.id} className="text-xs text-destructive">
-                        {t('review:card.imageMissing', { defaultValue: '图片加载失败' })}
-                      </p>
-                    );
-                  }
-                  return null;
-                })}
+                <QuestionImagesSection
+                  key={question.id}
+                  images={question.images}
+                  imageUrls={questionImageUrls}
+                  collapsedClassName="max-h-[420px]"
+                  placeholderClassName="h-24"
+                  iconSize={18}
+                />
               </div>
             )}
             {choiceOptions ? (

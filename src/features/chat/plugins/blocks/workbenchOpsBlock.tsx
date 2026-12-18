@@ -397,11 +397,22 @@ const WorkbenchOpsBlock: React.FC<BlockComponentProps> = React.memo(({ block, st
   }, [stepCount]);
 
   const targetSummary = useMemo(() => {
-    if (!target.typeId) return null;
+    if (!target.typeId) {
+      const output = asRecord(block.toolOutput);
+      const data = asRecord(output?.result) ?? output;
+      const name = toolName.replace(/^builtin[-:]/, '');
+      if (name === 'workbench_list_windows' && Array.isArray(data?.windows)) {
+        return t('blocks.workbenchOps.windowCount', { count: data.windows.length });
+      }
+      if (name === 'workbench_observe') {
+        return asString(data?.title) ?? asString(data?.typeId) ?? asString(asRecord(effectiveToolInput)?.windowId);
+      }
+      return null;
+    }
     return target.instanceKey
       ? `${target.typeId} · ${target.instanceKey}`
       : target.typeId;
-  }, [target]);
+  }, [target, block.toolOutput, effectiveToolInput, toolName, t]);
 
   const canOpenTarget = Boolean(
     target.typeId && !VIRTUAL_TARGET_TYPE_IDS.has(target.typeId)

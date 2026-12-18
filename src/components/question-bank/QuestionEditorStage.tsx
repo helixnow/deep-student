@@ -11,6 +11,7 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
+import { QuestionImagesSection } from './QuestionImages';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
 import type { Question, SubmitResult } from '@/api/questionBankApi';
 import type { ExtendedQuestionType } from '@/components/question-types';
@@ -19,10 +20,7 @@ import {
   QUESTION_TYPE_I18N_KEY,
   STATUS_I18N_KEY,
 } from './questionBankEditorConfig';
-import {
-  QuestionContentBlock,
-  QuestionImagesSection,
-} from './QuestionMediaPrimitives';
+import { QuestionContentBlock } from './QuestionMediaPrimitives';
 import { QuestionBrowseAnswerView } from './QuestionAnswerInputSection';
 
 export interface QuestionEditorStageProps {
@@ -44,6 +42,7 @@ export interface QuestionEditorStageProps {
   canSubmit: boolean;
   isSubmitting: boolean;
   questionImageUrls: Record<string, string>;
+  canRevealAnswerImages: boolean;
   questionTransitionStyle: React.CSSProperties;
   structuredAnswerSummaryNode: React.ReactNode;
   browsePracticeButton: React.ReactNode;
@@ -83,6 +82,7 @@ export const QuestionEditorStage: React.FC<QuestionEditorStageProps> = ({
   canSubmit,
   isSubmitting,
   questionImageUrls,
+  canRevealAnswerImages,
   questionTransitionStyle,
   structuredAnswerSummaryNode,
   browsePracticeButton,
@@ -188,6 +188,7 @@ export const QuestionEditorStage: React.FC<QuestionEditorStageProps> = ({
         {/* issue 491：共享材料在题目之前独立展示（单题练习同样可见） */}
         <QuestionMaterialView
           materials={currentQuestion.materials ?? []}
+          canRevealAnswer={canRevealAnswerImages}
           mode={browseMode ? 'view' : 'edit'}
           onUpdated={async () => {
             if (onRefreshQuestion) await onRefreshQuestion(currentQuestion.id);
@@ -202,6 +203,8 @@ export const QuestionEditorStage: React.FC<QuestionEditorStageProps> = ({
         {/* 题目图片 */}
         {currentQuestion.images && currentQuestion.images.length > 0 && (
           <QuestionImagesSection
+            key={`${currentQuestion.id}-${browseMode ? 'browse' : 'practice'}`}
+            expandSources={browseMode}
             images={currentQuestion.images}
             imageUrls={questionImageUrls}
             collapsedClassName={isDesktop ? 'max-h-64' : 'max-h-48'}

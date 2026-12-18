@@ -695,6 +695,20 @@ describe('Study Editor Plugins End-to-End Assembly (<CrepeEditor>)', () => {
       expect(onDocumentChange).toHaveBeenCalledTimes(1);
       expect(onChange).toHaveBeenCalledTimes(1);
       expect(onChange.mock.calls[0]?.[0]).toContain('新增中文');
+
+      // Some mobile keyboards blur the editor with a final word in the
+      // document and never deliver a corresponding compositionend event.
+      onDocumentChange.mockClear();
+      onChange.mockClear();
+      act(() => {
+        pmDom.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+        view.dispatch(view.state.tr.insertText('NADPH'));
+        pmDom.dispatchEvent(new FocusEvent('blur'));
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+      expect(onDocumentChange).toHaveBeenCalledTimes(1);
+      expect(onChange).toHaveBeenCalledTimes(1);
+      expect(onChange.mock.calls[0]?.[0]).toContain('NADPH');
     } finally {
       unmount();
     }

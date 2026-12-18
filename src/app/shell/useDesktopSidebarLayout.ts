@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { TFunction } from 'i18next';
 import { useUIStore } from '@/stores/uiStore';
 import { isMacOS } from '@/utils/platform';
@@ -14,7 +14,7 @@ import {
   resolveShellTitlebarTopInset,
   shouldAutoCollapseSidebarForViewport,
 } from './desktopShell';
-import { getMobileShellCssVars } from './mobileShell';
+import { MOBILE_SHELL, getMobileShellCssVars, getStorageWarningHeight, subscribeStorageWarningHeight } from './mobileShell';
 
 interface DesktopSidebarLayoutOptions {
   isSmallScreen: boolean;
@@ -90,10 +90,11 @@ export function useDesktopSidebarLayout({
   const appShellRef = useRef<HTMLDivElement | null>(null);
   const desktopSidebarCollapsePendingRef = useRef(false);
   const androidSafeArea = useAndroidSafeArea();
+  const warningHeight = useSyncExternalStore(subscribeStorageWarningHeight, getStorageWarningHeight, () => 0);
   const shellTitlebarTopInset = resolveShellTitlebarTopInset({
     isSmallScreen,
     isMacOS: isMacOS(),
-    manualTopMargin: topbarTopMargin,
+    manualTopMargin: Math.max(topbarTopMargin, warningHeight),
     androidSafeAreaTop: androidSafeArea?.top ?? null,
   });
   // 工作台模式：顶栏只留原生/自绘窗口控制，不占内容高度
@@ -105,6 +106,10 @@ export function useDesktopSidebarLayout({
 
   const appShellCustomProperties = useMemo(() => ({
     ...getMobileShellCssVars(),
+    ...(warningHeight > 0 && {
+      [MOBILE_SHELL.safeAreaTopVar]: `${warningHeight}px`,
+      [MOBILE_SHELL.headerTotalHeightVar]: `${MOBILE_SHELL.headerHeight + warningHeight}px`,
+    }),
     '--sidebar-width': `${desktopNavigationWidth}px`,
     '--sidebar-expanded-width': `${desktopSidebarPresentationWidth}px`,
     '--sidebar-collapsed-width': `${desktopNavigationWidth}px`,
@@ -125,6 +130,7 @@ export function useDesktopSidebarLayout({
     desktopSidebarTranslateX,
     shellTitlebarOccupiedHeight,
     shellTitlebarTopInset,
+    warningHeight,
     workbenchActive,
   ]);
 

@@ -4149,12 +4149,17 @@
     "region_label": "Anki 牌组导入结果摘要",
     "default_deck": "新导入的牌组",
     "cards_count": "{{count}} 张卡片",
+    "suspended_count": "{{count}} 张保持暂停",
     "queued_count": "{{count}} 张已加入复习",
+    "no_new_cards": "没有需要新增的卡片",
+    "media_skipped": "已跳过 {{count}} 个媒体文件",
     "media_count": "{{count}} 个媒体文件",
     "history_count": "{{count}} 张保留原复习进度",
+    "study_first_batch": "先学 {{count}} 张",
+    "all_suspended": "全部已暂停",
     "start_studying": "立即开始学习",
     "starting_study": "正在进入复习…",
-    "filter_deck": "在卡片库中筛选该牌组",
+    "filter_deck": "查看牌组",
     "study_empty": "该牌组暂时没有可复习的卡片",
     "study_failed": "无法启动该牌组的复习，请重试"
   }

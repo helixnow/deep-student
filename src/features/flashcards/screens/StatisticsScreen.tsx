@@ -21,11 +21,10 @@ import {
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { ScrollArea } from '@/components/ui/shad/ScrollArea';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { getFsrsStats } from '@/utils/chatApi';
 import { getErrorMessage } from '@/utils/errorUtils';
 import type { FsrsStats } from '@/types';
-import { FSRS_STATS_REFRESH_EVENT } from '../events';
+import { subscribeFlashcardsStatsRefresh } from '../events';
 import {
   computeBestStreak,
   computeCurrentStreak,
@@ -143,8 +142,6 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
   translationRef.current = t;
 
   const dayRolloverHour = useFsrsReviewStore((s) => s.dayRolloverHour);
-  const activity = useReviewActivity({ dayRolloverHour });
-  const reloadActivity = activity.reload;
 
   const load = useCallback(async () => {
     const requestId = ++requestIdRef.current;
@@ -177,14 +174,13 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
     };
   }, [load]);
 
-  const onStatsRefresh = useCallback(() => {
+  // 先请求轻量的队列概览。年度分析可能需要扫描数万条日志。
+  const activity = useReviewActivity({ dayRolloverHour });
+  const reloadActivity = activity.reload;
+  useEffect(() => subscribeFlashcardsStatsRefresh(() => {
     void load();
     reloadActivity(true);
-  }, [load, reloadActivity]);
-  useEventRegistry(
-    [{ target: 'window', type: FSRS_STATS_REFRESH_EVENT, listener: onStatsRefresh }],
-    [onStatsRefresh],
-  );
+  }), [load, reloadActivity]);
 
   const metrics = stats ? [
     { key: 'reviewsToday', label: t('statistics.reviewsToday'), value: stats.reviewsToday },
@@ -561,6 +557,7 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
             {advancedOpen ? (
               <div className="mt-3 flex flex-col gap-4" data-testid="fsrs-advanced-analytics">
                 <RetentionInsightsPanel
+                  statistics={activity.statistics ?? null}
                   onOpenSchedulerSettings={hasOpenSchedulerSettings ? handleOpenSchedulerSettings : undefined}
                 />
                 <section className="wb-fcx-panel">

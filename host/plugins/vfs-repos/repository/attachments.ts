@@ -5,7 +5,8 @@ import { fromBase64, toBase64 } from '../../../platform/crypto/encoding.ts';
 import { sha256HexSync } from '../../../platform/crypto/sync.ts';
 import { posix, win32 } from '../../../platform/util/path.ts';
 import { vfsReposLocalRuntime, type LocalReadHandle } from '../src/local-runtime.ts';
-import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
+import { isTextAttachmentMime } from '../src/media-kind.ts';
+import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
 import {
   VfsRepositoryError,
   type AttachmentProcessingAdapter,
@@ -18,6 +19,7 @@ import {
 } from '../api.ts';
 import {
   ATTACHMENT_COLUMNS,
+  base64ByteLength,
   MAX_FILE_BYTES,
   MAX_IMAGE_BYTES,
   SUPPORTED_EXTENSIONS,
@@ -34,6 +36,7 @@ import {
   isProbablyBase64,
   isVirtualUri,
   looksLikePath,
+  normalizeAttachmentBase64,
   normalizeExtension,
   notFound,
   optionalText,
@@ -81,7 +84,7 @@ export class AttachmentRepo implements AttachmentRepository {
       decodeBase64Bounded: (input, maxBytes) => this.decodeBase64Bounded(input, maxBytes),
       computeHash: (data) => this.computeHash(data),
       inferTypeFromMime: (mimeType) => this.inferTypeFromMime(mimeType),
-      getByHash: (conn, contentHash) => this.getByHash(conn, contentHash),
+      getByHash: (conn, contentHash, includeFileHash) => this.getByHash(conn, contentHash, includeFileHash),
       getById: (conn, id) => this.getById(conn, id),
       getProcessingStatus: (conn, attachmentId) => this.getProcessingStatus(conn, attachmentId),
       restoreAndRenameWithConn: (conn, id, newName) => this.restoreAndRenameWithConn(conn, id, newName),
@@ -343,16 +346,25 @@ export class AttachmentRepo implements AttachmentRepository {
     });
   }
 
-  getById(conn: SqlExecutor, id: string): VfsAttachment | null {
+  readyForRead(): Promise<void> | undefined {
+    return vfsReposLocalRuntime().readyForAttachments?.();
+  }
+
+  getById(conn: SqlExecutor, id: string, options?: { resolveAlias?: boolean }): VfsAttachment | null {
     return databaseResult(() => {
-      const row = conn.get<Row>(`SELECT ${ATTACHMENT_COLUMNS} FROM files WHERE id = ?1`, [id]);
-      return row === undefined ? null : rowToAttachment(row);
+      const fileId = options?.resolveAlias && id.startsWith('res_') ? this.resolveFileId(conn, id) : id;
+      if (fileId === null) return null;
+      const row = conn.get<Row>(`SELECT ${ATTACHMENT_COLUMNS} FROM files WHERE id = ?1`, [fileId]);
+      if (row !== undefined) return rowToAttachment(row);
+      if (!options?.resolveAlias) return null;
+      const canonicalId = idAliasRepository.resolvePersistedIdAlias(conn, 'files', fileId);
+      return canonicalId === fileId ? null : this.getById(conn, canonicalId);
     });
   }
 
   resolveFileId(conn: SqlExecutor, rawId: string): string | null {
     return databaseResult(() => {
-      const id = rawId.trim();
+      let id = rawId.trim();
       if (!id.startsWith('res_')) return id;
       const fileByResource = (resourceId: string): string | null => {
         const value = conn.pluck<string>(
@@ -363,7 +375,15 @@ export class AttachmentRepo implements AttachmentRepository {
       const uploadFile = fileByResource(id);
       if (uploadFile !== null) return uploadFile;
 
-      const sourceRow = conn.get<Row>('SELECT source_id FROM resources WHERE id = ?1', [id]);
+      let sourceRow = conn.get<Row>('SELECT source_id FROM resources WHERE id = ?1', [id]);
+      if (!sourceRow) {
+        const canonicalId = idAliasRepository.resolvePersistedIdAlias(conn, 'resources', id);
+        if (canonicalId === id) return null;
+        id = canonicalId;
+        const linked = fileByResource(id);
+        if (linked !== null) return linked;
+        sourceRow = conn.get<Row>('SELECT source_id FROM resources WHERE id = ?1', [id]);
+      }
       const rawSource = sourceRow === undefined ? null : optionalText(sourceRow.source_id);
       const sourceId = rawSource === null ? null : rawSource.trim();
       if (sourceId === null || sourceId === '' || sourceId === id) return null;
@@ -389,16 +409,18 @@ export class AttachmentRepo implements AttachmentRepository {
     });
   }
 
-  getByHash(conn: SqlExecutor, contentHash: string): VfsAttachment | null {
+  getByHash(conn: SqlExecutor, contentHash: string, includeFileHash = true): VfsAttachment | null {
     return databaseResult(() => {
       const row = conn.get<Row>(`SELECT ${ATTACHMENT_COLUMNS} FROM files
-        WHERE content_hash = ?1 ORDER BY deleted_at IS NULL DESC LIMIT 1`, [contentHash]);
+        WHERE content_hash = ?1 ${includeFileHash ? "OR (NULLIF(content_hash, '') IS NULL AND sha256 = ?1)" : ''}
+        ORDER BY deleted_at IS NULL DESC, content_hash = ?1 DESC LIMIT 1`, [contentHash]);
       return row === undefined ? null : rowToAttachment(row);
     });
   }
 
-  getInlineDataWithConn(conn: SqlExecutor, fileId: string): string | null {
-    const row = conn.get<{ data: SqlValue }>(`SELECT COALESCE(r.data, '') AS data
+  getInlineDataWithConn(conn: SqlExecutor, fileId: string, options?: { originalTextOnly?: boolean }): string | null {
+    const row = conn.get<Row>(`SELECT COALESCE(r.data, '') AS data, r.storage_mode, r.external_hash,
+        f.blob_hash, f.original_path
       FROM files f
       LEFT JOIN resources r ON f.resource_id = r.id
       WHERE f.id = ?1 AND f.deleted_at IS NULL`, [fileId]);
@@ -407,6 +429,8 @@ export class AttachmentRepo implements AttachmentRepository {
     if (typeof row.data !== 'string') {
       throw new VfsRepositoryError('VFS_STORAGE', `Invalid column type ${row.data === null ? 'Null' : typeof row.data === 'number' || typeof row.data === 'bigint' ? 'Integer' : 'Blob'} at index: 0, name: data`);
     }
+    if (options?.originalTextOnly && (row.storage_mode !== 'inline' || row.external_hash || row.blob_hash
+      || row.original_path || looksLikePath(row.data) || row.data.trimStart().startsWith('data:'))) return null;
     return row.data;
   }
 
@@ -421,89 +445,71 @@ export class AttachmentRepo implements AttachmentRepository {
 
   getContentBounded(conn: SqlExecutor, blobsDir: string, id: string, maxBytes: number): string | null {
     return databaseResult(() => {
-      const source = this.getContentSource(conn, blobsDir, id);
+      const source = this.getContentSource(conn, blobsDir, id, maxBytes);
       if (source === null) return null;
-      if (source.kind === 'base64') {
-        const decodedUpperBound = Math.floor((source.data.trim().length * 3) / 4);
-        if (decodedUpperBound > maxBytes) {
-          throw invalidArgument('max_bytes',
-            `attachment content exceeds preview limit: ${decodedUpperBound} > ${maxBytes} bytes`);
-        }
-        return source.data;
-      }
+      if (source.kind === 'base64') return source.data;
       return toBase64(this.readFileBounded(source.path, maxBytes));
     });
   }
 
-  getContentSource(conn: SqlExecutor, blobsDir: string, id: string): VfsAttachmentContentSource | null {
+  getContentSource(conn: SqlExecutor, blobsDir: string, id: string, maxInlineBytes?: number): VfsAttachmentContentSource | null {
     return databaseResult(() => {
-      let attachment = this.getById(conn, id);
-      if (attachment === null) {
-        const canonicalId = idAliasRepository.resolvePersistedIdAlias(conn, 'files', id);
-        if (canonicalId === id) return null;
-        attachment = this.getById(conn, canonicalId);
-        if (attachment === null) return null;
-      }
+      const attachment = this.getById(conn, id, { resolveAlias: true });
+      if (attachment === null) return null;
       const fileId = attachment.id;
 
       if (attachment.resourceId !== undefined) {
         const resourceRow = conn.get<Row>(
-          `SELECT r.data, r.external_hash, f.extracted_text
+          `SELECT r.data, r.external_hash, r.storage_mode, f.original_path
              FROM resources r JOIN files f ON f.resource_id = r.id WHERE r.id = ?1 AND f.id = ?2`,
           [attachment.resourceId, fileId]);
         const data = resourceRow === undefined ? null : optionalText(resourceRow.data);
         const resourceExternalHash = resourceRow === undefined ? null : optionalText(resourceRow.external_hash);
 
-        let shouldFallback = false;
-        if (data === null) {
-          logWarn(`[VFS::AttachmentRepo] resources.data is NULL for ${fileId}: resource_id=${attachment.resourceId}`);
-          shouldFallback = true;
-        } else {
-          const trimmed = data.trim();
-          if (trimmed === '') {
-            logWarn(`[VFS::AttachmentRepo] resources.data is empty for ${fileId}: resource_id=${attachment.resourceId}`);
-            shouldFallback = true;
-          } else if (attachment.blobHash !== undefined && data === resourceRow?.extracted_text) {
-            // Textbooks materialize extracted text in resources.data for indexing, not original file bytes.
-            shouldFallback = true;
-          } else if (isProbablyBase64(trimmed)) {
-            shouldFallback = false;
-          } else if (looksLikePath(trimmed)) {
-            logWarn(`[VFS::AttachmentRepo] resources.data looks like path for ${fileId}: resource_id=${attachment.resourceId}, len=${trimmed.length}`);
-            shouldFallback = true;
-          } else {
-            logWarn(`[VFS::AttachmentRepo] resources.data is not valid base64 for ${fileId}: resource_id=${attachment.resourceId}, len=${trimmed.length}, first_chars=${JSON.stringify(trimmed.slice(0, 80))}`);
-            shouldFallback = true;
-          }
-        }
-
-        if (shouldFallback) {
-          const originalPath = this.originalPathOf(conn, fileId);
-          if (originalPath !== null) {
-            const resolved = this.tryResolveOriginalPath(blobsDir, fileId, originalPath);
-            if (resolved !== null) return { kind: 'file', path: resolved };
-          }
-
-          const blobHashes: string[] = [];
-          if (attachment.blobHash !== undefined) blobHashes.push(attachment.blobHash);
-          if (resourceExternalHash !== null && !blobHashes.includes(resourceExternalHash)) {
-            blobHashes.push(resourceExternalHash);
-          }
-          for (const hash of blobHashes) {
-            const blobPath = this.blobs.getBlobPath(conn, blobsDir, hash);
-            if (blobPath === null) {
-              logWarn(`[VFS::AttachmentRepo] Blob not found for attachment ${fileId}: ${hash}`);
-              continue;
+        // Textbooks can store their extracted text in resources.data for indexing.
+        const isText = isTextAttachmentMime(attachment.mimeType);
+        const isExtract = data === attachment.extractedText && (!isText || attachment.blobHash || resourceRow?.original_path);
+        // Plain legacy text such as "test" also matches the Base64 alphabet. The original
+        // byte count distinguishes it from the encoded bytes produced by storeInline.
+        const isPlain = isText && data && data.length === attachment.size && !data.trimStart().startsWith('data:');
+        if (data && resourceRow?.storage_mode === 'inline' && !resourceExternalHash && !isExtract && !isPlain
+          && data !== resourceRow.original_path) {
+          const base64 = normalizeAttachmentBase64(data, attachment.size);
+          if (base64 !== null) {
+            if (maxInlineBytes !== undefined) {
+              // Preserve the legacy text preview budget. Binary payloads (notably
+              // grading images) are bounded by decoded bytes, excluding padding.
+              const bytes = isText ? base64.length / 4 * 3 : base64ByteLength(base64);
+              if (bytes > maxInlineBytes) {
+                throw invalidArgument('max_bytes',
+                  `attachment content exceeds preview limit: ${bytes} > ${maxInlineBytes} bytes`);
+              }
             }
-            let isFile = false;
-            try { isFile = vfsReposLocalRuntime().stat(blobPath).kind === 'file'; }
-            catch { isFile = false; }
-            if (isFile) return { kind: 'file', path: blobPath };
+            return { kind: 'base64', data: base64 };
           }
-          logWarn(`[VFS::AttachmentRepo] Fallback exhausted for ${fileId} (resource_id=${attachment.resourceId}), returning None`);
-          return null;
         }
-        return data === null ? null : { kind: 'base64', data };
+
+        const originalPath = optionalText(resourceRow?.original_path);
+        if (originalPath !== null) {
+          const resolved = this.tryResolveOriginalPath(blobsDir, fileId, originalPath);
+          if (resolved !== null) return { kind: 'file', path: resolved };
+        }
+
+        const blobHashes = new Set([attachment.blobHash, resourceExternalHash]);
+        for (const hash of blobHashes) {
+          if (hash == null) continue;
+          const blobPath = this.blobs.getBlobPath(conn, blobsDir, hash);
+          if (blobPath === null) {
+            logWarn(`[VFS::AttachmentRepo] Blob not found for attachment ${fileId}: ${hash}`);
+            continue;
+          }
+          try { if (vfsReposLocalRuntime().stat(blobPath).kind === 'file') return { kind: 'file', path: blobPath }; }
+          catch (error) {
+            logWarn(`[VFS::AttachmentRepo] Cannot inspect blob ${hash} for attachment ${fileId}:`, error);
+          }
+        }
+        logWarn(`[VFS::AttachmentRepo] Fallback exhausted for ${fileId} (resource_id=${attachment.resourceId}), returning None`);
+        return null;
       }
 
       if (attachment.blobHash !== undefined) {

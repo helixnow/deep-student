@@ -77,7 +77,9 @@ export interface HydratedAnkiSprintCard {
 
 export interface ActiveFsrsSprintRow {
   state: ReturnType<typeof mapStateRow>;
-  card: HydratedAnkiSprintCard;
+  card: Pick<HydratedAnkiSprintCard,
+    'ankiCardId' | 'deckName' | 'front' | 'text' | 'templateId' | 'tags' | 'extraFields'
+    | 'sourceId' | 'documentId' | 'originalDocumentName'>;
 }
 
 export interface HistoricalDurationStat {
@@ -444,30 +446,28 @@ const ANKI_SOURCE_REF_EXPR = `CASE WHEN json_valid(dt.anki_generation_options_js
   THEN json_extract(dt.anki_generation_options_json, '$.source_ref')
   END`;
 
-function mapHydratedCard(row: Row): HydratedAnkiSprintCard {
-  const deckRaw = nullableTrimmedString(row.deckName);
+function mapSprintCard(row: Row): ActiveFsrsSprintRow['card'] {
   return {
     ankiCardId: String(row.ankiCardId),
-    deckName: deckRaw,
-    front: row.front === null || row.front === undefined ? '' : String(row.front),
-    back: row.back === null || row.back === undefined ? '' : String(row.back),
-    text: row.text === null || row.text === undefined ? null : String(row.text),
+    deckName: nullableTrimmedString(row.deckName),
+    front: String(row.front ?? ''),
+    text: row.text == null ? null : String(row.text),
     templateId: nullableTrimmedString(row.templateId),
-    tags: parseJsonArray(row.tagsJson === null || row.tagsJson === undefined ? null : String(row.tagsJson)),
-    extraFields: parseJsonObject(
-      row.extraFieldsJson === null || row.extraFieldsJson === undefined ? null : String(row.extraFieldsJson),
-    ),
-    images: parseJsonArray(
-      row.imagesJson === null || row.imagesJson === undefined ? null : String(row.imagesJson),
-    ),
-    sourceType: nullableTrimmedString(row.sourceType),
+    tags: parseJsonArray(row.tagsJson == null ? null : String(row.tagsJson)),
+    extraFields: parseJsonObject(row.extraFieldsJson == null ? null : String(row.extraFieldsJson)),
     sourceId: nullableTrimmedString(row.sourceId),
     documentId: String(row.documentId),
     originalDocumentName: nullableTrimmedString(row.originalDocumentName),
-    sourceRefJson:
-      row.sourceRefJson === null || row.sourceRefJson === undefined
-        ? null
-        : String(row.sourceRefJson),
+  };
+}
+
+function mapHydratedCard(row: Row): HydratedAnkiSprintCard {
+  return {
+    ...mapSprintCard(row),
+    back: String(row.back ?? ''),
+    images: parseJsonArray(row.imagesJson == null ? null : String(row.imagesJson)),
+    sourceType: nullableTrimmedString(row.sourceType),
+    sourceRefJson: row.sourceRefJson == null ? null : String(row.sourceRefJson),
   };
 }
 
@@ -517,27 +517,23 @@ export function readAnkiCardsForSprint(
   return out;
 }
 
-export function listActiveFsrsSprintRows(
+export function* iterateActiveFsrsSprintRows(
   mistakesDb: SqlExecutor,
   limit?: number,
-): ActiveFsrsSprintRow[] {
+): IterableIterator<ActiveFsrsSprintRow> {
   const safeLimit = limit !== undefined && Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : -1;
   try {
-    const rows = mistakesDb.all<Row>(
+    const rows = mistakesDb.iterate<Row>(
       `SELECT ${STATE_COLUMNS},
               ${ANKI_DECK_NAME_EXPR} AS deckName,
               COALESCE(a.front, '') AS front,
-              COALESCE(a.back, '') AS back,
               a.text AS text,
               a.template_id AS templateId,
               COALESCE(a.tags_json, '[]') AS tagsJson,
               COALESCE(a.extra_fields_json, '{}') AS extraFieldsJson,
-              COALESCE(a.images_json, '[]') AS imagesJson,
-              a.source_type AS sourceType,
               a.source_id AS sourceId,
               dt.document_id AS documentId,
-              dt.original_document_name AS originalDocumentName,
-              ${ANKI_SOURCE_REF_EXPR} AS sourceRefJson
+              dt.original_document_name AS originalDocumentName
        FROM fsrs_card_states s
        INNER JOIN anki_cards a ON a.id = s.anki_card_id
        INNER JOIN document_tasks dt ON dt.id = a.task_id
@@ -550,10 +546,9 @@ export function listActiveFsrsSprintRows(
        LIMIT ?1`,
       [safeLimit],
     );
-    return rows.map((row) => ({
-      state: mapStateRow(row),
-      card: mapHydratedCard(row),
-    }));
+    for (const row of rows) {
+      yield { state: mapStateRow(row), card: mapSprintCard(row) };
+    }
   } catch (error) {
     throw appError('Database', `Failed to list active FSRS sprint rows: ${errorText(error)}`);
   }
@@ -565,7 +560,7 @@ export function readFsrsHistoricalDurations(
 ): Map<string, HistoricalDurationStat> {
   const out = new Map<string, HistoricalDurationStat>();
   try {
-    const rows = mistakesDb.all<{
+    const rows = mistakesDb.iterate<{
       cardStateId: string;
       reviewCount: number;
       meanSeconds: number;

@@ -23,36 +23,50 @@
           <li data-index="1">
             <span .milkdown-icon>
               <svg viewBox="0 0 24 24" />
+              <kbd .notes-slash-hint aria-hidden="true">
+                "# ␣"
             <span>
               "一级标题"
           <li data-index="2">
             <span .milkdown-icon>
               <svg viewBox="0 0 24 24" />
+              <kbd .notes-slash-hint aria-hidden="true">
+                "## ␣"
             <span>
               "二级标题"
           <li data-index="3">
             <span .milkdown-icon>
               <svg viewBox="0 0 24 24" />
+              <kbd .notes-slash-hint aria-hidden="true">
+                "### ␣"
             <span>
               "三级标题"
           <li data-index="4">
             <span .milkdown-icon>
               <svg viewBox="0 0 24 24" />
+              <kbd .notes-slash-hint aria-hidden="true">
+                "#### ␣"
             <span>
               "四级标题"
           <li data-index="5">
             <span .milkdown-icon>
               <svg viewBox="0 0 24 24" />
+              <kbd .notes-slash-hint aria-hidden="true">
+                "##### ␣"
             <span>
               "五级标题"
           <li data-index="6">
             <span .milkdown-icon>
               <svg viewBox="0 0 24 24" />
+              <kbd .notes-slash-hint aria-hidden="true">
+                "###### ␣"
             <span>
               "六级标题"
           <li data-index="7">
             <span .milkdown-icon>
               <svg viewBox="0 0 24 24" />
+              <kbd .notes-slash-hint aria-hidden="true">
+                "> ␣"
             <span>
               "引用"
           <li data-index="8">
@@ -67,16 +81,22 @@
           <li data-index="9">
             <span .milkdown-icon>
               <svg viewBox="0 0 24 24" />
+              <kbd .notes-slash-hint aria-hidden="true">
+                "- ␣"
             <span>
               "无序列表"
           <li data-index="10">
             <span .milkdown-icon>
               <svg viewBox="0 0 24 24" />
+              <kbd .notes-slash-hint aria-hidden="true">
+                "1. ␣"
             <span>
               "有序列表"
           <li data-index="11">
             <span .milkdown-icon>
               <svg viewBox="0 0 24 24" />
+              <kbd .notes-slash-hint aria-hidden="true">
+                "- [ ] ␣"
             <span>
               "任务列表"
       <div .menu-group>
@@ -106,6 +126,8 @@
           <li data-index="16">
             <span .milkdown-icon>
               <svg viewBox="0 0 256 256" />
+              <kbd .notes-slash-hint aria-hidden="true">
+                "[!note] ␣"
             <span>
               "高亮块"
           <li data-index="17">

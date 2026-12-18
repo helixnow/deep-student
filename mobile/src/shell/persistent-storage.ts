@@ -116,24 +116,26 @@ export function mountPersistentStorageWarningBanner(
     'top: 0',
     'left: 0',
     'right: 0',
-    'z-index: 9999',
+    'z-index: calc(var(--z-overlay, 2000) - 1)',
     'display: flex',
     'align-items: center',
     'justify-content: space-between',
     'gap: 8px',
     'padding: calc(8px + var(--android-safe-area-top, env(safe-area-inset-top, 0px))) 12px 8px 16px',
-    'background: rgba(120, 53, 15, 0.96)',
-    'color: #fef3c7',
-    'border-bottom: 1px solid rgba(245, 158, 11, 0.4)',
+    'padding-left: max(16px, var(--android-safe-area-left, env(safe-area-inset-left, 0px)))',
+    'padding-right: max(12px, var(--android-safe-area-right, env(safe-area-inset-right, 0px)))',
+    'background-color: hsl(var(--background, 0 0% 100%))',
+    'background-color: color-mix(in srgb, hsl(var(--warning)) 10%, hsl(var(--background)))',
+    'color: hsl(var(--foreground, 220 9% 18%))',
+    'border-bottom: 1px solid hsl(var(--warning, 38 70% 45%) / 0.35)',
     'font-size: 13px',
     'line-height: 1.45',
     'box-sizing: border-box',
-    'box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18)',
   ].join('; ');
 
   const message = doc.createElement('span');
   message.textContent = isEnglish
-    ? 'Persistent storage permission was not granted. Local study data may be reclaimed when storage is low — please enable cloud sync or back up regularly.'
+    ? 'Persistent storage is off. Low disk space can erase local study data. Enable cloud sync or back up regularly.'
     : '系统未授予持久化存储权限，清理空间时本地学习数据可能被回收，建议开启云端同步或定期备份';
 
   const closeButton = doc.createElement('button');
@@ -160,17 +162,37 @@ export function mountPersistentStorageWarningBanner(
     'cursor: pointer',
   ].join('; ');
 
+  // The fixed banner already contains the device inset. Reserve its full height once,
+  // including when the message wraps after rotation or a font-size change.
+  const rootStyle = doc.documentElement?.style;
+  const inset = '--mobile-storage-warning-height';
+  const notifyShell = () => doc.defaultView?.dispatchEvent?.(new Event('deepstudent:storage-warning-resize'));
+  const reserveSpace = () => {
+    const height = `${Math.ceil(banner.getBoundingClientRect().height)}px`;
+    if (rootStyle?.getPropertyValue(inset) === height) return;
+    rootStyle?.setProperty(inset, height);
+    notifyShell();
+  };
+  const Observer = doc.defaultView?.ResizeObserver;
+  const observer = Observer ? new Observer(reserveSpace) : undefined;
+
   closeButton.addEventListener('click', () => {
     try {
       storage?.setItem(PERSISTENT_STORAGE_WARNING_DISMISSED_KEY, '1');
     } catch {
       // Ignore storage write errors.
     }
+    observer?.disconnect();
+    rootStyle?.removeProperty(inset);
     banner.remove();
+    notifyShell();
   });
 
   banner.appendChild(message);
   banner.appendChild(closeButton);
   doc.body.appendChild(banner);
+  reserveSpace();
+  // Android can update only the safe-area padding after the first layout or a rotation.
+  observer?.observe(banner, { box: 'border-box' });
   return banner;
 }

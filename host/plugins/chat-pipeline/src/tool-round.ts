@@ -64,6 +64,7 @@ export interface ToolContextInit {
  * model: a schema whose call would end in `No executor found` is withheld instead of advertised.
  */
 export interface ToolAdvertisement {
+  readonly desktop?: import('../../agent-skills/api.ts').DesktopSession;
   /** injector.rs `inject_tool_schemas` over the executable executors' `SchemaToolRegistry` entries. */
   injectSchemaTools(ids: readonly string[] | null, llmContext: Map<string, unknown>): number;
   /** Builtin names need a specific executor; external MCP names need the General tail. */
@@ -101,6 +102,7 @@ export interface ToolExecutionPorts extends ChatToolRuntime {
 
 /** Who a tool round runs for: the single-variant turn or one parallel variant (variant_id set). */
 export interface ToolCallScope {
+  desktopSignal?: AbortSignal | null;
   sessionId: string;
   messageId: string;
   variantId: string | null;
@@ -276,7 +278,8 @@ export class ToolRounds implements ToolRoundRunner {
     }
     const stopAfterRepeat = [...currentEmpty].some(name => state.previousEmptyRequiredTools.has(name));
     state.previousEmptyRequiredTools = currentEmpty;
-    const executed = toExecute.length === 0 ? [] : await this.executeToolCalls(toExecute, emitter, scopeOf(ctx), roundId,
+    const executed = toExecute.length === 0 ? [] : await this.executeToolCalls(toExecute, emitter,
+      { ...scopeOf(ctx), desktopSignal: input.desktopSignal }, roundId,
       await this.ports.resolveToolAuthoringConfig(ctx), input.mcpToolNameMapping, ctx.wireToolReplayByToolCallId);
     const results = mergeRoundResultsInCallOrder(calls, executed, synthetic);
     log.info(`[ChatV2::pipeline] Tool execution completed: ${results.filter(r => r.success).length}/${results.length} succeeded`);
@@ -574,6 +577,12 @@ export class ToolRounds implements ToolRoundRunner {
   private initFor(scope: ToolCallScope, emitter: ChatV2Emitter, call: DispatchToolCall, blockId: string, roundId: string,
     authoring: ApiConfig | null): ToolContextInit {
     const options = scope.options;
+    // A handoff invalidates pending work in the same batch, including non-desktop writes.
+    // The draft itself ends sharing synchronously and must be allowed to return its receipt.
+    const grant = scope.desktopSignal;
+    const cancellation = grant && (grant.aborted || call.name !== 'builtin-desktop_prepare_cards')
+      ? scope.cancellation ? AbortSignal.any([scope.cancellation, grant]) : grant
+      : scope.cancellation;
     return { sessionId: scope.sessionId, messageId: scope.messageId, blockId, emitter, toolCallId: call.id,
       canvasNoteId: options.canvasNoteId ?? null, ragTopK: options.ragTopK ?? null,
       ragEnableReranking: options.ragEnableReranking ?? null, variantId: scope.variantId,
@@ -583,7 +592,7 @@ export class ToolRounds implements ToolRoundRunner {
       ragEnabled: options.ragEnabled ?? true, webSearchEnabled: options.webSearchEnabled ?? true,
       shellAuthorityAdmission: null, skillContents: options.skillContents ?? null,
       skillEmbeddedTools: (options.skillEmbeddedTools ?? null) as Record<string, McpToolSchema[]> | null,
-      skillAdmissionErrors: options.skillAdmissionErrors ?? null, cancellation: scope.cancellation,
+      skillAdmissionErrors: options.skillAdmissionErrors ?? null, cancellation,
       studyContext: scope.studyContext ?? null,
       studyContextResolution: scope.studyContextResolution ?? null,
       dispatcher: this.dispatch, admittedDispatcher: this.admittedDispatcher };
@@ -599,6 +608,7 @@ export class ToolRounds implements ToolRoundRunner {
       cancellation: init.cancellation, memoryEnabled: init.memoryEnabled, ragEnabled: init.ragEnabled,
       webSearchEnabled: init.webSearchEnabled };
     const admission = ToolAdmission.create(call.arguments);
+    if (init.cancellation?.aborted) return preflightBlockedResult(hook, this.ports.gate, '流已取消，工具执行中止');
     const gated = await this.gate.beforeTool(hook, admission);
     if (gated.kind === 'block') return gated.result;
     const authority = admission.authorityAdmission();

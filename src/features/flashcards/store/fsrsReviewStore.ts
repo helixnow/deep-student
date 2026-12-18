@@ -9,7 +9,8 @@ import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
 import i18n from '@/i18n';
 import { provideStudySpaceReview } from '@/shared/study-space/reviewBridge';
-import type { AnkiCard } from '@/types';
+import type { AnkiCard, FsrsStats } from '@/types';
+import { parseSchedulerConfig } from '../schedulerConfig';
 import { requestFlashcardsDueRefresh } from '../events';
 import {
   applyReviewCardEdit,
@@ -189,6 +190,9 @@ interface FsrsReviewState {
   dueCards: ReviewCard[];
   /** 后端统计的真实到期总数（可能大于本轮 dueCards.length） */
   dueTotal: number;
+  /** 同一批读取的统计和每日上限，供今日页展示，避免额外扫描复习记录。 */
+  dueStats: FsrsStats | null;
+  dailyNewLimit: number | null;
   /** FSRS 逻辑日切小时（0-23，来自调度设置，默认 4 点） */
   dayRolloverHour: number;
   /** 最近一次成功加载到期队列时的本地日历日（YYYY-MM-DD） */
@@ -525,6 +529,7 @@ async function fetchDueFromBackend(): Promise<ReviewCard[]> {
 }
 
 interface SessionSchedulerConfig {
+  dailyNewLimit: number | null;
   learnAheadMinutes: number;
   maxAnswerMs: number;
   dayRolloverHour: number;
@@ -533,12 +538,14 @@ interface SessionSchedulerConfig {
 async function fetchSessionConfig(): Promise<SessionSchedulerConfig> {
   // No confirmed setting: wait until learning cards are actually due.
   const config: SessionSchedulerConfig = {
+    dailyNewLimit: null,
     learnAheadMinutes: 0,
     maxAnswerMs: MAX_ANSWER_DURATION_MS,
     dayRolloverHour: DEFAULT_FSRS_DAY_ROLLOVER_HOUR,
   };
   try {
     const result = await invoke<Record<string, unknown>>('fsrs_get_scheduler_config');
+    config.dailyNewLimit = parseSchedulerConfig(result)?.newPerDay ?? null;
     const minutes = result?.learnAheadMinutes ?? result?.learn_ahead_minutes;
     if (typeof minutes === 'number' && Number.isInteger(minutes) && minutes >= 0 && minutes <= 60) {
       config.learnAheadMinutes = minutes;
@@ -555,23 +562,74 @@ async function fetchSessionConfig(): Promise<SessionSchedulerConfig> {
   return config;
 }
 
-function parseDueTotalFromStats(result: unknown): number | null {
-  if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
-  const row = result as Record<string, unknown>;
-  const raw = row.due !== undefined ? row.due : row.due_count;
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
-    return Math.floor(raw);
-  }
+function readCount(row: Record<string, unknown>, camelKey: string, snakeKey: string): number | null {
+  const raw = row[camelKey] !== undefined ? row[camelKey] : row[snakeKey];
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
   return null;
 }
 
-async function fetchDueTotalFromStats(): Promise<number | null> {
+function parseFsrsStats(raw: unknown): FsrsStats | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  const total = readCount(row, 'total', 'total');
+  const due = readCount(row, 'due', 'due_count');
+  const dueReview = readCount(row, 'dueReview', 'due_review');
+  const dueLearning = readCount(row, 'dueLearning', 'due_learning');
+  const dueNew = readCount(row, 'dueNew', 'due_new');
+  const newCount = readCount(row, 'newCount', 'new_count');
+  const learning = readCount(row, 'learning', 'learning');
+  const review = readCount(row, 'review', 'review');
+  const relearning = readCount(row, 'relearning', 'relearning');
+  const suspended = readCount(row, 'suspended', 'suspended');
+  const reviewsToday = readCount(row, 'reviewsToday', 'reviews_today');
+  const currentStreak = readCount(row, 'currentStreak', 'current_streak');
+  const backlog = readCount(row, 'backlog', 'backlog');
+  const backlogReview = readCount(row, 'backlogReview', 'backlog_review');
+  const backlogNew = readCount(row, 'backlogNew', 'backlog_new');
+  const learningWaiting = readCount(row, 'learningWaiting', 'learning_waiting');
+  if (
+    total == null || due == null || newCount == null || learning == null
+    || review == null || relearning == null || suspended == null || reviewsToday == null
+  ) {
+    return null;
+  }
+  return {
+    total,
+    due,
+    ...(dueReview != null ? { dueReview } : {}),
+    ...(dueLearning != null ? { dueLearning } : {}),
+    ...(dueNew != null ? { dueNew } : {}),
+    newCount,
+    learning,
+    review,
+    relearning,
+    suspended,
+    reviewsToday,
+    ...(currentStreak != null ? { currentStreak } : {}),
+    ...(backlog != null ? { backlog } : {}),
+    ...(backlogReview != null ? { backlogReview } : {}),
+    ...(backlogNew != null ? { backlogNew } : {}),
+    ...(learningWaiting != null ? { learningWaiting } : {}),
+  };
+}
+
+function parseDueTotalFromStats(result: unknown): number | null {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
+  return readCount(result as Record<string, unknown>, 'due', 'due_count');
+}
+
+async function fetchDueStats(includeStreak = false): Promise<unknown> {
   try {
-    const result = await invoke<unknown>('fsrs_get_stats');
-    return parseDueTotalFromStats(result);
+    return includeStreak
+      ? await invoke<unknown>('fsrs_get_stats', { includeStreak: true })
+      : await invoke<unknown>('fsrs_get_stats');
   } catch {
     return null;
   }
+}
+
+async function fetchDueTotalFromStats(): Promise<number | null> {
+  return parseDueTotalFromStats(await fetchDueStats());
 }
 
 function readFiniteNumber(row: Record<string, unknown>, camelKey: string, snakeKey: string): number | null {
@@ -846,6 +904,8 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
   maxAnswerMs: MAX_ANSWER_DURATION_MS,
   dueCards: [],
   dueTotal: 0,
+  dueStats: null,
+  dailyNewLimit: null,
   queue: [],
   queueIndex: 0,
   flipped: false,
@@ -915,11 +975,12 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       && get().dueLoadGeneration === dueLoadGeneration;
     set({ dueLoadGeneration, loading: true, error: null, errorKind: null });
     try {
-      const [fromBackend, dueTotal, sessionConfig] = await Promise.all([
+      const [fromBackend, rawStats, sessionConfig] = await Promise.all([
         fetchDueFromBackend(),
-        fetchDueTotalFromStats(),
+        fetchDueStats(get().screen === 'today'),
         fetchSessionConfig(),
       ]);
+      const dueTotal = parseDueTotalFromStats(rawStats);
       // stats 失败时：仅在同一本地/逻辑日内且本批打满上限时保留上次诚实总数，
       // 跨午夜或跨日切边界后绝不把昨日计数带入新的一天。
       if (!isCurrent()) return false;
@@ -945,6 +1006,8 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         dueDateKey: loadedDateKey,
         dueLogicalDayKey: loadedLogicalDayKey,
         dueTotal: resolvedTotal,
+        dueStats: parseFsrsStats(rawStats),
+        dailyNewLimit: sessionConfig.dailyNewLimit,
         loading: false,
       });
       scheduleFsrsDayRolloverTimer(rolloverHour);
@@ -954,6 +1017,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       set({
         dueCards: [],
         dueTotal: 0,
+        dueStats: null,
         loading: false,
         error: errorMessage(error, i18n.t('flashcards:today.loadFailed')),
         errorKind: 'prepare',
@@ -977,11 +1041,12 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       const dueLoadGeneration = get().dueLoadGeneration + 1;
       set({ dueLoadGeneration });
       try {
-        const [fromBackend, dueTotal, sessionConfig] = await Promise.all([
+        const [fromBackend, rawStats, sessionConfig] = await Promise.all([
           fetchDueFromBackend(),
-          fetchDueTotalFromStats(),
+          fetchDueStats(get().screen === 'today'),
           fetchSessionConfig(),
         ]);
+        const dueTotal = parseDueTotalFromStats(rawStats);
         if (get().dueLoadGeneration !== dueLoadGeneration) return false;
         const nextRolloverHour = sanitizeRolloverHour(sessionConfig.dayRolloverHour);
         const refreshedDateKey = formatLocalDateKey(now);
@@ -994,6 +1059,8 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         set({
           dueCards: fromBackend,
           dueTotal: resolvedTotal,
+          dueStats: parseFsrsStats(rawStats),
+          dailyNewLimit: sessionConfig.dailyNewLimit,
           learnAheadMinutes: sessionConfig.learnAheadMinutes,
           maxAnswerMs: sessionConfig.maxAnswerMs,
           dayRolloverHour: nextRolloverHour,
@@ -1518,6 +1585,9 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       }
       queueIndex = nextReviewableIndex(queue, queueIndex);
       const sessionDone = queue.length > 0 && queueIndex >= queue.length;
+      // If the batch is already complete, a late peer update must not subtract
+      // the same reviews again before the pending stats response arrives.
+      const estimatedDue = state.remainingDueAfterSession ?? Math.max(0, state.dueTotal - state.sessionRatedCount);
       return {
         queue,
         queueIndex,
@@ -1527,9 +1597,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         lastReview: reviewHistory[reviewHistory.length - 1] ?? null,
         reviewHistory,
         ratingPreviews,
-        remainingDueAfterSession: sessionDone
-          ? Math.max(0, state.dueTotal - state.sessionRatedCount)
-          : state.remainingDueAfterSession,
+        ...(sessionDone ? { remainingDueAfterSession: estimatedDue, dueTotal: estimatedDue } : {}),
       };
     });
 
@@ -1830,6 +1898,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
           sessionStreak,
           sessionBestStreak,
           remainingDueAfterSession,
+          ...(sessionDone && remainingDueAfterSession !== null ? { dueTotal: remainingDueAfterSession } : {}),
           recentLocalLogIds: pushRecentLocalLogId(state.recentLocalLogIds, logId),
           pendingRateOp: null,
         };

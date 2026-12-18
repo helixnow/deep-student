@@ -1815,22 +1815,22 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   const handleEditorReady = useCallback((api: CrepeEditorApi | null) => {
     editorApiRef.current = api;
     const titleTakesFocus = !readOnlyRef.current && !fullContentRef.current.trim();
-    if (api && focusOnActiveRef.current && isActiveRef.current && !titleTakesFocus) {
+    if (api && !isSmallScreen && focusOnActiveRef.current && isActiveRef.current && !titleTakesFocus) {
       window.requestAnimationFrame(() => {
         if (!isFocusAlreadyInsideHost()) api.focus();
       });
     }
-  }, [isFocusAlreadyInsideHost]);
+  }, [isFocusAlreadyInsideHost, isSmallScreen]);
 
   useEffect(() => {
-    if (!focusOnActive || !isActive) return;
+    if (isSmallScreen || !focusOnActive || !isActive) return;
     const editor = editorApiRef.current;
     if (editor) {
       window.requestAnimationFrame(() => {
         if (!isFocusAlreadyInsideHost()) editor.focus();
       });
     }
-  }, [focusOnActive, isActive, node.id, isFocusAlreadyInsideHost]);
+  }, [focusOnActive, isActive, node.id, isFocusAlreadyInsideHost, isSmallScreen]);
 
   const extendEditorApi = useCallback((api: CrepeEditorApi): CrepeEditorApi => {
     const assertCurrentNote = () => {

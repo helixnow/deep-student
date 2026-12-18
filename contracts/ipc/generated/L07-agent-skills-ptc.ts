@@ -225,6 +225,28 @@ export type TapExportResult = {
 };
 
 export interface Commands {
+  /** host/plugins/agent-skills/src/desktop/controller.ts */
+  desktop_control: {
+    args: {
+      sessionId: string;
+      request: {
+        op: "connect" | "disconnect" | "state" | "permissions" | "request" | "windows" | "start" | "stop" | "pause" | "resume" | "share" | "decline" | "revoke" | "configure" | "focus" | "describe" | "preview";
+        modelId?: string;
+        instruction?: string;
+        id?: string;
+        ref?: string;
+        observation?: string;
+        control?: number;
+        edit?: boolean;
+        permission?: "screenRecording" | "accessibility";
+        animate?: boolean;
+        input?: boolean;
+        preview?: boolean;
+      };
+    };
+    result: unknown;
+    error: string;
+  };
   /** crates/dstu-agent/src/chat_v2/skill_replay.rs:1263 `chat_v2_list_skill_candidates` */
   chat_v2_list_skill_candidates: {
     args: {
@@ -444,6 +466,8 @@ export interface Events {
 }
 
 export type CommandName = keyof Commands;
+export type DesktopControlCommandArgs = Commands['desktop_control']['args'];
+export type DesktopControlCommandResult = Commands['desktop_control']['result'];
 export type ChatV2ListSkillCandidatesCommandArgs = Commands['chat_v2_list_skill_candidates']['args'];
 export type ChatV2ListSkillCandidatesCommandResult = Commands['chat_v2_list_skill_candidates']['result'];
 export type ChatV2PromoteSkillCandidateCommandArgs = Commands['chat_v2_promote_skill_candidate']['args'];

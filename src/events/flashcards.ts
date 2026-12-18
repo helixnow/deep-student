@@ -1,5 +1,5 @@
 /** Flashcards-domain events shared by the flashcards UI and Workbench adapters. */
-import { dispatchTypedEvent } from './registry';
+import { addTypedEventListener, dispatchTypedEvent } from './registry';
 export const FSRS_LIBRARY_REFRESH_EVENT = 'fsrs:library-refresh';
 export const FSRS_STATS_REFRESH_EVENT = 'fsrs:stats-refresh';
 export const FLASHCARDS_CHANGED_EVENT = 'ds:flashcards-changed';
@@ -13,6 +13,27 @@ export function requestFlashcardsDueRefresh(): void {
 export function subscribeFlashcardsDueRefresh(listener: () => void): () => void {
   dueRefreshListeners.add(listener);
   return () => dueRefreshListeners.delete(listener);
+}
+
+/** A library change emits both signals synchronously. Read each statistics panel once per change. */
+export function subscribeFlashcardsStatsRefresh(listener: () => void): () => void {
+  let queued = false;
+  let active = true;
+  const refresh = () => {
+    if (queued) return;
+    queued = true;
+    queueMicrotask(() => {
+      queued = false;
+      if (active) listener();
+    });
+  };
+  const unsubscribeDue = subscribeFlashcardsDueRefresh(refresh);
+  const unsubscribeStats = addTypedEventListener(FSRS_STATS_REFRESH_EVENT, refresh);
+  return () => {
+    active = false;
+    unsubscribeDue();
+    unsubscribeStats();
+  };
 }
 
 /**

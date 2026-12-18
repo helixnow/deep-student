@@ -4,6 +4,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import type { AnkiLibraryListResponse, ListAnkiCardsParams } from '@/types';
 
 const mocks = vi.hoisted(() => ({
+  mobile: false,
+  notify: vi.fn(),
   listAnkiLibraryCards: vi.fn<(params: ListAnkiCardsParams) => Promise<AnkiLibraryListResponse>>(),
   saveAnkiCards: vi.fn(),
   stageFileForImport: vi.fn(async (file: File) => ({ stagedPath: `/staged/${file.name}`, token: 'tok' })),
@@ -40,7 +42,7 @@ vi.mock('@/utils/urlOpener', () => ({
   openUrl: vi.fn(),
 }));
 vi.mock('@/hooks/useBreakpoint', () => ({
-  useBreakpoint: () => ({ isSmallScreen: false }),
+  useBreakpoint: () => ({ isSmallScreen: mocks.mobile }),
 }));
 vi.mock('@/hooks/useEventRegistry', () => ({ useEventRegistry: vi.fn() }));
 vi.mock('../useFlashcardsMobileChrome', () => ({ useFlashcardsMobileChrome: () => false }));
@@ -49,7 +51,7 @@ vi.mock('@/components/custom-scroll-area', () => ({
     <div className={className}>{children}</div>
   ),
 }));
-vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));
+vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: mocks.notify }));
 vi.mock('../library/LibraryCardRow', () => ({
   LibraryCardRow: ({ card }: { card: { id: string; front: string } }) => (
     <li data-testid={`card-row-${card.id}`}>{card.front}</li>
@@ -74,6 +76,8 @@ import { useFsrsReviewStore } from '../store/fsrsReviewStore';
 describe('LibraryScreen .apkg / .csv import & targetDeck (S2-09)', () => {
   beforeEach(() => {
     cleanup();
+    mocks.mobile = false;
+    mocks.notify.mockReset();
     mocks.listAnkiLibraryCards.mockReset();
     mocks.saveAnkiCards.mockReset();
     mocks.invoke.mockReset();
@@ -115,6 +119,26 @@ describe('LibraryScreen .apkg / .csv import & targetDeck (S2-09)', () => {
     expect(apkgInput.getAttribute('accept')).toContain('.apkg');
   });
 
+  it('shows import activity through the final library refresh without creating a second picker', () => {
+    render(<LibraryScreen />);
+    fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+    fireEvent.click(screen.getByTestId('fc-lib-import-apkg'));
+    act(() => useFlashcardsLibraryStore.setState({ importPhase: 'importing', loading: true }));
+    const drop = screen.getByTestId('fc-lib-import-dropzone');
+    expect(drop).toHaveAttribute('aria-busy', 'true');
+    expect(screen.getByTestId('fc-lib-apkg-choose-btn')).toBeDisabled();
+    const status = drop.querySelector('[role="status"]');
+    expect(status).toBeInTheDocument();
+    const text = status?.textContent;
+    expect(text).toContain('Importing cards');
+    act(() => useFlashcardsLibraryStore.setState({ importPhase: 'refreshing' }));
+    expect(status?.textContent).not.toBe(text);
+    expect(status?.textContent).toContain('Updating the card library');
+    act(() => useFlashcardsLibraryStore.setState({ importPhase: null, loading: false }));
+    expect(drop).toHaveAttribute('aria-busy', 'false');
+    expect(screen.getByTestId('fc-lib-apkg-choose-btn')).toBeEnabled();
+  });
+
   it('routes Android native shell .apkg choose button through importApkg() picker instead of DOM file input (Issue #612)', async () => {
     mocks.isWebUiShell.mockReturnValue(false);
     mocks.isTauriEnvironment.mockReturnValue(true);
@@ -138,6 +162,35 @@ describe('LibraryScreen .apkg / .csv import & targetDeck (S2-09)', () => {
     expect(importApkgSpy).toHaveBeenCalledWith(undefined);
     importApkgSpy.mockRestore();
     inputClickSpy.mockRestore();
+  });
+
+  it('announces one mobile completion, clears the old summary on a new import, and notifies a hidden library', async () => {
+    mocks.mobile = true;
+    const start = vi.spyOn(useFlashcardsLibraryStore.getState(), 'importApkg').mockResolvedValue({
+      status: 'imported', documentId: 'one', importedCards: 1, mediaImported: 0, reviewEnqueued: 1, reviewWithHistory: 0,
+    });
+    try {
+      const { container } = render(<LibraryScreen />);
+      const openImport = () => {
+        fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+        fireEvent.click(screen.getByTestId('fc-lib-import-apkg'));
+      };
+      const choose = () => fireEvent.change(screen.getByTestId('fc-lib-apkg-file-input'), {
+        target: { files: [new File(['PK'], 'Mobile.apkg')] },
+      });
+      openImport();
+      choose();
+      expect(await screen.findByTestId('fc-lib-apkg-import-summary')).toHaveAttribute('role', 'status');
+      expect(mocks.notify).not.toHaveBeenCalled();
+      openImport();
+      expect(screen.queryByTestId('fc-lib-apkg-import-summary')).toBeNull();
+      choose();
+      container.querySelector<HTMLElement>('.fc-lib-screen')!.style.visibility = 'hidden';
+      await waitFor(() => expect(mocks.notify).toHaveBeenCalledWith('success', expect.any(String)));
+      expect(mocks.notify).toHaveBeenCalledTimes(1);
+    } finally {
+      start.mockRestore();
+    }
   });
 
   it('shows explicit CSV target deck summary, previews card count & deck before saving, and saves into targetDeck on confirm', async () => {
@@ -216,6 +269,77 @@ describe('LibraryScreen .apkg / .csv import & targetDeck (S2-09)', () => {
 
     expect(screen.queryByTestId('fc-lib-csv-confirm-banner')).not.toBeInTheDocument();
     expect(mocks.saveAnkiCards).not.toHaveBeenCalled();
+  });
+
+  it('uses the actual media totals without fetching a sample and studies only newly imported cards', async () => {
+    const cards = ['previous', 'just-imported'].map(id => ({
+      id, task_id: 'task-' + id, front: 'Front', back: 'Back', tags: [], images: [],
+      sourceId: id, created_at: '', updated_at: '', enqueued: true, stateId: 'fsrs-' + id,
+      suspended: false, isDue: true, extra_fields: { _deck: 'Biology' },
+    }));
+    const study = vi.spyOn(useFsrsReviewStore.getState(), 'startBatchSession').mockResolvedValue(true);
+    const start = vi.spyOn(useFlashcardsLibraryStore.getState(), 'importApkg').mockImplementation(async () => {
+      useFlashcardsLibraryStore.setState({ items: cards, total: 5005,
+        decks: [{ name: 'Biology', all: 5005, due: 1, new: 5002, notEnqueued: 0 }] });
+      return { status: 'imported', documentId: 'just-imported', importedCards: 5000,
+        reviewEnqueued: 5000, reviewWithHistory: 0, reviewSuspended: 300, mediaImported: 327, mediaSkipped: 3 };
+    });
+    try {
+      render(<LibraryScreen />);
+      await waitFor(() => expect(useFlashcardsLibraryStore.getState().loading).toBe(false));
+      fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+      fireEvent.click(screen.getByTestId('fc-lib-import-apkg'));
+      mocks.listAnkiLibraryCards.mockClear();
+      const file = new File(['PK'], 'Biology.apkg');
+      await act(async () => {
+        fireEvent.change(screen.getByTestId('fc-lib-apkg-file-input'), { target: { files: [file] } });
+      });
+      expect(await screen.findByTestId('fc-lib-apkg-summary-media')).toHaveTextContent('327');
+      expect(screen.getByTestId('fc-lib-apkg-summary-skipped')).toHaveTextContent('3');
+      expect(screen.getByTestId('fc-lib-apkg-summary-queued')).toHaveTextContent('4700');
+      expect(screen.getByTestId('fc-lib-apkg-summary-suspended')).toHaveTextContent('300');
+      expect(screen.getByTestId('fc-lib-apkg-summary-study')).toHaveTextContent('200');
+      expect(mocks.listAnkiLibraryCards).not.toHaveBeenCalled();
+      // A card from the import may have been suspended in a different view.
+      mocks.listAnkiLibraryCards.mockResolvedValueOnce({ items: [], total: 0, page: 1, pageSize: 200 });
+      await act(async () => { fireEvent.click(screen.getByTestId('fc-lib-apkg-summary-study')); });
+      expect(study).not.toHaveBeenCalled();
+      mocks.listAnkiLibraryCards.mockResolvedValueOnce({ items: cards, total: 5005, page: 1, pageSize: 20 });
+      await act(async () => { fireEvent.click(screen.getByTestId('fc-lib-apkg-summary-study')); });
+      expect(mocks.listAnkiLibraryCards).toHaveBeenCalledWith(expect.objectContaining({
+        import_document_id: 'just-imported', status: 'studyable', page: 1, page_size: 200,
+      }));
+      expect(study).toHaveBeenCalledWith(['just-imported'], expect.any(Array));
+    } finally {
+      study.mockRestore();
+      start.mockRestore();
+    }
+  });
+
+  it('keeps the deck accessible when every imported card is suspended', async () => {
+    const imported = vi.spyOn(useFlashcardsLibraryStore.getState(), 'importApkg').mockImplementation(async () => {
+      useFlashcardsLibraryStore.setState({
+        decks: [{ name: 'Biology', all: 305, due: 0, new: 0, notEnqueued: 0 }],
+      });
+      return { status: 'imported', documentId: 'suspended', importedCards: 300, mediaImported: 0,
+        reviewEnqueued: 300, reviewWithHistory: 300, reviewSuspended: 300 };
+    });
+    try {
+      render(<LibraryScreen />);
+      await waitFor(() => expect(useFlashcardsLibraryStore.getState().loading).toBe(false));
+      fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+      fireEvent.click(screen.getByTestId('fc-lib-import-apkg'));
+      await act(async () => {
+        fireEvent.change(screen.getByTestId('fc-lib-apkg-file-input'), {
+          target: { files: [new File(['PK'], 'Biology.apkg')] },
+        });
+      });
+      expect(screen.getByTestId('fc-lib-apkg-summary-study')).toBeDisabled();
+      expect(screen.getByTestId('fc-lib-apkg-summary-study')).toHaveTextContent('All cards suspended');
+      expect(screen.getByTestId('fc-lib-apkg-summary-filter')).toBeEnabled();
+    } finally {
+      imported.mockRestore();
+    }
   });
 
   it('shows dismissible post-import summary banner after .apkg import with 1-click Start Studying Now & Filter Deck actions (S6)', async () => {

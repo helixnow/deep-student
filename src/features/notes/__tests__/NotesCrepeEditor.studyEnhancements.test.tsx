@@ -7,7 +7,7 @@ import { APP_EVENTS } from '@/events/app';
 import { addTypedEventListener } from '@/events/registry';
 import type { MobileEditorToolbarSelectionActions } from '../components/MobileEditorToolbar';
 import type { LectureConfusedSpot, LectureRecordingResult } from '../lectureAudioSync';
-import { publishNotesFindQuery } from '../findQueryBridge';
+import { publishNotesFindQuery } from '@/events/notesFindQuery';
 import {
   INSERT_WIKILINK_EVENT,
   LEGACY_OPEN_INLINE_COPILOT_EVENT,

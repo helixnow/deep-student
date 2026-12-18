@@ -19,6 +19,7 @@ import { cn } from '@/utils/cn';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { ChatContainer } from '../components/ChatContainer';
 import { ChatErrorBoundary } from '../components/ChatErrorBoundary';
+import { MobileNoteActions } from '../components/ui/MobileNoteActions';
 import { ThreadEmptyStateShell } from '../components/ui/ThreadEmptyStateShell';
 import { DeepStudentMark } from '../components/ui/DeepStudentMark';
 import { SessionBrowser } from '../components/session-browser';
@@ -1379,6 +1380,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
                   <Plus size={14} />
                   {t('page.newChat')}
                 </DsButton>
+                {isSmallScreen && <MobileNoteActions />}
                 {!isSmallScreen && sessions.length > 0 && (
                   <DsButton variant="outline" size="sm" onClick={() => setViewMode('browser')}>
                     <SquaresFour size={14} />

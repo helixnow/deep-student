@@ -3,7 +3,6 @@
 const randomUUID = () => globalThis.crypto.randomUUID();
 import { notesLog } from './log.ts';
 import { dirname, join, resolve, sep } from '../../../platform/util/path.ts';
-import JSZip from 'jszip';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import type {
   NoteFormat, NoteRevision,

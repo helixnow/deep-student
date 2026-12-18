@@ -2190,11 +2190,13 @@ export class BrowserRuntimeService {
         : typeof value.text === 'string' ? value.text
         : typeof value.snapshot === 'string' ? value.snapshot : JSON.stringify(value))
       : String(value);
-    const epoch = typeof value === 'object' && value !== null && !Array.isArray(value)
-      ? value.epoch
-      : undefined;
+    const document = typeof value === 'object' && value !== null && !Array.isArray(value) ? value : null;
+    const epoch = document?.epoch;
+    // The headless surface can finish loading before the session receives a title event.
+    // Only associate a captured title with the exact URL of this session.
+    const title = document?.url === state.url && typeof document.title === 'string' ? document.title : state.title;
     return {
-      sessionId: state.id, url: state.url, title: state.title, snapshot: text,
+      sessionId: state.id, url: state.url, title, snapshot: text,
       ...(epoch === undefined ? {} : { epoch }),
     };
   }

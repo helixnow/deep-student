@@ -42,6 +42,8 @@ const root = resolve(import.meta.dirname, '..', '..');
 const macMain = require('../scripts/mac-main-stub.cjs');
 const buildSystemOcrId = require.resolve('../scripts/build-system-ocr.cjs');
 require(buildSystemOcrId);
+const buildDesktopId = require.resolve('../native/build-desktop.cjs');
+require(buildDesktopId);
 const dirs: string[] = [];
 afterEach(() => {
   vi.restoreAllMocks();
@@ -149,6 +151,10 @@ it('drops Electron\'s default_app.asar after extracting a local electronDist (el
 it('afterPack copies migrations byte for byte and flips the platform\'s fuses (macOS by signing mode)', async () => {
   const install = vi.spyOn(macMain, 'installMacMainEntry').mockImplementation(() => {});
   const ocrModule = process.platform !== 'darwin' ? require.cache[buildSystemOcrId] : undefined;
+  const desktopModule = require.cache[buildDesktopId]!;
+  const originalDesktopExport = desktopModule.exports;
+  const buildDesktop = vi.fn();
+  desktopModule.exports = buildDesktop;
   const originalOcrExport = ocrModule?.exports;
   const buildOcr = ocrModule ? vi.fn() : undefined;
   if (ocrModule && buildOcr) ocrModule.exports = buildOcr;
@@ -165,7 +171,15 @@ it('afterPack copies migrations byte for byte and flips the platform\'s fuses (m
         electronPlatformName: platform,
         packager: { projectDir: root, appInfo: { productFilename: 'Deep Student' }, addElectronFuses: async (...args: unknown[]) => { flipped.push(args); } },
       };
+      buildDesktop.mockClear();
       await config.afterPack(context);
+      if (platform === 'darwin') {
+        expect(buildDesktop).toHaveBeenCalledWith(join(resources, '..', 'MacOS', 'dstu-desktop'), 'x86_64');
+      } else if (platform === 'win32') {
+        expect(buildDesktop).toHaveBeenCalledWith(join(resources, 'dstu-desktop.exe'), 'x64');
+      } else {
+        expect(buildDesktop).not.toHaveBeenCalled();
+      }
       expect(verifyMigrations(join(root, 'resources/app', 'migrations'), join(resources, 'migrations'))).toEqual([]);
       expect(flipped).toEqual([[context, fuseConfig(platform, { signed: macSigning(process.env, root).signed })]]);
       expect(install).toHaveBeenCalledWith(context);
@@ -174,6 +188,7 @@ it('afterPack copies migrations byte for byte and flips the platform\'s fuses (m
       }
     }
   } finally {
+    desktopModule.exports = originalDesktopExport;
     if (ocrModule && originalOcrExport !== undefined) ocrModule.exports = originalOcrExport;
   }
 });
@@ -217,6 +232,8 @@ it('the files patterns keep every asset the Host reads at runtime and drop tests
     'host/platform/native/wasm/f7-native-wasm.wasm',
     'host/platform/native/wasm/worker.mjs',
     'host/platform/native/sqlite-busy/index.ts',
+    'host/platform/native/desktop.ts',
+    'host/plugins/agent-skills/src/desktop/controller.ts',
     'host/platform/storage/migration/worker-tasks.ts',
     'host/plugins/anki/data/builtin-templates.json',
     'host/plugins/media/assets/bilibili/pair.html',
@@ -251,6 +268,12 @@ it('the files patterns keep every asset the Host reads at runtime and drop tests
     'electron/scripts/__tests__/packaged-smoke.mjs',
     'electron/signing/entitlements.mac.plist',
     'electron/signing/entitlements.mac.adhoc.plist',
+    'electron/.build/dstu-desktop',
+    'electron/.build/dstu-desktop.exe',
+    'electron/native/build-desktop.cjs',
+    'electron/native/Desktop.cs',
+    'electron/native/desktop.swift',
+    'electron/tests/desktop/acceptance.mjs',
     'electron/native/mac-main-45.2.1.cc',
     'electron/native/LICENSE.electron',
     'electron/W06-PROGRESS.md',

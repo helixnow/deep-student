@@ -175,3 +175,92 @@ describe('mobile local runtime', () => {
     expect(r.readDirNames('/deep-student/slots/slotA/vfs_blobs')).toEqual(['abc.pdf']);
   });
 });
+
+describe('mobile Anki media durability', () => {
+  it('waits for exclusive persistence before releasing the in-memory copy', async () => {
+    const path = '/deep-student/anki_media/picture.png';
+    const disk = new Map<string, Uint8Array>();
+    const service = fakeFiles(disk) as FilesService;
+    const writes: string[] = [];
+    service.writeBytes = async (target, data, opts) => {
+      expect(opts?.exclusive).toBe(true);
+      writes.push(target);
+      disk.set(target, data.slice());
+    };
+    service.openLocalSnapshot = async target => {
+      const data = disk.get(target)!;
+      return { size: data.length, modifiedMs: 15, read: (start, end) => data.slice(start, end) };
+    };
+    const tree = new MobileLocalRuntime('/deep-student', () => service);
+    const { anki } = tree.views();
+    const bytes = Uint8Array.of(1, 2, 3);
+    anki.writeBytes(path, bytes, { exclusive: true });
+    bytes.fill(0);
+    await anki.persistFile!(path);
+    expect([...disk.get(path)!]).toEqual([1, 2, 3]);
+    expect(anki.readBytes(path)).toEqual(disk.get(path));
+    expect(tree.statShape(path).mtimeMs).toBe(15);
+    expect(writes).toEqual([path]);
+    expect(() => anki.writeBytes(path, bytes, { exclusive: true })).toThrow();
+  });
+
+  it('does not unlink a pre-existing disk file if exclusive creation fails during import', async () => {
+    const path = '/deep-student/anki_media/existing.png';
+    const disk = new Map([[path, Uint8Array.of(77)]]);
+    const service = fakeFiles(disk) as FilesService;
+    service.writeBytes = async () => { throw new Error('already exists'); };
+    const tree = new MobileLocalRuntime('/deep-student', () => service);
+    const { anki, flushPending } = tree.views();
+    anki.writeBytes(path, Uint8Array.of(22), { exclusive: true });
+    await expect(anki.persistFile!(path)).rejects.toThrow('already exists');
+    anki.remove(path);
+    await flushPending();
+    expect(anki.exists(path)).toBe(false);
+    expect(disk.get(path)).toEqual(Uint8Array.of(77));
+  });
+});
+
+describe('mobile note archives', () => {
+  it('opens only the requested export after restart and leaves other directories alone', async () => {
+    const zip = '/deep-student/exports/笔记.zip';
+    const second = '/deep-student/exports/older.zip';
+    const other = '/deep-student/recovery/other.zip';
+    const disk = new Map([[zip, Uint8Array.of(1)], [second, Uint8Array.of(2)], [other, Uint8Array.of(3)]]);
+    const service = fakeFiles(disk) as FilesService;
+    const opened: string[] = [];
+    service.openLocalSnapshot = async path => {
+      opened.push(path);
+      const data = disk.get(path)!;
+      return { size: data.length, modifiedMs: 10, read: (start, end) => data.slice(start, end) };
+    };
+    const tree = new MobileLocalRuntime('/deep-student', () => service);
+    await tree.startHydration();
+    expect(opened).toEqual([]);
+    const { notes } = tree.views();
+    await notes.prepareArchive!(zip);
+    await notes.prepareArchive!('exports/../recovery/other.zip');
+    expect(opened).toEqual([zip]);
+    expect(notes.readBytes(zip)).toEqual(disk.get(zip));
+    expect(notes.exists(second)).toBe(false);
+    expect(notes.exists(other)).toBe(false);
+  });
+
+  it('reports failed image and ZIP writes and preserves pre-existing data', async () => {
+    const image = '/deep-student/notes_assets/figure.png';
+    const zip = '/deep-student/exports/old.zip';
+    const disk = new Map([[image, Uint8Array.of(1)], [zip, Uint8Array.of(2)]]);
+    const files = fakeFiles(disk) as FilesService;
+    files.stat = async path => ({ kind: 'file', size: disk.get(path)!.length, modifiedMs: 1, createdMs: null, unixMode: null });
+    files.writeAtomic = async () => { throw new Error('disk full'); };
+    files.writeBytes = async () => { throw new Error('file already exists'); };
+    const { notes } = new MobileLocalRuntime('/deep-student', () => files).views();
+    notes.writeBytes(image, Uint8Array.of(3), { exclusive: true });
+    await expect(notes.ensureAssetPersisted!(image)).rejects.toThrow('file already exists');
+    expect(notes.exists(image)).toBe(false);
+    await notes.prepareArchive!(zip);
+    await expect(notes.writeDurableFile!(zip, Uint8Array.of(4))).rejects.toThrow('disk full');
+    expect(notes.readBytes(zip)).toEqual(Uint8Array.of(2));
+    expect(disk.get(image)).toEqual(Uint8Array.of(1));
+    expect(disk.get(zip)).toEqual(Uint8Array.of(2));
+  });
+});

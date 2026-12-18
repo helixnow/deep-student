@@ -132,3 +132,51 @@ it('review_service_import_summary_counts_history_and_suspended_seeds', async () 
   ));
   expect(suspended).toBe(1);
 });
+
+function importedLog(reviewMs: number, rating = 3) {
+  return { reviewMs, rating, stateBefore: 2, stateAfter: 2, scheduledDays: 5, elapsedDays: 3,
+    dueAfterMs: reviewMs + 5 * 86_400_000, durationMs: 2000 };
+}
+
+it('batches imported states and logs without duplicating active cards or restoring soft-deleted history', async () => {
+  const { db, host } = await setup();
+  insertTaskAndCard(db, 'doc', 'task', 'card-0');
+  for (let i = 1; i < 101; i++) insertCardForTask(db, 'doc', 'task', 'card-' + i);
+  const now = 1_790_000_000_000;
+  db.transaction(tx => host.ctx.review.enqueueImportedCardsInTx(tx, [
+    { cardId: 'card-0', seed: null, reviewLogs: [importedLog(now - 1)] },
+    { cardId: 'card-50', seed: null },
+  ]));
+  db.run("UPDATE fsrs_card_states SET deleted_at = '2026-12-17' WHERE anki_card_id = 'card-0'");
+  const cards = Array.from({ length: 101 }, (_, i) => ({
+    cardId: 'card-' + i, seed: null,
+    reviewLogs: [importedLog(now + 2 * i), importedLog(0), importedLog(now, 5),
+      importedLog(now + 2 * i + 1, 4)],
+  }));
+  const summary = db.transaction(tx => host.ctx.review.enqueueImportedCardsInTx(tx, [...cards, cards[0]!]));
+  expect(summary).toEqual({ enqueued: 100, skipped: 2, withHistory: 0, suspended: 0 });
+  expect(Number(db.pluck('SELECT COUNT(*) FROM fsrs_card_states'))).toBe(101);
+  expect(Number(db.pluck('SELECT COUNT(*) FROM fsrs_review_logs'))).toBe(200);
+  expect(Number(db.pluck(`SELECT COUNT(*) FROM fsrs_review_logs l
+    JOIN fsrs_card_states s ON s.id = l.card_state_id AND s.anki_card_id = l.anki_card_id
+    WHERE l.mastery_synced_at IS NOT NULL AND l.state_before_json IS NULL AND s.deleted_at IS NULL`))).toBe(200);
+  expect(fsrsRowCount(db, 'card-50')).toBe(1);
+  expect(db.all<{ review_ms: number }>('SELECT review_ms FROM fsrs_review_logs ORDER BY rowid')
+    .map(row => Number(row.review_ms))).toEqual(cards.filter(c => c.cardId !== 'card-50')
+    .flatMap(c => [c.reviewLogs[0]!.reviewMs, c.reviewLogs[3]!.reviewMs]));
+});
+
+it('rolls back the caller transaction when a later batch of imported history fails', async () => {
+  const { db, host } = await setup();
+  db.exec(`CREATE TRIGGER fail_late_review BEFORE INSERT ON fsrs_review_logs
+    WHEN NEW.review_ms = 51 BEGIN SELECT RAISE(ABORT, 'later batch failed'); END;`);
+  expect(() => db.transaction(tx => {
+    insertTaskAndCard(db, 'doc', 'task', 'card');
+    host.ctx.review.enqueueImportedCardsInTx(tx, [{
+      cardId: 'card', seed: null, reviewLogs: Array.from({ length: 55 }, (_, i) => importedLog(i + 1)),
+    }]);
+  })).toThrow(/later batch failed/);
+  expect(fsrsRowCount(db, 'card')).toBe(0);
+  expect(Number(db.pluck('SELECT COUNT(*) FROM anki_cards'))).toBe(0);
+  expect(Number(db.pluck('SELECT COUNT(*) FROM document_tasks'))).toBe(0);
+});

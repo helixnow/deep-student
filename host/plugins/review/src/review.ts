@@ -771,21 +771,15 @@ export class FsrsReviewService {
     const now = utcNow();
     const config = repo.loadSchedulerConfig(conn, DEFAULT_DECK_ID, this.warn);
     repo.ensureDefaultDeck(conn, now.rfc);
-    for (const { cardId, seed, reviewLogs } of cards) {
-      const outcome = repo.insertStateInTx(
-        conn, cardId, seed, config.desiredRetention, now.ms, now.rfc,
-      );
-      if (outcome.kind === 'already_live') {
-        summary.skipped += 1;
-        continue;
-      }
-      summary.enqueued += 1;
-      if (reviewLogs && reviewLogs.length > 0) {
-        repo.insertImportedReviewLogsInTx(conn, outcome.id, cardId, reviewLogs, now.rfc);
-      }
-      if (seed !== null) {
-        if (seed.state !== 0) summary.withHistory += 1;
-        if (seed.suspended) summary.suspended += 1;
+    for (let offset = 0; offset < cards.length; offset += repo.IMPORT_BATCH_SIZE) {
+      const batch = cards.slice(offset, offset + repo.IMPORT_BATCH_SIZE);
+      const inserted = repo.insertCardStatesInTx(conn, batch, config.desiredRetention, now.ms, now.rfc);
+      repo.insertImportedReviewLogsInTx(conn, inserted, now.rfc);
+      summary.enqueued += inserted.length;
+      summary.skipped += batch.length - inserted.length;
+      for (const { card: { seed } } of inserted) {
+        if (seed && seed.state !== 0) summary.withHistory += 1;
+        if (seed?.suspended) summary.suspended += 1;
       }
     }
     return summary;
@@ -842,7 +836,7 @@ export class FsrsReviewService {
   }
 
 
-  getStats(): FsrsStats {
+  getStats(includeStreak = false): FsrsStats {
     const nowMs = utcNow().ms;
     const config = repo.loadSchedulerConfig(this.db, DEFAULT_DECK_ID, this.warn);
     const [dayStartMs, nextDayStartMs] = logicalDayBoundsMs(nowMs, config.dayRolloverHour);
@@ -853,6 +847,7 @@ export class FsrsReviewService {
     const counts = repo.statsCounts(this.db, nowMs, nextDayStartMs, learnAheadHorizonMs);
     const reviewCapped = Math.min(counts.reviewDue, reviewRemaining);
     const newCapped = Math.min(counts.newDue, newRemaining);
+    const reviewsToday = repo.reviewsTodayCount(this.db, dayStartMs, nextDayStartMs);
     return {
       total: counts.total,
       due: counts.learningDue + reviewCapped + newCapped,
@@ -864,7 +859,10 @@ export class FsrsReviewService {
       review: counts.review,
       relearning: counts.relearning,
       suspended: counts.suspended,
-      reviewsToday: repo.reviewsTodayCount(this.db, dayStartMs, nextDayStartMs),
+      reviewsToday,
+      ...(includeStreak && {
+        currentStreak: repo.currentReviewStreak(this.db, dayStartMs, config.dayRolloverHour, reviewsToday > 0),
+      }),
       buried: counts.buried,
       leech: counts.leech,
       newRemainingToday: newRemaining,

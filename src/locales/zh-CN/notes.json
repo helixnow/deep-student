@@ -715,6 +715,7 @@
     }
   },
   "findReplace": {
+    "options": "查找选项与替换",
     "scopeFullDraft": "范围：当前笔记完整草稿；不跨段落或内嵌对象匹配。",
     "searchingFullDraft": "正在处理全文…",
     "errors": {
@@ -1858,6 +1859,7 @@
     "cancel_rename": "取消重命名"
   },
   "slashMenu": {
+    "keys": "↑↓ 选择    ↵ 插入    Esc 关闭",
     "textGroup": {
       "label": "文本",
       "text": "普通文本",
@@ -1941,6 +1943,12 @@
     "slashDescription": "可折叠的标题与内容"
   },
   "mobileToolbar": {
+    "unavailable": "这篇笔记已不可用",
+    "resumeNote": "继续写",
+    "quickNote": "记一笔",
+    "format": "格式",
+    "fold": "收起",
+    "layouts": "分栏与模板",
     "columns": "插入双列",
     "cornell": "插入康奈尔布局",
     "convertColumns": "转为双列",
@@ -2328,6 +2336,7 @@
     "open": "回到来源"
   },
   "selection": {
+    "recall": "遮住自测",
     "group": "更多",
     "highlight": "荧光笔高亮",
     "cloze": "挖空制卡",

@@ -1,5 +1,5 @@
 import React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({ invokeMock: vi.fn() }));
@@ -81,6 +81,50 @@ describe('QuestionInlineEditor source trigger', () => {
       sourceRefs: [{ source_id: 'att_chat_image', page: 1, bbox: [0, 0, 1, 1] }],
       answerSourceRefs: [{ source_id: 'att_chat_image', page: 1 }],
     });
+  });
+
+  it('saves a manually uploaded JPEG as a visible question image with the file hash', async () => {
+    const onSave = vi.fn();
+    state.invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vfs_upload_attachment') {
+        return { sourceId: 'att_photo', resourceHash: 'res-hash', attachment: { blobHash: 'photo-hash' } };
+      }
+    });
+    const { container } = render(
+      <QuestionInlineEditor question={question} mode="edit" examId="exam_1" onSave={onSave} onCancel={vi.fn()} />,
+    );
+    const photo = new File([Uint8Array.of(255, 216, 255, 217)], '原题.jpg', { type: 'image/jpeg' });
+    fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [photo] } });
+    expect(await screen.findByAltText('原题.jpg')).toBeInTheDocument();
+    expect(screen.getByText('题干图')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      images: [{ id: 'att_photo', name: '原题.jpg', mime: 'image/jpeg', role: 'question', hash: 'photo-hash' }],
+    })));
+  });
+
+  it('ignores a pending upload after switching to another question', async () => {
+    let finish!: (value: unknown) => void;
+    const upload = new Promise(resolve => { finish = resolve; });
+    state.invokeMock.mockImplementation((command: string) => command === 'vfs_upload_attachment' ? upload : undefined);
+    const props = { mode: 'edit' as const, examId: 'exam_1', onSave: vi.fn(), onCancel: vi.fn() };
+    const { container, rerender } = render(<QuestionInlineEditor {...props} question={question} />);
+    const photo = new File([Uint8Array.of(255, 216, 255, 217)], '前题.jpg', { type: 'image/jpeg' });
+    fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [photo] } });
+    await waitFor(() => expect(state.invokeMock).toHaveBeenCalledWith('vfs_upload_attachment', expect.anything()));
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    const next = { ...question, id: 'q2', cardId: 'q2', content: '下一题' };
+    rerender(<QuestionInlineEditor {...props} question={next} />);
+    await act(async () => {
+      finish({ sourceId: 'att_old', resourceHash: 'old' });
+      await upload;
+    });
+    expect(screen.queryByAltText('前题.jpg')).toBeNull();
+    expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(props.onSave).toHaveBeenCalledWith(expect.objectContaining({
+      images: [], content: '下一题',
+    })));
   });
 
   it('opens the source viewer from the editor toolbar with the real page request', async () => {

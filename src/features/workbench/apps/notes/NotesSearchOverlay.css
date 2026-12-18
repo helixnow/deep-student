@@ -186,8 +186,12 @@
   list-style: none;
 }
 
-.notes-search-overlay-result {
+.notes-search-overlay-results .notes-search-overlay-result {
   width: 100%;
+  height: auto;
+  max-height: none;
+  line-height: 1.45;
+  white-space: normal;
   min-height: 44px;
   padding: 7px 8px;
   display: flex;
@@ -228,6 +232,7 @@
   min-width: 0;
   flex: 1;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
 }
 
@@ -277,7 +282,8 @@
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  line-height: 1.35;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
 }
 
 .notes-search-overlay-result-type {
@@ -330,6 +336,7 @@
   min-width: 0;
   flex: 1;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
 }
 

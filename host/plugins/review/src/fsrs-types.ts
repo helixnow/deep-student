@@ -202,6 +202,8 @@ export interface FsrsOptimizeResult {
 }
 
 export interface FsrsStats {
+  /** 连续学习天数，仅今日页请求，沿用统计页的 366 个学习日窗口。 */
+  currentStreak?: number;
   total: number;
   due: number;
   dueReview: number;

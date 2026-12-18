@@ -138,18 +138,15 @@ export interface AssistantRenderSegment {
 }
 
 /**
- * paper_save 与 dstu_plugin_propose_install 工具使用专用块渲染（进度条 / 插件工坊确认卡片），
+ * 有独立交互的工具使用专用块渲染，
  * 不进时间线分组，走 BlockRendererWithStore → McpToolBlockComponent 路径
  */
-function isPaperSaveToolBlock(block: Block): boolean {
+export function isStandaloneToolBlock(block: Pick<Block, 'type' | 'toolName'>): boolean {
   if (block.type !== 'mcp_tool') return false;
   const bareName = block.toolName?.replace(/^builtin[-:]/, '').replace(/^mcp_/, '');
   return (
-    block.toolName === 'paper_save' ||
-    block.toolName === 'builtin-paper_save' ||
+    block.toolName === 'builtin-desktop_prepare_cards' ||
     bareName === 'paper_save' ||
-    block.toolName === 'dstu_plugin_propose_install' ||
-    block.toolName === 'builtin-dstu_plugin_propose_install' ||
     bareName === 'dstu_plugin_propose_install'
   );
 }
@@ -170,7 +167,7 @@ export function buildAssistantSegments(blocks: Block[]): AssistantRenderSegment[
   let currentStreamingEmptyBlockIds: string[] = [];
 
   for (const block of blocks) {
-    if (isTimelineBlockType(block.type) && !isPaperSaveToolBlock(block)) {
+    if (isTimelineBlockType(block.type) && !isStandaloneToolBlock(block)) {
       // 时间线类型块，累积
       currentTimelineBlockIds.push(block.id);
       continue;

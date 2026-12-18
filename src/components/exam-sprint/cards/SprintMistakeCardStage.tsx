@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CaretDown, CaretUp, Check, GitBranch, X } from '@phosphor-icons/react';
+import { QuestionSourceImages } from '@/components/question-bank/QuestionImages';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
 import { normalizeQuestionImageRole } from '@/api/questionBankApi';
 import { DsButton } from '@/components/ui/DsButton';
@@ -273,6 +274,8 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
             })}
           </div>
         ) : null}
+
+        <QuestionSourceImages key={item.sprintItemId} images={item.images ?? []} />
 
         {effectiveOptions.length > 0 ? (
           <div className="mt-4 flex flex-col gap-2" role="group" aria-label={t('card.question')}>

@@ -59,7 +59,7 @@ interface FlashcardsLibraryState {
   busyCardId: string | null;
   /** 手动新建 / APKG 导入进行中（工具栏与空态 CTA 共用） */
   creating: boolean;
-  importing: boolean;
+  importPhase: 'importing' | 'refreshing' | null;
   /** 批量操作进行中（与单卡 busyCardId 互斥使用）。 */
   bulkBusy: boolean;
   loaded: boolean;
@@ -138,10 +138,15 @@ export type ApkgImportOutcome =
   | {
       status: 'imported';
       importedCards: number;
+      documentId?: string;
+      mediaImported?: number;
+      mediaSkipped?: number;
       /** 导入时同步加入 FSRS 复习的卡数（后端 reviewEnqueue.enqueued） */
       reviewEnqueued: number;
       /** 其中沿用 Anki 复习进度（非新卡）建档的卡数 */
       reviewWithHistory: number;
+      /** 暂停卡仍保留进度，但不会出现在待复习队列。 */
+      reviewSuspended?: number;
     }
   | { status: 'canceled' }
   | { status: 'failed'; error: string };
@@ -168,7 +173,7 @@ const initialState = {
   actionError: null as string | null,
   busyCardId: null as string | null,
   creating: false,
-  importing: false,
+  importPhase: null,
   bulkBusy: false,
   loaded: false,
   statusFilter: 'all' as LibraryStatusFilter,
@@ -647,7 +652,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
     },
 
     importApkg: async (options) => {
-      set({ importing: true, actionError: null });
+      set({ importPhase: 'importing', actionError: null });
       let pickedDialogPath: string | null = null;
       let stagedPath: string | null = null;
       let removeStaged: ((targetPath: string) => Promise<void>) | null = null;
@@ -788,15 +793,25 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
 
         const result = await invoke<{
           importedCards?: number;
+          documentId?: string;
+          mediaImported?: number;
+          mediaSkipped?: number;
           reviewEnqueue?: { enqueued?: number; withHistory?: number; suspended?: number };
         }>('import_apkg_to_library', { path: importPath });
-        requestFlashcardsDueRefresh();
-        await get().refresh();
+        if (result?.importedCards !== 0) {
+          set({ importPhase: 'refreshing' });
+          requestFlashcardsDueRefresh();
+          await get().refresh();
+        }
         return {
           status: 'imported' as const,
           importedCards: result?.importedCards ?? 0,
+          documentId: result?.documentId,
+          mediaImported: result?.mediaImported,
+          mediaSkipped: result?.mediaSkipped,
           reviewEnqueued: result?.reviewEnqueue?.enqueued ?? 0,
           reviewWithHistory: result?.reviewEnqueue?.withHistory ?? 0,
+          reviewSuspended: result?.reviewEnqueue?.suspended,
         };
       } catch (error) {
         const message = getErrorMessage(error) || i18n.t('flashcards:library.import.failed');
@@ -810,12 +825,12 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
           } catch { /* ignore */ }
         }
         await cleanupMobileDialogPick(pickedDialogPath);
-        set({ importing: false });
+        set({ importPhase: null });
       }
     },
 
     importCsv: async (options) => {
-      set({ importing: true, actionError: null });
+      set({ importPhase: 'importing', actionError: null });
       let pickedDialogPath: string | null = null;
       const savedIds: string[] = [];
       let refreshedAfterSave = false;
@@ -960,7 +975,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
           await get().refresh().catch(() => {});
         }
         await cleanupMobileDialogPick(pickedDialogPath);
-        set({ importing: false });
+        set({ importPhase: null });
       }
     },
 

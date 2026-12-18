@@ -83,6 +83,12 @@ export const ankiCommands: Command[] = [
         pickedPath = selected;
 
         const result = await invoke<ApkgImportResult>('import_apkg_to_library', { path: selected });
+        if (result.importedCards === 0) {
+          deps.showNotification('info', i18next.t('common:flashcards_import_banner.no_new_cards', {
+            defaultValue: 'No new cards to import',
+          }));
+          return;
+        }
         try {
           const { requestFlashcardsDueRefresh, useFlashcardsLibraryStore } = await import('@/features/flashcards');
           requestFlashcardsDueRefresh();
@@ -93,7 +99,7 @@ export const ankiCommands: Command[] = [
         } catch {
           // 刷新通知失败不影响导入成功回执
         }
-        const queued = result.reviewEnqueue?.enqueued ?? 0;
+        const queued = Math.max(0, (result.reviewEnqueue?.enqueued ?? 0) - (result.reviewEnqueue?.suspended ?? 0));
         deps.showNotification(
           'success',
           queued > 0

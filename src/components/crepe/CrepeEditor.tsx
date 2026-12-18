@@ -92,6 +92,7 @@ import { isAndroid, isAndroidMobileShell, isWebUiShell } from '@/utils/platform'
 const TYPED_PLACEHOLDER_VARS = () => {
   const q = (key: string, fallback: string) => JSON.stringify(i18next.t(`notes:editor.placeholder.${key}`, fallback));
   return {
+    '--ds-slash-keys': JSON.stringify(i18next.t('notes:slashMenu.keys', '↑↓ Move   ↵ Insert   Esc Close')),
     '--ds-ph-h1': q('heading1', 'Heading 1'),
     '--ds-ph-h2': q('heading2', 'Heading 2'),
     '--ds-ph-h3': q('heading3', 'Heading 3'),
@@ -286,6 +287,14 @@ export function installSlashMenuImeCaptureGuard(options: {
   };
 }
 
+// Only advertise line-start input rules supported by this editor. GFM's
+// checkbox rule requires an existing list item, hence the leading "- ".
+const SLASH_INPUT_HINTS: Readonly<Record<string, string>> = {
+  h1: '#', h2: '##', h3: '###', h4: '####', h5: '#####', h6: '######',
+  quote: '&gt;', 'bullet-list': '-', 'ordered-list': '1.', 'task-list': '- [ ]',
+  callout: '[!note]',
+};
+
 export const SLASH_MENU_SEARCH_ALIASES: Readonly<Record<string, readonly string[]>> = {
   text: ['text', 'paragraph', 'plain', 'p'],
   h1: ['h1', 'heading1', 'heading 1', 'title 1'],
@@ -336,6 +345,12 @@ export function attachSlashMenuSearchAliases(builder: {
         if (!aliases || aliases.length === 0) continue;
         if (Object.getOwnPropertyDescriptor(item, 'label')?.get) continue;
 
+        // Crepe renders a sanitized icon followed by a plain-text label.
+        // Keep hints out of the label so they don't change filtering.
+        const hint = SLASH_INPUT_HINTS[key];
+        if (hint && typeof item.icon === 'string') {
+          item.icon += '<kbd class="notes-slash-hint" aria-hidden="true">' + hint + ' ␣</kbd>';
+        }
         const displayLabel = String(item.label ?? '');
         const searchableLabel = `${displayLabel}\n${aliases.join(' ')}`;
         Object.defineProperty(item, 'label', {
@@ -1178,7 +1193,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
                 } catch { /* 非关键：IME 占位插入失败不影响正常输入 */ }
               };
 
-              const handleCompositionEnd = () => {
+              const finishComposition = (onBlur: boolean) => {
                 isComposing = false;
                 if (zwsInsertedInComposition || imePlaceholderLiveRef.current) {
                   try {
@@ -1238,7 +1253,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
                   return true;
                 };
                 const notifyImeCommitIfChanged = () => {
-                  if (destroyed || view.isDestroyed || readonlyRef.current || isComposing || view.composing) {
+                  if (destroyed || view.isDestroyed || readonlyRef.current || isComposing || (view.composing && !onBlur)) {
                     return;
                   }
                   const liveDoc = view.state?.doc ?? null;
@@ -1258,13 +1273,20 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
                 });
               };
 
+              const handleCompositionEnd = () => finishComposition(false);
               const handleFocus = () => {
                 if (destroyed) return;
                 latestPropsRef.current.onFocus?.();
                 if (debugMasterSwitch.isEnabled()) emitCrepeDebug('editor', 'info', '编辑器获得焦点', undefined, captureDOMSnapshot(container));
               };
-              const handleBlur = () => {
+              const handleBlur = (event: FocusEvent) => {
                 if (destroyed) return;
+                // WebViews can lose the final compositionend on keyboard dismissal.
+                // Reconcile only the actual editing surface, never nested controls.
+                if (event.target === view.dom && (isComposing || view.composing)) {
+                  userActivityRef.current.composing = false;
+                  finishComposition(true);
+                }
                 latestPropsRef.current.onBlur?.();
                 if (debugMasterSwitch.isEnabled()) emitCrepeDebug('editor', 'debug', '编辑器失去焦点');
               };
@@ -1276,7 +1298,9 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
 
               const dom = view.dom as HTMLElement | null;
               dom?.addEventListener('compositionstart', handleCompositionStart, true);
-              dom?.addEventListener('compositionend', handleCompositionEnd, true);
+              // ProseMirror clears view.composing in its own bubble listener.
+              // A capture listener (even its microtask) can still see the old value.
+              dom?.addEventListener('compositionend', handleCompositionEnd);
               dom?.addEventListener('focus', handleFocus, true);
               dom?.addEventListener('blur', handleBlur, true);
 
@@ -1287,7 +1311,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
                 try {
                   if (view.props?.handleScrollToSelection === handleScrollToSelection) view.setProps?.({ handleScrollToSelection: origScroll });
                   dom?.removeEventListener('compositionstart', handleCompositionStart, true);
-                  dom?.removeEventListener('compositionend', handleCompositionEnd, true);
+                  dom?.removeEventListener('compositionend', handleCompositionEnd);
                   dom?.removeEventListener('focus', handleFocus, true);
                   dom?.removeEventListener('blur', handleBlur, true);
                 } catch { /* ignore */ }

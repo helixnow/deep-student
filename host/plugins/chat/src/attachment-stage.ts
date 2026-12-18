@@ -11,11 +11,12 @@
  */
 import * as path from '../../../platform/util/path.ts';
 import { utf8Encode } from '../../../platform/crypto/encoding.ts';
+import { FileError } from '../../../platform/files/api.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import { rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
 import { decodeBase64Standard } from '../../../platform/util/portable.ts';
 import { ioMessage } from '../../../platform/paths/io-error.ts';
-import type { AttachmentRepository, VfsAttachmentContentSource } from '../../vfs-repos/api.ts';
+import { isTextAttachmentMime, type AttachmentRepository, type VfsAttachmentContentSource } from '../../vfs-repos/api.ts';
 import { normalizeRuntimeRelativePath } from '../../agent-workspace/portable.ts';
 import {
   TaskObjectHandleBuilder, buildCorpusManifest, corpusManifestModelNotice, derivedEdge,
@@ -30,12 +31,11 @@ import type {
 } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import { errorText } from './logger.ts';
 import { createHasherSync } from '../../../platform/crypto/sync.ts';
-import type { ZipIndexEntry } from '../../../platform/util/zip.ts';
 import {
-  chatLocalFs, LocalFsUnavailableError, type ChatZipArchive, type LocalReadHandle, type LocalStat, type LocalWriteHandle,
+  chatLocalFs, LocalFsUnavailableError, type ChatZipArchive, type ChatZipEntry, type LocalReadHandle, type LocalStat, type LocalWriteHandle,
 } from './local-fs.ts';
 
-/** `readZip(bytes)` 的端口版：移动端没有 ZIP 解析（`node:zlib`）时按不可用报错。 */
+/** 桌面端和移动端共用同一套归档扫描与提取限制。 */
 function openZip(bytes: Uint8Array): ChatZipArchive {
   const parse = chatLocalFs().zip;
   if (parse === undefined) throw new LocalFsUnavailableError('read zip');
@@ -69,9 +69,7 @@ export type AttachmentPayload = { kind: 'disk'; path: string } | { kind: 'bytes'
 export interface ResolvedAttachment { name: string; mimeType: string | null; payload: AttachmentPayload }
 
 /** Owner surfaces consumed here (vfs-repos `AttachmentRepository` + L11 `getInlineDataWithConn`). */
-export type StageAttachmentRepository = Pick<AttachmentRepository, 'getById' | 'getContentSource'> & {
-  getInlineDataWithConn(conn: DatabaseHandle, fileId: string): string | null;
-};
+export type StageAttachmentRepository = Pick<AttachmentRepository, 'getById' | 'getContentSource' | 'getInlineDataWithConn'>;
 export interface StageVfsDatabase { getConnSafe(): DatabaseHandle; blobsDir(): string }
 export interface StageContextDeps {
   dataDir: string;
@@ -114,13 +112,18 @@ function validateArchiveSignature(file: string, format: string): void {
 }
 
 export function scanZipArchive(file: string): Record<string, unknown> {
+  return inspectZipArchive(file).manifest;
+}
+
+/** Extract from the same bytes that passed inspection, including across asynchronous OPFS writes. */
+function inspectZipArchive(file: string) {
   validateArchiveSignature(file, 'zip');
   let bytes: Uint8Array;
   try { bytes = chatLocalFs().readBytes(file); }
   catch (error) { throw new Error(`Failed to open ZIP archive: ${ioMessage(error)}`); }
   let archive: ChatZipArchive;
   try { archive = openZip(bytes); } catch (error) { throw new Error(`Invalid ZIP archive: ${errorText(error)}`); }
-  const count = archive.entries.length;
+  const count = archive.entryCount;
   if (count > MAX_ARCHIVE_ENTRIES) {
     throw new Error(`Archive contains too many entries: ${count} exceeds ${MAX_ARCHIVE_ENTRIES}`);
   }
@@ -128,7 +131,7 @@ export function scanZipArchive(file: string): Record<string, unknown> {
   let maxEntryUncompressed = 0;
   const entries: Record<string, unknown>[] = [];
   for (let index = 0; index < count; index += 1) {
-    let entry: ZipIndexEntry;
+    let entry: ChatZipEntry;
     try { entry = archive.inspectByIndex(index); }
     catch (error) { throw new Error(`Failed to inspect ZIP entry ${index}: ${errorText(error)}`); }
     const name = entry.name;
@@ -155,7 +158,7 @@ export function scanZipArchive(file: string): Record<string, unknown> {
       entries.push({ path: name, directory: entry.isDirectory, compressedSize: compressed, uncompressedSize: uncompressed });
     }
   }
-  return {
+  const manifest = {
     format: 'zip', scanned: true, safeToExtract: true, entryCount: count,
     totalUncompressedBytes: totalUncompressed, maxEntryUncompressedBytes: maxEntryUncompressed,
     entries, entriesTruncated: count > MAX_ARCHIVE_MANIFEST_ENTRIES,
@@ -166,6 +169,7 @@ export function scanZipArchive(file: string): Record<string, unknown> {
       maxCompressionRatio: MAX_ARCHIVE_COMPRESSION_RATIO,
     },
   };
+  return { archive, manifest };
 }
 
 export function scanArchiveForStage(file: string, name: string, mimeType: string | null): Record<string, unknown> | null {
@@ -341,8 +345,9 @@ function copyFileBounded(source: string, target: string, expectedSize: number, e
     try { size = input.size(); }
     catch (error) { throw new Error(`Failed to stat staged attachment source: ${ioMessage(error)}`); }
     checkStageSize(size);
+    if (size !== expectedSize) throw new Error('Attachment source changed while it was being staged');
     let output: LocalWriteHandle;
-    try { output = chatLocalFs().openExclusive(target); }
+    try { output = chatLocalFs().openExclusive(target, expectedSize); }
     catch (error) { throw new Error(`Failed to create staged attachment: ${ioMessage(error)}`); }
     let failed = true;
     try {
@@ -376,11 +381,6 @@ function removeIgnoringError(target: string): boolean {
   try { chatLocalFs().removeForce(target); return true; } catch { return false; }
 }
 
-/** `let _ = std::fs::remove_dir_all(...)`: drops a half-extracted directory. */
-function removeDirIgnoringError(target: string): boolean {
-  try { chatLocalFs().removeDirForce(target); return true; } catch { return false; }
-}
-
 /** The stage index is only a cache: a failed write is deliberately discarded. */
 function writeIgnoringError(file: string, raw: string): boolean {
   return chatLocalFs().writeTextIgnoring(file, raw);
@@ -392,7 +392,7 @@ function writeAll(output: LocalWriteHandle, bytes: Uint8Array): void {
 
 function writeBytesCreateNew(target: string, bytes: Uint8Array): void {
   let output: LocalWriteHandle;
-  try { output = chatLocalFs().openExclusive(target); }
+  try { output = chatLocalFs().openExclusive(target, bytes.byteLength); }
   catch (error) { throw new Error(`Failed to create staged attachment: ${ioMessage(error)}`); }
   try { writeAll(output, bytes); }
   catch (error) { throw new Error(`Failed to write staged attachment: ${ioMessage(error)}`); }
@@ -414,6 +414,15 @@ function within(child: string, root: string): boolean {
 // ---------------------------------------------------------------- staging (:968-1229)
 export function stagePayloadIntoTempRoot(tempRootPath: string, requestedName: string, payload: AttachmentPayload): StagedFile {
   return stageIntoTempRoot(tempRootPath, requestedName, payload);
+}
+
+/** Both send-time and tool staging must wait for the same write when a file is reused. */
+export async function stageAndInspectAttachment(tempRootPath: string, requestedName: string, resolved: ResolvedAttachment) {
+  const files = chatLocalFs();
+  const staged = stagePayloadIntoTempRoot(tempRootPath, requestedName, resolved.payload);
+  const archiveManifest = scanStagedArchiveOrCleanup(tempRootPath, staged, requestedName, resolved.mimeType);
+  if (files.waitForWrite) await files.waitForWrite(path.join(tempRootPath, staged.relativePath));
+  return { staged, archiveManifest };
 }
 
 /** Shared body of `stage_disk_into_temp_root` / `stage_bytes_into_temp_root`; only hashing and the final write differ. */
@@ -513,33 +522,32 @@ function createUniqueExtractDir(tempRootPath: string, requestedName: string): [s
 }
 
 /** `extract_zip_into_temp_root`: full scan first, then per-entry re-validation and bounded writes. */
-export function extractZipIntoTempRoot(tempRootPath: string, zipRelativePath: string,
-  targetDirName: string | null): Record<string, unknown> {
+export async function extractZipIntoTempRoot(tempRootPath: string, zipRelativePath: string,
+  targetDirName: string | null, signal?: AbortSignal | null): Promise<Record<string, unknown>> {
+  const files = chatLocalFs();
   const zipPath = resolveStagedFileInTempRoot(tempRootPath, zipRelativePath);
+  if (files.waitForWrite) await files.waitForWrite(zipPath);
+  signal?.throwIfAborted();
   const fileName = path.basename(zipPath);
   const format = archiveFormat(fileName, null);
   if (format !== null && format !== 'zip') {
     throw new Error(`EXTRACT_UNSUPPORTED_FORMAT: '${format}' archives are not supported; only zip can be extracted. `
       + 'Ask the user to re-package as zip, or (desktop only) use local_shell_execute.');
   }
-  scanZipArchive(zipPath);
+  const { archive } = inspectZipArchive(zipPath);
   const requested = targetDirName === null || rustTrim(targetDirName) === ''
     ? splitStemExt(fileName)[0] : rustTrim(targetDirName);
   const [extractDir, extractRelative] = createUniqueExtractDir(tempRootPath, requested);
   const extractDirCanon = canonical(extractDir, 'extract dir');
+  // Cleanup is safe only after exclusive creation succeeded, including on OPFS.
+  if (files.waitForWrite) await files.waitForWrite(extractDirCanon);
   try {
-    let bytes: Uint8Array;
-    try { bytes = chatLocalFs().readBytes(zipPath); }
-    catch (error) { throw new Error(`Failed to open ZIP archive: ${ioMessage(error)}`); }
-    let archive: ChatZipArchive;
-    try { archive = openZip(bytes); } catch (error) { throw new Error(`Invalid ZIP archive: ${errorText(error)}`); }
-    if (archive.entries.length > MAX_ARCHIVE_ENTRIES) {
-      throw new Error(`Archive contains too many entries: ${archive.entries.length} exceeds ${MAX_ARCHIVE_ENTRIES}`);
-    }
+    signal?.throwIfAborted();
     let totalWritten = 0, fileCount = 0, dirCount = 0;
     const manifest: { path: string; sizeBytes: number }[] = [];
-    for (let index = 0; index < archive.entries.length; index += 1) {
-      let entry: ZipIndexEntry;
+    for (let index = 0; index < archive.entryCount; index += 1) {
+      signal?.throwIfAborted();
+      let entry: ChatZipEntry;
       try { entry = archive.inspectByIndex(index); }
       catch (error) { throw new Error(`Failed to read ZIP entry ${index}: ${errorText(error)}`); }
       const entryName = entry.name;
@@ -550,52 +558,63 @@ export function extractZipIntoTempRoot(tempRootPath: string, zipRelativePath: st
       }
       const dest = path.join(extractDirCanon, enclosed);
       if (entry.isDirectory) {
-        try { chatLocalFs().mkdirp(dest); }
+        try {
+          files.mkdirp(dest);
+          if (files.waitForWrite) await files.waitForWrite(dest);
+        }
         catch (error) { throw new Error(`Failed to create dir '${entryName}': ${ioMessage(error)}`); }
         dirCount += 1;
         continue;
       }
       const parent = path.dirname(dest);
-      try { chatLocalFs().mkdirp(parent); }
+      try { files.mkdirp(parent); }
       catch (error) { throw new Error(`Failed to create parent dir for '${entryName}': ${ioMessage(error)}`); }
       if (!within(canonical(parent, 'entry parent dir'), extractDirCanon)) {
         throw new Error(`Archive entry escapes extract dir: ${entryName}`);
       }
-      let output: LocalWriteHandle;
-      try { output = chatLocalFs().openExclusive(dest); }
-      catch (error) { throw new Error(`Failed to create extracted file '${entryName}': ${ioMessage(error)}`); }
       let data: Uint8Array;
-      try {
-        try { data = archive.read(archive.entries[index]!, { maxOutputLength: MAX_ARCHIVE_ENTRY_UNCOMPRESSED_BYTES + 1 }); }
-        catch (error) {
-          if ((error as { code?: unknown }).code === 'ERR_BUFFER_TOO_LARGE') {
-            throw new Error(`Archive entry is too large after extraction: ${entryName}`);
-          }
-          throw new Error(`Failed to extract '${entryName}': ${errorText(error)}`);
-        }
-        if (data.length > MAX_ARCHIVE_ENTRY_UNCOMPRESSED_BYTES) {
+      try { data = archive.readByIndex(index, MAX_ARCHIVE_ENTRY_UNCOMPRESSED_BYTES); }
+      catch (error) {
+        if ((error as { code?: unknown }).code === 'ERR_BUFFER_TOO_LARGE') {
           throw new Error(`Archive entry is too large after extraction: ${entryName}`);
         }
-        try { writeAll(output, data); }
-        catch (error) { throw new Error(`Failed to extract '${entryName}': ${ioMessage(error)}`); }
-      } finally { output.close(); }
+        throw new Error(`Failed to extract '${entryName}': ${errorText(error)}`);
+      }
+      if (data.length > MAX_ARCHIVE_ENTRY_UNCOMPRESSED_BYTES) {
+        throw new Error(`Archive entry is too large after extraction: ${entryName}`);
+      }
+      let output: LocalWriteHandle;
+      try { output = files.openExclusive(dest, data.byteLength); }
+      catch (error) { throw new Error(`Failed to create extracted file '${entryName}': ${ioMessage(error)}`); }
+      try { writeAll(output, data); }
+      catch (error) { throw new Error(`Failed to extract '${entryName}': ${ioMessage(error)}`); }
+      finally { output.close(); }
+      // Wait per entry, even after the displayed manifest is full. This also releases OPFS
+      // backed bytes before inflating the next entry.
+      if (files.waitForWrite) await files.waitForWrite(dest);
       totalWritten += data.length;
       if (!Number.isSafeInteger(totalWritten)) throw new Error('Archive expanded size overflow');
       if (totalWritten > MAX_ARCHIVE_TOTAL_UNCOMPRESSED_BYTES) throw new Error('Archive total expanded size exceeds limit');
       fileCount += 1;
       if (manifest.length < MAX_ARCHIVE_MANIFEST_ENTRIES) {
-        const parts = enclosed.split(path.sep).filter(part => part !== '' && part !== '.');
+        const parts = path.relative(extractDirCanon, dest).split(path.sep);
         manifest.push({ path: `${extractRelative}/${parts.join('/')}`, sizeBytes: data.length });
       }
     }
+    signal?.throwIfAborted();
     return {
       success: true, format: 'zip', root_id: 'temp', extract_dir: extractRelative, source: zipRelativePath,
       fileCount, directoryCount: dirCount, totalUncompressedBytes: totalWritten, files: manifest,
       filesTruncated: fileCount > MAX_ARCHIVE_MANIFEST_ENTRIES,
-      hint: '解压完成：可用 workspace_file_list / workspace_file_read（root_id=temp, path=extract_dir 下的相对路径）继续处理；此工具是移动端等无 shell 环境下的受管解包途径。',
+      hint: '解压完成。请在当前可用的文件工具中使用 root_id=temp 和 files 中的完整相对路径，无需再次拼接 extract_dir。',
     };
   } catch (error) {
-    removeDirIgnoringError(extractDirCanon);
+    try {
+      await chatLocalFs().removeDirForce(extractDirCanon);
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError],
+        `${errorText(error)}. Failed to clean up partial extraction: ${ioMessage(cleanupError)}`);
+    }
     throw error;
   }
 }
@@ -633,13 +652,14 @@ export function resolveVfsAttachment(deps: Pick<StageContextDeps, 'vfsDatabase' 
   try { conn = deps.vfsDatabase().getConnSafe(); } catch (error) { throw new Error(errorText(error)); }
   const repo = deps.attachments();
   let record;
-  try { record = repo.getById(conn, fileId); } catch (error) { throw new Error(errorText(error)); }
-  if (record === null) return null;
+  try { record = repo.getById(conn, fileId, { resolveAlias: true }); } catch (error) { throw new Error(errorText(error)); }
+  if (record === null || record.deletedAt != null) return null;
+  const contentId = record.id ?? fileId;
   const name = rustTrim(record.name) === '' ? fileId : record.name;
   const mimeType = rustTrim(record.mimeType) === '' ? null : record.mimeType;
 
   let source: VfsAttachmentContentSource | null;
-  try { source = repo.getContentSource(conn, deps.vfsDatabase().blobsDir(), fileId); }
+  try { source = repo.getContentSource(conn, deps.vfsDatabase().blobsDir(), contentId); }
   catch (error) { throw new Error(errorText(error)); }
   if (source !== null) {
     if (source.kind === 'file') {
@@ -652,13 +672,15 @@ export function resolveVfsAttachment(deps: Pick<StageContextDeps, 'vfsDatabase' 
     return { name, mimeType, payload: { kind: 'bytes', data: decodeBase64Payload(source.data) } };
   }
 
-  let content: string | null;
-  try { content = repo.getInlineDataWithConn(conn, fileId); } catch (error) { throw new Error(errorText(error)); }
-  if (content !== null && content !== '') {
-    let bytes: Uint8Array;
-    if (content.startsWith('data:')) bytes = decodeBase64Payload(content);
-    else { bytes = utf8Encode(content); checkStageSize(bytes.length); }
-    return { name, mimeType, payload: { kind: 'bytes', data: bytes } };
+  // Only legacy inline text is usable without a binary source. Missing blobs and
+  // extracted document text must not turn into substitute attachment bytes.
+  if (!record.blobHash && isTextAttachmentMime(mimeType ?? '')) {
+    const content = repo.getInlineDataWithConn(conn, contentId, { originalTextOnly: true });
+    if (content) {
+      const data = utf8Encode(content);
+      checkStageSize(data.length);
+      return { name, mimeType, payload: { kind: 'bytes', data } };
+    }
   }
   throw new Error(`Attachment ${fileId} has no raw content available in VFS`);
 }
@@ -669,14 +691,13 @@ export interface AutoStagedContextAttachmentValue {
   sha256: string; reused: boolean; mediaType?: string; objectHandle: TaskObjectHandle;
 }
 
-function stageContextAttachment(deps: StageContextDeps, sessionId: string,
-  input: AutoStageContextAttachmentInput): AutoStagedContextAttachmentValue {
+async function stageContextAttachment(deps: StageContextDeps, sessionId: string,
+  input: AutoStageContextAttachmentInput): Promise<AutoStagedContextAttachmentValue> {
   const resolved = resolveVfsAttachment(deps, input.sourceId);
   if (resolved === null) throw new Error(`Attachment source not found in VFS: ${input.sourceId}`);
   const requestedName = rustTrim(input.displayName) === '' ? resolved.name : rustTrim(input.displayName);
   const temp = chatWorkspaceRuntime().sessionRoot(deps.dataDir, sessionId, 'temp', true);
-  const staged = stagePayloadIntoTempRoot(temp.path, requestedName, resolved.payload);
-  scanStagedArchiveOrCleanup(temp.path, staged, requestedName, resolved.mimeType);
+  const { staged } = await stageAndInspectAttachment(temp.path, requestedName, resolved);
 
   const locator = managedLocator(temp.id, staged.relativePath);
   // serde_json preserve_order (src-tauri/Cargo.toml:101): json! insertion order.
@@ -748,8 +769,8 @@ function manifestJson(manifest: CorpusManifest): Record<string, unknown> {
 // ---------------------------------------------------------------- corpus manifest (:1763-1836)
 export interface CorpusManifestPayloadValue { manifest: CorpusManifest; objectHandle: TaskObjectHandle; modelNotice: string }
 
-function materializeCorpusManifest(deps: StageContextDeps, sessionId: string, handles: TaskObjectHandle[],
-  pageSize: number, carriedCount: number): CorpusManifestPayloadValue {
+async function materializeCorpusManifest(deps: StageContextDeps, sessionId: string, handles: TaskObjectHandle[],
+  pageSize: number, carriedCount: number): Promise<CorpusManifestPayloadValue> {
   const manifestId = `corpus_${globalThis.crypto.randomUUID()}`;
   const manifest = buildCorpusManifest(manifestId, sessionId, handles, pageSize);
   const manifestText = JSON.stringify(manifestJson(manifest), null, 2);
@@ -762,7 +783,7 @@ function materializeCorpusManifest(deps: StageContextDeps, sessionId: string, ha
   catch (error) { throw new Error(`Failed to create corpus manifest dir: ${ioMessage(error)}`); }
   const parentCanon = canonical(parent, 'corpus manifest dir');
   if (!within(parentCanon, rootCanon)) throw new Error('Corpus manifest target escapes the artifacts root');
-  try { chatLocalFs().writeText(target, manifestText); }
+  try { await chatLocalFs().writeText(target, manifestText); }
   catch (error) { throw new Error(`Failed to write corpus manifest: ${ioMessage(error)}`); }
 
   const pageParamsHash = hashTransformParams({ manifest_id: manifestId, page_size: pageSize });
@@ -791,16 +812,24 @@ export async function stageContextAttachments(deps: StageContextDeps, sessionId:
       + 'Split the batch and retry; no items were staged or silently dropped.');
   }
   const paginated = expectedItems > MAX_AUTO_STAGE_ITEMS;
+  // Wait before resolving old VFS blobs or looking up names in a restored stage index.
+  const files = chatLocalFs();
+  if (items.length && files.readyForAttachments) await files.readyForAttachments();
   const stagedAll: AutoStagedContextAttachmentValue[] = [];
   const failures: AutoStageContextAttachmentFailure[] = [];
   for (const input of items) {
-    try { stagedAll.push(stageContextAttachment(deps, sessionId, input)); }
-    catch (error) { failures.push({ resourceId: input.resourceId, sourceId: input.sourceId, error: errorText(error) }); }
+    try { stagedAll.push(await stageContextAttachment(deps, sessionId, input)); }
+    catch (error) {
+      const detail = error instanceof FileError && error.kind === 'StorageFull'
+        ? JSON.stringify({ code: 'CAPACITY_EXCEEDED', message: error.message })
+        : errorText(error);
+      failures.push({ resourceId: input.resourceId, sourceId: input.sourceId, error: detail });
+    }
   }
   const observedItems = stagedAll.length + failures.length;
   const carriedCount = Math.min(stagedAll.length, MAX_AUTO_STAGE_ITEMS);
   const corpusManifest = paginated
-    ? materializeCorpusManifest(deps, sessionId, stagedAll.map(staged => staged.objectHandle), MAX_AUTO_STAGE_ITEMS, carriedCount)
+    ? await materializeCorpusManifest(deps, sessionId, stagedAll.map(staged => staged.objectHandle), MAX_AUTO_STAGE_ITEMS, carriedCount)
     : null;
   if (paginated) stagedAll.length = Math.min(stagedAll.length, MAX_AUTO_STAGE_ITEMS);
   return {

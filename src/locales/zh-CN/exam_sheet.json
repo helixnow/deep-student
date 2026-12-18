@@ -572,6 +572,15 @@
     "max_count": "最多上传 {{count}} 张图片",
     "max_size": "图片大小不能超过 {{size}}",
     "confirm_delete": "确定要删除这张图片吗？",
+    "roleLabel": "{{name}} 的图片用途",
+    "removeNamed": "移除 {{name}}",
+    "role": {
+      "question": "题干图",
+      "source": "原卷图",
+      "answer": "答案图",
+      "material": "材料图",
+      "option": "选项图"
+    },
     "source_images_bubble": "原始试卷图片 ({{count}} 张)"
   },
   "uploader": {

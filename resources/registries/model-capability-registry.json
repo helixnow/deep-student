@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "updated_at": "2026-10-05",
+  "updated_at": "2026-12-17",
   "purpose": "持续维护模型能力、参数形态和适配注意事项，用于修正 chat-v2 适配器与模型能力推断实现。2026-08-23 增补：新增 claude-haiku-4-5、gemini-3.1-flash-lite、gemini-3.5-flash-lite、MiniMax-M2（均核验官方文档并附 source_url/verified_at）；2026-08-24 补齐官方 claude-opus-5。claude-haiku-5 因官方未发布对应模型 ID 暂不收录。2026-09-12 核验：DeepSeek V4.1 Flash（deepseek-flash）原生多模态；旧名 deepseek-v4-flash / deepseek-v4-flash-vision-exp 路由到该模型。官方已撤回 V4 Pro 的 9 月 14 日下线计划，继续提供服务。Responses API 内置工具（含 web_search）被静默忽略。2026-10-05 增补：model_kind 新增 asr，收录百炼 qwen3-asr-flash 系列（OpenAI 兼容 chat input_audio；filetrans / realtime 标注接口形态不可用）、开源 Qwen3-ASR、硅基流动语音识别（Qwen3-ASR-1.7B / XingChenASR / SenseVoiceSmall；TeleSpeechASR 已下架标 deprecated）与 OpenAI 转写模型。",
   "records": [
     {
@@ -1991,13 +1991,14 @@
             "notes": "V4.1 Flash（552B MoE，Causal-Encoder-Decoder，原生多模态）；thinking 默认 enabled，reasoning_effort 支持 low/high/max（minimal→low、medium/xhigh→high）。Responses API 模型列名 deepseek-flash / deepseek-v4-pro，内置工具（含 web_search）被静默忽略，仅 function 与 apply_patch custom 受支持。"
           },
           "quirks": [
+            "2026-12-14 官方服务更新为 V4.1 Flash 1214，仍使用 deepseek-flash。Computer Use 由客户端提供截图和操作工具。第三方服务须另行核实实际版本。",
             "原生多模态：支持 JPEG/PNG/GIF/WebP，单图按尺寸折算上限 1024 tokens（官方 Vision 指南）。",
             "旧名 deepseek-v4-flash / deepseek-v4-flash-vision-exp 已下线并暂时路由到本模型；V4 Pro 继续独立服务。",
             "思考模式忽略 temperature/presence_penalty/frequency_penalty；top_p 下限 0.95，非思考模式固定 1.0。",
             "请求携带 tools 时，所有历史 assistant 的 reasoning_content 均应完整回传，包括未调用工具的轮次。"
           ],
           "source_url": "https://api-docs.deepseek.com/updates",
-          "verified_at": "2026-09-12"
+          "verified_at": "2026-12-17"
         },
         {
           "model_id": "deepseek-v4.1-flash",
@@ -5370,6 +5371,81 @@
       "vendor": "OpenAI",
       "series": "GPT-6",
       "models": [
+        {
+          "model_id": "gpt-6.3-astra",
+          "release_date": "2026-12-11",
+          "status": "confirmed",
+          "capabilities": {
+            "text": true,
+            "vision": true,
+            "audio": true,
+            "video": false,
+            "function_calling": true,
+            "reasoning": true,
+            "coding_agent": true,
+            "max_context_tokens": 1050000,
+            "max_input_tokens": 922000,
+            "max_output_tokens": 128000
+          },
+          "param_format": {
+            "family": "openai_responses",
+            "required_fields": [
+              "model",
+              "input"
+            ],
+            "optional_fields": [
+              "reasoning_effort",
+              "verbosity",
+              "max_output_tokens",
+              "stream",
+              "tools",
+              "tool_choice",
+              "prompt_cache_options"
+            ],
+            "notes": "官方 API 输入最多 922,000 tokens。原生音频输入需使用 Responses，视频通过 video_read 工具处理。"
+          },
+          "quirks": [
+            "固定推理强度为 low、medium、high、xhigh、max。关闭或 minimal 映射为 low。",
+            "Chat Completions 使用 max_completion_tokens。"
+          ],
+          "source_url": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+          "verified_at": "2026-12-17"
+        },
+        {
+          "model_id": "gpt-6.3-astra",
+          "provider_scope": "openai_codex",
+          "release_date": "2026-12-11",
+          "status": "confirmed",
+          "capabilities": {
+            "text": true,
+            "vision": true,
+            "audio": false,
+            "video": false,
+            "function_calling": true,
+            "reasoning": true,
+            "coding_agent": true,
+            "max_context_tokens": 272000,
+            "max_output_tokens": 128000
+          },
+          "param_format": {
+            "family": "openai_responses",
+            "required_fields": [
+              "model",
+              "input"
+            ],
+            "optional_fields": [
+              "reasoning_effort",
+              "verbosity",
+              "stream",
+              "tools",
+              "tool_choice"
+            ],
+            "notes": "Codex 默认上下文为 272,000 tokens，模型与推理档位依账户而定。"
+          },
+          "quirks": [],
+          "source_url": "https://learn.chatgpt.com/docs/models",
+          "verified_at": "2026-12-17"
+        },
         {
           "model_id": "gpt-6",
           "release_date": "2026-09",

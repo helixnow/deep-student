@@ -12,7 +12,7 @@ import {
   type FinderPath,
   type QuickAccessType,
 } from './stores/finderStore';
-import { useRecentStore } from './stores/recentStore';
+import { useRecentStore } from '@/stores/recentStore';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import {

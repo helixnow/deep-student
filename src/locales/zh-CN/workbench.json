@@ -1164,10 +1164,11 @@
       "clear": "清除搜索"
     },
     "searchOverlay": {
+      "bodyGroup": "正文命中",
       "title": "搜索笔记",
       "quickOpen": "快速切换",
       "fullText": "搜索内容",
-      "quickOpenPlaceholder": "筛选可打开的文件...",
+      "quickOpenPlaceholder": "搜索文件名或正文…",
       "fullTextPlaceholder": "搜索笔记正文...",
       "close": "关闭搜索",
       "clear": "清除搜索",

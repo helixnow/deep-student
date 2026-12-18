@@ -20,7 +20,6 @@ import {
 } from '../library/cardMediaSource';
 import { resolveCardMediaSource } from '../cardSource';
 import { useFlashcardsLibraryStore } from '../store/libraryStore';
-import { useFsrsReviewStore } from '../store/fsrsReviewStore';
 import { requestFlashcardsDueRefresh } from '../events';
 import { TodayScreen } from '../screens/TodayScreen';
 
@@ -245,6 +244,11 @@ describe('Fixer-4 regressions', () => {
     expect(computeCurrentStreak(new Set(['2026-11-23', '2026-11-24']), true, { dayRolloverHour: 4, now: at0130 })).toBe(2);
 
     mockedInvoke.mockImplementation(async (cmd: string) => {
+      // Exercise the actual due loader so the queue and the statistics come from the same refresh.
+      if (cmd === 'fsrs_get_due') return [
+        { id: 's1', ankiCardId: 'c1', front: 'Q1', back: 'A1', state: 0, dueMs: Date.now(), reps: 0, lapses: 0, tags: [], extraFields: {}, images: [] },
+        { id: 's2', ankiCardId: 'c2', front: 'Q2', back: 'A2', state: 0, dueMs: Date.now(), reps: 0, lapses: 0, tags: [], extraFields: {}, images: [] },
+      ];
       if (cmd === 'fsrs_get_stats') {
         return {
           total: 2,
@@ -264,17 +268,6 @@ describe('Fixer-4 regressions', () => {
         return { total: 2, decks: [] };
       }
       return [];
-    });
-
-    useFsrsReviewStore.setState({
-      dueCards: [
-        { id: 's1', ankiCardId: 'c1', front: 'Q1', back: 'A1', state: 0, dueMs: Date.now(), reps: 0, lapses: 0, tags: [], extraFields: {}, images: [] },
-        { id: 's2', ankiCardId: 'c2', front: 'Q2', back: 'A2', state: 0, dueMs: Date.now(), reps: 0, lapses: 0, tags: [], extraFields: {}, images: [] },
-      ] as never,
-      dueTotal: 2,
-      loading: false,
-      error: null,
-      loadDue: vi.fn().mockResolvedValue(undefined),
     });
 
     const { container } = render(<TodayScreen />);

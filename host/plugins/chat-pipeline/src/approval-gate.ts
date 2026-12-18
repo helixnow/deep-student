@@ -108,6 +108,10 @@ export class HighConfidentialityTaintStore {
 const fallbackConfidentialityTaint = new HighConfidentialityTaintStore();
 
 const LOCAL_PRIVATE_READ_TOOLS = new Set([
+  'desktop_windows',
+  'desktop_observe',
+  'desktop_request_window',
+  'desktop_prepare_cards',
   'resource_read',
   'resource_list',
   'resource_search',
@@ -310,6 +314,7 @@ export interface ToolApprovalManagerPort {
 }
 /** Owner classification/policy calls (approval_scope, tool_policy, shell_command_policy, headless, grants). */
 export interface ApprovalGatePorts {
+  desktop?: Pick<import('../../agent-skills/api.ts').DesktopSession, 'review'>;
   killSwitchError(): string | null;
   executionPolicyAllows(toolName: string, args: JsonValue, allowed: readonly string[] | null): boolean;
   trustedAutomationError(sessionId: string, toolName: string, args: JsonValue): string | null;
@@ -344,6 +349,11 @@ type Outcome = { kind: 'approved' } | { kind: 'rejected'; reason: string | null 
   | { kind: 'channelClosed' } | { kind: 'cancelled' };
 export type ToolGateOutcome = { kind: 'proceed' } | { kind: 'block'; result: ToolResultInfo };
 
+function desktopCancellation(ctx: ToolHookContext): string | null {
+  const reason = ctx.cancellation?.reason;
+  return reason === 'desktop_takeover' || reason === 'desktop_stopped' || reason === 'desktop_revoked' ? reason : null;
+}
+
 /** hooks.rs:200 preflight_blocked_result */
 export function preflightBlockedResult(ctx: ToolHookContext, ports: Pick<ApprovalGatePorts, 'redactForDisplay'>,
   error: string): ToolResultInfo {
@@ -351,6 +361,13 @@ export function preflightBlockedResult(ctx: ToolHookContext, ports: Pick<Approva
   const display = ports.redactForDisplay(call.name, call.arguments);
   ctx.emitter.emitStartWithMeta('tool_call', ctx.messageId, ctx.blockId,
     { toolName: call.name, toolInput: display, toolCallId: call.id }, ctx.variantId, ctx.skillStateVersion, ctx.roundId);
+  const desktopDecision = desktopCancellation(ctx);
+  if (desktopDecision) {
+    const output = { desktopDecision, dispatched: false };
+    ctx.emitter.emitEndWithMeta('tool_call', ctx.blockId, { result: output }, ctx.variantId, ctx.skillStateVersion, ctx.roundId);
+    return { toolCallId: call.id, blockId: ctx.blockId, toolName: call.name, input: display, output,
+      success: false, error: desktopDecision + '. Action was not dispatched. Do not replay it.' };
+  }
   ctx.emitter.emitErrorWithMeta('tool_call', ctx.blockId, error, ctx.variantId, ctx.skillStateVersion, ctx.roundId);
   return { toolCallId: call.id, blockId: ctx.blockId, toolName: call.name, input: display, output: null,
     success: false, error };
@@ -425,6 +442,15 @@ export class ApprovalGateHook {
       log.warn(`[ChatV2::pipeline] Trusted automation profile blocked tool '${call.name}': ${automation}`);
       return block(automation);
     }
+    // A local window picker and a one-time action approval are independent of general shell access.
+    const desktopAction = call.name === 'builtin-desktop_act';
+    if (desktopAction) {
+      if (!ports.desktop || ctx.variantId != null) return block('desktop_off');
+      try {
+        const revoked = ports.desktop.review(ctx.sessionId, ctx.messageId, call.arguments);
+        ctx = { ...ctx, cancellation: ctx.cancellation ? AbortSignal.any([revoked, ctx.cancellation]) : revoked };
+      } catch (error) { return block(errorText(error)); }
+    }
     const isMemory = shortName.startsWith('memory_');
     const isRag = shortName.startsWith('rag_') || shortName === 'unified_search' || shortName === 'multimodal_search';
     if (isMemory && !ctx.memoryEnabled) return block('memory 功能已关闭，工具调用被拦截');
@@ -498,14 +524,14 @@ export class ApprovalGateHook {
     if (confidentialityEscalated) {
       log.info(`[ChatV2::pipeline] HIGH_CONFIDENTIALITY taint in this turn (${confidentialitySource}): escalating outbound tool '${call.name}' to high-sensitivity approval`);
     }
-    const approvalRequired = tainted !== null || confidentialityEscalated || (planCovers ? false
-      : requiresToolApproval(authority, sensitivity, effective, guardAsks, isExternalMcp, privilege));
+    const approvalRequired = desktopAction || tainted !== null || confidentialityEscalated || (!planCovers &&
+      requiresToolApproval(authority, sensitivity, effective, guardAsks, isExternalMcp, privilege));
     if (privilege && approvalRequired && authority.authorityMode === 'craft'
       && (authority.permissionPreset === 'full_access' || authority.permissionPreset === 'danger_full_access')) {
       log.info(`[ChatV2::audit] privilege_escalation=true approval_forced=true permission_preset=${authority.permissionPreset} session=${ctx.sessionId} tool_call_id=${call.id} tool=${call.name}`);
     }
     let satisfied = false;
-    const trusted = !guardAsks && tainted === null && !confidentialityEscalated
+    const trusted = !desktopAction && !guardAsks && tainted === null && !confidentialityEscalated
       && ports.trustedAutomationPreauthorized(ctx.sessionId, call.name, call.arguments);
     if (trusted && approvalRequired) {
       satisfied = true;
@@ -518,7 +544,7 @@ export class ApprovalGateHook {
         return block('审批服务不可用，已阻止中高风险工具执行');
       }
       const irreversible = ports.neverRememberApproval(call.name, approvalArguments);
-      const canRemember = !guardAsks && tainted === null && !confidentialityEscalated
+      const canRemember = !desktopAction && !guardAsks && tainted === null && !confidentialityEscalated
         && authority.authorityMode === 'craft' && authority.permissionPreset === 'relaxed'
         && sensitivity === 'medium' && effective === 'medium' && !irreversible;
       const remembered = canRemember ? manager.checkSessionRemembered(ctx.sessionId, call.name, approvalArguments) : null;
@@ -567,7 +593,7 @@ export class ApprovalGateHook {
       return block('执行前无法复核会话权限，已安全阻止工具执行');
     }
     const currentCovers = planBindingSatisfiesToolApproval(current, planKey, privilege, planJustApproved, new Date());
-    const currentRequired = tainted !== null || confidentialityEscalated || (!currentCovers
+    const currentRequired = desktopAction || tainted !== null || confidentialityEscalated || (!currentCovers
       && requiresToolApproval(current, sensitivity, effective, guardAsks, isExternalMcp, privilege));
     if (currentRequired && !satisfied) return block('会话审批策略在执行前发生变化，当前调用需要重新审批');
     const recheck = evaluateAuthorityGate(current, call.name, effective, planKey, new Date());
@@ -620,7 +646,10 @@ export class ApprovalGateHook {
       case 'cancelled':
         log.info(`[ChatV2::pipeline] Stream cancelled while waiting approval for tool: ${call.name}`);
         manager.cancelWithSession(ctx.sessionId, call.id);
-        ctx.emitter.emitError('tool_approval_request', approvalBlockId, 'approval_cancelled', null);
+        if (desktopCancellation(ctx)) {
+          ctx.emitter.emitEnd('tool_approval_request', approvalBlockId,
+            { toolCallId: call.id, approved: false, reason: desktopCancellation(ctx) }, null);
+        } else ctx.emitter.emitError('tool_approval_request', approvalBlockId, 'approval_cancelled', null);
         return { kind: 'cancelled' };
       case 'ok': {
         log.info(`[ChatV2::pipeline] Received approval response: approved=${waited.value.approved}`);

@@ -90,6 +90,12 @@ function coalesce(texts: readonly string[]): string | null {
   return result;
 }
 
+export function toolMessageContent(config: ApiConfig, message: Model2HistoryMessage): JsonValue {
+  if (!config.isMultimodal || !message.multimodal_content?.length) return message.content;
+  return message.multimodal_content.map((part): JsonValue => part.type === 'text' ? { type: 'text', text: part.text }
+    : { type: 'image_url', image_url: { url: `data:${part.mediaType};base64,${part.base64}` } });
+}
+
 export function buildModel2Messages(config: ApiConfig, history: readonly Model2HistoryMessage[],
   systemPrompt: string | null, requestHasTools: boolean, injectionTexts: readonly string[], deepseekFiles = false): JsonValue[] {
   const messages: JsonObject[] = [{ role: 'system', content: [{ type: 'text',
@@ -233,7 +239,7 @@ export function buildModel2Messages(config: ApiConfig, history: readonly Model2H
       messages.push(assistant);
     } else if (message.role === 'tool') {
       messages.push(message.tool_result == null ? { role: 'assistant', content: message.content }
-        : { role: 'tool', tool_call_id: message.tool_result.call_id, content: message.content });
+        : { role: 'tool', tool_call_id: message.tool_result.call_id, content: toolMessageContent(config, message) });
     }
   }
   const transient = transientUserContentsForMerge([...history]);

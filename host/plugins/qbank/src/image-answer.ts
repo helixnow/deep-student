@@ -60,7 +60,9 @@ export function parseImageAnswerEnvelope(raw: string): ImageAnswerPayload | null
 export function estimatedDecodedLen(base64Data: string): number {
   const payload = base64Data.includes(',') && base64Data.slice(0, base64Data.indexOf(','))
     .startsWith('data:') ? base64Data.slice(base64Data.indexOf(',') + 1) : base64Data;
-  return Math.floor(payload.trim().length * 3 / 4);
+  const encoded = payload.trim();
+  const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
+  return Math.floor((encoded.length - padding) * 3 / 4);
 }
 
 export function validateImageSizes(images: string[]): void {

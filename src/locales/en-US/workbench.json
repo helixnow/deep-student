@@ -1164,10 +1164,11 @@
       "clear": "Clear search"
     },
     "searchOverlay": {
+      "bodyGroup": "Content matches",
       "title": "Search notes",
       "quickOpen": "Quick open",
       "fullText": "Search content",
-      "quickOpenPlaceholder": "Filter openable files...",
+      "quickOpenPlaceholder": "Search file names or contents…",
       "fullTextPlaceholder": "Search note contents...",
       "close": "Close search",
       "clear": "Clear search",

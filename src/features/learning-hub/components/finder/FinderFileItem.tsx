@@ -27,6 +27,7 @@ import {
   getFileTypeIconByMime,
   type ResourceIconProps,
 } from '../../icons';
+import { searchExcerpt } from '@/shared/notes/searchExcerpt';
 import { cn } from '@/lib/utils';
 import { useDraggable, useDroppable } from '@dnd-kit/core';
 import type { DstuNode, DstuNodeType } from '@/dstu/types';
@@ -285,7 +286,9 @@ export const FinderFileItem = React.memo(function FinderFileItem({
   const cancelLabel = t('common:cancel', { defaultValue: '取消' });
   const CustomIcon = resolveFinderItemIcon(item);
   const isFavorite = Boolean(item.metadata?.isFavorite);
-  const snippet = item.metadata?.snippet as string | undefined;
+  const snippet = typeof item.metadata?.snippet === 'string' ? item.metadata.snippet : undefined;
+  const excerpt = typeof item.metadata?.snippetQuery === 'string'
+    ? searchExcerpt(snippet, item.metadata.snippetQuery) : null;
   const matchSource = item.metadata?.matchSource as string | undefined;
   // ★ 记忆系统改造：提取记忆元数据
   const memoryMeta = item.type === 'note' ? extractMemoryMeta(item.metadata?.tags as string[] | undefined) : null;
@@ -503,7 +506,12 @@ export const FinderFileItem = React.memo(function FinderFileItem({
               </>
             )}
           </div>
-          {!compact && useComfortableList && (
+          {useComfortableList && excerpt && !isEditing ? (
+            <div className={cn('min-w-0 truncate text-caption leading-4',
+              isSelected ? 'text-primary-foreground' : 'text-muted-foreground')}>
+              {excerpt.before}<mark className="rounded-sm bg-amber-300/40 text-inherit">{excerpt.match}</mark>{excerpt.after}
+            </div>
+          ) : !compact && useComfortableList && (
             <div className={cn(
               'min-w-0 truncate text-caption leading-4 @[440px]/finder-row:hidden',
               isSelected ? 'text-primary-foreground/80' : 'text-muted-foreground/70',

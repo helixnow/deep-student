@@ -7,6 +7,7 @@
 
 import { inferApiCapabilities, type InferredApiCapabilities } from './apiCapabilityEngine';
 import { stripGatewayPrefix } from './modelIdPrefix';
+import { findModelRecordById } from './modelCapabilityRegistry';
 
 // 子适配器类型（与后端 ADAPTER_REGISTRY 保持一致）
 export type ModelAdapterType = 
@@ -176,6 +177,14 @@ const isMimoProvider = (options?: ModelDefaultParameterOptions): boolean => {
 // 统一默认参数
 export function getModelDefaultParameters(modelId: string, options: ModelDefaultParameterOptions = {}): ModelDefaultParams {
   const map: Record<string, ModelDefaultParams> = {
+    'gpt-6.3-astra': {
+      enableThinking: true,
+      includeThoughts: true,
+      reasoningEffort: 'medium',
+      verbosity: 'medium',
+      maxOutputTokens: 128_000,
+      temperature: 1.0,
+    },
     'gpt-5.5': {
       enableThinking: true,
       includeThoughts: true,
@@ -476,9 +485,12 @@ export function inferInputContextBudget(input: {
     typeof input.configContextWindow === 'number' && input.configContextWindow > 0
       ? input.configContextWindow
       : inferModelContextWindow(input.modelLike, input.maxOutputTokens);
-  return deriveInputContextBudget({
+  const budget = deriveInputContextBudget({
     userContextLimit: input.userContextLimit,
     contextWindow,
     maxOutputTokens: input.maxOutputTokens,
   });
+  const model = typeof input.modelLike === 'string' ? { id: input.modelLike } : input.modelLike;
+  const limit = model && findModelRecordById(model.id, { providerScope: model.providerScope })?.capabilities.max_input_tokens;
+  return Math.min(budget, limit ?? Infinity);
 }

@@ -28,6 +28,7 @@ import {
   type FileScope,
   type FilesService,
   type FileStat,
+  type LocalFileRef,
   type OpenFileMode,
   type RandomAccessFile,
   type WalkEntry,
@@ -378,7 +379,7 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
    * 打开（必要时创建）文件并取得同步访问句柄。`exclusive` 时已存在抛 `AlreadyExists`；`mustExist` 时不存在抛 `NotFound`；
    * 目标是目录抛 `IsADirectory`。取句柄失败时删掉本次新建的空文件，失败的写入不留痕迹。
    */
-  async function writableFile(target: Target, operation: FileOperation, createParents: boolean, exclusive: boolean, mustExist = false): Promise<OpfsSyncAccessHandle> {
+  async function writableFile(target: Target, operation: FileOperation, createParents: boolean, exclusive: boolean, mustExist = false) {
     const name = lastName(target);
     if (name === undefined) throw fault('IsADirectory', operation, target.input);
     const parent = await parentDir(target, createParents, operation);
@@ -393,7 +394,8 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
       throw toFileError(operation, target.input, error, 'file');
     }
     try {
-      return await openSah(handle, operation, target.input);
+      const sah = await openSah(handle, operation, target.input);
+      return { sah, handle, parent };
     } catch (error) {
       if (existing === null) await removeQuietly(parent, name);
       throw error;
@@ -483,10 +485,10 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
     return roots.some((entry) => samePath(target.parsed, entry.parsed, flavor));
   }
 
-  async function sortedEntries(dir: OpfsDirectoryHandle, operation: FileOperation, path: string): Promise<[string, 'file' | 'directory'][]> {
-    const out: [string, 'file' | 'directory'][] = [];
+  async function sortedEntries(dir: OpfsDirectoryHandle, operation: FileOperation, path: string): Promise<[string, OpfsFileHandle | OpfsDirectoryHandle][]> {
+    const out: [string, OpfsFileHandle | OpfsDirectoryHandle][] = [];
     try {
-      for await (const [name, handle] of dir.entries()) out.push([name, handle.kind]);
+      for await (const [name, handle] of dir.entries()) out.push([name, handle]);
     } catch (error) {
       throw toFileError(operation, path, error);
     }
@@ -494,6 +496,60 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
   }
 
   type Display = (parsed: ParsedPath) => string;
+
+  const Reader = (globalThis as { FileReaderSync?: new () => { readAsArrayBuffer(blob: ReturnType<OpfsFile['slice']>): ArrayBuffer } }).FileReaderSync;
+  const localRef = Reader && ((handle: OpfsFileHandle): LocalFileRef => ({
+    async openSnapshot() {
+      const file = await handle.getFile();
+      return {
+        size: file.size,
+        modifiedMs: file.lastModified,
+        read: (start?: number, end?: number) => new Uint8Array(new Reader().readAsArrayBuffer(file.slice(start, end))),
+      };
+    },
+  }));
+
+  // OPFS iteration already yields handles. Reuse them for recursion and, only in the
+  // local Worker, for snapshots. Public walk entries remain plain, cloneable data.
+  async function* walkFrom(start: Target, options: WalkOptions, display: Display, local = false): AsyncGenerator<WalkEntry & Partial<LocalFileRef>> {
+    const entry = await entryAt(start, 'walk');
+    if (entry.kind !== 'directory') throw fault('NotADirectory', 'walk', start.input);
+    const maxDepth = options.maxDepth ?? Number.POSITIVE_INFINITY;
+    const includeDirectories = options.includeDirectories ?? true;
+    async function* visit(dir: OpfsDirectoryHandle, parsed: ParsedPath, depth: number): AsyncGenerator<WalkEntry & Partial<LocalFileRef>> {
+      for (const [name, handle] of await sortedEntries(dir, 'walk', display(parsed))) {
+        const childPath = childOf(parsed, name);
+        if (handle.kind !== 'directory' || includeDirectories) {
+          yield {
+            name, path: display(childPath), kind: handle.kind, relativePath: relativePath(childPath, start.parsed), depth,
+            ...(local && localRef && handle.kind === 'file' && localRef(handle)),
+          };
+        }
+        if (handle.kind === 'directory' && depth < maxDepth) {
+          yield* visit(handle, childPath, depth + 1);
+        }
+      }
+    }
+    yield* visit(entry.handle, start.parsed, 1);
+  }
+
+  async function writeWhole(target: Target, operation: FileOperation, data: Uint8Array, createParents: boolean, exclusive: boolean, append: boolean): Promise<OpfsFileHandle> {
+    const { sah, handle, parent } = await writableFile(target, operation, createParents, exclusive);
+    try {
+      try {
+        if (!append) sah.truncate(0);
+        writeAll(sah, data, append ? sah.getSize() : 0);
+        sah.flush();
+      } finally {
+        sah.close();
+      }
+    } catch (error) {
+      // Only an exclusive handle proves this call created the file. Never remove an old target.
+      if (exclusive) await removeQuietly(parent, handle.name);
+      throw toFileError(operation, target.input, error, 'file');
+    }
+    return handle;
+  }
 
   function makeOperations(resolve: (input: string, operation: FileOperation) => Target, display: Display): FileOperations {
     async function readBytesAt(target: Target, maxBytes: number | undefined, signal: AbortSignal | undefined): Promise<Uint8Array> {
@@ -514,44 +570,6 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
         return bytes;
       } catch (error) {
         throw toFileError('read', target.input, error, 'file');
-      }
-    }
-
-    async function* walkFrom(start: Target, options: WalkOptions): AsyncGenerator<WalkEntry> {
-      const entry = await entryAt(start, 'walk');
-      if (entry.kind !== 'directory') throw fault('NotADirectory', 'walk', start.input);
-      const maxDepth = options.maxDepth ?? Number.POSITIVE_INFINITY;
-      const includeDirectories = options.includeDirectories ?? true;
-      async function* visit(dir: OpfsDirectoryHandle, parsed: ParsedPath, depth: number): AsyncGenerator<WalkEntry> {
-        for (const [name, kind] of await sortedEntries(dir, 'walk', display(parsed))) {
-          const childPath = childOf(parsed, name);
-          if (kind !== 'directory' || includeDirectories) {
-            yield { name, path: display(childPath), kind, relativePath: relativePath(childPath, start.parsed), depth };
-          }
-          if (kind === 'directory' && depth < maxDepth) {
-            let sub: OpfsDirectoryHandle;
-            try {
-              sub = await dir.getDirectoryHandle(name);
-            } catch (error) {
-              throw toFileError('walk', display(childPath), error);
-            }
-            yield* visit(sub, childPath, depth + 1);
-          }
-        }
-      }
-      yield* visit(entry.handle, start.parsed, 1);
-    }
-
-    async function writeWhole(target: Target, operation: FileOperation, data: Uint8Array, createParents: boolean, exclusive: boolean, append: boolean): Promise<void> {
-      const sah = await writableFile(target, operation, createParents, exclusive);
-      try {
-        if (!append) sah.truncate(0);
-        writeAll(sah, data, append ? sah.getSize() : 0);
-        sah.flush();
-      } catch (error) {
-        throw toFileError(operation, target.input, error, 'file');
-      } finally {
-        sah.close();
       }
     }
 
@@ -672,7 +690,7 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
             },
           });
         }
-        const sah = await writableFile(target, 'openWrite', createParents, mode === 'exclusive');
+        const { sah } = await writableFile(target, 'openWrite', createParents, mode === 'exclusive');
         let position: number;
         try {
           if (mode === 'append') position = sah.getSize();
@@ -720,7 +738,7 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
           }
         }
         const creates = mode !== 'readWrite';
-        const sah = await writableFile(target, 'openFile', creates && (options.createParents ?? false), mode === 'exclusive', !creates);
+        const { sah } = await writableFile(target, 'openFile', creates && (options.createParents ?? false), mode === 'exclusive', !creates);
         try {
           if (mode === 'truncate') sah.truncate(0);
           return syncAccessFile(sah, target.input, mode, sah.getSize());
@@ -758,11 +776,11 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
         const entry = await entryAt(target, 'readDir');
         if (entry.kind !== 'directory') throw fault('NotADirectory', 'readDir', target.input);
         return (await sortedEntries(entry.handle, 'readDir', target.input))
-          .map(([name, kind]): DirEntry => ({ name, path: display(childOf(target.parsed, name)), kind }));
+          .map(([name, handle]): DirEntry => ({ name, path: display(childOf(target.parsed, name)), kind: handle.kind }));
       },
 
       walk(path, options = {}) {
-        return walkFrom(resolve(path, 'walk'), options);
+        return walkFrom(resolve(path, 'walk'), options, display);
       },
 
       async mkdir(path, options = {}) {
@@ -824,7 +842,7 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
         } catch (error) {
           throw toFileError('copyFile', source.input, error, 'file');
         }
-        const sah = await writableFile(destination, 'copyFile', options.createParents ?? false, options.overwrite === false);
+        const { sah } = await writableFile(destination, 'copyFile', options.createParents ?? false, options.overwrite === false);
         try {
           sah.truncate(0);
           for (let position = 0; position < file.size; position += DEFAULT_CHUNK) {
@@ -883,20 +901,23 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
     };
   }
 
-  const Reader = (globalThis as { FileReaderSync?: new () => { readAsArrayBuffer(blob: ReturnType<OpfsFile['slice']>): ArrayBuffer } }).FileReaderSync;
+  const displayAbsolute: Display = (parsed) => formatPath(parsed, flavor);
   return {
-    ...(Reader && { async openLocalSnapshot(path: string) {
-      const target = lexicalTarget(path, 'read');
-      const entry = await entryAt(target, 'read');
-      if (entry.kind === 'directory') throw fault('IsADirectory', 'read', path);
-      const file = await entry.handle.getFile();
-      return {
-        size: file.size,
-        modifiedMs: file.lastModified,
-        read: (start?: number, end?: number) => new Uint8Array(new Reader().readAsArrayBuffer(file.slice(start, end))),
-      };
-    } }),
-    ...makeOperations(lexicalTarget, (parsed) => formatPath(parsed, flavor)),
+    ...(localRef && {
+      async openLocalSnapshot(path: string) {
+        const entry = await entryAt(lexicalTarget(path, 'read'), 'read');
+        if (entry.kind === 'directory') throw fault('IsADirectory', 'read', path);
+        return localRef(entry.handle).openSnapshot();
+      },
+      async createLocalFileExclusive(path: string, data: Uint8Array) {
+        const handle = await writeWhole(lexicalTarget(path, 'write'), 'write', data, true, true, false);
+        return localRef(handle);
+      },
+      walkLocal(path: string) {
+        return walkFrom(lexicalTarget(path, 'walk'), {}, displayAbsolute, true);
+      },
+    }),
+    ...makeOperations(lexicalTarget, displayAbsolute),
     flavor,
     get roots() {
       return roots.map((entry) => entry.root);

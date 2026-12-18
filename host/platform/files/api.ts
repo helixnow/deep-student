@@ -300,7 +300,15 @@ export interface LocalFileSnapshot {
   read(start?: number, end?: number): Uint8Array;
 }
 
+/** Worker-only access to an existing OPFS handle. Never included in normal walk results. */
+export interface LocalFileRef {
+  openSnapshot(): Promise<LocalFileSnapshot>;
+}
+
 export interface FilesService extends FileOperations {
+  /** Create parents and write a new file exclusively. Existing files are never overwritten. */
+  createLocalFileExclusive?(path: string, data: Uint8Array): Promise<LocalFileRef>;
+  walkLocal?(path: string): AsyncIterable<WalkEntry & Partial<LocalFileRef>>;
   openLocalSnapshot?(path: string): Promise<LocalFileSnapshot>;
   readonly flavor: PathFlavor;
   /** 当前全部允许根（含 `grant()` 放行的路径）。 */

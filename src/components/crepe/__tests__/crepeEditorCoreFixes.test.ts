@@ -513,6 +513,10 @@ describe('Crepe Editor Core Fixes', () => {
         return flat.map((item) => ({ key: item.key, renderedLabel: item.label }));
       };
 
+      const items = makeBuilder().build().flatMap((group) => group.items);
+      expect(items.find((item) => item.key === 'task-list')?.icon).toContain('- [ ] ␣');
+      expect(items.find((item) => item.key === 'h1')?.icon).toContain('# ␣');
+      expect(simulateCrepeGetGroups('␣')).toEqual([]);
       expect(SLASH_MENU_SEARCH_ALIASES.h1).toContain('h1');
       expect(simulateCrepeGetGroups('h1')).toEqual([{ key: 'h1', renderedLabel: '一级标题' }]);
       expect(simulateCrepeGetGroups('table')).toEqual([{ key: 'table', renderedLabel: '表格' }]);

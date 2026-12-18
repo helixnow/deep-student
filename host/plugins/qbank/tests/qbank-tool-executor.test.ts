@@ -139,6 +139,43 @@ describe('QBankExecutor user-data management extensions', () => {
     ]);
   });
 
+  it('resolves synced attachments and retains protected image roles across whole-list edits (#635)', async () => {
+    const { db, executor } = await fixture();
+    db.exec(`CREATE TABLE IF NOT EXISTS __sync_id_aliases (table_name TEXT, remote_id TEXT, canonical_id TEXT);
+      INSERT INTO __sync_id_aliases (table_name,remote_id,canonical_id) VALUES ('files','att_remote','att_paper');`);
+    for (const name of ['paper', 'solution', 'figure']) {
+      db.run(`INSERT INTO resources(id, hash, type, storage_mode, data, source_id, ref_count, created_at, updated_at)
+        VALUES (?1, ?2, 'image', 'inline', '/9j/2Q==', ?3, 1, 1, 1)`, ['res_' + name, 'r_' + name, 'att_' + name]);
+      db.run(`INSERT INTO files(id, resource_id, file_name, name, mime_type, type, size, sha256, content_hash, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?3, 'image/jpeg', 'image', 4, ?4, ?4, ?5, ?5)`,
+      ['att_' + name, 'res_' + name, name + '.jpg', 'hash_' + name, NOW]);
+    }
+    const key = { session_id: 'exam_1', card_id: 'with-images' };
+    const created = await call(executor, 'qbank_create_question', {
+      ...key, content: '折扣题', images: [
+        { id: 'att_remote', role: ' Source ' }, { id: 'res_solution', role: 'Answer' }, { id: 'att_figure' },
+      ],
+    });
+    expect(created.result.success, created.result.error ?? '').toBe(true);
+    expect(created.output.question.images).toMatchObject([
+      { id: 'att_paper', name: 'paper.jpg', role: 'source', hash: 'hash_paper', mime: 'image/jpeg' },
+      { id: 'att_solution', role: 'answer' }, { id: 'att_figure', role: 'question' },
+    ]);
+    const change = { ...key, expected_updated_at: created.output.question.updated_at };
+    for (const bad of [{ id: 'res_solution', role: 'wrong' }, { id: 'res_missing' }, { id: 'att_missing' }, { id: 'img_unknown', hash: 'hash_paper' }]) {
+      const failed = await call(executor, 'qbank_update_question', { ...change, images: [bad] });
+      expect(errorOf(failed.result).code).toBe('INVALID_ARGS');
+    }
+    const updated = await call(executor, 'qbank_update_question', {
+      ...change, images: [{ id: 'res_solution' }, { id: 'att_paper', role: 'question' }],
+    });
+    expect(updated.result.success, updated.result.error ?? '').toBe(true);
+    const got = await call(executor, 'qbank_get_question', key);
+    expect(got.output.images).toMatchObject([{ id: 'att_solution', role: 'answer' }, { id: 'att_paper', role: 'question' }]);
+    const next = await call(executor, 'qbank_get_next_question', { session_id: 'exam_1' });
+    expect(next.output.images).toMatchObject([{ id: 'att_paper', role: 'question' }]);
+  });
+
   it('deletes a practice draft by id and reports the record kind', async () => {
     const { executor } = await fixture();
     const deleted = await call(executor, 'qbank_delete_practice', {

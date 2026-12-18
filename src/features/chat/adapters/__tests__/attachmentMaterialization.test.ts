@@ -78,7 +78,37 @@ describe('send-time attachment materialization contract', () => {
     });
     await expect(materializeBinaryContextRefs('sess_1', [
       { resourceId: 'res_1', sourceId: 'att_1', displayName: 'bad.zip' },
-    ])).rejects.toThrow('bad archive');
+    ])).rejects.toThrow(/bad\.zip.*bad archive/);
+  });
+
+  it.each([
+    'Attachment source not found in VFS: att_old',
+    'Attachment att_old has no raw content available in VFS',
+    JSON.stringify({ code: 'ATTACHMENT_SOURCE_UNAVAILABLE', message: 'VFS: att_old' }),
+  ])('explains a missing original without exposing the internal file ID (%s)', async (error) => {
+    const item = { resourceId: 'res_old', sourceId: 'att_old', displayName: '笔记.pdf' };
+    invokeMock.mockResolvedValue({
+      expectedItems: 1, observedItems: 1, coverageComplete: true, truncated: false,
+      attachments: [], failures: [{ ...item, error }],
+    });
+    await expect(materializeBinaryContextRefs('sess_1', [item])).rejects.toThrow(
+      /^(?!.*(?:VFS|att_old)).*笔记\.pdf.*(?:重新添加|reattach)/,
+    );
+  });
+
+  it('rejects a repeated result replacing a different attachment even when all counts match', async () => {
+    const first = { resourceId: 'res', sourceId: 'one', displayName: 'one.png' };
+    const second = { ...first, sourceId: 'two', displayName: 'two.png' };
+    invokeMock.mockResolvedValue({
+      expectedItems: 2, observedItems: 2, coverageComplete: true, truncated: false,
+      attachments: [first, first], failures: [],
+    });
+    await expect(materializeBinaryContextRefs('sess_1', [first, second])).rejects.toThrow('coverage is incomplete');
+    invokeMock.mockResolvedValue({
+      expectedItems: 1, observedItems: 1, coverageComplete: true, truncated: false,
+      attachments: [first], failures: [],
+    });
+    await expect(materializeBinaryContextRefs('sess_1', [first, second])).rejects.toThrow('coverage is incomplete');
   });
 
   it('preserves root, relative path, source identity and handle in model metadata', () => {

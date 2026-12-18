@@ -86,6 +86,8 @@ export {
   resolveEssay, resolveInsightCard, resolveMindmap, resolveNote, resolveTranslation,
 } from './src/vfs-resolver.ts';
 export type { ContentBlock } from './src/vfs-resolver.ts';
+export { resolveImage } from './src/vfs-resolver/image.ts';
+export { createMobileSessionRoots } from './src/runtime-paths.mobile.ts';
 export { textbookFileRow } from './repository/vfs-resolver-repository.ts';
 export type AgentVfsResolver = ReturnType<typeof import('./src/vfs-resolver.ts').createVfsResolver>;
 export { completionMessageExists, nowCompletionTimestamp } from './src/workspace/completion-outbox.ts';

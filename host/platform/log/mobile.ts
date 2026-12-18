@@ -92,18 +92,21 @@ export function createMobileLog(logDir: string, capacity = 500, options: MobileL
   const enqueueOpfsAppend = (filePath: string, line: string): Promise<void> => {
     const files = getFiles();
     if (!files) return Promise.resolve();
-    pendingQueue = pendingQueue.then(async () => {
-      const existing = await files.readText(filePath).catch(() => '');
-      const next = existing ? `${existing}${existing.endsWith('\n') ? '' : '\n'}${line}\n` : `${line}\n`;
-      await files.writeAtomic(filePath, next, { createParents: true });
-    }).catch(() => undefined);
+    pendingQueue = pendingQueue
+      .then(() => files.append(filePath, `${line}\n`, { createParents: true }))
+      .catch(() => undefined);
     return pendingQueue;
   };
 
-  const write = (level: LogLevel, target: string, message: string): void => {
+  const remember = (level: LogLevel, target: string, message: string): string => {
     const entry = redactSensitiveText(`[${level}][${target}] ${message}`);
     ring.push(entry);
     if (ring.length > capacity) ring.shift();
+    return entry;
+  };
+
+  const write = (level: LogLevel, target: string, message: string): void => {
+    const entry = remember(level, target, message);
     (level === 'error' ? console.error : level === 'warn' ? console.warn : console.log)(entry);
   };
 
@@ -280,9 +283,12 @@ export function createMobileLog(logDir: string, capacity = 500, options: MobileL
         data: redactSensitiveFields(data) ?? null,
       };
       const serialized = JSON.stringify(lineObj);
-      write(normalized === 'warn' || normalized === 'error' || normalized === 'info' || normalized === 'trace' ? normalized : 'debug',
+      // Diagnostics are structured copies of errors reported by the kernel or UI.
+      // Preserve the operation and its context without echoing them back to the console.
+      const recordLine = module === 'DIAGNOSTIC' ? remember : write;
+      recordLine(normalized === 'warn' || normalized === 'error' || normalized === 'info' || normalized === 'trace' ? normalized : 'debug',
         module, `${operation}: ${JSON.stringify(lineObj.data)}`);
-      if (operation === 'DIAGNOSTIC' || module === 'FRONTEND') {
+      if (module === 'DIAGNOSTIC' || module === 'FRONTEND') {
         const subdir = module === 'FRONTEND' ? 'frontend' : 'backend';
         const suffix = module === 'FRONTEND' ? 'frontend.log' : 'diagnostic.log';
         const filePath = posix.join(normalizedLogDir, subdir, `${ymd(civilTime(nowEpochNanos(), true))}_${suffix}`);
@@ -322,7 +328,6 @@ export function createMobileLog(logDir: string, capacity = 500, options: MobileL
       const rec = diagnosticRecord(event, platform);
       incidents.push(rec);
       if (incidents.length > 200) incidents.shift();
-      write('error', rec.operation, rec.message);
       await structured.log('ERROR', 'DIAGNOSTIC', rec.operation, rec);
     },
     async queryErrors(query: DiagnosticQuery) {

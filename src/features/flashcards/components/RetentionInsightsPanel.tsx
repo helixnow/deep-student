@@ -4,13 +4,12 @@
  * 数据源：`fsrs_get_review_statistics` 的 `trueRetention` / `memoryDistributions` /
  * `dailyReviews[].studyMs`，全部来自本地复习日志与当前记忆状态。
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { invoke } from '@tauri-apps/api/core';
 import { ChartLineUp } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
-import { FSRS_STATS_REFRESH_EVENT, subscribeFlashcardsDueRefresh } from '../events';
+import { useReviewActivity } from '../hooks/useReviewActivity';
+import { formatLocalDateKey, shiftLocalDateKey } from '../store/localDate';
 
 export interface TrueRetentionRow {
   period: string;
@@ -78,7 +77,12 @@ export function parseRetentionInsights(raw: unknown, todayKey: string): Retentio
     : [];
   const studyByDate = new Map(daily.map((day) => [String(day.date ?? ''), count(day, 'studyMs', 'study_ms')]));
   const totalByDate = new Map(daily.map((day) => [String(day.date ?? ''), count(day, 'total', 'total')]));
-  const recent = [...studyByDate.entries()].sort(([a], [b]) => (a < b ? 1 : -1)).slice(0, 7);
+  // 没有学习的日期也要计入分母，不能拿更早的活跃日填补。
+  const weekStart = shiftLocalDateKey(todayKey, -6);
+  let studyMsWeek = 0;
+  for (const [date, ms] of studyByDate) {
+    if (date >= weekStart && date <= todayKey) studyMsWeek += ms;
+  }
   const rawLimits = row.dailyLimits ?? row.daily_limits;
   const limits = rawLimits && typeof rawLimits === 'object' && !Array.isArray(rawLimits)
     ? rawLimits as Record<string, unknown>
@@ -105,7 +109,7 @@ export function parseRetentionInsights(raw: unknown, todayKey: string): Retentio
       retrievability: numberArray(dist.retrievability, 10),
     },
     studyMsToday: studyByDate.get(todayKey) ?? 0,
-    studyMsWeekAverage: recent.length > 0 ? recent.reduce((sum, [, ms]) => sum + ms, 0) / 7 : 0,
+    studyMsWeekAverage: studyMsWeek / 7,
     learningReviewsToday,
     totalReviewsInWindow,
   };
@@ -115,14 +119,15 @@ function rate(passed: number, total: number): string {
   return total > 0 ? `${Math.round((passed / total) * 1000) / 10}%` : '—';
 }
 
-function formatMinutes(ms: number): string {
+function formatStudyTime(ms: number, locale: string): string {
+  const unit = (value: number, name: 'hour' | 'minute' | 'second') =>
+    new Intl.NumberFormat(locale, { style: 'unit', unit: name, unitDisplay: 'short' }).format(value);
+  const seconds = Math.round(ms / 1000);
+  if (ms > 0 && seconds < 60) return unit(Math.max(1, seconds), 'second');
   const minutes = Math.round(ms / 60_000);
-  return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
-}
-
-function localDateKey(date: Date): string {
-  const pad = (value: number) => String(value).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  if (minutes < 60) return unit(minutes, 'minute');
+  const hours = unit(Math.floor(minutes / 60), 'hour');
+  return minutes % 60 ? `${hours} ${unit(minutes % 60, 'minute')}` : hours;
 }
 
 const MiniBars: React.FC<{ values: number[]; labels: string[]; title: string; className?: string }> = ({
@@ -155,44 +160,22 @@ const MiniBars: React.FC<{ values: number[]; labels: string[]; title: string; cl
 
 export interface RetentionInsightsPanelProps {
   onOpenSchedulerSettings?: () => void;
+  /** 统计页传入同一次查询的结果。独立使用时才自行加载。 */
+  statistics?: Record<string, unknown> | null;
 }
 
 export const RetentionInsightsPanel: React.FC<RetentionInsightsPanelProps> = ({
-  onOpenSchedulerSettings,
+  onOpenSchedulerSettings, statistics,
 }) => {
-  const { t } = useTranslation('flashcards');
-  const [insights, setInsights] = useState<RetentionInsights | null>(null);
-  const mountedRef = useRef(true);
-  const requestIdRef = useRef(0);
-
-  const load = useCallback(async () => {
-    const requestId = ++requestIdRef.current;
-    try {
-      const result = await invoke<unknown>('fsrs_get_review_statistics', { days: 365 });
-      if (!mountedRef.current || requestId !== requestIdRef.current) return;
-      const row = result && typeof result === 'object' ? result as Record<string, unknown> : {};
-      const dayStart = row.dayStartMs ?? row.day_start_ms;
-      const todayKey = localDateKey(typeof dayStart === 'number' ? new Date(dayStart) : new Date());
-      setInsights(parseRetentionInsights(result, todayKey));
-    } catch {
-      if (mountedRef.current && requestId === requestIdRef.current) setInsights(null);
-    }
-  }, []);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    void load();
-    const unsubscribeDue = subscribeFlashcardsDueRefresh(() => void load());
-    return () => {
-      mountedRef.current = false;
-      requestIdRef.current += 1;
-      unsubscribeDue();
-    };
-  }, [load]);
-  useEventRegistry(
-    [{ target: 'window', type: FSRS_STATS_REFRESH_EVENT, listener: () => void load() }],
-    [load],
-  );
+  const { t, i18n } = useTranslation('flashcards');
+  const standalone = useReviewActivity({ enabled: statistics === undefined });
+  const result = statistics === undefined ? standalone.statistics : statistics;
+  const insights = useMemo(() => {
+    if (!result) return null;
+    const dayStart = result.dayStartMs ?? result.day_start_ms;
+    const todayKey = formatLocalDateKey(typeof dayStart === 'number' ? new Date(dayStart) : new Date());
+    return parseRetentionInsights(result, todayKey);
+  }, [result]);
 
   const tenths = useMemo(() => Array.from({ length: 10 }, (_, index) => `${index * 10}`), []);
   const difficultyLabels = useMemo(() => Array.from({ length: 10 }, (_, index) => `${index + 1}`), []);
@@ -219,8 +202,8 @@ export const RetentionInsightsPanel: React.FC<RetentionInsightsPanelProps> = ({
         </h3>
         <p className="wb-fcx-panel-sub">
           {t('stats.insights.studyTime', {
-            today: formatMinutes(insights.studyMsToday),
-            average: formatMinutes(insights.studyMsWeekAverage),
+            today: formatStudyTime(insights.studyMsToday, i18n.language),
+            average: formatStudyTime(insights.studyMsWeekAverage, i18n.language),
           })}
         </p>
       </div>

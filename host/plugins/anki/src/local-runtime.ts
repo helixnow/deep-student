@@ -12,6 +12,7 @@
  * 已经异步的路径同样走本端口（`writeFile` / `mkdirpAsync` / `removeAsync` / `copyFileVerified`），
  * 因为移动端同样没有 `node:fs/promises`。
  */
+import type { ZipSource } from './apkg-zip.ts';
 import type { FileKind } from '../../../platform/files/api.ts';
 import builtinTemplatesData from '../data/builtin-templates.json' with { type: 'json' };
 
@@ -31,7 +32,8 @@ export interface LocalTcpError {
 export interface AnkiLocalRuntime {
   /** Browser SQLite keeps database images in its own VFS, separate from user files. */
   collections?: { read(path: string): Uint8Array; write(path: string, bytes: Uint8Array): void; remove(path: string): void };
-  readPickedArchive?(path: string, maxBytes: number): Promise<Uint8Array>;
+  readPickedArchive?(path: string, maxBytes: number): Promise<ZipSource>;
+  readyForMedia?(): Promise<void>;
   persistFile?(path: string): Promise<void>;
   // ---------------------------------------------------------------- 同步文件系统
   exists(path: string): boolean;

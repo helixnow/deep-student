@@ -9,6 +9,7 @@ import { createTestHost } from './host.ts';
 import plugin from '../index.ts';
 import translation from '../../translation/index.ts';
 import { makeConfig } from './support.ts';
+import { computeReasoningStateScope } from '../src/reasoning_state_scope.ts';
 import type { LlmStreamHooks, UnifiedModel2StreamInput } from '../api.ts';
 
 let host: Awaited<ReturnType<typeof createTestHost>>;
@@ -214,6 +215,57 @@ describe('production unified model-2 stream', () => {
     };
     await expect(call(input('chat_v2_event_incomplete'))).rejects.toMatchObject({ error_type: 'LLM', message: expect.stringContaining('未收到完整结束标记') });
     expect(calls).toBe(1);
+  });
+
+  it('binds local desktop image requests to the original model even when chat fallback is enabled', async () => {
+    const shared = makeConfig({ id: 'screen-a', name: 'local screen', vendorId: 'v-a', enabled: true,
+      baseUrl, model: 'screen-primary', apiKey: 'local-fixture', apiProtocol: 'openai_chat_completions',
+      supportsTools: true, isMultimodal: true });
+    const backup = { ...shared, id: 'screen-b', name: 'backup', model: 'screen-backup', vendorId: 'v-b' };
+    await host.ctx.llm.saveApiConfigurations([shared, backup]);
+    await host.ctx.llm.saveModelAssignments({ model2_config_id: shared.id });
+    const [active] = await host.ctx.llm.selectModelFor('default', shared.id, {});
+    const previous = await host.ctx.llm.getFailoverPolicy();
+    const received: string[] = [];
+    const events: unknown[] = [];
+    const desktop: UnifiedModel2StreamInput = {
+      ...input('chat_v2_event_desktop'), modelOverrideId: shared.id, desktopScope: computeReasoningStateScope(active),
+      sink: { emit(_event, payload) { events.push(payload); } },
+      chatHistory: [
+        { role: 'user', content: 'Read the selected sample.' },
+        { role: 'assistant', content: '', tool_call: { id: 'screen', tool_name: 'builtin-desktop_observe', args_json: { target: 'w1' } } },
+        { role: 'tool', content: 'summary', tool_result: { call_id: 'screen' }, multimodal_content: [
+          { type: 'text', text: 'private-control-tree' },
+          { type: 'image_url', base64: '/9j/AA==', mediaType: 'image/jpeg' },
+        ] },
+      ],
+    };
+    await host.ctx.llm.saveFailoverPolicy({ ...previous, enabled: true, autoDegradeChat: true,
+      defaultFallbacks: [backup.id], taskFallbacks: {}, keyCooldownSecs: 0 });
+    try {
+      handle = (body, response) => {
+        received.push((body as { model: string }).model);
+        expect(JSON.stringify(body)).toContain('private-control-tree');
+        expect(JSON.stringify(body)).toContain('data:image/jpeg;base64,/9j/AA==');
+        response.writeHead(429, { 'Retry-After': '0' });
+        response.end('test rate limit');
+      };
+      await expect(host.ctx.llmModel2Streaming.callUnifiedModel2Stream(desktop)).rejects.toMatchObject({
+        message: expect.stringContaining('429'),
+      });
+      expect(received.length).toBeGreaterThan(0);
+      expect(new Set(received)).toEqual(new Set([shared.model]));
+      expect(JSON.stringify(events)).not.toContain('private-control-tree');
+      expect(JSON.stringify(events)).not.toContain('/9j/');
+      expect(JSON.stringify(events)).toContain('"desktop":true');
+      const count = received.length;
+      await expect(host.ctx.llmModel2Streaming.callUnifiedModel2Stream({
+        ...desktop, desktopScope: computeReasoningStateScope({ ...active, baseUrl: baseUrl + '/other' }),
+      })).rejects.toMatchObject({ error_type: 'Configuration' });
+      expect(received).toHaveLength(count);
+    } finally {
+      await host.ctx.llm.saveFailoverPolicy(previous);
+    }
   });
 
   it('PR-14-2: 429 with Retry-After>=120 fails over immediately to backup, user cancel is preserved across failover, and 401 never cross-vendor fails over', async () => {

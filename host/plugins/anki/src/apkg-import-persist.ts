@@ -8,7 +8,7 @@ import {
   insertApkgCards,
   type ApkgCardInsert,
   insertApkgDocumentTask,
-  listExistingApkgCardFingerprints,
+  iterateExistingApkgCards,
 } from '../repository/apkg-import.ts';
 import { getTemplateById, insertTemplate } from '../repository/templates.ts';
 import type {} from './apkg-import-collection.ts';
@@ -104,15 +104,31 @@ export interface PersistPackageResult {
   warnings: string[];
 }
 
-function apkgCardFingerprintKey(
-  modelId: string,
-  noteId: string,
-  cardOrd: string,
-  front: string,
-  back: string,
-  text: string | null,
-): string {
-  return JSON.stringify([modelId, noteId, cardOrd, front, back, text]);
+function existingDocuments(db: SqlExecutor, cards: readonly ParsedCard[]): Map<ParsedCard, string> {
+  const byIdentity = new Map<string, ParsedCard[]>();
+  const noteIds = new Set<string>();
+  for (const card of cards) {
+    const { AnkiModelId, AnkiNoteId, AnkiCardOrd } = card.extraFields;
+    if (!AnkiNoteId || !AnkiModelId || !AnkiCardOrd) continue;
+    noteIds.add(AnkiNoteId);
+    const key = JSON.stringify([AnkiModelId, AnkiNoteId, AnkiCardOrd]);
+    const group = byIdentity.get(key);
+    if (group) group.push(card);
+    else byIdentity.set(key, [card]);
+  }
+  const matched = new Map<ParsedCard, string>();
+  if (!noteIds.size) return matched;
+  for (const row of iterateExistingApkgCards(db, noteIds)) {
+    const key = JSON.stringify([row.modelId, row.noteId, row.cardOrd]);
+    for (const card of byIdentity.get(key) ?? []) {
+      if (card.front === row.front && card.back === row.back && card.text === row.text
+        && !matched.has(card)) {
+        matched.set(card, row.documentId);
+      }
+    }
+    if (matched.size === cards.length) break;
+  }
+  return matched;
 }
 
 /** `persist_package`：一个 immediate 事务写入任务 + 全部卡片 +（可选）FSRS 状态。 */
@@ -152,43 +168,11 @@ export function persistPackage(
       let matchedDocumentId: string | null = null;
 
       if (deduplicateExisting) {
-        const existingDocByKey = new Map<string, string>();
-        for (const existing of listExistingApkgCardFingerprints(tx)) {
-          if (existing.modelId === '' || existing.noteId === '' || existing.cardOrd === '') continue;
-          const key = apkgCardFingerprintKey(
-            existing.modelId,
-            existing.noteId,
-            existing.cardOrd,
-            existing.front,
-            existing.back,
-            existing.text,
-          );
-          if (!existingDocByKey.has(key)) {
-            existingDocByKey.set(key, existing.documentId);
-          }
-        }
-        cardsToInsert = [];
-        for (const card of parsedPackage.cards) {
-          const modelId = card.extraFields.AnkiModelId ?? '';
-          const noteId = card.extraFields.AnkiNoteId ?? '';
-          const cardOrd = card.extraFields.AnkiCardOrd ?? '';
-          if (modelId !== '' && noteId !== '' && cardOrd !== '') {
-            const key = apkgCardFingerprintKey(
-              modelId,
-              noteId,
-              cardOrd,
-              card.front,
-              card.back,
-              card.text,
-            );
-            const existingDocId = existingDocByKey.get(key);
-            if (existingDocId !== undefined) {
-              skippedDuplicates += 1;
-              if (matchedDocumentId === null) matchedDocumentId = existingDocId;
-              continue;
-            }
-          }
-          cardsToInsert.push(card);
+        const matched = existingDocuments(tx, parsedPackage.cards);
+        skippedDuplicates = matched.size;
+        if (skippedDuplicates > 0) {
+          cardsToInsert = parsedPackage.cards.filter(card => !matched.has(card));
+          matchedDocumentId = matched.get(parsedPackage.cards[0]!) ?? null;
         }
       }
 

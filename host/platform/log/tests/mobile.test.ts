@@ -1,12 +1,35 @@
 import JSZip from 'jszip';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { createOpfsFiles, mobileRoots } from '../../files/opfs.ts';
 import { createFakeOpfs } from '../../files/tests/__fixtures__/fake-opfs.ts';
 import pathsMobile from '../../paths/mobile.ts';
-import logMobile from '../mobile.ts';
+import logMobile, { createMobileLog } from '../mobile.ts';
 
 describe('log mobile plugin', () => {
+  it('keeps structured error context in the ring and on disk without duplicating console errors', async () => {
+    const files = createOpfsFiles({ root: createFakeOpfs(), roots: mobileRoots('/deep-student') });
+    const log = createMobileLog('/deep-student/logs', 10, { files });
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      log.write('error', 'commands', 'original failure');
+      for (const operation of ['review.getStats', 'plugin:host|call']) {
+        await log.recordError({ source: 'host', operation, id: 'm15', error: 'failure /deep-student/private.txt' });
+      }
+      expect(consoleError).toHaveBeenCalledTimes(1);
+      expect(consoleError).toHaveBeenCalledWith('[error][commands] original failure');
+      expect(log.entries().filter(entry => entry.includes('[DIAGNOSTIC]'))).toHaveLength(2);
+      const { records } = await log.queryErrors({ id: 'm15' });
+      expect(records).toHaveLength(2);
+      const [file] = await files.readDir('/deep-student/logs/backend');
+      const lines = (await files.readText(file!.path)).trim().split('\n');
+      expect(lines.map(line => JSON.parse(line).operation)).toEqual(['review.getStats', 'plugin:host|call']);
+      expect(lines.join('')).not.toContain('private.txt');
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
   it('registers all declared commands and implements OPFS debug logs, sentry pref, and diagnostics bundle', async () => {
     const savedSettings = new Map<string, string>();
     const host = await createTestHost({

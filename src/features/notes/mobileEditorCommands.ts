@@ -440,7 +440,7 @@ export function buildMobileEditorCommands(
         convertCornellTemplate: 'convert-cornell-template',
         unwrapColumns: 'unwrap-columns',
       };
-      if (action === 'generateCards' || action === 'find' || action === 'dismiss-keyboard') {
+      if (action === 'generateCards' || action === 'find' || action === 'recall' || action === 'dismiss-keyboard') {
         return Boolean(editor);
       }
       if (

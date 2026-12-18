@@ -143,6 +143,7 @@ export interface MobileEmptyStateToggleProps {
   className?: string;
   contentClassName?: string;
   titleId?: string;
+  actions?: React.ReactNode;
 }
 
 const EASE_OUT_QUART = [0.22, 1, 0.36, 1] as const;
@@ -163,6 +164,7 @@ export const MobileEmptyStateToggle: React.FC<MobileEmptyStateToggleProps> = ({
   className,
   contentClassName,
   titleId,
+  actions,
 }) => {
   const { t } = useTranslation('chatV2');
   const prefersReducedMotion = useReducedMotion();
@@ -361,6 +363,7 @@ export const MobileEmptyStateToggle: React.FC<MobileEmptyStateToggleProps> = ({
             ) : (
               <motion.div
                 key="welcome"
+                data-slot="thread-empty-welcome"
                 layout="position"
                 initial={prefersReducedMotion ? false : { opacity: 0, y: -8, scale: 0.96 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -396,6 +399,7 @@ export const MobileEmptyStateToggle: React.FC<MobileEmptyStateToggleProps> = ({
                     <CaretRight size={12} weight="bold" aria-hidden="true" />
                   </DsButton>
                 ) : null}
+                {actions}
               </motion.div>
             )}
           </AnimatePresence>

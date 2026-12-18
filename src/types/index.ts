@@ -853,17 +853,21 @@ export interface ListAnkiCardsParams {
   search?: string;
   page?: number;
   page_size?: number;
-  /** 服务端状态筛选：all | due | new | learning | review | suspended | notEnqueued */
+  /** 服务端状态筛选：all | due | new | learning | review | suspended | notEnqueued | studyable */
   status?: string;
   /** 服务端排序：default | due | created | front */
   sort?: string;
   sort_desc?: boolean;
   /** 牌组及其子牌组；'' = 未分组 */
   deck?: string;
+  /** 仅返回该 APKG 导入的卡片。 */
+  import_document_id?: string;
   include_decks?: boolean;
 }
 
 export interface FsrsStats {
+  /** 连续学习天数，仅今日页请求，沿用统计页的 366 个学习日窗口。 */
+  currentStreak?: number;
   total: number;
   due: number;
   dueReview?: number;

@@ -25,7 +25,7 @@ import {
   UNLINKED_MENTION_MIN_TITLE_LENGTH,
   type UnlinkedMention,
 } from '@/features/notes/unlinkedMentions';
-import { publishNotesFindQuery } from '@/features/notes/findQueryBridge';
+import { publishNotesFindQuery } from '@/events/notesFindQuery';
 import { publishNotesHeadingTarget } from '@/features/notes/headingTargetBridge';
 import {
   backlinkRowToRelationship,

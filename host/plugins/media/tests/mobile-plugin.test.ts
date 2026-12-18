@@ -188,3 +188,17 @@ it('answers UNSUPPORTED_ON_PLATFORM for desktop-only commands instead of an ACL 
     expect(String(error)).not.toContain('not allowed by ACL');
   }
 });
+
+it('opens and renames a local exam through the mobile examSheetSession provider', async () => {
+  const sheet = repos.exams.createExamSheet(conn, {
+    examName: '移动端题目集', tempId: 'tmp_mobile', status: 'empty', metadataJson: {},
+    previewJson: { temp_id: 'tmp_mobile', pages: [] },
+  });
+  const provider = host.ctx.examSheetSession;
+  const detail = await provider.getExamSheetSessionDetail(sheet.id);
+  expect(detail.summary).toMatchObject({ id: sheet.id, exam_name: '移动端题目集' });
+  expect(detail.preview.session_id).toBe(sheet.id);
+  const renamed = await provider.updateExamSheetCards({ session_id: sheet.id, exam_name: '原卷练习' });
+  expect(renamed.detail.summary.exam_name).toBe('原卷练习');
+  expect(repos.exams.getExamSheet(conn, sheet.id)?.examName).toBe('原卷练习');
+});

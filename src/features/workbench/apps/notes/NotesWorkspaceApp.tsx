@@ -22,7 +22,7 @@ import {
   type NotesWorkspaceCommandAction,
   type NotesWorkspaceCommandDetail,
 } from '@/command-palette/modules/notes.commands';
-import { publishNotesFindQuery } from '@/features/notes/findQueryBridge';
+import { publishNotesFindQuery } from '@/events/notesFindQuery';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { useIsMobile } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';

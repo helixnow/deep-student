@@ -73,11 +73,11 @@ describe('libraryStore.importApkg virtual URI staging', () => {
     copyFileMock.mockResolvedValue(undefined);
     mkdirMock.mockResolvedValue(undefined);
     removeMock.mockResolvedValue(undefined);
-    invokeMock.mockResolvedValue({ importedCards: 12, reviewEnqueue: { enqueued: 12, withHistory: 5, suspended: 1 } });
+    invokeMock.mockResolvedValue({ importedCards: 12, mediaImported: 26, mediaSkipped: 2, documentId: 'doc-1', reviewEnqueue: { enqueued: 12, withHistory: 5, suspended: 1 } });
 
     const outcome = await useFlashcardsLibraryStore.getState().importApkg();
 
-    expect(outcome).toEqual({ status: 'imported', importedCards: 12, reviewEnqueued: 12, reviewWithHistory: 5 });
+    expect(outcome).toEqual({ status: 'imported', importedCards: 12, mediaImported: 26, mediaSkipped: 2, documentId: 'doc-1', reviewEnqueued: 12, reviewWithHistory: 5, reviewSuspended: 1 });
     // 落盘目录与文件名（带随机 UUID 前缀防并发覆盖；SAF document ID 中的 `:` 净化为 `_`，扩展名保留）
     const stagedArg = copyFileMock.mock.calls[0]?.[1] as string;
     expect(copyFileMock).toHaveBeenCalledWith(
@@ -105,6 +105,42 @@ describe('libraryStore.importApkg virtual URI staging', () => {
       path: 'C:\\Users\\me\\Downloads\\deck.apkg',
     });
     expect(removeMock).not.toHaveBeenCalled();
+  });
+
+  it('enters the refresh phase only after the import returns new cards', async () => {
+    pickMock.mockResolvedValue('/Downloads/new.apkg');
+    const phases: (string | null)[] = [];
+    const unsubscribe = useFlashcardsLibraryStore.subscribe((state, previous) => {
+      if (state.importPhase !== previous.importPhase) phases.push(state.importPhase);
+    });
+    invokeMock.mockImplementationOnce(async () => {
+      expect(phases).toEqual(['importing']);
+      return { importedCards: 12 };
+    });
+    const refresh = vi.spyOn(useFlashcardsLibraryStore.getState(), 'refresh').mockImplementation(async () => {
+      expect(phases).toEqual(['importing', 'refreshing']);
+      return true;
+    });
+    try {
+      expect(await useFlashcardsLibraryStore.getState().importApkg()).toMatchObject({ status: 'imported' });
+      expect(refresh).toHaveBeenCalledOnce();
+      expect(phases).toEqual(['importing', 'refreshing', null]);
+    } finally {
+      refresh.mockRestore();
+      unsubscribe();
+    }
+  });
+
+  it('keeps the current library and skips additional queries for a duplicate package', async () => {
+    pickMock.mockResolvedValue('/Downloads/same.apkg');
+    invokeMock.mockResolvedValue({ importedCards: 0, documentId: 'doc-1' });
+    useFlashcardsLibraryStore.setState({ total: 17 });
+
+    const result = await useFlashcardsLibraryStore.getState().importApkg();
+
+    expect(result).toMatchObject({ status: 'imported', importedCards: 0, documentId: 'doc-1' });
+    expect(useFlashcardsLibraryStore.getState().total).toBe(17);
+    expect(invokeMock.mock.calls.map(([command]) => command)).toEqual(['import_apkg_to_library']);
   });
 
   it('rejects non-apkg display names with a friendly error before staging', async () => {

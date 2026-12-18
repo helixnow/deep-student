@@ -572,6 +572,15 @@
     "max_count": "Up to {{count}} images",
     "max_size": "Image size limit: {{size}}",
     "confirm_delete": "Delete this image?",
+    "roleLabel": "Image role for {{name}}",
+    "removeNamed": "Remove {{name}}",
+    "role": {
+      "question": "Question",
+      "source": "Original",
+      "answer": "Answer",
+      "material": "Material",
+      "option": "Option"
+    },
     "source_images_bubble": "Original exam images ({{count}})"
   },
   "uploader": {

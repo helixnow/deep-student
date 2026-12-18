@@ -149,3 +149,32 @@ export function decodeEntryName(bytes: Uint8Array, utf8: boolean): string {
   for (const byte of bytes) out += byte < 0x80 ? String.fromCharCode(byte) : CP437_HIGH[byte - 0x80]!;
   return out;
 }
+
+/** `ZipFile::unix_mode`（zip 0.6.6 read.rs）：external_attributes 为 0 → None；System 由 version_made_by 高字节决定。 */
+export function zipUnixMode(versionMadeBy: number, externalAttributes: number): number | null {
+  if (externalAttributes === 0) return null;
+  const system = versionMadeBy >> 8;
+  if (system === 3) return externalAttributes >>> 16;
+  if (system === 0) {
+    let mode = (externalAttributes & 0x10) === 0x10 ? 0o040000 | 0o0775 : 0o100000 | 0o0664;
+    if ((externalAttributes & 0x01) === 0x01) mode &= 0o0555;
+    return mode;
+  }
+  return null;
+}
+
+/**
+ * `ZipFile::enclosed_name`：含 NUL、Prefix、RootDir 或 `..` 超出根 → null，否则返回原名称。
+ * 组件划分按 Rust `Path::components` 的平台语义：Unix 只以 `/` 分隔（`\\` 是普通字符）；
+ * Windows 以 `/` 与 `\\` 分隔，盘符 `C:` 与前导分隔符分别是 Prefix / RootDir。
+ */
+export function enclosedZipPath(name: string, windows: boolean): string | null {
+  if (name.includes('\0')) return null;
+  if (windows ? /^([A-Za-z]:|[\\/])/.test(name) : name.startsWith('/')) return null;
+  let depth = 0;
+  for (const part of name.split(windows ? /[\\/]/ : '/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') { if (depth === 0) return null; depth -= 1; } else depth += 1;
+  }
+  return name;
+}

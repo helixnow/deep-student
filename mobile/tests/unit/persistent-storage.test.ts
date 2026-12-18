@@ -14,6 +14,7 @@ import {
 
 interface FakeElement {
   tagName: string;
+  getBoundingClientRect(): { height: number };
   id: string;
   type: string;
   textContent: string | null;
@@ -33,6 +34,7 @@ interface FakeElement {
 function createFakeElement(tagName: string): FakeElement {
   const el: FakeElement = {
     tagName: tagName.toUpperCase(),
+    getBoundingClientRect: () => ({ height: 0 }),
     id: '',
     type: '',
     textContent: null,
@@ -191,6 +193,39 @@ describe('persistent storage status & warning banner', () => {
     expect(body.children).toHaveLength(0);
     expect(store.get(PERSISTENT_STORAGE_WARNING_DISMISSED_KEY)).toBe('1');
     expect(mountPersistentStorageWarningBanner({ document: doc, storage })).toBeNull();
+  });
+
+  it('reserves the measured height, follows reflow, and releases the inset on dismissal', () => {
+    const { doc, storage } = createFakeDom('en-US');
+    const style = { setProperty: vi.fn(), getPropertyValue: vi.fn(), removeProperty: vi.fn() };
+    const dispatchEvent = vi.fn();
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    let resize!: () => void;
+    let height = 111.8;
+    Object.assign(doc.documentElement, { style });
+    Object.assign(doc, { defaultView: {
+      dispatchEvent,
+      ResizeObserver: class {
+        constructor(callback: () => void) { resize = callback; }
+        observe = observe;
+        disconnect = disconnect;
+      },
+    } });
+    const create = doc.createElement.bind(doc);
+    doc.createElement = ((tag: string) =>
+      Object.assign(create(tag), { getBoundingClientRect: () => ({ height }) })) as Document['createElement'];
+    const banner = mountPersistentStorageWarningBanner({ document: doc, storage })!;
+    expect(observe).toHaveBeenCalledWith(banner, { box: 'border-box' });
+    expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'deepstudent:storage-warning-resize' }));
+    expect(style.setProperty).toHaveBeenCalledWith('--mobile-storage-warning-height', '112px');
+    height = 80;
+    resize();
+    expect(style.setProperty).toHaveBeenLastCalledWith('--mobile-storage-warning-height', '80px');
+    (banner.children[1] as HTMLElement).click();
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(style.removeProperty).toHaveBeenCalledWith('--mobile-storage-warning-height');
+    expect(dispatchEvent).toHaveBeenCalledTimes(3);
   });
 
   it('adapts banner copy to English via documentElement.lang or navigator.language', () => {

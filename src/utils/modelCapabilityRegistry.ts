@@ -22,6 +22,7 @@ export interface RegistryCapabilityFlags {
   reasoning: boolean;
   coding_agent: boolean;
   max_context_tokens: number | null;
+  max_input_tokens?: number | null;
   max_output_tokens: number | null;
 }
 

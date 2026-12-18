@@ -62,3 +62,54 @@
   .notes-find-replace .notes-find-replace__replace-row { flex-wrap: nowrap; }
   .notes-find-replace__spacer { display: block; }
 }
+
+.notes-find-replace .notes-find-replace__settings { display: none; }
+
+/* Keep the query, count and navigation visible above the phone keyboard. */
+@container notes-find-replace (width < 680px) {
+  .notes-find-replace .notes-find-replace__find-row {
+    grid-template-columns: auto minmax(0, 1fr) auto auto auto auto;
+    gap: 2px;
+    padding-inline: 4px;
+  }
+
+  .notes-find-replace .notes-find-replace__settings {
+    display: inline-flex;
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .notes-find-replace__settings[data-active] { color: hsl(var(--primary)); }
+  .notes-find-replace__toggle { grid-row: 2; }
+  .notes-find-replace__close { grid-column: 6; }
+
+  .notes-find-replace .notes-find-replace__actions {
+    display: contents;
+  }
+
+  .notes-find-replace__options {
+    grid-row: 2;
+    grid-column: 2 / -1;
+    flex-wrap: wrap;
+  }
+
+  .notes-find-replace__actions > button { grid-row: 1; }
+  .notes-find-replace__actions > button:first-of-type { grid-column: 4; }
+  .notes-find-replace__actions > button:last-of-type { grid-column: 5; }
+
+  .notes-find-replace__status {
+    grid-row: 1;
+    grid-column: 3;
+    max-width: 6em;
+    text-align: center;
+  }
+
+  .notes-find-replace:not([data-options]) :is(.notes-find-replace__toggle, .notes-find-replace__scope),
+  .notes-find-replace:not([data-options], [aria-busy='true']) .notes-find-replace__options,
+  .notes-find-replace:not([data-options]) .notes-find-replace__options [aria-pressed] {
+    display: none;
+  }
+
+  .notes-find-replace__input > svg { display: none; }
+  .notes-find-replace__input input { min-width: 0; padding-inline: 6px; }
+}

@@ -28,7 +28,7 @@ import { resolveSingleVariantDisplayMeta } from './message/variantMetaResolver';
 import { TokenUsageDisplay } from './TokenUsageDisplay';
 // 🔧 移除 ModelRetryDialog，改用底部面板模型选择重试
 import { SourcePanelV2, hasSourcesInBlocks } from './panels';
-import { aggregateVariantUsage, extractNoteTitle as extractNoteTitleFromContent } from './message/messageItemUtils';
+import { aggregateVariantUsage, extractNoteTitle as extractNoteTitleFromContent, isStandaloneToolBlock } from './message/messageItemUtils';
 import { ActivityTimelineWithStore, isTimelineBlockType } from './ActivityTimeline';
 
 import type { ChatStore, Block } from '../core/types';
@@ -1474,18 +1474,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                     let currentStreamingEmptyBlockIds: string[] = [];
 
                     for (const block of blocks) {
-                      // 🔧 paper_save 与 dstu_plugin_propose_install 工具使用专用卡片渲染，
-                      // 不进时间线分组，走 BlockRendererWithStore → McpToolBlockComponent 路径
-                      const bareToolName = block.toolName?.replace(/^builtin[-:]/, '').replace(/^mcp_/, '');
-                      const isPaperSaveBlock = block.type === 'mcp_tool' && (
-                        block.toolName === 'paper_save' ||
-                        block.toolName === 'builtin-paper_save' ||
-                        bareToolName === 'paper_save' ||
-                        block.toolName === 'dstu_plugin_propose_install' ||
-                        block.toolName === 'builtin-dstu_plugin_propose_install' ||
-                        bareToolName === 'dstu_plugin_propose_install'
-                      );
-                      if (isTimelineBlockType(block.type) && !isPaperSaveBlock) {
+                      if (isTimelineBlockType(block.type) && !isStandaloneToolBlock(block)) {
                         // 时间线类型块，累积
                         currentTimelineBlockIds.push(block.id);
                       } else {

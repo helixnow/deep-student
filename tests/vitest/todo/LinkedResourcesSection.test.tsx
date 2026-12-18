@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@/dstu/api', () => ({ get: mocks.get, search: mocks.search }));
-vi.mock('@/features/learning-hub/stores/recentStore', () => ({
+vi.mock('@/stores/recentStore', () => ({
   useRecentStore: (selector: (state: { items: typeof mocks.recent }) => unknown) => selector({ items: mocks.recent }),
 }));
 vi.mock('@/features/todo/stores/useTodoStore', () => ({

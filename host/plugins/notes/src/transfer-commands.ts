@@ -162,6 +162,7 @@ export async function importAll(
 ): Promise<Commands['notes_import']['result']> {
   try {
     // cmd/notes.rs: `unified_file_manager::ensure_local_path`.
+    await notesLocalRuntime().prepareArchive?.(request.file_path);
     const source = materializeImportSource(request.file_path);
     try {
       const summary = await importNotes({

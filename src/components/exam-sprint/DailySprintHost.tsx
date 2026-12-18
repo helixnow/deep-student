@@ -6,7 +6,6 @@ import {
 } from '@/events/flashcards';
 import {
   closeDailySprint,
-  refreshSprintReadiness,
   useSprintLauncherSnapshot,
 } from './sprintLauncherStore';
 
@@ -14,7 +13,7 @@ const LazyUnifiedDailySprintPlayer = React.lazy(() => import('./UnifiedDailySpri
 
 export const DailySprintHost: React.FC = () => {
   const { isOpen, launchSeq, launchOptions, spaceId, rootFolderId, defaultDeckId } =
-    useSprintLauncherSnapshot();
+    useSprintLauncherSnapshot({ readiness: false });
 
   if (!isOpen) return null;
 
@@ -30,7 +29,6 @@ export const DailySprintHost: React.FC = () => {
         initialPlan={launchOptions?.preloadedPlan ?? null}
         onClose={() => closeDailySprint()}
         onSettled={() => {
-          void refreshSprintReadiness();
           requestFlashcardsDueRefresh();
           dispatchTypedEvent(FSRS_STATS_REFRESH_EVENT);
           dispatchTypedEvent('learning-today:refresh');

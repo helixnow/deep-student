@@ -302,6 +302,8 @@ export interface LlmStreamEvents {
 }
 export const llmStreamEventsService = { name: 'llmStreamEvents', version: '1.0.0' } as const;
 export interface UnifiedModel2StreamInput {
+  /** A local desktop grant only covers the selected provider, endpoint, protocol and model. */
+  desktopScope?: string;
   context: Record<string, import('../../platform/errors/api.ts').JsonValue>;
   chatHistory: Model2HistoryMessage[];
   subject: string;

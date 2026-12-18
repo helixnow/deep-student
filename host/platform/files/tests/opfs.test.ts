@@ -156,6 +156,45 @@ describe('OPFS platform rules (explicit UnsupportedOnPlatform, no silent fallbac
 });
 
 describe('OPFS failure paths', () => {
+  it('reuses file handles for Worker snapshots without changing public walk entries', async () => {
+    vi.stubGlobal('FileReaderSync', class {});
+    try {
+      const root = createFakeOpfs();
+      const resolve = vi.spyOn(root, 'getDirectoryHandle');
+      const files = createOpfsFiles({ root, roots: mobileRoots(DATA) });
+      const path = DATA + '/slots/a/media/sample.png';
+      const ref = await files.createLocalFileExclusive!(path, Uint8Array.of(1, 2, 3));
+      resolve.mockClear();
+      expect((await ref.openSnapshot()).size).toBe(3);
+      expect(resolve).not.toHaveBeenCalled();
+      const seen: string[] = [];
+      for await (const entry of files.walkLocal!(DATA + '/slots')) {
+        if (entry.kind !== 'file') continue;
+        seen.push(entry.path);
+        expect((await entry.openSnapshot!()).size).toBe(3);
+      }
+      expect(seen).toEqual([path]);
+      expect(resolve).toHaveBeenCalledTimes(1);
+      for await (const entry of files.walk(DATA)) expect(structuredClone(entry)).toEqual(entry);
+      await fileError(files.createLocalFileExclusive!(path, Uint8Array.of(9)), 'AlreadyExists');
+      expect(await files.readBytes(path)).toEqual(Uint8Array.of(1, 2, 3));
+      await fileError(files.createLocalFileExclusive!('/outside/a.png', Uint8Array.of(9)), 'OutsideRoots');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('cleans up a failed exclusive create without touching an existing target, even without file move', async () => {
+    const files = opfsFiles({ quotaBytes: 2, withoutFileMove: true });
+    const path = DATA + '/exclusive.txt';
+    const options = { exclusive: true, createParents: true };
+    await fileError(files.writeText(path, 'too large', options), 'StorageFull');
+    expect(await files.exists(path)).toBe(false);
+    await files.writeText(path, 'ok', options);
+    await fileError(files.writeText(path, 'replacement', options), 'AlreadyExists');
+    expect(await files.readText(path)).toBe('ok');
+  });
+
   it('quota exhaustion is StorageFull; writeAtomic keeps the old content and removes its temp file', async () => {
     const files = opfsFiles({ quotaBytes: 8 });
     await files.writeText(`${DATA}/q.txt`, 'small', { createParents: true });

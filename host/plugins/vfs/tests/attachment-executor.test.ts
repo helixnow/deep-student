@@ -108,6 +108,44 @@ it('attachment_read_resolves_reference_image_to_blob_base64', async () => {
 it('attachment_read_resolves_indirect_document_reference_to_text', async () => {
   expect(await readRef('res_ref_doc')).toMatchObject({ type: 'document', name: 'notes.pdf', content: '第一章 线性回归' });
 });
+it('reads a synchronized historical attachment without its preview and preserves the message attachment id', async () => {
+  const db = host.ctx.vfsDatabase.getConnSafe();
+  db.exec(`CREATE TABLE IF NOT EXISTS __sync_id_aliases(table_name TEXT, remote_id TEXT, canonical_id TEXT);
+    INSERT INTO __sync_id_aliases (table_name, remote_id, canonical_id)
+      VALUES ('files', 'att_old', 'att_img'), ('resources', 'res_old', 'res_ref_img');`);
+  const repo = host.ctx.vfsRepo.attachments;
+  expect(repo.getById(db, 'att_old')).toBeNull();
+  expect(repo.getById(db, 'att_old', { resolveAlias: true })?.id).toBe('att_img');
+  expect(repo.getById(db, 'res_old', { resolveAlias: true })?.id).toBe('att_img');
+  host.ctx.chatSession.createMessage({
+    id: 'msg_old', sessionId: 'sess_context_ref', role: 'user', timestamp: 3, blockIds: [],
+    attachments: [{ id: 'att_old', name: 'photo.png', type: 'image', mimeType: 'image/png', size: png.length, status: 'ready' }],
+  });
+  const read = call('attachment_read', { message_id: 'msg_old', attachment_id: 'att_old' });
+  await expect(executor().executeRead(read, context('sess_context_ref'))).resolves
+    .toMatchObject({ attachment_id: 'att_old', content: png.toString('base64') });
+  await expect(executor().executeRead(read, context('sess_attachment_db'))).rejects.toThrow('Unauthorized');
+});
+it('decodes an inline text attachment without a preview URL or a document parser', async () => {
+  const db = host.ctx.vfsDatabase.getConnSafe();
+  const bytes = Buffer.from('课程资料');
+  const file = host.ctx.vfsRepo.files.createFile(db, 'old-text', 'note.txt', bytes.length, 'document', 'text/plain');
+  db.run('UPDATE resources SET data = ?1 WHERE id = ?2', [bytes.toString('base64'), file.resourceId!]);
+  host.ctx.chatSession.createMessage({
+    id: 'msg_old_text', sessionId: 'sess_context_ref', role: 'user', timestamp: 4, blockIds: [],
+    attachments: [{ id: file.id, name: 'note.txt', type: 'document', mimeType: 'text/plain', size: bytes.length, status: 'ready' }],
+  });
+  const exec = executor();
+  const parse = vi.spyOn(exec, 'parseDocument');
+  try {
+    const args = { message_id: 'msg_old_text', attachment_id: file.id };
+    const ctx = context('sess_context_ref');
+    expect((await exec.executeRead(call('attachment_read', args), ctx)).content).toBe('课程资料');
+    expect((await exec.executeRead(call('attachment_read', { ...args, parse_content: false }), ctx)).content)
+      .toBe(bytes.toString('base64'));
+    expect(parse).not.toHaveBeenCalled();
+  } finally { parse.mockRestore(); }
+});
 it('attachment_read_reports_missing_source_bytes_explicitly', async () => {
   await expect(readRef('res_ref_noblob')).rejects.toThrow('Attachment source not found in VFS: res_ref_noblob（文件 att_noblob 的原始内容缺失）');
   const result = await executor().execute(call('builtin-attachment_read', { message_id: 'msg_context_ref', attachment_id: 'res_ref_noblob' }), context('sess_context_ref'));

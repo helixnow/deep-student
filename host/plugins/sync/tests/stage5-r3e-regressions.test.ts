@@ -2,6 +2,7 @@ import './local-runtime-fixture.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
@@ -58,8 +59,11 @@ function emptyTombstones(): FileLevelSyncOptions['tombstones'] {
 }
 
 const dirs: string[] = [];
-afterEach(() => {
+afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  // SQLite migrations run synchronously. Let the worker receive Vitest's IPC
+  // acknowledgements between databases, even when the next case is synchronous too.
+  await nextTurn();
 });
 
 function setupNotesVfsSchema(dir: string) {

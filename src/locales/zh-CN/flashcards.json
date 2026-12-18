@@ -256,6 +256,8 @@
       "apkgPanelTitle": "导入 Anki 牌组 (.apkg)",
       "apkgDropHint": "拖拽 .apkg 文件到此处，或选择本地文件导入",
       "pickTitle": "选择 Anki 牌组（.apkg）",
+      "reading": "正在导入卡片、复习记录和媒体文件…",
+      "refreshing": "正在更新卡片库…",
       "running": "导入中…",
       "hint": "选择本地 .apkg 文件导入卡片库",
       "chooseFile": "选择文件并导入",

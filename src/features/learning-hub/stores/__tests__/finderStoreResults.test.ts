@@ -63,6 +63,24 @@ describe('finderStore result handling', () => {
     });
   });
 
+  it('updates the matched sentence and target when consecutive queries hit the same note', async () => {
+    for (const query of ['ATP', 'NADPH']) {
+      const metadata = { snippet: '光反应产生 ATP 和 NADPH。' };
+      apiMocks.search.mockResolvedValueOnce({ ok: true, value: [{ ...node('note_1', 10), type: 'note', metadata }] });
+      useFinderStore.setState({ searchQuery: query });
+      await useFinderStore.getState().executeSearch();
+      expect(useFinderStore.getState().items[0]?.metadata).toEqual({ ...metadata, snippetQuery: query });
+    }
+  });
+
+  it('does not start an empty in-note search when only the title matches', async () => {
+    const metadata = { snippet: '光反应产生 ATP 和 NADPH。' };
+    apiMocks.search.mockResolvedValueOnce({ ok: true, value: [{ ...node('note_2', 3), name: '课堂', type: 'note', metadata }] });
+    useFinderStore.setState({ searchQuery: '课堂' });
+    await useFinderStore.getState().executeSearch();
+    expect(useFinderStore.getState().items[0]?.metadata).toEqual(metadata);
+  });
+
   it('applies Finder front-end sorting to search results', async () => {
     apiMocks.search.mockResolvedValue({
       ok: true,

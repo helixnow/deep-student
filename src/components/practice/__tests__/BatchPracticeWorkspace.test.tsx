@@ -1014,6 +1014,18 @@ it('normalizes mixed-case image roles and gates shared material answer images un
   expect(screen.queryByAltText('mat-ans.png')).toBeNull();
   expect(screen.queryByAltText('mat-src.png')).toBeNull();
 
+  const originals = screen.getAllByRole('button', { name: /原始试卷图片/ });
+  expect(originals).toHaveLength(2);
+  fireEvent.click(originals[1]!);
+  expect(await screen.findByAltText('page-scan.png')).toBeInTheDocument();
+  expect(requestedIds).not.toContain('img-a');
+  expect(requestedIds).not.toContain('m-img-s');
+  fireEvent.click(originals[1]!);
+  expect(screen.queryByAltText('page-scan.png')).toBeNull();
+  fireEvent.click(originals[0]!);
+  expect(await screen.findByAltText('mat-src.png')).toBeInTheDocument();
+  expect(requestedIds).not.toContain('m-img-a');
+
   unmount();
   requestedIds.length = 0;
   currentPayload = submittedAttempt('correct', {

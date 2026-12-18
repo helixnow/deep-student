@@ -25,6 +25,21 @@ describe('parseRetentionInsights', () => {
     expect(insights!.studyMsWeekAverage).toBe(60_000);
   });
 
+  it('averages only the last seven logical dates, including inactive days', () => {
+    const insights = parseRetentionInsights({
+      dailyReviews: [
+        { date: '2026-12-31', total: 2, studyMs: 600_000 },
+        { date: '2027-01-01', total: 1, studyMs: 210_000 },
+        { date: '2027-01-07', total: 1, studyMs: 70_000 },
+        { date: '2027-01-08', total: 1, studyMs: 80_000 },
+      ],
+      trueRetention: [],
+      memoryDistributions: { cards: 3 },
+    }, '2027-01-07');
+    expect(insights?.studyMsToday).toBe(70_000);
+    expect(insights?.studyMsWeekAverage).toBe(40_000);
+  });
+
   it('returns null for older backends without the new fields', () => {
     expect(parseRetentionInsights({ dailyReviews: [] }, '2026-10-05')).toBeNull();
     expect(parseRetentionInsights(null, '2026-10-05')).toBeNull();

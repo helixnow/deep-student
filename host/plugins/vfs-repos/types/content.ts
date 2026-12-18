@@ -185,6 +185,7 @@ export interface AttachmentProcessingAdapter {
   buildZipManifest(name: string, bytes: Uint8Array): string | null;
 }
 export interface AttachmentRepository {
+  readyForRead?(): Promise<void> | undefined;
   maxUploadSizeBytes(mimeType: string): number;
   isSupportedUploadType(name: string, mimeType: string): boolean;
   isSafeOriginalPath(blobsDir: string, path: string): boolean;
@@ -200,7 +201,8 @@ export interface AttachmentRepository {
   validateArchiveContent(name: string, mimeType: string, data: Uint8Array): void;
   readFileBounded(path: string, maxBytes: number): Uint8Array;
   getProcessingStatus(conn: SqlExecutor, attachmentId: string): [string | null, number | null, string[] | null];
-  getById(conn: SqlExecutor, id: string): VfsAttachment | null;
+  /** Resource IDs and sync aliases are opt-in for reads. Mutations must always address the original row. */
+  getById(conn: SqlExecutor, id: string, options?: { resolveAlias?: boolean }): VfsAttachment | null;
   resolveFileId(conn: SqlExecutor, rawId: string): string | null;
   list(conn: SqlExecutor, typeFilter: string | null, limit: number, offset: number): VfsAttachment[];
   getByHash(conn: SqlExecutor, contentHash: string): VfsAttachment | null;
@@ -210,8 +212,9 @@ export interface AttachmentRepository {
   /**
    * attachment_stage_executor.rs:1350-1362 原文读取：`COALESCE(r.data, '')`，不解码、不trim。
    * 缺失或已删除文件返回 null；资源缺失或无 data 返回 ''。SQL 错误原样抛出（不包装）。
+   * originalTextOnly 仅用于旧版纯文本附件，排除外部文件、路径和编码数据。
    */
-  getInlineDataWithConn(conn: SqlExecutor, fileId: string): string | null;
+  getInlineDataWithConn(conn: SqlExecutor, fileId: string, options?: { originalTextOnly?: boolean }): string | null;
   setFavorite(conn: SqlExecutor, attachmentId: string, favorite: boolean): void;
   purgeAttachment(conn: SqlExecutor, blobsDir: string, id: string): void;
   purgeAttachmentWithConn(conn: SqlExecutor, id: string): void;

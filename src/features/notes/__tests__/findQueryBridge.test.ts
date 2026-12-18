@@ -3,9 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   clearPendingNotesFindQueriesForTests,
   consumeNotesFindQuery,
+  consumeNotesFindRequest,
   NOTES_FIND_QUERY_EVENT,
   publishNotesFindQuery,
-} from '../findQueryBridge';
+} from '@/events/notesFindQuery';
 
 afterEach(clearPendingNotesFindQueriesForTests);
 
@@ -24,6 +25,12 @@ describe('notes find query delivery', () => {
     expect(consumeNotesFindQuery('note-a')).toBe('matrix');
     expect(consumeNotesFindQuery('note-a')).toBeNull();
     window.removeEventListener(NOTES_FIND_QUERY_EVENT, listener);
+  });
+
+  it('preserves read-first mode until the destination editor is ready', () => {
+    publishNotesFindQuery({ noteId: 'note-b', query: '  ATP ', readFirst: true });
+    expect(consumeNotesFindRequest('note-b')).toEqual({ noteId: 'note-b', query: 'ATP', readFirst: true });
+    expect(consumeNotesFindRequest('note-b')).toBeNull();
   });
 
   it('keeps independent pending queries scoped by note id', () => {

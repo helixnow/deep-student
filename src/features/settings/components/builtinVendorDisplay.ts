@@ -105,8 +105,9 @@ const BUILTIN_VENDOR_DISPLAY: Record<string, BuiltinVendorDisplaySpec> = {
     knownDefaultNames: ['OpenAI'],
     notesKey: 'settings:vendor_panel.builtin_notes.openai',
     englishNotes:
-      'Official OpenAI API. Current mainlines include gpt-5.6, gpt-5.5/pro, gpt-5.4/pro/mini/nano; full catalog also lists gpt-5.2/pro, gpt-5.1, gpt-5/pro/mini/nano, and o3-pro/o3/o4-mini. The o-series is being retired: o1/o3-mini/o4-mini on 2026-10-23, and o3/o3-pro on 2026-12-11. Responses is recommended as the default protocol.',
+      'Official OpenAI API. GPT-6.3 Astra supports image input, tool calling and five reasoning levels. Use the Responses API for tool workflows.',
     knownDefaultNotes: [
+      'Official OpenAI API. GPT-6.3 Astra supports image input, tool calling and five reasoning levels. Use the Responses API for tool workflows.',
       'Official OpenAI API. Current mainlines include gpt-5.6, gpt-5.5/pro, gpt-5.4/pro/mini/nano; full catalog also lists gpt-5.2/pro, gpt-5.1, gpt-5/pro/mini/nano, and o3-pro/o3/o4-mini. The o-series is being retired: o1/o3-mini/o4-mini on 2026-10-23, and o3/o3-pro on 2026-12-11. Responses is recommended as the default protocol.',
       'OpenAI 官方 API。当前主线包括 gpt-5.6、gpt-5.5/pro、gpt-5.4/pro/mini/nano；全部模型页仍列出 gpt-5.2/pro、gpt-5.1、gpt-5/pro/mini/nano，以及 o3-pro/o3/o4-mini。o 系列已进入退役期: o1/o3-mini/o4-mini 于 2026-10-23 关停，o3/o3-pro 于 2026-12-11 关停。默认协议建议使用 Responses。',
     ],

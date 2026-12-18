@@ -56,6 +56,7 @@ module.exports = {
     'package.json',
     'electron/**/*',
     'electron/.build/**/*',
+    '!electron/.build/dstu-desktop{,.exe}',
     '!electron/**/{tests,__tests__,__fixtures__,equivalence}/**',
     '!electron/scripts/**',
     '!electron/native/**',
@@ -125,6 +126,9 @@ module.exports = {
       const arch = context.arch === require('builder-util').Arch.arm64 ? 'arm64' : 'x86_64';
       require('./scripts/build-system-ocr.cjs')(
         path.join(resourcesDir, '..', 'MacOS', 'dstu-system-ocr'), arch);
+      require('./native/build-desktop.cjs')(path.join(resourcesDir, '..', 'MacOS', 'dstu-desktop'), arch);
+    } else if (context.electronPlatformName === 'win32') {
+      require('./native/build-desktop.cjs')(path.join(resourcesDir, 'dstu-desktop.exe'), 'x64');
     }
   },
   extraResources: [

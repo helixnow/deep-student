@@ -21,7 +21,14 @@ function kindOf(metadata: { isFile(): boolean; isDirectory(): boolean; isSymboli
 }
 
 export const nodeChatLocalFs: ChatLocalFs = {
-  zip: (bytes) => readZip(bytes),
+  zip(bytes): ChatZipArchive {
+    const archive = readZip(bytes);
+    return {
+      entryCount: archive.entries.length,
+      inspectByIndex: index => archive.inspectByIndex(index),
+      readByIndex: (index, maxBytes) => archive.read(archive.entries[index]!, { maxOutputLength: maxBytes + 1 }),
+    };
+  },
   homeIsUnderTest: (home) => isRealUserHomeUnderTest(home),
   platform: (globalThis as { process?: { platform?: string } }).process?.platform ?? 'linux',
   homeDir() {

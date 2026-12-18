@@ -1,3 +1,4 @@
+import { act, renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createEmptyExamReadiness,
@@ -6,7 +7,10 @@ import {
   saveExamHorizonConfig,
 } from '../sprintBridge';
 import {
+  closeDailySprint,
   getSprintLauncherSnapshot,
+  openDailySprint,
+  useSprintLauncherSnapshot,
   refreshSprintReadiness,
   resetSprintLauncherStoreForTest,
   updateSprintHorizonSettings,
@@ -29,6 +33,46 @@ describe('sprint readiness races', () => {
     resetSprintLauncherStoreForTest();
     vi.clearAllMocks();
     vi.mocked(fetchExamHorizonConfig).mockImplementation(async (id) => config(id!));
+  });
+
+  it('tracks launches and scope without polling the library when only the player is mounted', async () => {
+    vi.useFakeTimers();
+    vi.mocked(fetchExamReadiness).mockImplementation(async ({ spaceId }) => createEmptyExamReadiness(spaceId));
+    const player = renderHook(() => useSprintLauncherSnapshot({ readiness: false }));
+    try {
+      const scope = { spaceId: 'science', rootFolderId: 'folder', defaultDeckId: 'Physics' };
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('study-space:changed', { detail: scope }));
+        window.dispatchEvent(new Event('focus'));
+        await vi.advanceTimersByTimeAsync(250);
+        openDailySprint();
+      });
+      expect(fetchExamReadiness).not.toHaveBeenCalled();
+      expect(fetchExamHorizonConfig).not.toHaveBeenCalled();
+      expect(player.result.current.launchOptions).toMatchObject({
+        spaceId: 'science', rootFolderId: 'folder', defaultDeckIdOverride: 'Physics',
+      });
+      const hud = renderHook(() => useSprintLauncherSnapshot());
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(fetchExamReadiness).toHaveBeenCalledTimes(1);
+      expect(hud.result.current.readiness?.spaceId).toBe('science');
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(fetchExamReadiness).toHaveBeenCalledTimes(1);
+      await act(async () => { closeDailySprint(); });
+      expect(fetchExamReadiness).toHaveBeenCalledTimes(2);
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      hud.unmount();
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+      expect(fetchExamReadiness).toHaveBeenCalledTimes(2);
+      act(() => { openDailySprint(); closeDailySprint(); });
+      expect(fetchExamReadiness).toHaveBeenCalledTimes(2);
+    } finally {
+      player.unmount();
+      vi.useRealTimers();
+    }
   });
 
   it('clears the previous space while loading and ignores its late response', async () => {

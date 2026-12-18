@@ -4,7 +4,7 @@ import { utf8Encode } from '../../../platform/crypto/encoding.ts';
 import { decodeBase64Standard } from '../../../platform/util/base64-core.ts';
 import { compareUtf8 } from '../../../platform/util/portable.ts';
 import { dirname, join, resolve, sep } from '../../../platform/util/path.ts';
-import JSZip from 'jszip';
+import type JSZip from 'jszip';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import type { NoteFormat, NoteRevision } from '../../../../contracts/ipc/generated/L10-notes.ts';
 import type { VfsNote } from '../api.ts';
@@ -611,7 +611,9 @@ async function writeArchive(
   } catch (error) {
     filesystem(`创建导出目录失败: ${message(error)} (${parent})`);
   }
-  const zip = new JSZip();
+  // JSZip installs global polyfills. Load it only for archive I/O, never at mobile worker startup.
+  const { default: Zip } = await import('jszip');
+  const zip = new Zip();
   const noteIds = new Set(bundle.notes.map((note) => note.id));
   const hasVfsHierarchy = bundle.vfsFolders.mountedNoteIds.size > 0 || bundle.vfsFolders.allFolderPaths.length > 0;
   const legacyFolders = hasVfsHierarchy ? null : buildFolderPathsFlat(noteIds, bundle.preferences);
@@ -711,7 +713,9 @@ async function writeArchive(
     filesystem(`完成导出文件失败: ${message(error)}`);
   }
   try {
-    notesLocalRuntime().writeBytes(outputPath, bytes);
+    const runtime = notesLocalRuntime();
+    if (runtime.writeDurableFile) await runtime.writeDurableFile(outputPath, bytes);
+    else runtime.writeBytes(outputPath, bytes);
   } catch (error) {
     filesystem(`创建导出文件失败: ${message(error)} (${outputPath})`);
   }

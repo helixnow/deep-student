@@ -30,6 +30,15 @@ describe('localized approval descriptions', () => {
     );
   });
 
+  it('shows the observed labels for native actions, with references as a fallback', () => {
+    const args = { kind: 'press', target: 'w1', control: 2, name: 'Untrusted text' };
+    const label = { window: 'Editor', control: 'Apply' };
+    expect(getLocalizedApprovalDescription('builtin-desktop_act', args, '', translator(en), label))
+      .toBe('Press control Apply in window Editor');
+    expect(getLocalizedApprovalDescription('builtin-desktop_act', args, '', translator(zh as typeof en)))
+      .toBe('按下窗口 w1 中的控件 2');
+  });
+
   it('does not expose the Chinese backend fallback in an English UI', () => {
     const description = getLocalizedApprovalDescription(
       'builtin-skill_set_enabled',

@@ -4,20 +4,20 @@
  * 发布接口（`api.ts` 的 `loadAgentsInstructions` / `readAgentsMdFile`、workspace 人设文件命令）
  * 与附件落盘（`attachment-stage.ts`）都是同步形状，移动端没有同步文件 API，因此这一层用端口隔离：
  * 桌面入口 `index.ts` 注入 `node:fs` / `node:os` 实现（`local-fs.node.ts`），移动端入口
- * `mobile.ts` 不注入——缺省端口没有本地文件系统，上述能力按“不可用”降级（AGENTS.md 发现返回 null、
- * 附件暂存报错），其余会话/消息能力不受影响。
+ * `mobile.ts` 接入 OPFS 的同步文件视图，ZIP 解包仍单独依赖可选的归档端口。
  *
  * 端口方法语义与 Node 同名函数一致（不包装错误），调用方保留原有的 `ioMessage` 文案与
  * `try/catch` 分支。已经异步的路径（`ctx.files`）不使用这里。
  */
 import type { FileKind } from '../../../platform/files/api.ts';
-import type { ZipEntryInfo, ZipIndexEntry, ZipReadOptions } from '../../../platform/util/zip.ts';
+import type { ZipIndexEntry } from '../../../platform/util/zip.ts';
 
-/** ZIP 索引面（`readZip` 的子集）：移动端不注入，缺省端口没有该能力。 */
+// Both readers expose metadata before decompression and select by index even for repeated names.
+export type ChatZipEntry = Pick<ZipIndexEntry, 'name' | 'size' | 'compressedSize' | 'isDirectory' | 'unixMode' | 'enclosedName'>;
 export interface ChatZipArchive {
-  readonly entries: readonly ZipEntryInfo[];
-  inspectByIndex(index: number): ZipIndexEntry;
-  read(entry: ZipEntryInfo, options?: ZipReadOptions): Uint8Array;
+  readonly entryCount: number;
+  inspectByIndex(index: number): ChatZipEntry;
+  readByIndex(index: number, maxBytes: number): Uint8Array;
 }
 export type ChatZipArchiveFactory = (bytes: Uint8Array) => ChatZipArchive;
 
@@ -41,6 +41,10 @@ export interface LocalWriteHandle {
 }
 
 export interface ChatLocalFs {
+  /** Mobile file reads share the in-progress OPFS index built at startup. */
+  readyForAttachments?(): Promise<void>;
+  /** Wait for this specific staged file or directory, including a concurrent writer's result. */
+  waitForWrite?(path: string): Promise<void>;
   /** 运行平台名（`process.platform` 的同值）；决定 Windows 专有路径分支。 */
   readonly platform: string;
   /** `os.homedir()`；取不到时为空串。 */
@@ -57,24 +61,21 @@ export interface ChatLocalFs {
   readBytes(path: string): Uint8Array;
   openRead(path: string): LocalReadHandle;
   /** `openSync(path, 'wx')`：目标已存在时报错。 */
-  openExclusive(path: string): LocalWriteHandle;
+  openExclusive(path: string, expectedSize: number): LocalWriteHandle;
   /** `mkdir -p`。 */
   mkdirp(path: string): void;
   /** `mkdirSync(path)`：已存在返回 false（`EEXIST`），其他失败抛出。 */
   mkdirExclusive(path: string): boolean;
   /** `writeFileSync`：失败时返回 false（调用方本就丢弃错误）。 */
   writeTextIgnoring(path: string, text: string): boolean;
-  /** `writeFileSync`：失败抛出。 */
-  writeText(path: string, text: string): void;
+  /** 移动端等待 OPFS 写入结果，桌面端同步写入。 */
+  writeText(path: string, text: string): void | Promise<void>;
   unlink(path: string): void;
   /** `rmSync(path, { force: true })`：不存在时不报错。 */
   removeForce(path: string): void;
   /** `rmSync(path, { recursive: true, force: true })`。 */
-  removeDirForce(path: string): void;
-  /**
-   * `readZip(bytes)`（F4 ZIP 解析，`node:zlib`）：附件归档扫描/解包需要。移动端不注入 →
-   * `undefined`，调用方按“本地文件系统不可用”报错。
-   */
+  removeDirForce(path: string): void | Promise<void>;
+  /** 附件归档扫描和解包。 */
   zip?(bytes: Uint8Array): ChatZipArchive;
   /** `isRealUserHomeUnderTest(home)`：Vitest 进程不得读取真实用户 home 里的 AGENTS.md。 */
   homeIsUnderTest?(home: string): boolean;
@@ -87,7 +88,7 @@ export class LocalFsUnavailableError extends Error {
   }
 }
 
-/** 缺省端口：没有本地文件系统（移动端 / 未注入）。 */
+/** 缺省端口：未注入本地文件系统实现。 */
 const unavailable: ChatLocalFs = {
   platform: (globalThis as { process?: { platform?: string } }).process?.platform ?? 'linux',
   homeDir: () => '',

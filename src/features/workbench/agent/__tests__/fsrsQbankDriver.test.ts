@@ -2,6 +2,7 @@
  * R1-15 — appendToQueue 铁律 + qbank 刷新守卫
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { addTypedEventListener } from '@/events/registry';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async () => []),
@@ -23,6 +24,7 @@ import { agentFlashMany } from '../visuals/agentFlash';
 import {
   FSRS_LIBRARY_REFRESH_EVENT,
   FSRS_STATS_REFRESH_EVENT,
+  subscribeFlashcardsDueRefresh,
 } from '@/features/flashcards/events';
 import {
   __resetQbankDriverForTests,
@@ -435,6 +437,42 @@ describe('appendToQueue 铁律（R1-15）', () => {
       lastSuspended: null,
     });
     expect(useFsrsReviewStore.getState().queue[1]?.suspended).toBe(false);
+  });
+
+  it('今日页面接收导入通知时只由订阅者刷新一次队列', () => {
+    const original = useFsrsReviewStore.getState().loadDue;
+    const loadDue = vi.fn(async () => true);
+    const unsubscribe = subscribeFlashcardsDueRefresh(loadDue);
+    useFsrsReviewStore.setState({ screen: 'today', loadDue });
+    try {
+      handleFsrsDomainChange({ source: 'user', action: 'import', entityIds: ['a'] });
+      expect(loadDue).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+      useFsrsReviewStore.setState({ loadDue: original });
+    }
+  });
+
+  it('批量导入只同步库和统计，不逐张触发高亮', () => {
+    const onLibrary = vi.fn();
+    const onStats = vi.fn();
+    useFsrsReviewStore.setState({ screen: 'library' });
+    vi.mocked(agentFlashMany).mockClear();
+    const stopLibrary = addTypedEventListener(FSRS_LIBRARY_REFRESH_EVENT, (_, event) => onLibrary(event));
+    const stopStats = addTypedEventListener(FSRS_STATS_REFRESH_EVENT, onStats);
+    try {
+      handleFsrsDomainChange({
+        source: 'user', action: 'import',
+        entityIds: Array.from({ length: 21_788 }, (_, index) => 'card-' + index),
+      });
+      expect(onLibrary).toHaveBeenCalledTimes(1);
+      expect(onLibrary.mock.calls[0]?.[0].detail).toEqual({ reason: 'import' });
+      expect(onStats).toHaveBeenCalledTimes(1);
+      expect(agentFlashMany).not.toHaveBeenCalled();
+    } finally {
+      stopLibrary();
+      stopStats();
+    }
   });
 
   it('Agent 复习写入同时通知库和统计视图刷新', () => {

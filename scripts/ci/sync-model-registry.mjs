@@ -109,6 +109,9 @@ if (Array.isArray(registry.records)) {
         ensure(model.capabilities.max_context_tokens === null || Number.isFinite(model.capabilities.max_context_tokens),
           `${modelPath}.capabilities.max_context_tokens`,
           'max_context_tokens should be number | null');
+        ensure(model.capabilities.max_input_tokens == null || Number.isFinite(model.capabilities.max_input_tokens),
+          `${modelPath}.capabilities.max_input_tokens`,
+          'max_input_tokens should be number | null');
         ensure(model.capabilities.max_output_tokens === null || Number.isFinite(model.capabilities.max_output_tokens),
           `${modelPath}.capabilities.max_output_tokens`,
           'max_output_tokens should be number | null');
@@ -136,7 +139,7 @@ if (Array.isArray(registry.records)) {
       }
 
       if (typeof model.model_id === 'string') {
-        const key = toLower(model.model_id);
+        const key = JSON.stringify([toLower(model.provider_scope ?? ''), toLower(model.model_id)]);
         if (modelIdSet.has(key)) {
           addWarning(`${modelPath}.model_id`, `重复模型ID "${model.model_id}"，已有于 ${modelIdSet.get(key)}`);
         } else {

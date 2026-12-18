@@ -550,10 +550,10 @@ export function parseQuestionImages(value: unknown): QuestionImage[] {
     throw qbankFailure('INVALID_ARGS', 'images 必须是结构化附件数组', '每项至少包含非空字符串 id；只有显式空数组才表示清空图片');
   }
   return value.map((image, index) => {
-    if (!isRecord(image)) throw qbankFailure('INVALID_ARGS', `images[${index}] 必须是对象`, '每项格式为 {id,name?,mime?,hash?}');
-    const unknown = Object.keys(image).find(key => key !== 'id' && key !== 'name' && key !== 'mime' && key !== 'hash');
+    if (!isRecord(image)) throw qbankFailure('INVALID_ARGS', `images[${index}] 必须是对象`, '每项格式为 {id,name?,mime?,hash?,role?}');
+    const unknown = Object.keys(image).find(key => key !== 'id' && key !== 'name' && key !== 'mime' && key !== 'hash' && key !== 'role');
     if (unknown !== undefined) {
-      throw qbankFailure('INVALID_ARGS', `images[${index}] 包含未知字段 ${unknown}`, '每项仅允许 {id,name?,mime?,hash?}');
+      throw qbankFailure('INVALID_ARGS', `images[${index}] 包含未知字段 ${unknown}`, '每项仅允许 {id,name?,mime?,hash?,role?}');
     }
     const id = trimmedString(image.id);
     if (id === null) {
@@ -567,31 +567,52 @@ export function parseQuestionImages(value: unknown): QuestionImage[] {
       }
       return text;
     };
-    return { id, name: optional('name', ''), mime: optional('mime', 'image/png'), hash: optional('hash', '') };
+    const role = image.role == null ? undefined : optional('role', '').trim().toLowerCase();
+    if (role !== undefined && !['question', 'material', 'option', 'source', 'answer'].includes(role)) {
+      throw qbankFailure('INVALID_ARGS', `images[${index}].role 不是有效的图片用途`,
+        '请选择 question、material、option、source 或 answer');
+    }
+    return { id, name: optional('name', ''), mime: optional('mime', ''), hash: optional('hash', ''), role };
   });
 }
 
-export interface ImageFileResolver {
-  resolveFileId(rawId: string): string | null;
-  getById(fileId: string): { id: string; blobHash?: string; mimeType: string; name: string; deletedAt?: string } | null;
-}
+export type ImageFileResolver = (id: string) => {
+  id: string; blobHash?: string; contentHash: string; mimeType: string; name: string; deletedAt?: string;
+} | null;
 
-/** qbank_executor.rs:1344 `normalize_question_image_ids`: `res_*` resource ids → files primary keys. */
-export function normalizeQuestionImageIds(resolver: ImageFileResolver | null, images: QuestionImage[]): void {
-  if (!images.some(image => image.id.startsWith('res_'))) return;
-  if (resolver === null) return;
+/** 附件以本地文件记录为准。整组更新时保留原图的用途，避免把旧答案改成题干图。 */
+export function normalizeQuestionImageIds(
+  resolve: ImageFileResolver | null, images: QuestionImage[], previous: readonly QuestionImage[] = [],
+): void {
+  const prior = new Map(previous.map(image => [image.id, image]));
+  const seen = new Set<string>();
   images.forEach((image, index) => {
-    if (!image.id.startsWith('res_')) return;
-    const fileId = resolver.resolveFileId(image.id);
-    const record = fileId === null ? null : resolver.getById(fileId);
-    if (record === null || record.deletedAt != null) {
-      throw qbankFailure('INVALID_ARGS', `images[${index}].id=${image.id} 不是可加载的图片文件`,
-        '该资源未关联图片文件；用 attachment_list 取 att_/file_ 开头的附件 ID 后重试');
+    const rawId = image.id;
+    const old = prior.get(rawId);
+    // DOCX 等导入的 img_ 引用只存储在题目或材料中，没有对应的 files 行。
+    if (rawId.startsWith('img_')) {
+      if (!old?.hash) throw qbankFailure('INVALID_ARGS', `images[${index}] 不是本题已有的原图`,
+        '保留本题原有的 img_ 图片，新增图片请使用已上传的附件 ID');
+      image.hash = old.hash;
+    } else if (resolve !== null) {
+      const record = resolve(rawId);
+      if (!record || record.deletedAt != null || !record.mimeType.toLowerCase().startsWith('image/')) {
+        throw qbankFailure('INVALID_ARGS', `images[${index}].id=${rawId} 不是可加载的图片文件`,
+          '请用 attachment_list 选择未删除的图片附件 ID');
+      }
+      image.id = record.id;
+      image.hash = record.blobHash || record.contentHash || image.hash;
+      image.mime = record.mimeType;
+      if (!rustTrim(image.name)) image.name = record.name;
     }
-    image.id = record.id;
-    if (record.blobHash !== undefined && record.blobHash !== '') image.hash = record.blobHash;
-    if (record.mimeType.startsWith('image/')) image.mime = record.mimeType;
-    if (rustTrim(image.name) === '') image.name = record.name;
+    if (seen.has(image.id)) {
+      throw qbankFailure('INVALID_ARGS', `images[${index}] 重复引用了同一张图片`, '每张图片只保留一个用途');
+    }
+    seen.add(image.id);
+    const original = old ?? prior.get(image.id);
+    image.name ||= original?.name || image.id;
+    image.mime ||= original?.mime || 'image/png';
+    image.role ??= original?.role || 'question';
   });
 }
 
