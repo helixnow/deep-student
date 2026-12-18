@@ -44,6 +44,7 @@ import {
   BracketsSquare,
   BracketsCurly,
   Highlighter,
+  EyeSlash,
   ChatTeardropText,
   TreeStructure,
   FileCode,
@@ -75,6 +76,7 @@ import './MobileEditorToolbar.css';
 export type MobileEditorToolbarSelectionActions = {
   onHighlight?: () => void;
   onCloze?: () => void;
+  onRecall?: () => void;
   onAskAi?: () => void;
   onQuoteToChat?: () => void;
   onExcerptToMindmap?: () => void;
@@ -286,11 +288,11 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   );
 
   useEffect(() => {
-    if (!visible) setInsertOpen(false);
+    if (!visible) { setInsertOpen(false); setExpanded(false); }
   }, [visible]);
 
   useEventRegistry(
-    insertOpen
+    expanded
       ? [
           {
             target: 'document',
@@ -309,7 +311,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
           },
         ]
       : [],
-    [insertOpen],
+    [expanded],
   );
 
   const readStabilizedBottomOffset = useCallback((): number => {
@@ -401,6 +403,16 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
                 isSelectionAction: true,
               },
             ]
+          : []),
+        ...(resolvedSelectionActions?.onRecall && (commands.isActionActive?.('highlight') || commands.isActionActive?.('cloze'))
+          ? [{
+              id: 'recall',
+              labelKey: 'notes:selection.recall',
+              defaultLabel: '遮住自测',
+              icon: <EyeSlash size={18} aria-hidden />,
+              onAction: resolvedSelectionActions.onRecall,
+              isSelectionAction: true,
+            }]
           : []),
         ...(resolvedSelectionActions?.onAskAi
           ? [
@@ -848,7 +860,8 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
       icon: <DotsThreeOutline size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
       onAction: commands.openSlash,
     },
-    ...layoutInsertSpecs.flatMap(({ id, command, defaultLabel, icon }) =>
+  ];
+  const layoutItems: ToolbarItem[] = layoutInsertSpecs.flatMap(({ id, command, defaultLabel, icon }) =>
       commands[command]
         ? [
             {
@@ -860,8 +873,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
             },
           ]
         : [],
-    ),
-  ];
+    );
 
   const toolbarLabel = tr('notes:mobileToolbar.label', '移动端编辑工具条');
   const insertLabel = tr('notes:mobileToolbar.insert', '插入');
@@ -899,6 +911,14 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
       </DsButton>
     );
   };
+
+  const renderInsertButton = (item: ToolbarItem) => renderButton(item, {
+    onClick: () => {
+      item.onAction();
+      setInsertOpen(false);
+      setExpanded(false);
+    },
+  });
 
   if (typeof document === 'undefined') return null;
 
@@ -944,14 +964,14 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
           aria-label={insertLabel}
           data-testid="mobile-editor-toolbar-insert-row"
         >
-          {insertItems.map((item) =>
-            renderButton(item, {
-              onClick: () => {
-                item.onAction();
-                setInsertOpen(false);
-                setExpanded(false);
-              },
-            }),
+          {insertItems.map(renderInsertButton)}
+          {layoutItems.length > 0 && (
+            <details className="mobile-editor-toolbar__layouts">
+              <summary onMouseDown={preventFocusSteal}>
+                {tr('notes:mobileToolbar.layouts', '分栏与模板')}
+              </summary>
+              {layoutItems.map(renderInsertButton)}
+            </details>
           )}
         </div>
       )}
@@ -972,6 +992,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
           }}
         >
           <Plus size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />
+          <span>{insertLabel}</span>
         </DsButton>
         <div
           className="mobile-editor-toolbar__scroller scrollbar-none min-w-0 flex-1 overflow-x-auto"
@@ -1007,6 +1028,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
             }}
           >
             {expanded ? <CaretDown size={ICON_SIZE} aria-hidden /> : <CaretUp size={ICON_SIZE} aria-hidden />}
+            <span>{expanded ? tr('notes:mobileToolbar.fold', '收起') : tr('notes:mobileToolbar.format', '格式')}</span>
           </DsButton>
           {showDismissKeyboard && (
             <DsButton

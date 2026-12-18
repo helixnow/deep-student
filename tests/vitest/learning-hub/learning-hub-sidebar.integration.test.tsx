@@ -94,7 +94,7 @@ vi.mock('@/features/learning-hub/stores/finderStore', () => {
     DEFAULT_FINDER_HOST_ID: 'default',
   };
 });
-vi.mock('@/features/learning-hub/stores/recentStore', () => ({
+vi.mock('@/shared/recentStore', () => ({
   useRecentStore: (selector: (state: { addRecent: typeof sidebarMocks.addRecent }) => unknown) => selector({ addRecent: sidebarMocks.addRecent }),
 }));
 vi.mock('@/features/learning-hub/LearningHubNavigationContext', () => ({ useLearningHubNavigationSafe: () => null }));

@@ -91,7 +91,7 @@ import { useAIReview } from './aiReview';
 import { aiReviewSessionKey, storeAIReviewSession } from './aiReviewModel';
 import { fullDocumentRecoveryStore } from './fullDocument';
 import { noteHostCoordinator } from './noteHostCoordinator';
-import { publishNotesFindQuery, clearPendingNotesFindQueriesForTests } from './findQueryBridge';
+import { publishNotesFindQuery, clearPendingNotesFindQueriesForTests } from '@/shared/notes/findQueryBridge';
 
 beforeEach(() => {
   vi.clearAllMocks();

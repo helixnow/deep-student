@@ -146,8 +146,8 @@ export {
   NOTES_FIND_QUERY_EVENT,
   publishNotesFindQuery,
   consumeNotesFindQuery,
-} from './findQueryBridge';
-export type { NotesFindQuery } from './findQueryBridge';
+} from '@/shared/notes/findQueryBridge';
+export type { NotesFindQuery } from '@/shared/notes/findQueryBridge';
 export {
   NOTES_HEADING_TARGET_EVENT,
   publishNotesHeadingTarget,

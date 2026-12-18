@@ -69,7 +69,7 @@ import { NotesSaveIndicator } from './components/NotesSaveIndicator';
 import { NotesTemplatePanel } from './components/NotesTemplatePanel';
 import { NOTES_ACTIVE_HEADING_EVENT, normalizeActiveHeadingText, type NotesActiveHeadingDetail } from '@/shared/notes/outlineActiveHeadingBridge';
 import { CREATE_FROM_WIKILINK_EVENT, createNoteFromWikilinkTitle, parseCreateFromWikilinkEvent, refreshWikilinksAfterCreate } from './createFromWikilink';
-import { consumeNotesFindQuery, NOTES_FIND_QUERY_EVENT, type NotesFindQuery } from './findQueryBridge';
+import { consumeNotesFindRequest, NOTES_FIND_QUERY_EVENT, type NotesFindQuery } from '@/shared/notes/findQueryBridge';
 import { createFullDocumentApi, type FullDocumentApi, type FullDocumentSearchApi, type FullDocumentViewHost } from './fullDocument';
 import { generateCardsFromNote, readNoteMarkdown } from './generateCardsFromNote';
 import { consumeNotesHeadingTarget, NOTES_HEADING_TARGET_EVENT, notesHeadingTargetMatches, type NotesHeadingTarget } from './headingTargetBridge';
@@ -340,6 +340,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   const [selectedCharCount, setSelectedCharCount] = useState(0);
   const [bannerQueueExpanded, setBannerQueueExpanded] = useState(false);
   const [isFindReplaceOpen, setIsFindReplaceOpen] = useState(false);
+  const [findReadFirst, setFindReadFirst] = useState(false);
   const [findInitialQuery, setFindInitialQuery] = useState('');
   const [charCount, setCharCount] = useState<number | undefined>(undefined);
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
@@ -504,6 +505,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     setTemplateMenuOpen(false);
     setIsFindReplaceOpen(false);
     setFindInitialQuery('');
+    setFindReadFirst(false);
     setInlineCopilotOpen(false);
     setInlineCopilotContext({ selectedText: '' });
     setActiveRecallOpen(false);
@@ -571,7 +573,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   }, [pageActionsOpen]);
 
   const [shellInViewport, setShellInViewport] = useState(true);
-  const wantsMobileToolbar = isTouchEditingSurface && !effectiveReadOnly && !sourceMode && !!editorApi && !suppressMobileToolbar && shellInViewport;
+  const wantsMobileToolbar = isTouchEditingSurface && !isFindReplaceOpen && !activeRecallOpen && !effectiveReadOnly && !sourceMode && !!editorApi && !suppressMobileToolbar && shellInViewport;
   const mobileToolbarOwner = useSyncExternalStore(subscribeMobileToolbarOwner, getMobileToolbarOwner);
   useEffect(() => {
     if (!wantsMobileToolbar) return undefined;
@@ -610,11 +612,45 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     return () => { shell.removeEventListener('focusin', claim); shell.removeEventListener('pointerdown', claim); };
   }, [wantsMobileToolbar, mobileToolbarInstanceId]);
 
+  const resolveSelectionEditorState = useCallback((arg?: unknown): EditorState | null => {
+    if (arg && typeof arg === 'object') {
+      if ('selection' in arg && 'doc' in arg) return arg as EditorState;
+      if ('state' in arg && (arg as { state?: unknown }).state) {
+        const candidate = (arg as { state: unknown }).state;
+        if (candidate && typeof candidate === 'object' && 'selection' in candidate && 'doc' in candidate) {
+          return candidate as EditorState;
+        }
+      }
+      if ('get' in arg && typeof (arg as { get: unknown }).get === 'function') {
+        try {
+          const view = (arg as { get: (k: unknown) => { state?: EditorState } | undefined }).get(editorViewCtx);
+          if (view?.state) return view.state;
+        } catch { /* ignore */ }
+      }
+    }
+    try {
+      const view = editorApi?.getCrepe?.()?.editor.ctx.get(editorViewCtx);
+      return view && !view.isDestroyed ? view.state : null;
+    } catch {
+      return null;
+    }
+  }, [editorApi]);
+
+  const openLocalFind = useCallback(() => {
+    const selection = resolveSelectionEditorState();
+    const range = selection?.selection;
+    const text = selection && range && !range.empty && range.to - range.from <= 256
+      ? selection.doc.textBetween(range.from, range.to, '\n').trim() : '';
+    setFindReadFirst(false);
+    setFindInitialQuery(text.includes('\n') ? '' : text);
+    activateAuxiliaryBar('findReplace');
+  }, [activateAuxiliaryBar, resolveSelectionEditorState]);
+
   const mobileCommands = buildMobileEditorCommands(editorApi, {
     noteId,
     enableGenerateCards: true,
     noteTitle: initialTitle,
-    openFind: () => activateAuxiliaryBar('findReplace'),
+    openFind: openLocalFind,
   });
 
   // ── 笔记工具动作（模板 / 制卡 / 导图 / 讲义回写） ──
@@ -1023,30 +1059,6 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     showGlobalNotification('success', t('notes:selection.excerptToMindmapSent', '已发送摘录到思维导图'));
   }, [editorApi, noteId, initialTitle, resolveSelectionHeading, t]);
 
-  const resolveSelectionEditorState = useCallback((arg?: unknown): EditorState | null => {
-    if (arg && typeof arg === 'object') {
-      if ('selection' in arg && 'doc' in arg) return arg as EditorState;
-      if ('state' in arg && (arg as { state?: unknown }).state) {
-        const candidate = (arg as { state: unknown }).state;
-        if (candidate && typeof candidate === 'object' && 'selection' in candidate && 'doc' in candidate) {
-          return candidate as EditorState;
-        }
-      }
-      if ('get' in arg && typeof (arg as { get: unknown }).get === 'function') {
-        try {
-          const view = (arg as { get: (k: unknown) => { state?: EditorState } | undefined }).get(editorViewCtx);
-          if (view?.state) return view.state;
-        } catch { /* ignore */ }
-      }
-    }
-    try {
-      const view = editorApi?.getCrepe?.()?.editor.ctx.get(editorViewCtx);
-      return view && !view.isDestroyed ? view.state : null;
-    } catch {
-      return null;
-    }
-  }, [editorApi]);
-
   const resolveCurrentSelectedText = useCallback((): string => {
     try {
       const view = editorApi?.getCrepe?.()?.editor.ctx.get(editorViewCtx);
@@ -1178,6 +1190,15 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     }
   }, [conflict, editorApi, initialTitle, noteId, save, t]);
 
+  const blockType = formattingState.multiBlock ? 'label'
+    : formattingState.h1 ? 'heading1' : formattingState.h2 ? 'heading2'
+    : formattingState.h3 ? 'heading3' : formattingState.h4 ? 'heading4'
+    : formattingState.h5 ? 'heading5' : formattingState.h6 ? 'heading6'
+    : formattingState.task ? 'taskList' : formattingState.bullet ? 'bulletList'
+    : formattingState.ordered ? 'orderedList' : formattingState.codeBlock ? 'codeBlock'
+    : formattingState.callout ? 'callout' : formattingState.toggle ? 'toggle'
+    : formattingState.quote ? 'quote' : 'paragraph';
+
   const selectionActions = useMemo<CrepeSelectionAction[]>(() => {
     if (!noteId) return [];
     const highlightAction = {
@@ -1207,6 +1228,18 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       clozeAction as CrepeSelectionAction,
     ];
     if (!effectiveReadOnly) {
+      actions.unshift({
+        key: 'block-type',
+        label: t(`notes:blockMenu.${blockType}`, '正文'),
+        icon: '<svg viewBox="0 0 16 16" fill="none"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.5"/></svg>',
+        run: () => editorApi?.openBlockMenuAtSelection?.(),
+      });
+      actions.push({
+        key: 'recall',
+        label: t('notes:selection.recall', '遮住自测'),
+        icon: '<svg viewBox="0 0 24 24" fill="none"><path d="M3 4l18 16M8 6C5 7 3 10 2 12c4 6 9 7 14 5M11 5c5 0 9 3 11 7l-3 3" stroke="currentColor" stroke-width="2"/></svg>',
+        run: () => activateAuxiliaryBar('activeRecall'),
+      });
       actions.push({
         key: 'inline-copilot',
         label: t('notes:inlineCopilot.trigger', 'AI 微指令'),
@@ -1220,7 +1253,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       { key: 'excerpt-to-mindmap', label: t('notes:selection.excerptToMindmap', '摘录到导图'), icon: EXCERPT_TO_MINDMAP_ICON, run: handleSelectionExcerptToMindmap },
     );
     return actions;
-  }, [noteId, effectiveReadOnly, resolveSelectionEditorState, handleSelectionHighlight, handleSelectionCloze, openInlineCopilot, handleSelectionAskAi, handleSelectionAddAsContext, handleSelectionExcerptToMindmap, t]);
+  }, [noteId, editorApi, blockType, activateAuxiliaryBar, effectiveReadOnly, resolveSelectionEditorState, handleSelectionHighlight, handleSelectionCloze, openInlineCopilot, handleSelectionAskAi, handleSelectionAddAsContext, handleSelectionExcerptToMindmap, t]);
 
   const hasMobileSelection = selectedCharCount > 0 || Boolean(noteSelection.isVisible && noteSelection.selectedText.trim());
   const mobileSelectionActions = useMemo<MobileEditorToolbarSelectionActions | undefined>(() => {
@@ -1228,6 +1261,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     return {
       onHighlight: handleSelectionHighlight,
       onCloze: handleSelectionCloze,
+      onRecall: () => activateAuxiliaryBar('activeRecall'),
       onAskAi: () => {
         const text = resolveCurrentSelectedText();
         if (text) handleSelectionAskAi(text);
@@ -1241,7 +1275,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         if (text) handleSelectionExcerptToMindmap(text);
       },
     };
-  }, [noteId, handleSelectionHighlight, handleSelectionCloze, resolveCurrentSelectedText, handleSelectionAskAi, handleSelectionAddAsContext, handleSelectionExcerptToMindmap]);
+  }, [activateAuxiliaryBar, noteId, handleSelectionHighlight, handleSelectionCloze, resolveCurrentSelectedText, handleSelectionAskAi, handleSelectionAddAsContext, handleSelectionExcerptToMindmap]);
 
   // ── 原位 AI 微指令、主动回忆遮罩、课堂录音与双链光标插入监听 ──
   useEffect(() => {
@@ -1354,29 +1388,26 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
 
   // ── 查找、定位、Wikilink 与拖放监听 ──
   useEffect(() => {
-    const onFindQuery = (event: Event) => {
-      const detail = (event as CustomEvent<Partial<NotesFindQuery>>).detail;
-      if (!detail?.query || (detail.noteId && detail.noteId !== noteId)) return;
-      const query = detail.noteId ? (consumeNotesFindQuery(detail.noteId) ?? detail.query) : detail.query;
-      setFindInitialQuery(query);
+    if (!isActive || !noteId) return;
+    const showQuery = ({ query, readFirst }: NotesFindQuery) => {
       if (sourceModeRef.current) {
         openSourceSearchWithQuery(query);
         return;
       }
+      setFindReadFirst(Boolean(readFirst));
+      setFindInitialQuery(query);
       activateAuxiliaryBar('findReplace');
     };
+    const onFindQuery = (event: Event) => {
+      const detail = (event as CustomEvent<NotesFindQuery>).detail;
+      if (!detail?.query || (detail.noteId && detail.noteId !== noteId)) return;
+      showQuery(consumeNotesFindRequest(noteId) ?? detail);
+    };
     const unlisten = registerEventEntries([{ target: 'window', type: NOTES_FIND_QUERY_EVENT, listener: onFindQuery }]);
-    const pending = consumeNotesFindQuery(noteId);
-    if (pending) {
-      setFindInitialQuery(pending);
-      if (sourceModeRef.current) {
-        openSourceSearchWithQuery(pending);
-      } else {
-        activateAuxiliaryBar('findReplace');
-      }
-    }
+    const pending = consumeNotesFindRequest(noteId);
+    if (pending) showQuery(pending);
     return unlisten;
-  }, [activateAuxiliaryBar, noteId, openSourceSearchWithQuery]);
+  }, [activateAuxiliaryBar, isActive, noteId, openSourceSearchWithQuery]);
 
   useEffect(() => {
     const container = dropZoneRef.current;
@@ -1554,7 +1585,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           const input = findReplaceContainerRef.current?.querySelector('input');
           if (input instanceof HTMLInputElement) { input.focus(); input.select(); }
         } else {
-          activateAuxiliaryBar('findReplace');
+          openLocalFind();
         }
         return;
       }
@@ -1572,7 +1603,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     };
     return registerEventEntries([{ target: 'document', type: 'keydown', listener: handleKeyDown }]);
   }, [
-    activateAuxiliaryBar, handleManualSave, isComposingRef, effectiveReadOnly, t,
+    openLocalFind, handleManualSave, isComposingRef, effectiveReadOnly, t,
     isFindReplaceOpen, findInitialQuery, openSourceSearchWithQuery,
     inlineCopilotOpen, openInlineCopilot, editorApi,
     toggleFocusMode, focusModeRef, handleToggleSourceMode,
@@ -1580,8 +1611,8 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
 
   const handleFindReplaceClose = useCallback(() => {
     setIsFindReplaceOpen(false);
-    editorApi?.focus();
-  }, [editorApi]);
+    if (!isTouchEditingSurface && !findReadFirst) editorApi?.focus();
+  }, [editorApi, findReadFirst, isTouchEditingSurface]);
 
   const { isDragging: isDraggingOver } = useTauriDragAndDrop({
     dropZoneRef,
@@ -1954,7 +1985,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   }, []);
 
   const scheduleRememberedScrollRestore = useCallback((targetNoteId: string | undefined) => {
-    if (!targetNoteId) return;
+    if (!targetNoteId || findReplaceContainerRef.current?.querySelector('[role="search"]')) return;
     if (Date.now() - explicitNavAtRef.current < 400) return;
     const savedTop = getRememberedNoteScrollPosition(targetNoteId);
     if (savedTop === undefined || savedTop <= 0) return;
@@ -1991,6 +2022,13 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     prevIsActiveRef.current = isActive;
     if (!noteId) return;
     if (wasActive && !isActive) {
+      // A swipe/back can leave the editor mounted. Read the live document before
+      // the delayed Markdown callback so the library sees the last edit.
+      if (!effectiveReadOnly && (isCurrentNoteDirty() || isComposingRef.current)) {
+        void flushNoteDraftRef.current(noteId).catch((error) => {
+          showGlobalNotification('error', getErrorMessage(error));
+        });
+      }
       const top = scrollViewportRef.current?.scrollTop ?? 0;
       if (top > 0) rememberNoteScrollPosition(noteId, top);
       cancelPendingScrollRestore();
@@ -1999,7 +2037,8 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     if (!wasActive && isActive) {
       scheduleRememberedScrollRestore(noteId);
     }
-  }, [isActive, noteId, cancelPendingScrollRestore, scheduleRememberedScrollRestore]);
+  }, [isActive, noteId, cancelPendingScrollRestore, scheduleRememberedScrollRestore,
+    effectiveReadOnly, isCurrentNoteDirty, isComposingRef, flushNoteDraftRef]);
 
   // Restore saved scrollTop when a previously viewed note remounts and its editor becomes ready.
   useEffect(() => {
@@ -2184,7 +2223,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         } else if (isFindReplaceOpen) {
           setIsFindReplaceOpen(false);
         } else {
-          activateAuxiliaryBar('findReplace');
+          openLocalFind();
         }
       }}
       readingModeAction={readingModeAction} focusMode={focus.focusMode} onToggleFocusMode={focus.toggleFocusMode}
@@ -2586,6 +2625,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
               onClose={handleFindReplaceClose}
               readOnly={effectiveReadOnly}
               initialQuery={findInitialQuery}
+              readFirst={findReadFirst}
               hideCloseButton={hideFindClose}
             />
           )}
@@ -2740,7 +2780,14 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
                 ? 'calc(var(--mobile-toolbar-height, 52px) + var(--mobile-toolbar-keyboard-offset, 0px) + var(--mobile-safe-area-bottom, 0px) + 12vh)'
                 : '30vh',
             }}
+            data-studying={activeRecallOpen || isFindReplaceOpen || undefined}
             ref={attachEditorSurfaceRefs}
+            onFocusCapture={(event) => {
+              if (isFindReplaceOpen && findReadFirst && !effectiveReadOnly &&
+                event.target.matches('.ProseMirror, .notes-document-title')) {
+                handleFindReplaceClose();
+              }
+            }}
             onMouseDown={(event) => {
               if (event.button !== 0 || effectiveReadOnly || activeRecallOpen) return;
               const target = event.target as HTMLElement;
@@ -2882,7 +2929,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           }}
         />
 
-        {selectedCharCount > 0 && !sourceMode && (
+        {selectedCharCount > 0 && !sourceMode && !activeRecallOpen && !isFindReplaceOpen && (
           <div
             className="notes-selection-counter"
             role="status"

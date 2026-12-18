@@ -96,6 +96,23 @@ describe('NotesEditorHeader — DSTU breadcrumbs, Smiley affordance, title & tag
     mockTagSuggestions.suggestions = [];
   });
 
+  it('leaves an existing title caret alone on the first editor-ready frame', async () => {
+    render(<NotesEditorHeader noteId="fresh" autoFocusTitle initialTitle="Untitled" lastSaved={null} />);
+    const input = screen.getByRole('textbox', { name: 'notes:header.documentTitle' }) as HTMLTextAreaElement;
+    input.focus();
+    fireEvent.change(input, { target: { value: '课堂' } });
+    input.setSelectionRange(1, 1);
+    await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect([input.selectionStart, input.selectionEnd]).toEqual([1, 1]);
+  });
+
+  it('focuses and selects an untouched new title after editor readiness in Strict Mode', async () => {
+    render(<React.StrictMode><NotesEditorHeader noteId="fresh" autoFocusTitle initialTitle="Untitled" lastSaved={null} /></React.StrictMode>);
+    const input = screen.getByRole('textbox', { name: 'notes:header.documentTitle' }) as HTMLTextAreaElement;
+    await waitFor(() => expect(input).toHaveFocus());
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, input.value.length]);
+  });
+
   describe('DSTU breadcrumbs', () => {
     it('renders folders and current note with aria-current="page" and invokes onBreadcrumbClick', () => {
       const onBreadcrumbClick = vi.fn();

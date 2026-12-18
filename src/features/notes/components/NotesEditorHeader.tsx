@@ -167,10 +167,14 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     }, [noteId]);
     useEffect(() => {
         if (!autoFocusTitle || !noteId || readOnly || autoFocusedNoteRef.current === noteId) return;
-        autoFocusedNoteRef.current = noteId;
         const frame = requestAnimationFrame(() => {
             const title = titleRef.current;
-            if (!title || document.activeElement?.closest('.ProseMirror')) return;
+            if (!title) return;
+            autoFocusedNoteRef.current = noteId;
+            // A click, paste or Enter may already have moved the caret before
+            // this first frame. Never select the user's newly typed title.
+            if (document.activeElement === title || isEditingRef.current || titleCommittedRef.current ||
+                document.activeElement?.closest('.ProseMirror, [role="search"]')) return;
             title.focus({ preventScroll: true });
             title.select();
         });

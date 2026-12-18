@@ -91,6 +91,8 @@ export interface ResourceListItem {
   thumbnail?: string;
   /** 内容预览（用于笔记的 Markdown 预览，仅前 200 字符） */
   contentPreview?: string;
+  /** Transient query from a note body match. Never persisted in tab history. */
+  snippetQuery?: string;
   /** 更新时间戳（毫秒） */
   updatedAt: number;
   /** 创建时间戳（毫秒） */
@@ -504,6 +506,7 @@ export function dstuNodeToResourceListItem(
     // 教材专属字段
     path: node.path,
     size: node.size,
+    ...(node.type === 'note' && typeof node.metadata?.snippetQuery === 'string' && { snippetQuery: node.metadata.snippetQuery }),
     // 从 metadata 提取更多信息
     ...(node.metadata?.isFavorite !== undefined && { isFavorite: Boolean(node.metadata.isFavorite) }),
     ...(node.metadata?.contentPreview && { contentPreview: String(node.metadata.contentPreview) }),

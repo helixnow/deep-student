@@ -4,7 +4,7 @@ import { dstuNodeToResourceListItem, mapDstuTypeToFolderItemType } from '../type
 import type { LearningHubSidebarProps } from '../types';
 import { resolveQuickAccessType } from '../learningHubContracts';
 import type { FinderPath, QuickAccessType } from '../stores/finderStore';
-import type { RecentItem } from '../stores/recentStore';
+import type { RecentItem } from '@/shared/recentStore';
 import type { SidebarT } from './sidebarConstants';
 
 export interface OpenHandlersContext {

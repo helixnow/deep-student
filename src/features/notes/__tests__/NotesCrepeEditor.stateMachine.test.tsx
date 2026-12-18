@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CrepeEditorApi, CrepeSelectionAction } from '@/components/crepe';
 import { NotesChromeSlotContext, NotesChromeSlotVisibleContext } from '../notesChromeSlot';
-import { publishNotesFindQuery } from '../findQueryBridge';
+import { publishNotesFindQuery } from '@/shared/notes/findQueryBridge';
 
 const mocks = vi.hoisted(() => ({
   crepeMarkdown: '# Initial\n\nBody',
@@ -509,6 +509,20 @@ describe('NotesCrepeEditor P0/P1/P2 state machine & interaction fixes', () => {
 
     // Read-only SelectionToolbar includes Ask AI
     expect(mocks.selectionToolbarExtraActions.map((a) => a.key)).toContain('ask-ai');
+  });
+
+  it('saves the live draft on leaving a mounted note during composition', async () => {
+    const onSave = vi.fn(async () => {});
+    const renderNote = (active: boolean) => (
+      <NotesCrepeEditor noteId="note-swipe" initialContent="" isActive={active} onSave={onSave} />
+    );
+    const { rerender } = render(renderNote(true));
+    const body = await screen.findByTestId('mock-prosemirror');
+    fireEvent.compositionStart(body);
+    mocks.crepeMarkdown = 'atp nadph';
+    rerender(renderNote(false));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith('atp nadph'));
+    expect(onSave).toHaveBeenCalledTimes(1);
   });
 
   it('counts only selections strictly inside .ProseMirror and clears on focusout outside shell or visibility hidden', async () => {

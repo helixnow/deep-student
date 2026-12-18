@@ -59,10 +59,10 @@
 
 **What you get**: The paired PDF window scrolls straight to the exact cited page without covering your note or losing your cursor position.
 
-### Inline AI Assist (`⌘/Ctrl+J`), Active Recall (`⌘/Ctrl+Shift+M`) & Lecture Audio Sync
+### Inline AI Assist (`⌘/Ctrl+J`), Active Recall & Lecture Audio Sync
 
 - **Inline AI Assist (`⌘/Ctrl+J`)**: Press `⌘/Ctrl+J` on any paragraph or selection to open the inline instruction bar with **6 academic presets** — **Complete derivation**, **Format LaTeX math**, **Refine prose**, **Self-check questions** (poses Socratic questions in chat without altering your note), **Summarize as table**, and **Academic translation**. Proposed edits land in a non-destructive hunk review bar (`[` / `]` to jump between changes, `Alt+Enter` to accept and advance) with multi-step checkpoint rollback.
-- **Active Recall Mask (`⌘/Ctrl+Shift+M`)**: Turn any note into an instant self-test without modifying its content — highlights, clozes, and optionally **Mask formulas** are covered in place. Click a mask or press `Space` to reveal and verify each item while tracking recall progress (`Recalled M / N`).
+- **Active Recall Mask**. Select highlighted text and choose **Recall**. Turn any note into an instant self-test without modifying its content — highlights, clozes, and optionally **Mask formulas** are covered in place. Click a mask or press `Space` to reveal and verify each item while tracking recall progress (`Recalled M / N`).
 - **Lecture Audio Sync**: Open **Lecture audio sync** in the editor toolbar during live classes to record audio alongside a synced typing timeline. Click **Mark unclear spot** whenever a derivation moves too fast to insert a `[mm:ss · Review this spot]` link, then click **Finish & organize** — replaying any marker automatically rewinds 4 seconds for context.
 
 ### Course Hub, 5,000-Node Full Graph & `![[Note#Heading]]` Transclusion

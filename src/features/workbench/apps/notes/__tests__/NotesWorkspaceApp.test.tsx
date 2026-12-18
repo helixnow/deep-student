@@ -131,7 +131,7 @@ import {
 import {
   clearPendingNotesFindQueriesForTests,
   consumeNotesFindQuery,
-} from '@/features/notes/findQueryBridge';
+} from '@/shared/notes/findQueryBridge';
 
 function props(overrides: Partial<AppWindowProps> = {}): AppWindowProps {
   return {

@@ -23,6 +23,7 @@ import {
 } from '@/app/navigation/androidBackCoordinator';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import { setWorkbenchDragData } from '../../hooks/useDesktopDrop';
+import { searchExcerpt } from '@/shared/notes/searchExcerpt';
 import { highlightRanges } from './highlightRanges';
 import {
   nodeMatchesProps,
@@ -363,8 +364,12 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
     resources,
     visibleResultLimit,
   ]);
-  const displayedResults = activeMode === 'quick-open' ? quickOpenResults : fullTextResults;
-  const hasMoreResults = activeMode === 'quick-open' ? quickOpenHasMore : fullTextHasMore;
+  // Keep title / path matches synchronous. Only fall back to the index for
+  // a real text query with no local match, never for recents or filters alone.
+  const contentFallback = activeMode === 'quick-open' && !!highlightQuery.trim() && quickOpenResults.length === 0;
+  const searchContent = activeMode === 'full-text' || contentFallback;
+  const displayedResults = searchContent ? fullTextResults : quickOpenResults;
+  const hasMoreResults = searchContent ? fullTextHasMore : quickOpenHasMore;
   const showRecentGroups = activeMode === 'quick-open' && recentCount > 0;
   const hasResultList = displayedResults.length > 0 && !searchError;
   const listId = `${overlayId}-notes-search-results`;
@@ -376,6 +381,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
   const setSearchMode = useCallback((nextMode: NotesSearchMode) => {
     if (mode === undefined) setUncontrolledMode(nextMode);
     onModeChange?.(nextMode);
+    inputRef.current?.focus({ preventScroll: true });
   }, [mode, onModeChange]);
 
   const removeActiveOperator = useCallback((key: string, value: string) => {
@@ -445,7 +451,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
 
   const lastFullTextKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!open || activeMode !== 'full-text') {
+    if (!open || !searchContent) {
       searchSequenceRef.current += 1;
       lastFullTextKeyRef.current = null;
       setFullTextResults([]);
@@ -552,7 +558,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
 
     return () => window.clearTimeout(timer);
   }, [
-    activeMode,
+    searchContent,
     allowedTypes,
     open,
     query,
@@ -574,7 +580,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
     setIsOpening(true);
     setOpenError(null);
     try {
-      await onOpenResource(resource, { mode: activeMode, query: highlightQuery });
+      await onOpenResource(resource, { mode: searchContent ? 'full-text' : 'quick-open', query: highlightQuery });
       // The destination editor owns focus after a successful open.
       restoreFocusRef.current = false;
       // `onClose` normally unmounts the overlay. Clear this first so a host
@@ -588,7 +594,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
       ));
       setIsOpening(false);
     }
-  }, [activeMode, highlightQuery, isOpening, onClose, onOpenResource, t]);
+  }, [searchContent, highlightQuery, isOpening, onClose, onOpenResource, t]);
 
   const moveActiveResult = useCallback((direction: 1 | -1) => {
     if (displayedResults.length === 0) return;
@@ -855,12 +861,15 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
           <ScrollArea className="notes-search-overlay-results-scroll">
             <ul id={listId} className="notes-search-overlay-results" role="listbox" aria-label={searchTitle}>
               {displayedResults.map((resource, index) => {
-                const snippet = activeMode === 'full-text'
+                const snippet = searchContent
                   ? stripNotesSearchSnippet(resource.metadata?.snippet)
                   : null;
+                const excerpt = searchExcerpt(snippet, highlightQuery);
                 const selected = index === activeIndex;
                 const crumbs = pathSegments(resource);
-                const groupLabel = showRecentGroups && index === 0
+                const groupLabel = contentFallback && index === 0
+                  ? t('notesWorkspace.searchOverlay.bodyGroup', 'Content matches')
+                  : showRecentGroups && index === 0
                   ? t('notesWorkspace.searchOverlay.recentGroup', 'Recently opened')
                   : showRecentGroups && index === recentCount
                     ? t('notesWorkspace.searchOverlay.allGroup', 'All files')
@@ -887,7 +896,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                         draggable={!isOpening}
                         onDragStart={(event) => onResultDragStart(event, resource)}
                         onDragEnd={onResultDragEnd}
-                        onMouseEnter={() => setActiveIndex(index)}
+                        onMouseMove={() => setActiveIndex(index)}
                         onClick={() => void openResult(resource)}
                       >
                     <span className="notes-search-overlay-result-icon"><ResourceIcon type={resource.type} /></span>
@@ -915,7 +924,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                       </span>
                       {snippet && (
                         <span className="notes-search-overlay-result-snippet">
-                          {renderHighlightedText(snippet, highlightQuery)}
+                          {renderHighlightedText(excerpt ? excerpt.before + excerpt.match + excerpt.after : snippet, highlightQuery)}
                         </span>
                       )}
                     </span>
@@ -963,7 +972,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
           <div className="notes-search-overlay-empty">
             <span>{t('notesWorkspace.searchOverlay.empty', 'No matching notes or mind maps.')}</span>
             <span className="notes-search-overlay-empty-hint">
-              {activeMode === 'quick-open'
+              {!searchContent
                 ? t('notesWorkspace.searchOverlay.emptyQuickOpenHint', 'Try “Search content” for full-text matches.')
                 : tagHint}
             </span>

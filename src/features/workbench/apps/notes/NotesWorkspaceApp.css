@@ -112,7 +112,7 @@
   min-width: 0;
   flex-direction: column;
   overflow: clip;
-  background: transparent;
+  background: hsl(var(--muted) / 42%);
 }
 
 .notes-explorer header {

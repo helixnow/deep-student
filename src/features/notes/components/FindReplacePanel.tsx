@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback, useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { MagnifyingGlass, X, CaretUp, CaretDown, CaretRight } from '@phosphor-icons/react';
+import { MagnifyingGlass, X, CaretUp, CaretDown, CaretRight, SlidersHorizontal } from '@phosphor-icons/react';
 import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { Input } from '@/components/ui/shad/Input';
 import { DsButton } from '@/components/ui/DsButton';
@@ -33,6 +33,7 @@ export interface FindReplacePanelProps {
   /** 只读 / 阅读模式：保留查找，禁用替换 */
   readOnly?: boolean;
   initialQuery?: string;
+  readFirst?: boolean;
   /**
    * 外部重新聚焦信号：值变化（如自增计数）时把焦点拉回查找输入框并全选。
    * 宿主在面板已打开时再次收到 Cmd/Ctrl+F 可用此 prop 恢复 VS Code 式聚焦行为。
@@ -55,12 +56,14 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
   className,
   readOnly = false,
   initialQuery = '',
+  readFirst = false,
   focusSignal,
   hideCloseButton = false,
 }) => {
   const { t } = useTranslation(['notes', 'common']);
   const [findText, setFindText] = useState(initialQuery);
   const [replaceText, setReplaceText] = useState('');
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const [isReplaceMode, setIsReplaceMode] = useState(false);
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [wholeWord, setWholeWord] = useState(false);
@@ -92,8 +95,10 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
 
   // Focus input on mount
   useEffect(() => {
+    if (readFirst) return;
     findInputRef.current?.focus();
-  }, []);
+    findInputRef.current?.select();
+  }, [readFirst]);
 
   // 外部触发重新聚焦（面板已开时宿主再次 Cmd/Ctrl+F）
   useEffect(() => {
@@ -331,9 +336,14 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       view.dom?.removeEventListener('notes-search-document-changed', onChange);
       restoreFoldsRef.current();
       // Search never changes PM selection; replacement mappings preserve it.
-      for (const { el, top, left } of scrollParents) { el.scrollTop = top; el.scrollLeft = left; }
+      if (!readFirst) {
+        for (const { el, top, left } of scrollParents) {
+          el.scrollTop = top;
+          el.scrollLeft = left;
+        }
+      }
     };
-  }, [getView]);
+  }, [getView, readFirst]);
 
   // 卸载时清除高亮
   useEffect(() => {
@@ -497,6 +507,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
         event.stopPropagation();
         requestClose();
       }}
+      data-options={optionsOpen || undefined}
       data-state={isClosing ? 'closing' : 'open'}
       className={cn(
         'notes-find-replace relative z-40 flex w-full flex-shrink-0 flex-col overflow-hidden',
@@ -509,6 +520,19 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       )}
     >
       <div className="notes-find-replace__find-row flex items-center gap-1 px-2 py-1">
+        <DsButton
+          variant="ghost" size="sm" iconOnly
+          className="notes-find-replace__settings"
+          aria-label={t('notes:findReplace.options', '查找选项')}
+          aria-expanded={optionsOpen}
+          data-active={caseSensitive || wholeWord || useRegex || undefined}
+          onClick={() => {
+            if (optionsOpen) setIsReplaceMode(false);
+            setOptionsOpen(!optionsOpen);
+          }}
+        >
+          <SlidersHorizontal size={17} />
+        </DsButton>
         {!readOnly ? (
           <DsButton
             variant="ghost"
@@ -594,6 +618,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
         )}
 
         <div className="notes-find-replace__actions ml-auto flex flex-shrink-0 flex-wrap items-center gap-0.5">
+          <div className="notes-find-replace__options flex items-center gap-0.5">
           {busy && !replacingRef.current && <DsButton variant="ghost" size="sm" onClick={() => {
             abortRef.current?.abort();
             setBusy(false);
@@ -638,7 +663,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
           >
             .*
           </DsButton>
-          <div className="mx-0.5 h-4 w-[1px] bg-border/60" aria-hidden="true" />
+          </div>
           <DsButton
             variant="ghost"
             size="sm"
@@ -712,7 +737,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
           </div>
         </div>
       )}
-      <p id={scopeHintId} className="px-3 pb-1 text-xs text-muted-foreground" aria-live="polite">
+      <p id={scopeHintId} className="notes-find-replace__scope px-3 pb-1 text-xs text-muted-foreground" aria-live="polite">
         {scopeHint}
       </p>
       {searchError && <p role="alert" className="px-3 pb-1 text-xs text-destructive">{t(`notes:findReplace.errors.${searchError}`, {

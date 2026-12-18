@@ -727,9 +727,15 @@ export function useNoteSaveEngine({
         }, INLINE_CARD_SYNC_DEBOUNCE_MS);
       }
     };
+    const handleBlur = (event: FocusEvent) => {
+      if (isComposingRef.current && event.target instanceof HTMLElement &&
+          event.target.matches('.ProseMirror, .notes-document-title')) handleCompositionEnd();
+    };
+    container.addEventListener('blur', handleBlur, { capture: true });
     container.addEventListener('compositionstart', handleCompositionStart, { capture: true });
     container.addEventListener('compositionend', handleCompositionEnd, { capture: true });
     return () => {
+      container.removeEventListener('blur', handleBlur, { capture: true });
       container.removeEventListener('compositionstart', handleCompositionStart, { capture: true });
       container.removeEventListener('compositionend', handleCompositionEnd, { capture: true });
     };

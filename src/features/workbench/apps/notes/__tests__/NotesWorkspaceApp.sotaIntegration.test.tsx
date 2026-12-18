@@ -276,7 +276,7 @@ import {
 import { __resetContentDirtyRegistry } from '@/shared/content/contentDirtyRegistry';
 import { resetWorkspaceRegistryForTests } from '../workspaceRegistry';
 import { NotesWorkspaceApp } from '../NotesWorkspaceApp';
-import { clearPendingNotesFindQueriesForTests } from '@/features/notes/findQueryBridge';
+import { clearPendingNotesFindQueriesForTests } from '@/shared/notes/findQueryBridge';
 import { clearAmbientRelatedCache } from '@/shared/notes/ambientRelatedService';
 import { notesCommands } from '@/command-palette/modules/notes.commands';
 import type { DependencyResolver } from '@/command-palette/types';

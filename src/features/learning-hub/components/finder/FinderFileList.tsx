@@ -583,11 +583,13 @@ export function FinderFileList({
 }: FinderFileListProps) {
   // columns（Finder 分栏视图）的专属 UI 尚未落地：在本组件内统一回退为 grid 渲染，
   // 保证持久化的 viewMode='columns' 不会落入既非 list 也非 grid 的悬空分支
-  const viewMode: 'grid' | 'list' = viewModeProp === 'columns' ? 'grid' : viewModeProp;
   const { t } = useTranslation('learningHub');
   const { isSmallScreen } = useBreakpoint();
   // 触屏或移动壳行高与 FinderFileItem 同源，保证虚拟滚动行槽 / 框选命中几何一致
   const isTouchPrimary = useMediaQuery('(pointer: coarse)');
+  // Temporarily use full-width results on phones. Keep the user's grid preference.
+  const viewMode = (isSmallScreen || isTouchPrimary) && searchQuery?.trim()
+    ? 'list' : viewModeProp === 'columns' ? 'grid' : viewModeProp;
   const listItemHeight = (isTouchPrimary || isSmallScreen) ? LIST_ITEM_HEIGHT_TOUCH : LIST_ITEM_HEIGHT;
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);

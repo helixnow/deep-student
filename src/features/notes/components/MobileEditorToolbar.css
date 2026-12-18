@@ -68,7 +68,7 @@
   }
 }
 
-/* 「+」展开的内联块插入条：与主行同宽横滑，popup enter 节奏入场 */
+/* 插入层独立滚动，底部控制行始终可见。 */
 .mobile-editor-toolbar__insert-row {
   display: flex;
   flex-direction: row;
@@ -163,51 +163,6 @@
   flex-shrink: 0;
 }
 
-.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__main-row {
-  align-items: flex-end;
-}
-
-.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__scroller,
-.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__insert-row {
-  display: grid;
-
-  /* 按可用宽度自动填充：窄屏 4~5 列，宽屏可放 6 列，减少空白和总高度。 */
-  grid-template-columns: repeat(auto-fit, minmax(56px, 1fr));
-  gap: 2px;
-  max-height: min(280px, 38svh);
-  overflow-y: auto;
-  /* stylelint-disable-next-line property-no-vendor-prefix */
-  -webkit-mask-image: none;
-  mask-image: none;
-}
-
-.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__sep {
-  display: none;
-}
-
-.mobile-editor-toolbar[data-inserting='true'] .mobile-editor-toolbar__scroller {
-  visibility: hidden;
-  max-height: 44px;
-}
-
-.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__scroller .mobile-editor-toolbar__btn,
-.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__insert-row .mobile-editor-toolbar__btn {
-  width: 100%;
-  min-width: 44px;
-  min-height: 44px;
-  height: 54px;
-  padding: 0 4px;
-  flex-direction: column;
-  gap: 3px;
-  font-size: var(--m-text-caption, var(--font-size-sm, 0.75rem));
-  line-height: 14px;
-}
-
-.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__btn span {
-  max-width: 100%;
-  overflow-wrap: anywhere;
-}
-
 .mobile-editor-toolbar__btn {
   flex: 0 0 auto;
   display: inline-flex;
@@ -233,6 +188,55 @@
     background-color var(--notes-hover-transition, 120ms ease),
     color var(--notes-hover-transition, 120ms ease),
     scale var(--m-press-dur, 120ms) var(--m-press-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__main-row {
+  align-items: flex-end;
+}
+
+.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__scroller,
+.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__insert-row {
+  display: grid;
+
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(64px, 4.5rem)), 1fr));
+  align-items: stretch;
+  gap: 2px;
+  max-height: min(300px, 42dvh, calc((100dvh - var(--mobile-toolbar-keyboard-offset)) * 0.55));
+  overscroll-behavior-y: contain;
+  overflow-y: auto;
+  /* stylelint-disable-next-line property-no-vendor-prefix */
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__sep {
+  display: none;
+}
+
+.mobile-editor-toolbar[data-inserting='true'] .mobile-editor-toolbar__scroller {
+  visibility: hidden;
+  max-height: 44px;
+}
+
+.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__scroller .mobile-editor-toolbar__btn,
+.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__insert-row .mobile-editor-toolbar__btn {
+  width: 100%;
+  min-width: 44px;
+  min-height: 58px;
+  height: auto;
+  padding: 6px 4px;
+  white-space: normal;
+  flex-direction: column;
+  gap: 3px;
+  font-size: var(--m-text-caption, var(--font-size-sm, 0.75rem));
+  line-height: 1.25;
+}
+
+.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__btn span {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .mobile-editor-toolbar .mobile-editor-toolbar__btn {
@@ -287,4 +291,39 @@
   .mobile-editor-toolbar__insert-row {
     animation: none;
   }
+}
+
+.mobile-editor-toolbar__layouts {
+  grid-column: 1 / -1;
+  border-top: 1px solid hsl(var(--border) / 60%);
+}
+
+.mobile-editor-toolbar__layouts summary {
+  padding: 12px;
+  min-height: 44px;
+  font-size: var(--font-size-ui);
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+}
+
+.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__layouts .mobile-editor-toolbar__btn {
+  flex-direction: row;
+  justify-content: flex-start;
+  text-align: start;
+  gap: 10px;
+  padding-inline: 12px;
+  min-height: 44px;
+  font-size: var(--font-size-ui);
+}
+
+.mobile-editor-toolbar__main-row > [data-action='insert-toggle'],
+.mobile-editor-toolbar__right-controls .mobile-editor-toolbar__expand {
+  flex-direction: column;
+  gap: 1px;
+  padding: 0 2px;
+  font-size: 11px;
+  line-height: 1.1;
+  width: auto;
+  flex-basis: auto;
 }

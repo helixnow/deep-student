@@ -399,6 +399,19 @@ describe('MobileEditorToolbar', () => {
     expect(screen.getByTestId('mobile-editor-toolbar')).not.toHaveAttribute('data-expanded');
   });
 
+  it('长布局命令折叠在独立分组，展开后可以转换并关闭面板', () => {
+    const convertCornell = vi.fn();
+    render(<MobileEditorToolbar commands={{ ...mockCommands(), convertCornell }} visible />);
+    fireEvent.click(byAction('insert-toggle'));
+    const group = screen.getByText('分栏与模板');
+    expect(group.parentElement).not.toHaveAttribute('open');
+    fireEvent.click(group);
+    expect(group.parentElement).toHaveAttribute('open');
+    fireEvent.click(byAction('convertCornell'));
+    expect(convertCornell).toHaveBeenCalledOnce();
+    expect(screen.queryByTestId('mobile-editor-toolbar-insert-row')).toBeNull();
+  });
+
   it('插入面板有文字标签，收起时一并关闭', () => {
     render(<MobileEditorToolbar commands={mockCommands()} visible />);
     fireEvent.click(byAction('insert-toggle'));

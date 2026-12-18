@@ -75,6 +75,21 @@ describe('NotesSearchOverlay', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('falls back to content, then opens the match as a find target without a second click', async () => {
+    const hit = node({ metadata: { snippet: 'ATP and <b>NADPH</b>' } });
+    search.mockResolvedValue({ ok: true, value: [hit] });
+    const open = vi.fn();
+    render(<NotesSearchOverlay open resources={[hit]} onClose={vi.fn()} onOpenResource={open} searchDebounceMs={0} />);
+    const input = screen.getByRole('combobox');
+    fireEvent.change(input, { target: { value: 'nadph' } });
+    expect(await screen.findByText('Content matches')).toBeInTheDocument();
+    expect(screen.getByText('NADPH').tagName).toBe('MARK');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(open).toHaveBeenCalledWith(hit, { mode: 'full-text', query: 'nadph' });
+    fireEvent.click(screen.getByRole('button', { name: 'Search content' }));
+    expect(input).toHaveFocus();
+  });
+
   it('leads an empty quick-open query with the recently opened group', () => {
     const algebra = node({ updatedAt: 10 });
     const biology = node({

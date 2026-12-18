@@ -181,6 +181,34 @@
   fill: hsl(var(--foreground));
 }
 
+/* Place the shortcut after the localized name even when filtering reorders rows. */
+.crepe-editor-wrapper .milkdown-slash-menu .menu-group li .milkdown-icon:has(.notes-slash-hint) {
+  display: contents;
+}
+
+.crepe-editor-wrapper .milkdown-slash-menu .notes-slash-hint {
+  order: 1;
+  margin-inline-start: auto;
+  flex-shrink: 0;
+  color: hsl(var(--muted-foreground));
+  font: 12px/1.3 var(--font-mono, monospace);
+  white-space: pre;
+}
+
+@media (pointer: fine) and (min-height: 540px) {
+  .crepe-editor-wrapper .milkdown-slash-menu::after {
+    content: var(--ds-slash-keys);
+    display: block;
+    padding: 7px 12px;
+    border-top: 1px solid hsl(var(--border) / 65%);
+    color: hsl(var(--muted-foreground));
+    white-space: pre-wrap;
+    font-size: 12px;
+    line-height: 1.4;
+    text-align: end;
+  }
+}
+
 /* ===== Bubble Toolbar ===== */
 .crepe-editor-wrapper .milkdown .milkdown-toolbar {
   --crepe-color-outline: transparent;
@@ -974,4 +1002,37 @@
   .notes-save-status-dot[data-status='saving'] {
     animation: none;
   }
+}
+
+/* Use the localized accessible label verbatim. No translated HTML is injected. */
+.notes-crepe-shell .milkdown-toolbar .toolbar-item:is(
+  [data-toolbar-item='block-type'], [data-toolbar-item='highlight'],
+  [data-toolbar-item='cloze'], [data-toolbar-item='recall']
+) {
+  width: auto;
+  padding-inline: 7px;
+  gap: 4px;
+  white-space: nowrap;
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+}
+
+.notes-crepe-shell .milkdown-toolbar :is(
+  [data-toolbar-item='block-type'], [data-toolbar-item='highlight'],
+  [data-toolbar-item='cloze'], [data-toolbar-item='recall']
+)::after {
+  content: attr(aria-label);
+}
+
+.notes-crepe-shell .milkdown-toolbar [data-toolbar-item='block-type'] {
+  flex-direction: row-reverse;
+}
+
+.notes-crepe-shell .milkdown-toolbar:not(:has(:is([data-toolbar-item='highlight'], [data-toolbar-item='cloze']).active)) [data-toolbar-item='recall'] {
+  display: none;
+}
+
+/* Preserve the PM selection for return, without obscuring nearby text. */
+.notes-crepe-shell [data-studying] .milkdown .milkdown-toolbar {
+  display: none;
 }

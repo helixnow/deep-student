@@ -742,6 +742,7 @@
     }
   },
   "findReplace": {
+    "options": "Find options and replace",
     "scopeFullDraft": "Scope: the complete draft of this note. Matches do not span paragraphs or embedded objects.",
     "searchingFullDraft": "Processing the complete note…",
     "errors": {
@@ -1868,6 +1869,7 @@
     "cancel_rename": "Cancel rename"
   },
   "slashMenu": {
+    "keys": "↑↓ Move    ↵ Insert    Esc Close",
     "textGroup": {
       "label": "Text",
       "text": "Text",
@@ -1951,6 +1953,12 @@
     "slashDescription": "Collapsible title and body"
   },
   "mobileToolbar": {
+    "unavailable": "This note is no longer available",
+    "resumeNote": "Resume note",
+    "quickNote": "New note",
+    "format": "Format",
+    "fold": "Hide",
+    "layouts": "Columns & templates",
     "columns": "Insert two columns",
     "cornell": "Insert Cornell layout",
     "convertColumns": "Convert to two columns",
@@ -2328,6 +2336,7 @@
     "open": "Go to source"
   },
   "selection": {
+    "recall": "Recall",
     "group": "More",
     "highlight": "Highlight",
     "cloze": "Make cloze card",

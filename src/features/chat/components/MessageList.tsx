@@ -39,6 +39,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/To
 import { useDesktopHeader } from '@/components/layout/DesktopHeaderContext';
 import { TITLEBAR_ICON_CONTROL_CLASS } from '@/components/layout/desktopTitlebarTokens';
 import { ThreadEmptyStateShell } from './ui/ThreadEmptyStateShell';
+import { MobileNoteActions } from './ui/MobileNoteActions';
 import { MobileEmptyStateToggle } from './ui/MobileEmptyStateToggle';
 import { DeepStudentMark } from './ui/DeepStudentMark';
 import { ThreadContentShell } from './ui/ThreadContentShell';
@@ -1272,6 +1273,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
         >
           {emptyStateCardAvailable && renderEmptyStateCard ? (
             <MobileEmptyStateToggle
+              actions={isSmallScreen ? <MobileNoteActions /> : undefined}
               title={emptyStatePrimaryAction}
               brandIcon={emptyStateBrandIcon}
               renderCard={renderEmptyStateCard}
@@ -1281,6 +1283,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
             />
           ) : (
             <ThreadEmptyStateShell
+              actions={isSmallScreen ? <MobileNoteActions /> : undefined}
               title={emptyStatePrimaryAction}
               brandIcon={emptyStateBrandIcon}
               brandIconClassName="border-0 bg-transparent shadow-none"
