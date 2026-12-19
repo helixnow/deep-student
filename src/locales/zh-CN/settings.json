@@ -3193,12 +3193,14 @@
     "tavily_desc": "Tavily 实时搜索、抽取、地图与爬取（API Key 或 OAuth）",
     "huggingface_desc": "Hugging Face Hub 模型、数据集、论文与 Spaces（Token 或 OAuth）",
     "github_desc": "GitHub 官方远程 MCP — 仓库、Issue、PR（当前建议 PAT；可 OAuth）",
+    "floo_desc": "Floo - 通过 MCP 让智能体构建并运行生产级 Web 应用：托管、Postgres、认证、定时任务与存储（API Key 或 OAuth）",
     "hints": {
       "exa_key": "可选 Exa API Key",
       "firecrawl_key": "可选 Firecrawl API Key（fc-…）",
       "tavily_key": "Tavily API Key",
       "huggingface_token": "Hugging Face Access Token（hf_…）",
-      "github_pat": "GitHub Personal Access Token"
+      "github_pat": "GitHub Personal Access Token",
+      "floo_key": "Floo API Key"
     },
     "permissions": {
       "context7_scope": "读取 Context7 上的公开库文档；不访问你的本地文件。",
@@ -3216,7 +3218,9 @@
       "huggingface_scope": "搜索 Hub 模型/数据集/论文，并可能调用你启用的 Gradio Spaces。",
       "huggingface_notes": "私有资源需要 Token 或 OAuth（?login）；公开搜索可能无需鉴权。",
       "github_scope": "访问你的 PAT/OAuth 范围所允许的 GitHub 数据（仓库、Issue、PR 等）。",
-      "github_notes": "高风险：请妥善保管令牌。宿主 OAuth 支持因客户端而异；当前推荐 PAT。"
+      "github_notes": "高风险：请妥善保管令牌。宿主 OAuth 支持因客户端而异；当前推荐 PAT。",
+      "floo_scope": "管理你的 API Key/OAuth 范围所允许的 Floo 应用与资源（托管、Postgres、认证、定时任务、存储）。",
+      "floo_notes": "高风险：此预置可部署并更改生产应用。请妥善保管 Floo API Key；也支持 OAuth。"
     }
   },
   "gradingMode": {

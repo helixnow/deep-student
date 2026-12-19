@@ -3193,12 +3193,14 @@
     "tavily_desc": "Tavily real-time search, extract, map and crawl (API Key or OAuth)",
     "huggingface_desc": "Hugging Face Hub models, datasets, papers and Spaces (token or OAuth)",
     "github_desc": "Official GitHub remote MCP — repos, issues, PRs (PAT required today; OAuth-ready hosts)",
+    "floo_desc": "Floo - build and run production web apps with your agent: hosting, Postgres, auth, scheduled jobs and storage, managed through MCP (API Key or OAuth)",
     "hints": {
       "exa_key": "Optional Exa API key",
       "firecrawl_key": "Optional Firecrawl API key (fc-…)",
       "tavily_key": "Tavily API key",
       "huggingface_token": "Hugging Face access token (hf_…)",
-      "github_pat": "GitHub Personal Access Token"
+      "github_pat": "GitHub Personal Access Token",
+      "floo_key": "Floo API Key"
     },
     "permissions": {
       "context7_scope": "Reads public library documentation from Context7; does not access your local files.",
@@ -3216,7 +3218,9 @@
       "huggingface_scope": "Searches Hub models/datasets/papers and may invoke Gradio Spaces you enable.",
       "huggingface_notes": "Token or OAuth (?login) required for private resources; public search may work without.",
       "github_scope": "Accesses GitHub data allowed by your PAT/OAuth scopes (repos, issues, PRs, etc.).",
-      "github_notes": "High risk: treat tokens as secrets. Host OAuth support varies; PAT is the supported path today."
+      "github_notes": "High risk: treat tokens as secrets. Host OAuth support varies; PAT is the supported path today.",
+      "floo_scope": "Manages Floo apps and resources allowed by your API Key/OAuth scopes (hosting, Postgres, auth, scheduled jobs, storage).",
+      "floo_notes": "High risk: this preset can deploy and change production apps. Treat your Floo API Key as a secret; OAuth is also supported."
     }
   },
   "gradingMode": {
