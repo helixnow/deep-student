@@ -6,8 +6,7 @@
  * - setInput   ：直接写目标会话 store 的 setInputValue（legacy 的 CHAT_V2_SET_INPUT
  *                经 ChatV2Page 的 currentSessionId 中转；workbench 模式下该页不挂载，
  *                这里改为按 instanceKey 精确写入目标 store，天然多窗隔离）；
- * - focusInput ：派发 CHAT_V2_FOCUS_INPUT（InputBarUI 已按 detail.sessionId 过滤，
- *                与 useSessionLifecycle.requestChatInputFocus 同款 rAF+timeout 双保险）；
+ * - focusInput ：等待本窗口的输入框就绪，按窗口与会话派发 CHAT_V2_FOCUS_INPUT；
  * - scrollToMessage：走 MessageList 注册的程序化滚动 handle（A45-5，
  *                docs/dev/acr/ACR-4.5.md）——虚拟化长会话（>80 条）内部经
  *                virtualizer.scrollToIndex 定位，直渲会话先补齐尾部窗口；
@@ -20,6 +19,7 @@
 import React from 'react';
 import { AppIconImage } from '../../icons/appIcons';
 import { contributeWorkbenchApp } from '../../core/appContributions';
+import { useWindowStore } from '../../core/windowStore';
 import type { ActivationContext, ActivationResult, AppDefinition } from '../../core/types';
 import type { ChatStore } from '@/features/chat/core/types';
 import type { StoreApi } from 'zustand';
@@ -42,19 +42,30 @@ async function getSessionManager(): Promise<SessionManagerLike> {
   return mod.sessionManager;
 }
 
+type ChatActionTarget = { sessionId: string; windowId?: string };
+
+/** 窗口关闭再打开时会话 ID 不变，冷启动重试必须仍属于原来的窗口。 */
+function isTargetOpen({ windowId }: ChatActionTarget): boolean {
+  if (!windowId) return true;
+  const { windows, transientPhases } = useWindowStore.getState();
+  return Boolean(windows[windowId]) && transientPhases?.[windowId] !== 'closing';
+}
+
 /**
  * 会话 store 就绪重试：activate 带 fallbackLaunch 时窗口刚创建，
  * store 由 surface 挂载时才建立，这里用短重试等待其出现。
  */
 async function withSessionStore(
-  sessionId: string,
+  target: ChatActionTarget,
   fn: (store: StoreApi<ChatStore>) => void,
-  delays: number[] = [0, 120, 300, 600, 1200, 2000],
+  isCurrent?: () => boolean,
 ): Promise<boolean> {
+  const { sessionId } = target;
+  const delays = [0, 120, 300, 600, 1200, 2000];
   const manager = await getSessionManager();
   return new Promise<boolean>((resolve, reject) => {
     const attempt = (index: number) => {
-      if (typeof window === 'undefined') {
+      if (typeof window === 'undefined' || !isTargetOpen(target) || isCurrent?.() === false) {
         resolve(false);
         return;
       }
@@ -79,14 +90,12 @@ async function withSessionStore(
   });
 }
 
-function findSessionInput(sessionId: string): HTMLTextAreaElement | null {
+function findSessionRoot({ sessionId, windowId }: ChatActionTarget): HTMLElement | null {
   if (typeof document === 'undefined') return null;
-  const root = document.querySelector(
-    `[data-wb-chat-session="${escapeAttrValue(sessionId)}"]`,
-  );
-  return root?.querySelector<HTMLTextAreaElement>(
-    'textarea[data-testid="input-bar-v2-textarea"]',
-  ) ?? null;
+  const scope = windowId
+    ? document.querySelector(`[data-wb-window-id="${escapeAttrValue(windowId)}"]`)
+    : document;
+  return scope?.querySelector<HTMLElement>(`[data-wb-chat-session="${escapeAttrValue(sessionId)}"]`) ?? null;
 }
 
 /**
@@ -95,23 +104,27 @@ function findSessionInput(sessionId: string): HTMLTextAreaElement | null {
  * still be rendering its cold-start skeleton while the adapter loads.
  */
 async function focusSessionInput(
-  sessionId: string,
+  target: ChatActionTarget,
   delays: number[] = [0, 120, 300, 600, 1200, 2000],
 ): Promise<boolean> {
-  const storeReady = await withSessionStore(sessionId, () => {});
+  const { sessionId, windowId } = target;
+  const storeReady = await withSessionStore(target, () => {});
   if (!storeReady || typeof window === 'undefined') return false;
 
   return new Promise<boolean>((resolve) => {
     const attempt = (index: number) => {
-      if (typeof window === 'undefined' || typeof document === 'undefined') {
+      if (typeof window === 'undefined' || typeof document === 'undefined' || !isTargetOpen(target)
+        || (windowId && useWindowStore.getState().focusStack.at(-1) !== windowId)) {
         resolve(false);
         return;
       }
 
-      const input = findSessionInput(sessionId);
+      const input = findSessionRoot(target)?.querySelector<HTMLTextAreaElement>(
+        'textarea[data-testid="input-bar-v2-textarea"]',
+      );
       if (input?.isConnected) {
         window.dispatchEvent(
-          new CustomEvent('CHAT_V2_FOCUS_INPUT', { detail: { sessionId } }),
+          new CustomEvent('CHAT_V2_FOCUS_INPUT', { detail: target }),
         );
         try {
           input.focus({ preventScroll: true });
@@ -135,7 +148,10 @@ async function focusSessionInput(
   });
 }
 
-async function setInput(sessionId: string, payload: unknown): Promise<boolean> {
+// 草稿由同一会话的所有窗口共享。后到的写入取代仍在等 store 的旧请求。
+const pendingDraftWrites = new Map<string, ChatActionTarget>();
+
+async function setInput(target: ChatActionTarget, payload: unknown): Promise<boolean> {
   const content =
     typeof payload === 'string'
       ? payload
@@ -147,11 +163,18 @@ async function setInput(sessionId: string, payload: unknown): Promise<boolean> {
   const shouldFocus =
     !!payload && typeof payload === 'object' && (payload as { focus?: unknown }).focus === true;
 
-  const delivered = await withSessionStore(sessionId, (store) => {
-    store.getState().setInputValue(content);
-  });
-  if (!delivered) return false;
-  return shouldFocus ? await focusSessionInput(sessionId) : true;
+  const { sessionId } = target;
+  const isCurrent = () => pendingDraftWrites.get(sessionId) === target;
+  pendingDraftWrites.set(sessionId, target);
+  try {
+    const delivered = await withSessionStore(target, (store) => {
+      store.getState().setInputValue(content);
+    }, isCurrent);
+    if (!delivered) return false;
+  } finally {
+    if (isCurrent()) pendingDraftWrites.delete(sessionId);
+  }
+  return shouldFocus ? await focusSessionInput(target) : true;
 }
 
 function escapeAttrValue(value: string): string {
@@ -172,9 +195,10 @@ function escapeAttrValue(value: string): string {
  * 不再有「虚拟化必失败」的遗留。定位成功后对目标行做 agentFlash 演出。
  */
 async function scrollToMessage(
-  sessionId: string,
+  target: ChatActionTarget,
   payload: unknown,
 ): Promise<ActivationResult> {
+  const { sessionId, windowId } = target;
   const messageId =
     payload && typeof payload === 'object'
       ? (payload as { messageId?: unknown }).messageId
@@ -210,7 +234,8 @@ async function scrollToMessage(
   };
   for (const delay of delays) {
     if (delay > 0) await wait(delay);
-    const handle = getChatMessageListScrollHandle(sessionId);
+    if (!isTargetOpen(target)) return { handled: false, code: 'WINDOW_NOT_FOUND' };
+    const handle = getChatMessageListScrollHandle(sessionId, windowId);
     if (!handle) {
       failure = {
         handled: false,
@@ -220,15 +245,17 @@ async function scrollToMessage(
       continue;
     }
     const outcome = await handle.scrollToMessage(messageId);
+    if (!isTargetOpen(target)) return { handled: false, code: 'WINDOW_NOT_FOUND' };
     if (outcome.status === 'scrolled') {
       // 定位演出：目标行 flash（scroll:false —— handle 已完成视口内对齐）；
       // 演出失败不影响定位回执
       try {
         const { agentFlash } = await import('../../agent/visuals/agentFlash');
-        const root = document.querySelector(
-          `[data-wb-chat-session="${escapeAttrValue(sessionId)}"]`,
-        );
-        agentFlash('chat', messageId, { scroll: false, scope: root ?? undefined });
+        const selector = `[data-wb-chat-session="${escapeAttrValue(sessionId)}"]`;
+        // The session can be open in both the main and detached windows.
+        // Flash the row's own surface, never an unrelated copy of the thread.
+        const root = outcome.element?.closest(selector) ?? outcome.element?.parentElement ?? findSessionRoot(target);
+        if (root && isTargetOpen(target)) agentFlash('chat', messageId, { scroll: false, scope: root });
       } catch {
         console.warn('[workbench:chat] scrollToMessage flash skipped');
       }
@@ -261,20 +288,20 @@ function extractPayloadSessionId(payload: unknown): string | null {
 
 /** 会话已确定后的动作分发（chat 单例与 chat-session multi 实例共用） */
 async function dispatchChatAction(
-  sessionId: string,
+  target: ChatActionTarget,
   ctx: ActivationContext,
 ): Promise<ActivationResult> {
   let delivered = false;
   switch (ctx.action) {
     case 'setInput':
-      delivered = await setInput(sessionId, ctx.payload);
+      delivered = await setInput(target, ctx.payload);
       break;
     case 'focusInput':
-      delivered = await focusSessionInput(sessionId);
+      delivered = await focusSessionInput(target);
       break;
     case 'scrollToMessage':
       // A45-5：直接透传结构化回执（成功带 acknowledged，失败带 code/hint）
-      return scrollToMessage(sessionId, ctx.payload);
+      return scrollToMessage(target, ctx.payload);
     default:
       console.warn(`[workbench:chat] unknown activation action: ${ctx.action}`);
       return { handled: false, code: 'UNKNOWN_ACTION', hint: `Chat 不支持指令 ${ctx.action}` };
@@ -285,6 +312,7 @@ async function dispatchChatAction(
 }
 
 export async function handleChatActivation(ctx: ActivationContext): Promise<ActivationResult> {
+  const windowId = useWindowStore.getState().windows[ctx.windowId]?.id;
   const payloadSessionId = extractPayloadSessionId(ctx.payload);
   const manager = await getSessionManager();
   const sessionId = payloadSessionId ?? manager.getCurrentSessionId() ?? ctx.instanceKey;
@@ -292,27 +320,44 @@ export async function handleChatActivation(ctx: ActivationContext): Promise<Acti
     console.warn('[workbench:chat] activation ignored: no active session');
     return { handled: false, code: 'SESSION_ID_REQUIRED', hint: 'Chat 当前没有活动会话' };
   }
-  return dispatchChatAction(sessionId, ctx);
+  return dispatchChatAction({ sessionId, windowId }, ctx);
 }
 
 /**
  * chat-session multi 实例窗的激活：会话身份就是 instanceKey
- * （不回落全局 currentSessionId，保证多窗隔离）；payload.sessionId 仅作显式覆盖。
+ * （不回落全局 currentSessionId）；显式指定的会话必须与窗口绑定一致。
  */
 export async function handleChatSessionActivation(
   ctx: ActivationContext,
 ): Promise<ActivationResult> {
-  const sessionId = extractPayloadSessionId(ctx.payload) ?? ctx.instanceKey;
+  const sessionId = ctx.instanceKey;
   if (!sessionId) {
     console.warn('[workbench:chat-session] activation ignored: no session instance');
     return { handled: false, code: 'SESSION_ID_REQUIRED', hint: '该窗口未绑定会话' };
   }
-  return dispatchChatAction(sessionId, ctx);
+  const win = useWindowStore.getState().windows[ctx.windowId];
+  const requested = extractPayloadSessionId(ctx.payload);
+  if ((requested && requested !== sessionId)
+    || (win && (win.typeId !== CHAT_SESSION_APP_TYPE_ID || win.instanceKey !== sessionId))) {
+    return { handled: false, code: 'INVALID_ARGS', hint: '目标会话与当前窗口绑定的会话不一致' };
+  }
+  return dispatchChatAction({ sessionId, windowId: win?.id }, ctx);
 }
 
 // ============================================================================
 // AppDefinition
 // ============================================================================
+
+// 工作台等窗口就绪的 Promise 恢复时，原窗可能已经关闭。不能将这类请求
+// 降级为不带窗口的直接调用，否则会操作同会话的新窗或主窗。
+function requireChatWindow(typeId: string, activate: typeof handleChatActivation) {
+  return async (ctx: ActivationContext): Promise<ActivationResult> => {
+    if (useWindowStore.getState().windows[ctx.windowId]?.typeId !== typeId) {
+      return { handled: false, code: 'WINDOW_NOT_FOUND', hint: '目标对话窗口已关闭' };
+    }
+    return activate(ctx);
+  };
+}
 
 export const chatAppDefinition: AppDefinition = {
   typeId: CHAT_APP_TYPE_ID,
@@ -325,7 +370,7 @@ export const chatAppDefinition: AppDefinition = {
   // O16：先导轻壳（骨架屏 + 二段 lazy）——重 chunk 加载期显示消息气泡骨架
   // 而非 WindowBody 的通用转圈；chat 核心代码仍不进 workbench 首包。
   render: React.lazy(() => import('./ChatWindowFrame')),
-  onActivation: handleChatActivation,
+  onActivation: requireChatWindow(CHAT_APP_TYPE_ID, handleChatActivation),
   agentManifest: createChatAgentManifest(handleChatActivation),
 };
 
@@ -347,7 +392,7 @@ export const chatSessionAppDefinition: AppDefinition = {
   defaultFrame: { w: 860, h: 640 },
   minSize: { w: 480, h: 400 },
   render: React.lazy(() => import('./ChatSessionWindowFrame')),
-  onActivation: handleChatSessionActivation,
+  onActivation: requireChatWindow(CHAT_SESSION_APP_TYPE_ID, handleChatSessionActivation),
 };
 
 let registered = false;

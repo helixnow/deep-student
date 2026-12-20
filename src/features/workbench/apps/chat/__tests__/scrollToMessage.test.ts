@@ -29,7 +29,8 @@ import {
   registerChatMessageListScrollHandle,
   type ChatMessageScrollResult,
 } from '@/features/chat/components/messageListScrollRegistry';
-import { handleChatActivation } from '../register';
+import { handleChatActivation, handleChatSessionActivation } from '../register';
+import { useWindowStore } from '../../../core/windowStore';
 
 const cleanups: Array<() => void> = [];
 
@@ -106,6 +107,26 @@ describe('workbench chat scrollToMessage（A45-5）', () => {
       code: 'MESSAGE_NOT_FOUND',
     });
     expect(agentFlashMock).not.toHaveBeenCalled();
+  });
+
+  it('waits for the requested window instead of scrolling a mounted copy during startup', async () => {
+    vi.useFakeTimers();
+    const windowId = useWindowStore.getState().openWindow({ typeId: 'chat-session', instanceKey: 'shared' });
+    cleanups.push(() => useWindowStore.getState().closeWindow(windowId));
+    const main = vi.fn(async () => ({ status: 'scrolled' as const, element: null }));
+    cleanups.push(registerChatMessageListScrollHandle('shared', {
+      windowId: 'main', isFocused: () => true, scrollToMessage: main,
+    }));
+    const pending = handleChatSessionActivation({
+      windowId, instanceKey: 'shared', action: 'scrollToMessage', payload: { messageId: 'msg' },
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    const detached = vi.fn(async () => ({ status: 'scrolled' as const, element: null }));
+    cleanups.push(registerChatMessageListScrollHandle('shared', { windowId, scrollToMessage: detached }));
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toEqual({ handled: true, acknowledged: true });
+    expect(main).not.toHaveBeenCalled();
+    expect(detached).toHaveBeenCalledWith('msg');
   });
 
   it('目标行等待挂载超时 → VIEW_NOT_READY', async () => {

@@ -109,9 +109,12 @@ export function useInputBarV2(
   // 使用 ref 保持回调的最新引用，避免闭包陈旧问题
   const optionsRef = useRef(options);
   optionsRef.current = options;
+  const activeStore = useRef(store);
+  activeStore.current = store;
   // 发送重入保护：sendMessage 在真正落库/入队前有多个 await（readiness、模型能力查询），
   // 期间快速连按 Enter / 连点发送会并发进入，队列模式下会把同一内容重复入队
-  const sendInFlightRef = useRef(false);
+  // 切换会话会复用输入栏。上一会话的在途请求不能阻止新会话发送，也不能替它解锁。
+  const sendingStores = useRef(new WeakSet<StoreApi<ChatStore>>());
   // 🔧 订阅合并：使用单个聚合选择器 + shallow 比较
   const {
     sessionId,
@@ -172,14 +175,14 @@ export function useInputBarV2(
 
   // 发送消息
   const sendMessage = useCallback(async () => {
-    if (sendInFlightRef.current) {
+    if (activeStore.current !== store || sendingStores.current.has(store)) {
       return;
     }
-    sendInFlightRef.current = true;
+    sendingStores.current.add(store);
     try {
       await sendMessageInner();
     } finally {
-      sendInFlightRef.current = false;
+      sendingStores.current.delete(store);
     }
 
     async function sendMessageInner() {
@@ -591,7 +594,7 @@ export function useInputBarV2(
       const current = store.getState();
       // Failures after local commit already have a message and retry controls.
       if (current.messageOrder?.some(id => !submitted.messageMap?.has(id) && current.messageMap?.get(id)?.role === 'user')) return;
-      if (current.inputValue !== '' || current.attachments !== submitted.attachments ||
+      if (activeStore.current !== store || current.inputValue !== '' || current.attachments !== submitted.attachments ||
           current.pendingContextRefs !== submitted.pendingContextRefs) {
         if (current.retainUnsentDraft) {
           current.retainUnsentDraft(finalContent, allAttachments,
@@ -977,6 +980,8 @@ export function useInputBarV2(
         await latestBeforeCommit.sendMessage(finalContent, allAttachments);
       }
 
+      // The composer may have been reused for another session during send.
+      if (activeStore.current !== store) return;
       // ★ 发送成功后清除 PDF 页码选择
       if (pdfRefTags && opts?.clearPdfPageRefs) {
         opts.clearPdfPageRefs();

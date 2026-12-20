@@ -778,16 +778,27 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
         // Ignore selection failures from restrictive WebViews.
       }
     };
+    let disposed = false;
     const handleFocusInput = (event: Event) => {
-      const detail = (event as CustomEvent<{ sessionId?: string }>).detail;
+      const detail = (event as CustomEvent<{ sessionId?: string; windowId?: string }>).detail;
       if (detail?.sessionId && detail.sessionId !== sessionId) {
         return;
       }
-      requestAnimationFrame(focusTextarea);
-      window.setTimeout(focusTextarea, 0);
+      const shell = textareaRef.current?.closest<HTMLElement>('[data-wb-window-id]');
+      if (detail?.windowId) {
+        // 工作台已等待目标输入框挂载。同步完成选区定位，避免延迟重试抢回焦点。
+        if (shell?.dataset.wbWindowId === detail.windowId) focusTextarea();
+        return;
+      }
+      const focusIfActive = () => {
+        if (!disposed && (!shell || shell.dataset.focused === 'true')) focusTextarea();
+      };
+      requestAnimationFrame(focusIfActive);
+      window.setTimeout(focusIfActive, 0);
     };
     window.addEventListener('CHAT_V2_FOCUS_INPUT', handleFocusInput);
     return () => {
+      disposed = true;
       window.removeEventListener('CHAT_V2_FOCUS_INPUT', handleFocusInput);
     };
   }, [sessionId]);
