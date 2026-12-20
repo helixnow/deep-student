@@ -172,7 +172,10 @@ export const Settings: React.FC<SettingsComponentProps> = ({
     themeMode, isSystemDark, setThemeMode, themePalette, setThemePalette, customColor, setCustomColor,
     normalizedMcpServers,
   } = useSettingsAppearanceSection({ t, config, isTauriEnvironment });
-  const generalSection = useSettingsGeneralSection({ invoke });
+  const {
+    topbarTopMargin, topbarTopMarginLoaded, setTopbarTopMargin, topbarMarginStatus,
+    logTypeForOpen, setLogTypeForOpen, showRawRequest, setShowRawRequest, rawRequestStatus,
+  } = useSettingsGeneralSection({ invoke });
 
   const {
     vendors,
@@ -199,7 +202,9 @@ export const Settings: React.FC<SettingsComponentProps> = ({
 
   const { loadConfig, handleSave, saveSingleAssignmentField } = useSettingsConfig({ setLoading, configLoadedRef, setExtra, setActiveTab, activeTab, modelAssignments, vendors, modelProfiles, resolvedApiConfigs, refreshVendors: undefined, refreshProfiles: undefined, refreshApiConfigsFromBackend, persistAssignments, saving, setSaving, t, config, setConfig, loading, updateIndicatorRaf });
 
-  const paramsSection = useSettingsParamsSection({ extra, setExtra, invoke, t });
+  const {
+    handleSaveChatStreamTimeout, handleToggleChatStreamAutoCancel, retryLoadParams,
+  } = useSettingsParamsSection({ extra, setExtra, invoke, t });
 
   const shell = useSettingsMobileShell({ isSmallScreen: useStandaloneMobileShell, isActive, activeTab, handleSave, loading, configLoadedRef, onBack });
   const {
@@ -488,10 +493,11 @@ export const Settings: React.FC<SettingsComponentProps> = ({
     automation: () => ({ invoke, listen: isTauri ? tauriListen as unknown as AutomationListen : null }),
     'data-governance': () => ({ tabTarget: dataGovernanceTabTarget }),
     general: () => ({
-      ...generalSection,
-      showRawRequest: generalSection.showRawRequest ?? false,
-      showRawRequestLoaded: generalSection.showRawRequest !== null,
-      invoke,
+      topbarTopMargin, topbarTopMarginLoaded, setTopbarTopMargin,
+      logTypeForOpen, setLogTypeForOpen,
+      showRawRequest: showRawRequest ?? false,
+      showRawRequestLoaded: showRawRequest !== null,
+      setShowRawRequest, invoke, topbarMarginStatus, rawRequestStatus,
     }),
     appearance: () => ({
       uiZoom, zoomLoading, zoomSaving, zoomStatus, handleZoomChange, handleZoomReset,
@@ -500,7 +506,10 @@ export const Settings: React.FC<SettingsComponentProps> = ({
       themeMode, isSystemDark, setThemeMode, themePalette, setThemePalette,
       customColor, setCustomColor, isTauriEnvironment, invoke,
     }),
-    params: () => ({ extra, setExtra, invoke, ...paramsSection }),
+    params: () => ({
+      extra, setExtra, invoke, handleSaveChatStreamTimeout, handleToggleChatStreamAutoCancel,
+      retryLoadParams,
+    }),
     'voice-input': () => ({ voiceInputAssignedModel }),
     memory: () => ({}),
     workbench: () => ({}),

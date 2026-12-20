@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { lazy } from 'react';
+import { ImagePreviewContext } from '../../dstu/editors/imagePreviewContext';
 import { UiKernel } from '../../ui-kernel/kernel';
 import { installOfficialUiPlugins } from '../official/install';
 
@@ -37,13 +39,17 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
   const named = (name: string) => Object.assign(function () {}, { displayName: name });
   const react = {
     createElement(type: any, props: any, ...children: any[]) { return { type, props, children }; },
-    StrictMode: 'StrictMode', Suspense: 'Suspense',
+    lazy, StrictMode: 'StrictMode', Suspense: 'Suspense',
   };
   function tree(value: any): any {
     if (value == null || typeof value !== 'object') return value;
     if (value.type?.displayName === 'UiKernelProvider') {
       onProvider?.(value.props.kernel);
       return tree(value.children[0]);
+    }
+    if (value.type === ImagePreviewContext.Provider) {
+      if (!value.props.value) throw new Error('The application must supply an image preview component');
+      return { type: 'ImagePreviewProvider', children: value.children.map(tree) };
     }
     return {
       type: typeof value.type === 'string' ? value.type : value.type?.displayName ?? value.type?.name,
@@ -90,6 +96,7 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
     './features/workbench/core/materialTier': { getMaterialTier() {} },
     './utils/chatV2DomainEventBridge': { installChatV2DomainEventBridge() {} },
     './logging/errorReporter': { installGlobalErrorReporter: () => () => {}, reportFrontendError: async () => {}, serializeUnknown: (v: any) => v },
+    './dstu/editors/imagePreviewContext': { ImagePreviewContext },
     './dstu': { setDstuLogger() {}, createLoggerFromDebugPlugin() {} },
     './debug-panel/debugMasterSwitch': { debugMasterSwitch: { isEnabled: () => false, addListener: () => () => {} }, debugLog: { warn() {} } },
     './mcp/mcpService': { McpService: { dispose() {} }, bootstrapMcpFromSettings: async () => { trace.push(['runtime.mcp']); } },

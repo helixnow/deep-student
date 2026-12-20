@@ -5,16 +5,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => {
   let activeMermaidRenders = 0;
   let maxConcurrentMermaidRenders = 0;
-  let renderDelayMs = 0;
+  let nextRender: Promise<void> | undefined;
 
   return {
     resetConcurrency: () => {
       activeMermaidRenders = 0;
       maxConcurrentMermaidRenders = 0;
-      renderDelayMs = 0;
+      nextRender = undefined;
     },
-    setRenderDelayMs: (ms: number) => {
-      renderDelayMs = ms;
+    holdNextRender: () => {
+      let release!: () => void;
+      nextRender = new Promise<void>((resolve) => { release = resolve; });
+      return release;
     },
     getMaxConcurrentMermaidRenders: () => maxConcurrentMermaidRenders,
     mermaidInitialize: vi.fn(),
@@ -22,9 +24,9 @@ const mocks = vi.hoisted(() => {
       activeMermaidRenders += 1;
       maxConcurrentMermaidRenders = Math.max(maxConcurrentMermaidRenders, activeMermaidRenders);
       try {
-        if (renderDelayMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, renderDelayMs));
-        }
+        const pending = nextRender;
+        nextRender = undefined;
+        if (pending) await pending;
         return {
           svg: `<svg aria-roledescription="flowchart-v2" viewBox="0 0 200 100"><text>${code.slice(0, 20)}</text></svg>`,
         };
@@ -282,7 +284,6 @@ describe('Mermaid single-flight render queue & off-screen theme-toggle gating', 
     const io = installControllableIntersectionObserver();
     restoreIO = io.restore;
     document.documentElement.classList.add('dark');
-    mocks.setRenderDelayMs(15);
 
     const { container } = render(
       <div>
@@ -300,17 +301,54 @@ describe('Mermaid single-flight render queue & off-screen theme-toggle gating', 
 
     await clickRunButton(first);
     await clickRunButton(second);
-    await waitFor(() => expect(mocks.mermaidRender).toHaveBeenCalledTimes(2));
-
+    // A render call only means the async job started. Both previews must have
+    // committed and subscribed to theme changes before the toggle.
+    await waitFor(() => {
+      expect(mocks.mermaidRender).toHaveBeenCalledTimes(2);
+      expect(first.querySelector('[data-mermaid-diagram] svg')).not.toBeNull();
+      expect(second.querySelector('[data-mermaid-diagram] svg')).not.toBeNull();
+    });
     expect(mocks.getMaxConcurrentMermaidRenders()).toBe(1);
 
-    // Toggle Dark -> Light with both visible
-    await act(async () => {
-      document.documentElement.classList.remove('dark');
-      await Promise.resolve();
-    });
+    // Hold the first light render while both visible diagrams request an update.
+    const release = mocks.holdNextRender();
+    try {
+      await act(async () => { document.documentElement.classList.remove('dark'); });
+      await waitFor(() => expect(mocks.mermaidRender).toHaveBeenCalledTimes(3));
+    } finally {
+      await act(async () => { release(); });
+    }
 
     await waitFor(() => expect(mocks.mermaidRender).toHaveBeenCalledTimes(4));
+    expect(mocks.mermaidInitialize.mock.calls.map(([config]) => config.theme))
+      .toEqual(['dark', 'dark', 'neutral', 'neutral']);
+    expect(mocks.mermaidRender.mock.calls.slice(2).map(([, code]) => code).sort())
+      .toEqual(mocks.mermaidRender.mock.calls.slice(0, 2).map(([, code]) => code).sort());
+    expect(mocks.getMaxConcurrentMermaidRenders()).toBe(1);
+  });
+
+  it('catches a theme change during the initial render when the preview first becomes visible', async () => {
+    const io = installControllableIntersectionObserver();
+    restoreIO = io.restore;
+    document.documentElement.classList.add('dark');
+    const { container } = render(
+      <CodeBlock className="language-mermaid">{'flowchart TD\n  A1 --> A2'}</CodeBlock>,
+    );
+    const release = mocks.holdNextRender();
+    try {
+      await clickRunButton(container);
+      await waitFor(() => expect(mocks.mermaidRender).toHaveBeenCalledTimes(1));
+      expect(container.querySelector('.mermaid-preview')).toBeNull();
+      document.documentElement.classList.remove('dark');
+    } finally {
+      await act(async () => { release(); });
+    }
+
+    await waitFor(() => expect(container.querySelector('[data-mermaid-diagram] svg')).not.toBeNull());
+    const preview = container.querySelector('.mermaid-preview')!;
+    await act(async () => { io.setIntersecting(preview, true); });
+    await waitFor(() => expect(mocks.mermaidRender).toHaveBeenCalledTimes(2));
+    expect(mocks.mermaidInitialize.mock.calls.map(([config]) => config.theme)).toEqual(['dark', 'neutral']);
     expect(mocks.getMaxConcurrentMermaidRenders()).toBe(1);
   });
 
