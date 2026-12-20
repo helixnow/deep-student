@@ -38,7 +38,7 @@ import { CONVERT_MARKDOWN_TO_NOTE_EVENT } from '../../dragDropRouting';
 import EpubPreview from './EpubPreview';
 import { loadTextPreviewContent } from './textPreviewLoader';
 import { usePdfFocusListener } from './usePdfFocusListener';
-import { isAndroidMobileShell, isMobilePlatform, isWebUiShell } from '@/utils/platform';
+import { isAndroidMobileShell, isMobilePlatform, isWebUiShell, supportsStreamProtocol } from '@/utils/platform';
 import { pickWebViewFiles } from '@/utils/pickWebViewFiles';
 import { withStagedTextbookFile } from '../../textbookFileImport';
 
@@ -47,7 +47,7 @@ const MOBILE_PREVIEW_MAX_BYTES = 30 * 1024 * 1024;
 const getPreviewMaxBytes = (): number =>
   (isMobilePlatform() ? MOBILE_PREVIEW_MAX_BYTES : LARGE_FILE_THRESHOLD);
 import { PreviewStatus } from './PreviewStatus';
-import { createPreviewPersistController } from './previewPersistence';
+import { createPreviewPersistController, type PreviewPersistController } from './previewPersistence';
 import { usePreviewPdfPageRefs } from './usePreviewPdfPageRefs';
 import { useReferenceToChat } from '@/features/learning-hub/useReferenceToChat';
 import { canOpenFilesExternally, openFileExternally } from '@/utils/systemFileOpener';
@@ -78,11 +78,12 @@ const LoadingSpinner: React.FC = () => {
  */
 const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   node,
-  isActive,
+  isActive = true,
+  readOnly = false,
   focusScopeId,
   pdfToolbarVariant,
 }) => {
-  const { t } = useTranslation(['textbook', 'common', 'learningHub', 'pdf']);
+  const { t, i18n } = useTranslation(['textbook', 'common', 'learningHub', 'pdf']);
   const {
     zoomScale,
     fontScale,
@@ -94,36 +95,8 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     setPreviewType,
   } = usePreviewContext();
 
-  // ★ 追踪最新值的 ref（persist controller merge 用）
-  const nodePathRef = useRef(node.path);
-  const nodeIdRef = useRef(node.id);
-  const nodeMetadataRef = useRef(node.metadata);
-
-  // 同步最新值到 ref
-  useEffect(() => {
-    nodePathRef.current = node.path;
-    nodeIdRef.current = node.id;
-    nodeMetadataRef.current = node.metadata;
-  }, [node.path, node.id, node.metadata]);
-
-  const persistControllerRef = useRef(
-    createPreviewPersistController(
-      {
-        kind: 'textbook',
-        nodeId: node.id,
-        nodePath: node.path,
-        // ★ 创建时快照：控制器内部只提取 readingProgress/bookmarks 白名单字段，
-        // dispose flush 不回读活 ref（避免 node 切换后串写新节点数据）
-        metadata: node.metadata as Record<string, unknown> | undefined,
-      },
-      {
-        onBookmarksError: (err) => {
-          console.error('[TextbookContentView] Failed to save bookmarks:', err);
-          showGlobalNotification('error', t('textbook:bookmarkSaveFailed'));
-        },
-      },
-    ),
-  );
+  // 每本教材独立持有控制器。卸载后迟到的回调不能再排入下一本教材的写队列。
+  const persistControllerRef = useRef<PreviewPersistController | null>(null);
   
   // 非 PDF 文件的内容状态（富文档为 base64；text 模式为已解码/提取后的文本）
   const [fileContent, setFileContent] = useState<string | null>(null);
@@ -139,18 +112,16 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   // ★ 非 PDF 内容加载超时检测（同 PDF 初始态：避免 invoke 挂起时用户被困在 spinner）
   const [contentLoadTimedOut, setContentLoadTimedOut] = useState(false);
 
-  // 从 node.metadata 提取书签列表（声明提前到渲染期重置块之前）
-  const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>(() =>
+    Array.isArray(node.metadata?.bookmarks) ? node.metadata.bookmarks as Bookmark[] : []);
 
   // 处理导出选中页面（已废弃，保留空回调以兼容 TextbookPdfViewer 接口）
   const handleExportSelectedPages = useCallback(() => {}, []);
 
   // 从 node.metadata.filePath 获取文件路径
   const filePath = node.metadata?.filePath as string | undefined;
-  // ★ 2026-06-12（审阅问题 R1/R4）：filePathStat.path 记录实际可用的路径。
-  // original_path 失效时回退到 VFS blob 文件（导入时已复制），
-  // PDF 继续走 pdfstream:// 流式加载而非整文件 base64 过 IPC。
-  const [filePathStat, setFilePathStat] = useState<{ available: boolean; size?: number; path?: string } | null>(
+  // 非 PDF 文件的本地路径探测结果
+  const [filePathStat, setFilePathStat] = useState<{ available: boolean; size?: number; path?: string }>(
     filePath ? { available: true, path: filePath } : { available: false }
   );
   // ★ 2026-06-12（审阅 UI/UX）：文件失联后的"重新关联"支持
@@ -159,23 +130,6 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   // ★ 不支持预览的文件用系统默认应用打开（避免死胡同）
   const [isOpeningExternal, setIsOpeningExternal] = useState(false);
 
-  // ★ 同一挂载实例可能收到不同的 node（UnifiedAppPanel 未按 node.id 加 key）。
-  // 渲染期重置派生状态，避免旧节点的内容/错误/选页/路径探测结果泄漏到新节点
-  // （例如旧 docx 的 contentError 会让新打开的 PDF 直接显示错误态）。
-  const [prevNodeId, setPrevNodeId] = useState(node.id);
-  if (prevNodeId !== node.id) {
-    setPrevNodeId(node.id);
-    setFileContent(null);
-    setContentError(null);
-    setContentLoading(false);
-    setPdfInitTimedOut(false);
-    setContentLoadTimedOut(false);
-    setFilePathStat(filePath ? { available: true, path: filePath } : { available: false });
-    // ★ 书签也在渲染期同步重置，避免新节点首帧短暂显示旧节点书签
-    const nextBookmarks = node.metadata?.bookmarks as Bookmark[] | undefined;
-    setBookmarks(Array.isArray(nextBookmarks) ? nextBookmarks : []);
-  }
-  
   // 根据 previewType 确定渲染模式（优先使用数据库值，若为 none 则根据扩展名推断）
   const resolvedPreviewType = resolveTextbookPreviewType(node.previewType, node.name);
   const isPdf = resolvedPreviewType === 'pdf';
@@ -204,61 +158,37 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     setPreviewType(contextPreviewType);
   }, [isDocx, isPptx, isText, isXlsx, resolvedPreviewType, setPreviewType]);
 
-  // 校验 filePath 是否可访问（用于失效回退）
-  // #59: PDF 走 pdfstream:// 协议加载，探测必须使用与协议一致的白名单规则，
-  // 否则 get_file_size 成功但实际加载 403，且永远不会回退到数据库。
+  // 首次激活前不拉取 PDF，激活之后隐藏窗口仅暂停画布，保留视口和编辑状态。
+  const [wasActive, setWasActive] = useState(isActive);
   useEffect(() => {
+    if (isActive) setWasActive(true);
+  }, [isActive]);
+  const loadPdf = isPdf && (isActive || wasActive);
+
+  // 只在支持流式协议的平台校验原始路径。导入副本的查找、探测和字节回退
+  // 由 usePdfLoader 统一执行，避免并发探测和在校验前就把失效路径交给 PDF.js。
+  const originalPdfPath = loadPdf && supportsStreamProtocol() ? filePath : undefined;
+  const [pdfAccess, setPdfAccess] = useState<{ path: string; attempt: number; available: boolean } | null>(null);
+  const checkingPdfPath = !!originalPdfPath &&
+    (pdfAccess?.path !== originalPdfPath || pdfAccess.attempt !== relinkTick);
+  useEffect(() => {
+    if (!originalPdfPath) return;
+    let cancelled = false;
+    void invoke<{ available: boolean }>('pdfstream_check_access', { path: originalPdfPath })
+      .then(result => !!result?.available, () => false)
+      .then(available => {
+        if (!cancelled) setPdfAccess({ path: originalPdfPath, attempt: relinkTick, available });
+      });
+    return () => { cancelled = true; };
+  }, [originalPdfPath, relinkTick]);
+
+  // 非 PDF 文件仍使用本地读取，路径不可用时回退到 VFS。
+  useEffect(() => {
+    if (isPdf) return;
     let isActive = true;
-    const checkPdfStreamAccess = async (candidate: string) => {
-      try {
-        return await invoke<{ available: boolean; size?: number; reason?: string }>(
-          'pdfstream_check_access',
-          { path: candidate }
-        );
-      } catch {
-        return { available: false } as { available: boolean; size?: number; reason?: string };
-      }
-    };
 
     const checkFilePath = async () => {
       try {
-        if (isPdf) {
-          // 1. 优先尝试 original_path
-          if (filePath) {
-            const access = await checkPdfStreamAccess(filePath);
-            if (!isActive) return;
-            if (access.available) {
-              setFilePathStat({ available: true, size: access.size, path: filePath });
-              return;
-            }
-            console.warn(
-              '[TextbookContentView] filePath not streamable, trying VFS blob:',
-              filePath,
-              access.reason
-            );
-          }
-
-          // 2. ★ 回退到 VFS blob 文件（导入时复制的内容副本）
-          try {
-            const blobPath = await invoke<string | null>('vfs_get_file_blob_path', { id: node.id });
-            if (!isActive) return;
-            if (blobPath) {
-              const access = await checkPdfStreamAccess(blobPath);
-              if (!isActive) return;
-              if (access.available) {
-                setFilePathStat({ available: true, size: access.size, path: blobPath });
-                return;
-              }
-            }
-          } catch (blobErr: unknown) {
-            console.warn('[TextbookContentView] blob path lookup failed:', blobErr);
-          }
-
-          if (!isActive) return;
-          setFilePathStat({ available: false });
-          return;
-        }
-
         if (!filePath) {
           setFilePathStat({ available: false });
           return;
@@ -280,23 +210,22 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     };
   }, [filePath, isPdf, node.id, relinkTick]);
 
-  const effectiveFilePath = filePathStat?.available ? (filePathStat.path ?? filePath) : undefined;
-  const effectiveFileSize = filePathStat?.available ? filePathStat.size : undefined;
-
   // 使用统一的 PDF 加载 Hook（支持缓存、去重、大文件检测）
   const {
     file: pdfFile,
-    loading: pdfLoading,
+    filePath: pdfFilePath,
     error: pdfError,
     isLargeFile: isPdfLargeFile,
-    retry: retryPdfLoad,
   } = usePdfLoader({
     nodeId: node.id,
     fileName: node.name,
-    filePath: effectiveFilePath,
+    filePath: pdfAccess?.available ? originalPdfPath : undefined,
     cacheKey: `${node.id}:${node.updatedAt || ''}:${relinkTick}`,
-    enabled: isPdf && !effectiveFilePath, // 只有当是 PDF 且没有可用 filePath 时才从数据库加载
+    enabled: loadPdf && !checkingPdfPath,
   });
+
+  const effectiveFilePath = isPdf ? pdfFilePath : filePathStat.available ? filePathStat.path : undefined;
+  const effectiveFileSize = filePathStat.available ? filePathStat.size : undefined;
 
   const { selectedPages, selectionTarget, handlePageSelectionChange } = usePreviewPdfPageRefs({
     resourceKey: node.id,
@@ -477,12 +406,12 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   }, [node.metadata?.bookmarks]);
 
   const handleProgressChange = useCallback((progress: ReadingProgress) => {
-    persistControllerRef.current.scheduleProgress(progress);
+    persistControllerRef.current?.scheduleProgress(progress);
   }, []);
 
   const handleBookmarksChange = useCallback((newBookmarks: Bookmark[]) => {
     setBookmarks(newBookmarks);
-    persistControllerRef.current.scheduleBookmarks(newBookmarks);
+    persistControllerRef.current?.scheduleBookmarks(newBookmarks);
   }, []);
 
   // 划词「引用到对话」：selectedText + 页码 locator 随资源引用进入会话上下文
@@ -499,29 +428,22 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     });
   }, [referenceToChat, node.sourceId, node.id, node.name]);
 
-  // ★ node 切换 / unmount：flush 旧控制器再换新（避免串写邻文档）。
-  // 旧控制器 dispose 用的是它创建时的快照；新控制器在 refs 同步 effect
-  // 之后创建，此时 ref 已指向新 node 的 metadata。
   useEffect(() => {
-    persistControllerRef.current.dispose();
-    persistControllerRef.current = createPreviewPersistController(
-      {
-        kind: 'textbook',
-        nodeId: nodeIdRef.current,
-        nodePath: nodePathRef.current,
-        metadata: nodeMetadataRef.current as Record<string, unknown> | undefined,
-      },
+    const controller = createPreviewPersistController(
+      { kind: 'textbook', nodeId: node.id, nodePath: node.path },
       {
         onBookmarksError: (err) => {
           console.error('[TextbookContentView] Failed to save bookmarks:', err);
-          showGlobalNotification('error', t('textbook:bookmarkSaveFailed'));
+          showGlobalNotification('error', i18n.t('textbook:bookmarkSaveFailed'));
         },
       },
     );
+    persistControllerRef.current = controller;
     return () => {
-      persistControllerRef.current.dispose();
+      persistControllerRef.current = null;
+      void controller.dispose();
     };
-  }, [node.id]);
+  }, [node.id, node.path, i18n]);
 
   // ★ 非 PDF 文件重试加载
   const retryContentLoad = useCallback(() => {
@@ -584,17 +506,19 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     loading: isRelinking,
   };
 
-  // ★ PDF 初始态 spinner 超时检测（10 秒后显示提示 + 重试按钮，避免无限旋转）
+  // 超时覆盖原路径探测和实际文件读取。重试同时废弃两者的旧结果。
+  const retryPdfLoad = useCallback(() => {
+    setPdfInitTimedOut(false);
+    setRelinkTick(tick => tick + 1);
+  }, []);
   useEffect(() => {
-    if (!isPdf || effectiveFilePath || pdfFile || pdfLoading || pdfError) {
-      setPdfInitTimedOut(false);
-      return;
-    }
+    setPdfInitTimedOut(false);
+    if (!loadPdf || pdfFilePath || pdfFile || pdfError) return;
     const timer = window.setTimeout(() => {
       setPdfInitTimedOut(true);
     }, 10_000);
     return () => window.clearTimeout(timer);
-  }, [isPdf, effectiveFilePath, pdfFile, pdfLoading, pdfError]);
+  }, [loadPdf, pdfFilePath, pdfFile, pdfError, relinkTick]);
 
   // ★ 非 PDF 内容加载超时检测（读文件 / VFS invoke 挂起时给用户重试出口）
   useEffect(() => {
@@ -628,17 +552,8 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   // ★ 移除 filePath 为空时的硬性错误，改为在内容加载失败时显示错误
   // 因为从 attachments 迁移的文件可能没有 filePath，但可以通过 vfs_get_attachment_content 获取内容
   
-  // PDF 文件：如果没有 filePath 且没有 pdfFile，显示加载中或错误
+  if (isPdf && !loadPdf) return null;
   if (isPdf && !effectiveFilePath && !pdfFile) {
-    if (pdfLoading) {
-      return (
-        <PreviewStatus
-          tone="loading"
-          title={t('common:loading')}
-          description={isPdfLargeFile ? t('textbook:loading.largeFile') : undefined}
-        />
-      );
-    }
     if (pdfError) {
       return (
         <PreviewStatus
@@ -657,7 +572,8 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
       <PreviewStatus
         tone="loading"
         title={t('common:loading')}
-        description={pdfInitTimedOut ? t('textbook:loading.timeout') : undefined}
+        description={pdfInitTimedOut ? t('textbook:loading.timeout') :
+          isPdfLargeFile ? t('textbook:loading.largeFile') : undefined}
         actions={
           pdfInitTimedOut
             ? [
@@ -708,7 +624,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   );
 
   // ★ stale-while-revalidate：同一节点重新加载（如重新关联后刷新）时保留已渲染内容，
-  // 仅在完全没有内容时显示加载视图；节点切换时 fileContent 已在渲染期重置为 null，不会串文档。
+  // 仅在完全没有内容时显示加载视图；不同教材的内部视图由 node.id 隔离。
 
   // DOCX 预览
   if (isDocx) {
@@ -765,12 +681,14 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
           <TextFilePreview
             content={fileContent}
             fileName={node.name}
+            resourceId={node.id}
+            canCoEdit={isActive && !readOnly}
             onConvertToNote={
-              /\.(md|markdown)$/i.test(node.name)
-                ? () =>
+              !readOnly && /\.(md|markdown)$/i.test(node.name)
+                ? (content) =>
                     window.dispatchEvent(
                       new CustomEvent(CONVERT_MARKDOWN_TO_NOTE_EVENT, {
-                        detail: { resourceId: node.id, name: node.name, content: fileContent },
+                        detail: { resourceId: node.id, name: node.name, content },
                       }),
                     )
                 : undefined
@@ -810,6 +728,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   // 优先使用 filePath（本地文件），否则使用从数据库加载的 pdfFile
   return (
     <TextbookPdfViewer
+      isActive={isActive}
       file={pdfFile}
       filePath={effectiveFilePath || ''}
       fileName={node.name}
@@ -833,7 +752,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
 
 const TextbookContentView: React.FC<ContentViewProps> = (props) => (
   <PreviewProvider>
-    <TextbookContentViewInner {...props} />
+    <TextbookContentViewInner key={props.node.id} {...props} />
   </PreviewProvider>
 );
 

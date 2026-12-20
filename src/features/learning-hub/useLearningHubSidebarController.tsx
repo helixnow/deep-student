@@ -843,12 +843,12 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     [items, pendingFolderDraft]
   );
 
-  // ★ Cmd+Z 撤销：仅当来源文件夹可确定时记录移动操作。
-  // 文件夹视图的非搜索列表 = 当前文件夹的直接子项，来源即 folderId；
-  // 收藏/最近/搜索结果里的项来源未知（path 是名称链，无 ID），不记录。
-  const canRecordMoveUndo =
-    mode !== 'canvas' && effectivePath.viewKind === 'folder' && !isSearching;
-  const moveUndoSourceFolderId = effectivePath.folderId;
+  // 智能文件夹、搜索和收藏等视图可混合多个目录，移动前须逐项查询实际父目录。
+  // undefined 表示来源待查，null 专指根目录。
+  const canRecordMoveUndo = mode !== 'canvas' && canMoveInCurrentView;
+  const moveUndoSourceFolderId = effectivePath.viewKind === 'folder' && !effectivePath.typeFilter && !isSearching
+    ? currentCreatableFolderId
+    : undefined;
 
   const handleMoveItem = useCallback((itemId: string, targetFolderId: string | null) => moveSingleItem({
     items,

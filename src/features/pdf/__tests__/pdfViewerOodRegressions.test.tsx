@@ -12,6 +12,7 @@ import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dstu } from '@/dstu';
+import { pdfViewStateKey, savePdfViewState } from '../pdfViewState';
 import { dispatchTypedEvent } from '@/events';
 import { usePdfPageRefs } from '@/features/chat/components/input-bar/usePdfPageRefs';
 import type { PdfPageRefTarget } from '@/features/chat/components/input-bar/pdfPageRefRouting';
@@ -102,6 +103,7 @@ vi.mock('@/ui-kernel/bootstrap', () => ({
 vi.mock('@/dstu', () => ({
   dstu: {
     get: vi.fn(async () => ({ ok: false })),
+    setMetadata: vi.fn(),
     update: vi.fn(async () => ({ ok: true })),
   },
 }));
@@ -351,6 +353,83 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
   });
 
   describe('EnhancedPdfViewer interactive regressions', () => {
+    it('commits a bookmark rename before a same-turn close can dispose the book', async () => {
+      const mark = { id: 'chapter', page: 1, title: 'Chapter 1', createdAt: 1 };
+      const onBookmarksChange = vi.fn();
+      const { unmount } = render(<EnhancedPdfViewer url="/chapters.pdf" resourcePath="/tb_chapters"
+        bookmarks={[mark]} onBookmarksChange={onBookmarksChange} />);
+      fireEvent.click(await screen.findByRole('button', { name: 'More' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Edit Bookmark' }));
+      const input = await screen.findByDisplayValue(mark.title);
+      fireEvent.change(input, { target: { value: '  Summary  ' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      unmount();
+      expect(onBookmarksChange).toHaveBeenCalledExactlyOnceWith([{ ...mark, title: 'Summary' }]);
+    });
+
+    it('honors an explicit first page over an older local reading position, retaining the fallback if omitted', async () => {
+      const resourcePath = '/tb_position';
+      const open = (initialPage?: number) => render(
+        <EnhancedPdfViewer url="/position.pdf" resourcePath={resourcePath} initialPage={initialPage} />,
+      );
+      savePdfViewState(resourcePath, { page: 8 });
+      try {
+        const fallback = open();
+        await waitFor(() => expect(mockState.scrollToIndex).toHaveBeenCalledWith(7, { align: 'start' }));
+        fallback.unmount();
+        mockState.scrollToIndex.mockClear();
+        const first = open(0);
+        await waitFor(() => expect(first.container.querySelector('input[inputmode="numeric"]')).toHaveValue('1'));
+        expect(mockState.scrollToIndex).not.toHaveBeenCalled();
+      } finally {
+        localStorage.removeItem(pdfViewStateKey(resourcePath));
+      }
+    });
+
+    it.each([false, true])('keeps a reverted highlight after close, including when a write has started (%s)', async (inFlight) => {
+      const original = {
+        id: 'change-me', pageIndex: 1, text: 'Claim', color: '#fef08a', coordVersion: 2,
+        createdAt: 1, rects: [{ x: .15, y: .25, width: .4, height: .1 }],
+      };
+      let highlights = [original];
+      let revision = 1;
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      const read = vi.mocked(dstu.get);
+      const write = vi.mocked(dstu.setMetadata);
+      read.mockImplementation(async () => ({
+        ok: true, value: { metadata: { highlights, annotationRevision: String(revision) } },
+      } as never));
+      write.mockReset().mockImplementation(async (_path, data) => {
+        if (inFlight) await pending;
+        highlights = data.highlights as typeof highlights;
+        revision++;
+        return { ok: true, value: undefined };
+      });
+      try {
+        const { unmount } = render(<EnhancedPdfViewer url="/claim.pdf" resourcePath="/tb_claim" />);
+        fireEvent.click(await screen.findByTitle('Claim'));
+        const color = (name: string) => screen.getByTitle(new RegExp('^' + name + ' ·'));
+        vi.useFakeTimers();
+        fireEvent.click(color('Green'));
+        expect(color('Green')).toHaveAttribute('aria-pressed', 'true');
+        if (inFlight) {
+          await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+          expect(write).toHaveBeenCalledTimes(1);
+        }
+        fireEvent.click(color('Yellow'));
+        expect(color('Yellow')).toHaveAttribute('aria-pressed', 'true');
+        unmount();
+        await act(async () => { finish(); });
+        expect(highlights).toEqual([original]);
+        expect(write).toHaveBeenCalledTimes(inFlight ? 2 : 0);
+      } finally {
+        finish();
+        read.mockReset();
+        write.mockReset();
+      }
+    });
+
     it('keeps an empty page draft and never jumps for invalid or out-of-range pages', async () => {
       mockState.documentBehavior.numPages = 100;
       const onPageChange = vi.fn();

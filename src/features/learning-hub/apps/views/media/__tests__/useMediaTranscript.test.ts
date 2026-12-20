@@ -82,6 +82,62 @@ describe('useMediaTranscript', () => {
     expect(result.current.estimate).toBeNull();
   });
 
+  it('fetches the actual cues when a retry returns the completed status without segments', async () => {
+    invokeMock.mockResolvedValueOnce({ status: 'partial', segments: [segment(0, 2)] })
+      .mockResolvedValueOnce({ status: 'completed', progress: { completedSegments: 1, totalSegments: 1 } })
+      .mockResolvedValueOnce({ status: 'completed', segments: [segment(0, 1)] });
+    const { result } = renderHook(() => useMediaTranscript({ resourceId: 'file_retry' }));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await act(async () => { await result.current.start(); });
+    expect(invokeMock).toHaveBeenLastCalledWith('media_transcript_get', { resourceId: 'file_retry' });
+    expect(result.current.transcript?.segments[0].status).toBe('done');
+  });
+
+  it('keeps the most recent transcript when the first read returns after a refresh', async () => {
+    let finish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ status: 'none', segments: [] });
+    })).mockResolvedValueOnce({ status: 'completed', segments: [segment(0, 1)] });
+    const { result } = renderHook(() => useMediaTranscript({ resourceId: 'file_refresh' }));
+    await act(async () => { await result.current.refresh(); });
+    await act(async () => { finish(); });
+    expect(result.current.loading).toBe(false);
+    expect(result.current.transcript?.segments[0].text).toBe('s0');
+  });
+
+  it('does not let an earlier read undo a successful retry while waiting for progress events', async () => {
+    let finish!: () => void;
+    invokeMock.mockResolvedValueOnce({ status: 'failed' })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ status: 'failed' }); }))
+      .mockResolvedValueOnce({ status: 'queued' });
+    const { result } = renderHook(() => useMediaTranscript({ resourceId: 'file_retry' }));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    let refresh!: Promise<void>;
+    act(() => { refresh = result.current.refresh(); });
+    await act(async () => { await result.current.start(); });
+    await act(async () => { finish(); await refresh; });
+    expect(result.current.loading).toBe(false);
+    expect(result.current.transcript?.status).toBe('queued');
+  });
+
+  it.each(['start', 'requestEstimate', 'cancel'] as const)('ignores late %s results after switching media', async (action) => {
+    let finish!: () => void;
+    invokeMock.mockResolvedValueOnce({ status: 'failed' })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ status: 'queued' }); }))
+      .mockResolvedValueOnce({ status: 'completed', segments: [segment(0, 1)] });
+    const { result, rerender } = renderHook(resourceId => useMediaTranscript({ resourceId }), { initialProps: 'A' });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    let pending!: Promise<unknown>;
+    act(() => { pending = result.current[action](); });
+    rerender('B');
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect([result.current.starting, result.current.estimating, result.current.cancelling]).toEqual([false, false, false]);
+    await act(async () => { finish(); await pending; });
+    expect(result.current.estimate).toBeNull();
+    expect(result.current.transcript?.status).toBe('completed');
+    expect(invokeMock).toHaveBeenCalledTimes(3);
+  });
+
   it('rejects empty or non-subtitle paths in importFromPath before invoking backend', async () => {
     invokeMock.mockResolvedValueOnce({ status: 'done', segments: [segment(0, 1)] });
     const { result } = renderHook(() => useMediaTranscript({ resourceId: 'file_3' }));

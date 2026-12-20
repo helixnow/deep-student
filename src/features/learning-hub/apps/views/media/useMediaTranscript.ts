@@ -39,7 +39,7 @@ export interface UseMediaTranscriptOptions {
 
 export interface UseMediaTranscriptResult {
   transcript: MediaTranscript | null;
-  /** 首次拉取中 */
+  /** 首次拉取或手动刷新中 */
   loading: boolean;
   /** 最近一次错误（拉取 / 后端 error 事件） */
   error: string | null;
@@ -83,7 +83,7 @@ export function useMediaTranscript({
   const idSetRef = useRef(new Set<string>());
   idSetRef.current = new Set([resourceId, ...aliasIds].filter((v): v is string => Boolean(v)));
 
-  // 切资源使旧导入和读取都失效，导入成功仅使之前的读取失效。
+  // 切资源时所有操作失效。新读取和成功的写入会取代旧读取。
   const resourceGenerationRef = useRef(0);
   const readGenerationRef = useRef(0);
   const lastEventAtRef = useRef(0);
@@ -91,7 +91,7 @@ export function useMediaTranscript({
   const lastFetchAtRef = useRef(0);
 
   const fetchTranscript = useCallback(async () => {
-    const generation = readGenerationRef.current;
+    const generation = ++readGenerationRef.current;
     const id = resourceIdRef.current;
     lastFetchAtRef.current = Date.now();
     try {
@@ -112,13 +112,18 @@ export function useMediaTranscript({
       setError(null);
     } catch (err: unknown) {
       if (generation !== readGenerationRef.current) return;
-      // 后端尚未提供命令（旧版本）时退化为「未转写」，转写入口仍可见
+      // 保留已读到的段。初次读取失败时由视图根据 error 提示重试。
       setTranscript((prev) => prev ?? EMPTY_TRANSCRIPT);
       setError(getErrorMessage(err));
     } finally {
       if (generation === readGenerationRef.current) setLoading(false);
     }
   }, []);
+
+  const refresh = useCallback(() => {
+    setLoading(true);
+    return fetchTranscript();
+  }, [fetchTranscript]);
 
   const scheduleRefetch = useCallback(
     (immediate = false) => {
@@ -139,8 +144,10 @@ export function useMediaTranscript({
 
   // 初次加载 / 切换资源
   useEffect(() => {
-    resourceGenerationRef.current += 1;
-    readGenerationRef.current += 1;
+    lastEventAtRef.current = 0;
+    setEstimating(false);
+    setStarting(false);
+    setCancelling(false);
     setTranscript(null);
     setEstimate(null);
     setError(null);
@@ -148,15 +155,16 @@ export function useMediaTranscript({
       setLoading(false);
       return;
     }
-    setLoading(true);
-    void fetchTranscript();
+    void refresh();
     return () => {
+      resourceGenerationRef.current += 1;
+      readGenerationRef.current += 1;
       if (refetchTimerRef.current !== null) {
         window.clearTimeout(refetchTimerRef.current);
         refetchTimerRef.current = null;
       }
     };
-  }, [enabled, resourceId, fetchTranscript]);
+  }, [enabled, resourceId, refresh]);
 
   // 事件订阅
   useEffect(() => {
@@ -205,24 +213,28 @@ export function useMediaTranscript({
   ], [handleVisibility]);
 
   const requestEstimate = useCallback(async () => {
+    const generation = resourceGenerationRef.current;
     setEstimating(true);
     try {
       const result = await mediaTranscriptApi.estimate(resourceIdRef.current);
-      setEstimate(result);
+      if (generation === resourceGenerationRef.current) setEstimate(result);
       return { ok: true as const, value: result };
     } catch (err: unknown) {
       return { ok: false as const, error: getErrorMessage(err) };
     } finally {
-      setEstimating(false);
+      if (generation === resourceGenerationRef.current) setEstimating(false);
     }
   }, []);
 
   const clearEstimate = useCallback(() => setEstimate(null), []);
 
   const start = useCallback(async () => {
+    const generation = resourceGenerationRef.current;
     setStarting(true);
     try {
       const next = await mediaTranscriptApi.start(resourceIdRef.current);
+      if (generation !== resourceGenerationRef.current) return { ok: true as const, value: next };
+      readGenerationRef.current += 1;
       // start 返回现状；未给出状态时乐观进入 queued，等事件推进
       setTranscript((prev) => {
         const base = next.segments.length > 0 ? next : { ...(prev ?? EMPTY_TRANSCRIPT), progress: next.progress ?? prev?.progress ?? null };
@@ -231,23 +243,32 @@ export function useMediaTranscript({
       setError(null);
       setEstimate(null);
       lastEventAtRef.current = Date.now();
+      // start 只返回状态。若已结束，后续没有轮询或进度事件来补全字幕。
+      if (!next.segments.length && (next.status === 'completed' || next.status === 'partial' || next.status === 'failed')) {
+        await refresh();
+      } else {
+        setLoading(false);
+      }
       return { ok: true as const, value: next };
     } catch (err: unknown) {
       return { ok: false as const, error: getErrorMessage(err) };
     } finally {
-      setStarting(false);
+      if (generation === resourceGenerationRef.current) setStarting(false);
     }
-  }, []);
+  }, [refresh]);
 
   const cancel = useCallback(async () => {
+    const generation = resourceGenerationRef.current;
     setCancelling(true);
     try {
       await mediaTranscriptApi.cancel(resourceIdRef.current);
     } catch (err: unknown) {
-      setError(getErrorMessage(err));
+      if (generation === resourceGenerationRef.current) setError(getErrorMessage(err));
     } finally {
-      setCancelling(false);
-      void fetchTranscript();
+      if (generation === resourceGenerationRef.current) {
+        setCancelling(false);
+        void fetchTranscript();
+      }
     }
   }, [fetchTranscript]);
 
@@ -293,7 +314,7 @@ export function useMediaTranscript({
     clearEstimate,
     start,
     cancel,
-    refresh: fetchTranscript,
+    refresh,
     importFromPath,
     exportToPath,
   };

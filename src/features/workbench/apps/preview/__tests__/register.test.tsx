@@ -1,5 +1,6 @@
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { appRegistry } from '../../../core/appRegistry';
 import type { ActivationContext } from '../../../core/types';
 import { FILE_PREVIEW_APP_TYPE_ID } from '../../content/typeMap';
@@ -19,7 +20,7 @@ describe('file preview app registration', () => {
       (event as CustomEvent<{ acknowledge?: (handled: boolean) => void }>).detail
         ?.acknowledge?.(true);
     });
-    document.addEventListener('pdf-ref:focus', listener);
+    const dispose = registerEventEntries([{ target: 'document', type: 'pdf-ref:focus', listener }]);
     const result = await handleFilePreviewActivation({
       action: 'scrollToHeading',
       instanceKey: 'tb_1',
@@ -30,6 +31,36 @@ describe('file preview app registration', () => {
     expect(listener).toHaveBeenCalledTimes(1);
     const event = listener.mock.calls[0][0] as CustomEvent;
     expect(event.detail).toMatchObject({ sourceId: 'tb_1', pageNumber: 7, path: '/tb_1' });
-    document.removeEventListener('pdf-ref:focus', listener);
+    dispose();
+  });
+
+  it('targets only the requested window and uses the same resource id as its viewer', async () => {
+    const listener = vi.fn((event: Event) => {
+      (event as CustomEvent).detail.acknowledge(true);
+    });
+    registerEventEntries([{ target: 'document', type: 'pdf-ref:focus', listener, options: { once: true } }]);
+    await handleFilePreviewActivation({
+      windowId: 'preview-2',
+      action: 'gotoPage',
+      instanceKey: '/folder/tb_2',
+      payload: { pageNumber: 3.5 },
+    });
+    expect((listener.mock.calls[0][0] as CustomEvent).detail).toMatchObject({
+      targetScopeId: 'preview-2', sourceId: 'tb_2', path: '/tb_2', pageNumber: 3,
+    });
+  });
+
+  it.each([['tb_1', 0.5], [' / ', 3]] as const)('rejects invalid navigation %s, %s', async (instanceKey, page) => {
+    const listener = vi.fn((event: Event) => (event as CustomEvent).detail.acknowledge(true));
+    const dispose = registerEventEntries([{ target: 'document', type: 'pdf-ref:focus', listener }]);
+    try {
+      const result = await handleFilePreviewActivation({
+        windowId: 'preview', action: 'gotoPage', instanceKey, payload: { page },
+      });
+      expect(result).toMatchObject({ handled: false, code: 'INVALID_ARGS' });
+      expect(listener).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+    }
   });
 });

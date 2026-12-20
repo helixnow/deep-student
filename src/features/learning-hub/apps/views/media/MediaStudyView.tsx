@@ -189,6 +189,17 @@ function isLibrarySubtitleNode(node: DstuNode): boolean {
   return node.type === 'file' && LIBRARY_SUBTITLE_EXT_RE.test(node.name.trim());
 }
 
+// 覆盖确认仅适用于当时看到的字幕。相同内容的刷新无需重复确认。
+function matchesConfirmedSubtitles(current: readonly TranscriptSegment[], confirmed?: readonly TranscriptSegment[]): boolean {
+  if (current === confirmed) return true;
+  if (!confirmed || current.length !== confirmed.length) return false;
+  return current.every((line, index) => {
+    const previous = confirmed[index];
+    return previous.idx === line.idx && previous.status === line.status && previous.text === line.text
+      && previous.startMs === line.startMs && previous.endMs === line.endMs;
+  });
+}
+
 function resolveSubtitleMimeType(fileName: string): string {
   const lower = fileName.trim().toLowerCase();
   if (lower.endsWith('.vtt')) return 'text/vtt;charset=utf-8';
@@ -710,9 +721,15 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   }, [isReady, resumedFromRef, t]);
 
   // ---------------------------------------------------------------- 字幕导入覆盖确认 & 资料库字幕选择
-  const [importOverwriteOpen, setImportOverwriteOpen] = useState(false);
-  const pendingImportFileRef = useRef<File | null>(null);
-  const pendingImportPathRef = useRef<string | null>(null);
+  const [pendingImport, setPendingImport] = useState<File | string | null>(null);
+  const [importing, setImporting] = useState(false);
+  const importingRef = useRef(false);
+  const showTranscriptPanel = hasTranscript || running || status === 'partial' || status === 'failed';
+  const readFailed = Boolean(transcriptState.error && (status === 'none' || status === 'completed'));
+  const importBlocked = running || estimating || starting || transcriptState.loading || readFailed;
+  const importBlockedRef = useRef(importBlocked);
+  importBlockedRef.current = importBlocked;
+  const disableImport = importBlocked || importing;
   const [librarySubtitleOpen, setLibrarySubtitleOpen] = useState(false);
   const [librarySubtitles, setLibrarySubtitles] = useState<DstuNode[]>([]);
   const [librarySubtitlesLoading, setLibrarySubtitlesLoading] = useState(false);
@@ -756,18 +773,47 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   }, [transcriptState]);
 
   const subtitleInputRef = useRef<HTMLInputElement>(null);
-  const stageAndImportSubtitleFile = useCallback(async (uploadFile: File) => {
+  const submitSubtitleImport = useCallback(async (source: File | string, confirmed?: readonly TranscriptSegment[]) => {
+    if (importingRef.current) return;
+    // 选择文件、解析和暂存期间，字幕可能刚读完或被另一个窗口更新。
+    const canReplace = () => {
+      if (!rootRef.current) return false;
+      if (importBlockedRef.current) {
+        showGlobalNotification('error', t('learningHub:mediaTranscript.importUnavailable'));
+        return false;
+      }
+      const current = transcriptStateRef.current.transcript?.segments;
+      if (current?.length && !matchesConfirmedSubtitles(current, confirmed)) {
+        setPendingImport(source);
+        return false;
+      }
+      return true;
+    };
+    if (!canReplace()) return;
+    importingRef.current = true;
+    setImporting(true);
     let uploadId: string | undefined;
     try {
-      uploadId = await stageBlobUpload(uploadFile, { name: uploadFile.name });
-      const count = await transcriptState.importFromPath(`dstu-staged:${uploadId}`);
+      let path: string;
+      if (typeof source === 'string') {
+        path = source;
+      } else {
+        uploadId = await stageBlobUpload(source, { name: source.name });
+        if (!canReplace()) return;
+        path = `dstu-staged:${uploadId}`;
+      }
+      const count = await transcriptStateRef.current.importFromPath(path);
       uploadId = undefined;
       setPanelPref(true);
       showGlobalNotification('success', t('learningHub:mediaTranscript.importSuccess', { count }));
     } catch (error: unknown) {
       showGlobalNotification('error', getErrorMessage(error), t('learningHub:mediaTranscript.importFailed'));
-    } finally { if (uploadId) await abortStagedUpload(uploadId); }
-  }, [transcriptState, t]);
+    } finally {
+      importingRef.current = false;
+      setImporting(false);
+      if (uploadId) await abortStagedUpload(uploadId);
+    }
+  }, [t]);
 
   const importSubtitleFile = useCallback(async (file: File) => {
     let uploadFile: File;
@@ -780,24 +826,8 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       showGlobalNotification('error', getErrorMessage(error), t('learningHub:mediaTranscript.importFailed'));
       return;
     }
-    if (displaySegments.length > 0) {
-      pendingImportFileRef.current = uploadFile;
-      pendingImportPathRef.current = null;
-      setImportOverwriteOpen(true);
-      return;
-    }
-    await stageAndImportSubtitleFile(uploadFile);
-  }, [displaySegments.length, stageAndImportSubtitleFile, t]);
-
-  const doImportFromNativePath = useCallback(async (path: string) => {
-    try {
-      const count = await transcriptStateRef.current.importFromPath(path);
-      setPanelPref(true);
-      showGlobalNotification('success', t('learningHub:mediaTranscript.importSuccess', { count }));
-    } catch (err: unknown) {
-      showGlobalNotification('error', getErrorMessage(err), t('learningHub:mediaTranscript.importFailed'));
-    }
-  }, [t]);
+    await submitSubtitleImport(uploadFile);
+  }, [submitSubtitleImport, t]);
 
   const handleImport = useCallback(async () => {
     if (usesAndroidSaf() || isWebUiShell() || !isTauriEnvironment()) {
@@ -817,17 +847,11 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       if (!isSupportedSubtitleFileName(path)) {
         throw new Error(UNSUPPORTED_SUBTITLE_FORMAT_ERROR);
       }
-      if (displaySegments.length > 0) {
-        pendingImportFileRef.current = null;
-        pendingImportPathRef.current = path;
-        setImportOverwriteOpen(true);
-        return;
-      }
-      await doImportFromNativePath(path);
+      await submitSubtitleImport(path);
     } catch (err: unknown) {
       showGlobalNotification('error', getErrorMessage(err), t('learningHub:mediaTranscript.importFailed'));
     }
-  }, [t, displaySegments.length, doImportFromNativePath]);
+  }, [t, submitSubtitleImport]);
 
   const loadLibrarySubtitles = useCallback(async () => {
     const seq = ++librarySubtitleLoadSeqRef.current;
@@ -1335,9 +1359,24 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     />
   );
 
-  const showTranscriptPanel = hasTranscript || running || status === 'partial' || status === 'failed';
+  const showToolbarReadRetry = readFailed && (
+    showTranscriptPanel || !companion || !panelOpen || companion.activeTab !== MEDIA_STUDY_TRANSCRIPT_TAB
+  );
+  const readRetry = (
+    <DsButton
+      variant="ghost"
+      size="sm"
+      disabled={transcriptState.loading}
+      onClick={() => void transcriptState.refresh()}
+      title={t('learningHub:mediaTranscript.readFailed')}
+      className="gap-1.5 text-xs"
+    >
+      <ArrowClockwise size={14} aria-hidden="true" />
+      {t('common:retry')}
+    </DsButton>
+  );
   const showToolbarTranscribe =
-    showTranscribeButton
+    showTranscribeButton && !readFailed
     && (!panelOpen || (status !== 'partial' && status !== 'failed'))
     && !(companion && panelOpen && companion.activeTab === MEDIA_STUDY_TRANSCRIPT_TAB && !hasTranscript);
   const showToolbarRunning = running && !panelOpen;
@@ -1354,6 +1393,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
 
   const hasNonOverflowToolbarItems =
     showToolbarTranscribe
+    || showToolbarReadRetry
     || showToolbarRunning
     || showToolbarAutoExcerpt
     || showToolbarCheckpoints
@@ -1389,21 +1429,21 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
         <AppMenuContent align="end" width={236}>
           <AppMenuItem
             icon={<FileArrowUp size={15} aria-hidden="true" />}
-            disabled={running}
+            disabled={disableImport}
             onClick={() => void handleImport()}
           >
             {t('learningHub:mediaTranscript.import')}
           </AppMenuItem>
           <AppMenuItem
             icon={<FolderOpen size={15} aria-hidden="true" />}
-            disabled={running}
+            disabled={disableImport}
             onClick={handleOpenLibrarySubtitles}
           >
             {t('learningHub:mediaTranscript.importFromLibrary')}
           </AppMenuItem>
           <AppMenuItem
             icon={<Television size={15} aria-hidden="true" />}
-            disabled={running}
+            disabled={disableImport}
             onClick={() => setBilibiliDialogOpen(true)}
           >
             {isLink ? t('learningHub:mediaBilibili.refetch') : t('learningHub:mediaBilibili.fromLink')}
@@ -1467,7 +1507,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       handleOpenLibrarySubtitles,
       hasDoneSegments,
       isLink,
-      running,
+      disableImport,
       shellMenuState,
       syncShellMenuState,
       t,
@@ -1532,6 +1572,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
             className="flex min-w-0 max-w-[42%] shrink items-center gap-1.5 pr-1 empty:hidden"
           />
         ) : null}
+        {showToolbarReadRetry && readRetry}
         {showToolbarTranscribe && (
           <DsButton
             variant="ghost"
@@ -1540,7 +1581,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
               if (status === 'partial' || status === 'failed') void handleRetry();
               else void handleTranscribeClick();
             }}
-            disabled={estimating || starting || transcriptState.loading}
+            disabled={estimating || starting || transcriptState.loading || importing}
             className={cn(toolbarButtonClass, 'gap-1.5 px-2.5 text-xs')}
           >
             {estimating || starting ? (
@@ -1897,6 +1938,17 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                   cueBranchTints={cueBranchTints}
                   pulsedCue={pulsedCue}
                 />
+              ) : transcriptState.loading || readFailed ? (
+                <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-4 text-center text-sm text-muted-foreground">
+                  {transcriptState.loading ? (
+                    <CircleNotch size={20} role="status" aria-label={t('common:loading')} className="animate-spin motion-reduce:animate-none" />
+                  ) : (
+                    <>
+                      <p role="alert">{t('learningHub:mediaTranscript.readFailed')}</p>
+                      {readRetry}
+                    </>
+                  )}
+                </div>
               ) : (
                 <div data-media-empty-state="" className="flex min-h-0 flex-1 flex-col items-center justify-[safe_center] gap-3 overflow-y-auto overscroll-contain px-4 py-4 text-center [&>*]:shrink-0">
                   <Subtitles size={28} weight="regular" className="text-muted-foreground/60" aria-hidden="true" />
@@ -1914,6 +1966,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                         variant="primary"
                         size="sm"
                         onClick={() => setBilibiliDialogOpen(true)}
+                        disabled={disableImport}
                         className="max-w-full gap-1.5 !whitespace-normal !h-auto min-h-9 py-2"
                       >
                         <Television size={14} aria-hidden="true" />
@@ -1924,7 +1977,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                         variant="primary"
                         size="sm"
                         onClick={() => void handleTranscribeClick()}
-                        disabled={estimating || starting || transcriptState.loading}
+                        disabled={estimating || starting || transcriptState.loading || importing}
                         className="max-w-full gap-1.5 !whitespace-normal !h-auto min-h-9 py-2"
                       >
                         {estimating || starting ? (
@@ -1939,6 +1992,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                       variant="ghost"
                       size="sm"
                       onClick={() => void handleImport()}
+                      disabled={disableImport}
                       className="max-w-full gap-1.5 !whitespace-normal !h-auto min-h-9 py-2"
                     >
                       <FileArrowUp size={14} aria-hidden="true" />
@@ -1948,6 +2002,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                       variant="ghost"
                       size="sm"
                       onClick={handleOpenLibrarySubtitles}
+                      disabled={disableImport}
                       data-testid="media-import-library-subtitle"
                       className="max-w-full gap-1.5 !whitespace-normal !h-auto min-h-9 py-2"
                     >
@@ -1959,6 +2014,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                         variant="ghost"
                         size="sm"
                         onClick={() => setBilibiliDialogOpen(true)}
+                        disabled={disableImport}
                         className="max-w-full gap-1.5 !whitespace-normal !h-auto min-h-9 py-2"
                       >
                         <Television size={14} aria-hidden="true" />
@@ -2172,29 +2228,18 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
 
       {/* 字幕导入覆盖确认 */}
       <DsAlertDialog
-        open={importOverwriteOpen}
-        onOpenChange={(open) => {
-          if (!open) {
-            pendingImportFileRef.current = null;
-            pendingImportPathRef.current = null;
-          }
-          setImportOverwriteOpen(open);
-        }}
+        open={pendingImport !== null}
+        onOpenChange={(open) => { if (!open) setPendingImport(null); }}
         title={t('learningHub:mediaTranscript.importOverwriteTitle', { defaultValue: 'Replace existing subtitles?' })}
         description={t('learningHub:mediaTranscript.importOverwriteDesc', {
-          count: displaySegments.length,
+          count: segments.length,
           defaultValue: 'Importing will replace the existing {{count}} subtitle cues. This cannot be undone. Continue?',
         })}
         confirmText={t('learningHub:mediaTranscript.importOverwriteConfirm', { defaultValue: 'Replace' })}
         confirmVariant="primary"
         onConfirm={() => {
-          setImportOverwriteOpen(false);
-          const file = pendingImportFileRef.current;
-          const path = pendingImportPathRef.current;
-          pendingImportFileRef.current = null;
-          pendingImportPathRef.current = null;
-          if (file) void stageAndImportSubtitleFile(file);
-          else if (path) void doImportFromNativePath(path);
+          setPendingImport(null);
+          if (pendingImport) void submitSubtitleImport(pendingImport, segments);
         }}
       />
     </div>

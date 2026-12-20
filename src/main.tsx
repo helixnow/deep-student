@@ -2,6 +2,7 @@ import './polyfills/promiseWithResolvers';
 import React from "react";
 // 🚀 性能优化：KaTeX CSS 改为按需加载，见 src/utils/lazyStyles.ts
 import App from "./App";
+import { ImagePreviewContext } from './dstu/editors/imagePreviewContext';
 import PracticeRuntimeBridge from './components/practice/PracticeRuntimeBridge';
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { TopLevelFallback } from './components/TopLevelFallback';
@@ -380,13 +381,17 @@ const getUiKernel = () => {
   return uiKernelPromise;
 };
 
+const StandaloneImagePreview = React.lazy(() => import('./features/learning-hub/apps/views/StandaloneImagePreview'));
+
 const appTree = (kernel: UiKernel) => (
   <UiKernelProvider kernel={kernel}>
     <ErrorBoundary name="TopLevel" fallback={(error, componentStack) => <TopLevelFallback error={error} componentStack={componentStack} />}>
       <OverlayCoordinatorProvider>
         <DialogControlProvider>
-          <App />
-          <PracticeRuntimeBridge />
+          <ImagePreviewContext.Provider value={StandaloneImagePreview}>
+            <App />
+            <PracticeRuntimeBridge />
+          </ImagePreviewContext.Provider>
         </DialogControlProvider>
       </OverlayCoordinatorProvider>
     </ErrorBoundary>

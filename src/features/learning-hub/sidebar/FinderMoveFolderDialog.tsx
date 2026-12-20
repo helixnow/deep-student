@@ -181,7 +181,8 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
   const tRef = useRef(t);
   tRef.current = t;
   const [tree, setTree] = useState<FolderTreeNode[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
+  const loadSequence = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
@@ -200,12 +201,15 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
     : (folderTitleMap.get(selectedId) ?? rootLabel);
 
   const loadFolderTree = useCallback(async () => {
+    const sequence = ++loadSequence.current;
     setIsLoading(true);
     setError(null);
+    setSelectedId(null);
     try {
       const result = await folderApi.getFolderTree();
+      if (sequence !== loadSequence.current) return;
       if (isErr(result)) {
-        setError(result.error.message);
+        setError(result.error.message || tRef.current('learningHub:finder.folderPicker.loadFailed'));
         return;
       }
       const cleaned = withoutReservedFolders(result.value);
@@ -214,17 +218,17 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
       collectExpandableIds(cleaned, initialExpanded);
       setExpandedIds(initialExpanded);
     } catch (err) {
-      setError(err instanceof Error ? err.message : tRef.current('learningHub:finder.folderPicker.loadFailed'));
+      if (sequence !== loadSequence.current) return;
+      setError(err instanceof Error && err.message ? err.message : tRef.current('learningHub:finder.folderPicker.loadFailed'));
     } finally {
-      setIsLoading(false);
+      if (sequence === loadSequence.current) setIsLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (open) {
-      void loadFolderTree();
-      setSelectedId(null);
-    }
+    if (!open) return;
+    void loadFolderTree();
+    return () => { loadSequence.current += 1; };
   }, [open, loadFolderTree]);
 
   useEffect(() => {
@@ -244,7 +248,9 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
     });
   }, []);
 
+  const canConfirm = open && !isLoading && !error && (selectedId === null || folderTitleMap.has(selectedId));
   const handleConfirm = () => {
+    if (!canConfirm) return;
     onConfirm(selectedId);
     onOpenChange(false);
   };
@@ -265,8 +271,9 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
       <CircleNotch size={20} className="animate-spin text-muted-foreground" />
     </div>
   ) : error ? (
-    <div className="flex items-center justify-center h-32 px-5 text-sm text-destructive">
-      {error}
+    <div className="flex flex-col items-center justify-center gap-2 h-32 px-5 text-sm text-destructive">
+      <span role="alert">{error}</span>
+      <DsButton size="sm" onClick={() => void loadFolderTree()}>{t('common:retry')}</DsButton>
     </div>
   ) : (
     <div
@@ -380,7 +387,7 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
           <DsButton variant="ghost" size="sm" onClick={() => onOpenChange(false)} className="px-4">
             {t('common:cancel')}
           </DsButton>
-          <DsButton variant="primary" size="sm" onClick={handleConfirm} disabled={isLoading} className="px-4">
+          <DsButton variant="primary" size="sm" onClick={handleConfirm} disabled={!canConfirm} className="px-4">
             {confirmLabel ?? t('learningHub:finder.folderPicker.confirm')}
           </DsButton>
         </div>
@@ -414,7 +421,7 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
         <DsButton variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
           {t('common:cancel')}
         </DsButton>
-        <DsButton variant="primary" size="sm" onClick={handleConfirm} disabled={isLoading}>
+        <DsButton variant="primary" size="sm" onClick={handleConfirm} disabled={!canConfirm}>
           {confirmLabel ?? t('learningHub:finder.folderPicker.confirm')}
         </DsButton>
       </DsDialogFooter>

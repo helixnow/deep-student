@@ -185,6 +185,23 @@ export type QueryItemsForPathResult =
   | { ok: true; value: DstuNode[] }
   | { ok: false; error: VfsError };
 
+// Finder 在本地排序和全选，必须在拿到末页后一次发布，不能把后端默认的
+// 50 条目录或 100 条回收站记录当作完整列表。用过滤前的条数判断末页。
+async function readFinderPages(
+  readPage: (limit: number, offset: number) => Promise<QueryItemsForPathResult>,
+  isCurrent?: () => boolean,
+): Promise<QueryItemsForPathResult> {
+  const items: DstuNode[] = [];
+  const limit = 500;
+  for (let offset = 0; ; offset += limit) {
+    const page = await readPage(limit, offset);
+    if (!page.ok) return page;
+    if (isCurrent && !isCurrent()) return { ok: true, value: [] };
+    items.push(...page.value.filter(item => !isInternalMemoryVfsNode(item)));
+    if (page.value.length < limit) return { ok: true, value: items };
+  }
+}
+
 /** 内联编辑状态 */
 export interface InlineEditState {
   /** 正在编辑的项 ID */
@@ -602,11 +619,16 @@ export function createFinderStore(bucketId: string) {
       
       // Actions
       navigateTo: (path: FinderPath) => {
-        const { currentPath: prevPath, _currentRequestId } = get();
+        const { currentPath: prevPath, searchQuery, _currentRequestId } = get();
         const pathChanged =
           path.folderId !== prevPath.folderId ||
           path.viewKind !== prevPath.viewKind ||
           path.typeFilter !== prevPath.typeFilter;
+        // 重复点击同一入口不会触发新的列表加载，保留正在执行的请求和前进历史。
+        if (!pathChanged && !searchQuery) {
+          get().clearSelection();
+          return;
+        }
         // 截断历史记录，添加新路径
         let newHistory = saveFinderHistory(get(), true);
         newHistory.push(path);
@@ -625,7 +647,8 @@ export function createFinderStore(bucketId: string) {
           searchQuery: '',
           isSearching: false,
           searchMeta: null,
-          ...(pathChanged ? { items: [] } : {}),
+          items: [],
+          error: null,
           _currentRequestId: _currentRequestId + 1,
         });
       },
@@ -661,19 +684,12 @@ export function createFinderStore(bucketId: string) {
         });
         get().navigateTo(newPath);
 
-        // navigateTo 已递增 _currentRequestId，以此作为本次导航的请求票据
-        const requestId = get()._currentRequestId;
+        if (get().currentPath !== newPath) return;
 
         const realBreadcrumbs = await fetchBreadcrumbs(folderId);
 
-        // 过期判定：票据未变 → 期间无任何新导航/加载，直接回填；
-        // 票据已变时（同文件夹的 loadItems / 刷新也会递增 ID），退化为
-        // 路径判定 —— 仅当用户已离开该文件夹才丢弃回填。
-        const { currentPath: pathNow, _currentRequestId: latestRequestId } = get();
-        const isStale =
-          latestRequestId !== requestId &&
-          (pathNow.viewKind !== 'folder' || pathNow.folderId !== folderId);
-        if (isStale) return;
+        // 同目录刷新不替换路径对象，离开后重进相同 ID 则属于新的导航。
+        if (get().currentPath !== newPath) return;
         // 后端失败（fetchBreadcrumbs 返回空）时保留乐观面包屑，避免标题闪回根目录
         if (realBreadcrumbs.length === 0) return;
 
@@ -716,17 +732,20 @@ export function createFinderStore(bucketId: string) {
         
         // 如果已经是当前路径，跳过
         const { currentPath, _currentRequestId } = get();
-        if (currentPath.folderId === normalizedFolderId && currentPath.viewKind === viewKind) {
+        if (currentPath.folderId === normalizedFolderId && currentPath.viewKind === viewKind
+            && !currentPath.typeFilter && !get().searchQuery) {
           return;
         }
         
         // Invalidate any current search/load before awaiting breadcrumbs.
-        set({ _currentRequestId: _currentRequestId + 1 });
+        const requestId = _currentRequestId + 1;
+        set({ _currentRequestId: requestId });
 
         // 获取面包屑
         const newBreadcrumbs = normalizedFolderId && isRealFolderId(normalizedFolderId)
           ? await fetchBreadcrumbs(normalizedFolderId)
           : [];
+        if (get()._currentRequestId !== requestId) return;
         
         // 直接设置当前路径，不添加历史记录
         set({
@@ -743,7 +762,8 @@ export function createFinderStore(bucketId: string) {
           searchQuery: '',
           isSearching: false,
           searchMeta: null,
-          _currentRequestId: get()._currentRequestId,
+          error: null,
+          isLoading: false,
         });
       },
       
@@ -840,11 +860,17 @@ export function createFinderStore(bucketId: string) {
 
       setSelectedIds: (ids: Set<string>) => set({ selectedIds: ids }),
       
-      setSearchQuery: (query: string) => set({
-        searchQuery: query,
-        isSearching: !!query,
-        searchMeta: query.trim() ? get().searchMeta : null,
-      }),
+      setSearchQuery: (query: string) => {
+        const { searchQuery, _currentRequestId } = get();
+        if (query === searchQuery) return;
+        // 立即使上一轮结果失效，不能等 300ms 防抖结束后才取消。
+        set({
+          searchQuery: query,
+          isSearching: Boolean(query.trim()),
+          searchMeta: null,
+          _currentRequestId: _currentRequestId + 1,
+        });
+      },
       
       executeSearch: async (opts) => {
         const { searchQuery, getDstuListOptions, currentPath, sortBy, sortOrder } = get();
@@ -868,7 +894,6 @@ export function createFinderStore(bucketId: string) {
         // 根据当前路径状态选择搜索方式
         let result;
         let effectiveLimit = options.limit ?? 50;
-        let resultsTruncated = false;
         if (currentPath.viewKind === 'indexStatus' || currentPath.viewKind === 'memory' || currentPath.viewKind === 'desktop') {
           result = { ok: true as const, value: [] as DstuNode[] };
         } else if (currentPath.viewKind === 'recent') {
@@ -903,32 +928,10 @@ export function createFinderStore(bucketId: string) {
           };
           effectiveLimit = useRecentStore.getState().maxItems ?? 50;
         } else if (currentPath.viewKind === 'trash') {
-          effectiveLimit = options.limit ?? 100;
-          const requestLimit = effectiveLimit + 1;
-          const trashResult = currentPath.typeFilter && TRASH_RESOURCE_TYPE_MAP[currentPath.typeFilter]
-            ? await dstu.listDeleted(
-              TRASH_RESOURCE_TYPE_MAP[currentPath.typeFilter],
-              requestLimit,
-              options.offset,
-            )
-            : await trashApi.listTrash(requestLimit, options.offset);
-
-          if (trashResult.ok) {
-            resultsTruncated = trashResult.value.length > effectiveLimit;
-            result = {
-              ok: true as const,
-              value: trashResult.value
-                .filter((item) =>
-                  (!currentPath.typeFilter ||
-                    TRASH_RESOURCE_TYPE_MAP[currentPath.typeFilter] ||
-                    item.type === currentPath.typeFilter) &&
-                  matchesLiveName(item, searchQuery),
-                )
-                .slice(0, effectiveLimit),
-            };
-          } else {
-            result = trashResult;
-          }
+          const trashResult = await get().queryItemsForPath(currentPath, () => get()._currentRequestId === requestId);
+          result = trashResult.ok
+            ? { ok: true as const, value: trashResult.value.filter(item => matchesLiveName(item, searchQuery)) }
+            : trashResult;
         } else if (currentPath.viewKind === 'favorites') {
           result = await dstu.search(searchQuery, { ...options, isFavorite: true });
         } else if (isRealFolderId(currentPath.folderId)) {
@@ -955,9 +958,7 @@ export function createFinderStore(bucketId: string) {
           // 也不保证返回当前排序；所有搜索结果统一在前端按 Finder 规则重排。
           const sortedItems = sortItems(visibleSearchItems, sortBy, sortOrder);
           const { selectedIds, lastSelectedId, items: previousItems } = get();
-          const truncated = currentPath.viewKind === 'trash'
-            ? resultsTruncated
-            : options.limit != null && isResultTruncated(result.value.length, effectiveLimit);
+          const truncated = options.limit != null && isResultTruncated(result.value.length, effectiveLimit);
           const searchMeta = { truncated, limit: effectiveLimit };
 
           // 列表无差异时尽量跳过写入；仅同步 searchMeta / loading 收尾
@@ -1049,34 +1050,25 @@ export function createFinderStore(bucketId: string) {
         }
 
         if (path.viewKind === 'trash') {
-          const result = path.typeFilter && TRASH_RESOURCE_TYPE_MAP[path.typeFilter]
-            ? await dstu.listDeleted(TRASH_RESOURCE_TYPE_MAP[path.typeFilter], options.limit, options.offset)
-            : await trashApi.listTrash(options.limit, options.offset);
+          const resourceType = path.typeFilter && TRASH_RESOURCE_TYPE_MAP[path.typeFilter];
+          const result = await readFinderPages((limit, offset) => resourceType
+            ? dstu.listDeleted(resourceType, limit, offset)
+            : trashApi.listTrash(limit, offset), isCurrent);
           if (!result.ok) return result;
 
-          const visibleTrash = result.value.filter((item) => !isInternalMemoryVfsNode(item));
           // Unsupported backend resource types (folder/image/file/etc.) are
           // intentionally filtered locally from the complete trash listing.
           return {
             ok: true,
-            value: path.typeFilter && !TRASH_RESOURCE_TYPE_MAP[path.typeFilter]
-              ? visibleTrash.filter((item) => item.type === path.typeFilter)
-              : visibleTrash,
+            value: path.typeFilter && !resourceType
+              ? result.value.filter((item) => item.type === path.typeFilter)
+              : result.value,
           };
         }
 
-        // “全部笔记”会在前端按复习日或掌握状态分组。须和今日学习一样读取所有页，
-        // 否则默认的前 50 条会把较早的笔记（包括子文件夹内的笔记）排除在外。
-        if (path.viewKind === 'folder' && path.typeFilter === 'note' && path.folderId === null) {
-          const notes: DstuNode[] = [];
-          const limit = 500;
-          for (let offset = 0; ; offset += limit) {
-            const page = await dstu.list('/', { ...options, offset, limit });
-            if (!page.ok) return page;
-            if (isCurrent && !isCurrent()) return { ok: true, value: [] };
-            notes.push(...page.value.filter(item => !isInternalMemoryVfsNode(item)));
-            if (page.value.length < limit) return { ok: true, value: notes };
-          }
+        // 普通根目录和“全部思维导图”不支持 offset，收藏未指定 limit 时已全量返回。
+        if (path.viewKind === 'folder' && (options.folderId || (path.typeFilter && path.typeFilter !== 'mindmap'))) {
+          return readFinderPages((limit, offset) => dstu.list('/', { ...options, offset, limit }), isCurrent);
         }
 
         const result = path.viewKind === 'favorites'
@@ -1238,6 +1230,8 @@ export function createFinderStore(bucketId: string) {
               isSearching: false,
               searchMeta: null,
               items: [],
+              error: null,
+              isLoading: false,
               inlineEdit: {
                 editingId: null,
                 editingType: null,

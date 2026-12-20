@@ -296,6 +296,8 @@
     }
   },
   "mediaTranscript": {
+    "readFailed": "Couldn’t load the subtitles. Try again.",
+    "importUnavailable": "Wait for subtitles to finish loading or transcribing, then try importing again.",
     "openInStudio": "Study in Media",
     "emptyTitle": "No subtitles yet",
     "emptyHint": "Transcribe to search while you watch, jump by tapping lines, and ask questions, build handouts and practice from the transcript. Have a subtitle file? Import it instead and skip the transcription cost.",

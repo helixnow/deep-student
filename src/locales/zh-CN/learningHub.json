@@ -296,6 +296,8 @@
     }
   },
   "mediaTranscript": {
+    "readFailed": "无法读取本课字幕，请重试。",
+    "importUnavailable": "当前无法导入，请在字幕加载或转写完成后重试。",
     "openInStudio": "在音视频中学习",
     "emptyTitle": "还没有字幕",
     "emptyHint": "转写后可边看边查、点字幕跳转，并基于字幕提问、生成讲义和练习。已有字幕文件可直接导入，免去转写费用。",

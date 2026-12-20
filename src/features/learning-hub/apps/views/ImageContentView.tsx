@@ -70,6 +70,15 @@ import { hasShortcutModifier } from './media/mediaShortcuts';
 
 /** 图片大文件确认阈值（后端图片上限 50MB；超过 20MB 先提示再加载） */
 const IMAGE_LARGE_FILE_THRESHOLD = 20 * 1024 * 1024;
+// maxBytes 为可读上限（含等号），达到阈值时应先确认。
+const IMAGE_PREVIEW_LIMIT = IMAGE_LARGE_FILE_THRESHOLD - 1;
+
+// read_file_bytes、VFS 内联与文件读取目前仅通过错误消息携带超限字节数。
+function oversizedImageBytes(message: string): number | null {
+  const match = message.match(/(?:文件过大|attachment content exceeds preview limit|attachment file too large): (\d+)/i);
+  const bytes = Number(match?.[1]);
+  return Number.isSafeInteger(bytes) && bytes >= IMAGE_LARGE_FILE_THRESHOLD ? bytes : null;
+}
 
 /** 手动缩放下限（%，实际像素比例；Fit 比例更小时以 Fit 为下限） */
 const ZOOM_MIN = 10;
@@ -141,10 +150,20 @@ const computeFitZoom = (
 /**
  * 图片内容视图组件
  */
-const ImageContentView: React.FC<ContentViewProps> = ({
+type ImageViewProps = ContentViewProps & { standalone?: boolean };
+
+const ImageContentView: React.FC<ImageViewProps> = (props) => {
+  // 替换同 ID 的图片时也隔离旧解码事件、手势、保存状态和异步加载。
+  const { node } = props;
+  const key = JSON.stringify([node.id, node.resourceHash, node.metadata?.contentHash]);
+  return <ImagePreview key={key} {...props} />;
+};
+
+const ImagePreview: React.FC<ImageViewProps> = ({
   node,
   isActive = true,
   hostWindowId,
+  standalone,
 }) => {
   const { t } = useTranslation(['learningHub', 'common']);
 
@@ -260,44 +279,86 @@ const ImageContentView: React.FC<ContentViewProps> = ({
   // 加载图片内容的核心函数
   // ★ 优先路径：vfs_get_file_blob_path + read_file_bytes（原始 ArrayBuffer，
   //   免 base64 编解码与双份驻留）；任一环节失败回退 base64 路径。
-  const loadImageContent = useCallback(async () => {
+  const loadImageContent = useCallback(async (confirmed = false) => {
     const gen = ++loadGenRef.current;
-    setLoadingStage('loading');
-    setLoadStartTime(Date.now());
+    releaseObjectUrl();
+    zoomAnchorRef.current = null;
+    panPointerRef.current = null;
+    setIsPanning(false);
+    setLoadingStage('checking');
     setError(null);
     setRenderFailed(false);
+    setImageUrl(null);
+    setNaturalSize(null);
+    setFileSize(0);
+    setFitMode(true);
+    setManualZoom(100);
+    setRotation(0);
+    setZoomMenuOpen(false);
+
+    // 首次打开、重试和实际读到的大小走同一判断。仅“继续加载”代表本次确认。
+    const warnIfLarge = (bytes: number) => {
+      if (confirmed || !Number.isFinite(bytes) || bytes < IMAGE_LARGE_FILE_THRESHOLD) return false;
+      setFileSize(bytes);
+      setLoadingStage('large_file_warning');
+      return true;
+    };
 
     try {
+      // 元数据接口仅接受 att_/file_。题目图片 img_、res_ 引用和合并前的
+      // 附件别名仍可由内容接口解析，缺少元数据或磁盘路径不等于图片不存在。
+      const attachment = /^(att|file)_/.test(node.id)
+        ? await invoke<VfsAttachment | null>('vfs_get_attachment', { attachmentId: node.id })
+        : null;
+      if (gen !== loadGenRef.current) return;
+      let size = attachment?.size || node.size || 0;
+      if (warnIfLarge(size)) return;
+      const blobPath = await invoke<string | null>('vfs_get_file_blob_path', { id: node.id })
+        .catch(() => null);
+      if (gen !== loadGenRef.current) return;
+      if (blobPath && !attachment?.size) {
+        size = await invoke<number>('get_file_size', { path: blobPath }).catch(() => size);
+        if (gen !== loadGenRef.current) return;
+        if (warnIfLarge(size)) return;
+      }
+      setFileSize(size);
+
+      setLoadingStage('loading');
+      setLoadStartTime(Date.now());
+      const limit = confirmed ? {} : { maxBytes: IMAGE_PREVIEW_LIMIT };
       let blob: Blob | null = null;
 
       // 1) blob 文件直读（仅 files 表节点有 blob_hash；att_ 附件返回 null 走回退）
       try {
-        const blobPath = await invoke<string | null>('vfs_get_file_blob_path', { id: node.id });
-        if (gen !== loadGenRef.current) return;
         if (blobPath) {
-          const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: blobPath });
+          const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: blobPath, ...limit });
           if (gen !== loadGenRef.current) return;
           if (buffer && buffer.byteLength > 0) {
             blob = new Blob([buffer], { type: mimeType });
           }
         }
-      } catch {
-        // 直读失败不视为错误，回退 base64 路径
+      } catch (err) {
+        // 旧元信息可能低估实际大小。超限时停止读取，其他直读错误可回退。
+        if (oversizedImageBytes(getErrorMessage(err))) throw err;
       }
       if (gen !== loadGenRef.current) return;
 
       // 2) 回退：附件内容 base64
       if (!blob) {
-        let result = await invoke<{ content: string | null; found: boolean }>('vfs_get_attachment_content', {
+        let result = await invoke<{ content: string | null; found: boolean; error?: string }>('vfs_get_attachment_content', {
           attachmentId: node.id,
+          ...limit,
         });
 
         // ★ 节点已切换或组件已卸载：直接丢弃，不创建 ObjectURL
         if (gen !== loadGenRef.current) return;
+        // 题图超限时 IPC 拒绝，内联/文件超限则以 result.error 返回。
+        // 两者都不可继续调用没有 maxBytes 的文件回退。
+        if (result.error) throw new Error(result.error);
 
         // 旧版小文件上传只写了空 inline 行、没有 blob；附件查询也空时，
         // 用 blob-first 的 file content 命令再试一次（att_* 会抛错，忽略即可）
-        if (!result.found || !result.content) {
+        if ((!result.found || !result.content) && (confirmed || size > 0)) {
           try {
             const direct = await invoke<{ content: string | null; found: boolean }>('vfs_get_file_content', {
               fileId: node.id,
@@ -312,28 +373,32 @@ const ImageContentView: React.FC<ContentViewProps> = ({
         if (result.found && result.content) {
           blob = base64ToBlob(result.content, mimeType);
           if (!blob) {
-            setError(t('learningHub:error.imageDecodeFailed'));
+            setError(i18n.t('learningHub:error.imageDecodeFailed'));
             setLoadingStage('idle');
             return;
           }
         } else {
-          setError(t('learningHub:error.imageNotFound'));
+          setError(i18n.t('learningHub:error.imageNotFound'));
           setLoadingStage('idle');
           return;
         }
       }
 
+      if (warnIfLarge(blob.size)) return;
+      setFileSize(blob.size);
       const objectUrl = URL.createObjectURL(blob);
-      releaseObjectUrl();
       objectUrlRef.current = objectUrl;
       setImageUrl(objectUrl);
       setLoadingStage('done');
     } catch (err: unknown) {
       if (gen !== loadGenRef.current) return;
-      setError(getErrorMessage(err));
+      const message = getErrorMessage(err);
+      const actualSize = oversizedImageBytes(message);
+      if (actualSize !== null && warnIfLarge(actualSize)) return;
+      setError(message);
       setLoadingStage('idle');
     }
-  }, [node.id, mimeType, t, releaseObjectUrl]);
+  }, [node.id, node.size, mimeType, releaseObjectUrl]);
 
   // ★ 保存到本地（渲染失败/大文件场景的逃生通道）
   // 共享双通道：优先 saveFromSource（blob 直拷贝，大图不过内存），
@@ -358,82 +423,9 @@ const ImageContentView: React.FC<ContentViewProps> = ({
     }
   }, [node.id, node.name, t]);
 
-  // 初始化：先检查文件大小
   useEffect(() => {
-    const checkAndLoad = async () => {
-      const gen = ++loadGenRef.current;
-      // ★ 切换到新节点时重置视图状态，避免沿用上一张图的缩放/旋转/错误；
-      //   旧 ObjectURL 必须在此 revoke——仅 setImageUrl(null) 会让 Blob 泄漏。
-      //   未消费的缩放锚点也要丢弃：上一张图在极值处缩放（manualZoom 被 clamp
-      //   为原值）会留下 anchor，切换节点后 effectiveZoom 必变，layout effect
-      //   会拿旧图坐标去滚动新图。
-      releaseObjectUrl();
-      zoomAnchorRef.current = null;
-      setLoadingStage('checking');
-      setError(null);
-      setRenderFailed(false);
-      setImageUrl(null);
-      setNaturalSize(null);
-      setFitMode(true);
-      setManualZoom(100);
-      setRotation(0);
-      setZoomMenuOpen(false);
-
-      try {
-        // 先获取附件元数据
-        const attachment = await invoke<VfsAttachment | null>('vfs_get_attachment', {
-          attachmentId: node.id,
-        });
-
-        if (gen !== loadGenRef.current) return;
-
-        if (!attachment) {
-          // ★ 附件记录缺失 ≠ 图片不存在：files 表节点只有 blob 文件、没有
-          //   att_ 附件行。回退到 blob 直读（loadImageContent 的优先路径），
-          //   大小检查改用 get_file_size。
-          const blobPath = await invoke<string | null>('vfs_get_file_blob_path', {
-            id: node.id,
-          }).catch(() => null);
-          if (gen !== loadGenRef.current) return;
-          if (!blobPath) {
-            setError(t('learningHub:error.imageNotFound'));
-            setLoadingStage('idle');
-            return;
-          }
-          const blobSize = await invoke<number>('get_file_size', { path: blobPath })
-            .catch(() => 0);
-          if (gen !== loadGenRef.current) return;
-          setFileSize(blobSize);
-          if (blobSize >= IMAGE_LARGE_FILE_THRESHOLD) {
-            setLoadingStage('large_file_warning');
-          } else {
-            await loadImageContent();
-          }
-          return;
-        }
-
-        setFileSize(attachment.size);
-
-        // 检查文件大小
-        // ★ 2026-06-12（审阅问题 M8）：阈值改为图片专用 20MB。
-        // 旧代码用通用 LARGE_FILE_THRESHOLD(100MB)，而图片上传上限远低于此，
-        // 警告分支永远不可达。
-        if (attachment.size >= IMAGE_LARGE_FILE_THRESHOLD) {
-          // 大文件：显示警告，让用户决定是否加载
-          setLoadingStage('large_file_warning');
-        } else {
-          // 小文件：直接加载
-          await loadImageContent();
-        }
-      } catch (err: unknown) {
-        if (gen !== loadGenRef.current) return;
-        setError(getErrorMessage(err));
-        setLoadingStage('idle');
-      }
-    };
-
-    void checkAndLoad();
-  }, [node.id, t, loadImageContent, releaseObjectUrl]);
+    void loadImageContent();
+  }, [loadImageContent]);
 
   // ★ 缩放锚点捕获：记录"图片包围盒内的比例坐标"与"应保持不动的屏幕坐标"。
   // 不传坐标时锚定视口中心（按钮/键盘缩放）。基于实测 rect 而非比例推算，
@@ -460,13 +452,17 @@ const ImageContentView: React.FC<ContentViewProps> = ({
   const applyZoom = useCallback((target: number, clientX?: number, clientY?: number) => {
     captureZoomAnchor(clientX, clientY);
     const min = Math.min(ZOOM_MIN, fitZoomRef.current);
-    setManualZoom(Math.max(min, Math.min(ZOOM_MAX, target)));
+    const next = Math.max(min, Math.min(ZOOM_MAX, target));
+    // 一次渲染前可能连续收到多个滚轮/捏合增量，下一次要从本次目标继续。
+    effectiveZoomRef.current = next;
+    setManualZoom(next);
     setFitMode(false);
   }, [captureZoomAnchor]);
 
   // ★ 进入 Fit 模式：内容完整装入视口，无需锚点回填
   const enterFitMode = useCallback(() => {
     zoomAnchorRef.current = null;
+    effectiveZoomRef.current = fitZoomRef.current;
     setFitMode(true);
   }, []);
 
@@ -502,7 +498,8 @@ const ImageContentView: React.FC<ContentViewProps> = ({
   const handleDoubleClick = useCallback((e: React.MouseEvent) => {
     const fitZ = fitZoomRef.current;
     const cur = effectiveZoomRef.current;
-    if (Math.abs(cur - fitZ) < 1) {
+    // 与下面 99.5% 的阈值一致，否则在 99%～99.5% 之间切到 1:1 后无法切回。
+    if (Math.abs(cur - fitZ) < 0.5) {
       applyZoom(fitZ < 99.5 ? 100 : ZOOM_DOUBLE_CLICK, e.clientX, e.clientY);
     } else {
       enterFitMode();
@@ -720,6 +717,12 @@ const ImageContentView: React.FC<ContentViewProps> = ({
     );
   }, []);
 
+  const handleImgError = useCallback(() => {
+    releaseObjectUrl();
+    setNaturalSize(null);
+    setRenderFailed(true);
+  }, [releaseObjectUrl]);
+
   // 隐藏 tab 失活时收起缩放档位菜单，避免残留浮层
   useEffect(() => {
     if (!isActive && zoomMenuOpen) {
@@ -757,13 +760,15 @@ const ImageContentView: React.FC<ContentViewProps> = ({
     formatLabel,
   };
   useEffect(() => {
+    // DSTU 独立弹窗不能覆盖同一图片在工作台中的操作落点。
+    if (standalone) return undefined;
     const resourceId = normalizeResourceInstanceKey(node.id);
     if (!resourceId) return undefined;
     return registerContentAgentSurface('image', resourceId, {
       getSummary: () => {
         const s = agentSurfaceStateRef.current;
         return {
-          ready: s.loadingStage === 'done',
+          ready: s.loadingStage === 'done' && s.naturalSize !== null,
           naturalWidth: s.naturalSize?.w ?? null,
           naturalHeight: s.naturalSize?.h ?? null,
           zoomPercent: Math.round(s.effectiveZoom),
@@ -837,7 +842,7 @@ const ImageContentView: React.FC<ContentViewProps> = ({
       },
       getRotation: () => agentSurfaceStateRef.current.rotation,
     });
-  }, [node.id, applyZoom, enterFitMode]);
+  }, [node.id, standalone, applyZoom, enterFitMode]);
 
   // 检查文件大小中
   if (loadingStage === 'checking') {
@@ -871,7 +876,7 @@ const ImageContentView: React.FC<ContentViewProps> = ({
           {
             id: 'loadAnyway',
             label: t('learningHub:image.loadAnyway'),
-            onClick: () => { void loadImageContent(); },
+            onClick: () => { void loadImageContent(true); },
             variant: 'primary',
           },
         ]}
@@ -1169,7 +1174,7 @@ const ImageContentView: React.FC<ContentViewProps> = ({
                 }}
                 draggable={false}
                 onLoad={handleImgLoad}
-                onError={() => setRenderFailed(true)}
+                onError={handleImgError}
               />
             </div>
           ) : (
@@ -1186,7 +1191,7 @@ const ImageContentView: React.FC<ContentViewProps> = ({
                 className="absolute inset-0 h-full w-full opacity-0 pointer-events-none"
                 draggable={false}
                 onLoad={handleImgLoad}
-                onError={() => setRenderFailed(true)}
+                onError={handleImgError}
               />
             </div>
           )}

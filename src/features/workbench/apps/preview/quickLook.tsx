@@ -13,7 +13,7 @@
  * 交互契约：Esc / 空格 / 点击背景关闭；role=dialog + aria-modal 使原生
  * browser 子 WebView 自动让位（见 BrowserAppWindow 的 MODAL_SURFACE_BLOCKER_SELECTOR）。
  */
-import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { X } from '@phosphor-icons/react';
@@ -21,6 +21,8 @@ import { DsButton } from '@/components/ui/DsButton';
 import { APP_EVENTS, dispatchAppEvent, useAppEvent } from '@/events';
 import type { WbPreviewQuickLookDetail } from '@/events';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { useFocusTrap } from '@/hooks/useFocusTrap';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { normalizeResourceInstanceKey } from '../content/resourceIdentity';
 import './QuickLookOverlay.css';
@@ -60,7 +62,7 @@ export const QuickLookHost: React.FC = () => {
   const { t } = useTranslation('workbench');
   const [resourceId, setResourceId] = useState<string | null>(null);
   const [title, setTitle] = useState('');
-  const panelRef = useRef<HTMLDivElement>(null);
+  const panelRef = useFocusTrap<HTMLDivElement>(Boolean(resourceId), { initialFocus: false });
 
   useAppEvent(
     QUICK_LOOK_EVENT,
@@ -88,7 +90,7 @@ export const QuickLookHost: React.FC = () => {
   useEffect(() => {
     if (!resourceId) return;
     panelRef.current?.focus({ preventScroll: true });
-  }, [resourceId]);
+  }, [panelRef, resourceId]);
 
   // Esc / 空格关闭。capture：先于窗口层/子应用快捷键消费，模态语义
   useEventRegistry(
@@ -99,7 +101,7 @@ export const QuickLookHost: React.FC = () => {
             type: 'keydown',
             listener: (event) => {
               const keyEvent = event as KeyboardEvent;
-              if (keyEvent.defaultPrevented) return;
+              if (keyEvent.defaultPrevented || isComposingKeyEvent(keyEvent)) return;
               if (keyEvent.metaKey || keyEvent.ctrlKey || keyEvent.altKey) return;
               if (
                 keyEvent.key === 'Escape'
@@ -107,7 +109,7 @@ export const QuickLookHost: React.FC = () => {
               ) {
                 keyEvent.preventDefault();
                 keyEvent.stopPropagation();
-                close();
+                if (!keyEvent.repeat) close();
               }
             },
             options: true,

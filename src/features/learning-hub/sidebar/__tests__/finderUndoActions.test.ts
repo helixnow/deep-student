@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { emptyTrashBin, permanentlyDeleteTrashBatch, permanentlyDeleteTrashItem, restoreTrashItem, showSoftDeleteUndo } from '../trashActions';
-import { undoLastFinderOperation } from '../moveActions';
+import { confirmBatchMove, moveMultipleItems, moveSingleItem, undoLastFinderOperation } from '../moveActions';
 import { finderUndoStack } from '../../utils/finderUndoStack';
 import type { SidebarT } from '../sidebarConstants';
 
@@ -44,9 +44,55 @@ describe('finder undo entry points', () => {
     host.restoreItem.mockResolvedValue({ ok: true });
     host.permanentlyDelete.mockResolvedValue({ ok: true });
     host.emptyTrash.mockResolvedValue({ ok: true, value: 1 });
-    host.getResourceLocation.mockResolvedValue({ folderId: 'C' });
+    host.getResourceLocation.mockReset().mockResolvedValue({ folderId: 'C' });
     host.getFolder.mockResolvedValue({ ok: true, value: { title: 'C' } });
     host.renameFolder.mockResolvedValue({ ok: true });
+    host.moveItem.mockResolvedValue({ ok: true });
+  });
+
+  it('returns mixed smart folder results to their own directories, skipping unchanged and failed items', async () => {
+    const dirs: Record<string, string | null> = { a: 'A', b: 'B', c: 'C', d: null, e: 'E' };
+    host.getResourceLocation.mockImplementation(async (id: string) => {
+      if (id === 'e') throw new Error('location unavailable');
+      return { folderId: dirs[id] };
+    });
+    host.moveItem.mockImplementation(async (_, id: string, folder?: string) => {
+      dirs[id] = folder ?? null;
+      return { ok: true };
+    });
+    const setSelectedIds = vi.fn();
+    await confirmBatchMove({
+      ...ctx, items: trashItems(...Object.keys(dirs)), selectedIds: new Set(Object.keys(dirs)),
+      moveTargetIds: null, setIsBatchProcessing: vi.fn(), setMoveTargetIds: vi.fn(),
+      canRecordMoveUndo: true, moveUndoSourceFolderId: undefined, clearSelection: vi.fn(), setSelectedIds,
+    }, 'C');
+    expect(dirs).toEqual({ a: 'C', b: 'C', c: 'C', d: 'C', e: 'E' });
+    expect(setSelectedIds).toHaveBeenCalledWith(new Set(['e']));
+    expect(host.moveItem).toHaveBeenCalledWith('note', 'a', 'C', { skipCacheRefresh: true, expectedFolderId: 'A' });
+    await undoLastFinderOperation(ctx);
+    expect(dirs).toEqual({ a: 'A', b: 'B', c: 'C', d: null, e: 'E' });
+    expect(host.moveItem).toHaveBeenCalledTimes(6);
+  });
+
+  it('moves uploaded images by their file records and undoes a drag from the canonical folder', async () => {
+    const items = [{ ...trashItems('file_photo')[0], type: 'image' as const, metadata: { isMounted: true } }];
+    host.getResourceLocation.mockResolvedValueOnce({ folderId: 'A' });
+    await moveSingleItem({ ...ctx, items, canRecordMoveUndo: true, moveUndoSourceFolderId: 'mount' }, 'file_photo', 'C');
+    expect(host.moveItem).toHaveBeenCalledWith('file', 'file_photo', 'C', expect.objectContaining({ expectedFolderId: 'A' }));
+    await undoLastFinderOperation(ctx);
+    expect(host.moveItem).toHaveBeenLastCalledWith('file', 'file_photo', 'A', expect.objectContaining({ expectedFolderId: 'C' }));
+  });
+
+  it('records the actual parent of each resource dragged to the root', async () => {
+    host.getResourceLocation.mockImplementation(async (id: string) => ({ folderId: id === 'a' ? 'A' : 'B' }));
+    await moveMultipleItems({
+      ...ctx, items: trashItems('a', 'b'), canRecordMoveUndo: true, moveUndoSourceFolderId: undefined,
+      clearSelection: vi.fn(),
+    }, ['a', 'b'], null);
+    expect(finderUndoStack.pop()).toMatchObject({
+      kind: 'move', toFolderId: null,
+      entries: [{ id: 'a', fromFolderId: 'A' }, { id: 'b', fromFolderId: 'B' }],
+    });
   });
 
   it.each(['keyboard', 'notification'])('consumes each deletion only once when %s goes first', async (first) => {

@@ -34,6 +34,7 @@ import {
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { saveResourceToDevice } from '@/features/learning-hub/apps/views/saveResourceToDevice';
 import { getErrorMessage } from '@/utils/errorUtils';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import type { AppWindowProps } from '../../core/types';
 import { useDragRenderPause } from '../../hooks/useDragRenderPause';
 import { ContentEmptyState } from '../content/ContentEmptyState';
@@ -212,9 +213,11 @@ function scrollRangeIntoView(range: Range, root: HTMLElement): void {
   });
 }
 
-function findTextRanges(root: HTMLElement, query: string): Range[] {
-  const normalized = query.trim().toLocaleLowerCase();
-  if (!normalized) return [];
+export function findTextRanges(root: HTMLElement, query: string): Range[] {
+  const term = query.trim();
+  if (!term) return [];
+  // 转小写可能改变 UTF-16 长度（如 İ）。直接在原文中匹配，保持 DOM Range 偏移有效。
+  const pattern = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
 
   const ranges: Range[] = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
@@ -229,14 +232,12 @@ function findTextRanges(root: HTMLElement, query: string): Range[] {
   let node = walker.nextNode();
   while (node && ranges.length < MAX_SEARCH_MATCHES) {
     const text = node.textContent ?? '';
-    const lower = text.toLocaleLowerCase();
-    let offset = lower.indexOf(normalized);
-    while (offset >= 0 && ranges.length < MAX_SEARCH_MATCHES) {
+    for (const match of text.matchAll(pattern)) {
       const range = document.createRange();
-      range.setStart(node, offset);
-      range.setEnd(node, offset + normalized.length);
+      range.setStart(node, match.index);
+      range.setEnd(node, match.index + match[0].length);
       ranges.push(range);
-      offset = lower.indexOf(normalized, offset + Math.max(1, normalized.length));
+      if (ranges.length >= MAX_SEARCH_MATCHES) break;
     }
     node = walker.nextNode();
   }
@@ -333,6 +334,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
   const epubSelectionRef = useRef<PreviewSelectionMetadata>({});
   const printCleanupRef = useRef<(() => void) | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const actionInFlight = useRef(false);
   const { referenceToChat, canReferenceToChat } = useReferenceToChat();
   const reducedMotion = useReducedMotion();
   const toolbarSlots = usePreviewToolbarSlots();
@@ -532,12 +534,16 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
   }, [node]);
 
   const runAction = useCallback(async (name: string, action: () => Promise<void>) => {
+    // 子阅读器事件和快捷键可能在按钮禁用前同时到达。
+    if (actionInFlight.current) return;
+    actionInFlight.current = true;
     setBusyAction(name);
     try {
       await action();
     } catch (error: unknown) {
       showGlobalNotification('error', getErrorMessage(error));
     } finally {
+      actionInFlight.current = false;
       setBusyAction(null);
     }
   }, []);
@@ -657,13 +663,15 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
   // Window-level shortcuts gated on window focus: reliable regardless of
   // which element inside the preview currently has DOM focus.
   useEffect(() => {
-    if (!isActive) return;
+    if (!isActive || !resourceId) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || isComposingKeyEvent(event)) return;
       const mod = event.metaKey || event.ctrlKey;
+      if (!mod && event.key !== 'Escape') return;
+      if (document.querySelector('[data-wb-quick-look]')) return;
       if (!mod && event.key === 'Escape' && searchOpen
         && (event.target === document.body
-          || previewRootRef.current?.contains(event.target as Node))) {
+          || (event.target instanceof Node && previewRootRef.current?.contains(event.target)))) {
         closeSearch();
         return;
       }
@@ -692,11 +700,11 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busyAction, canSearch, closeSearch, handlePrint, handleSave, isActive, navigateSearch, node, openSearchPanel, searchOpen]);
+  }, [busyAction, canSearch, closeSearch, handlePrint, handleSave, isActive, navigateSearch, node, openSearchPanel, resourceId, searchOpen]);
 
   const handleSearchInputKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
     // 中文等 IME 组词中的 Enter 是确认候选词，不应触发跳转
-    if (event.nativeEvent.isComposing) return;
+    if (isComposingKeyEvent(event)) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       navigateSearch(event.shiftKey ? -1 : 1);
@@ -1090,6 +1098,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
           preferNodeType
           isActive={isActive}
           hostWindowId={windowId}
+          focusScopeId={windowId}
           onNodeLoaded={setNode}
           onTitleChange={onTitleChange}
           onClose={requestClose}
@@ -1101,7 +1110,8 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
 };
 
 const FilePreviewAppWindow: React.FC<AppWindowProps> = (props) => (
-  <PreviewToolbarSlotProvider>
+  // 换资源时同步丢弃旧节点、路径、搜索结果与子阅读器插槽，即使新资源加载失败。
+  <PreviewToolbarSlotProvider key={normalizeResourceInstanceKey(props.instanceKey) ?? ''}>
     <FilePreviewAppWindowInner {...props} />
   </PreviewToolbarSlotProvider>
 );

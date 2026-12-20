@@ -99,6 +99,7 @@ import {
 
 /** 加载指示延迟：对齐 UnifiedAppPanel 的 150ms 策略，快速加载不闪 spinner */
 const LOADING_INDICATOR_DELAY_MS = 150;
+const SLOW_DOCUMENT_LOAD_MS = 10_000;
 const WEBUI_CUSTOM_MEDIA_PROTOCOL_RE = /^(filestream|bilistream|asset):\/\/(?:localhost\/)?(.*)$/i;
 
 /**
@@ -176,12 +177,13 @@ const toToolbarPreviewType = (type: PreviewType): ToolbarPreviewType => {
 const FileContentViewInner: React.FC<ContentViewProps> = ({
   node,
   isActive = true,
+  readOnly = false,
   focusScopeId,
   pdfToolbarVariant,
   hostWindowId,
   // onClose 暂未使用，保留接口以便后续扩展
 }) => {
-  const { t } = useTranslation(['learningHub', 'common', 'pdf']);
+  const { t } = useTranslation(['learningHub', 'common', 'pdf', 'textbook']);
   const isMobileViewport = useIsMobile();
   const textPreviewContainerRef = useRef<HTMLDivElement>(null);
   
@@ -205,6 +207,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
   // filestream 播放失败（协议/解码问题）后置 true，回退到 blob URL 方案
   const [streamBlocked, setStreamBlocked] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [isSlowLoad, setIsSlowLoad] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isPreviewTooLarge, setIsPreviewTooLarge] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -505,6 +508,13 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
   useEffect(() => {
     let isMounted = true;
 
+    const exceedsTextLimit = (size: number) => {
+      if (!Number.isFinite(size) || size <= LARGE_FILE_THRESHOLD) return false;
+      setError(t('learningHub:file.previewTooLarge'));
+      setIsPreviewTooLarge(true);
+      return true;
+    };
+
     const loadTextContent = async () => {
       try {
         let content: string | null = null;
@@ -512,22 +522,21 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
         // 后端 vfs_resolve_resource_refs 对 .csv 会返回 extractText 生成的制表符分隔文本，
         // 若直接拿来做表格预览会把逗号分隔的 .csv 误判为「制表符分隔」并丢失引号结构。
         if (!needsBackendTextExtraction(node.name)) {
+          // 内联回退可能整份读取，先检查已知大小，再按实际字节数兜底。
+          if (typeof node.size === 'number' && exceedsTextLimit(node.size)) return;
           try {
             const blobPath = await invoke<string | null>('vfs_get_file_blob_path', { id: node.id });
             if (!isMounted) return;
             if (blobPath) {
               const rawSize = await invoke<number>('get_file_size', { path: blobPath }).catch(() => 0);
               if (!isMounted) return;
-              if (rawSize > LARGE_FILE_THRESHOLD) {
-                setError(t('learningHub:file.previewTooLarge'));
-                setIsPreviewTooLarge(true);
-                return;
-              }
+              if (exceedsTextLimit(rawSize)) return;
               const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: blobPath });
-              if (!isMounted) return;
+              if (!isMounted || exceedsTextLimit(buffer.byteLength)) return;
               content = decodeTextPreviewBytes(new Uint8Array(buffer));
             }
           } catch {
+            if (!isMounted) return;
             // blob 直读不可用时回退 VFS 原始字节读取
           }
 
@@ -543,6 +552,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
                   });
               if (!isMounted) return;
               if (direct?.found && typeof direct.content === 'string') {
+                if (exceedsTextLimit(estimateBase64Size(direct.content))) return;
                 content = direct.content.length === 0
                   ? ''
                   : await loadTextPreviewContent({
@@ -554,6 +564,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
                 if (!isMounted) return;
               }
             } catch {
+              if (!isMounted) return;
               // 非 file_*/att_* 节点或未注册命令时静默回退 vfs_resolve_resource_refs
             }
           }
@@ -761,6 +772,8 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
 
       // PDF 有独立的加载 Hook；不可预览类型无需加载 → 跳过，避免无意义的 loading 闪烁
       if (!needsBinaryPreview && !canPreviewText) {
+        // 上一份文件被取消后不会再清除 loading。链接条目由独立的 effect 管理。
+        if (!isBilibiliLink) setIsLoading(false);
         return;
       }
 
@@ -799,16 +812,23 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       }
     };
 
-    void loadContent();
+    // 与教材一致，慢读时保留原请求，用户主动重试才让旧请求失效。
+    setIsSlowLoad(false);
+    const slowTimer = isArchive || canPreviewText || (needsBinaryPreview && !isAudio && !isVideo)
+      ? window.setTimeout(() => setIsSlowLoad(true), SLOW_DOCUMENT_LOAD_MS)
+      : undefined;
+    void loadContent().finally(() => window.clearTimeout(slowTimer));
 
     return () => {
       isMounted = false;
+      window.clearTimeout(slowTimer);
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps -- t 不加入依赖：语言切换不应重新加载文件；retryCount 用于手动重试；streamBlocked 触发流式→blob 回退重载
   }, [
     canPreviewText,
     contentHash,
     isArchive,
+    isBilibiliLink,
     isAudio,
     isVideo,
     mimeType,
@@ -882,6 +902,10 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
         <PreviewStatus
           tone="loading"
           title={t('learningHub:loading.content')}
+          description={isSlowLoad ? t('textbook:loading.timeout') : undefined}
+          actions={isSlowLoad
+            ? [{ id: 'retry', label: t('common:retry'), onClick: handleRetry, variant: 'default' }]
+            : undefined}
           delayMs={LOADING_INDICATOR_DELAY_MS}
         />
       );
@@ -1149,14 +1173,16 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
             <TextFilePreview
               content={textContent}
               fileName={node.name}
+              resourceId={node.id}
+              canCoEdit={isActive && !readOnly}
               sourceUrl={webpageSourceUrl}
               bibtex={webpageBibtex}
               onConvertToNote={
-                /\.(md|markdown)$/i.test(node.name)
-                  ? () =>
+                !readOnly && /\.(md|markdown)$/i.test(node.name)
+                  ? (content) =>
                       window.dispatchEvent(
                         new CustomEvent(CONVERT_MARKDOWN_TO_NOTE_EVENT, {
-                          detail: { resourceId: node.id, name: node.name, content: textContent },
+                          detail: { resourceId: node.id, name: node.name, content },
                         }),
                       )
                   : undefined

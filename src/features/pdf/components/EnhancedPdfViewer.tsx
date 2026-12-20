@@ -577,7 +577,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   url,
   fileName,
   defaultScale,
-  initialPage = 0,
+  initialPage: requestedPage,
   style,
   className,
   enableStudyControls = false,
@@ -659,10 +659,10 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   if (persistedViewStateRef.current === null) {
     persistedViewStateRef.current = loadPdfViewState(effectiveViewStateKey);
   }
-  const resolvedInitialPageZeroBased =
-    initialPage > 0
-      ? initialPage
-      : Math.max(0, (persistedViewStateRef.current.page ?? 1) - 1);
+  // 0 表示明确读到首页，只有缺少有效进度时才回退到本机上次的位置。
+  const initialPage = typeof requestedPage === 'number' && Number.isSafeInteger(requestedPage) && requestedPage >= 0
+    ? requestedPage : undefined;
+  const resolvedInitialPageZeroBased = initialPage ?? ((persistedViewStateRef.current.page ?? 1) - 1);
 
   const [numPages, setNumPages] = useState<number>(0);
   const [currentPage, setCurrentPage] = useState<number>(resolvedInitialPageZeroBased + 1);
@@ -909,6 +909,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     highlightsLoadedRef: { current: false },
     lastSavedHighlightsRef: { current: '[]' },
     pendingSaveRef: { current: null as (() => Promise<void>) | null },
+    queuedSnapshot: null as { json: string } | null,
     annotationRevisionRef: { current: null as string | null },
     saveQueue: Promise.resolve(),
     commentDrafts: new Map<string, string>(),
@@ -1085,7 +1086,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     prevFileSourceKeyRef.current = fileSourceKey;
     initialScrollDoneRef.current = false;
     setNumPages(0);
-    setCurrentPage(initialPage + 1);
+    setCurrentPage((initialPage ?? 0) + 1);
     setIsLoading(true);
     setLoadProgress(null);
     setLoadError(null);
@@ -1167,10 +1168,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     if (typeof next.trimMargins === 'boolean') {
       setTrimMargins(next.trimMargins);
     }
-    if (typeof next.page === 'number' && next.page >= 1) {
-      setCurrentPage(next.page);
-    }
-  }, [effectiveViewStateKey]);
+    setCurrentPage(initialPage !== undefined ? initialPage + 1 : next.page ?? 1);
+  }, [effectiveViewStateKey, initialPage]);
 
   // 视图状态变化即落盘（scale 仅在 custom 模式持久化，fit 模式随窗口重算不算变化）。
   // 首次运行只建立基线，避免每次打开文档都把默认值写进 localStorage。
@@ -2426,17 +2425,16 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   
   // 更新书签标题
   const updateBookmarkTitle = useCallback((id: string, newTitle: string) => {
-    setBookmarks((prev) => {
-      const next = prev.map((b) =>
-        b.id === id ? { ...b, title: newTitle.trim() || b.title } : b,
-      );
-      // Notify parent after this updater returns so persist sees the renamed title.
-      Promise.resolve().then(() => onBookmarksChange?.(next));
-      return next;
-    });
+    // 与新增、删除一样同步上报，确保失焦后立即关闭时 dispose 能冲刷最新标题。
+    const title = newTitle.trim();
+    if (title && bookmarks.some(b => b.id === id && b.title !== title)) {
+      const next = bookmarks.map(b => b.id === id ? { ...b, title } : b);
+      setBookmarks(next);
+      onBookmarksChange?.(next);
+    }
     setEditingBookmarkId(null);
     setEditingBookmarkTitle('');
-  }, [onBookmarksChange]);
+  }, [bookmarks, onBookmarksChange]);
   
   // 页面导航（提前定义，供 goToBookmark / 引用定位 / 内部链接使用）
   const goToPage = useCallback(
@@ -3138,9 +3136,11 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       return;
     }
     
-    // 检查是否有实际变化（避免初始加载时触发保存）
+    // 防抖期内改回原值时还要撤销卸载兜底，否则关闭教材会写入中间快照。
+    // 旧修改若已入队，撤销必须排在它后面，不能只和已落盘的快照比较。
     const currentHighlightsJson = JSON.stringify(highlights);
-    if (currentHighlightsJson === lastSavedHighlightsRef.current) {
+    if (currentHighlightsJson === (annotationSession.queuedSnapshot?.json ?? lastSavedHighlightsRef.current)) {
+      pendingSaveRef.current = null;
       return;
     }
     
@@ -3159,6 +3159,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         highlightsSaveTimerRef.current = null;
         pendingSaveRef.current = null;
       }
+      const snapshot = { json: currentHighlightsJson };
+      annotationSession.queuedSnapshot = snapshot;
       const save = annotationSession.saveQueue.then(async () => {
         let committed = false;
         try {
@@ -3255,6 +3257,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
                 : null;
           }
         } finally {
+          if (annotationSession.queuedSnapshot === snapshot) annotationSession.queuedSnapshot = null;
           // Only acknowledge edits present in this write. A later change may
           // already be queued while the host is responding.
           if (!annotationSession.disposed && annotationSession.currentHighlights === currentHighlightsJson) {
@@ -4690,10 +4693,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     if (initialScrollDoneRef.current) return;
     if (numPages === 0 || pageRowCount === 0) return;
     initialScrollDoneRef.current = true;
-    const effectiveTargetZeroBased =
-      initialPage > 0
-        ? initialPage
-        : Math.max(0, (persistedViewStateRef.current?.page ?? 1) - 1);
+    const effectiveTargetZeroBased = initialPage ?? ((persistedViewStateRef.current?.page ?? 1) - 1);
     if (effectiveTargetZeroBased > 0) {
       const targetPage = Math.min(effectiveTargetZeroBased + 1, numPages);
       currentPageRef.current = targetPage;
