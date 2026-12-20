@@ -133,6 +133,46 @@ describe('qbank_practice.rs', () => {
     } finally { await f.dispose(); }
   });
 
+  it('opens the requested question even if a blank draft exists at a different position', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.host.invoke<Question>('qbank_create_question', { params: params() });
+      const second = await f.host.invoke<Question>('qbank_create_question', { params: params('2+2=?') });
+      const ids = [first.id, second.id];
+      const initial = await createPractice(f.host, ids);
+      const next = await createPractice(f.host, ids, { id: 'from_list', start_question_id: second.id });
+      expect(next.questions[next.current_index]?.id).toBe(second.id);
+      expect(await f.host.invoke('qbank_get_practice', { id: next.id, submitted: false })).toEqual(next);
+      expect(await createPractice(f.host, ids, { id: 'from_first', start_question_id: first.id }))
+        .toEqual(initial);
+    } finally { await f.dispose(); }
+  });
+
+  it('uses edited answers in a new mistake round while preserving the original blank snapshot', async () => {
+    const f = await fixture();
+    try {
+      const question = await f.host.invoke<Question>('qbank_create_question', { params: params() });
+      const mode = { mode: 'mistake_redo', scope_id: '__mistake_redo__' };
+      const old = await createPractice(f.host, [question.id], mode);
+      await f.host.invoke('qbank_update_question', {
+        request: { question_id: question.id, params: { answer: 'B' }, record_history: false },
+      });
+      const fresh = await createPractice(f.host, [question.id], { ...mode, id: 'new_round' });
+      expect(fresh.questions[0]?.answer).toBe('B');
+      expect(await f.host.invoke('qbank_get_practice', { id: old.id, submitted: false })).toEqual(old);
+      const saved = await f.host.invoke<PracticeDraft>('qbank_save_practice', {
+        request: { id: fresh.id, revision: fresh.revision, answers: { [question.id]: 'B' },
+          marked_ids: [], current_index: 0, elapsed_seconds: 1 },
+      });
+      const submitted = await f.host.invoke<PracticeAttempt>('qbank_submit_practice', {
+        id: saved.id, revision: saved.revision,
+      });
+      expect(submitted.results[0]).toMatchObject({ status: 'correct', source_available: true });
+      expect(f.db.get('SELECT user_answer, attempt_count, correct_count FROM questions WHERE id=?1',
+        [question.id])).toMatchObject({ user_answer: 'B', attempt_count: 1, correct_count: 1 });
+    } finally { await f.dispose(); }
+  });
+
   it('creates separate drafts for a changed question order, marked questions or a timer', async () => {
     const f = await fixture();
     try {

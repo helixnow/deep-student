@@ -577,9 +577,14 @@ const ExamContentView: React.FC<ContentViewProps> = ({
 
   // 点击题目进入做题模式（必须在条件返回之前定义）
   const handleQuestionClick = useCallback((index: number) => {
-    setGroupPracticeIds(null);
-    requestViewMode('practice', () => { setGradingMode('on_submit'); setBatchRequest(null); setBatchRecord(null); navigate(index); });
-  }, [navigate, requestViewMode]);
+    requestViewMode('practice', () => {
+      // 直接点题按全卷定位，不能沿用上一轮限时会话或标签筛选的题目范围。
+      handleResetToBatchImmediateDefaults();
+      setGroupPracticeIds(null);
+      setStorePracticeMode('sequential');
+      navigate(index);
+    });
+  }, [handleResetToBatchImmediateDefaults, navigate, requestViewMode, setStorePracticeMode]);
 
   const handleOpenQuestion = useCallback((questionId: string) => {
     const index = questions.findIndex((question) => question.id === questionId);

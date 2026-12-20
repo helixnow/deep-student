@@ -159,9 +159,13 @@ vi.mock('@/components/QuestionBankEditor', () => ({
 }));
 
 vi.mock('@/components/QuestionBankListView', () => ({
-  default: ({ onViewAnswer }: { onViewAnswer?: (index: number) => void }) => (
+  default: ({ onViewAnswer, onQuestionClick }: {
+    onViewAnswer?: (index: number) => void;
+    onQuestionClick?: (index: number) => void;
+  }) => (
     <div data-testid="question-bank-list-view">
       <button type="button" onClick={() => onViewAnswer?.(0)}>view answer of first question</button>
+      <button type="button" onClick={() => onQuestionClick?.(0)}>practice first question</button>
     </div>
   ),
 }));
@@ -186,7 +190,9 @@ vi.mock('@/components/practice/PracticeLauncher', () => ({
 }));
 
 vi.mock('@/components/practice/BatchPracticeWorkspace', () => ({
-  default: () => <div data-testid="batch-practice-workspace" />,
+  default: ({ request }: { request?: { mode: string; start_question_id?: string } }) => (
+    <div data-testid="batch-practice-workspace" data-mode={request?.mode} data-start={request?.start_question_id} />
+  ),
 }));
 vi.mock('@/components/practice/PaperLibrary', () => ({ default: () => <div data-testid="paper-library" /> }));
 
@@ -364,6 +370,19 @@ describe('ExamContentView secondary entry points', () => {
     });
     expect(hookState.navigate).toHaveBeenCalledWith(0);
   });
+
+  it.each(['timed', 'by_tag', 'review_only', 'random'])(
+    'opens the clicked question from the list after leaving %s practice',
+    async mode => {
+      hookState.practiceMode = mode;
+      hookState.setPracticeMode.mockImplementation(next => { hookState.practiceMode = next; });
+      render(<ExamContentView node={{ id: 'exam_1', name: 'Exam 1', type: 'exam', path: '/exam_1' } as any} />);
+      fireEvent.click(await screen.findByRole('button', { name: 'practice first question' }));
+      const workspace = await screen.findByTestId('batch-practice-workspace');
+      expect(workspace).toHaveAttribute('data-mode', 'sequential');
+      expect(workspace).toHaveAttribute('data-start', 'q_1');
+    },
+  );
 
   it('confirms before a dirty practice draft can leave the editor', async () => {
     render(

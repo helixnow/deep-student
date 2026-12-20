@@ -8,6 +8,7 @@ import { registerVisibilityGuardedBackHandler } from '@/app/navigation/androidBa
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { isMobilePlatform } from '@/utils/platform';
 import { getErrorMessage } from '@/utils/errorUtils';
+import { hasUngradedDraft, removeUngradedDraft } from './ungradedDraft';
 
 function RecordRow({ children, requestDelete }: {
   children: React.ReactNode;
@@ -42,7 +43,13 @@ interface Props {
   paperId?: string;
   readOnly?: boolean;
 }
-export default function PracticeRecords({ scopeId, onOpen, paperId, readOnly }: Props) {
+export default function PracticeRecords(props: Props) {
+  // A failed or slow fetch must never expose rows from the previous paper.
+  const scope = JSON.stringify([props.scopeId, props.paperId, Boolean(props.readOnly)]);
+  return <PracticeRecordList key={scope} {...props} />;
+}
+
+function PracticeRecordList({ scopeId, onOpen, paperId, readOnly }: Props) {
   const { t } = useTranslation('practice');
   const touchMenus = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   const [drafts, setDrafts] = useState<PracticeSummary[]>([]);
@@ -81,13 +88,14 @@ export default function PracticeRecords({ scopeId, onOpen, paperId, readOnly }: 
     };
   }, [scopeId, paperId, revision, readOnly]);
   const remove = async (row: PracticeSummary, submitted: boolean) => {
-    if (deletingBusyRef.current) return;
+    if (readOnly || deleteTarget !== row || deletingBusyRef.current) return;
     deletingBusyRef.current = true;
     setDeletingBusy(true);
     try {
       await practiceApi.remove(row.id, submitted);
       setDeleteTarget(null);
       setRevision((r) => r + 1);
+      if (submitted) removeUngradedDraft(row.id);
     } catch (error) {
       setError(getErrorMessage(error));
     } finally {
@@ -105,6 +113,9 @@ export default function PracticeRecords({ scopeId, onOpen, paperId, readOnly }: 
     >
       <div className="min-w-0 flex-1">
         <p className="truncate font-medium text-foreground">{record.title}</p>
+        {submitted && !readOnly && hasUngradedDraft(record.id, scopeId) && (
+          <p className="text-xs text-warning">{t('batch.localDraftLabel')}</p>
+        )}
         <p className="font-mono text-xs tabular-nums text-muted-foreground">
           {new Date(record.updated_at).toLocaleString()} ·{' '}
           {t('batch.progress', { answered: record.answered_count, total: record.question_count })}

@@ -17,7 +17,7 @@ export function loadDraft(db: SqlExecutor, id: string): PracticeDraft | null {
 }
 
 export function findBlankDraft(db: SqlExecutor, scopeId: string, paperId: string | null, mode: string,
-  questionIds: readonly string[]): PracticeDraft | null {
+  questionIds: readonly string[], accepts?: (draft: PracticeDraft) => boolean): PracticeDraft | null {
   const rows = db.all<{ document_json: string }>(
     `SELECT document_json FROM qbank_practice_drafts
      WHERE scope_id = ?1 AND paper_id IS ?2 AND json_extract(document_json, '$.mode') = ?3
@@ -29,7 +29,8 @@ export function findBlankDraft(db: SqlExecutor, scopeId: string, paperId: string
      ORDER BY updated_at DESC, id DESC`, [scopeId, paperId, mode, questionIds.length]);
   for (const row of rows) {
     const draft = json(row.document_json, practiceDraft);
-    if (draft.questions.every((question, index) => question.id === questionIds[index])) return draft;
+    if (draft.questions.every((question, index) => question.id === questionIds[index])
+        && (!accepts || accepts(draft))) return draft;
   }
   return null;
 }

@@ -171,8 +171,20 @@ export function createDraft(host: PracticeServiceHost, request: CreatePracticeRe
 
     const paperId = request.paper_id ?? null;
     const duration = request.duration_seconds != null && request.duration_seconds > 0 ? request.duration_seconds : null;
+    const currentIndex = request.start_question_id == null ? 0
+      : Math.max(0, selected.findIndex(question => question.id === request.start_question_id));
     if (duration === null) {
-      const reusable = repo.findBlankDraft(tx, request.scope_id, paperId, request.mode, selected.map(question => question.id));
+      // Keep existing drafts immutable. Same ids can refer to a revised answer or a
+      // frozen paper, and an explicit start must open the question the learner chose.
+      const reusable = repo.findBlankDraft(tx, request.scope_id, paperId, request.mode,
+        selected.map(question => question.id), draft =>
+          (request.start_question_id == null || draft.current_index === currentIndex) &&
+          draft.questions.every((original, index) => {
+            const question = selected[index]!;
+            return practiceSource(question, original) !== null &&
+              question.explanation === original.explanation && question.question_label === original.question_label &&
+              question.difficulty === original.difficulty && dbJsonEquals(question.tags, original.tags);
+          }));
       if (reusable !== null) return reusable;
     }
 
@@ -186,8 +198,6 @@ export function createDraft(host: PracticeServiceHost, request: CreatePracticeRe
       if (startedAt === null) validation('Invalid practice start time');
       deadline = rfc3339FromMillis((startedAt + duration) * 1000);
     }
-    const currentIndex = request.start_question_id == null ? 0
-      : Math.max(0, selected.findIndex(question => question.id === request.start_question_id));
     const draft: PracticeDraft = {
       id: request.id,
       scope_id: request.scope_id,
