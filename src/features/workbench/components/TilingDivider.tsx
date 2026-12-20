@@ -32,15 +32,6 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
   const leftWin = useWindowStore((s) => s.windows[leftId]);
   const rightWin = useWindowStore((s) => s.windows[rightId]);
   const pairMaxZ = Math.max(leftWin?.zIndex ?? 10, rightWin?.zIndex ?? 10);
-  const occluded = useWindowStore((s) =>
-    Object.values(s.windows).some(
-      (w) =>
-        !w.minimized &&
-        w.id !== leftId &&
-        w.id !== rightId &&
-        (w.zIndex > pairMaxZ || w.displayMode === 'maximized'),
-    ),
-  );
   const leftMinSize = leftWin
     ? (appRegistry.get(leftWin.typeId)?.minSize ?? FALLBACK_MIN_SIZE)
     : undefined;
@@ -53,6 +44,37 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
     ratio: divider.ratio,
     minSize: leftMinSize,
     peerMinSize: rightMinSize,
+  });
+  const pairMinZ = Math.min(leftWin?.zIndex ?? 10, rightWin?.zIndex ?? 10);
+  // 仅一侧被提到浮窗之上时，中缝仍在浮窗之后。露出的部分由浏览器正常命中。
+  const dividerZ = useWindowStore((s) => {
+    if (!leftFrame) return null;
+    const x = leftFrame.x + leftFrame.w + margin / 2;
+    let z = pairMaxZ;
+    for (const w of Object.values(s.windows)) {
+      if (w.minimized || w.id === leftId || w.id === rightId || w.zIndex <= pairMinZ) continue;
+      if (w.displayMode === 'maximized') return null;
+      const frame = w.frame;
+      if (frame.x >= x + 4 || frame.x + frame.w <= x - 4) continue;
+      if (frame.y >= desktopSize.h || frame.y + frame.h <= 0) continue;
+      if (frame.x <= x - 4 && frame.x + frame.w >= x + 4 &&
+          frame.y <= 0 && frame.y + frame.h >= desktopSize.h) return null;
+      if (w.zIndex < pairMaxZ) z = pairMinZ;
+    }
+    return z;
+  });
+  const occluded = dividerZ === null;
+  // The restore target lives at the midpoint. A floating window can cover it
+  // without hiding the exposed ends of the draggable separator.
+  const restoreOccluded = useWindowStore((s) => {
+    if (dividerZ === null || !leftFrame) return true;
+    const x = leftFrame.x + leftFrame.w + margin / 2;
+    const y = desktopSize.h / 2;
+    return Object.values(s.windows).some((w) => {
+      if (w.minimized || w.id === leftId || w.id === rightId || w.zIndex <= dividerZ) return false;
+      const frame = w.frame;
+      return x >= frame.x && x < frame.x + frame.w && y >= frame.y && y < frame.y + frame.h;
+    });
   });
   if (!leftFrame) return null;
   const availW = Math.max(0, desktopSize.w - Math.max(0, margin) * 3);
@@ -125,8 +147,8 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
       aria-valuenow={valueNow}
       aria-hidden={occluded || undefined}
       tabIndex={occluded ? -1 : 0}
-      onPointerDown={divider.onPointerDown}
-      onKeyDown={handleKeyDown}
+      onPointerDown={occluded ? undefined : divider.onPointerDown}
+      onKeyDown={occluded ? undefined : handleKeyDown}
       style={{
         position: 'absolute',
         left: centerX - 4,
@@ -134,7 +156,7 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
         bottom: 0,
         width: 8,
         cursor: 'col-resize',
-        zIndex: pairMaxZ,
+        zIndex: dividerZ ?? pairMaxZ,
         touchAction: 'none',
         pointerEvents: occluded ? 'none' : 'auto',
       }}
@@ -142,7 +164,7 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
       <div
         aria-hidden="true"
         data-testid="wb-tiling-split-indicator"
-        className="pointer-events-none relative z-10 flex flex-col items-center gap-1"
+        className="pointer-events-none absolute bottom-[calc(50%+1.125rem)] z-10 flex flex-col items-center gap-1"
       >
         <span className="h-7 w-1 rounded-full bg-border/80 shadow-xs transition-colors" />
         <span className="rounded bg-background/85 px-1 py-0.5 text-2xs font-medium tabular-nums text-muted-foreground shadow-xs backdrop-blur-xs">
@@ -155,14 +177,16 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
         size="icon"
         iconOnly
         data-testid="wb-tiling-restore-button"
-        tabIndex={occluded ? -1 : 0}
+        tabIndex={restoreOccluded ? -1 : 0}
+        aria-hidden={restoreOccluded || undefined}
         aria-label={t('a11y.restoreFloating')}
         title={t('a11y.restoreFloating')}
         onPointerDown={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
+        disabled={restoreOccluded}
         onClick={handleRestoreFloating}
-        className="relative z-10 mt-1.5 !h-6 !w-6 !p-0 rounded-full border border-border/60 bg-background/90 text-xs text-muted-foreground shadow-sm backdrop-blur-xs transition-colors hover:bg-accent hover:text-foreground"
-        style={{ pointerEvents: occluded ? 'none' : 'auto' }}
+        className="relative z-10 !h-6 !w-6 !p-0 rounded-full border border-border/60 bg-background/90 text-xs text-muted-foreground shadow-sm backdrop-blur-xs transition-colors hover:bg-accent hover:text-foreground"
+        style={{ pointerEvents: restoreOccluded ? 'none' : 'auto' }}
       >
         <AppWindow size={13} aria-hidden="true" />
       </DsButton>

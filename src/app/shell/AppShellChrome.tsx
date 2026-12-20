@@ -25,13 +25,13 @@ import { TextContextMenuProvider } from '@/components/context-menu/TextContextMe
 import { GlobalPomodoroWidget } from '@/features/pomodoro/components/GlobalPomodoroWidget';
 import { DueMistakesReviewHost } from '@/features/learning-today/DueMistakesReviewHost';
 import { DailySprintHost } from '@/components/exam-sprint';
-import { LearningHubNavigationProvider } from '@/features/learning-hub';
+import { LearningHubNavigationProvider } from '@/features/learning-hub/LearningHubNavigationContext';
 import { GoalStatusChip } from '@/features/chat/components/GoalStatusChip';
 import { StudyComposeIcon } from '@/components/icons/StudySidebarIcons';
 import { SidebarFrameIcon, SidebarFrameWithLeftRailIcon } from './DesktopShellIcons';
 import { TauriAPI } from '@/utils/tauriApi';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { isMacOS, isWindows } from '@/utils/platform';
+import { isMacOS, isWebUiShell, isWindows } from '@/utils/platform';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { setPendingSettingsTab } from '@/utils/pendingSettingsTab';
 import { Z_INDEX } from '@/config/zIndex';
@@ -42,6 +42,7 @@ import { DesktopShellSidebarLayers } from './DesktopShellSidebarLayers';
 import { DesktopSidebarResizeHandle } from './DesktopSidebarResizeHandle';
 import { DesktopShellSidebarPortalProvider } from './DesktopShellSidebarPortal';
 import { DesktopShellHeaderPortalProvider } from './DesktopShellHeaderPortal';
+import './AppShellChrome.css';
 import {
   DesktopHeaderActiveViewSync,
   DesktopHeaderProvider,
@@ -203,6 +204,32 @@ export function AppShellChrome(props: AppShellChromeProps) {
     handleCreateChatSession,
   } = interactions;
 
+  const [chatPaneTarget, setChatPaneTarget] = useState<HTMLDivElement | null>(null);
+  const headerPortalValue = React.useMemo(() => ({
+    ...desktopShellHeaderPortalValue,
+    chatPaneTarget,
+  }), [desktopShellHeaderPortalValue, chatPaneTarget]);
+
+  // The frameless Windows client needs its window buttons even in compact layouts.
+  // Workbench owns a separate menu bar, and browsers supply their own frame.
+  const windowsFrame = isWindows() && !isWebUiShell();
+  const showTitlebar = !workbenchActive && (!isSmallScreen || windowsFrame);
+  const windowActions = (
+    <>
+      {currentView === 'chat-v2' && (
+        <div
+          ref={setChatPaneTarget}
+          data-shell-slot="chat-pane"
+          data-no-drag
+          className="pointer-events-none isolate flex h-full shrink-0 items-center justify-end empty:hidden"
+        />
+      )}
+      <div className="flex shrink-0 items-center gap-2" data-no-drag>
+        {windowsFrame && <WindowControls />}
+      </div>
+    </>
+  );
+
   const desktopFloatingAccessoryOffset = isMacOS() ? DESKTOP_SHELL.macTrafficLightsSpacer + 16 : 16;
   const desktopHeaderNavHotzoneLabel = t('chatV2:page.newSession');
   const desktopHeaderIconButtonSize = 28;
@@ -283,7 +310,7 @@ export function AppShellChrome(props: AppShellChromeProps) {
       <DesktopHeaderProvider>
       <DesktopHeaderActiveViewSync activeView={currentView} />
       <DesktopShellSidebarPortalProvider value={desktopShellSidebarPortalValue}>
-      <DesktopShellHeaderPortalProvider value={desktopShellHeaderPortalValue}>
+      <DesktopShellHeaderPortalProvider value={headerPortalValue}>
       <div
         ref={appShellRef}
         data-shell-role="app-shell"
@@ -312,7 +339,7 @@ export function AppShellChrome(props: AppShellChromeProps) {
 
         {/* 桌面端：固定顶部栏。工作台模式不渲染——窗口拖拽与 Win 三键
             全部由 Workbench StatusBar（wb-menubar）接管。 */}
-        {!isSmallScreen && !workbenchActive && (
+        {showTitlebar && (
         <header
           data-shell-layer="window-chrome"
           data-sidebar-visible={isDesktopSidebarSurfaceVisible ? 'true' : 'false'}
@@ -325,6 +352,12 @@ export function AppShellChrome(props: AppShellChromeProps) {
           }}
           onMouseDown={handleDesktopTitlebarMouseDown}
         >
+          {isSmallScreen ? (
+            <div className="desktop-shell-header-cell relative flex w-full min-w-0 items-center justify-end pl-4 pr-2">
+              <span className="mr-auto truncate text-sm font-medium text-muted-foreground">DeepStudent</span>
+              {windowActions}
+            </div>
+          ) : (
             <>
               <div
                 className="desktop-shell-sidebar-top-accessory"
@@ -401,11 +434,10 @@ export function AppShellChrome(props: AppShellChromeProps) {
 
                 <DesktopWorkspaceActions />
 
-                <div className="flex shrink-0 items-center gap-2" data-no-drag>
-                  {isWindows() && <WindowControls />}
-                </div>
+                {windowActions}
               </div>
             </>
+          )}
         </header>
         )}
 
@@ -441,12 +473,7 @@ export function AppShellChrome(props: AppShellChromeProps) {
           data-sidebar-visible={isDesktopSidebarSurfaceVisible ? 'true' : 'false'}
           className="desktop-shell-workspace flex flex-1 flex-col h-full min-w-0 relative overflow-hidden"
           style={{
-            // 移动端：48px 基础高度 + topbarTopMargin；工作台：顶栏不占位；其余桌面：标题栏高度
-            paddingTop: isSmallScreen
-              ? 0
-              : workbenchActive
-                ? 0
-                : `${shellTitlebarOccupiedHeight}px`,
+            paddingTop: showTitlebar ? `${shellTitlebarOccupiedHeight}px` : 0,
           }}
         >
           <MigrationStatusBanner />

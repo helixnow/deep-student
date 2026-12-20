@@ -1,6 +1,6 @@
 import type { EditorView } from '@milkdown/prose/view';
 import { Fragment, Slice, type Node as ProseNode, type Schema } from '@milkdown/prose/model';
-import { Selection, type Transaction } from '@milkdown/prose/state';
+import { Selection, TextSelection, type Transaction } from '@milkdown/prose/state';
 import { closeHistory } from '@milkdown/prose/history';
 import { copyBlockWithFreshIdentity } from './plugins/blockIdentity';
 import { createToggleNode, unwrapToggle } from './plugins/toggle';
@@ -37,6 +37,31 @@ function atomicChange(view: EditorView, prepare: () => Transaction | false): boo
 function replace(view: EditorView, from: number, to: number, content: Fragment, caret = from + 1): Transaction {
   const tr = view.state.tr.replace(from, to, new Slice(content, 0, 0));
   return tr.setSelection(Selection.near(tr.doc.resolve(Math.max(0, Math.min(caret, tr.doc.content.size)))));
+}
+
+/** 转换只改变外层结构。用段落序号和段内偏移还原光标或反向选区，不能沿用包装前的绝对偏移。 */
+function preserveTextSelection(view: EditorView, target: BlockTarget, tr: Transaction,
+  start: number, size: number): Transaction {
+  const selection = view.state.selection;
+  if (!(selection instanceof TextSelection) || selection.from <= target.pos || selection.to >= target.to) return tr;
+  const textStarts = (doc: ProseNode, from: number, to: number) => {
+    const starts: number[] = [];
+    doc.nodesBetween(from, to, (node, pos) => {
+      if (!node.isTextblock) return true;
+      starts.push(pos + 1);
+      return false;
+    });
+    return starts;
+  };
+  const before = textStarts(target.doc, target.pos, target.to);
+  const after = textStarts(tr.doc, start, start + size);
+  // 新建折叠块额外插入标题，需要保留默认的标题焦点。
+  if (before.length !== after.length) return tr;
+  const anchor = after[before.indexOf(selection.$anchor.start())];
+  const head = after[before.indexOf(selection.$head.start())];
+  if (anchor === undefined || head === undefined) return tr;
+  return tr.setSelection(TextSelection.create(tr.doc,
+    anchor + selection.$anchor.parentOffset, head + selection.$head.parentOffset));
 }
 
 export function duplicateCrepeBlock(view: EditorView, input: BlockInput): boolean {
@@ -170,13 +195,12 @@ export function turnCrepeBlockInto(view: EditorView, input: BlockInput, kind: Cr
         ...('order' in list.attrs ? { order: list.attrs.order + target.toIndex } : {}),
       }, after, list.marks)));
       const start = $pos.before($pos.depth);
-      return replace(view, start, start + list.nodeSize, replacement, start + (before.size ? before.size + 2 : 0) + 1);
+      const destination = start + (before.size ? before.size + 2 : 0);
+      const tr = replace(view, start, start + list.nodeSize, replacement, destination + 1);
+      return preserveTextSelection(view, target, tr, destination, converted.size);
     }
-    const caretOffset = view.state.selection.empty
-      && view.state.selection.from > target.pos && view.state.selection.from < target.to
-      ? view.state.selection.from - target.pos : 1;
-    return replace(view, target.pos, target.to, converted,
-      target.pos + Math.min(caretOffset, converted.size - 1));
+    const tr = replace(view, target.pos, target.to, converted);
+    return preserveTextSelection(view, target, tr, target.pos, converted.size);
   });
 }
 
@@ -202,7 +226,9 @@ export function toggleCrepeBlockFormat(view: EditorView, target: BlockTarget,
         .append(Fragment.fromArray([...target.nodes]))
         .append(after.size ? Fragment.from(parent.copy(after)) : Fragment.empty);
       const pos = $pos.before($pos.depth);
-      return replace(view, pos, pos + parent.nodeSize, content, pos + (before.size ? before.size + 2 : 0) + 1);
+      const destination = pos + (before.size ? before.size + 2 : 0);
+      const tr = replace(view, pos, pos + parent.nodeSize, content, destination + 1);
+      return preserveTextSelection(view, target, tr, destination, target.to - target.pos);
     });
   }
   return turnCrepeBlockInto(view, target, kind);

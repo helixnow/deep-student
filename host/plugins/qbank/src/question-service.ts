@@ -382,6 +382,24 @@ export interface VerdictOutcome {
   mastery_state: unknown | null; needs_review_plan: boolean; should_advance_review_plan: boolean;
 }
 
+/** Regrading changes the verdict on the original attempt, even if the question
+ * has since moved to another subject. Legacy attempts may lack a snapshot. */
+export function submissionMasteryTags(questions: QuestionRepository, conn: SqlExecutor,
+  submissionId: string, question: Question): string[] {
+  const raw = questions.getSubmissionSnapshot(conn, submissionId)?.question_snapshot_json;
+  if (raw) {
+    try {
+      const snapshot = JSON.parse(raw);
+      if ((!snapshot?.id || snapshot.id === question.id) && Array.isArray(snapshot?.tags)
+        && snapshot.tags.every((tag: unknown) => typeof tag === 'string')) return snapshot.tags;
+    } catch {
+      // Unreadable legacy snapshots have no usable original tags.
+      return question.tags;
+    }
+  }
+  return question.tags;
+}
+
 /** question_bank_service.rs:820-957 */
 export function applySubmissionVerdict(host: QuestionServiceHost, conn: SqlExecutor, question: Question,
   submission: AnswerSubmission, newIsCorrect: boolean, gradingMethod: string, now: string): VerdictOutcome {
@@ -398,9 +416,10 @@ export function applySubmissionVerdict(host: QuestionServiceHost, conn: SqlExecu
 
   // mastery 与仓储写入共用同一个 SqlExecutor；SM-2/profile 仍由调用方在提交后执行。
   const mastery = requireMastery(host);
+  const tags = submissionMasteryTags(host.questions, conn, submission.id, question);
   const masteryState = submission.is_correct === null
-    ? mastery.recordQbankAnswerWithConn(conn, submission.id, questionId, question.tags, newIsCorrect)
-    : mastery.recordQbankVerdictCorrectionWithConn(conn, submission.id, questionId, question.tags, newIsCorrect);
+    ? mastery.recordQbankAnswerWithConn(conn, submission.id, questionId, tags, newIsCorrect)
+    : mastery.recordQbankVerdictCorrectionWithConn(conn, submission.id, questionId, tags, newIsCorrect);
   return {
     changed: true, updated_question: outcome.updated_question,
     updated_stats: host.questions.refreshStats(conn, question.exam_id), mastery_state: masteryState,

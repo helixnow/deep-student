@@ -14,8 +14,12 @@
 
 /** anyhow 错误（文案同 Rust）。 */
 export class BackupCryptoError extends Error {
-  constructor(message: string) {
+  /** Only I/O failures carry this marker. Invalid or truncated frames stay unmarked. */
+  readonly ioOperation?: 'read' | 'write';
+
+  constructor(message: string, ioOperation?: 'read' | 'write') {
     super(message);
+    if (ioOperation) this.ioOperation = ioOperation;
     this.name = 'BackupCryptoError';
   }
 }
@@ -147,7 +151,7 @@ class Frames {
     try {
       return await this.source.fill(size);
     } catch (error) {
-      throw new BackupCryptoError(`读取数据失败: ${this.describe(error)}`);
+      throw new BackupCryptoError(`读取数据失败: ${this.describe(error)}`, 'read');
     }
   }
 
@@ -157,7 +161,7 @@ class Frames {
     try {
       bytes = await this.source.fill(size);
     } catch (error) {
-      throw new BackupCryptoError(`${what}: ${this.describe(error)}`);
+      throw new BackupCryptoError(`${what}: ${this.describe(error)}`, 'read');
     }
     if (bytes.length < size) throw new BackupCryptoError(`${what}: failed to fill whole buffer`);
     return bytes;
@@ -167,7 +171,7 @@ class Frames {
     try {
       return await this.source.readToEnd(prefix);
     } catch (error) {
-      throw new BackupCryptoError(`${what}: ${this.describe(error)}`);
+      throw new BackupCryptoError(`${what}: ${this.describe(error)}`, 'read');
     }
   }
 
@@ -175,7 +179,7 @@ class Frames {
     try {
       await this.writer.write(bytes);
     } catch (error) {
-      throw new BackupCryptoError(`${what}: ${this.describe(error)}`);
+      throw new BackupCryptoError(`${what}: ${this.describe(error)}`, 'write');
     }
   }
 }
@@ -202,7 +206,7 @@ async function withStreams(
     try {
       await writer.close();
     } catch (error) {
-      throw new BackupCryptoError(`${flushFailed}: ${describe(error)}`);
+      throw new BackupCryptoError(`${flushFailed}: ${describe(error)}`, 'write');
     }
   } catch (error) {
     await reader.cancel(error).catch(() => undefined);

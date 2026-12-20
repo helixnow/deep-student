@@ -139,6 +139,22 @@ describe('TranslateWorkbench S3-11 fixes', () => {
     );
   });
 
+  it('leaves translation and language swap shortcuts to the active input method', () => {
+    const onSessionSave = vi.fn();
+    render(<TranslateWorkbench dstuMode={{
+      resourceId: 'ime',
+      session: makeSession({ id: 'ime', sourceText: 'Hello nihao', translatedText: '你好' }),
+      onSessionSave,
+    }} />);
+    const source = screen.getByRole('textbox');
+    fireEvent.keyDown(source, { key: 'Enter', ctrlKey: true, isComposing: true });
+    fireEvent.keyDown(source, { key: 's', ctrlKey: true, shiftKey: true, keyCode: 229 });
+    expect(mocks.translate).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('translation-swap-undo-banner')).toBeNull();
+    fireEvent.keyDown(source, { key: 's', ctrlKey: true, shiftKey: true });
+    expect(screen.getByTestId('translation-swap-undo-banner')).toBeInTheDocument();
+  });
+
   it('keeps sourceText when swapping languages with empty translatedText and persists updated languages', () => {
     const onSessionSave = vi.fn();
     render(
@@ -175,6 +191,50 @@ describe('TranslateWorkbench S3-11 fixes', () => {
         sourceText: 'Untranslated English text',
       }),
     );
+  });
+
+  it('undoes direction only without overwriting the edited text or its draft', () => {
+    const onSessionSave = vi.fn();
+    const session = makeSession({
+      id: 'tr-lang-edit', srcLang: 'zh-CN', tgtLang: 'en', sourceText: 'A', translatedText: '',
+    });
+    render(<TranslateWorkbench dstuMode={{ resourceId: session.id, session, onSessionSave }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'translation:actions.swap_languages' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'AB' } });
+    fireEvent.click(screen.getByTestId('translation-swap-undo-button'));
+    expect(screen.getByRole('textbox')).toHaveValue('AB');
+    const expected = { srcLang: 'zh-CN', tgtLang: 'en', sourceText: 'AB', translatedText: '' };
+    expect(readTranslationDraftSnapshot(session.id)).toMatchObject(expected);
+    expect(onSessionSave).toHaveBeenLastCalledWith(expect.objectContaining(expected));
+  });
+
+  it('ends direction-only undo on confirmed clear and keeps it off for new text', async () => {
+    const session = makeSession({
+      id: 'tr-lang-clear', srcLang: 'zh-CN', tgtLang: 'en', sourceText: 'A', translatedText: '',
+    });
+    render(<TranslateWorkbench dstuMode={{ resourceId: session.id, session, onSessionSave: vi.fn() }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'translation:actions.swap_languages' }));
+    const clear = () => fireEvent.click(screen.getAllByRole('button', { name: 'translation:actions.clear' })[0]);
+    clear();
+    expect(screen.getByTestId('translation-swap-undo-button')).toBeInTheDocument();
+    await act(async () => { clear(); });
+    expect(screen.getByRole('textbox')).toHaveValue('');
+    expect(screen.queryByTestId('translation-swap-undo-banner')).toBeNull();
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'fresh text' } });
+    expect(screen.queryByTestId('translation-swap-undo-button')).toBeNull();
+    expect(screen.getByRole('textbox')).toHaveValue('fresh text');
+  });
+
+  it('withdraws undo when either side of a text swap has changed', () => {
+    const session = makeSession({
+      id: 'tr-text-edit', srcLang: 'en', tgtLang: 'zh-CN', sourceText: 'A', translatedText: '甲',
+    });
+    render(<TranslateWorkbench dstuMode={{ resourceId: session.id, session, onSessionSave: vi.fn() }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'translation:actions.swap_languages' }));
+    expect(screen.getByTestId('translation-swap-undo-button')).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '甲乙' } });
+    expect(screen.queryByTestId('translation-swap-undo-banner')).toBeNull();
+    expect(readTranslationDraftSnapshot(session.id)).toMatchObject({ sourceText: '甲乙', translatedText: 'A' });
   });
 
   it('offers one-click undo snapshot after swapping non-empty source and translated texts', () => {

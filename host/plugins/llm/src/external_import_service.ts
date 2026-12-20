@@ -20,7 +20,7 @@ import type {
   FetchedVendorModel,
 } from '../../../../contracts/ipc/generated/L02-llm-manager.ts';
 import type { ModelAssignments, ModelProfile, VendorConfig } from '../api.ts';
-import { looksLikeImageGenerationModelId, resolveCapabilityOverrides } from './capabilities.ts';
+import { looksLikeImageGenerationModelId, resolveCapabilityOverrides, resolveRegisteredCapabilities } from './capabilities.ts';
 import type { LlmConfigStore } from './config_store.ts';
 import { defaultVendorConfig } from './config_values.ts';
 import {
@@ -164,7 +164,7 @@ function inferModelFlags(
   const directCaps = resolveCapabilityOverrides(modelId, providerType);
   const strippedId = stripNamespacePrefix(modelId);
   const fallbackCaps =
-    strippedId !== modelId ? resolveCapabilityOverrides(strippedId, providerType) : directCaps;
+    strippedId !== modelId ? resolveRegisteredCapabilities(strippedId, providerType) : directCaps;
 
   const lower = strippedId.toLowerCase();
   const heuristicVision =

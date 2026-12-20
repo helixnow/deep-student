@@ -243,6 +243,7 @@ describe('MindMapFormatBar upgrades', () => {
     expect(findNodeById(root, 'l2_a2')?.style?.fontWeight).toBeUndefined();
 
     // H1 混合态 -> 点击 H1 统一取消两者 H1
+    fireEvent.click(screen.getByTestId('mm-format-heading-trigger'));
     fireEvent.click(screen.getByRole('button', { name: '标题 1' }));
     root = useMindMapStore.getState().document.root;
     expect(findNodeById(root, 'l2_a1')?.style?.headingLevel).toBeUndefined();
@@ -253,6 +254,24 @@ describe('MindMapFormatBar upgrades', () => {
     root = useMindMapStore.getState().document.root;
     expect(findNodeById(root, 'l2_a1')?.style?.showCheckbox).toBeUndefined();
     expect(findNodeById(root, 'l2_a2')?.style?.showCheckbox).toBeUndefined();
+  });
+
+  it('keeps heading choices off the canvas until opened and reflects the chosen style', () => {
+    render(<MindMapFormatBar />);
+    const trigger = screen.getByRole('button', { name: '标题级别 · 正文' });
+    expect(screen.queryByRole('button', { name: '标题 2' })).toBeNull();
+    fireEvent.click(trigger);
+    expect(screen.getByRole('button', { name: '正文' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: '标题 2' }));
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveAccessibleName('标题级别 · 标题 2');
+    expect(screen.queryByRole('button', { name: '标题 2' })).toBeNull();
+    expect(useMindMapStore.getState().history.past).toHaveLength(1);
+    for (const id of ['l2_a1', 'l2_a2']) {
+      expect(findNodeById(useMindMapStore.getState().document.root, id)?.style?.headingLevel).toBe('h2');
+    }
+    act(() => { useMindMapStore.getState().undo(); });
+    expect(trigger).toHaveAccessibleName('标题级别 · 正文');
   });
 
   it('pins mm-format-ai-trigger outside the horizontal overflow-x-auto scroll group so it never clips (W8B-03)', () => {
@@ -486,14 +505,18 @@ describe('MindMapStagingTray & OutlineNodeMenu upgrades', () => {
     const trigger = document.querySelector('button.action-btn') as HTMLButtonElement;
     fireEvent.click(trigger);
 
-    // Learning & AI entries present
+    expect(screen.queryByTestId('outline-menu-flashcard')).toBeNull();
+    const study = screen.getByRole('menuitem', { name: '学习与导出' });
+    fireEvent.keyDown(study, { key: 'ArrowRight' });
     expect(screen.getByTestId('outline-menu-flashcard')).toBeTruthy();
     expect(screen.getByTestId('outline-menu-blank-branch')).toBeTruthy();
     expect(screen.getByTestId('outline-menu-export-handout')).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole('menuitem', { name: 'AI 助手' }), { key: 'ArrowRight' });
     expect(screen.getByTestId('outline-menu-quote-chat')).toBeTruthy();
     expect(screen.getByTestId('outline-menu-ai-expand')).toBeTruthy();
     expect(screen.getByTestId('outline-menu-ai-summarize')).toBeTruthy();
 
+    fireEvent.keyDown(screen.getByRole('menuitem', { name: '文本样式' }), { key: 'ArrowRight' });
     // Dark-adaptive quick text color palette rendered (no hover:scale-*)
     const firstDarkColorBtn = screen.getByRole('button', {
       name: `选择颜色 ${QUICK_TEXT_COLORS_DARK[0]}`,
@@ -502,6 +525,7 @@ describe('MindMapStagingTray & OutlineNodeMenu upgrades', () => {
     expect(firstDarkColorBtn.className).not.toContain('hover:scale-');
     expect(firstDarkColorBtn.className).not.toContain('scale-110');
 
+    fireEvent.keyDown(study, { key: 'ArrowRight' });
     // Trigger flashcard projection
     fireEvent.click(screen.getByTestId('outline-menu-flashcard'));
     expect(findNodeById(useMindMapStore.getState().document.root, 'l1_a')?.isFlashcard).toBe(true);

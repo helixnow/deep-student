@@ -164,6 +164,11 @@ export class ArchiveReader {
     return this.core.find(name);
   }
 
+  async readEntry(entry: ZipEntry): Promise<Uint8Array> {
+    if (this.closed) throw new Error('ZipFileReader is closed');
+    return this.core.readEntry(entry);
+  }
+
   async openEntry(entry: ZipEntry, options: ZipEntryStreamOptions = {}): Promise<ReadableStream<Uint8Array>> {
     if (this.closed) throw new Error('ZipFileReader is closed');
     return this.core.openEntry(entry, options);

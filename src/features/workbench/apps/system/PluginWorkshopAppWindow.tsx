@@ -1,14 +1,16 @@
-import { useEffect } from 'react';
+import { useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { WorkshopComposer } from '@/features/plugin-workshop';
 import { usePluginManagerWorkshop } from '@/features/plugin-manager';
 import type { AppWindowProps } from '../../core/types';
+import { setWindowDirty } from '../../core/windowCloseGuard';
 import { useHostSafeMode } from './hostGatedApp';
 
-export default function PluginWorkshopAppWindow({ onTitleChange }: AppWindowProps) {
+export default function PluginWorkshopAppWindow({ windowId, onTitleChange }: AppWindowProps) {
   const { t, i18n } = useTranslation('plugin_manager');
   const workshop = usePluginManagerWorkshop();
   const safeMode = useHostSafeMode();
+  const onDirtyChange = useCallback((dirty: boolean) => setWindowDirty(windowId, dirty), [windowId]);
   const resolvedLanguage = i18n?.resolvedLanguage ?? i18n?.language;
   useEffect(() => {
     const isZh = (resolvedLanguage ?? 'zh-CN').toLowerCase().startsWith('zh');
@@ -20,7 +22,7 @@ export default function PluginWorkshopAppWindow({ onTitleChange }: AppWindowProp
   return (
     <div className="h-full min-h-0 overflow-auto bg-background p-5" data-testid="workshop-app">
       <div className="mx-auto max-w-3xl space-y-6">
-        <WorkshopComposer workshop={workshop} disabled={safeMode} safeMode={safeMode} />
+        <WorkshopComposer workshop={workshop} disabled={safeMode} safeMode={safeMode} onDirtyChange={onDirtyChange} />
         {workshop?.allCreations ?? workshop?.creations ?? (
           !safeMode ? (
             <p

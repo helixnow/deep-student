@@ -103,6 +103,8 @@ export interface SelectionToolbarProps {
    * 聊天保持 false（历史行为：灰显占位）；PDF 等新宿主传 true，不摆假入口。
    */
   hideUnavailableActions?: boolean;
+  /** 在选区对侧靠边展开，为系统复制栏与拖动手柄保留空间。 */
+  dockAwayFromSelection?: boolean;
   /**
    * 定位偏好。
    * - 'auto'（默认，聊天）：桌面优先选区上方，触屏优先下方
@@ -290,6 +292,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
   onMakeCards,
   onSaveAsNote,
   hideUnavailableActions = false,
+  dockAwayFromSelection = false,
   placement = 'auto',
   viewportBottomInset = 0,
   dismissOnLeaveView = 'chat-v2',
@@ -345,6 +348,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
     });
 
     let localTop = viewportPos.top - containerRect.top;
+    let resolvedPlacement = viewportPos.placement;
 
     // 真实浏览器下有布局宽度时居中于夹逼锚点并严格钳制在宿主容器内（460px 分屏零溢出）；
     // jsdom 等零宽高环境下直接使用 computeSelectionToolbarPosition 计算出的坐标
@@ -383,9 +387,14 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
           CONTAINER_PADDING,
           effectiveContainerBottom - measuredToolbarHeight,
         );
+        if (dockAwayFromSelection) {
+          const selectionCenter = (selectionRect.top + selectionRect.bottom) / 2 - containerRect.top;
+          resolvedPlacement = selectionCenter < containerRect.height / 2 ? 'below' : 'above';
+          localTop = resolvedPlacement === 'below' ? maxLocalTop : CONTAINER_PADDING;
+        }
         localTop = Math.max(CONTAINER_PADDING, Math.min(localTop, maxLocalTop));
       }
-      setPosition({ top: localTop, left: localLeft, placement: viewportPos.placement });
+      setPosition({ top: localTop, left: localLeft, placement: resolvedPlacement });
     } else {
       setMaxWidth(null);
       setPosition({
@@ -394,7 +403,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
         placement: viewportPos.placement,
       });
     }
-  }, [selectionRect, isVisible, isTouchPrimary, containerRef, placement, viewportBottomInset]);
+  }, [selectionRect, isVisible, isTouchPrimary, containerRef, placement, viewportBottomInset, dockAwayFromSelection]);
 
   useLayoutEffect(() => {
     updateToolbarPosition();

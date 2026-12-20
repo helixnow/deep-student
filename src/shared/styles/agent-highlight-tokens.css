@@ -1,0 +1,8 @@
+:root {
+  /* ---- ACR 4.1 统一身份色（双色微光；随主题/暗色自动翻转） ---- */
+  --acr-a: var(--primary);
+  --acr-b: var(--info, 210 90% 55%);
+
+  /* ---- 缓动 token ---- */
+  --acr-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}

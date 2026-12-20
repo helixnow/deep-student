@@ -1,5 +1,6 @@
 /** dstu/handlers.rs `dstu_create` (handlers.rs:727-1437). */
 const randomUUID = () => globalThis.crypto.randomUUID();
+import { incomingShareNoteId } from '../../../../contracts/incoming-share.ts';
 import { parseRfc3339 } from '../../../platform/time/index.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import { toBase64, fromBase64 } from '../../../platform/crypto/encoding.ts';
@@ -357,7 +358,7 @@ export function createCommand(
         if (shareId !== undefined && (typeof shareId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(shareId))) {
           throw new Error('INVALID_ARGUMENT: invalid incoming share ID');
         }
-        const noteId = typeof shareId === 'string' ? 'note_' + shareId.toLowerCase().replaceAll('-', '') : undefined;
+        const noteId = typeof shareId === 'string' ? incomingShareNoteId(shareId) : undefined;
         node = noteToDstuNode(createNoteInFolderWithConn(conn, { title, content, tags }, folderId, noteId));
         break;
       }

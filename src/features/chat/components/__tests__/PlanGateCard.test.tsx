@@ -17,6 +17,35 @@ describe('PlanGateCard', () => {
     invokeMock.mockResolvedValue(undefined);
   });
 
+  it('shows the exact planned action and keeps parameters collapsed without submitting', async () => {
+    const { container } = render(<PlanGateCard sessionId="s" request={{
+      planId: 'plan', toolCallId: 'call', toolName: 'builtin-workspace_file_move',
+      summary: 'Execute this exact `builtin-workspace_file_move` call once', timeoutSeconds: 60,
+      arguments: { source_path: '课程.md', destination_path: '归档/课程.md', expected_current_hash: 'opaque' },
+    }} />);
+    expect(screen.getByText('将把文件「课程.md」移至「归档/课程.md」')).toBeInTheDocument();
+    expect(screen.getByText('本次确认仅授权这一次操作。')).toBeInTheDocument();
+    expect(container.querySelector('pre')).toBeNull();
+    await waitFor(() => expect(screen.getByRole('button', { name: '拒绝' })).toHaveFocus());
+    fireEvent.click(screen.getByRole('button', { name: '查看参数' }));
+    expect(container.querySelector('pre')).toHaveTextContent('opaque');
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps a failed submission on the card until the user retries', async () => {
+    invokeMock.mockRejectedValueOnce(new Error('offline'));
+    render(<PlanGateCard sessionId="s" request={{
+      planId: 'plan', toolCallId: 'call', toolName: 'write', summary: 'Save notes', timeoutSeconds: 60,
+    }} />);
+    const confirm = screen.getByRole('button', { name: /确认执行|Confirm/i });
+    fireEvent.click(confirm);
+    expect(await screen.findByRole('alert')).toHaveTextContent('offline');
+    expect(confirm).toBeEnabled();
+    fireEvent.click(confirm);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('invokes chat_v2_plan_gate_respond on confirm and keeps aria-busy', async () => {
     let resolveInvoke!: () => void;
     invokeMock.mockImplementationOnce(
@@ -172,7 +201,7 @@ describe('PlanGateCard', () => {
     trigger.remove();
   });
 
-  it('allows pausing and resuming the countdown, freezing auto-reject while paused', async () => {
+  it('keeps counting down through interaction and rejects once at the deadline', async () => {
     vi.useFakeTimers();
     try {
       render(
@@ -188,38 +217,12 @@ describe('PlanGateCard', () => {
         />,
       );
 
-      const toggleBtn = screen.getByTestId('plan-gate-countdown-toggle');
-      expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
-      expect(screen.getByTestId('plan-gate-countdown')).toHaveTextContent('3');
-
-      // Advance 1s -> remaining becomes 2
-      act(() => {
-        vi.advanceTimersByTime(1000);
-      });
+      expect(screen.queryByTestId('plan-gate-countdown-toggle')).not.toBeInTheDocument();
+      fireEvent.mouseEnter(screen.getByTestId('plan-gate-countdown'));
+      act(() => { vi.advanceTimersByTime(1000); });
       expect(screen.getByTestId('plan-gate-countdown')).toHaveTextContent('2');
-
-      // Click pause -> countdown freezes even after 5 seconds
-      fireEvent.click(toggleBtn);
-      expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
-      expect(screen.getByTestId('plan-gate-countdown')).toHaveTextContent('已暂停');
-
-      act(() => {
-        vi.advanceTimersByTime(5000);
-      });
-      expect(invokeMock).not.toHaveBeenCalled();
-      expect(screen.getByTestId('plan-gate-countdown')).toHaveTextContent('2');
-
-      // Click resume -> remaining counts down to 0 and triggers timeout auto-reject
-      fireEvent.click(toggleBtn);
-      expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
-
-      await act(async () => {
-        vi.advanceTimersByTime(1000);
-      });
-      await act(async () => {
-        vi.advanceTimersByTime(1000);
-      });
-
+      await act(async () => { vi.advanceTimersByTime(3000); });
+      expect(invokeMock).toHaveBeenCalledTimes(1);
       expect(invokeMock).toHaveBeenCalledWith('chat_v2_plan_gate_respond', {
         sessionId: 'sess_1',
         planId: 'plan_pause',
@@ -231,6 +234,37 @@ describe('PlanGateCard', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('keeps an expired plan closed to keyboard decisions after a rejected timeout reply', async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockRejectedValueOnce(new Error('plan_gate_expired'));
+      render(<PlanGateCard sessionId="sess_1" request={{
+        planId: 'plan_expired', toolCallId: 'call_expired', toolName: 'example', summary: 'Plan', timeoutSeconds: 1,
+      }} />);
+      await act(async () => { vi.advanceTimersByTime(1100); });
+      fireEvent.keyDown(screen.getByTestId('plan-gate-card'), { key: 'Escape' });
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+      expect(invokeMock.mock.calls[0][1].reason).toBe('timeout');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a pending decision locked when the same plan receives a countdown update', async () => {
+    const request = {
+      planId: 'p5', toolCallId: 't5', toolName: 'example', summary: 'Plan', timeoutSeconds: 60, expiresAt: Date.now() + 60000,
+    };
+    let resolve!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise<void>(done => { resolve = done; }));
+    const view = render(<PlanGateCard sessionId="sess_1" request={request} />);
+    fireEvent.click(screen.getByRole('button', { name: /确认执行|Confirm/i }));
+    view.rerender(<PlanGateCard sessionId="sess_1" request={{ ...request, timeoutSeconds: 50 }} />);
+    expect(screen.getByRole('button', { name: /拒绝|Reject/i })).toBeDisabled();
+    fireEvent.keyDown(screen.getByTestId('plan-gate-card'), { key: 'Escape' });
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    await act(async () => { resolve(); });
   });
 
   it('hides the countdown toggle when timeoutSeconds <= 0', () => {

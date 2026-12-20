@@ -8,6 +8,7 @@
  */
 import { expect, test, type Page } from '@playwright/test';
 import { join } from 'node:path';
+import { computeTranslationSourceHash } from '../../../../../src/shared/translationSyncedMeta.ts';
 import { launchApp, waitForIpcIdle, type LaunchedApp } from '../support/app.ts';
 import { activeSlotDir, query } from '../support/db.ts';
 import { collectHealth, describeFailures } from '../support/diagnostics.ts';
@@ -70,7 +71,14 @@ test.describe.serial('⑲ translation app', () => {
     await expect.poll(() => rows()[0]?.data && JSON.parse(rows()[0]!.data!), { message: 'the translation was not saved to its resource' })
       .toEqual({
         source: SOURCE, translated: TRANSLATED,
-        meta: { schemaVersion: 2, srcLang: 'en', tgtLang: 'zh-CN', formality: 'auto', domain: 'general' },
+        meta: {
+          schemaVersion: 2, srcLang: 'en', tgtLang: 'zh-CN', formality: 'auto', domain: 'general',
+          lastTranslatedMeta: {
+            sourceText: SOURCE, sourceHash: computeTranslationSourceHash(SOURCE),
+            srcLang: 'en', tgtLang: 'zh-CN', formality: 'auto', domain: 'general',
+            translatedAt: expect.any(Number),
+          },
+        },
       });
     saved = rows()[0];
     await waitForIpcIdle(app);

@@ -22,12 +22,14 @@ import {
   type NotesWorkspaceCommandAction,
   type NotesWorkspaceCommandDetail,
 } from '@/command-palette/modules/notes.commands';
-import { publishNotesFindQuery } from '@/events/notesFindQuery';
+import { publishNotesFindQuery, type NotesFindMatch } from '@/events/notesFindQuery';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { useIsMobile } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { getErrorMessage } from '@/utils/errorUtils';
 import type { VfsFolder } from '@/dstu/types/folder';
+import { getNoteEditor } from '@/shared/notes/noteEditorRegistry';
+import type { MindMapContentViewHandle } from '@/features/mindmap/MindMapContentView';
 import { requestContentCloseDecision } from '../content/ContentCloseConfirmation';
 import {
   hasContentSaveHandler,
@@ -446,6 +448,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   const openResourceRef = useRef<(ref: NotesWorkspaceResourceRef, title?: string) => Promise<void>>(async () => undefined);
   const activateTabRef = useRef<(key: string) => void>(() => undefined);
   const createResourceRef = useRef<(type: ResourceType, folderId?: string | null) => Promise<void>>(async () => undefined);
+  const mindmapHandles = useRef(new Map<string, MindMapContentViewHandle>());
   const closeTabRef = useRef<(key: string, options?: CloseTabOptions) => Promise<boolean>>(async () => false);
   const workspaceCommandHandlersRef = useRef<{
     openDaily: () => Promise<void>;
@@ -495,6 +498,13 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     ? resourceFolderIds.get(treeResourceKey(activeTab.type, activeTab.id)) ?? null
     : null;
   const contextualFolderId = activeTab ? activeResourceFolderId : selectedFolderId;
+
+  // 新建、切换页签和分屏聚焦都可能绕过树的 onSelect。只在资源切换时跟随，
+  // 避免标题更新或自动保存时覆盖用户刚选中的文件夹和多选范围。
+  const activeTabId = activeTab?.id ?? null;
+  useEffect(() => {
+    if (activeTabId) setSelectedTreeId(activeTabId);
+  }, [activeTabId]);
 
   const {
     target: tabContextTarget,
@@ -946,6 +956,9 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       // Repeated Ctrl/Cmd+W presses should not enqueue duplicate discard prompts.
       if (pendingTabCloseKeysRef.current.has(key)) return false;
       pendingTabCloseKeysRef.current.add(key);
+      const note = currentTab.type === 'note' ? getNoteEditor(currentTab.id, windowId) : undefined;
+      const closing = note?.prepareToClose?.();
+      let resume = true;
       try {
         // C15：复用与 Learning Hub 相同的三态保存关闭协议，而不是只问“是否丢弃”。
         const offerSave = hasContentSaveHandler(currentTab.type, currentTab.id);
@@ -961,7 +974,23 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
           offerSave,
         });
         if (decision === 'cancel') return false;
+        if (decision === 'discard') {
+          const map = mindmapHandles.current.get(key);
+          const stillPending = getTabSaveState(currentTab, windowId);
+          if (stillPending === 'saving' || stillPending === 'saved'
+            || (currentTab.type === 'note'
+              ? !closing || note !== getNoteEditor(currentTab.id, windowId) || !closing.discard()
+              : !map)) {
+            showGlobalNotification('warning', t('notesWorkspace.discardUnavailable'));
+            return false;
+          }
+          map?.discardDraft();
+          resume = false;
+        }
         if (decision === 'save') {
+          resume = false;
+          // Release the hold even if explicit saving fails, without a second auto-save.
+          closing?.resume(false);
           const saved = await saveContentNow(currentTab.type, currentTab.id);
           if (!saved) {
             showGlobalNotification(
@@ -976,6 +1005,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
         return false;
       } finally {
         pendingTabCloseKeysRef.current.delete(key);
+        if (resume) closing?.resume();
       }
     }
     const tabToClose = tabsRef.current.find((tab) => tab.key === key);
@@ -1660,15 +1690,15 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     () => getRecentSearchResources(navHistory.entries, resources),
     [navHistory.entries, resources],
   );
-  // 空工作区欢迎页「继续最近学习」：优先会话访问历史，不足 4 条时按最近更新时间补齐
+  // 目录已展开时只列实际访问记录；收起目录时以最近修改补足快速入口。
   const welcomeRecentResources = useMemo(
-    () => getWelcomeRecentResources(recentSearchResources, resources),
-    [recentSearchResources, resources],
+    () => getWelcomeRecentResources(recentSearchResources, explorerOpen ? [] : resources),
+    [recentSearchResources, resources, explorerOpen],
   );
 
   const openWorkspaceSearchResult = useCallback(async (
     node: DstuNode,
-    context?: { mode: NotesSearchMode; query: string },
+    context?: { mode: NotesSearchMode; query: string; match?: NotesFindMatch },
   ) => {
     const type = resourceType(node.type);
     if (!type) return;
@@ -1676,7 +1706,8 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     // 搜索可能从「文件」子屏进入：打开结果后一并收起子屏，直达编辑器
     if (sizeClassRef.current === 'compact') setExplorerOpen(false);
     if (type === 'note' && context?.mode === 'full-text' && context.query.trim()) {
-      publishNotesFindQuery({ noteId: node.id, query: context.query });
+      publishNotesFindQuery({ noteId: node.id, query: context.query,
+        ...(context.match && { match: context.match, readFirst: true }) });
     }
   }, [openResource]);
 
@@ -2408,7 +2439,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       expandedIds={expandedIds}
       selectedTreeId={selectedTreeId}
       selectedFolderId={selectedFolderId}
-      activeTabId={activeTab?.id ?? null}
+      activeTabId={activeTabId}
       backlinksOpen={backlinksOpen}
       favorites={favorites}
       resourceDialog={resourceDialog}
@@ -2499,6 +2530,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   );
 
   const sharedPaneActionProps = {
+    mindmapHandles: mindmapHandles.current,
     windowId,
     onActivate: activateTab,
     onTitleChange: updateTabTitle,

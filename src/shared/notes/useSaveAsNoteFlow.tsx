@@ -58,7 +58,7 @@ export interface SaveAsNoteFolderPickerProps {
   /** 窄屏用全屏子屏而非桌面 Dialog */
   inline: boolean;
   /** 「追加到已有笔记」确认；缺省时不提供追加入口 */
-  onConfirmAppend?: (note: AppendTargetNote) => void;
+  onConfirmAppend?: (note: AppendTargetNote) => void | Promise<boolean | undefined>;
   /** 追加步骤的标题 */
   appendTitle?: string;
   /** 正在保存/追加时防止重复提交 */
@@ -142,6 +142,7 @@ export function useSaveAsNoteFlow(options?: UseSaveAsNoteFlowOptions): SaveAsNot
         setPending(null);
       }
       onAppended?.(result);
+      return result.ok;
     } finally {
       isSavingRef.current = false;
       setIsSaving(false);
@@ -152,7 +153,7 @@ export function useSaveAsNoteFlow(options?: UseSaveAsNoteFlowOptions): SaveAsNot
     open: pending !== null,
     onOpenChange: handleOpenChange,
     onConfirm: (folderId) => { void handleConfirm(folderId); },
-    onConfirmAppend: (note) => { void handleConfirmAppend(note); },
+    onConfirmAppend: handleConfirmAppend,
     title: t('chatV2:selectionToolbar.saveAsNotePickFolder', '选择保存目录'),
     appendTitle: t('chatV2:selectionToolbar.appendToNote', '追加到已有笔记'),
     inline: isSmallScreen,

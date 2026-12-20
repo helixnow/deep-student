@@ -5,11 +5,11 @@ import type { SyncStateStore } from '../../sync-support/api.ts';
 import { rustTrim, decodeUtf8Strict } from '../../../platform/util/index.ts';
 import { toRfc3339 } from '../../../platform/time/index.ts';
 import { SyncError } from './errors.ts';
-import { isJsonObject, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
+import { stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
 import type { SyncManifest, ConflictDetectionResult } from './merge.ts';
 import { validateRemoteFormat, type ValidateRemoteFormatOptions } from './remote-format.ts';
 import { readDeviceManifests, deviceManifestKey, deviceManifestLegacyKey, parseSyncManifest } from './remote-manifest.ts';
-import { INSTANCE_KEY } from './change-availability.ts';
+import { INSTANCE_KEY, readRemoteInstanceId } from './change-availability.ts';
 import { compareUtf8, encodeUtf8 } from '../../../platform/util/portable.ts';
 import { timingSafeEqual } from '../../../platform/crypto/encoding.ts';
 
@@ -19,9 +19,15 @@ export interface SchemaVersionMismatch { database_name: string; local: number; c
 export class SchemaMismatchError extends SyncError {
   readonly mismatches: SchemaVersionMismatch[];
   constructor(mismatches: SchemaVersionMismatch[]) {
-    super('Schema mismatch: ' + mismatches.map(item => {
+    // This error crosses the command boundary as text for uploads, downloads
+    // and offline imports. A single package can require upgrades at both ends.
+    const localOlder = mismatches.some(item => item.local < item.cloud);
+    const remoteOlder = mismatches.some(item => item.local > item.cloud);
+    const code = localOlder && remoteOlder ? 'E_SYNC_SCHEMA_MIXED'
+      : localOlder ? 'E_SYNC_SCHEMA_LOCAL_OLDER' : 'E_SYNC_SCHEMA_REMOTE_OLDER';
+    super(`[${code}] Schema mismatch: ` + mismatches.map(item => {
       const action = item.local < item.cloud
-        ? '本端数据库版本过旧，请升级当前客户端后再同步；已阻止上传以避免降级云端数据'
+        ? '本端数据库版本过旧，请升级当前客户端后再同步'
         : '云端数据库版本过旧，请升级其他设备并完成同步后重试';
       return `${item.database_name} (local=${item.local}, cloud=${item.cloud})：${action}`;
     }).join('；'));
@@ -46,6 +52,12 @@ export function schemaMismatchError(detection: ConflictDetectionResult): SchemaM
 export async function validateUploadSchemaCompatibility(
   storage: CloudStorage, local: SyncManifest, options: ValidateRemoteFormatOptions,
 ): Promise<void> {
+  await checkedUploadManifests(storage, local, options);
+}
+
+export async function checkedUploadManifests(
+  storage: CloudStorage, local: SyncManifest, options: ValidateRemoteFormatOptions,
+): Promise<Map<string, SyncManifest>> {
   const manifests = await readDeviceManifests(storage, { ...options, preserveAliases: true });
   const mismatches: SchemaVersionMismatch[] = [];
   for (const manifest of manifests.values()) {
@@ -61,6 +73,7 @@ export async function validateUploadSchemaCompatibility(
     return !previous || previous.database_name !== item.database_name || previous.local !== item.local || previous.cloud !== item.cloud;
   });
   if (distinct.length > 0) throw new SchemaMismatchError(distinct);
+  return manifests;
 }
 
 export async function putAndReread(storage: CloudStorage, key: string, payload: Uint8Array, context: string): Promise<void> {
@@ -77,20 +90,12 @@ export async function putAndReread(storage: CloudStorage, key: string, payload: 
 
 export async function ensureRemoteInstanceId(
   storage: CloudStorage, options: ValidateRemoteFormatOptions, openState: () => SyncStateStore,
+  expected?: string,
 ): Promise<string> {
-  await validateRemoteFormat(storage, true, options);
-  let bytes;
-  try { bytes = await storage.get(INSTANCE_KEY); }
-  catch (error) { throw new SyncError(`Network error: 读取远端实例标识失败: ${message(error)}`); }
-  let instanceId: string | null = null;
-  if (bytes !== null) {
-    let value: DbJson | null = null;
-    try { value = parseJsonLossless(decodeUtf8Strict(bytes)); }
-    catch { // boundary-allow empty-catch: mod.rs:1848 uses if let Ok(value), then replaces invalid instance metadata.
-    }
-    if (isJsonObject(value) && typeof value.instance_id === 'string' && rustTrim(value.instance_id) !== '') {
-      instanceId = rustTrim(value.instance_id);
-    }
+  await validateRemoteFormat(storage, expected === undefined, options);
+  let instanceId = await readRemoteInstanceId(storage);
+  if (expected !== undefined && instanceId !== expected) {
+    throw new SyncError('Network error: 下载期间云端实例已更换或丢失，未提交下载进度。请重新同步。');
   }
   if (instanceId === null) {
     instanceId = globalThis.crypto.randomUUID();

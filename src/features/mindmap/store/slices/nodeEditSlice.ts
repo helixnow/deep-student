@@ -444,6 +444,8 @@ export const createNodeEditSlice: MindMapSliceCreator<
           const insertIndex = index ?? parent.children.length;
           parent.children.splice(insertIndex, 0, newNode);
           s.focusedNodeId = newId;
+          s.selection = [newId];
+          s.selectionAnchorId = newId;
         }
       });
 
@@ -584,6 +586,14 @@ export const createNodeEditSlice: MindMapSliceCreator<
 
       const lookupIds = new Set<string>([newParentId]);
       const sourceParentIds: string[] = [];
+      // 大纲拖入悬停时预展开的深层分支，释放时与移动一并展开祖先，撤销一并还原。
+      const revealIds: string[] = [];
+      for (let node: MindMapNode | undefined = nextParent; node; node = treeIndex.parentById.get(node.id) ?? undefined) {
+        if (node.collapsed) {
+          revealIds.push(node.id);
+          lookupIds.add(node.id);
+        }
+      }
       for (const nodeId of normalizedIds) {
         let currentId: string | null = newParentId;
         while (currentId) {
@@ -640,9 +650,10 @@ export const createNodeEditSlice: MindMapSliceCreator<
           Math.min(adjustedIndex, liveNextParent.children.length),
         );
         liveNextParent.children.splice(boundedIndex, 0, ...movingNodes);
-        if (liveNextParent.collapsed === true) {
-          liveNextParent.collapsed = false;
-          rt.autoFoldedNodeIds.delete(liveNextParent.id);
+        for (const id of revealIds) {
+          const node = liveNodes.get(id);
+          if (node) node.collapsed = false;
+          rt.autoFoldedNodeIds.delete(id);
         }
         reconcileSummariesWithTree(state.document);
         moved = true;

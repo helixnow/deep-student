@@ -1,0 +1,22 @@
+diff --git a/node_modules/@milkdown/plugin-automd/lib/index.js b/node_modules/@milkdown/plugin-automd/lib/index.js
+--- a/node_modules/@milkdown/plugin-automd/lib/index.js
++++ b/node_modules/@milkdown/plugin-automd/lib/index.js
+@@ -116,6 +116,9 @@
+ 	return state.selection.$from.node();
+ }
+ function getMarkdown(ctx, state, node, globalNode) {
++	// Inline sync processes the first Markdown block. Keep the ID on the document,
++	// but omit its standalone HTML comment from this temporary cursor calculation.
++	if (node.attrs.dsBlockId) node = node.type.create({ ...node.attrs, dsBlockId: null }, node.content, node.marks);
+ 	return ctx.get(serializerCtx)(state.schema.topNodeType.create(void 0, [node, ...globalNode]));
+ }
+ function addPlaceholder(ctx, markdown) {
+@@ -257,7 +260,7 @@
+ 	let tr = state.tr.setMeta(key, true).insertText(holePlaceholder, state.selection.from);
+ 	const nextState = state.apply(tr);
+ 	const context = getContextByState(ctx, nextState);
+-	if (!context) return;
++	if (!context || !context.nextNode.textContent.includes(context.placeholder)) return;
+ 	const lastUserInput = context.text.slice(0, context.text.indexOf(context.placeholder));
+ 	const { $from } = nextState.selection;
+ 	const from = $from.before();

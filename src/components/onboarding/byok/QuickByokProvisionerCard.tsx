@@ -253,13 +253,13 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
     <div
       data-testid="byok-provisioner-card"
       className={cn(
-        'rounded-[var(--radius-card)] border border-border/35 bg-[var(--surface-elevated)]',
+        '@container/byok rounded-[var(--radius-card)] border border-border/35 bg-[var(--surface-elevated)]',
         mode === 'onboarding' ? 'p-3.5 space-y-2.5' : 'p-4 space-y-3',
         className,
       )}
     >
       {/* Header */}
-      <div className="flex items-start justify-between gap-3">
+      <div className="flex flex-col items-start gap-2 @[410px]/byok:flex-row @[410px]/byok:justify-between @[410px]/byok:gap-3">
         <div className="min-w-0">
           <h2 className="text-sm font-medium text-foreground leading-snug">
             {isZh ? '连接 AI 模型服务' : 'Connect an AI Service'}
@@ -273,7 +273,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
           </p>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5">
           {!isFinished && (
             <SegmentedControl<'key' | 'import'>
               ariaLabel={t('settings:external_import.mode_switch_aria')}
@@ -364,7 +364,6 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                 variant="ghost"
                 size="icon"
                 iconOnly
-                tabIndex={-1}
                 aria-label={
                   revealed
                     ? (isZh ? '隐藏密钥' : 'Hide API key')
@@ -442,9 +441,10 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
               size="sm"
               data-testid="byok-toggle-custom-url"
               onClick={() => setShowCustomUrl((prev) => !prev)}
-              className="lg:h-6 gap-1 border-0 bg-transparent px-1 text-xs font-normal text-muted-foreground hover:bg-transparent hover:text-foreground"
+              aria-expanded={showCustomUrl}
+              className="!h-auto min-h-6 max-w-full min-w-0 !whitespace-normal !gap-[4px] border-0 bg-transparent !px-[4px] text-xs font-normal text-muted-foreground hover:bg-transparent hover:text-foreground"
             >
-              <span>
+              <span className="min-w-0 break-words text-left leading-snug">
                 {isZh ? '自定义服务地址' : 'Custom server address'}
               </span>
               <CaretDown

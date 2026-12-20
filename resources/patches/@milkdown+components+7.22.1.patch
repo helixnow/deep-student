@@ -1,0 +1,26 @@
+diff --git a/node_modules/@milkdown/components/lib/image-block/index.js b/node_modules/@milkdown/components/lib/image-block/index.js
+--- a/node_modules/@milkdown/components/lib/image-block/index.js
++++ b/node_modules/@milkdown/components/lib/image-block/index.js
+@@ -569,7 +569,8 @@
+   imageBlockSchema.node,
+   (ctx) => {
+     return (initialNode, view, getPos) => {
+-      const src = ref(initialNode.attrs.src);
++      // bindAttrs resolves the source before mount or after the async URL proxy.
++      const src = ref("");
+       const caption = ref(initialNode.attrs.caption);
+       const ratio = ref(initialNode.attrs.ratio);
+       const selected = ref(false);
+diff --git a/node_modules/@milkdown/components/lib/image-inline/index.js b/node_modules/@milkdown/components/lib/image-inline/index.js
+--- a/node_modules/@milkdown/components/lib/image-inline/index.js
++++ b/node_modules/@milkdown/components/lib/image-inline/index.js
+@@ -287,7 +287,8 @@
+   imageSchema.node,
+   (ctx) => {
+     return (initialNode, view, getPos) => {
+-      const src = ref(initialNode.attrs.src);
++      // bindAttrs resolves the source before mount or after the async URL proxy.
++      const src = ref("");
+       const alt = ref(initialNode.attrs.alt);
+       const title = ref(initialNode.attrs.title);
+       const selected = ref(false);

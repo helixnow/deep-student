@@ -15,6 +15,8 @@ interface DeepStudentNativePlugin {
   setImmersiveMode(options: { enabled: boolean }): Promise<void>;
   getNotificationPermission(): Promise<{ state: Permission }>;
   requestNotificationPermission(): Promise<{ state: Permission }>;
+  openNotificationSettings(): Promise<void>;
+  dismissTodoNotification(options: { target: string }): Promise<void>;
   postNotification(options: NotificationOptions): Promise<{ posted: boolean }>;
   setNotificationPolicy(options: { policy: string }): Promise<void>;
   setPomodoroAlarm(options: { deadline: number; title?: string; body?: string }): Promise<void>;
@@ -83,6 +85,13 @@ export function createAndroidInvokeHandler(
         return native.getNotificationPermission().then(({ state }) => state);
       case 'plugin:notification|request_permission':
         return native.requestNotificationPermission().then(({ state }) => state);
+      case 'plugin:notification|open_settings':
+        return native.openNotificationSettings();
+      case 'plugin:notification|dismiss_todo': {
+        const { target } = jsonArgs(message);
+        if (typeof target !== 'string' || !target.startsWith('todo:')) throw new Error('A todo target is required');
+        return native.dismissTodoNotification({ target });
+      }
       case 'plugin:notification|set_policy': {
         const { policy } = jsonArgs(message);
         if (typeof policy !== 'string') throw new Error('policy must be a string');

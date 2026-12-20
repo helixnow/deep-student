@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import type { TestHost } from '../../../kernel/testing.ts';
-import { createBackupHost } from './helpers.ts';
+import { createBackupHost, sha256 } from './helpers.ts';
 import {
   AssetRestoreError, assetRequiresExplicitTrust, assetTypes, backupAssets, defaultAssetBackupConfig, defaultAssetOptions,
   isSensitiveFile, restoreAssets, restoreAssetsFromDirWithProgress, restoreAssetsWithProgress,
@@ -29,8 +29,9 @@ it('test_asset_type_properties', async () => {
   expect(all.find(t => t.id === 'videos')?.priority).toBe(1);
   expect(all.find(t => t.id === 'pdf_ocr_sessions')?.relative_path).toBe('pdf_ocr_sessions');
   expect(all.find(t => t.id === 'pdf_ocr_sessions')?.priority).toBe(0);
-  expect(all).toHaveLength(10);
-  expect(all.filter(t => t.priority === 0)).toHaveLength(8);
+  expect(all.find(t => t.id === 'anki_media')).toMatchObject({ relative_path: 'anki_media', priority: 0 });
+  expect(all).toHaveLength(11);
+  expect(all.filter(t => t.priority === 0)).toHaveLength(9);
   expect(all.filter(t => t.priority === 1)).toHaveLength(2);
 });
 
@@ -41,7 +42,8 @@ it('test_is_sensitive_file', () => {
 
 it('test_backup_config_defaults', () => {
   const config = defaultAssetBackupConfig();
-  expect(config.asset_types).toHaveLength(10);
+  expect(config.asset_types).toHaveLength(11);
+  expect(config.asset_types).toContain('anki_media');
   expect(config.compute_checksum).toBe(true);
   expect(config.skip_symlinks).toBe(true);
   expect(config.skip_sensitive_files).toBe(true);
@@ -206,6 +208,21 @@ it('restore_assets_with_progress distinguishes illegal source and destination pa
   symlinkSync(external, join(appDataDir, 'documents'));
   expect(await messageOf([asset('assets/documents/file.bin')])).toBe('资产目标路径非法');
   expect(existsSync(join(external, 'file.bin'))).toBe(false);
+});
+
+it('checks the restored bytes against the manifest even if the file changed after verification without changing size', async () => {
+  const host = await setup();
+  const root = host.app.dataDir;
+  const source = join(root, 'assets', 'documents', 'lesson.pdf');
+  mkdirSync(join(root, 'assets', 'documents'), { recursive: true });
+  const asset: BackedUpAsset = {
+    asset_type: 'documents', relative_path: 'assets/documents/lesson.pdf', original_path: 'documents/lesson.pdf',
+    size: 4, checksum: sha256('real').toUpperCase(), is_directory: false,
+  };
+  writeFileSync(source, 'real');
+  expect(await verifyAssets(root, [asset])).toEqual([]);
+  writeFileSync(source, 'fake');
+  await expect(restoreAssetsWithProgress(root, join(root, 'candidate'), [asset], () => true)).rejects.toThrow('SHA-256');
 });
 
 it('test_restore_assets_with_progress_can_cancel', async () => {

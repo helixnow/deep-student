@@ -86,6 +86,21 @@ describe('McpToolsSection narrow-viewport overlays (#46)', () => {
   });
 
   describe('quick actions menu on narrow ≥768px viewport (Android tablet/landscape)', () => {
+    it('focuses the first action, supports arrow navigation and returns focus before opening policy', async () => {
+      mockViewport(820);
+      render(<ActionMenu {...actionMenuProps} />);
+      const trigger = screen.getByRole('button', { name: /quick_actions/ });
+      fireEvent.click(trigger);
+      const first = await screen.findByRole('button', { name: /mcp\.reconnect/ });
+      expect(first).toHaveFocus();
+      fireEvent.keyDown(first, { key: 'ArrowUp' });
+      const policy = screen.getByRole('button', { name: /mcp\.security_policy/ });
+      expect(policy).toHaveFocus();
+      fireEvent.click(policy);
+      expect(trigger).toHaveFocus();
+      expect(actionMenuProps.onOpenPolicy).toHaveBeenCalledOnce();
+    });
+
     it('portals to document.body with fixed positioning and popover z-index', async () => {
       mockViewport(820);
       const { container } = render(<ActionMenu {...actionMenuProps} />);
@@ -209,6 +224,13 @@ describe('McpToolsSection narrow-viewport overlays (#46)', () => {
       expect(screen.queryByTestId('mcp-quick-actions-menu')).not.toBeInTheDocument();
       const reconnect = screen.getByRole('button', { name: /mcp\.reconnect/ });
       expect(container.contains(reconnect)).toBe(true);
+      expect(reconnect).toHaveFocus();
+      fireEvent.keyDown(reconnect, { key: 'ArrowDown' });
+      expect(screen.getByRole('button', { name: /mcp.health_check/ })).toHaveFocus();
+      fireEvent.keyDown(document.activeElement!, { key: 'End' });
+      expect(screen.getByRole('button', { name: /mcp.security_policy/ })).toHaveFocus();
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+      expect(screen.getByRole('button', { name: /quick_actions/ })).toHaveFocus();
       expect(container.querySelector('.fixed')).toBeNull();
     });
 

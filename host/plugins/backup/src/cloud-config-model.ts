@@ -277,8 +277,7 @@ export function applyDraftCredentials(
 ): void {
   const nonEmpty = (value: string | null | undefined): string | null => {
     if (value === null || value === undefined) return null;
-    const text = trim(value);
-    return text === '' ? null : text;
+    return trim(value) === '' ? null : value;
   };
   if (config.webdav) {
     const password = nonEmpty(credentials.webdavPassword);

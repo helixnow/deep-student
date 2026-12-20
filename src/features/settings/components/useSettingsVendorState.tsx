@@ -22,6 +22,7 @@ import { inferCapabilities, getModelDefaultParameters, applyProviderSpecificAdju
 import { inferApiCapabilities } from '@/utils/apiCapabilityEngine';
 import type { VendorModelAddPayload } from './vendorModelService';
 import { type UnifiedModelInfo } from '@/components/shared/UnifiedModelSelector';
+import { isEnteredCredential, safeParseOrigin, vendorCredentialChange } from './vendorProtocolFormUtils';
 import type { UseSettingsVendorStateDeps } from './hookDepsTypes';
 import { buildVendorOrderMap, sortApiConfigsByVendorOrder, sortVendorsBySettingsOrder } from '@/utils/modelSorting';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
@@ -369,6 +370,21 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
         ...vendorFormData,
         id: selectedVendor.id,
       } as VendorConfig;
+      const change = vendorCredentialChange(selectedVendor, mergedVendor.baseUrl);
+      if (change) {
+        if (!change.origin) {
+          showGlobalNotification('error', t('settings:vendor_panel.complete_address'));
+          return;
+        }
+        if (
+          (change.primary && !isEnteredCredential(mergedVendor.apiKey)) ||
+          !(mergedVendor.apiKeys ?? []).every(isEnteredCredential) ||
+          !Object.values(mergedVendor.headers ?? {}).every(isEnteredCredential)
+        ) {
+          showGlobalNotification('warning', t('settings:vendor_panel.reenter_credentials'));
+          return;
+        }
+      }
       const officialNativeProtocol = resolveOfficialNativeProtocol(mergedVendor.baseUrl);
       const inferredProvider = inferProviderTypeFromBaseUrl(mergedVendor.baseUrl);
       const effectiveProvider = inferredProvider ?? mergedVendor.providerType;
@@ -507,6 +523,12 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       const vendor = vendors.find(v => v.id === vendorId);
       if (!vendor) {
         throw new Error(t('settings:mcp.vendor_not_found'));
+      }
+      // A path-only quick edit must keep the same protocol and capabilities as the full editor.
+      const origin = safeParseOrigin(baseUrl);
+      if (origin && origin === safeParseOrigin(vendor.baseUrl)) {
+        await upsertVendor({ ...vendor, baseUrl });
+        return true;
       }
       const officialNativeProtocol = resolveOfficialNativeProtocol(baseUrl);
       const inferredProvider = inferProviderTypeFromBaseUrl(baseUrl);

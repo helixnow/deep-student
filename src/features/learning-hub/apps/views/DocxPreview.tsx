@@ -1,3 +1,4 @@
+import { preferredScrollBehavior } from '@/styles/motion-springs';
 /**
  * DOCX 富文本预览组件
  * 使用 docx-preview 库将 DOCX 文档渲染为 HTML
@@ -383,16 +384,16 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
     const pageHeight = viewport.clientHeight * 0.9;
     switch (e.key) {
       case 'PageDown':
-        viewport.scrollBy({ top: pageHeight, behavior: 'smooth' });
+        viewport.scrollBy({ top: pageHeight, behavior: preferredScrollBehavior() });
         break;
       case 'PageUp':
-        viewport.scrollBy({ top: -pageHeight, behavior: 'smooth' });
+        viewport.scrollBy({ top: -pageHeight, behavior: preferredScrollBehavior() });
         break;
       case 'Home':
-        viewport.scrollTo({ top: 0, behavior: 'smooth' });
+        viewport.scrollTo({ top: 0, behavior: preferredScrollBehavior() });
         break;
       case 'End':
-        viewport.scrollTo({ top: viewport.scrollHeight, behavior: 'smooth' });
+        viewport.scrollTo({ top: viewport.scrollHeight, behavior: preferredScrollBehavior() });
         break;
       default:
         return;

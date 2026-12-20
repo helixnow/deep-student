@@ -24,7 +24,7 @@ export const CLOUD_ENCRYPTION_PASSWORD_MIN_DISTINCT_CHARS = 4;
 
 type Translate = (key: string, options?: Record<string, unknown>) => string;
 
-function readCloudStorageErrorCode(error: unknown): string | undefined {
+export function readCloudStorageErrorCode(error: unknown): string | undefined {
   try {
     return cloudApi.getCloudStorageErrorCode(error);
   } catch {
@@ -147,9 +147,33 @@ function stripRawErrorNoise(raw: string): string {
   return text;
 }
 
+// Released hosts can send only this message, including on download and
+// offline import. The database numbers still identify which end is older.
+function schemaMismatchText(raw: string, language?: string, t?: Translate): string | undefined {
+  if (!raw.includes('Schema mismatch:')) return;
+  const versions = [...raw.matchAll(/\b([a-zA-Z0-9_]+)\s*\(local=(\d+),\s*cloud=(\d+)\)/g)];
+  const localOlder = versions.some(([, , a, b]) => Number(a) < Number(b));
+  const remoteOlder = versions.some(([, , a, b]) => Number(a) > Number(b));
+  if (!localOlder && !remoteOlder) return;
+  const key = localOlder && remoteOlder ? 'data:governance.schema_mixed'
+    : localOlder ? 'data:governance.schema_local_older' : 'data:governance.schema_remote_older';
+  const english = isEnglishUiLanguage(language);
+  const details = versions.map(([, name, local, remote]) => english
+    ? `${name} (this device ${local}, source ${remote})`
+    : `${name}（本机 ${local}，对端 ${remote}）`).join(english ? ', ' : '、');
+  const fallback = english
+    ? 'The database formats differ. Back up both devices before updating.'
+    : '数据库版本不同。请先分别备份，再更新设备。';
+  const guidance = t ? t(key) : i18next?.isInitialized
+    ? i18next.t(key, { lng: language, fallbackLng: false, defaultValue: fallback }) : fallback;
+  return `${guidance} ${details}`;
+}
+
 export function localizeBackendErrorText(raw: string, language?: string): string {
   if (!raw) return raw;
   const english = isEnglishUiLanguage(language);
+  const mismatch = schemaMismatchText(raw, language);
+  if (mismatch) return mismatch;
   const fileSyncLabel = localizeFileSyncProgressKey(raw, english, language);
   if (fileSyncLabel !== null) return fileSyncLabel;
 
@@ -211,6 +235,9 @@ export function localizeBackendErrorText(raw: string, language?: string): string
 
   // Common WebDAV / Sync / Cloud Storage prefixes & error details
   const replacements: ReadonlyArray<[RegExp, string]> = [
+    [/备份大小与云端清单不符（清单 (\d+) 字节，实际 (\d+) 字节），已保留本地原文件/g, 'The cloud manifest lists $1 bytes, but the backup contains $2 bytes. Your local file was left unchanged.'],
+    [/(S3|WebDAV) 下载在 (\d+)\/(\d+) 字节处中断（已写入的断点保留，可重试续传）/g, '$1 download interrupted after $2 of $3 bytes. Retry to resume from the saved data.'],
+    [/(S3|WebDAV) 续传下载停滞超过 (\d+) 秒，连接可能已断开（已写入的断点保留，可重试续传）/g, '$1 download stalled for over $2 seconds. Check the connection and retry to resume from the saved data.'],
     [/缺少 WebDAV 配置/g, 'Missing WebDAV configuration'],
     [/缺少 S3 配置/g, 'Missing S3 configuration'],
     [/缺少 FTP 配置/g, 'Missing FTP configuration'],
@@ -338,6 +365,63 @@ export function formatRemainingLeaseDuration(
   };
 }
 
+// Both command envelopes and progress messages carry the same stable codes.
+// Preserve older diagnostics where the code was sent in the message alone.
+const syncErrorKeys = new Map<string, string>([
+  ['E_SYNC_SCHEMA_LOCAL_OLDER', 'data:governance.schema_local_older'],
+  ['E_SYNC_SCHEMA_REMOTE_OLDER', 'data:governance.schema_remote_older'],
+  ['E_SYNC_SCHEMA_MIXED', 'data:governance.schema_mixed'],
+  ['E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE', 'cloudStorage:errors.publicationIncomplete'],
+  ['E_CLOUD_CONFIG_RESTORE_BUSY', 'cloudStorage:errors.configRestoreBusy'],
+  ['E_CLOUD_CONFIG_STORAGE', 'cloudStorage:errors.configStorage'],
+  ['E_SYNC_FILE_HISTORY_REQUIRED', 'data:governance.file_history_required'],
+  ['E_SYNC_FILE_PURGE_DECISION_REQUIRED', 'data:governance.file_purge_decision_required'],
+  ['E_SYNC_CONFLICT_CHANGED', 'data:governance.conflict_changed'],
+  ['E_SYNC_OFFLINE_ATTACHMENTS_REQUIRED', 'data:governance.offline_attachments_required'],
+  ['E_SYNC_PROFILE_REFRESH', 'data:governance.profile_refresh'],
+  ['E_SYNC_PENDING_RECORD_DECISION', 'data:governance.pending_record_decision'],
+  ['E_SYNC_CHAT_RESTORE_PENDING', 'data:governance.chat_restore_pending'],
+  ['E_SYNC_CHAT_RESTORE_HISTORY_UNAVAILABLE', 'data:governance.chat_restore_history_unavailable'],
+  ['E_SYNC_ANKI_MEDIA_CONFLICT', 'data:governance.anki_media_conflict'],
+  ['E_SYNC_NOTE_FORMAT_CONFLICT', 'data:governance.note_format_conflict'],
+  ['E_SYNC_CASCADE_DELETE_CONFLICT', 'data:governance.cascade_delete_conflict'],
+  ['E_SYNC_IMPORT_DELETE_CONFLICT', 'data:governance.import_delete_conflict'],
+  ['E_SYNC_IMPORT_MISSING_PARENT', 'data:governance.import_missing_parent'],
+  ['E_CLOUD_LEGACY_VERSION_READ_ONLY', 'cloudStorage:errors.legacyVersionReadOnly'],
+  ['E_CLOUD_ENCRYPTION_ACCOUNT_REQUIRED', 'cloudStorage:errors.encryptionAccountRequired'],
+  ['E_CLOUD_CREDENTIAL_TARGET_CHANGED', 'cloudStorage:errors.credentialTargetChanged'],
+  ['E_CLOUD_CONFIG_TARGET_CHANGED', 'cloudStorage:errors.targetChanged'],
+  ['E_SYNC_PENDING_OTHER_ROOT', 'data:governance.pending_other_root'],
+  ['E_SYNC_REVIEW_HISTORY_REQUIRED', 'data:governance.review_history_required'],
+  ['E_SYNC_UPLOAD_DELETE_CONFLICT', 'data:governance.upload_delete_conflict'],
+  ['E_CLOUD_RECOVERY_USE_HISTORY', 'cloudStorage:repoCheck.recoverFromHistory'],
+  ['E_CLOUD_RECOVERY_INVALID_KEY', 'cloudStorage:repoCheck.recoverUnavailable'],
+  ['E_CLOUD_RECOVERY_UNCONFIRMED', 'cloudStorage:repoCheck.recoverUnavailable'],
+  ['E_CLOUD_RECOVERY_UNVERIFIED_PLAINTEXT', 'cloudStorage:repoCheck.unverifiedPlaintext'],
+  ['E_CLOUD_MANIFEST_VERSION', 'cloudStorage:errors.newerManifest'],
+  ['E_CLOUD_MANIFEST_CONFLICT', 'cloudStorage:errors.conflictingManifest'],
+  ['E_CLOUD_VERSION_STILL_REFERENCED', 'cloudStorage:errors.versionStillReferenced'],
+  ['E_BACKUP_SEALED_PASSWORD_REQUIRED', 'cloudStorage:errors.sealedBackupPasswordRequired'],
+  ['E_BACKUP_SEALED_DECRYPT_FAILED', 'cloudStorage:errors.sealedBackupDecryptFailed'],
+  ['E_BACKUP_ATOMIC_RESTORE_UNAVAILABLE', 'cloudStorage:errors.atomicRestoreUnavailable'],
+  ['E_SYNC_BAD_OBJECT_FAIL_CLOSED', 'cloudStorage:errors.syncBadObjectFailClosed'],
+  ['E_DG_TOMBSTONE_LIMITER_BUSY', 'cloudStorage:errors.governanceBusy'],
+  ['E_BACKUP_DIR_MISSING', 'cloudStorage:errors.backupDirMissing'],
+  ['E_RESTORE_DISK_BUDGET_OVERFLOW', 'cloudStorage:errors.restoreDiskBudgetOverflow'],
+  ['E_ZIP_EXPORT_TEMP_MISSING', 'cloudStorage:errors.zipExportTempMissing'],
+  ['E_ZIP_EXPORT_COPY_TARGET_FAILED', 'cloudStorage:errors.zipExportCopyTargetFailed'],
+  ['E_VERIFIED_PUBLISH_MISMATCH', 'cloudStorage:errors.verifiedPublishMismatch'],
+  ['E_VERIFIED_PUBLISH_OVERSIZE', 'cloudStorage:errors.verifiedPublishOversize'],
+  ['E_VERIFIED_PUBLISH_UNCONDITIONAL_WRITE', 'cloudStorage:errors.verifiedPublishUnconditionalWrite'],
+  ['E_SYNC_INITIALIZE_EMPTY_REQUIRED', 'data:governance.initialize_empty_required'],
+  ['E_SYNC_INITIALIZE_EMPTY_REFUSED', 'data:governance.initialize_empty_refused'],
+  ['E_SYNC_SUPPLEMENT_NEEDS_SYNC', 'data:governance.missing_needs_sync'],
+  ['E_SYNC_SUPPLEMENT_UNSAFE_HISTORY', 'data:governance.missing_unsafe_history'],
+  ['E_SYNC_SUPPLEMENT_STALE', 'data:governance.missing_preview_stale'],
+  ['E_VERIFIED_PUBLISH_CONFLICT', 'cloudStorage:errors.publishConflict'],
+  ['E_VERIFIED_PUBLISH_UNCONFIRMED', 'cloudStorage:errors.publishUnconfirmed'],
+]);
+
 /**
  * Formats a sync error into a concise, learner-friendly localized string suitable for
  * toasts and error banners — stripping internal `[E_*]` codes, nested transport chains,
@@ -351,6 +435,13 @@ export function formatFriendlySyncError(
   if (!raw) return raw;
   const english = isEnglishUiLanguage(language);
   const cleaned = stripRawErrorNoise(raw);
+  const mismatch = schemaMismatchText(cleaned, language, t);
+  if (mismatch) return mismatch;
+
+  for (const code of raw.match(/\bE_[A-Z0-9_]+\b/g) ?? []) {
+    const key = syncErrorKeys.get(code);
+    if (key) return t(key);
+  }
 
   if (
     /command\s+[a-z0-9_.-]+\s+not\s+allowed(?:\s+by\s+ACL|\s+on\b[^\n]*)?/i.test(cleaned) ||
@@ -557,33 +648,10 @@ export function localizeCloudStorageError(
   ) {
     return t('cloudStorage:errors.partialArchiveNotSlotable');
   }
-  switch (readCloudStorageErrorCode(error)) {
-    case 'E_BACKUP_SEALED_PASSWORD_REQUIRED':
-      return t('cloudStorage:errors.sealedBackupPasswordRequired');
-    case 'E_BACKUP_SEALED_DECRYPT_FAILED':
-      return t('cloudStorage:errors.sealedBackupDecryptFailed');
-    case 'E_BACKUP_ATOMIC_RESTORE_UNAVAILABLE':
-      return t('cloudStorage:errors.atomicRestoreUnavailable');
-    // 用户可见 toast 仅输出干净人话；原始技术诊断（对象路径/错误码等）收进 SyncTab 折叠详情。
-    case 'E_SYNC_BAD_OBJECT_FAIL_CLOSED':
-      return t('cloudStorage:errors.syncBadObjectFailClosed');
-    case 'E_DG_TOMBSTONE_LIMITER_BUSY':
-      return t('cloudStorage:errors.governanceBusy');
-    case 'E_BACKUP_DIR_MISSING':
-      return t('cloudStorage:errors.backupDirMissing');
-    case 'E_RESTORE_DISK_BUDGET_OVERFLOW':
-      return t('cloudStorage:errors.restoreDiskBudgetOverflow');
-    case 'E_ZIP_EXPORT_TEMP_MISSING':
-      return t('cloudStorage:errors.zipExportTempMissing');
-    case 'E_ZIP_EXPORT_COPY_TARGET_FAILED':
-      return t('cloudStorage:errors.zipExportCopyTargetFailed');
-    case 'E_VERIFIED_PUBLISH_MISMATCH':
-      return t('cloudStorage:errors.verifiedPublishMismatch');
-    case 'E_VERIFIED_PUBLISH_OVERSIZE':
-      return t('cloudStorage:errors.verifiedPublishOversize');
-    case 'E_VERIFIED_PUBLISH_UNCONDITIONAL_WRITE':
-      return t('cloudStorage:errors.verifiedPublishUnconditionalWrite');
-  }
+  const mismatch = schemaMismatchText(raw, language, t);
+  if (mismatch) return mismatch;
+  const key = syncErrorKeys.get(readCloudStorageErrorCode(error) ?? '');
+  if (key) return t(key);
   // 恢复域账本稳定码（src-tauri/src/data_governance/restore_codes.rs）。
   // 后台任务失败消息以 `[E_...] 说明` 形式携带稳定码，没有 CommandError
   // envelope，因此除 code 外还需子串兜底。

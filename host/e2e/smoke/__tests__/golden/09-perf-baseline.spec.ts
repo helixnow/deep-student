@@ -14,7 +14,7 @@ import { expect, test } from '@playwright/test';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { launchApp, repoRoot, type LaunchedApp, type WireRow } from '../support/app.ts';
-import { AGREEMENT_BUTTON, dismissWelcome, waitForBridge } from '../support/onboarding.ts';
+import { acceptAgreement, dismissWelcome, waitForBridge } from '../support/onboarding.ts';
 import { openDockApp } from '../support/renderer.ts';
 
 const COLD_RUNS = 3;
@@ -81,10 +81,10 @@ async function measure(kind: 'cold' | 'warm', root: string | undefined, last: bo
     const dock = app.page.getByTestId('wb-dock');
     let agreementPageMs: number | null = null;
     if (kind === 'cold') {
-      const agreement = app.page.getByRole('button', { name: AGREEMENT_BUTTON });
+      const agreement = app.page.getByTestId('user-agreement-agree-continue');
       await agreement.waitFor({ state: 'visible', timeout: 60_000 });
       agreementPageMs = since();
-      await agreement.click();
+      await acceptAgreement(app.page);
     }
     await expect(dock).toBeVisible({ timeout: 60_000 });
     const dockVisibleMs = since();

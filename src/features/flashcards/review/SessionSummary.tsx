@@ -28,6 +28,7 @@ export interface SessionSummaryProps {
   /** true=会话从未有卡（空态）；false=完成态 */
   empty: boolean;
   headline: string;
+  deferredNotice?: string;
   ratedCount: number;
   ratingCounts: SessionRatingCounts;
   bestStreak: number;
@@ -60,6 +61,7 @@ export interface SessionSummaryProps {
 export const SessionSummary: React.FC<SessionSummaryProps> = ({
   empty,
   headline,
+  deferredNotice,
   ratedCount,
   ratingCounts,
   bestStreak,
@@ -95,7 +97,7 @@ export const SessionSummary: React.FC<SessionSummaryProps> = ({
       viewportClassName="h-full"
       applyDefaultViewportClassName={false}
     >
-      <div className="flex min-h-full flex-col items-center justify-center gap-4 p-6 text-center animate-chat-rise-in motion-reduce:animate-none">
+      <div className="flex min-h-full flex-col items-center justify-center gap-3 p-4 text-center sm:gap-4 sm:p-6 animate-chat-rise-in motion-reduce:animate-none">
       <div className={empty ? 'wb-fc-summary-icon wb-fc-summary-icon--empty' : 'wb-fc-summary-icon'}>
         {empty ? (
           <CardsThree size={34} weight="duotone" aria-hidden="true" />
@@ -105,6 +107,11 @@ export const SessionSummary: React.FC<SessionSummaryProps> = ({
       </div>
       <div className="mx-auto w-full max-w-sm space-y-1">
         <p className="text-sm font-medium text-foreground">{headline}</p>
+        {deferredNotice && (
+          <p role="status" className="text-xs leading-5 text-muted-foreground [overflow-wrap:anywhere]">
+            {deferredNotice}
+          </p>
+        )}
         {empty ? (
           <p className="text-xs text-muted-foreground">{t('review.emptyHint')}</p>
         ) : showSummary ? (
@@ -165,11 +172,6 @@ export const SessionSummary: React.FC<SessionSummaryProps> = ({
               );
             })}
           </div>
-          {remainingDue != null && remainingDue > 0 ? (
-            <p className="wb-fc-summary-remaining">
-              {t('session.stillDue', { count: remainingDue })}
-            </p>
-          ) : null}
         </div>
       ) : null}
 
@@ -186,7 +188,7 @@ export const SessionSummary: React.FC<SessionSummaryProps> = ({
                 : '{{count}} missed cards this round — review them while they are fresh?',
             })}
           </p>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="wb-fc-summary-actions flex flex-wrap items-center gap-2">
             {canRetryAgain && onRetryAgain ? (
               <DsButton
                 type="button"
@@ -224,7 +226,7 @@ export const SessionSummary: React.FC<SessionSummaryProps> = ({
         </div>
       ) : null}
 
-      <div className="flex w-full max-w-[22rem] flex-wrap items-center justify-center gap-2 sm:w-auto sm:max-w-none">
+      <div className="wb-fc-summary-actions flex w-full max-w-[22rem] flex-wrap items-center justify-center gap-2 sm:w-auto sm:max-w-none">
         {canUndo && !hideChromeActions ? (
           <DsButton
             type="button"
@@ -258,10 +260,10 @@ export const SessionSummary: React.FC<SessionSummaryProps> = ({
             variant="primary"
             disabled={busy}
             onClick={onContinue}
-            className="wb-fcx-cta-primary min-h-[36px] flex-1 justify-center sm:flex-initial active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
+            className="wb-fcx-cta-primary min-h-[36px] basis-full justify-center sm:flex-initial active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
           >
             <Play size={16} />
-            {t('session.continueReview', { count: remainingDue })}
+            {t('session.continueReview')}
           </DsButton>
         ) : null}
         {onOpenLibrary ? (

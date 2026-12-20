@@ -205,6 +205,18 @@ describe('CommandPalette S4 scopes, content-first ranking & <mark> highlights', 
     expect(firstMarks[0].textContent).toBe('ScaleNeedle_Mitochondria');
   });
 
+  it('keeps the keyboard selection on layout-driven mouseenter until the pointer moves', async () => {
+    const input = await renderAndOpenPalette();
+    fireEvent.change(input, { target: { value: 'ScaleNeedle_Mitochondria' } });
+    const [first, second] = screen.getAllByRole('option');
+
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    fireEvent.mouseEnter(first);
+    expect(second).toHaveAttribute('aria-selected', 'true');
+    fireEvent.mouseMove(first);
+    expect(first).toHaveAttribute('aria-selected', 'true');
+  });
+
   it('supports >, @, # prefix filtering and strips prefixes when querying/opening resources', async () => {
     const input = await renderAndOpenPalette();
 

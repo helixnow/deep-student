@@ -383,6 +383,24 @@ html[data-wb-dragging] .wb-titlebar.wb-title-bar,
   pointer-events: none;
 }
 
+/* Chat's top row is part of the split. Keep the traffic lights and navigation
+   at the leading edge, and reserve exactly the width of the open right pane. */
+[data-wb-title-seamless] .wb-title-app-slot > .wb-title-center {
+  position: static;
+  flex: 1 1 0%;
+  min-width: 0;
+  padding-inline: 12px;
+}
+
+.wb-title-app-slot > .wb-chat-titlebar-controls {
+  order: -1;
+  flex-shrink: 0;
+}
+
+.wb-title-app-slot:has([data-chat-panel-full]) > .wb-title-center {
+  display: none;
+}
+
 /* ==========================================================================
  * 触屏 / 窄屏（<= 640px）：标题栏增高至 44px，三键真实 <button> 命中框扩大至 44×44px，
  * 同时通过居中 ::before 绘制 12px 液态玻璃圆点，桌面端 38px / 12px 布局零改动。

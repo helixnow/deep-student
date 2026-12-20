@@ -14,6 +14,9 @@ import React, { useCallback, useEffect, useId, useMemo, useReducer, useRef, useS
 import { invoke } from '@tauri-apps/api/core';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useTranslation } from 'react-i18next';
+import { formatChatAnkiError } from '../../utils/chatAnkiError';
+import { getLocalizedSkillName } from '../../skills/utils';
+import { skillRegistry } from '../../skills/registry';
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -163,6 +166,8 @@ interface TimelineNodeData {
   toolName?: string;
   toolStatus?: string;
   toolError?: string;
+  cardReceipt?: ToolReceipt;
+  skillLoad?: ReturnType<typeof skillLoadSummary>;
   toolInput?: Record<string, unknown>;
   toolOutput?: unknown;
   /** 🆕 2026-01-16: 工具调用参数正在生成中 */
@@ -385,6 +390,8 @@ function mergeConsecutiveBrowserNodes(nodes: TimelineNodeData[]): TimelineNodeDa
 
 function canMergeToolNode(node: TimelineNodeData | undefined): node is TimelineNodeData {
   return node?.type === 'tool'
+    && !node.cardReceipt
+    && !node.skillLoad
     && !isBrowserTimelineTool(node.toolName)
     && !isTodoTool(node.toolName)
     && !isNoteTool(node.toolName)
@@ -595,6 +602,8 @@ function blocksToTimelineNodes(
           id: block.id,
           type: 'tool',
           block,
+          cardReceipt: cardToolReceipt(block),
+          skillLoad: skillLoadSummary(block),
           toolName: block.toolName || t('blocks.mcpTool.unknownTool'),
           toolStatus: block.status,
           toolError: block.error,
@@ -1183,8 +1192,230 @@ interface ToolNodeContentProps {
   sessionId?: string;
 }
 
-/** 运行中自动展开的延迟：亚秒级完成的工具不闪烁展开/收起 */
-const RUNNING_AUTO_EXPAND_DELAY_MS = 400;
+const INVOKE_TOOL_NAMES = new Set(['invoke_tool', 'builtin-invoke_tool', 'builtin:invoke_tool', 'mcp_invoke_tool']);
+
+function invokeTarget(input: unknown): string | undefined {
+  const fields = asPlainRecord(input);
+  if (!fields) return undefined;
+  const value = Object.hasOwn(fields, 'tool') ? fields.tool : fields.name;
+  return typeof value === 'string' ? value.trim() || undefined : undefined;
+}
+
+// Only preparing invoke_tool blocks carry the invocation envelope in content.
+// Read a complete first field while args are streaming, never inspect nested args.
+function preparingInvokeTarget(content: string): string | undefined {
+  const comma = content.indexOf(',');
+  if (comma >= 0) {
+    try {
+      const target = invokeTarget(JSON.parse(content.slice(0, comma) + '}'));
+      if (target) return target;
+    } catch { /* The first field may itself be incomplete. */ }
+  }
+  if (!content.trimEnd().endsWith('}')) return undefined;
+  try { return invokeTarget(JSON.parse(content)); }
+  catch { return undefined; }
+}
+
+interface ToolReceipt {
+  tone: 'error' | 'warning' | 'neutral';
+  label: string;
+  count?: number;
+  detail?: string;
+  batchProgress?: string;
+  previewFailed?: boolean;
+  conflict?: boolean;
+}
+
+// A successful tool call may report a partial update or an unsuccessful background job.
+// Keep these results visible outside a generic "completed tools" group.
+function cardToolReceipt(block: Block): ToolReceipt | undefined {
+  if (block.status !== 'success') return;
+  const tool = INVOKE_TOOL_NAMES.has(block.toolName ?? '') ? invokeTarget(block.toolInput) : block.toolName;
+  const short = tool?.replace(/^builtin[-:]/, '');
+  const batch = short === 'chatanki_batch_update_cards' || short === 'chatanki_delete_cards';
+  const mutation = batch || short === 'chatanki_update_card' || short === 'chatanki_delete_card' || short === 'chatanki_add_cards';
+  if (!mutation && short !== 'chatanki_wait' && short !== 'chatanki_status') return;
+  const result = unwrapTimelineOutputRecord(block.toolOutput);
+  if (!result) return;
+  if (mutation) {
+    // A retry is a separate operation. Keep this call's own counts and outcome.
+    switch (result.status) {
+      case 'partial': {
+        const done = short === 'chatanki_delete_cards' ? result.deleted : result.updated;
+        const total = result.total;
+        const previewFailed = asPlainRecord(result.uiSync)?.status === 'failed';
+        const saved = batch ? typeof done === 'number' && done > 0 && done === total : result.mutationApplied === true;
+        if (previewFailed && saved) {
+          return { tone: 'warning', label: 'timeline.tool.cardsSavedPreviewFailed', previewFailed };
+        }
+        const batchProgress = batch && typeof done === 'number' && typeof total === 'number'
+          ? `${done}/${total}` : undefined;
+        const conflict = typeof result.conflicts === 'number' && result.conflicts > 0;
+        return { tone: 'warning', label: 'blocks.workbenchOps.status.partial', batchProgress, previewFailed, conflict };
+      }
+      case 'blocked':
+      case 'conflict':
+      case 'rejected':
+      case 'failed':
+        return { tone: 'error', label: 'blocks.workbenchOps.status.error', conflict: result.status === 'conflict' };
+      default:
+        return;
+    }
+  }
+  const issue = Array.isArray(result.issues) ? asPlainRecord(result.issues[0]) : null;
+  const detail = firstTimelineString(result.finalError, result.error, issue?.detail);
+  switch (result.workflowStatus ?? result.finalStatus ?? result.status) {
+    case 'error':
+    case 'failed':
+      return { tone: 'error', label: 'timeline.tool.failed', detail };
+    case 'completed_with_errors':
+    case 'completed_with_warnings': {
+      const count = result.availableCards ?? result.usableCards;
+      return result.deliveryStatus === 'ready' && typeof count === 'number'
+        ? { tone: 'warning', label: 'timeline.tool.cardsAvailable', count, detail }
+        : { tone: 'warning', label: 'timeline.tool.cardWarning', detail };
+    }
+    case 'timeout':
+      return { tone: 'warning', label: 'timeline.tool.cardWaitTimeout', detail };
+    case 'paused':
+      return { tone: 'neutral', label: 'timeline.tool.cardPaused' };
+    case 'cancelled':
+      return { tone: 'neutral', label: 'timeline.tool.cardCancelled' };
+    case 'running':
+    case 'generating':
+      return { tone: 'neutral', label: 'timeline.tool.running' };
+    default:
+      return undefined;
+  }
+}
+
+function skillLoadSummary(block: Block) {
+  const wrapped = INVOKE_TOOL_NAMES.has(block.toolName ?? '');
+  const name = wrapped ? invokeTarget(block.toolInput) : block.toolName;
+  if (name?.replace(/^(?:builtin[-:]|mcp_)/, '') !== 'load_skills') return;
+
+  const input = asPlainRecord(block.toolInput);
+  const args = wrapped ? asPlainRecord(input?.args) : input;
+  const result = unwrapTimelineOutputRecord(block.toolOutput);
+  const ids = (value: unknown) => Array.isArray(value)
+    ? value.filter((id): id is string => typeof id === 'string' && !!id.trim())
+    : [];
+  const requested = ids(result?.requested_skill_ids ?? args?.skills);
+  const missing = ids(result?.missing_skill_ids);
+  const rejected = ids(result?.rejected_skill_ids);
+  // The current host returns session-wide loaded_skill_ids, including skills
+  // from earlier turns. Only legacy receipts lack both per-request lists.
+  const ready = Array.isArray(result?.newly_loaded_skill_ids) || Array.isArray(result?.already_loaded_skill_ids)
+    ? [...new Set([...ids(result?.newly_loaded_skill_ids), ...ids(result?.already_loaded_skill_ids)])]
+    : ids(result?.loaded_skill_ids);
+  const hasProblem = missing.length > 0 || rejected.length > 0;
+  let problem: ToolReceipt | undefined;
+  if (block.status === 'error' || result?.status === 'error' || (hasProblem && !ready.length)) {
+    problem = { tone: 'error', label: 'timeline.tool.failed' };
+  } else if (hasProblem) {
+    problem = { tone: 'warning', label: 'timeline.tool.skillsPartial' };
+  }
+  return { requested, ready, missing, rejected, problem };
+}
+
+function SkillLoadDetails({ node, summary, durationMs }: {
+  node: TimelineNodeData;
+  summary: NonNullable<TimelineNodeData['skillLoad']>;
+  durationMs?: number;
+}) {
+  const { t } = useTranslation(['chatV2', 'skills']);
+  const [showTechnical, setShowTechnical] = useState(false);
+  const detailsId = useId();
+  const { requested, ready, missing, rejected, problem } = summary;
+  const names = (ids: string[]) => ids.map(id => (
+    <span key={id} className="min-w-0 [overflow-wrap:anywhere]">
+      {getLocalizedSkillName(id, skillRegistry.get(id)?.name || t('timeline.tool.unknownSkill'), t)}
+    </span>
+  ));
+  const technicalLabel = t('timeline.tool.technicalDetails');
+  return (
+    <div className="activity-timeline-tool-details min-w-0 space-y-1 text-foreground">
+      {ready.length > 0 && problem?.tone !== 'error' && (
+        <div className="flex flex-wrap items-baseline gap-x-2">
+          {problem && <span className="text-muted-foreground">{t('timeline.tool.skillsReady')}</span>}
+          {names(ready)}
+        </div>
+      )}
+      {!ready.length && !missing.length && !rejected.length && (
+        <div className="flex flex-wrap gap-x-2">{names(requested)}</div>
+      )}
+      {missing.length > 0 && (
+        <div className="flex flex-wrap items-baseline gap-x-2">
+          <span className="text-muted-foreground">{t('timeline.tool.skillsMissing')}</span>
+          {names(missing)}
+        </div>
+      )}
+      {rejected.length > 0 && (
+        <div className="flex flex-wrap items-baseline gap-x-2">
+          <span className="text-muted-foreground">{t('timeline.tool.skillsRejected')}</span>
+          {names(rejected)}
+        </div>
+      )}
+      <DsButton
+        variant="ghost"
+        size="sm"
+        className="!min-h-11 !justify-start !px-0 text-muted-foreground hover:text-foreground"
+        aria-expanded={showTechnical}
+        aria-controls={detailsId}
+        onClick={() => setShowTechnical(open => !open)}
+      >
+        <CaretRight size={12} aria-hidden="true" className={showTechnical ? 'rotate-90' : undefined} />
+        {technicalLabel}
+      </DsButton>
+      {showTechnical && (
+        <pre id={detailsId} role="region" aria-label={technicalLabel} tabIndex={0}
+          className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted/60 px-2 py-1.5 font-mono text-caption leading-snug text-muted-foreground">
+          {JSON.stringify({
+            toolName: node.toolName,
+            toolInput: node.toolInput,
+            durationMs,
+            error: node.toolError,
+            toolOutput: node.toolOutput,
+          }, null, 2)}
+          {node.block.content && '\n' + node.block.content}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+const CARD_ACTIVITY_LABELS = new Map([
+  ['chatanki_start', 'timeline.tool.createCards'],
+  ['chatanki_run', 'timeline.tool.createCards'],
+  ['chatanki_wait', 'timeline.tool.waitForCards'],
+  ['chatanki_status', 'timeline.tool.cardProgress'],
+  ['chatanki_add_cards', 'timeline.tool.addCards'],
+  ['chatanki_list_templates', 'timeline.tool.cardTemplates'],
+]);
+
+function toolPresentation(node: TimelineNodeData, t: Parameters<typeof getReadableToolName>[1]) {
+  const toolName = INVOKE_TOOL_NAMES.has(node.toolName ?? '')
+    ? invokeTarget(node.toolInput) ?? (node.isPreparing ? preparingInvokeTarget(node.block.content ?? '') : undefined)
+    : node.toolName;
+  const short = toolName?.replace(/^builtin[-:]/, '') ?? '';
+  if (node.skillLoad) {
+    return {
+      name: t('timeline.tool.studyTools', { ns: 'chatV2' }),
+      visual: getToolVisual(toolName),
+      successKey: node.skillLoad.ready.length ? 'timeline.tool.skillsReady' : 'timeline.tool.success',
+    };
+  }
+  const label = toolName ? CARD_ACTIVITY_LABELS.get(short) : 'timeline.tool.request';
+  return {
+    name: label ? t(label, { ns: 'chatV2' }) : getReadableToolName(toolName ?? '', t, {
+      providerName: getExternalToolProviderName(node.toolInput),
+    }),
+    visual: getToolVisual(toolName),
+    successKey: short === 'chatanki_start' && unwrapTimelineOutputRecord(node.toolOutput)?.status === 'started'
+      ? 'timeline.tool.started'
+      : 'timeline.tool.success',
+  };
+}
 
 function desktopDecisionLabel(toolName: string | undefined, output: unknown) {
   const result = unwrapTimelineOutputRecord(output);
@@ -1230,14 +1461,10 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
     [node, t],
   );
 
-  const [isExpanded, setIsExpanded] = useState(() => isWaitingUser);
-  // 用户手动展开/收起后不再自动接管（与 ThinkingNodeContent 一致的心智）
-  const isManuallyControlled = useRef(false);
-
-  const toggleExpanded = useCallback(() => {
-    isManuallyControlled.current = true;
-    setIsExpanded((prev) => !prev);
-  }, []);
+  // Invocation arguments, stdout and debug payloads are opt-in. Failures and
+  // handoffs render independently so they never require opening the payload.
+  const [isExpanded, setIsExpanded] = useState(false);
+  const toggleExpanded = useCallback(() => setIsExpanded((prev) => !prev), []);
 
   // Avoid showing orphan "preparing..." once streaming has ended or after session restore
   const isPreparing = node.isPreparing === true && isStreaming;
@@ -1245,36 +1472,13 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
   // 避免数据恢复后（activeBlockIds 为空）工具块错误显示加载状态
   const isRunning = node.toolStatus === 'running' && isStreaming;
   const desktopDecision = desktopDecisionLabel(node.toolName, node.toolOutput);
-  const isError = node.toolStatus === 'error' && !isWaitingUser && !desktopDecision;
-  // 本会话内确实运行过（区别于历史数据恢复），用于「失败后保持展开」判定
-  const wasRunningRef = useRef(false);
-
-  // 🆕 F-P1：运行中的工具自动展开细节区（流式输出/参数可见），完成后自动收起；
-  // 延迟 400ms 触发，避免快速完成的工具闪烁。
-  // 当浏览器工具处于 waiting_user 人机交接态时，严禁自动折叠收起。
-  useEffect(() => {
-    if (isPreparing || isRunning) wasRunningRef.current = true;
-    if (isWaitingUser) {
-      if (!isManuallyControlled.current) {
-        setIsExpanded(true);
-      }
-      return undefined;
-    }
-    if (isManuallyControlled.current) return;
-    if (isPreparing || isRunning) {
-      const timer = setTimeout(() => {
-        if (!isManuallyControlled.current) setIsExpanded(true);
-      }, RUNNING_AUTO_EXPAND_DELAY_MS);
-      return () => clearTimeout(timer);
-    }
-    if (shouldAutoCollapseTimelineOnComplete(isError && wasRunningRef.current, isManuallyControlled.current)) {
-      setIsExpanded(false);
-    } else if (isError && wasRunningRef.current) {
-      setIsExpanded(true);
-    }
-    return undefined;
-  }, [isPreparing, isRunning, isError, isWaitingUser]);
-  const isSuccess = node.toolStatus === 'success' && !desktopDecision;
+  const receipt = node.cardReceipt ?? node.skillLoad?.problem;
+  const isError = (node.toolStatus === 'error' || receipt?.tone === 'error') && !isWaitingUser && !desktopDecision;
+  const isSuccess = node.toolStatus === 'success' && !receipt && !desktopDecision;
+  // The host appends a diagnostic after a translation key for the model.
+  // Keep that diagnostic in the disclosure and localize the visible summary.
+  const failure = node.toolError ?? (receipt?.detail?.startsWith('blocks.ankiCards.errors.')
+    ? receipt.detail.split(': ', 1)[0] : receipt?.detail);
   const pendingApproval =
     pendingBlockingInteraction?.kind === 'tool_approval' &&
     !pendingBlockingInteraction.resolvedStatus &&
@@ -1298,14 +1502,11 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
     isRunning,
   }), [node.toolName, node.toolInput, node.toolOutput, node.toolError, node.toolStatus, isPreparing, isRunning]);
 
-  // 获取工具的国际化显示名称
-  const displayToolName = useMemo(
-    () => getReadableToolName(node.toolName || '', t, {
-      providerName: getExternalToolProviderName(node.toolInput),
-    }),
-    [node.toolName, node.toolInput, t]
-  );
-  const toolVisual = useMemo(() => getToolVisual(node.toolName), [node.toolName]);
+  const { name: displayToolName, visual: toolVisual, successKey } = useMemo(() => toolPresentation(node, t), [node, t]);
+  const inputHint = node.toolInput?.path ?? node.toolInput?.filePath ?? node.toolInput?.file_path
+    ?? node.toolInput?.query ?? node.toolInput?.pattern ?? node.toolInput?.label;
+  // Keep the status, duration and disclosure together if the action needs its own line.
+  const wrapAction = !shellDescriptor && !browserHeaderHint && typeof inputHint !== 'string';
   const ToolIcon = toolVisual.Icon;
 
   // 计算执行时间
@@ -1333,19 +1534,23 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
     if (isRunning) {
       return t('timeline.tool.running', { ns: 'chatV2' });
     }
+    if (receipt) {
+      const label = t(receipt.label, { ns: 'chatV2', count: receipt.count });
+      return receipt.batchProgress ? `${label} ${receipt.batchProgress}` : label;
+    }
     if (isError) {
       return t('timeline.tool.failed', { ns: 'chatV2' });
     }
     if (isSuccess) {
-      return t('timeline.tool.success', { ns: 'chatV2' });
+      return t(successKey, { ns: 'chatV2' });
     }
     return t('timeline.tool.pending', { ns: 'chatV2' });
-  }, [desktopDecision, pendingApproval, isWaitingUser, isPreparing, isRunning, isError, isSuccess, t]);
+  }, [desktopDecision, pendingApproval, isWaitingUser, isPreparing, isRunning, isError, isSuccess, successKey, receipt, t]);
 
   const durationText = useMemo(() => {
-    if (!isSuccess || durationMs === undefined) return '';
+    if ((!isSuccess && !receipt?.batchProgress) || durationMs === undefined) return '';
     return formatToolDurationShort(durationMs);
-  }, [durationMs, isSuccess]);
+  }, [durationMs, isSuccess, receipt?.batchProgress]);
 
   // 🆕 F-P1：运行中的实时耗时（与 thinking 节点「正在思考 N 秒」同一心智）
   const liveRunningSeconds = useLiveDurationSeconds(
@@ -1357,28 +1562,30 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
   // 获取状态图标 - 人机交接显示手掌，错误显示警示，成功显示轻量对勾
   const StatusIcon = useMemo(() => {
     if (isWaitingUser) return HandPalm;
-    if (isError) return WarningCircle;
+    if (isError || receipt?.tone === 'warning') return WarningCircle;
     if (isSuccess) return CheckCircle;
     return null;
-  }, [isWaitingUser, isError, isSuccess]);
+  }, [isWaitingUser, isError, isSuccess, receipt]);
 
   // 获取状态颜色
   const statusColor = useMemo(() => {
     if (shellDescriptor?.tone === 'error') return 'text-destructive';
     if (shellDescriptor?.tone === 'success') return 'text-success';
-    if (isWaitingUser) return 'text-warning';
+    if (isWaitingUser || receipt?.tone === 'warning') return 'text-warning';
     if (isPreparing) return 'text-primary';
     if (isRunning) return 'text-primary';
     if (isError) return 'text-destructive';
     if (isSuccess) return 'text-success';
     return 'text-muted-foreground';
-  }, [shellDescriptor?.tone, isWaitingUser, isPreparing, isRunning, isError, isSuccess]);
+  }, [shellDescriptor?.tone, isWaitingUser, isPreparing, isRunning, isError, isSuccess, receipt]);
 
   // 是否有详细信息可展开（运行中有流式内容时也可展开查看实时输出）
-  const hasDetails = !!(node.toolInput && Object.keys(node.toolInput).length > 0) ||
-                     node.toolOutput !== undefined ||
-                     !!node.toolError ||
-                     ((isPreparing || isRunning) && !!node.block.content);
+  const hasDetails = !isWaitingUser && (
+    !!(node.toolInput && Object.keys(node.toolInput).length > 0) ||
+    node.toolOutput !== undefined ||
+    ((isShellCommand || !!node.skillLoad) && !!node.toolError) ||
+    ((isPreparing || isRunning) && !!node.block.content)
+  );
 
   return (
     <TimelineNode
@@ -1407,7 +1614,9 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
           aria-expanded={hasDetails ? isExpanded : undefined}
           aria-controls={hasDetails ? contentId : undefined}
           className={cn(
-            'activity-timeline-tool-trigger activity-timeline-summary !h-7 !min-h-0 !justify-start !gap-1.5 !px-0 !py-0 !leading-7 max-w-full hover:!bg-transparent',
+            'activity-timeline-tool-trigger activity-timeline-summary !justify-start !px-0 !py-0 !leading-7 max-w-full hover:!bg-transparent',
+            wrapAction ? '!h-auto !min-h-7 flex-wrap !gap-y-0' : '!h-7 !min-h-0',
+            node.skillLoad ? '!gap-x-1' : '!gap-x-1.5',
             // coarse 指针：视觉保持 28px 行高，伪元素纵向扩到 44px 命中区
             "[@media(pointer:coarse)]:relative [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:inset-x-0 [@media(pointer:coarse)]:after:-inset-y-2 [@media(pointer:coarse)]:after:content-['']",
             isShellCommand ? 'w-full min-w-0' : 'w-fit min-w-0',
@@ -1430,7 +1639,10 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
             </span>
           ) : (
             <ToolActivitySweep active={isPreparing || isRunning} className="activity-timeline-tool-name min-w-0">
-              <span className="activity-timeline-tool-name block truncate text-muted-foreground">
+              <span className={cn(
+                'activity-timeline-tool-name text-muted-foreground',
+                wrapAction ? 'line-clamp-2 whitespace-normal text-left [overflow-wrap:anywhere]' : 'block truncate',
+              )}>
                 {displayToolName}
               </span>
             </ToolActivitySweep>
@@ -1443,65 +1655,56 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
             >
               {browserHeaderHint}
             </span>
-          ) : !shellDescriptor && typeof (
-            node.toolInput?.path ??
-            node.toolInput?.filePath ??
-            node.toolInput?.file_path ??
-            node.toolInput?.query ??
-            node.toolInput?.pattern ??
-            node.toolInput?.label
-          ) === 'string' ? (
+          ) : !shellDescriptor && typeof inputHint === 'string' ? (
             <span className="truncate font-mono text-xs text-muted-foreground/80">
-              {String(
-                node.toolInput?.path ??
-                node.toolInput?.filePath ??
-                node.toolInput?.file_path ??
-                node.toolInput?.query ??
-                node.toolInput?.pattern ??
-                node.toolInput?.label
-              )}
+              {inputHint}
             </span>
           ) : null}
 
-          {!shellDescriptor && (isPreparing || isRunning) ? (
-            <>
-              <TextShimmer
-                className={cn('activity-timeline-status', statusColor)}
-                duration={1.5}
-                spread={3}
-              >
-                {statusText}
-              </TextShimmer>
-              {isRunning && liveRunningSeconds > 0 && (
-                <span className="activity-timeline-status tabular-nums text-muted-foreground/70">
-                  {liveRunningSeconds}s
+          <span className={wrapAction ? 'inline-flex shrink-0 items-center gap-[inherit]' : 'contents'}>
+            {!shellDescriptor && (isPreparing || isRunning) ? (
+              <>
+                <TextShimmer
+                  className={cn('activity-timeline-status', statusColor)}
+                  duration={1.5}
+                  spread={3}
+                >
+                  {statusText}
+                </TextShimmer>
+                {isRunning && liveRunningSeconds > 0 && (
+                  <span className="activity-timeline-status tabular-nums text-muted-foreground/70">
+                    {liveRunningSeconds}s
+                  </span>
+                )}
+              </>
+            ) : !shellDescriptor ? (
+              <>
+                {StatusIcon && (
+                  <StatusIcon
+                    size={14}
+                    className={cn('flex-shrink-0', statusColor)}
+                  />
+                )}
+                <span className={cn('activity-timeline-status', statusColor)}>
+                  {statusText}
                 </span>
-              )}
-            </>
-          ) : !shellDescriptor ? (
-            <>
-              {StatusIcon && (
-                <StatusIcon
-                  size={14}
-                  className={cn('flex-shrink-0', statusColor)}
-                />
-              )}
-              <span className={cn('activity-timeline-status', statusColor)}>
-                {statusText}
+                {durationText && (
+                  <span className={cn('activity-timeline-status text-muted-foreground/70', node.skillLoad && 'hidden sm:inline')}>
+                    {durationText}
+                  </span>
+                )}
+              </>
+            ) : durationText ? (
+              <span className="activity-timeline-status ml-auto shrink-0 text-muted-foreground/70">{durationText}</span>
+            ) : isRunning && liveRunningSeconds > 0 ? (
+              <span className="activity-timeline-status ml-auto shrink-0 tabular-nums text-muted-foreground/70">
+                {liveRunningSeconds}s
               </span>
-              {durationText && (
-                <span className="activity-timeline-status text-muted-foreground/70">
-                  {durationText}
-                </span>
-              )}
-            </>
-          ) : durationText ? (
-            <span className="activity-timeline-status ml-auto shrink-0 text-muted-foreground/70">{durationText}</span>
-          ) : isRunning && liveRunningSeconds > 0 ? (
-            <span className="activity-timeline-status ml-auto shrink-0 tabular-nums text-muted-foreground/70">
-              {liveRunningSeconds}s
-            </span>
-          ) : null}
+            ) : null}
+            {hasDetails && !isShellCommand && (
+              <CaretRight size={12} aria-hidden="true" className={cn('shrink-0 text-muted-foreground', isExpanded && 'rotate-90')} />
+            )}
+          </span>
         </DsButton>
 
         {/* 内联技能信任审批提示（批准/拒绝操作由输入框上方 BlockingApprovalBar 唯一承载，避免双处重复按钮） */}
@@ -1530,9 +1733,18 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
           />
         )}
 
+        {isError && failure && !isShellCommand && !node.skillLoad && (
+          <div className="flex items-start gap-1.5 p-2 rounded-md bg-destructive/10 border border-destructive/20">
+            <WarningCircle size={12} className="text-destructive flex-shrink-0 mt-0.5" />
+            <span className="min-w-0 text-destructive break-words">
+              {formatChatAnkiError(failure, key => t(key, { ns: 'chatV2' }))}
+            </span>
+          </div>
+        )}
+
         {/* 展开的详细信息 */}
         <AnimatePresence initial={false}>
-          {isExpanded && hasDetails && !isWaitingUser && (
+          {isExpanded && hasDetails && (
             <motion.div
               {...disclosureMotion}
               id={contentId}
@@ -1540,7 +1752,9 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
               aria-label={t('timeline.tool.contentLabel', { ns: 'chatV2' })}
               className="overflow-hidden"
             >
-              {isShellCommand ? (
+              {node.skillLoad ? (
+                <SkillLoadDetails node={node} summary={node.skillLoad} durationMs={durationMs} />
+              ) : isShellCommand ? (
                 <div className="activity-timeline-tool-details pb-1 pt-1">
                   <ShellCommandTimelineView
                     toolName={node.toolName}
@@ -1554,16 +1768,6 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
                 </div>
               ) : (
                 <div className="activity-timeline-tool-details space-y-2">
-                  {/* 错误信息 */}
-                  {isError && node.toolError && (
-                    <div className="flex items-start gap-1.5 p-2 rounded-md bg-destructive/10 border border-destructive/20">
-                      <WarningCircle size={12} className="text-destructive flex-shrink-0 mt-0.5" />
-                      <span className="text-destructive break-words">
-                        {node.toolError}
-                      </span>
-                    </div>
-                  )}
-
                   {/* 输入参数 */}
                   {node.toolInput && Object.keys(node.toolInput).length > 0 && (
                     <div className="space-y-1">
@@ -1591,29 +1795,38 @@ const ToolNodeContentInner: React.FC<ToolNodeContentProps> = ({
                     </div>
                   )}
 
-                  {/* 🆕 F-P1：运行中流式输出预览（最近数行，来自 block.content） */}
+                  {/* The same stream holds arguments during preparation and live output during execution. */}
                   {(isPreparing || isRunning) && node.block.content && (
                     <div className="space-y-1">
                       <div className="flex items-center gap-1.5 text-muted-foreground">
                         <PulseDot className="h-1.5 w-1.5 text-primary" />
                         <TextShimmer duration={1.5} spread={3}>
-                          {t('timeline.tool.liveOutput', { ns: 'chatV2' })}
+                          {t(isPreparing ? 'timeline.tool.input' : 'timeline.tool.liveOutput', { ns: 'chatV2' })}
                         </TextShimmer>
                       </div>
-                      <pre className="ml-4 max-h-24 overflow-hidden whitespace-pre-wrap break-all rounded-md bg-muted/60 px-2 py-1.5 font-mono text-caption leading-snug text-muted-foreground">
-                        {node.block.content.split('\n').slice(-6).join('\n')}
+                      <pre tabIndex={0} className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted/60 px-2 py-1.5 font-mono text-caption leading-snug text-muted-foreground">
+                        {node.block.content}
                       </pre>
                     </div>
                   )}
 
                   {/* 输出结果摘要 */}
-                  {(isSuccess || browserScreenshot || browserHandoff?.handbackResumed) && node.toolOutput !== undefined && (
+                  {(isSuccess || receipt || browserScreenshot || browserHandoff?.handbackResumed) && node.toolOutput !== undefined && (
                     <div className="space-y-1">
                       <div className="flex items-center gap-1 text-muted-foreground">
                         <CaretRight size={12} />
                         <span>{t('timeline.tool.output', { ns: 'chatV2' })}</span>
                       </div>
                       <div className="pl-4 text-muted-foreground">
+                        {receipt?.conflict && (
+                          <p>{t('timeline.tool.cardConflictDetail', { ns: 'chatV2' })}</p>
+                        )}
+                        {receipt?.previewFailed && (
+                          <p>{t('timeline.tool.cardPreviewNotUpdated', { ns: 'chatV2' })}</p>
+                        )}
+                        {receipt?.detail && (
+                          <p className="break-words">{formatChatAnkiError(receipt.detail, key => t(key, { ns: 'chatV2' }))}</p>
+                        )}
                         {browserScreenshot ? (
                           <BrowserScreenshotSummary data={browserScreenshot} />
                         ) : browserHandoff?.handbackResumed ? (
@@ -1798,7 +2011,7 @@ const ToolGroupNodeContent: React.FC<ToolGroupNodeContentProps> = ({ node, isFir
               >
                 <div className="space-y-2">
               {toolNodes.map((toolNode) => {
-                const visual = getToolVisual(toolNode.toolName);
+                const { name: toolLabel, visual, successKey } = toolPresentation(toolNode, t);
                 const ToolIcon = visual.Icon;
                 const isToolActive = (toolNode.isPreparing || toolNode.toolStatus === 'running') && isStreaming;
                 const shellDescriptor = getShellCommandDescriptor({
@@ -1812,10 +2025,10 @@ const ToolGroupNodeContent: React.FC<ToolGroupNodeContentProps> = ({ node, isFir
                 });
                 const decision = desktopDecisionLabel(toolNode.toolName, toolNode.toolOutput);
                 const toolStatus = decision ? t(decision) : isToolActive
-                  ? t('timeline.tool.running')
+                  ? t(toolNode.isPreparing ? 'timeline.tool.preparing' : 'timeline.tool.running')
                   : toolNode.toolStatus === 'error'
                     ? t('timeline.tool.failed')
-                    : t('timeline.tool.success');
+                    : t(successKey);
 
                 if (shellDescriptor) {
                   const isShellExpanded = expandedShellId === toolNode.id;
@@ -1889,11 +2102,9 @@ const ToolGroupNodeContent: React.FC<ToolGroupNodeContentProps> = ({ node, isFir
                         <ToolIcon size={13} className="text-muted-foreground" />
                       </ToolActivitySweep>
                       <div className="flex min-w-0 items-center gap-1.5">
-                        <ToolActivitySweep active={isToolActive} className="activity-timeline-tool-name shrink-0">
-                          <span className="activity-timeline-tool-name block truncate">
-                            {getReadableToolName(toolNode.toolName || '', t, {
-                              providerName: getExternalToolProviderName(toolNode.toolInput),
-                            })}
+                        <ToolActivitySweep active={isToolActive} className="activity-timeline-tool-name min-w-0">
+                          <span className="activity-timeline-tool-name line-clamp-2 whitespace-normal [overflow-wrap:anywhere]">
+                            {toolLabel}
                           </span>
                         </ToolActivitySweep>
                         {stepBrowserHint && (

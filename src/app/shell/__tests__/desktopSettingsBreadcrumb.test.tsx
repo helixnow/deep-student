@@ -1,12 +1,17 @@
 import React from 'react';
-import { render } from '@testing-library/react';
+import { createPortal } from 'react-dom';
+import { fireEvent, render } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { AppShellChrome, type AppShellChromeProps } from '../AppShellChrome';
+import { useDesktopShellChatPanePortal } from '../DesktopShellHeaderPortal';
+
+const platform = vi.hoisted(() => ({ windows: false, web: false }));
 
 vi.mock('@/utils/platform', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/utils/platform')>()),
   isMacOS: () => false,
-  isWindows: () => false,
+  isWindows: () => platform.windows,
+  isWebUiShell: () => platform.web,
   isMobilePlatform: () => false,
 }));
 
@@ -126,6 +131,60 @@ function createProps(overrides: Partial<AppShellChromeProps> = {}): AppShellChro
 }
 
 describe('AppShellChrome desktop header breadcrumb', () => {
+  it('mounts the right pane control separately from chat search only on desktop chat', () => {
+    function ChatPaneProbe() {
+      const target = useDesktopShellChatPanePortal();
+      return target ? createPortal(<button>画布</button>, target) : null;
+    }
+    const chatProps = createProps({
+      currentView: 'chat-v2',
+      desktopShellHeaderPortalValue: { currentView: 'chat-v2', target: null, chatHeaderTarget: null },
+      registeredViewLayers: <ChatPaneProbe />,
+    });
+    const { container, rerender } = render(<AppShellChrome {...chatProps} />);
+    const slot = container.querySelector('[data-shell-slot="chat-pane"]');
+    expect(slot?.querySelector('button')?.textContent).toBe('画布');
+    expect(slot?.closest('header')?.querySelector('[data-shell-slot="chat-search"]')).not.toBeNull();
+    expect(slot?.nextElementSibling?.hasAttribute('data-no-drag')).toBe(true);
+
+    rerender(<AppShellChrome {...chatProps} isSmallScreen />);
+    expect(container.querySelector('[data-shell-slot="chat-pane"]')).toBeNull();
+    rerender(<AppShellChrome {...createProps()} />);
+    expect(container.querySelector('[data-shell-slot="chat-pane"]')).toBeNull();
+  });
+
+  it.each([false, true])('keeps the Windows buttons after the pane toggle (compact: %s)', (isSmallScreen) => {
+    platform.windows = true;
+    try {
+      const props = createProps({ currentView: 'chat-v2', isSmallScreen });
+      const { container, rerender } = render(<AppShellChrome {...props} />);
+      const titlebar = container.querySelector<HTMLElement>('[data-shell-layer="window-chrome"]')!;
+      fireEvent.mouseDown(titlebar, { button: 0 });
+      expect(props.interactions.handleDesktopTitlebarMouseDown).toHaveBeenCalledTimes(1);
+      expect(titlebar.querySelector('.desktop-shell-sidebar-top-accessory') !== null).toBe(!isSmallScreen);
+      expect(container.querySelector('.desktop-shell-sidebar-track') !== null).toBe(!isSmallScreen);
+      expect(container.querySelector('.desktop-shell-sidebar-resize-handle') !== null).toBe(!isSmallScreen);
+      const slot = titlebar.querySelector('[data-shell-slot="chat-pane"]');
+      const controls = slot?.nextElementSibling?.querySelectorAll<HTMLElement>('[data-shell-window-button]');
+      expect(Array.from(controls ?? [], button => button.dataset.shellWindowButton))
+        .toEqual(['minimize', 'maximize', 'close']);
+      expect(container.querySelector('[data-shell-layer="workspace"]')).toHaveStyle({ paddingTop: '40px' });
+      rerender(<AppShellChrome {...props} workbenchActive />);
+      expect(container.querySelector('[data-shell-layer="window-chrome"]')).toBeNull();
+      expect(container.querySelector('.desktop-shell-sidebar-track')).toBeNull();
+      expect(container.querySelector('[data-shell-layer="workspace"]')).toHaveStyle({ paddingTop: '0px' });
+      platform.web = true;
+      rerender(<AppShellChrome {...props} />);
+      expect(container.querySelector('[data-shell-window-controls]')).toBeNull();
+      expect(container.querySelector('[data-shell-layer="window-chrome"]') !== null).toBe(!isSmallScreen);
+      expect(container.querySelector('[data-shell-layer="workspace"]'))
+        .toHaveStyle({ paddingTop: isSmallScreen ? '0px' : '40px' });
+    } finally {
+      platform.windows = false;
+      platform.web = false;
+    }
+  });
+
   it('renders the settings category title in the topbar breadcrumb position', () => {
     const { container, rerender } = render(<AppShellChrome {...createProps()} />);
 

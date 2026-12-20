@@ -120,6 +120,9 @@ export type BackupProgressMessageKey =
   | 'auto_backup.compressing_and_publishing'
   | 'auto_backup.completed'
   | 'auto_backup.completed_encrypted'
+  | 'auto_backup.config_changed'
+  | 'auto_backup.status_save_failed'
+  | 'auto_backup.next_due_unknown'
   | 'auto_backup.completed_portable';
 
 export interface BackupProgressMessageParams {
@@ -149,6 +152,9 @@ export interface BackupProgressMessageParams {
   databases?: string;
   restoredAssets?: number;
   isolatedDomains?: string;
+  partialSafetyCopy?: boolean;
+  autoBackupPaused?: boolean;
+  cloudSetupRequired?: boolean;
 }
 
 export function formatBackupProgressMessage(
@@ -273,8 +279,8 @@ export function formatBackupProgressMessage(
         : '加密 ZIP 导出完成：源备份不是完整快照，导入后仍为部分归档';
     case 'zip.export.completed_portable':
       return en
-        ? `ZIP export complete: ${params.fileCount ?? 0} files, ${params.ratioPercent ?? '0.0'}% compression (portable archive: excludes encryption keys and cannot be full-slot restored)`
-        : `ZIP 导出完成: ${params.fileCount ?? 0} 个文件, 压缩率 ${params.ratioPercent ?? '0.0'}%（便携归档：不含密钥等敏感数据，导入后不能整槽恢复）`;
+        ? `ZIP export complete: ${params.fileCount ?? 0} files, ${params.ratioPercent ?? '0.0'}% compression (portable archive: excludes keys, credential settings and attachments flagged by name, and cannot be full-slot restored)`
+        : `ZIP 导出完成: ${params.fileCount ?? 0} 个文件, 压缩率 ${params.ratioPercent ?? '0.0'}%（便携归档：不含密钥、凭据设置和文件名标记为敏感的附件，导入后不能整槽恢复）`;
     case 'zip.export.cancelled':
       return en ? 'ZIP export cancelled by user' : '用户取消 ZIP 导出';
 
@@ -286,8 +292,8 @@ export function formatBackupProgressMessage(
       return en ? 'Backup and ZIP export complete' : '备份并导出 ZIP 完成';
     case 'zip.backup_and_export.completed_summary':
       return en
-        ? `Backup and export complete: ${params.fileCount ?? 0} files, ${params.compressedSize ?? 0} bytes (${params.restorable ? 'encrypted full-fidelity ZIP: enter backup password on import for full-slot restore' : 'portable archive: excludes encryption keys and cannot be full-slot restored'})`
-        : `备份并导出完成: ${params.fileCount ?? 0} 个文件，${params.compressedSize ?? 0} 字节${params.restorable ? '（加密全保真 ZIP：导入时输入备份密码后可整槽恢复）' : '（便携归档：不含密钥等敏感数据，导入后不能整槽恢复）'}`;
+        ? `Backup and export complete: ${params.fileCount ?? 0} files, ${params.compressedSize ?? 0} bytes (${params.restorable ? 'encrypted full-fidelity ZIP: enter backup password on import for full-slot restore' : 'portable archive: excludes keys, credential settings and attachments flagged by name, and cannot be full-slot restored'})`
+        : `备份并导出完成: ${params.fileCount ?? 0} 个文件，${params.compressedSize ?? 0} 字节${params.restorable ? '（加密全保真 ZIP：导入时输入备份密码后可整槽恢复）' : '（便携归档：不含密钥、凭据设置和文件名标记为敏感的附件，导入后不能整槽恢复）'}`;
     case 'zip.backup_and_export.cancelled':
       return en ? 'Backup export cancelled by user' : '用户取消备份导出';
 
@@ -378,17 +384,26 @@ export function formatBackupProgressMessage(
         : '正在恢复辅助域（审计/设置/待信任隔离）...';
     case 'restore.recording_audit_log':
       return en ? 'Recording audit log...' : '正在记录审计日志...';
-    case 'restore.completed': {
-      const isolated = params.isolatedDomains ? params.isolatedDomains : '';
-      return en
-        ? `Restore complete: ${params.databaseCount ?? 0} databases, ${params.restoredAssets ?? 0} asset files${isolated ? `; quarantined pending trust: ${isolated}` : ''}`
-        : `恢复完成，已恢复 ${params.databaseCount ?? 0} 个数据库，资产文件 ${params.restoredAssets ?? 0} 个${isolated ? `；隔离待信任: ${isolated}` : ''}`;
-    }
+    case 'restore.completed':
     case 'restore.completed_detail': {
-      const isolated = params.isolatedDomains ? params.isolatedDomains : '';
-      return en
-        ? `Restored databases: ${params.databases ?? ''}; asset files: ${params.restoredAssets ?? 0}${isolated ? `; quarantined pending trust: ${isolated}` : ''}`
-        : `已恢复数据库: ${params.databases ?? ''}；资产文件: ${params.restoredAssets ?? 0}${isolated ? `；隔离待信任: ${isolated}` : ''}`;
+      const isolated = params.isolatedDomains;
+      const detail = key === 'restore.completed_detail';
+      const message = en
+        ? (detail ? `Restored databases: ${params.databases ?? ''}; asset files: ${params.restoredAssets ?? 0}`
+          : `Restore complete: ${params.databaseCount ?? 0} databases, ${params.restoredAssets ?? 0} asset files`)
+        : (detail ? `已恢复数据库: ${params.databases ?? ''}；资产文件: ${params.restoredAssets ?? 0}`
+          : `恢复完成，已恢复 ${params.databaseCount ?? 0} 个数据库，资产文件 ${params.restoredAssets ?? 0} 个`);
+      const quarantine = !isolated ? '' : en ? `; quarantined pending trust: ${isolated}` : `；隔离待信任: ${isolated}`;
+      const safety = !params.partialSafetyCopy ? '' : en
+        ? '. Some original data was already missing or damaged. The pre-restore copy only contains recoverable data and cannot restore the entire device.'
+        : '。原数据已有缺失或损坏，恢复前仅归档了可读数据，无法用该归档整机回退。';
+      const paused = !params.autoBackupPaused ? '' : en
+        ? ' Automatic backups are paused. Check the local destination before enabling them again.'
+        : ' 自动备份已暂停。请确认本机备份目录后再开启。';
+      const setup = !params.cloudSetupRequired ? '' : en
+        ? ' To sync on this device, configure a cloud connection in Settings.'
+        : ' 如需继续同步，请在设置中重新配置本机云连接。';
+      return message + quarantine + safety + paused + setup;
     }
     case 'restore.cancelled':
       return en ? 'Restore cancelled by user' : '用户取消恢复';
@@ -413,10 +428,18 @@ export function formatBackupProgressMessage(
       return en
         ? 'Automatic disaster-recovery snapshot verified and published'
         : '自动灾备恢复点已验证并发布';
+    case 'auto_backup.config_changed':
+      return en ? 'Automatic backup settings changed. This run was cancelled.' : '自动备份设置已更改，本次备份已取消。';
+    case 'auto_backup.status_save_failed':
+      return en ? 'Could not save all backup status information.' : '部分备份状态保存失败。';
+    case 'auto_backup.next_due_unknown':
+      return en
+        ? 'Could not save the backup status. The next backup time is unknown.'
+        : '备份状态保存失败，无法确认下次自动备份时间。';
     case 'auto_backup.completed_portable':
       return en
-        ? 'Automatic portable archive published (unencrypted ZIP excludes encryption keys and cannot be full-slot restored; API credentials must be re-entered after restore)'
-        : '自动便携归档已发布（未加密 ZIP 不含密钥材料，导入后不能整槽恢复；恢复后需重新输入 API 凭据）';
+        ? 'A full recovery point is available in the local backup list. The separate unencrypted ZIP omits trash, keys, credential settings and attachments flagged by name. It cannot restore the entire app.'
+        : '本机完整恢复点已保存，可在备份列表中恢复。另存的未加密 ZIP 不含回收站、密钥、凭据设置和文件名标记为敏感的附件，无法单独整机恢复。';
   }
 }
 

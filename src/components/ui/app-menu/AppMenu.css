@@ -316,6 +316,10 @@
 .app-menu-sub-content {
   z-index: 110;
   min-width: 140px;
+  max-width: calc(100vw - 16px);
+  max-height: var(--app-menu-available-height, calc(100dvh - 16px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: var(--menu-shell-padding);
   border-radius: var(--menu-shell-sub-radius);
   background-color: var(--menu-shell-surface);
@@ -325,6 +329,16 @@
   backdrop-filter: var(--menu-shell-backdrop-filter);
   -webkit-backdrop-filter: var(--menu-shell-backdrop-filter);
   animation: card-submenu-in var(--dropdown-close-dur, 150ms) var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.app-menu-sub-back {
+  position: sticky;
+  top: 0;
+  background-color: var(--menu-shell-surface);
+}
+
+.app-menu-sub-content:has(> .app-menu-sub-back) {
+  scroll-padding-top: var(--touch-target-size);
 }
 
 .app-menu-sub-content[data-state="closed"] {
@@ -543,8 +557,7 @@
 /* ============ 响应式 - 移动端适配 ============ */
 
 @media (width <= 767.98px) {
-  .app-menu-content,
-  .app-menu-sub-content {
+  .app-menu-content {
     max-height: var(--app-menu-available-height, calc(100dvh - 16px));
     overflow-y: auto;
     overscroll-behavior: contain;

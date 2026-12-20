@@ -569,6 +569,14 @@
       "dangers": []
     },
     {
+      "database": "mistakes",
+      "version": 20261219,
+      "name": "fsrs7_memory_sync",
+      "path": "mistakes/V20261219__fsrs7_memory_sync.sql",
+      "sha256": "bc64be53c8f1c4e82b80a13c7db14af57cf21b078975b309a10c461ef0fd3850",
+      "dangers": []
+    },
+    {
       "database": "vfs",
       "version": 20260130,
       "name": "init",

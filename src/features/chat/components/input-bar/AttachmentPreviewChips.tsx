@@ -1,3 +1,4 @@
+import { ComposerResourceName } from './ComposerResourceName';
 import React, { memo, useState, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -134,7 +135,11 @@ function computeChipStatus(
 
   if (attachment.status === 'processing') {
     const rawPercent = status?.percent ?? 0;
-    const percent = 50 + Math.round(Math.min(100, Math.max(0, rawPercent)) * 0.5);
+    // References in the library have no local upload phase.
+    const bounded = Math.min(100, Math.max(0, rawPercent));
+    const percent = attachment.id.startsWith('vfs-')
+      ? (bounded > 0 ? Math.round(bounded) : null)
+      : 50 + Math.round(bounded * 0.5);
     return { lifecycle: 'processing', unifiedPercent: percent, mediaType, selectedModes, readyModes: readyList, missingModes, totalPages };
   }
 
@@ -302,7 +307,8 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
             ? formatModeSummary(chipStatus.selectedModes)
             : '';
 
-          const displayName = getReadableAttachmentName(attachment, t);
+          const filename = getReadableAttachmentName(attachment, t);
+          const displayName = attachment.fileCue ? `${attachment.fileCue} · ${filename}` : filename;
           const statusTitle = isError
             ? (attachment.error || t('chatV2:inputBar.chip.error'))
             : chipStatus.lifecycle === 'uploading'
@@ -401,7 +407,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                   }}
                   className="inline-flex h-full min-w-0 items-center gap-1.5 rounded-lg bg-transparent p-0 text-left text-inherit outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer disabled:cursor-default"
                 >
-                  <span className="max-w-[10rem] truncate [@container_(max-width:380px)]:max-w-[6.5rem]">{displayName}</span>
+                  <ComposerResourceName name={displayName} className="min-w-0 max-w-[10rem] [@container_(max-width:380px)]:max-w-[6.5rem]" />
                   {typeof chipStatus.totalPages === 'number' && chipStatus.totalPages > 0 && (
                     <span className="rounded border border-[color:var(--input-shell-border)] bg-[color:var(--surface-panel-muted)] px-1.5 py-px text-2xs font-medium leading-none tabular-nums text-muted-foreground">
                       {t('chatV2:inputBar.chip.pages', { count: chipStatus.totalPages })}

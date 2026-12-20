@@ -8,7 +8,8 @@
  */
 import React from 'react';
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { render, screen, act, fireEvent } from '@testing-library/react';
+import { render, screen, act, fireEvent, within } from '@testing-library/react';
+import { ContainerSizeProvider } from '@/hooks/useBreakpoint';
 
 let mockStreamingContent = '';
 
@@ -34,8 +35,8 @@ vi.mock('@/features/chat/components/ChatContainer', async () => {
 });
 
 vi.mock('@/features/sandbox/components/SandboxWorkbenchSurface', () => ({
-  SandboxWorkbenchSurface: ({ ownerKey }: { ownerKey?: string }) => (
-    <div data-testid="mock-sandbox-surface" data-owner-key={ownerKey} />
+  SandboxWorkbenchSurface: ({ ownerKey, toolbarHost }: { ownerKey?: string; toolbarHost?: HTMLElement | null }) => (
+    <div data-testid="mock-sandbox-surface" data-owner-key={ownerKey} data-has-toolbar={Boolean(toolbarHost)} />
   ),
 }));
 
@@ -289,4 +290,62 @@ describe('ChatSessionSurface', () => {
     expect(selectSandboxWorkbenchOwnerState(useSandboxWorkbenchStore.getState(), ownerA).activeSession?.title).toBe('A');
   });
 
+  it('keeps the panel switch in the owning title bar while the canvas is collapsed and reopened', () => {
+    const { getByTestId } = render(
+      <>
+        <div data-testid="title-a" />
+        <div data-testid="title-b" />
+      </>,
+    );
+    const slotA = getByTestId('title-a');
+    const slotB = getByTestId('title-b');
+    const ownerA = createChatSandboxOwnerKey('sess_a');
+    const ownerB = createChatSandboxOwnerKey('sess_b');
+    const panelSwitch = (slot: HTMLElement) => within(slot).getByTestId('chat-right-panel-toggle');
+    render(
+      <ContainerSizeProvider width={860}>
+        <ChatSessionSurface sessionId="sess_a" titlebarTarget={slotA} />
+        <ChatSessionSurface sessionId="sess_b" titlebarTarget={slotB} />
+      </ContainerSizeProvider>,
+    );
+    expect(slotA).toBeEmptyDOMElement();
+    act(() => {
+      useSandboxWorkbenchStore.getState().openSession(sandboxInput('A'), ownerA);
+      useSandboxWorkbenchStore.getState().openSession(sandboxInput('B'), ownerB);
+    });
+    const toggle = panelSwitch(slotA);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getAllByTestId('mock-sandbox-surface')[0]).toHaveAttribute('data-has-toolbar', 'true');
+    expect(screen.getAllByRole('separator')).toHaveLength(2);
+    fireEvent.click(toggle);
+    expect(panelSwitch(slotA)).toBe(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(panelSwitch(slotB)).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('mock-sandbox-surface')).toHaveAttribute('data-owner-key', ownerB);
+    expect(selectSandboxWorkbenchOwnerState(useSandboxWorkbenchStore.getState(), ownerA).activeSession?.title).toBe('A');
+
+    fireEvent.click(toggle);
+    expect(panelSwitch(slotA)).toBe(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getAllByTestId('mock-sandbox-surface')[0]).toHaveAttribute('data-owner-key', ownerA);
+    act(() => useSandboxWorkbenchStore.getState().closeSession(ownerA));
+    expect(slotA).toBeEmptyDOMElement();
+    expect(panelSwitch(slotB)).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('keeps an accessible close control when the window is too narrow to split', () => {
+    const slot = render(<div data-testid="title" />).getByTestId('title');
+    render(
+      <ContainerSizeProvider width={480}>
+        <ChatSessionSurface sessionId="sess_narrow" titlebarTarget={slot} />
+      </ContainerSizeProvider>,
+    );
+    act(() => {
+      useSandboxWorkbenchStore.getState().openSession(sandboxInput('Narrow'), createChatSandboxOwnerKey('sess_narrow'));
+    });
+    expect(screen.queryByRole('separator')).toBeNull();
+    fireEvent.click(within(slot).getByTestId('chat-right-panel-toggle'));
+    expect(screen.queryByTestId('mock-sandbox-surface')).toBeNull();
+    expect(within(slot).getByTestId('chat-right-panel-toggle')).toHaveAttribute('aria-expanded', 'false');
+  });
 });

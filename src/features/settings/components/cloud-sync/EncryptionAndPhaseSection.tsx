@@ -7,6 +7,8 @@ import type * as cloudApi from '@/utils/cloudStorageApi';
 import { ApiKeyField } from '../ApiKeyField';
 
 interface EncryptionAndPhaseSectionProps {
+  accessIssue?: 'stale' | 'interrupted' | null;
+  credentialState: 'checking' | 'ready' | 'unavailable';
   credentialStatus: cloudApi.CloudStorageCredentialStatus;
   encryptionPassword: string;
   setEncryptionPassword: (value: string) => void;
@@ -17,6 +19,7 @@ interface EncryptionAndPhaseSectionProps {
   connectionStatus: 'unknown' | 'connected' | 'failed';
   draftTestError: string | null;
   hasSavedConfig: boolean;
+  sameAccount: boolean;
   testing: boolean;
   saving: boolean;
   configPhase: 'draft' | 'published';
@@ -28,6 +31,8 @@ interface EncryptionAndPhaseSectionProps {
 }
 
 export const EncryptionAndPhaseSection: React.FC<EncryptionAndPhaseSectionProps> = ({
+  accessIssue,
+  credentialState,
   credentialStatus,
   encryptionPassword,
   setEncryptionPassword,
@@ -38,6 +43,7 @@ export const EncryptionAndPhaseSection: React.FC<EncryptionAndPhaseSectionProps>
   connectionStatus,
   draftTestError,
   hasSavedConfig,
+  sameAccount,
   testing,
   saving,
   configPhase,
@@ -48,6 +54,9 @@ export const EncryptionAndPhaseSection: React.FC<EncryptionAndPhaseSectionProps>
   onOpenClearConfirm,
 }) => {
   const { t, i18n } = useTranslation(['cloudStorage', 'common']);
+  const storedKey = credentialState === 'ready' && credentialStatus.encryptionPasswordConfigured;
+  const unboundKey = storedKey && !hasSavedConfig;
+  const reusingKey = storedKey && !encryptionPassword.trim();
 
   return (
     <>
@@ -59,19 +68,29 @@ export const EncryptionAndPhaseSection: React.FC<EncryptionAndPhaseSectionProps>
           </Label>
           <span
             className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${
-              credentialStatus.encryptionPasswordConfigured
+              storedKey && hasSavedConfig
                 ? 'border-success/40 bg-success/10 text-success'
                 : 'border-border bg-muted/40 text-muted-foreground'
             }`}
           >
-            {credentialStatus.encryptionPasswordConfigured ? (
+            {credentialState === 'checking' ? (
+              <CircleNotch className="animate-spin motion-reduce:animate-none" size={12} aria-hidden />
+            ) : credentialState === 'unavailable' || unboundKey ? (
+              <WarningCircle size={12} aria-hidden />
+            ) : credentialStatus.encryptionPasswordConfigured ? (
               <CheckCircle size={12} aria-hidden />
             ) : (
               <XCircle size={12} aria-hidden />
             )}
-            {credentialStatus.encryptionPasswordConfigured
-              ? t('cloudStorage:encryption.statusConfigured')
-              : t('cloudStorage:encryption.statusNotConfigured')}
+            {credentialState === 'checking'
+              ? t('cloudStorage:encryption.statusChecking')
+              : credentialState === 'unavailable'
+                ? t('cloudStorage:encryption.statusUnavailable')
+                : unboundKey
+                  ? t('cloudStorage:encryption.statusUnbound')
+                  : storedKey
+                    ? t('cloudStorage:encryption.statusConfigured')
+                    : t('cloudStorage:encryption.statusNotConfigured')}
           </span>
         </div>
         <ApiKeyField
@@ -79,9 +98,11 @@ export const EncryptionAndPhaseSection: React.FC<EncryptionAndPhaseSectionProps>
           name="cloud_e2ee_backup_password"
           autoComplete="new-password"
           placeholder={
-            credentialStatus.encryptionPasswordConfigured
-              ? t('cloudStorage:encryption.placeholderConfigured')
-              : t('cloudStorage:encryption.placeholderUnset')
+            unboundKey
+              ? t('cloudStorage:encryption.placeholderUnbound')
+              : storedKey
+                ? t('cloudStorage:encryption.placeholderConfigured')
+                : t('cloudStorage:encryption.placeholderUnset')
           }
           value={encryptionPassword}
           onChange={(e) => setEncryptionPassword(e.target.value)}
@@ -95,7 +116,14 @@ export const EncryptionAndPhaseSection: React.FC<EncryptionAndPhaseSectionProps>
           {t('cloudStorage:encryption.description')}{' '}
           <span className="text-destructive font-medium">{t('cloudStorage:encryption.warning')}</span>
         </p>
-        {credentialStatus.encryptionPasswordConfigured && (
+        {(unboundKey || (reusingKey && !sameAccount)) && (
+          <p role="status" className="text-xs text-warning leading-relaxed">
+            {unboundKey
+              ? t('cloudStorage:errors.encryptionAccountRequired')
+              : t('cloudStorage:encryption.changedAccount')}
+          </p>
+        )}
+        {storedKey && (
           <DsButton
             size="sm"
             variant="outline"
@@ -140,7 +168,7 @@ export const EncryptionAndPhaseSection: React.FC<EncryptionAndPhaseSectionProps>
         </div>
       )}
 
-      {(testing || configPhase === 'published' || connectionStatus !== 'unknown' || configValid) && (
+      {!accessIssue && (testing || configPhase === 'published' || connectionStatus !== 'unknown' || configValid) && (
         <div className="flex items-center gap-1.5 text-xs text-muted-foreground" data-testid="cloud-config-phase">
           {testing ? (
             <>
@@ -203,16 +231,16 @@ export const EncryptionAndPhaseSection: React.FC<EncryptionAndPhaseSectionProps>
             </>
           )}
         </DsButton>
-        <DsButton variant="primary" onClick={onSaveConfig} disabled={saving || !configValid}>
+        <DsButton variant="primary" onClick={onSaveConfig} disabled={saving || !configValid || (unboundKey && reusingKey)}>
           {saving && <CircleNotch size={16} className="mr-2 animate-spin motion-reduce:animate-none" />}
           {t('cloudStorage:actions.save')}
         </DsButton>
-        <DsButton variant="outline" className="!text-destructive" onClick={onOpenClearConfirm} disabled={saving}>
+        <DsButton variant="outline" className="!text-destructive" onClick={onOpenClearConfirm} disabled={saving || accessIssue === 'stale' || credentialState === 'checking'}>
           {t('cloudStorage:actions.clearConfig')}
         </DsButton>
       </div>
 
-      {!configValid && disabledValidationReasons.length > 0 && (
+      {credentialState === 'ready' && !configValid && disabledValidationReasons.length > 0 && (
         <div
           role="status"
           data-testid="cloud-config-disabled-reasons"

@@ -42,7 +42,7 @@ describe('Composer typing performance (Round 2 coalesced rAF & ghost Text node r
     cancelRafSpy.mockRestore();
   });
 
-  function setupHook() {
+  function setupHook(nativeScroll = false) {
     const textarea = document.createElement('textarea');
     const ghost = document.createElement('div');
     const viewport = document.createElement('div');
@@ -58,11 +58,12 @@ describe('Composer typing performance (Round 2 coalesced rAF & ghost Text node r
       configurable: true,
       get: () => ghostScrollHeight,
     });
-    Object.defineProperty(viewport, 'scrollHeight', {
+    const scrollTarget = nativeScroll ? textarea : viewport;
+    Object.defineProperty(scrollTarget, 'scrollHeight', {
       configurable: true,
       get: () => viewportScrollHeight,
     });
-    Object.defineProperty(viewport, 'clientHeight', {
+    Object.defineProperty(scrollTarget, 'clientHeight', {
       configurable: true,
       get: () => viewportClientHeight,
     });
@@ -78,7 +79,7 @@ describe('Composer typing performance (Round 2 coalesced rAF & ghost Text node r
     const setInputContainerHeight = vi.fn();
     const textareaRef = { current: textarea };
     const ghostRef = { current: ghost };
-    const textareaScrollViewportRef = { current: viewport };
+    const textareaScrollViewportRef = { current: scrollTarget };
     const inputContainerRef = { current: inputContainer };
     const panelStatesRef = { current: createDefaultPanelStates() };
     const pastedPillsRef = { current: [] };
@@ -209,6 +210,34 @@ describe('Composer typing performance (Round 2 coalesced rAF & ghost Text node r
       expect(ctx.viewport.scrollTop).toBe(60);
       expect(ctx.setTextareaViewportHeight).toHaveBeenCalledTimes(2);
       expect(ctx.getOffsetHeightReads()).toBe(2);
+    } finally {
+      ctx.unmount();
+      ctx.cleanupDom();
+    }
+  });
+
+  it('keeps the whole selected line visible in the resized native mobile field', () => {
+    const ctx = setupHook(true);
+    try {
+      act(() => { flushRaf(); });
+      ctx.textarea.value = '先核对题意\n再选择分母\n最后再计算';
+      ctx.ghost.style.lineHeight = '36px';
+      ctx.setGhostScrollHeight(120);
+      ctx.setViewportMetrics(120, 60);
+      act(() => {
+        ctx.result.current.scrollCaretIntoView();
+        flushRaf();
+      });
+      expect(ctx.textarea.scrollTop).toBe(60);
+
+      ctx.textarea.setSelectionRange(11, 11);
+      ctx.setGhostScrollHeight(84);
+      act(() => {
+        ctx.result.current.scrollCaretIntoView();
+        flushRaf();
+      });
+      expect(ctx.textarea.scrollTop).toBe(48);
+      expect(ctx.viewport.scrollTop).toBe(0);
     } finally {
       ctx.unmount();
       ctx.cleanupDom();

@@ -78,9 +78,8 @@ export async function cleanupStaleParts(dest: string, keep: string): Promise<voi
 export async function persistDownload(part: string, dest: string): Promise<void> {
   if (part === dest) return;
   await fs.mkdir(dirname(dest), { recursive: true }).catch(error => { throw new CloudStorageError('FileSystem', `创建下载目录失败: ${ioError(error)}`); });
+  // The part is a sibling. A failed rename must not turn into a non-atomic
+  // overwrite of an existing note or database (e.g. a locked file on Windows).
   try { await fs.rename(part, dest); }
-  catch {
-    await fs.copyFile(part, dest).catch(error => { throw new CloudStorageError('FileSystem', `保存下载文件失败: ${ioError(error)}`); });
-    await Promise.allSettled([fs.unlink(part)]);
-  }
+  catch (error) { throw new CloudStorageError('FileSystem', `保存下载文件失败: ${ioError(error)}`); }
 }

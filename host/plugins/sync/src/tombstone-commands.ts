@@ -9,6 +9,10 @@ import type { AsyncTombstoneWriter } from './tombstone-needs.ts';
 import { enforceRecordUploadEncryptionPolicyForConfig } from './upload-policy.ts';
 import { createPayloadCodec } from './payload.ts';
 import { markBlobDeleted, markAssetDeleted } from './file-deletions.ts';
+import { retainedNoteAssetKeys } from './note-assets.ts';
+import { fs } from './local-runtime.ts';
+import { referencedBlobHashes } from '../repository/blob-file-refs.ts';
+import { sanitizeAssetKey } from './asset-filenames.ts';
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 export function acquireTombstonePermit(limiter: SyncGlobalLimiter): SyncMutationPermit {
@@ -34,8 +38,19 @@ async function markDeletedCommand(
     const codec = await createPayloadCodec(ctx.secrets.backup, config.encryptionPassword);
     try {
       const options = { deviceId, codec, tombstones, logger: ctx.logger('sync') };
-      if (kind === 'blob') await markBlobDeleted(storage, key, path, size, options);
-      else await markAssetDeleted(storage, key, size, options);
+      if (kind === 'blob') {
+        if (fs.existsSync(ctx.storage.pathOf('vfs'))
+          && referencedBlobHashes(ctx.storage.database('vfs'), [key.toLowerCase()]).size) {
+          throw new Error('学习资料或历史记录仍在引用此附件，已保留原件。');
+        }
+        await markBlobDeleted(storage, key, path, size, options);
+      } else {
+        const canonical = sanitizeAssetKey(key);
+        if (canonical?.startsWith('active/notes_assets/') && retainedNoteAssetKeys(ctx).has(canonical)) {
+          throw new Error('笔记、历史版本或可撤销的操作仍在使用此附件，请先保留原件。');
+        }
+        await markAssetDeleted(storage, key, size, options);
+      }
     } catch (error) { throw new CommandError(`标记${kind === 'blob' ? ' blob ' : '资产'}删除失败: ${message(error)}`); }
     finally { codec.dispose(); }
   } finally { permit.release(); }

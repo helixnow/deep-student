@@ -276,6 +276,10 @@ describe('Native Chat V2 Timeline Bridge & Safe Scratch Workspace', () => {
         rootPath: workspaceDir,
         prompt: 'Fix the parser bug with full workspace context',
         userPrompt: 'Fix the parser bug',
+        contextRefs: [
+          { typeId: 'selection', resourceId: 'res_quote', hash: 'v1', displayName: '讲义.pdf · 17' },
+          { typeId: 'skill', resourceId: 'res_private', hash: 'private' },
+        ],
         timelineMode: 'native_chat',
         userMessageId,
         assistantMessageId,
@@ -297,6 +301,22 @@ describe('Native Chat V2 Timeline Bridge & Safe Scratch Workspace', () => {
 
       const userMsg = messages[0]!;
       expect(userMsg.role).toBe('user');
+      expect(userMsg._meta?.contextSnapshot?.userRefs).toEqual([
+        { typeId: 'selection', resourceId: 'res_quote', hash: 'v1', displayName: '讲义.pdf · 17' },
+      ]);
+      // Neither an unrelated session nor a reply masquerading as a user turn may own this snapshot.
+      for (const [otherSession, userId, replyId] of [
+        ['other-course', userMessageId, 'foreign-reply'],
+        [sessionId, assistantMessageId, 'conflicting-reply'],
+        ['other-course', 'foreign-user', assistantMessageId],
+      ] as const) {
+        await expect(host.ctx.agentMesh.startTurn({
+          chatSessionId: otherSession, agentId: 'codex', rootPath: workspaceDir, prompt: 'another prompt',
+          timelineMode: 'native_chat', userMessageId: userId, assistantMessageId: replyId,
+        })).rejects.toThrow('AGENT_MESH_MESSAGE_MISMATCH');
+      }
+      expect(host.ctx.chatSession.getSessionMessages('other-course')).toHaveLength(0);
+      expect(host.ctx.chatSession.getSessionMessages(sessionId)).toHaveLength(2);
       const userBlocks = host.ctx.chatSession.getMessageBlocks(userMessageId);
       expect(userBlocks).toHaveLength(1);
       expect(userBlocks[0]?.type).toBe('content');

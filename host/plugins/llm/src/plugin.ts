@@ -5,7 +5,7 @@ import type {} from '../../../platform/settings/api.ts';
 import type {} from '../../../platform/secrets/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import type {
-  ApiConfig__De, ModelAssignments__De, ModelProfile__De, VendorConfig__De,
+  ApiConfig__De, VendorConfig__De,
 } from '../api.ts';
 import type { EstimateTokensRequest } from '../../../../contracts/ipc/generated/L02-llm-manager.ts';
 import { LlmControl } from './control.ts';
@@ -76,6 +76,9 @@ import type {
   ImportExternalLlmConfigsCommandArgs,
   ProbeExternalLlmCandidateModelsCommandArgs,
   ProbeGatewayProtocolsCommandArgs,
+  ByokResumeVendor,
+  SaveModelAssignmentsCommandArgs,
+  SaveModelProfilesCommandArgs,
   ScanExternalLlmConfigsCommandArgs,
   TestApiConnectionCommandArgs,
   TestDeepseekCapabilityCommandArgs,
@@ -388,9 +391,22 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
         }
       });
 
-      ctx.commands.register<{ profiles: ModelProfile__De[] }, void>('save_model_profiles', async ({ profiles }) => {
+      const saveForCurrentVendor = (expected: ByokResumeVendor | undefined, save: () => Promise<void>) => {
+        if (!expected) return save();
+        return store.withVendorWrite(async () => {
+          // Public reads mask every configured key. Only compare it in the host.
+          const current = (await store.vendorConfigsForRuntime()).find(v => v.id === expected.id);
+          if (!current?.apiKey || current.apiKey !== expected.apiKey ||
+              current.baseUrl !== expected.baseUrl || current.authMode === 'openai_codex_oauth') {
+            throw new CommandError(AppError.conflict('Provider changed during setup'));
+          }
+          await save();
+        });
+      };
+
+      ctx.commands.register<SaveModelProfilesCommandArgs, void>('save_model_profiles', async ({ profiles, resumeVendor }) => {
         try {
-          await store.saveModelProfiles(profiles.map(modelProfileFromDe));
+          await saveForCurrentVendor(resumeVendor, () => store.saveModelProfiles(profiles.map(modelProfileFromDe)));
         } catch (error) {
           throwAppError(error);
         }
@@ -404,9 +420,9 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
         }
       });
 
-      ctx.commands.register<{ assignments: ModelAssignments__De }, void>('save_model_assignments', async ({ assignments }) => {
+      ctx.commands.register<SaveModelAssignmentsCommandArgs, void>('save_model_assignments', async ({ assignments, resumeVendor }) => {
         try {
-          await store.saveModelAssignments(modelAssignmentsFromDe(assignments));
+          await saveForCurrentVendor(resumeVendor, () => store.saveModelAssignments(modelAssignmentsFromDe(assignments)));
         } catch (error) {
           throwAppError(error);
         }

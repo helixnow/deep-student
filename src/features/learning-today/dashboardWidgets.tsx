@@ -12,7 +12,7 @@ const CardsDueWidget: React.FC<DashboardWidgetProps> = ({ today }) => {
     <ActionCard
       icon={<Cards size={18} />}
       label={t('today_center.cards_due', { defaultValue: '到期卡片' })}
-      count={today.cardsDue}
+      count={today.unavailable?.includes('cards') && !today.cardsDue ? null : today.cardsDue}
       hint={t('today_center.go')}
       highlight={today.cardsDue > 0}
       onClick={() => openTodayReviewTarget('cards')}
@@ -26,7 +26,7 @@ const MistakesDueWidget: React.FC<DashboardWidgetProps> = ({ today }) => {
     <ActionCard
       icon={<WarningDiamond size={18} />}
       label={t('today_center.mistakes_due', { defaultValue: '错题复习' })}
-      count={today.mistakesDue}
+      count={today.unavailable?.includes('mistakes') && !today.mistakesDue ? null : today.mistakesDue}
       hint={t('today_center.go')}
       highlight={today.mistakesDue > 0}
       onClick={() => openTodayReviewTarget('mistakes')}
@@ -40,7 +40,7 @@ const NotesDueWidget: React.FC<DashboardWidgetProps> = ({ today }) => {
     <ActionCard
       icon={<Notebook size={18} />}
       label={t('today_center.notes_due', { defaultValue: '待复习笔记' })}
-      count={today.notesDue}
+      count={today.unavailable?.includes('notes') && !today.notesDue ? null : today.notesDue}
       hint={t('today_center.go')}
       highlight={today.notesDue > 0}
       onClick={() => openTodayReviewTarget('notes')}

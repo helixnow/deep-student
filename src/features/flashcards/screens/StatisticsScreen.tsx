@@ -30,7 +30,6 @@ import {
   computeCurrentStreak,
   useReviewActivity,
 } from '../hooks/useReviewActivity';
-import { useCountUp } from '../hooks/useCountUp';
 import { MemoryCurvePanel } from '../components/MemoryCurvePanel';
 import { RetentionInsightsPanel } from '../components/RetentionInsightsPanel';
 import { ReviewHeatmap } from '../components/ReviewHeatmap';
@@ -41,8 +40,7 @@ import { useFlashcardsMobileChrome } from '../useFlashcardsMobileChrome';
 const DAILY_WINDOW_DAYS = 14;
 
 const MetricValue: React.FC<{ value: number }> = ({ value }) => {
-  const display = useCountUp(value);
-  return <>{display}</>;
+  return <>{value}</>;
 };
 
 interface DonutSegment {
@@ -209,9 +207,9 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
   );
   const bestStreak = useMemo(() => computeBestStreak(activeDays), [activeDays]);
 
+  const logicalTodayKey = formatLogicalDateKey(new Date(), dayRolloverHour);
   const dailyBars = useMemo(() => {
     const bars: Array<{ key: string; label: string; count: number; isToday: boolean }> = [];
-    const logicalTodayKey = formatLogicalDateKey(new Date(), dayRolloverHour);
     for (let offset = DAILY_WINDOW_DAYS - 1; offset >= 0; offset -= 1) {
       const key = shiftLocalDateKey(logicalTodayKey, -offset);
       const dayNumber = Number.parseInt(key.slice(8, 10), 10);
@@ -223,7 +221,7 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
       });
     }
     return bars;
-  }, [activity.dayCounts, dayRolloverHour]);
+  }, [activity.dayCounts, logicalTodayKey]);
   const dailyMax = Math.max(1, ...dailyBars.map((bar) => bar.count));
   const forecast = activity.scheduledForecast;
   const forecastMax = Math.max(1, ...(forecast ?? []).map(({ count }) => count));
@@ -369,7 +367,7 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
             <dl className="wb-fcx-metrics mt-3" data-split={metrics.length === 10}>
               {metrics.map((metric) => (
                 <div key={metric.key} className="wb-fcx-metric">
-                  <dt>{metric.label}</dt>
+                  <dt className="!whitespace-normal [overflow-wrap:anywhere]">{metric.label}</dt>
                   <dd><MetricValue value={metric.value} /></dd>
                 </div>
               ))}
@@ -421,7 +419,7 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
                   <p className="wb-fcx-note">{activityNote}</p>
                 ) : (
                   <>
-                    <ReviewHeatmap dayCounts={activity.dayCounts} />
+                    <ReviewHeatmap dayCounts={activity.dayCounts} logicalTodayKey={logicalTodayKey} />
                     {activity.truncated ? (
                       <p className="wb-fcx-footnote">
                         {t('stats.activity.truncated', {

@@ -5,7 +5,7 @@
 import i18n from '@/i18n';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import type { CanvasEditOperation } from '@/features/notes/hooks/useAIEditState';
-import { getNoteAIEditControl } from '@/features/notes/aiEditControlRegistry';
+import { getNoteAIEditControl } from '@/shared/notes/aiEditControlRegistry';
 import type { GenerativeActionDefinition } from '../types';
 import {
   createCanvasEditRequestId,
@@ -49,9 +49,10 @@ export function createNotesEditActionHandlers(
       riskLevel: 'low',
       skipPreExecuteConfirm: true,
       handler: async () => {
+        const requestId = createCanvasEditRequestId('gen-ui-note');
         const result = dispatchCanvasAIEditRequest(
           {
-            requestId: createCanvasEditRequestId('gen-ui-note'),
+            requestId,
             noteId: suggestion.noteId,
             targetWindowId: suggestion.targetWindowId,
             operation: suggestion.operation,
@@ -81,11 +82,10 @@ export function createNotesEditActionHandlers(
         return {
           undo: async () => {
             const control = getNoteAIEditControl(suggestion.noteId);
-            if (!control) return;
-            if (control.hasPendingSuggestion()) {
-              await control.rejectPendingSuggestion();
-            } else {
-              await control.rollbackLatestCheckpoint();
+            if (!(await control?.undoSuggestion?.(requestId))) {
+              throw new Error(String(i18n.t('generativeUi:notes.edit_undo_unavailable', {
+                defaultValue: '无法从此卡片撤销，请打开原笔记检查建议和编辑记录。',
+              })));
             }
           },
         };

@@ -3,12 +3,13 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DstuNode } from '@/dstu';
 
-const { search } = vi.hoisted(() => ({
+const { search, getContent } = vi.hoisted(() => ({
   search: vi.fn(),
+  getContent: vi.fn(),
 }));
 
 vi.mock('@/dstu', () => ({
-  dstu: { search },
+  dstu: { search, getContent },
 }));
 
 import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
@@ -30,6 +31,74 @@ function node(overrides: Partial<DstuNode> = {}): DstuNode {
 describe('NotesSearchOverlay', () => {
   beforeEach(() => {
     search.mockReset();
+    getContent.mockReset();
+  });
+
+  it('loads one note only when requested and opens a specific literal hit via keyboard', async () => {
+    const hit = node({ metadata: { snippet: 'first <b>a.b</b>' } });
+    search.mockResolvedValue({ ok: true, value: [hit] });
+    getContent.mockResolvedValue({ ok: true, value: 'first a.b\nnot aab\nsecond **A.B** here' });
+    const open = vi.fn();
+    render(<NotesSearchOverlay open resources={[hit]} onClose={vi.fn()} onOpenResource={open}
+      initialMode="full-text" initialQuery="a.b" searchDebounceMs={0} />);
+    const toggle = await screen.findByRole('button', { name: 'Show matches in this note' });
+    expect(getContent).not.toHaveBeenCalled();
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'ArrowDown', altKey: true });
+    expect(toggle).toHaveFocus();
+    const second = await screen.findByRole('button', { name: /second.*A\.B.*here/ });
+    expect(getContent).toHaveBeenCalledWith(hit.path);
+    expect(getContent).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(toggle, { key: 'ArrowDown' });
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    expect(second).toHaveFocus();
+    fireEvent.click(second);
+    expect(open).toHaveBeenCalledWith(hit, { mode: 'full-text', query: 'a.b',
+      match: { index: 1, before: 'second ', after: ' here' } });
+  });
+
+  it('drops late preview responses after changing query and leaves ordinary opening available on error', async () => {
+    const hit = node();
+    search.mockResolvedValue({ ok: true, value: [hit] });
+    let reply!: (value: unknown) => void;
+    getContent.mockReturnValueOnce(new Promise(resolve => { reply = resolve; }))
+      .mockResolvedValueOnce({ ok: false, error: 'offline' });
+    const open = vi.fn();
+    render(<NotesSearchOverlay open resources={[hit]} onClose={vi.fn()} onOpenResource={open}
+      initialMode="full-text" initialQuery="late" searchDebounceMs={0} />);
+    const toggle = () => screen.findByRole('button', { name: 'Show matches in this note' });
+    fireEvent.click(await toggle());
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'new' } });
+    fireEvent.click(await toggle());
+    expect(await screen.findByText(/Preview unavailable/)).toBeVisible();
+    await act(async () => { reply({ ok: true, value: 'late arrival' }); });
+    expect(screen.queryByText(/arrival/)).toBeNull();
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' });
+    expect(await toggle()).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(screen.getByRole('option'));
+    expect(open).toHaveBeenCalledWith(hit, { mode: 'full-text', query: 'new' });
+  });
+
+  it('paginates occurrences without fetching the note again and collapses before Android back closes search', async () => {
+    const hit = node();
+    search.mockResolvedValue({ ok: true, value: [hit] });
+    getContent.mockResolvedValue({ ok: true, value: Array.from({ length: 7 }, (_, i) => `line${i + 1} cat`).join('\n') });
+    const onClose = vi.fn();
+    render(<NotesSearchOverlay open resources={[hit]} onClose={onClose} onOpenResource={vi.fn()}
+      initialMode="full-text" initialQuery="cat" searchDebounceMs={0} />);
+    const region = screen.getByRole('region', { name: 'Search notes' });
+    Object.defineProperty(region, 'getClientRects', { value: () => [{ width: 360, height: 420 }] });
+    const toggle = await screen.findByRole('button', { name: 'Show matches in this note' });
+    fireEvent.click(toggle);
+    const more = await screen.findByRole('button', { name: 'Load more results' });
+    expect(screen.queryByText(/line7/)).toBeNull();
+    fireEvent.click(more);
+    expect(screen.getByText(/line7/)).toBeVisible();
+    expect(getContent).toHaveBeenCalledTimes(1);
+    act(() => { expect(handleAndroidBack()).toBe(true); });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(onClose).not.toHaveBeenCalled();
+    act(() => { expect(handleAndroidBack()).toBe(true); });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it('quick-opens only passed workspace resources without issuing a DSTU search', async () => {

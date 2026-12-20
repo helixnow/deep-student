@@ -3,7 +3,7 @@ import type { EngineChange } from '../src/change-payload.ts';
 import { serializeSyncChange } from '../src/change-payload.ts';
 import { mergeField, fieldMergeColumnsForTable } from '../src/field-merge.ts';
 import { ClockDriftSuspectedError, SyncError } from '../src/errors.ts';
-import { syncClassificationRegistry } from '../src/classification.ts';
+import { isProtectedSyncTable, syncClassificationRegistry } from '../src/classification.ts';
 import { MAX_DRIFT_MS } from '../src/hlc.ts';
 import { isJsonFloat, isJsonObject, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
 import { compareLwwTimestamps, lwwDevicePair, lwwTimestampMillis, timestampValueToLwwString } from '../src/lww.ts';
@@ -48,6 +48,50 @@ import {
   suppressEchoChangeLog,
 } from './apply-shared.ts';
 import { createHasherSync } from '../../../platform/crypto/sync.ts';
+
+export const PENDING_NOTE_HISTORY = '正在等待笔记冲突的处理结果，暂存版本历史';
+export const PENDING_CARD_REVIEW = '正在等待记忆卡的删除冲突处理结果，卡片 ID ';
+export const PENDING_CASCADE = '正在等待上级记录的删除冲突处理结果，记录 ';
+
+/** A staged child belongs to a visible conflict. Until that generation is
+ * resolved it cannot be retried or discarded as a failed, independent row. */
+export function pendingOwnerDecisions(db: SqlExecutor) {
+  if (!tableHasColumn(db, '__sync_quarantine', 'error') || !tableExists(db, '__sync_conflicts')) {
+    return { sql: 'SELECT NULL WHERE 0', params: [] as string[] };
+  }
+  return { sql: `SELECT q.id FROM __sync_quarantine q
+    WHERE q.table_name='note_document_revisions' AND q.error=?1
+      AND EXISTS (SELECT 1 FROM __sync_conflicts c WHERE c.table_name='notes' AND c.resolved_at IS NULL
+        AND c.record_id=CASE WHEN json_valid(q.payload_json) THEN json_extract(q.payload_json,'$.data.note_id') END)
+    OR EXISTS (SELECT 1 FROM __sync_conflicts c WHERE c.table_name='anki_cards' AND c.resolved_at IS NULL
+        AND q.error=?2 || c.record_id)
+    OR EXISTS (SELECT 1 FROM __sync_conflicts c WHERE c.resolved_at IS NULL
+        AND q.error=?3 || c.table_name || ':' || c.record_id)`, params: [PENDING_NOTE_HISTORY, PENDING_CARD_REVIEW, PENDING_CASCADE] };
+}
+
+export function pendingOwnerDecisionCount(db: SqlExecutor): number {
+  const { sql, params } = pendingOwnerDecisions(db);
+  return Number(db.pluck(`SELECT COUNT(*) FROM (${sql})`, params) ?? 0);
+}
+
+export function clearMatchingQuarantine(db: SqlExecutor, change: EngineChange): number {
+  try {
+    return db.run(
+      `DELETE FROM __sync_quarantine
+       WHERE source_device_id=?1 AND source_seq=?2
+         AND table_name=?3 AND record_id=?4 AND operation=?5`,
+      [
+        sourceDeviceForQuarantine(change),
+        sourceSeqForQuarantine(change),
+        change.table_name,
+        change.record_id,
+        change.operation.toUpperCase(),
+      ],
+    ).changes;
+  } catch (error) {
+    databaseError(`完成隔离区重放状态迁移失败: ${message(error)}`);
+  }
+}
 
 export function ensureQuarantineTable(db: SqlExecutor): void {
   try {
@@ -125,6 +169,7 @@ export function quarantineBaseline(
   change: EngineChange,
 ): [string | null, string] {
   let baseline: DbJson = null;
+  if (isProtectedSyncTable(change.database_name, change.table_name)) return [null, stableSyncValueHash(null)];
   try {
     const pk = primaryKeyColumns(db, change.table_name);
     const first = pk[0];

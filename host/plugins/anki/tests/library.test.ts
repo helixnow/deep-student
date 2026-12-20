@@ -162,6 +162,30 @@ describe('卡片库读取（真实 mistakes 库）', () => {
     });
   });
 
+  it('reads the same task source as the library by card ID even beyond the first page', async () => {
+    const cardId = seedCard({ id: 'card-000' });
+    const sourceRef = { kind: 'resource', id: 'file_bio', page: 17, quote: 'NADPH' };
+    db.run('UPDATE document_tasks SET anki_generation_options_json = ? WHERE id = ?', [
+      JSON.stringify({ source_ref: sourceRef }), 'task-card-000',
+    ]);
+    db.run(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+            INSERT INTO anki_cards (id, task_id, front, back)
+            SELECT printf('card-%03d', n), 'task-card-000', 'front', 'other answer ' || n FROM seq`);
+    const page = await env.host.invoke<{ items: AnkiLibraryCard[] }>('list_anki_library_cards', {
+      request: { page: 2, pageSize: 200, search: 'front' },
+    });
+    expect(page.items).toMatchObject([{ id: cardId, sourceRef }]);
+    const detail = await env.host.invoke<AnkiLibraryCard>('get_anki_library_card_content', { cardId });
+    expect(detail).toMatchObject({ id: cardId, sourceRef, back: 'back' });
+  });
+
+  it('keeps legacy card content readable if the task options are malformed', async () => {
+    const cardId = seedCard();
+    db.run("UPDATE document_tasks SET anki_generation_options_json = '{' WHERE id = 'task-card-1'");
+    const detail = await env.host.invoke<AnkiLibraryCard>('get_anki_library_card_content', { cardId });
+    expect(detail).toMatchObject({ id: cardId, sourceRef: null, front: 'front', back: 'back' });
+  });
+
   it('merges the FSRS state and computes isDue against the current clock', async () => {
     seedCard();
     db.run(

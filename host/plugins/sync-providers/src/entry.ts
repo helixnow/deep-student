@@ -9,6 +9,9 @@
 
 import type { CryptoService } from '../../../platform/crypto/api.ts';
 import type { FilesService } from '../../../platform/files/api.ts';
+import {
+  claimCloudTransfer, releaseCloudTransfer, releaseUnclaimedCloudTransfers,
+} from '../../../platform/files/cloud-transfer.ts';
 import type { HttpService } from '../../../platform/http/api.ts';
 import type { BackupCrypto } from '../../../platform/secrets/api.ts';
 import {
@@ -38,6 +41,8 @@ import {
   FTP_UNSUPPORTED_ON_ANDROID_MESSAGE,
   configErrorToAppError,
   configRoot,
+  cloudTargetLocation,
+  CloudConfigAccessError,
   platformCapabilityError,
   providerKey,
   s3EnabledForCapabilities,
@@ -49,6 +54,7 @@ import { setFilesLookup } from './files.ts';
 import { setCryptoLookup } from './hashing.ts';
 import { setHttpLookup } from './http.ts';
 import { setDefaultLogSink } from './logging.ts';
+import { assertRecoveryBinding, runRecoverObjectCommand, stageCloudImport, validateRecoveryObjectKey } from './recover_object.ts';
 import { CloudSyncManager } from './sync_manager.ts';
 import { clearCancelToken, clearStatusHook, isSyncCancelled, setCancelToken, setStatusHook } from './traits.ts';
 import { WebDavStorage } from './webdav.ts';
@@ -142,10 +148,19 @@ export async function applySyncProviders(
   ctx.provide(syncProviderService.name, providerServiceFor(createStorage));
 
   const backup: BackupCrypto = ctx.secrets.backup;
+  const cloudLog = ctx.logger('dstu_sync::cloud_storage');
+  ctx.effect(() => () => releaseUnclaimedCloudTransfers(ctx.app.dataDir));
 
-  const hydrate = async (config: RuntimeCloudStorageConfig): Promise<RuntimeCloudStorageConfig> => {
+  const hydrate = async (config: RuntimeCloudStorageConfig, expectedGeneration?: bigint): Promise<RuntimeCloudStorageConfig> => {
     const backupService = (ctx.reflect.get('mobileSyncGovernance', false) ?? ctx.reflect.get('backup', false)) as typeof ctx.backup | undefined;
-    if (backupService) await backupService.hydrateCloudConfig(config);
+    try {
+      if (backupService) await backupService.hydrateCloudConfig(config, expectedGeneration);
+    } catch (error) {
+      if (error instanceof CloudConfigAccessError) {
+        throw new CloudStorageError('Conflict', error.message, { code: error.code });
+      }
+      throw error;
+    }
     return config;
   };
 
@@ -264,6 +279,34 @@ export async function applySyncProviders(
     return manager.listVersions();
   });
 
+  ctx.commands.register<{ config: RuntimeCloudStorageConfig; objectKey: string }>(
+    'cloud_sync_recover_object', async ({ config, objectKey }) => {
+      validateRecoveryObjectKey(objectKey);
+      const requested = cloudTargetLocation(config);
+      const credentials = ctx.secrets.openStore(ctx.app.dataDir);
+      const generation = await credentials.cloudCredentialsActiveGeneration();
+      const hydrated = await hydrate(config);
+      const confirm = async (current: RuntimeCloudStorageConfig) =>
+        assertRecoveryBinding(requested, current, generation, await credentials.cloudCredentialsActiveGeneration());
+      await confirm(hydrated);
+      return stageCloudImport(ctx.app.dataDir, cloudLog, (_, destination) =>
+        withOperation('restore', async operationId => runRecoverObjectCommand({
+          manager: await managerFor(hydrated),
+          backup,
+          objectKey,
+          destination,
+          confirmBinding: async () => confirm(await hydrate({ ...hydrated })),
+          encryptionPassword: hydrated.encryptionPassword,
+          operationId,
+          progress,
+          log: cloudLog,
+        })));
+    },
+  );
+
+  ctx.commands.register<{ path: string }>('cloud_sync_release_transfer', ({ path }) =>
+    releaseCloudTransfer(ctx.app.dataDir, path));
+
   ctx.commands.register<{
     config: RuntimeCloudStorageConfig;
     zipPath: string;
@@ -272,22 +315,25 @@ export async function applySyncProviders(
     recoveryKind?: string | null;
   }>('cloud_sync_upload', async ({ config, zipPath, appVersion, note, recoveryKind }) => {
     // Rust order: hydrate → acquire → create_storage/manager → encryption policy.
-    const hydrated = await hydrate(config);
-    return withOperation('backup', async operationId => {
-      const manager = await managerFor(hydrated);
-      return runUploadCommand({
-        manager,
-        backup,
-        sourcePath: zipPath,
-        appVersion,
-        note,
-        recoveryKind,
-        encryptionPassword: hydrated.encryptionPassword,
-        operationId,
-        progress,
-        log: ctx.logger('dstu_sync::cloud_storage'),
+    const transfer = claimCloudTransfer(ctx.app.dataDir, zipPath, 'upload');
+    try {
+      const hydrated = await hydrate(config, transfer?.generation);
+      return await withOperation('backup', async operationId => {
+        const manager = await managerFor(hydrated);
+        return runUploadCommand({
+          manager,
+          backup,
+          sourcePath: zipPath,
+          appVersion,
+          note,
+          recoveryKind,
+          encryptionPassword: hydrated.encryptionPassword,
+          operationId,
+          progress,
+          log: cloudLog,
+        });
       });
-    });
+    } finally { await transfer?.release(); }
   });
 
   ctx.commands.register<{
@@ -295,22 +341,26 @@ export async function applySyncProviders(
     versionId?: string | null;
     localDir: string;
     allowPlaintextHistory?: boolean | null;
-  }>('cloud_sync_download', async ({ config, versionId, localDir, allowPlaintextHistory }) => {
+    forImport?: boolean;
+  }>('cloud_sync_download', async ({ config, versionId, localDir, allowPlaintextHistory, forImport }) => {
     const hydrated = await hydrate(config);
-    return withOperation('restore', async operationId => {
-      const manager = await managerFor(hydrated);
-      return runDownloadCommand({
-        manager,
-        backup,
-        versionId,
-        localDir,
-        allowPlaintextHistory,
-        encryptionPassword: hydrated.encryptionPassword,
-        operationId,
-        progress,
-        log: ctx.logger('dstu_sync::cloud_storage'),
+    const download = (directory: string, importDestination?: string) =>
+      withOperation('restore', async operationId => {
+        const manager = await managerFor(hydrated);
+        return runDownloadCommand({
+          manager,
+          backup,
+          versionId,
+          localDir: directory,
+          importDestination,
+          allowPlaintextHistory,
+          encryptionPassword: hydrated.encryptionPassword,
+          operationId,
+          progress,
+          log: cloudLog,
+        });
       });
-    });
+    return forImport === true ? stageCloudImport(ctx.app.dataDir, cloudLog, download) : download(localDir);
   });
 
   ctx.commands.register<{ config: RuntimeCloudStorageConfig; versionId: string }>('cloud_sync_delete_version', async ({ config, versionId }) => {

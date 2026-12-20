@@ -522,6 +522,13 @@ export function isDueToday(item: TodoItem): boolean {
 // 重复规则：下次出现预览（与后端 step_due_date/compute_next_due_date 语义一致）
 // ============================================================================
 
+export function firstWorkday(date: string): string {
+  const start = parseLocalDate(date);
+  if (!start) return date;
+  const day = start.getDay();
+  return day === 0 || day === 6 ? formatLocalDate(addDays(start, day === 6 ? 2 : 1)) : date;
+}
+
 function parseLocalDate(s: string): Date | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
   if (!m) return null;
@@ -610,6 +617,10 @@ export function nextRepeatOccurrence(
 ): string | null {
   const from = parseLocalDate(fromDate);
   if (!from) return null;
+  // 过期补齐跨过二月时保留原月内日，和宿主的滚动逻辑一致。
+  if (rule.freq === 'monthly' && !rule.byMonthDay?.length && from.getDate() > 28) {
+    rule = { ...rule, byMonthDay: [from.getDate()] };
+  }
   let next = stepRepeatDate(from, rule);
   let guard = 0;
   while (next && formatLocalDate(next) < today) {

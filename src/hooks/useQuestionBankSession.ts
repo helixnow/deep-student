@@ -10,6 +10,7 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { onLearningSync } from '@/events/learningSync';
 import {
   type Question,
   type QuestionBankStats,
@@ -29,6 +30,7 @@ import {
 // Store 侧类型（snake_case，与 Rust 序列化一致）
 export interface StoreQuestion {
   id: string;
+  updated_at?: string;
   card_id?: string;
   question_label?: string;
   content: string;
@@ -171,6 +173,7 @@ interface UseQuestionBankSessionOptions {
 interface UseQuestionBankSessionReturn {
   /** 本 hook 实例的稳定归属键；同一 examId 的两个保活实例也不会共享进度。 */
   practiceSessionOwner: PracticeSessionOwner | null;
+  questionMap: ReadonlyMap<string, StoreQuestion>;
   questions: Question[];
   currentQuestion: Question | null;
   currentIndex: number;
@@ -272,7 +275,8 @@ export function useQuestionBankSession({
   // 提交防重入：isSubmitting state 在同一帧内读到的是旧值，连点会触发双提交
   const submitInFlightRef = useRef(false);
   // 每题最近一次提交 id（本会话内）：自评改判时传给后端定位要改判的提交
-  const lastSubmissionIdsRef = useRef<Map<string, string>>(new Map());
+  const lastSubmissionIdsRef = useRef(new Map<string, { id: string; attemptedAt?: string }>());
+  const syncRefreshPending = useRef(false);
   examIdRef.current = examId;
   currentQuestionIdRef.current = currentQuestionId;
   localOrderRef.current = localOrder;
@@ -339,19 +343,20 @@ export function useQuestionBankSession({
   }, []);
 
   // ========== 加载题目 ==========
-  const loadQuestionsImpl = useCallback(async () => {
+  const loadQuestionsImpl = useCallback(async (background = false) => {
     const currentExamId = examIdRef.current;
     if (!currentExamId) return;
     const epoch = sessionEpochRef.current;
 
+    syncRefreshPending.current = background;
+    if (background && submitInFlightRef.current) return;
     const requestId = ++loadRequestIdRef.current;
-    setIsLoading(true);
+    if (!background) setIsLoading(true);
     setError(null);
 
     emitExamSheetDebug('info', 'frontend:hook-state', `[Session] loadQuestions: examId=${currentExamId}`, { sessionId: currentExamId });
 
     try {
-      const previousQuestionId = currentQuestionIdRef.current;
       const [result, stats] = await Promise.all([
         fetchAllQuestions(currentExamId, epoch, requestId),
         invoke<StoreStats | null>('qbank_get_stats', { examId: currentExamId }),
@@ -367,6 +372,15 @@ export function useQuestionBankSession({
         order.push(q.id);
       });
 
+      // Keep the position chosen while the request was in flight. A remote
+      // reset or a new attempt retires the earlier self-grading target.
+      const previousQuestionId = currentQuestionIdRef.current;
+      for (const [id, submitted] of lastSubmissionIdsRef.current) {
+        const question = questionsMap.get(id);
+        if (!question?.attempt_count || question.last_attempt_at !== submitted.attemptedAt) {
+          lastSubmissionIdsRef.current.delete(id);
+        }
+      }
       setLocalQuestions(questionsMap);
       setLocalOrder(order);
       setLocalStats(stats);
@@ -390,6 +404,7 @@ export function useQuestionBankSession({
       throw err instanceof Error ? err : new Error(String(err));
     } finally {
       if (loadRequestIdRef.current === requestId && sessionEpochRef.current === epoch) {
+        syncRefreshPending.current = false;
         setIsLoading(false);
       }
     }
@@ -399,11 +414,17 @@ export function useQuestionBankSession({
     await loadQuestionsImpl();
   }, [loadQuestionsImpl]);
 
+  const refreshSyncedQuestions = useCallback(() => {
+    void loadQuestionsImpl(true).catch(() => { /* The view shows the load error. */ });
+  }, [loadQuestionsImpl]);
+  useEffect(() => examId ? onLearningSync(refreshSyncedQuestions) : undefined, [examId, refreshSyncedQuestions]);
+
   // 初始加载
   useEffect(() => {
     sessionEpochRef.current += 1;
     const epoch = sessionEpochRef.current;
     lastSubmissionIdsRef.current.clear();
+    syncRefreshPending.current = false;
     submitInFlightRef.current = false;
     setIsSubmitting(false);
     setIsLoading(false);
@@ -530,6 +551,9 @@ export function useQuestionBankSession({
       throw new Error('Submission already in flight');
     }
     submitInFlightRef.current = true;
+    // Reject a sync read that started before this submission. Once the
+    // submission settles, a single fresh read includes both sets of changes.
+    if (syncRefreshPending.current) loadRequestIdRef.current += 1;
     const epoch = sessionEpochRef.current;
     const currentExamId = examIdRef.current;
     setIsSubmitting(true);
@@ -537,7 +561,7 @@ export function useQuestionBankSession({
       // 自评改判：该题最近一次提交出自本会话时带上其 id，后端对该提交改判
       // 而非新插作答记录，避免"我答对了/我答错了"把 attempt_count 双计。
       const regradeSubmissionId = isCorrectOverride !== undefined
-        ? lastSubmissionIdsRef.current.get(questionId) ?? null
+        ? lastSubmissionIdsRef.current.get(questionId)?.id ?? null
         : null;
       const result = await invoke<SubmitAnswerResult>('qbank_submit_answer', {
         request: {
@@ -559,7 +583,9 @@ export function useQuestionBankSession({
         return next;
       });
       setLocalStats(result.updated_stats);
-      lastSubmissionIdsRef.current.set(questionId, result.submission_id);
+      lastSubmissionIdsRef.current.set(questionId, {
+        id: result.submission_id, attemptedAt: result.updated_question.last_attempt_at,
+      });
 
       return {
         isCorrect: result.is_correct,
@@ -580,9 +606,10 @@ export function useQuestionBankSession({
       if (sessionEpochRef.current === epoch && examIdRef.current === currentExamId) {
         submitInFlightRef.current = false;
         setIsSubmitting(false);
+        if (syncRefreshPending.current) refreshSyncedQuestions();
       }
     }
-  }, []);
+  }, [refreshSyncedQuestions]);
 
   // ========== 标记正确/错误 ==========
   const markCorrect = useCallback(async (questionId: string, isCorrect: boolean): Promise<SessionSubmitResult> => {
@@ -675,6 +702,7 @@ export function useQuestionBankSession({
 
   return {
     practiceSessionOwner,
+    questionMap: localQuestions,
     questions,
     currentQuestion,
     currentIndex,

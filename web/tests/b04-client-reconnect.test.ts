@@ -15,10 +15,17 @@ class FakeSocket extends EventTarget {
   static instances: FakeSocket[] = [];
   readyState = 0;
   sent: InvokeMessage[] = [];
+  holdIdentity = false;
+  identity?: InvokeMessage;
   onSend?: (message: InvokeMessage) => void;
   constructor(_url: string) { super(); FakeSocket.instances.push(this); }
   send(data: string) {
     const message = JSON.parse(data) as InvokeMessage;
+    if (message.cmd === 'cloud_sync_get_device_id') {
+      this.identity = message;
+      if (!this.holdIdentity) this.result(message.callback, message.error, 'device-web-test');
+      return;
+    }
     this.sent.push(message);
     this.onSend?.(message);
   }
@@ -182,4 +189,66 @@ it('pauses background reconnect and auth probes while navigator.onLine is false,
   window.dispatchEvent(new Event('online'));
   expect(FakeSocket.instances).toHaveLength(3);
   FakeSocket.instances[2]!.open();
+});
+
+it('holds queued commands and subscriptions until the reconnecting socket identifies the original library', () => {
+  const first = FakeSocket.instances[0]!;
+  first.open();
+  listen(60, 160);
+  first.registered(160, 50);
+  first.result(60, 61, 50);
+  first.close();
+  bridge.transport!.send(invoke(62, 'vfs_create_note'));
+  vi.advanceTimersByTime(600);
+  const second = FakeSocket.instances[1]!;
+  second.holdIdentity = true;
+  second.open();
+  expect(second.sent).toEqual([]);
+  const { callback, error } = second.identity!;
+  second.result(callback, error, 'device-web-test');
+  expect(second.sent.map(msg => msg.cmd)).toEqual(['plugin:event|listen', 'vfs_create_note']);
+});
+
+it.each(['device-replacement', null, ''])('blocks writes from an old page after a reconnect to %j', (id) => {
+  const first = FakeSocket.instances[0]!;
+  first.open();
+  listen(70, 170);
+  first.registered(170, 50);
+  first.result(70, 71, 50);
+  first.close();
+  bridge.transport!.send(invoke(72, 'vfs_create_note'));
+  vi.advanceTimersByTime(600);
+  const second = FakeSocket.instances[1]!;
+  second.holdIdentity = true;
+  second.open();
+  const { callback, error } = second.identity!;
+  second.result(callback, error, id);
+  bridge.transport!.send(invoke(74, 'save_setting'));
+  expect(second.sent).toEqual([]);
+  expect(second.readyState).toBe(3);
+  expect(results).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: 'result', callbackId: 73, otherId: 72 }),
+    expect.objectContaining({ type: 'result', callbackId: 75, otherId: 74 }),
+  ]));
+  expect(document.querySelector('#ds-webui-connection-pill[role="alert"] button')).not.toBeNull();
+  window.dispatchEvent(new Event('online'));
+  vi.advanceTimersByTime(30000);
+  expect(FakeSocket.instances).toHaveLength(2);
+});
+
+it('allows recovery on a fresh session with missing sync commands but never replays unverified writes', () => {
+  const first = FakeSocket.instances[0]!;
+  first.holdIdentity = true;
+  first.open();
+  const { callback, error } = first.identity!;
+  first.result(error, callback, 'unknown command');
+  bridge.transport!.send(invoke(80, 'startup_preflight'));
+  expect(first.sent.map(msg => msg.cmd)).toEqual(['startup_preflight']);
+  first.close();
+  bridge.transport!.send(invoke(82, 'vfs_create_note'));
+  vi.advanceTimersByTime(600);
+  const second = FakeSocket.instances[1]!;
+  second.open();
+  expect(second.sent).toEqual([]);
+  expect(results.at(-1)).toMatchObject({ type: 'result', callbackId: 83, otherId: 82 });
 });

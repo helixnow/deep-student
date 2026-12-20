@@ -156,6 +156,7 @@ export class ShellRuntime {
   readonly log: (message: string) => void;
   windows!: WindowManager;
   host!: HostSupervisor;
+  configureMenu?: (payload: unknown) => void;
   private readonly resources = new Map<string, Map<number, Resource>>();
   private readonly channelIndex = new Map<string, number>();
   private readonly browserWebviews = new Map<number, BrowserWebview>();

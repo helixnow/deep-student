@@ -530,6 +530,9 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
                       const rowId = `${dim.dimension}-${dim.modality}`;
                       const isExpanded = expandedRow === rowId;
                       const isConfirmingDelete = confirmingDeleteRow === rowId;
+                      const modality = dim.isMultimodal
+                        ? t('settings:dimension_management.type_multimodal')
+                        : t('settings:dimension_management.type_text');
                       
                       return (
                         <React.Fragment key={rowId}>
@@ -566,8 +569,8 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
                             <TableCell className="py-1 whitespace-nowrap">
                               <span className="text-xs">
                                 {dim.isMultimodal
-                                  ? <span className="px-1.5 py-0.5 rounded bg-primary/10 text-primary border border-primary/20">{t('settings:dimension_management.type_multimodal')}</span>
-                                  : <span className="px-1.5 py-0.5 rounded bg-info/10 text-info border border-info/20">{t('settings:dimension_management.type_text')}</span>}
+                                  ? <span className="px-1.5 py-0.5 rounded bg-primary/10 text-primary border border-primary/20">{modality}</span>
+                                  : <span className="px-1.5 py-0.5 rounded bg-info/10 text-info border border-info/20">{modality}</span>}
                               </span>
                             </TableCell>
                             <TableCell className="py-1 whitespace-nowrap">
@@ -578,7 +581,7 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
                             <TableCell className="py-1 pr-4">
                               <div className={cn(
                                 "flex items-center justify-end gap-0.5 transition-opacity",
-                                (isExpanded || isConfirmingDelete) ? "opacity-100" : "opacity-0 group-hover:opacity-100 [@media(pointer:coarse)]:opacity-100"
+                                (isExpanded || isConfirmingDelete) ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-100"
                               )}>
                                 {!isDefaultDimension(dim) && (
                                   <CommonTooltip content={dim.modelConfigId ? t('settings:dimension_management.set_as_default') : t('settings:dimension_management.bind_model_first')}>
@@ -586,6 +589,7 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
                                       variant="ghost"
                                       size="sm"
                                       onClick={() => handleSetAsDefault(dim)}
+                                      aria-label={`${t('settings:dimension_management.set_as_default')} · ${dim.dimension} · ${modality}`}
                                       disabled={settingDefault || !dim.modelConfigId}
                                       className="text-warning/70 hover:text-warning hover:bg-warning/10 h-6 w-6 p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
                                     >
@@ -598,6 +602,7 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
                                     variant={isExpanded ? "outline" : "ghost"}
                                     size="sm"
                                     onClick={() => handleChangeModel(dim)}
+                                    aria-label={`${t('settings:dimension_management.assign_model')} · ${dim.dimension} · ${modality}`}
                                     className={cn(
                                       "h-6 px-1.5 text-2xs transition-colors [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:px-2.5",
                                       isExpanded ? "bg-primary/10 text-primary hover:bg-primary/20" : "text-muted-foreground hover:text-foreground"
@@ -612,6 +617,7 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
                                     variant="ghost"
                                     size="sm"
                                     onClick={() => handleToggleDeleteConfirm(dim)}
+                                    aria-label={t('settings:a11y.delete_dimension', { dimension: dim.dimension, modality })}
                                     aria-expanded={isConfirmingDelete}
                                     className={cn(
                                       "h-6 w-6 p-0 transition-colors [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11",

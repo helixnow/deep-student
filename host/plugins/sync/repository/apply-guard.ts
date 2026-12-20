@@ -1,19 +1,25 @@
+import { forgetRestoredKey, restoredLocalKeys } from './restored-source.ts';
+import { restoredReplays } from './restored-replays.ts';
 import type { DatabaseHandle, SqlExecutor, SqlParam } from '../../../platform/storage/api.ts';
 import type { EngineChange } from '../src/change-payload.ts';
 import { serializeSyncChange } from '../src/change-payload.ts';
-import { mergeField, fieldMergeColumnsForTable } from '../src/field-merge.ts';
+import { getDefaultProfileMerger, mergeField, fieldMergeColumnsForTable } from '../src/field-merge.ts';
 import { ClockDriftSuspectedError, SyncError } from '../src/errors.ts';
 import { syncClassificationRegistry } from '../src/classification.ts';
 import { MAX_DRIFT_MS } from '../src/hlc.ts';
-import { isJsonFloat, isJsonObject, stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
-import { compareLwwTimestamps, lwwDevicePair, lwwTimestampMillis, timestampValueToLwwString } from '../src/lww.ts';
+import { isJsonFloat, isJsonObject, JsonFloat, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
+import { compareLwwTimestamps, compareTimestamps, lwwDevicePair, lwwTimestampMillis, timestampValueToLwwString } from '../src/lww.ts';
 import { recomputeTodoCompletedPomodorosIfRelevant } from './pomodoro-counts.ts';
 import { snapshotRecordWithData } from './history.ts';
 import { newBatchId, REASON_POLICY_OVERRIDE } from '../src/history.ts';
 import { canonicalizeSyncValueForCompare, getRecordData, recordsSemanticallyEqualForSync, SYNC_FIELD_DELTAS_KEY } from './record-data.ts';
+import { isProtectedSyncTable } from '../src/classification.ts';
 import { saveConflictRecord, ensureConflictTable, localHasUnsyncedChange, resolveOne } from './conflict-resolver.ts';
-import { noteResourceBodyFields } from './conflict-copy.ts';
+import { isNoteSelfReference, noteResourceBodyFields } from './conflict-copy.ts';
+import { markConflictResolved } from './conflicts.ts';
+import { hasInstallationDeck } from './snapshot-scope.ts';
 import {
+  allSafe,
   buildPrimaryKeyPredicate,
   columnDeclaredType,
   ensureTableAllowedAndExists,
@@ -32,6 +38,7 @@ import {
   tableColumnNames,
   tableExists,
   tableHasColumn,
+  tableInfo,
 } from './sqlite-values.ts';
 import {
   type ApplyChangeFailure,
@@ -47,22 +54,29 @@ import {
   releaseApplySavepoint,
   rollbackAndReleaseApplySavepoint,
   setDefaultNoteHistory,
-  suppressEchoChangeLog,
 } from './apply-shared.ts';
-import { applySingleChange, saveOpaqueDeleteUpsertConflict, upsertBlockedByDeleteVersion } from './apply-record.ts';
-import { isIncompleteUpsert, orderedChangesForApply, shouldSkipShadowedIncompleteUpsert } from './apply-order.ts';
+import { applySingleChange, saveOpaqueDeleteUpsertConflict, suppressDownloadedEcho, upsertBlockedByDeleteVersion } from './apply-record.ts';
+import { restoredReviewDeletes } from './review-conflicts.ts';
+import { chatCreationTime, isIncompleteUpsert, orderedChangesForApply, replayUpsertTime,
+  shouldSkipShadowedIncompleteUpsert, withPublishedChatTime } from './apply-order.ts';
 import {
   ensureQuarantineTable,
+  clearMatchingQuarantine,
   isTransientApplyError,
+  PENDING_NOTE_HISTORY,
   quarantineChange,
-  sourceDeviceForQuarantine,
-  sourceSeqForQuarantine,
 } from './apply-quarantine.ts';
 import { collectPendingLocalChangeKeys, pendingLocalKeyMatches, incompleteUpsertsShadowedByDelete, recordApplyFailure } from './apply-batch.ts';
 import { buildForeignKeyChildMap, collectForeignKeyViolationSet, fkBatchCheckTables, validateNoNewFkViolations } from './apply-fk.ts';
-import { changeLogMaxId, recomputeDerivedRefCountsIfRelevant } from './apply-refcounts.ts';
-import { buildDownloadIdAliases, persistIdAliases, remapChangeWithAliases } from './apply-id-aliases.ts';
+import { changeLogMaxId, recomputeDerivedRefCountsIfRelevant, withBlobDeleteGuard } from './apply-refcounts.ts';
+import { persistIdAliases, prepareDownloadAliases, prepareIndependentFileSplit, reconcileQueuedInsightJob, remapChangeWithAliases } from './apply-id-aliases.ts';
 import { v5HeadCommitHoldCheck } from './v5-head-commit.ts';
+import { checkPendingFilePurges, deferFilePurge } from './file-purge-conflict.ts';
+import { checkOfflineImport } from './transfer-guard.ts';
+import { assertNoPendingCascadeEdit } from './cascade-guard.ts';
+import { restoredCascadeDeletes } from './cascade-decisions.ts';
+import { prepareMasteryReplay } from './mastery-replays.ts';
+import { gradeBeforeReplayedReset, questionsBeforeReplayedReset, repeatedAttemptClock, repeatedQuestionAttempts } from './question-replays.ts';
 
 export interface ConflictAwareApplyResult {
   applied: number;
@@ -80,26 +94,9 @@ export interface ConflictGuardOptions {
   historyBatchId?: string | null;
   /** Live sync mode: keep active local conflicting record intact in DB until user resolves in UI. */
   deferConflictingOverwrite?: boolean;
+  offlineImport?: boolean;
+  retainedFiles?: ReadonlyMap<string, EngineChange>;
   onDeferredConflict?: (key: string) => void;
-}
-
-function clearMatchingQuarantine(db: SqlExecutor, change: EngineChange): number {
-  try {
-    return db.run(
-      `DELETE FROM __sync_quarantine
-       WHERE source_device_id=?1 AND source_seq=?2
-         AND table_name=?3 AND record_id=?4 AND operation=?5`,
-      [
-        sourceDeviceForQuarantine(change),
-        sourceSeqForQuarantine(change),
-        change.table_name,
-        change.record_id,
-        change.operation.toUpperCase(),
-      ],
-    ).changes;
-  } catch (error) {
-    databaseError(`完成隔离区重放状态迁移失败: ${message(error)}`);
-  }
 }
 
 /** `fold_safe_field_merge_into_local`（mod.rs:8477）。 */
@@ -135,8 +132,8 @@ export function foldSafeFieldMergeIntoLocal(
     // Array(["a","b"]) 语义等价，不得产生空转 UPDATE（触发器会记 pending）。
     if (!wasMerged
       || mergeConflict
-      || stringifyJsonLossless(canonicalizeSyncValueForCompare(merged as DbJson))
-        === stringifyJsonLossless(canonicalizeSyncValueForCompare(original as DbJson))) {
+      || stringifyJsonLossless(canonicalizeSyncValueForCompare(merged as DbJson, 'column'))
+        === stringifyJsonLossless(canonicalizeSyncValueForCompare(original as DbJson, 'column'))) {
       continue;
     }
     const value = jsonValueToSqlParam(merged as DbJson);
@@ -194,6 +191,70 @@ function enrichNoteSnapshotWithBody(
   return body !== null ? { ...snapshot, ...body } : snapshot;
 }
 
+/** A writer can receive both an older edit and a subsequent resolution in
+ * one pull. Only retire new, cloud-only conflicts whose actual content the
+ * resolving writer included in immutable, successfully persisted history.
+ * A timestamp alone cannot distinguish a replay from an independent edit. */
+function resolveArchivedNoteReplays(
+  tx: SqlExecutor, ordered: readonly EngineChange[], resourcesByWriter: ReadonlyMap<string, ReadonlyMap<string, EngineChange>>,
+  afterId: bigint,
+): void {
+  const stale = allSafe(tx, `SELECT id,table_name,record_id,data_json,losing_device_id FROM __sync_conflicts c
+    WHERE id>?1 AND resolved_at IS NULL AND side='cloud' AND winning_device_id IS NULL
+      AND table_name IN ('notes','note_learning_relations')
+      AND NOT EXISTS (SELECT 1 FROM __sync_conflicts p WHERE p.table_name=c.table_name AND p.record_id=c.record_id
+        AND p.resolved_at IS NULL AND (p.side='local' OR p.id<=?1))
+    ORDER BY id`, [afterId]);
+  if (!stale.length) return;
+  const latest = new Map<string, EngineChange>();
+  const revisions = new Map<string, EngineChange[]>();
+  for (const change of ordered) {
+    if (change.table_name === 'notes') latest.set(change.record_id, change);
+    if (change.table_name !== 'note_document_revisions' || !isJsonObject(change.data)
+      || typeof change.data.note_id !== 'string') continue;
+    const rows = revisions.get(change.data.note_id) ?? [];
+    rows.push(change);
+    revisions.set(change.data.note_id, rows);
+  }
+  const restored = new Map<string, string>();
+  const now = new Date().toISOString();
+  const same = (a: DbJson, b: DbJson) => recordsSemanticallyEqualForSync(a, b) && recordsSemanticallyEqualForSync(b, a);
+  for (const row of stale) {
+    if (typeof row.id !== 'bigint' || typeof row.record_id !== 'string' || typeof row.data_json !== 'string'
+      || typeof row.losing_device_id !== 'string' || !row.losing_device_id) continue;
+    const previous = parseJsonLossless(row.data_json);
+    if (!isJsonObject(previous) || typeof previous.resource_id !== 'string') continue;
+    if (row.table_name === 'notes') {
+      const newest = latest.get(row.record_id);
+      const live = getRecordData(tx, 'notes', row.record_id, 'id');
+      if (!newest?.source_device_id || !isJsonObject(newest.data) || !isJsonObject(live)
+        || typeof live.resource_id !== 'string' || live.deleted_at != null || !same(live, newest.data)
+        || !same(live, { ...previous, title: live.title ?? null, tags: live.tags ?? null, resource_id: live.resource_id })) continue;
+      const older = toTimestampMillis(previous.updated_at);
+      const newer = toTimestampMillis(newest.data.updated_at);
+      if (older === null || newer === null || older >= newer) continue;
+      const snapshot = enrichNoteSnapshotWithBody(tx, previous, resourcesByWriter.get(row.losing_device_id) ?? new Map(), true);
+      if (!isJsonObject(snapshot) || typeof snapshot.content_md !== 'string') continue;
+      const archived = revisions.get(row.record_id)?.some(revision => {
+        if (revision.source_device_id !== newest.source_device_id || !isJsonObject(revision.data)
+          || revision.data.content_md !== snapshot.content_md || revision.data.title !== previous.title
+          || revision.data.tags_json !== previous.tags) return false;
+        const saved = getRecordData(tx, 'note_document_revisions', revision.record_id, 'version_id');
+        return isJsonObject(saved) && saved.note_id === previous.id && saved.content_md === snapshot.content_md
+          && saved.title === previous.title && saved.tags_json === previous.tags;
+      });
+      if (!archived) continue;
+      restored.set(keyOf(row.record_id, previous.resource_id), live.resource_id);
+    } else {
+      if (typeof previous.note_id !== 'string' || !isNoteSelfReference(previous, previous.resource_id)) continue;
+      const resourceId = restored.get(keyOf(previous.note_id, previous.resource_id));
+      const live = getRecordData(tx, 'note_learning_relations', row.record_id, 'id');
+      if (!resourceId || !isJsonObject(live) || !same(live, { ...previous, resource_id: resourceId })) continue;
+    }
+    markConflictResolved(tx, row.id, String(row.table_name), row.record_id, now, 'archived_remote_revision');
+  }
+}
+
 function localHasPendingForRecord(db: SqlExecutor, tableName: string, recordId: string): boolean {
   if (!tableExists(db, '__change_log')) return false;
   try {
@@ -222,6 +283,78 @@ function hasUnresolvedConflictForRecord(db: SqlExecutor, tableName: string, reco
   }
 }
 
+/** A prior active INSERT can collide with a different local card under the
+ * partial unique index. If the same writer's next full row is that identical
+ * card in Trash, insert the final row directly. Do not replay an intermediate
+ * live version into the index or turn it into a restoration conflict. */
+function cardInsertsFollowedByTrash(db: SqlExecutor, ordered: readonly EngineChange[]): Set<EngineChange> {
+  const active = new Map<string, EngineChange>();
+  const skipped = new Set<EngineChange>();
+  for (const change of ordered) {
+    if (change.table_name !== 'anki_cards') continue;
+    const previous = active.get(change.record_id);
+    active.delete(change.record_id);
+    if (!change.source_device_id || !change.source_seq || !isJsonObject(change.data) || change.data.id !== change.record_id) continue;
+    if (change.operation === 'Insert' && change.data.deleted_at == null) {
+      active.set(change.record_id, change);
+      continue;
+    }
+    if (change.operation !== 'Update' || change.data.deleted_at == null || !previous
+        || previous.source_device_id !== change.source_device_id || !previous.source_seq
+        || BigInt(previous.source_seq) >= BigInt(change.source_seq) || !isJsonObject(previous.data)) continue;
+    const before = toTimestampMillis(previous.data.updated_at), after = toTimestampMillis(change.data.updated_at);
+    const trashed = { ...previous.data, deleted_at: change.data.deleted_at };
+    if (before !== null && after !== null && before < after
+        && recordsSemanticallyEqualForSync(trashed, change.data) && recordsSemanticallyEqualForSync(change.data, trashed)
+        && tableExists(db, 'anki_cards') && !db.get('SELECT 1 FROM anki_cards WHERE id=?1', [change.record_id])
+        && !hasUnresolvedConflictForRecord(db, 'anki_cards', change.record_id)) skipped.add(previous);
+  }
+  return skipped;
+}
+
+/** Older writers could send consecutive edits at the exact same timestamp.
+ * A higher shard sequence orders two active values only for the same writer
+ * and the same row just applied in this transaction. Without that evidence
+ * keep both versions for the user, independent of lexical payload order. */
+function activeUpsertTie(db: SqlExecutor, current: EngineChange, previous: EngineChange | undefined, idColumn: string) {
+  if (!current.source_device_id || !current.source_seq || current.operation === 'Delete'
+      || !isJsonObject(current.data) || current.data.deleted_at != null) return;
+  const incoming = replayUpsertTime(current);
+  if (!incoming || lwwTimestampMillis(incoming) === null) return;
+  const live = getRecordData(db, current.table_name, current.record_id, idColumn);
+  if (!isJsonObject(live) || live.deleted_at != null) return;
+  const active = timestampValueToLwwString(live.updated_at) ?? chatCreationTime(current.table_name, live);
+  if (!active || compareTimestamps(active, incoming) !== 0 || recordsSemanticallyEqualForSync(live, current.data)) return;
+  // A fresh migration seed is not an independent edit competing against a
+  // user-configured deck imported with the original installation timestamp.
+  if (current.table_name === 'anki_decks' && current.record_id === 'deck_default'
+      && live.updated_at === live.created_at && hasInstallationDeck(db)) return 'ordered';
+  if (current.operation === 'Update' && previous?.source_device_id === current.source_device_id
+      && previous.source_seq && BigInt(current.source_seq) > BigInt(previous.source_seq)
+      && previous.operation !== 'Delete' && isJsonObject(previous.data) && previous.data.deleted_at == null
+      && live.updated_at === previous.data.updated_at && recordsSemanticallyEqualForSync(live, previous.data)
+      && !hasUnresolvedConflictForRecord(db, current.table_name, current.record_id)) return 'ordered';
+  return 'conflict';
+}
+
+/** A JSON round trip on another client can turn e.g. elapsed_days=0.0
+ * into 0. SQLite will return 0.0 on the next read. Compare these counters
+ * as SQLite stores them without coercing unknown fields or large integers. */
+function asStoredReviewNumbers(db: SqlExecutor, change: EngineChange): EngineChange {
+  if ((change.table_name !== 'fsrs_card_states' && change.table_name !== 'fsrs_review_logs'
+      && change.table_name !== 'fsrs7_log_memory' && change.table_name !== 'mastery_events')
+      || !isJsonObject(change.data)) return change;
+  let data: Record<string, DbJson> | undefined;
+  for (const { name, declaredType } of tableInfo(db, change.table_name)) {
+    if (declaredType.toUpperCase() !== 'REAL') continue;
+    const value = change.data[name];
+    if (typeof value === 'number' && Number.isSafeInteger(value)) {
+      (data ??= { ...change.data })[name] = new JsonFloat(value);
+    }
+  }
+  return data ? { ...change, data } : change;
+}
+
 function toTimestampMillis(value: DbJson | undefined): bigint | null {
   if (typeof value === 'number' && Number.isFinite(value)) {
     const intVal = BigInt(Math.trunc(value));
@@ -232,6 +365,23 @@ function toTimestampMillis(value: DbJson | undefined): bigint | null {
   }
   const lww = timestampValueToLwwString(value);
   return lww === null ? null : lwwTimestampMillis(lww);
+}
+
+/** A later rating advances the same live schedule. Its predecessor's grade
+ * remains in the local review log. Never infer this for a manual change,
+ * a reset or a replacement schedule. */
+function laterRestoredRating(db: SqlExecutor, row: EngineChange): boolean {
+  const cloud = row.data;
+  if (row.table_name !== 'fsrs_card_states' || row.operation === 'Delete' || !isJsonObject(cloud)
+      || cloud.deleted_at != null || !tableExists(db, 'fsrs_review_logs')) return false;
+  const local = getRecordData(db, row.table_name, row.record_id, 'id');
+  if (!isJsonObject(local) || local.deleted_at != null || ['id','anki_card_id','deck_id','suspended','buried_until_ms']
+    .some(field => local[field] !== cloud[field])) return false;
+  const before = toTimestampMillis(local.last_review_ms), after = toTimestampMillis(cloud.last_review_ms);
+  return before !== null && after !== null && after > before && before === toTimestampMillis(local.updated_at)
+    && after === toTimestampMillis(cloud.updated_at) && Boolean(db.get(`SELECT 1 FROM fsrs_review_logs l
+      JOIN fsrs_card_states s ON l.card_state_id=s.id AND l.anki_card_id=s.anki_card_id
+      WHERE s.id=?1 AND l.deleted_at IS NULL AND l.review_ms=s.last_review_ms AND l.due_after_ms=s.due_ms`, [row.record_id]));
 }
 
 function resourceHasDivergentLocalEditForNote(
@@ -298,22 +448,20 @@ export function applyDownloadedChangesWithConflictGuard(
   let transactionStarted = false;
   let callbackCompleted = false;
 
-  const incomingResourcesById = new Map<string, EngineChange>();
-  for (const ch of changes) {
-    if (ch.table_name === 'resources' && ch.operation !== 'Delete' && ch.data !== null) {
-      incomingResourcesById.set(ch.record_id, ch);
-    }
-  }
-
   try {
     db.transaction(tx => {
     transactionStarted = true;
     ensureQuarantineTable(tx);
     ensureConflictTable(tx);
+    if (options.offlineImport) checkOfflineImport(tx, changes, context.deviceId);
+    else assertNoPendingCascadeEdit(tx, changes);
     const heldByHead = v5HeadCommitHoldCheck(tx, db);
     const pendingLocalKeys = collectPendingLocalChangeKeys(tx);
-    const replayedLocalEdit = (change: EngineChange) => options.extraPendingLocalKeys !== undefined
-      && pendingLocalKeyMatches(options.extraPendingLocalKeys, change.table_name, change.record_id);
+    const restoredKeys = restoredLocalKeys(tx);
+    const replayedLocalEdit = (change: EngineChange) =>
+      pendingLocalKeyMatches(restoredKeys, change.table_name, change.record_id)
+      || (options.extraPendingLocalKeys !== undefined
+        && pendingLocalKeyMatches(options.extraPendingLocalKeys, change.table_name, change.record_id));
     const deferForHead = (change: EngineChange, target = change) => {
       quarantineChange(tx, change, new SyncError('V5 head publication is unconfirmed for this record'), {
         policy: options.policy,
@@ -324,20 +472,58 @@ export function applyDownloadedChangesWithConflictGuard(
       applyResult.skipped_count += 1;
       conflictResult.deferred_by_head = true;
     };
-    const candidates = changes.filter(change => {
+    const { candidates, purgeParents, fileOwners, aliases, resetPredecessors } = prepareDownloadAliases(tx, changes.filter(change => {
       if (!heldByHead(change)) return true;
       deferForHead(change);
-      if (change.table_name === 'resources') incomingResourcesById.delete(change.record_id);
       return false;
-    });
-    const aliases = buildDownloadIdAliases(tx, candidates);
+    }));
+    checkPendingFilePurges(tx, changes, aliases);
+    const questionReplays = repeatedQuestionAttempts(tx, candidates, aliases);
+    const resetQuestions = questionsBeforeReplayedReset(tx, candidates, resetPredecessors);
     const shadowed = incompleteUpsertsShadowedByDelete(candidates);
     const childMap = buildForeignKeyChildMap(tx);
     const fkTables = fkBatchCheckTables(candidates, childMap);
     const fkBaseline = collectForeignKeyViolationSet(tx, fkTables);
     const deferredResourceIds = new Set<string>();
+    const deferredFileDeletes = new Set<EngineChange>();
 
-    orderedChangesForApply(candidates).forEach((change, index) => {
+    const ordered = orderedChangesForApply(candidates, purgeParents, aliases);
+    const batchContext = withBlobDeleteGuard(tx, ordered, context);
+    const nowTrashed = cardInsertsFollowedByTrash(tx, ordered);
+    const restoredReview = restoredReviewDeletes(ordered);
+    const restoredCascade = restoredCascadeDeletes(ordered);
+    const conflictFloor = pluckSafe<bigint>(tx, 'SELECT COALESCE(MAX(id),0) FROM __sync_conflicts') ?? 0n;
+    const merger = context.profileMerger === undefined ? getDefaultProfileMerger() : context.profileMerger;
+    const profileReplay = options.deferConflictingOverwrite && !options.offlineImport
+      ? prepareMasteryReplay(tx, ordered, merger?.isAutomaticProfileHistory) : undefined;
+    const pendingProfileNotes = new Set<string>();
+    const defer = (row: EngineChange) => {
+      const key = keyOf(row.table_name, row.record_id);
+      if (row.table_name === 'notes' && profileReplay?.ids.includes(row.record_id)) pendingProfileNotes.add(key);
+      else options.onDeferredConflict?.(key);
+    };
+    const appliedVersions = new Map<string, EngineChange>();
+    const incomingResourcesById = new Map<string, EngineChange>();
+    const resourcesByWriter = new Map<string, Map<string, EngineChange>>();
+    for (const ch of ordered) {
+      if (ch.table_name !== 'resources' || ch.operation === 'Delete' || ch.data === null) continue;
+      incomingResourcesById.set(ch.record_id, ch);
+      const writer = ch.source_device_id ?? '';
+      const resources = resourcesByWriter.get(writer) ?? new Map<string, EngineChange>();
+      resources.set(ch.record_id, ch);
+      resourcesByWriter.set(writer, resources);
+    }
+    const replayed = restoredReplays(tx, ordered, restoredKeys, pendingLocalKeys, resourcesByWriter);
+    ordered.forEach((change, index) => {
+      if (deferredFileDeletes.has(change) || replayed.has(change)) {
+        applyResult.skipped_count++;
+        return;
+      }
+      if (nowTrashed.has(change) && !pendingLocalKeyMatches(pendingLocalKeys, change.table_name, change.record_id)
+          && !replayedLocalEdit(change)) {
+        applyResult.skipped_count++;
+        return;
+      }
       if (shouldSkipShadowedIncompleteUpsert(change, shadowed)) {
         context.logger?.warn(`[sync] 跳过同批 DELETE 覆盖的缺数据 UPSERT: ${change.table_name}.${change.record_id}`);
         applyResult.skipped_count += 1;
@@ -356,19 +542,70 @@ export function applyDownloadedChangesWithConflictGuard(
       const conflictBefore = {
         applied: conflictResult.applied,
         rejected: conflictResult.rejected,
-        saved: conflictResult.conflicts_saved,
-        byTable: { ...conflictResult.conflicts_by_table },
       };
       try {
+        if (isProtectedSyncTable(change.database_name, change.table_name)) {
+          throw new SyncError(`禁止同步未注册为 RowSync 的表: ${change.database_name ?? '*'}.${change.table_name}`);
+        }
         const idColumn = context.idColumnMap?.get(change.table_name) ?? 'id';
-        const remapped = remapChangeWithAliases(tx, change, idColumn, aliases);
+        const split = prepareIndependentFileSplit(tx, change, aliases, purgeParents.get(change), 'defer');
+        if (split?.pendingPurge) {
+          const children = deferFilePurge(tx, change, purgeParents, split.pendingPurge, context.deviceId,
+            options.retainedFiles, options.onDeferredConflict);
+          releaseApplySavepoint(tx, savepoint);
+          for (const child of children) deferredFileDeletes.add(child);
+          conflictResult.rejected++;
+          applyResult.skipped_count++;
+          return;
+        }
+        const remapped = asStoredReviewNumbers(tx, withPublishedChatTime(tx,
+          remapChangeWithAliases(tx, change, idColumn, split?.aliases ?? aliases, fileOwners)));
+        if (remapped.table_name === 'blobs' && remapped.operation === 'Delete'
+            && batchContext.blobInUse?.(remapped.record_id)) {
+          applyResult.skipped_count += 1;
+          clearMatchingQuarantine(tx, change);
+          releaseApplySavepoint(tx, savepoint);
+          return;
+        }
+        const identity = keyOf(remapped.table_name, remapped.record_id);
+        const previous = appliedVersions.get(identity);
+        appliedVersions.delete(identity);
+        let rememberVersion = false;
         if (heldByHead(remapped)) {
           deferForHead(change, remapped);
           releaseApplySavepoint(tx, savepoint);
           return;
         }
 
-        if ((remapped.operation === 'Insert' || remapped.operation === 'Update')
+        const restored = pendingLocalKeyMatches(restoredKeys, remapped.table_name, remapped.record_id);
+        const hadDeferredLocalEdit = restored
+          ? !laterRestoredRating(tx, remapped) || Boolean(options.extraPendingLocalKeys?.size)
+          : replayedLocalEdit(change);
+        const hasPendingLocalChange = hadDeferredLocalEdit
+          || pendingLocalKeyMatches(pendingLocalKeys, remapped.table_name, remapped.record_id);
+        if (!hasPendingLocalChange && (resetQuestions.has(change) || gradeBeforeReplayedReset(tx, remapped)
+            || restoredReview?.(tx, remapped) || restoredCascade?.(tx, remapped))
+            && !hasUnresolvedConflictForRecord(tx, remapped.table_name, remapped.record_id)) {
+          applyResult.skipped_count += 1;
+          clearMatchingQuarantine(tx, change);
+          releaseApplySavepoint(tx, savepoint);
+          return;
+        }
+        // An unsent local removal is not a deletion the other writer could
+        // have observed. Keep the unseen edit for an explicit decision even
+        // when its timestamp predates the removal. Do not reopen old, already
+        // sent tombstones or matched content with only sync metadata drift.
+        let pendingRemoval: DbJson | undefined;
+        if (options.deferConflictingOverwrite && hasPendingLocalChange && remapped.operation !== 'Delete'
+            && remapped.table_name !== 'note_document_revisions' && remapped.table_name !== 'blobs'
+            && isJsonObject(remapped.data) && remapped.data.deleted_at == null) {
+          const local = getRecordData(tx, remapped.table_name, remapped.record_id, idColumn);
+          if (local === null || (isJsonObject(local) && local.deleted_at != null
+            && !recordsSemanticallyEqualForSync({ ...local, deleted_at: null }, { ...remapped.data, deleted_at: null }))) {
+            pendingRemoval = local;
+          }
+        }
+        if (pendingRemoval === undefined && (remapped.operation === 'Insert' || remapped.operation === 'Update')
           && upsertBlockedByDeleteVersion(tx, remapped, idColumn, context.deviceId)) {
           applyResult.skipped_count += 1;
           releaseApplySavepoint(tx, savepoint);
@@ -378,22 +615,35 @@ export function applyDownloadedChangesWithConflictGuard(
         if (opaqueConflicts !== null) {
           applyResult.skipped_count += 1;
           conflictResult.rejected += 1;
-          conflictResult.conflicts_saved += opaqueConflicts;
-          if (opaqueConflicts > 0) {
-            conflictResult.conflicts_by_table[remapped.table_name] =
-              (conflictResult.conflicts_by_table[remapped.table_name] ?? 0) + opaqueConflicts;
-          }
           options.onDeferredConflict?.(keyOf(remapped.table_name, remapped.record_id));
           releaseApplySavepoint(tx, savepoint);
           return;
         }
 
-        const hadDeferredLocalEdit = replayedLocalEdit(change);
-        const hasPendingLocalChange = hadDeferredLocalEdit
-          || pendingLocalKeyMatches(pendingLocalKeys, remapped.table_name, remapped.record_id);
-        let outcome = resolveOne(tx, remapped, idColumn, {
+        if (remapped.table_name === 'insight_jobs' && !childMap.has('insight_jobs')
+            && reconcileQueuedInsightJob(tx, aliases, change, remapped, hasPendingLocalChange)) {
+          // Acknowledge the local enqueue without publishing a second id.
+          applyResult.applied_keys.add(identity);
+          applyResult.success_count += 1;
+          clearMatchingQuarantine(tx, change);
+          releaseApplySavepoint(tx, savepoint);
+          return;
+        }
+        const replay = !hadDeferredLocalEdit && pendingRemoval === undefined
+          ? repeatedAttemptClock(tx, change, remapped, questionReplays, previous) : undefined;
+        if (replay === 'local') {
+          applyResult.skipped_count += 1;
+          clearMatchingQuarantine(tx, change);
+          releaseApplySavepoint(tx, savepoint);
+          return;
+        }
+        const tie = options.deferConflictingOverwrite && !hasPendingLocalChange && change.record_id === remapped.record_id
+          ? activeUpsertTie(tx, remapped, previous, idColumn) : undefined;
+        let outcome = replay === 'cloud' ? null : pendingRemoval !== undefined ? {
+          winner: 'Local' as const, loser: 'Cloud' as const, winner_data: pendingRemoval, loser_data: remapped.data,
+        } : resolveOne(tx, remapped, idColumn, {
           policy: options.policy,
-          hasPendingLocalChange: hadDeferredLocalEdit || syncCompositeKeyColumns(remapped.table_name)
+          hasPendingLocalChange: tie === 'conflict' ? true : hadDeferredLocalEdit || syncCompositeKeyColumns(remapped.table_name)
             ? hasPendingLocalChange : undefined,
           snapshotLocalBeforeOverwrite: (tableName, recordId, localData) => {
             snapshotRecordWithData(
@@ -402,7 +652,7 @@ export function applyDownloadedChangesWithConflictGuard(
               REASON_POLICY_OVERRIDE,
               tableName,
               recordId,
-              localData as never,
+              localData,
             );
           },
         });
@@ -413,7 +663,7 @@ export function applyDownloadedChangesWithConflictGuard(
           if (remapped.table_name === 'resources' && tableExists(tx, 'resources')) {
             const linkedNotes = tx.all<{ id: string }>('SELECT id FROM notes WHERE resource_id = ?1', [remapped.record_id]);
             if (deferredResourceIds.has(remapped.record_id) || linkedNotes.some(note =>
-              localHasPendingForRecord(tx, 'notes', note.id) || hasUnresolvedConflictForRecord(tx, 'notes', note.id))) {
+              pendingLocalKeyMatches(restoredKeys, 'notes', note.id) || localHasPendingForRecord(tx, 'notes', note.id) || hasUnresolvedConflictForRecord(tx, 'notes', note.id))) {
               const localRes = getRecordData(tx, 'resources', remapped.record_id, idColumn);
               const isSemanticEcho = remapped.operation !== 'Delete'
                 && remapped.data !== null
@@ -445,7 +695,7 @@ export function applyDownloadedChangesWithConflictGuard(
               && (
                 hasUnresolvedConflictForRecord(tx, 'notes', remapped.record_id)
                 || (
-                  localHasPendingForRecord(tx, 'notes', remapped.record_id)
+                  (restored || localHasPendingForRecord(tx, 'notes', remapped.record_id))
                   && !recordsSemanticallyEqualForSync(
                     { ...localNote, deleted_at: cloudDeletedAt },
                     remapped.data,
@@ -500,37 +750,51 @@ export function applyDownloadedChangesWithConflictGuard(
             tx,
             remapped,
             idColumn,
-            false,
+            replay === 'cloud' || tie === 'ordered',
             allowFieldMerge,
-            context,
+            batchContext,
             pairedResourceApplied || noteMetadataAdvanced,
           );
+          if (applied) split?.finish();
           if (applied) {
             applyResult.success_count += 1;
             applyResult.applied_keys.add(keyOf(remapped.table_name, remapped.record_id));
+            rememberVersion = !hasPendingLocalChange && change.record_id === remapped.record_id && !!remapped.source_seq;
           } else {
             applyResult.skipped_count += 1;
             if (isIncompleteUpsert(remapped)) applyResult.skipped_incomplete_count += 1;
+            // A hard-purged note has no parent row for incoming immutable
+            // history until the user decides whether to restore it.
+            if (remapped.table_name === 'note_document_revisions' && remapped.operation !== 'Delete'
+                && isJsonObject(remapped.data) && typeof remapped.data.note_id === 'string'
+                && hasUnresolvedConflictForRecord(tx, 'notes', remapped.data.note_id)) {
+              quarantineChange(tx, remapped, PENDING_NOTE_HISTORY);
+              releaseApplySavepoint(tx, savepoint);
+              return;
+            }
           }
           if (preLogMax !== null) {
-            suppressEchoChangeLog(tx, Math.floor(Date.now() / 1000), preLogMax);
+            suppressDownloadedEcho(tx, preLogMax, remapped, context.deviceId);
           }
         } else {
-          const winningDevice = outcome.winner === 'Cloud' ? options.cloudDeviceId ?? null : options.localDeviceId ?? null;
-          const losingDevice = outcome.loser === 'Cloud' ? options.cloudDeviceId ?? null : options.localDeviceId ?? null;
+          const remoteDevice = remapped.source_device_id || options.cloudDeviceId || null;
+          const localDevice = tie === 'conflict' ? previous?.source_device_id ?? null : options.localDeviceId ?? null;
+          const winningDevice = outcome.winner === 'Cloud' ? remoteDevice : localDevice;
+          const losingDevice = outcome.loser === 'Cloud' ? remoteDevice : localDevice;
           if (remapped.table_name === 'notes') {
             const localSnap = outcome.winner === 'Local' ? outcome.winner_data : outcome.loser_data;
             const cloudSnap = outcome.winner === 'Cloud' ? outcome.winner_data : outcome.loser_data;
             if (isJsonObject(localSnap) && typeof localSnap.resource_id === 'string') deferredResourceIds.add(localSnap.resource_id);
             if (isJsonObject(cloudSnap) && typeof cloudSnap.resource_id === 'string') deferredResourceIds.add(cloudSnap.resource_id);
           }
+          const writerResources = resourcesByWriter.get(remapped.source_device_id ?? '') ?? incomingResourcesById;
           const rawLoserData = remapped.table_name === 'notes'
-            ? enrichNoteSnapshotWithBody(tx, outcome.loser_data, incomingResourcesById, outcome.loser === 'Cloud')
+            ? enrichNoteSnapshotWithBody(tx, outcome.loser_data, writerResources, outcome.loser === 'Cloud')
             : outcome.loser_data;
           const rawWinnerData = remapped.table_name === 'notes'
-            ? enrichNoteSnapshotWithBody(tx, outcome.winner_data, incomingResourcesById, outcome.winner === 'Cloud')
+            ? enrichNoteSnapshotWithBody(tx, outcome.winner_data, writerResources, outcome.winner === 'Cloud')
             : outcome.winner_data;
-          const loserInserted = saveConflictRecord(tx, {
+          saveConflictRecord(tx, {
             table_name: remapped.table_name,
             record_id: remapped.record_id,
             side: outcome.loser,
@@ -538,7 +802,7 @@ export function applyDownloadedChangesWithConflictGuard(
             winning_device_id: winningDevice,
             losing_device_id: losingDevice,
           });
-          const winnerInserted = saveConflictRecord(tx, {
+          saveConflictRecord(tx, {
             table_name: remapped.table_name,
             record_id: remapped.record_id,
             side: outcome.winner,
@@ -546,21 +810,16 @@ export function applyDownloadedChangesWithConflictGuard(
             winning_device_id: winningDevice,
             losing_device_id: losingDevice,
           });
-          const inserted = (loserInserted ? 1 : 0) + (winnerInserted ? 1 : 0);
-          conflictResult.conflicts_saved += inserted;
-          if (inserted > 0) {
-            conflictResult.conflicts_by_table[remapped.table_name] =
-              (conflictResult.conflicts_by_table[remapped.table_name] ?? 0) + inserted;
-          }
 
           if (outcome.winner === 'Cloud' && options.deferConflictingOverwrite) {
             conflictResult.rejected += 1;
             applyResult.skipped_count += 1;
-            options.onDeferredConflict?.(keyOf(remapped.table_name, remapped.record_id));
+            defer(remapped);
           } else if (outcome.winner === 'Cloud') {
             const cloudChange: EngineChange = { ...remapped, suppress_change_log: true };
             const preLogMax = changeLogMaxId(tx);
-            const applied = applySingleChange(tx, cloudChange, idColumn, true, true, context);
+            const applied = applySingleChange(tx, cloudChange, idColumn, true, true, batchContext);
+            if (applied) split?.finish();
             if (applied) {
               applyResult.success_count += 1;
               applyResult.applied_keys.add(keyOf(cloudChange.table_name, cloudChange.record_id));
@@ -570,25 +829,27 @@ export function applyDownloadedChangesWithConflictGuard(
               if (isIncompleteUpsert(cloudChange)) applyResult.skipped_incomplete_count += 1;
             }
             if (preLogMax !== null) {
-              suppressEchoChangeLog(
-                tx,
-                Math.floor(Date.now() / 1000),
-                preLogMax,
-              );
+              suppressDownloadedEcho(tx, preLogMax, cloudChange, context.deviceId);
             }
           } else {
-            foldSafeFieldMergeIntoLocal(tx, remapped, options.policy);
+            if (pendingRemoval === undefined) foldSafeFieldMergeIntoLocal(tx, remapped, options.policy);
             conflictResult.rejected += 1;
             applyResult.skipped_count += 1;
             if (options.deferConflictingOverwrite) {
-              options.onDeferredConflict?.(keyOf(remapped.table_name, remapped.record_id));
+              defer(remapped);
             }
           }
         }
 
+        if (restored && outcome === null && !isIncompleteUpsert(remapped)
+            && !hasUnresolvedConflictForRecord(tx, remapped.table_name, remapped.record_id)) {
+          forgetRestoredKey(tx, remapped.table_name, remapped.record_id);
+        }
         validateNoNewFkViolations(tx, fkBaseline, fkTables);
         clearMatchingQuarantine(tx, change);
         releaseApplySavepoint(tx, savepoint);
+        split?.afterRelease();
+        if (rememberVersion) appliedVersions.set(identity, remapped);
       } catch (error) {
         rollbackAndReleaseApplySavepoint(tx, savepoint);
         applyResult.success_count = applyBefore.success;
@@ -599,8 +860,6 @@ export function applyDownloadedChangesWithConflictGuard(
         applyResult.applied_keys = applyBefore.applied;
         conflictResult.applied = conflictBefore.applied;
         conflictResult.rejected = conflictBefore.rejected;
-        conflictResult.conflicts_saved = conflictBefore.saved;
-        conflictResult.conflicts_by_table = conflictBefore.byTable;
         if (isTransientApplyError(error)) throw error;
         quarantineChange(tx, change, error);
         recordApplyFailure(applyResult, change, error);
@@ -610,6 +869,19 @@ export function applyDownloadedChangesWithConflictGuard(
       }
     });
 
+    if (!applyResult.failure_count && ordered.some(c => c.table_name === 'note_document_revisions')) {
+      resolveArchivedNoteReplays(tx, ordered, resourcesByWriter, conflictFloor);
+    }
+    if (pendingProfileNotes.size && (applyResult.failure_count || !profileReplay?.resolve(conflictFloor, applyResult.applied_keys))) {
+      for (const key of pendingProfileNotes) options.onDeferredConflict?.(key);
+    }
+    // Include stale edits saved inside applySingleChange. Count only newly
+    // durable, unresolved sides after savepoint rollbacks and replay cleanup.
+    for (const row of allSafe(tx, `SELECT table_name, COUNT(*) AS count FROM __sync_conflicts
+        WHERE id > ?1 AND resolved_at IS NULL GROUP BY table_name`, [conflictFloor])) {
+      conflictResult.conflicts_by_table[String(row.table_name)] = Number(row.count);
+      conflictResult.conflicts_saved += Number(row.count);
+    }
     recomputeDerivedRefCountsIfRelevant(tx, candidates);
     recomputeTodoCompletedPomodorosIfRelevant(tx, candidates);
     persistIdAliases(tx, aliases);

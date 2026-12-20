@@ -45,7 +45,7 @@ import {
 } from './mediaStudioNavigation';
 import { useMediaLibrary } from './useMediaLibrary';
 import { useMediaImport } from './useMediaImport';
-import { MediaLibraryPage } from './components/MediaLibraryPage';
+import { MediaLibraryPage, type MediaLibraryPosition } from './components/MediaLibraryPage';
 import { MediaStudyPage } from './components/MediaStudyPage';
 
 /** 抽屉「最近在看」条数 */
@@ -73,6 +73,7 @@ export const MediaStudioApp: React.FC<MediaStudioAppProps> = ({
   const rootRef = useRef<HTMLDivElement>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [studyTitle, setStudyTitle] = useState<string | null>(null);
+  const libraryPosition = useRef<MediaLibraryPosition>({ filter: 'all', query: '', scrollTop: 0 });
   const [librarySelectMode, setLibrarySelectMode] = useState(false);
   const [bilibiliRequestSeq, setBilibiliRequestSeq] = useState(0);
   const activeResourceId = useMediaStudioNavStore((s) => s.activeResourceId);
@@ -95,9 +96,10 @@ export const MediaStudioApp: React.FC<MediaStudioAppProps> = ({
   const refreshLibrary = library.refresh;
   const handleBack = useCallback(() => {
     closeStudy();
-    // 回库页时对账一次（观看进度 / 转写状态在学习页里变了）
-    void refreshLibrary();
-  }, [closeStudy, refreshLibrary]);
+  }, [closeStudy]);
+  const refreshAfterProgress = useCallback(() => {
+    if (rootRef.current && !useMediaStudioNavStore.getState().activeResourceId) void refreshLibrary();
+  }, [refreshLibrary]);
 
   const inStudy = Boolean(activeResourceId);
   const title = inStudy ? studyTitle ?? t('mediaStudio:title') : t('mediaStudio:title');
@@ -214,10 +216,12 @@ export const MediaStudioApp: React.FC<MediaStudioAppProps> = ({
       useClassicDesktopHeader={useClassicDesktopHeader}
       hideInternalTitle={hideInternalTitle}
       onBack={handleBack}
+      onProgressSettled={refreshAfterProgress}
       onTitleChange={setStudyTitle}
     />
   ) : (
     <MediaLibraryPage
+      positionRef={libraryPosition}
       library={library}
       importer={importer}
       onOpen={handleOpen}

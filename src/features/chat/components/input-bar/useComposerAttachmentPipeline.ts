@@ -70,6 +70,7 @@ import {
 } from '../../core/constants';
 import {
   createPastedTextPill,
+  expandInputWithPills,
   isCameraImageFile,
   MAX_PASTED_PILLS,
   shouldCollapsePasteAsPill,
@@ -1066,6 +1067,7 @@ export function useComposerAttachmentPipeline({
 
   const { isDragging, dropZoneProps } = useTauriDragAndDrop({
     dropZoneRef: dropZoneRef as React.RefObject<HTMLElement>,
+    sessionId,
     onDropFiles: processFilesToAttachments,
     canReuseDroppedPath,
     onDropPaths: handleDropPaths,
@@ -1176,15 +1178,14 @@ export function useComposerAttachmentPipeline({
   }, [isReady, handlePasteAsAttachment, pastedPillsRef, setPastedPills]);
 
   const handleExpandPastedPill = useCallback((pillId: string) => {
-    const target = pastedPillsRef.current.find((pill) => pill.id === pillId);
-    if (!target) return;
-    const nextPills = pastedPillsRef.current.filter((pill) => pill.id !== pillId);
-    pastedPillsRef.current = nextPills;
-    setPastedPills(nextPills);
-    const mergedText = inputValue
-      ? `${inputValue}${inputValue.endsWith('\n') ? '' : '\n'}${target.content}`
-      : target.content;
-    onInputChange(mergedText);
+    // Pills precede the editable text on send. Expand the suffix as a unit
+    // so that opening any material never reorders it relative to the others.
+    const pills = pastedPillsRef.current;
+    const index = pills.findIndex((pill) => pill.id === pillId);
+    if (index < 0) return;
+    pastedPillsRef.current = pills.slice(0, index);
+    setPastedPills(pastedPillsRef.current);
+    onInputChange(expandInputWithPills(inputValue, pills.slice(index)));
   }, [inputValue, onInputChange, pastedPillsRef, setPastedPills]);
 
   const handleRemovePastedPill = useCallback((pillId: string) => {
@@ -1395,6 +1396,9 @@ export function useComposerAttachmentPipeline({
 
       const lastSynced = syncedStatus.get(att.id);
       const currentStage = status.stage;
+      const autoModes = att.autoSelectPdfMode && isPdf && status.readyModes?.length
+        ? buildDefaultInjectModes('pdf', { multimodal: multimodalRef.current, readyModes: status.readyModes })
+        : undefined;
       const currentPercent = Math.round(status.percent || 0);
       const currentReadyModes = [...(status.readyModes ?? [])].sort().join(',');
 
@@ -1423,6 +1427,7 @@ export function useComposerAttachmentPipeline({
           readyModes: status.readyModes,
         });
         onUpdateAttachment(att.id, {
+          ...(autoModes ? { injectModes: autoModes, autoSelectPdfMode: false } : {}),
           status: 'ready',
           processingStatus: {
             stage: status.stage,
@@ -1460,6 +1465,7 @@ export function useComposerAttachmentPipeline({
           readyModes: status.readyModes || [],
         });
         onUpdateAttachment(att.id, {
+          ...(autoModes ? { injectModes: autoModes } : {}),
           processingStatus: {
             stage: status.stage as 'page_rendering' | 'page_compression' | 'ocr_processing' | 'vector_indexing' | 'image_compression' | 'completed_with_issues',
             percent: status.percent || 0,
@@ -1547,8 +1553,12 @@ export function useComposerAttachmentPipeline({
   }, [handleRetryAttachment]);
 
   const handleInjectModesChange = useCallback((attachmentId: string, modes: AttachmentInjectModes) => {
-    onUpdateAttachment(attachmentId, { injectModes: modes });
-  }, [onUpdateAttachment]);
+    const attachment = attachmentsRef.current.find((item) => item.id === attachmentId);
+    onUpdateAttachment(attachmentId, {
+      injectModes: modes,
+      ...(attachment?.autoSelectPdfMode ? { autoSelectPdfMode: false } : {}),
+    });
+  }, [attachmentsRef, onUpdateAttachment]);
 
   const pendingContextRefIds = useMemo(
     () => (Array.isArray(pendingContextRefs) ? new Set(pendingContextRefs.map((ref) => ref.resourceId)) : null),

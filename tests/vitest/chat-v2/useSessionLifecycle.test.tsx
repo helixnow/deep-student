@@ -85,6 +85,21 @@ function buildDraftSession(id: string, groupId?: string): ChatSession {
   };
 }
 
+function cacheEmptyComposer(session: Pick<ChatSession, 'id' | 'metadata'>) {
+  const state = {
+    sessionMetadata: session.metadata ?? null,
+    inputValue: '',
+    attachments: [],
+    pendingContextRefs: [],
+    unsentDrafts: [],
+  };
+  const store = { getState: () => state };
+  const lookup = (id: string) => id === session.id ? store : undefined;
+  sessionManagerGetMock.mockImplementation(lookup);
+  sessionManagerPeekMock.mockImplementation(lookup);
+  sessionManagerHasMock.mockImplementation((id) => id === session.id);
+}
+
 function createStorage(): Storage {
   const store = new Map<string, string>();
   return {
@@ -139,17 +154,7 @@ describe('useSessionLifecycle hidden draft creation', () => {
     const deps = createDeps({ currentSessionId: 'sess_draft_1' });
     let api: ReturnType<typeof useSessionLifecycle> | null = null;
 
-    sessionManagerGetMock.mockReturnValue({
-      getState: () => ({
-        sessionMetadata: {
-          chatV2Draft: {
-            hidden: true,
-            scope: 'chat:ungrouped',
-            version: 1,
-          },
-        },
-      }),
-    });
+    cacheEmptyComposer(buildDraftSession('sess_draft_1'));
 
     function Harness() {
       api = useSessionLifecycle(deps);
@@ -162,6 +167,8 @@ describe('useSessionLifecycle hidden draft creation', () => {
       await api!.createSession();
     });
 
+    expect(sessionManagerPeekMock).toHaveBeenCalledWith('sess_draft_1');
+    expect(sessionManagerGetMock).not.toHaveBeenCalled();
     expect(createSessionWithDefaultsMock).not.toHaveBeenCalled();
     expect(invokeMock).not.toHaveBeenCalledWith('chat_v2_get_session', expect.anything());
     expect(deps.setCurrentSessionId).not.toHaveBeenCalled();
@@ -172,11 +179,7 @@ describe('useSessionLifecycle hidden draft creation', () => {
     const deps = createDeps({ currentSessionId: 'sess_normal_1' });
     let api: ReturnType<typeof useSessionLifecycle> | null = null;
 
-    sessionManagerGetMock.mockReturnValue({
-      getState: () => ({
-        sessionMetadata: null,
-      }),
-    });
+    cacheEmptyComposer({ id: 'sess_normal_1' });
     createSessionWithDefaultsMock.mockResolvedValueOnce(nextDraft);
 
     function Harness() {
@@ -199,17 +202,7 @@ describe('useSessionLifecycle hidden draft creation', () => {
     const deps = createDeps({ currentSessionId: 'sess_ungrouped_draft' });
     let api: ReturnType<typeof useSessionLifecycle> | null = null;
 
-    sessionManagerGetMock.mockReturnValue({
-      getState: () => ({
-        sessionMetadata: {
-          chatV2Draft: {
-            hidden: true,
-            scope: 'chat:ungrouped',
-            version: 1,
-          },
-        },
-      }),
-    });
+    cacheEmptyComposer(buildDraftSession('sess_ungrouped_draft'));
     createSessionWithDefaultsMock.mockResolvedValueOnce(nextDraft);
 
     function Harness() {

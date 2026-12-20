@@ -4,7 +4,7 @@
  */
 import { charCount, JsonReader, rustTrim } from '../util/portable.ts';
 import { CLOUD_ENCRYPTION_PASSWORD_TOO_SHORT_CODE, CLOUD_ENCRYPTION_PASSWORD_TOO_WEAK_CODE, MIN_CLOUD_ENCRYPTION_PASSWORD_CHARS, MIN_CLOUD_ENCRYPTION_PASSWORD_DISTINCT_CHARS, SecureStoreError } from './errors.ts';
-import type { CloudStorageCredentialStatus, CloudStorageCredentials } from './api.ts';
+import type { CloudStorageCredentialStatus, CloudStorageCredentials, StagedCloudCredentials } from './api.ts';
 
 
 export const U64_MAX = (1n << 64n) - 1n;
@@ -138,15 +138,14 @@ export function parseU64(raw: string): bigint | string {
   return v > U64_MAX ? 'number too large to fit in target type' : v;
 }
 
-export interface StagedRecord {
-  generation: bigint;
-  credentials: CloudStorageCredentials;
-}
+export type StagedRecord = StagedCloudCredentials;
 
 export function parseStaged(json: string): StagedRecord {
   const r = new JsonReader(json);
   let generation: bigint | undefined;
   let credentials: CloudStorageCredentials | undefined;
+  let previousConfig: string | null | undefined;
+  let nextConfig: string | null | undefined;
   const fields = ['generation', 'credentials'] as const;
   const readField = (field: typeof fields[number]): void => {
     if (field === 'generation') generation = r.readUnsigned('u64', U64_MAX);
@@ -163,6 +162,13 @@ export function parseStaged(json: string): StagedRecord {
     r.beginObject('struct StagedCloudCredentials');
     const seen = new Set<string>();
     for (let key = r.nextKey(); key !== null; key = r.nextKey()) {
+      if (key === 'previousConfig' || key === 'nextConfig') {
+        if (seen.has(key)) throw r.fieldError(`duplicate field \`${key}\``);
+        seen.add(key);
+        if (key === 'previousConfig') previousConfig = r.readOptionNone() ? null : r.readString();
+        else nextConfig = r.readOptionNone() ? null : r.readString();
+        continue;
+      }
       const field = fields.find(name => name === key);
       if (field === undefined) { r.skipIgnoredValue(); continue; }
       if (seen.has(field)) throw r.fieldError(`duplicate field \`${field}\``);
@@ -173,9 +179,15 @@ export function parseStaged(json: string): StagedRecord {
   if (generation === undefined) throw r.error('missing field `generation`');
   if (credentials === undefined) throw r.error('missing field `credentials`');
   r.end();
-  return { generation, credentials };
+  if ((previousConfig === undefined) !== (nextConfig === undefined)) throw r.error('incomplete cloud publication');
+  return previousConfig !== undefined && nextConfig !== undefined
+    ? { generation, credentials, publication: { previousConfig, nextConfig } }
+    : { generation, credentials };
 }
 
 export function serializeStaged(record: StagedRecord): string {
-  return `{"generation":${record.generation.toString()},"credentials":${JSON.stringify(serializeCredentials(record.credentials))}}`;
+  const publication = record.publication
+    ? `,"previousConfig":${JSON.stringify(record.publication.previousConfig)},"nextConfig":${JSON.stringify(record.publication.nextConfig)}`
+    : '';
+  return `{"generation":${record.generation.toString()},"credentials":${JSON.stringify(serializeCredentials(record.credentials))}${publication}}`;
 }

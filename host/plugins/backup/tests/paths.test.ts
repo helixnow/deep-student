@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { MISTAKES_MIGRATIONS_LIST } from '../../../platform/storage/migration/definitions/mistakes.ts';
 import {
   backupDir, checkedRestoreDiskBudget, inferDatabaseFromTable, resolveTargetAndPending,
   validateBackupId,
@@ -52,7 +53,9 @@ it('resolve_target_and_pending_uses_migration_set_when_status_missing', () => {
   const result = resolveTargetAndPending('mistakes', 20260130, undefined);
   expect(result.targetVersion).toBe(latestVersion('mistakes'));
   expect(result.pendingCount).toBe(pendingCount('mistakes', 20260130));
-  expect(result.pendingCount).toBe(25);
+  const expected = MISTAKES_MIGRATIONS_LIST.filter(migration => migration.refineryVersion > 20260130);
+  expect(expected.some(migration => migration.refineryVersion === 20261219)).toBe(true);
+  expect(result.pendingCount).toBe(expected.length);
 });
 
 it('resolve_target_and_pending_returns_zero_when_latest_reached', () => {

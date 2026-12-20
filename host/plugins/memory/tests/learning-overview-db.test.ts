@@ -18,6 +18,23 @@ let current: MemoryHost | undefined;
 afterEach(async () => { await current?.dispose(); current = undefined; });
 
 describe('learning overview database aggregation', () => {
+  it('counts live submissions only and still reads the pre-tombstone schema', async () => {
+    current = await setupMemoryHost();
+    const { db } = current;
+    const date = '2026-09-28', stamp = date + 'T12:00:00Z';
+    insertExamSheet(db, 'calendar-exam', stamp);
+    insertQuestion(db, 'calendar-question', 'calendar-exam', stamp);
+    insertAnswerSubmission(db, 'calendar-live', 'calendar-question', stamp);
+    insertAnswerSubmission(db, 'calendar-withdrawn', 'calendar-question', stamp);
+    db.run("UPDATE answer_submissions SET deleted_at=?1 WHERE id='calendar-withdrawn'", [stamp]);
+    const count = () => collectLearningActivities(date, date, null, db).activities[0]!.details.questionsAnswered;
+    expect(count()).toBe(1);
+
+    db.exec('CREATE TEMP TABLE answer_submissions(submitted_at TEXT)');
+    db.run('INSERT INTO temp.answer_submissions VALUES (?1), (?1)', [stamp]);
+    expect(count()).toBe(2);
+  });
+
   it('learning_activity_and_pomodoro_aggregate_real_migrated_rows', async () => {
     current = await setupMemoryHost();
     const { storage, db } = current;

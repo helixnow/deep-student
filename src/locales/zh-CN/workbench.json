@@ -357,6 +357,7 @@
     "closeWindow": "关闭窗口",
     "windows": "窗口",
     "minimized": "已最小化",
+    "moreApps": "更多应用与窗口",
     "newWindow": "新建窗口",
     "noWindows": "暂无窗口",
     "running": "运行中",
@@ -372,6 +373,8 @@
     "newTranslation": "新建翻译",
     "search": "搜索",
     "loadFailed": "无法加载内容",
+    "createFailed": "创建失败",
+    "retryCreate": "重新创建",
     "noMatches": "没有匹配的内容",
     "tryAnotherSearch": "请尝试其他关键词",
     "empty": "这里还没有内容",
@@ -394,10 +397,21 @@
     "itemCount": "{{count}} 个项目",
     "itemCount_one": "{{count}} 个项目",
     "openHint": "双击或按 Enter 打开",
-    "retry": "重试",
+    "retry": "刷新列表",
     "untitled": "未命名"
   },
   "resourceWorkspace": {
+    "firstUse": {
+      "essay": "还没有作文批改记录",
+      "translation": "还没有翻译记录",
+      "exam": "还没有题目集"
+    },
+    "firstStep": {
+      "essay": "新建后粘贴作文，查看评分和修改建议。",
+      "translation": "新建后输入原文，选择目标语言开始翻译。",
+      "exam": "新建后导入试卷，或手动添加题目。"
+    },
+    "showAll": "显示全部项目",
     "selectTitle": "选择一个项目",
     "selectHint": "从左侧选择，或新建后直接开始。",
     "hideSidebar": "隐藏侧边栏",
@@ -1093,6 +1107,7 @@
     "acrNoDomainEvents": "（暂无近期更新事件）"
   },
   "notesWorkspace": {
+    "discardUnavailable": "保存状态已变化，无法丢弃已提交的内容。请检查当前标签。",
     "title": "笔记",
     "emptyPane": "选择一个笔记或思维导图",
     "empty": {
@@ -1165,6 +1180,13 @@
     },
     "searchOverlay": {
       "bodyGroup": "正文命中",
+      "expandMatches": "展开本篇匹配",
+      "previewHint": "↑↓ 选择 · Alt+↓ 预览 · Enter 打开 · Esc 返回",
+      "collapseMatches": "收起本篇匹配",
+      "previewCount_one": "本篇有 {{count}} 处匹配",
+      "previewCount_other": "本篇有 {{count}} 处匹配",
+      "previewEmpty": "已保存的正文中没有完全匹配的内容。",
+      "previewFailed": "暂时无法预览，可直接打开笔记查找。",
       "title": "搜索笔记",
       "quickOpen": "快速切换",
       "fullText": "搜索内容",
@@ -1454,6 +1476,13 @@
     "savedToSpace": "已存入当前学习空间",
     "savedAsNote": "已保存为学习笔记",
     "saveFailed": "存入空间失败：{{message}}",
+    "canvas": "画布",
+    "previewSize": "预览宽度",
+    "fullView": "全幅查看",
+    "splitView": "返回分栏",
+    "chatAnswer": "来自对话",
+    "canvasInfo": "画布信息",
+    "messageId": "消息标识",
     "pinnedCanvas": "固定学习画布",
     "rendererUnavailable": "当前交互渲染器尚未就绪",
     "createStarterCanvas": "新建 HTML 画布",
@@ -1486,6 +1515,8 @@
   },
   "pomodoro": {
     "modes": {
+      "focusPaused": "专注已暂停",
+      "breakPaused": "{{phase}}已暂停",
       "focusing": "专注中",
       "shortBreak": "短休息",
       "longBreak": "长休息",
@@ -1501,6 +1532,9 @@
       "stop": "停止",
       "finish": "完成",
       "finishEarly": "提前完成并记录",
+      "endPreview": "结束预览",
+      "finishEarlyLabel": "提前完成",
+      "previewNote": "不足 1 分钟不计入番茄数",
       "finishEarlyShort": "结束预览（不足 1 分钟不计番茄）",
       "finishEarlyShortHint": "专注不足 1 分钟，仅作为短时预览结束，不计入完整番茄数",
       "skipPhase": "跳过当前阶段",

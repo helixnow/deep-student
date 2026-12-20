@@ -6,7 +6,7 @@ import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { extractMessageContentFromBlocks } from '../components/message/messageItemUtils';
 import { pageLifecycleTracker } from '@/debug-panel/hooks/usePageLifecycle';
 import { sessionManager } from '../core/session/sessionManager';
-import { getChatMessageListScrollHandle } from '../components/messageListScrollRegistry';
+import { getChatMessageListScrollHandle, whenChatMessageListReady } from '../components/messageListScrollRegistry';
 import type { SelectionRefData } from '../context/selectionRef';
 import { registerOpenResourceHandler } from '@/dstu/openResource';
 import type { DstuNode } from '@/dstu/types';
@@ -31,6 +31,7 @@ import {
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import { requestLearningHubIntent } from '@/features/learning-hub/navigation/pendingLearningHubIntent';
 import {
+  type ChatSearchTarget,
   invalidatePendingChatNavigation,
   invalidatePendingChatPrefill,
   markChatPageReady,
@@ -72,18 +73,17 @@ export interface UseChatPageEventsDeps {
   createSession: (groupId?: string) => Promise<void>;
   createAnalysisSession: () => Promise<void>;
   setSessions: React.Dispatch<React.SetStateAction<ChatSession[]>>;
-  setCurrentSessionId: (id: string | null | ((prev: string | null) => string | null)) => void;
+  setCurrentSessionId: (id: string | null | ((prev: string | null) => string | null), target?: ChatSearchTarget) => void;
   canvasSidebarOpen: boolean;
   toggleCanvasSidebar: () => void;
   setPendingOpenResource: React.Dispatch<React.SetStateAction<ResourceListItem | null>>;
   setOpenApp: React.Dispatch<React.SetStateAction<{ type: ResourceType; id: string; title: string; filePath?: string } | null>>;
   isSmallScreen: boolean;
   setMobileResourcePanelOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  attachmentPreviewOpen: boolean;
-  setAttachmentPreviewOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  toggleRightPanel: () => void;
+  showAttachment: () => void;
   sidebarCollapsed: boolean;
   handleSidebarCollapsedChange: (collapsed: boolean) => void;
-  setSessionSheetOpen: React.Dispatch<React.SetStateAction<boolean>>;
   /** 冷启动加载期间收到显式新建会话意图（如跨功能 PREFILL_CHAT_INPUT newSession），避免自动恢复旧会话 */
   onEarlyNewSessionIntent?: () => void;
   /** 导航或新建会话前调用，用于关闭未修改的分组编辑器以立即呈现对话区 */
@@ -97,8 +97,8 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     setSessions, setCurrentSessionId,
     canvasSidebarOpen, toggleCanvasSidebar, setPendingOpenResource,
     setOpenApp, isSmallScreen, setMobileResourcePanelOpen,
-    attachmentPreviewOpen, setAttachmentPreviewOpen,
-    sidebarCollapsed, handleSidebarCollapsedChange, setSessionSheetOpen,
+    toggleRightPanel, showAttachment,
+    sidebarCollapsed, handleSidebarCollapsedChange,
     onEarlyNewSessionIntent, onBeforeSessionReveal,
   } = deps;
   // 导航事件监听器保持稳定，ready effect 重放事件时读取本次 render 的加载态。
@@ -107,7 +107,43 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
   const isInitialLoadingRef = useRef(isInitialLoading);
   isInitialLoadingRef.current = isInitialLoading;
   // navigate-to-session 存在性校验是异步的：只让最新一次请求生效
+  const currentSessionIdRef = useRef(currentSessionId);
+  currentSessionIdRef.current = currentSessionId;
   const navigateRequestSeqRef = useRef(0);
+  const [messageTarget, setMessageTarget] = useState<(ChatSearchTarget & { sessionId: string }) | null>(null);
+
+  useEffect(() => {
+    if (!messageTarget || messageTarget.sessionId !== currentSessionId) return;
+    const { messageId, query, sessionId } = messageTarget;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      showGlobalNotification('warning', t('chatV2:searchTarget.unavailable', { query }));
+      setMessageTarget(null);
+    }, 10000);
+    const cancel = whenChatMessageListReady(sessionId, async (handle) => {
+      window.clearTimeout(timer);
+      const result = await handle.scrollToMessage(messageId, controller.signal)
+        .catch(() => ({ status: 'view_not_ready' as const }));
+      if (controller.signal.aborted) return;
+      if (result.status === 'scrolled') {
+        const flash = await import('@/shared/utils/agentFlash').catch(() => null);
+        if (controller.signal.aborted) return;
+        flash?.agentFlash('chat', messageId, { scroll: false, scope: result.element?.parentElement });
+      } else {
+        handle.openSearch?.(query);
+        showGlobalNotification('warning', t(
+          result.status === 'message_not_found' ? 'chatV2:searchTarget.missing' : 'chatV2:searchTarget.unavailable',
+          { query },
+        ));
+      }
+      setMessageTarget(null);
+    });
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      cancel();
+    };
+  }, [currentSessionId, messageTarget, t]);
 
   useEffect(() => {
     return addTypedEventListener<DstuOpenNoteDetail>('DSTU_OPEN_NOTE', (detail) => {
@@ -184,21 +220,32 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
   }, [setCurrentSessionId]);
 
   const handleNavigateToSession = useCallback(async (e: Event) => {
-    const sid = (e as CustomEvent<{ sessionId?: string }>)?.detail?.sessionId;
+    const { sessionId: sid, target } = (e as CustomEvent<{ sessionId?: string; target?: ChatSearchTarget }>).detail ?? {};
     // 未就绪时，标准事件只供 WorkbenchEventBridge 开窗；导航意图仍保留在
     // pendingChatNavigation，待 loadSessions 完成后重放，避免被启动 draft 覆盖。
     if (!sid || isInitialLoadingRef.current) return;
 
     // 本次事件已被直接消费：作废更早挂起的导航意图（最新意图生效）
     invalidatePendingChatNavigation();
+    setMessageTarget(null);
     const requestSeq = ++navigateRequestSeqRef.current;
+    const reveal = () => {
+      onBeforeSessionReveal?.();
+      // 切换会话时把目标与新视图一起提交。原地定位则等待当前列表就绪，
+      // 保留查找词和失败回退，避免两个入口重复滚动。
+      if (target?.messageId && sid !== currentSessionIdRef.current) {
+        setCurrentSessionId(sid, target);
+      } else {
+        setCurrentSessionId(sid);
+        if (target?.messageId) setMessageTarget({ ...target, sessionId: sid });
+      }
+    };
     const isLatest = () => requestSeq === navigateRequestSeqRef.current;
 
     // 内存里已有 store 的会话（已打开过 / 刚建的 draft）必然存在：立即切换，保持同步语义
     const knownInMemory = sessionManager.has(sid);
     if (knownInMemory) {
-      onBeforeSessionReveal?.();
-      setCurrentSessionId(sid);
+      reveal();
     }
 
     let session: ChatSession | null;
@@ -208,8 +255,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       // 查询失败（IPC 异常 / 非标准 id）不代表会话不存在：保持旧行为照常切换
       console.warn('[ChatV2Page] Failed to verify navigation target session:', getErrorMessage(error));
       if (!knownInMemory && isLatest()) {
-        onBeforeSessionReveal?.();
-        setCurrentSessionId(sid);
+        reveal();
       }
       return;
     }
@@ -224,8 +270,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         showGlobalNotification('warning', t('notes:reference.session_not_found', { defaultValue: 'Session not found' }));
         return;
       }
-      onBeforeSessionReveal?.();
-      setCurrentSessionId(sid);
+      reveal();
     }
 
     // 隐藏 draft 会话不进入左侧列表（外部 ensureActiveChatSession 激活 draft 时也会派发本事件）
@@ -309,9 +354,9 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       // 📱 移动端：向右滑动打开附件预览（MobileSlidingLayout rightPanel）
       setMobileResourcePanelOpen(true);
     } else {
-      setAttachmentPreviewOpen(true);
+      showAttachment();
     }
-  }, [isSmallScreen, setAttachmentPreviewOpen, setMobileResourcePanelOpen, setOpenApp]);
+  }, [isSmallScreen, showAttachment, setMobileResourcePanelOpen, setOpenApp]);
 
   useEventRegistry([
     {
@@ -369,6 +414,9 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     }
 
     if (source.kind === 'pdf') {
+      // 桌面工作台由 WorkbenchEventBridge 给前台阅读器传递页码和原句。
+      // 此处再派发会创建第二个预览，并把高亮请求发往隐藏的聊天侧栏。
+      if (workbenchBus.isEnabled()) return;
       const pageMatch = /^page:(\d+)$/.exec(source.locator ?? '');
       const pageNumber = pageMatch ? Number(pageMatch[1]) : undefined;
       const sourceId = source.sourceId;
@@ -790,10 +838,6 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
   }, [t]);
 
   // ========== P1-07: 命令面板 CHAT_* 事件监听 ==========
-  // 使用 ref 保存 currentSessionId 以便事件处理器可以访问最新值
-  const currentSessionIdRef = useRef(currentSessionId);
-  currentSessionIdRef.current = currentSessionId;
-
   // 获取当前会话 store 的辅助函数
   const getCurrentStore = useCallback(() => {
     const sessionId = currentSessionIdRef.current;
@@ -828,18 +872,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         console.log('[ChatV2Page] CHAT_TOGGLE_SIDEBAR triggered');
         handleSidebarCollapsedChange(!sidebarCollapsed);
       },
-      // 切换功能面板（Learning Hub 侧边栏）
-      [COMMAND_EVENTS.CHAT_TOGGLE_PANEL]: () => {
-        console.log('[ChatV2Page] CHAT_TOGGLE_PANEL triggered');
-        if (isSmallScreen) {
-          // 移动端：打开右侧滑屏资源库
-          setMobileResourcePanelOpen(prev => !prev);
-          // 打开资源库时关闭左侧栏
-          setSessionSheetOpen(false);
-        } else {
-          toggleCanvasSidebar();
-        }
-      },
+      [COMMAND_EVENTS.CHAT_TOGGLE_PANEL]: toggleRightPanel,
       // 停止生成
       [COMMAND_EVENTS.CHAT_STOP_GENERATION]: () => {
         console.log('[ChatV2Page] CHAT_STOP_GENERATION triggered');
@@ -989,9 +1022,9 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
 
   // 监听外部预填充输入框事件
   useEffect(() => {
-    return addTypedEventListener<{ content: string; autoSend?: boolean }>('CHAT_V2_SET_INPUT', (detail) => {
-      const { content } = detail ?? {};
-      if (!content) return;
+    return addTypedEventListener<{ content: string; autoSend?: boolean; handoff?: unknown }>('CHAT_V2_SET_INPUT', (detail) => {
+      const { content, handoff } = detail ?? {};
+      if (!content || handoff) return;
 
       const store = getCurrentStore();
       if (store) {

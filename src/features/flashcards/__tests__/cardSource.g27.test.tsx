@@ -283,14 +283,10 @@ describe('G27 cardSource & openReviewCardSource mm:ss preservation', () => {
 
   it('openReviewCardSource preserves 00:13 timestamp instead of dropping to bare resource 0:00', async () => {
     invokeMock.mockResolvedValue({
-      items: [
-        {
-          id: 'anki_m1',
-          front: '核心定理是什么？',
-          back: '证明要点\n[媒体@file_lec_1:00:13]',
-          sourceRef: { kind: 'resource', id: 'file_lec_1', title: 'lecture.mp4' },
-        },
-      ],
+      id: 'anki_m1',
+      front: '核心定理是什么？',
+      back: '证明要点\n[媒体@file_lec_1:00:13]',
+      sourceRef: { kind: 'resource', id: 'file_lec_1', title: 'lecture.mp4' },
     });
 
     const onMediaOpen = vi.fn();

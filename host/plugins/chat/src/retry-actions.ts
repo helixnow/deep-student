@@ -56,75 +56,60 @@ function admitAndRegister(state: ChatV2State, sessionId: string): StreamRegistra
   return registration;
 }
 
-interface DeleteLogText { begin: string; deleted: string; failed: string; commit: string; summary: string; refs: string }
-const RETRY_TEXT: DeleteLogText = {
-  begin: 'Failed to begin transaction for retry', deleted: 'Deleted message for retry',
-  failed: 'for retry', commit: 'Failed to commit transaction for retry',
-  summary: 'messages after user message for retry (transaction committed)', refs: 'retry',
-};
-const EDIT_TEXT: DeleteLogText = {
-  begin: 'Failed to begin transaction', deleted: 'Deleted subsequent message',
-  failed: '', commit: 'Failed to commit transaction',
-  summary: 'subsequent messages after editing (transaction committed)', refs: 'edit',
-};
-
-/** `let _ = conn.execute("ROLLBACK", [])`: the rollback outcome is deliberately discarded. */
-function rollbackIgnoringError(conn: SqlExecutor): boolean {
-  try { conn.exec('ROLLBACK'); return true; } catch { return false; }
-}
-
-/** The shared BEGIN IMMEDIATE delete loop + post-commit VFS decrement (send_message.rs:1069-1157 / 1531-1616). */
-function deleteMessagesWithRefs(deps: RetryCommandDeps, ids: readonly string[], text: DeleteLogText): void {
+/**
+ * Selection, rewinding and changing the retained turn are one database operation.
+ * A rejected edit or variant write must also leave the old workers and VFS refs intact.
+ */
+function rewindMessages(deps: RetryCommandDeps, sessionId: string, messageId: string,
+  action: 'edit' | 'retry', expectedFollowingIds: string[] | undefined,
+  updateRetained?: (tx: SqlExecutor, current: ChatMessage) => void): string[] {
   const { log } = deps;
-  if (ids.length === 0) return;
   const conn = databaseOperation(() => deps.database.getConnSafe());
-  const resourceIds: string[] = [];
-  for (const id of ids) {
-    let message: ChatMessage | null = null;
-    try { message = getMessage(conn, id); } catch { message = null; }
-    const snapshot = message?._meta?.contextSnapshot;
-    if (snapshot != null) resourceIds.push(...contextSnapshotAllResourceIds(snapshot));
-  }
-  try { conn.exec('BEGIN IMMEDIATE'); }
-  catch (error) {
-    log.error(`[ChatV2::handlers] ${text.begin}: ${errorText(error)}`);
-    throw new ChatV2Error('Database', errorText(error));
-  }
-  let deleted = 0;
-  let deleteError: string | null = null;
-  for (const id of ids) {
-    try {
-      deleteMessage(conn, id);
-      deleted += 1;
-      log.debug(`[ChatV2::handlers] ${text.deleted}: msg_id=${id}`);
-    } catch (error) {
-      log.error(`[ChatV2::handlers] Failed to delete message ${id}${text.failed ? ` ${text.failed}` : ''}: ${errorText(error)}`);
-      deleteError = `Failed to delete message ${id}: ${errorText(error)}`;
-      break;
+  const { ids, resourceIds } = databaseOperation(() => conn.transaction(tx => {
+    ensureSessionWritable(tx, sessionId);
+    const all = getSessionMessages(tx, sessionId);
+    const index = all.findIndex(message => message.id === messageId);
+    if (index < 0) throw new ChatV2Error('MessageNotFound', messageId);
+    // Legacy callers may omit the scope. An explicit [] protects a previously last reply.
+    if (expectedFollowingIds && (expectedFollowingIds.length !== all.length - index - 1
+      || expectedFollowingIds.some((id, i) => id !== all[index + 1 + i]?.id))) {
+      throw new ChatV2Error('Validation', 'Later messages changed. Confirm the new selection before retrying.');
+    }
+    // Only a non-versioned retry replaces the original message as well.
+    const removed = all.slice(index + (updateRetained ? 1 : 0));
+    const resourceIds: string[] = [];
+    for (const message of removed) {
+      const snapshot = message._meta?.contextSnapshot;
+      if (snapshot) resourceIds.push(...contextSnapshotAllResourceIds(snapshot));
+      deleteMessage(tx, message.id);
+    }
+    updateRetained?.(tx, all[index]!);
+    return { ids: removed.map(message => message.id), resourceIds };
+  }, { behavior: 'immediate' }));
+  if (ids.length) {
+    log.info(`[ChatV2::handlers] Deleted ${ids.length} messages for ${action} (transaction committed)`);
+    try { deps.superSession()?.cancelWorkersDispatchedIn(sessionId, ids); }
+    catch (error) {
+      log.warn(`[ChatV2::handlers] Failed to cancel workers after ${action}: ${errorText(error)}`);
     }
   }
-  if (deleteError !== null) {
-    rollbackIgnoringError(conn);
-    throw new ChatV2Error('Database', deleteError);
-  }
-  try { conn.exec('COMMIT'); }
-  catch (error) {
-    log.error(`[ChatV2::handlers] ${text.commit}: ${errorText(error)}`);
-    throw new ChatV2Error('Database', errorText(error));
-  }
-  log.info(`[ChatV2::handlers] Deleted ${deleted} ${text.summary}`);
-  if (resourceIds.length === 0) return;
+  if (resourceIds.length) decrementRemovedRefs(deps, resourceIds, action);
+  return ids;
+}
+
+function decrementRemovedRefs(deps: RetryCommandDeps, resourceIds: string[], action: 'edit' | 'retry'): void {
+  const { log } = deps;
   let vfsConn: SqlExecutor;
   try { vfsConn = deps.vfsRefs.getConnection(); }
   catch {
-    log.warn(`[ChatV2::handlers] Failed to get vfs_db connection for decrement refs (${text.refs})`);
+    log.warn(`[ChatV2::handlers] Failed to get vfs_db connection for decrement refs (${action})`);
     return;
   }
   try {
     deps.vfsRefs.decrementMany(vfsConn, resourceIds);
-    log.debug(`[ChatV2::handlers] Decremented ${resourceIds.length} VFS refs after ${text.refs} delete`);
+    log.debug(`[ChatV2::handlers] Decremented ${resourceIds.length} VFS refs after ${action} delete`);
   } catch (error) {
-    log.warn(`[ChatV2::handlers] Failed to decrement ${resourceIds.length} VFS refs after ${text.refs} delete (non-fatal): ${errorText(error)}`);
+    log.warn(`[ChatV2::handlers] Failed to decrement ${resourceIds.length} VFS refs after ${action} delete (non-fatal): ${errorText(error)}`);
   }
 }
 
@@ -147,13 +132,9 @@ function spawnPipeline(deps: RetryCommandDeps, window: WindowRef, request: Backe
   })());
 }
 
-function cancelDispatchedWorkers(deps: RetryCommandDeps, sessionId: string, ids: string[]): void {
-  deps.superSession()?.cancelWorkersDispatchedIn(sessionId, ids);
-}
-
 /** `chat_v2_retry_message` (send_message.rs:919-1240). */
 export async function retryMessageAction(deps: RetryCommandDeps, sessionId: string, messageId: string,
-  options: (SendOptions & { preserveVariant?: boolean | null }) | null, window: WindowRef): Promise<RetryMessageResult> {
+  options: (SendOptions & { preserveVariant?: boolean | null }) | null, window: WindowRef, expectedFollowingIds?: string[]): Promise<RetryMessageResult> {
   const { database, state, log } = deps;
   log.info(`[ChatV2::handlers] chat_v2_retry_message: session_id=${sessionId}, message_id=${messageId}`);
   ensureSessionWritable(databaseOperation(() => database.getConnSafe()), sessionId);
@@ -181,17 +162,9 @@ export async function retryMessageAction(deps: RetryCommandDeps, sessionId: stri
       log.info(`[ChatV2::handlers] Retry with restored context refs: count=${restoredRefs.length}`);
     }
     const preserveVariant = (options as { preserveVariant?: boolean } | null)?.preserveVariant === true;
-    const toDelete = rewindIds(deps, sessionId, messageId, preserveVariant ? 1 : 0, all =>
-      log.info(`[ChatV2::handlers] Retry: found ${all} total messages in session`),
-      (index, total, count) => log.info(`[ChatV2::handlers] Retry: target_index=${index}, total_messages=${total}, to_delete=${count}`));
-    cancelDispatchedWorkers(deps, sessionId, toDelete);
-    deleteMessagesWithRefs(deps, toDelete, RETRY_TEXT);
     let newVariantId: string | undefined;
-    if (preserveVariant) {
-      const conn = databaseOperation(() => database.getConnSafe());
-      databaseOperation(() => conn.transaction(tx => {
-        const currentOriginal = getMessage(tx, messageId);
-        if (currentOriginal === null) throw new ChatV2Error('MessageNotFound', messageId);
+    const toDelete = rewindMessages(deps, sessionId, messageId, 'retry', expectedFollowingIds,
+      preserveVariant ? (tx, currentOriginal) => {
         const existingVariants = currentOriginal.variants && currentOriginal.variants.length > 0
           ? currentOriginal.variants.map(v => ({
               ...v,
@@ -240,8 +213,7 @@ export async function retryMessageAction(deps: RetryCommandDeps, sessionId: stri
           activeVariantId: newVariantId,
           variants: [...existingVariants, nextVariant],
         }, log);
-      }, { behavior: 'immediate' }));
-    }
+      } : undefined);
     let merged = applyOriginalSkillSnapshotOverrides(applyReplayModeOverrides({ ...(options ?? {}) }),
       original._meta, user.messageMeta);
     merged = {
@@ -264,23 +236,10 @@ export async function retryMessageAction(deps: RetryCommandDeps, sessionId: stri
   } finally { if (!spawned) guard.dispose(); }
 }
 
-/** Index-based rewind used by both handlers (send_message.rs:1033-1063 / 1495-1523). */
-function rewindIds(deps: RetryCommandDeps, sessionId: string, messageId: string, offset: 0 | 1,
-  found: ((total: number) => void) | null, report: (index: number, total: number, count: number) => void): string[] {
-  const conn = databaseOperation(() => deps.database.getConnSafe());
-  const all = getSessionMessages(conn, sessionId);
-  found?.(all.length);
-  const index = all.findIndex(message => message.id === messageId);
-  if (index < 0) throw new ChatV2Error('MessageNotFound', messageId);
-  const ids = all.slice(index + offset).map(message => message.id);
-  report(index, all.length, ids.length);
-  return ids;
-}
-
 /** `chat_v2_edit_and_resend` (send_message.rs:1268-1698). */
 export async function editAndResendAction(deps: RetryCommandDeps, sessionId: string, messageId: string,
   newContent: string, newContextRefs: SendContextRef[] | null, newPathMap: Record<string, string> | null,
-  options: SendOptions | null, window: WindowRef): Promise<EditAndResendResult> {
+  options: SendOptions | null, window: WindowRef, expectedFollowingIds?: string[]): Promise<EditAndResendResult> {
   const { database, state, log } = deps;
   log.info(`[ChatV2::handlers] chat_v2_edit_and_resend: session_id=${sessionId}, message_id=${messageId}, new_content_len=${utf8ByteLength(newContent)}`);
   ensureSessionWritable(databaseOperation(() => database.getConnSafe()), sessionId);
@@ -318,8 +277,7 @@ export async function editAndResendAction(deps: RetryCommandDeps, sessionId: str
         : filterPathMapForSendRefs(newPathMap ?? originalSnapshot?.pathMap, newContextRefs)
       : filterPathMapForSendRefs(originalSnapshot?.pathMap, finalRefs);
 
-    const conn = databaseOperation(() => database.getConnSafe());
-    databaseOperation(() => conn.transaction(tx => {
+    const toDelete = rewindMessages(deps, sessionId, messageId, 'edit', expectedFollowingIds, (tx, current) => {
       invalidateCompactionForMessage(tx, sessionId, messageId, log);
       for (const block of getMessageBlocks(tx, messageId)) {
         if (block.type !== 'content') continue;
@@ -330,22 +288,17 @@ export async function editAndResendAction(deps: RetryCommandDeps, sessionId: str
       }
       if (finalRefs !== null) {
         const userRefs = finalRefs.map(sendRefToContextRef);
-        const meta = { ...(original._meta ?? {}) };
+        const meta = { ...(current._meta ?? {}) };
         if (userRefs.length === 0) delete meta.contextSnapshot;
         else {
           const snapshot = createUserRefsSnapshot(userRefs) ?? newContextSnapshot();
           if (finalPathMap !== null) snapshot.pathMap = { ...finalPathMap };
           meta.contextSnapshot = snapshot;
         }
-        updateMessage(tx, { ...original, _meta: meta });
+        updateMessage(tx, { ...current, _meta: meta });
         log.info(`[ChatV2::handlers] Updated context_snapshot for edited user message: user_refs=${userRefs.length}`);
       }
-    }));
-
-    const toDelete = rewindIds(deps, sessionId, messageId, 1, null, (index, total, count) =>
-      log.info(`[ChatV2::handlers] edit_and_resend: target_index=${index}, original_id=${messageId}, total_messages=${total}, to_delete=${count}`));
-    cancelDispatchedWorkers(deps, sessionId, toDelete);
-    deleteMessagesWithRefs(deps, toDelete, EDIT_TEXT);
+    });
 
     const assistantMessageId = generateMessageId();
     let merged = applyOriginalSkillSnapshotOverrides(applyReplayModeOverrides({ ...(options ?? {}) }), original._meta, null);

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 394" width="390" height="394" role="img">
+<title>手机搜索建议稿，先读命中句，再决定是否编辑</title>
+<rect width="390" height="394" fill="#f1f5f4" rx="16"/>
+<g font-family="-apple-system,BlinkMacSystemFont,PingFang SC,Microsoft YaHei,sans-serif">
+<text x="18" y="28" font-size="12" font-weight="600" fill="#146656">设计建议　·　搜索结果</text>
+<rect x="14" y="44" width="362" height="332" rx="15" fill="#fff" stroke="#dae3e0"/>
+<path d="M44 66l-8 8 8 8" fill="none" stroke="#2b4142" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="195" y="81" font-size="16" text-anchor="middle" font-weight="600" fill="#233939">搜索资源</text>
+<rect x="29" y="101" width="332" height="43" rx="11" fill="#f1f4f3"/>
+<g stroke="#4e6664" fill="none" stroke-width="1.65" stroke-linecap="round"><circle r="6.7" cx="50" cy="121"/><path d="M55 126l5 5M333 118l9 9m-9 0 9-9"/></g>
+<text x="73" y="128" font-size="16" fill="#203b39">nadph</text>
+<text x="32" y="176" font-size="13" fill="#4c6564">正文命中　1 篇</text>
+<path d="M31 190H360 M31 299H360" stroke="#e2e8e6"/>
+<text x="32" y="218" font-size="17" font-weight="600" fill="#182e2c">光合作用｜课堂试记</text>
+<g font-size="15" fill="#304846">
+<text x="32" y="248">光反应产生 ATP 和</text><rect x="163" y="231" width="62" height="22" fill="#ffebb0" rx="4"/>
+<text x="167" y="248" font-weight="600">NADPH</text><text x="226" y="248">。</text></g>
+<text x="32" y="278" font-size="13" fill="#58706c">笔记　·　今天</text>
+<path d="M340 236l6 6-6 6" stroke="#526d6a" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+<text x="32" y="330" font-weight="600" font-size="14" fill="#146656">点结果，先看到原句</text>
+<text x="32" y="353" font-size="13" fill="#506563">点正文或「编辑」后再弹出键盘。</text>
+</g></svg>

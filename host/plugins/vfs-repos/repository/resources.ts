@@ -314,14 +314,14 @@ export class ResourceRepo implements ResourceRepository {
       const cutoff = Date.now() - gracePeriodMs;
       const noteIds = conn.all<{ id: string }>(
         `SELECT id FROM resources
-         WHERE type = 'note'
+         WHERE type = 'note' AND ref_count = 0
            AND updated_at < ?1
            AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.resource_id = resources.id)`,
         [cutoff],
       ).map((row) => row.id);
       const mindmapIds = conn.all<{ id: string }>(
         `SELECT id FROM resources
-         WHERE type = 'mindmap'
+         WHERE type = 'mindmap' AND ref_count = 0
            AND updated_at < ?1
            AND NOT EXISTS (SELECT 1 FROM mindmaps m WHERE m.resource_id = resources.id)
            AND NOT EXISTS (SELECT 1 FROM mindmap_versions mv WHERE mv.resource_id = resources.id)`,

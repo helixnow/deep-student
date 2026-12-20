@@ -32,10 +32,10 @@ function manifestKey(deviceId: string): string {
   return `manifests/${deviceIdShortHash(deviceId)}.json`;
 }
 
-function putObject(storage: MemoryCloud, id: string, data: Uint8Array): string {
+function putObject(storage: MemoryCloud, id: string, data: Uint8Array): ManifestVersion {
   const checksum = sha256(data);
   storage.putAt(`backups/${id}.zip`, data);
-  return checksum;
+  return { id, checksum, size: data.byteLength };
 }
 
 function writeManifest(storage: MemoryCloud, deviceId: string, versions: ManifestVersion[]): void {
@@ -80,10 +80,7 @@ it('healthy_plaintext_repo_reports_all_green', async () => {
   const storage = new MemoryCloud();
   const first = putObject(storage, 'version-one', Buffer.from('PK\u0003\u0004 plain zip payload one'));
   const second = putObject(storage, 'version-two', Buffer.from('PK\u0003\u0004 plain zip payload two'));
-  writeManifest(storage, 'device-a', [
-    { id: 'version-one', checksum: first, size: 29 },
-    { id: 'version-two', checksum: second, size: 29 },
-  ]);
+  writeManifest(storage, 'device-a', [first, second]);
 
   const report = await runRepoCheck(storage);
 
@@ -97,14 +94,26 @@ it('healthy_plaintext_repo_reports_all_green', async () => {
   expect(report.bytesVerified).toBeGreaterThan(0);
 });
 
+it('reports an incorrect manifest size even when the object checksum matches', async () => {
+  const storage = new MemoryCloud();
+  const version = putObject(storage, 'wrong-size', Buffer.from('PK archive'));
+  writeManifest(storage, 'device-a', [{ ...version, size: version.size + 1 }]);
+
+  const report = await runRepoCheck(storage);
+
+  expect(report.status).toBe('problemsFound');
+  expect(report.bytesVerified).toBe(version.size);
+  expect(report.problems).toMatchObject([{
+    kind: 'corruptManifest', versionId: version.id, objectKey: 'backups/wrong-size.zip',
+  }]);
+});
+
 it('healthy_encrypted_repo_reports_all_green', async () => {
   const storage = new MemoryCloud();
   storage.insertRaw('.encryption-marker', encryptionMarker());
   const object = await dsbkObject(Buffer.alloc(1024, 0x5a));
-  const checksum = putObject(storage, 'encrypted-version', object);
-  writeManifest(storage, 'device-a', [
-    { id: 'encrypted-version', checksum, size: object.byteLength },
-  ]);
+  const version = putObject(storage, 'encrypted-version', object);
+  writeManifest(storage, 'device-a', [version]);
 
   const report = await runRepoCheck(storage);
 
@@ -120,10 +129,7 @@ it('missing_object_is_reported_with_version_id', async () => {
   const storage = new MemoryCloud();
   const keep = putObject(storage, 'version-keep', Buffer.from('PK\u0003\u0004 healthy'));
   const lost = putObject(storage, 'version-lost', Buffer.from('PK\u0003\u0004 will vanish'));
-  writeManifest(storage, 'device-a', [
-    { id: 'version-keep', checksum: keep, size: 14 },
-    { id: 'version-lost', checksum: lost, size: 19 },
-  ]);
+  writeManifest(storage, 'device-a', [keep, lost]);
   storage.removeRaw('backups/version-lost.zip');
 
   const report = await runRepoCheck(storage);
@@ -141,10 +147,8 @@ it('corrupted_ciphertext_reports_checksum_and_header_problems', async () => {
   const storage = new MemoryCloud();
   storage.insertRaw('.encryption-marker', encryptionMarker());
   const object = await dsbkObject(Buffer.alloc(1024, 0x11));
-  const checksum = putObject(storage, 'encrypted-corrupt', object);
-  writeManifest(storage, 'device-a', [
-    { id: 'encrypted-corrupt', checksum, size: object.byteLength },
-  ]);
+  const version = putObject(storage, 'encrypted-corrupt', object);
+  writeManifest(storage, 'device-a', [version]);
   storage.insertRaw('backups/encrypted-corrupt.zip', 'DSBK\u0009 corrupted');
 
   const report = await runRepoCheck(storage);
@@ -159,10 +163,8 @@ it('plaintext_object_in_encrypted_repo_is_reported', async () => {
   const storage = new MemoryCloud();
   storage.insertRaw('.encryption-marker', encryptionMarker());
   const object = await dsbkObject(Buffer.alloc(512, 0x22));
-  const checksum = putObject(storage, 'encrypted-plaintext', object);
-  writeManifest(storage, 'device-a', [
-    { id: 'encrypted-plaintext', checksum, size: object.byteLength },
-  ]);
+  const version = putObject(storage, 'encrypted-plaintext', object);
+  writeManifest(storage, 'device-a', [version]);
   storage.insertRaw('backups/encrypted-plaintext.zip', 'PK\u0003\u0004 plaintext leaked into encrypted repo');
 
   const report = await runRepoCheck(storage);
@@ -173,10 +175,8 @@ it('plaintext_object_in_encrypted_repo_is_reported', async () => {
 
 it('orphan_object_is_reported_and_check_stays_read_only', async () => {
   const storage = new MemoryCloud();
-  const checksum = putObject(storage, 'version-referenced', Buffer.from('PK\u0003\u0004 referenced'));
-  writeManifest(storage, 'device-a', [
-    { id: 'version-referenced', checksum, size: 17 },
-  ]);
+  const version = putObject(storage, 'version-referenced', Buffer.from('PK\u0003\u0004 referenced'));
+  writeManifest(storage, 'device-a', [version]);
   storage.insertRaw('backups/20990101-000000-000-zzzzzz-orphan01.zip', 'orphaned bytes');
   storage.insertRaw('manifests/device-a.json.deadbeef.tmp', '{"leftover":true}');
 
@@ -196,10 +196,8 @@ it('orphan_object_is_reported_and_check_stays_read_only', async () => {
 
 it('corrupt_manifest_is_reported_without_aborting_check', async () => {
   const storage = new MemoryCloud();
-  const checksum = putObject(storage, 'version-healthy', Buffer.from('PK\u0003\u0004 healthy'));
-  writeManifest(storage, 'device-a', [
-    { id: 'version-healthy', checksum, size: 14 },
-  ]);
+  const version = putObject(storage, 'version-healthy', Buffer.from('PK\u0003\u0004 healthy'));
+  writeManifest(storage, 'device-a', [version]);
   storage.insertRaw('manifests/rogue-device.json', 'not-json at all');
 
   const report = await runRepoCheck(storage);
@@ -211,10 +209,8 @@ it('corrupt_manifest_is_reported_without_aborting_check', async () => {
 
 it('truncated_listing_never_reports_all_green', async () => {
   const storage = new MemoryCloud();
-  const checksum = putObject(storage, 'version-healthy', Buffer.from('PK\u0003\u0004 healthy payload'));
-  writeManifest(storage, 'device-a', [
-    { id: 'version-healthy', checksum, size: 22 },
-  ]);
+  const version = putObject(storage, 'version-healthy', Buffer.from('PK\u0003\u0004 healthy payload'));
+  writeManifest(storage, 'device-a', [version]);
   storage.truncatedPrefixes.add('manifests/');
   storage.truncatedPrefixes.add('backups/');
 
@@ -229,10 +225,8 @@ it('truncated_listing_never_reports_all_green', async () => {
 
 it('truncated_manifests_listing_suppresses_orphan_false_positives', async () => {
   const storage = new MemoryCloud();
-  const checksum = putObject(storage, 'version-healthy', Buffer.from('PK\u0003\u0004 healthy payload'));
-  writeManifest(storage, 'device-a', [
-    { id: 'version-healthy', checksum, size: 22 },
-  ]);
+  const version = putObject(storage, 'version-healthy', Buffer.from('PK\u0003\u0004 healthy payload'));
+  writeManifest(storage, 'device-a', [version]);
   storage.insertRaw('backups/20990101-000000-000-zzzzzz-orphan01.zip', 'bytes');
   storage.truncatedPrefixes.add('manifests/');
 
@@ -246,10 +240,8 @@ it('truncated_manifests_listing_suppresses_orphan_false_positives', async () => 
 it('resumable_provider_retries_from_partial_and_reports_green', async () => {
   const storage = new FlakyResumableCloud(8, 1);
   const payload = Buffer.from('PK\u0003\u0004 resumable repo-check payload');
-  const checksum = putObject(storage, 'version-resumable', payload);
-  writeManifest(storage, 'device-a', [
-    { id: 'version-resumable', checksum, size: payload.byteLength },
-  ]);
+  const version = putObject(storage, 'version-resumable', payload);
+  writeManifest(storage, 'device-a', [version]);
 
   const report = await runRepoCheck(storage);
 
@@ -261,10 +253,8 @@ it('resumable_provider_retries_from_partial_and_reports_green', async () => {
 it('exhausted_resumable_retries_stay_incomplete', async () => {
   const storage = new FlakyResumableCloud(4, 10);
   const payload = Buffer.from('PK\u0003\u0004 never finishes');
-  const checksum = putObject(storage, 'version-never', payload);
-  writeManifest(storage, 'device-a', [
-    { id: 'version-never', checksum, size: payload.byteLength },
-  ]);
+  const version = putObject(storage, 'version-never', payload);
+  writeManifest(storage, 'device-a', [version]);
 
   const report = await runRepoCheck(storage);
 

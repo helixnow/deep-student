@@ -12,6 +12,7 @@ import type { AttachmentMeta } from '@/features/chat/core/types/common';
 const mocks = vi.hoisted(() => ({
   getBatchPdfProcessingStatus: vi.fn(),
   addAttachment: vi.fn(),
+  removeAttachment: vi.fn(),
   addContextRef: vi.fn(),
   getResourceRefsV2: vi.fn(),
   createOrReuse: vi.fn(),
@@ -40,6 +41,11 @@ vi.mock('@/features/chat/core/session/sessionManager', () => ({
     get: () => ({
       getState: () => ({
         addAttachment: mocks.addAttachment,
+        removeAttachment: mocks.removeAttachment,
+        attachments: [
+          { id: 'old', sourceId: 'note_a', resourceId: 'older-revision', name: '课堂笔记' },
+          { id: 'other', sourceId: 'note_b', resourceId: 'same-name', name: '课堂笔记' },
+        ],
         addContextRef: mocks.addContextRef,
       }),
     }),
@@ -100,6 +106,15 @@ beforeEach(() => {
 });
 
 describe('#449 library reference attaches the real processing status', () => {
+  it('replaces an earlier revision of the same note while keeping a namesake', async () => {
+    const { result } = renderHook(() => useVfsContextInject());
+    await act(async () => {
+      await result.current.injectToChat({ sourceType: 'note', sourceId: 'note_a', name: '课堂笔记' });
+    });
+    expect(mocks.removeAttachment).toHaveBeenCalledExactlyOnceWith('old');
+    expect(lastAddedAttachment()).toMatchObject({ sourceId: 'note_a', name: '课堂笔记' });
+  });
+
   it('useReferenceToChat: a completed PDF is ready with backend readyModes and sendable', async () => {
     mocks.getBatchPdfProcessingStatus.mockResolvedValue(completedStatus());
     const { result } = renderHook(() => useReferenceToChat());

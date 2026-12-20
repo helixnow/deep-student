@@ -17,6 +17,32 @@ describe('repo.rs remaining message persistence contracts', () => {
     s = host.ctx.chatSession; s.createSession(newSession('sess_persist', 'chat'));
   });
   afterEach(async () => { await host.dispose(); f.dispose(); });
+  it('projects managed image URLs on full, tail and paged loads without changing the persisted message', async () => {
+    const user = s.newUserMessage('sess_persist', []);
+    const urls = [
+      'C:\\old\\slots\\slotA\\images\\旧课件\\示例 1.png',
+      'asset://localhost/%2Fhome%2Fold%2Fslots%2FslotB%2Fnotes_assets%2Fa%20b.png',
+      'file:///Users/external/images/示例.png',
+      'https://example.org/slots/slotA/images/remote.png',
+      '/old/slots/slotA/images/../secrets.png',
+      'data:image/png;base64,eA==',
+    ];
+    user.attachments = urls.map((previewUrl, id) => ({
+      id: String(id), name: '示例.png', type: 'image', mimeType: 'image/png', status: 'ready', size: 1, previewUrl,
+    }));
+    s.createMessage(user);
+    const sessionId = 'sess_persist';
+    for (const response of [
+      await host.invoke<LoadSessionResponse>('chat_v2_load_session', { sessionId }),
+      await host.invoke<LoadSessionResponse>('chat_v2_load_session', { sessionId, tailLimit: 1 }),
+      await host.invoke<Pick<LoadSessionResponse, 'messages'>>('chat_v2_load_messages_page', { sessionId, limit: 1 }),
+    ]) {
+      expect(response.messages[0]?.attachments?.map(attachment => attachment.previewUrl)).toEqual([
+        'images/旧课件/示例 1.png', 'notes_assets/a b.png', ...urls.slice(2),
+      ]);
+    }
+    expect(s.getMessage(user.id)?.attachments?.map(attachment => attachment.previewUrl)).toEqual(urls);
+  });
   it('test_insert_or_replace_message_cascades_blocks', () => {
     const message = s.newAssistantMessage('sess_persist'); message.blockIds = ['blk_anki']; s.createMessage(message);
     s.createBlock({ id: 'blk_anki', messageId: message.id, type: 'anki_cards', status: 'pending' });

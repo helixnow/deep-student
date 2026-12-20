@@ -64,6 +64,14 @@ function setup(withSecure = true) {
 }
 
 describe('settings', () => {
+  it('保留远端更新时间，包括同值的更新，后续本机同值保存不改写来源时间', () => {
+    const { store } = setup(false);
+    const remote = '2026-11-05T12:00:00.456789+08:00';
+    store.save('pdf.settings', 'normal');
+    store.save('pdf.settings', 'normal', remote);
+    store.save('pdf.settings', 'normal');
+    expect(store.listByPrefix('pdf.')).toEqual([{ key: 'pdf.settings', value: 'normal', updatedAt: remote }]);
+  });
   it('save/get/delete 与 UPSERT 值不变时不更新 updated_at', () => {
     const { store, db } = setup();
     store.save('general.theme', 'dark');

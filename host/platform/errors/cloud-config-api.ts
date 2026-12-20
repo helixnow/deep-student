@@ -12,7 +12,7 @@
  * kernel `CommandError`（`{code,message,data?,traceId?}`），命令层原样透传。
  */
 import type {
-  CloudConfigPublishResponse,
+  CloudConfigExpectation, CloudConfigPublishResponse,
   CloudConfigSsotResponse,
 } from '../../../contracts/ipc/generated/F4-security.ts';
 import type {
@@ -24,17 +24,22 @@ export interface CloudConfigPublishArgs {
   config: SafeCloudStorageConfig__De;
   credentials: CloudStorageCredentials;
   encryptionPasswordIsPreexisting?: boolean | null;
+  expected?: CloudConfigExpectation;
 }
 
 export interface CloudConfigService {
+  /** Read the saved location and credentials as one view between publications. */
+  readPublished<T>(read: () => Promise<T>): Promise<T>;
+  /** Legacy credential commands share the restore check and the SSOT publication queue. */
+  mutateCredentials<T>(write: () => Promise<T>, expected?: CloudConfigExpectation): Promise<T>;
   /** `cloud_config_ssot_save_with_database`：校验/规范化并写 SSOT，返回已配置视图。 */
-  save(config: SafeCloudStorageConfig__De): Promise<CloudConfigSsotResponse>;
+  save(config: SafeCloudStorageConfig__De, expected?: CloudConfigExpectation): Promise<CloudConfigSsotResponse>;
   /** `cloud_config_ssot_get_with_database`：未配置返回 `{configured:false}`，其余错误上抛。 */
   get(): Promise<CloudConfigSsotResponse>;
   /** `cloud_config_ssot_clear_with_database`：事务化删除凭据与 SSOT，返回未配置视图。 */
-  clear(): Promise<CloudConfigSsotResponse>;
-  /** `cloud_config_publish_with_database`：staged 凭据 + SSOT 两段写，失败回滚。 */
-  publish(args: CloudConfigPublishArgs): Promise<CloudConfigPublishResponse>;
+  clear(expected?: CloudConfigExpectation): Promise<CloudConfigSsotResponse>;
+  /** 配置和凭据一起发布。配对按来源完整替换，包括来源未设置加密密码的情况。 */
+  publish(args: CloudConfigPublishArgs, source?: 'pairing'): Promise<CloudConfigPublishResponse>;
 }
 
 // 必须引入 Context 才能合并到 cordis 重导出的 Context（而不是新建同名接口）。

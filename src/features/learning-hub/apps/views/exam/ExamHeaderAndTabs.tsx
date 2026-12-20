@@ -13,9 +13,12 @@ import {
   Plus,
   CaretDown,
   PencilSimple,
+  BookOpen,
+  Files,
   Table as TableIcon,
   Sparkle,
   DotsSixVertical,
+  DotsThree,
   WarningCircle,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
@@ -24,6 +27,7 @@ import { AppSelect, AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem, AppMen
 import { QBankAgentDiffBar } from '@/components/practice/QBankAgentDiffBar';
 import { cn } from '@/utils/cn';
 import { formatTime } from '@/utils/formatUtils';
+import { splitFilenameForMiddleEllipsis } from '@/utils/splitFilenameForMiddleEllipsis';
 import type { PracticeMode, Question, QuestionBankStats } from '@/api/questionBankApi';
 import type { GradingMode } from '@/api/practiceApi';
 import type { PendingAuthoringDraftView, QbankGenerationTask } from '@/types/qbankGeneration';
@@ -94,6 +98,27 @@ export interface ExamHeaderAndTabsProps {
   onReviewPendingDraft: (draft: PendingAuthoringDraftView) => void;
   onRevertQuestions: (targets: Question[]) => Promise<void>;
   onFocusQuestionById: (questionId: string) => void;
+}
+
+function ExamErrorDetails({ title, message }: { title: string; message: string }) {
+  const file = message.match(/[\\/]([^\\/\n]+\.[\w]+)$/)?.[1];
+  const parts = file && splitFilenameForMiddleEllipsis(file);
+  return (
+    <details open className="min-w-0 basis-full border-l-2 border-destructive/60 pl-2 text-sm text-foreground">
+      <summary className="cursor-pointer font-medium [overflow-wrap:anywhere]">
+        {title}
+        {file && (
+          <span className="flex min-w-0 text-xs text-muted-foreground" aria-hidden="true">
+            <span className="min-w-0 truncate">{parts ? parts.head : file}</span>
+            {parts && <span className="shrink-0 whitespace-pre">{parts.tail}</span>}
+          </span>
+        )}
+      </summary>
+      <p role="alert" tabIndex={0} className="mt-1 max-h-24 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere]">
+        {message}
+      </p>
+    </details>
+  );
 }
 
 export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
@@ -198,11 +223,14 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
           ? prev
           : next
       ));
+      if (activeRect.left < listRect.left) list.scrollLeft += activeRect.left - listRect.left;
+      else if (activeRect.right > listRect.right) list.scrollLeft += activeRect.right - listRect.right;
     };
 
     measure();
     const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
     observer?.observe(list);
+    list.querySelectorAll('[data-exam-tab]').forEach((tab) => observer?.observe(tab));
     window.addEventListener('resize', measure);
     return () => {
       observer?.disconnect();
@@ -324,19 +352,12 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
 
     if (error) {
       return (
-        <div className="flex-shrink-0 px-3 sm:px-4 py-2 border-b border-border/40 bg-muted/50" role="alert">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 min-w-0">
-              <WarningCircle size={14} className="shrink-0 text-destructive" aria-hidden="true" />
-              <span className="text-xs text-foreground/85 truncate" title={error}>
-                {t('exam_sheet:errors.loadQuestionsFailed')}: {error}
-              </span>
-            </div>
-            <DsButton variant="ghost" size="sm" onClick={onRetryQuestions} className="h-7 gap-1.5 px-2.5 text-xs">
-              <ArrowClockwise size={13} />
-              {t('common:actions.retry')}
-            </DsButton>
-          </div>
+        <div className="flex flex-shrink-0 flex-wrap items-center justify-end gap-y-1.5 border-b border-border/40 bg-muted/50 px-3 py-2 sm:px-4">
+          <ExamErrorDetails title={t('exam_sheet:errors.loadQuestionsFailed')} message={error} />
+          <DsButton variant="ghost" size="sm" onClick={onRetryQuestions} disabled={isLoading} className="!h-auto min-h-7 max-w-full gap-1.5 !whitespace-normal px-2.5 text-xs">
+            <ArrowClockwise size={13} />
+            {t('common:actions.retry')}
+          </DsButton>
         </div>
       );
     }
@@ -347,22 +368,20 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
             <div className="flex items-center gap-2 min-w-0">
               <WarningCircle size={14} className="shrink-0 text-warning" aria-hidden="true" />
-              <span className="truncate text-xs text-foreground/85">
+              <span className="min-w-0 text-xs text-foreground/85 [overflow-wrap:anywhere]">
                 {t('exam_sheet:uploader.import_interrupted', { count: questionsCount })}
               </span>
             </div>
-            <div className="flex items-center gap-2 flex-shrink-0 ml-auto">
-              {resumeError && (
-                <span className="text-xs text-destructive max-w-[200px] truncate" title={resumeError}>
-                  {resumeError}
-                </span>
-              )}
+            {resumeError && (
+              <ExamErrorDetails title={t('exam_sheet:uploader.resume_failure_title')} message={resumeError} />
+            )}
+            <div className="ml-auto min-w-0 max-w-full">
               <DsButton
                 variant="ghost"
                 size="sm"
                 onClick={onResumeImport}
                 disabled={isResuming}
-                className="h-7 gap-1.5 px-2.5 text-xs text-foreground hover:bg-foreground/[0.05]"
+                className="!h-auto min-h-7 max-w-full gap-1.5 !whitespace-normal px-2.5 text-xs text-foreground hover:bg-foreground/[0.05]"
               >
                 {isResuming ? (
                   <CircleNotch size={13} className="animate-spin motion-reduce:animate-none" />
@@ -476,7 +495,15 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
     useShellMobileHeader && viewMode === 'practice' && gradingMode === 'immediate' && hasQuestions;
   // 窄容器（如 480–701px 学习桌面分屏）收起低频动作（导出 / 统计摘要）进「更多」菜单，保证单行不挤压
   const collapseSecondaryIntoMore = isSmallScreen && !useShellMobileHeader;
-  const tabPadClass = isCompactContainer ? '!px-2' : '!px-2.5';
+  const tabPadClass = isCompactContainer ? 'min-w-[44px] !px-1' : '!px-2.5';
+  // A larger UI font leaves less room in the row, even at the same viewport width.
+  const compactTabs = isCompactContainer && !useShellMobileHeader;
+  const tabLabel = (label: string, Icon: typeof BookOpen) => compactTabs ? (
+    <>
+      <Icon size={18} aria-hidden="true" className="hidden @max-[16rem]/exam-tabs:block" />
+      <span className="@max-[16rem]/exam-tabs:sr-only">{label}</span>
+    </>
+  ) : label;
 
   return (
     <>
@@ -538,10 +565,10 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
       <div
         className={cn(
           'flex flex-shrink-0 items-center border-b border-border/35 bg-background',
-          useShellMobileHeader ? 'h-10 px-2.5' : isCompactContainer ? 'h-9 px-2' : 'h-9 px-3',
+          isCompactContainer ? 'h-11 px-2' : useShellMobileHeader ? 'h-10 px-2.5' : 'h-9 px-3',
         )}
       >
-        <div className="flex w-full min-w-0 flex-nowrap items-center justify-between gap-1.5 overflow-x-auto scrollbar-none">
+        <div className="flex h-full w-full min-w-0 flex-nowrap items-center justify-between gap-1.5">
           {/* 左侧一级 Tab；方向键在一级入口间移动焦点 */}
           <div
             ref={tabListRef}
@@ -549,7 +576,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
             aria-label={t('learningHub:exam.shell.primaryNav')}
             aria-orientation="horizontal"
             onKeyDown={handleTabListKeyDown}
-            className="relative flex flex-nowrap items-center gap-0.5 min-w-0 shrink-0"
+            className="@container/exam-tabs relative -mx-1 flex h-full min-w-0 flex-1 flex-nowrap items-center gap-0.5 overflow-x-auto px-1 scrollbar-none"
           >
             {/* 滑动选中指示器（在按钮下层随激活项平移/变宽） */}
             {tabIndicator && (
@@ -568,6 +595,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
               variant="ghost"
               size="sm"
               onClick={() => onRequestViewMode('list')}
+              title={compactTabs ? t('learningHub:exam.tab.questionBank') : undefined}
               data-exam-tab=""
               data-active={activeTopTab === 'list' || undefined}
               aria-pressed={activeTopTab === 'list'}
@@ -581,12 +609,13 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                   : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]'
               )}
             >
-              {t('learningHub:exam.tab.questionBank')}
+              {tabLabel(t('learningHub:exam.tab.questionBank'), BookOpen)}
             </DsButton>
             <DsButton
               variant="ghost"
               size="sm"
               onClick={() => onRequestViewMode('papers')}
+              title={compactTabs ? t('practice:batch.papers') : undefined}
               data-exam-tab=""
               data-active={viewMode === 'papers' || undefined}
               aria-pressed={viewMode === 'papers'}
@@ -600,7 +629,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                   : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]'
               )}
             >
-              {t('practice:batch.papers')}
+              {tabLabel(t('practice:batch.papers'), Files)}
             </DsButton>
             <DsButton
               variant="ghost"
@@ -611,6 +640,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                 }
               }}
               disabled={!hasQuestions}
+              title={compactTabs ? t('learningHub:exam.tab.practice') : undefined}
               data-exam-tab=""
               data-active={activeTopTab === 'practice' || undefined}
               aria-pressed={activeTopTab === 'practice'}
@@ -625,7 +655,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                 !hasQuestions && 'opacity-50 cursor-not-allowed'
               )}
             >
-              {t('learningHub:exam.tab.practice')}
+              {tabLabel(t('learningHub:exam.tab.practice'), PencilSimple)}
             </DsButton>
             {/* 二级视图收纳进「更多」菜单：移动端已由 UnifiedMobileHeader 单一「更多」菜单承载，此处不重复渲染第二个「更多」按钮 */}
             {hasQuestions && !useShellMobileHeader && (
@@ -638,28 +668,34 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                     data-active={activeTopTab === 'more' || undefined}
                     aria-pressed={activeTopTab === 'more'}
                     aria-label={t('learningHub:exam.tab.more')}
+                    title={compactTabs ? activeSecondaryTab?.label ?? t('learningHub:exam.tab.more') : undefined}
                     className={cn(
                       'group relative z-10 !h-7 !min-h-0 !py-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0 gap-1 ui-press',
                       tabPadClass,
                       coarseHitClassFor32,
+                      isCompactContainer && '!gap-1',
                       activeTopTab === 'more'
                         ? 'text-foreground hover:bg-transparent'
                         : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]'
                     )}
                   >
-                    {activeSecondaryTab?.label ?? t('learningHub:exam.tab.more')}
+                    {isCompactContainer && !activeSecondaryTab
+                      ? <DotsThree size={18} weight="bold" aria-hidden="true" />
+                      : tabLabel(activeSecondaryTab?.label ?? t('learningHub:exam.tab.more'), DotsThree)}
                     {sm2DueCount > 0 && viewMode !== 'sm2' && (
                       <span
-                        className="min-w-[18px] rounded-full bg-foreground/[0.06] px-1.5 py-px text-center font-mono text-2xs font-medium tabular-nums text-warning"
+                        className="min-w-[18px] rounded-full bg-foreground/[0.06] px-1.5 py-px text-center font-mono text-2xs font-medium tabular-nums text-warning @max-[16rem]/exam-tabs:hidden"
                         aria-hidden="true"
                       >
                         {sm2DueCount > 99 ? '99+' : sm2DueCount}
                       </span>
                     )}
-                    <CaretDown
-                      size={12}
-                      className="opacity-60 transition-transform duration-200 ease-out motion-reduce:transition-none group-aria-expanded:rotate-180"
-                    />
+                    {(!isCompactContainer || activeSecondaryTab) && (
+                      <CaretDown
+                        size={12}
+                        className="opacity-60 transition-transform duration-200 ease-out motion-reduce:transition-none group-aria-expanded:rotate-180 @max-[16rem]/exam-tabs:hidden"
+                      />
+                    )}
                   </DsButton>
                 </AppMenuTrigger>
                 <AppMenuContent align="start" width={180}>
@@ -827,6 +863,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                         '!min-h-0 gap-1 text-sm font-medium rounded-md ui-press',
                         useShellMobileHeader ? '!h-8' : '!h-7',
                         isSmallScreen ? '!px-2' : '!px-2.5',
+                        isCompactContainer && 'min-w-[44px]',
                         coarseHitClassFor32,
                         viewMode === 'upload'
                           ? 'bg-primary/12 text-primary hover:bg-primary/18'
@@ -835,7 +872,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                     >
                       <Plus size={14} />
                       {!isSmallScreen && <span>{t('learningHub:exam.tab.addQuestion')}</span>}
-                      <CaretDown size={11} className="opacity-60" />
+                      {!isCompactContainer && <CaretDown size={11} className="opacity-60" />}
                     </DsButton>
                   </AppMenuTrigger>
                   <AppMenuContent align="end" width={200}>

@@ -418,6 +418,9 @@
               }
             ],
             "x-option": "null"
+          },
+          "answer_merge_json": {
+            "type": "string"
           }
         },
         "required": ["data_json"]
@@ -712,6 +715,65 @@
       "frontend": "app"
     },
     {
+      "name": "data_governance_list_restored_sync_records",
+      "lane": "L20-sync",
+      "source": "host/plugins/sync/src/plugin.ts",
+      "async": true,
+      "args": [
+        {
+          "key": "databaseName",
+          "rustName": "database_name",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        },
+        {
+          "key": "batchId",
+          "rustName": "batch_id",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        },
+        {
+          "key": "offset",
+          "rustName": "offset",
+          "schema": {
+            "type": "integer",
+            "x-int": "u32",
+            "minimum": 0
+          },
+          "optional": true
+        },
+        {
+          "key": "limit",
+          "rustName": "limit",
+          "schema": {
+            "type": "integer",
+            "x-int": "u32",
+            "minimum": 0
+          },
+          "optional": true
+        }
+      ],
+      "injected": [
+        {
+          "kind": "app-handle"
+        }
+      ],
+      "result": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/RestoredSyncRecord"
+        }
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "app"
+    },
+    {
       "name": "data_governance_list_sync_snapshot_batches",
       "lane": "L20-sync",
       "rust": {
@@ -984,6 +1046,34 @@
       ],
       "result": {
         "type": "boolean"
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "app"
+    },
+    {
+      "name": "data_governance_preview_missing_records",
+      "lane": "L20-sync",
+      "source": "host/plugins/sync/src/plugin.ts",
+      "async": true,
+      "args": [
+        {
+          "key": "cloudConfig",
+          "rustName": "cloud_config",
+          "schema": {
+            "$ref": "_shared.json#/$defs/CloudStorageConfig"
+          },
+          "optional": false
+        }
+      ],
+      "injected": [
+        {
+          "kind": "app-handle"
+        }
+      ],
+      "result": {
+        "$ref": "#/$defs/MissingRecordsPreview"
       },
       "error": {
         "type": "string"
@@ -1440,6 +1530,22 @@
             "x-option": "null"
           },
           "optional": true
+        },
+        {
+          "key": "previewId",
+          "rustName": "preview_id",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
         }
       ],
       "injected": [
@@ -1475,6 +1581,78 @@
     }
   ],
   "$defs": {
+    "MissingRecordsPreview": {
+      "type": "object",
+      "properties": {
+        "preview_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "candidate_count": {
+          "type": "integer",
+          "x-int": "usize",
+          "minimum": 0
+        },
+        "tables": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MissingTableCount"
+          }
+        },
+        "skipped_existing": {
+          "type": "integer",
+          "x-int": "usize",
+          "minimum": 0
+        },
+        "skipped_dependencies": {
+          "type": "integer",
+          "x-int": "usize",
+          "minimum": 0
+        },
+        "skipped_ambiguous": {
+          "type": "integer",
+          "x-int": "usize",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "preview_id",
+        "candidate_count",
+        "tables",
+        "skipped_existing",
+        "skipped_dependencies",
+        "skipped_ambiguous"
+      ],
+      "additionalProperties": false
+    },
+    "MissingTableCount": {
+      "type": "object",
+      "properties": {
+        "database_name": {
+          "type": "string"
+        },
+        "table_name": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer",
+          "x-int": "usize",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "database_name",
+        "table_name",
+        "count"
+      ],
+      "additionalProperties": false
+    },
     "BatchQuarantineResult": {
       "type": "object",
       "properties": {
@@ -2005,6 +2183,7 @@
         "plaintextInEncryptedRepo",
         "encryptedWithoutMarker",
         "orphanObject",
+        "unlistedBackup",
         "tempLeftover",
         "corruptManifest",
         "conflictingManifestEntry",
@@ -2516,6 +2695,75 @@
       "additionalProperties": false,
       "x-rust": "deep_student_lib::data_governance::commands_sync::SyncResultResponse"
     },
+    "RestoredSyncRecord": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": [
+            "conflict",
+            "quarantine",
+            "history"
+          ]
+        },
+        "table_name": {
+          "type": "string"
+        },
+        "record_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "side": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "source_device_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "data_json": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        }
+      },
+      "required": [
+        "source",
+        "table_name",
+        "record_id",
+        "reason",
+        "side",
+        "source_device_id",
+        "created_at",
+        "data_json"
+      ],
+      "additionalProperties": false
+    },
     "SyncSnapshotBatchRow": {
       "type": "object",
       "properties": {
@@ -2580,6 +2828,9 @@
           }
         },
         "has_pending_changes": {
+          "type": "boolean"
+        },
+        "has_local_sync_data": {
           "type": "boolean"
         },
         "total_pending_changes": {
@@ -2827,6 +3078,10 @@
           "type": "integer",
           "x-int": "usize",
           "minimum": 0
+        },
+        "recordRootState": {
+          "type": "string",
+          "enum": ["empty", "populated", "unknown"]
         },
         "encryptionEnabled": {
           "type": "boolean"

@@ -1,9 +1,4 @@
-/**
- * QualityMenu — 清晰度选择（视频悬浮控制条，外观与倍速菜单一致）
- *
- * 全屏时 body portal 不在 top layer 内，所以与倍速菜单一样 portal={false}、锚定在触发器上方。
- */
-
+/** 视频清晰度选择，与倍速菜单共用全屏浮层定位。 */
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check } from '@phosphor-icons/react';
@@ -53,8 +48,8 @@ export const QualityMenu: React.FC<QualityMenuProps> = ({ options, value, onChan
       <PopoverContent
         side="top"
         align="center"
-        portal={false}
-        className="bottom-full mb-2 min-w-[108px] rounded-xl border border-border/45 bg-popover/95 p-1 shadow-md backdrop-blur-md"
+        collisionPadding={16}
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain min-w-[108px] rounded-xl border border-border/45 bg-popover/95 p-1 shadow-md backdrop-blur-md"
       >
         <div role="menu" aria-label={label}>
           {options.map((option) => (

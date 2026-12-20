@@ -11,7 +11,6 @@ import type {
   FieldExtractionRule__De,
   FieldType__De,
 } from '../../../../contracts/ipc/generated/L16-anki.ts';
-import type { NativeRegex } from '../../../platform/native/api.ts';
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import { insertAnkiCard } from '../repository/anki-cards.ts';
@@ -59,7 +58,7 @@ import {
 
 export class StreamingAnkiService {
   readonly db: DatabaseHandle | SqlExecutor;
-  readonly regex: Pick<NativeRegex, 'compile' | 'isMatch'>;
+  readonly regex: StreamingAnkiDeps['regex'];
   readonly logger: StreamingAnkiDeps['logger'];
 
   constructor(deps: StreamingAnkiDeps) {
@@ -322,6 +321,11 @@ export class StreamingAnkiService {
         const defaultValue = rule.default_value ?? null;
         if (defaultValue !== null) applyDefault(fieldNameLower, defaultValue);
       }
+    }
+
+    // 标签是笔记元数据。仅声明卡面字段的模板（如脚注）也要保留模型返回的标签。
+    if (!orderedRules.some(([name]) => name.toLowerCase() === 'tags')) {
+      tags = this.processTagsField(this.extractFieldValue(jsonValue, 'tags'), 'Array');
     }
 
     if (Object.hasOwn(extraFields, 'optiona')) {

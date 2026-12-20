@@ -1008,8 +1008,8 @@ export function createVariantStoreActions(
 
         // ========== 模型重试支持 ==========
 
-        setModelRetryTarget: (messageId: string | null): void => {
-          set({ modelRetryTarget: messageId });
+        setModelRetryTarget: (messageId: string | null, confirmedFollowingIds?: string[]): void => {
+          set({ modelRetryTarget: messageId, modelRetryFollowingIds: messageId ? confirmedFollowingIds : undefined });
           console.log('[ChatStore] ModelRetryTarget', messageId ? `set: ${messageId}` : 'cleared');
         },
 

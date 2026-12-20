@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { CrepeEditorApi } from '@/components/crepe';
 import { useCanvasAIEditHandler } from '@/features/notes/hooks/useCanvasAIEditHandler';
-import { getNoteAIEditControl } from '@/features/notes/aiEditControlRegistry';
+import { getNoteAIEditControl } from '@/shared/notes/aiEditControlRegistry';
 
 const invoke = vi.fn(async () => undefined);
 

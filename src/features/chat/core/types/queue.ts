@@ -1,7 +1,7 @@
 import type { AttachmentMeta } from './common';
 import type { ContextRef } from '../../context/types';
 
-export type QueuedMessageStatus = 'pending' | 'failed';
+export type QueuedMessageStatus = 'pending' | 'steering' | 'failed' | 'draft';
 
 export interface QueuedMessage {
   id: string;
@@ -12,6 +12,8 @@ export interface QueuedMessage {
   status: QueuedMessageStatus;
   /** Human-readable error surfaced via tooltip on the failed bubble. */
   error?: string;
+  /** A failed external correction must never silently become a normal send. */
+  failedSteerThreadId?: string;
   /**
    * 该项是通过「引导」操作进入发送的（用户硬打断当前回复并优先此条）。
    * 出队成功后会传播到 user message 的 `_meta.steered`，用于聊天页徽章。

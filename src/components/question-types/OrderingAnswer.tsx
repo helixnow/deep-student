@@ -111,7 +111,7 @@ export const OrderingAnswer: React.FC<OrderingAnswerProps> = ({
                 submitted && isCorrectPosition === null && 'border-border/40'
               )}
             >
-              {/* 序号 / 揭示图标 */}
+              {/* 保持作答序号可见，便于和下方正确顺序对照。 */}
               <span
                 className={cn(
                   'flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full text-xs font-medium',
@@ -120,19 +120,20 @@ export const OrderingAnswer: React.FC<OrderingAnswerProps> = ({
                   isCorrectPosition === null && 'border border-foreground/[0.16] text-foreground/65'
                 )}
               >
-                {isCorrectPosition === true ? (
-                  <Check size={13} weight="bold" />
-                ) : isCorrectPosition === false ? (
-                  <X size={13} />
-                ) : (
-                  index + 1
-                )}
+                {index + 1}
               </span>
 
               <LatexText
                 content={contentByKey.get(key) || key}
                 className="min-w-0 flex-1 text-sm leading-relaxed"
               />
+
+              {isCorrectPosition === true && (
+                <Check size={15} weight="bold" className="shrink-0 text-success" aria-label={t('editor.correct')} />
+              )}
+              {isCorrectPosition === false && (
+                <X size={15} weight="bold" className="shrink-0 text-destructive" aria-label={t('editor.wrong')} />
+              )}
 
               {!submitted && (
                 <div className="flex flex-shrink-0 items-center gap-0.5">

@@ -1,6 +1,7 @@
 import type {} from '@deepseek-ai/cordis';
+export type { RestoredSyncRecord, DataGovernanceListRestoredSyncRecordsCommandArgs } from '../../../contracts/ipc/generated/L20-sync.ts';
 import type { BatchQuarantineResult, RecordConflictCounts, RecordConflictRow, RollbackSnapshotResponse, SyncExportResponse, SyncImportResponse, SyncQuarantineRow, SyncSnapshotBatchRow, SyncStatusResponse } from '../../../contracts/ipc/generated/L20-sync.ts';
-import type { DatabaseHandle } from '../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor } from '../../platform/storage/api.ts';
 import type { CloudStorage, RuntimeCloudStorageConfig, UploadProgressCallback } from '../sync-providers/api.ts';
 import type { SyncExecutionResponse, UnsyncedItemsReport } from '../../../contracts/ipc/generated/L20-sync.ts';
 import type { PayloadCodec } from './src/payload.ts';
@@ -121,7 +122,7 @@ export interface SyncService {
   applyPairingCode(args: import('./src/device-pairing.ts').ApplyPairingArgs): ReturnType<typeof import('./src/device-pairing.ts').applyPairingCode>;
   /** `signal` aborting, or the sync plugin stopping, cancels this run at the next provider cancellation point (Rust drop / CancellationToken). */
   runSync(direction: string, cloudConfig?: RuntimeCloudStorageConfig | null, strategy?: string | null, signal?: AbortSignal | null): Promise<SyncExecutionResponse>;
-  runSyncWithProgress(direction: string, cloudConfig?: RuntimeCloudStorageConfig | null, strategy?: string | null, signal?: AbortSignal | null): Promise<SyncExecutionResponse>;
+  runSyncWithProgress(direction: string, cloudConfig?: RuntimeCloudStorageConfig | null, strategy?: string | null, signal?: AbortSignal | null, previewId?: string | null): Promise<SyncExecutionResponse>;
   markBlobDeleted(config: RuntimeCloudStorageConfig, hash: string, relativePath: string | null, size: bigint | null): Promise<void>;
   markAssetDeleted(config: RuntimeCloudStorageConfig, key: string, size: bigint | null): Promise<void>;
   listUnsyncedItems(config: RuntimeCloudStorageConfig): Promise<UnsyncedItemsReport>;
@@ -179,7 +180,7 @@ export interface SyncService {
   countRecordConflicts(): RecordConflictCounts;
   discardQuarantine(databaseName: string, quarantineId: number): boolean;
   discardAllQuarantine(): BatchQuarantineResult;
-  getSyncStatus(): Promise<SyncStatusResponse>;
+  getSyncStatus(): Promise<SyncStatusResponse & { has_local_sync_data: boolean }>;
   listSyncSnapshotBatches(limit?: number | null): SyncSnapshotBatchRow[];
   purgeResolvedConflicts(olderThanDays?: number | null): number;
   listQuarantine(limit?: number | null, offset?: number | null): SyncQuarantineRow[];
@@ -232,7 +233,7 @@ export interface SyncService {
    * `reset_sync_baseline_after_restore`：备份恢复后重建待上传基线。
    * 返回值按 Rust 顺序 `[cleaned_change_log_rows, touched_business_records]`。
    */
-  resetSyncBaselineAfterRestore(db: DatabaseHandle): [cleaned: number, touched: number];
+  resetSyncBaselineAfterRestore(db: SqlExecutor): [cleaned: number, touched: number];
   /** `mark_synced_with_timestamp`：把已上传变更标记为已同步。 */
   markSyncedWithTimestamp(db: DatabaseHandle, changeIds: readonly (number | bigint)[]): number;
   /** `cleanup_synced_changes`：清理指定时间之前的已同步日志。 */

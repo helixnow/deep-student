@@ -5,7 +5,7 @@ import {
   VfsRepositoryError, type TodoItem, type TodoList, type TodoSummaryItem,
 } from '../api.ts';
 import {
-  computeNextDueDate, localDate, parseDate, parseRepeatRule, type LocalDate, type TodoRepeatRule,
+  computeNextDueDate, localDate, parseDate, parseRepeatRule, publicRepeatJson, type LocalDate, type TodoRepeatRule,
 } from './todos-helpers.ts';
 
 export const MAX_TODO_BATCH_SIZE = 500;
@@ -164,7 +164,7 @@ export function rowToTodoItem(row: Row): TodoItem {
     sortOrder: readI32(row, 'sort_order', 10),
     parentId: readText(row, 'parent_id', 11, true) ?? undefined,
     completedAt: readText(row, 'completed_at', 12, true) ?? undefined,
-    repeatJson: readText(row, 'repeat_json', 13, true) ?? undefined,
+    repeatJson: publicRepeatJson(readText(row, 'repeat_json', 13, true)) ?? undefined,
     attachmentsJson: readText(row, 'attachments_json', 14, false),
     estimatedPomodoros: lenientOptionalI32(row, 'estimated_pomodoros'),
     completedPomodoros: lenientOptionalI32(row, 'completed_pomodoros'),
@@ -208,6 +208,10 @@ export function validateRecurrence(completed: TodoItem): { rule: TodoRepeatRule;
   if (rule === null) return null;
   const due = completed.dueDate === undefined ? null : parseDate(completed.dueDate);
   if (due === null) return null;
+  // 一月31日 → 二月末 → 三月31日，短月截断不能变成新的锚点。
+  if (rule.freq === 'monthly' && !rule.byMonthDay?.length && due.day > 28) {
+    rule.byMonthDay = [due.day];
+  }
   const next = computeNextDueDate(rule, due, localDate());
   if (next === null) return null;
   return { rule, due, next, repeatJson };

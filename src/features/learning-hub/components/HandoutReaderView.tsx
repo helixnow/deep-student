@@ -3,6 +3,8 @@ import { useTranslation } from 'react-i18next';
 import DOMPurify from 'dompurify';
 import {
   BookOpen,
+  CaretDown,
+  DotsThree,
   ChatCircleDots,
   Check,
   Copy,
@@ -272,6 +274,8 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
   );
   const [selectedAnswers, setSelectedAnswers] = useState<Record<string, number>>({});
   const [isPrintPreview, setIsPrintPreview] = useState(false);
+  const [compactPanel, setCompactPanel] = useState<'toc' | 'actions' | null>(null);
+  const panelId = React.useId();
   const [savedToNote, setSavedToNote] = useState(false);
   const [savingToNote, setSavingToNote] = useState(false);
   const [exportingMarkdown, setExportingMarkdown] = useState(false);
@@ -295,6 +299,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
     setSavedToNote(false);
     if (prevDocRef.current !== doc) {
       prevDocRef.current = doc;
+      setCompactPanel(null);
       setSelectedAnswers({});
       setCompletedSections(new Set(initialCompletedRef.current));
       setSelectedDifficulty('all');
@@ -436,10 +441,13 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
 
   const handleSelectTocSection = useCallback((sectionId: string) => {
     setActiveSectionId(sectionId);
-    const targetEl = sectionRefs.current[sectionId];
-    targetEl?.scrollIntoView?.({
-      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-      block: 'start',
+    setCompactPanel(null);
+    // 窄栏目录收起后再定位，避免按展开时的章节位置滚动。
+    window.requestAnimationFrame(() => {
+      sectionRefs.current[sectionId]?.scrollIntoView?.({
+        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+        block: 'start',
+      });
     });
   }, []);
 
@@ -761,32 +769,32 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
     >
       {/* 顶栏操作与全局状态区（打印落纸时隐藏工具条 chrome） */}
       <header className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-3 @[520px]/handout:gap-3 @[520px]/handout:px-5 @[520px]/handout:py-3.5 border-b border-border/35 bg-muted/20 print:hidden">
-        <div className="flex items-center gap-3 min-w-0">
-          <BookOpen className="w-4 h-4 text-primary shrink-0" />
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-medium text-muted-foreground truncate">
+        <div className="flex min-w-0 items-center gap-2">
+          {doc.courseName?.trim() !== doc.title.trim() && (
+            <>
+              <BookOpen className="size-4 shrink-0 text-primary" />
+              <span className="truncate text-xs font-medium text-muted-foreground">
                 {doc.courseName ??
                   t('learningHub:handoutReader.defaultCourseName', {
                     defaultValue: '深度精读讲义',
                   })}
               </span>
-              <span
-                className={cn(
-                  'inline-flex items-center px-2 py-0.5 text-2xs font-medium rounded-full border',
-                  DIFFICULTY_META[docDifficulty].badgeClass,
-                )}
-              >
-                {difficultyLabels[docDifficulty]}
-              </span>
-            </div>
-          </div>
+            </>
+          )}
+          <span
+            className={cn(
+              'inline-flex shrink-0 items-center px-2 py-0.5 text-2xs font-medium rounded-full border',
+              DIFFICULTY_META[docDifficulty].badgeClass,
+            )}
+          >
+            {difficultyLabels[docDifficulty]}
+          </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="contents @[720px]/handout:flex @[720px]/handout:min-w-0 @[720px]/handout:flex-wrap @[720px]/handout:items-center @[720px]/handout:gap-4">
           {!isPrintPreview && (
             /* 阅读进度与自测得分率统计 */
-            <div className="flex items-center gap-3 text-xs text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
               <span className="inline-flex items-center gap-1.5">
                 <span>
                   {t('learningHub:handoutReader.estimatedRead', { defaultValue: '预计阅读' })}
@@ -798,7 +806,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                   {t('learningHub:handoutReader.minutesUnit', { defaultValue: '分钟' })}
                 </span>
               </span>
-              <span className="h-3 w-px bg-border/35" />
+              <span className="hidden h-3 w-px bg-border/35 @[520px]/handout:block" />
               <span className="inline-flex items-center gap-1.5" data-testid="handout-reading-progress">
                 <span>
                   {t('learningHub:handoutReader.readingProgress', { defaultValue: '阅读进度' })}
@@ -806,13 +814,13 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                 <strong className="font-mono tabular-nums text-foreground">
                   {readingProgress.completed}/{readingProgress.total}
                 </strong>
-                <span className="font-mono tabular-nums text-muted-foreground">
+                <span className="hidden font-mono tabular-nums text-muted-foreground @[520px]/handout:inline">
                   ({readingProgress.percent}%)
                 </span>
               </span>
               {checkpointStats.total > 0 && (
                 <>
-                  <span className="h-3 w-px bg-border/35" />
+                  <span className="hidden h-3 w-px bg-border/35 @[520px]/handout:block" />
                   <span
                     className="inline-flex items-center gap-1.5"
                     data-testid="handout-checkpoint-score"
@@ -867,49 +875,16 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
               <DsButton
                 variant="ghost"
                 size="sm"
-                onClick={() => void handleCopyHandout()}
-                data-testid="handout-copy-all-button"
-                className="lg:h-8 gap-1.5 px-2.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60"
+                aria-controls={panelId + '-toc'}
+                aria-expanded={compactPanel === 'toc'}
+                onClick={() => setCompactPanel(compactPanel === 'toc' ? null : 'toc')}
+                className="lg:h-8 gap-1.5 rounded-md border border-border/35 bg-background px-2 text-xs @[720px]/handout:hidden"
               >
-                {copiedKey === 'handout' ? (
-                  <Check className="w-3.5 h-3.5 text-success" aria-hidden="true" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                {t('learningHub:handoutReader.tocFilter', { defaultValue: '目录与筛选' })}
+                {selectedDifficulty !== 'all' && (
+                  <span className="text-primary">{difficultyLabels[selectedDifficulty]}</span>
                 )}
-                <span>
-                  {copiedKey === 'handout'
-                    ? t('learningHub:handoutReader.copied', { defaultValue: '已复制' })
-                    : t('learningHub:handoutReader.copyHandout', { defaultValue: '复制讲义' })}
-                </span>
-              </DsButton>
-              <DsButton
-                variant="ghost"
-                size="sm"
-                disabled={translating}
-                onClick={() =>
-                  void handleSendToTranslate(handoutIrToMarkdown(normalizedDoc), doc.title)
-                }
-                data-testid="handout-translate-all-button"
-                className="lg:h-8 gap-1.5 px-2.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60"
-              >
-                <Translate className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>
-                  {t('learningHub:handoutReader.sendToTranslate', { defaultValue: '发送到翻译' })}
-                </span>
-              </DsButton>
-              <DsButton
-                variant="ghost"
-                size="sm"
-                disabled={exportingMarkdown}
-                onClick={() => void handleExportMarkdown()}
-                className="lg:h-8 gap-1.5 px-2.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60"
-              >
-                <FileArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>
-                  {t('learningHub:handoutReader.exportMarkdown', {
-                    defaultValue: '导出 Markdown',
-                  })}
-                </span>
+                <CaretDown className={cn('size-3', compactPanel === 'toc' && 'rotate-180')} aria-hidden />
               </DsButton>
               {onSaveToNote && (
                 <DsButton
@@ -943,16 +918,83 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
               )}
               <DsButton
                 variant="ghost"
-                size="sm"
-                onClick={handleEnterPrintView}
-                aria-pressed={isPrintPreview}
-                className="lg:h-8 gap-1.5 px-2.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60"
+                size="icon"
+                aria-label={t('learningHub:handoutReader.moreActions', { defaultValue: '更多讲义操作' })}
+                title={t('learningHub:handoutReader.moreActions', { defaultValue: '更多讲义操作' })}
+                aria-controls={panelId + '-actions'}
+                aria-expanded={compactPanel === 'actions'}
+                onClick={() => setCompactPanel(compactPanel === 'actions' ? null : 'actions')}
+                className="lg:h-8 lg:w-8 rounded-md border border-border/35 bg-background @[720px]/handout:hidden"
               >
-                <Printer className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>
-                  {t('learningHub:handoutReader.printView', { defaultValue: '打印视图' })}
-                </span>
+                <DotsThree size={18} weight="bold" aria-hidden />
               </DsButton>
+              <div
+                id={panelId + '-actions'}
+                className={cn(
+                  'basis-full flex-wrap items-center gap-1.5 @[720px]/handout:contents',
+                  compactPanel === 'actions' ? 'flex' : 'hidden',
+                )}
+              >
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => void handleCopyHandout()}
+                  data-testid="handout-copy-all-button"
+                  className="lg:h-8 gap-1.5 px-2.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60"
+                >
+                  {copiedKey === 'handout' ? (
+                    <Check className="w-3.5 h-3.5 text-success" aria-hidden="true" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    {copiedKey === 'handout'
+                      ? t('learningHub:handoutReader.copied', { defaultValue: '已复制' })
+                      : t('learningHub:handoutReader.copyHandout', { defaultValue: '复制讲义' })}
+                  </span>
+                </DsButton>
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  disabled={translating}
+                  onClick={() =>
+                    void handleSendToTranslate(handoutIrToMarkdown(normalizedDoc), doc.title)
+                  }
+                  data-testid="handout-translate-all-button"
+                  className="lg:h-8 gap-1.5 px-2.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60"
+                >
+                  <Translate className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>
+                    {t('learningHub:handoutReader.sendToTranslate', { defaultValue: '发送到翻译' })}
+                  </span>
+                </DsButton>
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  disabled={exportingMarkdown}
+                  onClick={() => void handleExportMarkdown()}
+                  className="lg:h-8 gap-1.5 px-2.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60"
+                >
+                  <FileArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>
+                    {t('learningHub:handoutReader.exportMarkdown', {
+                      defaultValue: '导出 Markdown',
+                    })}
+                  </span>
+                </DsButton>
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={handleEnterPrintView}
+                  aria-pressed={isPrintPreview}
+                  className="lg:h-8 gap-1.5 px-2.5 text-xs font-medium rounded-md border border-border/35 bg-background text-foreground hover:bg-muted/60"
+                >
+                  <Printer className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>
+                    {t('learningHub:handoutReader.printView', { defaultValue: '打印视图' })}
+                  </span>
+                </DsButton>
+              </div>
             </div>
           )}
         </div>
@@ -986,10 +1028,14 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
         {/* 左侧目录导航与难度筛选（打印视图下彻底隐藏） */}
         {!isPrintPreview && (
         <aside
+          id={panelId + '-toc'}
           aria-label={t('learningHub:handoutReader.tocAria', { defaultValue: '章节目录导航' })}
-          className="@[720px]/handout:col-span-3 border-b @[720px]/handout:border-b-0 @[720px]/handout:border-r border-border/35 bg-muted/10 p-3 @[520px]/handout:p-4 flex flex-col gap-3 @[520px]/handout:gap-4"
+          className={cn(
+            '@[720px]/handout:col-span-3 @[720px]/handout:flex border-b @[720px]/handout:border-b-0 @[720px]/handout:border-r border-border/35 bg-muted/10 p-3 @[520px]/handout:p-4 flex-col gap-3 @[520px]/handout:gap-4',
+            compactPanel === 'toc' ? 'flex' : 'hidden',
+          )}
         >
-          <div>
+          <div className="hidden @[720px]/handout:block">
             <div className="flex items-center justify-between mb-2">
               <span className="text-xs font-semibold tracking-wide text-foreground">
                 {t('learningHub:handoutReader.tocTitle', { defaultValue: '章节目录' })}
@@ -1118,7 +1164,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
         >
           {/* 讲义标题与导读摘要 */}
           <div className="pb-6 border-b border-border/35">
-            <h1 className="text-2xl font-bold tracking-tight text-foreground mb-3">
+            <h1 className="text-lg @[520px]/handout:text-2xl font-bold tracking-tight text-foreground mb-3">
               {doc.title}
             </h1>
             {doc.summary && (

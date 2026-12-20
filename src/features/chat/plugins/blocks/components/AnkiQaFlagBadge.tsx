@@ -4,7 +4,7 @@
  * - AnkiQaFlagBadge：单卡徽标（图标 + 文字计数 + 严重度文本），点击展开详情列表。
  *   无障碍：严重度同时用图标形状 + 文本传达（不只靠颜色）；
  *   徽标是 button（aria-expanded/aria-controls），详情列表是语义化 ul。
- * - AnkiQaFlagsSummaryChip：块级摘要条（N 张卡片带质检标记 + 复查提示）。
+ * - AnkiQaFlagsSummaryChip：按卡说明复查原因，支持定位到对应卡片。
  *
  * `_qa_flags` 只在这里以结构化方式展示，绝不拼进 front/back 文本。
  * lint 条目按稳定 code 走 i18n（qaFlags.lint.<code>），后端中文 message
@@ -16,9 +16,11 @@ import { useTranslation } from 'react-i18next';
 import { CaretDown, Info, Warning, WarningOctagon } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/utils/cn';
+import type { AnkiCard } from '@/types';
 import {
   CRITIC_QA_FLAG_CODES,
   maxFlagSeverity,
+  parseCardQaFlags,
   type QaFlagEntry,
   type QaFlagSeverity,
 } from './ankiQaFlags';
@@ -87,7 +89,6 @@ const LINT_NUMERIC_PARAM_NAMES: Record<string, readonly string[]> = {
   cloze_bad_index: ['n'],
   front_too_long: ['n', 'limit'],
   near_duplicate: ['percent'],
-  mixed_language: ['cjk', 'latin'],
   bare_latex: ['n'],
   mcq_too_few_options: ['n'],
   field_rule_min_length: ['n', 'min'],
@@ -141,20 +142,24 @@ function severityToneClass(severity: QaFlagSeverity | null): string {
   return 'border-border bg-muted/40 text-muted-foreground';
 }
 
-export const AnkiQaFlagBadge: React.FC<{
-  flags: QaFlagEntry[];
-  cardIndex: number;
-  className?: string;
-}> = ({ flags, cardIndex, className }) => {
+// 终审自动修订也会标为 info，仍需保留其复查提示。仅识别两种明确的可选项。
+function isOptionalTip(flag: QaFlagEntry): boolean {
+  return flag.severity === 'info' && (flag.code === 'tags_empty' || flag.code === 'mixed_language');
+}
+
+// 同一题的几步追问也可能触发此建议。仅在没有其他警告时合并说明。
+function hasOnlyQuestionHints(flags: QaFlagEntry[]): boolean {
+  return flags.every((flag) => flag.code === 'multi_concept' && flag.field === 'front' && flag.severity === 'warn');
+}
+
+function FlagRows({ flags }: { flags: QaFlagEntry[] }) {
   const { t } = useTranslation('anki');
-  const [expanded, setExpanded] = useState(false);
-  // cardIndex 只在单个块内唯一；useId 避免同屏多个 anki_cards 块产生重复 aria-controls。
-  const detailsId = `chatanki-qa-flags-details-${useId().replace(/:/g, '')}`;
-  const severity = useMemo(() => maxFlagSeverity(flags), [flags]);
-
-  if (flags.length === 0) return null;
-
-  const severityLabel = severity ? t(SEVERITY_LABEL_KEYS[severity]) : '';
+  const formatField = (field: string) => {
+    const key = field.toLowerCase();
+    return ['front', 'back', 'text', 'tags', 'card', 'question', 'answer', 'source'].includes(key)
+      ? t(`qaFlags.fields.${key}`, { defaultValue: field })
+      : field;
+  };
 
   const resolveFlagMessage = (flag: QaFlagEntry): string => {
     const criticKey = CRITIC_FLAG_LABEL_KEYS[flag.code];
@@ -171,6 +176,48 @@ export const AnkiQaFlagBadge: React.FC<{
     if (legacyKey) return t(legacyKey);
     return flag.code;
   };
+
+  return flags.map((flag, idx) => (
+    <li key={`${flag.code}-${flag.field}-${idx}`} className="flex items-start gap-1.5 leading-snug">
+      <SeverityIcon
+        severity={flag.severity}
+        className={cn(
+          'mt-0.5 flex-shrink-0',
+          flag.severity === 'error' && 'text-destructive',
+          flag.severity === 'warn' && 'text-warning',
+        )}
+      />
+      <span className="min-w-0 [overflow-wrap:anywhere]">
+        <span className="font-medium text-foreground">{t(SEVERITY_LABEL_KEYS[flag.severity])}</span>
+        {flag.field ? (
+          <span>
+            {' · '}
+            {!isOptionalTip(flag) && <>{t('qaFlags.fieldLabel')}: </>}
+            {formatField(flag.field)}
+          </span>
+        ) : null}
+        {' · '}
+        {resolveFlagMessage(flag)}
+      </span>
+    </li>
+  ));
+}
+
+export const AnkiQaFlagBadge: React.FC<{
+  flags: QaFlagEntry[];
+  cardIndex: number;
+  className?: string;
+}> = ({ flags, cardIndex, className }) => {
+  const { t } = useTranslation('anki');
+  const [expanded, setExpanded] = useState(false);
+  // cardIndex 只在单个块内唯一；useId 避免同屏多个 anki_cards 块产生重复 aria-controls。
+  const detailsId = `chatanki-qa-flags-details-${useId().replace(/:/g, '')}`;
+  const severity = useMemo(() => maxFlagSeverity(flags), [flags]);
+
+  if (flags.length === 0) return null;
+
+  const severityLabel = severity ? t(SEVERITY_LABEL_KEYS[severity]) : '';
+  const hintLabel = hasOnlyQuestionHints(flags) ? t('qaFlags.multiBadge') : severityLabel;
 
   return (
     <div className={cn('min-w-0', className)}>
@@ -203,7 +250,7 @@ export const AnkiQaFlagBadge: React.FC<{
         <SeverityIcon severity={severity ?? 'info'} />
         <span className="truncate">
           {t('qaFlags.cardBadge', { count: flags.length })}
-          {severityLabel ? ` · ${severityLabel}` : ''}
+          {hintLabel ? ` · ${hintLabel}` : ''}
         </span>
         <CaretDown
           size={10}
@@ -217,29 +264,7 @@ export const AnkiQaFlagBadge: React.FC<{
           data-testid="chatanki-qa-flag-details"
           className="mt-1 space-y-0.5 rounded-md border border-border/60 bg-muted/20 px-2 py-1.5 text-xs text-muted-foreground"
         >
-          {flags.map((flag, idx) => (
-            <li key={`${flag.code}-${flag.field}-${idx}`} className="flex items-start gap-1.5 leading-snug">
-              <SeverityIcon
-                severity={flag.severity}
-                className={cn(
-                  'mt-0.5 flex-shrink-0',
-                  flag.severity === 'error' && 'text-destructive',
-                  flag.severity === 'warn' && 'text-warning',
-                )}
-              />
-              <span className="min-w-0">
-                <span className="font-medium">{t(SEVERITY_LABEL_KEYS[flag.severity])}</span>
-                {flag.field ? (
-                  <span>
-                    {' · '}
-                    {t('qaFlags.fieldLabel')}: {flag.field}
-                  </span>
-                ) : null}
-                {' · '}
-                {resolveFlagMessage(flag)}
-              </span>
-            </li>
-          ))}
+          <FlagRows flags={flags} />
         </ul>
       )}
     </div>
@@ -247,30 +272,81 @@ export const AnkiQaFlagBadge: React.FC<{
 };
 
 export const AnkiQaFlagsSummaryChip: React.FC<{
-  flaggedCardCount: number;
-  maxSeverity: QaFlagSeverity | null;
-  className?: string;
-}> = ({ flaggedCardCount, maxSeverity, className }) => {
+  cards: readonly AnkiCard[];
+  onInspect: (index: number) => void;
+}> = ({ cards, onInspect }) => {
   const { t } = useTranslation('anki');
-  if (flaggedCardCount <= 0) return null;
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
+  const flagged = useMemo(() => cards
+    .map((card, index) => {
+      const flags = parseCardQaFlags(card);
+      return { index, flags, tipsOnly: flags.every(isOptionalTip) };
+    })
+    .filter(({ flags }) => flags.length > 0)
+    // 先展示需要检查的卡片；定位和编号仍使用原始 index。
+    .sort((a, b) => Number(a.tipsOnly) - Number(b.tipsOnly)), [cards]);
+
+  if (!flagged.length) return null;
+  const severity = maxFlagSeverity(flagged.flatMap(({ flags }) => flags)) ?? 'info';
+  const multiOnly = flagged.every(({ flags }) => hasOnlyQuestionHints(flags));
+  const reviewCount = flagged.filter(({ tipsOnly }) => !tipsOnly).length;
+  const tipsOnly = reviewCount === 0;
   return (
     <div
       role="note"
       data-testid="chatanki-qa-flags-summary"
-      className={cn(
-        'ui-rise-in mt-2 flex flex-wrap items-start gap-1.5 rounded-lg border px-3 py-1.5 text-xs leading-snug',
-        severityToneClass(maxSeverity),
-        className,
-      )}
+      className={cn('ui-rise-in mt-2 min-w-0 rounded-lg', severityToneClass(severity))}
     >
-      <SeverityIcon severity={maxSeverity ?? 'warn'} size={14} className="mt-0.5 flex-shrink-0" />
-      <span className="min-w-0">
-        <span className="font-medium">
-          {t('qaFlags.flaggedCards', { count: flaggedCardCount })}
+      <DsButton
+        type="button"
+        variant="ghost"
+        size="sm"
+        aria-expanded={expanded}
+        aria-controls={detailsId}
+        onClick={() => setExpanded((value) => !value)}
+        className={cn(
+          '!h-auto min-h-11 w-full gap-2 !whitespace-normal !px-3 !py-2 text-start !text-sm !font-normal !leading-snug !text-foreground',
+          !tipsOnly && '!items-start',
+        )}
+      >
+        <SeverityIcon severity={severity} size={15} className="mt-0.5 shrink-0" />
+        <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+          <span className="block font-medium">
+            {tipsOnly
+              ? t('qaFlags.optionalTips')
+              : t(multiOnly ? 'qaFlags.multiTitle' : 'qaFlags.flaggedCards', { count: reviewCount })}
+          </span>
+          {!tipsOnly && (
+            <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
+              {t(multiOnly ? 'qaFlags.multiHint' : 'qaFlags.hint')}
+            </span>
+          )}
         </span>
-        {' · '}
-        <span className="opacity-90">{t('qaFlags.hint')}</span>
-      </span>
+        <CaretDown size={14} className={cn('mt-0.5 shrink-0', expanded && 'rotate-180')} aria-hidden="true" />
+      </DsButton>
+      {expanded && (
+        <ol id={detailsId} className={cn('mx-3 border-t border-border/60', multiOnly && 'flex flex-wrap gap-x-4')}>
+          {flagged.map(({ index, flags }) => (
+            <li key={cards[index].id || index} className="min-w-0">
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="-mx-1 !h-auto !min-h-11 !px-1 !text-sm !text-foreground underline underline-offset-4"
+                onClick={() => onInspect(index)}
+              >
+                {t('qaFlags.viewCard', { index: index + 1 })}
+              </DsButton>
+              {!multiOnly && (
+                <ul className="space-y-1 pb-2 text-xs text-muted-foreground">
+                  <FlagRows flags={flags} />
+                </ul>
+              )}
+            </li>
+          ))}
+        </ol>
+      )}
     </div>
   );
 };

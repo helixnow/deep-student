@@ -10,7 +10,7 @@
  * 分组：分组即媒体所在的 VFS 文件夹（与资源库一致），「按分组」视图把列表折成可收起的分区，
  * 根目录文件归「未分组」放最后；视图与收起状态记在 localStorage。
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -274,7 +274,15 @@ interface BatchOutcome {
   failed: Array<{ id: string; error: string }>;
 }
 
+export interface MediaLibraryPosition {
+  filter: MediaLibraryFilter;
+  query: string;
+  scrollTop: number;
+}
+
 export interface MediaLibraryPageProps {
+  /** 仅所属工作台存活期间保留，不把搜索词写入持久存储。 */
+  positionRef?: React.MutableRefObject<MediaLibraryPosition>;
   library: MediaLibraryState;
   importer: MediaImportController;
   onOpen: (item: MediaLibraryItem) => void;
@@ -297,6 +305,7 @@ export interface MediaLibraryPageProps {
 }
 
 export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
+  positionRef,
   library,
   importer,
   onOpen,
@@ -311,8 +320,19 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
   mobileHeaderActionsActive = false,
 }) => {
   const { t, i18n } = useTranslation(['mediaStudio', 'learningHub', 'common']);
-  const [filter, setFilter] = useState<MediaLibraryFilter>('all');
-  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<MediaLibraryFilter>(() => positionRef?.current.filter ?? 'all');
+  const [query, setQuery] = useState(() => positionRef?.current.query ?? '');
+  const viewportRef = useRef<HTMLDivElement>(null);
+  // ScrollArea 在子组件的 effect 中初始化覆盖滚动条，之后视口才可滚动。
+  useEffect(() => {
+    if (positionRef && viewportRef.current) viewportRef.current.scrollTop = positionRef.current.scrollTop;
+  }, [positionRef]);
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    return () => {
+      if (positionRef) positionRef.current = { filter, query, scrollTop: viewport?.scrollTop ?? 0 };
+    };
+  }, [filter, positionRef, query]);
   const [renaming, setRenaming] = useState<{ item: MediaLibraryItem; name: string } | null>(null);
   const [deleting, setDeleting] = useState<MediaLibraryItem | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1233,6 +1253,7 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
         ) : null}
 
         <CustomScrollArea
+          viewportRef={viewportRef}
           className="min-h-0 flex-1"
           viewportClassName="pb-[calc(1rem+var(--mobile-safe-area-bottom,0px)+var(--wb-mobile-dock-clearance,var(--mobile-dock-height,var(--wb-dock-clearance,0px))))] sm:pb-6"
         >

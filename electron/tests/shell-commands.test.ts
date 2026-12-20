@@ -99,6 +99,67 @@ describe('export_unified_backup_data', () => {
     });
   });
 
+  it('keeps portable settings without copying credentials, arbitrary request options or device grants', async () => {
+    const secret = 'private-export-marker';
+    const model = {
+      id: 'math', model: 'algebra', temperature: 0.7, apiKey: secret, vendorName: secret,
+      baseUrl: secret, headers: { Authorization: secret }, extraBody: { private: secret },
+      thinkingBudget: { token: secret }, isFavorite: true,
+    };
+    const assignments = { model2_config_id: model.id, custom: secret, chat_title_model_config_id: { secret } };
+    const mirror = {
+      'dstu-theme-mode': 'dark', 'dstu-skill-defaults': '["math"]', essay_draft_1: 'a draft',
+      'pdf-settings': JSON.stringify({ zoom: 2, credentials: secret, path: secret }), 'chat-v2:default-permission-preset': secret,
+      'dstu-default-permission-preset': secret, cookie: secret, arbitrary: secret,
+    };
+    const rows = {
+      'webview.localstorage.backup': JSON.stringify(mirror), 'internal.sync.last_instance': secret,
+      'cloud_storage.config.safe_v1': secret, 'sync.include_skills': secret, 'auth.account': secret,
+      'desktop.lastExportDir': secret, 'connectors.sample.settings': JSON.stringify({ token: secret }),
+      model_profiles: JSON.stringify([model]), model_assignments: JSON.stringify(assignments),
+    };
+    const result = await exportUnifiedBackupData({ include_settings: true, credentials: secret, include_images: secret }, {
+      settings: { listByPrefix: () => Object.entries(rows).map(([key, value]) => ({ key, value })) },
+      llm: { getApiConfigs: async () => [model], getModelAssignments: async () => assignments },
+      now: () => '2026-11-03T02:09:00+00:00',
+    });
+    expect(JSON.stringify(result)).not.toContain(secret);
+    const settings = result.traditional_data.settings;
+    const models = [{ id: 'math', model: 'algebra', temperature: 0.7, isFavorite: true }];
+    expect(settings.api_configurations).toEqual(models);
+    expect(settings.model_assignments).toEqual({ model2_config_id: 'math' });
+    expect(JSON.parse(settings.system_settings.model_profiles!)).toEqual(models);
+    expect(JSON.parse(settings.system_settings.model_assignments!)).toEqual(settings.model_assignments);
+    expect(JSON.parse(settings.system_settings['webview.localstorage.backup']!)).toEqual({
+      'dstu-theme-mode': 'dark', 'dstu-skill-defaults': '["math"]', essay_draft_1: 'a draft',
+      'pdf-settings': JSON.stringify({ zoom: 2 }),
+    });
+    expect(result.metadata.export_options).toEqual({ include_settings: true });
+  });
+
+  it('keeps names and library paths while excluding local model paths, network shares and file URLs', async () => {
+    const paths = ['/Users/test/model.gguf', 'C:\\Users\\test\\model.gguf', '\\\\server\\data\\model.gguf',
+      'file:///home/test/model.gguf', 'https://user@example.invalid/model', '/storage/emulated/0/private'];
+    const logical = { resourcePath: '/数学/file_42', folderPath: '/数学' };
+    const hub = { shortcuts: [logical, ...paths.map(resourcePath => ({ resourceId: 'file_42', resourcePath }))] };
+    const named = { id: 'tutor', name: '习题讲解', model: 'org/llama:7b' };
+    const result = await exportUnifiedBackupData({ include_settings: true }, {
+      settings: { listByPrefix: () => [{ key: 'learning-hub-desktop', value: JSON.stringify(hub) }] },
+      llm: {
+        getApiConfigs: async () => [named, ...paths.map((model, i) => ({ id: String(i), model, label: '本机模型' })),
+          { id: paths[0], model: 'private' }],
+        getModelAssignments: async () => ({ model2_config_id: named.id, embedding_model_config_id: paths[1] }),
+      },
+      now: () => '2026-11-03T02:09:00+00:00',
+    });
+    const settings = result.traditional_data.settings;
+    expect(settings.api_configurations).toEqual([named, ...paths.map((_, i) => ({ id: String(i), label: '本机模型' }))]);
+    expect(settings.model_assignments).toEqual({ model2_config_id: named.id });
+    expect(JSON.parse(settings.system_settings['learning-hub-desktop']!)).toEqual({
+      shortcuts: [logical, ...paths.map(() => ({ resourceId: 'file_42' }))],
+    });
+  });
+
   it('skips settings and LLM lookups when include_settings is false', async () => {
     let touched = false;
     const result = await exportUnifiedBackupData({ include_settings: false }, {

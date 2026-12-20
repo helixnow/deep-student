@@ -36,9 +36,14 @@ vi.mock('@/components/ModernSidebar', () => ({
 }));
 
 vi.mock('@/features/chat/pages', () => ({
-  ChatV2Page: ({ streamPreset, isSuspended }: { streamPreset?: string; isSuspended?: boolean }) => (
+  ChatV2Page: ({ streamPreset, isSuspended, titlebarTarget }: {
+    streamPreset?: string;
+    isSuspended?: boolean;
+    titlebarTarget?: HTMLElement | null;
+  }) => (
     <div
       data-testid="chat-v2-page"
+      data-titlebar-window={titlebarTarget?.dataset.windowId}
       data-stream-preset={streamPreset ?? ''}
       data-suspended={isSuspended ? 'true' : 'false'}
     />
@@ -56,10 +61,12 @@ vi.mock('../../system/SystemWindowShared', () => ({
   WbSysSkeleton: () => <div data-testid="chat-skeleton" />,
 }));
 
+import { addTypedEventListener } from '@/events';
 import { ChatAppWindow } from '../ChatAppWindow';
 import { STREAM_PRESET_DOWNSHIFT_DELAY_MS } from '../useDeferredStreamPreset';
 import {
   markChatPageReady,
+  requestChatSessionNavigation,
   peekPendingChatNavigation,
   resetChatNavigationHandshakeForTest,
 } from '@/features/chat/navigation/pendingChatNavigation';
@@ -101,6 +108,7 @@ describe('ChatAppWindow', () => {
 
     render(<ChatAppWindow {...makeProps()} />);
 
+    expect(await screen.findByTestId('chat-v2-page')).toHaveAttribute('data-titlebar-window', 'chat-window');
     const toggle = await screen.findByRole('button', { name: '切换边栏' });
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByTestId('sidebar-layout')).toHaveAttribute('data-sidebar-collapsed', 'false');
@@ -220,6 +228,22 @@ describe('ChatAppWindow', () => {
     expect(page).toHaveAttribute('data-stream-preset', 'silky');
   });
 
+  it('keeps the selected message across the initial window launch', () => {
+    const target = { messageId: 'msg_17', query: 'nadph' };
+    requestChatSessionNavigation('sess_history', target);
+    render(<ChatAppWindow {...makeProps({ instanceKey: 'sess_history' })} />);
+    expect(peekPendingChatNavigation()).toEqual({ kind: 'session', sessionId: 'sess_history', target });
+    const listener = vi.fn();
+    const unsubscribe = addTypedEventListener('navigate-to-session', listener);
+    const release = markChatPageReady();
+    try {
+      expect(listener.mock.calls[0][0]).toEqual({ sessionId: 'sess_history', target });
+    } finally {
+      release();
+      unsubscribe();
+    }
+  });
+
   it('hands an initial history-session target to the navigation handshake on cold launch', () => {
     const received: string[] = [];
     const listener = (event: Event) => {
@@ -240,6 +264,13 @@ describe('ChatAppWindow', () => {
     } finally {
       window.removeEventListener('navigate-to-session', listener);
     }
+  });
+
+  it('preserves a pending search target on cold mount', () => {
+    const target = { messageId: 'msg_1', query: 'history' };
+    requestChatSessionNavigation('sess_history', target);
+    render(<ChatAppWindow {...makeProps({ instanceKey: 'sess_history' })} />);
+    expect(peekPendingChatNavigation()).toEqual({ kind: 'session', sessionId: 'sess_history', target });
   });
 
   it('skips the handshake when a current session already exists (warm focus)', () => {

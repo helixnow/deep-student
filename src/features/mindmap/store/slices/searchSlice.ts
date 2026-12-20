@@ -130,85 +130,46 @@ export const createSearchSlice: MindMapSliceCreator<
 > = (set, get, rt) => {
   const { applyMutation, reconcileFilteredInteractionState } = rt;
 
+  function showResult(query: string, options: SearchOptions, results: string[], index: number) {
+    const origin = rt.searchOrigin() ?? rt.searchFrame();
+    const target = results[index];
+    // 每次定位都从搜索前的折叠树出发，切换匹配项不会把沿途所有分支永久展开。
+    set((state) => {
+      state.searchQuery = query;
+      state.searchOptions = options;
+      state.searchResults = results;
+      state.currentSearchIndex = index;
+      state.selection = origin.selection;
+      state.selectionAnchorId = origin.selectionAnchorId ?? null;
+      state.focusedNodeId = target ?? origin.focusedNodeId;
+      state.document.root = origin.root;
+      reconcileFilteredInteractionState(state);
+    });
+    if (target) get().expandToNode(target, { silent: true });
+    rt.rememberSearch(query ? origin : null);
+  }
+
+  const step = (delta: number) => {
+    const { searchQuery, searchOptions, searchResults, currentSearchIndex } = get();
+    if (!searchResults.length) return;
+    const next = (currentSearchIndex + delta + searchResults.length) % searchResults.length;
+    showResult(searchQuery, searchOptions, searchResults, next);
+  };
+
   return {
-    // 搜索节点
-    search: (query: string, options?: SearchOptions) => {
-      const searchOptions = options ?? {};
-      if (!query.trim()) {
-        set((state) => {
-          state.searchQuery = '';
-          state.searchOptions = searchOptions;
-          state.searchResults = [];
-          state.currentSearchIndex = -1;
-        });
-        return;
-      }
-
-      const { document } = get();
-      const results = searchMindMapNodeIds(document.root, query, searchOptions);
-
-      set((state) => {
-        state.searchQuery = query;
-        state.searchOptions = searchOptions;
-        state.searchResults = results;
-        state.currentSearchIndex = results.length > 0 ? 0 : -1;
-        reconcileFilteredInteractionState(state);
-      });
-
-      if (results.length > 0) {
-        get().expandToNode(results[0], { silent: true });
-        set((state) => {
-          state.focusedNodeId = results[0];
-        });
-      }
+    search: (query, options = {}) => {
+      if (!query.trim()) return showResult('', options, [], -1);
+      const results = searchMindMapNodeIds(get().document.root, query, options);
+      showResult(query, options, results, results.length ? 0 : -1);
     },
+    nextSearchResult: () => step(1),
+    prevSearchResult: () => step(-1),
+    clearSearch: () => showResult('', {}, [], -1),
 
-    // 下一个搜索结果
-    nextSearchResult: () => {
-      const { searchResults, currentSearchIndex } = get();
-      if (searchResults.length === 0) return;
-
-      const nextIndex = (currentSearchIndex + 1) % searchResults.length;
-      const nodeId = searchResults[nextIndex];
-
-      get().expandToNode(nodeId, { silent: true });
-      set((state) => {
-        state.currentSearchIndex = nextIndex;
-        state.focusedNodeId = nodeId;
-      });
-    },
-
-    // 上一个搜索结果
-    prevSearchResult: () => {
-      const { searchResults, currentSearchIndex } = get();
-      if (searchResults.length === 0) return;
-
-      const prevIndex =
-        currentSearchIndex <= 0 ? searchResults.length - 1 : currentSearchIndex - 1;
-      const nodeId = searchResults[prevIndex];
-
-      get().expandToNode(nodeId, { silent: true });
-      set((state) => {
-        state.currentSearchIndex = prevIndex;
-        state.focusedNodeId = nodeId;
-      });
-    },
-
-    // 清除搜索
-    clearSearch: () => {
-      set((state) => {
-        state.searchQuery = '';
-        state.searchOptions = {};
-        state.searchResults = [];
-        state.currentSearchIndex = -1;
-      });
-    },
-
-    setSearchFilterMode: (enabled: boolean) => {
-      set((state) => {
-        state.searchFilterMode = enabled;
-        if (enabled) reconcileFilteredInteractionState(state);
-      });
+    setSearchFilterMode: (enabled) => {
+      set((state) => { state.searchFilterMode = enabled; });
+      const { searchQuery, searchOptions, searchResults, currentSearchIndex } = get();
+      if (searchQuery) showResult(searchQuery, searchOptions, searchResults, currentSearchIndex);
     },
 
     // 展开到指定节点（O(depth) 索引祖先回溯；若祖先均未折叠则零拷贝直接返回）

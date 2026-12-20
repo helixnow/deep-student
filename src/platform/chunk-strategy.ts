@@ -67,9 +67,9 @@ function vendorChunkName(id: string): string | undefined {
   if (id.includes('pdfjs-dist')) {
     return 'vendor-pdfjs';
   }
-  // mermaid 图表库本体（refractor/lang/mermaid.js 只是 2KB 语法高亮规则，
-  // 必须排除——否则它落入本 chunk，会把 6MB+ 的 mermaid 拽进聊天代码块的首屏静态图）
-  if (id.includes('mermaid') && !id.includes('refractor')) {
+  // 仅固定 Mermaid 的公共入口，让各图表按库原有的动态 import 加载。
+  // 不能按名称笼统匹配，refractor 的语法规则和编辑器预览都不是图表引擎。
+  if (id.includes('node_modules/mermaid/') && !id.includes('/dist/chunks/')) {
     return 'vendor-mermaid';
   }
   // Excel 预览（RichDocumentPreview → lazy XlsxPreview）

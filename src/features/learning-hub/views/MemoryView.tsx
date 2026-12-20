@@ -23,7 +23,7 @@ import {
  * 5. 内联展开预览，点击跳转到笔记编辑器
  */
 
-import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { fileManager } from '@/utils/fileManager';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -117,6 +117,7 @@ import { registerMemoryDomainRefresh } from './memoryDomainRefresh';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import {
   isInternalMemoryVfsName,
+  isInternalMemoryVfsNode,
   localizeMemoryFolderPath,
   localizeMemoryFolderTitle,
   localizeMemorySubjectLabel,
@@ -233,7 +234,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   // ========== 状态 ==========
   const [config, setConfig] = useState<MemoryConfig | null>(null);
   const [memories, setMemories] = useState<MemoryListItem[]>([]);
-  const [hasMoreMemories, setHasMoreMemories] = useState(false);
+  const [nextMemoryOffset, setNextMemoryOffset] = useState<number | null>(null);
   const [searchResults, setSearchResults] = useState<MemorySearchResult[]>([]);
   // ★ loading 拆分：列表加载 / 搜索 / 变更类操作互不干扰
   const [isListLoading, setIsListLoading] = useState(false);
@@ -313,6 +314,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   const [auditLoadError, setAuditLoadError] = useState<string | null>(null);
 
   // ========== 请求序号（防止慢响应覆盖新状态） ==========
+  const configReqIdRef = useRef(0);
   const listReqIdRef = useRef(0);
   const treeReqIdRef = useRef(0);
   const searchReqIdRef = useRef(0);
@@ -324,8 +326,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
 
   // ========== 加载配置和记忆列表 ==========
   const loadConfig = useCallback(async () => {
+    const reqId = ++configReqIdRef.current;
     try {
       let cfg = await getMemoryConfig();
+      if (reqId !== configReqIdRef.current) return;
       // 首次进入记忆管理且尚未配置根文件夹时，静默初始化默认记忆根目录，避免被空白配置引导页拦住
       if (!cfg?.memoryRootFolderId && !autoInitRootRef.current) {
         autoInitRootRef.current = true;
@@ -337,28 +341,44 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
           console.warn('[MemoryView] Auto-init default memory root folder skipped:', initError);
         }
       }
+      if (reqId !== configReqIdRef.current) return;
       setConfig(cfg);
       setLoadError(null);
     } catch (error: unknown) {
+      if (reqId !== configReqIdRef.current) return;
       console.error('[MemoryView] Failed to load config:', error);
       const errorMsg = t('memory.config_load_error');
       setLoadError(errorMsg);
     }
   }, [t]);
 
+  // memory_list 在过滤内部路径前分页。整页隐藏时继续读取，偏移量只按宿主返回条数推进。
+  const readMemoryPage = useCallback(async (offset: number, reqId: number) => {
+    while (reqId === listReqIdRef.current) {
+      const items = await listMemory(undefined, LIST_PAGE_SIZE, offset);
+      if (reqId !== listReqIdRef.current) return null;
+      offset += items.length;
+      const visible = items.filter((item) =>
+        !isInternalMemoryVfsNode({ name: item.title, path: item.folderPath }),
+      );
+      if (visible.length || items.length < LIST_PAGE_SIZE) {
+        return { visible, nextOffset: items.length < LIST_PAGE_SIZE ? null : offset };
+      }
+    }
+    return null;
+  }, []);
+
   const loadMemories = useCallback(async () => {
     if (!config?.memoryRootFolderId) return;
 
     const reqId = ++listReqIdRef.current;
+    setIsLoadingMore(false);
     setIsListLoading(true);
     try {
-      const items = await listMemory(undefined, LIST_PAGE_SIZE, 0);
-      if (reqId !== listReqIdRef.current) return;
-      const visibleItems = items.filter(
-        (item) => !isInternalMemoryVfsName(item.title) && !isInternalMemoryVfsName(item.folderPath),
-      );
-      setMemories(visibleItems);
-      setHasMoreMemories(items.length >= LIST_PAGE_SIZE);
+      const page = await readMemoryPage(0, reqId);
+      if (!page || reqId !== listReqIdRef.current) return;
+      setMemories(page.visible);
+      setNextMemoryOffset(page.nextOffset);
       setLoadError(null);
     } catch (error: unknown) {
       if (reqId !== listReqIdRef.current) return;
@@ -370,31 +390,29 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
         setIsListLoading(false);
       }
     }
-  }, [config?.memoryRootFolderId, t]);
+  }, [config?.memoryRootFolderId, readMemoryPage, t]);
 
   // ★ 分页加载更多（原实现硬截断 100 条且无提示）
   const handleLoadMoreMemories = useCallback(async () => {
-    if (!config?.memoryRootFolderId || isLoadingMore) return;
+    if (!config?.memoryRootFolderId || isListLoading || isLoadingMore || nextMemoryOffset === null) return;
     const reqId = listReqIdRef.current;
     setIsLoadingMore(true);
     try {
-      const items = await listMemory(undefined, LIST_PAGE_SIZE, memories.length);
-      if (reqId !== listReqIdRef.current) return;
-      const visibleItems = items.filter(
-        (item) => !isInternalMemoryVfsName(item.title) && !isInternalMemoryVfsName(item.folderPath),
-      );
+      const page = await readMemoryPage(nextMemoryOffset, reqId);
+      if (!page || reqId !== listReqIdRef.current) return;
       setMemories(prev => {
         const seen = new Set(prev.map(m => m.id));
-        return [...prev, ...visibleItems.filter(item => !seen.has(item.id))];
+        return [...prev, ...page.visible.filter(item => !seen.has(item.id))];
       });
-      setHasMoreMemories(items.length >= LIST_PAGE_SIZE);
+      setNextMemoryOffset(page.nextOffset);
     } catch (error: unknown) {
+      if (reqId !== listReqIdRef.current) return;
       console.error('[MemoryView] Failed to load more memories:', error);
       showGlobalNotification('error', t('memory.load_error'));
     } finally {
-      setIsLoadingMore(false);
+      if (reqId === listReqIdRef.current) setIsLoadingMore(false);
     }
-  }, [config?.memoryRootFolderId, isLoadingMore, memories.length, t]);
+  }, [config?.memoryRootFolderId, isListLoading, isLoadingMore, nextMemoryOffset, readMemoryPage, t]);
 
   const loadTree = useCallback(async () => {
     if (!config?.memoryRootFolderId) return;
@@ -472,50 +490,77 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
 
   // ========== 搜索 ==========
   const viewModeBeforeSearch = useRef<'list' | 'tree'>('list');
-  const handleSearch = useCallback(async () => {
-    if (!searchQuery.trim()) {
-      searchReqIdRef.current++;
-      setIsSearchMode(false);
-      setSearchResults([]);
-      setSelectedIds(new Set());
-      setConfirmingBatchDelete(false);
-      return;
-    }
-
-    if (!isSearchMode) {
-      viewModeBeforeSearch.current = viewMode;
-    }
-    setSelectedIds(new Set());
-    setConfirmingBatchDelete(false);
-    const reqId = ++searchReqIdRef.current;
-    setIsSearching(true);
-    setIsSearchMode(true);
-    setViewMode('list');
-    try {
-      const results = await searchMemory(searchQuery, 20);
-      if (reqId !== searchReqIdRef.current) return;
-      setSearchResults(results.filter((r) => !isInternalMemoryVfsName(r.noteTitle)));
-    } catch (error: unknown) {
-      if (reqId !== searchReqIdRef.current) return;
-      console.error('[MemoryView] Search failed:', error);
-      setSearchResults([]);
-      showGlobalNotification('error', t('memory.search_error'));
-    } finally {
-      if (reqId === searchReqIdRef.current) {
-        setIsSearching(false);
-      }
-    }
-  }, [searchQuery, isSearchMode, viewMode, t]);
+  const [submittedQuery, setSubmittedQuery] = useState('');
+  const [searchFailed, setSearchFailed] = useState(false);
 
   const handleClearSearch = useCallback(() => {
-    searchReqIdRef.current++; // 使在途搜索请求失效
+    searchReqIdRef.current++;
     setSearchQuery('');
+    setSubmittedQuery('');
+    setSearchFailed(false);
+    setIsSearching(false);
     setIsSearchMode(false);
     setSearchResults([]);
     setSelectedIds(new Set());
     setConfirmingBatchDelete(false);
-    setViewMode(viewModeBeforeSearch.current);
-  }, []);
+    if (isSearchMode) setViewMode(viewModeBeforeSearch.current);
+  }, [isSearchMode]);
+
+  // 同目录的配置更新保留用户的检索。只有根目录切换才让旧请求和选区失效，
+  // 在绘制新目录前撤下旧结果，避免从新目录操作先前的条目。
+  const previousRootId = useRef(config?.memoryRootFolderId);
+  useLayoutEffect(() => {
+    const nextRootId = config?.memoryRootFolderId;
+    if (previousRootId.current === nextRootId) return;
+    previousRootId.current = nextRootId;
+    handleClearSearch();
+    listReqIdRef.current++;
+    treeReqIdRef.current++;
+    expandReqIdRef.current++;
+    setMemories([]);
+    setNextMemoryOffset(null);
+    setTreeData(null);
+    setTreeError(null);
+    setExpandedFolders(new Set());
+    setExpandedMemoryId(null);
+    setExpandedContent(null);
+    setIsLoadingContent(false);
+    setBatchMode(false);
+    setConfirmingDeleteId(null);
+    setEditingMemoryId(null);
+    setExtraFolderPaths([]);
+  }, [config?.memoryRootFolderId, handleClearSearch]);
+
+  const handleSearch = useCallback(async (query = searchQuery.trim()) => {
+    if (!query) {
+      handleClearSearch();
+      return;
+    }
+    if (!isSearchMode) viewModeBeforeSearch.current = viewMode;
+    setSelectedIds(new Set());
+    setConfirmingBatchDelete(false);
+    const reqId = ++searchReqIdRef.current;
+    setSearchFailed(false);
+    setIsSearching(true);
+    setIsSearchMode(true);
+    setViewMode('list');
+    try {
+      const results = await searchMemory(query, 20);
+      if (reqId !== searchReqIdRef.current) return;
+      setSubmittedQuery(query);
+      setSearchResults(results.filter((r) =>
+        !isInternalMemoryVfsNode({ name: r.noteTitle, path: r.folderPath }),
+      ));
+    } catch (error: unknown) {
+      if (reqId !== searchReqIdRef.current) return;
+      console.error('[MemoryView] Search failed:', error);
+      setSubmittedQuery(query);
+      setSearchResults([]);
+      setSearchFailed(true);
+    } finally {
+      if (reqId === searchReqIdRef.current) setIsSearching(false);
+    }
+  }, [searchQuery, handleClearSearch, isSearchMode, viewMode]);
 
   // ========== 创建记忆 ==========
   const handleCreateMemory = useCallback(async () => {
@@ -1520,13 +1565,17 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
             onKeyDown={(e) => {
               if (isComposingKeyEvent(e)) return;
               if (e.key === 'Enter') handleSearch();
-              else if (e.key === 'Escape' && searchQuery) handleClearSearch();
+              else if (e.key === 'Escape' && (searchQuery || isSearchMode)) {
+                e.preventDefault();
+                e.stopPropagation();
+                handleClearSearch();
+              }
             }}
             className="h-8 w-full rounded-md border-border/35 bg-foreground/[0.035] pl-8 pr-7 text-xs sm:text-sm [@media(pointer:coarse)]:text-base focus-visible:border-border focus-visible:bg-background"
           />
           {isSearching ? (
             <CircleNotch size={13} className="absolute right-2.5 top-1/2 -translate-y-1/2 animate-spin motion-reduce:animate-none text-muted-foreground/60" />
-          ) : searchQuery ? (
+          ) : searchQuery || isSearchMode ? (
             <DsButton
               variant="ghost"
               size="icon"
@@ -2323,20 +2372,31 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                 <CircleNotch size={20} className="animate-spin text-muted-foreground" />
               </div>
             ) : searchResults.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
-                <MagnifyingGlass size={32} className="mb-2 opacity-40" />
-                <span className="text-sm">{t('memory.no_results')}</span>
+              <div role="status" className="flex flex-col items-center gap-2 px-4 py-12 text-center text-sm text-muted-foreground">
+                <MagnifyingGlass size={28} aria-hidden="true" />
+                <span className="max-w-full [overflow-wrap:anywhere]">
+                  {t(searchFailed ? 'memory.search_error' : 'memory.no_results')} · {submittedQuery}
+                </span>
+                {searchFailed && (
+                  <DsButton variant="outline" size="sm" onClick={() => void handleSearch(submittedQuery)}>
+                    {t('common:retry')}
+                  </DsButton>
+                )}
+                <DsButton variant="ghost" size="sm" onClick={handleClearSearch}>
+                  {t('memory.aria.clear_search')}
+                </DsButton>
               </div>
             ) : (
               <div className="space-y-0.5">
                 <div
                   role="status"
+                  aria-busy={isSearching}
                   data-testid="memory-search-summary"
                   className="flex items-center justify-between gap-2 px-3 py-1.5 mb-1 rounded-md bg-muted/40 text-xs text-muted-foreground"
                 >
                   <span className="truncate">
                     {t('memory.search_results_summary', {
-                      query: searchQuery.trim(),
+                      query: submittedQuery,
                       count: searchResults.length,
                       defaultValue: '搜索「{{query}}」找到 {{count}} 条相关记忆',
                     })}
@@ -2586,10 +2646,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                   </div>
                 );
               })}
-              {hasMoreMemories && (
+              {nextMemoryOffset !== null && (
                 <div className="flex justify-center py-2">
-                  <DsButton variant="ghost" size="sm" onClick={handleLoadMoreMemories} disabled={isLoadingMore} className="text-xs text-muted-foreground">
-                    {isLoadingMore ? <CircleNotch size={12} className="animate-spin" /> : null}
+                  <DsButton variant="ghost" size="sm" onClick={handleLoadMoreMemories} disabled={isLoadingMore || isListLoading} aria-busy={isLoadingMore} className="text-xs text-muted-foreground">
+                    {isLoadingMore ? <CircleNotch size={12} className="motion-safe:animate-spin" /> : null}
                     {t('memory.load_more')}
                   </DsButton>
                 </div>

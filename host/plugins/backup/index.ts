@@ -18,7 +18,7 @@ import { BackupCommands } from './src/backup-commands.ts';
 import { ZipCommands } from './src/zip-commands.ts';
 import { finalizeRestoreActivation, RestoreCommands } from './src/restore-commands.ts';
 import {
-  createCloudConfigService, hydrateCloudConfig, testConnectionDraft, type CloudConfigDraftArgs,
+  createCloudConfigService, hydratePublishedCloudCommand, testConnectionDraft, type CloudConfigDraftArgs,
 } from './src/cloud-config.ts';
 import type {} from '../../platform/errors/cloud-config-api.ts';
 import { initAuditTable } from './repository/audit.ts';
@@ -48,20 +48,22 @@ class Backup extends Service implements BackupService {
   }
   getBackupList() { return this.commands.getBackupList(); }
   runBackup(args: Parameters<BackupCommands['runBackup']>[0]) { return this.commands.runBackup(args); }
-  async hydrateCloudConfig(config: RuntimeCloudStorageConfig): Promise<void> {
-    await hydrateCloudConfig(config, {
+  async hydrateCloudConfig(config: RuntimeCloudStorageConfig, expectedGeneration?: bigint): Promise<void> {
+    await hydratePublishedCloudCommand(this.ctx, config, {
       settings: this.ctx.settings,
       secrets: this.ctx.secrets,
       dataDir: this.ctx.app.dataDir,
       warn: message => this.ctx.logger('backup').warn(message),
-    });
+    }, expectedGeneration);
   }
   async cleanupOldBackups(keepCount: number): Promise<string[]> {
-    return cleanupOldBackups(
-      backupDir(this.ctx.app.dataDir),
-      keepCount,
-      message => this.ctx.logger('backup').warn(message),
-    );
+    const guard = await this.operations.acquire('backup');
+    try {
+      return await cleanupOldBackups(
+        this.ctx, backupDir(this.ctx.app.dataDir), keepCount,
+        message => this.ctx.logger('backup').warn(message),
+      );
+    } finally { guard.release(); }
   }
   tryAcquireOperation(kind: DataGovernanceOperationKind): BackupOperationGuard {
     return this.operations.tryAcquire(kind);
@@ -190,6 +192,7 @@ export default definePlugin({
     const syncPorts = createSyncCommandPorts(ctx, operations);
     const wrap = stringErrorCommand;
     ctx.provide('cloudConfig', createCloudConfigService({
+      isRestoring: () => operations.current()?.kind === 'restore' || operations.cloudSettingsBlocked,
       settings: ctx.settings,
       secrets: ctx.secrets,
       dataDir: ctx.app.dataDir,
@@ -299,11 +302,11 @@ export default definePlugin({
     ctx.commands.register<{
       backupId: string; outputPath?: string | null; compressionLevel?: number | null;
       includeChecksums?: boolean | null; encryptionPassword?: string | null;
-      useStoredCloudEncryptionPassword?: boolean | null; excludeTrash?: boolean | null;
+      useStoredCloudEncryptionPassword?: boolean | null; excludeTrash?: boolean | null; forCloudUpload?: boolean;
     }>('data_governance_export_zip', wrap<{
       backupId: string; outputPath?: string | null; compressionLevel?: number | null;
       includeChecksums?: boolean | null; encryptionPassword?: string | null;
-      useStoredCloudEncryptionPassword?: boolean | null; excludeTrash?: boolean | null;
+      useStoredCloudEncryptionPassword?: boolean | null; excludeTrash?: boolean | null; forCloudUpload?: boolean;
     }>(args => zipCommands.exportZip(args)));
     ctx.commands.register<{
       zipPath: string; backupId?: string | null; password?: string | null;
@@ -325,7 +328,7 @@ export default definePlugin({
     }>(args => zipCommands.backupAndExportZip(args)));
     ctx.commands.register<{ backupId: string; restoreAssets?: boolean | null }>(
       'data_governance_restore_backup',
-      wrap<{ backupId: string; restoreAssets?: boolean | null }>(args => restoreCommands.restoreBackup(args)),
+      wrap<Parameters<RestoreCommands['restoreBackup']>[0]>(args => restoreCommands.restoreBackup(args)),
     );
     ctx.commands.register('data_governance_purge_all_data', wrap(() => restoreCommands.purgeAllData()));
     // D2 / lib.rs:1169：迁移完成、全部业务插件可用后，由 F1/F3 组合根执行，随后才标记 ready。

@@ -5,7 +5,7 @@
  * 旧自动备份清理、重入锁。命令注册见 `backup-commands.ts`。
  */
 import { statSync, type Dirent } from 'node:fs';
-import { mkdir, mkdtemp, readdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { AppError } from '../errors/api.ts';
 import { ioMessageFor } from '../paths/io-error.ts';
@@ -152,7 +152,7 @@ export function logAndSkipEntryErr<T>(
 }
 
 /**
- * `cleanup_old_backups`（`backup_config.rs:659–692`）：只清理 `auto-backup-*.zip`，按 mtime 保留最新 N 个；
+ * 自动调度传入刚发布的名称，仅轮换调度器标准文件名，时钟回拨后仍保留本轮归档。
  * 目录不可读或单个文件的元数据读不到时静默跳过（Rust `if let Ok(..)`），删除前记 info，删除失败只记 warn。
  */
 export async function cleanupOldBackups(
@@ -160,6 +160,7 @@ export async function cleanupOldBackups(
   maxCount: number,
   warn: (message: string) => void = () => undefined,
   info: (message: string) => void = () => undefined,
+  publishedName?: string,
 ): Promise<void> {
   let names: string[];
   try {
@@ -168,19 +169,27 @@ export async function cleanupOldBackups(
     return;
   }
   const autoBackups: { path: string; modified: number }[] = [];
+  let published = false;
   for (const name of names) {
-    if (!name.startsWith('auto-backup-') || !name.endsWith('.zip')) continue;
+    const standard = /^auto-backup-\d{8}-\d{6}\.zip$/.test(name);
+    const legacy = publishedName === undefined && /^auto-backup-(?:\d{4}-\d{2}-\d{2}|\d+)\.zip$/.test(name);
+    if (!standard && !legacy) continue;
     const path = join(backupsDir, name);
     let modified: number;
     try {
-      modified = (await stat(path)).mtimeMs;
+      const file = await lstat(path);
+      if (!file.isFile()) continue;
+      if (name === publishedName) { published = true; continue; }
+      modified = file.mtimeMs;
     } catch {
       continue;
     }
     autoBackups.push({ path, modified });
   }
-  autoBackups.sort((a, b) => b.modified - a.modified);
-  for (const backup of autoBackups.slice(maxCount)) {
+  if (publishedName !== undefined && !published) return;
+  autoBackups.sort((a, b) => b.modified - a.modified || b.path.localeCompare(a.path));
+  const keep = published ? Math.max(0, maxCount - 1) : maxCount;
+  for (const backup of autoBackups.slice(keep)) {
     info(`[AutoBackup] 删除旧备份: ${backup.path}`);
     try {
       await unlink(backup.path);

@@ -1,0 +1,44 @@
+/* The split is measured from the workspace edge, including the window controls. */
+.desktop-shell-header-cell:has(> [data-shell-slot="chat-pane"]:not(:empty)) {
+  padding-right: 0;
+}
+
+/* A full-width canvas has no split width to reserve its tools. Give them
+   precedence over the empty search slot, including the Windows frame. */
+[data-shell-slot="chat-pane"]:has([data-chat-panel-full]) {
+  flex: 1 0 320px;
+}
+
+[data-shell-slot="chat-pane"]:not(:empty) + [data-no-drag] {
+  position: absolute;
+  right: 8px;
+}
+
+/* Windows uses three window buttons, two gaps and 3px of space at each end. */
+[data-shell-slot="chat-pane"]:has(+ [data-no-drag] [data-shell-window-controls]) > [data-chat-right-controls] {
+  --window-controls-width: calc(3 * var(--shell-window-control-size) + 2 * var(--shell-window-control-gap) + 6px);
+
+  min-width: calc(var(--window-controls-width) + 8px + 40px);
+  padding-right: calc(var(--window-controls-width) + 8px + 0.5rem);
+}
+
+/* On Windows, the window buttons also take space from the document toolbar.
+   The note title remains visible in the editor. Keep its actions reachable. */
+@container notes-tabbar (max-width: 260px) {
+  [data-chat-right-controls] [data-chat-document="note"] > [data-document-title] {
+    display: none;
+  }
+
+  [data-chat-right-controls] [data-chat-document="note"] [data-wb-no-drag] {
+    margin-inline-start: auto;
+    gap: 0;
+  }
+
+  [data-chat-right-controls] [data-chat-document="note"] button {
+    max-width: 24px;
+    min-width: 0;
+    max-height: 28px;
+    min-height: 0;
+    padding-inline: 0;
+  }
+}

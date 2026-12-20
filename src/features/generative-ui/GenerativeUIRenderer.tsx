@@ -270,6 +270,7 @@ export function GenerativeUIRenderer({
   truncatedCount: incomingTruncatedCount,
   maxStreamChars = MAX_GENERATIVE_UI_STREAM_CHARS,
   forceCompact = false,
+  groupAdjacentStats = false,
   className,
 }: GenerativeUIRendererProps) {
   const { t } = useTranslation('generativeUi');
@@ -365,6 +366,12 @@ export function GenerativeUIRenderer({
   }
 
   const { mode, columns } = resolveGenerativeLayout(displayIntent);
+  const shouldGroupStats =
+    groupAdjacentStats &&
+    !displayIntent.layout &&
+    displayIntent.blocks.some((block, i, blocks) =>
+      block.type === 'stat-card' && blocks[i + 1]?.type === 'stat-card'
+    );
 
   return (
     <div
@@ -407,7 +414,7 @@ export function GenerativeUIRenderer({
       ) : null}
 
       <div
-        className={layoutGridClassName(mode, columns, compact)}
+        className={shouldGroupStats ? 'generative-ui-stat-flow' : layoutGridClassName(mode, columns, compact)}
         data-layout-mode={mode}
         data-layout-columns={columns}
       >

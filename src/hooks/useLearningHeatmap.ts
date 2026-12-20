@@ -100,10 +100,12 @@ export function useLearningHeatmap(months: number = 12): UseLearningHeatmapResul
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
-
-  const { startDate, endDate } = useMemo(() => getHeatmapDateRange(months), [months]);
+  const requestedDay = useRef('');
 
   const loadData = useCallback(async (silent = false) => {
+    // The same dashboard can remain mounted overnight or through a timezone change.
+    const { startDate, endDate } = getHeatmapDateRange(months);
+    requestedDay.current = endDate;
     const reqSeq = ++requestSeqRef.current;
     if (!silent) {
       setLoading(true);
@@ -122,11 +124,12 @@ export function useLearningHeatmap(months: number = 12): UseLearningHeatmapResul
       console.error('[useLearningHeatmap] Failed to load data:', err);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (!silent && reqSeq === requestSeqRef.current) {
+      // A silent flush can supersede the visible initial load.
+      if (reqSeq === requestSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [startDate, endDate]);
+  }, [months]);
 
   useEffect(() => {
     void loadData(false);
@@ -139,6 +142,15 @@ export function useLearningHeatmap(months: number = 12): UseLearningHeatmapResul
         type: STUDY_TIME_FLUSHED_EVENT,
         listener: () => {
           void loadData(true);
+        },
+      },
+      {
+        target: 'document',
+        type: 'visibilitychange',
+        listener: () => {
+          if (document.visibilityState === 'visible' && requestedDay.current !== formatLocalDateYmd(new Date())) {
+            void loadData(true);
+          }
         },
       },
     ],

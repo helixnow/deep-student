@@ -20,6 +20,7 @@
 
 import { useEffect, useRef } from 'react';
 import { addTypedEventListener } from '@/events';
+import type { LearningHubOpenResourceDetail } from '@/events/app';
 import { LEARNING_EVENTS } from '@/command-palette/modules/learning.commands';
 import {
   LEARNING_HUB_NAVIGATE_TO_KNOWLEDGE_EVENT,
@@ -57,9 +58,7 @@ export interface OpenNoteEventDetail {
 }
 
 /** learningHubOpenResource 事件数据 */
-export interface OpenResourceEventDetail {
-  dstuPath: string;
-}
+export type OpenResourceEventDetail = LearningHubOpenResourceDetail;
 
 /** learningHubNavigateToKnowledge 事件数据 */
 export interface NavigateToKnowledgeEventDetail {

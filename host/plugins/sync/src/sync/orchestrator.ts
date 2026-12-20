@@ -1,6 +1,7 @@
 import type { SyncExecutionResponse } from '../../../../../contracts/ipc/generated/L20-sync.ts';
 import { CommandError } from '../../../../kernel/api.ts';
 import { fromHex } from '../../../../platform/crypto/encoding.ts';
+import type { SettingsStore } from '../../../../platform/settings/api.ts';
 import type { CoordinatedDatabaseName, StorageService } from '../../../../platform/storage/api.ts';
 import { join } from '../../../../platform/util/path.ts';
 import { syncGovernance } from '../../../backup/api.ts';
@@ -14,11 +15,25 @@ import {
 } from '../../../sync-providers/api.ts';
 import { decodeUtf8Strict, encodeUtf8 } from '../../../../platform/util/portable.ts';
 import { countQuarantineRows } from '../../repository/conflict-note-sync.ts';
+import { pendingOwnerDecisionCount } from '../../repository/apply-quarantine.ts';
+import { checkPendingFilePurges, filePurgeHistoryIndex, isFilePurge, stageOverlappingFilePurge } from '../../repository/file-purge-conflict.ts';
+import { concurrentReviews, isReviewRow, reviewHistoryIndex, stageReviewConflicts } from '../../repository/review-conflicts.ts';
+import { assertNoPendingCascadeEdit } from '../../repository/cascade-guard.ts';
+import { reconcileAgreedCascades, stageCascadeDecision, stageRemoteCascade } from '../../repository/cascade-decisions.ts';
+import { cascadeHistory, unsafeCascade, withoutRestoredTrash } from '../../repository/cascade-history.ts';
+import { cascadeDatabase, pendingItemRemovals, softCascade } from '../../repository/cascade-members.ts';
+import { restoredChatHistory } from '../../repository/chat-restoration.ts';
+import { inferDatabaseFromTable } from '../../repository/apply-databases.ts';
 import { validateSyncRegistryDrift } from '../../repository/registry-preflight.ts';
 import { clearSyncCancelSlot, installSyncCancelSlot } from '../cancellation.ts';
 import { assertNotInMaintenance } from '../cloud-runtime.ts';
-import { collectFullSnapshotChanges, collectSyncChanges } from '../collect-sync-changes.ts';
+import { collectFullSnapshotChanges, collectSyncChanges, retireExcludedPending } from '../collect-sync-changes.ts';
+import { separatePendingApkgMedia } from '../anki-media.ts';
 import type { SyncContext } from '../dependencies.ts';
+import type { EngineChange } from '../change-payload.ts';
+import { readFullHistory } from '../missing-records.ts';
+import { checkUploadAgainstUnseenChanges } from '../download-changes.ts';
+import { retainedNoteAssetKeys } from '../note-assets.ts';
 import type { PairingSettings } from '../device-pairing.ts';
 import {
   OptionalEmitter,
@@ -29,8 +44,11 @@ import {
 } from '../emitter.ts';
 import type { SyncExecutionResult } from '../execute-download.ts';
 import { fs } from '../local-runtime.ts';
-import { validateUploadSchemaCompatibility } from '../manifest-upload.ts';
-import type { MergeStrategy } from '../merge.ts';
+import { checkedUploadManifests } from '../manifest-upload.ts';
+import type { MergeStrategy, SyncManifest } from '../merge.ts';
+import { assertSupplementTarget, confirmedMissingRecords, takeSupplementPreview } from '../missing-records.ts';
+import { inspectRecordRoot, requireEmptyRecordRoot } from '../record-root.ts';
+import { checkPendingTarget } from './pending-target.ts';
 import { createPayloadCodec, type FilePayloadCodec } from '../payload.ts';
 import { executePlainSync } from '../record-plain.ts';
 import {
@@ -58,9 +76,10 @@ function toStringCommandError(error: unknown, detail: string): CommandError {
     : new CommandError(detail);
 }
 
-function countUnresolvedQuarantine(localStorage: StorageService): number {
+function countUnresolvedQuarantine(localStorage: StorageService): { count: number; waiting: number } {
   const dbNames: readonly CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
   let count = 0;
+  let waiting = 0;
   for (const name of dbNames) {
     const path = localStorage.pathOf(name);
     if (!fs.existsSync(path)) continue;
@@ -71,14 +90,16 @@ function countUnresolvedQuarantine(localStorage: StorageService): number {
       continue;
     }
     try {
-      count += countQuarantineRows(db);
+      const rows = countQuarantineRows(db);
+      count += rows;
+      if (rows) waiting += pendingOwnerDecisionCount(db);
     } catch (_err) {
       void _err;
     } finally {
       localStorage.close(db);
     }
   }
-  return count;
+  return { count, waiting };
 }
 
 function appendQuarantineVisibilityWarning(result: SyncExecutionResult, quarantineCount: number): void {
@@ -91,20 +112,205 @@ function appendQuarantineVisibilityWarning(result: SyncExecutionResult, quaranti
   }
 }
 
-function pendingFullSnapshotPush(ctx: SyncContext, direction: FileSyncDirection): (() => void) | null {
-  if (direction !== 'Upload') return null;
-  const settings = ctx.reflect.get('settings') as {
-    get?: (key: string) => string | null;
-    save?: (key: string, value: string) => void;
-    delete?: (key: string) => void;
-  } | undefined;
-  const raw = settings?.get?.(FULL_SNAPSHOT_PUSH_SETTING_KEY);
-  if (!raw || raw.trim() === '' || raw === 'false' || raw === '0') return null;
-  return () => {
-    if (settings?.get?.(FULL_SNAPSHOT_PUSH_SETTING_KEY) !== raw) return;
-    if (typeof settings.delete === 'function') settings.delete(FULL_SNAPSHOT_PUSH_SETTING_KEY);
-    else settings.save?.(FULL_SNAPSHOT_PUSH_SETTING_KEY, '');
-  };
+function reportChatRestoration(result: SyncExecutionResult, mode: SyncPassOptions['chatRestoration']) {
+  if (!mode || mode === 'grouped') return;
+  const warning = mode === 'pending'
+    ? '[E_SYNC_CHAT_RESTORE_PENDING] 还原的会话尚未上传。请恢复连接后再次同步。'
+    : '[E_SYNC_CHAT_RESTORE_HISTORY_UNAVAILABLE] 云端历史不完整，未附加还原会话的旧消息与附件。请在原设备创建完整备份并核对各端内容。';
+  result.error_message = result.error_message ? `${result.error_message}；${warning}` : warning;
+  result.success = false;
+}
+
+/** Older QR setup persisted a request without a target. It can never
+ * authorize a full push, including after an account switch or a restart. */
+function clearLegacyPairingRequest(ctx: SyncContext): void {
+  try {
+    const settings = ctx.reflect?.get?.('settings') as SettingsStore | undefined;
+    if (settings?.get?.(FULL_SNAPSHOT_PUSH_SETTING_KEY)) settings.delete(FULL_SNAPSHOT_PUSH_SETTING_KEY);
+  } catch (error) {
+    ctx.logger('sync').warn(`[sync] 清理已停用的配对标记失败: ${message(error)}`);
+  }
+}
+
+function reconcileCascadeActions(storage: StorageService, changes: readonly EngineChange[]) {
+  const rebuild = new Set<string>();
+  for (const name of ['chat_v2', 'vfs', 'mistakes'] as const) {
+    if (!fs.existsSync(storage.pathOf(name))) continue;
+    const owners = reconcileAgreedCascades(storage.database(name), changes.filter(row =>
+      (row.database_name ?? inferDatabaseFromTable(row.table_name)) === name));
+    for (const key of owners) rebuild.add(key);
+  }
+  return rebuild;
+}
+
+async function reconcileEmptyPull(
+  ctx: SyncContext, storage: CloudStorage, options: SyncPassOptions, local: SyncManifest, merge: MergeStrategy,
+  result: SyncExecutionResult,
+) {
+  if (!result.success || result.direction === 'Upload' || result.changes_downloaded) return;
+  const rebuild = reconcileCascadeActions(ctx.storage, []);
+  if (!rebuild.size) return;
+  const staged = await applyWithReviewConflicts(ctx, storage, options, local, [], merge, new Set(), rebuild);
+  result.conflicts_detected += staged.total_conflicts;
+}
+
+/** Both types of deletion conflicts can require data outside the incremental
+ * cursor. Under the target lease, verify the published history at most once
+ * before applying either set of changes. */
+async function applyWithReviewConflicts(
+  ctx: SyncContext, storage: CloudStorage, options: SyncPassOptions, local: SyncManifest,
+  changes: readonly EngineChange[], selected: MergeStrategy, deferred: Set<string>,
+  requested?: ReadonlySet<string>,
+) {
+  const defer = selected === 'KeepLatest' || selected === 'Manual';
+  let conflicts = 0;
+  changes = withoutRestoredTrash(changes);
+  await separatePendingApkgMedia(storage, options, changes);
+  const rebuild = requested ?? reconcileCascadeActions(ctx.storage, changes);
+  const items = changes.some(row => row.table_name === 'todo_items' && (row.hard_delete || softCascade(row.table_name, row.data)))
+    ? pendingItemRemovals(ctx.storage.database('vfs'), changes) : undefined;
+  for (const root of changes) {
+    if (root.table_name === 'todo_items' && !items?.has(root.record_id)) continue;
+    const name = cascadeDatabase(root.table_name);
+    if (!name || (root.database_name ?? name) !== name || (root.operation !== 'Delete' && !softCascade(root.table_name, root.data))) continue;
+    const filtered = stageCascadeDecision(ctx.storage.database(name), options.deviceId, changes, root, deferred);
+    if (filtered) {
+      changes = filtered;
+      conflicts += 2;
+    }
+  }
+  // Row policies cannot choose consistently between a parent purge and
+  // another writer's new review chain. Keep this decision at card level.
+  const db = changes.some(isReviewRow) ? ctx.storage.database('mistakes') : undefined;
+  // A task purge would remove even a card staged for manual review.
+  // Stop before staging a choice that cannot survive its owning task.
+  const tasks = changes.filter(row => row.table_name === 'document_tasks');
+  if (tasks.length && db) assertNoPendingCascadeEdit(db, tasks);
+  const reviews = db && concurrentReviews(db, changes);
+  const cards = reviews && (reviews.purged.size || reviews.active.size) ? reviewHistoryIndex(reviews.purged) : undefined;
+  const vfs = changes.some(row => (row.database_name ?? 'vfs') === 'vfs'
+    && ['files', 'resources', 'folder_items', 'vfs_space_mounts'].includes(row.table_name)) ? ctx.storage.database('vfs') : undefined;
+  if (vfs) checkPendingFilePurges(vfs, changes);
+  const files = vfs && changes.some(isFilePurge) ? filePurgeHistoryIndex(vfs, changes) : undefined;
+  const histories = (['chat_v2', 'vfs', 'mistakes'] as const).flatMap(name => {
+    const group = changes.filter(row => (row.database_name ?? inferDatabaseFromTable(row.table_name)) === name);
+    const history = (group.length || rebuild.size) && cascadeHistory(ctx.storage.database(name), name, group, rebuild);
+    return history ? [history] : [];
+  });
+  try {
+    if (reviews?.purged.size || files || histories.length) {
+      await readFullHistory(ctx, storage, local,
+        { ...options, isCancelled: () => ctx.syncProvider.isSyncCancelled() },
+        { observe(row, acknowledged) {
+          cards?.observe(row);
+          for (const history of histories) history.observe(row);
+          // Restore the owner as last seen here. A later edit in the same
+          // download must go through ordinary apply after the decision.
+          if (acknowledged) files?.observe(row);
+        } }, 'pending-conflict');
+    }
+    for (const history of histories) {
+      const staged = stageRemoteCascade(history, options.deviceId, changes, deferred);
+      changes = staged.changes;
+      conflicts += staged.conflicts;
+    }
+    if (db && cards) {
+      const staged = stageReviewConflicts(db, options.deviceId, changes, cards, deferred);
+      changes = staged.changes;
+      conflicts += staged.conflicts;
+    }
+  } catch (error) {
+    if (ctx.syncProvider.isSyncCancelled()) throw error;
+    if (histories.length) throw unsafeCascade();
+    const detail = message(error).replace(/^\[E_SYNC_SUPPLEMENT_(?:UNSAFE_HISTORY|NEEDS_SYNC)\] /u, '');
+    if (files && !cards) throw new Error('[E_SYNC_FILE_HISTORY_REQUIRED] 无法核实另一份同内容资料的原阅读记录，尚未同步。请先在各设备分别创建完整备份。' + detail);
+    throw new Error('[E_SYNC_REVIEW_HISTORY_REQUIRED] 无法核实被删除卡片的完整复习历史，尚未同步。请先在各设备分别创建完整备份。' + detail);
+  }
+  // Check each destination before committing any part of a package.
+  // apply-guard checks again under the database write lock.
+  for (const name of ['chat_v2', 'vfs', 'mistakes'] as const) {
+    const group = changes.filter(row => (row.database_name ?? inferDatabaseFromTable(row.table_name)) === name);
+    if (group.length) assertNoPendingCascadeEdit(ctx.storage.database(name), group);
+  }
+  if (vfs && files) stageOverlappingFilePurge(vfs, changes, files, options.deviceId);
+  const applied = await ctx.sync.applyDownloadedChangesToDatabases(changes, selected, {
+    deferConflictingOverwrite: defer,
+    ...(files && { retainedFiles: files.files }),
+    onDeferredConflict: key => deferred.add(key),
+  });
+  return { ...applied, total_conflicts: applied.total_conflicts + conflicts };
+}
+
+/** Called only while the target lease is held. Initializing an empty record
+ * repository is a distinct foreground action, never inferred from a reset
+ * baseline or the absence of locally pending changes. */
+async function collectOutgoing(
+  ctx: SyncContext, storage: CloudStorage, local: SyncManifest, options: SyncPassOptions, emitter: SyncProgressEmitter | null,
+  direction: FileSyncDirection, initialize: boolean, checkTarget: () => void,
+) {
+  let manifests;
+  try { manifests = await checkedUploadManifests(storage, local, options); }
+  catch (error) { throw new Error(`同步 schema 预检失败: ${message(error)}`); }
+  let pending = await collectSyncChanges(options.localStorage, emitter);
+  if (await separatePendingApkgMedia(storage, options, pending, checkTarget)) {
+    pending = await collectSyncChanges(options.localStorage, null);
+  }
+  if (direction === 'Download') return pending;
+  if (initialize || await inspectRecordRoot(storage, options, manifests) === 'empty') {
+    const excludedPending: EngineChange[] = [];
+    const rows = await collectFullSnapshotChanges(options.localStorage, emitter,
+      { pending, initializeEmpty: initialize, excludedPending });
+    if (initialize && !rows.length) {
+      throw new Error('[E_SYNC_INITIALIZE_EMPTY_REFUSED] 本机没有可用于初始化的学习记录。');
+    }
+    const incremental = new Set(pending);
+    if (!initialize && rows.some(change => !incremental.has(change))) {
+      throw new Error('[E_SYNC_INITIALIZE_EMPTY_REQUIRED] 云端还没有学习记录。普通同步会遗漏本机已有记录，请选择“初始化空云端”。');
+    }
+    if (initialize || excludedPending.length) {
+      await requireEmptyRecordRoot(storage, options);
+      checkTarget();
+      retireExcludedPending(options.localStorage, excludedPending, rows);
+    }
+    return rows;
+  }
+  if (pending.some(row => row.table_name === 'chat_v2_sessions' && row.operation === 'Update')) {
+    const history = restoredChatHistory(ctx.storage.database('chat_v2'), pending);
+    if (history) options.chatRestoration = 'grouped';
+    if (history?.needsHistory) {
+      try {
+        await readFullHistory(ctx, storage, local, { ...options, isCancelled: () => ctx.syncProvider.isSyncCancelled() },
+          history, 'pending-conflict');
+        options.assertLeaseHealthy?.();
+        checkTarget();
+        pending = pending.concat(history.queue());
+      } catch (error) {
+        if (ctx.syncProvider.isSyncCancelled()) throw error;
+        if (message(error).startsWith('[E_SYNC_SUPPLEMENT_UNSAFE_HISTORY]')) {
+          // An old archive or checkpoint can never prove the absence of
+          // deletions. Preserve the existing incremental update semantics.
+          options.chatRestoration = 'history_unavailable';
+        } else {
+          // Keep the actual restore UPDATE pending after transient failures.
+          // Unrelated rows may still be published in this pass.
+          pending = pending.filter(row => !history.related(row));
+          options.chatRestoration = 'pending';
+        }
+        options.logger.warn(`[sync] 无法确认会话历史，未附加原消息：${message(error)}`);
+      }
+    }
+  }
+  if (direction === 'Upload' && pending.length) {
+    await checkUploadAgainstUnseenChanges(storage, options, options.openState(), options.compression, manifests, pending, options.localStorage);
+  }
+  return pending;
+}
+
+/** Format negotiation can upgrade a V3 descriptor or publish a lease.
+ * Leave remote metadata untouched on a rejected upload preflight. */
+async function prepareUploadFormat(storage: CloudStorage, options: SyncPassOptions): Promise<void> {
+  try { await validateRemoteFormat(storage, true, options); }
+  catch (error) { throw new Error(`同步格式协商失败: ${message(error)}`); }
 }
 
 export function persistLastSyncAt(ctx: SyncContext): void {
@@ -370,6 +576,7 @@ export async function runSyncV5(
     let uploaded = 0;
     let downloaded = 0;
     let skipped = 0;
+    let conflicts = 0;
     if (parsed !== 'Download') {
       const changes = await collectSyncChanges(ctx.storage, null);
       checkCancelled();
@@ -382,7 +589,10 @@ export async function runSyncV5(
     checkCancelled();
     if (parsed !== 'Upload') {
       assertLeaseHeartbeatHealthy(lease);
-      downloaded = (await runtime.pullAndApplyFromV5Cloud()).applied;
+      const incoming = await runtime.pullAndApplyFromV5Cloud();
+      downloaded = incoming.applied;
+      conflicts = incoming.conflicts ?? 0;
+      skipped += incoming.pendingForeignKeys ?? 0;
     }
     assertLeaseHeartbeatHealthy(lease);
     checkCancelled();
@@ -393,7 +603,8 @@ export async function runSyncV5(
       recordsAffected: uploaded + downloaded,
       target,
       outcome: { kind: 'complete', durationMs: duration },
-      details: { device_id: deviceId, protocol: 'v5', changes_uploaded: uploaded, changes_downloaded: downloaded },
+      details: { device_id: deviceId, protocol: 'v5', changes_uploaded: uploaded, changes_downloaded: downloaded,
+        conflicts_detected: conflicts, skipped_changes: skipped },
     });
     return {
       success: true,
@@ -401,7 +612,7 @@ export async function runSyncV5(
       device_id: deviceId,
       changes_uploaded: uploaded,
       changes_downloaded: downloaded,
-      conflicts_detected: 0,
+      conflicts_detected: conflicts,
       duration_ms: duration,
       error_message: null,
       skipped_changes: skipped,
@@ -445,12 +656,13 @@ export async function runSync(
   assertNotInMaintenance(ctx);
   const ports = assembleSyncCommandPorts(ctx, localPorts);
   const start = performance.now();
+  const initialize = direction.toLowerCase() === 'initialize_empty';
   let parsed: FileSyncDirection;
   let merge: MergeStrategy;
   let config: RuntimeCloudStorageConfig;
   let deviceId = '';
   try {
-    parsed = parseSyncDirection(direction);
+    parsed = initialize ? 'Upload' : parseSyncDirection(direction);
     merge = parseSyncStrategy(strategy);
   } catch (error) {
     throw new CommandError(message(error));
@@ -517,7 +729,7 @@ export async function runSync(
     ctx.syncProvider.setCancelToken(controller.signal, () => { lease?.heartbeatFailure(); });
     if (signal?.aborted) cancel();
     else signal?.addEventListener('abort', cancel, { once: true });
-    let storage;
+    let storage: CloudStorage;
     try {
       storage = await ctx.syncProvider.createStorage(config);
     } catch (error) {
@@ -532,15 +744,12 @@ export async function runSync(
       localStorage: ctx.storage,
       openState: () => ctx.syncSupport.state,
       settings: ctx.reflect.get('settings') as SyncPassOptions['settings'],
+      retainedNoteAssets: () => retainedNoteAssetKeys(ctx),
       appDataDir: ctx.paths.appDataDir,
       mobile,
       compression: ctx.nativeCompression,
       application: {
-        apply: (changes, selected) =>
-          ctx.sync.applyDownloadedChangesToDatabases(changes, selected, {
-            deferConflictingOverwrite: selected === 'KeepLatest' || selected === 'Manual',
-            onDeferredConflict: key => deferredConflictKeys.add(key),
-          }),
+        apply: (changes, selected) => applyWithReviewConflicts(ctx, storage, options, local, changes, selected, deferredConflictKeys),
         consumeDeferredConflictKeys: () => {
           const copy = new Set(deferredConflictKeys);
           deferredConflictKeys.clear();
@@ -561,12 +770,9 @@ export async function runSync(
     const assertHealthy = () => assertLeaseHeartbeatHealthy(lease);
     options.assertLeaseHealthy = assertHealthy;
     storage = guardSyncStorage(storage, assertHealthy);
+    const target = await checkPendingTarget(storage, options);
     if (parsed !== 'Download') {
-      try {
-        await validateRemoteFormat(storage, true, options);
-      } catch (error) {
-        throw new Error(`同步格式协商失败: ${message(error)}`);
-      }
+      if (initialize) await requireEmptyRecordRoot(storage, options);
       await enforceRecordUploadEncryptionPolicy(storage, deviceId, configEncryptionPassword(config), {
         backup: ctx.secrets.backup,
         encryptionMemoryPath: join(ctx.app.dataDir, '.cloud-encrypted-roots.json'),
@@ -574,24 +780,21 @@ export async function runSync(
     }
     validateSyncRegistryDrift(ctx.storage);
     const local = collectLocalManifest(ctx.storage, deviceId, false).manifest;
-    try {
-      await validateUploadSchemaCompatibility(storage, local, options);
-    } catch (error) {
-      throw new Error(`同步 schema 预检失败: ${message(error)}`);
-    }
-    const completeSnapshotPush = pendingFullSnapshotPush(ctx, parsed);
-    const enriched = completeSnapshotPush
-      ? await collectFullSnapshotChanges(ctx.storage, null)
-      : await collectSyncChanges(ctx.storage, null);
+    const enriched = await collectOutgoing(ctx, storage, local, options, null, parsed, initialize, target.check);
+    target.check();
+    if (parsed !== 'Download') await prepareUploadFormat(storage, options);
     assertLeaseHeartbeatHealthy(lease);
-    const [result, skipped] = await executePlainSync(storage, enriched, local, parsed, merge, options, ports.workspaceCoordinator, start);
+    const [result, skipped] = await executePlainSync(storage, enriched, local, parsed, merge, options, ports.workspaceCoordinator, start, initialize);
     assertHealthy();
-    const unresolvedQuarantine = parsed !== 'Upload' ? countUnresolvedQuarantine(ctx.storage) : 0;
-    appendQuarantineVisibilityWarning(result, unresolvedQuarantine);
+    await reconcileEmptyPull(ctx, storage, options, local, merge, result);
+    const unresolvedQuarantine = parsed !== 'Upload' ? countUnresolvedQuarantine(ctx.storage) : { count: 0, waiting: 0 };
+    appendQuarantineVisibilityWarning(result, unresolvedQuarantine.count - unresolvedQuarantine.waiting);
     if (result.success) {
-      completeSnapshotPush?.();
-      persistLastSyncAt(ctx);
+      await target.remember();
+      if (parsed === 'Upload') clearLegacyPairingRequest(ctx);
     }
+    reportChatRestoration(result, options.chatRestoration);
+    if (result.success) persistLastSyncAt(ctx);
     logger.info(
       `[data_governance] 同步完成: direction=${result.direction.toLowerCase()}, uploaded=${result.changes_uploaded}, downloaded=${result.changes_downloaded}, conflicts=${result.conflicts_detected}, skipped=${skipped}, duration=${result.duration_ms}ms`,
     );
@@ -609,7 +812,7 @@ export async function runSync(
         changes_uploaded: result.changes_uploaded,
         changes_downloaded: result.changes_downloaded,
         conflicts_detected: result.conflicts_detected,
-        quarantined: unresolvedQuarantine,
+        quarantined: unresolvedQuarantine.count - unresolvedQuarantine.waiting,
       },
     });
     return { ...result, direction: result.direction.toLowerCase(), device_id: deviceId, skipped_changes: skipped };
@@ -649,6 +852,7 @@ export async function runSyncWithProgress(
   strategy: string | null,
   signal: AbortSignal | null = null,
   mobile = false,
+  previewId?: string | null,
 ): Promise<SyncExecutionResponse> {
   const logger = ctx.logger('sync');
   logger.info(`[data_governance] 开始执行带进度的同步: direction=${direction}, strategy=${strategy === null ? 'None' : `Some(${JSON.stringify(strategy)})`}`);
@@ -688,12 +892,14 @@ export async function runSyncWithProgress(
     }
     throw toStringCommandError(error, detail);
   };
+  const initialize = direction.toLowerCase() === 'initialize_empty';
+  const supplement = direction.toLowerCase() === 'upload_missing' ? takeSupplementPreview(ctx, previewId) : null;
   let parsed: FileSyncDirection;
   let merge: MergeStrategy;
   let config: RuntimeCloudStorageConfig;
   let deviceId: string;
   try {
-    parsed = parseSyncDirection(direction);
+    parsed = initialize || supplement ? 'Upload' : parseSyncDirection(direction);
     merge = parseSyncStrategy(strategy);
     auditParsed = parsed;
     const loaded = cloudConfig ?? await ports.loadHydratedCloudConfig();
@@ -745,8 +951,9 @@ export async function runSyncWithProgress(
     try {
       storage = await ctx.syncProvider.createStorage(config);
     } catch (error) {
-      return fail(new Error(`创建云存储失败: ${message(error)}`));
+      throw new Error(`创建云存储失败: ${message(error)}`);
     }
+    if (supplement) await assertSupplementTarget(ctx, config, storage, deviceId, supplement);
     codec = await createPayloadCodec(ctx.secrets.backup, config.encryptionPassword);
     const deferredConflictKeys = new Set<string>();
     const options: SyncPassOptions = {
@@ -756,15 +963,12 @@ export async function runSyncWithProgress(
       localStorage: ctx.storage,
       openState: () => ctx.syncSupport.state,
       settings: ctx.reflect.get('settings') as SyncPassOptions['settings'],
+      retainedNoteAssets: () => retainedNoteAssetKeys(ctx),
       appDataDir: ctx.paths.appDataDir,
       mobile,
       compression: ctx.nativeCompression,
       application: {
-        apply: (changes, selected) =>
-          ctx.sync.applyDownloadedChangesToDatabases(changes, selected, {
-            deferConflictingOverwrite: selected === 'KeepLatest' || selected === 'Manual',
-            onDeferredConflict: key => deferredConflictKeys.add(key),
-          }),
+        apply: (changes, selected) => applyWithReviewConflicts(ctx, storage, options, local, changes, selected, deferredConflictKeys),
         consumeDeferredConflictKeys: () => {
           const copy = new Set(deferredConflictKeys);
           deferredConflictKeys.clear();
@@ -777,64 +981,37 @@ export async function runSyncWithProgress(
     try {
       await validateRemoteFormat(storage, false, options);
     } catch (error) {
-      return fail(new Error(`同步格式协商失败: ${message(error)}`));
+      throw new Error(`同步格式协商失败: ${message(error)}`);
     }
-    try {
-      lease = await acquireSyncTargetLease(storage, deviceId, buildSyncLeaseOptions(ctx.app?.dataDir ?? '', mobile));
-      bindLeaseLoss(lease, controller);
-      recordLocalLeaseLock(ctx.app?.dataDir ?? '', lease, mobile);
-      const assertHealthy = () => assertLeaseHeartbeatHealthy(lease);
-      options.assertLeaseHealthy = assertHealthy;
-      storage = guardSyncStorage(storage, assertHealthy);
-    } catch (error) {
-      return fail(error);
-    }
+    lease = await acquireSyncTargetLease(storage, deviceId, buildSyncLeaseOptions(ctx.app?.dataDir ?? '', mobile));
+    bindLeaseLoss(lease, controller);
+    recordLocalLeaseLock(ctx.app?.dataDir ?? '', lease, mobile);
+    const assertHealthy = () => assertLeaseHeartbeatHealthy(lease);
+    options.assertLeaseHealthy = assertHealthy;
+    storage = guardSyncStorage(storage, assertHealthy);
+    const target = await checkPendingTarget(storage, options);
     if (parsed !== 'Download') {
-      try {
-        await validateRemoteFormat(storage, true, options);
-      } catch (error) {
-        return fail(new Error(`同步格式协商失败: ${message(error)}`));
-      }
-      try {
-        await enforceRecordUploadEncryptionPolicy(storage, deviceId, configEncryptionPassword(config), {
-          backup: ctx.secrets.backup,
-          encryptionMemoryPath: join(ctx.app.dataDir, '.cloud-encrypted-roots.json'),
-        });
-      } catch (error) {
-        return fail(error);
-      }
+      if (initialize) await requireEmptyRecordRoot(storage, options);
+      await enforceRecordUploadEncryptionPolicy(storage, deviceId, configEncryptionPassword(config), {
+        backup: ctx.secrets.backup,
+        encryptionMemoryPath: join(ctx.app.dataDir, '.cloud-encrypted-roots.json'),
+      });
     }
-    try {
-      validateSyncRegistryDrift(ctx.storage);
-    } catch (error) {
-      return fail(error);
-    }
+    validateSyncRegistryDrift(ctx.storage);
     const local = collectLocalManifest(ctx.storage, deviceId, false).manifest;
-    try {
-      await validateUploadSchemaCompatibility(storage, local, options);
-    } catch (error) {
-      return fail(new Error(`同步 schema 预检失败: ${message(error)}`));
-    }
-    const completeSnapshotPush = pendingFullSnapshotPush(ctx, parsed);
-    let enriched;
-    try {
-      enriched = completeSnapshotPush
-        ? await collectFullSnapshotChanges(ctx.storage, emitter)
-        : await collectSyncChanges(ctx.storage, emitter);
-    } catch (error) {
-      return fail(error);
-    }
-    try {
-      assertLeaseHeartbeatHealthy(lease);
-    } catch (error) {
-      return fail(error);
-    }
+    const enriched = supplement
+      ? await confirmedMissingRecords(ctx, storage, local, options, supplement)
+      : await collectOutgoing(ctx, storage, local, options, emitter, parsed, initialize, target.check);
+    target.check();
+    if (parsed !== 'Download') await prepareUploadFormat(storage, options);
+    assertLeaseHeartbeatHealthy(lease);
     const optional = new OptionalEmitter(emitter);
     let result: SyncExecutionResult;
     let skipped: number;
     try {
       if (parsed === 'Upload') {
-        [result, skipped] = await executeUploadWithProgress(storage, enriched, local, options, ports.workspaceCoordinator, optional);
+        [result, skipped] = await executeUploadWithProgress(storage, enriched, local, options, ports.workspaceCoordinator, optional,
+          supplement ? 'supplement' : initialize ? 'initialize' : 'incremental');
       } else if (parsed === 'Download') {
         [result, skipped] = await executeDownloadWithProgress(storage, local, merge, options, ports.workspaceCoordinator, optional);
       } else {
@@ -879,9 +1056,12 @@ export async function runSyncWithProgress(
         skipped_changes: 0,
       };
     }
-    const unresolvedQuarantine = parsed !== 'Upload' ? countUnresolvedQuarantine(ctx.storage) : 0;
-    appendQuarantineVisibilityWarning(result, unresolvedQuarantine);
-    if (result.success) completeSnapshotPush?.();
+    await reconcileEmptyPull(ctx, storage, options, local, merge, result);
+    const unresolvedQuarantine = parsed !== 'Upload' ? countUnresolvedQuarantine(ctx.storage) : { count: 0, waiting: 0 };
+    appendQuarantineVisibilityWarning(result, unresolvedQuarantine.count - unresolvedQuarantine.waiting);
+    if (result.success) await target.remember();
+    reportChatRestoration(result, options.chatRestoration);
+    if (result.success && parsed === 'Upload') clearLegacyPairingRequest(ctx);
     if (result.success && result.error_message === null) {
       persistLastSyncAt(ctx);
       await emitter.emitCompleted();
@@ -908,13 +1088,15 @@ export async function runSyncWithProgress(
         changes_downloaded: result.changes_downloaded,
         conflicts_detected: result.conflicts_detected,
         skipped_changes: skipped,
-        quarantined: unresolvedQuarantine,
+        quarantined: unresolvedQuarantine.count - unresolvedQuarantine.waiting,
         with_progress: true,
       },
     });
     return { ...result, direction: result.direction.toLowerCase(), device_id: deviceId, skipped_changes: skipped };
   } catch (error) {
     if (auditRecorded) throw error;
+    // Observe rejection before releasing the lease. Returning a pending fail()
+    // here or inside the try leaves it unhandled until the async finally ends.
     return await fail(error);
   } finally {
     signal?.removeEventListener('abort', cancel);

@@ -24,6 +24,7 @@
  * 注：旧版 Anki 面板事件桥接已拆除。
  */
 import React, { Suspense, useEffect, useRef, useState } from 'react';
+import type { SelectionRefData } from '@/features/chat/context/selectionRef';
 import { invoke } from '@tauri-apps/api/core';
 import i18n from 'i18next';
 import { APP_EVENTS, addAppEventListener, type SettingsNavigateTabDetail } from '@/events/app';
@@ -262,8 +263,8 @@ export const WorkbenchEventBridge: React.FC = () => {
     };
 
     const onSetInput = (e: Event) => {
-      const { content } = (e as CustomEvent<{ content?: string }>).detail ?? {};
-      if (!content) return;
+      const { content, handoff } = (e as CustomEvent<{ content?: string; handoff?: unknown }>).detail ?? {};
+      if (!content || handoff) return;
       const sessionId = findRecentChatSessionId();
       if (sessionId) {
         const hasChatWindow = Object.values(useWindowStore.getState().windows)
@@ -353,10 +354,10 @@ export const WorkbenchEventBridge: React.FC = () => {
           } | null>('vfs_get_resource', { resourceId });
 
           if (typeId === 'selection') {
-            let parsed: { source?: { kind?: string; sourceId?: string; locator?: string; title?: string } } | null = null;
+            let parsed: SelectionRefData | null = null;
             try {
               const raw = resource?.data;
-              parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as typeof parsed;
+              parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as SelectionRefData | null;
             } catch {
               parsed = null;
             }
@@ -366,8 +367,9 @@ export const WorkbenchEventBridge: React.FC = () => {
             if (source.kind === 'pdf') {
               const targetId = source.sourceId;
               const pageMatch = /^page:(\d+)$/.exec(source.locator ?? '');
+              const quote = typeof parsed?.text === 'string' && parsed.text.trim() ? parsed.text : undefined;
               launchCheckedResource(targetId, undefined, source.title, undefined, () => {
-                if (pageMatch) dispatchPdfFocusUntilHandled(targetId, Number(pageMatch[1]));
+                if (pageMatch) dispatchPdfFocusUntilHandled(targetId, Number(pageMatch[1]), quote);
               });
               return;
             }

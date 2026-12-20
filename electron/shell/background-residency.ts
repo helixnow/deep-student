@@ -71,9 +71,15 @@ export function keepsBackground(state: BackgroundResidencyState): boolean {
 }
 
 /** 驻留时弹的通知；不驻留或策略为 never 时为 null。 */
-export function backgroundNotice(state: BackgroundResidencyState): BackgroundNotice | null {
+export function backgroundNotice(state: BackgroundResidencyState, language = 'zh-CN'): BackgroundNotice | null {
   if (!keepsBackground(state) || state.notificationsDisabled) return null;
   const reasons: string[] = [];
+  if (/^en(?:-|$)/i.test(language)) {
+    if (state.automation) reasons.push('Scheduled tasks will run as planned.');
+    if (state.superAgent) reasons.push('Super-agent tasks will keep running.');
+    if (state.quickAssistant) reasons.push('Quick Assistant is still available.');
+    return { title: 'Deep Student is running in the background', body: reasons.join(' ') };
+  }
   if (state.automation) reasons.push(BACKGROUND_NOTICE_REASONS.automation);
   if (state.superAgent) reasons.push(BACKGROUND_NOTICE_REASONS.superAgent);
   if (state.quickAssistant) reasons.push(BACKGROUND_NOTICE_REASONS.quickAssistant);
@@ -81,9 +87,9 @@ export function backgroundNotice(state: BackgroundResidencyState): BackgroundNot
 }
 
 /** `lib.rs:1739-1780` 的分支。`exiting` 为 `automation_app_is_exiting()`。 */
-export function decideMainWindowClose(state: BackgroundResidencyState, platform: ShellPlatform, exiting: boolean): MainCloseDecision {
+export function decideMainWindowClose(state: BackgroundResidencyState, platform: ShellPlatform, exiting: boolean, language = 'zh-CN'): MainCloseDecision {
   if (exiting) return { kind: 'proceed' };
-  if (keepsBackground(state)) return { kind: 'hide', notice: backgroundNotice(state) };
+  if (keepsBackground(state)) return { kind: 'hide', notice: backgroundNotice(state, language) };
   return platform === 'darwin' ? { kind: 'quit' } : { kind: 'proceed' };
 }
 
@@ -243,6 +249,7 @@ export interface BackgroundResidencyOptions {
 }
 
 export class BackgroundResidency {
+  language = 'zh-CN';
   private readonly options: BackgroundResidencyOptions;
   private readonly notification: NotificationHooks;
   private app: ResidencyApp | null = null;
@@ -371,7 +378,7 @@ export class BackgroundResidency {
     } finally {
       clearTimeout(timer);
     }
-    return decideMainWindowClose(state, this.options.platform, this.exitingFlag);
+    return decideMainWindowClose(state, this.options.platform, this.exitingFlag, this.language);
   }
 
   private apply(main: ResidencyMainWindow, decision: MainCloseDecision, pageOwnsClose: boolean): void {

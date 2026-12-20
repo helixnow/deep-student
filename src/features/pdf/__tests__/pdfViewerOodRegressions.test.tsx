@@ -26,6 +26,9 @@ import {
 } from '../pdfSearch';
 
 const mockState = vi.hoisted(() => ({
+  registerReveal: vi.fn((_kind: string, _handler: {
+    reveal: (anchor: { kind: 'pdf'; resourceId: string; page: number }, ctx: { pulse: boolean }) => Promise<boolean>;
+  }) => () => {}),
   saveBinaryFile: vi.fn(async () => ({ canceled: false })),
   showGlobalNotification: vi.fn(),
   scrollToIndex: vi.fn(),
@@ -90,7 +93,7 @@ vi.mock('@/ui-kernel/bootstrap', () => ({
     anchors: {
       queryAnchorEdgesByTarget: vi.fn(async () => []),
       subscribeAnchorEdgesChanged: vi.fn(() => () => {}),
-      registerAnchorRevealHandler: vi.fn(() => () => {}),
+      registerAnchorRevealHandler: mockState.registerReveal,
       reveal: vi.fn(),
     },
   }),
@@ -347,6 +350,110 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
   });
 
   describe('EnhancedPdfViewer interactive regressions', () => {
+    it('keeps an empty page draft and never jumps for invalid or out-of-range pages', async () => {
+      mockState.documentBehavior.numPages = 100;
+      const onPageChange = vi.fn();
+      const { container } = render(
+        <EnhancedPdfViewer data={new Uint8Array([37, 80, 68, 70])}
+          fileName="draft.pdf" resourcePath="/tb_draft" initialPage={33} onPageChange={onPageChange} />,
+      );
+      await waitFor(() => expect(mockState.scrollToIndex).toHaveBeenCalledWith(33, { align: 'start' }));
+      const input = container.querySelector<HTMLInputElement>('input[inputmode="numeric"]')!;
+      expect(input.value).toBe('34');
+      mockState.scrollToIndex.mockClear();
+      onPageChange.mockClear();
+      fireEvent.focus(input);
+      fireEvent.change(input, { target: { value: '' } });
+      expect(input.value).toBe('');
+      fireEvent.change(input, { target: { value: input.value + '5' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(mockState.scrollToIndex).toHaveBeenCalledWith(4, { align: 'start' });
+      expect(onPageChange).toHaveBeenLastCalledWith(4);
+      for (const value of ['345', '0', 'abc', '']) {
+        fireEvent.change(input, { target: { value } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+        expect(input.value).toBe(value);
+        expect(input).toHaveAttribute('aria-invalid', 'true');
+        expect(document.getElementById(input.getAttribute('aria-describedby')!)).toHaveAttribute('role', 'alert');
+      }
+      expect(mockState.scrollToIndex).toHaveBeenCalledTimes(1);
+      expect(onPageChange).toHaveBeenCalledTimes(1);
+      fireEvent.blur(input);
+      expect(input.value).toBe('5');
+      expect(input).not.toHaveAttribute('aria-invalid');
+    });
+
+    it('returns to the page read before opening a review card source, even after an earlier jump', async () => {
+      mockState.documentBehavior.numPages = 17;
+      const onPageChange = vi.fn();
+      const { container } = render(
+        <EnhancedPdfViewer data={new Uint8Array([37, 80, 68, 70])} selectionSourceId="pdf_a" onPageChange={onPageChange} />,
+      );
+      await waitFor(() => expect(mockState.pageRenderLog.length).toBeGreaterThan(0));
+      const input = container.querySelector<HTMLInputElement>('.ds-pdf__toolbar--bottom input')!;
+      for (const value of ['17', '3']) {
+        fireEvent.focus(input);
+        fireEvent.change(input, { target: { value } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+      }
+      await act(async () => {
+        await mockState.registerReveal.mock.lastCall![1].reveal(
+          { kind: 'pdf', resourceId: 'pdf_a', page: 17 }, { pulse: false },
+        );
+      });
+      expect(onPageChange).toHaveBeenLastCalledWith(16);
+      fireEvent.click(screen.getByText('Back to page 3'));
+      expect(onPageChange).toHaveBeenLastCalledWith(2);
+    });
+
+    it('keeps an empty page draft and lets readers correct an out-of-range page before moving', async () => {
+      mockState.documentBehavior.numPages = 17;
+      const onPageChange = vi.fn();
+      const { container } = render(
+        <EnhancedPdfViewer data={new Uint8Array([37, 80, 68, 70])} fileName="jump.pdf" onPageChange={onPageChange} />,
+      );
+      await waitFor(() => expect(mockState.pageRenderLog.length).toBeGreaterThan(0));
+      const input = container.querySelector<HTMLInputElement>('.ds-pdf__toolbar--bottom input')!;
+      fireEvent.focus(input);
+      fireEvent.change(input, { target: { value: '' } });
+      expect(input.value).toBe('');
+      fireEvent.change(input, { target: { value: '18' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(input).toHaveAttribute('aria-invalid', 'true');
+      expect(input.value).toBe('18');
+      expect(onPageChange).not.toHaveBeenCalledWith(16);
+      fireEvent.change(input, { target: { value: '17' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(input).not.toHaveAttribute('aria-invalid');
+      expect(onPageChange).toHaveBeenLastCalledWith(16);
+      expect(input.value).toBe('17');
+    });
+
+    it('jumps by matching line and immediately clears stale matches when the query changes', async () => {
+      mockState.virtualItemCount = 2;
+      mockState.documentBehavior.numPages = 2;
+      mockState.documentBehavior.pageTexts = new Map([[1, 'Produce NADPH'], [2, 'NADPH reduces']]);
+      const { container } = render(
+        <EnhancedPdfViewer data={new Uint8Array([37, 80, 68, 70])} fileName="lines.pdf" />,
+      );
+      await waitFor(() => expect(mockState.pageRenderLog.length).toBeGreaterThan(0));
+      fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+      const input = screen.getByRole('searchbox');
+      fireEvent.change(input, { target: { value: 'nadph' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      fireEvent.click(await screen.findByText('1 / 2'));
+      const hits = container.querySelectorAll('.ds-search-hit');
+      expect(hits[0]).toHaveTextContent('Produce NADPH');
+      expect(hits[1]).toHaveTextContent('NADPH reduces');
+      fireEvent.click(hits[1]!);
+      expect(container.querySelector('.ds-search-hits')).toBeNull();
+      expect(screen.getByText('2 / 2')).toBeInTheDocument();
+      expect(mockState.scrollToIndex).toHaveBeenCalledWith(1, { align: 'start' });
+      fireEvent.change(input, { target: { value: 'absent' } });
+      expect(screen.queryByText('2 / 2')).toBeNull();
+      expect(container.querySelector('.ds-search-mark--current')).toBeNull();
+    });
+
     it('commits page 90 on Enter using virtual row 89 and a zero-based callback', async () => {
       mockState.documentBehavior.numPages = 164;
       const onPageChange = vi.fn();

@@ -67,7 +67,7 @@ import {
   type AutomationSummary,
 } from '@/features/settings/components/automationSettingsApi';
 import { usePomodoroStore } from '@/features/pomodoro/stores/usePomodoroStore';
-import { isMacOS, isWindows } from '@/utils/platform';
+import { isMacOS, isWindows, isWebUiShell } from '@/utils/platform';
 import {
   getFlashcardsDueCount,
   subscribeFlashcardsDueCount,
@@ -307,8 +307,9 @@ const StatusBarComponent: React.FC = () => {
   const [wallpaper, setWallpaper] = useState<WallpaperConfig>(DEFAULT_WALLPAPER);
   const titleId = useId();
   const claritySliderId = useId();
-  const winChromeInset = isWindows();
-  const macChrome = isMacOS();
+  const nativeChrome = !isWebUiShell();
+  const winChromeInset = nativeChrome && isWindows();
+  const macChrome = nativeChrome && isMacOS();
   // Spaces 最小命名：品牌钮悬停提示显示用户命名的桌面（未命名回退默认品牌名）
   const desktopName = useDesktopName();
   const { isDarkMode, toggleDarkMode } = useTheme();
@@ -826,12 +827,12 @@ const StatusBarComponent: React.FC = () => {
   });
   const stateOnLabel = t('menubar.controlOn', { defaultValue: isEnglish ? 'On' : '已开启' });
   const stateOffLabel = t('menubar.controlOff', { defaultValue: isEnglish ? 'Off' : '已关闭' });
-  const appearanceTitle = t('settings:appearance.appearance', {
+  const appearanceTitle = t('settings:tabs.appearance', {
     defaultValue: isEnglish ? 'Appearance' : '外观',
   });
   const appearanceState = isDarkMode
-    ? t('settings:appearance.theme.dark', { defaultValue: isEnglish ? 'Dark' : '深色' })
-    : t('settings:appearance.theme.light', { defaultValue: isEnglish ? 'Light' : '浅色' });
+    ? t('settings:theme.modes.dark', { defaultValue: isEnglish ? 'Dark' : '暗色' })
+    : t('settings:theme.modes.light', { defaultValue: isEnglish ? 'Light' : '亮色' });
 
   return (
     <>

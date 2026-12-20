@@ -104,6 +104,8 @@ async function invokeMindMap<T>(command: string, args?: Record<string, unknown>)
  * 后端未合入该字段时会忽略未知字段，透传安全。
  */
 export interface UpdateMindMapApiParams extends UpdateMindMapParams {
+  /** 初始化文件名时仅替换仍匹配的占位标题，不影响正文保存。 */
+  expectedTitle?: string;
   /** 版本快照来源标记，可选，透传给后端 */
   versionSource?: string;
 }

@@ -472,6 +472,22 @@ export class LlmConfigStore {
     return vendors;
   }
 
+  private async builtinSecretReader(vendors: readonly VendorConfig[]) {
+    const read = (key: string) => this.settings.getSecret(key);
+    if (!this.settings.filterSecretCandidates) return read;
+    const keys = vendors
+      .filter(vendor => vendor.isBuiltin || vendor.id.startsWith('builtin-'))
+      .map(vendor => `${vendor.id}.api_key`);
+    if (keys.includes('builtin-siliconflow.api_key')) keys.push('siliconflow.api_key');
+    try {
+      const candidates = await this.settings.filterSecretCandidates(keys);
+      return (key: string) => candidates.has(key) ? read(key) : Promise.resolve(null);
+    } catch {
+      // 无法枚举时仍逐项读取，保留原有错误处理和兼容键回退。
+      return read;
+    }
+  }
+
   async vendorConfigsForRuntime(): Promise<VendorConfig[]> {
     const vendors = await this.readUserVendorConfigs();
     const builtins = this.loadBuiltinVendorProfiles();
@@ -484,6 +500,7 @@ export class LlmConfigStore {
       vendors.push(vendor);
     }
 
+    const readSecret = await this.builtinSecretReader(vendors);
     for (const vendor of vendors) {
       const isBuiltinVendor = vendor.isBuiltin || vendor.id.startsWith('builtin-');
       if (!isBuiltinVendor) continue;
@@ -493,14 +510,14 @@ export class LlmConfigStore {
         [...vendor.apiKey].every((character) => character === '*');
       if (isInvalid) {
         try {
-          const key = await this.settings.getSecret(`${vendor.id}.api_key`);
+          const key = await readSecret(`${vendor.id}.api_key`);
           if (key !== null && key !== '') vendor.apiKey = key;
         } catch (error) {
           logWarn(`[VendorModel] 读取内置供应商 ${vendor.id} 安全存储密钥失败: ${messageOf(error)}`);
         }
         if (vendor.id === 'builtin-siliconflow' && vendor.apiKey === '') {
           try {
-            const legacy = await this.settings.getSecret('siliconflow.api_key');
+            const legacy = await readSecret('siliconflow.api_key');
             if (legacy !== null && legacy !== '') vendor.apiKey = legacy;
           } catch (error) {
             logWarn(`[VendorModel] 读取硅基流动兼容密钥失败: ${messageOf(error)}`);
@@ -546,6 +563,7 @@ export class LlmConfigStore {
       vendors.push(vendor);
     }
 
+    const readSecret = await this.builtinSecretReader(vendors);
     for (const vendor of vendors) {
       const isBuiltinVendor = vendor.isBuiltin || vendor.id.startsWith('builtin-');
       let hasApiKey =
@@ -554,14 +572,14 @@ export class LlmConfigStore {
         ![...vendor.apiKey].every((character) => character === '*');
       if (isBuiltinVendor && !hasApiKey) {
         try {
-          const key = await this.settings.getSecret(`${vendor.id}.api_key`);
+          const key = await readSecret(`${vendor.id}.api_key`);
           if (key !== null && key !== '') hasApiKey = true;
         } catch (error) {
           logWarn(`[VendorModel] 检查内置供应商 ${vendor.id} 安全存储密钥失败: ${messageOf(error)}`);
         }
         if (vendor.id === 'builtin-siliconflow' && !hasApiKey) {
           try {
-            const sfKey = await this.settings.getSecret('siliconflow.api_key');
+            const sfKey = await readSecret('siliconflow.api_key');
             if (sfKey !== null && sfKey !== '') hasApiKey = true;
           } catch (error) {
             logWarn(`[VendorModel] 检查硅基流动兼容密钥失败: ${messageOf(error)}`);
@@ -578,7 +596,21 @@ export class LlmConfigStore {
     return vendors;
   }
 
-  async saveVendorConfigs(configs: readonly VendorConfig[]): Promise<void> {
+  // Credential lookup is asynchronous. Keep a BYOK compare-and-save together
+  // with respect to edits from the provider panel and external imports.
+  private vendorWrite = Promise.resolve();
+
+  withVendorWrite(write: () => Promise<void>): Promise<void> {
+    // The caller gets its own error. Later writes run after either outcome.
+    this.vendorWrite = this.vendorWrite.then(write, () => write());
+    return this.vendorWrite;
+  }
+
+  saveVendorConfigs(configs: readonly VendorConfig[]): Promise<void> {
+    return this.withVendorWrite(() => this.writeVendorConfigs(configs));
+  }
+
+  private async writeVendorConfigs(configs: readonly VendorConfig[]): Promise<void> {
     const existingVendors = await this.readUserVendorConfigs().catch((): VendorConfig[] => []);
     const builtins = this.loadBuiltinVendorProfiles();
     for (const vendor of builtins.vendors) {

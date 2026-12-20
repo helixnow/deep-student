@@ -34,6 +34,7 @@ import {
   getAuditLogs,
   cleanupAuditLogs,
   getBackupConfig,
+  getAutoBackupStatus,
   setBackupConfig,
   cancelBackup,
   getBackupJob,
@@ -1644,7 +1645,57 @@ describe('DataGovernanceApi Backup Config contract', () => {
     slimBackup: false,
   };
 
+  describe('getAutoBackupStatus()', () => {
+    it('reads the registered setting and recognizes previous scheduler record formats', async () => {
+      const status = {
+        lastAttemptAt: '2026-12-19T18:52:19.668559570+00:00',
+        lastSuccessAt: null,
+        lastError: 'unavailable',
+        nextDueAt: '2026-12-19T19:52:20.054999999+00:00',
+        lastJobId: 'automatic-7',
+      };
+      mockInvoke.mockResolvedValueOnce(JSON.stringify(status)).mockResolvedValueOnce(JSON.stringify(Object.values(status)));
+      await expect(getAutoBackupStatus()).resolves.toEqual(status);
+      expect(mockInvoke).toHaveBeenCalledWith('get_setting', { key: 'backup.auto_backup_status' });
+      await expect(getAutoBackupStatus()).resolves.toEqual(status);
+    });
+
+    it('distinguishes a never-run schedule from a corrupt or unavailable status', async () => {
+      mockInvoke.mockResolvedValueOnce(null);
+      await expect(getAutoBackupStatus()).resolves.toMatchObject({ lastAttemptAt: null, lastSuccessAt: null });
+      for (const bad of ['[]', '{"lastSuccessAt":"invalid"}', '{"lastError":false}', '{']) {
+        mockInvoke.mockResolvedValueOnce(bad);
+        await expect(getAutoBackupStatus()).rejects.toThrow();
+      }
+      mockInvoke.mockRejectedValueOnce(new Error('offline'));
+      await expect(getAutoBackupStatus()).rejects.toThrow('offline');
+    });
+  });
+
   describe('getBackupConfig()', () => {
+    it('reads after the previous tab finishes flushing its pending edit', async () => {
+      let complete!: () => void;
+      const pending = new Promise<void>(resolve => { complete = resolve; });
+      mockInvoke.mockReturnValueOnce(pending).mockResolvedValueOnce(mockConfig);
+      const saving = setBackupConfig(mockConfig);
+      const reopened = getBackupConfig();
+      await Promise.resolve();
+      expect(mockInvoke.mock.calls.map(call => call[0])).toEqual(['set_backup_config']);
+      complete();
+      await saving;
+      expect(await reopened).toEqual(mockConfig);
+      expect(mockInvoke.mock.calls[1][0]).toBe('get_backup_config');
+    });
+
+    it('reads the stored value after a rejected write while still reporting the failure', async () => {
+      const previous = { ...mockConfig, autoBackupEnabled: false };
+      mockInvoke.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValueOnce(previous);
+      const saving = setBackupConfig(mockConfig);
+      const reopened = getBackupConfig();
+      await expect(saving).rejects.toThrow('unavailable');
+      await expect(reopened).resolves.toEqual(previous);
+    });
+
     it('calls invoke with correct command name and no params', async () => {
       mockInvoke.mockResolvedValue(mockConfig);
       await getBackupConfig();

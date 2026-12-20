@@ -22,6 +22,7 @@ import { createSessionActions } from './sessionActions';
 import { createRestoreActions } from './restoreActions';
 import { createVariantStoreActions } from './variantStoreActions';
 import { createQueueActions } from './queueActions';
+import { readUnsentDrafts, saveUnsentDrafts } from './queueDraftStorage';
 import { readBlockingInteraction } from '../types/queue';
 import { createContextRefSlice } from './slices/contextRefSlice';
 import { createStreamSlice } from './slices/streamSlice';
@@ -71,6 +72,7 @@ export function createChatStore(
 
       return {
         ...createInitialState(sessionId),
+        unsentDrafts: readUnsentDrafts(sessionId),
         ...guards,
         ...contextActions,
         ...skillActions,
@@ -111,6 +113,16 @@ export function createChatStore(
       };
     }),
   );
+
+  store.subscribe((state, previous) => {
+    if (state.queuedMessages === previous.queuedMessages && state.unsentDrafts === previous.unsentDrafts
+        && state.preparingQueuedMessage === previous.preparingQueuedMessage) return;
+    const pending = state.preparingQueuedMessage
+      ? [state.preparingQueuedMessage, ...state.queuedMessages]
+      : state.queuedMessages;
+    const failed = !saveUnsentDrafts(sessionId, state.unsentDrafts, pending);
+    if (state.queueDraftSaveFailed !== failed) store.setState({ queueDraftSaveFailed: failed });
+  });
 
   store.subscribe(
     (state) => state.sessionStatus,

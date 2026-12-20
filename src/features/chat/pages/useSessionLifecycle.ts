@@ -22,11 +22,13 @@ import {
   isHiddenDraftSessionMetadata,
   persistHiddenDraftSessionId,
   clearHiddenDraftSessionId,
+  clearHiddenDraftSessionMetadata,
   trackHiddenDraftSessionId,
 } from './draftSession';
 import {
   clearLastActiveSessionId,
   clearLastActiveSessionIdIfMatches,
+  persistLastActiveSessionId,
   isResumableSession,
   readLastActiveSessionId,
   resolveStartupResumableSessionId,
@@ -63,6 +65,7 @@ const emitSessionListUpdated = () => {
 
 const requestChatInputFocus = (sessionId: string) => {
   const emitFocus = () => {
+    if (sessionManager.getCurrentSessionId() !== sessionId) return;
     window.dispatchEvent(new CustomEvent('CHAT_V2_FOCUS_INPUT', {
       detail: { sessionId },
     }));
@@ -171,33 +174,85 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     return promise;
   }, [createHiddenDraftSession]);
 
-  const getCurrentHiddenDraftSessionScope = useCallback(() => {
-    if (!currentSessionId) {
-      return null;
+  const promotingDraftIdsRef = useRef<Set<string>>(new Set());
+  const promoteHiddenDraftSession = useCallback(async (
+    sessionId: string,
+    metadata: Record<string, unknown> | null | undefined,
+    keepActive = true,
+  ) => {
+    const draftScope = getHiddenDraftSessionScope(metadata);
+    if (!draftScope || promotingDraftIdsRef.current.has(sessionId)) {
+      return false;
     }
 
-    const store = sessionManager.get(currentSessionId);
-    const metadata = store?.getState().sessionMetadata;
-    return getHiddenDraftSessionScope(metadata);
-  }, [currentSessionId]);
+    promotingDraftIdsRef.current.add(sessionId);
+    try {
+      const nextMetadata = clearHiddenDraftSessionMetadata(metadata);
+      const promotedSession = await invoke<ChatSession>('chat_v2_update_session_settings', {
+        sessionId,
+        settings: { metadata: nextMetadata ?? null },
+      });
+
+      sessionManager.get(sessionId)?.setState({
+        sessionMetadata: nextMetadata,
+      });
+      clearHiddenDraftSessionId(draftScope, sessionId);
+      if (keepActive && currentSessionIdRef.current === sessionId) {
+        persistLastActiveSessionId(sessionId, LAST_SESSION_KEY, {
+          mode: promotedSession.mode,
+          metadata: promotedSession.metadata,
+        });
+      }
+      setSessions((prev) => [promotedSession, ...prev.filter((session) => session.id !== sessionId)]);
+      setTotalSessionCount((prev) => (prev !== null ? prev + 1 : null));
+      if (!promotedSession.groupId) {
+        void loadUngroupedCount();
+      }
+      emitSessionListUpdated();
+      return true;
+    } catch (error) {
+      console.warn('[ChatV2Page] Failed to promote hidden draft session:', getErrorMessage(error));
+      return false;
+    } finally {
+      promotingDraftIdsRef.current.delete(sessionId);
+    }
+  }, [LAST_SESSION_KEY, currentSessionIdRef, loadUngroupedCount, setSessions, setTotalSessionCount]);
 
   // 创建新会话（使用全局科目）- 提前定义用于 useMobileHeader
   const createSession = useCallback(async (groupId?: string) => {
     // 显式「新会话」意图：递增选择纪元以阻止尚未完成的 loadSessions 覆盖本次操作，
     // 同时清理 lastActiveSessionId，确保刷新时不会违背用户意愿强行跳回旧会话。
-    selectionEpochRef.current += 1;
+    const epoch = ++selectionEpochRef.current;
     clearLastActiveSessionId(LAST_SESSION_KEY);
 
     const targetGroupId = groupId ?? useStudySpaceStore.getState().activeSpaceId ?? undefined;
-    const currentDraftScope = getCurrentHiddenDraftSessionScope();
-    const targetDraftScope = getDraftSessionScope('chat', targetGroupId ?? null);
-    if (currentDraftScope === targetDraftScope) {
+    const targetScope = getDraftSessionScope('chat', targetGroupId ?? null);
+    const activeId = currentSessionIdRef.current;
+    const active = activeId ? sessionManager.peek(activeId)?.getState() : undefined;
+    const sameDraft = getHiddenDraftSessionScope(active?.sessionMetadata) === targetScope;
+    const draftId = sameDraft ? activeId : getStoredDraftSessionId(targetScope);
+    const draft = draftId ? sessionManager.peek(draftId)?.getState() : undefined;
+    const hasDraft = draft && (draft.inputValue.trim() || draft.attachments.length || draft.unsentDrafts?.length
+      || draft.pendingContextRefs.some((ref) => !ref.isSticky && !ref.autoLoaded));
+    if (sameDraft && !hasDraft) {
       return;
     }
 
     setIsLoading(true);
     try {
+      // Explicit new-chat intent must never inherit the previous draft. Keep the old one
+      // reachable from the session list, and keep it open if saving/promoting fails.
+      if (draftId && draft && hasDraft && getHiddenDraftSessionScope(draft.sessionMetadata) === targetScope) {
+        await draft.saveSession();
+        if (epoch !== selectionEpochRef.current) return;
+        if (!await promoteHiddenDraftSession(draftId, draft.sessionMetadata, false)) {
+          showGlobalNotification('error', t('page.createSessionFailed'));
+          return;
+        }
+      }
+      if (epoch !== selectionEpochRef.current) return;
       const session = await getOrCreateHiddenDraftSession(targetGroupId);
+      if (epoch !== selectionEpochRef.current) return;
       setCurrentSessionId(session.id);
       requestChatInputFocus(session.id);
     } catch (error) {
@@ -208,7 +263,8 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     }
   }, [
     LAST_SESSION_KEY,
-    getCurrentHiddenDraftSessionScope,
+    currentSessionIdRef,
+    promoteHiddenDraftSession,
     getOrCreateHiddenDraftSession,
     selectionEpochRef,
     setCurrentSessionId,
@@ -610,6 +666,7 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     loadMoreSessions,
     deleteSession,
     getOrCreateHiddenDraftSession,
+    promoteHiddenDraftSession,
     handleViewAgentSession,
   };
 }

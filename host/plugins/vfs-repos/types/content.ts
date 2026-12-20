@@ -207,7 +207,7 @@ export interface AttachmentRepository {
   list(conn: SqlExecutor, typeFilter: string | null, limit: number, offset: number): VfsAttachment[];
   getByHash(conn: SqlExecutor, contentHash: string): VfsAttachment | null;
   getContent(conn: SqlExecutor, blobsDir: string, id: string): string | null;
-  getContentBounded(conn: SqlExecutor, blobsDir: string, id: string, maxBytes: number): string | null;
+  getContentBounded(conn: SqlExecutor, blobsDir: string, id: string, maxBytes: number, expectedImageHash?: string): string | null;
   getContentSource(conn: SqlExecutor, blobsDir: string, id: string): VfsAttachmentContentSource | null;
   /**
    * attachment_stage_executor.rs:1350-1362 原文读取：`COALESCE(r.data, '')`，不解码、不trim。
@@ -259,6 +259,7 @@ export interface VfsCreateMindMapParams {
   defaultView?: string; theme?: string | null;
 }
 export interface VfsUpdateMindMapParams {
+  expectedTitle?: string;
   title?: string | null; description?: string | null; content?: string | null;
   defaultView?: string | null; theme?: string | null; settings?: JsonValue | null;
   expectedUpdatedAt?: string | null; versionSource?: string | null;
@@ -504,6 +505,8 @@ export interface DueReviewsFilter {
 }
 export interface DueReviewsResult { plans: ReviewPlan[]; total: number; has_more: boolean }
 export interface ReviewStats {
+  /** Live response only. Suspended and empty schedules have no wake-up. */
+  next_refresh_in_ms?: number;
   exam_id: string | null; total_plans: number; new_count: number; learning_count: number;
   reviewing_count: number; graduated_count: number; suspended_count: number;
   due_today: number; overdue_count: number; difficult_count: number;
@@ -531,7 +534,7 @@ export interface ReviewPlanRepository {
   getStats(conn: SqlExecutor, examId: string | null): ReviewStats;
   refreshStats(conn: SqlExecutor, examId: string | null): ReviewStats;
   getCalendarData(conn: SqlExecutor, startDate: string | null, endDate: string | null,
-    examId: string | null): CalendarHeatmapData[];
+    examId: string | null, timezone?: string): CalendarHeatmapData[];
 }
 /** VfsTranslation mirrors types.rs `VfsTranslation` (skip_serializing_if fields omitted). */
 export interface VfsTranslation {

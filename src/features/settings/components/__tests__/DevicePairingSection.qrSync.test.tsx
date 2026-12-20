@@ -32,8 +32,14 @@ const mockApplyPairingCode = vi.fn(async () => ({
   },
 }));
 
+const pairingTarget = { provider: 'webdav', root: 'notes', webdav: { endpoint: 'https://dav.test/root', username: 'u' } };
+let activeTarget = pairingTarget;
+let recordRootState: 'empty' | 'populated' | 'unknown' = 'empty';
+
 const mockInvoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
   if (cmd === 'get_setting') return null;
+  if (cmd === 'cloud_config_ssot_get') return { configured: true, config: activeTarget };
+  if (cmd === 'data_governance_list_unsynced_items') return { recordRootState, items: [] };
   if (cmd === 'data_governance_create_pairing_code') {
     return mockCreatePairingCode(args as { pin: string });
   }
@@ -50,6 +56,8 @@ vi.mock('@tauri-apps/api/core', () => ({
 describe('QR Code encoder & DevicePairingSection workflow', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    activeTarget = pairingTarget;
+    recordRootState = 'empty';
   });
 
   it('encodes UTF-8 payloads into valid ISO/IEC 18004 QR matrices with finder patterns', () => {
@@ -171,110 +179,75 @@ describe('QR Code encoder & DevicePairingSection workflow', () => {
       `DSPAIR1:mock_payload_for_${pinInput.value}`,
     );
 
-    // Trigger one-click generate + push snapshot
-    fireEvent.click(screen.getByText('生成并立即推送本机最新快照'));
-    await waitFor(() => {
-      expect(onRunSync).toHaveBeenCalledWith('upload');
-    });
+    fireEvent.click(screen.getByText('先同步再生成配对码'));
+    expect(onRunSync).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole('button', { name: '确认同步并生成' }));
+    await waitFor(() => expect(onRunSync).toHaveBeenCalledWith('initialize_empty', pairingTarget));
+    await waitFor(() => expect(mockCreatePairingCode).toHaveBeenCalledTimes(2));
   });
 
-  it('preserves data_governance.pending_full_snapshot_push when onRunSync throws or returns false and clears it only after successful push', async () => {
-    const onRunSync = vi.fn<(direction: 'upload' | 'download' | 'bidirectional') => Promise<boolean>>();
+  it('never persists full-upload permission across errors, retries or simultaneous pairing attempts', async () => {
+    // A long-lived pending_full_snapshot_push could be consumed after changing accounts.
+    const onRunSync = vi.fn<() => Promise<boolean>>();
     render(<DevicePairingSection onRunSync={onRunSync} cloudConfigured />);
-
-    await waitFor(() => {
-      expect(mockInvoke).toHaveBeenCalledWith('get_setting', { key: 'sync.include_skills' });
-    });
-
-    const pinInput = screen.getByPlaceholderText(
-      '输入 6 位数字 PIN（或点击右侧随机生成）',
-    );
-    fireEvent.change(pinInput, { target: { value: '123456' } });
-
-    const pushBtn = screen.getByText('生成并立即推送本机最新快照');
-
-    // 1. onRunSync throws -> flag must remain non-empty (not cleared in finally)
-    mockInvoke.mockClear();
+    fireEvent.change(await screen.findByLabelText('生成 PIN（6 位数字）'), { target: { value: '123456' } });
+    const confirm = async () => {
+      fireEvent.click(screen.getByText('先同步再生成配对码'));
+      fireEvent.click(await screen.findByRole('button', { name: '确认同步并生成' }));
+    };
+    const noStoredPermission = () => expect(mockInvoke).not.toHaveBeenCalledWith('save_setting',
+      expect.objectContaining({ key: 'data_governance.pending_full_snapshot_push' }));
     onRunSync.mockRejectedValueOnce(new Error('WebDAV 503 Unavailable'));
-    fireEvent.click(pushBtn);
+    await confirm();
+    expect(await screen.findByRole('alert')).toHaveTextContent('503');
+    expect(mockCreatePairingCode).not.toHaveBeenCalled();
+    noStoredPermission();
 
-    await waitFor(() => {
-      expect(onRunSync).toHaveBeenCalledWith('upload');
-      expect(screen.getByRole('alert')).toBeInTheDocument();
-    });
-    expect(mockInvoke).toHaveBeenCalledWith('save_setting', {
-      key: 'data_governance.pending_full_snapshot_push',
-      value: expect.stringMatching(/^\d+-[a-z0-9-]+$/i),
-    });
-    expect(mockInvoke).not.toHaveBeenCalledWith('save_setting', {
-      key: 'data_governance.pending_full_snapshot_push',
-      value: '',
-    });
-    expect(mockInvoke).not.toHaveBeenCalledWith(
-      'data_governance_create_pairing_code',
-      expect.anything(),
-    );
-
-    // 2. onRunSync returns false -> flag must still remain non-empty (not cleared)
-    mockInvoke.mockClear();
     onRunSync.mockResolvedValueOnce(false);
-    fireEvent.click(pushBtn);
+    await confirm();
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(onRunSync).toHaveBeenCalledTimes(2);
+    expect(mockCreatePairingCode).not.toHaveBeenCalled();
+    noStoredPermission();
 
-    await waitFor(() => {
-      expect(onRunSync).toHaveBeenCalledTimes(2);
-      expect(screen.getByRole('alert')).toBeInTheDocument();
-    });
-    expect(mockInvoke).toHaveBeenCalledWith('save_setting', {
-      key: 'data_governance.pending_full_snapshot_push',
-      value: expect.stringMatching(/^\d+-[a-z0-9-]+$/i),
-    });
-    expect(mockInvoke).not.toHaveBeenCalledWith('save_setting', {
-      key: 'data_governance.pending_full_snapshot_push',
-      value: '',
-    });
-    expect(mockInvoke).not.toHaveBeenCalledWith(
-      'data_governance_create_pairing_code',
-      expect.anything(),
-    );
-
-    // 3. Retry succeeds -> renderer leaves token cleanup to the Host (avoids cross-window races) and generates QR
-    mockInvoke.mockClear();
-    onRunSync.mockResolvedValueOnce(true);
-    fireEvent.click(pushBtn);
-
+    onRunSync.mockResolvedValue(true);
+    await confirm();
     expect(await screen.findByTestId('device-pairing-qr-panel')).toBeInTheDocument();
-    expect(mockInvoke).toHaveBeenCalledWith('save_setting', {
-      key: 'data_governance.pending_full_snapshot_push',
-      value: expect.stringMatching(/^\d+-[a-z0-9-]+$/i),
-    });
+    expect(mockCreatePairingCode).toHaveBeenCalledWith(expect.objectContaining({ pin: '123456' }));
     const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
     try {
-      mockInvoke.mockClear();
-      onRunSync.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
-      fireEvent.click(pushBtn);
-      await waitFor(() => {
-        expect(onRunSync).toHaveBeenCalledTimes(4);
-      });
-      fireEvent.click(pushBtn);
-      await waitFor(() => {
-        expect(onRunSync).toHaveBeenCalledTimes(5);
-      });
-      const tokens = mockInvoke.mock.calls
-        .filter(([cmd, args]) => cmd === 'save_setting' && (args as { key?: string })?.key === 'data_governance.pending_full_snapshot_push')
-        .map(([, args]) => (args as { value: string }).value);
-      expect(tokens.length).toBeGreaterThanOrEqual(2);
-      expect(new Set(tokens).size).toBe(tokens.length);
+      recordRootState = 'populated';
+      await confirm();
+      await waitFor(() => expect(mockCreatePairingCode).toHaveBeenCalledTimes(2));
+      await confirm();
+      await waitFor(() => expect(mockCreatePairingCode).toHaveBeenCalledTimes(3));
+      expect(onRunSync).toHaveBeenCalledTimes(5);
+      expect(onRunSync).toHaveBeenNthCalledWith(4, 'bidirectional', pairingTarget);
+      expect(onRunSync).toHaveBeenNthCalledWith(5, 'bidirectional', pairingTarget);
+      noStoredPermission();
     } finally {
       dateNowSpy.mockRestore();
     }
-    expect(mockInvoke).not.toHaveBeenCalledWith('save_setting', {
-      key: 'data_governance.pending_full_snapshot_push',
-      value: '',
-    });
-    expect(mockInvoke).toHaveBeenCalledWith(
-      'data_governance_create_pairing_code',
-      expect.objectContaining({ pin: '123456' }),
-    );
+  });
+
+  it('does not send records or create a code after cancellation, a target switch or an unknown root', async () => {
+    const onRunSync = vi.fn();
+    render(<DevicePairingSection onRunSync={onRunSync} cloudConfigured />);
+    const button = await screen.findByText('先同步再生成配对码');
+    fireEvent.click(button);
+    fireEvent.click(await screen.findByRole('button', { name: '取消' }));
+    expect(onRunSync).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    const confirm = await screen.findByRole('button', { name: '确认同步并生成' });
+    activeTarget = { ...pairingTarget, root: 'different' };
+    fireEvent.click(confirm);
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    recordRootState = 'unknown';
+    fireEvent.click(button);
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '确认同步并生成' })).toBeNull();
+    expect(onRunSync).not.toHaveBeenCalled();
+    expect(mockCreatePairingCode).not.toHaveBeenCalled();
   });
 
   it('imports a pairing code in receive mode and triggers one-click pull sync', async () => {

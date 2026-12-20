@@ -41,6 +41,11 @@ export type FileInfo = {
   lastModified: string;
   etag?: string | null;
 };
+/** RecoveredObject */
+export type RecoveredObject = {
+  localPath: string;
+  manifestChecksumVerified: boolean;
+};
 /** dstu_sync::cloud_storage::sync_manager::SyncStatus */
 export type SyncStatus = {
   connected: boolean;
@@ -142,6 +147,7 @@ export interface Commands {
       versionId?: string | null;
       localDir: string;
       allowPlaintextHistory?: boolean | null;
+      forImport?: boolean;
     };
     result: DownloadResult;
     error: Shared.AppError;
@@ -166,6 +172,23 @@ export interface Commands {
       config: Shared.CloudStorageConfig;
     };
     result: BackupVersion[];
+    error: Shared.AppError;
+  };
+  /** host/plugins/sync-providers/src/entry.ts */
+  cloud_sync_recover_object: {
+    args: {
+      config: Shared.CloudStorageConfig;
+      objectKey: string;
+    };
+    result: RecoveredObject;
+    error: Shared.AppError;
+  };
+  /** host/plugins/sync-providers/src/entry.ts */
+  cloud_sync_release_transfer: {
+    args: {
+      path: string;
+    };
+    result: boolean;
     error: Shared.AppError;
   };
   /** crates/dstu-sync/src/cloud_storage/mod.rs:410 `cloud_sync_upload` */
@@ -213,5 +236,9 @@ export type CloudSyncGetStatusCommandArgs = Commands['cloud_sync_get_status']['a
 export type CloudSyncGetStatusCommandResult = Commands['cloud_sync_get_status']['result'];
 export type CloudSyncListVersionsCommandArgs = Commands['cloud_sync_list_versions']['args'];
 export type CloudSyncListVersionsCommandResult = Commands['cloud_sync_list_versions']['result'];
+export type CloudSyncRecoverObjectCommandArgs = Commands['cloud_sync_recover_object']['args'];
+export type CloudSyncRecoverObjectCommandResult = Commands['cloud_sync_recover_object']['result'];
+export type CloudSyncReleaseTransferCommandArgs = Commands['cloud_sync_release_transfer']['args'];
+export type CloudSyncReleaseTransferCommandResult = Commands['cloud_sync_release_transfer']['result'];
 export type CloudSyncUploadCommandArgs = Commands['cloud_sync_upload']['args'];
 export type CloudSyncUploadCommandResult = Commands['cloud_sync_upload']['result'];

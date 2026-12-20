@@ -1,4 +1,21 @@
 {
+  "searchTarget": {
+    "missing": "Message not found. Search this conversation for “{{query}}”.",
+    "unavailable": "Could not locate the message for “{{query}}”."
+  },
+  "handoffReturn": {
+    "views": {
+      "flashcards": "Flashcard Review",
+      "media": "Media Study",
+      "taskDashboard": "Flashcard Tasks"
+    },
+    "buttonWithView": "Back to {{view}}",
+    "button": "Resume studying"
+  },
+  "sidebar": {
+    "pinned": "Conversation pinned",
+    "unpinned": "Conversation unpinned"
+  },
   "desktop": {
     "title": "Computer use",
     "consent": "For this task only. Screenshots and control text from the selected window will be sent to {{model}}. Hide sensitive content first.",
@@ -47,12 +64,19 @@
     "pausedHint": "Capture, preview and input are paused. Return control when ready. The assistant will check the shared window again.",
     "instruction": "Add an instruction (optional)",
     "draft": "Review card draft",
-    "draftIntro": "Sharing ended. Check the draft before saving to your local library.",
+    "draftIntro": "Sharing ended. Check excerpts and answers, then save the selected cards.",
+    "candidates": "Review {{count}} cards",
+    "selectCandidate": "Include card {{index}}",
+    "matchShort": "Matched",
+    "unverifiedShort": "Unverified excerpt",
+    "suggestedLocation": "AI location · {{location}}",
+    "aiAnswer": "AI-generated answer",
+    "editedAnswer": "Edited answer",
     "front": "Question",
     "back": "Answer",
     "source": "Check source",
-    "matched": "Excerpt found in the window text",
-    "unmatched": "Excerpt could not be matched to window text. Check the original.",
+    "matched": "Excerpt matches the shared window text",
+    "unmatched": "No match in the window text. Unselected by default. Check this excerpt.",
     "include": "Include this card",
     "deck": "Deck",
     "saveCards": "Save {{count}}",
@@ -291,6 +315,10 @@
     "scrollToBottom": "Scroll to bottom",
     "waiting": "Thinking...",
     "waitingLabel": "Thinking",
+    "srStopped": "Response stopped",
+    "srComplete": "Response complete",
+    "srFailed": "Response failed",
+    "srHistory": "Loaded {{count}} earlier messages, {{total}} messages in all",
     "srNewMessages": "New messages received, total {{count}} messages",
     "search": {
       "open": "Search chat",
@@ -304,6 +332,13 @@
     }
   },
   "messageItem": {
+    "contributedActions": {
+      "dstu": {
+        "agent-mesh": {
+          "dispatch-external-cli": "Draft for coding CLI"
+        }
+      }
+    },
     "actions": {
       "notePageRef": "p. {{page}}",
       "noteSourceBacklink": "Source: {{link}}",
@@ -331,6 +366,7 @@
       "resendFailed": "Resend failed",
       "continueFailed": "Continue failed",
       "contentUnchanged": "Content unchanged",
+      "retryRangeChanged": "Later messages changed. Retry was cancelled. Return to the original message to confirm again.",
       "retryDeleteConfirm": "Retrying will delete {{count}} subsequent message(s). Continue?",
       "retryDeletingSubsequent": "{{count}} subsequent message(s) removed due to retry",
       "retryConfirmAction": "Retry anyway",
@@ -338,7 +374,7 @@
       "saveAsNoteSuccessInFolder": "Saved as note: {{title}} (in the chosen folder)",
       "saveAsNoteSuccessAtRoot": "Saved as note: {{title}} (in the library root)",
       "saveAsNoteFailed": "Failed to save note",
-      "exportMarkdown": "Export as Markdown",
+      "exportMarkdown": "Export Markdown",
       "readAloud": "Read aloud",
       "stopReading": "Stop reading",
       "exportMarkdownSuccess": "Markdown file exported",
@@ -348,6 +384,8 @@
       "branch": "Branch from here",
       "branchSuccess": "Branch session created",
       "branchFailed": "Branch failed",
+      "makeCards": "Save as Flashcards",
+      "createTodo": "Create a To-Do",
       "createTodoSuccess": "Added to To-Do",
       "openTodo": "Open To-Do",
       "createTodoFailed": "Failed to create to-do"
@@ -385,7 +423,7 @@
     },
     "truncation": {
       "banner": "This response may have been cut off before finishing",
-      "stoppedBanner": "Generation stopped — you can continue from here",
+      "stoppedBanner": "Stopped by user",
       "interruptedBanner": "Connection interrupted before the reply finished — you can continue from here",
       "continue": "Continue generating",
       "continuing": "Continuing…"
@@ -503,6 +541,8 @@
     "voiceInput": {
       "button": "Voice Input",
       "start": "Start voice input",
+      "awaitingMicrophone": "Waiting for microphone access",
+      "cancel": "Cancel recording",
       "stop": "Stop recording",
       "transcribing": "Transcribing...",
       "permissionDeniedTitle": "Microphone permission needed",
@@ -530,6 +570,8 @@
       "providerUnavailableTitle": "Voice input provider unavailable",
       "providerUnavailableMessage": "The selected voice input provider is not available.",
       "noTargetTitle": "Select an input first",
+      "targetChangedTitle": "The input has changed",
+      "targetChangedMessage": "Your transcript is ready. Copy it and paste it where you want it.",
       "noTargetMessage": "Focus a supported text input before inserting a transcript.",
       "recordingUnavailableTitle": "Recording unavailable",
       "recordingUnavailableMessage": "This environment does not support microphone recording.",
@@ -599,6 +641,7 @@
     "sendMessage": "Send message",
     "stopping": "Stopping...",
     "sendGuard": {
+      "draftChanged": "Your draft changed before sending. Review it and send again.",
       "streaming": "A reply is in progress. Wait for it to finish or click Stop",
       "notReady": "This session can't send right now, please try again shortly"
     },
@@ -645,6 +688,11 @@
     }
   },
   "queue": {
+    "inProgress": "Reply in progress",
+    "waiting": "{{count}} queued",
+    "viewPending": "View unsent ({{count}})",
+    "add": "Queue",
+    "interrupt": "Steer",
     "settings": {
       "modeTitle": "Queue mode",
       "modeLabel": "Select queue mode",
@@ -655,12 +703,21 @@
     "bubble": {
       "steer": "Steer",
       "delete": "Delete",
+      "recall": "Recall queued message",
+      "unsent": "Unsent · Select to edit",
+      "saveFailed": "Queued drafts could not be saved. Refreshing may discard them.",
+      "draftOccupied": "Send or clear the current draft first. The queue is unchanged.",
+      "steering": "Sending guidance…",
+      "textOnlySteer": "Steering accepts text only. Materials will be sent with the queued message.",
       "iconLabel": "Queued message",
       "attachmentsOnly": "Attachments only",
       "empty": "Empty message"
     },
     "steeredBadge": "Steered turn",
     "error": {
+      "guidanceNotSent": "Guidance was not delivered. Queue paused.",
+      "retryGuidance": "Retry guidance",
+      "queueNormally": "Queue as regular message",
       "retry": "Retry",
       "skip": "Skip",
       "clearAll": "Clear all",
@@ -994,6 +1051,7 @@
       "showMore": "Load more ({{remaining}} remaining)",
       "showAll": "Show all ({{total}})",
       "showMoreBig": "Load {{count}} more",
+      "clearSelection": "Clear selection",
       "selectCard": "Select card {{index}}",
       "selectAll": "Select all cards",
       "invertSelection": "Invert selection",
@@ -1145,9 +1203,9 @@
         "savedCount": "Saved {{count}} cards",
         "savedCount_one": "Saved {{count}} card",
         "savedCount_other": "Saved {{count}} cards",
-        "savedCountWithHint": "Saved {{count}} cards. Next: open the Anki panel to review or export.",
-        "savedCountWithHint_one": "Saved {{count}} card. Next: open the Anki panel to review or export.",
-        "savedCountWithHint_other": "Saved {{count}} cards. Next: open the Anki panel to review or export.",
+        "savedCountWithHint": "Saved {{count}} to the card library",
+        "savedCountWithHint_one": "Saved {{count}} to the card library",
+        "savedCountWithHint_other": "Saved {{count}} to the card library",
         "savePartialTitle": "Partially saved",
         "savePartialDetail": "Added {{saved}}, updated existing {{duplicated}}, skipped {{skipped}}, failed {{failed}}.",
         "saveAllSkippedTitle": "Cards already in library",
@@ -1158,10 +1216,12 @@
         "saveFailedWithHint": "Save failed. Retry, or export from the panel instead.",
         "saveFailedDetail": "Save failed: {{detail}}",
         "exportFailed": "Export failed",
+        "exportIncomplete": "Exported {{exported}} cards. Skipped {{skipped}} cards. Missing media files: {{missing}}.",
+        "noExportableCards": "No cards to export. Check the card content.",
         "exportFailedNoPath": "Export failed: no file path returned",
         "apkgExported": "APKG exported",
         "apkgExportedWithHint": "APKG exported. Next: open the file in Anki to import.",
-        "exportFailedWithHint": "Export failed. Check disk permissions or try again.",
+        "exportFailedWithHint": "Export failed",
         "syncFailed": "Sync failed",
         "syncFailedDetail": "Sync did not finish. Open Anki, make sure the AnkiConnect add-on is enabled, and try again.",
         "syncPartialTitle": "Partial sync to Anki",
@@ -1193,7 +1253,7 @@
         "retrySegmentsStarted": "Resubmitted {{count}} failed segments",
         "retrySegmentsPartial": "{{failed}} of {{total}} segments could not be resubmitted",
         "retrySegmentsFailed": "All {{failed}} failed segments could not be resubmitted",
-        "exportNewCardsNote": "Cards imported into Anki from this package will appear as new cards (review progress is not carried in the file)."
+        "exportNewCardsNote": "Enable progress in Anki. Existing cards keep their schedule."
       }
     },
     "insightRecall": {
@@ -1434,7 +1494,6 @@
   },
   "page": {
     "sessions": "Sessions",
-    "archivedSessionsEntry": "Archived sessions",
     "newSession": "New Session",
     "newSessionInGroup": "New session in {{groupName}}",
     "noSessions": "No sessions",
@@ -1553,8 +1612,12 @@
     "openInLearningHub": "Open in Learning Hub",
     "readAlong": "Read alongside chat",
     "backToChatLayout": "Restore chat layout",
+    "resizeCanvasLayout": "Resize canvas and conversation panes",
     "resizeReadingLayout": "Resize document and conversation panes",
     "collapseSandboxWorkbench": "Collapse Sandbox Workbench",
+    "backToLibrary": "Back to library",
+    "showRightSidebar": "Show right sidebar",
+    "hideRightSidebar": "Hide right sidebar",
     "expandSandboxWorkbench": "Expand Sandbox Workbench",
     "emptyPage": {
       "subtitle": "Start a new conversation to explore your materials, organize notes, and ask anything",
@@ -1740,6 +1803,7 @@
     "stepDetailExpand": "Show step details",
     "stepDetailCollapse": "Hide step details",
     "dagTopologyView": "DAG Topology",
+    "insertReadyTask": "Add to draft",
     "dagTaskDispatched": "Ready task inserted into input",
     "currentSessionPlan": "Current session execution plan",
     "turnDiffReview": "Diff Review"
@@ -1749,6 +1813,7 @@
     "fileCount": "{{count}} files",
     "fileCount_one": "{{count}} file",
     "fileCount_other": "{{count}} files",
+    "partialRevert": "Kept {{active}} · Reverted {{reverted}}",
     "revertedBadge": "Reverted",
     "redoAll": "Redo All Changes",
     "revertAll": "Revert All Changes",
@@ -1821,12 +1886,27 @@
       "web": "Web Search"
     },
     "tool": {
-      "preparing": "Preparing...",
+      "request": "Request",
+      "started": "Started",
+      "createCards": "Create flashcards",
+      "waitForCards": "Card results",
+      "cardProgress": "Card progress",
+      "cardsAvailable": "{{count}} available",
+      "cardsSavedPreviewFailed": "Saved · Preview outdated",
+      "cardConflictDetail": "Some cards had changed. This operation kept their latest versions.",
+      "cardPreviewNotUpdated": "The preview could not be updated. Changes already saved do not need to be repeated.",
+      "cardWarning": "Warnings",
+      "cardWaitTimeout": "Wait timed out",
+      "cardPaused": "Paused",
+      "cardCancelled": "Cancelled",
+      "addCards": "Add flashcards",
+      "cardTemplates": "View card templates",
+      "preparing": "Preparing",
       "pending": "Pending",
-      "running": "Running...",
+      "running": "In progress",
       "waitingUser": "Waiting for you",
       "groupSummary": "Used {{count}} tools",
-      "success": "Completed",
+      "success": "Done",
       "completed": "Completed",
       "failed": "Failed",
       "input": "Input",
@@ -1840,6 +1920,13 @@
       "emptyResult": "No results",
       "itemsResult": "{{count}} items returned",
       "moreItems": "...and {{count}} more",
+      "studyTools": "Study tools",
+      "skillsReady": "Ready",
+      "skillsPartial": "Partly ready",
+      "skillsMissing": "Not found",
+      "skillsRejected": "Not allowed",
+      "technicalDetails": "Technical details",
+      "unknownSkill": "Unknown skill",
       "loadedSkills": "Loaded skills",
       "loadedTools": "Loaded tools"
     },
@@ -2039,6 +2126,9 @@
     "appendToNoteSearchPlaceholder": "Search note titles or content",
     "appendToNoteRecent": "Recently edited",
     "appendToNoteEmpty": "No notes found",
+    "appendToNoteNoMatch": "No available notes match “{{query}}”",
+    "appendToNoteUnavailable": "This note is now in a memory or system folder. Nothing was added. Choose a different note.",
+    "appendToNoteConfigError": "Couldn’t load the memory folder settings to check which notes can be edited.",
     "appendToNoteConfirm": "Append",
     "appendToNoteBackToCreate": "Create a new note instead",
     "appendToNoteSuccess": "Appended to “{{title}}”",
@@ -2077,12 +2167,14 @@
     "openBrowser": "Open Browser View",
     "exportSession": "Export session",
     "exportSuccess": "Exported {{messageCount}} messages to {{path}}",
+    "importSuccess": "Messages imported: {{messageCount}}",
     "exportFailed": "Export failed: {{error}}",
     "allSessions": "All Sessions",
     "noResults": "No matching sessions found",
     "tryDifferentKeyword": "Try a different keyword",
     "updatedAt": "Updated",
     "createdAt": "Created",
+    "time": "Time",
     "groupByTime": "Group by time",
     "groupByGroup": "Group by category",
     "groupByWorkspace": "Group by workspace",
@@ -2102,6 +2194,8 @@
   },
   "search": {
     "titleMode": "Title",
+    "metadataSearchFailed": "Session search failed",
+    "messageUnavailable": "Conversation opened, but this message could not be located",
     "contentMode": "Content",
     "contentPlaceholder": "Search message content...",
     "searching": "Searching...",
@@ -2167,6 +2261,7 @@
     "askBlocked": "Ask mode refused a write tool",
     "planGate": {
       "title": "Confirm plan execution",
+      "exactOnce": "Only this exact action is authorized once.",
       "fallbackSummary": "The model is ready to run write tools",
       "tool": "Tool",
       "countdown": "Auto-reject in {{seconds}}s",
@@ -2236,6 +2331,12 @@
       "responseFailedTitle": "Failed to send approval response",
       "responseFailedDetail": "Check your connection and try again"
     },
+    "deleteFile": "Delete file",
+    "confirmDelete": "Confirm deletion",
+    "moveToTrash": "Move to trash",
+    "permanentlyDelete": "Delete permanently",
+    "showParams": "Show arguments",
+    "hideParams": "Hide arguments",
     "expandArgs": "Show full arguments",
     "collapseArgs": "Collapse arguments",
     "scopeExpand": "Details",
@@ -2275,13 +2376,51 @@
         "drag": "Drag from ({{x}}, {{y}}) to ({{toX}}, {{toY}}) in window {{target}}"
       },
       "shell": "Will execute command: {{command}}",
+      "shellPreflight": "Check the risks without running “{{command}}”",
+      "externalCommand": "External tool “{{tool}}” requests permission to run {{command}}",
+      "noteCreate": "Create a note named “{{title}}”",
+      "noteRead": "Read note “{{noteId}}”",
+      "noteReadCurrent": "Read the current note",
+      "noteAppend": "Add content to note “{{noteId}}”",
+      "noteAppendCurrent": "Add content to the current note",
+      "noteReplaceAll": "Replace every match in note “{{noteId}}”",
+      "noteDelete": "Move note “{{noteId}}” to the trash?",
+      "fileRead": "Read file “{{path}}”",
+      "fileCreate": "Create file “{{path}}”",
+      "fileOverwrite": "Overwrite the entire contents of “{{path}}”",
+      "fileEdit": "Edit file “{{path}}”",
+      "fileAppend": "Append content to “{{path}}”",
+      "fileMove": "Move file “{{source}}” to “{{destination}}”",
+      "fileRevert": "Undo changes to “{{path}}”",
+      "filesRevert": "Undo file changes ({{count}})",
+      "resourceMove": "Move “{{source}}” to “{{destination}}”",
+      "resourceRename": "Rename “{{path}}” to “{{name}}”",
+      "resourceTrash": "Move “{{path}}” to the trash?",
+      "resourceRestore": "Restore “{{path}}” from the trash",
+      "resourcePurge": "Permanently delete “{{path}}”? This cannot be undone.",
+      "mindmapEdit": "Edit nodes in mind map “{{id}}”",
+      "mindmapDelete": "Delete mind map “{{id}}” and its linked resources?",
+      "deleteTodoList": "Move list “{{id}}” and all its tasks to the trash?",
+      "deleteTodoItem": "Move task “{{id}}” to the trash?",
+      "deleteReview": "Delete review plan “{{id}}”?",
+      "deleteQuestions": "Delete the selected questions ({{count}}) from the question bank?",
+      "deleteAutomation": "Delete automation “{{id}}”?",
+      "updateCard": "Update flashcard “{{id}}”",
+      "backupCreate": "Back up your data",
+      "syncUpload": "Sync local data to the cloud",
+      "syncDownload": "Sync cloud data to this device",
+      "syncBoth": "Sync local and cloud data in both directions",
+      "closeWindow": "Close workbench window “{{id}}”",
+      "workbenchUndo": "Undo the selected workbench action",
+      "skillInstall": "Install skill “{{skillId}}”",
+      "skillWorkshopApply": "Apply the proposed changes to skill “{{skillId}}”",
       "noteSet": "Will completely replace the contents of note {{noteId}}",
-      "noteReplace": "Will replace content matching \"{{search}}\" in the note",
+      "noteReplace": "Replace a match in note “{{noteId}}”",
       "fileWrite": "Will write file: {{path}}",
       "artifactWrite": "Will write session artifact: {{path}}",
       "fileManagerCommit": "Will apply reviewed file plan {{plan}} in {{root}}",
       "fileManagerRestore": "Will restore file from workspace trash: {{path}}",
-      "fileDelete": "Will delete file: {{path}}",
+      "fileDelete": "Delete file “{{path}}”?",
       "browserOpen": "Will open in the built-in browser: {{url}}",
       "browserNavigate": "Will navigate to: {{url}}",
       "browserClick": "Will click webpage element: {{element}} (ref={{ref}})",
@@ -2339,7 +2478,8 @@
       "runtimeRootRequestWithPath": "Authorize read access to local study folder: {{path}}",
       "runtimeRootRequestWrite": "Authorize read and write access to a local study folder",
       "runtimeRootRequestWriteWithPath": "Authorize read and write access to local study folder: {{path}}",
-      "generic": "Will run action: {{tool}}"
+      "genericNoArgs": "Allow “{{tool}}” to run?",
+      "generic": "Review the arguments before allowing “{{tool}}”."
     }
   },
   "skillInstall": {
@@ -2877,9 +3017,39 @@
     "sandboxContinueEditing": "Continue editing",
     "sandboxConfirmAnswer": "Confirm answer"
   },
+  "studyScope": {
+    "title": "Sending details",
+    "unresolved": "Determined at send time",
+    "source": "References",
+    "excerpt": "Excerpt",
+    "pageText": "Includes page numbers and extracted text. Tools may also read other pages.",
+    "target": "Recipient",
+    "tools": "Built-in tools",
+    "ask": "Writes blocked",
+    "plan": "Approve the plan before writing",
+    "webOn": "Web search on",
+    "webOff": "Web search off",
+    "ragOn": "Library search on",
+    "ragOff": "Library search off",
+    "noFiles": "Regular attachments are not automatically shared with the CLI.",
+    "routes": {
+      "cli": "External CLI",
+      "coordinator": "Team",
+      "broadcast": "Broadcast",
+      "queued": "Queue or steer"
+    },
+    "hints": {
+      "model": "Your question, references and chat history may be sent to the model service. Other tools can still access the network when web search is off.",
+      "cli": "The external CLI receives the question and references and may forward them to its model service. Its own file, network and tool permissions apply.",
+      "coordinator": "The chat model receives your question and references first. It may share them with the selected agents. External agents use their own permissions.",
+      "broadcast": "The team receives this message. Check whether each agent can access the references.",
+      "queued": "Steering goes to the active assistant. Queued messages use settings at execution time. References and permissions may change."
+    }
+  },
   "pageRef": {
     "clearAll": "Clear all page references",
     "singlePage": "Page {{page}}",
+    "selectedCount": "{{count}} pages",
     "pageRanges": "Pages {{pages}}"
   },
   "qbankCitation": {
@@ -3080,6 +3250,7 @@
       "freeform_desktop": "Keep Freeform Layout"
     },
     "mounts": {
+      "loadFailed": "Could not load this folder",
       "title": "Cross-Space Mounts",
       "empty": "No cross-space mounts yet. Right-click any item in Library to mount it here.",
       "add": "Mount Resource",

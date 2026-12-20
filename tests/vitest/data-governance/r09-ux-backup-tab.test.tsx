@@ -224,6 +224,44 @@ describe('BackupTab 恢复备份确认', () => {
     expect(props.onRestoreBackup).toHaveBeenCalledWith(fullBackup.path);
   });
 
+  it('当前缺文件优先于曾经的验证通过，宽表和窄卡片均不允许恢复', () => {
+    const damaged = { ...fullBackup, recovery_kind: 'damaged' as const, restorable: false };
+    const props = makeProps([damaged]);
+    render(<BackupTab {...props} verificationStatusMap={{ [damaged.path]: 'verified' }} />);
+    expect(screen.getAllByText('data:governance.backup_damaged')).toHaveLength(2);
+    expect(screen.queryByText('data:governance.verification_verified')).not.toBeInTheDocument();
+    expect(screen.getByText('data:governance.damaged_backup_notice')).toBeVisible();
+    for (const button of screen.getAllByRole('button', { name: 'data:governance.restore' })) {
+      expect(button).toBeDisabled();
+    }
+    expect(props.onRestoreBackup).not.toHaveBeenCalled();
+  });
+
+  it.each(['damaged', 'partial_archive'] as const)('说明卡片媒体不完整的原因，禁止恢复 %s', (kind) => {
+    const missing = { ...fullBackup, recovery_kind: kind, restorable: false, anki_media_missing: true };
+    const props = makeProps([missing]);
+    render(<BackupTab {...props} />);
+    expect(screen.getByText('data:governance.anki_media_missing_short')).toBeVisible();
+    expect(screen.getByText('data:governance.anki_media_missing')).toBeVisible();
+    expect(screen.queryByText('data:governance.damaged_backup_notice')).toBeNull();
+    const buttons = screen.getAllByRole('button', { name: 'data:governance.restore' });
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) {
+      expect(button).toBeDisabled();
+      expect(button).toHaveAttribute('title', 'data:governance.anki_media_missing');
+    }
+  });
+
+  it('完整副本校验失败后暂停恢复，重新验证成功后可用', () => {
+    const props = makeProps([fullBackup]);
+    const { rerender } = render(<BackupTab {...props} verificationStatusMap={{ [fullBackup.path]: 'failed' }} />);
+    const buttons = screen.getAllByRole('button', { name: 'data:governance.restore' });
+    for (const button of buttons) expect(button).toBeDisabled();
+    expect(screen.getByText('data:governance.failed_backup_notice')).toBeVisible();
+    rerender(<BackupTab {...props} verificationStatusMap={{ [fullBackup.path]: 'verified' }} />);
+    for (const button of buttons) expect(button).toBeEnabled();
+  });
+
   it('部分归档（restorable=false）：阻止恢复并给出人话警告，不弹确认框', () => {
     const props = makeProps([partialArchive]);
     render(<BackupTab {...props} />);

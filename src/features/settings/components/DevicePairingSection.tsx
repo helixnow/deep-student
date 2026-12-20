@@ -19,6 +19,7 @@ import {
   CircleNotch,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { Input } from '@/components/ui/shad/Input';
 import { Checkbox } from '@/components/ui/shad/Checkbox';
@@ -81,21 +82,9 @@ function describeSummary(
   });
 }
 
-let lastFullSnapshotPushToken = 0;
-
-function allocateFullSnapshotPushToken(): string {
-  const now = Date.now();
-  lastFullSnapshotPushToken = now > lastFullSnapshotPushToken ? now : lastFullSnapshotPushToken + 1;
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `${lastFullSnapshotPushToken}-${crypto.randomUUID()}`;
-  }
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    const bytes = new Uint8Array(8);
-    crypto.getRandomValues(bytes);
-    const suffix = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-    return `${lastFullSnapshotPushToken}-${suffix}`;
-  }
-  return `${lastFullSnapshotPushToken}-${Math.random().toString(36).slice(2)}`;
+interface PairingSync {
+  direction: 'initialize_empty' | 'bidirectional';
+  target: cloudApi.SafeCloudStorageConfig;
 }
 
 function generateRandomSixDigitPin(): string {
@@ -230,8 +219,11 @@ function getPairingFallbackCopy(language?: string): PairingFallbackCopy {
 
 export interface DevicePairingSectionProps {
   onApplied?: () => void;
-  /** 可选同步触发器：发送端可一键推送快照，接收端接入后可一键拉取数据 */
-  onRunSync?: (direction: 'upload' | 'download' | 'bidirectional') => void | boolean | Promise<void | boolean>;
+  /** 发送前确认具体云端目标；接收端可在接入后拉取数据。 */
+  onRunSync?: (
+    direction: PairingSync['direction'] | 'download',
+    target?: cloudApi.SafeCloudStorageConfig,
+  ) => void | boolean | Promise<void | boolean>;
   /** 本机是否已配置云存储 */
   cloudConfigured?: boolean;
 }
@@ -246,6 +238,7 @@ export function DevicePairingSection({
   const [plugins, setPlugins] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [pairingSync, setPairingSync] = useState<PairingSync | null>(null);
 
   // 模式切换：send（本机生成二维码） vs receive（扫码/导入接入）
   const [activeMode, setActiveMode] = useState<'send' | 'receive'>('send');
@@ -479,7 +472,30 @@ export function DevicePairingSection({
       update(value);
     });
 
-  const handleGenerateQr = (alsoPushSnapshot = false, forceRandomPin = false) =>
+  const preparePairingSync = () => void work(async () => {
+    if (useGlobalSyncStore.getState().hasUnsavedCloudDraft) {
+      setError(t('data:governance.unsaved_cloud_draft_sync_warning'));
+      return;
+    }
+    const config = await cloudApi.resolveCloudStorageConfig();
+    if (!config) {
+      setError(t('data:governance.cloud_sync_not_configured'));
+      return;
+    }
+    const report = await invoke<{ recordRootState?: string }>('data_governance_list_unsynced_items', {
+      cloudConfig: cloudApi.toRuntimeCloudStorageConfig(config),
+    });
+    if (report?.recordRootState !== 'empty' && report?.recordRootState !== 'populated') {
+      setError(t('sync:pairing.checkTargetFailed'));
+      return;
+    }
+    setPairingSync({
+      direction: report.recordRootState === 'empty' ? 'initialize_empty' : 'bidirectional',
+      target: cloudApi.toSafeCloudStorageConfig(config),
+    });
+  });
+
+  const handleGenerateQr = (sync: PairingSync | null = null, forceRandomPin = false) =>
     void work(async () => {
       setCode('');
       setGeneratedPinDisplay('');
@@ -490,30 +506,15 @@ export function DevicePairingSection({
       if (targetPin !== pin) {
         setPin(targetPin);
       }
-      if (alsoPushSnapshot && onRunSync) {
-        const pushToken = allocateFullSnapshotPushToken();
-        try {
-          await invoke('save_setting', {
-            key: 'data_governance.pending_full_snapshot_push',
-            value: pushToken,
-          });
-        } catch (flagErr) {
-          const reason = resolveSyncFailureReason(
-            flagErr,
-            'sync:pairing.pushSnapshotFailedFallback',
-            '请检查云存储配置、网络或权限后重试',
-          );
-          setError(
-            t('sync:pairing.pushSnapshotFailed', {
-              error: reason,
-              defaultValue: `推送本机最新快照失败：${reason}`,
-            }),
-          );
+      if (sync) {
+        if (!onRunSync || useGlobalSyncStore.getState().hasUnsavedCloudDraft ||
+          !cloudApi.matchesCloudDestination(await cloudApi.resolveCloudStorageConfig(), sync.target)) {
+          setError(t('data:governance.initialize_target_changed'));
           return;
         }
         let pushed: void | boolean;
         try {
-          pushed = await onRunSync('upload');
+          pushed = await onRunSync(sync.direction, sync.target);
         } catch (syncErr) {
           const reason = resolveSyncFailureReason(
             syncErr,
@@ -523,7 +524,7 @@ export function DevicePairingSection({
           setError(
             t('sync:pairing.pushSnapshotFailed', {
               error: reason,
-              defaultValue: `推送本机最新快照失败：${reason}`,
+              defaultValue: `配对前同步失败：${reason}`,
             }),
           );
           return;
@@ -536,13 +537,15 @@ export function DevicePairingSection({
           );
           const pushFailedMessage = t('sync:pairing.pushSnapshotFailed', {
             error: reason,
-            defaultValue: `推送本机最新快照失败：${reason}`,
+            defaultValue: `配对前同步失败：${reason}`,
           });
           setError(pushFailedMessage);
           return;
         }
-        // Host atomically compares and clears the consumed pending_full_snapshot_push token
-        // after a successful upload; renderer-side cleanup would race with concurrent windows.
+        if (!cloudApi.matchesCloudDestination(await cloudApi.resolveCloudStorageConfig(), sync.target)) {
+          setError(t('data:governance.initialize_target_changed'));
+          return;
+        }
       }
       const result = await invoke<CreatePairingCodeResult>('data_governance_create_pairing_code', {
         pin: targetPin,
@@ -554,10 +557,10 @@ export function DevicePairingSection({
       setGeneratedPinDisplay(targetPin);
       setGeneratedExpiresAt(result.expiresAt ?? null);
       const summary = describeSummary(result.summary, t);
-      if (alsoPushSnapshot) {
+      if (sync) {
         const pushedMsg = t('sync:pairing.qrGeneratedAndPushedStatus', {
           summary,
-          defaultValue: `已生成配对码并推送最新快照（${summary}）`,
+          defaultValue: `同步已完成，已生成配对码（${summary}）`,
         });
         setStatus(pushedMsg);
         showGlobalNotification('success', pushedMsg);
@@ -830,6 +833,27 @@ export function DevicePairingSection({
 
   return (
     <div className="space-y-6" data-testid="device-pairing-section">
+      {pairingSync && (
+        <DsAlertDialog
+          open
+          onOpenChange={(open) => { if (!open) setPairingSync(null); }}
+          title={t('sync:pairing.confirmSyncTitle')}
+          description={t(pairingSync.direction === 'initialize_empty'
+            ? 'sync:pairing.confirmInitialize'
+            : 'sync:pairing.confirmIncremental', {
+            provider: pairingSync.target.provider,
+            root: pairingSync.target.root || 'deep-student-sync',
+          })}
+          confirmText={t('sync:pairing.confirmSync', { defaultValue: '确认同步并生成' })}
+          cancelText={t('common:actions.cancel', { defaultValue: '取消' })}
+          confirmVariant="warning"
+          disabled={busy}
+          onConfirm={() => {
+            setPairingSync(null);
+            handleGenerateQr(pairingSync);
+          }}
+        />
+      )}
       {/* 1. 同步内容扩展（技能与插件） */}
       <SettingsGroup
         className="[content-visibility:visible]"
@@ -1040,7 +1064,7 @@ export function DevicePairingSection({
                     variant="primary"
                     size="sm"
                     disabled={busy || !/^\d{6}$/.test(pin) || !(cloud || llm || prefs)}
-                    onClick={() => handleGenerateQr(false)}
+                    onClick={() => handleGenerateQr()}
                     data-testid="generate-pairing-qr-btn"
                   >
                     <QrCode size={15} className="mr-1.5" />
@@ -1051,7 +1075,7 @@ export function DevicePairingSection({
                     variant="outline"
                     size="sm"
                     disabled={busy || !(cloud || llm || prefs)}
-                    onClick={() => handleGenerateQr(false, true)}
+                    onClick={() => handleGenerateQr(null, true)}
                     title={t('sync:pairing.quickRandomTitle', {
                       defaultValue: '自动生成 6 位随机 PIN 并立即生成二维码',
                     })}
@@ -1066,12 +1090,12 @@ export function DevicePairingSection({
                     <DsButton
                       variant="outline"
                       size="sm"
-                      disabled={busy || !(cloud || llm || prefs)}
-                      onClick={() => handleGenerateQr(true)}
+                      disabled={busy || !cloud}
+                      onClick={preparePairingSync}
                     >
                       <CloudArrowUp size={15} className="mr-1.5" />
                       {t('sync:pairing.generateAndPushBtn', {
-                        defaultValue: '生成并立即推送本机最新快照',
+                        defaultValue: '先同步再生成配对码',
                       })}
                     </DsButton>
                   )}

@@ -1,5 +1,5 @@
 import { defineQuery, type DatabaseHandle, type SqlExecutor, type SyncTransaction } from '../../../platform/storage/api.ts';
-import { parseJsonLossless, type DbJson as JsonValue } from '../../../platform/util/lossless-json.ts';
+import { isJsonObject, parseJsonLossless, type DbJson as JsonValue } from '../../../platform/util/lossless-json.ts';
 import {
   changeOperationFromStr,
   pendingChangesFromEntries,
@@ -8,6 +8,7 @@ import {
   type PendingChanges,
 } from '../src/change-log.ts';
 import { SyncError } from '../src/errors.ts';
+import { RESTORED_PENDING, retainRestoreEvidence } from './restored-source.ts';
 
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
@@ -39,6 +40,13 @@ interface RawChangeLogRow {
   field_deltas_json?: string | null;
 }
 
+// This transition requests a local dependency check, not a field merge on
+// another device. Older peers continue to receive ordinary session rows.
+export function isChatRestoreDelta(delta: JsonValue | undefined) {
+  return isJsonObject(delta) && Object.keys(delta).length === 1 && isJsonObject(delta.persist_status)
+    && delta.persist_status.from === 'deleted' && delta.persist_status.to === 'active';
+}
+
 function parseEntry(row: RawChangeLogRow, hasFieldDeltas: boolean): ChangeLogEntry {
   let fieldDeltas: JsonValue | undefined;
   if (hasFieldDeltas && row.field_deltas_json !== null && row.field_deltas_json !== undefined) {
@@ -56,7 +64,9 @@ function parseEntry(row: RawChangeLogRow, hasFieldDeltas: boolean): ChangeLogEnt
     changed_at: row.changed_at,
     sync_version: exactInteger(row.sync_version),
   };
-  if (fieldDeltas !== undefined) entry.field_deltas_json = fieldDeltas;
+  if (fieldDeltas !== undefined && !(row.table_name === 'chat_v2_sessions' && isChatRestoreDelta(fieldDeltas))) {
+    entry.field_deltas_json = fieldDeltas;
+  }
   return entry;
 }
 
@@ -197,10 +207,17 @@ export function markSynced(db: DatabaseHandle, changeIds: readonly (number | big
     return db.transaction(tx => {
       entered = true;
       let updated = 0;
+      const canRelease = syncVersion > 0 && tableHasColumn(tx, '__sync_conflicts', 'resolution')
+        && tx.get('SELECT 1 FROM __sync_conflicts WHERE resolution=?1 LIMIT 1', [RESTORED_PENDING]);
       for (let offset = 0; offset < changeIds.length; offset += batchSize) {
         const chunk = changeIds.slice(offset, offset + batchSize);
         const placeholders = chunk.map((_, index) => `?${index + 2}`).join(', ');
         try {
+          if (canRelease) tx.run(
+            `DELETE FROM __sync_conflicts WHERE resolution=?1 AND (table_name,record_id) IN (
+              SELECT table_name,record_id FROM __change_log WHERE id IN (${placeholders}))`,
+            [RESTORED_PENDING, ...chunk],
+          );
           updated += tx.run(
             `UPDATE __change_log SET sync_version = ?1 WHERE id IN (${placeholders})`,
             [syncVersion, ...chunk],
@@ -293,6 +310,7 @@ function ignoreOptionalTable(db: SqlExecutor, sql: string): boolean {
 
 /** sync/mod.rs:4432-4520. */
 export function resetSyncBaselineAfterRestore(db: SqlExecutor): [number, number] {
+  retainRestoreEvidence(db);
   let tableNames: string[];
   try {
     tableNames = db.all<{ name: string }>(BUSINESS_TABLES_SQL).map(row => row.name);
@@ -321,8 +339,24 @@ export function resetSyncBaselineAfterRestore(db: SqlExecutor): [number, number]
     databaseError(`清理变更日志失败: ${message(error)}`);
   }
 
-  ignoreOptionalTable(db, 'DELETE FROM __sync_conflicts');
   ignoreOptionalTable(db, 'DELETE FROM __sync_id_aliases');
+
+  // Restore runs on a copy under the caller's transaction. An old device's
+  // deletion intents must neither unlink the restored files at next startup
+  // nor publish to the recipient's account. Cancel before clearing outboxes:
+  // their DELETE triggers otherwise mark ready intents as published.
+  const tables = new Set(db.all<{ name: string }>(
+    `SELECT name FROM sqlite_master WHERE type='table' AND name IN
+      ('__file_deletion_journal','__asset_deletion_queue','__blob_deletion_queue','__workspace_deletion_queue')`,
+  ).map(row => row.name));
+  if (tables.has('__file_deletion_journal')) {
+    db.run(`UPDATE __file_deletion_journal
+               SET state='cancelled', cancelled_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), last_error=NULL
+             WHERE state IN ('prepared','ready')`);
+  }
+  for (const name of ['__asset_deletion_queue', '__blob_deletion_queue', '__workspace_deletion_queue']) {
+    if (tables.has(name)) db.run(`DELETE FROM ${name}`);
+  }
 
   return [truncated, resetCount];
 }

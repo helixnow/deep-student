@@ -4,7 +4,6 @@ import { VfsRepositoryError, type JsonValue } from '../../vfs-repos/api.ts';
 import { parseRfc3339, toRfc3339Opts } from '../../../platform/time/index.ts';
 import { rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
 import type { NoteLeaseAuth, VfsNote } from '../../../../contracts/ipc/generated/_shared.ts';
-import { nanoid } from '../src/nanoid.ts';
 import { VfsError } from '../src/error.ts';
 import {
   computeHash,
@@ -214,111 +213,6 @@ export type MindmapContentUpdate = MindmapUpdate & { content: string };
 
 export interface MindmapLog {
   warn(message: string, ...args: unknown[]): void;
-}
-
-const MINDMAP_AUTOSAVE_MERGE_WINDOW_MINUTES = 30;
-const MAX_AUTOSAVE_VERSIONS = 20;
-
-interface MindmapVersionRow {
-  version_id: string;
-  mindmap_id: string;
-  resource_id: string;
-  title: string;
-  label: string | null;
-  source: string | null;
-  created_at: string;
-}
-
-function latestMindmapVersionInMergeWindow(
-  conn: SqlExecutor,
-  mindmapId: string,
-  source: string | null,
-): MindmapVersionRow | undefined {
-  const latest = conn.get<MindmapVersionRow>(
-    `SELECT version_id, mindmap_id, resource_id, title, label, source, created_at
-     FROM mindmap_versions WHERE mindmap_id = ?1
-     ORDER BY created_at DESC, version_id DESC LIMIT 1`,
-    [mindmapId],
-  );
-  if (latest === undefined || latest.label !== null) return undefined;
-  const normalizedSource = source ?? 'manual';
-  if ((latest.source ?? 'manual') !== normalizedSource) return undefined;
-  const createdAt = parseRfc3339(latest.created_at);
-  if (createdAt === null) return undefined;
-  const ageMs = Date.now() - createdAt.millis;
-  if (ageMs >= MINDMAP_AUTOSAVE_MERGE_WINDOW_MINUTES * 60_000 || ageMs < 0) return undefined;
-  return latest;
-}
-
-function pruneMindmapVersionsWithConn(
-  conn: SqlExecutor,
-  mindmapId: string,
-  keepCount: number,
-): void {
-  const pruned = conn.all<{ version_id: string; resource_id: string }>(
-    `SELECT version_id, resource_id FROM mindmap_versions
-     WHERE mindmap_id = ?1
-       AND (source IS NULL OR source NOT LIKE 'chat%')
-       AND version_id NOT IN (
-         SELECT version_id FROM mindmap_versions
-         WHERE mindmap_id = ?1 AND (source IS NULL OR source NOT LIKE 'chat%')
-         ORDER BY created_at DESC, version_id DESC LIMIT ?2
-       )`,
-    [mindmapId, keepCount],
-  );
-  if (pruned.length === 0) return;
-  for (const row of pruned) {
-    conn.run('DELETE FROM mindmap_versions WHERE version_id = ?1', [row.version_id]);
-  }
-  const resourceIds = [...new Set(pruned.map(row => row.resource_id))].sort();
-  for (const resourceId of resourceIds) {
-    vfsRepositories().resources.decrementRef(conn, resourceId);
-    const mindmapRefs = Number(conn.pluck<number>(
-      'SELECT COUNT(*) FROM mindmaps WHERE resource_id = ?1', [resourceId]) ?? 0);
-    const versionRefs = Number(conn.pluck<number>(
-      'SELECT COUNT(*) FROM mindmap_versions WHERE resource_id = ?1', [resourceId]) ?? 0);
-    if (mindmapRefs === 0 && versionRefs === 0) {
-      conn.run('DELETE FROM resources WHERE id = ?1', [resourceId]);
-    }
-  }
-}
-
-/** `VfsMindMapRepo::create_version_with_conn` (mindmap_repo.rs:1525-1611). */
-function createMindmapVersionWithConn(
-  conn: SqlExecutor,
-  mindmapId: string,
-  oldContent: string,
-  title: string,
-  label: string | null,
-  source: string | null,
-  log?: MindmapLog,
-): void {
-  const isChatSource = source !== null && source.startsWith('chat');
-  const isMergeable = source === null || source === 'manual' || source === 'auto';
-  if (isMergeable && label === null && latestMindmapVersionInMergeWindow(conn, mindmapId, source)) {
-    return;
-  }
-  const versionId = `mv_${nanoid(10)}`;
-  const now = nowIso();
-  const snapshot = vfsRepositories().resources.createOrReuse(
-    conn, 'mindmap', oldContent, versionId, 'mindmap_versions', null,
-  );
-  conn.run(
-    `INSERT INTO mindmap_versions (version_id, mindmap_id, resource_id, title, label, source, created_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
-    [versionId, mindmapId, snapshot.resourceId, title, label, source, now],
-  );
-  if (!isChatSource) {
-    try {
-      pruneMindmapVersionsWithConn(conn, mindmapId, MAX_AUTOSAVE_VERSIONS);
-    } catch (error) {
-      log?.warn(
-        '[VFS::MindMapRepo] Failed to prune autosave versions for %s: %s',
-        mindmapId,
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-  }
 }
 
 /**

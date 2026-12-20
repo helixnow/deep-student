@@ -2,6 +2,8 @@ import type React from 'react';
 import { lazy, Suspense } from 'react';
 import { CircleNotch, ListBullets, XCircle } from '@phosphor-icons/react';
 import { dstu, createEmpty, type DstuNode } from '@/dstu';
+import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
+import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { NoteLearningViews } from '@/features/notes/components/NoteLearningViews';
 import { MemoryFolderBanner } from '../components/MemoryFolderBanner';
@@ -164,6 +166,20 @@ export function SidebarContentArea({
   handleRestoreItem,
   handlePermanentDeleteItem,
 }: SidebarContentAreaProps) {
+  const showLibraryAction = mode === 'canvas' && canCreateInCurrentView && !isInMemoryFolder;
+  const openLibrary = () => {
+    if (isWorkbenchHostEnabled()) {
+      const { folderId } = effectivePath;
+      launchWorkbenchApp({
+        typeId: 'files',
+        reason: 'api',
+        ...(folderId ? { payload: { folderId } } : {}),
+      });
+    } else {
+      dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'learning-hub' });
+    }
+  };
+
   return (
     <>
       {effectivePath.viewKind === 'indexStatus' ? (
@@ -225,7 +241,7 @@ export function SidebarContentArea({
                 translation: t('finder.create.translationSuccess'),
                 mindmap: t('finder.create.mindmapSuccess'),
               };
-              showGlobalNotification('success', resourceNames[type]);
+              if (type !== 'mindmap' || !onOpenApp) showGlobalNotification('success', resourceNames[type]);
 
               // 2. 导航到目标文件夹
               if (targetFolderId) {
@@ -296,9 +312,10 @@ export function SidebarContentArea({
               <MistakeBookView search={debouncedSearchQuery} />
             </Suspense>
           </div>
-        ) : currentQuickAccessType === 'notes' && mode !== 'canvas' && notesLearningView !== 'list' ? (
+        ) : currentQuickAccessType === 'notes' && mode !== 'canvas' && notesLearningView !== 'list' && !isLoading && !error ? (
           <div className="min-h-0 flex-1">
             <NoteLearningViews notes={displayedItems.filter((item) => item.type === 'note')} view={notesLearningView}
+              onIncludeUpcoming={() => setNotesLearningView('review')}
               activeId={activeFileId} onOpen={handleOpen} />
           </div>
         ) : (
@@ -336,7 +353,8 @@ export function SidebarContentArea({
           onMoveItems={mode === 'canvas' ? undefined : handleMoveItems}
           isLoading={isLoading}
           error={error}
-          canCreate={canCreateInCurrentView}
+          canCreate={mode !== 'canvas' && canCreateInCurrentView}
+          onOpenLibrary={showLibraryAction ? openLibrary : undefined}
           hideEmptyCreate={isInMemoryFolder}
           emptyMessage={
             effectivePath.viewKind === 'favorites'

@@ -2,7 +2,7 @@ import React, { Suspense, useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { percentOf, ratioToPercent } from '@/components/stats';
-import { useReviewPlanStore } from '@/stores/reviewPlanStore';
+import { useReviewPlanStore, type ReviewSessionQuestion } from '@/stores/reviewPlanStore';
 import type {
   Difficulty,
   PracticeMode,
@@ -113,9 +113,11 @@ type ReviewQueueItem = ReviewQueueItems[number];
 
 export interface Sm2ReviewPanelProps {
   examId: string;
+  questionMap: ReadonlyMap<string, ReviewSessionQuestion>;
   isActive?: boolean;
   ReviewCalendarView: React.ComponentType<{
     examId: string;
+    questionMap: ReadonlyMap<string, ReviewSessionQuestion>;
     className?: string;
     onClose: () => void;
     isActive?: boolean;
@@ -126,6 +128,7 @@ export interface Sm2ReviewPanelProps {
   }>;
   ReviewPlanView: React.ComponentType<{
     examId: string;
+    questionMap: ReadonlyMap<string, ReviewSessionQuestion>;
     onViewCalendar: () => void;
     onStartReview: (items: ReviewQueueItems) => void;
     onReviewItemClick: (item: ReviewQueueItem) => void;
@@ -141,6 +144,7 @@ export interface Sm2ReviewPanelProps {
  */
 export const Sm2ReviewPanel: React.FC<Sm2ReviewPanelProps> = ({
   examId,
+  questionMap,
   isActive,
   ReviewCalendarView,
   ReviewSession,
@@ -161,6 +165,7 @@ export const Sm2ReviewPanel: React.FC<Sm2ReviewPanelProps> = ({
         {showCalendar ? (
           <ReviewCalendarView
             examId={examId}
+            questionMap={questionMap}
             className="p-4"
             onClose={() => setShowCalendar(false)}
             isActive={isActive}
@@ -170,6 +175,7 @@ export const Sm2ReviewPanel: React.FC<Sm2ReviewPanelProps> = ({
         ) : (
           <ReviewPlanView
             examId={examId}
+            questionMap={questionMap}
             onViewCalendar={() => setShowCalendar(true)}
             onStartReview={(items) => startSession(items, examId)}
             onReviewItemClick={(item) => startSession([item], examId)}

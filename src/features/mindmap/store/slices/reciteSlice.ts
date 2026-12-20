@@ -23,7 +23,7 @@ export const createReciteSlice: MindMapSliceCreator<
     // 背诵模式
     setReciteMode: (enabled: boolean) => {
       // 退出背诵 = 一次会话结束：把会话事件日志（呈现/翻开/显示全部）
-      // 提交进持久化学习记录。只有实际呈现或作答的空进入统计；
+      // 提交进持久化学习记录。只有显式评分的空进入统计；
       // 零可提交样本时 commitReciteSession 原样返回引用，跳过写盘。
       if (!enabled) {
         const current = get();
@@ -51,6 +51,7 @@ export const createReciteSlice: MindMapSliceCreator<
         }
         // 每次进入/退出都从空日志开始新会话
         state.reciteSessionLog = {};
+        state.reciteTarget = null;
         // 进入背诵模式时退出编辑状态
         if (enabled) {
           state.editingNodeId = null;
@@ -68,6 +69,7 @@ export const createReciteSlice: MindMapSliceCreator<
       const queue = buildReviewQueue(scopeRoot, stats);
       if (queue.length === 0) return 0;
       set((state) => {
+        state.reciteTarget = null;
         state.reciteReviewQueue = queue;
         state.reciteReviewIndex = 0;
         if (!state.reciteMode) {
@@ -90,6 +92,7 @@ export const createReciteSlice: MindMapSliceCreator<
       );
       if (next === reciteReviewIndex) return;
       set((state) => {
+        state.reciteTarget = null;
         state.reciteReviewIndex = next;
       });
       const nodeId = reciteReviewQueue[next].nodeId;
@@ -107,6 +110,7 @@ export const createReciteSlice: MindMapSliceCreator<
 };
 
 export const createBlankSlice: MindMapSliceCreator<
+  | 'gradeReciteBlank'
   | 'revealBlank'
   | 'markBlanksPresented'
   | 'revealAllBlanks'
@@ -127,13 +131,22 @@ export const createBlankSlice: MindMapSliceCreator<
           state.revealedBlanks[nodeId] = {};
         }
         state.revealedBlanks[nodeId][rangeIndex] = true;
-        // 会话事件：单独翻开 = 没背出来（粘性；之后重新遮盖不清除）
+        // 点开只用于核对。评分之前允许直接跳过。
         if (state.reciteMode) {
           const log = (state.reciteSessionLog[nodeId] ??= {});
           const events = (log[rangeIndex] ??= {});
           events.presented = true;
-          events.missed = true;
+          state.reciteTarget = { nodeId, rangeIndex };
         }
+      });
+    },
+
+    gradeReciteBlank: (missed) => {
+      set((state) => {
+        if (!state.reciteMode || !state.reciteTarget) return;
+        const { nodeId, rangeIndex } = state.reciteTarget;
+        const entry = state.reciteSessionLog[nodeId]?.[rangeIndex];
+        if (entry && state.revealedBlanks[nodeId]?.[rangeIndex]) entry.missed = missed;
       });
     },
 
@@ -167,9 +180,10 @@ export const createBlankSlice: MindMapSliceCreator<
           node.children.forEach(collect);
         };
         collect(state.document.root);
+        state.reciteTarget = null;
         state.revealedBlanks = allBlanks;
         // 「显示全部」是核对动作而非逐空作答：被亮出的空标记 bulkRevealed，
-        // 提交时既不算 miss 也不算成功样本（此前单独翻开过的 miss 保留）
+        // 提交时既不算 miss 也不算成功样本（保留已评的分数）
         if (state.reciteMode) {
           for (const [nodeId, revealed] of Object.entries(allBlanks)) {
             const log = (state.reciteSessionLog[nodeId] ??= {});
@@ -184,7 +198,7 @@ export const createBlankSlice: MindMapSliceCreator<
 
     resetAllBlanks: () => {
       set((state) => {
-        // 只重置遮盖 UI；会话事件日志是粘性的，已产生的 miss 不因重盖消失
+        state.reciteTarget = null;
         state.revealedBlanks = {};
       });
     },
@@ -203,6 +217,7 @@ export const createBlankSlice: MindMapSliceCreator<
         const node = findNodeById(state.document.root, nodeId);
         if (!node || !node.blankedRanges) return;
         const merged = mergeRanges(validateRanges(node.blankedRanges, node.text.length));
+        if (state.reciteTarget?.nodeId === nodeId) state.reciteTarget = null;
         merged.splice(rangeIndex, 1);
         node.blankedRanges = merged.length > 0 ? merged : undefined;
         // 重建 revealed 索引映射：splice 后索引整体前移

@@ -158,6 +158,18 @@ describe('DesktopHeaderSearch', () => {
     );
   }
 
+  it('focuses the committed input on first Find and selects the query on repeated Find', () => {
+    const view = (seq: number, value: string) => <DesktopHeaderSearch
+      value={value} onChange={() => {}} placeholder="查找" expandSeq={seq} />;
+    const { rerender } = render(view(0, ''));
+    rerender(view(1, ''));
+    const input = screen.getByRole('searchbox') as HTMLInputElement;
+    expect(input).toHaveFocus();
+    rerender(view(2, 'abc'));
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe(3);
+  });
+
   it('starts collapsed and expands on click, then collapses on Escape', () => {
     render(<SearchHarness />);
 

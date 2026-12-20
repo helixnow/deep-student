@@ -1,12 +1,13 @@
 import type React from 'react';
-import { dstu, folderApi, trashApi, type DstuNode } from '@/dstu';
+import { dstu, folderApi, pathApi, type DstuNode } from '@/dstu';
 import { updatePathCacheV2 } from '@/features/chat/context/vfsRefApi';
 import { VfsError, VfsErrorCode, err, reportError } from '@/shared/result';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { pLimit } from '@/utils/concurrency';
 import { mapDstuTypeToFolderItemType } from '../types';
-import { finderUndoStack, type FinderMoveUndoEntry } from '../utils/finderUndoStack';
+import { finderUndoStack, type FinderMoveUndoEntry, type FinderUndoOp } from '../utils/finderUndoStack';
+import { restoreFinderDeletion } from './trashActions';
 import type { SidebarT } from './sidebarConstants';
 
 type IsMountedRef = React.MutableRefObject<boolean>;
@@ -303,55 +304,55 @@ export async function confirmBatchMove(
 }
 
 // ★ Cmd+Z：撤销最近一次移动/重命名（LIFO 操作栈；非完整事务系统）
-export async function undoLastFinderOperation({
-  isMountedRef,
-  t,
-  handleRefresh,
-}: {
+interface UndoContext {
   isMountedRef: IsMountedRef;
   t: SidebarT;
   handleRefresh: () => Promise<void>;
-}): Promise<void> {
-  const op = finderUndoStack.pop();
-  if (!op) return;
+}
 
+export function undoLastFinderOperation(ctx: UndoContext): Promise<void> {
+  return finderUndoStack.undo(op => undoNext(ctx, op));
+}
+
+async function undoNext({ isMountedRef, t, handleRefresh }: UndoContext, op: FinderUndoOp): Promise<void> {
   if (op.kind === 'soft-delete') {
-    const limit = pLimit(3);
-    const results = await Promise.all(
-      op.targets.map((target) => limit(() => trashApi.restoreItem(target.id, target.type)))
-    );
-    const failed = results.filter((r) => !r.ok).length;
-    if (failed === 0) {
-      showGlobalNotification('success', t('finder.restored'));
-    } else if (failed < results.length) {
-      showGlobalNotification('warning', t('finder.trash.restoreSuccess'));
-    } else {
-      finderUndoStack.push(op);
-      showGlobalNotification('error', t('finder.undoFailed'));
-    }
-    if (isMountedRef.current) {
-      await handleRefresh();
-    }
+    await restoreFinderDeletion(op, t);
+    if (isMountedRef.current) await handleRefresh();
     return;
   }
 
   if (op.kind === 'rename') {
+    if (finderUndoStack.hasNewerChange(op, op.id)) return;
     let result;
-    if (op.targetType === 'folder') {
-      result = await folderApi.renameFolder(op.id, op.oldName);
-    } else {
-      // 重命名会改变 path 叶子：按 id 重新解析当前路径再反向 rename
-      const nodeResult = await dstu.get(`/${op.id}`);
-      const livePath = nodeResult.ok ? nodeResult.value.path : null;
-      result = await dstu.rename(livePath || op.path || `/${op.id}`, op.oldName);
+    const current = op.targetType === 'folder'
+      ? await folderApi.getFolder(op.id)
+      : await dstu.get(`/${op.id}`);
+    if (!current.ok) {
+      showGlobalNotification('error', current.error.toUserMessage());
+      return;
     }
-    if (!isMountedRef.current) return;
-    if (result.ok) {
-      showGlobalNotification('success', t('finder.undoRenameSuccess', { name: op.oldName }));
-      handleRefresh();
+    const name = 'name' in current.value ? current.value.name : current.value.title;
+    if (name !== op.newName) {
+      finderUndoStack.finish(op);
+      showGlobalNotification('warning', t('finder.undoConflict'));
+      if (isMountedRef.current) await handleRefresh();
+      return;
+    }
+    if (op.targetType === 'folder') {
+      result = await folderApi.renameFolder(op.id, op.oldName, op.newName);
     } else {
-      // 失败塞回栈顶：允许用户处理冲突后重试
-      finderUndoStack.push(op);
+      const livePath = 'path' in current.value ? current.value.path : null;
+      result = await dstu.rename(livePath || op.path || `/${op.id}`, op.oldName, op.newName);
+    }
+    if (!result.ok && result.error.code === VfsErrorCode.CONFLICT) {
+      finderUndoStack.finish(op);
+      showGlobalNotification('warning', t('finder.undoConflict'));
+      if (isMountedRef.current) await handleRefresh();
+    } else if (result.ok) {
+      finderUndoStack.finish(op);
+      showGlobalNotification('success', t('finder.undoRenameSuccess', { name: op.oldName }));
+      if (isMountedRef.current) await handleRefresh();
+    } else {
       reportError(result.error, 'undo rename');
       showGlobalNotification('error', t('finder.undoFailed'));
     }
@@ -359,19 +360,37 @@ export async function undoLastFinderOperation({
   }
 
   // 移动撤销：批量把各项移回原文件夹
+  const entries = op.entries.filter(entry => !finderUndoStack.hasNewerChange(op, entry.id));
+  if (!entries.length) return;
   const limit = pLimit(3);
-  const results = await Promise.all(op.entries.map((entry) =>
+  const results = await Promise.allSettled(entries.map((entry) =>
     limit(async () => {
+      const options = { skipCacheRefresh: true, expectedFolderId: op.toFolderId };
       if (entry.isFolder) {
-        return folderApi.moveFolder(entry.id, entry.fromFolderId ?? undefined, { skipCacheRefresh: true });
+        const current = await folderApi.getFolder(entry.id);
+        if (!current.ok) return current;
+        if ((current.value.parentId ?? null) !== op.toFolderId) return null;
+        const moved = await folderApi.moveFolder(entry.id, entry.fromFolderId ?? undefined, options);
+        return !moved.ok && moved.error.code === VfsErrorCode.CONFLICT ? null : moved;
       }
-      return folderApi.moveItem(entry.itemType ?? 'note', entry.id, entry.fromFolderId ?? undefined, { skipCacheRefresh: true });
+      const location = await pathApi.getResourceLocation(entry.id);
+      if ((location.folderId ?? null) !== op.toFolderId) return null;
+      const moved = await folderApi.moveItem(entry.itemType ?? 'note', entry.id, entry.fromFolderId ?? undefined, options);
+      return !moved.ok && moved.error.code === VfsErrorCode.CONFLICT ? null : moved;
     })
   ));
+  const finished = new Set(entries.filter((_, i) => {
+    const result = results[i];
+    return result.status === 'fulfilled' && (result.value === null || result.value.ok);
+  }));
+  op.entries = op.entries.filter(entry => !finished.has(entry));
+  if (!op.entries.length) finderUndoStack.finish(op);
+  const failed = entries.length - finished.size;
+  const conflicts = results.filter((result) => result.status === 'fulfilled' && !result.value).length;
 
   // 统一刷新涉及到的原文件夹缓存
   const sourceFolderIds = new Set(
-    op.entries.map((entry) => entry.fromFolderId).filter((id): id is string => id != null)
+    entries.map((entry) => entry.fromFolderId).filter((id): id is string => id != null)
   );
   for (const folderId of sourceFolderIds) {
     const cacheResult = await updatePathCacheV2(folderId);
@@ -381,13 +400,13 @@ export async function undoLastFinderOperation({
   }
 
   if (!isMountedRef.current) return;
-  const failed = results.filter((r) => !r.ok).length;
-  if (failed === 0) {
-    showGlobalNotification('success', t('finder.undoMoveSuccess', { count: op.entries.length }));
+  if (conflicts) {
+    showGlobalNotification('warning', t('finder.undoConflict'));
+  } else if (!failed) {
+    showGlobalNotification('success', t('finder.undoMoveSuccess', { count: entries.length }));
   } else if (failed < results.length) {
     showGlobalNotification('warning', t('finder.undoMovePartial', { failed }));
   } else {
-    finderUndoStack.push(op);
     showGlobalNotification('error', t('finder.undoFailed'));
   }
   handleRefresh();

@@ -9,6 +9,7 @@
  * - 取消请求走全局 store，后端拒绝（无进行中同步）时复位。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { onLearningSync } from '@/events/learningSync';
 import type { SyncProgress } from '@/types/dataGovernance';
 
 type ProgressHandler = (event: { payload: SyncProgress }) => void;
@@ -69,6 +70,24 @@ describe('global sync progress (#447)', () => {
       progress: null,
       cancelRequested: false,
     });
+  });
+
+  it('refreshes committed learning data in other windows without taking ownership of their progress', async () => {
+    await ensureSyncProgressListener();
+    const refresh = vi.fn();
+    const stop = onLearningSync(refresh);
+    try {
+      emit(uploading);
+      emit({ ...uploading, phase: 'failed', error: 'offline' });
+      expect(refresh).not.toHaveBeenCalled();
+      emit({ ...uploading, phase: 'completed' });
+      expect(refresh).toHaveBeenCalledTimes(1);
+      const partial = { ...uploading, phase: 'failed' as const, outcome: 'partial' };
+      emit(partial);
+      expect(refresh).toHaveBeenCalledTimes(2);
+      expect(useGlobalSyncStore.getState().progress).toBeNull();
+      expect(useGlobalSyncStore.getState().isSyncing).toBe(false);
+    } finally { stop(); }
   });
 
   it('registers the app-level progress listener only once', async () => {

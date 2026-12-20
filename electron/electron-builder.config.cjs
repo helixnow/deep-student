@@ -79,7 +79,8 @@ module.exports = {
     '!host/platform/native/sqlite-busy/{prebuilds,prebuilds/**,busy_handler.c,build.sh}',
     'dist/**/*',
     'contracts/ipc/**/*',
-    'contracts/workbench-read-tools.ts',
+    // Host 在运行时直接导入顶层共享契约（备份、分享、记忆、工作台）。
+    'contracts/*.ts',
     'contracts/plugin-manifest/*.schema.json',
     'resources/dstu-workshop/**/*',
     // Read-only SDK discovery resources, not executed by the renderer.

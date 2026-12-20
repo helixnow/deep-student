@@ -23,7 +23,7 @@ export interface SettingRow {
 
 export interface SettingsStore {
   /** `save_setting`：UPSERT，值未变时不更新 `updated_at`。 */
-  save(key: string, value: string): void;
+  save(key: string, value: string, sourceUpdatedAt?: string): void;
   /** `get_setting`。 */
   get(key: string): string | null;
   /** `delete_setting`：返回是否删除了行。 */
@@ -37,6 +37,8 @@ export interface SettingsStore {
   saveSecret(key: string, value: string): Promise<void>;
   /** `get_secret`：非敏感键 = `get`；敏感键读安全存储，缺失时迁移遗留明文。 */
   getSecret(key: string): Promise<string | null>;
+  /** 可选的批量预查。仅排除本次查询中确定不存在的键，值仍通过 getSecret 读取。 */
+  filterSecretCandidates?(keys: readonly string[]): Promise<ReadonlySet<string>>;
   /** `delete_secret`：敏感键同时删安全存储与数据库，两边都尝试。 */
   deleteSecret(key: string): Promise<boolean>;
 }

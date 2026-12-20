@@ -68,14 +68,14 @@ export const UndoNudge: React.FC<UndoNudgeProps> = ({
     return () => window.clearTimeout(timer);
   }, [receiptId, rating]);
 
+  const isPreviousCard = Boolean(currentCardId && ratedCardId && currentCardId !== ratedCardId);
   React.useEffect(() => {
-    if (!shownId) return;
-    if (flipped && currentCardId && ratedCardId && currentCardId !== ratedCardId) {
+    if (shownId && flipped && isPreviousCard) {
       setShownId(null);
     }
-  }, [shownId, flipped, currentCardId, ratedCardId]);
+  }, [shownId, flipped, isPreviousCard]);
 
-  if (!shownId || shownId !== receiptId) return null;
+  if (!shownId || shownId !== receiptId || (flipped && isPreviousCard)) return null;
 
   const message = rating != null
     ? t('review.undoNudgeRated', {
@@ -90,7 +90,11 @@ export const UndoNudge: React.FC<UndoNudgeProps> = ({
       data-testid="fc-undo-nudge"
       className="wb-fc-undo-nudge flex flex-wrap items-center justify-center gap-1.5 rounded-2xl px-2.5 py-1 text-xs sm:rounded-full sm:py-0.5 sm:pl-3 sm:pr-1"
     >
-      <span className="min-w-0 truncate">{message}</span>
+      <span className="min-w-0 truncate">
+        {isPreviousCard
+          ? t('review.previousCardFeedback', { defaultValue: 'Previous card · {{feedback}}', feedback: message })
+          : message}
+      </span>
       {secondaryAction}
     </div>
   );

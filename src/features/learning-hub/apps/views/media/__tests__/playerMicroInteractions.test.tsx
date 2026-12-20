@@ -205,6 +205,28 @@ describe('playerMicroInteractions controllers & component integration', () => {
   });
 
   describe('VideoPlayer & MediaScrubber micro-interaction integration', () => {
+    it('uses J/K/L in the focused player without taking modified or composing keys', () => {
+      const { container } = render(
+        <VideoPlayer src="blob:lesson.mp4" fileName="lesson.mp4" onError={vi.fn()} />,
+      );
+      const video = container.querySelector('video')!;
+      Object.defineProperty(video, 'duration', { configurable: true, value: 120 });
+      Object.defineProperty(video, 'currentTime', { configurable: true, writable: true, value: 10 });
+      fireEvent.loadedMetadata(video);
+      fireEvent.loadedData(video);
+      const group = screen.getByRole('group', { name: 'lesson.mp4' });
+      fireEvent.keyDown(group, { key: 'l', metaKey: true });
+      fireEvent.keyDown(group, { key: 'l', isComposing: true });
+      fireEvent.keyDown(group, { key: 'l' });
+      act(() => { vi.advanceTimersByTime(SEEK_ACCUMULATE_WINDOW_MS); });
+      expect(video.currentTime).toBe(20);
+      fireEvent.keyDown(group, { key: 'J' });
+      act(() => { vi.advanceTimersByTime(SEEK_ACCUMULATE_WINDOW_MS); });
+      expect(video.currentTime).toBe(10);
+      fireEvent.keyDown(group, { key: 'k' });
+      expect(video.play).toHaveBeenCalledTimes(1);
+    });
+
     it('shows 3.0x speed boost capsule on 450ms hold and restores rate on release, plus accumulates seeks', () => {
       const { container } = render(
         <VideoPlayer src="blob:lesson.mp4" fileName="lesson.mp4" onError={vi.fn()} />,

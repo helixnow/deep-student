@@ -73,6 +73,7 @@ import {
 import type { AnkiLogger } from './logger.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import {
+  canProjectInsightWithConn,
   tombstoneInsightProjectionCardWithConn,
   upsertInsightProjectionTaskWithConn,
   writeInsightProjectionCardWithConn,
@@ -292,6 +293,10 @@ export class AnkiHostService extends Service implements AnkiService {
     } catch (error) {
       throw new AnkiServiceError((error as Error).message);
     }
+  }
+
+  canProjectInsightWithConn(conn: SqlExecutor, sourceId: string, allowCreate: boolean): boolean {
+    return canProjectInsightWithConn(conn, sourceId, allowCreate);
   }
 
   tombstoneInsightProjectionCardWithConn(conn: SqlExecutor, cardId: string, now: string): void {

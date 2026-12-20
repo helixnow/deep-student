@@ -142,22 +142,21 @@ export function sameNoteLearningMetadata(left?: Record<string, unknown>, right?:
   return aTags.length === bTags.length && aTags.every((tag, index) => tag === bTags[index]);
 }
 
-/** All views derive from the same host list; review includes overdue and the next seven days. */
+/** Both review ranges include overdue notes. Today stops at the end of the current local day. */
 export function selectLearningViewNotes<T extends LearningViewNote>(
-  notes: readonly T[], view: NoteLearningView, now = new Date(),
+  notes: readonly T[], view: NoteLearningView | 'due', now = new Date(),
 ): T[] {
-  const end = new Date(now);
-  end.setDate(end.getDate() + 7);
-  const through = localCalendarDate(end);
+  const isReview = view === 'review' || view === 'due';
+  const through = addLocalCalendarDays(now, view === 'due' ? 0 : 7);
   return notes.filter((note) => {
     if (note.type !== 'note') return false;
-    if (view !== 'review') return true;
+    if (!isReview) return true;
     const { reviewDate } = readNoteLearningProps(learningPropsFromMetadata(note.metadata));
     return Boolean(reviewDate && reviewDate <= through);
   }).sort((a, b) => {
     const left = readNoteLearningProps(learningPropsFromMetadata(a.metadata));
     const right = readNoteLearningProps(learningPropsFromMetadata(b.metadata));
-    if (view === 'review') return left.reviewDate!.localeCompare(right.reviewDate!) || a.name.localeCompare(b.name);
+    if (isReview) return left.reviewDate!.localeCompare(right.reviewDate!) || a.name.localeCompare(b.name);
     return a.name.localeCompare(b.name);
   });
 }

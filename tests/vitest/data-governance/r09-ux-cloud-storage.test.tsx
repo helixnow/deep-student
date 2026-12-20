@@ -497,7 +497,8 @@ describe('CloudStorageSection 危险操作确认接线（源码契约）', () =>
     expect(componentSource).not.toMatch(/getCloudCredentials\(|secure_get_cloud_credentials/);
     expect(componentSource).toContain('onConfirm={handleRestore}');
     expect(componentSource).toContain("t('cloudStorage:actions.downloadLatest')");
-    const latestStart = componentSource.indexOf('{syncStatus.latestVersion && (');
+    const latestStart = componentSource.indexOf("{historyState === 'ready' && syncStatus.latestVersion && (");
+    expect(latestStart).toBeGreaterThan(-1);
     const latestSlice = componentSource.slice(latestStart, latestStart + 1800);
     expect(latestSlice).toContain('openRestoreConfirm');
     expect(latestSlice).not.toContain('performRestore(');

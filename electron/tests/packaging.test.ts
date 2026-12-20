@@ -87,7 +87,7 @@ it('electron_builder_config_packages_all_three_platforms_mac_ad_hoc_signed_win_l
 
 it('electron_builder_config_ships_host_electron_contracts_and_migrations', () => {
   for (const pattern of [
-    'electron/**/*', 'host/**/*', 'contracts/ipc/**/*',
+    'electron/**/*', 'host/**/*', 'contracts/ipc/**/*', 'contracts/*.ts',
     'resources/app/tauri.conf.json', 'resources/app/capabilities/**/*', 'resources/app/permissions/**/*',
     'dist/**/*',
   ]) {

@@ -14,16 +14,17 @@ export const LEARNING_HUB_QUICK_ACCESS_EVENT = 'learningHub:open-quick-access';
 /** 覆盖学习资源冷加载；过期请求不再把之后的进入拽走 */
 const PENDING_TTL_MS = 15_000;
 
-let pending: { type: QuickAccessType; requestedAt: number } | null = null;
+type QuickAccessRequest = { type: QuickAccessType; requestedAt: number; dueNotesOnly?: boolean };
+let pending: QuickAccessRequest | null = null;
 
-export function requestLearningHubQuickAccess(type: QuickAccessType): void {
-  pending = { type, requestedAt: Date.now() };
+export function requestLearningHubQuickAccess(type: QuickAccessType, options?: { dueNotesOnly: boolean }): void {
+  pending = { type, requestedAt: Date.now(), dueNotesOnly: options?.dueNotesOnly };
   window.dispatchEvent(new CustomEvent(LEARNING_HUB_QUICK_ACCESS_EVENT, { detail: { type } }));
 }
 
 /** 取走挂起的请求（只能取一次）；已执行或过期返回 null */
-export function takePendingLearningHubQuickAccess(): QuickAccessType | null {
+export function takePendingLearningHubQuickAccess(): QuickAccessRequest | null {
   const current = pending;
   pending = null;
-  return current && Date.now() - current.requestedAt <= PENDING_TTL_MS ? current.type : null;
+  return current && Date.now() - current.requestedAt <= PENDING_TTL_MS ? current : null;
 }

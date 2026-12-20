@@ -1,7 +1,7 @@
 import React, { useRef, useCallback, useMemo, useState, useEffect, useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { CircleNotch, FolderOpen, Plus, ArrowClockwise, WarningCircle, MagnifyingGlass, UploadSimple, X } from '@phosphor-icons/react';
+import { CircleNotch, FolderOpen, Plus, ArrowClockwise, ArrowRight, WarningCircle, MagnifyingGlass, UploadSimple, X } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { touchTargetClassName } from '@/components/ui/TouchTarget';
 import { useVirtualizer } from '@tanstack/react-virtual';
@@ -25,13 +25,16 @@ import {
   TOUCH_DRAG_TOLERANCE_PX,
   SHELL_SAFE_AUTO_SCROLL,
 } from '@/hooks/useTouchFriendlyDndSensors';
+import { duplicateFileCues } from '../../utils/duplicateFileCues';
 import type { DstuNode } from '@/dstu/types';
 import type { ViewMode } from '../../stores/finderStore';
 import { FinderFileItem, SortableFinderFileItem } from './FinderFileItem';
 import { cn } from '@/lib/utils';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { isMobilePlatform } from '@/utils/platform';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { useSelectionBox, getSelectionBoxStyle, SelectionBoxRect } from './useSelectionBox';
 import {
@@ -464,6 +467,8 @@ interface FinderFileListProps {
   onEmptyCreate?: (e: React.MouseEvent) => void;
   /** 空状态「导入资料…」按钮回调 */
   onImportFiles?: () => void;
+  /** 只读侧栏的空文件夹可转到完整资料库。 */
+  onOpenLibrary?: () => void;
   /** 单个项目移动（单选拖拽） */
   onMoveItem?: (itemId: string, targetFolderId: string | null) => void;
   /** 多个项目移动（多选拖拽） */
@@ -548,6 +553,7 @@ export function FinderFileList({
   onContainerContextMenu,
   onEmptyCreate,
   onImportFiles,
+  onOpenLibrary,
   onMoveItem,
   onMoveItems,
   isLoading,
@@ -566,7 +572,7 @@ export function FinderFileList({
   onRetry,
   onResetToRoot,
   highlightedIds,
-  getItemDisplayName,
+  getItemDisplayName: resolveDisplayName,
   onRequestRename,
   parentDropTargets,
   specialDropTargets,
@@ -586,10 +592,18 @@ export function FinderFileList({
   const { t } = useTranslation('learningHub');
   const { isSmallScreen } = useBreakpoint();
   // 触屏或移动壳行高与 FinderFileItem 同源，保证虚拟滚动行槽 / 框选命中几何一致
-  const isTouchPrimary = useMediaQuery('(pointer: coarse)');
+  const isTouchPrimary = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   // Temporarily use full-width results on phones. Keep the user's grid preference.
   const viewMode = (isSmallScreen || isTouchPrimary) && searchQuery?.trim()
     ? 'list' : viewModeProp === 'columns' ? 'grid' : viewModeProp;
+  // Display a version cue before the filename so it survives middle truncation.
+  // Keep the stored filename and the name in the rename editor untouched.
+  const duplicateLabels = useMemo(() => duplicateFileCues(items), [items]);
+  const getItemDisplayName = (item: DstuNode) => {
+    const cue = duplicateLabels.get(item.id);
+    const name = resolveDisplayName?.(item);
+    return cue ? `${cue} · ${name ?? item.name}` : name;
+  };
   const listItemHeight = (isTouchPrimary || isSmallScreen) ? LIST_ITEM_HEIGHT_TOUCH : LIST_ITEM_HEIGHT;
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -916,9 +930,9 @@ export function FinderFileList({
   // 拖拽结束
   const handleDragEnd = useCallback((event: DragEndEvent) => {
     const { active, over } = event;
-    const idsBeingDragged = dragIdsRef.current.length > 0
-      ? dragIdsRef.current
-      : [String(active.id)];
+    // A context menu, system cancellation or spring-load already ended this drag.
+    const idsBeingDragged = dragIdsRef.current;
+    if (!idsBeingDragged.length) return;
     resetDragState();
 
     debugLog.info('[FinderFileList] DragEnd:', {
@@ -1129,15 +1143,15 @@ export function FinderFileList({
     }
   }, [onSelectionChange]);
 
-  // 容器右键菜单
-  const handleContainerContextMenu = useCallback((e: React.MouseEvent) => {
-    // 不需要检查 e.target === e.currentTarget，因为：
-    // 1. 项的右键已在 LearningHubSidebar.handleContextMenu 中调用 stopPropagation 阻止冒泡
-    // 2. 虚拟滚动列表内部的空白区域可能不是容器本身
-    if (onContainerContextMenu) {
-      onContainerContextMenu(e);
-    }
-  }, [onContainerContextMenu]);
+  // Android may dispatch contextmenu to a different row after the drag bar shifts the
+  // layout. Keep the pressed target and cancel the drag before any row handles the menu.
+  const handleHeldItemMenu = useCallback((e: React.MouseEvent) => {
+    if (!isTouchPrimary || !activeItem) return;
+    e.preventDefault();
+    e.stopPropagation();
+    resetDragState();
+    if (!multiSelectMode) onContextMenu(e, activeItem);
+  }, [isTouchPrimary, activeItem, resetDragState, multiSelectMode, onContextMenu]);
 
   // ========================================================================
   // ★ 2026-06-12（审阅问题 FE-S2）：键盘导航核心集
@@ -1151,6 +1165,13 @@ export function FinderFileList({
   const selectionPivotRef = useRef<string | null>(null);
   // Type-ahead 输入缓冲
   const typeAheadRef = useRef<{ buffer: string; lastTime: number }>({ buffer: '', lastTime: 0 });
+
+  // 鼠标 Shift 点选的终点也是下一次键盘移动的起点，起点仍用于收缩选区。
+  const handleRowSelect = useCallback((id: string, mode: 'single' | 'toggle' | 'range') => {
+    keyboardAnchorRef.current = id;
+    if (mode !== 'range' || !selectionPivotRef.current) selectionPivotRef.current = id;
+    onSelect(id, mode);
+  }, [onSelect]);
 
   // 选中集变化时校正锚点：锚点必须始终在选中集内
   useEffect(() => {
@@ -1186,13 +1207,19 @@ export function FinderFileList({
 
   const handleKeyboardNavigation = useCallback((e: React.KeyboardEvent) => {
     // 编辑中或无数据时不拦截
-    if (editingId || items.length === 0) return;
+    if (editingId || items.length === 0 || e.defaultPrevented || isComposingKeyEvent(e)) return;
     // 不拦截输入框内的按键
     const target = e.target as HTMLElement;
     if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) {
       return;
     }
 
+    if ((e.key === 'Enter' || e.key === ' ') && target.closest('button')) return;
+
+    // 翻页时原行可能从虚拟列表卸载，先把焦点交给不会随行卸载的列表。
+    const keepKeyboardFocus = () => {
+      if (target !== e.currentTarget) (e.currentTarget as HTMLElement).focus({ preventScroll: true });
+    };
     const anchorId = keyboardAnchorRef.current;
     const anchorIndex = anchorId ? items.findIndex(item => item.id === anchorId) : -1;
 
@@ -1201,6 +1228,7 @@ export function FinderFileList({
       const nextIndex = Math.max(0, Math.min(items.length - 1, rawIndex));
       if (nextIndex === anchorIndex) return;
 
+      keepKeyboardFocus();
       const nextItem = items[nextIndex];
       keyboardAnchorRef.current = nextItem.id;
       if (e.shiftKey && onSelectionChange) {
@@ -1337,6 +1365,7 @@ export function FinderFileList({
             const idx = (startIndex + offset) % items.length;
             if (items[idx].name.toLowerCase().startsWith(prefix)) {
               e.preventDefault();
+              keepKeyboardFocus();
               keyboardAnchorRef.current = items[idx].id;
               selectionPivotRef.current = items[idx].id;
               onSelect(items[idx].id, 'single');
@@ -1453,7 +1482,7 @@ export function FinderFileList({
         ref={containerRef}
         className="flex-1 flex flex-col items-center justify-center bg-background select-none px-4"
         onClick={handleContainerClick}
-        onContextMenu={handleContainerContextMenu}
+        onContextMenu={onContainerContextMenu}
       >
         {/* 空状态图标 */}
         <div className="mb-5">
@@ -1463,11 +1492,28 @@ export function FinderFileList({
         <p className="text-md font-medium text-foreground/80 mb-1">
           {emptyMessage || t('finder.empty.folder')}
         </p>
-        {(canCreate || emptyHint) && (
+        {!canCreate && onOpenLibrary ? (
+          <>
+            <p className="text-ui text-muted-foreground text-center max-w-[240px]">
+              {t('finder.empty.canvasHint')}
+            </p>
+            <DsButton
+              className="mt-4 text-primary"
+              size="sm"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenLibrary();
+              }}
+            >
+              {t('finder.empty.openLibrary')}
+              <ArrowRight size={14} aria-hidden="true" />
+            </DsButton>
+          </>
+        ) : (canCreate || emptyHint) && (
           <p className="text-ui text-muted-foreground/60 text-center max-w-[240px]">
             {canCreate
-              ? t(isSmallScreen ? 'finder.empty.dropHintTouch' : 'finder.empty.dropHint')
-              : emptyHint || t(isSmallScreen ? 'finder.empty.noCreateHintTouch' : 'finder.empty.noCreateHint')}
+              ? t(isSmallScreen || isTouchPrimary ? 'finder.empty.dropHintTouch' : 'finder.empty.dropHint')
+              : emptyHint || t(isSmallScreen || isTouchPrimary ? 'finder.empty.noCreateHintTouch' : 'finder.empty.noCreateHint')}
           </p>
         )}
 
@@ -1500,7 +1546,7 @@ export function FinderFileList({
         )}
 
         {/* 快捷操作提示（桌面端） */}
-        {canCreate && !isSmallScreen && (
+        {canCreate && !isSmallScreen && !isTouchPrimary && (
         <div className="mt-6 flex items-center gap-2 text-xs text-muted-foreground/40">
           <kbd className="px-1.5 py-0.5 rounded bg-muted/60 font-mono">{t('finder.empty.rightClick')}</kbd>
           <span>{t('finder.empty.contextMenuHint')}</span>
@@ -1534,7 +1580,8 @@ export function FinderFileList({
           className="h-full min-h-0 flex-1 bg-background outline-none"
           onClick={handleContainerClick}
           onDoubleClick={handleContainerDoubleClick}
-          onContextMenu={handleContainerContextMenu}
+          onContextMenu={onContainerContextMenu}
+          onContextMenuCapture={handleHeldItemMenu}
           onMouseDown={handleContainerMouseDown}
           tabIndex={0}
           onKeyDown={handleKeyboardNavigation}
@@ -1577,7 +1624,7 @@ export function FinderFileList({
                       isDragActive={activeId !== null}
                       isDropTarget={activeId !== null && dragOverFolderId === item.id}
                       isSpringLoading={activeId !== null && springLoadFolderId === item.id}
-                      onSelect={onSelect}
+                      onSelect={handleRowSelect}
                       onOpen={onOpen}
                       onContextMenu={onContextMenu}
                       enableDrag={enableDragDrop && editingId !== item.id}
@@ -1676,7 +1723,8 @@ export function FinderFileList({
         viewportClassName="py-3 px-3"
         onClick={handleContainerClick}
         onDoubleClick={handleContainerDoubleClick}
-        onContextMenu={handleContainerContextMenu}
+        onContextMenu={onContainerContextMenu}
+        onContextMenuCapture={handleHeldItemMenu}
         onMouseDown={handleContainerMouseDown}
         tabIndex={0}
         onKeyDown={handleKeyboardNavigation}
@@ -1725,7 +1773,7 @@ export function FinderFileList({
                         isDragActive={activeId !== null}
                         isDropTarget={activeId !== null && dragOverFolderId === item.id}
                         isSpringLoading={activeId !== null && springLoadFolderId === item.id}
-                        onSelect={onSelect}
+                        onSelect={handleRowSelect}
                         onOpen={onOpen}
                         onContextMenu={onContextMenu}
                         enableDrag={enableDragDrop && editingId !== item.id}

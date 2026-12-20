@@ -260,6 +260,7 @@
   "score": {
     "points": "{{score}} 分",
     "total": "总分",
+    "viewTotal": "查看总分",
     "dimensions": "分项评分",
     "view_bars": "条形视图",
     "view_radar": "雷达视图",

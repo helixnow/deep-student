@@ -62,20 +62,37 @@ export function sanitizeMediaFilename(raw: string): string | null {
 }
 
 /** `src="..."` / `src='...'` / `src=...` / `[sound:...]` 引用的媒体文件名（保持出现顺序）。 */
+const srcPattern = /\bsrc(?:\s*=\s*(?:"([^"]+)"|'([^']+)')|=([^\s"'=<>`]+\.[a-z0-9]{1,8}))/gi;
+const soundPattern = /\[sound:([^\]]+)\]/gi;
 export function extractMediaFilenames(text: string): string[] {
   const names: string[] = [];
 
-  for (const match of text.matchAll(/\bsrc(?:\s*=\s*(?:"([^"]+)"|'([^']+)')|=([^\s"'=<>`]+\.[a-z0-9]{1,8}))/gi)) {
+  for (const match of text.matchAll(srcPattern)) {
     const value = (match[1] ?? match[2] ?? match[3] ?? '').trim();
     if (value !== '') names.push(value);
   }
 
-  for (const match of text.matchAll(/\[sound:([^\]]+)\]/gi)) {
+  for (const match of text.matchAll(soundPattern)) {
     const value = (match[1] ?? '').trim();
     if (value !== '') names.push(value);
   }
 
   return names;
+}
+
+/** Rebind only the local references recognized by the APKG importer. A label,
+ * a download URL or another field containing the filename is not a reference. */
+export function replaceApkgMedia(text: string, names: ReadonlyMap<string, string>): string {
+  const replace = (tag: string, token: string): string => {
+    if (/^(?!anki-media:)[a-z][a-z+.-]*:|^\/\//i.test(token.trim())) return tag;
+    const [replacement] = collectCardMediaPaths([tag], names);
+    if (!replacement) return tag;
+    const start = tag.lastIndexOf(token);
+    return tag.slice(0, start) + replacement + tag.slice(start + token.length);
+  };
+  return text
+    .replace(srcPattern, (tag, double, single, bare) => replace(tag, double ?? single ?? bare))
+    .replace(soundPattern, replace);
 }
 
 /** 收集卡片字段引用且已成功落盘的媒体绝对路径（去重、保持首次出现顺序）。 */

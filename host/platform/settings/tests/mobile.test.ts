@@ -26,6 +26,50 @@ function createFakeStorage(conn: Connection) {
 }
 
 describe('settings mobile plugin', () => {
+  it('limits the directory lookup to candidate names, rereads changes and preserves legacy migration', async () => {
+    const conn = new Connection(':memory:', { label: 'batch-settings', profile: PROFILES.plain });
+    conn.exec('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)');
+    const host = await createTestHost({ app: { dataDir: '/deep-student', platform: 'linux' } });
+    try {
+      const files = createOpfsFiles({ root: createFakeOpfs({ withDirectoryMove: true }), roots: mobileRoots('/deep-student') });
+      host.ctx.reflect.provide('files', files);
+      await host.install(cryptoMobile, pathsMobile, logMobile, secretsMobile);
+      const storage = createFakeStorage(conn);
+      host.ctx.reflect.provide('storage', storage as never);
+      host.ctx.reflect.provide('featureFlags', f3FeatureFlags as never);
+      await host.install(settingsMobile);
+
+      const settings = host.ctx.settings;
+      const dir = `${storage.locations.activeDir}/.secure`;
+      const stored = 'cloud_storage.synthetic/first';
+      const legacy = 'cloud_storage.synthetic-second';
+      const candidates = () => settings.filterSecretCandidates!([stored, legacy, 'cloud_storage.missing']);
+      expect(await candidates()).toEqual(new Set());
+      await files.mkdir(dir, { recursive: true });
+      expect(await candidates()).toEqual(new Set());
+      const writing = settings.saveSecret(stored, 'local fixture');
+      const reading = candidates();
+      await writing;
+      expect(await reading).toEqual(new Set([stored]));
+      await settings.saveSecret('cloud_storage.unrelated', 'excluded fixture');
+      settings.save(legacy, 'legacy fixture');
+      expect(await candidates()).toEqual(new Set([stored, legacy]));
+      expect(await settings.getSecret(legacy)).toBe('legacy fixture');
+      expect(settings.get(legacy)).toBeNull();
+      expect(await candidates()).toEqual(new Set([stored, legacy]));
+
+      await files.rename(dir, `${dir}-prior`);
+      expect(await candidates()).toEqual(new Set());
+      await files.rename(`${dir}-prior`, dir);
+      expect(await candidates()).toEqual(new Set([stored, legacy]));
+      await settings.deleteSecret(stored);
+      expect(await candidates()).toEqual(new Set([legacy]));
+    } finally {
+      conn.close();
+      await host.dispose();
+    }
+  });
+
   it('registers all declared commands and exposes the default backup directory (backup config / WebView settings live in dstu.platform.storage)', async () => {
     const conn = new Connection(':memory:', { label: 'settings-mobile-test', profile: PROFILES.plain });
     conn.exec('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)');

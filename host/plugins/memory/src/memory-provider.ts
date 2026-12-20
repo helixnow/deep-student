@@ -25,6 +25,7 @@ import {
   type LearnerPreferences, type LearnerProfile, type LearnerProfileUpdate, type WeakPoint,
 } from './learner-profile.ts';
 import type { ProfileUpdateOptions } from './profile-store.ts';
+import { TAG_MESSAGE_PREFIX, TAG_SESSION_PREFIX } from './namespace-scope.ts';
 import {
   detectTextContradiction, filterProfileForActiveHardRules, runDialecticReflection,
   type DialecticReflectionReport,
@@ -37,9 +38,14 @@ const MAX_KERNEL_WEAK_POINTS = 12;
 const MAX_LEGACY_BRIDGE_NOTES = 6;
 const MAX_LEGACY_BRIDGE_CHARS = 900;
 const MAX_LEGACY_BRIDGE_SCAN_NOTES = 30;
-const LEGACY_BRIDGE_HEADING_ZH = '## 用户已记录的核心记忆与互动偏好（请从第 1 轮起主动结合并严格遵循其中的互动要求）';
-const LEGACY_BRIDGE_HEADING_NEUTRAL = '## Recorded Core Memories & Interaction Preferences (apply from Turn 1; superseded by contradicting L1 Hard Rules)';
-const LEGACY_PREFERENCE_BRIDGE_RE = /(?:偏好|风格|习惯|每次|固定|必须|不要|思考题|自测|类比|薄弱|偏弱|弱项|工科|理科|文科|背景|请|记住|务必|喜欢|擅长|目标|考研|雅思|托福|本科|大一|大二|大三|大四|高一|高二|高三|先给|引导|提示|prefer(?:ence|s)?|style|habit|format|always|never|avoid|must|bullet|table|prose|concise|brief|detailed|analog(?:y|ies)|weak(?:ness)?|strength|major|undergrad|graduate|student|exam|goal|remember|please|quiz|self-?check|hint|socratic|tone|language|pace|background|engineering|science|humanities|préf|toujours|jamais|immer|niemals|siempre|nunca|好み|必ず|毎回|선호|항상)/i;
+const LEGACY_BRIDGE_HEADING_ZH = '## 历史记录\n尊重用户的长期互动偏好。使用历史事实前，核对本轮问题与记录是否指向同一对象、同一事项。两项都确认后才使用，否则省略，不据此猜测或给出备选项。';
+const LEGACY_BRIDGE_HEADING_NEUTRAL = '## History\nHonor lasting preferences. Reuse facts only if both the subject and the specific issue match this task.';
+const LEGACY_PREFERENCE_FOLDERS = new Set([
+  '偏好', '学习偏好', '学习习惯', '个人背景', '学习背景',
+  'preferences', 'preference', 'prefs', 'style', 'habits', 'background',
+]);
+// Compatibility for unclassified, manually authored MemoryView facts only (U13).
+const LEGACY_PREFERENCE_BRIDGE_RE = /(?:偏好|风格|习惯|每次|固定|必须|不要|思考题|自测|类比|薄弱|偏弱|弱项|工科|理科|文科|背景|请|记住|务必|喜欢|擅长|目标|考研|雅思|托福|本科|大一|大二|大三|大四|高一|高二|高三|先给|引导|提示|prefer(?:ence|s)?|style|habit|format|always|never|avoid|must|bullet|table|prose|concise|brief|detailed|analog(?:y|ies)|weak(?:ness)?|strength|major|undergrad|graduate|student|goal|remember|please|self-?check|hint|socratic|tone|language|pace|background|engineering|science|humanities|préf|toujours|jamais|immer|niemals|siempre|nunca|好み|必ず|毎回|선호|항상)/i;
 
 export interface MemoryKernelSnapshotBinding {
   spaceId: string | null;
@@ -321,6 +327,10 @@ function renderCompactProfileForKernel(
   };
 }
 
+function isLegacyPreferenceFolder(path: string): boolean {
+  return path.toLowerCase().split('/').some(segment => LEGACY_PREFERENCE_FOLDERS.has(segment.trim()));
+}
+
 /**
  * Deterministic bridge for user-authored preference/important notes in VFS memory
  * (e.g. written directly in MemoryView before migrating to HardRules), ensuring
@@ -364,51 +374,27 @@ function buildLegacyPreferenceBridge(
       const tags = safeGetTags(host, item.id);
       if (tags.includes('_system') || tags.includes('daily_log')) continue;
 
+      // Ordinary archive entries remain searchable. Neither a folder nor the
+      // default fact/memorized pair expresses consent to use them in every chat.
+      const permanent = item.isImportant || tags.includes('_important') || item.memoryPurpose === 'internalized';
+      const preferenceFolder = isLegacyPreferenceFolder(item.folderPath);
+      const folder = item.folderPath.trim().toLowerCase();
+      const legacyManual = (folder === '' || folder === '通用' || folder === 'general')
+        && !tags.some(tag => tag.startsWith(TAG_SESSION_PREFIX) || tag.startsWith(TAG_MESSAGE_PREFIX));
+      if (!permanent && (item.memoryType !== 'fact' || item.memoryPurpose !== 'memorized'
+        || (!preferenceFolder && !legacyManual))) continue;
+
       const full = safeRead(host, item.id);
       const rawBody = (full?.content ?? '').replace(/\s+/g, ' ').trim();
       if (rawBody === '') continue;
 
       // Filter out legacy preference notes superseded/contradicted by active L1 HardRules.
       const combinedText = `${item.title}\n${rawBody}`;
+      if (!permanent && !preferenceFolder && !LEGACY_PREFERENCE_BRIDGE_RE.test(combinedText)) continue;
       if (scopedRules.some(rule => detectTextContradiction(rule.instruction, combinedText) !== null)) {
         continue;
       }
-
-      const folder = item.folderPath;
-      const folderSegments = folder.toLowerCase().split('/').map(s => s.trim()).filter(Boolean);
-      const isPrefFolder = folderSegments.some(
-        seg => seg === '偏好' || seg === 'preferences' || seg === 'preference' || seg === 'prefs' || seg === 'style' || seg === 'habits',
-      );
-      const isImportant = item.isImportant || tags.includes('_important');
-      const matchesPreferenceOrInstruction = LEGACY_PREFERENCE_BRIDGE_RE.test(`${folder}\n${combinedText}`);
-      const isUserSubfolder = folder.trim() !== '';
-      const isExplicitUserMemory =
-        isUserSubfolder
-        || item.memoryType === 'fact'
-        || item.memoryType === 'study'
-        || item.memoryPurpose === 'memorized'
-        || item.memoryPurpose === 'internalized'
-        || tags.some(t =>
-          t === 'memorized'
-          || t === '_purpose:memorized'
-          || t === 'fact'
-          || t === 'study'
-          || t === '_type:study',
-        );
-
-      const eligible =
-        isPrefFolder
-        || isImportant
-        || matchesPreferenceOrInstruction
-        || isExplicitUserMemory
-        || (!hasHardRules && !hasLearnerProfile);
-      if (!eligible) continue;
-
-      const priority =
-        (isPrefFolder || isImportant ? 2 : 0)
-        + (matchesPreferenceOrInstruction ? 2 : 0)
-        + (isExplicitUserMemory ? 1 : 0);
-      scored.push({ item, rawBody, priority });
+      scored.push({ item, rawBody, priority: permanent || preferenceFolder ? 2 : 1 });
     }
 
     scored.sort((a, b) => (
@@ -441,11 +427,12 @@ function buildLegacyPreferenceBridge(
     };
   }
 
-  // Final fallback when no direct notes matched and both HardRules + LearnerProfile are empty:
-  // read legacy `__cat_*__` or `__user_profile__` once so legacy databases never regress.
+  // Legacy mixed summaries (__user_profile__) can include any archived event.
+  // Only a category with an explicit standing purpose can seed a fresh session.
   if (!hasHardRules && !hasLearnerProfile) {
     try {
-      const summaries = host.listCategorySummariesWithMembers();
+      const summaries = host.listCategorySummariesWithMembers()
+        .filter(summary => isLegacyPreferenceFolder(summary.category));
       if (summaries.length > 0) {
         const chunks: string[] = [];
         const memberIds: string[] = [];
@@ -466,15 +453,6 @@ function buildLegacyPreferenceBridge(
             noteIds: [...new Set(memberIds)],
           };
         }
-      }
-      const legacySummary = host.getProfileSummary();
-      if (legacySummary && legacySummary.trim() !== '') {
-        const trimmedSummary = legacySummary.trim();
-        const bgHeading = isChineseDominantText(trimmedSummary) ? '## 用户已知背景' : '## Known User Background';
-        return {
-          section: `${bgHeading}\n${clipChars(trimmedSummary, budgetChars)}`,
-          noteIds: [],
-        };
       }
     } catch (error) {
       host.warn(`[MemoryProvider] legacy category fallback failed: ${error instanceof Error ? error.message : String(error)}`);

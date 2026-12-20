@@ -333,6 +333,7 @@ export interface ToolApprovalBlockingInteraction {
   sensitivity: 'low' | 'medium' | 'high';
   permissionPreset?: PermissionPreset;
   description: string;
+  expiresAt?: number;
   timeoutSeconds: number;
   resolvedStatus?: 'approved' | 'rejected' | 'timeout' | 'expired' | 'error';
   resolvedReason?: string;
@@ -368,6 +369,7 @@ export interface PlanGateBlockingInteraction {
   toolCallId: string;
   toolName: string;
   summary: string;
+  expiresAt?: number;
   timeoutSeconds: number;
   arguments?: Record<string, unknown>;
   resolvedStatus?: 'approved' | 'rejected' | 'timeout' | 'expired' | 'error';
@@ -439,6 +441,8 @@ export interface ChatStore {
 
   /** 会话状态 */
   sessionStatus: SessionStatus;
+  /** 本轮真实终态，避免回滚后把旧回答误报为成功。 */
+  lastStreamOutcome?: 'success' | 'error' | 'cancelled';
 
   /**
    * 🔧 性能优化：标记会话数据是否已从后端加载
@@ -518,7 +522,7 @@ export interface ChatStore {
 
   /** 待发送的上下文引用列表（只存引用，不存内容） */
   pendingContextRefs: ContextRef[];
-  /** pendingContextRefs 是否被用户在当前轮编辑中显式修改过（用于 editAndResend 三态语义） */
+  /** 当前草稿引用是否被用户显式修改过（包括全部移除） */
   pendingContextRefsDirty: boolean;
 
   // ========== 🆕 消息操作锁（❌ 不持久化） ==========
@@ -527,6 +531,7 @@ export interface ChatStore {
   messageOperationLock: {
     messageId: string;
     operation: 'retry' | 'edit' | 'delete' | 'resend';
+    expectedFollowingIds?: string[];
   } | null;
 
   // ========== 🆕 工具审批请求（❌ 不持久化，文档 29 P1-3） ==========
@@ -547,10 +552,17 @@ export interface ChatStore {
   /** 待处理的阻塞交互（tool approval / ask user / tool limit） */
   pendingBlockingInteraction: BlockingInteraction | null;
 
-  // ========== 🆕 队列状态（❌ 不持久化，per-session 内存态） ==========
+  // ========== 队列状态（自动发送仅在当前运行中的会话有效） ==========
 
   /** 流式中提交后续消息的待发送队列（FIFO，硬上限 5） */
   queuedMessages: QueuedMessage[];
+
+  /** 已出队但尚未写入历史，刷新时仍需保留为手动草稿。 */
+  preparingQueuedMessage: QueuedMessage | null;
+
+  /** 只能手动取回的未发送草稿，禁止进入自动发送或引导。 */
+  unsentDrafts: QueuedMessage[];
+  queueDraftSaveFailed: boolean;
 
   /** 出队过渡守卫（~300ms），防止 abort 完成与手动提交竞态 */
   dequeuing: boolean;
@@ -586,7 +598,7 @@ export interface ChatStore {
   // ========== 消息 Actions ==========
 
   /** 发送消息 */
-  sendMessage(content: string, attachments?: AttachmentMeta[]): Promise<void>;
+  sendMessage(content: string, attachments?: AttachmentMeta[], queuedRefs?: ContextRef[]): Promise<void>;
 
   /**
    * 使用指定 ID 发送消息（支持消息 ID 统一）
@@ -599,7 +611,9 @@ export interface ChatStore {
     content: string,
     attachments: AttachmentMeta[] | undefined,
     userMessageId: string,
-    assistantMessageId: string
+    assistantMessageId: string,
+    turnRefs?: ContextRef[],
+    submittedDraft?: Pick<ChatStore, 'inputValue' | 'attachments' | 'pendingContextRefs'>,
   ): Promise<void>;
 
   /** 删除消息（异步，会同步到后端） */
@@ -643,6 +657,9 @@ export interface ChatStore {
 
   /** 入队（流式中提交后续消息） */
   enqueueMessage(content: string, attachments: AttachmentMeta[], contextRefs: ContextRef[]): void;
+
+  /** 本地提交前失败且已有新草稿时，单独保留本次输入。 */
+  retainUnsentDraft(content: string, attachments: AttachmentMeta[], contextRefs: ContextRef[]): void;
 
   /** 移除指定队列项 */
   removeQueued(id: string): void;
@@ -829,6 +846,7 @@ export interface ChatStore {
     toolCallId: string;
     toolName: string;
     summary: string;
+    expiresAt?: number;
     timeoutSeconds: number;
     arguments?: Record<string, unknown>;
   }): void;
@@ -1039,7 +1057,8 @@ export interface ChatStore {
       content: string,
       attachments: AttachmentMeta[] | undefined,
       userMessageId: string,
-      assistantMessageId: string
+      assistantMessageId: string,
+      queuedRefs?: ContextRef[]
     ) => Promise<void>) | null
   ): void;
 
@@ -1105,7 +1124,7 @@ export interface ChatStore {
   setLoadEarlierMessagesCallback(callback: (() => Promise<void>) | null): void;
 
   /** 请求加载更早的历史消息 */
-  loadEarlierMessages(): Promise<void>;
+  loadEarlierMessages(options?: { waitForPending?: boolean }): Promise<void>;
 
   /**
    * 设置更新块内容回调函数
@@ -1271,9 +1290,10 @@ export interface ChatStore {
 
   /** 待重试的消息 ID（用于底部面板模型选择重试） */
   modelRetryTarget: string | null;
+  modelRetryFollowingIds?: string[];
 
   /** 设置待重试的消息 ID（点击消息模型名时调用，重试完成后清空） */
-  setModelRetryTarget(messageId: string | null): void;
+  setModelRetryTarget(messageId: string | null, confirmedFollowingIds?: string[]): void;
 
   // ========== 🆕 压缩后上下文水位覆盖（✔️ 运行时状态） ==========
 

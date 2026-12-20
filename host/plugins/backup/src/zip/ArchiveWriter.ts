@@ -1,32 +1,37 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, lstat, mkdir, mkdtemp, open, rename, rm, stat, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { copyFile, lstat, mkdir, mkdtemp, open, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { rustTrim } from '../../../../platform/util/portable.ts';
 import type { ZipCompressionMethod } from '../../../../platform/zip/index.ts';
-import { purgeSoftDeletedRowsFromStagedDb } from '../../repository/zip-trash-purge.ts';
-import { purgeAndCompactFts5 } from '../backup-manager.ts';
+import { cleanPortableDatabase } from '../../repository/zip-trash-purge.ts';
+import { verifyDatabaseAssets } from '../../repository/backup-verify.ts';
+import { resolveExistingBackupFile } from '../backup-manager.ts';
+import { portableReferences } from '../../repository/portable-chat-trash.ts';
+import { sanitizeWebviewSettings } from '../portable-settings.ts';
 import { ioMessage } from '../io.ts';
-import { loadManifest, sha256FileFullAsync, type BackupManifest } from '../manifest.ts';
+import { MAX_MANIFEST_BYTES, indexManifestFiles, isWorkspaceDatabase, loadManifest, sha256FileFullAsync, type BackupManifest } from '../manifest.ts';
 import { formatBackupProgressMessage, resolveBackupLocale } from '../progress-messages.ts';
 import { ENCRYPTED_SECRETS_ENTRY } from '../zip-codes.ts';
-import { ArchiveWriter, allowPath } from '../zip-io.ts';
+import { allowPath } from '../zip-io.ts';
 import {
   MAX_ARCHIVE_FILES,
   MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+  excludePortableTrashAssets,
   isPortableExcludedRelativePath,
+  isPortableExportExcluded,
 } from '../zip-policy.ts';
 import { buildSealedSecretsPayload, type SealedPayload } from './EncryptionStream.ts';
-import { portableManifestBytes, validateArchivePath } from './ManifestValidator.ts';
+import { portableManifestBytes, writeImportableArchive } from './ManifestValidator.ts';
 import {
   MIN_ENCRYPTION_PASSWORD_CHARS,
   archiveIo,
   ensureZipOutputOutsideSource,
-  pathExists,
   removeTempFile,
   sha256Bytes,
   walkExportEntries,
+  writeVerifiedZipFile,
   zipCancelled,
   type WalkEntry,
   type ZipExportOptions,
@@ -49,34 +54,64 @@ async function isSqliteFile(path: string): Promise<boolean> {
   }
 }
 
-async function stageTrashExcludedDatabases(
+const WEBVIEW_SETTINGS = 'persistent/webview_settings.json';
+
+async function portableWebviewCopy(entries: WalkEntry[]): Promise<Buffer | null> {
+  const entry = entries.find(entry => entry.relative === WEBVIEW_SETTINGS && !entry.isDirectory);
+  if (!entry) return null;
+  if (entry.size > MAX_MANIFEST_BYTES) throw new Error('WebView 设置文件过大，请使用加密全量备份');
+  const bytes = await readFile(entry.absolute);
+  if (entry.sha256 && sha256Bytes(bytes) !== entry.sha256.toLowerCase()) {
+    throw new Error(`备份文件 SHA-256 与清单不符: ${entry.relative}`);
+  }
+  const raw = bytes.toString('utf8');
+  const safe = sanitizeWebviewSettings(raw, true);
+  return safe === raw ? null : Buffer.from(safe, 'utf8');
+}
+
+async function stagePortableFiles(
   ctx: Context,
   entries: WalkEntry[],
   manifest: BackupManifest,
+  excludeTrash: boolean,
+  webview: Buffer | null,
 ): Promise<{
   stageDir: string;
   entries: WalkEntry[];
   manifest: BackupManifest;
 } | null> {
-  const dbEntries = entries.filter(
-    entry => !entry.isDirectory && entry.relative.endsWith('.db') && !isPortableExcludedRelativePath(entry.relative),
-  );
-  if (dbEntries.length === 0) return null;
+  const governed = new Set(manifest.files.filter(file => file.database_id || isWorkspaceDatabase(file.path))
+    .map(file => file.path));
+  const dbEntries = entries.filter(entry => !entry.isDirectory && !isPortableExcludedRelativePath(entry.relative)
+    && (entry.relative === 'mistakes.db' || (excludeTrash && governed.has(entry.relative))));
+  if (dbEntries.length === 0 && !webview) return null;
 
   const stageDir = await mkdtemp(join(tmpdir(), 'ds-zip-clean-'));
+  const trashed = new Set<string>();
+  const live = portableReferences();
   const replacements = new Map<string, { absolute: string; size: number; sha256: string }>();
   try {
+    if (webview) {
+      const absolute = join(stageDir, WEBVIEW_SETTINGS);
+      await mkdir(dirname(absolute), { recursive: true });
+      await writeFile(absolute, webview, { mode: 0o600 });
+      replacements.set(WEBVIEW_SETTINGS, { absolute, size: webview.byteLength, sha256: sha256Bytes(webview) });
+    }
+    // Chat owns both VFS references and the mapping to legacy messages in mistakes.db.
+    dbEntries.sort((a, b) => Number(b.relative === 'chat_v2.db') - Number(a.relative === 'chat_v2.db'));
     for (const entry of dbEntries) {
       if (!(await isSqliteFile(entry.absolute))) continue;
       const dest = join(stageDir, entry.relative);
       await mkdir(dirname(dest), { recursive: true });
       await copyFile(entry.absolute, dest);
-      for (const sidecar of ['-wal', '-shm']) {
-        if (await pathExists(`${entry.absolute}${sidecar}`)) {
-          await copyFile(`${entry.absolute}${sidecar}`, `${dest}${sidecar}`);
-        }
+      if (entry.sha256 && await sha256FileFullAsync(dest) !== entry.sha256.toLowerCase()) {
+        throw new Error(`备份文件 SHA-256 与清单不符: ${entry.relative}`);
       }
-      purgeSoftDeletedRowsFromStagedDb(dest, purgeAndCompactFts5);
+      // Online backup snapshots are self-contained. Unlisted WAL files must never be replayed.
+      const excluded = cleanPortableDatabase(dest, entry.relative === 'mistakes.db', excludeTrash, live);
+      if (entry.relative === 'vfs.db' || entry.relative === 'chat_v2.db' || entry.relative === 'mistakes.db') {
+        for (const path of excluded) trashed.add(path);
+      }
       for (const sidecar of ['-wal', '-shm']) {
         await unlink(`${dest}${sidecar}`).catch(() => undefined);
       }
@@ -96,24 +131,21 @@ async function stageTrashExcludedDatabases(
       file.sha256 = rep.sha256;
     }
     if (nextManifest.coverage) {
+      const files = indexManifestFiles(nextManifest);
       for (const domain of Object.values(nextManifest.coverage.domains)) {
         if (domain.paths.some(path => replacements.has(path))) {
-          domain.total_size = domain.paths.reduce((sum, path) => {
-            const rep = replacements.get(path);
-            if (rep) return sum + rep.size;
-            const file = nextManifest.files.find(candidate => candidate.path === path);
-            return sum + (file?.size ?? 0);
-          }, 0);
+          domain.total_size = domain.paths.reduce((sum, path) => sum + (files.get(path)?.size ?? 0), 0);
         }
       }
     }
-    const nextEntries = entries.map(entry => {
+    const removed = excludePortableTrashAssets(nextManifest, trashed, live.assets);
+    const nextEntries = entries.filter(entry => !removed.has(entry.relative)).map(entry => {
       const rep = replacements.get(entry.relative);
-      return rep ? { ...entry, absolute: rep.absolute, size: rep.size } : entry;
+      return rep ? { ...entry, ...rep } : entry;
     });
     return { stageDir, entries: nextEntries, manifest: nextManifest };
   } catch (error) {
-    ctx.logger('backup').warn(`清理未加密 ZIP 回收站数据时回退清理临时目录: ${ioMessage(error)}`);
+    ctx.logger('backup').warn(`处理未加密 ZIP 数据库副本失败: ${ioMessage(error)}`);
     await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
@@ -139,7 +171,7 @@ export async function exportBackupToZip(
   if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
     throw new Error('备份路径必须是普通目录，不能是文件或符号链接');
   }
-  if (options.compressionLevel > 9) {
+  if (!Number.isInteger(options.compressionLevel) || options.compressionLevel < 0 || options.compressionLevel > 9) {
     throw new Error(`Invalid compression level: ${options.compressionLevel} (must be 0-9)`);
   }
   if (isCancelled()) throw zipCancelled('导出');
@@ -161,7 +193,30 @@ export async function exportBackupToZip(
     if (options.sealFullArchive === true && encryptionPassword === null) {
       throw new Error('[E_CLOUD_ENCRYPTION_PASSWORD_REQUIRED] 全量加密导出必须提供非空备份密码');
     }
-    const sealFullArchive = Boolean(encryptionPassword !== null && options.sealFullArchive);
+    let sourceManifest = loadManifest(join(backupDir, 'manifest.json'));
+    // Older internal callers only asked to seal the key directory. A database or a
+    // private attachment would then either leak or be lost during portable filtering.
+    const walked = await walkExportEntries(backupDir, sourceManifest);
+    const webview = options.sealFullArchive ? null : await portableWebviewCopy(walked);
+    const sealFullArchive = encryptionPassword !== null && (options.sealFullArchive === true || webview !== null
+      || sourceManifest.files.some(file => file.path === 'mistakes.db' || (!isPortableExcludedRelativePath(file.path) && isPortableExportExcluded(file.path)))
+      || sourceManifest.assets?.files.some(asset =>
+        isPortableExportExcluded(asset.relative_path) || isPortableExportExcluded(asset.original_path)) === true);
+    if (sealFullArchive && sourceManifest.snapshot_kind === 'full') {
+      // Older snapshots can have valid checksums while omitting referenced
+      // files. Check the frozen references before publishing a recovery ZIP.
+      // The archive writer already hashes each file as it streams it.
+      for (const file of sourceManifest.files) {
+        const name = file.database_id;
+        if (name !== 'vfs' && name !== 'chat_v2' && name !== 'mistakes') continue;
+        if (isCancelled()) throw zipCancelled('导出');
+        const db = ctx.storage.openFile(join(backupDir, file.path), {
+          label: `zip-source:${name}`, profile: { readonly: true }, createParentDirs: false,
+        });
+        try { verifyDatabaseAssets(db, sourceManifest, name, ctx.storage, relative => resolveExistingBackupFile(backupDir, relative)); }
+        finally { ctx.storage.close(db); }
+      }
+    }
     if (encryptionPassword !== null) {
       onProgress({
         phase: 'seal',
@@ -185,11 +240,9 @@ export async function exportBackupToZip(
       currentFile: null,
       message: formatBackupProgressMessage(locale, 'zip.export.precheck_portable'),
     });
-    let sourceManifest = loadManifest(join(backupDir, 'manifest.json'));
-    const walked = await walkExportEntries(backupDir);
     let entries = sealFullArchive ? walked.filter(entry => entry.relative === 'manifest.json') : walked;
-    if (encryptionPassword === null && options.excludeTrash === true) {
-      const staged = await stageTrashExcludedDatabases(ctx, entries, sourceManifest);
+    if (encryptionPassword === null) {
+      const staged = await stagePortableFiles(ctx, entries, sourceManifest, options.excludeTrash === true, webview);
       if (staged) {
         stagedCleanDir = staged.stageDir;
         revokes.push(await allowPath(io.files, stagedCleanDir));
@@ -233,118 +286,109 @@ export async function exportBackupToZip(
 
     const compression: ZipCompressionMethod = options.compressionLevel === 0 ? 'stored' : 'deflated';
     const tempPath = join(dirname(zipPath), `.${basename(zipPath)}.${randomUUID()}.tmp`);
-    const writer = await ArchiveWriter.create(io, tempPath);
-    const checksums: Array<[string, string]> = [];
     let totalSize = 0n;
     let fileCount = 0;
     let processed = 0;
-    const progressFor = (): number => 10 + (processed / Math.max(1, totalEntries)) * 80;
+    let compressedSize: number;
+    let zipChecksum: string;
     try {
-      for (const entry of entries) {
-        if (isCancelled()) throw zipCancelled('导出');
-        if (entry.isDirectory) {
-          await writer.addDirectory(entry.relative);
+      await writeImportableArchive(ctx, io, tempPath, async (writer, stored) => {
+        totalSize = 0n;
+        fileCount = 0;
+        const checksums: Array<[string, string]> = [];
+        processed = 0;
+        const progressFor = (): number => 10 + (processed / Math.max(1, totalEntries)) * 80;
+        for (const entry of entries) {
+          if (isCancelled()) throw zipCancelled('导出');
+          if (entry.isDirectory) {
+            await writer.addDirectory(entry.relative);
+            processed += 1;
+            continue;
+          }
+          const isManifest = entry.relative === 'manifest.json';
+          const size = isManifest ? manifestBytes.length : entry.size;
+          totalSize += BigInt(size);
+          fileCount += 1;
+          if (isManifest) {
+            await writer.addBuffer(entry.relative, manifestBytes, { compression: stored.has(entry.relative) ? 'stored' : compression });
+            if (options.includeChecksums) checksums.push([entry.relative, sha256Bytes(manifestBytes)]);
+          } else {
+            const digest = await writeVerifiedZipFile(
+              writer, entry, stored.has(entry.relative) ? 'stored' : compression, isCancelled,
+            );
+            if (options.includeChecksums) checksums.push([entry.relative, digest]);
+          }
           processed += 1;
-          continue;
-        }
-        const isManifest = entry.relative === 'manifest.json';
-        const size = isManifest ? manifestBytes.length : entry.size;
-        totalSize += BigInt(size);
-        fileCount += 1;
-        if (isManifest) {
-          await writer.addBuffer(entry.relative, manifestBytes, { compression });
-          if (options.includeChecksums) checksums.push([entry.relative, sha256Bytes(manifestBytes)]);
-        } else {
-          const current = await lstat(entry.absolute);
-          if (current.isSymbolicLink() || !current.isFile()) {
-            throw new Error(`导出文件在读取前变为非常规条目: ${entry.absolute}`);
-          }
-          const hash = options.includeChecksums ? createHash('sha256') : null;
-          const written = await writer.addFile(entry.relative, entry.absolute, {
-            compression,
-            verifyOpened: (openedSize, isFile) => {
-              if (!isFile || openedSize !== entry.size) {
-                throw new Error(`导出文件在打开期间发生变化: ${entry.absolute}`);
-              }
-            },
-            ...(hash === null ? {} : { onData: (chunk: Uint8Array) => { hash.update(chunk); } }),
+          if (!stored.size) onProgress({
+            phase: 'compress',
+            progress: progressFor(),
+            processedFiles: processed,
+            totalFiles: totalEntries,
+            currentFile: entry.relative,
+            message: formatBackupProgressMessage(locale, 'zip.export.compressing_entry', {
+              entry: entry.relative,
+              processed,
+              total: totalEntries,
+            }),
           });
-          if (written.size !== entry.size) {
-            throw new Error(`导出文件读取大小变化: ${entry.absolute} expected=${entry.size}, actual=${written.size}`);
+        }
+
+        if (sealed) {
+          if (isCancelled()) throw zipCancelled('导出');
+          const written = await writer.addFile(ENCRYPTED_SECRETS_ENTRY, sealed.payloadPath, { compression: 'stored' });
+          if (written.size !== sealed.entry.size) {
+            throw new Error(`密封载荷写入大小不一致: expected=${sealed.entry.size}, actual=${written.size}`);
           }
-          if (hash !== null) checksums.push([entry.relative, hash.digest('hex')]);
+          totalSize += BigInt(sealed.entry.size);
+          fileCount += 1;
+          if (options.includeChecksums) checksums.push([ENCRYPTED_SECRETS_ENTRY, sealed.entry.sha256]);
+          processed += 1;
+          if (!stored.size) onProgress({
+            phase: 'compress',
+            progress: progressFor(),
+            processedFiles: processed,
+            totalFiles: totalEntries,
+            currentFile: ENCRYPTED_SECRETS_ENTRY,
+            message: formatBackupProgressMessage(locale, 'zip.export.sealed_payload_written'),
+          });
         }
-        processed += 1;
-        onProgress({
-          phase: 'compress',
-          progress: progressFor(),
-          processedFiles: processed,
-          totalFiles: totalEntries,
-          currentFile: entry.relative,
-          message: formatBackupProgressMessage(locale, 'zip.export.compressing_entry', {
-            entry: entry.relative,
-            processed,
-            total: totalEntries,
-          }),
-        });
-      }
 
-      if (sealed) {
+        if (options.includeChecksums && checksums.length > 0) {
+          const content = checksums.map(([path, hash]) => `${hash}  ${path}`).join('\n');
+          await writer.addBuffer('checksums.sha256', content, { compression: stored.has('checksums.sha256') ? 'stored' : compression });
+          fileCount += 1;
+          processed += 1;
+        }
         if (isCancelled()) throw zipCancelled('导出');
-        const written = await writer.addFile(ENCRYPTED_SECRETS_ENTRY, sealed.payloadPath, { compression: 'stored' });
-        if (written.size !== sealed.entry.size) {
-          throw new Error(`密封载荷写入大小不一致: expected=${sealed.entry.size}, actual=${written.size}`);
-        }
-        totalSize += BigInt(sealed.entry.size);
-        fileCount += 1;
-        if (options.includeChecksums) checksums.push([ENCRYPTED_SECRETS_ENTRY, sealed.entry.sha256]);
-        processed += 1;
-        onProgress({
-          phase: 'compress',
-          progress: progressFor(),
+
+        if (!stored.size) onProgress({
+          phase: 'finalize',
+          progress: 90,
           processedFiles: processed,
           totalFiles: totalEntries,
-          currentFile: ENCRYPTED_SECRETS_ENTRY,
-          message: formatBackupProgressMessage(locale, 'zip.export.sealed_payload_written'),
+          currentFile: null,
+          message: formatBackupProgressMessage(locale, 'zip.export.publishing'),
         });
-      }
-
-      if (options.includeChecksums && checksums.length > 0) {
-        const content = checksums.map(([path, hash]) => `${hash}  ${path}`).join('\n');
-        await writer.addBuffer('checksums.sha256', content, { compression });
-        fileCount += 1;
-        processed += 1;
-      }
+      });
       if (isCancelled()) throw zipCancelled('导出');
-
       onProgress({
         phase: 'finalize',
-        progress: 90,
+        progress: 95,
         processedFiles: processed,
         totalFiles: totalEntries,
         currentFile: null,
-        message: formatBackupProgressMessage(locale, 'zip.export.publishing'),
+        message: formatBackupProgressMessage(locale, 'zip.export.computing_checksum'),
       });
-      await writer.finish({ sync: true });
-      await validateArchivePath(io, tempPath);
+      compressedSize = (await stat(tempPath)).size;
+      zipChecksum = await sha256FileFullAsync(tempPath);
       if (isCancelled()) throw zipCancelled('导出');
+      options.beforePublish?.();
       await rename(tempPath, zipPath);
     } catch (error) {
-      await writer.abort();
       await removeTempFile(ctx, tempPath);
       throw error;
     }
 
-    onProgress({
-      phase: 'finalize',
-      progress: 95,
-      processedFiles: processed,
-      totalFiles: totalEntries,
-      currentFile: null,
-      message: formatBackupProgressMessage(locale, 'zip.export.computing_checksum'),
-    });
-    const compressedSize = (await stat(zipPath)).size;
-    const zipChecksum = await sha256FileFullAsync(zipPath);
     const durationMs = Math.trunc(performance.now() - start);
 
     if (options.deleteSourceOnSuccess) {

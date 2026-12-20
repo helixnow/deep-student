@@ -36,10 +36,6 @@ function localRolloverStartMs(dateKey: string, rolloverHour: number): number {
   return new Date(year!, month! - 1, day!, Math.min(23, Math.max(0, Math.trunc(rolloverHour))), 0, 0, 0).getTime();
 }
 
-export type FsrsReviewStatisticsWithLearning = FsrsReviewStatistics & {
-  learningReviewsToday: number;
-};
-
 /** 日志聚合与卡片分布分开。记忆概览不需要再扫描状态构成、到期预测和全库分布。 */
 function aggregateReviewLogs(
   rt: ReviewRuntime, nowMs: number, todayKey: string, rolloverHour: number, days: number, trialV7: boolean,
@@ -128,7 +124,7 @@ function aggregateReviewLogs(
 
 export function getReviewStatistics(
   rt: ReviewRuntime, daysInput: number | null, trialV7 = false,
-): FsrsReviewStatisticsWithLearning {
+): FsrsReviewStatistics {
   const days = Math.min(730, Math.max(7, Math.trunc(daysInput ?? 365)));
   const nowMs = utcNow().ms;
   const config = repo.loadSchedulerConfig(rt.db, DEFAULT_DECK_ID, rt.warn);

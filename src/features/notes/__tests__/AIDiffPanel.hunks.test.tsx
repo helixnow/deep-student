@@ -4,7 +4,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import i18next from 'i18next';
 import type { FullDocumentApi } from '../fullDocument';
 import { aiReviewSessionKey, storeAIReviewSession } from '../aiReviewModel';
-import { getNoteAIEditControl } from '../aiEditControlRegistry';
+import { getNoteAIEditControl } from '@/shared/notes/aiEditControlRegistry';
 import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
 import { NotesReviewCheckinBanner } from '../components/NotesReviewCheckinBanner';
 import { useAIReview } from '../aiReview';

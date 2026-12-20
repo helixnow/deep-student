@@ -51,6 +51,8 @@ import {
   reviewIntervalLabels,
   type ReviewRatingKey,
 } from '@/components/review/reviewRatingPreview';
+import { getErrorMessage } from '@/utils/errorUtils';
+import { controlOwnsActivation } from '@/utils/keyboard';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
@@ -188,7 +190,7 @@ const ReviewOptionList: React.FC<{
       const key = normalizeOptionKey(option.key);
       const isSelected = selected.includes(key);
       const isCorrect = revealed && correctKeys.has(key);
-      const isWrongPick = revealed && isSelected && !correctKeys.has(key);
+      const isWrongPick = revealed && correctKeys.size > 0 && isSelected && !isCorrect;
       return (
         <li key={option.key}>
           <DsButton
@@ -202,7 +204,7 @@ const ReviewOptionList: React.FC<{
             className={cn(
               '!h-auto flex w-full items-start !justify-start gap-2 !whitespace-normal rounded-md border px-3 py-2 text-left text-sm font-normal transition-colors',
               !revealed && 'cursor-pointer hover:bg-[var(--interactive-hover)]',
-              revealed && 'cursor-default disabled:opacity-100',
+              revealed && 'disabled:!cursor-default disabled:!opacity-100',
               isCorrect
                 ? 'border-success/40 bg-success/5'
                 : isWrongPick
@@ -217,6 +219,7 @@ const ReviewOptionList: React.FC<{
               <MarkdownRenderer content={option.content} />
             </div>
             {isCorrect && <CheckCircle size={16} weight="fill" className="mt-0.5 shrink-0 text-success" aria-label={correctLabel} />}
+            {isWrongPick && <X size={16} weight="bold" className="mt-0.5 shrink-0 text-destructive" aria-hidden="true" />}
           </DsButton>
         </li>
       );
@@ -427,6 +430,19 @@ const CompletionStats: React.FC<CompletionStatsProps> = ({
     };
   }, [stats.accuracy, t]);
 
+  if (stats.completed === 0) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3 p-4 text-center">
+        <SkipForward size={32} className="text-muted-foreground" aria-hidden="true" />
+        <h2 className="text-lg font-semibold">{t('review:complete.noneRated')}</h2>
+        <p className="max-w-md text-sm text-muted-foreground">{t('review:complete.allSkipped')}</p>
+        <DsButton onClick={onClose} className="mt-2 min-h-11">
+          {t('review:complete.finish')}
+        </DsButton>
+      </div>
+    );
+  }
+
   return (
     <div className="ui-rise-in flex h-full min-h-0 flex-col items-center justify-center p-4 text-center">
       {/* 组件私有描画动画（无新增依赖 / 文件；reduced-motion 降级为直接终态） */}
@@ -593,6 +609,11 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
   const [questionImageUrls, setQuestionImageUrls] = useState<Record<string, string>>({});
   const loadedQuestionIdRef = useRef<string | null>(null);
   const currentQuestion = currentItem?.question;
+  const [reviewConflict, setReviewConflict] = useState<{
+    item: NonNullable<typeof currentItem>;
+    status: 'changed' | 'loading' | 'unavailable' | 'retry';
+  } | null>(null);
+  const conflictStatus = reviewConflict?.item === currentItem ? reviewConflict?.status : undefined;
   const currentItemKey = currentItem && currentQuestion
     ? `${session.startTime ?? 0}:${session.currentIndex}:${currentQuestion.id}`
     : null;
@@ -679,14 +700,15 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
   // 重置作答草稿与已翻面键
   useEffect(() => {
     setRevealedItemKey(null);
+    setReviewConflict(null);
     setSelectedKeys([]);
     setDraftAnswer('');
-  }, [session.currentIndex, session.startTime]);
+  }, [session.currentIndex, session.startTime, currentItem]);
 
   // 处理评分
   const handleRate = useCallback(
     async (quality: ReviewQuality) => {
-      if (isProcessing || !currentItem || ratingInFlightRef.current) return;
+      if (conflictStatus || isProcessing || !currentItem || ratingInFlightRef.current) return;
       ratingInFlightRef.current = true;
 
       try {
@@ -696,7 +718,10 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
         const latestSession = useReviewPlanStore.getState().session;
 
         // 检查是否完成
-        if (latestSession.currentIndex >= latestSession.queue.length) {
+        if (latestSession.isActive && latestSession.startTime === session.startTime &&
+          latestSession.completedCount === session.completedCount + 1 &&
+          latestSession.results[session.completedCount]?.planId === currentItem.plan.id &&
+          latestSession.currentIndex >= latestSession.queue.length) {
           const finalStats: SessionStats = {
             completed: latestSession.completedCount,
             correct: latestSession.correctCount,
@@ -712,6 +737,11 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
           onComplete?.(finalStats);
         }
       } catch (err: unknown) {
+        if (useReviewPlanStore.getState().getCurrentItem() !== currentItem) return;
+        if (getErrorMessage(err).includes('REVIEW_CONFLICT')) {
+          setReviewConflict({ item: currentItem, status: 'changed' });
+          return;
+        }
         console.error('Failed to submit review:', err);
         showGlobalNotification(
           'error',
@@ -724,8 +754,23 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
         ratingInFlightRef.current = false;
       }
     },
-    [isProcessing, currentItem, submitReview, userAnswer, elapsedTime, onComplete, t]
+    [conflictStatus, isProcessing, currentItem, session.startTime, session.completedCount, submitReview, userAnswer, elapsedTime, onComplete, t]
   );
+
+  const handleReload = async () => {
+    if (!currentItem || conflictStatus === 'loading') return;
+    setReviewConflict({ item: currentItem, status: 'loading' });
+    try {
+      const refreshed = await useReviewPlanStore.getState().reloadCurrentReview();
+      if (!refreshed && useReviewPlanStore.getState().getCurrentItem() === currentItem) {
+        setReviewConflict({ item: currentItem, status: 'unavailable' });
+      }
+    } catch {
+      if (useReviewPlanStore.getState().getCurrentItem() === currentItem) {
+        setReviewConflict({ item: currentItem, status: 'retry' });
+      }
+    }
+  };
 
   // 处理跳过
   const handleSkip = useCallback(() => {
@@ -735,10 +780,10 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
   // 键盘流：空格/回车翻面，1-4 评分，→ 跳过
   // ★ 多窗口隔离：会话属于其他题目集、或宿主窗口非激活时不注册全局键盘监听，避免按键互扰
   const handleKeyDown = useCallback((event: Event) => {
-    if (!session.isActive || !currentItem || belongsToOtherExam || isActive === false) return;
+    if (!session.isActive || !currentItem || conflictStatus || belongsToOtherExam || isActive === false) return;
     const e = event as KeyboardEvent;
     // 输入法组合中、长按重复、或带修饰键（Ctrl/Meta/Alt）时不拦截
-    if (e.defaultPrevented || e.repeat || isComposingKeyEvent(e)) return;
+    if (e.defaultPrevented || e.repeat || isComposingKeyEvent(e) || controlOwnsActivation(e)) return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     // 焦点或事件目标在 <input> / <textarea> / [contenteditable="true"] 等可编辑控件内时自动屏蔽
     if (
@@ -778,7 +823,7 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
       e.preventDefault();
       void handleRate(suggestedQuality ?? REVIEW_RATING_QUALITY.good);
     }
-  }, [session.isActive, currentItem, showAnswer, revealAnswer, handleRate, handleSkip, belongsToOtherExam, isActive, choiceOptions, toggleOption, suggestedQuality]);
+  }, [session.isActive, currentItem, conflictStatus, showAnswer, revealAnswer, handleRate, handleSkip, belongsToOtherExam, isActive, choiceOptions, toggleOption, suggestedQuality]);
 
   useEventRegistry(
     session.isActive && currentItem && !belongsToOtherExam && isActive !== false
@@ -1163,7 +1208,25 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
 
       {/* 底部操作区（清晰主次层级 + 移动端手势导航安全区） */}
       <div className="flex-shrink-0 border-t border-border/45 bg-[color:var(--surface-elevated)]/65 px-4 py-3 pb-[calc(0.875rem+var(--mobile-safe-area-bottom,0px))]">
-        {!showAnswer ? (
+        {conflictStatus ? (
+          <div className="mx-auto flex max-w-2xl flex-wrap items-center justify-end gap-3">
+            <p role="alert" className="min-w-48 flex-1 text-sm leading-relaxed">
+              {conflictStatus === 'unavailable'
+                ? t('review:session.noLongerAvailable')
+                : conflictStatus === 'retry'
+                  ? t('review:session.reloadFailed')
+                  : t('review:session.changedWhileOpen')}
+            </p>
+            <div className="flex items-center gap-2">
+              <DsButton variant="ghost" className="min-h-11" onClick={handleSkip}>
+                {t('review:session.skipChanged')}
+              </DsButton>
+              <DsButton className="min-h-11" disabled={conflictStatus === 'loading'} onClick={handleReload}>
+                {t('review:session.reloadCurrent')}
+              </DsButton>
+            </div>
+          </div>
+        ) : !showAnswer ? (
           /* 显示答案主操作 + 跳过次操作 */
           <div className="mx-auto flex max-w-2xl items-center gap-3">
             <DsButton

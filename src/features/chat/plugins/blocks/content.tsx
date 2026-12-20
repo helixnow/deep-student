@@ -18,6 +18,7 @@ import { extractSourcesFromMessageBlocks, resolveCitationSource as resolveSource
 import { useStableSourceBlocks } from '../../components/panels/useStableSourceBlocks';
 import type { UnifiedSourceBundle, UnifiedSourceItem } from '../../components/panels/sourceTypes';
 import type { CitationImageInfo } from '../../components/renderers/MarkdownRenderer';
+import { sanitizeDanglingMarkdown } from '../../components/renderers/sanitizeDanglingMarkdown';
 import { maskSecrets, shouldMaskUserContent } from '../../utils/secretMask';
 
 // ============================================================================
@@ -46,6 +47,7 @@ type ContentBlockBaseProps = Pick<BlockComponentProps, 'block' | 'isStreaming'> 
   onToggleSecrets?: () => void;
   /** 是否为用户消息（用于禁用原始 HTML 解析并保留字面文本） */
   isUserMessage?: boolean;
+  messageShowsStop?: boolean;
 };
 
 /**
@@ -109,15 +111,22 @@ const ContentBlockBase: React.FC<ContentBlockBaseProps> = ({
   secretsRevealed,
   onToggleSecrets,
   isUserMessage,
+  messageShowsStop,
 }) => {
   const { t } = useTranslation('chatV2');
   const content = block.content || '';
   // 命中脱敏时用 masked 文本（默认）或原文（用户点「显示原文」后）渲染；
   // 用户消息再做一层非代码块 HTML 标签转义，保证字面可见且绝不触发真实 DOM 资源加载。
   const rawDisplayContent = maskedContent ?? content;
-  const displayContent = isUserMessage
-    ? escapeHtmlTagsInUserMarkdown(rawDisplayContent)
-    : rawDisplayContent;
+  const displayContent = useMemo(() => {
+    if (isUserMessage) return escapeHtmlTagsInUserMarkdown(rawDisplayContent);
+    // Keep partial formatting on Stop, without altering the continuation source
+    // or hiding an unfinished link whose remaining tokens may never arrive.
+    if (block.aborted && !isStreaming) {
+      return sanitizeDanglingMarkdown(rawDisplayContent, { preservePartialLinks: true }).text;
+    }
+    return rawDisplayContent;
+  }, [rawDisplayContent, block.aborted, isStreaming, isUserMessage]);
   const showSecretNotice = (hiddenSecretCount ?? 0) > 0 && onToggleSecrets != null;
 
   // P2-5：不再在这里额外挂 makeCitationRemarkPlugin。
@@ -148,7 +157,7 @@ const ContentBlockBase: React.FC<ContentBlockBaseProps> = ({
         blockId={block.id}
         messageId={block.messageId}
       />
-      {block.aborted && !isStreaming && !isUserMessage && (
+      {block.aborted && !isStreaming && !isUserMessage && !messageShowsStop && (
         <p
           data-testid="content-block-aborted-notice"
           className="mt-2 text-xs text-muted-foreground/75 select-none"
@@ -336,6 +345,7 @@ const ContentBlockWithStore: React.FC<BlockComponentProps> = ({ block, isStreami
         secretsRevealed={secretsRevealed}
         onToggleSecrets={hiddenSecretCount > 0 ? toggleSecrets : undefined}
         isUserMessage={message?.role === 'user'}
+        messageShowsStop={message?.role === 'assistant' && !message.variants?.length}
       />
     </CitationSourceContext.Provider>
   );

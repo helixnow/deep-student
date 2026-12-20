@@ -57,7 +57,8 @@ export interface StoreCallbacks {
     content: string,
     attachments: AttachmentMeta[] | undefined,
     userMessageId: string,
-    assistantMessageId: string
+    assistantMessageId: string,
+    queuedRefs?: ContextRef[]
   ) => Promise<void>) | null;
 
   /** 系统唤醒回调：只创建助手消息，唤醒内容不写入用户历史 */
@@ -179,6 +180,8 @@ export interface ChatStoreState extends StoreCallbacks {
 
   /** 会话状态 */
   sessionStatus: SessionStatus;
+  /** 本轮真实终态，避免回滚后把旧回答误报为成功。 */
+  lastStreamOutcome?: 'success' | 'error' | 'cancelled';
 
   /**
    * 🔧 性能优化：标记会话数据是否已从后端加载
@@ -226,6 +229,7 @@ export interface ChatStoreState extends StoreCallbacks {
 
   /** 待重试的消息 ID（用于底部面板模型选择重试） */
   modelRetryTarget: string | null;
+  modelRetryFollowingIds?: string[];
 
   // ========== 🆕 压缩后上下文水位覆盖（✔️ 运行时状态） ==========
 
@@ -243,13 +247,14 @@ export interface ChatStoreState extends StoreCallbacks {
   messageOperationLock: {
     messageId: string;
     operation: 'retry' | 'edit' | 'delete' | 'resend';
+    expectedFollowingIds?: string[];
   } | null;
 
   // ========== 🆕 上下文引用（✔️ 持久化） ==========
 
   /** 待发送的上下文引用列表（只存引用，不存内容） */
   pendingContextRefs: ContextRef[];
-  /** pendingContextRefs 是否被用户在当前轮编辑中显式修改过（用于 editAndResend 三态语义） */
+  /** 当前草稿引用是否被用户显式修改过（包括全部移除） */
   pendingContextRefsDirty: boolean;
 
   // ========== 🆕 阻塞交互状态（✔️ 运行时状态） ==========
@@ -260,8 +265,11 @@ export interface ChatStoreState extends StoreCallbacks {
   /** 待处理的工具审批请求（兼容旧字段） */
   pendingApprovalRequest: ChatStore['pendingApprovalRequest'];
 
-  // Pending message queue (in-memory, per-session, not persisted)
+  // Only the in-memory FIFO can auto-send. Reloaded items are manual drafts.
   queuedMessages: QueuedMessage[];
+  preparingQueuedMessage: QueuedMessage | null;
+  unsentDrafts: QueuedMessage[];
+  queueDraftSaveFailed: boolean;
   dequeuing: boolean;
 
   // ========== 🆕 Skills 系统（✔️ 运行时状态） ==========
@@ -358,6 +366,9 @@ export function createInitialState(sessionId: string, title?: string, descriptio
     pendingBlockingInteraction: null, // 🆕 阻塞交互初始为 null
     pendingApprovalRequest: null, // 🆕 兼容旧字段初始为 null
     queuedMessages: [],
+    preparingQueuedMessage: null,
+    unsentDrafts: [],
+    queueDraftSaveFailed: false,
     dequeuing: false,
     activeSkillIds: [], // 🆕 Skills 系统：当前激活的 Skill ID 列表（支持多选）
     skillStateJson: null,

@@ -5,7 +5,8 @@ import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { render } from '@testing-library/react';
 import type { AnkiLibraryCard } from '@/types';
-import { CardMathText, renderAnkiCardPreviewHtml, renderCardPreviewMathHtml } from '../../cardMathPreview';
+import { CardMathText, renderAnkiCardPreviewHtml, renderCardPreviewMathHtml, summarizeCardMedia } from '../../cardMathPreview';
+import { cardDisplayFront } from '../../cardDisplay';
 import { LibraryCardRow } from '../LibraryCardRow';
 
 vi.mock('@/hooks/useAnkiTemplateLoader', () => ({
@@ -17,6 +18,40 @@ vi.mock('@/components/anki/AnkiCardPreviewPanel', () => ({
 vi.mock('@/utils/lazyStyles', () => ({ ensureKatexStyles: vi.fn() }));
 
 describe('renderCardPreviewMathHtml', () => {
+  it.each([true, false])('keeps numeric percentages in the visual and accessible formula (inline=%s)', (inline) => {
+    for (const text of ['漏报率 $15/50=0.30=30%$', '<b>漏报率</b> $15/50=0.30=30\\%$']) {
+      const root = document.createElement('div');
+      root.innerHTML = renderAnkiCardPreviewHtml(text, { inline })!;
+      root.querySelector('annotation')?.remove();
+      expect(root.querySelector('.katex-html')?.textContent).toBe('15/50=0.30=30%');
+      expect(root.querySelector('math')?.textContent).toBe('15/50=0.30=30%');
+    }
+  });
+
+  it.each([true, false])('formats study text safely, including bold equations (inline=%s)', (inline) => {
+    const html = renderAnkiCardPreviewHtml('先找**分母**：**$20/200$**。`a**b**c`', { inline })!;
+    const root = document.createElement('div');
+    root.innerHTML = html;
+    expect(root.querySelector('strong')?.textContent).toBe('分母');
+    expect(root.querySelector('strong math')).not.toBeNull();
+    expect(root.querySelector('code')?.textContent).toBe('a**b**c');
+    expect(renderAnkiCardPreviewHtml('<code>**literal**</code>', { inline })).toContain('**literal**');
+    expect(renderAnkiCardPreviewHtml('**&lt;strong&gt;**', { inline })).toBe('<strong>&lt;strong&gt;</strong>');
+  });
+
+  it('keeps the active cloze hidden and counts filenames containing spaces once across APKG media and fields', () => {
+    const card = {
+      front: '光反应生成{{c1::ATP}}和{{c2::NADPH}}<img src="呼吸 光.png" alt="呼吸 光.png">',
+      back: '产物 [sound:光 反应.wav]',
+      extra_fields: { AnkiCardOrd: '1' },
+      images: ['/deep-student/anki_media/呼吸%20光.png', '/deep-student/anki_media/光 反应.wav'],
+    };
+    expect(summarizeCardMedia(card)).toEqual({ imageCount: 1, audioCount: 1 });
+    expect(renderAnkiCardPreviewHtml(cardDisplayFront(card), { inline: true })).toBe('光反应生成ATP和[…]');
+    expect(renderAnkiCardPreviewHtml(card.back, { inline: true })).toBe('产物');
+    expect(renderAnkiCardPreviewHtml(cardDisplayFront(card))).toBe('光反应生成ATP和[…][图片]');
+  });
+
   it('strips Anki document metadata and code wrappers while keeping the card text and math', () => {
     const front = '<!DOCTYPE html><!--metadata--><link href="neetcode.css" rel="stylesheet">'
       + '<head><style>.card { color: red; }</style><meta name="author"></head>'
@@ -146,9 +181,9 @@ describe('LibraryCardRow preview', () => {
     suspended: false,
   } as unknown as AnkiLibraryCard;
 
-  it('renders KaTeX in the front/back one-line previews instead of raw TeX', () => {
+  function renderRow(card: AnkiLibraryCard) {
     const noop = () => {};
-    const { container } = render(
+    return render(
       <ul>
         <LibraryCardRow
           card={card}
@@ -173,6 +208,29 @@ describe('LibraryCardRow preview', () => {
         />
       </ul>,
     );
+  }
+
+  it('shows the existing footnote heading before a shared question without changing either card face', () => {
+    const question = '志愿队抽查 600 次借阅记录，如何确定分母？';
+    const { container } = renderRow({
+      ...card, template_id: 'design-footnote',
+      extra_fields: { Source: '漏报率', Question: question, Answer: '全部真实逾期借阅' },
+    });
+    expect(container.querySelector('.wb-fc-row-front')?.textContent).toBe(`漏报率 · ${question}`);
+    expect(container.querySelector('.wb-fc-row-back')?.textContent).toBe('全部真实逾期借阅');
+  });
+
+  it('keeps cloze headings masked and omits duplicate titles and unrelated source metadata', () => {
+    const { container } = renderRow({ ...card, fields: { Header: '核对{{c1::分母}}', Question: '这道题求什么？' } });
+    expect(container.querySelector('.fc-lib-row-heading')?.textContent).toBe('核对[…]');
+    const duplicate = renderRow({ ...card, fields: { Title: '漏报率', Question: '漏报率怎么算？' } });
+    expect(duplicate.container.querySelector('.fc-lib-row-heading')).toBeNull();
+    const plain = renderRow({ ...card, fields: { Source: '章节出处', Question: '何时到期？' } });
+    expect(plain.container.querySelector('.wb-fc-row-front')?.textContent).toBe('何时到期？');
+  });
+
+  it('renders KaTeX in the front/back previews instead of raw TeX', () => {
+    const { container } = renderRow(card);
     const front = container.querySelector('.wb-fc-row-front')!;
     const back = container.querySelector('.wb-fc-row-back')!;
     expect(front.querySelector('.katex')).not.toBeNull();

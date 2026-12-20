@@ -17,6 +17,7 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
+import { ApprovalTargetDetails } from './ApprovalTargetDetails';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 
@@ -122,11 +123,12 @@ export const InlineExternalTurnCard: React.FC<InlineExternalTurnCardProps> = ({
     if (!thread.pendingApproval || approvalSubmitting) return;
     setApprovalSubmitting(true);
     try {
-      await respondApproval({
+      const delivered = await respondApproval({
         threadId: thread.threadId,
         requestId: thread.pendingApproval.requestId,
         decision,
       });
+      if (!delivered) showGlobalNotification('error', t('agentMesh:approvalBar.notDelivered'));
     } catch (err) {
       showGlobalNotification('error', await resolveErrorMessage(err));
     } finally {
@@ -386,37 +388,27 @@ export const InlineExternalTurnCard: React.FC<InlineExternalTurnCardProps> = ({
           data-testid="external-turn-approval-bar"
           className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/35 bg-warning/10 px-3 py-2"
         >
-          <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="min-w-0 flex-[1_1_12rem] space-y-0.5">
             <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
               <ShieldWarning size={14} className="shrink-0 text-warning" weight="duotone" />
-              <span>
+              <span className="min-w-0 [overflow-wrap:anywhere]">
                 {t('agentMesh:inlineCard.approvalTitle', {
                   tool: thread.pendingApproval.toolName,
                   defaultValue: '请求执行 {{tool}}',
                 })}
               </span>
             </div>
-            {(thread.pendingApproval.targetPath || thread.pendingApproval.command) && (
-              <div className="truncate font-mono text-2xs text-muted-foreground">
-                {t('agentMesh:inlineCard.approvalTarget', {
-                  target:
-                    thread.pendingApproval.targetPath ||
-                    thread.pendingApproval.command ||
-                    '',
-                  defaultValue: '目标：{{target}}',
-                })}
-              </div>
-            )}
+            <ApprovalTargetDetails approval={thread.pendingApproval} />
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex min-w-0 max-w-full items-stretch gap-1">
             <DsButton
               variant="primary"
               size="sm"
               disabled={approvalSubmitting}
               data-testid="external-approval-allow-once"
               onClick={() => void handleApprovalDecision('allow_once')}
-              className="!h-7 !px-2.5 text-xs"
+              className="!h-auto min-h-7 min-w-[var(--touch-target-size)] !shrink !whitespace-normal !px-1.5 py-1 !text-xs leading-tight [overflow-wrap:anywhere]"
             >
               {t('agentMesh:inlineCard.allowOnce', { defaultValue: '允许一次' })}
             </DsButton>
@@ -426,7 +418,7 @@ export const InlineExternalTurnCard: React.FC<InlineExternalTurnCardProps> = ({
               disabled={approvalSubmitting}
               data-testid="external-approval-allow-session"
               onClick={() => void handleApprovalDecision('allow_session')}
-              className="!h-7 !px-2.5 text-xs"
+              className="!h-auto min-h-7 min-w-[var(--touch-target-size)] !shrink !whitespace-normal !px-1.5 py-1 !text-xs leading-tight [overflow-wrap:anywhere]"
             >
               {t('agentMesh:inlineCard.allowSession', { defaultValue: '本会话允许' })}
             </DsButton>
@@ -436,7 +428,7 @@ export const InlineExternalTurnCard: React.FC<InlineExternalTurnCardProps> = ({
               disabled={approvalSubmitting}
               data-testid="external-approval-deny"
               onClick={() => void handleApprovalDecision('deny')}
-              className="!h-7 !px-2.5 text-xs text-destructive hover:bg-destructive/10"
+              className="!h-auto min-h-7 min-w-[var(--touch-target-size)] !px-1 py-1 !text-xs leading-tight text-destructive hover:bg-destructive/10"
             >
               {t('agentMesh:inlineCard.deny', { defaultValue: '拒绝' })}
             </DsButton>

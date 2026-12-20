@@ -65,6 +65,8 @@ export type RatingPreview = {
 export type RatingPreviews = Partial<Record<FsrsRating, RatingPreview>>;
 
 export interface ReviewCard {
+  /** The review menu resolves the full library reference only on demand. */
+  sourcePage?: number;
   /** fsrs_card_states.id — 传给 fsrs_rate 的 cardStateId */
   id: string;
   /** anki_cards.id */
@@ -83,6 +85,8 @@ export interface ReviewCard {
   suspended?: boolean;
   /** 本轮内被埋藏（手动或兄弟卡埋藏，明天再出现）；活动 session 跳过。 */
   buried?: boolean;
+  /** 本轮尚待作答时被同笔记评分延后的卡。仅供反馈，不参与调度。 */
+  deferredByLogId?: string;
   /** 评分 CAS：进入队列时的 last_review_ms（null=从未评过） */
   lastReviewMs?: number | null;
   /**
@@ -259,7 +263,7 @@ interface FsrsReviewState {
 
   setScreen: (screen: FlashcardsScreen) => void;
   applyLaunchPayload: (payload: unknown) => void;
-  loadDue: () => Promise<boolean>;
+  loadDue: (options?: { silent?: boolean }) => Promise<boolean>;
   /** 跨本地午夜或 FSRS 日切小时时自动刷新到期队列与计数，避免残留前一日桶。 */
   refreshIfDayRolledOver: (now?: Date) => Promise<boolean>;
   startDueSession: (startCardId?: string) => void;
@@ -294,7 +298,11 @@ interface FsrsReviewState {
   ) => void;
   flip: () => void;
   loadRatingPreviews: () => Promise<void>;
-  rate: (rating: FsrsRating, answerDurationMs?: number) => Promise<void>;
+  rate: (
+    rating: FsrsRating,
+    answerDurationMs?: number,
+    onStateChanged?: (change: 'rated' | 'restored') => void,
+  ) => Promise<void>;
   /** 冷启动/刷新/切回后向后端查询窗口内最近一条可撤销评分并填充可撤销态（静默降级） */
   hydrateLastUndoableReview: (windowMs?: number) => Promise<ReviewReceipt | null>;
   undoLastReview: () => Promise<boolean>;
@@ -451,6 +459,8 @@ export function mapFsrsRow(row: Record<string, unknown>): ReviewCard | null {
     tags: parseStringArray(row.tags),
     images: parseStringArray(row.images),
     templateId,
+    ...(typeof row.sourcePage === 'number' && Number.isSafeInteger(row.sourcePage) && row.sourcePage > 0
+      ? { sourcePage: row.sourcePage } : {}),
     extraFields: parseStringRecord(readAliasedValue(row, 'extraFields', 'extra_fields')),
     ...(typeof rawIsErrorCard === 'boolean' ? { isErrorCard: rawIsErrorCard } : {}),
     errorContent,
@@ -474,31 +484,38 @@ function pushRecentLocalLogId(ids: string[], logId: string): string[] {
   return next;
 }
 
-function mergeReviewContent(mapped: ReviewCard, content: ReviewCard | undefined): ReviewCard {
+function mergeReviewContent(mapped: ReviewCard, content: ReviewCard | undefined, hasStoredCard: boolean): ReviewCard {
   if (!content || typeof content !== 'object') return mapped;
   const row = content as unknown as Record<string, unknown>;
+  // Chat holds a snapshot from generation time. A joined library row may have
+  // been edited since then. Never mix a different template or stale Cloze text into it.
+  const stored = hasStoredCard && hasReviewContent(mapped);
+  const rawTemplateId = readAliasedValue(row, 'templateId', 'template_id');
+  if (stored && mapped.templateId !== undefined && rawTemplateId !== undefined && rawTemplateId !== mapped.templateId) {
+    return mapped;
+  }
   const next: ReviewCard = { ...mapped };
-  if (typeof row.front === 'string' && row.front.trim()) next.front = row.front;
-  if (typeof row.back === 'string' && row.back.trim()) next.back = row.back;
-  if (typeof row.text === 'string') next.text = row.text;
-  if (Array.isArray(row.tags)) next.tags = parseStringArray(row.tags);
-  if (Array.isArray(row.images)) {
+  if ((!stored || (!mapped.front.trim() && !mapped.text)) && typeof row.front === 'string' && row.front.trim()) next.front = row.front;
+  if ((!stored || (!mapped.back.trim() && !mapped.text)) && typeof row.back === 'string' && row.back.trim()) next.back = row.back;
+  if (!stored && typeof row.text === 'string') next.text = row.text;
+  if ((!stored || !mapped.tags) && Array.isArray(row.tags)) next.tags = parseStringArray(row.tags);
+  if ((!stored || !mapped.images) && Array.isArray(row.images)) {
     const mergedImages = parseStringArray(row.images);
     if (mergedImages.length > 0 || !next.images || next.images.length === 0) {
       next.images = mergedImages;
     }
   }
 
-  const rawTemplateId = readAliasedValue(row, 'templateId', 'template_id');
-  if (typeof rawTemplateId === 'string' || rawTemplateId === null) {
+  if ((!stored || mapped.templateId === undefined) && (typeof rawTemplateId === 'string' || rawTemplateId === null)) {
     next.templateId = typeof rawTemplateId === 'string'
       ? rawTemplateId.trim() || null
       : null;
   }
   const rawExtraFields = readAliasedValue(row, 'extraFields', 'extra_fields');
-  if (rawExtraFields && typeof rawExtraFields === 'object' && !Array.isArray(rawExtraFields)) {
+  if ((!stored || !mapped.extraFields) && rawExtraFields && typeof rawExtraFields === 'object' && !Array.isArray(rawExtraFields)) {
     next.extraFields = parseStringRecord(rawExtraFields);
   }
+  if (stored) return next;
   const rawIsErrorCard = readAliasedValue(row, 'isErrorCard', 'is_error_card');
   if (typeof rawIsErrorCard === 'boolean') next.isErrorCard = rawIsErrorCard;
   const rawErrorContent = readAliasedValue(row, 'errorContent', 'error_content');
@@ -688,7 +705,7 @@ function parseRatingPreviews(result: unknown): RatingPreviews | null {
 
 /**
  * 批次入口：先 enqueue（anki_card_id → fsrs state），再用返回的 state.id 作为评分 id。
- * 内容优先用调用方传入的 cards，否则使用后端联表返回的正文。
+ * 联表返回的卡片包含卡库最新正文。旧版仅返回调度状态时由调用方补足卡片。
  */
 async function enqueueBatchForReview(
   ankiCardIds: string[],
@@ -714,8 +731,8 @@ async function enqueueBatchForReview(
     throw new Error(i18n.t('flashcards:session.errors.emptyEnqueueResponse'));
   }
 
-  // reviewCards carries display content while states remains authoritative for
-  // scheduling flags such as suspension. Merge by state ID when both exist.
+  // Pair by state ID. A null lastReviewMs means never rated and must still
+  // participate in the optimistic check on the first fsrs_rate call.
   const schedulingByStateId = new Map<string, Record<string, unknown>>();
   for (const row of stateRows ?? []) {
     if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
@@ -733,11 +750,12 @@ async function enqueueBatchForReview(
     }
     const stateId = typeof row.id === 'string' ? row.id.trim() : '';
     const scheduling = schedulingByStateId.get(stateId);
-    const mapped = mapFsrsRow(
-      scheduling && typeof scheduling.suspended === 'boolean'
-        ? { ...row, suspended: scheduling.suspended }
-        : row,
-    );
+    const lastReviewMs = scheduling && readAliasedValue(scheduling, 'lastReviewMs', 'last_review_ms');
+    const mapped = mapFsrsRow({
+      ...row,
+      ...(typeof scheduling?.suspended === 'boolean' ? { suspended: scheduling.suspended } : {}),
+      ...(lastReviewMs !== undefined ? { lastReviewMs } : {}),
+    });
     if (!mapped || !mapped.ankiCardId || !isPersistedId(mapped.ankiCardId)) {
       throw new Error(i18n.t('flashcards:session.errors.invalidReviewState'));
     }
@@ -745,7 +763,7 @@ async function enqueueBatchForReview(
       throw new Error(i18n.t('flashcards:session.errors.mismatchedReviewStates'));
     }
     const content = contentByAnkiId?.get(mapped.ankiCardId);
-    const card = mergeReviewContent(mapped, content);
+    const card = mergeReviewContent(mapped, content, reviewRows !== null && scheduling !== undefined);
     if (!hasReviewContent(card)) {
       throw new Error(i18n.t('flashcards:session.errors.reviewContentUnavailable', {
         cardId: mapped.ankiCardId,
@@ -760,7 +778,7 @@ async function enqueueBatchForReview(
   return cards;
 }
 
-function structuredErrorCode(error: unknown): string | null {
+function structuredErrorDetails(error: unknown): Record<string, unknown> | null {
   let payload = error;
   const serialized = error instanceof Error
     ? error.message
@@ -777,8 +795,7 @@ function structuredErrorCode(error: unknown): string | null {
   if (!payload || typeof payload !== 'object') return null;
   const details = (payload as Record<string, unknown>).details;
   if (!details || typeof details !== 'object' || Array.isArray(details)) return null;
-  const code = (details as Record<string, unknown>).errorCode;
-  return typeof code === 'string' && code.trim() ? code.trim() : null;
+  return details as Record<string, unknown>;
 }
 
 function localizeFsrsBackendMessage(message: string): string {
@@ -796,7 +813,7 @@ function localizeFsrsBackendMessage(message: string): string {
 }
 
 function errorMessage(error: unknown, fallback: string): string {
-  if (structuredErrorCode(error) === FSRS_DIAGNOSTIC_CARD_NOT_REVIEWABLE) {
+  if (structuredErrorDetails(error)?.errorCode === FSRS_DIAGNOSTIC_CARD_NOT_REVIEWABLE) {
     return i18n.t('flashcards:session.errors.diagnosticCardNotReviewable');
   }
   if (error instanceof Error && error.message.trim()) {
@@ -962,7 +979,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     }
   },
 
-  loadDue: async () => {
+  loadDue: async (options) => {
     const fetchStartedAt = new Date();
     const {
       dueTotal: previousDueTotal,
@@ -973,7 +990,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     const dueLoadGeneration = get().dueLoadGeneration + 1;
     const isCurrent = () => get().sessionGeneration === sessionGeneration
       && get().dueLoadGeneration === dueLoadGeneration;
-    set({ dueLoadGeneration, loading: true, error: null, errorKind: null });
+    set({ dueLoadGeneration, loading: !options?.silent, error: null, errorKind: null });
     try {
       const [fromBackend, rawStats, sessionConfig] = await Promise.all([
         fetchDueFromBackend(),
@@ -1593,6 +1610,9 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         queueIndex,
         flipped,
         ...(removedCurrent ? { flippedAtMs: null } : {}),
+        ...(removedCurrent && state.errorKind === 'rate'
+          ? { pendingRateOp: null, error: null, errorKind: null }
+          : {}),
         lastRated,
         lastReview: reviewHistory[reviewHistory.length - 1] ?? null,
         reviewHistory,
@@ -1660,7 +1680,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     }
   },
 
-  rate: async (rating, answerDurationMs) => {
+  rate: async (rating, answerDurationMs, onStateChanged) => {
     const sessionGeneration = get().sessionGeneration;
     const { queue, queueIndex, ratingBusy, flipped } = get();
     if (ratingBusy || !flipped) return;
@@ -1824,9 +1844,12 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         }
 
         if (buriedSiblingIds.size > 0) {
-          nextQueue = nextQueue.map((card) => (
-            buriedSiblingIds.has(card.id) ? { ...card, buried: true } : card
-          ));
+          nextQueue = nextQueue.map((card, index) => {
+            if (!buriedSiblingIds.has(card.id)) return card;
+            // 宿主同时返回队外和已评分的兄弟卡。只解释本次从待答队列中移走的卡。
+            const pending = index >= nextIndex && !isHiddenInSession(card) && card.id !== current.id;
+            return { ...card, buried: true, ...(pending ? { deferredByLogId: logId } : {}) };
+          });
           nextIndex = nextReviewableIndex(nextQueue, nextIndex);
         }
         const remaining = nextQueue.slice(nextIndex);
@@ -1950,6 +1973,39 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       }
     } catch (err) {
       if (get().sessionGeneration !== sessionGeneration) return;
+      const details = structuredErrorDetails(err);
+      const rawLatest = details?.lastReviewMs;
+      const latest = rawLatest === null ? null
+        : typeof rawLatest === 'number' && Number.isFinite(rawLatest) ? rawLatest : undefined;
+      if (
+        details?.errorCode === 'fsrs_review_state_changed'
+        && details.cardStateId === current.id
+        && latest !== undefined
+        && latest !== operation.expectedLastReviewMs
+      ) {
+        // A peer may have rated this card or undone its latest review. Do not
+        // replay this answer against either the new version or the next card.
+        const restored = latest === null
+          || (operation.expectedLastReviewMs !== null && latest < operation.expectedLastReviewMs);
+        set((state) => {
+          const history = state.reviewHistory.filter(item => item.cardStateId !== current.id);
+          return {
+            ratingBusy: false, pendingRateOp: null, lastRated: null, error: null, errorKind: null,
+            flipped: false, flippedAtMs: null, ratingPreviews: null,
+            reviewHistory: history, lastReview: history.at(-1) ?? null,
+            pendingExternalRateIds: state.pendingExternalRateIds.filter(id => id !== current.id),
+            pendingExternalRatePairs: state.pendingExternalRatePairs.filter(pair => pair.cardStateId !== current.id),
+            ...(restored ? {
+              queue: state.queue.map(card => card.id === current.id ? { ...card, lastReviewMs: latest } : card),
+            } : {}),
+          };
+        });
+        if (!restored) get().reconcileExternalRate([current.id]);
+        flushPendingExternalRates();
+        emitDueRefresh();
+        onStateChanged?.(restored ? 'restored' : 'rated');
+        return;
+      }
       set({
         ratingBusy: false,
         error: errorMessage(err, i18n.t('flashcards:session.errors.rateFailed')),
@@ -2124,7 +2180,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
             }
             if (!live) return [];
             if (buriedSiblingSet.has(card.id)) {
-              return [{ ...live, buried: card.buried }];
+              return [{ ...live, buried: card.buried, deferredByLogId: card.deferredByLogId }];
             }
             return [live];
           }),
@@ -2273,7 +2329,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       id: target.ankiCardId,
       front: edit.front,
       back: edit.back,
-      text: edit.text,
+      ...(edit.text !== undefined ? { text: edit.text } : {}),
       tags: nextTags,
       images: [...(target.images ?? [])],
       extra_fields: edit.extraFields,

@@ -359,6 +359,7 @@ describe('进阶肌肉记忆快捷键（Q / H / ↓）与底部微提示', () =>
     openSession([b, a], 0);
 
     fireEvent.keyDown(window, { key: 'h', code: 'KeyH', metaKey: true });
+    expect(useWorkbenchOverlay.getState().switcherIndex).toBe(1);
 
     await vi.waitFor(() => {
       expect(useWindowStore.getState().windows[b]?.minimized).toBe(true);

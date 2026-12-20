@@ -1,4 +1,5 @@
 /** dstu/handler_utils/search_helpers.rs and `dstu_search` / `dstu_search_in_folder`. */
+import { isFavoriteMetadata } from './dstu-list.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import { rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
 import type { VfsDatabase } from '../api.ts';
@@ -246,12 +247,14 @@ export function searchAll(deps: DstuSearchDeps, query: string, options: DstuList
 
   const existingIds = new Set(filtered.map(node => node.id));
   const indexLimit = Math.max(options.getLimit() - filtered.length, 20);
-  let indexResults = searchByIndex(deps, query, indexLimit, existingIds);
+  let indexResults = options.getOffset() === 0 ? searchByIndex(deps, query, indexLimit, existingIds) : [];
   if (folderIds !== undefined) indexResults = indexResults.filter(node => folderIds.has(node.id));
   filtered = filtered.concat(indexResults);
 
-  filtered.sort((left, right) => right.updatedAt - left.updatedAt);
-  return filtered;
+  // A PDF can match both files and textbooks. Prefer the textbook projection.
+  const unique = new Map<string, DstuNode>();
+  for (const node of filtered) if (!unique.has(node.id)) unique.set(node.id, node);
+  return [...unique.values()].sort((left, right) => right.updatedAt - left.updatedAt);
 }
 
 /** `resolve_source_to_node` (search_helpers.rs:789-836). */
@@ -319,6 +322,7 @@ export function searchByIndex(
         : {};
       node.metadata = { ...metadata, snippet, matchSource: 'index' };
     }
+    existingIds.add(node.id);
     results.push(node);
   }
   return results;
@@ -332,7 +336,23 @@ export function searchCommand(
 ): DstuNode[] {
   return command(() => {
     const opts = ListOptions.from(options ?? undefined);
-    return searchAll(deps, query, opts).filter(node => !isHidden(node.name));
+    // An unpaged Finder search covers the whole library. Read in slices, leaving
+    // explicit request windows intact. Filter favorites before taking their window.
+    const complete = opts.limit == null || opts.isFavorite === true;
+    const results = new Map<string, DstuNode>();
+    const size = 500;
+    for (let offset = opts.isFavorite ? 0 : opts.getOffset(); ; offset += size) {
+      const page = searchAll(deps, query, complete ? ListOptions.from({ ...opts, limit: size, offset }) : opts);
+      for (const node of page) {
+        if (isHidden(node.name) || (opts.isFavorite && !isFavoriteMetadata(node))) continue;
+        if (!results.has(node.id)) results.set(node.id, node);
+      }
+      if (!complete || page.length < size) break;
+    }
+    const visible = [...results.values()];
+    if (!opts.isFavorite) return visible;
+    const offset = opts.getOffset();
+    return visible.slice(offset, opts.limit == null ? undefined : offset + opts.limit);
   });
 }
 

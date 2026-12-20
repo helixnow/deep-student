@@ -247,6 +247,14 @@ function round4(value: number): number {
   return Math.round(value * 10_000) / 10_000;
 }
 
+// 暂停的新卡没有 FSRS 记忆参数。写入时与普通新卡一起分配位置，保留独立的暂停状态。
+function suspendedNewCard(): CardSchedRestore {
+  return {
+    due: 0, ivl: 0, factor: 2500, reps: 0, lapses: 0,
+    fsrs: { cardType: 0, queue: -1, left: 0, data: '', revlog: [] },
+  };
+}
+
 /** `fsrs_sched_restore`（`apkg_exporter_service.rs:556-711`）。 */
 export function fsrsSchedRestore(raw: string, nowMs: number): CardSchedRestore | null {
   let parsed: unknown;
@@ -260,6 +268,7 @@ export function fsrsSchedRestore(raw: string, nowMs: number): CardSchedRestore |
   const value = parsed as Record<string, unknown>;
 
   const state = asI64(value.state);
+  if (state === 0 && value.susp === true) return suspendedNewCard();
   if (state === null || state < 1 || state > 3) return null;
   const stability = asF64(value.s);
   if (stability === null || stability <= 0) return null;
@@ -370,9 +379,18 @@ function parseI64Text(value: string | undefined): number | null {
 /** `card_sched_restore`（`apkg_exporter_service.rs:713-745`）。 */
 export function cardSchedRestore(card: AnkiCard, nowMs = Date.now()): CardSchedRestore | null {
   const raw = card.extra_fields[FSRS_EXPORT_METADATA_KEY];
-  if (raw !== undefined) return fsrsSchedRestore(raw, nowMs);
-
   const get = (key: string): number | null => parseI64Text(card.extra_fields[key]);
+  if (raw !== undefined) {
+    const schedule = fsrsSchedRestore(raw, nowMs);
+    // Anki 的 ease 与 FSRS 难度并非互逆。导入后尚未新增复习时沿用原始 ease。
+    const factor = get('AnkiFactor');
+    if (schedule && schedule.reps === get('AnkiReps') && factor !== null && factor >= 1000 && factor <= 9999) {
+      schedule.factor = factor;
+    }
+    return schedule;
+  }
+
+  if (get('AnkiSchedType') === 0 && get('AnkiQueue') === -1) return suspendedNewCard();
   let ivl = get('AnkiIvl') ?? 0;
   const reps = get('AnkiReps') ?? 0;
   if (ivl <= 0 || reps <= 0) return null;
@@ -724,7 +742,10 @@ export interface AnkiModel {
 const LATEX_PRE = '\\documentclass[12pt]{article}\n\\special{papersize=3in,5in}\n\\usepackage[utf8]{inputenc}\n\\usepackage{amssymb,amsmath}\n\\pagestyle{empty}\n\\setlength{\\parindent}{0in}\n\\begin{document}\n';
 const LATEX_POST = '\\end{document}';
 
+// Our learning log already uses four buttons. Without schedVer, Anki upgrades
+// legacy three-button ratings on import and changes Good (3) to Easy (4).
 export const ANKI_COLLECTION_CONFIG = `{
+    "schedVer": 2,
     "nextPos": 1,
     "estTimes": true,
     "activeDecks": [1],

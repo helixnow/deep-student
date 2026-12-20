@@ -1,7 +1,7 @@
 /**
  * `qbank_grading/pipeline.rs::guess_image_mime` 与 `image_answer.rs::fetch_image_answer_contents`。
  *
- * 图片作答信封只保存附件 ID；评判前必须把内容取回。任一附件缺失即显式报错，
+ * 图片作答信封保存附件 ID 和可选的原图摘要。评判前必须把内容取回。任一附件缺失即显式报错，
  * 绝不静默降级为空白文本评判。
  */
 import { AppError } from '../../../platform/errors/api.ts';
@@ -93,7 +93,7 @@ export function fetchImageAnswerContents(
     let content: string | null;
     try {
       content = host.vfsRepo.attachments.getContentBounded(
-        host.db, host.blobsDir, image.id, IMAGE_ANSWER_MAX_DECODED_BYTES);
+        host.db, host.blobsDir, image.id, IMAGE_ANSWER_MAX_DECODED_BYTES, image.hash);
     } catch (error) {
       throw new AppErrorLike(AppError.database(
         `读取答案图片失败（附件 ${image.id}）：${error instanceof Error ? error.message : String(error)}`));
@@ -142,7 +142,7 @@ export function fetchContextImages(
     let base64: string | null;
     try {
       base64 = host.vfsRepo.attachments.getContentBounded(
-        host.db, host.blobsDir, image.id, IMAGE_ANSWER_MAX_DECODED_BYTES);
+        host.db, host.blobsDir, image.id, IMAGE_ANSWER_MAX_DECODED_BYTES, image.hash);
     } catch (error) {
       throw new AppErrorLike(AppError.database(
         `读取题目/材料配图失败（附件 ${image.id}）：${error instanceof Error ? error.message : String(error)}`));

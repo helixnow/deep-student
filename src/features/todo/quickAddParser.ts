@@ -13,7 +13,6 @@
  *   重复：每天 / 每周 / 每周X / 每周一三五 / 每N天 / 每月 / 每年 / 每个工作日 /
  *         每月1号和15号 / daily / weekly / every 2 weeks / every 1st and 15th ...
  *         结束边界（须紧跟重复 token 所在输入）：直到|截止到 X / until X
- *         （byMonthDay/until 仅前端解析+展示，后端滚动暂不消费，见 types.ts）
  *   提醒：提醒我 / !remind / remind me（结合解析出的日期时间，输出 YYYY-MM-DDTHH:MM，
  *         无时间 token 时默认 09:00，无日期 token 时默认今天）
  *   标签：#标签名
@@ -32,7 +31,8 @@
  * 可直接用于输入框内高亮；标题在最后一次性剔除全部命中区间。
  */
 
-import type { TodoPriority, TodoRepeatRule } from './types';
+import { firstWorkday, type TodoPriority, type TodoRepeatRule } from './types';
+import { reminderFromDue } from './components/main/detail/quickOptions';
 
 // ============================================================================
 // 导出类型
@@ -71,6 +71,8 @@ export interface QuickAddParseResult {
   tags?: string[];
   /** 提醒时间（YYYY-MM-DDTHH:MM，本地时区），由「提醒我 / !remind / remind me」触发 */
   reminder?: string;
+  /** 手动改日期也保留提前量。 */
+  reminderOffsetMinutes?: number;
   /** 命中的日期 token 原文（用于 UI 回显） */
   dateToken?: string;
   /** 命中的时间 token 原文 */
@@ -238,7 +240,7 @@ function nearestOfWeekdays(base: Date, weekdays: number[]): Date {
 
 /**
  * 多个锚定月内日中最近的一个（今天命中则取今天）。
- * 逐月扫描跳过不存在的日（如 2 月 30 日），最多看 12 个月。
+ * 重复日超过本月天数时先落在月末，下一期仍使用原始月内日。
  */
 function nearestOfMonthDays(base: Date, monthDays: number[]): Date {
   const todayStr = formatLocalDate(base);
@@ -246,7 +248,8 @@ function nearestOfMonthDays(base: Date, monthDays: number[]): Date {
     const anchor = new Date(base.getFullYear(), base.getMonth() + offset, 1);
     let best: Date | null = null;
     for (const day of monthDays) {
-      const d = makeValidDate(anchor.getFullYear(), anchor.getMonth(), day);
+      const end = new Date(anchor.getFullYear(), anchor.getMonth() + 1, 0).getDate();
+      const d = makeValidDate(anchor.getFullYear(), anchor.getMonth(), Math.min(day, end));
       if (d && formatLocalDate(d) >= todayStr && (!best || d < best)) best = d;
     }
     // 同月内找到的最小值即全局最近，无需再看后续月份
@@ -450,6 +453,11 @@ function matchDate(text: string, now: Date): DateMatch | null {
     const month = parseInt(mm[1], 10);
     const day = parseInt(mm[2], 10);
     if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      const yearToken = /(明年|今年)\s*$/.exec(text.slice(0, mm.index));
+      if (yearToken) {
+        const d = makeValidDate(now.getFullYear() + (yearToken[1] === '明年' ? 1 : 0), month - 1, day);
+        return d && { start: yearToken.index, end: mm.index + mm[0].length, date: d };
+      }
       const today = formatLocalDate(now);
       for (let y = now.getFullYear(); y <= now.getFullYear() + 4; y++) {
         const d = makeValidDate(y, month - 1, day);
@@ -560,7 +568,16 @@ function matchPriority(text: string): PriorityMatch | null {
  *   英文：!remind / ！remind 前缀，或独立的 "remind me"
  * 具体提醒时刻由解析出的日期/时间组合而成（见 parseQuickAddInput 尾部）。
  */
-function matchReminder(text: string): Span | null {
+function matchReminder(text: string): (Span & { minutes?: number }) | null {
+  // 提醒提前量不能再计入番茄时长。
+  const offset = /提前\s*(半|\d{1,3}|[一两二三四五六七八九十])\s*(小时|分钟)\s*提醒我?/.exec(text);
+  if (offset) {
+    const n = offset[1] === '半' ? 0.5 : ZH_NUM_MAP[offset[1]] ?? Number(offset[1]);
+    const minutes = n * (offset[2] === '小时' ? 60 : 1);
+    if (Number.isInteger(minutes)) return { start: offset.index, end: offset.index + offset[0].length, minutes };
+  }
+  // 没有课表时间时不能把“下课后提醒我”解释为默认的 09:00。保留原文供补全。
+  if (/(?:下课|放学|考试结束|讲座结束)后\s*提醒我/.test(text)) return null;
   const zh = /提醒我/.exec(text);
   if (zh) return { start: zh.index, end: zh.index + zh[0].length };
   const en = /[!！]remind\b|\bremind\s+me\b/i.exec(text);
@@ -576,6 +593,7 @@ interface RepeatMatch extends Span {
   rule: TodoRepeatRule;
   /** 「每周X」携带的锚定星期（0=周日），据此预填到期日 */
   anchorWeekday?: number;
+  anchorMonthDay?: number;
 }
 
 /**
@@ -583,9 +601,7 @@ interface RepeatMatch extends Span {
  * 避免部分匹配吃掉更长的 token。
  */
 function matchRepeat(text: string): RepeatMatch | null {
-  // 每月1号和15号 / 每月1、15号（多选月内日，2 个及以上；单日「每月5号」
-  // 维持既有行为：「每月」+ 日期解析锚定 dueDate，不产生 byMonthDay）。
-  // ★ byMonthDay 当前仅前端解析 + 展示，后端滚动降级为普通每月（见 types.ts 注释）
+  // 多个日期的规则优先于单日，避免提前吃掉第一个日期。
   const monthDaysRe = /每\s*个?\s*月\s*((?:\d{1,2}\s*[号日]\s*(?:[、，,和及]|\s)*){2,})/;
   const mdm = monthDaysRe.exec(text);
   if (mdm) {
@@ -601,6 +617,30 @@ function matchRepeat(text: string): RepeatMatch | null {
         rule: { freq: 'monthly', interval: 1, byMonthDay },
       };
     }
+  }
+
+  // 单日也要整体消费，否则连续中文标题会让单日日期失去右词界。
+  const monthly = /每\s*个?\s*月\s*(\d{1,2})\s*[号日]/.exec(text);
+  if (monthly) {
+    const day = Number(monthly[1]);
+    if (day >= 1 && day <= 31) return {
+      start: monthly.index, end: monthly.index + monthly[0].length,
+      rule: { freq: 'monthly', interval: 1, ...(day > 28 ? { byMonthDay: [day] } : {}) },
+      anchorMonthDay: day,
+    };
+  }
+
+  const range = /每\s*(?:周|星期|礼拜)\s*([一二三四五六日天])\s*(?:到|至|[-~])\s*(?:周|星期|礼拜)?\s*([一二三四五六日天])/.exec(text);
+  if (range) {
+    const first = WEEKDAY_MAP[range[1]];
+    const count = (WEEKDAY_MAP[range[2]] - first + 7) % 7 + 1;
+    const days = Array.from({ length: count }, (_, i) => (first + i) % 7);
+    return {
+      start: range.index, end: range.index + range[0].length,
+      rule: first === 1 && count === 5
+        ? { freq: 'weekdays', interval: 1 }
+        : { freq: 'weekly', interval: 1, byWeekday: days.sort((a, b) => a - b) },
+    };
   }
 
   const weekdaysRe = /每\s*个?\s*工作日/;
@@ -756,7 +796,6 @@ interface UntilMatch extends Span {
  *   中文：直到|截止到 + (ISO 日期 | N月N日/号)
  *   英文：until + (ISO 日期 | jul 30 / july 30th)
  * 月日无年份时取「今天或之后」最近的有效年份（与 matchDate 同口径）。
- * ★ until 当前仅前端解析 + 展示，后端滚动暂不消费（见 types.ts 注释）。
  */
 function matchRepeatUntil(text: string, now: Date): UntilMatch | null {
   const today = formatLocalDate(now);
@@ -813,76 +852,42 @@ function matchRepeatUntil(text: string, now: Date): UntilMatch | null {
 interface TimeMatch extends Span {
   /** HH:MM（24 小时制） */
   time: string;
+  nextDay?: boolean;
 }
 
 const pad2 = (n: number) => String(n).padStart(2, '0');
 
 /** 中文时段前缀 → 小时偏移处理 */
 function applyZhPeriod(period: string | undefined, hour: number): number {
-  if ((period === '下午' || period === '晚上') && hour < 12) return hour + 12;
+  if (hour === 12 && (period === '凌晨' || period === '午夜')) return 0;
+  if ((period === '下午' || period === '晚上' || period === '晚' || period === '明晚' || period === '今晚') && hour < 12) return hour + 12;
   if (period === '中午' && hour < 11) return hour + 12;
   return hour;
 }
 
-function zhMinute(part: string | undefined, minuteDigits: string | undefined): number {
-  if (part === '半') return 30;
-  if (part === '一刻') return 15;
-  if (part === '三刻') return 45;
-  if (minuteDigits) return Math.min(59, parseInt(minuteDigits, 10));
-  return 0;
+function parseClockNumber(value: string): number {
+  if (/^\d+$/.test(value)) return Number(value);
+  if (!value.includes('十')) return ZH_NUM_MAP[value] ?? 0;
+  const [tens, units] = value.split('十');
+  return (tens ? ZH_NUM_MAP[tens] : 1) * 10 + (units ? ZH_NUM_MAP[units] : 0);
 }
 
-/**
- * 时间 token 匹配（中文优先 + 基础英文）：
- *   HH:MM / H点 / H点半 / H点N分 / 上午|早上|中午|下午|晚上 H点 / 3pm / 3:30am
- * 「下午/晚上」+12 小时；裸「N点」要求词边界（避免「买3点心」误判）且按 24 小时制。
- */
-function matchTime(text: string): TimeMatch | null {
-  // 带时段前缀：上午/下午/晚上 H点[半|N分]（前缀本身就是强信号，允许任意位置）
-  const prefixedRe = /(上午|早上|中午|下午|晚上|凌晨)\s*(\d{1,2})\s*[点时]\s*(半|一刻|三刻|(\d{1,2})\s*分)?/;
-  const pm = prefixedRe.exec(text);
-  if (pm) {
-    let hour = parseInt(pm[2], 10);
-    if (hour >= 0 && hour <= 24) {
-      const minute = zhMinute(pm[3], pm[4]);
-      hour = applyZhPeriod(pm[1], hour);
-      if (hour === 24) hour = 0;
-      if (hour <= 23) {
-        const span = trimSpan(text, pm.index, pm.index + pm[0].length);
-        return { ...span, time: `${pad2(hour)}:${pad2(minute)}` };
-      }
-    }
-  }
-
-  // 裸「N点[半|N分]」：要求前面是行首/空白/分隔符，降低误伤
-  const bareZhRe = /(?:^|[\s,，、])(\d{1,2})\s*[点时]\s*(半|一刻|三刻|(\d{1,2})\s*分)?/;
-  const bm = bareZhRe.exec(text);
-  if (bm) {
-    let hour = parseInt(bm[1], 10);
-    if (hour >= 0 && hour <= 24) {
-      const minute = zhMinute(bm[2], bm[3]);
-      if (hour === 24) hour = 0;
-      if (hour <= 23) {
-        const span = trimSpan(text, bm.index, bm.index + bm[0].length);
-        return { ...span, time: `${pad2(hour)}:${pad2(minute)}` };
-      }
-    }
-  }
-
-  // HH:MM（可带 am/pm 后缀）。数字:数字本身是强时间信号，
-  // 边界额外放行 CJK 紧邻与常见标点（「开会14:30」「14:30提交」）
-  const colonRe =
-    /(?:^|[\s,，]|(?<=[\u4e00-\u9fff]))(\d{1,2}):(\d{2})\s*(am|pm)?(?=$|[\s,，.;!?。；！？、]|[\u4e00-\u9fff])/i;
-  const cm = colonRe.exec(text);
-  if (cm) {
-    let hour = parseInt(cm[1], 10);
-    const minute = parseInt(cm[2], 10);
-    const suffix = cm[3]?.toLowerCase();
-    if (suffix === 'pm' && hour < 12) hour += 12;
-    if (suffix === 'am' && hour === 12) hour = 0;
-    if (hour <= 23 && minute <= 59) {
-      const span = trimSpan(text, cm.index, cm.index + cm[0].length);
-      return { ...span, time: `${pad2(hour)}:${pad2(minute)}` };
+function matchTime(text: string, dateToken?: string): TimeMatch | null {
+  // 先剥离日期后，明晚、今晚仍需传递时段。中文和冒号时刻使用同一换算。
+  const clock = /(?:(上午|早上|中午|下午|晚上|凌晨|午夜|晚)\s*|^|[\s,，、]|(?<=[\u4e00-\u9fff])(?=\d{1,2}:))(\d{1,2}|[一两二]?十[一二三四五六七八九]?|[零〇一两二三四五六七八九])\s*(?:[点时](?:\s*(半|一刻|三刻|(\d{1,2}|[一二三四五]?十[一二三四五六七八九]?|[一二三四五六七八九])\s*分))?|:(\d{2})(?:\s*(am|pm))?(?=$|[\s,，.;!?。；！？、]|[\u4e00-\u9fff]))/i;
+  const m = clock.exec(text);
+  if (m && (m[1] || dateToken || /^\d/.test(m[2]))) {
+    const minute = m[5] !== undefined ? Number(m[5])
+      : m[3] === '半' ? 30 : m[3] === '一刻' ? 15 : m[3] === '三刻' ? 45
+        : m[4] ? parseClockNumber(m[4]) : 0;
+    const suffix = m[6]?.toLowerCase();
+    const raw = parseClockNumber(m[2]);
+    const period = m[1] ?? dateToken;
+    const hour = suffix ? raw % 12 + (suffix === 'pm' ? 12 : 0) : applyZhPeriod(period, raw);
+    const nextDay = hour === 24 || (hour === 12 && ['晚上', '晚', '今晚', '明晚'].includes(period ?? ''));
+    if ((!suffix || (raw >= 1 && raw <= 12)) && minute < 60 && hour <= 24 && (hour !== 24 || minute === 0)) {
+      const span = trimSpan(text, m.index, m.index + m[0].length);
+      return { ...span, time: pad2(nextDay ? 0 : hour) + ':' + pad2(minute), nextDay };
     }
   }
 
@@ -1112,7 +1117,9 @@ export function parseQuickAddInput(input: string, now: Date = new Date()): Quick
   if (rmatch) {
     repeat = rmatch.rule;
     repeatToken = consume('repeat', rmatch);
-    if (rmatch.rule.byWeekday && rmatch.rule.byWeekday.length > 0) {
+    if (rmatch.anchorMonthDay !== undefined) {
+      dueDate = formatLocalDate(nearestOfMonthDays(now, [rmatch.anchorMonthDay]));
+    } else if (rmatch.rule.byWeekday && rmatch.rule.byWeekday.length > 0) {
       // 多选星期：锚定到最近的选中星期（今天命中则今天）
       dueDate = formatLocalDate(nearestOfWeekdays(now, rmatch.rule.byWeekday));
     } else if (rmatch.rule.byMonthDay && rmatch.rule.byMonthDay.length > 0) {
@@ -1139,11 +1146,13 @@ export function parseQuickAddInput(input: string, now: Date = new Date()): Quick
   }
 
   // 时间在日期之后匹配（「明天3点」先剥日期再剥时间）
-  const timeMatch = matchTime(work);
+  const timeMatch = matchTime(work, dateToken);
   let timeToken: string | undefined;
   if (timeMatch) {
     dueTime = timeMatch.time;
-    timeToken = consume('time', timeMatch);
+    // “12点前交报告”的截止介词属于时间。保留“12点前往图书馆”里的动词。
+    const before = /^(?:之前|以前|前(?=\s|提交|交|上传|完成|上交|发给|归还|截止))/.exec(work.slice(timeMatch.end));
+    timeToken = consume('time', { ...timeMatch, end: timeMatch.end + (before?.[0].length ?? 0) });
   }
 
   // 时长在时间之后匹配（「3点30分」已被时间吃掉，不会误认为 30 分钟时长）
@@ -1160,10 +1169,16 @@ export function parseQuickAddInput(input: string, now: Date = new Date()): Quick
     dueDate = formatLocalDate(now);
   }
 
+  if (repeat?.freq === 'weekdays' && dueDate) dueDate = firstWorkday(dueDate);
+  if (timeMatch?.nextDay && dueDate) {
+    const [year, month, day] = dueDate.split('-').map(Number);
+    dueDate = formatLocalDate(new Date(year, month - 1, day + 1));
+  }
+
   // 提醒时刻 = 解析出的日期 + 时间；无日期默认今天，无时间默认 09:00。
   // 只组合提醒字段，不反向影响 dueDate/dueTime（用户可能只想要提醒不设到期日）
   if (reminderToken) {
-    reminder = `${dueDate ?? formatLocalDate(now)}T${dueTime ?? '09:00'}`;
+    reminder = reminderFromDue(dueDate ?? formatLocalDate(now), dueTime, remMatch?.minutes ?? 0);
   }
 
   // 标题 = 原始输入剔除全部命中区间后清理空白。
@@ -1186,6 +1201,7 @@ export function parseQuickAddInput(input: string, now: Date = new Date()): Quick
     title = title.slice(0, span.start) + ' ' + title.slice(span.end);
   }
   title = title.replace(/\s{2,}/g, ' ').trim();
+  if (remMatch?.minutes !== undefined) title = title.replace(/[，,]$/, '').trimEnd();
 
   tokens.sort((a, b) => a.start - b.start);
 
@@ -1197,6 +1213,7 @@ export function parseQuickAddInput(input: string, now: Date = new Date()): Quick
     repeat,
     tags,
     reminder,
+    ...(remMatch?.minutes !== undefined ? { reminderOffsetMinutes: remMatch.minutes } : {}),
     dateToken,
     timeToken,
     priorityToken,

@@ -9,7 +9,7 @@
 import React from 'react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 // 全局 react-i18next mock 每次渲染都会创建新的 t 函数，而 CloudStorageSection 的
@@ -56,10 +56,11 @@ vi.mock('@/hooks/useBreakpoint', () => ({
   useBreakpoint: () => ({ isSmallScreen: false }),
 }));
 
-const platformState = { mobile: false };
+const platformState = { mobile: false, web: false };
 vi.mock('@/utils/platform', () => ({
   isAndroid: vi.fn(() => platformState.mobile),
   isMobilePlatform: vi.fn(() => platformState.mobile),
+  isWebUiShell: vi.fn(() => platformState.web),
 }));
 
 vi.mock('@/utils/cloudStorageApi', () => ({
@@ -68,6 +69,7 @@ vi.mock('@/utils/cloudStorageApi', () => ({
   CLOUD_STORAGE_SSOT_MIGRATED_STORAGE_KEY: 'cloud_storage_ssot_migrated',
   isS3Enabled: vi.fn(async () => true),
   resolveCloudStorageConfig: vi.fn(async () => null),
+  toRuntimeCloudStorageConfig: (config: unknown) => config,
   getCredentialStatus: vi.fn(async () => ({
     webdavPasswordConfigured: false,
     s3SecretAccessKeyConfigured: false,
@@ -91,14 +93,20 @@ vi.mock('@/utils/cloudStorageApi', () => ({
   listVersions: vi.fn(),
   uploadBackup: vi.fn(),
   downloadBackup: vi.fn(),
+  recoverBackupObject: vi.fn(),
+  releaseTransfer: vi.fn(async () => false),
   deleteVersion: vi.fn(),
+  getCloudStorageErrorCode: (error: Error & { code?: string }) => error.code ?? /\[(E_[A-Z_0-9]+)\]/.exec(error.message)?.[1],
   requiresInsecureTransportOptIn: vi.fn(() => false),
   isPublicHttpEndpoint: vi.fn(() => false),
   formatFileSize: (n: number) => `${n}B`,
   formatTimestamp: (n: number) => String(n),
   getCloudPlatformErrorI18nKey: () => undefined,
-  findCloudBackupVersion: () => undefined,
-  isKnownPortableCloudBackup: () => false,
+  findCloudBackupVersion: (id: string, versions: { id: string }[], latest?: { id: string }) =>
+    versions.find(version => version.id === id) ?? (latest?.id === id ? latest : undefined),
+  isKnownPortableCloudBackup: (version?: { recoveryKind?: string }) => version?.recoveryKind === 'partial_archive',
+  isImportedArchiveSlotRestorable: (stats?: { recovery_kind?: string; restorable?: boolean }) =>
+    stats?.recovery_kind !== 'partial_archive' && stats?.restorable !== false,
 }));
 
 // 轻量 DsAlertDialog 桩：只验证「打开才渲染 + 确认才回调」的行为契约
@@ -114,6 +122,14 @@ vi.mock('@/components/ui/DsDialog', () => ({
     ) : null,
 }));
 
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { DataGovernanceApi } from '@/api/dataGovernance';
+import { TauriAPI } from '@/utils/tauriApi';
+import { useSystemStatusStore } from '@/stores/systemStatusStore';
+import { useAutoSyncStore } from '@/stores/syncStatusStore';
+import * as cloudTypes from '../cloud-sync/types';
+import { useCloudConfigController } from '../cloud-sync/useCloudConfigController';
+import { useCloudBackupRestore } from '../cloud-sync/useCloudBackupRestore';
 import { CloudStorageSection } from '../CloudStorageSection';
 import * as cloudApi from '@/utils/cloudStorageApi';
 
@@ -131,7 +147,422 @@ describe('CloudStorageSection cloud UI guarantees', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     platformState.mobile = false;
+    platformState.web = false;
     localStorage.clear();
+  });
+
+  function renderBackup(encrypted: boolean, recoveryKind?: string, getConfigRevision = () => 1) {
+    return renderHook(() => {
+      const [opProgress, setOpProgress] = React.useState<cloudTypes.SyncOpProgress | null>(null);
+      const backup = useCloudBackupRestore({
+        t: ((s: string) => s) as never,
+        configPhase: 'published', connectionStatus: 'connected', hasSavedConfig: true,
+        pairingRevision: 1, historyState: 'ready', getConfigRevision,
+        encryptionPassword: '', encryptionPasswordConfigured: encrypted,
+        syncStatus: { lastSyncTime: '2026-12-19T11:00:00Z' } as never,
+        versions: [{ id: 'other-device', recoveryKind }] as never,
+        latestIncrementalSyncAt: '2026-12-10T10:00:00Z',
+        buildConfig: () => ({ provider: 'webdav', root: 'A' }),
+        localizeCloudError: String, refreshStatus: async () => {}, opProgress, setOpProgress,
+      });
+      return { ...backup, opProgress };
+    });
+  }
+
+  test.each(['unlistedBackup', 'orphanObject'] as const)('recovers %s only from the current report and never activates a slot', async kind => {
+    const item = { kind, versionId: 'secondary-copy', objectKey: 'backups/secondary-copy.zip', detail: 'secondary' };
+    const check = vi.spyOn(cloudTypes, 'runCloudRepoCheck').mockResolvedValueOnce({ problems: [item] } as never);
+    try {
+      const { result } = renderBackup(true);
+      await act(async () => result.current.handleRepoCheck());
+      act(() => result.current.setPendingRecovery({ ...item, objectKey: 'backups/other.zip' }));
+      await act(async () => result.current.handleRecover());
+      expect(cloudApi.recoverBackupObject).not.toHaveBeenCalled();
+      vi.mocked(cloudApi.recoverBackupObject).mockResolvedValueOnce({
+        localPath: '/stage/recovered.zip', manifestChecksumVerified: kind === 'unlistedBackup',
+      });
+      vi.mocked(DataGovernanceApi.importZip).mockResolvedValueOnce({ job_id: 'recover' } as never);
+      vi.mocked(DataGovernanceApi.getBackupJob).mockResolvedValueOnce({
+        status: 'completed', result: { success: true, stats: { backup_id: 'B', restorable: true } },
+      } as never);
+      act(() => result.current.setPendingRecovery(item));
+      await act(async () => result.current.handleRecover());
+      expect(cloudApi.recoverBackupObject).toHaveBeenCalledWith(expect.objectContaining({ root: 'A' }), item.objectKey);
+      expect(cloudApi.downloadBackup).not.toHaveBeenCalled();
+      expect(DataGovernanceApi.importZip).toHaveBeenCalledWith('/stage/recovered.zip', undefined, undefined, true);
+      expect(cloudApi.releaseTransfer).toHaveBeenCalledWith('/stage/recovered.zip');
+      expect(DataGovernanceApi.restoreBackup).not.toHaveBeenCalled();
+      expect(TauriAPI.restartApp).not.toHaveBeenCalled();
+      expect(result.current.opProgress).toBeNull();
+      if (kind === 'orphanObject') expect(showGlobalNotification).toHaveBeenCalledWith(
+        'warning', 'cloudStorage:history.imported', 'cloudStorage:repoCheck.recoveredWithoutChecksum',
+      );
+    } finally { check.mockRestore(); }
+  });
+
+  test.each(['before', 'during'] as const)('abandons recovery when the saved target changes %s the download', async when => {
+    let revision = 1;
+    const item = { kind: 'orphanObject' as const, versionId: 'file', objectKey: 'backups/file.zip', detail: '' };
+    const check = vi.spyOn(cloudTypes, 'runCloudRepoCheck').mockResolvedValueOnce({ problems: [item] } as never);
+    try {
+      const { result } = renderBackup(true, undefined, () => revision);
+      await act(async () => result.current.handleRepoCheck());
+      act(() => result.current.setPendingRecovery(item));
+      if (when === 'before') revision++;
+      else vi.mocked(cloudApi.recoverBackupObject).mockImplementationOnce(async () => {
+        revision++;
+        return { localPath: '/stale.zip', manifestChecksumVerified: true };
+      });
+      await act(async () => result.current.handleRecover());
+      expect(cloudApi.recoverBackupObject).toHaveBeenCalledTimes(when === 'before' ? 0 : 1);
+      if (when === 'during') expect(cloudApi.releaseTransfer).toHaveBeenCalledWith('/stale.zip');
+      else expect(cloudApi.releaseTransfer).not.toHaveBeenCalled();
+      expect(result.current.opProgress).toBeNull();
+      expect(DataGovernanceApi.importZip).not.toHaveBeenCalled();
+      expect(DataGovernanceApi.restoreBackup).not.toHaveBeenCalled();
+    } finally { check.mockRestore(); }
+  });
+
+  test('an expired import job ends polling without guessing a backup id or scheduling a restore', async () => {
+    vi.mocked(cloudApi.downloadBackup).mockResolvedValueOnce({ localPath: '/stage/old.zip' } as never);
+    vi.mocked(DataGovernanceApi.importZip).mockResolvedValueOnce({ job_id: 'expired' } as never);
+    vi.mocked(DataGovernanceApi.getBackupJob).mockResolvedValueOnce(null);
+    const { result } = renderBackup(true);
+    act(() => result.current.openRestoreConfirm('other-device'));
+    await act(async () => result.current.handleRestore());
+    expect(DataGovernanceApi.getBackupJob).toHaveBeenCalledOnce();
+    expect(result.current.opProgress?.error).toBeTruthy();
+    expect(DataGovernanceApi.restoreBackup).not.toHaveBeenCalled();
+    expect(TauriAPI.restartApp).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    { web: false, encrypted: true, stats: { restorable: true }, kind: 'disaster_recovery' },
+    { web: true, encrypted: false, stats: {}, kind: 'partial_archive' },
+    { web: true, encrypted: true, stats: {}, kind: null },
+    { web: false, encrypted: true, stats: { restorable: false, recovery_kind: 'partial_archive' }, kind: null },
+  ])('uses a host-owned temporary archive and confirms recovery before upload $web $encrypted $kind', async ({ web, encrypted, stats, kind }) => {
+    vi.stubGlobal('__DS_PLATFORM__', { kind: 'mobile', os: 'android' });
+    platformState.web = web;
+    const path = web ? '/web/stage/export.zip' : '/tmp/app-data/tmp/backups/stage/export.zip';
+    try {
+      vi.mocked(DataGovernanceApi.backupTiered).mockResolvedValueOnce({ job_id: 'snapshot' } as never);
+      vi.mocked(DataGovernanceApi.exportZip).mockResolvedValueOnce({ job_id: 'zip' } as never);
+      vi.mocked(DataGovernanceApi.getBackupJob)
+        .mockResolvedValueOnce({ status: 'completed', result: { success: true, stats: { backup_id: 'local-01' } } } as never)
+        .mockResolvedValueOnce({ status: 'completed', result: { success: true, resolved_path: path, stats } } as never);
+      if (kind) vi.mocked(cloudApi.uploadBackup).mockResolvedValueOnce({ version: { id: 'test' }, prunedVersions: [] } as never);
+      const { result } = renderBackup(encrypted);
+      expect(result.current.effectiveDeviceLastSyncTime).toBe('2026-12-10T10:00:00Z');
+      await act(async () => result.current.handleBackupAndUpload());
+      expect(DataGovernanceApi.exportZip).toHaveBeenCalledWith(
+        'local-01', undefined, undefined, undefined, undefined, encrypted || undefined, { forCloudUpload: true },
+      );
+      expect(cloudApi.releaseTransfer).toHaveBeenCalledWith(path);
+      if (kind) {
+        expect(cloudApi.uploadBackup).toHaveBeenCalledWith(expect.anything(), path, '0.0.0-test', undefined, kind);
+      } else {
+        expect(cloudApi.uploadBackup).not.toHaveBeenCalled();
+        expect(result.current.opProgress?.error).toBeTruthy();
+        act(() => result.current.retryFailedOperation());
+        expect(result.current.uploadConfirmOpen).toBe(true);
+        expect(DataGovernanceApi.backupTiered).toHaveBeenCalledOnce();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test.each([
+    ['partial_archive', false, false],
+    ['partial_archive', false, true],
+    ['partial_archive', true, true],
+    ['disaster_recovery', false, false],
+    ['disaster_recovery', true, false],
+  ] as const)('import only never activates a %s package, even on retry (legacy ZIP %s, missing media %s)', async (recoveryKind, legacy, missing) => {
+    vi.mocked(cloudApi.downloadBackup)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ localPath: '/downloaded.zip' } as never);
+    vi.mocked(DataGovernanceApi.importZip).mockResolvedValueOnce({ job_id: 'check' } as never);
+    vi.mocked(DataGovernanceApi.getBackupJob).mockResolvedValueOnce({
+      status: 'completed', result: { success: true, stats: {
+        backup_id: 'local-B', recovery_kind: recoveryKind, ...(legacy ? { legacy_partial_encryption: true } : {}),
+        ...(missing ? { legacy_anki_media_missing: true } : {}),
+      } },
+    } as never);
+    const { result } = renderBackup(true, 'partial_archive');
+    act(() => result.current.openRestoreConfirm('other-device'));
+    expect(result.current.restoreConfirmOpen).toBe(false);
+    act(() => result.current.openRestoreConfirm('other-device', 'import'));
+    await act(async () => result.current.handleRestore());
+    act(() => result.current.retryFailedOperation());
+    expect(result.current.restoreConfirmOpen).toBe(true);
+    expect(result.current.downloadAction).toBe('import');
+    await act(async () => result.current.handleRestore());
+    expect(DataGovernanceApi.importZip).toHaveBeenCalledWith('/downloaded.zip', undefined, undefined, true);
+    expect(DataGovernanceApi.checkDiskSpaceForRestore).not.toHaveBeenCalled();
+    expect(DataGovernanceApi.restoreBackup).not.toHaveBeenCalled();
+    expect(TauriAPI.restartApp).not.toHaveBeenCalled();
+    const message = recoveryKind === 'partial_archive' ? 'cloudStorage:history.importedPortable' : 'cloudStorage:history.imported';
+    if (missing) expect(showGlobalNotification).toHaveBeenCalledWith('warning', message, legacy
+      ? 'data:governance.anki_media_missing data:governance.legacy_zip_partial_encryption'
+      : 'data:governance.anki_media_missing');
+    else if (legacy) expect(showGlobalNotification).toHaveBeenCalledWith('warning', message, 'data:governance.legacy_zip_partial_encryption');
+    else expect(showGlobalNotification).toHaveBeenCalledWith('success', message);
+  });
+
+  test('a different target after import stops the cutover and offers no stale retry', async () => {
+    vi.mocked(cloudApi.downloadBackup).mockResolvedValueOnce({ localPath: '/stage/imported.zip' } as never);
+    vi.mocked(DataGovernanceApi.importZip).mockResolvedValueOnce({ job_id: 'import' } as never);
+    vi.mocked(DataGovernanceApi.checkDiskSpaceForRestore).mockResolvedValueOnce({ has_enough_space: true } as never);
+    vi.mocked(DataGovernanceApi.restoreBackup).mockResolvedValueOnce({ job_id: 'restore' } as never);
+    vi.mocked(DataGovernanceApi.getBackupJob)
+      .mockResolvedValueOnce({ status: 'completed', result: { success: true, stats: { backup_id: 'B' } } } as never)
+      .mockResolvedValueOnce({ status: 'failed', message: '[E_CLOUD_CONFIG_TARGET_CHANGED] account changed' } as never);
+    const { result } = renderBackup(true);
+    act(() => result.current.openRestoreConfirm('other-device'));
+    await act(async () => result.current.handleRestore());
+    expect(DataGovernanceApi.restoreBackup).toHaveBeenCalledWith('B', undefined, { provider: 'webdav', root: 'A' });
+    expect(result.current.opProgress).toMatchObject({ error: 'cloudStorage:errors.restoreTargetChanged', retryable: false });
+    act(() => result.current.retryFailedOperation());
+    expect(result.current.restoreConfirmOpen).toBe(false);
+    expect(TauriAPI.restartApp).not.toHaveBeenCalled();
+  });
+
+  test('reconfirms retry and keeps the write barrier when the restored app cannot restart', async () => {
+    const initial = useSystemStatusStore.getState();
+    const auto = useAutoSyncStore.getState();
+    useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'before-restore' });
+    try {
+      vi.mocked(cloudApi.downloadBackup)
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValueOnce({ localPath: '/local.zip' } as never);
+      vi.mocked(DataGovernanceApi.importZip).mockResolvedValueOnce({ job_id: 'import' } as never);
+      vi.mocked(DataGovernanceApi.checkDiskSpaceForRestore).mockResolvedValueOnce({ has_enough_space: true } as never);
+      vi.mocked(DataGovernanceApi.restoreBackup).mockResolvedValueOnce({ job_id: 'restore' } as never);
+      vi.mocked(DataGovernanceApi.getBackupJob)
+        .mockResolvedValueOnce({ status: 'completed', result: { success: true, stats: { backup_id: 'B' } } } as never)
+        .mockResolvedValueOnce({ status: 'completed', result: { success: true, stats: { pre_restore_restorable: false } } } as never);
+      vi.mocked(TauriAPI.restartApp).mockRejectedValueOnce(new Error('restart unavailable'));
+      const { result } = renderBackup(true);
+      act(() => result.current.openRestoreConfirm('other-device'));
+      await act(async () => result.current.handleRestore());
+      act(() => result.current.retryFailedOperation());
+      expect(result.current.restoreConfirmOpen).toBe(true);
+      expect(cloudApi.downloadBackup).toHaveBeenCalledOnce();
+      expect(useAutoSyncStore.getState().enabled).toBe(true);
+      await act(async () => result.current.handleRestore());
+      expect(useSystemStatusStore.getState().maintenanceRequiresRestart).toBe(true);
+      expect(DataGovernanceApi.restoreBackup).toHaveBeenCalledWith('B', undefined, { provider: 'webdav', root: 'A' });
+      expect(useAutoSyncStore.getState().enabled).toBe(false);
+      expect(showGlobalNotification).toHaveBeenCalledWith('warning', 'data:governance.pre_restore_incomplete');
+      expect(showGlobalNotification).toHaveBeenCalledWith('warning', 'cloudStorage:download.restartManually');
+      expect(result.current.opProgress).toBeNull();
+      act(() => result.current.retryFailedOperation());
+      expect(DataGovernanceApi.restoreBackup).toHaveBeenCalledOnce();
+    } finally {
+      act(() => useSystemStatusStore.setState(initial));
+      act(() => useAutoSyncStore.setState(auto));
+    }
+  });
+
+  test('shows pending credential status instead of a plaintext warning, and explains contradictory versions', async () => {
+    let finish!: (status: Awaited<ReturnType<typeof cloudApi.getCredentialStatus>>) => void;
+    vi.mocked(cloudApi.getCredentialStatus).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    vi.mocked(cloudApi.resolveCloudStorageConfig).mockResolvedValueOnce({
+      provider: 'webdav', root: 'A', webdav: { endpoint: 'https://dav.example.test', username: 'test', password: '' },
+    });
+    vi.mocked(cloudApi.getSyncStatus).mockResolvedValueOnce({ connected: true } as never);
+    vi.mocked(cloudApi.listVersions).mockRejectedValueOnce(Object.assign(new Error('conflict'), { code: 'E_CLOUD_MANIFEST_CONFLICT' }));
+    render(<CloudStorageSection />);
+    expect(await screen.findByText('cloudStorage:encryption.statusChecking')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'cloudStorage:actions.clearConfig' })).toBeDisabled();
+    expect(screen.queryByText('cloudStorage:encryption.statusNotConfigured')).not.toBeInTheDocument();
+    expect(await screen.findByTestId('cloud-backup-upload-now-btn')).toBeDisabled();
+    expect(await screen.findByText(/cloudStorage:errors.conflictingManifest/)).toBeInTheDocument();
+    await act(async () => finish({ webdavPasswordConfigured: true, encryptionPasswordConfigured: true,
+      s3SecretAccessKeyConfigured: false, ftpPasswordConfigured: false }));
+    expect(await screen.findByText('cloudStorage:encryption.statusConfigured')).toBeInTheDocument();
+  });
+
+  test('a missing folder has no history until a successful read and cannot show a stale latest backup', async () => {
+    vi.mocked(cloudApi.resolveCloudStorageConfig).mockResolvedValueOnce({
+      provider: 'webdav', root: 'A', webdav: { endpoint: 'https://dav.example.test', username: 'test', password: '' },
+    });
+    vi.mocked(cloudApi.getSyncStatus)
+      .mockResolvedValueOnce({ connected: false, cloudVersionCount: 0, error: 'missing' })
+      .mockResolvedValueOnce({ connected: true, cloudVersionCount: 1, latestVersion: { id: 'removed-by-another-device' } } as never);
+    vi.mocked(cloudApi.listVersions).mockResolvedValueOnce([]);
+    const { result } = renderHook(() => useCloudConfigController({
+      t: ((s: string) => s) as never, pairingRevision: 0, setOpProgress: vi.fn(),
+    }));
+    await waitFor(() => expect(result.current.historyState).toBe('failed'));
+    expect(result.current.historyErrorCode).toBe('CLOUD_FOLDER_UNAVAILABLE');
+    expect(cloudApi.checkConnection).not.toHaveBeenCalled();
+    expect(cloudApi.listVersions).not.toHaveBeenCalled();
+    await act(async () => { await result.current.refreshStatus(); });
+    expect(result.current.historyState).toBe('ready');
+    expect(result.current.syncStatus?.latestVersion).toBeUndefined();
+    expect(result.current.syncStatus?.cloudVersionCount).toBe(0);
+  });
+
+  test('drops directory A history before a failed refresh of B and retries B', async () => {
+    const config = {
+      provider: 'webdav' as const,
+      webdav: { endpoint: 'https://dav.example.test', username: 'student', password: '' },
+      root: 'A',
+    };
+    vi.mocked(cloudApi.resolveCloudStorageConfig).mockResolvedValueOnce(config);
+    vi.mocked(cloudApi.getSyncStatus).mockResolvedValue({ connected: true } as never);
+    vi.mocked(cloudApi.listVersions)
+      .mockResolvedValueOnce([{ id: 'version-A' }] as never)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce([{ id: 'version-B' }] as never);
+    vi.mocked(cloudApi.publishCloudConfig).mockResolvedValueOnce({
+      ok: true, generation: 2, provider: 'webdav', config: { ...config, root: 'B' },
+    } as never);
+    const options = { t: ((s: string) => s) as never, pairingRevision: 0, setOpProgress: vi.fn() };
+    const { result } = renderHook(() => useCloudConfigController(options));
+    await waitFor(() => expect(result.current.versions[0]?.id).toBe('version-A'));
+    act(() => result.current.setRoot('B'));
+    expect(result.current.versions).toEqual([]);
+    await act(async () => { await result.current.doSaveConfig(false); });
+    expect(result.current.versions).toEqual([]);
+    expect(result.current.historyState).toBe('failed');
+    await act(async () => { await result.current.refreshStatus(); });
+    expect(vi.mocked(cloudApi.listVersions).mock.calls.at(-1)?.[0]?.root).toBe('B');
+    expect(result.current.versions[0]?.id).toBe('version-B');
+    expect(showGlobalNotification).toHaveBeenCalledWith('success', 'cloudStorage:messages.configSaved');
+  });
+
+  test('a delayed publish cannot announce success for a draft or overwrite the paired cache', async () => {
+    const config = {
+      provider: 'webdav' as const,
+      webdav: { endpoint: 'https://dav.example.test', username: 'test', password: '' },
+      root: 'A',
+    };
+    vi.mocked(cloudApi.resolveCloudStorageConfig)
+      .mockResolvedValueOnce(config)
+      .mockResolvedValueOnce({ ...config, root: 'B' });
+    let release!: () => void;
+    vi.mocked(cloudApi.publishCloudConfig).mockReturnValueOnce(new Promise(resolve => {
+      release = () => resolve({ config: { ...config, root: 'C' } } as never);
+    }));
+    const t = ((s: string) => s) as never;
+    const { result, rerender } = renderHook((pairingRevision: number) =>
+      useCloudConfigController({ t, pairingRevision, setOpProgress: vi.fn() }), { initialProps: 0 });
+    await waitFor(() => expect(result.current.root).toBe('A'));
+    act(() => result.current.setRoot('C'));
+    act(() => { void result.current.doSaveConfig(false); });
+    expect(result.current.saving).toBe(true);
+    rerender(1);
+    await waitFor(() => expect(result.current.hasSavedConfig).toBe(true));
+    localStorage.setItem(cloudTypes.CONFIG_STORAGE_KEY, 'paired-B');
+    await act(async () => { release(); });
+    expect(result.current.saving).toBe(false);
+    expect(result.current.root).toBe('C');
+    expect(result.current.configPhase).toBe('draft');
+    expect(localStorage.getItem(cloudTypes.CONFIG_STORAGE_KEY)).toBe('paired-B');
+    expect(showGlobalNotification).not.toHaveBeenCalledWith('success', 'cloudStorage:messages.configSaved');
+  });
+
+  test('pairing revokes old retry, confirmations and delayed connection even for identical version IDs', async () => {
+    const config = {
+      provider: 'webdav' as const,
+      webdav: { endpoint: 'https://dav.example.test', username: 'test', password: '' },
+      root: 'A',
+    };
+    vi.mocked(cloudApi.resolveCloudStorageConfig)
+      .mockResolvedValueOnce(config)
+      .mockResolvedValueOnce({ ...config, root: 'B' });
+    vi.mocked(cloudApi.getCredentialStatus).mockResolvedValueOnce({
+      webdavPasswordConfigured: true, ftpPasswordConfigured: false,
+      s3SecretAccessKeyConfigured: false, encryptionPasswordConfigured: false,
+    });
+    vi.mocked(cloudApi.getSyncStatus).mockResolvedValue({ connected: true } as never);
+    vi.mocked(cloudApi.listVersions).mockImplementation(async config => [
+      { id: 'same', note: config.root },
+    ] as never);
+    vi.mocked(cloudApi.downloadBackup).mockRejectedValueOnce(new Error('download offline'));
+    let finishConnection!: (connected: boolean) => void;
+    vi.mocked(cloudApi.checkConnection).mockReturnValueOnce(
+      new Promise<boolean>(resolve => { finishConnection = resolve; }),
+    );
+    const t = ((key: string) => key) as never;
+    const { result, rerender } = renderHook((pairingRevision: number) => {
+      const [opProgress, setOpProgress] = React.useState<import('../cloud-sync/types').SyncOpProgress | null>(null);
+      const cfg = useCloudConfigController({ t, pairingRevision, setOpProgress });
+      const ops = useCloudBackupRestore({
+        ...cfg, t, pairingRevision, opProgress, setOpProgress,
+        encryptionPasswordConfigured: false, latestIncrementalSyncAt: null,
+      });
+      return { ...cfg, ...ops, opProgress };
+    }, { initialProps: 0 });
+    await waitFor(() => expect(result.current.versions[0]?.note).toBe('A'));
+    act(() => result.current.openRestoreConfirm('same'));
+    await act(async () => result.current.handleRestore());
+    expect(result.current.opProgress?.error).toBeTruthy();
+    act(() => {
+      result.current.openDeleteConfirm('same');
+      void result.current.testConnection();
+    });
+    expect(result.current.deleteConfirmOpen).toBe(true);
+    expect(cloudApi.checkConnection).toHaveBeenCalledOnce();
+    rerender(1);
+    await waitFor(() => expect(result.current.versions[0]?.note).toBe('B'));
+    await act(async () => { finishConnection(true); });
+    expect(result.current.versions[0]?.note).toBe('B');
+    expect(result.current.opProgress).toBeNull();
+    expect(result.current.deleteConfirmOpen).toBe(false);
+    await act(async () => {
+      result.current.retryFailedOperation();
+      await result.current.handleDeleteVersion();
+    });
+    expect(cloudApi.deleteVersion).not.toHaveBeenCalled();
+    expect(cloudApi.downloadBackup).toHaveBeenCalledOnce();
+  });
+
+  test('combines unremoved files, isolates directories and only resolves versions already checked', async () => {
+    const refreshStatus = vi.fn(async () => {});
+    const partial = Object.assign(new Error('file cleanup failed'), { code: 'E_CLOUD_VERSION_FILE_REMAINS' });
+    vi.mocked(cloudApi.deleteVersion).mockRejectedValueOnce(partial).mockRejectedValueOnce(partial);
+    const { result, rerender } = renderHook((pairingRevision: number) => useCloudBackupRestore({
+      t: ((s: string) => s) as never,
+      configPhase: 'published', connectionStatus: 'connected', hasSavedConfig: true,
+      pairingRevision, historyState: 'ready', getConfigRevision: () => pairingRevision,
+      encryptionPassword: '', encryptionPasswordConfigured: false, syncStatus: null,
+      versions: [{ id: 'A1' }, { id: 'A2' }] as never, latestIncrementalSyncAt: null,
+      buildConfig: () => ({ provider: 'webdav', root: pairingRevision ? 'B' : 'A' }),
+      localizeCloudError: String, refreshStatus, opProgress: null, setOpProgress: vi.fn(),
+    }), { initialProps: 0 });
+    const remove = async (id: string) => {
+      act(() => result.current.openDeleteConfirm(id));
+      await act(async () => { await result.current.handleDeleteVersion(); });
+    };
+    await remove('A1');
+    expect(result.current.unremovedVersions).toEqual(['A1']);
+    expect(refreshStatus).toHaveBeenCalledOnce();
+    let release!: () => void;
+    const check = vi.spyOn(cloudTypes, 'runCloudRepoCheck').mockReturnValueOnce(new Promise(resolve => {
+      release = () => resolve({ status: 'ok', listingTruncated: false, problemsTruncated: false } as never);
+    })).mockResolvedValueOnce({ status: 'incomplete', listingTruncated: true } as never);
+    try {
+      act(() => { void result.current.handleRepoCheck(); });
+      await remove('A2');
+      expect(result.current.unremovedVersions).toEqual(['A1', 'A2']);
+      expect(refreshStatus).toHaveBeenCalledTimes(2);
+      await act(async () => { release(); });
+      expect(result.current.unremovedVersions).toEqual(['A2']);
+      expect(result.current.repoCheckReport).toBeNull();
+      await act(async () => { await result.current.handleRepoCheck(); });
+      expect(result.current.unremovedVersions).toEqual(['A2']);
+      rerender(1);
+      expect(result.current.unremovedVersions).toEqual([]);
+      rerender(0);
+      expect(result.current.unremovedVersions).toEqual(['A2']);
+    } finally {
+      check.mockRestore();
+    }
   });
 
   test('clearing the configuration requires explicit confirmation in a danger dialog', async () => {
@@ -140,6 +571,7 @@ describe('CloudStorageSection cloud UI guarantees', () => {
     const clearButton = await screen.findByRole('button', {
       name: 'cloudStorage:actions.clearConfig',
     });
+    await waitFor(() => expect(clearButton).toBeEnabled());
     fireEvent.click(clearButton);
 
     // 第一次点击只打开确认框，绝不直接清除
@@ -179,8 +611,36 @@ describe('CloudStorageSection cloud UI guarantees', () => {
     ).toBeInTheDocument();
   });
 
+  test('an old unbound key is preserved until the user enters a password or disables encryption', async () => {
+    vi.mocked(cloudApi.getCredentialStatus).mockResolvedValueOnce({
+      webdavPasswordConfigured: true, s3SecretAccessKeyConfigured: false, ftpPasswordConfigured: false,
+      encryptionPasswordConfigured: true, generation: 4,
+    });
+    render(<CloudStorageSection />);
+    expect(await screen.findByText('cloudStorage:encryption.statusUnbound')).toBeInTheDocument();
+    expect(screen.getByText('cloudStorage:errors.encryptionAccountRequired')).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText('cloudStorage:encryption.placeholderConfigured')).toBeNull();
+    const setField = (id: string, value: string) =>
+      fireEvent.change(document.getElementById(id)!, { target: { value } });
+    setField('webdav-endpoint', 'https://dav.example.test/');
+    setField('webdav-username', 'another');
+    setField('webdav-password', 'second password');
+    const save = screen.getByRole('button', { name: 'cloudStorage:actions.save' });
+    expect(save).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'cloudStorage:actions.testConnection' })).toBeEnabled();
+    setField('cloud-encryption-password', 'old or new archive key');
+    expect(save).toBeEnabled();
+    setField('cloud-encryption-password', '  ');
+    expect(save).toBeDisabled();
+    expect(cloudApi.clearEncryptionPassword).not.toHaveBeenCalled();
+    expect(cloudApi.publishCloudConfig).not.toHaveBeenCalled();
+  });
+
   test('disabling e2ee requires explicit confirmation and only clears the encryption password', async () => {
-    vi.mocked(cloudApi.getCredentialStatus).mockResolvedValue({
+    vi.mocked(cloudApi.resolveCloudStorageConfig).mockResolvedValueOnce({
+      provider: 'webdav', root: 'A', webdav: { endpoint: 'https://dav.example.test', username: 'test', password: '' },
+    });
+    vi.mocked(cloudApi.getCredentialStatus).mockResolvedValueOnce({
       webdavPasswordConfigured: true,
       s3SecretAccessKeyConfigured: false,
       ftpPasswordConfigured: false,
@@ -368,7 +828,7 @@ describe('CloudStorageSection cloud UI guarantees', () => {
           webdavPassword: 'webdav-secret',
           encryptionPassword: 'short6',
         }),
-        { encryptionPasswordIsPreexisting: true },
+        { encryptionPasswordIsPreexisting: true, expected: { config: null } },
       );
     });
     expect(cloudApi.saveCredentials).not.toHaveBeenCalled();

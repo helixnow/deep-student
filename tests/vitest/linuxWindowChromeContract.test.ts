@@ -94,11 +94,12 @@ describe('Linux window chrome contract (#65/#66)', () => {
   it('原生装饰开启时，壳层不为 Linux 重复渲染自定义窗口按钮', () => {
     if (linuxHasNativeChrome) {
       expect(rendersLinuxCustomControls).toBe(false);
-      // 当前的平台门控快照：主壳层与工作台菜单栏的自定义三键仅限 Windows。
-      // 若这两行改动（例如把控件扩展到 Linux），需同步复核 linux conf 的
-      // decorations 设置，避免出现双份窗口按钮或两头皆无。
-      expect(appSource).toContain('{isWindows() && <WindowControls />}');
-      expect(statusBarSource).toContain('const winChromeInset = isWindows();');
+      // 主壳层与工作台菜单栏的自定义三键都只属于原生 Windows 窗口。
+      expect(appSource).toContain('const windowsFrame = isWindows() && !isWebUiShell();');
+      expect(appSource).toContain('{windowsFrame && <WindowControls />}');
+      expect(statusBarSource).toContain('const nativeChrome = !isWebUiShell();');
+      expect(statusBarSource).toContain('const winChromeInset = nativeChrome && isWindows();');
+      expect(statusBarSource).toMatch(/\{winChromeInset \? \(\s*<div[^>]*>\s*<WindowControls \/>/);
     }
   });
 });

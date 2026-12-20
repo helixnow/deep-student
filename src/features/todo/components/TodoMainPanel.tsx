@@ -255,7 +255,11 @@ export const MobileDetailOverlay: React.FC<{
     if (shouldClose) onCloseRef.current();
   }, [setEdgeDrag]);
 
-  if (!visible) return null;
+  React.useLayoutEffect(() => {
+    containerRef.current?.toggleAttribute('inert', !open);
+  }, [open]);
+
+  if (!visible && !open) return null;
 
   return (
     <div
@@ -364,6 +368,43 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
 
   // 面板根节点：快捷键门禁用它判定承载环境（legacy 页面 vs workbench 窗口）
   const panelRootRef = useRef<HTMLDivElement | null>(null);
+  const listColumnRef = useRef<HTMLDivElement | null>(null);
+  const detailOpener = useRef<HTMLElement | null>(null);
+  const detailId = selectedItem?.id;
+
+  React.useLayoutEffect(() => {
+    const root = panelRootRef.current;
+    const list = listColumnRef.current;
+    if (!root || !list) return;
+    // 与实际容器查询结果同步。桌面分屏也可能使用覆盖布局，宽窗并排时列表仍可用。
+    const syncDetail = () => {
+      const detail = detailId ? root.querySelector<HTMLElement>('[data-todo-detail-panel]') : null;
+      const coversList = !!detail && (isSmallScreen || getComputedStyle(detail).position === 'absolute');
+      const active = document.activeElement;
+      if (coversList && detail) {
+        if (active instanceof HTMLElement && list.contains(active)) detailOpener.current = active;
+        if (!list.hasAttribute('inert') || active === document.body) {
+          if (list.contains(active) || active === document.body) detail.focus({ preventScroll: true });
+        }
+        list.setAttribute('inert', '');
+      } else {
+        list.removeAttribute('inert');
+        if (!detailId) {
+          const opener = detailOpener.current;
+          detailOpener.current = null;
+          if (opener?.isConnected && (active === document.body || root.contains(active))) {
+            opener.focus({ preventScroll: true });
+          }
+        }
+      }
+    };
+    syncDetail();
+    if (!detailId || isSmallScreen || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncDetail);
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [detailId, isSmallScreen]);
+
   // 详情面板未保存修改守卫：Esc / 移动端覆盖层返回 / 移动端顶栏返回箭头先经详情守卫确认
   const internalDetailCloseGuardRef = useRef<((onConfirmClose: () => void) => boolean) | null>(null);
   const detailCloseGuardRef = externalDetailCloseGuardRef ?? internalDetailCloseGuardRef;
@@ -629,6 +670,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
   //   聚焦窗口内（窗壳 data-focused 仅聚焦时存在，见 WindowShell）。
   const handleDocumentKeyDown = useCallback((event: Event) => {
     const e = event as KeyboardEvent;
+    if (listColumnRef.current?.hasAttribute('inert') && e.key !== 'Escape') return;
     const moveFocus = (delta: number) => {
       const ids = visibleRowIdsRef.current;
       if (ids.length === 0) return;
@@ -1252,7 +1294,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
     // 高度会塌缩成内容高度，导致移动端详情覆盖层（absolute inset-0）跟着变矮
     <div ref={panelRootRef} className="@container/todo-main relative flex h-full min-w-0 flex-1 flex-row overflow-hidden">
       {/* 主列 */}
-      <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div ref={listColumnRef} className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* 顶部工具栏：经典壳桌面端走 useDesktopHeader；Workbench 窗口 portal 进窗口标题栏；移动端由 UnifiedMobileHeader 承载 */}
         {useClassicDesktopHeader ? null : toolbarPortalTarget ? (
           createPortal(
@@ -1690,33 +1732,33 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
               : undefined
           }
         />
-
-        {/* 移动端详情：全屏覆盖（滑入/滑出 + 系统返回键关闭；顶栏返回箭头由 TodoContentView 联动） */}
-        {isSmallScreen && (
-          <MobileDetailOverlay
-            open={!!selectedItem}
-            onClose={() => {
-              const guard = detailCloseGuardRef.current;
-              if (guard) {
-                guard(() => selectItem(null));
-              } else {
-                selectItem(null);
-              }
-            }}
-          >
-            {selectedItem && (
-              <TodoItemDetail
-                key={selectedItem.id}
-                item={selectedItem}
-                onClose={() => selectItem(null)}
-                requestCloseRef={detailCloseGuardRef}
-                className="w-full"
-                hideCloseButton
-              />
-            )}
-          </MobileDetailOverlay>
-        )}
       </div>
+
+      {/* 移动端详情：全屏覆盖（滑入/滑出 + 系统返回键关闭；顶栏返回箭头由 TodoContentView 联动） */}
+      {isSmallScreen && (
+        <MobileDetailOverlay
+          open={!!selectedItem}
+          onClose={() => {
+            const guard = detailCloseGuardRef.current;
+            if (guard) {
+              guard(() => selectItem(null));
+            } else {
+              selectItem(null);
+            }
+          }}
+        >
+          {selectedItem && (
+            <TodoItemDetail
+              key={selectedItem.id}
+              item={selectedItem}
+              onClose={() => selectItem(null)}
+              requestCloseRef={detailCloseGuardRef}
+              className="w-full"
+              hideCloseButton
+            />
+          )}
+        </MobileDetailOverlay>
+      )}
 
       {/* 桌面端详情：宽容器并排，窄分屏 (<680px) 自动转为右侧覆盖抽屉不挤压列表 */}
       {!isSmallScreen && selectedItem && (

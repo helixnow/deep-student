@@ -360,6 +360,16 @@ describe('InputBarUI T3 Code unified model / reasoning / permission selector', (
       expect(onPermissionPresetChange).toHaveBeenCalledWith('danger_full_access', true);
     });
 
+    // The permission dialog closes the menu. Its exit animation leaves an
+    // unclickable copy in the DOM briefly, so reopen it through the trigger.
+    const trigger = screen.getByTestId('thinking-runtime-menu-trigger');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await waitFor(() => expect(selector).not.toBeInTheDocument());
+    await user.click(trigger);
+    const reopened = await screen.findByTestId('t3-model-selector');
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(reopened.style.height).toBe(initialHeight);
+
     // Clicking 参数 morphs inside T3ModelSelectorPopover (zero separate panel, zero height change)
     onSetPanelState.mockClear();
     const paramsBtn = screen.getByTestId('t3-footer-advanced');
@@ -367,12 +377,13 @@ describe('InputBarUI T3 Code unified model / reasoning / permission selector', (
     expect(onSetPanelState).not.toHaveBeenCalledWith('advanced', true);
     expect(screen.getByTestId('t3-params-pane')).toBeInTheDocument();
     expect(screen.getByTestId('advanced-panel')).toHaveTextContent('Temperature Slider');
-    expect(selector.style.height).toBe(initialHeight);
+    expect(reopened.style.height).toBe(initialHeight);
 
     // Clicking ← 返回模型 morphs right back to the model list
     await user.click(screen.getByTestId('t3-params-back'));
     expect(screen.queryByTestId('t3-params-pane')).not.toBeInTheDocument();
     expect(screen.getByTestId('t3-model-list-pane')).toBeInTheDocument();
+    expect(reopened.style.height).toBe(initialHeight);
   });
 
   it('locks popover width and height across provider switches without jitter and adapts layout tier to viewport width', async () => {

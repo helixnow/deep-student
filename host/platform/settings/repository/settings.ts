@@ -10,7 +10,8 @@ const SAVE_SQL = `INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, 
              ON CONFLICT(key) DO UPDATE SET
                value = excluded.value,
                updated_at = excluded.updated_at
-             WHERE settings.value IS NOT excluded.value`;
+             WHERE settings.value IS NOT excluded.value
+                OR (?4 AND settings.updated_at IS NOT excluded.updated_at)`;
 // boundary-allow sql-outside-repository: settings 表是 F4 平台服务自有的仓储（Rust Database::*_setting），只经 ctx.storage 执行
 const GET_SQL = 'SELECT value FROM settings WHERE key = ?1';
 // boundary-allow sql-outside-repository: settings 表是 F4 平台服务自有的仓储（Rust Database::*_setting），只经 ctx.storage 执行
@@ -24,8 +25,8 @@ function toEscapedLikePrefixPattern(prefix: string): string {
   return `${prefix.replace(/[\\%_]/g, '\\$&')}%`;
 }
 
-export function saveSettingRow(exec: SqlExecutor, key: string, value: string, updatedAt: string): void {
-  exec.run(SAVE_SQL, [key, value, updatedAt]);
+export function saveSettingRow(exec: SqlExecutor, key: string, value: string, updatedAt: string, preserveSourceTime = false): void {
+  exec.run(SAVE_SQL, [key, value, updatedAt, preserveSourceTime ? 1 : 0]);
 }
 
 export function getSettingRow(exec: SqlExecutor, key: string): string | null {

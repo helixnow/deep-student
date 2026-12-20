@@ -51,6 +51,16 @@ describe('renderCardFaceLatexHtml：$...$ 行内公式', () => {
     expect(visibleText(html!)).toContain('花了 $5 买书');
   });
 
+  it('保留裸百分数及其后的运算，原有转义、普通正文、标签属性和代码保持原样', () => {
+    const html = renderCardTemplateMath(
+      '<p title="30%">漏报率 $15/50=0.30=30%$，正文 30%。</p>'
+      + '<code>$30%$</code>\\[30%+32.5\\%=62.5%\\]', 'mathml',
+    );
+    expect(visibleText(html)).toBe('漏报率 15/50=0.30=30%，正文 30%。$30%$30%+32.5%=62.5%');
+    expect(html).toContain('<p title="30%">');
+    expect(html).toContain('<code>$30%$</code>');
+  });
+
   it('其余定界符紧邻中文标点同样渲染', () => {
     const html = renderCardFaceLatexHtml('函数\\(f(x)\\)，积分$$\\int_0^1 f$$。及\\[a=b\\]！', 'mathml');
     expect(countMath(html!)).toBe(3);
@@ -61,6 +71,104 @@ describe('renderCardFaceLatexHtml：$...$ 行内公式', () => {
 });
 
 describe('renderCardTemplateMath：模板 HTML', () => {
+  it('只加粗正文和公式，保留代码、连续幂运算、转义星号和属性', () => {
+    const html = renderCardTemplateMath(
+      '<p title="**属性**">分母是**全部有问题的书**，漏检率为**$20/200$**。</p>'
+      + '<p>`a**b**c + $x$` 与 x**2**3，\\**原文**</p>'
+      + '<pre>**代码**</pre><code>**示例**</code>'
+      + '<p>**&lt;b&gt;文本&lt;/b&gt;**</p>',
+    );
+    const root = document.createElement('div');
+    root.innerHTML = html;
+    expect(root.querySelector('p')?.title).toBe('**属性**');
+    expect(root.querySelectorAll('strong')).toHaveLength(3);
+    expect(root.querySelector('strong')?.textContent).toBe('全部有问题的书');
+    expect(root.querySelectorAll('strong math')).toHaveLength(1);
+    expect(root.querySelector('p code')?.textContent).toBe('a**b**c + $x$');
+    expect(root.textContent).toContain('x**2**3，\\**原文**');
+    expect(root.textContent).toContain('**代码****示例**');
+    expect(root.textContent).toContain('<b>文本</b>');
+    expect(root.querySelector('b')).toBeNull();
+  });
+
+  it('保留 design-footnote 中紧挨变量的小于号、题目后半句和脚注', () => {
+    const html = renderCardTemplateMath(
+      '<div>拉格朗日中值公式对 $b<a$ 的情形是否成立？<sup>1</sup></div>',
+    );
+    expect(countMath(html)).toBe(1);
+    expect(html).toContain('<annotation encoding="application/x-tex">b&lt;a</annotation>');
+    expect(html).toContain(' 的情形是否成立？<sup>1</sup>');
+  });
+
+  it('不重复转义实体，保留链接、属性及填空模板的 HTML', () => {
+    const html = renderCardTemplateMath(
+      '<a href="/notes?a=1&amp;b=2" title="$x$">\\(0<x<y\\)</a>'
+      + '<p>$$b&lt;a$$，\\[x<y\\]</p>'
+      + '$<span class="cloze-revealed">b<a</span>$',
+      'mathml',
+    );
+    expect(countMath(html)).toBe(4);
+    expect(html).toContain('<a href="/notes?a=1&amp;b=2" title="$x$"><span class="katex">');
+    expect(html).toContain('<span class="cloze-revealed"><span class="katex">');
+    expect(html).not.toContain('&amp;lt;');
+  });
+
+  it('金额不与链接属性内的 $ 配对，链接正文的公式正常渲染', () => {
+    const html = renderCardTemplateMath('售价 $5<a href="/note" title="$x$">条件 $x<y$</a>');
+    expect(html).toContain('售价 $5<a href="/note" title="$x$">条件 ');
+    expect(countMath(html)).toBe(1);
+  });
+
+  it('保留比较式中形似 HTML 标签的单字母，并保持代码和成对标签原样', () => {
+    const html = renderCardTemplateMath(
+      '<p>$x<y>z$、$$a<b>c$$、\\(u<i>v\\)、\\[u<a>v\\]</p>'
+      + '<p>$<span class="cloze-revealed">x<y>z</span>$</p>'
+      + '<i>斜体</i><b>粗体</b><a href="/a">链接</a>'
+      + '<code>$x<y>z$</code><pre>$$a<b>c$$</pre>',
+    );
+    const root = document.createElement('div');
+    root.innerHTML = html;
+    expect([...root.querySelectorAll('annotation')].map((node) => node.textContent))
+      .toEqual(['x<y>z', 'a<b>c', 'u<i>v', 'u<a>v', 'x<y>z']);
+    expect(root.querySelector('.cloze-revealed math')).not.toBeNull();
+    expect(root.querySelector('i')?.textContent).toBe('斜体');
+    expect(root.querySelector('b')?.textContent).toBe('粗体');
+    expect(root.querySelector('a')?.getAttribute('href')).toBe('/a');
+    expect(root.querySelector('code')?.textContent).toBe('$x<y>z$');
+    expect(root.querySelector('pre')?.textContent).toBe('$$a<b>c$$');
+  });
+
+  it.each(['i', 'b', 'a'])('不把填空答案中配对的 %s 标签读成比较式', (tag) => {
+    const html = renderCardTemplateMath(
+      `$<span class="cloze-revealed">x<${tag}>y</${tag}></span>$`,
+    );
+    expect(html).toContain('<annotation encoding="application/x-tex">xy</annotation>');
+  });
+
+  it('保留连续比较、多字母项与跨行区块，填空答案和代码不丢变量', () => {
+    const html = renderCardTemplateMath(
+      '<p>$0<x<y>z>1$、$a<mn>b$、$a<b>c<d>e$、$$a<mn>\nb$$</p>'
+      + '<p>$<span class="cloze-revealed">a<mn>b</span>$</p>'
+      + '<code>$a<mn>b$</code><pre>$$a<b>c<d>e$$</pre>',
+    );
+    const root = document.createElement('div');
+    root.innerHTML = html;
+    expect([...root.querySelectorAll('annotation')].map((node) => node.textContent))
+      .toEqual(['0<x<y>z>1', 'a<mn>b', 'a<b>c<d>e', 'a<mn>\nb', 'a<mn>b']);
+    expect(root.querySelector('.cloze-revealed math')).not.toBeNull();
+    expect(root.querySelector('code')?.textContent).toBe('$a<mn>b$');
+    expect(root.querySelector('pre')?.textContent).toBe('$$a<b>c<d>e$$');
+  });
+
+  it.each([
+    '<div>$1<b>some<i>USD$</i></b></div>',
+    '<p>$a<br>b$</p>',
+    '<p>$x<img>y$</p>',
+    'a<script>const text="$a<mn>b$";</script>',
+  ])('保持 HTML 原样 %s', (html) => {
+    expect(renderCardTemplateMath(html)).toBe(html);
+  });
+
   it('公式 div 与说明 p 中的公式一并渲染，属性与代码不动', () => {
     const html = renderCardTemplateMath(
       `<div class="arch-formula">$f'(\\xi)=0$</div>`

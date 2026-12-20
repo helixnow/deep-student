@@ -22,6 +22,8 @@ import { newMessageVariants } from '@/styles/motion-variants';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { MessageItem } from './MessageItem';
 import { clearPdfPageCache } from './renderers/MarkdownRenderer';
+import type { ChatSearchTarget } from '@/features/chat/navigation/pendingChatNavigation';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { useMessageOrder, useSessionStatus, useIsDataLoaded, createBlocksContentLengthSelector } from '../hooks/useChatStore';
 import type { Block, ChatStore } from '../core/types';
 import { sessionSwitchPerf } from '../debug/sessionSwitchPerf';
@@ -236,6 +238,7 @@ function captureScrollCompensation(
 // ============================================================================
 
 export interface MessageListProps {
+  searchTarget?: ChatSearchTarget;
   /** Store 实例 */
   store: StoreApi<ChatStore>;
   /** 自定义类名 */
@@ -272,6 +275,7 @@ export interface MessageListProps {
  */
 const MessageListInner: React.FC<MessageListProps> = ({
   store,
+  searchTarget,
   className,
   emptyStateGroupName = null,
   estimatedItemSize = DEFAULT_ESTIMATED_ITEM_SIZE,
@@ -365,6 +369,8 @@ const MessageListInner: React.FC<MessageListProps> = ({
 
   // 搜索自身订阅 store，将变化块送入专用 Worker；消息列表只消费命中结果。
   const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const floatingSearchPanelRef = useRef<HTMLDivElement>(null);
+  const [searchOverlapsJump, setSearchOverlapsJump] = useState(false);
 
   // 经典壳桌面端右侧顶栏统一折叠搜索入口（点击原地展开 MessageSearchBar）
   const canShowChatHeaderSearchTrigger =
@@ -418,7 +424,8 @@ const MessageListInner: React.FC<MessageListProps> = ({
     ? Math.min(activeSearchIndex, searchMatches.length - 1)
     : 0;
   const activeSearchMatch = searchMatches[resolvedActiveSearchIndex] ?? null;
-  const activeSearchMessageId = activeSearchMatch?.messageId ?? null;
+  const linkedHit = isSearchOpen ? undefined : searchTarget;
+  const activeSearchMessageId = linkedHit?.messageId ?? activeSearchMatch?.messageId ?? null;
   const searchMatchSet = useMemo(
     () => new Set(searchMatches.map((match) => match.messageId)),
     [searchMatches],
@@ -504,31 +511,46 @@ const MessageListInner: React.FC<MessageListProps> = ({
     ));
   }, [searchMatches.length]);
 
-  // WCAG: 屏幕阅读器新消息通知（适用于虚拟化模式）
-  const prevSrCountRef = useRef(messageOrder.length);
-  const isFirstSrRender = useRef(true);
-  const [srAnnouncement, setSrAnnouncement] = useState('');
-  useEffect(() => {
-    if (isFirstSrRender.current) {
-      isFirstSrRender.current = false;
-      prevSrCountRef.current = messageOrder.length;
-      return;
-    }
-    if (messageOrder.length > prevSrCountRef.current) {
-      setSrAnnouncement(
-        t('messageList.srNewMessages', {
-          count: messageOrder.length,
-        })
-      );
-    }
-    prevSrCountRef.current = messageOrder.length;
-  }, [messageOrder.length, t]);
-
   // 订阅会话状态
   const sessionStatus = useSessionStatus(store);
 
   // 订阅数据是否已加载
   const isDataLoaded = useIsDataLoaded(store);
+
+  // Announce only one status per transition. Loading older messages does not
+  // append an answer, and a finished stream need not change the list length.
+  const [srAnnouncement, setSrAnnouncement] = useState('');
+  const sessionKey = useStore(store, (state) => state.sessionId);
+  const previousSr = useRef({ sessionKey, messageOrder, sessionStatus, isDataLoaded });
+  useEffect(() => {
+    const previous = previousSr.current;
+    previousSr.current = { sessionKey, messageOrder, sessionStatus, isDataLoaded };
+    if (previous.sessionKey !== sessionKey || !previous.isDataLoaded || !isDataLoaded) {
+      setSrAnnouncement('');
+      return;
+    }
+    const last = messageOrder.at(-1);
+    const priorTail = previous.messageOrder.at(-1);
+    if (sessionStatus === 'idle' && (previous.sessionStatus === 'streaming' || previous.sessionStatus === 'aborting')) {
+      const state = store.getState();
+      const reply = last ? state.getMessage(last) : undefined;
+      const interrupted = previous.sessionStatus === 'aborting' || state.lastStreamOutcome === 'cancelled'
+        || (!state.lastStreamOutcome && reply?._meta?.stoppedByUser);
+      const failed = state.lastStreamOutcome === 'error' || (!state.lastStreamOutcome && reply?._meta?.terminalError);
+      setSrAnnouncement(t(interrupted ? 'messageList.srStopped' : failed ? 'messageList.srFailed' : 'messageList.srComplete'));
+    } else if (messageOrder.length > previous.messageOrder.length && priorTail && last === priorTail) {
+      // Consecutive pages can add the same number. Include the new total so
+      // every prepend changes the live region without announcing message text.
+      setSrAnnouncement(t('messageList.srHistory', {
+        count: messageOrder.length - previous.messageOrder.length,
+        total: messageOrder.length,
+      }));
+    } else if (sessionStatus === 'streaming' && previous.sessionStatus !== 'streaming') {
+      setSrAnnouncement(t('messageList.waitingLabel'));
+    } else if (messageOrder.length > previous.messageOrder.length && priorTail !== last && sessionStatus === 'idle') {
+      setSrAnnouncement(t('messageList.srNewMessages', { count: messageOrder.length }));
+    }
+  }, [sessionKey, messageOrder, sessionStatus, isDataLoaded, store, t]);
 
   // 📊 细粒度打点：hooks 执行完成
   sessionSwitchPerf.mark('ml_hooks_done', {
@@ -568,7 +590,8 @@ const MessageListInner: React.FC<MessageListProps> = ({
   const observedTopRef = useRef(0);
   // 是否处于吸底跟随状态（即滚动所有权在不在程序手里）
   const atBottomRef = useRef(true);
-  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [shouldShowScrollToBottom, setShowScrollToBottom] = useState(false);
+  const showScrollToBottom = shouldShowScrollToBottom && !(isSearchOpen && activeSearchMatch && searchOverlapsJump);
   const scrollToBottomBtnRef = useRef<HTMLButtonElement | null>(null);
   // P1-8: 用户滚离底部期间有新消息追加时，回到底部按钮上显示小圆点提示
   const [hasUnseenNewMessages, setHasUnseenNewMessages] = useState(false);
@@ -842,7 +865,10 @@ const MessageListInner: React.FC<MessageListProps> = ({
     // --- 流式开始：发送即回底（所有权转移）---
     const wasStreaming = prevIsStreamingRef.current;
     prevIsStreamingRef.current = isStreaming;
-    if (isStreaming && !wasStreaming) {
+    const retrying = store.getState().messageOperationLock?.operation === 'retry';
+    if (isStreaming && !wasStreaming && retrying && !atBottomRef.current) {
+      setShowScrollToBottom(true);
+    } else if (isStreaming && !wasStreaming) {
       atBottomRef.current = true;
       setShowScrollToBottom(false);
       setHasUnseenNewMessages(false);
@@ -883,6 +909,23 @@ const MessageListInner: React.FC<MessageListProps> = ({
   // P0-4: 输入栏（键盘 inset / 浮动态）盖到消息视口上的像素数，动态抬高底部安全区
   const [inputOverlapPx, setInputOverlapPx] = useState(0);
 
+  // 查找条通过 portal 浮在列表上方。短屏或大字号时，原来的 1/3 位置
+  // 可能落在查找条里。只在剩余空间不足时临时让回底按钮给匹配内容让位。
+  const placeSearchMatch = useCallback((viewport: HTMLElement, mark: HTMLElement) => {
+    const bounds = viewport.getBoundingClientRect();
+    const panel = floatingSearchPanelRef.current?.getBoundingClientRect();
+    const top = Math.max(bounds.top, panel?.bottom ?? bounds.top);
+    const bottom = bounds.bottom - measureInputBarOverlapPx(viewport);
+    const match = mark.getBoundingClientRect();
+    const preferred = bounds.top + (bottom - bounds.top - match.height) / 3;
+    const target = preferred >= top ? preferred : top + Math.max(0, bottom - top - match.height) / 3;
+    const jump = scrollToBottomBtnRef.current?.closest('[data-slot="thread-content-shell"]');
+    setSearchOverlapsJump(!!jump && target + match.height > jump.getBoundingClientRect().top);
+    viewport.scrollTop = Math.max(0, Math.min(
+      viewport.scrollTop + match.top - target, viewport.scrollHeight - viewport.clientHeight,
+    ));
+  }, []);
+
   // 切换会话（不 remount）：清理上一会话的按钮/未读点 UI 状态
   //（atBottomRef 等 ref 已在 render 阶段的 storeChanged 块重置）
   useEffect(() => {
@@ -914,12 +957,17 @@ const MessageListInner: React.FC<MessageListProps> = ({
     // followBottom 自带 atBottom 守卫：读者已滚离底部时不写，不与手动滚动抢所有权
     const onViewportResize = () => {
       followBottom();
+      if (floatingSearchPanelRef.current?.contains(document.activeElement)) {
+        const mark = viewportElement.querySelector<HTMLElement>('[data-chat-search-match][data-search-active="true"]');
+        if (mark) placeSearchMatch(viewportElement, mark);
+      }
       schedule();
     };
 
     schedule();
     const resizeObserver = new ResizeObserver(onViewportResize);
     resizeObserver.observe(viewportElement);
+    if (floatingSearchPanelRef.current) resizeObserver.observe(floatingSearchPanelRef.current);
     // 键盘 inset 走 inline style（padding/CSS 变量），高度不变时也要重测
     const mutationObserver = new MutationObserver(schedule);
     if (inputBar) {
@@ -934,7 +982,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
       window.visualViewport?.removeEventListener('resize', onViewportResize);
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [viewportElement, followBottom]);
+  }, [viewportElement, followBottom, isSearchOpen, placeSearchMatch]);
 
   // 🔧 P0：会话切换时清空 PDF 页图模块缓存，释放跨会话滞留的 dataUrl 堆内存
   useEffect(() => {
@@ -1056,6 +1104,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
     async (
       messageId: string,
       searchOccurrenceIndex?: number,
+      signal?: AbortSignal,
     ): Promise<ChatMessageScrollResult> => {
       let state = store.getState();
       const sessionId = state.sessionId;
@@ -1067,7 +1116,8 @@ const MessageListInner: React.FC<MessageListProps> = ({
       while (index < 0 && state.hasMoreHistory) {
         const previousOrder = order;
         const previousHasMoreHistory = state.hasMoreHistory;
-        await state.loadEarlierMessages();
+        await state.loadEarlierMessages({ waitForPending: true });
+        if (signal?.aborted) return { status: 'view_not_ready' };
         state = store.getState();
         if (state.sessionId !== sessionId) return { status: 'message_not_found' };
         order = state.messageOrder;
@@ -1076,7 +1126,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
         const orderProgressed = order.length !== previousOrder.length
           || order.some((id, orderIndex) => id !== previousOrder[orderIndex]);
         const paginationProgressed = state.hasMoreHistory !== previousHasMoreHistory;
-        if (!orderProgressed && !paginationProgressed) break;
+        if (!orderProgressed && !paginationProgressed) return { status: 'view_not_ready' };
       }
       if (index < 0) return { status: 'message_not_found' };
       const viewport = agentScrollStateRef.current.viewportElement;
@@ -1114,6 +1164,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
 
       // 上限约 30 帧（≈0.5s）：覆盖虚拟化测量收敛与直渲窗口补齐的提交时序
       for (let frame = 0; frame < 30; frame += 1) {
+        if (signal?.aborted) return { status: 'view_not_ready' };
         const mode = agentScrollStateRef.current;
         if (!mode.useDirectRender && mode.virtualizerReady) {
           // 虚拟化：让虚拟化器按当前测量把目标 index 滚入视口；
@@ -1144,13 +1195,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
             const activeMark = searchMatchesInRow[searchOccurrenceIndex];
             if (activeMark) {
               activeMark.dataset.searchActive = 'true';
-              const markRect = activeMark.getBoundingClientRect();
-              const markTarget = viewport.scrollTop + markRect.top - viewportRect.top
-                - Math.max(0, (viewport.clientHeight - markRect.height) / 3);
-              viewport.scrollTop = Math.max(
-                0,
-                Math.min(markTarget, viewport.scrollHeight - viewport.clientHeight),
-              );
+              placeSearchMatch(viewport, activeMark);
             }
           }
           return { status: 'scrolled', element: el };
@@ -1159,17 +1204,57 @@ const MessageListInner: React.FC<MessageListProps> = ({
       }
       return { status: 'view_not_ready' };
     },
-    [store, virtualizer],
+    [store, virtualizer, placeSearchMatch],
   );
 
-  // 挂载期按 sessionId 注册 handle；会话固定绑定 store 实例，依赖 [store] 即可
+  // 先让会话加载与首次吸底完成，再复用会话内查找的分页、虚拟列表和命中定位。
+  // 目标变更或卸载时取消旧请求，避免补页结束后又把学生拉回上一处。
+  const settledSearchTarget = useRef<ChatSearchTarget | undefined>(undefined);
+  const unavailableMessage = t('search.messageUnavailable');
+  useEffect(() => {
+    if (!searchTarget || searchTarget === settledSearchTarget.current) return;
+    if (!isDataLoaded || !viewportElement || !virtualizerReady) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const settle = (ok: boolean) => {
+      if (signal.aborted) return;
+      settledSearchTarget.current = searchTarget;
+      if (!ok) showGlobalNotification('warning', unavailableMessage);
+    };
+    const reveal = () => {
+      void scrollToMessageForAgent(searchTarget.messageId, 0, signal).then(
+        (result) => settle(result.status === 'scrolled'),
+        () => settle(false),
+      );
+    };
+    // 手动滚动已触发补页时，store 会跳过并发调用，须等它真正完成。
+    if (store.getState().isLoadingEarlier) {
+      const unsubscribe = store.subscribe((state) => {
+        if (state.isLoadingEarlier) return;
+        unsubscribe();
+        reveal();
+      });
+      return () => { unsubscribe(); controller.abort(); };
+    }
+    reveal();
+    return () => controller.abort();
+  }, [searchTarget, isDataLoaded, viewportElement, virtualizerReady, scrollToMessageForAgent, store, unavailableMessage]);
+
+  // 恢复数据与滚动视口分别提交。冷启动定位只消费一次 ready 事件，
+  // 需等两者都就绪，避免直渲短会话先返回 view_not_ready。
+  // 空会话没有消息视口，仍要及时返回 message_not_found。
+  const waitingForViewport = messageOrder.length > 0 && !viewportElement;
   useEffect(() => {
     const sessionId = store.getState().sessionId;
-    if (!sessionId) return undefined;
+    if (!sessionId || !isDataLoaded || waitingForViewport) return undefined;
     return registerChatMessageListScrollHandle(sessionId, {
-      scrollToMessage: scrollToMessageForAgent,
+      scrollToMessage: (id, signal) => scrollToMessageForAgent(id, undefined, signal),
+      openSearch: (query) => {
+        setSearchQuery(query);
+        setIsSearchOpen(true);
+      },
     });
-  }, [store, scrollToMessageForAgent]);
+  }, [store, isDataLoaded, waitingForViewport, scrollToMessageForAgent]);
 
   // 📊 性能打点：首次渲染完成
   // 只有当 isDataLoaded 为 true 时才触发 first_render，避免 race condition
@@ -1297,6 +1382,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
 
   const searchBar = isSearchOpen ? (
     <MessageSearchBar
+      floatingPanelRef={floatingSearchPanelRef}
       placement={desktopChatHeaderTarget && !isSmallScreen ? 'header' : 'floating'}
       query={searchQuery}
       matchCount={searchMatches.length}
@@ -1331,7 +1417,12 @@ const MessageListInner: React.FC<MessageListProps> = ({
   );
 
   return (
-    <div className="relative h-full">
+    <div
+      className="relative h-full"
+      data-slot="message-list"
+      data-active-chat-search={isSearchOpen && activeSearchMatch && (!desktopChatHeaderTarget || isSmallScreen) ? 'true' : undefined}
+      data-chat-jump-visible={showScrollToBottom ? 'true' : undefined}
+    >
     {searchBarPortal}
     {/* WCAG 4.1.3: 屏幕阅读器通知区域（虚拟化模式下不能在容器上用 aria-live） */}
     <div
@@ -1346,7 +1437,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
       ref={containerRef}
       viewportRef={viewportCallbackRef}
       className={cn('h-full', className)}
-      viewportClassName="overscroll-contain"
+      viewportClassName={cn('overscroll-contain', !showScrollToBottom && '[overflow-anchor:none]')}
       hideTrackWhenIdle
     >
       {/* 历史分页横幅：加载中 / 失败重试 / 加载更早 / 已到最早。
@@ -1386,7 +1477,8 @@ const MessageListInner: React.FC<MessageListProps> = ({
           key={`direct-${listEpochRef.current}`}
           ref={setLogElement}
           role="log"
-          aria-live="polite"
+          aria-live="off"
+          aria-busy={isStreaming}
           aria-relevant="additions"
           style={{ width: '100%', paddingBottom: inputOverlapPx, contain: 'layout style' }}
         >
@@ -1394,7 +1486,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
             {messageOrder.slice(directRenderStart).map((messageId, sliceIndex) => {
               const messageIndex = directRenderStart + sliceIndex;
               const isUserMessage = store.getState().getMessage(messageId)?.role === 'user';
-              const isSearchMatch = searchMatchSet.has(messageId);
+              const isSearchMatch = linkedHit?.messageId === messageId || searchMatchSet.has(messageId);
               const isActiveSearchMatch = activeSearchMessageId === messageId;
               const searchHighlightClass = isActiveSearchMatch
                 ? 'rounded-[var(--chat-radius-md)] bg-primary/5 ring-2 ring-primary/45'
@@ -1407,7 +1499,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
                 <MessageItem
                   messageId={messageId}
                   store={store}
-                  searchQuery={isSearchMatch ? searchQuery : ''}
+                  searchQuery={isSearchMatch ? linkedHit?.query ?? searchQuery : ''}
                   isActiveSearchMatch={isActiveSearchMatch}
                   isFirst={messageIndex === 0}
                   isLatest={messageIndex === messageOrder.length - 1}
@@ -1461,6 +1553,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
           ref={setLogElement}
           role="log"
           aria-live="off"
+          aria-busy={isStreaming}
           style={{
             height: `${virtualizer.getTotalSize() + inputOverlapPx}px`,
             width: '100%',
@@ -1475,7 +1568,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
             if (!messageId) return null;
 
             const isUserMessage = store.getState().getMessage(messageId)?.role === 'user';
-            const isSearchMatch = searchMatchSet.has(messageId);
+            const isSearchMatch = linkedHit?.messageId === messageId || searchMatchSet.has(messageId);
             const isActiveSearchMatch = activeSearchMessageId === messageId;
             const searchHighlightClass = isActiveSearchMatch
               ? 'rounded-[var(--chat-radius-md)] bg-primary/5 ring-2 ring-primary/45'
@@ -1512,7 +1605,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
                     <MessageItem
                       messageId={messageId}
                       store={store}
-                      searchQuery={isSearchMatch ? searchQuery : ''}
+                      searchQuery={isSearchMatch ? linkedHit?.query ?? searchQuery : ''}
                       isActiveSearchMatch={isActiveSearchMatch}
                       isFirst={virtualRow.index === 0}
                       isLatest={virtualRow.index === messageOrder.length - 1}
@@ -1526,7 +1619,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
                     <MessageItem
                       messageId={messageId}
                       store={store}
-                      searchQuery={isSearchMatch ? searchQuery : ''}
+                      searchQuery={isSearchMatch ? linkedHit?.query ?? searchQuery : ''}
                       isActiveSearchMatch={isActiveSearchMatch}
                       isFirst={virtualRow.index === 0}
                       isLatest={virtualRow.index === messageOrder.length - 1}
@@ -1617,6 +1710,7 @@ export const MessageList = memo(MessageListInner, (prevProps, nextProps) => {
   // store 内部状态变化通过订阅机制处理，不需要组件重渲染
   return (
     prevProps.store === nextProps.store &&
+    prevProps.searchTarget === nextProps.searchTarget &&
     prevProps.className === nextProps.className &&
     prevProps.emptyStateGroupName === nextProps.emptyStateGroupName &&
     prevProps.estimatedItemSize === nextProps.estimatedItemSize &&

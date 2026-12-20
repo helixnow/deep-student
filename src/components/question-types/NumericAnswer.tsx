@@ -151,7 +151,7 @@ export const NumericAnswer: React.FC<NumericAnswerProps> = ({
 
   return (
     <div className={cn('space-y-2', className)}>
-      <div className="relative max-w-sm">
+      <div className="flex max-w-sm items-center gap-2">
         <Input
           ref={inputRef}
           value={value}
@@ -164,8 +164,7 @@ export const NumericAnswer: React.FC<NumericAnswerProps> = ({
           placeholder={t('editor.numeric.placeholder')}
           aria-invalid={isInvalid}
           className={cn(
-            'h-11 text-base tabular-nums transition-colors',
-            spec?.unit && 'pr-14',
+            'h-11 min-w-0 flex-1 text-base tabular-nums transition-colors disabled:!cursor-default disabled:!opacity-100',
             isInvalid && !submitted && 'border-destructive/60 focus-visible:ring-destructive/30',
             submitted && isCorrect === true && 'border-success/60 bg-success/[0.05] text-success',
             submitted && isCorrect === false && 'border-destructive/60 bg-destructive/[0.05] text-destructive qbank-anim-shake'
@@ -173,18 +172,13 @@ export const NumericAnswer: React.FC<NumericAnswerProps> = ({
         />
         {/* 单位后缀 */}
         {spec?.unit && (
-          <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-sm text-muted-foreground">
+          <span className="max-w-[45%] text-sm text-muted-foreground [overflow-wrap:anywhere]">
             {spec.unit}
           </span>
         )}
         {/* 提交后正误图标 */}
         {submitted && isCorrect != null && (
-          <span
-            className={cn(
-              'absolute inset-y-0 flex items-center',
-              spec?.unit ? 'right-10' : 'right-3'
-            )}
-          >
+          <span role="img" className="shrink-0" aria-label={isCorrect ? t('editor.correct') : t('editor.wrong')}>
             {isCorrect ? (
               <Check size={16} weight="bold" className="qbank-anim-pop text-success" />
             ) : (

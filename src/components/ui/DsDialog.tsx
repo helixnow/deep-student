@@ -245,6 +245,10 @@ const contentVariants = {
 const sheetContentVariants = {
   hidden: { y: '100%' },
   visible: {
+    // An open dialog can cross the breakpoint. Explicitly override the
+    // desktop initial state so its sheet stays visible and interactive.
+    opacity: 1,
+    scale: 1,
     y: 0,
     transition: springSheet,
   },
@@ -269,10 +273,12 @@ const alertContentVariants = {
 function ModalPortal({
   children,
   open,
+  onExitComplete,
   overlayContainerRef,
 }: {
   children: React.ReactNode;
   open: boolean;
+  onExitComplete?: () => void;
   overlayContainerRef?: React.MutableRefObject<HTMLDivElement | null>;
 }) {
   const [ready, setReady] = React.useState(false);
@@ -309,7 +315,7 @@ function ModalPortal({
     };
   }, [open, contentRef]);
   return createPortal(
-    <AnimatePresence mode="wait">{open && ready && <DialogFocusScope contentRef={contentRef}>{children}</DialogFocusScope>}</AnimatePresence>,
+    <AnimatePresence mode="wait" onExitComplete={onExitComplete}>{open && ready && <DialogFocusScope contentRef={contentRef}>{children}</DialogFocusScope>}</AnimatePresence>,
     document.body,
   );
 }
@@ -584,6 +590,8 @@ export function DsDialogFooter({ className, children, ...props }: React.HTMLAttr
 
 export interface DsAlertDialogProps {
   open: boolean;
+  /** 退出动画完成、焦点范围释放后，调用方可将焦点移至提交后的新内容。 */
+  onExitComplete?: () => void;
   onOpenChange: (open: boolean) => void;
   /** 标题 */
   title: React.ReactNode;
@@ -620,6 +628,7 @@ export interface DsAlertDialogProps {
 
 export function DsAlertDialog({
   open,
+  onExitComplete,
   onOpenChange,
   title,
   description,
@@ -664,7 +673,7 @@ export function DsAlertDialog({
   const obscuredHeight = keyboardAvoid ? getLayoutViewportObscuredHeight() : 0;
 
   return (
-    <ModalPortal open={open} overlayContainerRef={overlayContainerRef}>
+    <ModalPortal open={open} onExitComplete={onExitComplete} overlayContainerRef={overlayContainerRef}>
       <motion.div
         data-overlay-container="true"
         onPointerDown={(e) => e.stopPropagation()}

@@ -1,12 +1,11 @@
-import { useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useId, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { getErrorMessage } from '@/utils/errorUtils';
+import { mcpPolicySettings } from './utils';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { DsButton } from '@/components/ui/DsButton';
-import { Input } from '@/components/ui/shad/Input';
+import { McpPolicyInput, useMcpPolicyNumbers } from './McpPolicyInput';
 import { Checkbox } from '@/components/ui/shad/Checkbox';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
-import { saveSetting } from '@/utils/settingsApi';
 import type { UseMcpEditorSectionDeps } from '../hookDepsTypes';
 import { invoke } from './runtime';
 import type { McpPolicyModalState } from './types';
@@ -24,12 +23,6 @@ export interface McpPolicyEditorEmbeddedContext {
   setMcpPolicyModal: Dispatch<SetStateAction<McpPolicyModalState>>;
 }
 
-const parseClampedInt = (raw: string, min: number, fallback: number): number => {
-  const parsed = parseInt(raw.trim(), 10);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.max(min, parsed);
-};
-
 export function renderMcpPolicyEditorEmbedded(ctx: McpPolicyEditorEmbeddedContext) {
   if (!ctx.mcpPolicyModal.open) {
     return (
@@ -44,19 +37,11 @@ export function renderMcpPolicyEditorEmbedded(ctx: McpPolicyEditorEmbeddedContex
 function McpPolicyEditorEmbeddedView({
   setConfig, isSmallScreen, t, closeRightPanel, mcpPolicySaveRef, mcpPolicyModal, setMcpPolicyModal,
 }: McpPolicyEditorEmbeddedContext) {
+  const advertiseId = useId();
   const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
   const savingRef = useRef(false);
-  const [timeoutMsDraft, setTimeoutMsDraft] = useState(() => String(mcpPolicyModal.timeoutMs));
-  const [rateLimitDraft, setRateLimitDraft] = useState(() => String(mcpPolicyModal.rateLimit));
-  const [cacheMaxDraft, setCacheMaxDraft] = useState(() => String(mcpPolicyModal.cacheMax));
-  const [cacheTtlMsDraft, setCacheTtlMsDraft] = useState(() => String(mcpPolicyModal.cacheTtlMs));
-
-  useEffect(() => {
-    setTimeoutMsDraft(String(mcpPolicyModal.timeoutMs));
-    setRateLimitDraft(String(mcpPolicyModal.rateLimit));
-    setCacheMaxDraft(String(mcpPolicyModal.cacheMax));
-    setCacheTtlMsDraft(String(mcpPolicyModal.cacheTtlMs));
-  }, [mcpPolicyModal.timeoutMs, mcpPolicyModal.rateLimit, mcpPolicyModal.cacheMax, mcpPolicyModal.cacheTtlMs]);
+  const numbers = useMcpPolicyNumbers(mcpPolicyModal, setMcpPolicyModal, t);
 
   const handleClose = () => {
     if (savingRef.current) return;
@@ -66,14 +51,9 @@ function McpPolicyEditorEmbeddedView({
 
   const handleSave = async () => {
     if (savingRef.current) return;
-    const timeoutMs = parseClampedInt(timeoutMsDraft, 1000, 15000);
-    const rateLimit = parseClampedInt(rateLimitDraft, 1, 10);
-    const cacheMax = parseClampedInt(cacheMaxDraft, 0, 100);
-    const cacheTtlMs = parseClampedInt(cacheTtlMsDraft, 0, 300000);
-    setTimeoutMsDraft(String(timeoutMs));
-    setRateLimitDraft(String(rateLimit));
-    setCacheMaxDraft(String(cacheMax));
-    setCacheTtlMsDraft(String(cacheTtlMs));
+    const values = numbers.read();
+    if (!values) return;
+    const { timeoutMs, rateLimit, cacheMax, cacheTtlMs } = values;
     setMcpPolicyModal(prev => ({ ...prev, timeoutMs, rateLimit, cacheMax, cacheTtlMs }));
 
     const nextPolicy = {
@@ -88,26 +68,18 @@ function McpPolicyEditorEmbeddedView({
 
     savingRef.current = true;
     setSaving(true);
+    setSaveFailed(false);
     try {
       if (invoke) {
-        await Promise.all([
-          saveSetting('mcp.tools.advertise_all_tools', mcpPolicyModal.advertiseAll.toString()),
-          saveSetting('mcp.tools.whitelist', mcpPolicyModal.whitelist),
-          saveSetting('mcp.tools.blacklist', mcpPolicyModal.blacklist),
-          saveSetting('mcp.performance.timeout_ms', String(timeoutMs)),
-          saveSetting('mcp.performance.rate_limit_per_second', String(rateLimit)),
-          saveSetting('mcp.performance.cache_max_size', String(cacheMax)),
-          saveSetting('mcp.performance.cache_ttl_ms', String(cacheTtlMs)),
-        ]);
+        await mcpPolicySettings(nextPolicy).save();
       }
       setConfig(prev => ({ ...prev, ...nextPolicy }));
       showGlobalNotification('success', t('settings:mcp_descriptions.policy_saved'));
       setMcpPolicyModal(prev => ({ ...prev, open: false }));
       closeRightPanel();
     } catch (err) {
-      const errorMessage = getErrorMessage(err);
+      setSaveFailed(true);
       console.error('保存MCP安全策略失败:', err);
-      showGlobalNotification('error', t('settings:mcp_descriptions.policy_save_failed', { error: errorMessage }));
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -125,16 +97,16 @@ function McpPolicyEditorEmbeddedView({
       }}
     >
       <CustomScrollArea className="min-h-0 flex-1" viewportClassName="px-4 py-4">
-        <div className="space-y-4">
+        <fieldset disabled={saving} aria-busy={saving} className="min-w-0 space-y-4">
           {/* 广告所有工具 */}
           <div className="flex items-center gap-2 [@media(pointer:coarse)]:min-h-11">
             <Checkbox
-              id="advertiseAll"
+              id={advertiseId}
               checked={mcpPolicyModal.advertiseAll}
               onCheckedChange={(checked) => setMcpPolicyModal(prev => ({ ...prev, advertiseAll: checked === true }))}
               className="relative [@media(pointer:coarse)]:before:content-[''] [@media(pointer:coarse)]:before:absolute [@media(pointer:coarse)]:before:-inset-3.5"
             />
-            <label htmlFor="advertiseAll" className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
+            <label htmlFor={advertiseId} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
               {t('settings:sections.advertise_all')}
             </label>
           </div>
@@ -145,8 +117,9 @@ function McpPolicyEditorEmbeddedView({
           {/* 白名单 */}
           {!mcpPolicyModal.advertiseAll && (
             <div className="space-y-2">
-              <label className="text-sm font-medium">{t('settings:mcp_descriptions.whitelist_label')}</label>
-              <Input
+              <McpPolicyInput
+                label={t('settings:mcp_descriptions.whitelist_label')}
+                labelClassName="text-sm font-medium"
                 value={mcpPolicyModal.whitelist}
                 onChange={(e) => setMcpPolicyModal(prev => ({ ...prev, whitelist: e.target.value }))}
                 placeholder="read_file, write_file, list_directory"
@@ -156,8 +129,9 @@ function McpPolicyEditorEmbeddedView({
 
           {/* 黑名单 */}
           <div className="space-y-2">
-            <label className="text-sm font-medium">{t('settings:mcp_descriptions.blacklist_label')}</label>
-            <Input
+            <McpPolicyInput
+              label={t('settings:mcp_descriptions.blacklist_label')}
+              labelClassName="text-sm font-medium"
               value={mcpPolicyModal.blacklist}
               onChange={(e) => setMcpPolicyModal(prev => ({ ...prev, blacklist: e.target.value }))}
               placeholder="delete_file, execute_command, rm, sudo"
@@ -167,64 +141,39 @@ function McpPolicyEditorEmbeddedView({
           {/* 性能参数（<sm 单列，避免 400px 标签换行挤压） */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-2">
-              <label className="text-sm font-medium">{t('settings:mcp_descriptions.timeout_label')}</label>
-              <Input
-                type="number"
-                min={1000}
-                value={timeoutMsDraft}
-                onChange={(e) => setTimeoutMsDraft(e.target.value)}
-                onBlur={() => {
-                  const clamped = parseClampedInt(timeoutMsDraft, 1000, 15000);
-                  setTimeoutMsDraft(String(clamped));
-                  setMcpPolicyModal(prev => ({ ...prev, timeoutMs: clamped }));
-                }}
+              <McpPolicyInput
+                label={t('settings:mcp_descriptions.timeout_label')}
+                labelClassName="text-sm font-medium"
+                {...numbers.timeoutMs}
               />
             </div>
             <div className="space-y-2">
-              <label className="text-sm font-medium">{t('settings:mcp_descriptions.rate_limit_label')}</label>
-              <Input
-                type="number"
-                min={1}
-                value={rateLimitDraft}
-                onChange={(e) => setRateLimitDraft(e.target.value)}
-                onBlur={() => {
-                  const clamped = parseClampedInt(rateLimitDraft, 1, 10);
-                  setRateLimitDraft(String(clamped));
-                  setMcpPolicyModal(prev => ({ ...prev, rateLimit: clamped }));
-                }}
+              <McpPolicyInput
+                label={t('settings:mcp_descriptions.rate_limit_label')}
+                labelClassName="text-sm font-medium"
+                {...numbers.rateLimit}
               />
             </div>
             <div className="space-y-2">
-              <label className="text-sm font-medium">{t('settings:mcp_descriptions.cache_max_label')}</label>
-              <Input
-                type="number"
-                min={0}
-                value={cacheMaxDraft}
-                onChange={(e) => setCacheMaxDraft(e.target.value)}
-                onBlur={() => {
-                  const clamped = parseClampedInt(cacheMaxDraft, 0, 100);
-                  setCacheMaxDraft(String(clamped));
-                  setMcpPolicyModal(prev => ({ ...prev, cacheMax: clamped }));
-                }}
+              <McpPolicyInput
+                label={t('settings:mcp_descriptions.cache_max_label')}
+                labelClassName="text-sm font-medium"
+                {...numbers.cacheMax}
               />
             </div>
             <div className="space-y-2">
-              <label className="text-sm font-medium">{t('settings:mcp_descriptions.cache_ttl_label')}</label>
-              <Input
-                type="number"
-                min={0}
-                value={cacheTtlMsDraft}
-                onChange={(e) => setCacheTtlMsDraft(e.target.value)}
-                onBlur={() => {
-                  const clamped = parseClampedInt(cacheTtlMsDraft, 0, 300000);
-                  setCacheTtlMsDraft(String(clamped));
-                  setMcpPolicyModal(prev => ({ ...prev, cacheTtlMs: clamped }));
-                }}
+              <McpPolicyInput
+                label={t('settings:mcp_descriptions.cache_ttl_label')}
+                labelClassName="text-sm font-medium"
+                {...numbers.cacheTtlMs}
               />
             </div>
           </div>
-        </div>
+        </fieldset>
       </CustomScrollArea>
+      {saveFailed && (
+        <p role="alert" className="px-4 py-2 text-sm text-destructive">{t('settings:mcp_descriptions.policy_save_failed')}</p>
+      )}
 
       {/* 移动端：保存唯一出口在统一顶栏 Check（P1-7），底栏不再重复；桌面右侧面板保留 */}
       {!isSmallScreen && (

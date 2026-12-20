@@ -6,19 +6,20 @@
  * reserved `__learner_profile__` notes, optimistic-concurrency replay and the
  * deterministic mastery weak-point upsert/remove paths.
  */
-import type { MemoryOperationScope } from '../api.ts';
+import type { MasteryProfileSinkEvidence, MemoryOperationScope } from '../api.ts';
 import type { AuditEntryInput } from '../repository/audit.ts';
 import type { MemoryVfsDependencies } from '../repository/vfs.ts';
 import {
-  createFolder, createNote, findSystemNoteSnapshot, listFoldersByParent, updateNote,
+  createFolder, createNote, findSyncedMemoryRoot, findSystemNoteSnapshot, hasProfileConflict, listFoldersByParent, updateNote,
 } from '../repository/vfs.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import { chronoRfc3339 } from '../../../platform/time/index.ts';
 import {
   LEARNER_PROFILE_HISTORY_NOTE_TITLE, LEARNER_PROFILE_MAX_CHARS, LEARNER_PROFILE_NOTE_TITLE,
-  PROFILE_HISTORY_KEEP, dedupeProfileVersionsKeepLast, emptyProfile, emptyProfileUpdate,
+  PROFILE_HISTORY_KEEP, dedupeProfileVersionsKeepLast, emptyProfile,
   enforceProfileCharLimit, learnerProfileFromJson, learnerProfileToJson,
-  asciiLower, mergeLearnerProfileUpdate, renderedCharCount,
+  MASTERY_WEAK_POINT_SUBJECT, WEAK_POINT_SOURCE_MASTERY,
+  isMasteryPoint, mergeLearnerProfileUpdate, projectMasteryPoint, renderedCharCount, writeProfileProjection,
   type LearnerProfile, type LearnerProfileUpdate, type WeakPoint,
 } from './learner-profile.ts';
 import {
@@ -45,8 +46,7 @@ export interface HardRuleProfileReconciliation {
 
 export const SYSTEM_FOLDER_TITLE = '__system__';
 export const PROFILE_CAS_MAX_RETRIES = 32;
-export const WEAK_POINT_SOURCE_MASTERY = 'mastery';
-export const MASTERY_WEAK_POINT_SUBJECT = '掌握度';
+export { WEAK_POINT_SOURCE_MASTERY, MASTERY_WEAK_POINT_SUBJECT };
 
 export type ProfileLimitPolicy = 'reject' | 'enforce' | 'store';
 
@@ -65,13 +65,16 @@ export interface ProfileUpdateOptions {
 }
 
 /** Deterministic evidence passed by the mastery layer (`MasteryWeakPointEvidence`). */
-export interface MasteryWeakPointEvidence {
-  score: number;
-  total: number;
-  wrongCount: number;
-  recentWrongSummary: string;
-  subject?: string | null;
-  relapseCount?: number;
+export type MasteryWeakPointEvidence = MasteryProfileSinkEvidence;
+
+function profileHistoryRows(content: string) {
+  const rows: Array<{ profile: LearnerProfile; json: string }> = [];
+  for (const json of content.split(/\r\n|\n|\r/)) {
+    if (!json.trim()) continue;
+    const profile = learnerProfileFromJson(json);
+    if (profile) rows.push({ profile, json });
+  }
+  return rows;
 }
 
 /** The subset of `MemoryServiceImpl` this store depends on. */
@@ -111,7 +114,10 @@ export class MemoryProfileStore {
 
   /** Rust `find_note_snapshot_by_title` for the active namespace's reserved system folder. */
   private profileNoteSnapshot(title: string): { noteId: string; updatedAt: string; content: string } | null {
-    const rootId = this.host.getRootFolderId();
+    // A fresh device can already have the reserved notes while its local root
+    // preference is empty. Use the same discovery as root creation, read-only.
+    const rootId = this.host.getRootFolderId() ?? (this.host.activeScope == null
+      ? findSyncedMemoryRoot(this.host.db) : null);
     if (rootId === null) return null;
     const systemId = this.findSystemFolderIdReadonly(rootId);
     if (systemId === null) return null;
@@ -133,10 +139,7 @@ export class MemoryProfileStore {
   loadProfileHistory(): LearnerProfile[] {
     const snapshot = this.profileNoteSnapshot(LEARNER_PROFILE_HISTORY_NOTE_TITLE);
     if (snapshot === null) return [];
-    const versions = snapshot.content.split(/\r\n|\n|\r/)
-      .filter(line => line.trim() !== '')
-      .map(line => learnerProfileFromJson(line))
-      .filter((profile): profile is LearnerProfile => profile !== null);
+    const versions = profileHistoryRows(snapshot.content).map(row => row.profile);
     return dedupeProfileVersionsKeepLast(versions).reverse();
   }
 
@@ -248,36 +251,39 @@ export class MemoryProfileStore {
     throw new Error('CONFLICT(learner_profile.conflict): The learner profile remained busy after repeated retries.');
   }
 
-  /**
-   * Rust `persist_profile_update_from_vfs`: mastery reflux persists the merged
-   * profile without writing history/audit rows (unlike `apply_profile_update`).
-   */
-  private persistProfileUpdateFromVfs(update: LearnerProfileUpdate, reason: string,
-    limitPolicy: ProfileLimitPolicy): LearnerProfileApplyOutcome {
+  /** Update the event-derived entry and append history only on an effective change. */
+  private persistMasteryPoint(concept: string, point: WeakPoint | null): void {
+    // Resolve a stale/missing root before the first read and CAS check. Recovery
+    // with no matching profile must never create an empty memory hierarchy.
+    if (point) this.host.rootId();
     for (let attempt = 0; attempt < PROFILE_CAS_MAX_RETRIES; attempt += 1) {
       const snapshot = this.profileNoteSnapshot(LEARNER_PROFILE_NOTE_TITLE);
-      const profile = snapshot === null
-        ? emptyProfile() : (learnerProfileFromJson(snapshot.content) ?? emptyProfile());
+      const profile = snapshot === null ? emptyProfile() : learnerProfileFromJson(snapshot.content);
+      if (!profile) {
+        this.host.warn('[LearnerProfile] Invalid existing profile. Skipped automatic mastery update.');
+        return;
+      }
+      const before = profile.weak_points;
+      if (!projectMasteryPoint(profile, concept, point)) return;
 
-      const contentChanged = mergeLearnerProfileUpdate(profile, update);
-      if (!contentChanged) return { profile, changed: false };
-
+      const history = this.profileHistorySnapshot();
+      if (hasProfileConflict(this.host.db, snapshot?.noteId, history?.noteId)) return;
+      if (snapshot && history) {
+        // A direct note edit can intentionally change even a global
+        // source=mastery entry without creating a learner-profile version.
+        // Leave it intact instead of treating the source label as permission.
+        const prior = profileHistoryRows(history.content).findLast(row => row.profile.version === profile.version);
+        if (prior && prior.json !== snapshot.content
+            && JSON.stringify(before.filter(isMasteryPoint)) !== JSON.stringify(prior.profile.weak_points.filter(isMasteryPoint))) return;
+      }
       profile.version = Math.min(0xffffffff, profile.version + 1);
       profile.updated_at = chronoRfc3339();
-      if (limitPolicy === 'enforce') {
-        enforceProfileCharLimit(profile);
-      } else {
-        const chars = renderedCharCount(profile);
-        if (chars > LEARNER_PROFILE_MAX_CHARS) {
-          throw new Error(`Invalid argument 'profile': 合并后画像 ${chars} 字符，超过 ${LEARNER_PROFILE_MAX_CHARS} 字符硬上限。请精炼本次更新。`);
-        }
-      }
-      const json = learnerProfileToJson(profile);
+      const json = snapshot ? writeProfileProjection(profile, snapshot.content, before) : learnerProfileToJson(profile);
 
       if (snapshot !== null) {
         try {
           updateNote(this.host.deps, this.host.db, snapshot.noteId, { content: json,
-            expectedUpdatedAt: snapshot.updatedAt });
+            expectedUpdatedAt: snapshot.updatedAt }, 'mastery');
         } catch (error) {
           if (isProfileRetryable(error)) continue;
           throw error;
@@ -290,14 +296,14 @@ export class MemoryProfileStore {
         }, systemId);
         this.host.markDisabledBestEffort(note.resourceId, 'system learner profile note');
       }
-      try { this.appendProfileHistory(profile); }
+      try { this.appendProfileHistory(profile, json, 'mastery'); }
       catch (error) {
         this.host.warn(`[Memory] Failed to append learner profile history on mastery reflux: ${errorText(error)}`);
       }
-      return { profile, changed: true };
+      return;
     }
 
-    throw new Error('CONFLICT(learner_profile.conflict): The learner profile remained busy after mastery upsert retries.');
+    throw new Error('CONFLICT(learner_profile.conflict): The learner profile remained busy after mastery retries.');
   }
 
   /** Configured hard char cap for L1 HardRules (defaults to 1500, range 800-3000). */
@@ -548,11 +554,12 @@ export class MemoryProfileStore {
     targetVersion: number,
     options: Pick<ProfileUpdateOptions, 'source' | 'sessionId' | 'reason'>,
   ): LearnerProfileApplyOutcome {
-    const history = this.loadProfileHistory();
-    const target = history.find(item => item.version === targetVersion);
-    if (!target) {
+    const entry = profileHistoryRows(this.profileHistorySnapshot()?.content ?? '')
+      .findLast(row => row.profile.version === targetVersion);
+    if (!entry) {
       throw new Error(`NOT_FOUND(learner_profile.history): Version ${targetVersion} not found in profile history.`);
     }
+    const target = entry.profile;
     for (let attempt = 0; attempt < PROFILE_CAS_MAX_RETRIES; attempt += 1) {
       const snapshot = this.profileNoteSnapshot(LEARNER_PROFILE_NOTE_TITLE);
       const current = snapshot === null ? emptyProfile() : (learnerProfileFromJson(snapshot.content) ?? emptyProfile());
@@ -561,7 +568,7 @@ export class MemoryProfileStore {
         version: Math.min(0xffffffff, Math.max(current.version, target.version) + 1),
         updated_at: chronoRfc3339(),
       };
-      const json = learnerProfileToJson(restored);
+      const json = writeProfileProjection(restored, entry.json);
       if (snapshot !== null) {
         try {
           updateNote(this.host.deps, this.host.db, snapshot.noteId, {
@@ -578,7 +585,7 @@ export class MemoryProfileStore {
         }, systemId);
         this.host.markDisabledBestEffort(note.resourceId, 'system learner profile note');
       }
-      try { this.appendProfileHistory(restored); }
+      try { this.appendProfileHistory(restored, json); }
       catch (error) {
         this.host.warn(`[Memory] Failed to append learner profile history on rollback: ${errorText(error)}`);
       }
@@ -594,16 +601,13 @@ export class MemoryProfileStore {
     throw new Error('CONFLICT(learner_profile.conflict): The learner profile remained busy during rollback.');
   }
 
-  /**
-   * Rust `upsert_weak_point_from_mastery`: deterministic evidence upsert with
-   * `source: mastery`, char limit enforced (no history/audit side effects).
-   */
+  /** A mastery event stream yields a complete current count, including corrections. */
   upsertWeakPointFromMastery(concept: string, evidence: MasteryWeakPointEvidence): void {
     const trimmed = concept.trim();
     if (trimmed === '') {
       throw new Error("Invalid argument 'concept': mastery concept must be non-empty");
     }
-    const today = new Date().toISOString().slice(0, 10);
+    const signalTime = Date.parse(evidence.lastSignalAt ?? '');
     const relapseNote = evidence.relapseCount && evidence.relapseCount > 0 ? ` relapse=${evidence.relapseCount}` : '';
     const errorPattern = `[mastery] score=${formatF64Fixed2(evidence.score)} `
       + `total=${evidence.total} wrongs=${evidence.wrongCount}${relapseNote}; ${evidence.recentWrongSummary}`;
@@ -612,12 +616,10 @@ export class MemoryProfileStore {
       knowledge_point: trimmed,
       error_pattern: errorPattern,
       evidence_count: Math.max(1, evidence.wrongCount),
-      last_seen: today,
+      last_seen: new Date(Number.isFinite(signalTime) ? signalTime : Date.now()).toISOString().slice(0, 10),
       source: WEAK_POINT_SOURCE_MASTERY,
     };
-    this.persistProfileUpdateFromVfs({
-      ...emptyProfileUpdate(), weak_points_add: [weakPoint],
-    }, 'mastery hard reflux upsert', 'enforce');
+    this.persistMasteryPoint(trimmed, weakPoint);
   }
 
   /** Rust `remove_weak_point_from_mastery`: only `source=mastery` entries match. */
@@ -626,34 +628,7 @@ export class MemoryProfileStore {
     if (trimmed === '') {
       throw new Error("Invalid argument 'concept': mastery concept must be non-empty");
     }
-    for (let attempt = 0; attempt < PROFILE_CAS_MAX_RETRIES; attempt += 1) {
-      const snapshot = this.profileNoteSnapshot(LEARNER_PROFILE_NOTE_TITLE);
-      const profile = snapshot === null
-        ? emptyProfile() : (learnerProfileFromJson(snapshot.content) ?? emptyProfile());
-
-      const before = profile.weak_points.length;
-      profile.weak_points = profile.weak_points.filter(weakPoint =>
-        !(weakPoint.source === WEAK_POINT_SOURCE_MASTERY
-          && asciiLower(weakPoint.knowledge_point.trim()) === asciiLower(trimmed)));
-      if (profile.weak_points.length === before) return;
-
-      profile.version = Math.min(0xffffffff, profile.version + 1);
-      profile.updated_at = chronoRfc3339();
-      enforceProfileCharLimit(profile);
-      const json = learnerProfileToJson(profile);
-
-      if (snapshot !== null) {
-        try {
-          updateNote(this.host.deps, this.host.db, snapshot.noteId, { content: json,
-            expectedUpdatedAt: snapshot.updatedAt });
-        } catch (error) {
-          if (isProfileRetryable(error)) continue;
-          throw error;
-        }
-      }
-      return;
-    }
-    throw new Error('CONFLICT(learner_profile.conflict): The learner profile remained busy after mastery recovery retries.');
+    this.persistMasteryPoint(trimmed, null);
   }
 
   private ensureSystemFolderId(): string {
@@ -663,23 +638,21 @@ export class MemoryProfileStore {
     return createFolder(this.host.deps, this.host.db, SYSTEM_FOLDER_TITLE, rootId).id;
   }
 
-  /** Rust `append_profile_history` (JSONL, de-duped by version, last 5 kept). */
-  private appendProfileHistory(committed: LearnerProfile): void {
+  /** Preserve the original JSON of retained versions, including fields unknown to this client. */
+  private appendProfileHistory(committed: LearnerProfile, json = learnerProfileToJson(committed), source?: 'mastery'): void {
     for (let attempt = 0; attempt < PROFILE_CAS_MAX_RETRIES; attempt += 1) {
       const systemId = this.ensureSystemFolderId();
       const snapshot = this.profileNoteSnapshot(LEARNER_PROFILE_HISTORY_NOTE_TITLE);
-      const versions = snapshot === null ? [] : snapshot.content.split(/\r\n|\n|\r/)
-        .filter(line => line.trim() !== '')
-        .map(line => learnerProfileFromJson(line))
-        .filter((profile): profile is LearnerProfile => profile !== null);
-      versions.push(committed);
-      const deduped = dedupeProfileVersionsKeepLast(versions);
+      const rows = profileHistoryRows(snapshot?.content ?? '');
+      rows.push({ profile: committed, json });
+      const originalJson = new Map(rows.map(row => [row.profile.version, row.json]));
+      const deduped = dedupeProfileVersionsKeepLast(rows.map(row => row.profile));
       const kept = deduped.slice(Math.max(0, deduped.length - PROFILE_HISTORY_KEEP));
-      const content = kept.map(profile => learnerProfileToJson(profile)).join('\n');
+      const content = kept.map(profile => originalJson.get(profile.version)!).join('\n');
       if (snapshot !== null) {
         try {
           updateNote(this.host.deps, this.host.db, snapshot.noteId, { content,
-            expectedUpdatedAt: snapshot.updatedAt });
+            expectedUpdatedAt: snapshot.updatedAt }, source);
           return;
         } catch (error) {
           if (isProfileRetryable(error)) continue;

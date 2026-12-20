@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import { MagnifyingGlass, X } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/utils/cn';
@@ -50,18 +50,21 @@ export const DesktopHeaderSearch: React.FC<DesktopHeaderSearchProps> = ({
     onChange: (event) => onChange(event.target.value),
   });
 
-  useEffect(() => {
+  // A frame callback can run before the new input is committed. Consume the
+  // request only when its actual DOM node is available, including repeat Find.
+  const focusOnOpen = useRef(false);
+  useLayoutEffect(() => {
     if (expandSeq !== lastExpandSeqRef.current) {
       lastExpandSeqRef.current = expandSeq;
-      if (!disabled) {
-        setExpanded(true);
-        requestAnimationFrame(() => {
-          inputRef.current?.focus();
-          inputRef.current?.select();
-        });
-      }
+      focusOnOpen.current = !disabled;
+      if (!disabled) setExpanded(true);
     }
-  }, [disabled, expandSeq]);
+    if (isOpen && focusOnOpen.current && inputRef.current) {
+      focusOnOpen.current = false;
+      inputRef.current.focus();
+      inputRef.current.select();
+    }
+  }, [disabled, expandSeq, isOpen]);
 
   if (!isOpen) {
     return (
@@ -81,8 +84,8 @@ export const DesktopHeaderSearch: React.FC<DesktopHeaderSearchProps> = ({
               className,
             )}
             onClick={() => {
+              focusOnOpen.current = true;
               setExpanded(true);
-              requestAnimationFrame(() => inputRef.current?.focus());
             }}
           >
             <MagnifyingGlass size={15} />

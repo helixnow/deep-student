@@ -100,13 +100,6 @@ export function mountPersistentStorageWarningBanner(
     // Ignore storage read errors in restricted WebViews.
   }
 
-  const rawLang = (
-    options?.language?.trim() ||
-    doc.documentElement?.lang?.trim() ||
-    (typeof navigator !== 'undefined' && typeof navigator.language === 'string' ? navigator.language.trim() : '')
-  ).toLowerCase();
-  const isEnglish = rawLang !== '' && !rawLang.startsWith('zh');
-
   const banner = doc.createElement('div');
   banner.id = PERSISTENT_STORAGE_WARNING_BANNER_ID;
   banner.setAttribute('role', 'status');
@@ -134,17 +127,27 @@ export function mountPersistentStorageWarningBanner(
   ].join('; ');
 
   const message = doc.createElement('span');
-  message.textContent = isEnglish
-    ? 'Persistent storage is off. Low disk space can erase local study data. Enable cloud sync or back up regularly.'
-    : '系统未授予持久化存储权限，清理空间时本地学习数据可能被回收，建议开启云端同步或定期备份';
-
   const closeButton = doc.createElement('button');
   closeButton.type = 'button';
   closeButton.textContent = '×';
-  closeButton.setAttribute(
-    'aria-label',
-    isEnglish ? 'Dismiss persistent storage warning' : '关闭持久化存储提醒',
-  );
+  const updateLanguage = () => {
+    const language = options?.language?.trim() || doc.documentElement?.lang?.trim() ||
+      (typeof navigator !== 'undefined' ? navigator.language : '');
+    const isEnglish = !!language && !language.toLowerCase().startsWith('zh');
+    message.textContent = isEnglish
+      ? 'Persistent storage is off. Low disk space can erase local study data. Enable cloud sync or back up regularly.'
+      : '系统未授予持久化存储权限，清理空间时本地学习数据可能被回收，建议开启云端同步或定期备份';
+    closeButton.setAttribute(
+      'aria-label',
+      isEnglish ? 'Dismiss persistent storage warning' : '关闭持久化存储提醒',
+    );
+  };
+  updateLanguage();
+  // The banner is mounted outside React before the learner chooses a language.
+  const LanguageObserver = doc.defaultView?.MutationObserver;
+  const languageObserver = LanguageObserver ? new LanguageObserver(updateLanguage) : undefined;
+  languageObserver?.observe(doc.documentElement, { attributeFilter: ['lang'] });
+
   closeButton.style.cssText = [
     'min-width: 44px',
     'min-height: 44px',
@@ -183,6 +186,7 @@ export function mountPersistentStorageWarningBanner(
       // Ignore storage write errors.
     }
     observer?.disconnect();
+    languageObserver?.disconnect();
     rootStyle?.removeProperty(inset);
     banner.remove();
     notifyShell();

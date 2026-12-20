@@ -20,6 +20,7 @@ import { CaretDown, CaretUp, SquaresFour } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { cn } from '../../../lib/utils';
+import { workbenchBus } from '../core/workbenchBus';
 import { appRegistry } from '../core/appRegistry';
 import { useWindowStore } from '../core/windowStore';
 import { getSortedWindows } from '../core/windowListCache';
@@ -340,17 +341,42 @@ function DockImpl({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- minimizedKey 即最小化窗口数据指纹
     [minimizedKey],
   );
-  const visibleMinimized = minimizedWindows.slice(0, DOCK_MAX_MINIMIZED_SLOTS);
-  const overflowMinimized = minimizedWindows.slice(DOCK_MAX_MINIMIZED_SLOTS);
+  const normalizedSize = Number.isFinite(size) ? size : 100;
+  const dockScale = Math.max(0.75, Math.min(1.25, normalizedSize / 100));
+  const runningExtra = runningTypeIds.filter((id) => !pinned.includes(id));
+  const allAppIds = [...pinned, ...runningExtra];
+  // 桌面先预留两侧、放大位移、托盘边距和分隔线。手机沿用可横滚的紧凑布局。
+  const edge = magEnabled ? 16 + (magMaxScale - 1) * DEFAULT_MAG_ICON_SIZE_PX * dockScale : 16;
+  const separatorCount = 1 + Number(pinned.length > 0 && runningExtra.length > 0)
+    + Number(minimizedWindows.length > 0);
+  const fixedWidth = 2 * edge + 16 * dockScale + separatorCount * (9 + 4 * dockScale);
+  const slots = isCompactViewport || !desktopWidth ? Infinity
+    : Math.max(1, Math.floor((desktopWidth - fixedWidth) / (48 * dockScale)) - 2);
+  const minCount = Math.min(minimizedWindows.length, DOCK_MAX_MINIMIZED_SLOTS);
+  const hasOverflow = allAppIds.length + minCount > slots || minimizedWindows.length > minCount;
+  const freeSlots = slots - Number(hasOverflow);
+  const appOrderedIds = allAppIds.slice(0, freeSlots);
+  const overflowAppIds = allAppIds.slice(freeSlots);
+  const visibleMinimized = minimizedWindows.slice(0, Math.min(minCount, freeSlots - appOrderedIds.length));
+  const overflowMinimized = minimizedWindows.slice(visibleMinimized.length)
+    .filter((win) => !overflowAppIds.includes(win.typeId));
 
   const [overflowOpen, setOverflowOpen] = React.useState(false);
+  // 弹出时按窗口显示多实例，已折叠应用的最小化项不重复列出。
+  const openWindows = useWindowStore((s) => overflowOpen ? getSortedWindows(s.windows) : null);
+  const overflowEntries = overflowAppIds.flatMap<{ typeId: string; win: (typeof minimizedWindows)[number] | null }>((typeId) => {
+    const wins = openWindows?.filter((win) => win.typeId === typeId);
+    return wins?.length ? wins.map((win) => ({ typeId, win })) : [{ typeId, win: null }];
+  });
+  const overflowLabel = t(overflowAppIds.length ? 'workbench:dock.moreApps' : 'workbench:dock.minimized');
+  const overflowCount = overflowAppIds.length + overflowMinimized.length;
   const overflowWrapRef = React.useRef<HTMLDivElement | null>(null);
 
   React.useEffect(() => {
-    if (overflowOpen && overflowMinimized.length === 0) {
-      setOverflowOpen(false);
-    }
-  }, [overflowOpen, overflowMinimized.length]);
+    if (!overflowOpen) return;
+    if (!overflowCount) setOverflowOpen(false);
+    else overflowWrapRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+  }, [overflowOpen, overflowCount]);
 
   const onOverflowOutsidePointerDown = React.useCallback((event: Event) => {
     if (!overflowWrapRef.current?.contains(event.target as Node)) {
@@ -360,6 +386,7 @@ function DockImpl({
 
   const onOverflowKeyDown = React.useCallback((event: Event) => {
     if ((event as KeyboardEvent).key === 'Escape') {
+      overflowWrapRef.current?.querySelector<HTMLElement>('[aria-haspopup="menu"]')?.focus();
       setOverflowOpen(false);
     }
   }, []);
@@ -374,11 +401,9 @@ function DockImpl({
     [overflowOpen, onOverflowOutsidePointerDown, onOverflowKeyDown],
   );
 
-  const runningExtra = runningTypeIds.filter((id) => !pinned.includes(id));
-  const appOrderedIds = [...pinned, ...runningExtra];
   const minimizedSlotIds = [
     ...visibleMinimized.map((w) => getMinimizedDockItemKey(w.id)),
-    ...(overflowMinimized.length > 0 ? [MINIMIZED_OVERFLOW_DOCK_ID] : []),
+    ...(overflowCount > 0 ? [MINIMIZED_OVERFLOW_DOCK_ID] : []),
   ];
   const orderedIds = [
     ...appOrderedIds,
@@ -388,8 +413,6 @@ function DockImpl({
     ...(isCompactViewport && effectiveAutohide ? [DOCK_COLLAPSE_ID] : []),
   ];
   const orderedKey = orderedIds.join('|');
-  const normalizedSize = Number.isFinite(size) ? size : 100;
-  const dockScale = Math.max(0.75, Math.min(1.25, normalizedSize / 100));
 
   // ---- roving tabindex ----
   const [activeId, setActiveId] = React.useState<string | null>(null);
@@ -997,7 +1020,6 @@ function DockImpl({
 
   const handleDockPointerEnter = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.pointerType === 'touch') return;
-    clickRevealedRef.current = false;
     if (effectiveAutohide) {
       clearAutohideTimers();
       revealDock();
@@ -1009,6 +1031,8 @@ function DockImpl({
   };
 
   const handleDockPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    // 滑出动画可能扫过静止指针并触发 enter/leave，移动到栏内后才恢复悬停收起。
+    if (event.pointerType !== 'touch') clickRevealedRef.current = false;
     if (Number.isFinite(event.clientX)) {
       scheduleMagnification(event.clientX, event.pointerType);
     }
@@ -1020,7 +1044,7 @@ function DockImpl({
     if (event.pointerType === 'touch') return;
     resetMagnification();
     resetTipSession();
-    if (!effectiveAutohide) return;
+    if (!effectiveAutohide || clickRevealedRef.current) return;
     // AI 桌面操控弹层挂载在 Portal 中：指针移入弹层或弹层打开期间不收起 Dock
     if (hasOpenAgentControlPopover()) return;
     // 焦点仍在 Dock 内（键盘用户）时不收起
@@ -1381,8 +1405,8 @@ function DockImpl({
           if (event.target === event.currentTarget) setRevealing(false);
         }}
       >
-        {pinned.map(renderItem)}
-        {pinned.length > 0 && runningExtra.length > 0 && (
+        {appOrderedIds.slice(0, pinned.length).map(renderItem)}
+        {pinned.length > 0 && appOrderedIds.length > pinned.length && (
           <div
             role="separator"
             aria-orientation="vertical"
@@ -1390,7 +1414,7 @@ function DockImpl({
             className="wb-dock-separator mx-1 h-8 w-px self-center"
           />
         )}
-        {runningExtra.map(renderItem)}
+        {appOrderedIds.slice(pinned.length).map(renderItem)}
 
         {/* 最小化窗口缩略槽位：位于右侧分隔线前，展示最多 3 张微缩玻璃窗口卡 + +N 溢出入口 */}
         {minimizedWindows.length > 0 && appOrderedIds.length > 0 && (
@@ -1467,10 +1491,13 @@ function DockImpl({
           );
         })}
 
-        {overflowMinimized.length > 0 && (
+        {overflowCount > 0 && (
           <div
             ref={overflowWrapRef}
             data-testid="wb-dock-minimized-overflow-wrap"
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) setOverflowOpen(false);
+            }}
             data-wb-dock-item-wrap=""
             data-tip-managed="true"
             data-tip-active={
@@ -1491,7 +1518,7 @@ function DockImpl({
                   iconOnly
                   data-testid="wb-dock-minimized-overflow"
                   className="wb-dock-item wb-dock-min-overflow relative flex items-center justify-center outline-none"
-                  aria-label={`${t('workbench:dock.minimized')} +${overflowMinimized.length}`}
+                  aria-label={`${overflowLabel} +${overflowCount}`}
                   aria-haspopup="menu"
                   aria-expanded={overflowOpen}
                   tabIndex={effectiveActiveId === MINIMIZED_OVERFLOW_DOCK_ID ? 0 : -1}
@@ -1499,7 +1526,7 @@ function DockImpl({
                   onFocus={() => focusDockItem(MINIMIZED_OVERFLOW_DOCK_ID)}
                 >
                   <span aria-hidden="true" className="wb-dock-min-overflow-pill">
-                    +{overflowMinimized.length}
+                    +{overflowCount}
                   </span>
                 </DsButton>
               </div>
@@ -1510,35 +1537,51 @@ function DockImpl({
                 data-testid="wb-dock-tip-min-overflow"
                 className="wb-dock-tip"
               >
-                {`${t('workbench:dock.minimized')} (+${overflowMinimized.length})`}
+                {`${overflowLabel} (+${overflowCount})`}
               </span>
             )}
             {overflowOpen && (
               <div
                 role="menu"
-                aria-label={t('workbench:dock.minimized')}
+                aria-label={overflowLabel}
+                onKeyDown={(event) => {
+                  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+                  const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+                  if (!buttons.length) return;
+                  event.preventDefault();
+                  const index = buttons.indexOf(document.activeElement as HTMLElement);
+                  const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+                    : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+                  buttons[next].focus();
+                }}
                 data-testid="wb-dock-minimized-overflow-list"
                 className="wb-dock-min-popover wb-glass wb-glass-rim"
               >
-                {overflowMinimized.map((win) => {
-                  const def = appRegistry.get(win.typeId);
-                  const appLabel = def ? t(def.nameKey, def.typeId) : win.typeId;
-                  const cardTitle = win.title.trim() || appLabel;
+                {overflowEntries.concat(overflowMinimized.map((win) => ({ typeId: win.typeId, win }))).map(({ typeId, win }) => {
+                  const def = appRegistry.get(typeId);
+                  const appLabel = def ? t(def.nameKey, def.typeId) : typeId;
+                  const cardTitle = win?.title.trim() || appLabel;
                   return (
                     <DsButton
-                      key={win.id}
+                      key={win?.id ?? typeId}
                       type="button"
                       role="menuitem"
                       variant="ghost"
                       size="sm"
-                      data-testid={`wb-dock-minimized-overflow-item-${win.id}`}
+                      data-testid={`wb-dock-minimized-overflow-item-${win?.id ?? typeId}`}
                       className="wb-dock-min-popover-item"
-                      onClick={() => restoreMinimizedWindow(win.id)}
+                      onClick={() => {
+                        if (win) restoreMinimizedWindow(win.id);
+                        else {
+                          setOverflowOpen(false);
+                          workbenchBus.launch({ typeId, reason: 'dock' });
+                        }
+                      }}
                     >
                       <span aria-hidden="true" className="wb-dock-min-popover-icon">
                         {def?.icon ?? (
                           <span className="text-2xs font-semibold uppercase">
-                            {win.typeId.slice(0, 1)}
+                            {typeId.slice(0, 1)}
                           </span>
                         )}
                       </span>

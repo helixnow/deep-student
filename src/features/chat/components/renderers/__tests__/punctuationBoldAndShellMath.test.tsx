@@ -149,6 +149,10 @@ describe('renderCardTemplateMath', () => {
 });
 
 describe('splitFilenameForMiddleEllipsis', () => {
+  it('keeps delimited revisions and complete trailing characters in note names', () => {
+    expect(splitFilenameForMiddleEllipsis('计算机组成原理复习笔记2026-终稿')?.tail).toBe('-终稿');
+    expect(splitFilenameForMiddleEllipsis('计算机组成原理复习笔记2026📚🧑‍🎓初稿')?.tail).toBe('📚🧑‍🎓初稿');
+  });
   it('preserves trailing index and extension for long uploaded images and papers', () => {
     expect(splitFilenameForMiddleEllipsis('真人手写中学数学解析几何题_01.jpg')).toEqual({
       head: '真人手写中学数学解析几何题',

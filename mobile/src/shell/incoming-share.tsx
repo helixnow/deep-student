@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { incomingShareNoteId } from '../../../contracts/incoming-share';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
@@ -62,7 +63,8 @@ function formatCaptureTime(date = new Date()): string {
 }
 
 function sanitizeMarkdownAlt(raw: string): string {
-  return raw.replace(/[[\]\r\n]/g, ' ').trim() || 'image';
+  // Treat the name as text even when it looks like emphasis, a link or HTML.
+  return raw.replace(/[\r\n]+/g, ' ').trim().replace(/[\\[\]_*~<>&$\x60]/g, '\\$&') || 'image';
 }
 
 function resolveDefaultImageExt(file: ShareFile): string {
@@ -97,12 +99,15 @@ async function buildInlineAttachmentMarkdown(
     if (file.mime.startsWith('image/') || saved.type === 'image') {
       let assetRef = '';
       try {
-        const contentRes = await dstu.getContent(`/${saved.id}`);
-        if (contentRes.ok && typeof contentRes.value === 'string' && contentRes.value.length > 0) {
+        // file_* 的 dstu_get_content 返回文档摘要，只有附件接口提供原图数据。
+        const image = await invoke<{ found: boolean; content: string | null }>(
+          'vfs_get_attachment_content', { attachmentId: saved.id },
+        );
+        if (image?.found && image.content) {
           const asset = await invoke<{ absolute_path: string; relative_path: string }>('notes_save_asset', {
             subject: '_global',
             noteId,
-            base64Data: stripDataUrlPrefix(contentRes.value),
+            base64Data: stripDataUrlPrefix(image.content),
             defaultExt: resolveDefaultImageExt(file),
           });
           if (asset?.relative_path) {
@@ -112,7 +117,7 @@ async function buildInlineAttachmentMarkdown(
       } catch (error) {
         console.warn('[incomingShare] Failed to mirror shared image to note asset:', error);
       }
-      lines.push(assetRef ? `![${alt}](${assetRef})` : `![${alt}](vfs://${saved.id})`);
+      lines.push(assetRef ? `![${alt}](${assetRef})` : `[${alt}](vfs://${saved.id})`);
     } else {
       lines.push(`[${alt}](vfs://${saved.id})`);
     }
@@ -155,7 +160,7 @@ type ImportProgress = {
   dailyAppendedId?: string;
 };
 
-type ShareAction = 'retry' | 'cancel' | 'new-note' | 'daily-note' | 'library' | 'chat';
+type ShareAction = 'retry' | 'cancel' | 'keep' | 'new-note' | 'daily-note' | 'library' | 'chat';
 
 const MAX_SHARE_OCC_RETRIES = 2;
 
@@ -220,8 +225,10 @@ export function ShareDialog({
 }) {
   const { t } = useTranslation('common');
   const working = useRef(false);
-  const [busy, setBusy] = useState(false);
+  const [stage, setStage] = useState('');
+  const busy = Boolean(stage);
   const [error, setError] = useState('');
+  const [cleanupFailed, setCleanupFailed] = useState(false);
   const { injectToChat } = useVfsContextInject();
   const progressKey = 'dstu-incoming-share:' + share.id;
   const [progress] = useState<ImportProgress>(() => {
@@ -240,6 +247,8 @@ export function ShareDialog({
     }
   });
 
+  const [trashedFile, setTrashedFile] = useState<{ id: string; action: ShareAction } | null>(null);
+
   function persistProgress() {
     localStorage.setItem(progressKey, JSON.stringify(progress));
   }
@@ -249,36 +258,80 @@ export function ShareDialog({
     persistProgress();
   }
 
+  function rememberAttached(id: string) {
+    if (progress.attached.includes(id)) return;
+    progress.attached.push(id);
+    persistProgress();
+  }
+
   async function complete() {
     await finishIncomingShare(share.id);
     localStorage.removeItem(progressKey);
     onDone();
   }
 
-  async function ensureFilesImported(): Promise<void> {
-    for (const file of share.files ?? []) {
+  async function ensureFilesImported(action: ShareAction, restoreId?: string): Promise<void> {
+    const files = share.files ?? [];
+    for (const [index, file] of files.entries()) {
+      const previous = progress.nodes[file.id];
+      // A previous attempt may have imported the file and failed only at
+      // native acknowledgement. Recheck it even when the dialog stayed open.
+      if (previous) {
+        const path = '/' + previous.id;
+        const node = await dstu.get(path);
+        if (!node.ok && node.error.code !== VfsErrorCode.NOT_FOUND) throw new Error(node.error.toUserMessage());
+        if (!node.ok || !node.value) {
+          delete progress.nodes[file.id];
+          persistProgress();
+        } else if (node.value.metadata?.deletedAt) {
+          setTrashedFile({ id: previous.id, action });
+          const message = t('incomingShare.trashedFile', { name: previous.name });
+          if (restoreId !== previous.id) throw new Error(message);
+          // Restore in place so already-written notes keep the same vfs:// link.
+          const restored = await dstu.restore(path);
+          if (!restored.ok) throw new Error(restored.error.toUserMessage());
+          if (restored.value?.id !== previous.id || restored.value.metadata?.deletedAt) throw new Error(message);
+          setTrashedFile(null);
+        }
+      }
       if (!progress.nodes[file.id]) {
+        setStage(t('incomingShare.importing', { index: index + 1, total: files.length, name: file.name }));
         remember(file.id, await importFile(file));
       }
     }
   }
 
+  async function requireSavedNote(id: string): Promise<void> {
+    const node = await dstu.get('/' + id);
+    if (!node.ok && node.error.code !== VfsErrorCode.NOT_FOUND) throw new Error(node.error.toUserMessage());
+    if (!node.ok || node.value?.type !== 'note') throw new Error(t('incomingShare.missingNote'));
+    const body = await dstu.getContent('/' + id);
+    if (!body.ok) throw new Error(body.error.code === VfsErrorCode.NOT_FOUND
+      ? t('incomingShare.missingNote') : body.error.toUserMessage());
+  }
+
   async function createOrUpdateSharedNote(): Promise<SavedNode> {
     const rawText = (share.text ?? '').trim();
-    if (!progress.nodes.text) {
+    const files = share.files ?? [];
+    if (progress.nodes.text) {
+      await requireSavedNote(progress.nodes.text.id);
+    } else {
       const initialText = rawText || `# ${t('incomingShare.noteTitle', { defaultValue: '分享速记' })} ${formatCaptureTime()}`;
+      // 宿主为分享分配稳定的笔记 ID。先备齐正文和图片，避免切换目标时留下空笔记。
+      const attachments = await buildInlineAttachmentMarkdown(incomingShareNoteId(share.id), files, progress.nodes);
       const note = await notesDstuAdapter.importMarkdownContent(
         t('incomingShare.noteName'),
-        initialText,
+        [initialText, attachments].filter(Boolean).join('\n\n'),
         null,
         share.id,
       );
       if (!note.ok) throw new Error(note.error.toUserMessage());
+      if (attachments) progress.inlinedForNoteId = note.value.id;
       remember('text', note.value);
     }
 
+    // 兼容升级前已创建、尚未完成附件追加的笔记。
     const noteNode = progress.nodes.text;
-    const files = share.files ?? [];
     if (files.length > 0 && progress.inlinedForNoteId !== noteNode.id) {
       const inlineMd = await buildInlineAttachmentMarkdown(noteNode.id, files, progress.nodes);
       if (inlineMd) {
@@ -294,13 +347,13 @@ export function ShareDialog({
     return noteNode;
   }
 
-  async function appendToTodayJournal(): Promise<SavedNode> {
-    if (progress.dailyAppendedId && progress.nodes.daily) {
-      return progress.nodes.daily;
+  async function appendToTodayJournal(): Promise<string> {
+    if (progress.dailyAppendedId) {
+      await requireSavedNote(progress.dailyAppendedId);
+      return progress.dailyAppendedId;
     }
 
     const journalNode = await openOrCreateDailyNote();
-    remember('daily', journalNode);
 
     const files = share.files ?? [];
     const inlineMd = files.length > 0
@@ -318,7 +371,7 @@ export function ShareDialog({
 
     progress.dailyAppendedId = updatedNode.id;
     persistProgress();
-    return { id: updatedNode.id, name: updatedNode.name || journalNode.name, type: 'note' };
+    return updatedNode.id;
   }
 
   async function cleanupOrphanedStagedNodes(): Promise<void> {
@@ -329,71 +382,92 @@ export function ShareDialog({
     );
     if (orphanNodes.length === 0) return;
 
-    await Promise.allSettled(
+    const results = await Promise.allSettled(
       orphanNodes.map(async ([key, node]) => {
-        try {
-          const result = await dstu.delete(`/${node.id}`);
-          if (!result.ok) {
-            console.warn(
-              '[incomingShare] Failed to clean up orphaned staged node on cancel:',
-              node.id,
-              result.error.toUserMessage(),
-            );
-          } else {
-            delete progress.nodes[key];
-          }
-        } catch (cleanupError) {
-          console.warn(
-            '[incomingShare] Exception while cleaning up orphaned staged node on cancel:',
-            node.id,
-            cleanupError,
-          );
+        const result = await dstu.delete('/' + node.id);
+        if (!result.ok && result.error.code !== VfsErrorCode.NOT_FOUND) {
+          throw new Error(result.error.toUserMessage());
         }
+        delete progress.nodes[key];
+        persistProgress();
       }),
     );
+    const names = orphanNodes
+      .filter((_, index) => results[index].status === 'rejected')
+      .map(([, node]) => node.name);
+    if (names.length) {
+      setCleanupFailed(true);
+      throw new Error(t('incomingShare.cleanupFailed', { names: names.join(', ') }));
+    }
   }
 
-  async function perform(action: ShareAction) {
+  async function perform(action: ShareAction, restoreId?: string) {
     if (working.current) return;
     working.current = true;
-    setBusy(true);
+    setStage(t(action === 'cancel' || action === 'keep' ? 'incomingShare.closing' : 'incomingShare.preparing'));
     setError('');
+    setTrashedFile(null);
+    setCleanupFailed(false);
     try {
+      if (action === 'keep') {
+        await complete();
+        return;
+      }
       if (action === 'retry') {
         onRetry(await retryIncomingShare(share.id));
         return;
       }
       if (action !== 'cancel') {
         if (action === 'chat') await openChat();
-        await ensureFilesImported();
+        const sessionId = action === 'chat' ? sessionManager.getCurrentSessionId() : null;
+        await ensureFilesImported(action, restoreId);
 
         let noteToOpenId: string | null = null;
+        if (action === 'daily-note' || action === 'new-note' || share.text) {
+          setStage(t('incomingShare.savingNote'));
+        }
 
+        let sharedText: SavedNode | undefined;
         if (action === 'daily-note') {
-          const daily = await appendToTodayJournal();
-          noteToOpenId = daily.id;
+          noteToOpenId = await appendToTodayJournal();
         } else if (action === 'new-note') {
           const createdNote = await createOrUpdateSharedNote();
           noteToOpenId = createdNote.id;
         } else if (share.text) {
-          await createOrUpdateSharedNote();
+          sharedText = await createOrUpdateSharedNote();
         }
 
         if (action === 'chat') {
-          for (const node of Object.values(progress.nodes)) {
-            if (progress.attached.includes(node.id)) continue;
+          // Legacy progress can also contain the destination journal or a note
+          // created by a different action. Only attach this share's inputs.
+          const nodes = (share.files ?? []).map(file => progress.nodes[file.id]);
+          if (sharedText) nodes.push(sharedText);
+          for (const [index, node] of nodes.entries()) {
+            if (!sessionId || sessionId !== sessionManager.getCurrentSessionId()) throw new Error(t('incomingShare.openChat'));
+            const state = sessionManager.peek(sessionId)?.getState();
+            // Acknowledgement can fail after an attachment was added. Reuse
+            // imported files, but only a live attachment AND ref count as added.
+            const present = state?.attachments.some(file => file.sourceId === node.id &&
+              state.pendingContextRefs.some(ref => ref.resourceId === file.resourceId && !ref.autoLoaded));
+            if (present) {
+              rememberAttached(node.id);
+              continue;
+            }
+            setStage(t('incomingShare.attaching', { index: index + 1, total: nodes.length, name: node.name }));
             const result = await injectToChat({
+              sessionId,
               sourceId: node.id,
               sourceType: node.type === 'note' ? 'note' : node.type === 'image' ? 'image' : 'file',
               name: node.name,
               openAttachmentPanel: false,
             });
             if (!result.success) throw new Error(result.error || t('incomingShare.attachError'));
-            progress.attached.push(node.id);
-            persistProgress();
+            rememberAttached(node.id);
           }
+          if (sessionId !== sessionManager.getCurrentSessionId()) throw new Error(t('incomingShare.openChat'));
         }
 
+        setStage(t('incomingShare.finishing'));
         await complete();
         if (noteToOpenId) {
           openCapturedNote(noteToOpenId);
@@ -406,7 +480,7 @@ export function ShareDialog({
       setError(getErrorMessage(reason));
     } finally {
       working.current = false;
-      setBusy(false);
+      setStage('');
     }
   }
 
@@ -420,6 +494,8 @@ export function ShareDialog({
   const hasContent = hasFiles || Boolean(share.text);
   const canCaptureAsNote = hasText || hasFiles;
   const todayLabel = formatDailyJournalTitle();
+  const noteActionClass =
+    'min-h-[var(--touch-target-size)] !h-auto !whitespace-normal text-balance py-1 !leading-snug border-border text-foreground';
 
   return (
     <DsDialog
@@ -449,7 +525,7 @@ export function ShareDialog({
               <p
                 key={file.id}
                 title={file.name}
-                className="min-w-0 truncate text-xs text-muted-foreground"
+                className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]"
               >
                 {file.name}
               </p>
@@ -457,18 +533,27 @@ export function ShareDialog({
           </div>
         )}
         {share.text && <p className="line-clamp-3 break-all text-sm">{share.text}</p>}
+        <p role="status" aria-atomic="true" className="text-sm [overflow-wrap:anywhere] empty:hidden">
+          {stage}
+        </p>
         {(error || share.error || !hasContent) && (
-          <p role="alert" className="text-xs text-destructive">
+          <p role="alert" className="text-xs text-destructive [overflow-wrap:anywhere]">
             {error || t(share.error === 'storage' ? 'incomingShare.storageError' : 'incomingShare.unreadable')}
           </p>
         )}
         <div className="flex flex-col gap-2 pt-1">
+          {trashedFile && (
+            <DsButton disabled={busy} className={noteActionClass}
+              onClick={() => void perform(trashedFile.action, trashedFile.id)}>
+              {t('incomingShare.restoreAndContinue')}
+            </DsButton>
+          )}
           {canCaptureAsNote && (
             <div className="grid grid-cols-1 gap-2">
               <DsButton
                 variant="ghost"
                 disabled={busy}
-                className="w-full justify-center border-border bg-secondary/60 text-foreground"
+                className={`${noteActionClass} bg-secondary/60`}
                 onClick={() => void perform('new-note')}
               >
                 {t('incomingShare.newNoteAndOpen', { defaultValue: '新建笔记并打开' })}
@@ -476,7 +561,7 @@ export function ShareDialog({
               <DsButton
                 variant="ghost"
                 disabled={busy}
-                className="w-full justify-center border-border text-foreground"
+                className={noteActionClass}
                 onClick={() => void perform('daily-note')}
               >
                 {t('incomingShare.appendDaily', {
@@ -502,8 +587,13 @@ export function ShareDialog({
                 </DsButton>
               </>
             )}
+            {cleanupFailed && (
+              <DsButton variant="ghost" disabled={busy} onClick={() => void perform('keep')}>
+                {t('incomingShare.keepAndClose')}
+              </DsButton>
+            )}
             <DsButton variant="ghost" disabled={busy} onClick={() => void perform('cancel')}>
-              {t('incomingShare.close')}
+              {t(cleanupFailed ? 'incomingShare.retryCleanup' : 'incomingShare.close')}
             </DsButton>
           </div>
         </div>

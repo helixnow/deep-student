@@ -32,6 +32,29 @@ describe('exportLibraryApkg', () => {
     expect(out.status).toBe('exported');
   });
 
+  it('exports the last page beyond 20,000 cards', async () => {
+    listMock.mockImplementation(async ({ page, page_size }) => ({
+      items: Array.from({ length: page === 101 ? 1 : page_size }, (_, i) => card(`${page}-${i}`)),
+      total: 20_001,
+    }));
+    await expect(exportLibraryApkg([], 'Deck')).resolves.toMatchObject({ status: 'exported', count: 20_001 });
+    expect(exportMock.mock.calls[0][0].cards.at(-1).id).toBe('101-0');
+  });
+
+  it('never saves an incomplete export if a page disappears', async () => {
+    listMock.mockResolvedValueOnce({ items: [card('a')], total: 2 })
+      .mockResolvedValueOnce({ items: [], total: 2 });
+    await expect(exportLibraryApkg([], 'Deck')).resolves.toEqual({ status: 'failed', reason: 'incomplete' });
+    expect(exportMock).not.toHaveBeenCalled();
+  });
+
+  it('passes through the conflict reason so users can correct the affected cards', async () => {
+    const detail = '同一笔记的字段或标签不同。请统一后导出，或只选一张。';
+    exportMock.mockResolvedValueOnce({ success: false, error: detail });
+    await expect(exportLibraryApkg([card('a'), card('b')] as never, 'Deck'))
+      .resolves.toEqual({ status: 'failed', detail });
+  });
+
   it('reports cancel and empty library', async () => {
     exportMock.mockResolvedValueOnce({ success: false, cancelled: true });
     await expect(exportLibraryApkg([card('a')] as never, 'Deck')).resolves.toEqual({ status: 'cancelled' });

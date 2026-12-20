@@ -4,7 +4,9 @@ import { useTranslation } from 'react-i18next';
 import { CaretDown, CaretUp } from '@phosphor-icons/react';
 import { AnkiCard, AnkiCardTemplate, CustomAnkiTemplate } from '../types';
 import { TemplateRenderService } from '../services/templateRenderService';
+import { applyClozeMarkup, extractClozeOrdinals } from '../services/ankiTemplateEngine';
 import { ShadowDomPreview } from './ShadowDomPreview';
+import { resolveClozeOrdinal } from './anki/utils/cardHelpers';
 import { cardHtmlNeedsKatex, renderCardTemplateMath } from './anki/utils/cardFaceLatex';
 import { CARD_FACE_HELPER_SCRIPT } from './anki/utils/cardMedia';
 import { useKatexSandboxCss } from './anki/utils/katexSandboxCss';
@@ -28,6 +30,24 @@ interface Card3DPreviewProps {
     documentId?: string;
   };
   onCardClick?: (card: AnkiCard, index: number) => void;
+}
+
+function renderTemplateCard(card: AnkiCard, template: AnkiCardTemplate) {
+  return TemplateRenderService.renderCardDetailed(card, template as CustomAnkiTemplate, {
+    clozeOrdinal: resolveClozeOrdinal(card, template),
+  });
+}
+
+function renderFallbackFace(card: AnkiCard, side: 'front' | 'back'): string {
+  const question = card.front || card.text || '';
+  let face = side === 'front' ? question : card.back;
+  if (extractClozeOrdinals(question).length) {
+    face = applyClozeMarkup(question, { side, ordinal: resolveClozeOrdinal(card) });
+    if (side === 'back' && card.back && card.back !== question) {
+      face += `<hr id="answer">${card.back}`;
+    }
+  }
+  return `<div style="padding:16px;font-size:14px;">${face || '—'}</div>`;
 }
 
 function extractQuestion(card: AnkiCard): string {
@@ -279,10 +299,9 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({
             },
           }));
         } catch { /* debug only */ }
-        return `<div style="padding:16px;font-size:14px;">${card.front || '—'}</div>`;
+        return renderFallbackFace(card, 'front');
       }
-      const rendered = TemplateRenderService.renderCard(card, cardTemplate as never);
-      return rendered.front;
+      return renderTemplateCard(card, cardTemplate).front.html;
     } catch (error: unknown) {
       debugLog.error('Card3DPreview renderCardFront error', {
         error,
@@ -306,12 +325,12 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({
     try {
       const cardTemplate = resolveTemplate(card);
       if (!cardTemplate) {
-        return `<div style="padding:16px;font-size:14px;">${card.back || '—'}</div>`;
+        return renderFallbackFace(card, 'back');
       }
-      const rendered = TemplateRenderService.renderCard(card, cardTemplate as never);
-      let back = rendered.back;
+      const rendered = renderTemplateCard(card, cardTemplate);
+      let back = rendered.back.html;
       if (back.includes('{{FrontSide}}')) {
-        back = back.replace('{{FrontSide}}', `${rendered.front}<hr id="answer">`);
+        back = back.replace('{{FrontSide}}', `${rendered.front.html}<hr id="answer">`);
       }
       return back;
     } catch (error: unknown) {

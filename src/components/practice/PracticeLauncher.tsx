@@ -11,6 +11,8 @@ import React, { lazy, Suspense, useState, useCallback, useMemo, useEffect } from
 import { cn } from '@/utils/cn';
 import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { DsButton } from '@/components/ui/DsButton';
+import { SegmentedControl } from '@/components/ui/SegmentedControl';
+import type { GradingMode } from '@/api/practiceApi';
 import {
   ListNumbers,
   Shuffle,
@@ -92,7 +94,8 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
   const { t } = useTranslation('practice');
   const [activeAdvanced, setActiveAdvanced] = useState<AdvancedMode>(null);
   const [isTagPickerOpen, setIsTagPickerOpen] = useState(false);
-  const [drillOpen, setDrillOpen] = useState(false);
+  const [gradingMode, setGradingMode] = useState<GradingMode>('on_submit');
+  const startBasicPractice = gradingMode === 'immediate' && onStartDrill ? onStartDrill : onStartPractice;
 
   useEffect(() => {
     // isActive === false：保活隐藏（display:none 标签页）的实例不注册，
@@ -336,14 +339,14 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
       setActiveAdvanced(prev => prev === mode ? null : mode as AdvancedMode);
     } else {
       setIsTagPickerOpen(false);
-      onStartPractice(mode);
+      startBasicPractice(mode);
     }
-  }, [onStartPractice]);
+  }, [startBasicPractice]);
 
   const handleStartPracticeByTag = useCallback((tag: string) => {
     setIsTagPickerOpen(false);
-    onStartPractice('by_tag', tag);
-  }, [onStartPractice]);
+    startBasicPractice('by_tag', tag);
+  }, [startBasicPractice]);
 
   const hasQuestions = questions.length > 0;
 
@@ -493,75 +496,47 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
       ) : (
         <>
           {onOpenPractice && <PracticeRecords scopeId={examId} onOpen={onOpenPractice} />}
-          {/* 单行紧凑顶栏：统计指标 + 专项训练内联入口 */}
-          {(stats || onStartDrill) && (
-            <div className="space-y-2.5 border-b border-border/35 pb-3">
-              <div className="flex flex-wrap items-center justify-between gap-3 px-0.5">
-                {stats && (
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="text-muted-foreground">{t('practice:questionBank.stats.mastered')}</span>
-                      <span className="font-mono font-medium tabular-nums text-foreground">{stats.mastered}/{stats.total}</span>
-                    </span>
-                    {stats.review > 0 && (
-                      <span className="inline-flex items-center gap-1.5 text-warning">
-                        <span className="font-mono tabular-nums">{stats.review} {t('practice:questionBank.stats.toReview')}</span>
-                      </span>
-                    )}
-                    <span className="text-muted-foreground">
-                      {t('practice:questionBank.stats.correctRate')}{' '}
-                      <span className="font-mono font-medium text-foreground tabular-nums">
-                        {ratioToPercent(stats.correctRate)}%
-                      </span>
-                    </span>
-                  </div>
-                )}
-                {onStartDrill && (
-                  <DsButton
-                    variant="ghost"
-                    size="sm"
-                    aria-expanded={drillOpen}
-                    onClick={() => setDrillOpen(v => !v)}
-                    className="!h-9 sm:!h-7 !px-2.5 text-xs text-primary hover:bg-primary/10"
-                  >
-                    <Play size={13} weight="fill" />
-                    {t('batch.drill')}
-                  </DsButton>
-                )}
-              </div>
-              {onStartDrill && drillOpen && (
-                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                  {(['sequential', 'random', 'review_first', 'review_only'] as PracticeMode[]).map(mode => (
-                    <DsButton key={mode} variant="outline" size="sm" className="!h-9 sm:!h-7 !px-2.5 text-xs" onClick={() => onStartDrill(mode)}>
-                      {modes.find(m => m.key === mode)?.label}
-                    </DsButton>
-                  ))}
-                  {!!tagOptions.length && (
-                    <select
-                      className="min-h-[var(--touch-target-size)] sm:min-h-7 max-w-full rounded-md border border-border/50 bg-background px-2 text-base sm:text-xs"
-                      aria-label={t('practice:tagPicker.title')}
-                      defaultValue=""
-                      onChange={e => { if (e.target.value) onStartDrill('by_tag', e.target.value); }}
-                    >
-                      <option value="" disabled>{t('practice:tagPicker.title')}</option>
-                      {tagOptions.map(({ tag }) => (
-                        <option key={tag} value={tag}>{tag === '__untagged__' ? t('practice:tagPicker.untagged') : tag}</option>
-                      ))}
-                    </select>
-                  )}
-                </div>
+          {stats && (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-border/35 px-0.5 pb-3 text-xs sm:text-sm">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="text-muted-foreground">{t('practice:questionBank.stats.mastered')}</span>
+                <span className="font-mono font-medium tabular-nums text-foreground">{stats.mastered}/{stats.total}</span>
+              </span>
+              {stats.review > 0 && (
+                <span className="inline-flex items-center gap-1.5 text-warning">
+                  <span className="font-mono tabular-nums">{stats.review} {t('practice:questionBank.stats.toReview')}</span>
+                </span>
               )}
+              <span className="text-muted-foreground">
+                {t('practice:questionBank.stats.correctRate')}{' '}
+                <span className="font-mono font-medium text-foreground tabular-nums">
+                  {ratioToPercent(stats.correctRate)}%
+                </span>
+              </span>
             </div>
           )}
 
-          {/* 选择练习模式：按「即时刷题」与「模拟与专项」两个扁平分组规整 */}
           <div className="@container/practice-launcher space-y-4">
             <div>
-              <h3 className="text-xs font-medium text-muted-foreground mb-2 flex items-center gap-1.5">
-                <Play size={13} />
-                {t('practice:questionBank.practice.chooseMode')}
-              </h3>
-              <div className="grid grid-cols-1 gap-2 @[440px]/practice-launcher:grid-cols-2 @[640px]/practice-launcher:grid-cols-3 @[960px]/practice-launcher:grid-cols-5">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                  <Play size={13} />
+                  {t('practice:questionBank.practice.chooseMode')}
+                </h3>
+                {onStartDrill && (
+                  <SegmentedControl<GradingMode>
+                    size="compact"
+                    ariaLabel={t('batch.gradingMode')}
+                    value={gradingMode}
+                    onValueChange={setGradingMode}
+                    options={[
+                      { value: 'immediate', label: t('batch.gradeImmediately') },
+                      { value: 'on_submit', label: t('batch.gradeOnSubmit') },
+                    ]}
+                  />
+                )}
+              </div>
+              <div className="grid grid-cols-1 gap-2 @[440px]/practice-launcher:grid-cols-2 @[640px]/practice-launcher:grid-cols-3 @[840px]/practice-launcher:grid-cols-5">
                 {modes.filter((m) => !m.isAdvanced).map(({ key, icon: Icon, label, desc, isAdvanced }) => {
                   const isModeActive = key === 'by_tag' && isTagPickerOpen;
                   return (
@@ -596,6 +571,7 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
             </div>
 
             <div>
+              <h3 className="mb-2 text-xs font-medium text-muted-foreground">{t('batch.specialModes')}</h3>
               <div className="grid grid-cols-1 gap-2 @[440px]/practice-launcher:grid-cols-2 @[720px]/practice-launcher:grid-cols-4">
                 {modes.filter((m) => m.isAdvanced).map(({ key, icon: Icon, label, desc, isAdvanced }) => {
                   const isModeActive = activeAdvanced === key;

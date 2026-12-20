@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { launchApp, waitForIpcIdle, type LaunchedApp } from '../support/app.ts';
 import { collectHealth, describeFailures } from '../support/diagnostics.ts';
 import { passFirstRun, waitForBridge } from '../support/onboarding.ts';
-import { navigateSettingsTab } from '../support/renderer.ts';
+import { clickDock, navigateSettingsTab } from '../support/renderer.ts';
 
 const AUTO_BACKUP_ZIP = /^auto-backup-\d{8}-\d{6}\.zip$/;
 const TIMER_SCALE = 'file=auto-backup-scheduler&delays=120000:8000,3600000:5000';
@@ -55,7 +55,7 @@ test.describe.serial('⑮ automatic backup (V04-01)', () => {
   test('turning on 自动备份 in Settings saves backup.config with the 24 h interval and 5 kept backups', async () => {
     const { page } = app;
     await app.mark('auto-backup-settings');
-    await page.getByTestId('wb-dock-item-settings').click();
+    await clickDock(page, 'wb-dock-item-settings');
     await expect(focused(page).locator('[data-wb-settings-active-tab]').first()).toBeVisible();
     const row = focused(page).locator('div.flex.items-center.justify-between').filter({ has: page.getByText('定时自动创建备份', { exact: true }) });
     await expect.poll(async () => {

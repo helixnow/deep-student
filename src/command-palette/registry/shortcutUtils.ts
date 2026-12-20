@@ -126,6 +126,15 @@ function normalizeEventKey(key: string): string {
   }
 }
 
+/** A modal owns its keyboard events. The palette may still toggle itself. */
+export function isPaletteShortcutBlocked(event: KeyboardEvent): boolean {
+  if (event.isComposing || event.keyCode === 229) return true;
+  const target = event.composedPath?.()[0] ?? event.target;
+  const element = target instanceof Element ? target : document.activeElement;
+  const dialog = element?.closest('[aria-modal="true"], dialog[open]');
+  return Boolean(dialog && !dialog.hasAttribute('data-command-palette'));
+}
+
 /**
  * 从键盘事件构建快捷键字符串
  *

@@ -144,6 +144,7 @@ function toStoreApproval(request: ApprovalRequestPayload) {
     permissionPreset: request.permissionPreset ?? 'relaxed',
     description: request.description || '',
     timeoutSeconds: request.timeoutSeconds || 30,
+    expiresAt: approvalExpiry(request),
     runtimeScope: request.runtimeScope,
     ...(confidentialityTaint ? { confidentialityTaint } : {}),
     ...(batchSteps && batchSteps.length > 0 ? { batchSteps } : {}),
@@ -171,12 +172,7 @@ function extractToolCallId(blockId?: string): string | null {
   return null;
 }
 
-function isTerminalApprovalRequest(request: ApprovalRequestPayload): boolean {
-  if (request.expired === true || request.resolvedStatus) return true;
-  const status = request.status?.toLowerCase();
-  if (status && ['approved', 'rejected', 'timeout', 'expired', 'error', 'completed', 'cancelled'].includes(status)) {
-    return true;
-  }
+function approvalExpiry(request: ApprovalRequestPayload): number {
   if (request.expiresAt !== undefined) {
     const numericExpiresAt = typeof request.expiresAt === 'number'
       ? request.expiresAt
@@ -184,9 +180,18 @@ function isTerminalApprovalRequest(request: ApprovalRequestPayload): boolean {
     const expiresAt = numericExpiresAt > 0 && numericExpiresAt < 1_000_000_000_000
       ? numericExpiresAt * 1000
       : numericExpiresAt;
-    if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) return true;
+    if (Number.isFinite(expiresAt)) return expiresAt;
   }
-  return false;
+  return Date.now() + (request.timeoutSeconds || 30) * 1000;
+}
+
+function isTerminalApprovalRequest(request: ApprovalRequestPayload): boolean {
+  if (request.expired === true || request.resolvedStatus) return true;
+  const status = request.status?.toLowerCase();
+  if (status && ['approved', 'rejected', 'timeout', 'expired', 'error', 'completed', 'cancelled'].includes(status)) {
+    return true;
+  }
+  return approvalExpiry(request) <= Date.now();
 }
 
 function isDuplicateApproval(
@@ -376,7 +381,7 @@ export const approvalEventHandler: EventHandler = {
 
     // 已有待审批请求时进入队列，避免覆盖
     if (store.pendingBlockingInteraction) {
-      runtime.queue.push(request);
+      runtime.queue.push({ ...request, expiresAt: normalized.expiresAt });
       console.log('[ApprovalEventHandler] Queued approval request:', request.toolCallId, 'queueSize=', runtime.queue.length);
     } else {
       store.setPendingApproval(normalized);

@@ -3,10 +3,12 @@
  * and read/write entity authorization (`space_isolated`, `space_and_global`, `global_only`).
  */
 import { nanoid } from 'nanoid';
+import { isInternalMemoryVfsNode } from '../../../../contracts/memory-vfs.ts';
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import type { MemoryIsolationMode, MemoryOperationScope } from '../api.ts';
 import {
   bindSpaceMemoryFolder,
+  buildFolderPath,
   createFolder,
   folderExists,
   getFolder,
@@ -20,7 +22,7 @@ import {
   type MemoryVfsDependencies,
   type VfsNote,
 } from '../repository/vfs.ts';
-import { isReservedSystemName, normalizeFolderSegments, TAG_ARCHIVED } from './memory-utils.ts';
+import { isReservedSystemName, normalizeFolderSegments, relativizeFolderPath, TAG_ARCHIVED } from './memory-utils.ts';
 
 export const SPACES_CONTAINER_TITLE = 'Spaces';
 export const TAG_AUTO_IMPORTANT = '_auto_important';
@@ -589,8 +591,19 @@ export function collectEligibleSearchNotes(
   ) => {
     if (namespaceRootId === null) return;
     const placed = listLiveNotesInFolders(db, [...folderIds], { excludeSystemNotes: true });
+    const paths = new Map<string, string>();
+    const root = purpose === 'user_retrieval' ? buildFolderPath(db, namespaceRootId) : '';
     for (const { note, folderId } of placed) {
-      if (note.tags.includes(TAG_ARCHIVED)) continue;
+      if (note.title.startsWith('__') || note.tags.includes(TAG_ARCHIVED)) continue;
+      if (purpose === 'user_retrieval') {
+        // 内部目录下的普通标题也不能占用候选。按目录读取当前路径，避免逐条查祖先。
+        let path = paths.get(folderId);
+        if (path === undefined) {
+          path = relativizeFolderPath(buildFolderPath(db, folderId), root);
+          paths.set(folderId, path);
+        }
+        if (isInternalMemoryVfsNode({ name: note.title, path })) continue;
+      }
       out.set(note.id, { note, folderId, namespaceRootId });
     }
   };

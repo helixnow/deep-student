@@ -7,6 +7,7 @@ import type { ModelAssignments, ModelProfile, VendorConfig } from '@/types';
 import type { ByokEndpointProbeResult } from '../types';
 
 const ipcState = vi.hoisted(() => ({
+  maskReads: false,
   vendors: [] as VendorConfig[],
   profiles: [] as ModelProfile[],
   assignments: {
@@ -49,9 +50,15 @@ vi.mock('@tauri-apps/api/core', () => ({
     ipcState.invokeCalls.push({ cmd, args });
     if (cmd === ipcState.failCommand) throw new Error('fixture-credential-in-ipc-error');
 
+    const resume = args?.resumeVendor as Pick<VendorConfig, 'id' | 'apiKey'> | undefined;
+    if (resume && ipcState.vendors.find(v => v.id === resume.id)?.apiKey !== resume.apiKey) {
+      throw { error_type: 'Conflict', message: 'Provider changed during setup', details: null };
+    }
     switch (cmd) {
       case 'get_vendor_configs':
-        return ipcState.vendors;
+        return ipcState.maskReads
+          ? ipcState.vendors.map(v => ({ ...v, apiKey: v.apiKey ? '***' : '' }))
+          : ipcState.vendors;
       case 'save_vendor_configs':
         ipcState.vendors = (args?.configs as VendorConfig[]) ?? [];
         return;
@@ -147,6 +154,7 @@ function fixtureProbe(): ByokEndpointProbeResult {
 
 describe('autoProvisionFlow (QuickByokProvisionerCard + 8-Slot + Vector Index)', () => {
   beforeEach(() => {
+    ipcState.maskReads = false;
     ipcState.vendors = [
       {
         id: 'builtin-siliconflow',
@@ -255,6 +263,53 @@ describe('autoProvisionFlow (QuickByokProvisionerCard + 8-Slot + Vector Index)',
     const result = await provisionByokVectorProfile({ embeddingResult: fixtureProbe().embeddingResult, embeddingConfigId: 'new-embedding' });
     expect(result.keptExistingDefaultDimension).toBe(1536);
     expect(ipcState.defaultTextDimension).toBe(1536);
+  });
+
+  it.each(['save_model_profiles', 'save_model_assignments'])(
+    'resumes the same masked provider after %s fails and the key is pasted again',
+    async failCommand => {
+      const fetcher = vi.fn(async () => jsonResponse({ data: [{ id: 'claude-sonnet-4' }] }));
+      const { result } = renderHook(() => useByokAutoProvisioner({ fetcher }));
+      const key = 'sk-ant-retryfixture1234567890';
+      ipcState.failCommand = failCommand;
+      act(() => result.current.handlePasteApiKey(key));
+      await act(async () => { await result.current.submitProvision(); });
+      expect(result.current.state).toBe('error');
+      const ids = ipcState.vendors.map(vendor => vendor.id);
+      ipcState.maskReads = true;
+      ipcState.failCommand = '';
+      act(() => result.current.handlePasteApiKey(' Bearer ' + key));
+      await act(async () => { await result.current.submitProvision(); });
+      expect(result.current.summary).not.toBeNull();
+      expect(ipcState.vendors.map(vendor => vendor.id)).toEqual(ids);
+      for (const cmd of ['save_model_profiles', 'save_model_assignments']) {
+        const retry = ipcState.invokeCalls.filter(call => call.cmd === cmd).at(-1);
+        expect(retry?.args?.resumeVendor).toMatchObject({ id: 'builtin-anthropic', apiKey: key });
+      }
+      expect(ipcState.invokeCalls.filter(c => c.cmd === 'save_vendor_configs')).toHaveLength(1);
+    },
+  );
+
+  it('stops a retry when a different account now occupies the same masked provider', async () => {
+    const fetcher = vi.fn(async () => jsonResponse({ data: [{ id: 'claude-sonnet-4' }] }));
+    const { result } = renderHook(() => useByokAutoProvisioner({ fetcher }));
+    const key = 'sk-ant-retryfixture1234567890';
+    ipcState.failCommand = 'save_model_profiles';
+    act(() => result.current.handlePasteApiKey(key));
+    await act(async () => { await result.current.submitProvision(); });
+    const vendor = ipcState.vendors.find(v => v.apiKey === key)!;
+    vendor.apiKey = 'other-account-fixture';
+    ipcState.maskReads = true;
+    ipcState.failCommand = '';
+    await act(async () => { await result.current.submitProvision(); });
+
+    expect(result.current.error?.message).toMatch(/重新输入|re-enter/);
+    expect(result.current.error?.message).not.toContain(key);
+    expect(result.current.error?.message).not.toContain(vendor.apiKey);
+    expect(result.current.rawApiKey).toBe('');
+    expect(ipcState.profiles).toHaveLength(0);
+    expect(ipcState.invokeCalls.some(c => c.cmd === 'save_model_assignments')).toBe(false);
+    expect(ipcState.invokeCalls.filter(c => c.cmd === 'save_vendor_configs')).toHaveLength(1);
   });
 
   it('cancels a slow probe as soon as the pasted key changes, before the next submission', async () => {

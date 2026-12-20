@@ -126,5 +126,7 @@ export interface GenerativeUIRendererProps {
   /** 容器级强制 compact（单列 stack + 4/8/12 间距）：嵌在窄面板（如产物面板，
       宽 320-720px 但视口 ≥ sm）时由调用方传入，绕开仅看视口的 useGenerativeUICompact */
   forceCompact?: boolean;
+  /** 固定画布可在未指定布局时将相邻指标并排显示。 */
+  groupAdjacentStats?: boolean;
   className?: string;
 }

@@ -275,7 +275,7 @@ export const AnkiCardActionButtons: React.FC<AnkiCardActionButtonsProps> = ({
         actionLockRef.current.delete('export');
         return;
       }
-      if (!result.success || !result.filePath) throw new Error(t('blocks.ankiCards.action.exportFailedNoPath'));
+      if (!result.success || !result.filePath) throw new Error(result.error || t('blocks.ankiCards.action.exportFailedNoPath'));
       logChatAnkiEvent('chat_anki_action_performed', { action: 'export', cardCount: cards.length }, context);
       setExportStatus('success');
       const exportNote = t('blocks.ankiCards.action.exportNewCardsNote');
@@ -292,11 +292,11 @@ export const AnkiCardActionButtons: React.FC<AnkiCardActionButtonsProps> = ({
           exported: cards.length - result.skippedErrorCards,
           skipped: result.skippedErrorCards,
           note: exportNote,
-        }), result.filePath);
+        }));
       } else {
         showGlobalNotification('success', t('blocks.ankiCards.action.apkgExportedWithNote', {
           note: exportNote,
-        }), result.filePath);
+        }));
       }
       try {
         window.dispatchEvent(new CustomEvent('chatanki-debug-lifecycle', { detail: {

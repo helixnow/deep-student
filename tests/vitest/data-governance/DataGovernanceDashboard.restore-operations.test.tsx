@@ -815,7 +815,7 @@ describe('DataGovernanceDashboard import ZIP flow', () => {
     expect(mockDataGovernanceApi.restoreBackup).not.toHaveBeenCalled();
   });
 
-  it('offers immediate slot restore after importing a disaster-recovery archive', async () => {
+  it.each([false, true])('offers immediate restore and reports partial password protection only for a legacy ZIP (%s)', async legacy => {
     mockOpenDialog.mockResolvedValue('/path/to/full-fidelity.zip');
     mockDataGovernanceApi.importZip.mockResolvedValue({
       job_id: 'import-full-001',
@@ -849,6 +849,7 @@ describe('DataGovernanceDashboard import ZIP flow', () => {
             backup_id: 'full-fidelity',
             recovery_kind: 'disaster_recovery',
             restorable: true,
+            ...(legacy ? { legacy_partial_encryption: true } : {}),
           },
         },
       });
@@ -857,6 +858,9 @@ describe('DataGovernanceDashboard import ZIP flow', () => {
     expect(
       await screen.findByText('data:governance.import_complete_title'),
     ).toBeInTheDocument();
+    const warning = screen.queryByText('data:governance.legacy_zip_partial_encryption');
+    if (legacy) expect(warning).toBeInTheDocument();
+    else expect(warning).not.toBeInTheDocument();
   });
 
   it('shows import progress with correct operation text', async () => {
@@ -1280,6 +1284,30 @@ describe('DataGovernanceDashboard restart dialog after restore', () => {
       });
     });
   }
+
+  it('reattaches to the active restore by id instead of a queued import and pauses after success', async () => {
+    mockDataGovernanceApi.listBackupJobs.mockResolvedValue([
+      { job_id: 'queued', kind: 'import', status: 'queued', phase: 'queued', progress: 0 },
+      { job_id: 'restoring', kind: 'import', status: 'running', phase: 'scan', progress: 2 },
+    ]);
+    mockDataGovernanceApi.getMaintenanceStatus.mockResolvedValue({
+      is_in_maintenance_mode: false, blocked_components: [],
+      current_operation: { operation_id: 'restoring', kind: 'restore' },
+    });
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    await waitFor(() => expect(mockStartListening).toHaveBeenCalledWith('restoring'));
+    const progress = await screen.findByTestId('active-backup-progress-panel');
+    expect(progress).toHaveTextContent(/恢复进行中|restore_in_progress/);
+    expect(progress).not.toHaveTextContent('0 / 0');
+    await act(async () => {
+      capturedListenerCallbacks.onComplete?.({
+        job_id: 'restoring', kind: 'import', status: 'completed',
+        result: { success: true, requires_restart: true },
+      });
+    });
+    expect(await screen.findByRole('button', { name: /立即重启|restart_now/ })).toBeInTheDocument();
+  });
 
   it('shows restart dialog when restore completes with requires_restart=true', async () => {
     await startRestoreAndComplete(true);

@@ -1,8 +1,10 @@
-import { act, renderHook } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import { convertApiConfigToProfile, convertProfileToApiConfig } from '../modelConverters';
 import { useSettingsVendorState } from '../useSettingsVendorState';
+import { VendorDetailPanel } from '../VendorDetailPanel';
+import { VendorSettingsProvider } from '../VendorSettingsContext';
 import { getKnowledgeModelCapability } from '../knowledgeModelCapabilities';
 import type { ApiConfig, ModelAssignments, VendorConfig } from '@/types';
 
@@ -127,6 +129,116 @@ describe('useSettingsVendorState add vendor flow', () => {
   });
 });
 
+
+describe('saved vendor endpoint edits', () => {
+  const original = 'https://a.example.invalid/v1';
+  const target = 'https://b.example.invalid/v1';
+  const button = (name: string) => screen.getByRole('button', { name });
+  const change = (input: HTMLElement, value: string) => fireEvent.change(input, { target: { value } });
+  const save = async () => act(async () => { fireEvent.click(button('保存')); });
+
+  function renderEditor(overrides: Partial<VendorConfig> = {}) {
+    const vendor: VendorConfig = {
+      id: 'relay', name: 'Relay', providerType: 'custom', baseUrl: original, apiKey: '***', ...overrides,
+    };
+    const deps = createDeps({ vendors: [vendor] });
+    function Editor() {
+      const state = useSettingsVendorState(deps);
+      return (
+        <VendorSettingsProvider value={{
+          ...state, vendors: deps.vendors, vendorSaving: false, isSmallScreen: false,
+          onReorderVendors: state.handleReorderVendors, handleCancelAddModel: vi.fn(),
+        }}>
+          <VendorDetailPanel />
+        </VendorSettingsProvider>
+      );
+    }
+    render(<Editor />);
+    return deps.upsertVendor;
+  }
+
+  it.each([
+    ['***', 'https://A.example.invalid:443/other'],
+    ['', target],
+  ])('saves %s without prompting when no existing credential would move to %s', async (apiKey, baseUrl) => {
+    const upsert = renderEditor({ apiKey });
+    fireEvent.click(button('编辑'));
+    change(screen.getByDisplayValue(original), baseUrl);
+    expect(screen.queryByLabelText('API 密钥')).not.toBeInTheDocument();
+    await save();
+    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({ baseUrl, apiKey }));
+  });
+
+  it('preserves a custom gateway’s saved protocol and credentials when quick-editing only its path', async () => {
+    const upsert = renderEditor({ apiProtocol: 'openai_responses', supportsOpenAIResponses: true });
+    fireEvent.click(screen.getByRole('button', { name: /a\.example\.invalid/ }));
+    const url = screen.getByDisplayValue(original);
+    const baseUrl = 'https://a.example.invalid:443/new/path';
+    change(url, baseUrl);
+    await act(async () => { fireEvent.blur(url); });
+    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({
+      baseUrl, apiKey: '***', apiProtocol: 'openai_responses', supportsOpenAIResponses: true,
+    }));
+  });
+
+  it('hands a quick URL change to the editor and never saves an empty or masked replacement', async () => {
+    const upsert = renderEditor();
+    fireEvent.click(screen.getByRole('button', { name: /a\.example\.invalid/ }));
+    const url = screen.getByDisplayValue(original);
+    url.focus();
+    change(url, target);
+    fireEvent.keyDown(url, { key: 'Enter' });
+    const key = screen.getByLabelText('API 密钥');
+    expect(key).toHaveFocus();
+    expect(key).toHaveAttribute('type', 'password');
+    expect(key).toHaveValue('');
+    await save();
+    change(key, '***');
+    await save();
+    expect(upsert).not.toHaveBeenCalled();
+    change(key, 'test-only');
+    await save();
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: target, apiKey: 'test-only' }));
+  });
+
+  it('requires each backup and header unless explicitly omitted, and focuses the first missing value', async () => {
+    const upsert = renderEditor({ apiKeys: ['***'], headers: { Authorization: '***' } });
+    fireEvent.click(button('编辑'));
+    change(screen.getByDisplayValue(original), target);
+    change(screen.getByLabelText('API 密钥'), 'test-only');
+    await save();
+    expect(screen.getByLabelText('备用 API 密钥 1')).toHaveFocus();
+    fireEvent.click(screen.getAllByRole('button', { name: '新地址不使用此项' })[0]);
+    await save();
+    const header = screen.getByLabelText('请求头 Authorization 的值');
+    expect(header).toHaveFocus();
+    expect(upsert).not.toHaveBeenCalled();
+    change(header, 'Bearer test-only');
+    await save();
+    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({
+      apiKey: 'test-only', apiKeys: [], headers: { Authorization: 'Bearer test-only' },
+    }));
+  });
+
+  it('keeps a draft on path edits, drops it on the next server, and restores saved values on return', async () => {
+    const upsert = renderEditor({ apiProtocol: 'openai_chat_completions', supportsOpenAIResponses: true });
+    fireEvent.click(button('编辑'));
+    const url = screen.getByDisplayValue(original);
+    change(url, target);
+    change(screen.getByLabelText('API 密钥'), 'test-only');
+    change(url, target + '/path');
+    expect(screen.getByLabelText('API 密钥')).toHaveValue('test-only');
+    change(url, 'https://c.example.invalid/v1');
+    expect(screen.getByLabelText('API 密钥')).toHaveValue('');
+    change(url, original);
+    expect(screen.queryByLabelText('API 密钥')).not.toBeInTheDocument();
+    await save();
+    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({
+      baseUrl: original, apiKey: '***', apiProtocol: 'openai_chat_completions', supportsOpenAIResponses: true,
+    }));
+  });
+});
 
 describe('useSettingsVendorState bulk import capability inference (embed-gateway prefix)', () => {
   const gwVendor: VendorConfig = {

@@ -13,6 +13,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import {
+  ApprovalTargetDetails,
   agentMeshHost,
   resolveAgentDisplayName,
   type MeshApprovalDecision,
@@ -45,63 +46,66 @@ export const ExternalCliApprovalBar: React.FC<ExternalCliApprovalBarProps> = ({
       if (!effectiveApproval || submitting) return;
       setSubmitting(true);
       try {
-        await agentMeshHost.respondApproval({
+        const delivered = await agentMeshHost.respondApproval({
           threadId: thread.threadId,
           requestId: effectiveApproval.requestId,
           decision,
         });
+        if (!delivered) showGlobalNotification('error', t('agentMesh:approvalBar.notDelivered'));
       } catch (err) {
         showGlobalNotification('error', getErrorMessage(err));
       } finally {
         setSubmitting(false);
       }
     },
-    [effectiveApproval, submitting, thread.threadId],
+    [effectiveApproval, submitting, t, thread.threadId],
   );
 
   if (!effectiveApproval) {
     return null;
   }
 
-  const targetSnippet = effectiveApproval.command || effectiveApproval.targetPath;
-
   return (
     <div
       role="region"
-      aria-label={t('agentMesh:approval.ariaLabel', {
+      aria-label={t('agentMesh:approvalBar.title', {
         agent: agentDisplayName,
-        defaultValue: `${agentDisplayName} 工具审批请求`,
+        tool: effectiveApproval.toolName,
       })}
       data-testid="external-cli-approval-bar"
+      data-slot="external-approval"
       className={cn(
-        'flex flex-col gap-2 rounded-xl border border-border/45 bg-muted/40 px-3 py-2.5 text-xs',
+        'flex min-h-0 min-w-0 flex-col gap-2 rounded-xl border border-border/45 bg-muted/40 px-3 py-2.5 text-xs',
         className,
       )}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <ShieldWarning size={14} weight="duotone" className="shrink-0 text-warning" aria-hidden="true" />
-          <TerminalWindow size={13} weight="duotone" className="shrink-0 text-primary" aria-hidden="true" />
-          <span className="truncate font-medium text-foreground">{agentDisplayName}</span>
-          <span className="text-muted-foreground/60" aria-hidden="true">·</span>
+      <div className="min-h-0 space-y-2 overflow-y-auto overscroll-contain">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-1">
+          <span className="flex min-w-0 max-w-full items-center gap-1.5">
+            <ShieldWarning size={14} weight="duotone" className="shrink-0 text-warning" aria-hidden="true" />
+            <TerminalWindow size={13} weight="duotone" className="shrink-0 text-primary" aria-hidden="true" />
+            <span className="truncate font-medium text-foreground">{agentDisplayName}</span>
+          </span>
           <span
             data-testid="external-cli-approval-tool"
-            className="rounded border border-border/45 bg-background/60 px-1.5 py-0.5 font-mono text-2xs font-medium text-foreground"
+            className="min-w-0 rounded border border-border/45 bg-background/60 px-1.5 py-0.5 font-mono text-2xs font-medium text-foreground [overflow-wrap:anywhere]"
           >
             {effectiveApproval.toolName}
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <ApprovalTargetDetails approval={effectiveApproval} />
+      </div>
+        <div className="flex min-w-0 max-w-full shrink-0 items-stretch justify-end gap-1">
           <DsButton
             variant="primary"
             size="sm"
             disabled={submitting}
             data-testid="external-cli-approval-allow-once"
             onClick={() => void handleDecision('allow_once')}
-            className="!h-7 !px-2.5 !text-xs"
+            className="!h-auto min-h-7 min-w-[var(--touch-target-size)] !shrink !whitespace-normal !px-1.5 py-1 !text-xs leading-tight [overflow-wrap:anywhere]"
           >
-            {t('agentMesh:approval.allowOnce', { defaultValue: '允许一次' })}
+            {t('agentMesh:approvalBar.allowOnce')}
           </DsButton>
           <DsButton
             variant="outline"
@@ -109,7 +113,7 @@ export const ExternalCliApprovalBar: React.FC<ExternalCliApprovalBarProps> = ({
             disabled={submitting}
             data-testid="external-cli-approval-allow-session"
             onClick={() => void handleDecision('allow_session')}
-            className="!h-7 !px-2.5 !text-xs"
+            className="!h-auto min-h-7 min-w-[var(--touch-target-size)] !shrink !whitespace-normal !px-1.5 py-1 !text-xs leading-tight [overflow-wrap:anywhere]"
           >
             {t('agentMesh:approvalBar.allowSession', { defaultValue: '本会话允许' })}
           </DsButton>
@@ -119,30 +123,11 @@ export const ExternalCliApprovalBar: React.FC<ExternalCliApprovalBarProps> = ({
             disabled={submitting}
             data-testid="external-cli-approval-deny"
             onClick={() => void handleDecision('deny')}
-            className="!h-7 !px-2.5 !text-xs text-muted-foreground hover:text-destructive"
+            className="!h-auto min-h-7 min-w-[var(--touch-target-size)] !px-1 py-1 !text-xs leading-tight text-muted-foreground hover:text-destructive"
           >
-            {t('agentMesh:approval.deny', { defaultValue: '拒绝' })}
+            {t('agentMesh:approvalBar.deny')}
           </DsButton>
         </div>
-      </div>
-
-      {targetSnippet && (
-        <div
-          data-testid="external-cli-approval-target"
-          className="overflow-x-auto rounded-md border border-border/35 bg-background/60 px-2 py-1 font-mono text-2xs text-foreground/90"
-        >
-          {targetSnippet}
-        </div>
-      )}
-
-      {effectiveApproval.reason && (
-        <div
-          data-testid="external-cli-approval-reason"
-          className="text-2xs leading-relaxed text-muted-foreground"
-        >
-          {effectiveApproval.reason}
-        </div>
-      )}
     </div>
   );
 };

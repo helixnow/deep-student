@@ -195,6 +195,31 @@ describe('question_bank_service.rs statistics', () => {
     } finally { await f.dispose(); }
   });
 
+  it('excludes a former rollback tombstone from activity, grading and same-key retries', async () => {
+    const f = await fixture();
+    try {
+      const [question] = await createQuestions(f, 1);
+      const id = question!.id, today = localDate();
+      const stale = f.host.ctx.vfsRepo.questions.insertSubmission(f.db, id, 'A', true, 'manual', 'resubmit');
+      f.db.run('UPDATE answer_submissions SET deleted_at=?1 WHERE id=?2', [localNoonIso(), stale]);
+      const heatmap = () => f.host.invoke('qbank_get_activity_heatmap', {
+        request: { exam_id: 'exam_1', year: new Date().getFullYear() },
+      });
+      const trend = () => f.host.invoke('qbank_get_learning_trend', {
+        request: { exam_id: 'exam_1', start_date: today, end_date: today },
+      });
+      expect(await heatmap()).toEqual([]);
+      // The trend is dense by calendar day, including zero-activity days.
+      expect(await trend()).toEqual([{ date: today, attempt_count: 0, correct_count: 0, correct_rate: 0 }]);
+      expect(await f.host.invoke('qbank_get_submissions', { questionId: id })).toEqual([]);
+      expect(await submit(f, id, 'B', false, 'resubmit')).toMatchObject({
+        is_correct: false, updated_question: { attempt_count: 1, correct_count: 0 },
+      });
+      expect(await trend()).toEqual([{ date: today, attempt_count: 1, correct_count: 0, correct_rate: 0 }]);
+      expect(await heatmap()).toEqual([{ date: today, count: 1, correct_count: 0, level: 1 }]);
+    } finally { await f.dispose(); }
+  });
+
   it('activity_heatmap_and_learning_trend_aggregate_submissions', async () => {
     const f = await fixture();
     try {

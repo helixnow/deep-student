@@ -1,6 +1,6 @@
 import { JsonReader, rustTrim } from '../util/portable.ts';
 import { CLOUD_CREDENTIALS_GENERATION_CONFLICT_CODE, SecureStoreError } from './errors.ts';
-import type { CloudStorageCredentials, CloudStorageCredentialStatus } from './api.ts';
+import type { CloudStorageCredentials, CloudStorageCredentialStatus, CloudPublication } from './api.ts';
 
 import {
   applyNonemptyUpdate,
@@ -28,7 +28,20 @@ export abstract class CloudCredentialStore {
 
   // ---------------- 云凭据
 
-  async saveCloudCredentials(credentials: CloudStorageCredentials): Promise<void> {
+  private async nextGeneration(): Promise<bigint> {
+    const active = await this.cloudCredentialsActiveGeneration();
+    if (active === U64_MAX) throw new SecureStoreError('Other', '云凭据 generation 溢出（u64::MAX）');
+    return active + 1n;
+  }
+
+  // Direct legacy writes change a single record. Invalidate old confirmations
+  // first, so interruption can only require a reload, never mask a new secret.
+  private async invalidateConfirmations(): Promise<void> {
+    await this.saveSecret(CLOUD_STORAGE_GENERATION_KEY, (await this.nextGeneration()).toString());
+  }
+
+  async saveCloudCredentials(credentials: CloudStorageCredentials, options?: { advanceGeneration: boolean }): Promise<void> {
+    if (options?.advanceGeneration) await this.invalidateConfirmations();
     await this.saveSecret(CLOUD_STORAGE_KEY, JSON.stringify(serializeCredentials(credentials)));
   }
 
@@ -49,7 +62,7 @@ export abstract class CloudCredentialStore {
     if (!encryptionPasswordIsPreexisting) checkNewCloudEncryptionPassword(update.encryptionPassword);
     const credentials = (await this.getCloudCredentials()) ?? {};
     applyNonemptyUpdate(credentials, update);
-    if (hasAnySecret(credentials)) await this.saveCloudCredentials(credentials);
+    if (hasAnySecret(credentials)) await this.saveCloudCredentials(credentials, { advanceGeneration: true });
     else await this.deleteCloudCredentials();
     return credentialStatus(credentials);
   }
@@ -62,13 +75,14 @@ export abstract class CloudCredentialStore {
     const credentials = await this.getCloudCredentials();
     if (credentials === null) return credentialStatus({});
     delete credentials.encryptionPassword;
-    if (hasAnySecret(credentials)) await this.saveCloudCredentials(credentials);
+    if (hasAnySecret(credentials)) await this.saveCloudCredentials(credentials, { advanceGeneration: true });
     else await this.deleteCloudCredentials();
     return credentialStatus(credentials);
   }
 
-  deleteCloudCredentials(): Promise<void> {
-    return this.deleteSecret(CLOUD_STORAGE_KEY);
+  async deleteCloudCredentials(): Promise<void> {
+    await this.invalidateConfirmations();
+    await this.deleteSecret(CLOUD_STORAGE_KEY);
   }
 
   async cloudCredentialsActiveGeneration(): Promise<bigint> {
@@ -89,20 +103,29 @@ export abstract class CloudCredentialStore {
     }
   }
 
-  /** 测试/诊断用：读取 staged 记录（Rust `get_staged_cloud_credentials_record`）。 */
-  getStagedCloudCredentialsRecord(): Promise<{ generation: bigint; credentials: CloudStorageCredentials } | null> {
+  /** Interrupted publications can be resumed before credentials become available to providers. */
+  getStagedCloudCredentialsRecord(): Promise<StagedRecord | null> {
     return this.getStagedRecord();
   }
 
-  async writeStagedCloudCredentials(update: CloudStorageCredentials, encryptionPasswordIsPreexisting: boolean): Promise<bigint> {
+  async writeStagedCloudCredentials(update: CloudStorageCredentials, encryptionPasswordIsPreexisting: boolean,
+    options: { replace?: boolean; publication?: CloudPublication } = {}): Promise<bigint> {
     if (!encryptionPasswordIsPreexisting) checkNewCloudEncryptionPassword(update.encryptionPassword);
-    const merged = (await this.getCloudCredentials()) ?? {};
+    const merged = options.replace ? {} : (await this.getCloudCredentials()) ?? {};
     applyNonemptyUpdate(merged, update);
-    const active = await this.cloudCredentialsActiveGeneration();
-    if (active === U64_MAX) throw new SecureStoreError('Other', '云凭据 generation 溢出（u64::MAX）');
-    const generation = active + 1n;
-    await this.saveSecret(CLOUD_STORAGE_STAGED_KEY, serializeStaged({ generation, credentials: merged }));
+    const generation = await this.nextGeneration();
+    await this.saveSecret(CLOUD_STORAGE_STAGED_KEY, serializeStaged({ generation, credentials: merged, publication: options.publication }));
     return generation;
+  }
+
+  private async cleanCommittedStage(): Promise<void> {
+    // The active password and generation are already durable. Reverting only the
+    // public config on a cleanup failure would send the new password to the old host.
+    try {
+      await this.deleteSecret(CLOUD_STORAGE_STAGED_KEY);
+    } catch (error) {
+      this.warnCloud(`云凭据已提交，清理暂存记录失败，将在下次读取时继续清理: ${String(error)}`);
+    }
   }
 
   async commitStagedCloudCredentials(expectedGeneration: bigint): Promise<void> {
@@ -110,7 +133,7 @@ export abstract class CloudCredentialStore {
     if (active === expectedGeneration) {
       const record = await this.getStagedRecord();
       if (record === null) return;
-      if (record.generation === expectedGeneration) return this.deleteSecret(CLOUD_STORAGE_STAGED_KEY);
+      if (record.generation === expectedGeneration) return this.cleanCommittedStage();
       throw new SecureStoreError(
         'CloudCredentialGenerationConflict',
         `[${CLOUD_CREDENTIALS_GENERATION_CONFLICT_CODE}] staged generation ${record.generation} 与已提交的 generation ${expectedGeneration} 不符，拒绝清理`,
@@ -140,7 +163,7 @@ export abstract class CloudCredentialStore {
       }
       throw error;
     }
-    await this.deleteSecret(CLOUD_STORAGE_STAGED_KEY);
+    await this.cleanCommittedStage();
   }
 
   async abortStagedCloudCredentials(expectedGeneration: bigint): Promise<void> {
@@ -165,8 +188,8 @@ export abstract class CloudCredentialStore {
     const snapshotStaged = await this.getSecret(CLOUD_STORAGE_STAGED_KEY);
     const snapshotGeneration = await this.getSecret(CLOUD_STORAGE_GENERATION_KEY);
     try {
-      await this.deleteSecret(CLOUD_STORAGE_STAGED_KEY);
       await this.deleteSecret(CLOUD_STORAGE_KEY);
+      await this.deleteSecret(CLOUD_STORAGE_STAGED_KEY);
       await this.deleteSecret(CLOUD_STORAGE_GENERATION_KEY);
     } catch (error) {
       for (const [key, snapshot] of [

@@ -117,6 +117,27 @@ const baseProps = (overrides: Partial<GradingMainProps> = {}): GradingMainProps 
 });
 
 describe('GradingMain results-first layout', () => {
+  it('announces phases in one persistent region without streaming the character count', () => {
+    const props = baseProps();
+    const { rerender } = render(<GradingMain {...props} />);
+    const live = screen.getByRole('status');
+    expect(live).toBeEmptyDOMElement();
+    rerender(<GradingMain {...props} isGrading />);
+    expect(live).toHaveTextContent('essay_grading:progress.phase_preparing');
+    rerender(<GradingMain {...props} isGrading gradingResult="A" resultCharCount={1} />);
+    expect(live).toHaveTextContent('essay_grading:progress.phase_annotating');
+    const observer = new MutationObserver(() => {});
+    observer.observe(live, { subtree: true, childList: true, characterData: true });
+    rerender(<GradingMain {...props} isGrading gradingResult="AB" resultCharCount={2} />);
+    expect(observer.takeRecords()).toHaveLength(0);
+    observer.disconnect();
+    rerender(<GradingMain {...props} isGrading gradingResult="AB<score>" resultCharCount={9} />);
+    expect(live).toHaveTextContent('essay_grading:progress.phase_scoring');
+    rerender(<GradingMain {...props} gradingResult="AB" />);
+    expect(screen.getByRole('status')).toBe(live);
+    expect(live).toBeEmptyDOMElement();
+  });
+
   it('gives the whole area to the essay before grading and folds results into a placeholder', () => {
     render(<GradingMain {...baseProps()} />);
 

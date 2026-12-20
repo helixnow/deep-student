@@ -138,7 +138,8 @@ export function projectChatankiWorkflow(
   tasks: readonly DocumentTask[],
   cards: readonly AnkiCard[],
   recoveryHint: string | null,
-  recoveredCards: number,
+  recoveredDelta: number,
+  audience: 'block' | 'tool' = 'block',
 ): ChatAnkiWorkflowProjection {
   const { counts, completedRatio } = computeTaskCounts(tasks);
   const usableCards = cards.filter((card) => !card.is_error_card).length;
@@ -191,21 +192,23 @@ export function projectChatankiWorkflow(
     }
   }
 
+  const wasRecovered = workflowStatus === 'completed_with_warnings' && recoveryStatus !== 'none';
+  // Without a completed segment, all usable cards survived or were added after
+  // failure. Re-reading the document has no mutation delta, but still sees those cards.
+  const recoveredCards = wasRecovered && !hasCompletedSegment ? usableCards : recoveredDelta;
   const generationErrors = tasks
     .filter((task) => FAILED_STATUSES.includes(task.status))
     .map((task) => (task.error_message == null ? undefined : rustTrim(task.error_message)))
     .filter((error): error is string => typeof error === 'string' && error.length > 0);
-  const primaryError = generationErrors[0] ?? null;
-  const primaryRetryable = generationErrors
-    .some((error) => classifyGenerationIssue(error).retryable);
   const issues = generationErrors.map((error) => {
     const { code, retryable } = classifyGenerationIssue(error);
     return {
       scope: 'generation', code, severity: usableCards > 0 ? 'warning' : 'error',
-      retryable, recovered: usableCards > 0, detail: error,
+      retryable, recovered: wasRecovered,
+      detail: audience === 'tool' ? humanizeChatAnkiError(error) : error,
     };
   });
-  const wasRecovered = workflowStatus === 'completed_with_warnings' && recoveryStatus !== 'none';
+  const primaryError = issues[0]?.detail ?? null;
   const warnings = workflowStatus === 'completed_with_warnings'
     ? [{
       code: wasRecovered ? 'generation_recovered' : 'partial_generation',
@@ -233,7 +236,9 @@ export function projectChatankiWorkflow(
       finalStatus,
       finalError: isError ? primaryError : null,
       error: isError ? primaryError : null,
-      shouldRetry: hasGenerationFailure && primaryRetryable,
+      // Keep per-segment retryability above. A completed or partially delivered
+      // document should not prompt the caller to regenerate the whole batch.
+      shouldRetry: isError && issues.some((issue) => issue.retryable),
       issues,
       warnings,
       progress: {

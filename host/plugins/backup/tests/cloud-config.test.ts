@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { TestHost } from '../../../kernel/testing.ts';
 import {
   insecureTransportAuthorized, validateConfig,
@@ -6,14 +6,15 @@ import {
 } from '../../sync-providers/api.ts';
 import {
   CLOUD_CONFIG_SSOT_SETTING_KEY, CLOUD_CONNECTION_CHECK_FAILED_CODE,
-  CLOUD_CREDENTIALS_UNAVAILABLE_CODE, CloudConfigSsotError,
+  CLOUD_CREDENTIALS_UNAVAILABLE_CODE, CLOUD_CREDENTIAL_TARGET_CHANGED_CODE, CloudConfigSsotError,
   applyCloudCredentials, hydrateCloudConfig, intoRuntimeConfig, loadCloudConfigSsot,
   parseSafeCloudStorageConfig, replaceWithPersistedCloudConfig, saveCloudConfigSsot,
   serializeSafeCloudStorageConfig, u64ToJsonNumber, validateAndNormalize,
   type SafeCloudStorageConfig,
 } from '../src/cloud-config.ts';
 import cloudConfigCommands from '../../../platform/errors/cloud-config-commands.ts';
-import { createBackupHost } from './helpers.ts';
+import { registerCloudCredentialCommands } from '../../../platform/secrets/cloud-commands.ts';
+import { createBackupHost, waitForJob } from './helpers.ts';
 
 const hosts: Array<{ host: TestHost }> = [];
 afterEach(async () => { for (const entry of hosts.splice(0)) await entry.host.dispose(); });
@@ -363,6 +364,29 @@ describe('cloud_config_test_connection_draft', () => {
     expect(stored.size).toBe(0);
   });
 
+  it('checks a new folder only for the same saved account and preserves nonblank password whitespace', async () => {
+    const provider = fakeProvider();
+    const { host } = await createBackupHost({ secrets: true, syncProvider: provider.service });
+    hosts.push({ host });
+    const config = webdav('https://dav.example.test/a', false);
+    const credentials = { webdavPassword: '  nonblank  ', encryptionPassword: 'existing-encryption' };
+    await host.ctx.cloudConfig.publish({ config, credentials });
+    const test = (args: Record<string, unknown>) => host.invoke('cloud_config_test_connection_draft', args);
+    const args = { config: { ...config, root: 'new' }, credentials: {} };
+    await expect(test(args)).rejects.toMatchObject({ code: CLOUD_CREDENTIALS_UNAVAILABLE_CODE });
+    await expect(test({ ...args, config: webdav('https://new.example.test/a', false), useStoredProviderCredential: true }))
+      .rejects.toMatchObject({ code: CLOUD_CREDENTIAL_TARGET_CHANGED_CODE });
+    expect(provider.calls).toHaveLength(0);
+    await expect(test({ ...args, useStoredProviderCredential: true })).resolves.toEqual({ ok: true, generation: 1 });
+    expect(provider.calls[0]?.config).toMatchObject({
+      webdav: { password: credentials.webdavPassword }, root: 'new', encryptionPassword: null,
+    });
+    await test({ ...args, credentials: { webdavPassword: '  draft  ' } });
+    expect(provider.calls[1]?.config).toMatchObject({ webdav: { password: '  draft  ' } });
+    expect((await host.ctx.cloudConfig.get()).root).toBeUndefined();
+    expect(await host.ctx.secrets.openStore(host.app.dataDir).getCloudCredentials()).toEqual(credentials);
+  });
+
   it('rejects a short new encryption password but allows a preexisting one', async () => {
     const provider = fakeProvider();
     const { host } = await createBackupHost({ secrets: true, syncProvider: provider.service });
@@ -428,7 +452,7 @@ describe('cloud_config_test_connection_draft', () => {
 describe('cloudConfig 服务接线（F4 cloud_config_ssot_* / cloud_config_publish）', () => {
   it('registers the F4 commands, persists the SSOT and publishes staged credentials', async () => {
     const { host, settings: stored } = await createBackupHost({
-      secrets: true, credentials: { webdavPassword: 'active-secret' }, generation: 3n,
+      secrets: true, generation: 3n,
     });
     hosts.push({ host });
     await host.install(cloudConfigCommands);
@@ -474,10 +498,209 @@ describe('cloudConfig 服务接线（F4 cloud_config_ssot_* / cloud_config_publi
 
     const full = { provider: 'webdav', webdav: { endpoint: 'http://dav.example.test', username: 'student' },
       root: 'deep-student-sync', allow_insecure: true };
+    await expect(host.invoke('cloud_config_ssot_save', { config: full }))
+      .rejects.toMatchObject({ code: CLOUD_CREDENTIAL_TARGET_CHANGED_CODE });
+    expect(await host.invoke('cloud_config_ssot_get')).toMatchObject({ config: bareView });
+    await host.invoke('cloud_config_ssot_clear');
     expect(await host.invoke('cloud_config_ssot_save', { config: full }))
       .toStrictEqual({ configured: true, provider: 'webdav', root: 'deep-student-sync', config: full });
 
     expect(await host.invoke('cloud_config_ssot_clear')).toStrictEqual({ configured: false });
+  });
+
+  it('rejects stale locations but supports a legacy caller that requests the saved target', async () => {
+    const { host } = await createBackupHost({ secrets: true, credentials: { webdavPassword: 'saved' } });
+    hosts.push({ host });
+    const config = { ...webdav('https://dav.example.test/library', false), root: '学期一' };
+    await host.ctx.cloudConfig.publish({ config, credentials: { webdavPassword: 'saved' } });
+    const current = intoRuntimeConfig(config);
+    const webdavConfig = current.webdav!;
+    for (const input of [
+      { ...current, root: '学期二' },
+      { ...current, webdav: { ...webdavConfig, username: 'other' } },
+      { ...current, webdav: { ...webdavConfig, endpoint: 'https://elsewhere.example.test/library' } },
+      intoRuntimeConfig(ftp('ftp.example.test', true, false)),
+    ]) {
+      await expect(host.ctx.backup.hydrateCloudConfig(input)).rejects.toThrow('E_CLOUD_CONFIG_TARGET_CHANGED');
+    }
+    for (const input of [
+      {} as RuntimeCloudStorageConfig,
+      { ...current, root: '/学期一/', webdav: { ...webdavConfig, endpoint: webdavConfig.endpoint + '/', password: 'ignored' } },
+    ]) {
+      await host.ctx.backup.hydrateCloudConfig(input);
+      expect(input).toMatchObject({ root: '学期一', webdav: { username: 'student', password: 'saved' } });
+    }
+  });
+
+  it.each([true, false])('never reads a half-published endpoint and password (commit succeeds=%s)', async commit => {
+    const { host } = await createBackupHost({ secrets: true, credentials: { webdavPassword: 'previous' }, generation: 1n });
+    hosts.push({ host });
+    const before = webdav('https://first.example.test', false);
+    const after = webdav('https://second.example.test', false);
+    await host.ctx.cloudConfig.publish({ config: before, credentials: { webdavPassword: 'previous' } });
+    const store = host.ctx.secrets.openStore(host.app.dataDir);
+    const open = vi.spyOn(host.ctx.secrets, 'openStore').mockReturnValue(store);
+    const finish = store.commitStagedCloudCredentials.bind(store);
+    let entered!: () => void;
+    let allowCommit!: () => void;
+    const staged = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { allowCommit = resolve; });
+    vi.spyOn(store, 'commitStagedCloudCredentials').mockImplementationOnce(async generation => {
+      entered();
+      await gate;
+      if (!commit) throw new Error('test storage busy');
+      await finish(generation);
+    });
+    try {
+      const published = host.ctx.cloudConfig.publish({ config: after, credentials: { webdavPassword: 'next' } })
+        .then(() => true, () => false);
+      await staged;
+      const request = {} as RuntimeCloudStorageConfig;
+      const loaded = host.ctx.backup.hydrateCloudConfig(request);
+      const target = host.ctx.backup.syncCommandPorts().loadHydratedCloudConfig();
+      const view = host.ctx.cloudConfig.get();
+      allowCommit();
+      expect(await published).toBe(commit);
+      await loaded;
+      const endpoint = commit ? 'https://second.example.test' : 'https://first.example.test';
+      const password = commit ? 'next' : 'previous';
+      expect(request.webdav).toMatchObject({ endpoint, password });
+      expect((await target)?.webdav).toMatchObject({ endpoint, password });
+      expect((await view).config).toMatchObject({ provider: 'webdav', webdav: { endpoint } });
+    } finally {
+      allowCommit();
+      open.mockRestore();
+    }
+  });
+
+  it('checks the cloud destination after a queued restore acquires the permit', async () => {
+    const { host } = await createBackupHost({ secrets: true });
+    hosts.push({ host });
+    await host.install(cloudConfigCommands);
+    const original = webdav('https://original.example.test/dav', false);
+    const changed = webdav('https://changed.example.test/dav', false);
+    await host.invoke('cloud_config_ssot_save', { config: original });
+    const waiting = host.ctx.backup.tryAcquireOperation('backup');
+    const args = { backupId: 'from-original', cloudConfig: intoRuntimeConfig(original) };
+    let jobId: string;
+    try {
+      const queued = await host.invoke<{ job_id: string }>('data_governance_restore_backup', args);
+      jobId = queued.job_id;
+      await host.invoke('cloud_config_ssot_save', { config: changed });
+    } finally { waiting.release(); }
+    expect(await waitForJob(host, jobId)).toMatchObject({
+      status: 'failed', message: expect.stringContaining('E_CLOUD_CONFIG_TARGET_CHANGED'),
+    });
+    expect(await host.invoke('cloud_config_ssot_get')).toMatchObject({
+      config: { webdav: { endpoint: 'https://changed.example.test/dav', username: 'student' } },
+    });
+    const cleared = await host.invoke('cloud_config_ssot_clear');
+    expect(cleared).toMatchObject({ configured: false });
+    const stale = await host.invoke<{ job_id: string }>('data_governance_restore_backup', args);
+    expect(await waitForJob(host, stale.job_id)).toMatchObject({
+      status: 'failed', message: expect.stringContaining('E_CLOUD_CONFIG_TARGET_CHANGED'),
+    });
+  });
+
+  it('keeps a target cloud binding stable while a restore owns the operation guard', async () => {
+    const { host, settings: stored } = await createBackupHost({
+      secrets: true, credentials: { webdavPassword: 'local-only' }, generation: 1n,
+    });
+    hosts.push({ host });
+    await host.install(cloudConfigCommands);
+    const original = webdav('https://original.example.test/dav', false);
+    registerCloudCredentialCommands(host.ctx);
+    const changed = webdav('https://changed.example.test/dav', false);
+    await host.invoke('cloud_config_publish', { config: original, credentials: { webdavPassword: 'local-only' } });
+    const previous = stored.get(CLOUD_CONFIG_SSOT_SETTING_KEY);
+    const guard = host.ctx.backup.tryAcquireOperation('restore');
+    try {
+      for (const [command, args] of [
+        ['cloud_config_ssot_save', { config: changed }],
+        ['cloud_config_publish', { config: changed, credentials: { webdavPassword: 'changed' } }],
+        ['cloud_config_ssot_clear', {}],
+        ['secure_delete_cloud_credentials', {}],
+        ['secure_clear_cloud_encryption_password', {}],
+        ['secure_save_cloud_credentials', { credentials: { webdavPassword: 'changed' } }],
+      ] as const) {
+        await expect(host.invoke(command, args)).rejects.toMatchObject({ code: 'E_CLOUD_CONFIG_RESTORE_BUSY' });
+        expect(stored.get(CLOUD_CONFIG_SSOT_SETTING_KEY)).toBe(previous);
+      }
+      expect(await host.invoke('cloud_config_ssot_get')).toMatchObject({ configured: true });
+    } finally { guard.release(); }
+    await host.invoke('cloud_config_publish', { config: changed, credentials: { webdavPassword: 'changed' } });
+    expect(stored.get(CLOUD_CONFIG_SSOT_SETTING_KEY)).not.toBe(previous);
+  });
+
+  it('only reuses the password of the published service account, including for the legacy save command', async () => {
+    const { host } = await createBackupHost({ secrets: true, credentials: { webdavPassword: 'unbound' } });
+    hosts.push({ host });
+    await host.install(cloudConfigCommands);
+    const active = host.ctx.secrets.openStore(host.app.dataDir);
+    const dav = { provider: 'webdav', webdav: { endpoint: 'https://a.example.test/dav/', username: 'student' } };
+    const s3 = { provider: 's3', s3: { endpoint: 'https://s3.example.test', bucket: 'notes',
+      accessKeyId: 'student', region: 'eu-west-1', pathStyle: true } };
+    const file = { provider: 'ftp', ftp: { host: 'ftp.example.test', port: 21, username: 'student', useTls: true } };
+    const reject = async (config: unknown, credentials: Record<string, string> = {}) => {
+      const generation = await active.cloudCredentialsActiveGeneration();
+      const before = await host.ctx.cloudConfig.get();
+      const keys = await active.getCloudCredentials();
+      for (const [command, args] of [
+        ['cloud_config_publish', { config, credentials }],
+        ['cloud_config_ssot_save', { config }],
+      ] as const) {
+        await expect(host.invoke(command, args)).rejects.toMatchObject({ code: CLOUD_CREDENTIAL_TARGET_CHANGED_CODE });
+        expect(await host.ctx.cloudConfig.get()).toStrictEqual(before);
+        expect(await active.cloudCredentialsActiveGeneration()).toBe(generation);
+        expect(await active.getCloudCredentials()).toEqual(keys);
+      }
+    };
+    await reject(dav);
+    await host.invoke('cloud_config_publish', { config: dav, credentials: { webdavPassword: 'first' } });
+    await reject({ ...dav, webdav: { ...dav.webdav, username: 'second' } }, { webdavPassword: '   ' });
+    await reject({ ...dav, webdav: { ...dav.webdav, endpoint: 'https://b.example.test/dav/' } });
+    await reject({ ...dav, webdav: { ...dav.webdav, endpoint: 'https://a.example.test/other' } });
+    await expect(host.invoke('cloud_config_ssot_save', {
+      config: { ...dav, root: '新学期', webdav: { ...dav.webdav, endpoint: 'https://a.example.test/dav' } },
+    })).resolves.toMatchObject({ root: '新学期' });
+    await expect(host.invoke('cloud_config_publish', { config: { ...dav, root: 'notes' }, credentials: {} }))
+      .resolves.toMatchObject({ ok: true, root: 'notes' });
+    expect(await active.getCloudCredentials()).toMatchObject({ webdavPassword: 'first' });
+    await host.invoke('cloud_config_publish', { config: s3, credentials: { s3SecretAccessKey: 'second' } });
+    await reject(dav);
+    for (const change of [
+      { endpoint: 'https://other.example.test' }, { bucket: 'other' }, { accessKeyId: 'other' },
+      { region: 'eu-west-2' }, { pathStyle: false },
+    ]) await reject({ ...s3, s3: { ...s3.s3, ...change } });
+    await host.invoke('cloud_config_publish', { config: file, credentials: { ftpPassword: 'third' } });
+    for (const change of [
+      { host: 'another.example.test' }, { port: 990 }, { username: 'teacher' }, { useTls: false },
+    ]) await reject({ ...file, allow_insecure: true, ftp: { ...file.ftp, ...change } });
+  });
+
+  it('rejects stale one-time migrations and incomplete pairings without changing the active credentials', async () => {
+    const { host } = await createBackupHost({ secrets: true });
+    hosts.push({ host });
+    await host.install(cloudConfigCommands);
+    const active = host.ctx.secrets.openStore(host.app.dataDir);
+    const config = webdav('https://current.example.test', false);
+    const credentials = { webdavPassword: 'current', encryptionPassword: 'current-e2ee' };
+    await host.invoke('cloud_config_publish', { config, credentials, expected: {} });
+    const before = await host.ctx.cloudConfig.get();
+    for (const cmd of ['cloud_config_publish', 'cloud_config_ssot_save']) {
+      await expect(host.invoke(cmd, { config: { ...config, root: 'old' }, expected: {},
+        ...(cmd === 'cloud_config_publish' ? { credentials: { webdavPassword: 'stale' } } : {}) }))
+        .rejects.toMatchObject({ code: 'E_CLOUD_CONFIG_TARGET_CHANGED',
+          message: expect.stringContaining('E_CLOUD_CONFIG_TARGET_CHANGED') });
+    }
+    // Direct service calls retain CommandError.value. IPC unwraps the same envelope.
+    await expect(host.ctx.cloudConfig.publish({ config, credentials: {} }, 'pairing'))
+      .rejects.toMatchObject({ name: 'CommandError', value: { code: CLOUD_CREDENTIALS_UNAVAILABLE_CODE } });
+    expect(await host.ctx.cloudConfig.get()).toEqual(before);
+    expect(await active.getCloudCredentials()).toEqual(credentials);
+    expect(await active.cloudCredentialsActiveGeneration()).toBe(1n);
+    await host.ctx.cloudConfig.publish({ config, credentials: { webdavPassword: 'paired' } }, 'pairing');
+    expect(await active.getCloudCredentials()).toStrictEqual({ webdavPassword: 'paired' });
   });
 
   it('publish rejects an empty provider secret after config validation', async () => {

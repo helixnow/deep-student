@@ -7,7 +7,7 @@ const governanceSource = readFileSync(
   'utf8',
 );
 const dataGatewaySource = readFileSync(
-  resolve(process.cwd(), 'src/components/DataImportExport.tsx'),
+  resolve(process.cwd(), 'src/app/components/dashboard/DataImportExport.tsx'),
   'utf8',
 );
 

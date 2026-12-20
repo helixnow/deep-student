@@ -19,6 +19,7 @@ export type CodeLanguage = 'html' | 'css' | 'json' | 'javascript' | 'plain';
 export interface UnifiedCodeEditorProps {
   /** 代码内容 */
   value: string;
+  ariaLabel?: string;
   /** 内容变更回调 */
   onChange?: (value: string) => void;
   /** 代码语言 */
@@ -223,6 +224,7 @@ const detectDarkMode = (): boolean => {
  */
 export const UnifiedCodeEditor: React.FC<UnifiedCodeEditorProps> = ({
   value,
+  ariaLabel,
   onChange,
   language = 'plain',
   height = '200px',
@@ -308,6 +310,7 @@ export const UnifiedCodeEditor: React.FC<UnifiedCodeEditorProps> = ({
   // 组合扩展 - 只包含语言和基础样式，不包含主题
   const extensions = useMemo(() => {
     const exts: any[] = [baseStyleExtension];
+    if (ariaLabel) exts.push(EditorView.contentAttributes.of({ 'aria-label': ariaLabel }));
 
     // 语言扩展
     if (Array.isArray(languageExtension)) {
@@ -322,7 +325,7 @@ export const UnifiedCodeEditor: React.FC<UnifiedCodeEditorProps> = ({
     }
 
     return exts;
-  }, [languageExtension, readOnly]);
+  }, [languageExtension, readOnly, ariaLabel]);
 
   // 基础设置
   const defaultBasicSetup = useMemo(() => ({

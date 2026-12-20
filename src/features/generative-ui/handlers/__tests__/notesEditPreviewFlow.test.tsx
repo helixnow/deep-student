@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ActionBarBlock } from '../../components/ActionBarBlock';
 import { resolveGenerativeUIChatActionHandlers } from '../../bridge/resolveGenerativeUIChatActionHandlers';
-import { registerNoteAIEditControl } from '@/features/notes/aiEditControlRegistry';
+import { registerNoteAIEditControl } from '@/shared/notes/aiEditControlRegistry';
 import { AIDiffPanel } from '@/features/notes/AIDiffPanel';
 import type { GenerativeUIIntent } from '../../types';
 

@@ -6,6 +6,7 @@
  */
 
 import { create } from 'zustand';
+import { approvalDelivered } from './types';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import type {
   MeshAdapterCapabilities,
@@ -741,7 +742,7 @@ export interface AgentMeshWorkbenchState {
     requestId: string;
     decision: MeshApprovalDecision;
     note?: string;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   loadCheckpointDiff: (input: {
     chatSessionId: string;
     checkpointId: string;
@@ -1456,43 +1457,33 @@ export const useAgentMeshWorkbenchStore = create<AgentMeshWorkbenchState>((set, 
     }
   },
 
-  respondThreadApproval: async ({ chatSessionId, threadId, requestId, decision, note }) => {
-    const prevThreads = get().threadsBySession;
-    const prevMembers = get().membersBySession;
+  respondThreadApproval: async (input) => {
+    const { chatSessionId, threadId, requestId } = input;
+    const current = () => get().threadsBySession[chatSessionId]?.find((t) => t.threadId === threadId);
+    if (!activeHostAdapter?.respondApproval || current()?.pendingApproval?.requestId !== requestId) {
+      return false;
+    }
+    const receipt = await activeHostAdapter.respondApproval(input);
+    if (!approvalDelivered(receipt, threadId)) return false;
+    // A Host event may already have advanced this thread or replaced the pending approval.
+    if (current()?.pendingApproval?.requestId !== requestId) return true;
     set((prev) => ({
       threadsBySession: {
         ...prev.threadsBySession,
-        [chatSessionId]: (prev.threadsBySession[chatSessionId] ?? []).map((t) =>
-          t.threadId === threadId
-            ? {
-                ...t,
-                pendingApproval: null,
-                status: decision === 'deny' ? 'stopped' : 'running',
-              }
-            : t,
+        [chatSessionId]: prev.threadsBySession[chatSessionId].map((t) =>
+          t.threadId === threadId ? { ...t, pendingApproval: null, status: 'running' } : t,
         ),
       },
       membersBySession: {
         ...prev.membersBySession,
         [chatSessionId]: (prev.membersBySession[chatSessionId] ?? []).map((m) =>
           m.threadId === threadId && m.status === 'waiting_approval'
-            ? { ...m, status: decision === 'deny' ? 'stopped' : 'working' }
+            ? { ...m, status: 'working' }
             : m,
         ),
       },
     }));
-    try {
-      await activeHostAdapter?.respondApproval?.({
-        chatSessionId,
-        threadId,
-        requestId,
-        decision,
-        note,
-      });
-    } catch (err) {
-      set({ threadsBySession: prevThreads, membersBySession: prevMembers });
-      throw err;
-    }
+    return true;
   },
 
   loadCheckpointDiff: async ({ chatSessionId, checkpointId, rootPath }) => {

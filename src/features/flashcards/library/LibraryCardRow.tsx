@@ -26,7 +26,7 @@ import { AnkiCardPreviewPanel } from '@/components/anki/AnkiCardPreviewPanel';
 import { AnkiTemplateCardFace } from '@/components/anki/AnkiTemplateCardFace';
 import { useAnkiTemplateLoader } from '@/hooks/useAnkiTemplateLoader';
 import type { AnkiLibraryCard, AnkiLibraryCardPatch } from '@/types';
-import { getVisibleCardTags } from '../cardDisplay';
+import { cardDisplayHeading, getVisibleCardTags } from '../cardDisplay';
 import { hasValidCloze, insertClozeDeletion, nextClozeIndex } from '../cloze';
 import { CardMathText, summarizeCardMedia } from '../cardMathPreview';
 import { cardMediaSourceTexts, openCardMediaSource } from './cardMediaSource';
@@ -203,6 +203,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
   const status = getCardStatus(card);
   const front = getCardFront(card);
   const back = getCardBack(card);
+  const heading = cardDisplayHeading(card, front, back);
   const visibleTags = useMemo(() => getVisibleCardTags(card.tags), [card.tags]);
   const cardMedia = useMemo(() => summarizeCardMedia(card), [card]);
   const hasEmbeddedMedia = cardMedia.imageCount > 0 || cardMedia.audioCount > 0;
@@ -365,6 +366,12 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
 
         <div className="min-w-0 flex-1">
           <div className="wb-fc-row-front">
+            {heading && (
+              <>
+                <strong className="fc-lib-row-heading"><CardMathText text={heading} inline allowBasicHtml /></strong>
+                {' · '}
+              </>
+            )}
             {front ? <CardMathText text={front} inline allowBasicHtml /> : t('card.untitled')}
           </div>
           <div className="wb-fc-row-back">

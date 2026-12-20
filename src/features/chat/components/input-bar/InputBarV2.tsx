@@ -11,6 +11,7 @@ import React, { memo, useMemo, useRef, useState, useCallback, useEffect } from '
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { useStore } from 'zustand';
+import { sameMessageIds } from '../message/messageItemUtils';
 import { useShallow } from 'zustand/react/shallow';
 import { invoke } from '@tauri-apps/api/core';
 import { CircleNotch } from '@phosphor-icons/react';
@@ -23,6 +24,9 @@ const getGlobalSessionDraftLru = () =>
     : undefined;
 import { useQueueSettings } from '../../queue/useQueueSettings';
 import { QueuedMessageStack } from './QueuedMessageStack';
+import { DsButton } from '@/components/ui/DsButton';
+import { cn } from '@/lib/utils';
+import { DsDialog, DsDialogBody, DsDialogHeader, DsDialogTitle } from '@/components/ui/DsDialog';
 import { modeRegistry, resolveSessionFeatureFlags } from '../../registry';
 import { ModelPicker, type ModelPickerMode } from './ModelPicker';
 import { parseLeadingSkillCommands } from '../../skills/slashCommands';
@@ -52,6 +56,7 @@ import { ThreadContentShell } from '../ui/ThreadContentShell';
 import { useLoadedSkills } from '../../skills/hooks/useLoadedSkills';
 import type { InputBarV2Props } from './types';
 import {
+  agentMentionLabel,
   isExternalCliMentionItem,
   useModelMentionAutocomplete,
   type AgentMentionItem,
@@ -82,9 +87,12 @@ import {
 } from '@/features/agent-mesh';
 
 export { CLI_ENGINE_ID_PREFIX };
+import { useMessageHandoff } from './useMessageHandoff';
 import { useRecentChatModels } from '../../hooks/useRecentChatModels';
 import { COMPOSER_PANEL_KEYS } from '../../core/types/common';
 import { QUEUE_HARD_CAP } from '../../core/types/queue';
+import { StudyScopeChip } from './StudyScopeChip';
+import { resolveComposerRoute } from './resolveComposerRoute';
 import { usePdfPageRefs } from './usePdfPageRefs';
 import { useBrowserInputBridge } from './useBrowserInputBridge';
 import { useBrowserTabsAttachment } from './useBrowserTabsAttachment';
@@ -575,7 +583,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       buildRefTags: buildPdfRefTags,
       getSelectedPagesContext,
       hasPageRefs: hasPdfPageRefs,
-    } = usePdfPageRefs(sessionId);
+    } = usePdfPageRefs(sessionId, store);
 
     // 🔧 会话切换检测：用于通知子组件重置状态
     const prevSessionIdRef = useRef(sessionId);
@@ -621,7 +629,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       );
       const restoredText = lruDraft?.text || storageDraft;
       const latestSentUserText = getLatestPersistedUserMessageText(state);
-      if (restoredText && latestSentUserText && restoredText.trim() === latestSentUserText) {
+      if (!lruDraft?.pastedPills.length && restoredText && latestSentUserText && restoredText.trim() === latestSentUserText) {
         clearComposerDraft(sessionId);
         if (sessionId) sessionDraftLru?.deleteDraft(sessionId);
         return;
@@ -647,7 +655,9 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       // 清空必须同步：empty→docked remount 发生在同一轮 commit，等 300ms 会丢竞态
       if (!effectiveInput) {
         const lruDraft = sessionId ? getGlobalSessionDraftLru()?.getDraft(sessionId) ?? null : null;
-        if (!lruDraft?.text && !(lruDraft?.pastedPills?.length)) {
+        if (lruDraft?.pastedPills.length) {
+          writeComposerDraft(sessionId, '');
+        } else if (!lruDraft?.text) {
           clearComposerDraft(sessionId);
         }
         return;
@@ -1039,12 +1049,6 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
     }, [meshThreadsMap, sessionThreadIds]);
 
     useEffect(() => {
-      if ((meshHostConnected || isAgentMeshHostConnected()) && useAgentMeshStore.getState().agents.length === 0) {
-        void probeAgents();
-      }
-    }, [meshHostConnected]);
-
-    useEffect(() => {
       if (sessionId && (meshHostConnected || isAgentMeshHostConnected())) {
         void getSessionSnapshot(sessionId);
       }
@@ -1276,10 +1280,16 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
 
     // 🔧 重试模式：使用选中的模型重试指定消息
     const handleRetryWithModels = useCallback(async (modelIds: string[]) => {
-      const retryMessageId = store.getState().modelRetryTarget;
+      const { modelRetryTarget: retryMessageId, modelRetryFollowingIds, messageOrder } = store.getState();
       if (!retryMessageId || modelIds.length === 0) return;
 
       try {
+        const index = messageOrder.indexOf(retryMessageId);
+        if (index < 0 || !sameMessageIds(messageOrder.slice(index + 1), modelRetryFollowingIds ?? [])) {
+          // 只有消息上的确认条能提供「另开分支」，范围变化时退回该入口。
+          showGlobalNotification('warning', t('chatV2:messageItem.actions.retryRangeChanged'));
+          return;
+        }
         // 与正常发送路径保持一致：多模型时走 parallelModelIds，多变体并行重试
         if (multiModelSelectEnabled && modelIds.length >= 2) {
           store.getState().setPendingParallelModelIds(modelIds);
@@ -1296,7 +1306,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         store.getState().setPanelState('model', false);
         clearSelectedModels();
       }
-    }, [store, clearSelectedModels, multiModelSelectEnabled, recordSelection]);
+    }, [store, clearSelectedModels, multiModelSelectEnabled, recordSelection, t]);
 
     // 🔧 面板关闭时清理重试状态
     const handleCloseModelPanel = useCallback(() => {
@@ -1357,6 +1367,14 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       clearAttachments,
       setPanelState,
     } = useInputBarV2(store, inputBarOptions);
+
+    // CLI version probes can create config files and start native helpers. A plain
+    // chat should not launch them until the user needs the catalog or resumes a CLI.
+    const needsCliCatalog = panelStates.model || Boolean(selectedCliAgentId || activeExternalThread);
+    useEffect(() => {
+      if (!needsCliCatalog || !(meshHostConnected || isAgentMeshHostConnected())) return;
+      if (useAgentMeshStore.getState().agents.length === 0) void probeAgents();
+    }, [meshHostConnected, needsCliCatalog]);
 
     useBrowserInputBridge({
       sessionId,
@@ -1700,6 +1718,11 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
 
       return items;
     }, [activeSwarm, installedExternalAgents, isStreaming, sessionId, sessionMeshThreads, t]);
+
+    useMessageHandoff({
+      store, sessionId, availableAgents, selectedAgents, selectedModels,
+      pageRefs: pdfPageRefs, onSelectAgent: handleSelectAgent,
+    });
 
     const handleRemoveLastSelectedModel = useCallback(() => {
       setSelectedModels(prev => prev.slice(0, -1));
@@ -2216,6 +2239,58 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       (Boolean(selectedSessionCliAgent) || hasBoundWorkspace) && !hasExternalMentionChip;
     const pendingExternalApproval = activeExternalThread?.pendingApproval ?? null;
 
+    const selections = (pendingContextRefs ?? []).filter((ref) => ref.typeId === 'selection' && !ref.autoLoaded);
+    let studyScopeChip: React.ReactNode;
+    if (hasPdfPageRefs || selections.length > 0) {
+      const { explicitExternalAgent, isSingleExternalFastPath, isSwarmBroadcastFastPath, isMultiAgentCoordinatorRoute } =
+        resolveComposerRoute(selectedAgents, selectedModels, selectedSessionCliAgent);
+      const route = isSwarmBroadcastFastPath && isAgentMeshHostConnected()
+        ? 'broadcast'
+        : isStreaming
+          ? 'queued'
+          : isSingleExternalFastPath
+            ? 'cli'
+            : isMultiAgentCoordinatorRoute ? 'coordinator' : 'model';
+      const recipients: string[] = [];
+      if (route === 'broadcast') {
+        recipients.push('@all');
+      } else if (route === 'cli') {
+        const agentId = explicitExternalAgent?.agentId ?? selectedSessionCliAgent?.id;
+        if (agentId) {
+          recipients.push(explicitExternalAgent?.name || resolveAgentDisplayName(agentId, selectedSessionCliAgent?.name));
+          if (selectedCliModel && selectedCliAgentId &&
+              (!explicitExternalAgent || normalizeAgentHandle(selectedCliAgentId) === normalizeAgentHandle(agentId))) {
+            recipients.push(selectedCliModel);
+          }
+        }
+      } else if (route === 'queued') {
+        if (activeExternalThread) recipients.push(resolveAgentDisplayName(activeExternalThread.agentId, activeExternalThread.agentName));
+      } else {
+        const models = selectedModels.length
+          ? (multiModelSelectEnabled ? selectedModels : selectedModels.slice(-1))
+          : [activeRuntimeModelInfo];
+        for (const model of models) {
+          const label = getModelDisplayLabel(model, availableModels) ||
+            (!selectedSessionCliAgent && !desktopModelLoading ? runtimeModelLabel : undefined);
+          if (label) recipients.push([label, getModelProviderLabel(model)].filter(Boolean).join(' · '));
+        }
+        if (route === 'coordinator') recipients.push(...selectedAgents.map((agent) => `@${agentMentionLabel(agent)}`));
+      }
+      studyScopeChip = (
+        <StudyScopeChip
+          selections={selections}
+          pageRefs={pdfPageRefs}
+          recipients={recipients}
+          route={route}
+          authorityMode={authorityMode}
+          permissionPreset={permissionPreset}
+          webSearchEnabled={webSearchEnabled}
+          ragEnabled={ragEnabled}
+          hasAttachments={attachments.length > 0}
+        />
+      );
+    }
+
     const mergedComposerInlinePanel = useMemo(() => {
       if (!composerInlinePanel && !showSessionCliWorkspaceRow && !pendingExternalApproval) {
         return undefined;
@@ -2273,18 +2348,47 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
     const closeResourcePicker = useCallback(() => setResourcePickerOwner(null), []);
 
     const ResolvedInputBarUI = InputBarUIModule.InputBarUI;
+    const queueSlot = useRef<HTMLDivElement>(null);
+    const draftCount = useStore(store, s => s.unsentDrafts?.length ?? 0);
+    const itemCount = queueLength + draftCount;
+    const [collapsed, setCollapsed] = useState(false);
+    const [queueOpen, setQueueOpen] = useState(false);
+    React.useLayoutEffect(() => {
+      const slot = queueSlot.current;
+      if (!slot || !itemCount) {
+        if (slot) slot.inert = false;
+        setCollapsed(false);
+        setQueueOpen(false);
+        return;
+      }
+      // Keep the measured slot in flow. If even a single control no longer fits
+      // (keyboard, split pane or search), remove the whole stack from tab order.
+      const measure = () => {
+        const button = slot.querySelector('button');
+        const hidden = slot.clientHeight < (button?.offsetHeight || 1);
+        slot.inert = hidden;
+        setCollapsed(hidden);
+      };
+      measure();
+      if (typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver(measure);
+      observer.observe(slot);
+      return () => observer.disconnect();
+    }, [itemCount, store]);
+    useEffect(() => { setQueueOpen(false); }, [store]);
+    const queueTitle = t('chatV2:queue.viewPending', { count: itemCount });
+    const queueStack = (
+      <QueuedMessageStack store={store} allowSteer={queueSettings.allowSteer || Boolean(activeExternalThread)} />
+    );
 
     return (
       <>
         {/* 🆕 排队气泡的横向布局与 InputBarUI 内部容器保持一致：
             外层 px-4 / md:px-8 + 内层 mx-auto max-w-thread，
             使「引导」气泡和下方 chat 输入栏左右边对齐。 */}
-        <div className="w-full px-4 md:px-8">
+        <div ref={queueSlot} className={cn('chat-queue-slot w-full px-4 md:px-8', collapsed && 'invisible')}>
           <ThreadContentShell>
-            <QueuedMessageStack
-              store={store}
-              allowSteer={queueSettings.allowSteer || Boolean(activeExternalThread)}
-            />
+            {queueStack}
             {isCompactingContext && (
               <div
                 role="status"
@@ -2298,6 +2402,12 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
             )}
           </ThreadContentShell>
         </div>
+        {queueOpen && (
+          <DsDialog open onOpenChange={setQueueOpen} aria-label={queueTitle}>
+            <DsDialogHeader><DsDialogTitle>{queueTitle}</DsDialogTitle></DsDialogHeader>
+            <DsDialogBody>{queueStack}</DsDialogBody>
+          </DsDialog>
+        )}
         {resourcePickerOwner === store && (
           <ComposerResourcePicker
             store={store}
@@ -2314,6 +2424,16 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         isStreaming={isStreaming}
         // 🆕 队列模式：允许流式时入队，并在队列满时禁用发送
         queueEnabled={queueSettings.queueEnabled}
+        queueLength={queueLength}
+        collapsedQueueControl={collapsed && itemCount > 0 && (
+          <DsButton
+            variant="ghost" size="sm" aria-haspopup="dialog" data-testid="open-message-queue"
+            className="min-w-0 max-w-full !px-1 !text-xs [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+            onClick={() => setQueueOpen(true)}
+          >
+            {queueTitle}
+          </DsButton>
+        )}
         queueFull={queueLength >= QUEUE_HARD_CAP}
         allowSteer={queueSettings.allowSteer || Boolean(activeExternalThread)}
         canSubmit={canSubmit && !isCompactingContext}
@@ -2431,16 +2551,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         // 🔧 P1-27: 上下文引用可视化（仅清空本组件可见引用，不误清技能/伪附件托管引用）
         pendingContextRefs={pendingContextRefs}
         onRemoveContextRef={removeContextRef}
-        onClearContextRefs={() => {
-          const hiddenTypes = new Set([
-            'note', 'textbook', 'exam', 'essay', 'translation',
-            'image', 'file', 'mindmap', 'todo', 'skill', 'skill_instruction',
-          ]);
-          const visibleRefs = pendingContextRefs.filter(
-            (ref) => !hiddenTypes.has(ref.typeId) && !ref.autoLoaded,
-          );
-          visibleRefs.forEach((ref) => removeContextRef(ref.resourceId));
-        }}
+        onClearContextRefs={(resourceIds) => resourceIds.forEach((id) => removeContextRef(id))}
         onContextRefCreated={handleContextRefCreated}
         // 🆕 工具审批请求
         pendingApprovalRequest={pendingApprovalRequest}
@@ -2463,6 +2574,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         }}
         onRefreshBrowserTabs={refreshBrowserTabs}
         // ★ PDF 页码引用
+        studyScopeChip={studyScopeChip}
         pdfPageRefs={pdfPageRefs}
         onRemovePdfPageRef={removePdfPageRef}
         onClearPdfPageRefs={clearPdfPageRefs}

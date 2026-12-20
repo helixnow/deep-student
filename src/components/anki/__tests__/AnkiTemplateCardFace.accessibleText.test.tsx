@@ -33,6 +33,23 @@ function sampleCard(overrides: Partial<AnkiCard> = {}): AnkiCard {
 }
 
 describe('AnkiTemplateCardFace accessible light-DOM text (S2-09)', () => {
+  it('omits hidden original cloze answers, even if the template has no visible text', () => {
+    const raw = '<div style="display: none !important">{{c1::氧}}</div><span hidden>{{c3::碳}}</span>';
+    expect(extractAccessibleCardText('<div>O 代表[...]，C 代表碳。</div>' + raw))
+      .toBe('O 代表[...]，C 代表碳。');
+    expect(extractAccessibleCardText(raw, '{{c1::氧}}')).toBe('');
+  });
+
+  it('keeps a collapsed footnote out of the question and reads the formula once on reveal', () => {
+    const note = '<div class="fn-area"><div class="fn-note">漏检率为'
+      + '<span class="katex"><math><semantics><mn>10%</mn><annotation>10\\%</annotation></semantics></math>'
+      + '<span aria-hidden="true">10%</span></span></div></div>';
+    const question = '<label class="fn-page"><input type="checkbox" class="fn-toggle">'
+      + '<div>选择分母</div>' + note + '</label>';
+    expect(extractAccessibleCardText(question)).toBe('选择分母');
+    expect(extractAccessibleCardText('<div class="fn-page open">' + note + '</div>')).toBe('漏检率为10%');
+  });
+
   beforeEach(() => {
     cleanup();
   });

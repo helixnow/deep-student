@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setupMemoryHost, type MemoryHost } from './support.ts';
 import type { MemoryServiceImpl, ProfileUpdateOptions } from '../src/service.ts';
 import { updateNote } from '../repository/vfs.ts';
@@ -47,6 +47,68 @@ function countFolder(tree: TreeNode, title: string): number {
 }
 
 describe('learner profile storage', () => {
+  it('marks only automatic document and history writes, preserving direct edits to a mastery item', async () => {
+    const { host, db, deps } = await setup();
+    const service = serviceOf(host);
+    const updates = vi.spyOn(service.deps.notes, 'updateNote');
+    const evidence = { score: 0.2, total: 3, wrongCount: 3, subject: '数学', recentWrongSummary: 'q1' };
+    service.upsertWeakPointFromMastery('配方', evidence);
+    service.upsertWeakPointFromMastery('配方', { ...evidence, total: 4, wrongCount: 4 });
+    expect(updates.mock.calls.map(call => call[3])).toEqual(['mastery', 'mastery']);
+    updates.mockClear();
+    service.rollbackProfileToVersion(1, options());
+    expect(updates.mock.calls.map(call => call[3])).toEqual([undefined, undefined]);
+
+    const read = () => db.one<{ id: string; updated_at: string; data: string }>(
+      `SELECT n.id,n.updated_at,r.data FROM notes n JOIN resources r ON r.id=n.resource_id
+       WHERE n.title=?1 AND n.deleted_at IS NULL`, [LEARNER_PROFILE_NOTE_TITLE]);
+    const snapshot = read();
+    const edited = JSON.parse(snapshot.data);
+    edited.weak_points[0].error_pattern = '手写的符号说明';
+    edited.weak_points[0].evidence_count = 91;
+    const content = JSON.stringify(edited);
+    updateNote(deps, db, snapshot.id, { content, expectedUpdatedAt: snapshot.updated_at });
+    updates.mockClear();
+    service.upsertWeakPointFromMastery('配方', { ...evidence, total: 5, wrongCount: 5 });
+    service.removeWeakPointFromMastery('配方');
+    expect(read().data).toBe(content);
+    expect(updates).not.toHaveBeenCalled();
+  });
+
+  it('retains scoped mastery, future fields and exact numeric IDs through automatic updates and rollback', async () => {
+    const { host, db, deps } = await setup();
+    const service = serviceOf(host);
+    service.applyProfileUpdate({ ...emptyProfileUpdate(), recent_status: '备考' }, options());
+    const read = () => db.one<{ id: string; updated_at: string; data: string }>(
+      `SELECT n.id, n.updated_at, r.data FROM notes n JOIN resources r ON r.id = n.resource_id
+       WHERE n.title = ?1 AND n.deleted_at IS NULL`, [LEARNER_PROFILE_NOTE_TITLE]);
+    const original = read();
+    const content = `{"version":1,"updated_at":"2026-06-01T00:00:00Z","future_id":9007199254740993,
+      "weak_points":[{"subject":"数学","knowledge_point":"习惯","manual_note":"手写说明","evidence_count":2},
+        {"subject":"数学","knowledge_point":"配方","evidence_count":18,"source":"mastery",
+         "binding":{"kind":"topic","id":"topic-1"}}],
+      "preferences":{"others":[],"ui_language":"zh-Hans"},"goals":[{"goal":"复习","exam_id":"exam-1"}]}`;
+    updateNote(deps, db, original.id, { content, expectedUpdatedAt: original.updated_at });
+    const check = (total: number) => {
+      const raw = read().data;
+      expect(raw).toContain('"future_id":9007199254740993');
+      const profile = JSON.parse(raw);
+      expect(profile.preferences.ui_language).toBe('zh-Hans');
+      expect(profile.goals[0].exam_id).toBe('exam-1');
+      expect(profile.weak_points).toHaveLength(total);
+      expect(profile.weak_points[0].manual_note).toBe('手写说明');
+      expect(profile.weak_points[1]).toMatchObject({ evidence_count: 18, binding: { kind: 'topic', id: 'topic-1' } });
+      if (total === 3) expect(profile.weak_points[2].evidence_count).toBe(3);
+    };
+    service.upsertWeakPointFromMastery('配方', { subject: '数学', score: 0.2, total: 3,
+      wrongCount: 3, recentWrongSummary: 'q1', lastSignalAt: '2026-06-02T00:00:00Z' });
+    check(3);
+    service.removeWeakPointFromMastery('配方');
+    check(2);
+    service.rollbackProfileToVersion(2, options());
+    check(3);
+  });
+
   it('promotion_fingerprint_replay_is_exactly_once_and_repairs_history', async () => {
     const { host, db, deps } = await setup();
     const service = serviceOf(host);

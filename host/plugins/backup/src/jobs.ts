@@ -75,6 +75,8 @@ export function parseJobParams(value: unknown): BackupJobParams {
     if (v != null) result[name] = text(v);
   }
   const assets = field(obj, 'asset_types');
+  const transfer = field(obj, 'cloud_transfer');
+  if (transfer != null) result.cloud_transfer = boolean(transfer);
   if (assets != null) result.asset_types = strings(assets);
   const level = field(obj, 'compression_level');
   if (level != null) {
@@ -133,16 +135,26 @@ export class Jobs implements BackupJobManager {
   }
   createJob(kind: BackupJobKind): BackupJobContext { return this.createJobWithId(randomUUID(), kind); }
   createJobWithId(id: string, kind: BackupJobKind): BackupJobContext {
-    this._states.set(id, { event: { job_id: id, kind, status: 'queued', phase: 'queued', progress: 0,
+    const state: JobState = { event: { job_id: id, kind, status: 'queued', phase: 'queued', progress: 0,
       message: null, processed_items: 0, total_items: 0, eta_seconds: null, cancellable: true, created_at: utcNow() },
-    cancelled: false, maxDuration: 4 * 60 * 60 * 1000 });
+    cancelled: false, maxDuration: 4 * 60 * 60 * 1000 };
+    this._states.set(id, state);
     this._emit(id);
-    return new JobContext(this, id);
+    return new JobContext(this, state);
   }
   requestCancel(id: string): boolean {
     const state = this._states.get(id);
-    if (!state || state.cancelled) return false;
+    if (!state || state.cancelled || !state.event.cancellable || terminal(state.event.status)) return false;
     state.cancelled = true;
+    return true;
+  }
+  /** Publication cannot be undone by a cancellation request once the cutover starts. */
+  beginCommit(id: string): boolean {
+    const state = this._states.get(id);
+    if (!state || state.cancelled || terminal(state.event.status)) return false;
+    state.event.phase = 'replace';
+    state.event.cancellable = false;
+    this._emit(id);
     return true;
   }
   getJob(id: string): BackupJobSummary | null {
@@ -174,14 +186,22 @@ export class Jobs implements BackupJobManager {
     if (result) state.event.result = structuredClone(result);
     if (status === 'running' && state.event.started_at === undefined) {
       state.event.started_at = utcNow(); state.startedInstant = performance.now();
-    } else if (terminal(status) && state.event.finished_at === undefined) state.event.finished_at = utcNow();
+    } else if (terminal(status)) {
+      // Only the accepted transition owns the checkpoint. A timeout can be followed by a late cancel.
+      state.event.finished_at = utcNow();
+      if (status === 'failed') this._persistQuietly(id);
+      else {
+        this._deleteQuietly(id);
+        this.scheduleJobRemoval(id);
+      }
+    }
     this._emit(id);
   }
   _emit(id: string): void {
     const state = this._states.get(id);
     if (!state || this._disposed) return;
     const event = structuredClone(state.event);
-    event.cancellable = !terminal(event.status);
+    event.cancellable = event.cancellable && !terminal(event.status);
     event.eta_seconds = null;
     if (event.progress > 0 && event.progress < 100 && state.startedInstant !== undefined) {
       const elapsed = Math.fround((performance.now() - state.startedInstant) / 1000);
@@ -238,14 +258,22 @@ export class Jobs implements BackupJobManager {
     try { unlinkSync(path); }
     catch (e) { throw new CommandError(`删除持久化文件失败: ${ioMessage(e)}`); }
   }
+  private canRestore(id: string): boolean {
+    // While the resumed worker waits for the operation lock, disk still contains the old failure.
+    const live = this._states.get(id);
+    return !live || live.event.status === 'failed';
+  }
   restoreJobFromPersisted(job: PersistedJob): BackupJobContext {
+    if (!this.canRestore(job.job_id)) throw new CommandError('该任务已恢复或结束，请勿重复恢复');
     const ctx = this.createJobWithId(job.job_id, job.kind);
     try { ctx.setParams(parseJobParams(job.params)); }
     catch (e) { this._warn('恢复任务参数失败', e); }
     if (job.checkpoint) ctx.restoreCheckpoint(job.checkpoint);
     return ctx;
   }
-  listResumableJobs(): PersistedJob[] { return this.loadPersistedJobs().filter(job => job.status === 'failed' && job.checkpoint != null); }
+  listResumableJobs(): PersistedJob[] {
+    return this.loadPersistedJobs().filter(job => job.status === 'failed' && job.checkpoint != null && this.canRestore(job.job_id));
+  }
   cleanupFinishedPersistedJobs(): number {
     let cleaned = 0;
     for (const job of this.loadPersistedJobs()) {
@@ -258,7 +286,11 @@ export class Jobs implements BackupJobManager {
   removeJob(id: string): void { this._states.delete(id); }
   scheduleJobRemoval(id: string): void {
     if (this._disposed) { this.removeJob(id); return; }
-    const timer = setTimeout(() => { this.removeJob(id); this._timers.delete(timer); }, 60_000);
+    const state = this._states.get(id);
+    const timer = setTimeout(() => {
+      if (this._states.get(id) === state) this.removeJob(id);
+      this._timers.delete(timer);
+    }, 60_000);
     timer.unref(); this._timers.add(timer);
   }
   cleanupCompletedJobs(maxAgeSeconds: number): void {
@@ -266,7 +298,7 @@ export class Jobs implements BackupJobManager {
     for (const [id, state] of [...this._states]) {
       if (terminal(state.event.status)) {
         if (state.event.finished_at && Math.trunc((now - Date.parse(state.event.finished_at)) / 1000) > maxAgeSeconds) this.removeJob(id);
-      } else if (state.event.status === 'running' && state.maxDuration !== null && state.startedInstant !== undefined
+      } else if (state.event.status === 'running' && state.event.cancellable && state.maxDuration !== null && state.startedInstant !== undefined
         && performance.now() - state.startedInstant > state.maxDuration) {
         const locale = resolveBackupLocale(this._ctx);
         this.requestCancel(id);
@@ -278,13 +310,11 @@ export class Jobs implements BackupJobManager {
     const e = this._states.get(id)?.event;
     this._update(id, 'failed', 'failed', e?.progress ?? 0, error, e?.processed_items ?? 0, e?.total_items ?? 0,
       { success: false, output_path: null, message: null, error, duration_ms: null, requires_restart: false, resumable_job_id: id });
-    this._persistQuietly(id);
   }
   markCancelled(id: string, message: string | null): void {
     const locale = resolveBackupLocale(this._ctx);
     this._update(id, 'cancelled', 'cancelled', 0, message, 0, 0,
       { success: false, output_path: null, message, error: formatBackupProgressMessage(locale, 'backup.job_cancelled'), duration_ms: null, requires_restart: false });
-    this._deleteQuietly(id); this.scheduleJobRemoval(id);
   }
   _warn(message: string, error: unknown): void { this._ctx.logger('backup').warn(`${message}: ${ioMessage(error)}`); }
   _persistQuietly(id: string): void { try { this.persistJob(id); } catch (e) { this._warn('持久化任务时出错', e); } }
@@ -294,30 +324,37 @@ export class Jobs implements BackupJobManager {
 class JobContext implements BackupJobContext {
   readonly _manager: Jobs;
   readonly job_id: string;
-  constructor(manager: Jobs, id: string) { this._manager = manager; this.job_id = id; }
-  isCancelled(): boolean { return this._manager._states.get(this.job_id)?.cancelled ?? true; }
+  private readonly state: JobState;
+  constructor(manager: Jobs, state: JobState) {
+    this._manager = manager;
+    this.state = state;
+    this.job_id = state.event.job_id;
+  }
+  // Resume keeps the job ID. Callbacks still held by the previous worker own only its old state.
+  private get current(): boolean { return this._manager._states.get(this.job_id) === this.state; }
+  private get active(): boolean { return this.current && !terminal(this.state.event.status); }
+  isCancelled(): boolean { return !this.current || this.state.cancelled; }
   checkContinue(): void { if (this.isCancelled()) throw new CommandError('任务已被取消'); }
   markRunning(phase: BackupJobPhase, progress: number, message: string | null, processed: number, total: number): void {
-    this._manager._update(this.job_id, 'running', phase, progress, message, processed, total);
+    if (this.current) this._manager._update(this.job_id, 'running', phase, progress, message, processed, total);
   }
   complete(message: string | null, processed: number, total: number, result: BackupJobResultPayload): void {
-    this._manager._update(this.job_id, 'completed', 'completed', 100, message, processed, total, result);
-    this._manager._deleteQuietly(this.job_id); this._manager.scheduleJobRemoval(this.job_id);
+    if (this.current) this._manager._update(this.job_id, 'completed', 'completed', 100, message, processed, total, result);
   }
-  fail(error: string): void { this._manager.markFailure(this.job_id, error); }
-  cancelled(message: string | null): void { this._manager.markCancelled(this.job_id, message); }
-  emitLegacyProgress(progress: ImportProgress): void { this._manager.emitLegacyProgress(progress); }
+  fail(error: string): void { if (this.current) this._manager.markFailure(this.job_id, error); }
+  cancelled(message: string | null): void { if (this.current) this._manager.markCancelled(this.job_id, message); }
+  emitLegacyProgress(progress: ImportProgress): void { if (this.active) this._manager.emitLegacyProgress(progress); }
   setParams(params: BackupJobParams): void {
-    const state = this._manager._states.get(this.job_id);
-    if (state) state.params = structuredClone(params);
+    if (!this.active) return;
+    this.state.params = structuredClone(params);
     if (params.backup_type === 'incremental') { this._manager.requestCancel(this.job_id); this.fail(INCREMENTAL_BACKUP_DISABLED_MESSAGE); }
   }
   initCheckpoint(total: number): void {
-    const state = this._manager._states.get(this.job_id);
-    if (state) state.checkpoint = { processed_items: [], last_updated: utcNow(), current_index: 0, total_items: total };
+    if (this.active) this.state.checkpoint = { processed_items: [], last_updated: utcNow(), current_index: 0, total_items: total };
   }
   updateCheckpoint(item: string): void {
-    const checkpoint = this._manager._states.get(this.job_id)?.checkpoint;
+    if (!this.active) return;
+    const checkpoint = this.state.checkpoint;
     if (checkpoint) {
       if (!checkpoint.processed_items.includes(item)) checkpoint.processed_items.push(item);
       checkpoint.current_index = checkpoint.processed_items.length; checkpoint.last_updated = utcNow();
@@ -325,26 +362,23 @@ class JobContext implements BackupJobContext {
     this._manager._persistQuietly(this.job_id);
   }
   updateZipCheckpoint(current: number, total: number): void {
-    const state = this._manager._states.get(this.job_id);
-    if (state) {
-      if (!state.checkpoint) this.initCheckpoint(total);
-      Object.assign(state.checkpoint!, { processed_items: [], current_index: current, total_items: total, last_updated: utcNow() });
-    }
+    if (!this.active) return;
+    if (!this.state.checkpoint) this.initCheckpoint(total);
+    Object.assign(this.state.checkpoint!, { processed_items: [], current_index: current, total_items: total, last_updated: utcNow() });
     this._manager._persistQuietly(this.job_id);
   }
   setPartialOutput(path: string): void {
-    const checkpoint = this._manager._states.get(this.job_id)?.checkpoint;
+    if (!this.active) return;
+    const checkpoint = this.state.checkpoint;
     if (checkpoint) { checkpoint.partial_output = path; checkpoint.last_updated = utcNow(); }
   }
-  getProcessedItems(): string[] { return [...(this._manager._states.get(this.job_id)?.checkpoint?.processed_items ?? [])]; }
+  getProcessedItems(): string[] { return [...(this.state.checkpoint?.processed_items ?? [])]; }
   isItemProcessed(item: string): boolean { return this.getProcessedItems().includes(item); }
-  getCheckpoint(): JobCheckpoint | null { return structuredClone(this._manager._states.get(this.job_id)?.checkpoint ?? null); }
+  getCheckpoint(): JobCheckpoint | null { return structuredClone(this.state.checkpoint ?? null); }
   restoreCheckpoint(checkpoint: JobCheckpoint): void {
-    const state = this._manager._states.get(this.job_id);
-    if (state) state.checkpoint = structuredClone(checkpoint);
+    if (this.active) this.state.checkpoint = structuredClone(checkpoint);
   }
   setMaxDuration(durationMs: number | null): void {
-    const state = this._manager._states.get(this.job_id);
-    if (state) state.maxDuration = durationMs;
+    if (this.active) this.state.maxDuration = durationMs;
   }
 }

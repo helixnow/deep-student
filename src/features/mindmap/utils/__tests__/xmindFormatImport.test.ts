@@ -12,6 +12,7 @@ import type { MindMapDocument } from '../../types';
 import { exportToXmindZip } from '../exporters';
 import {
   createXmindImportReport,
+  importFromFile,
   importFromJson,
   importFromXmindZip,
   MAX_IMPORT_IMAGE_COUNT,
@@ -36,6 +37,22 @@ async function zipEntry(name: string, content: string): Promise<Uint8Array> {
   zip.file(name, content);
   return zip.generateAsync({ type: 'uint8array' });
 }
+
+describe('importFromFile archive detection', () => {
+  it('keeps both parser errors separate from the localized message for an unrelated ZIP', async () => {
+    const bytes = await zipEntry('readme.txt', 'unrelated archive');
+    const file = new File([Uint8Array.from(bytes)], 'archive.dat');
+    const failure = await importFromFile(file).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AggregateError);
+    const { message, errors } = failure as AggregateError;
+    expect(message).toContain('mindmap:import.unrecognizedZip');
+    expect(errors).toHaveLength(2);
+    for (const error of errors) {
+      expect(error).toBeInstanceOf(Error);
+      expect(message).not.toContain(error.message);
+    }
+  });
+});
 
 describe('importFromXmindZip', () => {
   it('imports .xmind attached topics into the existing tree model', async () => {

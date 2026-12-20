@@ -169,3 +169,41 @@ describe('finderStore.enterFolder', () => {
     expect(useFinderStore.getState().items).toEqual([]);
   });
 });
+
+describe('Finder history search context', () => {
+  beforeEach(() => {
+    useFinderStore.getState().reset();
+    getBreadcrumbsMock.mockResolvedValue({ ok: true, value: [] });
+  });
+
+  it('restores each search independently without bringing selections into a new folder', async () => {
+    const { setSearchQuery, enterFolder, goBack, goForward, select } = useFinderStore.getState();
+    setSearchQuery('量子');
+    await enterFolder('fld_lab', '量子实验');
+    expect(useFinderStore.getState().searchQuery).toBe('');
+    setSearchQuery('测量');
+    select('sample', 'single');
+    goBack();
+    expect(useFinderStore.getState()).toMatchObject({
+      searchQuery: '量子', isSearching: true, selectedIds: new Set(), historyIndex: 0,
+    });
+    expect(useFinderStore.getState().currentPath).not.toHaveProperty('searchQuery');
+    setSearchQuery('');
+    goForward();
+    expect(useFinderStore.getState().searchQuery).toBe('测量');
+    goBack();
+    expect(useFinderStore.getState().searchQuery).toBe('');
+  });
+
+  it('drops a forward search when a different directory is opened after going back', async () => {
+    const { setSearchQuery, enterFolder, goBack, goForward } = useFinderStore.getState();
+    await enterFolder('fld_a', 'A');
+    setSearchQuery('只在 A 内');
+    goBack();
+    await enterFolder('fld_b', 'B');
+    goForward();
+    expect(useFinderStore.getState().currentPath.folderId).toBe('fld_b');
+    expect(useFinderStore.getState().searchQuery).toBe('');
+    expect(useFinderStore.getState().history).toHaveLength(2);
+  });
+});

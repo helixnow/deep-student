@@ -1,7 +1,8 @@
 import { resolveSourceWindowId } from '@/utils/sourceWindowId';
 import React, { useMemo, useEffect, useCallback, useState, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ImageBroken } from '@phosphor-icons/react';
+import { BookOpen, ImageBroken } from '@phosphor-icons/react';
+import { DsButton } from '@/components/ui/DsButton';
 import ReactMarkdown, { type Components } from 'react-markdown';
 // ★ 加载性能：katex 改为懒加载（lazyKatex），不再静态导入进 chat chunk；
 // KatexOptions 仅作类型使用，type-only import 不引入运行时代码
@@ -1170,6 +1171,23 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
     },
     span: function MarkdownSpan({ children, node: _node, ...props }: any) {
       const { rendererCapabilities, onCitationClick, resolveCitationImage } = React.useContext(MarkdownRendererContext)!;
+      // 仅在消毒后的渲染阶段创建原生按钮，复用外层点击委托并支持 Tab / Enter / 空格。
+      if (props['data-pdf-ref'] === 'true') {
+        return (
+          <DsButton
+            size="sm"
+            variant="ghost"
+            className="pdf-ref-badge-placeholder h-auto lg:h-auto"
+            data-pdf-ref="true"
+            data-pdf-source={props['data-pdf-source']}
+            data-pdf-page={props['data-pdf-page']}
+          >
+            <BookOpen size={14} aria-hidden />
+            {children}
+          </DsButton>
+        );
+      }
+
       const encodedSmiles = props['data-smiles'] ?? props.dataSmiles;
       if (typeof encodedSmiles === 'string') {
         try {

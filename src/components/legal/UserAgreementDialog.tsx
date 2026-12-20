@@ -22,6 +22,7 @@ import { CaretRight } from '@phosphor-icons/react';
 import { Z_INDEX } from '@/config/zIndex';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { useFocusTrap } from '@/hooks/useFocusTrap';
+import '../onboarding/startup-sheet.css';
 
 // ============================================================================
 // 常量与本地同意记录存取
@@ -341,7 +342,8 @@ export const UserAgreementDialog: React.FC<UserAgreementDialogProps> = ({
   open,
   onClose,
 }) => {
-  const { t } = useTranslation('common');
+  const { t, i18n } = useTranslation('common');
+  const alternateLanguage = i18n?.language?.startsWith('zh') ? 'en-US' : 'zh-CN';
   const [consentChecked, setConsentChecked] = useState<boolean>(() => readLegalConsentRecord() !== null);
 
   const isVisible = preview ? (open ?? false) : true;
@@ -477,9 +479,10 @@ export const UserAgreementDialog: React.FC<UserAgreementDialogProps> = ({
         role="dialog"
         aria-modal="true"
         aria-labelledby="user-agreement-title"
+        data-startup-consent={preview ? undefined : ''}
         tabIndex={-1}
         className={cn(
-          'relative flex w-full max-w-[520px] flex-col overflow-hidden outline-none',
+          'startup-sheet relative flex w-full max-w-[520px] flex-col overflow-hidden outline-none',
           'max-h-[calc(100dvh_-_1rem_-_var(--android-safe-area-top,env(safe-area-inset-top,0px))_-_var(--android-safe-area-bottom,env(safe-area-inset-bottom,0px)))]',
           'sm:max-h-[min(80dvh,calc(100dvh_-_1.5rem_-_var(--android-safe-area-top,env(safe-area-inset-top,0px))_-_var(--android-safe-area-bottom,env(safe-area-inset-bottom,0px))))]',
           'bg-background',
@@ -494,29 +497,41 @@ export const UserAgreementDialog: React.FC<UserAgreementDialogProps> = ({
             : 'opacity-0 scale-[0.97] translate-y-2',
         )}
       >
-        {/* 标题区 */}
-        <div className="flex-shrink-0 px-4 pt-3.5 pb-2.5 sm:px-6 sm:pt-6 sm:pb-4">
-          <h1 id="user-agreement-title" className="text-[20px] font-semibold text-foreground leading-tight tracking-[-0.01em]">
-            {t('legal.userAgreement.welcomeTitle')}
-          </h1>
-          <p className="mt-1.5 text-[13px] text-foreground/50 leading-relaxed">
-            {t('legal.userAgreement.welcomeDesc')}
-          </p>
-        </div>
-
-        {/* 分隔线 —— 简洁风格极细线 */}
-        <div className="mx-4 h-px bg-foreground/[0.06] sm:mx-6" />
-
-        {/* 内容区 */}
-        <div className="relative flex min-h-0 flex-1 flex-col">
+        {/* 标题与条款共用阅读区，横屏大字时仍给正文和同意选项各自留出空间。 */}
+        <div className="startup-sheet-content relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
           ref={bodyScrollRef}
           onScroll={updateScrollCue}
           data-testid="user-agreement-scroll-body"
-          className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-3 sm:py-4 scroll-area--native sm:px-6"
+          className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-3.5 pb-3 sm:pt-6 sm:pb-4 scroll-area--native sm:px-6 [@media(max-height:480px)]:pt-2"
           onWheel={(e) => e.stopPropagation()}
         >
           <div className="space-y-0.5">
+            <header className="mb-3 border-b border-foreground/[0.06] pb-2.5 sm:mb-4 sm:pb-4 [@media(max-height:480px)]:mb-1 [@media(max-height:480px)]:pb-1">
+              <div className="flex flex-wrap items-center justify-between gap-x-2">
+                <h1 id="user-agreement-title" className="text-lg font-semibold text-foreground leading-tight tracking-[-0.01em] sm:text-[20px]">
+                  {t('legal.userAgreement.welcomeTitle')}
+                </h1>
+                {!preview && (
+                  <DsButton
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    lang={alternateLanguage}
+                    className="min-h-11 px-1 text-ui text-primary"
+                    onClick={() => {
+                      void i18n.changeLanguage(alternateLanguage);
+                      void invoke('save_setting', { key: 'language', value: alternateLanguage }).catch(() => {});
+                    }}
+                  >
+                    {t(alternateLanguage === 'zh-CN' ? 'welcome_onboarding.lang_zh' : 'welcome_onboarding.lang_en')}
+                  </DsButton>
+                )}
+              </div>
+              <p className="mt-1.5 text-[13px] text-foreground/50 leading-relaxed">
+                {t('legal.userAgreement.welcomeDesc')}
+              </p>
+            </header>
             {/* 用户协议 */}
             <ToggleBlock
               title={t('legal.userAgreement.agreementTitle')}
@@ -608,7 +623,7 @@ export const UserAgreementDialog: React.FC<UserAgreementDialogProps> = ({
         <div className="mx-4 h-px bg-foreground/[0.06] sm:mx-6" />
 
         {/* 底部操作栏 */}
-        <div className="flex-shrink-0 px-4 py-2.5 sm:px-6 sm:py-3.5">
+        <div className="max-h-[62%] flex-shrink-0 overflow-y-auto overscroll-contain px-4 py-2.5 sm:px-6 sm:py-3.5 [@media(max-height:480px)]:py-1.5">
           {preview ? (
             <DsButton
               variant="default"
@@ -619,7 +634,7 @@ export const UserAgreementDialog: React.FC<UserAgreementDialogProps> = ({
               {t('common:close')}
             </DsButton>
           ) : (
-            <div className="space-y-2 sm:space-y-3">
+            <div className="space-y-2 sm:space-y-3 [@media(max-height:480px)]:space-y-1.5">
               <label className="flex cursor-pointer items-start gap-2.5 select-none text-[12px] leading-relaxed text-foreground/80">
                 <input
                   type="checkbox"

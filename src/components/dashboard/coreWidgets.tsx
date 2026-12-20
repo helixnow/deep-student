@@ -11,7 +11,7 @@ const TodoDueWidget: React.FC<DashboardWidgetProps> = ({ today, onNavigate }) =>
     <ActionCard
       icon={<CheckSquare size={18} />}
       label={t('today_center.todo_due')}
-      count={today.todoDue}
+      count={today.unavailable?.includes('todos') && !today.todoDue ? null : today.todoDue}
       hint={t('today_center.go')}
       highlight={today.todoDue > 0}
       onClick={() => onNavigate?.('todo')}
@@ -25,7 +25,7 @@ const ActiveJobsWidget: React.FC<DashboardWidgetProps> = ({ today, onNavigate })
     <ActionCard
       icon={<CircleNotch size={18} />}
       label={t('today_center.active_jobs')}
-      count={today.activeJobs}
+      count={today.unavailable?.includes('jobs') && !today.activeJobs ? null : today.activeJobs}
       hint={t('today_center.go')}
       highlight={false}
       spinning={today.activeJobs > 0}

@@ -261,7 +261,13 @@ describe('长标题溢出', () => {
     expect(container.querySelector('[data-wb-title-draggable]')).toHaveAttribute('data-wb-title-seamless');
     expect(container.querySelector('.wb-traffic-close')).toBeInTheDocument();
     expect(container.querySelector('[data-wb-window-title]')).toBeNull();
-    expect(Boolean(container.querySelector('[data-wb-titlebar-slot]'))).toBe(appTypeId === 'chat');
+    expect(container.querySelector('[data-wb-titlebar-slot]')).not.toBeNull();
+  });
+
+  it.each(['chat', 'chat-session'])('%s keeps the title inside the split row', (appTypeId) => {
+    const { container } = renderBar({ appTypeId, title: '间隔重复复习计划' });
+    const title = container.querySelector('[data-wb-titlebar-slot] > .wb-title-center [data-wb-window-title]');
+    expect(title).toHaveTextContent('间隔重复复习计划');
   });
 
   it.each(['exam', 'translation', 'essay'])(
@@ -397,5 +403,49 @@ describe('子应用 Portal 进标题栏槽位时的拖拽与双击冒泡', () =>
     fireEvent.doubleClick(getByTestId('portal-btn'), { clientX: 200, clientY: 16 });
     expect(onMovePointerDown).toHaveBeenCalledTimes(1);
     expect(onZoom).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Window tiling input changes', () => {
+  it('moves focus immediately for a keyboard open and restores it after Escape or a selection', () => {
+    const { container, props } = renderBar();
+    const zoom = container.querySelector<HTMLButtonElement>('.wb-traffic-zoom')!;
+    zoom.focus();
+    fireEvent.keyDown(zoom, { key: 'ArrowDown' });
+    expect(document.activeElement).toHaveAttribute('data-wb-tile-action', 'center');
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(zoom).toHaveFocus();
+    fireEvent.keyDown(zoom, { key: 'ArrowDown' });
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' });
+    expect(document.activeElement).toHaveAttribute('data-wb-tile-action', 'tiled-right');
+    fireEvent.keyDown(document.activeElement!, { key: 'Enter' });
+    expect(props.onTileAction).toHaveBeenCalledWith('tiled-right');
+    expect(zoom).toHaveFocus();
+    expect(zoom).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('does not restart hover opening from the exiting grid or after another window takes focus', () => {
+    vi.useFakeTimers();
+    try {
+      const { container, props, rerender } = renderBar();
+      const zoom = container.querySelector<HTMLButtonElement>('.wb-traffic-zoom')!;
+      fireEvent.keyDown(zoom, { key: 'ArrowDown' });
+      const menu = screen.getByRole('menu');
+      fireEvent.click(menu.querySelector('[data-wb-tile-action="tiled-right"]')!);
+      fireEvent.pointerEnter(menu);
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(zoom).toHaveAttribute('aria-expanded', 'false');
+      fireEvent.pointerEnter(zoom);
+      rerender(<WindowTitleBar {...props} focused={false} />);
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(zoom).toHaveAttribute('aria-expanded', 'false');
+      rerender(<WindowTitleBar {...props} focused />);
+      fireEvent.pointerEnter(zoom);
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(zoom).toHaveAttribute('aria-expanded', 'true');
+      expect(document.activeElement).not.toHaveAttribute('data-wb-tile-action');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

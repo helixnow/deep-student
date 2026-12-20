@@ -12,6 +12,12 @@
     "toolLoaded": "Loaded by tool call",
     "toolLoadedBadge": "Tool-loaded"
   },
+  "attribution": {
+    "runtimeSource": "Added for this turn"
+  },
+  "trust": {
+    "untrusted_hint": "Trust this skill before activating it."
+  },
   "bundles": {
     "activate": "Activate bundle {{name}}",
     "delete": "Delete bundle {{name}}",
@@ -83,6 +89,7 @@
     "count_one": "{{count}} item",
     "searchPlaceholder": "Search skills...",
     "refresh": "Refresh skill list",
+    "clearFilters": "Clear search and filters",
     "noResults": "No matching skills found",
     "empty": "No skills available",
     "loading": "Loading skills...",
@@ -304,6 +311,24 @@
     "default_abbr": "Default",
     "unset_default": "Unset Default",
     "enable": "Enable",
+    "filters": {
+      "filter": "Filter",
+      "source": "Source",
+      "status": "Status",
+      "all": "All statuses",
+      "enabled": "Enabled",
+      "disabled": "Disabled",
+      "pending": "Pending trust",
+      "defaults": "Defaults",
+      "no_results": "No matching skills",
+      "hint": "Try a name, author or ID, or clear your filters.",
+      "clear": "Clear search and filters",
+      "review": "Review permissions",
+      "enabled_notice": "Enabled “{{name}}”",
+      "disabled_notice": "Disabled “{{name}}”",
+      "undo": "Undo",
+      "search": "Search by name, author or ID"
+    },
     "categories": {
       "aria_label": "Skill category filter",
       "learning": "Study Essentials",
@@ -315,6 +340,16 @@
       "hidden_in_tab": "No matches in this tab, {{count}} matching skill(s) in other categories",
       "switch_to_all": "Show all matching skills"
     }
+  },
+  "preview": {
+    "triggerHeading": "How this skill starts",
+    "slashTrigger": "Slash command",
+    "slashDisabled": "Slash command disabled",
+    "autoInvoke": "Automatic activation",
+    "autoInvokeEnabled": "Automatic discovery and manual selection",
+    "permissionsHeading": "Source and permissions",
+    "allowedTools": "Declared tool permissions (allowed-tools)",
+    "readOnlyBadge": "Read-only preview"
   },
   "editor": {
     "tab_basic": "Basic Info",
@@ -348,7 +383,8 @@
     "content_placeholder": "Write detailed skill instructions...",
     "content_hint": "Use Markdown format for skill instructions",
     "new_skill": "New Skill",
-    "unsaved_changes_confirm": "You have unsaved changes. Discard them?",
+    "unsaved_changes_confirm": "You can’t recover unsaved skill edits after discarding them.",
+    "discard_title": "Discard edits to “{{name}}”?",
     "tab_tools": "Tools",
     "embedded_tools": "Embedded Tools",
     "add_tool": "Add Tool",

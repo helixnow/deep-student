@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -136,6 +136,90 @@ describe('ResourceAppWorkspace', () => {
 
     expect(await screen.findByTestId('resource-content')).toHaveTextContent('essay:essay-1');
     expect(mocks.list).toHaveBeenCalledWith('/', expect.objectContaining({ typeFilter: 'essay' }));
+  });
+
+  it.each([
+    ['essay', '还没有作文批改记录', '新建作文批改'],
+    ['translation', '还没有翻译记录', '新建翻译'],
+    ['exam', '还没有题目集', '新建题目集'],
+  ] as const)('guides an empty %s workspace directly to creation', async (type, title, action) => {
+    mocks.list.mockResolvedValue({ ok: true, value: [] });
+    render(<ResourceAppWorkspace type={type} isActive onTitleChange={vi.fn()} />);
+    await screen.findByText(title);
+    expect(screen.queryByText('选择一个项目')).not.toBeInTheDocument();
+    expect(screen.queryByText('请先选择或新建一个项目')).not.toBeInTheDocument();
+    expect(screen.getByRole('main')).toHaveTextContent(action);
+  });
+
+  it.each(['main', 'listbox'])('retries creation from the %s and selects the new resource', async (role) => {
+    mocks.list.mockResolvedValue({ ok: true, value: [] });
+    mocks.createEmpty
+      .mockResolvedValueOnce({ ok: false, error: { toUserMessage: () => '空间不足' } })
+      .mockResolvedValueOnce({ ok: true, value: { ...essay, id: 'exam-2', type: 'exam' } });
+    render(<ResourceAppWorkspace type="exam" isActive onTitleChange={vi.fn()} />);
+    await screen.findByText('还没有题目集');
+    const main = within(screen.getByRole('main'));
+    fireEvent.click(role === 'main'
+      ? main.getByRole('button', { name: '新建题目集' })
+      : screen.getAllByRole('button', { name: '新建题目集' })[0]);
+    expect(await main.findByText('空间不足')).toBeInTheDocument();
+    expect(main.getByText('创建失败')).toBeInTheDocument();
+    expect(main.queryByText('无法加载内容')).toBeNull();
+    await act(async () => { mocks.watch.mock.calls[0][1](); });
+    fireEvent.click(within(screen.getByRole(role)).getByRole('button', { name: '重新创建' }));
+    expect(await main.findByTestId('resource-content')).toHaveTextContent('exam:exam-2');
+    expect(mocks.createEmpty).toHaveBeenCalledTimes(2);
+    expect(mocks.list).toHaveBeenCalledTimes(2); // initial list and the watch event only
+    expect(screen.queryByText('空间不足')).toBeNull();
+  });
+
+  it('retries a failed list without creating an item', async () => {
+    mocks.list.mockResolvedValueOnce({ ok: false, error: { toUserMessage: () => '读取中断' } });
+    render(<ResourceAppWorkspace type="essay" isActive onTitleChange={vi.fn()} />);
+    const main = within(screen.getByRole('main'));
+    await main.findByText('读取中断');
+    fireEvent.click(main.getByRole('button', { name: '刷新列表' }));
+    expect(await screen.findByText('Synthetic essay')).toBeInTheDocument();
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(mocks.createEmpty).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { ok: true, value: [] },
+    { ok: false, error: { toUserMessage: () => '过期错误' } },
+  ])('keeps the selected essay when an older list resolves late (ok=$ok)', async (response) => {
+    let finish!: (response: unknown) => void;
+    mocks.list.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    render(<ResourceAppWorkspace type="essay" isActive onTitleChange={vi.fn()} />);
+    act(() => { mocks.watch.mock.calls[0][1](); });
+    fireEvent.click(await screen.findByText('Synthetic essay'));
+    const editor = await screen.findByTestId('resource-content');
+    await act(async () => { finish(response); });
+    expect(screen.getByTestId('resource-content')).toBe(editor);
+    expect(screen.queryByText('过期错误')).toBeNull();
+  });
+
+  it('ignores pending list snapshots after creating and deleting a resource', async () => {
+    let finish!: (response: unknown) => void;
+    const pendingList = () => new Promise(resolve => { finish = resolve; });
+    mocks.list.mockResolvedValueOnce({ ok: true, value: [] }).mockImplementation(pendingList);
+    mocks.createEmpty.mockResolvedValue({ ok: true, value: essay });
+    mocks.delete.mockResolvedValue({ ok: true });
+    render(<ResourceAppWorkspace type="essay" isActive onTitleChange={vi.fn()} />);
+    await screen.findByText('还没有作文批改记录');
+    const refresh = mocks.watch.mock.calls[0][1];
+    act(() => { refresh(); });
+    fireEvent.click(screen.getByRole('button', { name: '新建作文批改' }));
+    await screen.findByTestId('resource-content');
+    await act(async () => { finish({ ok: true, value: [] }); });
+    expect(screen.getByTestId('resource-content')).toHaveTextContent('essay:essay-1');
+    act(() => { refresh(); });
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'Delete' });
+    fireEvent.click(await screen.findByRole('button', { name: '删除' }));
+    await screen.findByText('还没有作文批改记录');
+    await act(async () => { finish({ ok: true, value: [essay] }); });
+    expect(screen.queryByText('Synthetic essay')).toBeNull();
+    expect(screen.getByRole('listbox')).toHaveAttribute('aria-busy', 'false');
   });
 
   it('creates and selects a resource without opening a second window implementation', async () => {
@@ -337,6 +421,29 @@ describe('ResourceAppWorkspace', () => {
     expect(await screen.findByTestId('resource-content')).toHaveTextContent('essay:essay-2');
     expect(screen.getByTestId('wb-essay-workspace')).toHaveAttribute('data-sidebar-open', 'false');
     expect(window.localStorage.getItem('wb.resourceWorkspace.essay.sidebar')).toBe('collapsed');
+  });
+
+  it('offers to keep edits made during creation and leaves the new resource in the list', async () => {
+    const created = { ...essay, id: 'essay-2', sourceId: 'essay-2', name: 'New essay' };
+    let resolve!: (result: unknown) => void;
+    mocks.list.mockResolvedValue({ ok: true, value: [essay] });
+    mocks.createEmpty.mockReturnValue(new Promise(done => { resolve = done; }));
+    render(<ResourceAppWorkspace type="essay" initialResourceId="essay-1" isActive onTitleChange={vi.fn()} />);
+    await screen.findByTestId('resource-content');
+    fireEvent.click(screen.getByRole('button', { name: '新建作文批改' }));
+    const unregister = registerContentDirtyChecker('essay', essay.id, () => true);
+    try {
+      await act(async () => resolve({ ok: true, value: created }));
+      expect(await screen.findByRole('alertdialog')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+      expect(screen.getByTestId('resource-content')).toHaveTextContent('essay:essay-1');
+      fireEvent.click(screen.getByText('New essay'));
+      fireEvent.click(screen.getByRole('button', { name: '丢弃' }));
+      expect(screen.getByTestId('resource-content')).toHaveTextContent('essay:essay-2');
+      expect(mocks.createEmpty).toHaveBeenCalledTimes(1);
+    } finally {
+      unregister();
+    }
   });
 
   it('uses an in-app confirmation before leaving a dirty essay', async () => {
@@ -624,7 +731,9 @@ describe('ResourceAppWorkspace', () => {
 
     await waitFor(() => expect(mocks.delete).toHaveBeenCalledWith('/exam_1'));
     await waitFor(() => expect(screen.queryByTestId('resource-content')).not.toBeInTheDocument());
-    expect(screen.getByText('选择一个项目')).toBeInTheDocument();
+    expect(await screen.findByText('还没有题目集')).toBeInTheDocument();
+    expect(screen.queryByText('选择一个项目')).not.toBeInTheDocument();
+    expect(screen.getByRole('main')).toHaveTextContent('新建题目集');
   });
 
   it('honors dirty unsaved guard when deleting the active essay without affecting inactive deletion', async () => {

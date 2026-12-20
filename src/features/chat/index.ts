@@ -82,6 +82,14 @@ export {
   ContextualMiniChat,
 } from './components';
 
+export { ChatRightPanelControls } from './components/ChatRightPanelControls';
+export { StreamPreferencesProvider } from './components/renderers/StreamPreferencesContext';
+export {
+  ChatReadingResizeHandle,
+  getChatSecondaryWidth,
+  MIN_CHAT_SPLIT_WIDTH,
+} from './pages/ChatReadingResizeHandle';
+
 /** 按需加载 MarkdownRenderer（动态 import 保持启动闭包轻量） */
 export function loadMarkdownRenderer() {
   return import('./components/renderers/MarkdownRenderer').then((mod) => mod.MarkdownRenderer);

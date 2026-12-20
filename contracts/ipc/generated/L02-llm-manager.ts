@@ -3,6 +3,12 @@
 /* eslint-disable */
 import type * as Shared from './_shared.ts';
 
+/** ByokResumeVendor */
+export type ByokResumeVendor = {
+  id: string;
+  baseUrl: string;
+  apiKey: string;
+};
 /** dstu_core::llm_config::ApiConfig */
 export type ApiConfig = {
   id: string;
@@ -697,6 +703,7 @@ export interface Commands {
   save_model_assignments: {
     args: {
       assignments: ModelAssignments__De;
+      resumeVendor?: ByokResumeVendor;
     };
     result: null;
     error: Shared.AppError;
@@ -705,6 +712,7 @@ export interface Commands {
   save_model_profiles: {
     args: {
       profiles: ModelProfile__De[];
+      resumeVendor?: ByokResumeVendor;
     };
     result: null;
     error: Shared.AppError;

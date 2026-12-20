@@ -40,6 +40,7 @@ export interface UseMediaProgressSyncOptions {
   handleRef: React.RefObject<MediaPlayerHandle | null>;
   /** 返回 true 表示外部（引用跳转）已接管首个位置，跳过续播 */
   hasExternalSeek: () => boolean;
+  onProgressSettled?: () => void;
 }
 
 export function useMediaProgressSync({
@@ -47,6 +48,7 @@ export function useMediaProgressSync({
   enabled,
   handleRef,
   hasExternalSeek,
+  onProgressSettled,
 }: UseMediaProgressSyncOptions): {
   onStatus: (status: MediaPlayerStatus) => void;
   resumedFromRef: React.MutableRefObject<number | null>;
@@ -60,6 +62,8 @@ export function useMediaProgressSync({
   const watchedPendingMsRef = useRef(0);
   const lastFlushAtRef = useRef(0);
   const resumeAttemptedRef = useRef(false);
+  const interactedRef = useRef(false);
+  const newMediaRef = useRef(false);
   const resumedFromRef = useRef<number | null>(null);
   const hasExternalSeekRef = useRef(hasExternalSeek);
   hasExternalSeekRef.current = hasExternalSeek;
@@ -72,13 +76,14 @@ export function useMediaProgressSync({
       const now = Date.now();
       if (!force && now - lastFlushAtRef.current < MIN_FLUSH_GAP_MS) return;
       const status = statusRef.current;
-      if (!status.isReady) return;
+      // 只读打开时，播放器的初始 0 秒不是新进度。仅首次导入可单独记下时长。
+      if (!status.isReady || (!interactedRef.current && !newMediaRef.current)) return;
       const watchedDeltaMs = watchedPendingMsRef.current;
       watchedPendingMsRef.current = 0;
       lastFlushAtRef.current = now;
       const finished =
-        status.duration > 0 && status.currentTime >= status.duration - FINISHED_TAIL_SEC;
-      void mediaTranscriptApi
+        interactedRef.current && status.duration > 0 && status.currentTime >= status.duration - FINISHED_TAIL_SEC;
+      return mediaTranscriptApi
         .setProgress(idOverride ?? resourceIdRef.current, {
           positionMs: status.currentTime * 1000,
           durationMs: status.duration > 0 ? status.duration * 1000 : null,
@@ -87,7 +92,7 @@ export function useMediaProgressSync({
         })
         .catch(() => {
           // 上报失败：把时长退回待上报池，下次再报（位置以最新为准无需回退）
-          watchedPendingMsRef.current += watchedDeltaMs;
+          if (!idOverride || idOverride === resourceIdRef.current) watchedPendingMsRef.current += watchedDeltaMs;
         });
     },
     [enabled],
@@ -96,6 +101,9 @@ export function useMediaProgressSync({
   // 切资源：重置续播与累计
   useEffect(() => {
     resumeAttemptedRef.current = false;
+    interactedRef.current = false;
+    newMediaRef.current = false;
+    statusRef.current = { currentTime: 0, duration: 0, isPlaying: false, isReady: false };
     resumedFromRef.current = null;
     watchedPendingMsRef.current = 0;
     lastFlushAtRef.current = 0;
@@ -108,8 +116,9 @@ export function useMediaProgressSync({
     void mediaTranscriptApi
       .getProgress(id)
       .then((progress) => {
-        if (!progress || id !== resourceIdRef.current) return;
-        if (hasExternalSeekRef.current()) return;
+        if (id !== resourceIdRef.current) return;
+        newMediaRef.current = !progress;
+        if (!progress || interactedRef.current || hasExternalSeekRef.current()) return;
         const handle = handleRef.current;
         const el = handle?.getElement();
         // 用户已手动拖动/开始播放超过 1s：尊重用户操作
@@ -120,8 +129,8 @@ export function useMediaProgressSync({
           progress.finished,
         );
         if (target === null) return;
-        handle.seekTo(target);
         resumedFromRef.current = target;
+        handle.seekTo(target);
       })
       .catch(() => {
         // 无进度 / 命令不可用：从头播放
@@ -132,6 +141,9 @@ export function useMediaProgressSync({
     (status: MediaPlayerStatus) => {
       const prev = statusRef.current;
       statusRef.current = status;
+      if (status.isReady && (status.isPlaying || (
+        status.currentTime !== prev.currentTime && status.currentTime !== resumedFromRef.current
+      ))) interactedRef.current = true;
       if (status.isReady && !prev.isReady) tryResume();
       if (prev.isPlaying && !status.isPlaying) flush(true);
     },
@@ -170,8 +182,11 @@ export function useMediaProgressSync({
   // 卸载 / 切资源前 flush
   useEffect(() => {
     const id = resourceId;
-    return () => flush(true, id);
-  }, [flush, resourceId]);
+    return () => {
+      const finalWrite = flush(true, id);
+      if (onProgressSettled) void Promise.resolve(finalWrite).then(onProgressSettled);
+    };
+  }, [flush, resourceId, onProgressSettled]);
 
   return { onStatus, resumedFromRef };
 }

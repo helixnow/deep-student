@@ -53,6 +53,9 @@ export interface SearchItemRange {
 }
 
 export interface PageSearchMatches {
+  /** 文本层顺序的原文及每次匹配的偏移，供可见搜索结果复用。 */
+  text: string;
+  offsets: number[];
   /** 本页命中次数 */
   matchCount: number;
   /** itemIndex -> 高亮区间列表（无命中时为空 Map） */
@@ -67,7 +70,8 @@ export function collectPageSearchMatches(
   query: string,
 ): PageSearchMatches {
   const itemRanges = new Map<number, SearchItemRange[]>();
-  if (!query) return { matchCount: 0, itemRanges };
+  const offsets: number[] = [];
+  if (!query) return { matchCount: 0, itemRanges, text: '', offsets };
 
   // 拼接页面文本并记录每个 item 的偏移
   const itemOffsets: { itemIndex: number; start: number; length: number }[] = [];
@@ -104,11 +108,24 @@ export function collectPageSearchMatches(
       });
     }
 
+    offsets.push(pos);
     matchOrdinal++;
     pos = lowerText.indexOf(query, pos + 1);
   }
 
-  return { matchCount: matchOrdinal, itemRanges };
+  return { matchCount: matchOrdinal, itemRanges, text: pageText, offsets };
+}
+
+/** 摘要保留原文大小写，以当前行优先。跨行短语按匹配长度取全。 */
+export function pdfSearchExcerpt(text: string, offset: number, length: number) {
+  const end = offset + length;
+  const before = text.slice(Math.max(0, offset - 14), offset).split('\n').pop() ?? '';
+  const after = text.slice(end, end + 48).split('\n')[0];
+  return {
+    before: before.trimStart(),
+    match: text.slice(offset, end).replace(/\n/g, ' '),
+    after: after.trimEnd(),
+  };
 }
 
 // ─── 搜索进度节流（2026-08 r4，viewer 待接线）────────────────────────

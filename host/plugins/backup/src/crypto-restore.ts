@@ -21,6 +21,8 @@ import {
 } from './manifest.ts';
 import { toRfc3339 } from '../../../platform/time/index.ts';
 import { ioMessage } from './io.ts';
+import type { DeviceCloudBinding } from './cloud-config.ts';
+import { CLOUD_CREDENTIAL_KEYS, isCloudCredentialFile } from './portable-settings.ts';
 
 const PRE_RESTORE_DIR = '.pre_restore';
 export const MAX_BACKUP_MASTER_KEY_BYTES = 4_096;
@@ -256,6 +258,49 @@ export async function restoreCryptoKeys(ctx: Context, backupSubdir: string): Pro
 }
 
 /**
+ * Keep the local cloud ciphertext on its own seed. Only other services' imported
+ * credentials are re-saved through SecureStore, in an unpublished staging root.
+ */
+async function stageLocalCloudBinding(
+  ctx: Context, staging: string, importedRoot: string, binding: DeviceCloudBinding,
+): Promise<string> {
+  const localRoot = join(staging, 'local');
+  const localSecure = join(localRoot, '.secure');
+  mkdirSync(localSecure, { recursive: true, mode: 0o700 });
+  const origin = join(ctx.app.dataDir, '.secure');
+  if (!lstatSync(origin).isDirectory()) throw new Error('本机云凭据目录无效，已中止恢复');
+  const [active, pending, generation] = CLOUD_CREDENTIAL_KEYS;
+  for (const name of ['.key_seed', '.keystore_opt_in', `${active}.enc`, `${generation}.enc`]) {
+    const path = join(origin, name);
+    if (name === '.keystore_opt_in' && !existsSync(path)) continue;
+    if (name === `${generation}.enc` && binding.generation === 0n && !existsSync(path)) continue;
+    copyCryptoFileToStaging(path, join(localSecure, name), MAX_BACKUP_SECURE_FILE_BYTES);
+  }
+  const local = ctx.secrets.openStore(localRoot);
+  if (existsSync(join(origin, `${pending}.enc`))
+    || await local.cloudCredentialsActiveGeneration() !== binding.generation || !await local.getCloudCredentials()) {
+    throw new Error('本机云凭据已变化，已中止恢复，请重试');
+  }
+  const imported = ctx.secrets.openStore(importedRoot);
+  for (const name of readdirSync(join(importedRoot, '.secure'))) {
+    if (!name.toLowerCase().endsWith('.enc') || isCloudCredentialFile(name)) continue;
+    const key = name.slice(0, -4);
+    const value = await imported.getSecret(key);
+    if (value === null) throw new Error('无法读取已验证的备份凭据，已中止恢复');
+    await local.saveSecret(key, value);
+    if (await local.getSecret(key) !== value) throw new Error('备份凭据在本机重新保存后校验失败');
+  }
+  return localSecure;
+}
+
+function assertNoPendingCloudPublication(ctx: Context): void {
+  const pending = join(ctx.app.dataDir, '.secure', `${CLOUD_CREDENTIAL_KEYS[1]}.enc`);
+  if (lstatSync(pending, { throwIfNoEntry: false })) {
+    throw new Error('本机云凭据尚未提交，已中止恢复。请先保存或清除本机云配置，然后重试');
+  }
+}
+
+/**
  * `restore_crypto_keys_from_manifest_transactional`。
  * `afterPublish` 负责持久化恢复切槽租约；它失败时旧密钥必须恢复。
  */
@@ -265,9 +310,11 @@ export async function restoreCryptoKeysFromManifestTransactional(
   backupSubdir: string,
   cutover: readonly [string, string] | null,
   afterPublish: (restored: number) => void,
+  localCloud: DeviceCloudBinding | null = null,
 ): Promise<number> {
   const publication: CryptoPublication | undefined = ctx.secrets?.publication;
   if (!publication) throw new Error('密钥发布服务不可用，目标密钥保持不变');
+  if (cutover) assertNoPendingCloudPublication(ctx);
   const plan = domainRestorePlan(manifest, 'crypto');
   if (!plan) throw new Error('备份缺少 crypto restore plan');
   const actualFiles = collectBackupFilesUnder(join(backupSubdir, 'crypto'));
@@ -289,7 +336,7 @@ export async function restoreCryptoKeysFromManifestTransactional(
   }
   await verifyCryptoMaterial(ctx, manifest, backupSubdir);
 
-  return restoreCryptoKeysTransactional(ctx, backupSubdir, cutover, afterPublish, publication);
+  return restoreCryptoKeysTransactional(ctx, backupSubdir, cutover, afterPublish, publication, localCloud);
 }
 
 /**
@@ -302,6 +349,7 @@ async function restoreCryptoKeysTransactional(
   cutover: readonly [string, string] | null,
   afterPublish: (restored: number) => void,
   publication: CryptoPublication,
+  localCloud: DeviceCloudBinding | null = null,
 ): Promise<number> {
   let backupMetadata;
   try { backupMetadata = lstatSync(backupSubdir); }
@@ -337,7 +385,7 @@ async function restoreCryptoKeysTransactional(
     }
 
     const sourceSecure = join(cryptoSource, '.secure');
-    const stagedSecure = join(stagedCrypto, '.secure');
+    let stagedSecure = join(stagedCrypto, '.secure');
     let hasSecure = false;
     let secureFileCount = 0;
     let secureTotalBytes = 0;
@@ -357,6 +405,9 @@ async function restoreCryptoKeysTransactional(
         if (metadata.isSymbolicLink() || !metadata.isFile()) {
           throw new Error(`备份安全存储条目必须是普通文件，目标密钥保持不变: ${source}`);
         }
+        // A user-selected restore never imports a different device's cloud account.
+        // The legacy rollback path (no cutover) must restore the exact previous store.
+        if (cutover && isCloudCredentialFile(name)) continue;
         secureFileCount += 1;
         if (secureFileCount > MAX_BACKUP_SECURE_FILES) {
           throw new Error(`备份安全存储文件数超限，目标密钥保持不变: ${secureFileCount}`);
@@ -386,6 +437,15 @@ async function restoreCryptoKeysTransactional(
       catch (error) { throw new Error(`备份密钥种子与当前环境不兼容，目标密钥保持不变: ${ioMessage(error)}`); }
       try { await ctx.secrets.resealSeedFileForCurrentPlatform(stagedSeed); }
       catch (error) { throw new Error(`备份密钥种子按当前平台重新封装失败，目标密钥保持不变: ${ioMessage(error)}`); }
+    }
+    if (hasSecure && localCloud) {
+      stagedSecure = await stageLocalCloudBinding(ctx, staging, stagedCrypto, localCloud);
+    }
+    if (cutover) {
+      if (localCloud && await ctx.secrets.openStore(ctx.app.dataDir).cloudCredentialsActiveGeneration() !== localCloud.generation) {
+        throw new Error('本机云凭据已变化，已中止恢复，请重试');
+      }
+      assertNoPendingCloudPublication(ctx);
     }
     if (!hasMaster && !hasSecure) { afterPublish(0); return 0; }
 

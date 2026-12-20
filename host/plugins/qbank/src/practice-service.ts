@@ -2,6 +2,7 @@
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { rfc3339FromMillis, rfc3339Now } from '../../../platform/storage/time.ts';
 import { parseRfc3339 } from '../../../platform/time/index.ts';
+import { dbJsonEquals, type DbJson } from '../../../platform/util/lossless-json.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import type {
   CreatePracticeRequest, GeneratedPaper, PaperConfig, PaperConfig__De, PracticeAttempt, PracticeDraft,
@@ -12,7 +13,7 @@ import { checkAnswerCorrectness } from './answer-correctness.ts';
 import { chronoRfc3339Error } from './chrono-rfc3339.ts';
 import { difficultyFrom } from './question-enums.ts';
 import {
-  QbankServiceError, requireMastery, type MasteryRecorder,
+  QbankServiceError, requireMastery, submissionMasteryTags, type MasteryRecorder,
 } from './question-service.ts';
 import type { QbankPorts } from './ports.ts';
 import type { QuestionRepository } from '../../vfs-repos/api.ts';
@@ -96,6 +97,24 @@ function practiceQuestionSnapshot(question: Question): string {
     source_ref: question.source_ref,
     updated_at: question.updated_at,
   });
+}
+
+// A saved paper owns its original mark. Only write it to the live bank
+// while it still asks the same question. Metadata and later attempts can
+// change updated_at without changing what the learner actually answered.
+function practiceSource(live: Question | null, original: Question | undefined): Question | null {
+  if (!live || !original || original.id !== live.id || original.exam_id !== live.exam_id ||
+      original.content !== live.content || original.question_type !== live.question_type ||
+      original.answer !== live.answer) return null;
+  const imageRefs = (images: Question['images']) => (images ?? []).map(image =>
+    [image.hash || image.id, image.role ?? null]);
+  const inputs = (q: Question) => [
+    (q.options ?? []).map(option => [option.key, option.content]),
+    (q.structured_data ?? null) as DbJson,
+    imageRefs(q.images),
+    (q.materials ?? []).map(material => [material.content, imageRefs(material.images)]),
+  ];
+  return dbJsonEquals(inputs(live), inputs(original)) ? live : null;
 }
 
 function loadDraftOrThrow(db: SqlExecutor, id: string): PracticeDraft {
@@ -245,7 +264,7 @@ export function submitDraft(host: PracticeServiceHost, id: string, revision: num
       const correctQuestionIds: string[] = [];
       const affectedExamIds = new Set<string>();
       for (const question of draft.questions) {
-        const live = host.questions.getQuestion(tx, question.id);
+        const live = practiceSource(host.questions.getQuestion(tx, question.id), question);
         const rawAnswer = draft.answers[question.id];
         const answer = rawAnswer !== undefined && trim(rawAnswer) !== '' ? rawAnswer : null;
         const [correct, manual] = answer === null
@@ -516,9 +535,10 @@ export function gradePracticeManually(host: PracticeServiceHost, id: string, que
       let wrongExamId: string | null = null;
       let advanceReviewPlan = false;
       if (target.submission_id !== null) {
-        const live = host.questions.getQuestion(tx, questionId);
+        const original = attempt.questions.find(item => item.id === questionId);
+        const live = practiceSource(host.questions.getQuestion(tx, questionId), original);
         const submission = host.questions.getSubmissionById(tx, target.submission_id);
-        if (live === null || submission === null) {
+        if (live === null || submission === null || submission.question_id !== questionId) {
           target.source_available = false;
         } else {
           const verdict = applyVerdictForPractice(host, tx, live, submission, resolvedCorrect, 'manual');
@@ -579,15 +599,15 @@ export function recordGradingFailure(result: import('../api.ts').PracticeResult,
 
 /** qbank_practice.rs:960-1011: verdict writes roll back to a savepoint on failure. */
 export function applyPracticeVerdict(host: PracticeServiceHost, tx: import('../../../platform/storage/api.ts').TransactionScope,
-  questionId: string, submissionId: string | null, correct: boolean): {
+  original: Question, submissionId: string | null, correct: boolean): {
     outcome: { masteryState: unknown | null; needsReviewPlan: boolean; shouldAdvanceReviewPlan: boolean } | null;
     sourceAvailable: boolean;
   } {
   return tx.savepoint(sp => {
-    const live = host.questions.getQuestion(sp, questionId);
+    const live = practiceSource(host.questions.getQuestion(sp, original.id), original);
     if (live === null || submissionId === null) return { outcome: null, sourceAvailable: false };
     const submission = host.questions.getSubmissionById(sp, submissionId);
-    if (submission === null) return { outcome: null, sourceAvailable: false };
+    if (submission === null || submission.question_id !== original.id) return { outcome: null, sourceAvailable: false };
     return {
       outcome: applyVerdictForPractice(host, sp, live, submission, correct, 'ai'),
       sourceAvailable: true,
@@ -603,9 +623,10 @@ function applyVerdictForPractice(host: PracticeServiceHost, tx: SqlExecutor, que
     correct, method, now());
   if (!outcome.changed) return { masteryState: null, needsReviewPlan: false, shouldAdvanceReviewPlan: false };
   const mastery = requireMastery(host);
+  const tags = submissionMasteryTags(host.questions, tx, submission.id, question);
   const masteryState = submission.is_correct === null
-    ? mastery.recordQbankAnswerWithConn(tx, submission.id, question.id, question.tags, correct)
-    : mastery.recordQbankVerdictCorrectionWithConn(tx, submission.id, question.id, question.tags, correct);
+    ? mastery.recordQbankAnswerWithConn(tx, submission.id, question.id, tags, correct)
+    : mastery.recordQbankVerdictCorrectionWithConn(tx, submission.id, question.id, tags, correct);
   return { masteryState, needsReviewPlan: !correct, shouldAdvanceReviewPlan: correct };
 }
 

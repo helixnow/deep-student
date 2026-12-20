@@ -43,6 +43,29 @@ describe('voice input audio recording', () => {
     });
   });
 
+  it('stops a late microphone track before creating a recorder after cancellation', async () => {
+    const request = new AbortController();
+    const stop = vi.fn();
+    const Recorder = vi.fn();
+    Object.defineProperty(globalThis, 'isSecureContext', { configurable: true, value: true });
+    Object.defineProperty(globalThis, 'MediaRecorder', { configurable: true, value: Recorder });
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: async () => {
+            request.abort();
+            return { getTracks: () => [{ stop }] };
+          },
+        },
+      },
+    });
+    await expect(startBrowserVoiceRecording({ onLevel: vi.fn(), signal: request.signal }))
+      .rejects.toThrow('recording-cancelled');
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(Recorder).not.toHaveBeenCalled();
+  });
+
   it('keeps a usable mime type when MediaRecorder does not implement isTypeSupported', async () => {
     const stream = createMockStream();
 

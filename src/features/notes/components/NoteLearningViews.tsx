@@ -50,9 +50,10 @@ function ReviewDoneMenu({ noteId }: { noteId: string }) {
 }
 
 /** The host owns loading, filtering and DSTU subscriptions. This component never copies note data. */
-export function NoteLearningViews<T extends LearningViewNote>({ notes, view, onOpen, onMoveToTrash, onRestored, activeId, now = new Date() }: {
+export function NoteLearningViews<T extends LearningViewNote>({ notes, view, onOpen, onMoveToTrash, onRestored, onIncludeUpcoming, activeId, now = new Date() }: {
   notes: readonly T[];
-  view: NoteLearningView;
+  view: NoteLearningView | 'due';
+  onIncludeUpcoming?: () => void;
   onOpen: (note: T) => void;
   onMoveToTrash?: (note: T) => void | Promise<void>;
   onRestored?: (note: T) => void | Promise<void>;
@@ -69,7 +70,7 @@ export function NoteLearningViews<T extends LearningViewNote>({ notes, view, onO
       label: state === 'unset' ? t('learning.unset_group') : t(`learning.mastery.${state}`),
       notes: selected.filter((note) => (readNoteLearningProps(learningPropsFromMetadata(note.metadata)).mastery ?? 'unset') === state),
     }))
-    : [{ key: view, label: view === 'review' ? t('learning.review_range') : t('learning.views.list'), notes: selected }];
+    : [{ key: view, label: view === 'due' ? t('learning.due_range') : view === 'review' ? t('learning.review_range') : t('learning.views.list'), notes: selected }];
 
   const handleTrashNote = async (note: T) => {
     if (deletingId === note.id) return;
@@ -93,11 +94,18 @@ export function NoteLearningViews<T extends LearningViewNote>({ notes, view, onO
     <div className="nlv" aria-label={t('learning.views_label')}>
       {groups.map((group) => (
         <section key={group.key} className="nlv-group" data-mastery={view === 'status' ? group.key : undefined}>
-          <h3 className="nlv-group-label">
-            {group.label} · {group.notes.length}
-          </h3>
+          <div className="flex flex-wrap items-center justify-between">
+            <h3 className="nlv-group-label">
+              {group.label} · {group.notes.length}
+            </h3>
+            {view === 'due' && onIncludeUpcoming && (
+              <DsButton variant="ghost" size="sm" onClick={onIncludeUpcoming}>
+                {t('learning.include_upcoming')}
+              </DsButton>
+            )}
+          </div>
           {group.notes.length === 0 && <p className="nlv-empty">
-            {t(view === 'review' ? 'learning.review_empty' : view === 'status' ? 'learning.group_empty' : 'learning.empty')}
+            {t(view === 'due' ? 'learning.due_empty' : view === 'review' ? 'learning.review_empty' : view === 'status' ? 'learning.group_empty' : 'learning.empty')}
           </p>}
           <ul className="nlv-list">
             {group.notes.map((note) => {
@@ -135,7 +143,7 @@ export function NoteLearningViews<T extends LearningViewNote>({ notes, view, onO
                     </span>}
                   </span>
                 </button>
-                {view === 'review' && <ReviewDoneMenu noteId={note.id} />}
+                {(view === 'review' || view === 'due') && <ReviewDoneMenu noteId={note.id} />}
                 <button
                   type="button"
                   className="nlv-trash-btn"

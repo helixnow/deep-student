@@ -37,17 +37,17 @@ describe('local backup ZIP password honesty contract', () => {
     expect(enClaims).not.toMatch(/end-to-end encrypt/i);
   });
 
-  it('states what is protected, what remains readable, and the real password-loss impact', () => {
-    expect(zh.export_warning_encrypted).toContain('只加密保护');
-    expect(zh.export_warning_encrypted).toContain('归档内容本身未加密');
-    expect(zh.export_warning_encrypted).toContain('请勿通过不可信渠道传播');
-    expect(zh.export_warning_encrypted).toContain('业务数据仍可读取');
-    expect(zh.export_warning_encrypted).not.toContain('密码丢失将无法解密');
-
-    expect(en.export_warning_encrypted).toMatch(/encrypts only sensitive material/i);
-    expect(en.export_warning_encrypted).toMatch(/archive content .* is not encrypted/i);
-    expect(en.export_warning_encrypted).toMatch(/untrusted channels/i);
-    expect(en.export_warning_encrypted).toMatch(/business data remains readable/i);
+  it('distinguishes the current sealed payload from the readable outer manifest', () => {
+    // Both password-protected user export commands pass sealFullArchive.
+    // Older credentials-only archives remain importable, not the export default.
+    expect(zh.export_warning_encrypted).toContain('聊天、笔记、文件和凭据');
+    expect(zh.export_warning_encrypted).toContain('外层 ZIP 仍可查看清单及校验信息');
+    expect(zh.export_warning_encrypted).toContain('丢失密码将无法读取备份内容');
+    expect(zh.export_warning_encrypted).not.toMatch(/只加密保护|业务数据仍可读取/);
+    expect(en.export_warning_encrypted).toMatch(/encrypts all backup contents/i);
+    expect(en.export_warning_encrypted).toMatch(/outer ZIP .*manifest and checksums/i);
+    expect(en.export_warning_encrypted).toMatch(/losing the password .*unreadable/i);
+    expect(en.export_warning_encrypted).not.toMatch(/encrypts only sensitive material|business data remains readable/i);
   });
 
   it('cloud restore refusal advice does not call the local export an encrypted ZIP', () => {
@@ -63,17 +63,17 @@ describe('local backup ZIP password honesty contract', () => {
     );
   });
 
-  it('user guides stop claiming the local export ZIP is undecryptable without the password', () => {
+  it('user guides distinguish current, legacy and password-free exports', () => {
     const guide16 = readText('docs/user-guide/16-数据管理与云同步.md');
     const guide17 = readText('docs/user-guide/17-移动端指南.md');
 
     // 指南引用的导出密码标签必须与 UI 实际标签同步（旧标签宣称端到端加密）。
     expect(guide16).toContain(zh.e2ee_password_label);
     expect(guide16).not.toContain('端到端加密，可选');
-    // 云端 DSBK 包「永远无法解密」是准确的；被禁的是对本地明文外层 ZIP 的同款宣称。
-    expect(guide16).not.toContain('丢失后该 ZIP 将永远无法解密');
-    expect(guide16).toContain('归档内容本身未加密');
-    expect(guide16).not.toContain('得到加密全保真换机包');
-    expect(guide17).not.toContain('把加密全保真 ZIP 导入手机');
+    expect(guide16).toContain('丢失密码将无法读取备份内容');
+    expect(guide16).toContain('外层 ZIP 仍能看到清单和校验信息');
+    expect(guide16).toContain('部分旧版本只保护了敏感凭据');
+    expect(guide16).toContain('聊天和文件等内容按明文保存');
+    expect(guide17).toContain('带密码并标明可完整恢复的 ZIP');
   });
 });

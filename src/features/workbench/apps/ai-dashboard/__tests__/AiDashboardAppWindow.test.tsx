@@ -392,14 +392,17 @@ describe('AiDashboardAppWindow insights and navigation', () => {
       // Frame 0: header + 3 KPI cards are immediately non-blank while heavy panel waits for rAF
       expect(screen.getByTestId('wb-ai-dashboard-insights')).toBeInTheDocument();
       expect(screen.getByTestId('wb-ai-dashboard-panel-skeleton')).toBeInTheDocument();
+      expect(document.querySelector('[data-layout-mode]')).not.toBeInTheDocument();
 
       await act(async () => {
         rafCallback?.(16);
       });
 
-      await waitFor(() => {
-        expect(screen.queryByTestId('wb-ai-dashboard-panel-skeleton')).not.toBeInTheDocument();
+      // The rAF placeholder can give way to Suspense before the lazy panel resolves.
+      await act(async () => {
+        await vi.dynamicImportSettled();
       });
+      expect(screen.queryByTestId('wb-ai-dashboard-panel-skeleton')).not.toBeInTheDocument();
 
       const layoutGrid = document.querySelector('[data-layout-mode]');
       expect(layoutGrid).toHaveAttribute('data-layout-mode', 'grid');

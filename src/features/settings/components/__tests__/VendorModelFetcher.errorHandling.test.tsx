@@ -69,7 +69,7 @@ const unreachableVendor: VendorConfig = {
   headers: {},
 };
 
-describe('VendorModelFetcher unreachable provider error handling (G22)', () => {
+describe('VendorModelFetcher', () => {
   let consoleErrorSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
@@ -81,6 +81,38 @@ describe('VendorModelFetcher unreachable provider error handling (G22)', () => {
 
   afterEach(() => {
     consoleErrorSpy.mockRestore();
+  });
+
+  it('shows the missing connection field without an unusable fetch or search control', () => {
+    render(
+      <VendorModelFetcher
+        vendor={{ ...unreachableVendor, baseUrl: '' }}
+        existingModelIds={[]}
+        onAddModels={vi.fn()}
+      />
+    );
+    expect(screen.getByText('settings:vendor_model_fetcher.need_base_url')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Fetch Model List' })).toBeNull();
+    expect(screen.queryByRole('searchbox')).toBeNull();
+    expect(fetchModelsFromVendorMock).not.toHaveBeenCalled();
+  });
+
+  it('reveals search after fetching and distinguishes identically named models by their full IDs', async () => {
+    const user = userEvent.setup();
+    const add = vi.fn(async () => undefined);
+    const id = 'provider/reasoning-long-context-v2';
+    fetchModelsFromVendorMock.mockResolvedValueOnce([
+      { id, label: 'Study model' },
+      { id: 'provider/reasoning-long-context-v1', label: 'Study model' },
+    ]);
+    render(<VendorModelFetcher vendor={unreachableVendor} existingModelIds={[]} onAddModels={add} />);
+    expect(screen.queryByRole('searchbox')).toBeNull();
+    expect(fetchModelsFromVendorMock).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Fetch Model List' }));
+    expect(await screen.findByRole('searchbox')).toBeVisible();
+    expect(screen.getAllByText('Study model')).toHaveLength(2);
+    await user.click(screen.getByRole('button', { name: /Study model.*reasoning-long-context-v2/ }));
+    expect(add).toHaveBeenCalledWith(unreachableVendor, [expect.objectContaining({ modelId: id })]);
   });
 
   it('surfaces real IPC network error detail in toast and inline alert with zero console.error', async () => {

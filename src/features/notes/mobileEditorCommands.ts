@@ -118,22 +118,24 @@ function turnCurrentBlockInto(editor: CrepeEditorApi | null | undefined, kind: C
   runEditorCommand(editor, kind, { toggle: true });
 }
 
-/**
- * 一键插入 `[[]]` 并将光标置于双括号中间，立即唤醒双链补全浮层；
- * 若当前已有单行文本选区，则包裹该文本并将光标置于闭合 `]]` 前以便确认候选。
- */
+function canInsertWikilink(view: EditorView): boolean {
+  if (!canEditCrepeView(view) || view.composing) return false;
+  const { selection, doc } = view.state;
+  if (!(selection instanceof TextSelection) || !selection.$from.sameParent(selection.$to)
+      || selection.$from.parent.type.spec.code) return false;
+  // 换行和图片等行内节点不能表示为双链标题，保留原选区。
+  return !/[\r\n]/.test(doc.textBetween(selection.from, selection.to, '\n', '\n'));
+}
+
+/** 在原文两侧插入括号，保留选区中的行内格式并将光标放到闭合括号之前。 */
 export function insertWikilinkBracketPair(editor: CrepeEditorApi | null | undefined): boolean {
   let applied = false;
   withEditorView(editor, (view) => {
-    if (!canEditCrepeView(view)) return;
+    if (!canInsertWikilink(view)) return;
     const { state } = view;
-    const { from, to, empty } = state.selection;
-    const rawSelected = empty ? '' : state.doc.textBetween(from, to, ' ', '');
-    const inner = rawSelected.includes('\n') ? '' : rawSelected;
-    const inserted = `[[${inner}]]`;
-    const tr = state.tr.insertText(inserted, from, to);
-    const cursorPos = Math.min(tr.doc.content.size, from + 2 + inner.length);
-    tr.setSelection(TextSelection.create(tr.doc, cursorPos));
+    const { from, to } = state.selection;
+    const tr = state.tr.insertText(']]', to, to).insertText('[[', from, from);
+    tr.setSelection(TextSelection.create(tr.doc, to + 2));
     view.dispatch(tr.scrollIntoView());
     view.focus();
     applied = true;
@@ -156,11 +158,11 @@ export function dismissEditorKeyboard(editor: CrepeEditorApi | null | undefined)
   }
 }
 
-function prepareMoveBlockTransaction(view: EditorView, direction: -1 | 1) {
-  if (!canEditCrepeView(view)) return null;
+function resolveBlockMove(view: EditorView, direction: -1 | 1) {
+  if (!canEditCrepeView(view) || view.composing) return null;
   const target = resolveBlockSelection(view);
   if (!target) return null;
-  const { doc, selection } = view.state;
+  const { doc } = view.state;
   const parent = target.parentPos < 0 ? doc : doc.nodeAt(target.parentPos);
   if (!parent) return null;
 
@@ -185,6 +187,17 @@ function prepareMoveBlockTransaction(view: EditorView, direction: -1 | 1) {
     replacement = Fragment.from([nextNode, ...target.nodes]);
   }
 
+  // 判断按钮可用性只需检查同级替换，避免每次移动光标都构造两次事务并遍历整篇笔记。
+  if (!parent.canReplace(target.fromIndex + Math.min(direction, 0),
+    target.toIndex + Math.max(direction, 0), replacement)) return null;
+  return { target, replaceFrom, replaceTo, replacement, newBlockStart };
+}
+
+function prepareMoveBlockTransaction(view: EditorView, direction: -1 | 1) {
+  const move = resolveBlockMove(view, direction);
+  if (!move) return null;
+  const { target, replaceFrom, replaceTo, replacement, newBlockStart } = move;
+  const { selection } = view.state;
   try {
     const tr = view.state.tr.replaceWith(replaceFrom, replaceTo, replacement);
     const blockSpan = Math.max(1, target.to - target.pos);
@@ -210,7 +223,7 @@ function prepareMoveBlockTransaction(view: EditorView, direction: -1 | 1) {
 }
 
 export function canMoveBlockInView(view: EditorView, direction: -1 | 1): boolean {
-  return Boolean(prepareMoveBlockTransaction(view, direction));
+  return Boolean(resolveBlockMove(view, direction));
 }
 
 export function moveEditorBlock(
@@ -459,7 +472,7 @@ export function buildMobileEditorCommands(
           enabled =
             action === 'ask-ai' || action === 'quote-to-chat' || action === 'excerpt-to-mindmap'
               ? Boolean(view && !view.isDestroyed)
-              : canEditCrepeView(view);
+              : action === 'wikilink' ? canInsertWikilink(view) : canEditCrepeView(view);
         });
         return enabled;
       }

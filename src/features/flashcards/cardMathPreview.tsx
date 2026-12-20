@@ -2,7 +2,7 @@
  * 卡片列表（卡片库行、今日「接下来」）的公式与语义反链预览。
  *
  * 列表摘要原先直接输出 front/back 纯文本，`$f'(\xi)$`、`\frac{\pi}{2}` 以 TeX 源码
- * 显示；复习视图则走 KaTeX。这里复用应用统一的 `renderLatexToHtml`（Pandoc 规则
+ * 显示；复习视图则走 KaTeX。列表与复习共用卡面渲染器（Pandoc 规则
  * 区分公式与货币，KaTeX trust:false，非公式文本已 HTML 转义），补上 Anki 常见的
  * `\( \)` / `\[ \]` 定界符，并支持受控 `[label](ds-anchor://v1/...)` 语义反链点击回跳。
  *
@@ -11,11 +11,11 @@
  * 结果按 (模式, 文本) 缓存：分页列表反复重渲染时不重复跑 KaTeX。
  */
 import React, { useCallback, useEffect, useMemo } from 'react';
-import { renderLatexToHtml } from '@/features/mindmap';
+import { renderCardInlineHtml, renderCardLatexText } from '@/components/anki/utils/cardFaceLatex';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import { parseSemanticAnchor, serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { ensureKatexStyles } from '@/utils/lazyStyles';
-import { normalizeSemanticAnchorUri } from './library/cardMediaSource';
+import { normalizeSemanticAnchorUri, readablePdfReferences } from './library/cardMediaSource';
 
 const CACHE_LIMIT = 400;
 const htmlCache = new Map<string, string | null>();
@@ -76,12 +76,12 @@ function extractSemanticAnchorTokens(
 }
 
 /**
- * 把卡面文本渲染为含 KaTeX 与合法语义反链的 HTML；既不含公式也不含语义反链时返回 null（调用方直接渲染纯文本）。
+ * 把卡面文本渲染为含行内格式、KaTeX 与合法语义反链的 HTML；纯文本返回 null。
  */
 export function renderCardPreviewMathHtml(text: string, options: { inline?: boolean } = {}): string | null {
   const hasMath = Boolean(text && (text.includes('$') || text.includes('\\(') || text.includes('\\[')));
   const hasSemanticLink = Boolean(text && text.includes('ds-anchor://v1/'));
-  if (!text || (!hasMath && !hasSemanticLink)) return null;
+  if (!text || (!hasMath && !hasSemanticLink && !text.includes('**') && !text.includes('`'))) return null;
   const inline = options.inline === true;
   const key = `${inline ? 'i' : 'b'}:${text}`;
   if (htmlCache.has(key)) return htmlCache.get(key) ?? null;
@@ -96,12 +96,12 @@ export function renderCardPreviewMathHtml(text: string, options: { inline?: bool
   const { prepared, replacedAny } = extractSemanticAnchorTokens(text, inline, pushLinkToken);
   let source = normalizeDelimiters(prepared, inline);
   if (inline) source = collapseDisplayMath(source.replace(/\s+/g, ' ').trim());
-  const renderedLatex = renderLatexToHtml(source);
-  if (renderedLatex === null && !replacedAny) {
+  const formatted = renderCardInlineHtml(source, renderCardLatexText);
+  if (formatted === null && !replacedAny) {
     htmlCache.set(key, null);
     return null;
   }
-  const baseHtml = renderedLatex ?? escapePlainHtml(source);
+  const baseHtml = formatted ?? escapePlainHtml(source);
   const html =
     linkTokens.length > 0
       ? baseHtml.replace(/\uE000DSLINK_(\d+)\uE001/g, (_m, rawIdx: string) => linkTokens[Number(rawIdx)] ?? '')
@@ -136,7 +136,8 @@ const VALID_IMAGE_SRC_SCHEME_RE = /^(?:https?:\/\/|data:image\/|blob:|asset:\/\/
 export function isValidCardImageSrc(raw: string | null | undefined): boolean {
   if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
-  if (!trimmed || /\s/.test(trimmed)) return false;
+  // Quoted Anki filenames may contain spaces, including in OPFS paths.
+  if (!trimmed || /[\r\n\t<>"`]/.test(trimmed)) return false;
   if (/^(?:javascript|vbscript|file):/i.test(trimmed)) return false;
   if (VALID_IMAGE_SRC_SCHEME_RE.test(trimmed)) return true;
   if (trimmed.includes(':')) return false;
@@ -150,7 +151,7 @@ function extractImgSrc(attrs: string): string {
 
 function isLikelyMediaFilename(value: string): boolean {
   const trimmed = value.trim();
-  return trimmed.length > 0 && !/\s/.test(trimmed) && MEDIA_FILENAME_EXT_RE.test(trimmed);
+  return trimmed.length > 0 && MEDIA_FILENAME_EXT_RE.test(trimmed);
 }
 
 function decodeBasicHtmlEntities(value: string): string {
@@ -261,10 +262,7 @@ export function summarizeCardMedia(card: {
  */
 export function renderAnkiCardPreviewHtml(text: string | null | undefined, options: { inline?: boolean } = {}): string | null {
   if (!text) return null;
-  const hasMath = text.includes('$') || text.includes('\\(') || text.includes('\\[');
-  const hasSafeHtml = SAFE_ANKI_HTML_RE.test(text);
-  const hasSemanticLink = text.includes('ds-anchor://v1/');
-  if (!hasMath && !hasSafeHtml && !hasSemanticLink) return null;
+  if (!SAFE_ANKI_HTML_RE.test(text)) return renderCardPreviewMathHtml(text, options);
 
   const inline = options.inline === true;
   const key = `rich:${inline ? 'i' : 'b'}:${text}`;
@@ -331,7 +329,11 @@ export function renderAnkiCardPreviewHtml(text: string | null | undefined, optio
 
   let source = normalizeDelimiters(prepared, inline);
   if (inline) source = collapseDisplayMath(source.replace(/\s+/g, ' ').trim());
-  const escaped = renderLatexToHtml(source) ?? escapePlainHtml(source);
+  // 导入的代码卡在上面已脱掉 pre/code 外壳，保留代码原文。
+  const formatted = /<(?:code|pre)\b/i.test(text)
+    ? renderCardLatexText(source)
+    : renderCardInlineHtml(source, renderCardLatexText);
+  const escaped = formatted ?? escapePlainHtml(source);
   const restored = escaped.replace(/\uE000ANKI_(\d+)\uE001/g, (_m, rawIdx: string) => tokens[Number(rawIdx)] ?? '');
 
   if (htmlCache.size >= CACHE_LIMIT) {
@@ -351,20 +353,21 @@ interface CardMathTextProps {
   className?: string;
 }
 
-/** 卡面文本（含 `$…$` / `\(…\)` 公式与合法语义反链）→ KaTeX；无公式且无语义反链时为零成本纯文本 */
+/** 卡面文字只解析行内排版、公式与合法语义反链，普通文本直接输出。 */
 export const CardMathText: React.FC<CardMathTextProps> = ({
-  text,
+  text: rawText,
   inline = false,
   allowBasicHtml = false,
   className,
 }) => {
+  const text = readablePdfReferences(rawText);
   const html = useMemo(
     () => (allowBasicHtml ? renderAnkiCardPreviewHtml(text, { inline }) : renderCardPreviewMathHtml(text, { inline })),
     [text, inline, allowBasicHtml],
   );
 
   useEffect(() => {
-    if (html) ensureKatexStyles();
+    if (html?.includes('class="katex')) ensureKatexStyles();
   }, [html]);
 
   const handleClick = useCallback((event: React.MouseEvent<HTMLSpanElement>) => {

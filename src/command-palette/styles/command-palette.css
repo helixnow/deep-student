@@ -305,6 +305,25 @@
   overscroll-behavior: contain;
 }
 
+/* 桌面保留搜索区和底栏，矮窗只压缩结果列表。 */
+@media (width >= 768px) {
+  .command-palette-container {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(85dvh - 16px);
+  }
+
+  .command-palette-container > :not(.command-palette-scroll-area) {
+    flex-shrink: 0;
+  }
+
+  .command-palette-scroll-area {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+}
+
 /* ==================== 分组 ==================== */
 
 .command-palette-group {
@@ -337,11 +356,6 @@
   transition: all 100ms ease;
 }
 
-.command-palette-item:hover,
-.command-palette-item-selected {
-  background-color: hsl(var(--accent));
-}
-
 .command-palette-item-selected {
   background-color: hsl(var(--accent));
 }
@@ -351,7 +365,6 @@
   cursor: not-allowed;
 }
 
-.command-palette-item-disabled:hover,
 .command-palette-item-disabled.command-palette-item-selected {
   background-color: hsl(var(--muted) / 0.5);
 }
@@ -396,6 +409,17 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.command-palette-item-description[data-chat-snippet] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: hsl(var(--foreground) / 82%);
+  font-size: 13px;
+  line-height: 1.5;
 }
 
 /* ==================== 收藏按钮 ==================== */

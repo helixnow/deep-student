@@ -213,14 +213,6 @@ const YGrid: React.FC<{ floor: number; y: (r: number) => number; x0: number; x1:
   );
 };
 
-/** 标签放在右端线上方，避免与左半段密集曲线相交 */
-const TargetLine: React.FC<{ y: number; x0: number; x1: number; label: string }> = ({ y, x0, x1, label }) => (
-  <g>
-    <line className="wb-fcx-memory-target" x1={x0} x2={x1} y1={y} y2={y} />
-    <text className="wb-fcx-memory-target-label" x={x1 - 6} y={Math.max(12, y - 5)} textAnchor="end">{label}</text>
-  </g>
-);
-
 interface RecentCurve {
   card: MemoryCard;
   title: string;
@@ -285,7 +277,7 @@ const RecentChart: React.FC<{
           <text className="wb-fcx-memory-axis-label" x={x(tick.days)} y={PAD.top + plotH + 17} textAnchor="middle">{fmt.tick(tick)}</text>
         </g>
       ))}
-      {desiredRetention != null && <TargetLine y={y(desiredRetention)} x0={x0} x1={x1} label={t('stats.memory.desiredLine', { value: percent(desiredRetention) })} />}
+      {desiredRetention != null && <line className="wb-fcx-memory-target" x1={x0} x2={x1} y1={y(desiredRetention)} y2={y(desiredRetention)} />}
       <g clipPath={`url(#${clipId})`}>
         {curves.map((item) => {
           const visible = clipAtFloor(item.points, floor);
@@ -333,7 +325,13 @@ const RecentChart: React.FC<{
   );
 };
 
-const ChartKey: React.FC<{ t: TFunction; axis: string; history?: boolean; target?: boolean }> = ({ t, axis, history = false, target = false }) => (
+const ChartKey: React.FC<{
+  t: TFunction;
+  axis: string;
+  desiredRetention: number | null;
+  history?: boolean;
+  target?: boolean;
+}> = ({ t, axis, desiredRetention, history = false, target = false }) => (
   <p className="wb-fcx-memory-caption">
     <span>{axis}</span>
     {history ? (
@@ -351,6 +349,12 @@ const ChartKey: React.FC<{ t: TFunction; axis: string; history?: boolean; target
       <svg width="10" height="10" aria-hidden="true"><circle className="wb-fcx-memory-mark" data-kind="due" cx="5" cy="5" r="4" /></svg>
       {t('stats.memory.keyDue')}
     </span>
+    {desiredRetention != null && (
+      <span className="wb-fcx-memory-key">
+        <svg width="20" height="10" aria-hidden="true"><line className="wb-fcx-memory-target" x1="0" x2="20" y1="5" y2="5" /></svg>
+        {t('stats.memory.desiredLine', { value: percent(desiredRetention) })}
+      </span>
+    )}
     {target && (
       <span className="wb-fcx-memory-key">
         <svg width="10" height="10" aria-hidden="true"><rect className="wb-fcx-memory-mark" data-kind="target" x="2" y="2" width="6" height="6" transform="rotate(45 5 5)" /></svg>
@@ -454,7 +458,7 @@ const RecentView: React.FC<{
           t={t}
         />
       </div>
-      <ChartKey t={t} axis={t('stats.memory.axisSinceReview')} target={targetDays != null} />
+      <ChartKey t={t} axis={t('stats.memory.axisSinceReview')} desiredRetention={sharedTarget} target={targetDays != null} />
       {single && (
         <dl className="wb-fcx-memory-markers">
           <div>
@@ -591,7 +595,7 @@ const HistoryChart: React.FC<{
           <text className="wb-fcx-memory-axis-label" x={x(tick)} y={PAD.top + plotH + 17} textAnchor="middle">{tickFormat.format(tick)}</text>
         </g>
       ))}
-      <TargetLine y={y(history.desiredRetention)} x0={x0} x1={x1} label={t('stats.memory.desiredLine', { value: percent(history.desiredRetention) })} />
+      <line className="wb-fcx-memory-target" x1={x0} x2={x1} y1={y(history.desiredRetention)} y2={y(history.desiredRetention)} />
       {nowMs >= range.startMs && nowMs <= range.endMs ? (
         <g>
           <line className="wb-fcx-memory-now-line" x1={x(nowMs)} x2={x(nowMs)} y1={PAD.top} y2={PAD.top + plotH} />
@@ -664,7 +668,7 @@ const HistoryView: React.FC<{
           <div ref={measureRef} className="wb-fcx-memory-chart">
             <HistoryChart history={history} nowMs={nowMs} width={width} t={t} locale={locale} />
           </div>
-          <ChartKey t={t} axis={t('stats.memory.axisTimeline')} history />
+          <ChartKey t={t} axis={t('stats.memory.axisTimeline')} desiredRetention={history.desiredRetention} history />
           <p className="wb-fcx-footnote">{t('stats.memory.historyEstimate')}</p>
           <ol className="wb-fcx-memory-reviews">
             {rows.map((row) => (

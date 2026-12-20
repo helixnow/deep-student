@@ -408,7 +408,7 @@
     "MILKDOWN_LISTENER$ props[handleDOMEvents] hooks[state,view]",
     "crepeTransclusion$ props[decorations,handleDOMEvents] hooks[state,view]",
     "DS_MATH_LIVE_PREVIEW$ props[] hooks[view]",
-    "DS_TABLE_ENHANCEMENTS$ props[handleKeyDown] hooks[view,appendTransaction]",
+    "DS_TABLE_ENHANCEMENTS$ props[handleKeyDown] hooks[state,view,appendTransaction]",
     "MILKDOWN_STATE_TRACKER$ props[] hooks[state]",
     "MILKDOWN_CUSTOM_INPUTRULES$ props[handleDOMEvents,handleKeyDown,handleTextInput] hooks[state]",
     "plugin$ props[handleKeyDown] hooks[]"

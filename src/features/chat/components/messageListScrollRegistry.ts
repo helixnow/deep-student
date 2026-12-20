@@ -31,10 +31,31 @@ export interface ChatMessageScrollResult {
 
 export interface ChatMessageListScrollHandle {
   /** 滚动到指定消息并等待目标行挂载；对不可达情况诚实返回失败状态 */
-  scrollToMessage: (messageId: string) => Promise<ChatMessageScrollResult>;
+  scrollToMessage: (messageId: string, signal?: AbortSignal) => Promise<ChatMessageScrollResult>;
+  openSearch?: (query: string) => void;
 }
 
 const handles = new Map<string, ChatMessageListScrollHandle>();
+const readyListeners = new Set<(id: string, handle: ChatMessageListScrollHandle) => void>();
+
+/** 冷启动时等待目标会话的消息列表挂载，换会话立即取消等待。 */
+export function whenChatMessageListReady(
+  sessionId: string,
+  onReady: (handle: ChatMessageListScrollHandle) => void,
+): () => void {
+  const handle = handles.get(sessionId);
+  if (handle) {
+    onReady(handle);
+    return () => {};
+  }
+  const listener = (id: string, next: ChatMessageListScrollHandle) => {
+    if (id !== sessionId) return;
+    readyListeners.delete(listener);
+    onReady(next);
+  };
+  readyListeners.add(listener);
+  return () => { readyListeners.delete(listener); };
+}
 
 /**
  * 注册会话的滚动 handle；返回注销函数。
@@ -46,6 +67,7 @@ export function registerChatMessageListScrollHandle(
   handle: ChatMessageListScrollHandle,
 ): () => void {
   handles.set(sessionId, handle);
+  readyListeners.forEach((listener) => listener(sessionId, handle));
   return () => {
     if (handles.get(sessionId) === handle) {
       handles.delete(sessionId);

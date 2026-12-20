@@ -2,7 +2,7 @@
  * 错题本视图 - 简洁风格
  */
 
-import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useCallback, useEffect } from 'react';
 import { cn } from '@/utils/cn';
 import { CustomScrollArea } from './custom-scroll-area';
 import { DsButton } from '@/components/ui/DsButton';
@@ -563,27 +563,10 @@ export const ReviewQuestionsView: React.FC<ReviewQuestionsViewProps> = ({
   // 筛选状态：搜索词 + 难度筛选
   const [searchQuery, setSearchQuery] = useState('');
   const [difficultyFilter, setDifficultyFilter] = useState<Difficulty | 'all'>('all');
-  // 行内二次确认（无模态框）：首次点击进入待确认态，4s 后自动回退
+  // Keep the impact visible until the user confirms, cancels, or changes
+  // the selection. A second tap in the original spot must not clear history.
   const [armedAction, setArmedAction] = useState<'delete' | 'reset' | null>(null);
-  const armTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (armTimerRef.current) clearTimeout(armTimerRef.current);
-  }, []);
-
-  const disarm = useCallback(() => {
-    if (armTimerRef.current) clearTimeout(armTimerRef.current);
-    armTimerRef.current = null;
-    setArmedAction(null);
-  }, []);
-
-  const armAction = useCallback((action: 'delete' | 'reset') => {
-    if (armTimerRef.current) clearTimeout(armTimerRef.current);
-    setArmedAction(action);
-    armTimerRef.current = setTimeout(() => {
-      setArmedAction(null);
-      armTimerRef.current = null;
-    }, 4000);
-  }, []);
+  const disarm = useCallback(() => setArmedAction(null), []);
 
   // 过滤出需要复习的题目
   const reviewQuestions = useMemo(() => {
@@ -885,49 +868,52 @@ export const ReviewQuestionsView: React.FC<ReviewQuestionsViewProps> = ({
                 <DsButton
                   variant="ghost"
                   size="sm"
-                  onClick={() => {
-                    if (armedAction === 'reset') void handleResetProgress();
-                    else armAction('reset');
-                  }}
+                  onClick={() => setArmedAction('reset')}
                   disabled={isOperating || !onResetProgress}
-                  title={armedAction === 'reset' ? t('practice:questionBank.confirmResetDescDetail', { count: selectedQuestions.length }) : undefined}
-                  className={cn(
-                    '!h-8 !min-h-0 !px-2 text-xs sm:text-sm disabled:opacity-50',
-                    coarseHitClassFor32,
-                    armedAction === 'reset'
-                      ? 'bg-warning/15 font-medium text-warning hover:bg-warning/20'
-                      : 'text-info hover:bg-info/10',
-                  )}
+                  aria-expanded={armedAction === 'reset'}
+                  className={cn('!h-8 !min-h-0 !px-2 text-xs text-info hover:bg-info/10 disabled:opacity-50 sm:text-sm', coarseHitClassFor32)}
                 >
-                  <ArrowClockwise className={cn('w-3.5 h-3.5', isOperating && 'animate-spin motion-reduce:animate-none')} />
-                  {armedAction === 'reset'
-                    ? t('review:questions.confirmReset', { count: selectedQuestions.length })
-                    : t('review:questions.reset')}
+                  <ArrowClockwise className="h-3.5 w-3.5" />
+                  {t('review:questions.reset')}
                 </DsButton>
                 <DsButton
-                  variant={armedAction === 'delete' ? 'danger' : 'ghost'}
+                  variant="ghost"
                   size="sm"
-                  onClick={() => {
-                    if (armedAction === 'delete') void handleDelete();
-                    else armAction('delete');
-                  }}
+                  onClick={() => setArmedAction('delete')}
                   disabled={isOperating || !onDelete}
-                  title={armedAction === 'delete' ? t('practice:questionBank.confirmDeleteDesc', { count: selectedQuestions.length }) : undefined}
-                  className={cn(
-                    '!h-8 !min-h-0 !px-2 text-xs sm:text-sm disabled:opacity-50',
-                    coarseHitClassFor32,
-                    armedAction !== 'delete' && 'text-destructive hover:bg-destructive/10',
-                  )}
+                  aria-expanded={armedAction === 'delete'}
+                  className={cn('!h-8 !min-h-0 !px-2 text-xs text-destructive hover:bg-destructive/10 disabled:opacity-50 sm:text-sm', coarseHitClassFor32)}
                 >
                   <Trash size={13} />
-                  {armedAction === 'delete'
-                    ? t('review:questions.confirmDelete', { count: selectedQuestions.length })
-                    : t('review:questions.delete')}
+                  {t('review:questions.delete')}
                 </DsButton>
               </>
             )}
           </div>
         </div>
+
+        {armedAction && selectedQuestions.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/40 bg-warning/5 px-3 py-2">
+            <p id="review-action-impact" role="status" className="min-w-0 flex-1 basis-64 text-xs leading-relaxed text-foreground">
+              {t(armedAction === 'reset' ? 'practice:questionBank.confirmResetDescDetail' : 'practice:questionBank.confirmDeleteDesc',
+                { count: selectedQuestions.length })}
+            </p>
+            <div className="ml-auto flex flex-wrap justify-end gap-2">
+              <DsButton variant="ghost" size="sm" onClick={disarm} className={coarseHitClassFor32}>
+                {t('common:actions.cancel')}
+              </DsButton>
+              <DsButton
+                variant="danger" size="sm" aria-describedby="review-action-impact"
+                disabled={isOperating || (armedAction === 'reset' ? !onResetProgress : !onDelete)}
+                onClick={() => { if (armedAction === 'reset') void handleResetProgress(); else void handleDelete(); }}
+                className={coarseHitClassFor32}
+              >
+                {t(armedAction === 'reset' ? 'review:questions.confirmReset' : 'review:questions.confirmDelete',
+                  { count: selectedQuestions.length })}
+              </DsButton>
+            </div>
+          </div>
+        )}
 
         {/* 轻量错题检索条：支持关键词/题号过滤 + 一键清空筛选 */}
         {reviewQuestions.length >= 2 && (

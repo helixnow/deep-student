@@ -633,7 +633,7 @@ export class ApprovalGateHook {
       : baseDescription;
     const request = { sessionId: ctx.sessionId, toolCallId: call.id, toolName: call.name,
       arguments: ports.redactForDisplay(call.name, approvalArguments), sensitivity, permissionPreset: preset,
-      description, timeoutSeconds: timeout,
+      description, timeoutSeconds: timeout, expiresAt: Date.now() + timeout * 1000,
       runtimeScope: ports.runtimeApprovalScope(call.name, approvalArguments, sensitivity),
       ...(batchSteps.length > 0 ? { batchSteps } : {}),
       ...(confidentialityTaint !== null ? { confidentialityTaint } : {}) };
@@ -682,7 +682,7 @@ export class ApprovalGateHook {
     try { ports.setPlanState(ctx.sessionId, pendingPlan); }
     catch (error) { log.warn(`[ChatV2::pipeline] Failed to persist pending plan for ${ctx.sessionId}: ${errorText(error)}`); }
     const request = { sessionId: ctx.sessionId, planId: pendingPlan.planId, toolCallId: call.id, toolName: call.name,
-      summary, timeoutSeconds: timeout, arguments: ports.redactForDisplay(call.name, approvalArguments) };
+      summary, timeoutSeconds: timeout, expiresAt: Date.now() + timeout * 1000, arguments: ports.redactForDisplay(call.name, approvalArguments) };
     const pending = manager.register(ctx.sessionId, call.id, pendingPlan.planId);
     log.info(`[ChatV2::pipeline] Emitting plan_gate: planId=${pendingPlan.planId}, tool=${call.name}, round=${ctx.roundId === null ? 'None' : `Some(${JSON.stringify(ctx.roundId)})`}`);
     ctx.emitter.emitStart('plan_gate', ctx.messageId, planBlockId, request, null);

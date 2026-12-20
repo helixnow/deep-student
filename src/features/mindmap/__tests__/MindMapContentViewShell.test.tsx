@@ -15,6 +15,7 @@ import type { MindMapMasterySummary } from '../interop/mindmapCardProjection';
 const {
   selectionToChatMock,
   dispatchAppEventMock,
+  createResourceMock,
   notifyMock,
   loadMasteryMock,
   lastMindMapViewProps,
@@ -29,6 +30,7 @@ const {
     selectionToChatMock: vi.fn(async () => ({ success: true })),
     dispatchAppEventMock: vi.fn(),
     notifyMock: vi.fn(),
+    createResourceMock: vi.fn(async () => ({ ok: true, value: { id: "mm-imported" } })),
     loadMasteryMock: vi.fn(async (): Promise<MindMapMasterySummary> => ({})),
     lastMindMapViewProps: {
       current: null as Record<string, unknown> | null,
@@ -75,6 +77,7 @@ vi.mock('@/components/UnifiedNotification', () => ({
 vi.mock('@/dstu', () => ({
   dstu: {
     watch: () => () => {},
+    create: createResourceMock,
   },
 }));
 
@@ -215,6 +218,7 @@ vi.mock('../api/mindmapApi', async (importOriginal) => {
     getMindMap: vi.fn(async (id: string) => ({
       id,
       name: '数据结构总览',
+      title: id === 'mm-target' ? 'New Mind Map' : '数据结构总览',
       path: `/mindmaps/${id}.json`,
       createdAt: '2026-11-21T00:00:00.000Z',
       updatedAt: '2026-11-21T00:00:00.000Z',
@@ -312,6 +316,7 @@ describe('MindMapContentView shell modules', () => {
     selectionToChatMock.mockReset().mockResolvedValue({ success: true });
     dispatchAppEventMock.mockReset();
     notifyMock.mockReset();
+    createResourceMock.mockClear();
     loadMasteryMock.mockReset().mockResolvedValue({});
     lastMindMapViewProps.current = null;
     useMobileScreenMock.mockReset().mockReturnValue(false);
@@ -1119,6 +1124,36 @@ describe('MindMapContentView shell modules', () => {
       await waitFor(() => {
         expect(loadMasteryMock).toHaveBeenCalledTimes(5);
       });
+    });
+
+    it.each(['cancel', 'createNew', 'replaceCurrent'])('confirms %s for a saved document and preserves its file name', async (choice) => {
+      const { updateMindMap } = await import('../api/mindmapApi');
+      vi.mocked(updateMindMap).mockClear();
+      const onReady = vi.fn();
+      render(<MindMapContentView resourceId="mm-target" isActive onReady={onReady} />);
+      await waitFor(() => expect(onReady).toHaveBeenCalled());
+      fireEvent.click(screen.getByTestId('mm-more-menu-trigger'));
+      fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-io'));
+      fireEvent.click(screen.getByTestId('mm-import-toggle'));
+      const input = screen.getByTestId('mm-webui-import-input') as HTMLInputElement;
+      const pick = vi.spyOn(input, 'click');
+      fireEvent.click(await screen.findByText(choice === 'cancel' ? 'common:cancel' : `mindmap:import.${choice}`));
+      if (choice === 'cancel') {
+        expect(pick).not.toHaveBeenCalled();
+      } else {
+        expect(pick).toHaveBeenCalledTimes(1);
+        const file = new File(['# Physics'], 'physics.md', { type: 'text/markdown' });
+        Object.defineProperty(file, 'text', { value: async () => '# Physics' });
+        fireEvent.change(input, { target: { files: [file] } });
+        await waitFor(() => expect(notifyMock).toHaveBeenCalledWith('success', expect.any(String)));
+      }
+      if (choice === 'replaceCurrent') {
+        expect(updateMindMap).toHaveBeenCalledWith('mm-target', expect.objectContaining({ content: expect.stringContaining('Physics') }));
+        expect(vi.mocked(updateMindMap).mock.calls[0]![1]).not.toHaveProperty('title');
+      } else {
+        expect(updateMindMap).not.toHaveBeenCalled();
+      }
+      expect(createResourceMock).toHaveBeenCalledTimes(choice === 'createNew' ? 1 : 0);
     });
 
     it('provides a WebUI file input fallback for import and reports both success and invalid-file errors via toast (W8B-03)', async () => {

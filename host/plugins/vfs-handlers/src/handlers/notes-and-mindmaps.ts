@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { CommandError } from '../../../../kernel/api.ts';
-import type { VfsDatabase } from '../../../vfs/api.ts';
+import { emitDstuWatchEvent, mindmapToDstuNode, updatedEvent, type VfsDatabase } from '../../../vfs/api.ts';
 import type { JsonValue } from '../../../vfs-repos/api.ts';
 import * as mindmaps from '../mindmaps.ts';
 import * as notes from '../notes.ts';
@@ -92,7 +92,14 @@ export function registerNotesAndMindmapsHandlers(
     const rec = assertObjectRecord(args, 'args');
     assertRequiredString(rec.mindmapId, 'mindmapId');
     assertObjectRecord(rec.params, 'params');
-    return mindmaps.update(mindmapDeps, args.mindmapId, args.params);
+    const updated = mindmaps.update(mindmapDeps, args.mindmapId, args.params);
+    if (args.params.title != null && updated.title === args.params.title) {
+      const node = mindmapToDstuNode(updated);
+      emitDstuWatchEvent({
+        database, log: ctx.logger, emit: (name, payload) => ctx.backendEvents.emit(name, payload),
+      }, updatedEvent(node.path, node));
+    }
+    return updated;
   });
   ctx.commands.register<{ mindmapId: string }>('vfs_delete_mindmap', (args) => {
     const rec = assertObjectRecord(args, 'args');

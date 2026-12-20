@@ -12,6 +12,9 @@ export type {
 } from '../../../contracts/ipc/generated/L16-anki.ts';
 export type { AnkiCard } from '../../../contracts/ipc/generated/_shared.ts';
 export { ankiCardFieldPlainText, readableAnkiBack } from './src/card-field-text.ts';
+export { ANKI_MEDIA_MAX_BYTES, distinctAnkiMediaName, syncedAnkiMediaPath } from './src/files.ts';
+export { replaceApkgMedia } from './src/apkg-import-media.ts';
+export { isUntrustedImportProtocolField } from './src/apkg-import-mapping.ts';
 export type {
   PreferenceStore, PreferenceEntry, PreferenceTimestamp, SessionObservation, ConsolidateOutcome,
 } from './src/preference-memory.ts';
@@ -575,10 +578,9 @@ export interface AnkiService {
     availableTemplates: readonly string[],
     maxTokens: number,
   ): string;
-  /**
-   * D1 owner seam for L17 insight SRS projection (`dstu-research/src/insight/jobs.rs:651-656`).
-   * `conn` is the caller's `mistakes` connection; one autocommit statement, no new transaction.
-   */
+  /** Check ownership and deletion before the worker creates or refreshes a projection. */
+  canProjectInsightWithConn(conn: SqlExecutor, sourceId: string, allowCreate: boolean): boolean;
+  /** Tombstone the owned projection and its unshared task on the caller's connection. */
   tombstoneInsightProjectionCardWithConn(conn: SqlExecutor, cardId: string, now: string): void;
   /** `jobs.rs:685-703`: synthetic `document_tasks` upsert on the caller's connection. */
   upsertInsightProjectionTaskWithConn(conn: SqlExecutor, task: InsightProjectionTaskUpsert): void;

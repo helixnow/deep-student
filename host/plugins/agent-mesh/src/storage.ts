@@ -37,6 +37,14 @@ const AGENT_MESH_PROFILE: ConnectionProfile = Object.freeze({
   busyTimeoutMs: 5_000,
 });
 
+// Two successive profile edits may share a wall-clock millisecond. Keep the existing
+// update time distinct so a queued turn cannot resume through a replaced configuration.
+function nextCliUpdatedAt(previous?: string): string {
+  const last = previous ? Date.parse(previous) : NaN;
+  const now = Date.now();
+  return new Date(last >= now ? last + 1 : now).toISOString();
+}
+
 export interface AgentMeshStorageOptions {
   /** Directory containing `agent-mesh.db`, or omit when `inMemory: true` / `dbPath` is supplied. */
   appDataDir?: string;
@@ -153,6 +161,10 @@ export class AgentMeshStorage {
 
   listThreadsBySession(chatSessionId: string): MeshThreadRecord[] {
     return this.repo.listThreadsBySession(chatSessionId);
+  }
+
+  findLatestThreadForRoster(chatSessionId: string, rosterName: string): MeshThreadRecord | null {
+    return this.repo.findLatestThreadForRoster(chatSessionId, rosterName);
   }
 
   findLatestThreadForAgent(
@@ -452,7 +464,7 @@ export class AgentMeshStorage {
       throw new Error('AGENT_MESH_INVALID_TEMPLATE: name and command are required');
     }
     const id = input.id?.trim() || `tpl_${randomUUID()}`;
-    const updatedAt = new Date().toISOString();
+    const updatedAt = nextCliUpdatedAt(this.getCustomTemplate(id)?.updatedAt);
     this.repo.upsertCustomTemplateRow({
       id,
       name: cleanName,
@@ -499,7 +511,7 @@ export class AgentMeshStorage {
       return null;
     }
 
-    const updatedAt = new Date().toISOString();
+    const updatedAt = nextCliUpdatedAt(this.getCliOverride(cleanId)?.updatedAt);
     this.repo.upsertCliOverrideRow({
       agentId: cleanId,
       executablePath: cleanPath || null,

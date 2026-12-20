@@ -3,17 +3,16 @@ import { fs } from '../src/local-runtime.ts';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from '../../../platform/util/path.ts';
 import { toRfc3339 } from '../../../platform/time/index.ts';
 import { ioMessage } from '../../../platform/paths/io-error.ts';
-import { isCloudRateLimited, SYNC_E2EE_PLAINTEXT_LEGACY_REJECTED_CODE, type CloudStorage } from '../../sync-providers/api.ts';
-import { adaptTombstoneStorage } from '../../sync-support/api.ts';
+import { calculateFileHash, isCloudRateLimited, SYNC_E2EE_PLAINTEXT_LEGACY_REJECTED_CODE, type CloudStorage } from '../../sync-providers/api.ts';
+import { adaptTombstoneStorage, type BlobTombstones } from '../../sync-support/api.ts';
 import type { AsyncTombstoneReader } from './tombstone-needs.ts';
 import { blobRelativePathProblem, parseBlobManifest } from './file-manifest.ts';
-import type { BlobEntry, FileManifest } from './unsynced-classification.ts';
+import { mergeBlobManifests, type BlobEntry, type FileManifest } from './unsynced-classification.ts';
 import { stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
 import { SyncError } from './errors.ts';
 import { putAndReread } from './manifest-upload.ts';
 import { validateRemoteFormat, type ValidateRemoteFormatOptions } from './remote-format.ts';
-import { timestampAfter, compareFileText } from './workspace-manifest.ts';
-import { encryptUploadObject, downloadFileObject, putFileAndVerifySize, ensureFileUploadEncryptionPolicy } from './file-transfer.ts';
+import { prepareFileUpload, downloadFileObject, putFileAndVerifySize, ensureFileUploadEncryptionPolicy } from './file-transfer.ts';
 import type { FilePayloadCodec } from './payload.ts';
 import type { FileSyncDirection, FileTransferProgress } from './workspace-sync.ts';
 import type { SyncLogger } from './log.ts';
@@ -41,7 +40,7 @@ export async function publishBlobManifest(storage: CloudStorage, manifest: FileM
   } catch (error) { throw new SyncError(`Database error: 序列化blob清单失败: ${message(error)}`); }
   await putAndReread(storage, `${PREFIX}/${globalThis.crypto.randomUUID()}.json`, await options.codec.encode(bytes), '文件级blob清单');
 }
-export async function downloadBlobsManifest(storage: CloudStorage, options: BlobSyncOptions): Promise<FileManifest<BlobEntry>> {
+export async function downloadBlobsManifest(storage: CloudStorage, options: BlobSyncOptions, knownDeletions?: BlobTombstones): Promise<FileManifest<BlobEntry>> {
   const manifests: FileManifest<BlobEntry>[] = [];
   let bytes;
   try { bytes = await storage.get('data_governance/blobs_manifest.json'); }
@@ -64,33 +63,24 @@ export async function downloadBlobsManifest(storage: CloudStorage, options: Blob
     try { manifests.push(parseBlobManifest(decoded)); }
     catch (error) { throw new SyncError(`Database error: 解析 blob 清单 ${file.key} 失败: ${message(error)}`); }
   }
-  const merged: FileManifest<BlobEntry> = { entries: new Map(), updated_at: '' };
-  for (const manifest of manifests) {
-    if (compareFileText(manifest.updated_at, merged.updated_at) > 0) merged.updated_at = manifest.updated_at;
-    for (const [hash, entry] of manifest.entries) {
-      const current = merged.entries.get(hash);
-      const replace = current === undefined || (current.cipher_sha256 === null && entry.cipher_sha256 !== null) ||
-        ((current.cipher_sha256 === null) === (entry.cipher_sha256 === null) && timestampAfter(entry.updated_at, current.updated_at));
-      if (replace) merged.entries.set(hash, entry);
-    }
-  }
-  const deleted = await options.tombstones.downloadBlobTombstones(adaptTombstoneStorage(storage), options.codec);
-  for (const [hash, tombstone] of Object.entries(deleted.entries)) {
-    const entry = merged.entries.get(hash);
-    if (entry && !timestampAfter(entry.updated_at, tombstone.deleted_at)) merged.entries.delete(hash);
-  }
-  return merged;
+  const deleted = knownDeletions ?? await options.tombstones.downloadBlobTombstones(adaptTombstoneStorage(storage), options.codec);
+  return mergeBlobManifests(manifests, deleted.entries);
 }
-function scanBlobs(dir: string, result: Map<string, string>): void {
+function scanBlobs(root: string, dir: string, result: Map<string, string>): void {
   let entries;
   try { entries = fs.readdirSync(dir); }
   catch (error) { throw new SyncError(`Database error: 读取 blobs 目录失败: ${ioMessage(error)}`); }
   for (const entry of entries) {
     const path = join(dir, entry);
     let meta;
-    try { meta = fs.statSync(path); } catch { continue; }
-    if (meta.isDirectory()) scanBlobs(path, result);
-    else if (meta.isFile() && extname(path) !== '.tmp') result.set(basename(path, extname(path)), path);
+    try { meta = fs.lstatSync(path); }
+    catch (error) { throw new SyncError(`Database error: 读取 blob 元数据失败: ${ioMessage(error)}`); }
+    if (meta.isSymbolicLink()) continue;
+    if (meta.isDirectory() && dir === root && /^[a-f0-9]{2}$/u.test(entry)) scanBlobs(root, path, result);
+    if (!meta.isFile()) continue;
+    const hash = basename(path, extname(path));
+    const rel = relative(root, path).split(sep).join('/');
+    if (blobRelativePathProblem(hash, rel) === null) result.set(hash, path);
   }
 }
 function size(path: string): bigint {
@@ -98,11 +88,6 @@ function size(path: string): bigint {
 }
 function mtime(path: string): string {
   try { return toRfc3339(fs.statBigSync(path).mtimeNs); } catch { return toRfc3339(); }
-}
-function discard(path: string): void {
-  try { fs.rmSync(path, { force: true }); }
-  catch { // boundary-allow empty-catch: mod.rs:11375,11400 ignore failed target removal before retry.
-  }
 }
 /** Local target for a cloud blob entry, or the reason it is refused; nothing on disk is created here. */
 // RUST-FIX(RF-W32-blob-relative-path-traversal): Rust mkdirs and downloads to blobs_dir.join(relative_path) without a containment or symlink check.
@@ -124,31 +109,57 @@ function downloadTarget(root: string, hash: string, relativePath: string): { des
 export async function syncVfsBlobs(
   storage: CloudStorage, root: string, direction: FileSyncDirection, options: BlobSyncOptions,
   progress?: FileTransferProgress | null, excluded: ReadonlySet<string> = new Set(), resurrection: ReadonlyMap<string, string> = new Map(),
+  loaded?: FileManifest<BlobEntry>,
 ): Promise<FileSyncOutcome> {
   const outcome: FileSyncOutcome = { uploaded: 0, downloaded: 0, upload_failures: [], download_failures: [] };
-  if (!fs.existsSync(root)) return outcome;
-  const cloud = await downloadBlobsManifest(storage, options);
+  const hasRoot = fs.existsSync(root);
+  if (!hasRoot && direction === 'Upload' && !resurrection.size) return outcome;
+  if (hasRoot && fs.lstatSync(root).isSymbolicLink()) throw new SyncError('Database error: 拒绝同步符号链接指向的 blobs 目录');
+  const cloud = loaded ?? await downloadBlobsManifest(storage, options);
   for (const hash of excluded) cloud.entries.delete(hash);
-  const local = new Map<string, string>(); scanBlobs(root, local);
+  const local = new Map<string, string>();
+  if (hasRoot) scanBlobs(root, root, local);
   const next: FileManifest<BlobEntry> = { updated_at: cloud.updated_at, entries: new Map(cloud.entries) };
   const { codec, logger } = options;
+  for (const hash of resurrection.keys()) {
+    if (!local.has(hash) && !cloud.entries.has(hash)) {
+      logger.error(`[sync] 附件仍有本地引用，但云端已删除且本机缺少原件: ${hash}`);
+      if (direction === 'Download') outcome.download_failures.push(hash);
+      else outcome.upload_failures.push(hash);
+    }
+  }
   if (direction !== 'Download') {
     await ensureFileUploadEncryptionPolicy(storage, codec.encrypted);
+    // A previous scan may predate the writer lease. Unlike asset objects, a
+    // blob's path is shared across encryptions. Never replace another device's
+    // published ciphertext with a new encoding under that same path.
+    let beforeUpload: FileManifest<BlobEntry> | undefined;
     for (const [hash, path] of local) {
+      if (excluded.has(hash)) continue;
       const entry = cloud.entries.get(hash);
       if (entry && !(codec.encrypted && entry.cipher_sha256 === null)) continue;
+      if (codec.encrypted && loaded) {
+        beforeUpload ??= await downloadBlobsManifest(storage, options);
+        const published = beforeUpload.entries.get(hash);
+        if (published?.cipher_sha256) {
+          cloud.entries.set(hash, published);
+          next.entries.set(hash, published);
+          continue;
+        }
+      }
       const rel = relative(root, path).replaceAll('\\', '/'), key = `data_governance/blobs/${rel}`;
       const plainSize = size(path), updated = resurrection.get(hash) ?? mtime(path);
-      let encrypted;
-      try { encrypted = await encryptUploadObject(path, codec); }
-      catch (error) { logger.error(`[sync] blob 加密失败: ${hash}: ${message(error)}`); outcome.upload_failures.push(hash); continue; }
+      let upload;
+      try { upload = await prepareFileUpload(path, hash, plainSize, codec); }
+      catch (error) { logger.error(`[sync] blob 上传准备失败: ${hash}: ${message(error)}`); outcome.upload_failures.push(hash); continue; }
       let last = '', ok = false;
       try {
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
-            await putFileAndVerifySize(storage, key, encrypted?.path ?? path, encrypted?.size ?? plainSize,
-              progress ? (done, total) => progress(`VFS blob ${hash}`, done, total) : null, 'VFS blob', options.isCancelled, logger);
-            next.entries.set(hash, { relative_path: rel, size: plainSize, updated_at: updated, cipher_sha256: encrypted?.sha256 ?? null, cipher_size: encrypted?.size ?? null });
+            await putFileAndVerifySize(storage, key, upload.path, upload.size,
+              progress ? (done, total) => progress(`VFS blob ${hash}`, done, total) : null, 'VFS blob', options.isCancelled, logger, upload.sha256);
+            next.entries.set(hash, { relative_path: rel, size: plainSize, updated_at: updated,
+              cipher_sha256: codec.encrypted ? upload.sha256 : null, cipher_size: codec.encrypted ? upload.size : null });
             outcome.uploaded++; ok = true; break;
           } catch (error) {
             last = message(error); if (isCloudRateLimited(last)) throw error;
@@ -156,18 +167,22 @@ export async function syncVfsBlobs(
           }
         }
         if (!ok) { logger.error(`[sync] blob 上传最终失败: ${hash}: ${last}`); outcome.upload_failures.push(hash); }
-      } finally { await encrypted?.dispose(); }
+      } finally { await upload.dispose(); }
     }
   }
   if (direction !== 'Upload') {
     for (const [hash, entry] of cloud.entries) {
-      if (local.has(hash)) continue;
       const target = downloadTarget(root, hash, entry.relative_path);
       if ('problem' in target) {
         logger.error(`[sync] 拒绝下载 blob（清单路径不安全）: ${hash}: ${JSON.stringify(entry.relative_path)}: ${target.problem}`);
         outcome.download_failures.push(hash); continue;
       }
       const { dest } = target, key = `data_governance/blobs/${entry.relative_path}`;
+      if (local.get(hash) === dest && (entry.size === 0n || size(dest) === entry.size)) {
+        // Explicit download also repairs same-length damage without rehashing
+        // the whole library on each background bidirectional run.
+        if (direction !== 'Download' || await calculateFileHash(dest) === hash) continue;
+      }
       try { fs.mkdirSync(dirname(dest), { recursive: true }); }
       catch { // boundary-allow empty-catch: mod.rs:11330 ignores directory creation; transfer reports write error.
       }
@@ -179,17 +194,10 @@ export async function syncVfsBlobs(
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           await downloadFileObject(storage, key, dest, hash, entry.cipher_sha256, codec, options.isCancelled,
-            progress ? (done, total) => progress(`VFS blob ${hash}`, done, total) : null, `VFS blob ${hash}`);
+            progress ? (done, total) => progress(`VFS blob ${hash}`, done, total) : null, `VFS blob ${hash}`, entry.size, undefined, entry.updated_at);
         } catch (error) {
           last = message(error); if (isCloudRateLimited(last)) throw error;
-          discard(dest);
           if (attempt < 2) { logger.warn(`[sync] blob 下载重试 ${attempt + 1}/3: ${hash}: ${last}`); await sleep(500 * 2 ** attempt); }
-          continue;
-        }
-        const actual = size(dest);
-        if (entry.size > 0n && actual !== entry.size) {
-          last = `blob 大小不匹配: 期望 ${entry.size} 字节, 实际 ${actual} 字节`; discard(dest);
-          if (attempt < 2) { logger.warn(`[sync] blob 大小校验失败，重试 ${attempt + 1}/3: ${hash}: ${last}`); await sleep(500 * 2 ** attempt); }
           continue;
         }
         outcome.downloaded++; ok = true; break;
@@ -199,13 +207,9 @@ export async function syncVfsBlobs(
   }
   if (outcome.uploaded > 0 || outcome.downloaded > 0) logger.info(`[sync] blob 同步: 上传 ${outcome.uploaded}, 下载 ${outcome.downloaded}, 上传失败 ${outcome.upload_failures.length}, 下载失败 ${outcome.download_failures.length}`);
   if (outcome.uploaded > 0) {
-    let merged;
-    try { merged = await downloadBlobsManifest(storage, options); }
-    catch (error) {
-      if (isCloudRateLimited(message(error))) throw error;
-      logger.warn(`[sync] 写前刷新 blob 清单失败，退回本地视图: ${message(error)}`); merged = { entries: new Map(cloud.entries), updated_at: cloud.updated_at };
-    }
+    const merged = await downloadBlobsManifest(storage, options);
     for (const [hash, entry] of next.entries) {
+      if (cloud.entries.get(hash) === entry) continue;
       const current = merged.entries.get(hash);
       if (!current || (current.cipher_sha256 === null && entry.cipher_sha256 !== null)) merged.entries.set(hash, { ...entry });
     }

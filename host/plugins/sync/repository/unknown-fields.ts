@@ -12,6 +12,10 @@ function isEnvelope(value: DbJson | undefined): value is VersionedUnknownField &
   return isJsonObject(value) && Object.hasOwn(value, 'value') && typeof value.hlc === 'string' && typeof value.dev === 'string';
 }
 
+export function hasStoredUnknownFields(db: SqlExecutor): boolean {
+  return tableExists(db, '__sync_unknown_fields') && Boolean(db.get('SELECT 1 FROM __sync_unknown_fields LIMIT 1'));
+}
+
 export function readStoredUnknownFields(db: SqlExecutor, table: string, id: string, prune = false): Record<string, DbJson> {
   if (!tableExists(db, '__sync_unknown_fields')) return {};
   const ids = syncMetadataRecordIds(table, id);

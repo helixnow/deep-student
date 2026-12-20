@@ -90,3 +90,8 @@ export function prefersReducedMotion(): boolean {
 export function motionSafe(transition: Transition): Transition {
   return prefersReducedMotion() ? transitionInstant : transition;
 }
+
+/** Respect the OS preference even in scrollers with smooth CSS defaults. */
+export function preferredScrollBehavior(): ScrollBehavior {
+  return prefersReducedMotion() ? 'instant' : 'smooth';
+}

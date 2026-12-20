@@ -1,15 +1,17 @@
 /**
  * L16 owner seam for the insight SRS projection (L17 caller).
  *
- * SQL is copied verbatim from `dstu-research/src/insight/jobs.rs:651-729`.
- * Each function is one Rust statement group on the caller's connection; no
- * transaction is opened here because Rust runs them as separate autocommit
- * statements on `mconn`.
+ * Based on `dstu-research/src/insight/jobs.rs:651-729`. The worker guards
+ * automatic refresh and writes the task and card in one transaction.
  */
 import { defineQuery, type SqlExecutor } from '../../../platform/storage/api.ts';
 
 const tombstoneCardQuery = defineQuery<[string, string], void>(
-  'UPDATE anki_cards SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1',
+  `UPDATE anki_cards SET deleted_at = ?2, updated_at = ?2
+   WHERE id = ?1 AND deleted_at IS NULL AND source_type = 'inspiration'
+     AND id = 'ac_insight_' || source_id AND task_id = 'task_insight_' || source_id
+     AND EXISTS (SELECT 1 FROM document_tasks t WHERE t.id = anki_cards.task_id
+                 AND t.document_id = 'insight:' || anki_cards.source_id)`,
   { name: 'anki.insightProjection.tombstone' });
 
 const upsertTaskQuery = defineQuery<[string, string, string, string, string], void>(
@@ -20,6 +22,7 @@ const upsertTaskQuery = defineQuery<[string, string, string, string, string], vo
    ON CONFLICT(id) DO UPDATE SET
      original_document_name = excluded.original_document_name,
      content_segment = excluded.content_segment,
+     deleted_at = NULL,
      updated_at = excluded.updated_at`,
   { name: 'anki.insightProjection.task.upsert' });
 
@@ -56,9 +59,29 @@ export interface InsightProjectionCardWrite {
   readonly now: string;
 }
 
-/** `jobs.rs:651-656`：源卡不存在时的投影卡墓碑。 */
+/** An automatic edit can only refresh a live projection. A task without
+ * its card may be the residue of a user's explicit library deletion. */
+export function canProjectInsightWithConn(conn: SqlExecutor, sourceId: string, allowCreate: boolean): boolean {
+  const taskId = `task_insight_${sourceId}`;
+  const task = conn.get<{ document_id: string; deleted_at: string | null }>(
+    'SELECT document_id, deleted_at FROM document_tasks WHERE id=?1', [taskId]);
+  const card = conn.get<{ source_type: string; source_id: string; task_id: string; deleted_at: string | null }>(
+    'SELECT source_type, source_id, task_id, deleted_at FROM anki_cards WHERE id=?1', [`ac_insight_${sourceId}`]);
+  if (!task && !card) return allowCreate;
+  return task?.document_id === `insight:${sourceId}` && task.deleted_at === null
+    && card?.source_type === 'inspiration' && card.source_id === sourceId && card.task_id === taskId && card.deleted_at === null;
+}
+
+/** Retain the schedule, reviews and any task shared with another card. */
 export function tombstoneInsightProjectionCardWithConn(conn: SqlExecutor, cardId: string, now: string): void {
   conn.run(tombstoneCardQuery, [cardId, now]);
+  if (!cardId.startsWith('ac_insight_')) return;
+  const source = cardId.slice('ac_insight_'.length);
+  conn.run(`UPDATE document_tasks SET deleted_at=?1, updated_at=?1
+    WHERE id=?2 AND document_id=?3 AND deleted_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM anki_cards c WHERE c.task_id=document_tasks.id
+        AND (c.id<>?4 OR c.deleted_at IS NULL OR c.source_type IS NOT 'inspiration' OR c.source_id IS NOT ?5))`,
+    [now, `task_insight_${source}`, `insight:${source}`, cardId, source]);
 }
 
 /** `jobs.rs:685-703`：合成任务行 upsert。 */

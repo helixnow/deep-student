@@ -1,16 +1,52 @@
 /** `SyncManager::detect_change_log_gaps` (mod.rs:1572): remote read-only preflight. */
 import type { CloudStorage } from '../../sync-providers/api.ts';
+import { deviceIdShortHash } from '../../sync-providers/api.ts';
+import type { SyncStateStore } from '../../sync-support/api.ts';
 import { rustTrim, decodeUtf8Strict } from '../../../platform/util/index.ts';
 import { isJsonObject, parseJsonLossless } from '../../../platform/util/lossless-json.ts';
 import { SyncError } from './errors.ts';
-import { validateRemoteFormat, type ValidateRemoteFormatOptions } from './remote-format.ts';
+import { CURRENT_FORMAT_VERSION, MIN_COMPATIBLE_FORMAT_VERSION, validateRemoteFormat, type ValidateRemoteFormatOptions } from './remote-format.ts';
 import { readDeviceManifests } from './remote-manifest.ts';
 import {
   changeSequenceInventory, listAllChangeKeys, normalizeVersionToSeconds,
-  parseVersionFromKey, sequenceGaps, type ChangeLogGap,
+  parseChangeKey, parseVersionFromKey, pathIdMatchesDevice, sequenceGaps, type ChangeLogGap,
 } from './change-keys.ts';
 
 export const INSTANCE_KEY = 'data_governance/instance.json';
+
+/** Upload-only sync must not retire a file that an unseen peer record may still use.
+ * A failed manifest PUT can leave a readable shard past the published high-water mark. */
+export async function hasUnappliedRemoteChanges(
+  storage: CloudStorage, options: ValidateRemoteFormatOptions, state: SyncStateStore,
+): Promise<boolean> {
+  const instance = await readRemoteInstanceId(storage, true);
+  if (!instance) return true;
+  const cursors = state.cursors(instance);
+  const manifests = await readDeviceManifests(storage, options);
+  const unseen = (device: string, seq: bigint) =>
+    seq > (cursors.get(device) ?? 0n) && seq > (cursors.get(deviceIdShortHash(device)) ?? 0n);
+  for (const [device, manifest] of manifests) {
+    if (!pathIdMatchesDevice(device, options.deviceId) && unseen(device, BigInt(manifest.published_max_seq))) return true;
+  }
+  const keys = await listAllChangeKeys(storage);
+  for (const key of keys) {
+    const entry = parseChangeKey(key);
+    if (!entry) {
+      // Provider scratch objects are outside both change formats. An invalid
+      // JSON shard name, however, cannot prove that its contents were applied.
+      if (key.endsWith('.json') || key.endsWith('.json.zst')) return true;
+      continue;
+    }
+    if (entry.kind === 'legacy' && !pathIdMatchesDevice(entry.deviceId, options.deviceId)
+        && !state.isLegacyProcessed(instance, key)) return true;
+  }
+  for (const [device, sequences] of changeSequenceInventory(keys, manifests, options.deviceId)) {
+    // The downloader rejects a fork even below its current cursor: it cannot
+    // tell which of two objects at the same sequence was acknowledged.
+    if (new Set(sequences).size !== sequences.length || sequences.some(seq => unseen(device, seq))) return true;
+  }
+  return false;
+}
 
 /** L20b owns persistence; the engine only binds the instance and reads cursors. */
 export interface SyncCursorStore {
@@ -27,12 +63,7 @@ export interface ChangeLogAvailability {
 
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
-export async function detectChangeLogGaps(
-  storage: CloudStorage,
-  options: ValidateRemoteFormatOptions,
-  openState: () => SyncCursorStore,
-): Promise<ChangeLogAvailability> {
-  const format = await validateRemoteFormat(storage, false, options);
+export async function readRemoteInstanceId(storage: CloudStorage, requireKnownVersion = false): Promise<string | null> {
   let bytes: Uint8Array | null;
   try {
     bytes = await storage.get(INSTANCE_KEY);
@@ -51,8 +82,23 @@ export async function detectChangeLogGaps(
     if (typeof id !== 'string' || rustTrim(id) === '') {
       throw new SyncError('Database error: 远端实例标识缺少 instance_id');
     }
+    if (requireKnownVersion && (!isJsonObject(value) || typeof value.format_version !== 'number'
+        || !Number.isInteger(value.format_version) || value.format_version < MIN_COMPATIBLE_FORMAT_VERSION
+        || value.format_version > CURRENT_FORMAT_VERSION)) {
+      throw new SyncError('无法验证云端同步实例的格式版本。');
+    }
     instanceId = rustTrim(id);
   }
+  return instanceId;
+}
+
+export async function detectChangeLogGaps(
+  storage: CloudStorage,
+  options: ValidateRemoteFormatOptions,
+  openState: () => SyncCursorStore,
+): Promise<ChangeLogAvailability> {
+  const format = await validateRemoteFormat(storage, false, options);
+  const instanceId = await readRemoteInstanceId(storage);
   let cursors: ReadonlyMap<string, bigint> = new Map();
   if (instanceId !== null) {
     const store = openState();

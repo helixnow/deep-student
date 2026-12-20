@@ -126,6 +126,7 @@ export interface KnowledgeNavigateDetail {
 
 export interface LearningHubOpenResourceDetail {
   dstuPath: string;
+  returnTo?: 'flashcards';
 }
 
 export interface LearningHubOpenExamDetail {
@@ -163,6 +164,8 @@ export interface PrefillChatInputDetail {
 
 export interface ChatV2SetInputDetail {
   content: string;
+  /** For a specific composer only. Generic prefill listeners must not redirect this draft. */
+  handoff?: { sessionId: string; messageId: string; agentHandle: string };
   autoSend?: boolean;
 }
 

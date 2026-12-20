@@ -1,6 +1,6 @@
 import React, { useLayoutEffect } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { cleanup, render } from '@testing-library/react';
+import { cleanup, fireEvent, render } from '@testing-library/react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -26,6 +26,29 @@ import type { WorkspaceTab } from '../workspaceTreeModel';
 
 describe('WorkspacePane immediate active tab mount & render-paused CSS', () => {
   afterEach(() => cleanup());
+
+  it('keeps all five launch actions and shows the recent file name only once', () => {
+    const launch = [vi.fn(), vi.fn(), vi.fn(), vi.fn(), vi.fn()];
+    const onOpenRecent = vi.fn();
+    const recent = { type: 'note' as const, id: 'n1', name: '光合作用', path: '/n1', sourceId: 'n1', createdAt: 1, updatedAt: 2 };
+    const panel = render(<WorkspacePane
+      paneId="main" tabs={[]} activeKey={null} workspaceActive windowId="mock"
+      onActivate={vi.fn()} onTitleChange={vi.fn()} onSaveStateChange={vi.fn()}
+      onCreateNote={launch[0]} onCreateMindmap={launch[1]} onOpenSearch={launch[2]}
+      onImport={launch[3]} onAskAgent={launch[4]}
+      recentResources={[recent]} onOpenRecent={onOpenRecent}
+    />);
+    const actions = panel.getByRole('group');
+    const buttons = actions.querySelectorAll('button');
+    expect(buttons).toHaveLength(5);
+    buttons.forEach((button, index) => {
+      fireEvent.click(button);
+      expect(launch[index]).toHaveBeenCalledOnce();
+    });
+    expect(actions.querySelectorAll('kbd')).toHaveLength(2);
+    fireEvent.click(panel.getByRole('button', { name: recent.name }));
+    expect(onOpenRecent).toHaveBeenCalledWith(recent);
+  });
 
   it('synchronously mounts active .notes-document-host on cold render and synchronously renders UnifiedAppPanel once lazy chunk resolves (before useEffect)', async () => {
     const tabs: WorkspaceTab[] = [

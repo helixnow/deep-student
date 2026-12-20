@@ -55,8 +55,12 @@ export type SettingsSectionTarget = {
   requestId: number;
 };
 
+export type StatsRange = '7' | '30' | '90';
+
 interface SettingsShellState {
   activeTab: string;
+  statsRange: StatsRange;
+  statsTrendRange: StatsRange;
   pendingTabChange: string | null;
   dataGovernanceTabTarget: DataGovernanceTabTarget | null;
   pendingSectionTarget: SettingsSectionTarget | null;
@@ -134,6 +138,8 @@ function normalizeSettingsTab(value: string): string {
 
 export const useSettingsShellStore = create<SettingsShellState>()((set, get) => ({
   activeTab: 'apis',
+  statsRange: '30',
+  statsTrendRange: '30',
   pendingTabChange: null,
   dataGovernanceTabTarget: null,
   pendingSectionTarget: null,

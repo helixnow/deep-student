@@ -9,6 +9,7 @@ import {
   MAX_ARCHIVE_UNCOMPRESSED_BYTES,
   archiveEntries,
   copyWithActualSizeBudget,
+  hasUnsealedDatabase,
   validateImportArchive,
 } from '../zip-policy.ts';
 import { precheckSealedPayloadPassword, unsealEncryptedSecrets } from './EncryptionStream.ts';
@@ -107,8 +108,26 @@ export async function extractEntryAtomically(
 export interface ImportOptions {
   password: string | null;
   skipExisting: boolean;
+  onLegacyPartialEncryption?: () => void;
+  onLegacyAnkiMediaMissing?: () => void;
   onProgress: (progress: ZipImportProgress) => void;
   isCancelled: () => boolean;
+}
+
+/** A previous run may have written a different revision with exactly the same byte length. */
+async function matchesArchivedEntry(io: ArchiveIo, path: string, entry: ZipEntry): Promise<boolean> {
+  const file = await io.files.openFile(path);
+  try {
+    if (file.size !== entry.size) return false;
+    let crc = 0;
+    for (let offset = 0; offset < file.size;) {
+      const bytes = await file.read(offset, Math.min(1 << 20, file.size - offset));
+      if (bytes.length === 0) return false;
+      crc = io.codec.crc32(bytes, crc);
+      offset += bytes.length;
+    }
+    return crc === entry.crc32;
+  } finally { await file.close(); }
 }
 
 export async function importBackupFromZip(
@@ -184,7 +203,7 @@ export async function importBackupFromZip(
             if (metadata.isSymbolicLink() || !metadata.isFile()) {
               throw new Error(`断点续传目标不是普通文件: ${outpath}`);
             }
-            if (metadata.size === entry.size) {
+            if (metadata.size === entry.size && await matchesArchivedEntry(io, outpath, entry.entry)) {
               skippedCount += 1;
               fileCount += 1;
               onProgress({
@@ -252,7 +271,10 @@ export async function importBackupFromZip(
         message: formatBackupProgressMessage(locale, 'zip.import.unsealed_verifying'),
       });
     }
-    await validateImportedBackupDir(ctx, targetDir, unsealed);
+    const { legacyAnkiMediaMissing } = await validateImportedBackupDir(ctx, targetDir, unsealed);
+    if (isCancelled()) throw zipCancelled('导入');
+    if (unsealed && hasUnsealedDatabase(entries)) options.onLegacyPartialEncryption?.();
+    if (legacyAnkiMediaMissing) options.onLegacyAnkiMediaMissing?.();
 
     onProgress({
       phase: 'verify',

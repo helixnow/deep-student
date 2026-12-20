@@ -6,6 +6,7 @@
  * 隔离：桌面入口 `index.ts` 注入 `agent-workspace/api.ts` 的实现，移动端入口 `mobile.ts` 不注入——
  * 缺省端口对本地 shell 调用 fail-closed（移动端也没有 `local_shell_execute` 执行器）。
  */
+import { isLocalShellExecuteTool } from '../../agent-workspace/portable.ts';
 import type { ChatV2Emitter } from '../../chat/api.ts';
 import type {
   ApprovalGateCall, LocalShellApprovalDeps, LocalShellApprovalResult,
@@ -20,9 +21,11 @@ export interface ChatPipelineApprovalRuntime {
 
 /** 缺省端口：没有本地文件系统（移动端 / 未注入）。 */
 const unavailable: ChatPipelineApprovalRuntime = {
-  resolveLocalShellApprovalArguments: () => ({
-    ok: false, error: 'windowless runtime: local shell approval binding requires a local filesystem',
-  }),
+  resolveLocalShellApprovalArguments(call) {
+    // 与桌面实现一致：只有本地终端调用需要绑定文件系统作用域。
+    if (!isLocalShellExecuteTool(call.name, call.arguments)) return { ok: true, value: null };
+    return { ok: false, error: 'windowless runtime: local shell approval binding requires a local filesystem' };
+  },
 };
 
 let active: ChatPipelineApprovalRuntime = unavailable;

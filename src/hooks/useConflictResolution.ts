@@ -6,7 +6,8 @@
  * 所有冲突解决统一走记录级 `data_governance_resolve_record_conflict`。
  */
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
+import type { SyncStatusResponse } from '@/types/dataGovernance';
 import {
   getSyncStatus as apiGetSyncStatus,
   detectConflicts as apiDetectConflicts,
@@ -58,22 +59,6 @@ interface SyncResultResponse {
   error_message: string | null;
 }
 
-/** 同步状态响应 */
-interface SyncStatusResponse {
-  has_pending_changes: boolean;
-  total_pending_changes: number;
-  total_synced_changes: number;
-  databases: Array<{
-    id: string;
-    has_change_log: boolean;
-    pending_changes: number;
-    synced_changes: number;
-    last_sync_at: string | null;
-  }>;
-  last_sync_at: string | null;
-  device_id: string;
-}
-
 // ============================================================================
 // 状态类型
 // ============================================================================
@@ -102,6 +87,7 @@ export interface ConflictResolutionState {
 // ============================================================================
 
 export function useConflictResolution() {
+  const syncStatusGeneration = useRef(0);
   const [state, setState] = useState<ConflictResolutionState>({
     isDetecting: false,
     isResolving: false,
@@ -117,9 +103,11 @@ export function useConflictResolution() {
    * 获取同步状态
    */
   const getSyncStatus = useCallback(async () => {
+    const generation = ++syncStatusGeneration.current;
     try {
       // 使用 API 层的函数，已经包含正确的插件前缀
-      const response = await apiGetSyncStatus() as unknown as SyncStatusResponse;
+      const response = await apiGetSyncStatus();
+      if (generation !== syncStatusGeneration.current) return response;
       setState((prev) => ({
         ...prev,
         syncStatus: response,
@@ -127,9 +115,11 @@ export function useConflictResolution() {
       }));
       return response;
     } catch (error: unknown) {
+      if (generation !== syncStatusGeneration.current) throw error;
       const errorMessage = error instanceof Error ? error.message : String(error);
       setState((prev) => ({
         ...prev,
+        syncStatus: null,
         error: errorMessage,
       }));
       throw error;

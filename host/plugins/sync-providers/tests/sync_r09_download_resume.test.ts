@@ -4,6 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { createBackupCrypto } from '../../../platform/secrets/backup-crypto.ts';
+import { releaseCloudTransfer } from '../../../platform/files/cloud-transfer.ts';
+import { stageCloudImport } from '../src/recover_object.ts';
+import { defaultLogSink } from '../src/logging.ts';
 import { RESUMABLE_DOWNLOAD_UNSUPPORTED } from '../src/traits.ts';
 import { CloudSyncManager } from '../src/sync_manager.ts';
 import { MemoryStorage, ResumableMemoryStorage } from './memory_storage.ts';
@@ -29,7 +32,7 @@ async function uploadFixture(
   manager: CloudSyncManager,
   dir: string,
   bytes: Uint8Array,
-): Promise<{ id: string }> {
+): Promise<{ id: string; checksum: string }> {
   const zipPath = join(dir, 'source.zip');
   await writeFile(zipPath, bytes);
   const result = await manager.upload(zipPath, 'r09-test', null);
@@ -41,6 +44,36 @@ function partialPath(dir: string, versionId: string): string {
 }
 
 describe('sync_r09_download_resume_tests.rs', () => {
+  it('resumes only the matching cloud object, leaving the previous ZIP and other partials untouched', async () => {
+    const storage = new ResumableMemoryStorage();
+    const manager = new CloudSyncManager(storage, 'device-reconnect', { backup });
+    const work = await tempDir();
+    const payload = fakeBackupBytes(4096);
+    const version = await uploadFixture(manager, work, payload);
+    const downloads = join(work, 'backups', 'cloud-downloads');
+    const userFile = (await manager.download(version.id, downloads)).localPath;
+    await writeFile(userFile, 'retained manual copy');
+    const legacy = partialPath(downloads, version.id);
+    const otherAccount = partialPath(downloads, `${version.id}.${'a'.repeat(64)}`);
+    await writeFile(legacy, 'old manual download');
+    await writeFile(otherAccount, 'different bytes under same id');
+    const retry = () => stageCloudImport(work, defaultLogSink(), (directory, destination) =>
+      manager.downloadWithProgress(version.id, directory, null, destination));
+    storage.failAfterBytes = 127;
+    await expect(retry()).rejects.toThrow(/中断/);
+    const part = partialPath(downloads, `${version.id}.${version.checksum}`);
+    expect((await stat(part)).size).toBe(127);
+    expect(await releaseCloudTransfer(work, part)).toBe(false);
+    const result = await retry();
+    expect(storage.resumeRequests).toEqual([0, 0, 127]);
+    expect(new Uint8Array(await readFile(result.localPath))).toEqual(payload);
+    expect(await releaseCloudTransfer(work, result.localPath)).toBe(true);
+    expect(await readFile(userFile, 'utf8')).toBe('retained manual copy');
+    expect(await readFile(legacy, 'utf8')).toBe('old manual download');
+    expect(await readFile(otherAccount, 'utf8')).toBe('different bytes under same id');
+    await expect(stat(result.localPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('interrupted_download_keeps_partial_then_resume_completes', async () => {
     const storage = new ResumableMemoryStorage();
     const manager = new CloudSyncManager(storage, 'device-r09', { backup });

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useCallback } from 'react';
-import { ArrowSquareOut, FolderSimple, ListChecks, MagnifyingGlass, Plus, SidebarSimple } from '@phosphor-icons/react';
+import { ArrowSquareOut, FolderSimple, ListChecks, ListDashes, MagnifyingGlass, Plus } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { shellIconButtonClassName } from '@/components/ui/buttonPrimitiveContract';
 import { useMobileHeader } from '@/components/layout';
@@ -247,6 +247,7 @@ export function useChatPageLayout(deps: UseChatPageLayoutDeps) {
         size="icon"
         iconOnly
         onClick={() => setSandboxInspectorOpen(!sandboxInspectorOpen, sandboxOwnerKey)}
+        aria-pressed={sandboxInspectorOpen}
         className={cn(
           shellIconButtonClassName,
           sandboxInspectorOpen && 'bg-primary/10 text-primary hover:bg-primary/15',
@@ -258,7 +259,7 @@ export function useChatPageLayout(deps: UseChatPageLayoutDeps) {
           ? t('workbench:sandbox.closeInspector', '收起检查器')
           : t('workbench:sandbox.openInspector', '打开检查器')}
       >
-        <SidebarSimple size={20} />
+        <ListDashes size={20} />
       </DsButton>
     ),
   } : mobileResourcePanelOpen ? (

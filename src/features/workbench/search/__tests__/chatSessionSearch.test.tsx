@@ -1,6 +1,7 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, renderHook, screen } from '@testing-library/react';
+import { openChatSession } from '../../apps/chat/newSession';
 import { AppsPanel } from '../../components/AppsPanel';
 import {
   closeAppsPanel,
@@ -112,6 +113,32 @@ describe('S4-12 Launcher & CommandPalette existing chat session search', () => {
       reason: 'command',
     });
     expect(isAppsPanelOpen()).toBe(false);
+  });
+
+  it('opens the chosen message and leaves space for other matching sessions', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd !== 'chat_v2_search_content') return [];
+      return [
+        { sessionId: 'sess_a', messageId: 'm17', sessionTitle: '讲义', snippet: '<mark>NADPH</mark> 提供还原力' },
+        { sessionId: 'sess_a', messageId: 'm17', sessionTitle: '讲义', snippet: '同一消息中的 NADPH' },
+        { sessionId: 'sess_a', messageId: 'm3', sessionTitle: '讲义', snippet: '光反应产生 NADPH' },
+        { sessionId: 'sess_b', messageId: 'm21', sessionTitle: '复习', snippet: '解释 NADPH' },
+      ];
+    });
+    vi.spyOn(workbenchBus, 'launch').mockReturnValue('win-chat-1');
+    render(<AppsPanel />);
+    act(() => openAppsPanel());
+    fireEvent.change(screen.getByTestId('wb-apps-search'), { target: { value: 'nadph' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(GLOBAL_SEARCH_DEBOUNCE_MS);
+    });
+    const rows = screen.getAllByTestId(/^wb-apps-chat-/);
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent('还原力');
+    expect(rows[1]).toHaveTextContent('复习');
+    expect(rows[2]).toHaveTextContent('光反应');
+    fireEvent.click(rows[2]);
+    expect(openChatSession).toHaveBeenCalledWith('sess_a', 'command', { messageId: 'm3', query: 'nadph' });
   });
 
   it('supports 1-char CJK custom session search in useResourceSearch while keeping dstu gated at 2 chars', async () => {

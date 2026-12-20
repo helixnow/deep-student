@@ -27,14 +27,9 @@ import {
   BookBookmark,
   CircleNotch,
   Columns,
-  Copy,
   DotsThree,
-  DownloadSimple,
-  Eraser,
   GearSix,
-  PencilSimple,
   Rows,
-  SpeakerHigh,
 } from '@phosphor-icons/react';
 import { useMobileSubviewChrome } from '@/components/layout/MobileSubviewChromeContext';
 import { useMobileHeader, useMobileHeaderContextSafe } from '@/components/layout/MobileHeaderContext';
@@ -196,7 +191,7 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
   }, [onOpenModelSettings]);
 
   const sourceCharCount = sourceText.length;
-  const targetCharCount = translatedText.length;
+  const targetCharCount = (isEditingTranslation ? editedTranslation : translatedText).length;
 
   const rootRef = useRef<HTMLDivElement>(null);
 
@@ -264,8 +259,6 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
     window.dispatchEvent(new CustomEvent('learning-hub:mobile-reset'));
   }, [useSettingsPage, showPromptEditor, setShowPromptEditor]);
 
-  const hasTranslatedContent = Boolean(translatedText.trim());
-  const hasSourceContent = Boolean(sourceText.trim());
 
   const mobileHeaderRightActions = useMemo(
     () => (
@@ -326,58 +319,13 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
           >
             {t('translation:sync_scroll')}
           </AppMenuItem>
-
-          {(hasTranslatedContent || (hasSourceContent && !isTranslating)) && (
-            <>
-              <AppMenuSeparator />
-              {hasTranslatedContent && (
-                <>
-                  <AppMenuItem icon={<Copy size={16} />} onClick={onCopyResult}>
-                    {t('translation:target_section.copy')}
-                  </AppMenuItem>
-                  <AppMenuItem icon={<SpeakerHigh size={16} />} onClick={onSpeak}>
-                    {isSpeaking
-                      ? t('translation:target_section.stop_listen')
-                      : t('translation:target_section.listen')}
-                  </AppMenuItem>
-                  {!isTranslating && !isEditingTranslation && (
-                    <AppMenuItem icon={<PencilSimple size={16} />} onClick={onEditTranslation}>
-                      {t('translation:target_section.edit')}
-                    </AppMenuItem>
-                  )}
-                  <AppMenuItem icon={<DownloadSimple size={16} />} onClick={onExportTranslation}>
-                    {t('translation:target_section.export')}
-                  </AppMenuItem>
-                </>
-              )}
-              {hasSourceContent && !isTranslating && (
-                <AppMenuItem
-                  icon={<Eraser size={16} />}
-                  destructive
-                  onClick={onClear}
-                >
-                  {t('translation:actions.clear')}
-                </AppMenuItem>
-              )}
-            </>
-          )}
         </AppMenuContent>
       </AppMenu>
     ),
     [
       formality,
-      hasSourceContent,
-      hasTranslatedContent,
       isAutoTranslate,
-      isEditingTranslation,
-      isSpeaking,
       isSyncScroll,
-      isTranslating,
-      onClear,
-      onCopyResult,
-      onEditTranslation,
-      onExportTranslation,
-      onSpeak,
       setFormality,
       setIsAutoTranslate,
       setIsSyncScroll,
@@ -525,7 +473,7 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
           languages={languageOptions}
           includeAuto
           detectedLanguage={detectedLang}
-          disabled={isTranslating}
+          disabled={isTranslating || isEditingTranslation}
           ariaLabel={t('translation:languages.source_lang')}
           dataTestId="translation-source-lang-select"
           className={cn('min-w-[6.75rem] flex-1 max-w-[11rem] md:flex-none', !isToolbarCompact && 'sm:max-w-[13rem]')}
@@ -553,7 +501,7 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
           value={tgtLang}
           onChange={setTgtLang}
           languages={languageOptions}
-          disabled={isTranslating}
+          disabled={isTranslating || isEditingTranslation}
           ariaLabel={t('translation:languages.target_lang')}
           dataTestId="translation-target-lang-select"
           className={cn('min-w-[6.75rem] flex-1 max-w-[11rem] md:flex-none', !isToolbarCompact && 'sm:max-w-[13rem]')}
@@ -676,10 +624,13 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
   // ========== 双栏面板 ==========
   const sourcePanelNode = (
     <SourcePanel
+      split={!effectiveStacked}
       sourceText={sourceText}
       setSourceText={setSourceText}
       sourceMaxChars={sourceMaxChars}
       isSourceOverLimit={isSourceOverLimit}
+      editingTarget={isEditingTranslation}
+      hasTranslation={Boolean(translatedText)}
       isTranslating={isTranslating}
       onFilesDropped={onFilesDropped}
       onClear={onClear}

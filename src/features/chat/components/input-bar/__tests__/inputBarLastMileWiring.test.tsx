@@ -143,17 +143,12 @@ describe('InputBar Last-Mile Wiring (Lane 1)', () => {
 
       expect(pillsBar).toHaveTextContent('24 行');
 
-      // Click expand on the first pill -> merges content back into input and removes that pill
+      // Expanding the first material preserves both materials in their original send order.
       const expandButtons = within(pillsBar).getAllByRole('button', { name: '展开' });
       expect(expandButtons).toHaveLength(2);
       fireEvent.click(expandButtons[0]);
 
-      expect(onInputChange).toHaveBeenCalledWith(`前缀说明\n${longCharsText}`);
-      expect(within(screen.getByTestId('large-paste-pills-bar')).getAllByRole('button', { name: '展开' })).toHaveLength(1);
-
-      // Click remove (×) on the remaining pill -> removes the bar completely
-      const removeButton = within(screen.getByTestId('large-paste-pills-bar')).getByText('×');
-      fireEvent.click(removeButton);
+      expect(onInputChange).toHaveBeenCalledWith([longCharsText, multiLineText, '前缀说明'].join('\n\n'));
       expect(screen.queryByTestId('large-paste-pills-bar')).not.toBeInTheDocument();
     });
 

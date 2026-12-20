@@ -810,6 +810,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
           ))}
         <div
           className="flex-1 min-h-0 flex flex-col relative"
+          aria-busy={isGrading}
           ref={ref}
           {...(headerInTabs && tabs.length > 1
             ? {
@@ -824,8 +825,6 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
           {isWaitingFirstChunk ? (
             <div
               data-testid="essay-grading-waiting-card"
-              role="status"
-              aria-live="polite"
               className="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 px-6 text-center select-none ui-rise-in motion-reduce:animate-none"
             >
               <CircleNotch size={20} className="animate-spin motion-reduce:animate-none text-primary" aria-hidden="true" />
@@ -838,7 +837,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
                   : t('essay_grading:progress.waiting_calm_hint')}
               </p>
               {waitingSeconds > 0 && (
-                <span className="rounded-full border border-border/40 bg-muted/30 px-2.5 py-0.5 font-mono text-2xs tabular-nums text-muted-foreground">
+                <span aria-hidden="true" className="rounded-full border border-border/40 bg-muted/30 px-2.5 py-0.5 font-mono text-2xs tabular-nums text-muted-foreground">
                   {t('essay_grading:progress.elapsed_seconds', { seconds: waitingSeconds })}
                 </span>
               )}

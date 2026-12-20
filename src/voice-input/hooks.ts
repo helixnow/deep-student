@@ -4,6 +4,7 @@ import type { TFunction } from 'i18next';
 
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
 import { useSettingsShellStore } from '@/stores/settingsShellStore';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
@@ -79,6 +80,8 @@ function retainGlobalVoiceInputListeners(): () => void {
 
     globalVoiceInputListenerCleanup?.();
     globalVoiceInputListenerCleanup = null;
+    // 最后一个输入栏退出后，不再有热键或按钮可以结束录音。
+    voiceInputController.handleWindowBlur();
   };
 }
 
@@ -209,6 +212,23 @@ function createNotificationBridge(t: TFunction) {
           action: {
             label: t('inputBar.voiceInput.openSettingsAction'),
             onClick: openModelSettings,
+          },
+        },
+        'target-changed': {
+          type: 'info',
+          title: t('inputBar.voiceInput.targetChangedTitle'),
+          message: t('inputBar.voiceInput.targetChangedMessage'),
+          action: {
+            label: t('settings:voice_input.history_copy'),
+            onClick: async () => {
+              if (typeof meta?.transcript !== 'string') return;
+              try {
+                await copyTextToClipboard(meta.transcript);
+                showGlobalNotification('success', t('settings:voice_input.history_copy_success'));
+              } catch {
+                showGlobalNotification('error', t('settings:voice_input.history_copy_failed'));
+              }
+            },
           },
         },
         'no-active-target': {

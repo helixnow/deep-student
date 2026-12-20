@@ -12,7 +12,7 @@ import { callsFromWire, launchApp, waitForIpcIdle, type LaunchedApp } from '../s
 import { collectHealth, describeFailures } from '../support/diagnostics.ts';
 import { answerNextOpenDialog, answerNextSaveDialog, dialogCalls } from '../support/dialogs.ts';
 import { passFirstRun, waitForBridge } from '../support/onboarding.ts';
-import { navigateSettingsTab } from '../support/renderer.ts';
+import { clickDock, navigateSettingsTab } from '../support/renderer.ts';
 
 const PASSWORD = 'Smoke-Backup-Pass-2026!';
 interface NoteRow { id: string; title: string; content_md: string }
@@ -54,7 +54,7 @@ test.describe.serial('⑤ backup export / import', () => {
     await app.call('plugin:host|status', {}, 90_000);
     await passFirstRun(app.page);
     noteA = await app.call<NoteRow>('notes_create', { note: { title: 'BACKUP-NOTE-A', content_md: 'alpha body', tags: [] } });
-    await app.page.getByTestId('wb-dock-item-settings').click();
+    await clickDock(app.page, 'wb-dock-item-settings');
     // Settings listens for SETTINGS_NAVIGATE_TAB only once mounted (it first restores its last tab).
     await expect(focused(app.page).locator('[data-wb-settings-active-tab]').first()).toBeVisible();
     const exportPassword = focused(app.page).locator('#e2ee-export-password');

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { CustomAnkiTemplate } from '../api.ts';
+import type { CustomAnkiTemplate, ToolExecutionContext } from '../api.ts';
 import {
-  buildPreferenceHint, clampMaxCardsArg, deriveDocumentName, inferTemplateIdFromGoal,
+  buildPreferenceHint, chatAnkiTemplateSource, clampMaxCardsArg, deriveDocumentName, inferTemplateIdFromGoal,
   normalizeGlossaryParagraphs, normalizeOutputProtocolArg, resolveTemplateSelection,
   type ChatAnkiTemplateSource,
 } from '../src/run-options.ts';
@@ -24,6 +24,35 @@ function source(templates: CustomAnkiTemplate[], defaultId: string | null = null
 const CHOICE = ['Question', 'OptionA', 'OptionB', 'OptionC', 'OptionD'];
 
 describe('chatanki run/start normalizers (chatanki_executor.rs)', () => {
+  it.each(['single', 'multiple', 'all'] as const)('populates an empty template store on first %s use', (mode) => {
+    const rows: CustomAnkiTemplate[] = [];
+    const builtin = tpl('design-footnote', ['Question', 'Answer']);
+    const store = chatAnkiTemplateSource({
+      mainDb: {
+        getCustomTemplateById: (id: string) => rows.find((row) => row.id === id) ?? null,
+        getAllCustomTemplates: () => rows,
+        importBuiltinTemplatesIfEmpty: () => rows.push(builtin),
+      },
+    } as unknown as ToolExecutionContext);
+    const selection = resolveTemplateSelection(store, 'g', mode, null, mode === 'multiple' ? [builtin.id] : null);
+    expect([selection.templateId, ...(selection.templateIds ?? [])]).toContain(builtin.id);
+    expect(store!.getById('absent')).toBeNull();
+    expect(rows).toEqual([builtin]);
+  });
+
+  it('does not import missing builtins into an existing custom library', () => {
+    const rows = [tpl('custom', [])];
+    const store = chatAnkiTemplateSource({
+      templates: {
+        get: (id: string) => rows.find((row) => row.id === id) ?? null,
+        list: () => rows,
+        importBuiltinTemplatesIfEmpty: () => rows.push(tpl('design-footnote', [])),
+      },
+    } as unknown as ToolExecutionContext);
+    expect(store!.getById('design-footnote')).toBeNull();
+    expect(store!.listAll().map(({ id }) => id)).toEqual(['custom']);
+  });
+
   it('outputProtocol: trim+lowercase, auto/blank is None, unknown fails with the lowercased value', () => {
     expect(normalizeOutputProtocolArg(null)).toBeNull();
     expect(normalizeOutputProtocolArg('  AUTO ')).toBeNull();

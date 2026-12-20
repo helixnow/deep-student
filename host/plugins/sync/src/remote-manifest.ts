@@ -351,8 +351,6 @@ export async function readDeviceManifests(
   for (const file of list.files) {
     const tail = file.key.slice(file.key.lastIndexOf('/') + 1);
     if (!tail.endsWith('.json')) continue;
-    const deviceId = tail.slice(0, -'.json'.length);
-
     let bytes: Uint8Array | null;
     try {
       bytes = await storage.get(file.key);
@@ -382,18 +380,7 @@ export async function readDeviceManifests(
       throw new SyncError(`Database error: 设备清单损坏，无法证明全部客户端已升级: ${file.key} (${message(error)})`);
     }
 
-    if (preserveAliases) {
-      manifests.set(file.key, manifest);
-      continue;
-    }
-    const canonical = rustTrim(manifest.device_id) === '' ? deviceId : manifest.device_id;
-    const incomingHashed = file.key === deviceManifestKey(canonical);
-    const existing = manifests.get(canonical);
-    if (existing !== undefined) {
-      const order = compareSeq(manifest.published_max_seq, existing.published_max_seq);
-      if (order < 0 || (order === 0 && !incomingHashed)) continue;
-    }
-    manifests.set(canonical, manifest);
+    manifests.set(file.key, manifest);
   }
 
   let legacyBytes: Uint8Array | null;
@@ -416,9 +403,29 @@ export async function readDeviceManifests(
       throw new SyncError(`Database error: legacy 清单损坏，无法证明全部客户端已升级: ${message(error)}`);
     }
     if (rustTrim(legacy.device_id) !== '') {
-      const key = preserveAliases ? LEGACY_MANIFEST_KEY : legacy.device_id;
-      if (!manifests.has(key)) manifests.set(key, legacy);
+      manifests.set(LEGACY_MANIFEST_KEY, legacy);
     }
   }
+  return preserveAliases ? manifests : canonicalDeviceManifests(manifests);
+}
+
+/** Upload schema checks retain every alias. Reuse those validated bytes
+ * for the same per-writer sequence checks as an ordinary download. */
+export function canonicalDeviceManifests(files: ReadonlyMap<string, SyncManifest>): Map<string, SyncManifest> {
+  const manifests = new Map<string, SyncManifest>();
+  for (const [path, manifest] of files) {
+    if (path === LEGACY_MANIFEST_KEY) continue;
+    const deviceId = path.slice(path.lastIndexOf('/') + 1, -'.json'.length);
+    const canonical = rustTrim(manifest.device_id) === '' ? deviceId : manifest.device_id;
+    const incomingHashed = path === deviceManifestKey(canonical);
+    const existing = manifests.get(canonical);
+    if (existing !== undefined) {
+      const order = compareSeq(manifest.published_max_seq, existing.published_max_seq);
+      if (order < 0 || (order === 0 && !incomingHashed)) continue;
+    }
+    manifests.set(canonical, manifest);
+  }
+  const legacy = files.get(LEGACY_MANIFEST_KEY);
+  if (legacy && !manifests.has(legacy.device_id)) manifests.set(legacy.device_id, legacy);
   return manifests;
 }

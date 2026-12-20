@@ -27,6 +27,15 @@ describe('profile auto-recall contract (issue #90)', () => {
       expect(deepScholarSkill.content).toContain('学习阶段/水平/基础');
     });
 
+    it('separates earlier records, current claims and recipient-specific permission to disclose', () => {
+      const { content } = deepScholarSkill;
+      expect(content).toContain('无法确认是同一事项时，分开处理');
+      expect(content).toContain('仅给原文直接支持的说法标注该条记忆的编号');
+      expect(content).toContain('本轮用户提供的信息不要借用记忆编号');
+      expect(content).toContain('私下向用户核实，确认变更后再更新');
+      expect(content).toContain('正文、备选措辞和附言，只能转述用户明确授权向该收件人披露的记忆');
+    });
+
     it('documents depth calibration against the injected learner profile', () => {
       expect(deepScholarSkill.content).toContain('画像深度校准');
       expect(deepScholarSkill.content).toContain('<learner_profile>');

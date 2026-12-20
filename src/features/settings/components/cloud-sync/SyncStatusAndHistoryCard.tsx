@@ -17,6 +17,8 @@ import * as cloudApi from '@/utils/cloudStorageApi';
 import type { SyncOpProgress } from './types';
 
 interface SyncStatusAndHistoryCardProps {
+  credentialState: 'checking' | 'ready' | 'unavailable';
+  historyErrorCode?: string;
   syncStatus: cloudApi.SyncStatus | null;
   effectiveDeviceLastSyncTime: string | null;
   downloading: boolean;
@@ -26,11 +28,15 @@ interface SyncStatusAndHistoryCardProps {
   setOpProgress: React.Dispatch<React.SetStateAction<SyncOpProgress | null>>;
   retryFailedOperation: () => void;
   requestBackupAndUpload: () => void;
-  openRestoreConfirm: (versionId: string) => void;
+  openRestoreConfirm: (versionId: string, action?: 'restore' | 'import') => void;
   showHistory: boolean;
   setShowHistory: (show: boolean) => void;
   versions: cloudApi.BackupVersion[];
+  historyState: 'idle' | 'loading' | 'ready' | 'failed';
+  historyRoot: string;
+  retryHistory: () => void;
   currentDeviceId: string | null;
+  deletingVersionId: string | null;
   confirmingDeleteVersionId: string | null;
   setConfirmingDeleteVersionId: (versionId: string | null) => void;
   setPendingDeleteVersionId: (versionId: string | null) => void;
@@ -39,6 +45,8 @@ interface SyncStatusAndHistoryCardProps {
 }
 
 export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> = ({
+  credentialState,
+  historyErrorCode,
   syncStatus,
   effectiveDeviceLastSyncTime,
   downloading,
@@ -52,7 +60,11 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
   showHistory,
   setShowHistory,
   versions,
+  historyState,
+  historyRoot,
+  retryHistory,
   currentDeviceId,
+  deletingVersionId,
   confirmingDeleteVersionId,
   setConfirmingDeleteVersionId,
   setPendingDeleteVersionId,
@@ -61,13 +73,23 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
 }) => {
   const { t } = useTranslation(['cloudStorage', 'common', 'data']);
   const { isSmallScreen } = useBreakpoint();
+  const busy = uploading || downloading || deletingVersionId !== null;
+
+  React.useEffect(() => {
+    if (!isSmallScreen && confirmingDeleteVersionId) {
+      setConfirmingDeleteVersionId(null);
+      setPendingDeleteVersionId(null);
+    }
+  }, [isSmallScreen, confirmingDeleteVersionId, setConfirmingDeleteVersionId, setPendingDeleteVersionId]);
 
   return (
     <>
       {syncStatus && (
         <div className="border-t border-border/40 pt-4 space-y-3">
           <h4 className="font-medium flex items-center gap-2">
-            {syncStatus.connected ? (
+            {historyState === 'loading' ? (
+              <CircleNotch size={16} className="text-muted-foreground motion-safe:animate-spin" aria-hidden />
+            ) : syncStatus.connected ? (
               <CheckCircle size={16} className="text-success" />
             ) : (
               <XCircle size={16} className="text-destructive" />
@@ -77,7 +99,9 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
           <div className="grid grid-cols-2 [@container_(min-width:620px)]:grid-cols-4 gap-4 text-sm">
             <div>
               <span className="text-muted-foreground">{t('cloudStorage:status.cloudVersions')}:</span>
-              <span className="ml-2 font-medium">{syncStatus.cloudVersionCount}</span>
+              <span className="ml-2 font-medium">
+                {historyState === 'ready' ? versions.length : '—'}
+              </span>
             </div>
             <div data-testid="cloud-device-last-sync">
               <span className="text-muted-foreground">{t('cloudStorage:status.lastSync')}:</span>
@@ -94,16 +118,14 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
                 })}:
               </span>
               <span className="ml-2 font-medium">
-                {syncStatus.latestVersion?.timestamp
+                {historyState !== 'ready' ? '—' : syncStatus.latestVersion?.timestamp
                   ? cloudApi.formatTimestamp(syncStatus.latestVersion.timestamp)
-                  : syncStatus.lastSyncTime
-                    ? cloudApi.formatTimestamp(syncStatus.lastSyncTime)
-                    : t('data:governance.no_cloud_archive_yet', {
-                        defaultValue: '暂无整包备份',
-                      })}
+                  : t('data:governance.no_cloud_archive_yet', {
+                      defaultValue: '暂无整包备份',
+                    })}
               </span>
             </div>
-            {syncStatus.latestVersion && (
+            {historyState === 'ready' && syncStatus.latestVersion && (
               <div className="col-span-2 space-y-2">
                 <div>
                   <span className="text-muted-foreground">{t('cloudStorage:status.latestVersion')}:</span>
@@ -120,7 +142,8 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
                   size="sm"
                   variant="outline"
                   disabled={
-                    downloading
+                    busy
+                    || credentialState !== 'ready'
                     || syncStatus.latestVersion.recoveryKind === 'partial_archive'
                   }
                   title={
@@ -164,7 +187,7 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
                   ) : (
                     <CircleNotch size={16} className="shrink-0 animate-spin text-primary" />
                   )}
-                  <span className={`font-medium truncate ${opProgress.error ? 'text-destructive' : ''}`}>
+                  <span className={`font-medium ${opProgress.error ? 'break-words [overflow-wrap:anywhere] text-destructive' : 'truncate'}`}>
                     {opProgress.error ?? opProgress.stageLabel}
                   </span>
                 </div>
@@ -202,15 +225,17 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
 
               {opProgress.error && (
                 <div className="flex gap-2">
-                  <DsButton
-                    size="sm"
-                    variant="outline"
-                    className="px-2 text-xs"
-                    disabled={uploading || downloading}
-                    onClick={retryFailedOperation}
-                  >
-                    {t('common:actions.retry')}
-                  </DsButton>
+                  {opProgress.retryable !== false && (
+                    <DsButton
+                      size="sm"
+                      variant="outline"
+                      className="px-2 text-xs"
+                      disabled={busy}
+                      onClick={retryFailedOperation}
+                    >
+                      {t('common:actions.retry')}
+                    </DsButton>
+                  )}
                   <DsButton
                     size="sm"
                     variant="ghost"
@@ -229,7 +254,7 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
               size="sm"
               variant="outline"
               onClick={requestBackupAndUpload}
-              disabled={uploading || downloading}
+              disabled={busy || credentialState !== 'ready'}
               data-testid="cloud-backup-upload-now-btn"
             >
               {uploading ? (
@@ -247,6 +272,7 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
             <DsButton
               size="sm"
               variant="outline"
+              aria-expanded={showHistory}
               onClick={() => setShowHistory(!showHistory)}
             >
               <ClockCounterClockwise size={16} className="mr-2" />
@@ -259,7 +285,23 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
         </div>
       )}
 
-      {showHistory && (
+      {historyState === 'failed' && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-foreground">
+          <WarningCircle size={16} aria-hidden />
+          <span className="min-w-0 break-all">
+            {t('cloudStorage:history.loadFailed', { root: historyRoot || '/' })}
+            {historyErrorCode === 'CLOUD_FOLDER_UNAVAILABLE' && ` ${t('cloudStorage:errors.folderUnavailable')}`}
+            {historyErrorCode === 'E_CLOUD_CONFIG_TARGET_CHANGED' && ` ${t('cloudStorage:errors.targetChanged')}`}
+            {historyErrorCode === 'E_CLOUD_MANIFEST_CONFLICT' && ` ${t('cloudStorage:errors.conflictingManifest')}`}
+            {historyErrorCode === 'E_CLOUD_MANIFEST_VERSION' && ` ${t('cloudStorage:errors.newerManifest')}`}
+          </span>
+          <DsButton size="sm" variant="outline" onClick={retryHistory}>{t('common:actions.retry')}</DsButton>
+        </div>
+      )}
+      {showHistory && historyState === 'loading' && (
+        <div aria-busy="true" role="status" className="text-sm text-muted-foreground">{t('cloudStorage:history.loading')}</div>
+      )}
+      {showHistory && historyState === 'ready' && (
         <div className="border-t border-border/40 pt-4 space-y-3">
           <h4 className="font-medium">{t('cloudStorage:history.title')}</h4>
           {versions.length === 0 ? (
@@ -272,10 +314,14 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
                     key={version.id}
                     className="flex items-center justify-between gap-3 py-2.5 px-1"
                   >
-                    <div className="space-y-1">
+                    <div className="min-w-0 space-y-1 break-all">
                       <div className="font-medium">{version.id}</div>
                       <div className="text-xs text-muted-foreground">
                         {cloudApi.formatFileSize(version.size)} • {cloudApi.formatTimestamp(version.timestamp)}
+                        {version.appVersion && ` • v${version.appVersion}`}
+                        {version.deviceId && ` • ${currentDeviceId === version.deviceId
+                          ? t('cloudStorage:history.thisDevice')
+                          : t('cloudStorage:history.sourceDevice', { device: version.deviceId })}`}
                         {version.note && ` • ${version.note}`}
                         {version.recoveryKind === 'partial_archive'
                           ? ` • ${t('cloudStorage:history.portableArchive')}`
@@ -284,7 +330,16 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
                             : null}
                       </div>
                     </div>
-                    <div className="flex gap-1">
+                    <div className="flex flex-wrap justify-end gap-1">
+                      <DsButton
+                        size="sm"
+                        variant="outline"
+                        title={t('cloudStorage:history.importOnlyHint')}
+                        disabled={busy || credentialState !== 'ready'}
+                        onClick={() => openRestoreConfirm(version.id, 'import')}
+                      >
+                        {t('cloudStorage:history.importOnly')}
+                      </DsButton>
                       <DsButton
                         size="sm"
                         variant="outline"
@@ -293,7 +348,8 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
                             ? t('cloudStorage:history.portableArchiveNotRestorable')
                             : t('cloudStorage:history.restore')
                         }
-                        disabled={downloading || version.recoveryKind === 'partial_archive'}
+                        aria-label={t('cloudStorage:history.restore')}
+                        disabled={busy || credentialState !== 'ready' || version.recoveryKind === 'partial_archive'}
                         onClick={() => openRestoreConfirm(version.id)}
                       >
                         {downloading && restoreVersionId === version.id ? (
@@ -308,6 +364,7 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
                             size="sm"
                             variant="danger"
                             className="whitespace-nowrap"
+                            disabled={busy}
                             onClick={() => {
                               setConfirmingDeleteVersionId(null);
                               void handleDeleteVersion();
@@ -321,6 +378,7 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
                             size="sm"
                             variant="outline"
                             className="!text-destructive"
+                            disabled={busy}
                             title={t('cloudStorage:history.delete')}
                             aria-label={t('cloudStorage:history.delete')}
                             onClick={() => {
@@ -332,7 +390,9 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
                               openDeleteConfirm(version.id);
                             }}
                           >
-                            <Trash size={16} className="text-destructive" />
+                            {deletingVersionId === version.id
+                              ? <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" />
+                              : <Trash size={16} className="text-destructive" />}
                           </DsButton>
                         )
                       )}

@@ -642,7 +642,7 @@ export function createNotesPlugin(options: NotesPluginOptions = {}): HostPlugin 
 
     ctx.commands.register<Commands['notes_assets_bulk_delete']['args'], Commands['notes_assets_bulk_delete']['result']>(
       'notes_assets_bulk_delete', ({ paths }) => withDeletePropagation(ctx, () =>
-        removeAssets(ctx.storage.locations.activeDir, paths)));
+        removeAssets(ctx.storage.locations.activeDir, paths, vfs())));
 
     ctx.commands.register<Commands['notes_resolve_asset_path']['args'], Commands['notes_resolve_asset_path']['result']>(
       'notes_resolve_asset_path', ({ relativePath }) =>

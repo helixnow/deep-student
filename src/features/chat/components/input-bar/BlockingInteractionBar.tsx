@@ -26,7 +26,14 @@ function renderContent(
 ) {
   switch (interaction.kind) {
     case 'tool_approval':
-      return <BlockingApprovalBar interaction={interaction} sessionId={sessionId} />;
+      // 回执可能晚于下一张审批卡。每个请求独立持有提交状态和拒绝草稿。
+      return (
+        <BlockingApprovalBar
+          key={`${sessionId}:${interaction.toolCallId}`}
+          interaction={interaction}
+          sessionId={sessionId}
+        />
+      );
     case 'ask_user':
       return <BlockingAskUserBar interaction={interaction} />;
     case 'tool_limit':
@@ -34,13 +41,14 @@ function renderContent(
     case 'plan_gate':
       return (
         <PlanGateCard
-          key={interaction.toolCallId}
+          key={`${sessionId}:${interaction.toolCallId}`}
           sessionId={sessionId}
           request={{
             planId: interaction.planId,
             toolCallId: interaction.toolCallId,
             toolName: interaction.toolName,
             summary: interaction.summary,
+            expiresAt: interaction.expiresAt,
             timeoutSeconds: interaction.timeoutSeconds,
             arguments: interaction.arguments,
           }}
@@ -54,7 +62,7 @@ function renderContent(
 
 export const BlockingInteractionBar: React.FC<BlockingInteractionBarProps> = React.memo(({ interaction, sessionId, restoreFocusRef }) => {
   return (
-    <div className={cn(
+    <div data-slot="blocking-interaction" className={cn(
       'ui-rise-in',
       'py-1'
     )}>

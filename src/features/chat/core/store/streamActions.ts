@@ -368,6 +368,7 @@ export function createStreamActions(
 
             return {
               sessionStatus: 'idle',
+              lastStreamOutcome: reason,
               currentStreamingMessageId: null,
               activeBlockIds: new Set(),
               streamingVariantIds: new Set(),

@@ -16,9 +16,9 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
-import { Check, X, Clock, Warning, CaretDown, CaretUp } from '@phosphor-icons/react';
+import { Check, X, Clock, Warning } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ApprovalArguments } from './ApprovalArguments';
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from '@/components/ui/shad/Card';
 import { Badge } from '@/components/ui/shad/Badge';
 import { cn } from '@/lib/utils';
@@ -28,7 +28,7 @@ import {
   getExternalToolProviderName,
   getReadableToolName,
 } from '@/features/chat/utils/toolDisplayName';
-import { getLocalizedApprovalDescription } from '@/features/chat/utils/approvalDescription';
+import { destructiveApprovalLabel, getLocalizedApprovalDescription } from '@/features/chat/utils/approvalDescription';
 import type { PermissionPreset, ShellRuntimeApprovalScope } from '@/features/chat/core/types/store';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 
@@ -56,56 +56,6 @@ export interface ToolApprovalCardProps {
 }
 
 // ============================================================================
-// 子组件
-// ============================================================================
-
-/** ★ L-023: 参数 JSON 超过此字符数时自动截断，用户可手动展开 */
-const ARGS_TRUNCATE_THRESHOLD = 300;
-
-/** 参数预览组件 - 大 JSON 自动截断，提供展开/收起切换 */
-const ArgumentsPreview: React.FC<{
-  arguments: Record<string, unknown>;
-  isExpanded: boolean;
-  onToggle: () => void;
-  t: (key: string) => string;
-}> = React.memo(({ arguments: args, isExpanded, onToggle, t }) => {
-  const fullText = useMemo(() => JSON.stringify(args, null, 2), [args]);
-  const needsTruncation = fullText.length > ARGS_TRUNCATE_THRESHOLD;
-  const displayText = isExpanded || !needsTruncation
-    ? fullText
-    : fullText.slice(0, ARGS_TRUNCATE_THRESHOLD) + ' …';
-
-  return (
-    <>
-      <CustomScrollArea
-        orientation="both"
-        fullHeight={false}
-        className={cn('mt-1 rounded bg-muted', isExpanded ? 'max-h-64' : 'max-h-32')}
-        viewportClassName={isExpanded ? 'max-h-64' : 'max-h-32'}
-      >
-        <pre className="p-2 text-xs">{displayText}</pre>
-      </CustomScrollArea>
-      {needsTruncation && (
-        <DsButton variant="ghost" size="sm" onClick={onToggle} className="mt-1 text-primary hover:underline [@media(pointer:coarse)]:!min-h-11">
-          {isExpanded ? (
-            <>
-              <CaretUp size={12} />
-              {t('approval.collapseArgs')}
-            </>
-          ) : (
-            <>
-              <CaretDown size={12} />
-              {t('approval.expandArgs')}
-            </>
-          )}
-        </DsButton>
-      )}
-    </>
-  );
-});
-ArgumentsPreview.displayName = 'ArgumentsPreview';
-
-// ============================================================================
 // 组件实现
 // ============================================================================
 
@@ -118,7 +68,8 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
   const [remainingSeconds, setRemainingSeconds] = useState(request.timeoutSeconds);
   const [isResponding, setIsResponding] = useState(false);
   const [hasResponded, setHasResponded] = useState(false);
-  const [isArgsExpanded, setIsArgsExpanded] = useState(false);
+  const destructiveLabel = destructiveApprovalLabel(request.toolName);
+  const focusReject = request.sensitivity === 'high' || Boolean(destructiveLabel);
   const [isReasonOpen, setIsReasonOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
   // 同步互斥锁：state 更新是异步的，快速双击会让两次点击都读到 isResponding=false，
@@ -142,8 +93,10 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
       request.arguments,
       request.description,
       t,
+      undefined,
+      displayToolName,
     ),
-    [request.toolName, request.arguments, request.description, t],
+    [request.toolName, request.arguments, request.description, t, displayToolName],
   );
 
   const shellScope = request.runtimeScope?.kind === 'shell' ? request.runtimeScope : null;
@@ -369,7 +322,7 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
           <span className="text-sm font-medium text-muted-foreground">
             {t('approval.description')}:
           </span>
-          <p className="mt-1 text-sm">{localizedDescription}</p>
+          <p className="mt-1 text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">{localizedDescription}</p>
         </div>
 
         {shellScope && (
@@ -399,18 +352,7 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
           </div>
         )}
 
-        {/* 参数预览 - ★ L-023: 大内容截断显示，可手动展开 */}
-        <div>
-          <span className="text-sm font-medium text-muted-foreground">
-            {t('approval.arguments')}:
-          </span>
-          <ArgumentsPreview
-            arguments={request.arguments}
-            isExpanded={isArgsExpanded}
-            onToggle={() => setIsArgsExpanded(prev => !prev)}
-            t={t}
-          />
-        </div>
+        <ApprovalArguments key={request.toolCallId} args={request.arguments} />
       </CardContent>
 
       <CardFooter className="flex flex-wrap justify-end gap-2 pt-2">
@@ -439,9 +381,10 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
             <DsButton
               variant="outline"
               size="sm"
+              autoFocus={focusReject}
               onClick={() => setIsReasonOpen((prev) => !prev)}
               disabled={isResponding || isTimedOutLocally}
-              className="text-danger hover:text-danger [@media(pointer:coarse)]:!min-h-11"
+              className="[@media(pointer:coarse)]:!min-h-11"
             >
               <X size={16} className="mr-1" />
               {t('approval.reject')}
@@ -466,11 +409,12 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
               size="sm"
               onClick={() => handleResponse(true)}
               disabled={isResponding || isTimedOutLocally}
-              autoFocus
-              className="bg-success text-success-foreground [@media(pointer:coarse)]:!min-h-11"
+              autoFocus={!focusReject}
+              variant={destructiveLabel ? 'danger' : 'default'}
+              className={cn(!destructiveLabel && 'bg-success text-success-foreground', '[@media(pointer:coarse)]:!min-h-11')}
             >
               <Check size={16} className="mr-1" />
-              {t('approval.approve')}
+              {t(destructiveLabel ?? 'approval.approve')}
             </DsButton>
 
             {/* 拒绝理由输入（内联展开，非模态） */}

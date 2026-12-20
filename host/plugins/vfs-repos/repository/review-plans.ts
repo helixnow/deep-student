@@ -465,6 +465,8 @@ export class ReviewPlanRepo implements ReviewPlanRepository {
             SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END) as suspended_count,
             SUM(CASE WHEN status != 'suspended' AND (CASE WHEN ${HAS_TIMED_DUE}
               THEN fsrs_due_at <= ?2 ELSE next_review_date <= ?1 END) THEN 1 ELSE 0 END) as due_today,
+            MIN(CASE WHEN status != 'suspended' AND ${HAS_TIMED_DUE} AND fsrs_due_at > ?2
+              THEN fsrs_due_at END) as next_timed_due,
             SUM(CASE WHEN status != 'suspended' AND (CASE WHEN ${HAS_TIMED_DUE}
               THEN fsrs_due_at < ?3 ELSE next_review_date < ?1 END) THEN 1 ELSE 0 END) as overdue_count,
             SUM(CASE WHEN is_difficult = 1 THEN 1 ELSE 0 END) as difficult_count,
@@ -482,6 +484,11 @@ export class ReviewPlanRepo implements ReviewPlanRepository {
       const graduatedCount = Number(row.graduated_count ?? 0);
       const suspendedCount = Number(row.suspended_count ?? 0);
       const dueToday = Number(row.due_today ?? 0);
+      // WebUI can be hours away from the host's clock. Return the time
+      // until the next learning step or local day boundary, not an alarm date.
+      const nextMidnight = new Date(instant).setHours(24, 0, 0, 0);
+      const nextStep = Number(row.next_timed_due ?? nextMidnight);
+      const nextRefresh = Math.min(nextMidnight, nextStep) - instant.getTime();
       const overdueCount = Number(row.overdue_count ?? 0);
       const difficultCount = Number(row.difficult_count ?? 0);
       const totalReviews = Number(row.total_reviews ?? 0);
@@ -497,6 +504,7 @@ export class ReviewPlanRepo implements ReviewPlanRepository {
         graduated_count: graduatedCount,
         suspended_count: suspendedCount,
         due_today: dueToday,
+        ...(totalPlans > suspendedCount && nextRefresh > 0 ? { next_refresh_in_ms: nextRefresh } : {}),
         overdue_count: overdueCount,
         difficult_count: difficultCount,
         total_reviews: totalReviews,
@@ -541,17 +549,29 @@ export class ReviewPlanRepo implements ReviewPlanRepository {
   }
 
   getCalendarData(conn: SqlExecutor, startDate: string | null, endDate: string | null,
-    examId: string | null): CalendarHeatmapData[] {
+    examId: string | null, timezone?: string): CalendarHeatmapData[] {
     return databaseResult(() => {
+      // Desktop queries aggregate in SQLite. A remote browser may be in a
+      // different zone, where even the UTC offset changes across the range.
+      const clientDay = timezone && timezone !== Intl.DateTimeFormat().resolvedOptions().timeZone
+        ? new Intl.DateTimeFormat('sv-SE', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' })
+        : null;
+      const groupDate = clientDay
+        ? "strftime('%Y-%m-%dT%H:%M:00Z', rh.reviewed_at)"
+        : "DATE(rh.reviewed_at, 'localtime')";
       const conditions: string[] = [];
       const params: string[] = [];
       if (startDate !== null) {
         params.push(startDate);
-        conditions.push(`DATE(rh.reviewed_at) >= ?${params.length}`);
+        conditions.push(clientDay
+          ? `DATE(rh.reviewed_at) >= DATE(?${params.length}, '-1 day')`
+          : `${groupDate} >= ?${params.length}`);
       }
       if (endDate !== null) {
         params.push(endDate);
-        conditions.push(`DATE(rh.reviewed_at) <= ?${params.length}`);
+        conditions.push(clientDay
+          ? `DATE(rh.reviewed_at) <= DATE(?${params.length}, '+1 day')`
+          : `${groupDate} <= ?${params.length}`);
       }
       if (examId !== null) {
         params.push(examId);
@@ -560,21 +580,36 @@ export class ReviewPlanRepo implements ReviewPlanRepository {
       const whereClause = conditions.length === 0 ? '' : `WHERE ${conditions.join(' AND ')}`;
       const rows = conn.all<Row>(`
         SELECT
-            DATE(rh.reviewed_at) as review_date,
+            ${groupDate} as review_date,
             COUNT(*) as total_count,
             SUM(CASE WHEN rh.passed = 1 THEN 1 ELSE 0 END) as passed_count,
             SUM(CASE WHEN rh.passed = 0 THEN 1 ELSE 0 END) as failed_count
         FROM review_history rh
         INNER JOIN review_plans rp ON rh.plan_id = rp.id
         ${whereClause}
-        GROUP BY DATE(rh.reviewed_at)
+        GROUP BY review_date
         ORDER BY review_date ASC`, params);
-      return mapRows(rows, row => ({
+      const counts = mapRows(rows, row => ({
         date: String(row.review_date),
         count: Number(row.total_count ?? 0),
         passed: Number(row.passed_count ?? 0),
         failed: Number(row.failed_count ?? 0),
       }));
+      if (!clientDay) return counts;
+
+      // Include both UTC boundary days above, then trim by the actual client
+      // calendar date. UTC minutes remain distinct across DST transitions.
+      const byDate = new Map<string, CalendarHeatmapData>();
+      for (const row of counts) {
+        const date = clientDay.format(new Date(row.date));
+        if ((startDate && date < startDate) || (endDate && date > endDate)) continue;
+        const day = byDate.get(date) ?? { date, count: 0, passed: 0, failed: 0 };
+        day.count += row.count;
+        day.passed += row.passed;
+        day.failed += row.failed;
+        byDate.set(date, day);
+      }
+      return Array.from(byDate.values());
     });
   }
 }

@@ -85,6 +85,45 @@ it('fsrs_rate_emits_rate_payload_with_log_id', async () => {
   expect(Array.isArray(due)).toBe(true);
 });
 
+it('reports a changed lastReviewMs after a peer rating or undo, keeping client operation conflicts distinct', async () => {
+  const { db, host } = await setup();
+  insertTaskAndCard(db, 'doc-peer', 'task-peer', 'peer');
+  const { states } = await host.invoke<{ states: Array<{ id: string }> }>('fsrs_enqueue_cards', { ankiCardIds: ['peer'] });
+  const cardStateId = states[0]!.id;
+  const first = { cardStateId, rating: 3, clientOpId: crypto.randomUUID() };
+  const rated = await host.invoke<{ logId: string; cardState: { lastReviewMs: number } }>('fsrs_rate', first);
+  const stale = (expectedLastReviewMs: number | null) => host.invoke('fsrs_rate', {
+    cardStateId, rating: 2, clientOpId: crypto.randomUUID(), enforceExpectedLastReview: true, expectedLastReviewMs,
+  });
+  const changed = (lastReviewMs: number | null) => ({
+    error_type: 'Conflict', details: { errorCode: 'fsrs_review_state_changed', cardStateId, lastReviewMs },
+  });
+  await expect(stale(null)).rejects.toMatchObject(changed(rated.cardState.lastReviewMs));
+  await host.invoke('fsrs_undo_last_review', { expectedLogId: rated.logId, cardStateId });
+  await expect(stale(rated.cardState.lastReviewMs)).rejects.toMatchObject(changed(null));
+  await expect(host.invoke('fsrs_rate', first)).rejects.toMatchObject({ error_type: 'Conflict', details: null });
+  expect(db.pluck('SELECT COUNT(*) FROM fsrs_review_logs WHERE deleted_at IS NULL')).toBe(0);
+});
+
+it('re-reads the stored version when the conditional rating update lost its match', async () => {
+  const { db, host } = await setup();
+  insertTaskAndCard(db, 'doc-raced', 'task-raced', 'raced');
+  const { states } = await host.invoke<{ states: Array<{ id: string }> }>('fsrs_enqueue_cards', { ankiCardIds: ['raced'] });
+  const cardStateId = states[0]!.id;
+  db.exec(`CREATE TEMP TRIGGER replace_rating BEFORE UPDATE OF last_review_ms ON fsrs_card_states
+    WHEN NEW.last_review_ms <> 123456
+    BEGIN
+      UPDATE fsrs_card_states SET last_review_ms = 123456 WHERE id = OLD.id;
+      SELECT RAISE(IGNORE);
+    END`);
+  await expect(host.invoke('fsrs_rate', {
+    cardStateId, rating: 3, enforceExpectedLastReview: true, expectedLastReviewMs: null,
+  })).rejects.toMatchObject({
+    error_type: 'Conflict', details: { errorCode: 'fsrs_review_state_changed', cardStateId, lastReviewMs: 123456 },
+  });
+  expect(db.pluck('SELECT COUNT(*) FROM fsrs_review_logs')).toBe(0);
+});
+
 it('fsrs_rate_rejects_malformed_client_op_id_through_command_error', async () => {
   const { db, host } = await setup();
   insertTaskAndCard(db, 'doc-cmd-bad', 'task-cmd-bad', 'card-cmd-bad');

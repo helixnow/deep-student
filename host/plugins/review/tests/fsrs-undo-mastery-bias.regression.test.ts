@@ -389,7 +389,7 @@ describe('G16 FSRS undo, mastery rollback, bias floor, and statistics regression
   });
 
   it('exposes learningReviewsToday in getReviewStatistics to reconcile reviewsToday with empty trueRetention', async () => {
-    const { db, service } = await setupHost();
+    const { db, service, host } = await setupHost();
     for (let i = 0; i < 6; i++) {
       insertCard(db, {
         documentId: 'doc-learn',
@@ -406,10 +406,10 @@ describe('G16 FSRS undo, mastery rollback, bias floor, and statistics regression
     const stats = service.getStats();
     expect(stats.reviewsToday).toBe(6);
 
-    const reviewStats = service.getReviewStatistics(30) as ReturnType<FsrsReviewService['getReviewStatistics']> & {
-      learningReviewsToday?: number;
-    };
+    const reviewStats = service.getReviewStatistics(30);
     expect(reviewStats.learningReviewsToday).toBe(6);
+    const response = await host.invoke('fsrs_get_review_statistics', { days: 30 });
+    expect(response).toMatchObject({ learningReviewsToday: 6, trueRetention: reviewStats.trueRetention });
     const todayRetention = reviewStats.trueRetention.find((row) => row.period === 'today')!;
     expect(todayRetention.youngReviews + todayRetention.matureReviews).toBe(0);
   });

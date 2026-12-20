@@ -14,18 +14,22 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { addTypedEventListener } from '@/events';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import i18n from '@/i18n';
+import { registerStudyTimeCheckpoint } from '@/shared/studyTimeSession';
 import { useViewStore } from '@/stores/viewStore';
 import type { CurrentView } from '@/types/navigation';
+import { isWebUiShell } from '@/utils/platform';
 
 import {
   STUDY_TICK_MS,
-  dateKey,
   isPresent,
   mergeSeconds,
   takeWholeSeconds,
   tickSlices,
   type StudyDay,
 } from './studyLog';
+import { createStudyTimeOwner } from './studyTimeOwner';
 import {
   StudyTimeTracker as RealtimeStudyTimeTracker,
   formatLocalDateKey,
@@ -103,13 +107,9 @@ export function isStudySurfaceActive(eventTarget?: EventTarget | null): boolean 
   if (typeof document === 'undefined') return true;
 
   // 全屏冲刺复习 / 桌面空格快速预览阅读属于明确的学习行为
-  if (
-    document.querySelector(
-      '[data-testid="unified-daily-sprint-player"], [data-wb-quick-look]',
-    )
-  ) {
-    return true;
-  }
+  const sprint = document.querySelector('[data-testid="unified-daily-sprint-player"]');
+  if (sprint) return sprint.getAttribute('data-study-active') !== 'false';
+  if (document.querySelector('[data-wb-quick-look]')) return true;
 
   // 全局启动器 / Exposé / 窗口切换器打开期间属于系统导航，不计学习
   if (
@@ -174,9 +174,11 @@ let wasVisible = false;
 let pending = new Map<string, number>();
 let flushChain: Promise<void> = Promise.resolve();
 let reporter: Reporter = defaultReporter;
+let owner: ReturnType<typeof createStudyTimeOwner> | undefined;
 
 function markActive(): void {
   lastActiveAt = Date.now();
+  if (isVisible()) owner?.claim();
 }
 
 function isMediaPlaying(): boolean {
@@ -193,30 +195,49 @@ function isVisible(): boolean {
   return typeof document === 'undefined' || document.visibilityState === 'visible';
 }
 
+/** The host commits one bounded, whole-second delta at a time. */
+async function submitStudyDays(batch: readonly StudyDay[], report: Reporter): Promise<StudyDay[]> {
+  const committed: StudyDay[] = [];
+  for (const day of batch) {
+    let remaining = Math.floor(day.seconds);
+    try {
+      while (remaining > 0) {
+        const seconds = Math.min(remaining, MAX_REPORT_SECONDS);
+        const part = { date: day.date, seconds };
+        await report(part);
+        remaining -= seconds;
+        committed.push(part);
+      }
+    } catch (error: unknown) {
+      console.warn('[StudyTime] report failed, will retry:', error);
+      // An out-of-range date must not prevent today's eligible time from
+      // being submitted. A storage/transport failure affects the entire batch.
+      if (!error || typeof error !== 'object' || !('error_type' in error) || error.error_type !== 'Validation') break;
+    }
+  }
+  return committed;
+}
+
 /** 把攒下的整数秒上报；成功的部分才从内存扣除 */
 export function flushStudyTime(): Promise<void> {
+  const queue = pending;
+  const report = reporter;
+  const reportingOwner = owner;
   flushChain = flushChain.then(async () => {
-    const [batch, rest] = takeWholeSeconds(pending);
+    const [batch] = takeWholeSeconds(queue);
     if (batch.length === 0) return;
-    pending = rest;
-    for (const [index, day] of batch.entries()) {
-      let remaining = day.seconds;
-      try {
-        while (remaining > 0) {
-          const seconds = Math.min(remaining, MAX_REPORT_SECONDS);
-          await reporter({ date: day.date, seconds });
-          remaining -= seconds;
-        }
-      } catch (error: unknown) {
-        // 上报失败（库未就绪等）：放回内存下次再试，绝不因记时长影响应用
-        mergeSeconds(pending, [{ date: day.date, seconds: remaining }, ...batch.slice(index + 1)]);
-        console.warn('[StudyTime] report failed, will retry:', error);
-        return;
-      }
-    }
-    ticksSinceFlush = 0;
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent(STUDY_TIME_FLUSHED_EVENT, { detail: batch }));
+    const committed = await submitStudyDays(batch, async day => {
+      // WebUI verifies the library on the very socket carrying this write.
+      // A second round trip during pagehide can outlive the document.
+      if (report === defaultReporter && !isWebUiShell()) await reportingOwner?.assertCurrent();
+      await report(day);
+      // Leave in-flight seconds visible until acknowledged. Input arriving
+      // during the request and fractions of a second stay in the queue.
+      mergeSeconds(queue, [{ date: day.date, seconds: -day.seconds }]);
+      if (!queue.get(day.date)) queue.delete(day.date);
+    });
+    if (committed.length && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(STUDY_TIME_FLUSHED_EVENT, { detail: committed }));
     }
   });
   return flushChain;
@@ -238,10 +259,14 @@ function recordStudyTimeTick(now: number, visible: boolean): void {
       now,
       lastActiveAt,
     });
-  const slices = tickSlices(lastTick, now, present);
+  if (!present) owner?.release();
+  const slices = tickSlices(lastTick, now, present && (owner?.claim() ?? true));
   if (slices.length > 0) {
     mergeSeconds(pending, slices);
-    if (++ticksSinceFlush >= FLUSH_EVERY_TICKS) void flushStudyTime();
+    if (++ticksSinceFlush >= FLUSH_EVERY_TICKS) {
+      ticksSinceFlush = 0;
+      void flushStudyTime();
+    }
   }
   // 无论计不计时都推进：否则空闲或处于设置页回来会把非学习段补记进去
   lastTick = now;
@@ -252,6 +277,7 @@ function onVisibilityChange(): void {
   if (!visible) {
     // 先把可见期的最后一截记上，再补报（隐藏后定时器会被节流甚至停摆）
     recordStudyTimeTick(Date.now(), wasVisible);
+    owner?.release();
     void flushStudyTime();
   } else {
     lastTick = Date.now();
@@ -261,7 +287,9 @@ function onVisibilityChange(): void {
 }
 
 function onPageHide(): void {
-  studyTimeTick();
+  recordStudyTimeTick(Date.now(), wasVisible);
+  wasVisible = false;
+  owner?.release();
   void flushStudyTime();
 }
 
@@ -288,11 +316,23 @@ export function setStudyFocusActive(active: boolean): void {
 
 let studyTrackingCleanups: Array<() => void> = [];
 
+async function checkpointLocalTime(): Promise<number> {
+  studyTimeTick();
+  await flushStudyTime();
+  const [unreported] = takeWholeSeconds(pending);
+  return unreported.reduce((sum, day) => sum + day.seconds, 0);
+}
+
 /** 启动追踪（应用级挂一次）。返回停止函数。 */
 export function startStudyTracking(options: { reporter?: Reporter } = {}): () => void {
   if (started) return stopStudyTracking;
   started = true;
   reporter = options.reporter ?? defaultReporter;
+  owner = createStudyTimeOwner(
+    () => invoke<string>('cloud_sync_get_device_id'),
+    () => { lastTick = Date.now(); },
+    checkpointLocalTime,
+  );
   lastTick = Date.now();
   // S4-11：冷启动不预置活跃态，必须等待真实学习界面交互或番茄专注/媒体播放才开始累计
   lastActiveAt = 0;
@@ -303,11 +343,34 @@ export function startStudyTracking(options: { reporter?: Reporter } = {}): () =>
     Boolean((globalThis as Record<string, unknown>).__dstuStudyFocusActive);
   if (explicitFocusActive) markActive();
   studyTrackingCleanups = [
+    registerStudyTimeCheckpoint(async reason => {
+      if (reason !== 'snapshot' && !document.querySelector('[data-testid="unified-daily-sprint-player"]')) return false;
+      if (reason === 'sprint-open') {
+        if (isVisible() && isStudySurfaceActive()) {
+          lastTick = Date.now();
+          markActive();
+        }
+        return true;
+      }
+      const local = await checkpointLocalTime();
+      if (reason === 'snapshot') {
+        const other = await owner?.flushPeer();
+        const seconds = local + (other ?? 0);
+        if (seconds) showGlobalNotification('warning', i18n.t('common:studyTimeSnapshotPending', { seconds }));
+        if (other === null) showGlobalNotification('warning', i18n.t('common:studyTimePeerPending'));
+      }
+      return true;
+    }),
     ...ACTIVITY_EVENTS.map((ev) =>
       addTypedEventListener(
         ev,
         (_d, event) => {
           if (isStudySurfaceActive(event?.target)) markActive();
+          else if (ev === 'pointerdown' && isStudySurfaceActive() && !explicitFocusActive && !isMediaPlaying()) {
+            // A dock click switches the active window before the next heartbeat.
+            studyTimeTick();
+            owner?.release();
+          }
         },
         { passive: true, capture: true },
       ),
@@ -317,6 +380,12 @@ export function startStudyTracking(options: { reporter?: Reporter } = {}): () =>
     addTypedEventListener('play', () => onMediaPlay(), true, 'document'),
     addTypedEventListener('visibilitychange', () => onVisibilityChange(), undefined, 'document'),
     addTypedEventListener('pagehide', () => onPageHide()),
+    addTypedEventListener<{ pending: Promise<unknown>[] | Promise<unknown> | null }>('workbench:before-quit', detail => {
+      if (!detail) return;
+      const write = checkpointLocalTime();
+      if (Array.isArray(detail.pending)) detail.pending.push(write);
+      else detail.pending = Promise.all([detail.pending, write]);
+    }),
   ];
   timer = setInterval(() => studyTimeTick(), STUDY_TICK_MS);
   return stopStudyTracking;
@@ -333,6 +402,8 @@ export function stopStudyTracking(): void {
   studyTrackingCleanups = [];
   studyTimeTick();
   void flushStudyTime();
+  owner?.dispose();
+  owner = undefined;
   explicitMediaPlaying = false;
   explicitFocusActive = false;
 }
@@ -341,7 +412,7 @@ export function stopStudyTracking(): void {
 export function getRealtimePendingStudySeconds(
   targetDate: string = formatLocalDateKey(Date.now()),
 ): number {
-  return pending.get(targetDate) ?? pending.get(dateKey(Date.now())) ?? 0;
+  return pending.get(targetDate) ?? 0;
 }
 
 /** 创建带独立持久化回调的 StudyTimeTracker 实例 */
@@ -351,14 +422,7 @@ export function createScopedStudyTimeTracker(
 ): RealtimeStudyTimeTracker {
   return new RealtimeStudyTimeTracker({
     persistedDays,
-    persist: async (deltas) => {
-      for (const day of deltas) {
-        const whole = Math.floor(day.seconds);
-        if (whole > 0) {
-          await customReporter({ date: day.date, seconds: whole });
-        }
-      }
-    },
+    persist: deltas => submitStudyDays(deltas, customReporter),
   });
 }
 

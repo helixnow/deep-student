@@ -22,6 +22,8 @@ it('cloud config commands delegate to the SSOT service and preserve CommandError
     config: safeConfig,
   };
   const service: CloudConfigService = {
+    readPublished: read => read(),
+    mutateCredentials: write => write(),
     async save(config) {
       calls.push(['save', config]);
       return ssot;

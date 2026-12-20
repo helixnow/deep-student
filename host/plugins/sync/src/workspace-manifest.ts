@@ -1,11 +1,11 @@
 /** sync/mod.rs:10242-10255,11074-11154. */
 import type { CloudStorage } from '../../sync-providers/api.ts';
-import { adaptTombstoneStorage } from '../../sync-support/api.ts';
-import { parseFlexibleTimestampSqlite } from '../../../platform/time/index.ts';
-import { rustTrim } from '../../../platform/util/index.ts';
+import { adaptTombstoneStorage, type WorkspaceTombstoneEntry } from '../../sync-support/api.ts';
+import type { StorageService } from '../../../platform/storage/api.ts';
+import { deletedWorkspaceIds } from '../repository/workspace-files.ts';
 import type { AsyncWorkspaceTombstones } from './tombstone-needs.ts';
 import { parseWorkspaceManifest, type WorkspaceEntry } from './file-manifest.ts';
-import type { FileManifest } from './unsynced-classification.ts';
+import { mergeFileManifests, unsyncedTimestampAfter as timestampAfter, type FileManifest } from './unsynced-classification.ts';
 import { stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
 import { SyncError } from './errors.ts';
 import { validateRemoteFormat, type ValidateRemoteFormatOptions } from './remote-format.ts';
@@ -15,14 +15,14 @@ import { compareUtf8, encodeUtf8 } from '../../../platform/util/portable.ts';
 export const WORKSPACE_MANIFEST_PREFIX = 'data_governance/file_manifests/workspaces';
 export const WORKSPACE_OBJECT_PREFIX = 'data_governance/workspaces';
 export type WorkspaceManifest = FileManifest<WorkspaceEntry>;
-export interface WorkspaceManifestOptions extends ValidateRemoteFormatOptions { tombstones: AsyncWorkspaceTombstones }
+export interface WorkspaceManifestOptions extends ValidateRemoteFormatOptions {
+  tombstones: AsyncWorkspaceTombstones;
+  localStorage?: StorageService;
+}
+export type WorkspaceDeletions = Map<string, { id: string; entry: WorkspaceTombstoneEntry }>;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 export const compareFileText = (a: string, b: string) => compareUtf8(a, b);
-export function timestampAfter(candidate: string, reference: string): boolean {
-  if (rustTrim(candidate) === '' || rustTrim(reference) === '') return false;
-  const a = parseFlexibleTimestampSqlite(candidate), b = parseFlexibleTimestampSqlite(reference);
-  return a !== null && b !== null ? a.epochNanos > b.epochNanos : compareFileText(candidate, reference) > 0;
-}
+export { timestampAfter };
 
 export async function publishWorkspaceManifest(storage: CloudStorage, manifest: WorkspaceManifest, options: ValidateRemoteFormatOptions): Promise<void> {
   await validateRemoteFormat(storage, true, options);
@@ -37,7 +37,10 @@ export async function publishWorkspaceManifest(storage: CloudStorage, manifest: 
   await putAndReread(storage, `${WORKSPACE_MANIFEST_PREFIX}/${globalThis.crypto.randomUUID()}.json`, bytes, '文件级工作区清单');
 }
 
-export async function downloadWorkspacesManifest(storage: CloudStorage, options: WorkspaceManifestOptions): Promise<WorkspaceManifest> {
+export async function downloadWorkspacesManifest(
+  storage: CloudStorage, options: WorkspaceManifestOptions, previous?: Map<string, WorkspaceEntry>,
+  resolved?: WorkspaceDeletions,
+): Promise<WorkspaceManifest> {
   const manifests: WorkspaceManifest[] = [];
   let legacy;
   try { legacy = await storage.get('data_governance/workspaces_manifest.json'); }
@@ -61,18 +64,24 @@ export async function downloadWorkspacesManifest(storage: CloudStorage, options:
     try { manifests.push(parseWorkspaceManifest(decoded)); }
     catch (error) { throw new SyncError(`Database error: 解析工作区清单 ${file.key} 失败: ${message(error)}`); }
   }
-  const merged: WorkspaceManifest = { entries: new Map(), updated_at: '' };
-  for (const manifest of manifests) {
-    if (compareFileText(manifest.updated_at, merged.updated_at) > 0) merged.updated_at = manifest.updated_at;
-    for (const [id, entry] of manifest.entries) {
-      const current = merged.entries.get(id);
-      if (current === undefined || entry.revision > current.revision || (entry.revision === current.revision && compareFileText(entry.sha256, current.sha256) > 0)) merged.entries.set(id, entry);
+  const tombstones = await options.tombstones.downloadWorkspaceTombstones(adaptTombstoneStorage(storage), options.codec);
+  const deletions: Record<string, WorkspaceTombstoneEntry> = Object.create(null);
+  const raw = Object.entries(tombstones.entries);
+  if (raw.length) {
+    const removed = deletedWorkspaceIds(options.localStorage);
+    const names = new Set(manifests.flatMap(manifest => [...manifest.entries.keys()]));
+    for (const [key, entry] of raw) {
+      const logical = key.startsWith('ws_') ? key.slice(3) : key;
+      const legacy = `ws_${key}`;
+      if (names.has(key) && names.has(legacy) && !removed.has(logical) && !removed.has(key)) {
+        throw new SyncError(`Database error: 无法确认工作区删除记录的归属，已保留两个工作区: ${key}`);
+      }
+      const id = removed.has(key) && !removed.has(logical) ? legacy : key;
+      resolved?.set(key, { id, entry });
+      if (!deletions[id] || timestampAfter(entry.deleted_at, deletions[id]!.deleted_at)) deletions[id] = entry;
     }
   }
-  const tombstones = await options.tombstones.downloadWorkspaceTombstones(adaptTombstoneStorage(storage), options.codec);
-  for (const [id, tombstone] of Object.entries(tombstones.entries)) {
-    const entry = merged.entries.get(id);
-    if (entry && !timestampAfter(entry.updated_at, tombstone.deleted_at)) merged.entries.delete(id);
-  }
-  return merged;
+  return mergeFileManifests(manifests, (entry, current) =>
+    entry.revision > current.revision || (entry.revision === current.revision && compareFileText(entry.sha256, current.sha256) > 0),
+  deletions, previous);
 }

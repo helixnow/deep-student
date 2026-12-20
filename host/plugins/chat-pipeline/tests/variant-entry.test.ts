@@ -172,6 +172,28 @@ describe('multi_variant.rs execution (service entry)', () => {
     expect(complete.usage?.totalTokens).toBe(12);
   });
 
+  it('preserves prior versions and the single user question during a parallel retry', async () => {
+    const t = session();
+    const request = { sessionId: t.sessionId, content: 'compare again',
+      assistantMessageId: t.assistantId, options: { parallelModelIds: ['cfg-alpha', 'cfg-beta'], memoryEnabled: false } };
+    await host.ctx.chatPipeline.execute(window, { ...request, userMessageId: t.userId }, new AbortController().signal, null);
+    const previous = host.ctx.chatSession.getMessage(t.assistantId)!;
+    const originalVariants = previous.variants!;
+    const retryId = 'var_new_parallel';
+    host.ctx.chatSession.updateMessage({ ...previous, blockIds: [], activeVariantId: retryId, variants: [
+      ...originalVariants, { id: retryId, modelId: 'cfg-alpha', status: 'streaming', blockIds: [], createdAt: Date.now() },
+    ] });
+    await host.ctx.chatPipeline.execute(window, { ...request, userMessageId: null, options: {
+      ...request.options, skipUserMessageSave: true, skipAssistantMessageSave: true, targetVariantId: retryId,
+    } }, new AbortController().signal, null);
+    const after = host.ctx.chatSession.getMessage(t.assistantId)!;
+    expect(host.ctx.chatSession.getSessionMessages(t.sessionId).map(m => m.id)).toEqual([t.userId, t.assistantId]);
+    expect(after.variants!.slice(0, 2)).toEqual(originalVariants);
+    expect(after.variants!.slice(2).map(v => v.status)).toEqual(['success', 'success']);
+    expect(after.variants![2]!.id).toBe(retryId);
+    expect(host.ctx.chatSession.getMessageBlocks(t.assistantId)).toHaveLength(4);
+  });
+
   it('executeVariantRetry reruns one variant with the original history excluded and re-activates it', async () => {
     const t = session(); requests.length = 0;
     await host.ctx.chatPipeline.execute(window, { sessionId: t.sessionId, content: 'first question',

@@ -49,11 +49,15 @@ const SKELETON_BAR_HEIGHTS = [42, 68, 30, 84, 55, 24, 73, 48, 62, 36, 90, 52, 28
  * 移动端由 Todo 页 inline 子屏承载（showTitle=false 时标题走统一顶栏）。
  */
 export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTitle = true }) => {
-  const { t, i18n } = useTranslation('todo');
+  const { t, i18n } = useTranslation(['todo', 'common']);
   const streakDays = usePomodoroStore((s) => s.streakDays);
   const syncCalendarDay = usePomodoroStore((s) => s.syncCalendarDay);
   const todayKey = useLocalDateKey();
   const [mode, setMode] = useState<ViewMode>(7);
+  const [statsFailed, setStatsFailed] = useState(false);
+  const [weekFailed, setWeekFailed] = useState(false);
+  const [hourFailed, setHourFailed] = useState(false);
+  const [retry, setRetry] = useState({ stats: 0, week: 0, hour: 0 });
   const [stats, setStats] = useState<PomodoroDailyStat[] | null>(null);
   // 触屏明细：hover Tooltip 在 coarse 指针上不可达，tap 选中后在图表下方
   // 固定明细行展示当日数值（再次 tap 取消选中）
@@ -67,18 +71,19 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
   useEffect(() => {
     let cancelled = false;
     setStats(null);
+    setStatsFailed(false);
     setSelectedDate(null);
     getPomodoroDailyStats(days)
       .then((data) => {
         if (!cancelled) setStats(data);
       })
       .catch(() => {
-        if (!cancelled) setStats([]);
+        if (!cancelled) setStatsFailed(true);
       });
     return () => {
       cancelled = true;
     };
-  }, [days, todayKey]);
+  }, [days, todayKey, retry.stats]);
 
   // ===== 周对比：本周至今 vs 上周同期（固定取近 14 天，与展示模式无关） =====
   const [weekCompare, setWeekCompare] = useState<{
@@ -90,6 +95,8 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
 
   useEffect(() => {
     let cancelled = false;
+    setWeekCompare(null);
+    setWeekFailed(false);
     getPomodoroDailyStats(14)
       .then((data) => {
         if (cancelled) return;
@@ -105,11 +112,13 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
         }
         setWeekCompare({ thisWeekSeconds, lastWeekSeconds, elapsedDays: dayIdx + 1 });
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setWeekFailed(true);
+      });
     return () => {
       cancelled = true;
     };
-  }, [todayKey]);
+  }, [todayKey, retry.week]);
 
   // ===== 时段分布：本范围内工作记录按开始小时分桶（秒），手写 SVG 直方图 =====
   const [hourDist, setHourDist] = useState<number[] | null>(null);
@@ -117,6 +126,7 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
   useEffect(() => {
     let cancelled = false;
     setHourDist(null);
+    setHourFailed(false);
     const endKey = todayKey;
     const startKey = shiftLocalDateKey(endKey, -(days - 1));
     listPomodorosInRange(startKey, endKey)
@@ -131,12 +141,23 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
         setHourDist(bins);
       })
       .catch(() => {
-        if (!cancelled) setHourDist(new Array<number>(24).fill(0));
+        if (!cancelled) setHourFailed(true);
       });
     return () => {
       cancelled = true;
     };
-  }, [days, todayKey]);
+  }, [days, todayKey, retry.hour]);
+
+  const failedSections = [
+    weekFailed && t('pomodoro.statsPopover.weekCompareTitle'),
+    hourFailed && t('pomodoro.statsPopover.hourDist'),
+  ].filter(Boolean).join(i18n.language?.startsWith('zh') ? '、' : ', ');
+
+  const retryFailed = () => setRetry((prev) => ({
+    stats: prev.stats + Number(statsFailed),
+    week: prev.week + Number(weekFailed),
+    hour: prev.hour + Number(hourFailed),
+  }));
 
   const summary = useMemo(() => {
     if (!stats || stats.length === 0) {
@@ -273,7 +294,7 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
       </div>
 
       {/* 主视觉数字锚点 + 单行轻量副指标 */}
-      {stats === null ? (
+      {statsFailed ? null : stats === null ? (
         <div className="mb-2.5 flex items-baseline gap-3" role="status" aria-label={t('pomodoro.statsPopover.loading')}>
           <Skeleton className="h-7 w-24" />
           <Skeleton className="h-3.5 w-20" />
@@ -334,7 +355,20 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
       )}
 
       {/* 图表区 */}
-      {stats === null ? (
+      {(statsFailed || failedSections) && (
+        <div role="status" className={cn(
+          'flex flex-wrap items-center justify-center gap-2 text-sm text-muted-foreground',
+          statsFailed ? 'min-h-28' : 'mb-2',
+        )}>
+          {statsFailed
+            ? t('pomodoro.statsPopover.loadFailed')
+            : t('pomodoro.statsPopover.partialLoadFailed', { sections: failedSections })}
+          <DsButton variant="ghost" size="sm" onClick={retryFailed}>
+            {t('common:retry')}
+          </DsButton>
+        </div>
+      )}
+      {statsFailed ? null : stats === null ? (
         mode === 'heatmap' ? (
           <Skeleton className="h-24 w-full rounded-md" />
         ) : (
@@ -505,7 +539,7 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
       )}
 
       {/* 时段分布：本范围内 24 小时手写 SVG 直方图（高峰时段实心高亮） */}
-      {hourSummary && hourDist && summary.focusSeconds > 0 && (
+      {hourSummary && hourDist && hourSummary.max > 0 && (
         <div className="mt-2 border-t border-[color:var(--shell-workspace-border)] pt-2">
           <div className="mb-1 flex items-center justify-between text-2xs text-muted-foreground/70">
             <span>{t('pomodoro.statsPopover.hourDist', { defaultValue: '时段分布' })}</span>

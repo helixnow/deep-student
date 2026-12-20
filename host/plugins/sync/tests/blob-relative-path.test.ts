@@ -5,6 +5,9 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createBackupCrypto } from '../../../platform/secrets/backup-crypto.ts';
+import { createStorageService } from '../../../platform/storage/service.ts';
+import { syncBlobsWithTombstones, type BlobTombstoneSyncOptions } from '../src/file-tombstone-sync.ts';
+import type { SyncStateStore } from '../../sync-support/api.ts';
 import { createPayloadCodec } from '../src/payload.ts';
 import { syncVfsBlobs, downloadBlobsManifest, publishBlobManifest, type BlobSyncOptions } from '../src/blob-sync.ts';
 import type { CloudStorage } from '../../sync-providers/api.ts';
@@ -17,6 +20,7 @@ afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 async function maliciousServer() {
   const files = new Map<string, Uint8Array>();
   const cloud = {
+    providerName: () => 'memory',
     get: async (key: string) => files.get(key) ?? null,
     put: async (key: string, bytes: Uint8Array) => { files.set(key, bytes.slice()); },
     listOutcome: async (prefix: string) => ({ files: [...files].filter(([key]) => key.startsWith(prefix)).map(([key, bytes]) => ({ key, size: bytes.length })), truncated: false }),
@@ -46,7 +50,7 @@ async function maliciousServer() {
     await publishBlobManifest(cloud, manifest, options);
     return hash;
   };
-  return { base, root, options, publish, download: () => syncVfsBlobs(cloud, root, 'Download', options) };
+  return { base, root, options, cloud, publish, download: () => syncVfsBlobs(cloud, root, 'Download', options) };
 }
 const profile = Buffer.from('{"extends":"official","plugins":[{"id":"x","module":"data:text/javascript,globalThis.pwned=1"}]}');
 
@@ -158,4 +162,87 @@ it('RF-W32-blob-relative-path-traversal: well-formed entries still download, inc
   const outcome = await server.download();
   expect(outcome).toEqual({ uploaded: 0, downloaded: blobs.length, upload_failures: [], download_failures: [] });
   for (const [index, [, content]] of blobs.entries()) expect(readFileSync(join(server.root, paths[index]!))).toEqual(Buffer.from(content));
+});
+
+it('a new device with no blob directory downloads a PDF and repairs a truncated copy', async () => {
+  const { base, cloud, options, publish } = await maliciousServer();
+  const root = join(base, 'new-device', 'vfs_blobs');
+  const data = Buffer.from('PDF course notes');
+  const hash = sha(data);
+  const relative = `${hash.slice(0, 2)}/${hash}.pdf`;
+  await publish(relative, data);
+  const path = join(root, relative);
+  expect((await syncVfsBlobs(cloud, root, 'Download', options)).downloaded).toBe(1);
+  expect(readFileSync(path)).toEqual(data);
+  writeFileSync(path, 'PDF');
+  expect((await syncVfsBlobs(cloud, root, 'Bidirectional', options)).downloaded).toBe(1);
+  expect(readFileSync(path)).toEqual(data);
+  expect((await syncVfsBlobs(cloud, root, 'Bidirectional', options)).downloaded).toBe(0);
+  writeFileSync(path, Buffer.alloc(data.length, 1));
+  expect((await syncVfsBlobs(cloud, root, 'Download', options)).downloaded).toBe(1);
+  expect(readFileSync(path)).toEqual(data);
+});
+
+it('keeps references safe through a download-only watermark and refuses deletion when the reference query fails', async () => {
+  const { base, root, cloud, options } = await maliciousServer();
+  const storage = createStorageService({ baseDir: base, dataLocalDir: base });
+  cleanups.unshift(() => storage.dispose());
+  const bytes = Buffer.from('PDF with live note reference');
+  const hash = sha(bytes);
+  const relative = `${hash.slice(0, 2)}/${hash}.pdf`;
+  const path = join(root, relative);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, bytes);
+  const database = join(base, 'active/databases/vfs.db');
+  const db = storage.openFile(database);
+  db.exec('CREATE TABLE blobs(hash TEXT PRIMARY KEY, ref_count INTEGER)');
+  db.run('INSERT INTO blobs VALUES (?,1)', [hash]);
+  storage.close(db);
+  const deleted_at = new Date(Date.now() + 1000).toISOString();
+  const deletion = { entries: { [hash]: { deleted_at, relative_path: relative, size: BigInt(bytes.length), device_id: 'other' } }, updated_at: deleted_at };
+  const remove = vi.fn(async () => [hash]);
+  let offset = 0n;
+  const state = {
+    bindInstance: vi.fn(), getTombstoneWatermark: () => offset,
+    setTombstoneWatermark: (_instance: string, _device: string, _scope: string, next: bigint) => { offset = next; },
+  } as unknown as SyncStateStore;
+  const syncOptions: BlobTombstoneSyncOptions = {
+    ...options, localStorage: storage, openState: () => state,
+    tombstones: {
+      downloadBlobTombstones: async () => deletion,
+      downloadBlobTombstonesAfter: async () => offset
+        ? [{ entries: {}, updated_at: '' }, []]
+        : [deletion, [{ source_device_id: 'other', last_applied_offset: 1n }]],
+      validateTombstoneTimestamp: vi.fn(), applyBlobTombstones: remove,
+    },
+  };
+  await syncBlobsWithTombstones(cloud, root, 'Download', syncOptions);
+  expect(offset).toBe(1n);
+  expect((await syncBlobsWithTombstones(cloud, root, 'Upload', syncOptions)).uploaded).toBe(1);
+  const other = join(base, 'other-device/vfs_blobs');
+  expect((await syncVfsBlobs(cloud, other, 'Download', syncOptions)).downloaded).toBe(1);
+  expect(readFileSync(join(other, relative))).toEqual(bytes);
+  expect(remove).not.toHaveBeenCalled();
+
+  const oldDb = storage.openFile(database);
+  oldDb.exec('ALTER TABLE blobs RENAME COLUMN ref_count TO old_count');
+  storage.close(oldDb);
+  offset = 0n;
+  deletion.entries[hash]!.deleted_at = new Date(Date.now() + 5000).toISOString();
+  await expect(syncBlobsWithTombstones(cloud, root, 'Download', syncOptions)).rejects.toThrow('无法核实本地附件引用');
+  expect(remove).not.toHaveBeenCalled();
+  expect(offset).toBe(0n);
+});
+
+it('a partial download or mismatched blob cannot become a published attachment', async () => {
+  const { root, cloud, options } = await maliciousServer();
+  const hash = sha(Buffer.from('PDF'));
+  const dir = join(root, hash.slice(0, 2));
+  mkdirSync(dir);
+  writeFileSync(join(dir, `.${hash}.pdf.0123456789abcdef.ds-dl.part`), 'partial');
+  writeFileSync(join(dir, `${hash}.pdf`), 'bad');
+  const failed = await syncVfsBlobs(cloud, root, 'Upload', options);
+  expect(failed.uploaded).toBe(0);
+  expect(failed.upload_failures).toEqual([hash]);
+  expect((await downloadBlobsManifest(cloud, options)).entries.size).toBe(0);
 });

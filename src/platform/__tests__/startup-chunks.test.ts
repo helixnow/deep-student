@@ -80,3 +80,19 @@ describe('vite.config manualChunks: ui-boot never forms a static cycle with the 
     await expect(chunksOf(cjsGraph, '/app/src/main.tsx', unpinned)).rejects.toThrow(/Circular chunk: .*vendor-(micro|react).*vendor-(micro|react)/);
   });
 });
+
+it('loads Mermaid diagrams only when their dynamic entry is requested', async () => {
+  const main = '/app/src/main.tsx';
+  const engine = '/app/node_modules/mermaid/dist/mermaid.core.mjs';
+  const flow = '/app/node_modules/mermaid/dist/chunks/mermaid.core/flowDiagram-sample.mjs';
+  const language = '/app/node_modules/refractor/lang/mermaid.js';
+  const chunks = await chunksOf({
+    [main]: `import '${language}'; import('${engine}').then(m => m.draw());`,
+    [language]: 'console.log("register language")',
+    [engine]: `export const draw = () => import('${flow}');`,
+    [flow]: 'console.log("draw diagram")',
+  }, main);
+  expect(chunks['vendor-mermaid'].modules).toEqual([engine]);
+  expect(chunks.main.modules).toContain(language);
+  expect(Object.values(chunks).some(c => c.modules.includes(flow))).toBe(true);
+});

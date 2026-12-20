@@ -4,7 +4,7 @@
  * 黑底沉浸式布局 + 悬浮控制条（播放时 2.5s 自动隐藏，隐藏时光标一并隐藏）。
  * 能力：播放/暂停、±10s（700ms 窗口累加一次性 Seek）、可拖进度（含缓冲显示与 160ms 防抖缩略图预览）、
  * 倍速（含长按 450ms 临时 3.0x 倍速播放松手恢复）、循环、音量+静音（记忆，hover 展开滑杆）、
- * 全屏、快捷键（空格 / ← → / M / F）、缓冲指示、首帧未就绪防黑块闪烁、单击暂停 / 双击全屏。
+ * 全屏、快捷键（J K L / 空格 / ← → / M / F）、缓冲指示、首帧未就绪防黑块闪烁、单击暂停 / 双击全屏。
  */
 
 import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
@@ -31,7 +31,7 @@ import { useMediaPlayback } from './useMediaPlayback';
 import { MediaScrubber, type MediaScrubberMarker, type MediaScrubberRange } from './MediaScrubber';
 import { PlaybackRateMenu } from './PlaybackRateMenu';
 import { QualityMenu, type QualityMenuOption } from './QualityMenu';
-import { hasShortcutModifier, isInteractiveShortcutTarget, SKIP_SECONDS } from './mediaShortcuts';
+import { hasShortcutModifier, isInteractiveShortcutTarget, isPlayerInputEvent, SKIP_SECONDS } from './mediaShortcuts';
 import {
   CumulativeSeekController,
   HoldSpeedBoostController,
@@ -454,19 +454,28 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
-      // 组合键留给壳层/系统（⌘F 搜索、⌘M 最小化、⌘R 刷新等）
       if (hasShortcutModifier(event)) return;
+      if (isPlayerInputEvent(event)) return;
       const onControl = isInteractiveShortcutTarget(event.target);
       switch (event.key) {
+        case 'k':
+        case 'K':
         case ' ':
-          if (onControl) return;
+          if (onControl && event.key === ' ') return;
           event.preventDefault();
-          togglePlay();
+          if (!event.repeat) togglePlay();
           break;
+        case 'j':
+        case 'J':
         case 'ArrowLeft':
-          if (onControl) return;
+          if (onControl && event.key === 'ArrowLeft') return;
           event.preventDefault();
           triggerCumulativeSeek(-SKIP_SECONDS);
+          break;
+        case 'l':
+        case 'L':
+          event.preventDefault();
+          triggerCumulativeSeek(SKIP_SECONDS);
           break;
         case 'ArrowRight': {
           if (onControl) return;
@@ -760,7 +769,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         <button
           type="button"
           aria-label={t('learningHub:mediaPreview.play')}
-          onClick={togglePlay}
+          onClick={() => {
+            // 中央播放键播放后卸载，把后续键盘操作留在播放器内。
+            containerRef.current?.focus({ preventScroll: true });
+            togglePlay();
+          }}
           className="absolute inset-0 z-10 flex cursor-pointer items-center justify-center outline-none"
         >
           <span data-wb-blur-surface className="ui-rise-in flex h-16 w-16 items-center justify-center rounded-full bg-white/15 backdrop-blur-sm transition-colors duration-150 hover:bg-white/25 motion-reduce:transition-none">
@@ -803,11 +816,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 ? t('learningHub:mediaPreview.pause')
                 : t('learningHub:mediaPreview.play')
             }
-            title={
-              isPlaying
-                ? t('learningHub:mediaPreview.pause')
-                : t('learningHub:mediaPreview.play')
-            }
+            title={`${isPlaying ? t('learningHub:mediaPreview.pause') : t('learningHub:mediaPreview.play')} (K)`}
+            aria-keyshortcuts="K"
             onClick={togglePlay}
             disabled={!isReady}
             className={cn(overlayButtonClass, 'shrink-0')}
@@ -826,7 +836,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 size="sm"
                 iconOnly
                 aria-label={t('learningHub:mediaPreview.skipBackward')}
-                title={t('learningHub:mediaPreview.skipBackward')}
+                title={`${t('learningHub:mediaPreview.skipBackward')} (J)`}
+                aria-keyshortcuts="J"
                 onClick={() => triggerCumulativeSeek(-SKIP_SECONDS)}
                 disabled={!isReady}
                 className={cn(overlayButtonClass, 'shrink-0')}
@@ -839,7 +850,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 size="sm"
                 iconOnly
                 aria-label={t('learningHub:mediaPreview.skipForward')}
-                title={t('learningHub:mediaPreview.skipForward')}
+                title={`${t('learningHub:mediaPreview.skipForward')} (L)`}
+                aria-keyshortcuts="L"
                 onClick={() => triggerCumulativeSeek(SKIP_SECONDS)}
                 disabled={!isReady}
                 className={cn(overlayButtonClass, 'shrink-0')}
@@ -852,11 +864,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           <span
             className={cn(
               'shrink-0 whitespace-nowrap font-mono tabular-nums text-white/90',
+              isCompact && !isUltraNarrow && 'flex flex-col text-center',
               isCompact ? 'ml-1 text-2xs' : 'ml-1.5 text-xs',
             )}
           >
             {formatMediaTime(displayedCurrentTime)}
-            <span className="text-white/50"> / {isReady ? formatMediaTime(duration) : '--:--'}</span>
+            <span className="text-white/70">
+              <span className={isCompact && !isUltraNarrow ? 'sr-only' : undefined}> / </span>
+              {isReady ? formatMediaTime(duration) : '--:--'}
+            </span>
           </span>
 
           <div className="min-w-0 flex-1" />
@@ -878,7 +894,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 }
               }}
               data-volume-open={volumeOpen ? 'true' : 'false'}
-              className="group/volume flex items-center gap-1 shrink-0"
+              className="relative flex shrink-0 items-center"
             >
               <DsButton
                 variant="ghost"
@@ -905,12 +921,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               <div
                 data-testid="video-volume-slider-wrap"
                 className={cn(
-                  'overflow-hidden transition-all duration-150 motion-reduce:transition-none',
-                  volumeOpen
-                    ? isCompact ? 'w-16' : 'w-20'
-                    : isCompact
-                      ? 'w-0 group-hover/volume:w-16'
-                      : 'w-0 group-hover/volume:w-20',
+                  'absolute bottom-full left-1/2 z-10 -translate-x-1/2 rounded-lg bg-black/80 px-3 py-2',
+                  volumeOpen ? 'flex' : 'hidden',
                 )}
               >
                 <Slider
@@ -919,7 +931,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   step={0.05}
                   onValueChange={handleVolumeSlider}
                   aria-label={t('learningHub:mediaPreview.volume')}
-                  className={isCompact ? 'w-16' : 'w-20'}
+                  className="h-8 !w-24"
                 />
               </div>
             </div>

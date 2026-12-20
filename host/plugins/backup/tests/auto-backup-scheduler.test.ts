@@ -2,7 +2,7 @@
  * V04-01 自动备份调度器（Rust `backup_config.rs:276–711`）：假计时器 + 注入时钟，真实 F3 存储服务、
  * 真实备份/ZIP 流程，设置读写走 `ctx.settings`。
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { TestHost } from '../../../kernel/testing.ts';
@@ -13,19 +13,25 @@ import {
   AUTO_BACKUP_CHECK_INTERVAL_MS, AUTO_BACKUP_INITIAL_DELAY_MS, AUTO_BACKUP_RUNNING, createAutoBackupScheduler,
   type AutoBackupScheduler,
 } from '../src/auto-backup-scheduler.ts';
-import type { BackupVerifyResult } from '../src/backup-manager.ts';
+import { findBackup, verifyWithAssets, type BackupVerifyResult } from '../src/backup-manager.ts';
+import { validateForSlotRestore } from '../src/manifest.ts';
 import { Jobs } from '../src/jobs.ts';
 import { Operations } from '../src/operations.ts';
-import { createBackupHost, createDatabaseFile } from './helpers.ts';
+import { createBackupHost, createDatabaseFile, fullBackupFiles, fullManifest, writeBackup } from './helpers.ts';
 
-/** 只替换调度器剥离密钥后的那一次校验；createBackup 内部的校验走模块内绑定，不受影响。 */
-const portableVerify = vi.hoisted(() => ({ result: null as BackupVerifyResult | null }));
+/** Inject publication faults without bypassing the internal createBackup checks. */
+const portableVerify = vi.hoisted(() => ({
+  result: null as BackupVerifyResult | null,
+  beforeVerify: null as ((root: string, id: string) => void) | null,
+}));
 vi.mock('../src/backup-manager.ts', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/backup-manager.ts')>();
   return {
     ...actual,
-    verifyWithAssets: async (...args: Parameters<typeof actual.verifyWithAssets>) =>
-      portableVerify.result ?? actual.verifyWithAssets(...args),
+    verifyWithAssets: async (...args: Parameters<typeof actual.verifyWithAssets>) => {
+      portableVerify.beforeVerify?.(args[1], args[2].backup_id);
+      return portableVerify.result ?? actual.verifyWithAssets(...args);
+    },
   };
 });
 
@@ -59,6 +65,7 @@ const storages: StorageServiceImpl[] = [];
 const schedulers: AutoBackupScheduler[] = [];
 afterEach(async () => {
   portableVerify.result = null;
+  portableVerify.beforeVerify = null;
   for (const scheduler of schedulers.splice(0)) scheduler.stop();
   vi.useRealTimers();
   if (AUTO_BACKUP_RUNNING.isRunning()) AUTO_BACKUP_RUNNING.release();
@@ -191,19 +198,21 @@ it('V04-01 a due check without a previous time publishes auto-backup-YYYYmmdd-HH
     kind: 'export', status: 'completed', message: `自动备份完成: ${zipName}`,
     result: {
       success: true, output_path: zipName, resolved_path: null,
-      message: '自动便携归档已发布（未加密 ZIP 不含密钥材料，导入后不能整槽恢复；恢复后需重新输入 API 凭据）',
+      message: '本机完整恢复点已保存，可在备份列表中恢复。另存的未加密 ZIP 不含回收站、密钥、凭据设置和文件名标记为敏感的附件，无法单独整机恢复。',
       error: null, duration_ms: null,
-      stats: { automatic: true, recovery_kind: 'partial_archive', restorable: false },
+      stats: { automatic: true, recovery_kind: 'partial_archive', restorable: false,
+        local_backup_id: expect.stringMatching(/_auto$/), local_restorable: true },
       requires_restart: false, checkpoint_path: null, resumable_job_id: null,
     },
   });
   const progress = (env.host.eventsNamed('backup-job-progress') as Array<Record<string, unknown>>)
     .filter(event => event.job_id === jobId && event.status === 'running')
-    .map(event => [event.phase, event.progress, event.message, event.processed_items, event.total_items]);
+    .map(event => [event.phase, event.progress, event.message, event.processed_items, event.total_items, event.cancellable]);
   expect(progress).toEqual([
-    ['scan', 2, '自动灾备：正在建立一致性快照', 0, 4],
-    ['verify', 65, '一致性屏障已解除；资产与数据库必须同属一个快照，因此快照阶段无法进一步缩短', 2, 4],
-    ['compress', 80, '一致性屏障已解除；正在压缩并发布自动备份', 3, 4],
+    ['scan', 2, '自动灾备：正在建立一致性快照', 0, 4, true],
+    ['verify', 65, '一致性屏障已解除；资产与数据库必须同属一个快照，因此快照阶段无法进一步缩短', 2, 4, true],
+    ['compress', 80, '一致性屏障已解除；正在压缩并发布自动备份', 3, 4, true],
+    ['replace', 80, '一致性屏障已解除；正在压缩并发布自动备份', 3, 4, false],
   ]);
   expect(await zipManifest(join(env.backupsDir, zipName))).toMatchObject({ key_policy: 'excluded_portable' });
   // 暂存目录、快照屏障与全局租约都已释放。
@@ -363,6 +372,7 @@ it('V04-01 rotation keeps the newest max_backup_count auto-backup ZIPs and never
   });
   await firstCheck(env);
   expect(readdirSync(env.backupsDir).sort()).toEqual([
+    expect.stringMatching(/_auto$/),
     'auto-backup-20260102-000000.zip', 'auto-backup-20261107-000200.zip', 'backup-manual', 'manual-backup.zip', 'notes.txt',
   ]);
   expect(env.logs).toContainEqual({
@@ -475,6 +485,114 @@ it('V04-01 key material is stripped from the published ZIP and the portable arch
   expect(env.jobs.getJob(status(env)!.lastJobId as string)).toMatchObject({ status: 'completed' });
 });
 
+it('keeps restorable automatic snapshots locally, never sends keys to the custom ZIP folder, and rotates only its own backups', async () => {
+  const env = await setup(enabled());
+  const external = join(env.host.app.dataDir, 'external-drive');
+  mkdirSync(external);
+  const config = enabled({ backupDirectory: external, maxBackupCount: 1 });
+  env.settings.set(CONFIG_KEY, JSON.stringify(config));
+  seedSecrets(env);
+  const filename = '课程笔记 01.pdf';
+  const source = join(env.activeDir, 'documents', filename);
+  mkdirSync(join(env.activeDir, 'documents'));
+  writeFileSync(source, 'Monday');
+  writeFileSync(join(env.activeDir, 'documents', 'credentials.json'), 'local-only attachment');
+  writeFileSync(join(env.activeDir, 'documents', 'tokenization.pdf'), 'NLP lecture');
+  for (const id of ['manual-backup', '20260101_000000_1234abcd_001_pre_restore', 'custom_auto']) {
+    const manual = fullManifest(id);
+    writeBackup(env.backupsDir, manual, fullBackupFiles(manual));
+  }
+  const localId = async () => {
+    const backups = await env.host.invoke<Array<{ path: string; restorable: boolean }>>('data_governance_get_backup_list', {});
+    expect(backups.map(b => b.path)).toEqual(expect.arrayContaining(['manual-backup', '20260101_000000_1234abcd_001_pre_restore', 'custom_auto']));
+    const points = backups.filter(b => /_\d{3}_auto$/.test(b.path));
+    expect(points).toHaveLength(1);
+    expect(points[0]!.restorable).toBe(true);
+    return points[0]!.path;
+  };
+  await firstCheck(env);
+  const first = await localId();
+  const manifest = findBackup(env.backupsDir, first);
+  expect(manifest.key_policy).toBe('included_local');
+  validateForSlotRestore(manifest);
+  expect(await verifyWithAssets(env.host.ctx, env.backupsDir, manifest)).toMatchObject({ isValid: true });
+  expect(readFileSync(join(env.backupsDir, first, 'assets', 'documents', filename), 'utf8')).toBe('Monday');
+  expect(readFileSync(join(env.backupsDir, first, 'crypto', '.master_key'))).toEqual(readFileSync(join(env.host.app.dataDir, '.master_key')));
+  expect(readdirSync(external)).toEqual(['auto-backup-20261107-000200.zip']);
+  const exported = join(external, 'auto-backup-20261107-000200.zip');
+  const names = await zipEntries(exported);
+  expect(names.some(name => name.startsWith('crypto/'))).toBe(false);
+  expect(names).toContain(`assets/documents/${filename}`);
+  const portable = await zipManifest(exported);
+  expect(portable.assets).toMatchObject({ total_files: 1, skipped_files: 2, skip_reasons: { sensitive_file: 2 } });
+  expect(portable.coverage).toMatchObject({ domains: {
+    'asset-root:documents': { status: 'failed', file_count: 1, total_size: 6, paths: [`assets/documents/${filename}`] },
+  } });
+  for (const name of ['credentials.json', 'tokenization.pdf']) {
+    expect(readFileSync(join(env.backupsDir, first, 'assets', 'documents', name))).toEqual(readFileSync(join(env.activeDir, 'documents', name)));
+    expect(names).not.toContain(`assets/documents/${name}`);
+    expect(JSON.stringify(portable)).not.toContain(name);
+  }
+  writeFileSync(source, 'Tuesday');
+  await env.advance(24 * AUTO_BACKUP_CHECK_INTERVAL_MS);
+  await env.drain();
+  const second = await localId();
+  expect(second).not.toBe(first);
+  expect(readFileSync(join(env.backupsDir, second, 'assets', 'documents', filename), 'utf8')).toBe('Tuesday');
+  expect(autoZips(external)).toHaveLength(1);
+  const previousZip = autoZips(external);
+  writeFileSync(source, 'Wednesday');
+  portableVerify.result = { isValid: false, databaseErrors: ['disk I/O error'], assetErrors: [] };
+  await env.advance(24 * AUTO_BACKUP_CHECK_INTERVAL_MS);
+  await env.drain();
+  expect(status(env)?.lastError).toContain('disk I/O error');
+  expect(await localId()).toBe(second);
+  expect(autoZips(external)).toEqual(previousZip);
+  expect(readFileSync(join(env.backupsDir, second, 'assets', 'documents', filename), 'utf8')).toBe('Tuesday');
+  expect(stagingDirs(env)).toEqual([]);
+});
+
+it.each(['attachment', 'zip'])('keeps the previous pair when the published %s changes at the same size', async fault => {
+  const env = await setup(enabled({ maxBackupCount: 1 }));
+  const name = 'lesson.pdf';
+  mkdirSync(join(env.activeDir, 'documents'), { recursive: true });
+  writeFileSync(join(env.activeDir, 'documents', name), 'lesson');
+  await firstCheck(env);
+  const previous = readdirSync(env.backupsDir).find(id => id.endsWith('_auto'))!;
+  const previousZip = autoZips(env.backupsDir)[0]!;
+  const successAt = status(env)!.lastSuccessAt;
+  expect(successAt).toBeTruthy();
+  let current = '';
+  portableVerify.beforeVerify = (root, id) => {
+    if (root !== env.backupsDir || id === previous) return;
+    current = id;
+    const file = fault === 'attachment' ? join(root, id, 'assets', 'documents', name)
+      : join(root, autoZips(root).find(item => item !== previousZip)!);
+    const bytes = readFileSync(file);
+    bytes[0] = bytes[0]! ^ 1;
+    writeFileSync(file, bytes);
+  };
+  await env.advance(24 * AUTO_BACKUP_CHECK_INTERVAL_MS);
+  await env.drain();
+  portableVerify.beforeVerify = null;
+  expect(current).toBeTruthy();
+  expect(status(env)).toMatchObject({ lastSuccessAt: successAt, lastError: expect.stringContaining('已保留旧备份') });
+  expect(env.jobs.getJob(status(env)!.lastJobId as string)?.status).toBe('failed');
+  expect(autoZips(env.backupsDir)).toContain(previousZip);
+  expect((await verifyWithAssets(env.host.ctx, env.backupsDir, findBackup(env.backupsDir, previous))).isValid).toBe(true);
+  if (fault !== 'attachment') return;
+  const validDbs = Array.from({ length: 4 }, () => ({ is_valid: true, error: null }));
+  const report = await env.host.invoke('data_governance_verify_backup', { backupId: current });
+  expect(report).toMatchObject({ is_valid: false, checksum_match: false, databases_verified: validDbs });
+  const shorter = join(env.backupsDir, current, 'assets', 'documents', name);
+  writeFileSync(shorter, 'short');
+  const list = await env.host.invoke<Array<{ path: string }>>('data_governance_get_backup_list', {});
+  expect(list.find(item => item.path === current)).toMatchObject({
+    backup_type: 'full', restorable: false, recovery_kind: 'damaged',
+  });
+  expect(list.find(item => item.path === previous)).toMatchObject({ restorable: true });
+});
+
 it('RF-W30-auto-backup-portable-verify-result: an invalid post-strip verification fails the attempt instead of publishing the archive', async () => {
   const env = await setup(enabled());
   seedSecrets(env);
@@ -490,6 +608,33 @@ it('RF-W30-auto-backup-portable-verify-result: an invalid post-strip verificatio
   expect(env.jobs.getJob(current.lastJobId as string)).toMatchObject({ status: 'failed', message: error });
   expect(autoZips(env.backupsDir)).toEqual([]);
   expect(env.settings.has(LAST_KEY)).toBe(false);
+  expect(stagingDirs(env)).toEqual([]);
+});
+
+it('rejects a custom folder inside the active documents tree to avoid recursively backing up previous ZIPs', async () => {
+  const env = await setup(enabled());
+  const documents = join(env.activeDir, 'documents');
+  mkdirSync(documents);
+  const alias = join(env.host.app.dataDir, 'external-link');
+  symlinkSync(documents, alias, 'dir');
+  env.settings.set(CONFIG_KEY, JSON.stringify(enabled({ backupDirectory: alias })));
+  await firstCheck(env);
+  expect(status(env)?.lastError).toContain('不能位于学习数据槽内');
+  expect(readdirSync(documents)).toEqual([]);
+  expect(stagingDirs(env)).toEqual([]);
+});
+
+it('never publishes local key material through a redirected recovery folder', async () => {
+  const env = await setup(enabled());
+  seedSecrets(env);
+  const external = join(env.host.app.dataDir, 'external-link');
+  mkdirSync(external);
+  mkdirSync(join(env.host.app.dataDir, 'recovery'), { recursive: true });
+  symlinkSync(external, env.backupsDir, 'dir');
+  env.settings.set(CONFIG_KEY, JSON.stringify(enabled({ backupDirectory: external })));
+  await firstCheck(env);
+  expect(status(env)?.lastError).toContain('本机恢复点目录已重定向');
+  expect(readdirSync(external)).toEqual([]);
   expect(stagingDirs(env)).toEqual([]);
 });
 
@@ -574,4 +719,143 @@ it('V04-01 stop() while the attempt waits for the operation guard cancels it wit
   await env.advance(3 * AUTO_BACKUP_CHECK_INTERVAL_MS);
   expect(env.spawned).toHaveLength(1);
   expect(autoZips(env.backupsDir)).toEqual([]);
+});
+
+
+it('a cancelled automatic backup reports the next hourly retry, not a completed daily cycle', async () => {
+  const env = await setup(enabled());
+  const guard = env.host.ctx.backup.tryAcquireOperation('restore');
+  env.scheduler.start();
+  await env.advance(AUTO_BACKUP_INITIAL_DELAY_MS);
+  const id = status(env)!.lastJobId as string;
+  await env.advance(10_000);
+  expect(env.jobs.requestCancel(id)).toBe(true);
+  guard.release();
+  await env.advance(200);
+  await env.drain();
+  const cancelledStatus = status(env);
+  const retryAt = env.clock.now + HOUR;
+  expect(env.jobs.getJob(id)).toMatchObject({ status: 'cancelled' });
+  expect(autoZips(env.backupsDir)).toEqual([]);
+  await env.advance(AUTO_BACKUP_CHECK_INTERVAL_MS);
+  await env.drain();
+  expect(autoZips(env.backupsDir)).toHaveLength(1);
+  expect(cancelledStatus).toMatchObject({
+    lastSuccessAt: null, lastError: null, nextDueAt: toRfc3339(retryAt),
+  });
+});
+
+it.each([LAST_KEY, STATUS_KEY])('reports a published recovery point even when its success metadata cannot be saved (%s)', async failureKey => {
+  const env = await setup(enabled());
+  const realSet = env.settings.set.bind(env.settings);
+  let injected = false;
+  env.settings.set = (key: string, value: string) => {
+    if (!injected && key === failureKey && (key === LAST_KEY || JSON.parse(value).lastSuccessAt)) {
+      injected = true;
+      throw new Error('injected storage failure');
+    }
+    return realSet(key, value);
+  };
+  await firstCheck(env);
+  expect(injected).toBe(true);
+  const id = status(env)!.lastJobId as string;
+  const job = env.jobs.getJob(id);
+  const output = autoZips(env.backupsDir);
+  expect(output).toHaveLength(1);
+  const local = readdirSync(env.backupsDir).filter(name => name.endsWith('_auto'));
+  expect(local).toHaveLength(1);
+  validateForSlotRestore(findBackup(env.backupsDir, local[0]!));
+  await env.advance(AUTO_BACKUP_CHECK_INTERVAL_MS);
+  await env.drain();
+  expect({ status: job?.status, copies: autoZips(env.backupsDir).length }).toEqual({ status: 'completed', copies: 1 });
+  expect(job?.result).toMatchObject({ success: true, stats: {
+    local_restorable: true, local_backup_id: local[0], status_persisted: false,
+  } });
+  expect(job?.message).toContain('状态保存失败');
+});
+
+it('does not publish to a withdrawn destination when automatic backups are disabled in the queue', async () => {
+  const env = await setup(enabled());
+  const external = join(env.host.app.dataDir, 'former-backup-target');
+  mkdirSync(external);
+  env.settings.set(CONFIG_KEY, JSON.stringify(enabled({ backupDirectory: external })));
+  const guard = env.host.ctx.backup.tryAcquireOperation('restore');
+  env.scheduler.start();
+  await env.advance(AUTO_BACKUP_INITIAL_DELAY_MS);
+  const id = status(env)!.lastJobId as string;
+  env.settings.set(CONFIG_KEY, JSON.stringify(enabled({ autoBackupEnabled: false })));
+  guard.release();
+  await env.advance(200);
+  await env.drain();
+  expect(autoZips(external)).toEqual([]);
+  expect(env.jobs.getJob(id)?.status).toBe('cancelled');
+  expect(status(env)).toMatchObject({ lastSuccessAt: null, lastError: null, nextDueAt: null });
+  expect(env.settings.has(LAST_KEY)).toBe(false);
+});
+
+it('does not promise a next automatic backup when both success records fail to persist', async () => {
+  const env = await setup(enabled());
+  const realSet = env.settings.set.bind(env.settings);
+  env.settings.set = (key: string, value: string) => {
+    if (key === LAST_KEY || (key === STATUS_KEY && JSON.parse(value).lastSuccessAt)) {
+      throw new Error('injected storage failure');
+    }
+    return realSet(key, value);
+  };
+  await firstCheck(env);
+  const job = env.jobs.getJob(status(env)!.lastJobId as string);
+  expect(autoZips(env.backupsDir)).toHaveLength(1);
+  expect(status(env)?.nextDueAt).toBeNull();
+  expect(job).toMatchObject({ status: 'completed', result: { stats: {
+    local_restorable: true, status_persisted: false, next_due_known: false,
+  } } });
+  expect(job?.message).toContain('无法确认下次自动备份时间');
+});
+
+it('aborts before publication if the destination is changed while creating the ZIP', async () => {
+  const env = await setup(enabled());
+  const external = join(env.host.app.dataDir, 'previous-target');
+  mkdirSync(external);
+  env.settings.set(CONFIG_KEY, JSON.stringify(enabled({ backupDirectory: external })));
+  env.host.ctx.backendEvents.listen('backup-job-progress', payload => {
+    if ((payload as Record<string, unknown>).phase === 'compress') {
+      env.settings.set(CONFIG_KEY, JSON.stringify(enabled()));
+    }
+  });
+  await firstCheck(env);
+  expect(readdirSync(external)).toEqual([]);
+  expect(env.jobs.getJob(status(env)!.lastJobId as string)?.status).toBe('cancelled');
+  expect(stagingDirs(env)).toEqual([]);
+  await env.advance(AUTO_BACKUP_CHECK_INTERVAL_MS);
+  await env.drain();
+  expect(autoZips(env.backupsDir)).toHaveLength(1);
+  expect(readdirSync(external)).toEqual([]);
+});
+
+it('keeps the trash history in the private recovery point only, never in the automatic ZIP', async () => {
+  const env = await setup(enabled());
+  const external = join(env.host.app.dataDir, 'synced-folder');
+  mkdirSync(external);
+  env.settings.set(CONFIG_KEY, JSON.stringify(enabled({ backupDirectory: external })));
+  createDatabaseFile(join(env.activeDir, 'databases', 'vfs.db'), `
+    CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT, deleted_at TEXT);
+    INSERT INTO notes VALUES ('nt', 'PrivateTrashedNote', '2026-01-01'), ('nk', 'LiveNote', NULL);
+  `);
+  const asset = join('notes_assets', '_global', 'nt', 'private-lesson.png');
+  mkdirSync(join(env.activeDir, 'notes_assets', '_global', 'nt'), { recursive: true });
+  writeFileSync(join(env.activeDir, asset), 'PrivateTrashedImage');
+  await firstCheck(env);
+  expect(autoZips(external)).toHaveLength(1);
+  const local = readdirSync(env.backupsDir).find(name => name.endsWith('_auto'))!;
+  expect(readFileSync(join(env.backupsDir, local, 'vfs.db')).includes('PrivateTrashedNote')).toBe(true);
+  expect(readFileSync(join(env.backupsDir, local, 'assets', asset), 'utf8')).toBe('PrivateTrashedImage');
+  const reader = await ZipFileReader.open(join(external, autoZips(external)[0]!));
+  try {
+    const exported = await reader.readEntry(reader.find('vfs.db')!);
+    expect(exported.includes('LiveNote')).toBe(true);
+    expect({
+      note: exported.includes('PrivateTrashedNote'),
+      image: reader.find('assets/notes_assets/_global/nt/private-lesson.png') !== undefined,
+    }).toEqual({ note: false, image: false });
+  } finally { await reader.close(); }
 });

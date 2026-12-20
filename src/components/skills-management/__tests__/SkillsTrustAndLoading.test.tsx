@@ -130,6 +130,37 @@ describe('S4-06 skills trust status, notifications, and loading state', () => {
     expect(screen.queryByText('skills:management.empty')).toBeNull();
   });
 
+  it('opens permissions before trust and does not allow a pending skill as a new default', () => {
+    const skill = makeCustomSkill({ location: 'project' });
+    const preview = vi.fn();
+    render(
+      <SkillsList skills={[skill]} defaultSkillIds={[]} onSelectSkill={preview}
+        onEdit={vi.fn()} onDelete={vi.fn()} onToggleDefault={vi.fn()} />
+    );
+    fireEvent.click(screen.getByTestId(`skill-card-trust-${skill.id}`));
+    expect(preview).toHaveBeenCalledWith(skill);
+    expect(setSkillTrustOverrideMock).not.toHaveBeenCalled();
+    expect(screen.queryByText('skills:management.set_default')).toBeNull();
+  });
+
+  it('ignores repeated and modified E, and offers undo for a plain toggle', () => {
+    const skill = makeCustomSkill({ location: 'builtin', isBuiltin: true });
+    resolveEffectiveTrustStatusMock.mockReturnValue('builtin');
+    const { container } = render(
+      <SkillsList skills={[skill]} defaultSkillIds={[]}
+        onEdit={vi.fn()} onDelete={vi.fn()} onToggleDefault={vi.fn()} />
+    );
+    const row = container.querySelector('[data-agent-entity]')!;
+    fireEvent.keyDown(row, { key: 'e', ctrlKey: true });
+    fireEvent.keyDown(row, { key: 'e', repeat: true });
+    expect(setSkillDisabledMock).not.toHaveBeenCalled();
+    fireEvent.keyDown(row, { key: 'e' });
+    expect(setSkillDisabledMock).toHaveBeenCalledWith(skill.id, true);
+    isSkillDisabledMock.mockReturnValue(true);
+    vi.mocked(showGlobalNotification).mock.calls.at(-1)?.[3]?.action?.onClick();
+    expect(setSkillDisabledMock).toHaveBeenLastCalledWith(skill.id, false);
+  });
+
   it('uses set_default label on top-right default toggle without changing aria-label', () => {
     render(
       <SkillsList

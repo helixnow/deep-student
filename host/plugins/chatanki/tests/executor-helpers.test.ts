@@ -811,6 +811,21 @@ describe('chatanki_executor.rs (status snapshot / workflow projection)', () => {
     expect(patch.finalError).toBeNull();
   });
 
+  it('keeps partial generation visible and individual failed segments retryable', () => {
+    const failed = makeTask('Failed');
+    failed.error_message = 'segment failed';
+    const patch = projectChatankiWorkflow(
+      [makeTask('Completed'), failed], [makeCard('generated', 'front', 'back')], null, 0,
+    ).outputPatch;
+    expect(patch).toMatchObject({
+      workflowStatus: 'completed_with_warnings', generationStatus: 'partial',
+      recoveryStatus: 'none', recoveredCards: 0, availableCards: 1, shouldRetry: false,
+      issues: [{ severity: 'warning', detail: 'segment failed', recovered: false, retryable: true }],
+      warnings: [{ code: 'partial_generation' }],
+      progress: { counts: { total: 2, completed: 1, failed: 1 } },
+    });
+  });
+
   it('test_workflow_projection_keeps_unrecovered_failure_terminal', () => {
     const task = makeTask('Failed');
     task.error_message = 'HTTP 403';

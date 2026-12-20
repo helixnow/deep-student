@@ -112,13 +112,16 @@
   padding: 3px 8px 4px;
 }
 
-[data-node-chrome='underline'].selected,
-.react-flow__node.selected [data-node-chrome='underline']:not([data-has-bg='true']) {
-  background-color: color-mix(in srgb, var(--mm-edge-active, var(--mm-primary)) 8%, transparent);
+[data-node-chrome='underline']:is(.selected, .editing) {
+  --mm-leaf-radius: 5px;
+  --mm-leaf-surface: color-mix(in srgb, var(--mm-edge-active) 9%, var(--mm-bg));
+
+  outline: 1.5px solid var(--mm-edge-active);
+  outline-offset: 1px;
 }
 
 [data-node-chrome='underline'].editing {
-  background-color: color-mix(in srgb, var(--mm-edge-active, var(--mm-primary)) 6%, transparent);
+  --mm-leaf-surface: var(--mm-bg-elevated);
 }
 
 /* --- 搜索命中高亮 --- */
@@ -135,13 +138,17 @@
 [data-node-chrome='underline'].search-match {
   outline: 2px solid hsl(var(--warning) / 60%);
   outline-offset: 2px;
-  background-color: hsl(var(--warning) / 10%);
+
+  --mm-leaf-surface: hsl(var(--warning) / 10%);
+  --mm-leaf-radius: 5px;
 }
 
 [data-node-chrome='underline'].search-match-current {
   outline: 2px solid hsl(var(--warning) / 90%);
   outline-offset: 2px;
-  background-color: hsl(var(--warning) / 16%);
+
+  --mm-leaf-surface: hsl(var(--warning) / 16%);
+  --mm-leaf-radius: 5px;
 }
 
 .mm-node-content .search-text-match {
@@ -173,8 +180,18 @@
     color var(--mm-hover-transition, 120ms ease);
 }
 
-.mm-collapse-btn:hover {
-  background-color: var(--mm-bg-hover);
+.mm-collapse-wrap .mm-collapse-btn,
+.mm-node-actions .mm-action-btn {
+  color: var(--mm-edge-active);
+  background-color: var(--mm-bg-elevated);
+  border: 1px solid color-mix(in srgb, var(--mm-edge-active) 40%, var(--mm-bg));
+  box-shadow: var(--mm-shadow-sm);
+}
+
+.mm-collapse-wrap .mm-collapse-btn:hover,
+.mm-node-actions .mm-action-btn:hover {
+  border-color: var(--mm-edge-active);
+  background-color: color-mix(in srgb, var(--mm-edge-active) 12%, var(--mm-bg-elevated));
 }
 
 .mm-node-actions {

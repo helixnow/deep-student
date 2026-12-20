@@ -124,6 +124,27 @@ describe('PomodoroPanel tactile & keyboard UX polish', () => {
     expect(preset25).toHaveAttribute('aria-pressed', 'false');
   });
 
+  it.each([15, 59, 60])('handles an early finish at %i elapsed seconds using the workbench rule', (elapsed) => {
+    const duration = DEFAULT_POMODORO_SETTINGS.workDuration;
+    usePomodoroStore.setState({
+      mode: 'work',
+      status: 'paused',
+      sessionDuration: duration,
+      sessionStartTime: new Date(Date.now() - elapsed * 1000).toISOString(),
+      timeLeft: duration - elapsed,
+    });
+    render(<PomodoroPanel />);
+    const preview = elapsed < 60;
+    const label = preview ? /^pomodoro\.controls\.finishEarlyShort$/ : /^pomodoro\.controls\.finishEarly:/;
+    fireEvent.click(screen.getByRole('button', { name: label }));
+    if (preview) {
+      expect(usePomodoroStore.getState().mode).toBe('work');
+      fireEvent.click(screen.getByTestId('pomodoro-stop-confirm-btn'));
+    }
+    expect(usePomodoroStore.getState().completedPomodorosToday).toBe(preview ? 0 : 1);
+    expect(usePomodoroStore.getState().mode).toBe(preview ? 'idle' : 'short_break');
+  });
+
   it('supports bindTask, finishWorkEarly, and skipPhase transitions', () => {
     const state = usePomodoroStore.getState();
     state.bindTask('todo_99', '线代真题');
@@ -139,6 +160,13 @@ describe('PomodoroPanel tactile & keyboard UX polish', () => {
 
     usePomodoroStore.getState().skipPhase();
     expect(usePomodoroStore.getState().mode).toBe('idle');
+  });
+
+  it('labels a paused focus session without announcing an active countdown', () => {
+    usePomodoroStore.setState({ mode: 'work', status: 'paused', timeLeft: 1491 });
+    render(<PomodoroPanel />);
+    expect(screen.getAllByText('pomodoro.modes.focusPaused').length).toBeGreaterThan(0);
+    expect(screen.queryByText('pomodoro.modes.focusing')).toBeNull();
   });
 
   it('distinguishes work vs break surface states and highlights today completed badge on goal reached', () => {

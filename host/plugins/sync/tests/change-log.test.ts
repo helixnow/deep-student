@@ -23,6 +23,7 @@ import {
   markSyncedWithTimestamp,
   resetSyncBaselineAfterRestore,
 } from '../repository/change-log.ts';
+import { enrichChangesWithData } from '../repository/record-data.ts';
 
 let root: string;
 let storage: ReturnType<typeof createStorageService>;
@@ -60,6 +61,25 @@ function insert(tableName: string, recordId: string, operation: string, syncVers
 function entry(id: number, tableName: string, recordId: string, operation: ChangeLogEntry['operation'], changedAt: string): ChangeLogEntry {
   return { id, table_name: tableName, record_id: recordId, operation, changed_at: changedAt, sync_version: 0 };
 }
+
+it('uses local log order for a same-second resource reinsert while preserving both acknowledgements', () => {
+  conn.exec(`
+    CREATE TABLE resources(id TEXT PRIMARY KEY, data TEXT, deleted_at INTEGER);
+    INSERT INTO resources VALUES ('live','retained',NULL), ('trashed','old',1700000000999);
+  `);
+  const time = '2026-01-01 00:00:00';
+  const changes = enrichChangesWithData(conn, [
+    entry(6, 'resources', 'live', 'Insert', time),
+    entry(4, 'resources', 'live', 'Delete', time),
+    entry(7, 'resources', 'trashed', 'Delete', time),
+    entry(8, 'resources', 'trashed', 'Insert', time),
+    entry(9, 'resources', 'missing', 'Delete', time),
+  ]);
+  expect(changes.map(c => [c.change_log_id, c.operation])).toEqual([
+    [6, 'Insert'], [4, 'Insert'], [7, 'Delete'], [8, 'Insert'], [9, 'Delete'],
+  ]);
+  expect(changes[1]?.data).toMatchObject({ id: 'live', data: 'retained', deleted_at: null });
+});
 
 it('test_get_pending_changes_empty', () => {
   const pending = getPendingChanges(conn);

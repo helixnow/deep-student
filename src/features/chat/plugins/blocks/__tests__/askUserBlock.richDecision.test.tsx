@@ -11,11 +11,62 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { AskUserBlockComponent, isValidPresentationHtml } from '../askUserBlock';
+import { BlockingAskUserBar } from '../../../components/input-bar/BlockingAskUserBar';
 import type { Block } from '../../../core/types/block';
 
 describe('AskUserBlockComponent rich decision surfaces (html & openui-lang)', () => {
   beforeEach(() => {
     invokeMock.mockReset().mockResolvedValue(null);
+  });
+
+
+  it('shows the explicit recommendation on its own row and submits the selected original index', async () => {
+    render(
+      <BlockingAskUserBar
+        interaction={{
+          kind: 'ask_user',
+          blockId: 'blk-options',
+          toolCallId: 'call-options',
+          question: '如何处理旧版提纲？',
+          options: ['保留不动', { label: '移到回收站（可恢复） (Recommended)', reason: '可随时恢复。' }],
+          multiple: false,
+          allowCustom: false,
+          timeoutSeconds: null,
+        }}
+      />
+    );
+
+    const keep = screen.getByRole('button', { name: /保留不动/ });
+    const move = screen.getByRole('button', { name: /移到回收站/ });
+    expect(keep).not.toHaveTextContent(/推荐|askUser.recommended/);
+    expect(move).toHaveTextContent(/推荐|askUser.recommended/);
+    expect(move).not.toHaveTextContent('(Recommended)');
+    fireEvent.click(keep);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /提交|askUser.submit/ })); });
+    expect(invokeMock).toHaveBeenCalledWith('chat_v2_ask_user_respond', expect.objectContaining({
+      selectedTexts: ['保留不动'], selectedIndices: [0],
+    }));
+  });
+
+  it('keeps a marked label on the correct multi-select row in the conversation', () => {
+    const block: Block = {
+      id: 'blk-multiple',
+      messageId: 'msg-multiple',
+      type: 'ask_user',
+      status: 'running',
+      content: '',
+      toolName: 'builtin-ask_user',
+      toolCallId: 'call-multiple',
+      toolInput: {
+        question: '用哪些材料复习？',
+        multiple: true,
+        options: ['课本', '笔记（推荐）'],
+      },
+    };
+
+    render(<AskUserBlockComponent block={block} />);
+    expect(screen.getByText('课本').closest('label')).not.toHaveTextContent(/推荐|askUser.recommended/);
+    expect(screen.getByText('笔记').closest('label')).toHaveTextContent(/推荐|askUser.recommended/);
   });
 
   it('renders InteractiveHtmlCanvas when askInput.html is provided and submits via chat_v2_ask_user_respond', async () => {

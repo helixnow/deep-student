@@ -36,7 +36,7 @@ describe('OutlineView virtualization, lazy menu shell & batch collapse', () => {
       selection: [],
     });
 
-    const { container, queryByTestId, getByTestId } = render(
+    const { container, queryByTestId, getByTestId, getByRole } = render(
       <MindMapStoreContext.Provider value={store}>
         <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
           <div style={{ height: 600, width: 800 }}>
@@ -59,6 +59,8 @@ describe('OutlineView virtualization, lazy menu shell & batch collapse', () => {
     ) as HTMLButtonElement | null;
     expect(firstRowMenuBtn).toBeTruthy();
     fireEvent.click(firstRowMenuBtn!);
+    expect(queryByTestId('outline-menu-flashcard')).toBeNull();
+    fireEvent.keyDown(getByRole('menuitem', { name: /contextMenu\.studyGroup|学习与导出/ }), { key: 'ArrowRight' });
     expect(getByTestId('outline-menu-flashcard')).toBeTruthy();
   });
 

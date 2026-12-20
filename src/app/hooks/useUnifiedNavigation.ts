@@ -5,7 +5,7 @@ import { useNavigationShortcuts } from '@/hooks/useNavigationShortcuts';
 import {
   getGlobalLearningHubNavigation,
   subscribeLearningHubNavigation,
-} from '@/features/learning-hub';
+} from '@/features/learning-hub/LearningHubNavigationContext';
 import { useFocusedWorkbenchAppTypeId } from '@/shared/workbenchHost';
 import type { SetCurrentView } from '../navigation/viewRouting';
 

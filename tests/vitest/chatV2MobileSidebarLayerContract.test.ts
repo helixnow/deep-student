@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 
 describe('chat v2 mobile sidebar layer contract', () => {
   const appSource = readAppShellSource();
+  const shellCssSource = readFileSync(resolve(process.cwd(), 'src/shared/styles/app.css'), 'utf-8');
   const chatPageSource = readFileSync(resolve(process.cwd(), 'src/features/chat/pages/ChatV2Page.tsx'), 'utf-8');
   const mobileLayoutSource = readFileSync(resolve(process.cwd(), 'src/components/layout/MobileSlidingLayout.tsx'), 'utf-8');
   const responsiveUtilitiesSource = readFileSync(resolve(process.cwd(), 'src/styles/responsive-utilities.css'), 'utf-8');
@@ -27,7 +28,12 @@ describe('chat v2 mobile sidebar layer contract', () => {
     expect(mobileHeaderSource).toContain('className="relative shrink-0"');
     expect(appSource).toContain('MobileHeaderNavProvider');
     expect(appSource).not.toContain('<UnifiedMobileHeader');
-    expect(appSource).toMatch(/paddingTop: isSmallScreen\s*\n\s*\? 0/);
+    // The mobile header moves with the pane. Only the fixed native Windows
+    // titlebar reserves space in compact mode, even while the drawer hides the header.
+    expect(appSource).toContain('const windowsFrame = isWindows() && !isWebUiShell();');
+    expect(appSource).toContain('const showTitlebar = !workbenchActive && (!isSmallScreen || windowsFrame);');
+    expect(appSource).toContain('paddingTop: showTitlebar ? `${shellTitlebarOccupiedHeight}px` : 0');
+    expect(shellCssSource).not.toMatch(/\.desktop-shell-workspace\b[^{}]*\{[^{}]*padding-top:\s*0(?:px)?\s*!important/);
     expect(layoutHookSource).toContain(': () => setSessionSheetOpen(true)');
     expect(mobileHeaderSource).not.toContain('coveredByDrawer');
     expect(mobileHeaderSource).not.toContain('ctx?.drawerOpen');

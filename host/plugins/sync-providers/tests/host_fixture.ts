@@ -26,6 +26,7 @@ export interface SyncHostOptions {
   /** L21 operation guard (only when the test wants write commands to run). */
   guard?: (kind: DataGovernanceOperationKind) => OperationGuardLike;
   hydrate?: (config: RuntimeCloudStorageConfig) => void | Promise<void>;
+  credentialGeneration?: () => Promise<bigint>;
   pathsLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
   /** OS whose default directories F4 `paths` derives (default: the host OS). */
   pathsPlatform?: PathsPlatform;
@@ -63,7 +64,10 @@ export async function createSyncHost(options: SyncHostOptions = {}): Promise<Syn
   host.ctx.provide('paths', paths);
 
   const backup = options.backup ?? createBackupCrypto();
-  host.ctx.provide('secrets', { backup } as unknown as SecretsService);
+  host.ctx.provide('secrets', {
+    backup,
+    openStore: () => ({ cloudCredentialsActiveGeneration: options.credentialGeneration ?? (async () => 0n) }),
+  } as unknown as SecretsService);
 
   const hydrateCalls: RuntimeCloudStorageConfig[] = [];
   const backupService: Record<string, unknown> = {

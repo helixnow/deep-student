@@ -28,6 +28,7 @@ import { contextTypeRegistry } from '../context';
 import type { ContextRef, ContextSnapshot } from '../context/types';
 import { InlineImageViewer } from './InlineImageViewer';
 import { InlineDocumentViewer } from './InlineDocumentViewer';
+import { SelectionRefButton } from './SelectionRefButton';
 import { 
   getFileTypeIconByMime,
   NoteIcon,
@@ -228,6 +229,10 @@ const ContextRefItem: React.FC<ContextRefItemProps> = ({
     return typeLabel;
   }, [typeLabel, path, ref_.displayName]);
 
+  if (ref_.typeId === 'selection') {
+    return <SelectionRefButton label={displayText} title={tooltipText} onClick={onClick} />;
+  }
+
   return (
     // ★ 低-13：div+onClick → button，补齐键盘可达与语义
     <button
@@ -350,8 +355,7 @@ const FileRefItem: React.FC<FileRefItemProps> = ({ preview, onClick }) => {
  * 显示用户消息中的上下文引用卡片
  * ★ 统一组件：合并了原 ContextRefsDisplay 和 MessageAttachments 的功能
  * 
- * 视觉重构：
- * 统一采用方形卡片 (16x16, 64px) 布局，无论是文件、图片还是普通引用。
+ * 选区沿用输入框的横向来源按钮，其他引用保留方形卡片。
  */
 export const ContextRefsDisplay: React.FC<ContextRefsDisplayProps> = ({
   contextSnapshot,
@@ -495,9 +499,9 @@ export const ContextRefsDisplay: React.FC<ContextRefsDisplayProps> = ({
   const hiddenCount = itemCount - visibleItems.length;
 
   return (
-    <div className={cn('flex flex-col items-end gap-2', className)}>
+    <div className={cn('flex min-w-0 max-w-full flex-col items-end gap-2', className)}>
       {/* 网格布局容器，自动换行，右对齐 */}
-      <div className="flex flex-wrap gap-2 justify-end">
+      <div className="flex max-w-full flex-wrap gap-2 justify-end">
         
         {/* Loading 占位符 */}
         {isLoadingImages && (

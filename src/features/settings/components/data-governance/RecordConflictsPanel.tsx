@@ -20,13 +20,14 @@ import { invoke } from '@tauri-apps/api/core';
 import { CheckCircle, PencilSimple, CircleNotch, Trash, CaretRight } from '@phosphor-icons/react';
 import * as DataGovernanceApi from '@/api/dataGovernance';
 import type { RecordConflictRow, SyncSnapshotBatchRow } from '@/api/dataGovernance';
-import { getDatabaseDisplayName } from '@/types/dataGovernance';
+import { getDatabaseDisplayName, getSyncTableDisplayName as getConflictTableDisplayName } from '@/types/dataGovernance';
 import { DsButton } from '@/components/ui/DsButton';
 import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Textarea } from '@/components/ui/shad/Textarea';
 import { GroupTitle } from '../settingsTabPrimitives';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { notifyLearningSync } from '@/events/learningSync';
 import { useGlobalSyncStore } from '@/stores/syncStatusStore';
 import { isWebUiShell } from '@/utils/platform';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -34,11 +35,7 @@ import { cn } from '@/lib/utils';
 
 type TranslateFn = (key: string, opts?: Record<string, unknown>) => string;
 
-export function getConflictTableDisplayName(tableName: string, t: TranslateFn): string {
-  const key = `data:governance.conflict_table_names.${tableName}`;
-  const translated = t(key, { defaultValue: tableName });
-  return translated === key ? tableName : translated;
-}
+export { getConflictTableDisplayName };
 
 export function getConflictFieldDisplayName(fieldKey: string, t: TranslateFn): string {
   const key = `data:governance.conflict_field_labels.${fieldKey}`;
@@ -48,11 +45,20 @@ export function getConflictFieldDisplayName(fieldKey: string, t: TranslateFn): s
 
 const changedMergeBaselineCode = '[E_SYNC_MERGE_LOCAL_UPDATED]';
 
+// The host reports this only after the record transaction commits.
+const profileRefreshFailed = (error: unknown) => getErrorMessage(error).includes('E_SYNC_PROFILE_REFRESH');
+
 function formatConflictError(
   error: unknown,
   t: (key: string, opts?: Record<string, unknown>) => string,
 ): string {
   const raw = getErrorMessage(error);
+  if (isOutdatedDecision(error)) return t('data:governance.conflict_changed');
+  if (raw.includes('E_SYNC_NOTE_FORMAT_CONFLICT')) return t('data:governance.note_format_conflict');
+  if (raw.includes('E_SYNC_CASCADE_DELETE_CONFLICT')) return t('data:governance.cascade_delete_conflict');
+  if (profileRefreshFailed(error)) return t('data:governance.profile_refresh');
+  if (raw.includes('E_SYNC_PENDING_RECORD_DECISION')) return t('data:governance.pending_record_decision');
+  if (raw.includes('E_SYNC_FILE_PURGE_DECISION_REQUIRED')) return t('data:governance.file_purge_decision_required');
   if (raw.includes(changedMergeBaselineCode)) {
     return t('data:governance.merge_local_updated');
   }
@@ -145,8 +151,8 @@ function summarizeReadableTitle(
   fetched?: ConflictPreviewContext,
 ): string | undefined {
   const explicit =
-    extractStringField(primaryObj, ['title', 'name', 'file_name', 'front', 'question', 'prompt', 'subject', 'topic']) ??
-    extractStringField(secondaryObj, ['title', 'name', 'file_name', 'front', 'question', 'prompt', 'subject', 'topic']) ??
+    extractStringField(primaryObj, ['title', 'name', 'file_name', 'original_document_name', 'front', 'question', 'prompt', 'subject', 'topic']) ??
+    extractStringField(secondaryObj, ['title', 'name', 'file_name', 'original_document_name', 'front', 'question', 'prompt', 'subject', 'topic']) ??
     fetched?.title;
   if (explicit) return explicit.trim();
 
@@ -169,6 +175,178 @@ interface ConflictPair {
   recordId: string;
   locals: RecordConflictRow[];
   clouds: RecordConflictRow[];
+  decision?: ConflictDecision;
+  answers?: { local: AnswerTotals; cloud: AnswerTotals };
+}
+
+interface AnswerTotals {
+  attempts: number;
+  correct: number;
+  answer?: string;
+  verdict?: 'correct' | 'incorrect';
+}
+
+function answerTotals(row: Record<string, unknown> | null): AnswerTotals | undefined {
+  if (!row || row.deleted_at != null || typeof row.attempt_count !== 'number' || typeof row.correct_count !== 'number') return;
+  return {
+    attempts: row.attempt_count, correct: row.correct_count,
+    answer: typeof row.user_answer === 'string' ? row.user_answer : undefined,
+    verdict: row.is_correct === 1 ? 'correct' : row.is_correct === 0 ? 'incorrect' : undefined,
+  };
+}
+
+interface ReviewProgress {
+  reps: number;
+  lastReview: number | null;
+}
+
+type ConflictDecision =
+  | { kind: 'grade'; relatedIds: number[]; activity?: { mode: 'continued' | 'edited' | 'reset' | 'changed'; baseline: string; attempts?: number; canUseCloud: boolean } }
+  | { kind: 'cascade'; active: ResolutionSide; trash: boolean; retainedInTrash: boolean; taskCount?: number; tables: { name: string; count: number }[]; pending: number }
+  | { kind: 'file'; page?: number; bookmarks: { page: number; title: string }[] }
+  | { kind: 'review'; local: ReviewProgress | null; cloud: ReviewProgress | null };
+
+function cascadeMessages(decision: Extract<ConflictDecision, { kind: 'cascade' }>) {
+  if (decision.taskCount && decision.trash) return {
+    explanation: 'data:governance.task_tree_trash_choice',
+    title: 'data:governance.confirm_trash_choice',
+    description: 'data:governance.confirm_task_tree_trash',
+  };
+  if (decision.taskCount) {
+    const tree = decision.taskCount > 1;
+    const trashChoice = tree ? 'data:governance.retain_task_tree_choice' : 'data:governance.retain_task_choice';
+    const activeChoice = tree ? 'data:governance.keep_task_tree_choice' : 'data:governance.keep_task_choice';
+    return {
+      explanation: decision.retainedInTrash ? trashChoice : activeChoice,
+      title: 'data:governance.confirm_purge_task_title',
+      description: tree ? 'data:governance.confirm_purge_task_tree' : 'data:governance.confirm_purge_task',
+    };
+  }
+  if (decision.retainedInTrash) return {
+    explanation: 'data:governance.retain_trash_choice',
+    title: 'data:governance.confirm_purge_title',
+    description: 'data:governance.confirm_purge_both',
+  };
+  if (decision.trash) return {
+    explanation: 'data:governance.related_trash_choice',
+    title: 'data:governance.confirm_trash_choice',
+    description: 'data:governance.confirm_related_trash',
+  };
+  return {
+    explanation: 'data:governance.related_delete_choice',
+    title: 'data:governance.confirm_purge_title',
+    description: 'data:governance.confirm_related_deletion',
+  };
+}
+
+function objectField(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+function previewBookmarks(value: unknown): { page: number; title: string }[] {
+  // Some clients send a JSON column and others a decoded array.
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value); } catch { return []; }
+  }
+  if (!Array.isArray(value)) return [];
+  return value.flatMap(entry => {
+    const bookmark = objectField(entry);
+    return typeof bookmark?.page === 'number' && typeof bookmark.title === 'string'
+      ? [{ page: bookmark.page, title: bookmark.title }] : [];
+  });
+}
+
+function cascadeDecision(pair: ConflictPair, local: string, cloud: string): ConflictDecision | undefined {
+  const left = parseConflictPlainObject(local);
+  const right = parseConflictPlainObject(cloud);
+  const deleted = (row: typeof left, json: string) =>
+    json.trim() === 'null' || row?.deleted_at != null ||
+    (pair.tableName === 'chat_v2_sessions' && row?.persist_status === 'deleted');
+  const bothDeleted = deleted(left, local) && deleted(right, cloud);
+  // A normal note edited on one side and deleted on the other still uses
+  // the note editor and copy flow. Only the Trash vs purge decision is grouped.
+  if (pair.tableName === 'notes' && !bothDeleted) return;
+  // A soft-deleted copy can still be kept when the other side was purged.
+  const localDeleted = bothDeleted ? local.trim() === 'null' : deleted(left, local);
+  const cloudDeleted = bothDeleted ? cloud.trim() === 'null' : deleted(right, cloud);
+  if (localDeleted === cloudDeleted) return;
+  const live = localDeleted ? right : left;
+  if (live?.id !== pair.recordId) return;
+  const marker = objectField(live.__sync_cascade_delete);
+  if (marker?.version !== 1 || typeof marker.pending !== 'number' || !Array.isArray(marker.tables)) return;
+  const tables = marker.tables.flatMap(value => {
+    const row = objectField(value);
+    return typeof row?.table_name === 'string' && typeof row.count === 'number' && row.count > 0
+      ? [{ name: row.table_name, count: row.count }] : [];
+  });
+  const removed = localDeleted ? left : right;
+  const inTrash = (row: typeof left) => ((pair.tableName === 'todo_lists' || pair.tableName === 'todo_items' || pair.tableName === 'notes')
+    && typeof row?.deleted_at === 'string' && row.deleted_at !== '')
+    || (pair.tableName === 'chat_v2_sessions' && row?.persist_status === 'deleted' && row.deleted_at == null);
+  if (bothDeleted && !inTrash(live)) return;
+  return { kind: 'cascade', active: localDeleted ? 'keep_cloud' : 'keep_local',
+    trash: inTrash(removed), retainedInTrash: bothDeleted, tables, pending: marker.pending,
+    taskCount: pair.tableName === 'todo_items' ? tables.find(table => table.name === 'todo_items')?.count : undefined };
+}
+
+/** Only the repository's verified conflict snapshots have these projections.
+ * The file ID in the local snapshot can be an alias of the removed record. */
+function conflictDecision(pair: ConflictPair): ConflictDecision | undefined {
+  if (pair.databaseName === 'vfs' && pair.tableName === 'questions' && pair.locals.length === 1 && pair.clouds.length === 1) {
+    const data = parseConflictPlainObject(pair.locals[0].data_json);
+    const ids = data?.__sync_answer_decision;
+    if (Array.isArray(ids) && ids.length === 4 && ids.every(Number.isSafeInteger)) {
+      const activity = objectField(data?.__sync_answer_activity);
+      const mode = activity?.mode;
+      if (activity && typeof activity.baseline === 'string' &&
+          (mode === 'continued' || mode === 'edited' || mode === 'reset' || mode === 'changed')) {
+        return { kind: 'grade', relatedIds: ids, activity: { mode, baseline: activity.baseline,
+          canUseCloud: activity.canUseCloud === true, attempts: typeof activity.attempts === 'number' ? activity.attempts : undefined } };
+      }
+      return { kind: 'grade', relatedIds: ids };
+    }
+  }
+  const isFile = pair.databaseName === 'vfs' && pair.tableName === 'files';
+  const isCard = pair.databaseName === 'mistakes' && pair.tableName === 'anki_cards';
+  const isParent = (pair.databaseName === 'mistakes' && pair.tableName === 'document_tasks')
+    || (pair.databaseName === 'vfs' && (pair.tableName === 'todo_lists' || pair.tableName === 'todo_items' || pair.tableName === 'notes'))
+    || (pair.databaseName === 'chat_v2' && pair.tableName === 'chat_v2_sessions');
+  if ((!isFile && !isCard && !isParent) || !pair.locals.length || !pair.clouds.length) return;
+  const local = pair.locals[pair.locals.length - 1].data_json;
+  const cloud = pair.clouds[pair.clouds.length - 1].data_json;
+  if (isParent) return cascadeDecision(pair, local, cloud);
+  if (isFile) {
+    const file = parseConflictPlainObject(local);
+    const marker = objectField(file?.__sync_file_purge);
+    if (marker?.removed_id !== pair.recordId || cloud.trim() !== 'null') return;
+    const page = file?.last_page;
+    return {
+      kind: 'file',
+      page: typeof page === 'number' && page > 0 ? page : undefined,
+      bookmarks: previewBookmarks(file?.bookmarks_json),
+    };
+  }
+  const side = (json: string): ReviewProgress | null | undefined => {
+    const card = parseConflictPlainObject(json);
+    if (json.trim() === 'null' || card?.deleted_at != null) return null;
+    const saved = objectField(card?.__sync_card_review);
+    if (typeof saved?.reps !== 'number') return;
+    const last = saved.last_review_ms;
+    return { reps: saved.reps, lastReview: typeof last === 'number' && Number.isFinite(new Date(last).getTime()) ? last : null };
+  };
+  const left = side(local);
+  const right = side(cloud);
+  if (left !== undefined && right !== undefined && (left || right)) {
+    return { kind: 'review', local: left, cloud: right };
+  }
+}
+
+type ResolutionSide = 'keep_local' | 'keep_cloud';
+
+function isOutdatedDecision(error: unknown) {
+  const raw = getErrorMessage(error);
+  return raw.includes('E_SYNC_CONFLICT_CHANGED') || raw.includes('旧决策未执行');
 }
 
 export interface ConflictFieldDiffRow {
@@ -200,11 +378,23 @@ function groupConflicts(rows: RecordConflictRow[]): ConflictPair[] {
     else pair.clouds.push(r);
     byKey.set(key, pair);
   }
-  return Array.from(byKey.values()).map((pair) => ({
-    ...pair,
-    locals: [...pair.locals].sort((a, b) => a.id - b.id),
-    clouds: [...pair.clouds].sort((a, b) => a.id - b.id),
-  }));
+  return Array.from(byKey.values()).map((pair) => {
+    pair.locals.sort((a, b) => a.id - b.id);
+    pair.clouds.sort((a, b) => a.id - b.id);
+    pair.decision = conflictDecision(pair);
+    if (pair.databaseName === 'vfs' && pair.tableName === 'questions') {
+      const left = parseConflictPlainObject(pair.locals.at(-1)?.data_json);
+      const right = parseConflictPlainObject(pair.clouds.at(-1)?.data_json);
+      const local = answerTotals(left);
+      const cloud = answerTotals(right);
+      if (local && cloud && (local.attempts !== cloud.attempts || local.correct !== cloud.correct
+        || left?.last_attempt_at !== right?.last_attempt_at || left?.user_answer !== right?.user_answer
+        || left?.is_correct !== right?.is_correct)) {
+        pair.answers = { local, cloud };
+      }
+    }
+    return pair;
+  });
 }
 
 function tryFormatJson(s: string): string {
@@ -381,11 +571,88 @@ export function getConflictCopyLabelForLocale(locale?: string | null): string {
     : '本地冲突副本';
 }
 
+const sourcePageSize = 50;
+
+function RestoredSyncRecords({ batch }: { batch: SyncSnapshotBatchRow }) {
+  const { t } = useTranslation(['data', 'common']);
+  const [offset, setOffset] = useState<number | null>(null);
+  const [rows, setRows] = useState<DataGovernanceApi.RestoredSyncRecord[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (offset === null) return;
+    let cancelled = false;
+    DataGovernanceApi.listRestoredSyncRecords(batch.database_name, batch.batch_id, offset, sourcePageSize)
+      .then(records => { if (!cancelled) setRows(records); })
+      .catch(e => { if (!cancelled) setError(formatConflictError(e, t)); });
+    return () => { cancelled = true; };
+  }, [batch.batch_id, batch.database_name, offset, t]);
+
+  const showPage = (next: number | null) => {
+    setRows(null);
+    setError(null);
+    setOffset(next);
+  };
+
+  return (
+    <>
+      <DsButton
+        variant="ghost"
+        size="sm"
+        aria-expanded={offset !== null}
+        onClick={() => showPage(offset === null ? 0 : null)}
+        className="min-h-8 text-xs [@media(pointer:coarse)]:min-h-11"
+      >
+        {offset === null ? t('data:governance.snapshot_read_source') : t('data:governance.snapshot_hide_source')}
+      </DsButton>
+      {offset !== null && (
+        <div className="w-full min-w-0 space-y-2 border-t border-border/40 pt-2 [overflow-wrap:anywhere]">
+          <p className="text-muted-foreground">{t('data:governance.snapshot_source_hint')}</p>
+          {error ? (
+            <p role="alert">{t('data:governance.snapshot_load_failed', { error })}</p>
+          ) : rows === null ? (
+            <p role="status">{t('common:loading')}</p>
+          ) : rows.length === 0 ? (
+            <p role="status">{t('data:governance.snapshot_source_empty')}</p>
+          ) : rows.map((row, index) => (
+            <details key={offset + index} className="rounded border border-border/40 bg-background p-2">
+              <summary className="cursor-pointer py-1">
+                <span className="font-medium">{getConflictTableDisplayName(row.table_name, t)}</span>
+                {' · '}{t(`data:governance.snapshot_source_${row.source}`)}
+                {row.side === 'local' && <> · {t('data:governance.snapshot_source_local')}</>}
+                {row.side === 'cloud' && <> · {t('data:governance.snapshot_source_cloud')}</>}
+                <span className="block text-muted-foreground">{row.record_id} · {formatDetectedAt(row.created_at)}</span>
+              </summary>
+              <p className="mb-1 select-text text-muted-foreground">{[row.source_device_id, row.reason].filter(Boolean).join(' · ')}</p>
+              <pre dir="auto" className="max-h-64 select-text overflow-auto whitespace-pre-wrap rounded bg-muted/50 p-2">
+                {row.data_json ?? t('data:governance.snapshot_source_absent')}
+              </pre>
+            </details>
+          ))}
+          {batch.record_count > sourcePageSize && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <DsButton size="sm" variant="ghost" disabled={offset === 0}
+                onClick={() => showPage(offset - sourcePageSize)}>{t('common:pagination.previous')}</DsButton>
+              {rows && rows.length > 0 && (
+                <span>{t('data:governance.snapshot_source_range', {
+                  start: offset + 1, end: offset + rows.length, total: batch.record_count,
+                })}</span>
+              )}
+              <DsButton size="sm" variant="ghost" disabled={!rows?.length || offset + rows.length >= batch.record_count}
+                onClick={() => showPage(offset + sourcePageSize)}>{t('common:pagination.next')}</DsButton>
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
 export const RecordConflictsPanel: React.FC<{
   refreshSignal?: string | number;
   onCountChange?: (totalGroups: number) => void;
   focusSignal?: number;
-}> = ({ refreshSignal, onCountChange, focusSignal = 0 }) => {
+  localDeviceId?: string | null;
+}> = ({ refreshSignal, onCountChange, focusSignal = 0, localDeviceId }) => {
   const { t, i18n } = useTranslation(['data', 'common', 'sync']);
   const [rows, setRows] = useState<RecordConflictRow[]>([]);
   const [totalGroups, setTotalGroups] = useState(0);
@@ -394,6 +661,7 @@ export const RecordConflictsPanel: React.FC<{
   const [pendingKeepLocalKey, setPendingKeepLocalKey] = useState<string | null>(null);
   const [mergeEditing, setMergeEditing] = useState<string | null>(null);
   const [mergeLocalData, setMergeLocalData] = useState<string | null>();
+  const [answerMergeJson, setAnswerMergeJson] = useState<string>();
   const [mergeConflictIds, setMergeConflictIds] = useState<number[]>([]);
   const [mergeNeedsRefresh, setMergeNeedsRefresh] = useState(false);
   const openingMerge = useRef(false);
@@ -403,12 +671,21 @@ export const RecordConflictsPanel: React.FC<{
   const [jumpHighlighted, setJumpHighlighted] = useState(false);
   // [R11-history] 自动快照批次（批量解决/库级策略覆盖前系统自动创建，可单批回退）
   const [snapshotBatches, setSnapshotBatches] = useState<SyncSnapshotBatchRow[]>([]);
+  const [snapshotLimit, setSnapshotLimit] = useState(20);
   const [rollingBackBatch, setRollingBackBatch] = useState<string | null>(null);
-  const [pendingBulkResolution, setPendingBulkResolution] = useState<'keep_local' | 'keep_cloud' | null>(null);
+  const [pendingBulkResolution, setPendingBulkResolution] = useState<{
+    resolution: ResolutionSide; targets: ConflictPair[];
+  } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{
+    pair: ConflictPair; resolution: ResolutionSide; label: string; title: string;
+  } | null>(null);
   const [pendingRollbackBatch, setPendingRollbackBatch] = useState<SyncSnapshotBatchRow | null>(null);
   const [conflictPreviews, setConflictPreviews] = useState<Record<string, ConflictPreviewContext>>({});
   const requestGeneration = useRef(0);
   const sectionRef = useRef<HTMLElement | null>(null);
+  const titleId = React.useId();
+  const returnToConflict = useRef<string | null>(null);
+  const [deleteDialogExiting, setDeleteDialogExiting] = useState(false);
   const onCountChangeRef = useRef(onCountChange);
   onCountChangeRef.current = onCountChange;
   const tRef = useRef(t);
@@ -417,15 +694,32 @@ export const RecordConflictsPanel: React.FC<{
   useEffect(() => {
     if (!focusSignal) return;
     const target = sectionRef.current;
-    if (target && typeof target.scrollIntoView === 'function') {
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
+    target?.focus({ preventScroll: true });
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    target?.scrollIntoView?.({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
     setJumpHighlighted(true);
     const timer = window.setTimeout(() => setJumpHighlighted(false), 1800);
     return () => window.clearTimeout(timer);
   }, [focusSignal]);
 
   const pairs = useMemo(() => groupConflicts(rows), [rows]);
+
+  React.useLayoutEffect(() => {
+    if (deleteDialogExiting) return;
+    const key = returnToConflict.current;
+    if (key === null || resolvingKey !== null || loading) return;
+    returnToConflict.current = null;
+    const section = sectionRef.current;
+    if (!section || section.closest('[hidden], [inert]')) return;
+    const active = document.activeElement;
+    // Never steal focus back from someone who moved on during a request.
+    if (active && active !== document.body && active !== section) return;
+    const card = Array.from(section.querySelectorAll<HTMLElement>('[data-conflict-key]'))
+      .find(el => el.dataset.conflictKey === key);
+    const target = card ?? section;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView?.({ block: 'start' });
+  }, [deleteDialogExiting, loading, resolvingKey]);
 
   const siblingContextMap = useMemo(() => {
     const resourcesById = new Map<string, { local?: Record<string, unknown>; cloud?: Record<string, unknown> }>();
@@ -619,7 +913,7 @@ export const RecordConflictsPanel: React.FC<{
       p: ConflictPair,
       resolution: 'keep_local' | 'keep_cloud' | 'keep_both' | 'merged',
       merged?: string,
-      options?: { confirmedCloudOnlyKeepLocal?: boolean },
+      options?: { confirmedCloudOnlyKeepLocal?: boolean; mergeAnswers?: boolean },
     ) => {
       if (resolvingKey !== null || openingMerge.current) return;
       const key = pairKey(p);
@@ -639,17 +933,24 @@ export const RecordConflictsPanel: React.FC<{
         setPendingKeepLocalKey(null);
       }
       setResolvingKey(key);
+      returnToConflict.current = key;
       try {
         const expectedConflictIds = [
           ...p.locals.map((local) => local.id),
           ...p.clouds.map((cloud) => cloud.id),
+          ...(p.decision?.kind === 'grade' ? p.decision.relatedIds : []),
         ];
-        if (resolution === 'merged' && mergeLocalData !== undefined) {
+        if (p.decision?.kind === 'grade' && p.decision.activity) {
+          await invoke<void>('data_governance_resolve_record_conflict', {
+            databaseName: p.databaseName, tableName: p.tableName, recordId: p.recordId, resolution,
+            expectedConflictIds, mergedDataJson: null, expectedLocalDataJson: p.decision.activity.baseline,
+          });
+        } else if (resolution === 'merged' && mergeLocalData !== undefined) {
           await invoke<void>('data_governance_resolve_record_conflict', {
             databaseName: p.databaseName,
             tableName: p.tableName,
             recordId: p.recordId,
-            resolution,
+            resolution: options?.mergeAnswers ? 'merge_answers' : resolution,
             expectedConflictIds: mergeConflictIds,
             mergedDataJson: merged,
             expectedLocalDataJson: mergeLocalData,
@@ -689,8 +990,12 @@ export const RecordConflictsPanel: React.FC<{
           setMergeText('');
           setRawJsonOpen(false);
         }
+        notifyLearningSync(p.databaseName);
         window.dispatchEvent(new CustomEvent('data-governance:local-change'));
-        if (p.databaseName === 'vfs' && (p.tableName === 'notes' || p.tableName === 'resources') && resolution !== 'keep_local') {
+        // Neither retaining a trashed note nor purging it publishes a new
+        // editor body. Dispatching the old preview here could repopulate a tab.
+        if (p.databaseName === 'vfs' && p.decision?.kind !== 'cascade'
+            && (p.tableName === 'notes' || p.tableName === 'resources') && resolution !== 'keep_local') {
           const previewCtx = conflictPreviews[key];
           const latestCloudObj = p.clouds[p.clouds.length - 1]
             ? parseConflictPlainObject(p.clouds[p.clouds.length - 1].data_json)
@@ -726,9 +1031,27 @@ export const RecordConflictsPanel: React.FC<{
         }
         await refresh();
       } catch (e: unknown) {
-        if (resolution === 'merged' && getErrorMessage(e).includes(changedMergeBaselineCode)) {
+        if (profileRefreshFailed(e)) {
+          // Do not offer committed IDs again if fetching the next page fails.
+          const ids = new Set([...p.locals, ...p.clouds].map(row => row.id));
+          setRows(current => current.filter(row => row.database_name !== p.databaseName || !ids.has(row.id)));
+          if (mergeEditing === key) {
+            setMergeEditing(null);
+            setMergeLocalData(null);
+            setMergeText('');
+            setMergeNeedsRefresh(false);
+            setRawJsonOpen(false);
+          }
+          notifyLearningSync(p.databaseName);
+          window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+          showGlobalNotification('warning', formatConflictError(e, t));
+          await refresh();
+          return;
+        }
+        if (resolution === 'merged' && (getErrorMessage(e).includes(changedMergeBaselineCode) || isOutdatedDecision(e))) {
           setMergeNeedsRefresh(true);
         }
+        if (isOutdatedDecision(e)) await refresh();
         showGlobalNotification('error', t('data:governance.conflict_resolve_failed', { error: formatConflictError(e, t) }));
       } finally {
         setResolvingKey(null);
@@ -743,7 +1066,7 @@ export const RecordConflictsPanel: React.FC<{
     openingMerge.current = true;
     setResolvingKey(key);
     try {
-      const snapshot = await invoke<{ data_json: string | null } | null>('data_governance_get_record_conflict_local_data', {
+      const snapshot = await invoke<{ data_json: string | null; answer_merge_json?: string } | null>('data_governance_get_record_conflict_local_data', {
         databaseName: p.databaseName,
         tableName: p.tableName,
         recordId: p.recordId,
@@ -752,6 +1075,7 @@ export const RecordConflictsPanel: React.FC<{
       const currentLocal = snapshot?.data_json;
       if (keepDraft && currentLocal === undefined) throw new Error(t('data:governance.merge_local_updated'));
       setMergeLocalData(currentLocal);
+      setAnswerMergeJson(snapshot?.answer_merge_json);
       setMergeConflictIds([...p.locals, ...p.clouds].map(side => side.id));
       setMergeNeedsRefresh(false);
       if (!keepDraft) {
@@ -771,31 +1095,32 @@ export const RecordConflictsPanel: React.FC<{
     }
   }, [resolvingKey, t]);
 
+  // A deletion of review history or an independent file copy needs a
+  // separate choice. Freeze the other groups and their IDs at confirmation.
+  const bulkPairs = useMemo(() => pairs.filter(pair => !pair.decision && !pair.answers), [pairs]);
   const getBulkTargets = useCallback(
-    (resolution: 'keep_local' | 'keep_cloud') =>
-      resolution === 'keep_local'
-        ? pairs
-        : pairs.filter((pair) => pair.clouds.length > 0),
-    [pairs],
+    (resolution: ResolutionSide) => resolution === 'keep_local'
+      ? bulkPairs : bulkPairs.filter(pair => pair.clouds.length > 0),
+    [bulkPairs],
   );
 
   const requestBulkResolve = useCallback(
     (resolution: 'keep_local' | 'keep_cloud') => {
-      if (getBulkTargets(resolution).length === 0) return;
-      setPendingBulkResolution(resolution);
+      const targets = getBulkTargets(resolution);
+      if (targets.length) setPendingBulkResolution({ resolution, targets });
     },
     [getBulkTargets],
   );
 
   const executeBulkResolve = useCallback(async (
-    resolution: 'keep_local' | 'keep_cloud',
+    { resolution, targets }: { resolution: ResolutionSide; targets: ConflictPair[] },
   ) => {
-    const targets = getBulkTargets(resolution);
     if (targets.length === 0) return;
 
     setLoading(true);
     setResolvingKey('bulk');
     let resolved = 0;
+    let profilePending = false;
     const failures: string[] = [];
     try {
       // 后端全局数据治理锁是单持有者；顺序执行避免 Promise 风暴和静默部分超时。
@@ -815,6 +1140,11 @@ export const RecordConflictsPanel: React.FC<{
           );
           resolved += 1;
         } catch (error) {
+          if (profileRefreshFailed(error)) {
+            resolved += 1;
+            profilePending = true;
+            continue;
+          }
           failures.push(`${getConflictTableDisplayName(pair.tableName, t)}/${pair.recordId}: ${formatConflictError(error, t)}`);
         }
       }
@@ -824,28 +1154,31 @@ export const RecordConflictsPanel: React.FC<{
           failed: failures.length,
           error: failures[0],
         }));
+      } else if (profilePending) {
+        showGlobalNotification('warning', t('data:governance.profile_refresh'));
       } else {
         showGlobalNotification('success', t('data:governance.conflict_bulk_success', {
           count: resolved,
         }));
       }
+      if (resolved > 0) notifyLearningSync();
       window.dispatchEvent(new CustomEvent('data-governance:local-change'));
       await refresh();
     } finally {
       setResolvingKey(null);
       setLoading(false);
     }
-  }, [getBulkTargets, refresh, t]);
+  }, [refresh, t]);
 
   // [R11-history] 撤销入口：加载最近的自动快照批次（只读）
   const refreshSnapshots = useCallback(async () => {
     try {
-      const batches = await DataGovernanceApi.listSyncSnapshotBatches(20);
+      const batches = await DataGovernanceApi.listSyncSnapshotBatches(snapshotLimit);
       setSnapshotBatches(batches);
     } catch (e: unknown) {
       showGlobalNotification('error', tRef.current('data:governance.snapshot_load_failed', { error: formatConflictError(e, tRef.current) }));
     }
-  }, []);
+  }, [snapshotLimit]);
 
   useRefreshOnReturn(() => { void refresh(); void refreshSnapshots(); });
 
@@ -855,6 +1188,7 @@ export const RecordConflictsPanel: React.FC<{
 
   // [R11-history] 单批回退：使用显式确认弹窗后按批次恢复记录到快照时的状态
   const executeRollbackBatch = useCallback(async (batch: SyncSnapshotBatchRow) => {
+    if (batch.reason === 'restored_source') return;
     setRollingBackBatch(batch.batch_id);
     try {
       const outcome = await DataGovernanceApi.rollbackSyncSnapshotBatch(
@@ -876,6 +1210,8 @@ export const RecordConflictsPanel: React.FC<{
 
   const snapshotReasonLabel = useCallback((reason: string): string => {
     switch (reason) {
+      case 'restored_source':
+        return t('data:governance.snapshot_read_only');
       case 'conflict_resolve':
         return t('data:governance.snapshot_reason_conflict_resolve');
       case 'policy_override':
@@ -906,12 +1242,16 @@ export const RecordConflictsPanel: React.FC<{
   const renderSideSnapshotContent = (
     dataJson: string,
     counterpartJson?: string,
-    extraPrimary?: { title?: string; body?: string; counterpartBody?: string },
+    extraPrimary?: { title?: string; body?: string; counterpartBody?: string; decision?: ConflictDecision; answers?: AnswerTotals },
   ) => {
     const parsedObj = parseConflictPlainObject(dataJson);
     const counterpartObj = counterpartJson ? parseConflictPlainObject(counterpartJson) : null;
-    const keys = parsedObj ? Object.keys(parsedObj) : [];
+    if (dataJson.trim() === 'null') return <span>{t('data:governance.conflict_deleted')}</span>;
+    const keys = parsedObj
+      ? Object.keys(parsedObj).filter(k => k !== '__sync_card_review' && k !== '__sync_file_purge' && k !== '__sync_cascade_delete' && k !== '__sync_answer_decision' && k !== '__sync_answer_activity')
+      : [];
 
+    if (keys.length === 0 && extraPrimary?.decision) return null;
     if (!parsedObj || keys.length === 0) {
       return (
         <pre className="whitespace-pre-wrap break-words">
@@ -921,7 +1261,9 @@ export const RecordConflictsPanel: React.FC<{
     }
 
     const contentOrderMap = new Map(PRIMARY_CONTENT_KEYS.map((key, idx) => [key, idx]));
-    const hasExplicitTitle = keys.some((k) => k === 'title' || k === 'name' || k === 'file_name');
+    const hasExplicitTitle = keys.some((k) => k === 'title' || k === 'name' || k === 'file_name'
+      || (extraPrimary?.decision?.kind === 'review' && k === 'front')
+      || (extraPrimary?.answers && k === 'content' && parsedObj.content === extraPrimary.title));
     const hasExplicitBody = keys.some((k) => k === 'content_md' || k === 'content' || k === 'data' || k === 'body' || k === 'markdown' || k === 'text');
 
     const primaryKeys = keys
@@ -930,12 +1272,35 @@ export const RecordConflictsPanel: React.FC<{
     const secondaryKeys = keys.filter((k) => !contentOrderMap.has(k) && !METADATA_KEYS.has(k));
     const metadataKeys = keys.filter((k) => !contentOrderMap.has(k) && METADATA_KEYS.has(k));
 
-    const visibleKeys =
-      primaryKeys.length > 0 || secondaryKeys.length > 0 || extraPrimary?.body !== undefined || Boolean(extraPrimary?.title)
+    // These decisions select the whole snapshot. Keep raw database columns available
+    // in the disclosure without making users scroll through them to compare sides.
+    const visibleKeys = extraPrimary?.answers
+      ? ['user_answer', ...primaryKeys, ...secondaryKeys.filter(k =>
+          !['user_answer', 'is_correct', 'attempt_count', 'correct_count'].includes(k)
+            && (!counterpartObj || !areConflictFieldValuesEqual(true, parsedObj[k], k in counterpartObj, counterpartObj[k]))
+        )].filter(k => parsedObj[k] != null && parsedObj[k] !== '')
+      : extraPrimary?.decision
+      ? primaryKeys.filter(k => parsedObj[k] != null && parsedObj[k] !== '')
+      : primaryKeys.length > 0 || secondaryKeys.length > 0 || extraPrimary?.body !== undefined || Boolean(extraPrimary?.title)
         ? [...primaryKeys, ...secondaryKeys]
         : metadataKeys;
-    const collapsedMetadataKeys = visibleKeys === metadataKeys ? [] : metadataKeys;
+    const collapsedMetadataKeys = extraPrimary?.decision || extraPrimary?.answers
+      ? keys.filter(k => !visibleKeys.includes(k))
+      : visibleKeys === metadataKeys ? [] : metadataKeys;
 
+    const displayValue = (key: string, val: unknown) => {
+      if (key === 'last_attempt_at' && typeof val === 'string' && val) return formatDetectedAt(val);
+      if (key === 'tags') {
+        let tags = val;
+        if (typeof tags === 'string') {
+          const raw = tags;
+          try { tags = JSON.parse(raw); }
+          catch { return raw; }
+        }
+        if (Array.isArray(tags) && tags.every(tag => typeof tag === 'string')) return tags.join(' · ') || emptyFieldLabel;
+      }
+      return formatConflictFieldValue(true, val, absentFieldLabel, emptyFieldLabel);
+    };
     const renderFieldRow = (fieldKey: string, val: unknown, isDiff: boolean) => (
       <div
         key={fieldKey}
@@ -945,10 +1310,16 @@ export const RecordConflictsPanel: React.FC<{
         )}
       >
         <dt className="text-2xs font-medium text-muted-foreground" title={fieldKey}>
-          {getConflictFieldDisplayName(fieldKey, t)}
+          {fieldKey === 'user_answer' && extraPrimary?.decision?.kind === 'grade' && extraPrimary.decision.activity?.mode === 'continued'
+            ? t('data:governance.disputed_attempt')
+            : fieldKey === 'answer' && extraPrimary?.answers ? t('data:governance.answer_reference')
+            : getConflictFieldDisplayName(fieldKey, t)}
+          {fieldKey === 'user_answer' && extraPrimary?.answers?.verdict && (
+            <> · {t(`data:governance.answer_verdict_${extraPrimary.answers.verdict}`)}</>
+          )}
         </dt>
-        <dd className="whitespace-pre-wrap break-words">
-          {formatConflictFieldValue(true, val, absentFieldLabel, emptyFieldLabel)}
+        <dd className="whitespace-pre-wrap break-words" title={fieldKey === 'last_attempt_at' && typeof val === 'string' ? val : undefined}>
+          {displayValue(fieldKey, val)}
         </dd>
       </div>
     );
@@ -972,7 +1343,7 @@ export const RecordConflictsPanel: React.FC<{
               : false;
             return renderFieldRow(fieldKey, val, isDiff);
           })}
-          {!hasExplicitBody && extraPrimary?.body !== undefined && (
+          {!hasExplicitBody && extraPrimary?.body !== undefined && !extraPrimary.decision && (
             <div
               className={cn(
                 'rounded px-1.5 py-1 text-xs leading-relaxed',
@@ -1011,10 +1382,17 @@ export const RecordConflictsPanel: React.FC<{
     );
   };
 
+  const deleteDecision = pendingDelete?.pair.decision;
+  const cascade = deleteDecision?.kind === 'cascade' ? cascadeMessages(deleteDecision) : undefined;
+  const deleteDescription = cascade?.description ?? (deleteDecision?.kind === 'file'
+    ? 'data:governance.confirm_file_deletion'
+    : 'data:governance.confirm_card_deletion');
+
   return (
     <section
       ref={sectionRef}
       id="record-conflicts-panel"
+      aria-labelledby={titleId}
       data-testid="record-conflicts-panel"
       tabIndex={-1}
       className={cn(
@@ -1024,7 +1402,7 @@ export const RecordConflictsPanel: React.FC<{
     >
       <GroupTitle
         title={
-          <span className="tabular-nums">
+          <span id={titleId} className="tabular-nums">
             {/* 标题只报未解决冲突总数；「已加载 X/Y」的分页细节留给下方加载更多按钮 */}
             {t('sync:record_conflict_panel.title', {
               count: Math.max(totalGroups, pairs.length),
@@ -1034,6 +1412,7 @@ export const RecordConflictsPanel: React.FC<{
         description={
           <div className="space-y-0.5">
             <p>{t('data:governance.conflict_panel_desc')}</p>
+            {bulkPairs.length !== pairs.length && <p>{t('data:governance.conflict_individual_only')}</p>}
             {/* [R11-history] 「可撤销」人话：批量/库级覆盖前自动快照，误操作可回退 */}
             <p>{t('sync:record_conflict_panel.undoable_hint')}</p>
           </div>
@@ -1044,7 +1423,7 @@ export const RecordConflictsPanel: React.FC<{
               variant="outline"
               size="sm"
               onClick={() => requestBulkResolve('keep_local')}
-              disabled={loading || pairs.length === 0}
+              disabled={loading || bulkPairs.length === 0 || resolvingKey !== null}
               className="max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
             >
               {t('data:governance.conflict_bulk_keep_local')}
@@ -1053,7 +1432,7 @@ export const RecordConflictsPanel: React.FC<{
               variant="outline"
               size="sm"
               onClick={() => requestBulkResolve('keep_cloud')}
-              disabled={loading || pairs.every((p) => p.clouds.length === 0)}
+              disabled={loading || bulkPairs.every((p) => p.clouds.length === 0) || resolvingKey !== null}
               className="max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
             >
               {t('data:governance.conflict_bulk_use_cloud')}
@@ -1097,7 +1476,7 @@ export const RecordConflictsPanel: React.FC<{
         {pairs.map((p) => {
           const key = pairKey(p);
           const isResolving = resolvingKey === key;
-          const isEditing = mergeEditing === key;
+          const isEditing = !p.decision && mergeEditing === key;
           const latestLocal = p.locals[p.locals.length - 1];
           const latestCloud = p.clouds[p.clouds.length - 1];
 
@@ -1183,7 +1562,10 @@ export const RecordConflictsPanel: React.FC<{
             Boolean(latestLocal) &&
             rawLocalParsed !== null &&
             (rawLocalParsed === undefined || rawLocalParsed.deleted_at === undefined || rawLocalParsed.deleted_at === null);
-          const showTrashConflictHint = cloudTrashedOrDeleted && localActiveWithEdits;
+          const decision = p.decision;
+          const activity = decision?.kind === 'grade' ? decision.activity : undefined;
+          const answerPreview = isEditing && p.answers ? answerTotals(parseConflictPlainObject(answerMergeJson)) : undefined;
+          const showTrashConflictHint = !decision && cloudTrashedOrDeleted && localActiveWithEdits;
           const canKeepBoth = Boolean(
             latestLocal &&
             latestCloud &&
@@ -1202,11 +1584,61 @@ export const RecordConflictsPanel: React.FC<{
               ? t('data:governance.use_cloud_latest_count_suffix', { count: p.clouds.length })
               : '';
 
+          const reviewSummary = (progress: ReviewProgress | null) => {
+            if (!progress) return t('data:governance.conflict_deleted');
+            if (!progress.lastReview) return t('data:governance.review_count', { reps: progress.reps });
+            return t('data:governance.review_progress', {
+              reps: progress.reps,
+              time: formatDetectedAt(new Date(progress.lastReview).toISOString()),
+            });
+          };
+          const removesContent = (resolution: ResolutionSide) => {
+            if (decision?.kind === 'cascade') return decision.active !== resolution;
+            if (decision?.kind === 'file') return resolution === 'keep_cloud';
+            return decision?.kind === 'review' && !(resolution === 'keep_local' ? decision.local : decision.cloud);
+          };
+          const actionLabel = (side: ResolutionSide) => {
+            const local = side === 'keep_local';
+            if (activity?.mode === 'reset') return t(local ? 'data:governance.keep_reset' : 'data:governance.restore_cloud_answer');
+            if (activity?.mode === 'changed' && local) return t('data:governance.keep_current_grade');
+            if (decision?.kind === 'grade') return t(local ? 'data:governance.keep_local_grade' : 'data:governance.use_cloud_grade');
+            if (decision?.kind === 'cascade' && decision.retainedInTrash) {
+              return t(removesContent(side) ? 'data:governance.purge_both' : 'data:governance.retain_trash');
+            }
+            if (decision?.kind === 'cascade' && decision.taskCount && !decision.trash && removesContent(side)) {
+              return t('data:governance.purge_both');
+            }
+            if (decision?.kind === 'cascade' && decision.trash && removesContent(side)) {
+              return t(local ? 'data:governance.keep_local_trash' : 'data:governance.accept_cloud_trash');
+            }
+            if (removesContent(side)) return t(local ? 'data:governance.keep_local_delete' : 'data:governance.accept_cloud_delete');
+            if (decision?.kind === 'cascade') return t(local ? 'data:governance.keep_local_related' : 'data:governance.use_cloud_related');
+            if (decision?.kind === 'file') return t('data:governance.keep_local_file_copy');
+            if (decision?.kind === 'review') return t(local ? 'data:governance.keep_local_reviews' : 'data:governance.use_cloud_reviews');
+            return local ? t('data:governance.keep_local') : t('data:governance.use_cloud_latest', { suffix: useCloudCountSuffix });
+          };
+          const localLabel = actionLabel('keep_local');
+          const cloudLabel = actionLabel('keep_cloud');
+          const choose = (resolution: ResolutionSide) => {
+            if (removesContent(resolution)) {
+              setPendingDelete({
+                pair: p, resolution, title: readableTitle ?? friendlyTableName,
+                label: resolution === 'keep_local' ? localLabel : cloudLabel,
+              });
+            } else {
+              void handleResolve(p, resolution);
+            }
+          };
+
           return (
             <div
               key={key}
+              data-conflict-key={key}
+              tabIndex={-1}
+              role="group"
+              aria-label={readableTitle ?? friendlyTableName}
               data-testid={`conflict-card-${p.recordId}`}
-              className="min-w-0 rounded-lg border border-border/50 bg-background/40 p-3 space-y-2.5"
+              className="min-w-0 rounded-lg border border-border/50 bg-background/40 p-3 space-y-2.5 [container-type:inline-size] scroll-mt-4 focus-visible:ring-2 focus-visible:ring-ring"
             >
               {/* 窄屏：标题行 + 操作按钮自动换行，避免 360px 横向溢出 */}
               <div className="flex flex-wrap items-start justify-between gap-2">
@@ -1238,59 +1670,166 @@ export const RecordConflictsPanel: React.FC<{
                     </div>
                   </details>
                 </div>
+                {p.answers && decision?.kind !== 'grade' && (
+                  <div className="w-full space-y-1 rounded-md border border-border/60 bg-background/70 px-3 py-2 text-xs leading-relaxed">
+                    <p className="font-medium">{t('data:governance.answer_comparison', {
+                      local: p.answers.local.attempts, localCorrect: p.answers.local.correct,
+                      cloud: p.answers.cloud.attempts, cloudCorrect: p.answers.cloud.correct,
+                    })}</p>
+                    <p>{t('data:governance.answer_choice')}</p>
+                    {isEditing && !mergeNeedsRefresh && (answerPreview && answerMergeJson ? (
+                      <div data-testid="answer-merge-preview" className="space-y-2 pt-1">
+                        <p>{t('data:governance.answer_merge_preview', {
+                          attempts: answerPreview.attempts, correct: answerPreview.correct,
+                          rate: Math.round(answerPreview.correct / answerPreview.attempts * 100),
+                        })}</p>
+                        {answerPreview.answer !== undefined && (
+                          <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+                            <strong>{t('data:governance.answer_merge_latest')}{answerPreview.verdict && (
+                              <> · {t(`data:governance.answer_verdict_${answerPreview.verdict}`)}</>
+                            )}</strong>
+                            <span className="block">{answerPreview.answer || emptyFieldLabel}</span>
+                          </p>
+                        )}
+                        <DsButton
+                          size="sm"
+                          variant="primary"
+                          className="min-h-11 whitespace-normal"
+                          disabled={isResolving}
+                          onClick={() => void handleResolve(p, 'merged', answerMergeJson, { mergeAnswers: true })}
+                        >
+                          {t('data:governance.answer_merge_apply')}
+                        </DsButton>
+                      </div>
+                    ) : <p>{t('data:governance.answer_merge_unavailable')}</p>)}
+                  </div>
+                )}
+                {decision && (
+                  <div
+                    data-testid="conflict-decision"
+                    className="w-full space-y-1 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs leading-relaxed"
+                  >
+                    {decision.kind === 'grade' ? (
+                      <>
+                        <p className="font-medium">{t(activity ? `data:governance.grade_${activity.mode}` : 'data:governance.grade_disagreement',
+                          { attempts: activity?.attempts })}</p>
+                        {p.answers?.local.verdict && p.answers.cloud.verdict && <p>{t('data:governance.grade_comparison', {
+                          local: t(`data:governance.answer_verdict_${p.answers.local.verdict}`),
+                          cloud: t(`data:governance.answer_verdict_${p.answers.cloud.verdict}`),
+                        })}</p>}
+                        <p>{t(activity && !activity.canUseCloud ? 'data:governance.grade_keep_current_hint'
+                          : activity?.mode === 'reset' ? 'data:governance.grade_reset_choice'
+                          : activity?.mode === 'continued' ? 'data:governance.grade_continued_choice'
+                          : 'data:governance.grade_choice')}</p>
+                      </>
+                    ) : decision.kind === 'cascade' ? (
+                      <>
+                        <p className="font-medium">
+                          {decision.retainedInTrash
+                            ? t(decision.active === 'keep_local' ? 'data:governance.only_local_trash' : 'data:governance.only_cloud_trash')
+                            : decision.trash
+                            ? t(decision.active === 'keep_local' ? 'data:governance.related_cloud_trash' : 'data:governance.related_local_trash')
+                            : t(decision.active === 'keep_local' ? 'data:governance.related_local_active' : 'data:governance.related_cloud_active')}
+                        </p>
+                        {decision.tables.length > 0 && (
+                          <p className="break-words">
+                            {decision.tables.map(({ name, count }) =>
+                              t('data:governance.related_table_count', { name: getConflictTableDisplayName(name, t), count })
+                            ).join(' · ')}
+                          </p>
+                        )}
+                        {decision.pending > 0 && <p>{t('data:governance.related_pending', { count: decision.pending })}</p>}
+                        <p>{t(cascadeMessages(decision).explanation)}</p>
+                      </>
+                    ) : decision.kind === 'file' ? (
+                      <>
+                        {decision.page && <p className="font-medium">{t('data:governance.file_local_page', { page: decision.page })}</p>}
+                        {decision.bookmarks.length > 0 && (
+                          <details>
+                            <summary className="cursor-pointer">
+                              {t('data:governance.file_local_bookmarks', { count: decision.bookmarks.length })}
+                            </summary>
+                            <ul className="mt-1 space-y-1 break-words">
+                              {decision.bookmarks.map(({ page, title }, index) => (
+                                <li key={index}>{t('data:governance.file_local_bookmark', { page, title })}</li>
+                              ))}
+                            </ul>
+                          </details>
+                        )}
+                        <p>{t('data:governance.file_purge_choice')}</p>
+                      </>
+                    ) : (
+                      <>
+                        <p className="font-medium">{t('data:governance.review_local', { progress: reviewSummary(decision.local) })}</p>
+                        <p className="font-medium">{t('data:governance.review_cloud', { progress: reviewSummary(decision.cloud) })}</p>
+                        <p>{t(decision.local && decision.cloud
+                          ? 'data:governance.review_replace_choice'
+                          : 'data:governance.review_delete_choice')}</p>
+                      </>
+                    )}
+                  </div>
+                )}
                 <div
                   data-testid="conflict-card-actions"
-                  className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap"
+                  className="grid min-w-0 w-full grid-cols-1 gap-2 [@container(min-width:26rem)]:grid-cols-2 sm:flex sm:flex-wrap"
                 >
                   <DsButton
                     variant="outline"
                     size="sm"
-                    onClick={() => handleResolve(p, 'keep_local')}
-                    disabled={isResolving || isEditing}
-                    className="h-auto min-h-[44px] sm:min-h-[36px] w-full sm:w-auto justify-center whitespace-normal sm:whitespace-nowrap text-center leading-tight border border-border/60 bg-background/80 px-3 py-1.5 text-xs hover:bg-muted/60"
+                    onClick={() => choose('keep_local')}
+                    aria-label={pairs.length > 1 || removesContent('keep_local')
+                      ? `${localLabel} · ${readableTitle ?? p.recordId}` : undefined}
+                    disabled={resolvingKey !== null || isEditing}
+                    className="!h-auto min-h-[44px] sm:min-h-[36px] min-w-0 max-w-full w-full sm:w-auto justify-center !whitespace-normal [overflow-wrap:anywhere] text-center leading-tight border border-border/60 bg-background/80 px-3 py-1.5 text-xs hover:bg-muted/60"
                     title={!latestLocal ? t('data:governance.conflict_cloud_only_hint') : undefined}
                   >
-                    {t('data:governance.keep_local')}
+                    {localLabel}
                   </DsButton>
                   <DsButton
                     variant="outline"
                     size="sm"
-                    onClick={() => handleResolve(p, 'keep_cloud')}
-                    disabled={isResolving || isEditing || !latestCloud}
-                    className="h-auto min-h-[44px] sm:min-h-[36px] w-full sm:w-auto justify-center whitespace-normal sm:whitespace-nowrap text-center leading-tight border border-border/60 bg-background/80 px-3 py-1.5 text-xs hover:bg-muted/60"
+                    onClick={() => choose('keep_cloud')}
+                    aria-label={pairs.length > 1 || removesContent('keep_cloud')
+                      ? `${cloudLabel} · ${readableTitle ?? p.recordId}` : undefined}
+                    disabled={resolvingKey !== null || isEditing || !latestCloud || activity?.canUseCloud === false}
+                    className="!h-auto min-h-[44px] sm:min-h-[36px] min-w-0 max-w-full w-full sm:w-auto justify-center !whitespace-normal [overflow-wrap:anywhere] text-center leading-tight border border-border/60 bg-background/80 px-3 py-1.5 text-xs hover:bg-muted/60"
                     title={
                       p.clouds.length > 1
                         ? t('data:governance.use_cloud_latest', { suffix: useCloudCandidateSuffix })
                         : undefined
                     }
                   >
-                    {t('data:governance.use_cloud_latest', { suffix: useCloudCountSuffix })}
+                    {cloudLabel}
                   </DsButton>
-                  <DsButton
-                    variant="primary"
-                    size="sm"
-                    data-testid="conflict-keep-both-button"
-                    onClick={() => handleResolve(p, 'keep_both')}
-                    disabled={isResolving || isEditing || !canKeepBoth}
-                    className="h-auto min-h-[44px] sm:min-h-[36px] w-full sm:w-auto justify-center whitespace-normal sm:whitespace-nowrap text-center leading-tight border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs font-medium text-primary hover:bg-primary/15"
-                    title={
-                      canKeepBoth
-                        ? t('data:governance.keep_both_desc')
-                        : t('data:governance.keep_both_unavailable_hint')
-                    }
-                  >
-                    {t('data:governance.keep_both')}
-                  </DsButton>
-                  <DsButton
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void loadMergeBaseline(p)}
-                    disabled={resolvingKey !== null || mergeEditing !== null}
-                    className="h-auto min-h-[44px] sm:min-h-[36px] w-full sm:w-auto justify-center whitespace-normal sm:whitespace-nowrap text-center leading-tight border border-border/60 bg-background/80 px-3 py-1.5 text-xs hover:bg-muted/60"
-                  >
-                    <PencilSimple size={14} className="mr-1 shrink-0" />
-                    {t('data:governance.manual_merge')}
-                  </DsButton>
+                  {!decision && (
+                    <>
+                      <DsButton
+                        variant="primary"
+                        size="sm"
+                        data-testid="conflict-keep-both-button"
+                        onClick={() => handleResolve(p, 'keep_both')}
+                        disabled={isResolving || isEditing || !canKeepBoth}
+                        className="!h-auto min-h-[44px] sm:min-h-[36px] min-w-0 max-w-full w-full sm:w-auto justify-center !whitespace-normal [overflow-wrap:anywhere] text-center leading-tight border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs font-medium text-primary hover:bg-primary/15"
+                        title={
+                          canKeepBoth
+                            ? t('data:governance.keep_both_desc')
+                            : t('data:governance.keep_both_unavailable_hint')
+                        }
+                      >
+                        {t(p.answers ? 'data:governance.keep_both_questions' : 'data:governance.keep_both')}
+                      </DsButton>
+                      <DsButton
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void loadMergeBaseline(p)}
+                        disabled={resolvingKey !== null || mergeEditing !== null}
+                        className="!h-auto min-h-[44px] sm:min-h-[36px] min-w-0 max-w-full w-full sm:w-auto justify-center !whitespace-normal [overflow-wrap:anywhere] text-center leading-tight border border-border/60 bg-background/80 px-3 py-1.5 text-xs hover:bg-muted/60"
+                      >
+                        <PencilSimple size={14} className="mr-1 shrink-0" />
+                        {t(p.answers ? 'data:governance.compare_answers' : 'data:governance.manual_merge')}
+                      </DsButton>
+                    </>
+                  )}
                 </div>
               </div>
               {pendingKeepLocalKey === key && !latestLocal && (
@@ -1375,7 +1914,7 @@ export const RecordConflictsPanel: React.FC<{
                   <div className="mb-1 flex flex-wrap items-center gap-1.5 text-muted-foreground">
                     <span className="font-medium text-foreground">{t('data:governance.local')}</span>
                     <span aria-hidden="true">·</span>
-                    <span title={latestLocal?.winning_device_id ?? undefined}>
+                    <span title={localDeviceId ?? undefined}>
                       {t('data:governance.conflict_device_local')}
                     </span>
                     {latestLocal?.detected_at && (
@@ -1388,6 +1927,8 @@ export const RecordConflictsPanel: React.FC<{
                   <CustomScrollArea fullHeight={false} className="md:max-h-72">
                     {latestLocal ? (
                       renderSideSnapshotContent(latestLocal.data_json, latestCloud?.data_json, {
+                        decision,
+                        answers: p.answers?.local,
                         title: readableTitle,
                         body: localBodyPreview,
                         counterpartBody: cloudBodyPreview,
@@ -1411,17 +1952,22 @@ export const RecordConflictsPanel: React.FC<{
                       <pre className="whitespace-pre-wrap break-words">{t('data:governance.none')}</pre>
                     </div>
                   )}
-                  {p.clouds.map((cloud, index) => (
+                  {p.clouds.map((cloud, index) => {
+                    // Winner/loser indicate policy preference, not local/cloud.
+                    const other = localDeviceId && (cloud.winning_device_id === localDeviceId
+                      ? cloud.losing_device_id : cloud.losing_device_id === localDeviceId ? cloud.winning_device_id : null);
+                    const remote = other && other !== localDeviceId ? other : undefined;
+                    return (
                     <div key={cloud.id} className="min-w-0 rounded border border-border/30 bg-muted/20 p-2">
                       <div className="mb-1 flex flex-wrap items-center gap-1.5 text-muted-foreground">
                         <span className="font-medium text-foreground">
                           {t('data:governance.cloud')}{p.clouds.length > 1 ? ` ${index + 1}/${p.clouds.length}` : ''}
                         </span>
-                        {cloud.winning_device_id && (
+                        {remote && (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span title={cloud.winning_device_id}>
-                              {t('data:governance.conflict_device_remote', { id: cloud.winning_device_id.slice(0, 6) })}
+                            <span title={remote}>
+                              {t('data:governance.conflict_device_remote', { id: remote.slice(-8) })}
                             </span>
                           </>
                         )}
@@ -1439,13 +1985,16 @@ export const RecordConflictsPanel: React.FC<{
                       </div>
                       <CustomScrollArea fullHeight={false} className="md:max-h-72">
                         {renderSideSnapshotContent(cloud.data_json, latestLocal?.data_json, {
+                          decision,
+                          answers: p.answers ? answerTotals(parseConflictPlainObject(cloud.data_json)) : undefined,
                           title: readableTitle,
                           body: extractStringField(parseConflictPlainObject(cloud.data_json), ['content_md', 'content', 'data', 'body', 'markdown', 'text', 'back', 'answer']) ?? cloudBodyPreview,
                           counterpartBody: localBodyPreview,
                         })}
                       </CustomScrollArea>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
               {isEditing && (
@@ -1769,24 +2318,48 @@ export const RecordConflictsPanel: React.FC<{
                     </span>
                   )}
                 </div>
-                <DsButton
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setPendingRollbackBatch(batch)}
-                  disabled={rolledBack || rollingBackBatch !== null || loading}
-                  className="h-7 text-xs"
-                  title={t('data:governance.snapshot_rollback_confirm', { count: batch.record_count })}
-                >
-                  {isRollingBack && <CircleNotch size={12} className="mr-1 animate-spin" />}
-                  {t('data:governance.snapshot_rollback_button')}
-                </DsButton>
+                {batch.reason === 'restored_source' ? <RestoredSyncRecords batch={batch} /> : (
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setPendingRollbackBatch(batch)}
+                    disabled={rolledBack || rollingBackBatch !== null || loading}
+                    className="h-7 text-xs"
+                    title={t('data:governance.snapshot_rollback_confirm', { count: batch.record_count })}
+                  >
+                    {isRollingBack && <CircleNotch size={12} className="mr-1 animate-spin" />}
+                    {t('data:governance.snapshot_rollback_button')}
+                  </DsButton>
+                )}
               </div>
             );
           })}
+          {snapshotBatches.length >= snapshotLimit && snapshotLimit < 500 && (
+            <DsButton variant="ghost" size="sm" onClick={() => setSnapshotLimit(limit => limit + 20)}>
+              {t('data:governance.snapshot_show_earlier')}
+            </DsButton>
+          )}
         </div>
       </div>
 
       {/* 显式批量冲突处理确认弹窗（替代短暂 toast 确认） */}
+      <DsAlertDialog
+        open={pendingDelete !== null}
+        onExitComplete={() => setDeleteDialogExiting(false)}
+        onOpenChange={open => { if (!open) setPendingDelete(null); }}
+        title={t(cascade?.title ?? 'data:governance.confirm_conflict_deletion')}
+        description={pendingDelete ? t(deleteDescription, { title: pendingDelete.title }) : undefined}
+        confirmText={pendingDelete?.label ?? t('common:actions.confirm')}
+        cancelText={t('common:actions.cancel')}
+        confirmVariant="danger"
+        onConfirm={() => {
+          const choice = pendingDelete;
+          setDeleteDialogExiting(true);
+          setPendingDelete(null);
+          if (choice) void handleResolve(choice.pair, choice.resolution);
+        }}
+        disabled={loading || resolvingKey !== null}
+      />
       <DsAlertDialog
         open={pendingBulkResolution !== null}
         onOpenChange={(open) => {
@@ -1796,9 +2369,9 @@ export const RecordConflictsPanel: React.FC<{
         description={
           pendingBulkResolution
             ? t('data:governance.conflict_bulk_confirm', {
-                count: getBulkTargets(pendingBulkResolution).length,
+                count: pendingBulkResolution.targets.length,
                 action:
-                  pendingBulkResolution === 'keep_local'
+                  pendingBulkResolution.resolution === 'keep_local'
                     ? t('data:governance.keep_local')
                     : t('data:governance.use_cloud'),
               })
@@ -1806,7 +2379,7 @@ export const RecordConflictsPanel: React.FC<{
         }
         confirmText={t('data:governance.conflict_bulk_confirm_action')}
         cancelText={t('common:actions.cancel')}
-        confirmVariant={pendingBulkResolution === 'keep_cloud' ? 'danger' : 'warning'}
+        confirmVariant={pendingBulkResolution?.resolution === 'keep_cloud' ? 'danger' : 'warning'}
         onConfirm={() => {
           const action = pendingBulkResolution;
           setPendingBulkResolution(null);

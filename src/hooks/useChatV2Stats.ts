@@ -12,19 +12,22 @@ import { t } from '../utils/i18n';
 // 类型定义
 // ============================================================================
 
-/**
- * 后端会话数据结构
- * 注意：后端使用 camelCase 序列化
- */
+// Statistics never need to retain titles, descriptions or session metadata.
 interface ChatSession {
   id: string;
   mode: string;
-  title?: string;
-  description?: string;
-  persistStatus: 'active' | 'archived' | 'deleted';
   createdAt: string;
-  updatedAt: string;
-  metadata?: Record<string, unknown>;
+}
+
+async function listStatsSessions(status: 'active' | 'archived'): Promise<ChatSession[]> {
+  const limit = 1000;
+  const sessions = new Map<string, ChatSession>();
+  for (let offset = 0; ; offset += limit) {
+    const page = await invoke<ChatSession[]>('chat_v2_list_sessions', { status, limit, offset });
+    if (!Array.isArray(page)) throw new Error(t('messages.error.load_stats_failed'));
+    for (const { id, mode, createdAt } of page) sessions.set(id, { id, mode, createdAt });
+    if (page.length < limit) return [...sessions.values()];
+  }
 }
 
 /**
@@ -241,7 +244,7 @@ export function computeChatV2Stats(
  * 获取 Chat V2 统计数据
  * @param activityDays dailyActivity 覆盖的天数（默认 7 天）
  */
-export function useChatV2Stats(autoRefresh = false, refreshInterval = 30000, activityDays = 7): ChatV2Stats {
+export function useChatV2Stats(autoRefresh = false, refreshInterval = 30000, activityDays = 7): ChatV2Stats & { refresh: () => void } {
   const [stats, setStats] = useState<ChatV2Stats>({
     totalSessions: 0,
     activeSessions: 0,
@@ -274,20 +277,17 @@ export function useChatV2Stats(autoRefresh = false, refreshInterval = 30000, act
       } else {
         // 三个统计查询并行拉取，避免串行瀑布阻塞首帧
         const [activeSessions, archivedSessions, messageSummary] = await Promise.all([
-          invoke<ChatSession[]>('chat_v2_list_sessions', {
-            status: 'active',
-            limit: 1000,
-          }),
-          invoke<ChatSession[]>('chat_v2_list_sessions', {
-            status: 'archived',
-            limit: 1000,
-          }).catch(() => [] as ChatSession[]),
-          invoke<MessageSummary>('chat_v2_get_message_summary').catch(() => null),
+          listStatsSessions('active'),
+          listStatsSessions('archived'),
+          invoke<MessageSummary>('chat_v2_get_message_summary'),
         ]);
         if (reqSeq !== requestSeqRef.current) return;
+        if (!messageSummary) {
+          throw new Error(t('messages.error.load_stats_failed'));
+        }
         payload = {
-          activeSessions: Array.isArray(activeSessions) ? activeSessions : [],
-          archivedSessions: Array.isArray(archivedSessions) ? archivedSessions : [],
+          activeSessions,
+          archivedSessions,
           messageSummary,
           fetchedAt: Date.now(),
         };
@@ -320,7 +320,7 @@ export function useChatV2Stats(autoRefresh = false, refreshInterval = 30000, act
     }
   }, [activityDays]);
 
-  // 初始加载与 activityDays 切换（命中组件内缓存时仅重算 O(N) 窗口，不重复拉取 2000 条会话）
+  // 初始加载与 activityDays 切换（命中组件内缓存时仅重算 O(N) 窗口，不重复拉取会话列表）
   useEffect(() => {
     void loadStats(false);
   }, [loadStats]);
@@ -335,7 +335,8 @@ export function useChatV2Stats(autoRefresh = false, refreshInterval = 30000, act
     return () => clearInterval(interval);
   }, [autoRefresh, refreshInterval, loadStats]);
 
-  return stats;
+  const refresh = useCallback(() => { void loadStats(true); }, [loadStats]);
+  return { ...stats, refresh };
 }
 
 /**

@@ -75,6 +75,16 @@ async function create(title = '测试笔记', content_md = '正文', tags: strin
 }
 
 describe('cmd/notes.rs command layer', () => {
+  it('names recovered drafts separately from AI review copies', async () => {
+    const source = await create('实验笔记');
+    for (const [operationId, title] of [['draft-copy:retained:1', '实验笔记（草稿副本）'], ['review-1', '实验笔记（AI 审阅副本）']]) {
+      const result = await host.invoke<{ noteId: string }>('notes_review_save_as', {
+        operationId, sourceNoteId: source.id, markdown: '副本正文',
+      });
+      expect(await host.invoke('notes_get', { id: result.noteId })).toMatchObject({ title });
+    }
+  });
+
   it('checks the source revision before saving a review copy through IPC', async () => {
     const source = await create('Review source');
     const request = { operationId: 'review-source-revision', sourceNoteId: source.id, markdown: 'Reviewed' };

@@ -5,7 +5,7 @@ import type { CrepeEditorApi } from '@/components/crepe';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { registerNoteAIEditControl } from './aiEditControlRegistry';
+import { registerNoteAIEditControl } from '@/shared/notes/aiEditControlRegistry';
 import { assertFullDocumentBaseline, assertNoteContentSize, FullDocumentSaveError, type FullDocumentApi } from './fullDocument';
 import {
   MAX_AI_EDIT_PROJECTED_OUTPUT_BYTES,
@@ -478,6 +478,7 @@ export function useAIReview({ noteId, noteTitle, editorApi, enabled = true, wind
       const checkpointBefore = session.request.landing === 'save-as' ? session.savedAs?.markdown ?? '' : session.baseline.markdown;
       const checkpointAfter = session.request.landing === 'save-as' ? savedAs?.markdown ?? '' : appliedMarkdown;
       const checkpoint: AIEditCheckpoint = {
+        requestId: session.request.requestId,
         id: `${session.request.requestId}:${session.decisions.length}`, noteId: savedAs?.noteId ?? session.baseline.noteId,
         originalContent: checkpointBefore, resultContent: checkpointAfter, appliedAt: Date.now(),
         operation: session.request.operation, diffLines: computeDiffLines(checkpointBefore, checkpointAfter),
@@ -725,6 +726,23 @@ export function useAIReview({ noteId, noteTitle, editorApi, enabled = true, wind
   useEffect(() => {
     if (!noteId || !enabled) return;
     return registerNoteAIEditControl(noteId, {
+      undoSuggestion: async (requestId) => {
+        if (current.current.key !== key || applying.current.has(key)) return false;
+        const session = readAIReviewSession(key);
+        if (session && !session.resolution) {
+          if (session.request.requestId !== requestId) return false;
+          // A partial acceptance needs the editor's per-group undo UI. An
+          // action card must not claim that discarding the rest undid it.
+          if (session.accepted.some((entry) => entry.requestId === requestId)) return false;
+          await handleReject();
+          return !readAIReviewSession(key);
+        }
+        const top = checkpointsRef.current.at(-1);
+        if (!top || top.stale || top.requestId !== requestId) return false;
+        if (checkpointsRef.current.at(-2)?.requestId === requestId) return false;
+        await rollbackCheckpoint();
+        return !checkpointsRef.current.some((entry) => entry.id === top.id);
+      },
       hasPendingSuggestion: () => readAIReviewSession(key) !== null,
       rejectPendingSuggestion: handleReject,
       rollbackLatestCheckpoint: async () => {

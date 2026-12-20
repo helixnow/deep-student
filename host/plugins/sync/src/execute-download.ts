@@ -8,7 +8,6 @@ import { validateUploadSchemaCompatibility, schemaMismatchError } from './manife
 import { downloadManifest } from './remote-manifest.ts';
 import { downloadChanges, type DownloadChangesResult } from './download-changes.ts';
 import type { ValidateRemoteFormatOptions } from './remote-format.ts';
-import { ManualResolutionRequiredError } from './errors.ts';
 export interface PendingChangeSummary<Id extends number | bigint = number | bigint> {
   total_count: number;
   entries: readonly { id: Id }[];
@@ -36,13 +35,14 @@ export async function executeDownload(
     const detection = detectConflicts(local, cloud);
     const error = schemaMismatchError(detection);
     if (error !== null) throw error;
-    if (detection.has_conflicts && strategy === 'Manual') throw new ManualResolutionRequiredError(totalConflicts(detection));
-    conflicts = detection.has_conflicts ? totalConflicts(detection) : 0;
+    // A database checksum difference may simply be a new note. Download the
+    // rows so manual mode can save concrete conflicts for the resolution UI.
+    conflicts = strategy === 'Manual' ? detection.record_conflicts.length : totalConflicts(detection);
   }
   const perDbSince = new Map(Object.entries(local.databases).map(([name, state]) => [name, BigInt(state.data_version)]));
   let since: bigint | null = null;
   for (const version of perDbSince.values()) if (since === null || version < since) since = version;
-  const downloaded = await downloadChanges(storage, since ?? 0n, perDbSince, options, openState, compression);
+  const downloaded = await downloadChanges(storage, since ?? 0n, perDbSince, options, openState, compression, local);
   const warning = downloaded.decode_failures.length === 0 ? null
     : `检测到 ${downloaded.decode_failures.length} 个云端变更文件解析失败，已跳过并继续同步。`;
   return [{

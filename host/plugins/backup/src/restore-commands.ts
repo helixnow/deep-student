@@ -4,7 +4,7 @@ import {
 import { join } from 'node:path';
 import { getAvailableDiskSpace } from '../../../platform/storage/backup-common.ts';
 import type { Context } from '@deepseek-ai/cordis';
-import type { BackupJobStartResponse } from '../../../../contracts/ipc/generated/L21-backup-governance.ts';
+import type { BackupJobStartResponse, DataGovernanceRestoreBackupCommandArgs } from '../../../../contracts/ipc/generated/L21-backup-governance.ts';
 import type {
   DataSpaceService, DatabaseHandle, DatabaseName, MaintenanceLease, StorageService,
 } from '../../../platform/storage/api.ts';
@@ -24,7 +24,7 @@ import {
   type BackupContext,
 } from './backup-manager.ts';
 import {
-  ATOMIC_RESTORE_UNAVAILABLE_CODE, PARTIAL_ARCHIVE_NOT_SLOTABLE_CODE, checkManifestCompatibility,
+  ATOMIC_RESTORE_UNAVAILABLE_CODE, PARTIAL_ARCHIVE_NOT_SLOTABLE_CODE, checkManifestCompatibility, isWorkspaceDatabase,
   sha256FileAsync, validateForSlotRestore, type BackupManifest,
 } from './manifest.ts';
 import {
@@ -32,6 +32,10 @@ import {
   validateBackupId,
 } from './paths.ts';
 import { integrityCheck } from '../repository/backup-verify.ts';
+import { assertCloudRestoreTarget, localCloudBindingForRestore, type DeviceCloudBinding } from './cloud-config.ts';
+import { deviceSyncSettingsForRestore, isCloudCredentialFile } from './portable-settings.ts';
+import { sanitizeSnapshotSettings } from '../repository/backup-settings.ts';
+import { parseBackupConfig, serializeBackupConfig } from '../../../platform/settings/backup-config-core.ts';
 import {
   completeAuditLog, failAuditLog, newAuditLog, withAuditDetails,
 } from '../repository/audit.ts';
@@ -162,6 +166,7 @@ export async function publishRestoreKeysAndCommitCutover(
   backupSubdir: string,
   targetSlot: string,
   commitCutover: () => void,
+  localCloud: DeviceCloudBinding | null = null,
 ): Promise<number> {
   const keysRequired = manifest.key_policy === 'included_local';
   return restoreCryptoKeysFromManifestTransactional(
@@ -176,6 +181,7 @@ export async function publishRestoreKeysAndCommitCutover(
       try { commitCutover(); }
       catch (error) { throw new Error(`登记恢复切槽失败: ${ioMessage(error)}`); }
     },
+    localCloud,
   );
 }
 
@@ -281,6 +287,7 @@ function resetBaselineViaSync(ctx: Context, db: DatabaseHandle): { truncated: nu
 
 /** 恢复切槽维护屏障：只释放本次取得的组件，绝不解除其他所有者的 fail-close。 */
 interface RestoreCutoverBarrier {
+  retainUntilRestart(): void;
   /** Rust `set_restore_cutover_maintenance(false)`：逐组件退出，失败组件保持 fail-close。 */
   release(): void;
 }
@@ -299,16 +306,16 @@ const CUTOVER_DATABASES: ReadonlyArray<readonly [DatabaseName, string, string]> 
 ];
 
 /** `commands_restore.rs:266-399 set_restore_cutover_maintenance(app, true)`。 */
-async function setRestoreCutoverMaintenance(ctx: Context): Promise<RestoreCutoverBarrier> {
+async function setRestoreCutoverMaintenance(ctx: Context, operations: Operations): Promise<RestoreCutoverBarrier> {
   const storage = storageOf(ctx);
   if (storage === null || typeof storage.enterMaintenance !== 'function') {
     throw new Error('应用数据库状态尚未初始化');
   }
-  const leases: Array<readonly [MaintenanceLease, string]> = [];
+  const leases: Array<readonly [MaintenanceLease, DatabaseName, string]> = [];
   let workspace: WorkspaceMaintenance | null = null;
   try {
     for (const [name, failurePrefix, label] of CUTOVER_DATABASES) {
-      try { leases.push([await storage.enterMaintenance([name]), label]); }
+      try { leases.push([await storage.enterMaintenance([name]), name, label]); }
       catch (error) {
         // Rust 271-273：主库已处于维护模式（启动 fail-close 等其他所有者）时直接拒绝。
         if (name === 'mistakes' && isMainDatabaseAlreadyInMaintenance(error)) {
@@ -325,24 +332,33 @@ async function setRestoreCutoverMaintenance(ctx: Context): Promise<RestoreCutove
     }
   } catch (error) {
     // Rust 319-354：逆序释放本次已取得的组件，结果按 `let _ =` 忽略。
-    for (const [lease] of leases.reverse()) {
+    for (const [lease, name] of leases.reverse()) {
       try { lease.release(); }
-      catch { // boundary-allow empty-catch: Rust `let _ = exit_maintenance_mode()`，保留进入失败的原始错误。
-      }
+      catch { operations.markBlockedUntilRestart(name); }
     }
     throw error;
   }
 
   return {
+    retainUntilRestart: () => {
+      for (const [, name] of leases) operations.markBlockedUntilRestart(name);
+      if (workspace !== null) operations.markBlockedUntilRestart('workspaces');
+    },
     release: () => {
       const exitErrors: string[] = [];
-      for (const [lease, label] of leases) {
+      for (const [lease, name, label] of leases) {
         try { lease.release(); }
-        catch (error) { exitErrors.push(`${label}: ${ioMessage(error)}`); }
+        catch (error) {
+          operations.markBlockedUntilRestart(name);
+          exitErrors.push(`${label}: ${ioMessage(error)}`);
+        }
       }
       if (workspace !== null) {
         try { workspace.exitMaintenanceMode(); }
-        catch (error) { exitErrors.push(`工作区: ${ioMessage(error)}`); }
+        catch (error) {
+          operations.markBlockedUntilRestart('workspaces');
+          exitErrors.push(`工作区: ${ioMessage(error)}`);
+        }
       }
       if (exitErrors.length > 0) {
         const message = `退出恢复维护屏障失败（失败组件保持 fail-close，需重启恢复）: ${exitErrors.join('; ')}`;
@@ -374,7 +390,7 @@ export class RestoreCommands {
 
   private context(): BackupContext { return this.backupCommands.context(); }
 
-  restoreBackup(args: { backupId: string; restoreAssets?: boolean | null }): BackupJobStartResponse {
+  restoreBackup(args: DataGovernanceRestoreBackupCommandArgs): BackupJobStartResponse {
     const backupId = validateBackupId(args.backupId);
     const job = this.jobs.createJob('import');
     this.governance.trySaveAuditLog(withAuditDetails(newAuditLog({
@@ -382,8 +398,8 @@ export class RestoreCommands {
     }, backupId), {
       job_id: job.job_id, restore_assets: args.restoreAssets ?? null,
     }), { createIfMissing: false });
-    void this.executeRestore(job, backupId, args.restoreAssets ?? null)
-      .catch(error => this.jobs.markFailure(job.job_id, `恢复失败: ${ioMessage(error)}`));
+    void this.executeRestore(job, backupId, args.restoreAssets ?? null, args.cloudConfig)
+      .catch(error => job.fail(`恢复失败: ${ioMessage(error)}`));
     const locale = resolveBackupLocale(this.ctx);
     return {
       job_id: job.job_id, kind: 'import', status: 'queued',
@@ -395,6 +411,7 @@ export class RestoreCommands {
     job: BackupJobContext,
     backupId: string,
     restoreAssets: boolean | null,
+    cloudConfig: DataGovernanceRestoreBackupCommandArgs['cloudConfig'],
   ): Promise<void> {
     const start = performance.now();
     const locale = resolveBackupLocale(this.ctx);
@@ -421,6 +438,7 @@ export class RestoreCommands {
     const guard = acquired;
     const root = backupDir(this.ctx.app.dataDir);
     try {
+      await assertCloudRestoreTarget(this.ctx, cloudConfig);
       if (!existsSync(root)) { failJob('备份目录不存在'); return; }
       job.markRunning('scan', 2, formatBackupProgressMessage(locale, 'restore.verifying_manifest'), 0, 0);
       if (job.isCancelled()) { cancelJob(formatBackupProgressMessage(locale, 'restore.cancelled')); return; }
@@ -456,8 +474,7 @@ export class RestoreCommands {
       const untrustedAssetCount = (manifest.assets?.files ?? [])
         .filter(asset => !asset.is_directory && assetRequiresExplicitTrust(asset)).length;
       const assetFileCount = Math.max(0, (manifest.assets?.total_files ?? 0) - untrustedAssetCount);
-      const workspaceFileCount = manifest.files
-        .filter(file => file.path.startsWith('workspaces/') && file.path.endsWith('.db')).length;
+      const workspaceFileCount = manifest.files.filter(file => isWorkspaceDatabase(file.path)).length;
       const manifestAssetCount = manifest.files
         .filter(file => file.database_id == null && !file.path.endsWith('.db')).length;
       const totalItems = totalDatabases + workspaceFileCount + manifestAssetCount + assetFileCount;
@@ -488,11 +505,11 @@ export class RestoreCommands {
         let actual: string;
         try { actual = await sha256FileAsync(filePath, file.size); }
         catch (error) { failJob(`计算校验和失败 ${file.path}: ${ioMessage(error)}`); return; }
-        if (actual !== file.sha256) {
+        if (actual !== file.sha256.toLowerCase()) {
           failJob(`备份文件校验和不匹配: ${file.path} (expected=${file.sha256}, actual=${actual})`);
           return;
         }
-        if (file.path.endsWith('.db')) {
+        if (file.database_id != null || file.path === 'databases/audit.db' || isWorkspaceDatabase(file.path)) {
           let handle;
           try { handle = this.ctx.storage.openFile(filePath, { label: `restore-verify:${file.path}`, mustExist: true }); }
           catch (error) { failJob(`无法打开备份数据库文件: ${file.path} (${ioMessage(error)})`); return; }
@@ -528,6 +545,7 @@ export class RestoreCommands {
         return;
       }
 
+      job.checkContinue();
       try { dataSpace.clearSlotForRestore(inactiveSlot); }
       catch (error) {
         failJob(`清空恢复目标插槽 ${inactiveSlot} 失败，已中止恢复（避免脏插槽混入）: ${ioMessage(error)}`);
@@ -539,6 +557,7 @@ export class RestoreCommands {
       const databasesRestored: string[] = [];
       const restoreErrors: string[] = [];
       for (let index = 0; index < databaseFiles.length; index++) {
+        job.checkContinue();
         const file = databaseFiles[index]!;
         const dbIdText = file.database_id!;
         const dbId = asDatabaseId(dbIdText);
@@ -552,7 +571,7 @@ export class RestoreCommands {
             dbId: dbIdText, index: index + 1, total: totalDatabases,
           }), index, totalItems);
         try {
-          await restoreSingleDatabaseToDir(this.ctx, dbId, backupSubdir, inactiveDir);
+          await restoreSingleDatabaseToDir(this.ctx, dbId, backupSubdir, inactiveDir, file);
           databasesRestored.push(dbIdText);
         } catch (error) {
           restoreErrors.push(`${dbIdText}: ${ioMessage(error)}`);
@@ -634,9 +653,26 @@ export class RestoreCommands {
       const durationMs = Math.round(performance.now() - start);
       const restoreTargetPath = inactiveDir;
 
+      job.checkContinue();
       try { await initializeCandidateSlot(this.governance, inactiveDir); }
       catch (error) { failJob(`恢复候选槽迁移/验证失败: ${ioMessage(error)}`); return; }
 
+      const localCloud = await localCloudBindingForRestore(this.ctx);
+      let cloudSetupRequired = !localCloud && manifest.files.some(file => isCloudCredentialFile(file.path));
+      let pausedBackupConfig: string | null = null;
+      let autoBackupPaused = false;
+      let syncPreferences = deviceSyncSettingsForRestore(() => null);
+      try {
+        syncPreferences = deviceSyncSettingsForRestore(key => this.ctx.settings.get(key));
+        const raw = this.ctx.settings.get('backup.config');
+        if (raw) {
+          const local = parseBackupConfig(raw);
+          autoBackupPaused = local.autoBackupEnabled;
+          pausedBackupConfig = serializeBackupConfig({ ...local, autoBackupEnabled: false });
+        }
+      } catch (error) {
+        this.ctx.logger('backup').warn(`无法读取本机备份配置，恢复后默认停用自动备份: ${ioMessage(error)}`);
+      }
       for (const dbIdText of databasesRestored) {
         const dbId = asDatabaseId(dbIdText);
         if (dbId === null) continue;
@@ -649,6 +685,12 @@ export class RestoreCommands {
         try {
           conn.exec('BEGIN IMMEDIATE');
           try {
+            if (dbId === 'mistakes') {
+              const hadCloudConfig = sanitizeSnapshotSettings(conn, {
+                portable: false, pausedBackupConfig, localCloudConfig: localCloud?.config ?? null, syncPreferences,
+              });
+              if (!localCloud && hadCloudConfig) cloudSetupRequired = true;
+            }
             const stats = resetBaselineViaSync(
               this.ctx,
               conn as unknown as DatabaseHandle,
@@ -746,6 +788,7 @@ export class RestoreCommands {
         }
       }
 
+      job.checkContinue();
       try { writeRestoreActivationMarker(inactiveDir, backupId, manifest.snapshot_epoch); }
       catch (error) {
         cleanupPreCutoverArtifacts();
@@ -754,7 +797,7 @@ export class RestoreCommands {
       }
 
       let maintenance: RestoreCutoverBarrier;
-      try { maintenance = await setRestoreCutoverMaintenance(this.ctx); }
+      try { maintenance = await setRestoreCutoverMaintenance(this.ctx, this.operations); }
       catch (error) {
         cleanupPreCutoverArtifacts();
         failJob(ioMessage(error));
@@ -763,8 +806,10 @@ export class RestoreCommands {
 
       // Save the frozen active data in the shared backup directory before publishing keys or committing cutover.
       let preRestoreBackupId: string | null = null;
+      let preRestoreRestorable: boolean | null = null;
       const activeSlotDir = this.ctx.storage.locations.activeDir;
       try {
+        job.checkContinue();
         const activeDatabases = DATABASE_IDS.filter(id => {
           const file = lstatSync(databasePath(activeSlotDir, id), { throwIfNoEntry: false });
           return file !== undefined && (!file.isFile() || file.size > 0);
@@ -794,22 +839,24 @@ export class RestoreCommands {
             },
             checkContinue: () => job.checkContinue(),
           });
-          if (activeDatabases.length === DATABASE_IDS.length) validateForSlotRestore(safetyManifest);
           if (safetyManifest.assets?.incomplete_asset_types.length) {
             throw new Error(`安全快照未完整保留资产: ${safetyManifest.assets.incomplete_asset_types.join(', ')}`);
           }
           preRestoreBackupId = safetyManifest.backup_id;
-          if (safetyManifest.snapshot_kind === 'full') {
+          preRestoreRestorable = safetyManifest.snapshot_kind === 'full';
+          if (preRestoreRestorable) {
             this.ctx.logger('backup').info(`[data_governance] 已创建恢复前安全快照: backup_id=${preRestoreBackupId}`);
           } else {
-            this.ctx.logger('backup').warn(`[data_governance] 活动槽缺少核心数据库，已归档现存数据: backup_id=${preRestoreBackupId}`);
+            this.ctx.logger('backup').warn(`[data_governance] 活动槽数据库或附件不完整，已归档现存数据: backup_id=${preRestoreBackupId}`);
           }
         }
+        if (!this.jobs.beginCommit(job.job_id)) throw new Error('任务已被取消');
       } catch (error) {
         try { maintenance.release(); }
         catch { // boundary-allow empty-catch: preserve pre-restore safety snapshot creation error.
         }
         cleanupPreCutoverArtifacts();
+        if (job.isCancelled()) { cancelJob(formatBackupProgressMessage(locale, 'restore.cancelled')); return; }
         failJob(`创建恢复前安全快照失败，已中止恢复（当前数据未改动）: ${ioMessage(error)}`);
         return;
       }
@@ -823,6 +870,7 @@ export class RestoreCommands {
           backupSubdir,
           inactiveSlot,
           () => dataSpace.markRestoreCutoverPending(inactiveSlot, backupId),
+          localCloud,
         );
       } catch (error) {
         // Rust 1223：`let _ = set_restore_cutover_maintenance(&app, false)`，错误已在 release 内记 error。
@@ -833,6 +881,9 @@ export class RestoreCommands {
         failJob(`提交恢复密钥与切槽失败: ${ioMessage(error)}`);
         return;
       }
+      // Keep maintenance visible after the job expires, until the new Host
+      // has activated the restored slot. The old databases are still locked.
+      maintenance.retainUntilRestart();
       if (restoredCryptoKeys > 0) {
         this.ctx.logger('backup').info(
           `[data_governance] 加密密钥与恢复切槽原子提交完成: ${restoredCryptoKeys} 个文件`,
@@ -853,6 +904,7 @@ export class RestoreCommands {
           isolated_domains: isolatedSummary,
           quarantined_executable_assets: untrustedAssetCount,
           pre_restore_backup_id: preRestoreBackupId,
+          pre_restore_restorable: preRestoreRestorable,
         },
       ));
 
@@ -862,13 +914,17 @@ export class RestoreCommands {
         output_path: restoreTargetPath,
         resolved_path: restoreTargetPath,
         message: formatBackupProgressMessage(locale, 'restore.completed_detail', {
-          databases: databasesRestored.join(', '), restoredAssets, isolatedDomains,
+          databases: databasesRestored.join(', '), restoredAssets, isolatedDomains, partialSafetyCopy: preRestoreRestorable === false, autoBackupPaused, cloudSetupRequired,
         }),
         error: null,
         duration_ms: durationMs,
         stats: {
           backup_id: backupId,
           pre_restore_backup_id: preRestoreBackupId,
+          pre_restore_restorable: preRestoreRestorable,
+          auto_backup_paused: autoBackupPaused,
+          cloud_setup_required: cloudSetupRequired,
+          local_cloud_preserved: localCloud !== null,
           databases_restored: databasesRestored,
           database_count: databasesRestored.length,
           restore_assets: shouldRestoreAssets,
@@ -885,7 +941,7 @@ export class RestoreCommands {
       };
       job.complete(
         formatBackupProgressMessage(locale, 'restore.completed', {
-          databaseCount: databasesRestored.length, restoredAssets, isolatedDomains,
+          databaseCount: databasesRestored.length, restoredAssets, isolatedDomains, partialSafetyCopy: preRestoreRestorable === false, autoBackupPaused, cloudSetupRequired,
         }),
         totalItems,
         totalItems,

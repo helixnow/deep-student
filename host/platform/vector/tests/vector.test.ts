@@ -10,16 +10,22 @@ describe('LanceDB 0.22.1 real native provider', () => {
     const root = await mkdtemp(join(tmpdir(), 'f7-lance-'));
     const host = await createTestHost({ plugins: [vector] });
     try {
-      const connection = await host.ctx.vector.connect(root);
+      // Two imports can request the first connection while the native driver is still loading.
+      const [connection, concurrent] = await Promise.all([host.ctx.vector.connect(root), host.ctx.vector.connect(root)]);
+      expect(concurrent).toBe(connection);
       expect(await host.ctx.vector.connect(root)).toBe(connection);
-      const table = await connection.createTableWithSchema!('vectors_1792', [
+      const columns = [
         { name: 'id', type: 'utf8', nullable: false }, { name: 'text', type: 'utf8', nullable: false },
         { name: 'generation', type: 'int64', nullable: false }, { name: 'metadata', type: 'utf8', nullable: true },
         { name: 'embedding', type: 'vector', dimension: 2, nullable: false },
-      ]);
+      ] as const;
+      const create = () => connection.createTableWithSchema!('vectors_1792', columns);
+      const [table] = await Promise.all([create(), create(), create()]);
       const item = { id: 'a', text: '机器学习', generation: 9007199254740993n, metadata: null, embedding: [1, 0] };
       await table.add([item, item, { id: 'b', text: '历史课程', generation: 2n, metadata: '{}', embedding: [0, 1] }]);
       expect(await table.countRows()).toBe(3);
+      expect(await (await create()).countRows()).toBe(3);
+      await expect(connection.createTableWithSchema!('vectors_1792', columns.slice(0, 2))).rejects.toThrow(/schema/iu);
       const fields = (await table.schema!()).fields;
       expect(fields.find(f => f.name === 'embedding')?.type).toMatch(/FixedSizeList\[2\]<Float32>/u);
       expect(await table.query({ filter: "id = 'a'", columns: ['generation'] }))
@@ -34,6 +40,8 @@ describe('LanceDB 0.22.1 real native provider', () => {
       expect(await table.countRows()).toBe(1);
       connection.close();
       const reopened = await host.ctx.vector.connect(root);
+      connection.close();
+      expect(await host.ctx.vector.connect(root)).toBe(reopened);
       expect(await reopened.tableNames()).toEqual(['vectors_1792']);
       expect(await (await reopened.openTable('vectors_1792')).countRows()).toBe(1);
       expect(reopened.hasTableDirectory!('vectors_1792')).toBe(true);
@@ -42,6 +50,11 @@ describe('LanceDB 0.22.1 real native provider', () => {
       await expect(reopened.openTable('corrupt')).rejects.toThrow();
       await reopened.dropTable('vectors_1792');
       expect(reopened.hasTableDirectory!('vectors_1792')).toBe(false);
+
+      const opening = host.ctx.vector.connect(join(root, 'pending'));
+      await host.unload('dstu.vector');
+      await expect(async () => (await opening).tableNames()).rejects.toThrow(/closed/i);
+      await expect(async () => reopened.tableNames()).rejects.toThrow(/closed/i);
     } finally { await host.dispose(); await rm(root, { recursive: true, force: true }); }
   });
 

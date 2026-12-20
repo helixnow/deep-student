@@ -55,6 +55,7 @@ async function fixture() {
     providerName: () => 'fake',
     instanceBindingHint: () => 'fixture',
     get,
+    getBounded: get,
     list: async () => [],
     listOutcome: async (prefix: string) => { afterList(prefix); return { files: [], truncated: false }; },
     stat: async () => null,

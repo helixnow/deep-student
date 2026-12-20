@@ -19,6 +19,7 @@ import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { Copy, Scissors, ClipboardText, ListChecks } from '@phosphor-icons/react';
+import { isAndroidMobileShell } from '@/utils/platform';
 import { cn } from '@/lib/utils';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { Z_INDEX } from '@/config/zIndex';
@@ -402,6 +403,7 @@ export function TextContextMenuProvider({ children }: { children: React.ReactNod
           // 选区交给系统原生长按菜单（带选择手柄），自定义菜单只服务精确指针。
           // 需要长按呼出自定义菜单的场景请用 src/hooks/mobile/useLongPress.ts。
           const isTouch =
+            isAndroidMobileShell() ||
             (e as PointerEvent).pointerType === 'touch' ||
             (typeof window.matchMedia === 'function' &&
               window.matchMedia('(hover: none) and (pointer: coarse)').matches);

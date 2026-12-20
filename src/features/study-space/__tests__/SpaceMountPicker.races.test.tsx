@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { dstu } from '@/dstu';
 import { SpaceMountPickerDialog } from '../components/SpaceMountPickerDialog';
 import { useStudySpaceStore } from '../store/studySpaceStore';
 import { STUDY_SPACE_IPC_COMMANDS } from '../types';
@@ -23,6 +24,32 @@ describe('Space mount picker submission', () => {
       id: 'grp_target', name: 'Target', rootFolderId: 'fld_target', defaultSkillIds: [],
       pinnedResourceIds: [], sortOrder: 0, persistStatus: 'active', createdAt: '2026-11-11', updatedAt: '2026-11-11',
     });
+  });
+
+  it('keeps the current note and retries loading spaces after a failed group lookup', async () => {
+    useStudySpaceStore.getState().resetForTests();
+    invoke.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([{
+      id: 'group', name: 'Biology', rootFolderId: 'folder', persistStatus: 'active',
+    }]).mockResolvedValue([]);
+    render(<SpaceMountPickerDialog open onOpenChange={vi.fn()}
+      item={{ itemId: 'note', itemType: 'note', title: 'Osmosis' }} />);
+    const retry = await screen.findByText('common:retry');
+    expect(screen.queryByText('learningHub:spaceMount.noSpacesAvailable')).toBeNull();
+    fireEvent.click(retry);
+    await screen.findByText('Biology');
+    expect(screen.getByText('Osmosis')).toBeInTheDocument();
+  });
+
+  it('shows retry instead of an empty folder when reading a directory fails', async () => {
+    vi.mocked(dstu.list).mockRejectedValueOnce(new Error('offline'));
+    render(<SpaceMountPickerDialog open onOpenChange={vi.fn()} targetSpace={{
+      spaceId: 'grp_target', name: 'Target', rootFolderId: 'fld_target', mountedResourceIds: [],
+    }} />);
+    const retry = await screen.findByText('common:retry');
+    expect(screen.queryByText('chatV2:studySpace.mounts.empty')).toBeNull();
+    fireEvent.click(retry);
+    await screen.findByText('chatV2:studySpace.mounts.empty');
+    expect(dstu.list).toHaveBeenLastCalledWith('/');
   });
 
   it('formats a structured ancestor/cycle error without closing or reporting success', async () => {

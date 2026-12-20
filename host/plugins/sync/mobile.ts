@@ -17,6 +17,15 @@ export default createSyncPlugin({
       ...files,
       existsSync: path => files.existsSync(path) || (typeof path === 'string' && sqlite.exists(path)),
       readFileSync: path => typeof path === 'string' && sqlite.exists(path) ? sqlite.exportFile(path) : files.readFileSync(path),
+      inspectSqliteSnapshot(path, inspect) {
+        if (!sqlite.importTemporaryDb) throw new Error('SQLite temporary database import unavailable');
+        const temporary = `${ctx.storage.locations.baseDir}/sync-validation-${globalThis.crypto.randomUUID()}.db`;
+        // importTemporaryDb refuses collisions and cleans up incomplete writes.
+        // Only dispose a file this check actually created.
+        sqlite.importTemporaryDb(temporary, files.readFileSync(path));
+        try { inspect(temporary); }
+        finally { sqlite.unlink(temporary); }
+      },
     };
   },
 });

@@ -4,7 +4,7 @@
 
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { DownloadSimple, FloppyDisk, Trash } from '@phosphor-icons/react';
+import { DownloadSimple, FloppyDisk, Trash, X, SelectionInverse } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { PulseDot } from '@/components/ui/PulseDot';
 
@@ -12,6 +12,7 @@ export interface AnkiBatchSelectionBarProps {
   selectedCount: number;
   batchAction: 'save' | 'export' | null;
   isGenerating: boolean;
+  onClearSelection: () => void;
   onInvertSelection: () => void;
   onDeleteSelected: () => void;
   onSaveSelected: () => void;
@@ -22,6 +23,7 @@ export const AnkiBatchSelectionBar: React.FC<AnkiBatchSelectionBarProps> = ({
   selectedCount,
   batchAction,
   isGenerating,
+  onClearSelection,
   onInvertSelection,
   onDeleteSelected,
   onSaveSelected,
@@ -33,66 +35,83 @@ export const AnkiBatchSelectionBar: React.FC<AnkiBatchSelectionBarProps> = ({
 
   return (
     <div
-      className="ui-drop-in mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2"
+      className="canki-batch ml-auto flex flex-wrap items-center justify-end gap-1"
       data-testid="chatanki-batch-bar"
     >
-      <span className="text-xs font-medium text-foreground">
-        {t('blocks.ankiCards.selectedCount', { count: selectedCount })}
-      </span>
-      <span className="ml-auto flex flex-wrap items-center gap-1">
-        <DsButton
-          type="button"
-          size="sm"
-          variant="ghost"
-          onClick={onInvertSelection}
-          className="min-h-8 text-xs"
-        >
-          {t('blocks.ankiCards.invertSelection')}
-        </DsButton>
-        <DsButton
-          type="button"
-          size="sm"
-          variant="ghost"
-          onClick={onDeleteSelected}
-          disabled={batchAction !== null}
-          className="min-h-8 text-xs text-destructive hover:text-destructive"
-        >
-          <Trash size={13} />
-          {t('blocks.ankiCards.deleteSelected')}
-        </DsButton>
-        <DsButton
-          type="button"
-          size="sm"
-          variant="ghost"
-          onClick={onSaveSelected}
-          disabled={batchAction !== null || isGenerating}
-          aria-busy={batchAction === 'save'}
-          className="min-h-8 text-xs"
-        >
-          {batchAction === 'save' ? (
-            <PulseDot className="h-1.5 w-1.5 text-current" />
-          ) : (
-            <FloppyDisk size={13} />
-          )}
-          {t('blocks.ankiCards.saveSelected')}
-        </DsButton>
-        <DsButton
-          type="button"
-          size="sm"
-          variant="ghost"
-          onClick={onExportSelected}
-          disabled={batchAction !== null || isGenerating}
-          aria-busy={batchAction === 'export'}
-          className="min-h-8 text-xs"
-        >
-          {batchAction === 'export' ? (
-            <PulseDot className="h-1.5 w-1.5 text-current" />
-          ) : (
-            <DownloadSimple size={13} />
-          )}
-          {t('blocks.ankiCards.exportSelected')}
-        </DsButton>
-      </span>
+      <DsButton
+        type="button"
+        size="sm"
+        variant="ghost"
+        aria-label={t('blocks.ankiCards.invertSelection')}
+        title={t('blocks.ankiCards.invertSelection')}
+        onClick={onInvertSelection}
+        disabled={batchAction !== null}
+        className="min-h-10 px-2 text-xs sm:min-h-8"
+      >
+        <SelectionInverse size={16} />
+        <span className="canki-batch-label">{t('blocks.ankiCards.invertSelection')}</span>
+      </DsButton>
+      <DsButton
+        type="button"
+        size="sm"
+        variant="ghost"
+        aria-label={t('blocks.ankiCards.deleteSelected')}
+        title={t('blocks.ankiCards.deleteSelected')}
+        onClick={onDeleteSelected}
+        disabled={batchAction !== null}
+        className="min-h-10 px-2 text-xs sm:min-h-8 text-destructive hover:text-destructive"
+      >
+        <Trash size={16} />
+        <span className="canki-batch-label">{t('blocks.ankiCards.deleteSelected')}</span>
+      </DsButton>
+      <DsButton
+        type="button"
+        size="sm"
+        variant="ghost"
+        aria-label={t('blocks.ankiCards.saveSelected')}
+        title={t('blocks.ankiCards.saveSelected')}
+        onClick={onSaveSelected}
+        disabled={batchAction !== null || isGenerating}
+        aria-busy={batchAction === 'save'}
+        className="min-h-10 px-2 text-xs sm:min-h-8"
+      >
+        {batchAction === 'save' ? (
+          <PulseDot className="h-1.5 w-1.5 text-current" />
+        ) : (
+          <FloppyDisk size={16} />
+        )}
+        <span className="canki-batch-label">{t('blocks.ankiCards.saveSelected')}</span>
+      </DsButton>
+      <DsButton
+        type="button"
+        size="sm"
+        variant="ghost"
+        aria-label={t('blocks.ankiCards.exportSelected')}
+        title={t('blocks.ankiCards.exportSelected')}
+        onClick={onExportSelected}
+        disabled={batchAction !== null || isGenerating}
+        aria-busy={batchAction === 'export'}
+        className="min-h-10 px-2 text-xs sm:min-h-8"
+      >
+        {batchAction === 'export' ? (
+          <PulseDot className="h-1.5 w-1.5 text-current" />
+        ) : (
+          <DownloadSimple size={16} />
+        )}
+        <span className="canki-batch-label">{t('blocks.ankiCards.exportSelected')}</span>
+      </DsButton>
+      <DsButton
+        type="button"
+        size="icon"
+        iconOnly
+        variant="ghost"
+        disabled={batchAction !== null}
+        aria-label={t('blocks.ankiCards.clearSelection')}
+        title={t('blocks.ankiCards.clearSelection')}
+        onClick={onClearSelection}
+      >
+        <X size={15} />
+      </DsButton>
     </div>
   );
 };

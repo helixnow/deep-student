@@ -76,7 +76,8 @@ function referenceStatus(conn: SqlExecutor, anki: AnkiConnection, resourceId: st
 
   const resource = conn.get<{ type: string; data: string | null }>(
     `SELECT type, data FROM resources r WHERE id=?1 AND deleted_at IS NULL
-       AND NOT EXISTS(SELECT 1 FROM notes n WHERE n.resource_id=r.id AND n.deleted_at IS NOT NULL)
+       AND (NOT EXISTS(SELECT 1 FROM notes n WHERE n.resource_id=r.id AND n.deleted_at IS NOT NULL)
+         OR EXISTS(SELECT 1 FROM notes n WHERE n.resource_id=r.id AND n.deleted_at IS NULL))
        AND NOT EXISTS(SELECT 1 FROM files f WHERE f.resource_id=r.id AND f.deleted_at IS NOT NULL)
        AND NOT EXISTS(SELECT 1 FROM exam_sheets e WHERE e.resource_id=r.id AND e.deleted_at IS NOT NULL)`,
     [resourceId]);
@@ -220,6 +221,53 @@ export const noteRelationRepository = {
       `UPDATE note_learning_relations SET invalidated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
          updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), revision=revision+1
        WHERE resource_id=?1 AND invalidated_at IS NULL`, [resourceId]).changes;
+  },
+
+  /** The legacy trigger invalidates every reference to the resource, even
+   * if another active note still uses it. Recheck only the links stamped by
+   * this particular trash operation before returning the shared body. */
+  preserveSharedNoteReferences(conn: SqlExecutor, resourceId: string, deletedAt: string | null): boolean {
+    if (!deletedAt || !conn.pluck(
+      'SELECT EXISTS(SELECT 1 FROM notes WHERE resource_id=?1 AND deleted_at IS NULL)', [resourceId],
+    )) return false;
+    this.restoreNoteReferences(conn, resourceId, deletedAt, deletedAt);
+    return true;
+  },
+
+  restoreNoteReferences(conn: SqlExecutor, resourceId: string, deletedAt: string | null, restoredAt: string): void {
+    if (!deletedAt || !resourceId) return;
+    // trg_note_relations_note_trashed stamps only previously valid references
+    // with this note's exact deleted_at. Older invalidations must stay invalid.
+    const rows = conn.all<{ id: string; note_id: string; block_id: string | null; locator_json: string }>(
+      `SELECT r.id, r.note_id, r.block_id, r.locator_json FROM note_learning_relations r
+       JOIN notes owner ON owner.id=r.note_id AND owner.deleted_at IS NULL
+       WHERE r.resource_id=?1 AND r.invalidated_at=?2 AND r.relation_type='source'`,
+      [resourceId, deletedAt],
+    );
+    for (const row of rows) {
+      let locator: NoteLocator__De;
+      try {
+        locator = locatorFromJson(row.locator_json);
+        if (locator.type !== 'whole' && locator.type !== 'block') continue;
+        if (row.block_id !== null) {
+          const owner = noteRepository.getNoteContent(row.note_id, conn);
+          if (!owner || !blocks(owner).some(block => block.id === row.block_id)) continue;
+        }
+      } catch (error) {
+        if (error instanceof NoteDatabaseError) throw error;
+        continue; // Incomplete legacy locators cannot prove a valid link.
+      }
+      if (!referenceStatus(conn, null, resourceId, locator).locator_exists) continue;
+      conn.run(`UPDATE note_learning_relations SET invalidated_at=NULL, updated_at=?1, revision=revision+1
+        WHERE id=?2 AND invalidated_at=?3`, [restoredAt, row.id, deletedAt]);
+    }
+  },
+
+  retargetOwnSources(conn: SqlExecutor, noteId: string, previous: string, target: string, now: string): void {
+    conn.run(`UPDATE note_learning_relations SET resource_id=?1, revision=revision+1, updated_at=MAX(updated_at,?2)
+      WHERE resource_id=?3 AND note_id=?4 AND relation_type='source' AND invalidated_at IS NULL
+        AND CASE WHEN json_valid(locator_json) THEN json_extract(locator_json,'$.type') END IN ('whole','block')`,
+    [target, now, previous, noteId]);
   },
 
   invalidateMissingBlocks(conn: SqlExecutor, noteId: string): void {

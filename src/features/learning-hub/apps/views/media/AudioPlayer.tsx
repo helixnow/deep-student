@@ -3,7 +3,7 @@
  *
  * 居中卡片式布局：封面占位 + 文件名 + 进度条 + 控制条。
  * 能力：播放/暂停、±10s、可拖进度、倍速、循环、音量+静音（记忆）、
- * 快捷键（空格 / ← → / M）、缓冲指示。
+ * 快捷键（J K L / 空格 / ← → / M）、缓冲指示。
  */
 
 import React, { useCallback, useEffect, useImperativeHandle } from 'react';
@@ -27,7 +27,7 @@ import { formatMediaTime } from '../previewUtils';
 import { useMediaPlayback } from './useMediaPlayback';
 import { MediaScrubber, type MediaScrubberMarker, type MediaScrubberRange } from './MediaScrubber';
 import { PlaybackRateMenu } from './PlaybackRateMenu';
-import { hasShortcutModifier, isInteractiveShortcutTarget, SKIP_SECONDS } from './mediaShortcuts';
+import { hasShortcutModifier, isInteractiveShortcutTarget, isPlayerInputEvent, SKIP_SECONDS } from './mediaShortcuts';
 import type { MediaPlayerHandle, MediaPlayerStatus } from './mediaPlayerHandle';
 
 export interface AudioPlayerProps {
@@ -114,22 +114,28 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
 
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
-      // 组合键留给壳层/系统（⌘F 搜索、⌘M 最小化等）
       if (hasShortcutModifier(event)) return;
+      if (isPlayerInputEvent(event)) return;
       const onControl = isInteractiveShortcutTarget(event.target);
       switch (event.key) {
+        case 'k':
+        case 'K':
         case ' ':
-          if (onControl) return;
+          if (onControl && event.key === ' ') return;
           event.preventDefault();
-          togglePlay();
+          if (!event.repeat) togglePlay();
           break;
+        case 'j':
+        case 'J':
         case 'ArrowLeft':
-          if (onControl) return;
+          if (onControl && event.key === 'ArrowLeft') return;
           event.preventDefault();
           seekBy(-SKIP_SECONDS);
           break;
+        case 'l':
+        case 'L':
         case 'ArrowRight':
-          if (onControl) return;
+          if (onControl && event.key === 'ArrowRight') return;
           event.preventDefault();
           seekBy(SKIP_SECONDS);
           break;
@@ -238,7 +244,8 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
                 size="sm"
                 iconOnly
                 aria-label={t('learningHub:mediaPreview.skipBackward')}
-                title={t('learningHub:mediaPreview.skipBackward')}
+                title={`${t('learningHub:mediaPreview.skipBackward')} (J)`}
+                aria-keyshortcuts="J"
                 onClick={() => seekBy(-SKIP_SECONDS)}
                 disabled={!isReady}
                 className="shrink-0"
@@ -255,11 +262,8 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
                     ? t('learningHub:mediaPreview.pause')
                     : t('learningHub:mediaPreview.play')
                 }
-                title={
-                  isPlaying
-                    ? t('learningHub:mediaPreview.pause')
-                    : t('learningHub:mediaPreview.play')
-                }
+                title={`${isPlaying ? t('learningHub:mediaPreview.pause') : t('learningHub:mediaPreview.play')} (K)`}
+                aria-keyshortcuts="K"
                 onClick={togglePlay}
                 disabled={!isReady}
                 className="shrink-0 rounded-full border-transparent bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground"
@@ -278,7 +282,8 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
                 size="sm"
                 iconOnly
                 aria-label={t('learningHub:mediaPreview.skipForward')}
-                title={t('learningHub:mediaPreview.skipForward')}
+                title={`${t('learningHub:mediaPreview.skipForward')} (L)`}
+                aria-keyshortcuts="L"
                 onClick={() => seekBy(SKIP_SECONDS)}
                 disabled={!isReady}
                 className="shrink-0"

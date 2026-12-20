@@ -80,6 +80,31 @@ describe('qbank_grading/image_answer.rs', () => {
     expect(guessImageMime('UklGRgAAAABXRUJQ-_-_')).toBe('image/jpeg');
   });
 
+  it('grades an earlier image by its recorded bytes even if the id now denotes a new answer', async () => {
+    const f = await fixture();
+    try {
+      const current = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+      const local = await f.vfsRepo.attachments.uploadWithConn(f.db, f.blobsDir, {
+        name: 'answer.gif', mimeType: 'image/gif', base64Content: current, type: 'image',
+      });
+      const older = Buffer.from(current, 'base64');
+      older[14] = 33;
+      const { hash } = f.vfsRepo.blobs.storeBlob(f.db, f.blobsDir, older, 'image/gif', 'gif');
+      const ctx = { db: f.db, blobsDir: f.blobsDir, vfsRepo: f.vfsRepo };
+      for (const id of [local.sourceId, 'file_old_answer']) {
+        const payload = parseImageAnswerEnvelope(JSON.stringify({
+          type: 'image_answer', images: [{ id, name: 'answer.gif', mime: 'image/gif', hash }], text: '',
+        }));
+        expect(fetchImageAnswerContents(ctx, payload!)).toEqual([older.toString('base64')]);
+        expect(() => f.vfsRepo.attachments.getContentBounded(f.db, f.blobsDir, id, older.length - 1, hash)).toThrow();
+      }
+      expect(f.vfsRepo.attachments.getContentBounded(f.db, f.blobsDir, local.sourceId, 100, 'a'.repeat(64))).toBeNull();
+      expect(f.vfsRepo.attachments.getContent(f.db, f.blobsDir, local.sourceId)).toBe(current);
+    } finally {
+      await f.dispose();
+    }
+  });
+
   it('reads_synced_image_answer_after_file_id_deduplication', async () => {
     const f = await fixture();
     try {

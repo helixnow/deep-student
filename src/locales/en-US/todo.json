@@ -380,6 +380,8 @@
     }
   },
   "matrix": {
+    "moveToQuadrant": "Move to quadrant",
+    "dragToQuadrant": "Drag to another quadrant",
     "urgentImportant": "Urgent & Important",
     "importantNotUrgent": "Important, Not Urgent",
     "urgentNotImportant": "Urgent, Not Important",
@@ -388,6 +390,7 @@
     "dropHere": "Drop here"
   },
   "reviewLink": {
+    "reviewNotesCta": "Review notes ({{count}})",
     "cards": "Cards {{count}}",
     "mistakes": "Mistakes {{count}}",
     "notes": "Notes {{count}}",
@@ -467,6 +470,9 @@
     }
   },
   "subtasks": {
+    "actions": "Actions for “{{title}}”",
+    "up": "Move up",
+    "down": "Move down",
     "title": "Subtasks",
     "progress": "Subtasks {{done}}/{{total}}",
     "addPlaceholder": "Add a subtask...",
@@ -534,6 +540,9 @@
     "noSearchResultsHint": "Try a different keyword."
   },
   "detail": {
+    "unsavedChangesPrompt": "Discard your unsaved changes?",
+    "continueEditing": "Keep editing",
+    "discardChanges": "Discard changes",
     "title": "Details",
     "updatedAt": "Updated {{date}}",
     "reminderAtTime": "At due time",
@@ -562,6 +571,12 @@
     "tags": "Tags"
   },
   "reminder": {
+    "off": "Notifications off",
+    "allowInSettings": "Reminder saved. Allow notifications in system settings to receive it.",
+    "policyOff": "System notifications are off in the app. Enable them in Settings under General.",
+    "openSettings": "Open notification settings",
+    "manualSettings": "Open Deep Student in system settings to allow notifications.",
+    "late": "This reminder is after the deadline. Check the date.",
     "clear": "Clear reminder",
     "notificationTitle": "Reminder: {{title}}",
     "notificationBody": "Time to work on this task",
@@ -674,7 +689,18 @@
     "title": "Task title"
   },
   "pomodoro": {
+    "taskSwitch": {
+      "title": "Switch focus task",
+      "free": "Free focus",
+      "elapsed": "You’ve spent {{elapsed}} on “{{current}}”.",
+      "restart": "End and restart",
+      "transfer": "Transfer session",
+      "restartHint": "End and restart logs the elapsed time as interrupted for “{{current}}” and starts a new session for “{{target}}” ({{duration}}).",
+      "transferHint": "Transfer assigns the entire session, including elapsed time, to “{{target}}” and keeps the timer as it is."
+    },
     "modes": {
+      "focusPaused": "Focus paused",
+      "breakPaused": "{{phase}} paused",
       "focusing": "Focusing",
       "shortBreak": "Short Break",
       "longBreak": "Long Break",
@@ -691,6 +717,9 @@
       "finishEarly": "Finish early & record",
       "finishEarlyShort": "End preview (<1 min, not counted)",
       "finishEarlyShortHint": "Sessions under 1 minute end as a short preview without logging a full pomodoro",
+      "finishCompact": "Finish early",
+      "finishPreviewCompact": "End (no credit)",
+      "stopProgress": "Stop and keep {{time}} without counting a pomodoro?",
       "skipBreak": "Skip Break",
       "skipPhase": "Skip to break",
       "bindTodo": "Link todo task",
@@ -733,6 +762,7 @@
       "rain": "Rain"
     },
     "statsPopover": {
+      "loadFailed": "Could not load focus trends",
       "title": "Focus Trend",
       "rangeDays": "{{count}}d",
       "heatmap": "Heatmap",
@@ -747,6 +777,7 @@
       "weekFlat": "Same as last week",
       "weekNoBase": "No record same time last week",
       "emptyHint": "Your focus trend will show up here after your first pomodoro",
+      "partialLoadFailed": "Could not load {{sections}}",
       "weekCompareTitle": "This week vs last week",
       "weekNarrativeUp": "You focused {{value}}% more than this time last week — keep it up!",
       "weekNarrativeDown": "{{value}}% less than this time last week — squeeze in one more pomodoro today",
@@ -839,7 +870,7 @@
       "hintEscSuffix": " to exit",
       "hintSpacePrefix": "",
       "hintSpaceSuffix": " to pause/resume",
-      "tapToPause": "Tap anywhere to pause / resume"
+      "tapToPause": "Tap an empty area to pause or resume"
     },
     "presets": {
       "label": "Duration presets",
@@ -889,6 +920,10 @@
     "selectMode": "Select"
   },
   "quickAdd": {
+    "added": "Added",
+    "undone": "Undone",
+    "failed": "Could not add “{{title}}”",
+    "dismiss": "Dismiss",
     "removeToken": "Remove",
     "focusShortcutHint": "Press N to quick add",
     "continuousHint": "Enter to keep adding · Esc to finish",

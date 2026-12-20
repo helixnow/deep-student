@@ -109,6 +109,52 @@ describe('send_message.rs retry / edit_and_resend production commands', () => {
     } finally { await bare.dispose(); g.dispose(); }
   });
 
+  it('checks the confirmed suffix before editing, cancelling workers or deleting anything', async () => {
+    message('msg_u1', 'user', 1, undefined, 'before');
+    message('msg_a1', 'assistant', 2, undefined, 'answer');
+    message('msg_u2', 'user', 3, undefined, 'late');
+    await expect(host.invoke('chat_v2_retry_message', {
+      sessionId: SESSION, messageId: 'msg_a1', expectedFollowingIds: [], options: { preserveVariant: true },
+    })).rejects.toContain('Later messages changed');
+    await expect(host.invoke('chat_v2_edit_and_resend', {
+      sessionId: SESSION, messageId: 'msg_u1', newContent: 'after', expectedFollowingIds: ['msg_a1', 'other'],
+    })).rejects.toContain('Later messages changed');
+    expect(getBlock(f.db, 'blk_msg_u1')?.content).toBe('before');
+    expect(getSessionMessages(f.db, SESSION).map(m => m.id)).toEqual(['msg_u1', 'msg_a1', 'msg_u2']);
+    expect(cancelled).toHaveLength(0);
+    expect(requests).toHaveLength(0);
+    expect(await host.invoke('chat_v2_retry_message', {
+      sessionId: SESSION, messageId: 'msg_a1', expectedFollowingIds: ['msg_u2'], options: { preserveVariant: true },
+    })).toMatchObject({ deleted_message_ids: ['msg_u2'] });
+    expect(getSessionMessages(f.db, SESSION).map(m => m.id)).toEqual(['msg_u1', 'msg_a1']);
+  });
+
+  it.each(['retry', 'edit'] as const)('rolls back the entire %s if part of the rewind fails', async action => {
+    const ids = ['msg_u1', 'msg_a1', 'msg_u2', 'msg_a2', 'msg_u3', 'msg_a3'];
+    const refs = { contextSnapshot: { userRefs: [{ resourceId: 'res_note', hash: 'h', typeId: 'note' }] } };
+    ids.forEach((id, i) => message(id, i % 2 ? 'assistant' : 'user', i + 1, i % 2 ? undefined : refs, id));
+    const before = getSessionMessages(f.db, SESSION);
+    if (action === 'retry') {
+      f.db.exec(`CREATE TEMP TRIGGER fail_variant BEFORE UPDATE OF variants_json ON chat_v2_messages
+        WHEN OLD.id='msg_a1' BEGIN SELECT RAISE(ABORT, 'variant refused'); END;`);
+      await expect(host.invoke('chat_v2_retry_message', {
+        sessionId: SESSION, messageId: 'msg_a1', expectedFollowingIds: ids.slice(2), options: { preserveVariant: true },
+      })).rejects.toContain('variant refused');
+    } else {
+      f.db.exec(`CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON chat_v2_messages
+        WHEN OLD.id='msg_a2' BEGIN SELECT RAISE(ABORT, 'delete refused'); END;`);
+      await expect(host.invoke('chat_v2_edit_and_resend', {
+        sessionId: SESSION, messageId: 'msg_u1', expectedFollowingIds: ids.slice(1), newContent: 'changed', newContextRefs: [],
+      })).rejects.toContain('delete refused');
+    }
+    expect(getSessionMessages(f.db, SESSION)).toEqual(before);
+    expect(ids.map(id => getBlock(f.db, `blk_${id}`)?.content)).toEqual(ids);
+    expect(host.ctx.chatState.hasActiveStream(SESSION)).toBe(false);
+    expect(cancelled).toHaveLength(0);
+    expect(refCalls).toHaveLength(0);
+    expect(requests).toHaveLength(0);
+  });
+
   it('retry rewinds from the assistant message, keeps its id and replays the preceding user content', async () => {
     message('msg_u1', 'user', 1, { contextSnapshot: { userRefs: [{ resourceId: 'res_old', hash: 'h_old', typeId: 'note' }] } }, 'hello ');
     message('msg_a1', 'assistant', 2, undefined, 'answer');

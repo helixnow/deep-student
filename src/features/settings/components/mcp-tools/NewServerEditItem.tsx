@@ -1,6 +1,6 @@
 import React, { useState, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Trash, CaretDown, CaretUp, CodeBlock, FileCode } from '@phosphor-icons/react';
+import { CaretDown, CaretUp, CodeBlock, FileCode } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
@@ -10,6 +10,8 @@ import { Input } from '@/components/ui/shad/Input';
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@/components/ui/shad/Select';
 import { ApiKeyField } from '../ApiKeyField';
 import { TECHNICAL_INPUT_PROPS } from '@/components/ui/shad/technicalInputProps';
+import { useMcpWorkbenchDraft } from '../mcp-editor/McpWorkbenchDraft';
+import { environmentRows, environmentValues, McpEnvironmentEditor } from '../mcp-editor/McpEnvironmentEditor';
 import type { McpServer } from './types';
 
 type NewServerFieldErrors = {
@@ -36,7 +38,7 @@ function hasOpenInnerOverlay(): boolean {
   if (typeof document === 'undefined') return false;
   return Boolean(
     document.querySelector(
-      '[data-radix-popper-content-wrapper], [data-state="open"][role="menu"], [data-state="open"][role="listbox"], [role="dialog"]:not([data-state="closed"]), [role="alertdialog"]:not([data-state="closed"]), [data-wb-apps-open="true"], .cm-tooltip-autocomplete',
+      '[data-mcp-quick-actions="true"], [data-radix-popper-content-wrapper], [data-state="open"][role="menu"], [data-state="open"][role="listbox"], [role="dialog"]:not([data-state="closed"]), [role="alertdialog"]:not([data-state="closed"]), [data-wb-apps-open="true"], .cm-tooltip-autocomplete',
     ),
   );
 }
@@ -50,7 +52,10 @@ export function NewServerEditItem({
   onCancel: () => void;
 }) {
   const { t } = useTranslation(['settings', 'common']);
-  const [editMode, setEditMode] = useState<'form' | 'json'>('form');
+  const windowDraft = useMcpWorkbenchDraft();
+  const restored = windowDraft?.server;
+  const fieldId = React.useId();
+  const [editMode, setEditMode] = useState<'form' | 'json'>(restored?.mode ?? 'form');
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<NewServerFieldErrors>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -111,9 +116,9 @@ export function NewServerEditItem({
   }, []);
 
   // 使用 useState 确保 ID 在组件生命周期内稳定
-  const [newServerId] = useState(() => `mcp_${Date.now()}`);
+  const [newServerId] = useState(() => restored?.id ?? `mcp_${Date.now()}`);
   
-  const [formData, setFormData] = useState({
+  const [formData, setFormData] = useState(restored?.fields ?? {
     name: '',
     transportType: 'sse' as McpServer['transportType'],
     url: '',
@@ -158,45 +163,28 @@ export function NewServerEditItem({
     2
   );
 
-  const [jsonInput, setJsonInput] = useState(defaultJsonExample);
-  const [showAdvanced, setShowAdvanced] = useState(false);
-
-  // 环境变量操作
-  const envEntries = Object.entries(formData.env);
-
-  const addEnvRow = () => {
-    let index = 1;
-    let candidate = `ENV_${index}`;
-    while (candidate in formData.env) {
-      index++;
-      candidate = `ENV_${index}`;
-    }
-    setFormData({ ...formData, env: { ...formData.env, [candidate]: '' } });
-  };
-
-  const updateEnvKey = (oldKey: string, newKey: string) => {
-    const next = { ...formData.env };
-    const val = next[oldKey];
-    delete next[oldKey];
-    if (newKey) next[newKey] = val ?? '';
-    setFormData({ ...formData, env: next });
-  };
-
-  const updateEnvValue = (key: string, value: string) => {
-    setFormData({ ...formData, env: { ...formData.env, [key]: value } });
-  };
-
-  const removeEnvRow = (key: string) => {
-    const next = { ...formData.env };
-    delete next[key];
-    setFormData({ ...formData, env: next });
-  };
+  const [jsonInput, setJsonInput] = useState(restored?.json ?? defaultJsonExample);
+  const [showAdvanced, setShowAdvanced] = useState(restored?.advanced ?? false);
+  const [envRows, setEnvRows] = useState(() => restored?.envRows ?? environmentRows(formData.env));
+  React.useLayoutEffect(() => {
+    if (!windowDraft) return;
+    const hasContent = formData.name || formData.url || formData.apiKey || formData.namespace
+      || formData.command || formData.args || formData.transportType !== 'sse'
+      || envRows.length || (editMode === 'json' && jsonInput !== defaultJsonExample);
+    windowDraft.updateServer(hasContent ? {
+      id: newServerId, mode: editMode, json: jsonInput, advanced: showAdvanced, fields: formData, envRows,
+    } : undefined);
+  }, [windowDraft, formData, newServerId, editMode, jsonInput, defaultJsonExample, showAdvanced, envRows]);
 
   // 切换编辑模式时同步数据
   const handleModeSwitch = (newMode: 'form' | 'json') => {
     if (newMode === editMode) return;
 
     if (newMode === 'json') {
+      if (!environmentValues(envRows)) {
+        setShowAdvanced(true);
+        return;
+      }
       setJsonInput(buildServerJson());
       setJsonError(null);
     } else {
@@ -205,6 +193,7 @@ export function NewServerEditItem({
         if (parsed?.mcpServers && typeof parsed.mcpServers === 'object') {
           const [serverName, serverConfig] = Object.entries(parsed.mcpServers)[0] as [string, any];
           if (serverConfig) {
+            setEnvRows(environmentRows(serverConfig.env));
             setFormData({
               name: serverName || formData.name,
               transportType: normalizeTransportType(
@@ -236,6 +225,10 @@ export function NewServerEditItem({
 
     // 表单模式校验：显式内联提示并高亮字段，不依赖不可见的原生 type="url" 气泡
     if (editMode === 'form') {
+      if (!environmentValues(envRows)) {
+        setShowAdvanced(true);
+        return;
+      }
       const nextErrors: NewServerFieldErrors = {};
       let firstInvalidRef: React.RefObject<HTMLInputElement | null> | null = null;
       if (!formData.name.trim()) {
@@ -362,10 +355,10 @@ export function NewServerEditItem({
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 {/* 名称 */}
                 <div>
-                  <label className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
+                  <label htmlFor={`${fieldId}-name`} className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
                     {t('settings:mcp_server_edit.server_name')} *
                   </label>
-                  <Input
+                  <Input id={`${fieldId}-name`}
                     ref={nameInputRef}
                     value={formData.name}
                     onChange={(e) => {
@@ -386,10 +379,10 @@ export function NewServerEditItem({
 
                 {/* ID */}
                 <div>
-                  <label className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
+                  <label htmlFor={`${fieldId}-id`} className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
                     ID
                   </label>
-                  <Input
+                  <Input id={`${fieldId}-id`}
                     value={newServerId}
                     disabled
                     className="font-mono bg-muted/50 text-muted-foreground"
@@ -399,7 +392,7 @@ export function NewServerEditItem({
 
               {/* 传输类型 */}
               <div>
-                <label className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
+                <label htmlFor={`${fieldId}-transport`} className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
                   {t('settings:mcp_server_edit.transport_type')}
                 </label>
                 <Select
@@ -409,7 +402,7 @@ export function NewServerEditItem({
                     setFormData({ ...formData, transportType: val as McpServer['transportType'] });
                   }}
                 >
-                <SelectTrigger>
+                <SelectTrigger id={`${fieldId}-transport`}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -425,10 +418,10 @@ export function NewServerEditItem({
               {formData.transportType === 'stdio' ? (
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                   <div>
-                    <label className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
+                    <label htmlFor={`${fieldId}-command`} className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
                       {t('settings:mcp_server_edit.command')} *
                     </label>
-                  <Input
+                  <Input id={`${fieldId}-command`}
                     ref={commandInputRef}
                     {...TECHNICAL_INPUT_PROPS}
                     value={formData.command}
@@ -447,10 +440,10 @@ export function NewServerEditItem({
                   )}
                 </div>
                 <div>
-                  <label className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
+                  <label htmlFor={`${fieldId}-args`} className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
                     {t('settings:mcp_server_edit.args')}
                   </label>
-                  <Input
+                  <Input id={`${fieldId}-args`}
                     {...TECHNICAL_INPUT_PROPS}
                     value={formData.args}
                     onChange={(e) => setFormData({ ...formData, args: e.target.value })}
@@ -461,10 +454,10 @@ export function NewServerEditItem({
                 </div>
               ) : (
                 <div>
-                  <label className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
+                  <label htmlFor={`${fieldId}-url`} className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
                     {t('settings:mcp_server_edit.server_url')} *
                   </label>
-                  <Input
+                  <Input id={`${fieldId}-url`}
                   ref={urlInputRef}
                   type="text"
                   {...TECHNICAL_INPUT_PROPS}
@@ -496,10 +489,10 @@ export function NewServerEditItem({
                   <div className="px-4 pb-4 space-y-6 border-t border-border/40 pt-4 bg-muted/10">
                     {/* Namespace */}
                     <div>
-                      <label className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
+                      <label htmlFor={`${fieldId}-namespace`} className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
                         {t('settings:mcp_server_edit.namespace')}
                       </label>
-                      <Input
+                      <Input id={`${fieldId}-namespace`}
                         value={formData.namespace}
                         onChange={(e) => setFormData({ ...formData, namespace: e.target.value })}
                         className="font-mono"
@@ -509,10 +502,10 @@ export function NewServerEditItem({
 
                     {/* API Key */}
                     <div>
-                      <label className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
+                      <label htmlFor={`${fieldId}-api-key`} className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
                         {t('settings:mcp_server_edit.api_key')}
                       </label>
-                      <ApiKeyField
+                      <ApiKeyField id={`${fieldId}-api-key`}
                         value={formData.apiKey}
                         onChange={(e) => setFormData({ ...formData, apiKey: e.target.value })}
                         placeholder={t('settings:mcp_server_edit.api_key_placeholder')}
@@ -525,43 +518,11 @@ export function NewServerEditItem({
                       />
                     </div>
 
-                    {/* 环境变量 */}
-                    <div>
-                      <div className="flex items-center justify-between mb-3">
-                        <label className="text-2xs text-muted-foreground uppercase tracking-wider">
-                          {t('settings:mcp_server_edit.env_vars')}
-                        </label>
-                        <DsButton variant="ghost" size="sm" onClick={addEnvRow} className="text-primary hover:text-primary/80 !h-auto !p-0 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!px-2">
-                          + {t('settings:mcp_server_edit.add')}
-                        </DsButton>
-                      </div>
-                      {envEntries.length === 0 ? (
-                        <div className="text-xs text-muted-foreground py-2 italic">{t('settings:mcp_server_edit.no_env_vars')}</div>
-                      ) : (
-                        <div className="space-y-2">
-                          {envEntries.map(([key, value], envIdx) => (
-                            <div key={`new-env-${envIdx}`} className="flex items-center gap-2">
-                              <Input
-                                value={key}
-                                onChange={(e) => updateEnvKey(key, e.target.value)}
-                                className="flex-1 text-xs font-mono"
-                                placeholder={t('settings:placeholders.env_key')}
-                              />
-                              <span className="text-muted-foreground">=</span>
-                              <Input
-                                value={value}
-                                onChange={(e) => updateEnvValue(key, e.target.value)}
-                                className="flex-1 text-xs font-mono"
-                                placeholder="value"
-                              />
-                              <DsButton variant="ghost" size="icon" iconOnly onClick={() => removeEnvRow(key)} className="!h-6 !w-6 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 hover:text-destructive" aria-label={t('common:remove', { defaultValue: 'Remove' })}>
-                                <Trash className="w-3.5 h-3.5" />
-                              </DsButton>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
+                    <McpEnvironmentEditor desktop rows={envRows} onChange={rows => {
+                      setEnvRows(rows);
+                      const env = environmentValues(rows);
+                      if (env) setFormData(prev => ({ ...prev, env }));
+                    }} />
                   </div>
                 )}
               </div>
@@ -574,6 +535,7 @@ export function NewServerEditItem({
                   {t('settings:mcp_json_config.label')}
                 </div>
                 <UnifiedCodeEditor
+                  ariaLabel={t('settings:mcp_json_config.label')}
                   value={jsonInput}
                   onChange={(value) => {
                     setJsonInput(value);

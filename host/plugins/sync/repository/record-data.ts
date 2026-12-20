@@ -2,6 +2,7 @@
  * 记录快照、变更补全与数据库同步状态（`sync/mod.rs` 相关函数移植）。
  */
 import { rustTrim } from '../../../platform/util/index.ts';
+import { collectBlobField } from '../../backup/api.ts';
 import { readStoredUnknownFields, readUnknownFields, rehydrateUnknownFieldsIfColumnsExist } from './unknown-fields.ts';
 import type { SqlExecutor, SqlParam } from '../../../platform/storage/api.ts';
 import type { ChangeLogEntry } from '../src/change-log.ts';
@@ -12,6 +13,7 @@ import {
   cloneDbJson,
   dbJsonEquals,
   isJsonFloat,
+  isJsonObject,
   parseJsonLossless,
   stringifyJsonLossless,
   type DbJson,
@@ -55,7 +57,6 @@ const STRIP_KEYS = new Set([
   'local_version',
   'updated_at',
   'last_synced_at',
-  'last_attempt_at',
   'indexed_at',
   'mm_indexed_at',
   'index_state',
@@ -71,9 +72,7 @@ const STRIP_KEYS = new Set([
   'remote_version',
   'remote_id',
   'sync_status',
-  'content_hash',
   'ref_count',
-  'memory_state_version',
 ]);
 
 /** SQLite `datetime('now')` lacks sub-second precision; expand DELETE timestamps to end-of-second so same-second millisecond `updated_at` rows do not falsely outrank a hard purge. */
@@ -85,14 +84,26 @@ export function normalizeSqliteSecondDeleteTimestamp(changedAt: string): string 
   return changedAt;
 }
 
-/** `canonicalize_sync_value_for_compare`（mod.rs:9045）。 */
-export function canonicalizeSyncValueForCompare(value: DbJson): DbJson {
+/** A decision or rollback republishes a version without changing its
+ * schedule. Only carry forward a previously valid FSRS revision. */
+export function stampPublishedRecord(table: string, data: Record<string, DbJson>, next: string | number | bigint): void {
+  if (table === 'review_plans' && typeof data.updated_at === 'string' && data.updated_at
+      && data.fsrs_plan_revision === data.updated_at) data.fsrs_plan_revision = next;
+  data.updated_at = next;
+}
+
+/** Only the record itself has sync metadata. Nested keys belong to the user,
+ * including timestamps in review snapshots, document attributes and messages. */
+export function canonicalizeSyncValueForCompare(
+  value: DbJson,
+  scope: 'row' | 'column' | 'deckConfig' = 'row',
+): DbJson {
   if (value === null || typeof value !== 'object') {
     if (typeof value === 'string') {
       const trimmed = value.trimStart();
       if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
         try {
-          return canonicalizeSyncValueForCompare(parseJsonValue(trimmed));
+          return canonicalizeSyncValueForCompare(parseJsonValue(trimmed), scope === 'deckConfig' ? scope : 'column');
         } catch {
           return value;
         }
@@ -101,14 +112,15 @@ export function canonicalizeSyncValueForCompare(value: DbJson): DbJson {
     return value;
   }
   if (isJsonFloat(value)) return value;
-  if (Array.isArray(value)) return value.map(item => canonicalizeSyncValueForCompare(item));
+  if (Array.isArray(value)) return value.map(item => canonicalizeSyncValueForCompare(item, 'column'));
   const sorted = Object.entries(value)
-    .filter(([key]) => !STRIP_KEYS.has(key))
-    .map(([key, item]) => [key, canonicalizeSyncValueForCompare(item)] as const)
+    .filter(([key]) => !(scope === 'row' && STRIP_KEYS.has(key))
+      && !(scope === 'deckConfig' && key === 'memory_state_version'))
+    .map(([key, item]) => [key, canonicalizeSyncValueForCompare(
+      item, scope === 'row' && key === 'config_json' ? 'deckConfig' : 'column',
+    )] as const)
     .sort((left, right) => compareUtf8(left[0], right[0]));
-  const out: { [key: string]: DbJson } = {};
-  for (const [key, item] of sorted) out[key] = item;
-  return out;
+  return Object.fromEntries(sorted);
 }
 
 function parseJsonValue(text: string): DbJson {
@@ -120,7 +132,7 @@ function parseJsonValue(text: string): DbJson {
  * `records_semantically_equal_for_sync`（mod.rs:9012）：以云端字段集为基准，
  * 忽略同步元字段与 JSON 字符串/数组的结构差异。
  */
-export function recordsSemanticallyEqualForSync(local: DbJson, cloud: DbJson): boolean {
+export function recordsSemanticallyEqualForSync(local: DbJson, cloud: DbJson, tableName?: string): boolean {
   let localSubset: DbJson = local;
   if (cloud !== null && typeof cloud === 'object' && !Array.isArray(cloud) && !isJsonFloat(cloud)) {
     const cloudKeys = new Set(Object.keys(cloud));
@@ -129,6 +141,16 @@ export function recordsSemanticallyEqualForSync(local: DbJson, cloud: DbJson): b
       for (const [key, item] of Object.entries(local)) {
         if (cloudKeys.has(key)) filtered[key] = item;
       }
+      // A PDF rendered independently on two devices can produce identical
+      // image bytes at different times. Only the content-addressed blob's
+      // creation time is local. Keep comparing size, path, MIME and all
+      // other payload fields, as well as the owners' own creation times.
+      if (tableName === 'blobs' && typeof cloud.hash === 'string' && cloud.hash === local.hash
+          && /^[0-9a-f]{64}$/.test(cloud.hash) && typeof cloud.relative_path === 'string'
+          && cloud.relative_path === local.relative_path && cloud.size != null
+          && cloud.created_at != null && local.created_at != null) {
+        filtered.created_at = cloud.created_at;
+      }
       localSubset = filtered;
     }
   }
@@ -136,8 +158,8 @@ export function recordsSemanticallyEqualForSync(local: DbJson, cloud: DbJson): b
 }
 
 /** `differs_semantically`（conflict_resolver.rs:267）。 */
-export function differsSemantically(local: DbJson, cloud: DbJson): boolean {
-  return !recordsSemanticallyEqualForSync(local, cloud);
+export function differsSemantically(local: DbJson, cloud: DbJson, tableName?: string): boolean {
+  return !recordsSemanticallyEqualForSync(local, cloud, tableName);
 }
 
 /** `get_record_data_with_columns`（mod.rs:9109）。 */
@@ -188,17 +210,51 @@ export function getRecordData(
   return getRecordDataWithColumns(db, tableName, recordId, columns);
 }
 
+/** Documents and files with a separate VFS resource row. */
+export const VFS_RESOURCE_OWNERS: ReadonlySet<string> = new Set([
+  'notes', 'translations', 'exam_sheets', 'essays', 'mindmaps', 'files', 'insight_revisions',
+]);
+
 /** `note_history::include_note_dependencies`（note_history.rs:16）。 */
 export function includeNoteDependencies(db: SqlExecutor, changes: SyncChangeWithData[]): void {
-  if (!tableHasColumn(db, 'note_document_revisions', 'version_id')) return;
+  const hasNoteHistory = tableHasColumn(db, 'note_document_revisions', 'version_id');
   const seen = new Set<string>();
   const keyOf = (table: string, id: string): string => `${table}\u001f${id}`;
   for (const change of changes) seen.add(keyOf(change.table_name, change.record_id));
 
-  const notes = changes.filter(
-    change => change.table_name === 'notes' && change.operation !== 'Delete' && change.data !== null && change.data !== undefined,
+  const documents = changes.filter(
+    change => VFS_RESOURCE_OWNERS.has(change.table_name) && change.operation !== 'Delete' && isJsonObject(change.data),
   );
-  for (const note of notes) {
+  for (const document of documents) {
+    // A peer initialized while this document was in Trash has never received
+    // its body. Restore only changes the owner, so send the unchanged parent
+    // with the active update. Keep the existing note history/trash semantics.
+    const data = document.data as Record<string, DbJson>;
+    const include = (table: 'resources' | 'blobs', id: DbJson | undefined) => {
+      if (typeof id !== 'string' || !id || seen.has(keyOf(table, id))) return;
+      if (!tableHasColumn(db, table, table === 'resources' ? 'data' : 'hash')) return;
+      const parent = getRecordData(db, table, id, table === 'resources' ? 'id' : 'hash');
+      if (parent !== null) {
+        seen.add(keyOf(table, id));
+        changes.push({ ...document, table_name: table, record_id: id, operation: 'Insert',
+          change_log_id: null, data: parent as SyncChangeWithData['data'] });
+      }
+    };
+    if (document.operation === 'Update' && (document.table_name === 'notes' || data.deleted_at == null)) {
+      include('resources', data.resource_id);
+      if (document.table_name === 'files') {
+        include('blobs', data.blob_hash);
+        include('blobs', data.compressed_blob_hash);
+      }
+    }
+    if ((document.table_name === 'files' || document.table_name === 'exam_sheets')
+        && data.deleted_at == null && data.preview_json) {
+      const previews = new Set<string>();
+      collectBlobField(data.preview_json, 'preview_json', previews);
+      for (const hash of previews) include('blobs', hash);
+    }
+    if (document.table_name !== 'notes' || !hasNoteHistory) continue;
+    const note = document;
     for (const [table, key] of [
       ['note_document_formats', 'note_id'],
       ['note_document_revisions', 'version_id'],
@@ -224,6 +280,7 @@ export function includeNoteDependencies(db: SqlExecutor, changes: SyncChangeWith
           table_name: table,
           record_id: id,
           operation: 'Insert',
+          change_log_id: null,
           data: data === null ? null : (data as SyncChangeWithData['data']),
         });
       }
@@ -234,6 +291,18 @@ export function includeNoteDependencies(db: SqlExecutor, changes: SyncChangeWith
 export function recordIdsForPendingChange(
   db: SqlExecutor, table: string, id: string, operation: ChangeLogEntry['operation'],
 ): string[] {
+  // A retry may have been reconciled before this device ever published
+  // its own submission ID. Other devices then know only the remote ID.
+  // Reset every known spelling of the same submission, but never a live row.
+  if (table === 'answer_submissions' && operation === 'Delete' && tableExists(db, '__sync_id_aliases')
+      && tableExists(db, table) && !db.pluck('SELECT 1 FROM answer_submissions WHERE id=?1', [id])) {
+    const aliases = db.all<{ id: string }>(`WITH RECURSIVE ids(id) AS (
+      SELECT ?1 UNION SELECT a.remote_id FROM __sync_id_aliases a JOIN ids ON a.canonical_id=ids.id
+        WHERE a.table_name='answer_submissions'
+          AND NOT EXISTS (SELECT 1 FROM answer_submissions s WHERE s.id=a.remote_id)
+      ) SELECT id FROM ids WHERE id<>?1 ORDER BY id`, [id]);
+    return [id, ...aliases.map(row => row.id)];
+  }
   if (!isAmbiguousLegacyCompositeRecordId(table, id)) return [id];
   // A legacy deletion cannot identify a single row among the colliding keys.
   if (operation === 'Delete') return [];
@@ -246,11 +315,35 @@ export function recordIdsForPendingChange(
     ? [encodeCompositeRecordId(table, columns, columns.map(column => String(rows[0]![column])))] : [];
 }
 
+/** An empty synthetic task can be absent from the receiving snapshot. A
+ * newly created card may reuse it without updating the task. Publish the
+ * unchanged parent first, with its original timestamp and no pending log. */
+function includeProjectionTasks(db: SqlExecutor, changes: SyncChangeWithData[]): SyncChangeWithData[] {
+  const parents: SyncChangeWithData[] = [];
+  const seen = new Set(changes.filter(row => row.table_name === 'document_tasks').map(row => row.record_id));
+  const prefix = 'task_insight_';
+  for (const card of changes) {
+    if (card.table_name !== 'anki_cards' || card.operation !== 'Insert'
+      || !isJsonObject(card.data) || card.data.deleted_at != null) continue;
+    const id = card.data.task_id;
+    if (typeof id !== 'string' || !id.startsWith(prefix) || seen.has(id)) continue;
+    seen.add(id);
+    if (!tableHasColumn(db, 'document_tasks', 'document_id')) continue;
+    const task = getRecordData(db, 'document_tasks', id, 'id');
+    if (!isJsonObject(task) || task.deleted_at != null || task.document_id !== 'insight:' + id.slice(prefix.length)) continue;
+    parents.push({ ...card, table_name: 'document_tasks', record_id: id, operation: 'Insert',
+      changed_at: typeof task.updated_at === 'string' ? task.updated_at : card.changed_at,
+      change_log_id: null, data: task });
+  }
+  return parents.length ? parents.concat(changes) : changes;
+}
+
 /** `enrich_changes_with_data`（mod.rs:9412）。 */
 export function enrichChangesWithData(
   db: SqlExecutor,
   entries: readonly ChangeLogEntry[],
   idColumnMap?: ReadonlyMap<string, string> | null,
+  options: { readOnly?: boolean } = {},
 ): SyncChangeWithData[] {
   const result: SyncChangeWithData[] = [];
   const columnsCache = new Map<string, string[]>();
@@ -258,12 +351,12 @@ export function enrichChangesWithData(
     .map(recordId => recordId === entry.record_id ? entry : { ...entry, record_id: recordId }))) {
     let data: DbJson | null;
     if (entry.operation === 'Delete') {
-      readStoredUnknownFields(db, entry.table_name, entry.record_id, true);
+      if (!options.readOnly) readStoredUnknownFields(db, entry.table_name, entry.record_id, true);
       data = null;
     } else {
       let columns = columnsCache.get(entry.table_name);
       if (columns === undefined) {
-        rehydrateUnknownFieldsIfColumnsExist(db, entry.table_name);
+        if (!options.readOnly) rehydrateUnknownFieldsIfColumnsExist(db, entry.table_name);
         columns = getTableColumns(db, entry.table_name);
         columnsCache.set(entry.table_name, columns);
       }
@@ -294,8 +387,27 @@ export function enrichChangesWithData(
       source_seq: null,
     });
   }
+  // An offline edit can collect a resource which is re-created by a later
+  // conflict decision. Its earlier DELETE is rounded to the end of the second
+  // and would otherwise trash the live row after the INSERT on another device.
+  // Keep both log IDs for acknowledgement and send the current row for each.
+  const reinserted = new Map<string, SyncChangeWithData>();
+  for (const change of result) {
+    if (change.operation !== 'Insert' || change.change_log_id == null
+      || !isJsonObject(change.data) || change.data.deleted_at != null) continue;
+    const key = `${change.table_name}\u001f${change.record_id}`;
+    const previous = reinserted.get(key);
+    if (!previous || change.change_log_id > previous.change_log_id!) reinserted.set(key, change);
+  }
+  result.forEach((change, index) => {
+    if (change.operation !== 'Delete' || change.change_log_id == null) return;
+    const insert = reinserted.get(`${change.table_name}\u001f${change.record_id}`);
+    if (insert && insert.change_log_id! > change.change_log_id) {
+      result[index] = { ...insert, change_log_id: change.change_log_id };
+    }
+  });
   includeNoteDependencies(db, result);
-  return result;
+  return includeProjectionTasks(db, result);
 }
 
 /** `get_database_sync_state`（mod.rs:9469）。 */
@@ -422,9 +534,13 @@ export interface DownloadChangeLike {
   data: unknown;
   database_name?: string | null;
   hard_delete?: boolean | null;
+  changed_at?: string;
+  source_device_id?: string | null;
+  source_seq?: number | bigint | null;
 }
 
-/** `download_change_dedupe_key`（mod.rs:3198）：内容指纹，忽略 changed_at/change_log_id/source。 */
+/** Different versions of the same value are not retries. Download order is
+ * by writer, so keeping the last copy alone can discard the newest edit or delete. */
 export function downloadChangeDedupeKey(change: DownloadChangeLike): string {
   const data = change.data === null || change.data === undefined
     ? null
@@ -434,6 +550,8 @@ export function downloadChangeDedupeKey(change: DownloadChangeLike): string {
     table: change.table_name,
     record: change.record_id,
     operation: change.operation.toUpperCase(),
+    version: (isJsonObject(change.data) ? change.data.updated_at : null) ?? change.changed_at ?? null,
+    source: change.source_device_id ?? null,
     data,
     ...(change.hard_delete === true ? { hard_delete: true } : {}),
   };
@@ -443,13 +561,59 @@ export function downloadChangeDedupeKey(change: DownloadChangeLike): string {
     .slice(0, 32);
 }
 
+function importKey(row: DownloadChangeLike, table = row.table_name, id = row.record_id) {
+  return JSON.stringify([row.source_device_id, String(row.source_seq), table, id]);
+}
+
+/** A reading update resends the unchanged resource. Keeping only the last
+ * one can break the original file/placement/resource evidence on a fresh
+ * download. Deduplicate complete imports separately from ordinary resends. */
+function completeFileImports(changes: readonly DownloadChangeLike[]) {
+  const links = new Map<string, string>();
+  const complete = new Set<string>();
+  const published = (row: DownloadChangeLike) => row.database_name === 'vfs' && row.source_device_id && row.source_seq
+    && row.operation.toUpperCase() !== 'DELETE';
+  for (const row of changes) {
+    const data = row.data;
+    if (row.table_name === 'folder_items' && published(row) && isJsonObject(data)
+      && data.id === row.record_id && data.deleted_at === null && typeof data.item_id === 'string'
+      && (data.item_type === 'file' || data.item_type === 'image' || data.item_type === 'textbook')) {
+      links.set(importKey(row, 'files', data.item_id), importKey(row));
+    }
+  }
+  if (!links.size) return complete;
+  const owners = new Map<string, { id: string; hash: string; link: string }>();
+  for (const row of changes) {
+    const data = row.data;
+    if (row.table_name !== 'files' || !published(row) || !isJsonObject(data) || data.id !== row.record_id
+      || data.deleted_at !== null || data.status !== 'active' || typeof data.resource_id !== 'string'
+      || typeof data.blob_hash !== 'string' || data.sha256 !== data.blob_hash || !/^[0-9a-f]{64}$/u.test(data.blob_hash)) continue;
+    const link = links.get(importKey(row));
+    if (link) owners.set(importKey(row, 'resources', data.resource_id), { id: row.record_id, hash: data.blob_hash, link });
+  }
+  for (const row of changes) {
+    const data = row.data;
+    if (row.table_name !== 'resources' || !published(row) || !isJsonObject(data) || data.id !== row.record_id
+      || data.deleted_at !== null || data.type !== 'file' || data.source_table !== 'files') continue;
+    const key = importKey(row);
+    const owner = owners.get(key);
+    if (!owner || owner.hash !== data.hash || (data.source_id !== null && data.source_id !== owner.id)) continue;
+    complete.add(key);
+    complete.add(importKey(row, 'files', owner.id));
+    complete.add(owner.link);
+  }
+  return complete;
+}
+
 /** `dedupe_downloaded_changes`（mod.rs:3155）：keep-last，保持输入顺序。 */
 export function dedupeDownloadedChanges<T extends DownloadChangeLike>(changes: readonly T[]): T[] {
+  const imports = completeFileImports(changes);
   const seen = new Set<string>();
   const kept: T[] = [];
   for (let index = changes.length - 1; index >= 0; index -= 1) {
     const change = changes[index] as T;
-    const key = downloadChangeDedupeKey(change);
+    const key = downloadChangeDedupeKey(change) + (imports.size && change.database_name === 'vfs'
+      && imports.has(importKey(change)) ? ':import' : '');
     if (seen.has(key)) continue;
     seen.add(key);
     kept.push(change);

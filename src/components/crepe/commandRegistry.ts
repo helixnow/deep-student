@@ -101,7 +101,11 @@ function prepare(view: EditorView, id: CrepeCommandId, request: CrepeCommandRequ
     prefix = state.tr.delete($from.start(), $from.pos);
     state = state.apply(prefix);
   }
-  if (request.target && !request.slash) {
+  // 块柄指向当前选区时，让格式转换保留段内位置。异处块柄和布局命令仍按捕获的整块执行。
+  const keepTextSelection = request.target && !request.slash && id in crepeBlockCommands
+    && state.selection instanceof TextSelection && state.selection.from > request.target.pos
+    && state.selection.to < request.target.to;
+  if (request.target && !request.slash && !keepTextSelection) {
     const target = request.target;
     const selection = target.nodes.length === 1 && NodeSelection.isSelectable(target.nodes[0])
       ? NodeSelection.create(state.doc, target.pos)
@@ -114,7 +118,8 @@ function prepare(view: EditorView, id: CrepeCommandId, request: CrepeCommandRequ
   const capture = (tr: Transaction) => { output = tr; };
   Object.defineProperty(projection, 'dispatch', { value: capture });
   Object.defineProperty(projection, 'focus', { value: () => {} });
-  const target = resolveBlockSelection(projection);
+  const target = keepTextSelection && request.target
+    ? { ...request.target, view: projection } : resolveBlockSelection(projection);
   let applied = false;
   if (id in crepeBlockCommands) {
     if (!target) return null;

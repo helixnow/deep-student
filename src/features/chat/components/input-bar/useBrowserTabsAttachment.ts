@@ -335,11 +335,7 @@ export function useBrowserTabsAttachment({
             },
           }),
           sourceId: `browser-tab:${tab.id}`,
-          metadata: {
-            title: displayName,
-            selectionKind: 'document',
-            locator,
-          },
+          metadata: { title: displayName },
         });
 
         attachedTabResourceMapRef.current.set(tab.id, createResult.resourceId);

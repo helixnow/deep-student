@@ -117,6 +117,28 @@ describe('ComposerTextarea CJK IME composition Enter guard (G20)', () => {
     vi.useRealTimers();
   });
 
+  it('coalesces mobile viewport and window resize events and stops listening on unmount', () => {
+    const viewport = new EventTarget();
+    vi.stubGlobal('visualViewport', viewport);
+    try {
+      const scrollCaretIntoView = vi.fn();
+      const { textarea, unmount } = renderComposerTextarea({ isMobile: true, scrollCaretIntoView });
+      Object.defineProperty(textarea, 'clientHeight', { value: 40 });
+      window.dispatchEvent(new Event('resize'));
+      viewport.dispatchEvent(new Event('resize'));
+      act(() => { vi.advanceTimersByTime(20); });
+      expect(scrollCaretIntoView).toHaveBeenCalledOnce();
+      viewport.dispatchEvent(new Event('resize'));
+      expect(vi.getTimerCount()).toBe(1);
+      unmount();
+      window.dispatchEvent(new Event('resize'));
+      viewport.dispatchEvent(new Event('resize'));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('submits plain, Cmd, and Ctrl Enter in a narrow composer while preserving Shift and IME', () => {
     const { textarea, onSend } = renderComposerTextarea({ isMobile: true });
     fireEvent.keyDown(textarea, { key: 'Enter' });

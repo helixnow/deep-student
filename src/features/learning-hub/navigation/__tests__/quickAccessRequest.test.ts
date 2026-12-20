@@ -19,9 +19,16 @@ describe('learning hub quick access requests', () => {
     const event = dispatch.mock.calls[0][0] as CustomEvent;
     expect(event.type).toBe(LEARNING_HUB_QUICK_ACCESS_EVENT);
     expect(event.detail).toEqual({ type: 'exams' });
-    expect(takePendingLearningHubQuickAccess()).toBe('exams');
+    expect(takePendingLearningHubQuickAccess()).toMatchObject({ type: 'exams' });
     // 只能取一次：已执行的请求不会在下次进入时再跳
     expect(takePendingLearningHubQuickAccess()).toBeNull();
+  });
+
+  it('only carries the Today range on the navigation that requested it', () => {
+    requestLearningHubQuickAccess('notes', { dueNotesOnly: true });
+    expect(takePendingLearningHubQuickAccess()).toMatchObject({ type: 'notes', dueNotesOnly: true });
+    requestLearningHubQuickAccess('notes');
+    expect(takePendingLearningHubQuickAccess()?.dueNotesOnly).toBeUndefined();
   });
 
   it('drops a stale request', () => {

@@ -13,6 +13,8 @@
 
 import type { CardSourceRef } from '@/components/anki/cardforge/types';
 import type { TFunction } from 'i18next';
+import type { ContextRef } from '../context/types';
+import { loadSelection } from '../context/messageSelections';
 import { invoke } from '@tauri-apps/api/core';
 import { cardAgent } from '@/components/anki/cardforge';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -41,6 +43,8 @@ export interface GenerateCardsFromSelectionInput {
   maxCards?: number;
   /** 来源资料页（PDF 划词）：卡片库可据此回到原页 */
   sourceRef?: CardSourceRef;
+  /** 原问题的选区快照，只用于来源回跳，不拼接到模型输入。 */
+  selections?: ContextRef[];
   t: TFunction;
 }
 
@@ -83,6 +87,23 @@ export function buildSelectionDeckName(base: string, sourceRef?: CardSourceRef):
     .replace(/::/g, ' ')
     .trim();
   return title ? `${base}::${title}` : base;
+}
+
+// A batch has one source slot. Never guess between selections, pages or similarly named files.
+async function selectionCardSource(selections?: ContextRef[]): Promise<CardSourceRef | undefined> {
+  if (selections?.length !== 1) return undefined;
+  const snapshot = await loadSelection(selections[0]);
+  if (!snapshot || snapshot.source.kind !== 'pdf') return undefined;
+  const { source, text } = snapshot;
+  const id = typeof source.sourceId === 'string' ? source.sourceId.trim() : '';
+  const page = Number(/^page:([1-9]\d*)$/.exec(source.locator ?? '')?.[1]);
+  if (!id || !Number.isSafeInteger(page)) return undefined;
+  return {
+    kind: 'resource', id, page,
+    ...(typeof source.title === 'string' ? { title: source.title } : {}),
+    // Page contexts include reading instructions and may contain the entire page.
+    ...(!source.pagesContext ? { quote: text.trim().slice(0, 200) } : {}),
+  };
 }
 
 function navigateToTaskDashboard(): void {
@@ -133,12 +154,13 @@ export async function generateCardsFromSelection(
   try {
     // 非阻塞直启后端制卡管线（与 chatanki_start 等价的后端入口），
     // 启动成功即返回；不依赖 CardAgent 的事件监听初始化。
+    const sourceRef = input.sourceRef ?? await selectionCardSource(input.selections);
     const result = await cardAgent.startGeneration({
       content,
       maxCards,
-      sourceRef: input.sourceRef,
+      sourceRef,
       options: {
-        deckName: buildSelectionDeckName(t('selectionToolbar.makeCardsDeckName'), input.sourceRef),
+        deckName: buildSelectionDeckName(t('selectionToolbar.makeCardsDeckName'), sourceRef),
         customRequirements: t(
           'selectionToolbar.makeCardsRequirements',
           '根据用户划选的片段生成高质量记忆卡片，优先覆盖选中内容中的关键概念与事实。'

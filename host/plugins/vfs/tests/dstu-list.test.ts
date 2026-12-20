@@ -252,7 +252,7 @@ describe('dstu_list and dstu_list_deleted', { timeout: 30_000 }, () => {
       .rejects.toBe('文件夹不存在');
   });
 
-  it('favorite mode loads all types, filters hidden names and sorts without pagination', async () => {
+  it('favorite mode filters hidden names and deduplicates before pagination', async () => {
     seedNote('note_fav', '收藏笔记', { favorite: true, updatedAt: '2026-01-02T00:00:00.000Z' });
     seedNote('note_plain', '普通笔记', { updatedAt: '2026-01-03T00:00:00.000Z' });
     seedNote('note_hidden', '__user_profile__', { favorite: true, updatedAt: '2026-01-04T00:00:00.000Z' });
@@ -263,11 +263,15 @@ describe('dstu_list and dstu_list_deleted', { timeout: 30_000 }, () => {
     const favorites = await invoke<DstuNode[]>('dstu_list', {
       path: '/', options: { isFavorite: true, limit: 1 },
     });
-    // limit/offset apply per resource type before the favorite filter, so the newest
-    // note is the hidden one and gets dropped; `file` also lists the document tb_fav.
-    expect(favorites.map(node => node.id)).toEqual(['tb_fav', 'tb_fav']);
+    expect(favorites.map(node => node.id)).toEqual(['tb_fav']);
+    for (let i = 0; i < 55; i++) {
+      seedNote('note_recent_' + i, '近期普通笔记', { updatedAt: '2026-02-01T00:00:00.000Z' });
+    }
+    const searched = await invoke<DstuNode[]>('dstu_search', { query: '笔记', options: { isFavorite: true } });
+    expect(searched.map(node => node.id)).toEqual(['note_fav']);
+    expect(await invoke<DstuNode[]>('dstu_search', { query: '笔记' })).toHaveLength(57);
     expect((await invoke<DstuNode[]>('dstu_list', { path: '/', options: { isFavorite: true } }))
-      .map(node => node.id)).toEqual(['tb_fav', 'tb_fav', 'note_fav']);
+      .map(node => node.id)).toEqual(['tb_fav', 'note_fav']);
   });
 
   it('lists deleted notes, textbooks, exams, translations and essay sessions with Rust node shapes', async () => {

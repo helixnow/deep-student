@@ -10,6 +10,7 @@
  */
 
 import React, { useState, useCallback, useMemo, useEffect } from 'react';
+import { onLearningSync } from '@/events/learningSync';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from './custom-scroll-area';
@@ -26,13 +27,13 @@ import {
   X,
 } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
-import { useShallow } from 'zustand/react/shallow';
+import { Skeleton } from '@/components/ui/shad/Skeleton';
 import {
-  useReviewPlanStore,
+  useReviewViewStore,
+  type ReviewSessionQuestion,
   type CalendarHeatmapData,
   type ReviewPlan,
 } from '@/stores/reviewPlanStore';
-import { useQuestionBankStore, type Question } from '@/stores/questionBankStore';
 import { getReviewQuestionTypeMeta } from '@/components/review/reviewQuestionTypeMeta';
 import { ReviewStatTile } from '@/components/review/ReviewStatTile';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
@@ -43,6 +44,7 @@ import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBack
 
 interface ReviewCalendarViewProps {
   examId?: string;
+  questionMap: ReadonlyMap<string, ReviewSessionQuestion>;
   className?: string;
   onClose?: () => void;
   /** 宿主标签页是否活跃：保活隐藏（display:none）的实例不注册 Android 返回键 handler */
@@ -54,7 +56,7 @@ interface DayDetailProps {
   data: CalendarHeatmapData | null;
   /** 当日到期的复习计划（逾期计划归入今天），用于当日队列明细 */
   duePlans: ReviewPlan[];
-  questionMap: Map<string, Question>;
+  questionMap: ReadonlyMap<string, ReviewSessionQuestion>;
   onClose: () => void;
 }
 
@@ -398,12 +400,13 @@ const StreakStats: React.FC<StreakStatsProps> = ({ calendarData }) => {
     const sortedDates = Array.from(reviewedDates).sort();
     let longestStreak = 0;
     let tempStreak = 0;
-    let prevTime = 0;
+    let prevTime = Number.NaN;
     const DAY_MS = 24 * 60 * 60 * 1000;
     for (const dateStr of sortedDates) {
       const [y, m, d] = dateStr.split('-').map(Number);
-      const time = new Date(y, (m || 1) - 1, d || 1).getTime();
-      tempStreak = prevTime && Math.round((time - prevTime) / DAY_MS) === 1 ? tempStreak + 1 : 1;
+      // Compare calendar days, independent of local daylight-saving transitions.
+      const time = Date.UTC(y, m - 1, d);
+      tempStreak = time - prevTime === DAY_MS ? tempStreak + 1 : 1;
       longestStreak = Math.max(longestStreak, tempStreak);
       prevTime = time;
     }
@@ -456,29 +459,16 @@ const StreakStats: React.FC<StreakStatsProps> = ({ calendarData }) => {
 
 export const ReviewCalendarView: React.FC<ReviewCalendarViewProps> = ({
   examId,
+  questionMap,
   className,
   onClose,
   isActive,
 }) => {
-  const { t } = useTranslation(['review', 'common']);
+  const { t, i18n } = useTranslation(['review', 'common']);
 
-  // Store
-  const { calendarData, loadCalendarData, allPlans, loadAllPlans } = useReviewPlanStore(
-    useShallow((state) => ({
-      calendarData: state.calendarData,
-      loadCalendarData: state.loadCalendarData,
-      allPlans: state.allPlans,
-      loadAllPlans: state.loadAllPlans,
-    }))
-  );
-
-  // 题目内容映射（当日到期明细展示题干；仅传入 examId 时可用）
-  const { questions, loadQuestions } = useQuestionBankStore(
-    useShallow((state) => ({
-      questions: state.questions,
-      loadQuestions: state.loadQuestions,
-    }))
-  );
+  const {
+    calendarData, calendarLoading, loadCalendarData, allPlans, loadAllPlans, isLoading, error,
+  } = useReviewViewStore(examId);
 
   // 本地状态
   const [currentDate, setCurrentDate] = useState(new Date());
@@ -502,7 +492,7 @@ export const ReviewCalendarView: React.FC<ReviewCalendarViewProps> = ({
   // ★ 修复：原实现固定加载"今天往前 3 个月"，翻到更早月份时热力图恒为空。
   // 现在数据范围跟随所见月份：覆盖 [min(3 个月前, 所见月首周), max(今天, 所见月末周)]，
   // 连击统计所需的近期数据始终包含在内。
-  useEffect(() => {
+  const loadMonth = useCallback(() => {
     const year = currentDate.getFullYear();
     const month = currentDate.getMonth();
 
@@ -524,13 +514,17 @@ export const ReviewCalendarView: React.FC<ReviewCalendarViewProps> = ({
     // monthKey 代表所见月份变化（currentDate 对象引用每次翻月都会变，用 key 去抖）
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [examId, monthKey, loadCalendarData]);
+  useEffect(loadMonth, [loadMonth]);
 
-  // 加载到期密度数据（计划的 next_review_date）与题目内容
+  // 题干复用宿主已按卷加载的完整数据，日历仅需补充到期计划。
   useEffect(() => {
-    if (!examId) return;
-    loadAllPlans(examId);
-    loadQuestions(examId);
-  }, [examId, loadAllPlans, loadQuestions]);
+    if (examId) void loadAllPlans(examId);
+  }, [examId, loadAllPlans]);
+
+  useEffect(() => onLearningSync(() => {
+    loadMonth();
+    if (examId) void loadAllPlans(examId);
+  }), [examId, loadAllPlans, loadMonth]);
 
   // 生成日历数据映射
   const dataMap = useMemo(() => {
@@ -539,16 +533,9 @@ export const ReviewCalendarView: React.FC<ReviewCalendarViewProps> = ({
     return map;
   }, [calendarData]);
 
-  const questionMap = useMemo(() => {
-    const map = new Map<string, Question>();
-    questions.forEach((q, id) => map.set(id, q));
-    return map;
-  }, [questions]);
-
   const todayStr = formatLocalDate(new Date());
 
   // 到期密度映射：date -> 当日到期计划（逾期计划归入今天；暂停计划不计）
-  // ★ 多窗口隔离：allPlans 是全局单槽位，只统计属于本题目集的计划
   const dueMap = useMemo(() => {
     const map = new Map<string, ReviewPlan[]>();
     if (!examId) return map;
@@ -668,10 +655,10 @@ export const ReviewCalendarView: React.FC<ReviewCalendarViewProps> = ({
       {/* 头部 */}
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="truncate text-base font-semibold text-foreground">
+          <h2 className="text-base font-semibold text-foreground">
             {t('review:calendar.title')}
           </h2>
-          <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
+          <p className="mt-0.5 text-xs text-muted-foreground">
             {t('review:calendar.subtitle')}
           </p>
         </div>
@@ -689,6 +676,21 @@ export const ReviewCalendarView: React.FC<ReviewCalendarViewProps> = ({
         )}
       </div>
 
+      {error ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+          {t('common:calendar.loadFailed')}
+          <DsButton size="sm" variant="outline" onClick={() => {
+            loadMonth();
+            if (examId) void loadAllPlans(examId);
+          }}>{t('common:retry')}</DsButton>
+        </div>
+      ) : (isLoading || (calendarLoading && !calendarData.length)) ? (
+        <div role="status" aria-busy className="space-y-4">
+          <Skeleton className="h-20 w-full" />
+          <Skeleton className="h-64 w-full" />
+        </div>
+      ) : (
+      <>
       {/* 从未复习过：安静内联说明 */}
       {!hasAnyReview && (
         <div className="ui-rise-in flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -714,9 +716,12 @@ export const ReviewCalendarView: React.FC<ReviewCalendarViewProps> = ({
           >
             <CaretLeft size={16} />
           </DsButton>
-          <div className="flex min-w-0 items-center gap-2">
-            <h3 className="truncate text-sm font-semibold tabular-nums text-foreground">
-              {monthName}
+          <div className="flex min-w-0 flex-wrap items-center justify-center gap-x-2 gap-y-1">
+            <h3 className="text-center text-sm font-semibold tabular-nums text-foreground">
+              <span className="sm:hidden">
+                {currentDate.toLocaleDateString(i18n.language, { month: 'short', year: 'numeric' })}
+              </span>
+              <span className="hidden sm:inline">{monthName}</span>
             </h3>
             <DsButton
               variant="ghost"
@@ -801,6 +806,8 @@ export const ReviewCalendarView: React.FC<ReviewCalendarViewProps> = ({
           questionMap={questionMap}
           onClose={handleCloseDetail}
         />
+      )}
+      </>
       )}
     </div>
   );

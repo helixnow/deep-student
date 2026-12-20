@@ -26,6 +26,11 @@ describe('EnhancedPdfViewer academic paper reading wiring', () => {
     expect(viewerSource).toContain("import { openUrl } from '@/utils/urlOpener'");
   });
 
+  it('keeps Android jump labels from competing with their parent buttons for taps', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/features/pdf/styles/enhanced-pdf.css'), 'utf8');
+    expect(css).toMatch(/\.is-android \.ds-pdf__jump-pill-btn > span\s*\{[^}]*pointer-events:\s*none/);
+  });
+
   it('wires jump-back history pill, reference locator with cancellation token, citation copy, pin-to-annotation, and paper guide', () => {
     expect(viewerSource).toContain('ds-pdf__jump-pill');
     expect(viewerSource).toContain('handleLocateAcademicRef');

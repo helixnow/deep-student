@@ -32,6 +32,7 @@ import {
 } from './SettingsCommon';
 import { SiliconFlowSection } from './SiliconFlowSection';
 import { VendorApiKeySection } from './VendorApiKeySection';
+import { ApiKeyField } from './ApiKeyField';
 import { DeepSeekBalanceSection } from './DeepSeekBalanceSection';
 import { DeepSeekCapabilities, type DeepSeekCapabilitySettings } from './DeepSeekCapabilities';
 import { isOfficialDeepSeekVendor } from './deepSeekBalance';
@@ -67,12 +68,59 @@ import {
 import {
   fromPromptCacheRoutingMode,
   GatewayProtocolProbeStatusRow,
+  isEnteredCredential,
   localizeProtocolProbeError,
   resolveNextSupportsOpenAIResponsesFromProbe,
   resolveVendorSupportsOpenAIResponses,
   safeParseOrigin,
   toPromptCacheRoutingMode,
+  vendorCredentialChange,
+  vendorUrlChanges,
 } from './vendorProtocolFormUtils';
+
+function ReplacementSecret({ label, value, onChange, disabled, onRemove }: {
+  label: string;
+  value?: string;
+  onChange: (value: string) => void;
+  disabled: boolean;
+  onRemove?: () => void;
+}) {
+  const { t } = useTranslation(['common', 'settings']);
+  const [revealed, setRevealed] = useState(false);
+  const id = React.useId();
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <Label className="break-all text-xs" htmlFor={id}>{label}</Label>
+        {onRemove && (
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={disabled}
+            className="shrink-0"
+            onClick={onRemove}
+          >
+            {t('settings:vendor_panel.omit_credential')}
+          </DsButton>
+        )}
+      </div>
+      <ApiKeyField
+        id={id}
+        value={value ?? ''}
+        onChange={event => onChange(event.target.value)}
+        autoComplete="new-password"
+        required
+        revealed={revealed}
+        canReveal={Boolean(value)}
+        disabled={disabled}
+        onToggle={() => setRevealed(prev => !prev)}
+        showLabel={t('securePassword.showPassword')}
+        hideLabel={t('securePassword.hidePassword')}
+      />
+    </div>
+  );
+}
 
 // --- Save Status Indicator ---
 type SaveStatus = 'idle' | 'saving' | 'saved';
@@ -340,9 +388,12 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     setEditProtocolManuallySelected(next);
   };
   const editLastValidOriginRef = useRef<string | null>(safeParseOrigin(selectedVendor?.baseUrl));
+  const reentryRef = useRef<HTMLDivElement>(null);
+  const quickEditUrl = useRef<string | null>(null);
   const probeAbortRef = useRef<AbortController | null>(null);
   // 获取模型列表：桌面/移动端统一为模型列表上方的内联卡片（不使用弹层）
   const [isModelFetcherOpen, setIsModelFetcherOpen] = useState(false);
+  const modelFetcherId = React.useId();
   // P0-5 移动端删除行内二次确认：记录当前处于「再点一次确认」态的目标（供应商 / 模型）
   const [confirmingDelete, setConfirmingDelete] = useState<
     { type: 'vendor' } | { type: 'model'; profileId: string } | null
@@ -464,8 +515,11 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
   }, [selectedVendor?.id, selectedVendor?.providerType, isEditingVendor, vendorFormData.baseUrl]);
 
   useEffect(() => {
-    updateEditProtocolManuallySelected(Boolean(selectedVendor?.apiProtocol));
-    editLastValidOriginRef.current = safeParseOrigin(selectedVendor?.baseUrl);
+    const pending = isEditingVendor && quickEditUrl.current;
+    updateEditProtocolManuallySelected(!pending && Boolean(selectedVendor?.apiProtocol));
+    editLastValidOriginRef.current = safeParseOrigin(pending || selectedVendor?.baseUrl);
+    if (pending) reentryRef.current?.querySelector('input')?.focus();
+    quickEditUrl.current = null;
   }, [selectedVendor?.id, selectedVendor?.baseUrl, selectedVendor?.apiProtocol, isEditingVendor]);
 
   const handleBaseUrlSave = useCallback(async () => {
@@ -479,6 +533,17 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     if (normalizeBaseUrl(selectedVendor.baseUrl || '') === normalized) {
       return;
     }
+    if (vendorCredentialChange(selectedVendor, normalized)) {
+      // The quick editor saves on blur. Keep the new address as a draft
+      // and submit it only when the user has entered the new credentials.
+      setBaseUrlDraft(selectedVendor.baseUrl);
+      quickEditUrl.current = normalized;
+      handleStartEditVendor({
+        ...selectedVendor,
+        ...vendorUrlChanges(selectedVendor, selectedVendor, normalized),
+      });
+      return;
+    }
     setBaseUrlSaveStatus('saving');
     const saved = await handleSaveVendorBaseUrl(selectedVendor.id, normalized);
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
@@ -488,7 +553,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     }
     setBaseUrlSaveStatus('saved');
     saveTimerRef.current = setTimeout(() => setBaseUrlSaveStatus('idle'), 2000);
-  }, [selectedVendor, baseUrlDraft, handleSaveVendorBaseUrl, t]);
+  }, [selectedVendor, baseUrlDraft, handleSaveVendorBaseUrl, handleStartEditVendor, t]);
 
   if (!selectedVendor) {
     return (
@@ -512,6 +577,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     },
   );
   const editBaseUrl = vendorFormData.baseUrl ?? '';
+  const change = isEditingVendor ? vendorCredentialChange(selectedVendor, editBaseUrl) : null;
   const editOfficialNativeProtocol = isEditingVendor
     ? resolveOfficialNativeProtocol(editBaseUrl)
     : undefined;
@@ -545,6 +611,8 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     editEffectiveProtocol === 'openai_responses';
 
   const handleSaveEditVendorWithProbeAbort = () => {
+    const fields = reentryRef.current?.querySelectorAll('input');
+    if (fields) Array.from(fields).find(input => !isEnteredCredential(input.value))?.focus();
     if (probeAbortRef.current) {
       probeAbortRef.current.abort();
       probeAbortRef.current = null;
@@ -570,14 +638,10 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
       const savedOrigin = safeParseOrigin(selectedVendor.baseUrl);
       const isSameOriginAsSavedVendor =
         targetOrigin !== null && targetOrigin === savedOrigin;
-      const savedPlainApiKey =
-        [selectedVendor.apiKey, ...(selectedVendor.apiKeys ?? [])]
-          .map(key => key?.trim() ?? '')
-          .find(key => key && key !== '***' && !key.split('').every(ch => ch === '*')) ?? '';
-      const probeApiKey =
-        usesNoApiKey || !isSameOriginAsSavedVendor || isTauriRuntime
-          ? ''
-          : savedPlainApiKey;
+      const probeSource = isSameOriginAsSavedVendor ? selectedVendor : vendorFormData;
+      const probeApiKey = usesNoApiKey || !targetOrigin || (isSameOriginAsSavedVendor && isTauriRuntime)
+        ? ''
+        : [probeSource.apiKey, ...(probeSource.apiKeys ?? [])].find(isEnteredCredential)?.trim() ?? '';
       const probeVendorId =
         !usesNoApiKey && isSameOriginAsSavedVendor && probeApiKey === '' && selectedVendor.id
           ? selectedVendor.id
@@ -670,7 +734,8 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     };
 
     const isReadOnly = !!(api.isBuiltin && api.isReadOnly);
-    const secondaryActionsMounted = !deferHoverActions || warmActionCards.has(profile.id);
+    // 只读行的尾部开关禁用，逆向 Tab 无法靠它提前挂载操作。
+    const secondaryActionsMounted = isReadOnly || !deferHoverActions || warmActionCards.has(profile.id);
     const warmThisCard = deferHoverActions && !secondaryActionsMounted
       ? () => warmCardActions(profile.id)
       : undefined;
@@ -710,11 +775,23 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
               </div>
             </div>
 
-            {/* 操作区域：次要操作 + 编辑 + 开关（开关在最右） */}
+            {/* 操作区域：编辑 + 次要操作 + 开关（开关在最右） */}
             <div className="flex w-full shrink-0 items-center justify-end gap-1.5 sm:w-auto">
+              {/* 常驻编辑按钮先获得焦点，首次 Tab 即可继续访问刚挂载的操作。 */}
+              <DsButton
+                size="sm"
+                variant={isEditing ? "outline" : "ghost"}
+                iconOnly
+                onClick={handleEditClick}
+                disabled={vendorBusy}
+                title={isEditing ? t('common:actions.close') : t('common:actions.edit')}
+                className="max-sm:!h-11 max-sm:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+              >
+                {isEditing ? <CaretUp className="h-3.5 w-3.5" /> : <PencilSimple className="h-3.5 w-3.5" />}
+              </DsButton>
               {/* 次要操作：桌面 hover 时显示；触屏/窄屏无 hover，常显（否则收藏/删除在移动端不可达）。
                   测试连接与收藏/删除/编辑平级常显——移动端编辑器已无底栏，测试入口只在卡片上 */}
-              <div className="flex items-center gap-0.5 opacity-0 group-hover/card:opacity-100 max-md:opacity-100 [@media(pointer:coarse)]:opacity-100 transition-opacity duration-150">
+              <div className="flex items-center gap-0.5 opacity-0 group-hover/card:opacity-100 group-focus-within/card:opacity-100 max-md:opacity-100 [@media(pointer:coarse)]:opacity-100 transition-opacity duration-150">
                 {!secondaryActionsMounted ? (
                   /* 冷态占位：宽度 = 3 个 w-7 按钮 + 2 个 gap-0.5，首次 hover 挂载真身，无布局跳动 */
                   <div className="h-7 w-[88px]" aria-hidden="true" />
@@ -788,21 +865,10 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                 </>
                 )}
               </div>
-              {/* 编辑按钮 */}
-              <DsButton
-                size="sm"
-                variant={isEditing ? "outline" : "ghost"}
-                iconOnly
-                onClick={handleEditClick}
-                disabled={vendorBusy}
-                title={isEditing ? t('common:actions.close') : t('common:actions.edit')}
-                className="max-sm:!h-11 max-sm:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
-              >
-                {isEditing ? <CaretUp className="h-3.5 w-3.5" /> : <PencilSimple className="h-3.5 w-3.5" />}
-              </DsButton>
               {/* 开关：最右 */}
               <Switch
                 checked={profile.enabled}
+                aria-label={getModelDisplayLabel(profile.label || api.name, t) || api.model}
                 onCheckedChange={value => handleToggleModelProfile(profile, value)}
                 disabled={isReadOnly || vendorBusy}
               />
@@ -994,7 +1060,8 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
               })()}
             </div>
             )}
-            {!isCodexOAuthVendor && <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+            {/* Blur may enter edit mode mid-click. Do not reuse the Edit button as Cancel. */}
+            {!isCodexOAuthVendor && <div key={isEditingVendor ? 'editing' : 'view'} className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
               {/* 移动端：官网入口在统一顶栏右侧（Settings.tsx rightActions） */}
               {isEditingVendor ? (
                 <>
@@ -1067,24 +1134,14 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                       editLastValidOriginRef.current = nextOrigin;
                     }
                     if (originChanged) {
-                      updateEditProtocolManuallySelected(false);
+                      updateEditProtocolManuallySelected(
+                        nextOrigin === safeParseOrigin(selectedVendor.baseUrl) && Boolean(selectedVendor.apiProtocol),
+                      );
                     }
-                    setVendorFormData(prev => {
-                      const officialNative = resolveOfficialNativeProtocol(nextBaseUrl);
-                      const isCustomOrGeneral =
-                        !normalizedEditProvider ||
-                        normalizedEditProvider === 'custom' ||
-                        normalizedEditProvider === 'general';
-                      const effectivePrevProtocol = prev.apiProtocol ?? selectedVendor.apiProtocol;
-                      return {
-                        ...prev,
-                        baseUrl: nextBaseUrl,
-                        ...(officialNative ? { apiProtocol: officialNative } : {}),
-                        ...(originChanged && isCustomOrGeneral && effectivePrevProtocol !== 'openai_responses'
-                          ? { supportsOpenAIResponses: false }
-                          : {}),
-                      };
-                    });
+                    setVendorFormData(prev => ({
+                      ...prev,
+                      ...vendorUrlChanges(selectedVendor, prev, nextBaseUrl),
+                    }));
                   }}
                   placeholder={baseUrlPlaceholder}
                   className="min-w-0 flex-1 font-mono"
@@ -1112,6 +1169,57 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                 )}
               </div>
             </div>
+            {change && (
+              <div ref={reentryRef} key={change.origin} className="space-y-3 [@container_(min-width:520px)]:col-span-2">
+                {!change.origin ? (
+                  <p className="text-xs text-muted-foreground">{t('settings:vendor_panel.complete_address')}</p>
+                ) : (
+                  <>
+                    <p className="break-words text-xs text-muted-foreground" role="status">
+                      {t('settings:vendor_panel.changed_endpoint', { origin: change.origin })}
+                    </p>
+                    {change.primary && (
+                      <ReplacementSecret
+                        label={t('settings:vendor_panel.api_key')}
+                        value={vendorFormData.apiKey}
+                        disabled={vendorSaving}
+                        onChange={apiKey => setVendorFormData(prev => ({ ...prev, apiKey }))}
+                      />
+                    )}
+                    {vendorFormData.apiKeys?.map((key, i) => (
+                      <ReplacementSecret
+                        key={`backup-${vendorFormData.apiKeys?.length}-${i}`}
+                        label={t('settings:vendor_panel.backup_key', { index: i + 1 })}
+                        value={key}
+                        disabled={vendorSaving}
+                        onRemove={() => setVendorFormData(prev => ({
+                          ...prev, apiKeys: prev.apiKeys?.filter((_, index) => index !== i),
+                        }))}
+                        onChange={key => setVendorFormData(prev => {
+                          const apiKeys = [...(prev.apiKeys ?? [])];
+                          apiKeys[i] = key;
+                          return { ...prev, apiKeys };
+                        })}
+                      />
+                    ))}
+                    {Object.entries(vendorFormData.headers ?? {}).map(([name, value]) => (
+                      <ReplacementSecret
+                        key={`header-${name}`}
+                        label={t('settings:vendor_panel.header_value', { name })}
+                        value={value}
+                        disabled={vendorSaving}
+                        onRemove={() => setVendorFormData(prev => ({
+                          ...prev, headers: Object.fromEntries(Object.entries(prev.headers ?? {}).filter(([k]) => k !== name)),
+                        }))}
+                        onChange={value => setVendorFormData(prev => ({
+                          ...prev, headers: { ...prev.headers, [name]: value },
+                        }))}
+                      />
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
             {vendorProtocolOptions.length > 1 && (
               <div className="md:col-span-2 space-y-2">
                 <Label htmlFor={`vendor-default-protocol-${selectedVendor.id}`}>{t('settings:vendor_modal.protocol_label')}</Label>
@@ -1209,9 +1317,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
               </Label>
               <Textarea className="scroll-area--native" value={vendorFormData.notes || ''} onChange={e => setVendorFormData(prev => ({ ...prev, notes: e.target.value }))} placeholder={t('settings:vendor_modal.notes_placeholder')} rows={3} />
             </div>
-            {/* P3-10：编辑表单无 key 字段是死胡同——用户想改 key 会本能点「编辑」。
-                加一行指引，说明 key 在详情页「连接配置」折叠区录入/修改 */}
-            {!usesNoApiKey && (
+            {!change && !usesNoApiKey && (
               <p className="md:col-span-2 flex items-start gap-1.5 text-xs text-muted-foreground">
                 <Key className="h-3.5 w-3.5 mt-px shrink-0" aria-hidden="true" />
                 <span>{t('settings:vendor_panel.edit_form_api_key_hint')}</span>
@@ -1398,24 +1504,26 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                 'flex flex-wrap items-center justify-between gap-2'
               )}
             >
-              <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="min-w-0 flex-auto space-y-0.5">
                 <h3 className="text-base font-semibold text-foreground">{t('settings:vendor_panel.model_list_title')}</h3>
                 <p className="text-xs leading-relaxed text-muted-foreground/70">{t('settings:vendor_panel.model_list_desc', { count: selectedVendorModels.length })}</p>
               </div>
-              <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:flex-shrink-0">
+              <div className="flex w-full max-w-full flex-wrap items-center gap-2 @[520px]/apis:w-auto">
                 {!isCodexOAuthVendor && onAddVendorModels && supportsModelFetching(selectedVendor.providerType) && (
                   <DsButton
                     size="sm"
                     variant="outline"
-                    className="min-h-11 flex-1 sm:min-h-0 sm:flex-none [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                    className="min-h-11 flex-auto @[520px]/apis:min-h-0 @[520px]/apis:flex-none [@media(pointer:coarse)]:!min-h-11"
+                    aria-expanded={isModelFetcherOpen}
+                    aria-controls={isModelFetcherOpen ? modelFetcherId : undefined}
                     onClick={() => setIsModelFetcherOpen(v => !v)}
                   >
-                    <DownloadSimple className="h-3.5 w-3.5" />
-                    {t('settings:vendor_panel.fetch_models_button')}
+                    {isModelFetcherOpen ? <CaretUp className="h-3.5 w-3.5" /> : <DownloadSimple className="h-3.5 w-3.5" />}
+                    {t(isModelFetcherOpen ? 'settings:vendor_panel.collapse_model_import' : 'settings:vendor_panel.fetch_models_button')}
                   </DsButton>
                 )}
                 {/* 移动端去纯色大按钮：描边+主色文字，桌面保持实心 primary */}
-                <DsButton size="sm" variant={isSmallScreen ? 'outline' : 'primary'} className={cn('min-h-11 flex-1 sm:min-h-0 sm:flex-none [@media(pointer:coarse)]:!min-h-11', isSmallScreen && 'text-primary')} onClick={() => {
+                <DsButton size="sm" variant={isSmallScreen ? 'outline' : 'primary'} className={cn('min-h-11 flex-auto @[520px]/apis:min-h-0 @[520px]/apis:flex-none [@media(pointer:coarse)]:!min-h-11', isSmallScreen && 'text-primary')} onClick={() => {
                   if (usePanelModelEditor) {
                     if (isAddingNewModel) handleCancelAddModel();
                     setInlineEditState(null);
@@ -1445,7 +1553,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
             )}
             {/* 获取模型列表内联卡片（桌面/移动端统一内联展开，不使用 Dialog） */}
             {!isCodexOAuthVendor && isModelFetcherOpen && onAddVendorModels && supportsModelFetching(selectedVendor.providerType) && (
-              <div className="mb-4">
+              <div id={modelFetcherId} className="mb-4">
                 <VendorModelFetcher
                   key={selectedVendor.id}
                   vendor={selectedVendor}
@@ -1503,7 +1611,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
               className="space-y-3"
               data-wb-settings-model-count={selectedVendorModels.length}
             >
-              {selectedVendorModels.length === 0 && !isAddingNewModel ? (
+              {selectedVendorModels.length === 0 && !isAddingNewModel && !isModelFetcherOpen ? (
                 <div className="rounded-2xl bg-muted p-8 text-sm text-muted-foreground">{t('settings:vendor_panel.model_empty')}</div>
               ) : shouldVirtualizeModels ? (
                 <SettingsVirtualList

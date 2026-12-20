@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -10,12 +10,14 @@ import { DataSpaceManager } from '../../../platform/storage/data-space.ts';
 import { createStorageService, type StorageServiceImpl } from '../../../platform/storage/service.ts';
 import type { CryptoPublication, CryptoPublicationJournal } from '../../../platform/secrets/api.ts';
 import {
-  markFull, newManifest, persistentDomainRegistry, sha256File, updateCoverage, type BackupManifest,
+  markFull, newManifest, persistentDomainRegistry, saveManifest, sha256File, updateCoverage, type BackupManifest,
 } from '../src/manifest.ts';
 import {
   createBackupHost, hostBackupRoot, installSyncService, waitForJob, writeBackup,
 } from './helpers.ts';
 import { findBackup, verifyWithAssets } from '../src/backup-manager.ts';
+import { AUTO_BACKUP_INITIAL_DELAY_MS, createAutoBackupScheduler } from '../src/auto-backup-scheduler.ts';
+import { Operations } from '../src/operations.ts';
 import { initAuditTable, newAuditLog, saveAuditLog } from '../repository/audit.ts';
 
 const hosts: TestHost[] = [];
@@ -122,7 +124,7 @@ async function createRestoreHost({ legacyAuditScope = false } = {}) {
   tempDirs.push(dataDir);
   const storage = createStorageService({ baseDir: dataDir, dataLocalDir: dataDir });
   storages.push(storage);
-  const { host } = await createBackupHost({
+  const { host, settings } = await createBackupHost({
     dataDir,
     secrets: true,
     storageFactory: () => storage,
@@ -139,12 +141,229 @@ async function createRestoreHost({ legacyAuditScope = false } = {}) {
   seedCoreDbsInSlot(source, 'RESTORED_TARGET');
   createSentinelDb(join(source, 'databases', 'audit.db'), 'RESTORED_AUDIT');
   const { manifest, files } = buildFullSnapshot('target-snapshot', source);
-  if (legacyAuditScope) manifest.coverage!.domains.audit!.restore_scope = 'application_data';
+  if (legacyAuditScope) {
+    manifest.coverage!.domains.audit!.restore_scope = 'application_data';
+    // Reproduce the original v3 registry, before Anki media gained its own asset root.
+    const media = 'asset-root:anki_media';
+    delete manifest.coverage!.domains[media];
+    manifest.required_components = manifest.required_components.filter(id => id !== media);
+    manifest.included_components = manifest.included_components.filter(id => id !== media);
+  }
   writeBackup(hostBackupRoot(host), manifest, files);
-  return { host, publication, dataSpace, storage };
+  return { host, publication, dataSpace, storage, settings };
 }
 
 describe('S5-15 pre-restore safety snapshot creation, visibility, and rollback', () => {
+  it('rejects a future schema hidden by old metadata before clearing any candidate files', async ({ signal }) => {
+    const { host, dataSpace } = await createRestoreHost();
+    const root = hostBackupRoot(host);
+    const manifest = findBackup(root, 'target-snapshot');
+    const dir = join(root, manifest.backup_id);
+    const path = join(dir, 'mistakes.db');
+    const conn = new Connection(path, { label: 'future-schema', profile: PROFILES.plain });
+    try {
+      conn.exec('CREATE TABLE refinery_schema_history(version INTEGER PRIMARY KEY); INSERT INTO refinery_schema_history VALUES(29990101)');
+    } finally { conn.close(); }
+    const record = manifest.files.find(file => file.database_id === 'mistakes')!;
+    record.size = readFileSync(path).length;
+    record.sha256 = sha256File(path, record.size);
+    updateCoverage(manifest, 'database:mistakes', 'complete', [record.path]);
+    manifest.schema_versions.mistakes = 20260130;
+    saveManifest(join(dir, 'manifest.json'), manifest);
+    const survivor = join(dataSpace.inactiveDir(), 'keep.txt');
+    writeFileSync(survivor, 'keep');
+    const { job_id } = await host.invoke<{ job_id: string }>('data_governance_restore_backup', { backupId: manifest.backup_id });
+    const job = await waitForJob(host, job_id, signal);
+    expect(job.status).toBe('failed');
+    expect(job.error ?? job.message).toContain('29990101');
+    expect(readFileSync(survivor, 'utf8')).toBe('keep');
+    expect(dataSpace.restoreCutoverPending()).toBeNull();
+  });
+
+  it('restores files carried in the historical manifest file list into the live asset roots', async ({ signal }) => {
+    const { host, dataSpace } = await createRestoreHost({ legacyAuditScope: true });
+    const root = hostBackupRoot(host);
+    const manifest = findBackup(root, 'target-snapshot');
+    const dir = join(root, manifest.backup_id);
+    for (const [domain, path] of [
+      ['asset-root:documents', 'assets/documents/手写.pdf'],
+      ['asset-root:workspaces', 'workspaces/notes/课堂.md'],
+    ] as const) {
+      const source = join(dir, path);
+      mkdirSync(dirname(source), { recursive: true });
+      writeFileSync(source, path);
+      const size = readFileSync(source).length;
+      manifest.files.push({ path, size, sha256: sha256File(source, size).toUpperCase() });
+      updateCoverage(manifest, domain, 'complete', [path]);
+    }
+    saveManifest(join(dir, 'manifest.json'), manifest);
+    const { job_id } = await host.invoke<{ job_id: string }>('data_governance_restore_backup', { backupId: manifest.backup_id });
+    const job = await waitForJob(host, job_id, signal);
+    expect(job.status, String(job.error ?? job.message ?? '')).toBe('completed');
+    const target = dataSpace.inactiveDir();
+    expect(readFileSync(join(target, 'documents', '手写.pdf'), 'utf8')).toBe('assets/documents/手写.pdf');
+    expect(readFileSync(join(target, 'workspaces', 'notes', '课堂.md'), 'utf8')).toBe('workspaces/notes/课堂.md');
+    expect(existsSync(join(target, 'assets', 'documents', '手写.pdf'))).toBe(false);
+  });
+
+  it('restores an automatic local snapshot, including an attachment, after the active data has changed', async ({ signal }) => {
+    const { host, dataSpace, storage, settings, publication } = await createRestoreHost();
+    seedCoreDbsInSlot(dataSpace.activeDir(), 'AUTOMATIC');
+    const safePrefs = {
+      'dstu-theme-mode': 'dark', essay_draft_device_a: 'Keep this draft', 'dstu-skill-defaults': '["reading"]',
+    };
+    const unsafePrefs = {
+      ...safePrefs, 'deep-student.skill-trust-overrides': 'foreign trust', 'dstu-auto-sync': 'true',
+      'chat-v2:default-permission-preset': 'foreign-permission', 'dstu-default-permission-preset': 'legacy-permission',
+    };
+    writeFileSync(join(dataSpace.activeDir(), 'webview_settings.json'), JSON.stringify(unsafePrefs));
+    const source = new Connection(join(dataSpace.activeDir(), 'mistakes.db'), {
+      label: 'legacy-device-settings', profile: PROFILES.plain,
+    });
+    try {
+      source.exec('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)');
+      for (const [key, value] of Object.entries({
+        'backup.config': JSON.stringify({ backupDirectory: 'old-machine', autoBackupEnabled: true }),
+        'backup.auto_backup_status': 'stale', 'backup.last_auto_backup_time': 'stale',
+        'cloud_storage.config.safe_v1': 'foreign-cloud-endpoint',
+        'sync.include_skills': 'true', 'sync.include_plugins': 'false', 'sync.merge_strategy': 'use_cloud',
+        'data_governance.pending_full_snapshot_push': 'stale', 'data_governance.last_sync_at': 'stale',
+        'internal.sync.last_instance': 'source-only',
+        'chat-v2:default-permission-preset': 'foreign-permission', 'dstu-default-permission-preset': 'legacy-permission',
+        'skill.ui.trust_overrides': 'foreign trust', 'skill.ui.enable_overrides': 'foreign enable',
+        'skill.ui.favorites': 'user choice', 'webview.localstorage.backup': JSON.stringify(unsafePrefs),
+      })) source.run("INSERT OR REPLACE INTO settings VALUES (?, ?, datetime('now'))", [key, value]);
+    } finally { source.close(); }
+    const document = join('documents', '课堂笔记.pdf');
+    const cardAudio = join('anki_media', '听力.mp3');
+    const exercise = join('workspaces', 'notes', '课程练习.db');
+    mkdirSync(dirname(join(dataSpace.activeDir(), exercise)), { recursive: true });
+    writeFileSync(join(dataSpace.activeDir(), exercise), 'course material');
+    createSentinelDb(join(dataSpace.activeDir(), 'workspaces', 'ws_class.db'), 'workspace');
+    mkdirSync(join(dataSpace.activeDir(), 'anki_media'));
+    writeFileSync(join(dataSpace.activeDir(), cardAudio), 'card audio');
+    mkdirSync(join(dataSpace.activeDir(), 'documents'), { recursive: true });
+    writeFileSync(join(dataSpace.activeDir(), document), 'original PDF');
+    mkdirSync(join(host.app.dataDir, 'external'));
+    settings.set('sync.include_plugins', 'true');
+    settings.set('sync.merge_strategy', 'manual');
+    settings.set('backup.config', JSON.stringify({
+      backupDirectory: join(host.app.dataDir, 'external'), autoBackupEnabled: true,
+      autoBackupIntervalHours: 24, maxBackupCount: 1, slimBackup: false,
+    }));
+    const tasks: Promise<unknown>[] = [];
+    host.ctx.provide('backgroundTasks', {
+      get size() { return tasks.length; },
+      spawn<T>(task: () => Promise<T>) {
+        const result = task();
+        tasks.push(result);
+        return result;
+      },
+      async shutdown() {},
+    });
+    const scheduler = createAutoBackupScheduler({
+      ctx: host.ctx, jobs: host.ctx.backup.jobs, operations: new Operations({ ctx: host.ctx }),
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      scheduler.start();
+      await vi.advanceTimersByTimeAsync(AUTO_BACKUP_INITIAL_DELAY_MS);
+      await Promise.all(tasks);
+    } finally {
+      scheduler.stop();
+      vi.useRealTimers();
+    }
+    const backups = await host.invoke<Array<{ path: string; restorable: boolean }>>('data_governance_get_backup_list', {});
+    const automatic = backups.find(b => b.path.endsWith('_auto'));
+    expect(automatic, settings.get('backup.auto_backup_status')).toMatchObject({ restorable: true });
+    seedCoreDbsInSlot(dataSpace.activeDir(), 'MODIFIED');
+    writeFileSync(join(dataSpace.activeDir(), document), 'modified PDF');
+    writeFileSync(join(dataSpace.activeDir(), cardAudio), 'modified audio');
+    const { job_id } = await host.invoke<{ job_id: string }>('data_governance_restore_backup', { backupId: automatic!.path });
+    const job = await waitForJob(host, job_id, signal);
+    expect(job.status, String(job.message ?? job.error ?? '')).toBe('completed');
+    expect(job.result).toMatchObject({ stats: { pre_restore_restorable: true, auto_backup_paused: true, local_cloud_preserved: false, cloud_setup_required: true } });
+    expect(job.message).toContain('自动备份已暂停');
+    expect(job.message).toContain('重新配置本机云连接');
+    const appData = host.app.dataDir;
+    await host.dispose();
+    hosts.splice(hosts.indexOf(host), 1);
+    storage.dispose();
+    const restarted = new DataSpaceManager(appData, publication);
+    await restarted.initializeOnStart();
+    expect(restarted.activeSlot()).toBe('slotB');
+    expect(readSentinelMarker(join(restarted.activeDir(), 'mistakes.db'))).toBe('mistakes:AUTOMATIC');
+    expect(JSON.parse(readFileSync(join(restarted.activeDir(), 'webview_settings.json'), 'utf8'))).toEqual(safePrefs);
+    const restored = new Connection(join(restarted.activeDir(), 'mistakes.db'), {
+      label: 'inspect-restored-settings', profile: PROFILES.plain, mustExist: true,
+    });
+    try {
+      const value = (key: string) => restored.pluck<string>('SELECT value FROM settings WHERE key = ?', [key]);
+      expect(JSON.parse(value('backup.config')!)).toMatchObject({
+        backupDirectory: join(appData, 'external'), autoBackupEnabled: false,
+        autoBackupIntervalHours: 24, maxBackupCount: 1,
+      });
+      for (const key of ['backup.auto_backup_status', 'backup.last_auto_backup_time', 'data_governance.pending_full_snapshot_push',
+        'chat-v2:default-permission-preset', 'dstu-default-permission-preset',
+        'data_governance.last_sync_at', 'internal.sync.last_instance', 'skill.ui.trust_overrides', 'skill.ui.enable_overrides', 'cloud_storage.config.safe_v1']) {
+        expect(value(key), key).toBeUndefined();
+      }
+      expect(value('skill.ui.favorites')).toBe('user choice');
+      expect(value('sync.include_plugins')).toBe('true');
+      expect(value('sync.include_skills')).toBe('false');
+      expect(value('sync.merge_strategy')).toBe('manual');
+      expect(JSON.parse(value('webview.localstorage.backup')!)).toEqual(safePrefs);
+    } finally { restored.close(); }
+    expect(readFileSync(join(restarted.activeDir(), document), 'utf8')).toBe('original PDF');
+    expect(readFileSync(join(restarted.activeDir(), cardAudio), 'utf8')).toBe('card audio');
+    expect(readFileSync(join(restarted.activeDir(), exercise), 'utf8')).toBe('course material');
+    expect(readSentinelMarker(join(restarted.activeDir(), 'workspaces', 'ws_class.db'))).toBe('workspace');
+    expect(readFileSync(join(restarted.inactiveDir(), cardAudio), 'utf8')).toBe('modified audio');
+    expect(readFileSync(join(restarted.inactiveDir(), document), 'utf8')).toBe('modified PDF');
+    expect(findBackup(join(appData, 'recovery', 'backups'), automatic!.path).snapshot_kind).toBe('full');
+  });
+
+  it('can repair a slot with an already missing VFS attachment and labels its surviving data as partial', async ({ signal }) => {
+    const { host, dataSpace, storage } = await createRestoreHost();
+    seedCoreDbsInSlot(dataSpace.activeDir(), 'DAMAGED');
+    storage.database('vfs').exec(`
+      CREATE TABLE files(blob_hash TEXT);
+      CREATE TABLE blobs(hash TEXT, relative_path TEXT, size INTEGER, ref_count INTEGER);
+      INSERT INTO blobs VALUES('${'a'.repeat(64)}', 'lost.pdf', 123, 1);
+    `);
+    const { job_id } = await host.invoke<{ job_id: string }>('data_governance_restore_backup', { backupId: 'target-snapshot' });
+    const job = await waitForJob(host, job_id, signal);
+    expect(job.status, String(job.message ?? job.error ?? '')).toBe('completed');
+    expect(job.result).toMatchObject({ stats: { pre_restore_restorable: false } });
+    expect(job.message).toMatch(/仅归档了可读数据|only contains recoverable data/);
+    const safetyId = (job.result as { stats: { pre_restore_backup_id: string } }).stats.pre_restore_backup_id;
+    const root = hostBackupRoot(host);
+    const safety = findBackup(root, safetyId);
+    expect(safety.snapshot_kind).toBe('partial_overlay');
+    expect(safety.coverage!.domains['asset-root:vfs_blobs']).toMatchObject({ status: 'failed', detail: expect.stringContaining('lost.pdf') });
+    expect(readSentinelMarker(join(root, safetyId, 'vfs.db'))).toBe('vfs:DAMAGED');
+    expect(readSentinelMarker(join(dataSpace.inactiveDir(), 'databases', 'vfs.db'))).toBe('vfs:RESTORED_TARGET');
+  });
+
+  it('cancellation at the safety snapshot preserves the active databases and releases maintenance', async ({ signal }) => {
+    const { host, dataSpace, storage } = await createRestoreHost();
+    seedCoreDbsInSlot(dataSpace.activeDir(), 'CURRENT');
+    let accepted = false;
+    host.ctx.backendEvents.listen('backup-job-progress', payload => {
+      const event = payload as { job_id: string; phase: string; progress: number };
+      if (event.phase === 'checkpoint' && event.progress === 94) {
+        accepted = host.ctx.backup.jobs.requestCancel(event.job_id);
+      }
+    });
+    const { job_id } = await host.invoke<{ job_id: string }>('data_governance_restore_backup', { backupId: 'target-snapshot' });
+    const job = await waitForJob(host, job_id, signal);
+    expect(accepted).toBe(true);
+    expect(job.status).toBe('cancelled');
+    expect(dataSpace.restoreCutoverPending()).toBeNull();
+    expect(existsSync(join(dataSpace.inactiveDir(), '.restore_activation_pending.json'))).toBe(false);
+    expect(storage.database('vfs').pluck('SELECT label FROM sentinel WHERE id=1')).toBe('vfs:CURRENT');
+  });
+
   it('creates a verified restorable pre_restore safety snapshot before cutover, keeps it visible in backup list after cutover, and rolls back cleanly', async ({ signal }) => {
     const { host, publication, dataSpace, storage } = await createRestoreHost({ legacyAuditScope: true });
     const appData = host.app.dataDir;

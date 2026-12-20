@@ -103,6 +103,57 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
     vi.useRealTimers();
   });
 
+  it('keeps the loading state until the deferred cards render without committing an empty result', async () => {
+    let finish!: (response: AnkiLibraryListResponse) => void;
+    listAnkiLibraryCardsMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const emptyFrames: string[] = [];
+    render(
+      <React.Profiler id="library" onRender={() => {
+        const empty = document.querySelector('.wb-fc-empty, .fc-lib-result-count');
+        if (empty) emptyFrames.push(empty.textContent ?? '');
+      }}>
+        <LibraryScreen />
+      </React.Profiler>,
+    );
+    expect(screen.getByText('加载中…')).toBeInTheDocument();
+    await act(async () => { finish(makePageResponse(1, 20, 8)); });
+    expect(await screen.findByTestId('card-row-card-8')).toBeInTheDocument();
+    expect(emptyFrames).toEqual([]);
+  });
+
+  it('honors a filter selected during first load and waits for the cleared result before showing an empty library', async () => {
+    const requests: Array<(response: AnkiLibraryListResponse) => void> = [];
+    listAnkiLibraryCardsMock.mockImplementation(() => new Promise(resolve => { requests.push(resolve); }));
+    render(<LibraryScreen />);
+    fireEvent.click(screen.getByTestId('fc-lib-filter-new'));
+    expect(listAnkiLibraryCardsMock).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'new' }));
+    await act(async () => { requests[0](makePageResponse(1, 20, 8)); });
+    expect(screen.getByText('加载中…')).toBeInTheDocument();
+    expect(screen.queryByText('library.noMatches')).toBeNull();
+    await act(async () => { requests[1](makePageResponse(1, 20, 0)); });
+    expect(screen.getByText('library.noMatches')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('library.clearFilters'));
+    expect(screen.getByText('加载中…')).toBeInTheDocument();
+    expect(screen.queryByText('library.empty')).toBeNull();
+    expect(screen.queryByText('library.noMatches')).toBeNull();
+    await act(async () => { requests[2](makePageResponse(1, 20, 0)); });
+    expect(screen.getByText('library.empty')).toBeInTheDocument();
+    expect(screen.queryByText('library.clearFilters')).toBeNull();
+  });
+
+  it('omits pagination for a small library, keeping the size selector when a shorter page is available', async () => {
+    listAnkiLibraryCardsMock.mockResolvedValueOnce(makePageResponse(1, 20, 6));
+    render(<LibraryScreen />);
+    await screen.findByTestId('card-row-card-6');
+    expect(screen.queryByTestId('library-page-size-select')).toBeNull();
+    expect(screen.queryByTestId('library-page-jump-input')).toBeNull();
+
+    act(() => useFlashcardsLibraryStore.setState(makePageResponse(1, 50, 30)));
+    await screen.findByTestId('card-row-card-30');
+    expect(screen.getByTestId('library-page-size-select')).toHaveAttribute('data-value', '50');
+    expect(screen.queryByTestId('library-page-first-btn')).toBeNull();
+  });
+
   it('jumps directly to a valid page via Jump button and Enter key, and clamps out-of-range values', async () => {
     render(<LibraryScreen />);
 
@@ -285,6 +336,29 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
     expect(ok).toBe(false);
     expect(useFlashcardsLibraryStore.getState().pageSize).toBe(20);
     expect(listAnkiLibraryCardsMock).not.toHaveBeenCalled();
+  });
+
+  it('waits for IME selection and submits only once when Enter beats the search debounce', async () => {
+    render(<LibraryScreen />);
+    await screen.findByTestId('card-row-card-20');
+    const input = screen.getByLabelText('搜索卡片');
+    const initialCalls = listAnkiLibraryCardsMock.mock.calls.length;
+    vi.useFakeTimers();
+    try {
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: 'xue' } });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(listAnkiLibraryCardsMock).toHaveBeenCalledTimes(initialCalls);
+      fireEvent.change(input, { target: { value: '学' } });
+      fireEvent.compositionEnd(input);
+      fireEvent.keyDown(input, { key: 'Enter' });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(listAnkiLibraryCardsMock).toHaveBeenCalledTimes(initialCalls + 1);
+      expect(listAnkiLibraryCardsMock).toHaveBeenLastCalledWith(expect.objectContaining({ search: '学', page: 1 }));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('debounces search typing without re-rendering mounted card rows on every keystroke in a 1200-card library', async () => {

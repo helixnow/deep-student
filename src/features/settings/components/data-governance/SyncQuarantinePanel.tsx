@@ -1,18 +1,19 @@
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
 import React, { useCallback, useEffect, useState } from "react";
+import { create } from "zustand";
 import { useTranslation } from "react-i18next";
 import {
   ArrowClockwise,
   CircleNotch,
   Trash,
   CheckCircle,
+  Warning,
 } from "@phosphor-icons/react";
 import * as DataGovernanceApi from "@/api/dataGovernance";
 import type { SyncQuarantineRow } from "@/api/dataGovernance";
 import { DsButton } from "@/components/ui/DsButton";
 import { CustomScrollArea } from "@/components/custom-scroll-area";
 import { DsAlertDialog } from "@/components/ui/DsDialog";
-import { useBreakpoint } from "@/hooks/useBreakpoint";
 import { GroupTitle } from "../settingsTabPrimitives";
 import { showGlobalNotification } from "@/components/UnifiedNotification";
 import { getErrorMessage } from "@/utils/errorUtils";
@@ -20,6 +21,7 @@ import { getErrorMessage } from "@/utils/errorUtils";
 function formatQuarantineError(
   error: unknown,
   t: (key: string, opts?: Record<string, unknown>) => string,
+  fallback?: string,
 ): string {
   const raw = getErrorMessage(error);
   if (
@@ -30,7 +32,7 @@ function formatQuarantineError(
       defaultValue: "当前环境暂无权执行该同步操作，请检查应用权限或版本配置后重试。",
     });
   }
-  return raw;
+  return fallback ?? raw;
 }
 
 function formatPayload(payload?: string | null): string {
@@ -42,46 +44,71 @@ function formatPayload(payload?: string | null): string {
   }
 }
 
+type BatchAction = "retry" | "discard";
+type Batch =
+  | { action: BatchAction; scope: "page" | "all"; targets: SyncQuarantineRow[] }
+  | { action: "discard"; scope: "single"; targets: [SyncQuarantineRow] };
+
+// 操作由宿主继续执行，不能随设置面板卸载丢失。只保存进行中的标识和进度，
+// 不在窗口间保留记录内容，也不把一次确认扩展到后来追加的记录。
+const useQuarantineActivity = create<{
+  actingId: string | null;
+  batchSize: number;
+  processed: number;
+}>(() => ({ actingId: null, batchSize: 0, processed: 0 }));
+
 export const SyncQuarantinePanel: React.FC<{
   refreshSignal?: string | number;
 }> = ({ refreshSignal }) => {
   const { t } = useTranslation(["data", "common"]);
-  // P2-12 移动端契约：批量确认不走 AlertDialog，改为按钮两段式行内确认
-  const { isSmallScreen } = useBreakpoint();
   const [rows, setRows] = useState<SyncQuarantineRow[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [actingId, setActingId] = useState<string | null>(null);
-  const [showRetryAllDialog, setShowRetryAllDialog] = useState(false);
-  const [showDiscardAllDialog, setShowDiscardAllDialog] = useState(false);
-  const [isBatchRunning, setIsBatchRunning] = useState(false);
-  // 移动端行内二次确认：记录待确认的批量操作，4 秒未确认自动复位
-  const [confirmingBatch, setConfirmingBatch] = useState<"retryAll" | "discardAll" | null>(null);
-
-  useEffect(() => {
-    if (!confirmingBatch) return;
-    const timer = window.setTimeout(() => setConfirmingBatch(null), 4000);
-    return () => window.clearTimeout(timer);
-  }, [confirmingBatch]);
+  const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const { actingId, batchSize, processed } = useQuarantineActivity();
+  const isBatchRunning = batchSize > 0;
+  const [batch, setBatch] = useState<Batch | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const refreshId = React.useRef(0);
 
   const tRef = React.useRef(t);
   tRef.current = t;
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    try {
-      const list = await DataGovernanceApi.listQuarantine(500, 0);
-      setRows(list);
-    } catch (e: unknown) {
-      showGlobalNotification(
-        "error",
-        tRef.current("data:governance.quarantine_load_failed", { error: formatQuarantineError(e, tRef.current) }),
-      );
-    } finally {
-      setLoading(false);
+  const invalidateList = useCallback((error: unknown) => {
+    // A failed read may follow a successful write. Old targets are no longer actionable.
+    setBatch(null);
+    setRows([]);
+    setHasMore(false);
+    setLoadFailed(true);
+    // Only surface a specific permission message when the generic retry cannot help.
+    const detail = formatQuarantineError(error, tRef.current, "");
+    if (detail) {
+      showGlobalNotification("error", tRef.current("data:governance.quarantine_load_failed", { error: detail }));
     }
   }, []);
 
+  const refresh = useCallback(async () => {
+    const current = ++refreshId.current;
+    setBatch(null);
+    setLoading(true);
+    try {
+      const list = await DataGovernanceApi.listQuarantine(501, 0);
+      if (current !== refreshId.current) return;
+      setLoadFailed(false);
+      setHasMore(list.length > 500);
+      setRows(list.slice(0, 500));
+    } catch (e: unknown) {
+      if (current === refreshId.current) invalidateList(e);
+    } finally {
+      if (current === refreshId.current) setLoading(false);
+    }
+  }, [invalidateList]);
+
   useRefreshOnReturn(refresh);
+
+  // 结束后由当前可见的面板重读，关闭过的旧窗口不再发起读请求。
+  React.useLayoutEffect(() => useQuarantineActivity.subscribe((next, previous) => {
+    if ((previous.actingId || previous.batchSize) && !next.actingId && !next.batchSize) void refresh();
+  }), [refresh]);
 
   useEffect(() => {
     void refresh();
@@ -92,7 +119,9 @@ export const SyncQuarantinePanel: React.FC<{
   const handleRetry = useCallback(
     async (row: SyncQuarantineRow) => {
       const key = rowKey(row);
-      setActingId(key);
+      const activity = useQuarantineActivity.getState();
+      if (activity.actingId || activity.batchSize || loading) return;
+      useQuarantineActivity.setState({ actingId: key });
       try {
         const cleared = await DataGovernanceApi.retryQuarantine(
           row.database_name,
@@ -104,263 +133,260 @@ export const SyncQuarantinePanel: React.FC<{
             ? t("data:governance.quarantine_retry_success")
             : t("data:governance.quarantine_retry_still_failing"),
         );
-        await refresh();
       } catch (e: unknown) {
         showGlobalNotification(
           "error",
           t("data:governance.quarantine_retry_failed", { error: formatQuarantineError(e, t) }),
         );
       } finally {
-        setActingId(null);
+        useQuarantineActivity.setState({ actingId: null });
       }
     },
-    [refresh, t],
+    [loading, t],
   );
 
-  const handleDiscard = useCallback(
-    async (row: SyncQuarantineRow) => {
-      const key = rowKey(row);
-      setActingId(key);
-      try {
-        const discarded = await DataGovernanceApi.discardQuarantine(
-          row.database_name,
-          row.id,
-        );
-        showGlobalNotification(
-          discarded ? "success" : "info",
-          discarded
-            ? t("data:governance.quarantine_discard_success")
-            : t("data:governance.quarantine_not_found"),
-        );
-        await refresh();
-      } catch (e: unknown) {
-        showGlobalNotification(
-          "error",
-          t("data:governance.quarantine_discard_failed", { error: formatQuarantineError(e, t) }),
-        );
-      } finally {
-        setActingId(null);
+  // Page results are bounded. Fetch the rest only when the user requests the entire scope.
+  const prepareBatch = async (action: BatchAction, scope: "page" | "all") => {
+    if (scope === "page" || !hasMore) {
+      setBatch({ action, scope, targets: rows });
+      return;
+    }
+    const current = ++refreshId.current;
+    setLoading(true);
+    try {
+      const all: SyncQuarantineRow[] = [];
+      for (;;) {
+        const next = await DataGovernanceApi.listQuarantine(500, all.length);
+        if (current !== refreshId.current) return;
+        all.push(...next);
+        if (next.length < 500) break;
       }
-    },
-    [refresh, t],
-  );
-
-  const handleRetryAll = useCallback(async () => {
-    if (isBatchRunning || rows.length === 0) return;
-    setIsBatchRunning(true);
-    try {
-      const result = await DataGovernanceApi.retryAllQuarantine();
-      const msg = t("data:governance.quarantine_retry_all_success", {
-        success: result.success,
-        failed: result.failed,
-      });
-      showGlobalNotification(result.failed > 0 ? "warning" : "success", msg);
-      await refresh();
-    } catch (e: unknown) {
-      showGlobalNotification(
-        "error",
-        t("data:governance.quarantine_retry_all_failed", { error: formatQuarantineError(e, t) }),
-      );
+      const unique = new Map(all.map(row => [rowKey(row), row]));
+      if (unique.size === 0) await refresh();
+      else setBatch({ action, scope, targets: [...unique.values()] });
+    } catch (e) {
+      if (current === refreshId.current) invalidateList(e);
     } finally {
-      setIsBatchRunning(false);
-      setShowRetryAllDialog(false);
+      if (current === refreshId.current) setLoading(false);
     }
-  }, [isBatchRunning, rows.length, refresh, t]);
+  };
 
-  const handleDiscardAll = useCallback(async () => {
-    if (isBatchRunning || rows.length === 0) return;
-    setIsBatchRunning(true);
+  const handleBatch = async () => {
+    const activity = useQuarantineActivity.getState();
+    if (activity.actingId || activity.batchSize || loading || !batch?.targets.length) return;
+    const apply = batch.action === "retry" ? DataGovernanceApi.retryQuarantine : DataGovernanceApi.discardQuarantine;
+    useQuarantineActivity.setState({ batchSize: batch.targets.length, processed: 0 });
+    let success = 0;
     try {
-      const result = await DataGovernanceApi.discardAllQuarantine();
-      showGlobalNotification(
-        "success",
-        t("data:governance.quarantine_discard_all_success", { count: result.success }),
-      );
-      await refresh();
-    } catch (e: unknown) {
-      showGlobalNotification(
-        "error",
-        t("data:governance.quarantine_discard_all_failed", { error: formatQuarantineError(e, t) }),
-      );
+      // The unscoped host commands would include records added after confirmation.
+      for (const row of batch.targets) {
+        if (await apply(row.database_name, row.id)) success++;
+        useQuarantineActivity.setState(state => ({ processed: state.processed + 1 }));
+      }
+      if (batch.scope === "single") {
+        showGlobalNotification(
+          success ? "success" : "info",
+          t(success ? "data:governance.quarantine_discard_success" : "data:governance.quarantine_not_found"),
+        );
+      } else if (batch.action === "retry") {
+        const failed = batch.targets.length - success;
+        showGlobalNotification(failed ? "warning" : "success", t("data:governance.quarantine_retry_all_success", { success, failed }));
+      } else {
+        showGlobalNotification("success", t("data:governance.quarantine_discard_all_success", { count: success }));
+      }
+    } catch (e) {
+      const key = batch.action === "retry"
+        ? "data:governance.quarantine_retry_all_failed"
+        : batch.scope === "single"
+          ? "data:governance.quarantine_discard_failed"
+          : "data:governance.quarantine_discard_all_failed";
+      showGlobalNotification("error", t(key, { count: success, error: formatQuarantineError(e, t) }));
     } finally {
-      setIsBatchRunning(false);
-      setShowDiscardAllDialog(false);
+      setBatch(null);
+      useQuarantineActivity.setState({ batchSize: 0, processed: 0 });
     }
-  }, [isBatchRunning, rows.length, refresh, t]);
+  };
+
+  const batchDisabled = isBatchRunning || loading || !!actingId;
+  const single = batch?.scope === "single" ? batch.targets[0] : null;
+  const retrying = batch?.action === "retry";
+  const pageOnly = batch?.scope === "page";
+
+  // Keep a progress update from rerendering up to 1,000 row controls.
+  const rowElements = React.useMemo(() => rows.map((row) => {
+    const key = rowKey(row);
+    const busy = actingId === key;
+    return (
+      <div
+        key={key}
+        className="rounded-lg border border-border/50 p-3 space-y-2"
+      >
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0">
+            <div className="text-sm font-mono break-all">
+              <span className="text-muted-foreground">
+                {row.database_name}
+              </span>
+              <span className="mx-1 text-muted-foreground">·</span>
+              <span>{row.table_name}</span>
+              <span className="mx-1 text-muted-foreground">·</span>
+              <span className="font-semibold">{row.record_id}</span>
+            </div>
+            <div className="mt-1 text-xs text-muted-foreground">
+              {row.operation} · {row.source_device_id}#{row.source_seq} ·{" "}
+              {t("data:governance.quarantine_attempts", { count: row.attempts })}
+            </div>
+          </div>
+          <div className="flex gap-2">
+            <DsButton
+              variant="outline"
+              size="sm"
+              onClick={() => handleRetry(row)}
+              disabled={busy}
+              className="h-7 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
+            >
+              {busy ? (
+                <CircleNotch size={13} className="mr-1 animate-spin" />
+              ) : (
+                <ArrowClockwise size={13} className="mr-1" />
+              )}
+              {t("common:actions.retry")}
+            </DsButton>
+            <DsButton
+              variant="outline"
+              size="sm"
+              onClick={() => setBatch({ action: "discard", scope: "single", targets: [row] })}
+              disabled={busy}
+              className="h-7 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11 text-destructive hover:text-destructive"
+            >
+              <Trash size={13} className="mr-1" />
+              {t("data:governance.quarantine_discard")}
+            </DsButton>
+          </div>
+        </div>
+        <div className="rounded-md bg-muted/40 p-2 text-xs text-destructive/90 break-words">
+          {row.error}
+        </div>
+        {row.payload_json && (
+          <details className="text-xs">
+            <summary className="cursor-pointer text-muted-foreground [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:inline-flex [@media(pointer:coarse)]:items-center">
+              {t("data:governance.quarantine_payload_label")}
+            </summary>
+            <CustomScrollArea orientation="both" className="mt-2 h-48 rounded-md bg-muted/40" viewportClassName="p-2">
+              <pre className="text-xs leading-5">{formatPayload(row.payload_json)}</pre>
+            </CustomScrollArea>
+          </details>
+        )}
+      </div>
+    );
+  }), [rows, actingId, t, handleRetry]);
 
   return (
     <section className="min-w-0">
       <GroupTitle
         title={
           <span className="tabular-nums">
-            {t("data:governance.quarantine_title", { count: rows.length })}
+            {loadFailed || (loading && !rows.length)
+              ? t("data:governance.quarantine_heading")
+              : t("data:governance.quarantine_title", { count: rows.length })}
+            {hasMore && " +"}
           </span>
         }
         description={t("data:governance.quarantine_description")}
-        actions={
-          <>
-            {rows.length > 0 && (
-              <>
-                <DsButton
-                  variant={isSmallScreen && confirmingBatch === "retryAll" ? "primary" : "outline"}
-                  size="sm"
-                  onClick={() => {
-                    if (!isSmallScreen) {
-                      setShowRetryAllDialog(true);
-                      return;
-                    }
-                    // 移动端两段式行内确认（P2-12）
-                    if (confirmingBatch === "retryAll") {
-                      setConfirmingBatch(null);
-                      void handleRetryAll();
-                    } else {
-                      setConfirmingBatch("retryAll");
-                    }
-                  }}
-                  disabled={isBatchRunning || loading}
-                  className="h-8 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
-                >
-                  {isBatchRunning ? (
-                    <CircleNotch size={14} className="mr-1 animate-spin" />
-                  ) : (
-                    <ArrowClockwise size={14} className="mr-1" />
-                  )}
-                  {isSmallScreen && confirmingBatch === "retryAll"
-                    ? t("common:actions.retry")
-                    : t("data:governance.quarantine_retry_all")}
-                </DsButton>
-                <DsButton
-                  variant={isSmallScreen && confirmingBatch === "discardAll" ? "danger" : "ghost"}
-                  size="sm"
-                  onClick={() => {
-                    if (!isSmallScreen) {
-                      setShowDiscardAllDialog(true);
-                      return;
-                    }
-                    if (confirmingBatch === "discardAll") {
-                      setConfirmingBatch(null);
-                      void handleDiscardAll();
-                    } else {
-                      setConfirmingBatch("discardAll");
-                    }
-                  }}
-                  disabled={isBatchRunning || loading}
-                  className={isSmallScreen && confirmingBatch === "discardAll"
-                    ? "h-8 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
-                    : "h-8 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11 text-destructive hover:text-destructive"}
-                >
-                  <Trash size={14} className="mr-1" />
-                  {isSmallScreen && confirmingBatch === "discardAll"
-                    ? t("data:governance.quarantine_discard_all_confirm")
-                    : t("data:governance.quarantine_discard_all")}
-                </DsButton>
-              </>
+        actions={rows.length > 0 && (
+          <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:justify-end">
+            {hasMore && (
+              <DsButton
+                variant="outline"
+                size="sm"
+                onClick={() => void prepareBatch("retry", "page")}
+                disabled={batchDisabled}
+                className="h-8 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
+              >
+                {t("data:governance.quarantine_retry_page")}
+              </DsButton>
             )}
-          </>
-        }
-      />
-      <div className="rounded-2xl bg-muted p-4 space-y-3">
-        {rows.length === 0 && !loading && (
-          <div className="text-sm text-muted-foreground flex items-center gap-2 py-4">
-            <CheckCircle size={16} className="text-success" />
-            {t("data:governance.quarantine_empty")}
+            <DsButton
+              variant="outline"
+              size="sm"
+              onClick={() => void prepareBatch("retry", "all")}
+              disabled={batchDisabled}
+              className="h-8 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
+            >
+              <ArrowClockwise size={14} className="mr-1" />
+              {t("data:governance.quarantine_retry_all")}
+            </DsButton>
+            {hasMore && (
+              <DsButton
+                variant="ghost"
+                size="sm"
+                onClick={() => void prepareBatch("discard", "page")}
+                disabled={batchDisabled}
+                className="h-8 text-xs text-destructive max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
+              >
+                {t("data:governance.quarantine_discard_page")}
+              </DsButton>
+            )}
+            <DsButton
+              variant="ghost"
+              size="sm"
+              onClick={() => void prepareBatch("discard", "all")}
+              disabled={batchDisabled}
+              className="h-8 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11 text-destructive hover:text-destructive"
+            >
+              <Trash size={14} className="mr-1" />
+              {t("data:governance.quarantine_discard_all")}
+            </DsButton>
           </div>
         )}
-        {rows.map((row) => {
-          const key = rowKey(row);
-          const busy = actingId === key;
-          return (
-            <div
-              key={key}
-              className="rounded-lg border border-border/50 p-3 space-y-2"
-            >
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                <div className="min-w-0">
-                  <div className="text-sm font-mono break-all">
-                    <span className="text-muted-foreground">
-                      {row.database_name}
-                    </span>
-                    <span className="mx-1 text-muted-foreground">·</span>
-                    <span>{row.table_name}</span>
-                    <span className="mx-1 text-muted-foreground">·</span>
-                    <span className="font-semibold">{row.record_id}</span>
-                  </div>
-                  <div className="mt-1 text-xs text-muted-foreground">
-                    {row.operation} · {row.source_device_id}#{row.source_seq} ·{" "}
-                    {t("data:governance.quarantine_attempts", { count: row.attempts })}
-                  </div>
-                </div>
-                <div className="flex gap-2">
-                  <DsButton
-                    variant="outline"
-                    size="sm"
-                    onClick={() => handleRetry(row)}
-                    disabled={busy || loading}
-                    className="h-7 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
-                  >
-                    {busy ? (
-                      <CircleNotch size={13} className="mr-1 animate-spin" />
-                    ) : (
-                      <ArrowClockwise size={13} className="mr-1" />
-                    )}
-                    {t("common:actions.retry")}
-                  </DsButton>
-                  <DsButton
-                    variant="outline"
-                    size="sm"
-                    onClick={() => handleDiscard(row)}
-                    disabled={busy || loading}
-                    className="h-7 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11 text-destructive hover:text-destructive"
-                  >
-                    <Trash size={13} className="mr-1" />
-                    {t("data:governance.quarantine_discard")}
-                  </DsButton>
-                </div>
-              </div>
-              <div className="rounded-md bg-muted/40 p-2 text-xs text-destructive/90 break-words">
-                {row.error}
-              </div>
-              {row.payload_json && (
-                <details className="text-xs">
-                  <summary className="cursor-pointer text-muted-foreground [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:inline-flex [@media(pointer:coarse)]:items-center">
-                    {t("data:governance.quarantine_payload_label")}
-                  </summary>
-                  <CustomScrollArea orientation="both" className="mt-2 h-48 rounded-md bg-muted/40" viewportClassName="p-2">
-                    <pre className="text-xs leading-5">{formatPayload(row.payload_json)}</pre>
-                  </CustomScrollArea>
-                </details>
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      {/* 批量重试确认对话框（仅桌面；移动端用按钮两段式行内确认） */}
-      <DsAlertDialog
-        open={!isSmallScreen && showRetryAllDialog}
-        onOpenChange={(open) => { if (!open) setShowRetryAllDialog(false); }}
-        title={t("data:governance.quarantine_retry_all_confirm_title")}
-        description={t("data:governance.quarantine_retry_all_confirm_desc", { count: rows.length })}
-        confirmText={t("common:actions.retry")}
-        cancelText={t("common:actions.cancel")}
-        confirmVariant="primary"
-        onConfirm={handleRetryAll}
-        loading={isBatchRunning}
-        disabled={isBatchRunning}
       />
+      {isBatchRunning && !batch && (
+        <p role="status" className="pb-2 text-sm text-muted-foreground">
+          {t("data:governance.quarantine_discard_progress", { processed, count: batchSize })}
+        </p>
+      )}
+      <fieldset aria-busy={batchDisabled} disabled={batchDisabled} className="min-w-0 rounded-2xl bg-muted p-4 space-y-3">
+        {loadFailed ? (
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <p role="alert" className="flex min-w-0 flex-1 basis-52 items-start gap-2 text-foreground">
+              <Warning size={20} weight="duotone" className="shrink-0 text-warning" aria-hidden />
+              {t("data:governance.quarantine_read_error")}
+            </p>
+            <DsButton variant="outline" size="sm" onClick={() => void refresh()} disabled={loading}>
+              <ArrowClockwise size={14} className={loading ? "mr-1 motion-safe:animate-spin" : "mr-1"} aria-hidden />
+              {t("data:governance.quarantine_reload")}
+            </DsButton>
+          </div>
+        ) : rows.length === 0 && (loading ? (
+          <div className="h-12 rounded-lg bg-muted-foreground/10 motion-safe:animate-pulse" aria-hidden />
+        ) : (
+          <div className="text-sm text-muted-foreground flex items-center gap-2 py-4">
+            <CheckCircle size={16} aria-hidden />
+            {t("data:governance.quarantine_empty")}
+          </div>
+        ))}
+        {rowElements}
+      </fieldset>
 
-      {/* 批量清除确认对话框（仅桌面；移动端用按钮两段式行内确认） */}
       <DsAlertDialog
-        open={!isSmallScreen && showDiscardAllDialog}
-        onOpenChange={(open) => { if (!open) setShowDiscardAllDialog(false); }}
-        title={t("data:governance.quarantine_discard_all_confirm_title")}
-        description={t("data:governance.quarantine_discard_all_confirm_desc", { count: rows.length })}
-        confirmText={t("data:governance.quarantine_discard_all_confirm")}
+        open={!!batch}
+        onOpenChange={(open) => { if (!open && !isBatchRunning) setBatch(null); }}
+        title={single ? t("data:governance.quarantine_discard_confirm_title") : retrying
+          ? t(pageOnly ? "data:governance.quarantine_retry_page" : "data:governance.quarantine_retry_all_confirm_title")
+          : t(pageOnly ? "data:governance.quarantine_discard_page" : "data:governance.quarantine_discard_all_confirm_title")}
+        description={isBatchRunning
+          ? t("data:governance.quarantine_discard_progress", { processed, count: batch?.targets.length })
+          : single ? t("data:governance.quarantine_discard_confirm_desc", {
+              record: [single.database_name, single.table_name, single.record_id].join(" · "),
+            })
+          : t(retrying ? "data:governance.quarantine_retry_all_confirm_desc" : "data:governance.quarantine_discard_all_confirm_desc",
+            { count: batch?.targets.length })}
+        confirmText={t(retrying ? "common:actions.retry" : single ? "data:governance.quarantine_discard" : "data:governance.quarantine_discard_all_confirm")}
         cancelText={t("common:actions.cancel")}
-        confirmVariant="danger"
-        onConfirm={handleDiscardAll}
+        confirmVariant={retrying ? "primary" : "danger"}
+        onConfirm={handleBatch}
         loading={isBatchRunning}
-        disabled={isBatchRunning}
+        disabled={batchDisabled}
       />
     </section>
   );

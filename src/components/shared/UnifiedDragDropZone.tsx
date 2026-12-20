@@ -1,3 +1,4 @@
+import { acceptBrowserDrop } from '@/shared/browserFileDrop';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
@@ -571,7 +572,7 @@ export const UnifiedDragDropZone: React.FC<UnifiedDragDropZoneProps> = ({
             case 'drop':
               updateDragState(false);
               markNativeDrop();
-              if (isPointInsideDropZone(payload.position) && payload.paths?.length) {
+              if (isPointInsideDropZone(payload.position) && payload.paths?.length && acceptBrowserDrop()) {
                 void processFilePaths(payload.paths, payload.entries);
               }
               break;
@@ -596,7 +597,7 @@ export const UnifiedDragDropZone: React.FC<UnifiedDragDropZoneProps> = ({
             const paths = event?.payload?.paths;
             updateDragState(false);
             markNativeDrop();
-            if (paths?.length) void processFilePaths(paths, event?.payload?.entries);
+            if (paths?.length && acceptBrowserDrop()) void processFilePaths(paths, event?.payload?.entries);
           }),
         );
         unlisteners.push(

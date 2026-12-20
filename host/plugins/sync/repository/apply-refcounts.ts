@@ -54,7 +54,8 @@ export function changesAffectRefCounts(db: SqlExecutor, changes: ReadonlyArray<P
     if (seen.has(table)) continue;
     seen.add(table);
     if (table === 'resources' || table === 'blobs') return true;
-    for (const column of ['resource_id', 'blob_hash', 'compressed_blob_hash', 'image_blob_hash', 'preview_json', 'images_json', 'descriptor_json']) {
+    for (const column of ['resource_id', 'blob_hash', 'compressed_blob_hash', 'image_blob_hash', 'preview_json', 'images_json',
+      'descriptor_json', 'user_answer', 'document_json', 'import_state_json']) {
       if (tableHasColumn(db, table, column)) return true;
     }
   }
@@ -77,11 +78,17 @@ export function userTablesWithColumn(db: SqlExecutor, columnName: string): strin
   return tables.filter(table => tableHasColumn(db, table, columnName));
 }
 
+/** Search units are rebuilt from their source and can appear while a
+ * confirmation is open. They are not another owner of the source body.
+ * Their separate image_blob_hash references are still counted below. */
+export function resourceOwnerTables(db: SqlExecutor): string[] {
+  return userTablesWithColumn(db, 'resource_id').filter(table => table !== 'resources' && table !== 'vfs_index_units');
+}
+
 function recomputeResourceRefCounts(db: SqlExecutor): void {
   if (!tableHasColumn(db, 'resources', 'ref_count')) return;
   const subqueries: string[] = [];
-  for (const table of userTablesWithColumn(db, 'resource_id')) {
-    if (table === 'resources') continue;
+  for (const table of resourceOwnerTables(db)) {
     const ident = quoteIdentifier(table);
     const deletedFilter = tableHasColumn(db, table, 'deleted_at') ? ' AND deleted_at IS NULL' : '';
     subqueries.push(`SELECT resource_id AS resource_id FROM ${ident} WHERE resource_id IS NOT NULL${deletedFilter}`);
@@ -114,8 +121,7 @@ function recomputeResourceRefCounts(db: SqlExecutor): void {
   }
 }
 
-export function recomputeBlobRefCounts(db: SqlExecutor): void {
-  if (!tableHasColumn(db, 'blobs', 'ref_count')) return;
+function blobReferenceQueries(db: SqlExecutor): string[] {
   const subqueries: string[] = [];
   if (tableHasColumn(db, 'files', 'blob_hash')) {
     subqueries.push('SELECT blob_hash AS blob_hash FROM files WHERE blob_hash IS NOT NULL');
@@ -134,37 +140,36 @@ export function recomputeBlobRefCounts(db: SqlExecutor): void {
   }
   // JSON 内嵌 blob 引用必须参与重算，否则仅存在于 JSON 的图片会被清零并
   // 被启动清扫物理删除。json_valid 守卫让非法 JSON 行按无引用处理。
-  if (tableHasColumn(db, 'files', 'preview_json')) {
-    subqueries.push(`SELECT json_extract(page.value, '$.blob_hash') AS blob_hash
-       FROM files, json_each(files.preview_json, '$.pages') AS page
-       WHERE files.preview_json IS NOT NULL
-         AND json_valid(files.preview_json)
-         AND json_extract(page.value, '$.blob_hash') IS NOT NULL
-         AND json_extract(page.value, '$.blob_hash') <> ''`);
-    subqueries.push(`SELECT json_extract(page.value, '$.compressed_blob_hash') AS blob_hash
-       FROM files, json_each(files.preview_json, '$.pages') AS page
-       WHERE files.preview_json IS NOT NULL
-         AND json_valid(files.preview_json)
-         AND json_extract(page.value, '$.compressed_blob_hash') IS NOT NULL
-         AND json_extract(page.value, '$.compressed_blob_hash') <> ''
-         AND json_extract(page.value, '$.compressed_blob_hash')
-             IS NOT json_extract(page.value, '$.blob_hash')`);
-  }
-  if (tableHasColumn(db, 'exam_sheets', 'preview_json')) {
-    subqueries.push(`SELECT json_extract(page.value, '$.blob_hash') AS blob_hash
-       FROM exam_sheets, json_each(exam_sheets.preview_json, '$.pages') AS page
-       WHERE exam_sheets.preview_json IS NOT NULL
-         AND json_valid(exam_sheets.preview_json)
-         AND json_extract(page.value, '$.blob_hash') IS NOT NULL
-         AND json_extract(page.value, '$.blob_hash') <> ''`);
+  for (const table of ['files', 'exam_sheets']) {
+    if (!tableHasColumn(db, table, 'preview_json')) continue;
+    // TS writes camelCase. Older snapshots can have snake_case or a serde
+    // field-order sequence. Count one reference per distinct image on each
+    // page, including when compression reuses the original image.
+    const doc = 'CASE WHEN json_valid(owner.preview_json) THEN owner.preview_json END';
+    const ownerKey = tableHasColumn(db, table, 'id') ? 'id' : 'rowid';
+    subqueries.push(`SELECT lower(ref.value) AS blob_hash
+       FROM ${quoteIdentifier(table)} AS owner,
+            json_each(${doc}, CASE json_type(${doc}) WHEN 'array' THEN '$[0]' ELSE '$.pages' END) AS page,
+            json_each(CASE WHEN page.type IN ('object', 'array') THEN page.value END) AS ref
+       WHERE ref.type = 'text' AND ref.value <> ''
+         AND (ref.key IN ('blobHash','blob_hash','compressedBlobHash','compressed_blob_hash')
+              OR (page.type = 'array' AND ref.key IN (1, 5)))
+       GROUP BY owner.${ownerKey}, page.key, lower(ref.value)`);
   }
   if (tableHasColumn(db, 'questions', 'images_json')) {
-    subqueries.push(`SELECT json_extract(img.value, '$.hash') AS blob_hash
-       FROM questions, json_each(questions.images_json) AS img
-       WHERE questions.images_json IS NOT NULL
-         AND json_valid(questions.images_json)
-         AND json_extract(img.value, '$.hash') IS NOT NULL
-         AND json_extract(img.value, '$.hash') <> ''`);
+    subqueries.push(`SELECT ref.value AS blob_hash
+       FROM questions, json_tree(CASE WHEN json_valid(images_json) THEN images_json END) AS ref
+       WHERE ref.key = 'hash' AND ref.type = 'text' AND ref.value <> ''`);
+  }
+  // Each attempt is an independent reference. Replacing today's answer must
+  // not make an earlier submission or review image eligible for cleanup.
+  for (const table of ['questions', 'answer_submissions', 'review_history']) {
+    if (!tableHasColumn(db, table, 'user_answer')) continue;
+    const answer = 'CASE WHEN json_valid(user_answer) THEN user_answer END';
+    subqueries.push(`SELECT lower(ref.value) AS blob_hash
+       FROM ${quoteIdentifier(table)}, json_tree(${answer}, '$.images') AS ref
+       WHERE json_extract(${answer}, '$.type') = 'image_answer'
+         AND ref.key = 'hash' AND ref.type = 'text' AND ref.value <> ''`);
   }
   if (tableHasColumn(db, 'qbank_materials', 'images_json')) {
     subqueries.push(`SELECT ref.value AS blob_hash
@@ -206,12 +211,50 @@ export function recomputeBlobRefCounts(db: SqlExecutor): void {
   for (const table of ['qbank_papers', 'qbank_practice_drafts', 'qbank_practice_attempts']) {
     if (!tableHasColumn(db, table, 'document_json')) continue;
     const ident = quoteIdentifier(table);
-    subqueries.push(`SELECT ref.value AS blob_hash FROM ${ident},json_tree(document_json) ref
-       WHERE json_valid(document_json) AND ref.key='hash' AND ref.type='text' AND ref.value<>''`);
-    subqueries.push(`SELECT ref.value AS blob_hash FROM ${ident},json_each(document_json,'$.answers') a,
-       json_tree(CASE WHEN json_valid(a.value) THEN a.value ELSE '{}' END) ref
-       WHERE ref.key='hash' AND ref.type='text' AND ref.value<>''`);
+    const doc = 'CASE WHEN json_valid(document_json) THEN document_json END';
+    subqueries.push(`SELECT ref.value AS blob_hash FROM ${ident}, json_tree(${doc}) ref
+       WHERE ref.key IN ('hash','blob_hash','blobHash') AND ref.type='text' AND ref.value<>''`);
+    const answer = "CASE WHEN a.type='text' AND json_valid(a.value) THEN a.value END";
+    subqueries.push(`SELECT lower(ref.value) AS blob_hash FROM ${ident},json_each(${doc},'$.answers') a,
+       json_tree(${answer}, '$.images') ref
+       WHERE COALESCE(json_extract(${answer}, '$.type'), 'image_answer') = 'image_answer'
+         AND json_type(${answer}, '$.images') = 'array'
+         AND ref.key='hash' AND ref.type='text' AND ref.value<>''`);
   }
+  return subqueries;
+}
+
+/** Check the actual owners, including historical answers. A sender's
+ * ref_count describes only that sender, and may predate the other writes in
+ * this transaction. This also works when the catalog row is already gone. */
+export function liveBlobReferences(db: SqlExecutor, hashes: readonly string[]): Set<string> {
+  const live = new Set<string>();
+  if (hashes.length === 0) return live;
+  const sources = blobReferenceQueries(db);
+  if (!sources.length) return live;
+  for (const row of db.iterate<{ blob_hash: string }>(
+    `SELECT DISTINCT blob_hash FROM (${sources.join(' UNION ALL ')})
+       WHERE blob_hash IN (SELECT value FROM json_each(?1))`, [JSON.stringify(hashes)],
+  )) {
+    live.add(row.blob_hash);
+  }
+  return live;
+}
+
+/** orderedChangesForApply places all blob owners before blob deletions.
+ * Inspect the applied rows once, at the point the first blob is released. */
+export function withBlobDeleteGuard(
+  db: SqlExecutor, changes: readonly EngineChange[], context: ApplyContext,
+): ApplyContext {
+  const hashes = changes.filter(c => c.table_name === 'blobs' && c.operation === 'Delete').map(c => c.record_id);
+  if (!hashes.length) return context;
+  let live: Set<string> | undefined;
+  return { ...context, blobInUse: hash => (live ??= liveBlobReferences(db, hashes)).has(hash) };
+}
+
+export function recomputeBlobRefCounts(db: SqlExecutor): void {
+  if (!tableHasColumn(db, 'blobs', 'ref_count')) return;
+  const subqueries = blobReferenceQueries(db);
   try {
     if (subqueries.length === 0) {
       db.run('UPDATE blobs SET ref_count = 0 WHERE ref_count IS NOT 0');

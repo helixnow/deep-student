@@ -7,7 +7,7 @@ import { launchApp, waitForIpcIdle, type LaunchedApp } from '../support/app.ts';
 import { collectHealth, describeFailures } from '../support/diagnostics.ts';
 import { promptText, REPLY_TEXT, startFakeLlm, type FakeLlm } from '../support/fake-llm.ts';
 import { passFirstRun, waitForBridge } from '../support/onboarding.ts';
-import { navigateSettingsTab } from '../support/renderer.ts';
+import { clickDock, focusChat, navigateSettingsTab } from '../support/renderer.ts';
 
 const API_KEY = 'sk-smoke-ui';
 const MESSAGE = '你好，UI 配置的模型';
@@ -25,6 +25,7 @@ test.describe.serial('② model configured from Settings', () => {
     await waitForBridge(app.page);
     await app.call('plugin:host|status', {}, 90_000);
     await passFirstRun(app.page);
+    await focusChat(app.page);
   });
   test.afterAll(async () => {
     await app?.close();
@@ -33,7 +34,7 @@ test.describe.serial('② model configured from Settings', () => {
 
   test('a vendor and its discovered model are added from Settings › 模型服务', async () => {
     const { page } = app;
-    await page.getByTestId('wb-dock-item-settings').click();
+    await clickDock(page, 'wb-dock-item-settings');
     await expect(focused(page).locator('[data-wb-settings-active-tab]').first()).toBeVisible();
     const addVendor = focused(page).getByRole('button', { name: '添加供应商' }).first();
     await expect.poll(async () => {
@@ -51,9 +52,11 @@ test.describe.serial('② model configured from Settings', () => {
     await modal.getByRole('button', { name: '保存' }).click();
     await expect(focused(page).getByText(llm.baseUrl)).toBeVisible();
 
-    // The first button opens the discovery panel, the one inside it queries the vendor.
-    await focused(page).getByRole('button', { name: '获取模型列表' }).first().click();
-    await focused(page).getByRole('button', { name: '获取模型列表' }).last().click();
+    await focused(page).getByRole('button', { name: '从供应商导入', exact: true }).click();
+    const fetchModels = focused(page).getByRole('button', { name: '获取模型列表', exact: true });
+    await expect(fetchModels).toBeVisible();
+    expect(llm.requests.some((r) => r.path.endsWith('/models'))).toBe(false);
+    await fetchModels.click();
     await focused(page).getByRole('button', { name: /全部添加 \(1\)/ }).click();
     await expect.poll(async () => (await app.call<Array<{ model: string }>>('get_model_profiles')).some((p) => p.model === 'fake-chat')).toBe(true);
     expect(llm.requests.filter((r) => r.path.endsWith('/models')).map((r) => r.authorization)).toEqual([`Bearer ${API_KEY}`]);
@@ -64,9 +67,12 @@ test.describe.serial('② model configured from Settings', () => {
     const { page } = app;
     await app.mark('settings-chat');
     await focused(page).locator('.wb-traffic-close').click();
-    await page.getByTestId('wb-dock-item-chat').click();
-    await page.getByTestId('input-bar-v2-textarea').first().fill(MESSAGE);
-    await page.getByTestId('btn-send').first().click();
+    // Closing Settings restores the previous window asynchronously. A dock click here
+    // would minimise Chat if the focus transition completes during the click.
+    const input = focused(page).getByTestId('input-bar-v2-textarea');
+    await expect(input).toBeVisible();
+    await input.fill(MESSAGE);
+    await focused(page).getByTestId('btn-send').click();
     await expect(page.getByText(REPLY_TEXT)).toBeVisible();
     const chat = llm.streamRequests();
     expect(chat).toHaveLength(1);

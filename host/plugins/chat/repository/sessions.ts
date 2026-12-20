@@ -162,15 +162,26 @@ export function getSession(db: SqlExecutor, id: string): ChatSession | null {
   });
 }
 
-export function updateSession(db: SqlExecutor, s: ChatSession, log?: ChatLogger): void {
+export function updateSession(db: SqlExecutor, s: ChatSession, log?: ChatLogger, restoredFromTrash = false): void {
   log?.debug(`[ChatV2::Repo] Updating session: ${s.id}`);
   databaseOperation(() => {
+    // Keep the exact user action on this UPDATE, even across a restart or
+    // another title edit. Legacy databases may not have a field journal.
+    const before = restoredFromTrash && s.persistStatus === 'active' && hasChangeLogTable(db)
+      && db.all<{ name: string }>('PRAGMA table_info(__change_log)').some(row => row.name === 'field_deltas_json')
+      ? db.pluck<string>('SELECT CAST(COALESCE(MAX(id),0) AS TEXT) FROM __change_log') : undefined;
     const result = db.run(`UPDATE chat_v2_sessions SET mode = ?2, title = ?3, description = ?4,
       summary_hash = ?5, persist_status = ?6, updated_at = ?7, metadata_json = ?8,
       group_id = ?9, tags_hash = ?10, title_locked = ?11 WHERE id = ?1`,
     [s.id, s.mode, s.title ?? null, s.description ?? null, s.summaryHash ?? null, s.persistStatus,
       databaseTimestamp(s.updatedAt), s.metadata === undefined ? null : JSON.stringify(s.metadata), s.groupId ?? null, s.tagsHash ?? null, s.titleLocked]);
     if (!result.changes) throw new ChatV2Error('SessionNotFound', s.id);
+    if (before != null) {
+      db.run(`UPDATE __change_log SET field_deltas_json=?1
+        WHERE id>?2 AND table_name='chat_v2_sessions' AND record_id=?3 AND operation='UPDATE'
+          AND sync_version=0 AND field_deltas_json IS NULL`,
+      [JSON.stringify({ persist_status: { from: 'deleted', to: 'active' } }), before, s.id]);
+    }
   });
   log?.info(`[ChatV2::Repo] Session updated: ${s.id}`);
 }

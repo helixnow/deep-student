@@ -690,8 +690,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         el.setSelectionRange(pos, pos);
         takeOutlineCaret(targetId);
       });
-    } else {
-      setTimeout(() => setFocusedNodeId(targetId), 0);
     }
   }, [node.id, setFocusedNodeId, requestOutlineCaret, takeOutlineCaret]);
 
@@ -793,8 +791,8 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       } else if (store.canUndo()) {
         store.undo();
       }
-      requestOutlineCaret(node.id, caret);
-      setTimeout(() => setFocusedNodeId(node.id), 0);
+      // 结构撤销可能已移除本行。尊重历史快照的焦点，避免异步回跳到旧 ID。
+      if (storeApi.getState().focusedNodeId === node.id) requestOutlineCaret(node.id, caret);
       return;
     }
 
@@ -823,8 +821,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       clearOutlineGoalColumn();
       if (keymap === 'classic') {
         commitText();
-        const newId = addNode(node.id, 0);
-        if (newId) setTimeout(() => setFocusedNodeId(newId), 0);
+        addNode(node.id, 0);
       } else {
         enterNoteEditing();
       }
@@ -850,8 +847,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         return;
       }
       commitText();
-      const newId = addNode(node.id, 0);
-      if (newId) setTimeout(() => setFocusedNodeId(newId), 0);
+      addNode(node.id, 0);
       return;
     }
 
@@ -874,11 +870,9 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         }
         commitText(effectiveText);
         if (isRoot) {
-          const newId = addNode(node.id, 0);
-          setTimeout(() => setFocusedNodeId(newId), 0);
+          addNode(node.id, 0);
         } else if (parentId) {
-          const newId = addNode(parentId, indexInParent + 1);
-          setTimeout(() => setFocusedNodeId(newId), 0);
+          addNode(parentId, indexInParent + 1);
         }
         return;
       }
@@ -889,18 +883,19 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
           setLocalText(effectiveText);
         }
         commitText(effectiveText);
-        addNode(parentId, indexInParent);
-        setFocusedNodeId(node.id);
+        if (addNode(parentId, indexInParent)) {
+          storeApi.setState({ focusedNodeId: node.id, selection: [node.id], selectionAnchorId: node.id });
+        }
         return;
       }
 
+      const newId = splitNode(node.id, offset, effectiveText);
+      if (!newId) return;
       const leftText = effectiveText.slice(0, offset);
       localTextRef.current = leftText;
       setLocalText(leftText);
       skipNextBlurCommitRef.current = true;
       setIsEditing(false);
-      const newId = splitNode(node.id, offset, effectiveText);
-      if (!newId) return;
 
       if (offset === 0) {
         requestOutlineCaret(node.id, 0);
@@ -915,7 +910,6 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         });
       } else {
         requestOutlineCaret(newId, 0);
-        setTimeout(() => setFocusedNodeId(newId), 0);
       }
       return;
     }
@@ -966,7 +960,9 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
               continuityTargetId,
               e.key === 'Backspace' ? (targetNode.text || '').length : 0,
             );
-            setFocusedNodeId(continuityTargetId);
+            storeApi.setState({
+              focusedNodeId: continuityTargetId, selection: [continuityTargetId], selectionAnchorId: continuityTargetId,
+            });
           }
         }
         return;
@@ -1342,7 +1338,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     const capped = Math.min(Math.max(0, lvl), MAX_VISUAL_OUTLINE_LEVEL);
     return `calc(var(--mm-outline-base-pad, ${BASE_PADDING}px) + ${capped} * var(--mm-indent-width, ${LEVEL_INDENT}px)${extraPx > 0 ? ` + ${extraPx}px` : ''})`;
   };
-  const paddingLeftCss = calcIndentOffset(indentLevel);
+  const paddingLeftCss = calcIndentOffset(isCoarsePointer ? indentLevel - 1 : indentLevel);
   const isTaskNode = Boolean(node.style?.showCheckbox) || node.completed !== undefined;
   const collapsedDescendantCount =
     !isRoot && hasChildren && isCollapsed ? countDescendants(node) : 0;
@@ -1398,8 +1394,10 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       data-outline-node-id={node.id}
       className={cn(
         "outline-node-row group",
+        isCoarsePointer && !isRoot && "outline-touch-row",
         isFocused && "focused",
         isSelected && "selected",
+        isDropTarget && dropPosition === 'inside' && 'drop-inside',
         isSearchMatch && "search-match",
         isCurrentSearchMatch && "search-match-current",
         isRoot && "root",
@@ -1428,6 +1426,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
           <div
             className="drop-indicator"
             style={{
+              top: 0,
               left: calcIndentOffset(projectedLevel ?? level, 9)
             }}
           >
@@ -1470,7 +1469,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
             })}
           </span>
         )}
-        {!isRoot && !reciteMode && (
+        {!isRoot && !reciteMode && !isCoarsePointer && (
           <div className="w-[18px] h-[18px] -ml-[36px] flex items-center justify-center">
             <button
               type="button"
@@ -1489,13 +1488,15 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         )}
         <div
           className={cn(
-            "w-[18px] h-[18px] flex items-center justify-center",
-            (isRoot || reciteMode) && "-ml-[18px]"
+            "outline-fold-slot w-[18px] h-[18px] flex items-center justify-center",
+            (isRoot || reciteMode) && "-ml-[18px]",
+            isCoarsePointer && !hasChildren && "hidden"
           )}
         >
           {!isRoot && hasChildren && (
             <button
               type="button"
+              {...(isCoarsePointer && !reciteMode ? { ...attributes, ...listeners, ref: setActivatorNodeRef } : {})}
               className={cn(
                 "collapse-toggle",
                 isCollapsed && "is-collapsed"
@@ -1535,15 +1536,18 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
               <svg viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" strokeWidth="2" fill="none" strokeLinecap="round" strokeLinejoin="round" className="transition-transform">
                 <polyline points="9 18 15 12 9 6"></polyline>
               </svg>
+              {isCoarsePointer && isCollapsed && collapsedDescendantCount > 0 && (
+                <span className="text-xs tabular-nums">{collapsedDescendantCount}</span>
+              )}
             </button>
           )}
         </div>
 
         {/* 节点 Bullet / 任务 checkbox */}
-        {!isRoot && (
+        {!isRoot && (!isCoarsePointer || !hasChildren || isTaskNode) && (
           <div
             className="node-bullet-container"
-            {...(!reciteMode && isCoarsePointer ? { ...attributes, ...listeners } : {})}
+            {...(!reciteMode && isCoarsePointer && !hasChildren ? { ...attributes, ...listeners, ref: setActivatorNodeRef } : {})}
             onClick={(e) => {
               e.stopPropagation();
               if (reciteMode) return;
@@ -1617,7 +1621,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
             )}
           </div>
         )}
-        {!isRoot && hasChildren && isCollapsed && collapsedDescendantCount > 0 && (
+        {!isRoot && !isCoarsePointer && hasChildren && isCollapsed && collapsedDescendantCount > 0 && (
           <span
             className="outline-collapse-count"
             role="button"
@@ -1769,7 +1773,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
         {node.note && !isEditingNote && (
           <div
             className={cn(
-              "node-note px-[6px] pb-1 text-[13px] text-[var(--mm-text-secondary)] whitespace-pre-wrap cursor-text",
+              "node-note px-[6px] pb-1 text-ui text-[var(--mm-text-secondary)] whitespace-pre-wrap cursor-text",
               descriptionPreview === 'first-line' && 'node-note-first-line',
             )}
             onClick={(e) => {
@@ -1892,7 +1896,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       )}
 
       {/* 下方拖拽指示器 */}
-      {isDropTarget && dropPosition === 'after' && !isBeingDragged && (
+      {isDropTarget && dropPosition !== 'before' && !isBeingDragged && (
         <>
           <div
             className="drop-indicator"

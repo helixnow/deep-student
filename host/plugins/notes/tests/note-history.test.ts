@@ -195,6 +195,27 @@ describe('note_revision_repo', () => {
     expect(refs.some((ref) => ref.kind === 'remote_url')).toBe(true);
   });
 
+  it('reads legacy quoted image references without inventing truncated names or query-suffix files', () => {
+    const prefix = 'notes_assets/_global/n_html/';
+    const html = `<img src="${prefix}lesson notes.png"> <img src="${prefix}page.png?fit=cover"> ![图](${prefix}a%23b.png) ![得分](${prefix}100%.png)`;
+    const valid = ['lesson notes.png', 'page.png', 'a#b.png', '100%.png'].map(name => prefix + name);
+    expect(extractAssetRefs(html).map(ref => ref.value).sort()).toEqual([...valid].sort());
+    let note = create(html);
+    const snap = latest(note);
+    revisions.getAndPin(db(), note.id, snap.version_id);
+    note = edit(note, '历史中的文件仍然有效');
+    const legacy = [...valid, prefix + 'lesson', prefix + 'page.png?fit=cover', prefix + 'only-in-index.png'];
+    db().run('UPDATE note_document_revisions SET asset_refs_json=?,props_json=? WHERE version_id=?', [
+      JSON.stringify(legacy.map(value => ({ kind: 'notes_asset', value }))),
+      JSON.stringify({ cards: [{ thumbnail: prefix + 'nested.png' }] }), snap.version_id,
+    ]);
+    const retained = [...revisions.retainedAssetPaths(db())].filter(path => path.startsWith(prefix));
+    expect(retained.sort()).toEqual([...valid, prefix + 'only-in-index.png', prefix + 'nested.png'].sort());
+    expect(revisions.assetIsReferenced(db(), prefix + 'lesson')).toBe(false);
+    expect(revisions.assetIsReferenced(db(), prefix + 'nested.png')).toBe(true);
+    expect(revisions.assetIsReferenced(db(), prefix + '100%.png')).toBe(true);
+  });
+
   it('preview_is_read_only_and_a_pruned_restore_target_never_falls_back', () => {
     let note = create('initial');
     note = edit(note, 'previewed edit');

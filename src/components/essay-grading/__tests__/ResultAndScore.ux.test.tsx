@@ -34,12 +34,16 @@ describe('Essay Grading ResultPanel & ScoreCard 体验优化', () => {
 
     const card = screen.getByTestId('essay-grading-waiting-card');
     expect(card.textContent).toContain('essay_grading:progress.waiting_calm_hint');
+    expect(card.closest('[aria-busy="true"]')).not.toBeNull();
 
     act(() => {
       vi.advanceTimersByTime(9000);
     });
     expect(card.textContent).toContain('essay_grading:progress.waiting_deep_hint');
     expect(card.textContent).toContain('essay_grading:progress.elapsed_seconds');
+    const timer = screen.getByText('essay_grading:progress.elapsed_seconds');
+    expect(timer).toHaveAttribute('aria-hidden', 'true');
+    expect(timer.closest('[role="status"], [aria-live]')).toBeNull();
   });
 
   it('ScoreCard 展示清晰的得分率与等级徽章', () => {

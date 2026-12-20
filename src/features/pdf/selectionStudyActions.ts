@@ -577,9 +577,7 @@ export interface QuickCardDraft {
 }
 
 /**
- * 零 LLM 等待的智能草稿预填：
- * - Basic：优先按常见定义分隔符（`：`/`: `/` — `/` - `）拆成正反面；否则首句/标题作正面、完整摘录作背面；
- * - Cloze：自动把关键定义/短语包裹为 `{{c1::...}}`，切到 Cloze 模式即可 1 键创建。
+ * 仅在选文能拆成术语和定义时预填问题。其余摘录放在背面，避免正面泄露答案。
  */
 export function buildQuickCardDraft(input: {
   text: string;
@@ -587,46 +585,16 @@ export function buildQuickCardDraft(input: {
   page?: number;
 }): QuickCardDraft {
   const trimmed = input.text.replace(/\s+/g, ' ').trim();
-  const rawLines = input.text
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .filter(Boolean);
-
-  let front = '';
-  let back = '';
-
   const splitMatch = /^([^:：—–\n]{2,80}?)(?:\s*[:：]\s*|\s+[—–-]\s+)(.{4,})$/u.exec(trimmed);
-  if (splitMatch) {
-    front = splitMatch[1].trim();
-    back = splitMatch[2].trim();
-  } else if (rawLines.length >= 2) {
-    front = rawLines[0].slice(0, 120);
-    back = input.text.trim();
-  } else if (trimmed.length > 72) {
-    const sentenceEnd = trimmed.search(/[。！？.!?;；]/u);
-    if (sentenceEnd >= 8 && sentenceEnd <= 96) {
-      front = trimmed.slice(0, sentenceEnd + 1).trim();
-      back = trimmed;
-    } else {
-      front = `${trimmed.slice(0, 64).trim()}…`;
-      back = trimmed;
-    }
-  } else {
-    const cleanTitle = stripFileExtension(input.documentTitle);
-    const pageHint = typeof input.page === 'number' && input.page > 0 ? `P.${input.page}` : '';
-    const promptPrefix = [cleanTitle, pageHint].filter(Boolean).join(' · ');
-    front = promptPrefix ? `${promptPrefix}: ${trimmed}` : trimmed;
-    back = trimmed;
-  }
+  const front = splitMatch ? splitMatch[1].trim() : '';
+  const back = splitMatch ? splitMatch[2].trim() : input.text.trim();
 
   let clozeText: string;
   if (hasLocalValidCloze(input.text.trim())) {
     clozeText = input.text.trim();
   } else if (splitMatch) {
-    const lhs = splitMatch[1].trim();
-    const rhs = splitMatch[2].trim();
     const sep = trimmed.includes('：') ? '：' : ': ';
-    clozeText = `${lhs}${sep}{{c1::${rhs}}}`;
+    clozeText = `${front}${sep}{{c1::${back}}}`;
   } else if (trimmed.length <= 48) {
     clozeText = `{{c1::${trimmed}}}`;
   } else {
@@ -829,9 +797,9 @@ export async function createQuickLocalCard(
       };
 
   try {
-    const [{ ankiApiAdapter }, { enqueueAnkiLibraryCard }] = await Promise.all([
+    const [{ ankiApiAdapter }, { queueSavedFlashcard }] = await Promise.all([
       import('@/services/ankiApiAdapter'),
-      import('@/utils/chatApi'),
+      import('@/components/anki/utils/queueSavedFlashcard'),
     ]);
 
     const response = await ankiApiAdapter.saveAnkiCards({
@@ -857,18 +825,7 @@ export async function createQuickLocalCard(
       return { ok: false, reason: 'save_failed', error: failure };
     }
 
-    try {
-      await enqueueAnkiLibraryCard(savedId);
-    } catch (enqueueErr) {
-      console.warn('[selectionStudyActions] enqueueAnkiLibraryCard failed:', enqueueErr);
-    }
-
-    try {
-      const fc = await import('@/features/flashcards');
-      fc.requestFlashcardsDueRefresh?.();
-    } catch {
-      // 刷新通知非阻断
-    }
+    const queued = await queueSavedFlashcard(savedId);
 
     await recordPdfBacklinkEdge({
       sourceKind: 'flashcard',
@@ -881,16 +838,19 @@ export async function createQuickLocalCard(
       documentTitle: input.documentTitle,
     });
 
-    showGlobalNotification(
-      'success',
-      t('pdf:selection.quick_card_saved', {
-        deck: deckName,
-        defaultValue: '已创建闪卡并加入复习队列（{{deck}}）',
-      }),
-      undefined,
-      { borderTone: 'neutral' },
-    );
+    if (queued) {
+      showGlobalNotification(
+        'success',
+        t('pdf:selection.quick_card_saved', {
+          deck: deckName,
+          defaultValue: '已创建闪卡并加入复习队列（{{deck}}）',
+        }),
+        undefined,
+        { borderTone: 'neutral' },
+      );
+    }
 
+    // Close the editor after persistence even when only the queue needs a retry.
     return {
       ok: true,
       cardId: savedId,

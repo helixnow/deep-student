@@ -171,6 +171,9 @@ export { adaptTombstoneStorage } from './src/storage.ts';
  */
 export interface SyncStateStore {
   bindInstance(instanceId: string, provider: string, endpointHint: string): void;
+  /** Legacy installations can lack an active target setting. Read-only
+   * inspections create bindings too, so a binding alone is insufficient. */
+  usedInstanceIds(): string[];
   getTombstoneWatermark(instanceId: string, sourceDeviceId: string, kind: string): bigint;
   setTombstoneWatermark(instanceId: string, sourceDeviceId: string, kind: string, lastAppliedOffset: bigint): void;
   reserveTombstoneEventSeq(
@@ -307,6 +310,7 @@ export interface TombstoneSupport {
     blobsDir: string,
     blobsCloudPrefix: string,
     deleteCloud: boolean,
+    removeLocal?: (path: string) => Promise<void>,
   ): Promise<string[]>;
 }
 

@@ -83,7 +83,7 @@ function createArtifactWriteStore(change: Record<string, unknown>): StoreApi<Moc
   });
 }
 
-function createWorkspaceWriteStore(receipt: Record<string, unknown>): StoreApi<MockChatStore> {
+function createWorkspaceWriteStore(toolName: string, receipt: Record<string, unknown>): StoreApi<MockChatStore> {
   return createMockStore({
     sessionId: 'sess-1',
     blocks: new Map([
@@ -101,11 +101,12 @@ function createWorkspaceWriteStore(receipt: Record<string, unknown>): StoreApi<M
         'workspace-write-1',
         {
           status: 'success',
-          toolName: 'builtin-workspace_file_write',
-          toolInput: { path: 'reports/result.txt', content: 'new content' },
+          toolName,
+          toolInput: toolName === 'builtin-workspace_file_edit'
+            ? { path: 'reports/result.txt', edits: [{ old_string: 'old content', new_string: 'new content' }] }
+            : { path: 'reports/result.txt', content: 'new content' },
           toolOutput: {
             root_id: 'workspace',
-            path: 'reports/result.txt',
             mutation_receipt: receipt,
             file_change_summary: {
               created: receipt.op === 'created' ? 1 : 0,
@@ -790,18 +791,21 @@ describe('AgentTaskPanel', () => {
     });
   });
 
-  it('includes workspace_file_write in Changes and reverts its mutation receipt', async () => {
+  it.each([
+    ['builtin-workspace_file_write', 'created'],
+    ['builtin-workspace_file_edit', 'modified'],
+  ])('includes %s in Changes and runtime activity and reverts its mutation receipt', async (toolName, op) => {
     invokeMock.mockResolvedValue({ reverted: true });
     const receipt = {
       change_id: 'change-workspace-1',
       root_id: 'workspace',
-      op: 'created',
+      op,
       relative_path: 'reports/result.txt',
-      before_hash: null,
+      before_hash: op === 'modified' ? 'b'.repeat(64) : null,
       after_hash: 'a'.repeat(64),
       bytes: 11,
     };
-    const store = createWorkspaceWriteStore(receipt);
+    const store = createWorkspaceWriteStore(toolName, receipt);
 
     render(<AgentTaskPanel store={store as unknown as StoreApi<any>} />);
     fireEvent.click(screen.getByRole('button', { name: /Workspace runtime/i }));

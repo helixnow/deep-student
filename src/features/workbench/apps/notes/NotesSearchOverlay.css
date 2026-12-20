@@ -187,6 +187,7 @@
 }
 
 .notes-search-overlay-results .notes-search-overlay-result {
+  font: inherit;
   width: 100%;
   height: auto;
   max-height: none;
@@ -201,7 +202,6 @@
   border-radius: var(--notes-radius-row);
   color: hsl(var(--foreground));
   background: transparent;
-  font: inherit;
   text-align: left;
   cursor: pointer;
   transition:
@@ -264,6 +264,11 @@
   min-width: 0;
 }
 
+/* 根目录下不为单个斜杠预留一整行。 */
+.notes-search-overlay-result-path[title='/'] {
+  display: none;
+}
+
 .notes-search-overlay-result-crumb {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -291,6 +296,87 @@
   padding-top: 2px;
   flex: 0 1 auto;
   text-align: right;
+}
+
+.notes-search-with-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 44px;
+  align-items: start;
+}
+
+.notes-search-with-preview .notes-search-preview-toggle {
+  width: 44px;
+  height: 44px;
+  color: hsl(var(--muted-foreground));
+}
+
+.notes-search-preview-toggle[aria-expanded='true'] svg {
+  transform: rotate(90deg);
+}
+
+.notes-search-match-status,
+.notes-search-match-previews {
+  grid-column: 1 / -1;
+}
+
+.notes-search-match-previews {
+  margin: 2px 4px 8px 18px;
+  border-inline-start: 1px solid hsl(var(--border));
+  padding-inline-start: 6px;
+}
+
+.notes-search-match-status {
+  display: block;
+  padding: 5px 10px;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--font-size-xs);
+}
+
+.notes-search-match-previews .notes-search-match-preview {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-start;
+  width: 100%;
+  min-height: 40px;
+  height: auto;
+  padding: 7px 10px;
+  gap: 10px;
+  white-space: normal;
+  text-align: start;
+  overflow-wrap: anywhere;
+  font-size: var(--font-size-ui);
+  font-weight: 400;
+  line-height: 1.5;
+}
+
+.notes-search-match-index {
+  color: hsl(var(--muted-foreground));
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  min-width: 1.5em;
+  text-align: end;
+}
+
+.notes-search-match-previews .notes-search-match-more {
+  min-height: 44px;
+}
+
+@media (pointer: coarse), (width <= 560px) {
+  .notes-search-match-previews {
+    margin-inline-start: 8px;
+    padding-inline-start: 2px;
+  }
+
+  .notes-search-match-previews .notes-search-match-preview {
+    min-height: 44px;
+    padding-inline: 6px;
+    gap: 6px;
+  }
+
+  .notes-search-overlay-result-snippet {
+    font-size: var(--font-size-ui);
+    -webkit-line-clamp: 3;
+  }
 }
 
 /* 空查询快速打开：「最近打开 / 全部文件」分组小标题 */

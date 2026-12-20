@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import React from 'react';
 import type { Block } from '@/features/chat/core/types';
 import type { AnkiCardsBlockData } from '@/features/chat/plugins/blocks/ankiCardsBlock';
@@ -36,7 +36,14 @@ vi.mock('react-i18next', () => ({
         'qaFlags.hideDetails': 'Hide QA flag details',
         'qaFlags.cardFlagsAria': 'Card {{index}} has {{count}} QA flags, highest severity: {{severity}}',
         'qaFlags.flaggedCards': '{{count}} cards carry QA flags',
+        'qaFlags.optionalTips': 'Optional tips',
+        'qaFlags.lint.tags_empty': 'Add a topic tag.',
+        'qaFlags.lint.mixed_language': 'Letters in formulas are fine.',
         'qaFlags.hint': 'Review flagged cards before exporting',
+        'qaFlags.multiTitle': '{{count}} cards may ask several questions',
+        'qaFlags.multiHint': 'Related steps can stay together.',
+        'qaFlags.viewCard': 'View card {{index}}',
+        'qaFlags.cardLabel': 'Card {{index}}',
         'qaFlags.rules.maxLength': 'Exceeds the maximum length',
         'qaFlags.lint.front_too_long':
           'Front length {{n}} exceeds the minimum-information threshold {{limit}} (looks like a pasted paragraph)',
@@ -371,6 +378,79 @@ describe('AnkiCardsBlock QA flags', () => {
     // 展开后依旧存在
     fireEvent.click(screen.getByTestId('anki-preview'));
     expect(screen.getByTestId('chatanki-qa-flags-summary')).toBeInTheDocument();
+  });
+
+  it('keeps language and tag tips available without asking for a check or exposing script ratios', () => {
+    const card = { ...CLEAN_CARD, extra_fields: { _qa_flags: JSON.stringify([
+      { code: 'tags_empty', field: 'tags', severity: 'info' },
+      { code: 'mixed_language', field: 'back', severity: 'info', message: 'CJK 56% / Latin 44%' },
+      { code: 'mixed_language', field: 'back', severity: 'info', message: 'legacy diagnostic' },
+    ]) } };
+    render(<AnkiCardsBlock block={{ ...createBlock(), toolOutput: createData({ cards: [card] }) }} />);
+    const summary = screen.getByTestId('chatanki-qa-flags-summary');
+    fireEvent.click(within(summary).getByRole('button', { name: 'Optional tips' }));
+    expect(summary).toHaveTextContent('Add a topic tag.');
+    expect(summary).toHaveTextContent('Letters in formulas are fine.');
+    expect(summary).not.toHaveTextContent(/CJK|legacy diagnostic|Review flagged cards/);
+    fireEvent.click(within(summary).getByText('View card 1'));
+    expect(screen.getByRole('group', { name: 'Card 1' })).toHaveFocus();
+  });
+
+  it('counts review cards separately and keeps their original positions when showing optional tips last', () => {
+    const cards = [
+      { code: 'tags_empty', field: 'tags', severity: 'info' },
+      { code: 'mixed_language', field: 'back', severity: 'warn' },
+      { code: 'llm_critic_revised', field: 'card', severity: 'info' },
+      { field: 'Question', rule: 'maxLength' },
+    ].map((flag, index) => ({
+      ...CLEAN_CARD, id: `card-${index}`, extra_fields: { _qa_flags: JSON.stringify([flag]) },
+    }));
+    render(<AnkiCardsBlock block={{ ...createBlock(), toolOutput: createData({ cards }) }} />);
+    const summary = screen.getByTestId('chatanki-qa-flags-summary');
+    expect(summary).toHaveTextContent('3 cards carry QA flags');
+    fireEvent.click(within(summary).getByRole('button'));
+    expect(within(summary).getByText('View card 2')).toAppearBefore(within(summary).getByText('View card 1'));
+    expect(summary).toHaveTextContent('This card was auto-revised');
+    expect(summary).toHaveTextContent('Exceeds the maximum length');
+  });
+
+  it('locates a multi-question card in its own block without mounting every preceding page', () => {
+    const cards = Array.from({ length: 55 }, (_, index) => ({
+      ...CLEAN_CARD,
+      id: `card-${index}`,
+      extra_fields: index === 0 || index === 52 ? {
+        _qa_flags: JSON.stringify([{ code: 'multi_concept', field: 'front', severity: 'warn' }]),
+      } : {},
+    }));
+    const block = { ...createBlock(), toolOutput: createData({ cards }) };
+    render(<><section><AnkiCardsBlock block={block} /></section><section><AnkiCardsBlock block={block} /></section></>);
+    const [first, second] = screen.getAllByTestId('chatanki-qa-flags-summary');
+    expect(second).toHaveTextContent('2 cards may ask several questions');
+    expect(second).toHaveTextContent('Related steps can stay together.');
+    const toggle = within(second).getByRole('button');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(within(first).queryByText('View card 53')).toBeNull();
+    fireEvent.click(within(second).getByText('View card 53'));
+    const secondBlock = within(second.closest('section')!);
+    expect(secondBlock.getByRole('group', { name: 'Card 53' })).toHaveFocus();
+    expect(secondBlock.queryByRole('group', { name: 'Card 52' })).toBeNull();
+    fireEvent.click(within(second).getByText('View card 1'));
+    expect(secondBlock.getByRole('group', { name: 'Card 1' })).toHaveFocus();
+    expect(within(first.closest('section')!).getByTestId('anki-preview')).toBeInTheDocument();
+  });
+
+  it('shows the actual field and reason for mixed issues before opening a card', () => {
+    const block = { ...createBlock(), toolOutput: createData({ cards: [CLEAN_CARD, FLAGGED_CARD] }) };
+    render(<AnkiCardsBlock block={block} />);
+    const summary = screen.getByTestId('chatanki-qa-flags-summary');
+    fireEvent.click(within(summary).getByRole('button'));
+    expect(summary).toHaveTextContent('View card 2');
+    expect(summary).toHaveTextContent('Field: front');
+    expect(summary).toHaveTextContent('Front length 250');
+    expect(summary).toHaveTextContent('Back is empty');
+    expect(screen.getByTestId('anki-preview')).toBeInTheDocument();
   });
 });
 

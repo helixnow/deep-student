@@ -42,6 +42,8 @@ export interface SelectionRefData {
   text: string;
   source: {
     kind: SelectionSourceKind;
+    /** A page bundle includes headings and citation hints and must not be saved as a verbatim quote. */
+    pagesContext?: boolean;
     /** 源资源 id（pdf/note/mindmap），用于回链跳转与 agent 工具回读 */
     sourceId?: string;
     /** 定位符：'page:N' / 导图节点 id / 笔记 section 等 */
@@ -168,6 +170,28 @@ export function notifyAddedToChat(sessionId: string, description: string): void 
 // 主入口
 // ============================================================================
 
+// The composer also prepares PDF selections for its own session. Creating
+// the reference must not attach it to whichever window is currently active.
+export async function createSelectionRef(data: SelectionRefData): Promise<ContextRef> {
+  const { text, source } = data;
+  const displayName = buildSelectionDisplayName(source, text);
+  const createResult = await resourceStoreApi.createOrReuse({
+    type: 'retrieval',
+    data: serializeSelectionRefData(data),
+    // sourceId 仅用于跳转定位（kind=message 时无 VFS 资源，留空）
+    sourceId: source.sourceId,
+    // 类型与定位已保存在选文的 source 中，读取 VFS 元数据时只接受标准字段。
+    metadata: { title: displayName },
+  });
+
+  return {
+    resourceId: createResult.resourceId,
+    hash: createResult.hash,
+    typeId: SELECTION_TYPE_ID,
+    displayName,
+  };
+}
+
 /**
  * 把选区作为结构化 contextRef 注入当前会话的 pendingContextRefs。
  *
@@ -201,30 +225,11 @@ export async function selectionToChat(
   }
 
   try {
-    const data: SelectionRefData = { text, source };
-    const displayName = buildSelectionDisplayName(source, text);
-    const createResult = await resourceStoreApi.createOrReuse({
-      type: 'retrieval',
-      data: serializeSelectionRefData(data),
-      // sourceId 仅用于跳转定位（kind=message 时无 VFS 资源，留空）
-      sourceId: source.sourceId,
-      metadata: {
-        title: displayName,
-        selectionKind: source.kind,
-        locator: source.locator,
-      },
-    });
-
-    const contextRef: ContextRef = {
-      resourceId: createResult.resourceId,
-      hash: createResult.hash,
-      typeId: SELECTION_TYPE_ID,
-      displayName,
-    };
-
+    const contextRef = await createSelectionRef({ text, source });
+    const displayName = contextRef.displayName;
     store.getState().addContextRef(contextRef);
     if (!params.silent) {
-      notifyAddedToChat(activeSessionId, displayName);
+      notifyAddedToChat(activeSessionId, displayName ?? source.title ?? text);
     }
 
     console.log(LOG_PREFIX, 'selection added:', { kind: source.kind, locator: source.locator });

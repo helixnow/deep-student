@@ -8,6 +8,7 @@
  */
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { invoke } from '@tauri-apps/api/core';
 import {
   ArrowUUpLeft,
   CaretDown,
@@ -39,6 +40,7 @@ import {
   type MemoryHardRuleOrigin,
   type MemoryInspectionScope,
   type MemoryInspectionView,
+  type LearnerWeakPoint,
   type MemoryScopeBinding,
   type StudySpaceBindingChoice,
 } from '@/api/memoryApi';
@@ -61,6 +63,65 @@ interface DeletedRuleSnapshot {
 
 const RULE_UNDO_DURATION_MS = 5000;
 const CUSTOM_SCOPE_VALUE = '__custom__';
+
+/** Display the stored mastery snapshot without changing the text used for the model preview. */
+function WeakPointDetails({ point }: { point: LearnerWeakPoint }) {
+  const { t } = useTranslation(['learningHub', 'common']);
+  const [expanded, setExpanded] = useState(false);
+  const [titles, setTitles] = useState<(string | null)[] | null>(null);
+  const listId = useId();
+  if (point.source !== 'mastery') {
+    return <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">{point.error_pattern}</p>;
+  }
+  // See profile-store.upsertWeakPointFromMastery and review.recentWrongSummary.
+  const pattern = point.error_pattern;
+  const summary = /^\[mastery\] score=([\d.]+) total=(\d+) wrongs=(\d+)(?: relapse=(\d+))?; /.exec(pattern);
+  if (!summary) return null;
+  const marker = '; recent wrongs: ';
+  const offset = pattern.lastIndexOf(marker);
+  const recent = offset < 0 ? '' : pattern.slice(offset + marker.length);
+  const attempts = recent && recent !== '(none)' ? recent.split(', ') : [];
+  const toggle = async () => {
+    setExpanded(!expanded);
+    if (expanded || titles) return;
+    setTitles(await Promise.all(attempts.map(async attempt => {
+      const questionId = attempt.split('@')[0];
+      const question = await invoke<{ content: string } | null>('qbank_get_question', { questionId })
+        .catch(() => null);
+      return question?.content?.trim() || null;
+    })));
+  };
+  return (
+    <div className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+      <p>
+        {t('learningHub:memory.kernelPanel.masterySummary', {
+          percent: Math.round(Number(summary[1]) * 100), total: summary[2], wrong: summary[3],
+        })}
+        {summary[4] && t('learningHub:memory.kernelPanel.masteryRelapse', { total: summary[4] })}
+      </p>
+      {attempts.length > 0 && (
+        <>
+          <DsButton
+            variant="ghost" size="sm" type="button" className="gap-1 !px-1 text-xs text-foreground"
+            aria-expanded={expanded} aria-controls={listId} onClick={() => void toggle()}
+          >
+            {expanded ? <CaretDown size={12} /> : <CaretRight size={12} />}
+            {t('learningHub:memory.kernelPanel.recentMistakes')}
+          </DsButton>
+          <div id={listId} hidden={!expanded}>
+            {titles ? (
+              <ol className="list-decimal space-y-1 pl-4">
+                {titles.map((title, index) => (
+                  <li key={attempts[index]}>{title ?? t('learningHub:memory.kernelPanel.questionUnavailable')}</li>
+                ))}
+              </ol>
+            ) : <span role="status">{t('common:loading')}</span>}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
 
 function formatKernelDisplayTitle(rawTitle: string | null | undefined, language?: string): string {
   const trimmed = (rawTitle ?? '').trim();
@@ -979,10 +1040,10 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                         <span className="mr-1.5 rounded bg-warning/15 px-1.5 py-0.5 text-2xs font-medium text-warning">
                           {localizeMemorySubjectLabel(wp.subject, i18n.language)}
                         </span>
-                        <span className="font-medium text-foreground">{wp.knowledge_point}</span>
+                        <span className="font-medium text-foreground [overflow-wrap:anywhere]">{wp.knowledge_point}</span>
                         <span className="ml-1 tabular-nums text-muted-foreground">×{wp.evidence_count}</span>
                         {wp.error_pattern && (
-                          <div className="mt-0.5 truncate text-2xs text-muted-foreground">{wp.error_pattern}</div>
+                          <WeakPointDetails key={wp.error_pattern} point={wp} />
                         )}
                       </div>
                       <DsButton

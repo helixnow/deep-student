@@ -329,18 +329,19 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
     const container = containerRef.current;
     if (!container) return;
 
-    const viewLayer = container.closest('[data-view-layer-shell]');
+    const viewLayer = container.closest<HTMLElement>('[data-view-layer-shell]');
     if (!viewLayer) {
       setIsActiveViewLayer(true);
       return;
     }
 
     const updateActiveState = () => {
-      const style = window.getComputedStyle(viewLayer);
-      // opacity 是视图入场动画的一部分，激活首帧会短暂为 0；若把它当成
-      // 非活跃判据，MutationObserver 在动画结束后不会再收到属性变化，
-      // 缓存页面重进后便会永久失去返回键/全屏 claim。交互态只看壳层契约。
+      // ViewLayerRenderer 在退出、背景和保活层上都标记 pointer-events-none。
+      // 直接读壳层标记，避免同步重算样式。入场首帧即使透明也要接管返回键。
+      const { classList, style } = viewLayer;
       setIsActiveViewLayer(
+        !classList.contains('pointer-events-none') &&
+        style.display !== 'none' &&
         style.visibility !== 'hidden' &&
         style.pointerEvents !== 'none'
       );
@@ -414,6 +415,23 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
     }
   }, [sidebarWidth]);
 
+  // C-9/残留#1: 拖拽被外部中断（touchcancel / 页面失焦 / 长按菜单）时的收尾。
+  // Android 10+ 手势导航下，系统返回手势抢占边缘 swipe 会向 WebView 发
+  // touchcancel——此时系统自己会执行返回动作，前端若仍按 touchend 语义
+  // 「按位移/惯性提交切屏」，就会出现「系统返回 + 抽屉弹开」双重响应。
+  // 因此中断路径一律不提交切换，只把 track 弹回当前 screenPosition 基准位。
+  const handleDragCancel = useCallback(() => {
+    if (!stateRef.current.isDragging) {
+      stateRef.current.axisLocked = null;
+      return;
+    }
+    stateRef.current.isDragging = false;
+    stateRef.current.axisLocked = null;
+    setIsDragging(false);
+    // settleTick 触发 settle 效应，把已经跟手位移的 track 动画送回基准位
+    setSettleTick((tick) => tick + 1);
+  }, []);
+
   // P0-1: 侧栏 settle 动画。
   // WebView 下对 track 的 transform 做 CSS transition 会卡在起点（详见 track 的
   // transition:'none' 注释），因此松手/汉堡按钮触发的开合改用 rAF 手动插值
@@ -421,12 +439,15 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
   // 结束时才 setState 一次回到 baseTranslate 静态渲染。拖拽进行中保持完全跟手。
   // prefers-reduced-motion 或容器 resize / 初始化引起的位移直接就位。
   useLayoutEffect(() => {
-    // 指针仍按住（跟踪/拖拽中）时不做任何归位，松手后由 settleTick 触发重估
-    if (isDragging || stateRef.current.isDragging) return;
+    // 旋转或分屏后不能再用旧宽度的拖动起点。中断手势，按新宽度对齐当前页。
+    const widthChanged = lastContainerWidthRef.current !== containerWidth;
+    if (isDragging || stateRef.current.isDragging) {
+      if (!widthChanged) return;
+      handleDragCancel();
+    }
 
     const from = renderedTranslateRef.current ?? baseTranslate;
     const to = baseTranslate;
-    const widthChanged = lastContainerWidthRef.current !== containerWidth;
     lastContainerWidthRef.current = containerWidth;
     const positionChanged = prevScreenPositionRef.current !== screenPosition;
     prevScreenPositionRef.current = screenPosition;
@@ -489,7 +510,7 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
         settleFrameRef.current = null;
       }
     };
-  }, [baseTranslate, screenPosition, containerWidth, sidebarWidth, isDragging, settleTick, applyVisualTranslate]);
+  }, [baseTranslate, screenPosition, containerWidth, sidebarWidth, isDragging, settleTick, applyVisualTranslate, handleDragCancel]);
 
   // 处理开始拖拽（触摸/鼠标）
   const handleDragStart = useCallback((clientX: number, clientY: number) => {
@@ -646,23 +667,6 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
     setIsDragging(false);
     setSettleTick((tick) => tick + 1);
   }, [sidebarWidth, sidebarOpen, threshold, onSidebarOpenChange, isThreeScreenMode, onScreenPositionChange, screenPosition, rightPanelEnabled, rightPanelSwipeEnabled]);
-
-  // C-9/残留#1: 拖拽被外部中断（touchcancel / 页面失焦 / 长按菜单）时的收尾。
-  // Android 10+ 手势导航下，系统返回手势抢占边缘 swipe 会向 WebView 发
-  // touchcancel——此时系统自己会执行返回动作，前端若仍按 touchend 语义
-  // 「按位移/惯性提交切屏」，就会出现「系统返回 + 抽屉弹开」双重响应。
-  // 因此中断路径一律不提交切换，只把 track 弹回当前 screenPosition 基准位。
-  const handleDragCancel = useCallback(() => {
-    if (!stateRef.current.isDragging) {
-      stateRef.current.axisLocked = null;
-      return;
-    }
-    stateRef.current.isDragging = false;
-    stateRef.current.axisLocked = null;
-    setIsDragging(false);
-    // settleTick 触发 settle 效应，把已经跟手位移的 track 动画送回基准位
-    setSettleTick((tick) => tick + 1);
-  }, []);
 
   const closeSidebarAfterAppNavigation = useCallback((targetView?: CurrentView) => {
     // 设置以 Sheet 覆盖在当前页面之上；保留原页面抽屉展开状态，关闭 Sheet

@@ -34,8 +34,31 @@ export function writeComposerDraft(sessionId: string | null | undefined, value: 
   }
 }
 
+// Keep the legacy plain-text key compatible with older clients. Only paste
+// operations write the large material payload, never individual keystrokes.
+export function readPastedContents(sessionId: string): string[] {
+  try {
+    const value: unknown = JSON.parse(sessionStorage.getItem(composerDraftStorageKey(sessionId) + '.pastes') ?? '[]');
+    return Array.isArray(value) && value.every((text) => typeof text === 'string') ? value : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writePastedContents(sessionId: string, contents: string[]): boolean {
+  const key = composerDraftStorageKey(sessionId) + '.pastes';
+  try {
+    if (contents.length) sessionStorage.setItem(key, JSON.stringify(contents));
+    else sessionStorage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function clearComposerDraft(sessionId: string | null | undefined): void {
   writeComposerDraft(sessionId, '');
+  if (sessionId) writePastedContents(sessionId, []);
 }
 
 /**

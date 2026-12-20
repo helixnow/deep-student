@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import JSZip from 'jszip';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import type { TestHost } from '../../../kernel/testing.ts';
+import { offerCloudTransfer, releaseCloudTransfer } from '../../../platform/files/cloud-transfer.ts';
 import { createStorageService, type StorageServiceImpl } from '../../../platform/storage/service.ts';
 import native from '../../../platform/native/index.ts';
 import { createPaths } from '../../../platform/paths/index.ts';
@@ -21,6 +22,7 @@ import {
   hostBackupRoot, installSyncService, waitForJob, writeBackup,
 } from './helpers.ts';
 import { createBackup, deleteBackup } from '../src/backup-manager.ts';
+import * as manager from '../src/backup-manager.ts';
 import { DataSpaceManager } from '../../../platform/storage/data-space.ts';
 import type { CryptoPublication, CryptoPublicationJournal } from '../../../platform/secrets/api.ts';
 
@@ -112,6 +114,113 @@ function secretsOf(host: TestHost) {
     };
   }).secrets;
 }
+
+it('blocks stored ZIP passwords during an unresolved publication while allowing local passwords and plaintext', async ({ signal }) => {
+  const { host } = await setup();
+  const { manifest } = makeSqliteFullBackup(host, 'pending-publication');
+  const secure = host.ctx.secrets.openStore(host.app.dataDir);
+  await secure.saveCloudCredentials({ encryptionPassword: ENCRYPTION_PASSWORD });
+  const generation = await secure.writeStagedCloudCredentials({ encryptionPassword: 'pending-password' }, false);
+  const request = { backupId: manifest.backup_id, useStoredCloudEncryptionPassword: true };
+  const run = async (command: string, args: Record<string, unknown>) => {
+    const { job_id } = await host.invoke<{ job_id: string }>(command, args);
+    return waitForJob(host, job_id, signal);
+  };
+  const exportZip = 'data_governance_export_zip';
+  const importZip = 'data_governance_import_zip';
+  await expect(host.invoke(exportZip, request)).rejects.toContain('E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE');
+
+  const zipPath = join(host.app.dataDir, 'manual.zip');
+  expect((await run(exportZip, { ...request, outputPath: zipPath, encryptionPassword: ENCRYPTION_PASSWORD })).status).toBe('completed');
+  const blocked = await run(importZip, { zipPath, useStoredCloudEncryptionPassword: true });
+  expect(blocked.status).toBe('failed');
+  expect(blocked.message).toContain('E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE');
+  expect((await run(importZip, { zipPath, useStoredCloudEncryptionPassword: true, password: ENCRYPTION_PASSWORD })).status).toBe('completed');
+
+  const portable = join(host.app.dataDir, 'portable.zip');
+  expect((await run(exportZip, { backupId: manifest.backup_id, outputPath: portable })).status).toBe('completed');
+  expect((await run(importZip, { zipPath: portable, useStoredCloudEncryptionPassword: true })).status).toBe('completed');
+  expect((await secure.getStagedCloudCredentialsRecord())?.generation).toBe(generation);
+});
+
+it('keeps explicit exports and retains an owned import only until its password checkpoint succeeds', async ({ signal }) => {
+  const { host } = await setup();
+  const dataDir = host.app.dataDir;
+  const { dir, manifest } = makeSqliteFullBackup(host, 'managed-transfer');
+  const exportArchive = async (outputPath?: string) => {
+    const started = await host.invoke<{ job_id: string }>('data_governance_export_zip', {
+      backupId: manifest.backup_id, forCloudUpload: true, encryptionPassword: ENCRYPTION_PASSWORD,
+      ...(outputPath ? { outputPath } : {}),
+    });
+    const job = await waitForJob(host, started.job_id, signal);
+    expect(job.status, String(job.message)).toBe('completed');
+    return (job.result as { resolved_path: string }).resolved_path;
+  };
+  const explicit = await exportArchive(join(dataDir, 'keep-this.zip'));
+  const first = await exportArchive();
+  const second = await exportArchive();
+  expect(first).not.toBe(second);
+  expect(await releaseCloudTransfer(dataDir, explicit)).toBe(false);
+  expect(await releaseCloudTransfer(dataDir, first)).toBe(true);
+  expect(existsSync(first)).toBe(false);
+  expect(existsSync(second)).toBe(true);
+  expect(await releaseCloudTransfer(dataDir, second)).toBe(true);
+  expect(existsSync(join(dir, 'manifest.json'))).toBe(true);
+
+  const downloads = join(dataDir, 'backups', 'cloud-downloads');
+  mkdirSync(downloads, { recursive: true });
+  const zipPath = join(mkdtempSync(join(downloads, 'recovered-')), 'recovered.zip');
+  writeFileSync(zipPath, readFileSync(explicit));
+  offerCloudTransfer(dataDir, zipPath, 'import', async () => { throw new Error('checkpoint still owns this source'); });
+  const started = await host.invoke<{ job_id: string }>('data_governance_import_zip', { zipPath, password: 'wrong-password' });
+  expect(await releaseCloudTransfer(dataDir, zipPath)).toBe(false);
+  expect((await waitForJob(host, started.job_id, signal)).status).toBe('failed');
+  expect(existsSync(zipPath)).toBe(true);
+  expect(await releaseCloudTransfer(dataDir, zipPath)).toBe(false);
+  const resumed = await host.invoke<{ job_id: string }>('data_governance_resume_backup_job', {
+    jobId: started.job_id, password: ENCRYPTION_PASSWORD,
+  });
+  const result = await waitForJob(host, resumed.job_id, signal);
+  expect(result.status, String(result.message)).toBe('completed');
+  await expect.poll(() => existsSync(zipPath)).toBe(false);
+  expect(existsSync(explicit)).toBe(true);
+});
+
+it('retains a damaged publication and resumes a cloud ZIP under a fresh ID', async ({ signal }) => {
+  const { host } = await setup();
+  const dataDir = host.app.dataDir;
+  const { dir, root } = makeSqliteFullBackup(host, 'intact');
+  const source = await exportSealed(host, dir, 'chosen');
+  const downloads = join(dataDir, 'backups', 'cloud-downloads');
+  mkdirSync(downloads, { recursive: true });
+  const zipPath = join(mkdtempSync(join(downloads, 'recovered-')), 'recovered.zip');
+  writeFileSync(zipPath, readFileSync(source.zipPath));
+  offerCloudTransfer(dataDir, zipPath, 'import', async () => { throw new Error('checkpoint still owns the source'); });
+  const id = 'short-copy';
+  const info = manager.backupInfo;
+  const fault = vi.spyOn(manager, 'backupInfo').mockImplementation((manifest, folder) => {
+    if (manifest.backup_id === id) writeFileSync(join(folder, id, 'vfs.db'), 'short');
+    return info(manifest, folder);
+  });
+  const { job_id: jobId } = await host.invoke<{ job_id: string }>('data_governance_import_zip', {
+    zipPath, backupId: id, password: ENCRYPTION_PASSWORD,
+  });
+  try { expect((await waitForJob(host, jobId, signal)).status).toBe('failed'); }
+  finally { fault.mockRestore(); }
+  expect(await releaseCloudTransfer(dataDir, zipPath)).toBe(false);
+  expect(sha256(zipPath)).toBe(sha256(source.zipPath));
+  const list = await host.invoke<Array<{ path: string }>>('data_governance_get_backup_list', {});
+  expect(list.find(item => item.path === id)).toMatchObject({ restorable: false, recovery_kind: 'damaged', backup_type: 'full' });
+  const resumed = await host.invoke<{ job_id: string }>('data_governance_resume_backup_job', { jobId, password: ENCRYPTION_PASSWORD });
+  const result = await waitForJob(host, resumed.job_id, signal);
+  expect(result).toMatchObject({ status: 'completed', result: { stats: { restorable: true } } });
+  const replacement = (result.result as { stats: { backup_id: string } }).stats.backup_id;
+  expect(replacement).not.toBe(id);
+  expect(await host.invoke('data_governance_verify_backup', { backupId: replacement })).toMatchObject({ is_valid: true });
+  expect(readFileSync(join(root, id, 'vfs.db'), 'utf8')).toBe('short');
+  await expect.poll(() => existsSync(zipPath)).toBe(false);
+  expect(existsSync(source.zipPath)).toBe(true);
+});
 
 it('encrypted_zip_import_without_password_returns_actionable_error', async () => {
   const { host } = await setup();
@@ -249,6 +358,25 @@ it('encrypted_zip_import_really_accepts_a_legacy_short_password', async () => {
     legacy.file(name, readFileSync(newPayload));
   }
   const legacyPath = join(host.app.dataDir, 'legacy-short-password.zip');
+  writeFileSync(legacyPath, await legacy.generateAsync({ type: 'nodebuffer' }));
+  // Re-encryption changes the ciphertext. Reject an archive still claiming the old bytes,
+  // then produce a consistent legacy envelope without changing the short password.
+  await expect(importBackupFromZip(host.ctx, legacyPath, join(host.app.dataDir, 'stale-envelope'), {
+    password: 'short6', skipExisting: false, onProgress: () => undefined, isCancelled: () => false,
+  })).rejects.toThrow('密封载荷大小或 SHA-256 与 ZIP 清单不一致');
+  const original = parseManifest(JSON.parse(await legacy.file('manifest.json')!.async('string')));
+  const payload = await legacy.file(ENCRYPTED_SECRETS_ENTRY)!.async('nodebuffer');
+  const record = original.files.find(file => file.path === ENCRYPTED_SECRETS_ENTRY)!;
+  record.size = payload.length;
+  record.sha256 = createHash('sha256').update(payload).digest('hex');
+  legacy.file('manifest.json', JSON.stringify(original));
+  const checksums = [];
+  for (const [name, entry] of Object.entries(legacy.files)) {
+    if (!entry.dir && name !== 'checksums.sha256') {
+      checksums.push(`${createHash('sha256').update(await entry.async('nodebuffer')).digest('hex')}  ${name}`);
+    }
+  }
+  legacy.file('checksums.sha256', checksums.join('\n'));
   writeFileSync(legacyPath, await legacy.generateAsync({ type: 'nodebuffer' }));
   expect(await zipContainsEncryptedSecrets(host.ctx, legacyPath)).toBe(true);
 
@@ -487,6 +615,8 @@ it('sealFullArchive encrypts all databases inside sealed payload leaving zero pl
   const appRoot = host.app.dataDir;
   const sourceSlot = join(appRoot, 'slots', 'slotA');
   seedSlot(sourceSlot, MARKER_VALUE);
+  mkdirSync(join(sourceSlot, 'documents'), { recursive: true });
+  writeFileSync(join(sourceSlot, 'documents', 'tokenizer.pdf'), 'Sentence segmentation course');
   const root = hostBackupRoot(host);
   const manifest = await createBackup(
     { ctx: host.ctx, backupRoot: root, activeDir: sourceSlot, baseDir: appRoot },
@@ -507,6 +637,7 @@ it('sealFullArchive encrypts all databases inside sealed payload leaving zero pl
   );
   const outer = parseManifest(JSON.parse(await outerZip.file('manifest.json')!.async('string')));
   expect(outer.key_policy).toBe('included_encrypted');
+  expect(JSON.stringify(outer)).not.toContain('tokenizer.pdf');
   expect(outer.snapshot_kind).toBe('partial_overlay');
 
   const targetWrong = join(appRoot, 'wrong-password-target');
@@ -530,6 +661,7 @@ it('sealFullArchive encrypts all databases inside sealed payload leaving zero pl
   }
   const imported = loadManifest(join(backupSubdir, 'manifest.json'));
   expect(imported.snapshot_kind).toBe('full');
+  expect(readFileSync(join(backupSubdir, 'assets', 'documents', 'tokenizer.pdf'), 'utf8')).toBe('Sentence segmentation course');
   expect(() => validateForSlotRestore(imported)).not.toThrow();
 
   const publication: CryptoPublication = {

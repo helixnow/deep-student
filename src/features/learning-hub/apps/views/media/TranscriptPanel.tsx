@@ -14,6 +14,8 @@ import { useTranslation } from 'react-i18next';
 import {
   ArrowClockwise,
   CardsThree,
+  CaretUp,
+  CaretDown,
   ChatCircleText,
   CheckSquare,
   Copy,
@@ -31,6 +33,7 @@ import {
   Translate,
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import type { AnchorEdgeRecord, AnchorEdgeSourceKind } from '@/ui-kernel/contracts/interop';
@@ -198,6 +201,12 @@ export function selectDisplaySegments(segments: readonly TranscriptSegment[]): T
   return segments.filter(
     (seg) => seg.status === 'failed' || (seg.status === 'done' && seg.text.trim().length > 0),
   );
+}
+
+// 导入新字幕可能复用序号，只有时间和原文也没变化的已完成段才能保留选择。
+function sameCue(current: TranscriptSegment, original: TranscriptSegment | undefined): boolean {
+  return original !== undefined && current.status === 'done' && current.idx === original.idx &&
+    current.startMs === original.startMs && current.endMs === original.endMs && current.text === original.text;
 }
 
 export function filterSegments(
@@ -478,6 +487,12 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
 }) => {
   const { t } = useTranslation(['learningHub']);
   const [query, setQuery] = useState('');
+  // 记住主动定位的段，播放经过下一句后仍能继续找下一处。
+  const [matchIdx, setMatchIdx] = useState<number | null>(null);
+  const changeQuery = (value: string) => {
+    setMatchIdx(null);
+    setQuery(value);
+  };
   const canSelect = Boolean(
     onQuoteSelection || onMakeCardsFromSelection || onTranslateSelection || onSaveNoteFromSelection,
   );
@@ -494,8 +509,8 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     });
   }, []);
   const [selecting, setSelecting] = useState(false);
-  const [selectedIdx, setSelectedIdx] = useState<ReadonlySet<number>>(() => new Set());
-  const rangeAnchorRef = useRef<number | null>(null);
+  const [selection, setSelection] = useState<ReadonlyMap<number, TranscriptSegment>>(() => new Map());
+  const rangeAnchorRef = useRef<TranscriptSegment | undefined>(undefined);
   const listRef = useRef<HTMLDivElement | null>(null);
   const rowsRef = useRef(new Map<number, HTMLElement>());
   const lastUserScrollAtRef = useRef(0);
@@ -574,14 +589,15 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
       window.clearTimeout(graceResumeTimerRef.current);
       graceResumeTimerRef.current = null;
     }
-    if (searching) setQuery('');
+    setQuery('');
+    setMatchIdx(null);
     // 清空搜索后行需要先渲染出来
     if (followRafRef.current !== null) window.cancelAnimationFrame(followRafRef.current);
     followRafRef.current = window.requestAnimationFrame(() => {
       followRafRef.current = null;
       scrollRowIntoView(activeSegmentIdx, true);
     });
-  }, [searching, activeSegmentIdx, scrollRowIntoView]);
+  }, [activeSegmentIdx, scrollRowIntoView]);
   const followRafRef = useRef<number | null>(null);
   useEffect(() => () => {
     if (followRafRef.current !== null) window.cancelAnimationFrame(followRafRef.current);
@@ -589,12 +605,13 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   }, []);
 
   const copy = useCallback(
-    async (text: string) => {
+    async (text: string, successMessage?: string) => {
+      if (!text) return;
       try {
         const ok = await copyTextToClipboard(text);
         showGlobalNotification(
           ok ? 'success' : 'error',
-          ok ? t('learningHub:mediaTranscript.copied') : t('learningHub:mediaTranscript.copyFailed'),
+          ok ? successMessage ?? t('learningHub:mediaTranscript.copied') : t('learningHub:mediaTranscript.copyFailed'),
         );
       } catch {
         showGlobalNotification('error', t('learningHub:mediaTranscript.copyFailed'));
@@ -603,9 +620,21 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     [t],
   );
 
-  const handleCopyAll = useCallback(() => {
-    void copy(formatTranscriptForCopy(searching ? visibleSegments : displaySegments));
-  }, [copy, searching, visibleSegments, displaySegments]);
+  const copyableCount = useMemo(
+    () => visibleSegments.filter((segment) => segment.status === 'done' && segment.text.trim()).length,
+    [visibleSegments],
+  );
+  const copyLabel = searching
+    ? t('learningHub:mediaTranscript.copyMatches', { count: copyableCount })
+    : t('learningHub:mediaTranscript.copyAll');
+
+  const handleCopyAll = () => {
+    if (!copyableCount) return;
+    void copy(
+      formatTranscriptForCopy(visibleSegments),
+      t('learningHub:mediaTranscript.copiedSegments', { count: copyableCount }),
+    );
+  };
 
   const handleCopySegment = useCallback(
     (seg: TranscriptSegment) => {
@@ -617,47 +646,75 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   // ---------------------------------------------------------------- 选段
   const exitSelecting = useCallback(() => {
     setSelecting(false);
-    setSelectedIdx(new Set());
-    rangeAnchorRef.current = null;
+    setSelection(new Map());
+    rangeAnchorRef.current = undefined;
   }, []);
 
   const handleToggle = useCallback(
     (seg: TranscriptSegment, range: boolean) => {
       const anchor = rangeAnchorRef.current;
-      setSelectedIdx((prev) => {
-        const next = new Set(prev);
-        if (range && anchor !== null) {
-          const ids = visibleSegments.filter((s) => s.status === 'done').map((s) => s.idx);
-          const from = ids.indexOf(anchor);
-          const to = ids.indexOf(seg.idx);
+      setSelection((prev) => {
+        const next = new Map(prev);
+        if (range && anchor) {
+          const from = visibleSegments.findIndex((s) => sameCue(s, anchor));
+          const to = visibleSegments.indexOf(seg);
           if (from >= 0 && to >= 0) {
-            for (const idx of ids.slice(Math.min(from, to), Math.max(from, to) + 1)) next.add(idx);
+            for (const cue of visibleSegments.slice(Math.min(from, to), Math.max(from, to) + 1)) {
+              if (cue.status === 'done') next.set(cue.idx, cue);
+            }
             return next;
           }
         }
-        if (next.has(seg.idx)) next.delete(seg.idx);
-        else next.add(seg.idx);
+        if (sameCue(seg, next.get(seg.idx))) next.delete(seg.idx);
+        else next.set(seg.idx, seg);
         return next;
       });
-      rangeAnchorRef.current = seg.idx;
+      rangeAnchorRef.current = seg;
     },
     [visibleSegments],
   );
 
   const selectedSegments = useMemo(
-    () => displaySegments
-      .filter((seg) => selectedIdx.has(seg.idx) && seg.status === 'done')
+    () => selection.size === 0 ? [] : displaySegments
+      .filter((seg) => sameCue(seg, selection.get(seg.idx)))
       .sort((a, b) => a.startMs - b.startMs),
-    [displaySegments, selectedIdx],
+    [displaySegments, selection],
   );
+  useEffect(() => {
+    // 被替换的段即使日后再次出现，也需要重新选择。
+    if (selectedSegments.length < selection.size) {
+      setSelection(new Map(selectedSegments.map((seg) => [seg.idx, seg])));
+    }
+    const anchor = rangeAnchorRef.current;
+    if (anchor && !displaySegments.some((seg) => sameCue(seg, anchor))) rangeAnchorRef.current = undefined;
+  }, [displaySegments, selectedSegments, selection]);
+  const hiddenSelection = useMemo(() => {
+    if (!searching || !selectedSegments.length) return [];
+    const visible = new Set(visibleSegments.map((segment) => segment.idx));
+    return selectedSegments.filter((segment) => !visible.has(segment.idx));
+  }, [searching, selectedSegments, visibleSegments]);
+  const selectionReady = selectedSegments.length > 0 && hiddenSelection.length === 0;
+
+  const revealSelection = () => {
+    const first = hiddenSelection[0];
+    if (!first) return;
+    markUserScroll();
+    setQuery('');
+    if (followRafRef.current !== null) window.cancelAnimationFrame(followRafRef.current);
+    followRafRef.current = window.requestAnimationFrame(() => {
+      followRafRef.current = null;
+      rowsRef.current.get(first.idx)?.querySelector<HTMLElement>('[aria-pressed]')?.focus({ preventScroll: true });
+      scrollRowIntoView(first.idx, true);
+    });
+  };
 
   const runSelectionAction = useCallback(
     (action: ((segments: TranscriptSegment[]) => void) | undefined) => {
-      if (!action || selectedSegments.length === 0) return;
+      if (!action || !selectionReady) return;
       action(selectedSegments);
       exitSelecting();
     },
-    [exitSelecting, selectedSegments],
+    [exitSelecting, selectedSegments, selectionReady],
   );
 
   // ---------------------------------------------------------------- 跨插件摘录
@@ -690,9 +747,26 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     const domSelection = typeof window !== 'undefined' ? window.getSelection() : null;
     if (domSelection && !domSelection.isCollapsed && domSelection.toString().trim()
       && domSelection.anchorNode && listRef.current?.contains(domSelection.anchorNode)) return;
+    if (searching) setMatchIdx(seg.idx);
     onSeek(seg);
     emitAutoExcerpt([seg], seg.text);
-  }, [onSeek, emitAutoExcerpt]);
+  }, [onSeek, emitAutoExcerpt, searching]);
+
+  const matchIndex = searching && matchIdx !== null
+    ? visibleSegments.findIndex((seg) => seg.idx === matchIdx)
+    : -1;
+  const jumpMatch = (step: 1 | -1) => {
+    const count = visibleSegments.length;
+    if (!searching || selecting || !count) return;
+    const next = matchIndex < 0
+      ? (step > 0 ? 0 : count - 1)
+      : (matchIndex + step + count) % count;
+    const seg = visibleSegments[next];
+    setMatchIdx(seg.idx);
+    // 查找只控制播放，不触发点击字幕时可选的自动摘录。
+    onSeek(seg);
+    scrollRowIntoView(seg.idx, false);
+  };
 
   // 原生文本选区（移动端长按选词 / 桌面划词）快捷操作条状态
   const [nativeSelection, setNativeSelection] = useState<{
@@ -858,57 +932,90 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
         className,
       )}
     >
-      {/* 统一紧凑工具行：允许窄屏折行，确保 390px 触屏下搜索框不被右侧 44px 按钮压扁 */}
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/25 px-3 py-1.5">
+      {/* 匹配导航和输入框一起换行，触屏始终保留 44px 点击区域。 */}
+      <div className="flex shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-border/25 px-3 py-1 [@media(pointer:coarse)]:gap-y-0">
         {!hideTitle && (
           <h3 className="shrink-0 text-sm font-medium text-foreground">
             {t('learningHub:mediaTranscript.panelTitle')}
           </h3>
         )}
-        <div className="relative flex min-w-[160px] flex-1 items-center">
-          <MagnifyingGlass
-            size={13}
-            className="pointer-events-none absolute left-2.5 text-muted-foreground"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && query) {
-                e.stopPropagation();
-                setQuery('');
-              }
-            }}
-            placeholder={t('learningHub:mediaTranscript.searchPlaceholder')}
-            aria-label={t('learningHub:mediaTranscript.searchLabel')}
-            className={cn(
-              'h-7 w-full rounded-md border border-border/30 bg-foreground/[0.025] pl-7 pr-7 text-xs text-foreground',
-              'placeholder:text-muted-foreground [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-base',
-              'outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
-              '[&::-webkit-search-cancel-button]:hidden',
+        <div className="flex min-w-[min(100%,138px)] flex-1 items-center [@media(pointer:coarse)]:min-w-[min(100%,224px)]">
+          <div className="relative flex min-w-0 flex-1 items-center">
+            <MagnifyingGlass
+              size={13}
+              className="pointer-events-none absolute left-2.5 text-muted-foreground"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={query}
+              enterKeyHint="search"
+              onChange={(e) => changeQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (isComposingKeyEvent(e) || e.altKey || e.metaKey || e.ctrlKey) return;
+                if (e.key === 'Escape' && query) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleFollow();
+                } else if (e.key === 'Enter' && searching && !selecting) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  jumpMatch(e.shiftKey ? -1 : 1);
+                }
+              }}
+              placeholder={t('learningHub:mediaTranscript.searchPlaceholder')}
+              aria-label={t('learningHub:mediaTranscript.searchLabel')}
+              className={cn(
+                'h-7 w-full min-w-0 rounded-md border border-border/30 bg-foreground/[0.025] pl-7 pr-7 text-xs text-foreground',
+                'placeholder:text-muted-foreground [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:pr-11 [@media(pointer:coarse)]:text-base',
+                'outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
+                '[&::-webkit-search-cancel-button]:hidden',
+              )}
+            />
+            {query && (
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="sm"
+                iconOnly
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleFollow}
+                aria-label={t('learningHub:mediaTranscript.clearSearch')}
+                className="absolute right-0 z-10 !h-7 !w-7 rounded text-muted-foreground hover:text-foreground"
+              >
+                <X size={11} aria-hidden="true" />
+              </DsButton>
             )}
-          />
-          {query && (
-            <DsButton
-              type="button"
-              variant="ghost"
-              size="sm"
-              iconOnly
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setQuery('')}
-              aria-label={t('learningHub:mediaTranscript.clearSearch')}
-              className="absolute right-1 z-10 h-5 w-5 lg:h-5 lg:w-5 rounded text-muted-foreground hover:text-foreground"
-            >
-              <X size={11} aria-hidden="true" />
-            </DsButton>
-          )}
+          </div>
+          {searching && !selecting && ([-1, 1] as const).map((step) => {
+            const previous = step < 0;
+            const Icon = previous ? CaretUp : CaretDown;
+            const label = t(previous ? 'learningHub:mediaTranscript.previousMatch' : 'learningHub:mediaTranscript.nextMatch');
+            return (
+              <DsButton
+                key={step}
+                type="button"
+                variant="ghost"
+                size="sm"
+                iconOnly
+                aria-label={label}
+                title={`${label} (${previous ? 'Shift+Enter' : 'Enter'})`}
+                disabled={!visibleSegments.length}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => jumpMatch(step)}
+                className="!h-7 !w-7 shrink-0"
+              >
+                <Icon size={15} aria-hidden="true" />
+              </DsButton>
+            );
+          })}
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-1">
-          <span className="shrink-0 font-mono text-2xs tabular-nums text-muted-foreground">
+        <div className="ml-auto flex shrink-0 items-center gap-1 [@media(pointer:coarse)]:flex-auto">
+          <span aria-live="polite" className="mr-auto shrink-0 font-mono text-2xs tabular-nums text-muted-foreground">
             {searching
-              ? t('learningHub:mediaTranscript.searchResults', { count: visibleSegments.length })
+              ? matchIndex >= 0
+                ? `${matchIndex + 1} / ${visibleSegments.length}`
+                : t('learningHub:mediaTranscript.searchResults', { count: visibleSegments.length })
               : t('learningHub:mediaTranscript.segmentCount', { count: displaySegments.length })}
           </span>
           <DsButton
@@ -919,7 +1026,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             aria-label={t('learningHub:mediaTranscript.textSize', { size: t(`learningHub:mediaTranscript.textSizeLabel.${textSize}`) })}
             title={t('learningHub:mediaTranscript.textSize', { size: t(`learningHub:mediaTranscript.textSizeLabel.${textSize}`) })}
             data-transcript-text-size={textSize}
-            className="h-7 w-7 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+            className="h-7 w-7"
           >
             <TextAa size={14} aria-hidden="true" />
           </DsButton>
@@ -935,7 +1042,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
               title={selecting ? t('learningHub:mediaTranscript.selectDone') : t('learningHub:mediaTranscript.selectMode')}
               data-transcript-select-toggle=""
               className={cn(
-                'h-7 w-7 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11',
+                'h-7 w-7',
                 selecting && 'bg-primary/10 text-primary',
               )}
             >
@@ -950,7 +1057,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             disabled={activeSegmentIdx < 0}
             aria-label={t('learningHub:mediaTranscript.follow')}
             title={t('learningHub:mediaTranscript.follow')}
-            className="h-7 w-7 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+            className="h-7 w-7"
           >
             <Crosshair size={14} aria-hidden="true" />
           </DsButton>
@@ -959,9 +1066,9 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             size="sm"
             iconOnly
             onClick={handleCopyAll}
-            disabled={doneCount === 0}
-            aria-label={t('learningHub:mediaTranscript.copyAll')}
-            title={t('learningHub:mediaTranscript.copyAll')}
+            disabled={!copyableCount}
+            aria-label={copyLabel}
+            title={copyLabel}
             className="h-7 w-7 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
           >
             <Copy size={14} aria-hidden="true" />
@@ -1065,7 +1172,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                 onCopy={handleCopySegment}
                 registerRow={registerRow}
                 selecting={selecting}
-                selected={selectedIdx.has(seg.idx)}
+                selected={sameCue(seg, selection.get(seg.idx))}
                 onToggle={handleToggle}
                 textSize={textSize}
                 onExcerptDragStart={interop ? handleExcerptDragStart : undefined}
@@ -1156,53 +1263,60 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             }
           }}
         >
-          <span className="mr-auto text-xs font-mono tabular-nums text-muted-foreground" aria-live="polite">
-            {selectedSegments.length > 0
-              ? t('learningHub:mediaTranscript.selectedCount', { count: selectedSegments.length })
-              : t('learningHub:mediaTranscript.selectHint')}
+          <span className="mr-auto text-xs tabular-nums text-muted-foreground" aria-live="polite">
+            {hiddenSelection.length > 0
+              ? t('learningHub:mediaTranscript.hiddenSelection', { total: selectedSegments.length, count: hiddenSelection.length })
+              : selectedSegments.length > 0
+                ? t('learningHub:mediaTranscript.selectedCount', { count: selectedSegments.length })
+                : t('learningHub:mediaTranscript.selectHint')}
           </span>
-          {onQuoteSelection && (
+          {hiddenSelection.length > 0 && (
+            <DsButton variant="outline" size="sm" onClick={revealSelection}>
+              {t('learningHub:mediaTranscript.reviewSelection')}
+            </DsButton>
+          )}
+          {hiddenSelection.length === 0 && onQuoteSelection && (
             <DsButton
               variant="ghost"
               size="sm"
               onClick={() => runSelectionAction(onQuoteSelection)}
-              disabled={selectedSegments.length === 0}
+              disabled={!selectionReady}
               className="gap-1.5"
             >
               <ChatCircleText size={14} aria-hidden="true" />
               {t('learningHub:mediaTranscript.quoteSelection')}
             </DsButton>
           )}
-          {onTranslateSelection && (
+          {hiddenSelection.length === 0 && onTranslateSelection && (
             <DsButton
               variant="ghost"
               size="sm"
               onClick={() => runSelectionAction(onTranslateSelection)}
-              disabled={selectedSegments.length === 0}
+              disabled={!selectionReady}
               className="gap-1.5"
             >
               <Translate size={14} aria-hidden="true" />
               {t('learningHub:mediaTranscript.translateSelection', { defaultValue: '查词翻译' })}
             </DsButton>
           )}
-          {onSaveNoteFromSelection && (
+          {hiddenSelection.length === 0 && onSaveNoteFromSelection && (
             <DsButton
               variant="ghost"
               size="sm"
               onClick={() => runSelectionAction(onSaveNoteFromSelection)}
-              disabled={selectedSegments.length === 0}
+              disabled={!selectionReady}
               className="gap-1.5"
             >
               <NotePencil size={14} aria-hidden="true" />
               {t('learningHub:mediaTranscript.timestampNote', { defaultValue: '时间戳笔记' })}
             </DsButton>
           )}
-          {onMakeCardsFromSelection && (
+          {hiddenSelection.length === 0 && onMakeCardsFromSelection && (
             <DsButton
               variant="ghost"
               size="sm"
               onClick={() => runSelectionAction(onMakeCardsFromSelection)}
-              disabled={selectedSegments.length === 0}
+              disabled={!selectionReady}
               className="gap-1.5"
             >
               <CardsThree size={14} aria-hidden="true" />

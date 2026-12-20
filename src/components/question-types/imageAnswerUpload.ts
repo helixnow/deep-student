@@ -10,6 +10,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import i18n from '@/i18n';
+import { fetchQuestionImageContent } from '../questionImageLoader';
 
 import type { QuestionImage } from '@/api/questionBankApi';
 import {
@@ -222,10 +223,7 @@ export function canAddImageAnswerImage(currentCount: number): boolean {
 
 /** 读取附件内容为 data URL（回显缩略图；题目图片同款路径） */
 export async function fetchImageAnswerDataUrl(image: QuestionImage): Promise<string | null> {
-  const result = await invoke<{ content: string | null; found: boolean }>(
-    'vfs_get_attachment_content',
-    { attachmentId: image.id },
-  );
+  const result = await fetchQuestionImageContent(image.id, image.hash);
   if (result.found && result.content) {
     return `data:${image.mime};base64,${result.content}`;
   }

@@ -51,7 +51,7 @@ export interface UsePdfPageRefsReturn {
   /** 构建引用标签字符串，如 [PDF@sourceId:1][PDF@sourceId:3] */
   buildRefTags: () => string;
   /** 构建所选页面的正文快照（供发送时自动作为 <selection> 上下文喂给模型） */
-  getSelectedPagesContext?: () => SelectedPdfPagesContextSnapshot | null;
+  getSelectedPagesContext?: (external?: boolean) => SelectedPdfPagesContextSnapshot | null;
   /** 是否有选中的页码 */
   hasPageRefs: boolean;
 }
@@ -60,7 +60,15 @@ export interface UsePdfPageRefsReturn {
 // Hook 实现
 // ============================================================================
 
-export function usePdfPageRefs(sessionId: string): UsePdfPageRefsReturn {
+// Responsive layouts replace the composer in one React commit. Only the same
+// chat store may take its in-flight selection before the unmount is finalized.
+const remountDrafts = new WeakMap<object, {
+  selection: PdfPageRefUpdate;
+  texts: Map<number, string>;
+  numPages: number;
+}>();
+
+export function usePdfPageRefs(sessionId: string, owner?: object): UsePdfPageRefsReturn {
   const [selection, setSelection] = useState<PdfPageRefUpdate | null>(null);
   if (selection && selection.targetSessionId !== sessionId) setSelection(null);
   const pageRefs = selection?.targetSessionId === sessionId ? selection : null;
@@ -80,6 +88,17 @@ export function usePdfPageRefs(sessionId: string): UsePdfPageRefsReturn {
   useLayoutEffect(() => {
     pageRefsRef.current = null;
     resetText();
+    const draft = owner && remountDrafts.get(owner);
+    if (owner && draft) {
+      remountDrafts.delete(owner);
+      if (draft.selection.targetSessionId === sessionId) {
+        pageTextsMapRef.current = draft.texts;
+        numPagesRef.current = draft.numPages;
+        commit(draft.selection);
+      } else {
+        dispatchTypedEvent('pdf-page-refs:clear', draft.selection, 'document');
+      }
+    }
     if (!sessionId) return;
     const unregister = registerPdfPageRefSession(sessionId);
     const update = addTypedEventListener<PdfPageRefUpdate>('pdf-page-refs:update', (detail) => {
@@ -135,10 +154,22 @@ export function usePdfPageRefs(sessionId: string): UsePdfPageRefsReturn {
       remove();
       const lastComposer = unregister();
       const current = pageRefsRef.current;
-      if (lastComposer && current) dispatchTypedEvent('pdf-page-refs:clear', current, 'document');
       pageRefsRef.current = null;
+      if (!lastComposer || !current) return;
+      if (!owner) {
+        dispatchTypedEvent('pdf-page-refs:clear', current, 'document');
+        return;
+      }
+      const draft = { selection: current, texts: pageTextsMapRef.current, numPages: numPagesRef.current };
+      pageTextsMapRef.current = new Map();
+      remountDrafts.set(owner, draft);
+      queueMicrotask(() => {
+        if (remountDrafts.get(owner) !== draft) return;
+        remountDrafts.delete(owner);
+        dispatchTypedEvent('pdf-page-refs:clear', current, 'document');
+      });
     };
-  }, [sessionId, commit, resetText]);
+  }, [sessionId, owner, commit, resetText]);
 
   const clearPageRefs = useCallback(() => {
     const current = pageRefsRef.current;
@@ -166,7 +197,7 @@ export function usePdfPageRefs(sessionId: string): UsePdfPageRefsReturn {
   }, [sessionId]);
 
   // 构建所选页面的结构化正文快照（发送时自动注入 <selection> 上下文）
-  const getSelectedPagesContext = useCallback((): SelectedPdfPagesContextSnapshot | null => {
+  const getSelectedPagesContext = useCallback((external = false): SelectedPdfPagesContextSnapshot | null => {
     const current = pageRefsRef.current;
     if (current?.targetSessionId !== sessionId || current.pages.length === 0) return null;
     const sorted = [...current.pages].sort((a, b) => a - b);
@@ -180,6 +211,8 @@ export function usePdfPageRefs(sessionId: string): UsePdfPageRefsReturn {
         blocks.push(`### ${citeTag}第 ${p} 页正文\n${pageText}`);
       }
     }
+    // CLI adapters cannot use the built-in resource reader to fill missing pages.
+    if (external && blocks.length !== sorted.length) return null;
     if (blocks.length === 0 && !current.sourceId) return null;
     const header = [
       `文档：《${current.sourceName || 'PDF'}》`,
@@ -189,7 +222,7 @@ export function usePdfPageRefs(sessionId: string): UsePdfPageRefsReturn {
     ]
       .filter(Boolean)
       .join(' ｜ ');
-    const toolHint = current.sourceId
+    const toolHint = current.sourceId && !external
       ? `引用这些页面请使用 [PDF@${current.sourceId}:页码]。如需读取该 PDF 的其他页，请调用 builtin-resource_read(resource_id="${current.sourceId}", page_start=${sorted[0]}, page_end=${sorted[sorted.length - 1]})。`
       : '';
     return {

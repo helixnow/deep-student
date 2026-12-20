@@ -86,6 +86,12 @@ describe('CanvasContextMenu upgrades', () => {
     cleanup();
   });
 
+  function openGroup(key: string) {
+    const trigger = screen.getByRole('menuitem', { name: 'contextMenu.' + key });
+    fireEvent.keyDown(trigger, { key: 'ArrowRight' });
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+  }
+
   function setupMenu(opts?: {
     multiSelect?: boolean;
     onAiNodeAction?: (action: MindMapAiNodeAction, nodeId: string) => void;
@@ -125,12 +131,14 @@ describe('CanvasContextMenu upgrades', () => {
   it('uses dark-mode adaptive palettes from getQuickTextColors/getQuickBgColors', () => {
     isDarkMock.mockReturnValue(false);
     const { unmount } = setupMenu();
+    openGroup('textStyleGroup');
     expect(screen.getByRole('button', { name: `选择颜色 ${QUICK_TEXT_COLORS[0]}` })).toBeTruthy();
     expect(screen.getByRole('button', { name: `选择颜色 ${QUICK_BG_COLORS[0]}` })).toBeTruthy();
     unmount();
 
     isDarkMock.mockReturnValue(true);
     setupMenu();
+    openGroup('textStyleGroup');
     expect(screen.getByRole('button', { name: `选择颜色 ${QUICK_TEXT_COLORS_DARK[0]}` })).toBeTruthy();
     expect(screen.getByRole('button', { name: `选择颜色 ${QUICK_BG_COLORS_DARK[0]}` })).toBeTruthy();
   });
@@ -139,7 +147,9 @@ describe('CanvasContextMenu upgrades', () => {
     const { store, n1, n2 } = setupMenu({ multiSelect: true });
 
     // 批量加粗 + 优先级 P2 + 进度 50% + 待办勾选框
+    openGroup('textStyleGroup');
     fireEvent.click(screen.getByTitle('contextMenu.bold'));
+    openGroup('taskGroup');
     fireEvent.click(screen.getByRole('button', { name: '优先级 2' }));
     fireEvent.click(screen.getByRole('button', { name: '进度 50%' }));
     fireEvent.click(screen.getByRole('menuitem', { name: '显示待办勾选框' }));
@@ -157,6 +167,7 @@ describe('CanvasContextMenu upgrades', () => {
     expect(node2.style?.showCheckbox).toBe(true);
 
     // 批量转闪卡
+    openGroup('studyGroup');
     fireEvent.click(screen.getByRole('menuitem', { name: '转为闪卡' }));
     expect(store.getState().document.root.children.find((c) => c.id === n1)?.isFlashcard).toBe(true);
     expect(store.getState().document.root.children.find((c) => c.id === n2)?.isFlashcard).toBe(true);
@@ -166,6 +177,7 @@ describe('CanvasContextMenu upgrades', () => {
     expect(store.getState().document.summaries?.length).toBe(1);
 
     // 批量复制写入系统剪贴板
+    openGroup('clipboardGroup');
     fireEvent.click(screen.getByRole('menuitem', { name: /contextMenu\.copy \(2\)/ }));
     expect(writeClipboardMock).toHaveBeenCalledWith(
       expect.arrayContaining([
@@ -190,6 +202,7 @@ describe('CanvasContextMenu upgrades', () => {
     const { store, n1 } = setupMenu();
     expect(store.getState().clipboard).toBeNull();
 
+    openGroup('clipboardGroup');
     const pasteItem = screen.getByRole('menuitem', { name: /contextMenu\.pasteAsChild/ });
     expect((pasteItem as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(pasteItem);
@@ -206,6 +219,7 @@ describe('CanvasContextMenu upgrades', () => {
     const onAiNodeAction = vi.fn();
     const { n1 } = setupMenu({ onAiNodeAction });
 
+    openGroup('aiAssistant');
     fireEvent.click(screen.getByRole('menuitem', { name: 'AI 扩写子节点' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'AI 总结当前分支' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'AI 智能生成挖空' }));
@@ -222,6 +236,7 @@ describe('CanvasContextMenu upgrades', () => {
     window.addEventListener('mindmap:ai-action', eventSpy);
     const { n1 } = setupMenu();
 
+    openGroup('aiAssistant');
     fireEvent.click(screen.getByRole('menuitem', { name: 'AI 扩写子节点' }));
 
     expect(eventSpy).toHaveBeenCalledTimes(1);
@@ -242,6 +257,7 @@ describe('CanvasContextMenu upgrades', () => {
     const { store, n1 } = setupMenu();
 
     // 引用到聊天
+    openGroup('aiAssistant');
     fireEvent.click(screen.getByRole('menuitem', { name: '引用到 AI 对话' }));
     await waitFor(() => {
       expect(selectionToChatMock).toHaveBeenCalledWith(expect.objectContaining({
@@ -250,6 +266,7 @@ describe('CanvasContextMenu upgrades', () => {
     });
 
     // 导出讲义
+    openGroup('studyGroup');
     fireEvent.click(screen.getByRole('menuitem', { name: '导出讲义笔记' }));
     await waitFor(() => {
       expect(exportHandoutMock).toHaveBeenCalledTimes(1);
@@ -257,6 +274,7 @@ describe('CanvasContextMenu upgrades', () => {
     });
 
     // 添加超链接：拦截危险协议 + 接受合法 URL + 清除
+    openGroup('insertGroup');
     fireEvent.click(screen.getByRole('menuitem', { name: '添加超链接' }));
     const input = screen.getByLabelText('超链接地址');
     fireEvent.change(input, { target: { value: 'javascript:alert(1)' } });
@@ -277,6 +295,7 @@ describe('CanvasContextMenu upgrades', () => {
     store.setState({ history: { past: [], future: [] } });
 
     // 1. 800ms 内连续执行加粗 + 改文字色：因首变更节点使用 { coalesceKey: null }，应产生 2 条独立 Undo 记录
+    openGroup('textStyleGroup');
     fireEvent.click(screen.getByTitle('contextMenu.bold'));
     fireEvent.click(screen.getByRole('button', { name: `选择颜色 ${QUICK_TEXT_COLORS[0]}` }));
     expect(store.getState().history.past).toHaveLength(2);
@@ -297,6 +316,7 @@ describe('CanvasContextMenu upgrades', () => {
 
     // 2. 多选「转为闪卡」仅产生 1 条 Undo 记录，单步撤销恢复全部节点
     store.setState({ history: { past: [], future: [] } });
+    openGroup('studyGroup');
     fireEvent.click(screen.getByRole('menuitem', { name: '转为闪卡' }));
     expect(store.getState().history.past).toHaveLength(1);
     expect(store.getState().document.root.children.find((c) => c.id === n1)?.isFlashcard).toBe(true);
@@ -314,11 +334,13 @@ describe('CanvasContextMenu upgrades', () => {
     expect(screen.getByTestId('mm-context-menu')).toBeTruthy();
 
     // 色盘色块不使用 hover:scale-* / scale-110
+    openGroup('textStyleGroup');
     const firstColorBtn = screen.getByRole('button', { name: `选择颜色 ${QUICK_TEXT_COLORS[0]}` });
     expect(firstColorBtn.className).not.toContain('hover:scale-');
     expect(firstColorBtn.className).not.toContain('scale-110');
 
     // 打开内联超链接面板后：IME 合成中按 Escape 不关闭任何面板
+    openGroup('insertGroup');
     fireEvent.click(screen.getByRole('menuitem', { name: '添加超链接' }));
     const hrefInput = screen.getByLabelText('超链接地址');
     fireEvent.compositionStart(hrefInput);
@@ -382,6 +404,7 @@ describe('CanvasContextMenu upgrades', () => {
       </MindMapStoreContext.Provider>,
     );
 
+    openGroup('textStyleGroup');
     fireEvent.click(screen.getByTitle('contextMenu.bold'));
     expect(batchSpy).toHaveBeenCalledTimes(1);
   });

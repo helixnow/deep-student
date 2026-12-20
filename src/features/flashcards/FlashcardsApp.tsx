@@ -18,6 +18,7 @@ import {
 } from '@/components/layout/mobileDrawerStyles';
 import { DsButton } from '@/components/ui/DsButton';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
+import { isMobilePlatform } from '@/utils/platform';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useDesktopHeader, useHasDesktopHeaderHost } from '@/components/layout/DesktopHeaderContext';
 import {
@@ -76,6 +77,9 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
   // 在桌面学习桌面（viewport >= 768px）的窄窗/平板 768×1024 最大化窗内，MobileSlidingLayout 不会渲染
   // MobileInFlowHeader；此时必须沿用顶部 4 页签栏，而非按容器宽误切到无顶栏的移动端分支。
   const useMobileChrome = mobileLayout ? mobileLayout.isMobile : isSmallScreen;
+  // Keep the same parent for the review editor and library composer when a
+  // phone rotates into the wide shell. Only the drawer and header change.
+  const keepSlidingLayout = useMobileChrome || (!embedded && isMobilePlatform());
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [mobileChrome, setMobileChrome] = useState<FlashcardsMobileChrome | null>(null);
   const [pendingComposerRequest, setPendingComposerRequest] = useState<{
@@ -380,13 +384,14 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
   return (
     <div ref={rootRef} className="wb-fc-root flex flex-col overflow-hidden" data-flashcards-app>
       <FlashcardsMobileChromeContext.Provider value={useMobileChrome && isActive ? setMobileChrome : null}>
-        {useMobileChrome ? (
+        {keepSlidingLayout ? (
           <MobileSlidingLayout
-            sidebar={sidebarOpen ? mobileSidebar : <div aria-hidden="true" />}
-            sidebarOpen={sidebarOpen}
+            sidebar={useMobileChrome ? (sidebarOpen ? mobileSidebar : <div aria-hidden="true" />) : null}
+            sidebarWidth={useMobileChrome ? 'auto' : 0}
+            sidebarOpen={useMobileChrome && sidebarOpen}
             onSidebarOpenChange={setSidebarOpen}
             // Subpages own back navigation; review cards own swipe-to-rate gestures.
-            enableGesture={screen !== 'session' && !onBack}
+            enableGesture={useMobileChrome && screen !== 'session' && !onBack}
             showSidebarAppNavigation
             showContentOverlay
             className="flex-1"

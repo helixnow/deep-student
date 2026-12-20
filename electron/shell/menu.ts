@@ -15,25 +15,50 @@ export const MENU_EVENTS = {
   report_issue: 'menu://report-issue',
 } as const;
 
-export function installMenu(platform: NodeJS.Platform, version: string, emit: (event: string) => void): void {
+type MenuAccelerators = Partial<Record<keyof typeof MENU_EVENTS, string | null>>;
+
+/** Only the main window can update the existing menu's labels and shortcut assignments. */
+export function bindMenu(platform: NodeJS.Platform, version: string, emit: (event: string) => void,
+  residency: { language: string }): (payload: unknown) => void {
+  const accelerators: MenuAccelerators = {};
+  residency.language = app.getLocale();
+  const render = () => installMenu(platform, version, emit, residency.language, accelerators);
+  render();
+  return (payload) => {
+    if (!payload || typeof payload !== 'object') return;
+    const { language, accelerators: updates } = payload as { language?: unknown; accelerators?: MenuAccelerators };
+    if (typeof language === 'string' && language) residency.language = language;
+    if (updates && typeof updates === 'object') {
+      for (const key of Object.keys(MENU_EVENTS) as Array<keyof typeof MENU_EVENTS>) {
+        const value = updates[key];
+        if (value === null || typeof value === 'string') accelerators[key] = value;
+      }
+    }
+    if (platform === 'darwin') render();
+  };
+}
+
+export function installMenu(platform: NodeJS.Platform, version: string, emit: (event: string) => void,
+  language = 'en-US', accelerators: MenuAccelerators = {}): void {
   if (platform !== 'darwin') {
     Menu.setApplicationMenu(null);
     return;
   }
   app.setAboutPanelOptions({ applicationName: 'Deep Student', applicationVersion: version, copyright: 'Deep Student contributors' });
+  const en = /^en(?:-|$)/i.test(language);
   const item = (id: keyof typeof MENU_EVENTS, label: string, accelerator?: string): MenuItemConstructorOptions => ({
     id,
     label,
-    ...(accelerator !== undefined ? { accelerator } : {}),
+    ...(accelerators[id] === null ? {} : { accelerator: accelerators[id] ?? accelerator }),
     click: () => emit(MENU_EVENTS[id]),
   });
   const template: MenuItemConstructorOptions[] = [
     {
       label: 'Deep Student',
       submenu: [
-        { role: 'about', label: 'About Deep Student' },
+        { role: 'about', label: en ? 'About Deep Student' : '关于 Deep Student' },
         { type: 'separator' },
-        item('preferences', 'Preferences…', 'CmdOrCtrl+,'),
+        item('preferences', en ? 'Preferences…' : '设置…', 'CmdOrCtrl+,'),
         { type: 'separator' },
         { role: 'services' },
         { type: 'separator' },
@@ -44,17 +69,17 @@ export function installMenu(platform: NodeJS.Platform, version: string, emit: (e
         { role: 'quit' },
       ],
     },
-    { label: 'File', submenu: [item('new_session', 'New Conversation', 'CmdOrCtrl+N'), { type: 'separator' }, item('close_window', 'Close Window', 'CmdOrCtrl+W')] },
+    { label: en ? 'File' : '文件', submenu: [item('new_session', en ? 'New Conversation' : '新建对话', 'CmdOrCtrl+N'), { type: 'separator' }, item('close_window', en ? 'Close Window' : '关闭窗口', 'CmdOrCtrl+W')] },
     {
-      label: 'Edit',
+      label: en ? 'Edit' : '编辑',
       submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }],
     },
     {
-      label: 'View',
-      submenu: [item('command_palette', 'Command Palette…', 'CmdOrCtrl+K'), item('toggle_sidebar', 'Toggle Sidebar', 'CmdOrCtrl+B'), { type: 'separator' }, { role: 'togglefullscreen' }],
+      label: en ? 'View' : '显示',
+      submenu: [item('command_palette', en ? 'Command Palette…' : '命令面板…', 'CmdOrCtrl+K'), item('toggle_sidebar', en ? 'Toggle Sidebar' : '切换侧边栏', 'CmdOrCtrl+B'), { type: 'separator' }, { role: 'togglefullscreen' }],
     },
-    { label: 'Window', submenu: [{ role: 'minimize' }, { role: 'zoom' }] },
-    { label: 'Help', submenu: [item('documentation', 'Deep Student Documentation'), item('report_issue', 'Report Issue…')] },
+    { label: en ? 'Window' : '窗口', submenu: [{ role: 'minimize' }, { role: 'zoom' }] },
+    { label: en ? 'Help' : '帮助', submenu: [item('documentation', en ? 'Deep Student Documentation' : 'Deep Student 使用文档'), item('report_issue', en ? 'Report Issue…' : '反馈问题…')] },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }

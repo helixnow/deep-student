@@ -84,15 +84,6 @@ export function cardsTableHasColumn(db: SqlExecutor, column: string): boolean {
   ) !== 0;
 }
 
-/** `SELECT EXISTS(SELECT 1 FROM pragma_table_info('notes') WHERE name = 'data')`。 */
-export function notesTableHasDataColumn(db: SqlExecutor): boolean {
-  return Number(
-    db.pluck<number>(
-      "SELECT EXISTS(SELECT 1 FROM pragma_table_info('notes') WHERE name = 'data')",
-    ) ?? 0,
-  ) !== 0;
-}
-
 /** `SELECT models, decks FROM col LIMIT 1`（legacy schema 的模型/牌组 JSON）。 */
 export function readLegacyCollectionMetadata(db: SqlExecutor): { models: string; decks: string } {
   const row = db.one<{ models: string; decks: string }>('SELECT models, decks FROM col LIMIT 1');
@@ -148,6 +139,7 @@ export interface LegacyCollectionCardRow {
   tags: string;
   flds: string;
   note_data: string;
+  note_guid: string;
   sched_type?: number | null;
   sched_queue?: number | null;
   sched_due?: number | null;
@@ -162,6 +154,7 @@ export interface LegacyCardQueryShape {
   hasSchedColumns: boolean;
   hasCardData: boolean;
   hasNoteData: boolean;
+  hasNoteGuid: boolean;
 }
 
 /**
@@ -176,6 +169,7 @@ export function iterateLegacyCollectionCards(
   db: SqlExecutor,
   shape: LegacyCardQueryShape,
 ): IterableIterator<LegacyCollectionCardRow> {
+  const guidSelect = shape.hasNoteGuid ? 'n.guid AS note_guid' : "'' AS note_guid";
   const noteDataSelect = shape.hasNoteData ? 'n.data AS note_data' : "'' AS note_data";
   const schedSelect = shape.hasSchedColumns
     ? shape.hasCardData
@@ -188,7 +182,7 @@ export function iterateLegacyCollectionCards(
     : '';
   const sql = `SELECT c.id AS card_id, c.nid AS note_id, c.did AS deck_id,
                       c.ord AS card_ord, n.mid AS model_id, n.tags AS tags,
-                      n.flds AS flds, ${noteDataSelect}${schedSelect}
+                      n.flds AS flds, ${guidSelect}, ${noteDataSelect}${schedSelect}
                FROM cards c
                JOIN notes n ON n.id = c.nid
                ORDER BY c.nid, c.ord, c.id`;
@@ -322,6 +316,7 @@ export interface ExistingApkgCardFingerprint {
   documentId: string;
   modelId: string;
   noteId: string;
+  guid: string | null;
   cardOrd: string;
   front: string;
   back: string;
@@ -330,20 +325,22 @@ export interface ExistingApkgCardFingerprint {
 
 /** 只将待导入笔记的候选卡正文送入 JS。逐行匹配，避免在内存中复制整个旧库。 */
 export function iterateExistingApkgCards(
-  db: SqlExecutor, noteIds: Iterable<string>,
+  db: SqlExecutor, noteIds: Iterable<string>, guids: Iterable<string>,
 ): IterableIterator<ExistingApkgCardFingerprint> {
   return db.iterate<ExistingApkgCardFingerprint>(`
     SELECT dt.document_id AS documentId,
            CAST(json_extract(ac.extra_fields_json, '$.AnkiModelId') AS TEXT) AS modelId,
            CAST(json_extract(ac.extra_fields_json, '$.AnkiNoteId') AS TEXT) AS noteId,
            CAST(json_extract(ac.extra_fields_json, '$.AnkiCardOrd') AS TEXT) AS cardOrd,
+           json_extract(ac.extra_fields_json, '$._anki_guid') AS guid,
            ac.front, ac.back, ac.text
     FROM anki_cards ac
     INNER JOIN document_tasks dt ON dt.id = ac.task_id
     WHERE ac.source_type = 'apkg_import'
       AND ac.deleted_at IS NULL AND dt.deleted_at IS NULL
       AND CASE WHEN json_valid(ac.extra_fields_json)
-        THEN CAST(json_extract(ac.extra_fields_json, '$.AnkiNoteId') AS TEXT)
-      END IN (SELECT value FROM json_each(?1))
-  `, [JSON.stringify([...noteIds])]);
+        THEN CAST(json_extract(ac.extra_fields_json, '$.AnkiNoteId') AS TEXT) IN (SELECT value FROM json_each(?1))
+          OR json_extract(ac.extra_fields_json, '$._anki_guid') IN (SELECT value FROM json_each(?2))
+      END
+  `, [JSON.stringify([...noteIds]), JSON.stringify([...guids])]);
 }

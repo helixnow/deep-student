@@ -497,7 +497,14 @@ describe('W3B-1 regressions (BUG-2, BUG-5, BUG-6)', () => {
       has_pending_changes: true,
       total_pending_changes: 7,
       total_synced_changes: 0,
-      databases: [],
+      databases: [{
+        id: 'vfs',
+        knowledge: 'known',
+        has_change_log: true,
+        pending_changes: 7,
+        synced_changes: 0,
+        last_sync_at: null,
+      }],
       last_sync_at: null,
       device_id: 'device-test',
     });

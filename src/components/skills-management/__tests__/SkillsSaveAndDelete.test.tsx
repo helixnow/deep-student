@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SkillDefinition } from '@/features/chat/skills/types';
 
 const mockSkills = vi.hoisted(() => ({
+  small: false,
   items: [] as SkillDefinition[],
   createSkill: vi.fn(),
   updateSkill: vi.fn(),
@@ -18,7 +19,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 vi.mock('@/hooks/useBreakpoint', () => ({
-  useBreakpoint: () => ({ isSmallScreen: false }),
+  useBreakpoint: () => ({ isSmallScreen: mockSkills.small }),
 }));
 
 vi.mock('@/app/shell/DesktopShellHeaderPortal', () => ({
@@ -78,15 +79,144 @@ vi.mock('@/features/chat/skills/skillTrustStorage', () => ({
 }));
 
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { getSkillsAgentSurface } from '@/features/workbench/apps/system/agentSurfaceRegistry';
 import { SkillEditorModal } from '../SkillEditorModal';
 import { SkillsManagementPage } from '../SkillsManagementPage';
 
 describe('S4-06 SkillsManagementPage save-to-take-effect & editor delete confirmation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockSkills.small = false;
     mockSkills.items = [];
     mockSkills.reloadSkills.mockResolvedValue({ total: 1, builtin: 0, global: 1, project: 0, errors: 0 });
     mockSkills.setSkillTrustOverride.mockResolvedValue({ skill_id: 'my-study-skill', trusted: true, package_sha256: 'abc' });
+  });
+
+  it('keeps the instruction selection and keyboard focus across both editor layouts', async () => {
+    const page = () => <SkillsManagementPage />;
+    const { rerender } = render(page());
+    fireEvent.click(await screen.findByText('skills:management.create'));
+    const instructions = screen.getByTestId('skill-content-textarea') as HTMLTextAreaElement;
+    fireEvent.change(instructions, { target: { value: 'An editable draft' } });
+    instructions.focus();
+    instructions.setSelectionRange(3, 11);
+    fireEvent.select(instructions);
+    mockSkills.small = true;
+    rerender(page());
+    const compact = screen.getByTestId('skill-content-textarea') as HTMLTextAreaElement;
+    expect(compact).toHaveFocus();
+    expect([compact.selectionStart, compact.selectionEnd]).toEqual([3, 11]);
+    compact.setSelectionRange(5, 5);
+    fireEvent.select(compact);
+    mockSkills.small = false;
+    rerender(page());
+    const restored = screen.getByTestId('skill-content-textarea') as HTMLTextAreaElement;
+    expect(restored).toHaveFocus();
+    expect(restored.selectionStart).toBe(5);
+  });
+
+  it('makes the list inert, labels the editor fields and exposes the pane size to the keyboard', async () => {
+    render(<SkillsManagementPage />);
+    const create = await screen.findByRole('button', { name: 'skills:management.create' });
+    create.focus();
+    fireEvent.click(create);
+    expect(create.closest('[inert]')).toBeTruthy();
+    const divider = screen.getByRole('separator', { name: /resizable.dragToResizeWidth/ });
+    expect(divider).toHaveAttribute('tabindex', '0');
+    expect(divider).toHaveAttribute('aria-valuenow', '40');
+    for (const [key, percent] of [['ArrowRight', '48'], ['End', '60'], ['Home', '30']]) {
+      fireEvent.keyDown(divider, { key });
+      expect(divider).toHaveAttribute('aria-valuenow', percent);
+    }
+    for (const field of ['id', 'name', 'description', 'author', 'version', 'priority', 'dependencies', 'related_skills']) {
+      const input = screen.getByLabelText(new RegExp('^skills:editor.' + field + '( \\*)?$'));
+      expect(input.id).toBeTruthy();
+      if (['priority', 'dependencies', 'related_skills'].includes(field)) {
+        expect(input).toHaveAccessibleDescription('skills:editor.' + field + '_hint');
+      }
+    }
+    fireEvent.keyDown(divider, { key: 'Escape' });
+    await waitFor(() => expect(create).toHaveFocus());
+    expect(create.closest('[inert]')).toBeNull();
+  });
+
+  it('can recover from an empty skill search without showing first-install instructions', async () => {
+    mockSkills.items = [{ id: 'demo', name: 'Demo', description: 'Example', location: 'global', content: 'Demo' }];
+    render(<SkillsManagementPage />);
+    await screen.findByText('Demo');
+    const search = screen.getByPlaceholderText('skills:selector.searchPlaceholder');
+    fireEvent.change(search, { target: { value: 'r6-not-present' } });
+    expect(screen.getByRole('status')).toHaveTextContent('skills:selector.noResults');
+    expect(screen.queryByText('skills:selector.emptyHint')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'skills:selector.clearFilters' }));
+    expect(await screen.findByText('Demo')).toBeInTheDocument();
+    expect(search).toHaveFocus();
+  });
+
+  it('retains edits and the dirty state across compact and full editor layouts', async () => {
+    const dirty = vi.fn();
+    const page = () => <SkillsManagementPage onDirtyChange={dirty} />;
+    const { rerender } = render(page());
+    fireEvent.click(await screen.findByText('skills:management.create'));
+    fireEvent.change(screen.getByPlaceholderText('skills:editor.id_placeholder'), { target: { value: 'keep-me' } });
+    fireEvent.change(screen.getByPlaceholderText('skills:editor.name_placeholder'), { target: { value: 'Review' } });
+    fireEvent.change(screen.getByTestId('skill-content-textarea'), { target: { value: 'My draft' } });
+    mockSkills.small = true;
+    rerender(page());
+    expect(screen.getByPlaceholderText('skills:editor.id_placeholder')).toHaveValue('keep-me');
+    fireEvent.change(screen.getByPlaceholderText('skills:editor.description_placeholder'), {
+      target: { value: 'Written in the compact editor' },
+    });
+    mockSkills.small = false;
+    rerender(page());
+    expect(screen.getByTestId('skill-content-textarea')).toHaveValue('My draft');
+    expect(screen.getByPlaceholderText('skills:editor.name_placeholder')).toHaveValue('Review');
+    expect(screen.getByPlaceholderText('skills:editor.description_placeholder')).toHaveValue('Written in the compact editor');
+    expect(dirty).toHaveBeenLastCalledWith(true);
+    expect(mockSkills.createSkill).not.toHaveBeenCalled();
+  });
+
+  it('ignores Escape outside the editor and requires an explicit discard for a dirty draft', async () => {
+    render(<SkillsManagementPage />);
+    fireEvent.click(await screen.findByText('skills:management.create'));
+    const name = screen.getByPlaceholderText('skills:editor.name_placeholder');
+    fireEvent.change(name, { target: { value: 'Pending changes' } });
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(name).toHaveValue('Pending changes');
+    fireEvent.keyDown(name, { key: 'Escape' });
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent('Pending changes');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+    expect(name).toHaveValue('Pending changes');
+    fireEvent.keyDown(name, { key: 'Escape' });
+    fireEvent.click(await screen.findByRole('button', { name: 'common:actions.discard' }));
+    await waitFor(() => expect(name).not.toBeInTheDocument());
+    fireEvent.click(screen.getByText('skills:management.create'));
+    expect(screen.getByPlaceholderText('skills:editor.name_placeholder')).toHaveValue('');
+  });
+
+  it('cannot carry an unsaved draft to a different skill from a workbench command', async () => {
+    mockSkills.items = [{
+      id: 'existing',
+      name: 'Existing skill',
+      description: 'From storage',
+      location: 'global',
+      sourcePath: '/skills/existing/SKILL.md',
+      content: 'Stored instructions',
+      isBuiltin: false,
+    }];
+    render(<SkillsManagementPage workbenchWindowId="draft-window" />);
+    await screen.findByText('Existing skill');
+    fireEvent.click(screen.getByText('skills:management.create'));
+    const name = screen.getByPlaceholderText('skills:editor.name_placeholder');
+    fireEvent.change(name, { target: { value: 'New skill draft' } });
+    const surface = getSkillsAgentSurface('draft-window');
+    expect(surface?.openSkill('existing')).toBe(false);
+    expect(name).toHaveValue('New skill draft');
+    expect(surface?.snapshot().selectedSkillId).toBeNull();
+    expect(mockSkills.updateSkill).not.toHaveBeenCalled();
   });
 
   it('auto-enables and auto-trusts a newly created custom skill on save with a single success toast', async () => {

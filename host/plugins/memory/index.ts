@@ -236,7 +236,8 @@ export default definePlugin<MemoryPluginConfig | undefined>({
     ctx.provide('insight', createInsightCommandService({
       service: () => {
         const repos = resolveRepos();
-        return new InsightService(ctx.storage.database('vfs'), repos.resources);
+        return new InsightService(ctx.storage.database('vfs'), repos.resources,
+          (id, card, jobId) => service.refreshInsightProjection(id, card, jobId));
       },
       runJobs: batchSize => service.runInsightJobs(batchSize),
     }));

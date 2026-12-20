@@ -11,7 +11,7 @@ import { STATUS_NOT_FOUND, verifyDocumentOwnership } from './card-access.ts';
 import { parseChatAnkiWaitArgs, type ChatAnkiWaitArgs } from './executor-args.ts';
 import {
   BLOCK_STATUS, chatankiSensitivityForCall, classifyGenerationTerminal, computeTaskCounts,
-  generationTerminalStage, projectChatankiWorkflow, tasksLimitReached,
+  generationTerminalStage, humanizeChatAnkiError, projectChatankiWorkflow, tasksLimitReached,
 } from './executor-helpers.ts';
 import { errorText, stripToolNamespace } from './execution.ts';
 import { deepMergeValue } from './mutation-target.ts';
@@ -237,7 +237,7 @@ export async function executeChatAnkiWait(
           }
           if (!documentAuthoritative && block.status === BLOCK_STATUS.ERROR) {
             finalStatus = 'error';
-            finalError = block.error ?? finalError;
+            if (block.error != null) finalError = humanizeChatAnkiError(block.error);
             break;
           }
         }
@@ -307,7 +307,8 @@ export async function executeChatAnkiWait(
     const cards = ankiDb.cards.getCardsForDocument(finalDocumentId);
     output.usableCards = cards.filter((card) => !card.is_error_card).length;
     if (tasks.length > 0) {
-      output = deepMergeValue(output, projectChatankiWorkflow(tasks, cards, null, 0).outputPatch) as Record<string, unknown>;
+      const projection = projectChatankiWorkflow(tasks, cards, null, 0, 'tool');
+      output = deepMergeValue(output, projection.outputPatch) as Record<string, unknown>;
     }
     if (chatDb !== null) {
       try {

@@ -3,6 +3,7 @@ import type { DstuNode } from '@/dstu/types';
 import {
   createAppsProvider,
   formatDstuSearchSubtitle,
+  stripSnippetMarkers,
   isInternalDstuPath,
   type WorkbenchSearchHost,
 } from '../globalSearchProviders';
@@ -19,6 +20,13 @@ function makeNode(overrides: Partial<DstuNode>): DstuNode {
 }
 
 describe('formatDstuSearchSubtitle & isInternalDstuPath', () => {
+  it('keeps the human-readable PDF source for complete links, cut-off excerpts and chat citations', () => {
+    const excerpt = 'NADPH [摘自讲义第 17 页](pdfref://file_bio?page=17&quote=NADPH%20';
+    expect(stripSnippetMarkers(excerpt)).toBe('NADPH 摘自讲义第 17 页');
+    expect(stripSnippetMarkers(excerpt + ') ATP')).toBe('NADPH 摘自讲义第 17 页 ATP');
+    expect(stripSnippetMarkers('**<mark>NADPH</mark>** [PDF@file_bio:17]')).toBe('NADPH p.17');
+  });
+
   it('detects paths made solely of internal resource ID segments', () => {
     expect(isInternalDstuPath('/note_PHl5lOii3y')).toBe(true);
     expect(isInternalDstuPath('/fld_abc123/note_PHl5lOii3y')).toBe(true);

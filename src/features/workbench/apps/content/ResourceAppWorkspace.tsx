@@ -313,7 +313,9 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
   const [selectedId, setSelectedId] = useState<string | null>(initialResourceId ?? null);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const listRequestRef = useRef(0);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sizeClass, setSizeClass] = useState<WbSysSizeClass>('wide');
   // 用户显式选择过「展开 / 收起」才有值；未选择时按窗口宽度自动决定
@@ -469,15 +471,22 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
     [clampFloatingWindowBounds, windowId],
   );
 
+  const invalidatePendingList = useCallback(() => {
+    listRequestRef.current += 1;
+    setLoading(false);
+  }, []);
+
   const loadItems = useCallback(async () => {
+    const requestId = ++listRequestRef.current;
     setLoading(true);
-    setError(null);
+    setListError(null);
     const result = await dstu.list('/', {
       typeFilter: type,
       sortBy: 'updatedAt',
       sortOrder: 'desc',
       limit: 500,
     });
+    if (requestId !== listRequestRef.current) return;
     if (result.ok) {
       setEditingId((current) => (
         current && !result.value.some((item) => item.id === current) ? null : current
@@ -536,7 +545,7 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
         }
       }
     } else {
-      setError(result.error.toUserMessage());
+      setListError(result.error.toUserMessage());
     }
     setLoading(false);
   }, [type]);
@@ -544,7 +553,10 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
   useEffect(() => {
     void loadItems();
     const unwatch = dstu.watch('*', () => void loadItems());
-    return () => unwatch();
+    return () => {
+      listRequestRef.current += 1;
+      unwatch();
+    };
   }, [loadItems]);
 
   const setSettingsView = useCallback((open: boolean, resourceId = selectedIdRef.current) => {
@@ -669,18 +681,25 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
     button?.scrollIntoView?.({ block: 'nearest' });
   }, []);
 
-  const createResourceNow = useCallback(async () => {
+  const createResourceNow = useCallback(async (discardConfirmed = false) => {
     if (creating) return;
+    const sourceId = selectedIdRef.current;
     setCreating(true);
-    setError(null);
     const result = await createEmpty({ type });
     setCreating(false);
+    if (discardConfirmed) setPendingNavigation(null);
     if (!result.ok) {
-      setError(result.error.toUserMessage());
+      setCreateError(result.error.toUserMessage());
       return;
     }
+    invalidatePendingList();
+    setCreateError(null);
     setItems((current) => [result.value, ...current.filter((item) => item.id !== result.value.id)]);
-    commitResourceSelection(result.value.id);
+    // A late response should neither override a newer selection nor discard edits
+    // made while creation was in flight. The new item remains available on cancel.
+    if (selectedIdRef.current !== sourceId) return;
+    if (discardConfirmed) commitResourceSelection(result.value.id);
+    else if (!selectResource(result.value.id)) return;
     requestAnimationFrame(() => {
       const viewport = listViewportRef.current;
       if (!viewport) return;
@@ -689,7 +708,7 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
         .querySelector<HTMLElement>(`[data-resource-id="${escaped}"]`)
         ?.scrollIntoView?.({ block: 'nearest' });
     });
-  }, [commitResourceSelection, creating, type]);
+  }, [commitResourceSelection, creating, invalidatePendingList, selectResource, type]);
 
   const createResource = useCallback(() => {
     if (creating) return;
@@ -703,8 +722,14 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
 
   const confirmPendingNavigation = useCallback(() => {
     const action = pendingNavigation;
-    setPendingNavigation(null);
     if (!action) return;
+    if (action.kind === 'create' && action.confirmation === 'unsaved') {
+      // Keep this confirmation modal until creation settles, so the accepted
+      // discard cannot silently apply to more edits or prompt twice.
+      void createResourceNow(true);
+      return;
+    }
+    setPendingNavigation(null);
     if (action.confirmation === 'review') {
       useReviewPlanStore.getState().endSession();
       // Re-enter the normal navigation path after ending review. It may still
@@ -721,7 +746,6 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
       commitResourceSelection(action.resourceId);
       return;
     }
-    void createResourceNow();
   }, [commitResourceSelection, createResource, createResourceNow, pendingNavigation, selectResource]);
 
   const visibleItems = useMemo(() => {
@@ -735,6 +759,8 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
   visibleItemsRef.current = visibleItems;
 
   const selectedItem = items.find((item) => item.id === selectedId) ?? null;
+  const firstUse = !loading && !listError && !createError && items.length === 0;
+  const noMatches = items.length > 0 && visibleItems.length === 0;
   const compact = sizeClass === 'compact';
   // 未打开资源时主区空态提示「从左侧选择」，列表必须可见
   const sidebarCollapsed = !compact
@@ -871,6 +897,7 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
         setSidebarPeek(false);
       }
 
+      invalidatePendingList();
       setItems((current) => current.filter((entry) => entry.id !== target.id));
       setPendingDelete(null);
       setDeleteError(null);
@@ -881,7 +908,7 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
       pendingConfirmedDeletionIdsRef.current.delete(target.id);
       setDeletingId(null);
     }
-  }, [deletingId, getDisplayName, getLeaveConfirmation, pendingDelete, t, type]);
+  }, [deletingId, getDisplayName, getLeaveConfirmation, invalidatePendingList, pendingDelete, t, type]);
 
   const toggleNavigation = useCallback(() => {
     if (compact) {
@@ -1056,6 +1083,23 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
     [handleShortcut, isActive],
   );
 
+  const failure = createError || listError;
+  const recovery = failure && (
+    <>
+      <strong>{t(createError ? 'resourceHome.createFailed' : 'resourceHome.loadFailed')}</strong>
+      <span>{failure}</span>
+      <DsButton
+        variant="outline"
+        size="sm"
+        disabled={creating}
+        onClick={createError ? createResource : () => void loadItems()}
+      >
+        {creating && <ArrowClockwise size={14} className="animate-spin motion-reduce:animate-none" />}
+        {t(createError ? 'resourceHome.retryCreate' : 'resourceHome.retry')}
+      </DsButton>
+    </>
+  );
+
   return (
     <div
       ref={hostRef}
@@ -1155,26 +1199,20 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
           trackOffsetBottom={8}
           trackOffsetRight={1}
         >
-          {loading && items.length === 0 ? (
+          {recovery && (
+            <div className="wb-resource-workspace-message" role="alert" data-wb-drawer-stay>
+              <WarningCircle size={22} aria-hidden />
+              {recovery}
+            </div>
+          )}
+          {recovery && !visibleItems.length ? null : loading && items.length === 0 ? (
             <div className="wb-resource-workspace-loading" role="status">
               {[0, 1, 2, 3, 4].map((index) => <i key={index} />)}
             </div>
-          ) : error ? (
-            <div className="wb-resource-workspace-message" role="alert">
-              <WarningCircle size={22} />
-              <span>{error}</span>
-              <DsButton
-                variant="outline"
-                size="sm"
-                onClick={() => void loadItems()}
-              >
-                {t('resourceHome.retry')}
-              </DsButton>
-            </div>
           ) : visibleItems.length === 0 ? (
-            <div className="wb-resource-workspace-message">
+            <div className="wb-resource-workspace-message" role="status">
               <span>
-                {query
+                {noMatches
                   ? t('workbench:resourceHome.noMatches')
                   : t('workbench:resourceHome.empty')}
               </span>
@@ -1295,7 +1333,7 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
           })}
         </CustomScrollArea>
 
-        {hasSettingsEntry && (
+        {hasSettingsEntry && items.length > 0 && (
           <div className="wb-resource-workspace-settings" data-wb-drawer-stay>
             <WorkbenchSidebarRow
               isActive={settingsOpen}
@@ -1339,11 +1377,30 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
             externalSettingsNavigation={hasSettingsEntry}
             externalSettingsOpen={settingsOpen}
           />
+        ) : recovery ? (
+          <div className="wb-resource-workspace-empty">
+            <WarningCircle size={38} weight="thin" aria-hidden />
+            {recovery}
+          </div>
+        ) : loading && !items.length ? (
+          <div className="wb-resource-workspace-empty" role="status" aria-busy>
+            {t('common:loading')}
+          </div>
+        ) : noMatches ? (
+          <div className="wb-resource-workspace-empty">
+            <strong>{t('resourceHome.noMatches')}</strong>
+            <DsButton variant="outline" size="sm" onClick={() => {
+              setQuery('');
+              selectLibraryView('all');
+            }}>
+              {t('resourceWorkspace.showAll')}
+            </DsButton>
+          </div>
         ) : (
           <div className="wb-resource-workspace-empty">
-            <ResourceIcon size={38} weight="thin" />
-            <strong>{t('workbench:resourceWorkspace.selectTitle')}</strong>
-            <span>{t('workbench:resourceWorkspace.selectHint')}</span>
+            <ResourceIcon size={38} weight="thin" aria-hidden />
+            <strong>{firstUse ? t(`resourceWorkspace.firstUse.${type}`) : t('resourceWorkspace.selectTitle')}</strong>
+            <span>{firstUse ? t(`resourceWorkspace.firstStep.${type}`) : t('resourceWorkspace.selectHint')}</span>
             <DsButton
               size="sm"
               onClick={createResource}
@@ -1359,8 +1416,9 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
       <DsAlertDialog
         open={pendingNavigation !== null}
         onOpenChange={(open) => {
-          if (!open) setPendingNavigation(null);
+          if (!open && !(pendingNavigation?.kind === 'create' && creating)) setPendingNavigation(null);
         }}
+        loading={pendingNavigation?.kind === 'create' && creating}
         icon={<WarningCircle size={20} className="text-warning" />}
         title={pendingNavigation?.confirmation === 'review'
           ? t('resourceWorkspace.reviewExitTitle')

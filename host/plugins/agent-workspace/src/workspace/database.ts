@@ -14,7 +14,7 @@ import {
 import { readyOrPublishedDeletionExists, workspaceIndexExists } from '../../repository/chat-v2-repository.ts';
 import {
   applyWorkspaceSchema, checkpointTruncate, errorMessage, migrateWorkspaceSchema, quickCheck,
-  configureDeletionJournal, enableDeletionJournalForeignKeys,
+  configureDeletionJournal, enableDeletionJournalForeignKeys, workspaceOwner,
 } from '../../repository/schema.ts';
 import { chronoStamp, civilTime, nowEpochNanos } from '../../../../platform/time/index.ts';
 
@@ -23,7 +23,7 @@ export const WORKSPACE_ID_MAX_LEN = 128;
 
 /** 打开数据库文件的注入点（产线 = ctx.storage.openFile，测试 = node:sqlite 适配器）。 */
 export interface WorkspaceStoreIo {
-  open(dbPath: string): SqlExecutor;
+  open(dbPath: string, mustExist?: boolean): SqlExecutor;
   close?(db: SqlExecutor): void;
 }
 
@@ -96,12 +96,18 @@ export class WorkspaceDatabase {
     workspacesDir: string,
     workspaceId: string,
     logger: WorkspaceLogger = silentWorkspaceLogger,
+    mustExist = false,
   ): WorkspaceDatabase {
     validateWorkspaceId(workspaceId);
-    try {
-      fs.mkdirSync(workspacesDir, { recursive: true });
-    } catch (error) {
-      throw new Error(`Failed to create workspaces directory: ${errorMessage(error)}`);
+    const dbPath = path.join(workspacesDir, `ws_${workspaceId}.db`);
+    if (mustExist) {
+      if (!fs.lstatSync(dbPath, { throwIfNoEntry: false })?.isFile()) throw new Error(`Workspace not found: ${workspaceId}`);
+    } else {
+      try {
+        fs.mkdirSync(workspacesDir, { recursive: true });
+      } catch (error) {
+        throw new Error(`Failed to create workspaces directory: ${errorMessage(error)}`);
+      }
     }
 
     // 在打开/新建同名数据库前先收敛崩溃遗留的 prepared intent；恢复完成后再
@@ -115,7 +121,7 @@ export class WorkspaceDatabase {
           throw new Error(`Failed to recover workspace deletion intent: ${errorMessage(error)}`);
         }
         try {
-          cancelReadyWorkspaceDeletion(journal, workspaceId);
+          if (!mustExist) cancelReadyWorkspaceDeletion(journal, workspaceId);
         } catch (error) {
           throw new Error(`Failed to cancel recreated workspace deletion: ${errorMessage(error)}`);
         }
@@ -124,9 +130,7 @@ export class WorkspaceDatabase {
       }
     }
 
-    const dbPath = path.join(workspacesDir, `ws_${workspaceId}.db`);
-
-    if (fs.existsSync(dbPath)) {
+    if (!mustExist && fs.existsSync(dbPath)) {
       let checkResult: string | null = null;
       try {
         const probe = io.open(dbPath);
@@ -158,10 +162,20 @@ export class WorkspaceDatabase {
       }
     }
 
-    const db = io.open(dbPath);
-    applyWorkspaceSchema(db);
-    migrateWorkspaceSchema(db);
-    return new WorkspaceDatabase(io, workspaceId, dbPath, db, logger);
+    const db = io.open(dbPath, mustExist);
+    try {
+      // Reading an index entry must not initialize a missing, empty or
+      // unrelated database. It also cannot cancel a pending deletion.
+      if (mustExist && (quickCheck(db) !== 'ok' || workspaceOwner(db) !== workspaceId)) {
+        throw new Error(`Workspace not found: ${workspaceId}`);
+      }
+      applyWorkspaceSchema(db);
+      migrateWorkspaceSchema(db);
+      return new WorkspaceDatabase(io, workspaceId, dbPath, db, logger);
+    } catch (error) {
+      io.close?.(db);
+      throw error;
+    }
   }
 
   get workspaceId(): string {
@@ -208,7 +222,7 @@ export class WorkspaceDatabase {
   exitMaintenanceMode(): void {
     let db: SqlExecutor;
     try {
-      db = this.io.open(this.dbPathValue);
+      db = this.io.open(this.dbPathValue, true);
     } catch (error) {
       throw new Error(`重建工作区连接池失败: ${errorMessage(error)}`);
     }
@@ -292,11 +306,11 @@ export class WorkspaceDatabaseManager {
     this.logger = logger;
   }
 
-  getOrCreate(workspaceId: string): WorkspaceDatabase {
+  getOrCreate(workspaceId: string, mustExist = false): WorkspaceDatabase {
     if (this.maintenance) throw new Error('Workspace databases are in maintenance mode (backup/restore in progress)');
     const existing = this.databases.get(workspaceId);
     if (existing) return existing;
-    const db = WorkspaceDatabase.create(this.io, this.workspacesDir, workspaceId, this.logger);
+    const db = WorkspaceDatabase.create(this.io, this.workspacesDir, workspaceId, this.logger, mustExist);
     this.databases.set(workspaceId, db);
     return db;
   }
@@ -320,11 +334,18 @@ export class WorkspaceDatabaseManager {
     }
   }
 
-  exitMaintenanceMode(): void {
+  exitMaintenanceMode(onRemoved?: (workspaceId: string) => void): void {
     const failures: string[] = [];
     for (const db of this.databases.values()) {
       if (!db.isInMaintenanceMode()) continue;
-      try { db.exitMaintenanceMode(); } catch (error) { failures.push(`${db.workspaceId}: ${errorMessage(error)}`); }
+      try {
+        if (!fs.lstatSync(db.dbPath, { throwIfNoEntry: false })) {
+          this.remove(db.workspaceId);
+          onRemoved?.(db.workspaceId);
+          continue;
+        }
+        db.exitMaintenanceMode();
+      } catch (error) { failures.push(`${db.workspaceId}: ${errorMessage(error)}`); }
     }
     if (failures.length > 0) {
       throw new Error(`工作区无法退出维护模式（失败工作区保持 fail-close）: ${failures.join('; ')}`);

@@ -78,7 +78,7 @@ import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useMindMapPreferences } from './utils/mindmapPreferences';
 import { useCoarsePointer, useMobileScreen } from './hooks/useCoarsePointer';
 import { getCachedNodeIndex } from './store/mindmapStoreHelpers';
-import type { MindMapDocument } from './types';
+import type { MindMapDocument, MindMapNode } from './types';
 import './styles/mindmap.css';
 
 const EMPTY_MASTERY_STATUS: Record<string, MindMapNodeMasteryStatus> = {};
@@ -226,6 +226,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
       viewRootId: s.viewRootId,
       styleId: s.styleId,
       docRootTitle: s.document.root.text,
+      fileTitle: s.metadata?.title,
       outlineScrollRestore: s.viewports.outline?.scrollTop ?? null,
       mindMapViewportRestore: s.viewports.mindmap ?? null,
     })),
@@ -266,6 +267,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   const [searchInput, setSearchInput] = useState('');
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isLoadingDoc, setIsLoadingDoc] = useState(false);
+  const importAsNewRef = useRef(true);
   const [showImportConfirm, setShowImportConfirm] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [importReport, setImportReport] = useState<MindMapImportReportBannerData | null>(null);
@@ -347,7 +349,8 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
     if (!isActive || !focusOnActive) return;
     const frame = window.requestAnimationFrame(() => {
       const container = containerRef.current;
-      if (!container) return;
+      // 通过键盘选择工作区标签时，方向键仍归标签条，画布等待用户显式进入。
+      if (!container || window.document.activeElement?.matches('[data-notes-tabstrip] [role="tab"]:focus-visible')) return;
       try {
         container.focus({ preventScroll: true });
       } catch {
@@ -452,22 +455,55 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
     [handleToggleViewCommand, handleAiActionEvent],
   );
 
+  const searchStart = useRef<{
+    root: MindMapNode;
+    focus: string | null;
+    viewport?: ReturnType<MindMapViewHandle['getViewport']>;
+    scrollTop?: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!showSearch) return;
+    const state = storeApi.getState();
+    searchStart.current = {
+      root: state.document.root,
+      focus: state.focusedNodeId,
+      viewport: mindMapViewRef.current?.getViewport?.(),
+      scrollTop: outlineViewRef.current?.getScrollTop?.(),
+    };
+  }, [showSearch, storeApi]);
+
   const handleCloseSearch = useCallback(() => {
+    const start = searchStart.current;
+    searchStart.current = null;
+    const container = containerRef.current;
+    const wasSearching = container?.querySelector('.mm-search-popover')?.contains(window.document.activeElement);
     setShowSearch(false);
     storeApi.getState().clearSearch();
     setSearchInput('');
+    if (!container) return;
+    // 输入框卸载时原生焦点会掉到 body。只在用户未切往其他窗口或编辑器时归还。
+    window.requestAnimationFrame(() => {
+      const state = storeApi.getState();
+      if (containerRef.current !== container || state.editingNodeId || state.editingNoteNodeId ||
+          !container.getClientRects().length || container.querySelector('.mm-search-popover')) return;
+      if (start && state.document.root === start.root && state.focusedNodeId === start.focus) {
+        if (start.viewport) mindMapViewRef.current?.setViewport(start.viewport);
+        if (start.scrollTop != null) outlineViewRef.current?.setScrollTop(start.scrollTop);
+      }
+      if (!wasSearching || window.document.activeElement !== window.document.body) return;
+      const target = state.focusedNodeId && state.currentView === 'mindmap'
+        ? container.querySelector<HTMLElement>(
+            `.react-flow__node[data-id="${CSS.escape(state.focusedNodeId)}"] [role="treeitem"]`,
+          )
+        : null;
+      (target ?? container).focus({ preventScroll: true });
+    });
   }, [storeApi]);
 
   const handleToggleSearch = useCallback(() => {
-    setShowSearch((prev) => {
-      if (prev) {
-        storeApi.getState().clearSearch();
-        setSearchInput('');
-        return false;
-      }
-      return true;
-    });
-  }, [storeApi]);
+    if (showSearch) handleCloseSearch();
+    else setShowSearch(true);
+  }, [handleCloseSearch, showSearch]);
 
   const handleToggleMasteryOverlay = useCallback(() => setShowMasteryOverlay((p) => !p), []);
 
@@ -513,12 +549,12 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   // Spotlight 分支演示控制
   const handleEnterPresentation = useCallback(() => {
     switchView('mindmap');
-    setShowSearch(false);
+    if (showSearch) handleCloseSearch();
     setActivePanel(null);
     setOverlayPanel(null);
     setPresentationStepIndex(-1);
     setPresentationMode(true);
-  }, [switchView]);
+  }, [handleCloseSearch, showSearch, switchView]);
 
   const handleExitPresentation = useCallback(() => {
     setPresentationMode(false);
@@ -835,42 +871,29 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
     ) => {
       if (!isCurrent()) return;
       const latest = storeApi.getState();
-      if (latest.document !== initialDocument) {
+      const targetMindmapId = resourceId ?? latest.mindmapId;
+      const createSeparate = importAsNewRef.current && Boolean(targetMindmapId || latest.isDirty || latest.document !== initialDocument);
+      if (!createSeparate && (latest.document !== initialDocument || latest.isSaving)) {
         setShowImportConfirm(true);
         return;
       }
-      latest.setDocument(imported);
-      latest.setFocusedNodeId(imported.root.id);
+      if (!createSeparate) {
+        latest.setDocument(imported);
+        latest.setFocusedNodeId(imported.root.id);
+      }
       const importedTitle = imported.root.text?.trim();
-      const targetMindmapId = resourceId ?? storeApi.getState().mindmapId;
       let persisted = true;
       let persistErrorMessage: string | null = null;
-      if (targetMindmapId) {
+      if (targetMindmapId && !createSeparate) {
         try {
-          const saved = await storeApi.getState().save();
+          persisted = await storeApi.getState().save();
           if (!isCurrent()) return;
-          if (saved) {
-            if (importedTitle) {
-              try {
-                const renameRes = await dstu.rename(`/${targetMindmapId}`, importedTitle);
-                if (!renameRes || renameRes.ok) {
-                  onTitleChange?.(importedTitle);
-                } else {
-                  console.warn('[MindMapContentView] Rename after import failed:', renameRes.error);
-                }
-              } catch (renameErr) {
-                console.warn('[MindMapContentView] Rename after import failed:', renameErr);
-              }
-            }
-          } else {
-            persisted = false;
-          }
         } catch (err) {
           console.warn('[MindMapContentView] Auto-save after import failed:', err);
           persisted = false;
           persistErrorMessage = getErrorMessage(err);
         }
-      } else if (typeof dstu.create === 'function') {
+      } else {
         try {
           const res = await dstu.create('/', {
             type: 'mindmap',
@@ -879,8 +902,10 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
           });
           if (!isCurrent()) return;
           if (res?.ok && res.value?.id) {
-            await storeApi.getState().loadMindMap(res.value.id, { preserveViewports: true });
-            if (importedTitle) onTitleChange?.(importedTitle);
+            if (!createSeparate) {
+              await storeApi.getState().loadMindMap(res.value.id, { preserveViewports: true });
+              if (importedTitle) onTitleChange?.(importedTitle);
+            }
           } else {
             persisted = false;
             if (res && !res.ok && res.error) {
@@ -900,13 +925,13 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
       if (!persisted) {
         setImportReport(null);
         const currentAfterFail = storeApi.getState();
-        if (!currentAfterFail.conflictSnapshot && !currentAfterFail.isDirty) {
+        if (!createSeparate && !currentAfterFail.conflictSnapshot && !currentAfterFail.isDirty) {
           storeApi.setState({ isDirty: true });
         }
-        showGlobalNotification(
-          'error',
-          persistErrorMessage || t('mindmap:store.saveFailed'),
-        );
+        // 替换导图的保存状态由 store 报告（可能仍在自动重试）。
+        if (createSeparate || !targetMindmapId || persistErrorMessage) {
+          showGlobalNotification('error', persistErrorMessage || t('mindmap:store.saveFailed'));
+        }
         return;
       }
       const nodeCount = countTreeNodes(imported.root);
@@ -920,7 +945,9 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
       }
       showGlobalNotification(
         'success',
-        hasDropped
+        createSeparate && !hasDropped
+          ? t('mindmap:import.newCreated', { name: importedTitle || t('mindmap:outline.untitled') })
+          : hasDropped
           ? t('mindmap:import.successSummaryIgnored', {
               nodes: nodeCount,
               images: report.droppedImages,
@@ -1026,19 +1053,19 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   }, [finalizeImportedDocument, reportImportError, storeApi, t]);
 
   const handleImport = useCallback(() => {
-    if (storeApi.getState().isDirty) setShowImportConfirm(true);
-    else void doImport();
-  }, [doImport, storeApi]);
+    if (resourceId || storeApi.getState().mindmapId || storeApi.getState().isDirty) {
+      setShowImportConfirm(true);
+    } else {
+      importAsNewRef.current = true;
+      void doImport();
+    }
+  }, [doImport, storeApi, resourceId]);
 
-  const handleSaveAndImport = useCallback(async () => {
-    const loadRequest = documentLoadRequestRef.current;
+  const chooseImportTarget = (createNew: boolean) => {
+    importAsNewRef.current = createNew;
     setShowImportConfirm(false);
-    let saved = false;
-    try { saved = await storeApi.getState().save(); } catch { saved = false; }
-    if (!saved || loadRequest !== documentLoadRequestRef.current) return;
-    if (storeApi.getState().isDirty) setShowImportConfirm(true);
-    else void doImport();
-  }, [doImport, storeApi]);
+    void doImport();
+  };
 
   const handleStartAssociation = useCallback(() => {
     const state = storeApi.getState();
@@ -1390,11 +1417,12 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
             showImportConfirm={showImportConfirm}
             showVersionHistory={!isMobileScreen && overlayPanel === 'versions'}
             showShortcutHelp={overlayPanel === 'shortcuts'}
-            onRetryImport={() => void doImport()}
+            onRetryImport={handleImport}
             onDismissImportError={() => setImportError(null)}
             onDismissImportReport={() => setImportReport(null)}
-            onSaveAndImport={() => void handleSaveAndImport()}
-            onConfirmImport={() => { setShowImportConfirm(false); void doImport(); }}
+            onImportAsNew={() => chooseImportTarget(true)}
+            importTargetTitle={slice.fileTitle || docRootTitle}
+            onConfirmImport={() => chooseImportTarget(false)}
             onCancelImportConfirm={() => setShowImportConfirm(false)}
             onCloseVersionHistory={() => setOverlayPanel(null)}
             onCloseShortcutHelp={() => setOverlayPanel(null)}

@@ -6,7 +6,8 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { fs } from '../src/local-fs.ts';
 import { CHUNK_SIZE, MEMORY_GET_DEFAULT_BUDGET_BYTES, MEMORY_GET_STALL_SECS, MIN_MULTIPART_SIZE } from '../src/traits.ts';
 import {
   MAX_MULTIPART_PARTS,
@@ -30,6 +31,34 @@ const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 
 describe('s3.rs', () => {
+  it('sends object preconditions only on opt-in writes, preserving the global capability', async () => {
+    const server = await spawnFakeS3(request => request.headers['if-match'] || request.headers['if-none-match']
+      ? { status: 412, body: s3ErrorXml('PreconditionFailed') }
+      : { status: 200 });
+    try {
+      const storage = storageFor(server, 'root');
+      const bytes = Buffer.from('manifest');
+      expect(storage.supportsConditionalPut()).toBe(false);
+      await storage.put('index.json', bytes);
+      await expect(storage.putIfAbsent('index.json', bytes)).resolves.toBe(false);
+      await expect(storage.putIfMatch('index.json', bytes, '"first"')).resolves.toBe(false);
+      expect(server.log.map(req => [req.headers['if-match'], req.headers['if-none-match']])).toEqual([
+        [undefined, undefined], [undefined, '*'], ['"first"', undefined],
+      ]);
+    } finally { await server.close(); }
+  });
+
+  it('never treats 412 after a lost response as a definitive rejection', async () => {
+    const server = await spawnFakeS3((_request, index) => index === 0
+      ? { status: 503, body: s3ErrorXml('ServiceUnavailable') }
+      : { status: 412, body: s3ErrorXml('PreconditionFailed') });
+    try {
+      const storage = storageFor(server, 'root');
+      await expect(storage.putIfAbsent('index.json', Buffer.from('manifest'))).rejects.toThrow('PreconditionFailed');
+      expect(server.log.map(req => req.headers['if-none-match'])).toEqual(['*', '*']);
+    } finally { await server.close(); }
+  });
+
   it('put_file_source_guards_remote_size_check', async () => {
     // The Rust source-lock test asserts four production guards. TS keeps the
     // invariants and verifies them through the production object instead of
@@ -436,9 +465,44 @@ describe('s3.rs upload verification', () => {
       expect(server.log.map(entry => entry.method)).toEqual(['PUT', 'HEAD']);
     } finally { await server.close(); }
   });
+
+  it('uses the uploaded object bytes for the checksum when the source is replaced', async () => {
+    const local = join(await tempDir(), 'notes.zip');
+    await writeFile(local, 'first');
+    const server = await spawnFakeS3(request => request.method === 'HEAD'
+      ? { status: 200, declaredLength: 5, headers: { 'Last-Modified': 'Tue, 03 Nov 2026 00:00:00 GMT' } }
+      : { status: 200 });
+    const read = vi.spyOn(fs, 'readFile').mockResolvedValueOnce(Buffer.from('newer'));
+    try {
+      const checksum = await storageFor(server).putFile('notes.zip', local);
+      expect(server.log[0]?.body.toString()).toBe('newer');
+      expect(checksum).toBe(createHash('sha256').update('newer').digest('hex'));
+    } finally {
+      read.mockRestore();
+      await server.close();
+    }
+  });
 });
 
 describe('s3.rs resumable download', () => {
+  it('creates empty attachments and rejects incomplete files at an apparently complete offset', async () => {
+    const dest = join(await tempDir(), 'study.part');
+    const server = await spawnFakeS3(request => ({
+      status: 200,
+      declaredLength: request.path.endsWith('empty') ? 0 : 5,
+      headers: { 'Last-Modified': 'Tue, 03 Nov 2026 00:00:00 GMT' },
+    }));
+    try {
+      const storage = storageFor(server);
+      await storage.getFileResumable('empty', dest, 0);
+      expect(await readLocalFile(dest)).toHaveLength(0);
+      await expect(storage.getFileResumable('other', dest, 5)).rejects.toThrow('断点文件');
+      await writeFile(dest, 'valid');
+      expect(await storage.getFileResumable('other', dest, 5)).toBe(5);
+      expect((await readLocalFile(dest)).toString()).toBe('valid');
+    } finally { await server.close(); }
+  });
+
   const head = { status: 200, declaredLength: 10, headers: { 'Last-Modified': 'Tue, 03 Nov 2026 00:00:00 GMT' } };
 
   it('resumes from the requested byte offset when the server honours Range', async () => {
@@ -626,6 +690,70 @@ describe('s3.rs multipart parts', () => {
 });
 
 describe('s3.rs list pagination', () => {
+  it('checks the configured prefix with a single bounded list request', async () => {
+    const server = await spawnFakeS3(() => ({
+      status: 200,
+      body: '<ListBucketResult><IsTruncated>true</IsTruncated><KeyCount>1</KeyCount>'
+        + '<NextContinuationToken>next</NextContinuationToken><Contents><Key>root/a</Key>'
+        + '<Size>1</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents></ListBucketResult>',
+    }));
+    try {
+      await storageFor(server, 'root').checkConnection();
+      expect(server.log).toHaveLength(1);
+      expect(server.log[0]!.method).toBe('GET');
+      expect(server.log[0]!.query.get('prefix')).toBe('root/');
+      expect(server.log[0]!.query.get('max-keys')).toBe('1');
+    } finally { await server.close(); }
+  });
+
+  it('rejects an HTTP 200 login page even when a bucket HEAD would succeed', async () => {
+    const server = await spawnFakeS3(request => ({
+      status: 200, body: request.method === 'HEAD' ? '' : '<html>Log in</html>',
+    }));
+    try {
+      const error = await failure(storageFor(server, 'root').checkConnection());
+      expect(error.message).toContain('S3');
+    } finally { await server.close(); }
+  });
+
+  it.each([
+    '<html><title>Sign in</title></html>',
+    '<ListBucketResult><Name>other</Name><IsTruncated>false</IsTruncated></ListBucketResult>',
+    '<ListBucketResult><IsTruncated>false</IsTruncated><NextContinuationToken>more</NextContinuationToken></ListBucketResult>',
+    '<ListBucketResult><IsTruncated>false</IsTruncated><Prefix>other/</Prefix></ListBucketResult>',
+    '<ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount></ListBucketResult>',
+    '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>other/file</Key><Size>1</Size></Contents></ListBucketResult>',
+    '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>root/file</Key></Contents></ListBucketResult>',
+    '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Size>1</Size></Contents></ListBucketResult>',
+    '<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken/></ListBucketResult>',
+  ])('rejects a malformed or unrelated page instead of inferring an empty root (%#)', async body => {
+    const server = await spawnFakeS3(() => ({ status: 200, body }));
+    try {
+      await expect(storageFor(server, 'root').list('')).rejects.toThrow('S3');
+    } finally { await server.close(); }
+  });
+
+  it.each(['', '<IsTruncated>false</IsTruncated>'])('accepts a genuine empty bucket without Contents (%#)', async pagination => {
+    const server = await spawnFakeS3(() => ({ status: 200,
+      body: `<ListBucketResult><Name>test-bucket</Name><Prefix>root/</Prefix><KeyCount>0</KeyCount>${pagination}</ListBucketResult>`,
+    }));
+    try {
+      expect(await storageFor(server, 'root').list('')).toEqual([]);
+    } finally { await server.close(); }
+  });
+
+  it('rejects a repeated continuation token instead of re-reading the same page', async () => {
+    const server = await spawnFakeS3((_req, i) => ({
+      status: 200, body: i < 2
+        ? '<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>same</NextContinuationToken></ListBucketResult>'
+        : '<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>',
+    }));
+    try {
+      await expect(storageFor(server, 'root').list('')).rejects.toThrow('分页标记');
+      expect(server.log).toHaveLength(2);
+    } finally { await server.close(); }
+  });
+
   it('follows continuation tokens and returns relative keys sorted by time', async () => {
     const page1 = '<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>'
       + '<IsTruncated>true</IsTruncated><NextContinuationToken>tok-1</NextContinuationToken>'

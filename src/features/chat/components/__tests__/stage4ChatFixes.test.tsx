@@ -67,12 +67,15 @@ vi.mock('../message', async () => {
     MemoryKernelAttributionPill: () => null,
     MessageActions: ({
       onEdit,
+      onResend,
       canEdit,
     }: {
       onEdit?: () => void;
+      onResend?: () => void;
       canEdit?: boolean;
     }) => (
       <div data-testid="mock-message-actions">
+        {onResend && <button type="button" data-testid="trigger-resend-btn" onClick={onResend}>resend</button>}
         {canEdit && onEdit && (
           <button type="button" data-testid="trigger-edit-btn" onClick={onEdit}>
             edit
@@ -210,6 +213,12 @@ describe('Stage 4 Chat fixes (S4-01, S4-02, S4-14, S4-15)', () => {
       <MessageItem store={store as unknown as React.ComponentProps<typeof MessageItem>['store']} messageId="msg_u1" />
     );
 
+    fireEvent.click(screen.getByTestId('trigger-resend-btn'));
+    expect(screen.getByTestId('edit-downstream-confirm')).toBeInTheDocument();
+    expect(screen.getByRole('textbox')).toHaveValue('第一问');
+    expect(editCallback).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('edit-downstream-cancel'));
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' });
     fireEvent.click(screen.getByTestId('trigger-edit-btn'));
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: '修改后的第一问' } });

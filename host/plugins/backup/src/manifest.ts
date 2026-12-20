@@ -41,7 +41,7 @@ export function newManifest(appVersion: string): BackupManifest {
   };
 }
 
-export function loadManifest(path: string): BackupManifest {
+export function loadManifest(path: string, purpose: 'list' | 'use' = 'use'): BackupManifest {
   const metadata = lstatSync(path);
   if (metadata.isSymbolicLink() || !metadata.isFile()) {
     throw new Error('清单必须是普通文件，不能是目录或符号链接');
@@ -49,6 +49,7 @@ export function loadManifest(path: string): BackupManifest {
   if (metadata.size > MAX_MANIFEST_BYTES) throw new Error(`清单文件过大: ${metadata.size} > ${MAX_MANIFEST_BYTES} bytes`);
   const manifest = parseManifest(JSON.parse(readFileSync(path, 'utf8')));
   validateUntrusted(manifest);
+  if (purpose === 'list' && manifest.is_incremental) return manifest;
   if (manifest.snapshot_kind === 'full') validateForSlotRestore(manifest);
   return manifest;
 }

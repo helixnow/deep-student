@@ -8,6 +8,79 @@ afterEach(async () => { await vfs?.dispose(); });
 const invoke = <T = unknown>(name: string, args: Record<string, unknown> = {}) => vfs.host.invoke(name, args) as Promise<T>;
 
 describe('handlers.rs commands wired to real L11 repositories', { timeout: 120_000 }, () => {
+  it('publishes the initial file title to DSTU and preserves a concurrent rename while saving content', async () => {
+    const createdAt = new Date().toISOString();
+    const content = (text: string) => JSON.stringify({
+      version: '1.0', root: { id: 'root', text, children: [] }, meta: { createdAt },
+    });
+    const create = (title: string) => invoke<VfsMindMap>('vfs_create_mindmap', {
+      params: { title, content: content('Central Topic') },
+    });
+    const saveInitialTitle = (map: VfsMindMap, title: string) => invoke<VfsMindMap>('vfs_update_mindmap', {
+      mindmapId: map.id,
+      params: { title, expectedTitle: map.title, expectedUpdatedAt: map.updatedAt, content: content(title) },
+    });
+    const first = await create('New Mind Map');
+    const updated = await saveInitialTitle(first, '光合作用');
+    expect(updated.title).toBe('光合作用');
+    expect(vfs.host.eventsNamed('dstu:change')).toEqual([expect.objectContaining({
+      type: 'updated', path: `/${first.id}`,
+      node: expect.objectContaining({ type: 'mindmap', id: first.id, name: '光合作用' }),
+    })]);
+    expect(vfs.host.eventsNamed(`dstu:change:/${first.id}`)).toHaveLength(1);
+
+    const other = await create('New Mind Map 2');
+    await invoke('dstu_rename', { path: `/${other.id}`, newName: '自定文件名' });
+    const staleSave = await saveInitialTitle(other, '叶绿素');
+    expect(staleSave.title).toBe('自定文件名');
+    expect(await invoke('vfs_get_mindmap_content', { mindmapId: other.id })).toBe(content('叶绿素'));
+    expect(vfs.host.eventsNamed(`dstu:change:/${other.id}`)).toHaveLength(1);
+    expect(await invoke('dstu_list', { path: '/', options: { typeFilter: 'mindmap' } })).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: first.id, name: '光合作用' }),
+        expect.objectContaining({ id: other.id, name: '自定文件名' }),
+      ]),
+    );
+  });
+
+  it('keeps referenced mindmap content stable through merged autosaves, trash and startup cleanup', async () => {
+    const content = (text: string) => JSON.stringify({
+      version: '1.0', root: { id: 'root', text, children: [] }, meta: { createdAt: '2026-12-01T10:00:00Z' },
+    });
+    const first = await invoke<VfsMindMap>('vfs_create_mindmap', {
+      params: { title: '光合作用', content: content('光反应') },
+    });
+    const mindmapId = first.id;
+    const save = (text: string) => invoke<VfsMindMap>('vfs_update_mindmap', {
+      mindmapId, params: { versionSource: 'auto', content: content(text) },
+    });
+    const retain = (map: VfsMindMap) => invoke('vfs_increment_ref', { resourceId: map.resourceId });
+    const read = (map: VfsMindMap) => invoke('vfs_get_resource', { resourceId: map.resourceId });
+    await retain(first);
+    const second = await save('暗反应');
+    await retain(second);
+    const last = await save('卡尔文循环');
+    await retain(last);
+    expect(await read(second)).toMatchObject({ data: content('暗反应'), refCount: 1 });
+    expect(await invoke('vfs_get_mindmap_content', { mindmapId })).toBe(content('卡尔文循环'));
+
+    await invoke('vfs_delete_mindmap', { mindmapId });
+    await invoke('dstu_purge', { path: `/${mindmapId}` });
+    expect(await invoke('vfs_get_mindmap', { mindmapId })).toBeNull();
+    const db = vfs.storage.database('vfs');
+    const sweep = () => {
+      db.run("UPDATE resources SET updated_at = 1 WHERE type = 'mindmap'");
+      return vfs.host.ctx.vfsRepo.resources.cleanupOrphanNoteMindmapResources(db, 86_400_000);
+    };
+    expect(sweep()).toBe(0);
+    expect(await read(first)).toMatchObject({ data: content('光反应'), refCount: 1 });
+    expect(await read(second)).toMatchObject({ data: content('暗反应'), refCount: 1 });
+    expect(await read(last)).toMatchObject({ data: content('卡尔文循环'), refCount: 1 });
+    await invoke('vfs_decrement_ref', { resourceId: second.resourceId });
+    expect(sweep()).toBe(1);
+    expect(await read(second)).toBeNull();
+  });
+
   it('persists mindmaps, versions, restore backups, favorites and soft deletion', async () => {
     const db = vfs.storage.database('vfs');
     const folder = { id: 'fld_maps', title: 'Maps', isExpanded: true, isFavorite: false,

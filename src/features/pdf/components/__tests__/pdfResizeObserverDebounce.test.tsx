@@ -17,9 +17,11 @@ import { resolve } from 'node:path';
 import { act, cleanup, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { renderedPageWidths, triggerSourceErrorRef } = vi.hoisted(() => ({
+const { renderedPageWidths, triggerSourceErrorRef, scrollToOffset, registerRowMeasure } = vi.hoisted(() => ({
   renderedPageWidths: [] as number[],
   triggerSourceErrorRef: { current: null as Error | null },
+  scrollToOffset: vi.fn(),
+  registerRowMeasure: vi.fn(),
 }));
 
 vi.mock('react-i18next', async (importOriginal) => {
@@ -83,16 +85,19 @@ vi.mock('react-pdf', () => ({
 }));
 
 vi.mock('@tanstack/react-virtual', () => ({
-  useVirtualizer: ({ count }: { count: number }) => ({
+  useVirtualizer: ({ count, measureElement }: { count: number; measureElement?: unknown }) => ({
     getVirtualItems: () =>
       count > 0 ? [{ key: 0, index: 0, start: 0, size: 800, end: 800, lane: 0 }] : [],
     getVirtualItemForOffset: () =>
       count > 0 ? { key: 0, index: 0, start: 0, size: 800, end: 800, lane: 0 } : undefined,
     getTotalSize: () => count * 800,
     measure: () => {},
-    measureElement: () => {},
+    measureElement: (row: HTMLElement | null) => {
+      if (row) registerRowMeasure(row, measureElement);
+    },
     scrollToIndex: () => {},
-    scrollToOffset: () => {},
+    measurementsCache: [{ index: 0, start: 0, size: 1600, end: 1600, lane: 0 }],
+    scrollToOffset,
   }),
 }));
 
@@ -349,6 +354,59 @@ describe('EnhancedPdfViewer — debounced ResizeObserver (SOTA03 P0)', () => {
     });
 
     expect(renderedPageWidths).toEqual([520]);
+  });
+
+  it('keeps the last measured page height while a retained library tab is hidden', () => {
+    render(<EnhancedPdfViewer url="lecture.pdf" />);
+    const [row, measure] = registerRowMeasure.mock.calls[0];
+    const virtualizer = {
+      indexFromElement: (element: HTMLElement) => Number(element.dataset.index),
+      measurementsCache: [{ size: 468 }],
+      options: { estimateSize: () => 800 },
+    };
+
+    // A hidden tab reports zero-height rows. Dropping a row would advance
+    // the visible page on reopen even though the scroll offset hasn't changed.
+    expect(row.offsetHeight).toBe(0);
+    expect(measure(row, undefined, virtualizer)).toBe(468);
+    virtualizer.measurementsCache = [];
+    expect(measure(row, undefined, virtualizer)).toBe(800);
+    Object.defineProperty(row, 'offsetHeight', { value: 921 });
+    expect(measure(row, undefined, virtualizer)).toBe(921);
+  });
+
+  it('uses the previous viewport center when both width and height change on rotation', () => {
+    const mock = installMockResizeObserver();
+    restoreResizeObserver = mock.restore;
+    const { container } = render(<EnhancedPdfViewer url="lecture.pdf" />);
+    const viewport = container.querySelector<HTMLElement>('.ds-pdf__content-viewport')!;
+    const observer = mock.instances.find((entry) => entry.target === viewport)!;
+    const resize = (width: number, height: number) => {
+      Object.defineProperties(viewport, {
+        clientWidth: { configurable: true, value: width },
+        clientHeight: { configurable: true, value: height },
+      });
+      act(() => {
+        observer.trigger(width, height);
+        vi.advanceTimersByTime(PDF_RESIZE_DEBOUNCE_MS);
+      });
+    };
+
+    resize(320, 538);
+    viewport.scrollTop = 32;
+    // A row observer can run immediately after scrollToOffset, before the browser
+    // sends scroll. It must not rewind the viewport to the pre-rotation offset.
+    scrollToOffset.mockImplementationOnce(function (this: { shouldAdjustScrollPositionOnItemSizeChange?: () => boolean }) {
+      expect(this.shouldAdjustScrollPositionOnItemSizeChange?.()).toBe(false);
+    });
+    resize(640, 266);
+    act(() => {
+      vi.advanceTimersByTime(40);
+    });
+
+    // Measured row height doubles on rotation. Keep the same passage under the center.
+    expect(scrollToOffset).toHaveBeenCalledExactlyOnceWith((32 + 538 / 2) * 2 - 266 / 2);
+    expect(scrollToOffset.mock.contexts[0]).toHaveProperty('shouldAdjustScrollPositionOnItemSizeChange', undefined);
   });
 
   it('surfaces corrupt/source PDF errors via Document onSourceError (#216/#220)', () => {

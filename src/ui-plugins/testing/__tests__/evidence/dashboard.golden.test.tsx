@@ -33,6 +33,7 @@ const LOADED: Record<string, CtInvokeHandler> = {
   }),
   fsrs_get_stats: () => ({ due: 5, total: 120 }),
   review_plan_get_stats: () => ({ due_today: 3, total_plans: 40 }),
+  dstu_list: () => [],
   todo_list_today: () => [{ id: 'todo-1' }, { id: 'todo-2' }],
   list_document_sessions: () => [{ activeTasks: 2 }, { activeTasks: 0 }],
   mastery_get_overview: () => ({
@@ -57,6 +58,7 @@ const EMPTY: Record<string, CtInvokeHandler> = {
   get_enhanced_statistics: () => ({ basic_stats: { total_mistakes: 0, tag_stats: {} }, recent_additions: 0, quality_score: 0, image_stats: { total_files: 0 }, monthly_trend: [] }),
   fsrs_get_stats: () => ({ due: 0, total: 0 }),
   review_plan_get_stats: () => ({ due_today: 0, total_plans: 0 }),
+  dstu_list: () => [],
   todo_list_today: () => [],
   list_document_sessions: () => [],
   mastery_get_overview: () => ({ conceptCount: 0, weakCount: 0, avgScore: 0, weakest: [] }),

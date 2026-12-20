@@ -7,7 +7,7 @@ import { AppMenuDemo } from '@/components/ui/app-menu';
 import type { TFunction } from 'i18next';
 import { ShadApiEditModal } from './ShadApiEditModal';
 import { VendorConfigModal } from './VendorConfigModal';
-import { getProviderDisplayName, getVendorDisplayName } from './builtinVendorDisplay';
+import { getModelDisplayLabel, getProviderDisplayName, getVendorDisplayName } from './builtinVendorDisplay';
 
 type ModelEditorTarget = { vendor: VendorConfig; api: ApiConfig };
 
@@ -78,6 +78,8 @@ export function SettingsDesktopDialogs({
   confirmDeleteVendor: () => Promise<void>;
   t: TFunction;
 }) {
+  const profile = modelDeleteDialog?.profile;
+  const modelLabel = profile && getModelDisplayLabel(profile.label, t);
   return (
     <>
       {modelEditor && (
@@ -111,36 +113,38 @@ export function SettingsDesktopDialogs({
         open={Boolean(modelDeleteDialog)}
         onOpenChange={open => { if (!open) setModelDeleteDialog(null); }}
         title={t('settings:vendor_panel.delete_model_title')}
-        description={t('settings:vendor_panel.delete_model_desc')}
+        description={profile && (
+          <>
+            <span className="block font-medium text-foreground">{modelLabel || profile.model}</span>
+            {modelLabel && modelLabel !== profile.model && (
+              <span className="block font-mono text-xs">{profile.model}</span>
+            )}
+            <span className="mt-1.5 block">{t('settings:vendor_panel.delete_model_desc')}</span>
+          </>
+        )}
         confirmText={t('common:actions.delete')}
         cancelText={t('common:actions.cancel')}
         confirmVariant="danger"
         onConfirm={confirmDeleteModelProfile}
       >
-        {modelDeleteDialog?.referencingKeys.length ? (
+        {modelDeleteDialog && modelDeleteDialog.referencingKeys.length > 0 && (
           <p className="text-sm text-muted-foreground">
             {t('settings:common_labels.confirm_delete_api_with_assignments', {
               count: modelDeleteDialog.referencingKeys.length,
             })}
           </p>
-        ) : (
-          <p className="text-sm text-muted-foreground">{t('settings:common_labels.confirm_delete_api')}</p>
         )}
       </DsAlertDialog>
       <DsAlertDialog
         open={Boolean(vendorDeleteDialog)}
         onOpenChange={open => { if (!open) setVendorDeleteDialog(null); }}
         title={t('settings:vendor_panel.delete_vendor_title')}
-        description={t('settings:vendor_panel.delete_vendor_desc')}
+        description={vendorDeleteDialog && t('settings:vendor_panel.confirm_delete', { name: vendorDeleteDialog.name })}
         confirmText={t('common:actions.delete')}
         cancelText={t('common:actions.cancel')}
         confirmVariant="danger"
         onConfirm={confirmDeleteVendor}
-      >
-        {vendorDeleteDialog && (
-          <p className="text-sm text-muted-foreground">{t('settings:vendor_panel.confirm_delete', { name: vendorDeleteDialog.name })}</p>
-        )}
-      </DsAlertDialog>
+      />
     </>
   );
 }

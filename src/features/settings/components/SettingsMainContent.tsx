@@ -94,6 +94,14 @@ export function SettingsMainContent({
 }) {
   const localViewportRef = React.useRef<HTMLDivElement | null>(null);
   const contentWrapRef = React.useRef<HTMLDivElement | null>(null);
+  // 等待实际分区挂载再恢复。退出动画和 Suspense 期间，视口里可能还是上一页。
+  const tabOffsets = React.useRef(new Map<string, number>());
+  const handlePanelRef = React.useCallback((panel: HTMLDivElement | null) => {
+    const viewport = localViewportRef.current ?? panel?.closest<HTMLElement>('.settings-scroll-viewport');
+    if (!viewport) return;
+    if (panel) viewport.scrollTop = tabOffsets.current.get(activeTab) ?? 0;
+    else tabOffsets.current.set(activeTab, viewport.scrollTop);
+  }, [activeTab]);
   const pendingTabChange = useSettingsShellStore((state) => state.pendingTabChange);
   const confirmPendingTabChange = useSettingsShellStore((state) => state.confirmPendingTabChange);
   const cancelPendingTabChange = useSettingsShellStore((state) => state.cancelPendingTabChange);
@@ -214,7 +222,7 @@ export function SettingsMainContent({
           </div>
         )}
         <CustomScrollArea
-          className={cn('min-h-0 flex-1 w-full min-w-0 max-w-full', mobilePageMode && 'scrollbar-none')}
+          className="min-h-0 flex-1 w-full min-w-0 max-w-full"
           // OverlayScrollbars 会把 viewport 的 padding 强制写成 0，水平内边距必须放在内层。
           // viewportRef：虚拟化列表（SettingsVirtualList / ShortcutSettings）需要真实滚动元素。
           viewportRef={handleViewportRef}
@@ -241,6 +249,7 @@ export function SettingsMainContent({
           <ShellViewSwitch viewKey={activeTab} fullHeight={false} className={cn('mx-auto w-full min-w-0', contentMaxWidthClass)}>
             <React.Suspense fallback={<SettingsTabFallback />}>
             <div
+              ref={handlePanelRef}
               className="min-w-0 max-w-full space-y-6"
               id={`${settingsNavigationId}-panel`}
               role={activeCategory && !(mobilePageMode && mobileVendorDetailOpen) ? 'tabpanel' : undefined}

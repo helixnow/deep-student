@@ -1,13 +1,24 @@
 import { expect, type Page } from '@playwright/test';
 
+export async function revealDock(page: Page): Promise<void> {
+  const hotzone = page.getByTestId('wb-dock-hotzone');
+  const dock = page.getByTestId('wb-dock');
+  if (await dock.getAttribute('data-hidden') === 'true') await hotzone.click();
+  await expect(dock).toBeVisible();
+}
+
+/** The default desktop may have already opened chat. Clicking its icon would minimise it. */
+export async function focusChat(page: Page): Promise<void> {
+  const input = page.locator('[data-wb-window][data-focused="true"]').getByTestId('input-bar-v2-textarea');
+  if (!(await input.isVisible())) await clickDock(page, 'wb-dock-item-chat');
+  await expect(input).toBeVisible();
+}
+
 /** Click a dock control; a maximised window auto-hides the dock until its hot zone is hovered. */
 export async function clickDock(page: Page, testId: string): Promise<void> {
-  const target = page.getByTestId(testId);
-  const hotzone = page.getByTestId('wb-dock-hotzone');
-  await expect(async () => {
-    if (await hotzone.isVisible()) await hotzone.hover();
-    await target.click({ timeout: 1_500 });
-  }).toPass({ timeout: 15_000 });
+  // Repeating a timed-out click can close a launcher that has just opened.
+  await revealDock(page);
+  await page.getByTestId(testId).click();
 }
 
 /** Open an app from the dock's "全部应用" panel. */

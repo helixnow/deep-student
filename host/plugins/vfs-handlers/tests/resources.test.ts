@@ -12,6 +12,21 @@ const repos = () => vfs.host.ctx.vfsRepo;
 const db = () => vfs.storage.database('vfs');
 
 describe('vfs/handlers.rs resource commands', { timeout: 120_000 }, () => {
+  it('can read an existing PDF selection with legacy fields outside the metadata contract', async () => {
+    const data = JSON.stringify({
+      text: 'NADPH 为卡尔文循环提供还原力。',
+      source: { kind: 'pdf', sourceId: 'file_lesson', locator: 'page:17' },
+    });
+    const metadata = { title: '光合作用 第 17 页', extra: { course: '生物' } };
+    const legacy = { ...metadata, selectionKind: 'pdf', locator: 'page:17' };
+    const { resourceId } = await invoke<{ resourceId: string }>('vfs_create_or_reuse', {
+      params: { type: 'retrieval', data, sourceId: 'file_lesson', metadata: legacy },
+    });
+    const snapshot = await invoke<{ metadata: unknown }>('vfs_get_resource', { resourceId });
+    expect(snapshot).toMatchObject({ data, sourceId: 'file_lesson' });
+    expect(snapshot.metadata).toEqual(metadata);
+  });
+
   it('test_file_size_validation', () => {
     expect(() => validateFileSize('image', 'x'.repeat(1024))).not.toThrow();
 
@@ -90,6 +105,22 @@ describe('vfs/handlers.rs resource commands', { timeout: 120_000 }, () => {
     expect(await invoke('vfs_get_resource', { resourceId: created.resourceId }))
       .toMatchObject({ refCount: 1 });
     expect(await invoke('vfs_resource_exists', { resourceId: 'res_missing' })).toBe(false);
+  });
+
+  it('sweeps detached note snapshots only after the last external reference is released', async () => {
+    const { resourceId } = await invoke<{ resourceId: string }>('vfs_create_or_reuse', {
+      params: { type: 'note', data: '暗反应', sourceId: 'note_123' },
+    });
+    const sweep = () => {
+      db().run('UPDATE resources SET updated_at = 1 WHERE id = ?1', [resourceId]);
+      return repos().resources.cleanupOrphanNoteMindmapResources(db(), 86_400_000);
+    };
+    await invoke('vfs_increment_ref', { resourceId });
+    expect(sweep()).toBe(0);
+    expect(await invoke('vfs_get_resource', { resourceId })).toMatchObject({ data: '暗反应', refCount: 1 });
+    await invoke('vfs_decrement_ref', { resourceId });
+    expect(sweep()).toBe(1);
+    expect(await invoke('vfs_get_resource', { resourceId })).toBeNull();
   });
 
   it('test_resource_id_format_validation', async () => {

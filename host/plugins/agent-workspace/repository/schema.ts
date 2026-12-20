@@ -131,6 +131,10 @@ export function applyWorkspaceSchema(db: SqlExecutor): void {
   }
 }
 
+export function workspaceOwner(db: SqlExecutor): string | undefined {
+  return db.pluck<string>('SELECT id FROM workspace LIMIT 1');
+}
+
 export function readUserVersion(db: SqlExecutor): number {
   try {
     const value = db.pluck<number>('PRAGMA user_version');

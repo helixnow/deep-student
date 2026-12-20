@@ -15,6 +15,9 @@ vi.mock('@/i18n', () => ({
 
 import { appRegistry } from '@/features/workbench/core/appRegistry';
 import { registerSystemApps } from '@/features/workbench/apps/system/register';
+import { registerContentCloseConfirmationHandler } from '@/features/workbench/apps/content/ContentCloseConfirmation';
+import { useWindowStore } from '@/features/workbench/core/windowStore';
+import { confirmWindowClose, setWindowDirty } from '@/features/workbench/core/windowCloseGuard';
 import { registerSandboxApp } from '@/features/workbench/apps/sandbox/register';
 import {
   pomodoroProjectionSource,
@@ -33,6 +36,25 @@ import {
 import { usePomodoroStore } from '@/features/pomodoro/stores/usePomodoroStore';
 
 describe('P9 system apps register', () => {
+  it('protects a dirty skill editor when the workbench requests window close', async () => {
+    registerSystemApps();
+    const id = useWindowStore.getState().openWindow({ typeId: 'skills', instanceKey: null });
+    const ask = vi.fn().mockResolvedValueOnce('cancel').mockResolvedValueOnce('discard');
+    const unregister = registerContentCloseConfirmationHandler(ask);
+    try {
+      expect(await confirmWindowClose(id)).toBe(true);
+      expect(ask).not.toHaveBeenCalled();
+      setWindowDirty(id, true);
+      expect(await confirmWindowClose(id)).toBe(false);
+      expect(await confirmWindowClose(id)).toBe(true);
+      expect(ask).toHaveBeenCalledTimes(2);
+    } finally {
+      unregister();
+      setWindowDirty(id, false);
+      useWindowStore.getState().closeWindow(id);
+    }
+  });
+
   it('注册全部系统应用与沙箱应用，元数据符合契约', () => {
     registerSystemApps();
     registerSandboxApp();

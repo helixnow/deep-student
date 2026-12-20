@@ -79,6 +79,23 @@ describe('ReviewQuestionsView destructive actions (inline confirmation)', () => 
     await waitFor(() => expect(onResetProgress).toHaveBeenCalledWith(['question-1']));
   });
 
+  it.each(['delete', 'reset'])('shows the impact and ignores repeated taps on the original %s action', action => {
+    const onAction = vi.fn().mockResolvedValue(undefined);
+    render(<ReviewQuestionsView questions={[reviewQuestion]} onDelete={onAction} onResetProgress={onAction} />);
+    fireEvent.click(screen.getByRole('checkbox'));
+    const first = screen.getByRole('button', { name: 'review:questions.' + action });
+    fireEvent.click(first);
+    fireEvent.click(first);
+    expect(onAction).not.toHaveBeenCalled();
+    const impact = action === 'reset' ? 'practice:questionBank.confirmResetDescDetail' : 'practice:questionBank.confirmDeleteDesc';
+    expect(screen.getByText(impact)).toBeVisible();
+    const confirm = screen.getByRole('button', { name: action === 'reset' ? 'review:questions.confirmReset' : 'review:questions.confirmDelete' });
+    expect(confirm).toHaveAccessibleDescription(impact);
+    fireEvent.click(screen.getByRole('button', { name: 'common:actions.cancel' }));
+    expect(screen.queryByText(impact)).not.toBeInTheDocument();
+    expect(onAction).not.toHaveBeenCalled();
+  });
+
   it('disarms the pending confirmation when selection changes', () => {
     const onDelete = vi.fn().mockResolvedValue(undefined);
 

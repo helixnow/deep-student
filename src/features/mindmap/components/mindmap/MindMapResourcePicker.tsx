@@ -8,6 +8,7 @@
  * 轻量级实现，使用 dstu_list / dstu_search API。
  */
 
+import { splitFilenameForMiddleEllipsis } from '@/utils/splitFilenameForMiddleEllipsis';
 import React, { useState, useEffect, useCallback, useRef, useMemo, useLayoutEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { createPortal } from 'react-dom';
@@ -132,7 +133,7 @@ function getFocusable(panel: HTMLElement): HTMLElement[] {
 // ============================================================================
 
 export const MindMapResourcePicker: React.FC<MindMapResourcePickerProps> = ({
-  isOpen,
+  isOpen: requestedOpen,
   nodeId,
   existingRefs,
   onSelect,
@@ -144,12 +145,36 @@ export const MindMapResourcePicker: React.FC<MindMapResourcePickerProps> = ({
   // 移动端窄屏：改为画布内全屏内联列表子屏（非 Portal 居中卡片）
   const isMobile = useMobileScreen();
   const isMindMapActive = useMindMapIsActive();
+  // 保活的导图失活时，Portal、焦点、快捷键和查询一起暂停。
+  const isOpen = requestedOpen && isMindMapActive;
   const [query, setQuery] = useState('');
   const [resources, setResources] = useState<DstuNode[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [retryId, setRetryId] = useState(0);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const searchSelection = useRef<[number, number] | null>(null);
+  // Crossing the breakpoint remounts the input in a different portal.
+  const attachInput = useCallback((input: HTMLInputElement | null) => {
+    const previous = inputRef.current;
+    if (!input && previous && previous === document.activeElement) {
+      searchSelection.current = [previous.selectionStart ?? 0, previous.selectionEnd ?? 0];
+    }
+    inputRef.current = input;
+  }, []);
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    // A desktop portal stays hidden until its anchor has been measured.
+    if (!isOpen || (!isMobile && !position) || !input || !searchSelection.current) return;
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(...searchSelection.current);
+    searchSelection.current = null;
+  }, [isOpen, isMobile, position]);
+  const retry = () => {
+    inputRef.current?.focus({ preventScroll: true });
+    setRetryId(id => id + 1);
+  };
   const panelRef = useRef<HTMLDivElement>(null);
   // 始终持有最新 onClose，事件监听不再依赖父组件的 useCallback 稳定性
   const onCloseRef = useRef(onClose);
@@ -157,88 +182,53 @@ export const MindMapResourcePicker: React.FC<MindMapResourcePickerProps> = ({
 
   const existingIds = useMemo(() => new Set(existingRefs?.map(r => r.sourceId) ?? []), [existingRefs]);
 
-  // 加载根目录资源
-  const loadRootResources = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const result = await dstuApi.list('/', { recursive: true });
-      if (result.ok) {
-        // 过滤掉文件夹，只保留资源
-        setResources(result.value.filter(n => n.type !== 'folder'));
-      } else {
-        setError(result.error.message);
-      }
-    } catch {
-      setError(t('refs.loadFailed'));
-    } finally {
-      setLoading(false);
-    }
-  }, [t]);
-
-  // 搜索资源
-  const searchResources = useCallback(async (q: string) => {
-    if (!q.trim()) {
-      loadRootResources();
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    try {
-      const result = await dstuApi.search(q.trim());
-      if (result.ok) {
-        setResources(result.value.filter(n => n.type !== 'folder'));
-      } else {
-        setError(result.error.message);
-      }
-    } catch {
-      setError(t('refs.searchFailed'));
-    } finally {
-      setLoading(false);
-    }
-  }, [loadRootResources, t]);
-
-  const hasSearchedRef = useRef(false);
-
-  // 打开时加载资源 + 聚焦搜索框
   useEffect(() => {
-    if (isOpen) {
-      hasSearchedRef.current = false;
-      loadRootResources();
-      requestAnimationFrame(() => inputRef.current?.focus());
-    } else {
-      hasSearchedRef.current = false;
-      setQuery('');
-      setResources([]);
-    }
-  }, [isOpen, loadRootResources]);
+    if (requestedOpen) return;
+    searchSelection.current = null;
+    setQuery('');
+    setResources([]);
+  }, [requestedOpen]);
 
-  // 搜索防抖（仅在用户实际输入时触发；清空搜索词时恢复根目录列表）
+  // The root listing and keyword search share one lifetime. Closing the picker,
+  // switching nodes or typing invalidates all three result states together.
   useEffect(() => {
     if (!isOpen) return;
-    if (!query.trim()) {
-      if (hasSearchedRef.current) {
-        hasSearchedRef.current = false;
-        loadRootResources();
+    let active = true;
+    const keyword = query.trim();
+    setLoading(true);
+    setError(null);
+    setResources([]);
+    const load = async () => {
+      try {
+        const result = keyword
+          ? await dstuApi.search(keyword)
+          : await dstuApi.list('/', { recursive: true });
+        if (!active) return;
+        if (result.ok) setResources(result.value.filter((node) => node.type !== 'folder'));
+        else setError(result.error.message);
+      } catch {
+        if (active) setError(t(keyword ? 'refs.searchFailed' : 'refs.loadFailed'));
+      } finally {
+        if (active) setLoading(false);
       }
-      return;
-    }
-    hasSearchedRef.current = true;
-    const timer = setTimeout(() => {
-      searchResources(query);
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [query, isOpen, loadRootResources, searchResources]);
+    };
+    const timer = keyword ? setTimeout(() => void load(), 300) : null;
+    if (!keyword) void load();
+    return () => {
+      active = false;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [query, isOpen, nodeId, retryId, t]);
 
   // 自定义 picker（移动子屏/桌面浮层）都需显式接入 Android 返回键。
   // 标签页保活时仅允许当前可见导图注册，避免隐藏实例拦截返回。
   useEffect(() => {
-    if (!isOpen || !isMindMapActive) return;
+    if (!isOpen) return;
     return registerBackHandler(() => {
       onCloseRef.current();
       return true;
     }, BACK_PRIORITY.overlay);
-  }, [isMindMapActive, isOpen]);
+  }, [isOpen]);
 
   // 锚定定位：打开时解析锚点并钳位，窗口尺寸变化时重算（移动端全屏子屏不需要）
   useLayoutEffect(() => {
@@ -327,10 +317,17 @@ export const MindMapResourcePicker: React.FC<MindMapResourcePickerProps> = ({
       <div className="mindmap-picker-search relative">
         <MagnifyingGlass className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
         <Input
-          ref={inputRef}
+          ref={attachInput}
           type="search"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(event) => {
+            if (error && !loading && event.key === 'Enter' && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              event.stopPropagation();
+              retry();
+            }
+          }}
           placeholder={t('refs.searchPlaceholder')}
           className={cn(
             'w-full pl-7 pr-2 py-1.5 text-sm rounded-md',
@@ -349,7 +346,12 @@ export const MindMapResourcePicker: React.FC<MindMapResourcePickerProps> = ({
       <span className="text-sm">{t('refs.loading')}</span>
     </div>
   ) : error ? (
-    <div className="text-center py-8 text-sm text-destructive">{error}</div>
+    <div className="space-y-2 px-3 py-5 text-center">
+      <p role="alert" className="break-words text-sm text-destructive">{error}</p>
+      <DsButton variant="outline" size="sm" onClick={retry}>
+        {t('common:actions.retry')}
+      </DsButton>
+    </div>
   ) : resources.length === 0 ? (
     <div className="text-center py-8 text-sm text-muted-foreground">
       {query ? t('refs.noResults') : t('refs.empty')}
@@ -358,10 +360,14 @@ export const MindMapResourcePicker: React.FC<MindMapResourcePickerProps> = ({
     resources.map((node) => {
       const IconComp = getResourceIcon(node.type as ResourceIconType);
       const isAdded = existingIds.has(node.sourceId || node.id);
+      const parts = splitFilenameForMiddleEllipsis(node.name);
+      const folder = node.path?.includes('/') ? node.path.slice(0, node.path.lastIndexOf('/')) || '/' : '/';
 
       return (
         <DsButton
           key={node.id}
+          title={`${node.name} · ${folder}`}
+          aria-label={`${node.name} · ${folder}`}
           variant="ghost" size="sm"
           disabled={isAdded}
           onClick={() => handleSelect(node)}
@@ -374,7 +380,13 @@ export const MindMapResourcePicker: React.FC<MindMapResourcePickerProps> = ({
           )}
         >
           <IconComp size={20} className="shrink-0" />
-          <span className="flex-1 min-w-0 text-sm truncate">{node.name}</span>
+          <span className="flex-1 min-w-0 text-sm">
+            <span className="flex">
+              <span className="min-w-0 truncate">{parts?.head ?? node.name}</span>
+              {parts && <span className="shrink-0">{parts.tail}</span>}
+            </span>
+            <span className="block truncate text-xs text-muted-foreground" dir="rtl"><bdi dir="auto">{folder}</bdi></span>
+          </span>
           {isAdded && (
             <Check className="w-3.5 h-3.5 text-primary shrink-0" />
           )}

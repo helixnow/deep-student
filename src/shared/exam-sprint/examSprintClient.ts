@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { checkpointStudyTime } from '../studyTimeSession';
 import type {
   BuildDailySprintRequest,
   ClientMindmapReciteSignal,
@@ -108,9 +109,10 @@ export function generateMistakeVariant(
   ]);
 }
 
-export function settleSprintSession(
+export async function settleSprintSession(
   request: SettleSprintSessionRequest,
 ): Promise<SprintSessionSettlement> {
+  const tracked = await checkpointStudyTime('sprint');
   return callReviewRemote<SprintSessionSettlement>('settleSprintSession', [
     {
       planSessionId: request.planSessionId,
@@ -121,6 +123,7 @@ export function settleSprintSession(
       defaultDeckIdOverride: request.defaultDeckIdOverride ?? null,
       readinessBefore: request.readinessBefore,
       totalElapsedSeconds: request.totalElapsedSeconds,
+      ...(tracked ? { studyTimeSource: 'presence' } : {}),
       completedItems: request.completedItems,
       clientMindmapSignalsAfter: request.clientMindmapSignalsAfter ?? null,
     },

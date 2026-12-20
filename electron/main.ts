@@ -39,7 +39,7 @@ import { HOST_SERVICE_NAME, HostSupervisor } from './shell/host.ts';
 import { MainLog, mainLogFile } from './shell/main-log.ts';
 import { resolveHostProfile } from './shell/host-profile.ts';
 import { dropDevOnlyEnv } from './shell/launch-env.ts';
-import { installMenu } from './shell/menu.ts';
+import { bindMenu } from './shell/menu.ts';
 import { createPluginFileResolver } from './shell/plugin-lock.ts';
 import { createStartupRecovery, isSafeMode, PluginStartupState, SAFE_MODE_ARG, SAFE_MODE_ENV, STARTUP_STATE_FILE, type RecoveryMessage } from './shell/safe-mode.ts';
 import { resolveWindowsKnownFolders, shGetKnownFolderPath } from './shell/known-folders.ts';
@@ -649,7 +649,7 @@ export async function start(options: StartOptions = {}): Promise<void> {
   };
   let migration: ActiveWebviewMigration | null = null;
   wireWebviewMigrationIpc(ipcMain, () => migration);
-  installMenu(process.platform, config.version, (event) => runtime.emitJs(event, 'null', null));
+  runtime.configureMenu = bindMenu(process.platform, config.version, (event) => runtime.emitJs(event, 'null', null), lifecycle.residency);
   lifecycle.install();
 
   // Linux 上 Tauri 的 WebView 目录就是 app data 根，Host 启动恢复会移动它，快照必须在 Host 启动之前完成。

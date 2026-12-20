@@ -78,7 +78,7 @@ function scheduleTodoReload(signal: { cancelled: boolean }): void {
     }
     const store = useTodoStore.getState();
     void store.loadLists();
-    void store.reloadCurrentView();
+    void store.reloadCurrentView({ background: true });
     // 软删除/恢复也走同一事件；顺带校准侧栏回收站徽标（失败静默）
     void store.refreshTrashCounts();
   };

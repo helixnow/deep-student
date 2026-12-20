@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -30,6 +30,19 @@ describe('loadTodayTodoCount', () => {
 
     invoke.mockResolvedValueOnce(null);
     expect(await loadTodayTodoCount()).toBe(0);
+  });
+
+  it('keeps the last successful count on failure and supports retrying the todo source alone', async () => {
+    const report = vi.fn();
+    invoke.mockResolvedValueOnce([{ id: 't' }]).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([]);
+    const { result } = renderHook(() => useTodayTodoCount(undefined, report));
+    await waitFor(() => expect(result.current).toBe(1));
+    await act(async () => { window.dispatchEvent(new Event(TODO_CHANGED_EVENT)); });
+    expect(report).toHaveBeenLastCalledWith({ retry: expect.any(Function) });
+    expect(result.current).toBe(1);
+    await act(async () => { await report.mock.lastCall![0].retry(); });
+    expect(report).toHaveBeenLastCalledWith(null);
+    expect(result.current).toBe(0);
   });
 
   it('refreshes live when TODO_CHANGED_EVENT fires after mutating todo commands (BUG-18)', async () => {

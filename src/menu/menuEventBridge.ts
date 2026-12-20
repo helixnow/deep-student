@@ -11,9 +11,11 @@
  */
 
 import { useEffect } from 'react';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import i18n from '@/i18n';
+import { readShellPlatform } from '@/ui-kernel/services/shell-platform';
+import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
-import { MENU_CLOSE_WINDOW_EVENT } from './menuEvents';
+import { MENU_CLOSE_WINDOW_EVENT, MENU_COMMAND_PALETTE_EVENT } from './menuEvents';
 
 const isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
 const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -49,18 +51,7 @@ function buildHandlers(): Record<string, MenuHandler> {
         .then((m) => m.getCurrentWindow().close())
         .catch((err) => console.warn('[menu-bridge] close window failed:', err));
     },
-    'menu://command-palette': () => {
-      // Open the command palette via the same key combo it listens for.
-      window.dispatchEvent(
-        new KeyboardEvent('keydown', {
-          key: 'k',
-          code: 'KeyK',
-          ctrlKey: !isMac,
-          metaKey: isMac,
-          bubbles: true,
-        })
-      );
-    },
+    [MENU_COMMAND_PALETTE_EVENT]: dispatch(MENU_COMMAND_PALETTE_EVENT),
     'menu://toggle-sidebar': dispatch(COMMAND_EVENTS.CHAT_TOGGLE_SIDEBAR),
     'menu://documentation': () => {
       const url = 'https://github.com/helixnow/deep-student';
@@ -93,7 +84,17 @@ function buildHandlers(): Record<string, MenuHandler> {
  */
 export function useMenuEventBridge(): void {
   useEffect(() => {
-    if (!isTauri || !isMac) return;
+    if (readShellPlatform()?.kind !== 'desktop') return;
+    const syncLanguage = (language: string) => {
+      void emit('menu://configure', { language }).catch((err) => console.warn('[menu-bridge] language sync failed', err));
+    };
+    syncLanguage(i18n.language);
+    i18n.on('languageChanged', syncLanguage);
+    return () => { i18n.off('languageChanged', syncLanguage); };
+  }, []);
+
+  useEffect(() => {
+    if (!(isTauri && isMac) && readShellPlatform()?.os !== 'macos') return;
     const handlers = buildHandlers();
     const unlisteners: UnlistenFn[] = [];
     let cancelled = false;

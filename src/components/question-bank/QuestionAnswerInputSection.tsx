@@ -252,7 +252,7 @@ export const QuestionAnswerInputSection: React.FC<QuestionAnswerInputSectionProp
           onKeyDown={onAnswerPrimaryAction}
           placeholder={t('editor.answerPlaceholder')}
           disabled={!!submitResult}
-          className="h-11 rounded-xl border border-border/50 bg-foreground/[0.02] px-3.5 text-base sm:text-sm transition-colors focus-visible:border-primary/45 focus-visible:bg-background focus-visible:ring-0"
+          className="h-11 rounded-xl border border-border/50 bg-foreground/[0.02] px-3.5 text-base sm:text-sm transition-colors focus-visible:border-primary/45 focus-visible:bg-background focus-visible:ring-0 disabled:!cursor-default disabled:!opacity-100"
         />
         {renderImageAnswerControls()}
       </div>
@@ -267,7 +267,7 @@ export const QuestionAnswerInputSection: React.FC<QuestionAnswerInputSectionProp
         placeholder={t('editor.answerPlaceholder')}
         disabled={!!submitResult}
         rows={4}
-        className="resize-none rounded-xl border border-border/50 bg-foreground/[0.02] p-3.5 text-base sm:text-sm transition-colors focus-visible:border-primary/45 focus-visible:bg-background focus-visible:ring-0"
+        className="resize-none rounded-xl border border-border/50 bg-foreground/[0.02] p-3.5 text-base sm:text-sm transition-colors focus-visible:border-primary/45 focus-visible:bg-background focus-visible:ring-0 disabled:!cursor-default disabled:!opacity-100"
       />
       {imageAnswerEnabled && renderImageAnswerControls()}
     </div>

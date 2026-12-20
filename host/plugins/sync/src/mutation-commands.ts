@@ -1,6 +1,7 @@
 import { syncGovernance } from '../../backup/api.ts';
 /** D2 shared-permit command shells; backup owns the only coordinator instance. */
 import { CommandError } from '../../../kernel/api.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { SyncContext } from './dependencies.ts';
 import { isOperationGuardError } from '../../backup/api.ts';
 import { assertNotInMaintenance } from './cloud-runtime.ts';
@@ -33,6 +34,23 @@ export interface ResolveConflictArgs {
   conflictCopyLabel?: string | null;
   expectedLocalDataJson?: string | null;
 }
+// The state table belongs to the event transaction. Learner profiles write
+// notes through a separate connection and must see the committed result.
+function withMasteryRefresh<T>(ctx: SyncContext, write: (recompute: (tx: SqlExecutor) => void) => T): T {
+  let changed = false;
+  const result = write(tx => {
+    ctx.mastery.recomputeAllStatesWithConn(tx);
+    changed = true;
+  });
+  if (changed) {
+    try { ctx.mastery.syncAllLearnerProfiles(); }
+    catch (error) {
+      throw new CommandError(`[E_SYNC_PROFILE_REFRESH] 记录和掌握度已保存，刷新学习画像失败。 ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return result;
+}
+
 export function resolveRecordConflictCommand(ctx: SyncContext, args: ResolveConflictArgs): void {
   assertNotInMaintenance(ctx);
   const permit = tryPermit(ctx, '其他备份、恢复或同步操作正在进行，请刷新冲突后重试');
@@ -44,7 +62,7 @@ export function resolveRecordConflictCommand(ctx: SyncContext, args: ResolveConf
     locale = null;
   }
   try {
-    resolveRecordConflict(
+    withMasteryRefresh(ctx, recomputeMastery => resolveRecordConflict(
       ctx.storage,
       args.databaseName,
       args.tableName,
@@ -52,14 +70,16 @@ export function resolveRecordConflictCommand(ctx: SyncContext, args: ResolveConf
       args.resolution,
       args.mergedDataJson,
       args.expectedConflictIds,
-      { conflictCopyLabel: args.conflictCopyLabel ?? null, locale, expectedLocalDataJson: args.expectedLocalDataJson },
-    );
+      { conflictCopyLabel: args.conflictCopyLabel ?? null, locale, expectedLocalDataJson: args.expectedLocalDataJson, recomputeMastery },
+    ));
   }
   finally { permit.release(); }
 }
 export function rollbackSyncSnapshotCommand(ctx: SyncContext, databaseName: string, batchId: string) {
   assertNotInMaintenance(ctx);
   const permit = tryPermit(ctx, '其他备份、恢复或同步操作正在进行，请稍后重试');
-  try { return rollbackSyncSnapshotBatch(ctx.storage, databaseName, batchId); }
+  try {
+    return withMasteryRefresh(ctx, recompute => rollbackSyncSnapshotBatch(ctx.storage, databaseName, batchId, recompute));
+  }
   finally { permit.release(); }
 }

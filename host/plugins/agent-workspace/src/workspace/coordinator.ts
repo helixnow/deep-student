@@ -146,7 +146,7 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
 
     let db: WorkspaceDatabase;
     try {
-      db = this.dbManager.getOrCreate(workspaceId);
+      db = this.dbManager.getOrCreate(workspaceId, true);
     } catch {
       return null;
     }
@@ -496,7 +496,9 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
 
   /** 退出维护模式：恢复所有活跃工作区的磁盘数据库连接。 */
   exitMaintenanceMode(): void {
-    this.dbManager.exitMaintenanceMode();
+    this.dbManager.exitMaintenanceMode(id => {
+      this.removeInstance(id)?.sleepManager.cancelAllActive('workspace_closed');
+    });
   }
 
   /** 是否仍有已加载工作区处于排空/维护状态。 */
@@ -534,7 +536,7 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
 
   /** 从磁盘加载并初始化实例（含 inbox / sleep 恢复副作用）。 */
   private loadInstance(workspaceId: string): WorkspaceInstance {
-    const db = this.dbManager.getOrCreate(workspaceId);
+    const db = this.dbManager.getOrCreate(workspaceId, true);
     const repo = new WorkspaceRepo(liveExecutor(db), this.logger);
 
     const workspace = repo.getWorkspace();

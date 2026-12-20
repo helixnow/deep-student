@@ -1,6 +1,6 @@
 import './local-runtime-fixture.ts';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -11,6 +11,8 @@ import type { SyncStateStore } from '../../sync-support/api.ts';
 import { createPayloadCodec } from '../src/payload.ts';
 import { syncWorkspaceDatabases, type WorkspaceSyncOptions } from '../src/workspace-sync.ts';
 import { downloadWorkspacesManifest, publishWorkspaceManifest, WORKSPACE_MANIFEST_PREFIX } from '../src/workspace-manifest.ts';
+import { markWorkspaceDeletions } from '../src/file-deletions.ts';
+import type { AsyncTombstoneWriter } from '../src/tombstone-needs.ts';
 
 const dirs: string[] = [];
 function directory() { const root = mkdtempSync(join(tmpdir(), 'sync-workspaces-')); dirs.push(root); return root; }
@@ -51,10 +53,17 @@ async function options(deviceId: string, password: string | null): Promise<Works
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   };
 }
-function createDatabase(root: string, id: string, content: string, opts: WorkspaceSyncOptions) {
+function createDatabase(root: string, id: string, content: string, opts: WorkspaceSyncOptions, registered = true) {
   const path = join(root, 'workspaces', `${id}.db`); mkdirSync(dirname(path), { recursive: true });
   const db = opts.localStorage.openFile(path);
-  try { db.exec('CREATE TABLE notes(id TEXT PRIMARY KEY, content TEXT)'); db.run("INSERT INTO notes VALUES ('n1', ?)", [content]); }
+  try {
+    if (registered) {
+      db.exec('CREATE TABLE workspace(id TEXT PRIMARY KEY)');
+      db.run('INSERT INTO workspace VALUES (?)', [id.slice(3)]);
+    }
+    db.exec('CREATE TABLE notes(id TEXT PRIMARY KEY, content TEXT)');
+    db.run("INSERT INTO notes VALUES ('n1', ?)", [content]);
+  }
   finally { opts.localStorage.close(db); }
   return path;
 }
@@ -62,6 +71,140 @@ function readNote(root: string, id: string, opts: WorkspaceSyncOptions) {
   const db = opts.localStorage.openFile(join(root, 'workspaces', `${id}.db`));
   try { return db.pluck("SELECT content FROM notes WHERE id='n1'"); } finally { opts.localStorage.close(db); }
 }
+
+function workspaceFile(root: string, id: string, opts: WorkspaceSyncOptions, owner: string | null = id) {
+  const path = join(root, 'workspaces', `ws_${id}.db`);
+  mkdirSync(dirname(path), { recursive: true });
+  const db = opts.localStorage.openFile(path);
+  try {
+    db.exec('CREATE TABLE workspace(id TEXT PRIMARY KEY, name TEXT)');
+    if (owner !== null) db.run("INSERT INTO workspace VALUES (?, '测量电阻')", [owner]);
+  } finally { opts.localStorage.close(db); }
+  return path;
+}
+
+it.each(['Upload', 'Download', 'Bidirectional'] as const)('does not publish an empty local workspace after a lookup (%s)', async direction => {
+  const cloud = new MemoryCloud(), a = await options('author', null), b = await options('reader', null);
+  const source = directory(), dest = directory(), id = 'ws_lesson';
+  workspaceFile(source, id, a);
+  const shell = workspaceFile(dest, id, b, null);
+  try {
+    await syncWorkspaceDatabases(cloud.storage(), source, 'Upload', a);
+    const before = (await downloadWorkspacesManifest(cloud.storage(), a)).entries;
+    utimesSync(shell, Date.now() / 1000 + 30, Date.now() / 1000 + 30);
+    const sync = syncWorkspaceDatabases(cloud.storage(), dest, direction, b);
+    if (direction === 'Upload') await expect(sync).rejects.toThrow('工作区');
+    else await sync;
+    expect((await downloadWorkspacesManifest(cloud.storage(), a)).entries).toEqual(before);
+    const db = b.localStorage.openFile(shell);
+    try { expect(db.pluck('SELECT id FROM workspace')).toBe(direction === 'Upload' ? undefined : id); }
+    finally { b.localStorage.close(db); }
+    if (direction !== 'Upload') expect(readdirSync(dirname(shell)).some(name => name.startsWith('ws_ws_lesson.db.conflict-'))).toBe(true);
+  } finally { a.codec.dispose(); b.codec.dispose(); }
+});
+
+it.each([null, 'another', 'unrelated-db'])('a newer SQLite snapshot without the expected owner never replaces the local workspace (%s)', async owner => {
+  const cloud = new MemoryCloud(), a = await options('reader', null), root = directory();
+  const logical = 'ws_lesson', id = 'ws_' + logical, local = workspaceFile(root, logical, a);
+  const bytes = readFileSync(owner === 'unrelated-db'
+    ? createDatabase(directory(), id, 'not a workspace', a, false) : workspaceFile(directory(), logical, a, owner)), sha256 = hash(bytes);
+  const key = `data_governance/workspaces/${id}/${sha256}.db`;
+  await cloud.put(key, bytes);
+  const updated_at = new Date(Date.now() + 60_000).toISOString();
+  await publishWorkspaceManifest(cloud.storage(), { updated_at, entries: new Map([[id, {
+    sha256, size: BigInt(bytes.length), updated_at, source_sha256: sha256, object_key: key,
+    device_id: 'older-device', base_sha256: null, revision: 2n, cipher_sha256: null, cipher_size: null,
+  }]]) }, a);
+  try {
+    await expect(syncWorkspaceDatabases(cloud.storage(), root, 'Download', a)).rejects.toThrow('工作区');
+    const db = a.localStorage.openFile(local);
+    try { expect(db.pluck('SELECT id FROM workspace')).toBe(logical); }
+    finally { a.localStorage.close(db); }
+  } finally { a.codec.dispose(); }
+});
+
+it('repairs only placeholders in the upload phase of a two-pass sync and leaves them intact on interruption', async () => {
+  const cloud = new MemoryCloud(), a = await options('author', 'pw'), b = await options('reader', 'pw');
+  const source = directory(), dest = directory(), id = 'ws_lesson';
+  workspaceFile(source, id, a);
+  workspaceFile(source, 'other', a);
+  const shell = workspaceFile(dest, id, b, null);
+  const pass = { ...b, recoverWorkspacePlaceholders: true };
+  try {
+    await syncWorkspaceDatabases(cloud.storage(), source, 'Upload', a);
+    const before = (await downloadWorkspacesManifest(cloud.storage(), a)).entries;
+    const original = readFileSync(shell), download = cloud.getFile;
+    cloud.getFile = async () => { throw new Error('interrupted'); };
+    await expect(syncWorkspaceDatabases(cloud.storage(), dest, 'Upload', pass)).rejects.toThrow('interrupted');
+    expect(readFileSync(shell)).toEqual(original);
+    cloud.getFile = download;
+    await syncWorkspaceDatabases(cloud.storage(), dest, 'Upload', pass);
+    const db = b.localStorage.openFile(shell);
+    try { expect(db.pluck('SELECT id FROM workspace')).toBe(id); }
+    finally { b.localStorage.close(db); }
+    expect(existsSync(join(dirname(shell), 'ws_other.db'))).toBe(false);
+    expect((await downloadWorkspacesManifest(cloud.storage(), a)).entries).toEqual(before);
+  } finally { a.codec.dispose(); b.codec.dispose(); }
+});
+
+it.each(['current', 'old', 'already acknowledged'])('keeps the distinct workspace whose file stem equals the deleted logical ID (%s)', async version => {
+  const cloud = new MemoryCloud(), a = await options('author', null), b = await options('reader', null);
+  const source = directory(), dest = directory(), id = 'ws_lesson';
+  workspaceFile(source, id, a);
+  workspaceFile(source, 'lesson', a);
+  try {
+    await syncWorkspaceDatabases(cloud.storage(), source, 'Upload', a);
+    await syncWorkspaceDatabases(cloud.storage(), dest, 'Download', b);
+    const db = b.localStorage.database('chat_v2');
+    db.exec(`CREATE TABLE workspace_index(workspace_id TEXT PRIMARY KEY, deleted_at TEXT);
+      INSERT INTO workspace_index VALUES ('lesson',NULL);
+      CREATE TABLE __sync_delete_versions(table_name TEXT, record_id TEXT);
+      INSERT INTO __sync_delete_versions VALUES ('workspace_index','ws_lesson')`);
+    const at = new Date(Date.now() + 30_000).toISOString();
+    const manifest = { entries: {} as Record<string, { deleted_at: string; device_id: string }>, updated_at: at };
+    if (version === 'current') {
+      const writer = { downloadWorkspaceTombstonesForDevice: async () => manifest,
+        uploadWorkspaceTombstones: vi.fn(), pruneTombstones: vi.fn() } as unknown as AsyncTombstoneWriter;
+      await markWorkspaceDeletions(cloud.storage(), [[id, at]], { ...a, tombstones: writer });
+      expect(Object.keys(manifest.entries)).toEqual(['ws_ws_lesson']);
+    } else manifest.entries[id] = { deleted_at: at, device_id: a.deviceId };
+    b.tombstones = { ...b.tombstones, downloadWorkspaceTombstones: async () => manifest,
+      downloadWorkspaceTombstonesAfter: async () => [version === 'already acknowledged' ? { entries: {}, updated_at: at } : manifest, []] };
+    await syncWorkspaceDatabases(cloud.storage(), dest, 'Bidirectional', b);
+    expect(existsSync(join(dest, 'workspaces', 'ws_lesson.db'))).toBe(true);
+    expect(existsSync(join(dest, 'workspaces', 'ws_ws_lesson.db'))).toBe(false);
+    expect([...(await downloadWorkspacesManifest(cloud.storage(), b)).entries.keys()]).toEqual(['ws_lesson']);
+  } finally { a.codec.dispose(); b.codec.dispose(); }
+});
+
+it('does not republish an older SQLite snapshot when several revisions keep the original mtime', async () => {
+  const cloud = new MemoryCloud(), a = await options('publisher', null), b = await options('reader', null);
+  const dirA = directory(), dirB = directory(), dirC = directory(), id = 'ws_tied';
+  const path = createDatabase(dirA, id, '原始解答', a);
+  const push = async () => {
+    utimesSync(path, 1770000000, 1770000000);
+    await syncWorkspaceDatabases(cloud.storage(), dirA, 'Bidirectional', a);
+  };
+  try {
+    await push();
+    await syncWorkspaceDatabases(cloud.storage(), dirB, 'Download', b);
+    const first = (await downloadWorkspacesManifest(cloud.storage(), a)).entries.get(id)!;
+    expect(first.source_sha256).not.toBe(first.sha256);
+    for (const content of ['第二解答', '第三解答']) {
+      const db = a.localStorage.openFile(path);
+      try { db.run("UPDATE notes SET content = ? WHERE id='n1'", [content]); }
+      finally { a.localStorage.close(db); }
+      await push();
+    }
+    await syncWorkspaceDatabases(cloud.storage(), dirB, 'Bidirectional', b);
+    await syncWorkspaceDatabases(cloud.storage(), dirC, 'Download', { ...b, deviceId: 'new-device' });
+    expect(readNote(dirB, id, b)).toBe('第三解答');
+    expect(readNote(dirC, id, b)).toBe('第三解答');
+    expect((await downloadWorkspacesManifest(cloud.storage(), a)).entries.get(id)).toMatchObject({
+      revision: 3n, device_id: 'publisher',
+    });
+  } finally { a.codec.dispose(); b.codec.dispose(); }
+});
 
 it('workspace_upload_fails_when_remote_object_size_mismatches', async () => {
   const cloud = new MemoryCloud(); cloud.truncate = true; const a = await options('a', 'pw'); const root = directory();
@@ -170,4 +313,22 @@ it('file_e2ee_workspace_migrates_legacy_plaintext_entry_on_upload', async () => 
     await syncWorkspaceDatabases(cloud.storage(), dest, 'Download', b);
     expect(readNote(dest, 'ws_migrate', b)).toBe('note to migrate');
   } finally { a.codec.dispose(); b.codec.dispose(); }
+});
+
+it.each([Buffer.from('not a database'), Buffer.alloc(0)])('a matching hash cannot make an invalid SQLite download replace the live workspace (%#)', async payload => {
+  const cloud = new MemoryCloud(), a = await options('local-device', null), root = directory();
+  const id = 'ws_research', path = createDatabase(root, id, 'keep this note', a);
+  const sha256 = hash(payload);
+  const key = `data_governance/workspaces/${id}/${sha256}.db`;
+  await cloud.put(key, payload);
+  const updated_at = new Date(Date.now() + 60000).toISOString();
+  await publishWorkspaceManifest(cloud.storage(), { updated_at, entries: new Map([[id, {
+    sha256, size: BigInt(payload.length), updated_at, source_sha256: sha256, object_key: key,
+    device_id: 'peer', base_sha256: null, revision: 1n, cipher_sha256: null, cipher_size: null,
+  }]]) }, a);
+  try {
+    await expect(syncWorkspaceDatabases(cloud.storage(), root, 'Download', a)).rejects.toThrow('工作区数据库同步部分失败');
+    expect(existsSync(path)).toBe(true);
+    expect(readNote(root, id, a)).toBe('keep this note');
+  } finally { a.codec.dispose(); }
 });

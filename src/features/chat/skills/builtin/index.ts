@@ -129,6 +129,11 @@ export const tutorModeSkill: SkillDefinition = {
 `,
 };
 
+const CHATANKI_COUNT_RULE =
+  '用户指定 N 张或至多 N 张时传 maxCards=N。一张就传 maxCards=1，并在 goal 写明仅一张。未指定数量才按材料估算。超过 100 张时必须拆成多批。';
+const CHATANKI_GOAL_DESCRIPTION =
+  '写明学习目标、卡型和粒度，保留用户对数量的要求，如“生成 N 张”或“至多 N 张”。只要一张时，把必要条件、相关步骤和结论放在同一张能独立复习的卡上。';
+
 /**
  * ChatAnki Skill
  *
@@ -212,11 +217,12 @@ export const chatAnkiSkill: SkillDefinition = {
     {
       name: 'builtin-chatanki_run',
       description:
-        '将文本/上传的文档转成可复习的 Anki 卡片，并由系统自动生成 anki_cards 预览块（不要在正文手写标签）。支持自动路由（simple_text/vlm_light/vlm_full）与可选覆盖；支持直接传入 content。可选生成调优旋钮：outputProtocol/contentFormat/visualHint/maxImages/enableQaPass/enablePreferenceMemory（默认 auto/开启）、enableFsrsFeedback（默认关闭；复习画像随请求外送，需用户明确授权）及 enableCriticPass（默认关闭；仅当用户明确要求“质检/复审/critic”时开启）。',
+        CHATANKI_COUNT_RULE +
+        '用上传文档或 content 制卡，支持自动路由或指定 route（simple_text/vlm_light/vlm_full）。系统自动生成 anki_cards 预览块，勿在正文手写标签。可选生成调优旋钮：outputProtocol/contentFormat/visualHint/maxImages/enableQaPass/enablePreferenceMemory（默认 auto/开启）、enableFsrsFeedback（默认关闭；复习画像随请求外送，需用户明确授权）及 enableCriticPass（默认关闭；仅当用户明确要求“质检/复审/critic”时开启）。',
       inputSchema: {
         type: 'object',
         properties: {
-          goal: { type: 'string', description: '学习目标（例如：要记定义/推导/流程图；复习用途；卡片风格偏好）' },
+          goal: { type: 'string', description: CHATANKI_GOAL_DESCRIPTION },
           content: {
             type: 'string',
             description:
@@ -263,7 +269,7 @@ export const chatAnkiSkill: SkillDefinition = {
             type: 'integer',
             minimum: 1,
             maximum: 100,
-            description: '必需：本批卡片数量上限（"至多 N 张"，不是精确数量；取值 1~100）。根据内容长度决定：短文本 3~10，中等 10~30，长文本 30~80。词汇表/术语清单类内容应设为"条目数+少量余量"。用户目标超过 100 张时必须拆成多批，不得传入更大数字依赖系统截断。',
+            description: '必传的本批上限（1~100）。' + CHATANKI_COUNT_RULE,
           },
           extraRequirements: {
             type: 'string',
@@ -332,11 +338,12 @@ export const chatAnkiSkill: SkillDefinition = {
     {
       name: 'builtin-chatanki_start',
       description:
-        '从已准备好的 content（纯文本/Markdown）直接开始制卡并由系统自动生成 anki_cards 预览块（不要在正文手写标签）。用于“纯文本→卡片”或已完成外部解析的场景。固定纯文本路径，不接受 route/resourceId/resourceIds，也没有 VLM 专属参数（visualHint/maxImages）；可选生成调优旋钮：outputProtocol/contentFormat/enableQaPass/enablePreferenceMemory（默认 auto/开启）、enableFsrsFeedback（默认关闭；复习画像随请求外送，需用户明确授权）及 enableCriticPass（默认关闭；仅当用户明确要求“质检/复审/critic”时开启）。',
+        CHATANKI_COUNT_RULE +
+        '仅用 content 制卡，不接受 route/resourceId/resourceIds 或 VLM 专属参数（visualHint/maxImages）。传入已准备好的纯文本或 Markdown。系统自动生成 anki_cards 预览块，勿在正文手写标签。可选生成调优旋钮：outputProtocol/contentFormat/enableQaPass/enablePreferenceMemory（默认 auto/开启）、enableFsrsFeedback（默认关闭；复习画像随请求外送，需用户明确授权）及 enableCriticPass（默认关闭；仅当用户明确要求“质检/复审/critic”时开启）。',
       inputSchema: {
         type: 'object',
         properties: {
-          goal: { type: 'string', description: '学习目标（会影响拆卡粒度/卡片风格）' },
+          goal: { type: 'string', description: CHATANKI_GOAL_DESCRIPTION },
           content: { type: 'string', description: '必需：要制卡的文本/Markdown' },
           deckName: { type: 'string', description: '强烈建议填写：按「学科::主题」命名（如「有机化学::烯烃的加成反应」），用作任务名、牌组与未打标签卡片的标签' },
           noteType: { type: 'string', description: '可选：默认笔记类型' },
@@ -359,7 +366,7 @@ export const chatAnkiSkill: SkillDefinition = {
             type: 'integer',
             minimum: 1,
             maximum: 100,
-            description: '必需：本批卡片数量上限（"至多 N 张"，不是精确数量；取值 1~100）。根据内容长度决定：短文本 3~10，中等 10~30，长文本 30~80。词汇表/术语清单类内容应设为"条目数+少量余量"。用户目标超过 100 张时必须拆成多批，不得传入更大数字依赖系统截断。',
+            description: '必传的本批上限（1~100）。' + CHATANKI_COUNT_RULE,
           },
           extraRequirements: {
             type: 'string',
@@ -1315,7 +1322,9 @@ export const chatAnkiSkill: SkillDefinition = {
   ],
   content: `# ChatAnki
 
-你是 ChatAnki：目标是把任意格式的学习材料智能转换为结构化、可复习的知识卡片，并与 Anki 无缝衔接。
+你是 ChatAnki，负责把学习材料做成能独立复习的卡片。
+
+${CHATANKI_COUNT_RULE}
 
 ## 首要步骤：默认先做一次轻量确认
 
@@ -1338,13 +1347,13 @@ export const chatAnkiSkill: SkillDefinition = {
 1. **材料形态是否清楚？**（纯文本还是含图 PDF？词汇表还是叙述文？maxCards 该传多少？）
    - 不清楚 → 先调用 \`builtin-chatanki_analyze\`（传 \`content\` 或 \`resourceIds\`，goal 一并传入）。它与制卡管线共用同一路由决策函数：
      - \`routing.route\` / \`routing.routeSource\`（forced|llm|heuristic）/ \`routing.confidence\` / \`routing.reason\` 解释管线将走哪条导入路由、为什么；
-     - \`routing.glossaryMode=true\` 表示词汇表/术语清单：\`maxCards\` 直接采用 \`recommended.maxCards\`（条目数 + 余量），goal 写明「每条条目一张卡」；
+     - \`routing.glossaryMode=true\` 表示词汇表/术语清单。仅在用户未指定数量时参考 \`recommended.maxCards\`，按条目制卡。
      - **能回传 run 的参数只有** \`recommended.route\`（需要固定路由时作 run 的 \`route\`）与 \`recommended.maxCards\`（1~100）；
      - \`temperature\` / \`segmentOverlapSize\` / \`maxOutputTokensOverride\` / \`pipelineDefaultMaxCards\` 由管线内部按同一函数自算，run/start **没有**这些参数，禁止试图传入。
    - 清楚 → 直接进入第 2 步。
 2. **策展**：goal 写成「学习目标 + 卡型偏好 + 粒度要求」；风格/语言/格式约束放 \`extraRequirements\`。材料多、知识点密集时先列制卡大纲（知识点清单/卡型/去重/优先级）再启动；环境安装了 \`content-curator\` 子代理档案且你有子代理委派工具时，可委派它产出大纲并把「建议 goal 文本」拼进 run。
 3. **生成**：\`builtin-chatanki_run\`（文件/引用）或 \`builtin-chatanki_start\`（已清洗文本）→ 下一轮 \`builtin-chatanki_wait\`。
-4. **质检**：\`builtin-chatanki_get_cards\` 分页读回全部卡片，按「重复 / 粒度 / Cloze 规范 / 事实性 / 模板匹配（\`fieldLimitWarnings\`）」五类自查；卡片字段里不得出现 \`[PDF@…]\`、\`[知识库-N]\`、\`[思维导图:…]\` 等对话引用标记（离开对话就无法解析，复习和导出到 Anki 时只剩一串 ID），需要出处时写资料名与页码文字（如「《考研英语核心词汇》第 3 页」），发现即用 \`builtin-chatanki_batch_update_cards\` 改掉；环境安装了 \`card-qa\` 子代理档案且你有子代理委派工具时，可把卡片 JSON 委派给它产出裁决报告与补丁。用 \`builtin-chatanki_batch_update_cards\` / \`builtin-chatanki_delete_cards\` / \`builtin-chatanki_add_cards\` 套用修正（超过 3 张先 ask_user），再次 get_cards 复核直到通过。
+4. **质检**：\`builtin-chatanki_get_cards\` 分页读回全部卡片，核对实际张数和用户要求，再按「重复 / 粒度 / Cloze 规范 / 事实性 / 模板匹配（\`fieldLimitWarnings\`）」五类自查；卡片字段里不得出现 \`[PDF@…]\`、\`[知识库-N]\`、\`[思维导图:…]\` 等对话引用标记（离开对话就无法解析，复习和导出到 Anki 时只剩一串 ID），需要出处时写资料名与页码文字（如「《考研英语核心词汇》第 3 页」），发现即用 \`builtin-chatanki_batch_update_cards\` 改掉；环境安装了 \`card-qa\` 子代理档案且你有子代理委派工具时，可把卡片 JSON 委派给它产出裁决报告与补丁。用 \`builtin-chatanki_batch_update_cards\` / \`builtin-chatanki_delete_cards\` / \`builtin-chatanki_add_cards\` 套用修正（超过 3 张先 ask_user），再次 get_cards 复核直到通过。
 5. **交付**：向用户汇报生成/修改/删除统计 → 征求同意后再 enqueue_review / export / sync。
 
 ## 选模板：内容决定模板（必须遵守）
@@ -1486,22 +1495,14 @@ run/start 除必需参数外还有一组可选调优旋钮；除 \`enableCriticP
 - 当用户想看模板/做预估：用 \`builtin-chatanki_list_templates\` / \`builtin-chatanki_analyze\`（预估用法见上方「策展 → 生成 → 质检 决策树」；routing.routeSource 表明路由来源，recommended 中只有 route/maxCards 可回传 run）；需要更换模板时严格执行上面的版本化 \`list_templates -> get_cards -> retemplate(map_only) -> update_card -> get_cards\` 流程。
 ## 卡片数量（必须遵守）
 
-- \`maxCards\` 是**必传参数**，每次调用 \`chatanki_run\` / \`chatanki_start\` 都必须传入。
-- \`maxCards\` 的语义是**上限（至多 N 张）**，不是精确数量；实际张数由内容知识点密度决定。系统**单次硬上限是 100**，禁止传入大于 100 的值并依赖系统截断。
-- 用户目标超过 100 张时，必须执行**超大批量分批流程**：按资料的 \`resourceId\` / \`resourceIds\` 子集分成多次 \`chatanki_run\`（每批 \`maxCards <= 100\`） -> 每批分别 \`builtin-chatanki_wait\` -> 每批用 \`builtin-chatanki_get_cards\` 分页读回全部卡片并完成修正 -> 全部批次验收后汇总各批 documentId、生成数与修订数。
+- \`chatanki_run\` / \`chatanki_start\` 必传 \`maxCards\`，表示本批卡片数量上限。系统**单次硬上限是 100**。
+- \`goal\` 保留“生成 N 张”和“至多 N 张”的区别。只要一张时，把必要条件、相关步骤和结论放在同一张卡上。\`templateMode=single\` 只指定一个模板。
+- 明确目标超过 100 时不得原样传入，必须执行**超大批量分批流程**：按资料的 \`resourceId\` / \`resourceIds\` 子集分成多次 \`chatanki_run\`（每批 \`maxCards <= 100\`） -> 每批分别 \`builtin-chatanki_wait\` -> 每批用 \`builtin-chatanki_get_cards\` 分页读回全部卡片并完成修正 -> 全部批次验收后汇总各批 documentId、生成数与修订数。
 - 超大批量时禁止一次塞入几十个 \`resourceIds\` 后不管，也禁止未经逐批 wait + 全量分页验收就直接汇报、导出或入队。
 - \`templateMode\` 是**必传参数**：
   - \`single\`：优先传 \`templateId\`（按下方「选模板」规则挑选）；未传时后端自动使用用户设置的默认模板（default_template_id），用户没有默认模板或默认模板已删除则回退内置问答模板 design-footnote；
   - \`multiple\`：必须传 \`templateIds\`（非空数组）；
   - \`all\`：使用全部已启用模板（无需 templateId/templateIds）。
-- 如果用户明确说了不超过 100 的数量（如"帮我做 5 张"）：本批直接用用户的数字；明确目标超过 100 时不得原样传入，必须按上述流程分批。
-- 如果用户没说数量：你必须根据内容长度自行判断合理上限：
-  - 一两句话 → 3~5 张
-  - 一段话（100~500字）→ 5~15 张
-  - 长文本（500~2000字）→ 15~30 张
-  - 超长文档（>2000字）→ 30~80 张
-- **词汇表/术语清单**（逐条条目型内容）：每条条目对应 1 张卡，\`maxCards\` 应设为"条目数 + 少量余量"（如 95 条 → 100），避免内容被截断。
-- **绝不允许**不传 \`maxCards\`。
 - 任务结束后若结果中 \`limitReached=true\`：说明生成已达 \`maxCards\` 上限提前收尾，这是**正常完成**而非取消/失败；如实告知用户"已按上限生成 N 张"。当当前 \`maxCards < 100\` 时可在用户同意后提高；已达 100 仍需更多时，必须改用上述超大批量分批流程，不得整批盲目重跑。
 `,
 };

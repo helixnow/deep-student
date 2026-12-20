@@ -182,7 +182,7 @@
 }
 
 /* Place the shortcut after the localized name even when filtering reorders rows. */
-.crepe-editor-wrapper .milkdown-slash-menu .menu-group li .milkdown-icon:has(.notes-slash-hint) {
+:where(.crepe-editor-wrapper) .milkdown-slash-menu .menu-group li .milkdown-icon:has(.notes-slash-hint) {
   display: contents;
 }
 
@@ -195,7 +195,7 @@
   white-space: pre;
 }
 
-@media (pointer: fine) and (min-height: 540px) {
+@media (pointer: fine) and (height >= 540px) {
   .crepe-editor-wrapper .milkdown-slash-menu::after {
     content: var(--ds-slash-keys);
     display: block;
@@ -778,9 +778,11 @@
   position: fixed;
   z-index: var(--z-popover, 3100);
   width: 248px;
+  max-width: calc(100vw - 16px);
   max-height: min(380px, calc(100vh - 16px));
-  max-height: min(380px, calc(100dvh - 16px));
+  max-height: min(380px, calc(100dvh - var(--mobile-toolbar-keyboard-offset, 0px) - var(--mobile-toolbar-height, 0px) - 16px));
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 5px;
   border: 1px solid hsl(var(--border));
   border-radius: var(--notes-radius-popup, 12px);
@@ -791,11 +793,35 @@
 }
 
 /* stylelint-disable selector-class-pattern */
+.crepe-block-menu.app-menu-sub-content {
+  z-index: calc(var(--z-popover, 3100) + 1);
+  max-height: min(420px, var(--app-menu-available-height, calc(100dvh - 16px)));
+  overflow-y: auto;
+}
+
+.crepe-block-menu .crepe-block-menu__group {
+  min-height: 30px;
+  padding: 4px 8px;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.crepe-block-menu__group[data-active],
+.crepe-block-menu__group[aria-expanded='true'] {
+  background: hsl(var(--foreground) / 6%);
+}
+
 .crepe-block-menu__label {
   padding: 5px 8px 3px;
   color: hsl(var(--muted-foreground));
   font-size: 11px;
   font-weight: 600;
+}
+
+.crepe-block-menu button + .crepe-block-menu__label {
+  border-top: 1px solid hsl(var(--border));
+  margin-top: 4px;
+  padding-top: 8px;
 }
 
 .crepe-block-menu button {
@@ -816,11 +842,33 @@
     color var(--notes-hover-transition, 120ms ease);
 }
 
-.crepe-block-menu button:hover,
-.crepe-block-menu button:focus-visible,
+/* 窄屏子菜单的返回行固定在顶部，滚过的命令不能透过按钮背景。 */
+.crepe-block-menu button.app-menu-sub-back {
+  top: -5px; /* 覆盖菜单的上内边距 */
+  z-index: 1;
+  background-color: hsl(var(--popover));
+}
+
+.crepe-block-menu:not(:has(button[data-active])) button:enabled:where(:not(.app-menu-sub-back)):hover,
+.crepe-block-menu button:not(.app-menu-sub-back):focus-visible,
 .crepe-block-menu button[data-active='true'] {
   outline: none;
   background: hsl(var(--foreground) / 6%);
+}
+
+.crepe-block-menu button:focus-visible {
+  box-shadow: inset 0 0 0 1px hsl(var(--ring) / 60%);
+}
+
+/* 右侧勾选表达当前格式，浅底只表示正在指向的命令。 */
+.crepe-block-menu button[aria-current='true']::after {
+  content: '';
+  margin-inline: auto 4px;
+  width: 6px;
+  height: 11px;
+  border: solid currentcolor;
+  border-width: 0 1.75px 1.75px 0;
+  transform: translateY(-1px) rotate(45deg);
 }
 
 .crepe-block-menu button[data-destructive='true'] {
@@ -846,6 +894,11 @@
 .crepe-block-menu button:disabled {
   opacity: 0.4;
   cursor: default;
+}
+
+.crepe-block-menu button[aria-current='true']:disabled {
+  color: hsl(var(--muted-foreground));
+  opacity: 1;
 }
 
 .crepe-block-menu__separator {
@@ -1028,7 +1081,7 @@
   flex-direction: row-reverse;
 }
 
-.notes-crepe-shell .milkdown-toolbar:not(:has(:is([data-toolbar-item='highlight'], [data-toolbar-item='cloze']).active)) [data-toolbar-item='recall'] {
+.notes-crepe-shell .milkdown-toolbar:not(:has(:where([data-toolbar-item='highlight'], [data-toolbar-item='cloze']).active)) [data-toolbar-item='recall'] {
   display: none;
 }
 

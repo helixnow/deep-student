@@ -2,6 +2,7 @@
  * 大纲视图子组件共享：布局常量、类型、搜索高亮、快捷键文案、store action 快照与行级环境上下文。
  */
 
+import { isMobilePlatform } from '@/utils/platform';
 import React, { createContext, useContext, useSyncExternalStore } from 'react';
 import { useMindMapStoreApi } from '../../store';
 import type { MindMapStoreApi } from '../../store/mindmapStore';
@@ -36,7 +37,7 @@ let coarseMql: MediaQueryList | null = null;
 let coarseCleanup: (() => void) | null = null;
 
 function readCoarsePointerNow(): boolean {
-  return typeof window !== 'undefined' && Boolean(window.matchMedia?.(COARSE_QUERY).matches);
+  return isMobilePlatform() || (typeof window !== 'undefined' && Boolean(window.matchMedia?.(COARSE_QUERY).matches));
 }
 
 function handleSharedCoarseChange(): void {

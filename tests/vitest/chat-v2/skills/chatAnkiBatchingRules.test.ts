@@ -13,6 +13,28 @@ describe('ChatAnki batching rules', () => {
     expect(content).not.toContain('用户已明确时可跳过');
   });
 
+  it.each(['builtin-chatanki_run', 'builtin-chatanki_start'])(
+    '%s gives the requested count priority over estimates and keeps a single card self-contained',
+    (name) => {
+      const tool = chatAnkiSkill.embeddedTools?.find((entry) => entry.name === name);
+      // invoke_tool 只展示工具说明的开头，不包含参数描述。
+      const signature = Array.from(tool?.description ?? '').slice(0, 139).join('');
+      const limit = tool?.inputSchema.properties.maxCards?.description;
+      for (const text of [signature, limit, chatAnkiSkill.content]) {
+        expect(text).toContain('N 张或至多 N 张');
+        expect(text).toContain('一张就传 maxCards=1，并在 goal 写明仅一张');
+        expect(text).toContain('未指定数量才按材料估算');
+      }
+      expect(tool?.inputSchema.properties.goal?.description).toContain('同一张能独立复习的卡');
+    },
+  );
+
+  it('retains the count through planning and verification, including glossary input', () => {
+    const content = chatAnkiSkill.content;
+    expect(content).toContain('仅在用户未指定数量时参考 `recommended.maxCards`');
+    expect(content).toContain('核对实际张数和用户要求');
+  });
+
   it('requires targets over 100 cards to run and verify in bounded batches', () => {
     const content = chatAnkiSkill.content ?? '';
     const run = chatAnkiSkill.embeddedTools?.find(

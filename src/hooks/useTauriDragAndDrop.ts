@@ -1,3 +1,4 @@
+import { acceptBrowserDrop } from '@/shared/browserFileDrop';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { addTypedEventListener } from '@/events';
 import { guardedListen } from '../utils/guardedListen';
@@ -244,6 +245,8 @@ interface UseTauriDragAndDropProps {
   maxFiles?: number;
   maxFileSize?: number;
   feedbackOnly?: boolean;
+  /** Changing sessions invalidates in-flight browser drops, even if React reuses this view. */
+  sessionId?: string;
   feedbackExtensions?: string[];
 }
 
@@ -259,6 +262,7 @@ export const useTauriDragAndDrop = ({
   maxFiles,
   maxFileSize,
   feedbackOnly = false,
+  sessionId,
   feedbackExtensions,
 }: UseTauriDragAndDropProps) => {
   const [isDragging, setIsDragging] = useState(false);
@@ -623,6 +627,10 @@ export const useTauriDragAndDrop = ({
       }
       unlisteners.push(fn);
     };
+    const target = () => !disposed && !feedbackOnly && isDropZoneVisible();
+    registerUnlisten(addTypedEventListener<Set<typeof target>>('ds:web-drop-targets', (targets) => {
+      if (target()) targets.add(target);
+    }));
 
     const setupPassiveMetadataListeners = async () => {
       try {
@@ -685,7 +693,7 @@ export const useTauriDragAndDrop = ({
                 emitDebugEvent(zoneId, 'drop_received', 'debug', 'feedbackOnly 模式，跳过文件处理', {});
                 return;
               }
-              if (paths) {
+              if (paths?.length && acceptBrowserDrop(target)) {
                 void processFilePaths(paths, payloadWithEntries.entries);
               }
               break;
@@ -729,7 +737,7 @@ export const useTauriDragAndDrop = ({
               setIsDragging(false);
               markNativeDrop();
               if (isWebDropRecent() || feedbackOnly) return;
-              if (paths?.length) void processFilePaths(paths, event.payload?.entries);
+              if (paths?.length && acceptBrowserDrop(target)) void processFilePaths(paths, event.payload?.entries);
             }),
           );
           registerUnlisten(
@@ -781,7 +789,7 @@ export const useTauriDragAndDrop = ({
       unlisteners.forEach((fn) => fn());
       unlisteners = [];
     };
-  }, [isEnabled, processFilePaths, isDropZoneVisible, zoneId, feedbackOnly, feedbackExtensions, matchesFeedbackExtensions]);
+  }, [isEnabled, processFilePaths, isDropZoneVisible, zoneId, sessionId, feedbackOnly, feedbackExtensions, matchesFeedbackExtensions]);
 
   const handleWebDrop = useCallback(
     async (dataTransfer: DataTransfer) => {

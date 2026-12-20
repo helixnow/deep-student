@@ -48,10 +48,18 @@ import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { usePomodoroStore } from '@/features/pomodoro/stores/usePomodoroStore';
-import { getPomodoroTodayStats, type PomodoroTodayStats } from '@/features/pomodoro/api';
-import { PomodoroStatsContent } from '@/features/pomodoro/components/PomodoroStatsPopover';
-import { formatFocusDisplay, formatFocusTooltip } from '@/features/pomodoro';
+import {
+  formatClock,
+  formatFocusDisplay,
+  formatFocusTooltip,
+  formatPomodoroPhase,
+  getPomodoroTodayStats,
+  MIN_FOCUS_SECONDS_FOR_CREDIT,
+  PomodoroStatsContent,
+  usePomodoroStore,
+  usePomodoroTaskSwitch,
+  type PomodoroTodayStats,
+} from '@/features/pomodoro';
 import { listAllPendingItems } from '@/features/todo/api';
 import type { TodoItem } from '@/features/todo/types';
 import type { AppWindowProps } from '../../core/types';
@@ -74,12 +82,6 @@ const VIEW_EXIT_MS = 360;
 
 /** 完成闪光动画时长（与 CSS keyframes 对齐） */
 const FLASH_MS = 720;
-
-function formatClock(totalSeconds: number): string {
-  const m = Math.floor(totalSeconds / 60);
-  const s = totalSeconds % 60;
-  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-}
 
 /** 休息期跳转闪卡复习（与菜单栏 StatusBarItems 的到期入口同一 activate 契约） */
 const FLASHCARDS_DUE_PAYLOAD = { screen: 'session', mode: 'due' } as const;
@@ -144,6 +146,7 @@ const PomoSubView: React.FC<{
       className="wb-sys-pomo-view-sub"
       role="region"
       aria-label={title}
+      {...(!active ? { inert: '' } : {})}
       aria-hidden={active ? undefined : true}
       tabIndex={-1}
       data-active={active ? 'true' : 'false'}
@@ -190,6 +193,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
   const mode = usePomodoroStore((s) => s.mode);
   const status = usePomodoroStore((s) => s.status);
   const timeLeft = usePomodoroStore((s) => s.timeLeft);
+  const sessionStartTime = usePomodoroStore((s) => s.sessionStartTime);
   const sessionCountUp = usePomodoroStore((s) => s.sessionCountUp);
   const sessionDuration = usePomodoroStore((s) => s.sessionDuration);
   const phaseExtraSeconds = usePomodoroStore((s) => s.phaseExtraSeconds);
@@ -201,7 +205,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
   const noiseEnabled = usePomodoroStore((s) => s.noiseEnabled);
   const setNoiseEnabled = usePomodoroStore((s) => s.setNoiseEnabled);
   const start = usePomodoroStore((s) => s.start);
-  const bindTask = usePomodoroStore((s) => s.bindTask);
+  const { chooseTask, taskDialog } = usePomodoroTaskSwitch();
   const pause = usePomodoroStore((s) => s.pause);
   const resume = usePomodoroStore((s) => s.resume);
   const stop = usePomodoroStore((s) => s.stop);
@@ -253,8 +257,16 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
     const last = lastViewRef.current;
     lastViewRef.current = view;
     if (view !== 'main') return;
-    if (last === 'settings') settingsBtnRef.current?.focus();
-    else if (last === 'stats') statsBtnRef.current?.focus();
+    if (last === 'main') return;
+    // 等主视图重新可见后再归还焦点，切回时不抢走用户已移到别处的焦点。
+    const trigger = last === 'settings' ? settingsBtnRef.current : statsBtnRef.current;
+    const frame = requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (active === document.body || active?.closest('.wb-sys-pomo-view-sub')) {
+        trigger?.focus({ preventScroll: true });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
   }, [view]);
 
   // 今日统计 + 待绑定待办列表：完成数变化 / 阶段切换（含中断停止）时刷新
@@ -286,20 +298,10 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
     return () => clearTimeout(timer);
   }, [completedPomodorosToday]);
 
-  const modeLabel = (() => {
-    switch (mode) {
-      case 'work':
-        return t('pomodoro.modes.focusing');
-      case 'short_break':
-        return t('pomodoro.modes.shortBreak');
-      case 'long_break':
-        return t('pomodoro.modes.longBreak');
-      default:
-        return t('pomodoro.modes.idle');
-    }
-  })();
+  const isPaused = mode !== 'idle' && status === 'paused';
+  const modeLabel = formatPomodoroPhase(mode, status, t);
 
-  // 标题：运行中带模式语义；仅模式/任务变化触发（无每秒写）
+  // 窗口标题、阶段徽标和读屏共用同一状态，避免暂停时仍显示「专注中」。
   useEffect(() => {
     const appName = t('apps.pomodoro');
     if (mode === 'idle') {
@@ -339,10 +341,9 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
   const dashOffset = DIAL_CIRCUMFERENCE * (1 - progress);
 
   const isRunning = mode !== 'idle' && status === 'running';
-  const isPaused = mode !== 'idle' && status === 'paused';
   const strictLocked = settings.strictMode && mode === 'work' && isRunning;
   const elapsedWorkSeconds = isCountUpWork ? timeLeft : Math.max(0, totalDuration - timeLeft);
-  const isShortFocusPreview = mode === 'work' && elapsedWorkSeconds < 60;
+  const isShortFocusPreview = mode === 'work' && elapsedWorkSeconds < MIN_FOCUS_SECONDS_FOR_CREDIT;
 
   // ---- 控制行为（与 legacy PomodoroPanel 一致） ----
 
@@ -394,7 +395,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
     return () => {
       if (confirmTimerRef.current != null) window.clearTimeout(confirmTimerRef.current);
     };
-  }, [mode, cancelStopConfirm]);
+  }, [mode, currentTaskId, sessionStartTime, cancelStopConfirm]);
 
   // ---- 今日条数据（后端统计优先，store 计数兜底） ----
 
@@ -437,8 +438,13 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
       data-view={view}
       data-flash={flash ? 'true' : undefined}
     >
+      {taskDialog}
       {/* ==== 主视图（Hero + 控制坞）==== */}
-      <div className="wb-sys-pomo-view-main" aria-hidden={view !== 'main' ? true : undefined}>
+      <div
+        className="wb-sys-pomo-view-main"
+        {...(view !== 'main' ? { inert: '' } : {})}
+        aria-hidden={view !== 'main' ? true : undefined}
+      >
         {/* ==== Hero 计时盘（data-agent-entity：agent 控制成功后的实体级 flash 锚点） ==== */}
         <div className="wb-sys-pomo-hero-scroll">
           <div
@@ -448,16 +454,10 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
             data-agent-entity="pomodoro:timer"
           >
             <div className="wb-sys-pomo-badges">
-              <span className="wb-sys-pomo-chip wb-sys-pomo-chip-mode">
-                {modeIcon}
+              <span className={cn('wb-sys-pomo-chip', isPaused ? 'wb-sys-pomo-chip-paused' : 'wb-sys-pomo-chip-mode')}>
+                {isPaused ? <Pause size={12} weight="fill" aria-hidden /> : modeIcon}
                 {modeLabel}
               </span>
-              {isPaused && (
-                <span className="wb-sys-pomo-chip wb-sys-pomo-chip-paused">
-                  <Pause size={12} weight="fill" aria-hidden />
-                  {t('apps.system.paused')}
-                </span>
-              )}
               {strictLocked && (
                 <span
                   className="wb-sys-pomo-chip wb-sys-pomo-chip-strict"
@@ -509,6 +509,14 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
             </div>
           </div>
 
+          {isShortFocusPreview && (
+            <span className="wb-sys-pomo-preview-note">
+              {t('pomodoro.controls.previewNote', {
+                defaultValue: '不足 1 分钟不计入番茄数',
+              })}
+            </span>
+          )}
+
           {currentTaskTitle && mode !== 'idle' && !(pendingTodos.length > 0 || Boolean(currentTaskId)) && (
             <span
               data-testid="wb-pomo-active-task-badge"
@@ -531,14 +539,14 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                   onChange={(e) => {
                     const id = e.target.value;
                     if (!id) {
-                      bindTask(null, null);
+                      chooseTask(null, null, 'bind');
                       return;
                     }
                     const picked = pendingTodos.find((item) => item.id === id);
                     if (picked) {
-                      bindTask(picked.id, picked.title);
+                      chooseTask(picked.id, picked.title, 'bind');
                     } else if (id === currentTaskId) {
-                      bindTask(id, currentTaskTitle ?? id);
+                      chooseTask(id, currentTaskTitle ?? id, 'bind');
                     }
                   }}
                   className="h-7 min-w-0 max-w-full cursor-pointer appearance-none truncate rounded-full border-0 bg-foreground/[0.04] pl-3 pr-6 text-center text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.08] hover:text-foreground focus:outline-none focus:ring-1 focus:ring-primary/40 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:text-base"
@@ -661,230 +669,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
               <ChartLineUp size={13} aria-hidden />
               <span>{t('pomodoro.today.statsButton')}</span>
             </DsButton>
-          </div>
-
-          {/* 传输控制行 */}
-          <div className="wb-sys-pomo-controls flex-wrap gap-1.5 min-w-0">
-            <div className="wb-sys-pomo-controls-side">
-              <DsButton
-                ref={settingsBtnRef}
-                variant="ghost"
-                size="icon"
-                iconOnly
-                onClick={() => openSubView('settings')}
-                title={t('pomodoro.settingsTitle')}
-                aria-label={t('pomodoro.settingsTitle')}
-                className="lg:h-7 lg:w-7 transition-colors duration-150 ease-standard"
-              >
-                <GearSix size={15} />
-              </DsButton>
-            </div>
-
-            <div className="wb-sys-pomo-controls-main flex-wrap gap-1.5 min-w-0">
-              {mode !== 'idle' &&
-                (confirmingStop ? (
-                  <span
-                    className="wb-sys-pomo-stop-confirm"
-                    role="group"
-                    aria-label={t('pomodoro.controls.abandonConfirm', {
-                      ns: 'todo',
-                      defaultValue: '放弃本次专注？',
-                    })}
-                  >
-                    <DsButton
-                      type="button"
-                      variant="danger"
-                      size="sm"
-                      data-testid="pomodoro-stop-confirm-btn"
-                      onClick={() => handleStop()}
-                      title={t('pomodoro.controls.abandon', { ns: 'todo', defaultValue: '放弃' })}
-                      aria-label={t('pomodoro.controls.abandon', { ns: 'todo', defaultValue: '放弃' })}
-                      className="lg:h-7 px-2.5 text-xs font-medium transition-colors duration-150 ease-standard"
-                    >
-                      {t('pomodoro.controls.abandon', { ns: 'todo', defaultValue: '放弃' })}
-                    </DsButton>
-                    <DsButton
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => cancelStopConfirm()}
-                      title={t('pomodoro.controls.keepGoing', { ns: 'todo', defaultValue: '继续专注' })}
-                      aria-label={t('pomodoro.controls.keepGoing', { ns: 'todo', defaultValue: '继续专注' })}
-                      className="lg:h-7 px-2 text-xs transition-colors duration-150 ease-standard"
-                    >
-                      {t('pomodoro.controls.keepGoing', { ns: 'todo', defaultValue: '继续专注' })}
-                    </DsButton>
-                  </span>
-                ) : (
-                  <DsButton
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    iconOnly
-                    data-testid="pomodoro-stop-btn"
-                    onClick={() => handleStop()}
-                    title={t('pomodoro.controls.stop')}
-                    aria-label={t('pomodoro.controls.stop')}
-                    className="lg:h-7 lg:w-7 transition-colors duration-150 ease-standard"
-                  >
-                    <Square size={14} />
-                  </DsButton>
-                ))}
-
-              {/* 严格模式专注中：暂停位换成严格提示（store 同样拦截，双保险） */}
-              {strictLocked && !isCountUpWork ? (
-                <span
-                  className="wb-sys-pomo-controls-strict"
-                  title={t('pomodoro.strictHint')}
-                >
-                  <ShieldCheck size={13} weight="fill" aria-hidden />
-                  {t('pomodoro.strictBadge')}
-                </span>
-              ) : (
-                !(strictLocked && isRunning) && (
-                  <DsButton
-                    variant={isRunning ? 'utility' : 'primary'}
-                    size="sm"
-                    onClick={handleTogglePlay}
-                    title={
-                      isRunning
-                        ? t('pomodoro.controls.pause')
-                        : mode === 'idle'
-                          ? t('pomodoro.controls.startFocus')
-                          : t('pomodoro.controls.resume')
-                    }
-                    aria-label={
-                      isRunning
-                        ? t('pomodoro.controls.pause')
-                        : mode === 'idle'
-                          ? t('pomodoro.controls.startFocus')
-                          : t('pomodoro.controls.resume')
-                    }
-                    className="wb-sys-pomo-play lg:h-8 gap-1.5 px-4 text-xs transition-colors duration-150 ease-standard"
-                  >
-                    {isRunning ? <Pause size={14} /> : <Play size={14} weight="fill" />}
-                    <span>
-                      {isRunning
-                        ? t('pomodoro.controls.pause')
-                        : mode === 'idle'
-                          ? t('pomodoro.controls.startFocus')
-                          : t('pomodoro.controls.resume')}
-                    </span>
-                  </DsButton>
-                )
-              )}
-
-              {/* 专注阶段：满 1 分钟支持提前完成并记录完整番茄；不足 1 分钟标为短时预览，结束仅计中断不记完整番茄 */}
-              {mode === 'work' && (
-                <>
-                  <DsButton
-                    variant="utility"
-                    size="sm"
-                    data-short-preview={isShortFocusPreview ? 'true' : undefined}
-                    onClick={() => {
-                      if (isShortFocusPreview) {
-                        handleStop();
-                        return;
-                      }
-                      if (isCountUpWork) completeCurrentSession();
-                      else finishWorkEarly();
-                    }}
-                    title={
-                      isShortFocusPreview
-                        ? t('pomodoro.controls.finishEarlyShortHint', {
-                            ns: 'todo',
-                            defaultValue: '专注不足 1 分钟，仅作为短时预览结束，不计入完整番茄数',
-                          })
-                        : t('pomodoro.controls.finishEarly', {
-                            ns: 'todo',
-                            defaultValue: '提前完成并记录',
-                          })
-                    }
-                    aria-label={
-                      isShortFocusPreview
-                        ? t('pomodoro.controls.finishEarlyShort', {
-                            ns: 'todo',
-                            defaultValue: '结束预览（不足 1 分钟不计番茄）',
-                          })
-                        : t('pomodoro.controls.finishEarly', {
-                            ns: 'todo',
-                            defaultValue: '提前完成并记录',
-                          })
-                    }
-                    className="wb-sys-pomo-secondary-btn lg:h-8 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 px-2.5 text-xs transition-colors duration-150 ease-standard"
-                  >
-                    <CheckCircle size={14} className="shrink-0" />
-                    <span className="wb-sys-pomo-btn-label min-w-0 truncate">
-                      {isShortFocusPreview
-                        ? t('pomodoro.controls.finishEarlyShort', {
-                            ns: 'todo',
-                            defaultValue: '结束预览（不足 1 分钟不计番茄）',
-                          })
-                        : t('pomodoro.controls.finishEarly', {
-                            ns: 'todo',
-                            defaultValue: '提前完成并记录',
-                          })}
-                    </span>
-                  </DsButton>
-                  <DsButton
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => skipPhase()}
-                    title={t('pomodoro.controls.skipPhase', {
-                      ns: 'todo',
-                      defaultValue: '跳过到休息',
-                    })}
-                    aria-label={t('pomodoro.controls.skipPhase', {
-                      ns: 'todo',
-                      defaultValue: '跳过到休息',
-                    })}
-                    className="wb-sys-pomo-secondary-btn lg:h-8 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
-                  >
-                    <SkipForward size={14} className="shrink-0" />
-                    <span className="wb-sys-pomo-btn-label min-w-0 truncate">
-                      {t('pomodoro.controls.skipPhase', {
-                        ns: 'todo',
-                        defaultValue: '跳过到休息',
-                      })}
-                    </span>
-                  </DsButton>
-                </>
-              )}
-
-              {(mode === 'short_break' || mode === 'long_break') && (
-                <DsButton
-                  variant="ghost"
-                  size="icon"
-                  iconOnly
-                  onClick={() => skipBreak()}
-                  title={t('pomodoro.controls.skipBreak')}
-                  aria-label={t('pomodoro.controls.skipBreak')}
-                  className="lg:h-7 lg:w-7 transition-colors duration-150 ease-standard"
-                >
-                  <SkipForward size={14} />
-                </DsButton>
-              )}
-
-              {/* 延长阶段：休息中常显；专注倒计时剩余 <2min 时也给机会 */}
-              {(mode === 'short_break' ||
-                mode === 'long_break' ||
-                (mode === 'work' && !isCountUpWork && timeLeft > 0 && timeLeft <= 120)) &&
-                [1, 5].map((minutes) => (
-                  <DsButton
-                    key={minutes}
-                    variant="utility"
-                    size="sm"
-                    onClick={() => extendPhase(minutes * 60)}
-                    title={t('pomodoro.controls.extendTitle', { ns: 'todo', count: minutes })}
-                    aria-label={t('pomodoro.controls.extendTitle', { ns: 'todo', count: minutes })}
-                    className="lg:h-7 gap-0 px-2 text-xs font-medium tabular-nums transition-colors duration-150 ease-standard"
-                  >
-                    {t('pomodoro.controls.extendMinutes', { ns: 'todo', count: minutes })}
-                  </DsButton>
-                ))}
-            </div>
-
-            <div className="wb-sys-pomo-controls-side is-right">
+            <div className="wb-sys-pomo-tools">
               {mode !== 'idle' && (
                 <DsButton
                   variant="ghost"
@@ -913,7 +698,219 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
               >
                 {noiseEnabled ? <SpeakerHigh size={15} /> : <SpeakerSlash size={15} />}
               </DsButton>
+              <DsButton
+                ref={settingsBtnRef}
+                variant="ghost"
+                size="icon"
+                iconOnly
+                onClick={() => openSubView('settings')}
+                title={t('pomodoro.settingsTitle')}
+                aria-label={t('pomodoro.settingsTitle')}
+                className="lg:h-7 lg:w-7 transition-colors duration-150 ease-standard"
+              >
+                <GearSix size={15} />
+              </DsButton>
             </div>
+          </div>
+
+          {/* 设置、环境音与沉浸模式独立于计时操作，避免挤压暂停和结束按钮。 */}
+          <div className="wb-sys-pomo-controls">
+            {mode !== 'idle' &&
+              (confirmingStop ? (
+                <span
+                  className="wb-sys-pomo-stop-confirm"
+                  role="group"
+                  aria-label={t('pomodoro.controls.abandonConfirm', {
+                    ns: 'todo',
+                    defaultValue: '放弃本次专注？',
+                  })}
+                >
+                  <DsButton
+                    type="button"
+                    variant="danger"
+                    size="sm"
+                    data-testid="pomodoro-stop-confirm-btn"
+                    onClick={() => handleStop()}
+                    title={t('pomodoro.controls.abandon', { ns: 'todo', defaultValue: '放弃' })}
+                    aria-label={t('pomodoro.controls.abandon', { ns: 'todo', defaultValue: '放弃' })}
+                    className="lg:h-7 px-2.5 text-xs font-medium transition-colors duration-150 ease-standard"
+                  >
+                    {t('pomodoro.controls.abandon', { ns: 'todo', defaultValue: '放弃' })}
+                  </DsButton>
+                  <DsButton
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => cancelStopConfirm()}
+                    className="lg:h-7 px-2 text-xs transition-colors duration-150 ease-standard"
+                  >
+                    {t('common:actions.cancel')}
+                  </DsButton>
+                </span>
+              ) : (
+                <DsButton
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  iconOnly
+                  data-testid="pomodoro-stop-btn"
+                  onClick={() => handleStop()}
+                  title={t('pomodoro.controls.stop')}
+                  aria-label={t('pomodoro.controls.stop')}
+                  className="lg:h-7 lg:w-7 transition-colors duration-150 ease-standard"
+                >
+                  <Square size={14} />
+                </DsButton>
+              ))}
+
+            {/* 严格模式专注中：暂停位换成严格提示（store 同样拦截，双保险） */}
+            {strictLocked && !isCountUpWork ? (
+              <span
+                className="wb-sys-pomo-controls-strict"
+                title={t('pomodoro.strictHint')}
+              >
+                <ShieldCheck size={13} weight="fill" aria-hidden />
+                {t('pomodoro.strictBadge')}
+              </span>
+            ) : (
+              !(strictLocked && isRunning) && (
+                <DsButton
+                  variant={isRunning ? 'utility' : 'primary'}
+                  size="sm"
+                  onClick={handleTogglePlay}
+                  title={
+                    isRunning
+                      ? t('pomodoro.controls.pause')
+                      : mode === 'idle'
+                        ? t('pomodoro.controls.startFocus')
+                        : t('pomodoro.controls.resume')
+                  }
+                  aria-label={
+                    isRunning
+                      ? t('pomodoro.controls.pause')
+                      : mode === 'idle'
+                        ? t('pomodoro.controls.startFocus')
+                        : t('pomodoro.controls.resume')
+                  }
+                  className="wb-sys-pomo-play lg:h-8 gap-1.5 px-4 text-xs transition-colors duration-150 ease-standard"
+                >
+                  {isRunning ? <Pause size={14} /> : <Play size={14} weight="fill" />}
+                  <span>
+                    {isRunning
+                      ? t('pomodoro.controls.pause')
+                      : mode === 'idle'
+                        ? t('pomodoro.controls.startFocus')
+                        : t('pomodoro.controls.resume')}
+                  </span>
+                </DsButton>
+              )
+            )}
+
+            {/* 专注阶段：满 1 分钟支持提前完成并记录完整番茄；不足 1 分钟标为短时预览，结束仅计中断不记完整番茄 */}
+            {mode === 'work' && (
+              <>
+                <DsButton
+                  variant="utility"
+                  size="sm"
+                  data-short-preview={isShortFocusPreview ? 'true' : undefined}
+                  onClick={() => {
+                    if (isShortFocusPreview) {
+                      handleStop();
+                      return;
+                    }
+                    if (isCountUpWork) completeCurrentSession();
+                    else finishWorkEarly();
+                  }}
+                  title={
+                    isShortFocusPreview
+                      ? t('pomodoro.controls.finishEarlyShortHint', {
+                          ns: 'todo',
+                          defaultValue: '专注不足 1 分钟，仅作为短时预览结束，不计入完整番茄数',
+                        })
+                      : t('pomodoro.controls.finishEarly', {
+                          ns: 'todo',
+                          defaultValue: '提前完成并记录',
+                        })
+                  }
+                  aria-label={
+                    isShortFocusPreview
+                      ? t('pomodoro.controls.finishEarlyShort', {
+                          ns: 'todo',
+                          defaultValue: '结束预览（不足 1 分钟不计番茄）',
+                        })
+                      : t('pomodoro.controls.finishEarly', {
+                          ns: 'todo',
+                          defaultValue: '提前完成并记录',
+                        })
+                  }
+                  className="wb-sys-pomo-secondary-btn lg:h-8 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 px-2.5 text-xs transition-colors duration-150 ease-standard"
+                >
+                  <CheckCircle size={14} className="shrink-0" />
+                  <span className="wb-sys-pomo-btn-label min-w-0 truncate">
+                    {isShortFocusPreview
+                      ? t('pomodoro.controls.endPreview', { defaultValue: '结束预览' })
+                      : t('pomodoro.controls.finishEarlyLabel', { defaultValue: '提前完成' })}
+                  </span>
+                </DsButton>
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => skipPhase()}
+                  title={t('pomodoro.controls.skipPhase', {
+                    ns: 'todo',
+                    defaultValue: '跳过到休息',
+                  })}
+                  aria-label={t('pomodoro.controls.skipPhase', {
+                    ns: 'todo',
+                    defaultValue: '跳过到休息',
+                  })}
+                  className="wb-sys-pomo-secondary-btn wb-sys-pomo-skip lg:h-8 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <SkipForward size={14} className="shrink-0" />
+                  <span className="wb-sys-pomo-btn-label min-w-0 truncate">
+                    {t('pomodoro.controls.skipPhase', {
+                      ns: 'todo',
+                      defaultValue: '跳过到休息',
+                    })}
+                  </span>
+                </DsButton>
+              </>
+            )}
+
+            {(mode === 'short_break' || mode === 'long_break') && (
+              <DsButton
+                variant="ghost"
+                size="icon"
+                iconOnly
+                onClick={() => skipBreak()}
+                title={t('pomodoro.controls.skipBreak')}
+                aria-label={t('pomodoro.controls.skipBreak')}
+                className="lg:h-7 lg:w-7 transition-colors duration-150 ease-standard"
+              >
+                <SkipForward size={14} />
+              </DsButton>
+            )}
+
+            {/* 延长阶段：休息中常显；专注倒计时剩余 <2min 时也给机会 */}
+            {(mode === 'short_break' ||
+              mode === 'long_break' ||
+              (mode === 'work' && !isCountUpWork && timeLeft > 0 && timeLeft <= 120)) && (
+              <div className="wb-sys-pomo-extensions">
+                {[1, 5].map((minutes) => (
+                  <DsButton
+                    key={minutes}
+                    variant="utility"
+                    size="sm"
+                    onClick={() => extendPhase(minutes * 60)}
+                    title={t('pomodoro.controls.extendTitle', { ns: 'todo', count: minutes })}
+                    aria-label={t('pomodoro.controls.extendTitle', { ns: 'todo', count: minutes })}
+                    className="lg:h-7 gap-0 px-2 text-xs font-medium tabular-nums transition-colors duration-150 ease-standard"
+                  >
+                    {t('pomodoro.controls.extendMinutes', { ns: 'todo', count: minutes })}
+                  </DsButton>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>

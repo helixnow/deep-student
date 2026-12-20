@@ -250,11 +250,13 @@ describe('failures', () => {
       const out = sink();
       const error = await failure(session.encryptStream(source(pattern(CHUNK * 2), { failAfter: 3 }).stream, out.stream));
       expect(error.message).toBe('读取数据失败: disk gone');
+      expect(error).toMatchObject({ ioOperation: 'read' });
       expect(out.state.aborted).toBe(error);
 
       const head = sink();
       const headError = await failure(session.decryptStream(source(Buffer.from('DSBK\x02'), { failAfter: 0 }).stream, head.stream));
       expect(headError.message).toBe('读取加密头失败: disk gone');
+      expect(headError).toMatchObject({ ioOperation: 'read' });
       expect(head.state.aborted).toBe(headError);
     } finally {
       session.dispose();
@@ -272,14 +274,17 @@ describe('failures', () => {
         const input = source(pattern(3 * CHUNK));
         const error = await failure(session.encryptStream(input.stream, sink(options).stream));
         expect(error.message).toBe(message);
+        expect(error).toMatchObject({ ioOperation: 'write' });
         if (!('failClose' in options)) expect(input.state.cancelled).toBe(error);
       }
       const enc = sink();
       await session.encryptStream(source(pattern(10)).stream, enc.stream);
       const write = await failure(session.decryptStream(source(enc.bytes()).stream, sink({ failWriteAt: 1 }).stream));
       expect(write.message).toBe('写入解密输出失败: disk full');
+      expect(write).toMatchObject({ ioOperation: 'write' });
       const flush = await failure(session.decryptStream(source(enc.bytes()).stream, sink({ failClose: true }).stream));
       expect(flush.message).toBe('刷新解密输出失败: rename failed');
+      expect(flush).toMatchObject({ ioOperation: 'write' });
     } finally {
       session.dispose();
     }

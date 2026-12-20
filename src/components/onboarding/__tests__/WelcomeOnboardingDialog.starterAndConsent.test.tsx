@@ -42,6 +42,22 @@ describe('S4-01 Onboarding starter app launch & explicit legal consent', () => {
     cleanup();
   });
 
+  it('can switch the agreement language before consent and pick a mobile task before model setup', () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 14)');
+    const onAccept = vi.fn();
+    const { unmount } = render(<UserAgreementDialog onAccept={onAccept} />);
+    fireEvent.click(screen.getByRole('button', { name: 'English' }));
+    expect(invokeMock).toHaveBeenCalledWith('save_setting', { key: 'language', value: 'en-US' });
+    expect(onAccept).not.toHaveBeenCalled();
+    expect(screen.getByTestId('user-agreement-consent-checkbox')).not.toBeChecked();
+    unmount();
+    render(<WelcomeOnboardingDialog onConfigure={vi.fn()} onSkip={vi.fn()} preconfiguredAi={false} />);
+    const importRow = screen.getByTestId('welcome-feature-card-hub');
+    const setup = screen.getByTestId('byok-mock-complete');
+    expect(importRow.compareDocumentPosition(setup) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(importRow.textContent).toContain('从手机选择');
+  });
+
   it('activates Chat workbench window and resets starter cue dismissal when AI Chat is chosen and Get Started is clicked', () => {
     workbenchBus.setEnabled(true);
     localStorage.setItem('onboarding_starter_cue_dismissed', 'true');

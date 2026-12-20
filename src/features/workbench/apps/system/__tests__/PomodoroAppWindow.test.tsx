@@ -59,6 +59,7 @@ vi.mock('../flashcardsDueSource', () => ({
   subscribeFlashcardsDueCount: () => () => {},
 }));
 
+import { createPomodoroRecord } from '@/features/pomodoro/api';
 import { DEFAULT_POMODORO_SETTINGS } from '@/features/pomodoro/types';
 import { usePomodoroStore } from '@/features/pomodoro/stores/usePomodoroStore';
 import PomodoroAppWindow from '../PomodoroAppWindow';
@@ -92,6 +93,59 @@ describe('PomodoroAppWindow todo binding & <60s preview guard (S4-10)', () => {
       lastActiveDate: null,
       isImmersive: false,
     });
+  });
+
+  it('keeps a single phase label in the title, badge and timer across pause and resume', () => {
+    const onTitleChange = vi.fn();
+    usePomodoroStore.setState({
+      mode: 'work', status: 'running', timeLeft: 1475, currentTaskTitle: '线代复习',
+    });
+    const { container } = render(
+      <PomodoroAppWindow windowId="w-pomo" instanceKey={null} launchPayload={null}
+        isActive isVisible onTitleChange={onTitleChange} requestClose={vi.fn()} />,
+    );
+    const checkState = (key: string) => {
+      expect(container.querySelectorAll('.wb-sys-pomo-chip')).toHaveLength(1);
+      expect(container.querySelector('.wb-sys-pomo-chip')).toHaveTextContent(key);
+      expect(screen.getByRole('timer')).toHaveAccessibleName(`${key} 24:35`);
+      expect(onTitleChange).toHaveBeenLastCalledWith(`${key} · 线代复习`);
+    };
+    checkState('pomodoro.modes.focusing');
+    act(() => usePomodoroStore.getState().pause());
+    checkState('pomodoro.modes.focusPaused');
+    fireEvent.click(screen.getByTestId('pomodoro-stop-btn'));
+    fireEvent.click(screen.getByRole('button', { name: 'common:actions.cancel' }));
+    expect(screen.queryByTestId('pomodoro-stop-confirm-btn')).toBeNull();
+    expect(usePomodoroStore.getState().status).toBe('paused');
+    checkState('pomodoro.modes.focusPaused');
+    act(() => usePomodoroStore.getState().resume());
+    checkState('pomodoro.modes.focusing');
+    act(() => usePomodoroStore.setState({ mode: 'short_break', status: 'paused' }));
+    checkState('pomodoro.modes.breakPaused');
+  });
+
+  it('offers cancel, whole-session transfer, or an interrupted record before switching tasks', async () => {
+    usePomodoroStore.getState().start('old', 'Task A');
+    usePomodoroStore.setState({ timeLeft: 300, phaseEndsAt: Date.now() + 300000 });
+    render(<PomodoroAppWindow windowId="w-pomo" instanceKey={null} launchPayload={null} isActive isVisible
+      onTitleChange={vi.fn()} requestClose={vi.fn()} />);
+    const select = await screen.findByLabelText('绑定待办任务');
+    const choose = () => fireEvent.change(select, { target: { value: 'todo_bound_1' } });
+    await screen.findByText('完成考研数学错题整理');
+    choose();
+    fireEvent.click(await screen.findByText('actions.cancel'));
+    expect(usePomodoroStore.getState()).toMatchObject({ currentTaskId: 'old', timeLeft: 300 });
+    choose();
+    fireEvent.click(await screen.findByText('pomodoro.taskSwitch.transfer'));
+    expect(usePomodoroStore.getState()).toMatchObject({ currentTaskId: 'todo_bound_1', timeLeft: 300 });
+    expect(createPomodoroRecord).not.toHaveBeenCalled();
+    act(() => usePomodoroStore.getState().bindTask('old', 'Task A'));
+    choose();
+    fireEvent.click(await screen.findByText('pomodoro.taskSwitch.restart'));
+    expect(createPomodoroRecord).toHaveBeenCalledWith(expect.objectContaining({
+      todoItemId: 'old', actualDuration: 1200, status: 'interrupted',
+    }));
+    expect(usePomodoroStore.getState()).toMatchObject({ currentTaskId: 'todo_bound_1', timeLeft: 1500 });
   });
 
   it('preserves selected todo binding when clicking Start Focus', async () => {
@@ -158,6 +212,8 @@ describe('PomodoroAppWindow todo binding & <60s preview guard (S4-10)', () => {
         name: '结束预览（不足 1 分钟不计番茄）',
       });
       expect(previewBtn).toHaveAttribute('data-short-preview', 'true');
+      expect(previewBtn).toHaveTextContent(/^结束预览$/);
+      expect(screen.getByText('不足 1 分钟不计入番茄数')).toBeInTheDocument();
 
       act(() => {
         fireEvent.click(previewBtn);

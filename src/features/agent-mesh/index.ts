@@ -1,5 +1,7 @@
 import React from 'react';
 
+export { ApprovalTargetDetails } from './components/ApprovalTargetDetails';
+
 export const LazySwarmCapsuleBar = React.lazy(() =>
   import('./components/SwarmCapsuleBar').then((m) => ({ default: m.SwarmCapsuleBar })),
 );

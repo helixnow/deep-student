@@ -12,7 +12,7 @@
  * - sleepBlock.tsx（独立块类型注册模式）
  */
 
-import { stripRecommendedMarker } from '@/features/chat/utils/askUserLabel';
+import { parseAskUserOption, stripRecommendedMarker } from '@/features/chat/utils/askUserLabel';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { DsButton } from '@/components/ui/DsButton';
 import { useTranslation } from 'react-i18next';
@@ -78,6 +78,7 @@ export interface AskUserBlockInput {
 interface AskUserOptionViewModel {
   id?: string;
   label: string;
+  isRecommended: boolean;
   reason?: string;
 }
 
@@ -138,7 +139,7 @@ function normalizeAskUserOptions(
 
       return { label: String(option ?? '') };
     })
-    .map((option) => ({ ...option, label: stripRecommendedMarker(option.label) }))
+    .map(parseAskUserOption)
     .filter((option) => option.label.length > 0);
 }
 
@@ -513,7 +514,7 @@ const AskUserBlockComponent: React.FC<BlockComponentProps> = React.memo(({ block
         : undefined;
   const hasRichDecisionSurface = Boolean(htmlCanvas || uiSource);
 
-  // Initialize checked indices for multi-select (pre-check recommended = index 0)
+  // Preserve the initial multi-select choice independently of the recommendation badge.
   // Use block.toolCallId as dep to uniquely identify each ask_user invocation
   useEffect(() => {
     if (multiple && options.length > 0) {
@@ -971,7 +972,7 @@ const AskUserBlockComponent: React.FC<BlockComponentProps> = React.memo(({ block
           // ===== Multi-select: checkboxes =====
           <>
             {options.map((option, index) => {
-              const isRecommended = index === 0;
+              const { isRecommended } = option;
               const isChecked = checkedIndices.has(index);
               return (
                 <label
@@ -1006,7 +1007,7 @@ const AskUserBlockComponent: React.FC<BlockComponentProps> = React.memo(({ block
         ) : (
           // ===== Single-select: buttons =====
           options.map((option, index) => {
-            const isRecommended = index === 0;
+            const { isRecommended } = option;
             const isDraftSelected = draftSelectedIndex === index;
             return (
               <div

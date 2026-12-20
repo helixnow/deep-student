@@ -30,6 +30,8 @@ export interface SettingsStoreOptions {
   db: () => SqlExecutor;
   secureStore: () => SecureStore | null;
   isSensitiveKey: (key: string) => boolean;
+  /** 移动端 OPFS 逐键探测需要反复遍历相同目录。 */
+  batchSecretLookup?: boolean;
   /** 测试注入时钟（返回 chrono RFC3339 字符串）。 */
   now?: () => string;
 }
@@ -56,8 +58,9 @@ export function createSettingsStore(options: SettingsStoreOptions): SettingsStor
   const deleteByPrefixWith = deleteSettingRowsByPrefix;
 
   const store: SettingsStore & SettingsWithConn = {
-    save(key, value) {
-      saveWith(executor(), key, value);
+    save(key, value, sourceUpdatedAt) {
+      if (sourceUpdatedAt !== undefined) saveSettingRow(executor(), key, value, sourceUpdatedAt, true);
+      else saveWith(executor(), key, value);
     },
     saveWithConn(conn, key, value) {
       saveWith(conn, key, value);
@@ -182,6 +185,15 @@ export function createSettingsStore(options: SettingsStoreOptions): SettingsStor
     }
   }
 
+  if (options.batchSecretLookup) {
+    store.filterSecretCandidates = keys => locked(async () => {
+      const secure = options.secureStore();
+      if (!secure?.enabled) return new Set(keys);
+      const names = await secure.listSensitiveKeys();
+      // 仅保留调用方给出的候选键。沿用安全存储的文件名转义，并保留旧库迁移入口。
+      return new Set(keys.filter(key => names.has(key.replace(/[/\\]/g, '_')) || store.get(key) !== null));
+    });
+  }
   return store;
 }
 
@@ -189,8 +201,12 @@ export function createSettingsService(options: {
   db: () => SqlExecutor;
   secureStore: () => SecureStore | null;
   secrets: Pick<SecretsService, 'isSensitiveKey'>;
+  batchSecretLookup?: boolean;
 }): SettingsService & SettingsWithConn {
-  const main = createSettingsStore({ db: options.db, secureStore: options.secureStore, isSensitiveKey: options.secrets.isSensitiveKey });
+  const main = createSettingsStore({
+    db: options.db, secureStore: options.secureStore, isSensitiveKey: options.secrets.isSensitiveKey,
+    batchSecretLookup: options.batchSecretLookup,
+  });
   return {
     ...main,
     bind: (db, secureStore) => createSettingsStore({ db: () => db, secureStore: () => secureStore, isSensitiveKey: options.secrets.isSensitiveKey }),

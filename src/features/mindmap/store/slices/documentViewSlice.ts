@@ -27,6 +27,7 @@ export const createDocumentViewSlice: MindMapSliceCreator<
     // 设置文档
     setDocument: (doc: MindMapDocument) => {
       const current = get();
+      rt.editedRootText = undefined;
       pushHistory(current.document, captureUiSnapshot(current));
       rt.lastCoalesce = null;
       rt.autoFoldedNodeIds.clear();

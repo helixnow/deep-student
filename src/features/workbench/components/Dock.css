@@ -412,6 +412,9 @@ div.wb-dock[data-wb-dock-shimmer='true']::after {
   flex-direction: column;
   gap: 2px;
   min-width: 176px;
+  max-height: calc(100dvh - 136px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   max-width: min(260px, 70vw);
   padding: 6px;
   border-radius: var(--wb-radius-lg, 14px);
@@ -419,6 +422,7 @@ div.wb-dock[data-wb-dock-shimmer='true']::after {
 }
 
 .wb-dock-min-popover-item {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: flex-start;

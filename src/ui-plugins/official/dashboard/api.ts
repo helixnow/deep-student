@@ -15,13 +15,14 @@ import { createLazyContributionPoint, type LazyContributionPoint } from '@/ui-sd
 
 export type DashboardView = 'learning-hub' | 'todo' | 'task-dashboard' | 'flashcards';
 
-/** Counts loaded once per refresh by the dashboard for every card (failures read as 0). */
+/** Counts loaded once per refresh by the dashboard for every card. */
 export interface TodayCounts {
   cardsDue: number;
   mistakesDue: number;
   notesDue: number;
   todoDue: number;
   activeJobs: number;
+  unavailable?: Array<'cards' | 'mistakes' | 'notes' | 'todos' | 'jobs'>;
 }
 
 export interface DashboardWidgetProps {

@@ -13,7 +13,7 @@
   height: var(--wb-menubar-height, 32px);
   z-index: var(--wb-z-menubar, 9050);
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto minmax(var(--wb-menubar-trailing-min, 0), 1fr);
   align-items: center;
   gap: 8px;
   padding: 0 12px;
@@ -54,11 +54,25 @@
 }
 
 .wb-menubar[data-chrome-inset='windows'] {
+  /* Keep the stage centered until the clock and native buttons need more than half. */
+  --wb-menubar-trailing-min: max-content;
   padding-right: 6px;
+}
+
+.wb-menubar[data-chrome-inset='windows'] .wb-menubar-leading {
+  max-width: 100%;
 }
 
 .wb-menubar[data-chrome-inset='windows'] .wb-menubar-trailing {
   flex-shrink: 0;
+}
+
+.wb-menubar[data-chrome-inset='windows'] .wb-menubar-status-slot {
+  /* Only the variable-length status list may scroll. Keep menus and window actions reachable. */
+  max-width: max(20vw, 100vw - 560px);
+  overflow-x: auto;
+  scroll-padding-inline: 12px;
+  scrollbar-width: none;
 }
 
 .wb-menubar[data-chrome-inset='windows'] .wb-menubar-drag-region {
@@ -258,14 +272,7 @@
 }
 
 .wb-menubar-window-controls [data-shell-window-controls] {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 0;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
+  padding-inline: 0;
   pointer-events: auto;
 }
 
@@ -858,9 +865,39 @@
 }
 
 @media (max-width: 639.98px) {
+  /* A window with a draft stays on the desktop even at phone widths.
+     Reserve the status items, then let both text labels shrink in their own tracks. */
+  .wb-menubar {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) max-content;
+  }
+
+  .wb-menubar-leading,
+  .wb-menubar-stage-slot,
+  .wb-menubar .wb-stage-compact-wrap,
+  .wb-menubar .wb-stage-compact-trigger {
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .wb-menubar .wb-stage-compact-trigger {
+    padding-inline: 6px;
+    gap: 4px;
+  }
+
+  .wb-menubar .wb-stage-compact-trigger > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .wb-menubar-command,
   .wb-menubar-clock {
     display: none;
+  }
+
+  .wb-menubar[data-chrome-inset='windows'] .wb-menubar-status-slot {
+    /* Without search or the clock, reserve just the compact menu and window actions. */
+    max-width: max(40px, 100vw - 280px);
   }
 }
 

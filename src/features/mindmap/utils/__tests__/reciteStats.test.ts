@@ -27,7 +27,7 @@ function sampleTree(): MindMapNode {
 }
 
 describe('commitReciteSession', () => {
-  it('commits only blanks that were actually presented or answered', () => {
+  it('counts an explicit miss and ignores a visible, ungraded blank', () => {
     // 用户只与 a 交互：翻开 a#0，a#1 呈现但保持遮盖；b/c 从未滚到
     const session: ReciteSessionLog = {
       a: {
@@ -38,16 +38,16 @@ describe('commitReciteSession', () => {
     const stats = commitReciteSession({}, sampleTree(), session, 1000);
 
     expect(stats.a?.[0]).toMatchObject({ attempts: 1, misses: 1 });
-    expect(stats.a?.[1]).toMatchObject({ attempts: 1, misses: 0 });
+    expect(stats.a?.[1]).toBeUndefined();
     // 未呈现的空不产生任何样本（修复「未访问记成答对」）
     expect(stats.b).toBeUndefined();
     expect(stats.c).toBeUndefined();
   });
 
-  it('commits an all-correct session with zero reveals as success samples', () => {
+  it('commits an all-correct session with explicit recall grades', () => {
     const session: ReciteSessionLog = {
-      a: { 0: { presented: true }, 1: { presented: true } },
-      b: { 0: { presented: true } },
+      a: { 0: { presented: true, missed: false }, 1: { presented: true, missed: false } },
+      b: { 0: { presented: true, missed: false } },
     };
     const stats = commitReciteSession({}, sampleTree(), session, 1000);
 
@@ -66,7 +66,7 @@ describe('commitReciteSession', () => {
     expect(stats.a?.[0]).toMatchObject({ attempts: 1, misses: 1 });
   });
 
-  it('treats bulk reveal as ungraded unless the blank was individually revealed', () => {
+  it('treats bulk reveal as ungraded unless the blank was explicitly graded', () => {
     const session: ReciteSessionLog = {
       // 呈现后被「显示全部」亮出：不算 miss 也不算成功
       a: { 0: { presented: true, bulkRevealed: true } },

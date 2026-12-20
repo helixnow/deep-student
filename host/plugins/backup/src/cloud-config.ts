@@ -8,7 +8,7 @@
 
 import type { Context } from '@deepseek-ai/cordis';
 import {
-  DESKTOP_CAPABILITIES, validateConfig,
+  DESKTOP_CAPABILITIES, validateConfig, cloudTargetLocation, configRoot, providerKey, CloudTargetChangedError, CloudConfigAccessError,
   type PlatformStorageCapabilities, type RuntimeCloudStorageConfig, type SyncProviderService,
 } from '../../sync-providers/api.ts';
 import { CLOUD_ENCRYPTION_PASSWORD_TOO_SHORT_CODE, SecureStoreError } from '../../../platform/secrets/errors.ts';
@@ -16,11 +16,12 @@ import type { CloudStorageCredentials, SecretsService } from '../../../platform/
 
 import type { CloudConfigService, CloudConfigPublishArgs } from '../../../platform/errors/cloud-config-api.ts';
 import type {
-  CloudConfigPublishResponse, CloudConfigSsotResponse,
+  CloudConfigExpectation, CloudConfigPublishResponse, CloudConfigSsotResponse,
 } from '../../../../contracts/ipc/generated/F4-security.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import { CommandError } from '../../../kernel/api.ts';
+import { CLOUD_CONFIG_SSOT_SETTING_KEY, CLOUD_CREDENTIAL_KEYS } from './portable-settings.ts';
 import {
   CLOUD_CONFIG_INVALID_CODE, CloudConfigSsotError, applyCloudCredentials, applyDraftCredentials, intoRuntimeConfig,
   invalid, parseConfigObject, parseSafeCloudStorageConfig, providerName, replaceWithPersistedCloudConfig,
@@ -34,11 +35,12 @@ export {
   type SafeCloudStorageConfig, type SafeFtpConfig, type SafeS3Config, type SafeWebDavConfig,
 } from './cloud-config-model.ts';
 
-export const CLOUD_CONFIG_SSOT_SETTING_KEY = 'cloud_storage.config.safe_v1';
+export { CLOUD_CONFIG_SSOT_SETTING_KEY };
 export const CLOUD_CONNECTION_CHECK_FAILED_CODE = 'E_CLOUD_CONNECTION_CHECK_FAILED';
 export const CLOUD_CONFIG_NOT_CONFIGURED_CODE = 'E_CLOUD_CONFIG_NOT_CONFIGURED';
 export const CLOUD_CONFIG_STORAGE_CODE = 'E_CLOUD_CONFIG_STORAGE';
 export const CLOUD_CREDENTIALS_UNAVAILABLE_CODE = 'E_CLOUD_CREDENTIALS_UNAVAILABLE';
+export const CLOUD_CREDENTIAL_TARGET_CHANGED_CODE = 'E_CLOUD_CREDENTIAL_TARGET_CHANGED';
 
 const MAX_STORED_CONFIG_BYTES = 16 * 1_024;
 
@@ -148,6 +150,68 @@ export async function hydrateCloudConfig(
   await applyStoredCloudCredentials(config, deps);
 }
 
+/** Legacy commands can request the current target without specifying one.
+ * If a page did supply a location, never silently redirect that operation. */
+export async function hydrateCloudCommand(config: RuntimeCloudStorageConfig, deps: HydrateDeps): Promise<void> {
+  const location = config.webdav || config.s3 || config.ftp ? cloudTargetLocation(config) : null;
+  const root = config.root == null ? null : configRoot(config);
+  const provider = config.provider == null ? null : providerKey(config.provider);
+  await hydrateCloudConfig(config, deps);
+  if ((location !== null && location !== cloudTargetLocation(config))
+    || (root !== null && root !== configRoot(config)) || (provider !== null && provider !== providerKey(config.provider))) {
+    throw new CloudTargetChangedError();
+  }
+}
+
+// Sync IPC commands reject with strings, whereas the credential service
+// returns a structured command error. Preserve the code in either transport.
+export async function hydratePublishedCloudCommand(
+  ctx: Context, config: RuntimeCloudStorageConfig, deps: HydrateDeps, expectedGeneration?: bigint,
+): Promise<void> {
+  try {
+    await ctx.cloudConfig.readPublished(async () => {
+      if (expectedGeneration !== undefined
+        && expectedGeneration !== await deps.secrets?.openStore(deps.dataDir).cloudCredentialsActiveGeneration()) {
+        throw new CloudTargetChangedError();
+      }
+      await hydrateCloudCommand(config, deps);
+    });
+  } catch (error) {
+    if (error instanceof CommandError && typeof error.value === 'object' && error.value
+      && 'code' in error.value && typeof error.value.code === 'string') {
+      throw new CloudConfigAccessError(error.value.code, error.message);
+    }
+    throw error;
+  }
+}
+
+/** The caller holds the restore permit. Settle any interrupted local credential
+ * publication before copying device settings. A local restore needs no account
+ * or network access. Recovery-only workers may not load account services. */
+export async function assertCloudRestoreTarget(ctx: Context, expected?: RuntimeCloudStorageConfig | null): Promise<void> {
+  const service = ctx.reflect.get('cloudConfig', false) as CloudConfigService | undefined;
+  if (!service) {
+    if (expected) throw new CloudTargetChangedError();
+    return;
+  }
+  await service.readPublished(async () => {
+    if (!expected) return;
+    // Mobile storage starts before settings and cannot inject it at startup.
+    // Resolve the same settings service used by the cloud plugin once running.
+    const settings = ctx.reflect.get('settings', false) as CloudConfigSettingsStore | undefined;
+    if (!settings) throw new CloudTargetChangedError();
+    const current = loadCloudConfigSsot(settings);
+    if (cloudTargetLocation(expected) !== cloudTargetLocation(intoRuntimeConfig(current))) {
+      throw new CloudTargetChangedError();
+    }
+  }).catch(error => {
+    if (error instanceof CloudConfigSsotError && error.code === CLOUD_CONFIG_NOT_CONFIGURED_CODE) {
+      throw new CloudTargetChangedError();
+    }
+    throw error;
+  });
+}
+
 async function applyStoredCloudCredentials(
   config: RuntimeCloudStorageConfig,
   deps: HydrateDeps,
@@ -188,6 +252,36 @@ export async function loadHydratedCloudConfigSsot(
     throw credentialsUnavailable(messageOf(error));
   }
   return config;
+}
+
+export interface DeviceCloudBinding {
+  /** Validated non-sensitive local configuration. The secret never enters SQLite. */
+  readonly config: string;
+  readonly generation: bigint;
+}
+
+export async function localCloudBindingForRestore(
+  ctx: Pick<Context, 'app' | 'settings' | 'secrets' | 'logger'>,
+  capabilities: PlatformStorageCapabilities = DESKTOP_CAPABILITIES,
+): Promise<DeviceCloudBinding | null> {
+  try {
+    const raw = ctx.settings.get(CLOUD_CONFIG_SSOT_SETTING_KEY);
+    if (!raw) return null;
+    const config = loadCloudConfigSsot(ctx.settings, capabilities);
+    const store = ctx.secrets.openStore(ctx.app.dataDir);
+    const generation = await store.cloudCredentialsActiveGeneration();
+    const active = await store.getCloudCredentials();
+    if (!active || await store.getSecret(CLOUD_CREDENTIAL_KEYS[1]) !== null) return null;
+    const runtime = intoRuntimeConfig(config);
+    applyCloudCredentials(runtime, active);
+    validateConfig(runtime, capabilities);
+    if (generation !== await store.cloudCredentialsActiveGeneration()
+      || raw !== ctx.settings.get(CLOUD_CONFIG_SSOT_SETTING_KEY)) return null;
+    return { config: serializeSafeCloudStorageConfig(config), generation };
+  } catch {
+    ctx.logger('backup').warn('无法确认当前设备的云配置与凭据配对，恢复后需重新配置云同步');
+    return null;
+  }
 }
 
 export function rejectShortNewEncryptionPassword(
@@ -239,10 +333,25 @@ export function validateDraftRuntime(
   }
 }
 
+// A directory can change within the same account. Keep the full service URL,
+// identity and transport options in the comparison, even when an old protocol
+// still has a saved password in secure storage.
+function assertCredentialOwner(config: SafeCloudStorageConfig, settings: CloudConfigSettingsStore, capabilities?: PlatformStorageCapabilities) {
+  const account = (value: SafeCloudStorageConfig) => cloudTargetLocation({ ...intoRuntimeConfig(value), root: null });
+  try {
+    if (account(loadCloudConfigSsot(settings, capabilities)) === account(config)) return;
+  } catch (error) {
+    if (!(error instanceof CloudConfigSsotError) || error.code === CLOUD_CONFIG_STORAGE_CODE) throw error;
+  }
+  throw new CloudConfigSsotError(CLOUD_CREDENTIAL_TARGET_CHANGED_CODE,
+    '无法确认已保存的凭据属于当前服务器和账号，请重新输入此账号的密码或密钥。');
+}
+
 export interface CloudConfigDraftArgs {
   config: SafeCloudStorageConfig;
   credentials: CloudStorageCredentials;
   encryptionPasswordIsPreexisting?: boolean | null;
+  useStoredProviderCredential?: boolean;
 }
 
 /** `cloud_config_test_connection_draft`：零持久化副作用的草稿试连。 */
@@ -275,6 +384,21 @@ export async function testConnectionDraft(
     throw error;
   }
   const runtime = intoRuntimeConfig(config);
+  if (args.useStoredProviderCredential === true) {
+    const secure = deps.secrets.openStore(ctx.app.dataDir);
+    await ctx.cloudConfig.readPublished(async () => {
+      try {
+        assertCredentialOwner(config, ctx.settings, deps.capabilities);
+        const stored = await secure.getCloudCredentials();
+        applyCloudCredentials(runtime, stored);
+        // Never pass the stored data encryption key to a connection test.
+        runtime.encryptionPassword = null;
+      } catch (error) {
+        if (error instanceof CloudConfigSsotError) throw error.toCommandError();
+        throw secureStoreCommandError(error, 'get_cloud_credentials');
+      }
+    });
+  }
   applyDraftCredentials(runtime, args.credentials);
   validateDraftRuntime(runtime);
 
@@ -352,6 +476,7 @@ function configuredView(config: SafeCloudStorageConfig): CloudConfigSsotResponse
 const UNCONFIGURED_VIEW: CloudConfigSsotResponse = { configured: false };
 
 export interface CloudConfigServiceDeps {
+  readonly isRestoring?: () => boolean;
   readonly capabilities?: PlatformStorageCapabilities;
   readonly settings: SettingsStore;
   readonly secrets: SecretsService;
@@ -361,15 +486,110 @@ export interface CloudConfigServiceDeps {
 
 /** `cloud_config_ssot_*` / `cloud_config_publish` 的服务实现（F4 命令层注入）。 */
 export function createCloudConfigService(deps: CloudConfigServiceDeps): CloudConfigService {
-  let mutationTail: Promise<unknown> = Promise.resolve();
-  const mutate = <T>(operation: () => Promise<T>): Promise<T> => {
-    const result = mutationTail.then(operation);
-    mutationTail = result.catch(() => {}); // boundary-allow empty-catch: keep mutation queue alive; caller awaits result directly
+  let publicationTail: Promise<unknown> = Promise.resolve();
+  const serialize = <T>(operation: () => Promise<T>): Promise<T> => {
+    const result = publicationTail.then(operation);
+    publicationTail = result.then(() => undefined, () => undefined);
     return result;
   };
   const store = () => deps.secrets.openStore(deps.dataDir);
+  const incomplete = () => new CommandError({
+    code: 'E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE',
+    message: '[E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE] 无法核对上次保存的服务器和凭据，已暂停云端访问。请先确认原凭据和加密密码，再清除本机云配置并重新填写。',
+  });
+  // The stage is encrypted with the device key. A crash before the settings
+  // write leaves the previous account active. After that write, replay the
+  // credential commit before authorizing any network call or password reuse.
+  const settlePublication = async (clearingInterrupted = false) => {
+    const secure = store();
+    try {
+      const staged = await secure.getStagedCloudCredentialsRecord();
+      if (!staged) return;
+      const current = deps.settings.get(CLOUD_CONFIG_SSOT_SETTING_KEY);
+      if (staged.publication?.nextConfig === current) {
+        await secure.commitStagedCloudCredentials(staged.generation);
+        await purgeLegacyCloudCredentialsMirror();
+        return;
+      }
+      if (staged.publication && staged.publication.previousConfig === current
+        && await secure.cloudCredentialsActiveGeneration() + 1n === staged.generation) {
+        await secure.abortStagedCloudCredentials(staged.generation);
+        return;
+      }
+      if (clearingInterrupted) return 'interrupted';
+      throw incomplete();
+    } catch (error) {
+      if (error instanceof CommandError) throw error;
+      throw secureStoreCommandError(error, 'resume_cloud_publication');
+    }
+  };
+  const readPublished = <T>(operation: () => Promise<T>): Promise<T> => serialize(async () => {
+    await settlePublication();
+    return operation();
+  });
+  // A confirmation belongs to the account, directory and credential generation
+  // displayed in that window. An explicit empty expectation means first setup.
+  const changed = () => {
+    const error = new CloudTargetChangedError();
+    return new CommandError({ code: error.code, message: error.message });
+  };
+  const assertExpected = async (expected: CloudConfigExpectation) => {
+    try {
+      const view = await service.get();
+      if (expected.config === undefined) {
+        if (view.configured) throw changed();
+      } else {
+        if (!view.config) throw changed();
+        const normalized = validateAndNormalize(parseSafeCloudStorageConfig(expected.config), deps.capabilities);
+        if (serializeSafeCloudStorageConfig(normalized) !== serializeSafeCloudStorageConfig(parseSafeCloudStorageConfig(view.config))) {
+          throw changed();
+        }
+      }
+      if (expected.generation !== undefined
+        && expected.generation !== u64ToJsonNumber(await store().cloudCredentialsActiveGeneration())) throw changed();
+    } catch (error) {
+      if (error instanceof CommandError) throw error;
+      if (error instanceof CloudConfigSsotError) throw error.toCommandError();
+      throw secureStoreCommandError(error, 'check_cloud_credentials_generation');
+    }
+  };
+  const mutate = <T>(operation: () => Promise<T>, expected?: CloudConfigExpectation, clearing = false): Promise<T> => serialize(async () => {
+    if (deps.isRestoring?.()) throw new CommandError({
+      code: 'E_CLOUD_CONFIG_RESTORE_BUSY',
+      message: '正在恢复学习数据，请等待恢复结束后再修改云配置',
+    });
+    // The explicit recovery action only applies while the unrecognized
+    // stage still exists. A second window may already have repaired it.
+    if (expected?.interrupted) {
+      if (!clearing || await settlePublication(true) !== 'interrupted') throw changed();
+    } else if (!clearing || expected) await settlePublication();
+    if (expected) await assertExpected(expected);
+    return operation();
+  });
   const nonempty = (value: string | null | undefined): boolean =>
     value !== null && value !== undefined && trim(value) !== '';
+  const hasProviderSecret = (config: SafeCloudStorageConfig, credentials: CloudStorageCredentials): boolean =>
+    nonempty(config.provider === 'webdav' ? credentials.webdavPassword
+      : config.provider === 's3' ? credentials.s3SecretAccessKey : credentials.ftpPassword);
+  const readActiveCredentials = async (): Promise<CloudStorageCredentials> => {
+    try {
+      return (await store().getCloudCredentials()) ?? {};
+    } catch (error) {
+      throw secureStoreCommandError(error, 'get_cloud_credentials');
+    }
+  };
+  // Old installations could clear the address without clearing the archive key.
+  // Keep the key available for restores, but require a choice before reusing it.
+  const assertEncryptionBound = (prior: CloudStorageCredentials) => {
+    if (!nonempty(prior.encryptionPassword)) return;
+    try {
+      loadCloudConfigSsot(deps.settings, deps.capabilities);
+    } catch (error) {
+      if (!(error instanceof CloudConfigSsotError) || error.code === CLOUD_CONFIG_STORAGE_CODE) throw error;
+      throw new CloudConfigSsotError('E_CLOUD_ENCRYPTION_ACCOUNT_REQUIRED',
+        '本机保存的加密密码没有关联云账号。请重新输入加密密码，或确认停用加密后再保存。');
+    }
+  };
   const normalizeCredentials = (credentials: {
     webdavPassword?: string | null; s3SecretAccessKey?: string | null;
     ftpPassword?: string | null; encryptionPassword?: string | null;
@@ -394,10 +614,50 @@ export function createCloudConfigService(deps: CloudConfigServiceDeps): CloudCon
     }
   };
 
+  const commitPublication = async (
+    secure: ReturnType<typeof store>,
+    stagedGeneration: bigint,
+    rollback?: { ssotSnapshot: string | null; priorCredentials: CloudStorageCredentials },
+  ) => {
+    try {
+      await secure.commitStagedCloudCredentials(stagedGeneration);
+    } catch (error) {
+      // A failed generation write can also fail to restore the active
+      // password. Reverting only the address then leaks it to the old server.
+      if (!rollback) throw secureStoreCommandError(error, 'commit_staged_cloud_credentials');
+      const { ssotSnapshot, priorCredentials } = rollback;
+      let ssotRestored = false;
+      try {
+        const active = await readActiveCredentials();
+        const unchanged = (['webdavPassword', 's3SecretAccessKey', 'ftpPassword', 'encryptionPassword'] as const)
+          .every(key => active[key] === priorCredentials[key]);
+        if (unchanged && await secure.cloudCredentialsActiveGeneration() + 1n === stagedGeneration) {
+          if (ssotSnapshot !== null) deps.settings.save(CLOUD_CONFIG_SSOT_SETTING_KEY, ssotSnapshot);
+          else deps.settings.delete(CLOUD_CONFIG_SSOT_SETTING_KEY);
+          ssotRestored = deps.settings.get(CLOUD_CONFIG_SSOT_SETTING_KEY) === ssotSnapshot;
+          if (ssotRestored) await secure.abortStagedCloudCredentials(stagedGeneration);
+        }
+      } catch (restoreError) {
+        deps.warn(`凭据回滚未完成，保留暂存记录并在下次读取时核对配置: ${messageOf(restoreError)}`);
+      }
+      throw new CommandError({
+        code: error instanceof SecureStoreError ? error.stableCode : 'SECURE_STORE_INTERNAL',
+        message: messageOf(error),
+        data: { operation: 'commit_staged_cloud_credentials', ssotRestored },
+      });
+    }
+  };
+
   const service: CloudConfigService = {
+    readPublished,
+    mutateCredentials: mutate,
     async save(config: SafeCloudStorageConfig): Promise<CloudConfigSsotResponse> {
       try {
-        return configuredView(saveCloudConfigSsot(deps.settings, parseSafeCloudStorageConfig(config), deps.capabilities));
+        const normalized = validateAndNormalize(parseSafeCloudStorageConfig(config), deps.capabilities);
+        const prior = await readActiveCredentials();
+        assertEncryptionBound(prior);
+        if (hasProviderSecret(normalized, prior)) assertCredentialOwner(normalized, deps.settings, deps.capabilities);
+        return configuredView(saveCloudConfigSsot(deps.settings, normalized, deps.capabilities));
       } catch (error) {
         if (error instanceof CloudConfigSsotError) throw error.toCommandError();
         throw error;
@@ -417,47 +677,56 @@ export function createCloudConfigService(deps: CloudConfigServiceDeps): CloudCon
     },
 
     async clear(): Promise<CloudConfigSsotResponse> {
-      // fail-early：设置库连读都失败时，两条记录都不动。
+      const secure = store();
+      let previous: string | null;
       try {
-        deps.settings.get(CLOUD_CONFIG_SSOT_SETTING_KEY);
+        previous = deps.settings.get(CLOUD_CONFIG_SSOT_SETTING_KEY);
       } catch (error) {
         throw ssotStorageError(error).toCommandError();
       }
-      const secure = store();
-      let credentialsSnapshot: CloudStorageCredentials | null;
+      // An empty publication removes every password, while advancing the same
+      // generation so a window opened before clear + re-add cannot delete it.
+      // Do not overwrite an unrecognized stage until the address is gone.
+      const stageRemoval = async () => {
+        try {
+          return await secure.writeStagedCloudCredentials({}, true, {
+            replace: true, publication: { previousConfig: previous, nextConfig: null },
+          });
+        } catch (error) {
+          throw secureStoreCommandError(error, 'stage_cloud_config_clear');
+        }
+      };
+      let priorCredentials: CloudStorageCredentials | undefined;
+      let staged: bigint | undefined;
       try {
-        credentialsSnapshot = await secure.getCloudCredentials();
+        if (await secure.getSecret(CLOUD_CREDENTIAL_KEYS[1]) === null) {
+          priorCredentials = await readActiveCredentials();
+          staged = await stageRemoval();
+        }
       } catch (error) {
+        if (error instanceof CommandError) throw error;
         throw secureStoreCommandError(error, 'cloud_config_ssot_clear');
       }
       try {
-        await secure.deleteCloudCredentialsTransactional();
-      } catch (error) {
-        throw secureStoreCommandError(error, 'delete_cloud_credentials_transactional');
-      }
-      try {
         deps.settings.delete(CLOUD_CONFIG_SSOT_SETTING_KEY);
+        if (deps.settings.get(CLOUD_CONFIG_SSOT_SETTING_KEY) !== null) throw new Error('清除云配置失败');
       } catch (error) {
-        let credentialsRestored = true;
-        if (credentialsSnapshot !== null) {
-          try {
-            await secure.saveCloudCredentials(credentialsSnapshot);
-          } catch (restoreError) {
-            credentialsRestored = false;
-            deps.warn(`清除云配置失败且凭据恢复失败（凭据已删、SSOT 残留）: ${messageOf(restoreError)}`);
+        try {
+          if (staged !== undefined && deps.settings.get(CLOUD_CONFIG_SSOT_SETTING_KEY) === previous) {
+            await secure.abortStagedCloudCredentials(staged);
           }
+        } catch (abortError) {
+          deps.warn(`清除失败，保留暂存记录供下次核对: ${messageOf(abortError)}`);
         }
-        throw new CommandError({
-          code: 'E_CLOUD_CONFIG_STORAGE',
-          message: ssotStorageError(error).message,
-          data: { operation: 'cloud_config_ssot_clear', credentialsRestored },
-        });
+        throw ssotStorageError(error).toCommandError();
       }
+      await commitPublication(secure, staged ?? await stageRemoval(),
+        priorCredentials ? { ssotSnapshot: previous, priorCredentials } : undefined);
       await purgeLegacyCloudCredentialsMirror();
       return UNCONFIGURED_VIEW;
     },
 
-    async publish(args: CloudConfigPublishArgs): Promise<CloudConfigPublishResponse> {
+    async publish(args: CloudConfigPublishArgs, source?: 'pairing'): Promise<CloudConfigPublishResponse> {
       const credentials = normalizeCredentials(args.credentials);
       rejectShortNewEncryptionPassword(
         deps.secrets,
@@ -479,28 +748,28 @@ export function createCloudConfigService(deps: CloudConfigServiceDeps): CloudCon
         throw error;
       }
       const secure = store();
-      let activeCredentials: CloudStorageCredentials;
+      const priorCredentials = await readActiveCredentials();
       try {
-        activeCredentials = (await secure.getCloudCredentials()) ?? {};
+        if (source !== 'pairing' && !nonempty(credentials.encryptionPassword)) assertEncryptionBound(priorCredentials);
+        if (!hasProviderSecret(config, credentials)) {
+          if (source === 'pairing' || !hasProviderSecret(config, priorCredentials)) {
+            throw credentialsUnavailable(`缺少 ${providerName(config)} 账号的密码或密钥`);
+          }
+          assertCredentialOwner(config, deps.settings, deps.capabilities);
+        }
       } catch (error) {
-        throw secureStoreCommandError(error, 'get_cloud_credentials');
-      }
-      const providerSecretPresent = config.provider === 'webdav'
-        ? nonempty(credentials.webdavPassword) || nonempty(activeCredentials.webdavPassword)
-        : config.provider === 's3'
-          ? nonempty(credentials.s3SecretAccessKey) || nonempty(activeCredentials.s3SecretAccessKey)
-          : nonempty(credentials.ftpPassword) || nonempty(activeCredentials.ftpPassword);
-      if (!providerSecretPresent) {
-        throw new CloudConfigSsotError(
-          CLOUD_CREDENTIALS_UNAVAILABLE_CODE,
-          `cloud credentials are unavailable or incomplete: 发布被拒绝：${providerName(config)} 凭据在草稿与已发布记录中均为空，发布后的 generation 将指向空凭据`,
-        ).toCommandError();
+        if (error instanceof CloudConfigSsotError) throw error.toCommandError();
+        throw error;
       }
       let stagedGeneration: bigint;
       try {
         stagedGeneration = await secure.writeStagedCloudCredentials(
           credentials,
           args.encryptionPasswordIsPreexisting === true,
+          {
+            replace: source === 'pairing',
+            publication: { previousConfig: ssotSnapshot, nextConfig: serializeSafeCloudStorageConfig(config) },
+          },
         );
       } catch (error) {
         throw secureStoreCommandError(error, 'write_staged_cloud_credentials');
@@ -510,35 +779,16 @@ export function createCloudConfigService(deps: CloudConfigServiceDeps): CloudCon
         saved = saveCloudConfigSsot(deps.settings, config, deps.capabilities);
       } catch (error) {
         try {
-          await secure.abortStagedCloudCredentials(stagedGeneration);
+          if (deps.settings.get(CLOUD_CONFIG_SSOT_SETTING_KEY) === ssotSnapshot) {
+            await secure.abortStagedCloudCredentials(stagedGeneration);
+          }
         } catch (abortError) {
           deps.warn(`发布失败后丢弃 staged 凭据失败（active 未受影响）: ${messageOf(abortError)}`);
         }
         if (error instanceof CloudConfigSsotError) throw error.toCommandError();
         throw error;
       }
-      try {
-        await secure.commitStagedCloudCredentials(stagedGeneration);
-      } catch (error) {
-        let ssotRestored = true;
-        try {
-          if (ssotSnapshot !== null) deps.settings.save(CLOUD_CONFIG_SSOT_SETTING_KEY, ssotSnapshot);
-          else deps.settings.delete(CLOUD_CONFIG_SSOT_SETTING_KEY);
-        } catch (restoreError) {
-          ssotRestored = false;
-          deps.warn(`提交凭据失败且 SSOT 恢复失败（凭据仍为旧 generation）: ${messageOf(restoreError)}`);
-        }
-        try {
-          await secure.abortStagedCloudCredentials(stagedGeneration);
-        } catch (abortError) {
-          deps.warn(`提交失败后丢弃 staged 凭据失败: ${messageOf(abortError)}`);
-        }
-        throw new CommandError({
-          code: error instanceof SecureStoreError ? error.stableCode : 'SECURE_STORE_INTERNAL',
-          message: messageOf(error),
-          data: { operation: 'commit_staged_cloud_credentials', ssotRestored },
-        });
-      }
+      await commitPublication(secure, stagedGeneration, { ssotSnapshot, priorCredentials });
       await purgeLegacyCloudCredentialsMirror();
       return {
         ok: true,
@@ -551,8 +801,9 @@ export function createCloudConfigService(deps: CloudConfigServiceDeps): CloudCon
   };
   return {
     ...service,
-    save: config => mutate(() => service.save(config)),
-    publish: args => mutate(() => service.publish(args)),
-    clear: () => mutate(() => service.clear()),
+    get: () => serialize(() => service.get()),
+    save: (config, expected) => mutate(() => service.save(config), expected),
+    publish: (args, source) => mutate(() => service.publish(args, source), args.expected),
+    clear: expected => mutate(() => service.clear(), expected, true),
   };
 }

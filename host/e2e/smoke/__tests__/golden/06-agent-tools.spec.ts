@@ -1,8 +1,8 @@
 /**
  * Agent tool calls end to end: the fake LLM answers with tool calls, the real Host tool loop runs the real
- * executors, results land in chat_v2.db / the domain stores, and the desktop windows render them. Every turn
- * is sent from the chat input; tools reach the model through progressive disclosure (`load_skills`), as in
- * the shipped frontend (`collectMcpToolSchemas` only ever offers `load_skills` plus loaded skills' tools).
+ * executors, results land in chat_v2.db / the domain stores, and the desktop windows render them. User turns
+ * are sent from the chat input; tools reach the model through progressive disclosure (`load_skills`), as in
+ * the shipped frontend. The provider sees a frozen tools[] and deferred signatures in <skill_tools>.
  */
 import { expect, test, type Locator } from '@playwright/test';
 import { createHash } from 'node:crypto';
@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { launchApp, repoRoot, type LaunchedApp, type WireRow } from '../support/app.ts';
 import { activeSlotDir, query } from '../support/db.ts';
 import { collectHealth, describeFailures } from '../support/diagnostics.ts';
-import { startFakeLlm, toolNamesOf, type FakeLlm, type RecordedRequest, type ScriptTurn, type ScriptedReply } from '../support/fake-llm.ts';
+import { startFakeLlm, skillContracts, toolNamesOf, type ChatBody, type FakeLlm, type RecordedRequest, type ScriptTurn, type ScriptedReply } from '../support/fake-llm.ts';
 import { configureFakeModel } from '../support/llm-config.ts';
 import { passFirstRun, waitForBridge } from '../support/onboarding.ts';
 import { clickDock, openDockApp } from '../support/renderer.ts';
@@ -24,6 +24,14 @@ interface LoadSkillsResult { result: { loaded_skill_ids: string[]; available_ski
 
 const QBANK_NAME = 'SMOKE-QBANK';
 const strip = (name: string) => name.replace(/^builtin[-_:]/, '');
+
+// Frozen builtins (HOT_CORE_BUILTIN_TOOL_NAMES) plus the two dispatch primitives.
+const STATIC_TOOLS = [
+  'builtin-ask_user', 'builtin-document_parse', 'builtin-document_parse_status', 'builtin-folder_list',
+  'builtin-invoke_tool', 'builtin-load_skills', 'builtin-note_append', 'builtin-note_create',
+  'builtin-note_read', 'builtin-resource_list', 'builtin-resource_read', 'builtin-resource_search',
+  'builtin-study_space_get', 'builtin-unified_search',
+];
 
 test.describe.serial('⑥ agent tool calls', () => {
   let app: LaunchedApp;
@@ -52,6 +60,8 @@ test.describe.serial('⑥ agent tool calls', () => {
     const before = llm.streamRequests().length;
     llm.script = script;
     await openChat();
+    // The composer refreshes its model asynchronously after configuration.
+    await expect(app.page.getByRole('button', { name: /Smoke Local \/ fake-chat/ })).toBeVisible();
     await input.fill(prompt);
     await app.page.getByTestId('btn-send').first().click();
     await expect.poll(() => llm.streamRequests().length).toBeGreaterThan(before);
@@ -61,6 +71,9 @@ test.describe.serial('⑥ agent tool calls', () => {
     llm.script = null;
     const rounds = llm.streamRequests().slice(before);
     test.info().annotations.push({ type: `${phase}-rounds`, description: rounds.map((r) => toolNamesOf(r.body).length).join(',') });
+    expect(toolNamesOf(rounds[0]?.body)).toEqual(STATIC_TOOLS);
+    const header = (rounds[0]!.body as ChatBody).tools;
+    for (const round of rounds.slice(1)) expect((round.body as ChatBody).tools).toEqual(header);
     return { rounds, blocks: lastAssistantBlocks() };
   }
 
@@ -115,8 +128,10 @@ test.describe.serial('⑥ agent tool calls', () => {
       return { text: `SMOKE-QBANK-DONE total=${listed?.total}` };
     });
 
-    expect(toolNamesOf(rounds[0]?.body), 'a fresh chat turn offers only the load_skills meta-tool').toEqual(['builtin-load_skills']);
-    expect(rounds.map((r) => toolNamesOf(r.body).some((n) => strip(n) === 'qbank_create_question'))).toEqual([false, true, true, true]);
+    expect(rounds.map(r => skillContracts(r.body).get('qbank-tools')?.includes('builtin-qbank_create_question') ?? false))
+      .toEqual([false, true, true, true]);
+    expect(skillContracts(rounds[1]!.body).get('qbank-tools')).toContain('builtin-qbank_list_questions');
+    expect(skillContracts(rounds[1]!.body).get('review-planning')).toContain('builtin-review_plan_generate');
     expect(toolBlocks(blocks)).toEqual(['load_skills:success', 'qbank_create_question:success', 'qbank_create_question:success', 'qbank_list_questions:success']);
     expect(finalText(blocks)).toBe('SMOKE-QBANK-DONE total=2');
     availableSkills = output<LoadSkillsResult>(blocks, 'load_skills').result.available_skill_ids;
@@ -247,7 +262,11 @@ test.describe.serial('⑥ agent tool calls', () => {
     expect(describeFailures(collectHealth(app, ['agent-docx-ws']))).toBe('');
   });
 
-  interface SendOptions { skillEmbeddedTools: Record<string, Array<{ name: string }>>; skillContents: Record<string, string> }
+  interface SendOptions {
+    mcpToolSchemas: Array<{ name: string }>;
+    skillEmbeddedTools: Record<string, Array<{ name: string }>>;
+    skillContents: Record<string, string>;
+  }
   function sendOptionsOf(phase: string): SendOptions {
     const send = app.wire().find((r) => r.phase === phase && r.kind === 'renderer-invoke' && r.message?.cmd === 'chat_v2_send_message');
     return (JSON.parse((send?.message?.payload as { data: string }).data) as { request: { options: SendOptions } }).request.options;
@@ -285,30 +304,54 @@ test.describe.serial('⑥ agent tool calls', () => {
       expect(rounds.length, `skill bin ${index} (${bin.join(',')}) did not reach a second round`).toBeGreaterThan(1);
       expect(toolBlocks(blocks).filter((b) => b.startsWith('load_skills:')).every((b) => b === 'load_skills:success')).toBe(true);
       expect(finalText(blocks)).toBe(`SMOKE-OFFER-DONE-${index}`);
-      for (const name of toolNamesOf(rounds[1]?.body)) offered.add(name);
+      const skills = skillContracts(rounds[1]!.body);
+      for (const name of [...toolNamesOf(rounds[1]?.body), ...[...skills.values()].flat()]) offered.add(name);
     }
-    const loaded = [...new Set(['builtin-load_skills', ...availableSkills.flatMap((id) => (embedded[id] ?? []).map((t) => t.name))])];
+    const loaded = [...new Set([...STATIC_TOOLS, ...availableSkills.flatMap((id) => (embedded[id] ?? []).map((t) => t.name))])];
     expect([...offered].filter((name) => !loaded.includes(name)), 'offered tools that no loaded skill declares').toEqual([]);
-    const withheld = loaded.filter((name) => !offered.has(name)).sort();
-    expect(withheld.length, 'no withheld tool left to probe a hallucinated call with').toBeGreaterThan(0);
-
-    // A model that calls a withheld tool anyway (it was never offered) must get a clean tool error.
-    const probe = withheld[0]!;
-    const owner = availableSkills.find((id) => (embedded[id] ?? []).some((t) => t.name === probe))!;
-    await newSession();
-    const { blocks: hallucinated } = await runTurn('agent-hallucinate', `调用未下发的工具 ${probe}`, (turn) => {
-      if (!turn.called('load_skills')) return { toolCalls: [{ tool: 'load_skills', arguments: { skills: [owner] } }] };
-      if (!turn.called(strip(probe))) return { toolCalls: [{ tool: probe, arguments: {}, unoffered: true }] };
+    // Probe the running Host's executor registry independently of the instructions.
+    // A fresh IPC turn can request the whole catalog as inline tools, including a
+    // deliberately unavailable schema. The UI normally sends only STATIC_TOOLS.
+    const probe = 'builtin-no_such_builtin_tool';
+    const options = sendOptionsOf('agent-qbank');
+    const catalog = new Map([...options.mcpToolSchemas, ...availableSkills.flatMap(id => embedded[id] ?? [])]
+      .map(tool => [tool.name, tool]));
+    const schemas = [...catalog.values(), { name: probe, inputSchema: { type: 'object', properties: {} } }];
+    const { id: sessionId } = await app.call<{ id: string }>('chat_v2_create_session', { mode: 'chat' });
+    await app.mark('agent-hallucinate');
+    const before = llm.streamRequests().length;
+    llm.script = turn => {
+      if (!turn.called(probe)) return { toolCalls: [{ tool: probe, arguments: {}, unoffered: true }] };
+      if (!turn.called('qbank_create_question')) return { toolCalls: [{ tool: 'invoke_tool', arguments: {
+        tool: 'builtin-qbank_create_question', args: { session_id: examId, content: 'SMOKE-DENIED', answer: '2', question_type: 'short_answer' },
+      } }] };
       return { text: 'SMOKE-HALLUCINATE-DONE' };
-    });
-    test.info().annotations.push({ type: 'hallucinated-probe', description: `${probe} (skill ${owner})` });
-    expect(toolBlocks(hallucinated).at(-1), 'a call to a withheld tool must fail as a tool error').toBe(`${strip(probe)}:error`);
+    };
+    await app.call('chat_v2_send_message', { request: {
+      sessionId, content: '验证无效工具与受限工具', options: {
+        ...options, mcpToolSchemas: schemas, executionAllowedTools: [probe, 'builtin-invoke_tool'],
+      },
+    } });
+    await expect.poll(() => llm.streamRequests().length).toBeGreaterThan(before);
+    await expect.poll(() => app.call('chat_v2_has_active_stream', { sessionId })).toBe(false);
+    llm.script = null;
+    const executable = new Set(toolNamesOf(llm.streamRequests()[before]!.body));
+    // Compare provider names: the Host qualifies the raw load_skills and invoke_tool IDs.
+    const withheld = [...loaded, probe].filter(name => !executable.has(name)).sort();
+    expect(withheld).toContain(probe);
+    const hallucinated = lastAssistantBlocks();
+    expect(toolBlocks(hallucinated)).toEqual([`${strip(probe)}:error`, 'qbank_create_question:error']);
+    expect(hallucinated.find(b => b.tool_name === probe)?.error).toContain(probe);
+    expect(hallucinated.find(b => b.tool_name === 'builtin-qbank_create_question')?.error).toContain('后端拦截');
+    expect(query(vfsDb(), `select id from questions where exam_id = '${examId}' and content = 'SMOKE-DENIED'`)).toHaveLength(0);
+    expect(finalText(hallucinated)).toBe('SMOKE-HALLUCINATE-DONE');
     const logged = [...new Set([...app.mainLog().matchAll(/Withheld \d+ tool schema\(s\) without an executable executor: (\[.*\])/g)]
       .flatMap((m) => JSON.parse(m[1]!) as string[]))].sort();
     writeFileSync(join(app.root, 'withheld-tools.json'), `${JSON.stringify({ bins, loaded: loaded.length, offered: offered.size, withheld }, null, 2)}\n`);
     test.info().annotations.push({ type: 'withheld', description: `${withheld.length}/${loaded.length} in ${bins.length} sessions: ${withheld.map(strip).join(' ')}` });
     expect(loaded.length).toBeGreaterThan(100);
-    expect(logged, 'tools missing from the requests are exactly the ones the Host withheld for lack of an executor').toEqual(withheld);
+    expect(logged, 'inline omissions must match the Host executor log').toEqual(withheld);
+    expect([...offered].sort(), 'deferred contracts must match the executable catalog').toEqual([...executable].sort());
     expect(withheld.filter((name) => strip(name).startsWith('qbank_')), 'W03: every qbank tool has a Host executor').toEqual([]);
   });
 
@@ -316,11 +359,10 @@ test.describe.serial('⑥ agent tool calls', () => {
 
   test('one load_skills call whose result exceeds the 30k budget still discloses its tools', async () => {
     // Regression guard for RF-W02-loaded-skill-ids-truncation (Rust tool_loop.rs:2016 read `loaded_skill_ids`
-    // from the budgeted output): the model and the stored block still see the field-less preview, while the
-    // tool round discloses the loaded skills' tools from the pre-budget result.
+    // from the budgeted output): SQLite keeps the complete result, the provider receives a preview,
+    // and the next request must still carry contracts for every loaded skill.
     // Only loading (nearly) every skill makes the result exceed 30k as a list of short strings.
     await newSession();
-    const logStart = app.mainLog().length;
     const { rounds, blocks } = await runTurn('agent-load-all', '一次加载全部技能', (turn) => {
       if (!turn.called('load_skills')) return { toolCalls: [{ tool: 'load_skills', arguments: { skills: availableSkills } }] };
       return { text: 'SMOKE-LOAD-ALL-DONE' };
@@ -329,17 +371,23 @@ test.describe.serial('⑥ agent tool calls', () => {
     const stored = blocks.find((b) => b.tool_name !== null)?.tool_output_json ?? '';
     test.info().annotations.push({ type: 'load-all-output', description: stored.slice(0, 200) });
     expect(toolBlocks(blocks)[0]).toBe('load_skills:success');
-    expect(stored, 'precondition: the load_skills result was budgeted into a preview').toContain('"preview"');
-    expect(stored).not.toContain('"loaded_skill_ids"');
-    expect(toolNamesOf(rounds[0]?.body)).toEqual(['builtin-load_skills']);
-    const disclosed = [...app.mainLog().slice(logStart)
-      .matchAll(/Progressive disclosure: added (\d+) tools from skills (\[[^\]]*\])/g)]
-      .map((m) => ({ added: Number(m[1]), skills: JSON.parse(m[2]!) as string[] }));
-    test.info().annotations.push({ type: 'load-all-disclosed', description: disclosed.map((d) => `${d.added} tools / ${d.skills.length} skills`).join('; ') });
-    expect(disclosed.map((d) => [...d.skills].sort()), 'the tool round disclosed every loaded skill').toEqual([[...availableSkills].sort()]);
+    const ids = output<LoadSkillsResult>(blocks, 'load_skills').result.loaded_skill_ids;
+    expect([...ids].sort()).toEqual([...availableSkills].sort());
+    const receipt = (rounds[1]!.body as ChatBody).messages?.find(m => m.role === 'tool');
+    const preview = JSON.parse(String(receipt?.content));
+    const chars = Array.from(stored);
+    expect(chars.length).toBeGreaterThan(30_000);
+    expect(preview).toMatchObject({
+      truncated: true, original_chars: chars.length, budget_chars: 30_000, preview: chars.slice(0, 30_000).join(''),
+    });
+    expect(preview).not.toHaveProperty('result');
+    const disclosed = skillContracts(rounds[1]!.body);
+    expect([...disclosed.keys()].sort(), 'every loaded skill reached the provider').toEqual([...availableSkills].sort());
     const { skillEmbeddedTools: embedded } = sendOptionsOf('agent-load-all');
-    const declared = new Set(availableSkills.flatMap((id) => (embedded[id] ?? []).map((t) => t.name)));
-    expect(disclosed[0]!.added, 'every tool the loaded skills declare was added to the tool round').toBeGreaterThanOrEqual(declared.size);
+    for (const id of availableSkills) {
+      const deferred = (embedded[id] ?? []).map(t => t.name).filter(name => !STATIC_TOOLS.includes(name));
+      expect(disclosed.get(id), id).toEqual([...new Set(deferred)].sort());
+    }
   });
 
   test('the request after an over-budget load_skills offers the disclosed tools', async () => {
@@ -348,8 +396,7 @@ test.describe.serial('⑥ agent tool calls', () => {
     // contextLimit 83808), which made the Host refuse the 341-tool round before it reached the model.
     expect(loadAll, 'the previous test ran the load-all turn').not.toBeNull();
     const rounds = loadAll!.rounds;
-    expect(toolNamesOf(rounds[1]?.body).length, 'no tool from the loaded skills was offered').toBeGreaterThan(1);
-    expect(toolNamesOf(rounds[1]?.body).some((n) => strip(n) === 'qbank_create_question'), 'qbank-tools was among the loaded skills').toBe(true);
+    expect(skillContracts(rounds[1]!.body).get('qbank-tools')).toContain('builtin-qbank_create_question');
   });
 
   test('every frozen qbank command is routed by the running Host after the apply() split (W03)', async () => {

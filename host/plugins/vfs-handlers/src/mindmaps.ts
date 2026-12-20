@@ -1,9 +1,11 @@
 /** handlers.rs:5088-5351. Command inputs bound to L11's MindmapRepository. */
 import type { Context } from '@deepseek-ai/cordis';
 import { CommandError } from '../../../kernel/api.ts';
-import type { CreateMindMapInput, UpdateMindMapInput } from '../../../../contracts/ipc/generated/L13-vfs-api.ts';
+import type { CreateMindMapInput, UpdateMindMapInput as UpdateInput } from '../../../../contracts/ipc/generated/L13-vfs-api.ts';
 import type { VfsMindMap, VfsMindMapVersion } from '../../vfs-repos/api.ts';
 import { validateFileSize } from './resources.ts';
+
+type UpdateMindMapInput = UpdateInput & { expectedTitle?: string };
 
 export interface MindmapService {
   createMindmapInFolder(params: Required<Omit<CreateMindMapInput, 'folderId'>>, folderId: string | null): VfsMindMap;

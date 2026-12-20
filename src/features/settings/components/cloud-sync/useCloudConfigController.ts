@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { getErrorMessage } from '@/utils/errorUtils';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import * as cloudApi from '@/utils/cloudStorageApi';
 import { parseCommandErrorEnvelope } from '@/api/tauriClient';
@@ -9,6 +8,7 @@ import { isMobilePlatform } from '@/utils/platform';
 import { useGlobalSyncStore } from '@/stores/syncStatusStore';
 import {
   localizeCloudStorageError,
+  readCloudStorageErrorCode,
   notifyErrorDeduped,
 } from '../data-governance/localizeCloudError';
 import {
@@ -29,6 +29,30 @@ interface UseCloudConfigControllerOptions {
   pairingRevision: number;
   onConfigChanged?: () => void;
   setOpProgress: React.Dispatch<React.SetStateAction<SyncOpProgress | null>>;
+}
+
+function sameServiceAccount(config: cloudApi.CloudStorageConfig, saved: cloudApi.CloudStorageConfig | null): boolean {
+  if (!saved || config.provider !== saved.provider) return false;
+  const endpoint = (value: string) => value.trim().replace(/\/+$/, '');
+  switch (config.provider) {
+    case 'webdav':
+      return Boolean(config.webdav && saved.webdav
+        && endpoint(config.webdav.endpoint) === endpoint(saved.webdav.endpoint)
+        && config.webdav.username.trim() === saved.webdav.username.trim());
+    case 's3':
+      return Boolean(config.s3 && saved.s3
+        && endpoint(config.s3.endpoint) === endpoint(saved.s3.endpoint)
+        && config.s3.bucket.trim() === saved.s3.bucket.trim()
+        && config.s3.accessKeyId.trim() === saved.s3.accessKeyId.trim()
+        && (config.s3.region ?? '').trim() === (saved.s3.region ?? '').trim()
+        && Boolean(config.s3.pathStyle) === Boolean(saved.s3.pathStyle));
+    case 'ftp':
+      return Boolean(config.ftp && saved.ftp
+        && config.ftp.host.trim() === saved.ftp.host.trim()
+        && (config.ftp.port ?? 21) === (saved.ftp.port ?? 21)
+        && config.ftp.username.trim() === saved.ftp.username.trim()
+        && Boolean(config.ftp.useTls) === Boolean(saved.ftp.useTls));
+  }
 }
 
 export function useCloudConfigController({
@@ -74,15 +98,17 @@ export function useCloudConfigController({
   const savingRef = useRef(false);
   const [connectionStatus, setConnectionStatus] = useState<'unknown' | 'connected' | 'failed'>('unknown');
   const [configPhase, setConfigPhase] = useState<'draft' | 'published'>('draft');
-  const [hasSavedConfig, setHasSavedConfig] = useState(false);
+  const [savedConfig, setSavedConfig] = useState<cloudApi.CloudStorageConfig | null>(null);
+  const hasSavedConfig = savedConfig !== null;
   const [hasUserEdited, setHasUserEdited] = useState(false);
-  const savedConfigRef = useRef<cloudApi.CloudStorageConfig | null>(null);
   const [draftTestError, setDraftTestError] = useState<string | null>(null);
   const hydratingFormRef = useRef(false);
   const prevFormKeyRef = useRef<string | null>(null);
   const userEditedRef = useRef(false);
   const formRevisionRef = useRef(0);
+  const getConfigRevision = useCallback(() => formRevisionRef.current, []);
   const [secureStoreIssue, setSecureStoreIssue] = useState<string | null>(null);
+  const [credentialState, setCredentialState] = useState<'checking' | 'ready' | 'unavailable'>('checking');
   const [credentialStatus, setCredentialStatus] = useState<cloudApi.CloudStorageCredentialStatus>({
     webdavPasswordConfigured: false,
     s3SecretAccessKeyConfigured: false,
@@ -90,9 +116,77 @@ export function useCloudConfigController({
     encryptionPasswordConfigured: false,
   });
 
+  const [accessIssue, setAccessIssue] = useState<'stale' | 'interrupted' | null>(null);
+  const [needsCredentialReview, setNeedsCredentialReview] = useState(false);
+  const expected = useMemo(() => ({
+    config: savedConfig,
+    ...(credentialStatus.generation === undefined ? {} : { generation: credentialStatus.generation }),
+    ...(accessIssue === 'interrupted' ? { interrupted: true } : {}),
+  }), [savedConfig, credentialStatus.generation, accessIssue]);
+
   const [syncStatus, setSyncStatus] = useState<cloudApi.SyncStatus | null>(null);
   const [remoteSyncObjectsPresent, setRemoteSyncObjectsPresent] = useState(false);
   const [versions, setVersions] = useState<cloudApi.BackupVersion[]>([]);
+  const [historyState, setHistoryState] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle');
+  const [historyErrorCode, setHistoryErrorCode] = useState<string>();
+  const historyRequest = useRef(0);
+
+  const clearHistory = useCallback(() => {
+    historyRequest.current += 1;
+    setVersions([]);
+    setSyncStatus(null);
+    setHistoryErrorCode(undefined);
+    setHistoryState('idle');
+  }, []);
+
+  const handleAccessError = useCallback((error: unknown) => {
+    const code = readCloudStorageErrorCode(error);
+    if (code !== 'E_CLOUD_CONFIG_TARGET_CHANGED' && code !== 'E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE') return false;
+    clearHistory();
+    setConnectionStatus('failed');
+    setConfigPhase('draft');
+    setRemoteSyncObjectsPresent(false);
+    setAccessIssue(code === 'E_CLOUD_CONFIG_TARGET_CHANGED' ? 'stale' : 'interrupted');
+    return true;
+  }, [clearHistory]);
+
+  const loadHistory = useCallback(async (config: cloudApi.CloudStorageConfig) => {
+    const request = ++historyRequest.current;
+    setHistoryState('loading');
+    setHistoryErrorCode(undefined);
+    setVersions([]);
+    // 切换仓库时 clearHistory 已清空状态。同仓库刷新只清空历史数据，
+    // 保留操作区的 DOM 和焦点，避免连接检查结束前刚聚焦的按钮被卸载。
+    let receivedStatus = false;
+    try {
+      const status = await cloudApi.getSyncStatus(config);
+      if (request !== historyRequest.current) return;
+      receivedStatus = true;
+      setSyncStatus(status);
+      if (status?.connected === false) {
+        setConnectionStatus('unknown');
+        setHistoryState('failed');
+        setHistoryErrorCode('CLOUD_FOLDER_UNAVAILABLE');
+        return;
+      }
+      if (status) setConnectionStatus('connected');
+      const list = await cloudApi.listVersions(config);
+      if (request !== historyRequest.current) return;
+      if (!Array.isArray(list)) throw new Error('Invalid cloud version list');
+      // History comes from a newer manifest read, sorted newest first. A
+      // second device can publish or remove the latest version between calls.
+      if (status) setSyncStatus({ ...status, cloudVersionCount: list.length, latestVersion: list[0], error: undefined });
+      setVersions(list);
+      setHistoryState('ready');
+    } catch (error) {
+      if (request !== historyRequest.current) return;
+      if (handleAccessError(error)) return;
+      if (!receivedStatus) setSyncStatus(null);
+      setHistoryState('failed');
+      setHistoryErrorCode(readCloudStorageErrorCode(error));
+      console.warn('Cloud backup history unavailable', error);
+    }
+  }, [handleAccessError]);
   const [hasStoredFtpConfig, setHasStoredFtpConfig] = useState(false);
   const [s3Enabled, setS3Enabled] = useState<boolean | null>(null);
 
@@ -110,8 +204,11 @@ export function useCloudConfigController({
   tRef.current = t;
 
   const localizeCloudError = useCallback(
-    (error: unknown): string => localizeCloudStorageError(error, tRef.current, language),
-    [language],
+    (error: unknown): string => {
+      handleAccessError(error);
+      return localizeCloudStorageError(error, tRef.current, language);
+    },
+    [language, handleAccessError],
   );
 
   const markSecureStoreIssue = useCallback(
@@ -162,15 +259,16 @@ export function useCloudConfigController({
       return;
     }
     formRevisionRef.current += 1;
+    clearHistory();
     userEditedRef.current = true;
     setHasUserEdited(true);
     setConfigPhase('draft');
     setConnectionStatus('unknown');
     setDraftTestError(null);
     setRemoteSyncObjectsPresent(false);
-  }, [provider, webdavConfig, s3Config, ftpConfig, root, encryptionPassword]);
+  }, [provider, webdavConfig, s3Config, ftpConfig, root, encryptionPassword, clearHistory]);
 
-  const hasUnsavedDraft = configPhase === 'draft' && (hasSavedConfig || hasUserEdited);
+  const hasUnsavedDraft = accessIssue !== null || needsCredentialReview || (configPhase === 'draft' && (hasSavedConfig || hasUserEdited));
   useEffect(() => {
     useGlobalSyncStore?.getState?.()?.setHasUnsavedCloudDraft?.(hasUnsavedDraft);
   }, [hasUnsavedDraft]);
@@ -181,28 +279,58 @@ export function useCloudConfigController({
     };
   }, []);
 
+  // 配对回填不会触发用户编辑分支。读取新配置前先让旧请求和确认失效。
+  useEffect(() => {
+    if (!pairingRevision) return;
+    setAccessIssue(userEditedRef.current ? 'stale' : null);
+    setNeedsCredentialReview(false);
+    formRevisionRef.current += 1;
+    setSavedConfig(null);
+    clearHistory();
+    setConfigPhase('draft');
+    setConnectionStatus('unknown');
+    setRemoteSyncObjectsPresent(false);
+    setDraftTestError(null);
+    setClearConfirmOpen(false);
+    setDisableEncryptionConfirmOpen(false);
+    setShowInsecureFtpWarning(false);
+    setShowInsecureWebdavWarning(false);
+    setShowInsecureS3Warning(false);
+    setInsecureWarningAction(null);
+    setShortPasswordConfirm(null);
+  }, [pairingRevision, clearHistory]);
+
   useEffect(() => {
     let active = true;
     const loadConfig = async () => {
+      setCredentialState('checking');
       let loadedFtpConfig = false;
       const s3Available = await cloudApi.isS3Enabled();
       if (active) setS3Enabled(s3Available);
 
       try {
-        const config = await cloudApi.resolveCloudStorageConfig();
+        let review = false;
+        const config = await cloudApi.resolveCloudStorageConfig().catch((error: unknown) => {
+          const code = readCloudStorageErrorCode(error);
+          if (code !== 'E_CLOUD_CREDENTIAL_TARGET_CHANGED' && code !== 'E_CLOUD_ENCRYPTION_ACCOUNT_REQUIRED') throw error;
+          const candidate = cloudApi.pendingCloudConfigForReview();
+          if (!candidate) throw error;
+          review = true;
+          return candidate;
+        });
         if (config && active) {
-          savedConfigRef.current = {
+          setNeedsCredentialReview(review);
+          setSavedConfig(review ? null : {
             ...config,
             webdav: config.webdav ? { ...config.webdav, password: '' } : undefined,
             s3: config.s3 ? { ...config.s3, secretAccessKey: '' } : undefined,
             ftp: config.ftp ? { ...config.ftp, password: '' } : undefined,
-          };
-          setHasSavedConfig(true);
+          });
           if (!userEditedRef.current) {
             const willChangeHydratedFields =
-              Boolean(config.webdav || config.s3 || config.ftp || config.provider !== provider || (config.root && config.root !== root));
+              Boolean(config.webdav || config.s3 || config.ftp || config.provider !== provider || (config.root ?? 'deep-student-sync') !== root);
             hydratingFormRef.current = willChangeHydratedFields;
-            setConfigPhase('published');
+            setConfigPhase(review ? 'draft' : 'published');
             setDraftTestError(null);
             setProvider(config.provider);
             loadedFtpConfig = config.provider === 'ftp' || Boolean(config.ftp);
@@ -219,46 +347,25 @@ export function useCloudConfigController({
               const endpoint = `${scheme}://${config.ftp.host}${hostPort}`;
               setFtpConfig(prev => ({ ...prev, ...config.ftp, password: '', endpoint }));
             }
-            if (config.root) setRoot(config.root);
+            setRoot(config.root ?? 'deep-student-sync');
             setAllowInsecure(config.allowInsecure ?? false);
-            void (async () => {
-              try {
-                if (typeof cloudApi.getSyncStatus === 'function') {
-                  const status = await cloudApi.getSyncStatus(config);
-                  if (!active || userEditedRef.current) return;
-                  if (status) {
-                    setSyncStatus(status);
-                    if (status.connected !== false) {
-                      setConnectionStatus('connected');
-                    }
-                  }
-                }
-                if (typeof cloudApi.listVersions === 'function') {
-                  const versionList = await cloudApi.listVersions(config);
-                  if (!active || userEditedRef.current) return;
-                  if (Array.isArray(versionList)) {
-                    setVersions(versionList);
-                  }
-                }
-              } catch (refreshError: unknown) {
-                console.warn('Failed to hydrate cloud status/versions on mount:', refreshError);
-              }
-            })();
-          }
-          void probeRemoteSyncDataset(config).then((hasRemote) => {
-            if (active && !userEditedRef.current) {
-              setRemoteSyncObjectsPresent(hasRemote);
+            clearHistory();
+            if (!review) {
+              void loadHistory(config);
+              void probeRemoteSyncDataset(config).then((hasRemote) => {
+                if (active && !userEditedRef.current) setRemoteSyncObjectsPresent(hasRemote);
+              });
             }
-          });
+          }
         } else if (!config && active && !userEditedRef.current) {
           hydratingFormRef.current = false;
-          savedConfigRef.current = null;
+          setSavedConfig(null);
           setHasStoredFtpConfig(false);
           setAllowInsecure(false);
-          setHasSavedConfig(false);
           setRemoteSyncObjectsPresent(false);
         }
       } catch (e: unknown) {
+        if (!active) return;
         console.error('Failed to resolve backend cloud storage config:', e);
         const secureMessage = markSecureStoreIssue(e, 'read');
         showGlobalNotification(
@@ -270,11 +377,15 @@ export function useCloudConfigController({
       if (!active) return;
 
       try {
-        const status = await cloudApi.getCredentialStatus();
+        const status = await cloudApi.getCredentialStatus({ includeGeneration: true });
         if (!active) return;
         setSecureStoreIssue(null);
         setCredentialStatus(status);
+        setCredentialState('ready');
       } catch (e: unknown) {
+        if (!active) return;
+        setCredentialState('unavailable');
+        if (handleAccessError(e)) return;
         console.warn('Failed to load credentials from secure storage:', e);
         const secureMessage = markSecureStoreIssue(e, 'read');
         showGlobalNotification(
@@ -295,8 +406,9 @@ export function useCloudConfigController({
     void loadConfig();
     return () => {
       active = false;
+      historyRequest.current++;
     };
-  }, [localizeCloudError, markSecureStoreIssue, probeRemoteSyncDataset, pairingRevision]);
+  }, [handleAccessError, localizeCloudError, markSecureStoreIssue, probeRemoteSyncDataset, pairingRevision, clearHistory, loadHistory]);
 
   const buildConfig = useCallback((
     allowInsecureOverride = allowInsecure,
@@ -353,7 +465,7 @@ export function useCloudConfigController({
     allowInsecureOverride = false,
     acceptPreexistingShortPassword = false,
   ) => {
-    if (savingRef.current) return;
+    if (savingRef.current || accessIssue) return;
     if (
       !acceptPreexistingShortPassword
       && isExplicitCloudEncryptionPasswordTooShort(encryptionPassword)
@@ -372,10 +484,12 @@ export function useCloudConfigController({
       const formCredentials = buildFormCredentials();
       try {
         published = await cloudApi.publishCloudConfig(config, formCredentials, {
+          expected,
           encryptionPasswordIsPreexisting: acceptPreexistingShortPassword,
         });
       } catch (e: unknown) {
         console.error('Failed to publish cloud configuration:', e);
+        if (savedRevision !== formRevisionRef.current) return;
         const secureMessage = markSecureStoreIssue(e, 'write');
         showGlobalNotification(
           'error',
@@ -384,14 +498,14 @@ export function useCloudConfigController({
         return;
       }
 
-      setSecureStoreIssue(null);
-      setShowPassword(false);
-      setShowSecretKey(false);
-      setShowFtpPassword(false);
-      setShowEncryptionPwd(false);
       if (savedRevision === formRevisionRef.current) {
+        setSecureStoreIssue(null);
+        setShowPassword(false);
+        setShowSecretKey(false);
+        setShowFtpPassword(false);
+        setShowEncryptionPwd(false);
         const nextAllowInsecure = published.config.allow_insecure ?? false;
-        savedConfigRef.current = {
+        setSavedConfig({
           provider: published.config.provider,
           webdav:
             published.config.provider === 'webdav'
@@ -407,7 +521,7 @@ export function useCloudConfigController({
               : undefined,
           root: published.config.root ?? root,
           allowInsecure: nextAllowInsecure,
-        };
+        });
         const hasPlaintextSecretsInForm = Boolean(
           webdavConfig.password
           || s3Config.secretAccessKey
@@ -430,42 +544,45 @@ export function useCloudConfigController({
           }
         }
         setCredentialStatus((prev) => ({
+          generation: published.generation,
           webdavPasswordConfigured: prev.webdavPasswordConfigured || Boolean(formCredentials.webdavPassword),
           s3SecretAccessKeyConfigured: prev.s3SecretAccessKeyConfigured || Boolean(formCredentials.s3SecretAccessKey),
           ftpPasswordConfigured: prev.ftpPasswordConfigured || Boolean(formCredentials.ftpPassword),
           encryptionPasswordConfigured: prev.encryptionPasswordConfigured || Boolean(formCredentials.encryptionPassword),
         }));
+        setNeedsCredentialReview(false);
         setAllowInsecure(nextAllowInsecure);
         userEditedRef.current = false;
         setHasUserEdited(false);
+        clearHistory();
         setConfigPhase('published');
-        setHasSavedConfig(true);
         setDraftTestError(null);
+        localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(published.config));
+        localStorage.removeItem(cloudApi.CLOUD_STORAGE_LEGACY_STORAGE_KEY);
+        localStorage.setItem(cloudApi.CLOUD_STORAGE_SSOT_MIGRATED_STORAGE_KEY, '1');
+        showGlobalNotification('success', t('cloudStorage:messages.configSaved'));
       }
-      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(published.config));
-      localStorage.setItem(cloudApi.CLOUD_STORAGE_SSOT_MIGRATED_STORAGE_KEY, '1');
-      showGlobalNotification('success', t('cloudStorage:messages.configSaved'));
       window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed', { detail: { source: 'cloud-storage-section' } }));
       onConfigChanged?.();
 
       try {
-        setCredentialStatus(await cloudApi.getCredentialStatus());
+        const status = await cloudApi.getCredentialStatus({ includeGeneration: true });
+        if (savedRevision === formRevisionRef.current) {
+          if (status.generation !== undefined && status.generation !== published.generation) {
+            handleAccessError({ code: 'E_CLOUD_CONFIG_TARGET_CHANGED' });
+            return;
+          }
+          setCredentialStatus({ ...status, generation: status.generation ?? published.generation });
+          setCredentialState('ready');
+        }
       } catch (e: unknown) {
+        if (savedRevision !== formRevisionRef.current || handleAccessError(e)) return;
         console.warn('Failed to refresh credential status after publish:', e);
       }
 
-      try {
-        const status = await cloudApi.getSyncStatus(config);
-        if (savedRevision !== formRevisionRef.current) return;
-        setSyncStatus(status);
-        if (status && status.connected !== false) {
-          setConnectionStatus('connected');
-        }
-        const versionList = await cloudApi.listVersions(config);
-        if (savedRevision === formRevisionRef.current) setVersions(versionList);
-      } catch (e: unknown) {
-        console.warn('Failed to refresh cloud status after publish:', e);
-      }
+      if (savedRevision !== formRevisionRef.current) return;
+      await loadHistory(config);
+      if (savedRevision !== formRevisionRef.current) return;
       const hasRemoteDataset = await probeRemoteSyncDataset(config);
       if (savedRevision === formRevisionRef.current) {
         setRemoteSyncObjectsPresent(hasRemoteDataset);
@@ -474,7 +591,7 @@ export function useCloudConfigController({
       savingRef.current = false;
       setSaving(false);
     }
-  }, [buildConfig, buildFormCredentials, encryptionPassword, localizeCloudError, markSecureStoreIssue, probeRemoteSyncDataset, t, onConfigChanged, root, webdavConfig.password, s3Config.secretAccessKey, ftpConfig.password]);
+  }, [accessIssue, expected, handleAccessError, clearHistory, loadHistory, buildConfig, buildFormCredentials, encryptionPassword, localizeCloudError, markSecureStoreIssue, probeRemoteSyncDataset, t, onConfigChanged, root, webdavConfig.password, s3Config.secretAccessKey, ftpConfig.password]);
 
   const validationErrors = useMemo(() => {
     const errors: string[] = [];
@@ -504,6 +621,15 @@ export function useCloudConfigController({
     return errors;
   }, [provider, webdavConfig.endpoint, s3Config.endpoint, ftpConfig.endpoint, root, allowInsecure, t]);
 
+  const sameAccount = sameServiceAccount(buildConfig(), savedConfig);
+  const canReuseProviderCredential = sameAccount && (provider === 'webdav'
+    ? credentialStatus.webdavPasswordConfigured
+    : provider === 's3' ? credentialStatus.s3SecretAccessKeyConfigured : credentialStatus.ftpPasswordConfigured);
+  const enteredCredential = provider === 'webdav' ? webdavConfig.password
+    : provider === 's3' ? s3Config.secretAccessKey : ftpConfig.password;
+  const useStoredProviderCredential = canReuseProviderCredential && !enteredCredential.trim();
+  const credentialRequired = hasSavedConfig && !sameAccount && !enteredCredential.trim();
+
   const disabledValidationReasons = useMemo(() => {
     const reasons: string[] = [];
     if (hasRootPathTraversal(root)) {
@@ -528,8 +654,8 @@ export function useCloudConfigController({
       if (!webdavConfig.username.trim()) {
         reasons.push(t('cloudStorage:validation.webdavUsernameRequired'));
       }
-      if (!webdavConfig.password.trim() && !credentialStatus.webdavPasswordConfigured) {
-        reasons.push(t('cloudStorage:validation.webdavPasswordRequired'));
+      if (!webdavConfig.password.trim() && !canReuseProviderCredential) {
+        reasons.push(t(credentialRequired ? 'cloudStorage:errors.credentialTargetChanged' : 'cloudStorage:validation.webdavPasswordRequired'));
       }
     } else if (provider === 's3') {
       const endpoint = s3Config.endpoint.trim();
@@ -553,8 +679,8 @@ export function useCloudConfigController({
       if (!s3Config.accessKeyId.trim()) {
         reasons.push(t('cloudStorage:validation.s3AccessKeyRequired'));
       }
-      if (!s3Config.secretAccessKey.trim() && !credentialStatus.s3SecretAccessKeyConfigured) {
-        reasons.push(t('cloudStorage:validation.s3SecretKeyRequired'));
+      if (!s3Config.secretAccessKey.trim() && !canReuseProviderCredential) {
+        reasons.push(t(credentialRequired ? 'cloudStorage:errors.credentialTargetChanged' : 'cloudStorage:validation.s3SecretKeyRequired'));
       }
     } else {
       const endpoint = ftpConfig.endpoint.trim();
@@ -575,74 +701,18 @@ export function useCloudConfigController({
       if (!ftpConfig.username.trim()) {
         reasons.push(t('cloudStorage:validation.ftpUsernameRequired'));
       }
-      if (!ftpConfig.password.trim() && !credentialStatus.ftpPasswordConfigured) {
-        reasons.push(t('cloudStorage:validation.ftpPasswordRequired'));
+      if (!ftpConfig.password.trim() && !canReuseProviderCredential) {
+        reasons.push(t(credentialRequired ? 'cloudStorage:errors.credentialTargetChanged' : 'cloudStorage:validation.ftpPasswordRequired'));
       }
     }
     return reasons;
-  }, [provider, webdavConfig, s3Config, ftpConfig, root, credentialStatus, t]);
+  }, [provider, webdavConfig, s3Config, ftpConfig, root, canReuseProviderCredential, credentialRequired, t]);
 
-  const isConfigValid = useCallback(() => {
-    if (hasRootPathTraversal(root)) return false;
-    if (provider === 'webdav') {
-      const endpoint = webdavConfig.endpoint.trim();
-      if (
-        !endpoint
-        || !webdavConfig.username.trim()
-        || (!webdavConfig.password.trim() && !credentialStatus.webdavPasswordConfigured)
-      ) return false;
-      try {
-        const url = new URL(endpoint);
-        if (!['http:', 'https:'].includes(url.protocol)) return false;
-        if (url.username || url.password) return false;
-      } catch { return false; }
-      return true;
-    } else if (provider === 's3') {
-      const endpoint = s3Config.endpoint.trim();
-      if (
-        !endpoint
-        || !s3Config.bucket.trim()
-        || !s3Config.accessKeyId.trim()
-        || (!s3Config.secretAccessKey.trim() && !credentialStatus.s3SecretAccessKeyConfigured)
-      ) return false;
-      try {
-        const url = new URL(endpoint);
-        if (!['http:', 'https:'].includes(url.protocol)) return false;
-        if (url.username || url.password) return false;
-      } catch { return false; }
-      return true;
-    } else {
-      const endpoint = ftpConfig.endpoint.trim();
-      const username = ftpConfig.username.trim();
-      const password = ftpConfig.password.trim();
-      if (!endpoint || !username || (!password && !credentialStatus.ftpPasswordConfigured)) return false;
-      try {
-        const url = new URL(endpoint);
-        if (!['ftp:', 'ftps:'].includes(url.protocol)) return false;
-        if (url.username || url.password) return false;
-      } catch { return false; }
-      return true;
-    }
-  }, [provider, webdavConfig, s3Config, ftpConfig, root, credentialStatus]);
+  const isConfigValid = useCallback(() => !accessIssue && disabledValidationReasons.length === 0, [accessIssue, disabledValidationReasons]);
 
   const saveConfig = useCallback(async () => {
     if (!isConfigValid()) return;
     const config = buildConfig();
-    if (
-      (config.provider === 'webdav'
-        && !webdavConfig.password.trim()
-        && !credentialStatus.webdavPasswordConfigured) ||
-      (config.provider === 's3'
-        && !s3Config.secretAccessKey.trim()
-        && !credentialStatus.s3SecretAccessKeyConfigured) ||
-      (config.provider === 'ftp'
-        && !ftpConfig.password.trim()
-        && !credentialStatus.ftpPasswordConfigured)
-    ) {
-      showGlobalNotification('error', t('cloudStorage:errors.passwordRequired'));
-      return;
-    }
-
     if (config.provider === 'ftp' && cloudApi.requiresInsecureTransportOptIn(config)) {
       setInsecureWarningAction('save');
       setShowInsecureFtpWarning(true);
@@ -662,54 +732,13 @@ export function useCloudConfigController({
     }
 
     await doSaveConfig(false);
-  }, [isConfigValid, buildConfig, credentialStatus, webdavConfig.password, s3Config.secretAccessKey, ftpConfig, t, doSaveConfig]);
+  }, [isConfigValid, buildConfig, doSaveConfig]);
 
-  const canTestWithStoredCredentials = useCallback((config: cloudApi.CloudStorageConfig): boolean => {
-    const saved = savedConfigRef.current;
-    if (!hasSavedConfig || !saved) return false;
-    if (encryptionPassword.trim()) return false;
-    if (config.provider !== saved.provider) return false;
-    if ((config.root ?? '').trim() !== (saved.root ?? '').trim()) return false;
-    if (Boolean(config.allowInsecure) !== Boolean(saved.allowInsecure)) return false;
-
-    if (config.provider === 'webdav') {
-      if (webdavConfig.password.trim() || !credentialStatus.webdavPasswordConfigured) return false;
-      return Boolean(
-        config.webdav
-        && saved.webdav
-        && config.webdav.endpoint.trim() === saved.webdav.endpoint.trim()
-        && config.webdav.username.trim() === saved.webdav.username.trim(),
-      );
-    }
-    if (config.provider === 's3') {
-      if (s3Config.secretAccessKey.trim() || !credentialStatus.s3SecretAccessKeyConfigured) return false;
-      return Boolean(
-        config.s3
-        && saved.s3
-        && config.s3.endpoint.trim() === saved.s3.endpoint.trim()
-        && config.s3.bucket.trim() === saved.s3.bucket.trim()
-        && config.s3.accessKeyId.trim() === saved.s3.accessKeyId.trim()
-        && (config.s3.region ?? '').trim() === (saved.s3.region ?? '').trim()
-        && Boolean(config.s3.pathStyle) === Boolean(saved.s3.pathStyle),
-      );
-    }
-    if (ftpConfig.password.trim() || !credentialStatus.ftpPasswordConfigured) return false;
-    return Boolean(
-      config.ftp
-      && saved.ftp
-      && config.ftp.host.trim() === saved.ftp.host.trim()
-      && config.ftp.port === saved.ftp.port
-      && config.ftp.username.trim() === saved.ftp.username.trim()
-      && Boolean(config.ftp.useTls) === Boolean(saved.ftp.useTls),
-    );
-  }, [
-    hasSavedConfig,
-    encryptionPassword,
-    webdavConfig.password,
-    s3Config.secretAccessKey,
-    ftpConfig.password,
-    credentialStatus,
-  ]);
+  const canTestWithStoredCredentials = useCallback((config: cloudApi.CloudStorageConfig): boolean => (
+    savedConfig !== null && useStoredProviderCredential && !encryptionPassword.trim()
+    && (config.root ?? '').trim() === (savedConfig.root ?? '').trim()
+    && Boolean(config.allowInsecure) === Boolean(savedConfig.allowInsecure)
+  ), [savedConfig, useStoredProviderCredential, encryptionPassword]);
 
   const doTestWithStoredCredentials = useCallback(async (allowInsecureOverride = allowInsecure) => {
     setTesting(true);
@@ -724,15 +753,7 @@ export function useCloudConfigController({
         setConnectionStatus('connected');
         setDraftTestError(null);
         showGlobalNotification('success', t('cloudStorage:messages.connectionSuccess'));
-        try {
-          const status = await cloudApi.getSyncStatus(config);
-          if (testedRevision !== formRevisionRef.current) return;
-          setSyncStatus(status);
-          const versionList = await cloudApi.listVersions(config);
-          if (testedRevision === formRevisionRef.current) setVersions(versionList);
-        } catch (refreshError: unknown) {
-          console.warn('Failed to refresh cloud status after stored connection check:', refreshError);
-        }
+        await loadHistory(config);
         const hasRemote = await probeRemoteSyncDataset(config);
         if (testedRevision === formRevisionRef.current) {
           setRemoteSyncObjectsPresent(hasRemote);
@@ -753,7 +774,7 @@ export function useCloudConfigController({
     } finally {
       setTesting(false);
     }
-  }, [allowInsecure, buildConfig, localizeCloudError, markSecureStoreIssue, probeRemoteSyncDataset, t]);
+  }, [loadHistory, allowInsecure, buildConfig, localizeCloudError, markSecureStoreIssue, probeRemoteSyncDataset, t]);
 
   const doTestConnection = useCallback(async (
     allowInsecureOverride = allowInsecure,
@@ -774,6 +795,7 @@ export function useCloudConfigController({
     try {
       const config = buildConfig(allowInsecureOverride);
       await cloudApi.testConnectionDraft(config, buildFormCredentials(), {
+        ...(useStoredProviderCredential ? { useStoredProviderCredential: true } : {}),
         encryptionPasswordIsPreexisting: acceptPreexistingShortPassword,
       });
       if (testedRevision !== formRevisionRef.current) return;
@@ -797,6 +819,7 @@ export function useCloudConfigController({
     allowInsecure,
     buildConfig,
     buildFormCredentials,
+    useStoredProviderCredential,
     encryptionPassword,
     localizeCloudError,
     markSecureStoreIssue,
@@ -848,26 +871,56 @@ export function useCloudConfigController({
     setInsecureWarningAction(null);
   }, [insecureWarningAction, buildConfig, canTestWithStoredCredentials, doTestWithStoredCredentials, doSaveConfig, doTestConnection]);
 
-  const clearConfig = useCallback(async () => {
-    let clearFailed = false;
-    try {
-      await cloudApi.clearCloudConfigSsot();
-    } catch (e: unknown) {
-      clearFailed = true;
-      console.warn('Failed to clear cloud config backend SSOT:', e);
-    }
-    localStorage.removeItem(CONFIG_STORAGE_KEY);
-    localStorage.removeItem(cloudApi.CLOUD_STORAGE_LEGACY_STORAGE_KEY);
-    localStorage.setItem(cloudApi.CLOUD_STORAGE_SSOT_MIGRATED_STORAGE_KEY, '1');
+  const resetForm = useCallback(() => {
+    formRevisionRef.current += 1;
+    hydratingFormRef.current = true;
+    userEditedRef.current = false;
+    setHasUserEdited(false);
+    setAccessIssue(null);
+    setNeedsCredentialReview(false);
+    setSecureStoreIssue(null);
     setOpProgress(null);
     setHasStoredFtpConfig(false);
+    setProvider('webdav');
     setWebdavConfig({ endpoint: '', username: '', password: '' });
     setS3Config({ endpoint: '', bucket: '', accessKeyId: '', secretAccessKey: '', region: '', pathStyle: false });
     setFtpConfig({ host: '', port: 21, username: '', password: '', useTls: false, endpoint: '' });
     setRoot('deep-student-sync');
     setAllowInsecure(false);
     setEncryptionPassword('');
+    setShowEncryptionPwd(false);
+    setShowSecretKey(false);
+    setShowPassword(false);
+    setShowFtpPassword(false);
+    setConnectionStatus('unknown');
+    setConfigPhase('draft');
+    setSavedConfig(null);
+    setDraftTestError(null);
+    clearHistory();
+    setRemoteSyncObjectsPresent(false);
+  }, [clearHistory, setOpProgress]);
+
+  const clearConfig = useCallback(async () => {
+    if (accessIssue === 'stale') return;
+    let clearFailed = false;
+    try {
+      await cloudApi.clearCloudConfigSsot(expected);
+    } catch (e: unknown) {
+      const code = readCloudStorageErrorCode(e);
+      if (code === 'E_CLOUD_CONFIG_TARGET_CHANGED' || code === 'E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE'
+        || code === 'E_CLOUD_CONFIG_RESTORE_BUSY' || code === 'E_CLOUD_CONFIG_STORAGE' || code?.startsWith('SECURE_STORE_')) {
+        showGlobalNotification('error', markSecureStoreIssue(e, 'write') ?? localizeCloudError(e));
+        return;
+      }
+      clearFailed = true;
+      console.warn('Failed to clear cloud config backend SSOT:', e);
+    }
+    localStorage.removeItem(CONFIG_STORAGE_KEY);
+    localStorage.removeItem(cloudApi.CLOUD_STORAGE_LEGACY_STORAGE_KEY);
+    localStorage.setItem(cloudApi.CLOUD_STORAGE_SSOT_MIGRATED_STORAGE_KEY, '1');
+    resetForm();
     if (!clearFailed) {
+      setCredentialState('ready');
       setCredentialStatus({
         webdavPasswordConfigured: false,
         s3SecretAccessKeyConfigured: false,
@@ -875,28 +928,19 @@ export function useCloudConfigController({
         encryptionPasswordConfigured: false,
       });
     }
-    setConnectionStatus('unknown');
-    userEditedRef.current = false;
-    setHasUserEdited(false);
-    setConfigPhase('draft');
-    savedConfigRef.current = null;
-    setHasSavedConfig(false);
-    setDraftTestError(null);
-    setSyncStatus(null);
-    setVersions([]);
-    setRemoteSyncObjectsPresent(false);
     showGlobalNotification(
       clearFailed ? 'error' : 'info',
       t(clearFailed ? 'cloudStorage:messages.configClearPartial' : 'cloudStorage:messages.configCleared'),
     );
     window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed', { detail: { source: 'cloud-storage-section' } }));
     onConfigChanged?.();
-  }, [t, onConfigChanged, setOpProgress]);
+  }, [accessIssue, expected, localizeCloudError, markSecureStoreIssue, resetForm, t, onConfigChanged]);
 
   const disableEncryption = useCallback(async () => {
+    if (accessIssue) return;
     try {
-      const status = await cloudApi.clearEncryptionPassword();
-      setCredentialStatus(status);
+      const status = await cloudApi.clearEncryptionPassword(expected);
+      setCredentialStatus(prev => ({ ...status, generation: status.generation ?? prev.generation }));
       setEncryptionPassword('');
       setShowEncryptionPwd(false);
       setSecureStoreIssue(null);
@@ -908,10 +952,10 @@ export function useCloudConfigController({
       const secureMessage = markSecureStoreIssue(e, 'write');
       showGlobalNotification(
         'error',
-        `${secureMessage ?? t('cloudStorage:encryption.disableFailed')}: ${getErrorMessage(e)}`,
+        `${secureMessage ?? t('cloudStorage:encryption.disableFailed')}: ${localizeCloudError(e)}`,
       );
     }
-  }, [markSecureStoreIssue, t, onConfigChanged]);
+  }, [accessIssue, expected, localizeCloudError, markSecureStoreIssue, t, onConfigChanged]);
 
   const shouldShowFtpOption = FTP_STORAGE_EXPERIMENTAL_ENABLED || hasStoredFtpConfig || provider === 'ftp';
   const ftpDisabledOnMobile = isMobilePlatform();
@@ -946,22 +990,15 @@ export function useCloudConfigController({
   }, [isConfigValid, provider, buildConfig, canTestWithStoredCredentials, doTestWithStoredCredentials, doTestConnection]);
 
   const refreshStatus = useCallback(async () => {
-    if (!hasSavedConfig || configPhase !== 'published') return;
-    if (connectionStatus === 'failed') return;
-    try {
-      const config = buildConfig();
-      const status = await cloudApi.getSyncStatus(config);
-      setSyncStatus(status);
-      if (status && status.connected !== false) {
-        setConnectionStatus('connected');
-      }
-      const versionList = await cloudApi.listVersions(config);
-      setVersions(versionList);
-      setRemoteSyncObjectsPresent(await probeRemoteSyncDataset(config));
-    } catch (e: unknown) {
-      console.error('Failed to refresh status:', e);
-    }
-  }, [buildConfig, configPhase, connectionStatus, hasSavedConfig, probeRemoteSyncDataset]);
+    // An upload or deletion may finish after a different directory was published.
+    const config = savedConfig;
+    if (!config || userEditedRef.current || !hasSavedConfig || configPhase !== 'published') return;
+    const revision = formRevisionRef.current;
+    await loadHistory(config);
+    if (revision !== formRevisionRef.current) return;
+    const present = await probeRemoteSyncDataset(config);
+    if (revision === formRevisionRef.current) setRemoteSyncObjectsPresent(present);
+  }, [configPhase, hasSavedConfig, savedConfig, probeRemoteSyncDataset, loadHistory]);
 
   const persistedInsecureRisk =
     allowInsecure && cloudApi.requiresInsecureTransportOptIn(buildConfig());
@@ -998,12 +1035,22 @@ export function useCloudConfigController({
     saving,
     connectionStatus,
     configPhase,
+    getConfigRevision,
     hasSavedConfig,
+    sameAccount,
+    hasUserEdited,
+    accessIssue,
+    handleAccessError,
+    needsCredentialReview,
+    resetForm,
     draftTestError,
     secureStoreIssue,
+    credentialState,
     credentialStatus,
     syncStatus,
     versions,
+    historyState,
+    historyErrorCode,
     remoteSyncObjectsPresent,
     s3Enabled,
     shouldShowFtpOption,

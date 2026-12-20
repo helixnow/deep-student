@@ -87,10 +87,11 @@ vi.mock('@/app/navigation/androidBackCoordinator', () => ({
   BACK_PRIORITY: { overlay: 10 },
 }));
 
-vi.mock('@/features/learning-today', () => {
+vi.mock('@/features/learning-today', async (importOriginal) => {
   const emptySnapshot = { cards: 0, mistakes: 0, notes: 0, dueNotes: [] };
   const noopUnsub = () => {};
   return {
+    ...await importOriginal<typeof import('@/features/learning-today')>(),
     TodayStudySummaryCard: () => null,
     subscribeTodayLearning: () => noopUnsub,
     getTodayLearningSnapshot: () => emptySnapshot,
@@ -100,20 +101,9 @@ vi.mock('@/features/learning-today', () => {
   };
 });
 
-vi.mock('@/features/pomodoro', () => {
-  const start = vi.fn();
-  const usePomodoroStore = Object.assign(
-    (selector?: (s: { mode: string; currentTaskId: string | null }) => unknown) =>
-      selector ? selector({ mode: 'idle', currentTaskId: null }) : { mode: 'idle', currentTaskId: null },
-    { getState: () => ({ start }) },
-  );
-  return {
-    usePomodoroStore,
-    PomodoroPanel: () => null,
-  };
-});
-
-vi.mock('@/features/pomodoro/api', () => ({
+vi.mock('@/features/pomodoro', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/features/pomodoro')>(),
+  PomodoroPanel: () => null,
   listPomodorosByTodo: vi.fn(async () => []),
 }));
 

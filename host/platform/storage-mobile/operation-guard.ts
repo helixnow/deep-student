@@ -6,9 +6,11 @@ export class MobileOperations {
   private active: BackupOperationGuard | null = null;
   private readonly waiters = new Set<() => void>();
 
-  tryAcquire(kind: DataGovernanceOperationKind): BackupOperationGuard {
+  get current() { return this.active?.snapshot ?? null; }
+
+  tryAcquire(kind: DataGovernanceOperationKind, jobId?: string): BackupOperationGuard {
     if (this.active) throw new OperationBusyError('已有备份、恢复或同步任务正在运行');
-    const id = globalThis.crypto.randomUUID();
+    const id = jobId ?? globalThis.crypto.randomUUID();
     const guard: BackupOperationGuard = {
       snapshot: { operation_id: id, kind, started_at: new Date().toISOString(), process_id: 0 },
       operationId: () => id,

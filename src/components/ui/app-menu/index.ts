@@ -9,6 +9,7 @@ export {
   AppMenuGroup,
   AppMenuItem,
   AppMenuSub,
+  AppMenuSubLevelProvider,
   AppMenuSubTrigger,
   AppMenuSubContent,
   AppMenuSeparator,

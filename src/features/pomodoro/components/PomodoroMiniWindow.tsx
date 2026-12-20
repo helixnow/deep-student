@@ -23,6 +23,7 @@ import { useTranslation } from 'react-i18next';
 import { Pause, Play, Square, Coffee, Brain, X, CheckCircle, PushPin, PushPinSlash } from '@phosphor-icons/react';
 import { listen, emit } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { formatPomodoroPhase, MIN_FOCUS_SECONDS_FOR_CREDIT } from '../utils/focusDuration';
 import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/lib/utils';
 import useTheme from '@/hooks/useTheme';
@@ -119,13 +120,12 @@ export const PomodoroMiniWindow: React.FC = () => {
     ? <Brain size={15} className={modeColorClass} weight="fill" />
     : <Coffee size={15} className={modeColorClass} weight="fill" />;
 
-  const modeLabel =
-    state?.mode === 'work' ? t('pomodoro.modes.focusing')
-      : state?.mode === 'long_break' ? t('pomodoro.modes.longBreak')
-        : t('pomodoro.modes.shortBreak');
+  const modeLabel = state ? formatPomodoroPhase(state.mode, state.status, t) : '';
 
   const hidePause = Boolean(state?.strictMode && state.mode === 'work' && state.status === 'running');
-  const showFinish = Boolean(state?.countUp && state.mode === 'work' && state.status === 'running');
+  // 小窗已有停止键。未满一分钟的正计时只保留停止，避免误计完整番茄。
+  const showFinish = Boolean(state?.countUp && state.mode === 'work' &&
+    state.status === 'running' && state.timeLeft >= MIN_FOCUS_SECONDS_FOR_CREDIT);
   const progress = state?.progress != null ? Math.min(1, Math.max(0, state.progress)) : null;
 
   return (
@@ -142,7 +142,7 @@ export const PomodoroMiniWindow: React.FC = () => {
               'font-mono text-md font-semibold tracking-wider tabular-nums transition-[color,opacity] duration-200 motion-reduce:transition-none',
               isPaused ? 'text-foreground/50' : 'text-foreground',
             )}
-            title={isPaused ? t('pomodoro.controls.resume') : modeLabel}
+            title={modeLabel}
           >
             {formatTime(state.timeLeft)}
           </span>

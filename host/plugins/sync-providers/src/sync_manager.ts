@@ -7,17 +7,22 @@
 
 import { sha256Hasher } from './hashing.ts';
 import { join } from '../../../platform/util/path.ts';
+import { orderedNowEpochNanos, toRfc3339Opts } from '../../../platform/time/index.ts';
 import type { BackupCrypto, EncryptedRootMemoryStore } from '../../../platform/secrets/api.ts';
 import type { BackupVersion, CloudStorage, DownloadResult, FileInfo, SyncStatus, UploadResult } from '../api.ts';
-import { convergeBadObject, type BadObjectOutcome } from './bad_object.ts';
+import { convergeBadObject, isTmpObjectKey, type BadObjectOutcome } from './bad_object.ts';
+import { acquireBackupManifestLease } from './backup_lease.ts';
+import type { LeaseGuard } from './lease.ts';
 import {
   decodeManifest,
   emptyManifest,
   encodeManifest,
   generateNeutralVersionId,
-  mergeManifest,
+  MANIFEST_OBJECT_MAX_BYTES,
+  mergePublishedManifest,
   timestampNanos,
   toWireVersion,
+  UnsupportedManifestVersion,
   validateManifest,
   validateVersionId,
   type CloudManifest,
@@ -34,7 +39,8 @@ import {
 } from './e2ee_claim.ts';
 import { bytesEqual, utf8Encode } from './bytes.ts';
 import { CloudStorageError, ioError } from './errors.ts';
-import { fs } from './local-fs.ts';
+import { fs, localFs } from './local-fs.ts';
+import { persistDownload } from './resume.ts';
 import { defaultLogSink } from './logging.ts';
 import { decodeEncryptionMarker, encodeEncryptionMarker, type EncryptionMarker } from './marker.ts';
 import { provePasswordAgainstExistingBackups } from './password_proof.ts';
@@ -46,8 +52,7 @@ import {
   SYNC_E2EE_WRONG_PASSWORD_CODE,
   syncE2eeError,
 } from './mod.ts';
-import { BoundedMemoryBody } from './traits.ts';
-import { unconditionalSpec, verifiedPublish } from './verified_publish.ts';
+import { EXPECTED_GENERATION_ABSENT, verifiedPublish, type ConditionalCasStorage } from './verified_publish.ts';
 import { chronoAutoSiZ } from './time.ts';
 
 export const MANIFEST_FILE = 'manifest.json';
@@ -57,8 +62,8 @@ export const BACKUPS_DIR = 'backups';
 export const DEFAULT_MAX_VERSIONS = 10;
 export const ENCRYPTION_MARKER_FILE = '.encryption-marker';
 export const ENCRYPTION_MARKER_VERSION_WITH_VERIFIER = 2;
-export const MANIFEST_OBJECT_MAX_BYTES = 4 * 1024 * 1024;
-const MAX_FILE_SIZE = 10 * 1024 * 1024 * 1024;
+export { MANIFEST_OBJECT_MAX_BYTES };
+export const MAX_BACKUP_FILE_SIZE = 10 * 1024 * 1024 * 1024;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -83,19 +88,27 @@ export function lastEncryptionMemoryPersistFailure(): EncryptionMemoryPersistFai
   return lastMemoryPersistFailure;
 }
 
-async function boundedGetObject(storage: CloudStorage, key: string, maxBytes: number, kind: string): Promise<Uint8Array | null> {
+interface ManifestSource {
+  bytes: Uint8Array | null;
+  generation: string | null;
+}
+
+async function readManifestSource(storage: CloudStorage, key: string): Promise<ManifestSource> {
+  const maxBytes = MANIFEST_OBJECT_MAX_BYTES;
   const info = await storage.stat(key);
   if (info !== null && info.size > maxBytes) {
     throw new CloudStorageError('Validation',
-      `${kind} 对象 ${key} 声明 ${info.size} 字节，超过 ${maxBytes} 字节预算，已拒绝读取（fail-closed）`);
+      `manifest 对象 ${key} 声明 ${info.size} 字节，超过 ${maxBytes} 字节预算，已拒绝读取（fail-closed）`);
   }
-  const data = await storage.get(key);
-  if (data === null) return null;
-  if (data.byteLength > maxBytes) {
+  const data = await storage.getBounded(key, maxBytes);
+  if (data === null && info !== null) {
+    throw new CloudStorageError('Conflict', `云端清单 ${key} 已变化，请刷新后重试`);
+  }
+  if (data && data.byteLength > maxBytes) {
     throw new CloudStorageError('Validation',
-      `${kind} 对象 ${key} 实收 ${data.byteLength} 字节，超过 ${maxBytes} 字节预算，已拒绝读取（fail-closed）`);
+      `manifest 对象 ${key} 实收 ${data.byteLength} 字节，超过 ${maxBytes} 字节预算，已拒绝读取（fail-closed）`);
   }
-  return data;
+  return { bytes: data, generation: data === null ? EXPECTED_GENERATION_ABSENT : info?.etag || null };
 }
 
 async function hashFileSha256(path: string): Promise<string> {
@@ -180,104 +193,111 @@ export class CloudSyncManager {
     return `${MANIFESTS_DIR}/${this.deviceId}.json`;
   }
 
-  private async loadOwnDeviceManifests(): Promise<[CloudManifest | null, CloudManifest | null]> {
+  private async withManifestLease<T>(mutate: (guard: LeaseGuard) => Promise<T>): Promise<T> {
+    // Clones can share a device ID. Serialize only publication and GC for this
+    // one index, never the ZIP transfer or writes to other devices' indexes.
+    const guard = await acquireBackupManifestLease(this.storage, this.deviceId);
+    try {
+      return await mutate(guard);
+    } finally {
+      await guard.release().catch(error => {
+        defaultLogSink().warn(`释放备份清单租约失败: ${errorMessage(error)}`);
+      });
+    }
+  }
+
+  private async loadOwnDeviceManifests() {
     const newKey = this.deviceManifestKey();
     const legacyKey = this.deviceManifestLegacyKey();
-    const current = await this.readManifestKey(newKey);
+    const source = await readManifestSource(this.storage, newKey);
+    const current = source.bytes === null ? null : decodeManifest(newKey, source.bytes);
+    // A raw legacy device ID can itself equal another device's short hash.
+    // Never overwrite a foreign legacy index, or adopt a foreign hashed one.
+    const owns = (manifest: CloudManifest) => manifest.versions.every(v => v.deviceId === this.deviceId);
+    if (current && !owns(current)) {
+      throw new CloudStorageError('Conflict', '[E_CLOUD_MANIFEST_CONFLICT] 云端清单已有其他设备的版本，已停止写入', {
+        code: 'E_CLOUD_MANIFEST_CONFLICT',
+      });
+    }
     const legacy = newKey === legacyKey ? null : await this.readManifestKey(legacyKey);
-    return [current, legacy];
+    return { current, legacy: legacy && owns(legacy) ? legacy : null, source };
   }
 
-  /** sync_manager.rs:502: bounded read; corrupt objects go through the recovery protocol. */
   private async readManifestKey(key: string): Promise<CloudManifest | null> {
-    const data = await boundedGetObject(this.storage, key, MANIFEST_OBJECT_MAX_BYTES, 'manifest');
+    const { bytes: data } = await readManifestSource(this.storage, key);
     if (data === null) return null;
+    return decodeManifest(key, data);
+  }
+
+  // A status/list/download request must never quarantine, replace or remove another
+  // device's manifest. A verified staging copy may be used for reading only.
+  private async readListedManifest(key: string, files: FileInfo[]): Promise<CloudManifest> {
+    const { bytes } = await readManifestSource(this.storage, key);
+    if (bytes === null) throw new CloudStorageError('Conflict', `云端备份清单 ${key} 已变化，请刷新后重试`);
     try {
-      return decodeManifest(key, data);
-    } catch (corruptError) {
-      return this.recoverManifestFromTmp(key, corruptError as CloudStorageError);
-    }
-  }
-
-  private async recoverManifestFromTmp(key: string, corruptError: CloudStorageError): Promise<CloudManifest> {
-    const validate = (bytes: Uint8Array): string | null => {
-      try { decodeManifest(key, bytes); return null; }
-      catch (error) { return error instanceof Error ? error.message : String(error); }
-    };
-    let outcome: BadObjectOutcome;
-    try {
-      outcome = await convergeBadObject(this.storage, this.deviceId, key, validate);
-    } catch (convergeError) {
-      const residue = await this.recoverFromPublishTmpResidue(key);
-      if (residue !== null) return residue;
-      throw convergeError;
-    }
-    switch (outcome.kind) {
-      case 'RecoveredFromTmp':
-        defaultLogSink().warn(
-          `manifest ${key} 正式对象损坏（${corruptError.message}），已用已校验恢复点 ${outcome.tmpKey} 自动收敛`
-          + `（坏字节隔离记录: ${outcome.quarantine?.quarantinedKey ?? null}）`,
-        );
-        return this.rereadConvergedManifest(key, corruptError);
-      case 'AlreadyHealthy':
-        return this.rereadConvergedManifest(key, corruptError);
-      case 'Absent':
-        throw corruptError;
-    }
-  }
-
-  private async rereadConvergedManifest(key: string, corruptError: CloudStorageError): Promise<CloudManifest> {
-    const data = await boundedGetObject(this.storage, key, MANIFEST_OBJECT_MAX_BYTES, 'manifest').catch(() => null);
-    if (data === null) throw corruptError;
-    try { return decodeManifest(key, data); }
-    catch { throw corruptError; }
-  }
-
-  /** Naming bridge for `.tmp-<op>` residue left by verified_publish. */
-  private async recoverFromPublishTmpResidue(key: string): Promise<CloudManifest | null> {
-    let candidates: FileInfo[];
-    try { candidates = await this.storage.list(`${key}.tmp-`); }
-    catch (error) {
-      defaultLogSink().warn(`枚举 manifest ${key} 的 .tmp-* 发布残留失败（维持 fail-closed）: ${errorMessage(error)}`);
-      return null;
-    }
-    for (const candidate of candidates) {
-      let data: Uint8Array | null;
-      try { data = await boundedGetObject(this.storage, candidate.key, MANIFEST_OBJECT_MAX_BYTES, 'manifest'); }
-      catch (error) {
-        defaultLogSink().warn(`读取 manifest 恢复点 ${candidate.key} 失败，尝试下一个候选: ${errorMessage(error)}`);
-        continue;
-      }
-      if (data === null) continue;
-      let recovered: CloudManifest;
-      try { recovered = decodeManifest(candidate.key, data); }
-      catch (error) {
-        defaultLogSink().warn(`manifest 恢复点 ${candidate.key} 未通过校验，跳过并保留（供审计）: ${errorMessage(error)}`);
-        continue;
-      }
-      defaultLogSink().warn(
-        `manifest ${key} 正式对象损坏，已改用 verified-publish 残留恢复点 ${candidate.key}（自动收敛中）`,
-      );
-      try {
-        await verifiedPublish(this.storage, unconditionalSpec(key, MANIFEST_OBJECT_MAX_BYTES, 'KeepTmp'), data);
-        try { await this.storage.delete(candidate.key); }
-        catch (error) {
-          defaultLogSink().warn(`自动收敛成功后清理已消费恢复点 ${candidate.key} 失败（无害孤儿）: ${errorMessage(error)}`);
+      return decodeManifest(key, bytes);
+    } catch (error) {
+      if (error instanceof UnsupportedManifestVersion) throw error;
+      for (const file of files) {
+        if (!file.key.startsWith(`${key}.`) || !isTmpObjectKey(file.key)) continue;
+        try {
+          const staged = await this.readManifestKey(file.key);
+          if (staged === null) continue;
+          for (const version of staged.versions) {
+            const info = await this.storage.stat(`${BACKUPS_DIR}/${version.id}.zip`);
+            if (!info || BigInt(info.size) !== version.size) throw new Error('暂存清单引用的文件缺失或大小不符');
+          }
+          defaultLogSink().warn(`读取 ${key} 失败，本次只读使用暂存清单 ${file.key}`);
+          return staged;
+        } catch (recoveryError) {
+          defaultLogSink().warn(`无法使用备份暂存清单 ${file.key}: ${errorMessage(recoveryError)}`);
         }
-      } catch (error) {
-        // Convergence is best-effort: the verified recovery content is still
-        // returned for this read, and the next save retries the publication.
-        defaultLogSink().warn(`manifest ${key} 自动收敛失败（本次读取仍用已校验恢复内容）: ${errorMessage(error)}`);
-        return recovered;
       }
-      return recovered;
+      throw error;
     }
-    return null;
   }
 
   async getManifest(): Promise<CloudManifest> {
+    return (await this.readPublishedIndex('allow-fallback')).manifest;
+  }
+
+  private async getHistory(): Promise<CloudManifest> {
+    return (await this.readPublishedIndex('history')).manifest;
+  }
+
+  /** Old migrations could leave the same ZIP in a raw and hashed index. A
+   * raw-only client may subsequently remove its entry and the physical ZIP.
+   * A missing reference in the old index alone never establishes deletion. */
+  private async omitMissingLegacyCopies(history: CloudManifest, indexes: Map<string, CloudManifest>): Promise<void> {
+    const missing = new Set<string>();
+    for (const [key, legacy] of indexes) {
+      const device = key.slice(MANIFESTS_DIR.length + 1, -'.json'.length);
+      if (normalizeDeviceId(device) !== device) continue;
+      const current = indexes.get(`${MANIFESTS_DIR}/${deviceIdShortHash(device)}.json`);
+      if (!current || current === legacy || !current.versions.every(v => v.deviceId === device)
+        || !legacy.versions.every(v => v.deviceId === device)) continue;
+      const retained = new Set(legacy.versions.map(v => v.id));
+      for (const version of current.versions) {
+        if (retained.has(version.id)) continue;
+        // Never infer absence from a paginated directory. Authorization and
+        // transport errors propagate; the original indexes stay inspectable.
+        const info = await this.storage.stat(`${BACKUPS_DIR}/${version.id}.zip`);
+        if (info === null) missing.add(version.id);
+      }
+    }
+    if (!missing.size) return;
+    history.versions = history.versions.filter(version => !missing.has(version.id));
+    history.latest = history.versions[0]?.id ?? null;
+  }
+
+  // A fallback can rescue an ordinary history read, but cannot prove that
+  // another object was not referenced by an unreadable primary index.
+  async readPublishedIndex(mode: 'allow-fallback' | 'require-readable' | 'history'): Promise<{
+    manifest: CloudManifest; files: FileInfo[];
+  }> {
     const merged = emptyManifest();
     let found = false;
+    const indexes = mode === 'history' ? new Map<string, CloudManifest>() : null;
 
     const listing = await this.storage.listOutcome(`${MANIFESTS_DIR}/`);
     if (listing.truncated) {
@@ -285,9 +305,9 @@ export class CloudSyncManager {
     }
     for (const file of listing.files) {
       if (!file.key.endsWith('.json')) continue;
-      const manifest = await this.readManifestKey(file.key);
-      if (manifest === null) continue;
-      mergeManifest(merged, manifest);
+      const manifest = await this.readListedManifest(file.key, mode === 'require-readable' ? [] : listing.files);
+      indexes?.set(file.key, manifest);
+      mergePublishedManifest(merged, manifest);
       found = true;
     }
 
@@ -295,52 +315,103 @@ export class CloudSyncManager {
     let primaryError: CloudStorageError | null = null;
     try { legacy = await this.readManifestKey(MANIFEST_FILE); }
     catch (error) {
+      if (mode === 'require-readable' || error instanceof UnsupportedManifestVersion) throw error;
       primaryError = error as CloudStorageError;
       defaultLogSink().warn(`主 manifest 解析失败，尝试备份: ${errorMessage(error)}`);
     }
     if (legacy !== null) {
-      mergeManifest(merged, legacy);
+      mergePublishedManifest(merged, legacy);
       found = true;
-    } else if (primaryError !== null) {
+    } else {
       const backup = await this.readManifestKey(MANIFEST_BACKUP_FILE);
-      if (backup === null) throw primaryError;
-      mergeManifest(merged, backup);
-      found = true;
+      if (backup !== null) {
+        mergePublishedManifest(merged, backup);
+        found = true;
+      } else if (primaryError !== null) throw primaryError;
     }
 
-    return found ? merged : emptyManifest();
+    if (indexes && indexes.size > 1) await this.omitMissingLegacyCopies(merged, indexes);
+    return { manifest: found ? merged : emptyManifest(), files: listing.files };
   }
 
-  private async getDeviceManifest(): Promise<CloudManifest> {
-    const [current, legacy] = await this.loadOwnDeviceManifests();
-    if (current !== null && legacy !== null) { mergeManifest(current, legacy); return current; }
-    return current ?? legacy ?? emptyManifest();
+  private async getDeviceManifest() {
+    const { current, legacy, source } = await this.loadOwnDeviceManifests();
+    // Merge both indexes for readers only. Copying legacy-only IDs here makes
+    // a later deletion by a raw-name client reappear as a missing ZIP. Even a
+    // final reread cannot protect against changes after this publication.
+    const merged = emptyManifest();
+    if (current) mergePublishedManifest(merged, current);
+    if (legacy && current) {
+      // Still check shared IDs for conflicts and retain known recovery kinds.
+      const owned = new Set(current.versions.map(version => version.id));
+      mergePublishedManifest(merged, { ...legacy, versions: legacy.versions.filter(v => owned.has(v.id)) });
+    }
+    return { manifest: merged, source, legacy };
   }
 
-  private async saveManifest(manifest: CloudManifest): Promise<void> {
-    const newKey = this.deviceManifestKey();
-    await this.saveManifestAtKey(newKey, manifest);
-    const legacyKey = this.deviceManifestLegacyKey();
-    if (legacyKey !== newKey) {
-      let info: FileInfo | null;
-      try { info = await this.storage.stat(legacyKey); }
-      catch (error) {
-        defaultLogSink().warn(`迁移设备 manifest 时探测旧对象 ${legacyKey} 失败: ${errorMessage(error)}`);
-        return;
+  // The same ZIP can be referenced by a legacy manifest, a second device or
+  // another publication. An incomplete listing is never evidence of absence.
+  private async referencedBackupIds(
+    candidates: readonly string[], skipKey?: string, retained: readonly ManifestVersion[] = [],
+  ): Promise<Set<string>> {
+    const listing = await this.storage.listOutcome(`${MANIFESTS_DIR}/`);
+    if (listing.truncated) throw new CloudStorageError('Conflict', '云端备份清单不完整，无法安全清理');
+    const referenced = new Set(retained.map(v => v.id));
+    const keys = listing.files.map(file => file.key).filter(key => key.endsWith('.json') || isTmpObjectKey(key));
+    for (const key of [...keys, MANIFEST_FILE, MANIFEST_BACKUP_FILE]) {
+      if (key === skipKey) continue;
+      const manifest = await this.readManifestKey(key);
+      if (!manifest && key.startsWith(`${MANIFESTS_DIR}/`)) {
+        throw new CloudStorageError('Conflict', '云端备份清单已变化，无法安全清理');
       }
-      if (info !== null) {
-        try { await this.storage.delete(legacyKey); }
-        catch (error) {
-          defaultLogSink().warn(`迁移设备 manifest 后删除旧对象 ${legacyKey} 失败（新清单已发布）: ${errorMessage(error)}`);
-        }
+      for (const item of manifest?.versions ?? []) referenced.add(item.id);
+    }
+    // WebDAV / FTP can expose a case-insensitive filesystem. One physical
+    // file may then back multiple differently spelled version IDs. Only list
+    // backups when a candidate collides, and require both exact names.
+    const folded = new Set([...referenced].map(id => id.toLowerCase()));
+    const aliases = candidates.filter(id => !referenced.has(id) && folded.has(id.toLowerCase()));
+    if (aliases.length) {
+      const objects = await this.storage.listOutcome(`${BACKUPS_DIR}/`);
+      if (objects.truncated) throw new CloudStorageError('Conflict', '云端备份目录不完整，无法区分同名备份');
+      const names = new Set(objects.files.map(file => file.key));
+      const unclear = new Set([...referenced]
+        .filter(id => !names.has(`${BACKUPS_DIR}/${id}.zip`)).map(id => id.toLowerCase()));
+      for (const id of aliases) {
+        if (unclear.has(id.toLowerCase()) || !names.has(`${BACKUPS_DIR}/${id}.zip`)) referenced.add(id);
       }
     }
+    return referenced;
   }
 
-  private async saveManifestAtKey(key: string, manifest: CloudManifest): Promise<void> {
+  private async publishDeviceManifest(
+    manifest: CloudManifest, source: ManifestSource, guard: LeaseGuard, onPublishing?: () => void,
+  ): Promise<void> {
+    const key = this.deviceManifestKey();
     validateManifest(key, manifest);
     const data = utf8Encode(encodeManifest(manifest));
-    await verifiedPublish(this.storage, unconditionalSpec(key, MANIFEST_OBJECT_MAX_BYTES, 'KeepTmp'), data);
+    const canProbe = typeof (this.storage as ConditionalCasStorage).putIfMatch === 'function';
+    await verifiedPublish(this.storage, {
+      key,
+      maxBytes: MANIFEST_OBJECT_MAX_BYTES,
+      recovery: 'KeepTmp',
+      expectedGeneration: canProbe || this.storage.supportsConditionalPut() ? source.generation : null,
+      probeConditionalHeaders: canProbe,
+      allowLeaseReadBackFallback: true,
+      beforeFinalPut: async checked => {
+        // Older clients may write this key without a lease. Compare the input
+        // bytes after staging even on providers without a usable strong ETag.
+        const current = checked === undefined ? await this.storage.getBounded(key, MANIFEST_OBJECT_MAX_BYTES) : checked;
+        if (source.bytes === null ? current !== null : current === null || !bytesEqual(current, source.bytes)) {
+          throw new CloudStorageError('Conflict', '[E_CLOUD_MANIFEST_CONFLICT] 其他客户端已更新云端清单，请刷新后重试', {
+            code: 'E_CLOUD_MANIFEST_CONFLICT',
+          });
+        }
+        const leaseError = guard.heartbeatFailure();
+        if (leaseError) throw leaseError;
+        onPublishing?.();
+      },
+    }, data);
   }
 
   /** [R4-bad-write] Converge a broken own-device manifest. */
@@ -348,14 +419,19 @@ export class CloudSyncManager {
     const key = this.deviceManifestKey();
     return convergeBadObject(this.storage, this.deviceId, key, bytes => {
       try { decodeManifest(key, bytes); return null; }
-      catch (error) { return error instanceof Error ? error.message : String(error); }
+      catch (error) {
+        if (error instanceof UnsupportedManifestVersion) throw error;
+        return errorMessage(error);
+      }
     });
   }
 
   async getStatus(): Promise<SyncStatus> {
     const failure = lastEncryptionMemoryPersistFailure();
     try {
-      await this.storage.checkConnection();
+      // Merely opening Settings must not create a folder at a stale or
+      // mistyped path. Explicit connection tests and uploads can create it.
+      await this.storage.checkConnection('read-only');
     } catch (error) {
       return {
         connected: false, cloudVersionCount: 0,
@@ -364,7 +440,7 @@ export class CloudSyncManager {
       };
     }
     try {
-      const manifest = await this.getManifest();
+      const manifest = await this.getHistory();
       const deviceLastSync = await this.deviceLastSyncTime();
       const latest = manifest.latest == null
         ? null
@@ -387,7 +463,7 @@ export class CloudSyncManager {
 
   private async deviceLastSyncTime(): Promise<string | null> {
     try {
-      const [current, legacy] = await this.loadOwnDeviceManifests();
+      const { current, legacy } = await this.loadOwnDeviceManifests();
       if (current !== null && legacy !== null) {
         return timestampNanos(current.updatedAt) >= timestampNanos(legacy.updatedAt)
           ? current.updatedAt
@@ -398,7 +474,7 @@ export class CloudSyncManager {
   }
 
   async listVersions(): Promise<BackupVersion[]> {
-    return (await this.getManifest()).versions.map(toWireVersion);
+    return (await this.getHistory()).versions.map(toWireVersion);
   }
 
   private async readEncryptionMarkerStateWithRaw(): Promise<{ state: 'Absent' | 'Present' | 'Corrupted'; marker: EncryptionMarker | null; raw: Uint8Array | null }> {
@@ -409,7 +485,7 @@ export class CloudSyncManager {
       );
       return { state: 'Corrupted', marker: null, raw: null };
     }
-    const data = await this.storage.get(ENCRYPTION_MARKER_FILE);
+    const data = await this.storage.getBounded(ENCRYPTION_MARKER_FILE, MAX_E2EE_CLAIM_OBJECT_BYTES);
     if (data === null) return { state: 'Absent', marker: null, raw: null };
     try {
       return { state: 'Present', marker: decodeEncryptionMarker(data), raw: data };
@@ -592,13 +668,12 @@ export class CloudSyncManager {
     try { fileSize = (await fs.stat(zipPath)).size; }
     catch (error) { throw new CloudStorageError('Unknown', `读取文件元信息失败: ${ioError(error)}`); }
 
-    if (fileSize > MAX_FILE_SIZE) {
+    if (fileSize > MAX_BACKUP_FILE_SIZE) {
       throw new CloudStorageError('Validation',
         `备份文件过大（${(fileSize / 1024 / 1024 / 1024).toFixed(2)} GB），最大支持 10 GB`);
     }
     defaultLogSink().info(`开始上传备份文件: ${zipPath} (${(fileSize / 1024 / 1024).toFixed(2)} MB)`);
 
-    const now = new Date();
     const versionId = generateNeutralVersionId();
     validateVersionId(versionId);
     const remoteKey = `${BACKUPS_DIR}/${versionId}.zip`;
@@ -621,56 +696,73 @@ export class CloudSyncManager {
     }
     defaultLogSink().info(`上传完成: version=${versionId}, checksum=${checksum.slice(0, 16)}`);
 
-    const version: ManifestVersion = {
-      id: versionId,
-      timestamp: chronoAutoSiZ(now.getTime()),
-      size: BigInt(fileSize),
-      checksum,
-      deviceId: this.deviceId,
-      ...(appVersion == null ? {} : { appVersion }),
-      ...(note == null ? {} : { note }),
-      ...(recoveryKind == null ? {} : { recoveryKind }),
-    };
-
-    let manifest: CloudManifest;
-    try { manifest = await this.getDeviceManifest(); }
-    catch (error) {
-      try { await this.storage.delete(remoteKey); }
-      catch (cleanupError) {
-        defaultLogSink().warn(`读取设备 manifest 失败后清理未引用对象 ${remoteKey} 失败: ${errorMessage(cleanupError)}`);
+    let publishing = false;
+    try {
+      return await this.withManifestLease(async guard => {
+        const { manifest, source } = await this.getDeviceManifest();
+        // Retention sorts on timestamp. Apply the platform's sub-ms ordering
+        // to the last publication too, which can be from a different process.
+        // A full wall-clock rollback must not inherit a peer's future date.
+        const now = orderedNowEpochNanos();
+        const last = manifest.versions[0] ? timestampNanos(manifest.versions[0].timestamp) : 0n;
+        const published = last >= now && last - now < 1_000_000n ? last + 1n : now;
+        const version: ManifestVersion = {
+          id: versionId,
+          timestamp: toRfc3339Opts(published, 'AutoSi', true),
+          size: BigInt(fileSize),
+          checksum,
+          deviceId: this.deviceId,
+          ...(appVersion == null ? {} : { appVersion }),
+          ...(note == null ? {} : { note }),
+          ...(recoveryKind == null ? {} : { recoveryKind }),
+        };
+        manifest.versions.unshift(version);
+        manifest.latest = versionId;
+        manifest.updatedAt = version.timestamp;
+        const pruned = await this.pruneVersions(manifest);
+        await this.ensureMarkerUnchangedBeforePublish();
+        // A failed final PUT may already have committed. Even a corrupt final
+        // key can have a verified .tmp copy referencing this ZIP.
+        await this.publishDeviceManifest(manifest, source, guard, () => { publishing = true; });
+        const prunedVersions: string[] = [];
+        if (pruned.length > 0) {
+          const referenced = await this.referencedBackupIds(pruned.map(v => v.id)).catch(error => {
+            defaultLogSink().warn(`无法确认引用，保留旧版云端备份: ${errorMessage(error)}`);
+            return null;
+          });
+          for (const old of pruned) {
+            if (!referenced || guard.heartbeatFailure()) break;
+            if (referenced.has(old.id)) continue;
+            try {
+              await this.storage.delete(`${BACKUPS_DIR}/${old.id}.zip`);
+              prunedVersions.push(old.id);
+            } catch (error) {
+              defaultLogSink().warn(`清理已裁剪云端对象 ${old.id} 失败: ${errorMessage(error)}`);
+            }
+          }
+        }
+        return { version: toWireVersion(version), prunedVersions };
+      });
+    } catch (error) {
+      let unpublished = !publishing;
+      if (publishing && error instanceof CloudStorageError && error.value.error_type === 'Conflict') {
+        // A definite precondition rejection did not publish our bytes. Check
+        // the live key and every alias before releasing even this new ZIP.
+        try {
+          const own = await this.readManifestKey(this.deviceManifestKey());
+          unpublished = !own?.versions.some(v => v.id === versionId)
+            && !(await this.referencedBackupIds([versionId])).has(versionId);
+        } catch (scanError) {
+          defaultLogSink().warn(`发布冲突后无法确认引用，保留备份 ${remoteKey}: ${errorMessage(scanError)}`);
+        }
+      }
+      if (unpublished) {
+        await this.storage.delete(remoteKey).catch(cleanupError => {
+          defaultLogSink().warn(`清理未发布的备份 ${remoteKey} 失败: ${errorMessage(cleanupError)}`);
+        });
       }
       throw error;
     }
-    manifest.versions.unshift(version);
-    manifest.latest = versionId;
-    manifest.updatedAt = version.timestamp;
-
-    // Publish the manifest that no longer references pruned objects before GC.
-    const pruned = this.pruneVersions(manifest);
-    try { await this.ensureMarkerUnchangedBeforePublish(); }
-    catch (error) {
-      try { await this.storage.delete(remoteKey); }
-      catch (cleanupError) {
-        defaultLogSink().warn(`加密标记复验失败后清理未引用对象 ${remoteKey} 失败: ${errorMessage(cleanupError)}`);
-      }
-      throw error;
-    }
-    try { await this.saveManifest(manifest); }
-    catch (error) {
-      try { await this.storage.delete(remoteKey); }
-      catch (cleanupError) {
-        defaultLogSink().warn(`manifest 发布失败后清理未引用对象 ${remoteKey} 失败: ${errorMessage(cleanupError)}`);
-      }
-      throw error;
-    }
-    for (const old of pruned) {
-      try { await this.storage.delete(`${BACKUPS_DIR}/${old.id}.zip`); }
-      catch (error) {
-        defaultLogSink().warn(`清理已裁剪云端对象 ${old.id} 失败: ${errorMessage(error)}`);
-      }
-    }
-
-    return { version: toWireVersion(version), prunedVersions: pruned.map(old => old.id) };
   }
 
   async download(versionId: string | null | undefined, localDir: string): Promise<DownloadResult> {
@@ -681,9 +773,10 @@ export class CloudSyncManager {
     versionId: string | null | undefined,
     localDir: string,
     progress: ((done: number, total: number) => void) | null,
+    importDestination?: string,
   ): Promise<DownloadResult> {
     if (versionId != null) validateVersionId(versionId);
-    const manifest = await this.getManifest();
+    const manifest = versionId == null ? await this.getHistory() : await this.getManifest();
 
     const version = versionId != null
       ? manifest.versions.find(candidate => candidate.id === versionId)
@@ -699,11 +792,19 @@ export class CloudSyncManager {
       throw new CloudStorageError('Unknown', `创建目录失败: ${ioError(error)}`);
     });
 
-    const localPath = join(localDir, `${version.id}.zip`);
+    const localPath = importDestination ?? join(localDir, `${version.id}.zip`);
     const remoteKey = `${BACKUPS_DIR}/${version.id}.zip`;
 
-    if (this.storage.supportsResumableDownload()) {
-      const partialPath = join(localDir, `.${version.id}.zip.part`);
+    // A provider can verify the transferred bytes but cannot see the version
+    // metadata. Keep the previous download until both checks have passed.
+    const resumable = this.storage.supportsResumableDownload();
+    // The app cache is shared across cloud profiles. A version id alone does
+    // not identify the bytes. Do not claim an older, unbound manual partial.
+    const partialId = importDestination ? `${version.id}.${version.checksum.toLowerCase()}` : version.id;
+    const partialPath = join(localDir, resumable ? `.${partialId}.zip.part` : `.${generateNeutralVersionId()}.zip.part`);
+    let actualChecksum: string;
+    if (resumable) {
+      await localFs().prepareDownloadPartial?.(partialPath);
       const partial = await lstatSize(partialPath);
       let resumeFrom = 0;
       if (partial !== null && !partial.isSymlink && partial.isFile && partial.size > 0 && BigInt(partial.size) <= size) {
@@ -715,50 +816,124 @@ export class CloudSyncManager {
 
       await this.storage.getFileResumable(remoteKey, partialPath, resumeFrom, progress);
 
-      const actualChecksum = await hashFileSha256(partialPath);
-      if (actualChecksum !== version.checksum) {
-        await fs.rm(partialPath, { force: true }).catch(() => undefined);
-        throw new CloudStorageError('Validation',
-          `下载完成但 SHA256 校验失败（期望 ${version.checksum.slice(0, 16)}，实际 ${actualChecksum.slice(0, 16)}）。`
-          + '断点文件已丢弃，请重试整包下载');
-      }
-      await fs.rename(partialPath, localPath).catch(error => {
-        throw new CloudStorageError('FileSystem', `保存下载文件失败: ${ioError(error)}`);
-      });
-      defaultLogSink().info(
-        `下载完成（断点续传路径, resume_from=${resumeFrom}）: version=${version.id}, checksum=${actualChecksum.slice(0, 16)}`,
-      );
+      actualChecksum = await hashFileSha256(partialPath);
     } else {
-      const actualChecksum = await this.storage.getFile(remoteKey, localPath, version.checksum, progress);
-      defaultLogSink().info(`下载完成: version=${version.id}, checksum=${actualChecksum.slice(0, 16)}`);
+      try {
+        actualChecksum = await this.storage.getFile(remoteKey, partialPath, version.checksum.toLowerCase(), progress);
+      } catch (error) {
+        await fs.rm(partialPath, { force: true }).catch(() => undefined);
+        if (error instanceof CloudStorageError && error.value.error_type === 'Validation') {
+          throw new CloudStorageError('Validation',
+            `${error.message}。已保留本地原文件，请重试整包下载，若仍失败请改选其他备份版本`, error.value.details);
+        }
+        throw error;
+      }
     }
-
+    const received = await lstatSize(partialPath);
+    if (!received || received.isSymlink || !received.isFile) {
+      throw new CloudStorageError('FileSystem', '无法读取下载的备份文件');
+    }
+    if (BigInt(received.size) !== size || actualChecksum !== version.checksum.toLowerCase()) {
+      await fs.rm(partialPath, { force: true }).catch(() => undefined);
+      if (BigInt(received.size) !== size) {
+        throw new CloudStorageError('Validation',
+          `下载校验失败，备份大小与云端清单不符（清单 ${size} 字节，实际 ${received.size} 字节）。`
+          + '已保留本地原文件，请重试整包下载，若仍失败请改选其他备份版本');
+      }
+      throw new CloudStorageError('Validation',
+        `下载完成但 SHA256 校验失败（期望 ${version.checksum.slice(0, 16)}，实际 ${actualChecksum.slice(0, 16)}）。`
+        + '断点文件已丢弃，请重试整包下载');
+    }
+    try { await persistDownload(partialPath, localPath); }
+    catch (error) {
+      if (!resumable) await fs.rm(partialPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
+    defaultLogSink().info(`下载完成: version=${version.id}, checksum=${actualChecksum.slice(0, 16)}`);
     return { version: toWireVersion(version), localPath };
   }
 
   async deleteVersion(versionId: string): Promise<void> {
     validateVersionId(versionId);
-    const manifest = await this.getDeviceManifest();
-    const index = manifest.versions.findIndex(version => version.id === versionId);
-    if (index < 0) throw new CloudStorageError('NotFound', '版本不存在');
-
-    manifest.versions.splice(index, 1);
-    if (manifest.latest === versionId) manifest.latest = manifest.versions[0]?.id ?? null;
-    manifest.updatedAt = chronoAutoSiZ(Date.now());
-    await this.saveManifest(manifest);
-
-    try { await this.storage.delete(`${BACKUPS_DIR}/${versionId}.zip`); }
-    catch (error) {
-      defaultLogSink().warn(`版本 ${versionId} 已从 manifest 移除，但对象 GC 失败，将保留为不可见孤儿: ${errorMessage(error)}`);
-    }
+    await this.withManifestLease(async guard => {
+      const { manifest, source, legacy } = await this.getDeviceManifest();
+      if (legacy?.versions.some(version => version.id === versionId)) {
+        throw new CloudStorageError('Conflict',
+          '[E_CLOUD_LEGACY_VERSION_READ_ONLY] 此版本仍由旧版设备清单管理，未删除备份。'
+          + '请在原客户端管理该版本。原客户端不可用时可继续下载或保留此版本。',
+          { code: 'E_CLOUD_LEGACY_VERSION_READ_ONLY' });
+      }
+      const index = manifest.versions.findIndex(version => version.id === versionId);
+      if (index < 0) throw new CloudStorageError('NotFound', '版本不存在');
+      const checkReferences = async (skipKey?: string) => {
+        const retained = skipKey ? manifest.versions.filter(v => v.id !== versionId) : [];
+        if ((await this.referencedBackupIds([versionId], skipKey, retained)).has(versionId)) {
+          throw new CloudStorageError('Conflict', '[E_CLOUD_VERSION_STILL_REFERENCED] 其他备份清单仍引用此版本，已保留备份文件，请刷新历史记录', {
+            code: 'E_CLOUD_VERSION_STILL_REFERENCED',
+          });
+        }
+        const leaseError = guard.heartbeatFailure();
+        if (leaseError) throw leaseError;
+      };
+      const key = this.deviceManifestKey();
+      await checkReferences(key);
+      manifest.versions.splice(index, 1);
+      if (manifest.latest === versionId) manifest.latest = manifest.versions[0]?.id ?? null;
+      manifest.updatedAt = chronoAutoSiZ(Date.now());
+      await this.publishDeviceManifest(manifest, source, guard);
+      await checkReferences();
+      const remoteKey = `${BACKUPS_DIR}/${versionId}.zip`;
+      try { await this.storage.delete(remoteKey); }
+      catch (error) {
+        // The provider may have completed DELETE and lost only its response.
+        if ((await this.storage.stat(remoteKey).catch(() => undefined)) === null) return;
+        defaultLogSink().warn(`版本 ${versionId} 已从 manifest 移除，但对象 GC 失败，将保留为不可见孤儿: ${errorMessage(error)}`);
+        throw new CloudStorageError('FileSystem', '[E_CLOUD_VERSION_FILE_REMAINS] Version removed from history, but its file could not be deleted', {
+          code: 'E_CLOUD_VERSION_FILE_REMAINS',
+        });
+      }
+    });
   }
 
-  private pruneVersions(manifest: CloudManifest): ManifestVersion[] {
-    const pruned: ManifestVersion[] = [];
-    while (manifest.versions.length > this.maxVersions) {
-      const old = manifest.versions.pop();
-      if (old !== undefined) pruned.push(old);
+  private async pruneVersions(manifest: CloudManifest): Promise<ManifestVersion[]> {
+    const excess = manifest.versions.length - this.maxVersions;
+    if (excess <= 0) return [];
+    // Portable exports cannot replace a full restore point. Before older
+    // clients recorded recoveryKind, a ZIP could also be a full snapshot.
+    const protectedVersion = manifest.versions.find(v => v.recoveryKind === 'disaster_recovery')
+      ?? manifest.versions.find(v => v.recoveryKind !== 'partial_archive');
+    // Index 0 is the new upload. With a limit of one keep both when the
+    // incoming ZIP cannot replace the only known restore point.
+    const eligible = manifest.versions.slice(1).reverse().filter(v => v !== protectedVersion);
+    let pruned = eligible.slice(0, excess);
+    if (!pruned.length) return [];
+    try {
+      // A portable upload must not evict the last usable snapshot on the
+      // strength of a stale index entry. Probe only the proposed replacement
+      // when an older possible restore point would actually be removed.
+      if (protectedVersion && protectedVersion !== manifest.versions[0]
+        && pruned.some(v => v.recoveryKind !== 'partial_archive')) {
+        const info = await this.storage.stat(`${BACKUPS_DIR}/${protectedVersion.id}.zip`);
+        if (!info || BigInt(info.size) !== protectedVersion.size) {
+          // Preserve every possible full snapshot without accumulating an
+          // unbounded history of partial exports behind a broken full entry.
+          pruned = eligible.filter(v => v.recoveryKind === 'partial_archive').slice(0, excess);
+          if (!pruned.length) return [];
+        }
+      }
+      // Check before publication as well as GC. Otherwise an incomplete LIST
+      // leaves the ZIP on disk but drops the only discoverable history entry.
+      const retiring = new Set(pruned.map(v => v.id));
+      const referenced = await this.referencedBackupIds(
+        [...retiring], this.deviceManifestKey(), manifest.versions.filter(v => !retiring.has(v.id)),
+      );
+      const retired = pruned.filter(v => !referenced.has(v.id));
+      const ids = new Set(retired.map(v => v.id));
+      manifest.versions = manifest.versions.filter(v => !ids.has(v.id));
+      return retired;
+    } catch (error) {
+      defaultLogSink().warn(`无法确认备份引用或可用性，本次保留所有历史版本: ${errorMessage(error)}`);
+      return [];
     }
-    return pruned;
   }
 }

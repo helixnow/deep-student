@@ -99,7 +99,9 @@ export async function saveContentNow(typeId: string, instanceKey: string | null)
     for (const save of registered) {
       await save();
     }
-    return true;
+    // A note's body and title save independently. Check their combined state
+    // only once both have settled, regardless of registration order.
+    return typeId !== 'note' || !isContentDirty(typeId, instanceKey);
   } catch {
     return false;
   }

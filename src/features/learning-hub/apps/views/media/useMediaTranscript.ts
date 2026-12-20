@@ -83,19 +83,20 @@ export function useMediaTranscript({
   const idSetRef = useRef(new Set<string>());
   idSetRef.current = new Set([resourceId, ...aliasIds].filter((v): v is string => Boolean(v)));
 
-  // 切资源后旧请求的回包丢弃
-  const generationRef = useRef(0);
+  // 切资源使旧导入和读取都失效，导入成功仅使之前的读取失效。
+  const resourceGenerationRef = useRef(0);
+  const readGenerationRef = useRef(0);
   const lastEventAtRef = useRef(0);
   const refetchTimerRef = useRef<number | null>(null);
   const lastFetchAtRef = useRef(0);
 
   const fetchTranscript = useCallback(async () => {
-    const generation = generationRef.current;
+    const generation = readGenerationRef.current;
     const id = resourceIdRef.current;
     lastFetchAtRef.current = Date.now();
     try {
       const next = await mediaTranscriptApi.get(id);
-      if (generation !== generationRef.current) return;
+      if (generation !== readGenerationRef.current) return;
       setTranscript((prev) => {
         // 进度来自事件时比 get 更新：保留更大的已完成数，避免进度条回退
         if (
@@ -110,12 +111,12 @@ export function useMediaTranscript({
       });
       setError(null);
     } catch (err: unknown) {
-      if (generation !== generationRef.current) return;
+      if (generation !== readGenerationRef.current) return;
       // 后端尚未提供命令（旧版本）时退化为「未转写」，转写入口仍可见
       setTranscript((prev) => prev ?? EMPTY_TRANSCRIPT);
       setError(getErrorMessage(err));
     } finally {
-      if (generation === generationRef.current) setLoading(false);
+      if (generation === readGenerationRef.current) setLoading(false);
     }
   }, []);
 
@@ -138,7 +139,8 @@ export function useMediaTranscript({
 
   // 初次加载 / 切换资源
   useEffect(() => {
-    generationRef.current += 1;
+    resourceGenerationRef.current += 1;
+    readGenerationRef.current += 1;
     setTranscript(null);
     setEstimate(null);
     setError(null);
@@ -258,7 +260,7 @@ export function useMediaTranscript({
       throw new Error(UNSUPPORTED_SUBTITLE_FORMAT_ERROR);
     }
     const id = resourceIdRef.current;
-    const generation = generationRef.current;
+    const generation = resourceGenerationRef.current;
     let next = await mediaTranscriptApi.importFile(id, trimmedPath);
     // 后端可能只回计数 / 空对象：以 get 的完整段列表为准
     if (next.segments.length === 0) next = await mediaTranscriptApi.get(id);
@@ -266,9 +268,11 @@ export function useMediaTranscript({
     if (doneCount === 0) {
       throw new Error('No subtitle cues were found in the imported file.');
     }
-    if (generation === generationRef.current) {
+    if (generation === resourceGenerationRef.current) {
+      readGenerationRef.current += 1;
       setTranscript(next);
       setError(null);
+      setLoading(false);
     }
     return doneCount;
   }, []);

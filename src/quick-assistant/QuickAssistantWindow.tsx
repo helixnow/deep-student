@@ -33,6 +33,8 @@ import type { Icon } from '@phosphor-icons/react';
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { useAbortableDebouncedQuery } from '@/hooks/useAbortableDebouncedQuery';
+import { SearchFeedback } from '@/components/SearchFeedback';
 import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
 import useTheme from '@/hooks/useTheme';
@@ -189,7 +191,7 @@ function isImeEvent(event: KeyboardEvent | React.KeyboardEvent): boolean {
 function homeItemKey(item: HomeItem): string {
   if (item.kind === 'llm') return `llm-${item.action}`;
   if (item.kind === 'capture_save') return `capture-${item.target}`;
-  if (item.kind === 'inline_result') return `rec-${item.result.kind}-${item.result.id}`;
+  if (item.kind === 'inline_result') return `rec-${item.result.key}`;
   if (item.kind === 'workspace') return `ws-${item.target}`;
   return item.kind;
 }
@@ -213,9 +215,22 @@ export const QuickAssistantWindow: React.FC = () => {
   const [notice, setNotice] = useState<Notice>(null);
   const [pinned, setPinned] = useState(false);
   const [savedKinds, setSavedKinds] = useState<Set<SaveKind>>(new Set());
-  const [inlineResults, setInlineResults] = useState<QuickSearchResult[]>([]);
-  const [searchResults, setSearchResults] = useState<QuickSearchResult[]>([]);
-  const [searchIndex, setSearchIndex] = useState(0);
+  const history = useAbortableDebouncedQuery(
+    input,
+    route === 'search' || (route === 'home' && isTauriRuntime),
+    searchLearningHistory,
+    { debounceMs: 280, minChars: 2, empty: [] as QuickSearchResult[] },
+  );
+  const searchResults = history.data;
+  const inlineResults = history.data;
+  const [searchId, setSearchId] = useState<string | null>(null);
+  const searchIndex = Math.max(0, searchResults.findIndex((item) => item.key === searchId));
+  const activeHistoryRow = searchResults.length ? 'qa-history-' + searchIndex : undefined;
+  useEffect(() => {
+    if (route === 'search' && activeHistoryRow) {
+      document.getElementById(activeHistoryRow)?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [route, activeHistoryRow]);
   const [badges, setBadges] = useState<WorkspaceBadges>({ dueCards: 0, todayTodos: 0 });
 
   const inputRef = useRef<HTMLInputElement>(null);
@@ -342,8 +357,7 @@ export const QuickAssistantWindow: React.FC = () => {
     setAskedExpanded(false);
     setNotice(null);
     setSavedKinds(new Set());
-    setSearchResults([]);
-    setSearchIndex(0);
+    setSearchId(null);
     setSelectedIndex(0);
     focusInput();
   }, [focusInput]);
@@ -405,30 +419,6 @@ export const QuickAssistantWindow: React.FC = () => {
     return () => unlisten?.();
   }, [pinned, busy]);
 
-  // Home 视图输入 ≥2 字时实时就地检索自己的笔记和历史会话
-  useEffect(() => {
-    if (route !== 'home' || !isTauriRuntime) return;
-    const query = input.trim();
-    if (query.length < 2) {
-      setInlineResults([]);
-      return;
-    }
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      void searchLearningHistory(query)
-        .then((results) => {
-          if (!cancelled) setInlineResults(results);
-        })
-        .catch(() => {
-          if (!cancelled) setInlineResults([]);
-        });
-    }, 260);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [route, input]);
-
   const actionLabel = useCallback(
     (action: QuickLearningAction) => t(`actions.${action}.label`),
     [t],
@@ -478,7 +468,6 @@ export const QuickAssistantWindow: React.FC = () => {
       setInput('');
       setCapture('');
       setCaptureTruncated(false);
-      setInlineResults([]);
       setSelectedIndex(0);
       notify(t('messages.saved', { target: label }), 'success');
       void refreshWorkspaceBadges();
@@ -490,42 +479,11 @@ export const QuickAssistantWindow: React.FC = () => {
     }
   }, [busy, content, t, notify, refreshWorkspaceBadges, focusInput]);
 
-  const runSearch = useCallback(async (query: string) => {
-    if (query.trim().length < 2 || busy) return;
-    setBusy(true);
-    notify(t('search.searching'));
-    try {
-      const results = await searchLearningHistory(query);
-      setSearchResults(results);
-      setSearchIndex(0);
-      if (results.length) {
-        notify(t('search.found', { count: results.length }), 'success');
-      } else {
-        notify(t('search.none'));
-      }
-    } catch (error) {
-      notify(error instanceof Error ? error.message : String(error), 'error');
-    } finally {
-      setBusy(false);
-    }
-  }, [busy, notify, t]);
-
-  useEffect(() => {
-    if (route !== 'search') return;
-    const value = input.trim();
-    if (value.length < 2) {
-      setSearchResults([]);
-      return;
-    }
-    const timer = window.setTimeout(() => { void runSearch(value); }, 280);
-    return () => window.clearTimeout(timer);
-  }, [route, input, runSearch]);
-
   const openSearchResult = useCallback((result: QuickSearchResult) => {
     void openQuickAssistantTarget(
       result.kind === 'resource'
         ? { kind: 'resource', id: result.id, path: result.path }
-        : { kind: 'session', id: result.id },
+        : { kind: 'session', id: result.id, target: result.target },
     );
   }, []);
 
@@ -549,8 +507,7 @@ export const QuickAssistantWindow: React.FC = () => {
     }
     if (item.kind === 'open_search') {
       setRoute('search');
-      setSearchResults(inlineResults);
-      setSearchIndex(0);
+      setSearchId(null);
       setNotice(null);
       focusInput();
       return;
@@ -558,15 +515,14 @@ export const QuickAssistantWindow: React.FC = () => {
     if (item.kind === 'workspace') {
       if (item.target === 'search') {
         setRoute('search');
-        setSearchResults([]);
-        setSearchIndex(0);
+        setSearchId(null);
         setNotice(null);
         focusInput();
         return;
       }
       void openQuickAssistantTarget({ kind: 'view', view: item.target });
     }
-  }, [clipboardCandidate, setCaptureFromText, focusInput, handleAction, handleDirectCapture, openSearchResult, inlineResults]);
+  }, [clipboardCandidate, setCaptureFromText, focusInput, handleAction, handleDirectCapture, openSearchResult]);
 
   const handleEscape = useCallback(() => {
     if (busy && runRef.current) {
@@ -590,16 +546,16 @@ export const QuickAssistantWindow: React.FC = () => {
       return;
     }
     if (route === 'search') {
-      setSearchIndex((value) => {
-        const length = searchResults.length;
-        if (length === 0) return 0;
-        return (((value + direction) % length) + length) % length;
-      });
+      const length = searchResults.length;
+      if (length === 0) return;
+      const item = searchResults[(searchIndex + direction + length) % length];
+      setSearchId(item.key);
     }
-  }, [route, homeItems.length, searchResults.length]);
+  }, [route, homeItems.length, searchResults, searchIndex]);
 
   const handleKeyDown = useCallback((event: React.KeyboardEvent<HTMLElement>) => {
     if (isImeEvent(event)) return;
+    if (event.key === 'Enter' && (event.target as HTMLElement).closest('button')) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       handleEscape();
@@ -644,12 +600,12 @@ export const QuickAssistantWindow: React.FC = () => {
         const active = searchResults[searchIndex];
         if (active) {
           openSearchResult(active);
-        } else {
-          void runSearch(input);
+        } else if (history.failures.length && !history.loading) {
+          history.retry();
         }
       }
     }
-  }, [route, homeItems, selectedIndex, searchResults, searchIndex, input, capture, handleEscape, moveSelection, executeItem, clearCapture, openSearchResult, runSearch]);
+  }, [route, homeItems, selectedIndex, searchResults, searchIndex, input, capture, handleEscape, moveSelection, executeItem, clearCapture, openSearchResult, history]);
 
   const handlePaste = useCallback(async (event: React.ClipboardEvent<HTMLInputElement>) => {
     const image = Array.from(event.clipboardData.files).find((file) => file.type.startsWith('image/'));
@@ -915,7 +871,9 @@ export const QuickAssistantWindow: React.FC = () => {
             <input
               ref={inputRef}
               value={input}
-              onChange={(event) => { setInput(event.target.value); setSearchIndex(0); }}
+              onChange={(event) => { setInput(event.target.value); setSearchId(null); }}
+              aria-controls="qa-history-list"
+              aria-activedescendant={activeHistoryRow}
               placeholder={t('input.search_placeholder')}
               className="qa-input"
               spellCheck={false}
@@ -996,7 +954,7 @@ export const QuickAssistantWindow: React.FC = () => {
                     role="option"
                     tabIndex={-1}
                     aria-selected={active}
-                    className={cn('qa-row', active && 'is-active')}
+                    className={cn('qa-row', item.kind === 'inline_result' && 'qa-result', active && 'is-active')}
                     onMouseMove={() => setSelectedIndex((value) => (value === index ? value : index))}
                     onClick={() => executeItem(item)}
                   >
@@ -1076,17 +1034,21 @@ export const QuickAssistantWindow: React.FC = () => {
 
       {route === 'search' && (
         <section className="qa-body">
-          <div className="qa-menu" role="listbox" aria-label={t('search.title')}>
+          <SearchFeedback failures={history.failures} loading={history.loading}
+            onRetry={() => { inputRef.current?.focus(); history.retry(); }}
+          />
+          <div className="qa-menu" id="qa-history-list" role="listbox" aria-busy={history.loading} aria-label={t('search.title')}>
             {searchResults.map((result, index) => {
               const active = index === searchIndex;
               return (
                 <div
-                  key={`${result.kind}-${result.id}`}
+                  key={result.key}
+                  id={'qa-history-' + index}
                   role="option"
                   tabIndex={-1}
                   aria-selected={active}
-                  className={cn('qa-row', active && 'is-active')}
-                  onMouseMove={() => setSearchIndex((value) => (value === index ? value : index))}
+                  className={cn('qa-row qa-result', active && 'is-active')}
+                  onMouseMove={() => setSearchId(result.key)}
                   onClick={() => openSearchResult(result)}
                 >
                   {result.kind === 'resource'
@@ -1100,8 +1062,8 @@ export const QuickAssistantWindow: React.FC = () => {
                 </div>
               );
             })}
-            {!searchResults.length && !busy && (
-              <div className="qa-empty">
+            {!searchResults.length && !history.loading && !history.failures.length && (
+              <div className="qa-empty" role="status">
                 <span>{input.trim().length >= 2 ? t('search.none') : t('search.empty')}</span>
               </div>
             )}
@@ -1112,7 +1074,12 @@ export const QuickAssistantWindow: React.FC = () => {
       <footer className="qa-footer">
         <span className={cn('qa-footer-status', notice?.kind === 'error' && 'is-error', notice?.kind === 'success' && 'is-success')}>
           {busy && <SpinnerGap size={12} className="qa-spin" />}
-          {notice?.text ?? ''}
+          <span role="status">
+            {route === 'search'
+              ? history.loading ? t('search.searching') : searchResults.length ? t('search.found', { count: searchResults.length })
+                : ''
+              : notice?.text ?? ''}
+          </span>
         </span>
         <span className="qa-footer-keys" aria-hidden="true">
           {route === 'home' ? (

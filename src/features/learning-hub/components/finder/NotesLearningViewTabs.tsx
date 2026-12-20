@@ -5,7 +5,7 @@ import type { NoteLearningView } from '@/features/notes/noteLearningProps';
 import { APP_EVENTS, addAppEventListener, type LearningHubNotesLearningViewDetail } from '@/events';
 import './NotesLearningViewTabs.css';
 
-export type NotesLearningFinderView = Exclude<NoteLearningView, 'tree'>;
+export type NotesLearningFinderView = Exclude<NoteLearningView, 'tree'> | 'due';
 const STORAGE_KEY = 'learningHub.notesLearningView';
 /** 外部（如首页「今日学习」）请求切换视图 */
 export const NOTES_LEARNING_VIEW_EVENT = APP_EVENTS.LEARNING_HUB_NOTES_LEARNING_VIEW;
@@ -25,7 +25,7 @@ export function useNotesLearningView(): [NotesLearningFinderView, (view: NotesLe
   });
   const update = useCallback((next: NotesLearningFinderView) => {
     setView(next);
-    try { localStorage.setItem(STORAGE_KEY, next); } catch { /* 偏好写入失败不影响切换 */ }
+    try { localStorage.setItem(STORAGE_KEY, next === 'due' ? 'review' : next); } catch { /* 偏好写入失败不影响切换 */ }
   }, []);
   useEffect(() => addAppEventListener(APP_EVENTS.LEARNING_HUB_NOTES_LEARNING_VIEW, (detail) => {
     const next: unknown = (detail as Partial<LearningHubNotesLearningViewDetail> | undefined)?.view;
@@ -64,7 +64,7 @@ export function NotesLearningViewTabs({ value, onChange }: { value: NotesLearnin
         icon,
         label: key === 'list' ? t('learning.views.all', { defaultValue: '全部' }) : t(`learning.views.${key}`),
       }))}
-      value={value}
+      value={value === 'due' ? 'review' : value}
       onChange={onChange}
       ariaLabel={t('learning.views_label')}
     />

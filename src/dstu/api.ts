@@ -454,7 +454,7 @@ export async function update(
   path: string,
   content: string,
   resourceType: string,
-  options?: { expectedUpdatedAtMs?: number; lease?: { participant_id: string; token: string } },
+  options?: { expectedUpdatedAtMs?: number; appendToNote?: boolean; lease?: { participant_id: string; token: string } },
 ): Promise<Result<DstuNode>> {
   try {
     // ★ R3：携带乐观锁基线（毫秒时间戳），后端据此拒绝覆盖更新的版本
@@ -463,6 +463,7 @@ export async function update(
       content,
       resourceType,
       expectedUpdatedAtMs: options?.expectedUpdatedAtMs ?? null,
+      ...(options?.appendToNote ? { appendToNote: true } : {}),
       ...(options?.lease ? { lease: options.lease } : {}),
     });
     console.log(LOG_PREFIX, 'update() 返回新的 resourceHash:', {
@@ -559,11 +560,12 @@ export async function move(srcPath: string, dstPath: string): Promise<Result<Dst
 /**
  * 重命名资源（更新显示名称/标题）
  */
-export async function rename(path: string, newName: string): Promise<Result<DstuNode>> {
+export async function rename(path: string, newName: string, expectedName?: string): Promise<Result<DstuNode>> {
   try {
     const result = await invoke<DstuNode>('dstu_rename', {
       path,
       newName,
+      ...(expectedName !== undefined && { expectedName }),
     });
 
     // [FIX-C004] Validate resourceHash presence, strict check in dev mode

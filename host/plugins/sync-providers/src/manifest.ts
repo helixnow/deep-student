@@ -24,6 +24,7 @@ import { chronoAutoSiZ } from './time.ts';
 import { randomHex } from './random.ts';
 
 export const NEUTRAL_VERSION_ID_LEN = 22;
+export const MANIFEST_OBJECT_MAX_BYTES = 4 * 1024 * 1024;
 const MAX_MANIFEST_VERSIONS = 10_000;
 
 export interface ManifestVersion extends Omit<BackupVersion, 'size'> {
@@ -95,7 +96,25 @@ export function validateVersionId(id: string): void {
   }
 }
 
+/** Only a single, canonical backups/<version-id>.zip object can be recovered. */
+export function backupObjectVersionId(key: string): string | null {
+  if (typeof key !== 'string' || key.length > 140) return null;
+  return /^backups\/([A-Za-z0-9_-]{1,128})\.zip$/.exec(key)?.[1] ?? null;
+}
+
+export function isStagedManifestKey(key: string): boolean {
+  return /^manifests\/[A-Za-z0-9._-]{1,128}\.json\.(?:tmp(?:-[A-Za-z0-9]+)?|[A-Za-z0-9]+\.tmp)$/.test(key);
+}
+
+export class UnsupportedManifestVersion extends CloudStorageError {
+  constructor(key: string, version: number) {
+    super('Validation', `[E_CLOUD_MANIFEST_VERSION] 不支持云端备份清单 ${key} 的版本 ${version}，请升级应用后重试`,
+      { code: 'E_CLOUD_MANIFEST_VERSION' });
+  }
+}
+
 export function validateManifest(key: string, manifest: CloudManifest): void {
+  if (manifest.version !== 1) throw new UnsupportedManifestVersion(key, manifest.version);
   if (manifest.versions.length > MAX_MANIFEST_VERSIONS) {
     throw new CloudStorageError('Validation', `manifest ${key} 版本数量异常: ${manifest.versions.length}`);
   }
@@ -168,6 +187,31 @@ export function decodeManifest(key: string, data: Uint8Array): CloudManifest {
 
 export function timestampNanos(value: string): bigint {
   return parseRfc3339(value)?.epochNanos ?? 0n;
+}
+
+/** A version ID identifies one immutable ZIP, including in legacy manifests. */
+export function conflictingBackupVersion(a: ManifestVersion, b: ManifestVersion): boolean {
+  return a.size !== b.size || a.checksum.toLowerCase() !== b.checksum.toLowerCase()
+    || Boolean(a.recoveryKind && b.recoveryKind && a.recoveryKind !== b.recoveryKind);
+}
+
+/** Validate independently published indexes before applying the legacy ordering rules. */
+export function mergePublishedManifest(target: CloudManifest, incoming: CloudManifest): void {
+  const known = new Map(target.versions.map(version => [version.id, version]));
+  const versions = incoming.versions.map(version => {
+    const previous = known.get(version.id);
+    if (!previous) return version;
+    if (conflictingBackupVersion(previous, version)) {
+      throw new CloudStorageError('Conflict',
+        `[E_CLOUD_MANIFEST_CONFLICT] 备份版本 ${version.id} 的云端清单不一致，已停止合并，请巡检云端仓库`,
+        { code: 'E_CLOUD_MANIFEST_CONFLICT' });
+    }
+    // Older clients omit recoveryKind. Do not lose a known restriction or
+    // restorable version just because the provider listed a legacy alias last.
+    return !version.recoveryKind && previous.recoveryKind
+      ? { ...version, recoveryKind: previous.recoveryKind } : version;
+  });
+  mergeManifest(target, { ...incoming, versions });
 }
 
 /** sync_manager.rs:416: union by id, newest first, latest = first. */

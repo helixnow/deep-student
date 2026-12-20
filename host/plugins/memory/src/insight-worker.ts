@@ -7,13 +7,13 @@
  * `repository/insight-projection.ts`, while notes/resources never use raw SQL.
  */
 import { nanoid } from 'nanoid';
-import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import type { TodoRepository } from '../../vfs-repos/api.ts';
 import {
-  completeWithConn, claimDueWithConn, failWithConn, recoverStaleLeasesWithConn,
+  completeWithConn, claimDueWithConn, failWithConn, hasCompletedProjection, recoverStaleLeasesWithConn,
 } from '../repository/insight-jobs.ts';
 import {
-  getInsightCard, listInsightRelations, recallFts, type InsightCard,
+  getInsightCard, isDeletedInsightCard, listInsightRelations, recallFts, type InsightCard,
 } from '../repository/insight-cards.ts';
 import { projectInsightCard, type InsightProjectionOwner } from '../repository/insight-projection.ts';
 
@@ -22,7 +22,7 @@ export type InsightTodoRepository = Pick<TodoRepository,
 
 export interface InsightWorkerOptions {
   readonly vfs: SqlExecutor;
-  readonly mistakes: SqlExecutor;
+  readonly mistakes: DatabaseHandle;
   readonly todos: InsightTodoRepository;
   readonly warn: (message: string) => void;
   readonly projectionOwner: () => InsightProjectionOwner;
@@ -60,7 +60,7 @@ function insightIdOf(payload: Record<string, unknown>, jobType: string): string 
 
 export class InsightJobWorker {
   private readonly vfs: SqlExecutor;
-  private readonly mistakes: SqlExecutor;
+  private readonly mistakes: DatabaseHandle;
   private readonly todos: InsightTodoRepository;
   private readonly warn: (message: string) => void;
   private readonly projectionOwner: () => InsightProjectionOwner;
@@ -282,7 +282,15 @@ export class InsightJobWorker {
   private executeSrsProjection(payloadJson: string): void {
     const payload = parsePayload(payloadJson);
     const insightId = insightIdOf(payload, 'srs_projection');
-    projectInsightCard(this.mistakes, getInsightCard(this.vfs, insightId), insightId,
-      this.projectionOwner);
+    const card = getInsightCard(this.vfs, insightId);
+    // A job can arrive before its source during a partial download. Only
+    // a positive tombstone authorizes hiding an existing learning record.
+    if (card === null && !isDeletedInsightCard(this.vfs, insightId)) {
+      throw new Error('尚未收到灵感卡，暂缓更新复习卡');
+    }
+    const allowCreate = card !== null && payload.refresh_only !== true && !hasCompletedProjection(this.vfs, insightId);
+    this.mistakes.transaction(tx => {
+      projectInsightCard(tx, card, insightId, this.projectionOwner, allowCreate);
+    }, { behavior: 'immediate' });
   }
 }

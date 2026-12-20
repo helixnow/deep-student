@@ -48,6 +48,25 @@ it('restore_rejects_legacy_incremental_manifest', () => {
   expect(() => validateForSlotRestore(manifest)).toThrow(INCREMENTAL_RESTORE_NOT_SUPPORTED_MESSAGE);
 });
 
+it.each([true, false, undefined])('does not promote an orphaned base to a full snapshot (flag %s)', async flag => {
+  const { host } = await setup();
+  const root = hostBackupRoot(host);
+  const manifest = fullManifest('dependent');
+  const dir = writeBackup(root, manifest, fullBackupFiles(manifest));
+  const path = join(dir, 'manifest.json');
+  writeFileSync(path, JSON.stringify({ ...manifest, is_incremental: flag, incremental_base: 'missing-middle' }));
+  expect(() => loadManifest(path)).toThrow(INCREMENTAL_RESTORE_NOT_SUPPORTED_MESSAGE);
+  expect(listBackups(root)[0]).toMatchObject({ is_incremental: true, incremental_base: 'missing-middle' });
+  expect(await host.invoke('data_governance_get_backup_list', {})).toMatchObject([{
+    backup_type: 'incremental', recovery_kind: 'partial_archive', restorable: false,
+  }]);
+  const checked = await host.invoke('data_governance_verify_backup_with_assets', { backupId: manifest.backup_id });
+  expect(checked).toMatchObject({ is_valid: false,
+    database_errors: expect.arrayContaining([expect.stringContaining(INCREMENTAL_RESTORE_NOT_SUPPORTED_MESSAGE)]) });
+  writeFileSync(path, JSON.stringify({ ...manifest, incremental_base: '' }));
+  expect(loadManifest(path).is_incremental).toBe(false);
+});
+
 it('legacy_incremental_listed_as_incremental_and_restore_rejected', () => {
   const root = mkdtempSync(join(tmpdir(), 'dstu-legacy-incr-'));
   const full = partialManifest('20260701_full', { files: {} });

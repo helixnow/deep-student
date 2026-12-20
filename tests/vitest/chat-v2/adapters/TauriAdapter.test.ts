@@ -296,21 +296,28 @@ describe('ChatV2TauriAdapter', () => {
         command === 'chat_v2_has_active_stream' ? false : 'assistant-msg-id',
       );
 
+      mockStore.inputValue = 'Hello, world!';
       await adapter.sendMessage('Hello, world!');
 
-      // Should call store.sendMessageWithIds (not sendMessage)
+      // The local turn owns the refs and draft captured before the first IPC.
+      expect(mockStore.sendMessageWithIds).toHaveBeenCalledTimes(1);
       expect(mockStore.sendMessageWithIds).toHaveBeenCalledWith(
         'Hello, world!',
         undefined,
-        expect.stringMatching(/^msg_/),  // userMessageId
-        expect.stringMatching(/^msg_/)   // assistantMessageId
+        expect.stringMatching(/^msg_/),
+        expect.stringMatching(/^msg_/),
+        [],
+        expect.objectContaining({ inputValue: 'Hello, world!', attachments: [], pendingContextRefs: [] }),
       );
 
-      // Should call backend
+      const [, , userMessageId, assistantMessageId] = vi.mocked(mockStore.sendMessageWithIds).mock.calls[0];
+      expect(userMessageId).not.toBe(assistantMessageId);
       expect(invoke).toHaveBeenCalledWith('chat_v2_send_message', {
         request: expect.objectContaining({
           sessionId: 'test-session-id',
           content: 'Hello, world!',
+          userMessageId,
+          assistantMessageId,
         }),
       });
     });

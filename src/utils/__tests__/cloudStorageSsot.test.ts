@@ -9,6 +9,9 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 import {
   checkConnection,
+  pendingCloudConfigForReview,
+  clearCloudConfigSsot,
+  clearEncryptionPassword,
   classifyEndpointNetworkContext,
   CLOUD_STORAGE_CONFIG_V2_STORAGE_KEY,
   CLOUD_STORAGE_LEGACY_STORAGE_KEY,
@@ -160,9 +163,9 @@ describe('cloud storage backend SSOT DTO', () => {
     }));
     invokeMock
       .mockResolvedValueOnce({ configured: false })
-      .mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce({
-        configured: true,
+        ok: true,
+        generation: 1,
         provider: 'ftp',
         root: 'coursework',
         config: {
@@ -181,10 +184,14 @@ describe('cloud storage backend SSOT DTO', () => {
 
     expect(invokeMock.mock.calls.map(([command]) => command)).toEqual([
       'cloud_config_ssot_get',
-      'secure_save_cloud_credentials',
-      'cloud_config_ssot_save',
+      'cloud_config_publish',
     ]);
     expect(invokeMock.mock.calls[1][1]).toEqual({
+      config: {
+        provider: 'ftp', root: 'coursework',
+        ftp: { host: 'localhost', port: 2121, username: 'student', useTls: false },
+      },
+      expected: {},
       credentials: {
         webdavPassword: undefined,
         s3SecretAccessKey: undefined,
@@ -195,7 +202,7 @@ describe('cloud storage backend SSOT DTO', () => {
       // 否则短口令会让整个云配置解析失败。
       encryptionPasswordIsPreexisting: true,
     });
-    expect(JSON.stringify(invokeMock.mock.calls[2][1])).not.toMatch(
+    expect(JSON.stringify(invokeMock.mock.calls[1][1].config)).not.toMatch(
       /ftp-migration-secret|encryption-migration-secret|password/i,
     );
     expect(storage.getItem(CLOUD_STORAGE_LEGACY_STORAGE_KEY)).toBeNull();
@@ -220,9 +227,9 @@ describe('cloud storage backend SSOT DTO', () => {
     }));
     invokeMock
       .mockResolvedValueOnce({ configured: false })
-      .mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce({
-        configured: true,
+        ok: true,
+        generation: 1,
         provider: 'webdav',
         root: 'coursework',
         config: {
@@ -235,10 +242,40 @@ describe('cloud storage backend SSOT DTO', () => {
     await expect(resolveCloudStorageConfig(storage)).resolves.not.toBeNull();
 
     const [command, payload] = invokeMock.mock.calls[1];
-    expect(command).toBe('secure_save_cloud_credentials');
+    expect(command).toBe('cloud_config_publish');
+    expect(payload.expected).toEqual({});
     expect(payload.credentials.encryptionPassword).toBe('short6');
     expect(payload.encryptionPasswordIsPreexisting).toBe(true);
     expect(storage.getItem(CLOUD_STORAGE_SSOT_MIGRATED_STORAGE_KEY)).toBe('1');
+  });
+
+  it('keeps legacy inputs intact when service validation rejects a one-time migration', async () => {
+    const storage = new MemoryStorage();
+    const original = JSON.stringify({
+      provider: 'webdav', webdav: { username: 'a', endpoint: 'https://first.example.test', password: 'original' },
+    });
+    storage.setItem(CLOUD_STORAGE_LEGACY_STORAGE_KEY, original);
+    invokeMock.mockResolvedValueOnce({ configured: false }).mockRejectedValueOnce({ code: 'E_CLOUD_CONFIG_INVALID' });
+    await expect(resolveCloudStorageConfig(storage)).rejects.toEqual({ code: 'E_CLOUD_CONFIG_INVALID' });
+    expect(storage.getItem(CLOUD_STORAGE_LEGACY_STORAGE_KEY)).toBe(original);
+    expect(storage.getItem(CLOUD_STORAGE_SSOT_MIGRATED_STORAGE_KEY)).toBeNull();
+    expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(['cloud_config_ssot_get', 'cloud_config_publish']);
+  });
+
+  it('uses the newer published account if another window wins the migration race', async () => {
+    const storage = new MemoryStorage();
+    storage.setItem(CLOUD_STORAGE_LEGACY_STORAGE_KEY, JSON.stringify({
+      provider: 'webdav', webdav: { endpoint: 'https://stale.example.test', username: 'a', password: 'old-key' },
+    }));
+    const current = { provider: 'webdav', webdav: { endpoint: 'https://current.example.test', username: 'b' } };
+    invokeMock.mockResolvedValueOnce({ configured: false })
+      .mockRejectedValueOnce({ code: 'E_CLOUD_CONFIG_TARGET_CHANGED' })
+      .mockResolvedValueOnce({ configured: true, config: current });
+    await expect(resolveCloudStorageConfig(storage)).resolves.toMatchObject(current);
+    expect(JSON.parse(storage.getItem(CLOUD_STORAGE_CONFIG_V2_STORAGE_KEY)!)).toEqual(current);
+    expect(invokeMock.mock.calls.map(([name]) => name)).toEqual([
+      'cloud_config_ssot_get', 'cloud_config_publish', 'cloud_config_ssot_get',
+    ]);
   });
 
   it('does not resurrect a stale cache after a completed SSOT migration', async () => {
@@ -379,6 +416,36 @@ describe('cloud storage backend SSOT DTO', () => {
     expect(resolved?.allowInsecure).toBe(true);
   });
 
+  it('previews only public fields without rewriting uncommitted v2 credentials', () => {
+    const before = JSON.stringify({
+      provider: 'webdav', webdav: { endpoint: 'https://dav.example.test', username: 'abc', password: 'legacy-pass' },
+      encryptionPassword: 'legacy-archive',
+    });
+    localStorage.setItem(CLOUD_STORAGE_CONFIG_V2_STORAGE_KEY, before);
+    try {
+      const preview = loadStoredCloudStorageConfigSafe();
+      expect(preview?.webdav?.username).toBe('abc');
+      expect(JSON.stringify(preview)).not.toContain('legacy-');
+      expect(pendingCloudConfigForReview()).toEqual(preview);
+      expect(localStorage.getItem(CLOUD_STORAGE_CONFIG_V2_STORAGE_KEY)).toBe(before);
+    } finally {
+      localStorage.removeItem(CLOUD_STORAGE_CONFIG_V2_STORAGE_KEY);
+    }
+  });
+
+  it('sends only public fields and the displayed generation when confirming a destructive action', async () => {
+    const config: CloudStorageConfig = {
+      provider: 'webdav', webdav: { endpoint: 'https://dav.example.test', username: 'abc', password: 'hide-me' },
+      encryptionPassword: 'hide-this-too',
+    };
+    await clearCloudConfigSsot({ config, generation: 7 });
+    await clearEncryptionPassword({ config, generation: 7 });
+    for (const command of ['cloud_config_ssot_clear', 'secure_clear_cloud_encryption_password']) {
+      expect(invokeMock).toHaveBeenCalledWith(command, { expected: { config: toSafeCloudStorageConfig(config), generation: 7 } });
+    }
+    expect(JSON.stringify(invokeMock.mock.calls)).not.toContain('hide-');
+  });
+
   it('RF-W09-cloud-config-allow-insecure-wire-key: a cached config is read in either spelling and rewritten with the backend allow_insecure only', () => {
     const stored = (value: Record<string, unknown>) => {
       localStorage.setItem(CLOUD_STORAGE_CONFIG_V2_STORAGE_KEY, JSON.stringify(value));
@@ -430,6 +497,7 @@ describe('cloud storage backend SSOT DTO', () => {
       const resolved = await resolveCloudStorageConfig(storage);
 
       expect(invokeMock.mock.calls[1]).toEqual(['cloud_config_ssot_save', {
+        expected: {},
         config: {
           provider: 'webdav',
           webdav: { endpoint: 'http://192.168.1.10/dav', username: 'u' },

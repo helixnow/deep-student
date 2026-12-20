@@ -559,6 +559,8 @@ function insertIntoNativeTextControl(
 
 class VoiceInputTargetRegistry {
   private readonly targets = new Map<string, VoiceInputTarget>();
+  // 同一编辑器在录音前后须返回同一目标，不同编辑器可能共享通用 id。
+  private readonly domTargets = new WeakMap<HTMLElement, VoiceInputTarget>();
   private activeTargetId: string | null = null;
   private lastFocusedDomTarget: HTMLElement | null = null;
   private lastFocusKind: 'registered' | 'dom' = 'registered';
@@ -646,7 +648,9 @@ class VoiceInputTargetRegistry {
   }
 
   private buildDynamicDomTarget(element: HTMLElement): VoiceInputTarget {
-    return {
+    const existing = this.domTargets.get(element);
+    if (existing) return existing;
+    const target: VoiceInputTarget = {
       id: element.classList.contains('ProseMirror')
         ? 'prosemirror-active-editor'
         : 'dom-active-editable',
@@ -658,6 +662,8 @@ class VoiceInputTargetRegistry {
         return insertTranscriptIntoEditable(element, text, mode);
       },
     };
+    this.domTargets.set(element, target);
+    return target;
   }
 
   registerTarget(target: VoiceInputTarget): void {

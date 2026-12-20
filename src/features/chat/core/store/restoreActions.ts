@@ -23,12 +23,12 @@ import {
 import { revokeAttachmentBlobUrls } from './attachmentBlobUtils';
 import { resetTransientRuntimes } from './transientRuntimeRegistry';
 import { parsePendingContextRefsJson } from './pendingContextRefsParser';
-import { normalizeRestoredComposerState } from './composerStateMigration';
+import { normalizeRestoredComposerState, resolveDraftFile, restoreDraftFiles } from './composerStateMigration';
 // Builtin tool & skill ID catalog kept in sync via restoreActions.builtinToolCatalog.test.ts
 // so cold-start session restoration does not eagerly bundle 380KB+ of skill prompt definitions.
 
 export type SessionRestoreBaseline = RestoreIdentityBaseline & Partial<
-  Pick<ChatStoreState, 'messageMap' | 'blocks' | 'inputValue'>
+  Pick<ChatStoreState, 'messageMap' | 'blocks' | 'inputValue' | 'pendingContextRefs'>
 >;
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
@@ -1165,11 +1165,11 @@ export function createRestoreActions(
           // 避免清空 attachments 导致上传完成回调判定附件已删除并丢弃图片 ContextRef。
           // 过滤掉 status === 'error' 的失败附件，防止重载后复活永久 "Failed" chip。
           const liveNonErrorAttachments = Array.isArray(liveState.attachments)
-            ? liveState.attachments.filter((att) => att.status !== 'error')
+            ? liveState.attachments.filter((att) => att.status !== 'error'
+              && !(att.status === 'pending' && att.id === `draft-${att.resourceId}`))
             : [];
           const preserveLiveAttachments =
             liveState.sessionId === session.id
-            && !liveStateAdvanced
             && liveNonErrorAttachments.length > 0;
           // 🔧 P1 内存泄漏修复：跨会话恢复置空 attachments 前先释放 blob: 预览 URL
           if (!preserveLiveAttachments) {
@@ -1214,9 +1214,17 @@ export function createRestoreActions(
               (ref) => !pendingContextRefs.some((restored) => restored.resourceId === ref.resourceId),
             )
             : [];
-          const resolvedPendingContextRefs = unsavedLiveRefs.length > 0
-            ? [...pendingContextRefs, ...unsavedLiveRefs]
-            : pendingContextRefs;
+          // A re-load racing a send or an explicit removal must not resurrect the old refs.
+          const useLiveRefs = liveState.sessionId === session.id && (
+            (liveState.isDataLoaded && liveState.pendingContextRefsDirty)
+            || (baseline?.pendingContextRefs !== undefined
+              && liveState.pendingContextRefs !== baseline.pendingContextRefs
+              && (liveState.isDataLoaded || liveStateAdvanced))
+          );
+          const resolvedPendingContextRefs = useLiveRefs
+            ? liveState.pendingContextRefs
+            : [...pendingContextRefs, ...unsavedLiveRefs];
+          const draftFiles = restoreDraftFiles(resolvedPendingContextRefs, preserveLiveAttachments ? liveNonErrorAttachments : []);
 
           set({
             sessionId: session.id,
@@ -1258,10 +1266,10 @@ export function createRestoreActions(
             modeState,
             inputValue: resolvedInputValue,
             inputValueDirty: hasUnsavedLiveInput,
-            attachments: preserveLiveAttachments ? liveNonErrorAttachments : [],
+            attachments: draftFiles.attachments,
             panelStates,
             pendingContextRefs: resolvedPendingContextRefs,
-            pendingContextRefsDirty: unsavedLiveRefs.length > 0,
+            pendingContextRefsDirty: useLiveRefs ? liveState.pendingContextRefsDirty : unsavedLiveRefs.length > 0,
             // 从安全解析的结果恢复（支持多选）
             activeSkillIds: restoredActiveSkillIds,
             skillStateJson: restoredSkillStateJson,
@@ -1421,31 +1429,51 @@ export function createRestoreActions(
                 // ★ 性能：exists 校验原为逐个 await 的串行 IPC（N 个引用 = N 次
                 // 往返排队）；改为 Promise.all 并行发出，总时延 ≈ 单次最慢往返。
                 // 单个校验失败仍保留引用（宁可多保留，避免丢失用户数据）。
+                const resolvedFiles = new Map<ChatStoreState['attachments'][number], ChatStoreState['attachments'][number]>();
                 const validationResults = await Promise.all(
                   currentRefsForValidation.map(async (ref) => {
                     try {
+                      const file = draftFiles.loading.get(ref);
+                      if (file) {
+                        // A single lookup supplies both existence and the real media processing source.
+                        const resource = await resourceStoreApi.get(ref.resourceId);
+                        if (!resource) return ref;
+                        if (!isRestoreStale() && getState().attachments.includes(file)) {
+                          resolvedFiles.set(file, await resolveDraftFile(file, resource));
+                        }
+                        return null;
+                      }
                       const exists = await resourceStoreApi.exists(ref.resourceId);
-                      return exists ? null : ref.resourceId;
+                      return exists ? null : ref;
                     } catch {
                       // 验证失败时保留引用（宁可多保留，避免丢失用户数据）
                       return null;
                     }
                   }),
                 );
-                const invalidRefs = validationResults.filter(
-                  (resourceId): resourceId is string => resourceId !== null,
-                );
+                const invalidRefs = new Set(validationResults.filter((ref) => ref !== null));
 
-                if (invalidRefs.length > 0 && !isRestoreStale()) {
-                  // 🔧 P1: 写回时基于最新 state 只剔除已确认无效的引用，
-                  // 保留验证窗口期内用户新增的引用；不强制复位 dirty
-                  const invalidIdSet = new Set(invalidRefs);
-                  const latestRefs = getState().pendingContextRefs;
-                  const filteredRefs = latestRefs.filter((ref) => !invalidIdSet.has(ref.resourceId));
-                  if (filteredRefs.length !== latestRefs.length) {
-                    console.warn('[ChatStore] Removing invalid refs:', latestRefs.length - filteredRefs.length);
-                    set({ pendingContextRefs: filteredRefs });
-                    showGlobalNotification('warning', i18n.t('chatV2:chat.context_invalid_removed', { count: latestRefs.length - filteredRefs.length }));
+                if ((invalidRefs.size || draftFiles.loading.size) && !isRestoreStale()) {
+                  // Only replace the original placeholders. A removal or a replacement with the
+                  // same resource ID while loading belongs to the user, not this restore.
+                  const latest = getState();
+                  const removed = latest.pendingContextRefs.filter((ref) => invalidRefs.has(ref));
+                  const loading = new Set(draftFiles.loading.values());
+                  const attachments = latest.attachments.flatMap((file) => {
+                    if (!loading.has(file)) return [file];
+                    const resolved = resolvedFiles.get(file);
+                    // On lookup failure keep the ref as a removable chip, never a stuck upload.
+                    return resolved ? [resolved] : [];
+                  });
+                  if (removed.length || attachments.some((file, i) => file !== latest.attachments[i])
+                    || attachments.length !== latest.attachments.length) {
+                    set({
+                      attachments,
+                      ...(removed.length && { pendingContextRefs: latest.pendingContextRefs.filter((ref) => !invalidRefs.has(ref)) }),
+                    });
+                  }
+                  if (removed.length) {
+                    showGlobalNotification('warning', i18n.t('chatV2:chat.context_invalid_removed', { count: removed.length }));
                   }
                 }
               }

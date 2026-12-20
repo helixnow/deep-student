@@ -23,6 +23,7 @@ interface FakeHostInstance {
 
 const hostMock = vi.hoisted(() => ({
   instances: [] as FakeHostInstance[],
+  ready: true,
   manifest: [] as Array<{ id: string; file: string; version?: string }>,
   manifestV2: { version: 2, plugins: [] as Array<{ id: string; origin: string; file: string; version?: string }> },
   degraded: [] as unknown[],
@@ -100,7 +101,7 @@ vi.mock('../../host/kernel/connection.ts', () => ({
     });
 
     return {
-      ready: Promise.resolve(true),
+      ready: Promise.resolve(hostMock.ready),
       shutdown,
     };
   },
@@ -187,6 +188,7 @@ describe('WebUI ds-plugin protocol & plugin:process|restart', () => {
 
   afterEach(async () => {
     hostMock.instances.length = 0;
+    hostMock.ready = true;
     hostMock.manifest = [];
     hostMock.manifestV2 = { version: 2, plugins: [] };
     hostMock.degraded = [];
@@ -231,6 +233,21 @@ describe('WebUI ds-plugin protocol & plugin:process|restart', () => {
     const cookie = setCookie!.split(';')[0]!;
     return { server, appDataDir, origin, cookie };
   }
+
+  it('rejects old tab writes even if the replacement Host fails during startup', async () => {
+    const { server } = await bootServer();
+    const ws = new MemoryWsConnection();
+    server.gateway.attachWebSocket(ws);
+    hostMock.ready = false;
+    await server.gateway.setSafeMode(!server.gateway.isSafeMode());
+    expect(hostMock.instances).toHaveLength(2);
+    ws.receive({
+      type: 'invoke', cmd: 'save_setting', callback: 420, error: 421, headers: {},
+      payload: { contentType: 'application/json', data: JSON.stringify({ key: 'test', value: 'stale' }) },
+    });
+    expect(ws.sent.at(-1)).toMatchObject({ type: 'result', callbackId: 421, otherId: 420 });
+    expect(hostMock.instances[1]!.invokes.some(({ cmd }) => cmd === 'save_setting')).toBe(false);
+  });
 
   it('serves verified ds-plugin modules over /api/protocol/ds-plugin and enforces lock + traversal checks', async () => {
     const { appDataDir, origin, cookie } = await bootServer();
@@ -379,6 +396,21 @@ describe('WebUI ds-plugin protocol & plugin:process|restart', () => {
       return eventsToWatch.every((e) => names.includes(e)) ? names : undefined;
     });
     expect(emittedEvents).toEqual(expect.arrayContaining(eventsToWatch));
+
+    // A suspended second page may still issue a queued save on the old
+    // connection before it sees the reload. Only a fresh tab may write.
+    const save = {
+      type: 'invoke' as const, cmd: 'save_setting', callback: 510, error: 511, headers: {},
+      payload: { contentType: 'application/json' as const, data: JSON.stringify({ key: 'test', value: 'new' }) },
+    };
+    ws.receive(save);
+    expect(ws.sent.at(-1)).toMatchObject({ type: 'result', callbackId: 511, otherId: 510 });
+    expect(secondHost.invokes.some(({ cmd }) => cmd === save.cmd)).toBe(false);
+    const fresh = new MemoryWsConnection();
+    server.gateway.attachWebSocket(fresh);
+    fresh.receive(save);
+    await waitFor(() => fresh.sent.find((m) => m.type === 'result' && m.callbackId === 510));
+    expect(secondHost.invokes.filter(({ cmd }) => cmd === save.cmd)).toHaveLength(1);
 
     // Also verify Host-initiated process:restart shell-request succeeds without unknown shell op
     secondHost.sendShellRequest('shell-restart-1', 'process:restart');

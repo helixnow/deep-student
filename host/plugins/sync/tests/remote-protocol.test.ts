@@ -322,6 +322,57 @@ it('fresh_device_cursor_zero_is_not_a_prune_gap', () => {
   expect(missingSequenceIsProven(6n, 7n, 5n)).toBe(true);
 });
 
+it('accepts only known backward-compatible versions and still blocks old clients and unrelated migrations', async () => {
+  const state = (schema_version: number) => ({ schema_version, data_version: 0, checksum: 'same' });
+  const previous = { mistakes: state(20261201), chat_v2: state(20261201), vfs: state(20261129) };
+  const current = { mistakes: state(20261219), chat_v2: state(20261202), vfs: state(20261202) };
+  const cloud = new Cloud();
+  cloud.seed(INSTANCE_KEY, { instance_id: 'history' });
+  cloud.seed(FORMAT_KEY, { format_version: 4, min_client: 4 });
+  cloud.seed(deviceManifestKey('writer'), { ...createManifest('writer', previous), published_max_seq: 1 });
+  const key = shard(cloud, 1);
+  cloud.seed(key, { total_count: 1, device_id: 'writer', source_seq: 1, format_version: 3, changes: [{
+    database_name: 'mistakes', table_name: 'fsrs_review_logs', record_id: 'old-review', operation: 'Insert',
+    data: { id: 'old-review', rating: 3 }, changed_at: '2026-11-30T00:00:00Z',
+  }] });
+  const local = createManifest('reader', current);
+  const [, downloaded] = await service.executeDownload(cloud.storage(), local, 'KeepLatest', options);
+  expect(downloaded.changes).toMatchObject([{ table_name: 'fsrs_review_logs', record_id: 'old-review' }]);
+  cloud.seed(deviceManifestKey('writer'), { ...createManifest('writer', current), published_max_seq: 1 });
+  await expect(service.executeDownload(cloud.storage(), createManifest('reader', previous), 'KeepLatest', options))
+    .rejects.toThrow('升级当前客户端');
+  cloud.seed(deviceManifestKey('writer'), { ...createManifest('writer', { ...previous, mistakes: state(20261130) }), published_max_seq: 1 });
+  await expect(service.executeDownload(cloud.storage(), local, 'KeepLatest', options)).rejects.toThrow('mistakes (local=20261219, cloud=20261130)');
+  cloud.seed(deviceManifestKey('newest'), createManifest('newest', current));
+  await expect(service.executeDownload(cloud.storage(), local, 'KeepLatest', options)).rejects.toThrow('mistakes (local=20261219, cloud=20261130)');
+});
+
+it('never commits the previous cloud instance cursor to a rebuilt instance', async () => {
+  const cloud = new Cloud();
+  cloud.seed(INSTANCE_KEY, { instance_id: 'old-download' });
+  cloud.seed(FORMAT_KEY, { format_version: 4, min_client: 4 });
+  peer(cloud, 'writer', 4, 1);
+  const key = shard(cloud, 1);
+  const seed = (id: string) => cloud.seed(key, { device_id: 'writer', total_count: 1, changes: [{
+    table_name: 'notes', record_id: id, operation: 'Insert', data: { id }, changed_at: '2026-01-01T00:00:00Z',
+  }] });
+  seed('old-note');
+  const result = await service.downloadChanges(cloud.storage(), 0n, null, options);
+  expect(result.changes[0]!.record_id).toBe('old-note');
+  cloud.seed(INSTANCE_KEY, { instance_id: 'new-download' });
+  seed('new-note');
+  await expect(service.commitDownloadProgress(cloud.storage(), result, options)).rejects.toThrow('云端实例已更换或丢失');
+  expect((await service.downloadChanges(cloud.storage(), 0n, null, options)).changes[0]!.record_id).toBe('new-note');
+});
+
+it('does not replace damaged instance identity during download', async () => {
+  const cloud = new Cloud();
+  cloud.seed(INSTANCE_KEY, {});
+  cloud.seed(FORMAT_KEY, { format_version: 4, min_client: 4 });
+  await expect(service.downloadChanges(cloud.storage(), 0n, null, options)).rejects.toThrow('远端实例标识缺少 instance_id');
+  expect(cloud.writes).toEqual([]);
+});
+
 it('schema_error_reports_only_real_mismatches_in_stable_order', () => {
   const state = (schema: number, version: number, checksum: string) => ({ schema_version: schema, data_version: version, checksum });
   const local = createManifest('old', { chat_v2: state(20260910, 100, 'local'), vfs: state(20261006, 100, 'vfs'), mistakes: state(20261005, 100, 'mistakes') });
@@ -330,8 +381,20 @@ it('schema_error_reports_only_real_mismatches_in_stable_order', () => {
   expect(error.message).not.toContain('chat_v2');
   expect(error.message).toContain('vfs (local=20261006, cloud=20261023)');
   expect(error.message).toContain('升级当前客户端');
+  expect(error.message).toContain('[E_SYNC_SCHEMA_LOCAL_OLDER]');
+  expect(error.message).not.toContain('已阻止上传');
   expect(error.mismatches.map(item => item.database_name)).toEqual(['mistakes', 'vfs']);
   expect(schemaMismatchError(detectConflicts(cloud, local))!.message).toContain('升级其他设备');
+  expect(schemaMismatchError(detectConflicts(cloud, local))!.message).toContain('[E_SYNC_SCHEMA_REMOTE_OLDER]');
+  const mixed = createManifest('other', {
+    vfs: state(20261023, 101, 'vfs'), mistakes: state(20261003, 99, 'mistakes'),
+  });
+  const both = schemaMismatchError(detectConflicts(local, mixed))!;
+  expect(both.message).toContain('[E_SYNC_SCHEMA_MIXED]');
+  expect(both.mismatches).toEqual([
+    { database_name: 'mistakes', local: 20261005, cloud: 20261003 },
+    { database_name: 'vfs', local: 20261006, cloud: 20261023 },
+  ]);
 });
 
 it('rebuilt_cloud_ignores_stale_database_versions_and_old_instance_cursors', async () => {
@@ -386,6 +449,23 @@ it('decodes real zstd and verifies v4 operation identity without acknowledging',
   expect((await service.downloadChanges(cloud.storage(), 0n, null, options)).cursor_advancements.get('writer')).toBe(1n);
   cloud.seed(key, { ...payload, operation_id: 'operation' });
   await expect(service.downloadChanges(cloud.storage(), 0n, null, options)).rejects.toThrow('v4 变更分片 operation_id/format 与路径不一致');
+});
+
+it('does not acknowledge a listed legacy object that became unavailable during the pull', async () => {
+  const cloud = new Cloud();
+  const key = 'data_governance/changes/peer/1707500000.json';
+  cloud.seed(key, { device_id: 'peer', changes: [], total_count: 0 });
+  const get = cloud.get.bind(cloud);
+  cloud.get = candidate => candidate === key ? Promise.resolve(null) : get(candidate);
+  await expect(service.downloadChanges(cloud.storage(), 0n, null, options)).rejects.toThrow('legacy 云端变更文件缺失');
+});
+
+it.each([{ total_count: 1 }, { format_version: 5 }])('rejects an incomplete or unsupported change payload before acknowledgement (%j)', async fields => {
+  const cloud = new Cloud();
+  peer(cloud, 'writer', 4, 1);
+  const key = shard(cloud, 1);
+  cloud.seed(key, { device_id: 'writer', total_count: 0, changes: [], ...fields });
+  await expect(service.downloadChanges(cloud.storage(), 0n, null, options)).rejects.toThrow('已停在安全点');
 });
 
 it('test_version_space_compatibility_seconds', async () => {

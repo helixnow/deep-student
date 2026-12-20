@@ -64,8 +64,11 @@ const MobileSyncConflictBadge: React.FC<{ count: number }> = ({ count }) => {
       className="shrink-0 gap-1 rounded-full border-warning/45 bg-warning/15 px-2.5 text-xs font-medium text-warning hover:bg-warning/25"
     >
       <Warning size={14} weight="fill" className="shrink-0" aria-hidden="true" />
-      <span className="tabular-nums">
+      <span className="tabular-nums max-[420px]:hidden">
         {t('data:governance.unresolved_conflicts_badge', { count })}
+      </span>
+      <span aria-hidden="true" className="hidden tabular-nums max-[420px]:inline">
+        {count > 99 ? '99+' : count}
       </span>
     </DsButton>
   );

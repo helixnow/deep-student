@@ -33,6 +33,15 @@ interface VendorModelFetcherProps {
   onAddModels: (vendor: VendorConfig, models: VendorModelAddPayload[]) => Promise<void>;
 }
 
+function ModelIdentity({ model }: { model: FetchedModel }) {
+  return (
+    <span className="min-w-0 flex-1 text-left whitespace-normal [overflow-wrap:anywhere]">
+      {model.label && model.label !== model.id && <span className="block">{model.label}</span>}
+      <span className="block font-mono">{model.id}</span>
+    </span>
+  );
+}
+
 export const VendorModelFetcher: React.FC<VendorModelFetcherProps> = ({
   vendor,
   existingModelIds,
@@ -233,34 +242,51 @@ export const VendorModelFetcher: React.FC<VendorModelFetcherProps> = ({
     return new Date(ts).toLocaleString();
   };
 
+  const setupHint = !hasBaseUrl
+    ? t('settings:vendor_model_fetcher.need_base_url')
+    : !hasApiKey ? t('settings:vendor_model_fetcher.need_api_key') : null;
+
   return (
     <div className="overflow-hidden rounded-lg border border-border/50 bg-muted/10">
-      {/* 头部：搜索框 + 获取按钮 */}
-      <div className="flex items-center gap-2 px-3 py-2.5 border-b border-border/30">
-        <div className="relative flex-1 min-w-0">
-          <MagnifyingGlass className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
-          <Input
-            type="search"
-            value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
-            placeholder={models.length > 0
-              ? t('settings:vendor_model_fetcher.search_placeholder')
-              : t('settings:vendor_model_fetcher.search_placeholder_empty')
-            }
-            className="pl-8 h-7 text-xs border-0 bg-transparent focus-visible:ring-0 focus-visible:ring-offset-0 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-lg"
-            disabled={models.length === 0}
-          />
-        </div>
-        <DsButton
-          variant="outline"
-          size="sm"
-          onClick={() => fetchModels(true)}
-          disabled={loading || !hasApiKey || !hasBaseUrl}
-          className="shrink-0"
-        >
-          {loading ? <Spinner className="h-3.5 w-3.5 animate-spin" /> : <DownloadSimple className="h-3.5 w-3.5" />}
-          {loading ? t('settings:vendor_model_fetcher.fetching') : t('settings:vendor_model_fetcher.fetch_button')}
-        </DsButton>
+      <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
+        {models.length > 0 && (
+          <div className="relative min-w-0 flex-[1_1_10rem]">
+            <MagnifyingGlass className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+            <Input
+              type="search"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              placeholder={t('settings:vendor_model_fetcher.search_placeholder')}
+              aria-label={t('settings:vendor_model_fetcher.search_placeholder')}
+              className="pl-8 h-7 text-xs border-0 bg-transparent [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-lg"
+            />
+          </div>
+        )}
+        {setupHint ? (
+          <p className="text-xs text-muted-foreground">{setupHint}</p>
+        ) : (
+          <>
+            {models.length === 0 && !fetchError && (
+              <p className="min-w-0 flex-[1_1_10rem] text-xs text-muted-foreground">
+                {lastFetchTime
+                  ? t('settings:vendor_model_fetcher.empty_result')
+                  : t('settings:vendor_model_fetcher.click_fetch')}
+              </p>
+            )}
+            <DsButton
+              variant="outline"
+              size="sm"
+              onClick={() => fetchModels(true)}
+              disabled={loading}
+              className="shrink-0"
+            >
+              {loading ? <Spinner className="h-3.5 w-3.5 animate-spin" /> : <DownloadSimple className="h-3.5 w-3.5" />}
+              {loading
+                ? t('settings:vendor_model_fetcher.fetching')
+                : t(models.length ? 'settings:vendor_model_fetcher.refresh' : 'settings:vendor_model_fetcher.fetch_button')}
+            </DsButton>
+          </>
+        )}
       </div>
 
       {fetchError && (
@@ -274,11 +300,11 @@ export const VendorModelFetcher: React.FC<VendorModelFetcherProps> = ({
       )}
 
       {/* 模型列表 */}
-      {models.length > 0 ? (
+      {models.length > 0 && (
         <>
           {/* 工具栏：计数 + 全部添加 */}
-          <div className="flex items-center justify-between px-3 py-1.5 border-b border-border/20 bg-muted/20">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-y border-border/20 bg-muted/20">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                 <Stack className="h-3 w-3" aria-hidden="true" />
                 {t('settings:vendor_model_fetcher.model_count', { count: models.length })}
@@ -346,7 +372,7 @@ export const VendorModelFetcher: React.FC<VendorModelFetcherProps> = ({
                       )}
                     >
                       <ProviderIcon modelId={m.id} size={16} showTooltip={false} variant="color" style={{ opacity: 0.7 }} />
-                      <span className="truncate font-mono flex-1 min-w-0">{m.label}</span>
+                      <ModelIdentity model={m} />
                       <span className="shrink-0 text-muted-foreground/50 group-hover:text-primary">
                         {addingId === m.id
                           ? <Spinner className="h-3.5 w-3.5 animate-spin" />
@@ -397,7 +423,7 @@ export const VendorModelFetcher: React.FC<VendorModelFetcherProps> = ({
                       {existingModelsInList.map(m => (
                         <div
                           key={m.id}
-                          className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-muted-foreground/40"
+                          className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-muted-foreground"
                         >
                           <ProviderIcon
                             modelId={m.id}
@@ -406,8 +432,8 @@ export const VendorModelFetcher: React.FC<VendorModelFetcherProps> = ({
                             variant="color"
                             style={{ filter: 'grayscale(1)', opacity: 0.3 }}
                           />
-                          <span className="truncate font-mono flex-1 min-w-0">{m.label}</span>
-                          <Check className="h-3.5 w-3.5 text-success/50 shrink-0" />
+                          <ModelIdentity model={m} />
+                          <Check className="h-3.5 w-3.5 text-success shrink-0" />
                         </div>
                       ))}
                     </div>
@@ -424,15 +450,7 @@ export const VendorModelFetcher: React.FC<VendorModelFetcherProps> = ({
             </div>
           </CustomScrollArea>
         </>
-      ) : !loading ? (
-        /* 空状态：未获取 */
-        <div className="px-3 py-6 text-center text-xs text-muted-foreground">
-          {hasApiKey && hasBaseUrl
-            ? t('settings:vendor_model_fetcher.click_fetch')
-            : t('settings:vendor_model_fetcher.need_config')
-          }
-        </div>
-      ) : null}
+      )}
     </div>
   );
 };

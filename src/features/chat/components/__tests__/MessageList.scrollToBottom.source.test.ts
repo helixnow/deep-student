@@ -130,10 +130,11 @@ describe('MessageList scroll-to-bottom source contract', () => {
 
   it('loads older windows before reporting an off-window message as missing', () => {
     expect(source).toContain('while (index < 0 && state.hasMoreHistory) {');
-    expect(source).toContain('await state.loadEarlierMessages();');
+    expect(source).toContain('await state.loadEarlierMessages({ waitForPending: true });');
     expect(source).toContain("const orderProgressed = order.length !== previousOrder.length");
     expect(source).toContain('const paginationProgressed = state.hasMoreHistory !== previousHasMoreHistory;');
-    expect(source).toContain('if (!orderProgressed && !paginationProgressed) break;');
+    expect(source).toContain("if (!orderProgressed && !paginationProgressed) return { status: 'view_not_ready' };");
+    expect(source).toContain("if (index < 0) return { status: 'message_not_found' };");
     expect(source).not.toMatch(/for \(let page[^)]*<\s*\d+/);
   });
 

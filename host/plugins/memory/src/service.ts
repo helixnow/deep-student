@@ -22,8 +22,9 @@ import {
 export type { LearnerProfileApplyOutcome, ProfileUpdateOptions } from './profile-store.ts';
 import type { HardRuleUpsertInput, HardRulesDocument, MemoryHardRule } from './hard-rules.ts';
 import { InsightJobWorker } from './insight-worker.ts';
+import { projectInsightCard, type InsightProjectionCard } from '../repository/insight-projection.ts';
 import { queryAuditLogs, insertAuditLog, type AuditEntryInput } from '../repository/audit.ts';
-import { createInsightJobQueue } from '../repository/insight-jobs.ts';
+import { completeNewRefreshWithConn, createInsightJobQueue } from '../repository/insight-jobs.ts';
 import {
   addItemToFolder, buildFolderPath, createFolder, createNote, deleteNoteWithFolderItem,
   filterAliveNoteIds, findNoteByTitle, recordInjectionPresenceNotes, recordUsedNotes, folderExists, getFolder, getFolderIdsRecursive,
@@ -668,6 +669,22 @@ export class MemoryServiceImpl extends Service implements MemoryService {
     signal: AbortSignal | null = null,
     scopeOverride?: MemoryOperationScope | null): Promise<MemorySearchResult[]> {
     return this.searchStore.searchForPurpose(query, topK, purpose, signal, scopeOverride);
+  }
+
+  /** The source and its durable job have already committed. Settle only
+   * this correction before an older worker can interpret it as a first
+   * confirmation. A deletion keeps its cleanup job for other devices. */
+  refreshInsightProjection(insightId: string, card: InsightProjectionCard | null, refreshJobId: string | null): void {
+    const owner = this.rootService.insightProjectionOwner;
+    if (!owner) return;
+    try {
+      this.hostCtx.storage.database('mistakes').transaction(tx => {
+        projectInsightCard(tx, card, insightId, () => owner, false);
+      }, { behavior: 'immediate' });
+      if (refreshJobId) completeNewRefreshWithConn(this.hostCtx.storage.database('vfs'), refreshJobId);
+    } catch (error) {
+      this.warn(`[InsightJobs] deferred projection refresh for ${insightId}: ${String(error)}`);
+    }
   }
 
   /** Rust `insight_run_jobs`: drive one consolidation batch on the current databases. */

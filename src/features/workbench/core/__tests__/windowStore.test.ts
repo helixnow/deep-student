@@ -543,6 +543,31 @@ describe('windowStore — hydrate 与 desktopSize', () => {
     expect(store().windows[tiledId].frame).toEqual(tiledFrameBefore);
   });
 
+  it.each(['floating', 'maximized', 'tiled-right'] as const)('桌面缩窄时只将原本可见的 %s 窗口或其还原位置向左挪到右边界', (mode) => {
+    resetWindowStoreForTests({ w: 1440, h: 900 });
+    const id = store().openWindow({ typeId: 'test-big' });
+    const frame = store().windows[id].frame;
+    expect(frame).toMatchObject({ x: 48, w: 1080 });
+    store().setDisplayMode(id, mode);
+
+    store().setDesktopSize({ w: 1100, h: 900 });
+    const expected = { ...frame, x: 20 };
+    if (mode !== 'floating') {
+      expect(store().windows[id].frame).toEqual(frame);
+      expect(store().windows[id].restoreFrame).toEqual(expected);
+      store().setDisplayMode(id, 'floating');
+    }
+    expect(store().windows[id].frame).toEqual(expected);
+  });
+
+  it('桌面缩窄仍保留用户原先半停放在右侧的窗口位置', () => {
+    resetWindowStoreForTests({ w: 1440, h: 900 });
+    const initialFrame = { x: 410, y: 48, w: 1080, h: 720 };
+    const id = store().openWindow({ typeId: 'test-big', initialFrame });
+    store().setDesktopSize({ w: 1100, h: 900 });
+    expect(store().windows[id].frame).toEqual(initialFrame);
+  });
+
   it('desktopSize 缩小时比桌面还大的 floating 窗同步收缩适配（内容不再被截断）', () => {
     // 桌面 1600x1200 时摆下的浮窗；原生窗口随后缩到 800x600
     const floatId = store().openWindow({

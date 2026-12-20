@@ -550,6 +550,11 @@
             "$ref": "#/$defs/ModelAssignments__De"
           },
           "optional": false
+        },
+        {
+          "key": "resumeVendor",
+          "optional": true,
+          "schema": { "$ref": "#/$defs/ByokResumeVendor" }
         }
       ],
       "injected": [
@@ -586,6 +591,11 @@
             }
           },
           "optional": false
+        },
+        {
+          "key": "resumeVendor",
+          "optional": true,
+          "schema": { "$ref": "#/$defs/ByokResumeVendor" }
         }
       ],
       "injected": [
@@ -2653,6 +2663,16 @@
     }
   ],
   "$defs": {
+    "ByokResumeVendor": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "baseUrl": { "type": "string" },
+        "apiKey": { "type": "string" }
+      },
+      "required": ["id", "baseUrl", "apiKey"],
+      "additionalProperties": false
+    },
     "ApiConfig": {
       "type": "object",
       "properties": {

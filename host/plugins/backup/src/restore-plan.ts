@@ -2,12 +2,14 @@
  * `backup/restore_plan.rs`：DomainRestorePlan 消费、隔离待信任域与未消费断言。
  */
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { sanitizeWebviewSettings } from './portable-settings.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { Connection } from '../../../platform/storage/connection.ts';
 import { PROFILES } from '../../../platform/storage/profiles.ts';
 import {
-  archivePathRequiresExplicitTrust, assertNoUnconsumedCompleteDomains, domainRestorePlan,
+  MAX_MANIFEST_BYTES, archivePathRequiresExplicitTrust, assertNoUnconsumedCompleteDomains, domainRestorePlan, indexManifestFiles,
   persistentDomainRegistry, validateSafeRelativePath,
   type BackupManifest, type CoverageStatus, type DomainRestorePlan,
   type PersistentDomainSpec,
@@ -77,16 +79,14 @@ function dataDomainSlotRelativePath(spec: PersistentDomainSpec, archivePath: str
 
 function primarySlotRelativePath(
   spec: PersistentDomainSpec,
-  manifest: BackupManifest,
+  destinations: ReadonlyMap<string, string>,
   archivePath: string,
 ): string {
   let relative: string;
   if (spec.id.startsWith('database:')) relative = spec.restore_target;
   else if (spec.id === 'workspaces-root') relative = archivePath;
   else {
-    const asset = manifest.assets?.files.find(candidate =>
-      candidate.relative_path === archivePath && !candidate.is_directory);
-    relative = asset?.original_path
+    relative = destinations.get(archivePath)
       ?? (archivePath.startsWith('assets/') ? archivePath.slice('assets/'.length) : archivePath);
   }
   validateSafeRelativePath(relative.replace(/\\/g, '/'));
@@ -112,6 +112,12 @@ async function restoreDataDomain(
     const source = resolveExistingBackupFile(backupSubdir, file.path);
     const destination = prepareBackupRestoreDestination(targetDir, relative);
     await copyVerified(source, destination, spec.id, file);
+    if (spec.id === 'webview-settings') {
+      if (file.size > MAX_MANIFEST_BYTES) throw new Error('WebView 设置文件过大，无法安全回填');
+      const raw = await readFile(destination, 'utf8');
+      const safe = sanitizeWebviewSettings(raw);
+      if (safe !== raw) await writeFile(destination, safe, 'utf8');
+    }
     restoredBytes += file.size;
   }
   return {
@@ -260,7 +266,7 @@ async function isolateUntrustedDomain(
 function verifyPrimaryOrchestrationDomain(
   spec: PersistentDomainSpec,
   plan: DomainRestorePlan,
-  manifest: BackupManifest,
+  destinations: ReadonlyMap<string, string>,
   targetDir: string,
 ): DomainRestoreReport {
   let verifiedFiles = 0;
@@ -272,7 +278,7 @@ function verifyPrimaryOrchestrationDomain(
       isolatedOverlap += 1;
       continue;
     }
-    const relative = primarySlotRelativePath(spec, manifest, file.path);
+    const relative = primarySlotRelativePath(spec, destinations, file.path);
     try {
       const metadata = lstatSync(join(targetDir, relative));
       if (!metadata.isFile()) throw new Error('not a file');
@@ -307,7 +313,7 @@ function verifyPrimaryOrchestrationDomain(
 async function consumeOneCompleteDomain(
   spec: PersistentDomainSpec,
   plan: DomainRestorePlan,
-  manifest: BackupManifest,
+  destinations: ReadonlyMap<string, string>,
   backupSubdir: string,
   targetDir: string,
   options?: ConsumeCompleteDomainsOptions,
@@ -333,7 +339,7 @@ async function consumeOneCompleteDomain(
     return restoreAuditDomain(spec, plan, backupSubdir, targetDir, options);
   }
   if (isPrimaryOrchestration(spec)) {
-    return verifyPrimaryOrchestrationDomain(spec, plan, manifest, targetDir);
+    return verifyPrimaryOrchestrationDomain(spec, plan, destinations, targetDir);
   }
   if (spec.restore_trust === 'data' && spec.restore_scope === 'active_data_space') {
     return restoreDataDomain(spec, plan, backupSubdir, targetDir);
@@ -357,8 +363,13 @@ export async function consumeCompleteDomains(
   options?: ConsumeCompleteDomainsOptions,
 ): Promise<DomainRestoreReport[]> {
   const reports: DomainRestoreReport[] = [];
+  const byPath = indexManifestFiles(manifest);
+  const destinations = new Map<string, string>();
+  for (const file of manifest.assets?.files ?? []) {
+    if (!file.is_directory) destinations.set(file.relative_path, file.original_path);
+  }
   for (const spec of persistentDomainRegistry()) {
-    const plan = domainRestorePlan(manifest, spec.id);
+    const plan = domainRestorePlan(manifest, spec.id, byPath);
     if (!plan) continue;
     let report: DomainRestoreReport;
     if (plan.status === 'absent' || plan.status === 'empty') {
@@ -373,7 +384,7 @@ export async function consumeCompleteDomains(
       );
     } else {
       try {
-        report = await consumeOneCompleteDomain(spec, plan, manifest, backupSubdir, targetDir, options);
+        report = await consumeOneCompleteDomain(spec, plan, destinations, backupSubdir, targetDir, options);
       } catch (error) {
         report = failed(
           spec.id,

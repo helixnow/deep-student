@@ -20,7 +20,7 @@
  * 定位契约：
  * - 工具条挂在 `.ds-pdf-viewer`（position: relative）内，absolute 定位，随宿主滚动
  * - 桌面优先放在选区「下方」：选区上方已被既有高亮选色菜单占用，避免两条重叠
- * - 触屏同样在下方（让开系统选择手柄与放大镜），底部再避让阅读器底栏 + Home Indicator
+ * - 触屏在选区对面靠边展开，避让系统选择手柄、阅读器底栏与 Home Indicator
  * - 结果卡片（解释 / 翻译）走底部内联面板，不用 Dialog，窄屏不会溢出
  */
 
@@ -824,14 +824,14 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
     {
       key: 'pdf:append-active-note',
       label: t('pdf:selection.append_to_active_note', { defaultValue: '追加到当前笔记' }),
-      hideLabelOnTouch: true,
+      hideLabelOnTouch: !isMobileLike,
       icon: ({ touchTarget }) => <FilePlus size={touchTarget ? 16 : 14} />,
       run: handleAppendToActiveNote,
     },
     {
       key: 'pdf:quick-local-card',
       label: t('pdf:selection.quick_card', { defaultValue: '快速闪卡' }),
-      hideLabelOnTouch: true,
+      hideLabelOnTouch: !isMobileLike,
       icon: ({ touchTarget }) => <Lightning size={touchTarget ? 16 : 14} />,
       run: handleOpenQuickCard,
     },
@@ -852,7 +852,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
         .join(' · ')
     : '';
 
-  const showInlineDragChip = interopEnabled && hasDragSnapshot;
+  const showInlineDragChip = !isMobileLike && interopEnabled && hasDragSnapshot;
   const unifiedHeaderSlot =
     headerSlot || showInlineDragChip ? (
       <div className="flex w-full flex-nowrap items-center justify-between gap-1.5 overflow-x-auto scrollbar-none">
@@ -896,6 +896,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
         onAddAsContext={undefined}
         extraActions={allExtraActions}
         headerSlot={unifiedHeaderSlot}
+        dockAwayFromSelection={isMobileLike}
         hideUnavailableActions
         placement="below"
         viewportBottomInset={isMobileLike ? MOBILE_BOTTOM_INSET_PX : 0}
@@ -905,7 +906,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
           'z-30 max-w-[calc(100%-16px)]',
           unifiedHeaderSlot
             ? '[&>div]:flex-nowrap [&>div]:overflow-x-auto [&>div]:scrollbar-none'
-            : 'flex-nowrap overflow-x-auto scrollbar-none',
+            : isMobileLike ? 'ds-pdf__selection-grid' : 'flex-nowrap overflow-x-auto scrollbar-none',
           hasMobileHighlightBar && 'shadow-sm',
         )}
       />
@@ -913,7 +914,10 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
       {panelOpen && (
         <div
           ref={panelRef}
-          className="ds-pdf__selection-panel ui-rise-in border-border/35 bg-popover/95 backdrop-blur-md"
+          className={cn(
+            'ds-pdf__selection-panel ui-rise-in border-border/35 bg-popover/95 backdrop-blur-md',
+            isMobileLike && quickCardState && 'ds-pdf-mobile-card',
+          )}
           role="region"
           aria-label={t('chatV2:selectionToolbar.ariaLabel')}
         >
@@ -965,7 +969,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
               {quickCardState !== null && (
                 <div
                   data-testid="pdf-quick-card-popover"
-                  className="flex flex-col gap-2.5 p-3 text-xs text-foreground"
+                  className="ds-pdf-card-form flex flex-col gap-2.5 p-3 text-xs text-foreground"
                   onKeyDown={(e) => {
                     if (e.key === 'Escape') {
                       e.preventDefault();
@@ -981,7 +985,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
                   <div className="flex min-h-9 items-center justify-between gap-2 border-b border-border/40 pb-1.5">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <Lightning size={14} className="shrink-0 text-primary" aria-hidden="true" />
-                      <span className="font-semibold text-sm truncate">
+                      <span className="font-semibold text-sm text-balance leading-tight">
                         {t('pdf:selection.quick_card_title', { defaultValue: '快速闪卡（本地）' })}
                       </span>
                     </div>
@@ -1059,7 +1063,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
                             )
                           }
                           placeholder={t('pdf:selection.quick_card_front_placeholder', {
-                            defaultValue: '输入提问或关键词…',
+                            defaultValue: '为下方摘录写一个问题…',
                           })}
                           className="w-full resize-none rounded-md border border-border/50 bg-background/80 px-2.5 py-1.5 text-xs leading-relaxed text-foreground outline-none focus:border-primary [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:text-base"
                           autoFocus
@@ -1165,7 +1169,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
                     </div>
                   )}
 
-                  <div className="flex min-h-9 items-center justify-end gap-1.5 border-t border-border/40 pt-1.5">
+                  <div className="ds-pdf__quick-card-actions flex min-h-9 items-center justify-end gap-1.5 border-t border-border/40 pt-1.5">
                     <DsButton
                       variant="ghost"
                       size="sm"
@@ -1178,7 +1182,8 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
                       variant="primary"
                       size="sm"
                       data-testid="pdf-quick-card-submit"
-                      disabled={quickCardState.submitting}
+                      disabled={quickCardState.submitting || (quickCardState.mode === 'basic'
+                        && (!quickCardState.front.trim() || !quickCardState.back.trim()))}
                       onClick={() => void handleSubmitQuickCard()}
                       className="gap-1"
                     >

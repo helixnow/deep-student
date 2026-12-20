@@ -34,6 +34,7 @@ import {
   isFileProducingTool,
   unwrapToolData,
   firstString,
+  asRecord,
 } from '../../components/agent-task/extractors';
 import { extractMessageContentFromBlocks } from '../../components/message/messageItemUtils';
 
@@ -69,6 +70,8 @@ export interface ArtifactEntry {
   contextRefs?: ContextRef[];
   /** 打开目标（note → noteId，file → fileId） */
   targetId?: string;
+  /** 卡组命名时也保留产物包含的卡片数。 */
+  cardCount?: number;
 }
 
 /** sessionMetadata['artifactMeta'] 的单条用户态元数据 */
@@ -205,12 +208,14 @@ export function deriveArtifactFromBlock(
   if (block.type === 'anki_cards') {
     const out = unwrapToolData(block.toolOutput);
     const cards = Array.isArray(out.cards) ? out.cards : [];
-    const title = firstString(out.title, out.deckName)
+    const deck = firstString(out.deckName, asRecord(out.options)?.deck_name);
+    const title = firstString(out.title, deck === 'Default' ? undefined : deck)
       ?? artifactFallbackTitle('ankiCards', `Anki 卡片（${cards.length}）`, { count: cards.length });
     return {
       artifactId: block.id,
       kind: 'anki-cards',
       title,
+      cardCount: cards.length,
       createdAt,
       sourceMessageId: block.messageId,
       ...findRefreshSnapshot(state, block.messageId),

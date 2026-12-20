@@ -3,6 +3,7 @@
  * Host must install the whole desktop profile, and neither the IPC wire, the renderer console nor the
  * Host main log may carry an error.
  */
+import { revealDock } from '../support/renderer.ts';
 import { expect, test } from '@playwright/test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -40,6 +41,7 @@ test.describe.serial('① cold start', () => {
 
     await passFirstRun(page);
     await expect(page.locator('[data-wb-desktop]')).toBeVisible();
+    await revealDock(page);
     await expect(page.getByTestId('wb-dock-item-chat')).toBeVisible();
     await page.screenshot({ path: join(app.root, 'cold-start-desktop.png') });
 

@@ -330,6 +330,22 @@ describe('data_governance_restore_backup', () => {
       target_slot: 'slotB', backup_id: 'full-restore', activation_committed: false,
     });
     expect(job.result).toMatchObject({ requires_restart: true, success: true });
+    const maintenance = await created.host.invoke('data_governance_get_maintenance_status');
+    expect(maintenance).toMatchObject({
+      is_in_maintenance_mode: true,
+      blocked_components: expect.arrayContaining(['main', 'manager', 'vfs', 'chat_v2', 'llm_usage']),
+      current_operation: null,
+    });
+    expect(await created.host.invoke('data_governance_cancel_backup', { jobId: started.job_id })).toBe(false);
+    const marker = readFileSync(restoreActivationMarkerPath(inactive));
+    const candidate = readFileSync(join(inactive, 'databases', 'vfs.db'));
+    const second = await created.host.invoke<{ job_id: string }>('data_governance_restore_backup', { backupId: 'full-restore' });
+    const refused = await waitForJob(created.host, second.job_id, signal);
+    expect(refused.status).toBe('failed');
+    expect(refused.message).toContain('请先重启应用');
+    expect(readFileSync(restoreActivationMarkerPath(inactive))).toEqual(marker);
+    expect(readFileSync(join(inactive, 'databases', 'vfs.db'))).toEqual(candidate);
+    expect(dataSpace.restoreCutoverPending()?.backup_id).toBe('full-restore');
   }, 60_000);
 
   // Rust backup/mod.rs:8011：恢复写入失败返回可操作错误而非 panic。

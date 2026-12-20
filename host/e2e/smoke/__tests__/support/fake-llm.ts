@@ -94,7 +94,7 @@ export interface ScriptTurn {
    * so rounds are not distinguishable — scripts branch on which tools were called.
    */
   readonly calls: ScriptCall[];
-  /** Whether a tool whose name ends with `suffix` was already called in this turn. */
+  /** Includes inner tool names from invoke_tool. Keep calls unchanged for wire assertions. */
   called(suffix: string): ScriptCall | undefined;
 }
 
@@ -118,6 +118,20 @@ export function toolNamesOf(body: unknown): string[] {
   return ((body as ChatBody | null)?.tools ?? []).map((t) => t.function?.name ?? '').filter((n) => n !== '');
 }
 
+/** Parse the signatures inside the actual skill messages, excluding prose and the system prompt. */
+export function skillContracts(body: unknown) {
+  const skills = new Map<string, string[]>();
+  for (const message of (body as ChatBody).messages ?? []) {
+    if (message.role !== 'user') continue;
+    const text = textOf(message.content);
+    const id = /^<skill_instructions id="([^"]+)"/u.exec(text)?.[1];
+    if (!id) continue;
+    const block = /<skill_tools>\n([\s\S]*?)\n<\/skill_tools>/u.exec(text)?.[1] ?? '';
+    skills.set(id, [...block.matchAll(/^- ([^ (]+)\(/gmu)].map(match => match[1]!));
+  }
+  return skills;
+}
+
 function scriptTurn(body: ChatBody): ScriptTurn {
   const messages = body.messages ?? [];
   // Skills loaded mid-turn are injected as user messages after the tool result; they do not start a turn.
@@ -134,7 +148,12 @@ function scriptTurn(body: ChatBody): ScriptTurn {
   }));
   return {
     body, user: lastUser < 0 ? '' : textOf(messages[lastUser]?.content), toolNames: toolNamesOf(body), calls,
-    called: (suffix) => calls.findLast((c) => offeredTool([c.name], suffix) !== null),
+    called: (suffix) => calls.findLast((c) => {
+      if (offeredTool([c.name], suffix) !== null) return true;
+      if (c.name !== 'builtin-invoke_tool') return false;
+      const tool = (c.arguments as { tool?: unknown } | null)?.tool;
+      return typeof tool === 'string' && offeredTool([tool], suffix) !== null;
+    }),
   };
 }
 
@@ -206,7 +225,16 @@ async function streamChat(res: ServerResponse, rec: RecordedRequest, body: ChatB
     scripted = { text: `FAKE-LLM-SCRIPT-ERROR: ${error instanceof Error ? error.message : String(error)}` };
   }
   if (scripted !== undefined && 'toolCalls' in scripted) {
-    const calls = scripted.toolCalls.map((call) => ({ call, name: call.unoffered ? call.tool : offeredTool(turn.toolNames, call.tool) }));
+    // Direct functions stay direct. Deferred signatures carry their exact qualified
+    // names in skill instructions, and replay uses the invoke_tool wire envelope.
+    const deferred = new Set([...skillContracts(body).values()].flat());
+    const calls = scripted.toolCalls.map((call) => {
+      const name = call.unoffered ? call.tool : offeredTool(turn.toolNames, call.tool);
+      if (name !== null) return { call, name };
+      const tool = call.tool.startsWith('builtin-') ? call.tool : `builtin-${call.tool}`;
+      if (!deferred.has(tool)) return { call, name: null };
+      return { name: offeredTool(turn.toolNames, 'invoke_tool'), call: { ...call, arguments: { tool, args: call.arguments } } };
+    });
     const missing = calls.filter((c) => c.name === null).map((c) => c.call.tool);
     if (missing.length > 0) {
       write(chunk(id, model, { content: `FAKE-LLM-TOOL-NOT-OFFERED: ${missing.join(', ')}` }));

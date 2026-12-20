@@ -8,6 +8,7 @@
 import React from 'react';
 import { ArrowClockwise } from '@phosphor-icons/react';
 import { AnkiTemplateCardFace } from '@/components/anki/AnkiTemplateCardFace';
+import { renderCardInlineHtml } from '@/components/anki/utils/cardFaceLatex';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import type { CustomAnkiTemplate } from '@/types';
 import { cn } from '@/utils/cn';
@@ -54,12 +55,14 @@ const SWIPE_BANDS: Record<SwipeDirection, {
   },
 };
 
-/** 拖动跟手 / 飞出 / 回弹的内联变换（回弹与飞出的过渡由 .wb-fc-swipe-card 提供） */
 function stripHtmlTagsForAccessibleSummary(raw: string): string {
   const cleaned = raw.replace(/\[sound:[^\]]*\]/gi, '');
-  if (typeof DOMParser !== 'undefined' && /<[^>]+>|&(?:#(?:x[0-9a-f]+|\d+)|[a-z]+);/i.test(cleaned)) {
+  const html = /<[^>]+>|&(?:#(?:x[0-9a-f]+|\d+)|[a-z]+);/i.test(cleaned)
+    ? cleaned
+    : renderCardInlineHtml(cleaned, () => null);
+  if (typeof DOMParser !== 'undefined' && html) {
     try {
-      const doc = new DOMParser().parseFromString(cleaned, 'text/html');
+      const doc = new DOMParser().parseFromString(html, 'text/html');
       doc.querySelectorAll('style, script, noscript, template').forEach((n) => n.remove());
       doc.querySelectorAll('br').forEach((n) => n.replaceWith(' '));
       return (doc.body?.textContent ?? '').replace(/\s+/g, ' ').trim();
@@ -75,6 +78,7 @@ function stripHtmlTagsForAccessibleSummary(raw: string): string {
     .trim();
 }
 
+/** 拖动跟手 / 飞出 / 回弹的内联变换（回弹与飞出的过渡由 .wb-fc-swipe-card 提供） */
 function swipeTransformStyle(state: SwipeRatingState): React.CSSProperties {
   if (state.flyout) {
     const transform = {
@@ -204,11 +208,32 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
     }
   }, [cardKey, side]);
 
+  // Only the review viewport needs the answer first. The source template and
+  // export keep their original order, and the question remains available below.
+  const reviewTemplate = React.useMemo(() => {
+    if (template?.id !== 'design-footnote') return template;
+    return {
+      ...template,
+      css_style: `${template.css_style}
+        @media (max-width: 480px) {
+          .card, .card1 { padding: 8px; }
+          .fn-page { padding: 14px 16px; }
+          .fn-page.open { display: flex; flex-direction: column; }
+          .fn-page.open .fn-area { order: -1; margin: 0 0 14px; }
+          .fn-page.open .fn-sep { display: none; }
+        }`,
+    };
+  }, [template]);
+
   // 卡面内容是否可滚动：不可滚动时四方向手势全交给指针（touch-action:none）；
   // 可滚动时纵向让位给内容滚动（pan-y），上/下滑评分退化为鼠标/触控板专属，按钮兜底。
   const [scrollElement, setScrollElement] = React.useState<HTMLDivElement | null>(null);
   const contentRef = React.useRef<HTMLDivElement>(null);
   const [contentFits, setContentFits] = React.useState(true);
+  // Do not carry a long question's scroll offset to the answer or the next card.
+  React.useLayoutEffect(() => {
+    if (scrollElement) scrollElement.scrollTop = 0;
+  }, [scrollElement, cardKey, side]);
   React.useEffect(() => {
     if (!scrollElement) return;
     const measure = () => {
@@ -278,7 +303,13 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
           aria-disabled={disabled}
           aria-busy={templateLoading}
           aria-label={flipAriaLabel}
-          aria-keyshortcuts="Space"
+          aria-keyshortcuts="Space Enter"
+          onKeyDown={(event) => {
+            if (event.target !== event.currentTarget || disabled || imageLightboxOpen) return;
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            event.preventDefault();
+            if (!event.repeat && !event.nativeEvent.isComposing) onFlip();
+          }}
           onClick={disabled || imageLightboxOpen ? undefined : (event) => {
             if (
               event.target instanceof Element
@@ -291,7 +322,7 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
           data-side={side}
           data-enter={enterAnim === 'none' ? undefined : enterAnim}
           className={cn(
-            'wb-fc-card relative min-h-[16rem] min-w-0 flex-1 cursor-pointer transition-[border-color,box-shadow,transform] duration-150 ease-standard motion-reduce:transition-none',
+            'wb-fc-card relative min-h-0 min-w-0 flex-1 cursor-pointer transition-[border-color,box-shadow,transform] duration-150 ease-standard motion-reduce:transition-none',
             !templateMode && 'rounded-[20px] border bg-card shadow-shell',
             !templateMode && !flipped && 'border-border/55 hover:border-border/85 active:scale-[0.996] motion-reduce:active:scale-100',
             !templateMode && flipped && 'border-border/80',
@@ -332,7 +363,7 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
                   其余卡面整块透传，保持点击翻面与滑动评分。 */}
               <AnkiTemplateCardFace
                 card={renderCard}
-                template={template}
+                template={reviewTemplate}
                 side={side}
                 compact={false}
                 fallbackText={fallbackText}

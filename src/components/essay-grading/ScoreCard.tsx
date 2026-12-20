@@ -10,7 +10,7 @@ import type { ParsedScore, DimensionScore } from '../../essay-grading/streamingM
 import type { GradeCode } from '../../essay-grading/types';
 import { wrapRadarLabel } from './radarLabel';
 import { getDimensionDisplayName } from '../../essay-grading/modeI18n';
-import { ChartBar, ChartPolar, WarningCircle } from '@phosphor-icons/react';
+import { CaretDown, ChartBar, ChartPolar, WarningCircle } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import {
   formatStaleScoreBadgeText,
@@ -20,6 +20,8 @@ import {
 
 interface ScoreCardProps {
   score: ParsedScore;
+  /** 在批注正文上方只预留一行，按需展开分项。 */
+  collapsible?: boolean;
   className?: string;
   /** 当前批阅模式 ID：预置模式的维度名按界面语言显示（仅展示，不改评分数据） */
   gradingModeId?: string | null;
@@ -312,7 +314,7 @@ const RadarChart: React.FC<{ dimensions: DimensionScore[]; mounted: boolean }> =
   );
 };
 
-export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingModeId, staleRubric: staleRubricProp }) => {
+export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingModeId, staleRubric: staleRubricProp, collapsible = false }) => {
   const { t } = useTranslation('essay_grading');
   const { staleRubric: contextStaleRubric } = useEssayRubricResultContext();
   const resolvedStaleRubric = staleRubricProp !== undefined ? staleRubricProp : contextStaleRubric;
@@ -347,6 +349,8 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
   const displayMaxTotal =
     Number.isFinite(normalizedScore.maxTotal) && normalizedScore.maxTotal > 0 ? formatEssayScore(normalizedScore.maxTotal) : '—';
 
+  const [expanded, setExpanded] = useState(false);
+  const hasDetails = normalizedScore.dimensions.length > 0;
   const canShowRadar = normalizedScore.dimensions.length >= 3;
   // 默认用紧凑分项横条避免 268px 雷达图占据首屏 70% 高度，仍可一键切回雷达图
   const [chartMode, setChartMode] = useState<'bars' | 'radar'>('bars');
@@ -365,6 +369,7 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
         className,
       )}
       data-stale-rubric={resolvedStaleRubric ? 'true' : undefined}
+      data-essay-score-card
     >
       {resolvedStaleRubric && staleRubricBadgeText && (
         <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -378,11 +383,20 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
         </div>
       )}
       {/* 总分编辑态横带：去除重复圆环与重复总进度条，单行呈现总分、等级与得分率 */}
-      <div className="essay-score-header flex items-center justify-between gap-3 border-b border-border/35 pb-4 mb-4">
-        <div className="flex items-baseline gap-2.5 min-w-0">
+      <div className={cn(
+        'essay-score-header flex items-center justify-between gap-3 border-b border-border/35',
+        collapsible
+          ? cn('!gap-2', hasDetails && !expanded ? 'h-12 !flex-nowrap' : 'min-h-12 flex-wrap')
+          : 'pb-4 mb-4',
+      )}>
+        <div className="flex min-w-0 items-baseline gap-2">
           <span className="text-xs font-medium text-muted-foreground/75 shrink-0">{t('score.total')}</span>
           <div className="flex items-baseline gap-1 font-mono tabular-nums">
-            <span className={cn('text-3xl sm:text-4xl font-semibold tabular-nums tracking-tight leading-none', gradeText)}>
+            <span className={cn(
+              'font-semibold tabular-nums tracking-tight leading-none',
+              collapsible ? 'text-2xl' : 'text-3xl sm:text-4xl',
+              gradeText,
+            )}>
               {displayTotal}
             </span>
             <span className="text-sm tabular-nums text-muted-foreground/60">
@@ -393,7 +407,12 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
 
         {/* 等级徽章 + 得分率胶囊（雅思 9 分制 Band 评分隐藏及格/得分率，避免误导） */}
         {!isIeltsBand && (
-          <div className="flex items-center gap-2 shrink-0">
+          <div className={cn(
+            'flex items-center gap-2 shrink-0',
+            collapsible && hasDetails && 'mr-auto',
+            collapsible && hasDetails && !expanded && 'hidden @[400px]/score-card:flex',
+            collapsible && expanded && 'order-last w-full pb-2 @[400px]/score-card:order-none @[400px]/score-card:w-auto @[400px]/score-card:pb-0',
+          )}>
             {Number.isFinite(normalizedScore.maxTotal) && normalizedScore.maxTotal > 0 && (
               <span
                 data-testid="score-card-rate"
@@ -410,52 +429,68 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
             </div>
           </div>
         )}
+        {collapsible && hasDetails && (
+          <DsButton
+            variant="ghost"
+            size="sm"
+            className="shrink-0 gap-1 px-2 text-xs text-primary"
+            aria-expanded={expanded}
+            onClick={() => setExpanded(open => !open)}
+          >
+            {t('score.dimensions')}
+            <CaretDown size={14} aria-hidden="true" className={cn('transition-transform', expanded && 'rotate-180')} />
+          </DsButton>
+        )}
       </div>
 
       {/* 分项评分 */}
-      {score.dimensions.length > 0 && (
-        <div className="space-y-3.5">
-          <div className="flex items-center justify-between">
-            <div className="text-xs font-medium text-muted-foreground/70 uppercase tracking-wide">
-              {t('score.dimensions')}
+      {hasDetails && (!collapsible || expanded) && (
+        <div className={cn('space-y-3.5', collapsible && 'pt-3')}>
+          {(!collapsible || canShowRadar) && (
+            <div className="flex items-center justify-between">
+              {!collapsible && (
+                <div className="text-xs font-medium text-muted-foreground/70 uppercase tracking-wide">
+                  {t('score.dimensions')}
+                </div>
+              )}
+              {canShowRadar && (
+                <div className="ml-auto flex items-center gap-0.5 rounded-lg border border-border/35 bg-foreground/[0.02] p-0.5">
+                  <DsButton
+                    variant="ghost"
+                    size="icon"
+                    iconOnly
+                    aria-label={t('score.view_bars')}
+                    aria-pressed={chartMode === 'bars'}
+                    onClick={() => setChartMode('bars')}
+                    className={cn(
+                      'w-6 h-6',
+                      chartMode === 'bars'
+                        ? 'bg-primary/10 text-primary'
+                        : 'text-muted-foreground/50 hover:text-foreground'
+                    )}
+                  >
+                    <ChartBar size={13} />
+                  </DsButton>
+                  <DsButton
+                    variant="ghost"
+                    size="icon"
+                    iconOnly
+                    aria-label={t('score.view_radar')}
+                    aria-pressed={chartMode === 'radar'}
+                    onClick={() => setChartMode('radar')}
+                    className={cn(
+                      'w-6 h-6',
+                      chartMode === 'radar'
+                        ? 'bg-primary/10 text-primary'
+                        : 'text-muted-foreground/50 hover:text-foreground'
+                    )}
+                  >
+                    <ChartPolar size={13} />
+                  </DsButton>
+                </div>
+              )}
             </div>
-            {canShowRadar && (
-              <div className="flex items-center gap-0.5 rounded-lg border border-border/35 bg-foreground/[0.02] p-0.5">
-                <DsButton
-                  variant="ghost"
-                  size="icon"
-                  iconOnly
-                  aria-label={t('score.view_bars')}
-                  aria-pressed={chartMode === 'bars'}
-                  onClick={() => setChartMode('bars')}
-                  className={cn(
-                    'w-6 h-6',
-                    chartMode === 'bars'
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground/50 hover:text-foreground'
-                  )}
-                >
-                  <ChartBar size={13} />
-                </DsButton>
-                <DsButton
-                  variant="ghost"
-                  size="icon"
-                  iconOnly
-                  aria-label={t('score.view_radar')}
-                  aria-pressed={chartMode === 'radar'}
-                  onClick={() => setChartMode('radar')}
-                  className={cn(
-                    'w-6 h-6',
-                    chartMode === 'radar'
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground/50 hover:text-foreground'
-                  )}
-                >
-                  <ChartPolar size={13} />
-                </DsButton>
-              </div>
-            )}
-          </div>
+          )}
 
           {showRadar ? (
             <div className="space-y-3">

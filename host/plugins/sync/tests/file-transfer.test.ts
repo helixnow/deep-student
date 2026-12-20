@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createBackupCrypto } from '../../../platform/secrets/backup-crypto.ts';
 import { createPayloadCodec } from '../src/payload.ts';
-import { encryptUploadObject, downloadFileObject, putFileAndVerifySize, ensureFileUploadEncryptionPolicy } from '../src/file-transfer.ts';
+import { encryptUploadObject, prepareFileUpload, downloadFileObject, putFileAndVerifySize, ensureFileUploadEncryptionPolicy } from '../src/file-transfer.ts';
 import type { CloudStorage } from '../../sync-providers/api.ts';
 
 const dirs: string[] = [];
@@ -17,6 +17,29 @@ const createCipher = vi.fn((password: string) => real.createFileCipherSession(pa
 const backup = { ...real, createFileCipherSession: createCipher };
 const hash = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
 const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+it.each([true, false])('publishes only the scanned bytes even if a same-length edit happens before or during upload (encrypted %s)', async encrypted => {
+  const codec = await createPayloadCodec(backup, encrypted ? 'test-password' : null);
+  const dir = await directory();
+  const source = join(dir, 'notes.bin');
+  const scanned = Buffer.from('version-one');
+  const edited = Buffer.from('version-two');
+  try {
+    await writeFile(source, edited);
+    await expect(prepareFileUpload(source, hash(scanned), BigInt(scanned.length), codec)).rejects.toThrow('扫描后已变化');
+    await writeFile(source, scanned);
+    const ready = await prepareFileUpload(source, hash(scanned), BigInt(scanned.length), codec);
+    try {
+      await writeFile(source, edited);
+      expect(ready.sha256).toBe(hash(await readFile(ready.path)));
+      const restored = join(dir, 'received');
+      if (encrypted) await (await codec.fileCipher())!.decryptFile(ready.path, restored);
+      expect(await readFile(encrypted ? restored : ready.path)).toEqual(scanned);
+    } finally { await ready.dispose(); }
+    await expect(stat(ready.path)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(source)).toEqual(edited);
+  } finally { codec.dispose(); }
+});
 
 it('encrypted_file_upload_reuses_session_and_preserves_payload', async () => {
   createCipher.mockClear();

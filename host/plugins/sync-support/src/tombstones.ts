@@ -149,8 +149,8 @@ export function createTombstoneSupport(
       uploadAssetTombstones(storage, codec, state, deviceId, manifest, logger),
     uploadWorkspaceTombstones: (storage, codec, deviceId, manifest) =>
       uploadWorkspaceTombstones(storage, codec, state, deviceId, manifest, logger),
-    applyBlobTombstones: (storage, tombstones, blobsDir, blobsCloudPrefix, deleteCloud) =>
-      applyBlobTombstones(storage, tombstones, blobsDir, blobsCloudPrefix, deleteCloud, logger, files),
+    applyBlobTombstones: (storage, tombstones, blobsDir, blobsCloudPrefix, deleteCloud, removeLocal) =>
+      applyBlobTombstones(storage, tombstones, blobsDir, blobsCloudPrefix, deleteCloud, logger, files, removeLocal),
   };
 }
 

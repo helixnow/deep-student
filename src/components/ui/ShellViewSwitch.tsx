@@ -1,5 +1,6 @@
 import React from 'react';
-import { AnimatePresence, motion, useReducedMotion, type Variants } from 'framer-motion';
+import { AnimatePresence, motion, useIsPresent, type Variants } from 'framer-motion';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { cn } from '@/lib/utils';
 
 type ShellViewSwitchProps = {
@@ -28,29 +29,40 @@ const slideVariants: Variants = {
   exit: (direction: number) => ({ opacity: 0, x: -SLIDE_PX * direction }),
 };
 
-export function ShellViewSwitch({
-  viewKey,
+function SwitchPage({
   direction = 1,
   fullHeight = true,
   className,
   children,
-}: ShellViewSwitchProps) {
-  const reduced = useReducedMotion();
+}: Omit<ShellViewSwitchProps, 'viewKey'>) {
+  const reduced = useMediaQuery('(prefers-reduced-motion: reduce)');
+  const present = useIsPresent();
+  const page = React.useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    // 退出动画仍保留整页 DOM，立即隔离点击、键盘和辅助技术，快速切回时恢复。
+    page.current?.toggleAttribute('inert', !present);
+  }, [present]);
 
   return (
+    <motion.div
+      ref={page}
+      className={cn(fullHeight && 'h-full', 'min-h-0', className)}
+      custom={direction}
+      variants={slideVariants}
+      initial={reduced ? false : 'enter'}
+      animate="center"
+      exit={reduced ? { opacity: 1, x: 0 } : 'exit'}
+      transition={reduced ? { duration: 0 } : { duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+    >
+      {children}
+    </motion.div>
+  );
+}
+
+export function ShellViewSwitch({ viewKey, direction = 1, ...props }: ShellViewSwitchProps) {
+  return (
     <AnimatePresence mode="wait" initial={false} custom={direction}>
-      <motion.div
-        key={viewKey}
-        className={cn(fullHeight && 'h-full', 'min-h-0', className)}
-        custom={direction}
-        variants={slideVariants}
-        initial={reduced ? false : 'enter'}
-        animate="center"
-        exit={reduced ? { opacity: 1, x: 0 } : 'exit'}
-        transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-      >
-        {children}
-      </motion.div>
+      <SwitchPage key={viewKey} direction={direction} {...props} />
     </AnimatePresence>
   );
 }

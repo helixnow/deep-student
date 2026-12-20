@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  searchLearningHistory,
   inferQuickActions,
   isCaptureLikeText,
   looksLikeSecret,
@@ -24,6 +25,51 @@ vi.mock('@tauri-apps/api/event', () => ({
 beforeEach(() => {
   invokeMock.mockReset();
   listeners.clear();
+});
+
+describe('searchLearningHistory', () => {
+  it('keeps distinct hit keys and message targets for one conversation', async () => {
+    const { dstu } = await import('@/dstu/api');
+    const resources = vi.spyOn(dstu, 'search').mockResolvedValue({ ok: true, value: [] });
+    try {
+      invokeMock.mockResolvedValueOnce(['a', 'b', 'c'].map((blockId, i) => ({
+        sessionId: 'same', messageId: i ? 'm2' : 'm1', blockId, snippet: 'needle', sessionTitle: 'Study',
+      })));
+      const results = await searchLearningHistory(' needle ');
+      expect(new Set(results.map(row => row.key)).size).toBe(3);
+      expect(results[1]).toMatchObject({ id: 'same', target: { messageId: 'm2', query: 'needle' } });
+    } finally {
+      resources.mockRestore();
+    }
+  });
+
+  it('keeps resources when conversation search fails and does not reschedule a completed query', async () => {
+    const { renderHook, act } = await import('@testing-library/react');
+    const { useAbortableDebouncedQuery } = await import('@/hooks/useAbortableDebouncedQuery');
+    const { dstu } = await import('@/dstu/api');
+    const resources = vi.spyOn(dstu, 'search').mockResolvedValue({
+      ok: true,
+      value: [{ id: 'note_1', sourceId: 'note_1', name: 'History', type: 'note', path: '/History/note_1', createdAt: 1, updatedAt: 1 }],
+    });
+    invokeMock.mockRejectedValue(new Error('offline'));
+    vi.useFakeTimers();
+    try {
+      const { result, rerender, unmount } = renderHook(() => useAbortableDebouncedQuery(
+        'history', true, searchLearningHistory, { debounceMs: 280, minChars: 2, empty: [] },
+      ));
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      rerender();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      expect(resources).toHaveBeenCalledTimes(1);
+      expect(result.current.failures).toEqual(['messages']);
+      expect(result.current.data[0]).toMatchObject({ title: 'History', snippet: '/History', path: '/History/note_1' });
+      expect(result.current.loading).toBe(false);
+      unmount();
+    } finally {
+      resources.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('inferQuickActions', () => {

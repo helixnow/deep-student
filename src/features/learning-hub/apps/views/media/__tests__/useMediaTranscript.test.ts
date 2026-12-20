@@ -108,4 +108,41 @@ describe('useMediaTranscript', () => {
     );
     expect(result.current.transcript?.segments).toHaveLength(1);
   });
+
+  it.each(['success', 'failure'])('ignores a late read %s after importing on the same resource', async (outcome) => {
+    const transcript = (text: string) => ({ status: 'done', segments: [{ ...segment(0, 1), text }] });
+    let finish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === 'success' ? resolve(transcript('old subtitle')) : reject(new Error('stale error'));
+    })).mockResolvedValueOnce(transcript('new text'));
+    const { result } = renderHook(() => useMediaTranscript({ resourceId: 'video-X' }));
+    expect(result.current.loading).toBe(true);
+    await act(async () => { await result.current.importFromPath('new.srt'); });
+    expect(result.current.loading).toBe(false);
+    expect(result.current.transcript?.segments[0].text).toBe('new text');
+    await act(async () => { finish(); });
+    expect(result.current.error).toBeNull();
+    expect(result.current.transcript?.segments[0].text).toBe('new text');
+    invokeMock.mockResolvedValueOnce(transcript('later refresh'));
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.transcript?.segments[0].text).toBe('later refresh');
+  });
+
+  it('discards an import from a previous resource without cancelling the new read', async () => {
+    const transcript = (text: string) => ({ status: 'completed', segments: [{ ...segment(0, 1), text }] });
+    let finishImport!: () => void;
+    let finishRead!: () => void;
+    invokeMock.mockResolvedValueOnce(transcript('video A'))
+      .mockImplementationOnce(() => new Promise(resolve => { finishImport = () => resolve(transcript('import A')); }))
+      .mockImplementationOnce(() => new Promise(resolve => { finishRead = () => resolve(transcript('video B')); }));
+    const { result, rerender } = renderHook((resourceId) => useMediaTranscript({ resourceId }), { initialProps: 'A' });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const pending = result.current.importFromPath('new.srt');
+    rerender('B');
+    await act(async () => { finishImport(); await pending; });
+    expect(result.current.transcript).toBeNull();
+    expect(result.current.loading).toBe(true);
+    await act(async () => { finishRead(); });
+    expect(result.current.transcript?.segments[0].text).toBe('video B');
+  });
 });

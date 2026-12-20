@@ -83,6 +83,12 @@ export function buildDefaultInjectModes(
   context?: DefaultInjectModesContext
 ): AttachmentInjectModes | undefined {
   if (mediaType === 'pdf') {
+    if (context?.readyModes?.length) {
+      const ready = context.readyModes;
+      if (ready.includes('text')) return { pdf: ['text'] };
+      if (context.multimodal && ready.includes('image')) return { pdf: ['image'] };
+      if (ready.includes('ocr')) return { pdf: ['ocr'] };
+    }
     if (context?.contentKind === 'text') {
       return { pdf: ['text'] };
     }

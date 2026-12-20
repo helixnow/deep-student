@@ -36,6 +36,7 @@ import type { VendorConfigModalRef } from './VendorConfigModal';
 import { getBuiltinServer, BUILTIN_SERVER_ID } from '@/mcp/builtinMcpServer';
 import { useSettingsVendorState } from './useSettingsVendorState';
 import { useMcpEditorSection } from './McpEditorSection';
+import { McpWorkbenchDraftProvider } from './mcp-editor/McpWorkbenchDraft';
 import { useSettingsConfig } from './useSettingsConfig';
 import { createDefaultSystemConfig } from './settingsConfigDefaults';
 import { useSettingsAppearanceSection } from './useSettingsAppearanceSection';
@@ -91,6 +92,19 @@ function resolveMaintenanceGovernanceTab(): DashboardTab | undefined {
 export interface SettingsComponentProps extends SettingsProps {
   /** Hosted inside WorkbenchSidebarLayout, which already owns the sidebar/compact drawer shell. */
   embeddedInWorkbench?: boolean;
+}
+
+// The editor hooks run in Settings itself. Scope their drafts to one workbench
+// window, across tab changes, without giving standalone settings a window draft.
+export function WorkbenchSettings({
+  onDraftDirtyChange,
+  ...props
+}: SettingsProps & { onDraftDirtyChange: (dirty: boolean) => void }) {
+  return (
+    <McpWorkbenchDraftProvider onDirtyChange={onDraftDirtyChange}>
+      <Settings {...props} embeddedInWorkbench />
+    </McpWorkbenchDraftProvider>
+  );
 }
 
 export const Settings: React.FC<SettingsComponentProps> = ({

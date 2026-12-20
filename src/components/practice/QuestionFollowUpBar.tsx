@@ -7,14 +7,16 @@ import type { Question } from '@/api/questionBankApi';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
-import { requestFlashcardsDueRefresh } from '@/events/flashcards';
 import { ankiApiAdapter } from '@/services/ankiApiAdapter';
-import { enqueueAnkiLibraryCard } from '@/utils/chatApi';
+import { queueSavedFlashcard } from '@/components/anki/utils/queueSavedFlashcard';
 import { dispatchOpenMediaRef } from '@/features/learning-hub/apps/views/media/mediaRefEvents';
 import { findFirstMediaRef } from '@/features/learning-hub/apps/views/media/mediaRefTime';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 
+// These values are also stored in older questions, both with and without the 错因: prefix.
 const ERROR_ATTRIBUTION_REASONS = ['概念不清', '计算失误', '审题遗漏', '公式记错'] as const;
+type ErrorReason = (typeof ERROR_ATTRIBUTION_REASONS)[number];
+const actionClass = '!h-7 !px-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04]';
 
 /** 每道题的追问都是独立话题：新开对话再填入，不混进正在聊的别的会话 */
 function prefillNewChat(content: string): void {
@@ -102,6 +104,12 @@ export const QuestionFollowUpBar: React.FC<{
   sourceAvailable?: boolean;
 }> = ({ question, examId, userAnswer, isCorrect, readOnly = false, sourceAvailable = true }) => {
   const { t } = useTranslation('exam_sheet');
+  const errorLabels: Record<ErrorReason, string> = {
+    概念不清: t('followUp.errorReasons.concept', { defaultValue: '概念不清' }),
+    计算失误: t('followUp.errorReasons.calculation', { defaultValue: '计算失误' }),
+    审题遗漏: t('followUp.errorReasons.detail', { defaultValue: '审题遗漏' }),
+    公式记错: t('followUp.errorReasons.formula', { defaultValue: '公式记错' }),
+  };
   const labels = {
     stem: t('followUp.stem', { defaultValue: '题目：' }),
     options: t('followUp.options', { defaultValue: '选项：' }),
@@ -183,15 +191,12 @@ export const QuestionFollowUpBar: React.FC<{
       });
       const savedId =
         response.savedIds?.[0] ?? response.cardIdMappings?.[0]?.persistedId ?? null;
-      if (savedId) {
-        await enqueueAnkiLibraryCard(savedId);
-        requestFlashcardsDueRefresh();
-      }
-      const ok = Boolean(savedId);
-      if (ok) {
-        showGlobalNotification('success', t('followUp.flashcardCreated', { defaultValue: '已将该题加入闪卡复习队列' }));
-      } else {
+      if (!savedId) {
         showGlobalNotification('error', t('followUp.flashcardFailed', { defaultValue: '转闪卡失败，请稍后重试' }));
+        return;
+      }
+      if (await queueSavedFlashcard(savedId)) {
+        showGlobalNotification('success', t('followUp.flashcardCreated', { defaultValue: '已将该题加入闪卡复习队列' }));
       }
     } catch (err) {
       showGlobalNotification('error', getErrorMessage(err));
@@ -200,7 +205,7 @@ export const QuestionFollowUpBar: React.FC<{
     }
   };
 
-  const handleToggleErrorReason = async (reason: string) => {
+  const handleToggleErrorReason = async (reason: ErrorReason) => {
     if (readOnly || !sourceAvailable || savingErrorReason) return;
     const prevReason = selectedErrorReason;
     const nextReason = selectedErrorReason === reason ? null : reason;
@@ -224,12 +229,12 @@ export const QuestionFollowUpBar: React.FC<{
       showGlobalNotification(
         'success',
         nextReason
-          ? t('followUp.errorTagSaved', { reason: nextReason, defaultValue: `已标记错因：${nextReason}` })
+          ? t('followUp.errorTagSaved', { reason: errorLabels[nextReason], defaultValue: '已标记错因：{{reason}}' })
           : t('followUp.errorTagCleared', { defaultValue: '已清除错因标记' }),
       );
-    } catch (err) {
+    } catch {
       setSelectedErrorReason(prevReason);
-      showGlobalNotification('error', getErrorMessage(err));
+      showGlobalNotification('error', t('followUp.errorTagFailed', { defaultValue: '错因保存失败，已恢复原选择。' }));
     } finally {
       setSavingErrorReason(false);
     }
@@ -238,10 +243,10 @@ export const QuestionFollowUpBar: React.FC<{
   return (
     <div className="space-y-2 pt-2.5 border-t border-border/35">
       <div className="flex flex-wrap items-center gap-1.5">
-        <DsButton variant="ghost" size="sm" onClick={askAi} className="!h-7 !px-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04] [@media(pointer:coarse)]:!min-h-11">
+        <DsButton variant="ghost" size="sm" onClick={askAi} className={actionClass}>
           <ChatCircleText size={14} aria-hidden="true" />{t('followUp.askAction', { defaultValue: '问 AI 讲解' })}
         </DsButton>
-        <DsButton variant="ghost" size="sm" onClick={similar} className="!h-7 !px-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04] [@media(pointer:coarse)]:!min-h-11">
+        <DsButton variant="ghost" size="sm" onClick={similar} className={actionClass}>
           <CopySimple size={14} aria-hidden="true" />{t('followUp.similarAction', { defaultValue: '生成同类题' })}
         </DsButton>
         {!readOnly && (
@@ -250,7 +255,7 @@ export const QuestionFollowUpBar: React.FC<{
             size="sm"
             disabled={creatingCard}
             onClick={() => void handleCreateFlashcard()}
-            className="!h-7 !px-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04] [@media(pointer:coarse)]:!min-h-11"
+            className={actionClass}
           >
             <Cards size={14} aria-hidden="true" />
             {t('followUp.toFlashcardAction', { defaultValue: '转闪卡' })}
@@ -262,13 +267,13 @@ export const QuestionFollowUpBar: React.FC<{
             size="sm"
             onClick={() => dispatchOpenMediaRef(mediaSource.resourceId, mediaSource.seconds)}
             title={t('followUp.mediaSourceTitle', { time: mediaSource.label, defaultValue: '回到课程 {{time}}，重看这道题依据的片段' })}
-            className="!h-7 !px-2.5 font-mono text-xs tabular-nums text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04] [@media(pointer:coarse)]:!min-h-11"
+            className={`${actionClass} font-mono tabular-nums`}
           >
             <Play size={13} weight="fill" aria-hidden="true" />
             {t('followUp.mediaSourceAction', { time: mediaSource.label, defaultValue: '回看 {{time}}' })}
           </DsButton>
         ) : sourceId ? (
-          <DsButton variant="ghost" size="sm" onClick={openSource} className="!h-7 !px-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04] [@media(pointer:coarse)]:!min-h-11">
+          <DsButton variant="ghost" size="sm" onClick={openSource} className={actionClass}>
             <FileText size={14} aria-hidden="true" />{t('followUp.sourceAction', { defaultValue: '出处' })}
           </DsButton>
         ) : null}
@@ -282,20 +287,21 @@ export const QuestionFollowUpBar: React.FC<{
           {ERROR_ATTRIBUTION_REASONS.map((reason) => {
             const active = selectedErrorReason === reason;
             return (
-              <button
+              <DsButton
                 key={reason}
-                type="button"
+                variant="ghost"
+                size="sm"
                 disabled={savingErrorReason}
                 aria-pressed={active}
                 onClick={() => void handleToggleErrorReason(reason)}
-                className={`rounded-full border px-2.5 py-0.5 text-xs transition-colors [@media(pointer:coarse)]:min-h-9 ${
+                className={`!h-auto max-w-full whitespace-normal rounded-full border px-2.5 py-0.5 text-xs transition-colors ${
                   active
                     ? 'border-primary/60 bg-primary/10 font-medium text-primary'
                     : 'border-border/50 bg-muted/20 text-muted-foreground hover:border-border hover:text-foreground'
                 }`}
               >
-                {reason}
-              </button>
+                {errorLabels[reason]}
+              </DsButton>
             );
           })}
         </div>
