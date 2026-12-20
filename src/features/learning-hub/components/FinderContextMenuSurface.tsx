@@ -1,12 +1,16 @@
 import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
-import { addVisualViewportChangeListener, getVisualViewportSize } from '@/components/ui/visualViewport';
+import {
+  addVisualViewportChangeListener,
+  getStorageWarningHeight,
+  getVisualViewportSize,
+  subscribeStorageWarningHeight,
+} from '@/components/ui/visualViewport';
 import { Z_INDEX } from '@/config/zIndex';
 import { useLiquidGlassLens, WallpaperReplica } from '@/features/workbench/core/liquidGlassLens';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
-import { getStorageWarningHeight, subscribeStorageWarningHeight } from '@/app/shell/mobileShell';
 import { cn } from '@/utils/cn';
 import { isMobilePlatform } from '@/utils/platform';
 import '@/features/workbench/styles/workbench.tokens.css';

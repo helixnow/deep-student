@@ -529,10 +529,11 @@ it('RF-P5-workshop-assembly: proposal card → 开始做 → 安装 → opens on
     await clickEnabled(chat2.getByTestId('workshop-more'));
     fireEvent.click(await screen.findByTestId('workshop-menu-restore-previous'));
     await waitFor(async () => expect((await packages.verify(pluginId)).version, alerts(chat2)).toBe('1.0.0'), { timeout: 15_000 });
-    await waitFor(async () => expect((await rpc.status(draft.id)).state).toBe('installed'));
-    // The state was already 「已安装」 before going back: wait for the retained version to be running again.
+    // Both versions can be installed and running. Wait for the Host to record the rollback.
+    await waitFor(async () => {
+      expect(await rpc.status(draft.id), alerts(chat2)).toMatchObject({ state: 'installed', version: '1.0.0' });
+    }, { timeout: 5000 });
     await waitFor(() => expect(running(), alerts(chat2) || 'running').toBe(true), { timeout: 5000 });
-    expect(await rpc.status(draft.id)).toMatchObject({ version: '1.0.0' });
 
     step = 14;
     // ── 14. 卸载 from the chat card, then 恢复 from the same card ──

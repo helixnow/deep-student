@@ -64,7 +64,6 @@ import { abortStagedUpload, stageBlobUpload } from '@/utils/stagedUpload';
 import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { readShellPlatform } from '@/ui-kernel/services/shell-platform';
-import { formatTranscriptForWebExport } from '@/features/learning-hub/apps/views/media/transcriptExport';
 import { mediaTranscriptApi } from '@/features/learning-hub/apps/views/media/mediaTranscriptApi';
 import {
   BilibiliLinkDialog,
@@ -460,6 +459,7 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
             }
             if (readShellPlatform()?.kind === 'mobile' || isWebUiShell() || !isTauriEnvironment()) {
               const transcript = await mediaTranscriptApi.get(item.id);
+              const { formatTranscriptForWebExport } = await import('@/features/learning-hub');
               const content = formatTranscriptForWebExport(transcript.segments, action.format);
               const saved = await fileManager.saveTextFile({
                 defaultFileName: `${base}.${action.format}`,

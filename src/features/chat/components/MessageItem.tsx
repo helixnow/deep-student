@@ -332,7 +332,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     if (messageRootRef.current) suppressTouchRelease(messageRootRef.current);
     setTouchBarOpen(true);
   }, [textSelection]);
-  const longPress = useLongPress({
+  const { bind: pressHandlers, cancel: cancelLongPress } = useLongPress({
     onLongPress: handleMessageLongPress,
     disabled: !longPressEnabled,
     // ★ P0 修复：延时 450→600ms 让系统文本选择（~500ms）先行；
@@ -344,21 +344,21 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   const longPressBind = useMemo(() => {
     if (!longPressEnabled) return {};
     return {
-      ...longPress.bind,
+      ...pressHandlers,
       onPointerDown: (e: React.PointerEvent) => {
-        if (e.pointerType === 'mouse' || e.isPrimary === false || isMessageControl(e.target)) return longPress.cancel();
-        longPress.bind.onPointerDown(e);
+        if (e.pointerType === 'mouse' || e.isPrimary === false || isMessageControl(e.target)) return cancelLongPress();
+        pressHandlers.onPointerDown(e);
       },
       onTouchStart: (e: React.TouchEvent) => {
-        if (e.touches.length !== 1 || isMessageControl(e.target)) return longPress.cancel();
-        longPress.bind.onTouchStart(e);
+        if (e.touches.length !== 1 || isMessageControl(e.target)) return cancelLongPress();
+        pressHandlers.onTouchStart(e);
       },
       onClickCapture: (e: React.MouseEvent) => {
         // 原生选字可能吞掉松手 click，不能随之吞掉下一次按钮点击。
-        if (e.detail > 0 && !isMessageControl(e.target)) longPress.bind.onClickCapture(e);
+        if (e.detail > 0 && !isMessageControl(e.target)) pressHandlers.onClickCapture(e);
       },
     };
-  }, [longPressEnabled, longPress.bind, longPress.cancel]);
+  }, [longPressEnabled, pressHandlers, cancelLongPress]);
   const closeTouchBar = useCallback(() => setTouchBarOpen(false), []);
 
   // 🆕 翻译 Popover 状态（P0-3：内联卡片挂在消息 DOM 流内，不再需要选区 rect）
@@ -859,10 +859,10 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
 
   useEffect(() => {
     if (!longPressEnabled) {
-      longPress.cancel();
+      cancelLongPress();
       setTouchBarOpen(false);
     }
-  }, [longPressEnabled, longPress.cancel]);
+  }, [longPressEnabled, cancelLongPress]);
   
   // 🔧 上下文引用预览回调
   // 发射事件让上层组件（ChatContainer/ChatV2Page）处理跳转到 Learning Hub

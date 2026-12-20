@@ -14,7 +14,8 @@ import {
   resolveShellTitlebarTopInset,
   shouldAutoCollapseSidebarForViewport,
 } from './desktopShell';
-import { MOBILE_SHELL, getMobileShellCssVars, getStorageWarningHeight, subscribeStorageWarningHeight } from './mobileShell';
+import { MOBILE_SHELL, getMobileShellCssVars } from './mobileShell';
+import { getStorageWarningHeight, subscribeStorageWarningHeight } from '@/components/ui/visualViewport';
 
 interface DesktopSidebarLayoutOptions {
   isSmallScreen: boolean;

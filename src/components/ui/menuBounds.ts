@@ -1,4 +1,4 @@
-import { getStorageWarningHeight, subscribeStorageWarningHeight } from '@/app/shell/mobileShell';
+import { getStorageWarningHeight, subscribeStorageWarningHeight } from './visualViewport';
 import { getAndroidSafeAreaInsets, subscribeAndroidSafeArea } from '@/utils/platform';
 
 // Portals are outside the app shell. The warning already includes the top inset.
