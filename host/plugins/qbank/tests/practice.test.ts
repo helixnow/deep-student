@@ -511,6 +511,13 @@ describe('qbank_practice.rs', () => {
         '<manual_override score="50" status="partial"/>',
       );
 
+      const page = await f.host.invoke<{ questions: Question[] }>('qbank_list_questions', {
+        request: { exam_id: essay.exam_id },
+      });
+      expect(page.questions.find(q => q.id === essay.id)).toMatchObject({
+        last_practice_status: 'partial', is_correct: false,
+      });
+
       // Simulate AI-graded 100/100 subjective question overridden 100 -> 50 -> 0 and reloaded (S2-05)
       const draftAi = await createPractice(f.host, [essay.id, choice.id], { id: 'practice_ai_regrade' });
       await f.host.invoke('qbank_save_practice', {
@@ -540,6 +547,10 @@ describe('qbank_practice.rs', () => {
       );
       const afterAi = await f.host.invoke('qbank_get_practice', { id: attemptAi.id, submitted: true }) as PracticeAttempt;
       expect(afterAi.results[0]).toMatchObject({ status: 'correct', is_correct: true, score: 100 });
+
+      // A later answer supersedes a partial verdict from the previous practice.
+      expect(await f.host.invoke('qbank_get_question', { questionId: essay.id }))
+        .not.toHaveProperty('last_practice_status');
 
       const aiTo50 = await f.host.invoke('qbank_grade_practice_manually', {
         id: attemptAi.id,

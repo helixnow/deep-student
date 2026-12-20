@@ -412,7 +412,7 @@ user_answer统一字符串：判断题"true"/"false"；数值"3.14"；多空填�
     },
     {
       name: 'builtin-qbank_batch_import',
-      description: '提交当前对话模型的v2文档，原子保存材料/题组/子题，最多200题。needs_review 不自动提交；仅 committed=true 表示成功。新建题目集默认存到当前学习空间，告诉用户在资料库打开该学习空间并选择题目集。',
+      description: '提交当前对话模型的v2文档，原子保存材料/题组/子题，最多200题。needs_review 不自动提交；仅 committed=true 表示成功。新建题目集默认存到当前学习空间。成功后引导用户从会话“产物”打开题目集，或在“资料库”打开该学习空间并选择题目集。不要假设存在桌面侧栏。',
       inputSchema: {
         type: 'object',
         properties: {

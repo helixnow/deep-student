@@ -284,6 +284,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   const outlineViewRef = useRef<OutlineViewHandle>(null);
   const mindMapViewRef = useRef<MindMapViewHandle>(null);
   const outlineResumeRef = useRef<OutlineResumePoint | null>(null);
+  const outlineEntryVersion = useRef<number | null>(null);
   const isCoarsePointer = useCoarsePointer();
   const isMobileScreen = useMobileScreen();
   const normalizedView: 'outline' | 'mindmap' = currentView === 'outline' ? 'outline' : 'mindmap';
@@ -380,7 +381,17 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
 
       if (prev === 'outline') {
         state.setViewViewport('outline', { scrollTop: outlineViewRef.current?.getScrollTop() ?? 0 });
+        // Blur may have committed the last outline title. A changed tree no longer fits
+        // the touch viewport saved before editing. Keep a user's pan on plain switches.
+        const current = storeApi.getState();
+        if (
+          isCoarsePointer && current.viewports.mindmap &&
+          outlineEntryVersion.current !== null && outlineEntryVersion.current !== current._documentVersion
+        ) {
+          storeApi.setState({ viewports: { ...current.viewports, mindmap: undefined } });
+        }
       } else if (prev === 'mindmap') {
+        outlineEntryVersion.current = storeApi.getState()._documentVersion;
         try {
           const vp = mindMapViewRef.current?.getViewport();
           if (vp) state.setViewViewport('mindmap', vp);
@@ -406,7 +417,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
         }
       }
     },
-    [storeApi],
+    [storeApi, isCoarsePointer],
   );
 
   useEffect(() => registerMindMapViewController(storeApi, { switchView }), [storeApi, switchView]);

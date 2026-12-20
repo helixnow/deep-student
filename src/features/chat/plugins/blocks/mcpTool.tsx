@@ -305,6 +305,9 @@ interface ToolErrorProps {
 const ToolError: React.FC<ToolErrorProps> = ({ error, onRetry, retryDisabledReason }) => {
   const { t } = useTranslation('chatV2');
   const localizedError = useMemo(() => {
+    if (error === 'args must contain valid JSON for an object.' || error === 'args must be an object.') {
+      return t('blocks.mcpTool.invalidArguments');
+    }
     const translated = t(error, { defaultValue: '' });
     return translated || error;
   }, [error, t]);

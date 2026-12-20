@@ -44,7 +44,7 @@ import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
-import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { useTodoRowMenu } from '../useTodoRowMenu';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { haptics } from '@/hooks/mobile';
@@ -87,7 +87,7 @@ export const PriorityIcon: React.FC<{ priority: TodoPriority; className?: string
 
 // 勾选圈按优先级着色（一眼识别轻重；none 保持中性并在 hover 时转主色）
 const PRIORITY_CHECKBOX_CLASS: Record<TodoPriority, string> = {
-  none: 'border-[color:var(--border-default)] group-hover:border-[color:hsl(var(--primary))] group-focus-within:border-[color:hsl(var(--primary))]',
+  none: 'border-[color:var(--border-default)]',
   low: 'border-[color:hsl(var(--info))]/75',
   medium: 'border-[color:hsl(var(--warning))]/80',
   high: 'border-[color:hsl(var(--brand-warm,var(--warning)))]',
@@ -384,6 +384,7 @@ const TOUCH_PRIORITY_ORDER: TodoPriority[] = ['urgent', 'high', 'medium', 'low',
 const TouchRowMoreMenu: React.FC<{
   item: TodoItem;
   isCompleted: boolean;
+  triggerRef?: React.Ref<HTMLElement>;
   compact?: boolean;
   className?: string;
   linksCount?: number;
@@ -392,11 +393,12 @@ const TouchRowMoreMenu: React.FC<{
   onStartRename?: () => void;
   onReschedule: () => void;
   onDelete: (id: string) => void;
-  /** 读取行容器实时宽度：>=440px 时行内已外露 CaretRight 与 Paperclip，菜单内不再重复渲染 */
+  /** 宽行已有附件入口，桌面宽行另有详情入口，按需去重。 */
   getContainerWidth?: () => number;
 }> = ({
   item,
   isCompleted,
+  triggerRef,
   compact = false,
   className,
   linksCount = 0,
@@ -440,7 +442,7 @@ const TouchRowMoreMenu: React.FC<{
       onDoubleClick={(e) => e.stopPropagation()}
     >
       <Popover open={open} onOpenChange={handleOpenChange}>
-        <PopoverTrigger asChild>
+        <PopoverTrigger asChild ref={triggerRef} aria-haspopup="menu">
           <DsButton
             variant="utility"
             size="icon"
@@ -460,7 +462,7 @@ const TouchRowMoreMenu: React.FC<{
         </PopoverTrigger>
         <PopoverContent
           align="end"
-          className="w-52 rounded-[var(--radius-shell-control)] p-1.5"
+          className="max-h-[calc(100dvh-2rem)] w-52 overflow-y-auto overscroll-contain rounded-[var(--radius-shell-control)] p-1.5"
           role="menu"
           aria-label={t('todo:actions.more')}
         >
@@ -482,7 +484,7 @@ const TouchRowMoreMenu: React.FC<{
               <span>{t('todo:links.openFromRow', { count: linksCount })}</span>
             </DsButton>
           )}
-          {isUnder440 && onOpenDetail && (
+          {(!compact || isUnder440) && onOpenDetail && (
             <DsButton
               type="button"
               variant="ghost"
@@ -627,9 +629,8 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
   const links = useMemo(() => parseAttachments(item.attachmentsJson), [item.attachmentsJson]);
   const isCompleted = item.status === 'completed';
   const repeatRule = parseRepeatRule(item.repeatJson);
-  const isTouchPrimary = useMediaQuery('(pointer: coarse)');
   // 番茄钟正在专注这一项：行尾按钮常显并换成强调色，否则看不出哪条待办在计时
-  const { chooseTask, taskDialog } = usePomodoroTaskSwitch();
+  const { chooseTask, taskDialog, nextFocusDuration } = usePomodoroTaskSwitch();
   const isFocusing = usePomodoroStore((s) => s.mode === 'work' && s.currentTaskId === item.id);
 
   const [isEditing, setIsEditing] = useState(false);
@@ -660,6 +661,14 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
     baseX: number;
     locked: boolean | 'rejected';
   }>({ pointerId: -1, startX: 0, startY: 0, baseX: 0, locked: false });
+
+  const { touch: isTouchPrimary, trigger, bind } = useTodoRowMenu(
+    isEditing || checkMode || completing || actionsOpen || dragging,
+    () => {
+      // 已长按打开菜单，松手前的水平位移不能再触发滑动完成。
+      gestureRef.current.pointerId = -1;
+    },
+  );
 
   const setDrag = useCallback((x: number) => {
     dragXRef.current = x;
@@ -766,6 +775,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
     (e: React.PointerEvent) => {
       // 用户开始交互即取消滑动提示动画（同值 setState 会被 React 跳过）
       setSwipeHintPlaying(false);
+      suppressClickRef.current = false;
       if (!swipeEnabled || e.pointerType === 'mouse') return;
       // 屏幕边缘起手保留给页级布局手势（MobileSlidingLayout 边缘优先）
       if (
@@ -1067,21 +1077,31 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
             className={cn(
               'flex h-5 w-5 items-center justify-center rounded-full border-[1.5px] transition-colors duration-150 motion-reduce:transition-none',
               PRIORITY_CHECKBOX_CLASS[item.priority as TodoPriority] ?? PRIORITY_CHECKBOX_CLASS.none,
+              !isTouchPrimary && item.priority === 'none' && 'group-hover:border-[color:hsl(var(--primary))] group-focus-within:border-[color:hsl(var(--primary))]',
             )}
           >
-            <Check
-              size={12}
-              className={cn(
-                'opacity-0 transition-opacity duration-150 group-hover:opacity-40 group-focus-within:opacity-40 motion-reduce:transition-none',
-                PRIORITY_CHECK_ICON_CLASS[item.priority as TodoPriority] ?? PRIORITY_CHECK_ICON_CLASS.none,
-              )}
-            />
+            {/* A touch hold focuses the row without completing it. */}
+            {!isTouchPrimary && (
+              <Check
+                size={12}
+                className={cn(
+                  'opacity-0 transition-opacity duration-150 group-hover:opacity-40 group-focus-within:opacity-40 motion-reduce:transition-none',
+                  PRIORITY_CHECK_ICON_CLASS[item.priority as TodoPriority] ?? PRIORITY_CHECK_ICON_CLASS.none,
+                )}
+              />
+            )}
           </div>
         )}
       </button>
       )}
 
-      <div className="flex min-w-0 flex-1 flex-col justify-center">
+      <div
+        {...bind}
+        className={cn(
+          'flex min-w-0 flex-1 flex-col justify-center',
+          isTouchPrimary && !isEditing && 'min-h-11 select-none [-webkit-touch-callout:none]',
+        )}
+      >
         {isEditing && onRename ? (
           <RowTitleEditor
             value={item.title}
@@ -1096,7 +1116,11 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
             <button
               type="button"
               data-testid={`todo-row-title-${item.id}`}
-              className="min-w-0 max-w-full cursor-pointer bg-transparent p-0 text-left text-sm [@media(pointer:coarse)]:text-base focus:outline-none focus-visible:underline [@media(pointer:coarse)]:-my-3 [@media(pointer:coarse)]:py-3"
+              data-long-press-target=""
+              className={cn(
+                'min-w-0 max-w-full cursor-pointer bg-transparent p-0 text-left text-sm [@media(pointer:coarse)]:text-base focus:outline-none focus-visible:underline [@media(pointer:coarse)]:-my-3 [@media(pointer:coarse)]:py-3',
+                isTouchPrimary && 'w-full',
+              )}
               title={onRename && !isCompleted ? t('todo:actions.editTitleHint') : item.title}
               onClick={(e) => {
                 e.stopPropagation();
@@ -1275,8 +1299,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
         )}
       </div>
 
-      {/* 行尾操作按钮：窄容器（详情抽屉展开/四象限双列/390px 移动屏）下将次要按钮收进单一「更多」入口，
-          保证中间 min-w-0 flex-1 的任务主标题永远清晰可读；触屏与窄容器均消除热区重叠 */}
+      {/* 触屏长按标题，窄桌面保留「更多」，专注快捷键仍可直接点按。 */}
       <div
         className="flex flex-shrink-0 items-center gap-1 [@media(pointer:coarse)]:gap-1"
         onClick={(e) => e.stopPropagation()}
@@ -1314,27 +1337,29 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
           </DsButton>
         )}
 
-        <DsButton
-          variant="utility"
-          size="icon"
-          iconOnly
-          data-testid={`todo-row-detail-${item.id}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onSelect(item.id);
-          }}
-          title={t('todo:actions.openDetail')}
-          aria-label={t('todo:actions.openDetail')}
-          aria-pressed={isSelected}
-          className={cn(
-            'hidden @[440px]/todo-row:inline-flex flex-shrink-0 transition-opacity duration-100 !p-1.5 [@media(pointer:coarse)]:!p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11',
-            isSelected
-              ? 'text-primary opacity-100'
-              : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-85',
-          )}
-        >
-          <CaretRight size={15} weight="bold" />
-        </DsButton>
+        {!isTouchPrimary && (
+          <DsButton
+            variant="utility"
+            size="icon"
+            iconOnly
+            data-testid={`todo-row-detail-${item.id}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelect(item.id);
+            }}
+            title={t('todo:actions.openDetail')}
+            aria-label={t('todo:actions.openDetail')}
+            aria-pressed={isSelected}
+            className={cn(
+              'hidden @[440px]/todo-row:inline-flex flex-shrink-0 transition-opacity duration-100 !p-1.5',
+              isSelected
+                ? 'text-primary opacity-100'
+                : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100',
+            )}
+          >
+            <CaretRight size={15} weight="bold" />
+          </DsButton>
+        )}
 
         {!isCompleted && (
           <DsButton
@@ -1348,16 +1373,24 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
             }}
             title={isFocusing ? t('todo:actions.focusing') : t('todo:actions.startFocusSession')}
             aria-label={isFocusing ? t('todo:actions.focusing') : t('todo:actions.startFocusSession')}
+            aria-description={nextFocusDuration ? `${t('todo:pomodoro.settings.workDuration')} ${nextFocusDuration}` : undefined}
             aria-pressed={isFocusing}
             // 触屏：独立 44px 命中区，严禁负 margin（杜绝热区重叠）
             className={cn(
               'flex-shrink-0 transition-opacity duration-100 !p-1.5 [@media(pointer:coarse)]:!p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11',
+              'max-md:!opacity-100 max-md:!min-h-11 max-md:!min-w-11 max-md:!p-0 !flex-col !gap-0.5',
+              nextFocusDuration && 'max-md:!w-auto [@media(pointer:coarse)]:!w-auto',
               isFocusing
                 ? 'text-primary opacity-100'
                 : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-75',
             )}
           >
             {isFocusing ? <Brain size={16} weight="duotone" /> : <Play size={16} />}
+            {nextFocusDuration && (
+              <span aria-hidden="true" className="text-2xs leading-tight tabular-nums md:hidden [@media(pointer:coarse)]:!block">
+                {nextFocusDuration}
+              </span>
+            )}
           </DsButton>
         )}
 
@@ -1365,6 +1398,8 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
           <TouchRowMoreMenu
             item={item}
             isCompleted={isCompleted}
+            triggerRef={trigger}
+            className="sr-only right-3 focus-within:not-sr-only"
             linksCount={links.length}
             onOpenLinks={links.length > 0 ? handleOpenLinks : undefined}
             onOpenDetail={() => onSelect(item.id)}

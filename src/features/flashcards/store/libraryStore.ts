@@ -11,6 +11,7 @@ import {
   deleteAnkiCard,
   enqueueAnkiLibraryCard,
   listAnkiLibraryCards,
+  moveAnkiCardToDeck,
   resetFsrsCardProgress,
   suspendFsrsCard,
   undoFsrsLastReview,
@@ -20,7 +21,7 @@ import {
 import { getErrorMessage } from '@/utils/errorUtils';
 import { requestFlashcardsDueRefresh } from '../events';
 import { extractClozeIndices, focusClozeForIndex, hasValidCloze } from '../cloze';
-import type { ReviewEditTemplate } from '../reviewCardEditFields';
+import { applyReviewCardEdit, type ReviewEditTemplate } from '../reviewCardEditFields';
 
 export const FLASHCARDS_LIBRARY_PAGE_SIZE = 20;
 export const FLASHCARDS_LIBRARY_PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
@@ -100,6 +101,7 @@ interface FlashcardsLibraryState {
   deleteCard: (cardId: string) => Promise<boolean>;
   bulkEnqueue: (cardIds: string[]) => Promise<boolean>;
   bulkSetSuspended: (cardIds: string[], suspended: boolean) => Promise<boolean>;
+  bulkMove: (cardIds: string[], deckName: string) => Promise<boolean>;
   bulkDelete: (cardIds: string[]) => Promise<boolean>;
   /** 手动新建一张卡片（走后端 save_anki_cards，可选立即入队 FSRS）。 */
   createCard: (input: NewLibraryCardInput) => Promise<boolean>;
@@ -131,6 +133,7 @@ export interface NewLibraryCardInput {
   noteType?: 'Basic' | 'Cloze';
   /** 可选自定义模板 ID（S2-11） */
   templateId?: string | null;
+  template?: ReviewEditTemplate;
   /** 建完立刻进入复习队列（默认 true，否则新卡不会出现在到期队列里） */
   enqueue?: boolean;
 }
@@ -527,9 +530,12 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
       await (suspended ? suspendFsrsCard(card.stateId) : unsuspendFsrsCard(card.stateId));
     }),
 
+    bulkMove: (cardIds, deckName) => deckName.trim()
+      ? runBulkMutation(cardIds, (card) => moveAnkiCardToDeck(card, deckName))
+      : Promise.resolve(false),
     bulkDelete: (cardIds) => runBulkMutation(cardIds, (card) => deleteAnkiCard(card.id)),
 
-    createCard: async ({ front, back, tags = [], deckName, noteType, templateId, enqueue = true }) => {
+    createCard: async ({ front, back, tags = [], deckName, noteType, templateId, template, enqueue = true }) => {
       const trimmedFront = front.trim();
       const trimmedBack = back.trim();
       const trimmedDeck = deckName?.trim();
@@ -599,6 +605,11 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
                 tags,
                 images: [] as string[],
                 extra_fields: {
+                  ...(template && trimmedTemplateId ? applyReviewCardEdit(
+                    { front: trimmedFront, back: trimmedBack },
+                    { front: trimmedFront, back: trimmedBack },
+                    template,
+                  ).extraFields : {}),
                   _source_origin: 'manual',
                   ...(trimmedDeck ? { _deck: trimmedDeck } : {}),
                 },

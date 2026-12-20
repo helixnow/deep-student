@@ -32,12 +32,13 @@ import {
   Rows,
 } from '@phosphor-icons/react';
 import { useMobileSubviewChrome } from '@/components/layout/MobileSubviewChromeContext';
-import { useMobileHeader, useMobileHeaderContextSafe } from '@/components/layout/MobileHeaderContext';
+import { useMobileHeader } from '@/components/layout/MobileHeaderContext';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
 import { cn } from '@/utils/cn';
 
 interface TranslationMainProps {
+  documentTitle?: string;
   srcLang: string;
   setSrcLang: (lang: string) => void;
   tgtLang: string;
@@ -121,6 +122,7 @@ const NARROW_LAYOUT_THRESHOLD = 520;
 const TOOLBAR_COMPACT_THRESHOLD = 860;
 
 export const TranslationMain: React.FC<TranslationMainProps> = ({
+  documentTitle,
   srcLang,
   setSrcLang,
   tgtLang,
@@ -239,17 +241,11 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
   }, [isActive, useSettingsPage, showPromptEditor, setShowPromptEditor]);
 
   // ========== 移动端统一顶栏（< 768px）：通过非受控 AppMenu 暴露真实可见的「更多」菜单项 ==========
-  const mobileHeaderCtx = useMobileHeaderContextSafe();
-  const hostTitleRef = useRef<string>('');
+  // 顶栏在切换瞬间仍可能显示前一份资料。只发布当前节点的名称，避免把旧标题循环写回宿主。
   const settingsTitle = t('translation:prompt_editor.title');
-  const fallbackPageTitle = t('translation:page_title');
-  const liveCtxTitle = mobileHeaderCtx?.config?.title?.trim() ?? '';
-  if (liveCtxTitle && liveCtxTitle !== settingsTitle && liveCtxTitle !== fallbackPageTitle) {
-    hostTitleRef.current = liveCtxTitle;
-  }
   const resolvedMobileTitle = !useSettingsPage && showPromptEditor
     ? settingsTitle
-    : (hostTitleRef.current || fallbackPageTitle);
+    : (documentTitle?.trim() || t('translation:page_title'));
 
   const handleMobileHeaderBack = useCallback(() => {
     if (!useSettingsPage && showPromptEditor) {

@@ -3,7 +3,7 @@
  *
  * - 网格视图：缩略卡（名称 / 类型徽标 / 内置或自定义 / 字段数 / 正反面预览切换），
  *   hover / 键盘聚焦时浮现操作（编辑、复制副本、导出、删除）；
- * - 列表视图：紧凑行，同一套操作；
+ * - 列表视图：紧凑行，同一套操作；触屏长按卡片或行可复制、导出、删除；
  * - 删除采用行内二次确认（8 秒后自动还原），内置模板给出"升级会复活"的诚实提示；
  * - 键盘导航：方向键在卡片间移动，Enter 打开（选择模式下为选用），Delete 触发删除确认；
  * - 加载骨架 / 空态 / 无匹配态。
@@ -15,6 +15,9 @@ import {
   Star, Warning, Plus, FunnelSimple, Cards,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { AppMenu, AppMenuContent, AppMenuItem, AppMenuSeparator, AppMenuTrigger } from '@/components/ui/app-menu';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { isMobilePlatform } from '@/utils/platform';
 import { IframePreview } from '@/components/SharedPreview';
 import {
   buildCardFaceCss,
@@ -160,6 +163,7 @@ const TemplateBadges: React.FC<{ template: CustomAnkiTemplate; isDefault: boolea
 /* ── 操作组（网格 hover 浮现 / 列表行尾） ── */
 
 interface CardActionsProps {
+  touchMenu: boolean;
   template: CustomAnkiTemplate;
   isDefault: boolean;
   isSelectingMode: boolean;
@@ -172,6 +176,7 @@ interface CardActionsProps {
 }
 
 const CardActions: React.FC<CardActionsProps> = ({
+  touchMenu,
   template,
   isDefault,
   isSelectingMode,
@@ -211,58 +216,78 @@ const CardActions: React.FC<CardActionsProps> = ({
       <DsButton variant="utility" size="icon" iconOnly onClick={onEdit} aria-label={t('edit_tooltip')} title={t('edit_tooltip')}>
         <PencilSimple size={16} />
       </DsButton>
-      <DsButton variant="utility" size="icon" iconOnly onClick={onDuplicate} aria-label={t('duplicate_tooltip')} title={t('duplicate_tooltip')}>
-        <Copy size={16} />
-      </DsButton>
-      <DsButton variant="utility" size="icon" iconOnly onClick={onExport} aria-label={t('export_tooltip')} title={t('export_tooltip')}>
-        <Download size={16} />
-      </DsButton>
-      <DsButton variant="danger" size="icon" iconOnly onClick={onRequestDelete} aria-label={t('delete_tooltip')} title={t('delete_tooltip')}>
-        <Trash size={16} />
-      </DsButton>
+      {!touchMenu && (
+        <>
+          <DsButton variant="utility" size="icon" iconOnly onClick={onDuplicate} aria-label={t('duplicate_tooltip')} title={t('duplicate_tooltip')}>
+            <Copy size={16} />
+          </DsButton>
+          <DsButton variant="utility" size="icon" iconOnly onClick={onExport} aria-label={t('export_tooltip')} title={t('export_tooltip')}>
+            <Download size={16} />
+          </DsButton>
+          <DsButton variant="danger" size="icon" iconOnly onClick={onRequestDelete} aria-label={t('delete_tooltip')} title={t('delete_tooltip')}>
+            <Trash size={16} />
+          </DsButton>
+        </>
+      )}
     </div>
   );
 };
 
 /* ── 网格缩略卡 ── */
 
-interface TemplateCardProps {
-  template: CustomAnkiTemplate;
+interface TemplateItemProps extends CardActionsProps {
   isSelected: boolean;
-  isDefault: boolean;
   isPendingDelete: boolean;
   focusable: boolean;
-  isSelectingMode: boolean;
-  onTemplateSelected?: (template: CustomAnkiTemplate) => void;
-  renderPreview: RenderPreview;
   onSelect: () => void;
-  onEdit: () => void;
-  onDuplicate: () => void;
-  onExport: () => void;
-  onRequestDelete: () => void;
   onConfirmDelete: () => void;
   onCancelDelete: () => void;
-  onSetDefault: () => void;
 }
 
-const TemplateCard: React.FC<TemplateCardProps> = ({
-  template,
-  isSelected,
-  isDefault,
-  isPendingDelete,
-  focusable,
-  isSelectingMode,
-  onTemplateSelected,
-  renderPreview,
-  onSelect,
-  onEdit,
-  onDuplicate,
-  onExport,
-  onRequestDelete,
-  onConfirmDelete,
-  onCancelDelete,
-  onSetDefault,
-}) => {
+const TemplateItem: React.FC<React.PropsWithChildren<TemplateItemProps & { layout: TemplateViewMode }>> = (props) => {
+  const { t } = useTranslation('template');
+  const { template, layout, isSelected, isPendingDelete, focusable, touchMenu, onSelect, children } = props;
+  const item = (
+    <div
+      className={cn(layout === 'grid' ? 'wb-tm-card ui-press' : 'wb-tm-row',
+        !template.is_active && 'inactive', touchMenu && 'w-full min-w-0 select-none')}
+      data-selected={isSelected || undefined}
+      data-agent-entity={`templates:${template.id}`}
+      data-template-item
+      role="listitem"
+      tabIndex={focusable ? 0 : -1}
+      onClick={onSelect}
+      aria-label={template.name}
+      aria-keyshortcuts={touchMenu ? 'Shift+F10' : undefined}
+    >
+      {children}
+      {isPendingDelete ? (
+        <div className={layout === 'list' ? 'wb-tm-row-confirm' : undefined} onClick={(e) => e.stopPropagation()}>
+          <InlineDeleteConfirm template={template} onConfirm={props.onConfirmDelete} onCancel={props.onCancelDelete} />
+        </div>
+      ) : (
+        <CardActions {...props} />
+      )}
+    </div>
+  );
+  if (!touchMenu) return item;
+  return (
+    <AppMenu mode="context" className="!static min-w-0">
+      <AppMenuTrigger longPress asChild>{item}</AppMenuTrigger>
+      <AppMenuContent width={200} aria-label={template.name}>
+        <AppMenuItem icon={<Copy size={16} />} onClick={props.onDuplicate}>{t('duplicate_tooltip')}</AppMenuItem>
+        <AppMenuItem icon={<Download size={16} />} onClick={props.onExport}>{t('export_tooltip')}</AppMenuItem>
+        <AppMenuSeparator />
+        <AppMenuItem destructive icon={<Trash size={16} />} onClick={props.onRequestDelete}>
+          {t('delete_tooltip')}
+        </AppMenuItem>
+      </AppMenuContent>
+    </AppMenu>
+  );
+};
+
+const TemplateCard: React.FC<TemplateItemProps & { renderPreview: RenderPreview }> = ({ renderPreview, ...props }) => {
+  const { template, isDefault } = props;
   const { t, i18n } = useTranslation('template');
   const [previewSide, setPreviewSide] = useState<'front' | 'back'>('front');
 
@@ -273,16 +298,7 @@ const TemplateCard: React.FC<TemplateCardProps> = ({
   const updatedLabel = formatTemplateDate(template.updated_at, i18n.language);
 
   return (
-    <div
-      className={cn('wb-tm-card ui-press', !template.is_active && 'inactive')}
-      data-selected={isSelected || undefined}
-      data-agent-entity={`templates:${template.id}`}
-      data-template-item
-      role="listitem"
-      tabIndex={focusable ? 0 : -1}
-      onClick={onSelect}
-      aria-label={template.name}
-    >
+    <TemplateItem {...props} layout="grid">
       <div className="wb-tm-card-header">
         <div className="min-w-0">
           <h4 className="wb-tm-card-title" title={template.name}>{template.name}</h4>
@@ -350,63 +366,19 @@ const TemplateCard: React.FC<TemplateCardProps> = ({
           )}
         </div>
       </div>
-
-      {isPendingDelete ? (
-        <div onClick={(e) => e.stopPropagation()}>
-          <InlineDeleteConfirm template={template} onConfirm={onConfirmDelete} onCancel={onCancelDelete} />
-        </div>
-      ) : (
-        <CardActions
-          template={template}
-          isDefault={isDefault}
-          isSelectingMode={isSelectingMode}
-          onTemplateSelected={onTemplateSelected}
-          onEdit={onEdit}
-          onDuplicate={onDuplicate}
-          onExport={onExport}
-          onRequestDelete={onRequestDelete}
-          onSetDefault={onSetDefault}
-        />
-      )}
-    </div>
+    </TemplateItem>
   );
 };
 
 /* ── 列表行 ── */
 
-type TemplateListRowProps = Omit<TemplateCardProps, 'renderPreview'>;
-
-const TemplateListRow: React.FC<TemplateListRowProps> = ({
-  template,
-  isSelected,
-  isDefault,
-  isPendingDelete,
-  focusable,
-  isSelectingMode,
-  onTemplateSelected,
-  onSelect,
-  onEdit,
-  onDuplicate,
-  onExport,
-  onRequestDelete,
-  onConfirmDelete,
-  onCancelDelete,
-  onSetDefault,
-}) => {
+const TemplateListRow: React.FC<TemplateItemProps> = (props) => {
+  const { template, isDefault } = props;
   const { t, i18n } = useTranslation('template');
   const updatedLabel = formatTemplateDate(template.updated_at, i18n.language);
 
   return (
-    <div
-      className={cn('wb-tm-row', !template.is_active && 'inactive')}
-      data-selected={isSelected || undefined}
-      data-agent-entity={`templates:${template.id}`}
-      data-template-item
-      role="listitem"
-      tabIndex={focusable ? 0 : -1}
-      onClick={onSelect}
-      aria-label={template.name}
-    >
+    <TemplateItem {...props} layout="list">
       <div className="wb-tm-row-main">
         <div className="wb-tm-row-title-line">
           <span className="wb-tm-row-name" title={template.name}>{template.name}</span>
@@ -420,24 +392,7 @@ const TemplateListRow: React.FC<TemplateListRowProps> = ({
         <span>{t('fields_count', { count: template.fields.length })}</span>
         {updatedLabel && <span>{t('templateMgmt.updated_short', { date: updatedLabel })}</span>}
       </div>
-      {isPendingDelete ? (
-        <div className="wb-tm-row-confirm" onClick={(e) => e.stopPropagation()}>
-          <InlineDeleteConfirm template={template} onConfirm={onConfirmDelete} onCancel={onCancelDelete} />
-        </div>
-      ) : (
-        <CardActions
-          template={template}
-          isDefault={isDefault}
-          isSelectingMode={isSelectingMode}
-          onTemplateSelected={onTemplateSelected}
-          onEdit={onEdit}
-          onDuplicate={onDuplicate}
-          onExport={onExport}
-          onRequestDelete={onRequestDelete}
-          onSetDefault={onSetDefault}
-        />
-      )}
-    </div>
+    </TemplateItem>
   );
 };
 
@@ -517,6 +472,7 @@ export const TemplateBrowser: React.FC<TemplateBrowserProps> = ({
   isSmallScreen = false,
 }) => {
   const { t } = useTranslation('template');
+  const touch = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   const containerRef = useRef<HTMLDivElement>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   // roving focus：记录当前可 Tab 到的卡片 id
@@ -631,6 +587,7 @@ export const TemplateBrowser: React.FC<TemplateBrowserProps> = ({
   const renderItem = (template: CustomAnkiTemplate) => {
     const shared = {
       template,
+      touchMenu: touch && !isSelectingMode && pendingDeleteId !== template.id,
       isSelected: selectedTemplate?.id === template.id,
       isDefault: defaultTemplateId === template.id,
       isPendingDelete: pendingDeleteId === template.id,

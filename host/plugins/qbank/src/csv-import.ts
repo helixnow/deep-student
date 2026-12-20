@@ -362,7 +362,11 @@ type FieldValues = Map<string, string>;
 function buildCreateParams(examId: string, fv: FieldValues, images: QuestionImage[] | null,
   rowNum: number): CreateQuestionParams {
   const options = fv.has('options') ? parseOptionsString(fv.get('options')!) : null;
-  const questionType = fv.has('question_type') ? parseQuestionType(fv.get('question_type')!) : null;
+  // Match the WebUI importer and the five-column sample for choice questions.
+  // An explicit type (including multi-select) always takes precedence.
+  const questionType = fv.has('question_type')
+    ? parseQuestionType(fv.get('question_type')!)
+    : options?.length ? 'single_choice' : null;
   const difficulty = fv.has('difficulty') ? parseDifficulty(fv.get('difficulty')!) : null;
   const tags = fv.has('tags') ? parseTags(fv.get('tags')!) : null;
   return {

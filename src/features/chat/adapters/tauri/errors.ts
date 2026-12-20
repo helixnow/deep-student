@@ -27,6 +27,9 @@ function isNoModelConfiguredError(error: unknown, code?: unknown): boolean {
  * When `error` is absent, falls back to the same i18n key used by the adapter.
  */
 export function normalizeStreamTerminalError(error: unknown, code?: unknown): string {
+  if (code === 'TIMEOUT') {
+    return i18n.t('chatV2:error.streamTimeout');
+  }
   if (code === 'CONTEXT_WINDOW_EXCEEDED' || (typeof error === 'string' && error.includes('context budget exceeded after safe trimming'))) {
     return i18n.t('chatV2:error.contextWindowExceeded');
   }

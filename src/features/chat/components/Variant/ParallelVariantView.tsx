@@ -50,6 +50,7 @@ import type { Block } from '../../core/types/block';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { resolveDistinctModelDisplayLabel } from '@/utils/modelDisplayLabel';
 import { getCachedModels } from '../../hooks/useAvailableModels';
+import { useDeleteConfirmation } from '../../hooks/useDeleteConfirmation';
 
 // ============================================================================
 // Props 定义
@@ -573,6 +574,8 @@ const VariantCard = React.memo(VariantCardImpl);
 // ============================================================================
 
 interface MessageLevelActionsProps {
+  messageId: string;
+  compact: boolean;
   variants: Variant[];
   isLocked: boolean;
   onRetryAll?: () => Promise<void>;
@@ -587,6 +590,8 @@ interface MessageLevelActionsProps {
 }
 
 const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
+  messageId,
+  compact,
   variants,
   isLocked,
   onRetryAll,
@@ -603,6 +608,7 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
   const [isRetryingAll, setIsRetryingAll] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [copied, setCopied] = useState(false);
+  const { pendingDeleteSessionId, requestDeleteConfirmation, resetDeleteConfirmation } = useDeleteConfirmation();
 
   // P1-5: 复制反馈定时器卸载时清理，避免卸载后 setState
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -717,14 +723,14 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
     return null;
   }
 
-  const hasOverflowActions = Boolean(onSaveAsNote || onExportMarkdown);
+  const hasOverflowActions = Boolean(onSaveAsNote || onExportMarkdown || (compact && (onBranchSession || onDeleteMessage)));
 
   return (
     <div className={isCoarsePointer
       ? 'mt-3 max-w-thread mx-auto'
       : 'mt-3 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity max-w-thread mx-auto'}>
-      <div className="isolate flex items-center gap-1">
-        <div className="relative z-10 flex items-center gap-1">
+      <div className="isolate flex flex-wrap items-center gap-1">
+        <div className="relative z-10 flex shrink-0 items-center gap-1">
           {/* 复制按钮 */}
         {onCopy && (
           <DsButton variant="ghost" size="icon" iconOnly onClick={handleCopy} aria-label={t('messageItem.actions.copy')} title={t('messageItem.actions.copy')}>
@@ -733,7 +739,7 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
         )}
 
         {/* 会话分支按钮 */}
-        {onBranchSession && (
+        {!compact && onBranchSession && (
           <DsButton variant="ghost" size="icon" iconOnly onClick={handleBranch} disabled={isLocked || isBranching} aria-label={t('messageItem.actions.branch')} title={t('messageItem.actions.branch')}>
             {isBranching ? <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" /> : <GitBranch size={16} />}
           </DsButton>
@@ -747,7 +753,7 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
         )}
 
         {/* 删除消息按钮（带确认） */}
-        {onDeleteMessage && (
+        {!compact && onDeleteMessage && (
           <AppMenu>
             <AppMenuTrigger asChild>
               <DsButton variant="ghost" size="icon" iconOnly disabled={!canDelete || isDeleting} className={!canDelete || isDeleting ? undefined : 'hover:text-destructive'} aria-label={t('messageItem.actions.delete')} title={t('messageItem.actions.delete')}>
@@ -770,7 +776,7 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
         {/* ★ 中-8：次要动作溢出菜单（存为笔记 / 导出 Markdown），
             移动端多变体消息不再缺失这些消息级动作 */}
         {hasOverflowActions && (
-          <AppMenu>
+          <AppMenu onOpenChange={resetDeleteConfirmation}>
             <AppMenuTrigger asChild>
               <DsButton
                 variant="ghost"
@@ -782,7 +788,12 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
                 <DotsThree size={16} />
               </DsButton>
             </AppMenuTrigger>
-            <AppMenuContent align="start" width={180}>
+            <AppMenuContent align="start" width={180} className={compact ? '[&_.app-menu-item]:!min-h-[var(--touch-target-size)]' : undefined}>
+              {compact && onBranchSession && (
+                <AppMenuItem onClick={handleBranch} disabled={isLocked || isBranching} icon={<GitBranch size={16} />}>
+                  {t('messageItem.actions.branch')}
+                </AppMenuItem>
+              )}
               {onSaveAsNote && (
                 <AppMenuItem onClick={() => void handleSaveAsNote()} disabled={isSavingNote}>
                   {t('messageItem.actions.saveAsNote')}
@@ -791,6 +802,23 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
               {onExportMarkdown && (
                 <AppMenuItem onClick={() => void handleExportMarkdown()} disabled={isExportingMarkdown}>
                   {t('messageItem.actions.exportMarkdown')}
+                </AppMenuItem>
+              )}
+              {compact && onDeleteMessage && (
+                <AppMenuItem
+                  disabled={!canDelete || isDeleting}
+                  destructive
+                  icon={<Trash size={16} />}
+                  aria-live="polite"
+                  onClick={(event) => {
+                    if (!requestDeleteConfirmation(messageId)) {
+                      event.preventDefault();
+                      return;
+                    }
+                    void handleDelete();
+                  }}
+                >
+                  {t(pendingDeleteSessionId === messageId ? 'messageItem.actions.deleteConfirmTitle' : 'variant.deleteMessage')}
                 </AppMenuItem>
               )}
             </AppMenuContent>
@@ -1054,6 +1082,8 @@ export const ParallelVariantView: React.FC<ParallelVariantViewProps> = ({
       {/* 🆕 消息级操作栏：全部重试 + 删除消息 */}
       {!hideMessageLevelActions && (
         <MessageLevelActions
+          messageId={messageId}
+          compact={isSmallScreen}
           variants={variants}
           isLocked={isLocked}
           onRetryAll={onRetryAllVariants}

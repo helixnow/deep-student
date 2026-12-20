@@ -334,14 +334,13 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
             void submitProvision();
           }}
         >
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <div data-input-actions className="flex flex-col gap-2 sm:flex-row sm:items-center">
             <div className="relative flex-1 min-w-0">
               <Input
                 {...TECHNICAL_INPUT_PROPS}
                 data-testid="byok-key-input"
                 type={revealed ? 'text' : 'password'}
                 value={rawApiKey}
-                autoFocus={mode === 'onboarding'}
                 disabled={isBusy}
                 aria-label={isZh ? 'API 密钥' : 'API Key'}
                 placeholder={t('settings:external_import.quick_input_placeholder')}
@@ -532,24 +531,25 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
       {state !== 'idle' && (
         <div
           data-testid="byok-progress-stepper"
-          className="grid grid-cols-3 divide-x divide-border/35 rounded-md border border-border/35 bg-background/60"
+          className="grid grid-cols-1 divide-y divide-border/35 rounded-md border border-border/35 bg-background/60 @[410px]/byok:grid-cols-3 @[410px]/byok:divide-x @[410px]/byok:divide-y-0"
         >
           {steps.map((step, index) => (
             <div
               key={step.key}
+              aria-current={step.status === 'active' ? 'step' : undefined}
               className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs min-w-0"
             >
               {step.status === 'done' ? (
                 <Check size={12} weight="bold" className="shrink-0 text-success" />
               ) : step.status === 'active' ? (
                 <CircleNotch size={12} className="shrink-0 text-primary animate-spin motion-reduce:animate-none" />
-              ) : null}
-              <span className="font-mono tabular-nums text-muted-foreground">
+              ) : <span aria-hidden="true" className="w-[12px] shrink-0" />}
+              <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
                 {index + 1}.
               </span>
               <span
                 className={cn(
-                  'truncate',
+                  'min-w-0 whitespace-normal leading-snug [overflow-wrap:anywhere]',
                   step.status === 'pending' ? 'text-muted-foreground' : 'text-foreground',
                 )}
               >

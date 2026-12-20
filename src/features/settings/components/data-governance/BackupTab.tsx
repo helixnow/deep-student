@@ -735,10 +735,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   // until the backing files have been repaired and rechecked.
   const verificationOf = (backup: BackupInfoResponse) =>
     backup.recovery_kind === 'damaged' ? 'failed' : verificationStatusMap?.[backup.path];
-  const verificationBlocksRestore = (backup: BackupInfoResponse) => {
-    const status = verificationOf(backup);
-    return backup.anki_media_missing === true || status === 'failed' || status === 'verifying';
-  };
+  const canRestore = (backup: BackupInfoResponse) => isRestorableBackup(backup, verificationOf(backup));
   const restoreHint = (backup: BackupInfoResponse) => {
     if (backup.anki_media_missing) return t('data:governance.anki_media_missing');
     if (backup.backup_type === 'incremental') return t('data:governance.restore_incremental_not_supported');
@@ -752,24 +749,16 @@ export const BackupTab: React.FC<BackupTabProps> = ({
 
   // 恢复入口的前置校验：桌面表格行与移动卡片共用
   const handleRestoreClick = (backup: BackupInfoResponse) => {
-    if (verificationBlocksRestore(backup)) return;
-    if (backup.backup_type === 'incremental') {
-      showGlobalNotification(
-        'warning',
-        t('data:governance.restore_incremental_not_supported')
-      );
-      return;
-    }
-    if (!isRestorableBackup(backup)) {
-      showGlobalNotification(
-        'warning',
-        t('data:governance.restore_non_full_not_supported')
-      );
-      return;
-    }
+    if (!canRestore(backup)) return;
     setSelectedBackup(backup.path);
     setActionType('restore');
   };
+
+  const archiveNotice = (backup: BackupInfoResponse) => (
+    !backup.anki_media_missing && backup.recovery_kind !== 'damaged' && !isRestorableBackup(backup)
+      ? <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{restoreHint(backup)}</p>
+      : null
+  );
 
   // 备份类型徽标：桌面表格与移动卡片共用（仅展示层）
   const renderBackupTypeBadge = (backup: BackupInfoResponse) => {
@@ -1461,6 +1450,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                   </TableCell>
                   <TableCell className="py-3">
                     {renderBackupTypeBadge(backup)}
+                    {archiveNotice(backup)}
                     {backup.anki_media_missing && (
                       <p className="mt-1 text-xs text-destructive" title={t('data:governance.anki_media_missing')}>
                         {t('data:governance.anki_media_missing_short')}
@@ -1515,7 +1505,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                         size="sm"
                         className="h-7 gap-1 px-2 whitespace-nowrap shrink-0 max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
                         onClick={() => handleRestoreClick(backup)}
-                        disabled={isBackupRunning || verificationBlocksRestore(backup)}
+                        disabled={isBackupRunning || !canRestore(backup)}
                         title={restoreHint(backup)}
                         aria-label={resolveSnapshotActionAriaLabel(
                           'data:governance.restore_snapshot_aria',
@@ -1579,6 +1569,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                 <span className="text-sm font-medium">{snapshotAriaLabels.get(backup.path)}</span>
                 {renderBackupTypeBadge(backup)}
               </div>
+              {archiveNotice(backup)}
               {backup.anki_media_missing && (
                 <p className="text-xs leading-relaxed text-destructive">{t('data:governance.anki_media_missing')}</p>
               )}
@@ -1628,7 +1619,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                   size="sm"
                   className="gap-1 px-2 whitespace-nowrap shrink-0 [@media(pointer:coarse)]:!min-h-11"
                   onClick={() => handleRestoreClick(backup)}
-                  disabled={isBackupRunning || verificationBlocksRestore(backup)}
+                  disabled={isBackupRunning || !canRestore(backup)}
                   title={restoreHint(backup)}
                   aria-label={resolveSnapshotActionAriaLabel(
                     'data:governance.restore_snapshot_aria',

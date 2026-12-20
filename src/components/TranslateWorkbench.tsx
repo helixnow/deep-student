@@ -465,6 +465,7 @@ export interface TranslateWorkbenchDstuMode {
 
 interface TranslateWorkbenchProps {
   onBack?: () => void;
+  documentTitle?: string;
   /** DSTU 模式配置（必需） */
   dstuMode: TranslateWorkbenchDstuMode;
   /** ★ A6-28 标签页：当前是否为活跃标签页；非活跃实例不响应全局快捷键 */
@@ -477,6 +478,7 @@ interface TranslateWorkbenchProps {
 
 export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
   onBack,
+  documentTitle,
   dstuMode,
   isActive,
   externalSettingsNavigation = false,
@@ -2923,6 +2925,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
         {/* Main Content */}
         <div className="flex-1 min-h-0 flex flex-col relative">
           <TranslationMain
+              documentTitle={documentTitle}
               srcLang={srcLang}
               setSrcLang={handleSetSrcLang}
               tgtLang={tgtLang}

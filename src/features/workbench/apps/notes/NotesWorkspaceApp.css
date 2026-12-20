@@ -145,6 +145,10 @@
   gap: 3px;
 }
 
+.notes-explorer-menus {
+  display: contents;
+}
+
 .notes-explorer header .notes-icon-button {
   width: 26px;
   height: 26px;
@@ -248,7 +252,21 @@
     height: auto;
     min-height: 52px;
     flex-wrap: wrap;
+    justify-content: flex-end;
+    column-gap: 3px;
     padding-top: 6px;
+  }
+
+  /* 窄屏让“新建”和“更多”一起换行，保留各导航按钮的完整触控区。 */
+  .notes-explorer header > div {
+    display: contents;
+  }
+  .notes-explorer header > span {
+    margin-inline-end: auto;
+  }
+  .notes-explorer-menus {
+    display: flex;
+    gap: 3px;
   }
 
   .notes-explorer header .notes-icon-button {

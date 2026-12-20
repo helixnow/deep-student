@@ -19,6 +19,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Books, ChatCircleText, Cards, CaretDown, Check, CheckCircle } from '@phosphor-icons/react';
 
 import { cn } from '@/utils/cn';
+import { useInputViewport } from '@/hooks/useInputViewport';
 import { isMobilePlatform } from '@/utils/platform';
 import './startup-sheet.css';
 import { DsButton } from '@/components/ui/DsButton';
@@ -309,7 +310,8 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
 
   // 模态焦点管理：打开时把焦点移入面板，关闭时还原到触发前的元素
   const panelRef = useRef<HTMLDivElement>(null);
-  const bodyScrollRef = useRef<HTMLDivElement>(null);
+  const mobile = isMobilePlatform();
+  const bodyScrollRef = useInputViewport(mobile);
   const [hasMoreBelow, setHasMoreBelow] = useState(false);
 
   const updateScrollCue = useCallback(() => {
@@ -335,9 +337,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
         : null;
     if (ro && el) {
       ro.observe(el);
-      if (el.firstElementChild) {
-        ro.observe(el.firstElementChild);
-      }
+      for (const child of el.children) ro.observe(child);
     }
     return () => {
       ro?.disconnect();
@@ -425,7 +425,6 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
     </DsButton>
   );
 
-  const mobile = isMobilePlatform();
   const features: FeatureRow[] = [
     {
       id: 'hub',
@@ -509,6 +508,44 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
     />
   );
 
+  // Keep the same scroll owner as the keyboard opens and closes. On phones
+  // the heading scrolls with the setup form, leaving room for the footer.
+  const header = (
+    <div className="flex-shrink-0 border-b border-border/35 px-4 pt-3.5 pb-2.5 sm:px-5 sm:pt-4 sm:pb-3">
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
+        <div className="min-w-0 flex-1">
+          <h1 id="welcome-onboarding-title" className="text-lg font-semibold text-foreground leading-tight tracking-[-0.01em]">
+            {t('welcome_onboarding.title')}
+          </h1>
+          <p
+            id="welcome-onboarding-subtitle"
+            className="mt-1 text-ui text-foreground/55 leading-relaxed"
+          >
+            {t('welcome_onboarding.subtitle')}
+          </p>
+        </div>
+
+        {/* 语言切换（即时生效，i18next 自动持久化） */}
+        <div className="shrink-0">
+          <SegmentedControl
+            ariaLabel={t('welcome_onboarding.language_label')}
+            value={currentLanguage}
+            onValueChange={(next) => {
+              void i18n.changeLanguage(next);
+              void invoke('save_setting', { key: 'language', value: next }).catch(() => {});
+            }}
+            size="compact"
+            itemClassName="min-h-[var(--touch-target-size)] lg:min-h-7"
+            options={[
+              { value: 'zh-CN', label: t('welcome_onboarding.lang_zh') },
+              { value: 'en-US', label: t('welcome_onboarding.lang_en') },
+            ]}
+          />
+        </div>
+      </div>
+    </div>
+  );
+
   const dialog = (
     <div
       aria-hidden={activeLegalDoc !== null ? 'true' : undefined}
@@ -521,7 +558,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
       style={{
         zIndex: activeLegalDoc !== null ? Z_INDEX.modal - 10 : Z_INDEX.modal,
         paddingTop: 'calc(0.5rem + var(--mobile-safe-area-top, 0px))',
-        paddingBottom: 'calc(0.5rem + var(--mobile-safe-area-bottom, 0px))',
+        paddingBottom: 'calc(0.5rem + max(var(--mobile-safe-area-bottom, 0px), var(--keyboard-inset, 0px)))',
         paddingLeft: 'calc(0.75rem + var(--mobile-safe-area-left, 0px))',
         paddingRight: 'calc(0.75rem + var(--mobile-safe-area-right, 0px))',
       }}
@@ -542,51 +579,19 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
         tabIndex={-1}
         className={cn(
           'outline-none',
-          'startup-sheet relative flex flex-col overflow-hidden',
-          'w-full max-w-[520px]',
-          'max-h-[calc(100dvh_-_1rem_-_var(--mobile-safe-area-top,0px)_-_var(--mobile-safe-area-bottom,0px))]',
-          'sm:max-h-[min(85dvh,calc(100dvh_-_1.5rem_-_var(--mobile-safe-area-top,0px)_-_var(--mobile-safe-area-bottom,0px)))]',
+          !mobile && 'startup-sheet',
+          'relative flex flex-col overflow-hidden',
+          'w-full max-w-[520px] shrink min-h-0',
+          'max-h-[calc(100dvh_-_1rem_-_var(--mobile-safe-area-top,0px)_-_max(var(--mobile-safe-area-bottom,0px),var(--keyboard-inset,0px)))]',
+          'sm:max-h-[min(85dvh,calc(100dvh_-_1.5rem_-_var(--mobile-safe-area-top,0px)_-_max(var(--mobile-safe-area-bottom,0px),var(--keyboard-inset,0px))))]',
           'rounded-dialog border border-[color:var(--dialog-shell-border)] bg-[color:var(--dialog-shell-surface)] shadow-floating',
-          'transition-all duration-200 ease-out',
+          'transition-[opacity,transform] duration-200 ease-out',
           mounted
             ? 'opacity-100 scale-100 translate-y-0'
             : 'opacity-0 scale-[0.97] translate-y-2',
         )}
       >
-        {/* 标题区（语言切换上移至右上角，释放 44px 纵向空间） */}
-        <div className="flex-shrink-0 border-b border-border/35 px-4 pt-3.5 pb-2.5 sm:px-5 sm:pt-4 sm:pb-3">
-          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
-            <div className="min-w-0 flex-1">
-              <h1 id="welcome-onboarding-title" className="text-lg font-semibold text-foreground leading-tight tracking-[-0.01em]">
-                {t('welcome_onboarding.title')}
-              </h1>
-              <p
-                id="welcome-onboarding-subtitle"
-                className="mt-1 text-ui text-foreground/55 leading-relaxed"
-              >
-                {t('welcome_onboarding.subtitle')}
-              </p>
-            </div>
-
-            {/* 语言切换（即时生效，i18next 自动持久化） */}
-            <div className="shrink-0">
-              <SegmentedControl
-                ariaLabel={t('welcome_onboarding.language_label')}
-                value={currentLanguage}
-                onValueChange={(next) => {
-                  void i18n.changeLanguage(next);
-                  void invoke('save_setting', { key: 'language', value: next }).catch(() => {});
-                }}
-                size="compact"
-                itemClassName="min-h-[var(--touch-target-size)] lg:min-h-7"
-                options={[
-                  { value: 'zh-CN', label: t('welcome_onboarding.lang_zh') },
-                  { value: 'en-US', label: t('welcome_onboarding.lang_en') },
-                ]}
-              />
-            </div>
-          </div>
-        </div>
+        {!mobile && header}
 
         {/* 内容区 */}
         <div className="startup-sheet-content relative flex min-h-0 flex-1 flex-col">
@@ -596,6 +601,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
           data-testid="welcome-onboarding-scroll-body"
           className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-3 pb-4 scroll-pb-4 scroll-area--native sm:px-5 sm:py-3.5 space-y-3"
         >
+          {mobile && <div className="-mx-4 -mt-3 sm:-mx-5">{header}</div>}
           {!mobile && modelSetup}
           {/* 三步学习指引（桌面端紧凑 3 列选择条，实现首屏零滚动） */}
           <div className={cn('space-y-2', !mobile && 'border-t border-border/35 pt-3')}>

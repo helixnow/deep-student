@@ -7,7 +7,7 @@
 import React, { type MutableRefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { motion } from 'framer-motion';
-import { MagnifyingGlass, Lightning, Pencil, Trash, Check, ArrowCounterClockwise, Download, Star, DotsThree, Copy, CircleNotch } from '@phosphor-icons/react';
+import { MagnifyingGlass, Lightning, Pencil, Trash, Check, ArrowCounterClockwise, Download, Star, DotsThree, Copy, CircleNotch, Power, PushPin } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import {
   AppMenu,
@@ -21,6 +21,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { isMobilePlatform } from '@/utils/platform';
 import type { SkillDefinition } from '@/features/chat/skills/types';
 import { useSkillFavorites } from '@/features/chat/skills/hooks/useSkillFavorites';
 import { getLocalizedSkillDescription, getLocalizedSkillName } from '@/features/chat/skills/utils';
@@ -106,8 +107,9 @@ export const SkillsList: React.FC<SkillsListProps> = ({
 
   // 技能收藏
   const { isFavorite, toggleFavorite } = useSkillFavorites();
-  // 触屏无 hover:收藏星标/「启用」标签需常显
-  const isTouchPrimary = useMediaQuery('(pointer: coarse)');
+  // Keep the same touch target for every row action, including fine-pointer WebViews.
+  const isTouchPrimary = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
+  const touchIcon = isTouchPrimary && 'min-h-[var(--touch-target-size)] min-w-[var(--touch-target-size)] border-0 !bg-transparent';
 
   // 停用/信任覆盖存在 localStorage，变更后靠 tick 强制重算 isSkillDisabled / resolveEffectiveTrustStatus
   const [, setEnableTick] = React.useState(0);
@@ -201,6 +203,7 @@ export const SkillsList: React.FC<SkillsListProps> = ({
         const canDelete = !isBuiltin && !pluginReadOnly && !disabled;
         const canToggle = !disabled && !isUntrustedExternal;
         const name = getLocalizedSkillName(skill.id, skill.name, t);
+        const defaultLabel = isDefaultEnabled ? t('skills:management.unset_default') : t('skills:management.set_default');
         const toggleEnabled = () => {
           if (!canToggle) return;
           try {
@@ -227,7 +230,82 @@ export const SkillsList: React.FC<SkillsListProps> = ({
         // 当前卡片是否正在编辑（用于隐藏）
         const isEditing = editingSkillId === skill.id;
 
-        return (
+        const menu = (
+          <AppMenuContent align="end" width={180} aria-label={name}>
+            <AppMenuItem
+              icon={isTouchPrimary ? <PushPin size={16} weight={isDefaultEnabled ? 'fill' : 'regular'} /> : <Check size={16} />}
+              disabled={!canToggleDefault || disabled}
+              onClick={() => onToggleDefault(skill)}
+            >
+              {isDefaultEnabled ? t('skills:management.unset_default') : t('skills:management.set_default')}
+            </AppMenuItem>
+            <AppMenuItem
+              icon={
+                <Star
+                  size={16}
+                  className={cn(isFavorite(skill.id) && 'fill-current text-[color:hsl(var(--warning))]')}
+                />
+              }
+              onClick={() => toggleFavorite(skill.id)}
+            >
+              {isFavorite(skill.id) ? t('skills:favorite.remove') : t('skills:favorite.add')}
+            </AppMenuItem>
+            {onExport && (
+              <AppMenuItem
+                icon={<Download size={16} />}
+                onClick={() => onExport(skill)}
+              >
+                {t('skills:management.export')}
+              </AppMenuItem>
+            )}
+            <AppMenuItem
+              icon={<Copy size={16} />}
+              onClick={() => {
+                void (async () => {
+                  try {
+                    const copied = await copyTextToClipboard(skill.id);
+                    if (copied) {
+                      showGlobalNotification('success', t('common:copied'));
+                    } else {
+                      showGlobalNotification('error', t('common:copy_failed'));
+                    }
+                  } catch (error: unknown) {
+                    showGlobalNotification('error', getErrorMessage(error));
+                  }
+                })();
+              }}
+            >
+              {t('skills:management.copy_id')}
+            </AppMenuItem>
+            {isBuiltin && isCustomized && onResetToOriginal && (
+              <>
+                <AppMenuSeparator />
+                <AppMenuItem
+                  icon={<ArrowCounterClockwise size={16} />}
+                  onClick={() => onResetToOriginal(skill)}
+                >
+                  {t('skills:management.reset_to_default')}
+                </AppMenuItem>
+              </>
+            )}
+            {!isBuiltin && !pluginReadOnly && (
+              <>
+                <AppMenuSeparator />
+                <AppMenuItem
+                  icon={<Trash size={16} />}
+                  destructive
+                  disabled={disabled}
+                  data-testid={`skill-card-delete-${skill.id}`}
+                  onClick={() => onDelete(skill)}
+                >
+                  {t('common:actions.delete')}
+                </AppMenuItem>
+              </>
+            )}
+          </AppMenuContent>
+        );
+
+        const card = (
           <motion.div
             key={skill.id}
             data-agent-entity={`skills:${skill.id}`}
@@ -243,6 +321,7 @@ export const SkillsList: React.FC<SkillsListProps> = ({
             }}
             className={cn(
               'group relative flex min-w-0 cursor-pointer flex-col gap-1 border-b border-border/40 px-1 py-2 transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary @[720px]/skills-list:flex-row @[720px]/skills-list:items-center @[720px]/skills-list:gap-4 @[720px]/skills-list:px-3 @[720px]/skills-list:py-3',
+              isTouchPrimary && 'w-full select-none',
               isSelected && 'bg-[color:var(--button-primary-surface)]',
               isEditing && 'opacity-0 pointer-events-none'
             )}
@@ -266,15 +345,15 @@ export const SkillsList: React.FC<SkillsListProps> = ({
             }}
             role="button"
             tabIndex={0}
-            aria-label={getLocalizedSkillName(skill.id, skill.name, t)}
-            aria-keyshortcuts={['Enter', canToggle && 'E', canDelete && 'Delete'].filter(Boolean).join(' ')}
+            aria-label={name}
+            aria-keyshortcuts={['Enter', isTouchPrimary && 'Shift+F10', canToggle && 'E', canDelete && 'Delete'].filter(Boolean).join(' ')}
             layout
             transition={{
               layout: { type: 'spring', stiffness: 350, damping: 28 }
             }}
           >
             <div className="min-w-0 flex-1">
-              <div className="flex min-w-0 items-center gap-1.5">
+              <div className={cn('flex min-w-0 items-center', isTouchPrimary ? 'gap-1' : 'gap-1.5')}>
                 <h3 className="line-clamp-2 min-w-0 break-words text-base font-medium leading-snug sm:text-sm">
                   {name}
                 </h3>
@@ -282,7 +361,8 @@ export const SkillsList: React.FC<SkillsListProps> = ({
                   variant="ghost" size="icon" iconOnly
                   onClick={(e) => { e.stopPropagation(); toggleFavorite(skill.id); }}
                   className={cn(
-                    'shrink-0 !p-0 transition-opacity [@media(pointer:fine)]:!size-6',
+                    'shrink-0 !p-0 transition-opacity',
+                    isTouchPrimary ? [touchIcon, 'ml-auto'] : '[@media(pointer:fine)]:!size-6',
                     isFavorite(skill.id)
                       ? 'text-[color:hsl(var(--warning))]'
                       : cn(!isTouchPrimary && 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100', 'text-muted-foreground/60'),
@@ -296,18 +376,21 @@ export const SkillsList: React.FC<SkillsListProps> = ({
                 {canToggleDefault && (
                   <DsButton
                     variant="ghost"
-                    size="sm"
+                    size={isTouchPrimary ? 'icon' : 'sm'}
                     disabled={disabled}
                     aria-pressed={isDefaultEnabled}
                     onClick={(e) => { e.stopPropagation(); onToggleDefault(skill); }}
-                    title={isDefaultEnabled ? t('skills:management.unset_default') : t('skills:management.set_default')}
+                    title={defaultLabel}
+                    aria-label={defaultLabel}
                     className={cn(
-                      'shrink-0 !px-1.5 text-xs max-sm:ml-auto',
+                      isTouchPrimary ? touchIcon : 'shrink-0 !px-1.5 text-xs max-sm:ml-auto',
                       isDefaultEnabled ? 'text-primary' : 'text-muted-foreground',
                       !isDefaultEnabled && !isTouchPrimary && 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100',
                     )}
                   >
-                    {isDefaultEnabled ? t('skills:management.default_abbr') : t('skills:management.set_default')}
+                    {isTouchPrimary
+                      ? <PushPin size={20} weight={isDefaultEnabled ? 'fill' : 'regular'} aria-hidden />
+                      : isDefaultEnabled ? t('skills:management.default_abbr') : defaultLabel}
                   </DsButton>
                 )}
               </div>
@@ -334,7 +417,7 @@ export const SkillsList: React.FC<SkillsListProps> = ({
                     {t('skills:management.customized')}
                   </div>
                 ) : (
-                  <SkillPackageSummary skill={skill} variant="card" onReview={onSelectSkill ? () => onSelectSkill(skill) : undefined} />
+                  <SkillPackageSummary skill={skill} variant="card" reviewIconOnly={isTouchPrimary} onReview={onSelectSkill ? () => onSelectSkill(skill) : undefined} />
                 )}
               </div>
 
@@ -343,9 +426,9 @@ export const SkillsList: React.FC<SkillsListProps> = ({
                 {!isUntrustedExternal && (
                   <DsButton
                     variant="ghost"
-                    size="sm"
+                    size={isTouchPrimary ? 'icon' : 'sm'}
                     data-testid={`skill-card-toggle-${skill.id}`}
-                    className={cn(
+                    className={isTouchPrimary ? cn(touchIcon, isDisabledSkill && 'text-muted-foreground/60') : cn(
                       'lg:h-7 rounded-lg px-2.5 text-xs font-medium',
                       isDisabledSkill
                         ? 'border-primary/35 bg-primary/10 text-primary hover:bg-primary/20'
@@ -364,99 +447,36 @@ export const SkillsList: React.FC<SkillsListProps> = ({
                         : t('skills:package.disable')
                     }
                   >
-                    {isDisabledSkill
-                      ? t('skills:package.enable')
-                      : t('skills:package.disable')}
+                    {isTouchPrimary
+                      ? <Power size={20} aria-hidden />
+                      : isDisabledSkill ? t('skills:package.enable') : t('skills:package.disable')}
                   </DsButton>
                 )}
-                <DsButton variant="ghost" size="icon" iconOnly disabled={disabled} className="lg:h-7 lg:w-7 p-1.5 text-muted-foreground/70 hover:text-foreground" data-skill-edit="" onClick={() => { const cardEl = cardRefs.current[skill.id]; const rect = cardEl?.getBoundingClientRect(); onEdit(skill, rect); }} title={t('common:actions.edit')} aria-label={t('common:actions.edit')}>
+                <DsButton variant="ghost" size="icon" iconOnly disabled={disabled} className={isTouchPrimary ? touchIcon : 'lg:h-7 lg:w-7 p-1.5 text-muted-foreground/70 hover:text-foreground'} data-skill-edit="" onClick={() => { const cardEl = cardRefs.current[skill.id]; const rect = cardEl?.getBoundingClientRect(); onEdit(skill, rect); }} title={t('common:actions.edit')} aria-label={t('common:actions.edit')}>
                   <Pencil size={15} />
                 </DsButton>
 
-                <AppMenu>
-                  <AppMenuTrigger asChild>
-                    <DsButton variant="ghost" size="icon" iconOnly data-testid={`skill-card-more-${skill.id}`} className="lg:h-7 lg:w-7 p-1.5 text-muted-foreground/70 hover:text-foreground" title={t('common:more')} aria-label={t('common:more')}>
-                      <DotsThree size={16} />
-                    </DsButton>
-                  </AppMenuTrigger>
-                  <AppMenuContent align="end" width={180}>
-                    <AppMenuItem
-                      icon={<Check size={16} />}
-                      disabled={!canToggleDefault || disabled}
-                      onClick={() => onToggleDefault(skill)}
-                    >
-                      {isDefaultEnabled ? t('skills:management.unset_default') : t('skills:management.set_default')}
-                    </AppMenuItem>
-                    <AppMenuItem
-                      icon={
-                        <Star
-                          size={16}
-                          className={cn(isFavorite(skill.id) && 'fill-current text-[color:hsl(var(--warning))]')}
-                        />
-                      }
-                      onClick={() => toggleFavorite(skill.id)}
-                    >
-                      {isFavorite(skill.id) ? t('skills:favorite.remove') : t('skills:favorite.add')}
-                    </AppMenuItem>
-                    {onExport && (
-                      <AppMenuItem
-                        icon={<Download size={16} />}
-                        onClick={() => onExport(skill)}
-                      >
-                        {t('skills:management.export')}
-                      </AppMenuItem>
-                    )}
-                    <AppMenuItem
-                      icon={<Copy size={16} />}
-                      onClick={() => {
-                        void (async () => {
-                          try {
-                            const copied = await copyTextToClipboard(skill.id);
-                            if (copied) {
-                              showGlobalNotification('success', t('common:copied'));
-                            } else {
-                              showGlobalNotification('error', t('common:copy_failed'));
-                            }
-                          } catch (error: unknown) {
-                            showGlobalNotification('error', getErrorMessage(error));
-                          }
-                        })();
-                      }}
-                    >
-                      {t('skills:management.copy_id')}
-                    </AppMenuItem>
-                    {isBuiltin && isCustomized && onResetToOriginal && (
-                      <>
-                        <AppMenuSeparator />
-                        <AppMenuItem
-                          icon={<ArrowCounterClockwise size={16} />}
-                          onClick={() => onResetToOriginal(skill)}
-                        >
-                          {t('skills:management.reset_to_default')}
-                        </AppMenuItem>
-                      </>
-                    )}
-                    {!isBuiltin && !pluginReadOnly && (
-                      <>
-                        <AppMenuSeparator />
-                        <AppMenuItem
-                          icon={<Trash size={16} />}
-                          destructive
-                          disabled={disabled}
-                          data-testid={`skill-card-delete-${skill.id}`}
-                          onClick={() => onDelete(skill)}
-                        >
-                          {t('common:actions.delete')}
-                        </AppMenuItem>
-                      </>
-                    )}
-                  </AppMenuContent>
-                </AppMenu>
+                {!isTouchPrimary && (
+                  <AppMenu>
+                    <AppMenuTrigger asChild>
+                      <DsButton variant="ghost" size="icon" iconOnly data-testid={`skill-card-more-${skill.id}`} className="lg:h-7 lg:w-7 p-1.5 text-muted-foreground/70 hover:text-foreground" title={t('common:more')} aria-label={t('common:more')}>
+                        <DotsThree size={16} />
+                      </DsButton>
+                    </AppMenuTrigger>
+                    {menu}
+                  </AppMenu>
+                )}
               </div>
             </div>
           </motion.div>
-
         );
+
+        return isTouchPrimary ? (
+          <AppMenu key={skill.id} mode="context" className="min-w-0">
+            <AppMenuTrigger longPress asChild>{card}</AppMenuTrigger>
+            {menu}
+          </AppMenu>
+        ) : card;
       })}
     </div>
   );

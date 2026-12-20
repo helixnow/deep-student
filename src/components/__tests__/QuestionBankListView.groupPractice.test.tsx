@@ -39,6 +39,15 @@ function question(id: string, groupPosition: number): Question {
 }
 
 describe('QuestionBankListView group materials', () => {
+  it('shows the current partial verdict rather than an incorrect or historical correct badge', () => {
+    render(<QuestionBankListView questions={[{
+      ...question('q_partial', 0), attemptCount: 2, correctCount: 1, isCorrect: false, lastPracticeStatus: 'partial',
+    }]} />);
+    expect(screen.getByText('部分正确')).toBeVisible();
+    expect(screen.queryByLabelText('回答错误')).toBeNull();
+    expect(screen.queryByLabelText('回答正确')).toBeNull();
+  });
+
   it('renders shared material once per contiguous group and starts group practice with stable ids', () => {
     const onStartGroupPractice = vi.fn();
     const questions = [question('q_1', 0), question('q_2', 1)];

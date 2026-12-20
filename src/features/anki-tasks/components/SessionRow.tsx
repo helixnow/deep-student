@@ -318,10 +318,15 @@ export const SessionRow: React.FC<{
             : <CaretRight size={14} />}
         </span>
 
-        {/* 文档名 */}
-        <FileText className="h-[15px] w-[15px] text-muted-foreground/50 flex-shrink-0" />
-        <span className="text-ui text-foreground truncate min-w-0 flex-1">
-          {session.documentName || session.documentId.slice(0, 12)}
+        {/* 同名制卡批次在窄屏没有独立时间列，名称下保留创建时间。 */}
+        <FileText className="hidden h-[15px] w-[15px] flex-shrink-0 text-muted-foreground/50 sm:block" />
+        <span className="min-w-0 flex-1">
+          <span className={`text-ui text-foreground [overflow-wrap:anywhere] sm:block sm:truncate${expanded ? ' block' : ' line-clamp-2'}`}>
+            {session.documentName || session.documentId.slice(0, 12)}
+          </span>
+          <time dateTime={session.createdAt} className="block text-xs tabular-nums text-muted-foreground sm:hidden">
+            {formatDate(session.createdAt)}
+          </time>
         </span>
 
         {/* 非阻断警告徽章：混合态（运行中但有失败分段）/「带警告完成」。

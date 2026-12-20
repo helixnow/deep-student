@@ -34,6 +34,20 @@ function Harness({ initiallyOpen = false, autoFocus = false }: { initiallyOpen?:
 }
 
 describe('DsDialog keyboard layers', () => {
+  it('only offers the drag handle when the mobile sheet can be dismissed', async () => {
+    viewport.mobile = true;
+    const sheet = (done: boolean) => (
+      <DsDialog open onOpenChange={() => {}} showClose={done} closeOnOverlay={done} aria-label="Import">
+        <p>{done ? 'Done' : 'Saving'}</p>
+      </DsDialog>
+    );
+    const view = render(sheet(false));
+    const dialog = await screen.findByRole('dialog', { name: 'Import' });
+    expect(dialog.querySelector('.cursor-grab')).toBeNull();
+    view.rerender(sheet(true));
+    expect(dialog.querySelector('.cursor-grab')).toBeVisible();
+  });
+
   it('keeps an open dialog visible and focused when it becomes a bottom sheet', async () => {
     const { rerender } = render(<Harness initiallyOpen />);
     const input = screen.getByRole('textbox');

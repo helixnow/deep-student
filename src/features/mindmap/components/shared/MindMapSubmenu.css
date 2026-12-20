@@ -18,12 +18,6 @@
   --app-menu-row-foreground: var(--menu-shell-foreground);
 }
 
-@media (pointer: coarse) {
-  .mm-node-submenu.app-menu-sub-content {
-    width: min(300px, calc(100vw - 24px));
-  }
-}
-
 .mm-node-submenu .mm-menu-format,
 .mm-node-submenu .mm-menu-swatches {
   display: grid;
@@ -46,6 +40,39 @@
 }
 
 @media (pointer: coarse) {
+  /* 留出画布或大纲上下文。长菜单在内部滚动，返回栏和色块仍保留完整触控区。 */
+  .mm-node-menu,
+  .mm-node-submenu {
+    --mm-touch-menu-height: min(420px, 70dvh);
+  }
+
+  .mm-node-menu.app-menu-content.app-menu-constrained,
+  .mm-node-menu.app-menu-content.app-menu-origin-top,
+  .mm-node-submenu.app-menu-sub-content {
+    max-height: min(var(--mm-touch-menu-height), var(--app-menu-available-height, calc(100dvh - 16px)));
+  }
+
+  /* 上弹时 AppMenu 以整段可用高度定位，收窄后仍贴近原触发器。 */
+  .mm-node-menu.app-menu-constrained.app-menu-origin-bottom {
+    translate: 0 max(0px, var(--app-menu-available-height) - var(--mm-touch-menu-height));
+  }
+
+  .mm-node-menu .mm-node-delete-confirm {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .mm-node-delete-confirm > [role='alert'] {
+    grid-column: 1 / -1;
+    overflow-wrap: anywhere;
+  }
+
+  .mm-node-delete-confirm > button {
+    min-width: 0;
+    min-height: var(--touch-target-size);
+    white-space: normal;
+  }
+
   .mm-node-submenu .mm-menu-swatches {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }

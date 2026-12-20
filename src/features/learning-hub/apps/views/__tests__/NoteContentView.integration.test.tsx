@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BACK_PRIORITY, handleAndroidBack, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
+import { MobileResourceMenuContext } from '@/components/layout/MobileResourceMenuContext';
 import type { DstuNode } from '@/dstu';
 import { VfsError, VfsErrorCode } from '@/shared/result';
 
@@ -211,7 +212,19 @@ describe('NoteContentView integration — barrel diet, IPC waterfall, backlinks 
     expect(mocks.getContent).toHaveBeenCalledTimes(2);
   });
 
-  it('exposes Find-in-Page and Backlinks triggers on standalone/mobile views, supports Android back dismissal, and navigates on backlink click', async () => {
+  it('uses labelled icon buttons for standalone mobile previews outside a resource menu', async () => {
+    mocks.isMobile = true;
+    render(<NoteContentView node={makeNode()} isActive />);
+    await screen.findByTestId('mock-crepe-editor');
+    for (const action of ['find', 'backlinks', 'context']) {
+      const control = screen.getByTestId(`note-content-${action}-trigger`);
+      expect(control).toHaveRole('button');
+      expect(control).toHaveAccessibleName();
+      expect(control.textContent).toBe('');
+    }
+  });
+
+  it('exposes Find-in-Page and Backlinks menu items on mobile, supports Android back dismissal, and navigates on backlink click', async () => {
     mocks.isMobile = true;
     mocks.invoke.mockImplementation(async (cmd: string) => {
       if (cmd === 'notes_get_backlinks') {
@@ -234,7 +247,11 @@ describe('NoteContentView integration — barrel diet, IPC waterfall, backlinks 
     const unregisterView = registerBackHandler(viewBack, BACK_PRIORITY.view);
 
     try {
-      render(<NoteContentView node={makeNode()} isActive />);
+      render(
+        <MobileResourceMenuContext.Provider value={{ element: document.createElement('div'), close: vi.fn() }}>
+          <NoteContentView node={makeNode()} isActive />
+        </MobileResourceMenuContext.Provider>,
+      );
       await screen.findByTestId('mock-crepe-editor');
       const proseSurface = screen.getByTestId('mock-prosemirror');
       proseSurface.addEventListener('keydown', keySpy);

@@ -78,6 +78,8 @@ import { Input } from '@/components/ui/shad/Input';
 import { Textarea } from '@/components/ui/shad/Textarea';
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@/components/ui/shad/Select';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { isMobilePlatform } from '@/utils/platform';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useDisclosureMotion } from '@/features/chat/hooks/useDisclosureMotion';
 import {
   getMemoryConfig,
@@ -230,6 +232,9 @@ interface MemoryViewProps {
 export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) => {
   const { t, i18n } = useTranslation(['learningHub', 'common']);
   const disclosureMotion = useDisclosureMotion();
+
+  // 触屏统一在展开的操作栏内删除，避免折叠列表和目录树逐行显示垃圾桶。
+  const touchPrimary = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
 
   // ========== 状态 ==========
   const [config, setConfig] = useState<MemoryConfig | null>(null);
@@ -2313,6 +2318,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
             ) : treeData ? (
               <div className="space-y-0.5">
                 <MemoryTreeNode
+                  touchPrimary={touchPrimary}
                   node={treeData}
                   expandedFolders={expandedFolders}
                   noteTitleMap={noteTitleMap}
@@ -2599,7 +2605,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                           )}
                         </div>
                       </div>
-                      {!batchMode && !isExpanded && (
+                      {!touchPrimary && !batchMode && !isExpanded && (
                         isConfirmingDelete ? (
                           <DsButton
                             variant="ghost" size="sm"
@@ -2611,7 +2617,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                             {t('memory.confirm_delete')}
                           </DsButton>
                         ) : (
-                          <DsButton variant="ghost" size="icon" iconOnly className="lg:h-7 lg:w-7 p-1.5 text-muted-foreground/0 group-hover:text-muted-foreground group-focus-within:text-muted-foreground [@media(pointer:coarse)]:text-muted-foreground hover:text-danger hover:bg-danger/10" onClick={(event) => { event.stopPropagation(); handleDeleteMemory(memory.id); }} aria-label={t('memory.aria.delete')}>
+                          <DsButton variant="ghost" size="icon" iconOnly className="lg:h-7 lg:w-7 p-1.5 text-muted-foreground/0 group-hover:text-muted-foreground group-focus-within:text-muted-foreground hover:text-danger hover:bg-danger/10" onClick={(event) => { event.stopPropagation(); handleDeleteMemory(memory.id); }} aria-label={t('memory.aria.delete')}>
                             <Trash size={14} />
                           </DsButton>
                         )
@@ -2675,6 +2681,7 @@ interface NoteMetaInfo {
 }
 
 interface MemoryTreeNodeProps {
+  touchPrimary: boolean;
   node: FolderTreeNode;
   expandedFolders: Set<string>;
   noteTitleMap: Record<string, NoteMetaInfo>;
@@ -2698,7 +2705,7 @@ interface MemoryTreeNodeProps {
 }
 
 const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
-  node, expandedFolders, noteTitleMap, onToggleFolder, onClickNote, onDeleteNote, confirmingDeleteId, onOpenInEditor,
+  touchPrimary, node, expandedFolders, noteTitleMap, onToggleFolder, onClickNote, onDeleteNote, confirmingDeleteId, onOpenInEditor,
   expandedMemoryId, expandedContent, isLoadingContent,
   editingMemoryId, editContent, onEditContentChange, onStartEdit, onSaveEdit, onCancelEdit,
   isLoading, depth, isRoot,
@@ -2757,6 +2764,7 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
           {visibleChildren.map((child) => (
             <MemoryTreeNode
               key={child.folder.id}
+              touchPrimary={touchPrimary}
               node={child}
               expandedFolders={expandedFolders}
               noteTitleMap={noteTitleMap}
@@ -2822,7 +2830,7 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
                     {meta?.isImportant && (
                       <Star size={12} className="text-warning flex-shrink-0" weight="fill" />
                     )}
-                    {!isNoteExpanded && (isConfirmingDelete ? (
+                    {!touchPrimary && !isNoteExpanded && (isConfirmingDelete ? (
                       <DsButton
                         variant="ghost" size="sm"
                         className="lg:h-6 px-2 text-2xs text-danger bg-danger/10 hover:bg-danger/20 font-medium flex-shrink-0"
@@ -2835,7 +2843,7 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
                     ) : (
                       <DsButton
                         variant="ghost" size="icon" iconOnly
-                        className="lg:h-7 lg:w-7 p-1 text-muted-foreground/0 group-hover:text-muted-foreground group-focus-within:text-muted-foreground [@media(pointer:coarse)]:text-muted-foreground hover:text-danger hover:bg-danger/10"
+                        className="lg:h-7 lg:w-7 p-1 text-muted-foreground/0 group-hover:text-muted-foreground group-focus-within:text-muted-foreground hover:text-danger hover:bg-danger/10"
                         onClick={(e) => { e.stopPropagation(); onDeleteNote(noteId); }}
                         aria-label={t('memory.aria.delete')}
                       >

@@ -5,9 +5,8 @@
  * 低频专项槽位收起在可一键展开的「更多专项模型设置」中并展示「已配置 X/Y」徽标。
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { invoke } from '@tauri-apps/api/core';
 import { CaretDown, Check, Minus } from '@phosphor-icons/react';
 import { SettingSection, settingsQuietInteractiveRowClassName } from './SettingsCommon';
 import { GroupTitle } from './settingsTabPrimitives';
@@ -225,19 +224,6 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
   const specializedConfiguredCount = specializedSlotValues.filter((val) => Boolean(val && val.trim())).length;
   const specializedTotalCount = specializedSlotValues.length;
 
-  // 获取 OCR 引擎配置状态
-  useEffect(() => {
-    const checkOcrEngine = async () => {
-      try {
-        const engineType = await invoke<string>('get_ocr_engine_type');
-        setOcrEngineConfigured(!!engineType);
-      } catch {
-        setOcrEngineConfigured(false);
-      }
-    };
-    checkOcrEngine();
-  }, []);
-
   const handleSave = async (field: string, value: string | null) => {
     if (value && (field === 'reranker_model_config_id' || field === 'vl_reranker_model_config_id')) {
       const model = apiConfigs.find((candidate) => candidate.id === value);
@@ -384,6 +370,7 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
         {/* 2. 常显：拍题识别（多模态/OCR）与知识库检索向量（去外层重复 GroupTitle，由子卡直接承载） */}
         <div className="space-y-6" data-testid="core-ocr-rag-section">
           <OcrEngineCard
+            onConfiguredChange={setOcrEngineConfigured}
             apiConfigs={apiConfigs}
             toUnifiedModelInfo={toUnifiedModelInfo}
             getAllEnabledApis={getAllEnabledApis}

@@ -215,10 +215,10 @@ export const DataMaintenanceSection: React.FC = () => {
                 size="sm"
                 disabled={switchingSlot}
                 onClick={() => void handleSwitchSlot()}
-                className="rounded-xl border-border/70 bg-background/60 px-3.5 text-foreground hover:bg-background/90"
+                className="!h-auto min-h-11 max-w-full !whitespace-normal rounded-xl border-border/70 bg-background/60 px-3.5 py-2 text-foreground hover:bg-background/90"
               >
-                <HardDrives size={14} className="mr-1.5" aria-hidden="true" />
-                {t('data:data_space.switch_button')}
+                <HardDrives size={14} className="mr-1.5 shrink-0" aria-hidden="true" />
+                <span className="min-w-0 text-balance [overflow-wrap:anywhere]">{t('data:data_space.switch_button')}</span>
               </DsButton>
             </div>
           </div>

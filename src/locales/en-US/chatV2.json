@@ -141,6 +141,7 @@
     "sessionLoadFailedMessage": "A new session was created automatically. Check network or restart the app if needed.",
     "sessionLoadFailed": "Session load failed",
     "streamInterrupted": "Stream interrupted",
+    "streamTimeout": "The model timed out. Any text received is still available. Continue or retry from the original message.",
     "contextWindowExceeded": "The input still exceeds the model's context budget after history recovery. Reduce the current attachments, compact the conversation, or select a model with a larger context window before retrying.",
     "chooseLargerModel": "Choose a larger-context model",
     "abortFailed": "Abort failed",
@@ -902,6 +903,7 @@
       "citationsCount": "{{count}} citations"
     },
     "mcpTool": {
+      "invalidArguments": "This action could not run because the supplied parameters were incomplete.",
       "title": "Tool Call",
       "unknownTool": "Unknown Tool",
       "input": "Input Parameters",
@@ -3084,6 +3086,10 @@
       "ankiCardLabel": "Card {{id}} ({{fields}})"
     },
     "kind": {
+      "mindmap": "Mind map",
+      "translation": "Translation",
+      "exam": "Question set",
+      "essay": "Essay feedback",
       "generativeUi": "Generative UI",
       "ankiCards": "Anki cards",
       "note": "Note",

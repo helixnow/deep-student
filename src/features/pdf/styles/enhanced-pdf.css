@@ -652,6 +652,62 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* 高亮工具占用自己的行。色块视觉保持紧凑，触控范围各占 44px，提示可在窄屏换行。 */
+.ds-pdf__highlight-mode-bar[data-touch] {
+  flex: none;
+  flex-wrap: wrap;
+  height: auto;
+  min-height: 44px;
+  padding: 0 8px;
+  gap: 0 4px;
+}
+
+.ds-pdf__highlight-mode-bar[data-touch] .ds-pdf__highlight-mode-status {
+  flex: 1 0 68px;
+  padding-block: 3px;
+}
+
+.ds-pdf__highlight-mode-bar[data-touch] .ds-pdf__highlight-mode-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ds-pdf__highlight-mode-bar[data-touch] .ds-pdf__highlight-mode-controls {
+  margin-inline-start: auto;
+  gap: 0;
+}
+
+.ds-pdf__highlight-mode-bar[data-touch] .ds-pdf__highlight-mode-swatches {
+  padding: 8px;
+  gap: 16px;
+}
+
+.ds-pdf__highlight-mode-bar[data-touch] .ds-highlight-color {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+}
+
+.ds-pdf__highlight-mode-bar[data-touch] .ds-highlight-color::after {
+  content: '';
+  position: absolute;
+
+  /* 28px 含两侧 2px 边框，绝对定位从内边缘起算。 */
+  inset: -10px;
+}
+
+.ds-pdf__highlight-mode-bar[data-touch] .ds-pdf__highlight-mode-controls > button {
+  min-height: 44px;
+  min-width: 44px;
+  padding-inline: 5px;
+}
+
+.ds-pdf__highlight-mode-bar[data-touch] .ds-pdf__highlight-mode-controls > button svg {
+  display: none;
+}
 /* stylelint-enable selector-class-pattern */
 
 .ds-pdf__highlight-mode-controls {

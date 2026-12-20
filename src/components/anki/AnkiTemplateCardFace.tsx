@@ -240,8 +240,11 @@ export const OcclusionCardStage: React.FC<OcclusionCardStageProps> = ({
       <div
         data-testid="occlusion-stage-frame"
         className={cn(
-          'relative inline-block w-full overflow-hidden rounded-lg border border-border/35 bg-muted/20',
-          compact ? 'max-w-[420px]' : 'max-w-[680px]',
+          // Percent masks use this frame as their containing block. Match the
+          // painted image, including when a tall image hits the height cap.
+          'relative inline-block overflow-hidden rounded-lg border border-border/35 bg-muted/20',
+          !resolvedSrc && 'w-full',
+          compact ? 'max-w-[min(420px,100%)]' : 'max-w-[min(680px,100%)]',
         )}
       >
         {resolvedSrc ? (
@@ -250,7 +253,7 @@ export const OcclusionCardStage: React.FC<OcclusionCardStageProps> = ({
             alt={title ?? ''}
             draggable={false}
             className={cn(
-              'block w-full select-none object-contain',
+              'block h-auto w-auto max-w-full select-none',
               compact ? 'max-h-64' : 'max-h-[440px]',
             )}
           />
@@ -297,7 +300,7 @@ export const OcclusionCardStage: React.FC<OcclusionCardStageProps> = ({
                     data-masked="true"
                     data-cloze-index={box.clozeIndex}
                     style={posStyle}
-                    className="absolute flex select-none items-center justify-center rounded-[4px] border border-border/70 bg-muted/95 text-muted-foreground"
+                    className="absolute flex select-none items-center justify-center rounded-[4px] border border-border/70 bg-muted text-muted-foreground"
                   >
                     <span
                       className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/60"
@@ -343,6 +346,8 @@ export const OcclusionCardStage: React.FC<OcclusionCardStageProps> = ({
                   type="button"
                   variant="ghost"
                   data-testid="occlusion-back-sibling"
+                  aria-label={t('occlusion.showRegion', { index: box.clozeIndex })}
+                  aria-pressed={isPeeked}
                   data-mask-role="sibling"
                   data-masked={isPeeked ? 'false' : 'true'}
                   data-cloze-index={box.clozeIndex}
@@ -353,10 +358,10 @@ export const OcclusionCardStage: React.FC<OcclusionCardStageProps> = ({
                     toggleSiblingPeek(box.clozeIndex);
                   }}
                   className={cn(
-                    '!absolute !h-auto !w-auto !min-h-0 !min-w-0 !p-0 flex items-center justify-center !rounded-[4px] transition-colors',
+                    '!absolute !min-h-0 !min-w-0 !p-0 flex items-center justify-center !rounded-[4px] transition-colors',
                     isPeeked
                       ? 'border border-dashed border-border/55 bg-transparent hover:bg-transparent'
-                      : 'border border-border/50 bg-muted/75 text-muted-foreground hover:bg-muted/60',
+                      : 'border border-border/50 !bg-muted text-muted-foreground hover:!bg-secondary',
                   )}
                 >
                   {!isPeeked ? (
@@ -493,9 +498,20 @@ export function extractAccessibleCardText(html: string, fallback = ''): string {
       doc.querySelectorAll<HTMLElement>('[style*="display" i]').forEach((node) => {
         if (node.style.display === 'none') node.remove();
       });
-      // DOMParser 不应用模板样式。正面折叠的脚注是答案，KaTeX 的 annotation 是重复的 TeX 源码。
-      doc.querySelectorAll('.fn-toggle:not(:checked) ~ .fn-area .fn-note, .katex annotation')
-        .forEach((node) => node.remove());
+      // DOMParser 不应用模板样式。折叠答案不能由读屏提前报出，KaTeX 的 annotation 是重复的 TeX 源码。
+      doc.querySelectorAll([
+        '.katex annotation',
+        '.fn-toggle:not(:checked) ~ .fn-area .fn-note',
+        '.sem-toggle:not(:checked) ~ .sem-steps',
+        '.mono-toggle:not(:checked) ~ .mono-a',
+        '.mg-toggle:not(:checked) ~ * .mg-def',
+        '.mg-toggle:not(:checked) ~ * .mg-note',
+        '.polar-toggle:not(:checked) ~ .polar-inner .polar-back',
+        '.lex-toggle:not(:checked) ~ .lex-back-content',
+        '.swiss-toggle:not(:checked) ~ .swiss-shell .swiss-back-face',
+        '.arch-toggle:not(:checked) ~ .arch-content',
+        '.nom-toggle:not(:checked) ~ .nom-def',
+      ].join(',')).forEach((node) => node.remove());
       doc.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
       doc.querySelectorAll('p, div, li, tr, h1, h2, h3, h4, h5, h6, hr, blockquote').forEach((block) => {
         block.append('\n');

@@ -311,8 +311,14 @@
   display: none;
 }
 
-@media (hover: none), (pointer: coarse) {
+@media (width < 768px), (hover: none), (pointer: coarse) {
   :where(.crepe-editor-wrapper) .milkdown-code-block:has(> .codemirror-host.hidden) > .tools {
+    position: static;
+    justify-content: flex-end;
+    opacity: 1;
+  }
+
+  .crepe-editor-wrapper .milkdown-code-block:has(> .codemirror-host.hidden) .tools .tools-button-group button {
     opacity: 1;
   }
 }

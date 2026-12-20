@@ -61,6 +61,20 @@ function configureModel(): void {
 }
 
 describe('essayGrading production provider → review commands → VFS', () => {
+  it('persists a chat session with its first complete result only', async () => {
+    configureModel();
+    const api = host.ctx.essayGrading;
+    const draft = { ...request('chat-new'), session_id: 'essay_session_pending' };
+    const submit = () => api.stream(draft, () => {}, new AbortController().signal, '课程报告');
+    vi.stubGlobal('fetch', vi.fn(async () => response('partial', false)));
+    await expect(submit()).rejects.toBeDefined();
+    expect(await api.getSession(draft.session_id)).toBeNull();
+    expect(await api.getSession(session.id)).toMatchObject({ title: 'Essay service' });
+    vi.stubGlobal('fetch', vi.fn(async () => response('<score total="80" max="100"></score>')));
+    await expect(submit()).resolves.toMatchObject({ session_id: draft.session_id, round_number: 1 });
+    expect(await api.getSession(draft.session_id)).toMatchObject({ title: '课程报告', total_rounds: 1 });
+  });
+
   it('filters GLM/Qwen wrappers before score parsing and persistence', async () => {
     vi.spyOn(host.ctx.llm, 'getModel2Config').mockResolvedValue({ ...config, model: 'Qwen3', providerType: 'qwen' });
     const text = '<score total="80" max="100"></score>';

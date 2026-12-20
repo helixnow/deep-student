@@ -370,7 +370,7 @@ export function LearningHubSidebar(props: LearningHubSidebarProps) {
         )}
         {/* Batch Operation Toolbar + View Mode Toggle + App Close
             canvas / 特殊系统视图（索引状态、记忆、桌面）不显示文件列表底栏，避免「0 个项目」错位 */}
-        {mode === 'canvas' || effectivePath.viewKind === 'indexStatus' || effectivePath.viewKind === 'memory' || effectivePath.viewKind === 'desktop' ? null : (
+        {examsMistakesActive || mode === 'canvas' || effectivePath.viewKind === 'indexStatus' || effectivePath.viewKind === 'memory' || effectivePath.viewKind === 'desktop' ? null : (
           <FinderBatchToolbar
             selectedCount={selectedIds.size}
             totalCount={items.length}

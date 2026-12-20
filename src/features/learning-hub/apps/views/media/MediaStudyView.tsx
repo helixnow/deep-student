@@ -51,6 +51,8 @@ import { useMobileSubviewChrome } from '@/components/layout/MobileSubviewChromeC
 import { SaveAsNoteFolderPicker, useSaveAsNoteFlow } from '@/shared/notes';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
+import { readShellPlatform } from '@/ui-kernel/services/shell-platform';
+import { formatTranscriptForWebExport } from './transcriptExport';
 import { isWebUiShell } from '@/utils/platform';
 import { isTauriEnvironment, openUrl } from '@/utils/urlOpener';
 import {
@@ -490,7 +492,12 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   const seekToSegment = useCallback((seg: TranscriptSegment) => {
     const handle = handleRef.current;
     if (!handle) return;
-    handle.seekTo(seg.startMs / 1000);
+    externalSeekRef.current = true;
+    // Chromium can leave the preceding WebVTT cue painted when both cues
+    // share a boundary. Land inside the requested cue at millisecond precision.
+    const sharedBoundary = seg.endMs - seg.startMs > 1 &&
+      segmentsForActiveRef.current.some((previous) => previous.endMs === seg.startMs);
+    handle.seekTo((seg.startMs + (sharedBoundary ? 1 : 0)) / 1000);
     handle.play();
   }, []);
 
@@ -687,7 +694,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     if (!isReady || resumeToastShownRef.current) return;
     const timer = window.setTimeout(() => {
       const from = resumedFromRef.current;
-      if (from !== null && !resumeToastShownRef.current) {
+      if (from !== null && !externalSeekRef.current && !resumeToastShownRef.current) {
         resumeToastShownRef.current = true;
         const floored = Math.floor(from);
         if (floored > 0) {
@@ -955,6 +962,15 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           showGlobalNotification('success', t('learningHub:mediaTranscript.exportSuccess'));
           return;
         }
+        if (readShellPlatform()?.kind === 'mobile' || isWebUiShell() || !isTauriEnvironment()) {
+          const saved = await fileManager.saveTextFile({
+            defaultFileName: `${base}.${format}`,
+            content: formatTranscriptForWebExport(transcriptStateRef.current.transcript?.segments ?? [], format),
+            filters: [{ name: format.toUpperCase(), extensions: [format] }],
+          });
+          if (!saved.canceled) showGlobalNotification('success', t('learningHub:mediaTranscript.exportSuccess'));
+          return;
+        }
         const dest = await fileManager.pickSavePath({
           defaultFileName: `${base}.${format}`,
           filters: [{ name: format.toUpperCase(), extensions: [format] }],
@@ -1042,17 +1058,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     const next = !backgroundPlayback;
     setBackgroundPlaybackState(next);
     writeBackgroundPlayback(next);
-    showGlobalNotification(
-      'info',
-      next
-        ? t('mediaStudio:study.backgroundPlaybackEnabled', {
-            defaultValue: '已开启后台听课：切换页面后音频将继续播放',
-          })
-        : t('mediaStudio:study.backgroundPlaybackDisabled', {
-            defaultValue: '已关闭后台听课：离开页面时将自动暂停',
-          }),
-    );
-  }, [backgroundPlayback, t]);
+  }, [backgroundPlayback]);
   const allowBackgroundPlayback = !isVideo || backgroundPlayback;
 
   const saveAsNoteFlow = useSaveAsNoteFlow({ openSource: 'media-transcript' });
@@ -1296,6 +1302,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       onStatusChange={handleStatusChange}
       crossOrigin="anonymous"
       extraControls={captionsButton}
+      captionsVisible={Boolean(trackSrc) && captionsOn}
       quality={videoQuality}
       scrubberMarkers={scrubberMarkers}
       scrubberHighlights={scrubberHighlights}
@@ -1496,6 +1503,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     <div
       ref={rootRef}
       data-media-source-kind={sourceKind}
+      data-background-playback={allowBackgroundPlayback && !embedPlayback}
       className="flex h-full min-h-0 flex-col overflow-hidden bg-background"
     >
       <input

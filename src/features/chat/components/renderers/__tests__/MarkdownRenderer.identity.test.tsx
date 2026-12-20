@@ -64,6 +64,24 @@ beforeEach(() => {
 });
 
 describe('MarkdownRenderer component identity', () => {
+  it('opens an in-app source note and keeps other custom URLs sanitized', () => {
+    const preview = vi.fn();
+    window.addEventListener('CHAT_OPEN_ATTACHMENT_PREVIEW', preview);
+    try {
+      const { getByText } = render(<MarkdownRenderer
+        content={'[原文](note:note_123) [另一篇](note://note_456) [无效](note:../other)'}
+        isStreaming={false}
+      />);
+      fireEvent.click(getByText('原文'));
+      fireEvent.click(getByText('另一篇'));
+      fireEvent.click(getByText('无效'));
+      expect(preview.mock.calls.map(([event]) => event.detail.id)).toEqual(['note_123', 'note_456']);
+      expect(runtime.openUrl).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('CHAT_OPEN_ATTACHMENT_PREVIEW', preview);
+    }
+  });
+
   it('keeps existing DOM and code state while updating content, streaming state and capabilities', () => {
     const content = '开头\n\n```ts\nconst answer = 41;\n```\n\n| 项目 |\n| --- |\n| 内容 |\n\n\\smiles{CCO}';
     const { container, getByRole, getByTestId, rerender } = render(

@@ -761,14 +761,12 @@ export function FinderFileList({
   // DnD 传感器配置：禁用 @dnd-kit 默认 KeyboardSensor 对 Space 的劫持，
   // 保留 Space 快捷键给访达 QuickLook 快速预览，列表键盘导航由下方 onKeyDown 负责。
   // 使用增强型 FinderMouseSensor / FinderTouchSensor 确保 Esc / blur / dragend / 窗外松手立即清理拖拽态。
-  const sensors = useSensors(
-    useSensor(FinderMouseSensor, {
-      activationConstraint: { distance: 8 },
-    }),
-    useSensor(FinderTouchSensor, {
-      activationConstraint: { delay: TOUCH_DRAG_DELAY_MS, tolerance: TOUCH_DRAG_TOLERANCE_PX },
-    }),
-  );
+  const mouseSensor = useSensor(FinderMouseSensor, { activationConstraint: { distance: 8 } });
+  const touchSensor = useSensor(FinderTouchSensor, {
+    activationConstraint: { delay: TOUCH_DRAG_DELAY_MS, tolerance: TOUCH_DRAG_TOLERANCE_PX },
+  });
+  // A regular touch hold opens the item menu. Only explicit selection mode owns touch drags.
+  const sensors = useSensors(mouseSensor, multiSelectMode ? touchSensor : null);
 
   // ★ 列表模式虚拟滚动配置（行高与触屏 coarse 行高同源，见 listItemHeight）
   const listVirtualizer = useVirtualizer({

@@ -274,10 +274,10 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
       }
     });
   }, [undoLastReview, t]);
-  const openLibraryFromSummary = React.useCallback(() => {
+  const openFromSummary = React.useCallback((destination: 'today' | 'library') => {
     consumeLibraryReturnOrigin();
     endSession();
-    setScreen?.('library');
+    setScreen?.(destination);
   }, [endSession, setScreen]);
 
   // 批次集中复习的一次性提示（每次会话开始时重置）
@@ -1052,10 +1052,10 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
         canResume={Boolean(lastSuspended)}
         onUndo={handleUndoWithFeedback}
         onResume={() => void resumeLastSuspended()}
-        onBack={exitSession}
+        onBack={() => openFromSummary('today')}
         hideChromeActions={mobileChrome}
         onContinue={continueWithDue}
-        onOpenLibrary={openLibraryFromSummary}
+        onOpenLibrary={() => openFromSummary('library')}
         againCount={sessionAgainCards.length}
         canRetryAgain={reviewableAgainCount > 0}
         onRetryAgain={reviewableAgainCount > 0 ? () => void startAgainCardsSession() : undefined}

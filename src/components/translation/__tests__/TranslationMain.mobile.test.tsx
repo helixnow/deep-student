@@ -35,17 +35,17 @@ vi.mock('../PromptPanel', () => ({
 
 import { TranslationMain } from '../TranslationMain';
 
-function MobileShellHarness({ children }: { children: React.ReactNode }) {
+function MobileShellHarness({ children, title = '论文摘要翻译' }: { children: React.ReactNode; title?: string }) {
   const { activeSubviewChrome, subviewChromeHost } = useMobileSubviewChromeHost();
   useMobileHeader(
     'learning-hub',
     {
-      title: activeSubviewChrome?.title ?? '论文摘要翻译',
+      title: activeSubviewChrome?.title ?? title,
       showBackArrow: true,
       onMenuClick: activeSubviewChrome?.onBack ?? (() => {}),
       rightActions: activeSubviewChrome?.rightActions,
     },
-    [activeSubviewChrome],
+    [activeSubviewChrome, title],
     true,
   );
   return (
@@ -109,20 +109,30 @@ function renderTranslationMain(
     />
   );
 
-  const view = render(
-    withMobileHeaderHost ? (
-      <MobileHeaderProvider>
-        <MobileHeaderActiveViewSync activeView="learning-hub" />
-        <MobileShellHarness>{element}</MobileShellHarness>
-      </MobileHeaderProvider>
-    ) : (
-      element
-    ),
+  const withHost = (child: React.ReactNode, title?: string) => (
+    <MobileHeaderProvider>
+      <MobileHeaderActiveViewSync activeView="learning-hub" />
+      <MobileShellHarness title={title}>{child}</MobileShellHarness>
+    </MobileHeaderProvider>
   );
-  return { view, setFormality, setShowPromptEditor };
+  const view = render(withMobileHeaderHost ? withHost(element) : element);
+  return { view, setFormality, setShowPromptEditor, element, withHost };
 }
 
 describe('TranslationMain mobile chrome & language select sizing', () => {
+  it('publishes the current document title when replacing the exam header, including after settings', () => {
+    const { view, element, withHost } = renderTranslationMain({ documentTitle: '研讨课译文' }, true);
+    view.rerender(withHost(null, '统计题目集'));
+    expect(screen.getByText('统计题目集')).toBeVisible();
+    view.rerender(withHost(element, '研讨课译文'));
+    expect(screen.getByText('研讨课译文')).toBeVisible();
+    view.rerender(withHost(React.cloneElement(element, { showPromptEditor: true }), '研讨课译文'));
+    expect(screen.getByText('translation:prompt_editor.title')).toBeVisible();
+    view.rerender(withHost(React.cloneElement(element, { documentTitle: '研讨课修订稿' }), '研讨课修订稿'));
+    expect(screen.getByText('研讨课修订稿')).toBeVisible();
+    expect(screen.queryByText('统计题目集')).not.toBeInTheDocument();
+  });
+
   it('renders the formality SegmentedControl in the toolbar and preserves min-w-[6.75rem] on target LanguageSelect', () => {
     const { setFormality } = renderTranslationMain();
 

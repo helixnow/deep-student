@@ -5,6 +5,7 @@
 import { listAnkiLibraryCards } from '@/utils/chatApi';
 import type { AnkiCard, AnkiLibraryCard } from '@/types';
 import { serializeFlashcardsToCsv } from './csvFlashcards';
+import { restoreLibraryTemplateFields } from '../reviewCardEditFields';
 
 const PAGE_SIZE = 200;
 
@@ -44,7 +45,17 @@ export async function exportLibraryApkg(
   if (!cards) return { status: 'failed', reason: 'incomplete' };
   if (cards.length === 0) return { status: 'empty' };
   const { exportCardsAsApkg } = await import('@/features/chat/anki');
-  const result = await exportCardsAsApkg({ cards: cards.map(toExportCard), deckName });
+  const exportCards = cards.map(toExportCard);
+  if (exportCards.some((card) => card.template_id && (card.extra_fields?._source_origin === 'manual' || card.extra_fields?.Front || card.extra_fields?._anki_fields))) {
+    // Export may be the first action after a cold start, before any preview loaded the templates.
+    const { templateManager } = await import('@/data/ankiTemplates');
+    if (!templateManager.getAllTemplates().length) await templateManager.loadTemplates();
+    const templates = new Map(templateManager.getAllTemplates().map((tpl) => [tpl.id, tpl]));
+    for (const [index, card] of exportCards.entries()) {
+      if (card.template_id) exportCards[index] = restoreLibraryTemplateFields(card, templates.get(card.template_id));
+    }
+  }
+  const result = await exportCardsAsApkg({ cards: exportCards, deckName });
   if (result.cancelled) return { status: 'cancelled' };
   if (!result.success || !result.filePath) {
     if (result.skippedErrorCards) return { status: 'failed', reason: 'no-content' };

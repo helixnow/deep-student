@@ -9,6 +9,7 @@
 
 import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import './VideoPlayer.css';
 import {
   Play,
   Pause,
@@ -71,6 +72,7 @@ export interface VideoPlayerProps {
   onStatusChange?: (status: MediaPlayerStatus) => void;
   /** 渲染在 <video> 内的子节点（WebVTT <track>） */
   trackSlot?: React.ReactNode;
+  captionsVisible?: boolean;
   /** 帧截取需要 CORS 模式读取 filestream，canvas 才不被污染 */
   crossOrigin?: 'anonymous';
   /** 悬浮控制条上的附加按钮（字幕开关等），插在倍速按钮之前 */
@@ -100,6 +102,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   handleRef,
   onStatusChange,
   trackSlot,
+  captionsVisible = false,
   crossOrigin,
   extraControls,
   quality = null,
@@ -635,7 +638,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       const line = Math.max(50, Math.min(94, Math.floor(100 * (1 - occupied / videoRect.height)) - 2));
       for (const track of video.textTracks ? Array.from(video.textTracks) : []) {
         for (const cue of Array.from(track.cues ?? []) as VTTCue[]) {
-          if (cue.line === line && !cue.snapToLines) continue;
+          if (cue.line === line && !cue.snapToLines && cue.size === 92) continue;
+          cue.size = 92;
           cue.snapToLines = false;
           cue.line = line;
           cue.lineAlign = 'end';
@@ -675,7 +679,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}
       className={cn(
-        'group relative flex h-full flex-col overflow-hidden bg-black outline-none',
+        'group @container relative flex h-full flex-col overflow-hidden bg-black outline-none',
         'focus-visible:ring-2 focus-visible:ring-ring/40',
         !controlsVisible && 'cursor-none',
       )}
@@ -690,7 +694,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         preload="metadata"
         data-first-frame-ready={firstFrameVisible ? 'true' : 'false'}
         className={cn(
-          'absolute inset-0 h-full w-full object-contain transition-opacity duration-150 motion-reduce:transition-none',
+          'media-study-video absolute inset-0 h-full w-full object-contain transition-opacity duration-150 motion-reduce:transition-none',
           firstFrameVisible ? 'opacity-100' : 'opacity-0',
         )}
         onLoadedData={() => setIsFirstFrameReady(true)}
@@ -764,8 +768,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* 中央播放按钮（暂停且非缓冲时显示） */}
-      {!isPlaying && isReady && !isBuffering && (
+      {/* 字幕课暂停后保留画面点按与底栏播放，不用中央图标盖住停下阅读的句子。 */}
+      {!isPlaying && isReady && !isBuffering && !(captionsVisible && currentTime > 0) && (
         <button
           type="button"
           aria-label={t('learningHub:mediaPreview.play')}

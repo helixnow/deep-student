@@ -741,7 +741,7 @@
     "usedReferences": "Used {{count}} reference item(s)",
     "modelLabel": "Generation model (optional)",
     "modelFollowSettings": "Follow settings",
-    "modelHint": "Leave empty to use the model configured in Settings → Model Assignment → AI question generation model",
+    "modelHint": "Leave this field empty to use the default chat model, or choose another model here.",
     "skipReason": {
       "text_extract_failed": "No text layer and no usable page images",
       "file_not_found": "File not found",
@@ -860,7 +860,7 @@
     "errorCausePrefix": "Error causes: ",
     "tagsPrefix": "Topics: ",
     "errorCause": {
-      "neverCorrect": "Never correct",
+      "neverCorrect": "Not yet correct in practice",
       "repeatedErrors": "Repeated mistakes",
       "highErrorRate": "High error rate",
       "stale": "Needs review"

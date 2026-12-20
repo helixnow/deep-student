@@ -44,6 +44,8 @@
 }
 
 .mm-touch-editing .mm-title-editor-wrap {
+  /* Match the touch textarea minimum in ios-safe-area.css before measuring line wraps. */
+  font-size: max(16px, 1em);
   overflow: hidden;
 }
 

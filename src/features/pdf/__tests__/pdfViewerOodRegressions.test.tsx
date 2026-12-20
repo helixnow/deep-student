@@ -316,6 +316,7 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
         'ocr_requires_library',
         'dismiss_banner',
         'highlight_mode_active',
+        'highlight_mode_touch',
         'highlight_mode_exit',
       ] as const;
 

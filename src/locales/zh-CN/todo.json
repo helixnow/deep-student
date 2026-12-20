@@ -452,6 +452,9 @@
     "operationFailed": "操作失败",
     "listDeleted": "已删除列表「{{title}}」",
     "itemDeleted": "已删除「{{title}}」",
+    "itemCompleted": "已完成「{{title}}」",
+    "completedWithChildren": "还有 {{count}} 项子任务未完成，已勾选「{{title}}」",
+    "reopenOccurrence": "重开本次",
     "undo": "撤销"
   },
   "apiErrors": {
@@ -487,6 +490,7 @@
     "showCompleted": "显示已完成",
     "priority": "优先级",
     "allPriorities": "全部优先级",
+    "priorityActive": "当前优先级为「{{priority}}」",
     "viewOptions": "视图",
     "display": "显示",
     "clearFilter": "清除筛选"
@@ -529,6 +533,7 @@
     "inboxClearWithToday": "收件箱已清空 · 今日还有 {{count}} 项待办",
     "listEmptyWithToday": "「{{list}}」为空 · 今日还有 {{count}} 项待办",
     "inboxClearWithTodayHint": "你的待办安排在今日日程或其他列表中，点击下方按钮立即查看。",
+    "otherPendingLists": "这些列表中还有未完成的待办",
     "viewTodayWithCount": "查看今日待办 ({{count}})",
     "upcomingClear": "未来 7 天没有安排",
     "upcomingClearHint": "用快速添加给未来的自己留个备忘。",
@@ -544,6 +549,7 @@
     "continueEditing": "继续编辑",
     "discardChanges": "放弃修改",
     "title": "详情",
+    "focusDurationHint": "专注时长由番茄钟设置决定，描述中的预计用时不会改变计时。",
     "updatedAt": "更新于 {{date}}",
     "reminderAtTime": "准点",
     "reminderBefore15": "提前 15 分钟",

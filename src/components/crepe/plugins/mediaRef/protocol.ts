@@ -19,6 +19,11 @@ export interface MediaRefTarget {
   seconds: number;
 }
 
+/** A lecture saved by notes_save_asset is a local attachment, not a VFS file id. */
+export function isLectureAudioAsset(path: string): boolean {
+  return /^notes_assets\/[\w-]+\/[\w-]+\/[\w-]+\.(?:webm|ogg|m4a|wav|mp3)$/i.test(path);
+}
+
 export function buildMediaRefHref(resourceId: string, seconds: number): string {
   return `${MEDIA_REF_HREF_PROTOCOL}${encodeURIComponent(resourceId)}?t=${Math.max(0, Math.floor(seconds))}`;
 }
@@ -62,7 +67,7 @@ export interface MediaRefTextMatch extends MediaRefTarget {
 
 /** 在一段纯文本中找出全部 `[媒体@id:mm:ss]` 标记（offset 相对该文本） */
 export function findMediaRefMarkers(text: string): MediaRefTextMatch[] {
-  if (!text || !/(媒体|media)@/i.test(text)) return [];
+  if (!text || !/(媒体|media)@|mediaref:\/\/notes_assets/i.test(text)) return [];
   const out: MediaRefTextMatch[] = [];
   MEDIA_REF_TEXT_PATTERN.lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -75,6 +80,14 @@ export function findMediaRefMarkers(text: string): MediaRefTextMatch[] {
       from: match.index,
       to: match.index + match[0].length,
     });
+  }
+  // Older notes serialized the entire lecture link as escaped plain text. Give it
+  // the same clickable badge without rewriting user content or matching generic URLs.
+  const legacy = /\[\d{2}:\d{2}(?::\d{2})?\s*·\s*[^\]\r\n]+\]\((mediaref:\/\/notes_assets[^\s)]+)\)/gi;
+  while ((match = legacy.exec(text)) !== null) {
+    const ref = parseMediaRefHref(match[1]);
+    if (!ref || !isLectureAudioAsset(ref.resourceId)) continue;
+    out.push({ ...ref, from: match.index, to: match.index + match[0].length });
   }
   return out;
 }

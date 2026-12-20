@@ -50,6 +50,7 @@ export function canUseDirectFlowTokenMarkdown(
   // 只能依赖 escapeHtmlTagsForFlowToken 的最后防线并以纯文本形式展示。
   if (
     FLOWTOKEN_CITATION_RE.test(content) ||
+    content.includes('](note:') ||
     FLOWTOKEN_MATH_RE.test(content) ||
     containsHtmlTagLikeContent(content) ||
     FLOWTOKEN_BARE_LATEX_RE.test(content)

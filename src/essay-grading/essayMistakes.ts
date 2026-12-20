@@ -68,7 +68,7 @@ async function doSaveEssayMistakes(
   options: BuildEssayMistakeOptions = {},
 ): Promise<SaveEssayMistakesResult> {
   const includeSuggestions = options.includeSuggestions ?? true;
-  const classified = classifyEssayMistakeItems(rawGrading);
+  const classified = classifyEssayMistakeItems(rawGrading, options.originalText);
   const items = includeSuggestions ? classified.all : classified.errors;
   const examName = i18next.t('essay_grading:mistakes.set_name', {
     defaultValue: '作文错题',
@@ -125,10 +125,10 @@ export async function saveEssayMistakesWithDetails(
   options: BuildEssayMistakeOptions = {},
 ): Promise<SaveEssayMistakesResult> {
   const includeSuggestions = options.includeSuggestions ?? true;
-  const cacheKey = `${includeSuggestions ? 'all' : 'err'}:${rawGrading}`;
+  const cacheKey = JSON.stringify([includeSuggestions, options.originalText, rawGrading]);
   const pending = inFlightSaves.get(cacheKey);
   if (pending) return pending;
-  const promise = doSaveEssayMistakes(rawGrading, { includeSuggestions }).finally(() => {
+  const promise = doSaveEssayMistakes(rawGrading, options).finally(() => {
     if (inFlightSaves.get(cacheKey) === promise) {
       inFlightSaves.delete(cacheKey);
     }

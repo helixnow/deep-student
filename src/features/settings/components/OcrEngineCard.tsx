@@ -58,6 +58,7 @@ interface UnifiedModelInfo {
 
 interface OcrEngineCardProps {
   className?: string;
+  onConfiguredChange?: (configured: boolean) => void;
   apiConfigs: ApiConfig[];
   toUnifiedModelInfo: (apis: ApiConfig[]) => UnifiedModelInfo[];
   getAllEnabledApis: (currentId?: string) => ApiConfig[];
@@ -77,7 +78,7 @@ export function filterOcrEngineCandidateApis(
   return excludeOpenCodeGo(apis).filter((config) => config.isMultimodal && !added.has(config.id));
 }
 
-export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({ className, apiConfigs, toUnifiedModelInfo, getAllEnabledApis }) => {
+export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({ className, apiConfigs, toUnifiedModelInfo, getAllEnabledApis, onConfiguredChange }) => {
   const { t } = useTranslation(['settings', 'common', 'forms']);
   
   const [loading, setLoading] = useState(true);
@@ -231,6 +232,10 @@ export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({ className, apiConf
 
 
   const enabledCount = engines.filter((e) => e.enabled).length;
+  // Report the same enabled list shown below, not the default engine type.
+  useEffect(() => {
+    if (!loading && !saving) onConfiguredChange?.(enabledCount > 0);
+  }, [enabledCount, loading, saving, onConfiguredChange]);
   const firstEnabledIndex = engines.findIndex((e) => e.enabled);
 
   return (

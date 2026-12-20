@@ -9,8 +9,8 @@
  *   逾期视图沿用红色徽标；数据来自 useTodoStore.counts（F1 契约，null 容错）
  * - 分区折叠：智能视图 / 收藏 / 列表 标题可折叠（chevron 旋转 + grid 0fr↔1fr 动画），
  *   折叠态持久化到 localStorage（todo-sidebar-collapsed-sections）
- * - 收藏清单置顶分组；清单行支持拖拽排序（组内），精细指针经显式拖拽把手，
- *   触屏保留整行长按；跨组拖拽 = 切换收藏状态（toggleListFavorite）
+ * - 收藏清单置顶分组；拖拽把手负责排序，触屏长按清单打开操作菜单；
+ *   跨组拖拽 = 切换收藏状态（toggleListFavorite）
  * - 清单行更多操作整合进 AppMenu（重命名/颜色/图标/收藏/删除）
  * - 删除清单与回收站均为行内二次确认，不再使用 AlertDialog
  * - 桌面端回收站为主内容区内联视图（useTodoTrashView 协调）
@@ -81,6 +81,7 @@ import {
 import { useMobileUnifiedDrawer } from '@/components/layout/MobileDrawerContext';
 import { useTodoStore } from '../stores/useTodoStore';
 import { useTodoTrashView } from './TodoTrashDialog';
+import { useTodoRowMenu } from './useTodoRowMenu';
 import { useTodoViewHotkeys, todoHotkeyHint, TODO_SMART_VIEW_ORDER } from './todoShellNav';
 import { localToday, type TodoList, type TodoViewFilter } from '../types';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
@@ -315,11 +316,6 @@ interface TodoListRowProps {
   list: TodoList;
   isActive: boolean;
   dragEnabled: boolean;
-  /**
-   * coarse 指针（触屏）没有 hover，把手不可发现——沿用整行长按拖拽；
-   * 精细指针把 listeners 收敛到显式把手，避免与点击/双击/菜单冲突。
-   */
-  rowDragListeners: boolean;
   pendingCount: number | null;
   menuOpen: boolean;
   onMenuOpenChange: (open: boolean) => void;
@@ -335,7 +331,6 @@ const TodoListRow: React.FC<TodoListRowProps> = ({
   list,
   isActive,
   dragEnabled,
-  rowDragListeners,
   pendingCount,
   menuOpen,
   onMenuOpenChange,
@@ -356,6 +351,7 @@ const TodoListRow: React.FC<TodoListRowProps> = ({
     isDragging,
   } = useSortable({ id: list.id, disabled: !dragEnabled });
 
+  const { touch, trigger, bind } = useTodoRowMenu(isDragging);
   const countValue = typeof pendingCount === 'number' && pendingCount > 0 ? pendingCount : null;
   const showStar = list.isFavorite;
 
@@ -364,24 +360,26 @@ const TodoListRow: React.FC<TodoListRowProps> = ({
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
       className={cn('group/list-item relative', isDragging && 'z-10 opacity-70')}
-      {...(rowDragListeners && dragEnabled ? listeners : undefined)}
     >
       <NavRow
+        {...bind}
         isActive={isActive}
+        className={cn(
+          touch && 'h-11 select-none [-webkit-touch-callout:none]',
+          touch && dragEnabled && '!pr-14',
+        )}
         onClick={onSelect}
         onDoubleClick={onStartRename}
         leftSlot={<TodoListGlyph list={list} />}
         rightSlot={
           countValue !== null || showStar ? (
-            // hover / 菜单打开时淡出，把占位让给操作簇（修复星标与 ⋯ 按钮重叠）；
-            // 触屏操作簇常显：徽标左移让出 ⋯ 按钮的位置，两者并存不重叠
+            // 桌面 hover 时让出操作区，触屏始终保留计数和收藏标记。
             <span
-              aria-hidden={menuOpen || undefined}
+              aria-hidden={(!touch && menuOpen) || undefined}
               className={cn(
                 'flex items-center gap-1 transition-opacity duration-150',
-                'group-hover/list-item:opacity-0 group-focus-within/list-item:opacity-0',
-                '[@media(pointer:coarse)]:mr-10',
-                menuOpen && 'opacity-0',
+                !touch && 'group-hover/list-item:opacity-0 group-focus-within/list-item:opacity-0',
+                !touch && menuOpen && 'opacity-0',
               )}
             >
               {countValue !== null && (
@@ -409,25 +407,28 @@ const TodoListRow: React.FC<TodoListRowProps> = ({
           'pointer-events-none absolute inset-y-0 right-1.5 z-10 flex items-center gap-0.5 opacity-0 transition-opacity duration-150',
           'group-hover/list-item:pointer-events-auto group-hover/list-item:opacity-100',
           'focus-within:pointer-events-auto focus-within:opacity-100',
-          // 触屏无 hover：⋯ 菜单常显，否则重命名/收藏/删除等操作不可达
-          '[@media(pointer:coarse)]:pointer-events-auto [@media(pointer:coarse)]:opacity-100',
-          menuOpen && 'pointer-events-auto opacity-100',
+          (touch || menuOpen) && 'pointer-events-auto opacity-100',
         )}
       >
-        {dragEnabled && !rowDragListeners && (
+        {dragEnabled && (
           <button
             type="button"
             ref={setActivatorNodeRef}
             {...listeners}
             aria-label={t('todo:sidebar.dragHandle')}
             title={t('todo:sidebar.dragHandle')}
-            className={cn(rowIconButtonClass, 'cursor-grab touch-none active:cursor-grabbing')}
+            className={cn(rowIconButtonClass, 'cursor-grab touch-none active:cursor-grabbing', touch && 'h-11 w-11')}
           >
             <DotsSixVertical size={14} weight="bold" />
           </button>
         )}
-        <AppMenu open={menuOpen} onOpenChange={onMenuOpenChange}>
+        <AppMenu
+          open={menuOpen}
+          onOpenChange={onMenuOpenChange}
+          className={touch ? 'sr-only !absolute right-0 focus-within:not-sr-only focus-within:!relative' : undefined}
+        >
           <AppMenuTrigger
+            ref={trigger}
             aria-label={t('todo:sidebar.moreActions')}
             title={t('todo:sidebar.moreActions')}
             onClick={(e) => e.stopPropagation()}
@@ -657,14 +658,6 @@ export const TodoSidebar: React.FC<TodoSidebarProps> = ({ onItemSelect, onOpenTr
   const favoritesBodyId = `${sectionIdBase}-favorites`;
   const listsBodyId = `${sectionIdBase}-lists`;
 
-  // coarse 指针（触屏）判定一次即可：影响拖拽 listeners 的挂载策略
-  const [coarsePointer] = useState(
-    () =>
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(pointer: coarse)').matches,
-  );
-
   const sensors = useTouchFriendlyDndSensors();
 
   // ===== 键盘导航 =====
@@ -854,8 +847,8 @@ export const TodoSidebar: React.FC<TodoSidebarProps> = ({ onItemSelect, onOpenTr
     [filteredLists],
   );
 
-  // 搜索中列表是子集，禁用拖拽避免生成残缺的顺序
-  const dragEnabled = !searchQuery.trim();
+  // 只有一个清单时没有拖拽目标。搜索结果是子集，不能提交残缺的顺序。
+  const dragEnabled = !searching && filteredLists.length > 1;
 
   const handleListDragEnd = useCallback(
     (event: DragEndEvent) => {
@@ -1042,7 +1035,6 @@ export const TodoSidebar: React.FC<TodoSidebarProps> = ({ onItemSelect, onOpenTr
         list={list}
         isActive={isActive}
         dragEnabled={dragEnabled}
-        rowDragListeners={coarsePointer}
         pendingCount={listPendingCount}
         menuOpen={menuListId === list.id}
         onMenuOpenChange={(open) => setMenuListId(open ? list.id : null)}

@@ -262,7 +262,7 @@ export function formatAnswerMathMarkdown(raw: string): string {
     .join('\n');
 }
 
-export function practiceAnswerText(question: Question, raw: string): string {
+export function practiceAnswerText(question: Pick<Question, 'questionType' | 'structured_data'>, raw: string): string {
   const trimmed = raw.trim();
   if (question.questionType === 'true_false' && (trimmed === 'true' || trimmed === 'false')) {
     return i18n.t(`practice:batch.${trimmed}`);

@@ -42,7 +42,7 @@ const QUESTION_TYPE_DEFAULTS: Record<QuestionType, string> = {
 };
 
 const ERROR_CAUSE_DEFAULTS: Record<ErrorCause, string> = {
-  neverCorrect: '从未答对',
+  neverCorrect: '练习未答对',
   repeatedErrors: '反复出错',
   highErrorRate: '高错误率',
   stale: '久未复习',

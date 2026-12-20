@@ -184,6 +184,15 @@ aside[data-notes-backlinks-panel],
 }
 
 @media (width <= 767.98px), (pointer: coarse) {
+  .notes-page-actions kbd { display: none; }
+  .app-menu-content:has(.notes-page-actions) .notes-page-actions { min-width: 0; }
+  .notes-page-actions button > span {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: start;
+  }
+
   .notes-page-actions button,
   :is(.notes-crepe-shell, .notes-tab-actions-slot) .notes-chrome-text-button {
     min-height: 44px;
@@ -278,7 +287,7 @@ aside[data-notes-backlinks-panel],
 
 .notes-page-actions .notes-layout-fonts {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
   margin-bottom: 4px;
 }

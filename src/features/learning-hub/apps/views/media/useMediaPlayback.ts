@@ -296,9 +296,9 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
 
   // 卸载时释放媒体解码器与缓冲区
   useEffect(() => {
+    const el = mediaRef.current;
     return () => {
-      const el = mediaRef.current;
-      if (!el) return;
+      if (!el || el.isConnected) return;
       el.pause();
       el.removeAttribute('src');
       el.load();
@@ -432,6 +432,16 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
     } catch {
       // 忽略不支持 playbackState 的环境
     }
+    const currentMetadata = ms.metadata;
+    return () => {
+      if (ms.metadata !== currentMetadata) return;
+      try {
+        ms.playbackState = 'none';
+        ms.metadata = null;
+      } catch {
+        // Older WebViews may not allow resetting media session metadata.
+      }
+    };
   }, [mediaSessionActive, title, artist, isPlaying]);
 
   useEffect(() => {

@@ -266,12 +266,14 @@ describe('BackupTab 恢复备份确认', () => {
     const props = makeProps([partialArchive]);
     render(<BackupTab {...props} />);
 
-    clickDuplicatedBackupAction('data:governance.restore');
-
-    expect(mockShowGlobalNotification).toHaveBeenCalledWith(
-      'warning',
-      'data:governance.restore_non_full_not_supported',
-    );
+    const buttons = screen.getAllByRole('button', { name: 'data:governance.restore' });
+    expect(buttons).toHaveLength(2);
+    expect(screen.getAllByText('data:governance.partial_archive_not_restorable')).toHaveLength(2);
+    for (const button of buttons) {
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+    }
+    expect(mockShowGlobalNotification).not.toHaveBeenCalled();
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
     expect(props.onRestoreBackup).not.toHaveBeenCalled();
   });

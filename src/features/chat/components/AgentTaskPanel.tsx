@@ -39,6 +39,10 @@ import {
   DownloadSimple,
   SquaresFour,
   CardsThree,
+  TreeStructure,
+  Translate,
+  Exam,
+  PenNib,
 } from '@phosphor-icons/react';
 import type { Icon } from '@phosphor-icons/react';
 import type { StoreApi } from 'zustand';
@@ -127,6 +131,10 @@ const ARTIFACT_KIND_ICONS: Record<ArtifactKind, Icon> = {
   'anki-cards': CardsThree,
   note: Notebook,
   file: FileIcon,
+  mindmap: TreeStructure,
+  translation: Translate,
+  exam: Exam,
+  essay: PenNib,
 };
 
 const ARTIFACT_KIND_LABEL_KEYS: Record<ArtifactKind, string> = {
@@ -134,6 +142,10 @@ const ARTIFACT_KIND_LABEL_KEYS: Record<ArtifactKind, string> = {
   'anki-cards': 'ankiCards',
   note: 'note',
   file: 'file',
+  mindmap: 'mindmap',
+  translation: 'translation',
+  exam: 'exam',
+  essay: 'essay',
 };
 
 /** 产物分区行尾的相对时间（刚刚 / N 分钟前 / N 小时前 / N 天前） */

@@ -249,7 +249,7 @@
     "sortByErrors": "Most errors",
     "sortByRecent": "Recent errors",
     "errorCause": {
-      "neverCorrect": "Never correct",
+      "neverCorrect": "Not yet correct in practice",
       "repeatedErrors": "Repeated errors",
       "highErrorRate": "High error rate",
       "stale": "Not reviewed lately"
@@ -436,6 +436,7 @@
       "suggestedAgain": "Incorrect — suggested: Again",
       "askAiPrompt": "I ran into a tough item during my Daily Sprint that I haven't fully mastered yet. Please break it down clearly: explain the core concept and underlying logic, highlight common pitfalls and a memorable rule of thumb, then give me 1 quick practice question of the same type.\n\n{{card}}",
       "viewingAiReturn": "Asking AI · Return to Sprint",
+      "sourceUnavailable": "Could not open the original question or material. Your sprint is still here.",
       "viewingSourceReturn": "Viewing source · Return to Sprint",
       "restoreFullscreen": "Restore full screen",
       "resumedBadge": "Resumed",

@@ -1034,7 +1034,16 @@ export class MobileLocalRuntime {
       }
     };
 
+    // The picker writes directly to OPFS on the UI thread, after the worker's
+    // startup scan. Open just this selection, not every archive in tmp/.
+    const preparePickedFile = async (path: string): Promise<void> => {
+      const target = tree.resolvePath(path);
+      if (!target.startsWith(tree.resolvePath('tmp/dialog-picks') + '/') || tree.exists(target)) return;
+      if (await tree.service?.exists(target)) await loadPersistedFile(target);
+    };
+
     const notes: NotesLocalRuntime = {
+      preparePickedFile,
       exists: path => tree.exists(path),
       stat: path => stat(path) as NotesLocalStat,
       lstat: path => stat(path) as NotesLocalStat,
@@ -1087,6 +1096,7 @@ export class MobileLocalRuntime {
     };
 
     const qbank: QbankLocalRuntime = {
+      preparePickedFile,
       exists: path => tree.exists(path),
       stat: path => stat(path) as NotesLocalStat,
       removeFile: path => tree.unlink(path),

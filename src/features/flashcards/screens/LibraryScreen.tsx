@@ -45,7 +45,8 @@ import { Input } from '@/components/ui/shad/Input';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { listAnkiLibraryCards } from '@/utils/chatApi';
-import type { AnkiLibraryCard, AnkiLibraryCardPatch } from '@/types';
+import type { AnkiLibraryCard, AnkiLibraryCardPatch, CustomAnkiTemplate } from '@/types';
+import { templateManager } from '@/data/ankiTemplates';
 import { summarizeCardMedia } from '../cardMathPreview';
 import { hasValidCloze, insertClozeDeletion, nextClozeIndex } from '../cloze';
 import { FSRS_LIBRARY_REFRESH_EVENT } from '../events';
@@ -57,7 +58,7 @@ import {
   type LibraryStatusFilter,
 } from '../store/libraryStore';
 import { useFsrsReviewStore } from '../store/fsrsReviewStore';
-import type { ReviewEditTemplate } from '../reviewCardEditFields';
+import { acceptsManualCard, type ReviewEditTemplate } from '../reviewCardEditFields';
 import { LibraryCardRow } from '../library/LibraryCardRow';
 import { useFlashcardsMobileChrome } from '../useFlashcardsMobileChrome';
 import {
@@ -343,6 +344,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     () => peekPendingLibraryCardFocus()?.cardId ?? initialHydratedView?.expandedId ?? null,
   );
   const [deleteCandidateId, setDeleteCandidateId] = useState<string | null>(null);
+  const [moveTarget, setMoveTarget] = useState<string | null>(null);
   const [bulkDeleteArmed, setBulkDeleteArmed] = useState(false);
   // 新建与导入：桌面内联展开；移动宿主接管标题/返回/保存，内容区只展示表单。
   const [composerOpen, setComposerOpen] = useState(false);
@@ -371,9 +373,10 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const [draftBack, setDraftBack] = useState('');
   const [draftDeck, setDraftDeck] = useState('');
   const [draftTags, setDraftTags] = useState('');
-  const [draftTemplateId, setDraftTemplateId] = useState<string>('');
+  const [draftTemplateId, setDraftTemplateId] = useState<string | null>(null);
   const [composerSessionKey, setComposerSessionKey] = useState(0);
-  const [customTemplates, setCustomTemplates] = useState<Array<{ id: string; name: string; note_type?: string }>>([]);
+  const [customTemplates, setCustomTemplates] = useState<CustomAnkiTemplate[]>([]);
+  const [preferredTemplateId, setPreferredTemplateId] = useState<string | null>(null);
   const [pageJumpInput, setPageJumpInput] = useState(() => String(page));
   const draftFrontRef = useRef<HTMLTextAreaElement | null>(null);
   const draftBackRef = useRef<HTMLTextAreaElement | null>(null);
@@ -503,23 +506,13 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
   useEffect(() => {
     if (!composerOpen) return;
-    let cancelled = false;
-    void import('@/services/templateService')
-      .then(({ TemplateService }) => TemplateService.getInstance().getAllTemplates())
-      .then((list) => {
-        if (cancelled || !Array.isArray(list)) return;
-        setCustomTemplates(
-          list.map((tpl) => ({
-            id: tpl.id,
-            name: tpl.name,
-            note_type: tpl.note_type,
-          })),
-        );
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
+    const syncTemplates = (list: CustomAnkiTemplate[]) => {
+      setCustomTemplates(list);
+      setPreferredTemplateId(templateManager.getDefaultTemplateId());
     };
+    const unsubscribe = templateManager.subscribe(syncTemplates);
+    syncTemplates(templateManager.getAllTemplates());
+    return unsubscribe;
   }, [composerOpen]);
 
   const onRefreshEvent = useCallback((event: Event) => {
@@ -667,6 +660,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     return opts;
   }, [csvTargetDeck, namedDeckPaths, translate]);
 
+  const draftTemplates = useMemo(
+    () => customTemplates.filter((tpl) => tpl.id !== 'empty-fallback' && acceptsManualCard(tpl, draftMode)),
+    [customTemplates, draftMode],
+  );
+  const selectedTemplate = draftTemplates.find((tpl) => tpl.id === (draftTemplateId ?? preferredTemplateId));
   const templateSelectOptions = useMemo<AppSelectOption[]>(
     () => [
       {
@@ -675,9 +673,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           defaultValue: 'Default standard template',
         }),
       },
-      ...customTemplates.map((tpl) => ({ value: tpl.id, label: tpl.name })),
+      ...draftTemplates.map((tpl) => ({ value: tpl.id, label: tpl.name })),
     ],
-    [customTemplates, translate],
+    [draftTemplates, translate],
   );
 
   const pageSizeSelectOptions = useMemo<AppSelectOption[]>(
@@ -705,6 +703,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   }, []);
 
   const clearSelection = useCallback(() => {
+    setMoveTarget(null);
     setSelectedIds(new Set());
     setLastAnchorId(null);
     disarmBulkDelete();
@@ -862,8 +861,27 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     void bulkEnqueue(inboxItems.map((card) => card.id));
   };
 
+  const showMovePanel = useCallback(() => {
+    setMoveTarget('');
+    setImportPanelMode(null);
+    resetScrollPosition();
+  }, [resetScrollPosition]);
+
+  const submitMove = async () => {
+    const deck = moveTarget?.trim();
+    if (rowBusy || !deck || !selectedCards.length) return;
+    const moved = await useFlashcardsLibraryStore.getState().bulkMove(selectedCards.map((card) => card.id), deck);
+    if (!moved) return;
+    clearSelection();
+    showGlobalNotification('success', translate('library.movedTo', { deck, count: selectedCards.length }));
+  };
+
   const handleBulkSuspend = () => {
-    void bulkSetSuspended(suspendTargets.map((card) => card.id), true);
+    void bulkSetSuspended(suspendTargets.map((card) => card.id), true).then((ok) => {
+      if (!ok) return;
+      clearSelection();
+      showGlobalNotification('success', translate('library.archiveHint'));
+    });
   };
 
   const handleBulkResume = () => {
@@ -978,14 +996,17 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       tags,
       noteType: draftMode === 'cloze' ? 'Cloze' : 'Basic',
       ...(targetDeck ? { deckName: targetDeck } : {}),
-      ...(draftTemplateId ? { templateId: draftTemplateId } : {}),
+      ...(selectedTemplate ? {
+        templateId: selectedTemplate.id,
+        template: selectedTemplate,
+      } : {}),
     })
       .then((ok) => {
         if (!ok) return;
         setDraftFront('');
         setDraftBack('');
         setDraftTags('');
-        setDraftTemplateId('');
+        setDraftTemplateId(null);
         setDraftMode('basic');
         setComposerSessionKey((seq) => seq + 1);
         setComposerOpen(false);
@@ -999,7 +1020,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       .finally(() => {
         submittingDraftRef.current = false;
       });
-  }, [creating, createCard, draftFront, draftBack, draftDeck, draftTags, draftTemplateId, draftMode, translate]);
+  }, [creating, createCard, draftFront, draftBack, draftDeck, draftTags, selectedTemplate, draftMode, translate]);
 
   const preferDomApkgInput = !isTauriEnvironment() || isWebUiShell();
   const preferDomCsvInput = !isTauriEnvironment() || usesAndroidSaf() || isWebUiShell();
@@ -1089,8 +1110,10 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         }
 
         setApkgImportSummary({
-          deckName,
-          deckFilterPath,
+          deckName: deckDeltas.length > 1
+            ? translate('library.import.multiDeck', { count: deckDeltas.length })
+            : deckName,
+          deckFilterPath: deckDeltas.length > 1 ? null : deckFilterPath,
           importedCards: count,
           reviewEnqueued: queued,
           reviewWithHistory: history,
@@ -1098,7 +1121,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           mediaCount: outcome.mediaImported ?? countBatchMedia(sampledCards),
           mediaSkipped: outcome.mediaSkipped ?? 0,
           documentId: outcome.documentId,
-          legacyCards: !outcome.documentId && deckFilterPath === null ? newItems : undefined,
+          legacyCards: !outcome.documentId && (deckFilterPath === null || deckDeltas.length > 1) ? newItems : undefined,
         });
       }
       // canceled 静默；failed 已写入 actionError 由页内错误条呈现
@@ -1238,6 +1261,14 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     });
   }, [clearActionError]);
 
+  const csvPreviewRef = useRef<HTMLDivElement>(null);
+  const previewVisible = importPanelMode === 'csv' && pendingCsvImport !== null;
+  useLayoutEffect(() => {
+    if (!previewVisible) return;
+    const preview = csvPreviewRef.current;
+    preview?.focus({ preventScroll: true });
+    preview?.scrollIntoView?.({ block: 'start' });
+  }, [previewVisible]);
   const csvReadRef = useRef(0);
   // Closing or replacing the panel also invalidates an outstanding native file picker.
   useLayoutEffect(() => () => { csvReadRef.current += 1; }, [importPanelMode]);
@@ -1472,6 +1503,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         </AppMenuTrigger>
         <AppMenuContent align="end" width={232}>
           {selecting ? <>
+            <AppMenuItem icon={<Stack size={18} />} onClick={showMovePanel} disabled={rowBusy}>
+              {t('library.moveToDeck')}
+            </AppMenuItem>
             {enqueueTargets.length > 0 && (
               <AppMenuItem icon={<PlusCircle size={18} />} onClick={handleBulkEnqueue} disabled={rowBusy}>
                 {t('library.bulkEnqueue', { count: enqueueTargets.length })}
@@ -1511,7 +1545,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         </AppMenuContent>
       </AppMenu>
     </>,
-  }, [t, composerOpen, isOcclusionDraft, listPending, totalLabel, closeComposer, backToToday, draftValid, creating, occlusionSaveBridge, handleSubmitDraft, openComposerWithDefaultDeck, handleOpenOcclusionBuilder, importing, handleImportApkg, handleImportCsv, exporting, handleExportApkg, handleExportCsv, exportLabel, exportCsvLabel, selectedCards, rowBusy, clearSelection, bulkDeleteArmed, disarmBulkDelete]);
+  }, [t, composerOpen, isOcclusionDraft, listPending, totalLabel, closeComposer, backToToday, draftValid, creating, occlusionSaveBridge, handleSubmitDraft, openComposerWithDefaultDeck, handleOpenOcclusionBuilder, importing, handleImportApkg, handleImportCsv, exporting, handleExportApkg, handleExportCsv, exportLabel, exportCsvLabel, selectedCards, rowBusy, clearSelection, showMovePanel, bulkDeleteArmed, disarmBulkDelete]);
 
   const actionErrorBanner = actionError ? (
     <div role="alert" className="wb-fc-banner flex items-center justify-between gap-3 text-destructive">
@@ -1707,7 +1741,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               <AppSelect
                 data-testid="fc-lib-create-template"
                 ariaLabel={translate('library.create.templateLabel', { defaultValue: 'Card template' })}
-                value={draftTemplateId}
+                value={selectedTemplate?.id ?? ''}
                 onValueChange={setDraftTemplateId}
                 options={templateSelectOptions}
                 size="default"
@@ -2029,6 +2063,34 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           </DsButton>
         )}
       </div>
+
+      {moveTarget !== null && selectedCards.length > 0 ? (
+        <div className="mx-3 flex flex-wrap items-end gap-2 rounded-lg border p-3" data-testid="fc-lib-move">
+          <label className="min-w-0 basis-full text-sm sm:flex-1">
+            {t('library.moveToDeck')}
+            <Input
+              className="mt-1 h-11 min-w-0 text-base"
+              placeholder={t('library.moveDeckPlaceholder')}
+              list={`${filtersId}-move-decks`}
+              value={moveTarget}
+              onChange={(event) => setMoveTarget(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return;
+                if (event.key === 'Escape') setMoveTarget(null);
+                if (event.key === 'Enter') void submitMove();
+              }}
+              disabled={rowBusy}
+            />
+          </label>
+          <datalist id={`${filtersId}-move-decks`}>
+            {namedDeckPaths.map((path) => <option key={path} value={path} />)}
+          </datalist>
+          <DsButton variant="ghost" disabled={rowBusy} onClick={() => setMoveTarget(null)}>{t('library.cancel')}</DsButton>
+          <DsButton variant="primary" disabled={rowBusy || !moveTarget.trim()} onClick={() => void submitMove()}>
+            {t('library.moveCount', { count: selectedCards.length })}
+          </DsButton>
+        </div>
+      ) : null}
 
       {apkgImportSummary ? (
         <section
@@ -2359,6 +2421,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
           {importPanelMode === 'csv' && pendingCsvImport ? (
             <div
+              ref={csvPreviewRef}
+              tabIndex={-1}
               data-testid="fc-lib-csv-confirm-banner"
               className="fc-lib-csv-preview [overflow-wrap:anywhere]"
               aria-live="polite"
@@ -2383,6 +2447,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                   </p>
                 ) : (
                   <>
+                    <p className="text-muted-foreground">{translate('library.import.csvAppendNotice')}</p>
                     <label className="flex min-h-9 cursor-pointer items-center gap-2 [@media(pointer:coarse)]:min-h-11">
                       <Checkbox
                         data-testid="fc-lib-csv-header"
@@ -2591,6 +2656,10 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           <span className="fc-lib-bulkbar-count font-mono tabular-nums">
             {translate('library.selectedCount', { count: selectedCards.length })}
           </span>
+          <DsButton type="button" variant="ghost" size="sm" disabled={rowBusy} onClick={showMovePanel} className="text-xs">
+            <Stack size={13} />
+            {t('library.moveToDeck')}
+          </DsButton>
           {reviewTargets.length > 0 ? (
             <DsButton
               type="button"

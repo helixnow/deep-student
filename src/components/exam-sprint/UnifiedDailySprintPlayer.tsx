@@ -840,12 +840,15 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       if (!anchor) return;
       const sessionSeq = sessionSeqRef.current;
       const res = await revealSprintSourceAnchor(anchor, { anchorRevealer });
-      if (res.ok && sessionSeq === sessionSeqRef.current) {
-        setDockReason('source');
-        setSplitDocked(true);
+      if (sessionSeq !== sessionSeqRef.current) return;
+      if (!res.ok) {
+        showGlobalNotification('warning', t('examSprint.player.sourceUnavailable'));
+        return;
       }
+      setDockReason('source');
+      setSplitDocked(true);
     },
-    [anchorRevealer, primarySourceAnchor],
+    [anchorRevealer, primarySourceAnchor, t],
   );
 
   const handleAskAi = useCallback(() => {
@@ -1219,19 +1222,17 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
   const progressPct =
     queue.length > 0 ? Math.min(100, Math.round((cursor / queue.length) * 100)) : 0;
 
-  const content = splitDocked && isMobileViewport && phase.kind === 'active' && currentItem ? (
+  // In the mobile shell the return bar takes a row below the source view.
+  const mobileDocked = splitDocked && isMobileViewport && phase.kind === 'active' && !!currentItem;
+  const content = mobileDocked ? (
     <div
       role="region"
       aria-label={t('examSprint.player.dialogLabel')}
       data-testid="unified-daily-sprint-player"
       data-split-docked="true"
       data-mobile-docked="true"
-      style={{
-        zIndex: Z_INDEX.modal,
-        bottom:
-          'calc(0.75rem + max(var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px)), var(--keyboard-inset, 0px)))',
-      }}
-      className="fixed inset-x-3 flex items-center justify-between gap-2 rounded-2xl border border-primary/35 bg-background/95 px-3 py-2 shadow-2xl backdrop-blur-md"
+      style={{ paddingBottom: 'var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px))' }}
+      className="flex min-w-0 shrink-0 items-center justify-between gap-2 border-t border-primary/35 bg-background px-3"
     >
       <DsButton
         type="button"
@@ -1801,7 +1802,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
     </div>
   );
 
-  if (!usePortal || typeof document === 'undefined') {
+  if (mobileDocked || !usePortal || typeof document === 'undefined') {
     return content;
   }
   return createPortal(content, document.body);

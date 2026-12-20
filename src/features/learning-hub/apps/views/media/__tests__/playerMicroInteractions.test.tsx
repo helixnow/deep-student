@@ -279,6 +279,23 @@ describe('playerMicroInteractions controllers & component integration', () => {
       expect(video.currentTime).toBe(40);
     });
 
+    it('keeps the play control reachable without masking paused captions', () => {
+      const props = { src: 'blob:lecture.mp4', fileName: 'lecture.mp4', onError: vi.fn() };
+      const { container, rerender } = render(<VideoPlayer {...props} captionsVisible />);
+      const video = container.querySelector('video')!;
+      Object.defineProperty(video, 'duration', { configurable: true, value: 40 });
+      fireEvent.loadedMetadata(video);
+      fireEvent.loadedData(video);
+      const center = () => container.querySelector('button.absolute.inset-0');
+      expect(center()).not.toBeNull();
+      video.currentTime = 16;
+      fireEvent.timeUpdate(video);
+      expect(center()).toBeNull();
+      expect(container.querySelector('button[aria-keyshortcuts="K"]')).not.toBeNull();
+      rerender(<VideoPlayer {...props} captionsVisible={false} />);
+      expect(center()).not.toBeNull();
+    });
+
     it('debounces scrubber thumbnail decode by 160ms and keeps preview video opacity-0 until first frame is ready', () => {
       const { container } = render(
         <MediaScrubber

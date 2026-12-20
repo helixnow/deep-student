@@ -69,6 +69,26 @@ function makeMistakeItem(overrides: Partial<SprintCompoundMistakeItem> = {}): Sp
 }
 
 describe('SprintMistakeCardStage anti-spoiler & card switch state reset', () => {
+  it('displays a multi-blank reference in order without exposing stored JSON', () => {
+    const item = makeMistakeItem({
+      questionType: 'fill_blank', options: null, images: [], materials: [],
+      answer: '["0.45","0.50"]', isVariant: false,
+    });
+    const { container } = render(
+      <SprintMistakeCardStage
+        item={item}
+        revealed
+        selectedOptionKeys={[]}
+        scratchpadText=""
+        onSelectOptionKey={vi.fn()}
+        onScratchpadChange={vi.fn()}
+        onReveal={vi.fn()}
+      />,
+    );
+    expect(container).toHaveTextContent(/1\. 0\.45\s*2\. 0\.50/);
+    expect(container.textContent).not.toContain(item.answer);
+  });
+
   it('keeps a revealed selection legible and ungraded without an answer key', () => {
     const onSelectOptionKey = vi.fn();
     render(

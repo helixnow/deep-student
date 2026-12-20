@@ -71,6 +71,10 @@ function TaskSwitchDialog({ request, close }: { request: SwitchRequest; close: (
 }
 
 export function usePomodoroTaskSwitch() {
+  const { t } = useTranslation('todo');
+  const nextFocusDuration = usePomodoroStore((s) =>
+    s.mode === 'work' ? null : s.settings.countUp ? t('pomodoro.countUpLabel') : formatClock(s.settings.workDuration),
+  );
   const [request, setRequest] = useState<SwitchRequest | null>(null);
   const chooseTask = (taskId: string | null, taskTitle: string | null, action: 'bind' | 'start') => {
     const timer = usePomodoroStore.getState();
@@ -83,5 +87,5 @@ export function usePomodoroTaskSwitch() {
     }
   };
   const taskDialog = request && <TaskSwitchDialog request={request} close={() => setRequest(null)} />;
-  return { chooseTask, taskDialog };
+  return { chooseTask, taskDialog, nextFocusDuration };
 }

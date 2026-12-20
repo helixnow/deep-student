@@ -9,13 +9,12 @@ import {
   Star,
   TreeStructure,
 } from '@phosphor-icons/react';
+import { useLongPressMenu } from '@/hooks/mobile/useLongPressMenu';
 import { NoteGlyph } from '@/features/notes/components/NoteGlyph';
 import { useTranslation } from 'react-i18next';
 import {
   BASE_INDENT_PX,
   LEVEL_INDENT_PX,
-  LONG_PRESS_MOVE_TOLERANCE_PX,
-  LONG_PRESS_MS,
   type NotesWorkspaceDropPosition,
   type NotesWorkspaceTreeContextMenuEvent,
   type NotesWorkspaceTreeItem,
@@ -42,6 +41,7 @@ export interface TreeRowProps {
   /** Row hovered as an invalid drop target (self / descendant of drag). */
   dropInvalid?: boolean;
   disableDrag?: boolean;
+  touchPrimary?: boolean;
   /** Row belongs to the current multi-drag payload (dimmed like the active row). */
   dragMember?: boolean;
   /** Roving-tabindex owner; defaults to `selected` when omitted. */
@@ -73,6 +73,7 @@ export const TreeRow = React.memo(function TreeRow({
   dropPosition,
   dropInvalid,
   disableDrag,
+  touchPrimary,
   dragMember,
   focusable,
   siblingCount,
@@ -90,8 +91,6 @@ export const TreeRow = React.memo(function TreeRow({
   const folder = isFolderItem(item);
   const inputRef = useRef<HTMLInputElement>(null);
   const [editValue, setEditValue] = useState(item.name);
-  const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const touchStartPos = useRef<{ x: number; y: number } | null>(null);
   const cancelRenameOnBlur = useRef(false);
 
   const canMove = item.canMove !== false && !disableDrag;
@@ -121,10 +120,6 @@ export const TreeRow = React.memo(function TreeRow({
     }
   }, [renaming, item.name]);
 
-  useEffect(() => () => {
-    if (longPressTimer.current) clearTimeout(longPressTimer.current);
-  }, []);
-
   const paddingLeft = BASE_INDENT_PX + depth * LEVEL_INDENT_PX;
 
   const renameHintId = useId();
@@ -149,49 +144,14 @@ export const TreeRow = React.memo(function TreeRow({
     onRenameCommit(item.id, next);
   };
 
-  const handleContextMenu = (event: React.MouseEvent) => {
-    event.preventDefault();
-    event.stopPropagation();
-    if (!selected) {
-      onSelect(item.id);
-    }
-    onContextMenu(item, event);
+  // The touch drag sensor starts before the menu delay. Only the file icon
+  // starts touch drags, leaving the title and row padding for the item menu.
+  const { onTouchStart: startTouchDrag, ...rowListeners } = listeners ?? {};
+  const openMenu = (clientX: number, clientY: number) => {
+    if (!selected) onSelect(item.id);
+    onContextMenu(item, { clientX, clientY });
   };
-
-  const cancelLongPress = () => {
-    if (longPressTimer.current) {
-      clearTimeout(longPressTimer.current);
-      longPressTimer.current = null;
-    }
-  };
-
-  const onTouchStart = (event: React.TouchEvent) => {
-    const touch = event.touches[0];
-    if (!touch) return;
-    touchStartPos.current = { x: touch.clientX, y: touch.clientY };
-    longPressTimer.current = setTimeout(() => {
-      if (!selected) {
-        onSelect(item.id);
-      }
-      onContextMenu(item, {
-        clientX: touch.clientX,
-        clientY: touch.clientY,
-        preventDefault: () => {},
-      });
-    }, LONG_PRESS_MS);
-  };
-
-  const onTouchMove = (event: React.TouchEvent) => {
-    const start = touchStartPos.current;
-    const touch = event.touches[0];
-    if (!start || !touch) return;
-    if (
-      Math.abs(touch.clientX - start.x) > LONG_PRESS_MOVE_TOLERANCE_PX
-      || Math.abs(touch.clientY - start.y) > LONG_PRESS_MOVE_TOLERANCE_PX
-    ) {
-      cancelLongPress();
-    }
-  };
+  const menuGesture = useLongPressMenu(undefined, renaming);
 
   const displayName = item.displayNameKey
     ? String(t(item.displayNameKey, { defaultValue: item.name }))
@@ -237,13 +197,17 @@ export const TreeRow = React.memo(function TreeRow({
         if (item.canRename === false) return;
         onRenameStart(item.id);
       }}
-      onContextMenu={handleContextMenu}
-      onTouchStart={onTouchStart}
-      onTouchEnd={cancelLongPress}
-      onTouchCancel={cancelLongPress}
-      onTouchMove={onTouchMove}
       {...sortableAttributes}
-      {...(renaming ? {} : listeners)}
+      {...(renaming ? {} : rowListeners)}
+      {...menuGesture}
+      onContextMenu={(event) => {
+        menuGesture.onContextMenu(event);
+        if (renaming || event.defaultPrevented) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!isDragging) openMenu(event.clientX, event.clientY);
+      }}
+      aria-haspopup={renaming ? undefined : 'menu'}
       role="treeitem"
       tabIndex={(focusable ?? selected) ? 0 : -1}
       aria-level={depth + 1}
@@ -256,6 +220,7 @@ export const TreeRow = React.memo(function TreeRow({
       {folder ? (
         <span
           className={expanded ? 'nwt-caret' : 'nwt-caret is-collapsed'}
+          data-no-long-press
           aria-hidden
           onClick={(event) => {
             event.stopPropagation();
@@ -267,7 +232,12 @@ export const TreeRow = React.memo(function TreeRow({
       ) : (
         <span className="nwt-caret-spacer" aria-hidden />
       )}
-      <span className="nwt-icon" aria-hidden>
+      <span
+        className="nwt-icon"
+        data-no-long-press={startTouchDrag ? true : undefined}
+        onTouchStart={startTouchDrag ? (event) => startTouchDrag(event) : undefined}
+        aria-hidden
+      >
         {folder ? (
           <FolderSimple size={15} weight="fill" />
         ) : item.kind === 'mindmap' ? (
@@ -334,7 +304,7 @@ export const TreeRow = React.memo(function TreeRow({
         <span className="nwt-row-label" title={displayName}>{displayName}</span>
       )}
       {item.favorite ? <Star className="nwt-favorite" size={12} weight="fill" aria-hidden /> : null}
-      {!renaming ? (
+      {!renaming && !touchPrimary ? (
         <button
           type="button"
           className="nwt-row-more"
@@ -345,12 +315,7 @@ export const TreeRow = React.memo(function TreeRow({
           onClick={(event) => {
             event.stopPropagation();
             const rect = event.currentTarget.getBoundingClientRect();
-            handleContextMenu({
-              clientX: rect.right,
-              clientY: rect.bottom,
-              preventDefault: () => {},
-              stopPropagation: () => {},
-            } as React.MouseEvent);
+            openMenu(rect.right, rect.bottom);
           }}
         >
           <DotsThree size={15} weight="bold" aria-hidden />

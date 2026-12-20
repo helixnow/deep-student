@@ -46,6 +46,8 @@ export function knowledgeRows(db: SqlExecutor, examId: string | null): Knowledge
       SUM(questions.correct_count) AS total_correct
     FROM questions, json_each(questions.tags)
     WHERE ${condition}
+      AND json_each.value NOT LIKE '错因:%'
+      AND json_each.value NOT IN ('概念不清', '计算失误', '审题遗漏', '公式记错')
     GROUP BY json_each.value HAVING total >= 1 ORDER BY total DESC LIMIT 10`,
   examId === null ? [] : [examId]);
 }

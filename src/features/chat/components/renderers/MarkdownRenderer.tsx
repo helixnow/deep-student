@@ -34,6 +34,19 @@ import { CommunityContentBoundary } from '@/ui-plugins/official/content/Communit
 import { officialMarkdownEntries } from '@/ui-plugins/official/content/entries';
 import { extractTextFromReactNode, handleMarkdownCopyEvent } from './markdownCopyFidelity';
 
+// Turn only well-formed app note links into local fragments before sanitizing.
+// Keep the default URL policy for external links, images and raw HTML.
+function noteLinks() {
+  type Node = { type: string; url?: string; children?: Node[] };
+  return function visit(node: Node): void {
+    if (node.type === 'link' && node.url) {
+      const note = /^note:(?:\/\/)?(note_[A-Za-z0-9_-]+)$/.exec(node.url);
+      if (note) node.url = '#ds-note-' + note[1];
+    }
+    node.children?.forEach(visit);
+  };
+}
+
 // 🔧 P18 优化：PDF 页面图片缓存（避免重复请求）
 const pdfPageImageCache = new Map<string, string>();
 const PDF_PAGE_CACHE_MAX_SIZE = 12; // 最多缓存 12 个页面（~12MB heap）
@@ -1036,6 +1049,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
   }, [processedContent, isStreaming]);
 
   const remarkPlugins = useMemo(() => [
+    noteLinks,
     ...resolveMarkdownPlugins(remarkEntries, { citations: shouldEnableCitations }, reportPluginError('markdown.remark')),
     ...(extraRemarkPlugins || []),
   ], [remarkEntries, extraRemarkPlugins, shouldEnableCitations, reportPluginError]);
@@ -1329,6 +1343,14 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
       const handleClick = async (e: React.MouseEvent) => {
         e.preventDefault();
         if (!href) return;
+
+        const note = /^#ds-note-(note_[A-Za-z0-9_-]+)$/.exec(href);
+        if (note) {
+          window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
+            detail: { type: 'note', id: note[1], title: e.currentTarget.textContent || note[1] },
+          }));
+          return;
+        }
 
         // 如果有自定义处理函数，先调用它
         if (onLinkClick) {

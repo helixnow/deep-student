@@ -260,10 +260,18 @@ export function useExamDomainRefreshAndAnchors({
     };
 
     const onFocus = (ev: Event) => {
-      const detail = (ev as CustomEvent<QbankFocusEventDetail & { groupId?: string }>).detail;
+      const detail = (ev as CustomEvent<QbankFocusEventDetail & { groupId?: string; browseOnly?: boolean }>).detail;
       if (detail?.targetScopeId && detail.targetScopeId !== focusScopeId) return;
       if (detail?.targetResourceId && detail.targetResourceId !== sessionId) return;
       const questionId = detail?.questionId;
+      if (questionId && detail.browseOnly) {
+        if (!questions.some(question => question.id === questionId)) return;
+        requestViewMode('browse', () => {
+          setBrowseQuestionId(questionId);
+          detail.acknowledge?.({ handled: true, previousQuestionId: questions[currentIndex]?.id ?? null });
+        });
+        return;
+      }
       if (questionId && viewMode === 'practice' && gradingMode === 'on_submit' && batchNavigateRef.current) {
         void batchNavigateRef.current(questionId)
           .then(() => detail.acknowledge?.({ handled: true, previousQuestionId: questions[currentIndex]?.id ?? null }))
@@ -308,6 +316,7 @@ export function useExamDomainRefreshAndAnchors({
     refreshQuestionsAndStats,
     requestViewMode,
     sessionId,
+    setBrowseQuestionId,
     viewMode,
   ]);
 

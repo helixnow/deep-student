@@ -432,6 +432,29 @@ interface RowActionProps {
   deleteLoading?: boolean;
 }
 
+function LatestAnswerBadge({ question }: { question: Question }) {
+  const { t } = useTranslation('practice');
+  if (!question.attemptCount) return null;
+  const status = question.lastPracticeStatus ?? (
+    question.isCorrect == null ? 'pending' : question.isCorrect ? 'correct' : 'incorrect'
+  );
+  const label = t(`batch.result.${status}`);
+  return (
+    <span
+      title={label}
+      aria-label={label}
+      className={cn(
+        'inline-flex shrink-0 items-center justify-center rounded-full text-xs',
+        status === 'correct' ? 'size-4 bg-success/15 text-success'
+          : status === 'incorrect' ? 'size-4 bg-destructive/15 text-destructive'
+          : 'bg-warning/10 px-1.5 py-0.5 text-warning',
+      )}
+    >
+      {status === 'correct' ? <Check size={10} /> : status === 'incorrect' ? <X size={10} /> : label}
+    </span>
+  );
+}
+
 const QuestionGridCard: React.FC<{
   question: Question;
   index: number;
@@ -446,8 +469,6 @@ const QuestionGridCard: React.FC<{
 } & RowActionProps> = ({ question, index, listIndex, highlight, onClick, onEdit, isEditMode, isSelected, onSelect, ...actionProps }) => {
   const { t } = useTranslation(['practice', 'learningHub']);
   const status = question.status || 'new';
-  const hasAttempt = (question.attemptCount ?? 0) > 0;
-  const isCorrect = hasAttempt && (question.correctCount ?? 0) > 0;
   const typeMeta = getQuestionTypeMeta(question.questionType);
   
   return (
@@ -484,14 +505,7 @@ const QuestionGridCard: React.FC<{
           {question.isFavorite && !actionProps.onToggleFavorite && (
             <Star size={13} className="fill-warning text-warning" />
           )}
-          {hasAttempt && (
-            <div className={cn(
-              'w-4 h-4 rounded-full flex items-center justify-center',
-              isCorrect ? 'bg-success/15 text-success' : 'bg-destructive/15 text-destructive'
-            )}>
-              {isCorrect ? <Check size={10} /> : <X size={10} />}
-            </div>
-          )}
+          <LatestAnswerBadge question={question} />
           {/* hover 浮现快捷操作：收藏 / 编辑 / 删除（非编辑模式） */}
           {!isEditMode && (
             <RowHoverActions question={question} dense onEdit={onEdit} {...actionProps} />
@@ -544,8 +558,6 @@ const QuestionListRow: React.FC<{
   onSelect?: (selected: boolean, shiftKey: boolean) => void;
 } & RowActionProps> = ({ question, index, listIndex, highlight, onClick, onEdit, isEditMode, isSelected, onSelect, ...actionProps }) => {
   const { t } = useTranslation(['practice', 'learningHub']);
-  const hasAttempt = (question.attemptCount ?? 0) > 0;
-  const isCorrect = hasAttempt && (question.correctCount ?? 0) > 0;
   const typeMeta = getQuestionTypeMeta(question.questionType);
   
   return (
@@ -611,14 +623,7 @@ const QuestionListRow: React.FC<{
             className={cn('fill-warning text-warning', actionProps.onToggleFavorite && '@[500px]/qbank-list:hidden')}
           />
         )}
-        {hasAttempt && (
-          <div className={cn(
-            'w-4 h-4 rounded-full flex items-center justify-center',
-            isCorrect ? 'bg-success/15 text-success' : 'bg-destructive/15 text-destructive'
-          )}>
-            {isCorrect ? <Check size={10} /> : <X size={10} />}
-          </div>
-        )}
+        <LatestAnswerBadge question={question} />
         {/* hover 浮现快捷操作：收藏 / 编辑 / 删除（窄容器隐藏行内 4 按钮，避免挤占题干可读宽度） */}
         {!isEditMode && (
           <div className="hidden @[500px]/qbank-list:contents">
@@ -1926,14 +1931,14 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
 
   return (
     <div className={cn('flex h-full w-full min-w-0 max-w-full flex-col', className)} aria-busy={isLoading}>
-      {/* 紧凑单行顶栏：宽容器内联展示筛选轨，窄容器自动收纳进筛选 Popover */}
+      {/* 窄分栏为搜索留出整行，筛选和操作可独立换行。 */}
       <div className="@container/qbank-toolbar w-full min-w-0 max-w-full flex-shrink-0 border-b border-border/35 bg-background px-3 @[560px]/qbank-toolbar:px-4 py-1.5">
-        <div className="flex w-full min-w-0 max-w-full flex-nowrap items-center gap-1.5">
-          {/* 左侧：紧凑单行搜索框 */}
-          <div className="relative min-w-0 flex-1 @[780px]/qbank-toolbar:flex-initial @[780px]/qbank-toolbar:w-52 @[960px]/qbank-toolbar:w-60">
-            <MagnifyingGlass size={15} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/60" />
+        <div className="flex w-full min-w-0 max-w-full flex-wrap items-center gap-1.5">
+          <div className="relative min-w-0 basis-full @[560px]/qbank-toolbar:flex-1 @[780px]/qbank-toolbar:flex-initial @[780px]/qbank-toolbar:w-52 @[960px]/qbank-toolbar:w-60">
+            <MagnifyingGlass size={15} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/60" />
             <Input
               type="search"
+              aria-label={t('practice:questionBank.searchPlaceholder')}
               value={searchQuery}
               onChange={(e) => handleSearchChange(e.target.value)}
               onKeyDown={(e) => {
@@ -2215,7 +2220,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
           </div>
 
           {/* 右侧：收藏、结构管理、批量管理、列表/网格切换、开始练习 */}
-          <div className="ml-auto flex flex-nowrap items-center justify-end gap-1 flex-shrink-0">
+          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1">
             <DsButton variant="ghost" size="icon" iconOnly onClick={handleFavoriteToggle} className={cn('!h-7 !w-7 !min-h-0 !min-w-0 !p-1.5 flex-shrink-0', coarseHitClassFor28, showFavoriteOnly ? 'bg-warning/20 text-warning' : 'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]')} aria-label={t('learningHub:exam.tab.favorites', { defaultValue: '收藏' })} title={t('learningHub:exam.tab.favorites', { defaultValue: '收藏' })}>
               <Star className={cn('w-4 h-4', showFavoriteOnly && 'fill-current')} />
             </DsButton>
@@ -2290,6 +2295,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 size="sm"
                 disabled={paginatedQuestions.length === 0}
                 onClick={() => handleQuestionClick(0)}
+                aria-label={t('practice:questionBank.startPractice')}
                 className={cn('!h-7 !min-h-0 !px-2.5 !py-0 max-w-full rounded-lg text-xs font-medium gap-1 flex-shrink-0', coarseHitClassFor28)}
               >
                 <Play size={12} weight="fill" />

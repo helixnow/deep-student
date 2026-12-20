@@ -70,6 +70,7 @@ import { resourceIdFromDstuPath } from '../pdfAnnotationList';
 import { sendSelectionToChatInput } from '../selectionStudyActions';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { openUrl } from '@/utils/urlOpener';
+import { isMobilePlatform } from '@/utils/platform';
 import { dstu } from '@/dstu';
 import { startPdfProcessing } from '@/api/vfsPdfProcessingApi';
 import { usePdfProcessingStore } from '../stores/pdfProcessingStore';
@@ -641,6 +642,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     };
   }, []);
   const isMobileLike = isSmallViewport || isCoarsePointer;
+  // Android WebView 接入鼠标时可能报告 fine，长按选词仍只派发触摸与选区事件。
+  const touchSelection = isCoarsePointer || isMobilePlatform();
 
   // 轻点内容区显隐底部工具栏（进度细线常显）
   const [chromeVisible, setChromeVisible] = useState<boolean>(true);
@@ -3010,20 +3013,20 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         handleTextSelection();
       }, 350);
     };
-    if (isCoarsePointer) {
+    if (touchSelection) {
       document.addEventListener('touchend', onTouchEnd);
       document.addEventListener('selectionchange', onSelectionChange);
     }
     return () => {
       document.removeEventListener('mouseup', handleTextSelection);
-      if (isCoarsePointer) {
+      if (touchSelection) {
         document.removeEventListener('touchend', onTouchEnd);
         document.removeEventListener('selectionchange', onSelectionChange);
       }
       if (touchEndTimer !== null) window.clearTimeout(touchEndTimer);
       if (selectionChangeTimer !== null) window.clearTimeout(selectionChangeTimer);
     };
-  }, [resolvedEnableTextSelection, isCoarsePointer, handleTextSelection]);
+  }, [resolvedEnableTextSelection, touchSelection, handleTextSelection]);
 
   // ========== 高亮持久化逻辑 ==========
   
@@ -5802,6 +5805,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       {highlightToolActive && numPages > 0 && (
         <div
           className="ds-pdf__highlight-mode-bar"
+          data-touch={touchSelection || undefined}
           role="toolbar"
           aria-label={t('pdf:toolbar.highlight')}
           data-testid="pdf-highlight-mode-bar"
@@ -5811,7 +5815,9 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
             <span className="ds-pdf__highlight-mode-text">
               {rotation !== 0
                 ? t('pdf:toolbar.highlight_rotation_disabled')
-                : t('pdf:toolbar.highlight_mode_active')}
+                : touchSelection
+                  ? t('pdf:toolbar.highlight_mode_touch')
+                  : t('pdf:toolbar.highlight_mode_active')}
             </span>
           </span>
           <div className="ds-pdf__highlight-mode-controls">
@@ -5855,7 +5861,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         <PdfSelectionActions
           key={resourcePath ?? fileName ?? 'pdf'}
           containerRef={containerRef}
-          enabled={resolvedEnableTextSelection}
+          enabled={resolvedEnableTextSelection && !highlightToolActive}
           isMobileLike={isMobileLike}
           documentTitle={fileName}
           onQuoteToChat={onQuoteToChat}

@@ -175,10 +175,17 @@ export class EssayRepo implements EssayRepository {
     return this.listEssays(conn, query, limit, 0);
   }
 
-  createEssay(conn: SqlExecutor, params: VfsCreateEssayParams): VfsEssay {
+  createEssay(conn: SqlExecutor, params: VfsCreateEssayParams, newSessionTitle?: string): VfsEssay {
     return databaseResult(() => {
       conn.exec('BEGIN IMMEDIATE');
       try {
+        // A chat-created session and its first graded round must become visible together.
+        if (newSessionTitle !== undefined && params.sessionId) {
+          this.createSessionInternal(conn, {
+            title: newSessionTitle, essayType: params.essayType || null,
+            gradeLevel: params.gradeLevel || null, customPrompt: params.customPrompt,
+          }, params.sessionId);
+        }
         const essay = this.createEssayInternal(conn, params);
         conn.exec('COMMIT');
         return essay;
@@ -372,8 +379,8 @@ export class EssayRepo implements EssayRepository {
     return databaseResult(() => this.createSessionInternal(conn, params));
   }
 
-  private createSessionInternal(conn: SqlExecutor, params: VfsCreateEssaySessionParams): VfsEssaySession {
-    const sessionId = `essay_session_${nanoid(10)}`;
+  private createSessionInternal(conn: SqlExecutor, params: VfsCreateEssaySessionParams,
+    sessionId = `essay_session_${nanoid(10)}`): VfsEssaySession {
     const now = utcTimestamp();
     const essayType = params.essayType ?? null;
     const gradeLevel = params.gradeLevel ?? null;

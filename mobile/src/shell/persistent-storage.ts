@@ -28,6 +28,7 @@ export interface PersistentStorageBannerOptions {
   document?: Document;
   storage?: Pick<Storage, 'getItem' | 'setItem'> | null;
   language?: string;
+  nativeAndroid?: boolean;
 }
 
 /** 已持久或本次获准时为 true；被拒为 false；平台没有该 API 或调用失败时为 null。原因都经 `log` 记录。 */
@@ -113,8 +114,9 @@ export function mountPersistentStorageWarningBanner(
     'display: flex',
     'align-items: center',
     'justify-content: space-between',
-    'gap: 8px',
-    'padding: calc(8px + var(--android-safe-area-top, env(safe-area-inset-top, 0px))) 12px 8px 16px',
+    'gap: 6px',
+    'overflow-wrap: anywhere',
+    'padding: calc(4px + var(--android-safe-area-top, env(safe-area-inset-top, 0px))) 12px 4px 16px',
     'padding-left: max(16px, var(--android-safe-area-left, env(safe-area-inset-left, 0px)))',
     'padding-right: max(12px, var(--android-safe-area-right, env(safe-area-inset-right, 0px)))',
     'background-color: hsl(var(--background, 0 0% 100%))',
@@ -134,9 +136,11 @@ export function mountPersistentStorageWarningBanner(
     const language = options?.language?.trim() || doc.documentElement?.lang?.trim() ||
       (typeof navigator !== 'undefined' ? navigator.language : '');
     const isEnglish = !!language && !language.toLowerCase().startsWith('zh');
-    message.textContent = isEnglish
-      ? 'Persistent storage is off. Low disk space can erase local study data. Enable cloud sync or back up regularly.'
-      : '系统未授予持久化存储权限，清理空间时本地学习数据可能被回收，建议开启云端同步或定期备份';
+    // Android WebView's StorageManager response is not a denied Android
+    // permission. Explain what the learner can do on this device.
+    message.textContent = options?.nativeAndroid
+      ? (isEnglish ? 'Back up local study data before clearing app data or uninstalling.' : '清除应用数据或卸载前，请先备份学习资料。')
+      : (isEnglish ? 'Low storage may clear local data. Back up regularly.' : '空间不足时本地资料可能被清理，请定期备份。');
     closeButton.setAttribute(
       'aria-label',
       isEnglish ? 'Dismiss persistent storage warning' : '关闭持久化存储提醒',

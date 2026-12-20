@@ -9,6 +9,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { Switch } from '@/components/ui/shad/Switch';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { cn } from '@/lib/utils';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 
 import { describePluginFault, type PluginAutoUninstallReason } from './reasons';
 import type { ManagedPlugin, PluginPlatform } from './types';
@@ -192,13 +193,39 @@ export function PluginCard({
               ? { key: 'start', label: t('manager.start'), a11y: t('card.startA11y', { id: name }), icon: Play, run: () => onToggle(true), disabled: switchDisabled }
               : null;
 
-  return (
+  const touchMenu = useMediaQuery('(pointer: coarse)');
+  const menu = (
+    <AppMenuContent align="end" width={208} aria-label={t('card.more', { id: name })}>
+      {canModify && onModify ? <AppMenuItem icon={<PencilSimple size={16} />} onClick={onModify}>{t('manager.modify')}</AppMenuItem> : null}
+      {touchMenu && canExport && onExport ? (
+        <AppMenuItem icon={<Export size={16} />} disabled={busy} onClick={onExport}>{t('card.exportShort')}</AppMenuItem>
+      ) : null}
+      <AppMenuItem icon={<Info size={16} />} onClick={onSelect}>{t('card.details')}</AppMenuItem>
+      {plugin.enabled && !consentRequired && !showDirectRecoveryActions ? <AppMenuItem icon={<Power size={16} />} disabled={busy || !supported} onClick={() => onToggle(false)}>{t('card.disable')}</AppMenuItem> : null}
+      {previousVersion && onRestorePrevious ? (
+        <AppMenuItem icon={<ArrowCounterClockwise size={16} />} disabled={busy || blockedBySafeMode} onClick={onRestorePrevious}>
+          {t('card.restorePrevious', { version: previousVersion })}
+        </AppMenuItem>
+      ) : null}
+      {!showDirectRecoveryActions ? (
+        <>
+          <AppMenuSeparator />
+          <AppMenuItem destructive icon={<Trash size={16} />} disabled={busy} onClick={onUninstall}>{t('row.uninstall')}</AppMenuItem>
+        </>
+      ) : null}
+    </AppMenuContent>
+  );
+
+  const card = (
     <div role="listitem" aria-labelledby={headingId}
+      tabIndex={touchMenu ? 0 : undefined} data-more-trigger={touchMenu ? '' : undefined}
+      aria-keyshortcuts={touchMenu ? 'Shift+F10' : undefined}
       data-testid="plugin-card" data-plugin-id={plugin.id} data-origin={plugin.origin} data-source={plugin.source}
       data-enabled={String(plugin.enabled)} data-runtime={plugin.runtime} data-fault={fault ? 'true' : undefined}
       data-auto-uninstalled={autoUninstalled ? 'true' : undefined}
       className={cn('group flex min-w-0 flex-col gap-2.5 rounded-2xl bg-muted p-4 transition-colors motion-reduce:transition-none',
         'hover:bg-[color:var(--sidebar-quiet-hover,hsl(var(--muted)))] focus-within:ring-1 focus-within:ring-border',
+        touchMenu && 'w-full select-none',
         fault && 'border border-destructive/30',
         !supported && 'opacity-70')}>
       <div className="flex min-w-0 items-start gap-3">
@@ -207,7 +234,7 @@ export function PluginCard({
           <h4 id={headingId} className="min-w-0 text-sm font-medium leading-5 text-foreground">
             {/* `cn()` is plain concatenation: the primitive's fixed height, padding, nowrap and hover fill are
                 overridden with `!` so the name reads as a title that wraps, not as a toolbar button. */}
-            <DsButton variant="ghost" onClick={onSelect} aria-label={t('manager.details', { id: name })} data-testid="plugin-card-name"
+            <DsButton variant="ghost" onClick={onSelect} aria-label={t('manager.details', { id: name })} data-testid="plugin-card-name" data-long-press-target=""
               className={cn('!h-auto max-w-full !justify-start !whitespace-normal !rounded !bg-transparent !p-0 text-left !text-sm !font-medium !text-foreground [overflow-wrap:anywhere] hover:underline', COARSE_TOUCH)}>
               {name}
             </DsButton>
@@ -293,7 +320,7 @@ export function PluginCard({
             <primary.icon className="size-4" aria-hidden="true" />{primary.label}
           </DsButton>
         ) : null}
-        {canExport && onExport ? (
+        {!touchMenu && canExport && onExport ? (
           <DsButton variant="ghost" size="sm" data-testid="plugin-card-export"
             aria-label={t('card.exportA11y', { id: name })}
             className={cn('!h-8 shrink-0 gap-1 !rounded-lg !px-2 text-xs text-muted-foreground hover:text-foreground', COARSE_TOUCH)}
@@ -304,32 +331,26 @@ export function PluginCard({
         <span className="min-w-[5rem] flex-1 truncate text-xs text-muted-foreground/70" data-testid="plugin-card-origin">
           {pluginProvenance(plugin, t)}{plugin.version && plugin.version !== '—' ? ` · v${plugin.version}` : ''}
         </span>
-        <AppMenu>
-          <AppMenuTrigger asChild>
-            <DsButton variant="ghost" size="sm" iconOnly data-testid="plugin-card-more" data-more-trigger=""
-              aria-label={t('card.more', { id: name })} className={cn('shrink-0 text-muted-foreground', COARSE_TOUCH)}>
-              <DotsThree className="size-5" weight="bold" aria-hidden="true" />
-            </DsButton>
-          </AppMenuTrigger>
-          <AppMenuContent align="end" width={208}>
-            {canModify && onModify ? <AppMenuItem icon={<PencilSimple size={16} />} onClick={onModify}>{t('manager.modify')}</AppMenuItem> : null}
-            <AppMenuItem icon={<Info size={16} />} onClick={onSelect}>{t('card.details')}</AppMenuItem>
-            {plugin.enabled && !consentRequired && !showDirectRecoveryActions ? <AppMenuItem icon={<Power size={16} />} disabled={busy || !supported} onClick={() => onToggle(false)}>{t('card.disable')}</AppMenuItem> : null}
-            {previousVersion && onRestorePrevious ? (
-              <AppMenuItem icon={<ArrowCounterClockwise size={16} />} disabled={busy || blockedBySafeMode} onClick={onRestorePrevious}>
-                {t('card.restorePrevious', { version: previousVersion })}
-              </AppMenuItem>
-            ) : null}
-            {!showDirectRecoveryActions ? (
-              <>
-                <AppMenuSeparator />
-                <AppMenuItem destructive icon={<Trash size={16} />} disabled={busy} onClick={onUninstall}>{t('row.uninstall')}</AppMenuItem>
-              </>
-            ) : null}
-          </AppMenuContent>
-        </AppMenu>
+        {!touchMenu && (
+          <AppMenu>
+            <AppMenuTrigger asChild>
+              <DsButton variant="ghost" size="sm" iconOnly data-testid="plugin-card-more" data-more-trigger=""
+                aria-label={t('card.more', { id: name })} className={cn('shrink-0 text-muted-foreground', COARSE_TOUCH)}>
+                <DotsThree className="size-5" weight="bold" aria-hidden="true" />
+              </DsButton>
+            </AppMenuTrigger>
+            {menu}
+          </AppMenu>
+        )}
       </div>
       </div>
     </div>
   );
+
+  return touchMenu ? (
+    <AppMenu mode="context" className="min-w-0">
+      <AppMenuTrigger longPress asChild>{card}</AppMenuTrigger>
+      {menu}
+    </AppMenu>
+  ) : card;
 }

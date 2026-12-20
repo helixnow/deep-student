@@ -210,6 +210,27 @@ button.collapse-toggle:focus-visible {
     position: relative;
   }
 
+  /* Keep a single, stable menu slot beside the title, including while it wraps or edits. */
+  .outline-node-row.outline-touch-row .node-actions {
+    position: static;
+    flex: 0 0 var(--touch-target-size, 44px);
+    padding: 0;
+    background: transparent;
+  }
+
+  .outline-touch-row .node-actions .action-btn {
+    width: var(--touch-target-size, 44px);
+    height: var(--touch-target-size, 44px);
+  }
+
+  .outline-touch-row .node-actions .action-btn::after {
+    content: none;
+  }
+
+  .outline-touch-row > .flex-1 {
+    min-height: var(--touch-target-size, 44px);
+  }
+
   /* 触屏行以折叠箭头或叶节点圆点兼作拖动入口，避免扩展热区互相遮挡。 */
   .outline-touch-row .node-left-controls {
     padding-top: 0;

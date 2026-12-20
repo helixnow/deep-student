@@ -984,7 +984,7 @@ it('shows concrete fallback rationale instead of bare numeric score when tags-on
   expect(rationale.textContent).not.toContain('<verdict>');
 });
 
-it('shows AI grading status banner during pending_count > 0, announces 40 -> 60 completion transition, and persists manual 100 -> 0 / 50 regrade across reload with intact rubric table (S2-05)', async () => {
+it('shows AI grading status banner during pending_count > 0, announces the final 60 points only after grading, and persists manual 100 -> 0 / 50 regrade across reload with intact rubric table (S2-05)', async () => {
   const base = draft();
   const fiveQuestions = [
     { ...base.questions[0], id: 'q1', content: 'Obj Q1' },
@@ -1045,8 +1045,9 @@ it('shows AI grading status banner during pending_count > 0, announces 40 -> 60 
   const { unmount } = render(<BatchPracticeWorkspace practiceId="draft1" submitted onBack={vi.fn()} />);
   await screen.findByText('Obj Q1');
 
-  // 1. Initial pending state: 40 pts and visible role="status" AI grading banner
-  expect(screen.getByTestId('batch-total-score-summary')).toHaveTextContent('得分 40分 · 准确率 40%');
+  // 1. Initial pending state: 4 of 5 graded and visible role="status" AI grading banner
+  expect(screen.getByTestId('batch-total-score-summary')).toHaveTextContent('已批 4/5');
+  expect(screen.getByTestId('batch-total-score-summary')).not.toHaveTextContent(/分|准确率/);
   const gradingBanner = screen.getByTestId('practice-ai-grading-banner');
   expect(gradingBanner).toHaveAttribute('role', 'status');
   expect(gradingBanner).toHaveTextContent('AI 正在批改 1 道主观题...');
@@ -1079,10 +1080,10 @@ it('shows AI grading status banner during pending_count > 0, announces 40 -> 60 
     expect(screen.queryByTestId('practice-ai-grading-banner')).toBeNull();
     expect(screen.getByTestId('batch-total-score-summary')).toHaveTextContent('得分 60分 · 准确率 60%');
   });
-  expect(mocks.notify).toHaveBeenCalledWith('success', '主观题批改完成：总分 40 → 60');
+  expect(mocks.notify).not.toHaveBeenCalledWith('success', expect.stringContaining('主观题批改完成'));
   const completeBanner = screen.getByTestId('practice-ai-grading-complete-banner');
   expect(completeBanner).toHaveAttribute('role', 'status');
-  expect(completeBanner).toHaveTextContent('主观题批改完成：总分 40 → 60');
+  expect(completeBanner).toHaveTextContent('主观题批改完成，总分 60 分');
 
   // 3. Navigate to Q5 and inspect rendered rubric markdown table
   fireEvent.click(screen.getAllByRole('button', { name: '答题卡' })[0]!);

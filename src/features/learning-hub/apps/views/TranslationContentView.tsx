@@ -742,6 +742,7 @@ const TranslationContentView: React.FC<ContentViewProps> = ({
             {/* key=node.id：切换节点时强制重挂载工作台（其内部状态仅在挂载时从 session 初始化） */}
             <WorkbenchLazy
               key={node.id}
+              documentTitle={node.name}
               onBack={onClose}
               isActive={isActive}
               externalSettingsNavigation={externalSettingsNavigation}

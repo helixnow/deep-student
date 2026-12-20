@@ -77,6 +77,17 @@ describe('TodoItemDetail focus controls', () => {
     vi.useRealTimers();
   });
 
+  it('shows the configured focus duration independently of task estimates', () => {
+    render(<TodoItemDetail item={makeItem({ description: '预计 15 分钟', estimatedPomodoros: 2 })} onClose={vi.fn()} />);
+    expect(screen.getByText('todo:detail.focusDurationHint')).toBeInTheDocument();
+    const start = screen.getByRole('button', { name: 'todo:actions.startFocusSession' });
+    expect(start).toHaveAccessibleDescription(/25:00/);
+    act(() => usePomodoroStore.getState().updateSettings({ workDuration: 1200 }));
+    expect(start).toHaveAccessibleDescription(/20:00/);
+    fireEvent.click(start);
+    expect(usePomodoroStore.getState().sessionDuration).toBe(1200);
+  });
+
   it('shows the active timer, pauses and resumes without starting the task over', () => {
     render(<TodoItemDetail item={makeItem()} onClose={vi.fn()} hideCloseButton />);
     fireEvent.click(screen.getByRole('button', { name: 'todo:actions.startFocusSession' }));

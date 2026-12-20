@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { Target } from '@phosphor-icons/react';
 import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
-import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { APP_EVENTS, addTypedEventListener, dispatchAppEvent } from '@/events';
 import { cn } from '@/utils/cn';
 
 export interface MasteryState { conceptKey: string; score: number; total: number; wrongCount: number }
@@ -14,12 +14,19 @@ export function useWeakConcepts(limit = 8, enabled = true): MasteryState[] | nul
   const [weak, setWeak] = useState<MasteryState[] | null>(null);
   useEffect(() => {
     if (!enabled) return undefined;
-    let cancelled = false;
-    invoke<MasteryOverview>('mastery_get_overview', { limit })
-      // item:<id> 是无标签题目的兜底键，对学习者无意义
-      .then((overview) => { if (!cancelled) setWeak(overview.weakest.filter((s) => !s.conceptKey.startsWith('item:'))); })
-      .catch(() => { if (!cancelled) setWeak([]); });
-    return () => { cancelled = true; };
+    let revision = 0;
+    const refresh = () => {
+      const current = ++revision;
+      void invoke<MasteryOverview>('mastery_get_overview', { limit })
+        // item:<id> 是无标签题目的兜底键，对学习者无意义
+        .then(({ weakest }) => {
+          if (revision === current) setWeak(weakest.filter((s) => !s.conceptKey.startsWith('item:')));
+        })
+        .catch(() => { if (revision === current) setWeak([]); });
+    };
+    refresh();
+    const unsubscribe = addTypedEventListener('learning-today:refresh', refresh);
+    return () => { ++revision; unsubscribe(); };
   }, [limit, enabled]);
   return weak;
 }

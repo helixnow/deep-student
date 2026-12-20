@@ -21,14 +21,14 @@ import { useMobileHeader, MobileSlidingLayout } from '@/components/layout';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useDesktopHeader, useHasDesktopHeaderHost } from '@/components/layout/DesktopHeaderContext';
 import { DesktopHeaderSearch } from '@/components/layout/DesktopHeaderSearch';
-import { CardsHubDesktopNav } from '@/components/layout/CardsHubDesktopNav';
+import { CardsHubDesktopNav, openCardsHubScreen } from '@/components/layout/CardsHubDesktopNav';
 import { TITLEBAR_CONTROL_CLASS } from '@/components/layout/desktopTitlebarTokens';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import {
   ArrowsClockwise, ArrowCounterClockwise, Warning, CheckCircle,
   CircleNotch, FileText, Hash, TrendUp, ChartBar,
-  MagnifyingGlass, X, ArrowsDownUp, ChatCircleDots, Coffee, Palette,
+  MagnifyingGlass, X, ArrowsDownUp, ChatCircleDots, Coffee, Palette, Plus, Books,
 } from '@phosphor-icons/react';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { useViewVisibility } from '@/hooks/useViewVisibility';
@@ -398,16 +398,15 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
   );
 
   // 柱状图
-  const barData = useMemo(
-    () =>
-      sessions
-        .filter(s => s.totalCards > 0)
-        .map(s => ({
-          label: s.documentName || s.documentId.slice(0, 12),
-          value: s.totalCards,
-        })),
-    [sessions],
-  );
+  const barData = useMemo(() => {
+    const totals = new Map<string, number>();
+    for (const session of sessions) {
+      if (session.totalCards <= 0) continue;
+      const name = session.documentName || session.documentId.slice(0, 12);
+      totals.set(name, (totals.get(name) ?? 0) + session.totalCards);
+    }
+    return Array.from(totals, ([label, value]) => ({ label, value }));
+  }, [sessions]);
 
   // 筛选 + 搜索 + 排序
   const sortedAndFiltered = useMemo(() => {
@@ -486,6 +485,11 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
   // Workbench 窗口内嵌入时不接管全局移动端顶栏（对照 TodoContentView）
   !workbenchWindowId);
 
+  const openCardScreen = (screen: 'compose' | 'library' | 'today') => {
+    setSidebarOpen(false);
+    openCardsHubScreen(screen);
+  };
+
   const renderMobileShell = (body: React.ReactNode) => {
     if (!isSmallScreen) {
       return <div className="wb-at-root">{body}</div>;
@@ -494,9 +498,17 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
       <div className="wb-at-root absolute inset-0 overflow-hidden">
         <MobileSlidingLayout
           sidebar={
-            // 本页无页内工具，抽屉只承载统一应用导航；
-            // 不再渲染与顶栏标题重复的孤立分区标签
-            <div aria-hidden className="h-0" />
+            <nav className="flex flex-col gap-1 px-3 pt-3">
+              <DsButton variant="ghost" className="min-h-11 justify-start" onClick={() => openCardScreen('compose')}>
+                <Plus size={18} /> {t('flashcards:library.create.new')}
+              </DsButton>
+              <DsButton variant="ghost" className="min-h-11 justify-start" onClick={() => openCardScreen('library')}>
+                <Books size={18} /> {t('flashcards:library.title')}
+              </DsButton>
+              <DsButton variant="ghost" className="min-h-11 justify-start" onClick={() => openCardScreen('today')}>
+                <ArrowCounterClockwise size={18} /> {t('flashcards:today.title')}
+              </DsButton>
+            </nav>
           }
           sidebarOpen={sidebarOpen}
           onSidebarOpenChange={setSidebarOpen}
@@ -588,6 +600,16 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
           isSmallScreen ? ' pb-[calc(1rem+var(--mobile-safe-area-bottom,0px))]' : ''
         }`}
       >
+        {isCardsHubSection && (
+          <div className="flex flex-wrap items-center gap-2">
+            <DsButton variant="primary" className="min-h-11 flex-1" onClick={() => openCardScreen('compose')}>
+              <Plus size={17} /> {t('flashcards:library.create.new')}
+            </DsButton>
+            <DsButton variant="outline" className="min-h-11 flex-1" onClick={() => openCardScreen('library')}>
+              <Books size={17} /> {t('flashcards:library.title')}
+            </DsButton>
+          </div>
+        )}
         {/* 经典壳桌面端保留 sr-only 标题供读屏导航 */}
         {useClassicDesktopHeader && (
           <h2 className="sr-only">
@@ -956,7 +978,7 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
               {/* 表头 */}
               <div className="wb-at-list-head">
                 <span className="w-4 flex-shrink-0" />
-                <span className="w-[15px] flex-shrink-0" />
+                <span className="hidden w-[15px] flex-shrink-0 sm:block" />
                 <span className="flex-1 min-w-0">{t('taskDashboard.colName')}</span>
                 <span className="w-[60px] sm:w-[72px] flex-shrink-0">{t('taskDashboard.colStatus')}</span>
                 <span className="w-[40px] sm:w-[48px] flex-shrink-0 text-right">{t('taskDashboard.chartCards')}</span>

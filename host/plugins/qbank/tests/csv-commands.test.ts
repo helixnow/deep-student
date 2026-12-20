@@ -211,6 +211,21 @@ describe('import_questions_csv (commands.rs:1709)', () => {
     }
   });
 
+  it('imports the five-column template as choice questions even without a type column', async () => {
+    const f = await fixture();
+    try {
+      seedExam(f.db, 'exam_1');
+      const file = f.write('template.csv', '题干,选项,答案,解析,标签\n路程是多少？,A. 21 m;B. 90 m,B,速度乘时间,匀速运动\n');
+      const result = await f.host.invoke<CsvImportResult>('import_questions_csv', { request: {
+        file_path: file, exam_id: 'exam_1',
+        field_mapping: { 题干: 'content', 选项: 'options', 答案: 'answer', 解析: 'explanation', 标签: 'tags' },
+      } });
+      expect(result).toMatchObject({ success_count: 1, failed_count: 0 });
+      expect(f.db.get("SELECT question_type, answer FROM questions WHERE exam_id = 'exam_1'"))
+        .toEqual({ question_type: 'single_choice', answer: 'B' });
+    } finally { await f.dispose(); }
+  });
+
   it('overwrite and merge strategies update the duplicate in place; default label is Q<row-1>', async () => {
     const f = await fixture();
     try {

@@ -3,6 +3,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryKernelPanel } from '../MemoryKernelPanel';
 import { MemoryView } from '../MemoryView';
+import * as platform from '@/utils/platform';
 import * as memoryApi from '@/api/memoryApi';
 import * as core from '@tauri-apps/api/core';
 
@@ -367,6 +368,28 @@ describe('MemoryKernelPanel & MemoryView toolbar', () => {
     expect(input).toHaveValue('');
     expect(screen.queryByText('目录甲资料')).toBeNull();
     expect(screen.queryByTestId('memory-search-summary')).toBeNull();
+  });
+
+  it('touch: memory rows keep the confirmed delete action in expanded details only', async () => {
+    vi.spyOn(platform, 'isMobilePlatform').mockReturnValue(true);
+    vi.spyOn(memoryApi, 'getMemoryConfig').mockResolvedValue({
+      memoryRootFolderId: 'mem', memoryRootFolderTitle: '记忆',
+      autoExtractFrequency: 'balanced', autoCreateSubfolders: false, defaultCategory: '', privacyMode: false,
+    });
+    vi.spyOn(memoryApi, 'inspectMemoryKernel').mockResolvedValue(mockView);
+    const record = { title: '复习计划', updatedAt: '2026-01-01', folderPath: '课程' };
+    vi.spyOn(memoryApi, 'listMemory').mockResolvedValue([{
+      ...record, id: 'note_1', hits: 0, isImportant: false, isStale: false,
+      memoryType: 'fact', memoryPurpose: 'memorized',
+    }]);
+    vi.spyOn(memoryApi, 'readMemory').mockResolvedValue({ ...record, noteId: 'note_1', content: '复习特征值分解' });
+    render(<MemoryView />);
+    const title = await screen.findByText('复习计划');
+    expect(screen.queryByRole('button', { name: '删除' })).toBeNull();
+    fireEvent.click(title);
+    fireEvent.click(await screen.findByRole('button', { name: '删除' }));
+    expect(screen.getByRole('button', { name: '确认删除？' })).toBeTruthy();
+    expect(screen.getByText('复习特征值分解')).toBeTruthy();
   });
 
   it('renders MemoryView top toolbar as a single non-wrapping row with primary 新建 button and AppMenu overflow', async () => {

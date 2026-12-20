@@ -235,8 +235,8 @@ export const WeeklyReportActions: React.FC<{ compact?: boolean }> = ({ compact =
             className="flex max-h-[min(80vh,760px)] w-[min(720px,calc(100vw-32px))] max-w-none flex-col p-0"
             aria-labelledby="weekly-report-preview-title"
           >
-            <DialogHeader className="flex flex-row items-center justify-between gap-2 space-y-0 border-b border-border/40 px-5 py-3.5">
-              <DialogTitle id="weekly-report-preview-title" className="min-w-0 truncate">{preview.title}</DialogTitle>
+            <DialogHeader className="flex flex-row items-center justify-between gap-2 space-y-0 border-b border-border/40 px-2 py-2 sm:px-5 sm:py-3.5">
+              <DialogTitle id="weekly-report-preview-title" className="min-w-0 break-words text-sm sm:text-base">{preview.title}</DialogTitle>
               <DsButton
                 variant="ghost"
                 size="icon"
@@ -250,14 +250,14 @@ export const WeeklyReportActions: React.FC<{ compact?: boolean }> = ({ compact =
             </DialogHeader>
             {/* 聊天同款 Markdown 排版（段距 / 列表 / 表格）挂在 .chat-v2 作用域下 */}
             <div
-              className="chat-v2 min-h-0 flex-1 overflow-y-auto px-5 pt-3 pb-6"
+              className="chat-v2 min-h-0 flex-1 overflow-y-auto px-2 pt-3 pb-6 sm:px-5"
               style={{ '--chat-body-font-size': '1rem', '--chat-md-line-height': '1.65' } as React.CSSProperties}
             >
               <Suspense fallback={<pre className="whitespace-pre-wrap text-sm text-muted-foreground">{preview.markdown}</pre>}>
                 <MarkdownRenderer content={preview.markdown} className="text-ui text-foreground" />
               </Suspense>
             </div>
-            <DialogFooter className="mt-0 flex-row flex-wrap justify-end gap-2 border-t border-border/40 px-5 py-3">
+            <DialogFooter className="mt-0 flex-row flex-wrap justify-end gap-2 border-t border-border/40 px-2 py-2 sm:px-5 sm:py-3">
               <DsButton
                 variant="outline"
                 disabled={creatingTodos}

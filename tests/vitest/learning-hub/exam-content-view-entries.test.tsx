@@ -279,7 +279,7 @@ describe('ExamContentView secondary entry points', () => {
   });
 
   it('exposes management entry and opens CSV import/export dialogs from the manage view', async () => {
-    render(
+    const view = (
       <ExamContentView
         node={{
           id: 'exam_1',
@@ -289,8 +289,9 @@ describe('ExamContentView secondary entry points', () => {
           createdAt: Date.now(),
           updatedAt: Date.now(),
         } as any}
-      />,
+      />
     );
+    const { rerender } = render(view);
 
     await waitFor(() => {
       expect(mockGetExamSheetSessionDetail).toHaveBeenCalled();
@@ -309,6 +310,21 @@ describe('ExamContentView secondary entry points', () => {
     await waitFor(() => {
       expect(screen.getByTestId('csv-import-panel')).toBeInTheDocument();
     }, { timeout: 5000 });
+
+    // 导入空题库后刷新题目时，面板实例也必须保留，否则会丢失结果页。
+    const panel = screen.getByTestId('csv-import-panel');
+    const questions = hookState.questions;
+    try {
+      hookState.questions = [];
+      hookState.isLoading = true;
+      rerender(React.cloneElement(view));
+      expect(screen.getByTestId('csv-import-panel')).toBe(panel);
+    } finally {
+      hookState.questions = questions;
+      hookState.isLoading = false;
+    }
+    rerender(React.cloneElement(view));
+    expect(screen.getByTestId('csv-import-panel')).toBe(panel);
 
     // 导出对话框仍挂载在背景层，先从内嵌 CSV 视图返回管理视图
     await openSecondaryMenuItem([/管理/i, /manage/i, /learningHub:exam\.tab\.manage/i]);

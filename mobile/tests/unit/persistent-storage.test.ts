@@ -180,7 +180,7 @@ describe('persistent storage status & warning banner', () => {
 
     const textSpan = banner?.children[0];
     const closeBtn = banner?.children[1];
-    expect(textSpan?.textContent).toContain('系统未授予持久化存储权限，清理空间时本地学习数据可能被回收，建议开启云端同步或定期备份');
+    expect(textSpan?.textContent).toContain('空间不足时本地资料可能被清理，请定期备份。');
     expect(closeBtn?.style.cssText).toContain('min-width: 44px');
     expect(closeBtn?.style.cssText).toContain('min-height: 44px');
 
@@ -242,20 +242,28 @@ describe('persistent storage status & warning banner', () => {
     } });
     const banner = mountPersistentStorageWarningBanner({ document: doc, storage })!;
     expect(observe).toHaveBeenCalledWith(doc.documentElement, { attributeFilter: ['lang'] });
-    expect(banner.children[0]?.textContent).toContain('Persistent storage');
+    expect(banner.children[0]?.textContent).toContain('Back up regularly');
     doc.documentElement.lang = 'zh-CN';
     onLanguageChange();
-    expect(banner.children[0]?.textContent).toContain('持久化存储权限');
+    expect(banner.children[0]?.textContent).toContain('请定期备份');
     expect(banner.children[1]?.getAttribute('aria-label')).toBe('关闭持久化存储提醒');
     (banner.children[1] as HTMLElement).click();
     expect(disconnect).toHaveBeenCalledOnce();
+  });
+
+  it('names the actual Android action without implying a system permission was denied', () => {
+    const { doc, storage } = createFakeDom('zh-CN');
+    const banner = mountPersistentStorageWarningBanner({ document: doc, storage, nativeAndroid: true })!;
+    expect(banner.children[0]?.textContent).toContain('卸载前');
+    expect(banner.children[0]?.textContent).not.toContain('权限');
+    expect(banner.children[1]?.getAttribute('aria-label')).toBe('关闭持久化存储提醒');
   });
 
   it('adapts banner copy to English via documentElement.lang or navigator.language', () => {
     const { doc, storage } = createFakeDom('');
     vi.stubGlobal('navigator', { language: 'en-US' });
     const banner = mountPersistentStorageWarningBanner({ document: doc, storage }) as unknown as FakeElement | null;
-    expect(banner?.children[0]?.textContent).toMatch(/Persistent storage/i);
+    expect(banner?.children[0]?.textContent).toMatch(/Back up regularly/i);
     expect(banner?.children[1]?.getAttribute('aria-label')).toMatch(/Dismiss/i);
   });
 });

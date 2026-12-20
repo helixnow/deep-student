@@ -2,7 +2,8 @@ import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
-import { useSessionItemRenderer } from '../SessionItemRenderer';
+import { useSessionItemRenderer, type SessionDragState } from '../SessionItemRenderer';
+import * as media from '@/hooks/useMediaQuery';
 
 vi.mock('@/components/ui/DsButton', () => ({
   DsButton: ({ children, className, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => (
@@ -116,6 +117,7 @@ vi.mock('../components/groups/GroupEditorDialog', () => ({
 }));
 
 function Harness({
+  drag,
   togglePinSession,
   startEditSession,
   archiveSession = vi.fn(),
@@ -128,6 +130,7 @@ function Harness({
   resetDeleteConfirmation = vi.fn(),
   setPendingDeleteSessionId = vi.fn(),
 }: {
+  drag?: SessionDragState;
   togglePinSession: (sessionId: string, pinned: boolean) => Promise<void>;
   startEditSession: (session: any, e: React.MouseEvent) => void;
   archiveSession?: (sessionId: string) => Promise<void>;
@@ -184,10 +187,65 @@ function Harness({
     title: 'Session 1',
     updatedAt: '2026-04-10T00:00:00.000Z',
     metadata: pinned ? { pinned: true } : undefined,
-  } as any)}</div>;
+  } as any, drag)}</div>;
 }
 
 describe('SessionItemRenderer context menu', () => {
+  it('leaves a touch hold for the session menu and keeps mouse drag', () => {
+    const touch = vi.spyOn(media, 'useMediaQuery').mockReturnValue(true);
+    const onTouchStart = vi.fn();
+    const onMouseDown = vi.fn();
+    try {
+      render(<Harness
+        togglePinSession={vi.fn()}
+        startEditSession={vi.fn()}
+        drag={{
+          attributes: {} as SessionDragState['attributes'],
+          listeners: { onTouchStart, onMouseDown },
+          setNodeRef: vi.fn(),
+          isDragging: false,
+        }}
+      />);
+      const row = screen.getByRole('button', { name: /Session 1/ });
+      expect(screen.queryByLabelText('page.sessionActions')).toBeNull();
+      fireEvent.touchStart(row, { touches: [{ clientX: 110, clientY: 70 }] });
+      fireEvent.touchEnd(row);
+      expect(onTouchStart).not.toHaveBeenCalled();
+      fireEvent.mouseDown(row);
+      expect(onMouseDown).toHaveBeenCalledOnce();
+      fireEvent.contextMenu(row);
+      expect(screen.getByText('page.renameSession')).toBeVisible();
+    } finally {
+      touch.mockRestore();
+    }
+  });
+
+  it('does not also reveal swipe actions when a held finger moves after the menu opens', () => {
+    const touch = vi.spyOn(media, 'useMediaQuery').mockReturnValue(true);
+    try {
+      render(<Harness togglePinSession={vi.fn()} startEditSession={vi.fn()} />);
+      const row = screen.getByRole('button', { name: /Session 1/ });
+      const swipeActions = screen.getByLabelText('page.deleteSession').parentElement!;
+      const press = () => fireEvent.touchStart(row, { touches: [{ clientX: 210, clientY: 80 }] });
+      const slideLeft = () => {
+        fireEvent.touchMove(row, { touches: [{ clientX: 70, clientY: 80 }] });
+        fireEvent.touchEnd(row);
+      };
+
+      press();
+      fireEvent.contextMenu(row);
+      slideLeft();
+      expect(screen.getByText('page.renameSession')).toBeVisible();
+      expect(swipeActions).toHaveAttribute('aria-hidden', 'true');
+
+      press();
+      slideLeft();
+      expect(swipeActions).toHaveAttribute('aria-hidden', 'false');
+    } finally {
+      touch.mockRestore();
+    }
+  });
+
   it('shows rename, pin, and archive actions on session right click', () => {
     render(<Harness togglePinSession={vi.fn()} startEditSession={vi.fn()} />);
 

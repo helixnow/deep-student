@@ -63,6 +63,42 @@ describe('libraryStore persistence & mobile dialog pick normalization', () => {
     expect(resolveMobileDialogPickTarget('file:///tmp/other/deck.apkg')).toBeNull();
   });
 
+  it('persists the selected template’s named fields on first save, without a manual edit', async () => {
+    saveAnkiCardsMock.mockResolvedValue({ savedIds: ['seminar_1'] });
+    const ok = await useFlashcardsLibraryStore.getState().createCard({
+      front: '为什么按人数加权？', back: '每位同学的抽样机会相同。', deckName: '统计课',
+      templateId: 'design-seminar', template: { fields: ['Question', 'Step1', 'Step2'], note_type: 'Basic' },
+      enqueue: false,
+    });
+    expect(ok).toBe(true);
+    expect(saveAnkiCardsMock.mock.calls[0][0].cards).toMatchObject([{
+      template_id: 'design-seminar',
+      extra_fields: { Question: '为什么按人数加权？', Step1: '每位同学的抽样机会相同。', _deck: '统计课' },
+    }]);
+  });
+
+  it('moves the selected card without remapping a multi-cloze note or resetting its schedule', async () => {
+    const fields = { _deck: '原牌组', Text: '{{c1::氧}} 和 {{c3::碳}}', AnkiCardOrd: '2', _note_key: 'note_1' };
+    const card = {
+      id: 'c3', task_id: 't', stateId: 'state_3', created_at: '', updated_at: '',
+      front: '氧 和 {{c3::碳}}', text: '氧 和 {{c3::碳}}', back: '化学',
+      tags: ['复习'], images: [], extra_fields: fields, template_id: 'design-exam',
+      suspended: false, enqueued: true, isDue: true,
+    };
+    useFlashcardsLibraryStore.setState({ items: [card] });
+    invokeMock.mockResolvedValue(undefined);
+    expect(await useFlashcardsLibraryStore.getState().bulkMove([card.id], '  目标组  ')).toBe(true);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith('update_anki_card', {
+      card: expect.objectContaining({
+        id: card.id, text: card.text, front: card.front, back: card.back, template_id: card.template_id,
+        extra_fields: { ...fields, _deck: '目标组' },
+      }),
+    });
+    expect(fields._deck).toBe('原牌组');
+    expect(enqueueAnkiLibraryCardMock).not.toHaveBeenCalled();
+  });
+
   it('refreshes library and returns true with warning actionError when createCard persists but enqueue fails', async () => {
     saveAnkiCardsMock.mockResolvedValue({ savedIds: ['card_saved_1'] });
     enqueueAnkiLibraryCardMock.mockRejectedValue(new Error('queue busy'));

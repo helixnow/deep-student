@@ -501,11 +501,9 @@
     display: none;
   }
 
-  .nwt-row-more {
-    opacity: 1;
+  .nwt-row .nwt-icon {
     width: 44px;
     height: 44px;
-    margin: 0;
   }
 
   .nwt-row,

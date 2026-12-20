@@ -43,7 +43,7 @@ export function createEssayGradingService(
     };
   };
   return {
-    stream: (request, emit, signal) => runGrading(request, runtime, emit, signal),
+    stream: (request, emit, signal, newSessionTitle) => runGrading(request, runtime, emit, signal, newSessionTitle),
     async createSession(title, essayType, gradeLevel, customPrompt) {
       return vfsOperation('创建作文会话失败', () => repo.createSession(runtime.connection(), { title, essayType, gradeLevel, customPrompt }));
     },

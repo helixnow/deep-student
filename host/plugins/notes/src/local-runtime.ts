@@ -67,6 +67,7 @@ export interface NotesLocalRuntime {
   writeBytes(path: string, bytes: Uint8Array, options?: { readonly exclusive?: boolean }): void;
   /** Mobile opens just the requested ZIP from the exports directory after a restart. */
   prepareArchive?(path: string): Promise<void>;
+  preparePickedFile?(path: string): Promise<void>;
   /** Mobile publishes a ZIP only after the underlying file has been written. */
   writeDurableFile?(path: string, bytes: Uint8Array): Promise<void>;
   /** Mobile queues writes to OPFS. Wait for this asset to be durable before returning its path. */

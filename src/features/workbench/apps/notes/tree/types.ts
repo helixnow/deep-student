@@ -66,8 +66,6 @@ export interface NotesWorkspaceTreeContextMenuEvent {
 export const NOTES_WORKSPACE_TREE_ROOT_ID = '__nwt_root__';
 
 export const AUTO_EXPAND_DELAY_MS = 420;
-export const LONG_PRESS_MS = 500;
-export const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
 export const TYPEAHEAD_TTL_MS = 1000;
 
 export const LEVEL_INDENT_PX = 14;

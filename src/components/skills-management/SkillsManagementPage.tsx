@@ -1292,7 +1292,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
             inTitlebar
               ? TITLEBAR_ICON_CONTROL_CLASS
               : isSmallScreen
-                ? '!h-11 !w-11 !rounded-xl border border-border/60 bg-[color:var(--surface-muted)] text-foreground'
+                ? 'border-0 !bg-transparent'
                 : '!h-7 !w-7',
           )}
           aria-label={t('common:more')}
@@ -1656,18 +1656,17 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
         <AppMenuTrigger asChild>
           <DsButton
             variant="ghost"
-            size="sm"
+            size={isSmallScreen ? 'icon' : 'sm'}
             data-testid="skills-filter-trigger"
             aria-label={filterLabel}
             title={filterLabel}
             className={cn(
-              'min-w-0 shrink-0 gap-1.5 px-2 text-xs',
-              filterNames.length > 0 && 'bg-primary/10 text-primary',
+              isSmallScreen ? 'border-0 !bg-transparent' : 'min-w-0 shrink-0 gap-1.5 px-2 text-xs',
+              filterNames.length > 0 && (isSmallScreen ? 'text-primary' : 'bg-primary/10 text-primary'),
             )}
           >
             <Funnel size={16} weight={filterNames.length ? 'fill' : 'regular'} />
-            <span className="max-w-[9rem] truncate max-sm:hidden">{filterLabel}</span>
-            {filterNames.length > 0 && <span className="sm:hidden">{filterNames.length}</span>}
+            {!isSmallScreen && <span className="max-w-[9rem] truncate">{filterLabel}</span>}
           </DsButton>
         </AppMenuTrigger>
         <AppMenuContent width={224} align="end">

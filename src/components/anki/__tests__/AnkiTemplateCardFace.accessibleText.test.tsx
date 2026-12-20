@@ -1,3 +1,4 @@
+import builtinTemplates from '@/data/anki/builtin-templates.json';
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
@@ -38,6 +39,20 @@ describe('AnkiTemplateCardFace accessible light-DOM text (S2-09)', () => {
     expect(extractAccessibleCardText('<div>O 代表[...]，C 代表碳。</div>' + raw))
       .toBe('O 代表[...]，C 代表碳。');
     expect(extractAccessibleCardText(raw, '{{c1::氧}}')).toBe('');
+  });
+
+  it.each([
+    ['design-seminar', 'Step1'],
+    ['design-monograph', 'Answer'],
+    ['design-marginalia', 'Definition'],
+    ['design-lexicon', 'Definition'],
+    ['design-polaroid', 'Author'],
+  ])('does not announce the collapsed %s answer before the flip', (id, field) => {
+    const template = builtinTemplates.find((item) => item.id === id)!;
+    const marker = `{{${field}}}`;
+    expect(template.front_template).toContain(marker);
+    expect(extractAccessibleCardText(template.front_template)).not.toContain(marker);
+    expect(extractAccessibleCardText(template.back_template)).toContain(marker);
   });
 
   it('keeps a collapsed footnote out of the question and reads the formula once on reveal', () => {

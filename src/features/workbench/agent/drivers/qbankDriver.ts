@@ -8,6 +8,7 @@
  * 见 docs/dev/acr/DESIGN.md §5.4 / ROUND1.md R1-15。
  */
 import i18n from '@/i18n';
+import { QBANK_FOCUS_EVENT } from '@/events/examQuestionFocus';
 import { getPracticeRuntimes } from '@/components/practice/practiceRuntime';
 import { isQbankAgentModifyPayload } from '@/stores/qbankAgentDiffStore';
 import { useQuestionBankStore } from '@/stores/questionBankStore';
@@ -29,7 +30,7 @@ import type {
 const TYPE_ID = 'exam';
 
 /** ExamContentView 监听：聚焦某题（本地 session 与 store 双写） */
-export const QBANK_FOCUS_EVENT = 'qbank:focus-question';
+export { QBANK_FOCUS_EVENT };
 
 export interface QbankFocusResult {
   handled: boolean;

@@ -9,6 +9,7 @@ import {
   stripPendingLectureMediaRefs,
 } from '../../lectureAudioSync';
 import { NoteLectureRecorderBar } from '../NoteLectureRecorderBar';
+import { inferLectureAudioExt } from '../../inlineCopilotBridge';
 
 class MockMediaRecorder {
   static isTypeSupported = vi.fn(() => true);
@@ -39,6 +40,24 @@ class MockMediaRecorder {
 }
 
 describe('lectureAudioSync & NoteLectureRecorderBar', () => {
+  it('keeps the recorded container even when both streams use Opus', () => {
+    expect(inferLectureAudioExt('audio/webm;codecs=opus')).toBe('webm');
+    expect(inferLectureAudioExt('audio/ogg;codecs=opus')).toBe('ogg');
+    expect(inferLectureAudioExt('audio/mp4;codecs=mp4a.40.2')).toBe('m4a');
+  });
+
+  it('binds only this lecture’s markers, including escaped rich editor text, exactly once', () => {
+    const tracker = createLectureTimelineTracker();
+    tracker.start(0);
+    tracker.markConfusedSpot({ nowMs: 9000, label: '此处待复盘' });
+    const spots = tracker.getConfusedSpots();
+    const asset = 'notes_assets/_global/note_1/clip.webm';
+    const input = '先看 \\[00:05 · 此处待复盘] 与 [00:05 · 个人批注] 以及 [00:05 · 此处待复盘](mediaref://file_1?t=5)';
+    const bound = bindPendingLectureMediaRefs(input, asset, spots);
+    expect(bound).toBe('先看 [00:05 · 此处待复盘](mediaref://notes_assets%2F_global%2Fnote_1%2Fclip.webm?t=5) 与 [00:05 · 个人批注] 以及 [00:05 · 此处待复盘](mediaref://file_1?t=5)');
+    expect(bindPendingLectureMediaRefs(bound, asset, spots)).toBe(bound);
+  });
+
   const originalMediaRecorder = globalThis.MediaRecorder;
   const originalMediaDevices = navigator.mediaDevices;
 

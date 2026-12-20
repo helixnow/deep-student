@@ -4,6 +4,8 @@ import builtinTemplates from '@/data/anki/builtin-templates.json';
 import { TemplateRenderService } from '@/services/templateRenderService';
 import type { CustomAnkiTemplate } from '@/types';
 import {
+  acceptsManualCard,
+  restoreLibraryTemplateFields,
   applyReviewCardEdit,
   getReviewCardEditValues,
   toRenderableReviewCard,
@@ -24,6 +26,60 @@ function builtinTemplate(id: string): CustomAnkiTemplate {
     is_built_in: true,
   };
 }
+
+describe('manual card templates', () => {
+  it('does not offer cloze or multi-input templates for a two-sided question', () => {
+    expect(acceptsManualCard(builtinTemplate('design-exam'), 'basic')).toBe(false);
+    expect(acceptsManualCard(builtinTemplate('design-lab'), 'basic')).toBe(false);
+    expect(acceptsManualCard(builtinTemplate('design-footnote'), 'cloze')).toBe(false);
+    expect(acceptsManualCard(builtinTemplate('design-exam'), 'cloze')).toBe(true);
+    expect(acceptsManualCard(builtinTemplate('design-seminar'), 'basic')).toBe(true);
+  });
+
+  it('recovers earlier manual notes without overwriting a populated or unrelated field', () => {
+    const template = builtinTemplate('design-seminar');
+    const card = {
+      front: '试验要随机分配吗？', back: '降低基线差异。',
+      extraFields: { _source_origin: 'manual', Question: '为什么要随机分配？', Step1: '', Step2: '另一条说明' },
+    };
+    expect(toRenderableReviewCard(card, template).extra_fields).toMatchObject({
+      Question: '为什么要随机分配？', Step1: card.back, Step2: '另一条说明',
+    });
+    expect(card.extraFields.Step1).toBe('');
+  });
+
+  it('falls back to a usable basic face for an earlier question saved with a cloze model', () => {
+    const template = builtinTemplate('design-exam');
+    const card = { front: '问', back: '答', extraFields: { _source_origin: 'manual' }, templateId: template.id };
+    expect(toRenderableReviewCard(card, template)).toMatchObject({ front: '问', back: '答', template_id: null });
+    expect(toRenderableReviewCard({ ...card, front: '这是{{c3::答}}。' }, template).template_id).toBe(template.id);
+  });
+
+  it('restores imported mirrors stored in core columns when the APKG installed the template itself', () => {
+    const template = { ...builtinTemplate('design-footnote'), fields: ['Question', 'Answer', 'Source', 'Back', 'Front'] };
+    const imported = {
+      front: '随机抽样的目的', back: '提高样本代表性', templateId: template.id,
+      extraFields: { Question: '', Answer: '', _anki_fields: JSON.stringify(template.fields) },
+    };
+    expect(toRenderableReviewCard(imported, template).extra_fields).toMatchObject({
+      Question: imported.front, Answer: imported.back,
+    });
+    const edited = applyReviewCardEdit(imported, { front: '新的问题', back: '新的答案' }, template);
+    expect(edited.extraFields).toMatchObject({ Question: '新的问题', Answer: '新的答案' });
+    expect(toRenderableReviewCard({ ...imported, extraFields: { ...imported.extraFields, _anki_reversed: '1' } }, template)
+      .extra_fields?.Answer).toBe('');
+  });
+
+  it('recovers a legacy package containing only generic mirrors, including the named fields used on export', () => {
+    const card = {
+      front: '问', back: '答', tags: [], images: [],
+      extra_fields: { Front: '问', Back: '答', Question: '', Answer: '', Source: '原文' },
+    };
+    const restored = restoreLibraryTemplateFields(card, builtinTemplate('design-footnote'));
+    expect(restored.extra_fields).toMatchObject({ Question: '问', Answer: '答', Source: '原文' });
+    expect(card.extra_fields.Answer).toBe('');
+  });
+});
 
 describe('review card template-aware editing', () => {
   it.each([

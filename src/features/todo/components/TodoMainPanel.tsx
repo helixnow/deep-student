@@ -68,6 +68,7 @@ import {
   PRIORITY_CONFIG,
   addDays,
   classifyEisenhower,
+  detailBackTarget,
   formatLocalDate,
   groupItemsByDueBucket,
   localToday,
@@ -342,6 +343,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
   // 细粒度订阅：只在各自切片变化时重渲染（zustand action 引用稳定）
   const items = useTodoStore((s) => s.items);
   const activeListId = useTodoStore((s) => s.activeListId);
+  const setActiveList = useTodoStore((s) => s.setActiveList);
   const lists = useTodoStore((s) => s.lists);
   const isLoadingItems = useTodoStore((s) => s.isLoadingItems);
   const filter = useTodoStore((s) => s.filter);
@@ -362,6 +364,8 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
 
   const activeList = lists.find((l) => l.id === activeListId);
   const selectedItem = items.find((i) => i.id === selectedItemId);
+  const parentDetailId = detailBackTarget(items, selectedItem);
+  const closeDetail = useCallback(() => selectItem(parentDetailId), [parentDetailId, selectItem]);
 
   // 虚拟化滚动容器（CustomScrollArea 的 viewport）
   const [scrollViewport, setScrollViewport] = useState<HTMLDivElement | null>(null);
@@ -755,7 +759,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
       void useTodoStore.getState().deleteItem(id);
     } else if (e.key === 'Escape') {
       // 桌面端：Esc 依次退出 多选 → 详情面板 → 键盘焦点行
-      const { selectedItemId: selected, selectItem: select } = useTodoStore.getState();
+      const { selectedItemId: selected } = useTodoStore.getState();
       if (checkedIdsRef.current.size > 0) {
         e.preventDefault();
         clearChecked();
@@ -763,16 +767,16 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
         e.preventDefault();
         const guard = detailCloseGuardRef.current;
         if (guard) {
-          guard(() => select(null));
+          guard(closeDetail);
         } else {
-          select(null);
+          closeDetail();
         }
       } else if (focusedItemIdRef.current) {
         e.preventDefault();
         setFocusedItemId(null);
       }
     }
-  }, [clearChecked, detailCloseGuardRef]);
+  }, [clearChecked, closeDetail, detailCloseGuardRef]);
 
   useEventRegistry(
     [{ target: 'document', type: 'keydown', listener: handleDocumentKeyDown }],
@@ -904,16 +908,15 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
     filter.view === 'today' && !filter.showCompleted && !filter.priorityFilter
       ? Math.max(completedCount, todayCompletedCount)
       : completedCount;
-  const isPriorityFilteredEmpty = Boolean(
-    filter.priorityFilter &&
-      !filter.search.trim() &&
-      topLevelItems.length === 0 &&
-      items.some(
-        (item) =>
-          !item.parentId &&
-          (filter.view === 'completed' || filter.showCompleted || item.status !== 'completed'),
-      ),
-  );
+  const isPriorityFilteredEmpty = Boolean(filter.priorityFilter && !filter.search.trim() && topLevelItems.length === 0);
+  const otherPendingLists =
+    filter.view === 'all' && !filter.search.trim() && !filter.priorityFilter &&
+    !topLevelItems.length && (!activeList || activeList.isDefault)
+      ? (counts?.perList ?? []).flatMap(({ listId, pendingCount: count }) => {
+          const list = count > 0 ? lists.find((candidate) => candidate.id === listId) : null;
+          return list && !list.isDefault && !list.deletedAt ? [{ list, count }] : [];
+        })
+      : [];
   const isTodayAllDone =
     !filter.search.trim() &&
     !filter.priorityFilter &&
@@ -937,11 +940,11 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
         celebratory: false,
       };
     }
-    if (isPriorityFilteredEmpty) {
+    if (isPriorityFilteredEmpty && filter.priorityFilter) {
       return {
         icon: Flag,
         title: t('todo:empty.noSearchResults'),
-        hint: t('todo:filters.allPriorities'),
+        hint: t('todo:filters.priorityActive', { priority: t(PRIORITY_CONFIG[filter.priorityFilter].labelKey) }),
         celebratory: false,
       };
     }
@@ -1453,7 +1456,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
                   <emptyState.icon size={28} weight={emptyState.celebratory ? 'fill' : 'regular'} aria-hidden="true" />
                 </div>
                 <h3 className="study-shell-empty-state__title">{emptyState.title}</h3>
-                {filter.view === 'all' && !filter.search.trim() && (
+                {filter.view === 'all' && !filter.search.trim() && !isPriorityFilteredEmpty && (
                   <p
                     data-testid="todo-empty-scope-caption"
                     className="mt-1 text-xs font-medium text-muted-foreground"
@@ -1470,7 +1473,26 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
                     {t('todo:empty.todayCompletedBadge', { count: effectiveTodayCompletedCount })}
                   </span>
                 )}
-                <p className="study-shell-empty-state__description">{emptyState.hint}</p>
+                <p className="study-shell-empty-state__description">
+                  {otherPendingLists.length ? t('todo:empty.otherPendingLists') : emptyState.hint}
+                </p>
+                {otherPendingLists.length > 0 && (
+                  <div className="mt-2 flex w-full min-w-0 flex-col items-center gap-1">
+                    {otherPendingLists.map(({ list, count }) => (
+                      <DsButton
+                        key={list.id}
+                        variant="utility"
+                        size="sm"
+                        className="!min-h-11 max-w-full gap-2"
+                        onClick={() => setActiveList(list.id)}
+                      >
+                        <ListChecks className="shrink-0" size={16} />
+                        <span className="min-w-0 truncate">{list.title}</span>
+                        <span className="shrink-0 tabular-nums">{count}</span>
+                      </DsButton>
+                    ))}
+                  </div>
+                )}
                 {isPriorityFilteredEmpty && (
                   <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
                     <DsButton
@@ -1480,7 +1502,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
                       className="gap-1.5 text-xs"
                     >
                       <Flag size={14} />
-                      {t('todo:filters.allPriorities')}
+                      {t('todo:filters.clearFilter')}
                     </DsButton>
                   </div>
                 )}
@@ -1741,9 +1763,9 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
           onClose={() => {
             const guard = detailCloseGuardRef.current;
             if (guard) {
-              guard(() => selectItem(null));
+              guard(closeDetail);
             } else {
-              selectItem(null);
+              closeDetail();
             }
           }}
         >
@@ -1751,7 +1773,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
             <TodoItemDetail
               key={selectedItem.id}
               item={selectedItem}
-              onClose={() => selectItem(null)}
+              onClose={closeDetail}
               requestCloseRef={detailCloseGuardRef}
               className="w-full"
               hideCloseButton
@@ -1765,7 +1787,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
         <TodoItemDetail
           key={selectedItem.id}
           item={selectedItem}
-          onClose={() => selectItem(null)}
+          onClose={closeDetail}
           requestCloseRef={detailCloseGuardRef}
           className="absolute inset-y-0 right-0 z-20 w-[min(360px,84%)] min-w-[260px] flex-shrink-0 border-l border-[color:var(--shell-seam)] bg-[color:var(--shell-workspace-panel)] shadow-floating ui-slide-fade-in [--ui-enter-x:32px] @[680px]/todo-main:static @[680px]/todo-main:w-[min(360px,46%)] @[680px]/todo-main:shadow-none"
         />

@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 
 import { useSessionSidebarContent } from '../SessionSidebarContent';
 import type { ChatSession } from '../../types/session';
@@ -17,9 +17,11 @@ vi.mock('../components/ChatErrorBoundary', () => ({
 function SidebarHarness({
   unifiedMobileDrawer = false,
   fixedHeader = false,
+  createSession = async () => undefined,
 }: {
   unifiedMobileDrawer?: boolean;
   fixedHeader?: boolean;
+  createSession?: (groupId?: string) => Promise<void>;
 }) {
   const groups: SessionGroup[] = [
     {
@@ -75,6 +77,10 @@ function SidebarHarness({
     isLoadingMore: false,
     t: ((key: string, fallback?: string) => {
       if (key === 'page.newChat') return '新对话';
+      if (key === 'page.newSession') return '新建会话';
+      if (key === 'page.newSessionInGroup') return '分组内新建会话';
+      if (key === 'page.groupActions') return '分组操作';
+      if (key === 'page.renameGroup') return '重命名课题';
       if (key === 'browser.allSessions') return '所有对话';
       if (key === 'sidebar:mobile_drawer.section_chat') return '会话';
       if (key === 'page.studySessions') return '课题';
@@ -85,7 +91,7 @@ function SidebarHarness({
       return typeof fallback === 'string' ? fallback : '';
     }) as any,
     resetDeleteConfirmation: vi.fn(),
-    createSession: vi.fn(async () => undefined),
+    createSession,
     loadMoreSessions: vi.fn(async () => undefined),
     renderSessionItem: (session: ChatSession) => <div key={session.id}>{session.title}</div>,
   });
@@ -210,6 +216,58 @@ describe('useSessionSidebarContent', () => {
     const folderToggle = screen.getByRole('button', { name: '四级备考待办' });
     expect(folderToggle.tagName).toBe('BUTTON');
     expect(within(folderToggle).queryByRole('button')).not.toBeInTheDocument();
+  });
+
+  it('long-presses a mobile folder without changing expansion or adding a session', async () => {
+    const createSession = vi.fn(async (_groupId?: string) => undefined);
+    render(<SidebarHarness unifiedMobileDrawer createSession={createSession} />);
+
+    const topic = screen.getByRole('button', { name: '四级备考待办' });
+    const expanded = topic.getAttribute('aria-expanded');
+    expect(screen.queryByRole('button', { name: '分组操作' })).toBeNull();
+    expect(topic).toHaveAttribute('aria-haspopup', 'menu');
+    expect(screen.getByRole('button', { name: '未分组' })).not.toHaveAttribute('aria-haspopup');
+    const down = new MouseEvent('pointerdown', { bubbles: true, clientX: 120, clientY: 180 });
+    Object.defineProperty(down, 'pointerType', { value: 'touch' });
+    fireEvent(topic, down);
+    expect(await screen.findByText('重命名课题')).toBeInTheDocument();
+    fireEvent.pointerUp(topic);
+    fireEvent.click(topic, { detail: 1 });
+    expect(topic).toHaveAttribute('aria-expanded', expanded);
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it('keeps the desktop folder menu button', () => {
+    render(<SidebarHarness />);
+    fireEvent.click(screen.getByRole('button', { name: '分组操作' }));
+    expect(screen.getByText('重命名课题')).toBeVisible();
+  });
+
+  it('gives mobile toggles and actions independent columns and creates in the chosen folder', () => {
+    const createSession = vi.fn(async (_groupId?: string) => undefined);
+    render(<SidebarHarness unifiedMobileDrawer createSession={createSession} />);
+
+    const inbox = within(screen.getByTestId('sidebar-inbox-pinned'));
+    const toggle = inbox.getByRole('button', { name: '未分组' });
+    const add = inbox.getByRole('button', { name: '新建会话' });
+    const addInGroup = screen.getByRole('button', { name: '分组内新建会话' });
+    // The drawer can report pointer:fine as well. Never overlay actions on the caret.
+    for (const action of [add, addInGroup]) {
+      expect(action.parentElement?.parentElement).toHaveClass('grid');
+      expect(action.parentElement).not.toHaveClass('absolute');
+      expect(action.parentElement).not.toHaveClass('[@media(pointer:fine)]:opacity-0');
+    }
+
+    const expanded = toggle.getAttribute('aria-expanded') === 'true';
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', String(!expanded));
+    expect(createSession).not.toHaveBeenCalled();
+    fireEvent.click(add);
+    expect(createSession).toHaveBeenNthCalledWith(1, undefined);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(addInGroup);
+    expect(createSession).toHaveBeenNthCalledWith(2, 'group-1');
+    expect(createSession).toHaveBeenCalledTimes(2);
   });
 
   it('keeps the topics section visible even when there are no topic groups yet', () => {

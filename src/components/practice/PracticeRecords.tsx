@@ -3,7 +3,38 @@ import { useTranslation } from 'react-i18next';
 import { ArrowClockwise, Play, Trash, ListChecks } from '@phosphor-icons/react';
 import { onPracticeSubmitted, practiceApi, type PracticeSummary } from '@/api/practiceApi';
 import { DsButton } from '@/components/ui/DsButton';
+import { isMenuControl, useLongPressMenu } from '@/hooks/mobile/useLongPressMenu';
+import { registerVisibilityGuardedBackHandler } from '@/app/navigation/androidBackCoordinator';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { isMobilePlatform } from '@/utils/platform';
 import { getErrorMessage } from '@/utils/errorUtils';
+
+function RecordRow({ children, requestDelete }: {
+  children: React.ReactNode;
+  requestDelete?: () => void;
+}) {
+  const press = useLongPressMenu(requestDelete, !requestDelete);
+  return (
+    <div
+      className="flex flex-wrap items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs sm:text-sm transition-colors hover:bg-foreground/[0.035]"
+      {...(requestDelete ? press : undefined)}
+      onContextMenu={(event) => {
+        if (!requestDelete || isMenuControl(event)) return;
+        press.onContextMenu(event);
+        if (event.isPropagationStopped()) return;
+        event.preventDefault();
+        event.stopPropagation();
+        requestDelete();
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
+const revealConfirmation = (element: HTMLDivElement | null) => {
+  element?.scrollIntoView?.({ block: 'nearest' });
+};
 
 interface Props {
   scopeId: string;
@@ -13,16 +44,26 @@ interface Props {
 }
 export default function PracticeRecords({ scopeId, onOpen, paperId, readOnly }: Props) {
   const { t } = useTranslation('practice');
+  const touchMenus = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   const [drafts, setDrafts] = useState<PracticeSummary[]>([]);
   const [attempts, setAttempts] = useState<PracticeSummary[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [revision, setRevision] = useState(0);
   useEffect(() => onPracticeSubmitted(scopeId, () => setRevision(value => value + 1)), [scopeId]);
   const [error, setError] = useState<string | null>(null);
-  const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<PracticeSummary | null>(null);
+  const sectionRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!deleteTarget) return;
+    return registerVisibilityGuardedBackHandler(sectionRef, () => {
+      setDeleteTarget(null);
+      return true;
+    });
+  }, [deleteTarget]);
   const [deletingBusy, setDeletingBusy] = useState(false);
   const deletingBusyRef = useRef(false);
   useEffect(() => {
+    setDeleteTarget(null);
     let cancelled = false;
     void Promise.all([practiceApi.list(scopeId, false), practiceApi.list(scopeId, true)])
       .then(([drafts, attempts]) => {
@@ -45,7 +86,7 @@ export default function PracticeRecords({ scopeId, onOpen, paperId, readOnly }: 
     setDeletingBusy(true);
     try {
       await practiceApi.remove(row.id, submitted);
-      setDeleteId(null);
+      setDeleteTarget(null);
       setRevision((r) => r + 1);
     } catch (error) {
       setError(getErrorMessage(error));
@@ -58,9 +99,9 @@ export default function PracticeRecords({ scopeId, onOpen, paperId, readOnly }: 
     return null;
   }
   const row = (record: PracticeSummary, submitted: boolean) => (
-    <div
+    <RecordRow
       key={record.id}
-      className="flex flex-wrap items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs sm:text-sm transition-colors hover:bg-foreground/[0.035]"
+      requestDelete={touchMenus && !readOnly && !deletingBusy ? () => setDeleteTarget(record) : undefined}
     >
       <div className="min-w-0 flex-1">
         <p className="truncate font-medium text-foreground">{record.title}</p>
@@ -81,7 +122,13 @@ export default function PracticeRecords({ scopeId, onOpen, paperId, readOnly }: 
           </span>
         )}
       </div>
-      <DsButton variant="outline" size="sm" className="!h-7 !px-2.5 text-xs" onClick={() => onOpen(record.id, submitted)}>
+      <DsButton
+        variant="outline"
+        size="sm"
+        data-long-press-target=""
+        className="!px-2.5 text-xs lg:!h-7"
+        onClick={() => { setDeleteTarget(null); onOpen(record.id, submitted); }}
+      >
         {submitted ? <ListChecks size={14} /> : <Play size={14} />}
         {t(submitted ? 'batch.viewResult' : 'batch.continue')}
       </DsButton>
@@ -92,15 +139,15 @@ export default function PracticeRecords({ scopeId, onOpen, paperId, readOnly }: 
         disabled={deletingBusy}
         title={t('common:delete')}
         aria-label={t('common:delete')}
-        onClick={() => setDeleteId(record.id)}
-        className="!h-7 !w-7 text-muted-foreground hover:text-destructive"
+        onClick={() => setDeleteTarget(record)}
+        className={touchMenus ? 'sr-only focus-visible:not-sr-only' : '!h-7 !w-7 text-muted-foreground hover:text-destructive'}
       >
         <Trash size={15} />
       </DsButton>}
-      {deleteId === record.id && (
-        <div className="flex w-full items-center justify-end gap-2">
+      {!readOnly && deleteTarget === record && (
+        <div ref={revealConfirmation} className="flex w-full scroll-my-2 items-center justify-end gap-2">
           <span className="mr-auto text-xs text-muted-foreground">{t('batch.deleteRecord')}</span>
-          <DsButton variant="ghost" size="sm" disabled={deletingBusy} onClick={() => setDeleteId(null)}>
+          <DsButton variant="ghost" size="sm" disabled={deletingBusy} onClick={() => setDeleteTarget(null)}>
             {t('common:cancel')}
           </DsButton>
           <DsButton variant="danger" size="sm" disabled={deletingBusy} onClick={() => void remove(record, submitted)}>
@@ -108,10 +155,10 @@ export default function PracticeRecords({ scopeId, onOpen, paperId, readOnly }: 
           </DsButton>
         </div>
       )}
-    </div>
+    </RecordRow>
   );
   return (
-    <section className="space-y-1.5 border-b border-border/35 pb-3">
+    <section ref={sectionRef} className="space-y-1.5 border-b border-border/35 pb-3">
       {error && (
         <div className="flex items-center gap-2 text-sm text-destructive" role="alert">
           <span className="min-w-0 flex-1 break-words">{error}</span>
@@ -138,7 +185,7 @@ export default function PracticeRecords({ scopeId, onOpen, paperId, readOnly }: 
             variant="ghost"
             size="sm"
             aria-expanded={historyOpen}
-            onClick={() => setHistoryOpen((v) => !v)}
+            onClick={() => { setDeleteTarget(null); setHistoryOpen((v) => !v); }}
             className="!h-7 !px-2 text-xs text-muted-foreground hover:text-foreground"
           >
             <ListChecks size={14} />

@@ -94,6 +94,7 @@
     "thumbnails": "Thumbnails",
     "highlight": "Highlight",
     "highlight_mode_active": "Highlight mode · Select text to highlight",
+    "highlight_mode_touch": "Hold to highlight",
     "highlight_mode_exit": "Done",
     "highlight_yellow": "Yellow",
     "highlight_green": "Green",

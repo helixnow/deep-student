@@ -28,12 +28,16 @@ export const essayGradingSkill: SkillDefinition = {
 
 ## 标准工作流（必须遵守）
 
+区分作文正文、写作任务与批改要求。只把原文传入作文正文参数，用户指定的反馈维度传入 custom_prompt。回复时核对返回的文内批注与范文，解释不同表达所依赖的语境，指出与原文证据不符的推论。
+
 批改是**异步任务**（LLM 流式批改可能耗时 1-3 分钟），调用顺序：
+
+如遇连接中断，先核对原会话和任务状态。仍在批改时继续等待，已完成时读取原结果，确认失败后，续改用已有批改会话的 ID，首轮尚未保存时按新建方式重试。向用户仅用其提问语言说明批改进度、哪些内容已保存以及可采取的下一步，不要输出内部推理、调试过程、参数名或工具调用草稿。
 
 1. \`builtin-essay_grade\` 发起批改 → 立即返回 \`task_id\` / \`session_id\` / \`round_number\`
 2. **下一轮**调用 \`builtin-essay_grade_wait\`（传 task_id）等待完成
    - 返回 \`status=timeout\` 时**不是失败**，再次调用 wait 继续等待即可
-   - 返回 \`status=completed\` 时附带完整批改结果
+   - 返回 \`status=completed\` 表示本轮已保存。检查 wait 和 get_result 的 gradingResultTruncated 与 inputTextTruncated。为 true 时仅工具预览被截短，不能据此断言原文、批注、润色或范文未保存。只引用实际看到的内容，引导用户点“产物”打开完整批改记录。
 3. 向用户呈现批改结果（总分、维度分、主要问题、改进建议）
 
 ## 工具选择指南
@@ -47,7 +51,7 @@ export const essayGradingSkill: SkillDefinition = {
 - **builtin-essay_list_modes**: 列出内置模式、用户自定义模式和内置模式覆盖（gaokao/zhongkao/ielts/toefl/kaoyan/cet/practice 等）。**用户提到任何考试或评分标准（雅思大/小作文、托福、高考、考研、四六级等）时，必须先调用它，并把对应模式的 id 传给 essay_grade.mode_id**；不传 mode_id 会落到默认的日常练习模式（满分 100），与用户要求的标准不符。只有用户未指定任何标准时才可省略
 - **builtin-essay_list_sessions**: 列出历史批改会话
 - **builtin-essay_list_results**: 列出某会话的所有批改轮次摘要
-- **builtin-essay_get_result**: 获取某轮完整批改结果（原文 + 批改 + 评分）
+- **builtin-essay_get_result**: 获取某轮批改结果预览（原文 + 批改 + 评分）
 - **builtin-essay_delete_session**: 删除批改会话（High，软删除，不可在会话内恢复；调用前必须获得用户明确确认）
 - **builtin-essay_create_custom_mode** / **builtin-essay_update_custom_mode**：创建/更新自定义批阅模式（名称、说明、提示词模板、评分维度与满分）
 - **builtin-essay_delete_custom_mode**：删除自定义批阅模式（High，删除前必须获得用户明确确认）
@@ -211,7 +215,7 @@ export const essayGradingSkill: SkillDefinition = {
     },
     {
       name: 'builtin-essay_get_result',
-      description: '获取某轮完整批改结果（原文 + 批改文本 + 总分 + 维度评分），提取错误点前调用。',
+      description: '获取某轮批改结果预览（原文 + 批改文本 + 总分 + 维度评分），提取错误点前调用。',
       inputSchema: {
         type: 'object',
         properties: {

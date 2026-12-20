@@ -132,6 +132,8 @@ export async function importQuestionsCsvCommand(env: CsvCommandEnv, registry: Cs
   if (isVirtualUri(request.file_path)) {
     csvFilePath = await materializeVirtual(env, request.file_path, path.join(env.appDataDir, 'temp_csv_import'));
     cleanupPath = csvFilePath;
+  } else {
+    await qbankLocalRuntime().preparePickedFile?.(csvFilePath);
   }
 
   const strategy = duplicateStrategy(request.duplicate_strategy);
@@ -254,6 +256,8 @@ export async function getCsvPreviewCommand(env: CsvCommandEnv, filePath: string,
   if (isVirtualUri(filePath)) {
     previewFilePath = await materializeVirtual(env, filePath, path.join(env.appDataDir, 'temp_csv_preview'));
     cleanupPath = previewFilePath;
+  } else {
+    await qbankLocalRuntime().preparePickedFile?.(previewFilePath);
   }
   try {
     return previewCsv(previewFilePath, rows ?? 5, env.platform);

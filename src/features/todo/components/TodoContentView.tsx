@@ -35,7 +35,7 @@ import { registerDomainListener } from '@/features/workbench/agent/domainEvents'
 import { useTodoStore } from '../stores/useTodoStore';
 import { useAutomationStore } from '../stores/useAutomationStore';
 import { requestAutomationCreate } from '../automationCreateRequest';
-import { PRIORITY_CONFIG, type TodoPriority, type TodoSortBy } from '../types';
+import { detailBackTarget, PRIORITY_CONFIG, type TodoPriority, type TodoSortBy } from '../types';
 import { PriorityIcon } from './main/TodoItemRow';
 import { TodoSidebar } from './TodoSidebar';
 import { TodoMainPanel, MobileDetailOverlay, type PomodoroSubView } from './TodoMainPanel';
@@ -242,6 +242,7 @@ export const TodoContentView: React.FC<TodoContentViewProps> = ({
     ? items.find((item) => item.id === selectedItemId) ?? null
     : null;
   const mobileDetailOpen = Boolean(mobileDetailItem);
+  const detailParent = detailBackTarget(items, mobileDetailItem);
 
   // 子层级打开时统一顶栏切返回箭头（契约 1）；层级优先级与视觉堆叠一致
   const headerConfig = (() => {
@@ -274,9 +275,9 @@ export const TodoContentView: React.FC<TodoContentViewProps> = ({
           onMenuClick: () => {
             const guard = detailCloseGuardRef.current;
             if (guard) {
-              guard(() => selectItem(null));
+              guard(() => selectItem(detailParent));
             } else {
-              selectItem(null);
+              selectItem(detailParent);
             }
           },
         };
@@ -393,7 +394,7 @@ export const TodoContentView: React.FC<TodoContentViewProps> = ({
     headerConfig,
     [
       headerTitle, useMobileLayout, trashOpen, pomodoroSubView, mobileDetailOpen,
-      mobileDetailItem?.title, inWorkbenchWindow,
+      mobileDetailItem?.title, detailParent, inWorkbenchWindow,
       workspaceView, automationCapacityFull,
       mobileSearchOpen, mobileCheckMode, filter.search, filter.priorityFilter,
       filter.sortBy, filter.showCompleted, filter.view,

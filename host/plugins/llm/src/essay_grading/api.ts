@@ -3,7 +3,7 @@ import type * as Wire from '../../../../../contracts/ipc/generated/L15-review-an
 
 export interface EssayGradingService {
   stream(request: Wire.GradingRequest, emit: (event: string, payload: unknown) => void,
-    signal: AbortSignal): Promise<Wire.GradingResponse | null>;
+    signal: AbortSignal, newSessionTitle?: string): Promise<Wire.GradingResponse | null>;
   createSession(title: string, essayType: string, gradeLevel: string, customPrompt: string | null): Promise<Wire.VfsEssaySession>;
   getSession(sessionId: string): Promise<Wire.VfsEssaySession | null>;
   updateSession(session: Wire.VfsUpdateEssaySessionParams): Promise<void>;

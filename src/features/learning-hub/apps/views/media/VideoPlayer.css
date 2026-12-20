@@ -1,0 +1,5 @@
+/* Chromium otherwise clips long CJK WebVTT cues at both edges on phones. */
+.media-study-video::cue {
+  white-space: pre-line;
+  font-size: clamp(12px, 3.5cqw, 22px);
+}

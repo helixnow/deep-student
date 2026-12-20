@@ -6,6 +6,7 @@ import type { TodoItem, TodoList } from '../../types';
 const {
   createTodoItemApiMock,
   deleteTodoItemApiMock,
+  toggleTodoItemApiMock,
   createTodoListApiMock,
   updateTodoItemApiMock,
   listTodoItemsApiMock,
@@ -18,6 +19,7 @@ const {
 } = vi.hoisted(() => ({
   createTodoItemApiMock: vi.fn(),
   deleteTodoItemApiMock: vi.fn(),
+  toggleTodoItemApiMock: vi.fn(),
   createTodoListApiMock: vi.fn(),
   updateTodoItemApiMock: vi.fn(),
   listTodoItemsApiMock: vi.fn(async (): Promise<TodoItem[]> => []),
@@ -64,6 +66,7 @@ vi.mock('../../api', async (importOriginal) => {
     listAllTags: vi.fn(async () => []),
     createTodoItem: createTodoItemApiMock,
     deleteTodoItem: deleteTodoItemApiMock,
+    toggleTodoItem: toggleTodoItemApiMock,
     createTodoList: createTodoListApiMock,
     updateTodoItem: updateTodoItemApiMock,
     listTodoItems: listTodoItemsApiMock,
@@ -77,6 +80,7 @@ vi.mock('../../api', async (importOriginal) => {
 });
 
 import { useTodoStore } from '../../stores/useTodoStore';
+import { detailBackTarget } from '../../types';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { TodoItemDetail } from '../main/TodoItemDetail';
 import { TodoQuickAdd } from '../main/TodoQuickAdd';
@@ -326,6 +330,38 @@ describe('U03 Todo dirty-form protection & rapid double-click idempotency', () =
       slowUpdate.resolve({ ...baseItem, description: '同一份保存' });
       await Promise.all([up1, up2]);
     });
+  });
+
+  it('opens a long child title without completing it and returns to the existing parent', () => {
+    const item = makeItem();
+    const sub = makeItem({ id: 'child', parentId: item.id, title: '分别写出先验概率和条件概率' });
+    useTodoStore.setState({ items: [item, sub], selectedItemId: item.id });
+    render(<SubtaskSection item={item} subtasks={[sub]} />);
+    fireEvent.click(screen.getByText(sub.title));
+    expect(useTodoStore.getState().selectedItemId).toBe(sub.id);
+    expect(toggleTodoItemApiMock).not.toHaveBeenCalled();
+    expect(detailBackTarget([item, sub], sub)).toBe(item.id);
+    expect(detailBackTarget([sub], sub)).toBeNull();
+  });
+
+  it('only offers completion undo after saving and conditions the reopen on that exact revision', async () => {
+    const item = makeItem();
+    const sub = makeItem({ id: 'child', parentId: item.id });
+    const saved = deferred<TodoItem>();
+    toggleTodoItemApiMock.mockReturnValueOnce(saved.promise);
+    useTodoStore.setState({ items: [item, sub] });
+    const write = useTodoStore.getState().toggleItem(item.id);
+    expect(showGlobalNotification).not.toHaveBeenCalled();
+    saved.resolve({ ...item, status: 'completed', updatedAt: '2026-11-24T00:01:00Z' });
+    await write;
+    const action = vi.mocked(showGlobalNotification).mock.calls[0]?.[3]?.action;
+    expect(action).toBeDefined();
+    updateTodoItemApiMock.mockResolvedValueOnce(item);
+    await action!.onClick();
+    expect(updateTodoItemApiMock).toHaveBeenCalledExactlyOnceWith({
+      id: item.id, status: 'pending', expectedUpdatedAt: '2026-11-24T00:01:00Z',
+    });
+    expect(toggleTodoItemApiMock).toHaveBeenCalledTimes(1);
   });
 
   describe('TodoQuickAdd & SubtaskSection double-click guards', () => {

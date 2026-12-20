@@ -1162,6 +1162,9 @@ export const useTodoStore = create<TodoState>((set, get) => {
     }
 
     const completing = target.status !== 'completed';
+    const remainingChildren = completing && !target.parentId
+      ? get().items.filter((item) => item.parentId === itemId && item.status === 'pending').length
+      : 0;
     const affectsTodayCompleted =
       !target.parentId &&
       (get().filter.view === 'today' || (Boolean(target.dueDate) && (target.dueDate as string) <= localToday()));
@@ -1188,6 +1191,22 @@ export const useTodoStore = create<TodoState>((set, get) => {
     try {
       const updated = await api.toggleTodoItem(itemId);
       if (isLatestItemOp(itemId, opSeq)) {
+        if (completing && !updated.parentId && updated.status === 'completed' && updated.updatedAt) {
+          // 只撤销本次已落库的状态变更。重复任务重开当期，保留已有后继任务。
+          const message = remainingChildren
+            ? i18n.t('todo:notifications.completedWithChildren', { title: updated.title, count: remainingChildren })
+            : i18n.t('todo:notifications.itemCompleted', { title: updated.title });
+          showGlobalNotification('success', message, undefined, {
+            action: {
+              label: i18n.t(updated.repeatJson ? 'todo:notifications.reopenOccurrence' : 'todo:notifications.undo'),
+              onClick: () => get().updateItem({
+                id: updated.id,
+                status: target.status,
+                expectedUpdatedAt: updated.updatedAt,
+              }),
+            },
+          });
+        }
         set((s) => {
           const { view, showCompleted } = s.filter;
           // 勾选后是否仍属于当前视图（completed 视图只留已完成；其他视图按 showCompleted；

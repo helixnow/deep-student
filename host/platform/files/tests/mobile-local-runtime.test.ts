@@ -274,6 +274,26 @@ describe('mobile Anki media durability', () => {
 });
 
 describe('mobile note archives', () => {
+  it('opens a picker file created after startup for both preview and import without scanning tmp', async () => {
+    const disk = new Map<string, Uint8Array>();
+    const files = fakeFiles(disk) as FilesService;
+    const tree = new MobileLocalRuntime('/deep-student', () => files);
+    const { notes, qbank } = tree.views();
+    await tree.startHydration();
+    const pick = '/deep-student/tmp/dialog-picks/a/';
+    const other = '/deep-student/recovery/private.zip';
+    disk.set(pick + '笔记.md', Uint8Array.of(1));
+    disk.set(pick + '题目.csv', Uint8Array.of(2));
+    disk.set(other, Uint8Array.of(3));
+    await notes.preparePickedFile!(pick + '笔记.md');
+    expect(notes.readBytes(pick + '笔记.md')).toEqual(Uint8Array.of(1));
+    expect(qbank.exists(pick + '题目.csv')).toBe(false);
+    await qbank.preparePickedFile!(pick + '题目.csv');
+    expect(qbank.readFile(pick + '题目.csv')).toEqual(Uint8Array.of(2));
+    await qbank.preparePickedFile!(pick + '../../../recovery/private.zip');
+    expect(notes.exists(other)).toBe(false);
+  });
+
   it('opens only the requested export after restart and leaves other directories alone', async () => {
     const zip = '/deep-student/exports/笔记.zip';
     const second = '/deep-student/exports/older.zip';

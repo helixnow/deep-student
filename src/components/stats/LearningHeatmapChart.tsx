@@ -343,6 +343,7 @@ export const LearningHeatmapChart: React.FC<LearningHeatmapChartProps> = ({
         </div>
       </div>
 
+      <p className="mb-2 text-xs leading-relaxed text-muted-foreground">{t('heatmapChart.countingRule')}</p>
       {/* 统计摘要 */}
       <div className="mb-4 grid grid-cols-3 divide-x divide-border/50 border-y border-border/40 py-2.5">
         <StatsCard

@@ -1,3 +1,4 @@
+import { useMobileResourceMenu } from '@/components/layout/MobileResourceMenuContext';
 import { insertImageFromDevice, runEditorCommand } from '@/features/notes/mobileEditorCommands';
 /**
  * NoteContentView - 笔记内容视图
@@ -818,6 +819,8 @@ const NoteContentView: React.FC<ContentViewProps> = ({
 
   // 移动端：上下文面板（大纲/标签）以 inline 子屏形式全屏呈现（移动端契约：禁用 Sheet/抽屉浮层）
   const [mobilePanelOpen, setMobilePanelOpen] = useState(false);
+  const mobileResourceMenu = useMobileResourceMenu();
+  const inResourceMenu = isSmallScreen && mobileResourceMenu !== undefined;
   const propertiesOverlay =
     !propertiesPanelDisabled &&
     !isSmallScreen &&
@@ -2125,7 +2128,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         <TooltipTrigger asChild>
           <DsButton
             variant="ghost"
-            iconOnly={!isSmallScreen}
+            iconOnly={!inResourceMenu}
             size="sm"
             className={cn(
               !isSmallScreen && 'h-7 w-7 text-muted-foreground hover:text-foreground',
@@ -2134,10 +2137,10 @@ const NoteContentView: React.FC<ContentViewProps> = ({
             onClick={handleOpenInPageSearch}
             aria-label={findInPageLabel}
             data-testid="note-content-find-trigger"
-            role={isSmallScreen ? 'menuitem' : undefined}
+            role={inResourceMenu ? 'menuitem' : undefined}
           >
             <MagnifyingGlass size={15} aria-hidden="true" />
-            {isSmallScreen && <span>{findInPageLabel}</span>}
+            {inResourceMenu && <span>{findInPageLabel}</span>}
           </DsButton>
         </TooltipTrigger>
         <TooltipContent side="bottom">{findInPageLabel}</TooltipContent>
@@ -2146,7 +2149,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         <TooltipTrigger asChild>
           <DsButton
             variant="ghost"
-            iconOnly={!isSmallScreen}
+            iconOnly={!inResourceMenu}
             size="sm"
             className={cn(
               !isSmallScreen && 'h-7 w-7 text-muted-foreground hover:text-foreground',
@@ -2157,10 +2160,10 @@ const NoteContentView: React.FC<ContentViewProps> = ({
             aria-label={backlinksLabel}
             aria-haspopup="dialog"
             data-testid="note-content-backlinks-trigger"
-            role={isSmallScreen ? 'menuitem' : undefined}
+            role={inResourceMenu ? 'menuitem' : undefined}
           >
             <LinkSimple size={15} aria-hidden="true" />
-            {isSmallScreen && <span>{backlinksLabel}</span>}
+            {inResourceMenu && <span>{backlinksLabel}</span>}
           </DsButton>
         </TooltipTrigger>
         <TooltipContent side="bottom">{backlinksLabel}</TooltipContent>
@@ -2169,7 +2172,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         <TooltipTrigger asChild>
           <DsButton
             variant="ghost"
-            iconOnly={!isSmallScreen}
+            iconOnly={!inResourceMenu}
             size="sm"
             className={cn(
               !isSmallScreen && 'h-7 w-7 text-muted-foreground hover:text-foreground',
@@ -2179,11 +2182,11 @@ const NoteContentView: React.FC<ContentViewProps> = ({
             onClick={() => (isSmallScreen ? setMobilePanelOpen(true) : toggleRightPanel())}
             aria-label={contextPanelLabel}
             data-testid="note-content-context-trigger"
-            role={isSmallScreen ? 'menuitem' : undefined}
+            role={inResourceMenu ? 'menuitem' : undefined}
             aria-expanded={isSmallScreen ? mobilePanelOpen : rightPanelVisible}
           >
             <SidebarSimple size={15} aria-hidden="true" />
-            {isSmallScreen && <span>{contextPanelLabel}</span>}
+            {inResourceMenu && <span>{contextPanelLabel}</span>}
           </DsButton>
         </TooltipTrigger>
         <TooltipContent side="bottom">{contextPanelLabel}</TooltipContent>

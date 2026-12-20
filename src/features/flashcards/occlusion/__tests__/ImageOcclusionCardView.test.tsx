@@ -135,6 +135,16 @@ describe('ImageOcclusionCardView & ImageOcclusionBuilderModal', () => {
     expect(caption.textContent).toContain('杏仁核');
     expect(caption.textContent).toContain('负责情绪记忆编码');
 
+    const sibling = screen.getByTestId('occlusion-back-sibling');
+    expect(sibling.getAttribute('aria-pressed')).toBe('false');
+    expect(sibling.style.width).toBe('25%');
+    expect(sibling.style.height).toBe('15%');
+    fireEvent.click(sibling);
+    expect(sibling.getAttribute('aria-pressed')).toBe('true');
+    expect(sibling.getAttribute('data-masked')).toBe('false');
+    fireEvent.click(sibling);
+    expect(sibling.getAttribute('data-masked')).toBe('true');
+
     const sourceBtn = screen.getByTestId('occlusion-reveal-source');
     expect(sourceBtn.innerHTML).toContain('font-mono');
     expect(sourceBtn.innerHTML).toContain('tabular-nums');

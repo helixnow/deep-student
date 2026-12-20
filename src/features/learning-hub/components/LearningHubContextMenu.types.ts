@@ -1,3 +1,4 @@
+import type { FinderMenuPosition } from './FinderContextMenuSurface';
 import type { ResourceListItem } from '../types';
 import type { FolderTreeNode, VfsFolderItem } from '@/dstu/types/folder';
 
@@ -10,7 +11,7 @@ export type ContextMenuTarget =
 export interface LearningHubContextMenuProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  position: { x: number; y: number };
+  position: FinderMenuPosition;
   target: ContextMenuTarget;
   dataView: 'folder' | 'resource';
   currentFolderId?: string | null;

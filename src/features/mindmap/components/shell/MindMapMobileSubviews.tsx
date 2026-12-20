@@ -1,6 +1,8 @@
 import React, { useCallback, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  ArrowClockwise,
+  ArrowCounterClockwise,
   Article,
   ArrowsInLineVertical,
   ArrowsOutLineVertical,
@@ -141,6 +143,8 @@ const MobileMorePanel: React.FC<{
   const { t } = useTranslation(['mindmap', 'common']);
   const isMindMapView = currentView !== 'outline';
   const storeApi = useMindMapStoreApi();
+  const canUndo = useMindMapStore((state) => state.history.past.length > 0);
+  const canRedo = useMindMapStore((state) => state.history.future.length > 0);
   const isDirty = useMindMapStore((state) => state.isDirty);
   const isSaving = useMindMapStore((state) => state.isSaving);
   const save = useMindMapStore((state) => state.save);
@@ -227,6 +231,20 @@ const MobileMorePanel: React.FC<{
         className="flex-1 min-h-0"
         viewportClassName="mm-mobile-subview-scroll px-1 py-1"
       >
+        <div className="grid grid-cols-2 gap-1">
+          <MobileMenuRow
+            icon={<ArrowCounterClockwise size={18} />}
+            label={t('mindmap:toolbar.undo')}
+            disabled={!canUndo}
+            onClick={closeThen(() => storeApi.getState().undo())}
+          />
+          <MobileMenuRow
+            icon={<ArrowClockwise size={18} />}
+            label={t('mindmap:toolbar.redo')}
+            disabled={!canRedo}
+            onClick={closeThen(() => storeApi.getState().redo())}
+          />
+        </div>
         <MobileMenuGroup title={t('mindmap:menu.groupView', { defaultValue: '视图' })}>
           {isMindMapView && (
             <>

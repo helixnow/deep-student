@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
+import { restartApp } from '@/utils/systemApi';
 
 export type RecoveryCandidateId = 'legacy' | 'slotA' | 'slotB';
 
@@ -179,9 +180,9 @@ export async function restartAfterRecovery(): Promise<void> {
   } catch {
     // Storage can be unavailable in hardened webviews; restart still proceeds.
   }
-  return invoke<void>('restart_app');
+  return restartApp();
 }
 
 export async function retryRecoveryStartup(): Promise<void> {
-  return invoke<void>('restart_app');
+  return restartApp();
 }

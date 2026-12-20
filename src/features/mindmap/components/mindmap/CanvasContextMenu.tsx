@@ -626,7 +626,8 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
     if (!menu) return;
     const place = () => {
       const { width, height } = getVisualViewportSize();
-      menu.style.maxHeight = Math.max(0, height - 16) + 'px';
+      const availableHeight = `${Math.max(0, height - 16)}px`;
+      menu.style.maxHeight = `min(${availableHeight}, var(--mm-touch-menu-height, ${availableHeight}))`;
       // 不使用入场动画期间已缩放的包围盒。
       const left = Math.max(8, Math.min(position.x, width - menu.offsetWidth - 8));
       const top = Math.max(8, Math.min(position.y, height - menu.offsetHeight - 8));
@@ -1394,7 +1395,8 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
                 animate={{ opacity: 1, x: 0 }}
                 exit={prefersReducedMotion ? undefined : { opacity: 0, x: 6 }}
                 transition={prefersReducedMotion ? transitionInstant : tweenFast}
-                className="flex items-center gap-1.5 px-2.5 py-1.5"
+                className="mm-node-delete-confirm flex items-center gap-1.5 px-2.5 py-1.5"
+                onFocus={(event) => event.currentTarget.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })}
               >
                 <span className="flex-1 text-xs text-destructive" role="alert">
                   {deletableIds.length > 1

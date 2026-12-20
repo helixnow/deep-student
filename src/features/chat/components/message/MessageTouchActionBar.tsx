@@ -59,10 +59,8 @@ export const MessageTouchActionBar: React.FC<MessageTouchActionBarProps> = ({
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteArmed, setDeleteArmed] = useState(false);
 
-  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const deleteArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
-    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
     if (deleteArmTimerRef.current) clearTimeout(deleteArmTimerRef.current);
   }, []);
 
@@ -74,18 +72,29 @@ export const MessageTouchActionBar: React.FC<MessageTouchActionBarProps> = ({
     setDeleteArmed(false);
   }, []);
 
-  // 关闭时复位内部瞬态，避免下次打开残留"确认删除"红态
+  // 关闭时复位确认状态。
   useEffect(() => {
-    if (!open) {
-      disarmDelete();
-      setCopied(false);
-    }
+    if (!open) disarmDelete();
   }, [open, disarmDelete]);
 
   // 📱 Android 系统返回键：操作条展开时先收起操作条（overlay 级），避免返回键
   // 穿透直接切走聊天视图；模式与 InputBarUI 组合面板 / DsDialog 的注册一致
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  // 复制反馈的延时关闭只属于当前这一次展开，不能关掉紧接着重新长按的操作条。
+  useEffect(() => {
+    if (!copied) return;
+    if (!open) {
+      setCopied(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setCopied(false);
+      onCloseRef.current();
+    }, 900);
+    return () => clearTimeout(timer);
+  }, [copied, open]);
+
   useEffect(() => {
     if (!open) return;
     return registerBackHandler(() => {
@@ -142,13 +151,7 @@ export const MessageTouchActionBar: React.FC<MessageTouchActionBarProps> = ({
       return; // 失败提示由 onCopy 内部展示，不显示成功对勾
     }
     setCopied(true);
-    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
-    copiedTimerRef.current = setTimeout(() => {
-      copiedTimerRef.current = null;
-      setCopied(false);
-      onClose();
-    }, 900);
-  }, [copied, onCopy, onClose]);
+  }, [copied, onCopy]);
 
   const handleEdit = useCallback(() => {
     if (!onEdit || !canEdit) return;

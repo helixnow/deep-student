@@ -249,6 +249,75 @@ describe('S4-06 skills trust status, notifications, and loading state', () => {
     });
   });
 
+  it('uses labelled touch icons and switches the power action without opening the skill', () => {
+    const match = vi.spyOn(window, 'matchMedia').mockImplementation(query => ({
+      matches: query === '(pointer: coarse)',
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as MediaQueryList));
+    try {
+      const skill = makeCustomSkill({ id: 'sample', location: 'builtin', isBuiltin: true });
+      resolveEffectiveTrustStatusMock.mockReturnValue('builtin');
+      const onSelectSkill = vi.fn();
+      const onToggleDefault = vi.fn();
+      const props = {
+        skills: [skill], defaultSkillIds: [], onSelectSkill, onToggleDefault,
+        onEdit: vi.fn(), onDelete: vi.fn(),
+      };
+      const { rerender } = render(<SkillsList {...props} />);
+      const pin = screen.getByRole('button', { name: 'skills:management.set_default' });
+      expect(pin.textContent).toBe('');
+      fireEvent.click(pin);
+      expect(onToggleDefault).toHaveBeenCalledWith(skill);
+      const power = screen.getByRole('button', { name: 'skills:package.disable' });
+      expect(power.textContent).toBe('');
+      expect(power.querySelector('svg')).not.toBeNull();
+      fireEvent.click(power);
+      expect(setSkillDisabledMock).toHaveBeenCalledWith(skill.id, true);
+      isSkillDisabledMock.mockReturnValue(true);
+      rerender(<SkillsList {...props} />);
+      expect(screen.getByText('skills:package.disabled_badge')).toBeVisible();
+      const enable = screen.getByRole('button', { name: 'skills:package.enable' });
+      expect(enable.textContent).toBe('');
+      fireEvent.click(enable);
+      expect(setSkillDisabledMock).toHaveBeenLastCalledWith(skill.id, false);
+      expect(onSelectSkill).not.toHaveBeenCalled();
+    } finally {
+      match.mockRestore();
+    }
+  });
+
+  it('uses the pressed skill for touch actions and keeps ordinary activation separate', async () => {
+    const match = vi.spyOn(window, 'matchMedia').mockImplementation(query => ({
+      matches: query === '(pointer: coarse)',
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as MediaQueryList));
+    try {
+      const skills = [makeCustomSkill({ id: 'first' }), makeCustomSkill({ id: 'second' })];
+      const onSelect = vi.fn();
+      const onExport = vi.fn();
+      render(
+        <SkillsList skills={skills} defaultSkillIds={[]} onSelectSkill={onSelect} onExport={onExport}
+          onEdit={vi.fn()} onDelete={vi.fn()} onToggleDefault={vi.fn()} />,
+      );
+      expect(screen.queryByTestId('skill-card-more-second')).toBeNull();
+      const row = screen.getByRole('button', { name: 'skills:builtinNames.second' });
+      fireEvent.touchStart(row, { touches: [{ clientX: 12, clientY: 32 }] });
+      await screen.findByRole('menu');
+      fireEvent.touchEnd(row);
+      expect(onSelect).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('menuitem', { name: 'skills:management.export' }));
+      expect(onExport).toHaveBeenCalledWith(skills[1]);
+      fireEvent.click(row);
+      expect(onSelect).toHaveBeenCalledWith(skills[1]);
+    } finally {
+      match.mockRestore();
+    }
+  });
+
   it('S4-06: exposes visible Delete action in Custom Skill card More menu and in SkillFullscreenEditor / SkillEditorModal', async () => {
     const onDelete = vi.fn();
     const customSkill = makeCustomSkill({ isBuiltin: false, location: 'global' });

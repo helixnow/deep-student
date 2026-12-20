@@ -187,6 +187,19 @@
   color: hsl(var(--muted-foreground) / 0.6);
 }
 
+@media (max-width: 639px) {
+  .wb-at-list-head,
+  .wb-at-row-main {
+    gap: 6px;
+    padding-inline: 8px;
+  }
+
+  .wb-at-footer {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+}
+
 /* 进度列：视口 md 起显示；workbench 窄/中窗（data-wb-sys-size 由窗口壳标注）再隐藏，
    避免窄窗口在大视口下仍渲染 140px 进度列导致挤压 */
 .wb-at-col-progress {

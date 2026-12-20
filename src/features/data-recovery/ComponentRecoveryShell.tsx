@@ -18,6 +18,8 @@ import { getMobileShellCssVars } from '@/app/shell/mobileShell';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
+import { readShellPlatform } from '@/ui-kernel/services/shell-platform';
+import { recoveryHeaderStyle } from './recoveryHeaderStyle';
 import type { StartupComponentIssue } from '@/stores/systemStatusStore';
 import { exportStartupRecoveryReport, retryRecoveryStartup } from './dataRecoveryApi';
 import { describeComponentRecovery, type ComponentRecoveryDescription } from './recoveryDescription';
@@ -66,7 +68,11 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
   const [exporting, setExporting] = useState(false);
   const [exportSuccess, setExportSuccess] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
-  const [tab, setTab] = useState<RecoveryTab>('status');
+  const mobileShell = readShellPlatform()?.kind === 'mobile';
+  const mobileRetry = mobileShell && startupUnavailable;
+  const [tab, setTab] = useState<RecoveryTab>(mobileRetry ? 'next' : 'status');
+  const startupHint = mobileRetry ? 'data:recovery.startup_mobile_hint' : 'data:recovery.startup_unavailable_hint';
+  const nextStep = mobileRetry ? 'data:recovery.startup_mobile_next' : 'data:recovery.startup_unavailable_next';
   // 对齐 App.tsx 标题栏契约：窗口控制与拖拽区仅在桌面原生壳且非小屏渲染，
   // 移动端与 WebUI/PWA 浏览器顶栏只保留标题并避让系统安全区。
   const { isSmallScreen } = useBreakpoint();
@@ -128,10 +134,7 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
       <header
         data-tauri-drag-region={dragRegion}
         className="flex shrink-0 items-center border-b border-[color:var(--shell-workspace-border)] bg-[color:var(--surface-panel)] px-4"
-        style={{
-          paddingTop: 'var(--mobile-safe-area-top, env(safe-area-inset-top, 0px))',
-          height: 'calc(3rem + var(--mobile-safe-area-top, env(safe-area-inset-top, 0px)))',
-        }}
+        style={recoveryHeaderStyle}
       >
         <div data-tauri-drag-region={dragRegion} className="flex min-w-0 flex-1 items-center gap-2 text-sm font-semibold">
           <span>{t('data:recovery.shell_title')}</span>
@@ -162,7 +165,7 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
                 </h1>
                 <p className="mt-2 text-sm leading-6 text-muted-foreground">
                   {/* RUST-FIX(RF-W09-recovery-description-by-outcome): Rust 版无论恢复做了什么都写“数据文件仍在原位置，没有被当作空数据覆盖” */}
-                  {t(startupUnavailable ? 'data:recovery.startup_unavailable_hint' : DESCRIPTION_KEYS[describeComponentRecovery(affected)])}
+                  {t(startupUnavailable ? startupHint : DESCRIPTION_KEYS[describeComponentRecovery(affected)])}
                 </p>
               </div>
             </div>
@@ -228,10 +231,10 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
                   <Warning className="mt-0.5 shrink-0 text-warning" size={18} />
                   <div>
                     <h2 className="text-sm font-semibold">
-                      {t('data:recovery.component_next_title')}
+                      {t(mobileRetry ? 'data:recovery.startup_mobile_title' : 'data:recovery.component_next_title')}
                     </h2>
                     <p className="mt-1 text-sm leading-6 text-muted-foreground">
-                      {t(startupUnavailable ? 'data:recovery.startup_unavailable_next' : 'data:recovery.component_next_description')}
+                      {t(startupUnavailable ? nextStep : 'data:recovery.component_next_description')}
                     </p>
                     <div className="mt-4 flex flex-wrap gap-2">
                       <DsButton
@@ -244,7 +247,7 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
                         <ArrowClockwise size={16} className={retrying ? 'mr-1.5 animate-spin' : 'mr-1.5'} />
                         {t(retrying ? 'data:recovery.retrying_startup' : 'data:recovery.retry_startup')}
                       </DsButton>
-                      {!debugPreview && <DsButton
+                      {!debugPreview && !mobileShell && <DsButton
                         className="[@media(pointer:coarse)]:!min-h-11"
                         variant="secondary"
                         disabled={exporting}

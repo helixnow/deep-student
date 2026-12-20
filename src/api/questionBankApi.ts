@@ -454,6 +454,7 @@ export interface Question {
   status?: QuestionStatus;
   userAnswer?: string;
   isCorrect?: boolean;
+  lastPracticeStatus?: 'partial' | 'failed';
   userNote?: string;
   attemptCount?: number;
   correctCount?: number;

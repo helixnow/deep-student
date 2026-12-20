@@ -10047,6 +10047,13 @@
           ],
           "x-option": "null"
         },
+        "last_practice_status": {
+          "type": "string",
+          "enum": [
+            "partial",
+            "failed"
+          ]
+        },
         "attempt_count": {
           "type": "integer",
           "x-int": "i32",

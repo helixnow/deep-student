@@ -320,6 +320,7 @@ describe('NotesPageActionsMenu PDF / Print Preview entry & NotePrintPreviewDialo
 
     const paper = await screen.findByTestId('note-print-paper');
     expect(paper).toHaveAttribute('data-hr-page-break', 'true');
+    expect(paper).toHaveStyle({ width: '210mm', padding: '18mm' });
 
     // Switch to 2-Page Cram margin and Small font, toggle <hr> page breaks off
     fireEvent.click(screen.getByRole('button', { name: zhNotes.printPreview.margin_cram }));
@@ -329,6 +330,7 @@ describe('NotesPageActionsMenu PDF / Print Preview entry & NotePrintPreviewDialo
     fireEvent.click(hrToggle);
     expect(hrToggle).not.toBeChecked();
     expect(paper).toHaveAttribute('data-hr-page-break', 'false');
+    expect(paper).toHaveStyle({ width: '210mm', padding: '10mm' });
 
     await waitFor(() => {
       expect(screen.getByTestId('note-print-estimated-pages').textContent).toMatch(/预计约\s+\d+\s+页 A4/);

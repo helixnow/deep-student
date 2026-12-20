@@ -27,6 +27,7 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { useInputViewport } from '@/hooks/useInputViewport';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
 import { getSessionTitleText } from '@/features/chat/utils/sessionTitle';
@@ -309,7 +310,7 @@ const SessionCard: React.FC<SessionCardProps> = React.memo(({
       {/* 顶部内容：图标 + 标题 */}
       <div className="flex-1 min-h-0">
         {edit ? (
-          <div className="flex flex-col gap-1.5" onClick={(e) => e.stopPropagation()}>
+          <div data-input-actions className="flex flex-col gap-1.5" onClick={(e) => e.stopPropagation()}>
             <Input
               type="text"
               value={edit.title}
@@ -550,6 +551,7 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
   }, [sessionIdsKey]);
 
   const [edit, setEdit] = useState<SessionEdit>();
+  const viewportRef = useInputViewport(embeddedMode && Boolean(edit));
   const handleEditTitleChange = useCallback((title: string) => {
     setEdit((current) => current && { ...current, title, status: 'editing' });
   }, []);
@@ -854,7 +856,10 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
       {/* 嵌入模式下的搜索框 + 模式切换 + 标签过滤 + 分组滑块切换：
           sm+ 单行收紧；窄屏保持紧凑两行，减少顶部工具栏占高 */}
       {embeddedMode && (
-        <div className="flex-shrink-0 border-b border-border/35 px-3 py-2 flex flex-col gap-1.5 sm:flex-row sm:items-center">
+        <div className={cn(
+          'flex-shrink-0 border-b border-border/35 px-3 py-2 flex flex-col gap-1.5 sm:flex-row sm:items-center',
+          edit && '[@media(max-height:420px)]:hidden',
+        )}>
           <div className="flex items-center gap-1.5 flex-1 min-w-0">
             {searchField}
             {searchModes}
@@ -892,7 +897,7 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
       )}
 
       {/* 内容区域 */}
-      <CustomScrollArea className="min-h-0 flex-1" viewportClassName={cn("p-3 sm:p-6", embeddedMode && "pb-20")}>
+      <CustomScrollArea viewportRef={viewportRef} className="min-h-0 flex-1" viewportClassName={cn("p-3 sm:p-6", embeddedMode && "pb-20")}>
         {/* 内容搜索结果 */}
         {sessionSearch.error && (
           <div role="alert" className="flex items-center justify-center gap-2 py-2 text-sm text-muted-foreground">

@@ -217,6 +217,20 @@ describe('ReviewSessionScreen TTS, audio replay, rescue flows, and mobile editin
     expect(sibling?.deferredByLogId).toBeUndefined();
   });
 
+  it.each([
+    ['fc-summary-back-today', 'today'],
+    ['fc-summary-open-library', 'library'],
+  ])('goes to the explicit summary destination for %s instead of the previous screen', (button, destination) => {
+    seedSession([{ id: 'rated', front: '问', back: '答' }], {
+      sessionMode: 'batch', queueIndex: 1, sessionRatedCount: 1,
+    });
+    const onExit = vi.fn();
+    render(<ReviewSessionScreen onExit={onExit} />);
+    fireEvent.click(screen.getByTestId(button));
+    expect(useFsrsReviewStore.getState().screen).toBe(destination);
+    expect(onExit).not.toHaveBeenCalled();
+  });
+
   it('keeps the completed session count past the undo limit and clears it when a new batch opens', () => {
     const current = { id: 'reviewed', front: '已评分', back: '甲' };
     const deferred = { id: 'c2', front: '第二空', back: '乙', buried: true, deferredByLogId: 'older-log' };

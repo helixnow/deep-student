@@ -488,7 +488,7 @@
       "view_unavailable": "全文编辑器尚未就绪，请重试。",
       "materialize_failed": "无法加载完整笔记，请重试。",
       "baseline_changed": "笔记已变化或已切换，未应用旧版本建议。请复制候选内容后重新生成建议。",
-      "content_too_large": "正文超过 1 MB 上限，内容已保留，可复制或缩减后重试。",
+      "content_too_large": "正文超过 5 MiB 上限，内容已保留，可复制或缩减后重试。",
       "stale_editor": "笔记已切换，拒绝写入过期编辑器。",
       "read_unavailable": "尚未提供完整笔记读取能力，请加载全文后重试。",
       "read_only": "阅读模式下不能修改笔记。",
@@ -1576,7 +1576,7 @@
     "save_success": "保存成功",
     "save_failed": "保存失败",
     "auto_save_failed": "笔记自动保存失败，请尝试手动保存（Ctrl+S）或复制内容到安全位置。",
-    "content_too_large": "笔记内容超过 1MB 上限，无法保存。请删减内容或拆分为多篇笔记。",
+    "content_too_large": "笔记内容超过 5 MiB 上限，无法保存。请删减内容或拆分为多篇笔记。",
     "title_save_failed": "内容已保存，但标题更新失败",
     "update_failed": "更新失败",
     "rename_failed": "重命名失败",
@@ -2675,6 +2675,9 @@
     }
   },
   "lectureRecorder": {
+    "playback": "回听课堂录音",
+    "closePlayback": "关闭录音回听",
+    "playbackError": "无法播放这段录音，请检查笔记附件是否可用。",
     "closeAction": "关闭录音栏",
     "confusedSpotLabel": "此处待复盘",
     "errors": {

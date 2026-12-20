@@ -890,6 +890,19 @@
   padding: 0;
 }
 
+/* 触屏下仅保留设为默认和编辑，较长日期在操作旁换行。 */
+.wb-tm-row[aria-haspopup="menu"] .wb-tm-row-meta {
+  flex: 1 1 9rem;
+  flex-wrap: wrap;
+  min-width: 0;
+  row-gap: 2px;
+  white-space: normal;
+}
+
+.wb-tm-row[aria-haspopup="menu"] .wb-tm-card-actions {
+  margin-inline-start: auto;
+}
+
 .wb-tm-row-confirm {
   flex-basis: 100%;
 }
@@ -1354,7 +1367,7 @@
     opacity: 1;
     flex-wrap: wrap;
     gap: 6px;
-    justify-content: space-around;
+    justify-content: flex-end;
   }
 
   .wb-tm-chip-divider {

@@ -104,6 +104,30 @@ describe('Pomodoro floating pill occlusion & running Stop regression fixes', () 
     cleanup();
   });
 
+  it.each([false, true])('keeps compact timer controls in their own row (touch %s)', (touch) => {
+    mocks.isCompactViewport = true;
+    mocks.isTouchPrimary = touch;
+    const dock = document.createElement('div');
+    const { rerender } = render(<GlobalPomodoroWidget dockTarget={dock} />);
+    const timer = dock.querySelector<HTMLElement>('[data-testid="global-pomodoro-pill"]')!;
+    expect(timer).toHaveAttribute('data-docked', 'true');
+    expect(timer).not.toHaveClass('fixed');
+    expect(timer.style.bottom).toBe('');
+    fireEvent.click(timer.querySelector('[data-testid="pomodoro-pill-stop-btn"]')!);
+    expect(timer.querySelector('[data-testid="pomodoro-pill-stop-confirm-btn"]')).not.toBeNull();
+    expect(timer.querySelector('[aria-label="pomodoro.controls.pause"]')).toBeNull();
+    expect(timer).toHaveTextContent('23:20');
+
+    mocks.keyboardShown = true;
+    rerender(<GlobalPomodoroWidget dockTarget={dock} />);
+    expect(dock).toBeEmptyDOMElement();
+    expect(usePomodoroStore.getState().status).toBe('running');
+    mocks.keyboardShown = false;
+    mocks.currentView = 'todo';
+    rerender(<GlobalPomodoroWidget dockTarget={dock} />);
+    expect(dock).toBeEmptyDOMElement();
+  });
+
   it('only reserves a kept-alive composer’s height while chat is visible', () => {
     mocks.isCompactViewport = true;
     mocks.composerDockHeight = '415px';

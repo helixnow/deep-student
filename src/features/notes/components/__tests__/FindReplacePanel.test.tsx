@@ -70,6 +70,27 @@ afterEach(() => {
 });
 
 describe('FindReplacePanel accessibility', () => {
+  it('reveals the active match in the editor on input and navigation without waiting for a resize', () => {
+    const { api, view } = createEditor();
+    const dom = document.createElement('div');
+    Object.assign(view, { dom });
+    const hit = dom.appendChild(document.createElement('span'));
+    hit.className = 'notes-search-match--active';
+    const reveal = vi.fn(() => true);
+    render(<FindReplacePanel editorApi={api} onClose={vi.fn()} onRevealMatch={reveal} />);
+    const field = screen.getByLabelText('查找');
+    field.focus();
+    fireEvent.change(field, { target: { value: 'cat' } });
+    expect(screen.getByText('1/2')).toBeVisible();
+    expect(reveal).toHaveBeenCalledWith(hit);
+    expect(field).toHaveFocus();
+    reveal.mockClear();
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(screen.getByText('2/2')).toBeVisible();
+    expect(reveal).toHaveBeenCalledWith(hit);
+    expect(field).toHaveFocus();
+  });
+
   it('withdraws the replacement undo action when the document acquires newer edits', async () => {
     const { api, view } = createEditor();
     const dom = document.createElement('div');
@@ -81,6 +102,9 @@ describe('FindReplacePanel accessibility', () => {
     await act(async () => { fireEvent.click(screen.getByText('notes:findReplace.replaceAll')); });
     expect(view.state.doc.textContent).toBe('dog dog');
     expect(screen.getByText('notes:findReplace.undoReplace')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'notes:findReplace.undoReplace' })).toBeEnabled();
+    expect(screen.getByText('0/0')).toBeVisible();
+    expect(screen.getByLabelText('查找')).toHaveValue('cat');
     act(() => {
       view.dispatch(view.state.tr.insertText('New ', 1));
       dom.dispatchEvent(new CustomEvent('notes-search-document-changed'));

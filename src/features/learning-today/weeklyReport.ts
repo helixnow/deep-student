@@ -150,7 +150,7 @@ export function buildWeeklyReportMarkdown(data: WeeklyReportData, t: Translate):
   sum(`## ${t('weekly_report.overview', { defaultValue: '概览' })}`);
   sum('');
   sum(`- ${t('weekly_report.active_days', { count: data.activeDays, defaultValue: '学习天数：{{count}} / 7' })}`);
-  sum(`- ${t('weekly_report.questions', { count: w.questions, rate: pct(w.correct, w.questions), defaultValue: '做题：{{count}} 道，正确率 {{rate}}%' })}${delta(w.questions, l.questions, t)}`);
+  sum(`- ${t('weekly_report.questions', { count: w.questions, rate: pct(w.correct, w.questions), defaultValue: '做题：{{count}} 道，答对过的占 {{rate}}%（同题每天只计一次）' })}${delta(w.questions, l.questions, t)}`);
   sum(`- ${t('weekly_report.cards', { count: w.cardReviews, again: w.cardAgain, defaultValue: '卡片复习：{{count}} 次，其中忘记 {{again}} 次' })}${delta(w.cardReviews, l.cardReviews, t)}`);
   // 不开番茄的人番茄专注恒为 0：在场计时单列，两种口径都给
   if (w.studySeconds > 0 || l.studySeconds > 0) {

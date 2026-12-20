@@ -167,9 +167,14 @@ export function bindPendingLectureMediaRefs(
     }
   }
 
+  // Milkdown escapes the opening bracket of a plain-text marker on serialization.
+  // Leave pre-existing links and unrelated timestamps alone when saving another lecture.
   next = next.replace(
-    /\[(\d{2}:\d{2}(?::\d{2})?)\s*·\s*([^\]\r\n]+)\](?!\()/g,
-    (_full, timeText: string, restLabel: string) => {
+    /\\?\[(\d{2}:\d{2}(?::\d{2})?)\s*·\s*([^\]\r\n]+?)\\?\](?!\\?\()/g,
+    (full, timeText: string, restLabel: string) => {
+      if (confusedSpots && !confusedSpots.some(
+        (spot) => spot.formattedTime === timeText && spot.label === restLabel.trim(),
+      )) return full;
       const seekSec =
         seekByFormattedTime.get(timeText) ?? parseLectureTimestampSeconds(timeText);
       return `[${timeText} · ${restLabel.trim()}](${buildMediaRefHref(cleanId, seekSec)})`;
