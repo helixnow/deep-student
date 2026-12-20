@@ -45,8 +45,9 @@ export function resolveSettingsStdioFraming(
   return 'jsonl';
 }
 
-// 与 Rust 端 chat_v2 pipeline 的默认空闲超时（LLM_STREAM_TIMEOUT_SECS=600）保持一致
-export const DEFAULT_CHAT_STREAM_TIMEOUT_SECONDS = 600;
+// host/plugins/chat-pipeline/src/stream-watchdog.ts 和 llm/src/settings_models_arguments.ts
+export const DEFAULT_CHAT_STREAM_TIMEOUT_SECONDS = 90;
+export const MAX_CHAT_STREAM_TIMEOUT_SECONDS = 86_400;
 export const UI_ZOOM_STORAGE_KEY = 'ui.zoom';
 export const DEFAULT_UI_ZOOM = 1;
 // 下限与 AppearanceTab 的 80% 预设保持一致，避免选中 80% 被 clamp 回其他值

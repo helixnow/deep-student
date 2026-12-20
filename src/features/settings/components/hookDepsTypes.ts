@@ -36,9 +36,13 @@ export interface McpToolConfig {
 
 export interface SettingsExtra {
   paramsLoaded?: boolean;
+  paramsLoadFailed?: boolean;
   chatSemanticFtsPrefilter?: boolean;
+  chatSemanticFtsSaving?: boolean;
   chatStreamTimeoutSeconds?: string;
+  chatStreamTimeoutSaveFailed?: boolean;
   chatStreamAutoCancel?: boolean;
+  chatStreamAutoCancelSaving?: boolean;
   _lastSavedTimeoutSeconds?: string;
   [key: string]: unknown;
 }

@@ -1,5 +1,5 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
-import { beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useBackupJobListener } from '@/hooks/useBackupJobListener';
 import type { BackupJobEvent } from '@/api/dataGovernance';
 
@@ -20,6 +20,83 @@ beforeEach(() => {
   api.getBackupJob.mockReset().mockImplementation(async (id: string) => ({
     ...terminal(id), status: 'running', result: undefined,
   }));
+});
+
+afterEach(() => { vi.useRealTimers(); });
+
+it('keeps tracking an accepted restore if progress subscription fails', async () => {
+  vi.useFakeTimers();
+  api.listenBackupProgress.mockRejectedValueOnce(new Error('events unavailable'));
+  const onComplete = vi.fn(), onError = vi.fn();
+  const { result, unmount } = renderHook(() => useBackupJobListener({ onComplete, onError }));
+  await act(() => result.current.startListening('restore'));
+  expect(result.current.isListening).toBe(true);
+  api.getBackupJob.mockResolvedValue(terminal('restore'));
+  await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+  expect(onComplete).toHaveBeenCalledTimes(1);
+  expect(onComplete.mock.calls[0]![0].result.requires_restart).toBe(true);
+  expect(onError).not.toHaveBeenCalled();
+  expect(result.current.isListening).toBe(false);
+  unmount();
+});
+
+it('recovers a missed import failure after a temporary status query error without reconnect', async () => {
+  vi.useFakeTimers();
+  api.getBackupJob.mockRejectedValueOnce(new Error('temporary query failure')).mockResolvedValue({
+    ...terminal('import'), result: { success: false, error: 'invalid manifest' },
+  });
+  const onComplete = vi.fn(), onError = vi.fn();
+  const { result, unmount } = renderHook(() => useBackupJobListener({ onComplete, onError }));
+  await act(() => result.current.startListening('import'));
+  await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+  expect(onError).toHaveBeenCalledTimes(1);
+  expect(onError.mock.calls[0]![0].result.error).toBe('invalid manifest');
+  expect(onComplete).not.toHaveBeenCalled();
+  expect(result.current.isListening).toBe(false);
+  unmount();
+});
+
+it('ignores late snapshots after newer live progress and stops checking on unmount', async () => {
+  vi.useFakeTimers();
+  const onProgress = vi.fn();
+  const { result, unmount } = renderHook(() => useBackupJobListener({ onProgress }));
+  await act(() => result.current.startListening('export'));
+  const running: BackupJobEvent = {
+    ...terminal('export'), kind: 'export', status: 'running', result: undefined,
+    progress: 90, phase: 'writing', cancellable: false,
+  };
+  let finish!: (event: BackupJobEvent) => void;
+  api.getBackupJob.mockReturnValueOnce(new Promise<BackupJobEvent>(resolve => { finish = resolve; }));
+  act(() => { window.dispatchEvent(new Event('ds-webui-reconnected')); });
+  act(() => { api.listenBackupProgress.mock.calls[0]![1](running); });
+  await act(async () => { finish({ ...running, progress: 15, cancellable: true }); });
+  expect(onProgress).toHaveBeenLastCalledWith(running);
+  unmount();
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+  expect(api.getBackupJob).toHaveBeenCalledTimes(2);
+});
+
+it('preserves live counts and cancellation when an idle summary omits them, then catches a lost terminal event', async () => {
+  vi.useFakeTimers();
+  const onProgress = vi.fn(), onCancelled = vi.fn();
+  const { result, unmount } = renderHook(() => useBackupJobListener({ onProgress, onCancelled }));
+  await act(() => result.current.startListening('export'));
+  const running: BackupJobEvent = {
+    ...terminal('export'), kind: 'export', status: 'running', result: undefined,
+    progress: 25, phase: 'writing', cancellable: true, processed_items: 1, total_items: 4,
+  };
+  act(() => { api.listenBackupProgress.mock.calls[0]![1](running); });
+  api.getBackupJob.mockResolvedValueOnce({
+    job_id: 'export', kind: 'export', status: 'running', phase: 'writing', progress: 25,
+  }).mockResolvedValue({ ...running, status: 'cancelled', cancellable: false });
+  await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+  expect(onProgress).toHaveBeenLastCalledWith(expect.objectContaining({
+    processed_items: 1, total_items: 4, cancellable: true,
+  }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+  expect(onCancelled).toHaveBeenCalledTimes(1);
+  expect(result.current.isListening).toBe(false);
+  unmount();
 });
 
 it('recovers a missed restore completion on the verified connection exactly once', async () => {

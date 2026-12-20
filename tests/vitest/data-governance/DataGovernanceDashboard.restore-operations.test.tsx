@@ -335,6 +335,20 @@ describe('DataGovernanceDashboard restore confirmation flow', () => {
     });
   });
 
+  it('does not begin a restore after the dashboard closes during disk-space preflight', async () => {
+    let finish!: (result: { has_enough_space: boolean }) => void;
+    mockDataGovernanceApi.checkDiskSpaceForRestore.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const { unmount } = render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    fireEvent.click((await screen.findAllByTitle(/恢复|data:governance\.restore/i))[0]);
+    const dialog = await screen.findByRole('alertdialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: /^恢复$|^data:governance\.restore$/i }));
+    expect(mockDataGovernanceApi.checkDiskSpaceForRestore).toHaveBeenCalledTimes(1);
+    unmount();
+    await act(async () => { finish({ has_enough_space: true }); });
+    expect(mockDataGovernanceApi.restoreBackup).not.toHaveBeenCalled();
+  });
+
   it('handles restoreBackup API failure gracefully', async () => {
     mockDataGovernanceApi.restoreBackup.mockRejectedValue(
       new Error('Backup file corrupted'),

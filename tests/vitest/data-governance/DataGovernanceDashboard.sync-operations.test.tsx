@@ -89,6 +89,7 @@ vi.mock('@/utils/cloudStorageApi', async (importOriginal) => ({
 
 vi.mock('@/api/dataGovernance', () => ({
   DataGovernanceApi: mockDataGovernanceApi,
+  runSyncWithProgress: mockDataGovernanceApi.runSyncWithProgress,
   getBackupConfig: mockGetBackupConfig,
   setBackupConfig: mockSetBackupConfig,
   BACKUP_JOB_PROGRESS_EVENT: 'backup-job-progress',
@@ -122,6 +123,7 @@ vi.mock('@/utils/tauriApi', () => ({
 }));
 
 import { DataGovernanceDashboard } from '@/features/settings';
+import { QuickSyncNowButton } from '@/features/settings/components/QuickSyncNowButton';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import { useGlobalSyncStore } from '@/stores/syncStatusStore';
 import type { SyncProgress } from '@/types/dataGovernance';
@@ -1073,6 +1075,40 @@ describe('DataGovernanceDashboard SyncTab maintenance mode', () => {
 
   afterEach(() => {
     useSystemStatusStore.getState().exitMaintenanceMode();
+  });
+
+  it.each(['dashboard', 'quick'])('leaves a newer backup session intact when %s sync fails', async entry => {
+    let fail!: (error: Error) => void;
+    mockDataGovernanceApi.runSyncWithProgress.mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject; }));
+    if (entry === 'dashboard') {
+      render(<DataGovernanceDashboard embedded />);
+      await navigateToSyncTab();
+    } else {
+      render(<QuickSyncNowButton cloudConfiguredOverride />);
+    }
+    const button = entry === 'dashboard'
+      ? screen.getByRole('button', { name: /双向同步|data:governance\.sync_bidirectional/i })
+      : screen.getByTestId('settings-quick-sync-now-btn');
+    await act(async () => { fireEvent.click(button); });
+    expect(mockDataGovernanceApi.runSyncWithProgress).toHaveBeenCalledTimes(1);
+    act(() => { useSystemStatusStore.getState().enterMaintenanceMode('newer backup'); });
+    await act(async () => { fail(new Error('offline')); });
+    expect(useSystemStatusStore.getState().maintenanceReason).toBe('newer backup');
+    expect(useGlobalSyncStore.getState().isSyncing).toBe(false);
+  });
+
+  it('does not take over a restore that starts while checking sync history', async () => {
+    let finish!: (result: { has_gap: boolean }) => void;
+    mockDataGovernanceApi.detectPruneGap.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToSyncTab();
+    const button = screen.getByRole('button', { name: /双向同步|data:governance\.sync_bidirectional/i });
+    await act(async () => { fireEvent.click(button); });
+    act(() => { useSystemStatusStore.getState().enterMaintenanceMode('restoring'); });
+    await act(async () => { finish({ has_gap: false }); });
+    expect(mockDataGovernanceApi.runSyncWithProgress).not.toHaveBeenCalled();
+    expect(useSystemStatusStore.getState().maintenanceReason).toBe('restoring');
+    expect(useGlobalSyncStore.getState().isSyncing).toBe(false);
   });
 
   it('enters maintenance mode when sync starts and exits when done', async () => {

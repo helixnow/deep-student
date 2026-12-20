@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import type { CurrentView } from '@/types/navigation';
 // P3 handoff（r5 handoff-2 消费侧）：经典壳 → Workbench 切回时复用 bus 打开
 // 同一资源。descriptor 形状 { version, appType, resourceId, innerRoute?, savedAt }，
@@ -64,15 +64,22 @@ export function useClassicToWorkbenchHandoff(workbenchActive: boolean, currentVi
   //   先行 launch 的窗口不会被快照覆盖。effect 因 currentView / 会话 id 变化的
   //   重跑被 prevRef 短路（wasActive=true），不会重复交接。
   const prevWorkbenchActiveRef = useRef(workbenchActive);
+  // Only a mode change or unmount cancels a handoff. Session/header updates
+  // while the workbench loads are normal and must not drop the pending route.
+  const transition = useRef(0);
+  useLayoutEffect(() => () => { transition.current += 1; }, [workbenchActive]);
   useEffect(() => {
     const wasActive = prevWorkbenchActiveRef.current;
     prevWorkbenchActiveRef.current = workbenchActive;
     if (wasActive || !workbenchActive || isMobilePlatform()) return;
+    const generation = transition.current;
+    const stillActive = () => generation === transition.current && isWorkbenchHostEnabled();
 
     void (async () => {
       try {
         // 宿主桥在桌面端是异步注册的：先等它可用，再读取一次性描述符。
         await loadWorkbenchHost();
+        if (!stillActive()) return;
         // 消费一次即清（模块内先删再判 + 15min 新鲜度窗口）：典型来源是
         // handoffWorkbenchToLegacyShell 在 Workbench→经典壳时落盘的焦点窗上下文，
         // 用户切回学习桌面即恢复到离开时的资源（round-trip 连续性）。
@@ -105,10 +112,11 @@ export function useClassicToWorkbenchHandoff(workbenchActive: boolean, currentVi
         // 拿不到定义——先动态引入补齐注册（与桌面壳挂载命中同一 chunk 家族）再发。
         await import('@/features/workbench/apps/registerAll');
         // 等待期间模式又被关掉：放弃交接，避免 launch 误入 legacy 降级导航
-        if (!isWorkbenchHostEnabled()) return;
+        if (!stillActive()) return;
         if (launchTarget.typeId === 'chat' && launchTarget.instanceKey) {
           // chat 走既有入口：聚焦单例 + navigate-to-session 导航握手
           const { openChatSession } = await import('@/features/workbench/apps/chat/newSession');
+          if (!stillActive()) return;
           openChatSession(launchTarget.instanceKey, 'api');
           return;
         }
@@ -116,15 +124,13 @@ export function useClassicToWorkbenchHandoff(workbenchActive: boolean, currentVi
         // page:<n> + PDF 类 typeId → openPdfPage 薄封装（fallbackLaunch 打开
         // 同一资源 + gotoPage ack/超时/stale 防双跳；页跳失败仅降级为资源级交接）
         const pageMatch = launchTarget.innerRoute?.match(/^page:(\d+)$/);
-        if (
-          pageMatch
-          && launchTarget.instanceKey
-          && isPdfPageActivationType(launchTarget.typeId)
-        ) {
+        const pdfRoute = pageMatch && isPdfPageActivationType(launchTarget.typeId);
+        const page = pdfRoute ? Number(pageMatch[1]) : 0;
+        if (Number.isSafeInteger(page) && page > 0 && launchTarget.instanceKey) {
           await openWorkbenchPdfPage({
             typeId: launchTarget.typeId as PdfPageActivationTypeId,
             resourceId: launchTarget.instanceKey,
-            page: Number(pageMatch[1]),
+            page,
           });
           return;
         }
@@ -132,7 +138,7 @@ export function useClassicToWorkbenchHandoff(workbenchActive: boolean, currentVi
           typeId: launchTarget.typeId,
           instanceKey: launchTarget.instanceKey,
           // 未识别的 innerRoute 以瞬态载荷透传（不进快照），应用侧自行消费
-          payload: launchTarget.innerRoute ? { innerRoute: launchTarget.innerRoute } : undefined,
+          payload: !pdfRoute && launchTarget.innerRoute ? { innerRoute: launchTarget.innerRoute } : undefined,
           reason: 'api',
         });
       } catch (error) {

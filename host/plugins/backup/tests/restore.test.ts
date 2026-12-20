@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { TestHost } from '../../../kernel/testing.ts';
@@ -26,8 +26,10 @@ import {
 const hosts: TestHost[] = [];
 const storages: StorageServiceImpl[] = [];
 afterEach(async () => {
-  for (const host of hosts.splice(0)) await host.dispose();
+  // The host removes its temporary directory. Release the externally supplied
+  // SQLite handles before that removal, including on Windows.
   for (const storage of storages.splice(0)) storage.dispose();
+  for (const host of hosts.splice(0)) await host.dispose();
 });
 
 function createPublication(): CryptoPublication & { journals: string[] } {
@@ -349,7 +351,8 @@ describe('data_governance_restore_backup', () => {
   }, 60_000);
 
   // Rust backup/mod.rs:8011：恢复写入失败返回可操作错误而非 panic。
-  // 新切槽恢复没有旧 .pre_restore 目录，故把非活跃候选槽设为只读来触发同一条 IO/权限失败路径。
+  // The slot is recreated during restore, so permissions set before the job
+  // do not survive. Block the actual database write in the fresh candidate.
   it('test_restore_handles_write_failure_gracefully', async ({ signal }) => {
     const created = await createBackupHost({
       secrets: true,
@@ -366,7 +369,7 @@ describe('data_governance_restore_backup', () => {
     const dataSpace = new DataSpaceManager(appData, publication);
     mkdirSync(dataSpace.slotDir('slotA'), { recursive: true });
     mkdirSync(dataSpace.slotDir('slotB'), { recursive: true });
-    // 保证活跃槽可推断为 slotA，候选 slotB 保持空目录以便只读权限不被重建覆盖。
+    // 保证活跃槽可推断为 slotA。
     writeFileSync(join(dataSpace.slotDir('slotA'), 'active.db'), 'old-slot');
     created.host.ctx.provide('dataSpace', dataSpace);
 
@@ -375,17 +378,24 @@ describe('data_governance_restore_backup', () => {
     const { manifest, files } = realFullManifest('write-failure', fixtureDir);
     writeBackup(hostBackupRoot(created.host), manifest, files);
 
-    const candidate = dataSpace.slotDir('slotB');
-    chmodSync(candidate, 0o555);
+    const clear = dataSpace.clearSlotForRestore.bind(dataSpace);
+    const obstruction = vi.spyOn(dataSpace, 'clearSlotForRestore').mockImplementationOnce(slot => {
+      const previous = clear(slot);
+      writeFileSync(join(dataSpace.slotDir(slot), 'databases'), 'not a directory');
+      return previous;
+    });
     try {
       const started = await created.host.invoke('data_governance_restore_backup', {
         backupId: 'write-failure',
       }) as { job_id: string };
       const job = await waitForJob(created.host, started.job_id, signal);
       expect(job.status).toBe('failed');
-      expect(String(job.error ?? job.message ?? '')).toMatch(/IO|Permission|denied|permission|read-only/);
+      expect(obstruction).toHaveBeenCalledWith('slotB');
+      expect(String(job.error ?? job.message ?? '')).toMatch(/vfs: .*?(EEXIST|ENOTDIR|not a directory|file already exists)/i);
+      expect(readFileSync(join(dataSpace.slotDir('slotA'), 'active.db'), 'utf8')).toBe('old-slot');
+      expect(dataSpace.restoreCutoverPending()).toBeNull();
     } finally {
-      chmodSync(candidate, 0o755);
+      obstruction.mockRestore();
     }
   }, 60_000);
 

@@ -2,6 +2,7 @@ import { useRef, useEffect, useCallback, useState } from 'react';
 import {
   DataGovernanceApi,
   type BackupJobEvent,
+  type BackupJobSummary,
   isBackupJobTerminal,
 } from '../api/dataGovernance';
 import { registerEventEntries } from './useEventRegistry';
@@ -57,15 +58,28 @@ export function useBackupJobListener(
       setIsListening(true);
 
       let unsubscribe: (() => void) | undefined;
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      let revision = 0;
+      let lastProgress: BackupJobEvent | undefined;
       const cleanup = () => {
+        clearTimeout(idleTimer);
         removeReconnect();
         unsubscribe?.();
       };
       // A previous job's asynchronous registration or query can finish after
       // the next one started. Its late reply must not close the new listener.
       const active = () => mountedRef.current && unlistenRef.current === cleanup;
+      // An accepted job keeps running even if the event stream fails. Query
+      // only after a quiet period so normal progress needs no extra traffic.
+      const checkWhenIdle = () => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => { void refresh(true); }, 5000);
+      };
       const handleEvent = (event: BackupJobEvent) => {
         if (!active() || event.job_id !== jobId) return;
+        revision++;
+        lastProgress = event;
+        if (!isBackupJobTerminal(event.status)) checkWhenIdle();
 
         optionsRef.current.onProgress?.(event);
 
@@ -100,24 +114,40 @@ export function useBackupJobListener(
         }
       };
 
-      const refresh = async (reconnected: boolean) => {
+      const refresh = async (followUp: boolean) => {
+        if (!active()) return;
+        clearTimeout(idleTimer);
+        const request = ++revision;
+        let job: BackupJobSummary | null;
         try {
-          const job = await DataGovernanceApi.getBackupJob(jobId);
-          if (!active()) return;
-          if (job) {
-            if (reconnected || isBackupJobTerminal(job.status) || job.cancellable === true) {
-              handleEvent({ ...job, processed_items: 0, total_items: 0, cancellable: job.cancellable ?? false });
-            }
-          } else if (reconnected) {
-            // An in-memory job may be gone after the same Host restarted.
-            handleEvent({
-              job_id: jobId, kind: 'export', status: 'failed', phase: 'failed',
-              progress: 0, processed_items: 0, total_items: 0, cancellable: false,
-              created_at: '', message: 'E_BACKUP_JOB_UNAVAILABLE',
-            });
-          }
+          job = await DataGovernanceApi.getBackupJob(jobId);
         } catch {
-          // Keep listening if the connection fails again during the query.
+          if (active() && request === revision) checkWhenIdle();
+          return;
+        }
+        // A late snapshot must not re-enable cancellation after a newer event.
+        if (!active() || request !== revision) return;
+        if (job && (followUp || !unsubscribe || isBackupJobTerminal(job.status) || job.cancellable === true)) {
+          // Desktop summaries omit counters and sometimes cancellability.
+          // Do not discard richer live data for an unchanged phase.
+          const previous = lastProgress?.status === job.status && lastProgress.phase === job.phase
+            ? lastProgress : undefined;
+          const cancellable = job.cancellable ?? previous?.cancellable ?? false;
+          if (previous && previous.progress === job.progress && previous.cancellable === cancellable
+            && previous.message === job.message) {
+            checkWhenIdle();
+            return;
+          }
+          handleEvent({ ...job, processed_items: 0, total_items: 0, cancellable });
+        } else if (!job && followUp) {
+          // An in-memory job may be gone after the same Host restarted.
+          handleEvent({
+            job_id: jobId, kind: 'export', status: 'failed', phase: 'failed',
+            progress: 0, processed_items: 0, total_items: 0, cancellable: false,
+            created_at: '', message: 'E_BACKUP_JOB_UNAVAILABLE',
+          });
+        } else {
+          checkWhenIdle();
         }
       };
       const onReconnect = () => { void refresh(true); };
@@ -127,13 +157,11 @@ export function useBackupJobListener(
       ]);
       try {
         unsubscribe = await DataGovernanceApi.listenBackupProgress(jobId, handleEvent);
-      } catch (error) {
-        if (!active()) return;
-        stopListening();
-        throw error;
+      } catch {
+        // Status polling below still owns the job until a terminal result.
       }
       if (!active()) {
-        unsubscribe();
+        unsubscribe?.();
         return;
       }
       // A fast job can finish before the Host has acknowledged the listener.

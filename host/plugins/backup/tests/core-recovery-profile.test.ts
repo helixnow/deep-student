@@ -28,6 +28,11 @@ afterEach(async () => {
 
 it('official profile boots into core recovery maintenance when vfs is blocked by a single-database migration failure', async () => {
   root = mkdtempSync(join(tmpdir(), 'dstu-core-recovery-'));
+  // Keep the profile's open log files outside the slot migration tree.
+  vi.stubEnv('HOME', join(root, 'home'));
+  vi.stubEnv('USERPROFILE', join(root, 'home'));
+  vi.stubEnv('APPDATA', join(root, 'roaming'));
+  vi.stubEnv('LOCALAPPDATA', join(root, 'local'));
   vi.stubEnv('XDG_DATA_HOME', join(root, 'data'));
   vi.stubEnv('XDG_CONFIG_HOME', join(root, 'config'));
   vi.stubEnv('XDG_CACHE_HOME', join(root, 'cache'));
@@ -37,9 +42,11 @@ it('official profile boots into core recovery maintenance when vfs is blocked by
   mkdirSync(join(activeDir, 'databases'), { recursive: true });
   writeFileSync(join(activeDir, 'databases', 'vfs.db'), Buffer.alloc(8192, 0x5a));
 
+  // The profile resolves real temporary paths, including drive letters on Windows.
+  const platform = process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux';
   host = await createTestHost({
-    app: { dataDir, platform: 'linux' },
-    acl: CapabilityAcl.fromDirectory('linux'),
+    app: { dataDir, platform },
+    acl: CapabilityAcl.fromDirectory(platform),
     shell: () => null,
   });
   const loaded = await loadStartupProfile(host.runtime, { official: OFFICIAL_PROFILE_PATH });

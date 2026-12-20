@@ -180,14 +180,23 @@ export const QuickSyncNowButton: React.FC<QuickSyncNowButtonProps> = ({
       }
       setStoredConfigured(true);
 
+      if (useSystemStatusStore.getState().maintenanceMode) {
+        showGlobalNotification('warning', t('common:maintenance.banner_description'));
+        return;
+      }
       if (!useGlobalSyncStore.getState().beginSync('settings-quick-sync')) {
         showGlobalNotification('warning', t('data:governance.sync_already_running'));
         return;
       }
 
       enterMaintenanceMode(t('data:governance.maintenance_sync'));
+      const syncGeneration = useSystemStatusStore.getState().maintenanceGeneration;
       try {
         const gap = await DataGovernanceApi.detectPruneGap(cloudConfig);
+        if (syncGeneration !== useSystemStatusStore.getState().maintenanceGeneration) {
+          showGlobalNotification('warning', t('common:maintenance.banner_description'));
+          return;
+        }
         if (gap.has_gap) {
           throw new Error(
             gap.gap_details ??
@@ -266,7 +275,9 @@ export const QuickSyncNowButton: React.FC<QuickSyncNowButtonProps> = ({
         }
       } finally {
         useGlobalSyncStore.getState().endSync();
-        exitMaintenanceMode();
+        if (syncGeneration === useSystemStatusStore.getState().maintenanceGeneration) {
+          exitMaintenanceMode();
+        }
       }
     } catch (error: unknown) {
       const raw = getErrorMessage(error);
