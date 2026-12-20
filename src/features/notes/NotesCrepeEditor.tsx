@@ -423,6 +423,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     cancelDebounce,
     closingNoteRef,
     contentRef,
+    discardDraftForDelete,
     documentRevisionRef,
     draftByNoteRef,
     flushNoteDraftRef,
@@ -1654,9 +1655,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         cancelDebounce();
         return {
           discard: () => {
-            if (!noteId || closingNoteRef.current !== closing || currentRenderedNoteRef.current !== noteId || save.inFlightSaveRef.current) return false;
+            if (!noteId || closingNoteRef.current !== closing || currentRenderedNoteRef.current !== noteId || inFlightSaveRef.current) return false;
             closingNoteRef.current = null;
-            save.discardDraftForDelete(noteId);
+            discardDraftForDelete(noteId);
             return true;
           },
           resume: (restartPending = true) => {
@@ -1741,7 +1742,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     onEditorApiReady?.(sharedApi);
   }, [
     noteId, extendEditorApi, onEditorReady, onEditorApiReady, t,
-    retainFailedDraft, queueSave, cancelDebounce, setIsDirty, save.inFlightSaveRef, save.discardDraftForDelete,
+    retainFailedDraft, queueSave, cancelDebounce, setIsDirty, inFlightSaveRef, discardDraftForDelete,
     contentRef, draftByNoteRef, lastSavedMapRef, pendingSaveQueueRef,
     unsavedDocChangeRef, saveTimerRef, closingNoteRef, flushNoteDraftRef, isUnmountedRef,
     documentRevisionRef, projectingFullViewRef, projectedMarkdownRef, fullViewMaterializedRef,
